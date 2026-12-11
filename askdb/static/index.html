@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ko" data-mode="app">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>askdb</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/chart.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header id="side">
+  <strong class="brand">askdb</strong>
+  <div class="row">
+    <select id="project" aria-label="프로젝트"></select>
+    <button id="new" type="button">+ 새 프로젝트</button>
+  </div>
+  <nav id="tabs" aria-label="화면">
+    <button type="button" data-view="sources">대상</button>
+    <button type="button" data-view="chat">질문</button>
+    <button type="button" data-view="review">검수</button>
+    <button type="button" data-view="sql">SQL</button>
+  </nav>
+  <button id="ai" type="button" aria-expanded="false">AI 확인 중</button>
+  <p id="synced" class="muted"></p>
+  <fieldset id="mode">
+    <legend class="sr">화면 모드</legend>
+    <label><input type="radio" name="mode" value="auto">자동</label>
+    <label><input type="radio" name="mode" value="app">앱</label>
+    <label><input type="radio" name="mode" value="desktop">데스크톱</label>
+  </fieldset>
+</header>
+<main>
+  <div id="banner" class="banner" hidden></div>
+  <div id="ai-panel" class="box" hidden></div>
+  <div id="notice" class="notice" role="alert" hidden></div>
+
+  <section id="v-new" hidden>
+    <h2>새 프로젝트</h2>
+    <form id="new-form" class="box">
+      <label>이름 <input name="name" required maxlength="64" placeholder="shop" autocomplete="off"></label>
+      <div class="row"><button type="submit" class="primary">만들기</button><button type="button" id="new-cancel">취소</button></div>
+    </form>
+  </section>
+
+  <section id="v-sources" hidden>
+    <div class="cols">
+      <div><h2>대상 목록</h2><div id="source-list"></div></div>
+      <div>
+        <h2>대상 추가</h2>
+        <form id="add" class="box">
+          <div class="row">
+            <label><input type="radio" name="type" value="folder" checked> 폴더</label>
+            <label><input type="radio" name="type" value="github"> GitHub</label>
+          </div>
+          <label>대상 <input name="target" required maxlength="1000" autocomplete="off" placeholder="/절대/경로 또는 owner/repo"></label>
+          <label>이름 (선택) <input name="name" maxlength="64" autocomplete="off"></label>
+          <label>포함 패턴 (쉼표로 구분) <input name="include" autocomplete="off" placeholder="*.csv, docs/*"></label>
+          <label>제외 패턴 (쉼표로 구분) <input name="exclude" autocomplete="off" placeholder="backups/*"></label>
+          <label id="verify-row" hidden><input type="checkbox" name="verify" checked> 접근 확인</label>
+          <button type="submit" class="primary">추가</button>
+        </form>
+      </div>
+    </div>
+    <h2>동기화</h2>
+    <div class="row">
+      <button type="button" id="sync-start" class="primary">시작</button>
+      <button type="button" id="sync-stop">중지</button>
+      <label><input type="checkbox" id="no-pull"> 원격 갱신 건너뛰기</label>
+    </div>
+    <div id="progress" aria-live="polite"></div>
+    <div id="outcome"></div>
+  </section>
+
+  <section id="v-chat" hidden>
+    <div class="chat">
+      <div class="conversation">
+        <p class="muted">질문과 조회 결과는 Claude API로 전송됩니다.</p>
+        <div id="log"></div>
+        <div id="running" aria-live="polite"></div>
+        <p id="why" class="muted"></p>
+        <textarea id="question" rows="3" maxlength="4000" aria-label="질문" placeholder="질문 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+        <div class="row">
+          <button type="button" id="send" class="primary">보내기</button>
+          <button type="button" id="stop">중지</button>
+          <button type="button" id="clear">새 대화</button>
+        </div>
+      </div>
+      <aside id="panel" aria-label="결과"></aside>
+    </div>
+  </section>
+
+  <section id="v-review" hidden><div id="review"></div></section>
+
+  <section id="v-sql" hidden>
+    <textarea id="sql" rows="8" maxlength="20000" aria-label="SQL" spellcheck="false" placeholder="SELECT * FROM agents.root ORDER BY ord"></textarea>
+    <div class="row"><button type="button" id="run" class="primary">실행</button><span class="muted">Ctrl/⌘ + Enter</span></div>
+    <div id="sql-result"></div>
+  </section>
+</main>
+<div id="tip"></div>
+</body>
+</html>

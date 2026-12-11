@@ -7,7 +7,8 @@ name = "askdb"
 version = "0.1.0"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
-dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1"]
+dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",
+                "starlette>=1.0", "uvicorn>=0.30"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
@@ -23,4 +24,4 @@ addopts = "-m 'not live'"
 packages = ["askdb"]
 
 [tool.setuptools.package-data]
-askdb = ["sql/*.sql"]
+askdb = ["sql/*.sql", "static/*"]

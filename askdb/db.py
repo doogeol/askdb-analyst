@@ -60,7 +60,14 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
         con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
         timer = threading.Timer(timeout, con.interrupt)
         try:
-            con.execute("SET lock_configuration=true")
+            try:
+                con.execute("SET lock_configuration=true")
+            except duckdb.InvalidInputException:
+                pass  # another connection to the same file already locked the shared instance
+            locked, external = con.execute("SELECT current_setting('lock_configuration'), "
+                                           "current_setting('enable_external_access')").fetchone()
+            if not locked or external:
+                raise QueryError("SQL 샌드박스를 잠글 수 없습니다.")
             timer.start()
             cursor = con.execute(statements[0])
             columns = [d[0] for d in cursor.description]

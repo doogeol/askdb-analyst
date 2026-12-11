@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from .chart import write_report
+from .chart import chart_spec, write_report
 from .config import Project
 from .db import QueryError, run_query
 
@@ -61,6 +62,7 @@ class Answer:
     queries: list[str] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    chart: dict | None = None
 
 
 def finish(project: Project, question: str, args: dict, answer: Answer) -> str | None:
@@ -73,7 +75,8 @@ def finish(project: Project, question: str, args: dict, answer: Answer) -> str |
         return None
     try:
         answer.result = run_query(project.warehouse, answer.sql, max_rows=1000)
-        answer.artifact = str(write_report(project, question, answer, args.get("chart")))
+        answer.chart = chart_spec(answer.result, args.get("chart"))
+        answer.artifact = str(write_report(project, question, answer))
     except (QueryError, ValueError, KeyError, TypeError) as exc:
         answer.sql = None
         return f"report 실패: {exc}"
@@ -93,7 +96,7 @@ def digest(answer: Answer) -> str:
 
 
 async def run_loop(project: Project, question: str, client, session, history: list,
-                   verbose: bool = False) -> Answer:
+                   on_query=None) -> Answer:
     """One question. `session` is an MCP ClientSession; `history` is extended in place."""
     tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
              for t in (await session.list_tools()).tools] + [REPORT_TOOL]
@@ -132,8 +135,8 @@ async def run_loop(project: Project, question: str, client, session, history: li
             else:
                 sql = str(call.input.get("sql", ""))
                 answer.queries.append(sql)
-                if verbose:
-                    print(f"  ↳ {' '.join(sql.split())[:160]}", file=sys.stderr)
+                if on_query:
+                    on_query(sql)
                 reply = await session.call_tool(call.name, call.input)
                 content = "".join(c.text for c in reply.content if c.type == "text")
                 error = bool(reply.is_error)
@@ -162,10 +165,9 @@ def describe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-async def analyst(project: Project, questions, on_answer, verbose: bool = False,
-                  keep_history: bool = True) -> None:
-    """Start the MCP server as a subprocess and answer each question from `questions`."""
-    from anthropic import AsyncAnthropic
+@asynccontextmanager
+async def mcp_session(project: Project):
+    """An initialised ClientSession on an MCP server subprocess for this project."""
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -173,25 +175,60 @@ async def analyst(project: Project, questions, on_answer, verbose: bool = False,
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "askdb", "mcp", str(project.root)], env=env)
-    client = AsyncAnthropic()
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            history: list = []
-            for question in questions:
-                if not keep_history:
-                    history = []
-                mark = len(history)
-                try:
-                    answer = await run_loop(project, question, client, session, history, verbose)
-                    if len(history) > mark:  # a refused exchange stays dropped
-                        # Tool calls and results are not carried into the next question.
-                        history[mark:] = [{"role": "user", "content": question},
-                                          {"role": "assistant", "content": digest(answer)}]
-                except Exception as exc:
-                    del history[mark:]
-                    answer = Answer(text=f"실행 오류: {describe_error(exc)}")
-                on_answer(question, answer)
+            yield session
+
+
+async def ask_once(project: Project, question: str, client, session, history: list,
+                   on_query=None) -> Answer:
+    """One question on top of `history`, which only keeps a digest of each exchange."""
+    mark = len(history)
+    try:
+        answer = await run_loop(project, question, client, session, history, on_query)
+    except BaseException:  # a cancelled question must not leave a dangling tool_use behind
+        del history[mark:]
+        raise
+    if len(history) > mark:  # a refused exchange stays dropped
+        # Tool calls and results are not carried into the next question.
+        history[mark:] = [{"role": "user", "content": question},
+                          {"role": "assistant", "content": digest(answer)}]
+    return answer
+
+
+def credentials_ready() -> bool:
+    """Whether the SDK found any credential. Makes no network call."""
+    try:
+        import anthropic
+
+        client = anthropic.AsyncAnthropic()
+    except Exception:
+        return False
+    return bool(getattr(client, "api_key", None) or getattr(client, "auth_token", None)
+                or getattr(client, "credentials", None))
+
+
+async def analyst(project: Project, questions, on_answer, verbose: bool = False,
+                  keep_history: bool = True) -> None:
+    """Start the MCP server as a subprocess and answer each question from `questions`."""
+    from anthropic import AsyncAnthropic
+
+    def trace(sql: str) -> None:
+        print(f"  ↳ {' '.join(sql.split())[:160]}", file=sys.stderr)
+
+    client = AsyncAnthropic()
+    async with mcp_session(project) as session:
+        history: list = []
+        for question in questions:
+            if not keep_history:
+                history = []
+            try:
+                answer = await ask_once(project, question, client, session, history,
+                                        trace if verbose else None)
+            except Exception as exc:
+                answer = Answer(text=f"실행 오류: {describe_error(exc)}")
+            on_answer(question, answer)
 
 
 def render_text(answer: Answer) -> str:

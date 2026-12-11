@@ -6,3 +6,4 @@ projects/
 *.duckdb.*
 .env
 .pytest_cache/
+.playwright-mcp/

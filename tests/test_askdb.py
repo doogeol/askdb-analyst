@@ -1,11 +1,14 @@
 import asyncio
+import fcntl
 import io
 import json
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -16,7 +19,8 @@ import openpyxl
 import pytest
 
 from askdb import evals, sources
-from askdb.agent import describe_error
+from askdb.agent import Answer, describe_error, mcp_session
+from askdb.chart import chart_spec, write_report
 from askdb.config import Project
 from askdb.db import QueryError, run_query
 from askdb.ingest import redact, redact_sql, sensitive_column
@@ -516,3 +520,75 @@ def test_cloned_repository_and_odd_file_names(tmp_path):
     assert rows(p, "SELECT n FROM model.repo__a_1") == [[7]]  # a[1].csv read literally
     assert rows(p, "SELECT n FROM model.repo__a1") == [[8]]
     assert rows(p, "SELECT subject, files_changed FROM model.repo__git_commits") == [["첫 커밋", 2]]
+
+
+def test_sync_reports_progress(tmp_path):
+    p = folder_project(tmp_path, {f"t{i:02}.csv": "n\n1\n" for i in range(30)})
+    events = []
+    sync(p, progress=events.append)
+    assert [e["stage"] for e in events] == ["pull", "load", "load", "load", "model", "swap"]
+    assert events[0] == {"stage": "pull", "source": "s", "i": 1, "n": 1}
+    assert [e["done"] for e in events[1:4]] == [0, 25, 30] and events[3]["total"] == 30
+
+
+def test_only_one_sync_at_a_time(tmp_path):
+    p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
+    sync(p)
+    before = p.warehouse.read_bytes()
+    with open(p.root / "warehouse.duckdb.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(SystemExit, match="다른 sync"):
+            sync(p)
+    assert p.warehouse.read_bytes() == before
+    sync(p)
+
+
+def test_rejected_metric_is_left_out(tmp_path):
+    p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
+    p.overrides.write_text("metrics:\n  - {name: gone, status: rejected}\n"
+                           "  - {name: kept, sql: SELECT 1}\n", encoding="utf-8")
+    stats = sync(p)
+    assert stats["problems"] == [] and stats["metrics"] == 1
+    assert rows(p, "SELECT name FROM agents.metrics") == [["kept"]]
+
+
+def test_remove_source_round_trips(tmp_path):
+    p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
+    before = p.load()
+    entry = sources.add(p, str(tmp_path / "data"), "second")
+    assert sources.remove(p, "second") == entry and p.load() == before
+    with pytest.raises(SystemExit, match="없는 대상"):
+        sources.remove(p, "second")
+
+
+def test_report_inlines_the_shared_chart_script(project):
+    result = run_query(project.warehouse, "SELECT 'a' AS k, 1 AS v")
+    spec = chart_spec(result, {"type": "bar", "title": "</script>", "x": "k", "y": ["v"]})
+    answer = Answer(text="답", sql="SELECT 1", result=result, chart=spec)
+    page = write_report(project, "질문", answer).read_text(encoding="utf-8")
+    assert "function drawChart" in page and '"series": [{"name": "v"' in page
+    assert page.count("</script>") == 1
+
+
+def test_overlapping_queries_share_one_locked_instance(project):
+    barrier = threading.Barrier(3)
+
+    def work(_):
+        barrier.wait()
+        for _ in range(10):
+            assert run_query(project.warehouse, "SELECT count(*) FROM range(30000000)")["rows"] == [[30000000]]
+            with pytest.raises(QueryError):
+                run_query(project.warehouse, "SET enable_external_access=true")
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(work, range(3)))
+
+
+def test_parallel_tool_calls_over_mcp(project):
+    async def run():
+        async with mcp_session(project) as session:
+            return await asyncio.gather(*(session.call_tool(
+                "run_sql", {"sql": "SELECT count(*) FROM range(300000000)"}) for _ in range(3)))
+
+    for reply in asyncio.run(run()):
+        assert not reply.is_error, reply.content[0].text

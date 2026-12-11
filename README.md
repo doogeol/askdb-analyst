@@ -70,6 +70,18 @@ cp examples/shop/overrides.yml projects/shop/semantic/ && cp examples/shop/evals
 
 모델은 `claude-opus-5-5`이며 `ASKDB_MODEL`로 바꿀 수 있습니다.
 
+## 웹 화면
+
+```bash
+.venv/bin/askdb web                    # 작업 공간 기본값 projects/ , --port 8765, --no-open
+```
+
+- 브라우저가 `127.0.0.1` 주소(실행할 때마다 새로 만드는 토큰 포함)로 열립니다. 이 컴퓨터에서만 접속할 수 있습니다.
+- 대상 추가·동기화, 질문, 검수, SQL을 한 화면에서 씁니다. 화면은 "자동 · 앱 · 데스크톱" 중에서 고릅니다.
+- 화면에는 키를 입력하지 않습니다. `ant auth login`이나 `ANTHROPIC_API_KEY`를 설정한 셸에서 실행하세요.
+- 질문과 **조회 결과는 Claude API로 전송됩니다.** 대화는 서버를 끄면 사라집니다.
+- 검수 버튼은 `overrides.yml`의 해당 줄만 고치며, 다음 동기화부터 반영됩니다.
+
 ## 3. 내 자료를 대상으로 하기
 
 ```bash

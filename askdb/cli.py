@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import sys
+from pathlib import Path
 
 from . import evals, sources
 from .config import Project
@@ -60,6 +61,7 @@ def main(argv: list[str] | None = None) -> None:
     p = command("sync", "대상을 웨어하우스로 복제·정제")
     p.add_argument("--no-pull", action="store_true")
     p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
+    p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
     command("review", "사람이 검수할 항목 보기")
     p = command("sql", "읽기 전용 SQL 실행")
     p.add_argument("query")
@@ -70,7 +72,16 @@ def main(argv: list[str] | None = None) -> None:
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
+    p = sub.add_parser("web", help="웹 화면 실행 (이 컴퓨터에서만 접속)")
+    p.add_argument("workspace", nargs="?", default="projects", help="프로젝트들의 상위 폴더")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
     args = parser.parse_args(argv)
+    if args.command == "web":
+        from .web import serve
+
+        serve(Path(args.workspace), args.port, not args.no_open)
+        return
     project = Project(args.project)
 
     if args.command == "init":
@@ -83,8 +94,15 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "sync":
         from .model import sync
 
-        stats = sync(project, pull=not args.no_pull, strict=args.strict)
-        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        def emit(event: dict) -> None:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
+        stats = sync(project, pull=not args.no_pull, strict=args.strict,
+                     progress=emit if args.progress else None)
+        if args.progress:
+            emit({"stage": "done", "stats": stats})
+        else:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
     elif args.command == "mcp":
         from .mcp_server import serve
 

@@ -446,7 +446,8 @@ class Loader:
             return handle.read(4096).lstrip().startswith(b"[")
 
 
-def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True) -> Loader:
+def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,
+                 progress=None) -> Loader:
     con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
     con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
                 "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
@@ -458,9 +459,11 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     with tempfile.TemporaryDirectory() as tmp:
         loader = Loader(con, Path(tmp))
         errors = []
-        for source in configured:
+        for position, source in enumerate(configured, 1):
             name = source["name"]
             loader.options[name] = source
+            if progress:
+                progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
             try:
                 root = sources.resolve(project, source, pull)
             except Exception as exc:  # one unreachable source must not stop the sync
@@ -485,7 +488,15 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
             stems = Counter(slug(rel.rsplit(".", 1)[0]) for path, rel, reason in entries
                             if not reason and path.suffix.lower() in DATA_EXT)
             ambiguous = {stem for stem, count in stems.items() if count > 1}
-            for path, rel, reason in entries:
+
+            def loaded(done: int) -> None:
+                if progress:
+                    progress({"stage": "load", "source": name, "done": done, "total": len(entries)})
+
+            loaded(0)
+            for done, (path, rel, reason) in enumerate(entries):
+                if done and done % 25 == 0:
+                    loaded(done)
                 if reason:
                     loader.skipped.append({"source": name, "path": rel, "reason": reason})
                     continue
@@ -494,6 +505,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
                 except Exception as exc:  # one bad file must not stop the sync
                     loader.skipped.append({"source": name, "path": rel,
                                            "reason": f"읽기 실패: {type(exc).__name__}: {exc}"[:250]})
+            loaded(len(entries))
             history = sources.commits(root)
             if history:
                 loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",

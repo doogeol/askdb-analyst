@@ -75,6 +75,17 @@ def add(project: Project, target: str, name: str | None = None,
     return entry
 
 
+def remove(project: Project, name: str) -> dict:
+    """Drop one entry from project.yaml. Files, including a clone cache, are left alone."""
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    config["sources"].remove(entry)
+    project.save(config)
+    return entry
+
+
 def resolve(project: Project, source: dict, pull: bool = True) -> Path:
     """Return the directory to ingest, cloning or updating GitHub sources."""
     if source["type"] == "folder":

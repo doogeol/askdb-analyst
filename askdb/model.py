@@ -6,6 +6,7 @@ readers always see a complete warehouse.
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import os
 from importlib import resources
 
@@ -219,7 +220,7 @@ def check_overrides(overrides: dict, profiles: dict) -> list[str]:
             joins.append(join)
     for i, value in enumerate(overrides["metrics"]):
         where = f"metrics[{i}]"
-        metric = entry(where, value, ("name", "description", "sql", "status"), review)
+        metric = entry(where, value, ("name", "description", "sql", "status"), (*review, "rejected"))
         name = str(metric.get("name") or "")
         if not name:
             problems.append(f"{where}: name 없음")
@@ -228,7 +229,7 @@ def check_overrides(overrides: dict, profiles: dict) -> list[str]:
         else:
             sql = metric.get("sql")
             metric["sql"] = sql.strip() if isinstance(sql, str) else ""
-            if not metric["sql"]:
+            if not metric["sql"] and metric.get("status") != "rejected":
                 problems.append(f"metrics.{name}: sql 없음")
             metrics[name] = {**metric, "name": name}
     for i, rule in enumerate(overrides["rules"]):
@@ -237,7 +238,8 @@ def check_overrides(overrides: dict, profiles: dict) -> list[str]:
         else:
             problems.append(f"rules[{i}]: 문자열이 아님")
     overrides.update(tables=tables, columns=columns, joins=joins,
-                     metrics=list(metrics.values()), rules=rules)
+                     metrics=[m for m in metrics.values() if m.get("status") != "rejected"],
+                     rules=rules)
     return problems
 
 
@@ -333,16 +335,28 @@ def write_generated(project: Project, profiles: dict, joins: list[dict]) -> None
         + yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
-def sync(project: Project, pull: bool = True, strict: bool = False) -> dict:
+def sync(project: Project, pull: bool = True, strict: bool = False, progress=None) -> dict:
     project.load()
+    # One sync per project at a time, across processes. Closing the file releases the lock.
+    with open(project.root / "warehouse.duckdb.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("다른 sync 가 실행 중입니다.") from None
+        return build_warehouse(project, pull, strict, progress)
+
+
+def build_warehouse(project: Project, pull: bool, strict: bool, progress) -> dict:
     project.models.mkdir(parents=True, exist_ok=True)
     building = project.warehouse.with_name("warehouse.duckdb.building")
     building.unlink(missing_ok=True)
     con = duckdb.connect(str(building))
     try:
         con.execute(sql_file("agents_schema.sql"))
-        loader = load_sources(project, con, pull)
+        loader = load_sources(project, con, pull, progress)
         con.execute(sql_file("search.sql"))
+        if progress:
+            progress({"stage": "model"})
         create_model_views(con, loader.tables)
         # From here on only SQL over loaded data runs, including user-written models.
         con.execute("SET enable_external_access=false")
@@ -364,6 +378,8 @@ def sync(project: Project, pull: bool = True, strict: bool = False) -> dict:
         building.unlink(missing_ok=True)
         raise
     con.close()
+    if progress:
+        progress({"stage": "swap"})
     os.replace(building, project.warehouse)
     write_generated(project, *generated)
     return stats
