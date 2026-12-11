@@ -12,21 +12,20 @@ import datetime as dt
 import decimal
 import fnmatch
 import hashlib
-import html
 import json
 import os
 import re
 import shutil
 import sqlite3
 import tempfile
-import zipfile
 from collections import Counter
 from pathlib import Path
 
 import duckdb
 
-from . import sources
+from . import extract, sources
 from .config import Project, slug
+from .extract import office_lines
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
              "target", ".next", ".cache", ".tmp", ".ssh", ".aws", ".gnupg"}
@@ -127,44 +126,10 @@ def matches(rel: str, name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in patterns)
 
 
-TAG = re.compile(r"(/?)(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)")
-
-
-def tags(xml: str):
-    """(closing, local_name, self_closing, text_after) per tag. Linear: one split, one anchored match per piece."""
-    for piece in xml.split("<")[1:]:
-        tag, found, text = piece.partition(">")
-        if not found:
-            return  # unterminated tag: stop
-        m = TAG.match(tag)
-        if m:  # comments, <?xml …?>, <!…> are skipped
-            yield m[1] == "/", m[2], tag.endswith("/"), text
-
-
-def office_lines(xml: str) -> list[str]:
-    """Text of w:t / a:t runs; </…:p> ends a line; tab -> \t, br/cr -> \n; entities unescaped."""
-    lines, line, inside = [], [], False
-    for closing, name, empty, text in tags(xml):
-        if name == "t":
-            inside = not closing and not empty
-        elif not closing and name == "tab":
-            line.append("\t")
-        elif not closing and name in ("br", "cr"):
-            line.append("\n")
-        elif closing and name == "p":
-            lines.append(html.unescape("".join(line)))
-            line = []
-        if inside:
-            line.append(text)
-    if line:
-        lines.append(html.unescape("".join(line)))
-    return lines
-
-
 def office_text(path: Path) -> str | None:
     """Plain text of a docx or pptx; None if its XML is too large to unpack."""
     docx = path.suffix.lower() == ".docx"
-    with zipfile.ZipFile(path) as archive:
+    with extract.open_zip(path) as archive:
         if docx:
             members = [(0, archive.getinfo("word/document.xml"))]
         else:
@@ -175,7 +140,7 @@ def office_text(path: Path) -> str | None:
             return None
         parts = []
         for number, info in members:
-            xml = archive.read(info).decode("utf-8", "replace")
+            xml = extract.zip_member(archive, info, MAX_OFFICE).decode("utf-8", "replace")
             if docx:
                 parts.append("\n".join(office_lines(xml)))
             else:
@@ -414,6 +379,16 @@ class Loader:
             return
         self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
 
+    def extracted(self, source: str, path: Path, rel: str) -> None:
+        """A PDF or Hancom file: stored as a document, or listed with the reason it cannot be."""
+        try:
+            body, notes = extract.text_of(path)
+        except extract.Unreadable as exc:
+            self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
+            return
+        self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
+        self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
+
     def store_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
         """Record the original file, then index its redacted text in chunks."""
         lines = body.splitlines()
@@ -448,7 +423,7 @@ class Loader:
             plain = self.tmp / f"input{ext}"
             shutil.copyfile(path, plain)
             path = plain
-        if ext in DATA_EXT and size > MAX_DATA:
+        if (ext in DATA_EXT and size > MAX_DATA) or (ext in extract.FORMATS and size > MAX_OFFICE):
             self.skipped.append({"source": source, "path": rel, "reason": "크기 초과"})
         elif ext in CSV_EXT:
             self.csv(self.name(source, stem), source, path, rel)
@@ -464,6 +439,8 @@ class Loader:
             self.xlsx(source, path, rel, stem)
         elif ext in OFFICE_EXT and size <= MAX_OFFICE:
             self.office(source, path, rel)
+        elif ext in extract.FORMATS:
+            self.extracted(source, path, rel)
         elif (ext in TEXT_EXT | JSON_EXT or path.name in {"Dockerfile", "Makefile"}) and size <= MAX_TEXT:
             self.text(source, path, rel)
         else:
