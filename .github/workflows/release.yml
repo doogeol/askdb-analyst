@@ -1,0 +1,54 @@
+# Builds the self-contained executables and tests them. A v* tag also publishes them.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install ".[docs]" "pyinstaller>=6.10,<7"
+      - run: python -m PyInstaller --noconfirm exe/askdb.spec
+      - run: python exe/make_zip.py
+      - name: Smoke test the built executable
+        shell: bash
+        run: python exe/smoke_test.py --zip "dist/askdb-*.zip" --work "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: askdb-${{ matrix.os }}
+          path: dist/askdb-*.zip
+          if-no-files-found: error
+          compression-level: 0
+  release:
+    needs: build  # every platform built and passed its smoke test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: askdb-*
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag
+          --title "askdb $GITHUB_REF_NAME"
+          --notes "Windows 사용자는 windows-x64 zip 을 내려받아 압축을 풀고 askdb.exe 를 실행하세요. 코드 서명이 없어 SmartScreen 경고가 나오면 '추가 정보' → '실행'을 누릅니다. 자세한 내용은 압축 안의 README.txt 를 보세요."

@@ -88,6 +88,38 @@ def bypass_proxy(env: dict) -> dict:
     return {**{k: v for k, v in env.items() if k.upper() != "NO_PROXY"}, **{name: value for name in names}}
 
 
+# --- the packaged executable (PyInstaller) ----------------------------------------------------
+
+def frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def self_command(executable: str | None = None) -> list[str]:
+    """What starts askdb again; its arguments follow. The packaged executable is askdb
+    itself and has no `-m`. `executable` stands in for the path where it is only shown."""
+    return [executable or sys.executable, *([] if frozen() else ["-m", "askdb"])]
+
+
+def prepare_frozen() -> None:
+    """Undo what PyInstaller's start-up code does to the programs askdb starts (git, OpenCode,
+    a browser): they must not load the libraries bundled here instead of their own."""
+    if not frozen():
+        return
+    # An askdb started by this one (directly or through OpenCode) sets itself up from scratch.
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if WINDOWS:  # the DLL folder set at start-up is inherited by child processes
+        import ctypes
+
+        os.add_dll_directory(sys._MEIPASS)  # still searched here, but not inherited
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    elif "LD_LIBRARY_PATH" in os.environ:  # read by the loader when a process starts: only children
+        original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is None:
+            del os.environ["LD_LIBRARY_PATH"]
+        else:
+            os.environ["LD_LIBRARY_PATH"] = original
+
+
 # --- executables ------------------------------------------------------------------------------
 
 def which(name: str) -> str | None:
@@ -137,6 +169,17 @@ def config_home() -> Path:
     return Path.home() / ".config" / "askdb"
 
 
+def data_home() -> Path:
+    """Where the packaged app keeps the user's projects."""
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA")
+        return (Path(base) if base else Path.home() / "AppData" / "Local") / "askdb"
+    if macos():
+        return Path.home() / "Library" / "Application Support" / "askdb"
+    base = os.environ.get("XDG_DATA_HOME", "")
+    return (Path(base) if os.path.isabs(base) else Path.home() / ".local" / "share") / "askdb"
+
+
 def make_private(handle: int) -> None:
     """Owner-only mode on an open file. Windows relies on the profile folder's permissions."""
     if not WINDOWS:
@@ -149,8 +192,10 @@ def utf8_output() -> None:
     Elsewhere the locale's encoding is the user's choice; a character it lacks becomes "?"
     instead of ending the command.
     """
-    options = {"encoding": "utf-8", "errors": "replace"} if WINDOWS else {"errors": "replace"}
-    for stream in (sys.stdout, sys.stderr) if WINDOWS else (sys.stdout,):  # stderr never raises
+    # The packaged executable ignores PYTHONIOENCODING, which web.py sets for the sync it reads.
+    utf8 = WINDOWS or frozen() and os.environ.get("PYTHONIOENCODING", "").lower() == "utf-8"
+    options = {"encoding": "utf-8", "errors": "replace"} if utf8 else {"errors": "replace"}
+    for stream in (sys.stdout, sys.stderr) if utf8 else (sys.stdout,):  # stderr never raises
         with contextlib.suppress(AttributeError, OSError, ValueError):
             stream.reconfigure(**options)
 
