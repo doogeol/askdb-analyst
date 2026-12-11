@@ -6,14 +6,14 @@ readers always see a complete warehouse.
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
-import os
 from importlib import resources
 
 import duckdb
 import yaml
 
+from . import osdep
 from .config import Project
+from .db import TIMEOUT_SECONDS
 from .ingest import load_sources, q
 
 MAX_ENUM = 12
@@ -334,18 +334,21 @@ def write_generated(project: Project, profiles: dict, joins: list[dict]) -> None
     }
     project.generated.write_text(
         "# 자동 생성 파일(sync 때마다 덮어씀). 확정할 항목은 overrides.yml 로 옮기세요.\n"
-        + yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        + yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n")
 
 
 def sync(project: Project, pull: bool = True, strict: bool = False, progress=None) -> dict:
     project.load()
     # One sync per project at a time, across processes. Closing the file releases the lock.
-    with open(project.root / "warehouse.duckdb.lock", "a") as lock:
+    with open(project.root / "warehouse.duckdb.lock", "a+", newline="\n") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            osdep.lock(lock)
         except BlockingIOError:
             raise SystemExit("다른 sync 가 실행 중입니다.") from None
-        return build_warehouse(project, pull, strict, progress)
+        try:
+            return build_warehouse(project, pull, strict, progress)
+        finally:
+            osdep.unlock(lock)
 
 
 def build_warehouse(project: Project, pull: bool, strict: bool, progress) -> dict:
@@ -382,6 +385,11 @@ def build_warehouse(project: Project, pull: bool, strict: bool, progress) -> dic
     con.close()
     if progress:
         progress({"stage": "swap"})
-    os.replace(building, project.warehouse)
+    try:  # a running query ends within its own time limit
+        osdep.replace(building, project.warehouse, wait=TIMEOUT_SECONDS + 5)
+    except PermissionError:
+        building.unlink(missing_ok=True)
+        raise SystemExit("웨어하우스를 다른 프로그램이 쓰고 있어 바꾸지 못했습니다. askdb mcp 로 연결한 AI 도구나 "
+                         "다른 askdb 창을 닫고 다시 동기화하세요. 이전 데이터는 그대로입니다.") from None
     write_generated(project, *generated)
     return stats

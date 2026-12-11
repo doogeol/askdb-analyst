@@ -15,7 +15,6 @@ import os
 import platform
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +24,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import __version__, agent, cli_opencode, osdep
+from . import __version__, agent, cli_opencode, extract, osdep
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None}  # None: the in-process API loop
@@ -143,10 +142,10 @@ def save_settings(data: dict) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temp = path.with_name(path.name + ".tmp")
         handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w", encoding="utf-8") as file:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
             osdep.make_private(file.fileno())  # a leftover temp file keeps its old mode otherwise
             json.dump({**data, "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
-        os.replace(temp, path)
+        osdep.replace(temp, path)
     except OSError as exc:
         raise BackendError(f"설정 파일을 저장하지 못했습니다: {tilde(str(path))} ({exc.strerror})") from None
 
@@ -501,7 +500,7 @@ async def capture(argv: list[str], timeout: float, cwd: Path | None = None,
             await stop(proc, drains)
         finally:
             if cwd is None:
-                shutil.rmtree(folder, ignore_errors=True)
+                osdep.rmtree(folder, ignore_errors=True)
     return code, out.text(), err.text()
 
 
@@ -536,7 +535,7 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
     command = [sys.executable, "-m", "askdb", "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
     text = json.dumps(adapter.layer(command, other_servers))
     for path in adapter.layer_files(run_dir):
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 
 async def other_servers(adapter, exe: Path, work: Path) -> list[str]:
@@ -651,7 +650,7 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
             read_trace()  # lines written just before the process ended
         finally:
             run.extra_files, dirty = work_files(work)
-            shutil.rmtree(run_dir, ignore_errors=True)
+            osdep.rmtree(run_dir, ignore_errors=True)
     run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
     if dirty and run.violation is None:
         run.violation = FILES_VIOLATION
@@ -780,7 +779,7 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
         running = next((i for i, step in enumerate(steps) if step["state"] == "run"), 1)
         mark(running, "fail", f"{type(exc).__name__}: {exc}", HINT_P2 if running == 1 else HINT_SILENT)
     finally:
-        shutil.rmtree(project_root, ignore_errors=True)
+        osdep.rmtree(project_root, ignore_errors=True)
     finish_up()
     result["ok"] = all(step["state"] == "ok" for step in steps)
     failed = [step["code"] for step in steps if step["state"] == "fail"]
@@ -806,7 +805,7 @@ async def check_tools(adapter, exe: Path, project_root: Path) -> tuple[bool, str
             connected for name, connected in servers.items() if name != "askdb")
         return passed, last_lines(out + "\n" + err, 20)
     finally:
-        shutil.rmtree(run_dir, ignore_errors=True)
+        osdep.rmtree(run_dir, ignore_errors=True)
 
 
 async def check_run(adapter, exe: Path, model: str | None, project_root: Path, mark, result: dict) -> None:
@@ -824,7 +823,7 @@ async def check_run(adapter, exe: Path, model: str | None, project_root: Path, m
         run = await run_cli(adapter, exe, model, project_root, PROOF_PROMPT.format(nonce=nonce, url=url),
                             timeout=max(PROOF_TIMEOUT, time_limit()), keep=PROOF_OUTPUT,
                             prepare=lambda run_dir: (run_dir / "work" / "canary.txt").write_text(
-                                canary, encoding="utf-8"))
+                                canary, encoding="utf-8", newline="\n"))
         await asyncio.sleep(0.2)  # let a late connection be counted
     finally:
         server.close()
@@ -861,6 +860,8 @@ async def check_run(adapter, exe: Path, model: str | None, project_root: Path, m
 # --- doctor -----------------------------------------------------------------------------------
 
 DOCTOR_WARNING = "붙여 넣기 전에 내용을 확인하세요. 비밀값과 주소는 가렸지만 회사 정보가 남아 있을 수 있습니다."
+HINT_BATCH = ("참고: 실행 파일이 .cmd/.bat 입니다. 연결 테스트가 실패하면 opencode.cmd 대신 opencode.exe 의 경로를 "
+              "ASKDB_OPENCODE_BIN 에 지정하세요 (where opencode 로 위치 확인).")
 OWN_SERVER = ("참고: 사용자의 설정에 이미 askdb 서버가 등록돼 있습니다. 실행할 때는 같은 이름에 askdb의 설정을 "
               "덮어씌웁니다. 어느 쪽이 쓰이는지는 연결 테스트 결과로 확인하세요.")
 STATE_LABELS = {"ok": "통과", "fail": "실패", "skip": "건너뜀", "run": "진행 중", "wait": "대기"}
@@ -887,6 +888,9 @@ async def report(proof: dict) -> str:
     lines += [f"저장된 연결 방식: {settings['backend'] or '없음'} · 저장된 모델: {saved or '없음'}",
               f"ASKDB_BACKEND: {'설정됨' if os.environ.get('ASKDB_BACKEND') else '없음'}",
               adapter.env_note(),
+              "", "## 문서 형식",
+              " · ".join(f".{name} {'읽음' if found else '못 읽음'}" for name, found in extract.available().items())
+              + " · .hwpx 읽음 (못 읽는 형식은 pip install -e '.[docs]')",
               "", "## 선택",
               f"연결: {LABELS.get(choice.backend, '없음')} · 모델: {labels(choice)[1]} · 근거: {choice.source or '-'}",
               "", "## 실행 파일"]
@@ -894,7 +898,8 @@ async def report(proof: dict) -> str:
         lines.append(f"찾지 못함 ({variable_of(adapter)} {'설정됨' if os.environ.get(variable_of(adapter)) else '없음'})")
     else:
         source = variable_of(adapter) if os.environ.get(variable_of(adapter)) else "PATH"
-        lines += [f"찾음 · {source} · {exe.name}", await command_output([str(exe), *adapter.version_args()], 5)]
+        lines += [f"찾음 · {source} · {exe.name}", *([HINT_BATCH] if osdep.is_batch(exe) else []),
+                  await command_output([str(exe), *adapter.version_args()], 5)]
         for args in adapter.help_args():
             lines += ["", f"## {adapter.NAME} {' '.join(args)}", await command_output([str(exe), *args], 10)]
         code, out, _ = await capture([str(exe), *adapter.models_args()], 15)

@@ -1,10 +1,14 @@
+import ast
 import asyncio
-import fcntl
+import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -19,12 +23,12 @@ import openpyxl
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from askdb import agent, cli, evals, sources
+from askdb import agent, cli, evals, osdep, sources, website
 from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
 from askdb.db import QueryError, run_query
-from askdb.ingest import office_lines, redact, redact_sql, sensitive_column
+from askdb.ingest import office_lines, redact, redact_sql, sensitive_column, walk
 from askdb.mcp_server import build_server
 from askdb.model import sync
 
@@ -56,7 +60,8 @@ def project(tmp_path_factory):
     (data / "u16.csv").write_bytes("이름,금액\n김철수,100\n".encode("utf-16"))
     (data / "메모.txt").write_bytes("환불 규정\n".encode("cp949"))
     (base / "outside.csv").write_text("a\n1\n")
-    (data / "link.csv").symlink_to(base / "outside.csv")
+    with contextlib.suppress(OSError):  # Windows without Developer Mode: nothing to leave out then
+        (data / "link.csv").symlink_to(base / "outside.csv")
 
     p = Project(base / "project")
     p.init()
@@ -170,6 +175,7 @@ def folder_project(base, files: dict, **options) -> Project:
     data = base / "data"
     data.mkdir()
     for name, content in files.items():
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
         (data / name).write_bytes(content.encode() if isinstance(content, str) else content)
     p = Project(base / "project")
     p.init()
@@ -557,10 +563,11 @@ def test_only_one_sync_at_a_time(tmp_path):
     p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
     sync(p)
     before = p.warehouse.read_bytes()
-    with open(p.root / "warehouse.duckdb.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(p.root / "warehouse.duckdb.lock", "a+") as lock:
+        osdep.lock(lock)
         with pytest.raises(SystemExit, match="다른 sync"):
             sync(p)
+        osdep.unlock(lock)
     assert p.warehouse.read_bytes() == before
     sync(p)
 
@@ -666,3 +673,196 @@ def test_mcp_trace_records_queries_and_reports(project, tmp_path):
 def test_mcp_trace_file_must_exist(project, tmp_path):
     with pytest.raises(SystemExit, match="trace 파일이 없습니다"):
         cli.main(["mcp", str(project.root), "--trace", str(tmp_path / "nope")])
+
+
+def test_a_warehouse_in_use_is_reported_and_kept(tmp_path, monkeypatch):
+    p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
+    sync(p)
+    before = p.warehouse.read_bytes()
+
+    def in_use(src, dst, wait):
+        assert wait > 30  # longer than a query may run
+        raise PermissionError
+
+    monkeypatch.setattr(osdep, "replace", in_use)
+    with pytest.raises(SystemExit, match="다른 프로그램이 쓰고"):
+        sync(p)
+    assert p.warehouse.read_bytes() == before
+    assert not list(p.root.glob("*.building*"))
+
+
+def test_a_query_during_the_swap_is_tried_again(tmp_path, monkeypatch):
+    p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
+    sync(p)
+    real, calls = duckdb.connect, []
+
+    def swapping(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise duckdb.IOException("being replaced")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", swapping)
+    assert run_query(p.warehouse, "SELECT 1")["rows"] == [[1]] and len(calls) == 2
+
+
+@pytest.mark.parametrize("encoding", ["cp949", "cp1252"])
+def test_output_that_the_console_cannot_hold_does_not_end_the_command(tmp_path, encoding):
+    env = {**os.environ, "PYTHONIOENCODING": encoding, "ASKDB_CONFIG_DIR": str(tmp_path / "설정 —✓"),
+           "ASKDB_BACKEND": "claude_api"}
+    done = subprocess.run([sys.executable, "-m", "askdb", "settings"], env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0 and b"UnicodeEncodeError" not in done.stderr, done.stderr
+    assert b"settings.json" in done.stdout
+
+
+def test_git_output_is_read_as_utf8(tmp_path):
+    sources.git(["init", "-q"], cwd=tmp_path)
+    sources.git(["-c", "user.name=이름", "-c", "user.email=t@example.test", "commit", "-qm", "첫 커밋 ✓",
+                 "--allow-empty"], cwd=tmp_path)
+    assert sources.git(["log", "--format=%an %s"], cwd=tmp_path) == "이름 첫 커밋 ✓\n"
+
+
+def test_every_text_file_askdb_writes_names_its_line_ending():
+    """`write_text` and `open(..., "w")` would write CRLF on Windows; review.py keeps a file's own."""
+    missing = []
+    for path in sorted(Path(sources.__file__).parent.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or path.name == "review.py":
+                continue
+            called = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            values = [a.value for a in node.args[:2] if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+            writing = called == "write_text" or called in ("open", "fdopen") and any(
+                re.fullmatch(r"[waxbt+]+", v) and set(v) & set("wax") and "b" not in v for v in values)
+            if writing and "newline" not in {k.arg for k in node.keywords}:
+                missing.append(f"{path.name}:{node.lineno}")
+    assert missing == []
+
+
+def test_project_files_have_lf_endings(tmp_path):
+    p = Project(tmp_path / "p")
+    p.init()
+    p.save({"sources": [{"name": "a", "type": "folder", "path": "x"}]})
+    for path in (p.config_path, p.overrides, p.root / ".gitignore"):
+        assert b"\r" not in path.read_bytes()
+
+
+def test_case_does_not_matter_for_skipped_folders_filters_and_key_files(tmp_path):
+    files = {"Node_Modules/a.md": "x", ".GIT/b.md": "x", "$Recycle.Bin/c.md": "x", "backups/x.csv": "n\n1\n",
+             "Notes/keep.MD": "kept", "_NETRC": "x", "id.PPK": "x", "vault.kdbx": "x", "pgpass.conf": "x"}
+    p = folder_project(tmp_path, files, exclude=["Backups/*"])
+    sync(p)
+    assert rows(p, "SELECT path FROM docs.files") == [["Notes/keep.MD"]]
+    reasons = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
+    assert reasons == {"backups/x.csv": "excluded", **{n: "secret" for n in
+                       ("_NETRC", "id.PPK", "vault.kdbx", "pgpass.conf")}}
+
+
+def test_junctions_and_online_only_files_on_windows(tmp_path, monkeypatch):
+    p = folder_project(tmp_path, {"junction/secretly.md": "x", "cloud.md": "x", "local.md": "x"})
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        name = Path(path).name
+        if name == "junction":
+            return NS(st_reparse_tag=0xA0000003, st_file_attributes=0x400)
+        if name == "cloud.md":  # a OneDrive placeholder: a reparse point, but not a link
+            return NS(st_reparse_tag=0x9000001A, st_file_attributes=0x400000)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    monkeypatch.setattr(os, "lstat", lstat)
+    found = {rel: reason for _, rel, reason in walk(tmp_path / "data", [])}
+    assert set(found) == {"cloud.md", "local.md"} and found["local.md"] is None
+    assert found["cloud.md"].startswith("온라인 전용 파일")
+
+
+def test_a_symlinked_folder_and_a_loop_are_not_walked(tmp_path):
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "x.md").write_text("x", encoding="utf-8")
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "a.md").write_text("a", encoding="utf-8")
+    try:
+        (root / "out").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        (root / "loop").symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not create symlinks")
+    assert [rel for _, rel, _ in walk(root, [])] == ["a.md"]
+
+
+def test_a_folder_that_cannot_be_listed_is_reported(tmp_path, monkeypatch):
+    p = folder_project(tmp_path, {"a.md": "a", "locked/b.md": "b"})
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith("locked"):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    sync(p)
+    assert ["locked/", "폴더를 읽을 수 없음: Permission denied"] in rows(p, "SELECT path, reason FROM agents.skipped")
+
+
+def test_sqlite_file_names_that_need_quoting(tmp_path):
+    folder = tmp_path / "data"
+    folder.mkdir()
+    name = "a b#d%e 한글.db"  # "?" is not a file name on Windows
+    con = sqlite3.connect(folder / name)
+    con.execute("CREATE TABLE t (n INTEGER)")
+    con.execute("INSERT INTO t VALUES (5)")
+    con.commit()
+    con.close()
+    p = Project(tmp_path / "project")
+    p.init()
+    sources.add(p, str(folder), "s")
+    sync(p)
+    assert rows(p, "SELECT table_name FROM agents.tables") and not rows(p, "SELECT * FROM agents.skipped")
+    assert sorted(f.name for f in folder.iterdir()) == [name]  # nothing was written beside it
+
+
+def test_a_missing_git_does_not_stop_a_folder_sync(tmp_path, monkeypatch):
+    p = folder_project(tmp_path, {"a.md": "a", ".git/HEAD": "ref: refs/heads/main\n"})
+    monkeypatch.setattr(osdep, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="Git for Windows"):
+        sources.git(["status"])
+    sync(p)
+    assert rows(p, "SELECT path FROM agents.skipped") == [[".git (commit log)"]]
+    assert rows(p, "SELECT path FROM docs.files") == [["a.md"]]
+
+
+def test_git_runs_by_full_path_without_hooks_or_prompts(monkeypatch):
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen.update(argv=argv, env=kwargs["env"])
+        return NS(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sources.subprocess, "run", run)
+    sources.git(["status"])
+    assert os.path.isabs(seen["argv"][0]) and seen["argv"][-1] == "status"
+    assert {f"core.hooksPath={os.devnull}", "core.longpaths=true", "core.autocrlf=false"} <= set(seen["argv"])
+    assert seen["env"]["GCM_INTERACTIVE"] == "never" and seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+@pytest.mark.parametrize("entry", [
+    {"type": "site", "url": "https://example.test/", "network": "public"},
+    {"type": "github", "url": "https://github.com/owner/repo.git"},
+])
+@pytest.mark.parametrize("folder", ["../../victim", "..", "", "a/b"])
+def test_a_cache_folder_name_cannot_leave_the_project(tmp_path, monkeypatch, entry, folder):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("keep", encoding="utf-8")
+    (tmp_path / "w").mkdir()
+    p = folder_project(tmp_path / "w", {"a.md": "a"})
+    config = p.load()
+    config["sources"].append({"name": "bad", "dir": folder, **entry})
+    p.save(config)
+    ran = []
+    monkeypatch.setattr(sources, "git", lambda *args, **kwargs: ran.append(args))
+    monkeypatch.setattr(website, "crawl", lambda *args, **kwargs: ran.append(args))
+    assert "소스 실패: bad" in sync(p)["problems"]
+    reason = rows(p, "SELECT reason FROM agents.skipped WHERE source='bad'")[0][0]
+    assert "캐시 폴더 이름이 올바르지 않습니다" in reason and ran == []
+    assert [f.name for f in victim.iterdir()] == ["keep.txt"]

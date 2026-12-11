@@ -93,5 +93,5 @@ def write_report(project: Project, question: str, answer) -> Path:
     page = re.sub("|".join(parts), lambda m: parts[m.group()], PAGE)  # single pass
     project.artifacts.mkdir(parents=True, exist_ok=True)
     path = project.artifacts / f"{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}.html"
-    path.write_text(page, encoding="utf-8")
+    path.write_text(page, encoding="utf-8", newline="\n")
     return path

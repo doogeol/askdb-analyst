@@ -6,13 +6,14 @@ import contextlib
 import datetime as dt
 import hmac
 import json
+import mimetypes
 import os
 import re
 import secrets
-import signal
 import socket
 import sys
 import traceback
+import unicodedata
 import uuid
 import webbrowser
 from dataclasses import dataclass, field
@@ -31,16 +32,15 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import agent, backends, osdep, review, sources
+from . import agent, backends, osdep, review, sources, website
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
 
 STATIC = Path(__file__).parent / "static"
 PROJECT_ID = re.compile(r"[A-Za-z0-9가-힣_-]{1,64}")
-# Folders that may never become a source (nor anything inside them).
-BLOCKED = ("~/.ssh", "~/.aws", "~/.gnupg", "~/.config", "~/Library",
-           "/etc", "/System", "/Library", "/private/etc")
+# Names Windows reserves for devices: a project folder must be able to move between machines.
+RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
 MAX_BODY, MAX_ROWS, KEEP_EVENTS, KEEP_ENTRIES = 65536, 500, 50, 30
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -189,6 +189,16 @@ def patterns(data: dict, key: str) -> list[str] | None:
     return [v.strip() for v in value if v.strip()] or None
 
 
+def nfc(name: str) -> str:
+    """macOS may list a Hangul folder name decomposed."""
+    return unicodedata.normalize("NFC", name)
+
+
+def is_root(path: Path) -> bool:
+    """`/`, `C:\\` or a share's top folder."""
+    return path == type(path)(path.anchor)
+
+
 def folder_target(target: str) -> str:
     path = Path(target).expanduser()
     if not path.is_absolute():
@@ -196,14 +206,14 @@ def folder_target(target: str) -> str:
     path = path.resolve()
     if not path.is_dir():
         raise ApiError(400, f"폴더가 없습니다: {path}")
-    # samefile also catches another spelling of the same folder on a case-insensitive disk.
+    # `same` also catches another spelling of the same folder on a case-insensitive disk.
     chain = [path, *path.parents]
     home = Path.home().resolve()
-    blocked = [root for root in (Path(b).expanduser().resolve() for b in BLOCKED) if root.exists()]
-    if (path == Path("/") or any(path.samefile(p) for p in [home, *home.parents])
-            or any(part.samefile(root) for part in chain for root in blocked)
+    blocked = osdep.blocked_roots()
+    if (is_root(path) or any(osdep.same(path, p) for p in [home, *home.parents])
+            or any(osdep.same(part, root) for part in chain for root in blocked)
             # a folder that contains a blocked root would ingest it
-            or any(path.samefile(above) for root in blocked for above in root.parents)):
+            or any(osdep.same(path, above) for root in blocked for above in root.parents)):
         raise ApiError(400, f"대상으로 쓸 수 없는 폴더입니다: {path}")
     return str(path)
 
@@ -215,6 +225,16 @@ def github_target(target: str) -> str:
         raise ApiError(400, "GitHub 저장소(owner/repo 또는 URL)가 아닙니다.")
     prefix = "git@github.com:" if target.startswith("git@") else "https://github.com/"
     return f"{prefix}{match['owner']}/{match['repo']}"
+
+
+def site_target(target: str) -> str:
+    try:
+        url = website.normalize(target.strip())
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    if sources.GITHUB.match(url):  # `add` would register it as a repository
+        raise ApiError(400, "GitHub 저장소는 type github 로 추가하세요.")
+    return url
 
 
 def warehouse_state(project: Project) -> dict:
@@ -236,7 +256,7 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
         proc = hub.proc = await asyncio.create_subprocess_exec(
             *sync_command(project.root, pull), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            start_new_session=True, env={**env, "PYTHONIOENCODING": "utf-8"}, limit=2**24)
+            env={**env, "PYTHONIOENCODING": "utf-8"}, limit=2**24, **osdep.group_options())
 
         async def drain():
             while chunk := await proc.stderr.read(4096):
@@ -269,9 +289,8 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         traceback.print_exc()
         state["error"] = f"내부 오류: {type(exc).__name__}"
     finally:
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+        if proc is not None:
+            osdep.kill_tree(proc.pid, proc.returncode is None)
         state["running"] = False
         hub.busy = hub.proc = None
 
@@ -318,19 +337,31 @@ async def run_ask(project: Project, hub: Hub, choice: backends.Choice) -> None:
 
 
 def create_app(workspace: Path, port: int, token: str) -> Starlette:
+    # Windows takes these from the registry; with `.js` as text/plain and `nosniff` the page stays blank.
+    mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("text/css", ".css")
     workspace = Path(workspace).expanduser().resolve()
     hubs: dict[str, Hub] = {}
     cookie = f"askdb_{port}"
     # The one connection test, shared by all projects.
     test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None}
 
-    def is_project(root: Path) -> bool:
-        return (PROJECT_ID.fullmatch(root.name) is not None and root.resolve().parent == workspace
-                and (root / "project.yaml").is_file())
+    def listed() -> set[str]:
+        try:
+            return {nfc(name) for name in os.listdir(workspace)}
+        except OSError:
+            return set()
+
+    def is_project(root: Path, names: set[str]) -> bool:
+        """`names` is what the workspace lists: on a case-insensitive disk `SHOP` opens `shop`
+        too, which would give one project two Hubs."""
+        name = nfc(root.name)
+        return (PROJECT_ID.fullmatch(name) is not None and name in names
+                and root.resolve().parent == workspace and (root / "project.yaml").is_file())
 
     def open_project(request: Request) -> tuple[str, Project, Hub]:
-        name = request.path_params["id"]
-        if not (PROJECT_ID.fullmatch(name) and is_project(workspace / name)):
+        name = nfc(request.path_params["id"])
+        if not (PROJECT_ID.fullmatch(name) and is_project(workspace / name, listed())):
             raise ApiError(404, "없는 프로젝트입니다.", "not_found")
         return name, Project(workspace / name), hubs.setdefault(name, Hub())
 
@@ -362,19 +393,20 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         return HTMLResponse(NO_SESSION_PAGE)
 
     def summary(root: Path) -> dict:
-        project, hub = Project(root), hubs.get(root.name)
+        project, hub = Project(root), hubs.get(nfc(root.name))
         try:
             count = len(project.load()["sources"])
         except Exception:  # one damaged project.yaml must not hide the others
             count = 0
         state = warehouse_state(project)
-        return {"id": root.name, "sources": count, "synced_at": state["synced_at"], "stale": state["stale"],
+        return {"id": nfc(root.name), "sources": count, "synced_at": state["synced_at"], "stale": state["stale"],
                 "busy": hub.busy if hub else None}
 
     @api
     async def status(request):
         _, _, ai = await blocking(backends.current)
-        found = sorted(p for p in workspace.iterdir() if is_project(p)) if workspace.is_dir() else []
+        names = listed()
+        found = sorted(p for p in workspace.iterdir() if is_project(p, names)) if workspace.is_dir() else []
         return {"workspace": str(workspace), "projects": [summary(p) for p in found], "ai": ai}
 
     @api
@@ -382,6 +414,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         name = (await body(request)).get("name")
         if not (isinstance(name, str) and PROJECT_ID.fullmatch(name)):
             raise ApiError(400, "프로젝트 이름은 영문·숫자·한글·_·- 로 1~64자여야 합니다.", "bad_name")
+        if name.lower() in RESERVED:
+            raise ApiError(400, "Windows에서 쓸 수 없는 이름입니다.", "bad_name")
         if os.path.lexists(workspace / name):
             raise ApiError(409, "같은 이름이 이미 있습니다.", "exists")
         workspace.mkdir(parents=True, exist_ok=True)
@@ -404,15 +438,23 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         _, project, hub = open_project(request)
         data = await body(request)
         kind, target = data.get("type"), string(data, "target", 1000)
-        if kind not in ("folder", "github"):
-            raise ApiError(400, "type 은 folder 또는 github 입니다.")
+        if kind not in ("folder", "github", "site"):
+            raise ApiError(400, "type 은 folder, github, site 중 하나입니다.")
         name = string(data, "name", 64, optional=True).strip() or None
         include, exclude = patterns(data, "include"), patterns(data, "exclude")
         verify = boolean(data, "verify", True)
-        target = folder_target(target) if kind == "folder" else github_target(target)
+        max_pages = None
+        if kind == "site":
+            if include:
+                raise ApiError(400, "웹사이트에는 include 를 쓸 수 없습니다.")
+            max_pages = data.get("max_pages", 50)
+            if type(max_pages) is not int or not 1 <= max_pages <= 500:
+                raise ApiError(400, "max_pages 는 1에서 500 사이의 정수입니다.")
+        target = {"folder": folder_target, "github": github_target, "site": site_target}[kind](target)
         async with hub.edit:
             idle_for_edit(hub)
-            entry = await blocking(sources.add, project, target, name, exclude, include, verify=verify)
+            entry = await blocking(sources.add, project, target, name, exclude, include, verify=verify,
+                                   max_pages=max_pages)
         return {"source": entry}, 201
 
     @api
@@ -623,6 +665,7 @@ def listen(port: int) -> socket.socket:
     for candidate in range(port, port + 11):
         sock = socket.socket(socket.AF_INET)
         try:
+            osdep.claim_port(sock)
             sock.bind(("127.0.0.1", candidate))
         except (OSError, OverflowError):
             sock.close()
@@ -643,6 +686,7 @@ def serve(workspace: Path, port: int = 8765, open_browser: bool = True) -> None:
     print(f"askdb 웹: {url}\n종료: Ctrl+C", flush=True)
     if open_browser:
         webbrowser.open(url)
+    # No `reload` or `workers`: with them uvicorn's loop on Windows cannot start child processes.
     config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
     with contextlib.suppress(KeyboardInterrupt):  # uvicorn re-raises Ctrl+C after shutting down
         uvicorn.Server(config).run(sockets=[sock])

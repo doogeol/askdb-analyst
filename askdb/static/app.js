@@ -3,7 +3,7 @@
 const MODE_KEY = "askdb.mode";
 const $ = (id) => document.getElementById(id);
 const wide = matchMedia("(min-width: 1024px)");
-const STAGES = { pull: "소스 가져오기", load: "파일 적재", model: "모델·프로파일 생성", swap: "웨어하우스 교체", done: "완료", log: "로그" };
+const STAGES = { pull: "소스 가져오기", crawl: "사이트 수집", load: "파일 적재", model: "모델·프로파일 생성", swap: "웨어하우스 교체", done: "완료", log: "로그" };
 const VIEWS = ["sources", "chat", "review", "sql"];
 const STEP_STATES = { wait: "대기", run: "진행 중", ok: "통과", fail: "실패", skip: "건너뜀" };
 
@@ -110,7 +110,7 @@ async function openProject(id) {
   state.creating = false;
   resetProject();
   for (const form of ["add", "new-form"]) $(form).reset();
-  $("verify-row").hidden = true;
+  typeChanged("folder");
   $("question").value = $("sql").value = "";
   paint();
   if (!id) return;
@@ -281,12 +281,21 @@ async function sourcesChanged() {
   paintSources();
 }
 
+function typeChanged(kind) {
+  $("verify-row").hidden = kind === "folder";
+  $("site-row").hidden = $("site-note").hidden = kind !== "site";
+  $("include-row").hidden = kind === "site";
+}
+
 function paintSources() {
   const sources = state.project ? state.project.sources : [];
   fill("source-list", !sources.length && h("p", { class: "muted" }, "아직 대상이 없습니다. 추가한 뒤 동기화하세요."),
     sources.map((s) => h("div", { class: "box source" },
-      h("strong", null, s.name), " ", h("span", { class: "badge" }, s.type === "folder" ? "폴더" : "GitHub"),
+      h("strong", null, s.name), " ",
+      h("span", { class: "badge" }, { folder: "폴더", github: "GitHub", site: "웹사이트" }[s.type] || s.type),
       h("p", null, s.path || s.url),
+      s.type === "site" && h("p", { class: "muted" },
+        `${s.max_pages === 1 ? "이 페이지만" : `최대 ${s.max_pages}쪽`}${s.network === "private" ? " · 내부망" : ""}`),
       s.include && h("p", { class: "muted" }, `포함: ${[].concat(s.include).join(", ")}`),
       s.exclude && h("p", { class: "muted" }, `제외: ${[].concat(s.exclude).join(", ")}`),
       button("제거", async () => {
@@ -311,12 +320,17 @@ function paintProgress() {
   state.pull = last("pull") || state.pull;
   const now = events.filter((e) => e.stage !== "log").pop();
   const files = last("load");
+  const pages = last("crawl");
+  const crawling = sync.running && now && now.stage === "crawl";
   const logs = events.filter((e) => e.stage === "log").slice(-5);
   fill("progress",
     h("p", null, sync.running ? `진행 중: ${now ? STAGES[now.stage] || now.stage : "시작"}` :
       sync.cancelled ? "중지했습니다." : sync.error ? "실패했습니다." : "완료했습니다."),
     sync.running && state.pull && h("p", { class: "muted" }, `소스 ${state.pull.i}/${state.pull.n} (${state.pull.source})`),
-    sync.running && files && [
+    crawling && [
+      h("p", { class: "muted" }, `페이지 ${pages.done}/최대 ${pages.total} (${pages.source})`),
+      h("progress", { value: pages.done, max: Math.max(1, pages.total) })],
+    sync.running && !crawling && files && [
       h("p", { class: "muted" }, `파일 ${files.done}/${files.total}`),
       h("progress", { value: files.done, max: Math.max(1, files.total) })],
     logs.length > 0 && h("pre", null, logs.map((e) => e.message).join("\n")),
@@ -583,19 +597,21 @@ function listen() {
     });
   });
   $("add").addEventListener("change", (e) => {
-    if (e.target.name === "type") $("verify-row").hidden = e.target.value !== "github";
+    if (e.target.name === "type") typeChanged(e.target.value);
   });
   $("add").addEventListener("submit", (e) => {
     e.preventDefault();
     const form = e.target, fields = form.elements;
     const list = (text) => text.split(",").map((p) => p.trim()).filter(Boolean);
     act(e.submitter, async () => {
+      const site = fields.type.value === "site";
       await api(`${base()}/sources`, "POST", {
         type: fields.type.value, target: fields.target.value.trim(), name: fields.name.value.trim(),
-        include: list(fields.include.value), exclude: list(fields.exclude.value), verify: fields.verify.checked,
+        exclude: list(fields.exclude.value), verify: fields.verify.checked,
+        ...(site ? { max_pages: Number(fields.max_pages.value) } : { include: list(fields.include.value) }),
       });
       form.reset();
-      $("verify-row").hidden = true;
+      typeChanged("folder");
       await sourcesChanged();
     });
   });

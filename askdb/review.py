@@ -11,6 +11,7 @@ import tempfile
 
 import yaml
 
+from . import osdep
 from .config import Project
 from .db import run_query
 
@@ -216,7 +217,7 @@ def commit(project: Project, splice, expected: dict, snippet: str) -> str:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
             out.write(new)
         os.chmod(temp, path.stat().st_mode & 0o7777)
-        os.replace(temp, path)
+        osdep.replace(temp, path)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)

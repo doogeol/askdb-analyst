@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.xlsx binary
+*.parquet binary
+*.duckdb binary
+*.db binary
+*.sqlite binary
+*.png binary

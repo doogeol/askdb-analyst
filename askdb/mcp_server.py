@@ -30,7 +30,7 @@ class Chart(TypedDict):
 
 def record(trace: Path, event: dict) -> None:
     """One line of the run's trace. It holds SQL and the report, never result rows."""
-    with open(trace, "a", encoding="utf-8") as file:
+    with open(trace, "a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 

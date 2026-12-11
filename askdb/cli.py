@@ -71,12 +71,15 @@ def main(argv: list[str] | None = None) -> None:
         return p
 
     command("init", "새 프로젝트 만들기")
-    p = command("add", "대상 추가: 로컬 폴더 또는 GitHub 저장소")
+    p = command("add", "대상 추가: 로컬 폴더, GitHub 저장소 또는 웹사이트")
     p.add_argument("target")
     p.add_argument("--name")
     p.add_argument("--exclude", action="append", help="제외할 파일 패턴(반복 가능)")
     p.add_argument("--include", action="append", help="이 패턴의 파일만 적재(반복 가능)")
-    p.add_argument("--no-verify", action="store_true", help="GitHub 저장소 접근 확인 생략")
+    p.add_argument("--no-verify", action="store_true", help="GitHub 저장소·웹사이트 접근 확인 생략")
+    pages = p.add_mutually_exclusive_group()
+    pages.add_argument("--max-pages", type=int, help="웹사이트에서 모을 최대 페이지 수 (1~500, 기본 50)")
+    pages.add_argument("--single", dest="max_pages", action="store_const", const=1, help="웹사이트의 이 페이지만")
     p = command("sync", "대상을 웨어하우스로 복제·정제")
     p.add_argument("--no-pull", action="store_true")
     p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
@@ -98,13 +101,21 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
     p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")
     p.add_argument("--no-model", action="store_true", help="모델에 아무것도 보내지 않음")
+    p.add_argument("--output", metavar="FILE", help="결과를 UTF-8 파일로 저장 (Windows PowerShell 에서 권장)")
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
     args = parser.parse_args(argv)
     if args.command == "doctor":
         text, ok = backends.doctor(not args.no_model)
-        print(text, end="")
+        if args.output:
+            try:
+                Path(args.output).write_text(text, encoding="utf-8", newline="\n")
+            except OSError as exc:
+                sys.exit(f"진단 결과를 저장하지 못했습니다: {args.output} ({exc.strerror})")
+            print(f"진단 결과를 저장했습니다: {args.output}")
+        else:
+            print(text, end="")
         sys.exit(0 if ok else 1)
     if args.command == "settings":
         settings_command(args.backend, args.model)
@@ -121,7 +132,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"프로젝트를 만들었습니다: {project.root}")
     elif args.command == "add":
         entry = sources.add(project, args.target, args.name, args.exclude, args.include,
-                            verify=not args.no_verify)
+                            verify=not args.no_verify, max_pages=args.max_pages)
+        if entry.get("network") == "private":
+            print("내부망 주소로 확인했습니다. 이 호스트 밖으로는 나가지 않습니다.")
         print(f"추가: {entry}\n이제 `askdb sync {args.project}` 를 실행하세요.")
     elif args.command == "sync":
         from .model import sync

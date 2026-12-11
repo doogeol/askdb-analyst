@@ -323,6 +323,8 @@ def test_pdf_pages_and_notes(tmp_path, monkeypatch):
     text, notes = read(tmp_path, "a.pdf", b"%PDF")
     assert text == f"## 1쪽\n{words}\n## 3쪽\n{words}\n## 4쪽\n- 4 -"
     assert notes == ["5쪽 중 2쪽은 글자가 없습니다(이미지)", "5쪽 중 1쪽은 읽지 못했습니다"]
+    use([])
+    assert refused(tmp_path, "a.pdf", b"%PDF") == "페이지가 없는 PDF입니다"
     use(["", "  1  "])
     assert refused(tmp_path, "a.pdf", b"%PDF").startswith("스캔한(이미지) PDF")
     use([ValueError("x")])

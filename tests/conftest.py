@@ -8,9 +8,21 @@ from pathlib import Path
 
 import pytest
 
-from askdb import backends
+from askdb import backends, osdep
 
 FAKE = Path(__file__).parent / "fakes" / "fake_opencode.py"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def temporary_folders_may_be_sources(tmp_path_factory):
+    """On Windows the temporary folder is under AppData, which may not become a source.
+    Session-wide, because module fixtures add sources too."""
+    with pytest.MonkeyPatch.context() as patch:
+        if os.name == "nt":
+            blocked, temp = osdep.blocked_roots, tmp_path_factory.getbasetemp().resolve()
+            patch.setattr(osdep, "blocked_roots",
+                          lambda: [root for root in blocked() if not temp.is_relative_to(root)])
+        yield
 
 
 @pytest.fixture(autouse=True)

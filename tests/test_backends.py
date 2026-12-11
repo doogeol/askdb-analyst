@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import agent, backends, cli, cli_opencode, evals, osdep, sources
+from askdb import agent, backends, cli, cli_opencode, evals, extract, osdep, sources
 from askdb.config import Project
 from askdb.model import sync
 from conftest import gone
@@ -604,3 +604,24 @@ def test_the_connection_test_waits_as_long_as_a_question(fake_cli, monkeypatch, 
 
     monkeypatch.setattr(backends, "run_cli", spy)
     assert prove()["ok"] and seen == [expected]
+
+
+def test_doctor_can_write_a_utf8_file(fake_cli, capsys, tmp_path):
+    target = tmp_path / "doctor 결과.txt"
+    out, code = doctor(capsys, "--no-model", "--output", str(target))
+    assert code == 0 and out == f"진단 결과를 저장했습니다: {target}\n"
+    data = target.read_bytes()
+    assert "## 설정" in data.decode("utf-8") and b"\r" not in data
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_doctor_hints_at_the_exe_for_a_batch_file(fake_cli, capsys, monkeypatch, batch):
+    monkeypatch.setattr(osdep, "is_batch", lambda path: batch)
+    text, _ = doctor(capsys, "--no-model")
+    assert ("where opencode" in text) is batch
+
+
+def test_doctor_says_which_documents_can_be_read(capsys, monkeypatch):
+    monkeypatch.setattr(extract, "available", lambda: {"pdf": True, "hwp": False})
+    text, _ = doctor(capsys, "--no-model")
+    assert ".pdf 읽음 · .hwp 못 읽음 · .hwpx 읽음" in text

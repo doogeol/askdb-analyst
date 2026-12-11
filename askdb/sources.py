@@ -8,23 +8,39 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import osdep
 from .config import Project, slug
 
 GITHUB = re.compile(
     r"^(?:https://github\.com/|git@github\.com:)?(?P<owner>[A-Za-z0-9][\w-]*)/"
     r"(?P<repo>[A-Za-z0-9_.][\w.-]*?)(?:\.git)?/?$")
 
+WINDOWS_PATH = re.compile(r"[A-Za-z]:[\\/]|\\\\")  # C:\... or \\server\share
+
 # Never let a repository's own config run programs while we read it.
-SAFE_GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+SAFE_GIT = ["-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
             "-c", "protocol.ext.allow=never",
-            "-c", "log.showSignature=false"]
+            "-c", "log.showSignature=false",
+            # Deep repositories on Windows; and the committed bytes, so documents hash alike everywhere.
+            "-c", "core.longpaths=true", "-c", "core.autocrlf=false"]
+NO_GIT = "git을 찾지 못했습니다. Windows는 Git for Windows를 설치하세요."
+
+
+class GitMissing(RuntimeError):
+    pass
 
 
 def git(args: list[str], cwd: Path | None = None, timeout: float = 600) -> str:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    # GCM_INTERACTIVE: a background sync must not open Git Credential Manager's sign-in window.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    executable = osdep.which("git")  # a full path: Windows would run a git.exe in the current folder
+    if not executable:
+        raise GitMissing(NO_GIT)
     try:
-        done = subprocess.run(SAFE_GIT + args, cwd=cwd, env=env, capture_output=True,
-                              text=True, errors="replace", timeout=timeout)
+        done = subprocess.run([executable, *SAFE_GIT, *args], cwd=cwd, env=env, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        raise GitMissing(NO_GIT) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"git {args[0]} 시간 초과({timeout}초)") from None
     if done.returncode != 0:
@@ -45,7 +61,8 @@ def add(project: Project, target: str, name: str | None = None,
     if not site and not local.is_dir() and not target.startswith(
             ("https://github.com/", "git@github.com:")):
         # `data/sales` also reads as owner/repo; a mistyped path must not become a repository.
-        if target.startswith(("/", ".", "~")) or Path(target.split("/")[0]).is_dir():
+        if (target.startswith(("/", ".", "~")) or WINDOWS_PATH.match(target)
+                or Path(target.split("/")[0]).is_dir()):
             raise SystemExit(f"폴더가 없습니다: {target}  "
                              "(GitHub 저장소라면 https://github.com/owner/repo 형식으로 적으세요)")
     if site:
@@ -97,7 +114,7 @@ def _site(target: str, verify: bool, max_pages: int) -> tuple[dict, str]:
         host = parts.hostname
         # DNS only, even without verification: records whether this is an intranet host.
         network = website.probe(host, parts.port or (443 if parts.scheme == "https" else 80))
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, website.Unresolvable) as exc:
         raise SystemExit(str(exc)) from None
     if verify:
         try:
@@ -129,14 +146,19 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
         if not path.is_dir():
             raise RuntimeError(f"폴더가 없습니다: {path}")
         return path
+    # project.yaml may come from someone else, and the cache folder is removed, reset and renamed.
+    folder = str(source.get("dir", ""))
+    pattern = r"[\w-]+" if source["type"] == "site" else r"[\w][\w.-]*"
+    if not re.fullmatch(pattern, folder) or ".." in folder:
+        raise RuntimeError(f"캐시 폴더 이름이 올바르지 않습니다: {folder}")
     if source["type"] == "site":
         from . import website
 
-        target = project.sites / source["dir"]
+        target = project.sites / folder
         if pull or not (target / "pages.csv").is_file():
             website.crawl(source, target, progress, report)
         return target
-    target = project.repos / source["dir"]
+    target = project.repos / folder
     if not target.exists():
         project.repos.mkdir(parents=True, exist_ok=True)
         git(["clone", "--depth", "2000", "--no-recurse-submodules", "--",
@@ -155,6 +177,8 @@ def commits(root: Path, limit: int = 5000) -> list[dict]:
     try:
         out = git(["log", f"-n{limit}", "--no-ext-diff", "--no-textconv", "--numstat",
                    "--date=iso-strict", "--pretty=format:%x1e%H%x1f%an%x1f%ad%x1f%s"], cwd=root)
+    except GitMissing:
+        raise  # worth telling the user; any other failure just means no history
     except RuntimeError:
         return []
     rows = []

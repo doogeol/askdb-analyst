@@ -23,15 +23,17 @@ from pathlib import Path
 
 import duckdb
 
-from . import extract, sources
+from . import extract, osdep, sources
 from .config import Project, slug
 from .extract import office_lines
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
-             "target", ".next", ".cache", ".tmp", ".ssh", ".aws", ".gnupg"}
+             "target", ".next", ".cache", ".tmp", ".ssh", ".aws", ".gnupg",
+             "$recycle.bin", "system volume information"}  # compared in lower case
 SECRET_FILES = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*",
                 "id_ed25519*", "*credential*", "*secret*", "*token*.json", "*.keychain*",
-                ".netrc", ".npmrc", ".pypirc"]
+                ".netrc", ".npmrc", ".pypirc", "_netrc", ".git-credentials", "*.ppk", "*.kdbx",
+                "*.ovpn", "*.jks", "*.keystore", "*.p8", ".pgpass", "pgpass.conf"]
 SENSITIVE_KOREAN = ("비밀번호", "주민번호", "주민등록번호")
 SENSITIVE_SEGMENTS = {"password", "passwd", "pwd", "passphrase", "secret", "ssn", "rrn", "apikey",
                       "accesskey", "privatekey", "jumin"}
@@ -123,7 +125,9 @@ def decode_text(raw: bytes) -> tuple[str, str | None]:
 
 
 def matches(rel: str, name: str, patterns: list[str]) -> bool:
-    return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in patterns)
+    """Case is ignored on every OS (plain `fnmatch` would do that on Windows only)."""
+    rel, name = rel.lower(), name.lower()
+    return any(fnmatch.fnmatchcase(rel, p.lower()) or fnmatch.fnmatchcase(name, p.lower()) for p in patterns)
 
 
 def office_text(path: Path) -> str | None:
@@ -149,18 +153,34 @@ def office_text(path: Path) -> str | None:
     return "\n".join(parts)[:MAX_TEXT]
 
 
-def walk(root: Path, exclude: list[str]):
-    for folder, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".git"))
+def walk(root: Path, exclude: list[str], unreadable: list | None = None):
+    """(path, relative path, why not to load it or None). Links are not followed; folders that
+    cannot be listed are added to `unreadable` as (relative path, reason)."""
+    def failed(exc: OSError) -> None:
+        if unreadable is not None:
+            folder = Path(exc.filename) if exc.filename else root
+            unreadable.append((f"{folder.relative_to(root).as_posix()}/", f"폴더를 읽을 수 없음: {exc.strerror}"))
+
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=failed):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP_DIRS and not d.lower().startswith(".git")
+                         and not osdep.is_link(Path(folder) / d))
         for name in sorted(files):
             path = Path(folder) / name
             rel = path.relative_to(root).as_posix()
-            if path.is_symlink() or not path.is_file():
+            if osdep.is_link(path):
                 continue
-            if any(fnmatch.fnmatch(name.lower(), p) for p in SECRET_FILES):
+            try:
+                if not path.is_file():
+                    continue
+            except OSError as exc:  # a folder that can be listed but not entered
+                yield path, rel, osdep.describe(exc, path)
+                continue
+            if any(fnmatch.fnmatchcase(name.lower(), p) for p in SECRET_FILES):
                 yield path, rel, "secret"
             elif matches(rel, name, exclude):
                 yield path, rel, "excluded"
+            elif osdep.online_only(path):
+                yield path, rel, "온라인 전용 파일(OneDrive 등): '항상 이 장치에 유지'로 바꾸면 가져옵니다"
             else:
                 yield path, rel, None
 
@@ -317,7 +337,7 @@ class Loader:
             return
         path = self.tmp / "rows.ndjson"
         count = 0
-        with path.open("w", encoding="utf-8") as out:
+        with path.open("w", encoding="utf-8", newline="\n") as out:
             for row in rows:
                 out.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False,
                                      default=jsonable) + "\n")
@@ -332,7 +352,7 @@ class Loader:
             self.register(table, source, origin)
 
     def sqlite(self, source: str, path: Path, rel: str, stem: str) -> None:
-        lite = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        lite = sqlite3.connect(osdep.sqlite_uri(path), uri=True)
         lite.text_factory = lambda b: b.decode("utf-8", "replace")
         try:
             names = [r[0] for r in lite.execute(
@@ -465,7 +485,8 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     configured = project.load()["sources"]
     if not configured:
         raise SystemExit("대상이 없습니다. `askdb add <프로젝트> <폴더 | owner/repo>` 로 추가하세요.")
-    with tempfile.TemporaryDirectory() as tmp:
+    # A scanner holding a temporary file on Windows must not fail a finished sync.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         loader = Loader(con, Path(tmp))
         errors = []
         for position, source in enumerate(configured, 1):
@@ -490,9 +511,12 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
             exclude = [] if site else list(source.get("exclude", []))
             if project.root.is_relative_to(root.resolve()):  # never ingest our own outputs
                 exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
+            unreadable: list[tuple[str, str]] = []
             # A page called secrets-guide is a title, not a key file; its text is still redacted.
             entries = [(path, rel, None if site and reason == "secret" else reason)
-                       for path, rel, reason in walk(root, exclude)]
+                       for path, rel, reason in walk(root, exclude, unreadable)]
+            for rel, reason in unreadable:
+                report(rel, reason)
             include = source.get("include")
             if include:
                 wanted = [e for e in entries if matches(e[1], e[0].name, include)]
@@ -521,9 +545,13 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
                     loader.file(name, path, rel, ambiguous)
                 except Exception as exc:  # one bad file must not stop the sync
                     loader.skipped.append({"source": name, "path": rel,
-                                           "reason": f"읽기 실패: {type(exc).__name__}: {exc}"[:250]})
+                                           "reason": osdep.describe(exc, path)[:250]})
             loaded(len(entries))
-            history = sources.commits(root)
+            try:
+                history = sources.commits(root)
+            except sources.GitMissing as exc:
+                history = []
+                report(".git (commit log)", str(exc))
             if history:
                 loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
                                  list(history[0]), (list(r.values()) for r in history),

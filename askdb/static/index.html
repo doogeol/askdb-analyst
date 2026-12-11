@@ -53,11 +53,14 @@
           <div class="row">
             <label><input type="radio" name="type" value="folder" checked> 폴더</label>
             <label><input type="radio" name="type" value="github"> GitHub</label>
+            <label><input type="radio" name="type" value="site"> 웹사이트</label>
           </div>
-          <label>대상 <input name="target" required maxlength="1000" autocomplete="off" placeholder="/절대/경로 또는 owner/repo"></label>
+          <label>대상 <input name="target" required maxlength="1000" autocomplete="off" placeholder="/절대/경로, owner/repo 또는 웹 주소"></label>
           <label>이름 (선택) <input name="name" maxlength="64" autocomplete="off"></label>
-          <label>포함 패턴 (쉼표로 구분) <input name="include" autocomplete="off" placeholder="*.csv, docs/*"></label>
+          <label id="include-row">포함 패턴 (쉼표로 구분) <input name="include" autocomplete="off" placeholder="*.csv, docs/*"></label>
           <label>제외 패턴 (쉼표로 구분) <input name="exclude" autocomplete="off" placeholder="backups/*"></label>
+          <label id="site-row" hidden>최대 페이지 수 (1이면 이 페이지만) <input type="number" name="max_pages" min="1" max="500" value="50"></label>
+          <p id="site-note" class="muted" hidden>같은 주소(호스트) 안의 하위 페이지만 수집합니다. 로그인이 필요한 사이트와 JavaScript로 그리는 화면은 지원하지 않습니다.</p>
           <label id="verify-row" hidden><input type="checkbox" name="verify" checked> 접근 확인</label>
           <button type="submit" class="primary">추가</button>
         </form>

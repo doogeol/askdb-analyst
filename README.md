@@ -49,11 +49,56 @@ examples/shop/             샘플 데이터·검수본·평가 셋
 
 ## 2. 설치와 샘플 실행
 
-Python 3.11 이상.
+Python 3.11 이상과 Git이 필요합니다. 아래 설치는 저장소 폴더에서 한 번만 합니다.
+
+### macOS
+
+Python은 python.org 설치 프로그램이나 `brew install python@3.12`, Git은 `xcode-select --install`.
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3 -m venv .venv && .venv/bin/pip install -e .
 ```
+
+### Linux
+
+```bash
+sudo apt install python3 python3-venv git      # 다른 배포판은 같은 패키지를 설치
+python3 -m venv .venv && .venv/bin/pip install -e .
+```
+
+### Windows (PowerShell)
+
+python.org의 Python 3.11 이상("Add python.exe to PATH" 선택)과 Git for Windows를 설치합니다.
+
+```powershell
+py -3.12 -m venv .venv          # 설치한 버전에 맞게 (3.11이면 py -3.11)
+.venv\Scripts\pip install -e .
+.venv\Scripts\askdb doctor --output doctor.txt
+```
+
+- `Activate.ps1`을 쓰지 않으므로 PowerShell 실행 정책과 상관없습니다.
+- 이 문서의 `.venv/bin/askdb`는 Windows에서 `.venv\Scripts\askdb`입니다. 경로는 `C:\Users\이름\Documents\매출`처럼 적습니다.
+- 진단 결과는 `>` 대신 `--output`으로 저장합니다. PowerShell 5의 `>`는 한글을 깨뜨립니다.
+- OpenCode 위치는 `where.exe opencode`로 확인합니다. 지정하려면 `$env:ASKDB_OPENCODE_BIN = "C:\...\opencode.exe"`.
+- **긴 경로:** 260자를 넘는 파일은 읽지 못할 수 있습니다. 관리자 권한으로 `LongPathsEnabled`를 켤 수 있으나 회사 정책으로 막혀 있을 수 있습니다. 그러면 자료를 `C:\data` 같은 짧은 폴더에 두세요.
+
+```powershell
+New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -Value 1 -PropertyType DWord -Force
+```
+
+PyPI가 막힌 회사에서는 `pip install --index-url <사내 미러> -e .`를 쓰세요. 테스트를 돌리려면 `-e '.[dev]'`로 설치합니다.
+
+### 문서 형식
+
+`.docx`·`.pptx`·`.hwpx`는 추가 패키지 없이 읽습니다. `.pdf`와 `.hwp`는 선택 패키지(pypdf, olefile)가 필요합니다.
+
+```bash
+.venv/bin/pip install -e '.[docs]'     # Windows: .venv\Scripts\pip install -e ".[docs]"
+```
+
+패키지가 없어도 `sync`는 실패하지 않으며 해당 파일을 이유와 함께 `agents.skipped`에 남깁니다. 지금 읽을 수 있는 형식은 `askdb doctor`의 "문서 형식"에 나옵니다. 스캔한 이미지만 있는 PDF의 글자 인식(OCR)은 하지 않습니다.
+
+### 샘플 실행
 
 ```bash
 .venv/bin/askdb init projects/shop && .venv/bin/askdb add projects/shop examples/shop/data --name shop
@@ -93,6 +138,7 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 .venv/bin/askdb settings --backend opencode --model 제공자/모델   # --model "" 은 기본 모델
 .venv/bin/askdb doctor                                    # 연결 테스트 + 진단 결과
 .venv/bin/askdb doctor --no-model                         # 모델에 아무것도 보내지 않는 진단
+.venv/bin/askdb doctor --output doctor.txt                # 화면 대신 UTF-8 파일로 저장
 ```
 
 - OpenCode는 **연결 테스트를 통과해야** 질문할 수 있습니다. 웹 화면의 "AI 연결 필요" → "연결 테스트", 또는 `askdb doctor`를 실행하세요. 연습용 데이터로 모델에 짧은 요청을 한 번 보냅니다. 모델, OpenCode 버전, 제한 설정이 바뀌면 다시 테스트해야 합니다.
@@ -116,7 +162,8 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - OpenCode를 실행할 때 `NO_PROXY`에 `127.0.0.1`, `localhost`, `::1`을 더합니다.
 - OpenCode 설정에 직접 추가한 플러그인·훅은 OpenCode가 정하는 대로 실행됩니다. 연결 테스트는 "금지한 일이 실제로 일어나지 않았다"는 **동작으로 본 증거**이지 보장이 아닙니다. 질문할 때마다 허용되지 않은 도구 호출과 작업 폴더의 새 파일을 감시하고, 발견하면 중단한 뒤 연결 테스트를 다시 요구합니다.
 - OpenCode의 실행 방식은 아직 실제 설치본으로 확인되지 않았습니다. 형식이 다르면 연결 테스트가 실패하고 askdb는 OpenCode를 쓰지 않습니다. 이때 `askdb doctor` 결과를 보내 주세요.
-- Windows 지원은 아직 실제 Windows에서 확인되지 않았습니다. `sync`는 아직 macOS/Linux에서만 동작합니다.
+- Windows 지원은 아직 실제 회사 Windows PC에서 확인되지 않았습니다.
+- Windows에서 OpenCode가 `.cmd`(npm 설치)이면 연결 테스트가 실패할 수 있습니다. 그때는 `opencode.exe` 경로를 지정하세요.
 
 ## 웹 화면
 
@@ -152,7 +199,7 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - 시작 주소와 **같은 호스트·포트·프로토콜**에서, 시작 경로 아래의 페이지를 링크 순서(너비 우선)로 `max_pages`(기본 50, 1~500)까지 모읍니다. `/docs`는 `/docs/...`, `/docs/intro.html`은 `/docs/` 아래가 범위입니다.
 - 페이지마다 글자 파일 하나가 `sites/` 아래에 저장되어 `docs.search`로 검색됩니다. 페이지 목록은 `raw.<소스>__pages (url, path, title, fetched_at, state)`, 머리글이 있는 단순한 표는 `raw.<소스>__<페이지>_t<k>` 테이블이 됩니다.
 - 로그인이 필요한 사이트, JavaScript로 화면을 그리는 사이트, PDF 등 첨부 파일은 지원하지 않습니다. `exclude`는 URL 경로 패턴(`blog/*`)이고 `include`는 쓸 수 없습니다.
-- `sync`마다 다시 수집합니다. 일부 페이지를 못 받으면 이전 사본을 `state=stale`로 남기고, 사이트에 접속할 수 없으면 이전 사본 전체를 그대로 씁니다. `--no-pull`은 사본이 있으면 접속하지 않습니다.
+- `sync`마다 다시 수집합니다. 일부 페이지를 못 받으면 이전 사본을 `state=stale`로 남기고, 사이트에 접속할 수 없으면 이전 사본 전체를 그대로 씁니다. 단, 연결하지 않는 주소로 판정되면 이전 사본이 있어도 그 소스는 실패합니다. `--no-pull`은 사본이 있으면 접속하지 않습니다.
 - `project.yaml`의 `network`(`public`/`private`)는 추가할 때 askdb가 기록합니다. 직접 고치지 마세요.
 
 ```yaml
@@ -175,6 +222,8 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 | `max_tables` | 소스당 테이블 수 상한 (기본 200) |
 | `keep_columns` | 민감 컬럼으로 자동 제외되는 컬럼 중 남길 것 (`email` 또는 `shop__users.email` 패턴). 셀 값 가림은 그대로 적용 |
 | `drop_columns` | 추가로 제외할 컬럼 (`keep_columns`보다 우선) |
+
+`include`·`exclude` 패턴은 모든 OS에서 대소문자를 구분하지 않습니다. 심볼릭 링크와 Windows 정션은 따라가지 않으며, OneDrive의 "온라인 전용" 파일은 내려받지 않고 제외 목록에 남깁니다.
 
 같은 이름의 데이터 파일이 여러 개면(`orders.csv`, `orders.json`) 테이블 이름에 확장자가 붙습니다.
 
@@ -222,11 +271,11 @@ dbt를 쓰고 싶다면 `warehouse.duckdb`에 `dbt-duckdb`를 붙일 수 있지�
 ## 6. 보안 범위와 한계
 
 - SQL 실행은 SELECT 1문, 읽기 전용, 파일·네트워크 접근 차단, 30초·행 수 제한입니다. 에이전트에 가는 결과는 1000행·약 60KB까지입니다.
-- `.env`·키 파일, 심볼릭 링크, 이름이 민감한 컬럼은 적재하지 않습니다. 문서와 표의 셀에서 비밀값 패턴은 `[REDACTED]`로 가리고 나머지는 적재합니다(중첩 값 컬럼은 통째로 제외). **패턴 기반이라 완전하지 않습니다.** 민감한 폴더는 `--exclude`로 빼세요.
+- `.env`·키 파일, 심볼릭 링크(Windows 정션 포함), 이름이 민감한 컬럼은 적재하지 않습니다. 문서와 표의 셀에서 비밀값 패턴은 `[REDACTED]`로 가리고 나머지는 적재합니다(중첩 값 컬럼은 통째로 제외). **패턴 기반이라 완전하지 않습니다.** 민감한 폴더는 `--exclude`로 빼세요.
 - 질문과 **조회 결과는 선택한 AI 연결의 모델로 전송됩니다**([AI 연결](#ai-연결)).
 - 저장소 문서에 숨은 지시(프롬프트 인젝션)가 있어도 도구는 읽기만 가능하지만, 답 내용은 영향받을 수 있습니다. 중요한 답은 SQL을 확인하세요.
 - 문서 검색은 단어·글자 기반(BM25 계열)입니다. 임베딩 검색은 넣지 않았습니다.
-- Word(`.docx`)·PowerPoint(`.pptx`)는 본문 글자만 적재합니다. PDF·이미지는 적재하지 않습니다(`agents.skipped`에 표시).
+- Word(`.docx`)·PowerPoint(`.pptx`)·PDF·한글(`.hwp`, `.hwpx`)은 본문 글자만 적재합니다([문서 형식](#문서-형식)). 이미지는 적재하지 않습니다(`agents.skipped`에 표시).
 
 ### 웹사이트 수집
 
@@ -239,6 +288,8 @@ dbt를 쓰고 싶다면 `warehouse.duckdb`에 `dbt-duckdb`를 붙일 수 있지�
 cat "$(python3 -c 'import ssl;print(ssl.get_default_verify_paths().openssl_cafile)')" corp-ca.pem > ~/askdb-ca.pem
 export SSL_CERT_FILE=~/askdb-ca.pem
 ```
+
+Windows는 시스템 인증서 저장소를 쓰므로 보통 이 설정이 필요 없습니다.
 
 - 프록시는 지원하지 않습니다. 바깥 접속에 프록시가 필수인 회사에서는 공개 사이트를 수집할 수 없습니다.
 - `robots.txt`는 항상 따르며, 읽을 수 없으면 수집하지 않습니다. 쿠키·인증 정보는 보내지 않습니다.

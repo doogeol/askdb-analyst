@@ -318,6 +318,8 @@ def pdf_text(path: Path, check) -> tuple[str, list[str]]:
             if type(exc).__name__ in ("DependencyError", "FileNotDecryptedError", "WrongPasswordError"):
                 raise Unreadable(LOCKED_PDF) from None
             raise
+        if not total:
+            raise Unreadable("페이지가 없는 PDF입니다")
         parts: list[str] = []
         read = images = failed = chars = letters = unmapped = 0
         for number in range(1, min(total, MAX_PAGES) + 1):

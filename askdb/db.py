@@ -6,6 +6,7 @@ import decimal
 import json
 import math
 import threading
+import time
 from pathlib import Path
 
 import duckdb
@@ -57,7 +58,11 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
         statements = duckdb.extract_statements(sql)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise QueryError("읽기 전용입니다: SELECT 문 하나만 실행할 수 있습니다.")
-        con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
+        try:
+            con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
+        except duckdb.IOException:  # on Windows: a sync is swapping the file right now
+            time.sleep(0.2)
+            con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
         timer = threading.Timer(timeout, con.interrupt)
         try:
             try:

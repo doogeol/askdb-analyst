@@ -3,13 +3,14 @@ import contextlib
 import difflib
 import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace as NS
 
 import anthropic
@@ -257,7 +258,10 @@ def test_project_ids_and_folder_targets(tmp_path, monkeypatch):
     ws, outside = tmp_path / "ws", Project(tmp_path / "outside")
     outside.init()
     (ws / "empty").mkdir(parents=True)
-    (ws / "link").symlink_to(outside.root)
+    try:
+        (ws / "link").symlink_to(outside.root)
+    except OSError:
+        pytest.skip("this account may not create symlinks")
     with client(ws) as c:
         for name in ("..", "%2e%2e", "a%2Fb", "link", "empty", "missing"):
             assert c.get(f"/api/projects/{name}").status_code == 404, name
@@ -316,7 +320,7 @@ def test_cancelled_and_failed_sync(tmp_path, monkeypatch):
         monkeypatch.setattr(web, "sync_command", lambda root, pull: sleeper)
         assert post(c, "/api/projects/shop/sync").status_code == 202
         for path in ("sources", "review/joins"):
-            data = {"type": "folder", "target": "/tmp", "left": "a.b", "right": "c.d", "status": "reviewed",
+            data = {"type": "folder", "target": str(tmp_path), "left": "a.b", "right": "c.d", "status": "reviewed",
                     "sha": "x"}
             assert post(c, f"/api/projects/shop/{path}", data).json()["code"] == "busy"
         assert post(c, "/api/projects/shop/chat", {"question": "?"}).json()["code"] == "busy"
@@ -618,3 +622,36 @@ def test_closing_the_server_stops_a_running_test(tmp_path, fake_cli):
                 break
             time.sleep(0.1)
     assert all(gone(pid) for pid in fake_cli.pids())
+
+
+def test_a_project_is_opened_only_by_the_name_the_disk_lists(tmp_path):
+    with client(tmp_path / "ws") as c:
+        assert post(c, "/api/projects", {"name": "shop"}).status_code == 201
+        assert c.get("/api/projects/shop").status_code == 200
+        assert c.get("/api/projects/SHOP").status_code == 404
+        for name in ("CON", "nul", "Com1", "LPT9"):
+            reply = post(c, "/api/projects", {"name": name})
+            assert (reply.status_code, reply.json()["error"]) == (400, "Windows에서 쓸 수 없는 이름입니다.")
+        assert post(c, "/api/projects", {"name": "com10"}).status_code == 201
+
+
+def test_drive_and_share_tops_are_roots(tmp_path):
+    for path in (PureWindowsPath("C:\\"), PureWindowsPath("\\\\srv\\share\\"), PurePosixPath("/")):
+        assert web.is_root(path), path
+    assert not web.is_root(PureWindowsPath("C:\\data")) and not web.is_root(tmp_path)
+
+
+@pytest.mark.parametrize("target", ["C:\\nope", "d:/nope", "\\\\server\\share"])
+def test_a_mistyped_windows_path_is_not_read_as_a_repository(tmp_path, target):
+    project = Project(tmp_path / "p")
+    project.init()
+    with pytest.raises(SystemExit, match="폴더가 없습니다"):
+        sources.add(project, target, verify=False)
+
+
+def test_scripts_are_served_as_scripts_whatever_the_registry_says(tmp_path):
+    mimetypes.add_type("text/plain", ".js")
+    mimetypes.add_type("text/plain", ".css")
+    with client(tmp_path) as c:
+        assert c.get("/static/app.js").headers["content-type"].startswith("text/javascript")
+        assert c.get("/static/app.css").headers["content-type"].startswith("text/css")

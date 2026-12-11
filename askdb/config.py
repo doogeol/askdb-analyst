@@ -69,10 +69,10 @@ class Project:
         if not self.config_path.exists():
             self.save({"sources": []})
         if not self.overrides.exists():
-            self.overrides.write_text(OVERRIDES_TEMPLATE, encoding="utf-8")
+            self.overrides.write_text(OVERRIDES_TEMPLATE, encoding="utf-8", newline="\n")
         ignore = self.root / ".gitignore"
         if not ignore.exists():
-            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\n", encoding="utf-8")
+            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\n", encoding="utf-8", newline="\n")
 
     def load(self) -> dict:
         if not self.config_path.exists():
@@ -81,7 +81,7 @@ class Project:
 
     def save(self, data: dict) -> None:
         self.config_path.write_text(
-            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n")
 
     def load_overrides(self) -> dict:
         """The five sections, each of the right container type, plus what was wrong."""

@@ -12,10 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from askdb import sources, website
+from askdb import cli, sources, website
 from askdb.config import Project
 from askdb.db import run_query
 from askdb.model import sync
+from test_web import client, post, wait_idle
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ROOT / "askdb" / "website.py"
@@ -331,9 +332,11 @@ def test_address_class_change_and_mixed_answers(open_site, tmp_path):
     open_site.pages = {"/": links("/a"), "/a": page("a")}
     crawl(open_site, tmp_path)
     open_site.kinds["127.0.0.1"] = "private"
-    rows, pages = crawl(open_site, tmp_path)
-    assert "갱신 실패: 이전 사본 사용" in reasons(rows) and "바뀌었습니다" in reasons(rows)
-    assert sorted(pages) == ["/", "/a"]
+    open_site.requests.clear()
+    with pytest.raises(RuntimeError, match="바뀌었습니다"):
+        crawl(open_site, tmp_path)
+    assert open_site.requests == []
+    assert sorted(stored(tmp_path / "cache", open_site)) == ["/", "/a"]  # the copy is left alone
     rows, pages = crawl(open_site, tmp_path, network="private")
     assert not rows and sorted(pages) == ["/", "/a"]
 
@@ -353,7 +356,7 @@ def test_address_refused_mid_crawl(open_site, tmp_path):
     open_site.pages = {"/": poisoned, "/a": page("a"), "/b": page("b")}
     rows, pages = crawl(open_site, tmp_path)
     assert list(pages) == ["/"] and open_site.requests == ["/robots.txt", "/"]
-    assert reasons(rows).count("연결하지 않는 주소") == 3  # two pages and the summary
+    assert reasons(rows).count("연결하지 않는 주소") == 2  # it stops at the first: a page and the summary
 
 
 # --- limits and content
@@ -598,6 +601,11 @@ def test_site_down(open_site, tmp_path):
     assert any("갱신 실패: 이전 사본 사용" in r[0]
                for r in select(project, "SELECT reason FROM agents.skipped"))
 
+    saved = open_site.hosts.pop("site.test")  # offline or VPN down: the name does not resolve
+    assert sync(project, strict=True)["problems"] == []
+    assert select(project, "SELECT path FROM docs.search('환불')")
+    open_site.hosts["site.test"] = saved
+
     shutil.rmtree(project.sites)
     stats = sync(project)
     assert "소스 실패: w" in stats["problems"]
@@ -725,3 +733,81 @@ def test_tls(seams, tmp_path, monkeypatch):
 def test_tls_context_always_verifies():
     context = website.tls_context()
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+# --- command line and web API
+
+def test_cli_add(seams, tmp_path, capsys):
+    seams.hosts["wiki.test"] = ["127.0.0.1"]
+    seams.kinds["127.0.0.1"] = "private"
+    project = project_with(tmp_path)
+    cli.main(["add", str(project.root), "https://wiki.test/a", "--single", "--no-verify"])
+    cli.main(["add", str(project.root), "https://wiki.test/b", "--max-pages", "7", "--no-verify"])
+    assert capsys.readouterr().out.count("내부망 주소로 확인했습니다.") == 2
+    assert [s["max_pages"] for s in project.load()["sources"]] == [1, 7]
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["add", str(project.root), "https://wiki.test/", "--single", "--max-pages", "3"])
+    assert refused.value.code == 2
+    with pytest.raises(SystemExit, match="웹사이트에만"):
+        cli.main(["add", str(project.root), str(tmp_path), "--single"])
+    assert len(project.load()["sources"]) == 2
+
+
+def test_add_through_the_api(seams, tmp_path):
+    seams.hosts["example.test"] = ["127.0.0.1"]
+    with client(tmp_path / "ws") as c:
+        assert post(c, "/api/projects", {"name": "p"}).status_code == 201
+        url = "/api/projects/p/sources"
+        added = post(c, url, {"type": "site", "target": " https://Example.test/docs ", "verify": False})
+        assert added.status_code == 201, added.text
+        entry = added.json()["source"]
+        assert entry["url"] == "https://example.test/docs" and entry["network"] == "public"
+        assert entry["max_pages"] == 50
+        for bad in ({"max_pages": 0}, {"max_pages": 501}, {"max_pages": True}, {"max_pages": "5"},
+                    {"include": ["a"]}, {"target": "https://u:p@example.test/"}, {"target": "not a url"},
+                    {"target": "https://github.com/owner/repo"}):
+            reply = post(c, url, {"type": "site", "target": "https://example.test/", "verify": False, **bad})
+            assert reply.status_code == 400, (bad, reply.text)
+        unknown = post(c, url, {"type": "ftp", "target": "x"})
+        assert unknown.json()["error"] == "type 은 folder, github, site 중 하나입니다."
+        assert len(c.get("/api/projects/p").json()["sources"]) == 1
+
+
+def test_the_web_sync_cannot_be_pointed_at_this_machine(server, tmp_path):
+    """The real address rule, in the sync subprocess, on an entry written by hand."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "a.md").write_text("a", encoding="utf-8")
+    with client(tmp_path / "ws") as c:
+        assert post(c, "/api/projects", {"name": "p"}).status_code == 201
+        project = Project(tmp_path / "ws" / "p")
+        project.save({"sources": [
+            {"name": "docs", "type": "folder", "path": str(tmp_path / "data")},
+            {"name": "w", "type": "site", "url": f"http://127.0.0.1:{server.port}/", "dir": "w_1",
+             "network": "private"}]})
+        assert post(c, "/api/projects/p/sync").status_code == 202
+        found = wait_idle(c, "/api/projects/p")
+        assert found["sync"]["error"] is None, found["sync"]
+        assert "소스 실패: w" in found["sync"]["result"]["problems"]
+    assert server.requests == []
+
+
+def test_a_host_that_turns_private_fails_the_source(open_site, tmp_path):
+    open_site.pages = {"/": page("hello")}
+    project = project_with(tmp_path, (open_site.url(), {"name": "w"}))
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "a.md").write_text("a", encoding="utf-8")
+    sources.add(project, str(tmp_path / "data"), "d")
+    assert sync(project)["problems"] == []
+    open_site.kinds["127.0.0.1"] = "private"
+    assert "소스 실패: w" in sync(project)["problems"]
+
+
+def test_only_the_root_robots_file_may_have_any_type(open_site, tmp_path):
+    binary = (200, {"Content-Type": "application/octet-stream"}, b"x")
+    open_site.pages = {"/": links("/a/robots.txt"), "/a/robots.txt": binary,
+                       "/robots.txt": (200, {"Content-Type": "application/octet-stream"}, b"")}
+    rows, pages = crawl(open_site, tmp_path)
+    assert list(pages) == ["/"]
+    response = website.fetch(open_site.url("/a/robots.txt"), "public", time.monotonic() + 5)
+    assert response.body is None
+    assert website.fetch(open_site.url("/robots.txt"), "public", time.monotonic() + 5).body == b""

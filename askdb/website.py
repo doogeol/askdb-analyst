@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, unquote_plus, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from . import __version__
+from . import __version__, osdep
 from .ingest import decode_text, redact, sensitive_column
 
 DELAY, TIMEOUT, RESPONSE_TIME, CRAWL_TIME = 1.0, 10, 30, 900  # seconds
@@ -128,6 +128,10 @@ def lookup(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in found))
 
 
+class Unresolvable(OSError):
+    """The name did not resolve (offline, VPN down): an outage, not a refusal."""
+
+
 def _judge(host: str, port: int) -> tuple[list[str], str | None]:
     """The host's addresses and the first private one; refuses the host if any is forbidden."""
     try:
@@ -135,7 +139,7 @@ def _judge(host: str, port: int) -> tuple[list[str], str | None]:
     except (OSError, UnicodeError):
         ips = []
     if not ips:
-        raise RuntimeError(f"주소를 찾을 수 없습니다: {host}")
+        raise Unresolvable(f"주소를 찾을 수 없습니다: {host}")
     private = None
     for ip in ips:
         kind = classify(ip)
@@ -166,7 +170,8 @@ def tls_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
     for keychain in ("/Library/Keychains/System.keychain",
                      "/System/Library/Keychains/SystemRootCertificates.keychain"):
-        if not Path(keychain).is_file():  # only macOS has them
+        # Only macOS: elsewhere these paths (and /usr/bin/security) could be anyone's files.
+        if not (osdep.macos() and Path(keychain).is_file()):
             continue
         try:
             out = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p", keychain],
@@ -182,12 +187,14 @@ def tls_context() -> ssl.SSLContext:
 
 
 class Failed(Exception):
-    """A requested page that is not stored. `definite`: the site really answered "not this"."""
+    """A requested page that is not stored. `definite`: the site really answered "not this".
+    `refused`: the address may not be contacted at all."""
 
-    def __init__(self, reason: str, definite=False, transient=False, stop=False, elsewhere=False):
+    def __init__(self, reason: str, definite=False, transient=False, stop=False, elsewhere=False,
+                 refused=False):
         super().__init__(reason)
         self.reason, self.definite, self.transient = reason, definite, transient
-        self.stop, self.elsewhere = stop, elsewhere
+        self.stop, self.elsewhere, self.refused = stop, elsewhere, refused
 
 
 @dataclass
@@ -249,7 +256,7 @@ def fetch(url: str, network: str, deadline: float) -> Response:
             ctype = (raw.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if raw.status != 200:
                 return Response(raw.status, raw.headers, ctype, b"")
-            if ctype not in PAGE_TYPES and not parts.path.endswith("robots.txt"):
+            if ctype not in PAGE_TYPES and parts.path != "/robots.txt":
                 return Response(raw.status, raw.headers, ctype, None)
             return Response(raw.status, raw.headers, ctype, _read(raw, deadline))
     finally:
@@ -503,8 +510,10 @@ class _Crawl:
                          "(사내 인증서라면 README 6절 참고)", transient=True) from None
         except TimeoutError:
             raise Failed("시간 초과", transient=True) from None
-        except RuntimeError as exc:  # refused or unresolvable address
-            raise Failed(str(exc), transient=True) from None
+        except Unresolvable as exc:  # an outage: the previous copy stays usable
+            raise Failed(str(exc), transient=True, stop=True) from None
+        except RuntimeError as exc:  # refused address
+            raise Failed(str(exc), transient=True, stop=True, refused=True) from None
         except (OSError, http.client.HTTPException) as exc:
             raise Failed(f"네트워크 오류: {type(exc).__name__}", transient=True) from None
         self.bytes += len(response.body or b"")
@@ -546,7 +555,7 @@ class _Crawl:
             if status == 200 and len(response.body or b"") > MAX_ROBOTS:
                 raise Failed("크기 초과")
         except Failed as exc:
-            raise Failed(f"robots.txt 를 읽을 수 없습니다: {exc.reason}") from None
+            raise Failed(f"robots.txt 를 읽을 수 없습니다: {exc.reason}", refused=exc.refused) from None
         if status == 200:
             self.robots = RobotFileParser()
             self.robots.parse((response.body or b"").decode("utf-8-sig", "replace").splitlines())
@@ -658,19 +667,12 @@ def _previous(folder: Path) -> list[dict] | None:
 
 
 def _replace(source: Path, target: Path) -> None:
-    """Rename a folder, retrying: on Windows a scanner or viewer may hold a file for a moment."""
-    for attempt in range(5):
-        try:
-            source.replace(target)
-            return
-        except OSError:
-            if attempt == 4:
-                raise
-            time.sleep(0.1)
+    """Rename a folder; on Windows a scanner or viewer may hold a file for a moment."""
+    osdep.replace(source, target, wait=0.5)
 
 
 def _rmtree(path: Path) -> None:
-    shutil.rmtree(path, ignore_errors=True)
+    osdep.rmtree(path, ignore_errors=True)
 
 
 def _swap(new: Path, current: Path, old: Path) -> None:
@@ -721,7 +723,7 @@ def crawl(source: dict, target: Path, progress=None, report=None) -> None:
             if first[2][0].error:
                 raise Failed("HTML 해석 실패")
         except Failed as exc:
-            if previous is None:
+            if exc.refused or previous is None:  # a refusal is not an outage to paper over
                 raise RuntimeError(exc.reason) from None
             when = max((row.get("fetched_at") or "" for row in previous), default="") or "이전"
             report(WHOLE, f"갱신 실패: 이전 사본 사용 ({when} 수집) - {exc.reason}")

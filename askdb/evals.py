@@ -117,6 +117,6 @@ def run(project: Project, repeat: int = 1) -> bool:
     print(f"\n정확도 {passed}/{len(records)}")
     project.artifacts.mkdir(parents=True, exist_ok=True)
     out = project.artifacts / f"eval-{dt.datetime.now():%Y%m%d-%H%M%S}.json"
-    out.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    out.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     print(f"상세: {out}")
     return passed == len(records)

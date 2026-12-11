@@ -1,14 +1,21 @@
 """Platform differences. Windows is simulated by patching `osdep.WINDOWS`; nothing is started."""
 import asyncio
+import errno
 import os
+import re
+import shutil
 import signal
+import socket
 import stat
 import subprocess
-from pathlib import Path
+import sys
+import time
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import ModuleType
 
 import pytest
 
-from askdb import backends, cli_opencode, osdep
+from askdb import backends, cli_opencode, osdep, web
 
 
 @pytest.fixture
@@ -126,6 +133,10 @@ def test_output_streams_are_utf8_on_windows(windows, monkeypatch):
     monkeypatch.setattr(osdep.sys, "stderr", Stream())
     osdep.utf8_output()
     assert seen == [{"encoding": "utf-8", "errors": "replace"}] * 2
+    seen.clear()
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    osdep.utf8_output()
+    assert seen == [{"errors": "replace"}]  # the locale's encoding stays
 
 
 def test_the_prompt_is_an_argument_only_when_it_is_safe():
@@ -139,3 +150,191 @@ def test_loopback_is_added_to_the_proxy_exceptions(monkeypatch):
     assert out == {"X": "1", "NO_PROXY": "a,b,::1,127.0.0.1,localhost", "no_proxy": "a,b,::1,127.0.0.1,localhost"}
     monkeypatch.setattr(osdep, "WINDOWS", True)
     assert osdep.bypass_proxy({"no_proxy": "a"}) == {"NO_PROXY": "a,127.0.0.1,localhost,::1"}
+
+
+def test_a_second_handle_cannot_take_the_lock(tmp_path):
+    with open(tmp_path / "lock", "a+") as first, open(tmp_path / "lock", "a+") as second:
+        osdep.lock(first)
+        with pytest.raises(BlockingIOError):
+            osdep.lock(second)
+        osdep.unlock(first)
+        first.close()
+        osdep.lock(second)
+        osdep.unlock(second)
+
+
+def test_the_windows_lock_uses_msvcrt(windows, monkeypatch, tmp_path):
+    calls = []
+    fake = ModuleType("msvcrt")
+    fake.LK_NBLCK, fake.LK_UNLCK = 2, 0
+
+    def locking(handle, mode, size):
+        calls.append((mode, size))
+        if mode == fake.LK_NBLCK and len(calls) > 1:
+            raise OSError(errno.EACCES, "locked")
+
+    fake.locking = locking
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    with open(tmp_path / "lock", "a+") as file:
+        osdep.lock(file)
+        with pytest.raises(BlockingIOError):
+            osdep.lock(file)
+        osdep.unlock(file)
+    assert calls == [(2, 1), (2, 1), (0, 1)]
+
+
+def locked(monkeypatch, times):
+    """`os.replace` that finds the destination in use `times` times."""
+    calls, real = [], os.replace
+
+    def replace(src, dst):
+        calls.append(1)
+        if len(calls) <= times:
+            raise PermissionError(errno.EACCES, "in use")
+        real(src, dst)
+
+    monkeypatch.setattr(osdep.os, "replace", replace)
+    return calls
+
+
+def test_replace_waits_on_windows(windows, monkeypatch, tmp_path):
+    source, target = tmp_path / "new", tmp_path / "old"
+    source.write_text("new", encoding="utf-8")
+    calls = locked(monkeypatch, 2)
+    osdep.replace(source, target)
+    assert len(calls) == 3 and target.read_text(encoding="utf-8") == "new"
+    locked(monkeypatch, 10**6)
+    started = time.monotonic()
+    with pytest.raises(PermissionError):
+        osdep.replace(target, source, wait=0.3)
+    assert 0.3 <= time.monotonic() - started < 2
+
+
+def test_replace_does_not_retry_elsewhere(monkeypatch, tmp_path):
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    calls = locked(monkeypatch, 10**6)
+    with pytest.raises(PermissionError):
+        osdep.replace(tmp_path / "a", tmp_path / "b")
+    assert len(calls) == 1
+
+
+def test_rmtree_removes_read_only_files_and_accepts_a_missing_path(tmp_path):
+    folder = tmp_path / "clone" / "objects"
+    folder.mkdir(parents=True)
+    (folder / "pack").write_text("x", encoding="utf-8")
+    os.chmod(folder / "pack", 0o444)
+    osdep.rmtree(tmp_path / "clone")
+    assert not (tmp_path / "clone").exists()
+    osdep.rmtree(tmp_path / "clone")
+
+
+def test_rmtree_clears_the_read_only_bit_and_retries(monkeypatch, tmp_path):
+    """What Windows does with a read-only file, simulated."""
+    folder = tmp_path / "clone"
+    folder.mkdir()
+    (folder / "pack").write_text("x", encoding="utf-8")
+    os.chmod(folder / "pack", 0o444)
+    real = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if not os.stat(path, dir_fd=kwargs.get("dir_fd")).st_mode & stat.S_IWUSR:
+            raise PermissionError(errno.EACCES, "read-only")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(osdep.os, "unlink", unlink)
+    monkeypatch.setattr(shutil, "_use_fd_safe_functions", False, raising=False)
+    osdep.rmtree(folder)
+    assert not folder.exists()
+
+
+def test_rmtree_can_ignore_what_it_cannot_remove(monkeypatch, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("x", encoding="utf-8")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "no")
+
+    monkeypatch.setattr(osdep.os, "unlink", refuse)
+    monkeypatch.setattr(shutil, "_use_fd_safe_functions", False, raising=False)
+    with pytest.raises(OSError):
+        osdep.rmtree(tmp_path / "d")
+    osdep.rmtree(tmp_path / "d", ignore_errors=True)
+    assert (tmp_path / "d" / "f").exists()
+
+
+def test_windows_blocked_roots_include_the_system_folders(windows, monkeypatch, tmp_path):
+    names = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)")
+    for name in names:
+        (tmp_path / name).mkdir()
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "missing"))
+    roots = osdep.blocked_roots()
+    assert {(tmp_path / name).resolve() for name in names[1:]} <= set(roots)
+    assert not any(r.name in ("missing", "Library", "etc") for r in roots)
+
+
+def test_a_folder_with_no_inode_number_is_compared_by_name(monkeypatch, tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    real = os.stat
+    assert osdep.same(tmp_path / "a", tmp_path / "a" / "..") is False
+
+    def stat_zero(path, *args, **kwargs):
+        found = real(path, *args, **kwargs)
+        return os.stat_result((found.st_mode, 0, 0, *found[3:10]))
+
+    monkeypatch.setattr(osdep.os, "stat", stat_zero)
+    assert not osdep.same(tmp_path / "a", tmp_path / "b") and osdep.same(tmp_path / "a", tmp_path / "b" / ".." / "a")
+
+
+def test_sqlite_uri(monkeypatch):
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    tail = "?mode=ro&immutable=1"
+    assert osdep.sqlite_uri(PureWindowsPath("C:\\자료\\a b.db")) == "file:///C:/%EC%9E%90%EB%A3%8C/a%20b.db" + tail
+    assert osdep.sqlite_uri(PureWindowsPath("\\\\srv\\share\\x.db")) == "file:////srv/share/x.db" + tail
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    assert osdep.sqlite_uri(PurePosixPath("/a/b?#.db")) == "file:///a/b%3F%23.db" + tail
+
+
+def test_the_port_cannot_be_taken_over_on_windows(windows, monkeypatch):
+    options, real = [], socket.socket
+
+    class Recording(real):
+        def setsockopt(self, level, name, value):
+            options.append((level, name, value))
+
+    monkeypatch.setattr(socket, "SO_EXCLUSIVEADDRUSE", -5, raising=False)
+    monkeypatch.setattr(web.socket, "socket", Recording)
+    web.listen(0).close()
+    assert options == [(socket.SOL_SOCKET, -5, 1)]
+
+
+def test_a_long_path_is_explained_on_windows(windows):
+    assert "긴 경로" in osdep.describe(FileNotFoundError(), Path("C:/" + "a/" * 140))
+    assert osdep.describe(ValueError("x"), Path("C:/a")) == "읽기 실패: ValueError: x"
+
+
+def test_only_osdep_asks_what_the_system_is():
+    root = Path(osdep.__file__).parent
+    banned = re.compile(r"\bfcntl\b|\bmsvcrt\b|\bkillpg\b|\bSIGKILL\b|start_new_session|\bos\.name\b|sys\.platform")
+    found = [(path.name, hit[0]) for path in root.glob("*.py") if path.name != "osdep.py"
+             for hit in [banned.search(path.read_text(encoding="utf-8"))] if hit]
+    assert found == []
+
+
+def test_sqlite_rows_still_in_the_wal_are_read(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "live.db"
+    writer = sqlite3.connect(path)
+    writer.execute("PRAGMA journal_mode=wal")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE t(x)")
+    writer.execute("INSERT INTO t VALUES (1)")
+    writer.commit()
+    reader = sqlite3.connect(osdep.sqlite_uri(path), uri=True)
+    try:
+        assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+    finally:
+        reader.close()
+        writer.close()

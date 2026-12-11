@@ -6,17 +6,36 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
 import re
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+from urllib.parse import quote as url_quote
 
 WINDOWS = os.name == "nt"
 SUFFIXES = (".exe", ".com", ".cmd", ".bat")  # what Windows can start
 LONG_COMMAND = 206  # winerror: the command line is too long
+MAX_PATH = 260  # Windows, unless long paths are switched on
+LINK_TAGS = (0xA000000C, 0xA0000003)  # reparse points: symlink, mount point (junction)
+ONLINE_ONLY = 0x00400000 | 0x00040000  # RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN
+
+
+def macos() -> bool:
+    return not WINDOWS and sys.platform == "darwin"
+
+
+def claim_port(sock) -> None:
+    """Windows lets another program bind a port that is in use (SO_REUSEADDR) and receive the
+    requests, session cookie included; this forbids it. Call before `bind`."""
+    if WINDOWS:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
 
 
 # --- processes --------------------------------------------------------------------------------
@@ -125,8 +144,159 @@ def make_private(handle: int) -> None:
 
 
 def utf8_output() -> None:
-    """A redirected stream on Windows uses the ANSI code page, which cannot hold all of our text."""
+    """A redirected stream on Windows uses the ANSI code page, which cannot hold all of our text.
+
+    Elsewhere the locale's encoding is the user's choice; a character it lacks becomes "?"
+    instead of ending the command.
+    """
+    options = {"encoding": "utf-8", "errors": "replace"} if WINDOWS else {"errors": "replace"}
+    for stream in (sys.stdout, sys.stderr) if WINDOWS else (sys.stdout,):  # stderr never raises
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            stream.reconfigure(**options)
+
+
+# --- source folders ---------------------------------------------------------------------------
+
+def is_link(path) -> bool:
+    """A symlink, or on Windows also a junction, which `os.walk` would follow. A cloud
+    placeholder (OneDrive) is a reparse point too, but it is the file itself."""
+    if not WINDOWS:
+        return os.path.islink(path)
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) in LINK_TAGS
+    except OSError:
+        return True  # what cannot be looked at is not walked
+
+
+def online_only(path) -> bool:
+    """A cloud placeholder whose content opening it would download."""
+    if not WINDOWS:
+        return False
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & ONLINE_ONLY)
+    except OSError:
+        return False
+
+
+def blocked_roots() -> list[Path]:
+    """Folders that may never become a source, nor anything inside them. Existing ones only."""
+    names = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config", "~/.azure", "~/.kube", "~/.docker"]
     if WINDOWS:
-        for stream in (sys.stdout, sys.stderr):
-            with contextlib.suppress(AttributeError, OSError, ValueError):
-                stream.reconfigure(encoding="utf-8", errors="replace")
+        names.append("~/AppData")
+        names += [os.environ[name] for name in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SystemRoot",
+                                                 "ProgramFiles", "ProgramFiles(x86)") if os.environ.get(name)]
+    else:
+        names += ["~/Library", "/etc", "/System", "/Library", "/private/etc"]
+    return [path.resolve() for path in (Path(name).expanduser() for name in names) if path.exists()]
+
+
+def same(a, b) -> bool:
+    """Whether two existing paths are one folder, however they are spelled."""
+    x, y = os.stat(a), os.stat(b)
+    if x.st_ino and x.st_dev and y.st_ino and y.st_dev:
+        return os.path.samestat(x, y)
+    # Some network shares and FAT drives report 0, which would make every folder equal.
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def sqlite_uri(path) -> str:
+    """A read-only URI. `immutable` creates nothing beside the user's file, but ignores a
+    -wal file, so it is dropped when one holds data: newest rows matter more."""
+    text = path.as_posix()
+    if WINDOWS and path.drive and not text.startswith("//"):
+        uri = "file:///" + path.drive + url_quote(text[len(path.drive):], safe="/")
+    else:  # a network share becomes file:////server/share: SQLite wants an empty authority
+        uri = "file://" + url_quote(text, safe="/")
+    try:
+        pending = os.path.getsize(f"{path}-wal") > 0
+    except OSError:
+        pending = False
+    return uri + ("?mode=ro" if pending else "?mode=ro&immutable=1")
+
+
+def describe(exc: BaseException, path) -> str:
+    """Why one file was not read."""
+    if WINDOWS and len(str(path)) >= MAX_PATH:
+        return "경로가 너무 깁니다 (Windows 260자 제한). README의 '긴 경로' 설정을 참고하세요."
+    return f"읽기 실패: {type(exc).__name__}: {exc}"
+
+
+# --- replacing and removing what others may hold open -----------------------------------------
+
+def replace(src, dst, wait: float = 2.0) -> None:
+    """`os.replace`. Windows refuses while anyone (a query, a scanner) holds `dst` or a file
+    under `src` open, so there it is tried again for up to `wait` seconds."""
+    if not WINDOWS:
+        os.replace(src, dst)
+        return
+    end, pauses = time.monotonic() + wait, [0.05, 0.1, 0.2]
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(pauses.pop(0) if pauses else 0.5, left))
+
+
+def rmtree(path, ignore_errors: bool = False) -> None:
+    """Remove a folder and everything in it, read-only files included. A missing path is fine."""
+    end = time.monotonic() + 2
+    while True:
+        failed: list[BaseException] = []
+
+        def retry(function, name, error) -> None:
+            error = error[1] if isinstance(error, tuple) else error  # 3.11 passes exc_info
+            if isinstance(error, FileNotFoundError):
+                return
+            if function in (os.unlink, os.remove, os.rmdir) and not os.path.islink(name):
+                try:  # git pack files are read-only, which Windows will not delete
+                    os.chmod(name, os.lstat(name).st_mode | stat.S_IWRITE)
+                    function(name)
+                    return
+                except OSError as exc:
+                    error = exc
+            failed.append(error)
+
+        shutil.rmtree(path, **{"onexc" if sys.version_info >= (3, 12) else "onerror": retry})
+        if not failed:
+            return
+        if not (WINDOWS and isinstance(failed[0], PermissionError) and time.monotonic() < end):
+            break
+        time.sleep(0.1)
+    if not ignore_errors:
+        raise failed[0]
+
+
+# --- locking one file across processes --------------------------------------------------------
+
+def lock(file) -> None:
+    """Exclusive, non-blocking lock on an open file; BlockingIOError if another handle holds it.
+
+    Closing the file releases it, but call `unlock` first: Windows frees a closed file's lock
+    only when it gets around to it.
+    """
+    if WINDOWS:
+        import msvcrt
+
+        file.seek(0)  # the lock covers one byte from here, whether or not the file is that long
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                raise BlockingIOError(exc.errno, exc.strerror) from None
+            raise
+    else:
+        import fcntl
+
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def unlock(file) -> None:
+    if WINDOWS:
+        import msvcrt
+
+        file.seek(0)
+        msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
