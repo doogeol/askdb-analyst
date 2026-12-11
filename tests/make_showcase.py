@@ -29,7 +29,7 @@ def entry(question: str, text: str = "", **fields) -> dict:
             "at": dt.datetime.now().isoformat(timespec="seconds"), "text": text,
             "assumptions": [], "clarification": None, "sql": None, "result": None, "chart": None,
             "queries": [], "tokens": {"in": 0, "out": 0}, "artifact": None, "error": None,
-            "backend": "showcase", "model": "none", "seconds": 72.4, "digest": text[:200] or None,
+            "backend": "OpenCode", "model": "corp/llm-a", "seconds": 72.4, "digest": text[:200] or None,
             "sources": [], **fields}
 
 

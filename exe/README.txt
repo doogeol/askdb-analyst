@@ -5,11 +5,30 @@ Python 설치는 필요 없습니다.
 [실행]
 1. 압축을 먼저 풉니다. 압축 파일 안에서 바로 실행하지 마세요.
 2. askdb 폴더의 askdb.exe 를 두 번 누릅니다. (macOS·Linux는 askdb)
-   검은 창이 뜨고 브라우저가 열립니다. 사용하는 동안 창을 닫지 마세요.
-3. 끝내려면 그 창을 닫거나 Ctrl+C 를 누릅니다.
+   검은 창이 뜨고 askdb 창(주소창이 없는 Edge·Chrome 창)이 열립니다.
+   Edge·Chrome 이 없으면 기본 브라우저로 열립니다. 사용하는 동안 검은 창을 닫지 마세요.
+3. 끝내려면 검은 창을 닫거나 Ctrl+C 를 누릅니다.
 - askdb.exe 만 따로 옮기지 마세요. _internal 폴더가 함께 있어야 합니다.
 - 프로젝트 저장 위치: %LOCALAPPDATA%\askdb\projects
   (macOS: ~/Library/Application Support/askdb/projects, Linux: ~/.local/share/askdb/projects)
+
+[일반 브라우저로 열기]
+askdb 창이 열리지 않거나 일반 브라우저를 쓰려면, 환경 변수 ASKDB_WINDOW=browser 를 지정합니다.
+Windows는 askdb 폴더에서 powershell 을 열고 다음처럼 실행합니다.
+
+    $env:ASKDB_WINDOW = "browser"; .\askdb.exe
+
+검은 창에 표시되는 ?token= 주소를 브라우저에 붙여 넣어도 됩니다.
+
+[0.6에서 알아 둘 것]
+- 대화는 프로젝트 폴더의 chats 폴더에 저장되어 다시 실행해도 남습니다. 질문, 답, 조회 결과
+  (답마다 최대 500행), SQL 이 암호화 없이 들어갑니다. 삭제한 대화는 chats\trash 로 옮겨지고
+  30일이 지나면 지워집니다. 화면에 복원 버튼은 없습니다.
+- 질문할 때 그 질문과 맞는 문서·코드 조각이 질문과 함께 AI 모델로 전송됩니다.
+- 이전 버전에서 만든 프로젝트는 다시 동기화해야 새로 지원하는 코드·설정 파일이 들어갑니다.
+- 동시에 3개까지 답합니다. 동시에 물을 때만 실패하면 ASKDB_MAX_ASKS=1 로 지정하세요
+  (위의 ASKDB_WINDOW 와 같은 방법).
+- 0.6의 Windows·Linux 실행 파일은 아직 시험하지 않았습니다.
 
 [보안 경고]
 이 프로그램은 코드 서명이 없습니다.

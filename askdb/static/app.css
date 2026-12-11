@@ -246,7 +246,7 @@ body{height:100vh;height:100dvh;overflow:hidden;overflow:clip}
 #theme{width:40px;height:40px;flex:none;padding:0;border:0;border-radius:var(--r-2);background:transparent}
 #tabs .badge{position:absolute;display:grid;place-items:center;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-3);background:var(--warn-soft);color:var(--warn);font:600 10px/12px var(--font);font-variant-numeric:tabular-nums}
 #tabs .badge.dotted{min-width:8px;width:8px;height:8px;padding:0;background:var(--warn)}
-#tabs .badge.busy{min-width:12px;width:12px;height:12px;padding:0;background:transparent;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+#tabs .badge.busy{min-width:10px;width:10px;height:10px;padding:0;background:transparent;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
 
 main{position:relative;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;overflow:clip;background:var(--bg)}
 .view{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column}
@@ -291,7 +291,7 @@ html[data-mode=desktop][data-forced]{overflow-x:auto}
 :root[data-mode=desktop] #tabs .label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 :root[data-mode=desktop] #tabs .badge{top:2px;right:0}
 :root[data-mode=desktop] #tabs .badge.dotted{top:6px;right:6px}
-:root[data-mode=desktop] #tabs .badge.busy{top:4px;right:4px;color:var(--rail-ink-on)}
+:root[data-mode=desktop] #tabs .badge.busy{top:auto;bottom:6px;right:6px;color:var(--rail-ink-on);background:var(--rail);box-shadow:0 0 0 2px var(--rail)}
 
 #panel{grid-column:2;grid-row:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;overflow:clip;background:var(--bg-subtle);border-right:1px solid var(--line)}
 #panel-body,#drawer-slot{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden}
