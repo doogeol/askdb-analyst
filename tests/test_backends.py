@@ -414,7 +414,7 @@ def test_doctor_without_a_model_sends_nothing(fake_cli, capsys, no_leftovers):
     assert "usage: opencode run" in text and "· 2개" in text and "corp/llm-a" not in text
     assert "● other_srv connected" in text and "<server-1>" in text and '"<trace>"' in text
     assert "P2 조회 도구 연결: 통과" in text and "P3 모델 응답·도구 호출: 건너뜀" in text
-    sent = {" ".join(c["argv"]) for c in fake_cli.calls()}
+    sent = {" ".join(c["argv"]) for c in fake_cli.calls() if c["argv"][:2] != ["mcp", "add"]}
     assert sent == {"--version", "--help", "run --help", "mcp --help", "models --standalone",
                     "mcp list --standalone"}
     assert_clean(text)

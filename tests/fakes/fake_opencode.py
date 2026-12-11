@@ -111,6 +111,8 @@ def main(argv):
         print("  --model   provider/model")
     elif argv == ["models", "--standalone"]:
         print("corp/llm-a\ncorp/llm-b")
+    elif argv[:3] == ["mcp", "add", "askdb"]:
+        print("MCP server added")
     elif argv == ["mcp", "list", "--standalone"]:
         mcp_list()
     elif argv[0] == "run":

@@ -530,6 +530,18 @@ def new_run_dir() -> Path:
     return run_dir
 
 
+async def register(adapter, exe: Path, run_dir: Path) -> str:
+    """Also add askdb's server with the CLI's own command, after `write_layer`. Returns what
+    the command said, for the connection test."""
+    config = run_dir / "work" / "opencode.json"
+    command = json.loads(config.read_text(encoding="utf-8"))
+    command = command["mcp"]["servers"]["askdb"]["command"]
+    if osdep.is_batch(exe) and any(set("&|<>^%") & set(part) for part in command):
+        return ""  # cmd.exe would read these as commands
+    code, out, err = await capture([str(exe), *adapter.mcp_add_args(command)], 30, cwd=run_dir / "work")
+    return f"mcp add 종료 코드 {code}: {(out or err).strip()[-300:]}"
+
+
 def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str]) -> None:
     command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
     text = json.dumps(adapter.layer(command, other_servers))
@@ -619,6 +631,7 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
         if prepare:
             prepare(run_dir)
         write_layer(adapter, run_dir, project_root, await other_servers(adapter, exe, work))
+        await register(adapter, exe, run_dir)
         on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(exe)
         proc = await spawn([str(exe), *adapter.run_args(model, None if on_stdin else prompt)], work,
                            osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}), on_stdin)
@@ -797,12 +810,17 @@ async def check_tools(adapter, exe: Path, project_root: Path) -> tuple[bool, str
     try:
         _servers.pop(str(exe), None)  # a test looks again
         write_layer(adapter, run_dir, project_root, await other_servers(adapter, exe, run_dir / "work"))
+        added = await register(adapter, exe, run_dir)
         _, out, err = await capture([str(exe), *adapter.mcp_list_args()], 30, cwd=run_dir / "work",
-                                    env={**os.environ, **adapter.layer_env(run_dir)})
+                                    env={**os.environ, **adapter.layer_env(run_dir), "OPENCODE_PRINT_LOGS": "1"})
         servers = adapter.parse_mcp_list(out)
         passed = servers.get("askdb") is True and not any(
             connected for name, connected in servers.items() if name != "askdb")
-        return passed, last_lines(out + "\n" + err, 20)
+        if passed:
+            return True, last_lines(out, 20)
+        # Why the version in use did not take the config: only the lines about it.
+        related = [line for line in err.splitlines() if re.search("(?i)mcp|config|invalid", line)]
+        return False, "\n".join([last_lines(out, 10), added, *related[-12:]]).strip()
     finally:
         osdep.rmtree(run_dir, ignore_errors=True)
 

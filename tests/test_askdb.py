@@ -866,3 +866,26 @@ def test_a_cache_folder_name_cannot_leave_the_project(tmp_path, monkeypatch, ent
     reason = rows(p, "SELECT reason FROM agents.skipped WHERE source='bad'")[0][0]
     assert "캐시 폴더 이름이 올바르지 않습니다" in reason and ran == []
     assert [f.name for f in victim.iterdir()] == ["keep.txt"]
+
+
+@pytest.mark.parametrize("target, url", [
+    ("owner/repo", "https://github.com/owner/repo.git"),
+    ("https://github.com/owner/repo/tree/main/src", "https://github.com/owner/repo.git"),
+    ("https://www.github.com/owner/repo.git?tab=readme#top", "https://github.com/owner/repo.git"),
+    ("  git clone https://github.com/owner/repo ", "https://github.com/owner/repo.git"),
+    ("http://github.com/owner/repo/", "https://github.com/owner/repo.git"),
+    ("git@github.com:owner/repo.git", "git@github.com:owner/repo.git"),
+    ("https://github.company.co.kr/team/repo", "https://github.company.co.kr/team/repo.git"),
+    ("https://git.company.local:8443/group/sub/repo/-/tree/dev", "https://git.company.local:8443/group/sub/repo.git"),
+    ("ssh://git@git.company.local:2222/team/repo.git", "ssh://git@git.company.local:2222/team/repo.git"),
+])
+def test_addresses_people_paste(target, url):
+    found = sources.parse_repo(target)
+    assert found and found[0] == url
+
+
+@pytest.mark.parametrize("target", [
+    "repo", "https://github.com/owner", "https://host/../x", "-oProxyCommand=x/y",
+    "git@-evil:a/b", "https://user:pw@github.com/a/b", "file:///etc/passwd", "ext::sh -c x"])
+def test_addresses_that_are_not_repositories(target):
+    assert sources.parse_repo(target) is None

@@ -81,11 +81,20 @@ def layer_files(run_dir: Path) -> list[Path]:
 
 
 def layer_env(run_dir: Path) -> dict:
-    """Empty when the user already sets OPENCODE_CONFIG (their provider may live there):
-    their value stays and the layer comes from work/opencode.json alone."""
-    if os.environ.get("OPENCODE_CONFIG"):
-        return {}
-    return {"OPENCODE_CONFIG": str(run_dir / "opencode.json")}
+    """The same layer handed over by variables too, because versions differ in what they read.
+    A variable the user already sets stays theirs (their provider may live there)."""
+    env, path = {}, run_dir / "opencode.json"
+    if not os.environ.get("OPENCODE_CONFIG"):
+        env["OPENCODE_CONFIG"] = str(path)
+    if not os.environ.get("OPENCODE_CONFIG_CONTENT") and path.is_file():
+        env["OPENCODE_CONFIG_CONTENT"] = path.read_text(encoding="utf-8")
+    return env
+
+
+def mcp_add_args(command: list[str]) -> list[str]:
+    """Lets the installed version register the server in its own config format, in the
+    working folder (never --global)."""
+    return ["mcp", "add", "askdb", "--", *command]
 
 
 def env_note() -> str:

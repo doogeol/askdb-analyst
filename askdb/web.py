@@ -224,11 +224,11 @@ def folder_target(target: str) -> str:
 
 def github_target(target: str) -> str:
     target = target.strip()
-    match = sources.GITHUB.match(target)
-    if not match:
-        raise ApiError(400, "GitHub 저장소(owner/repo 또는 URL)가 아닙니다.")
-    prefix = "git@github.com:" if target.startswith("git@") else "https://github.com/"
-    return f"{prefix}{match['owner']}/{match['repo']}"
+    found = sources.parse_repo(target)
+    if not found:
+        raise ApiError(400, "저장소 주소를 알 수 없습니다. owner/repo 또는 https://github.com/owner/repo "
+                            "(사내 GitHub·GitLab 은 https://서버/owner/repo) 형식으로 적으세요.")
+    return found[0]
 
 
 def site_target(target: str) -> str:
@@ -236,7 +236,7 @@ def site_target(target: str) -> str:
         url = website.normalize(target.strip())
     except ValueError as exc:
         raise ApiError(400, str(exc)) from None
-    if sources.GITHUB.match(url):  # `add` would register it as a repository
+    if sources.looks_like_repo(url):  # `add` would register it as a repository
         raise ApiError(400, "GitHub 저장소는 type github 로 추가하세요.")
     return url
 

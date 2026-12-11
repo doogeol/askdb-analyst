@@ -15,6 +15,50 @@ GITHUB = re.compile(
     r"^(?:https://github\.com/|git@github\.com:)?(?P<owner>[A-Za-z0-9][\w-]*)/"
     r"(?P<repo>[A-Za-z0-9_.][\w.-]*?)(?:\.git)?/?$")
 
+REMOTE = re.compile(
+    r"^(?:(?P<web>https?://(?:www\.)?)|(?P<ssh>ssh://git@|git@))"
+    r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?)(?(ssh)[:/]|/)(?P<path>[^?#\s]+)")
+SEGMENT = re.compile(r"[A-Za-z0-9_][\w.-]*")
+
+
+def parse_repo(target: str) -> tuple[str, str] | None:
+    """(clone URL, cache folder name) of what a person pastes: owner/repo, a browser address
+    (also .../tree/main), a clone URL, `git clone <url>`, on github.com or a company server."""
+    text = re.sub(r"^git\s+clone\s+", "", target.strip().strip("<>\"'")).strip()
+    remote = REMOTE.match(text)
+    if remote:
+        host, path = remote["host"], remote["path"]
+        path = re.split(r"/(?:-|tree|blob|pull|pulls|issues|commit|commits|actions|releases|wiki)(?:/|$)", path)[0]
+        ssh = bool(remote["ssh"])
+    else:
+        short = GITHUB.match(text)
+        if not short:
+            return None
+        host, path, ssh = "github.com", f"{short['owner']}/{short['repo']}", False
+    parts = path.strip("/").removesuffix(".git").split("/")
+    github = host.lower() == "github.com"
+    if len(parts) < 2 or not all(SEGMENT.fullmatch(p) and ".." not in p for p in parts):
+        return None
+    if github:
+        parts = parts[:2]
+    joined = "/".join(parts)
+    if ssh:
+        url = f"ssh://git@{host}/{joined}.git" if ":" in host else f"git@{host}:{joined}.git"
+    else:  # plain http is upgraded: the repository may be private
+        url = f"https://{host}/{joined}.git"
+    folder = "__".join(parts if github else [re.sub(r"[^\w.-]", "_", host), *parts])
+    return url, folder[:120]
+
+
+def looks_like_repo(url: str) -> bool:
+    """An http address that is a repository rather than a website to crawl."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host in ("github.com", "www.github.com"):
+        return parse_repo(url) is not None
+    return parts.path.rstrip("/").endswith(".git") and parse_repo(url) is not None
+
+
 WINDOWS_PATH = re.compile(r"[A-Za-z]:[\\/]|\\\\")  # C:\... or \\server\share
 
 # Never let a repository's own config run programs while we read it.
@@ -52,14 +96,14 @@ def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
         verify: bool = True, max_pages: int | None = None) -> dict:
     config = project.load()
-    site = target.startswith(("http://", "https://")) and not GITHUB.match(target)
+    target = target.strip().strip("\"'")
+    site = target.startswith(("http://", "https://")) and not looks_like_repo(target)
     if max_pages is not None and not site:
         raise SystemExit("--max-pages 는 웹사이트에만 쓸 수 있습니다")
     local = Path("." if site else target).expanduser()
     if local.exists() and not local.is_dir():
         raise SystemExit(f"폴더가 아닙니다: {target}")
-    if not site and not local.is_dir() and not target.startswith(
-            ("https://github.com/", "git@github.com:")):
+    if not site and not local.is_dir() and not REMOTE.match(target):
         # `data/sales` also reads as owner/repo; a mistyped path must not become a repository.
         if (target.startswith(("/", ".", "~")) or WINDOWS_PATH.match(target)
                 or Path(target.split("/")[0]).is_dir()):
@@ -73,20 +117,18 @@ def add(project: Project, target: str, name: str | None = None,
         entry = {"type": "folder", "path": str(local.resolve())}
         default = local.resolve().name
     else:
-        match = GITHUB.match(target)
-        if not match:
-            raise SystemExit(f"폴더도 GitHub 저장소(owner/repo 또는 URL)도 아닙니다: {target}")
-        owner, repo = match["owner"], match["repo"]
-        url = (f"git@github.com:{owner}/{repo}.git" if target.startswith("git@")
-               else f"https://github.com/{owner}/{repo}.git")
+        found = parse_repo(target)
+        if not found:
+            raise SystemExit(f"폴더도 저장소(owner/repo 또는 URL)도 아닙니다: {target}")
+        url, folder = found
         if verify:
             try:
                 git(["ls-remote", "--exit-code", "--", url, "HEAD"], timeout=30)
             except RuntimeError as exc:
                 raise SystemExit(f"저장소에 접근할 수 없습니다: {url} ({exc})  "
                                  "(확인 없이 추가하려면 --no-verify)") from None
-        entry = {"type": "github", "url": url, "dir": f"{owner}__{repo}"}
-        default = repo
+        entry = {"type": "github", "url": url, "dir": folder}
+        default = url.removesuffix(".git").rsplit("/", 1)[-1]
     used = {s["name"] for s in config["sources"]}
     base = slug(name or default)
     candidate, n = base, 2
