@@ -19,6 +19,11 @@ TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report)$")  # askdb's tools as OpenCo
 PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
 # A private server per command: an already running one would not see the per-run config.
 STANDALONE = "--standalone"
+shared_server = lambda: False  # set by backends: some installs only see the config without it
+
+
+def server_args() -> list[str]:
+    return [] if shared_server() else [STANDALONE]
 MARKS = "●○✓✗✔✘*-• \t"
 MODEL_LINE = re.compile(r"[A-Za-z0-9._:@-]+/[A-Za-z0-9._:/@-]+")
 
@@ -37,7 +42,7 @@ def help_args() -> list[list[str]]:
 
 
 def models_args() -> list[str]:
-    return ["models", STANDALONE]
+    return ["models", *server_args()]
 
 
 def parse_models(text: str) -> list[str]:
@@ -46,7 +51,7 @@ def parse_models(text: str) -> list[str]:
 
 
 def mcp_list_args() -> list[str]:
-    return ["mcp", "list", STANDALONE]
+    return ["mcp", "list", *server_args()]
 
 
 def parse_mcp_list(text: str) -> dict[str, bool]:
@@ -104,7 +109,7 @@ def env_note() -> str:
 
 def run_args(model: str | None, prompt: str | None) -> list[str]:
     """`prompt` None: it is sent on stdin instead (always so for a .cmd on Windows)."""
-    return ["run", STANDALONE, "--format", "json", *(["--model", model] if model else []),
+    return ["run", *server_args(), "--format", "json", *(["--model", model] if model else []),
             *([] if prompt is None else [prompt])]
 
 

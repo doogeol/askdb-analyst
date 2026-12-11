@@ -630,3 +630,19 @@ def test_doctor_says_which_documents_can_be_read(capsys, monkeypatch):
     monkeypatch.setattr(extract, "available", lambda: {"pdf": True, "hwp": False})
     text, _ = doctor(capsys, "--no-model")
     assert ".pdf 읽음 · .hwp 못 읽음 · .hwpx 읽음" in text
+
+
+def test_falls_back_to_the_shared_server(fake_cli):
+    fake_cli.mode("needs-shared")
+    result = prove()
+    assert result["ok"], result["steps"]
+    assert cli_opencode.run_args(None, None) == ["run", "--format", "json"]
+    assert backends.server_marker().is_file()
+    fake_cli.mode("ok")
+    assert prove()["ok"] and not backends.server_marker().is_file()  # private server preferred
+
+
+def test_reports_both_ways_when_the_config_is_never_seen(fake_cli):
+    fake_cli.mode("never-listed")
+    detail = prove()["steps"][1]["detail"]
+    assert "[--standalone]" in detail and "[일반 서버]" in detail and not backends.server_marker().is_file()

@@ -165,6 +165,11 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - Windows 지원은 아직 실제 회사 Windows PC에서 확인되지 않았습니다.
 - Windows에서 OpenCode가 `.cmd`(npm 설치)이면 연결 테스트가 실패할 수 있습니다. 그때는 `opencode.exe` 경로를 지정하세요.
 
+## 원격 저장소는 읽기만 합니다
+
+askdb 는 github.com 과 사내 git 서버에 `ls-remote`·`clone`·`fetch` 만 실행합니다. 그 밖의 git 명령은 코드에서 거절하고,
+받아온 복사본은 push 주소를 막아 둡니다. 웹사이트 수집도 페이지를 읽기(GET)만 합니다.
+
 ## 웹 화면
 
 ```bash

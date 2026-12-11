@@ -109,11 +109,15 @@ def main(argv):
     elif argv[-1] == "--help":
         print("usage: opencode " + " ".join(argv[:-1]))
         print("  --model   provider/model")
-    elif argv == ["models", "--standalone"]:
+    elif argv in (["models", "--standalone"], ["models"]):
         print("corp/llm-a\ncorp/llm-b")
     elif argv[:3] == ["mcp", "add", "askdb"]:
         print("MCP server added")
-    elif argv == ["mcp", "list", "--standalone"]:
+    elif argv == ["mcp", "list", "--standalone"] and MODE in ("needs-shared", "never-listed"):
+        print("No MCP servers configured")
+    elif argv == ["mcp", "list"] and MODE == "never-listed":
+        print("No MCP servers configured")
+    elif argv in (["mcp", "list", "--standalone"], ["mcp", "list"]):
         mcp_list()
     elif argv[0] == "run":
         if "--model" in argv:

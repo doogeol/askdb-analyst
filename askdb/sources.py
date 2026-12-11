@@ -74,7 +74,15 @@ class GitMissing(RuntimeError):
     pass
 
 
+# Company rule: remote repositories are only ever read. Nothing else may be added here
+# without keeping that true (`reset` and `log` work on askdb's own clone and never connect).
+READ_ONLY = frozenset({"clone", "fetch", "ls-remote", "log", "reset"})
+NO_PUSH = "remote.origin.pushurl=no-push://askdb-reads-only"
+
+
 def git(args: list[str], cwd: Path | None = None, timeout: float = 600) -> str:
+    if args[0] not in READ_ONLY:
+        raise RuntimeError(f"askdb 는 저장소를 읽기만 합니다. 허용하지 않는 git 명령: {args[0]}")
     # GCM_INTERACTIVE: a background sync must not open Git Credential Manager's sign-in window.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
     executable = osdep.which("git")  # a full path: Windows would run a git.exe in the current folder
@@ -203,7 +211,7 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
     target = project.repos / folder
     if not target.exists():
         project.repos.mkdir(parents=True, exist_ok=True)
-        git(["clone", "--depth", "2000", "--no-recurse-submodules", "--",
+        git(["clone", "-c", NO_PUSH, "--depth", "2000", "--no-recurse-submodules", "--",
              source["url"], str(target)])
     elif pull:
         # This clone is askdb's own cache, so resetting it loses nothing of the user's.

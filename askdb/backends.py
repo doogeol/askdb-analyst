@@ -166,6 +166,24 @@ def update_settings(changes: dict) -> None:
 
 # --- finding the executable -------------------------------------------------------------------
 
+def server_marker() -> Path:
+    return settings_path().parent / "opencode-shared-server"
+
+
+cli_opencode.shared_server = lambda: server_marker().is_file()
+
+
+def use_shared_server(shared: bool) -> None:
+    marker = server_marker()
+    if shared:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("", encoding="utf-8", newline="\n")
+    else:
+        marker.unlink(missing_ok=True)
+    _servers.clear()
+    _models.clear()
+
+
 def variable_of(adapter) -> str:
     return f"ASKDB_{adapter.NAME.upper()}_BIN"
 
@@ -784,7 +802,16 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
     try:
         duckdb.connect(str(project_root / "warehouse.duckdb")).close()
         mark(1, "run")
+        use_shared_server(False)
         passed, detail = await check_tools(adapter, exe, project_root)
+        if not passed:  # P3 and P4 still decide whether the restriction holds this way
+            use_shared_server(True)
+            passed, again = await check_tools(adapter, exe, project_root)
+            if not passed:
+                use_shared_server(False)
+                detail = f"[--standalone]\n{detail}\n[일반 서버]\n{again}"
+        if passed:
+            result["key"] = key = proof_key(adapter, det, choice.model)
         if mark(1, "ok" if passed else "fail", detail, "" if passed else HINT_P2) and model_run:
             await check_run(adapter, exe, choice.model, project_root, mark, result)
     except OSError as exc:

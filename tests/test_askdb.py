@@ -147,9 +147,9 @@ def test_line_numbers_refer_to_the_original_text():
 def test_commit_log_is_outside_max_tables(tmp_path):
     p = folder_project(tmp_path, {"a.csv": "n\n1\n", "b.csv": "n\n2\n"}, max_tables=1)
     data = tmp_path / "data"
-    sources.git(["init", "-q"], cwd=data)
-    sources.git(["add", "."], cwd=data)
-    sources.git(["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "c"],
+    fixture_git(["init", "-q"], cwd=data)
+    fixture_git(["add", "."], cwd=data)
+    fixture_git(["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "c"],
                 cwd=data)
     sync(p)
     names = [r[0] for r in rows(p, "SELECT table_name FROM agents.tables ORDER BY 1")]
@@ -536,9 +536,9 @@ def test_cloned_repository_and_odd_file_names(tmp_path):
     origin.mkdir()
     (origin / "a[1].csv").write_text("n\n7\n")
     (origin / "a1.csv").write_text("n\n8\n")
-    sources.git(["init", "-q"], cwd=origin)
-    sources.git(["add", "."], cwd=origin)
-    sources.git(["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "첫 커밋"],
+    fixture_git(["init", "-q"], cwd=origin)
+    fixture_git(["add", "."], cwd=origin)
+    fixture_git(["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "첫 커밋"],
                 cwd=origin)
     p = Project(tmp_path / "project")
     p.init()
@@ -716,8 +716,8 @@ def test_output_that_the_console_cannot_hold_does_not_end_the_command(tmp_path, 
 
 
 def test_git_output_is_read_as_utf8(tmp_path):
-    sources.git(["init", "-q"], cwd=tmp_path)
-    sources.git(["-c", "user.name=이름", "-c", "user.email=t@example.test", "commit", "-qm", "첫 커밋 ✓",
+    fixture_git(["init", "-q"], cwd=tmp_path)
+    fixture_git(["-c", "user.name=이름", "-c", "user.email=t@example.test", "commit", "-qm", "첫 커밋 ✓",
                  "--allow-empty"], cwd=tmp_path)
     assert sources.git(["log", "--format=%an %s"], cwd=tmp_path) == "이름 첫 커밋 ✓\n"
 
@@ -825,7 +825,7 @@ def test_a_missing_git_does_not_stop_a_folder_sync(tmp_path, monkeypatch):
     p = folder_project(tmp_path, {"a.md": "a", ".git/HEAD": "ref: refs/heads/main\n"})
     monkeypatch.setattr(osdep, "which", lambda name: None)
     with pytest.raises(RuntimeError, match="Git for Windows"):
-        sources.git(["status"])
+        sources.git(["log"])
     sync(p)
     assert rows(p, "SELECT path FROM agents.skipped") == [[".git (commit log)"]]
     assert rows(p, "SELECT path FROM docs.files") == [["a.md"]]
@@ -839,8 +839,8 @@ def test_git_runs_by_full_path_without_hooks_or_prompts(monkeypatch):
         return NS(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(sources.subprocess, "run", run)
-    sources.git(["status"])
-    assert os.path.isabs(seen["argv"][0]) and seen["argv"][-1] == "status"
+    sources.git(["log"])
+    assert os.path.isabs(seen["argv"][0]) and seen["argv"][-1] == "log"
     assert {f"core.hooksPath={os.devnull}", "core.longpaths=true", "core.autocrlf=false"} <= set(seen["argv"])
     assert seen["env"]["GCM_INTERACTIVE"] == "never" and seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
@@ -889,3 +889,30 @@ def test_addresses_people_paste(target, url):
     "git@-evil:a/b", "https://user:pw@github.com/a/b", "file:///etc/passwd", "ext::sh -c x"])
 def test_addresses_that_are_not_repositories(target):
     assert sources.parse_repo(target) is None
+
+
+def fixture_git(args, cwd):
+    """Building a test repository writes; askdb itself may not (see sources.git)."""
+    import subprocess
+
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("command", ["push", "send-pack", "commit", "remote"])
+def test_git_cannot_write(command):
+    with pytest.raises(RuntimeError, match="읽기만"):
+        sources.git([command])
+
+
+def test_askdb_clones_cannot_push(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "a.csv").write_text("n\n1\n", encoding="utf-8")
+    fixture_git(["init", "-q"], cwd=origin)
+    fixture_git(["add", "."], cwd=origin)
+    fixture_git(["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "x"], cwd=origin)
+    p = Project(tmp_path / "project")
+    p.init()
+    clone = sources.resolve(p, {"name": "r", "type": "github", "url": origin.as_uri(), "dir": "o__r"})
+    config = (clone / ".git" / "config").read_text(encoding="utf-8")
+    assert "pushurl = no-push://askdb-reads-only" in config
