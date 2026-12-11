@@ -60,6 +60,7 @@ class Project:
         self.generated = self.semantic / "generated.yml"
         self.models = self.semantic / "models"
         self.repos = self.root / "repos"
+        self.sites = self.root / "sites"
         self.artifacts = self.root / "artifacts"
         self.evals = self.root / "evals.yml"
 
@@ -71,7 +72,7 @@ class Project:
             self.overrides.write_text(OVERRIDES_TEMPLATE, encoding="utf-8")
         ignore = self.root / ".gitignore"
         if not ignore.exists():
-            ignore.write_text("warehouse.duckdb*\nrepos/\nartifacts/\n", encoding="utf-8")
+            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\n", encoding="utf-8")
 
     def load(self) -> dict:
         if not self.config_path.exists():
