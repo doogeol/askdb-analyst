@@ -1,0 +1,51 @@
+# 샘플 프로젝트의 사람 검수본. 내 데이터에서는 값을 확인한 뒤에만 reviewed 로 바꾸세요.
+rules:
+  - "매출은 status = 'paid' 주문만 합산한다."
+  - "월은 'YYYY-MM' 문자열로 비교한다."
+
+tables:
+  model.shop__orders:   {description: "주문 원장", grain: "주문 1건", status: reviewed}
+  model.shop__customers: {description: "고객", grain: "고객 1명", status: reviewed}
+  model.shop__ad_spend: {description: "월·채널별 광고비", grain: "월×채널 1행", status: reviewed}
+  model.shop__traffic:  {description: "월별 방문 세션", grain: "월 1행", status: reviewed}
+
+columns:
+  model.shop__orders.status:
+    {description: "주문 상태", allowed_values: "paid, refunded, cancelled", status: reviewed}
+  model.shop__orders.amount: {description: "주문 금액(원)", status: reviewed}
+
+joins:
+  - {left: model.shop__orders.customer_id, right: model.shop__customers.customer_id, relationship: many_to_one, status: reviewed}
+
+metrics:
+  - name: monthly_revenue
+    description: "월 매출 (환불·취소 제외)"
+    status: reviewed          # 검수 체크포인트: 부가세·배송비·부분환불 처리 확인
+    sql: |
+      SELECT strftime(order_date, '%Y-%m') AS month, sum(amount) AS revenue
+      FROM model.shop__orders WHERE status = 'paid' GROUP BY 1 ORDER BY 1
+  - name: repurchase_rate
+    description: "재구매율 (전체 기간)"
+    status: reviewed          # 검수 체크포인트: 기간 기준(전체 / 90일 / 코호트)
+    sql: |
+      SELECT count(*) FILTER (WHERE n >= 2) / count(*) AS repurchase_rate
+      FROM (SELECT customer_id, count(*) AS n FROM model.shop__orders
+            WHERE status = 'paid' GROUP BY 1)
+  - name: cac_ads
+    description: "광고 채널 CAC (월별)"
+    status: draft             # 검수 체크포인트: 분모를 가입자로 볼지 첫 구매자로 볼지
+    sql: |
+      SELECT a.month, a.spend / count(c.customer_id) AS cac
+      FROM model.shop__ad_spend a
+      LEFT JOIN model.shop__customers c
+        ON c.channel = a.channel AND strftime(c.signup_date, '%Y-%m') = a.month
+      GROUP BY a.month, a.spend ORDER BY 1
+  - name: conversion_rate
+    description: "전환율 = 결제 주문 수 / 세션 수 (월별)"
+    status: draft             # 검수 체크포인트: 분자를 주문 수로 볼지 구매자 수로 볼지
+    sql: |
+      SELECT t.month, count(o.order_id) / t.sessions AS conversion_rate
+      FROM model.shop__traffic t
+      LEFT JOIN model.shop__orders o
+        ON strftime(o.order_date, '%Y-%m') = t.month AND o.status = 'paid'
+      GROUP BY t.month, t.sessions ORDER BY 1

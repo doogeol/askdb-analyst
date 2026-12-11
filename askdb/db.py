@@ -1,0 +1,88 @@
+"""The only way to the data: one read-only, sandboxed SQL execution."""
+from __future__ import annotations
+
+import datetime as dt
+import decimal
+import json
+import math
+import threading
+from pathlib import Path
+
+import duckdb
+
+MAX_ROWS = 5000
+MAX_CELL = 2000
+TIMEOUT_SECONDS = 30
+
+# Defence in depth: the file is opened read-only AND the engine may not touch
+# the filesystem or network, so read_csv('/etc/passwd'), COPY, ATTACH,
+# extension installs and re-enabling any of these all fail.
+LOCKED = {
+    "enable_external_access": "false",
+    "autoinstall_known_extensions": "false",
+    "autoload_known_extensions": "false",
+    "memory_limit": "1GB",
+    "max_temp_directory_size": "2GB",
+    "threads": "4",
+}
+
+
+class QueryError(Exception):
+    pass
+
+
+def clean(value):
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, (dt.date, dt.time, dt.datetime)):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [clean(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): clean(v) for k, v in value.items()}
+    text = str(value)
+    return text if len(text) <= MAX_CELL else text[:MAX_CELL] + "…(잘림)"
+
+
+def run_query(warehouse: Path, sql: str, max_rows: int = 200,
+              timeout: float = TIMEOUT_SECONDS, max_bytes: int | None = None) -> dict:
+    if not Path(warehouse).exists():
+        raise QueryError("웨어하우스가 없습니다. 먼저 `askdb sync` 를 실행하세요.")
+    max_rows = max(1, min(int(max_rows), MAX_ROWS))
+    try:
+        statements = duckdb.extract_statements(sql)
+        if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+            raise QueryError("읽기 전용입니다: SELECT 문 하나만 실행할 수 있습니다.")
+        con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
+        timer = threading.Timer(timeout, con.interrupt)
+        try:
+            con.execute("SET lock_configuration=true")
+            timer.start()
+            cursor = con.execute(statements[0])
+            columns = [d[0] for d in cursor.description]
+            rows = cursor.fetchmany(max_rows + 1)
+        finally:
+            timer.cancel()
+            con.close()
+    except duckdb.InterruptException:
+        raise QueryError(f"{timeout}초 제한을 넘었습니다. 범위를 좁혀 다시 시도하세요.") from None
+    except duckdb.Error as exc:
+        raise QueryError(str(exc)[:1500]) from None
+    result = {"columns": columns,
+              "rows": [[clean(v) for v in row] for row in rows[:max_rows]],
+              "truncated": len(rows) > max_rows}
+    if max_bytes is not None:
+        total = 0
+        for n, row in enumerate(result["rows"]):
+            total += len(json.dumps(row, ensure_ascii=False))
+            if total > max_bytes:
+                del result["rows"][n:]
+                result["truncated"] = True
+                result["note"] = (f"결과가 {max_bytes // 1000}KB를 넘어 {n}행만 반환했습니다. "
+                                  "집계하거나 컬럼·행을 줄이세요.")
+                break
+    return result

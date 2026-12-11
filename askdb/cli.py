@@ -1,0 +1,110 @@
+"""askdb command line."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+from . import evals, sources
+from .config import Project
+from .db import QueryError, run_query
+
+
+def prompt_lines():
+    print("질문을 입력하세요 (빈 줄이면 종료)")
+    while True:
+        try:
+            line = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not line:
+            return
+        yield line
+
+
+def review(project: Project) -> None:
+    """What a human still has to confirm."""
+    queries = {
+        "정의 문제": "SELECT content FROM agents.root WHERE section='problem' ORDER BY ord",
+        "검수 안 된 지표": "SELECT name, status, error FROM agents.metrics WHERE status <> 'reviewed'",
+        "추정 조인": "SELECT left_table||'.'||left_column, right_table||'.'||right_column, match_ratio "
+                   "FROM agents.joins WHERE status = 'inferred'",
+        "검수 안 된 테이블": "SELECT table_name, grain FROM agents.tables WHERE status <> 'reviewed'",
+        "적재하지 않은 항목": "SELECT source, path, reason FROM agents.skipped",
+    }
+    for title, sql in queries.items():
+        result = run_query(project.warehouse, sql, max_rows=50)
+        print(f"\n## {title} ({len(result['rows'])}{'+' if result['truncated'] else ''})")
+        for row in result["rows"]:
+            print("  - " + " | ".join(str(v) for v in row if v is not None))
+    print(f"\n확정하려면 {project.overrides} 에 status: reviewed 로 적고 다시 sync 하세요.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="askdb", description="폴더·GitHub 저장소를 대상으로 한 AI 데이터 분석")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def command(name: str, help_text: str):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("project", help="프로젝트 폴더")
+        return p
+
+    command("init", "새 프로젝트 만들기")
+    p = command("add", "대상 추가: 로컬 폴더 또는 GitHub 저장소")
+    p.add_argument("target")
+    p.add_argument("--name")
+    p.add_argument("--exclude", action="append", help="제외할 파일 패턴(반복 가능)")
+    p.add_argument("--include", action="append", help="이 패턴의 파일만 적재(반복 가능)")
+    p.add_argument("--no-verify", action="store_true", help="GitHub 저장소 접근 확인 생략")
+    p = command("sync", "대상을 웨어하우스로 복제·정제")
+    p.add_argument("--no-pull", action="store_true")
+    p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
+    command("review", "사람이 검수할 항목 보기")
+    p = command("sql", "읽기 전용 SQL 실행")
+    p.add_argument("query")
+    p = command("ask", "한 번 질문")
+    p.add_argument("question")
+    command("chat", "대화형 질문")
+    command("mcp", "MCP 서버(stdio) 실행")
+    p = command("eval", "평가 셋 실행")
+    p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
+    p.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args(argv)
+    project = Project(args.project)
+
+    if args.command == "init":
+        project.init()
+        print(f"프로젝트를 만들었습니다: {project.root}")
+    elif args.command == "add":
+        entry = sources.add(project, args.target, args.name, args.exclude, args.include,
+                            verify=not args.no_verify)
+        print(f"추가: {entry}\n이제 `askdb sync {args.project}` 를 실행하세요.")
+    elif args.command == "sync":
+        from .model import sync
+
+        stats = sync(project, pull=not args.no_pull, strict=args.strict)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+    elif args.command == "mcp":
+        from .mcp_server import serve
+
+        serve(project)
+    elif args.command == "eval":
+        ok = evals.check_gold(project) if args.gold_only else evals.run(project, args.repeat)
+        sys.exit(0 if ok else 1)
+    else:
+        try:
+            if args.command == "review":
+                review(project)
+            elif args.command == "sql":
+                print(json.dumps(run_query(project.warehouse, args.query), ensure_ascii=False, indent=2))
+            else:
+                from .agent import analyst, render_text
+
+                if not project.warehouse.exists():
+                    raise QueryError("먼저 `askdb sync` 를 실행하세요.")
+                questions = [args.question] if args.command == "ask" else prompt_lines()
+                asyncio.run(analyst(project, questions,
+                                    lambda _, a: print(render_text(a)), verbose=True))
+        except QueryError as exc:
+            sys.exit(str(exc))

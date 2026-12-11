@@ -1,0 +1,504 @@
+"""Copy every readable file of every source into one DuckDB database.
+
+Structured data  -> raw.<source>__<file>[__<table>]
+Text and code    -> docs.files / docs.chunks
+Git history      -> raw.<source>__git_commits
+Source files are only ever read.
+"""
+from __future__ import annotations
+
+import codecs
+import datetime as dt
+import decimal
+import fnmatch
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import zipfile
+from collections import Counter
+from pathlib import Path
+
+import duckdb
+
+from . import sources
+from .config import Project, slug
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
+             "target", ".next", ".cache", ".tmp", ".ssh", ".aws", ".gnupg"}
+SECRET_FILES = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*",
+                "id_ed25519*", "*credential*", "*secret*", "*token*.json", "*.keychain*",
+                ".netrc", ".npmrc", ".pypirc"]
+SENSITIVE_KOREAN = ("비밀번호", "주민번호", "주민등록번호")
+SENSITIVE_SEGMENTS = {"password", "passwd", "pwd", "passphrase", "secret", "ssn", "rrn", "apikey",
+                      "accesskey", "privatekey", "jumin"}
+SENSITIVE_PAIRS = {("api", "key"), ("access", "key"), ("private", "key"), ("secret", "key"),
+                   ("resident", "registration")}
+# (pattern, replacement), valid in both Python `re` and DuckDB RE2: no lookarounds.
+SECRET_PATTERNS = [
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\S]*)",
+     "[REDACTED]"),
+    (r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"
+     r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,})", "[REDACTED]"),
+    # A URL scheme is only tried right after a delimiter, so long tokens stay linear in Python.
+    (r"(?i)((?:^|[^a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+@",
+     r"\1[REDACTED]@"),
+    (r"(?i)(\b[a-z0-9_]{0,40}(?:(?:passw(?:or)?d|pwd|secret|api_?key|access_?key|private_?key)"
+     r"[a-z0-9_]{0,40}|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{4,}", r"\1[REDACTED]"),
+]
+# Column types whose values cannot hold a secret string.
+PLAIN_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+               "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE", "DECIMAL", "BOOLEAN",
+               "DATE", "TIME", "INTERVAL", "BLOB")
+TEXT_EXT = {".md", ".txt", ".rst", ".adoc", ".log", ".py", ".js", ".ts", ".tsx", ".jsx",
+            ".java", ".kt", ".go", ".rs", ".rb", ".php", ".c", ".h", ".cpp", ".cs", ".swift",
+            ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".html", ".css"}
+CSV_EXT = {".csv", ".tsv"}
+JSON_EXT = {".json", ".jsonl", ".ndjson"}
+SQLITE_EXT = {".db", ".sqlite", ".sqlite3"}
+OFFICE_EXT = {".docx", ".pptx"}
+MAX_OFFICE = 50_000_000  # the file itself, and the XML unpacked from it
+DATA_EXT = CSV_EXT | JSON_EXT | SQLITE_EXT | {".parquet", ".xlsx"}
+MAX_TEXT = 1_000_000
+MAX_DATA = 500_000_000
+CHUNK_LINES, CHUNK_CHARS = 60, 3000
+MAX_TABLES = 200  # per source
+UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+
+
+def q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def lit(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def redact(text: str) -> tuple[str, list[int]]:
+    """Replace secret values. Also return the 1-based line numbers where they started."""
+    lines: set[int] = set()
+    for pattern, _ in SECRET_PATTERNS:  # all on the original: a replaced block shifts lines
+        for match in re.finditer(pattern, text, re.ASCII):  # ASCII \b and \s, like RE2
+            start = match.start() + match[0].startswith("\n")
+            lines.add(text.count("\n", 0, start) + 1)
+    for pattern, replacement in SECRET_PATTERNS:
+        text = re.sub(pattern, replacement, text, flags=re.ASCII)
+    return text, sorted(lines)
+
+
+def redact_sql(expr: str) -> str:
+    for pattern, replacement in SECRET_PATTERNS:
+        expr = f"regexp_replace({expr}, {lit(pattern)}, {lit(replacement)}, 'g')"
+    return expr
+
+
+def secret_sql(expr: str) -> str:
+    return " OR ".join(f"regexp_matches({expr}, {lit(p)})" for p, _ in SECRET_PATTERNS)
+
+
+def sensitive_column(name: str) -> bool:
+    if any(word in name for word in SENSITIVE_KOREAN):
+        return True
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    parts = [p for p in re.split(r"[^a-z0-9]+", split) if p]
+    return (bool(SENSITIVE_SEGMENTS.intersection(parts)) or parts[-1:] == ["token"]
+            or bool(SENSITIVE_PAIRS.intersection(zip(parts, parts[1:]))))
+
+
+def decode_text(raw: bytes) -> tuple[str, str | None]:
+    """Decode a document; the second value is a note when characters were lost."""
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig", "replace"), None
+    if raw.startswith(UTF16_BOMS):
+        return raw.decode("utf-16"), None
+    for encoding in ("utf-8", "cp949"):
+        try:
+            return raw.decode(encoding), None
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8", "replace"), "인코딩 불명: 일부 문자 깨짐"
+
+
+def matches(rel: str, name: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in patterns)
+
+
+def office_text(path: Path) -> str | None:
+    """Plain text of a docx or pptx; None if its XML is too large to unpack."""
+    docx = path.suffix.lower() == ".docx"
+    with zipfile.ZipFile(path) as archive:
+        if docx:
+            members = [(0, archive.getinfo("word/document.xml"))]
+        else:
+            members = sorted(
+                (int(found[1]), info) for info in archive.infolist()
+                if (found := re.fullmatch(r"ppt/slides/slide(\d+)\.xml", info.filename)))
+        if sum(info.file_size for _, info in members) > MAX_OFFICE:
+            return None
+        parts = []
+        for number, info in members:
+            xml = archive.read(info).decode("utf-8", "replace")
+            if docx:
+                parts.append(html.unescape(re.sub(r"<[^>]+>", "", xml.replace("</w:p>", "\n"))))
+            else:
+                lines = ("".join(re.findall(r"<a:t(?:\s[^>]*)?>([^<]*)</a:t>", paragraph))
+                         for paragraph in xml.split("</a:p>"))
+                parts.append("\n".join([f"## 슬라이드 {number}",
+                                        *(html.unescape(line) for line in lines if line)]))
+    return "\n".join(parts)[:MAX_TEXT]
+
+
+def walk(root: Path, exclude: list[str]):
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".git"))
+        for name in sorted(files):
+            path = Path(folder) / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink() or not path.is_file():
+                continue
+            if any(fnmatch.fnmatch(name.lower(), p) for p in SECRET_FILES):
+                yield path, rel, "secret"
+            elif matches(rel, name, exclude):
+                yield path, rel, "excluded"
+            else:
+                yield path, rel, None
+
+
+def jsonable(value):
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, bytes):
+        return f"<blob {len(value)} bytes>"
+    return str(value)
+
+
+class Loader:
+    def __init__(self, con: duckdb.DuckDBPyConnection, tmp: Path):
+        self.con, self.tmp = con, tmp
+        self.tables: list[dict] = []
+        self.skipped: list[dict] = []
+        self.names: set[str] = set()
+        self.chunk_id = 0
+        self.options: dict[str, dict] = {}  # source name -> its project.yaml entry
+        self.failed_sources: list[str] = []
+
+    def name(self, *parts: str) -> str:
+        base = "__".join(slug(p) for p in parts if p)
+        candidate, n = base, 2
+        while candidate in self.names:
+            candidate, n = f"{base}_{n}", n + 1
+        self.names.add(candidate)
+        return candidate
+
+    def full(self, source: str, origin: str) -> bool:
+        """True (and recorded) once a source has as many tables as it is allowed."""
+        limit = self.options.get(source, {}).get("max_tables")
+        limit = MAX_TABLES if limit is None else limit  # a bare `max_tables:` means the default
+        if sum(t["source"] == source for t in self.tables) < limit:
+            return False
+        self.skipped.append({"source": source, "path": origin,
+                             "reason": f"테이블 수 제한 초과(max_tables={limit})"})
+        return True
+
+    def register(self, table: str, source: str, origin: str) -> None:
+        options = self.options.get(source, {})
+        keep, drop = options.get("keep_columns") or [], options.get("drop_columns") or []
+        columns = self.con.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema='raw' AND table_name=? ORDER BY ordinal_position", [table]).fetchall()
+        dropped: dict[str, str] = {}
+        for column, _ in columns:
+            names = (column.lower(), f"{table}.{column}".lower())
+
+            def listed(patterns):
+                return any(fnmatch.fnmatch(n, p.lower()) for p in patterns for n in names)
+
+            if sensitive_column(column) and not listed(keep):
+                dropped[column] = "민감 컬럼 제외"
+            elif listed(drop):
+                dropped[column] = "drop_columns 로 제외"
+        self.scrub(table, source, origin,
+                   [(c, t) for c, t in columns if c not in dropped], dropped)
+        for column, reason in dropped.items():
+            self.skipped.append({"source": source, "path": f"{origin}:{column}", "reason": reason})
+        if len(dropped) == len(columns):  # DuckDB cannot drop a table's last column
+            self.con.execute(f"DROP TABLE raw.{q(table)}")
+            return
+        for column in dropped:
+            self.con.execute(f"ALTER TABLE raw.{q(table)} DROP COLUMN {q(column)}")
+        self.tables.append({"table": table, "source": source, "origin": origin})
+
+    def scrub(self, table: str, source: str, origin: str, columns: list, dropped: dict) -> None:
+        """Redact secret values in text cells; mark nested columns holding one as dropped."""
+        checks = []
+        for column, data_type in columns:
+            if data_type.endswith("]") or not data_type.startswith(PLAIN_TYPES):
+                expr = q(column) if data_type == "VARCHAR" else f"{q(column)}::VARCHAR"
+                checks.append((column, data_type, secret_sql(expr)))
+        if not checks:
+            return
+        counts = self.con.execute(
+            "SELECT " + ", ".join(f"count(*) FILTER (WHERE {match})" for _, _, match in checks)
+            + f" FROM raw.{q(table)}").fetchone()
+        for (column, data_type, match), hits in zip(checks, counts):
+            if not hits:
+                continue
+            if data_type != "VARCHAR":
+                dropped[column] = "비밀값 포함 중첩 컬럼 제외"
+                continue
+            self.con.execute(f"UPDATE raw.{q(table)} SET {q(column)} = {redact_sql(q(column))} "
+                             f"WHERE {match}")
+            self.skipped.append({"source": source, "path": f"{origin}:{column}",
+                                 "reason": f"비밀값 가림 {hits}칸"})
+
+    def from_query(self, table: str, source: str, origin: str, select: str, retry=None,
+                   limited: bool = True) -> None:
+        """`retry` may return a second SELECT to try; the first error is the one reported."""
+        if limited and self.full(source, origin):
+            return
+        try:
+            self.con.execute(f"CREATE TABLE raw.{q(table)} AS {select}")
+        except duckdb.Error as exc:
+            again = retry() if retry else None
+            try:
+                if again is None:
+                    raise exc
+                self.con.execute(f"CREATE TABLE raw.{q(table)} AS {again}")
+            except duckdb.Error:
+                self.skipped.append({"source": source, "path": origin,
+                                     "reason": f"읽기 실패: {str(exc).splitlines()[0][:200]}"})
+                return
+        try:
+            self.register(table, source, origin)
+        except Exception:
+            self.con.execute(f"DROP TABLE IF EXISTS raw.{q(table)}")  # never leave it unscrubbed
+            raise
+
+    def transcode(self, path: Path) -> Path | None:
+        """A UTF-8 copy of a UTF-16 or CP949 file; None if it is neither."""
+        with path.open("rb") as handle:
+            if handle.read(2) in UTF16_BOMS:
+                encoding = "utf-16"
+            else:
+                handle.seek(0)
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                try:
+                    while chunk := handle.read(1 << 20):
+                        decoder.decode(chunk)
+                    decoder.decode(b"", True)
+                    return None  # valid UTF-8: the encoding is not the problem
+                except UnicodeDecodeError:
+                    encoding = "cp949"
+        out = self.tmp / "transcoded.csv"
+        try:
+            with open(path, encoding=encoding, newline="") as src, \
+                    out.open("w", encoding="utf-8", newline="") as dst:
+                shutil.copyfileobj(src, dst)
+        except UnicodeError:
+            return None
+        return out
+
+    def csv(self, table: str, source: str, path: Path, rel: str) -> None:
+        def select(file: Path) -> str:
+            return f"SELECT * FROM read_csv({lit(str(file))}, header=true, sample_size=-1)"
+
+        def retry() -> str | None:
+            copy = self.transcode(path)
+            return None if copy is None else select(copy)
+
+        self.from_query(table, source, rel, select(path), retry)
+
+    def from_rows(self, table: str, source: str, origin: str, columns: list[str], rows,
+                  limited: bool = True) -> None:
+        if limited and self.full(source, origin):
+            return
+        path = self.tmp / "rows.ndjson"
+        count = 0
+        with path.open("w", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False,
+                                     default=jsonable) + "\n")
+                count += 1
+        if count:
+            self.from_query(table, source, origin,
+                            f"SELECT * FROM read_json({lit(str(path))}, format='newline_delimited', "
+                            "sample_size=-1, maximum_object_size=33554432)", limited=limited)
+        else:
+            body = ", ".join(f"{q(c)} VARCHAR" for c in columns)
+            self.con.execute(f"CREATE TABLE raw.{q(table)} ({body})")
+            self.register(table, source, origin)
+
+    def sqlite(self, source: str, path: Path, rel: str, stem: str) -> None:
+        lite = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        lite.text_factory = lambda b: b.decode("utf-8", "replace")
+        try:
+            names = [r[0] for r in lite.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            for original in names:
+                cursor = lite.execute(f"SELECT * FROM {q(original)}")
+                columns = [d[0] for d in cursor.description]
+                self.from_rows(self.name(source, stem, original), source,
+                               f"{rel}#{original}", columns, cursor)
+        finally:
+            lite.close()
+
+    def xlsx(self, source: str, path: Path, rel: str, stem: str) -> None:
+        import openpyxl
+
+        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        for sheet in book.worksheets:
+            rows = sheet.iter_rows(values_only=True)
+            header = next(rows, None)
+            if not header:
+                continue
+            columns: list[str] = []
+            for i, cell in enumerate(header):
+                name = str(cell).strip() if cell is not None else f"column_{i + 1}"
+                columns.append(name if name not in columns else f"{name}_{i + 1}")
+            self.from_rows(self.name(source, stem, sheet.title), source,
+                           f"{rel}#{sheet.title}", columns,
+                           (r for r in rows if any(v is not None for v in r)))
+
+    def text(self, source: str, path: Path, rel: str) -> None:
+        raw = path.read_bytes()
+        if b"\0" in raw[:4096] and not raw.startswith(UTF16_BOMS):  # UTF-16 is full of NULs
+            self.skipped.append({"source": source, "path": rel, "reason": "바이너리"})
+            return
+        body, note = decode_text(raw)
+        if note:
+            self.skipped.append({"source": source, "path": rel, "reason": note})
+        self.store_document(source, rel, path.suffix.lower(), raw, body)
+
+    def office(self, source: str, path: Path, rel: str) -> None:
+        body = office_text(path)
+        if body is None:
+            self.skipped.append({"source": source, "path": rel, "reason": "압축 해제 크기 초과"})
+            return
+        self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
+
+    def store_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
+        """Record the original file, then index its redacted text in chunks."""
+        lines = body.splitlines()
+        self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)",
+                         [source, rel, ext, len(raw), len(lines),
+                          hashlib.sha256(raw).hexdigest(), "BEGIN " in body and "PRIVATE KEY" in body])
+        body, redacted = redact(body)
+        if redacted:
+            self.skipped.append({"source": source, "path": f"{rel}:{','.join(map(str, redacted[:20]))}",
+                                 "reason": f"비밀값 가림 {len(redacted)}줄"})
+        lines = body.splitlines()
+        start = 0
+        while start < len(lines):
+            end, size = start, 0
+            while end < len(lines) and end - start < CHUNK_LINES and size < CHUNK_CHARS:
+                size += len(lines[end]) + 1
+                end += 1
+            content = "\n".join(lines[start:end])[:CHUNK_CHARS * 2]
+            if content.strip():
+                self.chunk_id += 1
+                self.con.execute("INSERT INTO docs.chunks VALUES (?,?,?,?,?,?)",
+                                 [self.chunk_id, source, rel, start + 1, end, content])
+            start = end
+
+    def file(self, source: str, path: Path, rel: str, ambiguous: set[str]) -> None:
+        ext, size = path.suffix.lower(), path.stat().st_size
+        stem = rel.rsplit(".", 1)[0]
+        if slug(stem) in ambiguous:  # several data files share the name: keep the extension
+            stem = rel
+        if ext in CSV_EXT | JSON_EXT | {".parquet"} and set("*?[") & set(str(path)) and size <= MAX_DATA:
+            # DuckDB reads such a path as a glob pattern; load a plainly named copy.
+            plain = self.tmp / f"input{ext}"
+            shutil.copyfile(path, plain)
+            path = plain
+        if ext in DATA_EXT and size > MAX_DATA:
+            self.skipped.append({"source": source, "path": rel, "reason": "크기 초과"})
+        elif ext in CSV_EXT:
+            self.csv(self.name(source, stem), source, path, rel)
+        elif ext == ".parquet":
+            self.from_query(self.name(source, stem), source, rel,
+                            f"SELECT * FROM read_parquet({lit(str(path))})")
+        elif ext in JSON_EXT and self.looks_tabular(path):
+            self.from_query(self.name(source, stem), source, rel,
+                            f"SELECT * FROM read_json_auto({lit(str(path))}, sample_size=-1)")
+        elif ext in SQLITE_EXT:
+            self.sqlite(source, path, rel, stem)
+        elif ext == ".xlsx":
+            self.xlsx(source, path, rel, stem)
+        elif ext in OFFICE_EXT and size <= MAX_OFFICE:
+            self.office(source, path, rel)
+        elif (ext in TEXT_EXT | JSON_EXT or path.name in {"Dockerfile", "Makefile"}) and size <= MAX_TEXT:
+            self.text(source, path, rel)
+        else:
+            self.skipped.append({"source": source, "path": rel, "reason": "지원하지 않는 형식 또는 크기"})
+
+    @staticmethod
+    def looks_tabular(path: Path) -> bool:
+        """An array of objects or JSON lines is data; a settings object is a document."""
+        if path.suffix.lower() != ".json":
+            return True
+        with path.open("rb") as handle:
+            return handle.read(4096).lstrip().startswith(b"[")
+
+
+def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True) -> Loader:
+    con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
+    con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
+                "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
+    con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, "
+                "start_line BIGINT, end_line BIGINT, content VARCHAR)")
+    configured = project.load()["sources"]
+    if not configured:
+        raise SystemExit("대상이 없습니다. `askdb add <프로젝트> <폴더 | owner/repo>` 로 추가하세요.")
+    with tempfile.TemporaryDirectory() as tmp:
+        loader = Loader(con, Path(tmp))
+        errors = []
+        for source in configured:
+            name = source["name"]
+            loader.options[name] = source
+            try:
+                root = sources.resolve(project, source, pull)
+            except Exception as exc:  # one unreachable source must not stop the sync
+                loader.failed_sources.append(name)
+                errors.append(f"{name}: {exc}")
+                loader.skipped.append({"source": name, "path": "(소스 전체)",
+                                       "reason": f"소스 실패: {exc}"[:250]})
+                continue
+            exclude = list(source.get("exclude", []))
+            if project.root.is_relative_to(root.resolve()):  # never ingest our own outputs
+                exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
+            entries = list(walk(root, exclude))
+            include = source.get("include")
+            if include:
+                wanted = [e for e in entries if matches(e[1], e[0].name, include)]
+                if len(wanted) < len(entries):
+                    loader.skipped.append({
+                        "source": name, "path": "(include)",
+                        "reason": f"include 에 맞지 않아 제외: {len(entries) - len(wanted)}개"})
+                entries = wanted
+            # Decided up front, so a table name never depends on which file was walked first.
+            stems = Counter(slug(rel.rsplit(".", 1)[0]) for path, rel, reason in entries
+                            if not reason and path.suffix.lower() in DATA_EXT)
+            ambiguous = {stem for stem, count in stems.items() if count > 1}
+            for path, rel, reason in entries:
+                if reason:
+                    loader.skipped.append({"source": name, "path": rel, "reason": reason})
+                    continue
+                try:
+                    loader.file(name, path, rel, ambiguous)
+                except Exception as exc:  # one bad file must not stop the sync
+                    loader.skipped.append({"source": name, "path": rel,
+                                           "reason": f"읽기 실패: {type(exc).__name__}: {exc}"[:250]})
+            history = sources.commits(root)
+            if history:
+                loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
+                                 list(history[0]), (list(r.values()) for r in history),
+                                 limited=False)
+        if len(loader.failed_sources) == len(configured):
+            raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))
+    return loader

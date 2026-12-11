@@ -1,0 +1,37 @@
+# expected_rows 는 사람이 원본 CSV로 손계산한 값입니다. 정답 SQL 자체가 틀리는 것을 잡습니다.
+cases:
+  - id: monthly_revenue
+    question: "월별 매출을 알려줘"
+    gold_sql: |
+      SELECT strftime(order_date, '%Y-%m'), sum(amount) FROM model.shop__orders
+      WHERE status = 'paid' GROUP BY 1 ORDER BY 1
+    expected_rows: [["2026-10", 80000], ["2026-11", 155000]]
+    ordered: true
+  - id: daily_revenue_filter
+    question: "2026년 11월 3일 하루 매출은?"
+    gold_sql: |
+      SELECT sum(amount) FROM model.shop__orders
+      WHERE status = 'paid' AND order_date = DATE '2026-11-03'
+    expected_rows: [[40000]]
+  - id: repurchase_rate
+    question: "전체 기간 재구매율은 몇이야? 비율(0~1)로."
+    gold_sql: |
+      SELECT count(*) FILTER (WHERE n >= 2) / count(*) FROM
+      (SELECT customer_id, count(*) n FROM model.shop__orders WHERE status = 'paid' GROUP BY 1)
+    expected_rows: [[0.2]]
+  - id: revenue_by_channel_join
+    question: "가입 채널별 총 매출을 알려줘"
+    gold_sql: |
+      SELECT c.channel, sum(o.amount) FROM model.shop__orders o
+      JOIN model.shop__customers c USING (customer_id)
+      WHERE o.status = 'paid' GROUP BY 1
+    expected_rows: [["ads", 90000], ["search", 85000], ["referral", 60000]]
+  - id: cac_november
+    question: "2026년 11월 ads 채널 CAC는? 가입자 기준으로."
+    gold_sql: |
+      SELECT 30000 / count(*) FROM model.shop__customers
+      WHERE channel = 'ads' AND strftime(signup_date, '%Y-%m') = '2026-11'
+    expected_rows: [[30000]]
+  - id: ambiguous_performance
+    question: "요즘 성과 어때?"
+    expect: clarify
