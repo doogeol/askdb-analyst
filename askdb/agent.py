@@ -7,6 +7,7 @@ import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+from . import osdep
 from .chart import chart_spec, write_report
 from .config import Project
 from .db import QueryError, run_query
@@ -188,8 +189,8 @@ async def mcp_session(project: Project):
 
     # The server process gets no API credentials.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
-    server = StdioServerParameters(
-        command=sys.executable, args=["-m", "askdb", "mcp", str(project.root)], env=env)
+    command, *args = [*osdep.self_command(), "mcp", str(project.root)]
+    server = StdioServerParameters(command=command, args=args, env=env)
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()

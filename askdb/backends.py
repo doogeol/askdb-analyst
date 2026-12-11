@@ -16,7 +16,6 @@ import platform
 import re
 import secrets
 import subprocess
-import sys
 import tempfile
 import textwrap
 from dataclasses import dataclass, field
@@ -532,7 +531,7 @@ def new_run_dir() -> Path:
 
 
 def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str]) -> None:
-    command = [sys.executable, "-m", "askdb", "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
+    command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
     text = json.dumps(adapter.layer(command, other_servers))
     for path in adapter.layer_files(run_dir):
         path.write_text(text, encoding="utf-8", newline="\n")
@@ -907,7 +906,8 @@ async def report(proof: dict) -> str:
         listing = await command_output([str(exe), *adapter.mcp_list_args()], 30)
         _, out, _ = await capture([str(exe), *adapter.mcp_list_args()], 30)
         others = [name for name in adapter.parse_mcp_list(out) if name != "askdb"]
-        layer = adapter.layer(["<python>", "-m", "askdb", "mcp", "<project>", "--trace", "<trace>"],
+        shown = osdep.self_command("<askdb>" if osdep.frozen() else "<python>")
+        layer = adapter.layer([*shown, "mcp", "<project>", "--trace", "<trace>"],
                               [f"<server-{n}>" for n in range(1, len(others) + 1)])
         note = [OWN_SERVER] if "askdb" in adapter.parse_mcp_list(out) else []
         lines += ["", "## 도구 서버 목록", listing, *note, "", "## askdb가 만드는 설정",

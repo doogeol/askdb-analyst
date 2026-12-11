@@ -1,0 +1,44 @@
+"""dist/askdb -> dist/askdb-<version>-<os>-<arch>.zip, with the README beside the executable."""
+import os
+import platform
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from askdb import __version__  # noqa: E402
+
+SYSTEMS = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}
+MACHINES = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}
+
+
+def main() -> None:
+    dist = ROOT / "dist"
+    folder = dist / "askdb"
+    system, machine = SYSTEMS[platform.system()], platform.machine().lower()
+    target = f"{system}-{MACHINES.get(machine, machine)}"
+    # A tag build is named after its tag.
+    tag = os.environ.get("GITHUB_REF_NAME", "") if os.environ.get("GITHUB_REF_TYPE") == "tag" else ""
+    version = tag.removeprefix("v") or __version__
+
+    text = (ROOT / "exe" / "README.txt").read_text(encoding="utf-8")
+    text = text.replace("@VERSION@", version).replace("@PLATFORM@", target)
+    # With a BOM and CRLF, so that every Windows Notepad shows the Korean text.
+    (folder / "README.txt").write_text(text, encoding="utf-8-sig", newline="\r\n")
+
+    archive = dist / f"askdb-{version}-{target}.zip"
+    archive.unlink(missing_ok=True)
+    if system == "windows":
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
+            for path in sorted(folder.rglob("*")):
+                out.write(path, path.relative_to(dist))
+    else:  # keeps symlinks and the executable bit, which zipfile does not
+        subprocess.run(["zip", "-q", "-r", "-y", str(archive), "askdb"], cwd=dist, check=True)
+    print(archive)
+
+
+if __name__ == "__main__":
+    main()

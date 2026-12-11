@@ -8,3 +8,5 @@ projects/
 .pytest_cache/
 .playwright-mcp/
 .claude/
+build/
+dist/

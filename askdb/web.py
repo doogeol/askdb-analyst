@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import socket
-import sys
 import traceback
 import unicodedata
 import uuid
@@ -247,7 +246,7 @@ def warehouse_state(project: Project) -> dict:
 
 
 def sync_command(root: Path, pull: bool) -> list[str]:
-    return [sys.executable, "-m", "askdb", "sync", str(root), "--progress", *([] if pull else ["--no-pull"])]
+    return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"])]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
@@ -425,8 +424,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     @api
     async def show_project(request):
         name, project, hub = open_project(request)
-        python, root = osdep.quote(sys.executable), osdep.quote(str(project.root))
-        server = f"mcp add askdb -- {python} -m askdb mcp {root}"
+        command = [*osdep.self_command(), "mcp", str(project.root)]
+        server = "mcp add askdb -- " + " ".join(map(osdep.quote, command))
         return {"id": name, "root": str(project.root), "overrides_path": str(project.overrides),
                 "mcp_hint": f"claude {server}",
                 "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
