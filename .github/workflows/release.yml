@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Tools the build image lacks
+        if: ${{ matrix.container }}
+        run: apt-get update && apt-get install -y --no-install-recommends zip unzip
       - run: python -m pip install ".[docs]" "pyinstaller>=6.10,<7"
       - run: python -m PyInstaller --noconfirm exe/askdb.spec
       - run: python exe/make_zip.py
