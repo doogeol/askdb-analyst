@@ -8,6 +8,7 @@ import uuid
 from importlib import resources
 from pathlib import Path
 
+from . import md
 from .config import Project
 
 PAGE = """<!doctype html>
@@ -26,9 +27,12 @@ h1{font-size:20px}h2{font-size:15px;margin-top:28px}.muted{color:var(--ink2);fon
 svg text{fill:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums}svg text.v{fill:var(--ink);font-weight:600}
 figure{margin:0}.chart-title{font-size:15px;font-weight:700;margin:28px 0 8px}#tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--grid);border-radius:6px;padding:6px 9px;font-size:12px;display:none;white-space:pre}
 .scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid var(--grid);padding:5px 10px;text-align:left}
-td.n{text-align:right;font-variant-numeric:tabular-nums}pre{background:color-mix(in srgb,var(--grid) 40%,transparent);padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.c,th.c{text-align:center}pre{background:color-mix(in srgb,var(--grid) 40%,transparent);padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
+.md h1,.md h2{font-size:17px;margin:20px 0 8px}.md h3,.md h4{font-size:15px;margin:16px 0 6px}.md p,.md ul,.md ol{margin:12px 0}.md ul,.md ol{padding-left:20px}
+.md blockquote{margin:12px 0;padding-left:12px;border-left:3px solid var(--grid);color:var(--ink2)}.md hr{border:0;border-top:1px solid var(--grid)}
+code{font-size:12.5px;background:color-mix(in srgb,var(--grid) 40%,transparent);border-radius:4px;padding:1px 4px}pre code{font-size:inherit;background:none;padding:0}
 </style></head><body>
-<h1>__QUESTION__</h1><p class="muted">__WHEN__</p><p>__ANSWER__</p>__ASSUMPTIONS__
+<h1>__QUESTION__</h1><p class="muted">__WHEN__</p><div class="md">__ANSWER__</div>__ASSUMPTIONS__
 <figure id="chart"></figure><div id="tip"></div>
 <h2>표</h2><div class="scroll">__TABLE__</div>
 <h2>SQL</h2><pre>__SQL__</pre>
@@ -83,7 +87,7 @@ def write_report(project: Project, question: str, answer) -> Path:
         "__TITLE__": html.escape(question[:80]),
         "__QUESTION__": html.escape(question),
         "__WHEN__": now.strftime("%Y-%m-%d %H:%M"),
-        "__ANSWER__": html.escape(answer.text).replace("\n", "<br>"),
+        "__ANSWER__": md.to_html(answer.text),
         "__ASSUMPTIONS__": f"<h2>가정</h2><ul>{assumptions}</ul>" if assumptions else "",
         "__TABLE__": table_html(answer.result),
         "__SQL__": html.escape(answer.sql),
