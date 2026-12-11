@@ -9,11 +9,11 @@ import traceback
 
 from . import osdep
 
-STARTING = """askdb 를 시작합니다. 잠시 후 브라우저가 열립니다.
+STARTING = """askdb 를 시작합니다. 잠시 후 askdb 창이 열립니다.
 
 - 사용하는 동안 이 창을 닫지 마세요.
 - 끝내려면 이 창을 닫거나 Ctrl+C 를 누르세요.
-- 브라우저가 열리지 않으면 아래에 표시되는 주소를 복사해 여세요.
+- 창이 열리지 않으면 아래에 표시되는 주소를 복사해 여세요.
 - 프로젝트 저장 위치: {workspace}
 """
 FAILED = "\naskdb 를 시작하지 못했습니다."
@@ -37,7 +37,7 @@ def main() -> None:
         workspace.mkdir(parents=True, exist_ok=True)
         from .web import serve
 
-        serve(workspace)
+        serve(workspace, window="app")
     except KeyboardInterrupt:  # Ctrl+C while still starting
         return
     except SystemExit as exc:  # a message meant for the user

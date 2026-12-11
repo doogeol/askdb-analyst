@@ -47,6 +47,14 @@ def group_options() -> dict:
     return {"start_new_session": True}
 
 
+def detached_options() -> dict:
+    """Popen arguments for a program that outlives askdb and ignores its Ctrl+C (a browser)."""
+    if WINDOWS:
+        return {"creationflags": getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
 def kill_tree(pid: int, running: bool, force: bool = True) -> None:
     """Signal a child started with `group_options()` and everything below it.
 
@@ -181,6 +189,37 @@ def quote(argument: str) -> str:
 
         return shlex.quote(argument)
     return argument if re.fullmatch(r"[\w:\\/.\-]+", argument) else f'"{argument}"'
+
+
+# --- showing the web page ---------------------------------------------------------------------
+
+def has_display() -> bool:
+    """Whether a graphical program can show a window here."""
+    return WINDOWS or macos() or any(os.environ.get(name) for name in ("DISPLAY", "WAYLAND_DISPLAY"))
+
+
+def has_desktop() -> bool:
+    """Whether opening a browser is worth trying. Without a display Linux's `webbrowser` would
+    start a text browser in this terminal and wait for it, unless BROWSER names what to use."""
+    return has_display() or bool(os.environ.get("BROWSER"))
+
+
+def app_browser() -> str | None:
+    """Edge or Chrome, which can show a page as a window of its own (`--app`)."""
+    if WINDOWS:
+        roots = [os.environ.get(name, "") for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+        found = [os.path.join(root, *parts) for parts in
+                 (("Microsoft", "Edge", "Application", "msedge.exe"), ("Google", "Chrome", "Application", "chrome.exe"))
+                 for root in roots if os.path.isabs(root)]
+    elif macos():
+        folders = ("/Applications", os.path.expanduser("~/Applications"))
+        found = [os.path.join(folder, f"{name}.app", "Contents", "MacOS", name)
+                 for name in ("Microsoft Edge", "Google Chrome") for folder in folders]
+    else:
+        names = ("microsoft-edge", "microsoft-edge-stable", "google-chrome", "google-chrome-stable",
+                 "chromium", "chromium-browser")
+        return next(filter(None, map(which, names)), None) if has_display() else None
+    return next((path for path in found if os.path.isfile(path)), None)
 
 
 # --- files and the console --------------------------------------------------------------------

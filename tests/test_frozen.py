@@ -136,16 +136,16 @@ def double_click(monkeypatch, tmp_path):
 
 def test_double_click_serves_the_users_projects_folder(double_click, tmp_path, capsys):
     served = []
-    double_click(served.append)
-    assert served == [tmp_path / "askdb" / "projects"] and served[0].is_dir()
+    double_click(lambda workspace, window: served.append((workspace, window)))
+    assert served == [(tmp_path / "askdb" / "projects", "app")] and served[0][0].is_dir()
     out = capsys.readouterr().out
-    assert "Ctrl+C" in out and str(served[0]) in out and double_click.entered == []
+    assert "Ctrl+C" in out and str(served[0][0]) in out and double_click.entered == []
 
 
 @pytest.mark.parametrize("error, shown", [(SystemExit("포트가 모두 사용 중입니다."), "포트가 모두 사용 중입니다."),
                                           (OSError("disk"), "OSError: disk")])
 def test_double_click_keeps_the_window_open_after_an_error(double_click, capsys, error, shown):
-    def serve(workspace):
+    def serve(workspace, window):
         raise error
 
     with pytest.raises(SystemExit) as caught:
@@ -156,7 +156,7 @@ def test_double_click_keeps_the_window_open_after_an_error(double_click, capsys,
 
 
 def test_ctrl_c_ends_a_double_click_start_quietly(double_click):
-    def serve(workspace):
+    def serve(workspace, window):
         raise KeyboardInterrupt
 
     double_click(serve)

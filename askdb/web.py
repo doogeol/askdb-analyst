@@ -11,6 +11,8 @@ import os
 import re
 import secrets
 import socket
+import subprocess
+import time
 import traceback
 import unicodedata
 import uuid
@@ -18,6 +20,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from urllib.parse import quote
 
 import anthropic
 import uvicorn
@@ -27,11 +30,11 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import agent, backends, osdep, review, sources, website
+from . import __version__, agent, backends, chats, md, osdep, review, slides, sources, website
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
@@ -40,20 +43,35 @@ STATIC = Path(__file__).parent / "static"
 PROJECT_ID = re.compile(r"[A-Za-z0-9가-힣_-]{1,64}")
 # Names Windows reserves for devices: a project folder must be able to move between machines.
 RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
-MAX_BODY, MAX_ROWS, KEEP_EVENTS, KEEP_ENTRIES = 65536, 500, 50, 30
+MAX_BODY, MAX_ROWS, KEEP_EVENTS, KEEP_PHASES = 65536, 500, 50, 40
+MAX_ASKS, MOST_ASKS, QUEUE = 3, 8, 5  # answered at once by default and at most; how many more may wait
+MAX_HTML = 300_000  # characters of one ```html block
+TICKET_SECONDS = 60
+STOPPED = "중지했습니다."
+QUEUE_FULL = "동시에 답변할 수 있는 수를 넘었습니다. 진행 중인 답변이 끝난 뒤 다시 보내세요."
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                               "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                               "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; "
+                               "frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Resource-Policy": "same-origin",
     "X-Frame-Options": "DENY",
 }
+# The one thing askdb lets itself frame: HTML a model wrote, which may not run or fetch anything.
+PREVIEW = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/html/[0-9]+")
+PREVIEW_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
+                               "form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox",
+    "X-Frame-Options": "SAMEORIGIN",
+}
+NO_CLICKS = "<style>a,area{pointer-events:none!important}</style>"
 NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
                    '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,">'
                    '<title>askdb</title><link rel="stylesheet" href="/static/app.css"><body class="solo">'
                    '<main class="card solo-card"><h1>세션이 끝났습니다</h1>'
-                   "<p>터미널에 표시된 주소(토큰 포함)로 다시 여세요.</p></main></body></html>")
+                   "<p>터미널에 표시된 주소(토큰 포함)로 다시 여세요. "
+                   "askdb 창에 표시된 주소로 다시 여세요.</p></main></body></html>")
 
 
 class ApiError(Exception):
@@ -67,17 +85,68 @@ def new_sync_state(**changes) -> dict:
             "cancelled": False, **changes}
 
 
+def stamp() -> str:
+    return dt.datetime.now().isoformat(timespec="milliseconds")
+
+
+def max_asks() -> int:
+    """How many questions are answered at once; `ASKDB_MAX_ASKS=1` is one at a time."""
+    try:
+        wanted = int(os.environ.get("ASKDB_MAX_ASKS", MAX_ASKS))
+    except ValueError:
+        return MAX_ASKS
+    return min(MOST_ASKS, max(1, wanted))
+
+
+@dataclass
+class Ask:
+    """One question that is waiting for its turn or being answered."""
+    id: str
+    chat: str
+    question: str
+    order: int  # of arrival, over all projects
+    key: str  # whose past times estimate this one
+    estimate: dict | None
+    limit: int | None  # seconds after which it is stopped
+    queries: list = field(default_factory=list)
+    phase: str = "queued"
+    turn: int = 0
+    phases: list = field(default_factory=list)
+    queued_at: str = field(default_factory=stamp)
+    started_at: str | None = None
+    task: asyncio.Task | None = None
+    cancelled: bool = False
+
+    def enter(self, name: str, turn: int = 0) -> None:
+        if name == "starting" == self.phase:  # said here and again by `ask_cli`
+            return
+        self.phase = name
+        if turn:  # "query" has none and the turn goes on
+            self.turn = turn
+        self.phases.append([name, stamp()])
+        if len(self.phases) > KEEP_PHASES:
+            del self.phases[3]  # how long waiting and starting took stays known
+
+    def stop(self) -> None:
+        # Once: a second cancel would interrupt the clean-up the first one started.
+        if not self.cancelled:
+            self.cancelled = True
+            self.task.cancel()
+
+
 @dataclass
 class Hub:
-    """What the server remembers about one project, in memory only."""
-    busy: str | None = None  # "sync" or "ask"
+    """What the server remembers about one project. Conversations are also on disk (`store`)."""
     sync: dict = field(default_factory=new_sync_state)
     proc: asyncio.subprocess.Process | None = None
-    history: list = field(default_factory=list)
-    entries: list = field(default_factory=list)
-    running: dict | None = None
-    task: asyncio.Task | None = None
+    sync_task: asyncio.Task | None = None
+    asks: dict = field(default_factory=dict)  # conversation id -> Ask
+    store: chats.ChatStore | None = None  # read when first needed; the only writer of its folder
     edit: asyncio.Lock = field(default_factory=asyncio.Lock)  # one change to project files at a time
+
+    @property
+    def busy(self) -> str | None:
+        return "sync" if self.sync["running"] else "ask" if self.asks else None
 
 
 class Guard:
@@ -125,6 +194,8 @@ class Guard:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers.update(HEADERS)
+                if message["status"] == 200 and PREVIEW.fullmatch(scope["path"]):
+                    headers.update(PREVIEW_HEADERS)
                 if scope["path"] == "/" or scope["path"].startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
                 elif scope["path"].startswith("/static/"):  # revalidate: never mix two versions
@@ -145,6 +216,8 @@ def api(handler):
             result = await handler(request)
         except ApiError as exc:
             result = {"error": str(exc), "code": exc.code}, exc.status
+        except chats.ChatError as exc:
+            result = {"error": exc.message, "code": exc.code}, exc.status
         except review.ReviewError as exc:
             result = {"error": str(exc), "code": exc.code, "snippet": exc.snippet}, 409
         except (SystemExit, QueryError, RuntimeError) as exc:
@@ -152,6 +225,8 @@ def api(handler):
         except Exception as exc:
             traceback.print_exc()
             result = {"error": f"내부 오류: {type(exc).__name__}", "code": "internal"}, 500
+        if isinstance(result, Response):  # a file or a page
+            return result
         data, status = result if isinstance(result, tuple) else (result, 200)
         return JSONResponse(data, status)
     return endpoint
@@ -296,48 +371,102 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         if proc is not None:
             osdep.kill_tree(proc.pid, proc.returncode is None)
         state["running"] = False
-        hub.busy = hub.proc = None
+        hub.proc = None
 
 
-def make_entry(running: dict, answer: agent.Answer | None, error: str | None,
-               choice: backends.Choice) -> dict:
+def make_entry(ask: Ask, answer: agent.Answer | None, error: str | None, choice: backends.Choice,
+               seconds: float, digest: str | None) -> dict:
     label, model_label = backends.labels(choice)
     answer = answer or agent.Answer()
     result = answer.result
     if result and len(result["rows"]) > MAX_ROWS:
         result = {**result, "rows": result["rows"][:MAX_ROWS], "truncated": True}
-    return {"id": running["id"], "question": running["question"],
+    return {"id": ask.id, "question": ask.question,
             "at": dt.datetime.now().isoformat(timespec="seconds"), "text": answer.text,
             "assumptions": answer.assumptions, "clarification": answer.clarification, "sql": answer.sql,
-            "result": result, "chart": answer.chart, "queries": running["queries"],
+            "result": result, "chart": answer.chart, "queries": ask.queries,
             "tokens": {"in": answer.input_tokens, "out": answer.output_tokens},
             "artifact": answer.artifact, "error": error,
-            "backend": answer.backend or label, "model": answer.model or model_label}
+            "backend": answer.backend or label, "model": answer.model or model_label,
+            "seconds": seconds, "digest": digest,
+            "sources": list(getattr(answer, "sources", None) or [])}
 
 
-async def run_ask(project: Project, hub: Hub, choice: backends.Choice) -> None:
-    running, answer, error = hub.running, None, None
+def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | None, error: str | None,
+           seconds: float, digest: str | None) -> None:
+    """Move a question from running to the conversation. Nothing is awaited here, so every
+    request sees the entry exactly when the running item is gone."""
+    if hub.asks.get(ask.chat) is not ask:
+        return
     try:
-        if choice.backend != "claude_api":  # the CLI starts the MCP server itself
-            answer = await backends.ask_cli(project, running["question"], hub.history, choice,
-                                            running["queries"].append)
-        else:
-            client = anthropic.AsyncAnthropic()
-            async with agent.mcp_session(project) as session:
-                # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
-                try:
-                    answer = await agent.ask_once(project, running["question"], client, session, hub.history,
-                                                  on_query=running["queries"].append, model=choice.model)
-                except (Exception, SystemExit) as exc:
-                    error = agent.describe_error(exc)
+        hub.store.append(ask.chat, make_entry(ask, answer, error, choice, seconds, digest))
+        if error is None:
+            hub.store.record_time(ask.key, seconds)
+    except Exception:  # a full disk: the conversation must not stay "answering" for ever
+        traceback.print_exc()
+    finally:
+        del hub.asks[ask.chat]
+
+
+async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
+                  slots: asyncio.Semaphore) -> None:
+    answer, error, digest, clock = None, None, None, None
+    try:
+        if slots.locked():
+            ask.enter("queued")
+        async with slots:
+            clock = time.monotonic()
+            ask.started_at = stamp()
+            ask.enter("starting")
+            history = hub.store.history(ask.chat)
+            before = len(history)
+            if choice.backend != "claude_api":  # the CLI starts the MCP server itself
+                answer = await backends.ask_cli(project, ask.question, history, choice,
+                                                ask.queries.append, ask.enter)
+            else:
+                def queried(sql: str) -> None:
+                    ask.queries.append(sql)
+                    ask.enter("query")
+
+                client = anthropic.AsyncAnthropic()
+                async with agent.mcp_session(project) as session:
+                    # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
+                    try:
+                        ask.enter("model")
+                        answer = await agent.ask_once(project, ask.question, client, session, history,
+                                                      on_query=queried, model=choice.model)
+                        ask.enter("finishing")
+                    except (Exception, SystemExit) as exc:
+                        error = agent.describe_error(exc)
+            # A refused exchange is not added to the history, and is not told to later questions.
+            if answer is not None and len(history) > before:
+                digest = agent.digest(answer)
     except asyncio.CancelledError:
-        error = "중지했습니다."
+        error = STOPPED
         raise
     except (Exception, SystemExit) as exc:
-        error = agent.describe_error(exc)
+        error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
-        hub.entries = [*hub.entries, make_entry(running, answer, error, choice)][-KEEP_ENTRIES:]
-        hub.busy = hub.running = None
+        seconds = 0.0 if clock is None else round(time.monotonic() - clock, 1)  # waiting not counted
+        record(hub, ask, choice, answer, error, seconds, None if error else digest)
+
+
+def entry_of(entries: list[dict], eid: str) -> dict:
+    for entry in entries:
+        if entry.get("id") == eid:
+            return entry
+    raise ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
+
+
+def preview_page(text: str) -> bytes:
+    if not re.search(r"<html|<!doctype", text, re.IGNORECASE):
+        text = '<!doctype html><meta charset="utf-8"><body>' + text
+    return (text + NO_CLICKS).encode("utf-8", "replace")
+
+
+def attachment(content, media_type: str, name: str) -> Response:
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='', errors='replace')}"})
 
 
 def create_app(workspace: Path, port: int, token: str) -> Starlette:
@@ -347,6 +476,10 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     workspace = Path(workspace).expanduser().resolve()
     hubs: dict[str, Hub] = {}
     cookie = f"askdb_{port}"
+    limit = max_asks()
+    slots = asyncio.Semaphore(limit)  # one for the whole server, whatever the project
+    arrived = [0]  # questions accepted so far
+    tickets: dict[str, float] = {}  # unused one-time sign-ins -> when they expire
     # The one connection test, shared by all projects.
     test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None}
 
@@ -381,17 +514,35 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         """For changes to the AI connection; a running sync does not matter."""
         if test["running"]:
             raise ApiError(409, "연결 테스트 중입니다.", "busy")
-        if any(hub.busy == "ask" for hub in hubs.values()):
+        if any(hub.asks for hub in hubs.values()):
             raise ApiError(409, "답변 중에는 바꿀 수 없습니다.", "busy")
 
+    def new_ticket() -> str:
+        """What stands in the address askdb opens itself: it signs in once, soon, so neither
+        the browser's history nor the process list holds the session token."""
+        now = time.monotonic()
+        for old in [t for t, end in tickets.items() if end <= now]:
+            del tickets[old]
+        ticket = secrets.token_urlsafe(32)
+        tickets[ticket] = now + TICKET_SECONDS
+        return ticket
+
+    def sign_in() -> RedirectResponse:
+        response = RedirectResponse("/", 303)
+        response.set_cookie(cookie, token, path="/", httponly=True, samesite="strict")
+        return response
+
     async def index(request: Request):
+        ticket = request.query_params.get("ticket")
+        if ticket is not None and request.method == "GET":
+            if tickets.pop(ticket, 0) <= time.monotonic():
+                return HTMLResponse(NO_SESSION_PAGE, 403)
+            return sign_in()
         given = request.query_params.get("token")
         if given is not None:
             if not hmac.compare_digest(given.encode(), token.encode()):
                 return HTMLResponse(NO_SESSION_PAGE, 403)
-            response = RedirectResponse("/", 303)
-            response.set_cookie(cookie, token, path="/", httponly=True, samesite="strict")
-            return response
+            return sign_in()
         if hmac.compare_digest(request.cookies.get(cookie, "").encode(), token.encode()):
             return FileResponse(STATIC / "index.html")
         return HTMLResponse(NO_SESSION_PAGE)
@@ -411,7 +562,7 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         _, _, ai = await blocking(backends.current)
         names = listed()
         found = sorted(p for p in workspace.iterdir() if is_project(p, names)) if workspace.is_dir() else []
-        return {"workspace": str(workspace), "projects": [summary(p) for p in found], "ai": ai}
+        return {"workspace": str(workspace), "projects": [summary(p) for p in found], "ai": ai, "version": __version__}
 
     @api
     async def create_project(request):
@@ -477,9 +628,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if not project.load()["sources"]:
             raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
-        hub.busy = "sync"
         hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"))
-        hub.task = asyncio.create_task(run_sync(project, hub, pull))
+        hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
         return {}, 202
 
     @api
@@ -526,50 +676,173 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         query = string(await body(request), "sql", 20000)
         return await blocking(run_query, project.warehouse, query, max_rows=MAX_ROWS)
 
+    def open_store(request: Request) -> tuple[str, Project, Hub, chats.ChatStore]:
+        name, project, hub = open_project(request)
+        if hub.store is None:  # no await: one store per project
+            hub.store = chats.ChatStore(project)
+        return name, project, hub, hub.store
+
+    def path_id(request: Request) -> str:
+        node_id = request.path_params["cid"]
+        if not chats.ID.fullmatch(node_id):
+            raise ApiError(404, "대화를 찾을 수 없습니다.", "not_found")
+        return node_id
+
+    def chat_node(store: chats.ChatStore, cid: str) -> dict:
+        for node in store.tree()[1]:
+            if node["id"] == cid and node["type"] == "chat":
+                return node
+        raise ApiError(404, "대화를 찾을 수 없습니다.", "not_found")
+
+    def running_item(ask: Ask) -> dict:
+        ahead = 0 if ask.started_at else sum(
+            other.started_at is None and other.order < ask.order
+            for hub in hubs.values() for other in hub.asks.values())
+        return {"chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
+                "phases": ask.phases, "queries": ask.queries, "queued_at": ask.queued_at,
+                "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate}
+
+    def timing_key(choice: backends.Choice) -> str:
+        return f"{choice.backend}|{choice.model or 'default'}"
+
     @api
-    async def chat(request):
-        _, _, hub = open_project(request)
-        return {"entries": hub.entries, "running": hub.running, "busy": hub.busy}
+    async def list_chats(request):
+        _, _, hub, store = open_store(request)
+        rev, nodes = store.tree()
+        return {"rev": rev, "nodes": None if request.query_params.get("rev") == str(rev) else nodes,
+                "running": [running_item(ask) for ask in hub.asks.values()], "busy": hub.busy, "max_asks": limit}
+
+    @api
+    async def create_chat(request):
+        _, _, _, store = open_store(request)
+        data = await body(request)
+        kind, parent = data.get("type"), data.get("parent")
+        if kind not in ("chat", "folder"):
+            raise ApiError(400, "type 은 chat 또는 folder 입니다.")
+        node = store.create(kind, parent, data.get("title"))
+        return {"node": node, "rev": store.rev}, 201
+
+    @api
+    async def update_chat(request):
+        _, _, _, store = open_store(request)
+        node_id = path_id(request)
+        data = await body(request)
+        node = store.update(node_id, **{key: data[key] for key in ("title", "parent", "pinned") if key in data})
+        return {"node": node, "rev": store.rev}
+
+    @api
+    async def delete_chat(request):
+        _, _, hub, store = open_store(request)
+        removed = store.delete(path_id(request), set(hub.asks))
+        return {"removed": removed, "rev": store.rev}
+
+    @api
+    async def search_chats(request):
+        _, _, _, store = open_store(request)
+        return {"hits": await blocking(store.search, request.query_params.get("q", ""))}
+
+    @api
+    async def show_chat(request):
+        _, _, hub, store = open_store(request)
+        cid = path_id(request)
+        _, choice, _ = await blocking(backends.current)
+        # No await from here on: the entries and the running item belong to one moment.
+        node, ask = chat_node(store, cid), hub.asks.get(cid)
+        return {"node": node, "entries": store.entries(cid), "running": running_item(ask) if ask else None,
+                "estimate": store.estimate(timing_key(choice)) if choice.backend else None, "busy": hub.busy}
 
     @api
     async def ask(request):
-        _, project, hub = open_project(request)
+        _, project, hub, store = open_store(request)
+        cid = path_id(request)
         question = (await body(request)).get("question")
         question = question.strip() if isinstance(question, str) else ""
         if not 1 <= len(question) <= 4000:
             raise ApiError(400, "질문은 1~4000자여야 합니다.")
         _, choice, ai = await blocking(backends.current)
-        # No await from here to the task: two requests cannot both pass the check.
-        must_be_free(hub)
+        # No await from here to the task: two requests cannot both pass the checks.
+        node = chat_node(store, cid)
+        if hub.busy == "sync":
+            raise ApiError(409, "동기화 중에는 질문할 수 없습니다.", "busy")
+        if hub.edit.locked():  # a source or review change is still being written
+            raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+        if cid in hub.asks:
+            raise ApiError(409, "이 대화는 답변 중입니다.", "busy")
         if test["running"]:
             raise ApiError(409, "연결 테스트 중에는 질문할 수 없습니다.", "busy")
+        if sum(len(other.asks) for other in hubs.values()) >= limit + QUEUE:
+            raise ApiError(409, QUEUE_FULL, "queue_full")
         if not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         if not ai["ready"]:
             raise ApiError(409, ai["reason"], "ai_not_ready")
-        hub.busy = "ask"
-        hub.running = {"id": uuid.uuid4().hex[:8], "question": question, "queries": [],
-                       "started_at": dt.datetime.now().isoformat(timespec="seconds")}
-        hub.task = asyncio.create_task(run_ask(project, hub, choice))
-        return {"id": hub.running["id"]}, 202
+        if node["count"] >= chats.MAX_ENTRIES:
+            raise ApiError(409, chats.FULL, "too_long")
+        store.name_from_question(cid, question)
+        key = timing_key(choice)
+        arrived[0] += 1
+        item = Ask(uuid.uuid4().hex[:8], cid, question, arrived[0], key, store.estimate(key),
+                   None if choice.backend == "claude_api" else max(1, round(backends.time_limit())))
+        hub.asks[cid] = item
+        item.task = asyncio.create_task(run_ask(project, hub, item, choice, slots))
+        # A task cancelled before it first ran never entered its `try`.
+        item.task.add_done_callback(
+            lambda task: task.cancelled() and record(hub, item, choice, None, STOPPED, 0.0, None))
+        return {"id": item.id}, 202
 
     @api
     async def cancel_ask(request):
-        _, _, hub = open_project(request)
-        if hub.busy != "ask":
+        _, _, hub, store = open_store(request)
+        cid = path_id(request)
+        item = hub.asks.get(cid)
+        if item is None:
+            chat_node(store, cid)
             return {"cancelled": False}
-        hub.task.cancel()
-        await asyncio.wait([hub.task], timeout=10)
+        item.stop()
+        await asyncio.wait([item.task], timeout=10)
         return {"cancelled": True}
 
     @api
-    async def clear_chat(request):
-        _, _, hub = open_project(request)
-        if hub.busy == "ask":
-            raise ApiError(409, "답변 중에는 지울 수 없습니다.", "busy")
-        hub.history.clear()
-        hub.entries = []
-        return {}
+    async def export_chat(request):
+        _, _, _, store = open_store(request)
+        cid = path_id(request)
+        title = chat_node(store, cid)["title"]
+        return attachment(await blocking(store.export_markdown, cid), "text/markdown", f"{title}.md")
+
+    async def read_entry(request: Request) -> tuple[str, str, dict]:
+        """(project id, conversation title, entry) of an `/entries/{eid}/` route."""
+        name, _, _, store = open_store(request)
+        cid = path_id(request)
+        title = chat_node(store, cid)["title"]
+        return name, title, entry_of(await blocking(store.entries, cid), request.path_params["eid"])
+
+    async def make_deck(request: Request) -> tuple[str, str, dict]:
+        name, title, entry = await read_entry(request)
+        try:
+            deck = await blocking(slides.deck, entry, name, request.query_params.get("block", "auto"))
+        except LookupError:
+            raise ApiError(404, "슬라이드 블록이 없습니다.", "not_found") from None
+        return name, title, deck
+
+    @api
+    async def show_deck(request):
+        return (await make_deck(request))[2]
+
+    @api
+    async def download_deck(request):
+        name, title, deck = await make_deck(request)
+        return attachment(await blocking(slides.to_pptx, deck, name), slides.PPTX_TYPE, f"{title}.pptx")
+
+    @api
+    async def preview(request):
+        _, _, entry = await read_entry(request)
+        found = [text for lang, text, _ in md.fences(str(entry.get("text") or "")) if lang == "html"]
+        number = request.path_params["n"]
+        if not (number.isascii() and number.isdigit() and len(number) <= 6 and int(number) < len(found)):
+            raise ApiError(404, "HTML 블록이 없습니다.", "not_found")
+        if len(found[int(number)]) > MAX_HTML:
+            raise ApiError(413, "HTML 블록이 너무 커서 미리 볼 수 없습니다.", "too_large")
+        return Response(preview_page(found[int(number)]), media_type="text/html")
 
     @api
     async def show_settings(request):
@@ -644,15 +917,21 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(app):
         yield
+        asked = [item for hub in hubs.values() for item in hub.asks.values()]
+        for item in asked:  # all before anything is awaited: a freed slot must not start a queued one
+            item.stop()
         if test["running"]:
             await stop_test()
+        tasks = [item.task for item in asked]
         for hub in hubs.values():
             if hub.proc is not None:
                 hub.sync["cancelled"] = True
                 await terminate(hub.proc)
-            if hub.task is not None and not hub.task.done():
-                hub.task.cancel()
-                await asyncio.wait([hub.task], timeout=10)
+            if hub.sync_task is not None and not hub.sync_task.done():
+                hub.sync_task.cancel()
+                tasks.append(hub.sync_task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=10)
 
     async def http_error(request, exc):
         return JSONResponse({"error": exc.detail, "code": "http"}, exc.status_code)
@@ -669,11 +948,17 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
         ("GET", base + "/review", show_review), ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
-        ("GET", base + "/chat", chat), ("POST", base + "/chat", ask),
-        ("POST", base + "/chat/cancel", cancel_ask), ("DELETE", base + "/chat", clear_chat))]
+        ("GET", base + "/chats", list_chats), ("POST", base + "/chats", create_chat),
+        ("GET", base + "/chats/search", search_chats),  # before "{cid}", which would take it
+        ("GET", base + "/chats/{cid}", show_chat), ("PATCH", base + "/chats/{cid}", update_chat),
+        ("DELETE", base + "/chats/{cid}", delete_chat), ("POST", base + "/chats/{cid}/ask", ask),
+        ("POST", base + "/chats/{cid}/cancel", cancel_ask), ("GET", base + "/chats/{cid}/export.md", export_chat),
+        ("GET", base + "/chats/{cid}/entries/{eid}/deck", show_deck),
+        ("GET", base + "/chats/{cid}/entries/{eid}/deck.pptx", download_deck),
+        ("GET", base + "/chats/{cid}/entries/{eid}/html/{n}", preview))]
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
                     middleware=[Middleware(Guard, port=port, token=token)])
-    app.state.hubs = hubs
+    app.state.hubs, app.state.new_ticket = hubs, new_ticket
     return app
 
 
@@ -691,17 +976,36 @@ def listen(port: int) -> socket.socket:
     raise SystemExit(f"포트 {port}~{port + 10} 이 모두 사용 중입니다. --port 로 지정하세요.")
 
 
-def serve(workspace: Path, port: int = 8765, open_browser: bool = True) -> None:
+def open_ui(url: str, window: str) -> None:
+    """Show `url`: as askdb's own window (`window="app"`) where Edge or Chrome allows it, else in
+    the default browser. Where nothing can be shown, the printed address is what there is."""
+    if not osdep.has_desktop():
+        print("창을 열 수 없는 환경입니다. 위 주소를 브라우저에서 여세요.", flush=True)
+        return
+    browser = osdep.app_browser() if window == "app" else None
+    if browser:
+        try:
+            subprocess.Popen([browser, f"--app={url}", "--window-size=1280,860"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **osdep.detached_options())
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
+def serve(workspace: Path, port: int = 8765, open_browser: bool = True, window: str = "browser") -> None:
     workspace = Path(workspace).expanduser().resolve()
     if (workspace / "project.yaml").exists():
         raise SystemExit("프로젝트 폴더가 아니라 그 상위 폴더(작업 공간)를 지정하세요.")
+    chosen = os.environ.get("ASKDB_WINDOW", "").strip().lower()
+    window = chosen if chosen in ("app", "browser") else window
     sock = listen(port)
     port, token = sock.getsockname()[1], secrets.token_urlsafe(32)
     app = create_app(workspace, port, token)
-    url = f"http://127.0.0.1:{port}/?token={token}"
-    print(f"askdb 웹: {url}\n종료: Ctrl+C", flush=True)
+    address = f"http://127.0.0.1:{port}/"
+    print(f"askdb 웹: {address}?token={token}\n종료: Ctrl+C", flush=True)
     if open_browser:
-        webbrowser.open(url)
+        open_ui(f"{address}?ticket={app.state.new_ticket()}", window)
     # No `reload` or `workers`: with them uvicorn's loop on Windows cannot start child processes.
     config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
     with contextlib.suppress(KeyboardInterrupt):  # uvicorn re-raises Ctrl+C after shutting down

@@ -2,23 +2,27 @@ import asyncio
 import contextlib
 import difflib
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace as NS
+from urllib.parse import quote as url_quote
 
 import anthropic
 import pytest
 import yaml
+from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, osdep, review, sources, web
+from askdb import agent, backends, chats, cli, osdep, review, slides, sources, web
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -323,7 +327,7 @@ def test_cancelled_and_failed_sync(tmp_path, monkeypatch):
             data = {"type": "folder", "target": str(tmp_path), "left": "a.b", "right": "c.d", "status": "reviewed",
                     "sha": "x"}
             assert post(c, f"/api/projects/shop/{path}", data).json()["code"] == "busy"
-        assert post(c, "/api/projects/shop/chat", {"question": "?"}).json()["code"] == "busy"
+        assert ask(c, new_chat(c)).json()["code"] == "busy"
         assert post(c, "/api/projects/shop/sync/cancel").json() == {"cancelled": True}
         found = wait_idle(c)
         assert found["sync"]["cancelled"] and found["sync"]["error"] is None
@@ -347,8 +351,56 @@ def test_sync_waits_for_a_pending_edit(synced):
         synced.portal.call(hub.edit.release)
 
 
+CHATS = "/api/projects/shop/chats"
+SOURCES = [{"source": "shop", "path": "README.md", "lines": "1-3"}]
+FOLDERLESS = "c0000000000"  # a well-formed id nothing has
+DECK = "# 제목\n부제\n\n---\n\n# 둘째 장\n- 하나\n- 둘\n{{chart}}"
+PAGE = "<div style='color:red'>안녕</div><script>alert(1)</script>"
+ANSWER = f"## 요약\n```html\n{PAGE}\n```\n```slides\n{DECK}\n```\n```html\n<!DOCTYPE html><p>둘째</p>\n```\n"
+
+
+def new_chat(c, base=CHATS, **data):
+    reply = post(c, base, {"type": "chat", "parent": None, **data})
+    assert reply.status_code == 201, reply.text
+    return reply.json()["node"]["id"]
+
+
+def ask(c, cid, question="?", base=CHATS):
+    return post(c, f"{base}/{cid}/ask", {"question": question})
+
+
+def show(c, cid, base=CHATS):
+    reply = c.get(f"{base}/{cid}")
+    assert reply.status_code == 200, reply.text
+    return reply.json()
+
+
+def until(found, what="the expected state"):
+    for _ in range(600):
+        value = found()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(f"{what} never came")
+
+
+def answered(c, cid, base=CHATS):
+    return until(lambda: (d := show(c, cid, base))["running"] is None and d, "an answer")
+
+
+def question(c, text="?", cid=None, base=CHATS):
+    """Ask and wait; gives the entry."""
+    cid = cid or new_chat(c, base)
+    reply = ask(c, cid, text, base)
+    assert reply.status_code == 202, reply.text
+    entry = answered(c, cid, base)["entries"][-1]
+    assert entry["id"] == reply.json()["id"]
+    return entry
+
+
 def scripted(monkeypatch, *turns):
-    """A model that plays `turns`; a turn of None never answers. Returns the unplayed turns."""
+    """A model that plays `turns`; a turn of None never answers, "refuse" declines.
+    Returns the unplayed turns."""
     script = list(turns)
 
     class Messages:
@@ -356,10 +408,12 @@ def scripted(monkeypatch, *turns):
             turn = script.pop(0)
             if turn is None:
                 await asyncio.sleep(60)
+            usage = NS(input_tokens=1, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+            if turn == "refuse":
+                return NS(content=[], stop_reason="refusal", usage=usage)
             blocks = [NS(type="tool_use", id=f"t{i}", name=name, input=args)
                       for i, (name, args) in enumerate(turn)]
-            return NS(content=blocks, stop_reason="tool_use", usage=NS(
-                input_tokens=1, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            return NS(content=blocks, stop_reason="tool_use", usage=usage)
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: NS(beta=NS(messages=Messages())))
     monkeypatch.setattr(agent, "credentials_ready", lambda: True)
@@ -367,40 +421,401 @@ def scripted(monkeypatch, *turns):
     return script
 
 
-def test_chat(synced, monkeypatch):
-    url, sql = "/api/projects/shop/chat", "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
+class Gate:
+    """Stands in for the OpenCode backend: a question is answered when the test says so."""
+
+    def __init__(self):
+        self.released, self.opened, self.histories, self.started = set(), False, {}, []
+
+    async def ask_cli(self, project, question, history, choice, on_query=None, on_phase=None):
+        self.started.append(question)
+        self.histories[question] = list(history)
+        on_phase("starting")
+        on_phase("model", 2)
+        on_query("SELECT 1")
+        on_phase("query")
+        while not (self.opened or question in self.released):
+            await asyncio.sleep(0.01)
+        if question.startswith("실패"):
+            raise backends.BackendError("모델이 실패했습니다")
+        answer = agent.Answer(text=ANSWER, sql="SELECT 1", queries=["SELECT 1"], backend="OpenCode", model="m",
+                              result={"columns": ["지역", "매출"], "rows": [["서울", 3], ["부산", 2]],
+                                      "truncated": False},
+                              chart={"type": "bar", "title": "매출", "x": "지역", "labels": ["서울", "부산"],
+                                     "series": [{"name": "매출", "values": [3, 2]}]})
+        answer.sources = SOURCES
+        history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
+        return answer
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    gate = Gate()
+    monkeypatch.setattr(backends, "ask_cli", gate.ask_cli)
+    monkeypatch.setattr(backends, "current", lambda: (
+        {}, backends.Choice("opencode", "corp/llm-a", "settings"), {"ready": True, "reason": None}))
+    yield gate
+    gate.opened = True
+
+
+@pytest.fixture
+def copied(synced, tmp_path):
+    """A copy of the synced workspace, for a test that needs its own server."""
+    shutil.copytree(synced.workspace, tmp_path / "ws", ignore=shutil.ignore_patterns("chats"))
+    return tmp_path / "ws"
+
+
+# --- conversations ----------------------------------------------------------------------------
+
+def test_the_tree(synced):
+    first = synced.get(CHATS).json()
+    assert set(first) == {"rev", "nodes", "running", "busy", "max_asks"}
+    assert (first["running"], first["busy"], first["max_asks"]) == ([], None, 3)
+    assert synced.get(f"{CHATS}?rev={first['rev']}").json()["nodes"] is None
+    folder = post(synced, CHATS, {"type": "folder", "parent": None, "title": "분기 보고"}).json()["node"]
+    assert (folder["type"], folder["title"], folder["parent"]) == ("folder", "분기 보고", None)
+    cid = new_chat(synced, parent=folder["id"])
+    changed = synced.get(f"{CHATS}?rev={first['rev']}").json()
+    assert changed["rev"] > first["rev"] and {folder["id"], cid} <= {n["id"] for n in changed["nodes"]}
+    reply = post(synced, f"{CHATS}/{cid}", {"title": "환불", "pinned": True, "parent": None}, method="PATCH")
+    node = reply.json()["node"]
+    assert (node["title"], node["pinned"], node["parent"], node["titled"]) == ("환불", True, None, True)
+    assert reply.json()["rev"] == synced.get(CHATS).json()["rev"]
+    assert show(synced, cid) == {"node": node, "entries": [], "running": None, "estimate": None, "busy": None}
+
+    inner = post(synced, CHATS, {"type": "folder", "parent": folder["id"]}).json()["node"]["id"]
+    cycle = post(synced, f"{CHATS}/{folder['id']}", {"parent": inner}, method="PATCH")
+    assert (cycle.status_code, cycle.json()["code"]) == (409, "cycle")
+    for _ in range(4):
+        inner = post(synced, CHATS, {"type": "folder", "parent": inner}).json()["node"]["id"]
+    deep = post(synced, CHATS, {"type": "folder", "parent": inner})
+    assert (deep.status_code, deep.json()["code"]) == (409, "too_deep")
+    for data in ({"type": "x"}, {"type": ["chat"]}, {"type": "chat", "parent": 3},
+                 {"type": "chat", "title": " "}, {"type": "chat", "title": 5}):
+        assert post(synced, CHATS, data).status_code in (400, 404), data
+
+    removed = post(synced, f"{CHATS}/{folder['id']}", method="DELETE").json()
+    assert folder["id"] in removed["removed"] and inner in removed["removed"]
+    assert post(synced, f"{CHATS}/{cid}", method="DELETE").json()["removed"] == [cid]
+    assert synced.get(f"{CHATS}/{cid}").status_code == 404
+
+
+def test_ids_that_are_not_conversations(synced):
+    folder = post(synced, CHATS, {"type": "folder", "parent": None}).json()["node"]["id"]
+    for cid in (FOLDERLESS, "a%2Fb", "abc", "c000000000G", folder):
+        base = f"{CHATS}/{cid}"
+        for reply in (synced.get(base), ask(synced, cid), post(synced, base + "/cancel"),
+                      synced.get(base + "/export.md"), synced.get(base + "/entries/x/deck"),
+                      synced.get(base + "/entries/x/deck.pptx"), synced.get(base + "/entries/x/html/0")):
+            assert reply.status_code == 404, (cid, reply.url, reply.text)
+        if cid != folder:
+            for method in ("PATCH", "DELETE"):
+                assert post(synced, base, {"title": "a"}, method=method).status_code == 404, cid
+    cid = new_chat(synced)
+    for tail in ("/entries/none/deck", "/entries/none/deck.pptx", "/entries/none/html/0"):
+        assert synced.get(f"{CHATS}/{cid}{tail}").json()["code"] == "not_found"
+    for gone_route in ("/api/projects/shop/chat",):
+        assert synced.get(gone_route).status_code == 404 and post(synced, gone_route).status_code == 404
+
+
+def test_the_guard_covers_the_conversation_routes(synced):
+    cid = new_chat(synced)
+    for path in (CHATS, f"{CHATS}/{cid}", f"{CHATS}/{cid}/export.md", f"{CHATS}/{cid}/entries/x/html/0"):
+        assert synced.get(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403, path
+        assert synced.get(path, headers={"Cookie": f"askdb_{PORT}=wrong"}).status_code == 401, path
+    assert synced.post(f"{CHATS}/{cid}/ask", json={"question": "?"}).status_code == 403  # no Origin
+    assert synced.delete(f"{CHATS}/{cid}").status_code == 403
+    assert synced.patch(f"{CHATS}/{cid}", content="{}", headers={**POST, "Content-Type": "text/plain"}
+                        ).status_code == 415
+    assert ask(synced, cid, " ").status_code == 400 and ask(synced, cid, "x" * 4001).status_code == 400
+
+
+def test_ask_cancel_and_history(synced, monkeypatch):
+    sql = "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
     text = "<script>alert(1)</script>"
     scripted(monkeypatch, [("run_sql", {"sql": "SELECT 1"})], [("report", {
         "answer": text, "sql": sql, "chart": {"type": "bar", "title": "t", "x": "order_id", "y": ["amount"]}})])
-    assert post(synced, url, {"question": " "}).status_code == 400
-    assert post(synced, url, {"question": "매출?"}).status_code == 202
-    [entry] = wait_idle(synced, url)["entries"]
+    cid = new_chat(synced)
+    entry = question(synced, "  지난달 매출?\n자세히  ", cid)
     assert entry["error"] is None and entry["text"] == text and entry["sql"] == sql
     assert entry["result"]["rows"] and entry["chart"]["series"] and entry["queries"] == ["SELECT 1"]
+    assert set(entry) == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
+                          "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
+                          "sources"}
+    assert isinstance(entry["seconds"], float) and sql in entry["digest"]
+    assert isinstance(entry["sources"], list)  # filled by the docs search
+    node = show(synced, cid)["node"]
+    assert (node["title"], node["count"], node["titled"]) == ("지난달 매출?", 1, False)
+    store = synced.app.state.hubs["shop"].store
+    assert [m["role"] for m in store.history(cid)] == ["user", "assistant"]
 
-    hub = synced.app.state.hubs["shop"]
-    assert post(synced, url, method="DELETE").status_code == 200 and hub.history == []
     script = scripted(monkeypatch, [("run_sql", {"sql": "SELECT 2"})], None, [("report", {"answer": "다음"})])
-    assert post(synced, url, {"question": "느린 질문"}).status_code == 202
-    for _ in range(600):
-        running = synced.get(url).json()["running"]
-        if running["queries"] and len(script) == 1:  # the never-answering turn has started
-            break
-        time.sleep(0.1)
-    assert post(synced, url, method="DELETE").status_code == 409
-    assert post(synced, url + "/cancel").json() == {"cancelled": True}
-    [entry] = wait_idle(synced, url)["entries"]
-    assert entry["error"] == "중지했습니다." and entry["queries"] == ["SELECT 2"] and hub.history == []
-    assert post(synced, url, {"question": "다음 질문"}).status_code == 202
-    assert wait_idle(synced, url)["entries"][-1]["text"] == "다음"
-    assert len(hub.history) == 2
+    assert ask(synced, cid, "느린 질문").status_code == 202
+    running = until(lambda: (r := show(synced, cid)["running"])["queries"] and len(script) == 1 and r)
+    assert set(running) == {"chat", "id", "question", "phase", "turn", "phases", "queries", "queued_at",
+                            "started_at", "ahead", "limit", "estimate"}
+    assert (running["chat"], running["phase"], running["ahead"], running["limit"], running["turn"]) == (
+        cid, "query", 0, None, 0)
+    assert [name for name, _ in running["phases"]] == ["starting", "model", "query"] and running["started_at"]
+    found = synced.get(CHATS).json()
+    assert found["busy"] == "ask" and [r["chat"] for r in found["running"]] == [cid]
+    assert synced.get("/api/projects/shop").json()["busy"] == "ask"
+    assert post(synced, f"{CHATS}/{cid}/cancel").json() == {"cancelled": True}
+    stopped = show(synced, cid)
+    assert stopped["running"] is None and stopped["busy"] is None
+    entry = stopped["entries"][-1]
+    assert (entry["error"], entry["queries"], entry["digest"]) == ("중지했습니다.", ["SELECT 2"], None)
+    assert post(synced, f"{CHATS}/{cid}/cancel").json() == {"cancelled": False}
+    assert question(synced, "다음 질문", cid)["text"] == "다음"
+    assert [m["content"] for m in store.history(cid) if m["role"] == "user"] == ["  지난달 매출?\n자세히  ".strip(),
+                                                                                 "다음 질문"]
 
 
-def test_model_failure_is_described(synced, monkeypatch):
-    url = "/api/projects/shop/chat"
+def test_failed_and_refused_answers_are_not_told_again_or_timed(synced, monkeypatch):
+    cid = new_chat(synced)
+    store = lambda: synced.app.state.hubs["shop"].store
     scripted(monkeypatch)  # an empty script: the model call raises IndexError
-    assert post(synced, url, {"question": "?"}).status_code == 202
-    assert wait_idle(synced, url)["entries"][-1]["error"].startswith("IndexError")
+    entry = question(synced, "?", cid)
+    assert entry["error"].startswith("IndexError") and entry["digest"] is None
+    samples = lambda: (store().estimate(f"claude_api|{agent.MODEL}") or {"n": 0})["n"] + (
+        store().estimate("claude_api|default") or {"n": 0})["n"]
+    before = samples()
+    scripted(monkeypatch, "refuse")
+    entry = question(synced, "거절", cid)
+    assert (entry["error"], entry["digest"]) == (None, None) and "거절" in entry["text"]
+    assert store().history(cid) == [] and samples() == before + 1  # no error, so its time counts
+    scripted(monkeypatch)
+    question(synced, "?", cid)
+    assert samples() == before + 1
+
+
+def test_the_estimate_comes_from_successes_only(copied, gate):
+    with client(copied) as c:
+        cid = new_chat(c)
+        assert show(c, cid)["estimate"] is None
+        gate.opened = True
+        question(c, "실패", cid)
+        assert show(c, cid)["estimate"] is None
+        question(c, "성공", cid)
+        estimate = show(c, cid)["estimate"]
+        assert set(estimate) == {"n", "median", "p80", "last"} and estimate["n"] == 1
+        timings = json.loads((copied / "shop" / "chats" / "timings.json").read_text(encoding="utf-8"))
+        assert list(timings["samples"]) == ["opencode|corp/llm-a"]
+        gate.opened = False
+        assert ask(c, cid, "셋째").status_code == 202
+        assert show(c, cid)["running"]["estimate"] == estimate
+
+
+def test_conversations_survive_a_restart(copied, gate):
+    gate.opened = True
+    with client(copied) as c:
+        cid = new_chat(c)
+        entry = question(c, "남는 질문", cid)
+        before = c.get(CHATS).json()
+    with client(copied) as c:
+        assert c.get(CHATS).json() == before
+        assert show(c, cid)["entries"] == [entry]
+        question(c, "이어서", cid)
+        assert [m["content"] for m in gate.histories["이어서"]][::2] == ["남는 질문"]
+
+
+def test_three_answer_at_once_and_the_rest_wait(synced, gate):
+    cids = [new_chat(synced) for _ in range(5)]
+    for number, cid in enumerate(cids):
+        assert ask(synced, cid, f"질문 {number}").status_code == 202
+    items = {r["chat"]: r for r in synced.get(CHATS).json()["running"]}
+    assert [items[cid]["phase"] for cid in cids] == ["query"] * 3 + ["queued"] * 2
+    assert [items[cid]["ahead"] for cid in cids] == [0, 0, 0, 0, 1]
+    assert items[cids[3]]["started_at"] is None and [n for n, _ in items[cids[3]]["phases"]] == ["queued"]
+    assert items[cids[0]]["turn"] == 2 and items[cids[0]]["limit"] == 1800  # "query" keeps the turn
+    assert gate.started == ["질문 0", "질문 1", "질문 2"]
+
+    again = ask(synced, cids[0])
+    assert (again.status_code, again.json()["code"]) == (409, "busy")
+    sync = post(synced, "/api/projects/shop/sync")
+    assert (sync.status_code, sync.json()["code"]) == (409, "busy")
+    refused = post(synced, f"{CHATS}/{cids[4]}", method="DELETE")
+    assert (refused.status_code, refused.json()["code"]) == (409, "busy")
+    for reply in (post(synced, "/api/settings", {}, method="PUT"), post(synced, "/api/settings/test")):
+        assert (reply.status_code, reply.json()["code"]) == (409, "busy")
+
+    # stopped while still waiting: it never reaches the model
+    assert post(synced, f"{CHATS}/{cids[3]}/cancel").json() == {"cancelled": True}
+    entry = show(synced, cids[3])["entries"][-1]
+    assert (entry["error"], entry["seconds"], entry["digest"]) == ("중지했습니다.", 0.0, None)
+    assert "질문 3" not in gate.started
+    assert show(synced, cids[4])["running"]["ahead"] == 0
+
+    gate.released.add("질문 1")
+    assert answered(synced, cids[1])["entries"][-1]["error"] is None
+    started = until(lambda: show(synced, cids[4])["running"]["started_at"] and show(synced, cids[4])["running"])
+    assert [n for n, _ in started["phases"]] == ["queued", "starting", "model", "query"]
+    gate.opened = True
+    for cid in cids:
+        answered(synced, cid)
+    assert synced.get(CHATS).json()["busy"] is None
+
+
+def test_the_queue_has_an_end(copied, gate, monkeypatch):
+    shutil.copytree(copied / "shop", copied / "other")
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "1")
+    other = "/api/projects/other/chats"
+    with client(copied) as c:
+        assert c.get(CHATS).json()["max_asks"] == 1
+        for number in range(6):  # 1 + 5, over both projects
+            base = other if number % 2 else CHATS
+            assert ask(c, new_chat(c, base), str(number), base).status_code == 202
+        reply = ask(c, new_chat(c), "7")
+        assert (reply.status_code, reply.json()["code"]) == (409, "queue_full")
+        assert reply.json()["error"] == web.QUEUE_FULL and gate.started == ["0"]
+
+
+@pytest.mark.parametrize("value, expected", [(None, 3), ("x", 3), ("0", 1), ("-4", 1), ("5", 5), ("99", 8)])
+def test_how_many_are_answered_at_once(monkeypatch, value, expected):
+    monkeypatch.delenv("ASKDB_MAX_ASKS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("ASKDB_MAX_ASKS", value)
+    assert web.max_asks() == expected
+
+
+def test_closing_the_server_stops_every_question(copied, gate, monkeypatch):
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "2")
+    with client(copied) as c:
+        cids = [new_chat(c) for _ in range(4)]
+        for number, cid in enumerate(cids):
+            assert ask(c, cid, str(number)).status_code == 202
+    assert gate.started == ["0", "1"]  # a freed slot did not start a waiting one
+    with client(copied) as c:
+        for cid in cids:
+            assert [e["error"] for e in show(c, cid)["entries"]] == ["중지했습니다."]
+
+
+def test_a_question_stopped_before_it_began_is_still_recorded(synced, gate, monkeypatch):
+    real = asyncio.create_task
+
+    def create_task(coroutine, **options):
+        task = real(coroutine, **options)
+        if coroutine.__name__ == "run_ask":
+            task.cancel()
+        return task
+
+    monkeypatch.setattr(web.asyncio, "create_task", create_task)
+    cid = new_chat(synced)
+    assert ask(synced, cid, "?").status_code == 202
+    assert answered(synced, cid)["entries"][-1]["error"] == "중지했습니다." and gate.started == []
+
+
+def test_sync_and_questions_exclude_each_other(copied, gate, monkeypatch):
+    sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+    monkeypatch.setattr(web, "sync_command", lambda root, pull: sleeper)
+    with client(copied) as c:
+        cid = new_chat(c)
+        assert post(c, "/api/projects/shop/sync").status_code == 202
+        reply = ask(c, cid)
+        assert (reply.status_code, reply.json()["code"]) == (409, "busy")
+        assert c.get(CHATS).json()["busy"] == "sync"
+        post(c, "/api/projects/shop/sync/cancel")
+        wait_idle(c)
+        assert ask(c, cid).status_code == 202
+        assert post(c, "/api/projects/shop/sync").json()["code"] == "busy"
+
+
+def test_refusals_before_a_question_is_accepted(copied, gate, monkeypatch):
+    gate.opened = True
+    with client(copied) as c:
+        cid = new_chat(c)
+        monkeypatch.setattr(chats, "MAX_ENTRIES", 1)
+        question(c, "하나", cid)
+        full = ask(c, cid)
+        assert (full.status_code, full.json()["code"], full.json()["error"]) == (409, "too_long", chats.FULL)
+        Project(copied / "shop").warehouse.unlink()
+        reply = ask(c, new_chat(c))
+        assert (reply.status_code, reply.json()["code"]) == (409, "no_warehouse")
+        assert c.get(CHATS).json()["running"] == []
+
+
+def test_a_long_run_keeps_forty_phases():
+    item = web.Ask("e", "c", "q", 1, "k", None, 1800)
+    for turn in range(1, 60):
+        item.enter("model", turn)
+        item.enter("query")
+    assert len(item.phases) == 40 and item.turn == 59
+    assert [name for name, _ in item.phases[:3]] == ["model", "query", "model"]
+
+
+# --- search, export, decks, preview -----------------------------------------------------------
+
+def test_search_export_and_decks(synced, gate):
+    gate.opened = True
+    cid = new_chat(synced)
+    entry = question(synced, "지역별 매출 보여줘", cid)
+    assert entry["sources"] == SOURCES
+    hits = synced.get(f"{CHATS}/search", params={"q": "지역별"}).json()["hits"]
+    mine = [h for h in hits if h["chat"] == cid]
+    assert [h["entry"] for h in mine] == [None, entry["id"]] and mine[0]["match"] == "지역별"
+    assert set(mine[0]) == {"chat", "title", "entry", "at", "before", "match", "after"}
+    assert synced.get(f"{CHATS}/search").status_code == 400
+    assert synced.get(f"{CHATS}/search", params={"q": "x" * 101}).status_code == 400
+
+    export = synced.get(f"{CHATS}/{cid}/export.md")
+    assert export.status_code == 200 and export.headers["content-type"] == "text/markdown; charset=utf-8"
+    assert export.headers["content-disposition"] == (
+        "attachment; filename*=UTF-8''" + url_quote("지역별 매출 보여줘.md", safe=""))
+    assert export.text.startswith("# 지역별 매출 보여줘\n") and "| 서울 | 3 |" in export.text
+    assert export.headers["x-frame-options"] == "DENY" and export.headers["cache-control"] == "no-store"
+
+    base = f"{CHATS}/{cid}/entries/{entry['id']}"
+    deck = synced.get(f"{base}/deck?block=0").json()
+    assert deck["source"] == "block" and [s["title"] for s in deck["slides"]][:2] == ["제목", "둘째 장"]
+    auto = synced.get(f"{base}/deck").json()
+    assert auto == synced.get(f"{base}/deck?block=auto").json() and auto["source"] == "auto"
+    for bad in ("1", "x", "-1"):
+        assert synced.get(f"{base}/deck?block={bad}").status_code == 404, bad
+        assert synced.get(f"{base}/deck.pptx?block={bad}").status_code == 404, bad
+    for block, count in (("0", len(deck["slides"])), ("auto", len(auto["slides"]))):
+        file = synced.get(f"{base}/deck.pptx?block={block}")
+        assert file.status_code == 200 and file.headers["content-type"] == slides.PPTX_TYPE
+        assert file.headers["content-disposition"].startswith("attachment; filename*=UTF-8''")
+        assert file.headers["content-disposition"].endswith(".pptx")
+        assert len(Presentation(io.BytesIO(file.content)).slides) == count
+
+
+def test_the_preview_route(synced, gate):
+    gate.opened = True
+    cid = new_chat(synced)
+    base = f"{CHATS}/{cid}/entries/{question(synced, '화면', cid)['id']}/html"
+    page = synced.get(f"{base}/0")
+    assert page.status_code == 200 and page.headers["content-type"] == "text/html; charset=utf-8"
+    assert page.text == ('<!doctype html><meta charset="utf-8"><body>' + PAGE
+                         + "<style>a,area{pointer-events:none!important}</style>")
+    assert synced.get(f"{base}/1").text == "<!DOCTYPE html><p>둘째</p>" + web.NO_CLICKS  # not wrapped again
+    expected = {
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
+                                   "form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox",
+        "x-frame-options": "SAMEORIGIN", "cache-control": "no-store", "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin"}
+    assert {name: page.headers[name] for name in expected} == expected
+    iframe = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}
+    assert synced.get(f"{base}/0", headers=iframe).status_code == 200
+
+    for number in ("2", "-1", "x", "00000000"):
+        missing = synced.get(f"{base}/{number}")
+        assert missing.status_code == 404 and missing.headers["x-frame-options"] == "DENY", number
+    for path in ("/", "/static/app.js", "/api/status", f"{CHATS}/{cid}", f"{base}/0/x"):
+        headers = synced.get(path).headers
+        assert headers["x-frame-options"] == "DENY", path
+        assert "frame-ancestors 'none'" in headers["content-security-policy"], path
+        assert "frame-src 'self';" in headers["content-security-policy"], path
+    refused = synced.get(f"{base}/0", headers={"Sec-Fetch-Site": "cross-site"})
+    assert refused.status_code == 403 and refused.headers["x-frame-options"] == "DENY"
+
+
+def test_a_huge_page_is_not_previewed(synced, gate, monkeypatch):
+    gate.opened = True
+    cid = new_chat(synced)
+    entry = question(synced, "큰 화면", cid)
+    monkeypatch.setattr(web, "MAX_HTML", len(PAGE) - 1)
+    assert synced.get(f"{CHATS}/{cid}/entries/{entry['id']}/html/0").status_code == 413
 
 
 def test_chat_needs_credentials_but_sql_does_not(synced, monkeypatch):
@@ -409,10 +824,94 @@ def test_chat_needs_credentials_but_sql_does_not(synced, monkeypatch):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(synced.workspace))  # no stored login either
     monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
-    reply = post(synced, "/api/projects/shop/chat", {"question": "?"})
+    reply = ask(synced, new_chat(synced))
     assert (reply.status_code, reply.json()["code"]) == (409, "ai_not_ready")
     assert reply.json()["error"] == backends.NO_CREDENTIALS
     assert post(synced, "/api/projects/shop/sql", {"sql": "SELECT 1"}).status_code == 200
+
+
+# --- signing in and opening the window --------------------------------------------------------
+
+def test_a_ticket_signs_in_once_and_not_for_long(tmp_path, monkeypatch):
+    with client(tmp_path, signed_in=False) as c:
+        ticket = c.app.state.new_ticket()
+        assert len(ticket) >= 32 and ticket != c.app.state.new_ticket() and TOKEN not in ticket
+        assert c.head(f"/?ticket={ticket}").status_code == 200  # a probe does not use it up
+        login = c.get(f"/?ticket={ticket}", headers={"Sec-Fetch-Site": "none"})
+        assert (login.status_code, login.headers["location"]) == (303, "/")
+        assert f"askdb_{PORT}={TOKEN}" in login.headers["set-cookie"] and "HttpOnly" in login.headers["set-cookie"]
+        assert c.get("/api/status").status_code == 200
+        c.cookies.clear()
+        for used in (ticket, "wrong", "", TOKEN):
+            page = c.get(f"/?ticket={used}")
+            assert page.status_code == 403 and "set-cookie" not in page.headers, used
+            assert "askdb 창에 표시된 주소로 다시 여세요." in page.text
+        monkeypatch.setattr(web, "TICKET_SECONDS", -1)
+        assert c.get(f"/?ticket={c.app.state.new_ticket()}").status_code == 403
+        assert c.get(f"/?token={TOKEN}").status_code == 303  # the printed address still works
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    """What `open_ui` would have started."""
+    seen = NS(popen=[], browser=[])
+    monkeypatch.setattr(web.subprocess, "Popen", lambda argv, **options: seen.popen.append((argv, options)))
+    monkeypatch.setattr(web.webbrowser, "open", lambda url: seen.browser.append(url))
+    monkeypatch.setattr(osdep, "has_desktop", lambda: True)
+    monkeypatch.setattr(osdep, "app_browser", lambda: "/opt/edge")
+    return seen
+
+
+def test_open_ui_picks_the_app_window_or_the_browser(opened, monkeypatch, capsys):
+    web.open_ui("http://x/?ticket=t", "app")
+    [(argv, options)] = opened.popen
+    assert argv == ["/opt/edge", "--app=http://x/?ticket=t", "--window-size=1280,860"] and not opened.browser
+    assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
+    assert set(osdep.detached_options()) <= set(options) and "shell" not in options
+
+    web.open_ui("u1", "browser")
+    monkeypatch.setattr(osdep, "app_browser", lambda: None)
+    web.open_ui("u2", "app")
+    monkeypatch.setattr(osdep, "app_browser", lambda: "/opt/edge")
+
+    def refuse(*args, **kwargs):
+        raise OSError("blocked by policy")
+
+    monkeypatch.setattr(web.subprocess, "Popen", refuse)
+    web.open_ui("u3", "app")
+    assert opened.browser == ["u1", "u2", "u3"] and len(opened.popen) == 1
+
+    monkeypatch.setattr(osdep, "has_desktop", lambda: False)
+    web.open_ui("u4", "app")
+    assert len(opened.browser) == 3 and "위 주소" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("given, variable, expected", [
+    ("browser", None, "browser"), ("app", None, "app"), ("browser", "app", "app"), ("app", " Browser ", "browser"),
+    ("app", "window", "app")])
+def test_serve_opens_a_ticket_and_prints_the_token(tmp_path, monkeypatch, capsys, given, variable, expected):
+    monkeypatch.delenv("ASKDB_WINDOW", raising=False)
+    if variable:
+        monkeypatch.setenv("ASKDB_WINDOW", variable)
+    shown = []
+    monkeypatch.setattr(web, "open_ui", lambda url, window: shown.append((url, window)))
+    monkeypatch.setattr(web.uvicorn.Server, "run", lambda self, sockets: sockets[0].close())
+    web.serve(tmp_path, 0, window=given)
+    [(url, window)] = shown
+    printed = capsys.readouterr().out
+    token = re.search(r"\?token=([\w-]+)", printed)[1]
+    assert window == expected and re.fullmatch(r"http://127\.0\.0\.1:\d+/\?ticket=[\w-]{32,}", url)
+    assert token not in url and "ticket" not in printed
+    web.serve(tmp_path, 0, False)
+    assert len(shown) == 1
+
+
+def test_the_window_option_of_the_command_line(tmp_path, monkeypatch):
+    served = []
+    monkeypatch.setattr(web, "serve", lambda *args: served.append(args))
+    cli.main(["web", str(tmp_path)])
+    cli.main(["web", str(tmp_path), "--window", "app", "--no-open"])
+    assert [(args[2], args[3]) for args in served] == [(True, "browser"), (False, "app")]
 
 
 # --- the AI connection ------------------------------------------------------------------------
@@ -446,8 +945,10 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
     assert ai == {"ready": False, "backend": None, "label": None, "model": None, "model_label": "기본 모델",
                   "reason": ai["reason"], "destination": None}
     assert ai["reason"].startswith("OpenCode를 찾지 못했습니다.")
-    reply = post(synced, "/api/projects/shop/chat", {"question": "?"})
+    cid = new_chat(synced)
+    reply = ask(synced, cid)
     assert (reply.status_code, reply.json()["code"], reply.json()["error"]) == (409, "ai_not_ready", ai["reason"])
+    assert show(synced, cid)["estimate"] is None
     assert post(synced, "/api/projects/shop/sql", {"sql": "SELECT 1"}).status_code == 200
     started = post(synced, "/api/settings/test")
     assert (started.status_code, started.json()["error"]) == (400, backends.CLI_ONLY)
@@ -457,11 +958,8 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
 
 
 def test_claude_api_entries_say_what_answered(synced, monkeypatch):
-    url = "/api/projects/shop/chat"
     scripted(monkeypatch, [("report", {"answer": "답"})])
-    assert post(synced, url, method="DELETE").status_code == 200
-    assert post(synced, url, {"question": "?"}).status_code == 202
-    entry = wait_idle(synced, url)["entries"][-1]
+    entry = question(synced)
     assert (entry["backend"], entry["model"], entry["error"]) == ("Claude API", agent.MODEL, None)
 
 
@@ -498,23 +996,11 @@ def test_settings_api(synced, fake_cli):
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 
-def test_nothing_changes_while_asking(synced, monkeypatch, fake_cli):
-    url = "/api/projects/shop/chat"
-    scripted(monkeypatch, None)
-    assert post(synced, url, {"question": "느린 질문"}).status_code == 202
-    try:
-        for reply in (post(synced, "/api/settings", {}, method="PUT"), post(synced, "/api/settings/test")):
-            assert (reply.status_code, reply.json()["code"]) == (409, "busy")
-    finally:
-        post(synced, url + "/cancel")
-
-
 def test_connect_ask_and_change_the_model(synced, fake_cli, monkeypatch):
-    url = "/api/projects/shop/chat"
     monkeypatch.setattr(agent, "run_loop", None)  # calling the API loop would fail the entry
-    assert post(synced, url, method="DELETE").status_code == 200
     use_opencode(synced)
-    refused = post(synced, url, {"question": "?"})
+    cid = new_chat(synced)
+    refused = ask(synced, cid)
     assert (refused.status_code, refused.json()["error"]) == (409, backends.NO_PROOF)
 
     found = pass_test(synced)
@@ -522,26 +1008,36 @@ def test_connect_ask_and_change_the_model(synced, fake_cli, monkeypatch):
     assert found["report"].startswith("askdb doctor\n") and "P4 제한 확인: 통과" in found["report"]
     assert synced.get("/api/settings").json()["backends"][0]["proof"]["ok"]
     ai = synced.get("/api/status").json()["ai"]
-    assert ai["ready"] and ai["label"] == "OpenCode" and ai["destination"].startswith("질문과 조회 결과는 OpenCode")
+    assert ai["ready"] and ai["label"] == "OpenCode" and ai["destination"].startswith("질문, 관련 문서 조각과 조회 결과는 OpenCode")
 
-    assert post(synced, url, {"question": "금액은?"}).status_code == 202
-    [entry] = wait_idle(synced, url)["entries"]
+    entry = question(synced, "금액은?", cid)
     assert entry["error"] is None, entry
     assert (entry["backend"], entry["model"], entry["queries"]) == ("OpenCode", "기본 모델", ["SELECT 1"])
     assert entry["result"]["rows"] and entry["chart"]["series"] and entry["tokens"] == {"in": 0, "out": 0}
-    assert len(synced.app.state.hubs["shop"].history) == 2
+    assert len(synced.app.state.hubs["shop"].store.history(cid)) == 2
 
     use_opencode(synced, "corp/llm-b")
-    refused = post(synced, url, {"question": "?"})
+    refused = ask(synced, cid)
     assert (refused.status_code, refused.json()["code"]) == (409, "ai_not_ready")
 
 
+def test_several_conversations_through_the_cli(synced, fake_cli, monkeypatch):
+    pass_test(synced)
+    monkeypatch.setenv("FAKE_DELAY", "1")
+    cids = [new_chat(synced) for _ in range(3)]
+    for number, cid in enumerate(cids):
+        assert ask(synced, cid, f"동시 질문 {number}").status_code == 202
+    assert len(synced.get(CHATS).json()["running"]) == 3
+    for number, cid in enumerate(cids):
+        [entry] = answered(synced, cid)["entries"]
+        assert (entry["error"], entry["question"]) == (None, f"동시 질문 {number}"), entry
+        assert entry["result"]["rows"] and entry["seconds"] >= 1
+
+
 def test_a_failed_question_names_the_connection(synced, fake_cli):
-    url = "/api/projects/shop/chat"
     pass_test(synced)
     fake_cli.mode("noisy")
-    assert post(synced, url, {"question": "?"}).status_code == 202
-    entry = wait_idle(synced, url)["entries"][-1]
+    entry = question(synced)
     assert (entry["backend"], entry["model"]) == ("OpenCode", "기본 모델")
     assert entry["error"].startswith("OpenCode가 답을 제출하지 않고")
     for secret in ("://", "10.1.2.3", "sk-abc123"):
@@ -560,31 +1056,26 @@ def test_a_failed_test_over_the_api_is_redacted(synced, fake_cli):
 
 
 def test_cancelling_a_question_kills_the_group(synced, fake_cli):
-    url = "/api/projects/shop/chat"
     pass_test(synced)
     fake_cli.mode("hang")
-    assert post(synced, url, {"question": "느린 질문"}).status_code == 202
-    for _ in range(200):
-        if fake_cli.pids():
-            break
-        time.sleep(0.1)
-    assert synced.get(url).json()["running"]["started_at"]
-    assert post(synced, url + "/cancel").json() == {"cancelled": True}
-    assert wait_idle(synced, url)["entries"][-1]["error"] == "중지했습니다."
+    cid = new_chat(synced)
+    assert ask(synced, cid, "느린 질문").status_code == 202
+    until(fake_cli.pids, "the fake CLI")
+    assert show(synced, cid)["running"]["started_at"]
+    assert post(synced, f"{CHATS}/{cid}/cancel").json() == {"cancelled": True}
+    assert answered(synced, cid)["entries"][-1]["error"] == "중지했습니다."
     assert all(gone(pid) for pid in fake_cli.pids())
 
 
 def test_a_running_test_blocks_and_can_be_cancelled(synced, fake_cli):
     use_opencode(synced)
     fake_cli.mode("hang")
+    cid = new_chat(synced)
     assert post(synced, "/api/settings/test").status_code == 202
     try:
-        for _ in range(200):
-            if fake_cli.pids():
-                break
-            time.sleep(0.1)
+        until(fake_cli.pids, "the fake CLI")
         for reply in (post(synced, "/api/settings/test"), post(synced, "/api/settings", {}, method="PUT"),
-                      post(synced, "/api/projects/shop/chat", {"question": "?"})):
+                      ask(synced, cid)):
             assert (reply.status_code, reply.json()["code"]) == (409, "busy")
         assert [s["state"] for s in synced.get("/api/settings/test").json()["steps"]][:3] == ["ok", "ok", "run"]
     finally:

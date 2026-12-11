@@ -338,3 +338,87 @@ def test_sqlite_rows_still_in_the_wal_are_read(tmp_path):
     finally:
         reader.close()
         writer.close()
+
+
+def test_a_detached_program_gets_its_own_group(monkeypatch):
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    assert osdep.detached_options() == {"start_new_session": True}
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    assert osdep.detached_options() == {"creationflags": 0x208}  # detached, new process group
+
+
+def installed(root: Path, *parts: str) -> str:
+    path = root.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x", encoding="utf-8")
+    return str(path)
+
+
+def test_the_app_browser_on_windows(windows, monkeypatch, tmp_path):
+    for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    assert osdep.app_browser() is None
+    chrome = ("Google", "Chrome", "Application", "chrome.exe")
+    edge = ("Microsoft", "Edge", "Application", "msedge.exe")
+    user_chrome = installed(tmp_path / "LOCALAPPDATA", *chrome)
+    assert osdep.app_browser() == user_chrome
+    system_chrome = installed(tmp_path / "ProgramFiles", *chrome)
+    assert osdep.app_browser() == system_chrome
+    user_edge = installed(tmp_path / "LOCALAPPDATA", *edge)  # Edge anywhere comes before Chrome
+    assert osdep.app_browser() == user_edge
+    assert osdep.app_browser() != installed(tmp_path / "ProgramFiles(x86)", *edge) != user_edge
+    assert "ProgramFiles(x86)" in osdep.app_browser()
+    for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path / "LOCALAPPDATA")
+    assert osdep.app_browser() is None  # never relative to the current folder
+
+
+def test_the_app_browser_on_macos(monkeypatch, tmp_path):
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    monkeypatch.setattr(osdep.sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    present = set()
+    monkeypatch.setattr(osdep.os.path, "isfile", present.__contains__)
+    assert osdep.app_browser() is None
+    chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    edge = str(tmp_path / "Applications" / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge")
+    present.add(chrome)
+    assert osdep.app_browser() == chrome
+    present.add(edge)
+    assert osdep.app_browser() == edge
+
+
+def test_the_app_browser_on_linux(monkeypatch):
+    monkeypatch.setattr(osdep, "WINDOWS", False)
+    monkeypatch.setattr(osdep.sys, "platform", "linux")
+    found = {}
+    monkeypatch.setattr(osdep, "which", found.get)
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"):
+        monkeypatch.delenv(name, raising=False)
+    found["chromium"] = "/usr/bin/chromium"
+    assert osdep.app_browser() is None and not osdep.has_desktop()  # nowhere to show a window
+    monkeypatch.setenv("BROWSER", "wslview")
+    assert osdep.has_desktop() and osdep.app_browser() is None
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert osdep.app_browser() == "/usr/bin/chromium"
+    for name in ("chromium-browser", "microsoft-edge-stable", "google-chrome-stable"):
+        found.clear()
+        found[name] = f"/usr/bin/{name}"
+        assert osdep.app_browser() == f"/usr/bin/{name}"
+    found.update({"microsoft-edge": "/e", "google-chrome": "/c"})
+    assert osdep.app_browser() == "/e"
+    found.clear()
+    monkeypatch.delenv("WAYLAND_DISPLAY")
+    monkeypatch.delenv("BROWSER")
+    monkeypatch.setenv("DISPLAY", ":0")
+    assert osdep.app_browser() is None and osdep.has_desktop()
+
+
+@pytest.mark.parametrize("windows_flag, platform", [(True, "win32"), (False, "darwin")])
+def test_windows_and_macos_always_have_a_desktop(monkeypatch, windows_flag, platform):
+    monkeypatch.setattr(osdep, "WINDOWS", windows_flag)
+    monkeypatch.setattr(osdep.sys, "platform", platform)
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"):
+        monkeypatch.delenv(name, raising=False)
+    assert osdep.has_desktop()

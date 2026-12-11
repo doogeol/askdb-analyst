@@ -9,6 +9,7 @@ writes an .xlsx. No request leaves the machine.
 import argparse
 import glob
 import http.cookiejar
+import io
 import json
 import os
 import queue
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -191,6 +194,73 @@ def unpack(archive, folder):
     return folder / "askdb" / ("askdb.exe" if WINDOWS else "askdb")
 
 
+def fetch_bytes(url):
+    with OPENER.open(url, timeout=60) as reply:
+        return reply.read(), reply.headers
+
+
+def conversations(api):
+    """Ask through the web routes, then read the conversation back in every form it has."""
+    from pptx import Presentation
+
+    chats = api + "/chats"
+    state = json.loads(fetch(chats))
+    cid = json.loads(fetch(chats, {"type": "chat", "parent": None}))["node"]["id"]
+    eid = json.loads(fetch(f"{chats}/{cid}/ask", {"question": "주문 금액"}))["id"]
+    for _ in range(600):
+        found = json.loads(fetch(f"{chats}/{cid}"))
+        if found["running"] is None:
+            break
+        time.sleep(0.5)
+    check(found["running"] is None and [e["id"] for e in found["entries"]] == [eid], found)
+    entry = found["entries"][0]
+    check(entry["error"] is None and entry["result"]["rows"] and entry["chart"], entry)
+    listed = json.loads(fetch(f"{chats}?rev={state['rev']}"))
+    check([(n["id"], n["title"], n["count"]) for n in listed["nodes"]] == [(cid, "주문 금액", 1)], listed)
+    hits = json.loads(fetch(chats + "/search?q=" + urllib.parse.quote("주문")))["hits"]
+    check(cid in [hit["chat"] for hit in hits], hits)
+    text, _ = fetch_bytes(f"{chats}/{cid}/export.md")
+    check("## 질문" in text.decode("utf-8"), text)
+    base = f"{chats}/{cid}/entries/{eid}"
+    deck = json.loads(fetch(base + "/deck"))
+    data, headers = fetch_bytes(base + "/deck.pptx")
+    check("attachment" in headers["Content-Disposition"], headers)
+    slides = Presentation(io.BytesIO(data)).slides
+    check(len(slides) == len(deck["slides"]) > 1, (len(slides), deck))
+    check(any(shape.has_chart for slide in slides for shape in slide.shapes), "no chart in the deck")
+
+
+def ticket_sign_in(askdb, project, work):
+    """The address askdb opens itself signs in once; a stand-in browser records it."""
+    recorder, opened = work / "browser.py", work / "열린 주소.txt"
+    recorder.write_text("import pathlib, sys\n"
+                        f"pathlib.Path({str(opened)!r}).write_text(sys.argv[1], encoding='utf-8')\n",
+                        encoding="utf-8")
+    env = {**askdb.env, "ASKDB_WINDOW": "browser",
+           "BROWSER": f'"{Path(sys.executable).as_posix()}" "{recorder.as_posix()}" %s'}
+    server = Server(askdb, "web", str(project.parent), env=env)
+    try:
+        printed = server.wait_for(ADDRESS)
+        for _ in range(600):
+            if opened.is_file() and opened.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.1)
+        url = opened.read_text(encoding="utf-8")
+        check("/?ticket=" in url and printed.split("token=")[1] not in url, "the opened address holds the token")
+        fresh = [urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                 for _ in range(2)]
+        with fresh[0].open(url, timeout=60) as reply:
+            check("static/app.js" in reply.read().decode("utf-8"), "the ticket did not sign in")
+        try:
+            fresh[1].open(url, timeout=60)
+            check(False, "the ticket worked twice")
+        except urllib.error.HTTPError as exc:
+            check(exc.code == 403, exc)
+    finally:
+        server.close()
+
+
 def web_app(askdb, project, packaged):
     server = Server(askdb, "web", str(project.parent), "--no-open")
     try:
@@ -205,6 +275,7 @@ def web_app(askdb, project, packaged):
                 break
             time.sleep(0.5)
         check(not state["running"] and state["result"] and not state["error"], state)
+        conversations(api)
     finally:
         server.close()
 
@@ -213,7 +284,8 @@ def double_click(askdb, work):
     home = work / "사용자"
     home.mkdir()
     env = {**askdb.env, "LOCALAPPDATA": str(home), "XDG_DATA_HOME": str(home), "HOME": str(home),
-           "BROWSER": "cmd.exe /c rem %s" if WINDOWS else "true %s"}  # no real browser window
+           "BROWSER": "cmd.exe /c rem %s" if WINDOWS else "true %s",  # no real browser window
+           "ASKDB_WINDOW": "browser"}  # nor a real app window
 
     step("no arguments: the web app, projects in the user's folder")
     server = Server(askdb, env=env)
@@ -304,8 +376,11 @@ def main():
     out = askdb.run("ask", str(project), "주문 금액")
     check("확인했습니다." in out and "리포트:" in out, out)
 
-    step("web --no-open")
+    step("web --no-open: sync, ask, search, export, a deck")
     web_app(askdb, project, packaged=not args.source)
+
+    step("web: the opened address signs in once")
+    ticket_sign_in(askdb, project, work)
 
     if not args.source:
         double_click(askdb, work)

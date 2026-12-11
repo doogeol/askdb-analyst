@@ -99,6 +99,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("workspace", nargs="?", default="projects", help="프로젝트들의 상위 폴더")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
+    p.add_argument("--window", choices=["app", "browser"], default="browser",
+                   help="여는 방식: app 은 Edge·Chrome 의 전용 창 (ASKDB_WINDOW 가 있으면 그 값)")
     p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")
     p.add_argument("--no-model", action="store_true", help="모델에 아무것도 보내지 않음")
     p.add_argument("--output", metavar="FILE", help="결과를 UTF-8 파일로 저장 (Windows PowerShell 에서 권장)")
@@ -123,7 +125,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "web":
         from .web import serve
 
-        serve(Path(args.workspace), args.port, not args.no_open)
+        serve(Path(args.workspace), args.port, not args.no_open, args.window)
         return
     project = Project(args.project)
 
