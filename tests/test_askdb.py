@@ -916,3 +916,16 @@ def test_askdb_clones_cannot_push(tmp_path):
     clone = sources.resolve(p, {"name": "r", "type": "github", "url": origin.as_uri(), "dir": "o__r"})
     config = (clone / ".git" / "config").read_text(encoding="utf-8")
     assert "pushurl = no-push://askdb-reads-only" in config
+
+
+def test_an_unreachable_share_is_reported(tmp_path, monkeypatch):
+    p = Project(tmp_path / "p")
+    p.init()
+
+    def unreachable(self, *args, **kwargs):
+        raise OSError(64, "network name is no longer available")
+
+    monkeypatch.setattr(Path, "exists", unreachable)
+    monkeypatch.setattr(Project, "load", lambda self: {"sources": []})
+    with pytest.raises(SystemExit, match="접근할 수 없습니다"):
+        sources.add(p, "//server/share")

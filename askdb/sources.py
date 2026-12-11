@@ -109,7 +109,11 @@ def add(project: Project, target: str, name: str | None = None,
     if max_pages is not None and not site:
         raise SystemExit("--max-pages 는 웹사이트에만 쓸 수 있습니다")
     local = Path("." if site else target).expanduser()
-    if local.exists() and not local.is_dir():
+    try:
+        exists = local.exists()
+    except OSError as exc:  # an unreachable network share raises on Windows (Python 3.11)
+        raise SystemExit(f"폴더에 접근할 수 없습니다: {target} ({exc.strerror})") from None
+    if exists and not local.is_dir():
         raise SystemExit(f"폴더가 아닙니다: {target}")
     if not site and not local.is_dir() and not REMOTE.match(target):
         # `data/sales` also reads as owner/repo; a mistyped path must not become a repository.
