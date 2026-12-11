@@ -639,18 +639,23 @@ def work_files(work: Path) -> tuple[list[str], bool]:
     return extra[:200], dirty
 
 
+TIME_LIMIT = 1800  # seconds; a slow company model may think for many minutes, and 중지 is always there
+
+
 def time_limit() -> float:
     try:
-        seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT", 300))
+        seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT", TIME_LIMIT))
     except ValueError:
-        return 300
-    return seconds if seconds > 0 else 300
+        return TIME_LIMIT
+    return seconds if seconds > 0 else TIME_LIMIT
 
 
 async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
-                  timeout: float | None = None, idle: float = 120, prepare=None,
+                  timeout: float | None = None, idle: float | None = None, prepare=None,
                   keep: int = KEEP_OUTPUT) -> Run:
     timeout = timeout or time_limit()
+    # OpenCode prints only when a step is finished, so silence is normal while the model writes.
+    idle = idle or timeout
     run, out, err = Run(), Tail(keep), Tail(keep)
     run_dir = new_run_dir()
     work, offset, proc, drains = run_dir / "work", 0, None, []

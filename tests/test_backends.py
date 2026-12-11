@@ -598,7 +598,7 @@ def test_doctor_notes_an_askdb_server_of_the_users_own(fake_cli, capsys):
     assert code == 0 and backends.OWN_SERVER in text
 
 
-@pytest.mark.parametrize("setting, expected", [(None, 300), ("2", 120), ("600", 600)])
+@pytest.mark.parametrize("setting, expected", [(None, 1800), ("2", 120), ("600", 600)])
 def test_the_connection_test_waits_as_long_as_a_question(fake_cli, monkeypatch, setting, expected):
     if setting:
         monkeypatch.setenv("ASKDB_CLI_TIMEOUT", setting)

@@ -144,7 +144,7 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - OpenCode는 **연결 테스트를 통과해야** 질문할 수 있습니다. 웹 화면의 **설정 → AI 연결 → 연결 테스트**, 또는 `askdb doctor`를 실행하세요. 연습용 데이터로 모델에 짧은 요청을 한 번 보냅니다. 모델, OpenCode 버전, 제한 설정이 바뀌면 다시 테스트해야 합니다.
 - `askdb doctor` 출력은 비밀값·주소·홈 폴더 경로를 가립니다. 완전하지 않으니 붙여 넣어 보내기 전에 확인하세요.
 - OpenCode를 `PATH`에서 찾지 못하면 환경 변수 `ASKDB_OPENCODE_BIN`에 실행 파일의 절대 경로를 지정하세요. 화면에서는 이 경로를 바꿀 수 없습니다.
-- 답을 기다리는 한도는 300초입니다(`ASKDB_CLI_TIMEOUT`).
+- 답을 기다리는 한도는 30분입니다(`ASKDB_CLI_TIMEOUT`, 초 단위). 도중에 '중지'를 누를 수 있습니다.
 - 설정은 `~/.config/askdb/settings.json`(Windows는 `%APPDATA%\askdb\settings.json`)에 저장됩니다. 비밀값은 들어가지 않습니다. 위치는 `ASKDB_CONFIG_DIR`로 바꿀 수 있습니다.
 - Claude API의 모델 기본값은 `claude-opus-5-5`이며 `askdb settings --model` 또는 `ASKDB_MODEL`로 바꿀 수 있습니다.
 
