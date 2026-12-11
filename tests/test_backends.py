@@ -861,7 +861,8 @@ def test_slow_queries_leave_the_loop_free(fake_cli, shop, monkeypatch, mode):
             ticker.cancel()
 
     asyncio.run(main())
-    assert len(during) == (1 if mode == "ok" else len(textmode.CATALOG) + 2) and min(during) >= 5
+    # and one more for the document search made for every question
+    assert len(during) == (2 if mode == "ok" else len(textmode.CATALOG) + 3) and min(during) >= 5
 
 
 @pytest.mark.parametrize("failures", [1, 2])

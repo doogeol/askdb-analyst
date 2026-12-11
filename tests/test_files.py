@@ -496,3 +496,28 @@ def test_real_packages_through_a_sync(tmp_path):
     skipped = dict(rows(project, "SELECT path, reason FROM agents.skipped"))
     assert set(skipped) == {"c.pdf", "d.hwp"}
     assert all(reason.startswith("읽기 실패") for reason in skipped.values()), skipped
+
+
+def test_source_and_config_files_are_read(tmp_path):
+    names = ["a.vue", "b.svelte", "c.scala", "d.gradle", "e.xml", "f.properties", "g.ps1", "h.tf", "i.R",
+             "j.mjs", "k.json5", "l.cshtml"]
+    p = folder_project(tmp_path, {name: b"hello\n" for name in names})
+    sync(p)
+    assert [path for path, in rows(p, "SELECT path FROM docs.files ORDER BY path")] == names
+
+
+def test_files_without_an_extension_are_read_only_when_they_are_plain_text(tmp_path):
+    read_ = {"README": "설명\n".encode(), "bin/run": b"#!/bin/sh\necho hi\n", "Jenkinsfile": b"pipeline {}\n"}
+    binary = {"program": b"\x7fELF\0\0", "latin": b"caf\xe9\n", "late_nul": b"a" * 5000 + b"\0"}
+    hidden = {name: b"export TOKEN=abc\n" for name in (".envrc", ".htpasswd", ".kube/config", "id_ecdsa",
+                                                      "passwords", "db_password", "api_token")}
+    refused_ = {name: b"x\n" for name in ("credentials", "id_rsa", "secrets")}
+    p = folder_project(tmp_path, {})
+    for name, content in {**read_, **binary, **hidden, **refused_}.items():
+        (tmp_path / "data" / name).parent.mkdir(exist_ok=True)
+        (tmp_path / "data" / name).write_bytes(content)
+    sync(p)
+    assert sorted(path for path, in rows(p, "SELECT path FROM docs.files")) == sorted(read_)
+    reasons = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
+    assert reasons == {**{name: "지원하지 않는 형식 또는 크기" for name in {**binary, **hidden}},
+                       **{name: "secret" for name in refused_}}

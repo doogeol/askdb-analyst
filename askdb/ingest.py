@@ -57,7 +57,14 @@ PLAIN_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT"
                "DATE", "TIME", "INTERVAL", "BLOB")
 TEXT_EXT = {".md", ".txt", ".rst", ".adoc", ".log", ".py", ".js", ".ts", ".tsx", ".jsx",
             ".java", ".kt", ".go", ".rs", ".rb", ".php", ".c", ".h", ".cpp", ".cs", ".swift",
-            ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".html", ".css"}
+            ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".html", ".css",
+            ".vue", ".svelte", ".scala", ".kts", ".gradle", ".groovy", ".xml", ".properties", ".conf",
+            ".jsp", ".asp", ".aspx", ".cshtml", ".ps1", ".bat", ".cmd", ".proto", ".graphql", ".dart",
+            ".m", ".mm", ".r", ".pl", ".pm", ".lua", ".tf", ".scss", ".less", ".cc", ".hpp", ".cxx",
+            ".hh", ".mjs", ".cjs", ".sbt", ".clj", ".ex", ".exs", ".erl", ".vb", ".pas", ".f90",
+            ".asm", ".mk", ".cmake", ".json5"}
+# Key and password files that are only known by a name without an extension.
+BARE_SECRETS = {"id_ecdsa", "id_dsa", "shadow", "htpasswd", "passwords", "kubeconfig"}
 CSV_EXT = {".csv", ".tsv"}
 JSON_EXT = {".json", ".jsonl", ".ndjson"}
 SQLITE_EXT = {".db", ".sqlite", ".sqlite3"}
@@ -122,6 +129,34 @@ def decode_text(raw: bytes) -> tuple[str, str | None]:
         except UnicodeDecodeError:
             pass
     return raw.decode("utf-8", "replace"), "인코딩 불명: 일부 문자 깨짐"
+
+
+def plain_name(rel: str) -> bool:
+    """Whether a file without an extension may be opened to see if it is text. Dotfiles, files
+    in dot-folders and names that speak of secrets are left alone."""
+    name = rel.rsplit("/", 1)[-1]
+    return (not any(part.startswith(".") for part in rel.split("/"))
+            and name.lower() not in BARE_SECRETS and not sensitive_column(name))
+
+
+def is_utf8_text(path: Path) -> bool:
+    raw = path.read_bytes()
+    if b"\0" in raw:
+        return False
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def reason_counts(rows) -> dict[str, int]:
+    """(reason, how many) pairs summed per kind of reason, most frequent first. The details
+    after a colon and the numbers of cells, lines or files are not part of the kind."""
+    found: Counter = Counter()
+    for reason, count in rows:
+        found[re.sub(r"\s*\d+(?:칸|줄|개)", "", str(reason).split(":")[0]).strip()] += count
+    return dict(found.most_common())
 
 
 def matches(rel: str, name: str, patterns: list[str]) -> bool:
@@ -462,6 +497,8 @@ class Loader:
         elif ext in extract.FORMATS:
             self.extracted(source, path, rel)
         elif (ext in TEXT_EXT | JSON_EXT or path.name in {"Dockerfile", "Makefile"}) and size <= MAX_TEXT:
+            self.text(source, path, rel)
+        elif not ext and size <= MAX_TEXT and plain_name(rel) and is_utf8_text(path):
             self.text(source, path, rel)
         else:
             self.skipped.append({"source": source, "path": rel, "reason": "지원하지 않는 형식 또는 크기"})

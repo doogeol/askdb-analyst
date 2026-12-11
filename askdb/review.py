@@ -14,6 +14,7 @@ import yaml
 from . import osdep
 from .config import Project
 from .db import run_query
+from .ingest import reason_counts
 
 
 class ReviewError(Exception):
@@ -97,11 +98,14 @@ def review_data(project: Project) -> dict:
                 "error": built[name][4] if name in built else None}
                for name, description, sql, status in listed]
 
-    skipped = {"rows": [], "truncated": False}
+    skipped = {"rows": [], "truncated": False, "by_reason": {}}
     if project.warehouse.exists():
         found = run_query(project.warehouse, "SELECT source, path, reason FROM agents.skipped", max_rows=1000)
         skipped = {"rows": [dict(zip(found["columns"], row)) for row in found["rows"]],
-                   "truncated": found["truncated"]}
+                   "truncated": found["truncated"],
+                   # counted over all of them, also when the rows are cut off
+                   "by_reason": reason_counts(warehouse_rows(
+                       project, "SELECT reason, count(*) FROM agents.skipped GROUP BY 1 ORDER BY 1"))}
     return {
         "warehouse": project.warehouse.exists(),
         "overrides": {"path": str(project.overrides), "sha": sha, "editable": error is None, "error": error},

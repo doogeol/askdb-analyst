@@ -14,7 +14,7 @@ import yaml
 from . import osdep
 from .config import Project
 from .db import TIMEOUT_SECONDS
-from .ingest import load_sources, q
+from .ingest import load_sources, q, reason_counts
 
 MAX_ENUM = 12
 
@@ -374,7 +374,8 @@ def build_warehouse(project: Project, pull: bool, strict: bool, progress) -> dic
         problems = [f"모델 실행 실패: {e}" for e in model_errors]
         problems += [f"소스 실패: {name}" for name in loader.failed_sources]
         stats, generated = write_agents(con, project, loader.tables, notes, problems)
-        stats.update(skipped=len(loader.skipped), model_errors=model_errors)
+        stats.update(skipped=len(loader.skipped), model_errors=model_errors,
+                     skipped_by_reason=reason_counts((item["reason"], 1) for item in loader.skipped))
         if strict and stats["problems"]:
             raise SystemExit("정의 문제가 있어 웨어하우스를 바꾸지 않았습니다 (--strict):\n  - "
                              + "\n  - ".join(stats["problems"]))

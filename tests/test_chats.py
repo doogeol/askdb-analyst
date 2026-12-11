@@ -359,6 +359,15 @@ def test_export_markdown(store):
                          "2026-12-11T10:00:00 · OpenCode\n")
 
 
+def test_export_lists_the_files_an_answer_was_given(store):
+    chat = store.create("chat", None, "코드")["id"]
+    store.append(chat, entry("어디?", "여기", sources=[{"source": "app", "path": "src/a_b.vue", "lines": "12-40"}]))
+    store.append(chat, entry("없음", "답", sources=[]))
+    text = store.export_markdown(chat)
+    assert "여기\n\n**참고한 파일**\n\n- `src/a_b.vue` (app, 12-40줄)\n\n" in text
+    assert text.count("참고한 파일") == 1
+
+
 def test_estimates(project, store):
     key = "opencode|corp/llm-a"
     assert store.estimate(key) is None

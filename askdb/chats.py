@@ -244,6 +244,8 @@ class ChatStore:
                 sql = str(entry["sql"]).strip()
                 fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`{3,}", sql))])
                 parts.append(f"{fence}sql\n{sql}\n{fence}")
+            if entry.get("sources"):
+                parts += ["**참고한 파일**", "\n".join(_source(s) for s in entry["sources"])]
             seconds = entry.get("seconds")
             meta = [entry.get("at"), entry.get("backend"), entry.get("model"),
                     None if seconds is None else f"{seconds}초"]
@@ -481,6 +483,13 @@ def _find(text, needle: str) -> tuple[str, str, str] | None:
 
 def _quote(text: str) -> str:
     return "\n".join(f"> {line}" for line in text.splitlines())
+
+
+def _source(item: dict) -> str:
+    """One line of the files an answer was given."""
+    source, path, lines = (" ".join(str(item.get(k) or "").splitlines()).replace("`", "'")
+                           for k in ("source", "path", "lines"))
+    return f"- `{path}` ({source}, {lines}줄)"
 
 
 def _table(result: dict) -> str:

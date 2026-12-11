@@ -10,7 +10,7 @@ import asyncio
 import json
 import re
 
-from .agent import FORMAT
+from .agent import DOCS_RULE, FORMAT
 from .config import Project
 from .db import QueryError, run_query
 from .md import fences
@@ -32,6 +32,8 @@ SELECT ...
 {"answer": "## 요약\\n- 한국어 요약", "sql": "SELECT ...", "assumptions": [], "chart": {"type": "bar", "title": "제목", "x": "컬럼", "y": ["컬럼"]}}
 ```
 숫자는 조회 결과에 있는 것만 말하세요. 기준이 모호하면 assumptions 에 가정을 적으세요.
+
+""" + DOCS_RULE + """
 
 """ + FORMAT + """
 json 블록의 answer 문자열 안에서는 줄바꿈을 \\n, 큰따옴표를 \\" 로 적는다. answer 안에 ``` 블록이 들어가도 된다. \
@@ -97,11 +99,13 @@ def observe(project: Project, sql: str) -> tuple[str, bool]:
     return json.dumps(result, ensure_ascii=False), True
 
 
-async def converse(project: Project, question: str, history: str, ask_model, on_query=None, on_phase=None):
+async def converse(project: Project, question: str, history: str, ask_model, on_query=None, on_phase=None,
+                   context: str = ""):
     """Returns (report or None, queries). `ask_model(prompt)` gives the model's text, or
-    None to give up (the caller knows why)."""
+    None to give up (the caller knows why). `context` is what `agent.search_docs` found."""
     known = await asyncio.to_thread(catalog, project)  # queries leave the event loop free
-    base = f"{RULES}\n\n{known}{history}\n\n질문: {question}"
+    found = f"\n\n{context}" if context else ""
+    base = f"{RULES}\n\n{known}{history}{found}\n\n질문: {question}"
     seen, queries, good = [], [], None
     for turn in range(MAX_TURNS):
         last = "\n\n마지막 차례입니다. json 블록으로 답하세요." if turn == MAX_TURNS - 1 else ""

@@ -42,8 +42,8 @@ NO_VERSION = "{label} 버전을 확인하지 못했습니다."
 TOO_OLD = "{label} {major} 이상이 필요합니다 (설치된 버전 {version})."
 NO_PROOF = ("연결 테스트를 통과해야 질문할 수 있습니다. 설정의 연결 테스트나 터미널의 askdb doctor 로 확인하세요.")
 DESTINATIONS = {
-    "opencode": "질문과 조회 결과는 OpenCode에 연결된 모델로 전송됩니다. 어디로 보낼지는 OpenCode 설정이 정합니다.",
-    "claude_api": "질문과 조회 결과는 Anthropic(외부)의 Claude API로 전송됩니다.",
+    "opencode": "질문, 관련 문서 조각과 조회 결과는 OpenCode에 연결된 모델로 전송됩니다. 어디로 보낼지는 OpenCode 설정이 정합니다.",
+    "claude_api": "질문, 관련 문서 조각과 조회 결과는 Anthropic(외부)의 Claude API로 전송됩니다.",
 }
 
 
@@ -841,9 +841,10 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     adapter, (label, model_label) = BACKENDS[choice.backend], labels(choice)
     det = detect(adapter)
     key = proof_key(adapter, det, choice.model)
-    prompt = agent.SYSTEM_CLI + "".join(
-        f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
-        for asked, told in zip(history[::2], history[1::2])) + f"\n\n질문: {question}"
+    earlier = "".join(f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
+                      for asked, told in zip(history[::2], history[1::2]))
+    context, sources = await asyncio.to_thread(agent.search_docs, project, question)
+    prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
 
     def phase(*args) -> None:
         if on_phase:
@@ -908,8 +909,8 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                     return "```json\n" + json.dumps(last.report, ensure_ascii=False) + "\n```"
                 return last.text or None
 
-            said = prompt[len(agent.SYSTEM_CLI):].rsplit("\n\n질문: ", 1)[0]  # the earlier turns
-            report, queries = await textmode.converse(project, question, said, ask_model, on_query, on_phase)
+            report, queries = await textmode.converse(project, question, earlier, ask_model, on_query,
+                                                      on_phase, context)
         else:
             phase("model")
             last = await one_run(prompt, queried)
@@ -918,7 +919,7 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     if report is None:
         raise no_answer(last)
     run = Run(report=report, queries=queries, model_seen=last.model_seen)
-    answer = agent.Answer(queries=run.queries)
+    answer = agent.Answer(queries=run.queries, sources=sources)
     phase("finishing")
     problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem and text_mode:  # a bad chart or SQL: keep the words
