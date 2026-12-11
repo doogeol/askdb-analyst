@@ -1,12 +1,13 @@
 // SQL: browse what the warehouse holds and read it with one SELECT.
 import { h, icon, fill, btn, busy, callout, codeBlock, dataTable, emptyState, num, openDialog, skeleton,
-  tableButtons } from "./ui.js";
+  tableButtons, viewhead } from "./ui.js";
 
 const GROUPS = { model: "분석용", raw: "원본", docs: "문서", agents: "안내" };
 const PLACEHOLDER = "SELECT * FROM agents.root ORDER BY ord";
 
 let app, root, body, grid, editor, run, output, side, stamp = null, tables = null, tablesError = null;
 let result = null, term = "", sheet = null, scrolled = 0;
+let head = null, headFor = "";
 const openGroups = new Set(["model"]), openTables = new Set(), columns = new Map();
 
 export function init(given) {
@@ -22,16 +23,17 @@ export function init(given) {
   side = browserParts();
   grid = h("div", { class: "sqlgrid" },
     h("aside", { class: "card schema", "aria-label": "테이블" }, h("h2", null, "테이블"), side.search, side.tree),
-    h("div", { class: "sqlmain" }, editor, h("div", { class: "row" }, run, browse, hint), output));
+    h("div", { class: "sqlmain" }, h("p", { class: "help" }, "읽기 전용입니다. SELECT 문 하나를 실행합니다."), editor,
+      h("div", { class: "row" }, browse, hint), output));
   body = h("div", { class: "view" });
-  root.append(h("div", { class: "viewhead" }, h("h1", null, "SQL"), h("p", { class: "sub" }, "읽기 전용입니다. SELECT 문 하나를 실행합니다.")), body);
+  root.append(body);
   const phone = new MutationObserver(arrange);
   phone.observe(document.documentElement, { attributeFilter: ["data-mode"] });
   function arrange() {
     const app_ = document.documentElement.getAttribute("data-mode") === "app";
     browse.hidden = !app_;
     hint.hidden = app_;
-    run.classList.toggle("grow", app_);
+    browse.classList.toggle("grow", app_);
     editor.rows = app_ ? 6 : 8;
     if (!app_) sheet?.close();
   }
@@ -54,8 +56,21 @@ export function load(text) { editor.value = text; }
 export function leave() { scrolled = output.scrollTop; }
 export function enter() { output.scrollTop = scrolled; }
 
+// The header differs by mode and names the project in app mode: it is rebuilt when either changes.
+function paintHead() {
+  const wanted = `${app.state.mode} ${app.state.id}`;
+  if (wanted === headFor) return;
+  headFor = wanted;
+  const next = viewhead({ title: "SQL", actions: [run] });
+  if (head) head.replaceWith(next);
+  else root.prepend(next);
+  head = next;
+}
+
 export function paint() {
   const { project } = app.state;
+  paintHead();
+  run.hidden = !project?.warehouse.exists;
   if (!project) { fill(body, skeleton()); return; }
   if (!project.warehouse.exists) {
     fill(body, emptyState({ glyph: "table", title: "동기화하면 데이터를 볼 수 있어요",

@@ -1,10 +1,11 @@
 // 자료: what to read, the sync that reads it, and what could not be read.
 import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, dataTable, duration, emptyState,
-  errorCallout, num, openDialog, skeleton, toast, when } from "./ui.js";
+  errorCallout, num, openDialog, skeleton, toast, viewhead, when } from "./ui.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" } };
 let app, root, actions, column, guide, card, list, left;
 let noPull = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
+let head = null, headFor = "";
 
 export function init(given) {
   app = given;
@@ -14,10 +15,20 @@ export function init(given) {
   card = h("div");
   list = h("div", { class: "column" });
   left = h("div", { class: "column" });
-  column = h("div", { class: "column" }, guide, card, list, left);
-  root.append(h("div", { class: "viewhead" }, h("h1", null, "자료"),
-    h("p", { class: "sub" }, "분석할 폴더, 저장소, 웹사이트를 등록하고 동기화합니다."), actions),
-  h("div", { class: "scroll", tabindex: "-1" }, column));
+  column = h("div", { class: "column" },
+    h("p", { class: "help" }, "분석할 폴더, 저장소, 웹사이트를 등록하고 동기화합니다."), guide, card, list, left);
+  root.append(h("div", { class: "scroll", tabindex: "-1" }, column));
+}
+
+// The header differs by mode and names the project in app mode: it is rebuilt when either changes.
+function paintHead() {
+  const wanted = `${app.state.mode} ${app.state.id}`;
+  if (wanted === headFor) return;
+  headFor = wanted;
+  const next = viewhead({ title: "자료", actions: [actions] });
+  if (head) head.replaceWith(next);
+  else root.prepend(next);
+  head = next;
 }
 
 export function reset() {
@@ -37,6 +48,7 @@ const syncing = () => app.state.project?.busy === "sync";
 
 export function paint() {
   const { project, review } = app.state;
+  paintHead();
   if (!project) {
     fill(card, skeleton());
     return;
@@ -170,6 +182,7 @@ function restingCard() {
       counts && `문서 ${num(counts.docs)}개`, counts && `제외 ${num(counts.skipped)}개`].filter(Boolean).join(" · "));
   }
   const stats = justSynced && sync.result;
+  const why = stats && breakdown(stats.skipped_by_reason);
   const next = stats && h("div", { class: "row" },
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
       `계산식 ${num(stats.metrics)}`].map((t) => h("span", { class: "chip" }, t)),
@@ -177,7 +190,8 @@ function restingCard() {
     status?.ai.ready ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !state) return null;
-  return [failed || cancelled, state && h("div", { class: "card sync pad" }, state, next)];
+  return [failed || cancelled, state && h("div", { class: "card sync pad" }, state,
+    why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
 
 export async function start() {
@@ -229,8 +243,18 @@ async function remove(source) {
 
 // --- what could not be read ---------------------------------------------------------------------
 
+const total = (byReason) => Object.values(byReason || {}).reduce((sum, count) => sum + count, 0);
+
+// "reason count · …", the most frequent first (the server's order), the rest summed.
+function breakdown(byReason) {
+  const found = Object.entries(byReason || {});
+  const parts = found.slice(0, 5).map(([reason, count]) => `${reason} ${num(count)}`);
+  if (found.length > 5) parts.push(`그 외 ${num(total(Object.fromEntries(found.slice(5))))}`);
+  return parts.join(" · ");
+}
+
 function leftOut(review) {
-  const { rows, truncated } = review.skipped;
+  const { rows, truncated, by_reason: byReason } = review.skipped;
   if (!review.problems.length && !rows.length) return null;
   const names = [...new Set(rows.map((r) => r.source))];
   if (!names.includes(filter)) filter = "";
@@ -243,13 +267,16 @@ function leftOut(review) {
     found.length > 200 && h("p", { class: "help" }, "처음 200개만 보입니다."));
   };
   if (chosen.length) paintTable();
-  const total = !truncated && app.state.meta.counts ? num(rows.length) : `${num(rows.length)}${truncated ? "+" : ""}`;
+  // The reasons are counted over all rows, also when the list itself is cut off.
+  const count = total(byReason) ? num(total(byReason)) : `${num(rows.length)}${truncated ? "+" : ""}`;
+  const why = breakdown(byReason);
   return [
     h("h2", { class: "section-title" }, "가져오지 못한 항목"),
     review.problems.map((p) => callout("crit", h("p", { class: "message" }, p))),
     rows.length > 0 && h("details", { open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
-      h("summary", { "data-key": "skipped" }, `제외된 파일 ${total}개`),
-      h("p", { class: "help" }, "비밀값 파일(.env, 키)과 지원하지 않는 형식(이미지 등)은 가져오지 않습니다. PDF와 한글(.hwp)은 읽는 구성 요소가 설치되어 있어야 가져옵니다."),
+      h("summary", { "data-key": "skipped" }, `제외된 파일 ${count}개`,
+        why && h("span", { class: "small muted num" }, ` · ${why}`)),
+      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF와 한글(.hwp)은 읽는 구성 요소가 설치되어 있어야 가져옵니다."),
       names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
         h("select", { id: "skip-source", "data-key": "skip-source", onchange: (e) => { filter = e.target.value; paintTable(); } },
           h("option", { value: "" }, "전체"), names.map((n) => h("option", { value: n, selected: n === filter }, n)))),

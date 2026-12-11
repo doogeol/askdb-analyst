@@ -1,5 +1,5 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
-import { h, icon, fill, btn, busy, callout, codeBlock, copyText, errorCallout, skeleton, toast, when } from "./ui.js";
+import { h, icon, fill, btn, busy, callout, codeBlock, copyText, errorCallout, skeleton, toast, viewhead, when } from "./ui.js";
 
 const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,200}$/;
 const CUSTOM = "(custom)";  // not a valid model ID, so it cannot collide with one
@@ -10,7 +10,8 @@ const CARDS = {
   claude_api: "ANTHROPIC_API_KEY 또는 ant auth login 을 설정한 터미널에서 실행한 경우.",
 };
 
-let app, ai, tools, screen, projectCard;
+let app, root, ai, tools, screen, limits, projectCard;
+let head = null, headFor = "";
 let data = null, loadError = null, saveError = null, test = null, draft = null, diagnosis = "";
 
 export function init(given) {
@@ -19,8 +20,9 @@ export function init(given) {
   tools = h("div", { class: "card" });
   screen = h("div", { class: "card" });
   projectCard = h("div", { class: "card" });
-  document.getElementById("v-settings").append(h("div", { class: "viewhead" }, h("h1", null, "설정")),
-    h("div", { class: "scroll", tabindex: "-1" }, h("div", { class: "column narrow settings" }, ai, tools, screen, projectCard)));
+  root = document.getElementById("v-settings");
+  root.append(h("div", { class: "scroll", tabindex: "-1" },
+    h("div", { class: "column narrow settings" }, ai, tools, screen, projectCard)));
   buildScreen();
 }
 
@@ -39,11 +41,27 @@ export async function enter() {
   } catch (error) {
     loadError = error;
   }
-  if (app.state.view === "settings") paintAi();
+  if (app.state.view === "settings") {
+    paintLimits();
+    paintAi();
+  }
   app.schedule();
 }
 
+// The header differs by mode and names the project in app mode: it is rebuilt when either changes.
+function paintHead() {
+  const wanted = `${app.state.mode} ${app.state.id}`;
+  if (wanted === headFor) return;
+  headFor = wanted;
+  const next = viewhead({ title: "설정" });
+  if (head) head.replaceWith(next);
+  else root.prepend(next);
+  head = next;
+}
+
 export function paint() {
+  paintHead();
+  paintLimits();
   paintAi();
   paintTools();
   paintProject();
@@ -360,10 +378,19 @@ function paintTools() {
 }
 
 function buildScreen() {
+  limits = h("p", { class: "help num" });
+  limits.hidden = true;
   fill(screen, h("h2", null, "화면"),
     h("div", { class: "stack" }, segment("mode-setting", "화면 모드", [["auto", "자동"], ["app", "앱"], ["desktop", "데스크톱"]], "auto",
       (value) => app.chooseMode(value)), h("p", { class: "help" }, "자동은 창 너비에 맞춥니다.")),
-    segment("theme", "테마", [["auto", "자동"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)));
+    segment("theme", "테마", [["auto", "자동"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)), limits);
+}
+
+// The server's setting, shown for reference only; nothing until the conversations are loaded.
+function paintLimits() {
+  const limit = app.state.chats?.max_asks;
+  limits.textContent = limit ? `동시 답변 ${limit}개 (ASKDB_MAX_ASKS)` : "";
+  limits.hidden = !limit;
 }
 
 function syncChoices() {

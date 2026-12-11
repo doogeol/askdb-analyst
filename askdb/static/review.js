@@ -1,21 +1,32 @@
 // 기준: the definitions answers follow, and the decisions a person still has to make.
 import { h, icon, fill, btn, busy, callout, codeBlock, copyText, dataTable, emptyState, errorCallout,
-  num, skeleton, toast } from "./ui.js";
+  num, skeleton, toast, viewhead } from "./ui.js";
 
 const WAREHOUSE = { reviewed: ["good", "확정"], draft: ["warn", "확인 필요"], broken: ["crit", "계산 오류"], inferred: ["", "자동 추정"] };
 const FILE = { draft: ["warn", "확인 필요"], reviewed: ["good", "확정"], rejected: ["", "사용 안 함"] };
 const DONE = { reviewed: "확정했습니다", rejected: "사용 안 함으로 바꿨습니다", draft: "확정을 취소했습니다" };
 
-let app, column, allTables = false;
+let app, root, column, allTables = false;
+let head = null, headFor = "";
 const open = new Set(), runs = new Map(), notes = new Map();
 
 export function init(given) {
   app = given;
   column = h("div", { class: "column" });
-  document.getElementById("v-review").append(
-    h("div", { class: "viewhead" }, h("h1", null, "기준"),
-      h("p", { class: "sub" }, "AI가 답할 때 따르는 계산식과 표 연결입니다(검수). 확정한 것만 공식 정의로 씁니다.")),
-    h("div", { class: "scroll", tabindex: "-1" }, column));
+  root = document.getElementById("v-review");
+  root.append(h("div", { class: "scroll", tabindex: "-1" }, h("div", { class: "column" },
+    h("p", { class: "help" }, "AI가 답할 때 따르는 계산식과 표 연결입니다(검수). 확정한 것만 공식 정의로 씁니다."), column)));
+}
+
+// The header differs by mode and names the project in app mode: it is rebuilt when either changes.
+function paintHead() {
+  const wanted = `${app.state.mode} ${app.state.id}`;
+  if (wanted === headFor) return;
+  headFor = wanted;
+  const next = viewhead({ title: "기준" });
+  if (head) head.replaceWith(next);
+  else root.prepend(next);
+  head = next;
 }
 
 export function reset() {
@@ -45,6 +56,7 @@ const group = (title, help, ...children) => h("div", { class: "group" }, h("h2",
 
 export function paint() {
   const { project, review: data, reviewError } = app.state;
+  paintHead();
   if (reviewError) {
     fill(column, errorCallout(reviewError, "기준을 불러오지 못했습니다."),
       h("div", { class: "row" }, btn("다시 시도", async () => { await app.loadReview(); paint(); })));
@@ -150,7 +162,7 @@ function metricCard(metric) {
     h("div", { class: "more" }, preview, toggle(`${key}:sql`, "계산식 보기", "계산식 닫기")),
     open.has(`${key}:run`) && run && h("div", null, run.error ? errorCallout(run.error, "실행하지 못했습니다.")
       : dataTable(run, { first: 8, key: `${key}:table`, label: `${metric.name} 결과` })),
-    open.has(`${key}:sql`) && h("div", null, codeBlock(metric.sql || "", { key: `${key}:copy` })));
+    open.has(`${key}:sql`) && h("div", null, codeBlock(metric.sql || "", { lang: "sql", key: `${key}:copy` })));
 }
 
 function sentence(relationship, left, right) {

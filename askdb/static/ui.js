@@ -1,5 +1,8 @@
 // Shared building blocks. Everything from the server reaches the page as text nodes or
 // attributes, never as markup.
+import { tokens } from "./code.js";
+
+let app = null;
 
 export function h(tag, attrs, ...children) {
   const element = document.createElement(tag);
@@ -113,13 +116,36 @@ export async function copyText(text, source, done = "복사했습니다") {
 
 export const copyButton = (text, source, key, label = "복사") =>
   btn(label, (e) => copyText(text, source || e.currentTarget.previousElementSibling), {
-    kind: "small", glyph: "copy", attrs: { "data-key": key },
+    kind: "quiet small", glyph: "copy", attrs: { "data-key": key },
   });
 
+const unfolded = new Set();  // keys of long code blocks the reader has opened
+const FOLD = 24;
+
+// Highlighted with code.js when `lang` is given. `cls: "pre"` keeps long lines unwrapped.
 export function codeBlock(text, options = {}) {
-  const { key, cls = "" } = options;
-  const pre = h("pre", { class: `code ${cls}`.trim(), lang: "en", translate: "no", tabindex: "0" }, text);
-  return h("div", { class: "codebox" }, pre, copyButton(text, pre, key));
+  const { key, lang = "", cls = "" } = options;
+  const source = String(text ?? "");
+  const pre = h("pre", { class: `code ${lang ? "" : "wrap"} ${cls}`.replace(/\s+/g, " ").trim(),
+    lang: "en", translate: "no", tabindex: "0" },
+  lang ? tokens(lang, source).map(([name, part]) => (name ? h("span", { class: name }, part) : part)) : source);
+  const box = h("div", { class: "codebox" });
+  let more = null;
+  if (source.replace(/\n$/, "").split("\n").length > FOLD) {
+    const set = (open) => {
+      box.classList.toggle("open", open);
+      more.textContent = open ? "접기" : "펼치기";
+      more.setAttribute("aria-expanded", String(open));
+    };
+    more = btn("펼치기", () => {
+      const open = !box.classList.contains("open");
+      if (key) unfolded[open ? "add" : "delete"](key);
+      set(open);
+    }, { kind: "quiet small", attrs: { "data-key": key ? `${key}-more` : null } });
+    set(!!key && unfolded.has(key));
+  }
+  box.append(h("div", { class: "codehead" }, h("span", { class: "codelang" }, lang), more, copyButton(source, pre, key)), pre);
+  return box;
 }
 
 export const skeleton = () => h("div", { class: "stack", "aria-busy": "true" },
@@ -141,6 +167,7 @@ let opened = 0;
 
 // One dialog element for the whole app. Returns { close, setError, body, form }.
 export function openDialog({ title, body, footer, onSubmit, onClose }) {
+  closeMenu(false);
   const dialog = document.getElementById("dlg");
   if (dialog.open) dialog.close();
   const turn = ++opened;
@@ -212,6 +239,15 @@ export function duration(iso) {
   return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
 }
 
+export function seconds(n) {
+  const total = Math.max(0, Math.round(Number(n) || 0));
+  if (total < 60) return `${total}초`;
+  return total % 60 ? `${Math.floor(total / 60)}분 ${total % 60}초` : `${total / 60}분`;
+}
+
+// A search snippet with its match marked.
+export const mark = (before, match, after) => [before, h("mark", null, match), after];
+
 // --- tables, copy and download ------------------------------------------------------------------
 
 // A cell that a spreadsheet would read as a formula gets a leading quote (data comes from files and sites).
@@ -275,4 +311,280 @@ export function dataTable(result, { label, first, key, footer = true } = {}) {
   };
   paint();
   return box;
+}
+
+// --- the shell: view heading, menu, tooltip, splitter -------------------------------------------
+
+const root = () => document.documentElement;
+const inAppMode = () => root().getAttribute("data-mode") === "app";
+
+export function setApp(given) {
+  app = given;
+  tooltips();
+}
+
+export function iconButton(iconName, label, onclick, options = {}) {
+  const { tip = label, cls = "" } = options;
+  return h("button", { type: "button", class: `btn quiet iconbtn ${cls}`.trim(), "aria-label": label,
+    "data-tip": tip || null, onclick }, icon(iconName));
+}
+
+// One heading for every view. Which parts show (drawer button, panel button, project line,
+// crumbs) is decided by CSS from the mode, so a heading built once stays right when it changes.
+export function viewhead({ title = "", crumbs = [], actions = [], menu = null, titleEdit = null } = {}) {
+  const heading = h("h1", { title }, title);
+  const keyed = (button, key) => { button.setAttribute("data-key", key); return button; };
+  const header = h("header", { class: "viewhead" },
+    keyed(iconButton("menu", "대화 목록 열기 (서랍)", () => app.openDrawer(), { cls: "vh-menu", tip: null }), "vh-drawer"),
+    keyed(iconButton("panel", "대화 목록 열기", () => app.togglePanel(), { cls: "vh-panel" }), "vh-panel"),
+    h("div", { class: "vh-title" },
+      h("div", { class: "vh-line" },
+        crumbs.length > 0 && [h("span", { class: "vh-crumbs", title: crumbs.join(" › ") }, h("bdi", { dir: "ltr" }, crumbs.join(" › "))),
+          h("span", { class: "vh-sep", "aria-hidden": "true" }, "›")],
+        heading),
+      h("span", { class: "vh-project" }, app?.state.id || "")),
+    h("div", { class: "actions" }, actions),
+    menu && keyed(iconButton("more", "더 보기",
+      (e) => openMenu(e.currentTarget, typeof menu === "function" ? menu() : menu), { cls: "vh-more" }), "vh-more"));
+
+  header.editTitle = () => {};
+  if (!titleEdit) return header;
+
+  const edit = () => {
+    if (header.classList.contains("editing")) return;
+    const input = h("input", { type: "text", class: "vh-input", value: title, maxlength: "80", "aria-label": "대화 이름" });
+    let done = false;
+    const finish = (save, refocus) => {
+      if (done) return;
+      done = true;
+      const value = input.value.trim();
+      header.classList.remove("editing");
+      input.replaceWith(heading);
+      if (refocus) heading.focus();
+      if (!save || !value || value === title) return;
+      heading.textContent = value;
+      Promise.resolve().then(() => titleEdit(value)).catch((error) => {
+        heading.textContent = title;
+        app?.fail(error);
+      });
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Enter" && e.key !== "Escape") return;
+      e.preventDefault();
+      finish(e.key === "Enter", true);
+    });
+    input.addEventListener("blur", () => finish(true, false));
+    header.classList.add("editing");
+    heading.replaceWith(input);
+    input.focus();
+    input.select();
+  };
+  heading.setAttribute("tabindex", "0");
+  heading.setAttribute("data-key", "vh-title");
+  heading.classList.add("editable");
+  heading.addEventListener("dblclick", edit);
+  heading.addEventListener("keydown", (e) => {
+    if (e.key === "F2" || e.key === "Enter") { e.preventDefault(); edit(); }
+  });
+  header.editTitle = edit;
+  return header;
+}
+
+let menuOpen = null;  // { anchor, key, at, off }
+
+export function closeMenu(refocus = true) {
+  const state = menuOpen;
+  if (!state) return;
+  menuOpen = null;
+  state.off.abort();
+  const box = document.getElementById("menu");
+  box.hidden = true;
+  box.replaceChildren();
+  document.body.append(box);
+  state.anchor.setAttribute?.("aria-expanded", "false");
+  if (!state.popup) state.anchor.removeAttribute?.("aria-expanded");
+  if (!refocus) return;
+  const back = state.anchor.isConnected ? state.anchor : state.key && byKey(document, state.key);
+  back?.focus({ preventScroll: true });
+}
+
+// items: {label, icon, hint, danger, disabled, onSelect} or "sep". `at`: a pointer position.
+export function openMenu(anchor, items, { at } = {}) {
+  const again = menuOpen && menuOpen.anchor === anchor && !at;
+  closeMenu(again);
+  if (again) return;
+  const box = document.getElementById("menu");
+  const sheet = inAppMode();
+  const entries = items.filter(Boolean).map((item) => (item === "sep"
+    ? h("div", { class: "menu-sep", role: "separator" })
+    : h("button", { type: "button", role: "menuitem", tabindex: "-1", class: item.danger ? "danger" : null,
+      "aria-disabled": item.disabled ? "true" : null,
+      onpointermove: (e) => e.currentTarget.focus({ preventScroll: true }),
+      onclick: () => {
+        if (item.disabled) return;
+        closeMenu(true);  // first: a dialog opened by the choice returns the focus to the anchor
+        item.onSelect?.();
+      } },
+    h("span", { class: "menu-icon", "aria-hidden": "true" }, item.icon && icon(item.icon)),
+    h("span", { class: "menu-label" }, item.label),
+    item.hint && h("span", { class: "menu-hint" }, item.hint))));
+  const buttons = entries.filter((e) => e.matches("button"));
+  if (!buttons.length) return;
+
+  box.replaceChildren(...entries);
+  box.classList.toggle("sheet", sheet);
+  box.setAttribute("aria-label", anchor.getAttribute?.("aria-label") || "메뉴");
+  box.style.left = "";
+  box.style.top = "";
+  // Inside a modal dialog (the drawer) the menu must live in it to be above it and usable.
+  (anchor.closest?.("dialog[open]") || document.body).append(box);
+  box.hidden = false;
+  if (!sheet) place(box, anchor, at);
+
+  const off = new AbortController();
+  const popup = anchor.hasAttribute?.("aria-haspopup");
+  menuOpen = { anchor, key: anchor.getAttribute?.("data-key"), popup, off };
+  if (!at) anchor.setAttribute?.("aria-expanded", "true");
+  const options = { signal: off.signal, capture: true };
+  const move = (index) => buttons[(index + buttons.length) % buttons.length].focus({ preventScroll: true });
+  box.addEventListener("keydown", (e) => {
+    const index = buttons.indexOf(document.activeElement);
+    const step = { ArrowDown: index + 1, ArrowUp: index < 0 ? -1 : index - 1, Home: 0, End: -1 }[e.key];
+    if (step !== undefined) {
+      e.preventDefault();
+      move(step);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    } else if (e.key === "Tab") {
+      closeMenu(true);
+    } else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const letter = e.key.toLocaleLowerCase();
+      const order = buttons.map((_, i) => buttons[(index + 1 + i) % buttons.length]);
+      order.find((b) => b.querySelector(".menu-label").textContent.toLocaleLowerCase().startsWith(letter))?.focus();
+    }
+  }, { signal: off.signal });
+  box.addEventListener("contextmenu", (e) => e.preventDefault(), { signal: off.signal });
+  document.addEventListener("pointerdown", (e) => {
+    if (box.contains(e.target) || (!at && anchor.contains(e.target))) return;
+    closeMenu(false);
+    // A tap on the scrim of a sheet only closes the sheet.
+    if (sheet) {
+      const swallow = (click) => { click.preventDefault(); click.stopPropagation(); };
+      document.addEventListener("click", swallow, { capture: true, once: true });
+      setTimeout(() => document.removeEventListener("click", swallow, { capture: true }), 600);
+    }
+  }, options);
+  addEventListener("resize", () => closeMenu(false), options);
+  // Later, so that a scroll already on its way (focus moved a row into view) does not close it.
+  setTimeout(() => {
+    if (off.signal.aborted) return;
+    document.addEventListener("scroll", (e) => { if (!box.contains(e.target)) closeMenu(false); }, options);
+  }, 50);
+  move(0);
+}
+
+function place(box, anchor, at) {
+  box.style.left = "0px";
+  box.style.top = "0px";
+  const rect = anchor.getBoundingClientRect();
+  const width = box.offsetWidth, height = box.offsetHeight;
+  let x = at ? at.x : rect.left, y = at ? at.y : rect.bottom + 4;
+  if (x + width > innerWidth - 8) x = (at ? at.x : rect.right) - width;
+  if (y + height > innerHeight - 8) y = (at ? at.y : rect.top - 4) - height;
+  box.style.left = `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`;
+  box.style.top = `${Math.max(8, Math.min(y, innerHeight - height - 8))}px`;
+}
+
+// `data-tip` text in #tip: after half a second of hover, or at once on keyboard focus.
+function tooltips() {
+  let timer = null, target = null;
+  const hide = () => {
+    clearTimeout(timer);
+    if (!target) return;
+    target = null;
+    const tip = document.getElementById("tip");
+    tip.style.display = "none";
+    document.body.append(tip);
+  };
+  const show = () => {
+    // The tab bar writes its names under the icons.
+    if (!target?.isConnected || menuOpen?.anchor === target || (inAppMode() && target.closest("#tabs"))) return;
+    const tip = document.getElementById("tip");
+    (target.closest("#drawer") || document.body).append(tip);
+    tip.textContent = target.getAttribute("data-tip");
+    tip.style.left = "0px";
+    tip.style.top = "0px";
+    tip.style.display = "block";
+    const rect = target.getBoundingClientRect();
+    const width = tip.offsetWidth, height = tip.offsetHeight;
+    let x = rect.left + (rect.width - width) / 2, y = rect.bottom + 6;
+    if (target.closest("#rail")) {
+      x = rect.right + 8;
+      y = rect.top + (rect.height - height) / 2;
+    } else if (y + height > innerHeight - 4) {
+      y = rect.top - height - 6;
+    }
+    tip.style.left = `${Math.max(4, Math.min(x, innerWidth - width - 4))}px`;
+    tip.style.top = `${Math.max(4, y)}px`;
+  };
+  document.addEventListener("pointerover", (e) => {
+    if (e.pointerType === "touch") return;
+    const found = e.target.closest?.("[data-tip]") || null;
+    if (found === target) return;
+    hide();
+    if (!found) return;
+    target = found;
+    timer = setTimeout(show, 500);
+  });
+  document.addEventListener("focusin", (e) => {
+    hide();
+    const found = e.target.closest?.("[data-tip]");
+    if (!found || !e.target.matches(":focus-visible")) return;
+    target = found;
+    show();
+  });
+  document.addEventListener("focusout", hide);
+  document.addEventListener("pointerdown", hide, true);
+  document.addEventListener("scroll", hide, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") hide(); }, true);
+}
+
+// The panel's edge: drag, arrows, Home/End, double-click for the default. Writes --panel-w.
+export function splitter(element, { min = 220, max = 480, reset = () => 280, read, commit }) {
+  const set = (value) => {
+    const width = Math.round(Math.min(max, Math.max(min, value)));
+    root().style.setProperty("--panel-w", `${width}px`);
+    element.setAttribute("aria-valuenow", String(width));
+    return width;
+  };
+  element.setAttribute("aria-valuemin", String(min));
+  element.setAttribute("aria-valuemax", String(max));
+  element.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const start = e.clientX, from = read();
+    let width = null;
+    const off = new AbortController();
+    element.setPointerCapture(e.pointerId);
+    root().setAttribute("data-resizing", "");
+    element.addEventListener("pointermove", (move) => { width = set(from + move.clientX - start); }, { signal: off.signal });
+    const end = () => {
+      off.abort();
+      root().removeAttribute("data-resizing");
+      if (width !== null) commit(width);
+    };
+    element.addEventListener("pointerup", end, { signal: off.signal });
+    element.addEventListener("pointercancel", end, { signal: off.signal });
+    element.addEventListener("lostpointercapture", end, { signal: off.signal });
+  });
+  element.addEventListener("keydown", (e) => {
+    const width = { ArrowLeft: () => read() - 16, ArrowRight: () => read() + 16, Home: () => min, End: () => max }[e.key];
+    if (!width) return;
+    e.preventDefault();
+    commit(set(width()));
+  });
+  element.addEventListener("dblclick", () => commit(set(reset())));
 }
