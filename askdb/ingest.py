@@ -473,18 +473,26 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
             loader.options[name] = source
             if progress:
                 progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
+            site = source["type"] == "site"
+
+            def report(path: str, reason: str) -> None:
+                loader.skipped.append({"source": name, "path": path, "reason": reason})
+
             try:
-                root = sources.resolve(project, source, pull)
+                root = sources.resolve(project, source, pull, progress, report)
             except Exception as exc:  # one unreachable source must not stop the sync
                 loader.failed_sources.append(name)
                 errors.append(f"{name}: {exc}")
                 loader.skipped.append({"source": name, "path": "(소스 전체)",
                                        "reason": f"소스 실패: {exc}"[:250]})
                 continue
-            exclude = list(source.get("exclude", []))
+            # A site's exclude is about URL paths and was applied by the crawler.
+            exclude = [] if site else list(source.get("exclude", []))
             if project.root.is_relative_to(root.resolve()):  # never ingest our own outputs
                 exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
-            entries = list(walk(root, exclude))
+            # A page called secrets-guide is a title, not a key file; its text is still redacted.
+            entries = [(path, rel, None if site and reason == "secret" else reason)
+                       for path, rel, reason in walk(root, exclude)]
             include = source.get("include")
             if include:
                 wanted = [e for e in entries if matches(e[1], e[0].name, include)]

@@ -1,0 +1,856 @@
+"""A website as a source: crawl one origin into a folder of text files.
+
+The existing folder ingestion reads that folder, so everything about addresses, HTTP,
+HTML, robots.txt and the cache is here. URLs, DNS answers, headers and pages are untrusted.
+"""
+from __future__ import annotations
+
+import codecs
+import contextlib
+import contextvars
+import csv
+import datetime as dt
+import hashlib
+import http.client
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import threading
+import time
+import unicodedata
+import zlib
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from html.parser import HTMLParser
+from ipaddress import IPv4Address, ip_address, ip_network
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote, unquote_plus, urljoin, urlsplit
+from urllib.robotparser import RobotFileParser
+
+from . import __version__
+from .ingest import decode_text, redact, sensitive_column
+
+DELAY, TIMEOUT, RESPONSE_TIME, CRAWL_TIME = 1.0, 10, 30, 900  # seconds
+MAX_BODY, MAX_STORED, MAX_TOTAL, MAX_ROBOTS = 2_000_000, 900_000, 100_000_000, 500_000
+MAX_URL, MAX_LINKS, MAX_VARIANTS, MAX_HOPS, MAX_FAILS = 500, 1000, 20, 5, 5
+MAX_TABLES, MAX_COLUMNS, MAX_ROWS = 5, 50, 5000
+MAX_NAME = 93  # stem; with ".t5.csv" a file name stays within 100 characters (Windows paths)
+METADATA = {"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"}
+PRIVATE = [ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                   "100.64.0.0/10", "198.18.0.0/15", "fc00::/7")]
+NAT64, LOW6 = ip_network("64:ff9b::/96"), ip_network("::/8")
+PAGE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+NOT_PAGES = set(".pdf .zip .hwp .hwpx .docx .xlsx .pptx .png .jpg .jpeg .gif .svg .webp .ico "
+                ".css .js .json .xml .mp3 .mp4 .exe .dmg .gz .tar .7z".split())
+TRACKING = {"fbclid", "gclid", "phpsessid", "jsessionid", "sid", "sessionid", "session_id"}
+TEXT_CODECS = ("utf", "cp", "iso", "euc", "shift", "big5", "gb", "ascii", "koi8", "mac", "tis")
+SKIP_TAGS = {"script", "style", "noscript", "template", "svg", "nav", "footer"}
+BLOCK_TAGS = set("p div br li tr h1 h2 h3 h4 h5 h6 ul ol table section article header aside main "
+                 "blockquote pre dl dt dd hr form figure figcaption caption address".split())
+JS_ONLY = "JavaScript로 그리는 페이지(본문 없음)"
+WHOLE = "(사이트 전체)"
+COLUMNS = ["url", "path", "title", "fetched_at", "state"]
+_TLS: contextvars.ContextVar = contextvars.ContextVar("askdb_tls", default=None)
+
+
+def normalize(url: str) -> str:
+    """Canonical form of an address. Syntax and secret rules only, no network."""
+    if any(c.isspace() or ord(c) < 32 or c in "\\\x7f" for c in url):
+        raise ValueError("주소에 공백·제어 문자·역슬래시를 쓸 수 없습니다")
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("http 또는 https 주소만 쓸 수 있습니다")
+    if "@" in parts.netloc:
+        raise ValueError("아이디·비밀번호가 들어간 주소는 쓸 수 없습니다")
+    try:
+        host, port = parts.hostname, parts.port
+        if host and ":" not in host:
+            host = host.encode("idna").decode().lower()
+    except ValueError:  # includes UnicodeError
+        host = port = None
+    if not host or port == 0 or not re.fullmatch(r"[a-z0-9._~-]+|[0-9a-f:.]*:[0-9a-f:.]*", host):
+        raise ValueError("주소의 호스트 이름 또는 포트가 올바르지 않습니다")
+    netloc = f"[{host}]" if ":" in host else host
+    if port and port != (443 if scheme == "https" else 80):
+        netloc += f":{port}"
+    segments: list[str] = []
+    raw = [s.split(";")[0] for s in (parts.path or "/").split("/")[1:]]
+    for i, segment in enumerate(raw):
+        dots = segment.lower().replace("%2e", ".")
+        if dots == "..":
+            del segments[-1:]
+        if dots not in (".", ".."):
+            segments.append(segment)
+        elif i == len(raw) - 1:
+            segments.append("")
+    safe = "/%:@!$&'()*+,;=-._~?[]"
+    path = quote("/" + "/".join(segments), safe=safe)
+    pairs = []
+    for pair in parts.query.split("&"):
+        key = unquote_plus(pair.split("=")[0])
+        if not pair or key.lower().startswith("utm_") or key.lower() in TRACKING:
+            continue
+        if sensitive_column(key) or key.lower() in ("sig", "signature", "auth"):
+            raise ValueError("비밀값으로 보이는 항목이 있는 주소는 쓸 수 없습니다")
+        pairs.append((key, quote(pair, safe=safe)))
+    query = "&".join(pair for _, pair in sorted(pairs, key=lambda p: p[0]))
+    out = f"{scheme}://{netloc}{path}" + (f"?{query}" if query else "")
+    if len(out) > MAX_URL:
+        raise ValueError(f"주소가 너무 깁니다({MAX_URL}자 초과)")
+    if redact(url)[0] != url or redact(out)[0] != out:
+        raise ValueError("비밀값으로 보이는 문자열이 있는 주소는 쓸 수 없습니다")
+    return out
+
+
+def classify(ip) -> str | None:
+    """"public", "private", or None for an address that is never contacted."""
+    ip = ip_address(str(ip).split("%")[0])
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip in NAT64:
+            ip = IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip in LOW6:
+            return None
+    if str(ip) in METADATA:
+        return None
+    if any(ip in network for network in PRIVATE):
+        return "private"
+    return "public" if ip.is_global and not ip.is_multicast else None
+
+
+def lookup(host: str, port: int) -> list[str]:
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(info[4][0] for info in found))
+
+
+def _judge(host: str, port: int) -> tuple[list[str], str | None]:
+    """The host's addresses and the first private one; refuses the host if any is forbidden."""
+    try:
+        ips = lookup(host, port)
+    except (OSError, UnicodeError):
+        ips = []
+    if not ips:
+        raise RuntimeError(f"주소를 찾을 수 없습니다: {host}")
+    private = None
+    for ip in ips:
+        kind = classify(ip)
+        if kind is None:
+            raise RuntimeError(f"연결하지 않는 주소입니다: {host} -> {ip} "
+                               "(루프백·링크 로컬·클라우드 메타데이터·예약 주소)")
+        if kind == "private":
+            private = private or ip
+    return ips, private
+
+
+def probe(host: str, port: int) -> str:
+    return "private" if _judge(host, port)[1] else "public"
+
+
+def addresses(host: str, port: int, network: str) -> list[str]:
+    """Every address a request may connect to. The ONLY place that judges addresses.
+    Policy changes (e.g. an allowlist) belong here and nowhere else."""
+    ips, private = _judge(host, port)
+    if private and network != "private":
+        raise RuntimeError(f"{host} 는 공개 주소로 등록됐는데 내부 주소({private})로 바뀌었습니다. "
+                           "의도한 변경이면 대상을 지우고 다시 추가하세요.")
+    return ips
+
+
+def tls_context() -> ssl.SSLContext:
+    """Verifying context; on macOS also trusts the admin-managed System keychains."""
+    context = ssl.create_default_context()
+    for keychain in ("/Library/Keychains/System.keychain",
+                     "/System/Library/Keychains/SystemRootCertificates.keychain"):
+        if not Path(keychain).is_file():  # only macOS has them
+            continue
+        try:
+            out = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p", keychain],
+                                 timeout=10, capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace").stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for block in re.findall(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+                                out, re.S):
+            with contextlib.suppress(ssl.SSLError):
+                context.load_verify_locations(cadata=block)
+    return context
+
+
+class Failed(Exception):
+    """A requested page that is not stored. `definite`: the site really answered "not this"."""
+
+    def __init__(self, reason: str, definite=False, transient=False, stop=False, elsewhere=False):
+        super().__init__(reason)
+        self.reason, self.definite, self.transient = reason, definite, transient
+        self.stop, self.elsewhere = stop, elsewhere
+
+
+@dataclass
+class Response:
+    status: int
+    headers: http.client.HTTPMessage
+    ctype: str
+    body: bytes | None  # None: a type that is not read
+
+
+class Pinned(http.client.HTTPConnection):
+    """Connects to an address that was already checked; Host and TLS still use the name."""
+
+    def __init__(self, host: str, port: int, ip: str, context: ssl.SSLContext | None):
+        if context:
+            self.default_port = 443
+        super().__init__(host, port)
+        self.ip, self.context = ip, context
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self.ip, self.port), TIMEOUT)
+        try:
+            self.sock = (self.context.wrap_socket(sock, server_hostname=self.host)
+                         if self.context else sock)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def _abort(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):  # unblocks a read that a trickling server keeps alive
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def fetch(url: str, network: str, deadline: float) -> Response:
+    """ONE request on a new connection; redirects are not followed."""
+    parts = urlsplit(url)
+    https = parts.scheme == "https"
+    host, port = parts.hostname, parts.port or (443 if https else 80)
+    context = (_TLS.get() or tls_context()) if https else None
+    error: OSError | None = None
+    for ip in addresses(host, port, network):
+        connection = Pinned(host, port, ip, context)
+        try:
+            connection.connect()
+            break
+        except OSError as exc:
+            error = exc
+    else:
+        raise error
+    watchdog = threading.Timer(max(deadline - time.monotonic(), 0.1), _abort, [connection.sock])
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        connection.request("GET", parts.path + (f"?{parts.query}" if parts.query else ""), headers={
+            "User-Agent": f"askdb/{__version__} (site crawler)",
+            "Accept-Encoding": "gzip", "Connection": "close"})
+        with connection.getresponse() as raw:
+            ctype = (raw.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if raw.status != 200:
+                return Response(raw.status, raw.headers, ctype, b"")
+            if ctype not in PAGE_TYPES and not parts.path.endswith("robots.txt"):
+                return Response(raw.status, raw.headers, ctype, None)
+            return Response(raw.status, raw.headers, ctype, _read(raw, deadline))
+    finally:
+        watchdog.cancel()
+        connection.close()
+
+
+def _read(raw: http.client.HTTPResponse, deadline: float) -> bytes:
+    """The body, inflated, with both sizes capped while reading."""
+    encoding = (raw.headers.get("Content-Encoding") or "").strip().lower()
+    if encoding not in ("", "identity", "gzip"):
+        raise Failed(f"지원하지 않는 압축 방식: {encoding[:40]}")
+    if raw.length is not None and raw.length > MAX_BODY:
+        raise Failed("크기 초과")
+    inflate = zlib.decompressobj(47) if encoding == "gzip" else None
+    body, received = bytearray(), 0
+    while True:
+        chunk = raw.read1(65536)
+        if time.monotonic() > deadline:
+            raise TimeoutError
+        if not chunk:
+            break
+        received += len(chunk)
+        if inflate is None:
+            body += chunk
+        while inflate and chunk and len(body) <= MAX_BODY:
+            try:
+                body += inflate.decompress(chunk, MAX_BODY + 1 - len(body))
+            except zlib.error:
+                raise Failed("압축 해제 실패") from None
+            chunk = inflate.unconsumed_tail
+        if received > MAX_BODY or len(body) > MAX_BODY:
+            raise Failed("크기 초과")
+    if raw.length or (inflate and not inflate.eof):
+        raise OSError("응답이 중간에 끊겼습니다")
+    return bytes(body)
+
+
+@dataclass
+class Extracted:
+    title: str = ""
+    text: str = ""
+    links: list[str] = field(default_factory=list)
+    tables: list[list[list[str]]] = field(default_factory=list)
+    noindex: bool = False
+    nofollow: bool = False
+    has_script: bool = False
+    error: bool = False
+
+
+def _squash(parts: list[str]) -> str:
+    return " ".join("".join(parts).split())
+
+
+class _Parser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.doc = Extracted()
+        self.out: list[str] = []
+        self.title: list[str] = []
+        self.hrefs: list[str] = []
+        self.base: str | None = None
+        self.skip, self.in_title = 0, False
+        self.open: list[dict] = []  # nested tables, innermost last
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or "" for k, v in attrs}
+        self.in_title = tag == "title" and not self.skip and not self.title
+        self.doc.has_script |= tag == "script"
+        self.skip += tag in SKIP_TAGS
+        link = a.get("href") if tag == "a" else a.get("src") if tag in ("frame", "iframe") else None
+        if link and len(self.hrefs) < MAX_LINKS and "nofollow" not in a.get("rel", "").lower():
+            self.hrefs.append(link.strip())
+        elif tag == "base" and self.base is None:
+            self.base = a.get("href")
+        elif tag == "meta" and a.get("name", "").lower() == "robots":
+            rules = a.get("content", "").lower()
+            self.doc.noindex |= "noindex" in rules or "none" in rules
+            self.doc.nofollow |= "nofollow" in rules or "none" in rules
+        if self.skip:
+            return
+        if tag in BLOCK_TAGS:
+            self.out.append("\n")
+        if tag[0] == "h" and tag[1:] in "123456" and len(tag) == 2:
+            self.out.append("#" * int(tag[1]) + " ")
+        elif tag == "li":
+            self.out.append("- ")
+        self.table_start(tag, a)
+
+    def table_start(self, tag, a):
+        if tag == "table":
+            if self.open:
+                self.open[-1]["bad"] = True
+            self.open.append({"rows": [], "row": None, "cell": None, "bad": False})
+        elif tag in ("tr", "td", "th") and self.open:
+            table = self.open[-1]
+            if tag == "tr" or table["row"] is None:
+                table["row"], table["cell"] = [], None
+                table["bad"] |= len(table["rows"]) > MAX_ROWS
+                if len(table["rows"]) <= MAX_ROWS:
+                    table["rows"].append(table["row"])
+            if tag != "tr":
+                if table["row"]:
+                    self.out.append("\0")  # cell boundary, shown as " | "
+                table["cell"] = []
+                table["bad"] |= "colspan" in a or "rowspan" in a or len(table["row"]) > MAX_COLUMNS
+                if len(table["row"]) <= MAX_COLUMNS:
+                    table["row"].append((tag, table["cell"]))
+
+    def handle_endtag(self, tag):
+        self.in_title = False
+        if tag in SKIP_TAGS:
+            self.skip = max(self.skip - 1, 0)
+        if self.skip:
+            return
+        if tag in BLOCK_TAGS:
+            self.out.append("\n")
+        if tag in ("td", "th", "tr") and self.open:
+            self.open[-1]["cell"] = None
+        elif tag == "table" and self.open:
+            self.finish(self.open.pop())
+
+    def finish(self, table):
+        rows = [row for row in table["rows"] if row]
+        if table["bad"] or len(self.doc.tables) >= MAX_TABLES or not 3 <= len(rows) <= MAX_ROWS + 1:
+            return
+        width = len(rows[0])
+        values = [[_squash(cell) for _, cell in row] for row in rows]
+        if (2 <= width <= MAX_COLUMNS and all(len(row) == width for row in rows)
+                and all(tag == "th" for tag, _ in rows[0]) and all(values[0])):
+            self.doc.tables.append(values)
+
+    def handle_data(self, data):
+        data = data.replace("\0", "")
+        if self.in_title:
+            self.title.append(data)
+        elif not self.skip:
+            words = " ".join(data.split())
+            if data[:1].isspace():
+                words = " " + words
+            if data[-1:].isspace() and words != " ":
+                words += " "
+            self.out.append(words)
+            if self.open and self.open[-1]["cell"] is not None:
+                self.open[-1]["cell"].append(data)
+
+
+def extract(html: str, base: str) -> Extracted:
+    parser = _Parser()
+    try:
+        # Never close(): it is quadratic on hostile input. The newline flushes trailing text.
+        parser.feed(html + "\n")
+    except Exception:
+        parser.doc.error = True
+    doc = parser.doc
+    cells = "".join(parser.out).split("\0")
+    text = " | ".join(part.strip(" \n") for part in cells)
+    doc.text = "\n".join(filter(None, (" ".join(line.split()) for line in text.split("\n"))))
+    doc.title = _squash(parser.title)
+    with contextlib.suppress(ValueError):
+        base = urljoin(base, parser.base or "")
+    for href in parser.hrefs:
+        with contextlib.suppress(ValueError):
+            doc.links.append(urljoin(base, href))
+    return doc
+
+
+def _decode(body: bytes, charset: str | None) -> tuple[str, str | None]:
+    """BOM, HTTP charset, <meta> charset, then the same guess as for local files."""
+    bom = body.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    if not charset and not bom:
+        found = re.search(rb"<meta[^>]{0,200}?charset\s*=\s*[\"']?\s*([\w.:-]{1,40})",
+                          body[:2048], re.I)
+        charset = found[1].decode("ascii") if found else None
+        if charset and charset.lower().startswith(("utf-16", "utf-32")):
+            charset = "utf-8"  # a <meta> that could be read as ASCII is not UTF-16
+    if charset and not bom:
+        label = charset.strip().lower()
+        try:
+            name = "cp949" if label in ("x-windows-949", "ms949") else codecs.lookup(label).name
+            if name.startswith(TEXT_CODECS):
+                return body.decode("cp949" if name == "euc_kr" else name), None
+        except (LookupError, ValueError):
+            pass
+    try:
+        return decode_text(body)
+    except UnicodeError:
+        return body.decode("utf-8", "replace"), "인코딩 불명: 일부 문자 깨짐"
+
+
+def _document(response: Response, url: str) -> tuple[Extracted, str | None]:
+    text, note = _decode(response.body, response.headers.get_content_charset())
+    text = text.replace("\0", "")
+    if response.ctype == "text/plain":
+        return Extracted(text=text.replace("\r\n", "\n").strip()), note
+    return extract(text, url), note
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def _delay(robots: RobotFileParser) -> float:
+    asked = robots.crawl_delay("askdb")
+    return DELAY if asked is None else max(DELAY, min(float(asked), 10))
+
+
+class _Crawl:
+    """Requests of one crawl: pacing, limits, the origin lock, scope and robots.txt."""
+
+    def __init__(self, url: str, network: str, max_pages: int = 1, exclude=()):
+        self.start, self.network, self.exclude = url, network, list(exclude or [])
+        self.origin = _origin(url)
+        self.robots = RobotFileParser()
+        self.robots.parse([])
+        self.scope(url)
+        self.requests, self.limit, self.bytes = 0, 2 * max_pages + 5, 0
+        self.delay, self.last, self.end = DELAY, float("-inf"), time.monotonic() + CRAWL_TIME
+
+    def scope(self, url: str) -> None:
+        self.start = url
+        path = urlsplit(url).path
+        if "." in path.rsplit("/", 1)[1]:  # a file: its folder
+            self.section, self.prefix = None, path.rsplit("/", 1)[0] + "/"
+        else:
+            self.section = path.rstrip("/")
+            self.prefix = self.section + "/"
+
+    def in_scope(self, url: str) -> bool:
+        path = urlsplit(url).path
+        if _origin(url) != self.origin:
+            return False
+        name = unquote(path)[1:].lower()  # case-insensitive, like the file filters
+        if url != self.start and any(fnmatchcase(name, p.lower()) for p in self.exclude):
+            return False
+        return url == self.start or path == self.section or path.startswith(self.prefix)
+
+    def wanted(self, url: str) -> bool:
+        return self.in_scope(url) and self.robots.can_fetch("askdb", url)
+
+    def request(self, url: str) -> Response:
+        wait = self.last + self.delay - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self.last = time.monotonic()
+        try:
+            response = fetch(url, self.network, min(self.end, self.last + RESPONSE_TIME))
+        except ssl.SSLCertVerificationError as exc:
+            raise Failed(f"인증서를 확인할 수 없습니다: {exc.verify_message} "
+                         "(사내 인증서라면 README 6절 참고)", transient=True) from None
+        except TimeoutError:
+            raise Failed("시간 초과", transient=True) from None
+        except RuntimeError as exc:  # refused or unresolvable address
+            raise Failed(str(exc), transient=True) from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise Failed(f"네트워크 오류: {type(exc).__name__}", transient=True) from None
+        self.bytes += len(response.body or b"")
+        return response
+
+    def redirect(self, url: str, response: Response) -> tuple[str | None, str]:
+        """The normalised target if it is usable, and a name for it that is safe to show."""
+        try:
+            joined = urljoin(url, response.headers.get("Location") or "")
+            parts = urlsplit(joined)
+            shown = f"{parts.scheme}://{parts.hostname}"
+        except ValueError:
+            return None, "(잘못된 주소)"
+        try:
+            target = normalize(joined)
+        except ValueError:
+            return None, shown
+        return target, target
+
+    def load_robots(self) -> None:
+        parts = urlsplit(self.start)
+        url = f"{parts.scheme}://{parts.netloc}/robots.txt"
+        try:
+            for _ in range(MAX_HOPS + 1):
+                response = self.request(url)
+                status = response.status
+                if status not in (301, 302, 303, 307, 308):
+                    break
+                url = self.redirect(url, response)[0]
+                if url is None or _origin(url) != self.origin:
+                    status = 404  # robots.txt elsewhere is not requested
+                    break
+            else:
+                raise Failed("리디렉션이 너무 많습니다")
+            if status in (401, 403):
+                raise Failed(f"robots.txt 접근이 거부되어 수집하지 않습니다 (HTTP {status})")
+            if status != 200 and (status == 429 or not 400 <= status < 500):
+                raise Failed(f"HTTP {status}")
+            if status == 200 and len(response.body or b"") > MAX_ROBOTS:
+                raise Failed("크기 초과")
+        except Failed as exc:
+            raise Failed(f"robots.txt 를 읽을 수 없습니다: {exc.reason}") from None
+        if status == 200:
+            self.robots = RobotFileParser()
+            self.robots.parse((response.body or b"").decode("utf-8-sig", "replace").splitlines())
+        self.delay = _delay(self.robots)
+
+    def get(self, url: str, first: bool = False) -> tuple[str, Response]:
+        """A page after redirects within the origin; the start page may also change scope."""
+        for _ in range(MAX_HOPS + 1):
+            if not self.robots.can_fetch("askdb", url):
+                raise Failed("robots.txt 가 수집을 금지합니다", definite=True)
+            if self.requests >= self.limit:
+                raise Failed("요청 수 한도 도달", transient=True, stop=True)
+            self.requests += 1
+            response = self.request(url)
+            status = response.status
+            if status not in (301, 302, 303, 307, 308):
+                break
+            target, shown = self.redirect(url, response)
+            if first and (target is None or _origin(target) != self.origin):
+                raise Failed(f"다른 주소로 이동합니다: {shown}", elsewhere=True)
+            if target is None or not (first or self.in_scope(target)):
+                raise Failed("범위 밖으로 이동", definite=True)
+            url = target
+        else:
+            raise Failed(f"리디렉션이 {MAX_HOPS}회를 넘습니다")
+        if status == 200 and response.body is not None:
+            return url, response
+        if status == 200:
+            raise Failed(f"지원하지 않는 형식: {response.ctype[:60] or '없음'}", definite=True)
+        if status in (401, 403):
+            raise Failed(f"로그인이 필요하거나 접근이 거부된 페이지입니다 (HTTP {status})")
+        raise Failed(f"HTTP {status}", definite=status in (404, 410),
+                     transient=status == 429 or status >= 500, stop=status == 429)
+
+
+@contextlib.contextmanager
+def _trust(url: str):
+    """Build the TLS context once for all requests of a crawl or check."""
+    token = _TLS.set(tls_context() if url.startswith("https:") else None)
+    try:
+        yield
+    finally:
+        _TLS.reset(token)
+
+
+def check(url: str, network: str) -> str:
+    """robots.txt and the start page; returns the final URL or raises RuntimeError."""
+    with _trust(url):
+        job = _Crawl(url, network)
+        try:
+            job.load_robots()
+            final, response = job.get(url, first=True)
+        except Failed as exc:
+            hint = " - 그 주소로 다시 추가하세요" if exc.elsewhere else ""
+            raise RuntimeError(exc.reason + hint) from None
+    doc = _document(response, final)[0]
+    if doc.error:
+        raise RuntimeError("HTML 해석 실패")
+    if doc.has_script and len(doc.text) < 200:
+        raise RuntimeError(JS_ONLY)
+    return final
+
+
+class Namer:
+    """Flat, unique file stems that every file system accepts."""
+
+    def __init__(self):
+        self.used: set[str] = set()
+
+    def __call__(self, url: str) -> str:
+        parts = urlsplit(url)
+        segments = (re.sub(r"[^\w.-]+", "_", unquote(s)).lstrip(".")[:60]
+                    for s in parts.path.split("/"))
+        stem = "__".join(filter(None, segments)).rstrip(". ") or "index"
+        if parts.query:
+            stem += "__q" + hashlib.sha1(parts.query.encode()).hexdigest()[:8]
+        if re.fullmatch(r"(?i)(con|prn|aux|nul|(com|lpt)[1-9¹²³])(\..*)?", stem):
+            stem = "_" + stem
+
+        def key(name: str) -> str:  # macOS and Windows fold case; macOS also the Unicode form
+            return unicodedata.normalize("NFC", name).casefold()
+
+        if len(stem) > MAX_NAME or len(stem.encode()) > 200 or key(stem) in self.used:
+            cut = stem[:MAX_NAME - 14]  # room for the hash and a counter
+            while len(cut.encode()) > 180:
+                cut = cut[:-1]
+            stem = base = f"{cut}_{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+            n = 2
+            while key(stem) in self.used:
+                stem, n = f"{base}_{n}", n + 1
+        self.used.add(key(stem))
+        return stem
+
+
+def _write_csv(path: Path, rows) -> None:
+    with path.open("w", encoding="utf-8", errors="replace", newline="") as handle:
+        csv.writer(handle, quoting=csv.QUOTE_ALL).writerows(rows)
+
+
+def _previous(folder: Path) -> list[dict] | None:
+    """Pages of the current copy, or None if there is none."""
+    if not (folder / "pages.csv").is_file():
+        return None
+    try:
+        with (folder / "pages.csv").open(encoding="utf-8", newline="") as handle:
+            return [row for row in csv.DictReader(handle) if all(row.get(c) for c in ("url", "path"))]
+    except (csv.Error, UnicodeError):
+        return []
+
+
+def _replace(source: Path, target: Path) -> None:
+    """Rename a folder, retrying: on Windows a scanner or viewer may hold a file for a moment."""
+    for attempt in range(5):
+        try:
+            source.replace(target)
+            return
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
+
+def _rmtree(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _swap(new: Path, current: Path, old: Path) -> None:
+    _rmtree(old)
+    try:
+        if current.exists():
+            _replace(current, old)
+        _replace(new, current)
+    except OSError:  # a folder cannot be renamed while a file in it is open: copy over it
+        if old.exists() and not current.exists():
+            _replace(old, current)
+        current.mkdir(exist_ok=True)
+        for path in new.iterdir():
+            with contextlib.suppress(OSError):  # so a name that differs only in case is renewed
+                (current / path.name).unlink()
+            shutil.copyfile(path, current / path.name)
+        for path in current.iterdir():
+            if not (new / path.name).exists():
+                try:
+                    path.unlink()
+                except OSError:
+                    path.write_bytes(b"")
+        _rmtree(new)
+    _rmtree(old)
+
+
+def crawl(source: dict, target: Path, progress=None, report=None) -> None:
+    """Replace `target` with the site's pages, keeping old copies of what cannot be reached."""
+    report = report or (lambda path, reason: None)
+    if not re.fullmatch(r"[\w-]+", target.name):  # this folder gets removed and renamed
+        raise RuntimeError(f"캐시 폴더 이름이 올바르지 않습니다: {target.name}")
+    try:
+        url = normalize(str(source["url"]))
+        max_pages = min(max(int(source.get("max_pages") or 50), 1), 500)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
+    new, old = target.with_name(target.name + ".new"), target.with_name(target.name + ".old")
+    if not target.exists() and old.exists():
+        _replace(old, target)
+    previous = _previous(target)
+    network = "private" if source.get("network") == "private" else "public"
+    with _trust(url):
+        job = _Crawl(url, network, max_pages, source.get("exclude"))
+        try:
+            job.load_robots()
+            start, response = job.get(url, first=True)
+            first = (start, response, _document(response, start))
+            if first[2][0].error:
+                raise Failed("HTML 해석 실패")
+        except Failed as exc:
+            if previous is None:
+                raise RuntimeError(exc.reason) from None
+            when = max((row.get("fetched_at") or "" for row in previous), default="") or "이전"
+            report(WHOLE, f"갱신 실패: 이전 사본 사용 ({when} 수집) - {exc.reason}")
+            return
+        job.scope(start)
+        _rmtree(new)
+        new.mkdir(parents=True)  # fails if a leftover could not be removed
+        _collect(job, source, max_pages, first, previous, target, new, progress, report)
+    _swap(new, target, old)
+
+
+def _collect(job, source, max_pages, first, previous, target, new, progress, report) -> None:
+    namer, stored, counts, variants = Namer(), {}, Counter(), Counter()
+    seen, settled, hashes = {first[0]}, set(), set()
+    queue: deque[str] = deque()
+    stop = incomplete = None
+    fails = 0
+
+    def offer(link: str) -> None:
+        try:
+            link = normalize(link)
+        except ValueError:
+            return
+        if link in seen or not job.in_scope(link):
+            return
+        parts = urlsplit(link)
+        if max(Counter(filter(None, parts.path.split("/"))).values(), default=0) >= 3:
+            return
+        if PurePosixPath(unquote(parts.path)).suffix.lower() in NOT_PAGES:
+            counts["files"] += 1
+        elif not job.robots.can_fetch("askdb", link):
+            counts["robots"] += 1
+        elif parts.query and variants[parts.path] >= MAX_VARIANTS:
+            return
+        else:
+            variants[parts.path] += bool(parts.query)
+            queue.append(link)
+        seen.add(link)
+
+    def handle(final: str, response: Response, parsed) -> None:
+        doc, note = parsed or _document(response, final)
+        if note:
+            report(final, note)
+        if doc.error:
+            report(final, "HTML 해석 실패")
+            return
+        if not doc.nofollow and max_pages > 1:
+            for link in doc.links:
+                offer(link)
+        digest = hashlib.sha256(doc.text.encode("utf-8", "replace")).hexdigest()
+        if doc.noindex:
+            report(final, "noindex")
+        elif doc.has_script and len(doc.text) < 200:
+            report(final, JS_ONLY)
+        elif digest in hashes:
+            counts["same"] += 1
+        else:
+            hashes.add(digest)
+            stem = namer(final)
+            title = doc.title[:500]
+            data = f"# {title or final}\nURL: {final}\n\n{doc.text}\n".encode("utf-8", "replace")
+            if len(data) > MAX_STORED:
+                data = data[:MAX_STORED].decode("utf-8", "ignore").encode()
+                report(final, "본문 잘림")
+            (new / f"{stem}.md").write_bytes(data)
+            for k, rows in enumerate(doc.tables, 1):
+                _write_csv(new / f"{stem}.t{k}.csv", rows)
+            now = dt.datetime.now().isoformat(timespec="seconds")
+            stored[final] = [final, f"{stem}.md", title, now, "fresh"]
+
+    def step(url: str, result) -> None:
+        nonlocal stop, incomplete, fails
+        try:
+            final, response = result[:2] if result else job.get(url)
+        except Failed as exc:
+            report(url, exc.reason)
+            if exc.definite:
+                settled.add(url)
+            if not exc.transient:
+                fails = 0
+                return
+            fails, incomplete = fails + 1, incomplete or exc.reason
+            if exc.stop or fails >= MAX_FAILS:
+                stop = exc.reason
+            return
+        fails = 0
+        settled.update((url, final))
+        seen.add(final)
+        if final not in stored:
+            handle(final, response, result[2] if result else None)
+
+    def advanced() -> None:
+        if progress:
+            progress({"stage": "crawl", "source": source["name"],
+                      "done": len(stored), "total": max_pages})
+
+    step(first[0], first)
+    advanced()
+    while queue and len(stored) < max_pages and not stop:
+        if time.monotonic() >= job.end:
+            stop = "시간 한도 도달"
+        elif job.bytes >= MAX_TOTAL:
+            stop = "받은 용량 한도 도달"
+        else:
+            step(queue.popleft(), None)
+            advanced()
+    incomplete = stop or incomplete
+    if queue and len(stored) >= max_pages:
+        report(WHOLE, f"페이지 한도(max_pages={max_pages}) 도달: 남은 링크 {len(queue)}개")
+    for key, what in (("robots", "robots.txt 에서 금지한 링크"), ("same", "내용이 같은 페이지"),
+                      ("files", "페이지가 아닌 파일 링크")):
+        if counts[key]:
+            report(WHOLE, f"{what} {counts[key]}개 제외")
+    if incomplete:
+        kept = 0
+        for row in previous or []:
+            url = row["url"]
+            old = target / Path(row["path"]).name
+            with contextlib.suppress(ValueError):
+                if (len(stored) < max_pages and url not in settled and url not in stored
+                        and job.wanted(url) and old.suffix == ".md" and old.is_file()):
+                    stem = namer(url)
+                    shutil.copyfile(old, new / f"{stem}.md")
+                    for k in range(1, MAX_TABLES + 1):
+                        table = old.with_name(f"{old.stem}.t{k}.csv")
+                        if table.is_file():
+                            shutil.copyfile(table, new / f"{stem}.t{k}.csv")
+                    stored[url] = [url, f"{stem}.md", row.get("title") or "",
+                                   row.get("fetched_at") or "", "stale"]
+                    kept += 1
+        report(WHOLE, f"갱신 불완전: 이전 사본 {kept}쪽 유지 ({incomplete})")
+    _write_csv(new / "pages.csv", [COLUMNS, *stored.values()])

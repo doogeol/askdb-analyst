@@ -1,13 +1,14 @@
 # askdb
 
-폴더나 GitHub 저장소를 지정하면, 그 자료를 DuckDB 한 곳에 모으고 AI 분석가가 SQL로 탐색해 표·차트로 답합니다.
+폴더·GitHub 저장소·웹사이트를 지정하면, 그 자료를 DuckDB 한 곳에 모으고 AI 분석가가 SQL로 탐색해 표·차트로 답합니다.
 
 ## 1. 아키텍처
 
 ```
  로컬 폴더 ─┐                        ┌──────────── warehouse.duckdb ────────────┐
- GitHub ────┼─ 수집(ingest) ───────▶ │ raw.*    원본 그대로(CSV·JSON·Parquet·    │
-            │  sources.py ingest.py  │          SQLite·Excel·git 커밋)           │
+ GitHub ────┤                        │                                          │
+ 웹사이트 ──┼─ 수집(ingest) ───────▶ │ raw.*    원본 그대로(CSV·JSON·Parquet·    │
+            │  sources.py ingest.py  │          SQLite·Excel·git 커밋·웹 목록)   │
  (원본은    │                        │ docs.*   문서·코드 청크 + BM25 검색 색인  │
   읽기만)   │  정제 model.py ──────▶ │ model.*  정제 뷰 + semantic/models/*.sql  │
             │                        │ agents.* 메타데이터(진입점·지표·조인)     │
@@ -23,7 +24,8 @@
 
 ```
 askdb/                     프로그램
-  sources.py               폴더·GitHub 등록, clone/pull, 커밋 이력
+  sources.py               폴더·GitHub·웹사이트 등록, clone/pull, 커밋 이력
+  website.py               웹사이트 수집(주소 검사, robots.txt, 본문·표 추출, 사본 관리)
   ingest.py                파일 → raw.*, docs.*
   model.py                 model 뷰, 프로파일, 조인 추정, agents.* 생성
   sql/agents_schema.sql    AGENTS 스키마 DDL
@@ -42,7 +44,7 @@ examples/shop/             샘플 데이터·검수본·평가 셋
   semantic/models/*.sql    직접 작성하는 정제 모델 ← Git
   semantic/generated.yml   자동 추정(덮어씀)
   evals.yml                평가 셋 ← Git
-  warehouse.duckdb repos/ artifacts/   (Git 제외)
+  warehouse.duckdb repos/ sites/ artifacts/   (Git 제외)
 ```
 
 ## 2. 설치와 샘플 실행
@@ -134,6 +136,8 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 .venv/bin/askdb init projects/mine
 .venv/bin/askdb add projects/mine ~/path/to/folder --exclude 'backups/*'
 .venv/bin/askdb add projects/mine owner/repo          # 접근 확인 생략: --no-verify
+.venv/bin/askdb add projects/mine https://wiki.example.com/guide/ --max-pages 100
+.venv/bin/askdb add projects/mine https://example.com/notice.html --single   # 이 페이지만
 .venv/bin/askdb sync projects/mine
 .venv/bin/askdb review projects/mine
 .venv/bin/askdb chat projects/mine
@@ -142,6 +146,25 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - 비공개 저장소는 이 컴퓨터의 git 인증을 그대로 씁니다. 토큰을 askdb에 넣지 않습니다.
 - `sync`는 전체를 다시 만듭니다. 갱신 주기가 필요하면 cron/launchd에 `askdb sync`를 등록하세요.
 - 실패한 소스·모델, `overrides.yml`의 잘못된 항목은 건너뛰고 `agents.root`(section `problem`)와 `askdb review`에 남깁니다. `askdb sync --strict`는 문제가 있으면 기존 웨어하우스를 바꾸지 않고 실패합니다.
+
+### 웹사이트
+
+- 시작 주소와 **같은 호스트·포트·프로토콜**에서, 시작 경로 아래의 페이지를 링크 순서(너비 우선)로 `max_pages`(기본 50, 1~500)까지 모읍니다. `/docs`는 `/docs/...`, `/docs/intro.html`은 `/docs/` 아래가 범위입니다.
+- 페이지마다 글자 파일 하나가 `sites/` 아래에 저장되어 `docs.search`로 검색됩니다. 페이지 목록은 `raw.<소스>__pages (url, path, title, fetched_at, state)`, 머리글이 있는 단순한 표는 `raw.<소스>__<페이지>_t<k>` 테이블이 됩니다.
+- 로그인이 필요한 사이트, JavaScript로 화면을 그리는 사이트, PDF 등 첨부 파일은 지원하지 않습니다. `exclude`는 URL 경로 패턴(`blog/*`)이고 `include`는 쓸 수 없습니다.
+- `sync`마다 다시 수집합니다. 일부 페이지를 못 받으면 이전 사본을 `state=stale`로 남기고, 사이트에 접속할 수 없으면 이전 사본 전체를 그대로 씁니다. `--no-pull`은 사본이 있으면 접속하지 않습니다.
+- `project.yaml`의 `network`(`public`/`private`)는 추가할 때 askdb가 기록합니다. 직접 고치지 마세요.
+
+```yaml
+- name: wiki_example_com
+  type: site
+  url: https://wiki.example.com/guide/
+  dir: wiki_example_com_1a2b3c4d
+  network: private
+  max_pages: 50
+```
+
+### 소스 설정
 
 `project.yaml`의 소스마다 아래 키를 쓸 수 있습니다.
 
@@ -204,3 +227,29 @@ dbt를 쓰고 싶다면 `warehouse.duckdb`에 `dbt-duckdb`를 붙일 수 있지�
 - 저장소 문서에 숨은 지시(프롬프트 인젝션)가 있어도 도구는 읽기만 가능하지만, 답 내용은 영향받을 수 있습니다. 중요한 답은 SQL을 확인하세요.
 - 문서 검색은 단어·글자 기반(BM25 계열)입니다. 임베딩 검색은 넣지 않았습니다.
 - Word(`.docx`)·PowerPoint(`.pptx`)는 본문 글자만 적재합니다. PDF·이미지는 적재하지 않습니다(`agents.skipped`에 표시).
+
+### 웹사이트 수집
+
+- 직접 입력한 호스트는 사내(내부망) 주소여도 됩니다. 루프백·링크 로컬·클라우드 메타데이터·예약 주소에는 어떤 경우에도 연결하지 않습니다.
+- 수집은 입력한 주소의 프로토콜·호스트·포트 밖으로 나가지 않습니다(리디렉션·링크 포함). 공개 주소로 등록한 호스트가 나중에 내부 주소로 바뀌면 오류입니다. 의도한 변경이면 대상을 지우고 다시 추가하세요.
+- 남는 위험: 직접 입력한 호스트 이름이 내부 주소로 풀리면 내부망 사이트로 믿습니다.
+- TLS 인증서는 항상 검증하며 끄는 방법이 없습니다. Windows와 Linux는 시스템 인증서 저장소를, macOS는 System 키체인에 설치된 CA도 자동으로 씁니다. 그 밖의 사내 CA는 **공개 루트를 함께 담은** PEM 묶음을 `SSL_CERT_FILE`로 지정하세요(`SSL_CERT_FILE`은 기본 묶음을 대체합니다). `askdb web`·`askdb sync`를 실행하기 전에 설정합니다.
+
+```bash
+cat "$(python3 -c 'import ssl;print(ssl.get_default_verify_paths().openssl_cafile)')" corp-ca.pem > ~/askdb-ca.pem
+export SSL_CERT_FILE=~/askdb-ca.pem
+```
+
+- 프록시는 지원하지 않습니다. 바깥 접속에 프록시가 필수인 회사에서는 공개 사이트를 수집할 수 없습니다.
+- `robots.txt`는 항상 따르며, 읽을 수 없으면 수집하지 않습니다. 쿠키·인증 정보는 보내지 않습니다.
+- 비밀값으로 보이는 항목이 있는 주소는 추가하지도 따라가지도 않습니다. 페이지 본문에는 위의 가림 규칙이 그대로 적용되지만, `sites/`의 사본 파일은 가리기 전 원문입니다.
+
+| 한도 | 값 |
+|---|---|
+| 페이지 | `max_pages` 기본 50, 최대 500 |
+| 요청 수 | `2 × max_pages + 5` |
+| 응답 하나 / 저장하는 본문 / 전체 | 2 MB / 900 KB / 100 MB |
+| 시간 | 연결·읽기 10초, 응답 하나 30초, 사이트 하나 15분 |
+| 요청 간격 | 1초 또는 `Crawl-delay`(최대 10초) |
+| 페이지당 | 링크 1000개, 표 5개(2~50열, 2~5000행) |
+| 기타 | 리디렉션 5회, URL 500자, 경로당 쿼리 20종, 연속 실패 5회 또는 `429`면 중단 |

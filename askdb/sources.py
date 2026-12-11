@@ -1,10 +1,12 @@
-"""Register local folders and GitHub repositories as sources."""
+"""Register local folders, GitHub repositories and websites as sources."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import Project, slug
 
@@ -32,17 +34,25 @@ def git(args: list[str], cwd: Path | None = None, timeout: float = 600) -> str:
 
 def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
-        verify: bool = True) -> dict:
+        verify: bool = True, max_pages: int | None = None) -> dict:
     config = project.load()
-    local = Path(target).expanduser()
+    site = target.startswith(("http://", "https://")) and not GITHUB.match(target)
+    if max_pages is not None and not site:
+        raise SystemExit("--max-pages 는 웹사이트에만 쓸 수 있습니다")
+    local = Path("." if site else target).expanduser()
     if local.exists() and not local.is_dir():
         raise SystemExit(f"폴더가 아닙니다: {target}")
-    if not local.is_dir() and not target.startswith(("https://github.com/", "git@github.com:")):
+    if not site and not local.is_dir() and not target.startswith(
+            ("https://github.com/", "git@github.com:")):
         # `data/sales` also reads as owner/repo; a mistyped path must not become a repository.
         if target.startswith(("/", ".", "~")) or Path(target.split("/")[0]).is_dir():
             raise SystemExit(f"폴더가 없습니다: {target}  "
                              "(GitHub 저장소라면 https://github.com/owner/repo 형식으로 적으세요)")
-    if local.is_dir():
+    if site:
+        if include:
+            raise SystemExit("웹사이트에는 include 를 쓸 수 없습니다 (--exclude 를 쓰세요)")
+        entry, default = _site(target, verify, 50 if max_pages is None else max_pages)
+    elif local.is_dir():
         entry = {"type": "folder", "path": str(local.resolve())}
         default = local.resolve().name
     else:
@@ -75,6 +85,31 @@ def add(project: Project, target: str, name: str | None = None,
     return entry
 
 
+def _site(target: str, verify: bool, max_pages: int) -> tuple[dict, str]:
+    """The project.yaml entry of a website and its default name."""
+    from . import website  # website -> ingest -> sources
+
+    if type(max_pages) is not int or not 1 <= max_pages <= 500:
+        raise SystemExit("--max-pages 는 1에서 500 사이의 정수입니다")
+    try:
+        url = website.normalize(target)
+        parts = urlsplit(url)
+        host = parts.hostname
+        # DNS only, even without verification: records whether this is an intranet host.
+        network = website.probe(host, parts.port or (443 if parts.scheme == "https" else 80))
+    except (ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from None
+    if verify:
+        try:
+            url = website.check(url, network)
+        except RuntimeError as exc:
+            raise SystemExit(f"웹사이트를 확인할 수 없습니다: {exc}  "
+                             "(확인 없이 추가하려면 --no-verify)") from None
+    folder = f"{slug(host)[:40]}_{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+    return {"type": "site", "url": url, "dir": folder, "network": network,
+            "max_pages": max_pages}, host
+
+
 def remove(project: Project, name: str) -> dict:
     """Drop one entry from project.yaml. Files, including a clone cache, are left alone."""
     config = project.load()
@@ -86,13 +121,21 @@ def remove(project: Project, name: str) -> dict:
     return entry
 
 
-def resolve(project: Project, source: dict, pull: bool = True) -> Path:
-    """Return the directory to ingest, cloning or updating GitHub sources."""
+def resolve(project: Project, source: dict, pull: bool = True, progress=None,
+            report=None) -> Path:
+    """Return the directory to ingest, cloning, updating or crawling remote sources."""
     if source["type"] == "folder":
         path = Path(source["path"])
         if not path.is_dir():
             raise RuntimeError(f"폴더가 없습니다: {path}")
         return path
+    if source["type"] == "site":
+        from . import website
+
+        target = project.sites / source["dir"]
+        if pull or not (target / "pages.csv").is_file():
+            website.crawl(source, target, progress, report)
+        return target
     target = project.repos / source["dir"]
     if not target.exists():
         project.repos.mkdir(parents=True, exist_ok=True)
