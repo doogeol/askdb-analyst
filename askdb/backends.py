@@ -18,6 +18,8 @@ import secrets
 import subprocess
 import tempfile
 import textwrap
+import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,12 +112,22 @@ def validate(data: dict) -> dict:
     return out
 
 
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except PermissionError:
+        if not osdep.WINDOWS:
+            raise
+        time.sleep(0.1)  # Windows refuses a read while `save_settings` is replacing the file
+        return path.read_text(encoding="utf-8")
+
+
 def load_settings() -> tuple[dict, str | None]:
     """(settings, error). A damaged file means defaults and is left alone."""
     path, out = settings_path(), defaults()
     broken = f"설정 파일을 읽을 수 없어 기본값을 씁니다: {tilde(str(path))}"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_text(path))
     except FileNotFoundError:
         return out, None
     except (OSError, ValueError, RecursionError):
@@ -588,35 +600,48 @@ async def start_server(adapter, exe: Path, run_dir: Path, server: Server) -> Non
         server.detail = "OpenCode 서버가 시작되지 않았습니다.\n" + last_lines("\n".join(said) + log.text(), 10)
 
 
+_start_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> asyncio.Lock
+
+
+def start_lock() -> asyncio.Lock:
+    """One per event loop: servers start one after another, not all at once."""
+    loop = asyncio.get_running_loop()
+    if loop not in _start_locks:
+        _start_locks[loop] = asyncio.Lock()
+    return _start_locks[loop]
+
+
 async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server) -> None:
     """Start the server and wait for askdb's tools. The caller always runs `close_server`.
     The user's own tool servers are only known once listed, so a first start that shows
     some is repeated with them switched off."""
-    for _ in range(2):
-        write_layer(adapter, run_dir, project_root, _servers.get(str(exe), []))
-        server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
-                      adapter.SERVER_PASSWORD: secrets.token_urlsafe(24)}
-        server.url = server.detail = ""
-        await start_server(adapter, exe, run_dir, server)
-        if not server.url:
-            return
-        loop = asyncio.get_running_loop()
-        end = loop.time() + MCP_WAIT
-        while True:
-            _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
-                                        cwd=run_dir / "work", env=server.env)
-            listed = adapter.parse_mcp_list(out)
-            settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
-            if settled or loop.time() >= end:
-                break
-            await asyncio.sleep(0.3)
-        others = [name for name, connected in listed.items() if name != "askdb" and connected]
-        server.ready = listed.get("askdb") is True and not others
-        server.detail = last_lines(out + ("" if server.ready else "\n" + err), 12)
-        if not others or set(others) <= set(_servers.get(str(exe), [])):
-            return
-        _servers[str(exe)] = sorted({*_servers.get(str(exe), []), *others})
-        await close_server(server)
+    async with start_lock():
+        for _ in range(2):
+            written = _servers.get(str(exe), [])
+            write_layer(adapter, run_dir, project_root, written)
+            server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
+                          adapter.SERVER_PASSWORD: secrets.token_urlsafe(24)}
+            server.url = server.detail = ""
+            await start_server(adapter, exe, run_dir, server)
+            if not server.url:
+                return
+            loop = asyncio.get_running_loop()
+            end = loop.time() + MCP_WAIT
+            while True:
+                _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
+                                            cwd=run_dir / "work", env=server.env)
+                listed = adapter.parse_mcp_list(out)
+                settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
+                if settled or loop.time() >= end:
+                    break
+                await asyncio.sleep(0.3)
+            others = [name for name, connected in listed.items() if name != "askdb" and connected]
+            server.ready = listed.get("askdb") is True and not others
+            server.detail = last_lines(out + ("" if server.ready else "\n" + err), 12)
+            if not others or set(others) <= set(written):
+                return
+            _servers[str(exe)] = sorted({*_servers.get(str(exe), []), *others})
+            await close_server(server)
 
 
 async def close_server(server: Server) -> None:
@@ -650,100 +675,149 @@ def time_limit() -> float:
     return seconds if seconds > 0 else TIME_LIMIT
 
 
-async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
-                  timeout: float | None = None, idle: float | None = None, prepare=None,
-                  keep: int = KEEP_OUTPUT) -> Run:
-    timeout = timeout or time_limit()
-    # OpenCode prints only when a step is finished, so silence is normal while the model writes.
-    idle = idle or timeout
-    run, out, err = Run(), Tail(keep), Tail(keep)
-    run_dir = new_run_dir()
-    work, offset, proc, drains = run_dir / "work", 0, None, []
-    server = Server()
-    loop, wake = asyncio.get_running_loop(), asyncio.Event()
-    last = loop.time()
+class CliSession:
+    """The run folder and the private server that the runs of one question share."""
 
-    def active() -> None:
-        nonlocal last
-        last = loop.time()
+    def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None):
+        self.adapter, self.exe, self.model, self.project_root = adapter, exe, model, project_root
+        self.prepare = prepare
+        self.server = Server()
+        self.run_dir: Path | None = None
+        self.offset = 0  # how much of the trace has been read
+        self.last: Run | None = None
+        self.on_query = None
 
-    def on_line(line: str) -> None:
-        event = adapter.parse_event(line) or {}
-        if "tool" in event:
-            if adapter.TOOL.match(event["tool"]):
-                run.tool_events += 1
-            elif run.violation is None:
-                run.violation = f"허용되지 않은 도구({event['tool'][:60]})"
-                wake.set()
-        elif "text" in event:
-            run.text = (run.text + event["text"])[:200_000]
-        elif "model" in event:
-            run.model_seen = event["model"][:200]
+    async def __aenter__(self) -> CliSession:
+        self.run_dir = new_run_dir()
+        try:
+            if self.prepare:
+                self.prepare(self.run_dir)
+            await open_server(self.adapter, self.exe, self.run_dir, self.project_root, self.server)
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+        return self
 
-    def read_trace() -> None:
-        nonlocal offset
-        with open(run_dir / "trace.jsonl", "rb") as file:
-            file.seek(offset)
+    async def __aexit__(self, *_) -> None:
+        try:
+            await close_server(self.server)
+            if self.last:
+                self.read_trace(self.last)
+        finally:
+            try:
+                if self.last:  # the server may have left something behind while closing
+                    self.check_files(self.last)
+            finally:
+                osdep.rmtree(self.run_dir, ignore_errors=True)
+
+    def read_trace(self, run: Run) -> bool:
+        """Apply the trace lines not seen yet to `run`; True if there were any."""
+        with open(self.run_dir / "trace.jsonl", "rb") as file:
+            file.seek(self.offset)
             data = file.read()
         end = data.rfind(b"\n") + 1
-        offset += end
+        self.offset += end
+        seen = False
         for raw in data[:end].split(b"\n")[:-1]:
             try:
                 event = json.loads(raw)
             except ValueError:
                 continue
-            active()
+            seen = True
             if event.get("t") == "query":
                 run.queries.append(event["sql"])
-                if on_query:
-                    on_query(event["sql"])
+                if self.on_query:
+                    self.on_query(event["sql"])
             elif event.get("t") == "report" and run.report is None:
                 run.report = event["args"]
+        return seen
 
-    try:
-        if prepare:
-            prepare(run_dir)
-        await open_server(adapter, exe, run_dir, project_root, server)
-        if not server.ready:  # asking now would answer without the data tools
-            run.stderr = server.detail
-            return run
-        on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(exe)
-        proc = await spawn([str(exe), *adapter.run_args(model, None if on_stdin else prompt, server.url)], work,
-                           server.env, on_stdin)
-        drains = [asyncio.create_task(drain(proc.stdout, out, on_line, active)),
-                  asyncio.create_task(drain(proc.stderr, err, None, active))]
-        if on_stdin:
-            drains.append(asyncio.create_task(feed(proc.stdin, prompt)))
-        started = last = loop.time()
-        reported = None
-        while run.violation is None:
-            read_trace()
-            now = loop.time()
-            if run.report is not None:
-                reported = reported or now
-                if proc.returncode is not None or now - reported >= 5:
-                    break
-            elif proc.returncode is not None:
-                break
-            elif now - started >= timeout or now - last >= idle:
-                run.timed_out, run.limit = True, timeout if now - started >= timeout else idle
-                break
-            wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(wake.wait(), 0.3)
-    finally:
+    def check_files(self, run: Run) -> None:
+        run.extra_files, dirty = work_files(self.run_dir / "work")
+        if dirty and run.violation is None:
+            run.violation = FILES_VIOLATION
+
+    async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
+                  keep: int = KEEP_OUTPUT) -> Run:
+        """One `opencode run` against the session's server. `deadline` is on the loop's clock."""
+        adapter, loop = self.adapter, asyncio.get_running_loop()
+        if self.server.ready and self.server.proc.returncode is not None:  # it died after an earlier run
+            await close_server(self.server)
+            self.server = Server()
+            await open_server(adapter, self.exe, self.run_dir, self.project_root, self.server)
+        run, out, err = Run(), Tail(keep), Tail(keep)
+        self.last, self.on_query = run, on_query
+        proc, drains, wake = None, [], asyncio.Event()
+        last = loop.time()
+
+        def active() -> None:
+            nonlocal last
+            last = loop.time()
+
+        def on_line(line: str) -> None:
+            event = adapter.parse_event(line) or {}
+            if "tool" in event:
+                if adapter.TOOL.match(event["tool"]):
+                    run.tool_events += 1
+                elif run.violation is None:
+                    run.violation = f"허용되지 않은 도구({event['tool'][:60]})"
+                    wake.set()
+            elif "text" in event:
+                run.text = (run.text + event["text"])[:200_000]
+            elif "model" in event:
+                run.model_seen = event["model"][:200]
+
         try:
-            await stop(proc, drains)
-            await close_server(server)
-            read_trace()  # lines written just before the process ended
+            if not self.server.ready:  # asking now would answer without the data tools
+                run.stderr = self.server.detail
+            elif deadline is not None and loop.time() >= deadline:
+                run.timed_out = True
+            else:
+                on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(self.exe)
+                argv = adapter.run_args(self.model, None if on_stdin else prompt, self.server.url)
+                proc = await spawn([str(self.exe), *argv], self.run_dir / "work", self.server.env, on_stdin)
+                drains = [asyncio.create_task(drain(proc.stdout, out, on_line, active)),
+                          asyncio.create_task(drain(proc.stderr, err, None, active))]
+                if on_stdin:
+                    drains.append(asyncio.create_task(feed(proc.stdin, prompt)))
+                started = last = loop.time()
+                timeout = deadline - started if deadline is not None else time_limit()
+                # OpenCode prints only when a step is finished, so silence is normal while the model writes.
+                idle = idle or timeout
+                reported = None
+                while run.violation is None:
+                    if self.read_trace(run):
+                        active()
+                    now = loop.time()
+                    if run.report is not None:
+                        reported = reported or now
+                        if proc.returncode is not None or now - reported >= 5:
+                            break
+                    elif proc.returncode is not None:
+                        break
+                    elif now - started >= timeout or now - last >= idle:
+                        run.timed_out, run.limit = True, timeout if now - started >= timeout else idle
+                        break
+                    wake.clear()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(wake.wait(), 0.3)
         finally:
-            run.extra_files, dirty = work_files(work)
-            osdep.rmtree(run_dir, ignore_errors=True)
-    if proc is not None:
-        run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
-    if dirty and run.violation is None:
-        run.violation = FILES_VIOLATION
-    return run
+            await stop(proc, drains)
+        self.read_trace(run)  # lines written just before the process ended
+        if proc is not None:
+            run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
+        self.check_files(run)
+        return run
+
+
+async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
+                  timeout: float | None = None, idle: float | None = None, prepare=None,
+                  keep: int = KEEP_OUTPUT) -> Run:
+    """One run on a server of its own."""
+    async with CliSession(adapter, exe, model, project_root, prepare) as session:
+        deadline = asyncio.get_running_loop().time() + (timeout or time_limit())
+        run = await session.run(prompt, on_query, deadline, idle, keep)
+    return run  # after the exit, which looks at the folder once more
 
 
 def record_proof(key: str, ok: bool, failed: list[str]) -> None:
@@ -756,8 +830,10 @@ def record_proof(key: str, ok: bool, failed: list[str]) -> None:
     save_settings(settings)
 
 
-async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None) -> agent.Answer:
-    """One question through a CLI backend. `history` holds (question, digest) string pairs."""
+async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
+                  on_phase=None) -> agent.Answer:
+    """One question through a CLI backend. `history` holds (question, digest) string pairs.
+    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
     settings, file_error = load_settings()
     state = status_of(settings, choice, file_error)
     if not state["ready"]:
@@ -768,55 +844,86 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     prompt = agent.SYSTEM_CLI + "".join(
         f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
         for asked, told in zip(history[::2], history[1::2])) + f"\n\n질문: {question}"
-    async def one_run(prompt: str, watch=None) -> Run:
+
+    def phase(*args) -> None:
+        if on_phase:
+            on_phase(*args)
+
+    def queried(sql: str) -> None:
+        if on_query:
+            on_query(sql)
+        phase("query")
+
+    @contextlib.contextmanager
+    def explained():
+        """Failures to start the program, in words for the user."""
         try:
-            run = await run_cli(adapter, Path(det["path"]), choice.model, project.root, prompt, watch)
+            yield
         except OSError as exc:
             if exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == osdep.LONG_COMMAND:
                 raise BackendError(f"대화가 길어 {label}에 전달할 수 없습니다. '새 대화'를 누르고 다시 질문하세요.") from None
             raise BackendError(f"{label}를 실행하지 못했습니다 ({exc.strerror}).") from None
         except ValueError:  # a NUL character cannot be an argument
             raise BackendError("질문에 사용할 수 없는 문자가 있습니다.") from None
-        if run.violation:
-            did = (f"{label}가 작업 폴더에 파일을 만들어 중단했습니다." if run.violation == FILES_VIOLATION
-                   else f"{label}가 {run.violation}을(를) 써서 중단했습니다.")
-            try:
-                record_proof(key, False, ["P4"])
-            except BackendError as exc:
-                did = f"{did} {exc}"
-            raise BackendError(f"{did} 연결 테스트를 다시 실행하세요.")
-        if run.report is None and run.timed_out:
-            raise BackendError(f"{max(1, round(run.limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
-        return run
+
+    def check_violation(run: Run) -> None:
+        if not run.violation:
+            return
+        did = (f"{label}가 작업 폴더에 파일을 만들어 중단했습니다." if run.violation == FILES_VIOLATION
+               else f"{label}가 {run.violation}을(를) 써서 중단했습니다.")
+        try:
+            record_proof(key, False, ["P4"])
+        except BackendError as exc:
+            did = f"{did} {exc}"
+        raise BackendError(f"{did} 연결 테스트를 다시 실행하세요.")
 
     def no_answer(run: Run) -> BackendError:
         return BackendError(f"{label}가 답을 제출하지 않고 끝났습니다 (종료 코드 {run.code}).\n"
                             + last_lines(run.stderr, 10))
 
-    if text_marker(key).is_file():
-        last = Run()
+    text_mode = text_marker(key).is_file()
+    phase("starting")
+    # One server for the question, however many turns it takes, and one time limit for all of them.
+    async with contextlib.AsyncExitStack() as stack:
+        with explained():
+            session = await stack.enter_async_context(
+                CliSession(adapter, Path(det["path"]), choice.model, project.root))
+        deadline = asyncio.get_running_loop().time() + time_limit()
 
-        async def ask_model(text: str) -> str | None:
-            nonlocal last
-            last = await one_run(text)
-            if last.report is not None:  # it called the report tool after all
-                return "```json\n" + json.dumps(last.report, ensure_ascii=False) + "\n```"
-            return last.text or None
+        async def one_run(prompt: str, watch=None) -> Run:
+            with explained():
+                run = await session.run(prompt, watch, deadline)
+            check_violation(run)
+            if run.report is None and run.timed_out:
+                raise BackendError(f"{max(1, round(time_limit() / 60))}분 안에 답을 받지 못해 중지했습니다.")
+            return run
 
-        said = prompt[len(agent.SYSTEM_CLI):].rsplit("\n\n질문: ", 1)[0]  # the earlier turns
-        report, queries = await textmode.converse(project, question, said, ask_model, on_query)
-        if report is None:
-            raise no_answer(last)
-        run = Run(report=report, queries=queries, model_seen=last.model_seen)
-    else:
-        run = await one_run(prompt, on_query)
-        if run.report is None:
-            raise no_answer(run)
+        if text_mode:
+            last = Run()
+
+            async def ask_model(text: str) -> str | None:
+                nonlocal last
+                last = await one_run(text)
+                if last.report is not None:  # it called the report tool after all
+                    return "```json\n" + json.dumps(last.report, ensure_ascii=False) + "\n```"
+                return last.text or None
+
+            said = prompt[len(agent.SYSTEM_CLI):].rsplit("\n\n질문: ", 1)[0]  # the earlier turns
+            report, queries = await textmode.converse(project, question, said, ask_model, on_query, on_phase)
+        else:
+            phase("model")
+            last = await one_run(prompt, queried)
+            report, queries = last.report, last.queries
+    check_violation(last)  # the folder was looked at again once the server had stopped
+    if report is None:
+        raise no_answer(last)
+    run = Run(report=report, queries=queries, model_seen=last.model_seen)
     answer = agent.Answer(queries=run.queries)
-    problem = agent.finish(project, question, run.report, answer)
-    if problem and text_marker(key).is_file():  # a bad chart or SQL: keep the words
+    phase("finishing")
+    problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
+    if problem and text_mode:  # a bad chart or SQL: keep the words
         run.report = {"answer": run.report.get("answer", "")}
-        problem = agent.finish(project, question, run.report, answer)
+        problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem:
         raise BackendError(problem)
     answer.backend, answer.model = label, run.model_seen or model_label

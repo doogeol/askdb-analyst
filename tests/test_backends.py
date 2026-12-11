@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import textmode, agent, backends, cli, cli_opencode, evals, extract, osdep, sources
+from askdb import textmode, agent, backends, cli, cli_opencode, evals, extract, mcp_server, osdep, sources
 from askdb.config import Project
 from askdb.model import sync
 from conftest import gone
@@ -681,7 +681,7 @@ def test_a_model_without_tool_calls_answers_in_text(fake_cli, shop):
     assert backends.text_marker(result["key"]).is_file()
     seen, history = [], []
     answer = asyncio.run(backends.ask_cli(shop, "금액", history, chosen(), seen.append))
-    assert answer.text == "조회했습니다." and answer.result["rows"] and answer.chart
+    assert answer.text == "## 조회했습니다.\n\n```sql\nSELECT 1\n```" and answer.result["rows"] and answer.chart
     assert answer.queries == seen and len(seen) == 1 and answer.sql == seen[0]
     last = fake_cli.runs()[-1]["prompt"]
     assert "## 표" in last and "당신이 요청한 SQL" in last
@@ -702,3 +702,180 @@ def test_a_text_only_model_that_reaches_for_a_tool_is_refused(fake_cli):
     ('{"answer": "a", "sql": "SELECT 1"}', "answer"), ("그냥 설명입니다", "prose")])
 def test_reading_what_a_model_wrote(said, kind):
     assert textmode.read(said)[0] == kind
+
+
+# --- Markdown answers, one server per question, several questions at once ----------------------
+
+MARKDOWN = "## 요약\n\n```sql\nSELECT 1\n```\n\n끝"
+
+
+@pytest.mark.parametrize("said, answer", [
+    (json.dumps({"answer": MARKDOWN}), MARKDOWN),  # escaped fence, without a fence around it
+    ("```json\n" + json.dumps({"answer": MARKDOWN}, ensure_ascii=False) + "\n```", MARKDOWN),
+    ('```json\n{"answer": "' + MARKDOWN + '", "sql": ""}\n```', MARKDOWN),  # raw newlines
+    ("조회 결과를 정리하면 다음과 같습니다.\n\n```json\n" + json.dumps({"answer": MARKDOWN}) + "\n```\n이상입니다.",
+     MARKDOWN),
+    ('```json\n{"answer": "```slides\\n# 제목\\n---\\n# 둘\\n```"}\n```', "```slides\n# 제목\n---\n# 둘\n```"),
+    ('<think>```json\n{"answer": "x"}</think>\n```\n{"answer": "y"}\n```', "y"),
+    ('예: ```json\n{"a": 1}\n```\n```json\n{"answer": "z"}\n```', "z"),
+])
+def test_an_answer_may_hold_code_fences(said, answer):
+    kind, report = textmode.read(said)
+    assert kind == "answer" and report["answer"] == answer
+
+
+@pytest.mark.parametrize("said, expected", [
+    ("````md\n```sql\nSELECT 1\n```\n````", "prose"),  # only top-level fences are requests
+    ("~~~sql\nSELECT 1;\n~~~", "sql"),
+    ("```sql\r\nSELECT 1\r\n```\r\n", "sql"),
+    ("    ```sql\n    SELECT 1\n    ```", "prose"),
+    ("```sql\nSELECT 1", "sql"),  # never closed: runs to the end
+    ("```json\n" + "[" * 100_000, "prose"),
+])
+def test_sql_requests_follow_the_fence_rule(said, expected):
+    kind, value = textmode.read(said)
+    assert kind == expected and (kind != "sql" or value == "SELECT 1")
+
+
+def test_the_prompts_ask_for_markdown(fake_cli, shop):
+    assert agent.FORMAT in agent.SYSTEM and agent.FORMAT in agent.SYSTEM_CLI and agent.FORMAT in textmode.RULES
+    assert '{"answer": "## 요약\\n- 한국어 요약"' in textmode.RULES and "반드시 json 블록" in textmode.RULES
+    described = agent.REPORT_TOOL["input_schema"]["properties"]["answer"]["description"]
+    assert described == "사용자에게 보여 줄 한국어 답 (Markdown)"
+    tools = asyncio.run(mcp_server.build_server(shop, Path("unused")).list_tools())
+    assert described in next(t.description for t in tools if t.name == "report")
+    assert prove()["ok"]
+    ask(shop)
+    assert agent.FORMAT in fake_cli.runs()[-1]["prompt"]
+    fake_cli.mode("text-only")
+    assert prove()["ok"]
+    ask(shop)
+    assert agent.FORMAT in fake_cli.runs()[-1]["prompt"]
+
+
+def test_the_digest_leaves_out_pages_and_decks():
+    text = "앞\n```html\n<p>x</p>\n```\n중간\n```slides\n# 하나\n---\n# 둘\n---\n# 셋\n```\n```sql\nSELECT 1\n```"
+    assert agent.digest(agent.Answer(text=text)) == "앞\n(HTML 생략)\n중간\n(슬라이드 3장 생략)\n```sql\nSELECT 1\n```"
+    for blocks in ("```html\n```", "```html\n\n```", "```html\n<p>", "```html\n<p>\n\n", "~~~html\r\n<p>\r\n~~~"):
+        assert agent.digest(agent.Answer(text="앞\n" + blocks)) == "앞\n(HTML 생략)", blocks
+    long = agent.digest(agent.Answer(text="가" * 5000, sql="SELECT 2"))
+    assert long == "가" * 2000 + "\nSQL:\nSELECT 2"
+
+
+def serves(fake_cli):
+    return [c for c in fake_cli.calls() if c.get("argv", [""])[0] == "serve"]
+
+
+def text_only(fake_cli):
+    fake_cli.mode("text-only")
+    assert prove()["ok"]
+    fake_cli.log.unlink()
+
+
+def test_a_question_in_text_mode_uses_one_server(fake_cli, shop, no_leftovers):
+    text_only(fake_cli)
+    ask(shop)
+    runs = fake_cli.runs()
+    assert len(serves(fake_cli)) == 1 and len(runs) == 2
+    assert all(run["argv"] == expected_argv(run) for run in runs) and runs[0]["cwd"] == runs[1]["cwd"]
+
+
+def test_a_server_that_died_between_turns_is_started_again(fake_cli, shop, no_leftovers, monkeypatch):
+    text_only(fake_cli)
+    servers, start, observe = [], backends.start_server, textmode.observe
+
+    async def spy(adapter, exe, run_dir, server):
+        await start(adapter, exe, run_dir, server)
+        servers.append(server.proc)
+
+    def kill(project, sql):  # runs in a thread between the two turns
+        osdep.kill_tree(servers[0].pid, True)
+        time.sleep(0.5)  # the loop notices that it is gone
+        return observe(project, sql)
+
+    monkeypatch.setattr(backends, "start_server", spy)
+    monkeypatch.setattr(textmode, "observe", kill)
+    assert ask(shop).result["rows"]
+    assert len(serves(fake_cli)) == 2 and len(servers) == 2 and len(fake_cli.runs()) == 2
+
+
+def test_the_time_limit_is_for_the_whole_question(fake_cli, shop, no_leftovers, monkeypatch):
+    text_only(fake_cli)
+    monkeypatch.setenv("FAKE_DELAY", "2")  # each turn alone fits in the limit, both do not
+    monkeypatch.setenv("ASKDB_CLI_TIMEOUT", "3.5")
+    with pytest.raises(backends.BackendError, match="1분 안에 답을 받지 못해 중지했습니다."):
+        ask(shop)
+    assert len(fake_cli.runs()) == 2 and len(serves(fake_cli)) == 1
+
+
+@pytest.mark.parametrize("mode, expected", [
+    ("ok", [("starting", 0), ("model", 0), ("query", 0), ("finishing", 0)]),
+    ("text-only", [("starting", 0), ("model", 1), ("query", 0), ("model", 2), ("finishing", 0)]),
+])
+def test_phases_are_reported_in_order(fake_cli, shop, mode, expected):
+    fake_cli.mode(mode)
+    assert prove()["ok"]
+    seen, queries = [], []
+    ask(shop, on_query=queries.append, on_phase=lambda name, turn=0: seen.append((name, turn)))
+    assert seen == expected and len(queries) == 1
+
+
+def test_two_first_questions_at_once(fake_cli, shop, no_leftovers):
+    assert prove()["ok"]
+    backends.forget()  # neither knows of the user's own tool server yet
+    fake_cli.log.unlink()
+
+    async def both():
+        return await asyncio.gather(*(backends.ask_cli(shop, "금액은?", [], chosen()) for _ in range(2)))
+
+    first, second = asyncio.run(both())
+    assert first.result["rows"] and second.result["rows"]
+    assert len(serves(fake_cli)) == 3 and len(fake_cli.runs()) == 2  # one start was repeated to switch it off
+
+
+@pytest.mark.parametrize("mode", ["ok", "text-only"])
+def test_slow_queries_leave_the_loop_free(fake_cli, shop, monkeypatch, mode):
+    fake_cli.mode(mode)
+    assert prove()["ok"]
+    ticks, during, real = [0], [], agent.run_query
+
+    def slow(*args, **kwargs):
+        before = ticks[0]
+        time.sleep(0.5)
+        during.append(ticks[0] - before)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(agent, "run_query", slow)  # the report's SQL
+    monkeypatch.setattr(textmode, "run_query", slow)  # the catalog and what the model asked for
+
+    async def main():
+        async def tick():
+            while True:
+                await asyncio.sleep(0.02)
+                ticks[0] += 1
+
+        ticker = asyncio.create_task(tick())
+        try:
+            await backends.ask_cli(shop, "금액은?", [], chosen())
+        finally:
+            ticker.cancel()
+
+    asyncio.run(main())
+    assert len(during) == (1 if mode == "ok" else len(textmode.CATALOG) + 2) and min(during) >= 5
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_a_settings_file_being_replaced_is_read_again(monkeypatch, failures):
+    path = write_settings(json.dumps({"backend": "claude_api"}))
+    real, left = Path.read_text, [failures]
+
+    def locked(self, *args, **kwargs):
+        if self == path and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "in use")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    monkeypatch.setattr(Path, "read_text", locked)
+    settings, error = backends.load_settings()
+    assert (settings["backend"], error is None) == (("claude_api", True) if failures == 1 else (None, False))

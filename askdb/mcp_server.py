@@ -59,7 +59,8 @@ def build_server(project: Project, trace: Path | None = None) -> MCPServer:
     @server.tool()
     def report(answer: str, sql: str = "", assumptions: list[str] | None = None,
                clarification: str | None = None, chart: Chart | None = None) -> str:
-        """최종 답변을 제출한다. sql 은 답의 숫자를 재현하는 SELECT 하나. 되물어야 하면 clarification 에 질문을 넣고 sql 은 비운다."""
+        """최종 답변을 제출한다. answer 는 사용자에게 보여 줄 한국어 답 (Markdown). sql 은 답의 숫자를 재현하는 SELECT 하나.
+        되물어야 하면 clarification 에 질문을 넣고 sql 은 비운다."""
         args = {key: value for key, value in (
             ("answer", answer), ("sql", sql), ("assumptions", assumptions),
             ("clarification", clarification), ("chart", chart)) if value is not None}

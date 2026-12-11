@@ -1,5 +1,6 @@
 """A stand-in for the OpenCode CLI. FAKE_MODE picks the behaviour; FAKE_LOG records calls.
 
+FAKE_DELAY is the number of seconds a `run` waits before it answers.
 It reads the layer askdb wrote, starts the MCP server named there and talks to it,
 the way askdb expects the real program to.
 """
@@ -132,6 +133,7 @@ def main(argv):
             emit(type="message", modelID=argv[argv.index("--model") + 1])
         if MODE == "noisy":
             sys.exit(1)
+        time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
         if MODE == "no-tools":
             print("도구 없이 답합니다.")
         elif MODE in ("text-only", "text-only-shell"):
@@ -148,8 +150,9 @@ def main(argv):
             elif "당신이 요청한 SQL" not in prompt:
                 say("<think>컬럼 확인</think>\n```sql\n" + ROWS + ";\n```")
             else:
-                say('```json\n{"answer": "조회했습니다.", "sql": "", "chart": '
-                    '{"type": "bar", "title": "금액", "x": "order_id", "y": ["amount"]}}\n```')
+                report = {"answer": "## 조회했습니다.\n\n```sql\nSELECT 1\n```", "sql": "",
+                          "chart": {"type": "bar", "title": "금액", "x": "order_id", "y": ["amount"]}}
+                say("```json\n" + json.dumps(report, ensure_ascii=False) + "\n```")
         elif MODE == "hang":
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
             log(pids=[os.getpid(), child.pid])
