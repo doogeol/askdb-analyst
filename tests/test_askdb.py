@@ -28,7 +28,7 @@ from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
 from askdb.db import QueryError, run_query
-from askdb.ingest import office_lines, redact, redact_sql, sensitive_column, walk
+from askdb.ingest import lit, office_lines, redact, redact_sql, sensitive_column, walk
 from askdb.mcp_server import build_server
 from askdb.model import sync
 
@@ -929,3 +929,16 @@ def test_an_unreachable_share_is_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(Project, "load", lambda self: {"sources": []})
     with pytest.raises(SystemExit, match="접근할 수 없습니다"):
         sources.add(p, "//server/share")
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("<server><password>Sup3r-S3cret!</password></server>", "Sup3r-S3cret!"),
+    ("<db.password>hunter22</db.password>", "hunter22"),
+    ('<add key="ApiKey" value="abcd1234efgh" />', "abcd1234efgh"),
+    ('<property name="jdbc.password" value="p@ss w0rd"/>', "p@ss w0rd"),
+])
+def test_redact_xml_secrets(text, secret):
+    got = redact(text)[0]
+    assert secret not in got and "[REDACTED]" in got
+    con = duckdb.connect()  # the same patterns must work in RE2, which cleans the data tables
+    assert con.execute(f"SELECT {redact_sql(lit(text))}").fetchone()[0] == got

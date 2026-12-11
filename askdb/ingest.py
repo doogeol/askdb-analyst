@@ -50,6 +50,12 @@ SECRET_PATTERNS = [
      r"\1[REDACTED]@"),
     (r"(?i)(\b[a-z0-9_]{0,40}(?:(?:passw(?:or)?d|pwd|secret|api_?key|access_?key|private_?key)"
      r"[a-z0-9_]{0,40}|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{4,}", r"\1[REDACTED]"),
+    # XML (Maven settings.xml, .NET *.config, Spring): <password>…</password>, name="…password" value="…"
+    (r"(?i)(<[a-z0-9_.:-]{0,40}(?:passw(?:or)?d|pwd|passphrase|secret|token|api_?key|access_?key|private_?key)"
+     r"[a-z0-9_.-]{0,40}>)[^<\r\n]+(</)", r"\1[REDACTED]\2"),
+    (r"(?i)((?:name|key)\s*=\s*[\"'][^\"'<>\r\n]{0,60}(?:passw(?:or)?d|pwd|passphrase|secret|token|api_?key"
+     r"|access_?key|private_?key)[^\"'<>\r\n]{0,60}[\"']\s+value\s*=\s*[\"'])[^\"'\r\n]+([\"'])",
+     r"\1[REDACTED]\2"),
 ]
 # Column types whose values cannot hold a secret string.
 PLAIN_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
