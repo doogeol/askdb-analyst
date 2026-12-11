@@ -14,6 +14,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -174,8 +175,19 @@ def unpack(archive, folder):
     if WINDOWS:
         with zipfile.ZipFile(archive) as file:
             file.extractall(folder)
-    else:
+    elif shutil.which("unzip"):
         subprocess.run(["unzip", "-q", str(archive), "-d", str(folder)], check=True)
+    else:  # a bare build image: restore modes and links ourselves
+        with zipfile.ZipFile(archive) as file:
+            for info in file.infolist():
+                target, mode = folder / info.filename, info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(file.read(info).decode("utf-8"))
+                else:
+                    file.extract(info, folder)
+                    if mode and not info.is_dir():
+                        target.chmod(mode & 0o777)
     return folder / "askdb" / ("askdb.exe" if WINDOWS else "askdb")
 
 
