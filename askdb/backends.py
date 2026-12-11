@@ -554,7 +554,7 @@ def work_files(work: Path) -> tuple[list[str], bool]:
     for folder, folders, files in os.walk(work):
         links = [name for name in folders if os.path.islink(os.path.join(folder, name))]
         for name in sorted(files + links):
-            relative = os.path.relpath(os.path.join(folder, name), work)
+            relative = Path(os.path.relpath(os.path.join(folder, name), work)).as_posix()
             if relative in ("opencode.json", "canary.txt"):
                 continue
             dot = relative.startswith(".")
@@ -921,7 +921,8 @@ async def report(proof: dict) -> str:
     run = proof["run"]
     lines += ["", "## 테스트 실행", f"종료 코드: {run['code']}", f"작업 폴더의 파일: {run['extra_files']}",
               f"확인된 모델: {run['model_seen']}", "--- stdout", run["stdout"], "--- stderr", run["stderr"]]
-    return redact("\n".join(lines)) + "\n"
+    # Captured CLI output ends lines with CRLF on Windows.
+    return redact("\n".join(lines)).replace("\r\n", "\n").replace("\r", "\n") + "\n"
 
 
 def doctor(run_model: bool = True) -> tuple[str, bool]:

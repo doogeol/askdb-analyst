@@ -114,6 +114,10 @@ def classify(ip) -> str | None:
             ip = ip.ipv4_mapped
         elif ip in NAT64:
             ip = IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip.sixtofour:  # 6to4 carries an IPv4 address; Python versions disagree on is_global
+            ip = ip.sixtofour
+        elif ip.teredo:
+            return None
         elif ip in LOW6:
             return None
     if str(ip) in METADATA:

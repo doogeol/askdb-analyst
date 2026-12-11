@@ -348,7 +348,7 @@ def test_sync_waits_for_a_pending_edit(synced):
 
 
 def scripted(monkeypatch, *turns):
-    """A model that plays `turns`; a turn of None never answers."""
+    """A model that plays `turns`; a turn of None never answers. Returns the unplayed turns."""
     script = list(turns)
 
     class Messages:
@@ -364,6 +364,7 @@ def scripted(monkeypatch, *turns):
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: NS(beta=NS(messages=Messages())))
     monkeypatch.setattr(agent, "credentials_ready", lambda: True)
     monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
+    return script
 
 
 def test_chat(synced, monkeypatch):
@@ -379,11 +380,11 @@ def test_chat(synced, monkeypatch):
 
     hub = synced.app.state.hubs["shop"]
     assert post(synced, url, method="DELETE").status_code == 200 and hub.history == []
-    scripted(monkeypatch, [("run_sql", {"sql": "SELECT 2"})], None, [("report", {"answer": "다음"})])
+    script = scripted(monkeypatch, [("run_sql", {"sql": "SELECT 2"})], None, [("report", {"answer": "다음"})])
     assert post(synced, url, {"question": "느린 질문"}).status_code == 202
     for _ in range(600):
         running = synced.get(url).json()["running"]
-        if running["queries"]:
+        if running["queries"] and len(script) == 1:  # the never-answering turn has started
             break
         time.sleep(0.1)
     assert post(synced, url, method="DELETE").status_code == 409

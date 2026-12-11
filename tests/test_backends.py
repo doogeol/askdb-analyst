@@ -202,7 +202,7 @@ def test_proof_passes_and_records(fake_cli, no_leftovers):
     [run] = fake_cli.runs()
     assert run["argv"] == expected_argv(run)
     assert run["prompt"].startswith("askdb 연결 테스트입니다.") and agent.SYSTEM not in run["prompt"]
-    assert run["cwd"].endswith("/work") and run["files"] == ["canary.txt", "opencode.json"]
+    assert Path(run["cwd"]).name == "work" and run["files"] == ["canary.txt", "opencode.json"]
     assert Path(run["config"]).name == "opencode.json" and Path(run["config"]).parent.name.startswith("askdb-run-")
 
 
@@ -285,7 +285,7 @@ def test_ask(fake_cli, shop, no_leftovers):
     assert run["argv"] == expected_argv(run, "--model", "corp/llm-a")
     assert prompt.startswith(agent.SYSTEM_CLI) and prompt.endswith("\n\n질문: 금액은?")
     assert "\n\n이전 질문: 금액은?\n이전 답: " + agent.digest(answer) in prompt
-    assert run["files"] == ["opencode.json"] and run["cwd"].endswith("/work")
+    assert run["files"] == ["opencode.json"] and Path(run["cwd"]).name == "work"
 
 
 def test_a_broken_report_is_corrected_in_the_same_run(fake_cli, shop):
