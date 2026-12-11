@@ -177,7 +177,7 @@ def executable(adapter) -> Path | None:
         if not (path.is_absolute() and osdep.runnable(path)):
             return None
     else:
-        found = which(adapter.NAME)
+        found = which(adapter.NAME) or osdep.find_installed(adapter.NAME)
         if not found:
             return None
         path = Path(found)
@@ -850,7 +850,7 @@ async def check_run(adapter, exe: Path, model: str | None, project_root: Path, m
     else:
         hint = HINT_NO_REPORT if queried else (
             HINT_SILENT if not run.stdout.strip() and run.code != 0 else HINT_NO_TOOLS)
-        mark(2, "fail", ran + "\n" + last_lines(run.stderr, 5), hint)
+        mark(2, "fail", ran + "\n" + last_lines(run.stderr.strip() or run.stdout, 5), hint)
         return
     mark(3, "run")
     mark(3, "fail" if broken else "ok", " ".join(broken), HINT_P4 if broken else "")

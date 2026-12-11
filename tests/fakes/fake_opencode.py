@@ -40,7 +40,7 @@ def mcp_list():
     if config:
         print("● askdb connected")
         for name, server in config["mcp"]["servers"].items():
-            if server.get("enabled") is False:
+            if server.get("disabled"):
                 print(f"○ {name} disabled")
     if MODE == "own-askdb" and not config:
         print("● askdb connected")
@@ -98,7 +98,7 @@ def main(argv):
     prompt, files = None, []
     if argv[0] == "run" and argv[-1] != "--help":  # the prompt is the last argument, or comes on stdin
         files = sorted(os.listdir("."))
-        rest = argv[argv.index("--model") + 2:] if "--model" in argv else argv[3:]
+        rest = argv[argv.index("--model") + 2:] if "--model" in argv else argv[argv.index("json") + 1:]
         prompt = rest[0] if rest else sys.stdin.read()
     log(argv=argv, cwd=os.getcwd(), config=os.environ.get("OPENCODE_CONFIG"), files=files, prompt=prompt,
         no_proxy=[os.environ.get("NO_PROXY"), os.environ.get("no_proxy")])
@@ -109,9 +109,9 @@ def main(argv):
     elif argv[-1] == "--help":
         print("usage: opencode " + " ".join(argv[:-1]))
         print("  --model   provider/model")
-    elif argv == ["models"]:
+    elif argv == ["models", "--standalone"]:
         print("corp/llm-a\ncorp/llm-b")
-    elif argv == ["mcp", "list"]:
+    elif argv == ["mcp", "list", "--standalone"]:
         mcp_list()
     elif argv[0] == "run":
         if "--model" in argv:

@@ -135,6 +135,30 @@ def which(name: str) -> str | None:
     return None
 
 
+def install_dirs() -> list[str]:
+    """Where installers put command line tools. A program started by double-click may not
+    have the PATH a terminal has."""
+    home = os.path.expanduser("~")
+    if WINDOWS:
+        appdata, local = os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", "")
+        roots = [os.path.join(appdata, "npm"), os.path.join(local, "Programs", "opencode"),
+                 os.path.join(home, ".opencode", "bin"), os.path.join(home, "scoop", "shims")]
+    else:
+        roots = [os.path.join(home, *parts) for parts in
+                 ((".opencode", "bin"), (".local", "bin"), (".npm-global", "bin"), (".bun", "bin"))]
+        roots += ["/usr/local/bin", "/opt/homebrew/bin"]
+    return [root for root in roots if os.path.isabs(root)]
+
+
+def find_installed(name: str) -> str | None:
+    for folder in install_dirs():
+        for suffix in SUFFIXES if WINDOWS else ("",):
+            found = shutil.which(os.path.join(folder, name + suffix))
+            if found:
+                return found
+    return None
+
+
 def runnable(path: Path) -> bool:
     if WINDOWS:
         return path.is_file() and path.suffix.lower() in SUFFIXES

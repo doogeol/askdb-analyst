@@ -622,6 +622,19 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         return {key: test[key] for key in ("running", "steps", "result", "report", "error")}
 
     @api
+    async def make_diagnosis(request):
+        """`askdb doctor` for people who do not use a terminal: the last connection test if
+        there is one, otherwise the checks that send nothing to a model."""
+        if test["running"]:
+            raise ApiError(409, "연결 테스트가 끝난 뒤에 다시 누르세요.", "busy")
+        if test["report"]:
+            return {"text": test["report"]}
+        _, choice, _ = await blocking(backends.current)
+        proof = await backends.prove(backends.Choice("opencode", choice.model if choice.backend == "opencode"
+                                                     else None, "auto"), model_run=False)
+        return {"text": await backends.report(proof)}
+
+    @api
     async def cancel_test(request):
         if not test["running"]:
             return {"cancelled": False}
@@ -650,7 +663,7 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     routes += [Route(path, handler, methods=[method]) for method, path, handler in (
         ("GET", "/api/settings", show_settings), ("PUT", "/api/settings", put_settings),
         ("POST", "/api/settings/test", start_test), ("GET", "/api/settings/test", show_test),
-        ("POST", "/api/settings/test/cancel", cancel_test),
+        ("POST", "/api/settings/test/cancel", cancel_test), ("POST", "/api/doctor", make_diagnosis),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
         ("POST", base + "/sources", add_source), ("DELETE", base + "/sources/{name}", remove_source),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),

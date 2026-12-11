@@ -11,7 +11,7 @@ const CARDS = {
 };
 
 let app, ai, tools, screen, projectCard;
-let data = null, loadError = null, saveError = null, test = null, draft = null, tool = "opencode";
+let data = null, loadError = null, saveError = null, test = null, draft = null, diagnosis = "";
 
 export function init(given) {
   app = given;
@@ -112,7 +112,7 @@ function paintAi() {
 }
 
 function paintChoices() {
-  fill(slots.choices, h("legend", { class: "sr" }, "연결 방식"), data.backends.map((backend) =>
+  fill(slots.choices, h("legend", { class: "sr" }, "연결 방식"), data.backends.filter((b) => b.id === "opencode" || b.id === savedBackend()).map((backend) =>
     h("label", { class: "option" },
       h("input", { type: "radio", name: "backend", value: backend.id, checked: backend.id === draft.backend,
         "data-key": `backend-${backend.id}`, onchange: () => { draft.backend = backend.id; saveError = null; paintAi(); } }),
@@ -193,7 +193,22 @@ function paintDetail() {
       !backend.found && callout("warn", h("p", null, backend.reason)), modelField(backend)],
     h("p", { class: "help" }, backend.destination),
     h("p", { class: "help" }, "자료 원본 파일은 보내지 않습니다. 질문, askdb가 실행한 조회의 결과, 문서에서 찾은 구절이 전송됩니다."),
-    again);
+    again, diagnosisBlock());
+}
+
+// Terminal-free `askdb doctor`: make it, read it, copy it, send it to whoever helps.
+function diagnosisBlock() {
+  const make = btn("문제 진단 결과 만들기", (e) => busy(e.currentTarget, async () => {
+    try {
+      diagnosis = (await app.api("/api/doctor", "POST", {})).text;
+      saveError = null;
+    } catch (error) {
+      saveError = error;
+    }
+  }).then(paintAi), { kind: "quiet small", attrs: { "data-key": "diagnose" } });
+  return h("div", { class: "stack" }, h("div", { class: "row" }, make),
+    h("p", { class: "help" }, "연결이 안 되면 눌러 나온 내용을 복사해 보내 주세요. 비밀값과 주소는 가려지지만 보내기 전에 확인하세요."),
+    diagnosis && codeBlock(diagnosis, { key: "diagnosis" }));
 }
 
 // --- connection test ----------------------------------------------------------------------------
@@ -337,14 +352,11 @@ const segment = (name, label, options, checked, onchange) => h("fieldset", { cla
 
 function paintTools() {
   const mcp = app.state.project?.mcp;
-  const check = `${tool} mcp list`;
-  fill(tools, h("h2", null, "AI 도구 연결"),
-    h("p", { class: "help" }, "OpenCode나 Claude Code 안에서 이 프로젝트의 데이터에 직접 질문할 수 있습니다. 아래 명령을 터미널에 붙여 넣으세요. askdb는 이 도구들의 설정 파일을 직접 바꾸지 않습니다."),
-    segment("tool", "도구", [["opencode", "OpenCode"], ["claude", "Claude Code"]], tool, (value) => { tool = value; paintTools(); }),
-    mcp ? [h("div", { class: "stack" }, h("h3", null, "1. 연결"), codeBlock(mcp[tool], { key: "mcp-connect" })),
-      h("div", { class: "stack" }, h("h3", null, "2. 확인"), codeBlock(check, { key: "mcp-check" }),
-        h("p", { class: "help" }, "목록에 askdb가 보이면 됩니다."))] : skeleton(),
-    h("p", { class: "help" }, "연결한 도구에는 askdb/agent.py 의 SYSTEM 문장을 지시문으로 주면 좋습니다."));
+  fill(tools, h("h2", null, "OpenCode에서 직접 쓰기 (선택)"),
+    h("p", { class: "help" }, "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 아래 명령을 터미널에 붙여 넣으세요."),
+    mcp ? [h("div", { class: "stack" }, h("h3", null, "1. 연결"), codeBlock(mcp.opencode, { key: "mcp-connect" })),
+      h("div", { class: "stack" }, h("h3", null, "2. 확인"), codeBlock("opencode mcp list", { key: "mcp-check" }),
+        h("p", { class: "help" }, "목록에 askdb가 보이면 됩니다."))] : skeleton());
 }
 
 function buildScreen() {

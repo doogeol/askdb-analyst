@@ -139,9 +139,9 @@ def test_output_streams_are_utf8_on_windows(windows, monkeypatch):
     assert seen == [{"errors": "replace"}]  # the locale's encoding stays
 
 
-def test_the_prompt_is_an_argument_only_when_it_is_safe():
-    assert cli_opencode.run_args(None, None) == ["run", "--format", "json"]
-    assert cli_opencode.run_args("a/b", None) == ["run", "--format", "json", "--model", "a/b"]
+def test_the_prompt_goes_on_stdin():
+    assert cli_opencode.PROMPT_VIA == "stdin"
+    assert cli_opencode.run_args(None, None) == ["run", "--standalone", "--format", "json"]
 
 
 def test_loopback_is_added_to_the_proxy_exceptions(monkeypatch):

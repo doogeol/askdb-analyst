@@ -516,10 +516,10 @@ def test_settings_api(synced, fake_cli):
     assert api["id"] == "claude_api" and api["external"] and api["models"] == [] and api["proof"] is None
 
     synced.get("/api/settings")
-    models = [c for c in fake_cli.calls() if c["argv"] == ["models"]]
+    models = [c for c in fake_cli.calls() if c["argv"] == ["models", "--standalone"]]
     assert len(models) == 1  # once per server process
     synced.get("/api/settings?refresh=1")
-    assert len([c for c in fake_cli.calls() if c["argv"] == ["models"]]) == 2
+    assert len([c for c in fake_cli.calls() if c["argv"] == ["models", "--standalone"]]) == 2
 
     for bad in ({"backend": "claude_code"}, {"opencode": {"model": "a b"}}, {"opencode": "x"},
                 {"claude_api": {"model": 3}}):
@@ -678,3 +678,10 @@ def test_scripts_are_served_as_scripts_whatever_the_registry_says(tmp_path):
 def test_static_files_are_revalidated(tmp_path):
     with client(tmp_path) as c:
         assert c.get("/static/app.js").headers["cache-control"] == "no-cache"
+
+
+def test_diagnosis_without_a_terminal(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
+    with client(tmp_path) as c:
+        reply = post(c, "/api/doctor", {})
+        assert reply.status_code == 200 and reply.json()["text"].startswith("askdb doctor")

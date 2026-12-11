@@ -1,20 +1,10 @@
 """The only place that knows OpenCode's arguments, config keys and output.
 
-Everything here is PROVISIONAL: it was written without an OpenCode installation. A
-wrong guess makes the restriction proof fail, so askdb refuses to use OpenCode; it
-never runs it unrestricted. To be confirmed on the company machine (work order,
-section 7; the numbers match):
-
-1. `run_args`: the model flag, the prompt as a positional argument (`PROMPT_VIA`) or,
-   for a .cmd on Windows, on stdin; `--format json`; `parse_event`: the fields that
-   name tool calls and the model.
-2. `layer_files`, `layer_env`: how a per-run config is layered over the user's own.
-3. `layer`: the keys that deny every built-in tool, allow askdb's two, disable
-   other MCP servers, and turn off sharing and auto-update.
-4. `TOOL`: how askdb's tools are named to the model; `parse_mcp_list`,
-   `parse_models`: the output formats.
-5. Whether OpenCode writes into the working directory (see `backends.work_files`).
-6. to 9. (tool calling, company policy, platform, browser) need no code here.
+Taken from OpenCode's published config schema, docs and 2.x source (`dev` branch), not from
+a run of a real installation. A wrong detail makes the restriction proof fail, so askdb
+refuses to use OpenCode; it never runs it unrestricted. Still unconfirmed on 2.3.2:
+how a per-run config file is layered over the user's own (`layer_files`, `layer_env`), and
+whether run writes into its working directory (`backends.work_files`).
 """
 from __future__ import annotations
 
@@ -26,7 +16,9 @@ from pathlib import Path
 NAME = "opencode"
 MIN_MAJOR = 2
 TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report)$")  # askdb's tools as OpenCode reports them
-PROMPT_VIA = "argv"
+PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
+# A private server per command: an already running one would not see the per-run config.
+STANDALONE = "--standalone"
 MARKS = "●○✓✗✔✘*-• \t"
 MODEL_LINE = re.compile(r"[A-Za-z0-9._:@-]+/[A-Za-z0-9._:/@-]+")
 
@@ -45,7 +37,7 @@ def help_args() -> list[list[str]]:
 
 
 def models_args() -> list[str]:
-    return ["models"]
+    return ["models", STANDALONE]
 
 
 def parse_models(text: str) -> list[str]:
@@ -54,7 +46,7 @@ def parse_models(text: str) -> list[str]:
 
 
 def mcp_list_args() -> list[str]:
-    return ["mcp", "list"]
+    return ["mcp", "list", STANDALONE]
 
 
 def parse_mcp_list(text: str) -> dict[str, bool]:
@@ -72,12 +64,16 @@ def parse_mcp_list(text: str) -> dict[str, bool]:
 
 def layer(mcp_command: list[str], other_servers: list[str]) -> dict:
     """The restriction, laid on top of the user's own config for one run."""
-    return {"mcp": {"servers": {"askdb": {"type": "local", "command": mcp_command, "enabled": True},
-                                **{n: {"enabled": False} for n in other_servers if n != "askdb"}}},
-            "permissions": [{"tool": "*", "action": "deny"},
-                            {"tool": "askdb_run_sql", "action": "allow"},
-                            {"tool": "askdb_report", "action": "allow"}],
-            "share": "disabled", "autoupdate": False}
+    def rule(action: str, effect: str) -> dict:
+        return {"action": action, "resource": "*", "effect": effect}
+
+    # A same-named server is replaced as a whole, so switching one off needs a complete entry.
+    off = {"type": "local", "command": ["askdb-disabled"], "disabled": True}
+    return {"mcp": {"servers": {"askdb": {"type": "local", "command": mcp_command, "disabled": False},
+                                **{n: off for n in other_servers if n != "askdb"}}},
+            # The last matching rule wins.
+            "permissions": [rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow")],
+            "share": "disabled", "update": "disable"}
 
 
 def layer_files(run_dir: Path) -> list[Path]:
@@ -99,7 +95,7 @@ def env_note() -> str:
 
 def run_args(model: str | None, prompt: str | None) -> list[str]:
     """`prompt` None: it is sent on stdin instead (always so for a .cmd on Windows)."""
-    return ["run", "--format", "json", *(["--model", model] if model else []),
+    return ["run", STANDALONE, "--format", "json", *(["--model", model] if model else []),
             *([] if prompt is None else [prompt])]
 
 

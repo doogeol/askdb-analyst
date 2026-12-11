@@ -134,11 +134,15 @@ def test_adapter_parsing():
     assert event('{"type": "text", "name": "bash"}') is None and event("not json") is None and event("[1]") is None
     assert all(cli_opencode.TOOL.match(n) for n in ("askdb_run_sql", "askdb.report", "askdb__run_sql"))
     assert not any(cli_opencode.TOOL.match(n) for n in ("bash", "run_sql", "askdb_run_sql_x", "other_report"))
-    assert cli_opencode.run_args(None, "p") == ["run", "--format", "json", "p"]
-    assert cli_opencode.run_args("a/b", "p") == ["run", "--format", "json", "--model", "a/b", "p"]
+    assert cli_opencode.run_args(None, None) == ["run", "--standalone", "--format", "json"]
+    assert cli_opencode.run_args("a/b", None)[-2:] == ["--model", "a/b"]
     layer = cli_opencode.layer(["py", "x"], ["askdb", "mine"])
-    assert layer["mcp"]["servers"] == {"askdb": {"type": "local", "command": ["py", "x"], "enabled": True},
-                                       "mine": {"enabled": False}}
+    assert layer["mcp"]["servers"]["askdb"] == {"type": "local", "command": ["py", "x"], "disabled": False}
+    assert layer["mcp"]["servers"]["mine"]["disabled"] is True and set(layer["mcp"]["servers"]) == {"askdb", "mine"}
+    assert [(r["action"], r["effect"]) for r in layer["permissions"]] == [
+        ("*", "deny"), ("askdb_run_sql", "allow"), ("askdb_report", "allow")]
+    assert all(r["resource"] == "*" for r in layer["permissions"])
+    assert layer["update"] == "disable" and layer["share"] == "disabled" and "autoupdate" not in layer
 
 
 # --- the runner, the proof and a question, against the fake CLI -------------------------------
@@ -177,8 +181,8 @@ def prove(model=None, **kwargs):
 
 
 def expected_argv(run, *model):
-    """The prompt is an argument, except for the .cmd wrapper on Windows."""
-    return ["run", "--format", "json", *model, *([] if os.name == "nt" else [run["prompt"]])]
+    """The prompt goes on stdin, never into the argument list."""
+    return ["run", "--standalone", "--format", "json", *model]
 
 
 def states(result):
@@ -218,8 +222,8 @@ def test_the_users_tool_servers_are_switched_off(fake_cli):
 
     fake_cli.monkeypatch.setattr(backends, "write_layer", spy)
     assert prove()["ok"]
-    assert seen["layer"]["mcp"]["servers"]["other_srv"] == {"enabled": False}
-    assert seen["layer"]["mcp"]["servers"]["askdb"]["enabled"] is True
+    assert seen["layer"]["mcp"]["servers"]["other_srv"]["disabled"] is True
+    assert seen["layer"]["mcp"]["servers"]["askdb"]["disabled"] is False
 
 
 @pytest.mark.parametrize("mode, expected, hint", [
@@ -411,7 +415,8 @@ def test_doctor_without_a_model_sends_nothing(fake_cli, capsys, no_leftovers):
     assert "● other_srv connected" in text and "<server-1>" in text and '"<trace>"' in text
     assert "P2 조회 도구 연결: 통과" in text and "P3 모델 응답·도구 호출: 건너뜀" in text
     sent = {" ".join(c["argv"]) for c in fake_cli.calls()}
-    assert sent == {"--version", "--help", "run --help", "mcp --help", "models", "mcp list"}
+    assert sent == {"--version", "--help", "run --help", "mcp --help", "models --standalone",
+                    "mcp list --standalone"}
     assert_clean(text)
 
 
@@ -504,7 +509,7 @@ def test_a_batch_file_gets_the_prompt_on_stdin(fake_cli, shop, monkeypatch):
     asyncio.run(backends.ask_cli(shop, 'a & echo "pwned" %PATH% |\n둘째 줄', history, chosen()))
     assert history[0]["content"].startswith("a & echo")
     for run in fake_cli.runs():
-        assert run["argv"] == ["run", "--format", "json"]
+        assert run["argv"] == ["run", "--standalone", "--format", "json"]
     assert 'a & echo "pwned" %PATH% |\n둘째 줄' in fake_cli.runs()[-1]["prompt"]
 
 
