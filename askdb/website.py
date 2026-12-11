@@ -165,7 +165,7 @@ def addresses(host: str, port: int, network: str) -> list[str]:
     ips, private = _judge(host, port)
     if private and network != "private":
         raise RuntimeError(f"{host} 는 공개 주소로 등록됐는데 내부 주소({private})로 바뀌었습니다. "
-                           "의도한 변경이면 대상을 지우고 다시 추가하세요.")
+                           "의도한 변경이면 이 자료를 지우고 다시 추가하세요.")
     return ips
 
 

@@ -416,20 +416,37 @@ def test_chat_needs_credentials_but_sql_does_not(synced, monkeypatch):
 
 
 def test_static_files_cannot_inject_markup():
-    read = {name: (web.STATIC / name).read_text(encoding="utf-8")
-            for name in ("index.html", "app.css", "app.js", "chart.js")}
-    for name in ("app.js", "chart.js"):
+    read = {path.name: path.read_text(encoding="utf-8") for path in web.STATIC.iterdir() if path.is_file()}
+    scripts = {name: text for name, text in read.items() if name.endswith(".js")}
+    assert {"app.js", "chart.js", "ui.js", "ask.js", "sources.js", "review.js", "sql.js", "settings.js"} <= set(scripts)
+    assert set(read) - set(scripts) == {"index.html", "app.css"}  # nothing else is served unchecked
+    for name, text in scripts.items():
         for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
-                       "new Function", 'setAttribute("style"', ".cssText", "sessionStorage"):
-            assert banned not in read[name], (name, banned)
-    script = read["app.js"]
-    assert set(re.findall(r"localStorage\.\w+\(([^,)]*)", script)) == {"MODE_KEY"}
-    assert script.count("localStorage") == len(re.findall(r"localStorage\.\w+\(MODE_KEY", script))
-    assert 'const MODE_KEY = "askdb.mode";' in script
+                       "new Function", 'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser",
+                       "createContextualFragment", "srcdoc"):
+            assert banned not in text, (name, banned)
+        assert not re.search(r"[\"']style[\"']?\s*:", text), name  # `h()` must not set a style attribute
+        assert set(re.findall(r"localStorage\.\w+\(([^,)]*)", text)) <= {"MODE_KEY", "THEME_KEY"}, name
+        assert text.count("localStorage") == len(re.findall(r"localStorage\.\w+\((?:MODE|THEME)_KEY", text)), name
+        assert name == "app.js" or "localStorage" not in text
+        for address in re.findall(r"(?:from|import\() *[\"']([^\"']+)[\"']", text):
+            assert re.fullmatch(r"\./\w+\.js", address) and address[2:] in scripts, (name, address)
+    assert set(re.findall(r"localStorage\.\w+\(([^,)]*)", scripts["app.js"])) == {"MODE_KEY", "THEME_KEY"}
+    assert 'const MODE_KEY = "askdb.mode";' in scripts["app.js"]
+    assert 'const THEME_KEY = "askdb.theme";' in scripts["app.js"]
     page = read["index.html"]
     assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", page))
     assert not re.search(r"style=|<style|https?://", page)
-    assert "@import" not in read["app.css"] and "url(http" not in read["app.css"]
+    assert "@import" not in read["app.css"] and "url(" not in read["app.css"]
+
+
+def test_the_screens_and_the_session_page_are_served(tmp_path):
+    with client(tmp_path, signed_in=False) as c:
+        page = c.get("/").text
+        assert 'href="/static/app.css"' in page and 'class="solo"' in page and "<script" not in page
+        for path in web.STATIC.glob("*.js"):
+            reply = c.get(f"/static/{path.name}")
+            assert reply.status_code == 200 and reply.headers["content-type"].startswith("text/javascript"), path.name
 
 
 # --- the AI connection ------------------------------------------------------------------------
@@ -485,7 +502,7 @@ def test_claude_api_entries_say_what_answered(synced, monkeypatch):
 def test_mcp_snippets(synced):
     project = synced.get("/api/projects/shop").json()
     assert project["mcp"]["opencode"].startswith("opencode mcp add askdb -- ")
-    assert project["mcp"]["claude"] == project["mcp_hint"]
+    assert set(project["mcp"]) == {"opencode", "claude"} and "mcp_hint" not in project
     assert project["mcp"]["claude"].endswith(f"-m askdb mcp {osdep.quote(str(synced.workspace.resolve() / 'shop'))}")
 
 
@@ -656,3 +673,8 @@ def test_scripts_are_served_as_scripts_whatever_the_registry_says(tmp_path):
     with client(tmp_path) as c:
         assert c.get("/static/app.js").headers["content-type"].startswith("text/javascript")
         assert c.get("/static/app.css").headers["content-type"].startswith("text/css")
+
+
+def test_static_files_are_revalidated(tmp_path):
+    with client(tmp_path) as c:
+        assert c.get("/static/app.js").headers["cache-control"] == "no-cache"

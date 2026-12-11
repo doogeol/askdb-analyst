@@ -16,19 +16,20 @@ PAGE = """<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>__TITLE__</title>
 <style>
-:root{color-scheme:light;--bg:#fff;--ink:#191919;--ink2:#666;--grid:#e6e6e6;
+:root{color-scheme:light;--bg:#FFFFFF;--ink:#16181D;--ink2:#5A6070;--grid:#E7E7E7;--axis:#C2C2C2;
 --s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#333;
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--ink:#ECEDEF;--ink2:#A3A8B3;--grid:#303030;--axis:#474747;
 --s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263}}
-body{background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 16px}
+body{background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;word-break:keep-all;overflow-wrap:break-word;max-width:900px;margin:32px auto;padding:0 16px}
 h1{font-size:20px}h2{font-size:15px;margin-top:28px}.muted{color:var(--ink2);font-size:13px}
 .legend span{display:inline-block;margin-right:14px;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
-svg text{fill:var(--ink2);font-size:11px}#tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--grid);border-radius:6px;padding:6px 9px;font-size:12px;display:none;white-space:pre}
+svg text{fill:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums}svg text.v{fill:var(--ink);font-weight:600}
+figure{margin:0}.chart-title{font-size:15px;font-weight:700;margin:28px 0 8px}#tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--grid);border-radius:6px;padding:6px 9px;font-size:12px;display:none;white-space:pre}
 .scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid var(--grid);padding:5px 10px;text-align:left}
 td.n{text-align:right;font-variant-numeric:tabular-nums}pre{background:color-mix(in srgb,var(--grid) 40%,transparent);padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
 </style></head><body>
 <h1>__QUESTION__</h1><p class="muted">__WHEN__</p><p>__ANSWER__</p>__ASSUMPTIONS__
-<div id="chart"></div><div id="tip"></div>
+<figure id="chart"></figure><div id="tip"></div>
 <h2>표</h2><div class="scroll">__TABLE__</div>
 <h2>SQL</h2><pre>__SQL__</pre>
 <script>__CHARTJS__

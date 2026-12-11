@@ -50,8 +50,11 @@ HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
     "X-Frame-Options": "DENY",
 }
-NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8"><link rel="icon" href="data:,">'
-                   "<title>askdb</title><p>터미널에 표시된 주소(토큰 포함)로 여세요.</p></html>")
+NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
+                   '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,">'
+                   '<title>askdb</title><link rel="stylesheet" href="/static/app.css"><body class="solo">'
+                   '<main class="card solo-card"><h1>세션이 끝났습니다</h1>'
+                   "<p>터미널에 표시된 주소(토큰 포함)로 다시 여세요.</p></main></body></html>")
 
 
 class ApiError(Exception):
@@ -125,6 +128,8 @@ class Guard:
                 headers.update(HEADERS)
                 if scope["path"] == "/" or scope["path"].startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
+                elif scope["path"].startswith("/static/"):  # revalidate: never mix two versions
+                    headers["Cache-Control"] = "no-cache"
             await send(message)
 
         refused = self.refusal(scope)
@@ -214,7 +219,7 @@ def folder_target(target: str) -> str:
             or any(osdep.same(part, root) for part in chain for root in blocked)
             # a folder that contains a blocked root would ingest it
             or any(osdep.same(path, above) for root in blocked for above in root.parents)):
-        raise ApiError(400, f"대상으로 쓸 수 없는 폴더입니다: {path}")
+        raise ApiError(400, f"자료로 쓸 수 없는 폴더입니다: {path}")
     return str(path)
 
 
@@ -428,7 +433,6 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         python, root = osdep.quote(sys.executable), osdep.quote(str(project.root))
         server = f"mcp add askdb -- {python} -m askdb mcp {root}"
         return {"id": name, "root": str(project.root), "overrides_path": str(project.overrides),
-                "mcp_hint": f"claude {server}",
                 "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
                 "sources": project.load()["sources"], "warehouse": warehouse_state(project),
                 "busy": hub.busy, "sync": hub.sync}
@@ -473,7 +477,7 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         if hub.edit.locked():  # a source or review change is still being written
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if not project.load()["sources"]:
-            raise ApiError(400, "대상을 먼저 추가하세요", "no_sources")
+            raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
         hub.busy = "sync"
         hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"))
         hub.task = asyncio.create_task(run_sync(project, hub, pull))

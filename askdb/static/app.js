@@ -1,36 +1,35 @@
-"use strict";
-// Everything from the server reaches the page as text nodes or attributes, never as markup.
+// State, requests, routing, polling and the shell around the views.
+import { h, icon, fill, btn, busy, callout, openDialog, toast, when } from "./ui.js";
+import * as ask from "./ask.js";
+import * as sources from "./sources.js";
+import * as review from "./review.js";
+import * as sql from "./sql.js";
+import * as settings from "./settings.js";
+
 const MODE_KEY = "askdb.mode";
+const THEME_KEY = "askdb.theme";
+const VIEWS = { ask: "질문", sources: "자료", review: "기준", sql: "SQL", settings: "설정" };
+const modules = { ask, sources, review, sql, settings };
+const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
+const LOST = "서버와 연결이 끊겼습니다. 터미널에서 askdb web 이 실행 중인지 확인하세요.";
+
 const $ = (id) => document.getElementById(id);
 const wide = matchMedia("(min-width: 1024px)");
-const STAGES = { pull: "소스 가져오기", crawl: "사이트 수집", load: "파일 적재", model: "모델·프로파일 생성", swap: "웨어하우스 교체", done: "완료", log: "로그" };
-const VIEWS = ["sources", "chat", "review", "sql"];
-const STEP_STATES = { wait: "대기", run: "진행 중", ok: "통과", fail: "실패", skip: "건너뜀" };
+const darkSystem = matchMedia("(prefers-color-scheme: dark)");
 
-const state = { mode: "app", view: "sources", creating: false, id: null, status: null, test: null };
-let timer = null, testTimer = null, ended = false;
+const state = { status: null, id: null, view: null, mode: "app", lost: false, ended: false, error: null, turn: 0 };
+let timer = null;
 
 function resetProject() {
   Object.assign(state, {
-    project: null, review: null, chat: { entries: [], running: null, busy: null },
-    selected: null, queriesOpen: false, runs: {}, pull: null, sqlResult: null,
+    project: null, review: null, reviewError: null, rules: [],
+    chat: { entries: [], running: null, busy: null },
+    meta: { stamp: null, tables: [], counts: null },
+    justSynced: false, error: null,
   });
 }
 
-function h(tag, attrs, ...children) {
-  const element = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs || {})) {
-    if (value === null || value === undefined || value === false) continue;
-    if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
-    else element.setAttribute(key, value === true ? "" : value);
-  }
-  element.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
-  return element;
-}
-
-const fill = (id, ...children) => $(id).replaceChildren(...children.flat(Infinity).filter(Boolean));
-
-// --- requests ---------------------------------------------------------------------------------
+// --- requests -----------------------------------------------------------------------------------
 
 async function api(path, method = "GET", body) {
   const options = { method };
@@ -42,501 +41,425 @@ async function api(path, method = "GET", body) {
   try {
     response = await fetch(path, options);
   } catch {
-    throw new Error("서버에 연결할 수 없습니다. 터미널에서 askdb web 이 실행 중인지 확인하세요.");
+    setLost(true);
+    throw new Error(LOST);
   }
+  setLost(false);
   const data = await response.json().catch(() => ({}));
-  if (response.status === 401) {
-    ended = true;
-    clearTimeout(timer);
-    document.body.replaceChildren(h("p", { class: "box" }, "세션이 끝났습니다. 터미널에 표시된 주소로 다시 여세요."));
-  }
+  if (response.status === 401) endSession();
   if (!response.ok) {
-    throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { code: data.code, snippet: data.snippet });
+    throw Object.assign(new Error(data.error || `HTTP ${response.status}`),
+      { status: response.status, code: data.code, snippet: data.snippet });
   }
   return data;
 }
 
-const base = () => `/api/projects/${encodeURIComponent(state.id)}`;
-
-function notify(error) {
-  if (ended) return;
-  $("notice").hidden = !error;
-  fill("notice", error && error.message, error && error.snippet && h("pre", null, error.snippet));
+function endSession() {
+  state.ended = true;
+  clearTimeout(timer);
+  document.body.className = "solo";
+  document.body.replaceChildren(h("main", { class: "card solo-card" },
+    h("h1", null, "세션이 끝났습니다"), h("p", null, "터미널에 표시된 주소로 다시 여세요.")));
 }
 
-// Runs one user action: its button stays disabled until the request is back.
-async function act(button, work) {
-  notify(null);
-  if (button) button.disabled = true;
-  try {
-    await work();
-  } catch (error) {
-    notify(error);
-  } finally {
-    if (button) button.disabled = false;
-    if (!ended) { paintChrome(); paintControls(); schedule(); }
-  }
+function setLost(lost) {
+  if (state.lost === lost || state.ended) return;
+  state.lost = lost;
+  paintBanner();
+  if (lost) schedule();
 }
 
-function button(label, work, attrs) {
-  return h("button", { type: "button", ...attrs, onclick: (e) => act(e.currentTarget, work) }, label);
-}
-
-async function loadStatus() {
-  state.status = await api("/api/status");
-}
+const base = (id = state.id) => `/api/projects/${encodeURIComponent(id)}`;
 
 // Fetches one part of the open project; a reply for a project left meanwhile is dropped.
 async function load(part, path) {
-  const id = state.id;
+  const turn = state.turn;
   const data = await api(base() + path);
-  if (id === state.id) state[part] = data;
+  if (turn === state.turn) state[part] = data;
 }
 
+const loadStatus = async () => { state.status = await api("/api/status"); };
 const loadProject = () => load("project", "");
-const loadReview = () => load("review", "/review");
+const loadChat = () => load("chat", "/chat");
 
-async function loadChat() {
-  const before = state.chat.entries.map((e) => e.id).join();
-  await load("chat", "/chat");
-  const entries = state.chat.entries;
-  const changed = entries.map((e) => e.id).join() !== before;
-  if (changed) state.selected = entries.length ? entries[entries.length - 1].id : null;
-  return changed;
+const query = async (text) => (await api(`${base()}/sql`, "POST", { sql: text }));
+const records = (result) => result.rows.map((row) => Object.fromEntries(result.columns.map((c, i) => [c, row[i]])));
+
+// Table names, descriptions and counts, shared by the views; reread after each sync.
+async function loadMeta() {
+  const warehouse = state.project?.warehouse;
+  const turn = state.turn;
+  if (!warehouse?.exists) { state.meta = { stamp: null, tables: [], counts: null }; return; }
+  const [tables, counts] = await Promise.all([
+    query("SELECT table_name, description, grain, row_count, status, source FROM agents.tables ORDER BY 1").then(records, () => []),
+    query("SELECT (SELECT count(*) FROM agents.tables) AS tables, (SELECT count(*) FROM docs.files) AS docs, "
+      + "(SELECT count(*) FROM agents.skipped) AS skipped").then((r) => records(r)[0], () => null),
+  ]);
+  if (turn === state.turn) state.meta = { stamp: warehouse.synced_at, tables, counts };
 }
 
-async function openProject(id) {
+async function loadReview() {
+  const turn = state.turn;
+  try {
+    const data = await api(`${base()}/review`);
+    const rules = data.warehouse
+      ? await query("SELECT content FROM agents.root WHERE section = 'rule' ORDER BY ord")
+        .then((r) => r.rows.map((row) => row[0]), () => [])
+      : [];
+    if (turn !== state.turn) return;
+    Object.assign(state, { review: data, rules, reviewError: null });
+  } catch (error) {
+    // A lost connection has its own banner; what was loaded stays on screen.
+    if (turn === state.turn && !state.lost) state.reviewError = error;
+  }
+  paintShell();
+}
+
+// "표 이름" for people: the description when there is one, else the name after the source prefix.
+const friendly = (table) => state.meta.tables.find((t) => t.table_name === table)?.description
+  || table.split(".").pop().split("__").pop();
+
+// How many definitions wait for a decision.
+function undecided() {
+  const data = state.review;
+  if (!data) return 0;
+  return data.problems.length + data.metrics.filter((m) => m.file_status === "draft").length
+    + data.joins.filter((j) => j.file_status === null).length;
+}
+
+// --- banner -------------------------------------------------------------------------------------
+
+let failure = null;
+
+// An error with no better place: shown above the current view until dismissed or the view changes.
+function fail(error) {
+  if (state.ended) return;
+  failure = error && !state.lost ? error : null;
+  paintBanner();
+}
+
+function paintBanner() {
+  if (state.ended) return;
+  const banner = $("banner");
+  const stale = state.project?.warehouse.stale && state.project.busy !== "sync" && state.view !== "settings";
+  const items = [
+    state.lost && callout("crit", h("p", null, LOST), { action: btn("다시 시도", (e) => busy(e.currentTarget, retry), { kind: "small" }) }),
+    failure && callout("crit", h("p", { class: "message" }, failure.message), {
+      action: btn(null, () => fail(null), { kind: "quiet iconbtn small", glyph: "x", attrs: { "aria-label": "알림 닫기" } }),
+    }),
+    state.error && callout("crit", h("p", { class: "message" }, `프로젝트를 불러오지 못했습니다. ${state.error.message}`), {
+      action: btn("다시 시도", () => open(state.id).then(route), { kind: "small" }),
+    }),
+    stale && callout("warn", h("p", null, "바뀐 자료나 기준이 아직 반영되지 않았습니다."), {
+      action: btn("지금 동기화", (e) => busy(e.currentTarget, async () => { go("sources"); await sources.start(); })
+        .catch(fail), { kind: "small", attrs: { "data-key": "banner-sync" } }),
+    }),
+  ].filter(Boolean);
+  fill(banner, items);
+  banner.hidden = !items.length;
+  // Under the heading of the view that is open.
+  const head = document.querySelector(`#v-${state.view} > .viewhead`);
+  if (head && head.nextElementSibling !== banner) head.after(banner);
+}
+
+async function retry() {
+  try {
+    await loadStatus();
+    if (state.id) await Promise.all([loadProject(), loadChat()]);
+    if (state.id) await Promise.all([loadMeta(), loadReview()]);
+    render();
+    schedule();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+// --- shell --------------------------------------------------------------------------------------
+
+function paintShell() {
+  if (state.ended) return;
+  const projects = state.status?.projects || [];
+  const select = $("project");
+  const ids = projects.map((p) => p.id);
+  if (select.dataset.ids !== ids.join("\n")) {
+    select.dataset.ids = ids.join("\n");
+    fill(select, ids.map((id) => h("option", { value: id }, id)));
+  }
+  if (state.id) select.value = state.id;
+  const none = !projects.length;
+  document.querySelector(".projectrow").hidden = none;
+  $("tabs").hidden = none;
+  $("side-status").hidden = none;
+  $("status").hidden = none || state.mode !== "app";
+
+  const ai = state.status?.ai;
+  const syncing = state.project?.busy === "sync";
+  const warehouse = state.project?.warehouse;
+  const aiLine = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 연결 필요";
+  const which = ai?.label ? `${ai.label} · ${ai.model_label}` : "";
+  const syncLine = syncing ? "동기화 중…" : warehouse?.exists ? `${when(warehouse.synced_at)} 동기화` : "아직 동기화 안 함";
+
+  for (const link of $("tabs").children) {
+    const view = link.dataset.view;
+    link.href = hashOf(state.id || "", view);
+    if (view === state.view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+    const badge = link.querySelector(".badge");
+    let text = "", cls = "", name = null;
+    if (view === "review" && undecided()) {
+      text = String(undecided());
+      name = `기준, 확인 필요 ${text}개`;
+    } else if (view === "sources" && syncing) {
+      cls = "busy";
+      name = "자료, 동기화 중";
+    } else if (view === "sources" && warehouse?.stale) {
+      cls = "dotted";
+      name = "자료, 동기화 필요";
+    } else if (view === "settings" && ai && !ai.ready) {
+      cls = "dotted";
+      name = "설정, AI 연결 필요";
+    }
+    badge.hidden = !(text || cls);
+    badge.className = `badge ${cls}`.trim();
+    badge.textContent = text;
+    if (name) link.setAttribute("aria-label", name);
+    else link.removeAttribute("aria-label");
+  }
+
+  const dot = () => h("span", { class: ai?.ready ? "dot" : "dot warn", "aria-hidden": "true" });
+  fill($("side-status"),
+    h("button", { type: "button", "data-key": "side-ai", onclick: () => go("settings") },
+      dot(), h("span", null, aiLine, which && h("span", { class: "sub" }, which))),
+    h("button", { type: "button", "data-key": "side-sync", onclick: () => go("sources") }, icon("sync"), h("span", null, syncLine)));
+  const status = $("status");
+  fill(status, dot());
+  status.setAttribute("aria-label", [aiLine, which, syncLine, "설정 열기"].filter(Boolean).join(", "));
+
+  document.title = state.view && state.id ? `${VIEWS[state.view]} · ${state.id} · askdb` : "askdb";
+}
+
+function render() {
+  if (state.ended) return;
+  const welcome = state.status && !state.status.projects.length;
+  $("v-welcome").hidden = !welcome;
+  for (const view of Object.keys(modules)) $(`v-${view}`).hidden = welcome || view !== state.view;
+  paintShell();
+  if (!welcome && state.view) modules[state.view].paint();
+  paintBanner();
+}
+
+// --- routing ------------------------------------------------------------------------------------
+
+const hashOf = (id, view) => `#/${encodeURIComponent(id)}${view ? `/${view}` : ""}`;
+
+function parseHash() {
+  const match = /^#\/([^/]+)(?:\/([a-z]+))?$/.exec(location.hash);
+  if (!match) return {};
+  try {
+    return { id: decodeURIComponent(match[1]), view: Object.hasOwn(VIEWS, match[2]) ? match[2] : null };
+  } catch {
+    return {};
+  }
+}
+
+function go(view, id = state.id) {
+  const target = hashOf(id, view);
+  if (location.hash === target) route();
+  else location.hash = target;
+}
+
+async function open(id) {
+  state.turn += 1;
+  const turn = state.turn;
   state.id = id;
-  state.creating = false;
   resetProject();
-  for (const form of ["add", "new-form"]) $(form).reset();
-  typeChanged("folder");
-  $("question").value = $("sql").value = "";
-  paint();
-  if (!id) return;
-  await Promise.all([loadProject(), loadChat(), loadReview().catch(notify)]);
-  paint();
+  for (const module of Object.values(modules)) module.reset();
+  failure = null;
+  render();
+  try {
+    await Promise.all([loadProject(), loadChat()]);
+    await Promise.all([loadMeta(), loadReview()]);
+  } catch (error) {
+    if (turn === state.turn) state.error = error;
+  }
+}
+
+let first = true;
+
+async function route() {
+  if (state.ended || !state.status) return;
+  const ids = state.status.projects.map((p) => p.id);
+  if (!ids.length) {
+    state.id = state.view = null;
+    welcome();
+    render();
+    return;
+  }
+  let { id, view } = parseHash();
+  if (!ids.includes(id)) [id, view] = [ids[0], null];
+  if (id !== state.id || !state.project) {
+    if (id !== state.id || state.error) {
+      state.view = view || state.view || "sources";  // where the skeleton shows
+      await open(id);
+    } else {
+      return;  // still loading; the load in flight finishes the routing
+    }
+    const now = parseHash();
+    if (now.id && now.id !== id && ids.includes(now.id)) return;
+    view = now.id === id ? now.view : view;
+  }
+  view = view || (state.project?.warehouse.exists ? "ask" : "sources");
+  if (location.hash !== hashOf(id, view)) history.replaceState(null, "", hashOf(id, view));
+  enter(view);
+}
+
+function enter(view) {
+  const changed = view !== state.view || first;
+  if (view !== state.view) {
+    modules[state.view]?.leave?.();
+    failure = null;
+    $("tip").style.display = "none";
+  }
+  state.view = view;
+  render();
+  modules[view].enter?.();
+  if (view === "review" && state.project) loadReview().then(() => state.view === "review" && review.paint());  // the file may have changed
+  if (changed && !first) $("main").focus({ preventScroll: true });
+  first = false;
   schedule();
 }
 
-// --- polling, only while something runs -------------------------------------------------------
+// --- polling, only while something runs ---------------------------------------------------------
 
-const running = () => (state.project && state.project.busy === "sync") || state.chat.busy === "ask";
+const working = () => state.lost || state.project?.busy === "sync" || state.chat?.busy === "ask" || settings.testing();
 
 function schedule() {
-  if (!timer && !ended && running()) timer = setTimeout(tick, 1000);
+  if (!timer && !state.ended && working()) timer = setTimeout(tick, state.lost ? 5000 : 1000);
 }
 
 async function tick() {
+  const turn = state.turn;
+  const left = () => turn !== state.turn;  // another project was opened meanwhile
   try {
-    if (state.project && state.project.busy === "sync") {
+    if (state.lost) await retry();
+    if (!left() && state.project?.busy === "sync") {
       await loadProject();
-      if (state.project.busy !== "sync") {
-        await Promise.all([loadStatus(), loadReview()]);
-        paint();
-      } else {
-        paintProgress();
+      if (left()) { /* nothing of the old project is left to paint */ }
+      else if (state.project.busy !== "sync") await synced();
+      else {
+        paintShell();
+        if (state.view === "sources") sources.progress();
+        if (state.view === "ask") ask.paint();
       }
-    } else if (state.chat.busy === "ask") {
-      const changed = await loadChat();
-      if (changed) paintChat(); else paintRunning();
-      // A question can withdraw the proof, so look at the AI connection again when it ends.
-      if (state.chat.busy !== "ask") { await loadStatus(); paintChrome(); paintAi(); }
-      paintControls();
     }
+    if (!left() && state.chat?.busy === "ask") {
+      await loadChat();
+      // A question can withdraw the proof, so look at the AI connection again when it ends.
+      if (state.chat.busy !== "ask") await loadStatus();
+      paintShell();
+      if (state.view === "ask") ask.paint();
+    }
+    if (settings.testing()) await settings.poll();
   } catch (error) {
-    notify(error);
+    if (!state.lost) fail(error);
   }
   timer = null;
   schedule();
 }
 
-// --- shared pieces ----------------------------------------------------------------------------
-
-const when = (iso) => (iso ? iso.replace("T", " ").slice(0, 16) : "없음");
-
-function cell(value) {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "number") return value.toLocaleString(undefined, { maximumFractionDigits: 10 });
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+async function synced() {
+  const { error, cancelled } = state.project.sync;
+  const done = !error && !cancelled;
+  state.justSynced = done;
+  await Promise.all([loadStatus(), loadMeta(), loadReview()]);
+  render();
+  if (done) toast("동기화를 마쳤습니다");
 }
 
-function table(result) {
-  return [
-    h("div", { class: "scroll", tabindex: "0" }, h("table", null,
-      h("thead", null, h("tr", null, result.columns.map((c) => h("th", null, c)))),
-      h("tbody", null, result.rows.map((row) =>
-        h("tr", null, row.map((v) => h("td", { class: typeof v === "number" ? "n" : null }, cell(v)))))))),
-    h("p", { class: "muted" }, `${result.rows.length}행${result.truncated ? " (일부만 표시)" : ""}`),
-  ];
+// --- first run and new projects -----------------------------------------------------------------
+
+function nameField(value) {
+  const input = h("input", { type: "text", id: "project-name", maxlength: "64", value, autocomplete: "off",
+    "aria-describedby": "project-name-help project-name-error" });
+  const error = h("p", { class: "error", id: "project-name-error", hidden: true });
+  const check = () => {
+    const ok = NAME.test(input.value.trim());
+    error.textContent = ok ? "" : "띄어쓰기와 특수문자는 쓸 수 없습니다.";
+    error.hidden = ok;
+    input.setAttribute("aria-invalid", String(!ok));
+    return ok;
+  };
+  input.addEventListener("input", () => { if (!error.hidden) check(); });
+  const node = h("div", { class: "field" }, h("label", { for: "project-name" }, "프로젝트 이름"), input,
+    h("p", { class: "help", id: "project-name-help" }, "함께 분석할 자료 묶음의 이름입니다. 한글·영문·숫자·-·_ 를 쓸 수 있습니다."), error);
+  const refuse = (message) => { error.textContent = message; error.hidden = false; input.setAttribute("aria-invalid", "true"); input.focus(); };
+  return { node, input, check, refuse };
 }
 
-// A table that turns into one card per row in app mode.
-function cards(headings, rows) {
-  return h("div", { class: "scroll plain" }, h("table", { class: "cards" },
-    h("thead", null, h("tr", null, headings.map((t) => h("th", null, t)))),
-    h("tbody", null, rows.map((cells) => h("tr", null, cells.map((content, i) =>
-      h("td", { "data-label": headings[i] || null, class: headings[i] ? null : "actions" }, content)))))));
-}
-
-async function copy(text) {
+async function create(field) {
+  if (!field.check()) { field.input.focus(); return false; }
+  const name = field.input.value.trim().normalize("NFC");
   try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    throw new Error("복사하지 못했습니다. 직접 선택해 복사하세요.");
+    await api("/api/projects", "POST", { name });
+  } catch (error) {
+    field.refuse(error.message);
+    return false;
   }
+  await loadStatus();
+  $("dlg").close();  // the "new project" dialog makes room for "add a source"
+  location.hash = hashOf(name, "sources");
+  await route();
+  sources.openAdd();
+  return true;
 }
 
-// --- header, banner, AI panel -----------------------------------------------------------------
-
-function paintChrome() {
-  const projects = state.status ? state.status.projects : [];
-  fill("project", projects.map((p) => h("option", { value: p.id }, p.id)));
-  $("project").value = state.id || "";
-  $("project").hidden = !projects.length;
-  const ai = state.status && state.status.ai;
-  $("ai").textContent = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 연결 필요";
-  $("destination").textContent = (ai && ai.destination) || "";
-  const warehouse = state.project && state.project.warehouse;
-  $("synced").textContent = warehouse ? `마지막 동기화 ${when(warehouse.synced_at)}` : "";
-
-  const stale = warehouse && warehouse.stale && state.project.busy !== "sync";
-  $("banner").hidden = !stale;
-  if (stale) {
-    fill("banner", h("span", null, "대상/정의가 바뀌었습니다. 동기화하면 반영됩니다."),
-      button("동기화", async () => { show("sources"); await startSync(); }));
-  }
-  const create = state.creating || (state.status && !projects.length);
-  for (const view of VIEWS) $(`v-${view}`).hidden = create || state.view !== view;
-  $("v-new").hidden = !create;
-  $("new-cancel").hidden = !projects.length;
-  for (const tab of $("tabs").children) {
-    if (tab.getAttribute("data-view") === state.view && !create) tab.setAttribute("aria-current", "page");
-    else tab.removeAttribute("aria-current");
-  }
+function welcome() {
+  const root = $("v-welcome");
+  if (root.childElementCount) return;
+  const field = nameField("내자료");
+  const start = h("button", { type: "submit", class: "btn primary" }, "시작하기");
+  const form = h("form", { class: "stack", novalidate: true,
+    onsubmit: (e) => { e.preventDefault(); busy(start, () => create(field)).then((done) => { if (done) fill(root); }); } },
+    field.node, start);
+  fill(root, h("div", { class: "card welcome" },
+    h("h1", null, "자료에 대해 우리말로 물어보세요"),
+    h("p", { class: "muted" }, "폴더, GitHub 저장소, 웹사이트를 등록하면 askdb가 내용을 읽어 두고, 질문에 표와 차트로 답합니다. 원본 파일은 읽기만 합니다."),
+    h("ol", null, [["자료 추가", "분석할 폴더나 저장소, 웹사이트를 고릅니다"], ["동기화", "자료를 읽어 분석용 데이터로 만듭니다"],
+      ["질문", "궁금한 것을 물어보면 답과 근거를 보여 줍니다"]].map(([title, line], i) =>
+      h("li", null, h("span", { class: "stepnum", "aria-hidden": "true" }, String(i + 1)),
+        h("div", null, h("b", null, title), h("span", { class: "line" }, line))))),
+    form));
 }
 
-function paintAi() {
-  const ai = state.status && state.status.ai;
-  const hint = state.project && state.project.mcp_hint;
-  const test = state.test;
-  fill("ai-panel",
-    h("p", null, !ai ? "AI 확인 중" : ai.ready ? `${ai.label} · ${ai.model_label}` : ai.reason),
-    ai && ai.ready && h("p", { class: "muted" }, ai.destination),
-    h("p", { class: "muted" }, "연결 테스트는 모델에 짧은 요청을 한 번 보냅니다(연습용 데이터). 인증 없이도 대상 추가·동기화·검수·SQL은 사용할 수 있습니다."),
-    h("div", { class: "row" },
-      button("연결 테스트", startTest, { disabled: test && test.running }),
-      test && test.report && button("진단 결과 복사", () => copy(test.report)),
-      button("다시 확인", async () => { await loadStatus(); paintAi(); })),
-    test && h("ul", { "aria-live": "polite" }, test.steps.map((s) =>
-      h("li", null, `${s.code} ${s.label} — ${STEP_STATES[s.state]}`,
-        s.state === "fail" && h("p", { class: "error" }, s.hint)))),
-    test && test.error && h("p", { class: "error" }, test.error),
-    test && test.result && test.result.error && h("p", { class: "error" }, test.result.error),
-    test && test.result && test.result.ok && h("p", null, "연결을 확인했습니다. 이제 질문할 수 있습니다."),
-    hint && [h("p", { class: "muted" }, "다른 AI 도구에 MCP로 연결:"), h("code", null, hint),
-      h("div", { class: "row" }, button("복사", () => copy(hint)))]);
+function newProject() {
+  const field = nameField("");
+  const make = h("button", { type: "submit", class: "btn primary" }, "만들기");
+  const dialog = openDialog({
+    title: "새 프로젝트", body: field.node,
+    footer: [btn("취소", () => dialog.close()), make],
+    onSubmit: () => busy(make, () => create(field)).catch((error) => dialog.setError(error)),
+  });
+  field.input.focus();
 }
 
-// --- connection test --------------------------------------------------------------------------
-
-async function loadTest() {
-  state.test = await api("/api/settings/test");
-  paintAi();
-}
-
-function pollTest() {
-  if (testTimer || ended || !(state.test && state.test.running)) return;
-  testTimer = setTimeout(async () => {
-    try {
-      await loadTest();
-      if (!state.test.running) {
-        await loadStatus();
-        paintChrome(); paintAi(); paintOutcome(); paintControls();
-      }
-    } catch (error) {
-      notify(error);
-    }
-    testTimer = null;
-    pollTest();
-  }, 1000);
-}
-
-async function startTest() {
-  await api("/api/settings/test", "POST");
-  await loadTest();
-  pollTest();
-}
-
-function show(view) {
-  state.view = view;
-  state.creating = false;
-  paintChrome();
-}
-
-// --- sources and sync -------------------------------------------------------------------------
-
-async function sourcesChanged() {
-  await Promise.all([loadProject(), loadStatus()]);
-  paintSources();
-}
-
-function typeChanged(kind) {
-  $("verify-row").hidden = kind === "folder";
-  $("site-row").hidden = $("site-note").hidden = kind !== "site";
-  $("include-row").hidden = kind === "site";
-}
-
-function paintSources() {
-  const sources = state.project ? state.project.sources : [];
-  fill("source-list", !sources.length && h("p", { class: "muted" }, "아직 대상이 없습니다. 추가한 뒤 동기화하세요."),
-    sources.map((s) => h("div", { class: "box source" },
-      h("strong", null, s.name), " ",
-      h("span", { class: "badge" }, { folder: "폴더", github: "GitHub", site: "웹사이트" }[s.type] || s.type),
-      h("p", null, s.path || s.url),
-      s.type === "site" && h("p", { class: "muted" },
-        `${s.max_pages === 1 ? "이 페이지만" : `최대 ${s.max_pages}쪽`}${s.network === "private" ? " · 내부망" : ""}`),
-      s.include && h("p", { class: "muted" }, `포함: ${[].concat(s.include).join(", ")}`),
-      s.exclude && h("p", { class: "muted" }, `제외: ${[].concat(s.exclude).join(", ")}`),
-      button("제거", async () => {
-        if (!confirm(`대상 '${s.name}' 을 제거할까요? 원본 파일은 지우지 않습니다.`)) return;
-        await api(`${base()}/sources/${encodeURIComponent(s.name)}`, "DELETE");
-        await sourcesChanged();
-      }, { "data-lock": "sync" }))));
-}
-
-async function startSync() {
-  await api(`${base()}/sync`, "POST", { pull: !$("no-pull").checked });
-  state.pull = null;
-  await loadProject();
-  paint();
-}
-
-function paintProgress() {
-  const sync = state.project && state.project.sync;
-  if (!sync || !sync.started_at) return fill("progress");
-  const events = sync.events;
-  const last = (stage) => events.filter((e) => e.stage === stage).pop();
-  state.pull = last("pull") || state.pull;
-  const now = events.filter((e) => e.stage !== "log").pop();
-  const files = last("load");
-  const pages = last("crawl");
-  const crawling = sync.running && now && now.stage === "crawl";
-  const logs = events.filter((e) => e.stage === "log").slice(-5);
-  fill("progress",
-    h("p", null, sync.running ? `진행 중: ${now ? STAGES[now.stage] || now.stage : "시작"}` :
-      sync.cancelled ? "중지했습니다." : sync.error ? "실패했습니다." : "완료했습니다."),
-    sync.running && state.pull && h("p", { class: "muted" }, `소스 ${state.pull.i}/${state.pull.n} (${state.pull.source})`),
-    crawling && [
-      h("p", { class: "muted" }, `페이지 ${pages.done}/최대 ${pages.total} (${pages.source})`),
-      h("progress", { value: pages.done, max: Math.max(1, pages.total) })],
-    sync.running && !crawling && files && [
-      h("p", { class: "muted" }, `파일 ${files.done}/${files.total}`),
-      h("progress", { value: files.done, max: Math.max(1, files.total) })],
-    logs.length > 0 && h("pre", null, logs.map((e) => e.message).join("\n")),
-    sync.error && h("pre", { class: "error" }, sync.error));
-}
-
-function paintOutcome() {
-  const project = state.project, review = state.review;
-  const stats = project && project.sync.result;
-  const idle = !project || project.busy !== "sync";
-  const ready = state.status && state.status.ai.ready;
-  const skipped = review ? review.skipped : { rows: [], truncated: false };
-  const total = `${skipped.rows.length}${skipped.truncated ? "+" : ""}`;
-  fill("outcome",
-    idle && stats && [
-      h("p", null, `테이블 ${stats.tables} · 문서 ${stats.docs} · 조인 ${stats.joins} · 지표 ${stats.metrics} · 문제 ${stats.problems.length} · 제외 ${stats.skipped}`),
-      ready ? button("질문하러 가기", async () => show("chat"), { class: "primary" })
-        : h("p", { class: "muted" }, "검수·SQL은 지금 사용할 수 있습니다.")],
-    review && review.problems.length > 0 && [h("h3", null, "문제"), h("ul", null, review.problems.map((p) => h("li", null, p)))],
-    skipped.rows.length > 0 && [
-      h("h3", null, `제외 항목 (전체 ${total}건 중 ${Math.min(200, skipped.rows.length)}건)`),
-      table({ columns: ["source", "path", "reason"], rows: skipped.rows.slice(0, 200).map((r) => [r.source, r.path, r.reason]) })]);
-}
-
-// --- chat -------------------------------------------------------------------------------------
-
-function details(entry) {
-  const chart = h("div", { class: "chart" });
-  if (entry.chart) drawChart(chart, $("tip"), entry.chart);
-  return [
-    chart,
-    entry.result && table(entry.result),
-    entry.sql && [h("h3", null, "SQL"), h("pre", null, entry.sql), h("div", { class: "row" },
-      button("복사", () => copy(entry.sql)),
-      button("SQL 탭에서 열기", async () => { $("sql").value = entry.sql; show("sql"); }))],
-    entry.queries.length > 0 && h("details", null, h("summary", null, `탐색 쿼리 ${entry.queries.length}개`),
-      entry.queries.map((q) => h("pre", null, q))),
-    h("p", { class: "muted" }, `${when(entry.at)} · 토큰 입력 ${cell(entry.tokens.in)} / 출력 ${cell(entry.tokens.out)}`),
-    entry.artifact && h("p", { class: "muted" }, `리포트: ${entry.artifact}`),
+// The three steps of a project, until the first sync is done.
+function stepsGuide() {
+  const count = state.project?.sources.length || 0;
+  const steps = [
+    { title: "자료 추가", done: count > 0, line: count ? `자료 ${count}개 등록됨` : "폴더, 저장소, 웹사이트를 고릅니다" },
+    { title: "동기화", done: !!state.project?.warehouse.exists, line: "자료를 읽어 분석용 데이터로 만듭니다" },
+    { title: "질문", done: false, line: "우리말로 물어보면 표와 차트로 답합니다" },
   ];
+  const current = steps.findIndex((s) => !s.done);
+  return h("ol", { class: "card steps", "aria-label": "시작하는 순서" }, steps.map((s, i) =>
+    h("li", { class: s.done ? "done" : null, "aria-current": i === current ? "step" : null },
+      h("span", { class: "stepnum" }, s.done ? [icon("tick"), h("span", { class: "sr" }, "완료")] : String(i + 1)),
+      h("div", null, h("b", null, s.title), h("span", { class: "line" }, s.line)))));
 }
 
-function select(id) {
-  state.selected = state.mode === "app" && state.selected === id ? null : id;
-  paintChat();
-}
+// --- mode and theme -----------------------------------------------------------------------------
 
-function paintChat() {
-  $("tip").style.display = "none";
-  const inline = state.mode === "app";
-  fill("log", state.chat.entries.map((entry) => {
-    const open = entry.id === state.selected;
-    return h("article", { class: open ? "entry selected" : "entry" },
-      h("button", { type: "button", class: "question", "aria-expanded": inline ? String(open) : null,
-        "aria-pressed": inline ? null : String(open), onclick: () => select(entry.id) }, entry.question),
-      h("div", { onclick: () => { if (!String(getSelection())) select(entry.id); } },
-        entry.text && h("p", { class: "answer" }, entry.text),
-        entry.assumptions.length > 0 && h("p", { class: "muted" }, `가정: ${entry.assumptions.join(" / ")}`),
-        entry.clarification && h("p", { class: "box" }, `확인 요청: ${entry.clarification}`),
-        entry.error && h("p", { class: "error" }, entry.error)),
-      inline && open && h("div", { class: "details" }, details(entry)));
-  }));
-  const chosen = state.chat.entries.find((e) => e.id === state.selected);
-  fill("panel", !inline && (chosen
-    ? [chosen.error && h("p", { class: "error" }, chosen.error), details(chosen)]
-    : h("p", { class: "muted" }, "답을 선택하면 차트·표·SQL이 여기에 보입니다.")));
-  paintRunning();
-}
-
-function paintRunning() {
-  const now = state.chat.running;
-  fill("running", now && [
-    h("p", { class: "question" }, now.question),
-    h("details", { open: state.queriesOpen, ontoggle: (e) => { state.queriesOpen = e.target.open; } },
-      h("summary", null, `쿼리 ${now.queries.length}개 실행 중`), now.queries.map((q) => h("pre", null, q)))]);
-}
-
-async function send() {
-  const question = $("question").value.trim();
-  if (!question || $("send").disabled) return;
-  await act($("send"), async () => {
-    await api(`${base()}/chat`, "POST", { question });
-    $("question").value = "";
-    await loadChat();
-    paintChat();
-  });
-}
-
-// --- review -----------------------------------------------------------------------------------
-
-// Whether the file says something the warehouse does not show yet.
-function pending(file, warehouse) {
-  if (file === null || warehouse === "broken") return false;
-  return file === "rejected" ? warehouse !== null : file !== warehouse;
-}
-
-function decision(file, warehouse) {
-  return [file === null ? "-" : file, " ", pending(file, warehouse) && h("span", { class: "badge" }, "다음 동기화에 반영")];
-}
-
-async function edit(kind, body) {
-  try {
-    await api(`${base()}/review/${kind}`, "POST", { ...body, sha: state.review.overrides.sha });
-  } finally {
-    await Promise.all([loadReview(), loadProject()]);
-    paintReview();
-  }
-}
-
-function paintReview() {
-  const data = state.review;
-  if (!data) return fill("review");
-  const lock = { "data-lock": data.overrides.editable ? "sync" : "always" };
-  const joins = data.joins.map((j) => [
-    `${j.left} → ${j.right}`, j.relationship,
-    j.match_ratio === null ? "-" : `${(j.match_ratio * 100).toFixed(1)}%`,
-    j.warehouse_status || "-", decision(j.file_status, j.warehouse_status),
-    [["승인", "reviewed"], ["반려", "rejected"]].map(([label, status]) =>
-      button(label, () => edit("joins", { left: j.left, right: j.right, status }), lock))]);
-  const metrics = data.metrics.map((m) => [
-    h("strong", null, m.name), m.description || "-", h("pre", null, m.sql || ""),
-    m.error ? h("span", { class: "error" }, m.error) : "-",
-    [m.warehouse_status || "-", " / ", decision(m.file_status, m.warehouse_status)],
-    [button("실행해 보기", async () => {
-      try {
-        state.runs[m.name] = await api(`${base()}/sql`, "POST", { sql: m.sql || "" });
-      } catch (error) {
-        state.runs[m.name] = { error: error.message };
-      }
-      paintReview();
-    }),
-    [["승인", "reviewed"], ["반려", "rejected"], ["초안", "draft"]].map(([label, status]) =>
-      button(label, () => edit("metrics", { name: m.name, status }), lock)),
-    state.runs[m.name] && (state.runs[m.name].error
-      ? h("p", { class: "error" }, state.runs[m.name].error) : table(state.runs[m.name]))]]);
-  fill("review",
-    h("p", { class: "muted" }, data.overrides.path),
-    data.overrides.error && h("p", { class: "error" }, data.overrides.error),
-    !data.warehouse && h("p", { class: "muted" }, "동기화하면 추정 조인과 지표 상태가 보입니다."),
-    h("h2", null, "정의 문제"),
-    data.problems.length ? h("ul", null, data.problems.map((p) => h("li", null, p))) : h("p", { class: "muted" }, "없음"),
-    h("div", { class: "review-cols" },
-      h("div", null, h("h2", null, `조인 ${joins.length}`),
-        cards(["조인 (왼→오)", "관계", "일치율", "웨어하우스", "파일 결정", ""], joins)),
-      h("div", null, h("h2", null, `지표 ${metrics.length}`),
-        cards(["이름", "설명", "SQL", "오류", "웨어하우스 / 파일", ""], metrics))),
-    h("h2", null, `검수 안 된 테이블 ${data.tables.length}`),
-    cards(["테이블", "그레인", "상태", "행"], data.tables.map((t) => [t.table, t.grain, t.status, cell(t.rows)])));
-  paintControls();
-}
-
-// --- SQL --------------------------------------------------------------------------------------
-
-function paintSql() {
-  const result = state.sqlResult;
-  fill("sql-result", result && (result.error ? h("pre", { class: "error" }, result.error) : table(result)));
-}
-
-async function runSql() {
-  const sql = $("sql").value.trim() || $("sql").placeholder;
-  if ($("run").disabled || !state.id) return;
-  await act($("run"), async () => {
-    try {
-      state.sqlResult = await api(`${base()}/sql`, "POST", { sql });
-    } catch (error) {
-      state.sqlResult = { error: error.message };
-    }
-    paintSql();
-  });
-}
-
-// --- enabling, painting, mode -----------------------------------------------------------------
-
-function paintControls() {
-  const project = state.project;
-  const syncing = !!project && project.busy === "sync";
-  const asking = state.chat.busy === "ask";
-  const why = !project || !project.warehouse.exists ? "먼저 대상을 추가하고 동기화하세요."
-    : syncing ? "동기화 중입니다."
-      : !(state.status && state.status.ai.ready) ? (state.status ? state.status.ai.reason : "AI 확인 중") : "";
-  $("why").textContent = why;
-  $("question").disabled = !!why;
-  $("send").disabled = !!why || asking;
-  $("stop").disabled = !asking;
-  $("clear").disabled = asking;
-  $("sync-start").disabled = !project || !!project.busy || !project.sources.length;
-  $("sync-stop").disabled = !syncing;
-  $("add").querySelector("button").disabled = !project || syncing;
-  for (const b of document.querySelectorAll("[data-lock]")) {
-    b.disabled = syncing || b.getAttribute("data-lock") === "always";
-  }
-}
-
-function paint() {
-  paintChrome();
-  paintAi();
-  paintSources();
-  paintProgress();
-  paintOutcome();
-  paintChat();
-  paintReview();
-  paintSql();
-  paintControls();
-}
-
-function modeChoice() {
+function storedMode() {
   try {
     const value = localStorage.getItem(MODE_KEY);
     return value === "app" || value === "desktop" ? value : null;
@@ -545,106 +468,86 @@ function modeChoice() {
   }
 }
 
-let choice = modeChoice();
+function storedTheme() {
+  try {
+    const value = localStorage.getItem(THEME_KEY);
+    return value === "light" || value === "dark" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+let mode = storedMode();
+let theme = storedTheme();
 
 function applyMode() {
-  state.mode = choice || (wide.matches ? "desktop" : "app");
+  state.mode = mode || (wide.matches ? "desktop" : "app");
   document.documentElement.setAttribute("data-mode", state.mode);
-  document.documentElement.toggleAttribute("data-forced", !!choice);
-  for (const radio of $("mode").querySelectorAll("input")) radio.checked = radio.value === (choice || "auto");
+  document.documentElement.toggleAttribute("data-forced", !!mode);
+  for (const radio of document.querySelectorAll("input[data-choice=mode]")) radio.checked = radio.value === (mode || "auto");
+}
+
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", theme || (darkSystem.matches ? "dark" : "light"));
+  for (const radio of document.querySelectorAll("input[data-choice=theme]")) radio.checked = radio.value === (theme || "auto");
 }
 
 function chooseMode(value) {
-  choice = value === "auto" ? null : value;
+  mode = value === "auto" ? null : value;
   try {
-    if (choice) localStorage.setItem(MODE_KEY, choice);
+    if (mode) localStorage.setItem(MODE_KEY, mode);
     else localStorage.removeItem(MODE_KEY);
   } catch {
     // Storage is unavailable: the choice lasts until the page is closed.
   }
   applyMode();
-  paintChat();
+  render();
 }
 
-function listen() {
-  $("mode").addEventListener("change", (e) => chooseMode(e.target.value));
-  wide.addEventListener("change", () => { applyMode(); paintChat(); });
-  $("project").addEventListener("change", (e) => act(null, () => openProject(e.target.value)));
-  $("new").addEventListener("click", () => { state.creating = true; paintChrome(); });
-  $("new-cancel").addEventListener("click", () => { state.creating = false; paintChrome(); });
-  for (const tab of $("tabs").children) {
-    tab.addEventListener("click", () => {
-      notify(null);
-      show(tab.getAttribute("data-view"));
-      // The file may have been edited by hand since the last look.
-      if (state.view === "review" && state.id) act(null, async () => { await loadReview(); paintReview(); });
-    });
+function chooseTheme(value) {
+  theme = value === "auto" ? null : value;
+  try {
+    if (theme) localStorage.setItem(THEME_KEY, theme);
+    else localStorage.removeItem(THEME_KEY);
+  } catch {
+    // As above.
   }
-  $("ai").addEventListener("click", () => {
-    $("ai-panel").hidden = !$("ai-panel").hidden;
-    $("ai").setAttribute("aria-expanded", String(!$("ai-panel").hidden));
-    paintAi();
-    if (!$("ai-panel").hidden) act(null, async () => { await loadStatus(); await loadTest(); pollTest(); });
-  });
-  $("new-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const name = e.target.elements.name.value.trim();
-    act(e.submitter, async () => {
-      await api("/api/projects", "POST", { name });
-      await loadStatus();
-      state.view = "sources";
-      await openProject(name);
-    });
-  });
-  $("add").addEventListener("change", (e) => {
-    if (e.target.name === "type") typeChanged(e.target.value);
-  });
-  $("add").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const form = e.target, fields = form.elements;
-    const list = (text) => text.split(",").map((p) => p.trim()).filter(Boolean);
-    act(e.submitter, async () => {
-      const site = fields.type.value === "site";
-      await api(`${base()}/sources`, "POST", {
-        type: fields.type.value, target: fields.target.value.trim(), name: fields.name.value.trim(),
-        exclude: list(fields.exclude.value), verify: fields.verify.checked,
-        ...(site ? { max_pages: Number(fields.max_pages.value) } : { include: list(fields.include.value) }),
-      });
-      form.reset();
-      typeChanged("folder");
-      await sourcesChanged();
-    });
-  });
-  $("sync-start").addEventListener("click", (e) => act(e.currentTarget, startSync));
-  $("sync-stop").addEventListener("click", (e) => act(e.currentTarget, () => api(`${base()}/sync/cancel`, "POST")));
-  $("send").addEventListener("click", send);
-  $("question").addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-    e.preventDefault();
-    send();
-  });
-  $("stop").addEventListener("click", (e) => act(e.currentTarget, async () => {
-    await api(`${base()}/chat/cancel`, "POST");
-    await loadChat();
-    paintChat();
-  }));
-  $("clear").addEventListener("click", (e) => act(e.currentTarget, async () => {
-    await api(`${base()}/chat`, "DELETE");
-    await loadChat();
-    paintChat();
-  }));
-  $("run").addEventListener("click", runSql);
-  $("sql").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runSql(); }
-  });
+  applyTheme();
 }
 
-resetProject();
-applyMode();
-listen();
-paint();
-act(null, async () => {
-  await loadStatus();
-  const first = state.status.projects[0];
-  await openProject(first ? first.id : null);
-});
+// --- start --------------------------------------------------------------------------------------
+
+export const app = {
+  state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
+  loadStatus, loadProject, loadChat, loadMeta, loadReview, when,
+  openSql: (text) => { sql.load(text); go("sql"); },
+  go, fail, render, paintShell, schedule,
+  chooseMode, chooseTheme, choices: () => ({ mode: mode || "auto", theme: theme || "auto" }),
+};
+
+async function start() {
+  for (const module of Object.values(modules)) module.init(app);
+  resetProject();
+  applyMode();
+  applyTheme();
+  $("mode").addEventListener("change", (e) => chooseMode(e.target.value));
+  wide.addEventListener("change", () => { applyMode(); render(); });
+  darkSystem.addEventListener("change", applyTheme);
+  $("project").addEventListener("change", (e) => { location.hash = hashOf(e.target.value, null); });
+  $("new").addEventListener("click", newProject);
+  $("status").addEventListener("click", () => go("settings"));
+  $("tabs").addEventListener("click", (e) => {
+    const link = e.target.closest("a");
+    if (link && link.getAttribute("href") === location.hash) { e.preventDefault(); route(); }
+  });
+  document.querySelector(".skip").addEventListener("click", (e) => { e.preventDefault(); $("main").focus(); });
+  addEventListener("hashchange", () => { if (!location.hash.startsWith("#/")) return; route().catch(fail); });
+  try {
+    await loadStatus();
+    await route();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+start();
