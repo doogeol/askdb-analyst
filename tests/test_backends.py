@@ -134,8 +134,8 @@ def test_adapter_parsing():
     assert event('{"type": "text", "name": "bash"}') is None and event("not json") is None and event("[1]") is None
     assert all(cli_opencode.TOOL.match(n) for n in ("askdb_run_sql", "askdb.report", "askdb__run_sql"))
     assert not any(cli_opencode.TOOL.match(n) for n in ("bash", "run_sql", "askdb_run_sql_x", "other_report"))
-    assert cli_opencode.run_args(None, None) == ["run", "--standalone", "--format", "json"]
-    assert cli_opencode.run_args("a/b", None)[-2:] == ["--model", "a/b"]
+    assert cli_opencode.run_args(None, None, "u") == ["run", "--server", "u", "--format", "json"]
+    assert cli_opencode.run_args("a/b", None, "u")[-2:] == ["--model", "a/b"]
     layer = cli_opencode.layer(["py", "x"], ["askdb", "mine"])
     assert layer["mcp"]["servers"]["askdb"] == {"type": "local", "command": ["py", "x"], "disabled": False}
     assert layer["mcp"]["servers"]["mine"]["disabled"] is True and set(layer["mcp"]["servers"]) == {"askdb", "mine"}
@@ -182,7 +182,7 @@ def prove(model=None, **kwargs):
 
 def expected_argv(run, *model):
     """The prompt goes on stdin, never into the argument list."""
-    return ["run", "--standalone", "--format", "json", *model]
+    return ["run", "--server", "http://127.0.0.1:1", "--format", "json", *model]
 
 
 def states(result):
@@ -379,7 +379,7 @@ def test_source_keeps_opencode_in_the_adapter():
     strings = {path.name: {node.value for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                            if isinstance(node, ast.Constant) and isinstance(node.value, str)}
                for path in root.glob("*.py")}
-    assert not strings["cli_opencode.py"] & {"debug", "auth", "config", "export", "serve", "upgrade"}
+    assert not strings["cli_opencode.py"] & {"debug", "auth", "config", "export", "upgrade"}  # nothing that reads their setup
     for literal in ("--format", "OPENCODE_CONFIG", "permissions"):
         assert [name for name, found in strings.items() if literal in found] == ["cli_opencode.py"], literal
 
@@ -416,7 +416,8 @@ def test_doctor_without_a_model_sends_nothing(fake_cli, capsys, no_leftovers):
     assert "P2 조회 도구 연결: 통과" in text and "P3 모델 응답·도구 호출: 건너뜀" in text
     sent = {" ".join(c["argv"]) for c in fake_cli.calls() if c["argv"][:2] != ["mcp", "add"]}
     assert sent == {"--version", "--help", "run --help", "mcp --help", "models --standalone",
-                    "mcp list --standalone"}
+                    "mcp list --standalone", "serve --port 0 --hostname 127.0.0.1",
+                    "mcp list --server http://127.0.0.1:1"}
     assert_clean(text)
 
 
@@ -509,7 +510,7 @@ def test_a_batch_file_gets_the_prompt_on_stdin(fake_cli, shop, monkeypatch):
     asyncio.run(backends.ask_cli(shop, 'a & echo "pwned" %PATH% |\n둘째 줄', history, chosen()))
     assert history[0]["content"].startswith("a & echo")
     for run in fake_cli.runs():
-        assert run["argv"] == ["run", "--standalone", "--format", "json"]
+        assert run["argv"] == ["run", "--server", "http://127.0.0.1:1", "--format", "json"]
     assert 'a & echo "pwned" %PATH% |\n둘째 줄' in fake_cli.runs()[-1]["prompt"]
 
 
@@ -632,17 +633,41 @@ def test_doctor_says_which_documents_can_be_read(capsys, monkeypatch):
     assert ".pdf 읽음 · .hwp 못 읽음 · .hwpx 읽음" in text
 
 
-def test_falls_back_to_the_shared_server(fake_cli):
-    fake_cli.mode("needs-shared")
+def test_waits_for_a_fresh_server_to_connect_the_tools(fake_cli):
+    """OpenCode 2.3.2 lists nothing right after a start and would answer without the tools."""
+    fake_cli.mode("slow-mcp")
     result = prove()
     assert result["ok"], result["steps"]
-    assert cli_opencode.run_args(None, None) == ["run", "--format", "json"]
-    assert backends.server_marker().is_file()
-    fake_cli.mode("ok")
-    assert prove()["ok"] and not backends.server_marker().is_file()  # private server preferred
+    argv = [c["argv"] for c in fake_cli.calls()]
+    asked = next(i for i, a in enumerate(argv) if a[0] == "run" and "--help" not in a)
+    assert any(a[0] == "serve" for a in argv[:asked]) and argv[asked][1] == "--server"
 
 
-def test_reports_both_ways_when_the_config_is_never_seen(fake_cli):
+def test_never_connected_tools_stop_before_asking(fake_cli, monkeypatch):
     fake_cli.mode("never-listed")
-    detail = prove()["steps"][1]["detail"]
-    assert "[--standalone]" in detail and "[일반 서버]" in detail and not backends.server_marker().is_file()
+    monkeypatch.setattr(backends, "MCP_WAIT", 1)
+    result = prove()
+    assert not result["ok"] and result["steps"][1]["state"] == "fail" and not fake_cli.runs()
+
+
+def test_only_calls_that_ran_count():
+    def event(tool, **state):
+        return json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": tool, "state": state}})
+
+    refused = event("shell", status="error", error='No tool named "shell" is available')
+    assert cli_opencode.parse_event(refused) is None
+    assert cli_opencode.parse_event(event("skill", status="error", error="Unable to load")) is None
+    assert cli_opencode.parse_event(event("shell", status="completed")) == {"tool": "shell"}
+    assert cli_opencode.parse_event(event("shell", status="error", error="exit 1")) == {"tool": "shell"}
+
+
+def test_hosted_models_are_not_offered_and_are_denied():
+    listed = cli_opencode.parse_models("corp/llm\nopencode/free-model\n")
+    assert listed == ["corp/llm"]
+    assert cli_opencode.layer(["x"], [])["policies"] == [
+        {"action": "provider.use", "resource": "opencode", "effect": "deny"}]
+
+
+def test_pending_tools_are_waited_for():
+    assert not cli_opencode.finally_down("○ askdb  pending\n", "askdb")
+    assert cli_opencode.finally_down("✗ askdb  failed: x\n", "askdb")

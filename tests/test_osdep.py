@@ -141,7 +141,7 @@ def test_output_streams_are_utf8_on_windows(windows, monkeypatch):
 
 def test_the_prompt_goes_on_stdin():
     assert cli_opencode.PROMPT_VIA == "stdin"
-    assert cli_opencode.run_args(None, None) == ["run", "--standalone", "--format", "json"]
+    assert cli_opencode.run_args(None, None, "u") == ["run", "--server", "u", "--format", "json"]
 
 
 def test_loopback_is_added_to_the_proxy_exceptions(monkeypatch):

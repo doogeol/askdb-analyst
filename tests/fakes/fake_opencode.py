@@ -44,7 +44,9 @@ def mcp_list():
                 print(f"○ {name} disabled")
     if MODE == "own-askdb" and not config:
         print("● askdb connected")
-    if not config or MODE == "leaky-mcp":
+    # The user's own server shows until the layer switches it off.
+    off = config and config["mcp"]["servers"].get("other_srv", {}).get("disabled")
+    if not off or MODE == "leaky-mcp":
         print("● other_srv connected")
 
 
@@ -111,14 +113,20 @@ def main(argv):
         print("  --model   provider/model")
     elif argv in (["models", "--standalone"], ["models"]):
         print("corp/llm-a\ncorp/llm-b")
-    elif argv[:3] == ["mcp", "add", "askdb"]:
-        print("MCP server added")
-    elif argv == ["mcp", "list", "--standalone"] and MODE in ("needs-shared", "never-listed"):
-        print("No MCP servers configured")
-    elif argv == ["mcp", "list"] and MODE == "never-listed":
-        print("No MCP servers configured")
-    elif argv in (["mcp", "list", "--standalone"], ["mcp", "list"]):
-        mcp_list()
+    elif argv[0] == "serve":
+        print("server listening on http://127.0.0.1:1", flush=True)
+        time.sleep(300)
+    elif argv[:2] == ["mcp", "list"]:
+        asked = os.environ.get("FAKE_LOG") + ".lists" if os.environ.get("FAKE_LOG") else None
+        early = False
+        if MODE == "slow-mcp" and asked and "--server" in argv:  # not connected yet, twice
+            with open(asked, "a", encoding="utf-8") as file:
+                file.write("x")
+            early = os.path.getsize(asked) <= 2
+        if early or MODE == "never-listed":
+            print("○ askdb  pending" if MODE == "slow-mcp" else "No MCP servers configured")
+        else:
+            mcp_list()
     elif argv[0] == "run":
         if "--model" in argv:
             emit(type="message", modelID=argv[argv.index("--model") + 1])

@@ -165,6 +165,12 @@ askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니�
 - Windows 지원은 아직 실제 회사 Windows PC에서 확인되지 않았습니다.
 - Windows에서 OpenCode가 `.cmd`(npm 설치)이면 연결 테스트가 실패할 수 있습니다. 그때는 `opencode.exe` 경로를 지정하세요.
 
+## OpenCode 연결 확인 범위
+
+OpenCode 2.3.2 (macOS)에서 이 컴퓨터 안의 대역 모델로 연결 테스트 4단계와 질문을 확인했습니다. askdb 는 질문마다
+`opencode serve` 를 비밀번호가 걸린 127.0.0.1 전용으로 띄워 조회 도구가 연결된 뒤에 묻고, 끝나면 종료합니다.
+OpenCode 의 자체 모델(`opencode/...`)은 쓰지 않습니다.
+
 ## 원격 저장소는 읽기만 합니다
 
 askdb 는 github.com 과 사내 git 서버에 `ls-remote`·`clone`·`fetch` 만 실행합니다. 그 밖의 git 명령은 코드에서 거절하고,

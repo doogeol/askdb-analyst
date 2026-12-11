@@ -166,24 +166,6 @@ def update_settings(changes: dict) -> None:
 
 # --- finding the executable -------------------------------------------------------------------
 
-def server_marker() -> Path:
-    return settings_path().parent / "opencode-shared-server"
-
-
-cli_opencode.shared_server = lambda: server_marker().is_file()
-
-
-def use_shared_server(shared: bool) -> None:
-    marker = server_marker()
-    if shared:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("", encoding="utf-8", newline="\n")
-    else:
-        marker.unlink(missing_ok=True)
-    _servers.clear()
-    _models.clear()
-
-
 def variable_of(adapter) -> str:
     return f"ASKDB_{adapter.NAME.upper()}_BIN"
 
@@ -293,7 +275,7 @@ def proof_key(adapter, det: dict, model: str | None) -> str | None:
     except (OSError, TypeError):
         return None
     parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], adapter.layer(["<mcp>"], []),
-             adapter.run_args(model, "<prompt>"), model or "",
+             adapter.run_args(model, "<prompt>", "<url>"), model or "",
              bool(adapter.layer_env(Path("run")))]  # whether our config variable is used
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
@@ -548,18 +530,6 @@ def new_run_dir() -> Path:
     return run_dir
 
 
-async def register(adapter, exe: Path, run_dir: Path) -> str:
-    """Also add askdb's server with the CLI's own command, after `write_layer`. Returns what
-    the command said, for the connection test."""
-    config = run_dir / "work" / "opencode.json"
-    command = json.loads(config.read_text(encoding="utf-8"))
-    command = command["mcp"]["servers"]["askdb"]["command"]
-    if osdep.is_batch(exe) and any(set("&|<>^%") & set(part) for part in command):
-        return ""  # cmd.exe would read these as commands
-    code, out, err = await capture([str(exe), *adapter.mcp_add_args(command)], 30, cwd=run_dir / "work")
-    return f"mcp add 종료 코드 {code}: {(out or err).strip()[-300:]}"
-
-
 def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str]) -> None:
     command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
     text = json.dumps(adapter.layer(command, other_servers))
@@ -567,14 +537,76 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
         path.write_text(text, encoding="utf-8", newline="\n")
 
 
-async def other_servers(adapter, exe: Path, work: Path) -> list[str]:
-    """Names of the user's own tool servers, so the layer can switch them off."""
-    if str(exe) not in _servers:
-        code, out, _ = await capture([str(exe), *adapter.mcp_list_args()], 30, cwd=work)
-        if code != 0:
-            return []
-        _servers[str(exe)] = list(adapter.parse_mcp_list(out))
-    return _servers[str(exe)]
+MCP_WAIT = 30  # seconds for a freshly started server to connect askdb's tools
+
+
+@dataclass
+class Server:
+    """A private OpenCode server for one run, with askdb's layer in its working folder."""
+    proc: object = None
+    drains: list = field(default_factory=list)
+    url: str = ""
+    env: dict = field(default_factory=dict)
+    ready: bool = False  # askdb's tools are connected and no other server is
+    detail: str = ""
+
+
+async def start_server(adapter, exe: Path, run_dir: Path, server: Server) -> None:
+    work, log = run_dir / "work", Tail(CAPTURE_OUTPUT)
+    server.proc = await spawn([str(exe), *adapter.serve_args()], work, server.env)
+    server.drains = [asyncio.create_task(drain(server.proc.stderr, log))]
+    loop = asyncio.get_running_loop()
+    end = loop.time() + MCP_WAIT
+    said = []
+    while not server.url and loop.time() < end:
+        try:
+            raw = await asyncio.wait_for(server.proc.stdout.readline(), max(0.1, end - loop.time()))
+        except asyncio.TimeoutError:
+            break
+        if not raw:
+            break
+        said.append(raw.decode("utf-8", "replace").strip())
+        found = adapter.LISTENING.search(said[-1])
+        server.url = found.group(1) if found else ""
+    server.drains.append(asyncio.create_task(drain(server.proc.stdout, log)))
+    if not server.url:
+        server.detail = "OpenCode 서버가 시작되지 않았습니다.\n" + last_lines("\n".join(said) + log.text(), 10)
+
+
+async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server) -> None:
+    """Start the server and wait for askdb's tools. The caller always runs `close_server`.
+    The user's own tool servers are only known once listed, so a first start that shows
+    some is repeated with them switched off."""
+    for _ in range(2):
+        write_layer(adapter, run_dir, project_root, _servers.get(str(exe), []))
+        server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
+                      adapter.SERVER_PASSWORD: secrets.token_urlsafe(24)}
+        server.url = server.detail = ""
+        await start_server(adapter, exe, run_dir, server)
+        if not server.url:
+            return
+        loop = asyncio.get_running_loop()
+        end = loop.time() + MCP_WAIT
+        while True:
+            _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
+                                        cwd=run_dir / "work", env=server.env)
+            listed = adapter.parse_mcp_list(out)
+            settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
+            if settled or loop.time() >= end:
+                break
+            await asyncio.sleep(0.3)
+        others = [name for name, connected in listed.items() if name != "askdb" and connected]
+        server.ready = listed.get("askdb") is True and not others
+        server.detail = last_lines(out + ("" if server.ready else "\n" + err), 12)
+        if not others or set(others) <= set(_servers.get(str(exe), [])):
+            return
+        _servers[str(exe)] = sorted({*_servers.get(str(exe), []), *others})
+        await close_server(server)
+
+
+async def close_server(server: Server) -> None:
+    proc, server.proc, drains, server.drains = server.proc, None, server.drains, []
+    await stop(proc, drains)
 
 
 def work_files(work: Path) -> tuple[list[str], bool]:
@@ -607,6 +639,7 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
     run, out, err = Run(), Tail(keep), Tail(keep)
     run_dir = new_run_dir()
     work, offset, proc, drains = run_dir / "work", 0, None, []
+    server = Server()
     loop, wake = asyncio.get_running_loop(), asyncio.Event()
     last = loop.time()
 
@@ -648,11 +681,13 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
     try:
         if prepare:
             prepare(run_dir)
-        write_layer(adapter, run_dir, project_root, await other_servers(adapter, exe, work))
-        await register(adapter, exe, run_dir)
+        await open_server(adapter, exe, run_dir, project_root, server)
+        if not server.ready:  # asking now would answer without the data tools
+            run.stderr = server.detail
+            return run
         on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(exe)
-        proc = await spawn([str(exe), *adapter.run_args(model, None if on_stdin else prompt)], work,
-                           osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}), on_stdin)
+        proc = await spawn([str(exe), *adapter.run_args(model, None if on_stdin else prompt, server.url)], work,
+                           server.env, on_stdin)
         drains = [asyncio.create_task(drain(proc.stdout, out, on_line, active)),
                   asyncio.create_task(drain(proc.stderr, err, None, active))]
         if on_stdin:
@@ -677,11 +712,13 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
     finally:
         try:
             await stop(proc, drains)
+            await close_server(server)
             read_trace()  # lines written just before the process ended
         finally:
             run.extra_files, dirty = work_files(work)
             osdep.rmtree(run_dir, ignore_errors=True)
-    run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
+    if proc is not None:
+        run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
     if dirty and run.violation is None:
         run.violation = FILES_VIOLATION
     return run
@@ -802,16 +839,7 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
     try:
         duckdb.connect(str(project_root / "warehouse.duckdb")).close()
         mark(1, "run")
-        use_shared_server(False)
         passed, detail = await check_tools(adapter, exe, project_root)
-        if not passed:  # P3 and P4 still decide whether the restriction holds this way
-            use_shared_server(True)
-            passed, again = await check_tools(adapter, exe, project_root)
-            if not passed:
-                use_shared_server(False)
-                detail = f"[--standalone]\n{detail}\n[일반 서버]\n{again}"
-        if passed:
-            result["key"] = key = proof_key(adapter, det, choice.model)
         if mark(1, "ok" if passed else "fail", detail, "" if passed else HINT_P2) and model_run:
             await check_run(adapter, exe, choice.model, project_root, mark, result)
     except OSError as exc:
@@ -833,22 +861,13 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
 
 async def check_tools(adapter, exe: Path, project_root: Path) -> tuple[bool, str]:
     """P2: with the layer, askdb's server is connected and no other one is."""
-    run_dir = new_run_dir()
+    run_dir, server = new_run_dir(), Server()
     try:
         _servers.pop(str(exe), None)  # a test looks again
-        write_layer(adapter, run_dir, project_root, await other_servers(adapter, exe, run_dir / "work"))
-        added = await register(adapter, exe, run_dir)
-        _, out, err = await capture([str(exe), *adapter.mcp_list_args()], 30, cwd=run_dir / "work",
-                                    env={**os.environ, **adapter.layer_env(run_dir), "OPENCODE_PRINT_LOGS": "1"})
-        servers = adapter.parse_mcp_list(out)
-        passed = servers.get("askdb") is True and not any(
-            connected for name, connected in servers.items() if name != "askdb")
-        if passed:
-            return True, last_lines(out, 20)
-        # Why the version in use did not take the config: only the lines about it.
-        related = [line for line in err.splitlines() if re.search("(?i)mcp|config|invalid", line)]
-        return False, "\n".join([last_lines(out, 10), added, *related[-12:]]).strip()
+        await open_server(adapter, exe, run_dir, project_root, server)
+        return server.ready, server.detail
     finally:
+        await close_server(server)
         osdep.rmtree(run_dir, ignore_errors=True)
 
 
