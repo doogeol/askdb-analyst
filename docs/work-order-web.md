@@ -53,7 +53,7 @@ Everything else in the design stands as amended below: the security model, the t
 ## 2. Hard constraints
 
 - No installs, no network in tests, nothing written outside the repo except under
-  `/private/tmp/claude-501/s/394759611800/scratchpad` (use it for every manual run).
+  `<scratch>` (use it for every manual run).
 - New dependencies in `pyproject.toml` are only the already-installed `starlette>=1.0` and
   `uvicorn>=0.30`. **No `sse-starlette`.** No JS libraries, no CDN, no external fonts.
 - The server binds **127.0.0.1 only**. There is no `--host` option, no `0.0.0.0`, no LAN mode,
@@ -623,7 +623,7 @@ Keep it to 10–15 lines.
 1. `.venv/bin/python -m pytest -q` passes offline: the 63 existing tests plus the new ones, with
    no network. `-m live` is still deselected by default.
 2. **Real server.** All files go under the scratchpad. Start
-   `.venv/bin/askdb web /private/tmp/claude-501/s/394759611800/scratchpad/web-ws --port 8799 --no-open`
+   `.venv/bin/askdb web <scratch>/web-ws --port 8799 --no-open`
    in the background, with stdout going to a log file and `ANTHROPIC_*` unset. Read the token
    from the log, then run a curl script that checks:
    - `GET /` with no cookie returns the Korean "터미널에 표시된 주소" page. `GET /?token=<T>`

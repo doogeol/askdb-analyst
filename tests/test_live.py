@@ -18,7 +18,8 @@ pytestmark = [pytest.mark.live, pytest.mark.skipif(
     reason="Claude API credentials are not set")]
 
 
-def test_live_question(tmp_path):
+def test_live_question(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
     p = Project(tmp_path / "project")
     p.init()
     shutil.copytree(SHOP / "data", tmp_path / "data")

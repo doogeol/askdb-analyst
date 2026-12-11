@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import signal
 import socket
 import sys
@@ -32,8 +31,9 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import agent, review, sources
+from . import agent, backends, osdep, review, sources
 from .config import Project
+from .backends import terminate
 from .db import QueryError, run_query
 
 STATIC = Path(__file__).parent / "static"
@@ -52,7 +52,6 @@ HEADERS = {
 }
 NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8"><link rel="icon" href="data:,">'
                    "<title>askdb</title><p>터미널에 표시된 주소(토큰 포함)로 여세요.</p></html>")
-NO_CREDENTIALS = "Claude API 인증이 없습니다. `ant auth login` 또는 ANTHROPIC_API_KEY 를 설정한 뒤 다시 시작하세요."
 
 
 class ApiError(Exception):
@@ -231,17 +230,6 @@ def sync_command(root: Path, pull: bool) -> list[str]:
     return [sys.executable, "-m", "askdb", "sync", str(root), "--progress", *([] if pull else ["--no-pull"])]
 
 
-async def terminate(proc) -> None:
-    """Stop the whole process group, git children included."""
-    with contextlib.suppress(OSError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(proc.wait(), 5)
-    except asyncio.TimeoutError:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-
-
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
     state, stderr, proc = hub.sync, bytearray(), None
     try:
@@ -288,7 +276,9 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         hub.busy = hub.proc = None
 
 
-def make_entry(running: dict, answer: agent.Answer | None, error: str | None) -> dict:
+def make_entry(running: dict, answer: agent.Answer | None, error: str | None,
+               choice: backends.Choice) -> dict:
+    label, model_label = backends.labels(choice)
     answer = answer or agent.Answer()
     result = answer.result
     if result and len(result["rows"]) > MAX_ROWS:
@@ -298,27 +288,32 @@ def make_entry(running: dict, answer: agent.Answer | None, error: str | None) ->
             "assumptions": answer.assumptions, "clarification": answer.clarification, "sql": answer.sql,
             "result": result, "chart": answer.chart, "queries": running["queries"],
             "tokens": {"in": answer.input_tokens, "out": answer.output_tokens},
-            "artifact": answer.artifact, "error": error}
+            "artifact": answer.artifact, "error": error,
+            "backend": answer.backend or label, "model": answer.model or model_label}
 
 
-async def run_ask(project: Project, hub: Hub) -> None:
+async def run_ask(project: Project, hub: Hub, choice: backends.Choice) -> None:
     running, answer, error = hub.running, None, None
     try:
-        client = anthropic.AsyncAnthropic()
-        async with agent.mcp_session(project) as session:
-            # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
-            try:
-                answer = await agent.ask_once(project, running["question"], client, session, hub.history,
-                                              on_query=running["queries"].append)
-            except (Exception, SystemExit) as exc:
-                error = agent.describe_error(exc)
+        if choice.backend != "claude_api":  # the CLI starts the MCP server itself
+            answer = await backends.ask_cli(project, running["question"], hub.history, choice,
+                                            running["queries"].append)
+        else:
+            client = anthropic.AsyncAnthropic()
+            async with agent.mcp_session(project) as session:
+                # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
+                try:
+                    answer = await agent.ask_once(project, running["question"], client, session, hub.history,
+                                                  on_query=running["queries"].append, model=choice.model)
+                except (Exception, SystemExit) as exc:
+                    error = agent.describe_error(exc)
     except asyncio.CancelledError:
         error = "중지했습니다."
         raise
     except (Exception, SystemExit) as exc:
         error = agent.describe_error(exc)
     finally:
-        hub.entries = [*hub.entries, make_entry(running, answer, error)][-KEEP_ENTRIES:]
+        hub.entries = [*hub.entries, make_entry(running, answer, error, choice)][-KEEP_ENTRIES:]
         hub.busy = hub.running = None
 
 
@@ -326,6 +321,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     workspace = Path(workspace).expanduser().resolve()
     hubs: dict[str, Hub] = {}
     cookie = f"askdb_{port}"
+    # The one connection test, shared by all projects.
+    test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None}
 
     def is_project(root: Path) -> bool:
         return (PROJECT_ID.fullmatch(root.name) is not None and root.resolve().parent == workspace
@@ -344,6 +341,13 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     def must_be_free(hub: Hub) -> None:
         if hub.busy:
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+
+    def no_ask_and_no_test() -> None:
+        """For changes to the AI connection; a running sync does not matter."""
+        if test["running"]:
+            raise ApiError(409, "연결 테스트 중입니다.", "busy")
+        if any(hub.busy == "ask" for hub in hubs.values()):
+            raise ApiError(409, "답변 중에는 바꿀 수 없습니다.", "busy")
 
     async def index(request: Request):
         given = request.query_params.get("token")
@@ -369,9 +373,9 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
 
     @api
     async def status(request):
+        _, _, ai = await blocking(backends.current)
         found = sorted(p for p in workspace.iterdir() if is_project(p)) if workspace.is_dir() else []
-        return {"workspace": str(workspace), "projects": [summary(p) for p in found],
-                "ai": {"ready": agent.credentials_ready(), "model": agent.MODEL}}
+        return {"workspace": str(workspace), "projects": [summary(p) for p in found], "ai": ai}
 
     @api
     async def create_project(request):
@@ -387,9 +391,11 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     @api
     async def show_project(request):
         name, project, hub = open_project(request)
+        python, root = osdep.quote(sys.executable), osdep.quote(str(project.root))
+        server = f"mcp add askdb -- {python} -m askdb mcp {root}"
         return {"id": name, "root": str(project.root), "overrides_path": str(project.overrides),
-                "mcp_hint": f"claude mcp add askdb -- {shlex.quote(sys.executable)} -m askdb mcp "
-                            f"{shlex.quote(str(project.root))}",
+                "mcp_hint": f"claude {server}",
+                "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
                 "sources": project.load()["sources"], "warehouse": warehouse_state(project),
                 "busy": hub.busy, "sync": hub.sync}
 
@@ -487,14 +493,19 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         question = question.strip() if isinstance(question, str) else ""
         if not 1 <= len(question) <= 4000:
             raise ApiError(400, "질문은 1~4000자여야 합니다.")
+        _, choice, ai = await blocking(backends.current)
+        # No await from here to the task: two requests cannot both pass the check.
         must_be_free(hub)
+        if test["running"]:
+            raise ApiError(409, "연결 테스트 중에는 질문할 수 없습니다.", "busy")
         if not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
-        if not agent.credentials_ready():
-            raise ApiError(409, NO_CREDENTIALS, "no_credentials")
+        if not ai["ready"]:
+            raise ApiError(409, ai["reason"], "ai_not_ready")
         hub.busy = "ask"
-        hub.running = {"id": uuid.uuid4().hex[:8], "question": question, "queries": []}
-        hub.task = asyncio.create_task(run_ask(project, hub))
+        hub.running = {"id": uuid.uuid4().hex[:8], "question": question, "queries": [],
+                       "started_at": dt.datetime.now().isoformat(timespec="seconds")}
+        hub.task = asyncio.create_task(run_ask(project, hub, choice))
         return {"id": hub.running["id"]}, 202
 
     @api
@@ -515,9 +526,68 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         hub.entries = []
         return {}
 
+    @api
+    async def show_settings(request):
+        return await backends.overview(refresh=request.query_params.get("refresh") == "1")
+
+    @api
+    async def put_settings(request):
+        data = await body(request)
+        no_ask_and_no_test()  # no await until the file is written
+        try:
+            backends.update_settings(data)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        return await backends.overview()
+
+    async def run_test(choice: backends.Choice) -> None:
+        try:
+            test["result"] = await backends.prove(choice, lambda steps: test.update(steps=steps))
+            test["report"] = await backends.report(test["result"])
+        except backends.BackendError as exc:
+            test["error"] = str(exc)
+        except Exception as exc:
+            traceback.print_exc()
+            test["error"] = f"내부 오류: {type(exc).__name__}"
+
+    def test_ended(task: asyncio.Task) -> None:
+        test["running"] = False
+        if task.cancelled():
+            test["error"] = "중지했습니다."
+            test["steps"] = [{**step, "state": "skip"} if step["state"] in ("wait", "run") else step
+                             for step in test["steps"]]
+
+    async def stop_test() -> None:
+        test["task"].cancel()
+        await asyncio.wait([test["task"]], timeout=10)
+
+    @api
+    async def start_test(request):
+        _, choice, _ = await blocking(backends.current)
+        no_ask_and_no_test()  # no await from here to the task
+        if backends.BACKENDS.get(choice.backend) is None:
+            raise ApiError(400, backends.CLI_ONLY)
+        test.update(running=True, steps=[], result=None, report=None, error=None)
+        test["task"] = asyncio.create_task(run_test(choice))
+        test["task"].add_done_callback(test_ended)
+        return {}, 202
+
+    @api
+    async def show_test(request):
+        return {key: test[key] for key in ("running", "steps", "result", "report", "error")}
+
+    @api
+    async def cancel_test(request):
+        if not test["running"]:
+            return {"cancelled": False}
+        await stop_test()
+        return {"cancelled": True}
+
     @contextlib.asynccontextmanager
     async def lifespan(app):
         yield
+        if test["running"]:
+            await stop_test()
         for hub in hubs.values():
             if hub.proc is not None:
                 hub.sync["cancelled"] = True
@@ -533,6 +603,9 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
     routes = [Route("/", index), Mount("/static", StaticFiles(directory=STATIC)),
               Route("/api/status", status)]
     routes += [Route(path, handler, methods=[method]) for method, path, handler in (
+        ("GET", "/api/settings", show_settings), ("PUT", "/api/settings", put_settings),
+        ("POST", "/api/settings/test", start_test), ("GET", "/api/settings/test", show_test),
+        ("POST", "/api/settings/test/cancel", cancel_test),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
         ("POST", base + "/sources", add_source), ("DELETE", base + "/sources/{name}", remove_source),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),

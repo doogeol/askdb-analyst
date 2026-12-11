@@ -5,9 +5,10 @@ const $ = (id) => document.getElementById(id);
 const wide = matchMedia("(min-width: 1024px)");
 const STAGES = { pull: "소스 가져오기", load: "파일 적재", model: "모델·프로파일 생성", swap: "웨어하우스 교체", done: "완료", log: "로그" };
 const VIEWS = ["sources", "chat", "review", "sql"];
+const STEP_STATES = { wait: "대기", run: "진행 중", ok: "통과", fail: "실패", skip: "건너뜀" };
 
-const state = { mode: "app", view: "sources", creating: false, id: null, status: null };
-let timer = null, ended = false;
+const state = { mode: "app", view: "sources", creating: false, id: null, status: null, test: null };
+let timer = null, testTimer = null, ended = false;
 
 function resetProject() {
   Object.assign(state, {
@@ -139,6 +140,8 @@ async function tick() {
     } else if (state.chat.busy === "ask") {
       const changed = await loadChat();
       if (changed) paintChat(); else paintRunning();
+      // A question can withdraw the proof, so look at the AI connection again when it ends.
+      if (state.chat.busy !== "ask") { await loadStatus(); paintChrome(); paintAi(); }
       paintControls();
     }
   } catch (error) {
@@ -192,7 +195,8 @@ function paintChrome() {
   $("project").value = state.id || "";
   $("project").hidden = !projects.length;
   const ai = state.status && state.status.ai;
-  $("ai").textContent = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 인증 필요";
+  $("ai").textContent = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 연결 필요";
+  $("destination").textContent = (ai && ai.destination) || "";
   const warehouse = state.project && state.project.warehouse;
   $("synced").textContent = warehouse ? `마지막 동기화 ${when(warehouse.synced_at)}` : "";
 
@@ -215,13 +219,53 @@ function paintChrome() {
 function paintAi() {
   const ai = state.status && state.status.ai;
   const hint = state.project && state.project.mcp_hint;
+  const test = state.test;
   fill("ai-panel",
-    h("p", null, ai && ai.ready ? `AI 연결됨 (${ai.model})` :
-      "이 화면은 키를 입력받지 않습니다. 터미널에서 `ant auth login`, 또는 `ANTHROPIC_API_KEY`를 설정한 셸에서 `askdb web`을 다시 시작하세요. 인증 없이도 대상 추가·동기화·검수·SQL은 사용할 수 있습니다."),
-    hint && [h("p", { class: "muted" }, "다른 AI 도구에 MCP로 연결:"), h("code", null, hint)],
+    h("p", null, !ai ? "AI 확인 중" : ai.ready ? `${ai.label} · ${ai.model_label}` : ai.reason),
+    ai && ai.ready && h("p", { class: "muted" }, ai.destination),
+    h("p", { class: "muted" }, "연결 테스트는 모델에 짧은 요청을 한 번 보냅니다(연습용 데이터). 인증 없이도 대상 추가·동기화·검수·SQL은 사용할 수 있습니다."),
     h("div", { class: "row" },
-      hint && button("복사", () => copy(hint)),
-      button("다시 확인", async () => { await loadStatus(); paintAi(); })));
+      button("연결 테스트", startTest, { disabled: test && test.running }),
+      test && test.report && button("진단 결과 복사", () => copy(test.report)),
+      button("다시 확인", async () => { await loadStatus(); paintAi(); })),
+    test && h("ul", { "aria-live": "polite" }, test.steps.map((s) =>
+      h("li", null, `${s.code} ${s.label} — ${STEP_STATES[s.state]}`,
+        s.state === "fail" && h("p", { class: "error" }, s.hint)))),
+    test && test.error && h("p", { class: "error" }, test.error),
+    test && test.result && test.result.error && h("p", { class: "error" }, test.result.error),
+    test && test.result && test.result.ok && h("p", null, "연결을 확인했습니다. 이제 질문할 수 있습니다."),
+    hint && [h("p", { class: "muted" }, "다른 AI 도구에 MCP로 연결:"), h("code", null, hint),
+      h("div", { class: "row" }, button("복사", () => copy(hint)))]);
+}
+
+// --- connection test --------------------------------------------------------------------------
+
+async function loadTest() {
+  state.test = await api("/api/settings/test");
+  paintAi();
+}
+
+function pollTest() {
+  if (testTimer || ended || !(state.test && state.test.running)) return;
+  testTimer = setTimeout(async () => {
+    try {
+      await loadTest();
+      if (!state.test.running) {
+        await loadStatus();
+        paintChrome(); paintAi(); paintOutcome(); paintControls();
+      }
+    } catch (error) {
+      notify(error);
+    }
+    testTimer = null;
+    pollTest();
+  }, 1000);
+}
+
+async function startTest() {
+  await api("/api/settings/test", "POST");
+  await loadTest();
+  pollTest();
 }
 
 function show(view) {
@@ -452,7 +496,7 @@ function paintControls() {
   const asking = state.chat.busy === "ask";
   const why = !project || !project.warehouse.exists ? "먼저 대상을 추가하고 동기화하세요."
     : syncing ? "동기화 중입니다."
-      : !(state.status && state.status.ai.ready) ? "AI 인증이 필요합니다. 'AI 인증 필요'를 눌러 확인하세요." : "";
+      : !(state.status && state.status.ai.ready) ? (state.status ? state.status.ai.reason : "AI 확인 중") : "";
   $("why").textContent = why;
   $("question").disabled = !!why;
   $("send").disabled = !!why || asking;
@@ -526,6 +570,7 @@ function listen() {
     $("ai-panel").hidden = !$("ai-panel").hidden;
     $("ai").setAttribute("aria-expanded", String(!$("ai-panel").hidden));
     paintAi();
+    if (!$("ai-panel").hidden) act(null, async () => { await loadStatus(); await loadTest(); pollTest(); });
   });
   $("new-form").addEventListener("submit", (e) => {
     e.preventDefault();

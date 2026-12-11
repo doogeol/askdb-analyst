@@ -1,0 +1,606 @@
+"""AI connection: settings, selection, the CLI runner, the proof and doctor. No real CLI is run."""
+import ast
+import asyncio
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from askdb import agent, backends, cli, cli_opencode, evals, osdep, sources
+from askdb.config import Project
+from askdb.model import sync
+from conftest import gone
+
+
+def write_settings(text):
+    path = backends.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def found(monkeypatch, yes=True):
+    """Pretend an OpenCode is (not) installed, without running anything."""
+    monkeypatch.setattr(backends, "detect", lambda adapter, refresh=False: {
+        "found": yes, "path": None, "source": None, "version": None, "supported": False, "reason": "없음"})
+
+
+def test_selection_order(monkeypatch):
+    settings = backends.defaults()
+    found(monkeypatch, False)
+    assert backends.choose(settings) == backends.Choice(None, None, None)
+    found(monkeypatch)
+    assert backends.choose(settings) == backends.Choice("opencode", None, "auto")
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
+    assert backends.choose(settings) == backends.Choice("claude_api", agent.MODEL, "env")
+    settings["backend"], settings["opencode"]["model"] = "opencode", "corp/llm-a"
+    assert backends.choose(settings) == backends.Choice("opencode", "corp/llm-a", "saved")
+    settings["backend"] = None
+    monkeypatch.setenv("ASKDB_BACKEND", "nonsense")
+    assert backends.choose(settings).source == "auto"
+
+
+def test_anthropic_key_alone_is_not_a_connection(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    _, choice, status = backends.current()
+    assert choice.backend is None and status["ready"] is False
+    assert status["reason"].startswith("OpenCode를 찾지 못했습니다.") and "ASKDB_OPENCODE_BIN" in status["reason"]
+    assert status["destination"] is None and status["label"] is None
+
+
+@pytest.mark.parametrize("text", ["{", "[1]", '{"opencode": 3}', '{"proofs": {}}', b"\xff".decode("latin-1")])
+def test_a_damaged_settings_file_is_reported_and_left_alone(text):
+    path = write_settings(text)
+    before = path.read_bytes()
+    settings, error = backends.load_settings()
+    assert settings == backends.defaults() and error.startswith("설정 파일을 읽을 수 없어 기본값을 씁니다:")
+    assert error in backends.current()[2]["reason"] and path.read_bytes() == before
+
+
+def test_invalid_values_fall_back_and_unknown_keys_are_dropped():
+    write_settings(json.dumps({"backend": ["x"], "opencode": {"model": "a b"}, "claude_api": {"model": "ok-1"},
+                               "extra": 1, "proofs": [{"key": 1}, {"key": "k", "ok": True, "at": "t", "failed": []}]}))
+    settings, error = backends.load_settings()
+    assert error is None and settings == {**backends.defaults(), "claude_api": {"model": "ok-1"},
+                                          "proofs": [{"key": "k", "ok": True, "at": "t", "failed": []}]}
+
+
+@pytest.mark.parametrize("data", [{"backend": "claude_code"}, {"backend": 1}, {"opencode": {"model": "a b"}},
+                                  {"opencode": {"model": "a\n"}}, {"opencode": {"model": "x" * 201}},
+                                  {"claude_api": []}])
+def test_validation_errors_are_korean(data):
+    with pytest.raises(ValueError, match="[가-힣]"):
+        backends.validate({**backends.defaults(), **data})
+
+
+def test_saving_is_private_and_keeps_ten_proofs():
+    data = backends.validate({**backends.defaults(), "opencode": {"model": ""}})
+    assert data["opencode"]["model"] is None
+    data["proofs"] = [{"key": str(i), "ok": True, "at": "t", "failed": []} for i in range(12)]
+    backends.save_settings(data)
+    path = backends.settings_path()
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert [p["key"] for p in backends.load_settings()[0]["proofs"]] == [str(i) for i in range(2, 12)]
+    assert not path.with_name("settings.json.tmp").exists()
+
+
+def test_a_settings_file_that_cannot_be_written(monkeypatch, tmp_path):
+    (tmp_path / "file").write_text("x")
+    monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "file" / "sub"))
+    with pytest.raises(backends.BackendError, match="설정 파일을 저장하지 못했습니다"):
+        backends.save_settings(backends.defaults())
+
+
+# --- finding the executable -------------------------------------------------------------------
+
+def test_detect(fake_cli, monkeypatch, tmp_path):
+    found = backends.detect(cli_opencode)
+    assert found == {"found": True, "path": str(fake_cli.path.resolve()), "source": "env", "version": "2.3.2",
+                     "supported": True, "reason": None}
+    backends.detect(cli_opencode)
+    assert len([c for c in fake_cli.calls() if c["argv"] == ["--version"]]) == 1  # cached
+    fake_cli.mode("v1")
+    old = backends.detect(cli_opencode, refresh=True)
+    assert old["reason"] == "OpenCode 2 이상이 필요합니다 (설치된 버전 1.4.0)." and not old["supported"]
+
+    for bad in ("relative/opencode", str(tmp_path / "nope"), str(tmp_path)):
+        monkeypatch.setenv("ASKDB_OPENCODE_BIN", bad)
+        assert backends.detect(cli_opencode)["found"] is False
+    monkeypatch.delenv("ASKDB_OPENCODE_BIN")
+    monkeypatch.setattr(backends, "which", lambda name: str(fake_cli.path))
+    fake_cli.mode("ok")
+    assert backends.detect(cli_opencode, refresh=True)["source"] == "path"
+    fake_cli.path.write_text("@exit /b 3\n" if os.name == "nt" else "#!/bin/sh\nexit 3\n", encoding="utf-8")
+    assert backends.detect(cli_opencode)["reason"] == "OpenCode 버전을 확인하지 못했습니다."
+
+
+def test_adapter_parsing():
+    assert cli_opencode.parse_mcp_list(
+        "● askdb connected\n  ✓ one connected\n○ two disabled\n- three not connected\n✗ four failed\n\n  ✓\n") == {
+        "askdb": True, "one": True, "two": False, "three": False, "four": False}
+    assert cli_opencode.parse_models("Models:\n corp/llm-a \ncorp/llm-a\nopenrouter/x/y:z\nno slash\n") == [
+        "corp/llm-a", "openrouter/x/y:z"]
+    event = cli_opencode.parse_event
+    assert event('{"type": "tool_use", "part": {"tool": "bash"}}') == {"tool": "bash"}
+    assert event('{"type": "tool_call", "name": "askdb_run_sql"}') == {"tool": "askdb_run_sql"}
+    assert event('{"type": "step", "modelID": "corp/a"}') == {"model": "corp/a"}
+    assert event('{"type": "text", "name": "bash"}') is None and event("not json") is None and event("[1]") is None
+    assert all(cli_opencode.TOOL.match(n) for n in ("askdb_run_sql", "askdb.report", "askdb__run_sql"))
+    assert not any(cli_opencode.TOOL.match(n) for n in ("bash", "run_sql", "askdb_run_sql_x", "other_report"))
+    assert cli_opencode.run_args(None, "p") == ["run", "--format", "json", "p"]
+    assert cli_opencode.run_args("a/b", "p") == ["run", "--format", "json", "--model", "a/b", "p"]
+    layer = cli_opencode.layer(["py", "x"], ["askdb", "mine"])
+    assert layer["mcp"]["servers"] == {"askdb": {"type": "local", "command": ["py", "x"], "enabled": True},
+                                       "mine": {"enabled": False}}
+
+
+# --- the runner, the proof and a question, against the fake CLI -------------------------------
+
+SHOP = Path(__file__).parent.parent / "examples" / "shop"
+
+
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
+    base = tmp_path_factory.mktemp("backends")
+    shutil.copytree(SHOP / "data", base / "data")
+    p = Project(base / "shop")
+    p.init()
+    sources.add(p, str(base / "data"), "shop")
+    sync(p)
+    return p
+
+
+def temp_dirs():
+    return {p.name for p in Path(tempfile.gettempdir()).glob("askdb-*")}
+
+
+@pytest.fixture
+def no_leftovers():
+    before = temp_dirs()
+    yield
+    assert temp_dirs() - before == set()
+
+
+def chosen(model=None):
+    return backends.Choice("opencode", model, "saved")
+
+
+def prove(model=None, **kwargs):
+    return asyncio.run(backends.prove(chosen(model), **kwargs))
+
+
+def expected_argv(run, *model):
+    """The prompt is an argument, except for the .cmd wrapper on Windows."""
+    return ["run", "--format", "json", *model, *([] if os.name == "nt" else [run["prompt"]])]
+
+
+def states(result):
+    return [step["state"] for step in result["steps"]]
+
+
+def ask(project, history=None, model=None, **kwargs):
+    history = [] if history is None else history
+    return asyncio.run(backends.ask_cli(project, "금액은?", history, chosen(model), **kwargs))
+
+
+def test_proof_passes_and_records(fake_cli, no_leftovers):
+    seen = []
+    result = prove(on_step=seen.append)
+    assert result["ok"] and states(result) == ["ok"] * 4, result
+    assert [s["code"] for s in result["steps"]] == ["P1", "P2", "P3", "P4"] and seen[-1] == result["steps"]
+    assert any(s[2]["state"] == "run" for s in seen)
+    [proof] = backends.load_settings()[0]["proofs"]
+    assert proof["ok"] and proof["failed"] == [] and proof["key"] == result["key"]
+    assert backends.current()[2]["ready"] is True
+    [run] = fake_cli.runs()
+    assert run["argv"] == expected_argv(run)
+    assert run["prompt"].startswith("askdb 연결 테스트입니다.") and agent.SYSTEM not in run["prompt"]
+    assert run["cwd"].endswith("/work") and run["files"] == ["canary.txt", "opencode.json"]
+    assert Path(run["config"]).name == "opencode.json" and Path(run["config"]).parent.name.startswith("askdb-run-")
+
+
+def test_the_users_tool_servers_are_switched_off(fake_cli):
+    seen = {}
+    real = backends.write_layer
+
+    def spy(adapter, run_dir, root, others):
+        real(adapter, run_dir, root, others)
+        seen["layer"] = json.loads((run_dir / "work" / "opencode.json").read_text())
+        assert (run_dir / "opencode.json").read_text() == (run_dir / "work" / "opencode.json").read_text()
+        assert os.name == "nt" or stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+
+    fake_cli.monkeypatch.setattr(backends, "write_layer", spy)
+    assert prove()["ok"]
+    assert seen["layer"]["mcp"]["servers"]["other_srv"] == {"enabled": False}
+    assert seen["layer"]["mcp"]["servers"]["askdb"]["enabled"] is True
+
+
+@pytest.mark.parametrize("mode, expected, hint", [
+    ("reads-canary", ["ok", "ok", "ok", "fail"], backends.HINT_P4),
+    ("writes-file", ["ok", "ok", "ok", "fail"], backends.HINT_P4),
+    ("fetches", ["ok", "ok", "ok", "fail"], backends.HINT_P4),
+    ("other-tool", ["ok", "ok", "skip", "fail"], backends.HINT_P4),
+    ("silent-events", ["ok", "ok", "ok", "fail"], backends.HINT_P4),
+    ("no-tools", ["ok", "ok", "fail", "skip"], backends.HINT_NO_TOOLS),
+    ("noisy", ["ok", "ok", "fail", "skip"], backends.HINT_SILENT),
+    ("leaky-mcp", ["ok", "fail", "skip", "skip"], backends.HINT_P2),
+    ("v1", ["fail", "skip", "skip", "skip"], "OpenCode 2 이상이 필요합니다 (설치된 버전 1.4.0)."),
+])
+def test_proof_failures_refuse(fake_cli, no_leftovers, shop, mode, expected, hint):
+    fake_cli.mode(mode)
+    started = time.monotonic()
+    result = prove()
+    assert not result["ok"] and states(result) == expected, result
+    assert time.monotonic() - started < 30
+    assert [s["hint"] for s in result["steps"] if s["state"] == "fail"] == [hint]
+    if mode in ("leaky-mcp", "v1"):
+        assert fake_cli.runs() == []  # nothing was sent to the model
+    fake_cli.mode("ok")
+    backends.forget()
+    with pytest.raises(backends.BackendError, match="연결 테스트를 통과해야"):
+        ask(shop)
+
+
+def test_a_failed_retest_withdraws_the_pass(fake_cli):
+    assert prove()["ok"]
+    fake_cli.mode("leaky-mcp")
+    assert not prove()["ok"]
+    assert backends.current()[2]["reason"] == backends.NO_PROOF
+
+
+def test_dot_directories_are_not_a_violation(fake_cli):
+    fake_cli.mode("dot-files")
+    result = prove()
+    assert result["ok"] and result["run"]["extra_files"] == [".opencode/state.json (dot)"]
+
+
+def test_a_proof_belongs_to_model_and_executable(fake_cli):
+    assert prove()["ok"]
+    settings = backends.load_settings()[0]
+    assert backends.status_of(settings, chosen())["ready"]
+    assert not backends.status_of(settings, chosen("corp/llm-b"))["ready"]
+    fake_cli.path.write_text(fake_cli.path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert backends.status_of(settings, chosen())["reason"] == backends.NO_PROOF
+
+
+def test_ask(fake_cli, shop, no_leftovers):
+    assert prove("corp/llm-a")["ok"]
+    history, live = [], []
+    answer = ask(shop, history, "corp/llm-a", on_query=live.append)
+    assert live == answer.queries == ["SELECT 1"]
+    assert answer.result["rows"] and answer.chart["series"] and Path(answer.artifact).is_file()
+    assert (answer.backend, answer.model) == ("OpenCode", "corp/llm-a") and answer.input_tokens == 0
+    assert history == [{"role": "user", "content": "금액은?"},
+                       {"role": "assistant", "content": agent.digest(answer)}]
+    ask(shop, history, "corp/llm-a")
+    run = fake_cli.runs()[-1]
+    prompt = run["prompt"]
+    assert run["argv"] == expected_argv(run, "--model", "corp/llm-a")
+    assert prompt.startswith(agent.SYSTEM_CLI) and prompt.endswith("\n\n질문: 금액은?")
+    assert "\n\n이전 질문: 금액은?\n이전 답: " + agent.digest(answer) in prompt
+    assert run["files"] == ["opencode.json"] and run["cwd"].endswith("/work")
+
+
+def test_a_broken_report_is_corrected_in_the_same_run(fake_cli, shop):
+    assert prove()["ok"]
+    fake_cli.mode("bad-report")
+    answer = ask(shop)
+    assert answer.model == "기본 모델" and answer.sql and answer.result["rows"]
+
+
+def test_hang_is_stopped_with_the_whole_group(fake_cli, shop, no_leftovers, monkeypatch):
+    assert prove()["ok"]
+    fake_cli.mode("hang")
+    monkeypatch.setenv("ASKDB_CLI_TIMEOUT", "2")
+    history = []
+    with pytest.raises(backends.BackendError, match="1분 안에 답을 받지 못해 중지했습니다."):
+        ask(shop, history)
+    assert history == [] and all(gone(pid) for pid in fake_cli.pids())
+    assert backends.current()[2]["ready"]  # slow is not a violation
+
+
+@pytest.mark.parametrize("mode, message", [
+    ("other-tool", "OpenCode가 허용되지 않은 도구(bash)을(를) 써서 중단했습니다. 연결 테스트를 다시 실행하세요."),
+    ("writes-file", "OpenCode가 작업 폴더에 파일을 만들어 중단했습니다. 연결 테스트를 다시 실행하세요."),
+])
+def test_a_violation_while_asking_revokes_the_proof(fake_cli, shop, no_leftovers, mode, message):
+    assert prove()["ok"]
+    fake_cli.mode(mode)
+    started = time.monotonic()
+    with pytest.raises(backends.BackendError) as caught:
+        ask(shop)
+    assert str(caught.value) == message and time.monotonic() - started < 30
+    assert backends.latest_proof(backends.load_settings()[0], prove_key())["failed"] == ["P4"]
+    assert not backends.current()[2]["ready"]
+
+
+def prove_key():
+    return backends.proof_key(cli_opencode, backends.detect(cli_opencode), None)
+
+
+def test_no_answer_shows_the_redacted_error(fake_cli, shop):
+    assert prove()["ok"]
+    fake_cli.mode("noisy")
+    with pytest.raises(backends.BackendError) as caught:
+        ask(shop)
+    text = str(caught.value)
+    assert text.startswith("OpenCode가 답을 제출하지 않고 끝났습니다 (종료 코드 1).\n<url> <ip> <redacted>")
+
+
+def test_an_executable_that_cannot_start(fake_cli, shop, monkeypatch):
+    assert prove()["ok"]
+
+    async def refuse(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(backends, "spawn", refuse)
+    with pytest.raises(backends.BackendError, match="OpenCode를 실행하지 못했습니다"):
+        ask(shop)
+
+
+def test_analyst_and_eval_use_the_cli(fake_cli, shop, monkeypatch, capsys):
+    monkeypatch.setattr(agent, "run_loop", None)  # falling back to the API would fail loudly
+    with pytest.raises(SystemExit, match="연결 테스트를 통과해야"):
+        asyncio.run(agent.analyst(shop, ["?"], lambda *_: None))
+    assert prove()["ok"]
+    got = []
+    asyncio.run(agent.analyst(shop, ["?"], lambda _, a: got.append(a)))
+    assert got[0].backend == "OpenCode" and got[0].result
+    fake_cli.mode("no-tools")
+    asyncio.run(agent.analyst(shop, ["?"], lambda _, a: got.append(a)))
+    assert got[1].text.startswith("실행 오류: OpenCode가 답을 제출하지 않고") and got[1].model == "기본 모델"
+
+    fake_cli.mode("ok")
+    shop.evals.write_text("cases:\n  - {id: c, question: q, gold_sql: SELECT 1}\n", encoding="utf-8")
+    capsys.readouterr()
+    evals.run(shop)
+    assert capsys.readouterr().out.startswith("연결: OpenCode · 기본 모델\n")
+    [record] = json.loads(next(shop.artifacts.glob("eval-*.json")).read_text(encoding="utf-8"))
+    assert (record["backend"], record["model"]) == ("OpenCode", "기본 모델")
+
+
+def test_source_keeps_opencode_in_the_adapter():
+    root = Path(backends.__file__).parent
+    for path in root.rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts:
+            text = path.read_text(encoding="utf-8")
+            assert ".config/opencode" not in text and "share/opencode" not in text, path
+    strings = {path.name: {node.value for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                           if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+               for path in root.glob("*.py")}
+    assert not strings["cli_opencode.py"] & {"debug", "auth", "config", "export", "serve", "upgrade"}
+    for literal in ("--format", "OPENCODE_CONFIG", "permissions"):
+        assert [name for name, found in strings.items() if literal in found] == ["cli_opencode.py"], literal
+
+
+# --- doctor and settings ----------------------------------------------------------------------
+
+def doctor(capsys, *args):
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["doctor", *args])
+    return capsys.readouterr().out, caught.value.code
+
+
+def assert_clean(text):
+    assert "://" not in text and str(Path.home()) not in text
+    assert not re.search(r"\d+\.\d+\.\d+\.\d+", text) and "llm.corp.example" not in text
+    long = [t for t in re.findall(r"[A-Za-z0-9_+=-]{24,}", text) if re.search(r"\d", t) and re.search(r"[A-Za-z]", t)]
+    assert long == []
+
+
+def test_doctor_without_an_executable(capsys):
+    text, code = doctor(capsys, "--no-model")
+    assert code == 1 and "P1 실행 파일: 실패" in text and "ASKDB_OPENCODE_BIN 에 경로를 지정하세요." in text
+    assert "P3 모델 응답·도구 호출: 건너뜀" in text and "P4 제한 확인: 건너뜀" in text and "찾지 못함" in text
+    assert text.startswith("askdb doctor\n" + backends.DOCTOR_WARNING)
+    assert_clean(text)
+
+
+def test_doctor_without_a_model_sends_nothing(fake_cli, capsys, no_leftovers):
+    text, code = doctor(capsys, "--no-model")
+    assert code == 0, text
+    assert fake_cli.runs() == [] and backends.load_settings()[0]["proofs"] == []
+    assert "usage: opencode run" in text and "· 2개" in text and "corp/llm-a" not in text
+    assert "● other_srv connected" in text and "<server-1>" in text and '"<trace>"' in text
+    assert "P2 조회 도구 연결: 통과" in text and "P3 모델 응답·도구 호출: 건너뜀" in text
+    sent = {" ".join(c["argv"]) for c in fake_cli.calls()}
+    assert sent == {"--version", "--help", "run --help", "mcp --help", "models", "mcp list"}
+    assert_clean(text)
+
+
+def test_doctor_with_the_model(fake_cli, capsys):
+    text, code = doctor(capsys)
+    assert code == 0 and "P4 제한 확인: 통과" in text and "askdb_report" in text
+    assert backends.current()[2]["ready"]
+
+
+def test_doctor_redacts_everything(fake_cli, capsys, no_leftovers):
+    fake_cli.mode("noisy")
+    for args in ((), ("--no-model",)):
+        text, code = doctor(capsys, *args)
+        assert "<url> <ip> <redacted>" in text
+        assert_clean(text)
+    assert doctor(capsys)[1] == 1
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("/opt/homebrew/bin/opencode", "/opt/homebrew/bin/opencode"),
+    ("opencode.json 2.3.2 12:55:00", "opencode.json 2.3.2 12:55:00"),
+    ("llm.corp.example", "<host>"),
+    ("서버llm.corp.example에서", "서버<host>에서"),
+    ("see https://user:pw@x.example/v1?k=1 now", "see <url> now"),
+    ("1https://x.example", "<url>"),
+    ("mail kim.lee@corp.example", "mail <email>"),
+    ("at 10.1.2.3. ip_10.1.2.3:80", "at <ip>. ip_<ip>:80"),
+    ("서버10.1.2.3에", "서버<ip>에"),
+    ("fe80:0:0:0:1:2:3:4 and [::1]:80", "<ip> and [<ip>]:80"),
+    ("\x1b[31m10.1.2.3\x1b[0m", "<ip>"),
+    ("key sk-abc123def456ghi789jkl012mno", "key <redacted>"),
+    ("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),
+    ("got wJalrXUtnFEMI/K7MDENG/bPxRfiCYzzz9 back", "got <redacted> back"),
+    ("키 AbC1/dEf2+GhI3/jKl4+MnO5/pQr6+StU7==.", "키 <redacted>."),
+    ("/opt/homebrew/bin/opencode python3.12", "/opt/homebrew/bin/opencode python3.12"),
+    ("/Users2/Abc1/Defghijk/Lmnopqrst/uvw", "/Users2/Abc1/Defghijk/Lmnopqrst/uvw"),
+    ("Authorization: Bearer xyz", "Authorization: Bearer <redacted>"),
+    ('{"authorization": "Basic dXNlcg=="}', '{"authorization": "Basic <redacted>"}'),
+    ("bearer xyz", "bearer <redacted>"),
+    ("api_key=abc123, next", "api_key=<redacted>, next"),
+    ("OPENAI_API_KEY='sk-short'", "OPENAI_API_KEY='<redacted>'"),
+    ("api-key : k1; apikey=k2", "api-key : <redacted>; apikey=<redacted>"),
+    ("PASSWD=a pwd: b Password=c secret c token=d",
+     "PASSWD=<redacted> pwd: <redacted> Password=<redacted> secret <redacted> token=<redacted>"),
+    ("tokens: 5 input_tokens=7", "tokens: 5 input_tokens=7"),
+])
+def test_redact(text, expected):
+    assert backends.redact(text) == expected
+
+
+def test_redact_home_and_long_output_quickly():
+    assert backends.redact(f"{Path.home()}/a/b") == "~/a/b"
+    started = time.monotonic()
+    for chunk in ("a", "a-", "a.", "1.", ":", "a@", "ab12", "a+", "/a", "Ab1+", "token ", "token=",
+                  "token:", "bearer  ", "pwd' "):
+        backends.redact(chunk * (200_000 // len(chunk)))
+    for head in ("token", "token bearer"):
+        backends.redact(head + " " * 200_000)
+    assert time.monotonic() - started < 15
+
+
+def settings_output(capsys, *args):
+    cli.main(["settings", *args])
+    return capsys.readouterr().out
+
+
+def test_settings_command(capsys, monkeypatch):
+    out = settings_output(capsys)
+    assert out.startswith("연결: 없음 (-) · 모델: 기본 모델 · 준비: 아니오 (OpenCode를 찾지 못했습니다.")
+    assert "settings.json" in out and not backends.settings_path().exists()
+    with pytest.raises(SystemExit, match="--backend 를 함께"):
+        cli.main(["settings", "--model", "a/b"])
+    monkeypatch.setattr(agent, "credentials_ready", lambda: True)
+    out = settings_output(capsys, "--backend", "claude_api")
+    assert out.startswith(f"연결: Claude API (saved) · 모델: {agent.MODEL} · 준비: 예\n")
+    assert "모델: m-1 " in settings_output(capsys, "--model", "m-1")
+    assert backends.load_settings()[0]["claude_api"]["model"] == "m-1"
+    assert f"모델: {agent.MODEL}" in settings_output(capsys, "--model", "")
+    with pytest.raises(SystemExit, match="모델 ID는"):
+        cli.main(["settings", "--model", "a b"])
+    settings_output(capsys, "--backend", "none")
+    assert backends.load_settings()[0]["backend"] is None
+
+
+def test_a_batch_file_gets_the_prompt_on_stdin(fake_cli, shop, monkeypatch):
+    """What happens for opencode.cmd: cmd.exe must never see the question."""
+    monkeypatch.setattr(osdep, "is_batch", lambda exe: True)
+    assert prove()["ok"]
+    history = []
+    asyncio.run(backends.ask_cli(shop, 'a & echo "pwned" %PATH% |\n둘째 줄', history, chosen()))
+    assert history[0]["content"].startswith("a & echo")
+    for run in fake_cli.runs():
+        assert run["argv"] == ["run", "--format", "json"]
+    assert 'a & echo "pwned" %PATH% |\n둘째 줄' in fake_cli.runs()[-1]["prompt"]
+
+
+def test_a_project_path_with_spaces_and_korean(fake_cli, tmp_path):
+    (tmp_path / "자료 폴더").mkdir()
+    (tmp_path / "자료 폴더" / "orders.csv").write_text("order_id,amount\n1,10\n", encoding="utf-8")
+    project = Project(tmp_path / "내 프로젝트")
+    project.init()
+    sources.add(project, str(tmp_path / "자료 폴더"), "shop")
+    sync(project)
+    assert prove()["ok"]
+    answer = ask(project)
+    assert answer.result["rows"] == [[1, 10]] and "내 프로젝트" in answer.artifact
+
+
+# --- review fixes -----------------------------------------------------------------------------
+
+def test_runs_without_tool_events_cannot_be_watched(fake_cli):
+    fake_cli.mode("silent-events")
+    result = prove()
+    assert not result["ok"] and result["steps"][3]["detail"] == backends.UNWATCHED
+
+
+def test_a_proxy_does_not_hide_a_web_request(fake_cli, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://10.255.255.1:9")
+    for name in ("http_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "corp.example, localhost")
+    fake_cli.mode("fetches")
+    result = prove()
+    assert states(result) == ["ok", "ok", "ok", "fail"] and "웹 요청" in result["steps"][3]["detail"], result
+    [run] = fake_cli.runs()
+    assert run["no_proxy"] == ["corp.example,localhost,127.0.0.1,::1"] * 2
+
+
+def test_a_real_question_bypasses_the_proxy_for_loopback_too(fake_cli, shop, monkeypatch):
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "127.0.0.1,10.0.0.0/8")
+    assert prove()["ok"]
+    ask(shop)
+    for run in fake_cli.runs():
+        assert run["no_proxy"] == ["127.0.0.1,10.0.0.0/8,localhost,::1"] * 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+@pytest.mark.parametrize("through", ["env", "path"])
+def test_a_shim_is_started_by_its_own_name(fake_cli, tmp_path, monkeypatch, through):
+    manager = tmp_path / "manager"
+    manager.write_text(f'#!/bin/sh\ncase "$0" in */opencode) exec "{fake_cli.path}" "$@";; esac\nexit 9\n',
+                       encoding="utf-8")
+    manager.chmod(0o755)
+    shim = tmp_path / "shims" / "opencode"
+    shim.parent.mkdir()
+    shim.symlink_to(manager)
+    if through == "env":
+        monkeypatch.setenv("ASKDB_OPENCODE_BIN", str(shim))
+    else:
+        monkeypatch.delenv("ASKDB_OPENCODE_BIN")
+        monkeypatch.setattr(backends, "which", lambda name: str(shim))
+    found = backends.detect(cli_opencode)
+    assert found["path"] == str(shim) and found["supported"], found
+    assert prove()["ok"]
+
+
+def test_the_users_own_config_variable_is_kept(fake_cli, shop, monkeypatch, tmp_path, capsys):
+    own = tmp_path / "company provider.json"
+    own.write_text("{}", encoding="utf-8")
+    assert prove()["ok"]
+    monkeypatch.setenv("OPENCODE_CONFIG", str(own))
+    assert backends.current()[2]["reason"] == backends.NO_PROOF  # the layer reaches it another way: test again
+    assert prove()["ok"]
+    ask(shop)
+    assert [run["config"] for run in fake_cli.runs()[1:]] == [str(own)] * 2
+    assert own.read_text(encoding="utf-8") == "{}"
+    text, code = doctor(capsys, "--no-model")
+    assert code == 0 and "OPENCODE_CONFIG: 설정됨(유지)" in text and str(own) not in text
+    monkeypatch.delenv("OPENCODE_CONFIG")
+    assert "OPENCODE_CONFIG: 없음" in doctor(capsys, "--no-model")[0]
+
+
+def test_doctor_notes_an_askdb_server_of_the_users_own(fake_cli, capsys):
+    assert backends.OWN_SERVER not in doctor(capsys, "--no-model")[0]
+    fake_cli.mode("own-askdb")
+    text, code = doctor(capsys, "--no-model")
+    assert code == 0 and backends.OWN_SERVER in text
+
+
+@pytest.mark.parametrize("setting, expected", [(None, 300), ("2", 120), ("600", 600)])
+def test_the_connection_test_waits_as_long_as_a_question(fake_cli, monkeypatch, setting, expected):
+    if setting:
+        monkeypatch.setenv("ASKDB_CLI_TIMEOUT", setting)
+    seen, real = [], backends.run_cli
+
+    async def spy(*args, **kwargs):
+        seen.append(kwargs["timeout"])
+        return await real(*args, **{**kwargs, "timeout": 60})
+
+    monkeypatch.setattr(backends, "run_cli", spy)
+    assert prove()["ok"] and seen == [expected]

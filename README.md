@@ -13,9 +13,9 @@
             │                        │ agents.* 메타데이터(진입점·지표·조인)     │
  semantic/overrides.yml (사람 검수) ▶└───────────────────┬──────────────────────┘
                                                          │ 읽기 전용 · 파일/네트워크 차단
-                                              MCP 서버 (도구 1개: run_sql)
+                                              MCP 서버 (조회 도구: run_sql)
                                                          │
-                                        AI 에이전트 (Claude) ──▶ 터미널 답 + HTML 표/차트
+                               AI 에이전트 (OpenCode / Claude) ──▶ 터미널 답 + HTML 표/차트
 ```
 
 - 소스별 MCP·API 연결이 없습니다. 모든 소스는 한 DB에 있으므로 소스 간 JOIN이 됩니다.
@@ -31,6 +31,9 @@ askdb/                     프로그램
   db.py                    읽기 전용 SQL 실행기
   mcp_server.py            MCP 서버
   agent.py chart.py        분석 루프, 리포트
+  backends.py              AI 연결: 설정, 실행, 연결 테스트, 진단
+  cli_opencode.py          OpenCode의 인자·설정 키·출력 형식 (이 파일만 알고 있음)
+  osdep.py                 Windows와 macOS/Linux의 차이
   evals.py cli.py
 examples/shop/             샘플 데이터·검수본·평가 셋
 <프로젝트 폴더>/            대상마다 하나 (Git 관리 권장)
@@ -62,13 +65,56 @@ cp examples/shop/overrides.yml projects/shop/semantic/ && cp examples/shop/evals
 .venv/bin/askdb sync projects/shop && .venv/bin/askdb eval projects/shop --gold-only
 ```
 
-질문하려면 Claude API 인증이 필요합니다(`ant auth login`, 또는 환경 변수 `ANTHROPIC_API_KEY`).
+질문하려면 [AI 연결](#ai-연결)이 필요합니다.
 
 ```bash
 .venv/bin/askdb ask projects/shop "월별 매출을 차트로 보여줘"
 ```
 
-모델은 `claude-opus-5-5`이며 `ASKDB_MODEL`로 바꿀 수 있습니다.
+## AI 연결
+
+askdb 자체는 AI 키나 서버 주소를 받지 않습니다. 두 가지 연결 방식이 있습니다.
+
+| 연결 방식 | 무엇을 쓰나 | 선택 |
+|---|---|---|
+| OpenCode (기본) | 이 컴퓨터에 설치된 OpenCode 2 이상과, 거기에 이미 연결한 모델(사내 LLM 등) | `opencode`가 있으면 자동 |
+| Claude API | `ant auth login` 또는 `ANTHROPIC_API_KEY` | 직접 골라야 함 |
+
+askdb는 OpenCode의 설정·로그인 파일을 읽거나 바꾸지 않습니다. 실행할 때마다 임시 폴더에 제한 설정을 만들어 OpenCode가 askdb의 조회 도구만 쓰게 합니다. 한 연결이 실패하면 오류를 보여 줄 뿐, 다른 연결이나 모델로 넘어가지 않습니다.
+
+> **Claude API를 쓰던 경우 달라진 점:** 이제 `ANTHROPIC_API_KEY`가 있어도 자동으로 선택되지 않습니다. `askdb settings --backend claude_api` 를 한 번 실행하세요(또는 환경 변수 `ASKDB_BACKEND=claude_api`).
+
+### 설정과 진단
+
+```bash
+.venv/bin/askdb settings                                  # 지금 연결 방식·모델·준비 상태
+.venv/bin/askdb settings --backend opencode --model 제공자/모델   # --model "" 은 기본 모델
+.venv/bin/askdb doctor                                    # 연결 테스트 + 진단 결과
+.venv/bin/askdb doctor --no-model                         # 모델에 아무것도 보내지 않는 진단
+```
+
+- OpenCode는 **연결 테스트를 통과해야** 질문할 수 있습니다. 웹 화면의 "AI 연결 필요" → "연결 테스트", 또는 `askdb doctor`를 실행하세요. 연습용 데이터로 모델에 짧은 요청을 한 번 보냅니다. 모델, OpenCode 버전, 제한 설정이 바뀌면 다시 테스트해야 합니다.
+- `askdb doctor` 출력은 비밀값·주소·홈 폴더 경로를 가립니다. 완전하지 않으니 붙여 넣어 보내기 전에 확인하세요.
+- OpenCode를 `PATH`에서 찾지 못하면 환경 변수 `ASKDB_OPENCODE_BIN`에 실행 파일의 절대 경로를 지정하세요. 화면에서는 이 경로를 바꿀 수 없습니다.
+- 답을 기다리는 한도는 300초입니다(`ASKDB_CLI_TIMEOUT`).
+- 설정은 `~/.config/askdb/settings.json`(Windows는 `%APPDATA%\askdb\settings.json`)에 저장됩니다. 비밀값은 들어가지 않습니다. 위치는 `ASKDB_CONFIG_DIR`로 바꿀 수 있습니다.
+- Claude API의 모델 기본값은 `claude-opus-5-5`이며 `askdb settings --model` 또는 `ASKDB_MODEL`로 바꿀 수 있습니다.
+
+### 무엇이 전송되나
+
+- OpenCode: 질문과 조회 결과는 OpenCode에 연결된 모델로 전송됩니다. 어디로 보낼지는 OpenCode 설정이 정합니다.
+- Claude API: 질문과 조회 결과는 Anthropic(외부)의 Claude API로 전송됩니다.
+
+자료 원본 파일은 보내지 않습니다. 질문, askdb가 실행한 조회의 결과, 문서에서 찾은 구절이 전송됩니다.
+
+### 한계
+
+- Linux·macOS에서는 질문, 이전 답의 요약, SQL이 OpenCode의 실행 인자로 전달됩니다. 같은 컴퓨터의 다른 사용자가 프로세스 목록(`ps`)에서 볼 수 있으므로, 여러 사람이 함께 로그인하는 서버에서는 주의하세요. Linux는 인자 하나가 약 128KB를 넘으면 실행할 수 없어, 대화가 길어지면 "새 대화"를 눌러야 합니다.
+- 이미 `OPENCODE_CONFIG`를 설정해 둔 경우 그 값은 그대로 두고, 제한 설정은 임시 작업 폴더의 `opencode.json`으로만 전달합니다. `askdb doctor`에 `설정됨(유지)`로 표시됩니다.
+- OpenCode를 실행할 때 `NO_PROXY`에 `127.0.0.1`, `localhost`, `::1`을 더합니다.
+- OpenCode 설정에 직접 추가한 플러그인·훅은 OpenCode가 정하는 대로 실행됩니다. 연결 테스트는 "금지한 일이 실제로 일어나지 않았다"는 **동작으로 본 증거**이지 보장이 아닙니다. 질문할 때마다 허용되지 않은 도구 호출과 작업 폴더의 새 파일을 감시하고, 발견하면 중단한 뒤 연결 테스트를 다시 요구합니다.
+- OpenCode의 실행 방식은 아직 실제 설치본으로 확인되지 않았습니다. 형식이 다르면 연결 테스트가 실패하고 askdb는 OpenCode를 쓰지 않습니다. 이때 `askdb doctor` 결과를 보내 주세요.
+- Windows 지원은 아직 실제 Windows에서 확인되지 않았습니다. `sync`는 아직 macOS/Linux에서만 동작합니다.
 
 ## 웹 화면
 
@@ -78,8 +124,8 @@ cp examples/shop/overrides.yml projects/shop/semantic/ && cp examples/shop/evals
 
 - 브라우저가 `127.0.0.1` 주소(실행할 때마다 새로 만드는 토큰 포함)로 열립니다. 이 컴퓨터에서만 접속할 수 있습니다.
 - 대상 추가·동기화, 질문, 검수, SQL을 한 화면에서 씁니다. 화면은 "자동 · 앱 · 데스크톱" 중에서 고릅니다.
-- 화면에는 키를 입력하지 않습니다. `ant auth login`이나 `ANTHROPIC_API_KEY`를 설정한 셸에서 실행하세요.
-- 질문과 **조회 결과는 Claude API로 전송됩니다.** 대화는 서버를 끄면 사라집니다.
+- 화면에는 키를 입력하지 않습니다. 연결 방식은 [AI 연결](#ai-연결)에서 정합니다.
+- 질문과 **조회 결과는 선택한 AI 연결의 모델로 전송됩니다.** 대화는 서버를 끄면 사라집니다.
 - 검수 버튼은 `overrides.yml`의 해당 줄만 고치며, 다음 동기화부터 반영됩니다.
 
 ## 3. 내 자료를 대상으로 하기
@@ -154,7 +200,7 @@ dbt를 쓰고 싶다면 `warehouse.duckdb`에 `dbt-duckdb`를 붙일 수 있지�
 
 - SQL 실행은 SELECT 1문, 읽기 전용, 파일·네트워크 접근 차단, 30초·행 수 제한입니다. 에이전트에 가는 결과는 1000행·약 60KB까지입니다.
 - `.env`·키 파일, 심볼릭 링크, 이름이 민감한 컬럼은 적재하지 않습니다. 문서와 표의 셀에서 비밀값 패턴은 `[REDACTED]`로 가리고 나머지는 적재합니다(중첩 값 컬럼은 통째로 제외). **패턴 기반이라 완전하지 않습니다.** 민감한 폴더는 `--exclude`로 빼세요.
-- 질문과 **조회 결과는 Claude API로 전송됩니다.**
+- 질문과 **조회 결과는 선택한 AI 연결의 모델로 전송됩니다**([AI 연결](#ai-연결)).
 - 저장소 문서에 숨은 지시(프롬프트 인젝션)가 있어도 도구는 읽기만 가능하지만, 답 내용은 영향받을 수 있습니다. 중요한 답은 SQL을 확인하세요.
 - 문서 검색은 단어·글자 기반(BM25 계열)입니다. 임베딩 검색은 넣지 않았습니다.
 - Word(`.docx`)·PowerPoint(`.pptx`)는 본문 글자만 적재합니다. PDF·이미지는 적재하지 않습니다(`agents.skipped`에 표시).

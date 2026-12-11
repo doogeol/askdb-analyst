@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import evals, sources
+from . import backends, evals, osdep, sources
 from .config import Project
 from .db import QueryError, run_query
 
@@ -42,7 +42,26 @@ def review(project: Project) -> None:
     print(f"\n확정하려면 {project.overrides} 에 status: reviewed 로 적고 다시 sync 하세요.")
 
 
+def settings_command(backend: str | None, model: str | None) -> None:
+    try:
+        changes = {}
+        if backend is not None:
+            changes["backend"] = None if backend == "none" else backend
+        if model is not None:
+            settings, _ = backends.load_settings()
+            target = backends.choose({**settings, **changes}).backend
+            if target is None:
+                sys.exit("모델을 지정할 연결 방식이 없습니다. --backend 를 함께 지정하세요.")
+            changes[target] = {"model": model}
+        if changes:
+            backends.update_settings(changes)
+        print(backends.describe_settings())
+    except (ValueError, backends.BackendError) as exc:
+        sys.exit(str(exc))
+
+
 def main(argv: list[str] | None = None) -> None:
+    osdep.utf8_output()
     parser = argparse.ArgumentParser(prog="askdb", description="폴더·GitHub 저장소를 대상으로 한 AI 데이터 분석")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -68,7 +87,8 @@ def main(argv: list[str] | None = None) -> None:
     p = command("ask", "한 번 질문")
     p.add_argument("question")
     command("chat", "대화형 질문")
-    command("mcp", "MCP 서버(stdio) 실행")
+    p = command("mcp", "MCP 서버(stdio) 실행")
+    p.add_argument("--trace", metavar="FILE", help=argparse.SUPPRESS)
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
@@ -76,7 +96,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("workspace", nargs="?", default="projects", help="프로젝트들의 상위 폴더")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
+    p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")
+    p.add_argument("--no-model", action="store_true", help="모델에 아무것도 보내지 않음")
+    p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
+    p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
+    p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
     args = parser.parse_args(argv)
+    if args.command == "doctor":
+        text, ok = backends.doctor(not args.no_model)
+        print(text, end="")
+        sys.exit(0 if ok else 1)
+    if args.command == "settings":
+        settings_command(args.backend, args.model)
+        return
     if args.command == "web":
         from .web import serve
 
@@ -106,7 +138,10 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "mcp":
         from .mcp_server import serve
 
-        serve(project)
+        trace = Path(args.trace).resolve() if args.trace else None
+        if trace is not None and not trace.is_file():
+            sys.exit("trace 파일이 없습니다")
+        serve(project, trace)
     elif args.command == "eval":
         ok = evals.check_gold(project) if args.gold_only else evals.run(project, args.repeat)
         sys.exit(0 if ok else 1)

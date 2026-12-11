@@ -1,6 +1,6 @@
 # askdb web GUI: design v1 (designer report)
 
-No source was edited. The only scratch file is `/private/tmp/claude-501/s/394759611800/scratchpad/marks.py` (a PyYAML mark experiment).
+No source was edited. The only scratch file is `<scratch>/marks.py` (a PyYAML mark experiment).
 
 ## 0. Facts checked in the repo and .venv
 

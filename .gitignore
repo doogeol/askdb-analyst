@@ -7,3 +7,4 @@ projects/
 .env
 .pytest_cache/
 .playwright-mcp/
+.claude/

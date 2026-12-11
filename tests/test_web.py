@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import difflib
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -16,10 +17,11 @@ import pytest
 import yaml
 from starlette.testclient import TestClient
 
-from askdb import agent, review, sources, web
+from askdb import agent, backends, osdep, review, sources, web
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
+from conftest import gone
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
 SHOP_TEXT = (SHOP / "overrides.yml").read_text(encoding="utf-8")
@@ -357,6 +359,7 @@ def scripted(monkeypatch, *turns):
 
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: NS(beta=NS(messages=Messages())))
     monkeypatch.setattr(agent, "credentials_ready", lambda: True)
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
 
 
 def test_chat(synced, monkeypatch):
@@ -400,8 +403,10 @@ def test_chat_needs_credentials_but_sql_does_not(synced, monkeypatch):
         if key.startswith("ANTHROPIC_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(synced.workspace))  # no stored login either
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
     reply = post(synced, "/api/projects/shop/chat", {"question": "?"})
-    assert (reply.status_code, reply.json()["code"]) == (409, "no_credentials")
+    assert (reply.status_code, reply.json()["code"]) == (409, "ai_not_ready")
+    assert reply.json()["error"] == backends.NO_CREDENTIALS
     assert post(synced, "/api/projects/shop/sql", {"sql": "SELECT 1"}).status_code == 200
 
 
@@ -420,3 +425,196 @@ def test_static_files_cannot_inject_markup():
     assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", page))
     assert not re.search(r"style=|<style|https?://", page)
     assert "@import" not in read["app.css"] and "url(http" not in read["app.css"]
+
+
+# --- the AI connection ------------------------------------------------------------------------
+
+def wait_test(c):
+    for _ in range(600):
+        found = c.get("/api/settings/test").json()
+        if not found["running"]:
+            return found
+        time.sleep(0.1)
+    raise AssertionError("test still running")
+
+
+def use_opencode(c, model=None):
+    reply = post(c, "/api/settings", {"backend": "opencode", "opencode": {"model": model}}, method="PUT")
+    assert reply.status_code == 200, reply.text
+    return reply.json()
+
+
+def pass_test(c):
+    use_opencode(c)
+    assert post(c, "/api/settings/test").status_code == 202
+    found = wait_test(c)
+    assert found["result"]["ok"], found
+    return found
+
+
+def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    ai = synced.get("/api/status").json()["ai"]
+    assert ai == {"ready": False, "backend": None, "label": None, "model": None, "model_label": "기본 모델",
+                  "reason": ai["reason"], "destination": None}
+    assert ai["reason"].startswith("OpenCode를 찾지 못했습니다.")
+    reply = post(synced, "/api/projects/shop/chat", {"question": "?"})
+    assert (reply.status_code, reply.json()["code"], reply.json()["error"]) == (409, "ai_not_ready", ai["reason"])
+    assert post(synced, "/api/projects/shop/sql", {"sql": "SELECT 1"}).status_code == 200
+    started = post(synced, "/api/settings/test")
+    assert (started.status_code, started.json()["error"]) == (400, backends.CLI_ONLY)
+    assert synced.get("/api/settings/test").json() == {"running": False, "steps": [], "result": None,
+                                                       "report": None, "error": None}
+    assert post(synced, "/api/settings/test/cancel").json() == {"cancelled": False}
+
+
+def test_claude_api_entries_say_what_answered(synced, monkeypatch):
+    url = "/api/projects/shop/chat"
+    scripted(monkeypatch, [("report", {"answer": "답"})])
+    assert post(synced, url, method="DELETE").status_code == 200
+    assert post(synced, url, {"question": "?"}).status_code == 202
+    entry = wait_idle(synced, url)["entries"][-1]
+    assert (entry["backend"], entry["model"], entry["error"]) == ("Claude API", agent.MODEL, None)
+
+
+def test_mcp_snippets(synced):
+    project = synced.get("/api/projects/shop").json()
+    assert project["mcp"]["opencode"].startswith("opencode mcp add askdb -- ")
+    assert project["mcp"]["claude"] == project["mcp_hint"]
+    assert project["mcp"]["claude"].endswith(f"-m askdb mcp {osdep.quote(str(synced.workspace.resolve() / 'shop'))}")
+
+
+def test_settings_api(synced, fake_cli):
+    shown = synced.get("/api/settings").json()
+    assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None}}
+    assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
+    opencode, api = shown["backends"]
+    assert (opencode["id"], opencode["external"], opencode["version"], opencode["source"], opencode["proof"],
+            opencode["models"]) == ("opencode", False, "2.3.2", "env", None, ["corp/llm-a", "corp/llm-b"])
+    assert api["id"] == "claude_api" and api["external"] and api["models"] == [] and api["proof"] is None
+
+    synced.get("/api/settings")
+    models = [c for c in fake_cli.calls() if c["argv"] == ["models"]]
+    assert len(models) == 1  # once per server process
+    synced.get("/api/settings?refresh=1")
+    assert len([c for c in fake_cli.calls() if c["argv"] == ["models"]]) == 2
+
+    for bad in ({"backend": "claude_code"}, {"opencode": {"model": "a b"}}, {"opencode": "x"},
+                {"claude_api": {"model": 3}}):
+        reply = post(synced, "/api/settings", bad, method="PUT")
+        assert reply.status_code == 400 and re.search("[가-힣]", reply.json()["error"]), (bad, reply.text)
+    assert not backends.settings_path().exists()
+    assert use_opencode(synced, "corp/llm-a")["settings"]["opencode"] == {"model": "corp/llm-a"}
+    kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
+    assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"}}
+    assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
+
+
+def test_nothing_changes_while_asking(synced, monkeypatch, fake_cli):
+    url = "/api/projects/shop/chat"
+    scripted(monkeypatch, None)
+    assert post(synced, url, {"question": "느린 질문"}).status_code == 202
+    try:
+        for reply in (post(synced, "/api/settings", {}, method="PUT"), post(synced, "/api/settings/test")):
+            assert (reply.status_code, reply.json()["code"]) == (409, "busy")
+    finally:
+        post(synced, url + "/cancel")
+
+
+def test_connect_ask_and_change_the_model(synced, fake_cli, monkeypatch):
+    url = "/api/projects/shop/chat"
+    monkeypatch.setattr(agent, "run_loop", None)  # calling the API loop would fail the entry
+    assert post(synced, url, method="DELETE").status_code == 200
+    use_opencode(synced)
+    refused = post(synced, url, {"question": "?"})
+    assert (refused.status_code, refused.json()["error"]) == (409, backends.NO_PROOF)
+
+    found = pass_test(synced)
+    assert [s["state"] for s in found["steps"]] == ["ok"] * 4 and found["error"] is None
+    assert found["report"].startswith("askdb doctor\n") and "P4 제한 확인: 통과" in found["report"]
+    assert synced.get("/api/settings").json()["backends"][0]["proof"]["ok"]
+    ai = synced.get("/api/status").json()["ai"]
+    assert ai["ready"] and ai["label"] == "OpenCode" and ai["destination"].startswith("질문과 조회 결과는 OpenCode")
+
+    assert post(synced, url, {"question": "금액은?"}).status_code == 202
+    [entry] = wait_idle(synced, url)["entries"]
+    assert entry["error"] is None, entry
+    assert (entry["backend"], entry["model"], entry["queries"]) == ("OpenCode", "기본 모델", ["SELECT 1"])
+    assert entry["result"]["rows"] and entry["chart"]["series"] and entry["tokens"] == {"in": 0, "out": 0}
+    assert len(synced.app.state.hubs["shop"].history) == 2
+
+    use_opencode(synced, "corp/llm-b")
+    refused = post(synced, url, {"question": "?"})
+    assert (refused.status_code, refused.json()["code"]) == (409, "ai_not_ready")
+
+
+def test_a_failed_question_names_the_connection(synced, fake_cli):
+    url = "/api/projects/shop/chat"
+    pass_test(synced)
+    fake_cli.mode("noisy")
+    assert post(synced, url, {"question": "?"}).status_code == 202
+    entry = wait_idle(synced, url)["entries"][-1]
+    assert (entry["backend"], entry["model"]) == ("OpenCode", "기본 모델")
+    assert entry["error"].startswith("OpenCode가 답을 제출하지 않고")
+    for secret in ("://", "10.1.2.3", "sk-abc123"):
+        assert secret not in json.dumps(entry)
+
+
+def test_a_failed_test_over_the_api_is_redacted(synced, fake_cli):
+    use_opencode(synced)
+    fake_cli.mode("noisy")
+    assert post(synced, "/api/settings/test").status_code == 202
+    found = wait_test(synced)
+    assert not found["result"]["ok"] and "P3" in found["report"]
+    shown = synced.get("/api/settings/test").text
+    for secret in ("://", "10.1.2.3", "sk-abc123", str(Path.home())):
+        assert secret not in shown
+
+
+def test_cancelling_a_question_kills_the_group(synced, fake_cli):
+    url = "/api/projects/shop/chat"
+    pass_test(synced)
+    fake_cli.mode("hang")
+    assert post(synced, url, {"question": "느린 질문"}).status_code == 202
+    for _ in range(200):
+        if fake_cli.pids():
+            break
+        time.sleep(0.1)
+    assert synced.get(url).json()["running"]["started_at"]
+    assert post(synced, url + "/cancel").json() == {"cancelled": True}
+    assert wait_idle(synced, url)["entries"][-1]["error"] == "중지했습니다."
+    assert all(gone(pid) for pid in fake_cli.pids())
+
+
+def test_a_running_test_blocks_and_can_be_cancelled(synced, fake_cli):
+    use_opencode(synced)
+    fake_cli.mode("hang")
+    assert post(synced, "/api/settings/test").status_code == 202
+    try:
+        for _ in range(200):
+            if fake_cli.pids():
+                break
+            time.sleep(0.1)
+        for reply in (post(synced, "/api/settings/test"), post(synced, "/api/settings", {}, method="PUT"),
+                      post(synced, "/api/projects/shop/chat", {"question": "?"})):
+            assert (reply.status_code, reply.json()["code"]) == (409, "busy")
+        assert [s["state"] for s in synced.get("/api/settings/test").json()["steps"]][:3] == ["ok", "ok", "run"]
+    finally:
+        assert post(synced, "/api/settings/test/cancel").json() == {"cancelled": True}
+    found = synced.get("/api/settings/test").json()
+    assert not found["running"] and found["error"] == "중지했습니다." and found["result"] is None
+    assert [s["state"] for s in found["steps"]] == ["ok", "ok", "skip", "skip"]
+    assert all(gone(pid) for pid in fake_cli.pids())
+    assert backends.load_settings()[0]["proofs"] == []
+
+
+def test_closing_the_server_stops_a_running_test(tmp_path, fake_cli):
+    fake_cli.mode("hang")
+    with client(tmp_path / "ws") as c:
+        use_opencode(c)
+        assert post(c, "/api/settings/test").status_code == 202
+        for _ in range(200):
+            if fake_cli.pids():
+                break
+            time.sleep(0.1)
+    assert all(gone(pid) for pid in fake_cli.pids())

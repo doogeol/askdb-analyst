@@ -91,8 +91,13 @@ def grade(project: Project, case: dict, answer) -> tuple[bool, str]:
 
 
 def run(project: Project, repeat: int = 1) -> bool:
+    from . import backends
     from .agent import analyst
 
+    _, choice, status = backends.current()
+    if not status["ready"]:
+        raise SystemExit(status["reason"])
+    print("연결: {} · {}".format(*backends.labels(choice)))
     cases = [c for c in load_cases(project) for _ in range(repeat)]
     records = []
     pending = iter(cases)
@@ -100,7 +105,8 @@ def run(project: Project, repeat: int = 1) -> bool:
     def on_answer(question, answer):
         case = next(pending)
         passed, note = grade(project, case, answer)
-        records.append({"id": case["id"], "passed": passed, "note": note or "",
+        records.append({"id": case["id"], "backend": answer.backend, "model": answer.model,
+                        "passed": passed, "note": note or "",
                         "queries": len(answer.queries), "input_tokens": answer.input_tokens,
                         "output_tokens": answer.output_tokens, "sql": answer.sql,
                         "answer": answer.text})

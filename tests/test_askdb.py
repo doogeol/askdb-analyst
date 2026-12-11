@@ -17,13 +17,15 @@ import duckdb
 import httpx2
 import openpyxl
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
-from askdb import evals, sources
+from askdb import agent, cli, evals, sources
 from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
 from askdb.db import QueryError, run_query
 from askdb.ingest import redact, redact_sql, sensitive_column
+from askdb.mcp_server import build_server
 from askdb.model import sync
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
@@ -276,6 +278,11 @@ def test_result_comparison():
     assert not evals.same_result(gold, {"columns": ["m", "v"], "rows": [["a", 2], ["b", 1]]})
 
 
+def use_claude_api(monkeypatch):
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
+    monkeypatch.setattr(agent, "credentials_ready", lambda: True)
+
+
 def test_agent_loop_over_real_mcp_server(project, monkeypatch):
     """Scripted model, real MCP subprocess, real database."""
     import anthropic
@@ -303,6 +310,7 @@ def test_agent_loop_over_real_mcp_server(project, monkeypatch):
                 input_tokens=1, output_tokens=1, cache_read_input_tokens=0,
                 cache_creation_input_tokens=0))
 
+    use_claude_api(monkeypatch)
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: NS(beta=NS(messages=Messages())))
     got = []
     asyncio.run(analyst(project, ["월 매출?"], lambda _, a: got.append(a)))
@@ -345,6 +353,7 @@ def test_chat_history_carries_only_a_digest(project, monkeypatch):
                 input_tokens=1, output_tokens=1, cache_read_input_tokens=0,
                 cache_creation_input_tokens=0))
 
+    use_claude_api(monkeypatch)
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: NS(beta=NS(messages=Messages())))
     asyncio.run(analyst(project, ["질문1", "질문2"], lambda *_: None))
     second = seen[2]
@@ -592,3 +601,55 @@ def test_parallel_tool_calls_over_mcp(project):
 
     for reply in asyncio.run(run()):
         assert not reply.is_error, reply.content[0].text
+
+
+# --- the MCP server's two modes ---------------------------------------------------------------
+
+def tools_of(server):
+    return {t.name: t for t in asyncio.run(server.list_tools())}
+
+
+def test_mcp_without_trace_is_one_tool(project):
+    tools = tools_of(build_server(project))
+    assert list(tools) == ["run_sql"]
+    schema = tools["run_sql"].input_schema
+    assert list(schema["properties"]) == ["sql", "max_rows"] and schema["required"] == ["sql"]
+    assert schema["properties"]["max_rows"]["default"] == 200
+
+
+def test_mcp_trace_records_queries_and_reports(project, tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    trace.touch()
+    server = build_server(project, trace)
+    tools = tools_of(server)
+    assert list(tools) == ["run_sql", "report"]
+    assert tools["run_sql"].input_schema == tools_of(build_server(project))["run_sql"].input_schema
+    schema = tools["report"].input_schema
+    assert schema["required"] == ["answer"]
+    chart = schema["$defs"]["Chart"]
+    assert chart["properties"]["type"]["enum"] == ["bar", "line"]
+    assert set(chart["required"]) == {"type", "title", "x", "y"}
+
+    def call(name, args):
+        return asyncio.run(server.call_tool(name, args))
+
+    def lines():
+        return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+
+    call("run_sql", {"sql": "SELECT '가' AS n"})
+    assert lines() == [{"t": "query", "sql": "SELECT '가' AS n"}]
+    for args in ({"answer": "a", "sql": "SELECT nope"},
+                 {"answer": "a", "sql": "SELECT 1 AS v",
+                  "chart": {"type": "bar", "title": "t", "x": "missing", "y": ["v"]}}):
+        with pytest.raises(ToolError, match="report 실패"):
+            call("report", args)
+    assert len(lines()) == 1
+    call("report", {"answer": "답", "sql": "SELECT 'k' AS k, 1 AS v",
+                    "chart": {"type": "bar", "title": "t", "x": "k", "y": ["v"]}})
+    assert [e["t"] for e in lines()] == ["query", "report"]
+    assert lines()[1]["args"]["answer"] == "답" and "clarification" not in lines()[1]["args"]
+
+
+def test_mcp_trace_file_must_exist(project, tmp_path):
+    with pytest.raises(SystemExit, match="trace 파일이 없습니다"):
+        cli.main(["mcp", str(project.root), "--trace", str(tmp_path / "nope")])
