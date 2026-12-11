@@ -63,6 +63,7 @@ class Project:
         self.sites = self.root / "sites"
         self.artifacts = self.root / "artifacts"
         self.evals = self.root / "evals.yml"
+        self.chats = self.root / "chats"
 
     def init(self) -> None:
         self.models.mkdir(parents=True, exist_ok=True)
@@ -72,7 +73,8 @@ class Project:
             self.overrides.write_text(OVERRIDES_TEMPLATE, encoding="utf-8", newline="\n")
         ignore = self.root / ".gitignore"
         if not ignore.exists():
-            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\n", encoding="utf-8", newline="\n")
+            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\nchats/\n",
+                              encoding="utf-8", newline="\n")
 
     def load(self) -> dict:
         if not self.config_path.exists():
