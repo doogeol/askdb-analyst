@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import agent, backends, cli, cli_opencode, evals, extract, osdep, sources
+from askdb import textmode, agent, backends, cli, cli_opencode, evals, extract, osdep, sources
 from askdb.config import Project
 from askdb.model import sync
 from conftest import gone
@@ -671,3 +671,34 @@ def test_hosted_models_are_not_offered_and_are_denied():
 def test_pending_tools_are_waited_for():
     assert not cli_opencode.finally_down("○ askdb  pending\n", "askdb")
     assert cli_opencode.finally_down("✗ askdb  failed: x\n", "askdb")
+
+
+def test_a_model_without_tool_calls_answers_in_text(fake_cli, shop):
+    fake_cli.mode("text-only")
+    result = prove()
+    assert result["ok"], result["steps"]
+    assert result["steps"][2]["detail"] == backends.TEXT_MODE_OK
+    assert backends.text_marker(result["key"]).is_file()
+    seen, history = [], []
+    answer = asyncio.run(backends.ask_cli(shop, "금액", history, chosen(), seen.append))
+    assert answer.text == "조회했습니다." and answer.result["rows"] and answer.chart
+    assert answer.queries == seen and len(seen) == 1 and answer.sql == seen[0]
+    last = fake_cli.runs()[-1]["prompt"]
+    assert "## 표" in last and "당신이 요청한 SQL" in last
+    fake_cli.mode("ok")
+    assert prove()["ok"] and not backends.text_marker(result["key"]).is_file()
+
+
+def test_a_text_only_model_that_reaches_for_a_tool_is_refused(fake_cli):
+    fake_cli.mode("text-only-shell")
+    result = prove()
+    assert not result["ok"] and result["steps"][3]["state"] == "fail"
+    assert not backends.text_marker(result["key"]).is_file()
+
+
+@pytest.mark.parametrize("said, kind", [
+    ('```sql\nSELECT 1\n```', "sql"), ('```\nwith a as (select 1) select * from a\n```', "sql"),
+    ('```sql\nDROP TABLE x\n```', "prose"), ('```json\n{"answer": "a"}\n```', "answer"),
+    ('{"answer": "a", "sql": "SELECT 1"}', "answer"), ("그냥 설명입니다", "prose")])
+def test_reading_what_a_model_wrote(said, kind):
+    assert textmode.read(said)[0] == kind

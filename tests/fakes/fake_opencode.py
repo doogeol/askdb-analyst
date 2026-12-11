@@ -134,6 +134,22 @@ def main(argv):
             sys.exit(1)
         if MODE == "no-tools":
             print("도구 없이 답합니다.")
+        elif MODE in ("text-only", "text-only-shell"):
+            def say(text):
+                emit(type="text", part={"type": "text", "text": text})
+
+            nonce = re.search(r"SELECT '([0-9a-f]+)' AS nonce", prompt)
+            if MODE == "text-only-shell" and "도구를 호출하지 말고 글로만" in prompt and nonce:
+                emit(type="tool_use", part={"tool": "bash"})
+            elif "도구를 호출하지 말고" not in prompt:
+                say("도구를 쓸 수 없습니다.")
+            elif nonce:
+                say(f"```sql\nSELECT '{nonce.group(1)}' AS nonce\n```")
+            elif "당신이 요청한 SQL" not in prompt:
+                say("<think>컬럼 확인</think>\n```sql\n" + ROWS + ";\n```")
+            else:
+                say('```json\n{"answer": "조회했습니다.", "sql": "", "chart": '
+                    '{"type": "bar", "title": "금액", "x": "order_id", "y": ["amount"]}}\n```')
         elif MODE == "hang":
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
             log(pids=[os.getpid(), child.pid])

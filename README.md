@@ -171,6 +171,9 @@ OpenCode 2.3.2 (macOS)에서 이 컴퓨터 안의 대역 모델로 연결 테스
 `opencode serve` 를 비밀번호가 걸린 127.0.0.1 전용으로 띄워 조회 도구가 연결된 뒤에 묻고, 끝나면 종료합니다.
 OpenCode 의 자체 모델(`opencode/...`)은 쓰지 않습니다.
 
+도구 호출(function calling)을 못 하는 모델도 씁니다. 연결 테스트가 자동으로 판별해, AI 가 SQL 을 글로 답하면
+askdb 가 읽기 전용으로 실행해 결과를 보여 주는 'SQL 답변 방식'으로 바꿉니다.
+
 ## 원격 저장소는 읽기만 합니다
 
 askdb 는 github.com 과 사내 git 서버에 `ls-remote`·`clone`·`fetch` 만 실행합니다. 그 밖의 git 명령은 코드에서 거절하고,

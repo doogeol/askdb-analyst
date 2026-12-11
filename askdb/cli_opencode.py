@@ -123,6 +123,9 @@ def parse_event(line: str) -> dict | None:
         return None
     if not isinstance(event, dict):
         return None
+    if event.get("type") == "text" and isinstance(event.get("part"), dict):
+        text = event["part"].get("text")
+        return {"text": text} if isinstance(text, str) else None
     if "tool" in str(event.get("type", "")).lower():
         part = event.get("part")
         names = (event.get("tool"), event.get("name"), part.get("tool") if isinstance(part, dict) else None)
