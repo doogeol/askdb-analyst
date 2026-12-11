@@ -127,6 +127,40 @@ def matches(rel: str, name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in patterns)
 
 
+TAG = re.compile(r"(/?)(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)")
+
+
+def tags(xml: str):
+    """(closing, local_name, self_closing, text_after) per tag. Linear: one split, one anchored match per piece."""
+    for piece in xml.split("<")[1:]:
+        tag, found, text = piece.partition(">")
+        if not found:
+            return  # unterminated tag: stop
+        m = TAG.match(tag)
+        if m:  # comments, <?xml …?>, <!…> are skipped
+            yield m[1] == "/", m[2], tag.endswith("/"), text
+
+
+def office_lines(xml: str) -> list[str]:
+    """Text of w:t / a:t runs; </…:p> ends a line; tab -> \t, br/cr -> \n; entities unescaped."""
+    lines, line, inside = [], [], False
+    for closing, name, empty, text in tags(xml):
+        if name == "t":
+            inside = not closing and not empty
+        elif not closing and name == "tab":
+            line.append("\t")
+        elif not closing and name in ("br", "cr"):
+            line.append("\n")
+        elif closing and name == "p":
+            lines.append(html.unescape("".join(line)))
+            line = []
+        if inside:
+            line.append(text)
+    if line:
+        lines.append(html.unescape("".join(line)))
+    return lines
+
+
 def office_text(path: Path) -> str | None:
     """Plain text of a docx or pptx; None if its XML is too large to unpack."""
     docx = path.suffix.lower() == ".docx"
@@ -143,12 +177,10 @@ def office_text(path: Path) -> str | None:
         for number, info in members:
             xml = archive.read(info).decode("utf-8", "replace")
             if docx:
-                parts.append(html.unescape(re.sub(r"<[^>]+>", "", xml.replace("</w:p>", "\n"))))
+                parts.append("\n".join(office_lines(xml)))
             else:
-                lines = ("".join(re.findall(r"<a:t(?:\s[^>]*)?>([^<]*)</a:t>", paragraph))
-                         for paragraph in xml.split("</a:p>"))
                 parts.append("\n".join([f"## 슬라이드 {number}",
-                                        *(html.unescape(line) for line in lines if line)]))
+                                        *(line for line in office_lines(xml) if line)]))
     return "\n".join(parts)[:MAX_TEXT]
 
 

@@ -23,7 +23,7 @@ from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
 from askdb.db import QueryError, run_query
-from askdb.ingest import redact, redact_sql, sensitive_column
+from askdb.ingest import office_lines, redact, redact_sql, sensitive_column
 from askdb.model import sync
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
@@ -500,6 +500,19 @@ def test_docx_and_pptx_text(tmp_path):
     skipped = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
     assert skipped["c.docx"] == "압축 해제 크기 초과" and skipped["d.docx"].startswith("읽기 실패")
     assert skipped["a.docx:2"] == "비밀값 가림 1줄"
+
+
+def test_office_xml_is_linear():
+    hostile = ["<" * 2_000_000, "<a:t " * 400_000, "<w:t>" * 400_000, "<" + "a" * 2_000_000,
+               "<w:t>" + "&amp;" * 400_000]
+    for xml in hostile:
+        started = time.perf_counter()
+        office_lines(xml)
+        assert time.perf_counter() - started < 2, xml[:20]
+    xml = ('<w:p><w:r><w:t>a</w:t><w:tab/><w:t xml:space="preserve">b</w:t><w:br/><w:t>c</w:t></w:r>'
+           "<w:del><w:r><w:delText>gone</w:delText></w:r></w:del>"
+           "<w:r><w:instrText>HYPERLINK x</w:instrText></w:r></w:p>")
+    assert office_lines(xml) == ["a\tb\nc"]
 
 
 def test_cloned_repository_and_odd_file_names(tmp_path):
