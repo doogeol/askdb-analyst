@@ -310,6 +310,15 @@ def test_hang_is_stopped_with_the_whole_group(fake_cli, shop, no_leftovers, monk
     assert backends.current()[2]["ready"]  # slow is not a violation
 
 
+def test_an_error_from_a_program_that_does_not_end_is_still_shown(fake_cli, shop, no_leftovers, monkeypatch):
+    assert prove()["ok"]
+    fake_cli.mode("error-hang")
+    monkeypatch.setattr(backends, "ERROR_QUIET", 1)
+    with pytest.raises(backends.BackendError, match="OpenCode가 오류를 알렸습니다: upstream 504"):
+        ask(shop)
+    assert backends.current()[2]["ready"]
+
+
 @pytest.mark.parametrize("mode, message", [
     ("other-tool", "OpenCode가 허용되지 않은 도구(bash)을(를) 써서 중단했습니다. 연결 테스트를 다시 실행하세요."),
     ("writes-file", "OpenCode가 작업 폴더에 파일을 만들어 중단했습니다. 연결 테스트를 다시 실행하세요."),

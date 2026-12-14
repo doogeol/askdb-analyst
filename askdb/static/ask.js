@@ -51,6 +51,7 @@ const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp c
 const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
 const UNREAD = ["uploading", "reading", "stalled"];  // a question waits for these
 const READING = "파일을 읽는 중입니다";
+const QUIET = 180;  // seconds in one step before the person is told what is being waited for
 const STALLED = "읽지 못한 첨부 파일이 있습니다. 다시 읽거나 첨부에서 빼세요.";
 const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장되어 다음 질문에도 쓰입니다. 원본 파일은 AI로 보내지 않습니다.";
 const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
@@ -1172,6 +1173,8 @@ function workingPending(item) {
   const time = h("p", { class: "steps-time" });
   const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
     h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
+  const waited = h("span", null);
+  const quiet = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"), waited);
   const bar = h("progress", { max: "100", value: "0", "aria-label": "예상 시간 대비 진행", hidden: true });
   const live = h("p", { class: "sr", "aria-live": "polite" });
   const elapsed = h("span", { class: "steps-clock" });
@@ -1179,9 +1182,10 @@ function workingPending(item) {
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
         h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
-      list, box, bar, time, over,
+      list, box, bar, time, over, quiet,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
-  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, bar, live, elapsed };
+  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, quiet, waited, bar, live,
+    elapsed };
 }
 
 function paintPending() {
@@ -1259,6 +1263,14 @@ function tickPending() {
   time.textContent = lines.join("\n");
   clockNode.textContent = started ? clock(elapsed) : "";
   overLine.hidden = !over;
+  // Nothing ends a question by itself: after a long quiet step, say what it waits for and how to stop.
+  const since = item.phases?.length ? (now - Date.parse(item.phases[item.phases.length - 1][1])) / 1000 : 0;
+  pending.quiet.hidden = since < QUIET || !["model", "query"].includes(item.phase);
+  if (!pending.quiet.hidden) {
+    const what = item.phase === "model" ? "AI 모델의 응답" : "조회 결과를 받은 AI 모델의 다음 응답";
+    pending.waited.textContent = `${Math.floor(since / 60)}분째 ${what}을 기다리고 있습니다. 모델이 오래 걸리는 중일 수도, `
+      + "연결이 멈췄을 수도 있습니다. 중지를 누르고 다시 물을 수 있습니다.";
+  }
   bar.hidden = !measured;
   if (measured) bar.value = Math.min(100, Math.round((elapsed / estimate.p80) * 100));
   bar.classList.toggle("over", over);

@@ -1129,6 +1129,9 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
 
 MCP_WAIT = 30  # seconds for a freshly started server to connect askdb's tools
 SERVER_GONE_WAIT = 5  # seconds a run is given to end by itself after its server process has ended
+# A run that reported an error and then says nothing for this long is over: without a time limit a
+# program that stays alive would keep the error from ever being shown.
+ERROR_QUIET = 60
 SERVER_GONE = "OpenCode 서버가 답하는 중에 종료됐습니다."
 
 
@@ -1380,6 +1383,8 @@ class Session:
                         if now - died >= SERVER_GONE_WAIT:
                             run.error = run.error or gone
                             break
+                    elif run.error is not None and now - last >= ERROR_QUIET:
+                        break
                     elif timeout is not None and now - started >= timeout or idle is not None and now - last >= idle:
                         run.timed_out = True
                         run.limit = timeout if timeout is not None and now - started >= timeout else idle

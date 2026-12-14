@@ -274,6 +274,9 @@ def main(argv):
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
             log(pids=[os.getpid(), child.pid])
             time.sleep(300)
+        elif MODE == "error-hang":  # says what went wrong and does not end
+            emit(type="error", error={"type": "provider.api", "message": "upstream 504"})
+            time.sleep(300)
         elif MODE == "other-tool":
             emit(type="tool_use", part={"tool": "bash"})
             time.sleep(300)
