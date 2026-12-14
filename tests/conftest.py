@@ -154,6 +154,20 @@ class Streams:
 
 
 @pytest.fixture(autouse=True)
+def no_dialogs(monkeypatch):
+    """No test may open a message box: on Windows it waits for a click that nobody can give. A test
+    that expects one replaces `ask_box` itself."""
+    asked = []
+
+    def refuse(text, *args, **kwargs):
+        asked.append(text)
+        raise AssertionError(f"a message box would have opened: {text}")
+    monkeypatch.setattr(osdep, "ask_box", refuse)
+    yield
+    assert not asked, f"a message box would have opened: {asked[0]}"
+
+
+@pytest.fixture(autouse=True)
 def no_sign_in_entry(tmp_path, monkeypatch):
     """No test may make this machine start anything at sign-in: both ways there are replaced."""
     stored = {}
