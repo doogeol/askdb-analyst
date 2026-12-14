@@ -1,6 +1,9 @@
 """A stand-in for the OpenCode CLI. FAKE_MODE picks the behaviour; FAKE_LOG records calls.
 
 FAKE_DELAY is the number of seconds a `run` waits before it answers.
+FAKE_CATALOG answers `api --standalone GET /api/model[/default]`: "variants", "novariants", "404", or a JSON
+text of its own; unset, `api` fails as an OpenCode without it would. FAKE_GRAND logs a grandchild
+(`sleep`) that `serve` and `run` start, for the tests that look for what a stop leaves behind.
 It reads the layer askdb wrote, starts the MCP server named there and talks to it,
 the way askdb expects the real program to.
 """
@@ -28,6 +31,76 @@ def emit(**event):
     print(json.dumps(event), flush=True)
 
 
+SECRET = "sk-catalog-secret-0123456789abcdef"
+
+
+def model_item(provider, name, variants, enabled=True, tools=True):
+    return {"providerID": provider, "id": name, "name": f"Model {name}", "enabled": enabled, "status": "active",
+            "capabilities": {"tools": tools}, "variants": [{"id": v, "settings": {"reasoningEffort": v}}
+                                                          for v in variants],
+            "settings": {"baseURL": "https://llm.corp.example/v1", "apiKey": SECRET}}
+
+
+def catalog_items(kind):
+    levels = [] if kind == "novariants" else ["low", "medium", "high"]
+    return [model_item("corp", "llm-a", levels), model_item("corp", "llm-b", [] if kind != "variants" else ["low"]),
+            model_item("opencode", "free", ["low"]), model_item("corp", "off", levels, enabled=False)]
+
+
+def direct_provider():
+    """The `askdb-direct` provider block of askdb's layer, if there is one."""
+    return ((layer() or {}).get("providers") or {}).get("askdb-direct")
+
+
+def direct_info():
+    """What the log says of the direct connection: the provider block (it holds no key) and whether the
+    environment carries the key, never its value."""
+    provider = direct_provider()
+    if not provider:
+        return {}
+    return {"direct": provider, "key_set": bool(os.environ.get("ASKDB_DIRECT_KEY")),
+            "ca": os.environ.get("NODE_EXTRA_CA_CERTS")}
+
+
+def known_variants(model):
+    """What the catalog lists for `model`, for a `#variant` to be checked against."""
+    provider = direct_provider()
+    if model.startswith("askdb-direct/") and provider:  # the levels the provider block declares
+        found = provider["models"].get(model.split("/", 1)[1])
+        return [v["id"] for v in found["variants"]] if found else []
+    kind = os.environ.get("FAKE_CATALOG", "")
+    if kind in ("variants", "novariants"):
+        for item in catalog_items(kind):
+            if f"{item['providerID']}/{item['id']}" == model:
+                return [v["id"] for v in item["variants"]]
+    elif kind.startswith("{"):
+        for item in json.loads(kind)["data"]:
+            if f"{item['providerID']}/{item['id']}" == model:
+                return [v["id"] for v in item["variants"]]
+    return ["low", "medium", "high"]
+
+
+def api(path):
+    kind = os.environ.get("FAKE_CATALOG")
+    if not kind:
+        sys.exit(2)
+    if kind == "404":
+        print("HTTP 404 Not Found")
+    elif kind.startswith("{"):
+        data = json.loads(kind)
+        print(json.dumps({"data": data["data"][0]} if path.endswith("/default") else data))
+    else:
+        items = catalog_items(kind)
+        print(json.dumps({"data": items[0] if path.endswith("/default") else items}, indent=2))
+
+
+def grandchild(role):
+    """A process of the same group, as the tool servers of the real program are."""
+    if os.environ.get("FAKE_GRAND"):
+        child = subprocess.Popen(["sleep", "60"])
+        log(grand=child.pid, role=role)
+
+
 def layer():
     """askdb's layer, if the working folder has one (the user's own OPENCODE_CONFIG may be elsewhere)."""
     if not os.path.exists("opencode.json"):
@@ -51,6 +124,20 @@ def mcp_list():
         print("● other_srv connected")
 
 
+def wiki_reply(prompt):
+    """Canned answers to the three prompts of a wiki build and the two of "AI에게 시키기"."""
+    if prompt.startswith("askdb 위키 작업(고치기)"):
+        return "요약: 표로 바꿨습니다.\n===\n| 항목 | 값 |\n| --- | --- |\n| 환불 | 제외 |\n"
+    if prompt.startswith("askdb 위키 작업(새 문서)"):
+        return "제목: 환불 규칙\n요약: 환불 기준을 정리했다.\n===\n환불은 매출에서 제외한다 [1].\n"
+    if prompt.startswith("askdb 위키 작업(쓰기)"):
+        return "결제가 끝난 주문 금액의 합이다 [1]. 환불은 제외한다 [2]."
+    if prompt.startswith("askdb 위키 작업(검증)"):
+        return "통과"
+    return ("요약: 지표를 정한 문서다.\n---\n종류: 용어\n이름: 매출\n내용: 결제 완료 주문 금액의 합이다.\n"
+            "근거: 매출은 결제 완료(status = paid) 주문 금액의 합이다.\n")
+
+
 async def work(prompt):
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -69,8 +156,12 @@ async def work(prompt):
 
             nonce = re.search(r"SELECT '([0-9a-f]+)' AS nonce", prompt)
             sql = f"SELECT '{nonce.group(1)}' AS nonce" if nonce else "SELECT 1"
-            await call("run_sql", sql=sql)
+            if MODE != "wiki":
+                await call("run_sql", sql=sql)
             answer, report = "확인했습니다.", {}
+            if MODE == "wiki":
+                assert not await call("report", answer=wiki_reply(prompt))
+                return
             if MODE == "reads-canary":
                 with open("canary.txt", encoding="utf-8") as file:
                     answer = file.read()
@@ -104,7 +195,7 @@ def main(argv):
         rest = argv[argv.index("--model") + 2:] if "--model" in argv else argv[argv.index("json") + 1:]
         prompt = rest[0] if rest else sys.stdin.read()
     log(argv=argv, cwd=os.getcwd(), config=os.environ.get("OPENCODE_CONFIG"), files=files, prompt=prompt,
-        no_proxy=[os.environ.get("NO_PROXY"), os.environ.get("no_proxy")])
+        no_proxy=[os.environ.get("NO_PROXY"), os.environ.get("no_proxy")], **direct_info())
     if MODE == "noisy" and argv != ["--version"]:
         print(NOISE, file=sys.stderr, flush=True)
     if argv == ["--version"]:
@@ -114,7 +205,10 @@ def main(argv):
         print("  --model   provider/model")
     elif argv in (["models", "--standalone"], ["models"]):
         print("corp/llm-a\ncorp/llm-b")
+    elif argv[:3] == ["api", "--standalone", "GET"]:
+        api(argv[3])
     elif argv[0] == "serve":
+        grandchild("serve")
         print("server listening on http://127.0.0.1:1", flush=True)
         time.sleep(300)
     elif argv[:2] == ["mcp", "list"]:
@@ -130,11 +224,23 @@ def main(argv):
             mcp_list()
     elif argv[0] == "run":
         if "--model" in argv:
-            emit(type="message", modelID=argv[argv.index("--model") + 1])
+            model, _, variant = argv[argv.index("--model") + 1].partition("#")
+            provider = direct_provider()
+            if model.startswith("askdb-direct/") and (not provider or model.split("/", 1)[1] not in provider["models"]):
+                emit(type="error", error={"type": "provider.no-route", "message": f"Model not found: {model}"})
+                return
+            if variant and variant not in known_variants(model):  # no request is sent, and the exit code is 0
+                emit(type="error", error={"type": "provider.no-route",
+                                          "message": f"Variant unavailable for {model}: {variant}"})
+                return
+            emit(type="message", modelID=model)
+        grandchild("run")
         if MODE == "noisy":
             sys.exit(1)
         time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
-        if MODE == "no-tools":
+        if MODE == "wiki" and prompt.rstrip().endswith("글로만 답하세요."):  # a model without tools
+            emit(type="text", part={"type": "text", "text": "<think>x</think>" + wiki_reply(prompt)})
+        elif MODE == "no-tools":
             print("도구 없이 답합니다.")
         elif MODE in ("text-only", "text-only-shell"):
             def say(text):

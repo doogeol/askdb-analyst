@@ -14,7 +14,7 @@ STARTING = """askdb 를 시작합니다. 잠시 후 askdb 창이 열립니다.
 - 사용하는 동안 이 창을 닫지 마세요.
 - 끝내려면 이 창을 닫거나 Ctrl+C 를 누르세요.
 - 창이 열리지 않으면 아래에 표시되는 주소를 복사해 여세요.
-- 프로젝트 저장 위치: {workspace}
+- 프로젝트 저장 위치: {workspace} ({how})
 """
 FAILED = "\naskdb 를 시작하지 못했습니다."
 SEND = "이 창의 내용을 그대로 복사해 담당자에게 보내 주세요."
@@ -32,12 +32,13 @@ def wait_for_enter() -> None:
 def main() -> None:
     try:
         osdep.utf8_output()
-        workspace = osdep.data_home() / "projects"
-        print(STARTING.format(workspace=workspace), flush=True)
-        workspace.mkdir(parents=True, exist_ok=True)
+        from . import location
+
+        place = location.resolve(None, True)  # only to say where; `serve` resolves again and prepares it
+        print(STARTING.format(workspace=place.path, how=place.how), flush=True)
         from .web import serve
 
-        serve(workspace, window="app")
+        serve(None, window="app")
     except KeyboardInterrupt:  # Ctrl+C while still starting
         return
     except SystemExit as exc:  # a message meant for the user

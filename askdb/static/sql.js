@@ -1,11 +1,11 @@
 // SQL: browse what the warehouse holds and read it with one SELECT.
-import { h, icon, fill, btn, busy, callout, codeBlock, dataTable, emptyState, num, openDialog, skeleton,
+import { h, icon, fill, btn, busy, callout, codeBlock, dataTable, emptyState, num, openDialog, searchBox, skeleton,
   tableButtons, viewhead } from "./ui.js";
 
 const GROUPS = { model: "분석용", raw: "원본", docs: "문서", agents: "안내" };
 const PLACEHOLDER = "SELECT * FROM agents.root ORDER BY ord";
 
-let app, root, body, grid, editor, run, output, side, stamp = null, tables = null, tablesError = null;
+let app, root, body, grid, editor, run, output, side, took, stamp = null, tables = null, tablesError = null;
 let result = null, term = "", sheet = null, scrolled = 0;
 let head = null, headFor = "";
 const openGroups = new Set(["model"]), openTables = new Set(), columns = new Map();
@@ -18,13 +18,15 @@ export function init(given) {
     onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); execute(); } } });
   run = btn("실행", execute, { kind: "primary", attrs: { "data-key": "run" } });
   const browse = btn("테이블 보기", openSheet, { glyph: "table", attrs: { "data-key": "browse" } });
-  const hint = h("span", { class: "small muted" }, "⌘/Ctrl + Enter");
+  const hint = h("span", { class: "help sqlnote" }, h("kbd", null, "⌘/Ctrl + Enter"), "로 실행합니다. 읽기 전용이며 SELECT 문 하나를 실행합니다.");
+  took = h("span", { class: "help num sqltime", role: "status" });
   output = h("div", { class: "sqlresult", "aria-live": "polite" });
+  fill(output, nothingYet());
   side = browserParts();
   grid = h("div", { class: "sqlgrid" },
-    h("aside", { class: "card schema", "aria-label": "테이블" }, h("h2", null, "테이블"), side.search, side.tree),
-    h("div", { class: "sqlmain" }, h("p", { class: "help" }, "읽기 전용입니다. SELECT 문 하나를 실행합니다."), editor,
-      h("div", { class: "row" }, browse, hint), output));
+    h("aside", { class: "schema", "aria-label": "테이블" }, h("h2", null, "테이블"), side.search, side.tree),
+    h("div", { class: "sqlmain" }, editor,
+      h("div", { class: "sqlbar" }, run, browse, hint, took), output));
   body = h("div", { class: "view" });
   root.append(body);
   const phone = new MutationObserver(arrange);
@@ -32,8 +34,6 @@ export function init(given) {
   function arrange() {
     const app_ = document.documentElement.getAttribute("data-mode") === "app";
     browse.hidden = !app_;
-    hint.hidden = app_;
-    browse.classList.toggle("grow", app_);
     editor.rows = app_ ? 6 : 8;
     if (!app_) sheet?.close();
   }
@@ -43,13 +43,15 @@ export function init(given) {
 export function reset() {
   stamp = tables = tablesError = result = null;
   term = "";
+  took.textContent = "";
   openGroups.clear();
   openGroups.add("model");
   openTables.clear();
   columns.clear();
   editor.value = "";
-  side.search.querySelector("input").value = "";
-  fill(output);
+  side.search.input.value = "";
+  side.search.input.dispatchEvent(new Event("input"));
+  fill(output, nothingYet());
 }
 
 export function load(text) { editor.value = text; }
@@ -61,7 +63,7 @@ function paintHead() {
   const wanted = `${app.state.mode} ${app.state.id}`;
   if (wanted === headFor) return;
   headFor = wanted;
-  const next = viewhead({ title: "SQL", actions: [run] });
+  const next = viewhead({ title: "SQL", crumbs: ["설정"] });
   if (head) head.replaceWith(next);
   else root.prepend(next);
   head = next;
@@ -102,27 +104,29 @@ async function execute() {
   });
 }
 
+// Before the first run the area says what will be there.
+const nothingYet = () => emptyState({ glyph: "table", title: "쿼리를 실행하면 결과가 여기에 표시됩니다" });
+
 function paintResult() {
-  if (!result) { fill(output); return; }
+  if (!result) { fill(output, nothingYet()); return; }
   if (result.error) {
+    took.textContent = "";
     fill(output, callout("crit", codeBlock(result.error.message, { cls: "pre" }), { head: "SQL을 실행하지 못했습니다" }));
     return;
   }
-  const count = result.truncated ? `${num(result.rows.length)}행까지만 표시합니다` : `${num(result.rows.length)}행`;
+  took.textContent = `${result.seconds.toFixed(2)}초`;
   fill(output,
-    result.rows.length ? dataTable(result, { key: "sql-table", label: "SQL 결과", footer: false })
-      : h("div", { class: "card pad muted" }, "결과가 없습니다 (0행)"),
-    h("div", { class: "row" }, h("span", { class: "small muted num grow" }, `${count} · ${result.seconds.toFixed(2)}초`),
-      result.rows.length > 0 && tableButtons(result, "askdb-query", "sql")));
+    result.rows.length ? dataTable(result, { key: "sql-table", label: "SQL 결과", actions: tableButtons(result, "askdb-query", "sql") })
+      : h("div", { class: "card pad muted" }, "결과가 없습니다 (0행)"));
 }
 
 // --- the table browser --------------------------------------------------------------------------
 
 function browserParts() {
   const tree = h("div", { class: "tree", "data-scroll": "tree" });
-  const input = h("input", { type: "text", "aria-label": "테이블·컬럼 찾기", placeholder: "테이블·컬럼 찾기", autocomplete: "off",
-    spellcheck: "false", value: term, oninput: (e) => { term = e.target.value; paintTree(tree); } });
-  return { tree, search: h("div", { class: "searchbox" }, icon("search"), input) };
+  const search = searchBox({ label: "테이블·컬럼 찾기", placeholder: "테이블·컬럼 찾기", value: term,
+    oninput: (value) => { term = value; paintTree(tree); } });
+  return { tree, search };
 }
 
 function openSheet() {
@@ -214,7 +218,8 @@ function paintTree(tree) {
     const opened = needle !== "" || openGroups.has(schema);
     parts.push(h("button", { type: "button", class: "group-head", "aria-expanded": String(opened), "data-key": `g-${schema}`,
       onclick: () => { if (openGroups.has(schema)) openGroups.delete(schema); else openGroups.add(schema); repaintTrees(); } },
-    icon("chev"), `${GROUPS[schema] || schema}${GROUPS[schema] ? ` (${schema})` : ""} ${found.length}`));
+    icon("chev-down", "s14"), h("span", { class: "grow" }, `${GROUPS[schema] || schema}${GROUPS[schema] ? ` (${schema})` : ""}`),
+    h("span", { class: "count" }, String(found.length))));
     if (opened) parts.push(...found.map(tableRow));
   }
   if (tables.truncated) parts.push(h("p", { class: "help" }, "테이블이 많아 일부만 보입니다."));
@@ -222,19 +227,28 @@ function paintTree(tree) {
   fill(tree, parts);
 }
 
+const TAIL = 10;  // characters of a technical name that stay visible when its middle is cut
+
 function tableRow({ schema, table, name, info, friendly }) {
   const opened = openTables.has(name);
   const row = h("button", { type: "button", class: "trow", "aria-expanded": String(opened), "data-key": `t-${name}`,
+    title: friendly === table ? name : `${friendly}\n${name}`,
     onclick: () => {
       if (openTables.has(name)) openTables.delete(name);
       else { openTables.add(name); if (!columns.has(name)) loadColumns(name); }
       repaintTrees();
     } },
-  icon("chev"), h("span", { class: "tname" }, friendly, h("small", { lang: "en", translate: "no" }, table)),
+  icon("chev-down", "s14"),
+  // two lines: what the table is (one line, an ellipsis) and its technical name with the middle cut, so that the
+  // names which differ only in their last characters (월별 files of one kind) stay apart
+  h("span", { class: "tname" }, h("span", { class: "tn-main" }, friendly),
+    h("span", { class: "tn-tech", lang: "en", translate: "no" },
+      h("span", { class: "tn-head" }, table.slice(0, Math.max(0, table.length - TAIL))), h("span", { class: "tn-tail" }, table.slice(-TAIL)))),
   info && info.row_count !== null && h("span", { class: "rows" }, `${num(info.row_count)}행`));
   if (!opened) return row;
   const known = columns.get(name);
   return [row, h("div", { class: "detail" },
+    h("p", { class: "mono tech", lang: "en", translate: "no" }, name),
     info?.description && h("p", null, info.description),
     info?.grain && h("p", { class: "muted" }, `한 줄 = ${info.grain}`),
     btn("미리 보기", () => preview(schema, table), { kind: "small", attrs: { "data-key": `p-${name}` } }),

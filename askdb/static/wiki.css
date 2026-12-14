@@ -1,0 +1,254 @@
+/* The wiki (wiki.js), design 6.4: a list pane of 300, the page at 720 with the measure of prose. */
+.wk-body{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column}
+.wk-body>.skel,.wk-body>.stack{margin:var(--sp-4)}
+.wk-pad{flex:1;min-height:0;overflow:auto;padding:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-2)}
+.wk-pad>.empty .wk-card,.wk-pad>.empty .callout{width:100%;text-align:left}
+.wk{flex:1;min-height:0;display:grid;grid-template-columns:300px minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+
+/* the list; on the desktop it stands in the sidebar */
+.wk.pn-away{grid-template-columns:minmax(0,1fr)}
+.pn .wk-side{flex:1;padding:var(--sp-2);border-right:0;border-top:0}
+.wk-side[hidden],.wk-side.unused>:is(.search,.wk-filter,.wk-adds){display:none}
+.wk-side{display:flex;flex-direction:column;gap:var(--sp-3);min-height:0;min-width:0;padding:var(--sp-3) var(--pane-x);border-right:1px solid var(--line);background:var(--bg-subtle)}
+.wk-side>.search,.wk-filter{flex:none}
+/* the filter wraps when the pane is very narrow (200 % zoom): no label is cut off */
+.wk-filter{min-width:0}
+.wk-filter .seg{flex-wrap:wrap}
+.wk-filter .seg label{flex:1 1 auto}
+.wk-cardbox{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);max-height:45%;overflow:auto}
+.wk-cardbox:empty{display:none}
+.wk-card{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);font:var(--f-ui)}
+.wk-cardhead{display:flex;align-items:center;gap:var(--sp-2)}
+.wk-cardhead>.wk-stage{flex:1;min-width:0}
+.wk-stage{font-weight:var(--w-med);font-variant-numeric:tabular-nums}
+.wk-elapsed{font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.wk-item{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.wk-list{flex:1;min-height:0;overflow:auto;position:relative;margin-inline:calc(-1 * var(--sp-1));padding-inline:var(--sp-1);scrollbar-gutter:stable}
+.wk-group{display:flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-4) var(--sp-2) var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.wk-group:first-child{padding-top:var(--sp-1)}
+.wk-n{color:var(--ink3);font-variant-numeric:tabular-nums}
+.wk-row{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:var(--row);padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease)}
+.wk-row:hover{background:var(--bg-sunken)}
+.wk-row:active{background:var(--bg-press)}
+.wk-row:focus-visible{outline-offset:-2px}
+.wk-row[aria-current]{background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}
+.wk-row[aria-current]>.chip:not(.good,.warn,.crit,.info){background:var(--bg-raised)}
+.wk-name{flex:1;min-width:0;overflow-wrap:anywhere}
+.wk-row>.chip{flex:none}
+.wk-rejected{display:flex;align-items:center;gap:var(--sp-1)}
+.wk-rejected>.wk-row{flex:1;min-width:0;color:var(--ink2)}
+.wk-rejected>.btn{flex:none}
+.wk-note{padding:var(--sp-1) var(--sp-2)}
+
+/* the page: head, scroll and foot bar keep one left edge, the 720 column centred in the pane */
+.wk-main{position:relative;display:flex;min-width:0;min-height:0}
+.wk-page{--wk-gut:var(--sp-7);--wk-pad:max(var(--wk-gut),calc((100cqw - 720px) / 2));container-type:inline-size;flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.wk-page.editing.split{--wk-pad:var(--wk-gut)}  /* two panes need the width; one pane keeps the reading column, so the head does not move */
+.wk-page>.empty{padding:0 var(--sp-4)}
+.wk-head{flex:none;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-6) var(--wk-pad) var(--sp-4)}
+.wk-head>.btn{align-self:flex-start}
+.wk-title{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);min-width:0}
+.wk-title h2{min-width:0;margin-right:var(--sp-1);font:var(--f-h2);overflow-wrap:anywhere}
+.wk-title h2:focus:not(:focus-visible){outline:none}
+.wk-meta{display:flex;flex-wrap:wrap;gap:0 var(--sp-4);font:var(--f-meta);color:var(--ink2)}
+.wk-meta .mono{font:var(--f-code);color:var(--ink2)}
+.wk-scroll{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direction:column;gap:var(--sp-6);padding:var(--sp-2) var(--wk-pad) var(--sp-8);scrollbar-gutter:stable both-edges}
+.wk-scroll:focus-visible{outline-offset:-2px}
+.wk-scroll>*{flex:none;width:100%}
+
+/* prose at 16/28 with the measure (design 5.3) */
+.wk-prose .md{display:flex;flex-direction:column;gap:var(--sp-4);font:var(--f-chat);color:var(--ink);overflow-wrap:break-word}
+.wk-prose .md>*{min-width:0;margin:0}
+.wk-prose .md>:is(p,ul,ol,blockquote,h1,h2,h3,h4){max-width:var(--measure)}
+.wk-prose .md p{text-wrap:pretty}
+.wk-prose .md :is(h1,h2,h3,h4){margin:var(--sp-4) 0 calc(-1 * var(--sp-1));font-weight:700;letter-spacing:0;text-wrap:balance}
+.wk-prose .md>:first-child{margin-top:0}
+.wk-prose .md h1{font:var(--f-h1)}
+.wk-prose .md h2{font:var(--f-h2)}
+.wk-prose .md h3{font:var(--f-h3)}
+.wk-prose .md h4{font:var(--f-h4)}
+.wk-prose .md :is(ul,ol){padding-left:var(--sp-6)}
+.wk-prose .md li+li{margin-top:var(--sp-1)}
+.wk-prose .md blockquote{padding:0 0 0 var(--sp-4);border-left:3px solid var(--line-btn);color:var(--ink2)}
+.wk-prose .md hr{margin:var(--sp-4) 0;border-top:1px solid var(--line)}
+.wk-prose .md .md-code{font-size:.875em;line-height:inherit;padding:1px 5px}
+
+/* 근거: the rows are the classes of cite.css (as under an answer); only the headings of the page's sections are set here */
+.wk-evidence{min-width:0}
+.wk-proposed>h3,.wk-memo>h3{font:var(--f-h3)}
+.wk-link{display:inline;padding:0;border:0;border-radius:2px;background:transparent;color:var(--accent);font:inherit;text-align:left;text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}
+.wk-link:hover{text-decoration-thickness:2px}
+.wk-link:active{color:var(--accent-ink)}
+.wk-proposed{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border:1px dashed var(--line-strong);border-radius:var(--r-3);background:var(--bg-subtle)}
+
+/* 메모: the part a person writes; a dashed box while it holds nothing yet */
+.wk-memo{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wk-memo.blank{padding:var(--sp-4) var(--sp-5);border:1px dashed var(--line-btn);border-radius:var(--r-3)}
+
+/* the foot bar: 사용 안 함 on the left, 확정 on the right (the editor's foot is in wikiedit.css) */
+.wk-foot{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--sp-2);padding:var(--sp-3) var(--wk-pad);border-top:1px solid var(--line);background:var(--bg)}
+.wk-foot>.wk-away{margin-right:auto}
+
+/* the build dialog */
+.wk-scope{display:flex;flex-direction:column;max-height:240px;overflow:auto}
+.wk-scope .check{min-height:var(--row)}
+.wk-scope-name{flex:1;min-width:0;overflow-wrap:anywhere}
+.wk-scope-n{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-plan{font:var(--f-ui);font-variant-numeric:tabular-nums}
+
+/* narrow: the list, then the page over it with a way back */
+:root[data-mode=app] .wk-page{--wk-gut:var(--sp-6)}
+:root[data-mode=app] .wk{display:flex;flex-direction:column}
+:root[data-mode=app] .wk-side{flex:1;border-right:0}
+:root[data-mode=app] .wk-main,:root[data-mode=app] .wk.reading>.wk-side{display:none}
+:root[data-mode=app] .wk.reading>.wk-main{display:flex;flex:1}
+:root[data-mode=app] .wk-head{padding-top:var(--sp-3)}
+:root[data-mode=app] .wk-scroll{gap:var(--sp-5)}
+:root[data-mode=app] .wk-foot>.btn{flex:1 1 auto}
+:root[data-mode=app] .wk-foot>.wk-away{margin-right:0}
+@media (max-width:599px){:root[data-mode=app] .wk-page{--wk-gut:var(--sp-4)}}
+/* a short screen (200 % zoom, a phone on its side, the keyboard up): the page column is the scroller, so the head and the
+   bar scroll away with the text and the foot sticks to the bottom; the text keeps a height it can be used at */
+:root[data-mode=app] .wk-page{overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain}
+:root[data-mode=app] .wk-page>:is(.wk-head,.wk-bar,.wk-info){flex:none}
+:root[data-mode=app] .wk-scroll{flex:1 0 8rem}
+:root[data-mode=app] .wk-foot{position:sticky;bottom:0;z-index:1}
+@media (forced-colors:active){
+.wk-row[aria-current]{outline:2px solid Highlight;outline-offset:-2px}
+.wk-memo.blank,.wk-proposed{border-color:CanvasText}
+}
+
+/* page zoom (design wiki notepad §6): the page's text only; its bars, notices and scrollbars keep their size */
+.wk-read-body,.wk-stage>.md,.wk-stage>.wk-stage-none,.wk-preview>.md,.wk-ed>.wk-editor{zoom:var(--wk-zoom,1)}
+.wk-read-body{display:flex;flex-direction:column;gap:var(--sp-6)}
+.wk-read-body>*{flex:none}
+/* An uploaded HTML document (design wiki html 7.4): askdb's bar, then the framed page. The page inside is the
+   document's own: dark on white in both themes. */
+.wk-html{display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.wk-html-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line);font:var(--f-ui)}
+.wk-html-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:var(--w-med)}
+.wk-html-said{color:var(--ink2)}
+.wk-html-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);margin-left:auto}
+.wk-html-view{position:relative;height:480px;min-height:160px;resize:vertical;overflow:hidden;padding-bottom:var(--sp-3);background:var(--bg-subtle)}
+.wk-html-view>iframe{display:block;width:100%;height:100%;border:0;background:#fff;color-scheme:light}
+.wk-html-shield{position:absolute;inset:0}
+.wk-html-shield[hidden]{display:none}
+.wk-html-hint{margin:0;padding:var(--sp-1) var(--sp-3);border-top:1px solid var(--line);color:var(--ink2);font:var(--f-ui)}
+.wk-html.solo .wk-html-view{height:calc(100dvh / var(--wk-zoom,1) - 420px);min-height:320px}
+dialog.wk-html-window{width:96vw;max-width:96vw;height:92vh;max-height:92vh;padding:0;border:0;background:transparent}
+dialog.wk-html-window>.wk-html{height:100%;background:var(--bg-raised);zoom:1}
+dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;zoom:var(--wk-zoom,1)}
+.wk-zoomcue{position:absolute;top:var(--sp-2);left:50%;translate:-50% 0;z-index:var(--z-pop);margin:0;padding:var(--sp-1) var(--sp-3);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--bg-raised);color:var(--ink);font:var(--f-ui);pointer-events:none}
+.wk-zoomcue[hidden]{display:none}
+.wk-foot-read{align-items:center}
+.wk-foot-read>.wk-count{font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-foot-read>.wk-zoomnow{margin-right:auto}
+:root[data-mode=app] .wk-foot>.wk-zoomnow{flex:none}
+.wk-printonly{display:none}
+
+/* printing a page: its title and its text, nothing of the app around them, at 100 % */
+@media print{
+:root:has(#v-wiki:not([hidden])) :is(.wk-side,.wk-bar,.wk-findbar,.wk-work,.wk-foot,.wk-info,.wk-scrim,.wk-zoomcue,.wk-crumbs,.wk-meta,.wk-title>:not(h2),.wk-head>.btn,.wk-scroll>.wk-notes,.wk-scroll>.callout,#v-wiki>.viewhead){display:none!important}
+:root:has(#v-wiki:not([hidden])) :is(.wk,.wk-body,.wk-main,.wk-page,.wk-scroll,.wk-printonly){display:block!important;position:static!important;height:auto!important;max-height:none!important;overflow:visible!important;container-type:normal!important}
+:root:has(#v-wiki:not([hidden])) :is(.wk-read-body,.wk-printonly){zoom:1}
+:root:has(#v-wiki:not([hidden])) :is(.wk-head,.wk-scroll,.wk-printonly){padding:0}
+:root:has(#v-wiki:not([hidden])) .wk-head{margin-bottom:var(--sp-5)}
+}
+
+/* 노트 공유: the very file in a sandboxed frame, then what goes, changes and is left out */
+.wk-share{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+/* the body of the dialog scrolls; its parts keep their height */
+.wk-share>*{flex:none}
+.wk-share-view{width:100%;height:clamp(220px,38vh,420px);border:1px solid var(--line);border-radius:var(--r-2);background:#fff;color-scheme:normal}
+.wk-share-report{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--sp-1) var(--sp-4);margin:0}
+.wk-share-report dt{color:var(--ink2)}
+.wk-share-report dd{margin:0;overflow-wrap:anywhere}
+.wk-share-file{overflow-wrap:anywhere}
+.wk-share-links{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
+.wk-share-link{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start;min-width:0}
+.wk-share-link p{margin:0}
+.wk-share-addr{border:0;margin:0;padding:0;min-width:0}
+.wk-share-url{overflow-wrap:anywhere;user-select:all}
+/* the sidebar is narrower than the list pane was: the four filters and the three buttons stay on one row */
+.pn .wk-filter .seg span{padding-inline:var(--sp-1)}
+.pn .wk-adds{gap:var(--sp-1)}
+.pn .wk-adds>.btn{flex:1 1 0;min-width:0;gap:var(--sp-1);padding-inline:var(--sp-1)}
+/* a short window: the whole list scrolls, and the tree keeps a height it can be used at */
+.pn .wk-side{overflow:auto}
+.pn .wk-side>.wk-list{flex:1 0 8rem}
+
+/* Templates (design wiki more §2). */
+.wt-preview{max-height:180px;overflow:auto;margin:0;padding:var(--sp-2) var(--sp-3);white-space:pre-wrap;font:var(--f-cap);color:var(--ink2);border:1px solid var(--line);border-radius:var(--r-2)}
+.wt-tlist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.wt-trow{display:flex;align-items:center;gap:var(--sp-2)}
+.wt-tname{flex:1;min-width:0;overflow-wrap:anywhere}
+
+/* Owner and review cycle (design wiki more §4). */
+.wk-due{display:flex;flex-direction:column;gap:var(--sp-2);align-items:stretch}
+.wk-due .input{width:100%}
+.wk-due .btn{align-self:flex-start}
+.wk-duechip{cursor:pointer;border:0}
+.wk-duebtn{align-self:flex-start}
+.wk-duedot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--warn)}
+.wk-duebar{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center}
+.wk-duebar .input{width:auto;max-width:220px}
+.wk-duemine{display:flex;gap:var(--sp-1);align-items:center}
+.wk-duelists{max-height:52vh;overflow:auto}
+
+/* The link graph (design wiki more §3). */
+#dlg.wg-dlg{width:min(1180px,96vw);max-width:96vw}
+.wg-bar,.wg-chips{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center}
+.wg-tabs{display:flex;gap:var(--sp-1)}
+.wg-chip{cursor:pointer}
+.wg-chip[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+.wg-find{max-width:180px}
+.wg-orphans{max-height:140px;overflow:auto}
+.wg-stage{height:min(58vh,560px);overflow:auto;border:1px solid var(--line);border-radius:var(--r-2)}
+.wg-svg{width:100%;height:100%;touch-action:none;cursor:grab;user-select:none}
+.wg-edge line{stroke:var(--line-strong);stroke-width:1.5}
+.wg-head{fill:var(--line-strong)}
+.wg-node{cursor:pointer}
+.wg-node circle{fill:var(--bg-raised);stroke:var(--ink2);stroke-width:2}
+.wg-node text{fill:var(--ink);font:var(--f-cap)}
+.wg-node.k-term circle{fill:var(--accent-soft);stroke:var(--accent)}
+.wg-node.k-rule circle{fill:var(--warn-soft);stroke:var(--warn)}
+.wg-node.k-missing circle{stroke-dasharray:3 3;stroke:var(--ink3)}
+.wg-node.is-center circle{fill:var(--accent);stroke:var(--accent)}
+.wg-node.is-match circle,.wg-node:focus-visible circle{stroke:var(--accent);stroke-width:4}
+.wg-node:focus{outline:none}
+.wg-svg .dim{opacity:.18}
+.wg-table{width:100%;border-collapse:collapse}
+.wg-table th,.wg-table td{text-align:left;padding:var(--sp-1) var(--sp-3);border-bottom:1px solid var(--line)}
+.wg-table tr.is-match td{background:var(--accent-soft)}
+.wk-sidetools{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.wk-graphbtn{align-self:flex-start}
+
+/* Diagrams (design wiki more §6). */
+.wk-diagram{margin:var(--sp-3) 0;display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.wk-diagram>.md-code,.wk-diagram>pre{align-self:stretch}
+.wk-diagram-view{max-width:100%;overflow:auto}
+.wk-diagram-view img{display:block;max-width:100%;height:auto}
+.wk-diagram [hidden]{display:none}
+.wk-diagram-help{max-height:56vh}
+
+/* Comments (design wiki more §5). */
+::highlight(wk-comment){background:var(--warn-soft);text-decoration:underline;text-decoration-color:var(--warn)}
+.wk-cms,.wk-cm-form{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wk-cmlist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.wk-cm{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2);border:1px solid var(--line);border-radius:var(--r-2)}
+.wk-cm.is-done{opacity:.7}
+.wk-cm-body{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.wk-cm-quote{margin:0;padding:0 0 0 var(--sp-2);border:0;border-left:3px solid var(--warn);background:none;text-align:left;font:var(--f-cap);color:var(--ink2);overflow-wrap:anywhere;cursor:pointer}
+.wk-cm-reply{padding-left:var(--sp-3)}
+.wk-cm-row{display:flex;gap:var(--sp-1);align-items:center}
+.wk-cm-row .input{min-width:0;flex:1}
+
+/* Change requests (design wiki more §5). */
+.wk-req-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3);max-height:52vh;overflow:auto}
+.wk-req-hunk{border:1px solid var(--line);border-radius:var(--r-2);padding:var(--sp-2)}
+.wk-req-hunk.is-gone{opacity:.65}
+.wk-req-pick{display:flex;gap:var(--sp-1);align-items:center;font:var(--f-cap);color:var(--ink2)}
+.wk-req-line{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--mono);padding:0 var(--sp-1)}
+.wk-req-line.del{background:var(--diff-del)}
+.wk-req-line.add{background:var(--diff-add)}
+.wk-read-body{display:flex;flex-direction:column;gap:var(--sp-1)}

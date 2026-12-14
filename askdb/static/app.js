@@ -1,19 +1,38 @@
 // State, requests, routing, polling and the shell around the views.
-import { h, icon, fill, btn, busy, callout, openDialog, toast, when, setApp, openMenu, closeMenu, splitter } from "./ui.js";
+import { h, icon, fill, btn, busy, callout, errorCallout, skeleton, copyText, openDialog, confirmDialog, toast, when,
+  setApp, openMenu, closeMenu, splitter, summary } from "./ui.js";
 import * as explorer from "./explorer.js";
 import * as ask from "./ask.js";
 import * as sources from "./sources.js";
 import * as review from "./review.js";
 import * as sql from "./sql.js";
 import * as settings from "./settings.js";
+import * as tabs from "./tabs.js";
+import * as files from "./files.js";
+import * as diff from "./diff.js";
+import * as wiki from "./wiki.js";
+import * as evals from "./evals.js";
+import * as storage from "./data.js";
+import * as dash from "./board.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
-const PER_PROJECT = new Set(["expanded", "last"]);
-const VIEWS = { ask: "질문", sources: "자료", review: "기준", sql: "SQL", settings: "설정" };
-const modules = { ask, sources, review, sql, settings };
+const PER_PROJECT = new Set(["expanded", "last", "tabs"]);  // in this order dropped when over the limit
+const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
+  files: "파일", diff: "비교", wiki: "위키", evals: "답변 평가" };
+const modules = { ask, dash, sources, review, sql, settings, files, diff, wiki, evals };
+// The menu item a view belongs to (design nav sidebar §2.1).
+const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", wiki: "wiki",
+  settings: "settings", review: "settings", evals: "settings", sql: "settings" };
+const LIST_VIEWS = new Set(["sql", "diff"]);  // tool views: below 1280 the sidebar is a rail here (design 3.1)
+const SIDE_MIN = 216, SIDE_MAX = 400;  // the sidebar's width, as dragged
+// Parts of phases still to come stay hidden until the task that needs one switches it on here.
+const FEATURES = { wiki: true, evals: true, attach: true, panel: true, auto: true, backup: true, show: true, cite: true };
+const TAB_LIMIT = 20;
+const TABS_FULL = "탭을 20개까지 열 수 있습니다. 하나를 닫고 다시 여세요.";
+const CONTINUES = "답변은 계속됩니다. 대화 목록에서 다시 열 수 있습니다.";
 const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
 const CID = /^(c[0-9a-f]{10}|new)$/;
 const LOST = "서버와 연결이 끊겼습니다. 터미널에서 askdb web 이 실행 중인지 확인하세요.";
@@ -26,20 +45,26 @@ const darkSystem = matchMedia("(prefers-color-scheme: dark)");
 const banner = $("banner");  // kept: it moves into the view that is open
 
 const state = { status: null, id: null, view: null, mode: "app", lost: false, ended: false, error: null, turn: 0,
-  chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null };
+  chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null,
+  route: null, tabs: new Map(), compare: { a: null, b: null } };
 const unread = new Set();  // answered while not open in this window
 let arrived = false;  // the open conversation was answered while the window was hidden
+const badges = {};  // view -> count a view asked its nav item to show (`app.setBadge`)
 let mutating = 0;  // own changes in flight: a conversation that goes then was not deleted elsewhere
 
 function resetProject() {
+  panelLinks = "";
   Object.assign(state, {
     project: null, review: null, reviewError: null, rules: [],
     chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null,
     meta: { stamp: null, tables: [], counts: null },
-    justSynced: false, error: null,
+    justSynced: false, error: null, route: null, tabs: new Map(), compare: { a: null, b: null },
   });
+  held = [];
+  used.clear();
   unread.clear();
   arrived = false;
+  for (const view of Object.keys(badges)) delete badges[view];
 }
 
 // --- preferences --------------------------------------------------------------------------------
@@ -67,10 +92,17 @@ function readPrefs() {
 function pref(name) {
   let value = readPrefs()[name];
   if (PER_PROJECT.has(name)) value = isMap(value) && Object.hasOwn(value, state.id) ? value[state.id] : undefined;
-  if (name === "panelW") return Number.isFinite(value) ? Math.min(480, Math.max(220, Math.round(value))) : null;
+  if (name === "panelW") return Number.isFinite(value) ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(value))) : null;
+  if (name === "srcW") return Number.isFinite(value) ? Math.min(720, Math.max(360, Math.round(value))) : null;  // files.js
   if (name === "collapsed") return value === true;
+  if (name === "advanced") return value !== false;  // 고급 기능 표시 is on unless it was switched off
+  if (name === "density") return value === "compact" ? "compact" : "standard";
   if (name === "expanded") return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
   if (name === "last") return typeof value === "string" ? value : null;
+  if (name === "tabs") {
+    const ids = Array.isArray(value) ? value.filter((id) => typeof id === "string" && CID.test(id)) : [];
+    return [...new Set(ids)].slice(0, TAB_LIMIT);
+  }
   return value;
 }
 
@@ -110,29 +142,72 @@ function shrink(all) {
   return all;
 }
 
+// 고급 기능 표시 (design nav sidebar §2.14): off, SQL and 답변 평가 are not drawn. It hides, it does not protect; the
+// server edition is to answer this from the account's role.
+const advanced = () => pref("advanced");
+// The address of a copy, a download or a slide deck: without the answer's SQL while it is off.
+const sqlFree = (url) => (advanced() ? url : `${url}${url.includes("?") ? "&" : "?"}sql=0`);
+let advancedDrawn = true;
+const ADVANCED_VIEWS = ["sql", "evals"];
+const stowed = new Map();  // view -> its section's content, held out of the page while 고급 기능 표시 is off
+
+// The SQL screen and 답변 평가 keep what was typed and run there, but while the switch is off it is not in the page:
+// their sections' content is held here and put back when it is on again.
+function stowAdvanced() {
+  for (const view of ADVANCED_VIEWS) {
+    const section = $(`v-${view}`);
+    if (!advanced() && !stowed.has(view)) {
+      const held = document.createDocumentFragment();
+      held.append(...section.childNodes);
+      stowed.set(view, held);
+    } else if (advanced() && stowed.has(view)) {
+      section.append(stowed.get(view));
+      stowed.delete(view);
+    }
+  }
+}
+
+// The switch moved (here or in another window): what was drawn with or without SQL is drawn again.
+function applyAdvanced() {
+  if (advanced() === advancedDrawn) return;
+  advancedDrawn = advanced();
+  stowAdvanced();
+  closeMenu(false);
+  for (const module of Object.values(modules)) module.advanced?.();
+  if (!advancedDrawn && ADVANCED_VIEWS.includes(state.view)) route().catch(fail);
+  else render();
+}
+
 // --- requests -----------------------------------------------------------------------------------
 
-async function api(path, method = "GET", body) {
-  const options = { method };
+// `keepalive`: the browser finishes the request even if the page goes away (small bodies only).
+async function api(path, method = "GET", body, { keepalive = false } = {}) {
+  const options = { method, keepalive };
   if (method !== "GET") {
-    options.headers = { "Content-Type": "application/json" };
-    options.body = JSON.stringify(body || {});
+    const raw = body instanceof Blob;  // a picture for the wiki: the bytes as they are, as octet-stream exactly
+    options.headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
+    options.body = raw ? body : JSON.stringify(body || {});
   }
   let response;
   try {
-    response = await fetch(path, options);
+    // the browser holds little in such requests at once: one over that goes the usual way
+    response = await fetch(path, options).catch((error) => (keepalive ? fetch(path, { ...options, keepalive: false }) : Promise.reject(error)));
   } catch {
     setLost(true);
     throw new Error(LOST);
   }
   setLost(false);
-  const data = await response.json().catch(() => ({}));
+  const reply = await response.json().catch(() => ({}));
   if (response.status === 401) endSession();
-  if (!response.ok) {
-    throw Object.assign(new Error(data.error || `HTTP ${response.status}`),
-      { status: response.status, code: data.code, snippet: data.snippet });
+  if (response.status === 503 && (reply.code === "no_workspace" || reply.code === "restarting" || reply.code === "moving")) {
+    clearTimeout(timer);  // the screen is replaced (setup) or waits for the new boot: nothing polls meanwhile
+    storage.unavailable(reply.code, state.status?.data?.boot);
   }
-  return data;
+  if (!response.ok) {
+    throw Object.assign(new Error(reply.error || `HTTP ${response.status}`),
+      { status: response.status, code: reply.code, snippet: reply.snippet });
+  }
+  return reply;
 }
 
 function endSession() {
@@ -232,6 +307,8 @@ async function loadChats() {
   state.chats = next;
 
   let gone = false;
+  const strip = readTabs();  // as it was before conversations that are gone leave it
+  if (!before) writeTabs(strip.filter(listed));  // dropped at load
   if (before && !same) {
     const counts = new Map(before.nodes.map((n) => [n.id, n.count]));
     const ids = new Set(next.nodes.map((n) => n.id));
@@ -242,8 +319,13 @@ async function loadChats() {
     }
     for (const id of unread) if (!ids.has(id)) unread.delete(id);
     gone = counts.has(state.cid) && !ids.has(state.cid);
+    const removed = [...counts.keys()].filter((id) => !ids.has(id));
+    if (removed.length) {
+      removed.forEach(forget);
+      writeTabs(readTabs().filter((id) => !removed.includes(id)));
+    }
   }
-  if (gone) lostChat();
+  if (gone) lostChat(strip);
   else await syncChat();
   if (turn !== state.turn) return;
 
@@ -301,22 +383,25 @@ async function loadChat() {
   if (stale()) return;
   state.chat = data;
   state.deleted = false;
+  cacheOf(cid).chat = data;
   paintAsk();
   paintShell();
   schedule();
 }
 
 // The open conversation no longer exists.
-function lostChat() {
+function lostChat(strip = readTabs()) {
   const cid = state.cid;
   if (mutating) {  // removed from this window: move on without a word
-    const next = pickChat(cid);
+    const next = neighbour(strip, cid, readTabs().filter((id) => id !== cid)) || pickChat(cid);
     if (state.view !== "ask") {
       state.cid = state.chat = null;
       return;
     }
     history.replaceState(null, "", hashOf(state.id, "ask", next));
     ask.leave?.();
+    writeTabs(readTabs().filter((id) => id !== cid));
+    ensureTab(next);
     selectChat(next);
     render();
     ask.enter?.();
@@ -337,12 +422,24 @@ function pickChat(except) {
   return chats.reduce((best, n) => (!best || n.updated_at > best.updated_at ? n : best), null)?.id || "new";
 }
 
+// What this window last showed of a tab, while it still says what the tree says. A conversation
+// with newer entries is loaded afresh, so that the thread opens at the newest answer.
+function cached(cid) {
+  const chat = state.tabs.get(cid)?.chat, node = nodeOf(cid);
+  if (!chat || !node || chat.node.count !== node.count || chat.node.updated_at !== node.updated_at) return null;
+  if (state.scrollTo && !chat.entries.some((entry) => entry.id === state.scrollTo)) return null;
+  return { ...chat, node, running: busyChat(cid) || null };
+}
+
 function selectChat(cid) {
   state.cid = cid;
-  state.chat = null;
+  state.chat = cached(cid);
   state.deleted = false;
   arrived = false;
-  if (cid === "new") return;
+  if (cid === "new") {
+    state.newParent = state.tabs.get("new")?.parent ?? null;
+    return;
+  }
   state.newParent = null;
   unread.delete(cid);
   setPref("last", cid);
@@ -355,12 +452,24 @@ function openChat(cid, { entry } = {}) {
 }
 
 function newChat(parent = null) {
+  cacheOf("new").parent = parent;
   state.newParent = parent;
   closeDrawer();
   go("ask", state.id, "new");
 }
 
 function chatCreated(cid) {
+  const entry = state.tabs.get("new"), strip = readTabs();
+  if (entry) {  // "새 대화" becomes the conversation's tab, where it stands
+    state.tabs.delete("new");
+    state.tabs.set(cid, entry);
+  }
+  if (strip.includes("new")) {
+    used.set(cid, ++uses);
+    writeTabs(strip.filter((id) => id !== cid).map((id) => (id === "new" ? cid : id)));
+  } else {
+    ensureTab(cid);
+  }
   history.replaceState(null, "", hashOf(state.id, "ask", cid));
   selectChat(cid);
   paintChats();
@@ -386,8 +495,19 @@ function openWindow(cid) {
   if (!window.open(url, "_blank", "popup,width=1180,height=820")) toast(BLOCKED);
 }
 
+// A new tab opened by the person's own press and given its address later (iPad Safari opens none after a wait).
+// Returns `(url) => void`, or null when the browser refused.
+function openLater(waiting) {
+  const opened = window.open("", "_blank");
+  if (!opened) { toast(BLOCKED); return null; }
+  opened.opener = null;
+  opened.document.title = "askdb";
+  opened.document.body.textContent = waiting;
+  return (url) => opened.location.replace(url);
+}
+
 // An address from an answer: shown in full, opened only on a second, deliberate click.
-function openExternal(url) {
+function openExternal(url, { direct = false } = {}) {
   let address;
   try {
     address = new URL(url);
@@ -395,6 +515,10 @@ function openExternal(url) {
     return;
   }
   if (!["http:", "https:", "mailto:"].includes(address.protocol)) return;
+  if (direct) {  // the caller knows the address (design 0.7b §3.2): one click opens it
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
   let shown = String(url);
   try {
     const decoded = decodeURI(shown);
@@ -416,7 +540,196 @@ function openExternal(url) {
   });
 }
 
-const exportUrl = (cid) => `${base()}/chats/${encodeURIComponent(cid)}/export.md`;
+const exportUrl = (cid) => sqlFree(`${base()}/chats/${encodeURIComponent(cid)}/export.md`);
+const excelUrl = (cid) => sqlFree(`${base()}/chats/${encodeURIComponent(cid)}/export.xlsx`);
+const hasExcel = () => state.status?.xlsx === true;  // the server can make .xlsx files
+
+// A new conversation with its composer filled ("이 파일로 질문", "이 diff 설명 요청"). `extra` goes
+// into the tab's cache beside the draft.
+function askNew(draft, extra = {}) {
+  Object.assign(cacheOf("new"), extra, { draft });
+  newChat(null);
+}
+
+// --- tabs ---------------------------------------------------------------------------------------
+
+// The open set is a preference shared by every window; the active tab of a window is its address.
+let held = [];          // the strip as this window last saw it
+let uses = 0;
+const used = new Map();  // cid -> when it was last active in this window
+const marking = new Set();
+
+const readTabs = () => pref("tabs");
+const listed = (cid) => cid === "new" || !state.chats || !!nodeOf(cid);
+
+function cacheOf(cid) {
+  if (!state.tabs.has(cid)) state.tabs.set(cid, { chat: null, draft: "", scroll: null, tray: [] });
+  return state.tabs.get(cid);
+}
+
+function forget(cid) {
+  state.tabs.delete(cid);
+  used.delete(cid);
+}
+
+function writeTabs(list) {
+  const before = readTabs();
+  held = list;
+  if (before.join() === list.join()) return;
+  setPref("tabs", list);
+  channel?.postMessage({ project: state.id, tabs: true });
+  paintShell();
+}
+
+// §1.2, from a node of the tree and its running item only.
+function tabState(node, running, now) {
+  const found = { state: "idle", title: node?.title || running?.question || "대화", ahead: null, elapsed: null,
+    estimate: null };
+  if (running?.phase === "queued") return { ...found, state: "queued", ahead: running.ahead || 0 };
+  if (running) {
+    const since = running.started_at ? (now - Date.parse(running.started_at)) / 1000 : 0;
+    return { ...found, state: "answering", elapsed: Math.max(0, Math.floor(since) || 0),
+      estimate: running.estimate || null };
+  }
+  if (isUnseen(node)) found.state = node.last === "error" ? "failed" : node.last === "stopped" ? "stopped" : "done";
+  return found;
+}
+
+const stateOf = (cid) => (cid === "new" ? { ...tabState(null, null, 0), title: "새 대화" }
+  : tabState(nodeOf(cid), busyChat(cid), Date.now()));
+
+// An answer or a failure this browser has not shown yet (the server keeps `seen` and `last`).
+const isUnseen = (node) => !!node && node.type === "chat" && node.count > (node.seen ?? node.count)
+  && (node.last === "ok" || node.last === "error" || node.last === "stopped");
+
+async function markSeen(cid, count) {
+  const node = nodeOf(cid), project = state.id;
+  if (!node || !(Math.min(count, node.count) > (node.seen ?? node.count))) return;
+  const key = `${project} ${cid} ${count}`;
+  if (marking.has(key)) return;
+  marking.add(key);
+  try {
+    await api(`${base(project)}/chats/${encodeURIComponent(cid)}/seen`, "POST", { count });
+    channel?.postMessage({ project });
+    await loadChats();
+  } catch {
+    // The mark stays; the next look tries again. A lost connection has its own banner.
+  } finally {
+    marking.delete(key);
+  }
+}
+
+// Puts the conversation on the strip. False: the strip is full of tabs that must stay.
+function ensureTab(cid) {
+  let list = readTabs();
+  if (!list.includes(cid)) {
+    if (!listed(cid)) return true;  // gone: the view says so, no tab is made for it
+    if (list.length >= TAB_LIMIT) {
+      const idle = list.filter((id) => stateOf(id).state === "idle");
+      if (!idle.length) {
+        toast(TABS_FULL);
+        return false;
+      }
+      const oldest = idle.reduce((a, b) => ((used.get(b) || 0) < (used.get(a) || 0) ? b : a));
+      forget(oldest);
+      list = list.filter((id) => id !== oldest);
+    }
+    list = [...list, cid];
+  }
+  used.set(cid, ++uses);
+  writeTabs(list);
+  return true;
+}
+
+// The tab to go to when `cid` leaves: the right neighbour of `before`, else the left one.
+function neighbour(before, cid, remaining) {
+  const at = before.indexOf(cid);
+  if (at < 0) return null;
+  const open = (id) => remaining.includes(id) && listed(id);
+  return before.slice(at + 1).find(open) || before.slice(0, at).reverse().find(open) || null;
+}
+
+// The active tab left the strip: this window goes elsewhere.
+function moveTo(cid) {
+  if (state.view === "ask") {
+    history.replaceState(null, "", hashOf(state.id, "ask", cid));
+    route().catch(fail);
+  } else {  // not on screen: loaded when the view is opened again
+    state.cid = cid;
+    state.chat = null;
+    state.deleted = false;
+    paintShell();
+    explorer.paint();
+  }
+}
+
+function closeTab(cid) {
+  const list = readTabs();
+  if (!list.includes(cid)) return;
+  const rest = list.filter((id) => id !== cid);
+  const next = neighbour(list, cid, rest) || "new";
+  forget(cid);
+  writeTabs(rest);
+  if (busyChat(cid)) toast(CONTINUES);
+  if (state.cid === cid) moveTo(next);
+}
+
+function moveTab(cid, index) {
+  const list = readTabs();
+  if (!list.includes(cid)) return;
+  const rest = list.filter((id) => id !== cid);
+  const before = rest.filter(listed)[Math.max(0, index)];  // `index` counts in list()
+  rest.splice(before ? rest.indexOf(before) : rest.length, 0, cid);
+  writeTabs(rest);
+}
+
+// Another window changed the set.
+async function tabsElsewhere() {
+  if (state.ended || !state.id || !state.chats) return;
+  const before = held, now = readTabs(), turn = state.turn;
+  if (before.join() === now.join()) return;
+  held = now;
+  for (const id of before) if (!now.includes(id)) forget(id);
+  paintShell();
+  const cid = state.cid;
+  const closed = !!cid && before.includes(cid) && !now.includes(cid);
+  if (!closed && now.every(listed)) return;
+  await loadChats().catch(() => {});
+  // A conversation deleted there, not closed, says so itself.
+  if (closed && turn === state.turn && state.cid === cid && !state.deleted && !readTabs().includes(cid)) {
+    moveTo(neighbour(before, cid, readTabs()) || "new");
+  }
+}
+
+const tabApi = {
+  limit: TAB_LIMIT,
+  list: () => readTabs().filter(listed),
+  open: (cid, options) => openChat(cid, options),
+  close: closeTab,
+  move: moveTab,
+  stateOf,
+  cache: cacheOf,
+};
+
+// Alt+1…8 the nth tab, Alt+9 the last, Alt+, Alt+. the one before and after, Alt+N new, Alt+W close.
+// `code`, not `key`: also with a Korean keyboard, and with Option on a Mac.
+function tabKey(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const digit = /^Digit([1-9])$/.exec(e.code)?.[1];
+  if (!digit && !["Comma", "Period", "KeyN", "KeyW"].includes(e.code)) return;
+  if (state.ended || !state.id || !state.project || $("dlg").open) return;
+  e.preventDefault();
+  if (e.repeat && e.code === "KeyW") return;  // a held key does not close the whole strip
+  closeMenu(false);
+  const list = tabApi.list(), at = list.indexOf(state.cid);
+  if (e.code === "KeyN") newChat(null);
+  else if (e.code === "KeyW") closeTab(state.cid);
+  else if (list.length) {
+    const step = e.code === "Period" ? at + 1 : at < 0 ? list.length - 1 : at - 1;
+    const target = digit ? list[digit === "9" ? list.length - 1 : digit - 1] : list[(step + list.length) % list.length];
+    if (target) openChat(target);
+  }
+}
 
 // --- banner -------------------------------------------------------------------------------------
 
@@ -431,7 +744,10 @@ function fail(error) {
 
 function paintBanner() {
   if (state.ended) return;
-  const stale = state.project?.warehouse.stale && state.project.busy !== "sync" && state.view !== "settings";
+  // On 자료 the sync line already says it.
+  const stale = state.project?.warehouse.stale && state.project.busy !== "sync"
+    && state.view !== "settings" && state.view !== "sources";
+  const newer = FEATURES.backup && state.project?.newer_format;
   const items = [
     state.lost && callout("crit", h("p", null, LOST), { action: btn("다시 시도", (e) => busy(e.currentTarget, retry), { kind: "small" }) }),
     failure && callout("crit", h("p", { class: "message" }, failure.message), {
@@ -440,6 +756,8 @@ function paintBanner() {
     state.error && callout("crit", h("p", { class: "message" }, `프로젝트를 불러오지 못했습니다. ${state.error.message}`), {
       action: btn("다시 시도", () => open(state.id).then(route), { kind: "small" }),
     }),
+    newer && callout("warn", h("p", { class: "message" }, "이 프로젝트는 더 새 askdb로 만들었습니다. 이 버전에서 쓰면 "
+      + `새 기능의 정보가 빠질 수 있습니다. 백업은 ${newer.folder}에 있습니다.`)),
     stale && callout("warn", h("p", null, "바뀐 자료나 기준이 아직 반영되지 않았습니다."), {
       action: btn("지금 동기화", (e) => busy(e.currentTarget, async () => { go("sources"); await sources.start(); })
         .catch(fail), { kind: "small", attrs: { "data-key": "banner-sync" } }),
@@ -468,13 +786,76 @@ async function retry() {
   }
 }
 
+// --- the sidebar's content ----------------------------------------------------------------------
+
+// Below the menu, one slot for each section (#panel-body > .pn[data-sec]) and only that of the open view is shown.
+// A view's list stands there on the desktop and goes back into its view elsewhere (app mode).
+const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", wiki: "문서 목록", settings: "설정 메뉴" };
+const slotOf = (section) => document.querySelector(`#panel-body > .pn[data-sec=${section}]`);
+const panes = [];
+
+// `view`: shown only while that view is open. `rail: false`: in the rail the element goes home too, where the view
+// has its own narrow form of it; otherwise it stays with the sidebar, which the rail hides.
+function pane(section, element, home, { view = null, rail = true } = {}) {
+  const box = h("div", { class: "pn-view" });
+  const slot = slotOf(section);
+  slot.insertBefore(box, slot.querySelector(":scope > .pn-tail"));
+  panes.push({ element, home, box, view, rail });
+}
+
+// Moving an element takes its scroll positions and the keyboard with it: both are put back.
+function placePanes() {
+  for (const { element, home, box, view, rail } of panes) {
+    box.hidden = !!view && view !== state.view;
+    const away = state.mode === "desktop" && !!state.id && (rail || !railNow());
+    home.classList.toggle("pn-away", away);
+    if (element.parentNode === (away ? box : home)) continue;
+    const active = element.contains(document.activeElement) ? document.activeElement : null;
+    const scrolled = [element, ...element.querySelectorAll("*")].filter((node) => node.scrollTop)
+      .map((node) => [node, node.scrollTop]);
+    if (away) box.append(element);
+    else home.prepend(element);
+    for (const [node, top] of scrolled) node.scrollTop = top;
+    active?.focus({ preventScroll: true });
+  }
+}
+
+// The rows of a section that are links: 자료's three views, and what of 설정 is a view of its own.
+function buildSlots() {
+  slotOf("sources").append(h("nav", { class: "pn-nav", "aria-label": "자료 화면" }));
+  slotOf("settings").append(h("nav", { class: "pn-nav", "aria-label": "설정 화면" }),
+    h("p", { class: "pn-cap", "aria-hidden": "true" }, "설정"), h("div", { class: "pn-tail" }));
+}
+
+const PANEL_LINKS = {
+  sources: [["sources", "등록"], ["files", "파일"], ["diff", "비교"]],
+  settings: [["review", "기준"]],
+  tail: [["evals", "답변 평가"], ["sql", "SQL"]],
+};
+let panelLinks = "";
+
+function paintPanelNav() {
+  const count = undecided();
+  const wanted = JSON.stringify([state.id, state.view, count, advanced()]);
+  if (wanted === panelLinks) return;
+  panelLinks = wanted;
+  const link = ([view, label]) => h("a", { href: hashOf(state.id || "", view), "data-key": `pn-${view}`,
+    "aria-current": view === state.view ? "page" : null,
+    "aria-label": view === "review" && count ? `기준, 확인 필요 ${count}개` : null },
+  h("span", { class: "label" }, label), view === "review" && count > 0 && h("span", { class: "nb count warn" }, String(count)));
+  fill(slotOf("sources").querySelector(".pn-nav"), PANEL_LINKS.sources.map(link));
+  fill(slotOf("settings").querySelector(".pn-nav"), PANEL_LINKS.settings.map(link));
+  fill(slotOf("settings").querySelector(".pn-tail"), advanced() && [h("p", { class: "pn-cap", "aria-hidden": "true" }, "고급"),
+    h("nav", { class: "pn-nav", "aria-label": "고급" }, PANEL_LINKS.tail.map(link))]);
+}
+
 // --- shell --------------------------------------------------------------------------------------
 
 let explorerIn = null;
 
 // The one explorer element lives in the panel (desktop) or in the drawer (app).
 function placeExplorer() {
-  const parent = $(state.mode === "app" ? "drawer-slot" : "panel-body");
+  const parent = state.mode === "app" ? $("drawer-slot") : slotOf("ask");
   if (parent !== explorerIn) {
     explorer.mount(parent);
     explorerIn = parent;
@@ -491,56 +872,148 @@ function paintChats() {
   paintAsk();
 }
 
-function paintLayout() {
-  const desktop = state.mode === "desktop";
-  const here = desktop && state.view === "ask" && !!state.id;
-  const collapsed = pref("collapsed");
-  const open = here && !collapsed;
-  rootElement.toggleAttribute("data-collapsed", here && collapsed);
-  $("panel").hidden = $("split").hidden = !open;
-  if (rootElement.hasAttribute("data-resizing")) return;  // the splitter is writing the width
-  if (!desktop) {
-    rootElement.style.removeProperty("--panel-w");
-  } else if (!open) {
-    rootElement.style.setProperty("--panel-w", "0px");
-  } else {
-    const width = pref("panelW");
-    if (width) rootElement.style.setProperty("--panel-w", `${width}px`);
-    else rootElement.style.removeProperty("--panel-w");
-    $("split").setAttribute("aria-valuenow", String(width || defaultWidth()));
-  }
+let railOpen = false;  // the user opened the sidebar that a list view had turned into a rail (not remembered)
+
+const autoRail = () => LIST_VIEWS.has(state.view) && !matchMedia("(min-width: 1280px)").matches;
+
+// Is the sidebar the 56 px rail now? By choice (remembered), or by autoRail.
+function railNow() {
+  if (state.mode !== "desktop" || !state.id) return false;
+  if (pref("collapsed")) return true;
+  return autoRail() && !railOpen;
 }
 
-const defaultWidth = () => (matchMedia("(min-width: 1280px)").matches ? 280 : 240);
+const defaultWidth = () => (matchMedia("(min-width: 1280px)").matches ? 264 : 232);
 
-function paintStatus(ai, syncLine) {
+function paintLayout() {
+  const desktop = state.mode === "desktop";
+  const rail = railNow();
+  rootElement.toggleAttribute("data-collapsed", desktop && pref("collapsed"));
+  rootElement.toggleAttribute("data-rail", rail);
+  if (state.view) rootElement.setAttribute("data-view", state.view);
+  else rootElement.removeAttribute("data-view");
+  applyDensity();
+  $("panel").hidden = $("split").hidden = !desktop || rail || !state.id;
+  const section = SECTION[state.view] || "ask";
+  for (const slot of $("panel-body").children) slot.hidden = slot.dataset.sec !== section;
+  $("panel").setAttribute("aria-label", PANEL_LABELS[section]);
+  placePanes();
+  if (rootElement.hasAttribute("data-resizing")) return;  // the splitter is writing the width
+  const width = desktop && !rail ? pref("panelW") : null;
+  if (width) rootElement.style.setProperty("--panel-w", `${width}px`);
+  else rootElement.style.removeProperty("--panel-w");
+  $("split").setAttribute("aria-valuenow", String(width || defaultWidth()));
+}
+
+// The sync item of the status bar, with what an automatic schedule adds to it.
+function syncStatus(syncLine, syncing) {
+  const auto = FEATURES.auto && state.status?.projects.find((p) => p.id === state.id)?.auto;
+  if (!auto || auto.every === "off" || syncing) return { line: syncLine, glyph: "sync" };
+  if (auto.paused) return { line: "자동 동기화 멈춤", glyph: "warn" };  // the item leads to 자료
+  const next = auto.next ? ` · 다음 ${when(auto.next).replace(/^오늘 /, "")}` : "";
+  return { line: `${syncLine}${next}`, glyph: "sync" };
+}
+
+function paintStatus(ai, sync) {
   const aiLine = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 연결 필요";
   const which = ai?.label ? `${ai.label} · ${ai.model_label}` : "";
   const text = [aiLine, which].filter(Boolean).join(" · ");
-  for (const [button, line] of [["sb-ai", text], ["dr-ai", text], ["sb-sync", syncLine], ["dr-sync", syncLine]]) {
+  // The foot is narrow: the short words there, the whole line as its tip; the drawer has room for it.
+  for (const [button, line, shown] of [["sb-ai", text, aiLine], ["dr-ai", text, text], ["sb-sync", sync.line, sync.line],
+    ["dr-sync", sync.line, sync.line]]) {
     const element = $(button);
     const label = element.querySelector(".text");
-    if (label.textContent !== line) label.textContent = line;
+    if (label.textContent !== shown) {
+      // "오늘 16:37 동기화": in the narrow foot the word goes before the time is cut (CSS hides .sb-word there).
+      const split = button === "sb-sync" && /^(.*?)( 동기화)(?= ·|$)(.*)$/.exec(shown);
+      if (split) label.replaceChildren(split[1], h("span", { class: "sb-word" }, split[2]), split[3]);
+      else label.textContent = shown;
+    }
     element.querySelector(".dot")?.classList.toggle("warn", !ai?.ready);
+    if (button.startsWith("sb-")) {
+      element.setAttribute("data-tip", line);
+      element.setAttribute("aria-label", line);  // starts with the visible words; the rail shows only a dot
+    }
   }
+  for (const id of ["sb-sync", "dr-sync"]) $(id).querySelector("use").setAttribute("href", `#i-${sync.glyph}`);
   const running = state.chats?.running || [];
   const answering = running.filter((r) => r.started_at).length;
   const waiting = running.length - answering;
   const button = $("sb-run");
   button.hidden = !running.length;
-  button.querySelector(".text").textContent = [answering && `답변 중 ${answering}`, waiting && `대기 ${waiting}`]
-    .filter(Boolean).join(" · ");
+  const line = [answering && `답변 중 ${answering}`, waiting && `대기 ${waiting}`].filter(Boolean).join(" · ");
+  button.querySelector(".text").textContent = line;
+  button.querySelector(".sb-n").textContent = String(running.length);
+  button.setAttribute("data-tip", line);
   const version = state.status?.version;
   $("sb-version").textContent = version ? `askdb ${version}` : "askdb";
+  paintRepo();
 }
 
+// 저장소 분석 of the open project: one item in the status bar, and a toast once per publish. The toast is in the polite live
+// region and never takes the focus. The first reading of a project only notes the toast that is there already.
+const REPO_WORDS = { auth: "인증 필요", failed: "확인 실패", limit: "한도 초과", running: "받는 중", ready: "준비됨" };
+const toasts = new Map();  // project -> id of the last toast seen
+const repoOf = () => state.status?.projects.find((p) => p.id === state.id)?.repo || null;
+
+function paintRepo() {
+  const repo = repoOf();
+  const button = $("sb-repo");
+  button.hidden = !repo;
+  if (!repo) return;
+  const word = repo.state === "pending" ? `반영 대기${repo.pending ? ` ${repo.pending}` : ""}` : REPO_WORDS[repo.state] || "준비됨";
+  const line = `저장소 · ${word}`;
+  const label = button.querySelector(".text");
+  if (label.textContent !== line) label.textContent = line;
+  button.setAttribute("data-tip", line);
+  button.setAttribute("aria-label", line);
+  button.querySelector("use").setAttribute("href", `#i-${repo.state === "auth" ? "lock" : repo.state === "failed" || repo.state === "limit" ? "warn" : "git"}`);
+  const id = repo.toast?.id || null;
+  if (toasts.has(state.id) && id && id !== toasts.get(state.id) && repo.toast.text) toast(repo.toast.text);
+  toasts.set(state.id, id || toasts.get(state.id) || null);
+}
+
+// 예약 보고서 of the open project: a toast once for each one made while the page is open. The first reading of a
+// project only notes what is there; the count on 대시보드 says it. Its title only: no number is in a notice.
+const reportSeen = new Map();  // project -> id of the latest report noted
+const reportsOf = () => state.status?.projects.find((p) => p.id === state.id)?.reports || null;
+
+function noticeReport() {
+  if (!state.status?.projects.some((p) => p.id === state.id)) return;
+  const last = reportsOf()?.last || null;
+  if (reportSeen.has(state.id) && last && last.id !== reportSeen.get(state.id)) {
+    toast(last.result === "failed" ? `‘${last.title}’ 보고서를 만들지 못했습니다` : `‘${last.title}’ 보고서를 만들었습니다`, { action: { label: "대시보드 열기", onclick: () => go("dash") } });
+  }
+  reportSeen.set(state.id, last?.id || reportSeen.get(state.id) || null);
+}
+
+// One question or all of them: stopping keeps the answer so far, so a single one goes at once and
+// several ask once (design 5.9).
+async function stopEverything() {
+  const count = state.chats?.running.length || 0;
+  if (count >= 2 && !(await confirmDialog({ title: "모두 중지", text: `답변 ${count}개를 중지할까요? 지금까지의 답은 남습니다.`,
+    ok: "모두 중지", danger: true }))) return;
+  await ask.stopAll();
+}
+
+const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+
 function runningMenu(anchor) {
-  openMenu(anchor, (state.chats?.running || []).map((r) => ({
-    label: nodeOf(r.chat)?.title || r.question,
-    icon: r.started_at ? "chat" : "queue",
-    hint: r.started_at ? "답변 중" : "대기",
-    onSelect: () => openChat(r.chat),
-  })));
+  const running = state.chats?.running || [];
+  const now = Date.now();
+  openMenu(anchor, [...running.map((r) => {
+    const since = r.started_at ? Math.max(0, Math.floor((now - Date.parse(r.started_at)) / 1000)) : 0;
+    return {
+      label: nodeOf(r.chat)?.title || r.question,
+      sub: r.started_at ? `답변 중 · ${clock(since)}` : `대기 ${(r.ahead || 0) + 1}`,
+      icon: r.started_at ? "clock" : "queue",
+      hint: "중지",  // the row opens the chat; the word tells where to stop it
+      onSelect: () => openChat(r.chat),
+    };
+  }), "sep",
+  running.length === 1
+    ? { label: "중지", icon: "stop", danger: true, onSelect: () => ask.stopChat(running[0].chat).catch(fail) }
+    : { label: "모두 중지", icon: "stop", danger: true, onSelect: () => stopEverything() }]);
 }
 
 function projectMenu(anchor) {
@@ -568,50 +1041,84 @@ function paintShell() {
   if (state.id) select.value = state.id;
 
   const projectButton = $("projbtn");
-  const short = Array.from(state.id || "").slice(0, 2).join("");
-  if (projectButton.textContent !== short) projectButton.textContent = short;
-  projectButton.setAttribute("aria-label", `프로젝트 ${state.id || ""}, 바꾸기`);
-  projectButton.setAttribute("data-tip", `프로젝트 · ${state.id || ""}`);
+  const name = state.id || "";
+  const chatCount = state.chats?.nodes.filter((n) => n.type === "chat").length;
+  const meta = [state.project && `자료 ${state.project.sources.length}`, chatCount !== undefined && `대화 ${chatCount}`]
+    .filter(Boolean).join(" · ");
+  const part = (selector, value) => {
+    const element = projectButton.querySelector(selector);
+    if (element.textContent !== value) element.textContent = value;
+  };
+  part(".pj-av", Array.from(name).slice(0, 2).join(""));
+  part(".pj-name", name);
+  part(".pj-meta", meta);
+  // Starts with what is written on the button (label in name), then says what it does.
+  const shown = [name, !projectButton.querySelector(".pj-chip").hidden && "개인", meta].filter(Boolean).join(" ");
+  projectButton.setAttribute("aria-label", shown ? `${shown}, 프로젝트 바꾸기` : "프로젝트 바꾸기");
+  projectButton.setAttribute("data-tip", `프로젝트 · ${name}`);
 
   const ai = state.status?.ai;
   const syncing = state.project?.busy === "sync";
   const warehouse = state.project?.warehouse;
   const syncLine = syncing ? "동기화 중…" : warehouse?.exists ? `${when(warehouse.synced_at)} 동기화` : "아직 동기화 안 함";
 
+  const rail = railNow();
   for (const link of $("tabs").querySelectorAll("a")) {
     const view = link.dataset.view;
+    if (view === "wiki") link.hidden = !FEATURES.wiki;
     link.href = hashOf(state.id || "", view, view === "ask" ? state.cid : null);
-    if (view === state.view) link.setAttribute("aria-current", "page");
+    if (view === SECTION[state.view]) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
-    const badge = link.querySelector(".badge");
-    let text = "", cls = "", name = VIEWS[view];
+    const badge = link.querySelector(".nb");
+    let text = "", kind = "", name = VIEWS[view];
     if (view === "ask" && state.chats?.running.length) {
-      cls = "busy";
-      name = "질문, 답변 중";
-    } else if (view === "review" && undecided()) {
+      kind = "spin";
+      name = "대화, 답변 중";
+    } else if (view === "settings" && undecided()) {  // 기준 lives under 설정: its count stands there
       text = String(undecided());
-      name = `기준, 확인 필요 ${text}개`;
+      name = `설정, 기준 확인 필요 ${text}개${ai && !ai.ready ? ", AI 연결 필요" : ""}`;
     } else if (view === "sources" && syncing) {
-      cls = "busy";
+      kind = "spin";
       name = "자료, 동기화 중";
     } else if (view === "sources" && warehouse?.stale) {
-      cls = "dotted";
+      kind = "dot warn";
       name = "자료, 동기화 필요";
     } else if (view === "settings" && ai && !ai.ready) {
-      cls = "dotted";
+      kind = "dot warn";
       name = "설정, AI 연결 필요";
+    } else if (view === "dash" && reportsOf()?.unseen) {
+      text = reportsOf().unseen > 99 ? "99+" : String(reportsOf().unseen);
+      name = `${VIEWS[view]}, 새 보고서 ${text}개`;
+    } else if (badges[view]) {
+      text = badges[view] > 99 ? "99+" : String(badges[view]);
+      name = `${VIEWS[view]}, 확인 필요 ${badges[view]}개`;
     }
-    badge.hidden = !(text || cls);
-    badge.className = `badge ${cls}`.trim();
+    badge.hidden = !(text || kind);
+    badge.className = `nb ${text ? "count warn" : kind}`.trim();
     badge.textContent = text;
     link.setAttribute("aria-label", name);
-    link.setAttribute("data-tip", name);
+    // The words stand in the rail's tooltips; elsewhere they are written out.
+    if (rail) link.setAttribute("data-tip", name);
+    else link.removeAttribute("data-tip");
   }
 
-  paintStatus(ai, syncLine);
+  paintStatus(ai, syncStatus(syncLine, syncing));
+  noticeReport();
+  settings.paintCounts();
+  paintPanelNav();
   for (const line of document.querySelectorAll(".vh-project")) line.textContent = state.id || "";
   paintTitle();
   paintLayout();
+  tabs.paint();
+}
+
+// A count on a view's nav item, none at 0. It belongs to the open project and is dropped with it.
+// A mark the shell itself puts on that item (answering, syncing, ...) goes first.
+function setBadge(view, n) {
+  const count = Number.isInteger(n) && n > 0 ? n : 0;
+  if ((badges[view] || 0) === count) return;
+  badges[view] = count;
+  paintShell();
 }
 
 function paintTitle() {
@@ -634,22 +1141,39 @@ function render() {
   paintBanner();
 }
 
+// Opens the sidebar when it is the rail, for a shortcut whose field is in it. True when it did.
+function openSide() {
+  if (state.mode !== "desktop" || !railNow()) return false;
+  togglePanel();
+  return true;
+}
+
+// The sidebar: the drawer in app mode; on the desktop it folds to the rail and back. A rail that a list view made
+// by itself opens for this visit only.
 function togglePanel() {
   if (state.mode === "app") {
     if ($("drawer").open) closeDrawer();
     else openDrawer();
     return;
   }
-  if (state.view !== "ask") return;
-  const collapsed = !pref("collapsed");
-  const inside = $("panel").contains(document.activeElement) || document.activeElement === $("split");
-  setPref("collapsed", collapsed);
+  const opening = railNow();
+  const inside = ["rail", "panel", "split", "statusbar"].some((id) => $(id).contains(document.activeElement));
+  const auto = autoRail();
+  if (opening) {
+    if (pref("collapsed")) setPref("collapsed", false);
+    if (auto) railOpen = true;
+  } else if (auto && railOpen) {
+    railOpen = false;
+  } else {
+    setPref("collapsed", true);
+  }
   rootElement.setAttribute("data-animate", "");
-  setTimeout(() => rootElement.removeAttribute("data-animate"), 220);
+  setTimeout(() => rootElement.removeAttribute("data-animate"), 300);
   paintShell();
   explorer.paint();
-  if (collapsed && inside) document.querySelector("#v-ask .vh-panel")?.focus();
-  else if (!collapsed) $("panel").querySelector("button, input, [tabindex='0']")?.focus();
+  if (!inside) return;
+  if (opening) $("side-toggle").focus();
+  else $("side-expand").focus();
 }
 
 function openDrawer() {
@@ -668,23 +1192,47 @@ function closeDrawer() {
 
 // --- routing ------------------------------------------------------------------------------------
 
-function hashOf(id, view, cid) {
-  return `#/${encodeURIComponent(id)}${view ? `/${view}` : ""}${view === "ask" && cid ? `/${cid}` : ""}`;
+// `arg`: ask — the conversation id; files — {source, path, from, to}; wiki — {rest: [segment]}.
+function hashOf(id, view, arg) {
+  const parts = view === "evals" ? ["review", "evals"] : view ? [view] : [];
+  if (view === "ask" && arg) parts.push(arg);
+  else if (view === "files" && arg?.source) {
+    parts.push(encodeURIComponent(arg.source));
+    if (arg.path) parts.push(encodeURIComponent(arg.path));
+    if (arg.path && arg.from) parts.push(`${arg.from}-${arg.to || arg.from}`);
+  } else if (view === "wiki" && arg?.rest) parts.push(...arg.rest.map(encodeURIComponent));
+  return [`#/${encodeURIComponent(id)}`, ...parts].join("/");
 }
 
 function parseHash() {
-  const match = /^#\/([^/]+)(?:\/([a-z]+))?(?:\/([^/]*))?$/.exec(location.hash);
+  const match = /^#\/([^/]+)(?:\/(.*))?$/.exec(location.hash);
   if (!match) return {};
   try {
-    const view = Object.hasOwn(VIEWS, match[2]) ? match[2] : null;
-    return { id: decodeURIComponent(match[1]), view, cid: view === "ask" && CID.test(match[3] || "") ? match[3] : null };
+    const id = decodeURIComponent(match[1]);
+    const [name, ...rest] = (match[2] || "").split("/");
+    let view = Object.hasOwn(VIEWS, name) && name !== "evals" ? name : null;
+    let cid = null, params = null;
+    if (view === "ask") cid = rest.length === 1 && CID.test(rest[0]) ? rest[0] : null;
+    else if (view === "review" && rest[0] === "evals" && FEATURES.evals) view = "evals";
+    else if (view === "files") {
+      const [source, path, lines] = rest.map(decodeURIComponent);
+      const range = /^(\d{1,7})-(\d{1,7})$/.exec(lines || "");
+      if (source) {
+        params = { source, path: path || null, from: path && range ? Number(range[1]) : null,
+          to: path && range ? Number(range[2]) : null };
+      }
+    } else if (view === "wiki") {
+      if (!FEATURES.wiki) view = null;
+      else if (rest.length) params = { rest: rest.map(decodeURIComponent) };
+    }
+    return { id, view, cid, params };
   } catch {
     return {};
   }
 }
 
-function go(view, id = state.id, cid = null) {
-  const target = hashOf(id, view, cid);
+function go(view, id = state.id, arg = null) {
+  const target = hashOf(id, view, arg);
   if (location.hash === target) route();
   else location.hash = target;
 }
@@ -695,6 +1243,7 @@ async function open(id) {
   state.id = id;
   resetProject();
   for (const module of Object.values(modules)) module.reset();
+  tabs.reset();
   failure = null;
   closeMenu(false);
   explorer.paint();
@@ -718,20 +1267,24 @@ async function route() {
     render();
     return;
   }
-  let { id, view, cid } = parseHash();
-  if (!ids.includes(id)) [id, view, cid] = [ids[0], null, null];
+  let { id, view, cid, params } = parseHash();
+  if (!ids.includes(id)) [id, view, cid, params] = [ids[0], null, null, null];
   if (id !== state.id || !state.project) {
     if (id !== state.id || state.error) {
       state.view = view || state.view || "sources";  // where the skeleton shows
+      state.route = params || null;
       await open(id);
     } else {
       return;  // still loading; the load in flight finishes the routing
     }
     const now = parseHash();
     if (now.id && now.id !== id && ids.includes(now.id)) return;
-    if (now.id === id) ({ view, cid } = now);
+    if (now.id === id) ({ view, cid, params } = now);
   }
   view = view || (state.project?.warehouse.exists ? "ask" : "sources");
+  // The old address of a hidden screen leads to the switch that brings it back.
+  const hidden = !advanced() && (view === "sql" || view === "evals");
+  if (hidden) [view, params] = ["settings", null];
   if (view === "ask") {
     // Not listed yet: made in another window since the last look.
     if (!state.chats || (cid && cid !== "new" && cid !== state.cid && !nodeOf(cid))) {
@@ -740,12 +1293,26 @@ async function route() {
       if (location.hash !== hash) return;  // the newer address is routed by its own call
     }
     if (!cid && state.chats) cid = pickChat();
+    if (cid && !ensureTab(cid)) {  // nothing opens: stay where this window is
+      state.scrollTo = null;
+      if (!first && state.view !== "ask") {
+        history.replaceState(null, "", hashOf(id, state.view, state.route));
+        return;
+      }
+      const strip = readTabs();
+      cid = strip.includes(state.cid) ? state.cid : strip[strip.length - 1];
+    }
   } else {
     cid = null;
   }
-  const target = hashOf(id, view, cid);
+  const target = hashOf(id, view, view === "ask" ? cid : params);
   if (location.hash !== target) history.replaceState(null, "", target);
+  state.route = params || null;
   enter(view, cid);
+  if (hidden) {
+    settings.showAdvanced();
+    toast("고급 기능이 꺼져 있습니다.");
+  }
 }
 
 function enter(view, cid) {
@@ -753,6 +1320,7 @@ function enter(view, cid) {
   const switching = view === "ask" && !!cid && cid !== state.cid;
   if (view !== state.view) {
     modules[state.view]?.leave?.();
+    railOpen = false;  // a rail opened by hand closes again on the next list view
     failure = null;
     $("tip").style.display = "none";
   } else if (switching && state.cid) {
@@ -768,7 +1336,10 @@ function enter(view, cid) {
   render();
   modules[view].enter?.();
   explorer.paint();
-  if (view === "ask" && state.cid && state.cid !== "new" && !state.chat && !state.deleted) loadChat().catch(fail);
+  // A cached conversation is on screen already; it is refreshed all the same.
+  if (view === "ask" && state.cid && state.cid !== "new" && (switching || !state.chat) && !state.deleted) {
+    loadChat().catch(fail);
+  }
   if (view === "review" && state.project) loadReview().then(() => state.view === "review" && review.paint());  // the file may have changed
   if (changed && !first && !$("drawer").open) $("main").focus({ preventScroll: true });
   first = false;
@@ -777,7 +1348,9 @@ function enter(view, cid) {
 
 // --- polling ------------------------------------------------------------------------------------
 
-let timer = null, due = 0, ticking = false;
+let timer = null, due = 0, ticking = false, statusAt = 0;
+const REPO_EVERY = 10000;  // ms between two readings of /api/status while the open project has 저장소 분석
+const STATUS_EVERY = 30000;  // and without it: a scheduled report may have been made
 
 const working = () => state.project?.busy === "sync" || state.chats?.busy === "sync"
   || !!state.chats?.running.length || !!state.chat?.running || settings.testing();
@@ -823,6 +1396,12 @@ async function tick() {
       }
       if (!left() && state.project) await loadChats();
       if (settings.testing()) await settings.poll();
+      // The status line of the repositories (and the toast of a publish) moves without anything here asking for it.
+      if (!left() && Date.now() - statusAt > (repoOf() ? REPO_EVERY : STATUS_EVERY)) {
+        statusAt = Date.now();
+        await loadStatus();
+        if (!left()) paintShell();
+      }
     }
   } catch (error) {
     if (!state.lost) fail(error);
@@ -889,14 +1468,160 @@ function welcome() {
   const form = h("form", { class: "stack", novalidate: true,
     onsubmit: (e) => { e.preventDefault(); busy(start, () => create(field)).then((done) => { if (done) fill(root); }); } },
     field.node, start);
-  fill(root, h("div", { class: "card welcome" },
+  fill(root, h("div", { class: "welcome" },
+    h("p", { class: "wordmark" }, "askdb"),
     h("h1", null, "자료에 대해 우리말로 물어보세요"),
-    h("p", { class: "muted" }, "폴더, GitHub 저장소, 웹사이트를 등록하면 askdb가 내용을 읽어 두고, 질문에 표와 차트로 답합니다. 원본 파일은 읽기만 합니다."),
+    h("p", { class: "lede" }, "폴더, GitHub 저장소, 웹사이트를 등록하면 askdb가 내용을 읽어 두고, 질문에 표와 차트로 답합니다. 원본 파일은 읽기만 합니다."),
     h("ol", null, [["자료 추가", "분석할 폴더나 저장소, 웹사이트를 고릅니다"], ["동기화", "자료를 읽어 분석용 데이터로 만듭니다"],
       ["질문", "궁금한 것을 물어보면 답과 근거를 보여 줍니다"]].map(([title, line], i) =>
       h("li", null, h("span", { class: "stepnum", "aria-hidden": "true" }, String(i + 1)),
         h("div", null, h("b", null, title), h("span", { class: "line" }, line))))),
-    form));
+    form,
+    FEATURES.backup && transferGuide(),
+    FEATURES.backup && restoreBlock()));
+  const place = storage.firstRunBlock(state.status);
+  if (place) root.firstElementChild.prepend(place);
+}
+
+// 다른 PC에서 쓰던 askdb를 옮기는 순서 (design §7.4); step 3 is the folder field of the block below it.
+const TRANSFER_STEPS = ["이전 PC: 설정 › 백업과 복원 › 다른 PC로 내보내기 (프로젝트마다)", "만들어진 zip 파일을 이 PC로 복사",
+  "아래에 그 폴더를 적고 [찾기] → 가져올 파일 선택", "설정 › AI 연결에서 다시 연결 (API 키는 옮겨지지 않습니다)",
+  "폴더 자료가 있으면 [자료 폴더 연결], 그다음 [지금 동기화]"];
+
+function transferGuide() {
+  return h("section", { class: "transfer", "aria-labelledby": "transfer-title" },
+    h("h2", { id: "transfer-title" }, "다른 PC에서 쓰던 askdb를 옮기려면"),
+    h("ol", null, TRANSFER_STEPS.map((text) => h("li", null, text))));
+}
+
+// After an import whose backup lists folder sources: say so, and offer the dialog that points them at folders here.
+function importedDialog(name, count) {
+  const connect = h("button", { type: "submit", class: "btn primary", "data-key": "connect-imported" }, "자료 폴더 연결");
+  const dialog = openDialog({
+    title: "자료 폴더 연결",
+    body: h("p", null, `가져왔습니다. 폴더 자료 ${count}개를 이 PC의 폴더에 연결하세요.`),
+    footer: [btn("나중에", () => dialog.close()), connect],
+    onSubmit: () => storage.repointDialog(base(name), { done: () => loadProject().then(render, fail) }),
+  });
+}
+
+// With no project there is no 설정 to restore from: the first screen offers the backups itself.
+// No project is open, so the app does not poll; the block looks again while a restore runs.
+function restoreBlock() {
+  const content = h("div", { class: "stack" });
+  const block = h("details", { class: "restore" }, summary("백업에서 복원", { id: "restore-title" }), content);
+  let list = null, error = null, pending = null, timer = null, autoOpened = false;
+  let scanText = "", scan = null, scanError = null, scanning = false;  // 다른 폴더의 백업에서 복원
+
+  const again = (label) => h("div", { class: "row" },
+    // Not `busy`: a disabled button loses the keyboard focus that the repaint keeps.
+    btn(label, () => look(), { kind: "small", glyph: "sync", attrs: { "data-key": "welcome-again" } }));
+
+  const row = (item, place = null) => h("li", null,
+    h("span", { class: "grow" }, settings.backupLine(item)),
+    btn("새 프로젝트로 복원…", () => settings.restoreDialog(item, { onDone: started, place }), { kind: "small", attrs: {
+      disabled: !!list.restore.running, "data-key": `welcome-restore-${place ? "scan-" : ""}${item.file}` } }));
+
+  async function lookIn(text) {
+    const wanted = text.trim();
+    if (!wanted) return;
+    scanning = true;
+    scanError = null;
+    paint();
+    try {
+      scan = await api("/api/backups/scan", "POST", { folder: wanted });
+    } catch (failed) {
+      scan = null;
+      scanError = failed;
+    }
+    scanning = false;
+    if (block.isConnected) paint();
+  }
+
+  const scanField = () => {
+    const input = h("input", { type: "text", id: "welcome-scan", value: scanText, autocomplete: "off", spellcheck: "false",
+      "data-key": "welcome-scan", oninput: (e) => { scanText = e.target.value; },
+      onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); lookIn(scanText); } } });
+    return h("div", { class: "field" },
+      h("label", { for: "welcome-scan" }, "다른 폴더의 백업에서 복원"),
+      h("div", { class: "dl-inline" }, input,
+        btn("찾기", () => lookIn(scanText), { attrs: { disabled: scanning, "data-key": "welcome-scan-go" } })),
+      scanning && h("p", { class: "help", role: "status" }, "찾는 중…"),
+      scanError && callout("crit", h("p", { class: "message" }, scanError.message)),
+      scan && h("p", { class: "mono", lang: "en", translate: "no" }, scan.folder),
+      scan && (scan.backups.length
+        ? h("ul", { class: "restorelist", "aria-label": "찾은 백업 목록", "data-scroll": "restore-scan" },
+          scan.backups.map((item) => row(item, scan.place)))
+        : h("p", { class: "help", role: "status" }, "이 폴더에 askdb 백업 파일이 없습니다.")));
+  };
+
+  function paint() {
+    if (!list) {
+      fill(content, error ? [errorCallout(error, "백업 목록을 불러오지 못했습니다."), again("다시 보기")] : skeleton());
+      return;
+    }
+    const folder = h("span", { class: "mono", lang: "en", translate: "no" }, list.folder);
+    if (!autoOpened && list.backups.length) { block.open = true; autoOpened = true; }
+    fill(content,
+      h("p", { class: "help" }, "백업 zip 파일을 아래 폴더에 두면 여기에서 새 프로젝트로 복원할 수 있습니다. "
+        + "파일 이름은 만든 그대로 두세요."),
+      h("div", { class: "folderline" }, folder,
+        btn("복사", () => copyText(list.folder, folder), { kind: "small", glyph: "copy",
+          attrs: { "aria-label": "백업 폴더 복사", "data-key": "welcome-folder" } })),
+      list.restore.running && h("p", { class: "help", role: "status" }, `${list.restore.name} 으로 복원하는 중입니다…`),
+      list.restore.error && callout("crit", h("p", { class: "message" }, `복원하지 못했습니다. ${list.restore.error}`)),
+      error && errorCallout(error),
+      list.backups.length
+        ? h("ul", { class: "restorelist", "aria-label": "백업 목록", "data-scroll": "restore" }, list.backups.map((item) => row(item)))
+        : h("p", { class: "help" }, "찾은 백업이 없습니다"),
+      (!list.backups.length || error) && again("다시 보기"),
+      scanField());
+  }
+
+  async function started(name) {
+    pending = name;
+    await look();
+  }
+
+  async function look() {
+    clearTimeout(timer);
+    try {
+      list = await api("/api/backups");
+      error = null;
+    } catch (failed) {
+      error = failed;
+    }
+    if (state.ended) return;
+    if (!error && list.restore.running) {
+      pending = list.restore.name;  // also one started before this page was loaded
+      timer = setTimeout(look, 1000);
+    } else if (!error && pending) {
+      const name = pending;
+      pending = null;
+      if (!list.restore.error) {
+        await restored(name, list.restore.folder_sources || 0).catch(fail);
+        return;
+      }
+    }
+    if (block.isConnected) paint();
+  }
+
+  async function restored(name, folders) {
+    await loadStatus();
+    if (block.isConnected) {
+      fill($("v-welcome"));
+      location.hash = hashOf(name, "sources");
+      await route();
+    } else {  // a project was made meanwhile: whoever is in it is not taken away
+      paintShell();
+    }
+    if (folders > 0) importedDialog(name, folders);
+    else toast("복원했습니다. 동기화하면 질문할 수 있습니다.");
+  }
+
+  paint();
+  queueMicrotask(look);  // after the card is on the page
+  return block;
 }
 
 function newProject() {
@@ -914,7 +1639,7 @@ function newProject() {
 function stepsGuide() {
   const count = state.project?.sources.length || 0;
   const steps = [
-    { title: "자료 추가", done: count > 0, line: count ? `자료 ${count}개 등록됨` : "폴더, 저장소, 웹사이트를 고릅니다" },
+    { title: "자료 추가", done: count > 0, line: count ? `자료 ${count}개 등록됨` : "폴더, 저장소, 웹사이트, 파일을 고릅니다" },
     { title: "동기화", done: !!state.project?.warehouse.exists, line: "자료를 읽어 분석용 데이터로 만듭니다" },
     { title: "질문", done: false, line: "우리말로 물어보면 표와 차트로 답합니다" },
   ];
@@ -953,6 +1678,20 @@ function applyMode() {
   rootElement.setAttribute("data-mode", state.mode);
   rootElement.toggleAttribute("data-forced", !!mode);
   for (const radio of document.querySelectorAll("input[data-choice=mode]")) radio.checked = radio.value === (mode || "auto");
+  applyDensity();
+}
+
+// 보통 or 촘촘하게 (remembered in the prefs); compact is for the desktop only, the phone keeps its touch sizes.
+function applyDensity() {
+  const value = pref("density");
+  if (state.mode === "desktop" && value === "compact") rootElement.setAttribute("data-density", "compact");
+  else rootElement.removeAttribute("data-density");
+  for (const radio of document.querySelectorAll("input[data-choice=density]")) radio.checked = radio.value === value;
+}
+
+function chooseDensity(value) {
+  setPref("density", value === "compact" ? "compact" : "standard");
+  applyDensity();
 }
 
 // After the mode changed: the explorer moves and everything is painted for the new shape.
@@ -977,7 +1716,7 @@ function applyTheme() {
   const label = `테마: ${word}. 누르면 ${THEME_WORDS[next]}`;
   button.setAttribute("aria-label", label);
   button.setAttribute("data-tip", label);
-  button.replaceChildren(icon(glyph));
+  button.replaceChildren(icon(glyph), h("span", { class: "text" }, "테마"));
 }
 
 function chooseMode(value) {
@@ -1009,11 +1748,15 @@ function chooseTheme(value) {
 export const app = {
   state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
   loadStatus, loadProject, loadChats, loadChat, loadMeta, loadReview, when,
-  openSql: (text) => { sql.load(text); go("sql"); },
+  openSql: (text) => { if (advanced()) { sql.load(text); go("sql"); } },
+  advanced, sqlFree, setAdvanced: (value) => { setPref("advanced", !!value); applyAdvanced(); },
   go, fail, render, paintShell, schedule,
-  chooseMode, chooseTheme, choices: () => ({ mode: mode || "auto", theme: theme || "auto" }),
-  mutateChats, openChat, newChat, chatCreated, openWindow, openExternal, exportUrl, pref, setPref,
-  togglePanel, openDrawer, closeDrawer, busyChat, unread,
+  chooseMode, chooseTheme, chooseDensity, stopAll: stopEverything,
+  choices: () => ({ mode: mode || "auto", theme: theme || "auto", density: pref("density") }),
+  mutateChats, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
+  togglePanel, openSide, pane, openDrawer, closeDrawer, busyChat, unread,
+  FEATURES, tabs: tabApi, isUnseen, markSeen, askNew, setBadge, wikiChanged: () => wiki.reloadList(),
+  hashOf: (view, arg = null, id = state.id) => hashOf(id, view, arg),
 };
 
 function wire() {
@@ -1030,21 +1773,34 @@ function wire() {
     $(button).addEventListener("click", () => { closeDrawer(); go(view); });
   }
   $("sb-run").addEventListener("click", (e) => runningMenu(e.currentTarget));
+  $("sb-repo").addEventListener("click", () => go("sources"));
   $("tabs").addEventListener("click", (e) => {
     const link = e.target.closest("a");
-    if (link && link.getAttribute("href") === location.hash) { e.preventDefault(); route(); }
+    if (!link) return;
+    // In the rail the icon of the section that is open unfolds the sidebar, where its content is.
+    if (railNow() && SECTION[link.dataset.view] === SECTION[state.view]) { e.preventDefault(); togglePanel(); }
+    else if (link.getAttribute("href") === location.hash) { e.preventDefault(); route(); }
   });
+  $("side-toggle").addEventListener("click", togglePanel);
+  $("side-expand").addEventListener("click", togglePanel);
   splitter($("split"), {
-    reset: () => 280,
-    read: () => $("panel").getBoundingClientRect().width,
+    min: SIDE_MIN, max: SIDE_MAX,
+    reset: defaultWidth,
+    read: () => $("rail").getBoundingClientRect().width,
     commit: (width) => setPref("panelW", width),
   });
   document.addEventListener("keydown", (e) => {
     // `code`, not `key`: the shortcut also works while a Korean keyboard is on.
     if (e.code !== "KeyB" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || $("dlg").open) return;
-    if (state.mode === "desktop" && state.view !== "ask") return;
     e.preventDefault();
     togglePanel();
+  });
+  document.addEventListener("keydown", tabKey);
+  addEventListener("storage", (e) => {
+    if (e.key !== UI_KEY && e.key !== null) return;
+    applyDensity();
+    applyAdvanced();
+    tabsElsewhere();
   });
   document.querySelector(".skip").addEventListener("click", (e) => { e.preventDefault(); $("main").focus(); });
   wide.addEventListener("change", reshape);
@@ -1058,13 +1814,31 @@ function wire() {
     refresh();
     schedule();
   });
-  channel?.addEventListener("message", (e) => { if (e.data?.project === state.id) refresh(); });
+  channel?.addEventListener("message", (e) => {
+    if (e.data?.project !== state.id) return;
+    if (e.data.tabs) tabsElsewhere();
+    else refresh();
+  });
 }
 
 async function start() {
   setApp(app);
-  for (const module of [...Object.values(modules), explorer]) module.init(app);
+  const gate = await storage.fetchStatus().catch(() => null);
+  if (gate?.data?.setup) {  // no usable workspace: nothing else of the page works
+    state.status = gate;
+    storage.setupScreen(gate);
+    return;
+  }
+  if (gate?.data?.moving) {  // a move is running (started in another tab or window): only its progress
+    state.status = gate;
+    storage.movingScreen(gate.data.boot);
+    return;
+  }
+  buildSlots();
+  for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
   resetProject();
+  advancedDrawn = advanced();
+  stowAdvanced();
   applyMode();
   applyTheme();
   wire();

@@ -1,0 +1,355 @@
+"""Web server: wiki routes (design wiki §7.2, design v07 §11-§12). `ctx` is built by `web.create_app`.
+
+A build does not set `hub.busy`: questions stay available, and the build waits at its gate while
+one is being answered. The chosen scope is saved in `local/wiki.json`, not in `project.yaml`. Page
+paths from the browser are only compared with the listing of a wiki folder.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime as dt
+import time
+import traceback
+from functools import partial
+
+import duckdb
+from anyio import to_thread
+from starlette.routing import Route
+
+from . import (agent, autosync, backends, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs, wiki_history, wiki_links,
+               wiki_notes, wiki_ocr, wiki_text)
+from .ingest import redact
+
+GATE_POLL = 0.3  # seconds between looks while the build waits for a question
+EMPTY = {"documents": 0, "parts": 0, "cached": 0, "calls": 0}
+IMAGE, IMAGES = 10_000_000, 500_000_000  # the limits of design §6.5, told to the screen (W2 enforces them)
+# A save writes the file only; the warehouse follows once the page has been quiet, or at the latest.
+INDEX_QUIET, INDEX_MOST, INDEX_AGAIN, INDEX_TRIES = 20.0, 120.0, 30.0, 3
+
+
+def answering(hub) -> bool:
+    """Whether the build's next call must wait."""
+    return (bool(hub.asks) or bool(hub.assist.get("running"))
+            or bool(hub.eval.get("running")) and hub.eval.get("phase") not in (None, "queued"))
+
+
+def index_soon(project, hub, now: bool = False) -> None:
+    """One waiting index per project: each save moves it, `now` makes it due at once."""
+    moment, state = time.monotonic(), hub.wiki_index
+    task = state.get("task")
+    if task is None or task.done():
+        state.update(first=moment, last=moment, now=now, wake=asyncio.Event())
+        state["task"] = asyncio.create_task(indexer(project, hub))
+    else:
+        state.update(last=moment, now=state["now"] or now)
+        state["wake"].set()
+
+
+async def indexer(project, hub) -> None:
+    state, tries, retry_at = hub.wiki_index, 0, 0.0
+    while True:
+        due = 0.0 if state["now"] else min(state["last"] + INDEX_QUIET, state["first"] + INDEX_MOST)
+        wait = max(due, retry_at) - time.monotonic()
+        if wait > 0:
+            state["wake"].clear()
+            with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                await asyncio.wait_for(state["wake"].wait(), wait)
+            continue
+        async with hub.edit:
+            seen, busy = state["last"], False
+            state["now"] = False
+            if hub.busy != "sync":  # a sync reads the pages itself
+                state["running"] = running = asyncio.get_running_loop().create_future()
+                try:
+                    await to_thread.run_sync(wiki.index, project)
+                except model.Busy:  # a command-line sync holds the warehouse
+                    busy = True
+                except (Exception, SystemExit):
+                    traceback.print_exc()
+                finally:
+                    state.pop("running", None)
+                    running.set_result(None)
+        if busy and tries < INDEX_TRIES:
+            tries, retry_at = tries + 1, time.monotonic() + INDEX_AGAIN
+        elif state["last"] != seen:
+            state["first"], tries, retry_at = state["last"], 0, 0.0
+        else:
+            return
+
+
+async def past_index(hub) -> None:
+    """Waits for an index that is running now: it holds `hub.edit` only for the moment, and a
+    question or a sync that arrives meanwhile is not to be refused for it."""
+    if running := hub.wiki_index.get("running"):
+        await asyncio.wait([running])
+
+
+def read_soon(project, hub, batches: int | None = None) -> None:
+    """Starts reading the pictures that have not been read, if an engine is here and nobody is
+    working. One task per project, one batch at a time."""
+    task = hub.wiki_text.get("task")
+    if task is None or task.done():
+        hub.wiki_text["task"] = asyncio.create_task(reader(project, hub, batches))
+
+
+async def reader(project, hub, batches: int | None) -> None:
+    try:
+        engine, _ = await to_thread.run_sync(wiki_ocr.pick)
+        while engine and not hub.busy and not hub.backup.get("running") and batches != 0:
+            names = await to_thread.run_sync(wiki_text.pending, project, engine.name)
+            if not names:
+                return
+            found = await to_thread.run_sync(wiki_text.read_batch, project, engine, names)
+            if found["words"]:
+                index_soon(project, hub)
+            batches = None if batches is None else batches - 1
+            await asyncio.sleep(0)
+    except (Exception, SystemExit):
+        traceback.print_exc()
+
+
+def routes(ctx) -> list:
+    def refused(function, *args):
+        try:
+            return function(*args)
+        except wiki.WikiError as exc:
+            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
+
+    def planned(project) -> tuple[dict, list]:
+        if not project.warehouse.is_file():
+            return EMPTY, []
+        try:
+            data = wiki_build.gather(project)
+        except duckdb.Error:  # a damaged or very old warehouse: the pages are still shown
+            return EMPTY, []
+        return wiki_build.plan(project, data), wiki_build.scope(project, data)
+
+    def listing(project, wanted: bool) -> dict:
+        pending = wiki.load_pending(project)
+        found = wiki.pages(project)
+        cycle, today = wiki_due.options(project)["review_days"], dt.date.today().isoformat()
+        later = wiki_due.snoozed(project)
+        pages = [{**wiki.summary(page, pending, cycle), "snoozed": later.get(page.rel, "") > today} for page in found]
+        names, ambiguous = wiki_links.names(found)
+        with wiki.lock(project):  # what is listed, not what was read: an unreadable page keeps its draft
+            wiki_fs.sweep_drafts(project, {rel for rel, _ in wiki._listing(project.wiki)})
+            with contextlib.suppress(OSError):
+                wiki_history.sweep(project)
+                wiki_text.sweep(project)
+        counts = {status: sum(p["status"] == status and p["kind"] != "index" for p in pages)
+                  for status in wiki.STATUSES}
+        counts["stale"] = sum(p["stale"] for p in pages)
+        plan, scope = planned(project) if wanted else (None, None)
+        held = wiki_fs.trash(project, unused=False)["items"]
+        return {"pages": pages, "counts": counts, "plan": plan, "scope": scope,
+                "folders": wiki_fs.tree(project),
+                "names": names, "ambiguous": ambiguous,
+                "pinned": wiki_fs.pins(project), "requests": wiki_notes.open_requests(project),
+                "trash": {"count": len(held), "bytes": sum(item["bytes"] for item in held)},
+                "limits": {"pages": wiki.MAX_PAGES, "edit": wiki.MAX_EDIT, "image": IMAGE, "images": IMAGES,
+                           "depth": wiki.MAX_DEPTH}}
+
+    @ctx.api
+    async def show(request):
+        _, project, hub = ctx.open_project(request)
+        state = dict(hub.wiki)  # one moment, before anything is awaited
+        running = bool(state.get("running"))
+        found = await ctx.blocking(listing, project, not running)
+        if running:  # what was planned at the start: not counted again at every poll
+            found.update(plan=state["plan"], scope=state["scope"])
+        build = {"running": running, **{key: state.get(key) for key in ("started_at", "event", "result", "error")}}
+        return {**found, "build": build}
+
+    async def execute(project, hub, state: dict, choice, given: dict) -> None:
+        def on_event(event: dict) -> None:
+            state["event"] = event
+
+        async def gate() -> None:
+            while answering(hub):
+                state["event"] = {**(state["event"] or {}), "gated": True}
+                await asyncio.sleep(GATE_POLL)
+            if state["event"]:
+                state["event"] = {key: value for key, value in state["event"].items() if key != "gated"}
+
+        try:
+            result = await wiki_build.build(project, choice, given, on_event, gate)
+            state.update(result=result, error=result.get("error"))
+        except (backends.BackendError, wiki.WikiError, model.Busy) as exc:  # said as they are
+            state["error"] = str(exc)
+        except (Exception, SystemExit) as exc:
+            traceback.print_exc()
+            state["error"] = agent.describe_error(exc)
+        finally:
+            state["running"] = False
+
+    @ctx.api
+    async def start(request):
+        _, project, hub = ctx.open_project(request)
+        data = await ctx.body(request)
+        chosen, minutes = data.get("sources"), data.get("minutes")
+        if not (isinstance(chosen, list) and 0 < len(chosen) <= 500 and all(isinstance(s, str) for s in chosen)):
+            raise ctx.ApiError(400, "sources: 자료를 하나 이상 고르세요.")
+        if minutes is not None and (type(minutes) is not int or not 5 <= minutes <= 600):
+            raise ctx.ApiError(400, "minutes: 5에서 600 사이의 정수여야 합니다.")
+        _, choice, ai = await ctx.blocking(backends.current)
+        plan, scope = await ctx.blocking(planned, project)
+        await autosync.yield_to_person(hub)  # an automatic sync gives way
+        await past_index(hub)
+        # No await from here to the task: two requests cannot both pass the checks.
+        if hub.busy == "sync":
+            raise ctx.ApiError(409, "동기화 중에는 위키를 만들 수 없습니다.", "busy")
+        if hub.edit.locked():
+            raise ctx.ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+        if hub.wiki.get("running"):
+            raise ctx.ApiError(409, "이미 위키를 만드는 중입니다.", "busy")
+        if hub.eval.get("running"):
+            raise ctx.ApiError(409, "평가를 중지한 뒤 위키를 만드세요.", "busy")
+        if ctx.testing():
+            raise ctx.ApiError(409, "연결 테스트 중에는 위키를 만들 수 없습니다.", "busy")
+        if not project.warehouse.is_file():
+            raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
+        if not ai["ready"]:
+            raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
+        if wiki.reserved(project):
+            raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
+        known = [item["source"] for item in scope]
+        sources = [name for name in known if name in chosen]
+        if not sources:
+            raise ctx.ApiError(400, "읽을 문서가 있는 자료를 고르세요.", "no_documents")
+        wiki_build.save_selection(project, sources)
+        scope = [{**item, "selected": item["source"] in sources} for item in scope]
+        state = {"running": True, "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": None,
+                 "result": None, "error": None, "plan": plan, "scope": scope, "task": None, "cancelled": False}
+        hub.wiki = state
+        task = state["task"] = asyncio.create_task(
+            execute(project, hub, state, choice, {"sources": sources, "minutes": minutes, "max_calls": None}))
+        # A task cancelled before it first ran never entered its `try`.
+        task.add_done_callback(lambda done: state.update(running=False))
+        return {}, 202
+
+    @ctx.api
+    async def cancel(request):
+        _, _, hub = ctx.open_project(request)
+        state = hub.wiki
+        if not state.get("running"):
+            return {"cancelled": False}
+        if not state["cancelled"]:  # once: the local steps that follow are to finish
+            state["cancelled"] = True
+            state["task"].cancel()
+        await asyncio.wait([state["task"]], timeout=10)
+        return {"cancelled": True}
+
+    @ctx.api
+    async def show_page(request):
+        _, project, _ = ctx.open_project(request)
+        def read():
+            shown = wiki.detail(project, request.path_params["rel"])
+            return {**shown, "backlinks": wiki_links.backlinks(project, shown["path"]),
+                    "draft": wiki_fs.draft_info(project, shown["path"])}
+
+        return await ctx.blocking(refused, read)
+
+    @ctx.api
+    async def change_page(request):
+        _, project, hub = ctx.open_project(request)
+        rel = request.path_params["rel"]
+        data = await ctx.body(request)
+        action, sha = ctx.string(data, "action", 20), ctx.string(data, "sha", 64)
+        if action == "save":
+            return await save(project, hub, rel, sha, data)
+        await autosync.yield_to_person(hub)  # an automatic sync gives way
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            changed = await ctx.blocking(refused, wiki.act, project, rel, None, action, sha, data.get("text"),
+                                         data.get("aliases"), data.get("tags"),
+                                         {k: data[k] for k in ("owner", "review_days", "checked") if k in data})
+            # Busy: a command-line sync holds the warehouse; it reads the pages itself.
+            with contextlib.suppress(model.Busy):
+                await ctx.blocking(wiki.index, project)
+        return {"sha": changed} if action in ("props", "check") else {}
+
+    async def save(project, hub, rel: str, sha: str, data: dict) -> dict:
+        """`save` (design wiki autosave §6.2). Each flag must be `true` exactly."""
+        text = data.get("text")
+        flag = {name: data.get(name) is True for name in ("auto", "settle", "keep", "ai", "force", "restore", "first")}
+        version = data.get("version") if isinstance(data.get("version"), str) and len(data["version"]) <= 40 else None
+        if not flag["auto"]:  # the timer never stops an automatic sync
+            await autosync.yield_to_person(hub)
+        try:
+            async with hub.edit:
+                ctx.idle_for_edit(hub)
+                result = await ctx.blocking(refused, partial(
+                    wiki.save_page, project, rel, sha, text,
+                    **{name: flag[name] for name in ("ai", "force", "restore", "first")}, version=version))
+                hub.wiki_saved = time.monotonic()
+                waiting = not (hub.wiki_index.get("task") is None or hub.wiki_index["task"].done())
+                if result["changed"] or flag["settle"] and waiting:
+                    index_soon(project, hub, now=flag["settle"])
+                    read_soon(project, hub)
+        except ctx.ApiError as exc:
+            if flag["keep"] and exc.code in ("stale", "busy"):  # the window may be gone by now
+                with contextlib.suppress(wiki.WikiError, OSError):
+                    await ctx.blocking(wiki_fs.draft_refused, project, rel, sha, text,
+                                       "ai" if flag["ai"] else None)  # a held proposal stays held
+            raise
+        # what was typed is saved: its draft is not needed any more
+        await ctx.blocking(wiki_fs.draft_saved, project, rel, sha, wiki.saved_body(text))
+        return {"sha": result["sha"], "listed": result["listed"]}
+
+    base = ctx.base + "/wiki"
+    # --- the words in pictures (design wiki more §1.5) -----------------------------------------
+
+    ctx.read_pictures = read_soon   # for the scheduler's catch-up, one batch a pass
+
+    def reading(hub) -> bool:
+        task = hub.wiki_text.get("task")
+        return task is not None and not task.done()
+
+    @ctx.api
+    async def text_status(request):
+        _, project, hub = ctx.open_project(request)
+        return {**await ctx.blocking(wiki_text.status, project), "running": reading(hub)}
+
+    @ctx.api
+    async def text_run(request):
+        _, project, hub = ctx.open_project(request)
+        if hub.busy == "sync":
+            raise ctx.ApiError(409, "동기화가 끝난 뒤에 읽습니다.", "busy")
+        read_soon(project, hub)
+        return {}, 202
+
+    def shown(record) -> dict:
+        if record is None:
+            return {"state": "pending", "engine": "", "at": "", "why": "", "text": ""}
+        return {**{k: record.get(k, "") for k in ("state", "engine", "at", "why")},
+                "text": redact(record["text"], keep_lines=True)[0]}
+
+    def one(project, name: str, again: bool):
+        refused(wiki_assets.opened_doc if name.endswith(".html") else wiki_assets.opened, project, name)
+        if again and name.endswith(".html"):
+            wiki_text.extract_html(project, name)
+        elif again:
+            engine, why = wiki_ocr.pick()
+            if engine is None:
+                raise ctx.ApiError(409, why, "no_engine")
+            wiki_text.read_batch(project, engine, [name])
+        return shown(wiki_text.read(project, name))
+
+    @ctx.api
+    async def text_show(request):
+        _, project, _ = ctx.open_project(request)
+        return await ctx.blocking(one, project, request.path_params["name"], False)
+
+    @ctx.api
+    async def text_again(request):
+        _, project, hub = ctx.open_project(request)
+        found = await ctx.blocking(one, project, request.path_params["name"], True)
+        index_soon(project, hub)
+        return found
+
+    return [Route(path, handler, methods=[method]) for method, path, handler in (
+        ("GET", base, show), ("POST", base + "/build", start), ("POST", base + "/build/cancel", cancel),
+        ("GET", base + "/pages/{rel:path}", show_page), ("POST", base + "/pages/{rel:path}", change_page),
+        ("GET", base + "/text", text_status), ("POST", base + "/text/run", text_run),
+        ("GET", base + "/assets/{name}/text", text_show), ("POST", base + "/assets/{name}/text", text_again))]

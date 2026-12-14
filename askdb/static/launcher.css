@@ -1,0 +1,13 @@
+/* 연결 선택 (desktop app): only how the app's own parts are laid out. No colour, size or icon of its own. */
+body.solo{display:flex;flex-direction:column;align-items:center;justify-content:safe center}
+body.solo>svg{display:none}
+.launcher{flex:none;width:100%;max-width:640px;display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.launcher>header{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3)}
+.launcher h1{font:var(--f-h1)}
+.launcher h2{font:var(--f-h3)}
+.conn{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);flex-wrap:wrap}
+.conn+.conn{border-top:1px solid var(--line)}
+.conn>.check{flex:1;min-width:200px}
+.conn-name{display:flex;flex-direction:column;min-width:0}
+.conn>.callout{flex-basis:100%}
+.launch-foot{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap}

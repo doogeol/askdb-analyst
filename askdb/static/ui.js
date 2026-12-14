@@ -61,19 +61,90 @@ export async function busy(button, work) {
   }
 }
 
+// `menu: true` marks a button that opens a menu or a list: aria-haspopup and the 14 px chevron
+// (`menu: "listbox"` names the other kind).
 export function btn(label, onclick, options = {}) {
-  const { kind = "", glyph, attrs = {} } = options;
-  return h("button", { type: "button", class: `btn ${kind}`.trim(), onclick, ...attrs },
-    glyph && icon(glyph), label);
+  const { kind = "", glyph, attrs = {}, menu = false } = options;
+  return h("button", { type: "button", class: `btn ${kind}`.trim(), onclick,
+    "aria-haspopup": menu ? (menu === true ? "menu" : menu) : null, ...attrs },
+  glyph && icon(glyph), label, menu && icon("chev-down", "chev"));
 }
+
+// An on/off setting: role=switch with the state in words (켜짐/꺼짐), so that colour is not the only cue.
+// onchange(next, element) may return a promise; if it (or the call) fails, the switch goes back.
+// The element has `.checked` (get/set) and `.setChecked(value)`.
+let switchSeq = 0;
+export function switchControl({ label, checked = false, onchange, key, disabled = false, describedby } = {}) {
+  const labelId = `sw${++switchSeq}`;
+  const state = h("span", { class: "switch-state", "aria-hidden": "true" });
+  const button = h("button", { type: "button", class: "switch", role: "switch", "aria-checked": "false",
+    "aria-labelledby": labelId, "aria-describedby": describedby || null, "data-key": key || null, disabled: disabled || null,
+    onclick: async () => {
+      if (button.getAttribute("aria-busy") === "true") return;
+      const next = !button.checked;
+      button.setChecked(next);
+      try {
+        const work = onchange?.(next, button);
+        if (work && typeof work.then === "function") {
+          button.setAttribute("aria-busy", "true");
+          await work;
+        }
+      } catch (error) {
+        button.setChecked(!next);
+        app?.fail?.(error);
+      } finally {
+        button.removeAttribute("aria-busy");
+      }
+    } },
+  h("span", { class: "switch-label", id: labelId }, label), state,
+  h("span", { class: "switch-track", "aria-hidden": "true" }, h("span", { class: "switch-thumb" })));
+  button.setChecked = (value) => {
+    button.setAttribute("aria-checked", String(!!value));
+    state.textContent = value ? "켜짐" : "꺼짐";
+  };
+  Object.defineProperty(button, "checked", { get: () => button.getAttribute("aria-checked") === "true",
+    set: (value) => button.setChecked(value) });
+  button.setChecked(checked);
+  return button;
+}
+
+// A search field: icon on the left, a clear button once there is text. Esc clears, then (when empty)
+// blurs; `escape: false` leaves Esc to the caller (a popover closes on it). Returns the box; `box.input`
+// is the field. oninput(value) runs on every change (not during IME composition's intermediate keys).
+export function searchBox({ label = "검색", placeholder = "", value = "", oninput, key, escape = true, attrs = {} } = {}) {
+  const input = h("input", { type: "text", autocomplete: "off", spellcheck: "false", "aria-label": label,
+    placeholder, value, "data-key": key || null, ...attrs });
+  const clear = h("button", { type: "button", class: "btn quiet iconbtn small clear", "aria-label": "지우기", tabindex: "-1",
+    hidden: !value, onclick: () => { input.value = ""; sync(); input.focus(); } }, icon("x"));
+  const sync = () => { clear.hidden = !input.value; oninput?.(input.value); };
+  input.addEventListener("input", sync);
+  if (escape) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      if (input.value) { e.preventDefault(); e.stopPropagation(); input.value = ""; sync(); } else input.blur();
+    });
+  }
+  const box = h("div", { class: "search" }, icon("search", "s16"), input, clear);
+  box.input = input;
+  return box;
+}
+
+// The row of a stepped dialog: ["주소와 인증", "범위", "확인"], current index (0-based); earlier steps are done.
+export const stepper = (steps, current) => h("ol", { class: "stepper", "aria-label": "단계" },
+  steps.map((name, i) => h("li", { class: i < current ? "done" : null, "aria-current": i === current ? "step" : null },
+    h("span", { class: "step-no" }, i < current ? icon("tick") : String(i + 1)),
+    h("span", null, name, i < current && h("span", { class: "sr" }, " (완료)")))));
+
+// The summary of a <details>: the 14 px chevron symbol turns when it opens (no ▸ ▾ text glyphs).
+export const summary = (label, attrs = {}) => h("summary", attrs, icon("chev-down", "chev"), label);
 
 // --- messages -----------------------------------------------------------------------------------
 
-const GLYPH = { info: null, warn: "warn", crit: "warn", good: "tick" };
+const GLYPH = { info: "info", warn: "warn", crit: "warn", good: "tick" };
 
 export function callout(kind, content, options = {}) {
-  const { head, action, glyph = GLYPH[kind] } = options;
-  return h("div", { class: `callout ${kind}`, role: kind === "crit" ? "alert" : null },
+  const { head, action, glyph = GLYPH[kind], role = kind === "crit" ? "alert" : null } = options;
+  return h("div", { class: `callout ${kind}`, role },
     glyph && icon(glyph),
     h("div", { class: "body" }, head && h("p", { class: "head" }, head), content),
     action);
@@ -84,12 +155,23 @@ export const errorCallout = (error, head) => callout("crit", [
   error.snippet && codeBlock(error.snippet),
 ], { head });
 
-export function toast(message) {
+// At most three at once, role=status (the #toasts live region). 4 s; 8 s with an `action`
+// ({label, onclick}); the toast stays while the pointer or the keyboard is on it.
+export function toast(message, options = {}) {
+  const { action, ms = action ? 8000 : 4000 } = options;
   const box = document.getElementById("toasts");
-  const item = h("div", { class: "toast" }, message);
+  let timer = null, held = false;
+  const item = h("div", { class: "toast" }, h("span", null, message),
+    action && btn(action.label, () => { item.remove(); action.onclick?.(); }, { kind: "quiet small" }));
+  const arm = () => { clearTimeout(timer); timer = setTimeout(() => { if (!held) item.remove(); }, ms); };
+  const hold = (on) => () => { held = on; if (!on) arm(); };
+  item.addEventListener("pointerenter", hold(true));
+  item.addEventListener("pointerleave", hold(false));
+  item.addEventListener("focusin", hold(true));
+  item.addEventListener("focusout", hold(false));
   box.append(item);
-  while (box.children.length > 2) box.firstChild.remove();
-  setTimeout(() => item.remove(), 3000);
+  while (box.children.length > 3) box.firstChild.remove();
+  arm();
 }
 
 export async function copyText(text, source, done = "복사했습니다") {
@@ -114,6 +196,53 @@ export async function copyText(text, source, done = "복사했습니다") {
   }
 }
 
+// Copies `text`; where the browser has no clipboard for this page (plain http, a refusal) the text is
+// shown in a dialog, selected, to copy by hand. `title` names that dialog.
+export async function copyOrShow(text, done = "복사했습니다", title = "복사할 내용") {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(done);
+    return true;
+  } catch {
+    const area = h("textarea", { class: "input copy-area", readonly: true, rows: "12", spellcheck: "false",
+      "aria-label": title, "data-key": "copy-area" }, text);
+    const dialog = openDialog({
+      title,
+      body: [h("p", { class: "help" }, "이 브라우저에서는 자동으로 복사할 수 없습니다. 아래 글을 선택해서 복사하세요."), area],
+      footer: [btn("닫기", () => dialog.close(), { attrs: { "data-key": "copy-close" } })],
+    });
+    area.focus();
+    area.select();
+    return false;
+  }
+}
+
+// A file the server makes: fetched first, so that a refusal is shown as a message and not saved as a file.
+export async function downloadFrom(href, fallback = "askdb") {
+  let response;
+  try {
+    response = await fetch(href);
+  } catch {
+    toast("서버에 연결하지 못했습니다");
+    return false;
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    toast(data.error || `내려받지 못했습니다 (HTTP ${response.status})`);
+    return false;
+  }
+  const named = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") || "");
+  let file = fallback;
+  try { file = named ? decodeURIComponent(named[1]) : fallback; } catch { /* keep the fallback */ }
+  const blobUrl = URL.createObjectURL(await response.blob());
+  const link = h("a", { href: blobUrl, download: file, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  return true;
+}
+
 export const copyButton = (text, source, key, label = "복사") =>
   btn(label, (e) => copyText(text, source || e.currentTarget.previousElementSibling), {
     kind: "quiet small", glyph: "copy", attrs: { "data-key": key },
@@ -127,7 +256,7 @@ export function codeBlock(text, options = {}) {
   const { key, lang = "", cls = "" } = options;
   const source = String(text ?? "");
   const pre = h("pre", { class: `code ${lang ? "" : "wrap"} ${cls}`.replace(/\s+/g, " ").trim(),
-    lang: "en", translate: "no", tabindex: "0" },
+    lang: "en", translate: "no", tabindex: "0", role: "region", "aria-label": "코드" },
   lang ? tokens(lang, source).map(([name, part]) => (name ? h("span", { class: name }, part) : part)) : source);
   const box = h("div", { class: "codebox" });
   let more = null;
@@ -144,7 +273,51 @@ export function codeBlock(text, options = {}) {
     }, { kind: "quiet small", attrs: { "data-key": key ? `${key}-more` : null } });
     set(!!key && unfolded.has(key));
   }
-  box.append(h("div", { class: "codehead" }, h("span", { class: "codelang" }, lang), more, copyButton(source, pre, key)), pre);
+  // 줄바꿈: wrap long lines or scroll them (the box starts as the caller asked: plain text wraps, code scrolls)
+  const wrapped = () => pre.classList.contains("wrap") && !pre.classList.contains("pre");
+  const wrapper = btn("줄바꿈", () => {
+    const on = !wrapped();
+    pre.classList.toggle("wrap", on);
+    pre.classList.toggle("pre", !on);
+    wrapper.setAttribute("aria-pressed", String(on));
+  }, { kind: "quiet small", attrs: { "aria-pressed": String(wrapped()), "data-key": key ? `${key}-wrap` : null } });
+  box.append(h("div", { class: "codehead" }, h("span", { class: "codelang" }, lang), more, wrapper, copyButton(source, pre, key)), pre);
+  return box;
+}
+
+// Highlighted lines, one list of nodes per line. The lines are read as one text, so a string or a
+// comment that runs over several of them keeps its colour. No `lang`: plain.
+export function tokenLines(lang, lines) {
+  if (!lang) return lines.map((line) => [line]);
+  const out = [[]];
+  for (const [name, part] of tokens(lang, lines.join("\n"))) {
+    part.split("\n").forEach((piece, i) => {
+      if (i) out.push([]);
+      if (piece) out[out.length - 1].push(name ? h("span", { class: name }, piece) : piece);
+    });
+  }
+  while (out.length < lines.length) out.push([]);
+  return out;
+}
+
+// Numbered lines: a grid of number and code cells. `from`: the number of the first line.
+// `mark`: {a, b, label} highlights lines a..b (by their numbers); the first highlighted number cell
+// carries data-mark, so a caller can scroll to it.
+export function lineBlock(lines, { from = 1, lang = "", mark = null } = {}) {
+  const box = h("div", { class: "lineblock", lang: "en", translate: "no", tabindex: "0", role: "region", "aria-label": "코드" });
+  let marked = false;
+  tokenLines(lang, lines).forEach((parts, i) => {
+    const number = from + i;
+    const inside = !!mark && number >= mark.a && number <= mark.b;
+    const first = inside && !marked;
+    if (first) {
+      marked = true;
+      if (mark.label) box.append(h("span", { class: "lb-label", lang: "ko" }, mark.label));
+    }
+    box.append(h("span", { class: inside ? "lb-no mark" : "lb-no", "data-mark": first ? "" : null }, String(number)),
+      // an empty cell would be left out of a copied selection
+      h("span", { class: inside ? "lb-code mark" : "lb-code" }, parts.some(Boolean) ? parts : "\n"));
+  });
   return box;
 }
 
@@ -166,10 +339,17 @@ export function emptyState({ glyph, title, text, actions, extra }) {
 let opened = 0;
 
 // One dialog element for the whole app. Returns { close, setError, body, form }.
-export function openDialog({ title, body, footer, onSubmit, onClose }) {
+// `wide`: the 760 px variant (평가, connector steps). `cls`: a class of its own while it is open. `guard()`: asked
+// when × or the browser's Esc would close it; false keeps it open.
+export function openDialog({ title, body, footer, onSubmit, onClose, wide = false, cls = "", guard = null }) {
   closeMenu(false);
+  closePopover(false);
   const dialog = document.getElementById("dlg");
   if (dialog.open) dialog.close();
+  dialog.classList.toggle("wide", !!wide);
+  if (dialog.dataset.cls) dialog.classList.remove(dialog.dataset.cls);
+  dialog.dataset.cls = cls;
+  if (cls) dialog.classList.add(cls);
   const turn = ++opened;
   const opener = document.activeElement;
   const openerKey = opener?.getAttribute?.("data-key");
@@ -177,19 +357,39 @@ export function openDialog({ title, body, footer, onSubmit, onClose }) {
   const content = h("div", { class: "dlg-body" }, body);
   const form = h("form", { novalidate: true },
     h("header", null, h("h2", { id: "dlg-title" }, title),
-      btn(null, () => dialog.close(), { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
+      btn(null, () => { if (!guard || guard()) dialog.close(); }, { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
     content,
     problem,  // outside the scrolling part: a refusal is never out of sight
     footer && h("footer", null, footer));
   form.addEventListener("submit", (e) => { e.preventDefault(); onSubmit?.(e); });
   fill(dialog, form);
-  dialog.addEventListener("close", () => {
+  // The rule above the footer shows only while the body scrolls.
+  const rule = form.querySelector("footer");
+  const watch = rule && typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => rule.classList.toggle("rule", content.scrollHeight > content.clientHeight + 1)) : null;
+  watch?.observe(content);
+  const held = (e) => { if (guard && !guard()) e.preventDefault(); };
+  dialog.addEventListener("cancel", held);
+  // `close` is fired later, as a task: the event of the dialog this one replaced (opened from inside it)
+  // arrives once this one is already open, and is not this one's.
+  const closed = () => {
+    if (turn === opened && dialog.open) return;
+    dialog.removeEventListener("close", closed);
+    dialog.removeEventListener("cancel", held);
+    if (turn === opened && cls) dialog.classList.remove(cls);
+    watch?.disconnect();
     onClose?.();
     if (turn !== opened) return;  // another dialog took over: it keeps the focus
     const back = opener?.isConnected && opener !== document.body ? opener : openerKey && byKey(document, openerKey);
     back?.focus({ preventScroll: true });
-  }, { once: true });
+  };
+  dialog.addEventListener("close", closed);
   dialog.showModal();
+  // Focus goes to the first field (a confirmation names its own safe button with autofocus); not on a phone,
+  // where a field would raise the keyboard over the sheet.
+  if (!inAppMode() && !dialog.querySelector("[autofocus]")) {
+    content.querySelector("input:not([type=hidden],[type=checkbox],[type=radio],[disabled]),select:not([disabled]),textarea:not([disabled])")?.focus({ preventScroll: true });
+  }
   return {
     form, body: content,
     close: () => { if (turn === opened) dialog.close(); },
@@ -214,6 +414,9 @@ export function confirmDialog({ title, text, ok, danger }) {
 // --- formatting ---------------------------------------------------------------------------------
 
 export const num = (value) => value.toLocaleString("ko-KR", { maximumFractionDigits: 10 });
+
+export const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB`
+  : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`);
 
 export function cellText(value) {
   if (value === null || value === undefined) return "";
@@ -280,9 +483,13 @@ export function downloadCsv(result, name) {
 export const copyTable = (result) => copyText(toTsv(result), null,
   result.truncated ? `표를 복사했습니다 (${num(result.rows.length)}행까지)` : "표를 복사했습니다");
 
-export const tableButtons = (result, name, key) => [
+// `excel`: the address of the server's xlsx of this table; given only where the server keeps the table
+// and has XlsxWriter.
+export const tableButtons = (result, name, key, excel = null) => [
   btn("표 복사", () => copyTable(result), { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${key}-copy` } }),
   btn("CSV", () => downloadCsv(result, name), { kind: "quiet small", glyph: "down", attrs: { "data-key": `${key}-csv` } }),
+  excel && btn("엑셀", () => downloadFrom(excel, "askdb.xlsx"),
+    { kind: "quiet small", glyph: "down", attrs: { "data-key": `${key}-xlsx` } }),
 ];
 
 function tableOf(result, rows) {
@@ -295,21 +502,33 @@ function tableOf(result, rows) {
         v === null || v === undefined ? h("span", { class: "null" }, "–") : cellText(v)))))));
 }
 
-// `first`: show that many rows, with a button for the rest.
-export function dataTable(result, { label, first, key, footer = true } = {}) {
-  const box = h("div", { class: "card tablecard" });
+// `first`: show that many rows, with a button for the rest. `card: false`: no card (a table in an answer);
+// `caption`: the line above it ("표 1. …"); `actions`: nodes at the right of the foot (tableButtons(...)).
+export function dataTable(result, { label, first, key, footer = true, card = true, caption, actions } = {}) {
+  const box = h("div", { class: card ? "card tablecard" : "tablecard" });
   let all = false;
   const paint = () => {
     const short = first && !all && result.rows.length > first;
     const count = result.truncated ? `${num(result.rows.length)}행까지만 표시합니다` : `${num(result.rows.length)}행`;
+    const more = first && result.rows.length > first;
     fill(box,
+      caption && h("div", { class: "tablecap" }, caption),
       h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": label || "결과 표", "data-scroll": key },
         tableOf(result, short ? result.rows.slice(0, first) : result.rows)),
-      (footer || (first && result.rows.length > first)) && h("div", { class: "tablefoot" }, h("span", null, count),
-        first && result.rows.length > first && btn(short ? `전체 ${num(result.rows.length)}행 보기` : "접기",
-          () => { all = !all; paint(); }, { kind: "quiet small", attrs: { "data-key": `${key}-all` } })));
+      (footer || more || actions) && h("div", { class: "tablefoot" }, h("span", null, count),
+        (more || actions) && h("div", { class: "tablefoot-actions" },
+          more && btn(short ? `전체 ${num(result.rows.length)}행 보기` : "접기",
+            () => { all = !all; paint(); }, { kind: "quiet small", attrs: { "data-key": `${key}-all` } }),
+          actions)));
   };
   paint();
+  // Paper has every row: shows all of them and gives back how to fold them again.
+  box.unfold = () => {
+    if (all || !first || result.rows.length <= first) return () => {};
+    all = true;
+    paint();
+    return () => { all = false; paint(); };
+  };
   return box;
 }
 
@@ -320,6 +539,7 @@ const inAppMode = () => root().getAttribute("data-mode") === "app";
 
 export function setApp(given) {
   app = given;
+  document.getElementById("tip")?.setAttribute("role", "tooltip");
   tooltips();
 }
 
@@ -336,7 +556,6 @@ export function viewhead({ title = "", crumbs = [], actions = [], menu = null, t
   const keyed = (button, key) => { button.setAttribute("data-key", key); return button; };
   const header = h("header", { class: "viewhead" },
     keyed(iconButton("menu", "대화 목록 열기 (서랍)", () => app.openDrawer(), { cls: "vh-menu", tip: null }), "vh-drawer"),
-    keyed(iconButton("panel", "대화 목록 열기", () => app.togglePanel(), { cls: "vh-panel" }), "vh-panel"),
     h("div", { class: "vh-title" },
       h("div", { class: "vh-line" },
         crumbs.length > 0 && [h("span", { class: "vh-crumbs", title: crumbs.join(" › ") }, h("bdi", { dir: "ltr" }, crumbs.join(" › "))),
@@ -393,6 +612,9 @@ export function viewhead({ title = "", crumbs = [], actions = [], menu = null, t
 
 let menuOpen = null;  // { anchor, key, at, off }
 
+// A menu or a popover is open: Esc belongs to it first (design 10.4).
+export const floatingOpen = () => !!menuOpen || !!popOpen;
+
 export function closeMenu(refocus = true) {
   const state = menuOpen;
   if (!state) return;
@@ -409,31 +631,65 @@ export function closeMenu(refocus = true) {
   back?.focus({ preventScroll: true });
 }
 
-// items: {label, icon, hint, danger, disabled, onSelect} or "sep". `at`: a pointer position.
+// Typeahead over labelled rows: letters typed within 700 ms make one prefix; one letter repeated walks
+// through the rows that start with it. labels() -> strings; find(key, from) -> index or -1.
+function typeahead(labels) {
+  let text = "", timer = null;
+  return (key, from) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { text = ""; }, 700);
+    text += key.toLocaleLowerCase();
+    const rows = labels().map((label) => label.toLocaleLowerCase());
+    const same = [...text].every((c) => c === text[0]);
+    const prefix = same ? text[0] : text;
+    const start = prefix.length === 1 ? from + 1 : from;
+    for (let i = 0; i < rows.length; i += 1) {
+      const at = (start + i + rows.length) % rows.length;
+      if (rows[at].startsWith(prefix)) return at;
+    }
+    return -1;
+  };
+}
+
+// items: {label, icon, hint, sub, danger, disabled, tip, key (data-key), onSelect, radio | check (checked)} or "sep".
+// `radio`/`check` rows are menuitemradio/menuitemcheckbox with a tick column. `at`: a pointer position.
 export function openMenu(anchor, items, { at } = {}) {
   const again = menuOpen && menuOpen.anchor === anchor && !at;
   closeMenu(again);
+  closePopover(false);
   if (again) return;
   const box = document.getElementById("menu");
   const sheet = inAppMode();
-  const entries = items.filter(Boolean).map((item) => (item === "sep"
-    ? h("div", { class: "menu-sep", role: "separator" })
-    : h("button", { type: "button", role: "menuitem", tabindex: "-1", class: item.danger ? "danger" : null,
+  const list = items.filter(Boolean);
+  const ticks = list.some((item) => item !== "sep" && (item.radio || item.check));
+  const entries = list.map((item) => {
+    if (item === "sep") return h("div", { class: "menu-sep", role: "separator" });
+    const role = item.radio ? "menuitemradio" : item.check ? "menuitemcheckbox" : "menuitem";
+    const text = item.sub
+      ? h("span", { class: "menu-main" }, h("span", { class: "menu-label" }, item.label), h("span", { class: "menu-sub" }, item.sub))
+      : h("span", { class: "menu-label" }, item.label);
+    return h("button", { type: "button", role, tabindex: "-1", class: item.danger ? "danger" : null,
       "aria-disabled": item.disabled ? "true" : null,
+      "aria-checked": item.radio || item.check ? String(!!item.checked) : null,
+      "data-tip": item.tip || null,
+      "data-key": item.key || null,
       onpointermove: (e) => e.currentTarget.focus({ preventScroll: true }),
       onclick: () => {
         if (item.disabled) return;
         closeMenu(true);  // first: a dialog opened by the choice returns the focus to the anchor
         item.onSelect?.();
       } },
+    ticks && h("span", { class: "menu-tick", "aria-hidden": "true" }, item.checked && icon("tick")),
     h("span", { class: "menu-icon", "aria-hidden": "true" }, item.icon && icon(item.icon)),
-    h("span", { class: "menu-label" }, item.label),
-    item.hint && h("span", { class: "menu-hint" }, item.hint))));
+    text,
+    item.hint && h("span", { class: "menu-hint" }, item.hint));
+  });
   const buttons = entries.filter((e) => e.matches("button"));
   if (!buttons.length) return;
 
   box.replaceChildren(...entries);
   box.classList.toggle("sheet", sheet);
+  box.classList.toggle("has-sub", list.some((item) => item !== "sep" && item.sub));
   box.setAttribute("aria-label", anchor.getAttribute?.("aria-label") || "메뉴");
   box.style.left = "";
   box.style.top = "";
@@ -448,7 +704,9 @@ export function openMenu(anchor, items, { at } = {}) {
   if (!at) anchor.setAttribute?.("aria-expanded", "true");
   const options = { signal: off.signal, capture: true };
   const move = (index) => buttons[(index + buttons.length) % buttons.length].focus({ preventScroll: true });
+  const find = typeahead(() => buttons.map((b) => b.querySelector(".menu-label").textContent));
   box.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
     const index = buttons.indexOf(document.activeElement);
     const step = { ArrowDown: index + 1, ArrowUp: index < 0 ? -1 : index - 1, Home: 0, End: -1 }[e.key];
     if (step !== undefined) {
@@ -461,9 +719,8 @@ export function openMenu(anchor, items, { at } = {}) {
     } else if (e.key === "Tab") {
       closeMenu(true);
     } else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      const letter = e.key.toLocaleLowerCase();
-      const order = buttons.map((_, i) => buttons[(index + 1 + i) % buttons.length]);
-      order.find((b) => b.querySelector(".menu-label").textContent.toLocaleLowerCase().startsWith(letter))?.focus();
+      const found = find(e.key, index < 0 ? -1 : index);
+      if (found >= 0) buttons[found].focus({ preventScroll: true });
     }
   }, { signal: off.signal });
   box.addEventListener("contextmenu", (e) => e.preventDefault(), { signal: off.signal });
@@ -471,11 +728,7 @@ export function openMenu(anchor, items, { at } = {}) {
     if (box.contains(e.target) || (!at && anchor.contains(e.target))) return;
     closeMenu(false);
     // A tap on the scrim of a sheet only closes the sheet.
-    if (sheet) {
-      const swallow = (click) => { click.preventDefault(); click.stopPropagation(); };
-      document.addEventListener("click", swallow, { capture: true, once: true });
-      setTimeout(() => document.removeEventListener("click", swallow, { capture: true }), 600);
-    }
+    if (sheet) swallowNextClick();
   }, options);
   addEventListener("resize", () => closeMenu(false), options);
   // Later, so that a scroll already on its way (focus moved a row into view) does not close it.
@@ -484,6 +737,12 @@ export function openMenu(anchor, items, { at } = {}) {
     document.addEventListener("scroll", (e) => { if (!box.contains(e.target)) closeMenu(false); }, options);
   }, 50);
   move(0);
+}
+
+function swallowNextClick() {
+  const swallow = (click) => { click.preventDefault(); click.stopPropagation(); };
+  document.addEventListener("click", swallow, { capture: true, once: true });
+  setTimeout(() => document.removeEventListener("click", swallow, { capture: true }), 600);
 }
 
 function place(box, anchor, at) {
@@ -496,6 +755,220 @@ function place(box, anchor, at) {
   if (y + height > innerHeight - 8) y = (at ? at.y : rect.top - 4) - height;
   box.style.left = `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`;
   box.style.top = `${Math.max(8, Math.min(y, innerHeight - height - 8))}px`;
+}
+
+// --- popover / listbox --------------------------------------------------------------------------
+//
+// openPopover(anchor, options) -> { el, input, close(), update(patch) } (null when it was open: a second
+// call from the same anchor closes it).
+//   items     [{ value, label, sub, chips: [{label, kind}], aside, disabled, tip }, { group: "연결: …" }, …]
+//   selected  the `value` of the current choice (ticked; the list opens on it)
+//   onSelect  (item) => void, called after the popover closed and the focus went back to the anchor
+//   title     head line (13/700); also the accessible name of the list
+//   search    true | { label, placeholder }: a search field above the list (role=combobox); items are
+//             filtered by label and sub; the focus stays in the field, arrows move the active option
+//   status    { kind: "loading" | "error", text, action: { label, onclick } } replaces the list
+//   empty     text when a search matches nothing
+//   foot      node or text (12, --ink3); placement "auto" | "top" | "bottom"; onClose()
+// ARIA: the anchor gets aria-haspopup=listbox, aria-expanded and aria-controls; the list is role=listbox with
+// aria-activedescendant (on the field when there is one); options are role=option with aria-selected.
+// Keys: Down/Up (Home/End without a field), typeahead, Enter selects, Esc closes without change, Tab closes.
+// In app mode the popover is a bottom sheet. Classes: .pop .pop-head .pop-search .pop-list .pop-group
+// .pop-opt(.active) .pop-tick .pop-main .pop-line .pop-label .pop-sub .pop-aside .pop-status .pop-foot.
+let popOpen = null;  // { anchor, key, box, off, onClose }
+let popSeq = 0;
+const popBound = new WeakSet();
+
+export const closePopover = (refocus = true) => {
+  const state = popOpen;
+  if (!state) return;
+  popOpen = null;
+  state.off.abort();
+  state.box.remove();
+  state.anchor.setAttribute?.("aria-expanded", "false");
+  state.anchor.removeAttribute?.("aria-controls");
+  state.onClose?.();
+  if (!refocus) return;
+  const back = state.anchor.isConnected ? state.anchor : state.key && byKey(document, state.key);
+  back?.focus({ preventScroll: true });
+};
+
+export function openPopover(anchor, config = {}) {
+  const again = popOpen && popOpen.anchor === anchor;
+  closePopover(!!again);
+  closeMenu(false);
+  if (again) return null;
+  let { items = [], status = null, selected } = config;
+  const { title, search = false, onSelect, foot, placement = "auto", empty = "결과가 없습니다", onClose } = config;
+  const searchOptions = search && typeof search === "object" ? search : {};
+  const sheet = inAppMode();
+  const id = `pop${++popSeq}`;
+  let query = "", active = -1, options = [];  // options: [{ item, el }] of the shown, selectable rows
+
+  // The anchor opens with Down as well (once per anchor).
+  if (!popBound.has(anchor)) {
+    popBound.add(anchor);
+    anchor.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && !popOpen && anchor.getAttribute("aria-disabled") !== "true") { e.preventDefault(); anchor.click(); }
+    });
+  }
+
+  const list = h("div", { class: "pop-list", role: "listbox", id: `${id}-list`, tabindex: search ? "-1" : "0",
+    "aria-label": title || anchor.getAttribute("aria-label") || "목록" });
+  const note = h("div", { class: "pop-status", role: "status" });
+  const field = search ? searchBox({ label: searchOptions.label || "검색", placeholder: searchOptions.placeholder || "검색",
+    escape: false, oninput: (value) => { query = value; paint(); },
+    attrs: { role: "combobox", "aria-expanded": "true", "aria-controls": `${id}-list`, "aria-autocomplete": "list" } }) : null;
+  const holder = field && h("div", { class: "pop-search" }, field);
+  const footer = h("div", { class: "pop-foot" }, foot);
+  const box = h("div", { class: sheet ? "pop sheet" : "pop", id, tabindex: "-1" },
+    title && h("div", { class: "pop-head" }, title), holder, note, list, footer);
+  const focusTarget = field ? field.input : list;
+
+  const setActive = (n, scroll = true) => {
+    active = options.length ? Math.max(0, Math.min(n, options.length - 1)) : -1;
+    options.forEach((o, i) => o.el.classList.toggle("active", i === active));
+    if (active >= 0) {
+      focusTarget.setAttribute("aria-activedescendant", options[active].el.id);
+      if (scroll) options[active].el.scrollIntoView({ block: "nearest" });
+    } else {
+      focusTarget.removeAttribute("aria-activedescendant");
+    }
+  };
+  const next = (from, step) => {  // the next enabled row, or -1
+    for (let i = from; i >= 0 && i < options.length; i += step) if (!options[i].item.disabled) return i;
+    return -1;
+  };
+  const choose = (n) => {
+    const item = options[n]?.item;
+    if (!item || item.disabled) return;
+    closePopover(true);  // first: a dialog opened by the choice returns the focus to the anchor
+    onSelect?.(item);
+  };
+
+  function paint() {
+    const q = query.trim().toLocaleLowerCase();
+    const shown = [];
+    let group = null, seq = 0;
+    options = [];
+    const loading = status?.kind === "loading";
+    note.replaceChildren();
+    note.classList.toggle("error", status?.kind === "error");
+    if (status) {
+      note.append(loading
+        ? h("div", { class: "pop-skel", "aria-busy": "true" }, h("span", { class: "sr" }, status.text || "불러오는 중"),
+          h("div", { class: "skel w80" }), h("div", { class: "skel w60" }), h("div", { class: "skel w80" }))
+        : h("p", null, status.text),
+      status.action && h("div", { class: "row" }, btn(status.action.label, status.action.onclick, { kind: "small" })));
+    }
+    if (!status || status.kind === "error") {
+      for (const item of items) {
+        if (item.group) { group = item.group; continue; }
+        if (q && !`${item.label} ${item.sub || ""}`.toLocaleLowerCase().includes(q)) continue;
+        if (group) { shown.push(h("div", { class: "pop-group", role: "presentation" }, group)); group = null; }
+        const on = selected !== undefined && item.value === selected;
+        const el = h("div", { role: "option", id: `${id}-o${seq += 1}`, class: "pop-opt", "aria-selected": String(on),
+          "aria-disabled": item.disabled ? "true" : null, "data-tip": item.tip || null,
+          onpointermove: () => { const n = options.findIndex((o) => o.el === el); if (n !== active && !item.disabled) setActive(n, false); },
+          onclick: () => choose(options.findIndex((o) => o.el === el)) },
+        h("span", { class: "pop-tick", "aria-hidden": "true" }, on && icon("tick")),
+        h("span", { class: "pop-main" },
+          h("span", { class: "pop-line" }, h("span", { class: "pop-label" }, item.label),
+            (item.chips || []).map((c) => h("span", { class: `chip ${c.kind || ""}`.trim() }, c.label))),
+          item.sub && h("span", { class: "pop-sub" }, item.sub)),
+        item.aside && h("span", { class: "pop-aside" }, item.aside));
+        options.push({ item, el });
+        shown.push(el);
+      }
+      if (!shown.length && !status) shown.push(h("div", { class: "pop-status", role: "presentation" }, empty));
+    }
+    list.replaceChildren(...shown);
+    const current = options.findIndex((o) => selected !== undefined && o.item.value === selected && !o.item.disabled);
+    setActive(q ? next(0, 1) : current >= 0 ? current : next(0, 1));
+  }
+
+  closeMenu(false);
+  (anchor.closest?.("dialog[open]") || document.body).append(box);
+  anchor.setAttribute("aria-haspopup", "listbox");
+  anchor.setAttribute("aria-expanded", "true");
+  anchor.setAttribute("aria-controls", `${id}-list`);
+  const off = new AbortController();
+  popOpen = { anchor, key: anchor.getAttribute("data-key"), box, off, onClose };
+  paint();
+  if (!sheet) placePop(box, anchor, placement);
+  focusTarget.focus({ preventScroll: true });
+
+  const find = typeahead(() => options.map((o) => o.item.label));
+  box.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const keyed = { ArrowDown: () => next(active + 1, 1), ArrowUp: () => next(active - 1, -1) };
+    if (!field) { keyed.Home = () => next(0, 1); keyed.End = () => next(options.length - 1, -1); }
+    if (keyed[e.key]) {
+      e.preventDefault();
+      const n = keyed[e.key]();
+      if (n >= 0) setActive(n);
+    } else if (e.key === "Enter" || (e.key === " " && !field)) {
+      e.preventDefault();
+      choose(active);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover(true);
+    } else if (e.key === "Tab") {
+      closePopover(true);
+    } else if (!field && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const n = find(e.key, active);
+      if (n >= 0 && !options[n].item.disabled) setActive(n);
+    }
+  }, { signal: off.signal });
+  box.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest("input,button")) { e.preventDefault(); focusTarget.focus({ preventScroll: true }); }
+  }, { signal: off.signal });
+  const outside = { signal: off.signal, capture: true };
+  document.addEventListener("pointerdown", (e) => {
+    if (box.contains(e.target) || anchor.contains(e.target)) return;
+    closePopover(false);
+    if (sheet) swallowNextClick();
+  }, outside);
+  addEventListener("resize", () => closePopover(false), outside);
+  setTimeout(() => {
+    if (off.signal.aborted) return;
+    document.addEventListener("scroll", (e) => { if (!box.contains(e.target)) closePopover(false); }, outside);
+  }, 50);
+
+  return {
+    el: box, input: field?.input ?? null, close: () => closePopover(true),
+    // New items, status or selection (a catalog that arrived): repainted, the typed filter kept.
+    update(patch = {}) {
+      if ("items" in patch) items = patch.items || [];
+      if ("status" in patch) status = patch.status;
+      if ("selected" in patch) selected = patch.selected;
+      if (popOpen?.box !== box) return;
+      paint();
+      if (!sheet) placePop(box, anchor, placement);
+    },
+  };
+}
+
+// Above or below the anchor, left edges aligned; a "top" popover grows upwards from the anchor.
+function placePop(box, anchor, placement) {
+  const rect = anchor.getBoundingClientRect();
+  const width = box.offsetWidth, height = box.offsetHeight;
+  const below = innerHeight - rect.bottom - 14, above = rect.top - 14;
+  const top = placement === "top" ? (above >= Math.min(height, 160) || above >= below)
+    : placement === "bottom" ? !(below >= Math.min(height, 160) || below >= above)
+      : below < height && above > below;
+  let x = rect.left;
+  if (x + width > innerWidth - 8) x = rect.right - width;
+  box.style.left = `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`;
+  box.style.maxHeight = `${Math.max(160, Math.min(440, (top ? above : below)))}px`;
+  if (top) {
+    box.style.top = "auto";
+    box.style.bottom = `${Math.max(8, innerHeight - rect.top + 6)}px`;
+  } else {
+    box.style.bottom = "auto";
+    box.style.top = `${Math.max(8, rect.bottom + 6)}px`;
+  }
 }
 
 // `data-tip` text in #tip: after half a second of hover, or at once on keyboard focus.
@@ -511,7 +984,7 @@ function tooltips() {
   };
   const show = () => {
     // The tab bar writes its names under the icons.
-    if (!target?.isConnected || menuOpen?.anchor === target || (inAppMode() && target.closest("#tabs"))) return;
+    if (!target?.isConnected || menuOpen?.anchor === target || popOpen?.anchor === target || (inAppMode() && target.closest("#tabs"))) return;
     const tip = document.getElementById("tip");
     (target.closest("#drawer") || document.body).append(tip);
     tip.textContent = target.getAttribute("data-tip");
@@ -521,7 +994,7 @@ function tooltips() {
     const rect = target.getBoundingClientRect();
     const width = tip.offsetWidth, height = tip.offsetHeight;
     let x = rect.left + (rect.width - width) / 2, y = rect.bottom + 6;
-    if (target.closest("#rail")) {
+    if (target.closest("#rail, #statusbar")) {
       x = rect.right + 8;
       y = rect.top + (rect.height - height) / 2;
     } else if (y + height > innerHeight - 4) {

@@ -1,0 +1,75 @@
+/* Numbered evidence (design §5.6): the marker in the text, the 근거 section under the answer. Tokens come from app.css. */
+
+/* The marker: an 18 px pill, a 1 px edge so that it does not vanish on paper, filled on hover and focus.
+   The hit area is 26 px (44 in app mode) through ::after; neighbours keep a 2 px gap. */
+.cite{position:relative;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:18px;height:18px;margin:-4px 1px;padding:0 5px;border:1px solid var(--accent-edge);border-radius:9px;background:var(--accent-soft);color:var(--accent-ink);font:700 11px/16px var(--font);font-variant-numeric:tabular-nums;vertical-align:.3em;cursor:pointer;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease),border-color var(--t-1) var(--ease)}
+.cite::after{content:"";position:absolute;inset:-4px}
+.cite:is(:hover,:focus-visible,[aria-expanded=true]){background:var(--accent-fill);border-color:transparent;color:var(--on-accent)}
+.cite:active{background:var(--accent-fill-hover)}
+:root[data-mode=app] .cite{min-width:20px;height:20px;border-radius:10px}
+/* ::after is placed from the padding box (the 1 px edge is outside it): -13 gives 44 x 44, centred on the pill */
+:root[data-mode=app] .cite::after{inset:-13px}
+
+/* The section: a heading and ruled rows, no boxes. */
+.cite-sec{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0;font:var(--f-ui);color:var(--ink)}
+.cite-title{margin:0;font:700 13px/20px var(--font);color:var(--ink2)}
+.cite-list{display:flex;flex-direction:column;margin:0;padding:0;list-style:none;min-width:0}
+/* number · kind · name and locator · what it holds; the quoted text under the name. The padding is taken back by
+   the margin so that the row can be filled (the hit row) without moving the text. */
+.cite-item{display:grid;grid-template-columns:20px 56px minmax(0,1fr) auto;gap:0 var(--sp-3);align-items:baseline;min-width:0;margin:0 calc(-1 * var(--sp-2));padding:var(--sp-3) var(--sp-2);border-top:1px solid var(--line);border-radius:var(--r-2);scroll-margin:var(--sp-8)}
+.cite-item.hit{background:var(--accent-soft);border-top-color:transparent}
+.cite-item.hit+.cite-item{border-top-color:transparent}
+.cite-item.hit :is(.cite-kind,.cite-loc,.cite-meta,.cite-text){color:var(--accent-ink)}
+.cite-no{display:grid;place-items:center;align-self:start;width:18px;height:18px;margin-top:var(--sp-1);border-radius:9px;background:var(--accent-soft);color:var(--accent-ink);font:700 11px/16px var(--font);font-variant-numeric:tabular-nums}
+.cite-item.hit .cite-no{background:var(--bg-raised)}
+.cite-kind{display:inline-flex;align-items:center;gap:var(--sp-1);font:700 13px/20px var(--font);color:var(--ink2);white-space:nowrap}
+.cite-kind .icon{position:relative;top:1px}
+.cite-main{min-width:0;font:var(--f-meta)}
+.cite-name{display:inline;max-width:100%;padding:0;border:0;background:none;color:var(--accent);font:700 13px/20px var(--mono);text-align:left;text-decoration:underline;text-decoration-color:var(--accent-edge);text-underline-offset:3px;overflow-wrap:anywhere;word-break:normal;cursor:pointer;border-radius:var(--r-1)}
+.cite-name:hover{text-decoration-color:var(--accent)}
+.cite-name.plain{color:var(--ink);font:700 13px/20px var(--font);text-decoration:none;cursor:default}
+.cite-loc{margin-left:var(--sp-2);color:var(--ink2);white-space:nowrap}
+.cite-meta{color:var(--ink3);font:var(--f-meta);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.cite-body{grid-column:3 / -1;display:grid;gap:var(--sp-1);min-width:0;margin-top:var(--sp-1)}
+.cite-body[hidden]{display:none}
+.cite-acts{grid-column:3 / -1;display:flex;flex-wrap:wrap;gap:var(--sp-1);margin:var(--sp-1) 0 0 -10px}
+.cite-body .btn{margin-left:-10px}
+/* 더 보기: a quiet button with a 14 px chevron in the accent colour (it turns over when expanded: app.css .chev). */
+.cite-more>.icon.chev{color:var(--accent)}
+.cite-text{margin:0;font:var(--f-ui);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink2)}
+.cite-item[data-kind=code] .cite-text{padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-code);color:var(--ink);font:var(--f-code)}
+.cite-empty{margin:0;font:var(--f-meta);color:var(--ink3)}
+.cite-rest>summary{min-height:var(--ctl-sm)}
+.cite-rest>.cite-list{margin-top:var(--sp-2)}
+.cite-note{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;font:var(--f-meta);color:var(--ink3)}
+.cite-note .icon{margin-top:3px}
+.cite-data{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.cite-item .tablecard{min-width:0}
+
+/* Phone: the row stacks, number and kind on one line, then name, quote, meta. */
+:root[data-mode=app] .cite-item{grid-template-columns:20px minmax(0,1fr) auto}
+:root[data-mode=app] .cite-kind{grid-column:2}
+:root[data-mode=app] .cite-main,:root[data-mode=app] .cite-body,:root[data-mode=app] .cite-acts{grid-column:2 / -1}
+:root[data-mode=app] .cite-meta{grid-column:3;grid-row:1}
+:root[data-mode=app] .cite-no{grid-row:1}
+:root[data-mode=app] .cite-name{min-height:var(--ctl);display:inline-flex;align-items:center}
+
+/* The 근거 panel (design-ask-dashboard §A1): the time of the data, then 표, 문서, SQL. */
+.basis-time{margin:0;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.basis-sec{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.basis-sec>h3{margin:0}
+.basis-tables{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.basis-table{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-3);padding:var(--sp-2) 0;border-top:1px solid var(--line);min-width:0}
+.basis-name{font:700 13px/20px var(--mono);overflow-wrap:anywhere;min-width:0}
+.basis-desc{font:var(--f-meta);color:var(--ink2);min-width:0;overflow-wrap:anywhere}
+.basis-meta{margin-left:auto;font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.basis-note{margin:0;font:var(--f-meta);color:var(--ink3)}
+
+@media print{.basis-file{display:none!important}}
+
+@media (prefers-reduced-motion:reduce){.cite{transition:none}}
+@media (forced-colors:active){
+  .cite{border:1px solid ButtonText}
+  .cite:is(:hover,:focus-visible,[aria-expanded=true]){forced-color-adjust:none;background:Highlight;color:HighlightText}
+  .cite-item.hit{outline:2px solid Highlight;outline-offset:-2px}
+}

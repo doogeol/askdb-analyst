@@ -1,0 +1,25 @@
+/* One table of a wiki page in a window of its own (tablewin.js): the title, then the table over the whole window. The
+   header row and the first column stay while it scrolls both ways. */
+:root[data-mode] body.tw,body.tw{display:flex;flex-direction:column;height:100vh;height:100dvh;margin:0;overflow:hidden}
+.tw-head{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:var(--head);padding:env(safe-area-inset-top) var(--sp-4) 0;border-bottom:1px solid var(--line)}
+.tw-head h1{flex:1;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--f-h3)}
+#tw-notes{flex:none}
+#tw-notes p{margin:0;padding:var(--sp-2) var(--sp-4);border-bottom:1px solid var(--line);background:var(--warn-soft)}
+.tw-scroll{flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;padding-bottom:env(safe-area-inset-bottom)}
+.tw-scroll:focus-visible{outline-offset:-2px}
+.tw-sheet.md{display:block;zoom:var(--wk-zoom,1)}
+.tw-table{width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}
+.tw-table :is(th,td){min-width:6em;padding:var(--sp-2) var(--sp-3);border-right:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--bg);text-align:left;vertical-align:top;overflow-wrap:break-word;word-break:keep-all}
+.tw-table thead th{position:sticky;top:0;z-index:2;background:var(--bg-raised);border-bottom-color:var(--line-btn)}
+.tw-table tr>:first-child{position:sticky;left:0;z-index:1;border-right-color:var(--line-btn)}
+.tw-table thead tr>:first-child{z-index:3}
+.tw-table :is(th,td).n{text-align:right}
+.tw-table .wk-img{max-width:min(100%,60vw);height:auto}
+.tw-table a.wk-link{cursor:pointer}
+.tw-msg{margin:0;padding:var(--sp-5) var(--sp-4)}
+.tw-zoomcue{position:fixed;top:var(--sp-2);left:50%;translate:-50% 0;z-index:var(--z-pop);margin:0}
+@media print{
+:root body.tw,.tw-scroll{display:block!important;height:auto!important;overflow:visible!important}
+#tw-zoom,#tw-notes{display:none}
+.tw-table :is(th,td){position:static!important}
+}

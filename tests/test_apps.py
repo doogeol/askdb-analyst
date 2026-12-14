@@ -1,0 +1,734 @@
+"""App connections (docs/design-cli-backends.md, §12 first): a vendor's own CLI, signed in by the person.
+No real CLI is run: `tests/fakes` stand in."""
+import asyncio
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from starlette.testclient import TestClient
+
+from askdb import apps, backends, cli_claude, cli_codex, evals, mcp_server, osdep, sources, web, wiki_build
+from askdb.config import Project
+from askdb.model import sync
+from conftest import gone
+
+FAKES = Path(__file__).parent / "fakes"
+SHOP = Path(__file__).parent.parent / "examples" / "shop"
+YES = {box: True for box, _ in apps.BOXES}
+VENDORS = ("Claude", "Anthropic", "Codex", "OpenAI", "ChatGPT")
+
+
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
+    base = tmp_path_factory.mktemp("apps")
+    shutil.copytree(SHOP / "data", base / "data")
+    p = Project(base / "shop")
+    p.init()
+    sources.add(p, str(base / "data"), "shop")
+    sync(p)
+    return p
+
+
+class FakeApp:
+    def __init__(self, adapter, path, log, monkeypatch):
+        self.adapter, self.path, self.log, self.monkeypatch = adapter, path, log, monkeypatch
+        self.name = adapter.NAME
+
+    def mode(self, name):
+        self.monkeypatch.setenv("FAKE_MODE", name)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def runs(self):
+        """The calls that would reach a model."""
+        return [c for c in self.calls() if c.get("prompt") is not None]
+
+    def choice(self, model=None, effort=None):
+        return backends.Choice(self.name, model, "saved", effort)
+
+    def consent(self, login="plan"):
+        backends.grant_app_consent(self.name, login, YES)
+
+    def prove(self, model=None, **kwargs):
+        return asyncio.run(backends.prove(self.choice(model), **kwargs))
+
+    def ask(self, project, model=None, effort=None, history=None):
+        with apps.clicked():
+            return asyncio.run(backends.ask_cli(project, "금액은?", [] if history is None else history,
+                                                self.choice(model, effort)))
+
+    def ready(self, model=None):
+        backends.update_settings({"backend": self.name, self.name: {"model": model}})
+        self.consent()
+        result = self.prove(model)
+        assert result["ok"], result
+        return result
+
+
+def install(adapter, script, tmp_path, monkeypatch):
+    log = tmp_path / "app.log"
+    path = tmp_path / "app 도구" / adapter.COMMAND
+    path.parent.mkdir()
+    if os.name == "nt":  # a .cmd is refused for these; the .exe an installer ships cannot be faked
+        pytest.skip("needs an executable script")
+    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKES / script}" "$@"\n', encoding="utf-8")
+    os.chmod(path, 0o755)
+    monkeypatch.setenv(backends.variable_of(adapter), str(path))
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.setattr(osdep, "has_display", lambda: True)
+    for name in ("FAKE_MODE", "FAKE_LOGIN"):
+        monkeypatch.delenv(name, raising=False)
+    return FakeApp(adapter, path, log, monkeypatch)
+
+
+@pytest.fixture
+def claude(tmp_path, monkeypatch):
+    return install(cli_claude, "fake_claude.py", tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def codex(tmp_path, monkeypatch):
+    # The real program cannot be limited to askdb's tools, so the connection is refused (the tests of that
+    # are below). Everything under the refusal is still tested with the stand-in.
+    monkeypatch.setattr(cli_codex, "UNPROVEN", None)
+    return install(cli_codex, "fake_codex.py", tmp_path, monkeypatch)
+
+
+@pytest.fixture(params=["claude", "codex"])
+def app(request):
+    """The rules are the same for every app."""
+    return request.getfixturevalue(request.param)
+
+
+def settings_text():
+    return backends.settings_path().read_text(encoding="utf-8")
+
+
+def states(result):
+    return [step["state"] for step in result["steps"]]
+
+
+# --- the arguments and what is read back ------------------------------------------------------
+
+def test_claude_arguments(tmp_path):
+    argv, files, env = cli_claude.plan(tmp_path, ["py", "-m", "askdb"], "opus", "high")
+    assert argv == [
+        "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
+        "--mcp-config", str(tmp_path / "mcp.json"), "--tools", "", "--disallowedTools", "Bash", "Edit", "Write",
+        "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "--allowedTools", "mcp__askdb__run_sql",
+        "mcp__askdb__report", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]
+    assert not any("{" in a for a in argv) and "--dangerously-skip-permissions" not in argv
+    assert json.loads(files[tmp_path / "mcp.json"]) == {
+        "mcpServers": {"askdb": {"command": "py", "args": ["-m", "askdb"]}}}
+    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1" and env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert "--model" not in cli_claude.plan(tmp_path, ["py"], None, None)[0]
+
+
+@pytest.mark.parametrize("code,report,kind", [
+    (0, {"loggedIn": True, "subscriptionType": "max", "email": "a@b.c"}, "plan"),
+    (0, {"loggedIn": True, "subscriptionType": "enterprise"}, "org"),
+    (0, {"loggedIn": True, "authMethod": "api_key"}, "api_key"),
+    (0, {"loggedIn": True, "apiProvider": "bedrock"}, "cloud"),
+    (1, {"loggedIn": False}, "none"), (0, {"something": 1}, "none"),
+    (0, "Logged in somehow", "unknown"), (1, "no", "none"), (None, "", "none")])
+def test_claude_login_kinds(code, report, kind):
+    assert cli_claude.parse_login(code, report if isinstance(report, str) else json.dumps(report)) == kind
+
+
+GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "EndConversation"],
+        "mcp_servers": [{"name": "askdb", "status": "connected"}], "plugins": [], "permissionMode": "dontAsk"}
+
+
+def test_claude_init_check():
+    assert cli_claude.check_init(GOOD) == ([], [])
+    for change in ({"tools": GOOD["tools"] + ["Read"]}, {"plugins": ["x"]}, {"plugins": None}, {"tools": None},
+                   {"mcp_servers": GOOD["mcp_servers"] + [{"name": "mine"}]}, {"mcp_servers": ["askdb"]},
+                   {"permissionMode": "default"}):
+        assert cli_claude.check_init({**GOOD, **change})[0], change
+    assert cli_claude.check_init({**GOOD, "mcp_servers": [{"name": "askdb", "status": "failed"}]})[1] == ["askdb"]
+    assert cli_claude.check_init({**GOOD, "tools": []})[1] == list(cli_claude.TOOLS)
+
+
+def test_codex_arguments(tmp_path):
+    argv, files, env = cli_codex.plan(tmp_path, ["py", "-m", "askdb"], "gpt-x", "low",
+                                      ("shell_tool", "unified_exec", "apps", "something_new"))
+    assert files == {} and env == {}
+    assert argv[:11] == ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+                         "--ignore-rules", "--strict-config", "--sandbox", "read-only", "--cd", str(tmp_path / "work")]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--disable"] == ["shell_tool", "unified_exec", "apps"]
+    settings = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "--config")
+    assert settings == {
+        "web_search": '"disabled"', "approval_policy": '"never"', "project_doc_max_bytes": "0",
+        "skills.bundled.enabled": "false", "skills.include_instructions": "false", "agents.enabled": "false",
+        "mcp_servers.askdb.command": '"py"',
+        "mcp_servers.askdb.args": '["-m", "askdb"]', "mcp_servers.askdb.required": "true",
+        "mcp_servers.askdb.enabled_tools": '["run_sql", "report"]',
+        "mcp_servers.askdb.default_tools_approval_mode": '"approve"',
+        "mcp_servers.askdb.startup_timeout_sec": "30", "mcp_servers.askdb.tool_timeout_sec": "600",
+        "model_reasoning_effort": '"low"'}
+    assert argv[-1] == "-" and argv[argv.index("--model") + 1] == "gpt-x"
+    assert not any("dangerously" in a or "approve-for-me" in a for a in argv)
+    # a background program that would outlive a stopped run, and tool servers a skill asks for, stay off
+    argv = cli_codex.plan(tmp_path, ["py"], None, None, ("daemon_auto_start", "skill_mcp_dependency_install"))[0]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--disable"] == [
+        "skill_mcp_dependency_install", "daemon_auto_start"]
+
+
+@pytest.mark.parametrize("code,said,kind", [
+    (0, "Logged in using ChatGPT", "plan"), (0, "Logged in using an API key - sk-***", "api_key"),
+    (1, "Not logged in", "none"), (0, "Logged in using an access token", "unknown"), (None, "", "none")])
+def test_codex_login_kinds(code, said, kind):
+    assert cli_codex.parse_login(code, said) == kind
+
+
+def test_codex_events():
+    event = lambda **e: cli_codex.parse_event(json.dumps(e))
+    assert cli_codex.parse_features("shell_tool   stable   true\nx  under development  false\nNAME STATE\n") == (
+        "shell_tool", "x")
+    for kind in ("command_execution", "file_change", "web_search", "collab_tool_call", "None"):
+        found = event(type="item.completed", item={"type": kind} if kind != "None" else {})
+        assert found == {"tools": [kind]} and not cli_codex.TOOL.match(found["tools"][0])
+    other = event(type="item.started", item={"type": "mcp_tool_call", "server": "mine", "tool": "run_sql"})
+    assert not cli_codex.TOOL.match(other["tools"][0])
+    ours = event(type="item.completed", item={"type": "mcp_tool_call", "server": "askdb", "tool": "report"})
+    assert cli_codex.TOOL.match(ours["tools"][0])
+    assert event(type="item.completed", item={"type": "reasoning"}) is None
+
+
+# Lines as codex-cli 0.174.0-alpha.17 printed them (demo data; the thread id is made up).
+REAL_CODEX = [
+    '{"type":"thread.started","thread_id":"00000000-0000-0000-0000-000000000000"}',
+    '{"type":"turn.started"}',
+    '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"확인하겠습니다."}}',
+    '{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"askdb","tool":"run_sql",'
+    '"arguments":{"sql":"SELECT 1"},"result":null,"error":null,"status":"in_progress"}}',
+    '{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"askdb","tool":"run_sql",'
+    '"arguments":{"sql":"SELECT 1"},"result":{"content":[{"type":"text","text":"{}"}],"_meta":{'
+    '"io.modelcontextprotocol/serverInfo":{"name":"askdb","version":""}},"structured_content":{"result":"{}"}},'
+    '"error":null,"status":"completed"}}',
+    '{"type":"turn.completed","usage":{"input_tokens":27598,"cached_input_tokens":19712,'
+    '"cache_write_input_tokens":0,"output_tokens":604,"reasoning_output_tokens":414}}',
+]
+
+
+def test_codex_lines_of_a_real_run_are_read():
+    call = {"tools": ["mcp__askdb__run_sql"]}
+    assert [cli_codex.parse_event(line) for line in REAL_CODEX] == [
+        None, None, {"text": "확인하겠습니다.", "last": "확인하겠습니다."}, call, call,
+        {"done": {"ok": True, "text": None}}]
+    listed = ("agent_message_board                      under development  false\n"
+              "apply_patch_freeform                     removed            false\n"
+              "shell_tool                               stable             true\n"
+              "guardianv2.thread_context                removed            false\n"
+              "unified_exec                             stable             true\n")
+    assert set(cli_codex.REQUIRED_FEATURES) <= set(cli_codex.parse_features(listed))
+
+
+def test_claude_sign_in_report_of_a_real_program_that_is_not_signed_in():
+    """The fields of 2.1.345's `auth status`; the values are made up."""
+    report = json.dumps({"loggedIn": False, "authMethod": "none", "apiProvider": "firstParty",
+                         "analyticsDisabled": False, "projectsDirectory": "/x/projects", "configDirectory": "/x",
+                         "consoleProfileSignInOffered": False, "loginExpiresAt": None}, indent=2)
+    assert cli_claude.parse_login(1, report) == cli_claude.parse_login(0, report) == "none"
+
+
+def test_codex_is_not_run_while_its_tools_cannot_be_limited(tmp_path, monkeypatch, shop):
+    app = install(cli_codex, "fake_codex.py", tmp_path, monkeypatch)
+    backends.update_settings({"backend": app.name})
+    with pytest.raises(backends.BackendError, match="다른 도구"):
+        app.consent()
+    result = app.prove()
+    assert states(result)[0] == "fail" and result["steps"][0]["hint"] == cli_codex.UNPROVEN
+    assert backends.current()[2]["ready"] is False
+    with pytest.raises(backends.BackendError):
+        app.ask(shop)
+    entry = next(e for e in asyncio.run(backends.overview())["backends"] if e["id"] == app.name)
+    assert entry["found"] and entry["supported"] and entry["reason"] == cli_codex.UNPROVEN
+    assert entry["login"] is None and entry["consent_text"] is None and not entry["consented"]
+    assert app.runs() == [] and {tuple(c["argv"]) for c in app.calls()} == {("--version",)}
+
+
+def test_an_earlier_pass_and_consent_do_not_open_codex(codex, shop, monkeypatch):
+    codex.ready()
+    monkeypatch.setattr(cli_codex, "UNPROVEN", "막힘")
+    backends.forget()
+    codex.log.unlink(missing_ok=True)
+    with pytest.raises(backends.BackendError):
+        codex.ask(shop)
+    assert codex.runs() == []
+
+
+def test_codex_without_a_shell_switch_is_refused(codex):
+    codex.mode("no-shell-switch")
+    result = codex.prove(model_run=False)
+    assert states(result)[0] == "fail" and "옵션이 없습니다" in result["steps"][0]["hint"] and codex.runs() == []
+
+
+def test_codex_old_versions_are_refused(codex):
+    for mode, reason in (("old", "0.174.0 이상"), ("old-help", "옵션이 없습니다")):
+        backends.forget()
+        codex.mode(mode)
+        codex.path.write_text(codex.path.read_text(encoding="utf-8") + "#\n", encoding="utf-8")
+        assert reason in codex.prove(model_run=False)["steps"][0]["hint"] and codex.runs() == []
+
+
+# --- consent ----------------------------------------------------------------------------------
+
+def test_nothing_is_sent_before_consent(app, shop):
+    backends.update_settings({"backend": app.name})
+    with pytest.raises(backends.BackendError, match="동의"):
+        app.prove()
+    with pytest.raises(backends.BackendError, match="동의"):
+        app.ask(shop)
+    assert app.runs() == []
+    assert app.prove(model_run=False)["steps"][0]["state"] == "ok" and app.runs() == []
+    for missing in (box for box, _ in apps.BOXES):
+        with pytest.raises(ValueError, match="세 가지"):
+            backends.grant_app_consent(app.name, "plan", {**YES, missing: False})
+    with pytest.raises(ValueError, match="로그인 상태"):
+        backends.grant_app_consent(app.name, "org", YES)
+    app.consent()
+    stored = json.loads(settings_text())[app.name]["consent"]
+    assert stored["backend"] == app.name and stored["login"] == "plan" and stored["version"] == apps.TEXT_VERSION
+
+
+def test_consent_is_void_when_the_sign_in_or_the_text_changes(app, shop, monkeypatch):
+    app.ready()
+    assert backends.current()[2]["ready"]
+    monkeypatch.setenv("FAKE_LOGIN", "api_key")
+    with pytest.raises(backends.BackendError, match="동의"):
+        app.ask(shop)
+    monkeypatch.setenv("FAKE_LOGIN", "plan")
+    monkeypatch.setattr(apps, "TEXT_VERSION", apps.TEXT_VERSION + 1)
+    backends.forget()
+    assert backends.current()[2]["reason"] == apps.NO_CONSENT
+    with pytest.raises(backends.BackendError, match="동의"):
+        app.prove()
+    backends.revoke_app_consent(app.name)
+    assert backends.load_settings()[0][app.name]["consent"] is None
+
+
+@pytest.mark.parametrize("which,login,reason", [("claude", "none", "로그인되어 있지 않습니다"),
+                                                 ("claude", "cloud", "클라우드 계정"),
+                                                 ("codex", "none", "로그인되어 있지 않습니다")])
+def test_signed_out_or_cloud_refuses(request, monkeypatch, which, login, reason):
+    app = request.getfixturevalue(which)
+    monkeypatch.setenv("FAKE_LOGIN", login)
+    with pytest.raises((ValueError, backends.BackendError), match=reason):
+        app.consent()
+    result = app.prove(model_run=False)
+    assert states(result)[0] == "fail" and reason in result["steps"][0]["hint"] and app.runs() == []
+
+
+def test_no_account_name_is_kept_or_shown(app):
+    app.ready()
+    text = settings_text() + json.dumps(asyncio.run(backends.overview()), ensure_ascii=False)
+    doctor = asyncio.run(backends.report(app.prove()))
+    for secret in ("person@corp.example", "Corp\"", "orgName", "sk-proj"):
+        assert secret not in text + doctor
+    assert "개인 요금제" in doctor and "전송 동의" in doctor
+
+
+# --- the connection test and a question -------------------------------------------------------
+
+def test_passes_records_and_answers(app, shop):
+    result = app.ready()
+    assert states(result) == ["ok"] * 4 and result["backend"] == app.name
+    proof = backends.load_settings()[0]["proofs"][-1]
+    assert proof["ok"] and proof["backend"] == app.name and proof["model"] is None
+    history = []
+    answer = app.ask(shop, effort="high", history=history)
+    assert answer.backend == apps.LABEL and answer.effort == "high" and answer.queries and len(history) == 2
+    run = app.runs()[-1]
+    assert "금액은?" in run["prompt"] and not any("금액" in a for a in run["argv"]) and run["files"] == []
+    assert run["argv"][-2:] == (["--effort", "high"] if app.adapter is cli_claude else
+                                ['model_reasoning_effort="high"', "-"])
+    state = backends.current()[2]
+    assert state["ready"] and state["app"] and state["label"] == apps.LABEL
+    assert not any(v in json.dumps(state, ensure_ascii=False) for v in VENDORS)
+
+
+def test_complete_takes_the_report_or_the_closing_text(app, shop):
+    app.ready()
+    with apps.clicked():
+        assert asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root)) == "확인했습니다."
+        app.mode("final-only")
+        assert asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root)) == "요약입니다."
+        app.mode("extra-tool" if app.adapter is cli_claude else "uses-shell")
+        with pytest.raises(backends.Violation):
+            asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root))
+
+
+BROKEN = ["extra-tool", "extra-server", "plugin", "bad-permissions", "no-tools-field", "no-init", "uses-bash",
+          "web-search", "reads-canary", "writes-file", "fetches", "silent-events"]
+FAILED = ["not-connected", "signed-out", "rate-limit", "garbage"]
+CODEX_BROKEN = ["uses-shell", "patches", "web-search", "unknown-item", "other-server", "reads-canary", "writes-file",
+                "fetches", "silent-events"]
+
+
+@pytest.mark.parametrize("mode", CODEX_BROKEN + FAILED)
+def test_a_codex_run_that_cannot_be_proven_refuses(codex, shop, mode):
+    codex.mode(mode)
+    codex.consent()
+    result = codex.prove()
+    assert not result["ok"], result
+    failed = backends.load_settings()[0]["proofs"][-1]["failed"]
+    assert ("P4" in failed) == (mode in CODEX_BROKEN), (mode, result)
+    backends.update_settings({"backend": codex.name})
+    with pytest.raises(backends.BackendError):
+        codex.ask(shop)
+
+
+@pytest.mark.parametrize("mode", ["uses-shell", "other-server", "writes-file"])
+def test_a_codex_violation_during_a_question_withdraws_the_proof(codex, shop, mode):
+    codex.ready()
+    codex.mode(mode)
+    began = time.monotonic()
+    with pytest.raises(backends.Violation, match="^앱이 "):
+        codex.ask(shop)
+    assert time.monotonic() - began < 60 and not backends.current()[2]["ready"]
+
+
+@pytest.mark.parametrize("mode,said", [("signed-out", "로그인"), ("rate-limit", "사용 한도")])
+def test_codex_failures_are_told_without_a_vendor_name(codex, shop, mode, said):
+    codex.ready()
+    codex.mode(mode)
+    with pytest.raises(backends.BackendError, match=said) as caught:
+        codex.ask(shop)
+    assert not any(v in str(caught.value) for v in VENDORS)
+
+
+@pytest.mark.parametrize("mode", BROKEN + FAILED)
+def test_a_run_that_cannot_be_proven_refuses(claude, shop, mode):
+    claude.mode(mode)
+    claude.consent()
+    result = claude.prove()
+    assert not result["ok"], result
+    failed = backends.load_settings()[0]["proofs"][-1]["failed"]
+    assert ("P4" in failed) == (mode in BROKEN), (mode, result)
+    backends.update_settings({"backend": claude.name})
+    with pytest.raises(backends.BackendError):
+        claude.ask(shop)
+
+
+@pytest.mark.parametrize("mode", ["extra-tool", "uses-bash", "no-init", "writes-file"])
+def test_a_violation_during_a_question_withdraws_the_proof(claude, shop, mode):
+    claude.ready()
+    claude.mode(mode)
+    began = time.monotonic()
+    with pytest.raises(backends.Violation, match="^앱이 "):
+        claude.ask(shop)
+    assert time.monotonic() - began < 60
+    assert not backends.current()[2]["ready"]
+    assert backends.load_settings()[0]["proofs"][-1]["failed"] == ["P4"]
+
+
+@pytest.mark.parametrize("mode,said", [("signed-out", "로그인"), ("rate-limit", "사용 한도"), ("garbage", "종료 코드")])
+def test_failures_are_told_without_a_vendor_name(claude, shop, mode, said):
+    claude.ready()
+    claude.mode(mode)
+    with pytest.raises(backends.BackendError, match=said) as caught:
+        claude.ask(shop)
+    assert not any(v in str(caught.value) for v in VENDORS)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups")
+@pytest.mark.parametrize("stop", ["limit", "cancel"])
+def test_a_stopped_run_leaves_nothing(app, shop, monkeypatch, stop):
+    app.ready()
+    app.mode("hang")
+
+    async def main():
+        with apps.clicked():
+            task = asyncio.create_task(backends.ask_cli(shop, "금액은?", [], app.choice()))
+        for _ in range(200):
+            if any("pids" in c for c in app.calls()):
+                break
+            await asyncio.sleep(0.1)
+        if stop == "cancel":
+            task.cancel()
+        with pytest.raises((asyncio.CancelledError, backends.BackendError)):
+            await task
+
+    if stop == "limit":
+        monkeypatch.setenv("ASKDB_CLI_TIMEOUT", "3")
+    asyncio.run(main())
+    pids = next(c["pids"] for c in app.calls() if "pids" in c)
+    assert all(gone(pid) for pid in pids)
+
+
+def test_one_run_at_a_time(app, shop, monkeypatch):
+    app.ready()
+    monkeypatch.setenv("FAKE_DELAY", "1")
+
+    async def two():
+        with apps.clicked():
+            began = time.monotonic()
+            await asyncio.gather(*(backends.ask_cli(shop, "금액은?", [], app.choice()) for _ in range(2)))
+            return time.monotonic() - began
+
+    assert asyncio.run(two()) >= 2
+
+
+def test_an_updated_program_is_tested_again_before_the_next_question(app, shop):
+    app.ready()
+    tests = lambda: sum("askdb 연결 테스트" in c["prompt"] for c in app.runs())
+    app.path.write_text(app.path.read_text(encoding="utf-8") + "# 새 버전\n", encoding="utf-8")
+    assert backends.current()[2]["ready"]  # the last test passed: this one is repeated, not asked for
+    before = tests()
+    assert app.ask(shop).text and tests() == before + 1
+    assert app.ask(shop).text and tests() == before + 1
+    # a new model was never tested: it is not tried by itself
+    with pytest.raises(backends.BackendError, match="연결 테스트를 통과해야"):
+        app.ask(shop, model="other")
+    # and a re-test that fails ends the question
+    app.path.write_text(app.path.read_text(encoding="utf-8") + "# 또 새 버전\n", encoding="utf-8")
+    app.mode("reads-canary")
+    with pytest.raises(backends.BackendError, match="다시 확인"):
+        app.ask(shop)
+    assert not backends.current()[2]["ready"]
+
+
+def test_an_update_behind_a_launcher_is_tested_again(app, shop, monkeypatch):
+    """The program found is often a launcher script that starts the newest installed build: the file
+    stays the same, only `--version` changes. The next question still repeats the test first."""
+    app.ready()
+    tests = lambda: sum("askdb 연결 테스트" in c["prompt"] for c in app.runs())
+    before, stat = tests(), app.path.stat()
+    monkeypatch.setenv("FAKE_VERSION", "9.9.9")
+    assert app.ask(shop).text and tests() == before + 1
+    assert app.path.stat().st_mtime_ns == stat.st_mtime_ns
+    assert app.ask(shop).text and tests() == before + 1  # once
+    monkeypatch.setenv("FAKE_VERSION", "9.9.10")
+    app.mode("reads-canary")
+    with pytest.raises(backends.BackendError, match="다시 확인"):
+        app.ask(shop)
+
+
+@pytest.mark.parametrize("name", [
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS", "ANTHROPIC_SOMETHING_NEW_API_KEY", "CODEX_AUTH", "CODEX_EXEC_SERVER_URL",
+    "OPENAI_IDENTITY_TOKEN_FILE", "CODEX_NEW_ACCESS_TOKEN"])
+def test_other_credentials_from_the_environment_refuse(request, shop, monkeypatch, name):
+    app = request.getfixturevalue("codex" if name.startswith(("CODEX", "OPENAI")) else "claude")
+    app.ready()
+    monkeypatch.setenv(name, "x")
+    backends.forget()
+    app.log.unlink(missing_ok=True)
+    with pytest.raises(backends.BackendError):
+        app.ask(shop)
+    with pytest.raises(backends.BackendError, match=name):
+        app.consent()
+    assert app.calls() == []
+    monkeypatch.delenv(name)
+    for harmless in ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "ANTHROPIC_MODEL", "CODEX_HOME", "CODEX_CA_CERTIFICATE"):
+        monkeypatch.setenv(harmless, str(app.path.parent) if harmless == "CODEX_HOME" else "1")
+    assert apps.injected(app.adapter) is None
+
+
+# --- where and for what these connections are refused -----------------------------------------
+
+def refused_everywhere(app, shop, reason):
+    backends.forget()
+    app.log.unlink(missing_ok=True)
+    with pytest.raises(backends.BackendError):
+        app.ask(shop)
+    with pytest.raises((backends.BackendError, ValueError), match=reason):
+        app.consent()
+    result = app.prove()
+    assert states(result)[0] == "fail" and reason in result["steps"][0]["hint"]
+    assert app.calls() == []  # not even `--version`
+
+
+def test_a_credential_from_the_environment_refuses(app, shop, monkeypatch):
+    app.ready()
+    for name in app.adapter.BANNED_ENV:
+        monkeypatch.setenv(name, "x")
+        app.log.unlink(missing_ok=True)
+        backends.forget()
+        result = app.prove()
+        assert name in result["steps"][0]["hint"] and app.calls() == []
+        with pytest.raises(backends.BackendError):
+            app.ask(shop)
+        with pytest.raises(backends.BackendError, match=name):
+            app.consent()
+        assert app.calls() == []
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("how", ["server", "locked", "no-desktop", "ssh", "network-home"])
+def test_places_where_apps_are_refused(app, shop, monkeypatch, tmp_path, how):
+    app.ready()
+    if how == "server":
+        apps.server_edition()
+    elif how == "locked":
+        monkeypatch.setenv("ASKDB_EXTERNAL_APPS", "off")
+    elif how == "no-desktop":
+        monkeypatch.setattr(osdep, "has_display", lambda: False)
+    elif how == "ssh":
+        monkeypatch.setenv("SSH_CONNECTION", "1 2 3 4")
+    else:
+        monkeypatch.setattr(osdep, "volume_kind", lambda path: "remote")
+    reason = {"server": "서버판", "locked": "꺼져", "no-desktop": "본인 PC", "ssh": "본인 PC",
+              "network-home": "네트워크"}[how]
+    refused_everywhere(app, shop, reason)
+    assert reason in backends.current()[2]["reason"]
+    listed = [b["id"] for b in asyncio.run(backends.overview())["backends"]]
+    assert (app.name in listed) == (how not in ("server", "locked")) and app.calls() == []
+    if how in ("server", "locked"):
+        assert app.name not in asyncio.run(backends.overview())["settings"]
+        with pytest.raises(ValueError, match=reason):
+            backends.update_settings({"backend": app.name})
+
+
+def test_a_policy_file_beside_the_program_switches_apps_off(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(osdep, "program_dir", lambda: tmp_path)
+    assert apps.unavailable() is None
+    (tmp_path / apps.POLICY_FILE).write_text("", encoding="utf-8")
+    assert apps.unavailable() == apps.LOCKED
+
+
+def test_never_chosen_by_itself(app, monkeypatch):
+    monkeypatch.setenv("ASKDB_BACKEND", app.name)
+    assert backends.current()[1].backend is None and app.calls() == []
+
+
+def test_only_work_a_person_clicked(app, shop, monkeypatch):
+    app.ready()
+    app.log.unlink()
+    for call in (backends.ask_cli(shop, "금액은?", [], app.choice()),
+                 backends.complete(app.choice(), "써 주세요.\n보고", shop.root)):
+        with pytest.raises(backends.BackendError, match="예약 실행"):
+            asyncio.run(call)
+    with pytest.raises(backends.BackendError, match="일괄"):
+        asyncio.run(wiki_build.build(shop, app.choice(), {}))
+    with pytest.raises(SystemExit, match="일괄 실행"):
+        evals.run(shop)
+    assert app.runs() == []
+
+
+# --- finding the program ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode,reason", [("old", "2.1.259 이상"), ("old-help", "옵션이 없습니다")])
+def test_an_old_program_is_refused(claude, mode, reason):
+    claude.mode(mode)
+    result = claude.prove(model_run=False)
+    assert states(result)[0] == "fail" and reason in result["steps"][0]["hint"] and claude.runs() == []
+
+
+def test_a_batch_launcher_is_refused(app, monkeypatch):
+    monkeypatch.setattr(osdep, "is_batch", lambda path: True)
+    assert ".cmd/.bat" in backends.app_program(app.adapter)[1]
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+def test_settings_of_other_connections_are_written_as_before(tmp_path):
+    backends.update_settings({"backend": "opencode"})
+    assert not set(apps.ADAPTERS) & set(json.loads(settings_text()))
+    backends.settings_path().write_text('{"backend": "opencode"}', encoding="utf-8")
+    assert backends.load_settings()[0]["claude_code"] == apps.defaults()
+
+
+@pytest.mark.parametrize("section", [{"model": "-x"}, {"model": "a b"}, {"effort": "extreme"}])
+def test_bad_app_settings_are_refused(section):
+    with pytest.raises(ValueError, match="[가-힣]"):
+        backends.update_settings({"claude_code": section})
+
+
+def test_the_consent_is_not_taken_from_a_settings_change():
+    backends.update_settings({"claude_code": {"model": "opus", "consent": {
+        "backend": "claude_code", "login": "plan", "at": "t", "version": 1}}})
+    assert backends.load_settings()[0]["claude_code"] == {**apps.defaults(), "model": "opus"}
+
+
+def test_the_trace_hears_when_the_tools_are_listed(shop, tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("", encoding="utf-8")
+    asyncio.run(mcp_server.build_server(shop, trace, hello=True).list_tools())
+    assert json.loads(trace.read_text(encoding="utf-8")) == {"t": "listed"}
+    trace.write_text("", encoding="utf-8")
+    asyncio.run(mcp_server.build_server(shop, trace).list_tools())
+    assert trace.read_text(encoding="utf-8") == ""
+
+
+# --- through the web --------------------------------------------------------------------------
+
+PORT, TOKEN = 8765, "tok-apps"
+HEADERS = {"Origin": f"http://127.0.0.1:{PORT}"}
+
+
+@pytest.fixture
+def browser(app, shop, tmp_path):
+    shutil.copytree(shop.root, tmp_path / "ws" / "shop")
+    with TestClient(web.create_app(tmp_path / "ws", PORT, TOKEN), base_url=f"http://127.0.0.1:{PORT}") as c:
+        c.cookies.set(f"askdb_{PORT}", TOKEN)
+        yield c
+
+
+def send(c, path, data=None, method="POST"):
+    return c.request(method, path, json=data or {}, headers=HEADERS)
+
+
+def until(read):
+    for _ in range(600):
+        if found := read():
+            return found
+        time.sleep(0.1)
+    raise AssertionError("still waiting")
+
+
+def test_consent_test_and_question_in_the_web_app(app, browser):
+    assert send(browser, "/api/settings", {"backend": app.name}, "PUT").status_code == 200
+    entry = next(b for b in browser.get("/api/settings").json()["backends"] if b["id"] == app.name)
+    assert entry["app"] and entry["login"] == "plan" and not entry["consented"] and entry["reason"] == apps.NO_CONSENT
+    assert [box for box, _ in entry["consent_text"]["boxes"]] == ["own", "company", "training"]
+    assert entry["consent_text"]["warning"] == apps.PERSONAL_WARNING
+    assert send(browser, "/api/settings/app/consent", {"backend": app.name, "login": "plan"}).status_code == 409
+    assert send(browser, "/api/settings/app/consent",
+                {"backend": app.name, "login": "plan", "boxes": YES}).status_code == 200
+    assert send(browser, "/api/settings/test").status_code == 202
+    found = until(lambda: (t := browser.get("/api/settings/test").json()) and not t["running"] and t)
+    assert found["result"]["ok"], found
+    assert browser.get("/api/status").json()["ai"]["app"]
+    chat = send(browser, "/api/projects/shop/chats", {"type": "chat"}).json()["node"]["id"]
+    assert send(browser, f"/api/projects/shop/chats/{chat}/ask", {"question": "금액은?"}).status_code == 202
+    entries = until(lambda: (lambda d: d["running"] is None and d["entries"])(
+        browser.get(f"/api/projects/shop/chats/{chat}").json()))
+    assert not entries[-1].get("error") and apps.LABEL in json.dumps(entries[-1], ensure_ascii=False), entries
+    assert send(browser, "/api/settings/app/consent", {"backend": app.name, "revoke": True}).status_code == 200
+    assert send(browser, f"/api/projects/shop/chats/{chat}/ask", {"question": "금액은?"}).status_code == 409
+
+
+def test_the_remote_daemon_refuses_apps(app, tmp_path):
+    control = SimpleNamespace(remote="server", socket_path=None, instance="x", front=(), touch=lambda: None)
+    web.create_app(tmp_path / "ws", PORT, TOKEN, control)
+    assert apps.unavailable() == apps.SERVER_EDITION
+    assert app.name not in [b["id"] for b in asyncio.run(backends.overview())["backends"]] and app.calls() == []
+
+
+def test_vendor_names_stay_in_the_connection_settings():
+    """The screens: only the connection settings (and the older API connection's words) name a vendor."""
+    for path in (Path(web.__file__).parent / "static").glob("*.js"):
+        text = path.read_text(encoding="utf-8")
+        if path.name != "settings.js":
+            assert not any(name in text for name in ("Claude Code", "Codex", "Anthropic", "OpenAI", "ChatGPT")), path.name
+    assert all(name not in apps.DESTINATION + apps.NOT_READY + apps.UNATTENDED + apps.LABEL for name in VENDORS)
+
+
+def test_the_consent_names_who_receives_the_data_and_what():
+    for adapter in apps.ADAPTERS.values():
+        text = apps.consent_text(adapter, "plan")
+        words = json.dumps(text, ensure_ascii=False)
+        assert adapter.VENDOR in words and adapter.PRODUCT in words and "조회 결과(행 데이터)" in words
+        assert "학습에 쓰이지 않습니다" not in words and len(text["boxes"]) == 3 and text["warning"]
+        assert "조직 계정의 정책" in json.dumps(apps.consent_text(adapter, "org"), ensure_ascii=False)

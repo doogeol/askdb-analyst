@@ -1,6 +1,7 @@
 """The conversation store (design §6.1, §6.3, export and search of §6.2)."""
 import json
 import os
+import re
 import stat
 import time
 import unicodedata
@@ -213,7 +214,8 @@ def test_a_damaged_index_is_rebuilt_and_kept(project, store, damage):
     assert rev > 0 and len(nodes) == 1
     assert nodes[0] == {"id": chat["id"], "type": "chat", "title": "첫 질문", "parent": None,
                         "created_at": "2026-12-01T09:00:00", "updated_at": "2026-12-02T09:00:00",
-                        "pinned": False, "titled": False, "count": 2}
+                        "pinned": False, "titled": False, "count": 2, "seen": 2, "last": None,
+                        "scope": []}
     assert (project.chats / "index.json.bad").read_bytes() == damage
     assert ChatStore(project).tree() == (rev, nodes)
 
@@ -417,3 +419,76 @@ def test_the_first_question_names_an_untitled_conversation(store):
     assert store.name_from_question(named, "다른 질문")["title"] == "내 이름"
     store.append(cid, entry("지난달 매출"))
     assert store.name_from_question(cid, "새 질문")["title"] == "지난달 매출"
+
+
+PINNED_ENTRIES = [
+    ("지역별 매출", "## 요약\n좋음 [1]", dict(
+        assumptions=["환불 제외", "세금 제외"], sql="SELECT '```' AS a\n",
+        result={"columns": ["지역", "매출"],
+                "rows": [["a|b\nc", None], ["서울", 3]] + [[f"r{n}", n] for n in range(55)], "truncated": True},
+        evidence=[{"n": 1, "kind": "sql"}, {"n": 2, "kind": "file", "source": "app", "path": "src/a`b.py", "lines": "3-9"},
+                  "junk"],
+        sources=[{"source": "app", "path": "src/a.py", "lines": "1-2"}])),
+    ("둘째", "", dict(error="중지했습니다.", seconds=None, model=None, clarification="어느 해?\n정확히")),
+    ("셋째", "끝", dict(backend=None, model=None, seconds=0, at=None)),
+]
+# What `export_markdown` gave before it was factored over a subset of entries (captured from the old code).
+PINNED_MARKDOWN = "# 보고서\n\n## 질문\n\n지역별 매출\n\n### 답\n\n## 요약\n좋음 [1]\n\n**가정**\n\n- 환불 제외\n- 세금 제외\n\n| 지역 | 매출 |\n| --- | --- |\n| a\\|b c |  |\n| 서울 | 3 |\n| r0 | 0 |\n| r1 | 1 |\n| r2 | 2 |\n| r3 | 3 |\n| r4 | 4 |\n| r5 | 5 |\n| r6 | 6 |\n| r7 | 7 |\n| r8 | 8 |\n| r9 | 9 |\n| r10 | 10 |\n| r11 | 11 |\n| r12 | 12 |\n| r13 | 13 |\n| r14 | 14 |\n| r15 | 15 |\n| r16 | 16 |\n| r17 | 17 |\n| r18 | 18 |\n| r19 | 19 |\n| r20 | 20 |\n| r21 | 21 |\n| r22 | 22 |\n| r23 | 23 |\n| r24 | 24 |\n| r25 | 25 |\n| r26 | 26 |\n| r27 | 27 |\n| r28 | 28 |\n| r29 | 29 |\n| r30 | 30 |\n| r31 | 31 |\n| r32 | 32 |\n| r33 | 33 |\n| r34 | 34 |\n| r35 | 35 |\n| r36 | 36 |\n| r37 | 37 |\n| r38 | 38 |\n| r39 | 39 |\n| r40 | 40 |\n| r41 | 41 |\n| r42 | 42 |\n| r43 | 43 |\n| r44 | 44 |\n| r45 | 45 |\n| r46 | 46 |\n| r47 | 47 |\n\n… 외 7행 이상\n\n````sql\nSELECT '```' AS a\n````\n\n**근거**\n\n- [1] 조회 결과 (아래 SQL)\n- [2] `app/src/a'b.py:3-9`\n\n**참고한 파일**\n\n- `src/a.py` (app, 1-2줄)\n\n2026-12-11T10:00:00 · OpenCode · corp/llm · 1.5초\n\n## 질문\n\n둘째\n\n### 답\n\n> 확인 요청: 어느 해?\n> 정확히\n\n> 오류: 중지했습니다.\n\n2026-12-11T10:00:00 · OpenCode\n\n## 질문\n\n셋째\n\n### 답\n\n끝\n\n0초\n"
+
+
+def test_export_markdown_is_byte_for_byte_what_it_was(store):
+    chat = store.create("chat", None, "보고서")["id"]
+    for question, text, fields in PINNED_ENTRIES:
+        store.append(chat, entry(question, text, **fields))
+    assert store.export_markdown(chat) == PINNED_MARKDOWN
+
+
+# --- the model and level of one conversation (0.7 model picker) ---------------------------------
+
+def test_a_conversation_may_choose_a_model_and_a_level(store, project):
+    cid = store.create("chat", None)["id"]
+    node = store.tree()[1][0]
+    assert "model" not in node and "effort" not in node  # absent: the project's default
+    rev = store.rev
+    done = store.update(cid, model="corp/llm-a", effort="high")
+    assert (done["model"], done["effort"]) == ("corp/llm-a", "high") and store.rev == rev + 1
+    assert store.update(cid, model="corp/llm-a")["effort"] == "high"  # the same model keeps its level
+    assert store.update(cid, effort="low")["model"] == "corp/llm-a"
+    assert "effort" not in store.update(cid, model="corp/llm-b")  # another model, no level
+    assert store.update(cid, model="corp/llm-c", effort="max")["effort"] == "max"  # unless given with it
+    assert "effort" not in store.update(cid, effort=None) and store.update(cid, effort="")["model"] == "corp/llm-c"
+    reread = ChatStore(project)
+    assert reread.tree()[1][0]["model"] == "corp/llm-c" and "effort" not in reread.tree()[1][0]
+    cleared = store.update(cid, model=None)
+    assert "model" not in cleared and "effort" not in cleared
+    rev = store.rev
+    store.update(cid, model="")  # nothing to remove: no write
+    assert store.rev == rev
+    store.update(cid, effort="high")  # a level on the default model
+    assert (store.update(cid, model="")["effort"]) == "high"  # still the default model: the level stays
+    assert [n["title"] for n in store.tree()[1]] == ["새 대화"]
+
+
+@pytest.mark.parametrize("fields", [{"model": "a b"}, {"model": "x" * 201}, {"model": 3}, {"model": ["a"]},
+                                    {"effort": "a/b"}, {"effort": "x" * 41}, {"effort": True}, {"effort": 1}])
+def test_a_bad_model_or_level_is_refused(store, fields):
+    cid = store.create("chat", None)["id"]
+    before = store.rev
+    refused(400, "bad_request", store.update, cid, **fields)
+    assert store.rev == before and "model" not in store.tree()[1][0]
+
+
+def test_only_a_conversation_has_a_model(store):
+    folder = store.create("folder", None)["id"]
+    assert re.search("[가-힣]", refused(400, "bad_request", store.update, folder, model="corp/llm-a"))
+    refused(400, "bad_request", store.update, folder, effort="high")
+    refused(400, "bad_request", store.update, folder, model=None)
+
+
+def test_an_index_from_before_has_neither(project):
+    store = ChatStore(project)
+    cid = store.create("chat", None)["id"]
+    raw = json.loads(project.chats.joinpath("index.json").read_text(encoding="utf-8"))
+    assert all("model" not in n for n in raw["nodes"])
+    again = ChatStore(project).tree()[1][0]
+    assert again["id"] == cid and "model" not in again and "effort" not in again

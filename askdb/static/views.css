@@ -1,0 +1,258 @@
+/* Views of 0.9 (design 6.5-6.7): the page scaffolding of 기준 and 설정, 정의 검수, SQL, 설정.
+   Components (.btn .chip .callout .card .seg .field .switch .search .tablecard) are app.css: nothing here restyles them. */
+
+/* --- page scaffolding: one centred column, the title block first (design 4.9) ----------------- */
+:root{--pane-x:var(--sp-4)}  /* the inner padding of a list pane, and the left padding of the bar above it (tool views) */
+.scroll.pg{padding:var(--sp-5) var(--sp-7) var(--sp-9);scrollbar-gutter:stable}
+/* 설정 has no bar on a desktop: its title block starts where the title of the other page views starts */
+:root[data-mode=desktop] #v-settings>.scroll.pg{padding-top:calc(var(--head) + var(--sp-5))}
+.pg>.column{margin-inline:auto;gap:var(--sp-6)}
+.pg-top{display:flex;flex-direction:column;gap:var(--sp-4)}
+.pg-body{display:flex;flex-direction:column;gap:var(--sp-7);min-width:0}
+.pagehead{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--sp-3) var(--sp-6)}
+.pagehead-text{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.pagehead h1{font:var(--f-h2)}
+.pagehead p{font:var(--f-meta);color:var(--ink2);text-wrap:balance}
+.pagehead .actions{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-left:auto}
+.seg.fit{width:max-content;max-width:100%}
+.seg.fit>a{min-width:96px}
+/* The title block says what the 48 px bar said before: on a desktop the bar of these views is not drawn. */
+:root[data-mode=desktop] #v-settings>.viewhead{display:none}
+:root[data-mode=app] #v-settings .pagehead h1{display:none}
+:root[data-mode=app] .scroll.pg{padding:var(--sp-4) var(--sp-6) var(--sp-8)}
+@media (max-width:599px){
+:root[data-mode=app] .pagehead .actions{width:100%}
+:root[data-mode=app] .pagehead .actions .btn{flex:1 1 auto}
+}
+:root[data-mode=app] .seg.fit{width:100%}
+@media (max-width:599px){:root[data-mode=app] .scroll.pg{padding-inline:var(--sp-4)}}
+
+/* a group of a page: h2 (17/26), a sentence, then its card or rows; .ghead carries a legend beside the h2 */
+.group{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.group>h2,.ghead>h2{font:var(--f-h3)}
+.group>.help{margin-top:calc(-1 * var(--sp-1));text-wrap:balance}
+.group>:is(.card,.tablecard,.ev-runs){margin-top:var(--sp-1)}
+.ghead{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:var(--sp-1) var(--sp-4)}
+
+/* --- 정의 검수: the items of a group are rows of one card (design 6.5) ------------------------ */
+/* a row is 56-64 high: line one the name (15/700) with the technical name (mono 13) and the state after it, line two
+   what it means; the right block holds what exists for it (row count, confidence meter, actions) */
+.group>h2,.ghead>h2{display:flex;align-items:center;gap:var(--sp-2)}
+.rowcard{overflow:hidden}
+.item{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:var(--sp-1) var(--sp-5);min-height:calc(var(--sp-9) + var(--sp-2));padding:var(--sp-2) var(--sp-5);border-top:1px solid var(--line)}
+.item:first-child{border-top:0}
+.item>*{grid-column:1/-1;min-width:0}
+.item>.info{grid-column:1;display:flex;flex-direction:column;gap:0}
+.item>:is(.side,.acts){grid-column:2}
+.item>:is(.side,.acts){display:flex;align-items:center;gap:var(--sp-4);justify-content:flex-end}
+.item>.acts{gap:var(--sp-1)}
+.side>.acts{display:flex;gap:var(--sp-1);align-items:center}
+.side .rows{font:var(--f-meta);color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.side>.match{display:inline-flex;align-items:center;gap:var(--sp-2);font:var(--f-meta);color:var(--ink2);white-space:nowrap}
+.side>.match b{color:var(--ink);font-weight:700}
+.item h3{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);font:var(--f-title)}
+.item h3 .chip{align-self:center;flex:none}
+/* on a desktop line one stays one line: the technical name gives way (an ellipsis, the whole in its title) */
+:root[data-mode=desktop] .item h3{flex-wrap:nowrap}
+:root[data-mode=desktop] .item h3 .nm{flex:0 0 auto;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-mode=desktop] .item h3 .tech{flex:0 100 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item h3 .tech{color:var(--ink2);font:var(--f-code);overflow-wrap:anywhere}
+.item .def{margin:0;font:var(--f-meta);color:var(--ink)}
+.item .def.muted{color:var(--ink2)}
+.item .more{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin-left:-10px}
+.meter{display:inline-block;flex:none;width:80px;height:4px;border-radius:2px;background:var(--bg-sunken);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--good)}
+.meter.warn i{background:var(--warn)}
+.rules ul{padding-left:var(--sp-5);display:flex;flex-direction:column;gap:var(--sp-1)}
+:root[data-mode=app] .item{grid-template-columns:minmax(0,1fr);padding:var(--sp-3) var(--sp-4)}
+:root[data-mode=app] .item>:is(.side,.acts){grid-column:1;grid-row:auto;justify-content:flex-start}
+:root[data-mode=app] .item .acts{flex-wrap:wrap}
+:root[data-mode=app] .item .acts .btn{flex:1}
+:root[data-mode=app] .side{flex-wrap:wrap}
+
+/* --- SQL: the table list on the left, the editor and the result on the right ------------------- */
+:root[data-mode=desktop] :is(#v-sql,#v-files,#v-wiki)>.viewhead{padding-left:var(--pane-x)}
+.sqlgrid{flex:1;min-height:0;display:grid;grid-template-columns:300px minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.schema{display:flex;flex-direction:column;gap:var(--sp-2);min-height:0;padding:var(--sp-3) var(--pane-x);overflow:hidden;background:var(--bg-subtle);border-right:1px solid var(--line)}
+.schema h2{padding:var(--sp-1) var(--sp-1) 0;font:var(--f-cap);color:var(--ink3)}
+.schema>.search{flex:none}
+.schema .tree,#dlg .tree{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:1px;scrollbar-gutter:stable}
+#dlg .tree{overflow:visible;flex:none}
+.tree .group-head,.tree .trow{display:flex;align-items:center;gap:var(--sp-2);flex:none;width:100%;min-height:var(--row);padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease)}
+.tree .group-head{margin-top:var(--sp-2);font:var(--f-cap);color:var(--ink2)}
+.tree .group-head:hover,.tree .trow:hover{background:var(--bg-sunken);color:var(--ink)}
+.tree .group-head:active,.tree .trow:active{background:var(--bg-press)}
+.tree :is(.group-head,.trow):focus-visible{outline-offset:-2px}
+.tree [aria-expanded]>.icon{color:var(--ink3);transition:rotate var(--t-2) var(--ease)}
+.tree [aria-expanded=false]>.icon{rotate:-90deg}
+/* a table is two lines: what it is, and its technical name with the middle cut (the whole of it under the row once opened) */
+.tree .tname{flex:1;min-width:0;display:flex;flex-direction:column}
+.tree .tn-main{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tree .tn-tech{display:flex;min-width:0;color:var(--ink2);font:var(--f-code);font-size:12px;line-height:16px;white-space:nowrap}
+.tree .tn-head{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.tree .tn-tail{flex:none}
+.tree .trow{min-height:calc(var(--row) + var(--sp-2))}
+.tree .detail .tech{color:var(--ink2);font:var(--f-code);overflow-wrap:anywhere}
+.tree .rows{flex:none;font:var(--f-meta);color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.tree .detail{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-1) var(--sp-2) var(--sp-3) calc(var(--sp-2) + 14px + var(--sp-2));font:var(--f-meta)}
+.tree .detail .btn{align-self:flex-start}
+.tree .col{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 var(--sp-2)}
+.tree .col .desc{grid-column:1/-1;color:var(--ink2)}
+.sqlmain{display:flex;flex-direction:column;gap:var(--sp-3);min-height:0;min-width:0;overflow:auto;padding:var(--sp-6) var(--sp-7)}
+#sql{width:100%;flex:none;resize:vertical;min-height:96px;padding:var(--sp-3) var(--sp-4);border:1px solid var(--line-strong);border-radius:var(--r-3);background:var(--bg-code);color:var(--ink);font:var(--f-code);word-break:normal;overflow-wrap:anywhere;transition:border-color var(--t-1) var(--ease)}
+#sql:hover{border-color:var(--ink3)}
+.sqlbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)}
+.sqlnote{flex:1 1 240px;min-width:0}
+.sqlnote kbd{margin-right:var(--sp-1);padding:0 var(--sp-1);border:1px solid var(--line-btn);border-radius:var(--r-1);background:var(--bg-raised);font:var(--f-code);font-size:12px}
+.sqltime{flex:none}
+.sqlresult{flex:1;min-height:200px;display:flex;flex-direction:column;gap:var(--sp-2)}
+.sqlresult .tablecard{display:flex;flex-direction:column;min-height:0;flex:0 1 auto}
+.sqlresult .tablewrap{max-height:none;min-height:0}
+.sqlresult>.callout .codebox{background:var(--bg-code)}
+:root[data-mode=app] .sqlgrid{display:flex;flex-direction:column;overflow:auto}
+:root[data-mode=app] .sqlgrid>.schema{display:none}
+:root[data-mode=app] .sqlmain{overflow:visible;min-height:auto;padding:var(--sp-3) var(--sp-4) var(--sp-4)}
+:root[data-mode=app] #sql{font-size:16px;line-height:24px}
+:root[data-mode=app] .sqlresult .tablewrap{max-height:420px}
+:root[data-mode=app] .sqlbar>.btn{flex:1 1 auto}
+:root[data-mode=app] .sqlnote{display:none}
+
+/* --- 설정: one 720 column of sections; the index stands beside it from 1200 px of the main area -- */
+.pg-set{container-type:inline-size}
+/* the 720 column (and its 200 index from 936 px of the page) is left at the page column's left edge; it is centred
+   in the 960 column only where the index stands beside it */
+.set-layout{max-width:720px}
+.set-index{display:none}
+.set-main{display:flex;flex-direction:column;gap:var(--sp-8);min-width:0}
+.set-sec{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0;scroll-margin-top:var(--sp-4)}
+.set-sec>h2{font:var(--f-h3)}
+.set-sec>h2:focus:not(:focus-visible){outline:none}
+.set-sec>.help:empty{display:none}
+.set-sec>.help{text-wrap:balance}
+.set-sec>.card{margin-top:var(--sp-3)}
+.set-card{--pad-x:var(--sp-6);--pad-y:var(--sp-5);display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--pad-y) var(--pad-x);min-width:0}
+.set-card>:empty{display:none}
+.set-card>.switch+.help{margin-top:calc(-1 * var(--sp-2))}
+.set-card .stack{gap:var(--sp-4)}
+.set-card .notes{display:flex;flex-direction:column;gap:var(--sp-1)}
+.set-card select{max-width:320px}
+.set-card details>summary{color:var(--ink2);font:var(--f-meta)}
+.set-card details>:not(summary){margin-top:var(--sp-1)}
+.found{display:flex;flex-direction:column;gap:var(--sp-1)}
+.found-line{display:flex;align-items:center;gap:var(--sp-2);font:700 14px/22px var(--font)}
+.found-line .icon{width:16px;height:16px;color:var(--good)}
+.found .mono{overflow-wrap:anywhere;color:var(--ink2)}
+.set-main>.pagehead{margin-bottom:calc(-1 * var(--sp-3))}
+/* While a card waits for its data it keeps about the height it will have, so that the sections under it do not jump
+   when it arrives (a card of the settings is 122-1226 px tall, mostly the AI connection). */
+.set-layout{--hold-ai:850px;--hold-answers:122px;--hold-backup:314px}
+@container (max-width:600px){.set-layout{--hold-ai:1226px;--hold-answers:146px;--hold-backup:444px}}
+#set-ai .set-card:has(>.stack[aria-busy=true]){min-height:var(--hold-ai)}
+#set-answers .set-card:has(>.stack[aria-busy=true]){height:var(--hold-answers);overflow:hidden}
+#set-backup .set-card:has(>.stack[aria-busy=true]){min-height:var(--hold-backup)}
+@container (min-width:936px){
+.set-layout{display:grid;grid-template-columns:200px minmax(0,720px);column-gap:var(--sp-4);justify-content:space-between;max-width:960px;margin-inline:auto}
+.set-index{display:flex;flex-direction:column;gap:var(--sp-1);position:sticky;top:0;align-self:start}
+}
+.set-link{display:flex;align-items:center;min-height:var(--row);padding:var(--sp-1) var(--sp-3);white-space:nowrap;border:0;border-radius:var(--r-2);background:transparent;color:var(--ink2);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease)}
+.set-link:hover{background:var(--bg-sunken);color:var(--ink)}
+/* the index while it stands in the sidebar: under 기준, without the page's own hub */
+.set-layout.pn-away{grid-template-columns:minmax(0,720px);justify-content:center}
+.pn .set-index{display:flex;flex-direction:column;gap:0;position:static;padding:6px var(--sp-2)}
+.pn .set-link{min-height:var(--nav);padding-left:calc(var(--sp-2) + 18px + var(--sp-2));white-space:normal}
+.pn [data-key=set-go-more]{display:none}
+.set-link:active{background:var(--bg-press)}
+.set-link[aria-current]{background:var(--bg-sunken);color:var(--ink);font-weight:var(--w-med)}
+.set-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:var(--sp-2) var(--sp-5)}
+.set-row+.set-row{padding-top:var(--sp-4);border-top:1px solid var(--line)}
+.set-label{display:flex;flex-direction:column;min-width:0}
+.set-label .label{font:700 14px/22px var(--font)}
+.set-row .seg{width:max-content;max-width:100%}
+.set-row .seg label{flex:none}
+
+/* the bar of unsaved changes: sticky, and the page scrolls a focused field clear of it (settings.js keepClear) */
+.set-bar{position:sticky;bottom:var(--sp-4);z-index:var(--z-pop);display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);background:var(--bg-raised);border:1px solid var(--line-btn);border-radius:var(--r-3);box-shadow:var(--e-2)}
+.set-bar .row{flex-wrap:nowrap;justify-content:flex-end}
+.set-bar .row>p{font:700 14px/22px var(--font)}
+
+/* AI 연결: the choices are radio cards; the chosen one has a 1 px accent edge and the soft accent fill */
+.options-list{display:flex;flex-direction:column;margin:0 calc(-1 * var(--pad-x));padding:0;min-width:0;border:0;border-block:1px solid var(--line)}
+/* the first thing in the card: it reaches the card's top edge (no strip of padding above it) */
+.set-card>:empty+.options-list,.set-card>.options-list:first-child{margin-top:calc(-1 * var(--pad-y));border-top:0;border-radius:var(--r-3) var(--r-3) 0 0;overflow:clip}
+.option{display:flex;align-items:flex-start;gap:var(--sp-3);padding:var(--sp-3) var(--pad-x);border:0;border-top:1px solid var(--line);background:transparent;cursor:pointer;transition:background-color var(--t-1) var(--ease)}
+.option:first-of-type{border-top:0}
+.option:hover{background:var(--bg-sunken)}
+.option:has(input:checked){background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}
+.option:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:-2px}
+.option input{flex:none;width:16px;height:16px;margin:3px 0 0;accent-color:var(--accent-fill)}
+.option input:focus-visible{outline:none}
+.option .text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.option b{font:var(--f-title)}
+.option .line{font:var(--f-meta);color:var(--ink2)}
+.option:has(input:checked) .line{color:var(--ink)}
+/* the chips of an option stand on one row at its right; the sentence beside them wraps instead */
+.option .tags{flex:none;display:flex;flex-wrap:nowrap;align-items:center;gap:var(--sp-1);justify-content:flex-end}
+.option .tags .chip{white-space:nowrap}
+/* an option that reaches the card's edge takes the card's inner radius, so the accent edge follows the corner */
+.set-card>:empty+.options-list>.option:first-of-type,.set-card>.options-list:first-child>.option:first-of-type{border-start-start-radius:calc(var(--r-3) - 1px);border-start-end-radius:calc(var(--r-3) - 1px)}
+.set-card>.options-list:last-child>.option:last-of-type{border-end-start-radius:calc(var(--r-3) - 1px);border-end-end-radius:calc(var(--r-3) - 1px)}
+.option:has(input:checked) .chip:not(.good,.warn,.crit,.info){background:var(--bg-raised)}
+:root[data-mode=app] .option{flex-wrap:wrap}
+:root[data-mode=app] .option .tags{width:100%;flex-wrap:wrap;justify-content:flex-start;padding-left:calc(16px + var(--sp-3))}
+
+/* the connection test: a block with a rule above, and the steps as a list of rows */
+.block{display:flex;flex-direction:column;gap:var(--sp-3);border-top:1px solid var(--line);padding-top:var(--sp-4)}
+.set-card h3{font:var(--f-title)}
+.steplist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border-block:1px solid var(--line);font:var(--f-ui)}
+.steplist li{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) 0;border-top:1px solid var(--line)}
+.steplist li:first-child{border-top:0}
+.steplist .line{display:flex;align-items:center;gap:var(--sp-3)}
+.steplist .state{width:20px;height:20px;display:grid;place-items:center;flex:none;color:var(--ink3)}
+.steplist .state .icon{width:var(--ico);height:var(--ico);stroke-width:2}
+.steplist .step-name{font-weight:var(--w-med)}
+.steplist .ok .state{color:var(--good)}
+.steplist .fail .state{color:var(--crit)}
+.steplist .run .state{color:var(--accent)}
+.steplist .skip,.steplist .wait{color:var(--ink2)}
+.steplist li>.callout,.steplist li>details{margin-left:calc(20px + var(--sp-3))}
+
+/* the backups and the paths: rows with a rule between */
+.bk-list{list-style:none;margin:0;padding:0;border-block:1px solid var(--line);max-height:360px;overflow:auto;scrollbar-gutter:stable}
+.bk-list:focus-visible{outline-offset:-2px}
+.bk-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-4);padding:var(--sp-3) 0;border-top:1px solid var(--line)}
+.bk-row:first-child{border-top:0}
+.bk-info{flex:1 1 240px;min-width:0;display:flex;flex-direction:column}
+.bk-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);font:var(--f-ui)}
+.bk-meta{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.bk-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);margin-left:auto}
+.pairs{display:grid;grid-template-columns:max-content minmax(0,1fr) auto;gap:var(--sp-2) var(--sp-4);align-items:center;margin:0}
+.pairs dt{font:var(--f-meta);color:var(--ink2)}
+.pairs dd{margin:0;min-width:0}
+.pairs dd.act{display:flex}
+:root[data-mode=app] .set-card{--pad-x:var(--sp-4);--pad-y:var(--sp-4)}
+:root[data-mode=app] .set-row{grid-template-columns:minmax(0,1fr)}
+:root[data-mode=app] .set-row .seg,:root[data-mode=app] .set-row .seg label{width:100%;flex:1}
+:root[data-mode=app] .pairs{grid-template-columns:minmax(0,1fr) auto}
+:root[data-mode=app] .pairs dt{grid-column:1/-1}
+:root[data-mode=app] .bk-acts{width:100%;margin-left:0}
+:root[data-mode=app] .bk-acts .btn{flex:1 1 auto}
+:root[data-mode=app] .set-bar .row{flex-wrap:wrap}
+:root[data-mode=app] .set-bar .row>p{flex-basis:100%}
+:root[data-mode=app] .set-bar .row .btn{flex:1 1 auto}
+:root[data-mode=app] .block>.row>.btn{flex:1 1 100%}
+
+@media (forced-colors:active){
+.option:has(input:checked){border:2px solid Highlight}
+.set-link[aria-current],.seg.fit>a[aria-current]{outline:2px solid Highlight;outline-offset:-2px}
+.set-bar,.bk-list,.steplist{border:1px solid CanvasText}
+.meter{forced-color-adjust:none;outline:1px solid CanvasText;background:Canvas}
+.meter i{background:CanvasText}
+}
+.set-name{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+/* 고급 기능 표시: the switch and its sentence, one under the other */
+.set-row.set-advanced{grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}
+.set-advanced>.switch .label{font:700 14px/22px var(--font)}
+/* 앱 연결: the consent box; a long sentence beside its checkbox wraps */
+.consent{padding:var(--sp-3) var(--pad-x);border:1px solid var(--line)}
+.consent .check{align-items:flex-start}
+.consent .check input{margin-top:3px}

@@ -1,7 +1,7 @@
 // The conversation explorer (design §4): one element, shown in the side panel or in the drawer.
 // The tree is updated row by row, never rebuilt, so that a poll cannot take away the keyboard
 // position, a rename that is being typed, a drag or a running spinner.
-import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark } from "./ui.js";
+import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -20,6 +20,7 @@ const ui = {
   renaming: null,  // { key, id, input, started }
   titles: new Map(),  // id -> new title, while the rename is on its way
   query: "",
+  searchOpen: false,  // the search field under the heading (always there in the drawer)
   found: null,  // { q, rev, hits, error }
   asked: 0,
   searching: false,
@@ -284,6 +285,7 @@ function nodeItems(m, node, key) {
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },
     move,
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },
+    app.hasExcel() && { label: "엑셀로 내보내기", icon: "export", onSelect: () => downloadFrom(app.excelUrl(id), "askdb.xlsx") },
     "sep", erase,
   ];
 }
@@ -309,6 +311,20 @@ function clearSearch() {
   ui.asked += 1;
   Object.assign(ui, { query: "", found: null, searching: false, timer: null });
   el.input.value = "";
+}
+
+// The ⌕ button of the heading shows or hides the field; hiding it ends the search.
+function toggleSearch() {
+  if (ui.searchOpen || el.input.value) {
+    clearSearch();
+    ui.searchOpen = false;
+    paint();
+    el.search.focus();
+    return;
+  }
+  ui.searchOpen = true;
+  paint();
+  el.input.focus();
 }
 
 function typed() {
@@ -398,10 +414,16 @@ function updateRow(m, key, node, level, position, size) {
   const open_ = folder && ui.expanded.has(node.id);
   const name = title(node);
   const running = folder ? null : app.busyChat(node.id);
-  const unread = !folder && !!app.unread?.has(node.id);
+  const unread = !folder && app.isUnseen(node);  // the server's rule, as on the tabs
+  const failed = unread && node.last === "error";
+  const stopped = unread && node.last === "stopped";
   const selected = !folder && node.id === app.state.cid;
   const editing = ui.renaming?.key === key ? ui.renaming : null;
-  const status = running ? (running.phase === "queued" ? "대기 중" : "답변 중") : unread ? "새 답변" : null;
+  const queued = running?.phase === "queued";
+  // Glyph and word, never a colour alone (design 2.4); the short word is shown, the longer one is the name.
+  const [shape, word, status] = running ? (queued ? ["queue", "대기", "대기 중"] : ["spin", "답변 중", "답변 중"])
+    : failed ? ["fail", "실패", "실패"] : stopped ? ["stop", "중지됨", "중지됨"]
+      : unread ? ["dot", "새 답", "새 답변"] : ["", "", null];
 
   set(row, "aria-level", String(level));
   set(row, "aria-posinset", String(position));
@@ -413,6 +435,7 @@ function updateRow(m, key, node, level, position, size) {
   row.style.paddingInlineStart = `${4 + (level - 1) * 16}px`;
   row.style.setProperty("--ex-depth", String(level - 1));
   row.classList.toggle("is-folder", folder);
+  row.classList.toggle("is-new", unread && !failed && !stopped);
   set(row.querySelector(".ex-kind use"), "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : "chat"}`);
 
   const label = row.querySelector(".ex-title");
@@ -426,10 +449,11 @@ function updateRow(m, key, node, level, position, size) {
   for (const input of row.querySelectorAll(".ex-rename")) if (input !== editing?.input) input.remove();
 
   const state = row.querySelector(".ex-state");
-  const shape = running ? "ex-spin" : unread ? "ex-dot" : "";
   if (state.dataset.shape !== shape) {
     state.dataset.shape = shape;
-    fill(state, shape && h("span", { class: shape }));
+    const glyph = { spin: () => h("span", { class: "ex-spin" }), dot: () => h("span", { class: "ex-dot" }),
+      fail: () => icon("warn", "ex-fail"), queue: () => icon("queue", "ex-queue"), stop: () => icon("stop", "ex-sq") }[shape];
+    fill(state, glyph && h("span", { class: "ex-glyph" }, glyph()), glyph && h("span", { class: "ex-word" }, word));
     state.hidden = !shape;
   }
   set(state, "title", status);
@@ -495,7 +519,7 @@ function newProject() {
   ui.project = app.state.id;
   const saved = app.state.id ? app.pref("expanded") : null;
   ui.expanded = new Set(Array.isArray(saved) ? saved : []);
-  Object.assign(ui, { renaming: null, revealed: null, drag: null, focus: { p: null, t: null } });
+  Object.assign(ui, { renaming: null, revealed: null, drag: null, focus: { p: null, t: null }, searchOpen: false });
   ui.titles.clear();
   rows.clear();
   el.pins.replaceChildren();
@@ -505,7 +529,11 @@ function newProject() {
 export function paint() {
   if (!el || !app || ui.painting) return;
   if (app.state.id !== ui.project) newProject();
-  el.fold.hidden = app.state.mode === "app";
+  const phone = app.state.mode === "app";
+  const field = phone || ui.searchOpen || !!el.input.value;
+  el.searchBox.hidden = !field;
+  el.search.hidden = phone;
+  set(el.search, "aria-expanded", String(field));
 
   const loaded = !!app.state.chats?.nodes;
   const m = model();
@@ -690,31 +718,35 @@ function onDrop(e) {
 // --- the element --------------------------------------------------------------------------------
 
 function build() {
-  const action = (glyph, label, onclick) => iconButton(glyph, label, onclick, { tip: label, cls: "ex-act" });
+  const action = (glyph, label, onclick) => iconButton(glyph, label, onclick, { tip: label, cls: "small ex-act" });
   const parts = {};
-  parts.fold = action("panel", "패널 접기", () => app.togglePanel());
+  parts.search = action("search", "대화 검색", () => toggleSearch());
+  parts.search.setAttribute("aria-expanded", "false");
   const head = h("div", { class: "ex-head" },
     h("h2", { class: "ex-cap" }, "대화"),
     h("div", { class: "ex-acts" },
+      parts.search,
       action("edit", "새 대화", () => app.newChat(null)),
       action("folder-plus", "새 폴더", () => newFolder(null)),
-      action("collapse", "모두 접기", () => { ui.expanded.clear(); saveExpanded(); paint(); }),
-      parts.fold));
+      action("collapse", "모두 접기", () => { ui.expanded.clear(); saveExpanded(); paint(); })));
 
   parts.input = h("input", { type: "text", class: "ex-input", name: "ex-search", placeholder: "대화 검색", "aria-label": "대화 검색",
     maxlength: "100", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
   parts.clear = iconButton("x", "검색어 지우기", () => { clearSearch(); paint(); parts.input.focus(); },
-    { tip: "지우기 (Esc)", cls: "ex-clear" });
+    { tip: "지우기 (Esc)", cls: "small ex-clear" });
   parts.clear.hidden = true;
-  const searchBox = h("div", { class: "ex-search" }, icon("search"), parts.input, parts.clear);
+  parts.searchBox = h("div", { class: "ex-search", hidden: true }, icon("search", "s16"), parts.input, parts.clear);
 
   parts.input.addEventListener("input", typed);
   parts.input.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape" && parts.input.value) {
-      e.preventDefault();  // an empty box leaves Esc to the drawer
+      e.preventDefault();
       clearSearch();
       paint();
+    } else if (e.key === "Escape" && app.state.mode === "desktop") {
+      e.preventDefault();  // an empty box closes (in the drawer it leaves Esc to the drawer)
+      toggleSearch();
     } else if (e.key === "Enter" && isSearching()) {
       e.preventDefault();
       if (ui.found?.q === ui.query) parts.results.querySelector(".ex-hit")?.click();
@@ -736,7 +768,7 @@ function build() {
   parts.loading = h("div", { class: "ex-loading", hidden: true });
   parts.status = h("p", { class: "sr", role: "status" });
   parts.scroll = h("div", { class: "ex-scroll", tabindex: "-1" }, parts.loading, parts.trees, parts.results, parts.empty);
-  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, searchBox, parts.scroll, parts.status);
+  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, parts.searchBox, parts.scroll, parts.status);
 
   // `ui.closeMenu` clears aria-expanded on its anchor, which may be a folder row: put it back.
   new MutationObserver((records) => {

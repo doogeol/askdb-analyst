@@ -378,15 +378,17 @@ def test_the_app_browser_on_macos(monkeypatch, tmp_path):
     monkeypatch.setattr(osdep, "WINDOWS", False)
     monkeypatch.setattr(osdep.sys, "platform", "darwin")
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what `~` means on Windows
     present = set()
-    monkeypatch.setattr(osdep.os.path, "isfile", present.__contains__)
+    slashed = lambda path: path and path.replace("\\", "/")  # this also runs on Windows
+    monkeypatch.setattr(osdep.os.path, "isfile", lambda path: slashed(path) in present)
     assert osdep.app_browser() is None
     chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    edge = str(tmp_path / "Applications" / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge")
+    edge = slashed(str(tmp_path / "Applications" / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge"))
     present.add(chrome)
-    assert osdep.app_browser() == chrome
+    assert slashed(osdep.app_browser()) == chrome
     present.add(edge)
-    assert osdep.app_browser() == edge
+    assert slashed(osdep.app_browser()) == edge
 
 
 def test_the_app_browser_on_linux(monkeypatch):

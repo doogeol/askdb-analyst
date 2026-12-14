@@ -1,14 +1,27 @@
-"""Start script of the packaged executable (see askdb.spec)."""
+"""Start script of the packaged executables (see askdb.spec): `askdb` with a console and, on Windows
+and macOS, `askdb-app` without one (the desktop app)."""
 import multiprocessing
 import sys
 
 from askdb import osdep
 
+
+def app() -> None:
+    """The windowed executable has no console: what would be printed goes to a file, and a start
+    that fails says so in a message box."""
+    from askdb import desktop_app
+
+    desktop_app.main(sys.argv[1:])
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     osdep.prepare_frozen()
-    if len(sys.argv) == 1:  # double-click
-        from askdb.desktop import main
+    if osdep.is_app_executable():
+        app()
     else:
-        from askdb.cli import main
-    main()
+        if len(sys.argv) == 1:  # double-click
+            from askdb.desktop import main
+        else:
+            from askdb.cli import main
+        main()

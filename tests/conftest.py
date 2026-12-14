@@ -1,14 +1,16 @@
 """No test may reach a real AI CLI or the user's own settings."""
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
-from askdb import backends, osdep
+from askdb import apps, backends, cli_claude, osdep
 
 FAKE = Path(__file__).parent / "fakes" / "fake_opencode.py"
 
@@ -22,16 +24,37 @@ def temporary_folders_may_be_sources(tmp_path_factory):
             blocked, temp = osdep.blocked_roots, tmp_path_factory.getbasetemp().resolve()
             patch.setattr(osdep, "blocked_roots",
                           lambda: [root for root in blocked() if not temp.is_relative_to(root)])
+        # macOS keeps the temporary folder in /private/var, which `location.check` calls a system folder.
+        base, system = tmp_path_factory.getbasetemp().resolve(), osdep.system_roots_os
+        patch.setattr(osdep, "system_roots_os",
+                      lambda: [root for root in system() if not base.is_relative_to(root.resolve())])
         yield
+
+
+@pytest.fixture
+def short():
+    """A folder whose path leaves room for a socket's name (tmp_path does not), and one a child
+    askdb may keep data in: the patch above does not reach a child, and macOS's usual temporary
+    folder is a system folder to it."""
+    folder = Path(tempfile.mkdtemp(dir=None if os.name == "nt" else "/tmp")).resolve()
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
 def isolated_ai(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
     for name in ("ASKDB_BACKEND", "ASKDB_OPENCODE_BIN", "ASKDB_CLI_TIMEOUT", "OPENCODE_CONFIG",
-                 "FAKE_MODE", "FAKE_LOG"):
+                 "FAKE_MODE", "FAKE_LOG", "FAKE_CATALOG", "FAKE_GRAND"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(backends, "which", lambda name: None)
+    for adapter in apps.ADAPTERS.values():  # the real programs of this machine are never found
+        monkeypatch.setenv(backends.variable_of(adapter), str(tmp_path / "no-such-app"))
+        while name := apps.injected(adapter):  # this test run may itself have been started by one of them
+            monkeypatch.delenv(name)
+    for name in ("ASKDB_EXTERNAL_APPS", "SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(apps, "_server", False)
     backends.forget()
 
 
@@ -54,6 +77,10 @@ class FakeCli:
 
     def pids(self):
         return next((c["pids"] for c in self.calls() if "pids" in c), None)
+
+    def grandchildren(self):
+        """Pids of the `sleep` processes that `serve` and `run` started (FAKE_GRAND)."""
+        return [c["grand"] for c in self.calls() if "grand" in c]
 
 
 @pytest.fixture
@@ -88,3 +115,56 @@ def gone(pid: int) -> bool:
             return True
         time.sleep(0.1)
     return False
+
+
+def vanished(pid: int, seconds: float = 6.0) -> bool:
+    """POSIX: the process is gone, or a zombie that nobody has collected yet (`ps` says `Z`)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not state or state.startswith("Z"):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+class Streams:
+    """A scripted `client.beta.messages`: askdb streams every request and takes the final message, which
+    is what `create` of the subclass (or the function given) answers."""
+
+    def __init__(self, create=None):
+        if create is not None:
+            self.create = create
+
+    def stream(self, **kwargs):
+        owner = self
+
+        class Stream:
+            async def __aenter__(self):
+                self.reply = await owner.create(**kwargs)
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def get_final_message(self):
+                return self.reply
+
+        return Stream()
+
+
+@pytest.fixture(autouse=True)
+def no_sign_in_entry(tmp_path, monkeypatch):
+    """No test may make this machine start anything at sign-in: both ways there are replaced."""
+    stored = {}
+
+    def run_key(action, value=None):
+        if action == "get":
+            return stored.get("askdb")
+        if action == "set":
+            stored["askdb"] = value
+        else:
+            stored.pop("askdb", None)
+    monkeypatch.setattr(osdep, "run_key", run_key)
+    monkeypatch.setattr(osdep, "launch_agents_folder", lambda: tmp_path / "LaunchAgents")
+    return stored

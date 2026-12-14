@@ -1,10 +1,12 @@
-"""dist/askdb -> dist/askdb-<version>-<os>-<arch>.zip, with the README beside the executable."""
+"""dist/askdb -> dist/askdb-<version>-<os>-<arch>.zip, with the README beside the executable.
+On macOS the zip also holds dist/askdb.app, which the README tells people to open."""
 import os
 import platform
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -17,11 +19,11 @@ SYSTEMS = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}
 MACHINES = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}
 
 
-def write_zip(archive: Path, folder: Path, base: Path) -> None:
+def write_zip(archive: Path, folders: list[Path], base: Path) -> None:
     """For images without the zip tool. ZipFile.write records the Unix mode; links are
     stored as links, the way `zip -y` does."""
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
-        for path in sorted(folder.rglob("*")):
+        for path in (p for folder in folders for p in sorted(folder.rglob("*"))):
             name = path.relative_to(base).as_posix()
             if path.is_symlink():
                 info = zipfile.ZipInfo(name)
@@ -46,13 +48,23 @@ def main() -> None:
     # With a BOM and CRLF, so that every Windows Notepad shows the Korean text.
     (folder / "README.txt").write_text(text, encoding="utf-8-sig", newline="\r\n")
 
+    folders = [folder]
+    app = dist / "askdb.app"
+    if system == "macos" and app.is_dir():  # built when the desktop extra is installed (askdb.spec)
+        folders.append(app)
+
     archive = dist / f"askdb-{version}-{target}.zip"
     archive.unlink(missing_ok=True)
     if system == "windows" or not shutil.which("zip"):
-        write_zip(archive, folder, dist)
+        write_zip(archive, folders, dist)
     else:  # keeps symlinks and the executable bit
-        subprocess.run(["zip", "-q", "-r", "-y", str(archive), "askdb"], cwd=dist, check=True)
+        subprocess.run(["zip", "-q", "-r", "-y", str(archive), *(f.name for f in folders)], cwd=dist, check=True)
     print(archive)
+    if system == "linux":  # for a server: unpacked with `tar`, which every server has
+        tarball = dist / f"askdb-{version}-linux-{machine}.tar.gz"
+        with tarfile.open(tarball, "w:gz") as out:
+            out.add(folder, "askdb")
+        print(tarball)
 
 
 if __name__ == "__main__":

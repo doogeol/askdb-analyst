@@ -1,6 +1,18 @@
 // Markdown for answers (design §8.1). Nothing is ever read as HTML: tags and entities stay as typed.
 //
-// parse(text) -> Block[]  (pure; never throws)
+// parse(text, options) -> Block[]  (pure; never throws)
+//   Every block also has `line` and `end`, its first and last 1-based source line (nothing in answers reads them).
+//   Image nodes have `src`.
+//   options.wiki === true turns on the wiki dialect (design wiki editor 4.5), and only then:
+//     `==text==` -> Inline {type:"mark", children}; `![alt|300](src)` -> image {alt, src, width: 300};
+//     `> [!note] Title` (kinds note info tip warn caution) -> Block {type:"callout", kind, title, blocks};
+//     every list item has `line`; `[[target]]`, `[[target|label]]`, `[[target#heading]]`, `[[#heading]]` -> Inline
+//     {type:"wikilink", target, heading, label} (all strings, "" when absent; read before any bracket logic; the
+//     same rule as wiki_links.WIKILINK: each part at most 200 characters, no line break, an unclosed `[[` stays
+//     text; in a table cell the bar is written `\|`, which the cell splitter has already turned into `|`);
+//     `#tag` after the start of a line or white space, a letter first, then letters, digits, `_` `/` `-`, at most 50
+//     -> Inline {type:"tag", name} (text nodes only: never in code spans or fences; a heading `# x` is not a tag).
+//     Without the option the output is what answers always had.
 //   {type:"heading", level:1..4, inline}
 //   {type:"paragraph", inline, pre?:true}        pre: the fallback, the whole text kept as it is
 //   {type:"list", ordered, start? (ordered only), items:[{inline, checked:true|false|null, children:List[]}]}
@@ -12,11 +24,15 @@
 //       null for every other fence.
 //   Inline: {type:"text", text} {type:"code", text} {type:"strong"|"em"|"del", children}
 //           {type:"link", href, children} {type:"image", alt} {type:"br"}
+//           wiki only: {type:"mark", children} {type:"wikilink", target, heading, label} {type:"tag", name}
 //
 // render(blocks, ctx) -> Node[]    renderText(text, ctx) -> Node[]  (parse + render; never blank)
 //   The caller puts the nodes into an element with class "md". ctx, all supplied by the caller:
 //     codeBlock(text, {lang}) -> Node            every fence except the two below (lang may be "")
 //     htmlPreview(code, index) -> Node           a top-level `html` fence; index is the n of .../html/{n}
+//     svgPreview(code, index) -> Node | null     optional: a top-level `svg` fence, counted from 0 (the n of
+//                                                .../svg/{n}); null leaves it a plain code block
+//     diagram(code) -> Node                      optional: a top-level `mermaid` fence (the wiki's own drawing).
 //     deck(code, slidesIndex) -> Node            a top-level `slides` fence; counted from 0, the n of ?block={n}
 //     table(align, head, rows) -> Node           align: as above, with "right" filled in for columns that
 //                                                look numeric; head: Node[][] (one list per column);
@@ -24,7 +40,25 @@
 //                                                strings as well as elements: pass them to h() or append().
 //     openExternal(url) -> void                  a link was activated; url is http:, https: or mailto:
 //                                                exactly as written. Nothing has been opened yet.
-//   Quoted `html` and `slides` fences go to codeBlock.
+//     diff(text, n) -> Node                      optional: a `diff` or `patch` fence, counted from 0.
+//                                                Absent: codeBlock.
+//     fileRef(text) -> Node | null               optional: the text of an inline code span. Absent or
+//                                                null: an ordinary code span.
+//     show(text, n) -> Node | null               optional: a top-level `show` fence, counted from 0 (the n of
+//                                                the entry's shows[n]). Absent or null: codeBlock.
+//     cite(n) -> Node | null                     optional: one evidence number found in running text as [n]
+//                                                or [n, m] (not after a letter, digit, _ or ), not before (,
+//                                                never in a code span). null draws nothing. Absent: the
+//                                                text stays as typed.
+//     image(node) -> Node | null                 optional: an image node; null or absent: the text [이미지: alt]
+//     embed(node) -> Node | null                 optional: an image that is a paragraph's only content, drawn as
+//                                                the block itself; null or absent: the paragraph as usual
+//     callout(block, children) -> Node           optional: a wiki callout block with its drawn blocks; absent: a quote
+//     wikilink(node) -> Node | null              optional (wiki): a wikilink. Absent or null: the text as typed
+//     tag(node) -> Node | null                   optional (wiki): a #tag. Absent or null: the text as typed
+//     block(block, node) -> void                 optional: called for every block with the node drawn for it
+//     item(item, li) -> void                     optional: called for every list item with its <li>
+//   Quoted `html`, `slides` and `show` fences go to codeBlock.
 
 import { h } from "./ui.js";
 
@@ -34,6 +68,7 @@ const MAX_QUOTE = 8;        // quotes inside quotes
 const MAX_LEVEL = 4;        // list levels
 const MAX_COLUMNS = 64;     // more is not read as a table
 const MAX_CELLS = 20000;    // more and the text is shown as it is: short rows are padded to every column
+let WIKI = false;           // set by parse() for the duration of one call
 
 const SAFE_URL = /^(?:https?:\/\/|mailto:)[^\u0000- \u007f-\u009f]*$/i;
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([\w+#.-]*)/;  // ASCII, as in md.py
@@ -54,6 +89,10 @@ const WORD = /[\p{L}\p{N}]/u;
 const CJK = /[\p{sc=Hangul}\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}]/u;
 
 const text = (value) => ({ type: "text", text: value });
+
+// [[target]] [[target#heading]] [[target|label]] (design 5.2): same character classes and caps as
+// wiki_links.WIKILINK, so the editor and the server read the same links. Sticky: tried only where "[[" stands.
+const WIKILINK = /\[\[([^[\]|\\#\r\n\0]{0,200})(?:#([^[\]|\\\r\n\0]{0,200}))?(?:\\?\|([^[\]\r\n\0]{0,200}))?\]\]/y;
 
 // A link destination starting at the "(" at `i`: {url, end} or null. One level of parentheses.
 function destination(src, i) {
@@ -141,6 +180,8 @@ function plainText(nodes) {
   for (const node of nodes) {
     if (node.type === "br") result += " ";
     else if (node.children) result += plainText(node.children);
+    else if (node.type === "wikilink") result += node.label || node.target || node.heading;
+    else if (node.type === "tag") result += `#${node.name}`;
     else result += node.text ?? node.alt;
   }
   return result;
@@ -243,8 +284,15 @@ function parseInline(src) {
     if (!found || (!bracket.image && !SAFE_URL.test(found.url))) return 0;
     const content = out.splice(bracket.at + 1);
     out.pop();
-    if (bracket.image) out.push({ type: "image", alt: plainText(content) });
-    else {
+    if (bracket.image) {
+      const node = { type: "image", alt: plainText(content), src: found.url };
+      const size = WIKI && /\|(\d{1,5})$/.exec(node.alt);
+      if (size) {
+        node.alt = node.alt.slice(0, size.index).trimEnd();
+        node.width = Number(size[1]);
+      }
+      out.push(node);
+    } else {
       const node = { type: "link", href: found.url, children: unlinked(content) };
       out.push(node);
       deadBelow = brackets.length;
@@ -253,6 +301,16 @@ function parseInline(src) {
   }
 
   const link = (href, label) => out.push({ type: "link", href, children: [text(label)] });
+  // A wikilink at `at` (the first "["): pushed and true, or false and nothing changed.
+  function wikilink(at) {
+    WIKILINK.lastIndex = at;
+    const found = WIKILINK.exec(src);
+    if (!found) return false;
+    const target = found[1].trim(), heading = (found[2] ?? "").trim(), label = (found[3] ?? "").trim();
+    if (!target && !heading) return false;
+    out.push({ type: "wikilink", target, heading, label });
+    return true;
+  }
   let i = 0;
   while (i < src.length) {
     PLAIN.lastIndex = i;
@@ -290,6 +348,8 @@ function parseInline(src) {
         }
       } else delimiter(c, i, length);
       i = end;
+    } else if (WIKI && c === "[" && src[i + 1] === "[" && wikilink(i)) {
+      i = WIKILINK.lastIndex;
     } else if (c === "[" || (c === "!" && src[i + 1] === "[")) {
       const image = c === "!";
       brackets.push({ at: out.length, image, stack, count, deepest });
@@ -331,7 +391,56 @@ function parseInline(src) {
       i++;
     }
   }
-  return merged(out);
+  return WIKI ? tagged(marked(merged(out)), true) : merged(out);
+}
+
+// ==text== (wiki only): inside one text node, so a mark never crosses another node.
+const MARKED = /==(?=\S)([^=\n]{1,500}?)(?<=\S)==/g;
+
+function marked(nodes) {
+  return nodes.flatMap((node) => {
+    if (node.children) {
+      node.children = marked(node.children);
+      return [node];
+    }
+    if (node.type !== "text" || !node.text.includes("==")) return [node];
+    const parts = [];
+    let last = 0;
+    for (const found of node.text.matchAll(MARKED)) {
+      if (found.index > last) parts.push(text(node.text.slice(last, found.index)));
+      parts.push({ type: "mark", children: [text(found[1])] });
+      last = found.index + found[0].length;
+    }
+    if (last < node.text.length) parts.push(text(node.text.slice(last)));
+    return parts;
+  });
+}
+
+// #tag (wiki only): in a text node, after white space; at the start of a node only when that node starts the
+// line (the first one, or after a line break), as in wiki_links.TAG which reads the raw line.
+const TAGGED = /#(\p{L}[\p{L}\p{N}_/-]{0,49})(?![\p{L}\p{N}_/-])/gu;
+
+function tagged(nodes, top) {
+  return nodes.flatMap((node, k) => {
+    if (node.children) {
+      node.children = tagged(node.children, false);
+      return [node];
+    }
+    if (node.type !== "text" || !node.text.includes("#")) return [node];
+    const start = top && (k === 0 || nodes[k - 1].type === "br");
+    const parts = [];
+    let last = 0;
+    for (const found of node.text.matchAll(TAGGED)) {
+      const before = found.index > 0 ? node.text[found.index - 1] : null;
+      if (before === null ? !start : !SPACE.test(before)) continue;
+      if (found.index > last) parts.push(text(node.text.slice(last, found.index)));
+      parts.push({ type: "tag", name: found[1] });
+      last = found.index + found[0].length;
+    }
+    if (!parts.length) return [node];
+    if (last < node.text.length) parts.push(text(node.text.slice(last)));
+    return parts;
+  });
 }
 
 // --- blocks -------------------------------------------------------------------------------------
@@ -394,7 +503,7 @@ function interrupts(lines, i, depth, list = true) {
   return tableAt(lines, i) !== null;
 }
 
-function parseList(lines, start, depth) {
+function parseList(lines, start, depth, base) {
   const first = itemAt(lines[start]);
   const make = (item) => item.ordered ? { type: "list", ordered: true, start: item.number, items: [] }
     : { type: "list", ordered: false, items: [] };
@@ -403,13 +512,14 @@ function parseList(lines, start, depth) {
   const parts = new Map();  // item -> its lines
   const top = () => levels[levels.length - 1];
   const last = () => top().list.items[top().list.items.length - 1];
-  const add = (found) => {
+  const add = (found, at) => {
     const task = /^\[([ xX])\](?=[ \t]|$)/.exec(found.rest);
     const item = { inline: [], checked: task ? task[1] !== " " : null, children: [] };
+    if (WIKI) item.line = base + at + 1;
     parts.set(item, [task ? found.rest.slice(3).trim() : found.rest]);
     top().list.items.push(item);
   };
-  add(first);
+  add(first, start);
   let i = start + 1, gap = false;
   while (i < lines.length) {
     const line = lines[i];
@@ -435,7 +545,7 @@ function parseList(lines, start, depth) {
         last().children.push(list);
         levels.push({ indent: found.indent, list });
       }
-      add(found);
+      add(found, i);
     } else if (leading(line) >= 2 && !interrupts(lines, i, depth, false)) {
       while (levels.length > 1 && leading(line) <= top().indent) levels.pop();
       const held = parts.get(last());
@@ -449,15 +559,21 @@ function parseList(lines, start, depth) {
   return [root, i];
 }
 
-function parseBlocks(lines, depth, seen) {
+const CALLOUT = /^\[!(note|info|tip|warn|caution)\][ \t]*(.*)$/i;
+
+// `base`: the number of source lines above lines[0] (a quote is read from the lines inside it).
+function parseBlocks(lines, depth, seen, base = 0) {
   const blocks = [];
-  let i = 0;
+  let i = 0, at = 0;
+  // called once `i` has passed the block: `end` is its last line
+  const put = (block) => blocks.push({ ...block, line: base + at + 1, end: base + Math.min(i, lines.length) });
   while (i < lines.length) {
     const line = lines[i];
     if (blank(line)) {
       i++;
       continue;
     }
+    at = i;
     const fence = FENCE.exec(line);
     if (fence) {
       const [, mark, lang] = fence;
@@ -473,8 +589,8 @@ function parseBlocks(lines, depth, seen) {
       if (i === lines.length && body[body.length - 1] === "") body.pop();  // the text's last newline
       i++;
       const name = lang.toLowerCase();
-      blocks.push({ type: "code", lang: name, text: body.join("\n"),
-        index: depth === 0 && name === "html" ? seen.html++ : null });
+      put({ type: "code", lang: name, text: body.join("\n"),
+        index: depth === 0 && (name === "html" || name === "svg") ? seen[name]++ : null });
       continue;
     }
     const heading = HEADING.exec(line);
@@ -485,19 +601,23 @@ function parseBlocks(lines, depth, seen) {
       if (end < content.length && (end === 0 || content[end - 1] === " " || content[end - 1] === "\t")) {
         content = content.slice(0, end).trim();
       }
-      blocks.push({ type: "heading", level: Math.min(heading[1].length, 4), inline: parseInline(content) });
       i++;
+      put({ type: "heading", level: Math.min(heading[1].length, 4), inline: parseInline(content) });
       continue;
     }
     if (isRule(line)) {
-      blocks.push({ type: "rule" });
       i++;
+      put({ type: "rule" });
       continue;
     }
     if (depth < MAX_QUOTE && QUOTE.test(line)) {
       const inner = [];
       for (; i < lines.length && QUOTE.test(lines[i]); i++) inner.push(lines[i].replace(/^ {0,3}> ?/, ""));
-      blocks.push({ type: "quote", blocks: parseBlocks(inner, depth + 1, seen) });
+      const callout = WIKI && CALLOUT.exec(inner[0]);
+      if (callout) {
+        put({ type: "callout", kind: callout[1].toLowerCase(), title: callout[2].trim(),
+          blocks: parseBlocks(inner.slice(1), depth + 1, seen, base + at + 1) });
+      } else put({ type: "quote", blocks: parseBlocks(inner, depth + 1, seen, base + at) });
       continue;
     }
     const align = tableAt(lines, i);
@@ -512,32 +632,36 @@ function parseBlocks(lines, depth, seen) {
         rows.push(row(lines[i]));
         if (rows.length * align.length > MAX_CELLS) throw new RangeError("table too large");
       }
-      blocks.push({ type: "table", align, head, rows });
+      put({ type: "table", align, head, rows });
       continue;
     }
     const item = itemAt(line);
     if (item && item.indent <= 3) {
-      const [list, next] = parseList(lines, i, depth);
-      blocks.push(list);
+      const [list, next] = parseList(lines, i, depth, base);
       i = next;
+      while (blank(lines[i - 1])) i--;   // blank lines after a list are not part of it
+      put(list);
       continue;
     }
     const held = [line.trim()];
     for (i++; i < lines.length && !blank(lines[i]) && !interrupts(lines, i, depth); i++) held.push(lines[i].trim());
-    blocks.push({ type: "paragraph", inline: parseInline(held.join("\n")) });
+    put({ type: "paragraph", inline: parseInline(held.join("\n")) });
   }
   return blocks;
 }
 
-const asIs = (source) => [{ type: "paragraph", pre: true, inline: [text(source)] }];
+const asIs = (source) => [{ type: "paragraph", pre: true, inline: [text(source)], line: 1 }];
 
-export function parse(source) {
+export function parse(source, options) {
   const value = String(source ?? "");
   if (value.length > LIMIT) return asIs(value);
+  WIKI = options?.wiki === true;
   try {
-    return parseBlocks(value.split(/\r\n?|\n/), 0, { html: 0 });
+    return parseBlocks(value.split(/\r\n?|\n/), 0, { html: 0, svg: 0 });
   } catch {
     return asIs(value);
+  } finally {
+    WIKI = false;
   }
 }
 
@@ -553,13 +677,36 @@ function numericAlign(block) {
   });
 }
 
+// An evidence marker (design 0.7b §4.2); cite.py uses the same pattern.
+const CITE = /(?<![A-Za-z0-9_)])\[(\d{1,2}(?:\s*,\s*\d{1,2}){0,4})\](?!\()/g;
+
+function citeNodes(value, ctx) {
+  const out = [];
+  let last = 0;
+  for (const found of value.matchAll(CITE)) {
+    if (found.index > last) out.push(value.slice(last, found.index));
+    for (const n of found[1].split(",")) {
+      const chip = ctx.cite(Number(n));
+      if (chip) out.push(chip);
+    }
+    last = found.index + found[0].length;
+  }
+  if (last < value.length) out.push(value.slice(last));
+  return out;
+}
+
+// A wikilink as it was typed.
+const wikiText = (node) => `[[${node.target}${node.heading ? `#${node.heading}` : ""}${node.label ? `|${node.label}` : ""}]]`;
+
 function inlineNodes(nodes, ctx) {
-  return nodes.map((node) => {
+  return nodes.flatMap((node) => {
     switch (node.type) {
-      case "text": return node.text;
+      case "text": return ctx.cite ? citeNodes(node.text, ctx) : node.text;
       case "br": return h("br");
-      case "code": return h("code", { class: "md-code" }, node.text);
-      case "image": return h("span", { class: "md-img" }, `[이미지: ${node.alt}]`);
+      case "wikilink": return ctx.wikilink?.(node) || wikiText(node);
+      case "tag": return ctx.tag?.(node) || `#${node.name}`;
+      case "code": return ctx.fileRef?.(node.text) || h("code", { class: "md-code" }, node.text);
+      case "image": return ctx.image?.(node) || h("span", { class: "md-img" }, `[이미지: ${node.alt}]`);
       case "link": {
         const open = (event) => {
           event.preventDefault();
@@ -575,40 +722,73 @@ function inlineNodes(nodes, ctx) {
   });
 }
 
+// The image that is all a paragraph holds (white space around it aside), or null.
+function sole(nodes) {
+  const held = nodes.filter((node) => node.type !== "br" && !(node.type === "text" && !node.text.trim()));
+  return held.length === 1 && held[0].type === "image" ? held[0] : null;
+}
+
 function listNode(block, ctx) {
   return h(block.ordered ? "ol" : "ul", { start: block.ordered && block.start !== 1 ? String(block.start) : null },
     block.items.map((item) => {
       const task = item.checked !== null;
-      return h("li", { class: task ? "md-task" : null },
+      const li = h("li", { class: task ? "md-task" : null },
         task && h("input", { type: "checkbox", disabled: true, checked: item.checked,
           "aria-label": item.checked ? "완료" : "미완료" }),
         inlineNodes(item.inline, ctx),
         item.children.map((child) => listNode(child, ctx)));
+      ctx.item?.(item, li);
+      return li;
     }));
 }
 
 function blockNodes(blocks, ctx, seen, top) {
   return blocks.map((block) => {
-    switch (block.type) {
-      case "heading": return h(`h${block.level}`, null, inlineNodes(block.inline, ctx));
-      case "paragraph": return h("p", { class: block.pre ? "md-pre" : null }, inlineNodes(block.inline, ctx));
-      case "list": return listNode(block, ctx);
-      case "quote": return h("blockquote", null, blockNodes(block.blocks, ctx, seen, false));
-      case "rule": return h("hr");
-      case "table": {
-        const row = (cellsOf) => cellsOf.map((cell) => inlineNodes(cell, ctx));
-        return ctx.table(numericAlign(block), row(block.head), block.rows.map(row));
-      }
-      default: {
-        if (top && block.lang === "html" && block.index !== null) return ctx.htmlPreview(block.text, block.index);
-        if (top && block.lang === "slides") return ctx.deck(block.text, seen.slides++);
-        return ctx.codeBlock(block.text, { lang: block.lang });
-      }
-    }
+    const node = drawBlock(block, ctx, seen, top);
+    ctx.block?.(block, node);
+    return node;
   });
 }
 
-export const render = (blocks, ctx) => blockNodes(blocks, ctx, { slides: 0 }, true);
+function drawBlock(block, ctx, seen, top) {
+  switch (block.type) {
+    case "heading": return h(`h${block.level}`, null, inlineNodes(block.inline, ctx));
+    case "paragraph": {
+      const only = ctx.embed && sole(block.inline);
+      return (only && ctx.embed(only)) || h("p", { class: block.pre ? "md-pre" : null }, inlineNodes(block.inline, ctx));
+    }
+    case "list": return listNode(block, ctx);
+    case "quote": return h("blockquote", null, blockNodes(block.blocks, ctx, seen, false));
+    case "callout": {
+      const inner = blockNodes(block.blocks, ctx, seen, false);
+      return ctx.callout ? ctx.callout(block, inner) : h("blockquote", null, inner);
+    }
+    case "rule": return h("hr");
+    case "table": {
+      const row = (cellsOf) => cellsOf.map((cell) => inlineNodes(cell, ctx));
+      return ctx.table(numericAlign(block), row(block.head), block.rows.map(row));
+    }
+    default: {
+      if (top && block.lang === "html" && block.index !== null) return ctx.htmlPreview(block.text, block.index);
+      if (top && block.lang === "svg" && block.index !== null && ctx.svgPreview) {
+        const drawn = ctx.svgPreview(block.text, block.index);
+        if (drawn) return drawn;
+        return ctx.codeBlock(block.text, { lang: block.lang });
+      }
+      if (top && block.lang === "mermaid" && ctx.diagram) return ctx.diagram(block.text);
+      if (top && block.lang === "slides") return ctx.deck(block.text, seen.slides++);
+      if (top && block.lang === "show" && ctx.show) {
+        const shown = ctx.show(block.text, seen.shows++);
+        if (shown) return shown;
+        return ctx.codeBlock(block.text, { lang: block.lang });
+      }
+      if (ctx.diff && (block.lang === "diff" || block.lang === "patch")) return ctx.diff(block.text, seen.diffs++);
+      return ctx.codeBlock(block.text, { lang: block.lang });
+    }
+  }
+}
+
+export const render = (blocks, ctx) => blockNodes(blocks, ctx, { slides: 0, diffs: 0, shows: 0 }, true);
 
 export function renderText(source, ctx) {
   try {

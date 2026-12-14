@@ -24,6 +24,9 @@ _TICKS = re.compile(r"`+")
 _URL_STOP = re.compile(r"[\s()]")
 _CJK = re.compile("[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
 _SCHEMES = ("http://", "https://", "mailto:")
+# Only for `inline(images=True)`: a destination with a title or spaces around it, as the browser's parser reads one.
+_TITLED = re.compile(r"""\([ \t\n]{0,20}(<[^<>\n]{0,1000}>|[^()<>\s]{1,1000})(?:[ \t\n]{1,20}(?:"[^"\n]{0,500}"|'[^'\n]{0,500}'))?[ \t\n]{0,20}\)""")
+_ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
 _PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _STYLE = {"**": "bold", "__": "bold", "*": "italic", "_": "italic", "~~": "strike"}
 MAX_COLUMNS = 64   # a wider "table" stays text: padding short rows would otherwise be quadratic
@@ -143,7 +146,7 @@ def _starts_block(lines: list[str], i: int) -> bool:
 
 def _list_at(lines: list[str], i: int) -> tuple[dict, int]:
     items, parts, indents = [], [], []
-    ordered = None
+    ordered, first = None, None
     while i < len(lines):
         line = lines[i]
         if not line.strip():
@@ -170,6 +173,8 @@ def _list_at(lines: list[str], i: int) -> tuple[dict, int]:
                     ordered = numbered
                 elif ordered != numbered:
                     break
+            if numbered and not items and int(item[2][:-1]) != 1:
+                first = int(item[2][:-1])
             body, checked = item[3], None
             if body[:3] in ("[ ]", "[x]", "[X]") and body[3:4] in ("", " ", "\t"):
                 body, checked = body[4:], body[1] != " "
@@ -182,7 +187,10 @@ def _list_at(lines: list[str], i: int) -> tuple[dict, int]:
         i += 1
     for item, part in zip(items, parts):
         item["text"] = "\n".join(part).strip()
-    return {"type": "list", "ordered": bool(ordered), "items": items}, i
+    block = {"type": "list", "ordered": bool(ordered), "items": items}
+    if ordered and first is not None:
+        block["start"] = first
+    return block, i
 
 
 def _parse(lines: list[str], depth: int) -> list[dict]:
@@ -297,8 +305,9 @@ def _flanking(char: str, length: int, before: str, after: str) -> tuple[bool, bo
     return left, right
 
 
-def _tokens(text: str) -> list[tuple]:
-    """("text", s) · ("code", s) · ("link", label, url) · ["delim", mark, can_open, can_close, role]."""
+def _tokens(text: str, images: bool = False) -> list[tuple]:
+    """("text", s) · ("code", s) · ("link", label, url) · ["delim", mark, can_open, can_close, role].
+    With `images`: also ("image", alt, url) and ("local", label, url, as typed)."""
     out: list = []
     brackets: list[tuple[int, int, bool]] = []  # (token index, text position, image)
     ticks: dict[int, list[int]] = {}
@@ -366,9 +375,19 @@ def _tokens(text: str) -> list[tuple]:
                     if stops is None:
                         stops = [m.start() for m in _URL_STOP.finditer(text)]
                     end = _url_at(text, i + 2, stops)
+                    url = None if end is None else text[i + 2:end]
+                    if images:
+                        if url is None and (titled := _TITLED.match(text, i + 1)):
+                            url, end = titled[1], titled.end() - 1
+                        if url is not None:
+                            url = _ESCAPED.sub(r"\1", url[1:-1] if url[:1] + url[-1:] == "<>" else url)
                     if end is not None:
-                        url = text[i + 2:end]
                         label = text[position + 1:i]
+                        if image and images:
+                            del out[index:]
+                            out.append(("image", label, url))
+                            i = end + 1
+                            continue
                         if image:
                             del out[index:]
                             out.append(("text", f"[이미지: {label}]"))
@@ -378,6 +397,10 @@ def _tokens(text: str) -> list[tuple]:
                             del out[index:]
                             brackets.clear()  # links do not nest
                             out.append(("link", label, url))
+                        elif images:
+                            del out[index:]
+                            brackets.clear()
+                            out.append(("local", label, url, text[position:end + 1]))
                         else:  # shown exactly as typed, with nothing in it turned into a link
                             del out[index:]
                             out.append(("text", text[position:end + 1]))
@@ -440,9 +463,12 @@ def _pair(tokens: list) -> None:
             waiting[mark] += 1
 
 
-def inline(text: str) -> list[dict]:
-    """Runs of {text, bold, italic, code, strike, href: str|None}; adjacent equal styles are merged."""
-    tokens = _tokens(str(text or ""))
+def inline(text: str, images: bool = False) -> list[dict]:
+    """Runs of {text, bold, italic, code, strike, href: str|None}; adjacent equal styles are merged.
+
+    With `images`, a picture is a run of its own with "image": {src, alt} and an empty text, and a
+    link that is no web or mail address is a run with "local": {url, raw} (its text is the label)."""
+    tokens = _tokens(str(text or ""), images)
     _pair(tokens)
     runs: list[dict] = []
     parts: list[list[str]] = []
@@ -453,20 +479,45 @@ def inline(text: str) -> list[dict]:
             return
         style = {"bold": depth["bold"] > 0, "italic": depth["italic"] > 0, "code": code,
                  "strike": depth["strike"] > 0, "href": href}
-        if runs and all(runs[-1][k] == v for k, v in style.items()):
+        if runs and len(runs[-1]) == len(style) and all(runs[-1][k] == v for k, v in style.items()):
             parts[-1].append(piece)
         else:
             runs.append(style)
             parts.append([piece])
 
+    def add_own(piece: str, href: str | None, **extra) -> None:
+        runs.append({"bold": depth["bold"] > 0, "italic": depth["italic"] > 0, "code": False,
+                     "strike": depth["strike"] > 0, "href": href, **extra})
+        parts.append([piece])
+
+    def add_label(label: str, href: str | None, **extra) -> None:
+        """A link's label that holds a picture: its runs, each under the link. Links do not nest,
+        so the label has no link with a label of its own and this goes one level deep."""
+        for run in inline(label, True):
+            own = {key: run[key] for key in ("image", "local") if key in run}
+            add_own(run["text"], run["href"] or href, **own, **extra)
+            runs[-1].update({key: run[key] or runs[-1][key] for key in ("bold", "italic", "code", "strike")})
+
     for token in tokens:
         if token[0] == "text":
             add(token[1])
+        elif token[0] == "image":
+            add_own("", None, image={"src": token[2], "alt": plain(token[1])})
+        elif token[0] == "local":
+            _, label, url, raw = token
+            local = {"url": url, "raw": raw}
+            if "![" in label:
+                add_label(label, None, local=local)
+            else:
+                add_own(plain(label), None, local=local)
         elif token[0] == "code":
             add(token[1], code=True)
         elif token[0] == "link":
             _, label, url = token
-            add(label if label == url else plain(label) or url, href=url)
+            if images and label != url and "![" in label:
+                add_label(label, url)
+            else:
+                add(label if label == url else plain(label) or url, href=url)
         elif token[4] == "open":
             depth[_STYLE[token[1]]] += 1
         elif token[4] == "close":

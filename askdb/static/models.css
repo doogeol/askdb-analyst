@@ -1,0 +1,56 @@
+/* The model and reasoning chips of the composer's control row (models.js), their popovers, the stopped
+   answer and the Esc hint. The chips are .btn.quiet.small with a 1 px --line-btn edge (chat.css puts the row in
+   the box); the popovers use the shared .pop surface of app.css. Tokens from app.css. */
+
+/* --- the chips ---------------------------------------------------------------------------------- */
+.mp-row{position:relative;min-width:0}
+.mp-btn .mp-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-btn>.icon:first-child{color:var(--ink3)}
+.mp-btn:hover>.icon:first-child,.mp-btn[aria-expanded=true]>.icon:first-child{color:var(--ink2)}
+.mp-btn[aria-expanded=true]{background:var(--bg-sunken);color:var(--ink)}
+.mp-model{flex:0 1 auto;max-width:200px}
+.mp-effort{flex:none}
+/* No level to choose: the word 없음, no chevron (the chip is aria-disabled and only explains itself). */
+.mp-none>.chev{display:none}
+.mp-none{color:var(--ink3)}
+/* A chosen model the list no longer offers: the warning kind, glyph and words. */
+.composer .mp-btn.gone{background:var(--warn-soft);border-color:transparent;color:var(--warn)}
+.mp-btn.gone>.icon:first-child{color:var(--warn)}
+/* Only one model: plain text, nothing to open. */
+.composer .btn.cbtn.mp-plain{border-color:transparent;background:transparent;color:var(--ink2);cursor:default}
+.composer .btn.cbtn.mp-plain:hover{background:transparent;border-color:transparent}
+/* The model chip stays itself in app mode; the other chips fold to icons (chat.css, container queries). */
+.mp-notice:empty{display:none}
+.mp-notice .callout{padding:var(--sp-2) var(--sp-3)}
+.mp-notice .callout .head{font:var(--f-meta);font-weight:700;overflow-wrap:anywhere}
+
+/* --- the popovers: .pop of app.css, here the width, the second line of a level, the foot ---------------- */
+.mp-pop{width:min(320px,calc(100vw - 16px))}
+.mp-pop-effort{width:min(240px,calc(100vw - 16px))}
+.mp-pop .pop-search .search input{min-height:var(--ctl-sm)}
+.mp-pop-effort .mp-opt{min-height:calc(var(--row) + var(--sp-3));padding-block:1px}
+.mp-opt .pop-tick{align-self:center}
+.mp-opt[aria-selected=true] .mp-id,.mp-opt[aria-checked=true] .mp-id{font-weight:var(--w-med)}
+.mp-opt .pop-aside .icon{width:14px;height:14px}
+.mp-id{min-width:0;overflow-wrap:anywhere}
+.mp-sub{overflow-wrap:anywhere}
+.mp-list{scrollbar-gutter:auto}
+.mp-reason{margin:0;color:var(--ink2)}
+.mp-error{margin:0;color:var(--crit);font:var(--f-meta);overflow-wrap:anywhere}
+.mp-hint{margin:0;color:var(--ink3);font:var(--f-meta);overflow-wrap:anywhere}
+.mp-note{margin:0;color:var(--ink3);font:400 12px/16px var(--font)}
+.mp-note+.mp-note{margin-top:var(--sp-1)}
+.mp-next{color:var(--ink2);font:var(--f-meta)}
+.mp-pop .pop-foot{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.mp-pop .pop-foot .btn{margin-left:calc(-1 * var(--sp-2))}
+:root[data-mode=app] .steps-esc{display:none}
+@media (forced-colors:active){.mp-opt[aria-selected=true],.mp-opt[aria-checked=true]{outline:1px solid Highlight}}
+
+/* --- stop ------------------------------------------------------------------------------------------- */
+.stopped-queries{margin-top:var(--sp-1)}
+.stopped-queries>summary{cursor:pointer}
+.steps-esc{margin-top:var(--sp-1)}
+.tb-stop{display:grid;place-items:center;flex:none;width:20px;height:20px;border-radius:var(--r-1);color:var(--ink2)}
+.tb-stop .icon{width:12px;height:12px;fill:currentColor}
+.tb-stop:hover{background:var(--crit-soft);color:var(--crit)}
+.tb-stop-all{margin-left:var(--sp-1)}

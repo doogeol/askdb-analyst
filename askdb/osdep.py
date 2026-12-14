@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import errno
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -31,6 +32,11 @@ def macos() -> bool:
     return not WINDOWS and sys.platform == "darwin"
 
 
+def family() -> str:
+    """The name a project bundle records for the PC it came from: windows, macos or linux."""
+    return "windows" if WINDOWS else "macos" if macos() else "linux"
+
+
 def claim_port(sock) -> None:
     """Windows lets another program bind a port that is in use (SO_REUSEADDR) and receive the
     requests, session cookie included; this forbids it. Call before `bind`."""
@@ -51,6 +57,15 @@ def detached_options() -> dict:
     """Popen arguments for a program that outlives askdb and ignores its Ctrl+C (a browser)."""
     if WINDOWS:
         return {"creationflags": getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def hidden_options() -> dict:
+    """Popen arguments for a helper the desktop app talks to over pipes: its own group, so that its
+    tree can be ended, and on Windows no console window of its own."""
+    if WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
     return {"start_new_session": True}
 
@@ -102,10 +117,82 @@ def frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def executable() -> str:
+    """The program that is running: the installed one, or Python."""
+    return sys.executable
+
+
+def program_dir() -> Path | None:
+    """The packaged app's own folder (replaced at every upgrade); None when run from source."""
+    return Path(sys.executable).parent.resolve() if frozen() else None
+
+
 def self_command(executable: str | None = None) -> list[str]:
     """What starts askdb again; its arguments follow. The packaged executable is askdb
     itself and has no `-m`. `executable` stands in for the path where it is only shown."""
     return [executable or sys.executable, *([] if frozen() else ["-m", "askdb"])]
+
+
+APP_NAME = "askdb-app"  # the windowed executable of the bundle, beside the console one
+
+
+def child_env() -> dict:
+    """The environment for an askdb started by this one: run from source, it must be this source."""
+    if frozen():
+        return dict(os.environ)
+    here = str(Path(__file__).resolve().parent.parent)
+    rest = os.environ.get("PYTHONPATH", "")
+    return {**os.environ, "PYTHONPATH": here + (os.pathsep + rest if rest else "")}
+
+
+def ssh_path() -> str | None:
+    """The system's OpenSSH client; on Windows by full path, as `taskkill` is."""
+    if WINDOWS:
+        inbox = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "OpenSSH", "ssh.exe")
+        return inbox if os.path.isfile(inbox) else which("ssh")
+    if macos() and os.path.isfile("/usr/bin/ssh"):
+        return "/usr/bin/ssh"
+    return which("ssh")
+
+
+def open_terminal(argv: list[str], folder, popen=subprocess.Popen) -> bool:
+    """The system's terminal running `argv`, where the person answers its questions themselves."""
+    try:
+        if WINDOWS:
+            # by full path: a bare name would also be searched for in the current folder
+            shell = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "cmd.exe")
+            popen([shell, "/k", *argv], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+            return True
+        import shlex
+
+        line = " ".join(shlex.quote(part) for part in argv)
+        if macos():  # a .command file opens in Terminal: no automation permission is asked for
+            script = Path(folder) / "connect.command"
+            script.unlink(missing_ok=True)
+            handle = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
+                out.write(f"#!/bin/sh\nexec {line}\n")
+            popen(["/usr/bin/open", str(script)], **detached_options())
+            return True
+        terminal = which("x-terminal-emulator") or which("gnome-terminal")
+        if not terminal:
+            return False
+        popen([terminal, "-e", line], **detached_options())
+        return True
+    except OSError:
+        return False
+
+
+def is_app_executable() -> bool:
+    return frozen() and Path(sys.executable).stem.lower() == APP_NAME
+
+
+def server_command() -> list[str]:
+    """What the desktop app starts to get an askdb server: the console executable, also when the
+    app itself (which has no console) is the one running."""
+    if is_app_executable():
+        return [str(Path(sys.executable).with_name("askdb.exe" if WINDOWS else "askdb"))]
+    return self_command()
 
 
 def prepare_frozen() -> None:
@@ -167,6 +254,14 @@ def find_installed(name: str) -> str | None:
     return None
 
 
+def find_in_user_bin(name: str) -> str | None:
+    """`%USERPROFILE%\\.local\\bin`, where some vendors' installers put the .exe on Windows; elsewhere
+    `install_dirs` has the folder already."""
+    if not WINDOWS:
+        return None
+    return shutil.which(os.path.join(os.path.expanduser("~"), ".local", "bin", name + ".exe"))
+
+
 def runnable(path: Path) -> bool:
     if WINDOWS:
         return path.is_file() and path.suffix.lower() in SUFFIXES
@@ -220,6 +315,135 @@ def app_browser() -> str | None:
                  "chromium", "chromium-browser")
         return next(filter(None, map(which, names)), None) if has_display() else None
     return next((path for path in found if os.path.isfile(path)), None)
+
+
+WEBVIEW2_MINIMUM = (86, 0, 622, 0)  # what pywebview needs; older ones would mean Internet Explorer
+WEBVIEW2_KEYS = ("{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", "{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}",
+                 "{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}", "{65C35B14-6C1D-4122-AC46-7148CC9D6497}")
+
+
+def registry_values(hive: str, key: str, name: str) -> list[str]:
+    """The value `name` of `key` in the 32-bit and 64-bit views of the registry (Windows)."""
+    import winreg
+
+    found = []
+    for path in (key, key.replace("SOFTWARE\\", "SOFTWARE\\WOW6432Node\\", 1)):
+        with contextlib.suppress(OSError):
+            with winreg.OpenKey(getattr(winreg, hive), path) as handle:
+                found.append(str(winreg.QueryValueEx(handle, name)[0]))
+    return found
+
+
+def webview2_version() -> str | None:
+    """The installed Edge WebView2 runtime, new enough to be used; None without one."""
+    for key in WEBVIEW2_KEYS:
+        for hive in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
+            for value in registry_values(hive, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{key}", "pv"):
+                with contextlib.suppress(ValueError):
+                    if tuple(int(part) for part in value.split(".")) >= WEBVIEW2_MINIMUM:
+                        return value
+    return None
+
+
+def reveal(path: str) -> None:
+    """Show a file the person has saved in the file manager."""
+    if WINDOWS:
+        explorer = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe")
+        command = [explorer, "/select,", os.path.normpath(path)]
+    elif macos():
+        command = ["/usr/bin/open", "-R", path]
+    else:
+        command = ["xdg-open", os.path.dirname(path)]
+    with contextlib.suppress(OSError):
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         **detached_options())
+
+
+# --- starting at sign-in (the desktop app; off unless the person turns it on) -------------------
+#
+# Two seams reach the system, and tests replace both: the folder of the person's launch agents and
+# the registry's Run key. Nothing asks a running service to load anything (no launchctl, no login
+# item API): the file or the value alone takes effect at the next sign-in.
+
+LAUNCH_LABEL = "com.askdb.app"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "askdb"
+
+
+def launch_agents_folder() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def run_key(action: str, value: str | None = None) -> str | None:
+    """"get", "set" or "delete" the value `askdb` of HKCU's Run key."""
+    import winreg
+
+    access = winreg.KEY_QUERY_VALUE if action == "get" else winreg.KEY_SET_VALUE
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, access) as key:
+            if action == "get":
+                return str(winreg.QueryValueEx(key, RUN_VALUE)[0])
+            if action == "set":
+                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, value)
+            else:
+                winreg.DeleteValue(key, RUN_VALUE)
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def browser_can_stand_in() -> bool:
+    """Where the app may show askdb in the browser when it can make no window: Windows, where
+    WebView2 can be missing and the windowed program has no terminal to say so in."""
+    return WINDOWS
+
+
+def login_start_possible() -> bool:
+    """Only the installed app: run from source there is no program that stays where it is."""
+    return frozen() and (WINDOWS or macos())
+
+
+def login_start_stored() -> str | None:
+    """The program that starts at sign-in now, or None."""
+    if WINDOWS:
+        found = run_key("get")
+        return found.rsplit(" --login", 1)[0].strip('"') if found else None
+    try:
+        return str(plistlib.loads((launch_agents_folder() / f"{LAUNCH_LABEL}.plist").read_bytes())
+                   ["ProgramArguments"][0])
+    except (OSError, ValueError, KeyError, IndexError, plistlib.InvalidFileException):
+        return None
+
+
+def set_login_start(on: bool, executable: str) -> None:
+    """Write or remove the one value (Windows) or the one file (macOS). Raises OSError."""
+    if WINDOWS:
+        run_key("set" if on else "delete", f'"{executable}" --login' if on else None)
+        return
+    folder = launch_agents_folder()
+    path = folder / f"{LAUNCH_LABEL}.plist"
+    if not on:
+        path.unlink(missing_ok=True)
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_suffix(".tmp")
+    fresh.write_bytes(plistlib.dumps({"Label": LAUNCH_LABEL, "ProgramArguments": [executable, "--login"],
+                                      "RunAtLoad": True}))
+    os.replace(fresh, path)
+
+
+# --- a native question, for when there is no window to ask it in ----------------------------------
+
+def ask_box(text: str, title: str = "askdb", question: bool = True) -> bool:
+    """A system message box; with `question`, 예/아니요 (True for 예). Windows only: elsewhere the
+    text goes to the terminal and the answer is no."""
+    if not WINDOWS:
+        print(text, flush=True)
+        return False
+    import ctypes
+
+    kind = (0x4 if question else 0x0) | 0x40  # MB_YESNO or MB_OK, MB_ICONINFORMATION
+    return ctypes.windll.user32.MessageBoxW(None, text, title, kind) == 6  # IDYES
 
 
 # --- files and the console --------------------------------------------------------------------
@@ -408,3 +632,185 @@ def unlock(file) -> None:
 
         file.seek(0)
         msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+# --- where a folder lives (storage location checks) -------------------------------------------
+
+REMOTE_FS = ("nfs", "cifs", "smb", "fuse.sshfs", "9p")  # file systems that are a network share
+REMOVABLE_ROOTS = ("/Volumes", "/media", "/run/media", "/mnt")  # where POSIX mounts a disk that can be pulled
+
+
+def windows_paths() -> bool:
+    """Whether the 260-character path limit applies. A function, so that tests can simulate
+    Windows for the length rules alone."""
+    return WINDOWS
+
+
+def has_modes() -> bool:
+    """Whether a file's permission bits mean anything here (Windows reports 0666 for all)."""
+    return not WINDOWS
+
+
+def system_roots_os() -> list[Path]:
+    """Folders of the operating system, which may never hold user data. Not checked for existence."""
+    if WINDOWS:
+        names = [os.environ.get(name, "") for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")]
+        return [Path(name) for name in names if os.path.isabs(name)]
+    return [Path(name) for name in ("/etc", "/bin", "/sbin", "/usr", "/System", "/Library", "/private/etc",
+                                    "/private/var", "/dev", "/proc", "/sys", "/boot")]
+
+
+def others_can_read(path) -> bool:
+    """Whether another user of this PC may be able to read an existing folder: POSIX group or
+    others have read permission; Windows, anything outside the user's profile."""
+    if WINDOWS:
+        try:
+            return not Path(path).resolve().is_relative_to(Path.home().resolve())
+        except (OSError, ValueError):
+            return True
+    try:
+        return bool(os.stat(path).st_mode & (stat.S_IRGRP | stat.S_IROTH))
+    except OSError:
+        return False
+
+
+def mount_type(path) -> str | None:
+    """Linux: the file-system type of the longest mount point above `path` (/proc/mounts)."""
+    best, kind, text = "", None, str(path)
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as mounts:
+            for line in mounts:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                point = parts[1].replace("\\040", " ")
+                if (text == point or text.startswith(point.rstrip("/") + "/")) and len(point) > len(best):
+                    best, kind = point, parts[2]
+    except OSError:
+        return None
+    return kind
+
+
+def volume_kind(path) -> str | None:
+    """"remote" (network share), "removable" (a disk that can be pulled), "fixed", or None when
+    this system cannot tell. Windows asks `GetDriveTypeW`; Linux reads /proc/mounts; macOS
+    looks at /Volumes and the local flag of the file system. Only a hint for a warning."""
+    path = Path(path)
+    text = str(path)
+    if WINDOWS:
+        if text.startswith("\\\\"):
+            return "remote"
+        import ctypes
+
+        try:
+            kind = ctypes.windll.kernel32.GetDriveTypeW((path.drive or text[:2]) + "\\")
+        except (AttributeError, OSError):
+            return None
+        return {2: "removable", 3: "fixed", 4: "remote"}.get(kind)
+    fs = mount_type(path) if sys.platform.startswith("linux") else None
+    if fs and fs.startswith(REMOTE_FS):
+        return "remote"
+    if any(text == root or text.startswith(root + "/") for root in REMOVABLE_ROOTS):
+        local = getattr(os, "ST_LOCAL", None)  # not defined by every Python: then it is not decided
+        if local is not None and macos():
+            try:
+                if not os.statvfs(path).f_flag & local:
+                    return "remote"
+            except OSError:
+                pass
+        return "removable"
+    return None
+
+
+# --- copying a folder without being led elsewhere (the move, design §4.3) --------------------
+
+def open_nofollow(path) -> int:
+    """Open an existing file for reading; a link in the last place is refused (OSError).
+
+    POSIX: `O_NOFOLLOW`. Windows has none: a link is refused beforehand, and after opening the
+    handle must be the file `lstat` sees (same index and volume). **Unverified on Windows.**
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if not WINDOWS:
+        return os.open(path, flags | os.O_NOFOLLOW)
+    if is_link(path):
+        raise OSError(errno.ELOOP, "바로 가기(링크)입니다", str(path))
+    fd = os.open(path, flags)
+    try:
+        opened, seen = os.fstat(fd), os.lstat(path)
+        if opened.st_ino and seen.st_ino and (opened.st_ino, opened.st_dev) != (seen.st_ino, seen.st_dev):
+            raise OSError(errno.ELOOP, "열려는 사이에 바뀐 파일입니다", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def fsync_dir(path) -> None:
+    """Make the entries of a folder (a new or renamed file) durable. POSIX only, and best effort:
+    some file systems refuse it. Windows has no such call."""
+    if WINDOWS:
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def create_exclusive(path, mode: int) -> int:
+    """Create a new file for writing; FileExistsError if anything is there, a link included."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.open(path, flags, mode)
+
+
+# --- the folder browser (design §5) -----------------------------------------------------------
+
+HIDDEN_ATTRIBUTES = 0x2 | 0x4  # FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM
+
+
+def hidden(entry) -> bool:
+    """A `DirEntry` that Windows marks hidden or system. POSIX has no such attribute (dot names are the caller's rule)."""
+    if not WINDOWS:
+        return False
+    try:
+        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & HIDDEN_ATTRIBUTES)
+    except OSError:
+        return True  # what cannot be looked at is not offered
+
+
+def drives() -> list[str]:
+    """Windows drive roots (`C:\\`): `os.listdrives` (3.12) or `GetLogicalDrives`."""
+    if not WINDOWS:
+        return []
+    if hasattr(os, "listdrives"):
+        return list(os.listdrives())
+    import ctypes
+
+    try:
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except (AttributeError, OSError):
+        return []
+    return [f"{chr(65 + index)}:\\" for index in range(26) if mask >> index & 1]
+
+
+def list_roots() -> list[dict]:
+    """Where the folder browser may start, as `{"path", "label"}`: home, the drives (Windows) or `/`
+    and the mounted disks (/Volumes, /media/<user>, /run/media/<user>, /mnt)."""
+    found = [{"path": str(Path.home()), "label": "홈"}]
+    if WINDOWS:
+        return found + [{"path": drive, "label": drive} for drive in drives()]
+    found.append({"path": "/", "label": "/"})
+    try:
+        import getpass
+
+        user = getpass.getuser()
+    except (ImportError, KeyError, OSError):
+        user = os.environ.get("USER", "")
+    for base in filter(None, ["/Volumes", f"/media/{user}" if user else "", f"/run/media/{user}" if user else "", "/mnt"]):
+        with contextlib.suppress(OSError):
+            with os.scandir(base) as entries:
+                names = sorted(entry.name for entry in entries if entry.is_dir() and not entry.name.startswith("."))
+            found += [{"path": f"{base}/{name}", "label": name} for name in names]
+    return found

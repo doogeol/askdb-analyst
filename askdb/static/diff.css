@@ -1,0 +1,167 @@
+/* The 비교 view and the diff blocks of answers (design §6.3, §5.5, §4.6). Tokens come from app.css. */
+#v-diff{container:view/inline-size}
+
+.dv-scroll{display:flex;flex-direction:column;gap:var(--sp-4)}
+.dv-scroll{scrollbar-gutter:stable}
+.dv-scroll>*{flex:none;width:100%;max-width:960px;align-self:center}
+.dv-intro{display:flex;flex-direction:column;gap:var(--sp-1)}
+.dv-intro h1{font:var(--f-h2)}
+.dv-sentence{overflow-wrap:anywhere;text-wrap:balance}
+.dv-formbox,.dv-resultbox{min-width:0}
+
+/* the form (design 6.3): one 36 px row from 960 px of the main area (left · swap · right · context and compare), two
+   columns of sides from 720 (compare under them), stacked below. A side has a head (label 12/700 at the left, kind
+   segment at the right) over a body of controls; the swap and the run controls stand on the body row. */
+.dv-form{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-3);align-items:start;padding-bottom:var(--sp-4);border-bottom:1px solid var(--line)}
+.dv-side{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:var(--sp-3);row-gap:var(--sp-2);min-width:0;margin:0;padding:0;border:0}
+.dv-label{grid-column:1;grid-row:1;font:var(--f-cap);color:var(--ink2)}
+.dv-side .seg{grid-column:2;grid-row:1;justify-self:end;max-width:100%}
+.dv-body{grid-column:1/-1;grid-row:2;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
+.dv-body>:is(select,.input){flex:1 1 0;min-width:0;width:auto}
+.dv-body>:is(.dv-wide,.callout,.error,.help){flex:1 1 100%}
+.dv-body>.btn{flex:none}
+.dv-chosen{flex-wrap:nowrap;min-height:var(--ctl)}
+/* the picker: a field that holds the chosen file, its name end kept (the front is cut), or the invitation */
+.dv-pick{display:flex;align-items:center;justify-content:flex-start;gap:var(--sp-2);padding:0 var(--sp-3);text-align:left;cursor:pointer}
+.dv-pick>.icon{flex:none;color:var(--ink2)}
+.dv-pickname{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl;text-align:left;color:var(--ink2)}
+.dv-pickname.mono{font:var(--f-code);color:var(--ink)}
+.dv-texts{flex-direction:column;flex-wrap:nowrap;align-items:stretch}
+.dv-texts>:is(.input){flex:none}
+textarea.input.dv-text{width:100%;padding:var(--sp-2) var(--sp-3);font:var(--f-code);resize:vertical;white-space:pre;overflow:auto;tab-size:4}
+.dv-swap{align-self:start;justify-self:start}
+.dv-swap .icon{rotate:90deg}
+.dv-run{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3)}
+.dv-context{display:flex;align-items:center;gap:var(--sp-2);font:var(--f-cap);color:var(--ink2);white-space:nowrap}
+.dv-context .input{width:auto;font:var(--f-ui);color:var(--ink)}
+.dv-remote{display:flex;flex-wrap:nowrap;gap:var(--sp-2)}
+.dv-remote .error,.dv-remote .callout{flex-basis:100%}
+@container view (min-width:720px){
+  .dv-form{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);grid-template-rows:auto auto auto;column-gap:var(--sp-3);row-gap:var(--sp-2)}
+  .dv-form>.dv-side{grid-row:1/3;grid-template-rows:subgrid}
+  .dv-form>.dv-side:first-child{grid-column:1}
+  .dv-form>.dv-swap{grid-column:2;grid-row:2}
+  .dv-form>.dv-side:nth-child(3){grid-column:3}
+  .dv-form>.dv-run{grid-column:1/-1;grid-row:3;justify-content:flex-end;margin-top:var(--sp-1)}
+  .dv-swap .icon{rotate:none}
+}
+@container view (min-width:960px){
+  .dv-form{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto;grid-template-rows:auto auto}
+  .dv-form>.dv-run{grid-column:4;grid-row:1/3;display:grid;grid-template-columns:auto auto;grid-template-rows:subgrid;align-items:start;gap:var(--sp-2) var(--sp-3);margin-top:0;justify-content:start}
+  .dv-context{display:contents}
+  .dv-context>span{grid-column:1;grid-row:1;align-self:center}
+  .dv-context>.input{grid-column:1;grid-row:2}
+  .dv-run>.btn{grid-column:2;grid-row:2}
+}
+@container view (max-width:719px){
+  .dv-run>.btn{flex:1 1 auto}
+  .dv-context{flex:1 1 100%;flex-direction:column;align-items:stretch;gap:var(--sp-1)}
+  .dv-context .input{flex:none;width:100%}
+  /* stacked: the swap button stands at the right end of the 왼쪽 label row (the side's head leaves room for it) */
+  .dv-form{grid-template-columns:minmax(0,1fr) auto}
+  .dv-form>*{grid-column:1/-1}
+  .dv-form>.dv-side:first-child{grid-row:1}
+  .dv-form>.dv-side:first-child .seg{margin-right:calc(var(--ctl) + var(--sp-2))}
+  .dv-form>.dv-swap{grid-column:2;grid-row:1;align-self:start;justify-self:end;margin-top:2px;z-index:1}
+}
+
+/* the result: file list, heading, drawing */
+.dv-result{display:grid;grid-template-columns:240px minmax(0,1fr);gap:var(--sp-6);align-items:start}
+.dv-listbox{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.dv-cap{font:var(--f-meta);font-weight:700}
+.dv-files{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px;max-height:75vh;overflow:auto}
+.dv-files button{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);width:100%;min-height:var(--cell);padding:var(--sp-2);border:0;border-radius:var(--r-2);background:transparent;color:var(--ink);text-align:left}
+.dv-files button:hover{background:var(--bg-sunken)}
+.dv-files button:active{background:var(--bg-press)}
+.dv-files button[aria-current=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.dv-files button:focus-visible{outline-offset:-2px}
+.dv-status{flex:none;width:1.5ch;font:var(--f-cap);font-family:var(--mono);color:var(--ink2)}
+.dv-status.A{color:var(--good)}
+.dv-status.D{color:var(--crit)}
+.dv-files button[aria-current=true] .dv-status{color:inherit}
+.dv-path{flex:1 1 0;min-width:0;font:var(--f-code);overflow-wrap:anywhere}
+.dv-counts{flex:none;font:var(--f-meta);font-weight:700;font-variant-numeric:tabular-nums}
+.dv-counts .plus{color:var(--good)}
+.dv-counts .minus{color:var(--crit)}
+.dv-reason{flex-basis:100%;padding-left:calc(1.5ch + var(--sp-2));font:var(--f-meta);color:var(--ink2)}
+.dv-main{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+/* the diff box: path, counts, view segment and the buttons are inside its head (design 4.6) */
+.dv-box{display:flex;flex-direction:column;min-width:0;border:1px solid var(--line);border-radius:var(--r-3);overflow:clip;background:var(--bg-code)}
+.dv-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);border-bottom:1px solid var(--line)}
+.dv-head h2{flex:1 1 200px;min-width:0;font:700 13px/20px var(--mono);overflow-wrap:anywhere}
+.dv-head .dv-counts{flex:none}
+.dv-head>:is(.seg,.btn){flex:none}
+.dv-head .seg span{min-height:var(--ctl-sm)}
+.dv-box>.callout{margin:var(--sp-3)}
+.dv-box>.skel,.dv-box>.skeleton{margin:var(--sp-3)}
+@container view (max-width:899px){
+  .dv-result{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
+  .dv-files{max-height:30vh}
+}
+
+/* the drawing */
+.dv{display:flex;flex-direction:column;min-width:0;--no:5ch}
+.dv.w5{--no:6ch}
+.dv.w7{--no:8ch}
+.dv.nonum .dv-no{display:none}
+.dv-panes{display:grid;grid-template-columns:minmax(0,1fr);min-width:0}
+.dv-split .dv-panes{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dv-pane{position:relative;min-width:0;max-height:75vh;overflow:auto;font:var(--f-code);word-break:normal;tab-size:4}
+/* both always keep room for the bar, so that the two have one height and scroll together */
+.dv-split .dv-pane{overflow:scroll}
+.dv-pane+.dv-pane{border-left:1px solid var(--line-btn)}
+.dv-pane:focus-visible{outline-offset:-2px}
+.dv-rows{width:max-content;min-width:100%}
+.dv-main .dv{background:var(--bg-code)}
+.dv-line,.dv-hunk,.dv-file{display:flex;height:var(--lh-code);white-space:pre}
+.dv-hunk{padding:0 var(--sp-3);background:var(--diff-hunk);color:var(--ink2);user-select:none;-webkit-user-select:none}
+.dv-hunk.cur{background:var(--accent-soft);color:var(--accent-ink);box-shadow:inset 3px 0 0 var(--accent)}
+.dv-file{padding:0 var(--sp-3);background:var(--bg-subtle);border-top:1px solid var(--line);font-weight:700}
+.dv-no{flex:none;box-sizing:content-box;width:var(--no);padding-right:var(--sp-2);text-align:right;color:var(--ink3);font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none}
+.dv-sign{flex:none;width:2ch;text-align:center;user-select:none;-webkit-user-select:none}
+.dv-code{padding-right:var(--sp-3)}
+.dv-line.add{background:var(--diff-add)}
+.dv-line.del{background:var(--diff-del)}
+.dv-line.add .dv-no,.dv-line.del .dv-no{color:var(--ink2)}
+.dv-line.add .dv-sign{color:var(--good);font-weight:700}
+.dv-line.del .dv-sign{color:var(--crit);font-weight:700}
+.dv-line.none{background:var(--diff-hunk)}
+.dv-line.note{color:var(--ink2)}
+.diff-word{text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
+.add .diff-word{background:var(--diff-add-word)}
+.del .diff-word{background:var(--diff-del-word)}
+.dv-more{align-self:center;margin:var(--sp-1)}
+
+/* in an answer or under a question */
+.diffblock{display:flex;flex-direction:column;min-width:0;background:var(--bg-code);border:1px solid var(--line);border-radius:var(--r-3);overflow:clip;text-align:left}
+.diffblock .codelang{flex:none}
+.dv-names{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--ink);font-weight:700}
+.diffblock .dv-mode{flex:none}
+.diffblock .dv-pane{max-height:420px}
+.diffblock>.callout{margin:var(--sp-3) var(--sp-3) 0}
+
+/* the file picker */
+.dv-tree{min-height:240px;max-height:50vh;overflow:auto;margin-top:var(--sp-2);position:relative}
+.dv-tree ul{list-style:none;margin:0;padding:0}
+.dv-tree ul ul{padding-left:var(--sp-4)}
+.dv-row{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:var(--row);padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;font:var(--f-ui);text-align:left;overflow-wrap:anywhere}
+.dv-row:hover{background:var(--bg-sunken)}
+.dv-row:active{background:var(--bg-press)}
+.dv-row:focus-visible{outline-offset:-2px}
+.dv-row .icon{width:16px;height:16px;flex:none;color:var(--ink2)}
+
+/* a diff askdb calculated for an answer: provenance line, file rows, the drawing, the buttons */
+.dv-prov{padding:var(--sp-3) var(--sp-4) 0;font:var(--f-meta);color:var(--ink2)}
+.dv-answer .dv-ahead{flex-wrap:wrap}
+.dv-answer .dv-ahead .dv-names{flex:1 1 140px}
+.dv-afiles{margin:var(--sp-2) var(--sp-3) 0;max-height:200px}
+.dv-abody{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-2) 0 0}
+.dv-abody .dv{border-block:1px solid var(--line);overflow:clip}
+.dv-abody>.callout{margin:0 var(--sp-3)}
+.dv-answer>.callout{margin:var(--sp-2) var(--sp-3) 0}
+.dv-foot{justify-content:flex-end;padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line)}
+.dv-rest{flex:1 1 140px;margin:0}
+:root[data-mode=app] .dv-answer .dv-foot{order:3}  /* the buttons stay last under the header that moves down in app mode */
+:root[data-mode=app] .dv-side .seg span,:root[data-mode=app] .dv-row,:root[data-mode=app] .dv-files button{min-height:var(--ctl)}
+:root[data-mode=app] .dv-head{align-items:stretch}
+:root[data-mode=app] .dv-files{max-height:30vh}

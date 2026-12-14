@@ -137,9 +137,10 @@ def double_click(monkeypatch, tmp_path):
 def test_double_click_serves_the_users_projects_folder(double_click, tmp_path, capsys):
     served = []
     double_click(lambda workspace, window: served.append((workspace, window)))
-    assert served == [(tmp_path / "askdb" / "projects", "app")] and served[0][0].is_dir()
+    assert served == [(None, "app")]  # `serve` resolves the place itself (location.resolve)
     out = capsys.readouterr().out
-    assert "Ctrl+C" in out and str(served[0][0]) in out and double_click.entered == []
+    assert "Ctrl+C" in out and str(tmp_path / "askdb" / "projects") in out and "기본 위치" in out
+    assert double_click.entered == []
 
 
 @pytest.mark.parametrize("error, shown", [(SystemExit("포트가 모두 사용 중입니다."), "포트가 모두 사용 중입니다."),

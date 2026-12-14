@@ -1,0 +1,1068 @@
+// The wiki tree (design wiki editor 4.2, 4.6, 6.1) with its dialogs: new note, new folder, rename, move,
+// delete, trash. It draws what GET /wiki says and asks the server for every change; the paths it sends are
+// the ones the listing gave, never built by hand. Names and titles are data: text nodes only.
+// wiki.js hands in what it owns (`host`): the app, the data, a reload, the open page, and three callbacks.
+import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, num, when } from "./ui.js";
+import { docNotice } from "./wikiview.js";
+import { templateField, manageTemplates } from "./wikitemplates.js";
+import { isDue } from "./wikidue.js";
+
+export const SYSTEM = { terms: "용어", rules: "규칙", topics: "주제", sources: "자료 개요" };
+const TYPE = "application/x-askdb-wiki";
+const HOVER = 800;       // ms over a closed folder while dragging
+const LEVELS = 3;        // folder levels of people's folders (design 2.2)
+const BUILT_STAYS = "AI가 만든 문서는 제자리에 둡니다. 복사본을 만들어 옮기세요.";
+const SYSTEM_FOLDER = "이 폴더는 askdb가 관리합니다.";
+const TOO_DEEP = "폴더는 세 단계까지 만들 수 있습니다.";
+const EMPTY_NAME = "이름에 쓸 수 없는 글자가 있거나 비어 있습니다.";
+const HTML_NOTE = "HTML 문서가 들어 있는 노트";
+const MAX_HTML_FILES = 10;
+
+// 을 after a final consonant, 를 after a vowel; both when the last letter does not say.
+export function objectParticle(word) {
+  const code = String(word).charCodeAt(String(word).length - 1) - 0xAC00;
+  if (code < 0 || code > 11171) return "을(를)";
+  return code % 28 ? "을" : "를";
+}
+
+// 로 after a vowel or ㄹ, 으로 after another consonant.
+function toParticle(word) {
+  const code = String(word).charCodeAt(String(word).length - 1) - 0xAC00;
+  if (code < 0 || code > 11171) return "(으)로";
+  return code % 28 && code % 28 !== 8 ? "으로" : "로";
+}
+
+// The state of a page in one chip: a glyph and a word (design 6.1); colour only reinforces.
+export function chipOf(p) {
+  const word = stateWord(p);
+  if (!word) return null;
+  if (word === "원본 바뀜") return h("span", { class: "chip warn" }, icon("warn"), word);
+  if (word === "확정") return h("span", { class: "chip good" }, icon("tick"), word);
+  if (word === "AI 초안") return h("span", { class: "chip info" }, icon("info"), word);
+  return h("span", { class: "chip" }, word);
+}
+
+// The word of that chip, for every place that says the state of a page (the chip, 속성 › 상태).
+export function stateWord(p) {
+  if (p.kind === "index") return null;
+  if (p.status === "rejected") return "사용 안 함";
+  if (p.stale) return "원본 바뀜";
+  if (p.status === "reviewed") return "확정";
+  if (p.kind === "note") return "작성 중";
+  if (p.origin === "human") return "직접 쓴 문서";
+  return "AI 초안";
+}
+
+const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const baseOf = (path) => path.slice(path.lastIndexOf("/") + 1);
+const within = (path, folder) => path === folder || path.startsWith(`${folder}/`);
+const segments = (path) => (path ? path.split("/") : []);
+const escaped = (value) => CSS.escape(value);
+const ko = (a, b) => String(a).localeCompare(String(b), "ko");
+
+// A folder name as people read it: `_` stands for a space in the file system.
+export const folderName = (path) => (SYSTEM[path] || baseOf(path).replaceAll("_", " "));
+export const folderLabel = (path) => segments(path).map((part, i) => (i === 0 && SYSTEM[part] ? SYSTEM[part]
+  : part.replaceAll("_", " "))).join(" / ");
+const urlOf = (path) => path.split("/").map(encodeURIComponent).join("/");
+
+function sizeText(bytes) {
+  const n = Number(bytes) || 0;
+  return n < 1024 ? `${num(n)} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+}
+
+// A dialog closes with a task of its own, after which the page gives the keyboard back to its opener:
+// whoever wants the keyboard elsewhere must wait for that.
+function shutting() {
+  let done;
+  const closed = new Promise((resolve) => { done = resolve; });
+  return {
+    onClose: () => done(),
+    close: async (dialog) => {
+      dialog.close();
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 300))]);
+    },
+  };
+}
+
+const field = (label, input, id) => h("div", { class: "field" }, h("label", { for: id }, label), input);
+
+export function createTree(host) {
+  const app = host.app;
+  const el = h("div", { class: "wk-tree", role: "tree", "aria-label": "문서 트리" });
+  const expanded = new Map();     // project -> Set of open folder paths (memory only)
+  let rowOf = new Map();          // row element -> its row
+  let selected = null;            // a folder chosen in the tree or the breadcrumb
+  let rowFocus = "";              // the roving tab stop
+  let wanted = null;              // {id, at}: where the keyboard goes once the row is drawn
+  let drag = null, hover = null, refused = "";
+  let later = false;
+  let typed = "", typedAt = 0;
+
+  const api = (path, method = "GET", body) => app.api(`${app.base()}/wiki${path}`, method, body);
+  const say = (error) => toast(error?.message || String(error), { ms: 6000 });
+  // A toast with `되돌리기`; while it is shown, Ctrl+Z in the tree does the same.
+  let undoing = null;   // {node, run}
+  function undoToast(message, run) {
+    const mine = { node: null, run: () => { undoing = null; run(); } };
+    toast(message, { ms: 8000, action: { label: "되돌리기", onclick: mine.run } });
+    mine.node = document.getElementById("toasts")?.lastElementChild || null;
+    undoing = mine;
+  }
+  function onUndoKey(e) {
+    if (e.code !== "KeyZ" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.isComposing) return;
+    if (e.target.closest?.("input, textarea, select") || !undoing?.node?.isConnected) return;
+    e.preventDefault();
+    const { node, run } = undoing;
+    node.remove();
+    run();
+  }
+  const openSet = () => {
+    const id = app.state.id;
+    if (!expanded.has(id)) expanded.set(id, new Set());
+    return expanded.get(id);
+  };
+
+  // --- what the listing says ------------------------------------------------------------------
+
+  function model() {
+    const data = host.data();
+    const system = new Set();
+    const known = new Set();
+    for (const f of data.folders || []) {
+      known.add(f.path);
+      if (f.system) system.add(f.path);
+    }
+    for (const p of data.pages) if (p.folder && !known.has(p.folder)) known.add(p.folder);  // never hide a page
+    const kids = new Map(), pages = new Map(), count = new Map(), byPath = new Map();
+    const people = [...known].filter((path) => !system.has(path));
+    for (const path of people) {
+      const parent = dirOf(path);
+      if (parent && !known.has(parent)) known.add(parent);
+    }
+    for (const path of [...known].filter((x) => !system.has(x))) {
+      const parent = dirOf(path);
+      kids.set(parent, [...(kids.get(parent) || []), path]);
+    }
+    for (const list of kids.values()) list.sort((a, b) => ko(folderName(a), folderName(b)));
+    for (const p of data.pages) {
+      byPath.set(p.path, p);
+      if (!p.folder) continue;
+      pages.set(p.folder, [...(pages.get(p.folder) || []), p]);
+      for (let at = p.folder; at; at = dirOf(at)) count.set(at, (count.get(at) || 0) + 1);
+    }
+    for (const list of pages.values()) list.sort((a, b) => ko(a.title, b.title));
+    const tops = [...system].sort((a, b) => Object.keys(SYSTEM).indexOf(a) - Object.keys(SYSTEM).indexOf(b));
+    return { system, kids, pages, count, byPath, known, tops: [...tops, ...(kids.get("") || [])] };
+  }
+
+  const levelsBelow = (path, m) => Math.max(1, ...[...m.known].filter((f) => within(f, path))
+    .map((f) => segments(f).length - segments(path).length + 1));
+
+  // Every folder a person may choose, system ones first: [{path, depth}].
+  function folderList(m, { people = false } = {}) {
+    const out = [];
+    const walk = (path, depth) => {
+      out.push({ path, depth });
+      for (const kid of m.kids.get(path) || []) walk(kid, depth + 1);
+    };
+    for (const top of m.tops) if (!(people && m.system.has(top))) walk(top, 0);
+    return out;
+  }
+
+  // What a move of `item` into `to` ("" is the top) would be: {ok} or {ok: false, say} (say: what to tell).
+  function verdict(item, to, m) {
+    if (dirOf(item.path) === to) return { ok: false, say: null };
+    if (item.type === "page") {
+      if (item.built) return { ok: false, say: BUILT_STAYS };
+      return to ? { ok: true } : { ok: false, say: null };
+    }
+    if (within(to, item.path)) return { ok: false, say: null };
+    if (m.system.has(segments(to)[0] || "")) return { ok: false, say: SYSTEM_FOLDER };
+    if ((to ? segments(to).length : 0) + levelsBelow(item.path, m) > LEVELS) return { ok: false, say: TOO_DEEP };
+    return { ok: true };
+  }
+
+  const itemOf = (row, m = model()) => (row.type === "page"
+    ? { type: "page", path: row.p.path, title: row.p.title, built: !!row.p.built, p: row.p }
+    : { type: "folder", path: row.path, title: folderName(row.path), count: m.count.get(row.path) || 0,
+      system: m.system.has(row.path) });
+
+  // --- drawing --------------------------------------------------------------------------------
+
+  function rowsOf(m) {
+    const data = host.data(), open = openSet(), out = [];
+    const index = data.pages.find((p) => p.kind === "index");
+    if (index) out.push({ type: "page", id: `p:${index.path}`, p: index, level: 1 });
+    const pinned = (data.pinned || []).map((path) => m.byPath.get(path)).filter(Boolean);
+    pinned.forEach((p) => out.push({ type: "page", id: `pin:${p.path}`, p, level: 1, pinned: true }));
+    const walk = (path, level) => {
+      const isOpen = open.has(path);
+      out.push({ type: "folder", id: `f:${path}`, path, level, system: m.system.has(path), open: isOpen,
+        count: m.count.get(path) || 0 });
+      if (!isOpen) return;
+      for (const kid of m.kids.get(path) || []) walk(kid, level + 1);
+      for (const p of m.pages.get(path) || []) out.push({ type: "page", id: `p:${p.path}`, p, level: level + 1 });
+    };
+    for (const top of m.tops) walk(top, 1);
+    out.push({ type: "trash", id: "trash", level: 1, count: data.trash?.count || 0 });
+    return out;
+  }
+
+  function rowEl(row, current) {
+    const folder = row.type === "folder", trash = row.type === "trash";
+    const title = folder ? folderName(row.path) : trash ? "휴지통" : row.p.title;
+    const chip = row.type === "page" ? chipOf(row.p) : null;
+    const word = chip?.textContent || "";
+    const isSelected = folder ? selected === row.path : trash ? false : selected === null && current === row.p.path;
+    const stuck = row.type === "page" && !!host.stuckAt?.(row.p.path);
+    const late = row.type === "page" && !row.p.snoozed && isDue(row.p);
+    const label = folder ? `${title} ${num(row.count)}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
+      : [title, word, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");  // the name starts with the words that are seen
+    const draggable = app.state.mode === "desktop" && !row.pinned
+      && ((row.type === "page" && row.p.kind !== "index") || (folder && !row.system));
+    const key = trash ? "wk-trash" : row.pinned ? `wk-pin ${row.p.path}` : folder ? `wk-f ${row.path}` : `wk-p ${row.p.path}`;
+    const node = h("div", { class: `wk-trow${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${row.system ? " is-system" : ""}`, role: "treeitem",
+      tabindex: "-1", "data-key": key, "data-row": row.id, "aria-level": String(row.level),
+      "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(isSelected), "aria-label": label,
+      title: !folder && !trash && row.p.html ? `${title} · ${HTML_NOTE}` : title, draggable: draggable ? "true" : null },
+    h("span", { class: "wk-tchev", "aria-hidden": "true" }, folder && icon("chev")),
+    icon(trash ? "trash" : folder ? (row.system ? "book" : row.open ? "folder-open" : "folder") : row.p.html ? "code" : "doc", "wk-tglyph"),
+    h("span", { class: "wk-tname" }, title),
+    stuck && h("span", { class: "wk-dot", "aria-hidden": "true" }),
+    late && h("span", { class: "wk-duedot", "aria-hidden": "true" }),
+    chip,
+    (folder || (trash && row.count > 0)) && " ",
+    (folder || (trash && row.count > 0)) && h("span", { class: "wk-tcount", "aria-hidden": "true" }, num(row.count)),
+    !trash && h("button", { type: "button", class: "wk-more", tabindex: "-1", "aria-haspopup": "menu",
+      "aria-label": `${title} 메뉴`, "data-key": `wk-more ${row.id}` }, icon("more")));
+    node.style.setProperty("--wk-depth", String(row.level - 1));
+    rowOf.set(node, row);
+    return node;
+  }
+
+  function paint() {
+    if (!host.data()) return;
+    if (drag) { later = true; return; }
+    later = false;
+    const m = model();
+    const rows = rowsOf(m);
+    const current = host.current();
+    rowOf = new Map();
+    const nodes = rows.map((row) => rowEl(row, current));
+    const pins = nodes.filter((node) => rowOf.get(node).pinned);
+    const rest = nodes.filter((node) => !rowOf.get(node).pinned);
+    const at = rest.findIndex((node) => rowOf.get(node).type === "folder");
+    const group = pins.length > 0 && h("div", { role: "group", "aria-label": "고정", class: "wk-tgroup" },
+      h("div", { class: "wk-tcap", "aria-hidden": "true" }, icon("pin", "s14"), "고정"), pins);
+    fill(el, rest.slice(0, at < 0 ? rest.length : at), group, rest.slice(at < 0 ? rest.length : at));
+    const all = [...el.querySelectorAll(".wk-trow")];
+    const stop = all.find((node) => node.dataset.row === rowFocus)
+      || all.find((node) => node.getAttribute("aria-selected") === "true") || all[0];
+    for (const node of all) node.setAttribute("tabindex", node === stop ? "0" : "-1");
+    if (wanted && Date.now() - wanted.at > 2000) wanted = null;
+    if (wanted) {
+      const target = all.find((node) => node.dataset.row === wanted.id);
+      // A row on a screen that is not shown yet (a phone, with the page over the list) waits for its turn.
+      if (target && target.offsetParent !== null) {
+        wanted = null;
+        rowFocus = target.dataset.row;
+        for (const node of all) node.setAttribute("tabindex", node === target ? "0" : "-1");
+        target.focus();
+      }
+    }
+  }
+
+  const rows = () => [...el.querySelectorAll(".wk-trow")];
+  const rowNode = (id) => rows().find((node) => node.dataset.row === id) || null;
+
+  function rove(node) {
+    rowFocus = node.dataset.row;
+    for (const other of rows()) other.setAttribute("tabindex", other === node ? "0" : "-1");
+  }
+
+  // Opens the folders above `path` (a page or a folder); `select` marks a folder; `focus` moves the keyboard to it.
+  function reveal(path, { page = false, select = false, focus = true, own = false } = {}) {
+    host.showTree?.();
+    const open = openSet();
+    for (let at = page ? dirOf(path) : dirOf(path); at; at = dirOf(at)) open.add(at);
+    if (own) open.add(path);
+    if (select) selected = path;
+    else if (page) selected = null;
+    if (focus) wanted = { id: page ? `p:${path}` : `f:${path}`, at: Date.now() };
+    paint();
+    if (select) host.changed?.();
+  }
+
+  function toggle(path, force) {
+    const open = openSet();
+    const next = force ?? !open.has(path);
+    if (next) open.add(path); else open.delete(path);
+    paint();
+  }
+
+  // --- the keyboard and the pointer -----------------------------------------------------------
+
+  function activate(row) {
+    if (row.type === "trash") { openTrash(); return; }
+    if (row.type === "page") {
+      selected = null;
+      host.open(row.p.path);
+      return;
+    }
+    selected = row.path;
+    toggle(row.path);
+    host.changed?.();
+  }
+
+  function onKey(e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    const node = e.target.closest?.(".wk-trow");
+    if (!node || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target.matches(".wk-more") && (e.key === "Enter" || e.key === " ")) return;  // the ⋯ button itself
+    const row = rowOf.get(node);
+    if (!row) return;
+    const list = rows(), i = list.indexOf(node);
+    const go = (target) => target?.focus();
+    const level = Number(node.getAttribute("aria-level"));
+    const folder = row.type === "folder";
+    const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
+    if (e.key === "ArrowDown") go(list[i + 1]);
+    else if (e.key === "ArrowUp") go(list[i - 1]);
+    else if (e.key === "Home") go(list[0]);
+    else if (e.key === "End") go(list[list.length - 1]);
+    else if (e.key === "ArrowRight") {
+      if (folder && !row.open) toggle(row.path, true);
+      else if (folder && Number(list[i + 1]?.getAttribute("aria-level")) > level) go(list[i + 1]);
+    } else if (e.key === "ArrowLeft") {
+      if (folder && row.open) toggle(row.path, false);
+      else go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
+    } else if (e.key === "Enter" || e.key === " ") activate(row);
+    else if (e.key === "F2") rename(row);
+    else if (e.key === "Delete") remove(row);
+    else if (menuKey) menu(node);
+    else if (e.key.length === 1) {
+      // type-ahead: letters typed within 700 ms make one prefix
+      const now = Date.now();
+      typed = now - typedAt > 700 ? e.key : typed + e.key;
+      typedAt = now;
+      const names = list.map((n) => n.querySelector(".wk-tname").textContent.toLocaleLowerCase());
+      const prefix = typed.toLocaleLowerCase();
+      const same = [...prefix].every((c) => c === prefix[0]);
+      const start = same && prefix.length > 1 ? i : i + (prefix.length === 1 ? 1 : 0);
+      const key = same ? prefix[0] : prefix;
+      let found = -1;
+      for (let k = 0; k < names.length; k += 1) {
+        const at = (start + k + names.length) % names.length;
+        if (names[at].startsWith(key)) { found = at; break; }
+      }
+      if (found < 0) return;
+      go(list[found]);
+    } else return;
+    e.preventDefault();
+  }
+
+  function onClick(e) {
+    const node = e.target.closest?.(".wk-trow");
+    const row = node && rowOf.get(node);
+    if (!row) return;
+    if (e.target.closest(".wk-more")) { menu(node); return; }
+    node.focus({ preventScroll: true });  // Safari does not focus on click by itself
+    rove(node);
+    activate(row);
+  }
+
+  function onContext(e) {
+    const node = e.target.closest?.(".wk-trow");
+    if (!node || !rowOf.get(node)) return;
+    if (app.state.mode === "app") { e.preventDefault(); return; }  // a long press is not used
+    e.preventDefault();
+    node.focus({ preventScroll: true });
+    rove(node);
+    menu(node, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : undefined);
+  }
+
+  // --- the row menu (design 4.2) ----------------------------------------------------------------
+
+  function menu(node, at) {
+    const row = rowOf.get(node);
+    if (!row || row.type === "trash") return;
+    const m = model();
+    const item = itemOf(row, m);
+    const anchor = node.querySelector(".wk-more") || node;
+    let items;
+    if (row.type === "page" && row.p.kind === "index") {
+      items = [{ label: "열기", icon: "doc", onSelect: () => activate(row) }];
+    } else if (row.type === "page") {
+      const p = row.p, pinned = (host.data().pinned || []).includes(p.path);
+      items = [
+        { label: "열기", icon: "doc", onSelect: () => activate(row) },
+        { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
+        { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
+        { label: "복사본 만들기", icon: "copy", onSelect: () => duplicate(item) },
+        { label: pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => pin(p, !pinned) },
+        "sep",
+        p.built ? (p.status === "rejected"
+          ? { label: "되살리기", icon: "history", onSelect: () => host.restore(p) }
+          : { label: "사용 안 함", icon: "archive", danger: true, onSelect: () => host.reject(p) })
+          : { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
+      ];
+    } else if (row.system) {
+      items = [{ label: "새 노트", icon: "plus", onSelect: () => newNote({ folder: row.path }) },
+        { label: "HTML 파일 올리기", icon: "up", onSelect: () => uploadHtml({ folder: row.path }) }];
+    } else {
+      items = [
+        { label: "새 노트", icon: "plus", onSelect: () => newNote({ folder: row.path }) },
+        { label: "HTML 파일 올리기", icon: "up", onSelect: () => uploadHtml({ folder: row.path }) },
+        segments(row.path).length < LEVELS && { label: "새 폴더", icon: "folder-plus", onSelect: () => newFolder({ parent: row.path }) },
+        { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
+        { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
+        "sep",
+        { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
+      ];
+    }
+    openMenu(anchor, items, { at });
+  }
+
+  // --- drag (desktop, the pattern of explorer.js) -----------------------------------------------
+
+  function dropOf(e) {
+    const under = e.target.nodeType === 1 ? e.target : e.target.parentElement;
+    const node = under?.closest?.(".wk-trow");
+    const row = node && rowOf.get(node);
+    return row?.type === "folder" ? { row, node } : null;
+  }
+
+  function stopHover() {
+    clearTimeout(hover?.timer);
+    hover = null;
+  }
+
+  function outline(node) {
+    for (const old of el.querySelectorAll(".wk-drop")) if (old !== node) old.classList.remove("wk-drop");
+    node?.classList.add("wk-drop");
+  }
+
+  function endDrag() {
+    stopHover();
+    outline(null);
+    drag = null;
+    refused = "";
+    if (later) paint();
+  }
+
+  function onDragStart(e) {
+    const node = e.target.closest?.(".wk-trow");
+    const row = node && rowOf.get(node);
+    if (!row || app.state.mode !== "desktop" || row.pinned || row.system) { e.preventDefault(); return; }
+    drag = itemOf(row);
+    refused = "";
+    e.dataTransfer.setData(TYPE, row.id);
+    e.dataTransfer.effectAllowed = "move";
+  }
+
+  function onDragOver(e) {
+    if (!drag || !e.dataTransfer.types.includes(TYPE)) return;
+    const over = dropOf(e), row = over?.row;
+    const closed = row && !row.open && !within(row.path, drag.path) ? row.path : null;
+    if (closed !== (hover?.path ?? null)) {
+      stopHover();
+      if (closed) hover = { path: closed, timer: setTimeout(() => toggle(closed, true), HOVER) };
+    }
+    const result = row ? verdict(drag, row.path, model()) : { ok: false, say: null };
+    refused = row && !result.ok && result.say ? result.say : "";
+    outline(row && result.ok ? over.node : null);
+    if (!result.ok) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+  }
+
+  function onDrop(e) {
+    if (!drag) return;
+    e.preventDefault();
+    const row = dropOf(e)?.row, item = drag;
+    const result = row ? verdict(item, row.path, model()) : { ok: false };
+    endDrag();
+    if (row && result.ok) moveTo(item, row.path);
+  }
+
+  function onDragEnd(e) {
+    // A drop that was refused for a reason: say it, as the server would.
+    if (refused && e.dataTransfer?.dropEffect === "none") toast(refused, { ms: 6000 });
+    endDrag();
+  }
+
+  // --- changes -----------------------------------------------------------------------------------
+
+  // The sha the person saw: the open page's (or its edit's base), so that a change made elsewhere meanwhile is refused.
+  // Only a page that is not open is read now.
+  const pageSha = async (path) => host.heldSha?.(path) || (await api(`/pages/${urlOf(path)}`)).sha;
+
+  // The two-step of a rename or a move: ask what the links would do (dry), let the person decide, then do it.
+  // `release`: closes the dialog the person is in; the preview opens after it is gone (one dialog element serves
+  // all, and a close that is still on its way would end the preview too).
+  async function change(route, body, word, release, what = "") {
+    const dry = await api(route, "POST", { ...body, links: true, dry: true });
+    let links = true;
+    const asked = !!dry.changed?.length;
+    if (asked) {
+      await release?.();
+      const choice = await previewLinks(dry.changed, word, what);
+      if (!choice) return null;
+      ({ links } = choice);
+    }
+    let done;
+    try {
+      done = await api(route, "POST", { ...body, links });
+    } catch (error) {
+      // The preview took the place of the dialog the person was in: a refusal is told in a toast instead.
+      if (!asked) throw error;
+      say(error);
+      host.reload();
+      return null;
+    }
+    if (done.failed?.length) toast(`링크 ${num(done.failed.length)}곳을 고치지 못했습니다`, { ms: 6000 });
+    return done;
+  }
+
+  function previewLinks(changed, word, what) {
+    return new Promise((resolve) => {
+      let answered = false;
+      // The answer is given by the buttons; a `close` that is still on its way from the dialog this one replaced
+      // (the element is open again by then) is not an answer.
+      const answer = (value) => { if (!answered) { answered = true; resolve(value); } };
+      const box = h("input", { type: "checkbox", checked: true, id: "wt-links", "data-key": "wt-links" });
+      const go = h("button", { type: "submit", class: "btn primary", autofocus: true, "data-key": "wt-links-ok" }, word);
+      const dialog = openDialog({
+        title: "링크도 함께 고치기",
+        body: [what && h("p", { class: "wk-what" }, what), h("p", { class: "help" }, "링크가 바뀌는 문서"),
+          h("ul", { class: "wk-linklist" }, changed.map((c) => h("li", null, h("span", { class: "wk-ltitle" }, String(c.title || c.path)),
+            h("span", { class: "wk-ln" }, `${num(Number(c.count) || 0)}곳`)))),
+          h("label", { class: "check", for: "wt-links" }, box, h("span", null, "링크도 함께 고치기"))],
+        footer: [btn("취소", () => { answer(null); dialog.close(); }), go],
+        onSubmit: () => { answer({ links: box.checked }); dialog.close(); },
+        onClose: () => { if (!document.getElementById("dlg").open) answer(null); },
+      });
+    });
+  }
+
+  // After a change: the listing again, the open page followed to its new path, the keyboard on the row.
+  // `titles`: [old, new] of a page renamed, so that an open text follows the heading the server changed.
+  async function settle(turn, { gone = "", from = "", to = "", focus = "", page = false, folder = false, titles = null } = {}) {
+    host.leaving?.(gone || from);   // the old path is not read again while the listing is refreshed
+    await host.reload();
+    host.leaving?.("");
+    if (turn !== app.state.turn) return;
+    const now = host.current();
+    if (from && to) host.moved?.(from, to, titles);  // typed text in an open page follows it
+    if (gone && now && within(now, gone)) host.closed();
+    else if (from && to && from === to && now && within(now, from)) host.refresh?.();
+    else if (from && to && now && within(now, from)) host.open(to + now.slice(from.length));
+    if (focus) reveal(focus, { page, select: folder && !page, own: false, focus: true });
+    else paint();
+  }
+
+  function rekey(from, to) {
+    const open = openSet();
+    for (const path of [...open]) if (within(path, from)) { open.delete(path); open.add(to + path.slice(from.length)); }
+    if (selected && within(selected, from)) selected = to + selected.slice(from.length);
+  }
+
+  async function moveTo(item, to, { quiet = false } = {}) {
+    const turn = app.state.turn, from = item.path;
+    // A move rewrites the page's own links on the server: typed text is written first, or the move does not happen.
+    if (host.flushUnder && !(await host.flushUnder(from))) {
+      toast("저장하지 못한 글이 있어 옮기지 않았습니다.");
+      return false;
+    }
+    host.leaving?.(from);   // no save by the old address meanwhile
+    try {
+      const body = { path: from, type: item.type, to };
+      if (item.type === "page") body.sha = await pageSha(from);
+      const done = await change("/tree/move", body, "옮기기", undefined,
+        `'${item.title}' → '${to ? folderName(to) : "위키 맨 위"}'`);
+      if (!done) return false;
+      if (turn !== app.state.turn) return true;
+      if (item.type === "folder") rekey(from, done.path);
+      await settle(turn, { from, to: done.path, focus: done.path, page: item.type === "page", folder: item.type === "folder" });
+      if (quiet) return true;
+      const where = to ? folderName(to) : "위키 맨 위";
+      undoToast(`${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
+        () => undoMove({ ...item, path: done.path }, dirOf(from)));
+      return true;
+    } catch (error) {
+      if (turn === app.state.turn) { say(error); host.reload(); }
+      return false;
+    } finally {
+      host.leaving?.("");
+    }
+  }
+
+  async function undoMove(item, back) {
+    const ok = await moveTo(item, back, { quiet: true });
+    if (ok) toast("되돌렸습니다");
+  }
+
+  async function duplicate(item) {
+    const turn = app.state.turn;
+    if (host.flushUnder && !(await host.flushUnder(item.path))) {
+      toast("저장하지 못한 글이 있어 복사본을 만들지 않았습니다.");
+      return;
+    }
+    try {
+      const made = await api("/tree/duplicate", "POST", { path: item.path });
+      if (turn !== app.state.turn) return;
+      await settle(turn, { focus: made.path, page: true });
+      toast("만들었습니다");
+    } catch (error) {
+      if (turn === app.state.turn) say(error);
+    }
+  }
+
+  async function pin(p, pinned) {
+    try {
+      const done = await api("/pin", "POST", { path: p.path, pinned });
+      host.data().pinned = done.pinned || [];
+      paint();
+    } catch (error) {
+      say(error);
+    }
+  }
+
+  // The row the keyboard goes to when `row` is gone: the next one, else the one before.
+  function neighbour(row) {
+    const list = rows(), at = list.findIndex((node) => rowOf.get(node) === row);
+    const near = list[at + 1] || list[at - 1];
+    return near ? near.dataset.row : "";
+  }
+
+  function remove(row) {
+    if (row.type === "trash" || (row.type === "page" && row.p.kind === "index")) return;
+    if (row.type === "folder" && row.system) return;
+    if (row.type === "page" && row.p.built) {
+      if (row.p.status !== "rejected") host.reject(row.p);
+      return;
+    }
+    deleteDialog(itemOf(row), neighbour(row));
+  }
+
+  function rename(row) {
+    if (row.type === "trash" || (row.type === "page" && row.p.kind === "index")) return;
+    if (row.type === "folder" && row.system) return;
+    renameDialog(itemOf(row));
+  }
+
+  // --- dialogs -----------------------------------------------------------------------------------
+
+  // The folders a new page can go to, and the one offered first.
+  function noteFolders(folder) {
+    const m = model();
+    const open = host.current();
+    const wantedFolder = folder ?? selected ?? (open ? dirOf(open) : "");
+    const list = folderList(m);
+    const options = list.map(({ path }) => ({ value: path, text: folderLabel(path) }));
+    if (!list.some(({ path }) => path === "노트")) options.push({ value: "", text: "노트" });  // made by the first note
+    const start = options.some((o) => o.value === wantedFolder && wantedFolder !== "") ? wantedFolder
+      : list.some(({ path }) => path === "노트") ? "노트" : "";
+    return { options, start };
+  }
+
+  function newNote({ folder, title = "" } = {}) {
+    const { options, start } = noteFolders(folder);
+    const input = h("input", { type: "text", id: "wt-title", maxlength: "120", autocomplete: "off", value: title, autofocus: true, "data-key": "wt-title" });
+    const where = h("select", { id: "wt-where", "data-key": "wt-where" },
+      options.map((o) => h("option", { value: o.value, selected: o.value === start }, o.text)));
+    const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "만들기");
+    const turn = app.state.turn, shut = shutting();
+    // The model writes the first text of a new page: the same choices, asked in its own dialog.
+    const draft = btn("AI에게 초안 시키기", async () => {
+      const chosen = { options, folder: where.value, title: input.value.trim() };
+      await shut.close(dialog);   // the next dialog opens only after this one has said it is closed
+      if (turn === app.state.turn) host.assistNew(chosen);
+    }, { kind: "quiet wa-newai", glyph: "spark", attrs: { "data-key": "wt-ai" } });
+    const template = templateField(app, input, where, { manage: () => manageTemplates(app).catch(say) });
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: "새 노트",
+      body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), ...template.nodes],
+      footer: [draft, btn("취소", () => dialog.close()), submit],
+      onSubmit: () => {
+        if (!input.value.trim()) { dialog.setError(new Error(EMPTY_NAME)); input.focus(); return; }
+        busy(submit, async () => {
+          dialog.setError(null);
+          const made = await api("/tree/note", "POST", { folder: where.value, title: input.value, template: template.value() });
+          if (turn !== app.state.turn) return;
+          await shut.close(dialog);
+          await settle(turn, { focus: made.path, page: true });
+          toast("만들었습니다");
+          host.open(made.path);
+        }).catch((error) => dialog.setError(error));
+      },
+    });
+  }
+
+  // An HTML file becomes a note that shows it (design wiki html 7.2): the file is stored, then the note is made.
+  // The last one made is opened. A file whose note could not be made is left to the sweep of unused files.
+  function uploadHtml({ folder } = {}) {
+    const { start } = noteFolders(folder);
+    const turn = app.state.turn;
+    const picker = h("input", { type: "file", multiple: true, hidden: true, accept: ".html,.htm,text/html",
+      "data-key": "wk-html-file" });
+    picker.addEventListener("cancel", () => picker.remove());
+    picker.addEventListener("change", async () => {
+      const files = [...picker.files].slice(0, MAX_HTML_FILES);
+      picker.remove();
+      const replies = [];
+      let last = "";
+      try {
+        for (const file of files) {
+          if (turn !== app.state.turn) return;
+          if (!/\.html?$/i.test(file.name)) {
+            toast(`HTML 파일(.html, .htm)만 올릴 수 있습니다.${/\.mht(?:ml)?$/i.test(file.name) ? " (MHT 파일은 지원하지 않습니다.)" : ""}`);
+            continue;
+          }
+          const reply = await api("/html", "POST", file);
+          const title = file.name.replace(/\.html?$/i, "").trim().slice(0, 120) || "HTML 문서";
+          const made = await api("/tree/note", "POST", { folder: start, title, html: reply.name });
+          replies.push(reply);
+          last = made.path;
+        }
+      } catch (error) {
+        if (turn === app.state.turn) say(error);
+      }
+      if (turn !== app.state.turn || !last) return;
+      await settle(turn, { focus: last, page: true });
+      toast(docNotice(replies), { ms: 10000 });
+      host.open(last);
+    });
+    document.body.append(picker);
+    picker.click();
+  }
+
+  function newFolder({ parent } = {}) {
+    const m = model();
+    const open = host.current();
+    const choices = folderList(m, { people: true }).filter(({ path }) => segments(path).length < LEVELS);
+    const current = parent ?? (selected && !m.system.has(segments(selected)[0]) ? selected : open ? dirOf(open) : "");
+    const start = choices.some(({ path }) => path === current) ? current : "";
+    const input = h("input", { type: "text", id: "wt-name", maxlength: "60", autocomplete: "off", autofocus: true, "data-key": "wt-name" });
+    const where = h("select", { id: "wt-where", "data-key": "wt-where" }, [{ path: "", text: "위키 맨 위" },
+      ...choices.map(({ path }) => ({ path, text: folderLabel(path) }))].map((o) =>
+      h("option", { value: o.path, selected: o.path === start }, o.text)));
+    const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "만들기");
+    const turn = app.state.turn, shut = shutting();
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: "새 폴더",
+      body: [field("이름", input, "wt-name"), field("위치", where, "wt-where")],
+      footer: [btn("취소", () => dialog.close()), submit],
+      onSubmit: () => {
+        if (!input.value.trim()) { dialog.setError(new Error(EMPTY_NAME)); input.focus(); return; }
+        busy(submit, async () => {
+          dialog.setError(null);
+          const made = await api("/tree/folder", "POST", { parent: where.value, name: input.value });
+          if (turn !== app.state.turn) return;
+          await shut.close(dialog);
+          if (where.value) openSet().add(where.value);
+          await settle(turn, { focus: made.path, folder: true });
+          toast("만들었습니다");
+        }).catch((error) => dialog.setError(error));
+      },
+    });
+  }
+
+  function renameDialog(item) {
+    const page = item.type === "page";
+    const input = h("input", { type: "text", id: "wt-name", maxlength: page ? "120" : "60", autocomplete: "off",
+      value: item.title, autofocus: true, "data-key": "wt-name" });
+    const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "바꾸기");
+    const turn = app.state.turn, shut = shutting();
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: "이름 바꾸기",
+      body: [field(page ? "제목" : "이름", input, "wt-name"),
+        page && item.built && h("p", { class: "help" }, "AI가 만든 문서는 제목만 바뀝니다. 파일 이름은 그대로입니다.")],
+      footer: [btn("취소", () => dialog.close()), submit],
+      onSubmit: () => {
+        const value = input.value.trim();
+        if (!value) { dialog.setError(new Error(EMPTY_NAME)); input.focus(); return; }
+        if (value === item.title) { dialog.close(); return; }
+        busy(submit, async () => {
+          dialog.setError(null);
+          // Typed text is written first. A folder's new name goes into path-form links inside it: unwritten text
+          // would put the old name back, so the folder waits; a page's own text follows the new name.
+          if (host.flushUnder && !(await host.flushUnder(item.path)) && !page) {
+            dialog.setError(new Error("저장하지 못한 글이 있어 이름을 바꾸지 않았습니다."));
+            return;
+          }
+          host.leaving?.(item.path);
+          const body = { path: item.path, type: item.type, [page ? "title" : "name"]: value };
+          if (page) body.sha = await pageSha(item.path);
+          const done = await change("/tree/rename", body, "바꾸기", () => shut.close(dialog), `'${item.title}' → '${value}'`);
+          if (!done) return;
+          if (turn !== app.state.turn) return;
+          await shut.close(dialog);
+          if (!page) rekey(item.path, done.path);
+          await settle(turn, { from: item.path, to: done.path, focus: done.path, page, folder: !page,
+            titles: page && !item.built ? [item.title, value] : null });
+          toast("이름을 바꿨습니다");
+        }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
+      },
+    });
+    input.select();
+  }
+
+  function moveDialog(item) {
+    const m = model();
+    const list = folderList(m, { people: false });
+    const rowsOfChoices = [];
+    if (item.type === "folder" && dirOf(item.path)) rowsOfChoices.push({ path: "", depth: 0, top: true });
+    for (const { path, depth } of list) rowsOfChoices.push({ path, depth });
+    const radios = rowsOfChoices.map((c, i) => {
+      const result = verdict(item, c.path, m);
+      const here = dirOf(item.path) === c.path;
+      // The folder the item is in stays choosable (it is where the keyboard starts); choosing it moves nothing.
+      const input = h("input", { type: "radio", name: "wt-to", value: c.path, id: `wt-to-${i}`, disabled: !result.ok && !here,
+        checked: here, autofocus: here, "data-key": `wt-to ${c.path}` });
+      const row = h("label", { class: "wk-pick", for: `wt-to-${i}` }, input,
+        icon(c.top ? "book" : m.system.has(c.path) ? "book" : "folder"),
+        h("span", { class: "wk-pickname" }, c.top ? "위키 맨 위" : folderName(c.path)),
+        here && h("span", { class: "wk-here" }, "지금 여기"));
+      row.style.setProperty("--wk-depth", String(c.depth));
+      return { c, input, row, here, system: !c.top && m.system.has(segments(c.path)[0] || "") };
+    });
+    // The four folders askdb keeps are set apart under a caption, so that a stray ↓ into them is seen.
+    const captionId = "wt-askdb-caption";
+    const picks = [];
+    for (let i = 0; i < radios.length; i += 1) {
+      if (!radios[i].system) { picks.push(radios[i].row); continue; }
+      let end = i;
+      while (end + 1 < radios.length && radios[end + 1].system) end += 1;
+      picks.push(h("div", { class: "wk-pickgroup", role: "group", "aria-labelledby": captionId },
+        h("div", { class: "wk-tcap", id: captionId }, "askdb 폴더"), radios.slice(i, end + 1).map((r) => r.row)));
+      i = end;
+    }
+    const choice = () => radios.find((r) => r.input.checked);
+    const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok", disabled: true }, "옮기기");
+    const turn = app.state.turn, shut = shutting();
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: "옮기기",
+      body: [h("p", { class: "wk-moving" }, `'${item.title}'${objectParticle(item.title)} 옮길 곳을 고르세요.`),
+        item.built && h("p", { class: "help" }, BUILT_STAYS),
+        h("fieldset", { class: "wk-picker", onchange: () => { const now = choice(); submit.disabled = !now || now.here; } },
+          h("legend", { class: "sr" }, "옮길 곳"), picks)],
+      footer: [btn("취소", () => dialog.close()), submit],
+      onSubmit: () => {
+        const chosen = choice();
+        if (!chosen || chosen.here) return;
+        busy(submit, async () => {
+          dialog.setError(null);
+          if (host.flushUnder && !(await host.flushUnder(item.path))) {
+            dialog.setError(new Error("저장하지 못한 글이 있어 옮기지 않았습니다."));
+            return;
+          }
+          host.leaving?.(item.path);
+          const body = { path: item.path, type: item.type, to: chosen.c.path };
+          if (item.type === "page") body.sha = await pageSha(item.path);
+          const done = await change("/tree/move", body, "옮기기", () => shut.close(dialog),
+            `'${item.title}' → '${chosen.c.path ? folderName(chosen.c.path) : "위키 맨 위"}'`);
+          if (!done) return;
+          if (turn !== app.state.turn) return;
+          await shut.close(dialog);
+          if (item.type === "folder") rekey(item.path, done.path);
+          await settle(turn, { from: item.path, to: done.path, focus: done.path, page: item.type === "page", folder: item.type === "folder" });
+          const where = chosen.c.path ? folderName(chosen.c.path) : "위키 맨 위";
+          undoToast(`${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
+            () => undoMove({ ...item, path: done.path }, dirOf(item.path)));
+        }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
+      },
+    });
+    if (!radios.some((r) => r.here)) radios.find((r) => !r.input.disabled)?.input.focus({ preventScroll: true });
+  }
+
+  function deleteDialog(item, nextId) {
+    const folder = item.type === "folder";
+    const submit = h("button", { type: "submit", class: "btn danger", "data-key": "wt-ok" }, "삭제");
+    const turn = app.state.turn, shut = shutting();
+    const unsaved = !!host.dirtyUnder?.(item.path);
+    const shared = h("p", { hidden: true }, "공유 링크도 함께 꺼집니다. 되살려도 링크는 돌아오지 않습니다.");
+    app.api(`${app.base()}/wiki/shares`).then((found) => {
+      shared.hidden = !found.links.some((link) => link.path === item.path || folder && link.path.startsWith(`${item.path}/`));
+    }).catch(() => {});
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: "삭제",
+      body: [h("p", null, `'${item.title}'${objectParticle(item.title)} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
+        folder && item.count > 0 && h("p", null, `'${item.title}' 안의 문서 ${num(item.count)}개도 함께 옮깁니다.`),
+        shared,
+        unsaved && h("p", { class: "help" }, "저장하지 않은 변경은 함께 사라집니다.")],
+      footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }), submit],
+      onSubmit: () => {
+        busy(submit, async () => {
+          dialog.setError(null);
+          host.leaving?.(item.path);
+          const body = { path: item.path, type: item.type };
+          if (!folder) body.sha = await pageSha(item.path);
+          const done = await api("/tree/delete", "POST", body);
+          if (turn !== app.state.turn) return;
+          await shut.close(dialog);
+          host.dropUnder?.(item.path);
+          if (selected && within(selected, item.path)) selected = null;
+          if (nextId) wanted = { id: nextId, at: Date.now() };
+          await settle(turn, { gone: item.path });
+          undoToast("휴지통으로 옮겼습니다", () => undoDelete(done.id));
+        }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
+      },
+    });
+  }
+
+  async function undoDelete(id) {
+    const turn = app.state.turn;
+    try {
+      const done = await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {});
+      if (turn !== app.state.turn) return;
+      await settle(turn, { focus: done.path, page: done.path.endsWith(".md"), folder: !done.path.endsWith(".md") });
+      toast("되살렸습니다");
+    } catch (error) {
+      if (turn === app.state.turn) say(error);
+    }
+  }
+
+  // --- the trash ---------------------------------------------------------------------------------
+
+  async function openTrash(focusKey = "") {
+    const turn = app.state.turn;
+    let found;
+    try {
+      found = await api("/trash");
+    } catch (error) {
+      say(error);
+      return;
+    }
+    if (turn !== app.state.turn) return;
+    const items = found.items || [], unused = found.unused || { count: 0, bytes: 0 };
+    const act = async (button, work, after) => {
+      try {
+        await busy(button, work);
+      } catch (error) {
+        if (turn === app.state.turn) { say(error); host.reload(); }
+        return;
+      }
+      if (turn !== app.state.turn) return;
+      await host.reload();
+      after?.();
+    };
+    const waiting = found.retired ? h("p", { class: "help" }, `지우기를 기다리는 원본 그림 ${num(found.retired)}개`) : null;
+    const list = items.length === 0
+      ? h("p", { class: "help wk-trashnone" }, "휴지통이 비어 있습니다.")
+      : h("ul", { class: "wk-trashlist" }, items.map((item) => {
+        const where = dirOf(String(item.path || ""));
+        const meta = [where ? folderLabel(where) : "위키", item.deleted_at && when(item.deleted_at),
+          item.type === "folder" || item.pages > 1 ? `문서 ${num(Number(item.pages) || 0)}개` : null, sizeText(item.bytes)]
+          .filter(Boolean).join(" · ");
+        const restore = btn("되살리기", (e) => act(e.currentTarget, async () => {
+          const done = await api(`/trash/${encodeURIComponent(item.id)}/restore`, "POST", {});
+          toast(done.path && done.path !== item.path ? `되살렸습니다 · ${folderLabel(done.path.replace(/\.md$/, ""))}` : "되살렸습니다");
+        }, () => openTrash(`wk-t ${items[items.indexOf(item) + 1]?.id || items[items.indexOf(item) - 1]?.id || ""}`)),
+        { kind: "small", attrs: { "data-key": `wk-t ${item.id}`, "aria-label": `${item.title} 되살리기` } });
+        const purge = btn("완전히 지우기", async (e) => {
+          const button = e.currentTarget;
+          const yes = await confirmDialog({ title: "완전히 지우기", ok: "완전히 지우기", danger: true,
+            text: `'${item.title}'${objectParticle(item.title)} 완전히 지울까요? 되살릴 수 없습니다.` });
+          if (turn !== app.state.turn) return;
+          if (!yes) { openTrash(`wk-tp ${item.id}`); return; }
+          button.disabled = true;
+          try {
+            await api(`/trash/${encodeURIComponent(item.id)}/purge`, "POST", {});
+          } catch (error) {
+            say(error);
+          }
+          await host.reload();
+          openTrash();
+        }, { kind: "quiet small", attrs: { "data-key": `wk-tp ${item.id}`, "aria-label": `${item.title} 완전히 지우기` } });
+        return h("li", { class: "wk-trashrow" },
+          icon(item.type === "folder" ? "folder" : "doc"),
+          h("div", { class: "wk-ttext" }, h("p", { class: "wk-ttitle" }, String(item.title)), h("p", { class: "wk-tmeta" }, meta)),
+          h("div", { class: "wk-tacts" }, restore, purge));
+      }));
+    const footer = [];
+    const closeButton = btn("닫기", () => dialog.close(), { attrs: { "data-key": "wk-t-close" } });
+    if (unused.count > 0) {
+      footer.push(btn(`쓰지 않는 그림·HTML ${num(unused.count)}개 정리`, async () => {
+        const yes = await confirmDialog({ title: "쓰지 않는 그림·HTML 정리", ok: "옮기기",
+          text: `쓰지 않는 그림·HTML ${num(unused.count)}개(${sizeText(unused.bytes)})를 휴지통으로 옮깁니다. 휴지통에서 되살릴 수 있습니다.` });
+        if (turn !== app.state.turn) return;
+        if (yes) {
+          try {
+            await api("/trash/unused", "POST", {});
+            toast("휴지통으로 옮겼습니다");
+          } catch (error) {
+            say(error);
+          }
+          await host.reload();
+        }
+        openTrash();
+      }, { kind: "quiet", attrs: { "data-key": "wk-t-unused" } }));
+    }
+    if (items.length > 0) {
+      footer.push(btn("휴지통 비우기", async () => {
+        const yes = await confirmDialog({ title: "휴지통 비우기", ok: "휴지통 비우기", danger: true,
+          text: `휴지통의 ${num(items.length)}개를 모두 완전히 지웁니다. 되살릴 수 없습니다.` });
+        if (turn !== app.state.turn) return;
+        if (yes) {
+          try {
+            await api("/trash/purge", "POST", {});
+            toast("휴지통을 비웠습니다");
+          } catch (error) {
+            say(error);
+          }
+          await host.reload();
+        }
+        openTrash();
+      }, { kind: "quiet", attrs: { "data-key": "wk-t-empty" } }));
+    }
+    footer.push(closeButton);
+    // Closed for good (not replaced by the next trash or confirm dialog): the keyboard goes back to the 휴지통 row, which
+    // is found again by its key, because the tree may have been drawn anew meanwhile. The listener waits through the
+    // `close` events of dialogs this one replaced (the element is open again by then).
+    const dialog = openDialog({ title: `휴지통${items.length ? ` ${num(items.length)}` : ""}`, body: [list, waiting], footer });
+    const shell = document.getElementById("dlg");
+    const settled = () => {
+      if (shell.open) return;
+      shell.removeEventListener("close", settled);
+      const back = [...document.querySelectorAll('[data-key="wk-trash"]')].find((node) => node.offsetParent !== null);
+      back?.focus({ preventScroll: true });
+    };
+    shell.addEventListener("close", settled);
+    const back = focusKey && dialog.form.querySelector(`[data-key="${escaped(focusKey)}"]`);
+    (back || dialog.form.querySelector(".wk-trashrow .btn") || closeButton).focus({ preventScroll: true });
+  }
+
+  // --- wiring -------------------------------------------------------------------------------------
+
+  el.addEventListener("keydown", onKey);
+  el.addEventListener("keydown", onUndoKey);
+  el.addEventListener("click", onClick);
+  el.addEventListener("contextmenu", onContext);
+  el.addEventListener("focusin", (e) => {
+    const node = e.target.closest?.(".wk-trow");
+    if (node && node.getAttribute("tabindex") !== "0") rove(node);
+  });
+  el.addEventListener("dragstart", onDragStart);
+  el.addEventListener("dragover", onDragOver);
+  el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) { stopHover(); outline(null); } });
+  el.addEventListener("drop", onDrop);
+  el.addEventListener("dragend", onDragEnd);
+
+  return {
+    el, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
+    // The title dialog of a page that is open in the editor.
+    renamePage: (p) => rename({ type: "page", p }),
+    selected: () => selected,
+    clearFolder: () => { selected = null; },
+    reset: () => { selected = null; rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); },
+    // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
+    follow: (path) => { selected = null; const open = openSet(); for (let at = dirOf(path); at; at = dirOf(at)) open.add(at); },
+  };
+}

@@ -1,0 +1,27 @@
+/* 대시보드 (design-ask-dashboard §B6, §B7). Card widths are the classes w1 and w2: no inline style. */
+.board-column.column{max-width:1200px;gap:var(--sp-3);container-type:inline-size}
+.board-note:empty{display:none}
+.board-empty{margin:var(--sp-7) 0;text-align:center;color:var(--ink2)}
+.board-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-4);align-items:start}
+.board-grid>.board-empty,.board-grid>.callout,.board-grid>.row,.board-grid>.skel,.board-card.w2{grid-column:1/-1}
+@container (max-width:720px){.board-grid{grid-template-columns:minmax(0,1fr)}}
+.board-card{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-3) var(--sp-4) var(--sp-4)}
+.board-card>header{display:flex;align-items:center;gap:var(--sp-2)}
+.board-card h2{flex:1;min-width:0;margin:0;font:var(--w-med) 15px/22px var(--font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.board-times,.board-wait{margin:0;font:var(--f-meta);color:var(--ink2)}
+.board-failed{display:flex;align-items:center;gap:var(--sp-2);margin:0;color:var(--crit)}
+.board-number{display:flex;flex-direction:column;margin:0;padding:var(--sp-3) 0}
+.board-number strong{font:700 36px/44px var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.board-number span{font:var(--f-meta);color:var(--ink2)}
+.report-list{display:flex;flex-direction:column;gap:var(--sp-4)}
+.report-item{display:flex;flex-direction:column;gap:var(--sp-2);padding-bottom:var(--sp-3);border-bottom:1px solid var(--line)}
+.report-item h3{margin:0;font:var(--w-med) 15px/22px var(--font)}
+.report-item p{margin:0}
+.report-runs{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.report-run{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--sp-3);min-height:var(--row);border-top:1px solid var(--line);font:var(--f-meta)}
+.report-run .row{margin-left:auto}
+.report-run.failed .report-word,.report-run.partial .report-word{color:var(--crit)}
+.report-more{color:var(--ink2);min-width:0;overflow-wrap:anywhere}
+.report-pick{max-height:200px;overflow-y:auto;padding-left:var(--sp-6)}
+.report-pick[hidden]{display:none}
+@media print{.board-grid{display:block}.board-card{break-inside:avoid;margin-bottom:12px}.board-card>header .btn{display:none}}

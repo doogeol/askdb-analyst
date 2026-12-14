@@ -18,10 +18,13 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import osdep
+from . import agent, osdep
 from .config import Project
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
+CATEGORY = re.compile(r"k[0-9a-f]{8}")
+MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")  # the same as `backends.MODEL_ID`
+EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # the same as `backends.EFFORT_ID`
 
 MAX_CHATS = 500
 MAX_FOLDERS = 200
@@ -36,6 +39,7 @@ HISTORY_EXCHANGES = 8
 HISTORY_CHARS = 24_000
 MAX_QUERY = 100
 MAX_HITS = 50
+MAX_SCOPE = 20  # categories of one conversation
 SNIPPET = 40
 SAMPLES = 50
 TRASH_DAYS = 30
@@ -43,6 +47,7 @@ EXPORT_ROWS = 50
 
 TITLES = {"chat": "새 대화", "folder": "새 폴더"}
 FULL = "대화가 너무 길어졌습니다. 새 대화를 시작하세요."
+STOPPED = "중지했습니다."  # the error of an answer the user stopped: the same text as `web.STOPPED`
 _KEEP = object()  # "this argument was not given": `parent=None` means the root
 
 
@@ -72,7 +77,7 @@ class ChatStore:
         rev, nodes = self.rev, self._nodes
         folders = sorted((n for n in nodes.values() if n["type"] == "folder"),
                          key=lambda n: (n["title"].casefold(), n["id"]))
-        return rev, [dict(n) for n in [*folders, *_newest(nodes)]]
+        return rev, [_view(n) for n in [*folders, *_newest(nodes)]]
 
     def create(self, type: str, parent: str | None, title: str | None = None) -> dict:
         if type not in TITLES:
@@ -93,10 +98,13 @@ class ChatStore:
         if type == "chat":
             node.update(pinned=False, titled=title is not None, count=0)
         self._commit({**nodes, node_id: node})
-        return dict(node)
+        return _view(node)
 
-    def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP) -> dict:
-        """Rename, move and pin. A conversation's `updated_at` moves only with new entries."""
+    def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
+               effort=_KEEP) -> dict:
+        """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
+        moves only with new entries. `model` and `effort` of None (or "") go back to the default;
+        a new model drops the level unless one is given with it."""
         node = self._node(id)
         changed = dict(node)
         if title is not _KEEP:
@@ -118,11 +126,43 @@ class ChatStore:
             if node["type"] != "chat" or not isinstance(pinned, bool):
                 raise ChatError(400, "대화만 고정할 수 있습니다.")
             changed["pinned"] = pinned
+        if scope is not _KEEP:
+            if node["type"] != "chat" or not (
+                    isinstance(scope, list) and len(scope) <= MAX_SCOPE
+                    and all(isinstance(item, str) and CATEGORY.fullmatch(item) for item in scope)):
+                raise ChatError(400, f"범위는 대화에만, 분류 {MAX_SCOPE}개까지 정할 수 있습니다.")
+            if scope != node.get("scope", []):
+                changed["scope"] = list(scope)
+        if model is not _KEEP or effort is not _KEEP:
+            if node["type"] != "chat":
+                raise ChatError(400, "모델은 대화에만 정할 수 있습니다.")
+            for key, value, pattern, what in (("model", model, MODEL_ID, "모델 ID"),
+                                              ("effort", effort, EFFORT_ID, "추론 강도")):
+                if value is _KEEP:
+                    continue
+                if value in (None, ""):
+                    changed.pop(key, None)
+                elif isinstance(value, str) and pattern.fullmatch(value):
+                    changed[key] = value
+                else:
+                    raise ChatError(400, f"{what} 형식이 잘못되었습니다.")
+            if model is not _KEEP and effort is _KEEP and (model or None) != node.get("model"):
+                changed.pop("effort", None)  # levels belong to a model
         if changed != node:
             if node["type"] == "folder":
                 changed["updated_at"] = _now()
             self._commit({**self._nodes, id: changed})
-        return dict(changed)
+        return _view(changed)
+
+    def mark_seen(self, cid: str, count: int) -> dict:
+        """The first `count` entries have been looked at. The mark never goes back."""
+        node = self._node(cid, "chat")
+        seen = min(count, node["count"])
+        if seen <= _seen(node):
+            return _view(node)  # nothing new: the index and `rev` stay as they are
+        changed = {**node, "seen": seen}
+        self._commit({**self._nodes, cid: changed})
+        return _view(changed)
 
     def delete(self, id: str, busy_ids) -> list[str]:
         """Move a conversation, or a folder with everything in it, to `trash/`."""
@@ -171,21 +211,25 @@ class ChatStore:
         with self._writing():
             _folder(self.dir)
             _append(self._path(cid), _line(entry) + "\n")
-        changed = {**node, "count": node["count"] + 1, "updated_at": _now()}
+        error = entry.get("error")
+        last = "ok" if error is None else "stopped" if error == STOPPED else "error"
+        # An absent `seen` means "all of it": it is written down before the count moves past it.
+        changed = {**node, "seen": _seen(node), "last": last, "count": node["count"] + 1,
+                   "updated_at": _now()}
         if not node["titled"] and node["count"] == 0:
             changed["title"] = _first_title(entry.get("question")) or node["title"]
         self._commit({**self._nodes, cid: changed})
-        return dict(changed)
+        return _view(changed)
 
     def name_from_question(self, cid: str, question: str) -> dict:
         """When the first question is asked: an untitled, empty conversation takes its name."""
         node = self._node(cid, "chat")
         title = _first_title(question)
         if node["titled"] or node["count"] or not title or title == node["title"]:
-            return dict(node)
+            return _view(node)
         changed = {**node, "title": title}
         self._commit({**self._nodes, cid: changed})
-        return dict(changed)
+        return _view(changed)
 
     def history(self, cid: str) -> list[dict]:
         """What the next question sees: the last exchanges that have a digest, oldest first."""
@@ -224,33 +268,9 @@ class ChatStore:
                     return hits
         return hits
 
-    def export_markdown(self, cid: str) -> str:
+    def export_markdown(self, cid: str, sql: bool = True) -> str:
         node = self._node(cid, "chat")
-        parts = [f"# {node['title']}"]
-        for entry in self._read(cid):
-            parts += ["## 질문", str(entry.get("question") or "")]
-            parts += ["### 답"]
-            if entry.get("text"):
-                parts.append(str(entry["text"]))
-            if entry.get("assumptions"):
-                parts += ["**가정**", "\n".join(f"- {a}" for a in entry["assumptions"])]
-            if entry.get("clarification"):
-                parts.append(_quote(f"확인 요청: {entry['clarification']}"))
-            if entry.get("error"):
-                parts.append(_quote(f"오류: {entry['error']}"))
-            if entry.get("result"):
-                parts.append(_table(entry["result"]))
-            if entry.get("sql"):
-                sql = str(entry["sql"]).strip()
-                fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`{3,}", sql))])
-                parts.append(f"{fence}sql\n{sql}\n{fence}")
-            if entry.get("sources"):
-                parts += ["**참고한 파일**", "\n".join(_source(s) for s in entry["sources"])]
-            seconds = entry.get("seconds")
-            meta = [entry.get("at"), entry.get("backend"), entry.get("model"),
-                    None if seconds is None else f"{seconds}초"]
-            parts.append(" · ".join(str(item) for item in meta if item))
-        return "\n\n".join(parts) + "\n"
+        return markdown_of(node["title"], self._read(cid), sql)
 
     # --- expected time -------------------------------------------------------------------------
 
@@ -392,6 +412,7 @@ class ChatStore:
             with contextlib.suppress(OSError):
                 if path.stat().st_mtime < limit:
                     path.unlink()
+                    (self.dir / f"{path.stem}.wiki.json").unlink(missing_ok=True)  # what was made from it
         listing = self.trash / "index.jsonl"
         with contextlib.suppress(OSError):
             lines = listing.read_bytes().decode("utf-8", errors="replace").split("\n")
@@ -427,6 +448,20 @@ def _parse_index(data: bytes) -> tuple[int, dict[str, dict]]:
             seen.add(parent)
             parent = nodes[parent]["parent"]
     return index["rev"], nodes
+
+
+def _seen(node: dict) -> int:
+    seen = node.get("seen")
+    return seen if type(seen) is int else node["count"]
+
+
+def _view(node: dict) -> dict:
+    """A copy to hand out. A conversation carries `seen`, `last` and `scope` even when the index
+    (one written by 0.6, say) does not; reading never writes them. `model` and `effort` are there
+    only when chosen: their absence means the project's default."""
+    if node["type"] != "chat":
+        return dict(node)
+    return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or [])}
 
 
 def _newest(nodes: dict[str, dict]) -> list[dict]:
@@ -481,6 +516,45 @@ def _find(text, needle: str) -> tuple[str, str, str] | None:
                  (text[max(0, start - SNIPPET):start], text[start:end], text[end:end + SNIPPET]))
 
 
+def markdown_of(title: str | None, entries: list[dict], sql: bool = True) -> str:
+    """Markdown of some of a conversation's exchanges: with its title as the heading, or without when
+    `title` is None (one exchange copied out of the middle)."""
+    parts = [] if title is None else [f"# {title}"]
+    for entry in entries:
+        parts += _entry_parts(entry, sql)
+    return "\n\n".join(parts) + "\n"
+
+
+def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
+    parts = ["## 질문", str(entry.get("question") or "")]
+    parts += ["### 답"]
+    if entry.get("text"):
+        parts.append(str(entry["text"]))
+    if entry.get("assumptions"):
+        parts += ["**가정**", "\n".join(f"- {a}" for a in entry["assumptions"])]
+    if entry.get("clarification"):
+        parts.append(_quote(f"확인 요청: {entry['clarification']}"))
+    if entry.get("error"):
+        parts.append(_quote(f"오류: {entry['error']}"))
+    if entry.get("wiki_notes"):  # the names only: a proposed text is not part of the answer
+        parts.append(agent.wiki_line(entry["wiki_notes"]))
+    if entry.get("result"):
+        parts.append(_table(entry["result"]))
+    if with_sql and entry.get("sql"):
+        sql = str(entry["sql"]).strip()
+        fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`{3,}", sql))])
+        parts.append(f"{fence}sql\n{sql}\n{fence}")
+    if entry.get("evidence"):
+        parts += ["**근거**", "\n".join(_evidence(e, with_sql) for e in entry["evidence"] if isinstance(e, dict))]
+    if entry.get("sources"):
+        parts += ["**참고한 파일**", "\n".join(_source(s) for s in entry["sources"])]
+    seconds = entry.get("seconds")
+    meta = [entry.get("at"), entry.get("backend"), entry.get("model"),
+            None if seconds is None else f"{seconds}초"]
+    parts.append(" · ".join(str(item) for item in meta if item))
+    return parts
+
+
 def _quote(text: str) -> str:
     return "\n".join(f"> {line}" for line in text.splitlines())
 
@@ -490,6 +564,15 @@ def _source(item: dict) -> str:
     source, path, lines = (" ".join(str(item.get(k) or "").splitlines()).replace("`", "'")
                            for k in ("source", "path", "lines"))
     return f"- `{path}` ({source}, {lines}줄)"
+
+
+def _evidence(item: dict, with_sql: bool = True) -> str:
+    """One line of the evidence of an answer: `[n] source/path:lines`."""
+    if item.get("kind") == "sql":
+        return f"- [{item.get('n')}] 조회 결과{' (아래 SQL)' if with_sql else ''}"
+    place, lines = (" ".join(str(item.get(k) or "").splitlines()).replace("`", "'") for k in ("source", "lines"))
+    path = " ".join(str(item.get("path") or "").splitlines()).replace("`", "'")
+    return f"- [{item.get('n')}] `{place}/{path}{':' + lines if lines else ''}`"
 
 
 def _table(result: dict) -> str:

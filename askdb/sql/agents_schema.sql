@@ -43,6 +43,26 @@ CREATE TABLE agents.joins (
     status       VARCHAR NOT NULL       -- reviewed | inferred
 );
 
+-- 올린 파일 묶음(type files)에서 읽은 파일. 빠른 동기화가 바뀐 것이 없는지 대조한다.
+CREATE TABLE agents.uploads (
+    source   VARCHAR,
+    path     VARCHAR,
+    bytes    BIGINT,
+    mtime_ns BIGINT
+);
+
+-- 위키 문서(<project>/wiki/). path 는 docs.files.path (source = 'wiki'). 위키가 없어도 두 표는 있다.
+CREATE TABLE agents.wiki_pages (
+    path    VARCHAR PRIMARY KEY,
+    title   VARCHAR,
+    kind    VARCHAR,                    -- term | rule | topic | source | index
+    status  VARCHAR NOT NULL,           -- reviewed | draft
+    origin  VARCHAR NOT NULL,           -- ai | human
+    stale   BOOLEAN NOT NULL,           -- 쓰거나 확정한 뒤 원본이 바뀜
+    updated VARCHAR
+);
+CREATE TABLE agents.wiki_sources (path VARCHAR, source VARCHAR, source_path VARCHAR, lines VARCHAR);
+
 -- 공식 KPI. 컬럼 하나에 담을 수 없는 계산식이라 별도 테이블로 둔다.
 CREATE TABLE agents.metrics (
     name        VARCHAR PRIMARY KEY,
@@ -50,4 +70,13 @@ CREATE TABLE agents.metrics (
     sql         VARCHAR NOT NULL,       -- 실행 가능한 SELECT
     status      VARCHAR NOT NULL,       -- reviewed | draft | broken
     error       VARCHAR
+);
+
+-- 저장소 분석(analytics) 자료의 게시 상태. 분석 자료가 없으면 비어 있다. needs_full: 다음 전체 동기화가 필요함.
+CREATE TABLE agents.repo_state (
+    source      VARCHAR PRIMARY KEY,
+    snapshot_id VARCHAR,
+    head_sha    VARCHAR,
+    published_at TIMESTAMP,
+    needs_full  BOOLEAN NOT NULL DEFAULT false
 );

@@ -1,0 +1,450 @@
+/* The wiki as an editor (wikitree.js): the tree, the dialogs' rows, the drag states, the breadcrumb.
+   Tokens of app.css only; rows are --row high (44 in app mode, by the token). */
+
+/* the two buttons above the tree */
+.wk-adds{flex:none;display:flex;gap:var(--sp-2)}
+.wk-adds>.btn{flex:1}
+
+/* the tree */
+.wk-tree{display:flex;flex-direction:column;padding-bottom:var(--sp-6)}
+.wk-tgroup{display:flex;flex-direction:column}
+.wk-tcap{display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-3) var(--sp-2) var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.wk-tcap .icon{width:14px;height:14px}
+.wk-trow{position:relative;flex:none;display:flex;align-items:center;gap:var(--sp-1);min-height:var(--row);padding:0 2px 0 calc(var(--sp-1) + var(--wk-depth,0) * var(--sp-4));border-radius:var(--r-1);color:var(--ink);font:var(--f-ui);cursor:pointer;user-select:none;-webkit-user-select:none;scroll-margin:var(--sp-1);transition:background-color var(--t-1) var(--ease)}
+.wk-trow:hover{background:var(--bg-sunken)}
+.wk-trow:active{background:var(--bg-press)}
+.wk-trow:focus{outline:none}
+.wk-trow:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.wk-trow[aria-selected=true]{background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}
+.wk-tchev{flex:none;display:flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--ink2)}
+.wk-tchev .icon{width:14px;height:14px;stroke-width:2;transition:rotate var(--t-1) var(--ease)}
+.wk-trow[aria-expanded=true]>.wk-tchev .icon{rotate:90deg}
+.wk-tglyph{flex:none;width:16px;height:16px;color:var(--ink2)}
+.wk-trow[aria-selected=true]>.wk-tglyph,.wk-trow[aria-selected=true] .wk-more{color:var(--accent-ink)}
+.wk-tname{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.wk-trow.is-folder>.wk-tname{font-weight:var(--w-med)}
+.wk-trow>.chip{flex:none}
+.wk-trow[aria-selected=true]>.chip:not(.good,.warn,.crit,.info){background:var(--bg-raised)}
+.wk-tcount{flex:none;padding:0 var(--sp-1);font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-trow .wk-more{flex:none;display:flex;align-items:center;justify-content:center;width:var(--ctl-sm);height:var(--ctl-sm);min-height:0;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2);cursor:pointer;opacity:0;transition:opacity var(--t-1) var(--ease)}
+.wk-more .icon{width:16px;height:16px}
+.wk-trow:hover .wk-more,.wk-trow:focus-within .wk-more,.wk-more[aria-expanded=true]{opacity:1}
+.wk-trow .wk-more:hover{background:var(--bg);color:var(--ink)}
+.wk-trow .wk-more:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+
+/* where a drop would land: the soft fill and a 2 px edge */
+.wk-trow.wk-drop{background:var(--accent-soft);outline:2px solid var(--accent);outline-offset:-2px}
+
+/* the flat list of a search: the folder under the title; the search with nothing found */
+.wk-where{display:block;font:var(--f-meta);color:var(--ink2);font-weight:400}
+.wk-row[aria-current]>.wk-name>.wk-where{color:var(--accent-ink)}
+.wk-none{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-1) var(--sp-2)}
+
+/* the breadcrumb: 위키 / 폴더 / … */
+.wk-crumbs{min-width:0}
+.wk-crumbs ol{display:flex;flex-wrap:wrap;align-items:center;gap:0;margin:0;padding:0;list-style:none}
+.wk-crumbs li{display:flex;align-items:center;min-width:0}
+.wk-crumbs li+li::before{content:"/";padding:0 var(--sp-1);color:var(--ink3)}
+.wk-crumb{max-width:100%;min-height:var(--ctl-sm);padding:0 var(--sp-1);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2);font:var(--f-meta);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease)}
+.wk-crumb:hover{background:var(--bg-sunken);color:var(--ink)}
+.wk-crumb:active{background:var(--bg-press)}
+.wk-crumb:focus-visible{outline-offset:-2px}
+
+/* an empty note in 읽기 */
+.wk-blank{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border:1px dashed var(--line-btn);border-radius:var(--r-3)}
+
+/* the dialogs: the folder to move to, the links a change reaches, the trash */
+.wk-moving{margin:0;overflow-wrap:anywhere}
+.wk-what{margin:0;font-weight:var(--w-med);overflow-wrap:anywhere}
+.wk-pickgroup{display:flex;flex-direction:column;margin:var(--sp-1) 0;border-block:1px solid var(--line);background:var(--bg-subtle)}
+.wk-pickgroup>.wk-tcap{padding-block:var(--sp-2) var(--sp-1)}
+.wk-picker{display:flex;flex-direction:column;min-width:0;max-height:320px;margin:0;padding:var(--sp-1) 0;overflow:auto;border:1px solid var(--line);border-radius:var(--r-2)}
+.wk-pick{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:var(--row);padding:0 var(--sp-2) 0 calc(var(--sp-2) + var(--wk-depth,0) * var(--sp-4));font:var(--f-ui);cursor:pointer}
+.wk-pick:hover{background:var(--bg-sunken)}
+.wk-pick:has(input:checked){background:var(--accent-soft);color:var(--accent-ink)}
+.wk-pick:has(input:disabled){opacity:.45;cursor:default;background:transparent}
+.wk-pick input{flex:none;margin:0;accent-color:var(--accent-fill)}
+.wk-pick .icon{flex:none;width:16px;height:16px}
+.wk-pickname{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.wk-pick>.wk-here{flex:none;font:var(--f-meta);color:var(--ink2)}
+.wk-linklist{display:flex;flex-direction:column;max-height:240px;margin:0;padding:0;overflow:auto;list-style:none}
+.wk-linklist li{display:flex;align-items:baseline;gap:var(--sp-2);min-height:var(--row);padding:var(--sp-1) 0;border-bottom:1px solid var(--line)}
+.wk-ltitle{flex:1;min-width:0;overflow-wrap:anywhere}
+.wk-ln{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-trashlist{display:flex;flex-direction:column;max-height:min(50vh,420px);margin:0;padding:0;overflow:auto;list-style:none}
+.wk-trashrow{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-2) 0;border-bottom:1px solid var(--line)}
+.wk-trashrow>.icon{flex:none;width:16px;height:16px;color:var(--ink2)}
+.wk-ttext{flex:1;min-width:0}
+.wk-ttext>p{margin:0;overflow-wrap:anywhere}
+.wk-ttitle{font-weight:var(--w-med)}
+.wk-tmeta{font:var(--f-meta);color:var(--ink2)}
+.wk-tacts{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--sp-1)}
+.wk-trashnone{margin:0}
+
+/* narrow: a ⋯ in every row, 44 px, and no drag */
+:root[data-mode=app] .wk-trow{font:var(--f-chat);padding-right:0}
+:root[data-mode=app] .wk-trow .wk-more{opacity:1}
+:root[data-mode=app] .wk-pick{font:var(--f-chat)}
+:root[data-mode=app] .wk-crumb{min-height:var(--ctl)}
+:root[data-mode=app] .wk-trashrow{flex-wrap:wrap}
+:root[data-mode=app] .wk-tacts{flex:1 0 100%;justify-content:flex-start}
+
+@media (prefers-reduced-motion:reduce){.wk-trow,.wk-tchev .icon,.wk-more,.wk-crumb{transition:none}}
+@media (forced-colors:active){
+.wk-trow[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}
+.wk-trow.wk-drop{outline:2px solid Highlight;outline-offset:-2px}
+.wk-blank{border-color:CanvasText}
+}
+
+/* ---- the editor (wikiedit.js, wikiview.js; design wiki editor 3, 4.1, 4.3) ---- */
+
+/* the bar under the title: 읽기 · 편집 · 나란히, the save state, 저장, 정보, ⋯ */
+.wk-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:0 var(--wk-pad) var(--sp-3)}
+.wk-bar>.grow{flex:1}
+.wk-modes{flex:none}
+.wk-modes .seg label[title]{cursor:default}
+.wk-state{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);color:var(--ink2)}
+.wk-state[data-tone=error]{color:var(--ink);font-weight:var(--w-med)}
+.wk-state[data-tone=wait]{color:var(--ink)}
+.wk-versions{display:flex;flex-direction:column;max-height:12rem;margin:0;padding:0;overflow:auto;list-style:none}
+.wk-versions .wk-row[aria-pressed=true]{background:var(--accent-soft)}
+.wk-vshown{min-height:4rem;max-height:40vh;overflow:auto}
+.wk-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--warn)}
+.wk-title>.btn{flex:none}
+.wk-title>.wk-ghost{visibility:hidden}
+
+/* the work area: notices, then the editor (and the preview beside it) */
+.wk-work{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp-2);padding:0 var(--wk-pad) var(--sp-3)}
+.wk-notes{flex:none;display:flex;flex-direction:column;gap:var(--sp-2)}
+.wk-notes:empty{display:none}
+.wk-notes .callout:focus-visible{outline-offset:2px}
+.wk-notes .row{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-top:var(--sp-1)}
+.wk-scroll>.wk-notes{width:100%}
+.wk-panes{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-4)}
+.wk-work[data-view=split] .wk-panes{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.wk-ed{display:flex;flex-direction:column;min-width:0;min-height:0;border:1px solid var(--line-strong);border-radius:var(--r-3);background:var(--bg-code);overflow:hidden}
+.wk-editor{position:relative;flex:1;min-height:0;display:flex;overflow:hidden}
+.wk-ed .wk-text{flex:1;width:100%;min-height:0;margin:0;padding:var(--sp-3) var(--sp-4);border:0;border-radius:0;background:transparent;font:var(--f-code);resize:none;word-break:normal;overflow-wrap:anywhere;white-space:pre-wrap}
+.wk-ed .wk-text:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.wk-ed .wk-text.wk-dropping{background:var(--accent-soft);outline:2px solid var(--accent);outline-offset:-2px}
+/* a hidden copy of the text, to find where the caret is (wikiedit.js) */
+.wk-mirror{position:absolute;top:0;left:0;visibility:hidden;pointer-events:none;box-sizing:border-box;margin:0;padding:var(--sp-3) var(--sp-4);border:0;font:var(--f-code);white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+
+/* the toolbar: one row, sideways on a phone */
+.wk-toolbar{flex:none;display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;align-items:center;gap:var(--sp-1);padding:var(--sp-1) var(--sp-2);border-bottom:1px solid var(--line);background:var(--bg-subtle)}
+.wk-toolbar>.btn{flex:none}
+.wk-tsep{flex:none;width:1px;align-self:stretch;margin:var(--sp-1);background:var(--line-btn)}
+.wk-tbtn[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.wk-tbtn:focus-visible{outline-offset:-2px}
+
+/* the preview: the page's prose, the block holding the caret marked with a 2 px accent bar */
+.wk-preview{min-width:0;min-height:0;overflow:auto;padding:var(--sp-4) var(--sp-5) var(--sp-5) var(--sp-6);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg);scrollbar-gutter:stable}
+.wk-preview:focus-visible{outline-offset:-2px}
+.wk-preview .md{gap:var(--sp-3)}
+.wk-prose .md [data-line]{position:relative}
+.wk-prose .md .wk-here::before{content:"";position:absolute;top:0;bottom:0;left:calc(-1 * var(--sp-3));width:2px;border-radius:var(--r-1);background:var(--accent)}
+.wk-prose .md mark{padding:0 2px;border-radius:2px;background:var(--warn-soft);color:var(--ink)}
+.wk-prose .md .wk-img{display:block;max-width:100%;height:auto;border-radius:var(--r-2)}
+.wk-prose .md .wk-callout{max-width:none}
+.wk-prose .md .wk-callout .body>.head{margin:0}
+.wk-prose .md .md-task input{margin-right:var(--sp-2)}
+
+/* the right edge fades only while there is more to scroll to */
+.wk-toolbar[data-more]{-webkit-mask-image:linear-gradient(to right,Canvas calc(100% - var(--sp-6)),transparent);mask-image:linear-gradient(to right,Canvas calc(100% - var(--sp-6)),transparent)}
+
+/* the reason 나란히 is off, shown when it is focused, hovered or tapped */
+.wk-modehelp{order:99;flex:1 0 100%;margin:0;font:var(--f-meta);color:var(--ink2)}
+.wk-modehelp[hidden]{display:none}
+.wk-modes input[aria-disabled=true]+span{opacity:.45;cursor:default}
+
+/* the foot bar of the editing modes: the hint, the counts, 확정 */
+.wk-foot-edit{align-items:center;justify-content:flex-start}
+.wk-hint{flex:1;min-width:0;margin:0;font:var(--f-meta);color:var(--ink2)}
+.wk-count{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-count.warn{color:var(--warn);font-weight:var(--w-med)}
+.wk-hint:empty{display:none}
+.wk-foot-edit .wk-count{margin-left:auto}
+
+/* the info pane: docked at the right, or over the right edge; on a phone a sheet from below */
+.wk-info{display:none;flex:none;width:280px;min-height:0;overflow:auto;padding:var(--sp-4);border-left:1px solid var(--line);background:var(--bg-subtle);scrollbar-gutter:stable}
+.wk-info:focus-visible{outline-offset:-2px}
+.wk-main[data-info=docked]>.wk-info{display:block}
+.wk-main[data-info=open]>.wk-info{display:block;position:absolute;top:0;right:0;bottom:0;z-index:var(--z-panel);box-shadow:var(--e-3)}
+.wk-scrim{display:none;position:absolute;inset:0;z-index:var(--z-split);background:var(--scrim)}
+.wk-ihead-bar{display:none;align-items:center;justify-content:space-between;gap:var(--sp-2);margin:calc(-1 * var(--sp-2)) 0 var(--sp-3)}
+.wk-ititle{margin:0;font:var(--f-h3)}
+.wk-main[data-info=open]>.wk-info .wk-ihead-bar{display:flex}
+.wk-isec+.wk-isec{margin-top:var(--sp-5)}
+.wk-ihead{margin:0 0 var(--sp-2);font:var(--f-title)}
+.wk-outl,.wk-bl{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.wk-outbtn,.wk-blbtn{display:block;width:100%;min-height:var(--row);padding:0 var(--sp-2) 0 calc(var(--sp-2) + var(--wk-lvl,0) * var(--sp-3));border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:var(--f-ui);text-align:left;overflow-wrap:anywhere;transition:background-color var(--t-1) var(--ease)}
+.wk-outbtn:hover,.wk-blbtn:hover{background:var(--bg-sunken)}
+.wk-outbtn:active,.wk-blbtn:active{background:var(--bg-press)}
+.wk-outbtn:focus-visible,.wk-blbtn:focus-visible{outline-offset:-2px}
+.wk-blbtn{font-weight:var(--w-med)}
+.wk-blx{margin:0 0 var(--sp-1);padding:0 var(--sp-2);font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.wk-prop{display:flex;flex-direction:column;gap:var(--sp-1);margin-bottom:var(--sp-3)}
+.wk-plabel{font:var(--f-cap);color:var(--ink2)}
+.wk-chips{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.wk-chips .chip{padding-right:var(--sp-3)}
+.wk-pdl{display:flex;flex-direction:column;gap:var(--sp-1);margin:0}
+.wk-prow{display:flex;gap:var(--sp-2);font:var(--f-meta)}
+.wk-prow dt{flex:none;width:3.5em;color:var(--ink2)}
+.wk-prow dd{margin:0;min-width:0;color:var(--ink);overflow-wrap:anywhere}
+.wk-prow dd.mono{font:var(--f-code)}
+
+/* the grid dialog of 표 */
+.wk-gridtools{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-bottom:var(--sp-3)}
+.wk-gridwrap{max-height:min(50vh,420px);overflow:auto;border:1px solid var(--line);border-radius:var(--r-2)}
+.wk-grid{border-collapse:collapse;min-width:100%}
+.wk-grid th,.wk-grid td{padding:var(--sp-1);border:1px solid var(--line);text-align:left;vertical-align:middle}
+.wk-grid .wk-gh{min-width:4.5em;font:var(--f-meta);color:var(--ink2);background:var(--bg-subtle);white-space:nowrap}
+.wk-grid select{width:100%;min-width:8em}
+.wk-grid input{display:block;width:100%;min-width:8em;min-height:var(--ctl-sm);padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;font:var(--f-ui)}
+.wk-grid input:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.wk-grid .wk-gh-in{font-weight:700;background:var(--bg-subtle)}
+
+/* narrow: the editor fills the screen, the info pane is a sheet from below */
+:root[data-mode=app] .wk-bar{padding-bottom:var(--sp-2)}
+:root[data-mode=app] .wk-work{flex:1 0 auto;padding-bottom:var(--sp-2)}
+:root[data-mode=app] .wk-panes{flex:1 0 12rem}
+:root[data-mode=app] .wk-ed{min-height:12rem}
+:root[data-mode=app] .wk-ed .wk-text{font-size:1rem;line-height:var(--sp-6)}  /* 16 px: no zoom on focus */
+:root[data-mode=app] .wk-mirror{font-size:1rem;line-height:var(--sp-6)}
+:root[data-mode=app] .wk-main[data-info=open]>.wk-scrim{display:block}
+:root[data-mode=app] .wk-main[data-info=open]>.wk-info{top:auto;left:0;width:auto;max-height:70%;border-left:0;border-top:1px solid var(--line);border-radius:var(--r-4) var(--r-4) 0 0}
+:root[data-mode=app] .wk-foot-edit{flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);padding-block:var(--sp-2)}
+:root[data-mode=app] .wk-hint:not(:empty){flex:1 0 100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+:root[data-mode=app] .wk-foot-edit .wk-count{flex:1}
+:root[data-mode=app] .wk-foot-edit>.btn{flex:none}
+/* editing on a phone: `‹ 목록 · save state · 저장`, then the mode and 정보 · ⋯; the title stays for a screen reader only */
+:root[data-mode=app] .wk-head.compact{position:relative;padding:0}
+:root[data-mode=app] .wk-head.compact>*{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+:root[data-mode=app] .wk-bar.wk-top{padding-top:var(--sp-2);padding-bottom:var(--sp-2);gap:var(--sp-2)}
+:root[data-mode=app] .wk-bar{flex-wrap:wrap}
+:root[data-mode=app] .wk-bar>.btn{flex:none}
+:root[data-mode=app] .wk-state{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+:root[data-mode=app] .wk-ititle{font:var(--f-h3)}
+
+
+/* links between pages (wikiview.js): a link that leads nowhere is dashed and quiet; a #tag is a chip that searches */
+.wk-link.broken{color:var(--ink2);text-decoration-style:dashed}
+.wk-link.broken:hover{color:var(--ink)}
+.wk-tag{cursor:pointer;font:var(--f-cap);vertical-align:baseline;transition:background-color var(--t-1) var(--ease)}
+.wk-tag:hover{background:var(--bg-sunken)}
+.wk-tag:active{background:var(--bg-press)}
+.wk-tag:focus-visible{outline-offset:2px}
+:root[data-mode=app] .wk-tag{min-height:var(--ctl)}
+
+/* what the search found in the text */
+.wk-excerpt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal;overflow-wrap:anywhere}
+.wk-hit .wk-name{white-space:normal}
+
+/* the list of pages under the caret while [[ is typed (wikiedit.js): docked under the toolbar on a phone */
+.wk-suggest{position:absolute;left:var(--wk-sx,0);top:var(--wk-sy,0);z-index:var(--z-pop);display:flex;flex-direction:column;width:var(--wk-sw,320px);max-height:min(60%,320px);padding:var(--sp-1);overflow:auto;background:var(--bg-raised);color:var(--ink);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-2);font:var(--f-ui)}
+.wk-suggest[hidden]{display:none}
+.wk-suggest.docked{left:0;right:0;top:0;width:auto;border-radius:0 0 var(--r-3) var(--r-3);border-width:0 0 1px}
+.wk-sopt{flex:none;display:flex;align-items:baseline;gap:var(--sp-2);min-height:var(--row);padding:var(--sp-1) var(--sp-2);border-radius:var(--r-1);cursor:pointer}
+.wk-sopt:hover{background:var(--bg-sunken)}
+.wk-sopt[aria-selected=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.wk-sopt.is-new{border-top:1px solid var(--line);border-radius:0 0 var(--r-1) var(--r-1)}
+.wk-stitle{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.wk-smeta{flex:none;max-width:50%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font:var(--f-meta);color:var(--ink2)}
+.wk-sopt[aria-selected=true] .wk-smeta{color:var(--accent-ink)}
+
+/* the keys dialog */
+.wk-keys{width:100%;margin:0 0 var(--sp-4);border-collapse:collapse}
+.wk-keys caption{padding:0 0 var(--sp-1);font:var(--f-title);text-align:left}
+.wk-keys th,.wk-keys td{padding:var(--sp-1) 0;border-bottom:1px solid var(--line);font:var(--f-ui);text-align:left;vertical-align:baseline}
+.wk-keys th{font-weight:400;overflow-wrap:anywhere}
+.wk-keys td{width:1%;white-space:nowrap;padding-left:var(--sp-3)}
+.wk-keys kbd{font:var(--f-code)}
+
+@media (prefers-reduced-motion:reduce){.wk-outbtn,.wk-blbtn,.wk-tag{transition:none}}
+@media (forced-colors:active){
+.wk-suggest{border-color:CanvasText}
+.wk-sopt[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}
+.wk-link.broken{text-decoration-style:dashed;text-decoration-line:underline}
+.wk-prose .md .wk-here::before{background:Highlight;forced-color-adjust:none}
+.wk-prose .md mark{background:Mark;color:MarkText}
+.wk-tbtn[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}
+.wk-ed .wk-text.wk-dropping{outline:2px solid Highlight}
+.wk-dot{background:CanvasText;forced-color-adjust:none}
+.wk-ed,.wk-preview,.wk-info{border-color:CanvasText}
+}
+
+/* the tools that did not fit: one more button at the end of the row */
+.wk-tmore{margin-left:auto}
+.wk-trow.is-trash::after{content:"";flex:none;width:var(--ctl-sm)}
+
+/* ---- the block view (wikiblocks.js; design wiki blocks 6): the page as it reads, one block open at a time ---- */
+.wk-dock{position:relative;flex:none;height:0;z-index:var(--z-pop)}
+.wk-dock>.wk-suggest{max-height:min(40vh,320px)}
+.wk-stage .wk-editor>.wk-suggest{max-height:240px}   /* the field is as low as one line: not a share of it */
+.wk-tbtn[aria-disabled=true]{opacity:.45;cursor:default}
+.wk-ed.staged{background:var(--bg)}
+.wk-ed.staged .wk-editor[hidden]{display:none}
+.wk-stage{flex:1;min-width:0;min-height:0;overflow:auto;position:relative;padding:var(--sp-4) var(--sp-5) var(--sp-5) var(--sp-6);scrollbar-gutter:stable}
+.wk-stage .md{gap:var(--sp-3)}
+.wk-stage-none{margin:0;color:var(--ink2)}
+.wk-block-add{margin-top:var(--sp-3)}
+
+/* a block: the hover fill and the focus ring are drawn outside it, so that no text moves */
+.wk-stage .md>[data-end]{z-index:0;cursor:text}
+/* a box with a fill of its own (a table, code, a callout) gets a ring instead: the fill would be painted over it */
+.wk-stage .md>[data-end]:not(.tablecard,.codebox,.wk-callout)::before{content:"";position:absolute;top:calc(-1 * var(--sp-1));bottom:calc(-1 * var(--sp-1));left:calc(-1 * var(--sp-2));right:calc(-1 * var(--sp-2));z-index:-1;border-radius:var(--r-2)}
+.wk-stage .md>ul[data-end]::before,.wk-stage .md>ol[data-end]::before{left:calc(-1 * var(--sp-1))}
+.wk-stage .md>hr{overflow:visible}
+.wk-stage .md>hr[data-end]::before{top:calc(-1 * var(--sp-2));bottom:calc(-1 * var(--sp-2))}
+@media (hover:hover){
+.wk-stage .md>[data-end]:not(.tablecard,.codebox,.wk-callout):hover::before{background:var(--bg-subtle)}
+.wk-stage .md>:is(.tablecard,.codebox,.wk-callout)[data-end]:hover{box-shadow:0 0 0 var(--sp-1) var(--bg-sunken)}
+}
+.wk-stage .md>[data-end]:focus-visible{outline:2px solid var(--focus);outline-offset:var(--sp-1);border-radius:var(--r-1)}
+.wk-stage .wk-link,.wk-stage .wk-tag,.wk-stage .md-link{cursor:text}
+.wk-stage .md-task input{cursor:pointer}
+
+/* a table: cells open one by one; its two buttons stand over its top right */
+.wk-stage td,.wk-stage th{cursor:text}
+.wk-stage .md>.tablecard{overflow:visible}
+.wk-stage .md>.tablecard>.tablewrap{border-radius:inherit}
+.wk-tblacts{position:absolute;right:0;bottom:100%;display:flex;gap:var(--sp-1);opacity:0}
+.wk-tblacts>.btn{background:var(--bg-raised);border-color:var(--line-btn)}
+.wk-stage .tablecard:is(:hover,:focus-within,:focus)>.wk-tblacts{opacity:1}
+
+/* the open field: the textarea and its mirror in the prose font, its border outside the text's place */
+.wk-stage .wk-editor{flex:none;overflow:visible;margin:calc(-1 * var(--sp-1)) calc(-1 * var(--sp-2));border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--bg)}
+.wk-stage .md>.wk-editor{margin:calc(-1 * var(--sp-1)) calc(-1 * var(--sp-2))}
+.wk-ed.staged .wk-text{overflow:hidden;padding:calc(var(--sp-1) - 1px) calc(var(--sp-2) - 1px);border-radius:var(--r-2);font:var(--f-chat);color:var(--ink)}
+.wk-ed.staged .wk-mirror{width:100%;padding:calc(var(--sp-1) - 1px) calc(var(--sp-2) - 1px);font:var(--f-chat)}
+.wk-ed.staged .wk-text[data-mono],.wk-ed.staged .wk-text[data-mono]~.wk-mirror{font:var(--f-code)}
+.wk-stage .wk-cellslot{display:flex;min-width:6ch}
+.wk-stage .wk-cellslot>.wk-editor{flex:1;min-width:0;margin:calc(-1 * var(--sp-1)) calc(-1 * var(--sp-2))}
+.wk-stage .wk-cellslot .wk-text{min-width:6ch;white-space:pre-wrap}
+.wk-stage td .wk-cellslot,.wk-stage th .wk-cellslot{text-align:left}
+
+/* narrow: the stage takes what the page leaves; buttons at the control height, the table's always shown */
+:root[data-mode=app] .wk-work[data-view=block]{flex:1 0 12rem}
+:root[data-mode=app] .wk-work[data-view=block] .wk-panes{flex:1 1 0}
+:root[data-mode=app] .wk-stage{padding:var(--sp-4)}
+:root[data-mode=app] .wk-ed.staged .wk-text,:root[data-mode=app] .wk-ed.staged .wk-mirror{font-size:1rem;line-height:var(--sp-6)}
+:root[data-mode=app] .wk-block-add{min-height:var(--ctl)}
+:root[data-mode=app] .wk-tblacts{position:static;justify-content:flex-end;padding:var(--sp-1);opacity:1}
+:root[data-mode=app] .wk-tblacts>.btn{width:var(--ctl);min-height:var(--ctl)}
+
+@media (forced-colors:active){
+.wk-stage .md>[data-end]:focus-visible{outline:2px solid Highlight}
+.wk-stage .wk-editor{border-color:CanvasText}
+.wk-stage .wk-editor:focus-within{outline:2px solid Highlight}
+.wk-tbtn[aria-disabled=true]{color:GrayText}
+}
+
+/* find, replace and go to line: a row under the page's bar */
+.wk-findbar{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);padding:0 var(--wk-pad) var(--sp-3)}
+.wk-findrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.wk-findbar[hidden],.wk-findrow[hidden],.wk-findnote[hidden]{display:none}
+.wk-findrow>.input{flex:1 1 10rem;max-width:20rem;min-width:0}
+.wk-findrow>.input[aria-invalid=true]{border-color:var(--crit)}
+.wk-findcount{min-width:5em;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wk-findcount.warn{color:var(--ink);font-weight:var(--w-med)}
+.wk-findnote{margin:0;font:var(--f-meta);color:var(--ink2)}
+::highlight(wk-find){background-color:var(--warn-soft,Mark);color:var(--ink,MarkText)}
+::highlight(wk-find-now){background-color:var(--accent,Highlight);color:var(--bg,HighlightText)}
+.wk-findlayer{position:absolute;top:0;left:0;overflow:hidden;pointer-events:none;box-sizing:border-box;margin:0;padding:var(--sp-3) var(--sp-4);border:0;font:var(--f-code);color:transparent;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+.wk-findlayer[hidden]{display:none}
+.wk-findlayer mark{background:var(--warn-soft);color:transparent;border-radius:2px}
+.wk-findlayer mark.now{background:var(--accent-soft);box-shadow:0 0 0 2px var(--accent)}
+.wk-ed .wk-text{position:relative}
+:root[data-mode=app] .wk-findlayer{font-size:1rem;line-height:var(--sp-6)}
+/* 자동 줄 바꿈 off: the source views only (a block window stands in the reading column) */
+.wk-ed.nowrap:not(.staged) :is(.wk-text,.wk-mirror,.wk-findlayer){white-space:pre;overflow-wrap:normal}
+.wk-ed.nowrap:not(.staged) .wk-text{overflow-x:auto}
+
+/* "AI에게 시키기" (wikiai.js): the request, the wait, the proposal */
+.wa{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.wa p{margin:0;overflow-wrap:anywhere}
+.wa .switch{align-self:flex-start}
+.wa-ask{width:100%}
+.wa-scope,.wa-tabs{margin:0;padding:0;border:0;display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);min-width:0}
+.wa-scope>legend{padding:0;margin-bottom:var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.wa-wait{display:flex;align-items:center;gap:var(--sp-2)}
+.wa-seconds{color:var(--ink2);font-variant-numeric:tabular-nums}
+.wa-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-2);font-weight:var(--w-med)}
+.wa-count{color:var(--ink2);font:var(--f-meta)}
+.wa-notices{margin:0;padding-left:18px;overflow-wrap:anywhere}
+.wa-shown{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wa-preview,.wa-diff{max-height:45vh;overflow:auto;border:1px solid var(--line);border-radius:var(--r-3);min-width:0}
+.wa-preview{padding:var(--sp-3) var(--sp-4);overflow-wrap:anywhere}
+.wa-newai{margin-right:auto}
+/* on a phone the row of the page holds four: the modes, AI, 정보 and ⋯ */
+:root[data-mode=app] .wk-bar:has([data-key=wk-ai]){gap:var(--sp-1)}
+
+/* pictures (wikiimage.js, wikipaint.js): the selected one's frame, handle and card; the picture editor */
+.wk-imghost{position:relative}
+.wk-prose .md .wk-img{cursor:pointer}
+.wk-read-body.wk-prose .md .wk-img,.wk-read-body .md .wk-img{cursor:auto}
+.wk-imgsel{position:absolute;z-index:3;pointer-events:none;outline:2px solid var(--accent);outline-offset:2px;border-radius:var(--r-2)}
+.wk-imghandle{position:absolute;top:50%;right:-22px;width:44px;height:44px;margin:-22px 0 0;padding:0;border:0;background:transparent;pointer-events:auto;touch-action:none;cursor:ew-resize}
+.wk-imghandle::after{content:"";position:absolute;top:16px;left:16px;width:12px;height:12px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg)}
+.wk-imgtag{position:absolute;right:0;bottom:var(--sp-1);padding:0 var(--sp-2);border-radius:var(--r-1);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3);font-variant-numeric:tabular-nums}
+.wk-imgcard{position:absolute;z-index:4;display:flex;flex-direction:column;gap:var(--sp-2);width:min(420px,calc(100% - 16px));padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3);cursor:auto;font:var(--f-body);white-space:normal}
+.wk-imgrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.wk-imgrow .grow{flex:1}
+.wk-imgword{color:var(--ink2)}
+.wk-imgpx{display:flex;align-items:center;gap:var(--sp-1)}
+.wk-imgnum{width:6rem}
+.wk-imgfield{display:flex;align-items:center;gap:var(--sp-2)}
+.wk-imgfield .input{flex:1;min-width:0}
+.wk-ed{position:relative}
+.wk-ed>.wk-imgcard{top:48px;right:8px}
+:root[data-mode=app] .wk-imgcard{position:fixed;inset:auto 0 0 0;z-index:30;width:auto;max-height:50vh;overflow:auto;border-radius:var(--r-4) var(--r-4) 0 0}
+:root[data-mode=app] :is(.wk-imgcard,.imged) .btn{min-height:44px}
+
+dialog#dlg.imgedit{width:min(1080px,calc(100% - 32px));height:min(92vh,900px);max-height:92vh}
+dialog#dlg.imgedit>form{display:flex;flex-direction:column;flex:1;min-height:0}
+dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
+.imged{display:flex;flex-direction:column;gap:var(--sp-2);min-height:100%}
+.imged-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1)}
+.imged-tools [aria-pressed=true],.imged-marks [aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+.imged-sep{width:1px;align-self:stretch;margin:0 var(--sp-1);background:var(--line)}
+.imged-colors{display:flex;gap:var(--sp-1)}
+.imged-color{width:28px;height:28px;padding:0;border:2px solid var(--line-strong);border-radius:50%;background:var(--wk-swatch);cursor:pointer}
+.imged-color[aria-checked=true]{box-shadow:0 0 0 2px var(--bg-raised),0 0 0 4px var(--accent)}
+.imged-port{display:flex;flex:none;height:min(48vh,520px);overflow:auto;padding:var(--sp-2);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-sunken)}
+.imged-holder{position:relative;margin:auto}
+.imged-canvas{display:block;touch-action:none;cursor:crosshair}
+.imged-canvas[data-pan]{touch-action:auto;cursor:default}
+.imged-text{position:absolute;width:180px}
+.imged-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.imged-marks{display:flex;flex:1;flex-wrap:wrap;gap:var(--sp-1)}
+.imged-word,.imged-size{color:var(--ink2);font-variant-numeric:tabular-nums}
+.imged-status{min-height:1.5em;margin:0}
+.imged-erase{display:flex;flex-direction:column;gap:var(--sp-1)}
+.imged-more{display:flex;flex-direction:column;gap:var(--sp-1);padding-left:var(--sp-6)}
+.imged-more .help{margin:0}
+.imged-check{display:flex;align-items:flex-start;gap:var(--sp-2)}
+.imged-foot{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:var(--sp-2);width:100%}
+.imged-ask{margin-right:auto}
+:root[data-mode=app] dialog#dlg.imgedit{inset:0;width:100%;height:100%;height:100dvh;max-height:100%;max-height:100dvh;border-radius:0}
+:root[data-mode=app] .imged-port{height:44vh}
+:root[data-mode=app] .imged-color{width:44px;height:44px}
+:root[data-mode=app] .imged-check{min-height:44px;align-items:center}
+@media (forced-colors:active){.wk-imgsel{outline-color:Highlight}.wk-imghandle::after{background:Highlight}.imged-color{forced-color-adjust:none}}
+
+/* Wiki tables follow the width of the page: text wraps inside a cell, and only a table with more columns than fit
+   scrolls sideways. A touch screen hides its scrollbar, so the edge that has more behind it is shaded. The cell rule
+   outranks chat.css's long-text cell (`:root[data-mode=app] .md .tablecard td.wrap`, 180px), or an iPad held upright
+   would keep its wide cells. */
+:root[data-mode] :is(.wk-read-body,.wk-stage,.wk-preview) .md .tablecard :is(th,td,td.wrap){min-width:6em;white-space:normal;overflow-wrap:break-word;word-break:keep-all}
+:is(.wk-read-body,.wk-stage,.wk-preview) .md .tablecard .tablewrap{overscroll-behavior-x:contain;background:
+  linear-gradient(to right,var(--bg-raised) 40%,transparent) left/48px 100% no-repeat local,
+  linear-gradient(to left,var(--bg-raised) 40%,transparent) right/48px 100% no-repeat local,
+  linear-gradient(to right,var(--line-btn),transparent) left/12px 100% no-repeat scroll,
+  linear-gradient(to left,var(--line-btn),transparent) right/12px 100% no-repeat scroll,var(--bg-raised)}
+
+/* "표만 새 창에서 보기" under a table (읽기, 나란히): quiet, always there, a full touch target under a finger */
+.md .wk-tblopen{display:inline-flex;align-self:flex-start;align-items:center;gap:var(--sp-1);min-height:24px;margin-top:calc(-1 * var(--sp-2));color:var(--ink2);font:var(--f-meta);text-decoration:underline;text-underline-offset:3px;user-select:none;-webkit-user-select:none}
+.md .wk-tblopen:hover{color:var(--accent)}
+:root[data-mode=app] .md .wk-tblopen{min-height:44px}
+@media (pointer:coarse){.md .wk-tblopen{min-height:44px}}
+@media print{.md .wk-tblopen{display:none}}
