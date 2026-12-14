@@ -626,7 +626,18 @@ class Loader:
         self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
 
     def store_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
-        """Record the original file, then index its redacted text in chunks."""
+        """Record the original file, then index its redacted text in chunks. One transaction: a
+        commit for every row cost several milliseconds each on Windows, and a document that fails
+        leaves nothing behind."""
+        self.con.execute("BEGIN")
+        try:
+            self._insert_document(source, rel, ext, raw, body)
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        self.con.execute("COMMIT")
+
+    def _insert_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
         lines = body.splitlines()
         self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)",
                          [source, rel, ext, len(raw), len(lines),

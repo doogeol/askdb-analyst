@@ -147,11 +147,12 @@ def test_attach_read_and_ask(fake_cli, tmp_path):
         assert HEAD not in prompt and "attachments" not in entry
 
 
-def test_a_later_attachment_is_appended_only(fake_cli, tmp_path):
+def test_attachments_are_appended_without_reading_the_other_sources(fake_cli, tmp_path):
     with client(tmp_path) as c:
         assert attach(c, "a.md", MEMO).status_code == 201
-        stats, _ = synced(c)  # making the bundle wrote project.yaml: a full build without pull
-        assert stats["quick"] is False
+        stats, events = synced(c)  # the first one too, though it made the bundle
+        assert stats["quick"] is True and [f["path"] for f in stats["files"]] == ["a.md"]
+        assert {e["source"] for e in events if "source" in e} == {"attachments"}
         assert attach(c, "b.csv", SALES).status_code == 201
         stats, events = synced(c)
         assert stats["quick"] is True and [f["path"] for f in stats["files"]] == ["b.csv"]

@@ -68,6 +68,7 @@ const working = new Set();  // conversations whose send or stop request is on it
 const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
 
 let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
+let waitLine = null, leaving = false;  // what a held question waits for; "send without" is under way
 let queue = Promise.resolve(), sending = 0;  // attached files are sent one by one
 // Stored files that may not be in the warehouse yet, and the sync asked for to read them.
 const unread = { paths: new Set(), timer: null, looking: false, asked: false, rounds: 0, after: 0 };
@@ -1439,20 +1440,26 @@ function paintComposer() {
     || (!deleted && !project.warehouse.exists && !chat?.entries.length && !items.childElementCount
       && !(app.FEATURES.attach && trayOf(cid).length));
   const reason = blocked();
-  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : ""].join("|");
+  // A question held by attached files, or by the sync that reads them, is never held silently.
+  const waiting = reason !== "gone" && (reason === "reading" || !!holding());
+  const running = project?.busy === "sync";
+  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : "",
+    waiting, running, !!project?.warehouse.exists, leaving].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
       reason === "gone" && callout("warn", h("p", null, "이 대화는 다른 창에서 삭제됐습니다."),
         { action: btn("새 대화", () => app.newChat(), { kind: "small", attrs: { "data-key": "gone-new" } }) }),
       composerError && callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" }),
-      reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
+      waiting && waitNote(running, project.warehouse.exists),
+      !waiting && reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
         { action: btn("진행 상황 보기", () => app.go("sources"), { kind: "small" }) }),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && callout("warn", h("p", null, status.ai.reason), { head: "AI 연결이 필요합니다.",
         action: btn("설정에서 연결하기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "connect" } }) }));
   }
+  if (waiting && waitLine) waitLine.textContent = waitingFor();
   const answering = !!runningItem();
   // Changed from outside the box: "이 diff 설명 요청" while the new tab is already in front.
   const draft = peek(cid)?.draft || "";
@@ -1528,6 +1535,67 @@ function holding() {
   return states.some((state) => UNREAD.includes(state)) ? STALLED : "";
 }
 
+// What the held question waits for, in words that change as it goes.
+function waitingFor() {
+  const { project, chats } = app.state;
+  const states = trayOf(app.state.cid).map((i) => i.state);
+  if (states.includes("uploading")) return "첨부 파일을 올리는 중입니다.";
+  if (project?.busy === "sync") {
+    const info = syncInfo();
+    return [info.label, info.detail, project.sync.item].filter(Boolean).join(" · ");
+  }
+  if (states.includes("stalled")) return STALLED;
+  return chats?.busy === "ask" ? "다른 답변이 끝나면 첨부 파일을 읽습니다." : "첨부 파일 읽기를 기다립니다.";
+}
+
+function waitNote(running, built) {
+  waitLine = h("p", { class: "message" }, waitingFor());
+  const actions = h("div", { class: "row" },
+    built && btn(running ? "읽기 중지하고 첨부 없이 보내기" : "첨부 없이 보내기", (e) => busy(e.currentTarget, sendWithout),
+      { kind: "small", attrs: { "data-key": "att-without" } }),
+    running && btn("읽기 중지", (e) => busy(e.currentTarget, stopReading), { kind: "quiet small", attrs: { "data-key": "att-stop" } }),
+    running && btn("진행 상황 보기", () => app.go("sources"), { kind: "quiet small" }));
+  return callout("info", [waitLine, !built && h("p", null, "첫 동기화가 끝나야 질문할 수 있습니다.")],
+    { head: "질문이 기다리는 중입니다", action: actions });
+}
+
+// Ends the sync that is running; the data of before stays. Files it had not read are marked so.
+async function stopReading() {
+  const base = app.base();
+  stall("읽기를 중지했습니다");
+  unread.asked = false;
+  await app.api(`${base}/sync/cancel`, "POST");
+  for (let i = 0; i < 100 && base === app.base() && app.state.project.busy === "sync"; i += 1) {
+    await new Promise((done) => setTimeout(done, 200));
+    await app.loadProject();
+  }
+  if (base === app.base()) await app.loadChats();  // the list says "busy" too, and would still hold the question
+  app.render();
+}
+
+// Takes what is not read out of the tray and sends the question with the rest.
+async function sendWithout() {
+  if (!input.value.trim()) { toast("질문을 입력하세요"); input.focus(); return; }
+  const tab = peek(app.state.cid);
+  if (!tab || leaving) return;
+  leaving = true;
+  try {
+    const left = tab.tray.filter((i) => UNREAD.includes(i.state));
+    tab.tray = tab.tray.filter((i) => !left.includes(i));
+    for (const item of left) forgetUnread(item.path);
+    if (app.state.project.busy === "sync") await stopReading();
+  } finally {
+    leaving = false;
+  }
+  paintComposer();
+  await submit();
+}
+
+// A file nobody holds in a tray any more is not read for its own sake.
+function forgetUnread(path) {
+  if (path && !everyItem().some((i) => i.path === path && i.state === "reading")) unread.paths.delete(path);
+}
+
 function repaint() {
   if (app.state.view === "ask" && !root.hidden) paintComposer();
 }
@@ -1571,6 +1639,7 @@ async function store(base, tab, item, file) {
     try {
       const data = await upload.attach(base, file);
       const stored = data.stored?.[0];
+      if (!tab.tray.includes(item)) return;  // taken out while it was being sent
       if (!stored) {
         Object.assign(item, { state: "refused", notes: [data.refused?.[0]?.reason || "올리지 못했습니다"] });
       } else if (base === app.base()) {
@@ -1675,6 +1744,7 @@ function takeOut(item) {
   const tab = peek(app.state.cid);
   if (!tab) return;
   tab.tray = tab.tray.filter((other) => other !== item);
+  forgetUnread(item.path);
   paintComposer();
   input.focus();
 }

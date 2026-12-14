@@ -93,7 +93,7 @@ def routes(ctx) -> list:
                 ctx.idle_for_edit(hub)
                 source = await ctx.blocking(found)  # another upload may have made it
                 if source is None:
-                    source = await ctx.blocking(sources.add, project, "", ATTACHMENTS, kind="files")
+                    source = await ctx.blocking(sources.add_bundle_in_step, project, ATTACHMENTS)
         if source.get("type") != "files":
             raise ctx.ApiError(409, TAKEN, "exists")
 
