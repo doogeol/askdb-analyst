@@ -38,9 +38,9 @@ def test_a_comment_stays_with_its_words(project):
     assert [(c["at"], c["lost"]) for c in found] == [(None, False), (5, False)]
     assert found[1]["replies"][0]["body"] == "확인했습니다" and found[1]["author"] == {"name": "김", "id": None}
     path = project.wiki / rel
-    path.write_text(path.read_text().replace("첫 줄", "첫 줄\n\n새 줄"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("첫 줄", "첫 줄\n\n새 줄"), encoding="utf-8")
     assert wiki_notes.comments(project, rel)[1]["at"] == 7
-    path.write_text(path.read_text().replace("결제 금액", "주문 금액"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("결제 금액", "주문 금액"), encoding="utf-8")
     first = wiki_notes.comments(project, rel)[0]
     assert first["lost"] and first["body"] == "정의 확인"   # listed first, never dropped
 
@@ -127,7 +127,7 @@ def test_parts_that_changed_since_cannot_be_taken(project):
     ident = wiki_notes.request_add(project, rel, BASE_BODY.replace("하나", "첫째").replace("셋", "셋째"))
     old = sha_of(project, rel)
     path = project.wiki / rel
-    path.write_text(path.read_text().replace("하나", "1").replace("둘", "둘\n\n사이"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("하나", "1").replace("둘", "둘\n\n사이"), encoding="utf-8")
     view = wiki_notes.request_view(project, ident)
     assert view["changed"] and [h["applies"] for h in view["hunks"]] == [False, True]
     with pytest.raises(wiki.Conflict):

@@ -4,6 +4,7 @@ older design checks with Git is checked as "no file changes" (bytes and mtimes).
 import asyncio
 import contextlib
 import errno
+import itertools
 import json
 import os
 import re
@@ -413,7 +414,9 @@ def test_limits_stop_the_calls_and_keep_the_work(project, scripted):
     assert build(project, minutes=1e-9)["stopped"] == "done"  # nothing left to ask
 
 
-def test_time_limit(project, scripted):
+def test_time_limit(project, scripted, monkeypatch):
+    # Windows' clock moves in steps of 16 ms: a limit this short must not depend on the real one
+    monkeypatch.setattr(wiki_build, "time", NS(monotonic=itertools.count().__next__, sleep=time.sleep))
     result = build(project, minutes=1e-9)
     assert result["stopped"] == "time" and result["calls"] == 0 and result["parts"]["left"] == 3
 

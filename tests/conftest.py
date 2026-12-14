@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import apps, backends, cli_claude, osdep
+from askdb import apps, backends, cli_claude, location, osdep
 
 FAKE = Path(__file__).parent / "fakes" / "fake_opencode.py"
 
@@ -39,6 +39,15 @@ def short():
     folder = Path(tempfile.mkdtemp(dir=None if os.name == "nt" else "/tmp")).resolve()
     yield folder
     shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def long_temp_paths_are_fine(monkeypatch):
+    """On Windows the temporary folder is long enough to be warned about, which a test that is not
+    about path length cannot accept on the person's behalf."""
+    if os.name == "nt":
+        monkeypatch.setattr(location, "LONG_FROM", 200)
+        monkeypatch.setattr(location, "LONG_TO", 240)
 
 
 @pytest.fixture(autouse=True)

@@ -346,6 +346,7 @@ def test_check_korean_and_space_path(tmp_path):
 
 def test_check_windows_length_budget(monkeypatch, tmp_path):
     long_name = "k" * 130
+    monkeypatch.setattr(osdep, "windows_paths", lambda: False)
     assert "too_long" not in codes(location.check(str(tmp_path / long_name), "use", None))  # not Windows
     monkeypatch.setattr(osdep, "windows_paths", lambda: True)
     report = location.check(str(tmp_path / long_name), "use", None)

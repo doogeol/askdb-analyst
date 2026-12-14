@@ -22,9 +22,20 @@ ROWS = "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
 
 
 def log(**entry):
-    if os.environ.get("FAKE_LOG"):
-        with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as file:
+    path = os.environ.get("FAKE_LOG")
+    if not path:
+        return
+    with open(path + ".lock", "a+b") as held:
+        if os.name == "nt":  # an append is not atomic there, and two of these often run at once
+            import msvcrt
+
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_LOCK, 1)
+        with open(path, "a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if os.name == "nt":
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def emit(**event):

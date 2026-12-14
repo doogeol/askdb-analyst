@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from askdb import autosync, backup, model, sources, web, website
+from askdb import autosync, backup, model, osdep, sources, web, website
 from askdb.config import Project
 from askdb.db import run_query
 from conftest import gone
@@ -460,13 +460,13 @@ def test_an_unreachable_repository_is_read_from_the_copy(tmp_path):
     project.save({"sources": [{"name": "docs", "type": "github", "url": str(origin), "dir": "docs"}]})
     project.repos.mkdir()
     git("clone", "-q", str(origin), str(project.repos / "docs"), cwd=tmp_path)
-    shutil.rmtree(origin)
+    osdep.rmtree(origin)  # git's objects are read-only
     model.sync(project, keep_if_source_fails=True)  # not a failed source
     [row] = [row for row in skipped(project) if row[1] == "(소스 전체)"]
     assert row[0] == "docs" and row[2].startswith("갱신 실패, 이전 사본 사용: ")
     assert run_query(project.warehouse, "SELECT count(*) FROM docs.files")["rows"] == [[1]]
 
-    shutil.rmtree(project.repos)  # without a copy it is a failed source as before
+    osdep.rmtree(project.repos)  # without a copy it is a failed source as before
     with pytest.raises(SystemExit, match="모든 소스"):
         model.sync(project)
 

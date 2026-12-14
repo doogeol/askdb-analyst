@@ -1012,8 +1012,9 @@ def test_the_catalog_falls_back_to_the_plain_list(fake_cli, monkeypatch, kind):
 
 
 def test_a_catalog_that_cannot_be_read_is_not_kept(fake_cli, monkeypatch):
-    fake_cli.path.write_text("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.3.2; else exit 3; fi\n",
-                             encoding="utf-8")
+    script = ('@echo off\nif "%~1"=="--version" (echo 2.3.2) else (exit /b 3)\n' if os.name == "nt" else
+              "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.3.2; else exit 3; fi\n")
+    fake_cli.path.write_text(script, encoding="utf-8")
     found = read_catalog()
     assert found["supported"] and found["models"] == [] and found["error"] == backends.NO_CATALOG
     assert backends.cached_catalog() is None  # it is asked for again next time

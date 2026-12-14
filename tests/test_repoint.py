@@ -1,5 +1,6 @@
 """Pointing the folder sources of a project at other folders (design §7.3): the prefix rule, the view and
 the two routes. Every folder is under tmp_path; nothing is read from outside it."""
+import os
 from pathlib import Path
 
 import pytest
@@ -108,8 +109,8 @@ def test_prefix_only_fills_missing(tmp_path):
         reply = post(c, "/api/projects/shop/sources/paths/fill", {"old": DOCS, "new": str(tmp_path / "data")})
         assert reply.status_code == 200, reply.text
         local = str(tmp_path / "data")
-        assert reply.json() == {"fill": [{"name": "contracts", "path": f"{local}/contracts", "exists": False},
-                                         {"name": "old", "path": f"{local}/old", "exists": False}]}  # not `sales` (here), not `code` (other prefix)
+        assert reply.json() == {"fill": [{"name": "contracts", "path": f"{local}{os.sep}contracts", "exists": False},
+                                         {"name": "old", "path": f"{local}{os.sep}old", "exists": False}]}  # not `sales` (here), not `code` (other prefix)
         (tmp_path / "data" / "contracts").mkdir()
         again = post(c, "/api/projects/shop/sources/paths/fill", {"old": DOCS, "new": local}).json()["fill"]
         assert [row["exists"] for row in again] == [True, False]  # the folder check the PUT uses, per row
