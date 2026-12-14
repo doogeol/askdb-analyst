@@ -1,6 +1,7 @@
 name: test
 on:
   push:
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,58 +9,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 120
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90  # about 18 minutes on a fast Mac and 40 on a Windows runner
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - shell: bash
-        run: |
-          python -m pytest -q -rfE --tb=short tests/test_{attach,quick,sync_item,askdb,files,uploads,desktop_link,repo_publish,autosync,backends,no_limit,web}.py tests/test_wiki*.py tests/test_static*.py
-      - if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          cat > bench.py <<'PY'
-          import tempfile, time
-          from pathlib import Path
-          import duckdb
-          from askdb import model
-          from askdb.config import Project
-          with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-              root = Path(tmp)
-              con = duckdb.connect(str(root / "a.duckdb"))
-              con.execute("CREATE TABLE t (i BIGINT, s VARCHAR)")
-              for label, batch in (("one commit per insert", False), ("one transaction", True)):
-                  start = time.monotonic()
-                  batch and con.execute("BEGIN")
-                  for i in range(1000):
-                      con.execute("INSERT INTO t VALUES (?,?)", [i, "x" * 2000])
-                  batch and con.execute("COMMIT")
-                  print(f"1000 inserts, {label}: {time.monotonic() - start:.1f} s", flush=True)
-              con.close()
-              (root / "data").mkdir()
-              for i in range(1000):
-                  (root / "data" / f"f{i:04}.py").write_text("x = 1\n" * 200, encoding="utf-8")
-              project = Project(root / "p")
-              project.init()
-              project.save({"sources": [{"name": "s", "type": "folder", "path": str(root / "data")}]})
-              start = time.monotonic()
-              # the temporary folder is under AppData here, which may not be a source: load the files directly
-              from askdb import ingest
-              con = duckdb.connect(str(root / "b.duckdb"))
-              con.execute("CREATE SCHEMA docs")
-              con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
-              con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, start_line BIGINT, end_line BIGINT, content VARCHAR)")
-              loader = ingest.Loader(con, root)
-              loader.options["s"] = {"type": "folder"}
-              entries = list(ingest.walk(root / "data", []))
-              ingest.load_entries(loader, "s", entries, set(), lambda e: print(f"{time.monotonic() - start:6.1f} s {e}", flush=True) if e["stage"] == "load" and e["done"] % 100 == 0 else None)
-              print(f"1000 files of 1.2 KB loaded in {time.monotonic() - start:.1f} s, skipped {len(loader.skipped)}")
-              con.close()
-          PY
-          python bench.py
+      - run: python -m pytest -q
