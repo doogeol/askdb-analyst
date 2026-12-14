@@ -103,9 +103,9 @@ def read_files(monkeypatch) -> list:
     """The files a sync opens from here on."""
     seen, original = [], ingest.Loader.file
 
-    def file(self, source, path, rel, ambiguous):
+    def file(self, source, path, rel, *args):
         seen.append((source, rel))
-        original(self, source, path, rel, ambiguous)
+        original(self, source, path, rel, *args)
 
     monkeypatch.setattr(ingest.Loader, "file", file)
     return seen

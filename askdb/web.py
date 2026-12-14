@@ -12,6 +12,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import time
 import traceback
 import unicodedata
@@ -503,7 +504,13 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
                 state.pop("item", None)
             if event["stage"] == "done":
                 state["result"], event = event.get("stats"), {"stage": "done"}
-            state["events"] = [*state["events"], event][-KEEP_EVENTS:]
+            if event.get("slow"):
+                print(str(event.get("message", ""))[:300], file=sys.stderr, flush=True)
+            past = state["events"]
+            if (event["stage"] == "load" and past and past[-1]["stage"] == "load"
+                    and past[-1].get("source") == event.get("source")):
+                past = past[:-1]  # a count a second would push everything else out
+            state["events"] = [*past, event][-KEEP_EVENTS:]
         await draining
         code = await proc.wait()
         if state["cancelled"]:
