@@ -1,0 +1,181 @@
+"""The listener for shared notes (design wiki share §2.2): one route, on its own socket.
+
+This module imports the standard library only, and a test reads its import list to keep it so:
+whoever reaches this port can reach nothing else of askdb. It knows token hashes, the file each
+one opens and until when; `share.py` fills that table and takes the answers' notes for the log.
+
+A file is read a piece at a time and closed after each piece, so that a revoke (which deletes the
+file) also works while a download is running, on Windows too.
+"""
+import hashlib
+import os
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+
+PATH = re.compile(rb"/s/([A-Za-z0-9_-]{43})")
+CHUNK = 64 * 1024
+GONE = "링크가 없거나 기간이 끝났습니다.\n".encode("utf-8")
+BUSY = "요청이 너무 많습니다. 잠시 뒤 다시 여세요.\n".encode("utf-8")
+NO_METHOD = "열기만 할 수 있습니다.\n".encode("utf-8")
+
+PER_CLIENT, PER_ALL, WINDOW = 60, 600, 60.0  # answers a minute
+MISSES, MISS_WINDOW, BLOCK = 20, 600.0, 600.0
+CLIENTS = 2000  # addresses remembered at once
+
+SAFE = [
+    (b"content-security-policy", b"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; "
+                                 b"form-action 'none'; frame-ancestors 'none'; sandbox"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"cache-control", b"no-store"),
+    (b"x-robots-tag", b"noindex, nofollow"),
+    (b"cross-origin-resource-policy", b"same-origin"),
+]
+
+
+def token_sha(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii", "replace")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Entry:
+    id: str
+    path: str  # the snapshot; never anything a request named
+    expires: float  # wall clock
+
+
+class Table:
+    """token hash -> Entry."""
+
+    def __init__(self):
+        self._entries: dict[str, Entry] = {}
+
+    def set(self, entries: dict[str, Entry]) -> None:
+        self._entries = dict(entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def find(self, token: str, now: float) -> Entry | None:
+        entry = self._entries.get(token_sha(token))
+        return entry if entry is not None and now < entry.expires else None
+
+
+class Limiter:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.all: deque[float] = deque()
+        self.clients: dict[str, deque[float]] = {}
+        self.misses: dict[str, deque[float]] = {}
+        self.blocked: dict[str, float] = {}
+
+    @staticmethod
+    def _trim(times: deque, since: float) -> deque:
+        while times and times[0] <= since:
+            times.popleft()
+        return times
+
+    def allow(self, client: str) -> bool:
+        now = self.clock()
+        if self.blocked.get(client, 0) > now:
+            return False
+        self.blocked.pop(client, None)
+        if len(self.clients) >= CLIENTS and client not in self.clients:
+            self.clients = {k: v for k, v in self.clients.items() if self._trim(v, now - WINDOW)}
+            self.misses = {k: v for k, v in self.misses.items() if self._trim(v, now - MISS_WINDOW)}
+            self.blocked = {k: v for k, v in self.blocked.items() if v > now}
+            if len(self.clients) >= CLIENTS:
+                return False
+        mine = self._trim(self.clients.setdefault(client, deque()), now - WINDOW)
+        if len(mine) >= PER_CLIENT or len(self._trim(self.all, now - WINDOW)) >= PER_ALL:
+            return False
+        mine.append(now)
+        self.all.append(now)
+        return True
+
+    def miss(self, client: str) -> None:
+        now = self.clock()
+        times = self._trim(self.misses.setdefault(client, deque()), now - MISS_WINDOW)
+        times.append(now)
+        if len(times) >= MISSES:
+            self.blocked[client] = now + BLOCK
+            del self.misses[client]
+
+
+def _stamp(found: os.stat_result) -> tuple:
+    return found.st_ino, found.st_size, found.st_mtime_ns
+
+
+def _piece(path: str, offset: int) -> tuple[bytes, tuple]:
+    handle = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        stamp = _stamp(os.fstat(handle))
+        os.lseek(handle, offset, os.SEEK_SET)
+        return os.read(handle, CHUNK), stamp
+    finally:
+        os.close(handle)
+
+
+class App:
+    """`note(event)` gets id (or miss), address, status and bytes: never a path, a token or a header."""
+
+    def __init__(self, table: Table, note=None, limiter: Limiter | None = None, clock=time.time):
+        self.table, self.note, self.clock = table, note or (lambda event: None), clock
+        self.limiter = limiter or Limiter()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close"})
+            return
+        client = (scope.get("client") or ("?",))[0]
+        method = scope["method"]
+        if not self.limiter.allow(client):
+            return await self._say(send, method, client, 429, BUSY, [(b"retry-after", b"600")])
+        if method not in ("GET", "HEAD"):
+            self.limiter.miss(client)
+            return await self._say(send, method, client, 405, NO_METHOD, [(b"allow", b"GET, HEAD")])
+        found = PATH.fullmatch(scope.get("raw_path") or b"")
+        entry = None
+        if found and not scope.get("query_string"):
+            entry = self.table.find(found[1].decode("ascii"), self.clock())
+        first = None
+        if entry is not None:
+            try:
+                first = _piece(entry.path, 0)
+            except OSError:  # revoked a moment ago
+                entry = None
+        if entry is None:
+            self.limiter.miss(client)
+            return await self._say(send, method, client, 404, GONE)
+        data, stamp = first
+        size, sent = stamp[1], 0
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"text/html; charset=utf-8"), (b"content-length", str(size).encode()), *SAFE]})
+        try:
+            while method == "GET" and data:
+                sent += len(data)
+                await send({"type": "http.response.body", "body": data, "more_body": sent < size})
+                if sent >= size:
+                    return
+                if self.table.find(found[1].decode("ascii"), self.clock()) != entry:
+                    return  # revoked, stopped or over: the answer stays short and the connection closes
+                try:
+                    data, now = _piece(entry.path, sent)
+                except OSError:
+                    return
+                if now != stamp:
+                    return
+            if method == "HEAD" or size == 0:
+                await send({"type": "http.response.body", "body": b""})
+        finally:
+            self.note({"id": entry.id, "address": client, "status": 200, "bytes": sent, "method": method})
+
+    async def _say(self, send, method: str, client: str, status: int, words: bytes, extra: list = []):
+        await send({"type": "http.response.start", "status": status, "headers": [
+            (b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(words)).encode()),
+            *extra, *SAFE]})
+        await send({"type": "http.response.body", "body": b"" if method == "HEAD" else words})
+        self.note({"miss": True, "address": client, "status": status, "bytes": len(words)})

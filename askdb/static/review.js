@@ -1,29 +1,30 @@
 // 기준: the definitions answers follow, and the decisions a person still has to make.
 import { h, icon, fill, btn, busy, callout, codeBlock, copyText, dataTable, emptyState, errorCallout,
-  num, skeleton, toast, viewhead } from "./ui.js";
+  num, skeleton, toast } from "./ui.js";
+import { reviewHead, reviewTop } from "./evals.js";
 
 const WAREHOUSE = { reviewed: ["good", "확정"], draft: ["warn", "확인 필요"], broken: ["crit", "계산 오류"], inferred: ["", "자동 추정"] };
 const FILE = { draft: ["warn", "확인 필요"], reviewed: ["good", "확정"], rejected: ["", "사용 안 함"] };
 const DONE = { reviewed: "확정했습니다", rejected: "사용 안 함으로 바꿨습니다", draft: "확정을 취소했습니다" };
 
-let app, root, column, allTables = false;
+let app, root, column, top, allTables = false;
 let head = null, headFor = "";
 const open = new Set(), runs = new Map(), notes = new Map();
 
 export function init(given) {
   app = given;
-  column = h("div", { class: "column" });
+  column = h("div", { class: "pg-body" });
   root = document.getElementById("v-review");
-  root.append(h("div", { class: "scroll", tabindex: "-1" }, h("div", { class: "column" },
-    h("p", { class: "help" }, "AI가 답할 때 따르는 계산식과 표 연결입니다(검수). 확정한 것만 공식 정의로 씁니다."), column)));
+  top = reviewTop("AI가 답할 때 따르는 계산식과 표 연결입니다(검수). 확정한 것만 공식 정의로 씁니다.");
+  root.append(h("div", { class: "scroll pg", tabindex: "-1", role: "region", "aria-label": "기준 내용" }, h("div", { class: "column" }, top, column)));
 }
 
 // The header differs by mode and names the project in app mode: it is rebuilt when either changes.
 function paintHead() {
-  const wanted = `${app.state.mode} ${app.state.id}`;
+  const wanted = `${app.state.mode} ${app.state.id} ${app.advanced()}`;
   if (wanted === headFor) return;
   headFor = wanted;
-  const next = viewhead({ title: "기준" });
+  const next = reviewHead(app, "review");
   if (head) head.replaceWith(next);
   else root.prepend(next);
   head = next;
@@ -51,8 +52,13 @@ const chip = ([tone, word]) => h("span", { class: `chip ${tone}`.trim() },
 const copyPath = (key) => btn("파일 위치 복사", () => copyText(app.state.review.overrides.path, null),
   { kind: "small", glyph: "copy", attrs: { "data-key": key } });
 
-const group = (title, help, ...children) => h("div", { class: "group" }, h("h2", null, title),
+// The count of a group is a chip beside its heading ("표 한 줄의 의미" 9), not a part of the words.
+const group = (title, count, help, ...children) => h("section", { class: "group" },
+  h("h2", null, title, count != null && h("span", { class: "count", "aria-label": `${count}개` }, String(count))),
   help && h("p", { class: "help" }, help), children);
+
+// The items of one group are rows of one card, not a card each.
+const rowsCard = (items) => h("div", { class: "card rowcard" }, items);
 
 export function paint() {
   const { project, review: data, reviewError } = app.state;
@@ -67,7 +73,7 @@ export function paint() {
     h("p", null, "모든 변경 버튼은 파일을 고칠 때까지 사용할 수 없습니다."),
     codeBlock(data.overrides.error || ""),
   ], { head: "기준 파일을 읽을 수 없어 여기서는 바꿀 수 없습니다.", action: copyPath("path-error") });
-  const problems = data.problems.length > 0 && group(`고쳐야 할 문제 ${data.problems.length}`, null,
+  const problems = data.problems.length > 0 && group("고쳐야 할 문제", data.problems.length, null,
     data.problems.map((p) => callout("crit", h("p", { class: "message" }, p))));
 
   if (!data.warehouse) {
@@ -80,10 +86,10 @@ export function paint() {
   fill(column,
     syncing() && callout("info", h("p", null, "동기화 중에는 바꿀 수 없습니다.")),
     problems, fileError,
-    data.metrics.length > 0 && group(`계산식 ${data.metrics.length}`,
-      "매출·재구매율처럼 자주 묻는 숫자를 어떻게 계산할지 정합니다.", data.metrics.map(metricCard)),
-    data.joins.length > 0 && group(`표 연결 ${data.joins.length}`,
-      "서로 다른 표를 어떤 값으로 이을지 정합니다. 잘못 이으면 합계가 부풀 수 있습니다.", data.joins.map(joinCard)),
+    data.metrics.length > 0 && group("계산식", data.metrics.length,
+      "매출·재구매율처럼 자주 묻는 숫자를 어떻게 계산할지 정합니다.", rowsCard(data.metrics.map(metricCard))),
+    data.joins.length > 0 && group("표 연결", data.joins.length,
+      "서로 다른 표를 어떤 값으로 이을지 정합니다. 잘못 이으면 합계가 부풀 수 있습니다.", rowsCard(data.joins.map(joinCard))),
     data.tables.length > 0 && grains(data.tables),
     app.state.rules.length > 0 && rules(app.state.rules),
     nothing && emptyState({ glyph: "check", title: "확인할 기준이 없습니다",
@@ -150,19 +156,21 @@ function metricCard(metric) {
       open.add(`${key}:run`);
     }).then(paint);
   }, { kind: "quiet small", attrs: { "aria-expanded": String(open.has(`${key}:run`)), "data-key": `${key}:run` } });
-  return h("div", { class: "card item" },
+  // Line one: the name, the technical name, the state. Line two: the two quiet buttons. The actions that exist stand at the right.
+  return h("div", { class: "item" },
     notes.has(key) && h("div", null, note(key)),
     h("div", { class: "info" },
-      h("h3", null, metric.description || metric.name, status && chip(status),
+      h("h3", null, h("span", { class: "nm", title: metric.description || metric.name }, metric.description || metric.name),
+        metric.description && metric.description !== metric.name && h("span", { class: "tech", lang: "en", translate: "no", title: metric.name }, metric.name),
+        status && chip(status),
         broken && status?.[1] !== "계산 오류" && chip(WAREHOUSE.broken),
         pending(metric.file_status, metric.warehouse_status) && h("span", { class: "chip accent" }, "다음 동기화에 반영")),
-      h("p", { class: "mono tech", lang: "en", translate: "no" }, metric.name)),
+      h("div", { class: "more" }, preview, app.advanced() && toggle(`${key}:sql`, "계산식 보기", "계산식 닫기"))),
     actions("metrics", key, { name: metric.name }, choices),
     broken && callout("crit", metric.error && codeBlock(metric.error), { head: "이 계산식은 실행되지 않습니다." }),
-    h("div", { class: "more" }, preview, toggle(`${key}:sql`, "계산식 보기", "계산식 닫기")),
     open.has(`${key}:run`) && run && h("div", null, run.error ? errorCallout(run.error, "실행하지 못했습니다.")
       : dataTable(run, { first: 8, key: `${key}:table`, label: `${metric.name} 결과` })),
-    open.has(`${key}:sql`) && h("div", null, codeBlock(metric.sql || "", { lang: "sql", key: `${key}:copy` })));
+    app.advanced() && open.has(`${key}:sql`) && h("div", null, codeBlock(metric.sql || "", { lang: "sql", key: `${key}:copy` })));
 }
 
 function sentence(relationship, left, right) {
@@ -187,39 +195,48 @@ function joinCard(join) {
   const choices = join.file_status === null ? [["맞아요", "reviewed", "primary"], ["틀려요", "rejected"]]
     : join.file_status === "rejected" ? [["맞아요", "reviewed"]]
       : join.file_status === "reviewed" ? [["틀려요", "rejected"]] : [["맞아요", "reviewed", "primary"], ["틀려요", "rejected"]];
+  // The confidence: a meter and its number at the right; the words that say what it counts are its label.
   let match = null;
   if (join.match_ratio !== null) {
     const fillBar = h("i");
     fillBar.style.width = `${Math.min(100, join.match_ratio * 100)}%`;
-    match = h("p", { class: "small" },
+    const percent = Math.floor(join.match_ratio * 1000) / 10;
+    const says = `'${left}'의 ${column_} 중 '${right}'에 있는 비율`;
+    match = h("span", { class: "match", title: says },
       h("span", { class: join.match_ratio >= 0.95 ? "meter" : "meter warn", "aria-hidden": "true" }, fillBar),
-      `'${left}'의 ${column_} 중 ${Math.floor(join.match_ratio * 1000) / 10}%가 '${right}'에 있습니다`);
+      h("b", { class: "num" }, `${percent}%`),
+      h("span", { class: "sr" }, ` ${says}`));
   }
-  return h("div", { class: "card item" },
+  return h("div", { class: "item" },
     notes.has(key) && h("div", null, note(key)),
     h("div", { class: "info" },
-      h("h3", null, `${left} → ${right}`, chip(status),
-        pending(join.file_status, join.warehouse_status) && h("span", { class: "chip accent" }, "다음 동기화에 반영"))),
-    actions("joins", key, { left: join.left, right: join.right }, choices),
-    h("p", { class: "small" }, sentence(join.relationship, left, right)),
-    match,
-    h("p", { class: "mono tech", lang: "en", translate: "no" }, `${join.left} = ${join.right}`));
+      h("h3", null, h("span", { class: "nm", title: `${left} → ${right}` }, `${left} → ${right}`),
+        h("span", { class: "tech", lang: "en", translate: "no", title: `${join.left} = ${join.right}` }, `${join.left} = ${join.right}`), chip(status),
+        pending(join.file_status, join.warehouse_status) && h("span", { class: "chip accent" }, "다음 동기화에 반영")),
+      h("p", { class: "def" }, sentence(join.relationship, left, right))),
+    (match || choices.length > 0) && h("div", { class: "side" }, match, actions("joins", key, { left: join.left, right: join.right }, choices)));
 }
 
 function grains(tables) {
   const shown = allTables ? tables : tables.slice(0, 10);
-  const result = { columns: ["표", "표 이름", "한 줄의 의미", "행 수"],
-    rows: shown.map((t) => [app.friendly(t.table), t.table, t.grain || "", t.rows]) };
-  return group(`표 한 줄의 의미 ${tables.length}`, "아직 사람이 확인하지 않은 표입니다.",
-    dataTable(result, { key: "grains", label: "표 한 줄의 의미", footer: false }),
+  return group("표 한 줄의 의미", tables.length, "아직 사람이 확인하지 않은 표입니다.",
+    rowsCard(shown.map(grainRow)),
     h("div", { class: "row" },
       tables.length > 10 && btn(allTables ? "접기" : "모두 보기", () => { allTables = !allTables; paint(); },
         { kind: "quiet small", attrs: { "data-key": "all-tables" } }),
       h("p", { class: "help grow" }, "틀린 곳은 기준 파일의 tables 항목에서 고칩니다."), copyPath("path-tables")));
 }
 
+// One table: its name, the technical name, what one row of it means, and the number of rows.
+const grainRow = (t) => h("div", { class: "item" },
+  h("div", { class: "info" },
+    h("h3", null, h("span", { class: "nm", title: app.friendly(t.table) }, app.friendly(t.table)),
+      h("span", { class: "tech", lang: "en", translate: "no", title: t.table }, t.table)),
+    h("p", { class: t.grain ? "def" : "def muted" }, t.grain ? `한 줄의 의미: ${t.grain}` : "한 줄의 의미: 미확인")),
+  h("div", { class: "side" }, h("span", { class: "rows num" }, `${num(t.rows)}행`)));
+
 function rules(list) {
-  return group(`규칙 ${num(list.length)}`, "AI가 모든 답에서 지키는 문장입니다.",
-    h("div", { class: "card pad" }, h("ul", null, list.map((text) => h("li", null, text)))),
+  return group("규칙", num(list.length), "AI가 모든 답에서 지키는 문장입니다.",
+    h("div", { class: "card pad rules" }, h("ul", null, list.map((text) => h("li", null, text)))),
     h("div", { class: "row" }, h("p", { class: "help grow" }, "기준 파일의 rules 항목에서 고칩니다."), copyPath("path-rules")));
 }

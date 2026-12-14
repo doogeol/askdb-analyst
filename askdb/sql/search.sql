@@ -8,14 +8,9 @@ CREATE MACRO docs.tokenize(t) AS list_concat(
                        ELSE list_transform(range(1, length(w)), lambda i: substr(w, i, 2)) END))
 );
 
-CREATE TABLE docs.terms AS
-SELECT term, chunk_id, count(*) AS tf
-FROM (SELECT chunk_id, unnest(docs.tokenize(path || ' ' || content)) AS term FROM docs.chunks)
-GROUP BY term, chunk_id;
-
-CREATE TABLE docs.idf AS
-SELECT term, ln(1 + (SELECT count(*) FROM docs.chunks) / count(*)) AS idf
-FROM docs.terms GROUP BY term;
+-- 색인 두 표는 model.index_chunks 가 채운다 (전체 빌드와 빠른 동기화가 같은 문장을 쓴다).
+CREATE TABLE docs.terms (term VARCHAR, chunk_id BIGINT, tf BIGINT);
+CREATE TABLE docs.idf (term VARCHAR, idf DOUBLE);
 
 -- 사용: SELECT * FROM docs.search('환불 정책') LIMIT 5
 CREATE MACRO docs.search(query) AS TABLE
@@ -27,3 +22,9 @@ JOIN docs.idf i USING (term)
 JOIN docs.chunks c USING (chunk_id)
 GROUP BY ALL
 ORDER BY score DESC;
+
+-- 사용: SELECT * FROM docs.wiki('순매출') LIMIT 5
+CREATE MACRO docs.wiki(query) AS TABLE
+SELECT p.title, p.kind, p.status, p.stale, s.path, s.score, s.content
+FROM docs.search(query) s JOIN agents.wiki_pages p ON s.source = 'wiki' AND s.path = p.path
+ORDER BY s.score DESC;

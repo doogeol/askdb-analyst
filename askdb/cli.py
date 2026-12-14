@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
+import signal
 import sys
+import unicodedata
 from pathlib import Path
 
-from . import backends, evals, osdep, sources
+from . import backends, direct, evals, location, osdep, sources
 from .config import Project
 from .db import QueryError, run_query
 
@@ -42,6 +46,99 @@ def review(project: Project) -> None:
     print(f"\n확정하려면 {project.overrides} 에 status: reviewed 로 적고 다시 sync 하세요.")
 
 
+def wiki_command(project: Project, args) -> None:
+    from . import model, wiki, wiki_build
+
+    try:
+        if args.action == "set":
+            rel = args.path.removeprefix("wiki/")
+            folder, _, name = rel.removesuffix(".md").partition("/")
+            action = {"reviewed": "review", "draft": "unreview", "rejected": "reject"}[args.status]
+            wiki.act(project, folder, name, action, None)
+            wiki.index(project)
+            print(f"{rel}: {args.status}")
+            return
+        wiki_build.refuse(project)
+        if args.action == "plan":
+            data = wiki_build.gather(project)
+            found = wiki_build.plan(project, data)
+            for item in wiki_build.scope(project, data):
+                mark = "x" if item["selected"] else " "
+                print(f"[{mark}] {item['source']}: 문서 {item['documents']}개")
+            print(f"문서 {found['documents']}개 · 부분 {found['parts']}개 (이미 읽음 {found['cached']}) · "
+                  f"모델 호출 약 {found['calls']}회. 아무것도 보내지 않았습니다.")
+            return
+        _, choice, _ = backends.current()
+        given = {"sources": args.source, "minutes": args.minutes, "max_calls": args.max_calls}
+
+        def emit(event: dict) -> None:
+            print(" ".join(str(event[key]) for key in ("stage", "done", "total", "item") if event[key] != ""),
+                  flush=True)
+
+        result = asyncio.run(wiki_build.build(project, choice, given, emit))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("error"):
+            sys.exit(result["error"])
+    except (wiki.WikiError, backends.BackendError, model.Busy) as exc:
+        sys.exit(str(exc))
+
+
+@contextlib.contextmanager
+def stoppable():
+    """The server stops a job with SIGTERM (SIGBREAK on Windows): it raises `repo_sync.Stopped` in the
+    main thread, so that the `finally` blocks run (git is started in its own session, the server's
+    kill of the process group does not reach it). The old handlers come back afterwards."""
+    from . import repo_sync
+
+    def stop(signum, frame):
+        raise repo_sync.Stopped()
+
+    handled = {}
+    for name in ("SIGBREAK",) if osdep.WINDOWS else ("SIGTERM",):
+        number = getattr(signal, name, None)
+        if number is not None:
+            with contextlib.suppress(ValueError):  # not the main thread
+                handled[number] = signal.signal(number, stop)
+    try:
+        yield
+    finally:
+        for number, old in handled.items():
+            with contextlib.suppress(ValueError, TypeError):
+                signal.signal(number, old)
+
+
+def repo_command(project: Project, args) -> None:
+    from . import repo_sync
+
+    entry = next((s for s in project.load().get("sources", []) if s.get("name") == args.source), None)
+    if entry is None:
+        sys.exit(f"자료를 찾지 못했습니다: {args.source}")
+
+    def emit(event: dict) -> None:
+        print(json.dumps({"stage": "repo", **event}, ensure_ascii=False), flush=True)
+
+    try:
+        with stoppable():  # the job writes "stopped" and exits
+            stats = repo_sync.run(project, entry, progress=emit if args.progress else None, reset=args.reset)
+    except repo_sync.Stopped:
+        sys.exit(repo_sync.STOPPED)
+    except (repo_sync.Busy, repo_sync.NeedsReset, ValueError) as exc:
+        sys.exit(str(exc))
+    except repo_sync.JobError as exc:
+        sys.exit(exc.message)  # the classified sentence only: never git's own text
+    if args.progress:
+        print(json.dumps({"stage": "done", "stats": stats}, ensure_ascii=False), flush=True)
+    else:
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+def minutes(text: str) -> int:
+    value = int(text)
+    if not 5 <= value <= 600:
+        raise argparse.ArgumentTypeError("5에서 600 사이의 분이어야 합니다.")
+    return value
+
+
 def settings_command(backend: str | None, model: str | None) -> None:
     try:
         changes = {}
@@ -58,6 +155,334 @@ def settings_command(backend: str | None, model: str | None) -> None:
         print(backends.describe_settings())
     except (ValueError, backends.BackendError) as exc:
         sys.exit(str(exc))
+
+
+def data_show(as_json: bool) -> None:
+    place = location.resolve(None, osdep.frozen())
+    data, error = location.read()
+    default = location.default_workspace(osdep.frozen())
+    backup = data["backup"]["folder"] or str(place.path / "_backups")
+    if as_json:
+        print(json.dumps({"workspace": str(place.path), "origin": place.origin, "how": place.how, "state": place.state,
+                          "problem": place.detail.get("problem"), "default": str(default), "backup_folder": backup,
+                          "keep": data["backup"]["keep"], "previous": data["previous"], "move": data["move"],
+                          "error": error}, ensure_ascii=False, indent=2))
+        return
+    tilde = backends.tilde
+    print(f"저장 위치: {tilde(str(place.path))}\n지정 방식: {place.how}")
+    if not place.usable:
+        print(f"상태: 사용할 수 없음 ({place.state}) {place.detail.get('problem') or place.detail.get('to') or ''}".rstrip())
+    print(f"기본 위치: {tilde(str(default))}\n백업 폴더: {tilde(backup)}")
+    if data["previous"]:
+        print(f"이전 위치: {tilde(str(data['previous'].get('path')))}")
+    if data["move"]:
+        print(f"끝나지 않은 이동: {tilde(str(data['move'].get('from')))} -> {tilde(str(data['move'].get('to')))}")
+    if error:
+        print(error)
+
+
+def data_set_backup(folder: str | None, backup_default: bool, keep: int | None) -> None:
+    """`data set --backup-folder <폴더> | --backup-default [--keep N]`: through the same check as the
+    screen. It is per computer and read afresh by a running askdb, so no lock is taken."""
+    current = location.resolve(None, osdep.frozen())
+    where = current.path if current.usable and current.path.is_dir() else None
+    path = (None if backup_default else os.path.abspath(os.path.expanduser(folder)) if folder
+            else location.UNCHANGED)  # `--keep` alone leaves the folder
+    try:
+        report, saved = location.set_backup(path, keep, where)
+    except (ValueError, location.LocationError) as exc:
+        sys.exit(str(exc))
+    if saved is None:
+        for item in report["problems"]:
+            print(f"안 됩니다: {item['text']}")
+        sys.exit(1)
+    for item in (report or {"warnings": []})["warnings"]:
+        print(f"- {item['text']}")
+    shown = backends.tilde(saved["folder"]) if saved["folder"] else f"{backends.tilde(str(current.path))}{os.sep}_backups (기본)"
+    print(f"백업 폴더: {shown}\n자동 백업은 최근 {saved['keep']}개를 남깁니다.\n"
+          "지금 있는 백업은 옮기지 않습니다. 이전 폴더에 그대로 있습니다.")
+
+
+def data_set(folder: str | None, use_default: bool, yes: bool, backup_folder: str | None = None,
+             backup_default: bool = False, keep: int | None = None) -> None:
+    if backup_folder or backup_default or keep is not None:
+        if folder or use_default or (backup_folder and backup_default):
+            sys.exit("백업 폴더 설정은 저장 위치 인자와 함께 쓸 수 없습니다. --backup-folder 와 --backup-default 도 하나만 쓰세요.")
+        return data_set_backup(backup_folder, backup_default, keep)
+    if bool(folder) == use_default:
+        sys.exit("저장 위치로 쓸 폴더를 하나 지정하거나 --default 를 쓰세요.")
+    current = location.resolve(None, osdep.frozen())
+    handle = None
+    if current.usable and current.path.is_dir():  # the running askdb holds this; changing it under it is refused
+        try:
+            handle = location.hold(current.path)
+        except location.Held:
+            sys.exit("askdb가 실행 중입니다. 끄고 다시 실행하세요.")
+    try:
+        if use_default:
+            location.use_default(current.path if current.origin == "saved" else None)
+            print(f"기본 위치로 바꿨습니다: {backends.tilde(str(location.default_workspace(osdep.frozen())))}")
+        else:
+            # A terminal user types a path relative to the current folder; `check` wants a whole one.
+            report = location.check(os.path.abspath(os.path.expanduser(folder)), "use",
+                                    current.path if current.path.is_dir() else None, create=True)
+            for item in report["problems"]:
+                print(f"안 됩니다: {item['text']}")
+            if report["problems"]:
+                if report["suggestion"]:
+                    print(f"제안: {backends.tilde(report['suggestion'])}")
+                sys.exit(1)
+            asked = [item for item in report["warnings"] if not item["info"]]
+            for item in report["warnings"]:
+                print(f"{'!' if not item['info'] else '-'} {item['text']}")
+            if asked and not yes:
+                if not sys.stdin.isatty() or input("위 내용을 알고 계속할까요? [y/N] ").strip().lower() != "y":
+                    sys.exit("경고를 확인하지 않아 중단합니다. 확인했다면 --yes 를 붙여 다시 실행하세요.")
+            where = Path(report["path"])
+            place = location.prepare(location.Place(where, "saved", "new" if not where.exists() else "ok"))
+            location.remember(place.path, place.id)
+            print(f"저장 위치를 바꿨습니다: {backends.tilde(str(place.path))}\n"
+                  "지금 데이터는 옮기지 않았습니다. 다음에 askdb 를 실행할 때부터 이 폴더를 씁니다.")
+        pinned = os.environ.get("ASKDB_DATA_DIR", "").strip()
+        if pinned:
+            print(f"환경 변수 ASKDB_DATA_DIR 가 설정되어 있어, askdb 를 실행하면 그 값이 먼저 쓰입니다: {backends.tilde(pinned)}")
+    except location.LocationError as exc:
+        sys.exit(str(exc))
+    finally:
+        if handle is not None:
+            location.release(handle)
+
+
+RUNNING = "askdb가 실행 중입니다. 끄고 다시 실행하세요."
+PROGRESS_EVERY = 2.0  # seconds between two progress lines in one phase
+PHASES = {"preflight": "확인", "copying": "복사", "verifying": "대조", "switching": "전환"}
+
+
+def hold_workspace(folder: Path):
+    """The `.askdb.lock` of the current workspace for the length of a command; None when there is no folder."""
+    if not folder.is_dir():
+        return None
+    try:
+        return location.hold(folder)
+    except location.Held:
+        sys.exit(RUNNING)
+
+
+def progress_line(state: dict) -> str:
+    text = PHASES.get(state["phase"], state["phase"])
+    if state["phase"] in ("copying", "verifying") and state["files"]:
+        text += (f" {state['files_done']:,} / {state['files']:,}개 · "
+                 f"{location.size(state['bytes_done'])} / {location.size(state['bytes'])}")
+    if state.get("current"):
+        text += f" · {state['current']}"
+    return text
+
+
+class Progress(dict):
+    """The state `move.run` fills; prints one line whenever the phase changes."""
+
+    shown = None
+
+    def note(self) -> None:
+        if self["phase"] != self.shown and self["phase"] in PHASES:
+            self.shown = self["phase"]
+            print(progress_line(self), flush=True)
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        if key == "phase":
+            self.note()
+
+    def update(self, *args, **fields) -> None:
+        super().update(*args, **fields)
+        self.note()
+
+
+def data_move(folder: str, skip_derived: bool, yes: bool) -> None:
+    import threading
+    import time
+
+    from . import move
+
+    if os.environ.get("ASKDB_DATA_DIR", "").strip():
+        sys.exit("환경 변수 ASKDB_DATA_DIR 로 저장 위치가 지정되어 있어 옮길 수 없습니다. 환경 변수를 지운 뒤 다시 실행하세요.")
+    current = location.resolve(None, osdep.frozen())
+    if not current.usable or not current.path.is_dir():
+        sys.exit(f"지금 저장 위치를 쓸 수 없어 옮길 수 없습니다 ({current.state}). `askdb data recover` 를 확인하세요.")
+    handle = hold_workspace(current.path)
+    locks = None
+    try:
+        found = move.plan(current.path, skip_derived)
+        print(f"옮길 것: 파일 {len(found.files):,}개, {location.size(found.bytes)}")
+        wanted = os.path.abspath(os.path.expanduser(folder))
+        report = location.check(wanted, "move", current.path, False, found.bytes)
+        for item in report["problems"]:
+            print(f"안 됩니다: {item['text']}")
+        if report["problems"]:
+            if report["suggestion"]:
+                print(f"제안: {backends.tilde(report['suggestion'])}")
+            sys.exit(1)
+        asked = [item for item in report["warnings"] if not item["info"]]
+        for item in report["warnings"]:
+            print(f"{'!' if not item['info'] else '-'} {item['text']}")
+        if asked and not yes:
+            if not sys.stdin.isatty() or input("위 내용을 알고 계속할까요? [y/N] ").strip().lower() != "y":
+                sys.exit("경고를 확인하지 않아 중단합니다. 확인했다면 --yes 를 붙여 다시 실행하세요.")
+        missing = not os.path.lexists(wanted)
+        report = location.check(wanted, "move", current.path, True, found.bytes)  # now the missing level is made
+        if missing and not report["problems"] and os.path.isdir(report["path"]):
+            with contextlib.suppress(OSError):
+                os.rmdir(report["path"])  # made only for the probe: `move.begin` makes it again, and so a rollback may remove it
+        for item in report["problems"]:
+            print(f"안 됩니다: {item['text']}")
+        if report["problems"]:
+            sys.exit(1)
+        try:
+            locks = move.hold_projects(current.path)
+        except move.MoveError as exc:
+            sys.exit(exc.message)
+        state, cancel = Progress(move.new_state()), threading.Event()
+        worker = threading.Thread(target=move.run, args=(current.path, Path(report["path"]), skip_derived, state, cancel),
+                                  name="askdb-move", daemon=True)
+        worker.start()
+        when = time.monotonic()
+        while worker.is_alive():
+            try:
+                worker.join(0.25)
+            except KeyboardInterrupt:
+                cancel.set()
+                print("취소하는 중입니다. 기다려 주세요.", flush=True)
+                continue
+            now = time.monotonic()
+            if now - when >= PROGRESS_EVERY:  # the line of a phase change was printed by `Progress`
+                when = now
+                print(progress_line(state), flush=True)
+        worker.join()
+    finally:
+        if locks is not None:
+            locks.close()
+        if handle is not None:
+            location.release(handle)
+    for line in state["report"].get("warnings", []):
+        print(f"! {line}")
+    if state["phase"] == "done":
+        print(f"옮겼습니다. 새 위치: {backends.tilde(state['to'])}\n"
+              f"파일 {state['files']:,}개를 대조했습니다. 이전 폴더는 그대로 있습니다: {backends.tilde(state['from'])}\n"
+              "새 위치에서 확인한 뒤 지울 수 있습니다. 바로가기나 스크립트에 폴더를 적어 두었다면 새 위치로 바꾸세요.")
+        return
+    if state["phase"] not in ("failed", "cancelled"):  # the worker died without an answer
+        sys.exit("옮기다가 멈췄습니다. `askdb data recover` 로 끝나지 않은 이동을 확인하세요.")
+    if location.tombstone(Path(state["from"])) is not None:  # past the point of no return: the next start finishes
+        sys.exit(f"{state['error'] or ''} `askdb data show` 로 확인하세요.".strip())
+    print(f"옮기지 못했습니다. 원래 위치 그대로입니다. {state['error'] or ''}".rstrip())
+    cleanup = state["cleanup"]
+    if cleanup is not None:
+        if cleanup["ok"]:
+            print("새 위치에 복사하던 파일은 지웠습니다.")
+        else:
+            print(f"지우지 못한 파일이 있습니다: {', '.join(cleanup['left'])}")
+    sys.exit(1)
+
+
+def data_recover(rollback: bool, revive: str | None) -> None:
+    from . import move
+
+    current = location.resolve(None, osdep.frozen())
+    handle = hold_workspace(current.path)
+    try:
+        pending = move.recover(holding=True)
+        if pending is None:
+            print("끝나지 않은 이동이 없습니다.")
+            return
+        if pending["state"] == "incoming":
+            there = pending["move"]
+            print(f"옮기다가 끝나지 않았습니다: {backends.tilde(there['from'])} -> {backends.tilde(there['to'])}")
+            if not rollback:
+                sys.exit("취소하고 원래대로 되돌리려면 `askdb data recover --rollback` 을 실행하세요.")
+            result = move.rollback(Path(there["to"]), there["id"])
+            print("취소하고 원래대로 되돌렸습니다." + ("" if result["ok"] else
+                                                      f" 지우지 못한 파일이 있습니다: {', '.join(result['left'])}"))
+            if not result["ok"]:
+                sys.exit(1)
+            return
+        print(f"옮긴 위치를 찾을 수 없습니다: {backends.tilde(pending['to'])}")
+        if not revive:
+            sys.exit(f"이전 위치로 되돌리려면 `askdb data recover --revive {pending['path']}` 를 실행하세요.")
+        report = location.check(os.path.abspath(os.path.expanduser(revive)), "scan", None)
+        if report["problems"]:
+            sys.exit(report["problems"][0]["text"])
+        if os.path.normcase(report["path"]) != os.path.normcase(str(Path(pending["path"]).resolve())):
+            sys.exit(f"되돌릴 수 있는 폴더는 {pending['path']} 입니다.")
+        try:
+            move.revive(Path(report["path"]))
+        except (move.MoveError, location.LocationError) as exc:
+            sys.exit(getattr(exc, "message", str(exc)))
+        print(f"이전 위치로 되돌렸습니다: {backends.tilde(report['path'])}")
+    finally:
+        if handle is not None:
+            location.release(handle)
+
+
+def data_command(args) -> None:
+    if args.action == "show":
+        data_show(args.json)
+    elif args.action == "move":
+        data_move(args.folder, args.skip_derived, args.yes)
+    elif args.action == "recover":
+        data_recover(args.rollback, args.revive)
+    else:
+        data_set(args.folder, args.default, args.yes, args.backup_folder, args.backup_default, args.keep)
+
+
+def export_command(project: Project, args) -> None:
+    """`askdb export <프로젝트> <폴더>`: a project bundle in `folder` (design §7.1). The folder passes
+    `location.check` with the purpose "export" here and once more inside `backup.create`."""
+    from . import backup
+
+    if not project.config_path.is_file():
+        sys.exit(f"프로젝트가 아닙니다: {project.root}")
+    report = location.check(os.path.abspath(os.path.expanduser(args.folder)), "export", project.root.parent)
+    for item in report["problems"]:
+        print(f"안 됩니다: {item['text']}")
+    if report["problems"]:
+        sys.exit(1)
+    options = {name for name in backup.EXPORT_OPTIONS if not getattr(args, f"no_{name}")}
+    try:
+        path = backup.create(project, "export", args.reports, options, Path(report["path"]))
+    except (backup.BackupError, OSError) as exc:
+        sys.exit(f"내보내지 못했습니다. {backup.describe(exc)}")
+    print(f"내보냈습니다: {backends.tilde(str(path))} ({location.size(path.stat().st_size)})")
+    print("API 키와 AI 연결 설정은 들어가지 않습니다. 새 PC에서 다시 연결하세요.\n"
+          "폴더 자료는 원본이 들어가지 않습니다. 새 PC에서 폴더를 다시 연결합니다.")
+
+
+def import_command(args) -> None:
+    """`askdb import <zip 파일> --name <새 이름> [작업 공간]`: a backup or bundle becomes a new project.
+    The zip's folder is read through `location.check` (purpose "scan") and the file is taken from its
+    listing, as the screen does; nothing here joins a name into a path."""
+    from . import backup
+
+    given = Path(os.path.abspath(os.path.expanduser(args.zip)))
+    report = location.check(str(given.parent), "scan", None)
+    if report["problems"]:
+        sys.exit(report["problems"][0]["text"])
+    folder = Path(report["path"])
+    place = location.resolve(Path(args.workspace) if args.workspace else None, osdep.frozen())
+    if not place.usable:
+        sys.exit(f"이 작업 공간을 쓸 수 없습니다 ({place.state}) {place.detail.get('problem') or place.detail.get('to') or ''}".rstrip())
+    name = unicodedata.normalize("NFC", args.name.strip())
+    try:
+        if not any(item["file"] == given.name for item, _ in backup.scan(folder)):
+            sys.exit(f"이 폴더에서 askdb 백업 파일을 찾지 못했습니다: {given.name} (파일 이름은 만든 그대로 두세요)")
+        place = location.prepare(place)
+        listed = backup.restore(place.path, given.name, name, folder)
+    except (backup.BackupError, OSError) as exc:
+        sys.exit(f"가져오지 못했습니다. {backup.describe(exc)}")
+    print(f"가져왔습니다: {name} ({backends.tilde(str(place.path / name))})")
+    if listed:
+        print(f"폴더 자료 {listed}개를 이 PC의 폴더에 연결하세요. 화면의 자료에서 `자료 폴더 다시 연결`을 여세요.")
+    else:
+        print("동기화하면 질문할 수 있습니다.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -77,13 +502,24 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--exclude", action="append", help="제외할 파일 패턴(반복 가능)")
     p.add_argument("--include", action="append", help="이 패턴의 파일만 적재(반복 가능)")
     p.add_argument("--no-verify", action="store_true", help="GitHub 저장소·웹사이트 접근 확인 생략")
+    p.add_argument("--no-analytics", action="store_true",
+                   help="저장소의 기본 브랜치만 읽기 (모든 브랜치·전체 이력 분석을 켜지 않음)")
     pages = p.add_mutually_exclusive_group()
     pages.add_argument("--max-pages", type=int, help="웹사이트에서 모을 최대 페이지 수 (1~500, 기본 50)")
     pages.add_argument("--single", dest="max_pages", action="store_const", const=1, help="웹사이트의 이 페이지만")
     p = command("sync", "대상을 웨어하우스로 복제·정제")
     p.add_argument("--no-pull", action="store_true")
+    p.add_argument("--quick", action="store_true",
+                   help="새로 올린 파일만 빠르게 읽기 (가능하지 않으면 전체 동기화, pull 없음)")
     p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
     p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
+    p.add_argument("--keep-if-source-fails", action="store_true", help="실패한 소스가 있으면 기존 웨어하우스 유지")
+    p.add_argument("--publish", action="store_true",
+                   help="저장소 분석 자료의 새 스냅샷을 웨어하우스에 반영(전체 빌드 없음)")
+    p = command("repo", "저장소 분석 자료 받기(모든 브랜치·전체 이력)")
+    p.add_argument("--source", required=True, help="project.yaml 의 자료 이름")
+    p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
+    p.add_argument("--reset", action="store_true", help="설정이 바뀐 경우 캐시를 지우고 다시 받기")
     command("review", "사람이 검수할 항목 보기")
     p = command("sql", "읽기 전용 SQL 실행")
     p.add_argument("query")
@@ -92,22 +528,87 @@ def main(argv: list[str] | None = None) -> None:
     command("chat", "대화형 질문")
     p = command("mcp", "MCP 서버(stdio) 실행")
     p.add_argument("--trace", metavar="FILE", help=argparse.SUPPRESS)
+    p.add_argument("--hello", action="store_true", help=argparse.SUPPRESS)
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
+    actions = sub.add_parser("wiki", help="문서에서 위키 만들기").add_subparsers(dest="action", required=True)
+    for action, help_text in (("plan", "읽을 문서와 필요한 모델 호출 수 (아무것도 보내지 않음)"),
+                              ("build", "위키 만들기"), ("set", "문서의 상태 바꾸기")):
+        p = actions.add_parser(action, help=help_text)
+        p.add_argument("project", help="프로젝트 폴더")
+        if action == "build":
+            p.add_argument("--minutes", type=minutes, help="시간 한도 (5~600, 없으면 끝까지)")
+            p.add_argument("--max-calls", type=int, help="모델 호출 한도 (0 이면 캐시로 파일·색인만 다시 만듦)")
+            p.add_argument("--source", action="append", help="이 자료만 읽기 (반복 가능)")
+        if action == "set":
+            p.add_argument("path", help="wiki 아래의 경로, 예: terms/순매출.md")
+            p.add_argument("status", choices=["reviewed", "draft", "rejected"])
     p = sub.add_parser("web", help="웹 화면 실행 (이 컴퓨터에서만 접속)")
-    p.add_argument("workspace", nargs="?", default="projects", help="프로젝트들의 상위 폴더")
+    p.add_argument("workspace", nargs="?", default=None,
+                   help="프로젝트들의 상위 폴더 (없으면 설정에서 고른 위치, 그것도 없으면 기본 위치)")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
     p.add_argument("--window", choices=["app", "browser"], default="browser",
                    help="여는 방식: app 은 Edge·Chrome 의 전용 창 (ASKDB_WINDOW 가 있으면 그 값)")
+    p.add_argument("--control-stdio", action="store_true", help=argparse.SUPPRESS)  # the desktop app's child
+    p = sub.add_parser("app", help="데스크톱 앱 창 실행 (pip install \"askdb[desktop]\")")
+    p.add_argument("--login", action="store_true", help=argparse.SUPPRESS)  # started at sign-in
+    actions = sub.add_parser("remote", help="이 서버의 askdb (데스크톱 앱이 ssh 로 씁니다)").add_subparsers(
+        dest="action", required=True)
+    p = actions.add_parser("attach", help="연결: 없으면 시작하고 앱과 이어 줍니다")
+    p.add_argument("--protocol", type=int, default=1)
+    p = actions.add_parser("serve", help=argparse.SUPPRESS)
+    p.add_argument("--idle-exit", type=float, default=10.0, help="창도 작업도 없이 이 분이 지나면 끝냅니다")
+    actions.add_parser("status", help="실행 중인지 보기")
+    p = actions.add_parser("stop", help="끄기")
+    p.add_argument("--force", action="store_true", help="작업 중이어도 끄기")
+    p = actions.add_parser("ticket", help="앱 없이 브라우저로 열 주소 만들기")
+    p.add_argument("--front", type=int, required=True, help="PC 에서 ssh -L 에 쓰는 포트")
+    p = actions.add_parser("set-data", help="프로젝트 저장 위치 바꾸기 (askdb 를 끈 상태에서)")
+    p.add_argument("folder", help="새 저장 위치")
+    p = sub.add_parser("data", help="프로젝트 저장 위치 보기·바꾸기")
+    actions = p.add_subparsers(dest="action", required=True)
+    p = actions.add_parser("show", help="저장 위치와 정해진 방식 보기")
+    p.add_argument("--json", action="store_true", help="JSON 으로 출력")
+    p = actions.add_parser("set", help="옮기지 않고 저장 위치만 바꾸기 (askdb 를 끈 상태에서)")
+    p.add_argument("folder", nargs="?", help="새 저장 위치 (전체 경로 또는 현재 폴더 기준)")
+    p.add_argument("--default", action="store_true", help="기본 위치로 되돌리기")
+    p.add_argument("--yes", action="store_true", help="경고를 확인했다고 보고 계속")
+    p.add_argument("--backup-folder", metavar="폴더", help="백업을 둘 폴더 (askdb 가 켜져 있어도 됩니다)")
+    p.add_argument("--backup-default", action="store_true", help="백업 폴더를 기본(저장 위치의 _backups)으로")
+    p.add_argument("--keep", type=int, metavar="N", help="자동 백업을 최근 N개(1~30) 남기기")
+    p = actions.add_parser("move", help="데이터를 새 위치로 옮기기: 복사, 대조, 전환 (askdb 를 끈 상태에서)")
+    p.add_argument("folder", help="새 저장 위치 (전체 경로 또는 현재 폴더 기준)")
+    p.add_argument("--skip-derived", action="store_true", help="받아 온 사본(저장소·웹사이트)과 분석 DB는 옮기지 않기")
+    p.add_argument("--yes", action="store_true", help="경고를 확인했다고 보고 계속")
+    p = actions.add_parser("recover", help="끝나지 않은 이동을 확인하고 되돌리기")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--rollback", action="store_true", help="복사하던 것을 지우고 원래대로")
+    mode.add_argument("--revive", metavar="폴더", help="옮긴 위치를 잃었을 때 이전 폴더를 다시 저장 위치로")
+    p = command("export", "프로젝트를 다른 PC로 옮기는 파일(zip)로 내보내기")
+    p.add_argument("folder", help="zip 파일을 만들 폴더")
+    p.add_argument("--no-chats", action="store_true", help="대화를 넣지 않기")
+    p.add_argument("--no-uploads", action="store_true", help="올린 파일을 넣지 않기")
+    p.add_argument("--no-wiki", action="store_true", help="위키를 넣지 않기")
+    p.add_argument("--reports", action="store_true", help="리포트 파일(artifacts)도 넣기")
+    given = argparse.ArgumentParser(add_help=False)  # `import` takes its folder after `--name`: parsed apart, below
+    given.add_argument("zip", help="askdb가 만든 zip 파일")
+    given.add_argument("--name", required=True, help="새 프로젝트 이름")
+    given.add_argument("workspace", nargs="?", default=None, help="프로젝트들의 상위 폴더 (없으면 설정한 위치, 그것도 없으면 기본 위치)")
+    sub.add_parser("import", parents=[given], help="내보낸 파일(zip)이나 백업을 새 프로젝트로 가져오기")
     p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")
     p.add_argument("--no-model", action="store_true", help="모델에 아무것도 보내지 않음")
     p.add_argument("--output", metavar="FILE", help="결과를 UTF-8 파일로 저장 (Windows PowerShell 에서 권장)")
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
-    args = parser.parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    if words[:1] == ["import"]:  # argparse would not let the folder follow the option of a sub-command
+        args = argparse.ArgumentParser(prog="askdb import", parents=[given]).parse_intermixed_args(words[1:])
+        args.command = "import"
+    else:
+        args = parser.parse_args(argv)
     if args.command == "doctor":
         text, ok = backends.doctor(not args.no_model)
         if args.output:
@@ -122,43 +623,89 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "settings":
         settings_command(args.backend, args.model)
         return
+    if args.command == "data":
+        data_command(args)
+        return
+    if args.command == "remote":
+        if args.action == "set-data":  # the same setting the screen's 저장 위치 writes
+            data_set(args.folder, False, False, None, False, None)
+            return
+        from . import remote
+
+        sys.exit(remote.command(args))
+    if args.command == "import":
+        import_command(args)
+        return
     if args.command == "web":
         from .web import serve
 
-        serve(Path(args.workspace), args.port, not args.no_open, args.window)
+        workspace = None if args.workspace is None else Path(args.workspace)
+        if args.control_stdio:
+            from .control import Stdio
+
+            serve(workspace, args.port, False, control=Stdio())
+            return
+        serve(workspace, args.port, not args.no_open, args.window)
+        return
+    if args.command == "app":
+        from .shell import main as shell_main
+
+        shell_main(login=args.login)
         return
     project = Project(args.project)
+    moved = location.tombstone(project.root.parent)
+    if moved is not None:  # the workspace of this project was moved: it is not served any more (design §4.8)
+        sys.exit(f"이 폴더는 {moved.get('to', '')} 로 옮겨졌습니다. 새 위치의 프로젝트를 지정하세요.")
 
     if args.command == "init":
         project.init()
         print(f"프로젝트를 만들었습니다: {project.root}")
+    elif args.command == "export":
+        export_command(project, args)
+    elif args.command == "wiki":
+        wiki_command(project, args)
     elif args.command == "add":
         entry = sources.add(project, args.target, args.name, args.exclude, args.include,
-                            verify=not args.no_verify, max_pages=args.max_pages)
+                            verify=not args.no_verify, max_pages=args.max_pages, analytics=not args.no_analytics)
+        if isinstance(entry.get("analytics"), dict):
+            print("모든 브랜치와 전체 이력을 받습니다. 새 브랜치와 삭제된 브랜치는 갱신할 때 반영됩니다. "
+                  "(기본 브랜치만: --no-analytics)")
         if entry.get("network") == "private":
             print("내부망 주소로 확인했습니다. 이 호스트 밖으로는 나가지 않습니다.")
         print(f"추가: {entry}\n이제 `askdb sync {args.project}` 를 실행하세요.")
     elif args.command == "sync":
+        from . import repo_sync
         from .model import sync
 
         def emit(event: dict) -> None:
             print(json.dumps(event, ensure_ascii=False), flush=True)
 
-        stats = sync(project, pull=not args.no_pull, strict=args.strict,
-                     progress=emit if args.progress else None)
+        if args.publish and args.quick:
+            sys.exit("--publish 는 --quick 과 함께 쓸 수 없습니다. 저장소 자료만 반영하거나, 빠른 동기화만 하세요.")
+        try:
+            with stoppable():
+                stats = sync(project, pull=not (args.no_pull or args.quick), strict=args.strict,
+                             progress=emit if args.progress else None, keep_if_source_fails=args.keep_if_source_fails,
+                             **({"quick": True} if args.quick else {}), **({"publish": True} if args.publish else {}))
+        except repo_sync.Stopped:
+            sys.exit(repo_sync.STOPPED)
         if args.progress:
             emit({"stage": "done", "stats": stats})
         else:
             print(json.dumps(stats, ensure_ascii=False, indent=2))
+    elif args.command == "repo":
+        repo_command(project, args)
     elif args.command == "mcp":
         from .mcp_server import serve
+
+        os.environ.pop(direct.ENV_KEY, None)  # OpenCode hands its environment on; nothing started here gets the key
 
         trace = Path(args.trace).resolve() if args.trace else None
         if trace is not None and not trace.is_file():
             sys.exit("trace 파일이 없습니다")
-        serve(project, trace)
+        serve(project, trace, True) if args.hello else serve(project, trace)
     elif args.command == "eval":
-        ok = evals.check_gold(project) if args.gold_only else evals.run(project, args.repeat)
+        ok = evals.print_gold(project) if args.gold_only else evals.run(project, args.repeat)
         sys.exit(0 if ok else 1)
     else:
         try:

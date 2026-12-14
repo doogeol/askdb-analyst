@@ -1,6 +1,7 @@
 """A project is one directory: sources, human-reviewed semantics, warehouse, outputs."""
 from __future__ import annotations
 
+import datetime
 import re
 from pathlib import Path
 
@@ -50,6 +51,73 @@ def slug(text: str) -> str:
     return f"_{out}" if out[0].isdigit() else out
 
 
+ANALYTICS_KEYS = ("branches", "history", "emails", "tags", "watch", "max_gb")
+ANALYTICS_DEFAULTS = {"branches": "all", "history": "all", "emails": "masked", "tags": False,
+                      "watch": 10, "max_gb": 20}
+FOLDER_KEYS = ("branches", "emails")
+
+
+def analytics(entry: dict) -> dict | None:
+    """The normalized `analytics:` settings of a source (every key filled with its default), or
+    None when the entry has none (then it behaves as before). ValueError, in Korean and naming the
+    key, for anything else."""
+    if "analytics" not in entry or entry["analytics"] is False:
+        return None
+    from . import repo_git  # lazily: config stays import-light
+
+    given = entry["analytics"]
+    if given is True or given is None:
+        given = {}
+    if not isinstance(given, dict):
+        raise ValueError("analytics 는 설정 묶음이어야 합니다")
+    kind = entry.get("type")
+    if kind not in ("github", "folder"):
+        raise ValueError("analytics 는 GitHub 저장소나 저장소인 폴더에만 쓸 수 있습니다")
+    unknown = [str(key) for key in given if key not in ANALYTICS_KEYS]
+    if unknown:
+        raise ValueError(f"analytics 에 알 수 없는 항목이 있습니다: {', '.join(unknown)}")
+    if kind == "folder":
+        extra = [key for key in given if key not in FOLDER_KEYS]
+        if extra:
+            raise ValueError(f"폴더 자료의 analytics 는 branches, emails 만 쓸 수 있습니다: {', '.join(extra)}")
+    out = {**ANALYTICS_DEFAULTS, **given}
+
+    branches = out["branches"]
+    if isinstance(branches, list):
+        if not 1 <= len(branches) <= 50 or not all(isinstance(n, str) and repo_git.valid_branch(n) for n in branches):
+            raise ValueError("analytics.branches 의 이름은 1~50개이고 올바른 브랜치 이름이어야 합니다")
+    elif branches not in ("all", "default"):
+        raise ValueError("analytics.branches 는 all, default 또는 이름 목록입니다")
+
+    history = out["history"]
+    if isinstance(history, dict) and len(history) == 1 and "last" in history:
+        last = history["last"]
+        if type(last) is not int or not 1 <= last <= 500000:
+            raise ValueError("analytics.history.last 는 1~500000 사이의 정수입니다")
+    elif isinstance(history, dict) and len(history) == 1 and "since" in history:
+        since = history["since"]
+        if not isinstance(since, str) or not repo_git.DATE.fullmatch(since):
+            raise ValueError("analytics.history.since 는 YYYY-MM-DD 형식의 날짜입니다")
+        try:
+            datetime.date.fromisoformat(since)
+        except ValueError:
+            raise ValueError("analytics.history.since 는 YYYY-MM-DD 형식의 날짜입니다") from None
+    elif history != "all" or isinstance(history, dict):
+        raise ValueError("analytics.history 는 all, {last: N}, {since: 날짜} 중 하나입니다")
+
+    if out["emails"] not in ("masked", "domain", "plain"):
+        raise ValueError("analytics.emails 는 masked, domain, plain 중 하나입니다")
+    if type(out["tags"]) is not bool:
+        raise ValueError("analytics.tags 는 true 또는 false 입니다")
+    watch = out["watch"]
+    if watch is not None and (type(watch) is not int or watch not in (5, 10, 30, 60)):
+        raise ValueError("analytics.watch 는 5, 10, 30, 60 또는 null 입니다")
+    gb = out["max_gb"]
+    if isinstance(gb, bool) or not isinstance(gb, (int, float)) or not 1 <= gb <= 500:
+        raise ValueError("analytics.max_gb 는 1~500 사이의 숫자입니다")
+    return out
+
+
 class Project:
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve()
@@ -60,10 +128,16 @@ class Project:
         self.generated = self.semantic / "generated.yml"
         self.models = self.semantic / "models"
         self.repos = self.root / "repos"
+        self.repodata = self.root / "repodata"
         self.sites = self.root / "sites"
         self.artifacts = self.root / "artifacts"
         self.evals = self.root / "evals.yml"
         self.chats = self.root / "chats"
+        self.uploads = self.root / "uploads"
+        self.local = self.root / "local"
+        self.wiki = self.root / "wiki"
+        self.categories = self.root / "categories.yml"
+        self.backups = self.root.parent / "_backups"  # of the workspace, shared by its projects
 
     def init(self) -> None:
         self.models.mkdir(parents=True, exist_ok=True)

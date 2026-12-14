@@ -1,0 +1,88 @@
+/* Answer evaluation (evals.js), the second half of 기준. Page scaffolding, .group and .ghead are in views.css. */
+
+/* the run in progress: an info card with a spinner, the line of the case, a bar and 중지 */
+.ev-running{align-items:flex-start;flex-wrap:wrap}
+.ev-running>.spin{margin-top:var(--sp-1)}
+.ev-running>.body{flex:1 1 240px}
+.ev-running .head{color:var(--ink)}
+.ev-now{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ev-running progress{margin:var(--sp-1) 0}
+
+/* the three parts of a score differ by pattern as well as by colour: solid = 통과, hatch = 실패, ticks = 확인 대기 */
+.ev-bar{display:flex;gap:1px;width:120px;height:8px;border-radius:2px;overflow:hidden;background:var(--bg-sunken)}
+.ev-bar i{flex:0 1 0;min-width:2px}
+.ev-pass{background:var(--good)}
+.ev-fail{background:repeating-linear-gradient(45deg,var(--crit) 0 2px,var(--crit-soft) 2px 4px)}
+.ev-wait{background:repeating-linear-gradient(90deg,var(--warn) 0 1px,var(--warn-soft) 1px 4px)}
+.ev-legend{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);font:var(--f-meta);color:var(--ink2)}
+.ev-legend span{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.ev-legend i{width:16px;height:8px;border-radius:2px}
+
+/* 점수 기록: rows without a card, a rule above each */
+.ev-runs{list-style:none;margin:0;padding:0;border-top:1px solid var(--line-btn)}
+.ev-runs li{display:grid;grid-template-columns:112px minmax(0,1fr) auto 120px;align-items:center;gap:var(--sp-1) var(--sp-4);padding:var(--sp-3) 0;border-top:1px solid var(--line);font:var(--f-ui);font-variant-numeric:tabular-nums}
+.ev-runs li:first-child{border-top:0}
+.ev-when{font-weight:700}
+.ev-who{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);color:var(--ink2);overflow-wrap:anywhere}
+.ev-counts{white-space:nowrap;font:var(--f-meta)}
+:root[data-mode=app] .ev-runs li{grid-template-columns:minmax(0,1fr) 120px}
+:root[data-mode=app] .ev-who,:root[data-mode=app] .ev-counts{grid-column:1/-1;white-space:normal}
+:root[data-mode=app] .ev-when{grid-column:1}
+:root[data-mode=app] .ev-runs .ev-bar{grid-column:2;grid-row:1}
+
+/* 문항 × 실행 */
+.ev-matrix th:first-child{width:100%}
+.ev-matrix th.ev-case{position:static;height:auto;background:transparent;color:var(--ink);font:var(--f-ui);white-space:normal;min-width:200px;padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);border-bottom:0;vertical-align:top}
+.ev-matrix thead th{white-space:nowrap}
+.ev-matrix thead th:not(:first-child),.ev-matrix td{text-align:center}
+.ev-matrix tbody tr:first-child th.ev-case{border-top:0}
+.ev-matrix tbody tr:hover th.ev-case{background:var(--bg-sunken)}
+.ev-matrix td{white-space:nowrap;vertical-align:middle}
+.ev-q{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;width:100%;padding:var(--sp-1) 0;border:0;border-radius:var(--r-1);background:transparent;color:inherit;text-align:left;font:inherit;overflow-wrap:anywhere;cursor:pointer}
+.ev-q:hover{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.ev-q:active{color:var(--accent-ink)}
+.ev-q:focus-visible,.ev-cell:focus-visible{outline-offset:-2px}
+.ev-tags{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+/* a cell is a 64 x 28 button: icon and word, never colour alone */
+.ev-cell{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-1);width:64px;min-height:var(--ctl-sm);padding:0;border:1px solid transparent;border-radius:var(--r-1);font:var(--f-cap);white-space:nowrap;cursor:pointer;transition:border-color var(--t-1) var(--ease)}
+.ev-cell.pass{background:var(--good-soft);color:var(--good)}
+.ev-cell.fail{background:var(--crit-soft);color:var(--crit)}
+.ev-cell.wait{background:var(--warn-soft);color:var(--warn)}
+.ev-cell:hover{border-color:currentColor}
+.ev-cell:active{border-color:currentColor;box-shadow:inset 0 0 0 1px currentColor}
+.ev-none{display:inline-block;width:64px;text-align:center;color:var(--ink3)}
+:root[data-mode=app] .ev-matrix th.ev-case{min-width:176px}
+
+/* the dialogs (760: #dlg.wide) */
+.ev-form,.ev-detail,.ev-section{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.ev-form,.ev-detail{gap:var(--sp-4)}
+.ev-form [hidden]{display:none}
+.ev-section>h3{font:var(--f-cap);color:var(--ink2)}
+.ev-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.ev-area{width:100%;padding:var(--sp-2) var(--sp-3);resize:vertical}
+.field textarea.ev-area.mono{white-space:pre;overflow:auto;tab-size:2}
+.ev-preview{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.ev-preview:empty{display:none}
+.ev-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--sp-4);align-items:start}
+.ev-compare .tablewrap{max-height:240px}
+.ev-chips{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.ev-chips:empty{display:none}
+.ev-chip{white-space:pre-wrap}
+.ev-chip .chip-x{position:relative}
+:root[data-mode=app] .ev-chip .chip-x::after{content:"";position:absolute;inset:calc(-1 * var(--sp-3))}
+#dlg footer .ev-remove{margin-right:auto;color:var(--crit)}
+:root[data-mode=app] #dlg footer .ev-remove{margin-right:0}
+
+/* forced colours: the bar keeps its patterns in system colours, so that the three parts stay apart */
+@media (forced-colors:active){
+.ev-bar{forced-color-adjust:none;background:Canvas;outline:1px solid CanvasText}
+.ev-pass{background:CanvasText}
+.ev-fail{background:repeating-linear-gradient(45deg,CanvasText 0 2px,Canvas 2px 4px)}
+.ev-wait{background:repeating-linear-gradient(90deg,CanvasText 0 1px,Canvas 1px 4px)}
+.ev-legend i{forced-color-adjust:none;outline:1px solid CanvasText}
+.ev-cell{border-color:ButtonText;forced-color-adjust:none;color:ButtonText;background:ButtonFace}
+.ev-cell.fail{border-style:dashed}
+.ev-cell.wait{border-style:dotted}
+.ev-cell:hover{border-color:Highlight}
+}
+:root[data-mode=app] .ev-q{min-height:var(--ctl);-webkit-box-pack:center}

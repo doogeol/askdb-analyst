@@ -1,38 +1,190 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
-import { h, icon, fill, btn, busy, callout, codeBlock, copyText, errorCallout, skeleton, toast, viewhead, when } from "./ui.js";
+import * as models from "./models.js";
+import { shareCard } from "./sharesettings.js";
+import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
+import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
+  summary, switchControl, toast, viewhead, when } from "./ui.js";
 
 const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,200}$/;
 const CUSTOM = "(custom)";  // not a valid model ID, so it cannot collide with one
 const STEPS = [["P1", "실행 파일"], ["P2", "조회 도구 연결"], ["P3", "모델 응답·도구 호출"], ["P4", "제한 확인"]];
+const DIRECT_STEPS = [["D1", "주소 연결"], ["D2", "인증"], ["D3", "모델 확인"]];
 const STATE_WORDS = { wait: "대기", run: "진행 중", ok: "통과", fail: "실패", skip: "건너뜀" };
 const CARDS = {
   opencode: "이 컴퓨터의 OpenCode와 그 연결(사내 LLM 등)을 그대로 사용합니다.",
   claude_api: "ANTHROPIC_API_KEY 또는 ant auth login 을 설정한 터미널에서 실행한 경우.",
+  direct: "회사나 직접 마련한 AI 서버의 주소와 API 키를 입력해 연결합니다.",
 };
+const APP_FINE_PRINT = "askdb는 이 앱의 수정되지 않은 실행 파일을 그대로 실행합니다. 로그인과 요금은 본인 계정에 속합니다. askdb는 이 회사와 제휴 관계가 아닙니다.";
+const appCard = (backend) => `앱으로 연결 · 이 PC에서 본인 계정으로 로그인한 ${backend.label}를 그대로 씁니다.`;
+const HTTP_WARNING = "http는 키와 질문이 암호화되지 않은 채 전송됩니다. 회사 내부망에서만 쓰세요.";
+const MAX_DIRECT_MODELS = 50;
+const consentText = (host) => `질문, 관련 문서 조각, 조회 결과가 ${host} 로 전송됩니다. 이 주소를 운영하는 곳이 데이터를 보관하거나 이용할 수 있습니다. 회사 규정상 보내도 되는 곳인지 확인하세요.`;
 
-let app, root, ai, tools, screen, limits, projectCard;
+const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
+const KINDS = { manual: "수동", auto: "자동", upgrade: "버전 변경 전", export: "내보내기" };
+const PERIODS = [["off", "끔"], ["daily", "매일"], ["weekly", "매주"]];
+const RESTORED = "복원했습니다. 동기화하면 질문할 수 있습니다.";
+const IMPORTED = (count) => `가져왔습니다. 폴더 자료 ${count}개를 이 PC의 폴더에 연결하세요.`;
+const EXPORT_NOT_IN = ["API 키와 AI 연결 설정은 들어가지 않습니다. 새 PC에서 다시 연결하세요.",
+  "폴더 자료는 원본이 들어가지 않습니다. 새 PC에서 폴더를 다시 연결합니다."];
+// What the dialog of 다른 PC로 내보내기 offers: [key, text, on by default]. The reports are the one that is off.
+const EXPORT_WITH = [["wiki", "위키", true], ["chats", "대화 (질문, 답, 조회 결과가 암호화 없이 들어갑니다)", true],
+  ["uploads", "올린 파일 (원본 그대로)", true], ["reports", "리포트 파일", false]];
+const BACKUP_FOLDER = "/api/data/backup";
+const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
+const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
+const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
+
+let shares;
+let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
+// The sections, in the order of the page and of the index beside it.
+const SECTIONS = [["more", "기준과 도구", ""],
+  ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
+  ["answers", "답변", "답에 붙는 근거에 관한 설정입니다."],
+  ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
+  ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
+  ["share", "공유", "위키 노트를 이 PC가 여는 링크로 보냅니다. 꺼져 있으면 아무것도 열지 않습니다."],
+  ["screen", "화면", "테마, 화면 모드, 줄 간격, 고급 기능 표시는 이 브라우저에 저장됩니다."],
+  ["project", "이 프로젝트", ""],
+  ["tools", "OpenCode에서 직접 쓰기 (선택)", "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 쓰세요."]];
+const secs = {};
+// The backup card: what the server last said, and what this window is waiting for.
+const noBackups = () => ({ id: null, list: null, run: null, every: null, error: null, withReports: false,
+  made: false, restoring: null, restored: null, folders: 0, info: null, scanText: "", scan: null, scanError: null, scanning: false });
+let backups = noBackups(), watching = null;
 let head = null, headFor = "";
 let data = null, loadError = null, saveError = null, test = null, draft = null, diagnosis = "";
 
 export function init(given) {
   app = given;
-  ai = h("div", { class: "card" });
-  tools = h("div", { class: "card" });
-  screen = h("div", { class: "card" });
-  projectCard = h("div", { class: "card" });
+  for (const [id, title, sentence] of SECTIONS) {
+    const card = h("div", { class: "card set-card" });
+    const heading = h("h2", { id: `set-${id}-h`, tabindex: "-1" }, title);
+    const lead = sentence ? h("p", { class: "help" }, sentence) : h("p", { class: "help" });
+    secs[id] = { card, heading, lead, el: h("section", { class: "set-sec", id: `set-${id}`, "aria-labelledby": `set-${id}-h` },
+      heading, lead, card) };
+  }
+  ({ ai, answers, tools, screen, project: projectCard, backup: backupCard, storage: storageEl } = Object.fromEntries(
+    Object.entries(secs).map(([id, { card }]) => [id, card])));
+  secs.backup.el.hidden = true;
+  buildMore(secs.more.card);
+  shares = shareCard(app, secs.share.card);
+  app.openShareSettings = () => open("share");
+  storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
+  bar = h("div", { class: "set-bar", role: "region", "aria-label": "저장하지 않은 변경" });
+  bar.hidden = true;
+  index = h("nav", { class: "set-index", "aria-label": "설정 목차" }, SECTIONS.map(([id, title]) =>
+    h("button", { type: "button", class: "set-link", "data-key": `set-go-${id}`, onclick: () => open(id) }, title.replace(/ \(선택\)$/, ""))));
   root = document.getElementById("v-settings");
-  root.append(h("div", { class: "scroll", tabindex: "-1" },
-    h("div", { class: "column narrow settings" }, ai, tools, screen, projectCard)));
+  scroller = h("div", { class: "scroll pg pg-set", tabindex: "-1", role: "region", "aria-label": "설정 내용" },
+    h("div", { class: "set-layout" }, index, h("div", { class: "set-main" },
+      h("header", { class: "pagehead" }, h("div", { class: "pagehead-text" }, h("h1", null, "설정"),
+        h("p", null, "AI 연결, 답변, 백업, 화면을 이 컴퓨터에서 바꿉니다."))),
+      SECTIONS.map(([id]) => secs[id].el), bar)));
+  root.append(scroller);
+  app.pane("settings", index, scroller.firstElementChild, { rail: false });
+  scroller.addEventListener("focusin", keepClear);
+  scroller.addEventListener("scroll", () => requestAnimationFrame(follow), { passive: true });
   buildScreen();
+}
+
+// 기준 and the tools that are not in the menu: on a phone and in the rail this is how they are reached.
+const TOOL_ROWS = [["review", "기준", "AI가 답할 때 따르는 계산식과 표 연결"],
+  ["evals", "답변 평가", "평가 문항을 만들어 답이 맞는지 확인합니다"],
+  ["sql", "SQL", "읽어 둔 데이터를 SELECT 문으로 직접 조회합니다"]];
+
+function buildMore(card) {
+  fill(card, TOOL_ROWS.filter(([view]) => view === "review" || app.advanced()).map(([view, label, help]) => h("div", { class: "set-row", "data-tool": view },
+    h("div", { class: "set-label" },
+      h("span", { class: "set-name" }, h("span", { class: "label" }, label), view === "review" && h("span", { class: "chip warn set-count", hidden: true })),
+      h("p", { class: "help" }, help)),
+    btn("열기", () => app.go(view), { kind: "small", attrs: { "data-key": `set-open-${view}`, "aria-label": `${label} 열기` } }))));
+}
+
+// 고급 기능 표시 moved: the rows of the tools, and the switch itself when it was another window that moved it.
+export function advanced() {
+  buildMore(secs.more.card);
+  paintCounts();
+  advancedSwitch.setChecked(app.advanced());
+}
+
+// From the old address of a hidden screen: the page at its switch.
+export function showAdvanced() {
+  requestAnimationFrame(() => {
+    jump("screen");
+    advancedSwitch.focus({ preventScroll: true });
+  });
+}
+
+// How many 기준 wait for a decision, on their row.
+export function paintCounts() {
+  const count = app.undecided();
+  const chip = secs.more?.card.querySelector(".set-count");
+  if (!chip) return;
+  chip.hidden = !count;
+  chip.textContent = `확인 필요 ${count}`;
+}
+
+// A row of the index; from 기준 and the other views of 설정 it goes to this page first.
+let wanted = null;
+function open(id) {
+  if (app.state.view === "settings") { jump(id); return; }
+  wanted = id;
+  app.go("settings");
+}
+
+function unmark() {
+  for (const link of index.querySelectorAll(".set-link")) link.removeAttribute("aria-current");
+}
+
+// The index beside the sections: a button, not a link (the address bar belongs to the router).
+function jump(id) {
+  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  secs[id].el.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+  secs[id].heading.focus({ preventScroll: true });
+}
+
+// The link of the section being read is marked.
+function follow() {
+  if (app.state.view !== "settings") return;
+  const edge = scroller.getBoundingClientRect().top + 96;
+  const here = SECTIONS.map(([id]) => id).filter((id) => !secs[id].el.hidden && secs[id].el.getBoundingClientRect().top <= edge).pop()
+    || SECTIONS[0][0];
+  for (const link of index.querySelectorAll(".set-link")) {
+    if (link.getAttribute("data-key") === `set-go-${here}`) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+// The bar of unsaved changes sticks to the bottom: a field that has the focus is never left behind it.
+function keepClear() {
+  const focused = document.activeElement;
+  if (bar.hidden || !focused || !scroller.contains(focused) || bar.contains(focused)) return;
+  const field = focused.getBoundingClientRect(), over = bar.getBoundingClientRect();
+  if (field.bottom > over.top && field.top < over.bottom) scroller.scrollTop += field.bottom - over.top + 8;
 }
 
 // The connection belongs to the computer, not to a project: only the unsaved choice is dropped.
 // AI settings belong to this machine, not to a project: an unsaved choice survives a switch.
-export function reset() {}
+// What the backup card shows is of one project.
+export function reset() {
+  clearTimeout(watching);
+  watching = null;
+  backups = noBackups();
+}
 
 export const testing = () => !!test?.running;
 
+export function leave() { unmark(); }
+
 export async function enter() {
+  const id = wanted;
+  wanted = null;
+  requestAnimationFrame(() => { if (id) jump(id); follow(); });
+  loadBackups();
+  storage.load();
+  shares.load();
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
     data = settings;
@@ -44,6 +196,7 @@ export async function enter() {
   if (app.state.view === "settings") {
     paintLimits();
     paintAi();
+    follow();
   }
   app.schedule();
 }
@@ -65,25 +218,67 @@ export function paint() {
   paintAi();
   paintTools();
   paintProject();
+  paintBackups();
   syncChoices();
+  follow();
 }
 
 // --- what is saved and what is chosen on screen -------------------------------------------------
 
 const savedBackend = () => data.settings.backend || data.choice.backend || "opencode";  // with nothing found, that card shows
 const savedModel = (id) => data.settings[id]?.model || "";
+const savedEffort = (id) => data.settings[id]?.effort || "";
+const backendOf = (id) => data.backends.find((b) => b.id === id);
+// Numbered evidence is on unless the settings say false. A server that does not echo the key leaves
+// what this window last saved.
+let citeKept = null;
+const savedCite = () => (typeof data.settings.cite === "boolean" ? data.settings.cite : citeKept ?? true);
+const savedFollowups = () => data.settings.followups !== false;
 
 function ensureDraft() {
   if (draft || !data) return;
-  draft = { backend: savedBackend(), models: {}, custom: {} };
+  draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups() };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
+    draft.efforts[backend.id] = savedEffort(backend.id);
+    draft.agreed[backend.id] = {};
   }
+  draft.direct = directDraft();
 }
 
-const dirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend);
+// --- the direct connection's own fields: what is saved, what is typed ---------------------------
+
+const directBackend = () => data.backends.find((b) => b.id === "direct");
+const savedDirect = () => directBackend()?.direct || {};
+const directDraft = () => {
+  const d = savedDirect();
+  return { base_url: d.base_url || "", models: (d.models || []).join("\n"), model: d.model || "", ca_file: d.ca_file || "",
+    header: d.header || "", allow_http: !!d.allow_http, effort: !!d.effort, secret: "", replacing: false };
+};
+const modelLines = (text) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+// The part of the fields that is saved by PUT /api/settings/direct.
+const directBody = (d) => ({ base_url: d.base_url.trim(), models: modelLines(d.models), model: d.model || null,
+  ca_file: d.ca_file.trim() || null, header: d.header.trim() || null, allow_http: d.allow_http, effort: d.effort });
+const directFieldsDirty = () => !!draft.direct && JSON.stringify(directBody(draft.direct)) !== JSON.stringify(directBody(directDraft()));
+// Only while direct is the chosen connection: what was typed for it before switching away is not saved.
+const directDirty = () => draft.backend === "direct" && !!draft.direct && (directFieldsDirty() || !!draft.direct.secret);
+const directConsented = (d = savedDirect()) => !!d.host && d.consent?.host === d.host;
+const directProblem = () => {
+  const ids = modelLines(draft.direct.models);
+  const bad = ids.find((id) => !MODEL_ID.test(id));
+  if (bad) return `모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다: ${bad.slice(0, 40)}`;
+  if (new Set(ids).size !== ids.length) return "같은 모델 ID가 두 번 들어 있습니다.";
+  if (ids.length > MAX_DIRECT_MODELS) return `모델 ID는 ${MAX_DIRECT_MODELS}개까지입니다.`;
+  return "";
+};
+
+// The connection (backend and model) is what a connection test proves; the evidence choice is not.
+const connectionDirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend)
+  || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
+const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups();
 const modelError = () => {
+  if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
   return model && !MODEL_ID.test(model) ? "모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다." : "";
 };
@@ -92,6 +287,8 @@ function chipFor(backend) {
   const chip = (tone, word) => h("span", { class: `chip ${tone}`.trim() },
     tone === "good" && icon("tick"), tone === "crit" && icon("warn"), word);
   if (backend.id === "claude_api") return backend.found ? chip("good", "사용 가능") : chip("", "인증 없음");
+  if (backend.id === "direct") return directChip(backend, chip);
+  if (backend.app) return appChip(backend, chip);
   if (!backend.found) return chip("", "설치 안 됨");
   if (!backend.supported) return chip("crit", backend.version ? `지원 안 함 (${backend.version.split(".")[0]}.x)` : "버전 확인 실패");
   const proof = proofOf(backend);
@@ -100,8 +297,34 @@ function chipFor(backend) {
   return chip("warn", "연결 테스트 필요");
 }
 
+function appChip(backend, chip) {
+  if (!backend.found) return chip("", backend.reason && !backend.version ? "사용할 수 없음" : "설치 안 됨");
+  if (!backend.supported) return chip("crit", "지원 안 함");
+  if (backend.login === "none") return chip("warn", "로그인 필요");
+  if (!backend.login || backend.login === "cloud") return chip("crit", "사용할 수 없음");
+  if (!backend.consented) return chip("warn", "전송 동의 필요");
+  const proof = proofOf(backend);
+  if (proof?.ok) return chip("good", `사용 가능 · ${backend.version}`);
+  if (proof) return chip("crit", proof.failed.includes("P4") ? "제한 확인 실패" : "연결 테스트 실패");
+  return chip("warn", "연결 테스트 필요");
+}
+
+function directChip(backend, chip) {
+  const d = backend.direct || {};
+  if (!backend.found) return chip("", "OpenCode 필요");
+  if (!backend.supported) return chip("crit", backend.version ? `지원 안 함 (${backend.version.split(".")[0]}.x)` : "버전 확인 실패");
+  if (!d.base_url || !(d.models || []).length) return chip("", "주소·모델 필요");
+  if (d.secret?.stale) return chip("warn", "API 키 다시 입력");
+  if (!directConsented(d)) return chip("warn", "전송 동의 필요");
+  const proof = proofOf(backend);
+  if (proof?.ok) return chip("good", `사용 가능 · ${d.host}`);
+  if (proof) return chip("crit", "연결 테스트 실패");
+  return chip("warn", "연결 테스트 필요");
+}
+
 // A test result holds for the model it ran with, so an unsaved model has none.
-const proofOf = (backend) => (draft.models[backend.id].trim() === savedModel(backend.id) ? backend.proof : null);
+const proofOf = (backend) => (draft.models[backend.id].trim() === savedModel(backend.id)
+  && !(backend.id === "direct" && directDirty()) ? backend.proof : null);
 
 // --- AI connection ------------------------------------------------------------------------------
 
@@ -110,31 +333,34 @@ let slots = null;
 function paintAi() {
   if (!data) {
     slots = null;
-    fill(ai, h("h2", null, "AI 연결"), loadError
+    fill(ai, loadError
       ? [errorCallout(loadError, "설정을 불러오지 못했습니다."), h("div", { class: "row" }, btn("다시 시도", enter))]
       : [h("p", { class: "help" }, "이 컴퓨터에서 쓸 수 있는 연결을 찾는 중입니다."), skeleton()]);
+    fill(answers, skeleton());
+    paintBar();
     return;
   }
   ensureDraft();
   if (!slots) {
     slots = { error: h("div"), choices: h("fieldset", { class: "options-list" }), detail: h("div", { class: "stack" }),
       test: h("div"), footer: h("div", { class: "block" }) };
-    fill(ai, h("h2", null, "AI 연결"), slots.error, slots.choices, slots.detail, slots.test, slots.footer);
+    fill(ai, slots.error, slots.choices, slots.detail, slots.test, slots.footer);
   }
   fill(slots.error, data.file_error && callout("warn", h("p", null, data.file_error)));
   paintChoices();
   // Not while someone is typing a model ID here.
-  if (!(slots.detail.contains(document.activeElement) && document.activeElement.type === "text")) paintDetail();
+  if (!(slots.detail.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=password], textarea"))) paintDetail();
   paintTest();
+  paintAnswers();
   paintFooter();
 }
 
 function paintChoices() {
-  fill(slots.choices, h("legend", { class: "sr" }, "연결 방식"), data.backends.filter((b) => b.id === "opencode" || b.id === savedBackend()).map((backend) =>
+  fill(slots.choices, h("legend", { class: "sr" }, "연결 방식"), data.backends.filter((b) => b.id === "opencode" || b.id === "direct" || b.app || b.id === savedBackend()).map((backend) =>
     h("label", { class: "option" },
       h("input", { type: "radio", name: "backend", value: backend.id, checked: backend.id === draft.backend,
         "data-key": `backend-${backend.id}`, onchange: () => { draft.backend = backend.id; saveError = null; paintAi(); } }),
-      h("span", { class: "text" }, h("b", null, backend.label), h("span", { class: "line" }, CARDS[backend.id])),
+      h("span", { class: "text" }, h("b", null, backend.label), h("span", { class: "line" }, backend.app ? appCard(backend) : CARDS[backend.id])),
       h("span", { class: "tags" },
         h("span", { class: backend.external ? "chip warn" : "chip" }, backend.external ? "외부 전송" : "OpenCode 설정에 따름"),
         chipFor(backend)))));
@@ -142,14 +368,16 @@ function paintChoices() {
 
 function executableRow(backend) {
   if (backend.found && backend.supported) {
-    return h("div", { class: "callout good" }, icon("tick"), h("div", { class: "body" },
-      h("p", null, `찾았습니다 · 버전 ${backend.version}`),
-      h("p", { class: "mono", lang: "en", translate: "no" }, backend.path),
-      h("p", { class: "small muted" }, backend.source === "env" ? "ASKDB_OPENCODE_BIN 으로 지정한 파일" : "PATH 에서 찾은 파일")));
+    return h("div", { class: "found" }, h("p", { class: "found-line" }, icon("tick"), `찾았습니다 · 버전 ${backend.version}`),
+      backend.path && h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path),
+      h("details", null, summary("자세히"),
+        h("p", { class: "small muted" }, backend.source === "env" ? "ASKDB_OPENCODE_BIN 으로 지정한 파일" : "PATH 에서 찾은 파일")));
   }
   return callout("warn", [
     h("p", null, backend.reason),
-    !backend.found && h("p", { class: "small" }, "이 컴퓨터에 OpenCode가 설치되어 있어야 합니다. 다른 위치라면 터미널에서 ASKDB_OPENCODE_BIN 을 지정한 뒤 askdb web 을 다시 시작하세요."),
+    !backend.found && h("p", { class: "small" }, "이 컴퓨터에 OpenCode가 설치되어 있어야 합니다."),
+    !backend.found && h("details", null, summary("다른 위치에 설치했다면"),
+      h("p", { class: "small" }, "터미널에서 ASKDB_OPENCODE_BIN 을 지정한 뒤 askdb web 을 다시 시작하세요.")),
     backend.path && h("p", { class: "mono", lang: "en", translate: "no" }, backend.path),
   ]);
 }
@@ -197,35 +425,298 @@ function modelField(backend) {
 
 function paintDetail() {
   const backend = data.backends.find((b) => b.id === draft.backend);
-  const again = h("div", { class: "row" }, btn("다시 확인", (e) => busy(e.currentTarget, async () => {
+  const again = btn("다시 확인", (e) => busy(e.currentTarget, async () => {
     try {
       data = await app.api("/api/settings?refresh=1");
       await app.loadStatus();
+      models.stale();
       app.paintShell();
     } catch (error) {
       saveError = error;
     }
-  }).then(paintAi), { kind: "quiet small", glyph: "sync", attrs: { "data-key": "refresh" } }));
+  }).then(paintAi), { kind: "small", glyph: "sync", attrs: { "data-key": "refresh" } });
   fill(slots.detail,
-    backend.id === "opencode" ? [executableRow(backend), modelField(backend)] : [
-      !backend.found && callout("warn", h("p", null, backend.reason)), modelField(backend)],
-    h("p", { class: "help" }, backend.destination),
-    h("p", { class: "help" }, "자료 원본 파일은 보내지 않습니다. 질문, askdb가 실행한 조회의 결과, 문서에서 찾은 구절이 전송됩니다."),
-    again, diagnosisBlock());
+    backend.id === "opencode" ? [executableRow(backend), modelField(backend)]
+      : backend.id === "direct" ? [executableRow(backend), directForm()] : backend.app ? appDetail(backend) : [
+        !backend.found && callout("warn", h("p", null, backend.reason)), modelField(backend)],
+    h("div", { class: "notes" },
+      h("p", { class: "help" }, backend.destination),
+      h("details", null, summary("전송되는 내용"),
+        h("p", { class: "help" }, "자료 원본 파일은 보내지 않습니다. 질문, askdb가 실행한 조회의 결과, 문서에서 찾은 구절이 전송됩니다."))),
+    h("div", { class: "row" }, again, diagnosisButton()), diagnosisBlock());
+}
+
+// --- an app connection: the vendor's own program, signed in by the person on this PC ------------
+
+function appDetail(backend) {
+  const id = backend.id;
+  const installed = backend.found && backend.supported;
+  const problem = h("p", { class: "error", id: "model-error" }, modelError());
+  problem.hidden = !modelError();
+  const model = h("input", { type: "text", id: "model-id", value: draft.models[id], maxlength: "200", autocomplete: "off",
+    spellcheck: "false", "aria-describedby": "model-help model-error", "data-key": "model-id", oninput: (e) => {
+      draft.models[id] = e.target.value;
+      problem.textContent = modelError();
+      problem.hidden = !modelError();
+      paintChoices();
+      paintTest();
+      paintFooter();
+    } });
+  const effort = h("select", { id: "app-effort", "data-key": "app-effort",
+    onchange: (e) => { draft.efforts[id] = e.target.value; paintFooter(); } },
+  h("option", { value: "" }, "기본값"), backend.efforts.map((level) => h("option", { value: level }, level)));
+  effort.value = draft.efforts[id];
+  return [
+    installed && h("div", { class: "found" },
+      h("p", { class: "found-line" }, icon("tick"),
+        `찾았습니다 · 버전 ${backend.version}${backend.login_label ? ` · ${backend.login_label}` : ""}`),
+      backend.path && h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path)),
+    backend.reason && !(installed && backend.login_label && !backend.consented && backend.consent_text)
+      && callout("warn", h("p", null, backend.reason)),
+    !backend.found && h("details", null, summary(`${backend.label} 설치 방법`),
+      h("p", { class: "small" }, "askdb는 아무것도 설치하지 않습니다. 터미널에서 직접 설치하고 로그인한 뒤 ‘다시 확인’을 누르세요."),
+      codeBlock(backend.install, { key: `install-${id}` })),
+    h("div", { class: "field" }, h("label", { for: "model-id" }, "모델"), model,
+      h("p", { class: "help", id: "model-help" }, "비워 두면 앱의 기본 모델을 씁니다. 모델 이름을 바꾸면 연결 테스트를 다시 합니다."), problem),
+    h("div", { class: "field" }, h("label", { for: "app-effort" }, "추론 강도"), effort),
+    consentBox(backend),
+    h("p", { class: "help" }, APP_FINE_PRINT),
+  ];
+}
+
+// The consent of design §12.3: the words come from the server, which keeps their version.
+function consentBox(backend) {
+  const text = backend.consent_text;
+  if (!text) return null;
+  const id = backend.id;
+  const agreed = draft.agreed[id];
+  const paragraphs = text.paragraphs.map(([title, body]) => h("p", { class: "small" }, h("b", null, title), ": ", body));
+  if (backend.consented) {
+    return h("div", { class: "stack consent" },
+      h("p", { class: "found-line" }, icon("tick"), "데이터 전송에 동의했습니다."),
+      h("details", null, summary("동의한 내용"), h("p", { class: "small" }, h("b", null, text.title)), paragraphs),
+      h("div", { class: "row" }, btn("동의 철회", (e) => busy(e.currentTarget, () => sendConsent(id, { revoke: true })),
+        { kind: "quiet small", attrs: { "data-key": "app-revoke" } })));
+  }
+  const give = btn("전송에 동의", (e) => busy(e.currentTarget, () => sendConsent(id, { login: backend.login, boxes: agreed })),
+    { kind: "small", attrs: { "data-key": "app-consent" } });
+  const sync = () => { give.disabled = !text.boxes.every(([box]) => agreed[box]); };
+  sync();
+  return h("div", { class: "stack consent", role: "group", "aria-label": text.title },
+    h("h3", null, text.title), paragraphs,
+    text.warning && h("p", { class: "small warn-text" }, icon("warn"), h("span", null, text.warning)),
+    text.boxes.map(([box, words]) => h("label", { class: "check" },
+      h("input", { type: "checkbox", checked: !!agreed[box], "data-key": `app-box-${box}`,
+        onchange: (e) => { agreed[box] = e.target.checked; sync(); } }),
+      h("span", null, words))),
+    h("div", { class: "row" }, give));
+}
+
+async function sendConsent(id, body) {
+  try {
+    data = await app.api("/api/settings/app/consent", "POST", { backend: id, ...body });
+    draft.agreed[id] = {};
+    saveError = null;
+    await app.loadStatus();
+    models.stale();
+    app.paintShell();
+  } catch (error) {
+    saveError = error;
+    data = await app.api("/api/settings").catch(() => data);
+  }
+  paintAi();
+}
+
+// The citation switch is saved with the connection choice (one bar of unsaved changes for both).
+function paintAnswers() {
+  if (!data || !draft) return;
+  const active = document.activeElement;
+  // the switch repaints itself
+  if (answers.contains(active) && ["cite", "followups"].includes(active.getAttribute("data-key"))) return;
+  fill(answers,
+    switchControl({ label: "근거 번호 표시", checked: draft.cite, key: "cite", describedby: "cite-help",
+      onchange: (next) => { draft.cite = next; saveError = null; paintFooter(); } }),
+    h("p", { class: "help", id: "cite-help" }, "켜면 답의 문장 옆에 [1] 같은 근거 번호를 표시합니다."),
+    h("details", null, summary("자세히"),
+      h("p", { class: "help" }, "켜면 문서 조각에 번호를 붙여 보내고, 답의 문장 옆에 [1] 같은 근거 번호를 표시하도록 요청합니다. 끄면 질문에 붙는 문구가 0.7.0과 같아지며 근거 목록은 계속 보입니다.")),
+    switchControl({ label: "후속 질문 제안", checked: draft.followups, key: "followups", describedby: "followups-help",
+      onchange: (next) => { draft.followups = next; saveError = null; paintFooter(); } }),
+    h("p", { class: "help", id: "followups-help" }, "마지막 답 아래에 이어서 물어볼 질문을 3개까지 보입니다. 누르면 바로 보냅니다."));
+}
+
+// --- the direct connection: address, key, models ------------------------------------------------
+
+let modelsReport = null;  // what 목록 불러오기 last said: { note } or { error }
+
+function directForm() {
+  const d = draft.direct;
+  const problem = h("p", { class: "error", id: "direct-models-error" }, directProblem());
+  problem.hidden = !problem.textContent;
+  const defaults = h("select", { id: "direct-model", "data-key": "direct-model",
+    onchange: (e) => { d.model = e.target.value; after(); } });
+  // The default model can only be one of the ids typed above: rebuilt as they are typed.
+  const syncDefaults = () => {
+    const ids = [...new Set(modelLines(d.models))];
+    if (d.model && !ids.includes(d.model)) d.model = "";
+    defaults.replaceChildren(h("option", { value: "" }, "첫 번째 모델"), ...ids.map((id) => h("option", { value: id }, id)));
+    defaults.value = d.model;
+  };
+  const after = () => { syncLoad(); paintChoices(); paintTest(); paintFooter(); };
+  const text = (name, label, extra = {}, help = null) => h("div", { class: "field" },
+    h("label", { for: `direct-${name}` }, label),
+    h("input", { type: "text", id: `direct-${name}`, value: d[extra.field || name], autocomplete: "off", spellcheck: "false",
+      "data-key": `direct-${name}`, "aria-describedby": help ? `direct-${name}-help` : null, maxlength: "500",
+      oninput: (e) => { d[extra.field || name] = e.target.value; after(); }, ...extra.attrs }),
+    help && h("p", { class: "help", id: `direct-${name}-help` }, help));
+  const list = h("textarea", { id: "direct-models", rows: "4", spellcheck: "false", autocomplete: "off", class: "input mono",
+    "data-key": "direct-models", "aria-describedby": "direct-models-help direct-models-error", "aria-invalid": String(!!problem.textContent),
+    oninput: (e) => {
+      d.models = e.target.value;
+      problem.textContent = directProblem();
+      problem.hidden = !problem.textContent;
+      e.target.setAttribute("aria-invalid", String(!!problem.textContent));
+      syncDefaults();
+      after();
+    } });
+  list.value = d.models;
+  syncDefaults();
+  // The server reads the list with what is saved, so a changed address or key must be saved first.
+  const loadHelp = h("span", { class: "small muted", id: "direct-load-help" });
+  const loadButton = btn("목록 불러오기", (e) => busy(e.currentTarget, () => loadModels(list, syncDefaults)).then(after),
+    { kind: "small", attrs: { "data-key": "direct-load", "aria-describedby": "direct-load-help" } });
+  function syncLoad() {
+    const saved = savedDirect();
+    const base = JSON.stringify([d.base_url.trim(), d.header.trim(), d.ca_file.trim(), d.allow_http, !!d.secret]);
+    const kept = JSON.stringify([saved.base_url || "", saved.header || "", saved.ca_file || "", !!saved.allow_http, false]);
+    const unsaved = base !== kept || !saved.base_url;
+    loadButton.disabled = unsaved;
+    loadHelp.textContent = unsaved ? "주소와 키를 저장한 뒤에 불러올 수 있습니다." : "저장된 주소와 키로 서버에 묻습니다.";
+  }
+  syncLoad();
+  return h("div", { class: "stack direct" },
+    text("base_url", "주소", { attrs: { placeholder: "https://llm.example.com/v1", inputmode: "url", name: "direct-url" } },
+      "API 경로(…/v1 처럼)까지 적습니다. 주소에 키나 비밀번호를 넣지 마세요."),
+    secretField(),
+    text("header", "키를 보낼 헤더", { attrs: { placeholder: "Authorization" } },
+      "비워 두면 Authorization: Bearer <키> 로 보냅니다. 서버가 다른 헤더 이름을 요구할 때만 적습니다."),
+    h("div", { class: "field" },
+      h("label", { for: "direct-models" }, "모델 ID (한 줄에 하나)"), list,
+      h("p", { class: "help", id: "direct-models-help" }, "서버가 알려 주는 모델 ID를 그대로 적습니다."),
+      problem,
+      h("div", { class: "row" }, loadButton, loadHelp),
+      modelsReport?.error && h("p", { class: "error", role: "alert" }, modelsReport.error),
+      modelsReport?.note && h("p", { class: "help", role: "status" }, modelsReport.note)),
+    h("div", { class: "field" }, h("label", { for: "direct-model" }, "기본 모델"), defaults),
+    text("ca_file", "CA 파일 경로 (선택)", { attrs: { placeholder: "~/certs/company-ca.pem" } },
+      "회사 인증서로 서명된 서버일 때 .pem 파일의 전체 경로를 적습니다."),
+    h("div", { class: "field" },
+      switchControl({ label: "내부망 http 허용", checked: d.allow_http, key: "direct-http", describedby: "direct-http-warning",
+        onchange: (next) => { d.allow_http = next; paintAi(); } }),
+      h("p", { class: "help warn-text", id: "direct-http-warning" }, icon("warn"), HTTP_WARNING)),
+    h("div", { class: "field" },
+      switchControl({ label: "추론 강도 단계 보내기 (서버가 지원할 때만)", checked: d.effort, key: "direct-effort",
+        describedby: "direct-effort-help", onchange: (next) => { d.effort = next; after(); } }),
+      h("p", { class: "help", id: "direct-effort-help" }, "켜면 질문 입력창에서 추론 강도를 고를 수 있습니다. 서버가 모르는 항목이면 오류가 날 수 있으니 끄고 쓰세요.")));
+}
+
+function secretField() {
+  const d = draft.direct;
+  const secret = savedDirect().secret || {};
+  const stored = secret.present && !secret.stale && !d.replacing;
+  if (stored) {
+    const last = typeof secret.last4 === "string" && secret.last4 ? ` ••••${secret.last4.slice(-4)}` : "";
+    return h("div", { class: "field", role: "group", "aria-labelledby": "direct-key-label" },
+      h("span", { class: "label", id: "direct-key-label" }, "API 키"),
+      h("div", { class: "row" }, h("span", { class: "mono", "data-key": "direct-key-saved" }, `저장됨${last}`),
+        btn("바꾸기", () => { d.replacing = true; paintDetail(); document.getElementById("direct-key")?.focus(); },
+          { kind: "small", attrs: { "data-key": "direct-key-change" } }),
+        btn("지우기", clearSecret, { kind: "small", attrs: { "data-key": "direct-key-clear" } })));
+  }
+  return h("div", { class: "field" },
+    h("label", { for: "direct-key", id: "direct-key-label" }, "API 키"),
+    h("input", { type: "password", id: "direct-key", value: d.secret, autocomplete: "new-password", spellcheck: "false",
+      "data-key": "direct-key", "aria-describedby": "direct-key-help", maxlength: "2000", name: "direct-key",
+      oninput: (e) => { d.secret = e.target.value; paintChoices(); paintTest(); paintFooter(); } }),
+    secret.stale && h("p", { class: "error", id: "direct-key-stale", role: "status" }, "주소가 바뀌어 API 키를 다시 입력해야 합니다"),
+    h("p", { class: "help", id: "direct-key-help" }, "저장하면 이 컴퓨터에만 보관하고 화면에는 다시 보여 주지 않습니다. 키가 필요 없는 서버라면 비워 두세요."),
+    d.replacing && btn("바꾸기 취소", () => { d.replacing = false; d.secret = ""; paintAi(); },
+      { kind: "quiet small", attrs: { "data-key": "direct-key-cancel" } }));
+}
+
+async function clearSecret() {
+  if (!await confirmDialog({ title: "API 키 지우기", text: "저장된 API 키를 지웁니다. 지운 뒤에는 키를 다시 입력해야 이 서버를 쓸 수 있습니다.",
+    ok: "지우기", danger: true })) return;
+  try {
+    await app.api("/api/settings/direct/secret", "DELETE");
+    data = await app.api("/api/settings");
+    draft.direct.replacing = false;
+    draft.direct.secret = "";
+    saveError = null;
+    toast("API 키를 지웠습니다");
+    await app.loadStatus();
+    models.stale();
+    app.paintShell();
+  } catch (error) {
+    saveError = error;
+  }
+  paintAi();
+}
+
+async function loadModels(list, syncDefaults) {
+  const d = draft.direct;
+  try {
+    const found = (await app.api("/api/settings/direct/models", "POST", {})).models || [];
+    d.models = found.join("\n");
+    list.value = d.models;
+    syncDefaults();
+    modelsReport = { note: found.length ? `${found.length}개를 불러왔습니다. 저장해야 적용됩니다.` : "서버가 모델을 알려 주지 않았습니다. 직접 입력하세요." };
+  } catch (error) {
+    modelsReport = { error: error.message };
+  }
+  paintAi();
+}
+
+// The consent dialog: nothing is sent to a host before this was answered yes for it.
+function askConsent(host) {
+  return new Promise((resolve) => {
+    let answer = false;
+    const yes = h("button", { type: "submit", class: "btn primary", "data-key": "consent-yes" }, "동의하고 사용");
+    const dialog = openDialog({
+      title: "데이터 전송 동의",
+      body: [h("p", null, consentText(host))],
+      footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true, "data-key": "consent-no" } }), yes],
+      onSubmit: async () => {
+        if (yes.disabled) return;
+        yes.disabled = true;
+        dialog.setError(null);
+        try {
+          await app.api("/api/settings/direct/consent", "POST", { host });
+          answer = true;
+          dialog.close();
+        } catch (error) {
+          dialog.setError(error);
+          yes.disabled = false;
+        }
+      },
+      onClose: () => resolve(answer),
+    });
+  });
 }
 
 // Terminal-free `askdb doctor`: make it, read it, copy it, send it to whoever helps.
+const diagnosisButton = () => btn("문제 진단 결과 만들기", (e) => busy(e.currentTarget, async () => {
+  try {
+    diagnosis = (await app.api("/api/doctor", "POST", {})).text;
+    saveError = null;
+  } catch (error) {
+    saveError = error;
+  }
+}).then(paintAi), { kind: "small", attrs: { "data-key": "diagnose" } });
+
 function diagnosisBlock() {
-  const make = btn("문제 진단 결과 만들기", (e) => busy(e.currentTarget, async () => {
-    try {
-      diagnosis = (await app.api("/api/doctor", "POST", {})).text;
-      saveError = null;
-    } catch (error) {
-      saveError = error;
-    }
-  }).then(paintAi), { kind: "quiet small", attrs: { "data-key": "diagnose" } });
-  return h("div", { class: "stack" }, h("div", { class: "row" }, make),
-    h("p", { class: "help" }, "연결이 안 되면 눌러 나온 내용을 복사해 보내 주세요. 비밀값과 주소는 가려지지만 보내기 전에 확인하세요."),
+  return h("div", { class: "stack notes" },
+    h("details", null, summary("연결이 안 될 때"),
+      h("p", { class: "help" }, "‘문제 진단 결과 만들기’를 눌러 나온 내용을 복사해 보내 주세요. 비밀값과 주소는 가려지지만 보내기 전에 확인하세요.")),
     diagnosis && codeBlock(diagnosis, { key: "diagnosis" }));
 }
 
@@ -233,12 +724,12 @@ function diagnosisBlock() {
 
 function stepRow(step) {
   const glyph = step.state === "run" ? h("span", { class: "spin" }) : step.state === "ok" ? icon("tick")
-    : step.state === "fail" ? icon("x") : h("span", null, "–");
+    : step.state === "fail" ? icon("x") : icon("ring");
   return h("li", { class: step.state },
     h("div", { class: "line" }, h("span", { class: "state", "aria-hidden": "true" }, glyph),
-      h("span", null, `${step.code} ${step.label}`, h("span", { class: "muted small" }, ` · ${STATE_WORDS[step.state]}`))),
+      h("span", { class: "step-name" }, `${step.code} ${step.label}`, h("span", { class: "muted small" }, ` · ${STATE_WORDS[step.state]}`))),
     step.state === "fail" && step.hint && callout("crit", h("p", null, step.hint)),
-    step.state === "fail" && step.detail && h("details", null, h("summary", { "data-key": `detail-${step.code}` }, "자세히"),
+    step.state === "fail" && step.detail && h("details", null, summary("자세히", { "data-key": `detail-${step.code}` }),
       codeBlock(step.detail)));
 }
 
@@ -247,25 +738,39 @@ let said = "";
 function paintTest() {
   if (!slots) return;
   const backend = data.backends.find((b) => b.id === draft.backend);
-  if (backend.id !== "opencode") { fill(slots.test); slots.test.className = ""; return; }
+  if (backend.id !== "opencode" && backend.id !== "direct" && !backend.app) { fill(slots.test); slots.test.className = ""; return; }
+  const direct = backend.id === "direct";
+  // Nothing is sent before consent: with unsaved changes the save asks for it first.
+  const unconsented = direct && !connectionDirty() && !directConsented(backend.direct);
+  const empty = direct && !connectionDirty() && !(backend.direct?.base_url && backend.direct?.models?.length);
+  const reason = !backend.supported ? `${backend.app ? backend.label : "OpenCode"}를 먼저 설치하세요.`
+    : backend.app && !backend.consented && !backend.consent_text ? "지금은 시험할 수 없습니다."
+    : unconsented || (backend.app && !backend.consented) ? "먼저 데이터 전송 동의가 필요합니다."
+    : empty ? "주소와 모델 ID를 입력하고 저장하세요." : "";
   slots.test.className = "block";
   const running = testing();
   const proof = proofOf(backend);
   const result = test?.result;
-  const steps = test?.steps?.length ? test.steps : running ? STEPS.map(([code, label]) => ({ code, label, state: "wait" })) : [];
+  const steps = test?.steps?.length ? test.steps : running ? (direct ? [...DIRECT_STEPS, ...STEPS] : STEPS).map(([code, label]) => ({ code, label, state: "wait" })) : [];
   const current = steps.find((s) => s.state === "run");
   said = current ? `${current.label} 확인 중` : "";
   const live = slots.test.querySelector(".live") || h("p", { class: "sr live", "aria-live": "polite" });
-  const passed = !running && !dirty() && proof?.ok;
+  const passed = !running && !connectionDirty() && proof?.ok;
   fill(slots.test,
     h("h3", null, "연결 테스트"),
-    h("p", { class: "help" }, "OpenCode가 askdb의 조회 도구만 쓰도록 제한되는지 확인합니다. 모델에 짧은 요청을 한 번 보냅니다(연습용 데이터 사용)."),
+    h("p", { class: "help" }, backend.app
+      ? "이 앱이 askdb의 조회 도구만 쓰도록 제한되는지 확인합니다. 본인 계정으로 짧은 요청을 한 번 보냅니다(연습용 데이터 사용)."
+      : direct
+      ? "입력한 주소에 연결되는지, 키가 맞는지, 모델이 있는지 확인한 뒤 OpenCode가 askdb의 조회 도구만 쓰도록 제한되는지 확인합니다. 모델에 짧은 요청을 한 번 보냅니다(연습용 데이터 사용)."
+      : "OpenCode가 askdb의 조회 도구만 쓰도록 제한되는지 확인합니다. 모델에 짧은 요청을 한 번 보냅니다(연습용 데이터 사용)."),
     h("div", { class: "row" },
       running ? btn("중지", (e) => busy(e.currentTarget, stopTest), { glyph: "stop", attrs: { "data-key": "test" } })
         : btn("연결 테스트", (e) => busy(e.currentTarget, startTest), { attrs: {
-          "data-key": "test", disabled: !backend.supported || !!modelError(),
-          title: backend.supported ? null : "OpenCode를 먼저 설치하세요." } }),
-      !backend.supported && h("span", { class: "small muted" }, "OpenCode를 찾은 뒤에 테스트할 수 있습니다.")),
+          "data-key": "test", disabled: !!reason || !!modelError(), title: reason || null,
+          "aria-describedby": reason ? "test-reason" : null } }),
+      reason && h("span", { class: "small muted", id: "test-reason" }, reason),
+      unconsented && backend.supported && btn("전송 동의…", (e) => busy(e.currentTarget, consentNow),
+        { kind: "small", attrs: { "data-key": "consent-open" } })),
     live,
     steps.length > 0 && h("ol", { class: "steplist" }, steps.map(stepRow)),
     test?.error && callout("crit", h("p", { class: "message" }, test.error)),
@@ -279,6 +784,20 @@ function paintTest() {
       btn("진단 결과 복사", (e) => copyText(test.report, null), { kind: "quiet small", glyph: "copy", attrs: { "data-key": "report" } }),
       h("span", { class: "small muted" }, "비밀값과 주소는 가려져 있습니다.")));
   if (live.textContent !== said) live.textContent = said;
+}
+
+async function consentNow() {
+  if (await askConsent(savedDirect().host)) {
+    try {
+      data = await app.api("/api/settings");
+      await app.loadStatus();
+      models.stale();
+      app.paintShell();
+    } catch (error) {
+      saveError = error;
+    }
+  }
+  paintAi();
 }
 
 async function startTest() {
@@ -310,6 +829,7 @@ export async function poll() {
   if (!test.running) {
     data = await app.api("/api/settings");
     await app.loadStatus();
+    models.stale();
     app.paintShell();
     if (app.state.view === "settings") paintAi();
   } else if (app.state.view === "settings" && data) {
@@ -323,13 +843,41 @@ export async function poll() {
 
 function paintFooter() {
   if (!slots) return;
-  const changed = dirty();
-  const thenTest = changed && draft.backend === "opencode" && data.backends.find((b) => b.id === "opencode").supported;
   fill(slots.footer,
+    h("p", { class: "help" }, "평가 결과는 연결 방식과 모델마다 다릅니다. 바꾼 뒤에는 askdb eval 을 다시 실행하세요."));
+  paintBar();
+}
+
+// 되돌리기: what was typed or switched and not saved is dropped; the saved state shows again.
+function revert() {
+  draft = null;
+  saveError = null;
+  modelsReport = null;
+  ensureDraft();
+  paintAi();
+}
+
+// The bar of unsaved changes: sticky at the bottom of the page while something differs from what is saved.
+function paintBar() {
+  const changed = !!data && !!draft && dirty();
+  if (!changed && !saveError) {
+    if (bar.contains(document.activeElement)) {  // the focus goes to the connection, not to the page
+      (root.querySelector("[data-key=test]") || ai.querySelector("input:checked"))?.focus({ preventScroll: true });
+    }
+    bar.hidden = true;
+    fill(bar);
+    return;
+  }
+  const chosen = backendOf(draft.backend);
+  const thenTest = changed && connectionDirty() && chosen.supported
+    && (draft.backend === "opencode" || draft.backend === "direct" || (!!chosen.app && chosen.consented));
+  const wasHidden = bar.hidden;
+  bar.hidden = false;
+  fill(bar,
     saveError && callout("crit", h("p", { class: "message" }, saveError.message)),
-    h("p", { class: "help" }, "평가 결과는 연결 방식과 모델마다 다릅니다. 바꾼 뒤에는 askdb eval 을 다시 실행하세요."),
-    h("div", { class: "row end footer-actions" },
-      !changed && h("span", { class: "small muted" }, "바꾼 내용이 없습니다."),
+    h("div", { class: "row" },
+      h("p", { class: "grow" }, changed ? "저장하지 않은 변경이 있습니다." : "저장하지 못했습니다."),
+      btn("되돌리기", revert, { attrs: { "data-key": "revert", disabled: testing() || !changed } }),
       btn(thenTest ? "저장하고 테스트" : "저장", (e) => busy(e.currentTarget, async () => {
         saveError = null;
         try {
@@ -337,14 +885,59 @@ function paintFooter() {
         } catch (error) {
           saveError = error;
         }
-      }).then(paintAi), { kind: changed ? "primary" : "", attrs: {
+      }).then(paintAi), { kind: "primary", attrs: {
         "data-key": "save", disabled: !changed || testing() || !!modelError() } })));
+  if (wasHidden) keepClear();
+}
+
+// The direct connection is saved in steps: its fields, the key, the consent for the host, then the choice.
+async function saveDirect() {
+  const d = draft.direct;
+  const fail = (error) => { saveError = error; paintFooter(); return false; };
+  if (!d.base_url.trim()) return fail(new Error("주소를 입력하세요."));
+  if (directProblem()) return fail(new Error(directProblem()));
+  try {
+    if (directFieldsDirty()) data = await app.api("/api/settings/direct", "PUT", directBody(d));
+    if (d.secret) {
+      await app.api("/api/settings/direct/secret", "PUT", { secret: d.secret });
+      d.secret = "";
+      d.replacing = false;
+    }
+    data = await app.api("/api/settings");
+    const saved = savedDirect();
+    if (!directConsented(saved) && !await askConsent(saved.host)) {
+      Object.assign(draft.direct, directDraft());
+      saveError = new Error("전송에 동의하지 않아 직접 연결을 쓰지 않습니다. 입력한 내용은 저장했습니다.");
+      paintAi();
+      return false;
+    }
+    data = await app.api("/api/settings", "PUT", { backend: "direct", cite: draft.cite, followups: draft.followups });
+    if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
+  } catch (error) {
+    saveError = error;
+    paintAi();
+    return false;
+  }
+  draft = null;
+  modelsReport = null;
+  test = test && { ...test, steps: [], result: null, report: null, error: null };
+  ensureDraft();
+  toast("AI 연결을 바꿨습니다");
+  await app.loadStatus();
+  models.stale();
+  app.paintShell();
+  paintAi();
+  return true;
 }
 
 async function save() {
+  if (draft.backend === "direct") return saveDirect();
   const model = draft.models[draft.backend].trim() || null;
   try {
-    data = await app.api("/api/settings", "PUT", { backend: draft.backend, [draft.backend]: { model } });
+    data = await app.api("/api/settings", "PUT",
+      { backend: draft.backend, cite: draft.cite, followups: draft.followups,
+        [draft.backend]: backendOf(draft.backend).app ? { model, effort: draft.efforts[draft.backend] || null } : { model } });
+    if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
   } catch (error) {
     saveError = error;
     paintFooter();
@@ -355,6 +948,7 @@ async function save() {
   ensureDraft();
   toast("AI 연결을 바꿨습니다");
   await app.loadStatus();
+  models.stale();
   app.paintShell();
   paintAi();
   return true;
@@ -362,51 +956,501 @@ async function save() {
 
 // --- tools, screen, project ---------------------------------------------------------------------
 
-const segment = (name, label, options, checked, onchange) => h("fieldset", { class: "stack" }, h("legend", null, label),
-  h("div", { class: "seg" }, options.map(([value, word]) => h("label", null,
-    h("input", { type: "radio", name, value, checked: value === checked, "data-key": `${name}-${value}`,
-      "data-choice": name === "mode-setting" ? "mode" : name === "theme" ? "theme" : null, onchange: () => onchange(value) }),
-    h("span", null, word)))));
+// One setting as a row: its name and a sentence on the left, the segment on the right.
+const CHOICE = { "mode-setting": "mode", theme: "theme", density: "density" };
+const segment = (name, label, options, checked, onchange, help) => h("div", { class: "set-row", role: "radiogroup",
+  "aria-labelledby": `set-${name}-label` },
+h("div", { class: "set-label" }, h("span", { class: "label", id: `set-${name}-label` }, label), help && h("p", { class: "help" }, help)),
+h("div", { class: "seg" }, options.map(([value, word]) => h("label", null,
+  h("input", { type: "radio", name, value, checked: value === checked, "data-key": `${name}-${value}`,
+    "data-choice": CHOICE[name] || null, onchange: () => onchange(value) }),
+  h("span", null, word)))));
 
 function paintTools() {
   const mcp = app.state.project?.mcp;
-  fill(tools, h("h2", null, "OpenCode에서 직접 쓰기 (선택)"),
-    h("p", { class: "help" }, "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 아래 명령을 터미널에 붙여 넣으세요."),
+  fill(tools,
     mcp ? [h("div", { class: "stack" }, h("h3", null, "1. 연결"), codeBlock(mcp.opencode, { key: "mcp-connect" })),
       h("div", { class: "stack" }, h("h3", null, "2. 확인"), codeBlock("opencode mcp list", { key: "mcp-check" }),
         h("p", { class: "help" }, "목록에 askdb가 보이면 됩니다."))] : skeleton());
 }
 
+let advancedSwitch = null;
+
 function buildScreen() {
-  limits = h("p", { class: "help num" });
+  advancedSwitch = switchControl({ label: "고급 기능 표시", checked: app.advanced(), key: "advanced",
+    describedby: "advanced-help", onchange: (next) => app.setAdvanced(next) });
+  limits = h("div", { class: "notes" });
   limits.hidden = true;
-  fill(screen, h("h2", null, "화면"),
-    h("div", { class: "stack" }, segment("mode-setting", "화면 모드", [["auto", "자동"], ["app", "앱"], ["desktop", "데스크톱"]], "auto",
-      (value) => app.chooseMode(value)), h("p", { class: "help" }, "자동은 창 너비에 맞춥니다.")),
-    segment("theme", "테마", [["auto", "자동"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)), limits);
+  // The density radios (data-choice=density) are wired by app.js, like the theme and mode ones.
+  fill(screen,
+    segment("theme", "테마", [["auto", "시스템"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)),
+    segment("mode-setting", "화면 모드", [["auto", "자동"], ["desktop", "데스크톱"], ["app", "앱"]], "auto",
+      (value) => app.chooseMode(value), "자동은 창 너비에 맞춥니다."),
+    segment("density", "밀도", [["standard", "보통"], ["compact", "촘촘하게"]], "standard",
+      () => {}, "촘촘하게는 한 화면에 더 많은 줄을 보여 줍니다."),
+    h("div", { class: "set-row set-advanced" }, advancedSwitch,
+      h("p", { class: "help", id: "advanced-help" },
+        "SQL 화면, 답의 SQL 문, 답변 평가를 보여 줍니다. 화면에서 숨길 뿐이며 접근을 막지는 않습니다.")),
+    limits);
 }
 
 // The server's setting, shown for reference only; nothing until the conversations are loaded.
 function paintLimits() {
   const limit = app.state.chats?.max_asks;
-  limits.textContent = limit ? `동시 답변 ${limit}개 (ASKDB_MAX_ASKS)` : "";
+  fill(limits, limit && [h("p", { class: "help num" }, `동시 답변 ${limit}개`),
+    h("details", null, summary("자세히"), h("p", { class: "help" }, "서버 설정 ASKDB_MAX_ASKS 의 값이며, 여기서는 바꿀 수 없습니다."))]);
   limits.hidden = !limit;
 }
 
 function syncChoices() {
-  const { mode, theme } = app.choices();
-  for (const radio of screen.querySelectorAll("input")) radio.checked = radio.value === (radio.name === "theme" ? theme : mode);
+  const { mode, theme, density } = app.choices();
+  const now = { theme, "mode-setting": mode, density: density || "standard" };
+  for (const radio of screen.querySelectorAll("input[type=radio]")) radio.checked = radio.value === now[radio.name];
 }
 
 function paintProject() {
   const project = app.state.project;
-  if (!project) { fill(projectCard, h("h2", null, "프로젝트"), skeleton()); return; }
+  if (!project) { fill(projectCard, skeleton()); return; }
   const rows = [["프로젝트 폴더", project.root], ["기준 파일", project.overrides_path]].flatMap(([label, value], i) => {
     const cell = h("dd", { class: "mono", lang: "en", translate: "no" }, value);
     return [h("dt", null, label), cell, h("dd", { class: "act" },
       btn("복사", () => copyText(value, cell), { kind: "small", glyph: "copy", attrs: { "aria-label": `${label} 복사`, "data-key": `path-${i}` } }))];
   });
-  fill(projectCard, h("h2", null, `프로젝트 · ${project.id}`), h("dl", { class: "pairs" }, rows),
+  secs.project.lead.textContent = `${project.id} · 프로젝트 폴더와 기준 파일의 위치입니다.`;
+  fill(projectCard, h("dl", { class: "pairs" }, rows),
     app.state.mode === "app" && h("div", { class: "row" },
       btn("새 프로젝트", app.newProject, { glyph: "plus", attrs: { "data-key": "new-project" } })));
+}
+
+// --- backup and restore -------------------------------------------------------------------------
+
+// Reads the list, the state of this project's backup and its setting; looks again while one runs.
+async function loadBackups() {
+  const id = app.state.id;
+  if (!app.FEATURES.backup || !id) return;
+  const mine = backups;
+  try {
+    const [list, run, auto, place] = await Promise.all([app.api("/api/backups"), app.api(`${app.base(id)}/backup`),
+      app.api(`${app.base(id)}/backup/auto`), app.api("/api/data").catch(() => null)]);
+    if (mine !== backups || id !== app.state.id) return;
+    Object.assign(backups, { id, list, run, every: auto.every, info: place?.backup || null, error: null });
+  } catch (error) {
+    if (mine !== backups || id !== app.state.id) return;
+    backups.error = error;
+  }
+  await settle();
+  paintBackups();
+  watch();
+}
+
+// Says what ended since the last look.
+async function settle() {
+  const { run, list } = backups;
+  if (backups.made && run && !run.running) {
+    backups.made = false;
+    if (!run.error) toast("백업했습니다");
+  }
+  if (backups.restoring && list && !list.restore.running) {
+    const name = backups.restoring;
+    backups.restoring = null;
+    if (!list.restore.error) {
+      await app.loadStatus().catch(app.fail);
+      backups.restored = name;
+      backups.folders = list.restore.folder_sources || 0;
+      app.paintShell();
+      if (!backups.folders) toast(RESTORED);  // with folder sources the callout says it (and where to go on)
+    }
+  }
+}
+
+function watch() {
+  const { list, scan } = backups;
+  const running = backups.run?.running || list?.restore.running || list?.carry?.running || list?.checking?.length
+    || scan?.checking?.length;
+  if (!running || watching || app.state.view !== "settings") return;
+  watching = setTimeout(async () => {
+    watching = null;
+    if (app.state.view !== "settings") return;
+    if (backups.scan?.checking?.length) await scanFolder(backups.scan.folder);
+    loadBackups();
+  }, 1000);
+}
+
+// A control that is pressed, re-painted and perhaps disabled for a while must not leave the focus on the page
+// body: `want` names it, and the next paint of the card (or the heading of the section, when the control is not
+// there yet) takes the focus back, unless the person has moved on by then.
+let want = null;
+function wantFocus(key) {
+  want = key;
+  const off = new AbortController();
+  const drop = () => { want = null; off.abort(); };
+  addEventListener("pointerdown", drop, { signal: off.signal, capture: true });
+  addEventListener("keydown", drop, { signal: off.signal, capture: true });
+}
+
+function holdFocus() {
+  if (!want) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && !active.disabled) return;
+  const found = backupCard.querySelector(`[data-key="${CSS.escape(want)}"]`);
+  if (found && !found.disabled) {
+    want = null;
+    found.focus({ preventScroll: true });
+  } else {
+    secs.backup.heading.focus({ preventScroll: true });
+  }
+}
+
+async function makeBackup() {
+  wantFocus("backup-now");
+  try {
+    await app.api(`${app.base()}/backup`, "POST", { with_reports: backups.withReports });
+    backups.made = true;
+    await loadBackups();
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+async function chooseEvery(value) {
+  try {
+    backups.every = (await app.api(`${app.base()}/backup/auto`, "PUT", { every: value })).every;
+    toast("자동 백업 설정을 바꿨습니다");
+  } catch (error) {
+    app.fail(error);
+  }
+  paintBackups();
+}
+
+async function deleteBackup(item) {
+  const sure = await confirmDialog({ title: "백업 삭제", ok: "삭제", danger: true,
+    text: `${item.project} · ${when(item.created_at)} 백업을 삭제합니다. 되돌릴 수 없습니다.` });
+  if (!sure) return;
+  try {
+    await app.api("/api/backups", "DELETE", { file: item.file });
+    await loadBackups();
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+// One backup in words, where there is no table.
+export const backupLine = (item) => [when(item.created_at), item.project, KINDS[item.kind] || item.kind,
+  bytes(item.bytes)].join(" · ");
+
+// 다른 PC로 내보내기…: a bundle of this project (design §7.1). The folder field starts at the backup folder; a
+// folder typed there goes to the server first (POST /api/backups/target, which checks it and answers a token), and
+// the export is asked for with that token: no request carries the folder itself.
+function exportDialog() {
+  const first = backups.list?.folder || "";
+  const base = app.base();
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  let closed = false;
+  const boxes = EXPORT_WITH.map(([key, text, on]) => [key, h("input", { type: "checkbox", checked: on, "data-key": `export-${key}` }), text]);
+  const input = h("input", { type: "text", id: "export-folder", value: first, autocomplete: "off", spellcheck: "false",
+    "data-key": "export-folder" });
+  const result = h("div", { class: "dl-export-done", role: "status" });
+  const go = h("button", { type: "submit", class: "btn primary" }, "내보내기");
+  const dialog = openDialog({
+    title: "다른 PC로 내보내기",
+    body: h("div", { class: "stack" },
+      h("div", { class: "stack" }, boxes.map(([, box, text]) => h("label", { class: "check" }, box, h("span", null, text)))),
+      h("div", { class: "field" }, h("label", { for: "export-folder" }, "내보낼 폴더"), input),
+      EXPORT_NOT_IN.map((text) => h("p", { class: "help" }, text)),
+      result),
+    footer: [btn("닫기", () => dialog.close()), go],
+    onClose: () => { closed = true; },
+    onSubmit: () => busy(go, async () => {
+      dialog.setError(null);
+      fill(result, h("p", null, "내보내는 중…"));
+      const body = { with: Object.fromEntries(boxes.map(([key, box]) => [key, box.checked])) };
+      const wanted = input.value.trim();
+      try {
+        if (wanted && wanted !== first) body.place = (await app.api("/api/backups/target", "POST", { folder: wanted })).place;
+        await app.api(`${base}/export`, "POST", body);
+        let state;
+        do {
+          await wait(800);
+          state = await app.api(`${base}/backup`);
+        } while (state.running && !closed);
+        if (state.running) return;
+        if (state.error) throw new Error(`내보내지 못했습니다. ${state.error}`);
+        if (!state.export) throw new Error("내보낸 파일을 확인하지 못했습니다. 백업 목록을 확인하세요.");
+        const { file, folder, bytes: size } = state.export;
+        const sep = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
+        fill(result, h("p", null, `내보냈습니다: ${folder}${sep}${file} (${bytes(size ?? 0)})`),
+          h("div", { class: "row" }, copyButton(folder, null, "export-copy", "폴더 경로 복사")));
+        loadBackups();
+      } catch (error) {
+        fill(result);
+        dialog.setError(error);
+      }
+    }),
+  });
+}
+
+// What this view does once the server has taken a restore.
+async function watchRestore(name) {
+  Object.assign(backups, { restoring: name, restored: null });
+  await loadBackups();
+}
+
+// Also the way in from the first screen, which has no project: `onDone(name)` then waits for it.
+export function restoreDialog(item, { onDone = watchRestore, place = null } = {}) {
+  const taken = new Set((app.state.status?.projects || []).map((p) => p.id.toLowerCase()));
+  const stem = `${item.project.slice(0, 56)}_복원`;
+  let suggested = stem;
+  for (let n = 2; taken.has(suggested.toLowerCase()); n += 1) suggested = `${stem}${n}`;
+  const input = h("input", { type: "text", id: "restore-name", maxlength: "64", value: suggested, autocomplete: "off",
+    spellcheck: "false", "aria-describedby": "restore-help" });
+  const yes = h("button", { type: "submit", class: "btn primary" }, "복원");
+  const dialog = openDialog({
+    title: "새 프로젝트로 복원",
+    body: h("div", { class: "field" }, h("label", { for: "restore-name" }, "새 프로젝트 이름"), input,
+      h("p", { class: "help", id: "restore-help" },
+        `${when(item.created_at)} 백업(${item.project})을 새 프로젝트로 풉니다. 지금 있는 프로젝트는 바뀌지 않습니다.`)),
+    footer: [btn("취소", () => dialog.close()), yes],
+    onSubmit: () => busy(yes, async () => {
+      dialog.setError(null);
+      const name = input.value.trim();
+      if (!NAME.test(name)) {
+        dialog.setError(new Error("이름은 한글·영문·숫자·-·_ 로 1~64자입니다."));
+        return;
+      }
+      try {
+        await app.api("/api/backups/restore", "POST", place ? { file: item.file, name, place } : { file: item.file, name });
+      } catch (error) {
+        dialog.setError(error);
+        return;
+      }
+      wantFocus(`restore-${item.file}`);
+      dialog.close();
+      await onDone(name);
+    }),
+  });
+}
+
+// What 검사 found, in words.
+function checkLine(item, running) {
+  if (running) return h("p", { class: "bk-meta", role: "status" }, "검사하는 중…");
+  if (!item.checked) return null;
+  return h("p", { class: "bk-meta", role: "status" },
+    item.checked.ok ? "검사했습니다: 이상 없음" : "검사했습니다: 파일이 깨졌습니다",
+    !item.checked.ok && item.checked.error && ` (${item.checked.error})`);
+}
+
+async function checkBackup(item, place) {
+  try {
+    await app.api("/api/backups/check", "POST", place ? { file: item.file, place } : { file: item.file });
+  } catch (error) {
+    app.fail(error);
+    return;
+  }
+  if (place) await scanFolder(backups.scan.folder);
+  await loadBackups();
+}
+
+// A backup is a row: when, what kind, where it is, and on the right what can be done with it. `place` is the token
+// of a scanned folder (then there is no 삭제 here).
+function backupRow(item, { place = null, restoreRunning = false, checking = [] } = {}) {
+  const key = `${place ? "scan-" : ""}${item.file}`, name = `${item.project} ${when(item.created_at)} 백업`;
+  const running = checking.includes(item.file);
+  return h("li", { class: "bk-row" },
+    h("div", { class: "bk-info" },
+      h("p", { class: "bk-line" }, h("b", { class: "num" }, when(item.created_at)),
+        h("span", { class: item.kind === "upgrade" ? "chip info" : "chip" }, KINDS[item.kind] || item.kind),
+        item.where === "local" && h("span", { class: "chip" }, "이 컴퓨터")),
+      h("p", { class: "bk-meta num" }, [item.project, bytes(item.bytes), item.askdb && `askdb ${item.askdb}`].filter(Boolean).join(" · ")),
+      checkLine(item, running)),
+    h("div", { class: "bk-acts" },
+      btn("검사", () => checkBackup(item, place), { kind: "small", attrs: { disabled: running,
+        "aria-label": `${name} 검사`, "data-key": `check-${key}` } }),
+      btn("새 프로젝트로 복원…", () => restoreDialog(item, { place }), { kind: "small", attrs: {
+        disabled: restoreRunning, "data-key": `restore-${key}` } }),
+      !place && (item.kind === "manual" || item.kind === "export") && btn("삭제", () => deleteBackup(item), { kind: "quiet small", attrs: {
+        "aria-label": `${name} 삭제`, "data-key": `delete-${item.file}` } })));
+}
+
+function backupList(items, options) {
+  return [h("ul", { class: "bk-list", "aria-label": "백업 목록", "data-scroll": options.place ? "scanned" : "backups" },
+    items.map((item) => backupRow(item, options))),
+  h("p", { class: "help" }, CHECK_SAYS)];
+}
+
+// --- 백업 폴더 (design §6.1) ----------------------------------------------------------------------
+
+async function saveFolder(body) {
+  backups.info = await call(BACKUP_FOLDER, "PUT", body);
+  await loadBackups();
+}
+
+async function chooseKeep(value) {
+  try {
+    backups.info = await call(BACKUP_FOLDER, "PUT", { keep: value });
+    toast("자동 백업 설정을 바꿨습니다");
+  } catch (error) {
+    app.fail(error);
+  }
+  paintBackups();
+}
+
+const notMoved = (count) => `지금 있는 백업 ${count}개는 옮기지 않습니다. 이전 폴더에 그대로 있습니다: `;
+
+// 바꾸기…: the field and result of the 저장 위치 dialog, with the purpose "backup".
+function folderDialog(info) {
+  const field = folderField({ purpose: "backup", label: "백업 폴더", onChange: sync, onEnter: () => yes.click() });
+  const yes = h("button", { type: "submit", class: "btn primary", disabled: true }, "저장");
+  const dialog = openDialog({
+    title: "백업 폴더 바꾸기",
+    body: h("div", { class: "stack" },
+      h("p", { class: "help" }, notMoved(backups.list?.backups.length ?? 0), h("span", { class: "mono", lang: "en", translate: "no" }, info.folder)),
+      field.node),
+    footer: [btn("취소", () => dialog.close()), yes],
+    onSubmit: () => busy(yes, async () => {
+      await field.ensure();
+      if (!field.ready()) return;
+      try {
+        await saveFolder({ folder: field.value(), keep: info.keep, accept: field.accept() });
+      } catch (error) {
+        if (error.data?.report) field.show(error.data.report);
+        else field.say(callout("crit", h("p", { class: "message" }, error.message)));
+        return;
+      }
+      dialog.close();
+      toast("백업 폴더를 바꿨습니다.");
+    }),
+  });
+  function sync() {
+    yes.disabled = !field.ready();
+  }
+}
+
+async function backupDefault(info) {
+  const sure = await confirmDialog({ title: "기본으로", ok: "기본으로",
+    text: `${notMoved(backups.list?.backups.length ?? 0)}${info.folder}` });
+  if (!sure) return;
+  try {
+    await saveFolder({ folder: null, keep: info.keep });
+    toast("백업 폴더를 바꿨습니다.");
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+async function carryNow() {
+  try {
+    await app.api("/api/backups/carry", "POST", {});
+  } catch (error) {
+    app.fail(error);
+  }
+  await loadBackups();
+}
+
+function folderBlock(list) {
+  const info = backups.info;
+  if (!info) return null;
+  const carry = list.carry || {};
+  const select = h("select", { id: "backup-keep", "data-key": "backup-keep", onchange: (e) => chooseKeep(Number(e.target.value)) },
+    KEEPS.map((n) => h("option", { value: String(n) }, String(n))));
+  select.value = String(info.keep);
+  const waiting = info.spooled || 0;
+  return h("div", { class: "bk-folder" },
+    h("h3", null, "백업 폴더"),
+    pathLine(info.folder, "backup-folder"),
+    h("p", { class: "dl-meta", role: "status" }, info.available
+      ? `연결됨${typeof info.free === "number" ? ` · 남은 공간 ${bytes(info.free)}` : ""}` : "연결할 수 없음"),
+    h("div", { class: "row" },
+      btn("바꾸기…", () => folderDialog(info), { attrs: { "data-key": "backup-change" } }),
+      info.custom && btn("기본으로", () => backupDefault(info), { attrs: { "data-key": "backup-default" } })),
+    h("label", { class: "bk-keep", for: "backup-keep" }, "자동 백업은 최근 ", select, "개를 남깁니다."),
+    waiting > 0 && callout("warn", h("p", null, info.available
+      ? `이 컴퓨터에 만들어 둔 백업 ${waiting}개가 아직 백업 폴더로 옮겨지지 않았습니다.`
+      : `백업 폴더에 연결할 수 없어 이 컴퓨터에 ${waiting}개를 만들어 두었습니다. 연결되면 옮깁니다.`),
+    { action: btn("지금 옮기기", () => carryNow(), { kind: "small", attrs: { disabled: !!carry.running, "data-key": "backup-carry" } }) }),
+    carry.running && h("p", { class: "help", role: "status" }, "옮기는 중입니다…"),
+    info.available && carry.error && h("p", { class: "dl-problem" }, icon("warn"), h("span", null, `옮기지 못했습니다. ${carry.error}`)),
+    carry.kept?.length > 0 && h("p", { class: "dl-note" }, icon("info"),
+      h("span", null, `이름은 같지만 내용이 다른 파일이 백업 폴더에 있어 ${carry.kept.length}개는 이 컴퓨터에 남겼습니다.`)));
+}
+
+// --- 다른 폴더의 백업에서 복원 (design §6.3) ----------------------------------------------------------
+
+async function scanFolder(text) {
+  const wanted = (text ?? backups.scanText).trim();
+  if (!wanted) return;
+  backups.scanning = true;
+  backups.scanError = null;
+  paintBackups();
+  try {
+    backups.scan = await app.api("/api/backups/scan", "POST", { folder: wanted });
+  } catch (error) {
+    backups.scan = null;
+    backups.scanError = error;
+  }
+  backups.scanning = false;
+  paintBackups();
+  watch();
+}
+
+function scanBlock(list) {
+  const input = h("input", { type: "text", id: "backup-scan", value: backups.scanText, autocomplete: "off", spellcheck: "false",
+    "data-key": "backup-scan", oninput: (e) => { backups.scanText = e.target.value; },
+    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); scanFolder(); } } });
+  const { scan } = backups;
+  return h("div", { class: "bk-scan" },
+    h("h3", null, "다른 폴더의 백업에서 복원"),
+    h("div", { class: "field" }, h("label", { for: "backup-scan" }, "백업 파일이 있는 폴더"),
+      h("div", { class: "dl-inline" }, input,
+        btn("찾기", () => scanFolder(), { attrs: { disabled: backups.scanning, "data-key": "backup-scan-go" } }))),
+    backups.scanning && h("p", { class: "help", role: "status" }, "찾는 중…"),
+    backups.scanError && callout("crit", h("p", { class: "message" }, backups.scanError.message)),
+    scan && h("p", { class: "dl-meta" }, h("span", { class: "mono", lang: "en", translate: "no" }, scan.folder)),
+    scan && (scan.backups.length
+      ? backupList(scan.backups, { place: scan.place, restoreRunning: !!list.restore.running, checking: scan.checking || [] })
+      : h("p", { class: "help", role: "status" }, NO_BACKUPS_HERE)));
+}
+
+function paintBackups() {
+  const shown = app.FEATURES.backup && !!app.state.id;
+  secs.backup.el.hidden = !shown;
+  index.querySelector("[data-key=set-go-backup]").hidden = !shown;
+  if (!shown) return;
+  const { list, run, every, error } = backups;
+  if (!list || backups.id !== app.state.id) {
+    fill(backupCard, error ? [errorCallout(error, "백업 정보를 불러오지 못했습니다."),
+      h("div", { class: "row" }, btn("다시 시도", loadBackups))] : skeleton());
+    return;
+  }
+  const restore = list.restore;
+  const select = h("select", { id: "backup-every", "data-key": "backup-every",
+    onchange: (e) => chooseEvery(e.target.value) },
+  PERIODS.map(([value, word]) => h("option", { value }, word)));
+  select.value = every;
+  fill(backupCard,
+    folderBlock(list),
+    h("div", { class: "row" },
+      btn("지금 백업", (e) => busy(e.currentTarget, makeBackup), { attrs: { disabled: run.running, "data-key": "backup-now" } }),
+      h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: backups.withReports, "data-key": "backup-reports",
+          onchange: (e) => { backups.withReports = e.target.checked; } }),
+        h("span", null, "리포트 파일 포함"))),
+    h("div", { class: "row" },
+      btn("다른 PC로 내보내기…", () => exportDialog(), { attrs: { "data-key": "backup-export" } })),
+    run.running && h("p", { class: "help", role: "status" }, "백업하는 중입니다…"),
+    run.error && callout("crit", h("p", { class: "message" }, `백업하지 못했습니다. ${run.error}`)),
+    error && errorCallout(error),
+    h("div", { class: "field" }, h("label", { for: "backup-every" }, "자동 백업"), select,
+      h("p", { class: "help" }, "자동 백업은 askdb가 켜져 있고 이 프로젝트가 쉬고 있을 때 만듭니다.")),
+    restore.running && h("p", { class: "help", role: "status" }, `${restore.name} 으로 복원하는 중입니다…`),
+    restore.error && callout("crit", h("p", { class: "message" }, `복원하지 못했습니다. ${restore.error}`)),
+    backups.restored && callout("good", h("p", null, `${backups.restored}: ${backups.folders > 0 ? IMPORTED(backups.folders) : RESTORED}`), {
+      role: "status",
+      action: [backups.folders > 0 && btn("자료 폴더 연결", () => repointDialog(app.base(backups.restored)),
+        { kind: "small", attrs: { "data-key": "connect-restored" } }),
+      btn("열기", () => app.go(null, backups.restored), { kind: "small", attrs: { "data-key": "open-restored" } })] }),
+    list.backups.length
+      ? backupList(list.backups, { restoreRunning: !!restore.running, checking: list.checking || [] })
+      : h("p", { class: "help" }, "아직 백업이 없습니다."),
+    scanBlock(list));
+  holdFocus();
 }

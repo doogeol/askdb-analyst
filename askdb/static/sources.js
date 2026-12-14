@@ -1,86 +1,197 @@
-// 자료: what to read, the sync that reads it, and what could not be read.
+// 자료: what to read, filed under categories, the sync that reads it, and what could not be read.
 import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, dataTable, duration, emptyState,
-  errorCallout, num, openDialog, skeleton, toast, viewhead, when } from "./ui.js";
+  errorCallout, iconButton, num, openDialog, openMenu, searchBox, skeleton, summary, switchControl, toast, viewhead,
+  when } from "./ui.js";
+import * as upload from "./upload.js";
+import { repointDialog } from "./data.js";
+import * as repo from "./repo.js";
 
-const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" } };
-let app, root, actions, column, guide, card, list, left;
+const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
+  files: { word: "파일", glyph: "doc" } };
+const DRAGGED = "application/x-askdb-source";
+const DEPTH = 3;  // levels of categories
+const STATES = { pending: ["대기", "warn"], ready: ["준비됨", "good"], failed: ["실패", "crit"] };
+const AFTER_ADDING = "동기화하면 질문과 파일 보기에 나타납니다.";
+const STALE = "다른 곳에서 분류가 바뀌어 새로 불러왔습니다. 다시 시도하세요.";
+const LISTED = 200;  // files of a bundle shown before "더 보기"
+const EVERY = [["off", "끔"], ["1h", "1시간마다"], ["6h", "6시간마다"], ["24h", "매일"]];
+// A run of the automatic sync: the word, its glyph and the glyph's tone.
+const RUNS = { ok: ["성공", "tick", "good"], failed: ["실패", "warn", "crit"], yielded: ["미룸", "queue", ""], cancelled: ["중지", "stop", ""] };
+const RECENT = 5;  // runs shown before "전체 보기"
+
+// The bar of the three 자료 views (등록, 파일, 비교): drawer button and the segment, nothing else (design §4.9).
+// The title of the page is its own block in the scroll area.
+export function segHead(app, current, key = "") {
+  const head = viewhead({ title: "자료" });
+  const seg = h("nav", { class: "seg", "aria-label": "자료 화면" },
+    [["sources", "등록"], ["files", "파일"], ["diff", "비교"]].map(([view, label]) =>
+      h("a", { href: app.hashOf(view), "aria-current": view === current ? "page" : null,
+        "data-key": key ? `${key}-${view}` : null }, label)));
+  head.querySelector(".vh-title").replaceWith(seg);
+  head.classList.add("seghead");
+  return head;
+}
+
+let app, root, actions, column, guide, card, layout, side, search, searchField, tree, treeSelect, selectMore, newTop, damaged, list, left;
 let noPull = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
-let head = null, headFor = "";
+let head = null, headFor = "", seg = null;
+let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, autoAll = false, autoPainted = "", shownAuto = false;
+let autoOpen = false, line, lineFor = "", reading = "";  // reading: the source the running sync is on
+let cats = null, catsError = null, catsLoading = null;
+let selected = "all", query = "", focused = null;  // "all", "none" (미분류) or a category id
+const folded = new Set();  // categories closed in the tree
+const bundles = new Map();  // name -> {stamp, data, error}
+const opened = new Map();  // bundle name -> how many of its files are shown, while its list is open
 
 export function init(given) {
   app = given;
+  repo.init(given);
   root = document.getElementById("v-sources");
   actions = h("div", { class: "actions" });
   guide = h("div");
   card = h("div");
-  list = h("div", { class: "column" });
-  left = h("div", { class: "column" });
-  column = h("div", { class: "column" },
-    h("p", { class: "help" }, "분석할 폴더, 저장소, 웹사이트를 등록하고 동기화합니다."), guide, card, list, left);
-  root.append(h("div", { class: "scroll", tabindex: "-1" }, column));
+  line = h("div", { class: "syncline-box" });
+  autoNotesBox = h("div", { class: "stack" });
+  autoBox = h("div", { class: "stack", id: "auto-card" });
+  list = h("div", { class: "src-list" });
+  left = h("div", { class: "stack src-left" });
+  damaged = h("div");
+  searchField = searchBox({ label: "자료 검색", placeholder: "자료 검색", key: "src-search", attrs: { maxlength: "100" },
+    oninput: (value) => { query = value.trim(); paintList(); } });
+  search = searchField.input;
+  tree = h("div", { class: "cat-tree", role: "tree", "aria-label": "분류", onkeydown: onTreeKey, onclick: onTreeClick,
+    oncontextmenu: onTreeMenu, ondragover: onDragOver, ondragleave: onDragLeave, ondrop: onDrop });
+  treeSelect = h("select", { "aria-label": "분류", "data-key": "cat-select", onchange: () => { selected = treeSelect.value; paintSources(); } });
+  selectMore = iconButton("more", "고른 분류 메뉴", (e) => openMenu(e.currentTarget, categoryItems(selected)), { cls: "cat-selmore" });
+  selectMore.setAttribute("data-key", "cat-selmore");
+  newTop = btn("분류", () => createDialog(null), { kind: "quiet small cat-new", glyph: "plus", attrs: { "data-key": "cat-new" } });
+  side = h("div", { class: "src-side" }, searchField, tree,
+    h("div", { class: "cat-narrow field" }, treeSelect, selectMore), newTop);
+  layout = h("div", { class: "src-layout" }, side, h("div", { class: "src-main" }, damaged, list, left));
+  app.pane("sources", side, layout, { view: "sources", rail: false });
+  column = h("div", { class: "column src-page" },
+    h("div", { class: "pagehead" },
+      h("div", { class: "pagehead-text" }, h("h1", null, "자료"),
+        h("p", { class: "help" }, "분석할 폴더, 저장소, 웹사이트, 파일을 등록하고 동기화합니다.")),
+      actions),
+    guide, line, card, autoNotesBox, autoBox, layout);
+  root.append(h("div", { class: "scroll", tabindex: "-1", role: "region", "aria-label": "자료 등록 내용" }, column));
 }
 
-// The header differs by mode and names the project in app mode: it is rebuilt when either changes.
+// The bar names the project in app mode: it is rebuilt when the mode or the project changes.
 function paintHead() {
   const wanted = `${app.state.mode} ${app.state.id}`;
   if (wanted === headFor) return;
   headFor = wanted;
-  const next = viewhead({ title: "자료", actions: [actions] });
+  const next = segHead(app, "sources");
   if (head) head.replaceWith(next);
   else root.prepend(next);
   head = next;
 }
 
+// The clear button of the search box follows the text that was set from here.
+function clearSearch() {
+  search.value = "";
+  search.dispatchEvent(new Event("input"));
+}
+
 export function reset() {
   noPull = logsOpen = skippedOpen = false;
   lastPull = runningCard = null;
-  filter = "";
-  fill(card);
-  fill(list);
-  fill(left);
-  fill(guide);
-  fill(actions);
+  reading = "";
+  cats = catsError = catsLoading = null;
+  filter = query = "";
+  selected = "all";
+  focused = null;
+  folded.clear();
+  bundles.clear();
+  opened.clear();
+  repo.reset();
+  clearSearch();
+  autoOpen = false;
+  lineFor = "";
+  auto = autoError = autoDraft = null;
+  autoAll = shownAuto = false;
+  autoPainted = "";
+  for (const node of [card, line, autoNotesBox, autoBox, list, left, guide, actions, tree, damaged]) fill(node);
+}
+
+export function enter() {
+  loadCategories();
+  loadAuto();
 }
 
 export function leave() { app.state.justSynced = false; }
 
 const syncing = () => app.state.project?.busy === "sync";
+// Whether the last sync, running or ended, was one askdb started by itself.
+const automatic = () => !!(app.FEATURES.auto && app.state.project?.sync.auto);
 
 export function paint() {
   const { project, review } = app.state;
   paintHead();
   if (!project) {
+    layout.hidden = true;
     fill(card, skeleton());
+    fill(line);
+    fill(autoNotesBox);
+    fill(autoBox);
+    autoPainted = "";
     return;
   }
-  const sources = project.sources;
   paintActions();
   fill(guide, !project.warehouse.exists && app.stepsGuide());
   progress();
-  fill(list, !sources.length ? emptyState({
-    glyph: "src", title: "분석할 자료를 추가하세요",
-    text: "폴더, GitHub 저장소, 웹사이트를 등록하면 그 안의 표와 문서를 읽습니다. 원본은 바꾸지 않습니다.",
-    actions: btn("자료 추가", openAdd, { kind: "primary", glyph: "plus", attrs: { "data-key": "add-source-empty" } }),
-  }) : sources.map(sourceCard));
+  paintLine();
+  paintAuto();
+  layout.hidden = false;
+  paintSources();
   fill(left, review && leftOut(review));
+  if (!cats && !catsError) loadCategories();
+}
+
+// The sync button goes away while a sync runs and comes back when it ends: the focus it held must not fall to the
+// page body. `wantSync` is set by the press; the paints of the actions and of the card give it back (to 중지 while
+// it runs), unless the person has moved on by then.
+let wantSync = null;
+function pressSync(button, work) {
+  wantSync = button.getAttribute("data-key");
+  const off = new AbortController();
+  const drop = () => { wantSync = null; off.abort(); };
+  addEventListener("pointerdown", drop, { signal: off.signal, capture: true });
+  addEventListener("keydown", drop, { signal: off.signal, capture: true });
+  return busy(button, work);
+}
+
+function holdSync() {
+  if (!wantSync) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && !active.disabled) return;
+  const found = root.querySelector(`[data-key="${CSS.escape(wantSync)}"]`);
+  const target = found && !found.disabled ? found : root.querySelector('[data-key="sync-stop"]:not(:disabled)');
+  if (!target) return;
+  if (target === found) wantSync = null;
+  target.focus({ preventScroll: true });
 }
 
 function paintActions() {
   const { project, justSynced } = app.state;
   const sources = project.sources;
-  const remote = sources.some((s) => s.type !== "folder");
+  const remote = sources.some((s) => s.type === "github" || s.type === "site");
   const sync = project.sync;
-  const due = !project.warehouse.exists || project.warehouse.stale || sync.error || sync.cancelled;
+  shownAuto = syncing() && automatic();
   const open = actions.querySelector("details")?.open;
-  fill(actions, sources.length > 0 && [
-    remote && !syncing() && h("details", { class: "options", open }, h("summary", { "data-key": "sync-options" }, "옵션"),
+  fill(actions, [
+    sources.length > 0 && remote && !syncing() && h("details", { class: "options", open }, summary("옵션", { "data-key": "sync-options" }),
       h("div", { class: "card panel" }, h("label", { class: "check" },
         h("input", { type: "checkbox", checked: noPull, "data-key": "no-pull", onchange: (e) => { noPull = e.target.checked; } }),
         h("span", null, "원격 자료는 새로 받지 않기")))),
-    btn("자료 추가", openAdd, { glyph: "plus", attrs: { "data-key": "add-source" } }),
-    !syncing() && btn("동기화", (e) => busy(e.currentTarget, start),
-      { kind: due && !justSynced ? "primary" : "", glyph: "sync", attrs: { "data-key": "sync" } }),
+    btn("자료 추가", () => openAdd(), { glyph: "plus", attrs: { "data-key": "add-source" } }),
+    shownAuto && btn("자동 동기화 중 · 중지", (e) => busy(e.currentTarget, stop), { glyph: "stop", attrs: { "data-key": "auto-stop" } }),
+    sources.length > 0 && !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start),
+      { kind: justSynced ? "" : "primary", glyph: "sync", attrs: { "data-key": "sync" } }),
   ]);
+  holdSync();
 }
 
 // --- sync ---------------------------------------------------------------------------------------
@@ -96,6 +207,7 @@ export function syncInfo() {
   const at = project.sources.findIndex((s) => s.name === now?.source) + 1;
   const i = lastPull && (!now?.source || lastPull.source === now.source) ? lastPull.i : at || 1;
   const part = now?.total !== undefined ? now.done / Math.max(1, now.total) : 0;
+  const quick = !!project.sync.quick;
   const table = {
     pull: ["자료 가져오는 중", 1, 10 * (i - 1) / n, now?.source],
     crawl: ["사이트 수집하는 중", 1, 10 * ((i - 1) + part) / n, `페이지 ${now?.done}/최대 ${now?.total} · ${now?.source}`],
@@ -104,10 +216,30 @@ export function syncInfo() {
     swap: ["마무리하는 중", 4, 97],
     done: ["마무리하는 중", 4, 100],
   };
-  const [label, step, percent, detail] = table[now?.stage] || ["시작하는 중", 1, null, ""];
-  return { label, step, percent: percent === null ? null : Math.min(100, percent), detail: detail || "",
+  let [label, step, percent, detail] = table[now?.stage] || ["시작하는 중", 1, null, ""];
+  // A quick sync reads only the files added to the bundles. When it has to build everything
+  // after all, its load events name other sources too, and the ordinary words stay.
+  const added = project.sources.some((s) => s.type === "files" && s.name === now?.source);
+  if (quick && (added || !now || now.stage === "log")) {
+    label = now?.total !== undefined ? `첨부 파일 읽는 중 · ${now.done}/${now.total}` : "첨부 파일 읽는 중";
+    percent = now?.total !== undefined ? 90 * part : null;
+    detail = now?.source ? upload.shownName(now.source) : "";
+  }
+  return { label, step, quick, percent: percent === null ? null : Math.min(100, percent), detail: detail || "",
     logs: events.filter((e) => e.stage === "log").slice(-5).map((e) => e.message) };
 }
+
+// The name of the file being read: one quiet line that the next one replaces. It is kept out of
+// screen readers (the title and the bar say how far the sync is). Without a name the last one fades.
+let shownItem = "";
+export function itemLine(node) {
+  const name = app.state.project.sync.item || "";
+  node.classList.toggle("gone", !name);
+  if (name && (name !== shownItem || !node.firstChild)) fill(node, h("span", null, name));
+  if (name) shownItem = name;
+  return node;
+}
+export const itemNode = () => h("p", { class: "small muted sync-item gone", "aria-hidden": "true" });
 
 // Repaints the sync card only, so that polling never disturbs the rest of the view.
 export function progress() {
@@ -118,69 +250,127 @@ export function progress() {
       runningCard = buildRunning();
       fill(card, runningCard.node);
       paintActions();
+    } else if (shownAuto !== automatic()) {
+      paintActions();
     }
     updateRunning();
+    paintLine();
+    holdSync();
     return;
   }
+  if (runningCard) loadAuto();  // a sync just ended: the history and the next time have moved
   runningCard = lastPull = null;
+  reading = "";
   fill(card, restingCard());
+  paintLine();
+  holdSync();
 }
 
 function buildRunning() {
   const title = h("b", { class: "title", "aria-live": "polite" });
   const meta = h("p", { class: "small muted num" });
   const bar = h("progress", { max: "100", "aria-label": "동기화 진행" });
-  const detail = h("p", { class: "small muted num" });
+  const detail = h("p", { class: "small muted num sync-detail" });
+  const item = itemNode();
   const log = h("pre", { class: "code", lang: "en" });
   const details = h("details", { hidden: true, open: logsOpen, ontoggle: (e) => { logsOpen = e.target.open; } },
-    h("summary", null, "자세한 기록"), log);
-  const cancel = btn("중지", (e) => busy(e.currentTarget, async () => {
-    try {
-      await app.api(`${app.base()}/sync/cancel`, "POST");
-    } catch (error) {
-      app.fail(error);
-    }
-  }), { kind: "small", glyph: "stop", attrs: { "data-key": "sync-stop" } });
-  const node = h("div", { class: "card sync pad" },
-    h("div", { class: "head" }, h("div", { class: "grow" }, title, meta), cancel), bar, detail, details);
-  return { node, title, meta, bar, detail, log, details };
+    summary("자세한 기록"), log);
+  const cancel = btn("중지", (e) => busy(e.currentTarget, stop), { kind: "small", glyph: "stop", attrs: { "data-key": "sync-stop" } });
+  const node = h("div", { class: "card sync pad sync-running" },
+    h("div", { class: "head" }, h("span", { class: "spin", "aria-hidden": "true" }), h("div", { class: "grow" }, title, meta), cancel),
+    bar, item, detail, details);
+  return { node, title, meta, bar, detail, item, log, details };
+}
+
+async function stop() {
+  try {
+    await app.api(`${app.base()}/sync/cancel`, "POST");
+  } catch (error) {
+    app.fail(error);
+  }
 }
 
 function updateRunning() {
   const info = syncInfo();
+  // The row of the source being read says 받는 중: repainted when the sync moves to another one.
+  const events = app.state.project.sync.events.filter((e) => e.stage !== "log");
+  const on = ["pull", "crawl", "load"].includes(events.at(-1)?.stage) ? events.at(-1).source : "";
+  if (on !== reading) {
+    reading = on;
+    paintList();
+  }
   const ui = runningCard;
   const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
-  set(ui.title, `동기화 중 · ${info.label}`);
-  set(ui.meta, `${info.step}/4 단계 · ${duration(app.state.project.sync.started_at)}`);
+  const since = duration(app.state.project.sync.started_at);
+  set(ui.title, info.quick ? info.label : `동기화 중 · ${info.label}`);
+  set(ui.meta, info.quick ? since : `${info.step}/4 단계 · ${since}`);
   if (info.percent === null) ui.bar.removeAttribute("value");
   else ui.bar.value = info.percent;
   set(ui.detail, info.detail);
+  itemLine(ui.item);
   ui.details.hidden = !info.logs.length;
   set(ui.log, info.logs.join("\n"));
 }
 
+// The one line under the title: how the last sync went, and at the right the automatic sync.
+function paintLine() {
+  const { project, meta } = app.state;
+  if (!project || syncing()) {
+    lineFor = "";
+    fill(line);
+    return;
+  }
+  const { warehouse, sources } = project;
+  const stamp = JSON.stringify([warehouse, sources.length, meta.counts, autoLabel(), autoOpen, app.FEATURES.auto]);
+  if (stamp === lineFor) return;
+  const focused = line.contains(document.activeElement) && document.activeElement.getAttribute("data-key");
+  lineFor = stamp;
+  let state = null;
+  if (!warehouse.exists) {
+    state = sources.length > 0 && statusLine("clock", "", "아직 동기화하지 않았습니다.",
+      "자료를 읽어 분석용 데이터로 만듭니다. 자료가 많으면 몇 분 걸릴 수 있습니다.");
+  } else if (warehouse.stale) {
+    state = statusLine("warn", "warn", "바뀐 내용이 있습니다.", "동기화하면 반영됩니다.");
+  } else {
+    const counts = meta.counts;
+    state = statusLine("tick", "good", `${when(warehouse.synced_at)}에 동기화했습니다.`, counts
+      && [`표 ${num(counts.tables)}개와 문서 ${num(counts.docs)}개를 읽었습니다.`,
+        counts.skipped > 0 && `가져오지 못한 항목 ${num(counts.skipped)}개.`].filter(Boolean).join(" "));
+  }
+  const withAuto = app.FEATURES.auto && sources.length > 0;
+  fill(line, (state || withAuto) && h("div", { class: "syncline" }, state || h("div", { class: "syncline-text" }), withAuto && autoToggle()));
+  if (focused) line.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
+}
+
+const statusLine = (glyph, tone, title, text) => h("div", { class: "syncline-text" }, icon(glyph, tone),
+  h("b", { class: "title" }, title), text && h("span", { class: "small muted" }, text));
+
+// "자동 동기화 1시간마다", "자동 동기화 끔": what the automatic sync is set to.
+function autoLabel() {
+  const data = auto || app.state.status?.auto;
+  if (!data) return "자동 동기화";
+  if (data.every === "off") return "자동 동기화 끔";
+  const every = EVERY.find(([value]) => value === data.every)?.[1] || data.every;
+  return `자동 동기화 ${data.every === "24h" && data.at ? `${every} ${data.at}` : every}${data.paused ? " · 멈춤" : ""}`;
+}
+
+function autoToggle() {
+  const button = btn(autoLabel(), () => { autoOpen = !autoOpen; paintLine(); paintAuto(); },
+    { kind: "quiet small", glyph: "clock", attrs: { "data-key": "auto-toggle", "aria-expanded": String(autoOpen), "aria-controls": "auto-card" } });
+  button.append(icon("chev-down", "chev"));
+  return button;
+}
+
 function restingCard() {
-  const { project, meta, status, justSynced } = app.state;
-  const { sync, warehouse, sources } = project;
-  const line = (glyph, tone, title, text) => h("div", { class: "head" }, glyph && icon(glyph, tone),
-    h("div", { class: "grow" }, h("b", { class: "title" }, title), h("p", { class: "small muted num" }, text)));
+  const { project, status, justSynced } = app.state;
+  const { sync, warehouse } = project;
   const failed = sync.error && callout("crit", [
     h("p", null, warehouse.exists ? "이전 데이터는 그대로입니다." : "자료를 확인한 뒤 다시 시도하세요."),
     codeBlock(sync.error),
   ], { head: "동기화하지 못했습니다.", action: btn("다시 시도", (e) => busy(e.currentTarget, start), { kind: "small", attrs: { "data-key": "sync-retry" } }) });
-  const cancelled = sync.cancelled && callout("info",
+  // An automatic sync that gave way is told in its history, not here.
+  const cancelled = sync.cancelled && !automatic() && callout("info",
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
-  let state = null;
-  if (!warehouse.exists) {
-    state = sources.length > 0 && line(null, "", "아직 동기화하지 않았습니다",
-      "자료를 읽어 분석용 데이터로 만듭니다. 자료가 많으면 몇 분 걸릴 수 있습니다.");
-  } else if (warehouse.stale) {
-    state = line("warn", "warn", "바뀐 내용이 있습니다", "동기화하면 반영됩니다.");
-  } else {
-    const counts = meta.counts;
-    state = line("tick", "good", "최신 상태입니다", [`${when(warehouse.synced_at)} 동기화`, counts && `표 ${num(counts.tables)}개`,
-      counts && `문서 ${num(counts.docs)}개`, counts && `제외 ${num(counts.skipped)}개`].filter(Boolean).join(" · "));
-  }
   const stats = justSynced && sync.result;
   const why = stats && breakdown(stats.skipped_by_reason);
   const next = stats && h("div", { class: "row" },
@@ -189,8 +379,8 @@ function restingCard() {
     stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
     status?.ai.ready ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
-  if (!failed && !cancelled && !state) return null;
-  return [failed || cancelled, state && h("div", { class: "card sync pad" }, state,
+  if (!failed && !cancelled && !stats) return null;
+  return [failed || cancelled, stats && h("div", { class: "card sync pad" },
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
 
@@ -207,33 +397,761 @@ export async function start() {
   app.schedule();
 }
 
+// After files were added or deleted: read them in, without fetching anything remote. A quick sync
+// builds everything by itself when appending is not enough (a deleted file).
+async function syncFiles(base) {
+  try {
+    await app.api(`${base}/sync`, "POST", { quick: true });
+  } catch (error) {
+    if (error.code === "busy") toast("지금은 동기화할 수 없습니다. 작업이 끝난 뒤 ‘지금 동기화’를 누르세요.");
+    else app.fail(error);
+  }
+  if (base !== app.base()) return;
+  app.state.justSynced = false;
+  lastPull = runningCard = null;
+  await reloadProject();
+  app.schedule();
+}
+
+async function reloadProject() {
+  try {
+    await app.loadProject();
+  } catch (error) {
+    app.fail(error);
+  }
+  app.render();
+}
+
+// --- categories ---------------------------------------------------------------------------------
+
+// --- automatic sync -----------------------------------------------------------------------------
+
+function loadAuto() {
+  if (!app.FEATURES.auto || !app.state.id) return;
+  const base = app.base();
+  app.api(`${base}/autosync`).then((data) => {
+    if (base !== app.base()) return;
+    auto = data;
+    autoError = null;
+    paintAuto();
+  }, (error) => {
+    if (base !== app.base()) return;
+    autoError = error;
+    paintAuto();
+  });
+}
+
+async function saveAuto(every, at, paused) {
+  const base = app.base();
+  try {
+    const data = await app.api(`${base}/autosync`, "PUT", { every, at: every === "24h" ? at : null, paused });
+    if (base !== app.base()) return;
+    auto = data;
+    autoDraft = autoError = null;
+    await app.loadStatus();
+  } catch (error) {
+    app.fail(error);
+  }
+  app.render();
+}
+
+// Rebuilt only when what it shows changed: a poll must not take the focus out of the time field.
+function paintAuto() {
+  if (!app.FEATURES.auto || !app.state.project) return;
+  const stamp = JSON.stringify([auto, autoError?.message, autoDraft?.every, autoAll, syncing(), autoOpen]);
+  if (stamp === autoPainted) return;
+  autoPainted = stamp;
+  paintLine();
+  if (autoError) {
+    fill(autoNotesBox, callout("crit", h("p", { class: "message" }, autoError.message), { head: "자동 동기화 설정을 불러오지 못했습니다.",
+      action: btn("다시 시도", () => { autoError = null; loadAuto(); }, { kind: "small", attrs: { "data-key": "auto-retry" } }) }));
+    fill(autoBox);
+    return;
+  }
+  if (!auto) {
+    fill(autoNotesBox);
+    fill(autoBox);
+    return;
+  }
+  fill(autoNotesBox, autoNotes());
+  fill(autoBox, autoOpen && [autoForm(), autoRuns()]);
+}
+
+function autoNotes() {
+  const on = auto.every !== "off";
+  return [
+    auto.damaged && callout("warn", h("p", null, "설정 파일을 읽을 수 없어 꺼진 상태입니다. 저장하면 새로 쓰고, 이전 파일은 autosync.json.bad로 남깁니다.")),
+    on && auto.paused && callout(auto.fails >= 3 ? "crit" : "info",
+      h("p", null, auto.fails >= 3 ? "연속 3번 실패해 자동 동기화를 멈췄습니다. 아래 기록에서 사유를 확인하세요."
+        : "자동 동기화를 일시 중지했습니다. 설정한 주기는 그대로입니다."), {
+        action: btn("다시 켜기", (e) => busy(e.currentTarget, () => saveAuto(auto.every, auto.at, false)), { kind: "small", attrs: { "data-key": "auto-resume" } }),
+      }),
+    on && !auto.paused && auto.yields >= 3 && callout("warn", h("p", null, "자동 동기화가 질문 때문에 3번 미뤄졌습니다. 지금 동기화하거나 시각을 바꾸세요."), {
+      action: !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start), { kind: "small", attrs: { "data-key": "auto-now" } }),
+    }),
+  ];
+}
+
+function autoForm() {
+  const every = autoDraft?.every ?? auto.every;
+  const at = autoDraft?.at ?? auto.at ?? "09:00";
+  const unchanged = () => !auto.damaged && (autoDraft?.every ?? auto.every) === auto.every
+    && (every !== "24h" || (autoDraft?.at ?? at) === auto.at);
+  const save = btn("저장", (e) => busy(e.currentTarget, () => saveAuto(every, autoDraft?.at ?? at, false)),
+    { attrs: { "data-key": "auto-save" } });
+  const check = () => { save.disabled = unchanged() || (every === "24h" && !(autoDraft?.at ?? at)); };
+  const select = h("select", { "data-key": "auto-every", onchange: (e) => { autoDraft = { ...autoDraft, every: e.target.value }; paintAuto(); } },
+    EVERY.map(([value, label]) => h("option", { value, selected: value === every }, label)));
+  const time = h("input", { type: "time", class: "input", value: at, "data-key": "auto-at",
+    oninput: (e) => { autoDraft = { ...autoDraft, at: e.target.value }; check(); } });
+  check();
+  const next = auto.every === "off" ? "꺼져 있습니다."
+    : auto.paused ? "멈춰 있습니다."
+      : auto.running ? "지금 자동 동기화 중입니다."
+        : auto.next && new Date(auto.next) > new Date() ? `다음 실행: ${when(auto.next)}`
+          : "다음 실행: 작업이 없을 때 곧 시작합니다.";
+  // The switch pauses what is set; the saved schedule stays. It is only there while a schedule is on.
+  const pause = auto.every !== "off" && !auto.damaged && switchControl({ label: "일시 중지", checked: auto.paused, key: "auto-pause",
+    onchange: (value) => saveAuto(auto.every, auto.at, value) });
+  return h("div", { class: "card pad stack autocard" },
+    h("h2", { class: "section-title" }, "자동 동기화"),
+    h("div", { class: "row autoform" }, field("auto-every", "주기", select), every === "24h" && field("auto-at", "시각", time), save),
+    h("p", { class: "small num", role: "status" }, next),
+    pause,
+    h("p", { class: "help" }, "askdb가 켜져 있을 때만 동작합니다. 놓친 시각은 질문이 5분 동안 없을 때 실행합니다. 질문이 들어오면 자동 동기화는 중지하고 나중에 다시 합니다."));
+}
+
+// Time · result · what it read or why not: one row per run.
+function autoRuns() {
+  const runs = [...auto.history].reverse();
+  if (!runs.length) return null;
+  const detail = (run) => [run.stats && `표 ${num(run.stats.tables)} · 문서 ${num(run.stats.documents)} · 제외 ${num(run.stats.skipped)}`, run.reason]
+    .filter(Boolean).join(" · ");
+  return [
+    h("ul", { class: "card autoruns", tabindex: "0", role: "region", "aria-label": "자동 동기화 기록", "data-scroll": "auto-runs" },
+      (autoAll ? runs : runs.slice(0, RECENT)).map((run) => {
+        const [word, glyph, tone] = RUNS[run.result] || [String(run.result), "clock", ""];
+        return h("li", null, h("span", { class: "small muted num autotime" }, when(run.ended_at)),
+          h("span", { class: `chip ${tone}` }, icon(glyph), word),
+          h("span", { class: "small autowhy" }, detail(run)));
+      })),
+    runs.length > RECENT && btn(autoAll ? "접기" : `기록 ${num(runs.length)}개 모두 보기`, () => { autoAll = !autoAll; paintAuto(); },
+      { kind: "quiet small", attrs: { "data-key": "auto-all" } }),
+  ];
+}
+
+function loadCategories() {
+  if (!app.state.id) return Promise.resolve();
+  const base = app.base();
+  if (catsLoading?.base === base) return catsLoading.done;
+  const done = app.api(`${base}/categories`).then((data) => {
+    if (base !== app.base()) return;
+    cats = data;
+    catsError = null;
+  }, (error) => {
+    if (base === app.base()) catsError = error;
+  }).finally(() => {
+    if (catsLoading?.done === done) catsLoading = null;
+    if (base === app.base()) paintSources();
+  });
+  catsLoading = { base, done };
+  return done;
+}
+
+const nodes = () => cats?.categories || [];
+const nodeOf = (id) => nodes().find((c) => c.id === id) || null;
+const childrenOf = (parent) => nodes().filter((c) => c.parent === parent)
+  .sort((a, b) => a.name.localeCompare(b.name, "ko"));
+const below = (id) => [id, ...childrenOf(id).flatMap((c) => below(c.id))];
+const depthOf = (node) => (node?.parent ? 1 + depthOf(nodeOf(node.parent)) : node ? 1 : 0);
+const height = (id) => 1 + Math.max(0, ...childrenOf(id).map((c) => height(c.id)));
+const inTreeOrder = (parent = null, level = 1) => childrenOf(parent)
+  .flatMap((node) => [{ node, level }, ...inTreeOrder(node.id, level + 1)]);
+
+// The category a source is filed under, or "none".
+function categoryOf(source) {
+  const id = cats ? cats.sources[source.name] : source.category;
+  return id && nodeOf(id) ? id : "none";
+}
+
+function countOf(id) {
+  const sources = app.state.project.sources;
+  if (id === "all") return sources.length;
+  const ids = id === "none" ? ["none"] : below(id);
+  return sources.filter((s) => ids.includes(categoryOf(s))).length;
+}
+
+// One change of the categories file. `call(base, sha)`; what is on screen is reread afterwards.
+async function change(call) {
+  const base = app.base();
+  if (!cats) await loadCategories();
+  let result;
+  try {
+    result = await call(base, cats?.sha || "");
+  } catch (error) {
+    if (error.code !== "stale" && error.code !== "damaged" && error.code !== "not_found") throw error;
+    await loadCategories();
+    throw error.code === "stale" ? new Error(STALE) : error;
+  }
+  await loadCategories();
+  await reloadProject();
+  return result;
+}
+
+const createCategory = (name, parent) => change((base, sha) => app.api(`${base}/categories`, "POST", { name, parent, sha }));
+
+function fileSource(name, category) {
+  return change((base, sha) => app.api(`${base}/sources/${encodeURIComponent(name)}/category`, "PUT", { category, sha }));
+}
+
+// A dialog with one change in it: submit, show a refusal inside, close when done.
+function changeDialog({ title, body, ok, submit }) {
+  const yes = h("button", { type: "submit", class: "btn primary" }, ok);
+  const dialog = openDialog({
+    title, body,
+    footer: [btn("취소", () => dialog.close()), yes],
+    onSubmit: () => busy(yes, async () => {
+      dialog.setError(null);
+      try {
+        await submit();
+        dialog.close();
+      } catch (error) {
+        dialog.setError(error);
+      }
+    }),
+  });
+  return dialog;
+}
+
+function nameDialog(title, value, ok, submit) {
+  const input = h("input", { type: "text", id: "cat-name", maxlength: "30", value, autocomplete: "off", spellcheck: "false", autofocus: true });
+  changeDialog({
+    title, ok,
+    body: h("div", { class: "field" }, h("label", { for: "cat-name" }, "분류 이름"), input),
+    submit: async () => {
+      if (!input.value.trim()) { input.focus(); throw new Error("분류 이름을 입력하세요."); }
+      await submit(input.value.trim());
+    },
+  });
+  input.focus();
+  input.select();
+}
+
+function createDialog(parent) {
+  nameDialog(parent ? `‘${nodeOf(parent).name}’의 하위 분류` : "새 분류", "", "만들기", async (name) => {
+    const { category } = await createCategory(name, parent);
+    folded.delete(parent);
+    paintSources();
+    // The new row takes the focus, after the dialog has handed it back to its opener.
+    document.getElementById("dlg").addEventListener("close", () => focusRow(category.id), { once: true });
+  });
+}
+
+function renameDialog(id) {
+  const node = nodeOf(id);
+  nameDialog("분류 이름 바꾸기", node.name, "저장",
+    (name) => change((base, sha) => app.api(`${base}/categories/${id}`, "PATCH", { name, sha })));
+}
+
+// Radios of the tree for the move and "분류 바꾸기" dialogs.
+function radios(first, current, allowed = () => true) {
+  const row = (value, label, level) => h("label", { class: `cat-pick cat-d${level}` },
+    h("input", { type: "radio", name: "cat", value, checked: value === current, autofocus: value === current,
+      disabled: !allowed(value) }),
+    h("span", null, label));
+  const box = h("fieldset", { class: "cat-picker" }, h("legend", { class: "sr" }, "분류"),
+    row(first[0], first[1], 1), inTreeOrder().map(({ node, level }) => row(node.id, node.name, level)));
+  return { box, value: () => box.querySelector("input:checked")?.value,
+    focus: () => (box.querySelector("input:checked") || box.querySelector("input:not(:disabled)"))?.focus() };
+}
+
+function moveDialog(id) {
+  const node = nodeOf(id);
+  const own = new Set(below(id));
+  const levels = height(id);
+  const pick = radios(["", "최상위"], node.parent || "",
+    (value) => !value || (!own.has(value) && depthOf(nodeOf(value)) + levels <= DEPTH));
+  changeDialog({
+    title: `‘${node.name}’ 옮기기`, ok: "옮기기", body: pick.box,
+    submit: () => change((base, sha) => app.api(`${base}/categories/${id}`, "PATCH", { parent: pick.value() || null, sha })),
+  });
+  pick.focus();
+}
+
+function categoryDialog(source) {
+  const now = categoryOf(source);
+  const pick = radios(["none", "미분류"], now);
+  changeDialog({
+    title: `‘${labelOf(source)}’의 분류 바꾸기`, ok: "바꾸기", body: pick.box,
+    submit: async () => {
+      const value = pick.value();
+      if (value !== now) await fileSource(source.name, value === "none" ? null : value);
+    },
+  });
+  pick.focus();
+}
+
+// The right particle after a Korean word.
+function particle(word, withFinal, without) {
+  const code = word.charCodeAt(word.length - 1) - 0xac00;
+  const last = code >= 0 && code < 11172 ? code % 28 : 0;
+  return last && !(withFinal === "으로" && last === 8) ? withFinal : without;
+}
+
+async function removeCategory(id) {
+  const node = nodeOf(id);
+  if (!node) return;
+  const to = node.parent ? nodeOf(node.parent).name : "미분류";
+  const count = app.state.project.sources.filter((s) => categoryOf(s) === id).length;
+  const sure = await confirmDialog({ title: "분류 삭제", ok: "삭제", danger: true,
+    text: `분류 ‘${node.name}’${particle(node.name, "을", "를")} 지울까요? 들어 있던 자료 ${num(count)}개는 ‘${to}’${particle(to, "으로", "로")} 옮겨집니다.`
+      + (childrenOf(id).length ? " 하위 분류는 한 단계 위로 올라갑니다." : "") });
+  if (!sure) return;
+  try {
+    await change((base, sha) => app.api(`${base}/categories/${id}`, "DELETE", { sha }));
+    if (selected === id) selected = node.parent || "all";
+    paintSources();
+    focusRow(node.parent || "all");
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+async function remakeCategories() {
+  const sure = await confirmDialog({ title: "분류 파일 새로 만들기", ok: "새로 만들기", danger: true,
+    text: "읽을 수 없는 categories.yml 을 빈 파일로 바꿉니다. 그 안에 적힌 분류는 사라지고, 자료는 지우지 않습니다." });
+  if (!sure) return;
+  try {
+    await change((base, sha) => app.api(`${base}/categories`, "POST", { reset: true, sha }));
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+// --- the tree -----------------------------------------------------------------------------------
+
+function categoryItems(id) {
+  const node = nodeOf(id);
+  if (!node) return [];
+  return [
+    { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => { keep(id); renameDialog(id); } },
+    { label: "하위 분류", icon: "folder-plus", disabled: depthOf(node) >= DEPTH, onSelect: () => { keep(id); createDialog(id); } },
+    { label: "이동…", icon: "move", onSelect: () => { keep(id); moveDialog(id); } },
+    "sep",
+    { label: "삭제", icon: "trash", hint: "Delete", danger: true, onSelect: () => { keep(id); removeCategory(id); } },
+  ];
+}
+
+const rows = () => [...tree.querySelectorAll("[role=treeitem]")];
+const rowOf = (id) => rows().find((row) => row.dataset.id === id);
+const focusRow = (id) => rowOf(id)?.focus();
+// A dialog opened from a row's menu gives the focus back to the row, not to its ⋯ button.
+const keep = (id) => { if (app.state.mode !== "app") focusRow(id); };
+
+function treeRow(id, name, level, { parent = false, menu = false } = {}) {
+  const count = countOf(id);
+  return h("div", { class: `cat-row cat-d${level}`, role: "treeitem", tabindex: "-1", "data-id": id, "data-key": `cat-${id}`,
+    "aria-level": String(level), "aria-selected": String(selected === id), "aria-expanded": parent ? String(!folded.has(id)) : null,
+    "aria-label": `${name}, 자료 ${count}개` },
+  h("span", { class: "cat-chev" }, parent && icon("chev")),
+  h("span", { class: "cat-name", title: name }, name),
+  h("span", { class: "cat-n" }, num(count)),
+  menu ? h("button", { type: "button", class: "cat-more", tabindex: "-1", "aria-label": `${name} 메뉴`, "data-key": `catmore-${id}` }, icon("more"))
+    : h("span", { class: "cat-more" }));
+}
+
+function paintTree() {
+  const found = [treeRow("all", "전체", 1)];
+  const walk = (parent, level) => {
+    for (const node of childrenOf(parent)) {
+      const parentRow = childrenOf(node.id).length > 0;
+      found.push(treeRow(node.id, node.name, level, { parent: parentRow, menu: true }));
+      if (!folded.has(node.id)) walk(node.id, level + 1);
+    }
+  };
+  walk(null, 1);
+  found.push(treeRow("none", "미분류", 1));
+  fill(tree, found);
+  const stop = rowOf(focused) || rowOf(selected) || rows()[0];
+  stop?.setAttribute("tabindex", "0");
+
+  const option = (value, label, level) => h("option", { value, selected: value === selected },
+    `${"　".repeat(level - 1)}${label} (${countOf(value)})`);
+  fill(treeSelect, option("all", "전체", 1), inTreeOrder().map(({ node, level }) => option(node.id, node.name, level)),
+    option("none", "미분류", 1));
+  selectMore.hidden = !nodeOf(selected);
+  newTop.disabled = !cats || !!cats.error;
+}
+
+function choose(id) {
+  selected = id;
+  focused = id;
+  paintSources();
+}
+
+function setFolded(id, value) {
+  folded[value ? "add" : "delete"](id);
+  paintTree();
+  focusRow(id);
+}
+
+function onTreeClick(e) {
+  const row = e.target.closest(".cat-row");
+  if (!row) return;
+  const id = row.dataset.id;
+  if (e.target.closest("button.cat-more")) {
+    openMenu(e.target.closest("button"), categoryItems(id));
+    return;
+  }
+  focused = id;
+  if (e.target.closest(".cat-chev") && row.hasAttribute("aria-expanded")) {
+    setFolded(id, !folded.has(id));
+    return;
+  }
+  choose(id);
+  focusRow(id);
+}
+
+function onTreeMenu(e) {
+  const row = e.target.closest(".cat-row");
+  if (!row || !nodeOf(row.dataset.id)) return;
+  e.preventDefault();
+  const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : undefined;
+  openMenu(row.querySelector("button.cat-more"), categoryItems(row.dataset.id), { at });
+}
+
+function onTreeKey(e) {
+  const row = e.target.closest(".cat-row");
+  if (!row) return;
+  const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
+  const eraseKey = e.key === "Delete" || (e.key === "Backspace" && e.metaKey);
+  if (e.altKey || ((e.ctrlKey || e.metaKey) && !eraseKey)) return;
+  if (e.target.matches("button") && (e.key === "Enter" || e.key === " ")) return;
+  const all = rows();
+  const i = all.indexOf(row);
+  const id = row.dataset.id;
+  const node = nodeOf(id);
+  const expanded = row.getAttribute("aria-expanded");
+  const level = Number(row.getAttribute("aria-level"));
+  const go = (target) => {
+    if (!target) return;
+    focused = target.dataset.id;
+    for (const other of all) other.setAttribute("tabindex", other === target ? "0" : "-1");
+    target.focus();
+  };
+
+  if (e.key === "ArrowDown") go(all[i + 1]);
+  else if (e.key === "ArrowUp") go(all[i - 1]);
+  else if (e.key === "Home") go(all[0]);
+  else if (e.key === "End") go(all[all.length - 1]);
+  else if (e.key === "ArrowRight") {
+    if (expanded === "false") setFolded(id, false);
+    else if (expanded === "true") go(all[i + 1]);
+  } else if (e.key === "ArrowLeft") {
+    if (expanded === "true") setFolded(id, true);
+    else go(all.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
+  } else if (e.key === "Enter" || e.key === " ") choose(id);
+  else if (e.key === "F2" && node) renameDialog(id);
+  else if (eraseKey && node) removeCategory(id);
+  else if (menuKey && node) openMenu(row.querySelector("button.cat-more"), categoryItems(id));
+  else return;
+  e.preventDefault();
+}
+
+// A card dragged onto a row is filed there.
+const dropRow = (e) => {
+  if (!e.dataTransfer.types.includes(DRAGGED)) return null;
+  const row = e.target.closest?.(".cat-row");
+  return row && row.dataset.id !== "all" ? row : null;
+};
+const unmark = () => { for (const row of tree.querySelectorAll(".cat-drop")) row.classList.remove("cat-drop"); };
+
+function onDragOver(e) {
+  const row = dropRow(e);
+  if (!row?.classList.contains("cat-drop")) unmark();
+  if (!row) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  row.classList.add("cat-drop");
+}
+
+function onDragLeave(e) {
+  if (!tree.contains(e.relatedTarget)) unmark();
+}
+
+async function onDrop(e) {
+  const row = dropRow(e);
+  unmark();
+  if (!row) return;
+  e.preventDefault();
+  const name = e.dataTransfer.getData(DRAGGED);
+  const source = app.state.project.sources.find((s) => s.name === name);
+  const to = row.dataset.id;
+  if (!source || categoryOf(source) === to) return;
+  try {
+    await fileSource(name, to === "none" ? null : to);
+    toast(`‘${name}’의 분류를 바꿨습니다`);
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
 // --- source cards -------------------------------------------------------------------------------
+
+function paintSources() {
+  const project = app.state.project;
+  if (!project || app.state.view !== "sources") return;
+  if (selected !== "all" && selected !== "none" && cats && !nodeOf(selected)) selected = "all";
+  fill(damaged,
+    cats?.error && callout("crit", h("p", { class: "message" }, cats.error), { head: "분류 파일을 읽을 수 없습니다.",
+      action: btn("새로 만들기", () => remakeCategories(), { kind: "small", attrs: { "data-key": "cat-reset" } }) }),
+    catsError && callout("crit", h("p", { class: "message" }, catsError.message), { head: "분류를 불러오지 못했습니다.",
+      action: btn("다시 시도", () => { catsError = null; loadCategories(); }, { kind: "small", attrs: { "data-key": "cat-retry" } }) }));
+  const bare = !project.sources.length && !nodes().length && !cats?.error;
+  side.hidden = bare;
+  layout.classList.toggle("bare", bare);
+  paintTree();
+  paintList();
+}
+
+const targetOf = (source) => source.path || source.url || "";
+const matches = (source, wanted) => [source.name, labelOf(source), targetOf(source), source.type, KINDS[source.type]?.word]
+  .some((value) => String(value || "").toLocaleLowerCase().includes(wanted));
+
+function paintList() {
+  const project = app.state.project;
+  if (!project) return;
+  const sources = project.sources;
+  if (!sources.length && !nodes().length) {
+    fill(list, emptyState({
+      glyph: "src", title: "분석할 자료를 추가하세요",
+      text: "폴더, GitHub 저장소, 웹사이트, 파일을 등록하면 그 안의 표와 문서를 읽습니다. 원본은 바꾸지 않습니다.",
+      actions: btn("자료 추가", () => openAdd(), { kind: "primary", glyph: "plus", attrs: { "data-key": "add-source-empty" } }),
+    }));
+    return;
+  }
+  const wanted = query.toLocaleLowerCase();
+  const ids = selected === "all" ? [...inTreeOrder().map(({ node }) => node.id), "none"]
+    : selected === "none" ? ["none"] : below(selected);
+  const groups = ids.map((id) => [id, sources.filter((s) => categoryOf(s) === id && (!wanted || matches(s, wanted)))])
+    .filter(([, found]) => found.length);
+  fill(list, groups.map(([id, found]) => h("section", { class: "src-group" },
+    h("h2", { class: "src-path" }, h("span", null, id === "none" ? "미분류" : pathOf(id)),
+      h("span", { class: "src-count num" }, `자료 ${num(found.length)}개`)),
+    found.map(sourceCard))),
+  !groups.length && h("p", { class: "muted src-none", role: "status" },
+    wanted ? `‘${query}’에 맞는 자료가 없습니다.` : "이 분류에는 자료가 없습니다."));
+}
+
+// A source as it is named on screen: the bundle of chat attachments is "첨부".
+const labelOf = (source) => (source.type === "files" ? upload.shownName(source.name) : source.name);
+
+const pathOf = (id) => {
+  const node = nodeOf(id);
+  return node ? [node.parent && pathOf(node.parent), node.name].filter(Boolean).join(" / ") : "";
+};
+
+// The tables and the left-out files a source gave: from what the views already read.
+const tablesOf = (source) => app.state.meta.tables.filter((t) => t.source === source.name).length;
+const skippedOf = (source) => (app.state.review?.skipped.rows || []).filter((r) => r.source === source.name).length;
+const CHIP_SPIN = () => h("span", { class: "spin", "aria-hidden": "true" });
+
+// How the source stands: a glyph and a word (colour only helps). The server gives the state of the whole
+// sync, not of each source: a failure and a change are told for all of them, 받는 중 for the one being read.
+function stateChip(source) {
+  const { project } = app.state;
+  const { warehouse, sync } = project;
+  const remote = source.type === "github" || source.type === "site";
+  const now = syncing() ? sync.events.filter((e) => e.stage !== "log").pop() : null;
+  if (now?.source === source.name && ["pull", "crawl", "load"].includes(now.stage)) {
+    return h("span", { class: "chip info", role: "status" }, CHIP_SPIN(), "받는 중");
+  }
+  // The review names a source that could not be read ("소스 실패: name").
+  if (source.type !== "files" && (app.state.review?.problems || []).some((problem) => problem.includes(source.name))) {
+    return h("span", { class: "chip crit" }, icon("warn"), "동기화 실패");
+  }
+  if (sync.error && source.type !== "files") {
+    return /로그인|접근이 거부|인증/.test(sync.error) && remote
+      ? h("span", { class: "chip warn" }, icon("lock"), "인증 필요")
+      : h("span", { class: "chip crit" }, icon("warn"), "동기화 실패");
+  }
+  if (!warehouse.exists) return h("span", { class: "chip" }, icon("clock"), "동기화 전");
+  if (warehouse.stale) return h("span", { class: "chip warn" }, icon("warn"), "변경 있음");
+  return h("span", { class: "chip good" }, icon("tick"), "최신");
+}
+
+// 자료 폴더 다시 연결 (design §7.3): the dialog of the whole project, then the project is read again.
+const reconnect = () => repointDialog(app.base(), { done: () => app.loadProject().catch(app.fail) });
+// A folder source whose folder the last sync could not find.
+const folderLost = (source) => source.type === "folder" && source.path
+  && (app.state.project?.sync.error || "").includes("폴더가 없습니다") && app.state.project.sync.error.includes(source.path);
 
 function sourceCard(source) {
   const kind = KINDS[source.type] || { word: source.type, glyph: "doc" };
   const patterns = (value) => [].concat(value || []).join(", ");
-  return h("div", { class: "card src" },
-    h("div", { class: "tile" }, icon(kind.glyph)),
-    h("div", { class: "body" },
-      h("p", null, h("span", { class: "name" }, source.name), h("span", { class: "kind" }, kind.word)),
-      h("p", { class: "mono muted", lang: "en", translate: "no" }, source.path || source.url),
-      h("div", { class: "meta" },
-        source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
-        source.network === "private" && h("span", { class: "chip" }, "내부망"),
-        source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
-        source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`))),
-    btn("제거", () => remove(source), { kind: "quiet small", attrs: {
-      disabled: syncing(), title: syncing() ? "동기화 중에는 바꿀 수 없습니다." : null,
-      "aria-label": `${source.name} 제거`, "data-key": `remove-${source.name}` } }));
+  const bundle = source.type === "files";
+  const attached = bundle && source.name === upload.ATTACHMENTS;
+  const name = labelOf(source);
+  const missing = attached && upload.missingFormats(app.state.status);
+  const listing = bundle ? listingOf(source) : null;
+  const count = (state) => listing?.data?.files.filter((f) => f.state === state).length || 0;
+  const { warehouse } = app.state.project;
+  const menu = iconButton("more", `${name} 메뉴`, (e) => openMenu(e.currentTarget, [
+    warehouse.exists && { label: "파일 보기", icon: "doc", onSelect: () => app.go("files", app.state.id, { source: source.name }) },
+    cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
+    bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
+    bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },
+    source.type === "folder" && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },
+    "sep",
+    { label: "제거", icon: "trash", danger: true, disabled: syncing(), hint: syncing() ? "동기화 중" : null, onSelect: () => remove(source) },
+  ]), { cls: "small src-more" });
+  menu.setAttribute("data-key", `src-more-${source.name}`);
+  const draggable = app.state.mode === "desktop" && cats && !cats.error && nodes().length > 0;
+  const counts = [tablesOf(source) > 0 && `표 ${num(tablesOf(source))}`, skippedOf(source) > 0 && `제외 ${num(skippedOf(source))}`]
+    .filter(Boolean).join(" · ");
+  const element = h("div", { class: "src", "data-source": source.name, draggable: draggable ? "true" : null,
+    ondragstart: (e) => {
+      if (e.target !== element) return;
+      e.dataTransfer.setData(DRAGGED, source.name);
+      e.dataTransfer.effectAllowed = "move";
+    },
+    ondragend: unmark },
+  h("div", { class: "tile" }, icon(attached ? "clip" : kind.glyph)),
+  h("div", { class: "body" },
+    h("p", { class: "src-name" }, h("span", { class: "name" }, name), h("span", { class: "kind" }, kind.word)),
+    bundle ? h("p", { class: "small muted num" }, source.files === undefined ? "폴더를 읽을 수 없습니다"
+      : `파일 ${num(source.files)}개 · ${upload.bytes(source.bytes)}`)
+      : h("p", { class: "mono src-target", lang: "en", translate: "no" }, targetOf(source)),
+    h("div", { class: "meta" },
+      source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
+      source.network === "private" && h("span", { class: "chip" }, "내부망"),
+      count("pending") > 0 && h("span", { class: "chip warn" }, `대기 ${num(count("pending"))}`),
+      count("failed") > 0 && h("span", { class: "chip crit" }, `실패 ${num(count("failed"))}`),
+      source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
+      source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
+    missing && callout("info", missing.map((text) => h("p", null, text))),
+    folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
+      action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
+  h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
+    warehouse.exists && h("span", { class: "src-time num" }, when(warehouse.synced_at))),
+  h("div", { class: "src-state" }, stateChip(source)),
+  menu,
+  bundle && bundleBody(source, listing, count("pending")),
+  source.type === "github" && repoSection(source));
+  if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
+  return element;
+}
+
+// 저장소 분석 of a GitHub source (repo.js keeps the section across repaints of the list).
+function repoSection(source) {
+  const holder = h("div", { class: "src-extra" });
+  repo.mount(holder, source);
+  return holder;
+}
+
+// The files of a bundle with their state, read when the bundle or the warehouse changed.
+function listingOf(source) {
+  const stamp = `${source.files} ${source.bytes} ${app.state.project.warehouse.synced_at}`;
+  let found = bundles.get(source.name);
+  if (found?.stamp === stamp) return found;
+  found = { stamp, data: found?.data || null, error: null };
+  bundles.set(source.name, found);
+  if (!source.files) {
+    found.data = { files: [] };
+    return found;
+  }
+  const base = app.base(), entry = found;
+  app.api(`${base}/sources/${encodeURIComponent(source.name)}/files`).then((data) => { entry.data = data; },
+    (error) => { entry.error = error; }).finally(() => {
+    if (base === app.base() && bundles.get(source.name) === entry) paintList();
+  });
+  return found;
+}
+
+function bundleBody(source, listing, pending) {
+  const job = upload.job(app.base(), source.name);
+  const files = listing.data?.files || [];
+  const shown = opened.get(source.name) || LISTED;
+  return h("div", { class: "src-extra stack" },
+    h("div", { class: "row" },
+      btn("파일 추가", () => addFiles(source), { kind: "small", glyph: "plus", attrs: { "data-key": `files-add-${source.name}` } }),
+      h("span", { class: "help only-desktop" }, "파일이나 폴더를 이 카드에 끌어다 놓아도 됩니다.")),
+    job?.node,
+    pending > 0 && !syncing() && !job?.running && callout("info", h("p", null, AFTER_ADDING)),
+    listing.error && errorCallout(listing.error),
+    files.length > 0 && h("details", { open: opened.has(source.name), ontoggle: (e) => {
+      if (e.target.open === opened.has(source.name)) return;
+      if (e.target.open) opened.set(source.name, LISTED);
+      else opened.delete(source.name);
+      paintList();
+    } },
+    summary(`올린 파일 ${num(files.length)}개 보기`, { "data-key": `files-${source.name}` }),
+    opened.has(source.name) && h("ul", { class: "upfiles", "data-scroll": `files-${source.name}`, "aria-label": `${labelOf(source)}의 파일` },
+      files.slice(0, shown).map((file) => h("li", null,
+        h("span", { class: "grow" }, h("span", { class: "mono", lang: "en", translate: "no" }, file.path),
+          file.notes.length > 0 && h("span", { class: "help" }, file.notes.slice(0, 3).join(" · "))),
+        h("span", { class: "small muted num" }, upload.bytes(file.bytes)),
+        h("span", { class: `chip ${STATES[file.state][1]}` }, STATES[file.state][0]),
+        iconButton("trash", `${file.path} 삭제`, () => removeFile(source, file.path), { tip: "삭제" })))),
+    opened.has(source.name) && files.length > shown && btn(`더 보기 (${num(files.length - shown)}개 남음)`,
+      () => { opened.set(source.name, shown + LISTED); paintList(); }, { kind: "quiet small", attrs: { "data-key": `files-rest-${source.name}` } })));
+}
+
+function sendFiles(source, { items, refused }) {
+  const base = app.base(), name = source.name;
+  upload.send({ base, name, items, refused,
+    onDismiss: () => { if (base === app.base()) paintList(); },
+    onDone: async (job) => {
+      if (base === app.base()) bundles.delete(name);
+      if (job.stored && !upload.uploading(base)) await syncFiles(base);
+      else if (base === app.base()) await reloadProject();
+    } });
+  paintList();
+}
+
+function addFiles(source, paste = false) {
+  upload.openUpload({ title: paste ? "붙여넣기" : `‘${labelOf(source)}’에 파일 추가`, paste,
+    onItems: (found) => sendFiles(source, found) });
+}
+
+async function dropped(source, transfer) {
+  try {
+    const found = await upload.fromDrop(transfer);
+    if (found.items.length || found.refused.length) sendFiles(source, found);
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+async function removeFile(source, path) {
+  const base = app.base();
+  const sure = await confirmDialog({ title: "파일 삭제", ok: "삭제", danger: true,
+    text: `‘${labelOf(source)}’에서 ‘${path}’ 파일을 지울까요? 올린 사본이 지워지며 되돌릴 수 없습니다.` });
+  if (!sure || base !== app.base()) return;
+  try {
+    await app.api(`${base}/sources/${encodeURIComponent(source.name)}/files`, "DELETE", { path });
+  } catch (error) {
+    app.fail(error);
+    return;
+  }
+  bundles.delete(source.name);
+  toast("파일을 지웠습니다");
+  await syncFiles(base);
 }
 
 async function remove(source) {
-  const sure = await confirmDialog({ title: "자료 제거", ok: "제거", danger: true,
-    text: `자료 '${source.name}'을 목록에서 뺄까요? 원본 파일은 지우지 않습니다. 다음 동기화부터 빠집니다.` });
+  const bundle = source.type === "files";
+  const sure = await confirmDialog({ title: "자료 제거", ok: bundle ? "지우기" : "제거", danger: true,
+    text: bundle ? `‘${labelOf(source)}’${particle(labelOf(source), "과", "와")} 올린 파일 ${num(source.files || 0)}개를 지울까요?`
+      : `자료 '${source.name}'을 목록에서 뺄까요? 원본 파일은 지우지 않습니다. 다음 동기화부터 빠집니다.` });
   if (!sure) return;
   try {
-    await app.api(`${app.base()}/sources/${encodeURIComponent(source.name)}`, "DELETE");
-    await Promise.all([app.loadProject(), app.loadStatus()]);
+    const base = app.base();
+    await app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "DELETE");
+    upload.forget(base, source.name);
+    bundles.delete(source.name);
+    opened.delete(source.name);
+    await Promise.all([app.loadProject(), app.loadStatus(), loadCategories()]);
     toast("자료를 뺐습니다");
   } catch (error) {
     app.fail(error);
@@ -274,8 +1192,7 @@ function leftOut(review) {
     h("h2", { class: "section-title" }, "가져오지 못한 항목"),
     review.problems.map((p) => callout("crit", h("p", { class: "message" }, p))),
     rows.length > 0 && h("details", { open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
-      h("summary", { "data-key": "skipped" }, `제외된 파일 ${count}개`,
-        why && h("span", { class: "small muted num" }, ` · ${why}`)),
+      summary(`제외된 파일 ${count}개${why ? ` · ${why}` : ""}`, { "data-key": "skipped" }),
       h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF와 한글(.hwp)은 읽는 구성 요소가 설치되어 있어야 가져옵니다."),
       names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
         h("select", { id: "skip-source", "data-key": "skip-source", onchange: (e) => { filter = e.target.value; paintTable(); } },
@@ -297,6 +1214,7 @@ const checkbox = () => h("input", { type: "checkbox", checked: true });
 
 export function openAdd() {
   if (!app.state.project || document.getElementById("dlg").open) return;
+  const base = app.base();
   const folder = text({ placeholder: "/Users/이름/Documents/매출" });
   const repo = text({ placeholder: "owner/repo 또는 https://github.com/owner/repo" });
   const address = text({ placeholder: "https://docs.example.com/guide/", inputmode: "url" });
@@ -305,6 +1223,8 @@ export function openAdd() {
   scope.addEventListener("change", () => { pages.disabled = scope.value === "page"; });
   const checks = { github: checkbox(), site: checkbox() };
   const verify = (kind) => h("label", { class: "check" }, checks[kind], h("span", null, "추가하기 전에 접근할 수 있는지 확인"));
+  let dialog = null;
+  const pick = upload.picker({ onError: (error) => dialog?.setError(error) });
   const panels = {
     folder: h("div", { class: "stack", "data-type-panel": "folder" }, field("add-folder", "폴더 경로", folder,
       "Finder에서 폴더를 고르고 ⌥⌘C(경로 이름 복사), Windows에서는 Shift+우클릭 > 경로로 복사 후 붙여 넣으세요. ~/ 로 시작해도 됩니다.")),
@@ -313,27 +1233,80 @@ export function openAdd() {
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
       field("add-url", "주소", address, "같은 사이트의 하위 페이지만 수집합니다. 로그인이 필요한 사이트와 JavaScript로 그리는 화면은 지원하지 않습니다."),
       field("add-scope", "범위", scope), field("add-pages", "최대 페이지 수", pages), verify("site")),
+    files: h("div", { class: "stack", "data-type-panel": "files", hidden: true }, pick.node,
+      upload.missingFormats(app.state.status)
+        && callout("info", upload.missingFormats(app.state.status).map((text) => h("p", null, text)))),
   };
+
+  const category = h("select", null);
+  const categoryName = text({ maxlength: "30" });
+  const categoryRow = field("add-category", "분류", category);
+  const nameRow = field("add-category-name", "새 분류 이름", categoryName);
+  nameRow.hidden = true;
+  category.addEventListener("change", () => {
+    nameRow.hidden = category.value !== "new";
+    if (!nameRow.hidden) categoryName.focus();
+  });
+  const paintCategories = (value) => {
+    fill(category, h("option", { value: "" }, "미분류"),
+      inTreeOrder().map(({ node, level }) => h("option", { value: node.id }, `${"　".repeat(level - 1)}${node.name}`)),
+      h("option", { value: "new" }, "새 분류…"));
+    category.value = value;
+    categoryRow.hidden = !!cats?.error;
+  };
+  paintCategories(nodeOf(selected) ? selected : "");
+  if (!cats) loadCategories().then(() => { if (base === app.base()) paintCategories(category.value); });
+
   const name = text({ maxlength: "64" });
+  const nameField = field("add-name", "이름 (선택)", name, "비워 두면 폴더·저장소·사이트 이름을 씁니다.");
   const include = text({ placeholder: "*.csv, docs/*" });
   const exclude = text({ placeholder: "backups/*" });
   const includeRow = field("add-include", "이 파일만 가져오기", include);
-  const filters = h("summary", null, "가져올 파일 고르기 (선택)");
+  const filters = summary("가져올 파일 고르기 (선택)");
+  const filterBox = h("details", null, filters, h("div", { class: "stack" }, includeRow,
+    field("add-exclude", "이 파일은 빼기", exclude, "쉼표로 구분합니다. * 는 아무 글자나 뜻합니다.")));
   let kind = "folder";
+  // Two steps in one dialog: the kinds as a list of rows, then the form of the kind that was chosen.
+  const KIND_ROWS = [["folder", "폴더", "src", "이 컴퓨터나 공유 폴더의 문서와 표를 읽습니다."],
+    ["github", "GitHub 저장소", "git", "저장소의 코드와 문서를 가져옵니다."],
+    ["site", "웹사이트", "globe", "주소 아래의 페이지를 수집합니다."],
+    ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."]];
+  const kindList = h("div", { class: "kindlist", role: "group", "aria-label": "자료 종류" },
+    KIND_ROWS.map(([value, label, glyph, line], i) => h("button", { type: "button", class: "kindrow", "data-key": `add-kind-${value}`,
+      autofocus: i === 0, onclick: () => step(value) },
+    icon(glyph), h("span", { class: "grow" }, h("b", null, label), h("span", { class: "small muted" }, line)), icon("chev"))));
+  const kindHead = h("div", { class: "kindhead" },
+    btn("종류", () => step(null), { kind: "quiet small", glyph: "left", attrs: { "data-key": "add-back", "aria-label": "종류 다시 고르기" } }),
+    h("b", { class: "kindname" }));
+  const form = h("div", { class: "stack", hidden: true }, kindHead, panels.folder, panels.github, panels.site, panels.files,
+    nameField, categoryRow, nameRow, filterBox);
+  const step = (value) => {
+    const picking = value === null;
+    kindList.hidden = !picking;
+    form.hidden = picking;
+    add.hidden = picking;
+    dialog?.setError(null);
+    if (picking) {
+      kindList.querySelector(`[data-key=add-kind-${kind}]`)?.focus();
+      return;
+    }
+    choose(value);
+    kindHead.querySelector(".kindname").textContent = KIND_ROWS.find(([key]) => key === value)[1];
+    const first = form.querySelector(`[data-type-panel=${value}] input:not([type=hidden],[type=checkbox],[type=file]),[data-type-panel=${value}] .picker .btn`);
+    first?.focus();
+  };
   const choose = (value) => {
     kind = value;
     for (const [key, panel] of Object.entries(panels)) panel.hidden = key !== kind;
     includeRow.hidden = kind === "site";
+    filterBox.hidden = kind === "files";
+    nameField.querySelector(".help").textContent = kind === "files" ? "비워 두면 올린 폴더의 이름을 씁니다."
+      : "비워 두면 폴더·저장소·사이트 이름을 씁니다.";
     exclude.placeholder = kind === "site" ? "blog/*" : "backups/*";
-    filters.textContent = kind === "site" ? "제외할 주소 고르기 (선택)" : "가져올 파일 고르기 (선택)";
+    filters.lastChild.textContent = kind === "site" ? "제외할 주소 고르기 (선택)" : "가져올 파일 고르기 (선택)";
     dialog?.setError(null);
   };
-  const types = h("fieldset", { class: "stack" }, h("legend", null, "종류"),
-    h("div", { class: "seg" }, [["folder", "폴더"], ["github", "GitHub 저장소"], ["site", "웹사이트"]].map(([value, label]) =>
-      h("label", null, h("input", { type: "radio", name: "type", value, checked: value === "folder", autofocus: value === "folder",
-        onchange: () => choose(value) }), h("span", null, label)))));
-  const add = h("button", { type: "submit", class: "btn primary" }, "추가");
-  let dialog = null;
+  const add = h("button", { type: "submit", class: "btn primary", hidden: true }, "추가");
   const target = () => ({ folder, github: repo, site: address })[kind];
   const wrong = (control, message) => {
     dialog.setError(new Error(message));
@@ -343,43 +1316,76 @@ export function openAdd() {
 
   async function submit() {
     if (add.disabled) return;
-    for (const control of [folder, repo, address, pages]) control.removeAttribute("aria-invalid");
+    for (const control of [folder, repo, address, pages, categoryName]) control.removeAttribute("aria-invalid");
     dialog.setError(null);
-    // A path pasted from a file manager often comes wrapped in quotes.
-    const value = target().value.trim().replace(/^["']+|["']+$/g, "").trim();
-    if (!value) return wrong(target(), { folder: "폴더 경로를 입력하세요.", github: "저장소를 입력하세요.", site: "주소를 입력하세요." }[kind]);
-    const split = (s) => s.split(",").map((p) => p.trim()).filter(Boolean);
-    const body = { type: kind, target: value, name: name.value.trim(), exclude: split(exclude.value),
-      verify: kind === "folder" ? true : checks[kind].checked };
-    if (kind === "site") {
-      body.max_pages = scope.value === "page" ? 1 : Number(pages.value);
-      if (!Number.isInteger(body.max_pages) || body.max_pages < 1 || body.max_pages > 500) {
-        return wrong(pages, "최대 페이지 수는 1에서 500 사이의 정수입니다.");
+    let body = { type: kind, name: name.value.trim() }, files = null;
+    if (kind === "files") {
+      try {
+        files = pick.collect();
+      } catch (error) {
+        return dialog.setError(error);
       }
-    } else body.include = split(include.value);
-    const project = app.base();
+      // One chosen folder names the bundle.
+      const tops = new Set(files.items.map((item) => (item.path.includes("/") ? item.path.split("/")[0] : "")));
+      if (!body.name && tops.size === 1) body.name = [...tops][0].slice(0, 64);
+    } else {
+      // A path pasted from a file manager often comes wrapped in quotes.
+      const value = target().value.trim().replace(/^["']+|["']+$/g, "").trim();
+      if (!value) return wrong(target(), { folder: "폴더 경로를 입력하세요.", github: "저장소를 입력하세요.", site: "주소를 입력하세요." }[kind]);
+      const split = (s) => s.split(",").map((p) => p.trim()).filter(Boolean);
+      Object.assign(body, { target: value, exclude: split(exclude.value), verify: kind === "folder" ? true : checks[kind].checked });
+      if (kind === "site") {
+        body.max_pages = scope.value === "page" ? 1 : Number(pages.value);
+        if (!Number.isInteger(body.max_pages) || body.max_pages < 1 || body.max_pages > 500) {
+          return wrong(pages, "최대 페이지 수는 1에서 500 사이의 정수입니다.");
+        }
+      } else body.include = split(include.value);
+    }
+    if (category.value === "new" && !categoryName.value.trim()) return wrong(categoryName, "새 분류 이름을 입력하세요.");
+
     add.textContent = "확인하는 중…";
+    let entry, cid = category.value || null;
     try {
-      await busy(add, () => app.api(`${project}/sources`, "POST", body));
+      await busy(add, async () => {
+        if (cid === "new") {
+          const made = await createCategory(categoryName.value.trim(), null);
+          cid = made.category.id;
+          paintCategories(cid);  // a second try after a refused source uses it, not another one
+          nameRow.hidden = true;
+        }
+        entry = (await app.api(`${base}/sources`, "POST", { ...body, category: cid })).source;
+      });
     } catch (error) {
       add.textContent = "추가";
       dialog.setError(error);
-      return target().setAttribute("aria-invalid", "true");
+      return target()?.setAttribute("aria-invalid", "true");
     }
     dialog.close();
-    toast("자료를 추가했습니다. 동기화하면 반영됩니다.");
+    toast(kind === "files" ? "자료를 추가했습니다."
+      : kind === "github" ? "자료를 추가했습니다. 모든 브랜치와 전체 이력을 곧 받습니다."
+      : "자료를 추가했습니다. 동기화하면 반영됩니다.");
+    // The new card is brought into view.
+    if (selected !== "all" && !(selected === "none" ? !cid : below(selected).includes(cid))) selected = "all";
+    clearSearch();
+    await loadCategories();
     await Promise.all([app.loadProject(), app.loadStatus()]);
     app.render();
     actions.querySelector("[data-key=add-source]")?.focus();
+    if (files && (files.items.length || files.refused.length)) sendFiles(entry, files);
+    // Registering a repository is all there is to do: it is read in now.
+    if (kind === "github" && !app.state.project?.busy) await start();
     return undefined;
   }
 
   dialog = openDialog({
     title: "자료 추가",
-    body: [types, panels.folder, panels.github, panels.site, field("add-name", "이름 (선택)", name, "비워 두면 폴더·저장소·사이트 이름을 씁니다."),
-      h("details", null, filters, h("div", { class: "stack" }, includeRow,
-        field("add-exclude", "이 파일은 빼기", exclude, "쉼표로 구분합니다. * 는 아무 글자나 뜻합니다.")))],
+    body: [kindList, form],
     footer: [btn("취소", () => dialog.close()), add],
     onSubmit: () => submit().catch((error) => app.fail(error)),
+  });
+  // Files dropped on the dialog choose the type 파일.
+  upload.dropZone(dialog.form, (transfer) => {
+    step("files");
+    pick.drop(transfer);
   });
 }

@@ -1,0 +1,46 @@
+/* 저장소 분석 (design repo-analytics 6): the section of a GitHub source on 자료, its settings, status and branches.
+   Existing tokens only; the table and its wrapper are the .tablecard of app.css. */
+.repo{display:flex;flex-direction:column;gap:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--line);min-width:0}
+.repo-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2)}
+.repo-title{font:var(--f-title);color:var(--ink)}
+.repo-head-acts{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+.repo-off{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2)}
+.repo-body{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+
+.repo-form{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);min-width:0}
+.repo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--sp-3) var(--sp-4);align-items:start}
+.repo-group{min-width:0}
+.repo-opts{display:flex;flex-direction:column;gap:var(--sp-1)}
+.repo-opt{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.repo-opt .input{width:100%;max-width:260px}
+.repo-inline{display:inline-flex;align-items:center;gap:var(--sp-2);color:var(--ink2);font:var(--f-ui)}
+.repo-inline .input{width:9em}
+.repo-warning{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--warn-soft)}
+.repo-warning[hidden]{display:none}
+.repo-tags{align-self:end}
+.repo-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.repo-problem:empty{display:none}
+
+.repo-status{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.repo-label{font:var(--f-cap);color:var(--ink2)}
+.repo-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-width:0}
+.repo-line .chip .spin{width:12px;height:12px;border-width:2px}
+.repo-text{flex:1 1 220px;min-width:0;color:var(--ink);font:var(--f-ui);overflow-wrap:anywhere}
+.repo-counts{color:var(--ink2);font:var(--f-meta)}
+.repo-branches{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2);min-width:0}
+.repo-branches>.tablecard{align-self:stretch;min-width:0}
+.repo-branches .tablewrap{max-height:360px}
+.repo-sha{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.repo-foot{display:flex;justify-content:flex-start}
+
+.repo-cost{min-width:0}
+.repo-capline{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.repo-cap{max-width:200px}
+
+#sb-repo{width:100%}
+#sb-repo .text{flex:1}
+:root[data-rail] #sb-repo{width:var(--sp-8)}
+
+/* the starters of 채팅 when repository tables exist: the usual ones, then a labelled group */
+.suggest-groups{display:flex;flex-direction:column;gap:var(--sp-4);width:100%;text-align:left}
+.suggest-label{font:var(--f-cap);color:var(--ink2)}

@@ -1,0 +1,82 @@
+/* Styles of the tab strip (tabs.js), and of what the 질문 view and the explorer gained with it:
+   the `▣ n` button and its sheet, the scope and diff chips, the folded diff. Tokens from app.css. */
+
+/* --- strip (desktop, design 5.1): --tab high on the sidebar surface; the selected tab joins the page ------ */
+#tabstrip.tb-strip{display:flex;align-items:stretch;gap:2px;height:var(--tab);padding:0 var(--sp-1) 0 0;background:var(--bg-subtle);box-shadow:inset 0 -1px 0 var(--line)}
+#tabstrip>.btn{align-self:center;flex:none}
+.tb-fill{flex:1 1 0;min-width:0}
+.tb-list{display:flex;align-items:stretch;flex:0 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;overscroll-behavior-x:contain}
+.tb-list::-webkit-scrollbar{display:none}
+.tb-list.fade-l{-webkit-mask-image:linear-gradient(to right,transparent,#000 var(--sp-6));mask-image:linear-gradient(to right,transparent,#000 var(--sp-6))}
+.tb-list.fade-r{-webkit-mask-image:linear-gradient(to left,transparent,#000 var(--sp-6));mask-image:linear-gradient(to left,transparent,#000 var(--sp-6))}
+.tb-list.fade-l.fade-r{-webkit-mask-image:linear-gradient(to right,transparent,#000 var(--sp-6),#000 calc(100% - var(--sp-6)),transparent);mask-image:linear-gradient(to right,transparent,#000 var(--sp-6),#000 calc(100% - var(--sp-6)),transparent)}
+.tb{position:relative;display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:120px;max-width:280px;padding:0 6px 0 var(--sp-3);border:0;border-radius:0;background:transparent;color:var(--ink2);font:var(--f-ui);white-space:nowrap;user-select:none;-webkit-user-select:none;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease)}
+/* A tab is as wide as its title up to 280 px; when the strip is full they give way together, down to 120 px, and only then does it scroll. */
+/* a hairline between tabs, none next to the selected one */
+.tb::after{content:"";position:absolute;right:0;top:var(--sp-2);bottom:var(--sp-2);width:1px;background:var(--line)}
+.tb:hover:not([aria-selected=true]){background:var(--bg-sunken);color:var(--ink)}
+.tb:active:not([aria-selected=true]){background:var(--bg-press)}
+.tb[aria-selected=true]{background:var(--bg);color:var(--ink);font-weight:var(--w-med)}
+.tb[aria-selected=true]::before{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--accent)}
+.tb[aria-selected=true]::after,.tb:hover::after,.tb:has(+ .tb[aria-selected=true])::after,.tb:has(+ .tb:hover)::after,.tb:last-child::after{display:none}
+.tb:focus-visible{outline-offset:-3px}
+.tb-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:left}
+.tb-text{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.tb-text:empty{display:none}
+.tb[data-state=done] .tb-title{font-weight:700;color:var(--ink)}
+.tb-glyph{display:inline-grid;place-items:center;flex:none;width:14px;height:14px;color:var(--ink3)}
+.tb-glyph .icon{width:14px;height:14px;stroke-width:2}
+.tb-glyph .spin{width:12px;height:12px}
+.tb-glyph .icon.tb-sq{width:10px;height:10px;fill:currentColor;stroke:none;color:var(--ink2)}
+.tb-dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+[data-state=answering] .tb-glyph,.tb-glyph[data-state=answering]{color:var(--accent)}
+[data-state=queued] .tb-glyph,.tb-glyph[data-state=queued]{color:var(--info)}
+[data-state=failed] .tb-glyph,.tb-glyph[data-state=failed]{color:var(--crit)}
+[data-state=queued] .tb-text{color:var(--info);font-weight:var(--w-med)}
+[data-state=done] .tb-text{color:var(--accent-ink);font-weight:700}
+[data-state=failed] .tb-text{color:var(--crit);font-weight:700}
+[data-state=stopped] .tb-text{color:var(--ink2);font-weight:var(--w-med)}
+/* stop (while it answers or waits) and close (on hover, focus, the selected tab; always on touch) */
+.tb-stop,.tb-close{display:grid;place-items:center;flex:none;width:20px;height:20px;border-radius:var(--r-1);color:var(--ink2);transition:background-color var(--t-1) var(--ease)}
+.tb-stop{color:var(--ink)}
+.tb-stop .icon{width:12px;height:12px;fill:currentColor}
+.tb-close{color:var(--ink3);visibility:hidden}
+.tb-close .icon{width:14px;height:14px;stroke-width:2}
+.tb:hover .tb-close,.tb:focus-visible .tb-close,.tb[aria-selected=true] .tb-close{visibility:visible}
+.tb-stop:hover,.tb-close:hover{background:var(--bg-press);color:var(--ink)}
+@media (hover:none){.tb-close{visibility:visible}}
+/* progress along the bottom edge: a value when the expected time is known, else running */
+.tb .tb-bar{position:absolute;left:0;right:0;bottom:0;width:auto;height:2px;border-radius:0}
+.tb-bar::-webkit-progress-bar{background:transparent}
+.tb-bar.over::-webkit-progress-value{background:var(--warn)}
+.tb-bar.over::-moz-progress-bar{background:var(--warn)}
+.tb-dragged{opacity:.55}
+.tb-before{box-shadow:inset 2px 0 0 var(--accent)}
+.tb-after{box-shadow:inset -2px 0 0 var(--accent)}
+.tb-stop-all{color:var(--crit)}
+@media (forced-colors:active){.tb-dot{forced-color-adjust:none;background:CanvasText}.tb[aria-selected=true]::before{background:Highlight}.tb-glyph .icon.tb-sq{color:CanvasText}}
+
+/* --- app mode: `▣ n` and the tab sheet (design 8) ------------------------------------------------- */
+:root[data-mode=app] .viewhead .tb-count{gap:var(--sp-1);padding:0 var(--sp-2);min-width:var(--ctl)}
+.tb-n{font-variant-numeric:tabular-nums}
+.tb-sheet{display:flex;flex-direction:column;gap:2px}
+.tb-row{display:flex;align-items:center;gap:var(--sp-1);min-height:var(--sp-9);border-radius:var(--r-2)}
+.tb-row.active{background:var(--accent-soft)}
+.tb-pick{display:flex;align-items:center;gap:var(--sp-2);flex:1;min-width:0;min-height:var(--sp-9);padding:0 var(--sp-2);border:0;border-radius:var(--r-2);background:transparent;font:var(--f-body);text-align:left}
+.tb-pick .tb-title{white-space:nowrap}
+.tb-pick .tb-glyph{width:var(--sp-4);height:var(--sp-4)}
+.tb-row[data-state=done] .tb-title{font-weight:700}
+.tb-row-stop{flex:none;margin-right:var(--sp-1)}
+.tb-new{margin-top:var(--sp-2)}
+
+/* --- scope of a question ---------------------------------------------------------------------- */
+.scope-list{display:flex;flex-direction:column;max-height:min(46vh,360px);overflow:auto}
+.scope-list .check{min-height:var(--row)}
+.scope-list .check>span{min-width:0;overflow-wrap:anywhere}
+.scope-d1{padding-left:var(--sp-5)}
+.scope-d2{padding-left:calc(2 * var(--sp-5))}
+
+/* --- attached diff: the folded text under a question ---------------- */
+.q-diff{min-width:0;margin-top:var(--sp-2)}
+.q-diff>summary{overflow-wrap:anywhere}
+

@@ -11,9 +11,11 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace as NS
+from xml.etree import ElementTree
 from urllib.parse import quote as url_quote
 
 import anthropic
@@ -22,11 +24,11 @@ import yaml
 from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, chats, cli, osdep, review, slides, sources, web
+from askdb import agent, backends, chats, cli, osdep, review, slides, sources, web, xlsx
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
-from conftest import gone
+from conftest import Streams, gone
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
 SHOP_TEXT = (SHOP / "overrides.yml").read_text(encoding="utf-8")
@@ -284,6 +286,7 @@ def test_project_ids_and_folder_targets(tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         added = post(c, sources_url, {"type": "github", "target": "owner/repo", "verify": False}).json()
         assert added["source"]["url"] == "https://github.com/owner/repo.git"
+        assert added["source"]["analytics"] == {}  # every branch follows from the start
         assert post(c, sources_url, {"type": "folder", "target": str(tmp_path / "owner")}).status_code == 201
         for name in ("repo", "owner"):
             assert post(c, f"{sources_url}/{name}", method="DELETE").status_code == 200
@@ -403,7 +406,7 @@ def scripted(monkeypatch, *turns):
     Returns the unplayed turns."""
     script = list(turns)
 
-    class Messages:
+    class Messages(Streams):
         async def create(self, **kwargs):
             turn = script.pop(0)
             if turn is None:
@@ -427,7 +430,7 @@ class Gate:
     def __init__(self):
         self.released, self.opened, self.histories, self.started = set(), False, {}, []
 
-    async def ask_cli(self, project, question, history, choice, on_query=None, on_phase=None):
+    async def ask_cli(self, project, question, history, choice, on_query=None, on_phase=None, **more):
         self.started.append(question)
         self.histories[question] = list(history)
         on_phase("starting")
@@ -505,14 +508,16 @@ def test_ids_that_are_not_conversations(synced):
     for cid in (FOLDERLESS, "a%2Fb", "abc", "c000000000G", folder):
         base = f"{CHATS}/{cid}"
         for reply in (synced.get(base), ask(synced, cid), post(synced, base + "/cancel"),
-                      synced.get(base + "/export.md"), synced.get(base + "/entries/x/deck"),
+                      synced.get(base + "/export.md"), synced.get(base + "/export.xlsx"),
+                      synced.get(base + "/markdown"), synced.get(base + "/entries/x/result.xlsx"),
+                      synced.get(base + "/entries/x/deck"),
                       synced.get(base + "/entries/x/deck.pptx"), synced.get(base + "/entries/x/html/0")):
             assert reply.status_code == 404, (cid, reply.url, reply.text)
         if cid != folder:
             for method in ("PATCH", "DELETE"):
                 assert post(synced, base, {"title": "a"}, method=method).status_code == 404, cid
     cid = new_chat(synced)
-    for tail in ("/entries/none/deck", "/entries/none/deck.pptx", "/entries/none/html/0"):
+    for tail in ("/entries/none/deck", "/entries/none/deck.pptx", "/entries/none/html/0", "/entries/none/result.xlsx"):
         assert synced.get(f"{CHATS}/{cid}{tail}").json()["code"] == "not_found"
     for gone_route in ("/api/projects/shop/chat",):
         assert synced.get(gone_route).status_code == 404 and post(synced, gone_route).status_code == 404
@@ -520,7 +525,8 @@ def test_ids_that_are_not_conversations(synced):
 
 def test_the_guard_covers_the_conversation_routes(synced):
     cid = new_chat(synced)
-    for path in (CHATS, f"{CHATS}/{cid}", f"{CHATS}/{cid}/export.md", f"{CHATS}/{cid}/entries/x/html/0"):
+    for path in (CHATS, f"{CHATS}/{cid}", f"{CHATS}/{cid}/export.md", f"{CHATS}/{cid}/entries/x/html/0",
+                 f"{CHATS}/{cid}/export.xlsx", f"{CHATS}/{cid}/markdown", f"{CHATS}/{cid}/entries/x/result.xlsx"):
         assert synced.get(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403, path
         assert synced.get(path, headers={"Cookie": f"askdb_{PORT}=wrong"}).status_code == 401, path
     assert synced.post(f"{CHATS}/{cid}/ask", json={"question": "?"}).status_code == 403  # no Origin
@@ -541,7 +547,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert entry["result"]["rows"] and entry["chart"]["series"] and entry["queries"] == ["SELECT 1"]
     assert set(entry) == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources"}
+                          "sources", "evidence", "cite", "effort", "basis"}  # numbered evidence is on by default (0.7b)
+    assert entry["cite"] is True and isinstance(entry["evidence"], list)
     assert isinstance(entry["seconds"], float) and sql in entry["digest"]
     assert isinstance(entry["sources"], list)  # filled by the docs search
     node = show(synced, cid)["node"]
@@ -627,7 +634,7 @@ def test_three_answer_at_once_and_the_rest_wait(synced, gate):
     assert [items[cid]["phase"] for cid in cids] == ["query"] * 3 + ["queued"] * 2
     assert [items[cid]["ahead"] for cid in cids] == [0, 0, 0, 0, 1]
     assert items[cids[3]]["started_at"] is None and [n for n, _ in items[cids[3]]["phases"]] == ["queued"]
-    assert items[cids[0]]["turn"] == 2 and items[cids[0]]["limit"] == 1800  # "query" keeps the turn
+    assert items[cids[0]]["turn"] == 2 and items[cids[0]]["limit"] is None  # "query" keeps the turn; no time limit
     assert gate.started == ["질문 0", "질문 1", "질문 2"]
 
     again = ask(synced, cids[0])
@@ -778,6 +785,73 @@ def test_search_export_and_decks(synced, gate):
         assert file.headers["content-disposition"].startswith("attachment; filename*=UTF-8''")
         assert file.headers["content-disposition"].endswith(".pptx")
         assert len(Presentation(io.BytesIO(file.content)).slides) == count
+
+
+def sheet_names(data: bytes) -> list[str]:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        root = ElementTree.fromstring(z.read("xl/workbook.xml"))
+    return [e.get("name") for e in root.iter() if e.tag.endswith("}sheet")]
+
+
+def test_excel_downloads_and_the_copy_route(synced, gate):
+    gate.opened = True
+    assert synced.get("/api/status").json()["xlsx"] is True
+    cid = new_chat(synced)
+    first = question(synced, "지역별 매출 보여줘", cid)
+    second = question(synced, "=또 물어봄", cid)
+    disposition = "attachment; filename*=UTF-8''" + url_quote("지역별 매출 보여줘.xlsx", safe="")
+
+    one = synced.get(f"{CHATS}/{cid}/entries/{first['id']}/result.xlsx")
+    assert one.status_code == 200 and one.headers["content-type"] == xlsx.XLSX_TYPE
+    assert one.headers["content-disposition"] == disposition and one.headers["cache-control"] == "no-store"
+    assert sheet_names(one.content) == ["결과"]
+    with zipfile.ZipFile(io.BytesIO(one.content)) as z:
+        assert "서울" in z.read("xl/sharedStrings.xml").decode()
+    # What the page sends is not read: the table comes from the stored answer.
+    assert synced.get(f"{CHATS}/{cid}/entries/{first['id']}/result.xlsx?rows=[[1]]").content == one.content
+
+    whole = synced.get(f"{CHATS}/{cid}/export.xlsx")
+    assert whole.status_code == 200 and whole.headers["content-type"] == xlsx.XLSX_TYPE
+    assert whole.headers["content-disposition"] == "attachment; filename*=UTF-8''" + url_quote("지역별 매출 보여줘.xlsx", safe="")
+    names = sheet_names(whole.content)
+    assert names[0] == "요약" and names[-1] == "근거" and len(names) == 4 and names[1].startswith("1. ")
+
+    everything = synced.get(f"{CHATS}/{cid}/markdown").json()
+    assert everything == {"text": synced.get(f"{CHATS}/{cid}/export.md").text, "turns": 2}
+    turn = synced.get(f"{CHATS}/{cid}/markdown?turn=2").json()
+    assert turn["turns"] == 1 and turn["text"].startswith("## 질문\n\n=또 물어봄\n") and "지역별" not in turn["text"]
+    upto = synced.get(f"{CHATS}/{cid}/markdown?turn=1&upto=1").json()
+    assert upto["turns"] == 1 and upto["text"].startswith("# 지역별 매출 보여줘\n\n## 질문\n\n지역별 매출 보여줘\n")
+    assert "=또 물어봄" not in upto["text"]
+    assert synced.get(f"{CHATS}/{cid}/markdown?turn=2&upto=1").json()["turns"] == 2
+    for bad in ("0", "3", "-1", "x", "1.5", "9" * 7, ""):
+        assert synced.get(f"{CHATS}/{cid}/markdown?turn={bad}").status_code == 404, bad
+
+
+def test_excel_routes_say_so_when_there_is_no_xlsxwriter(synced, gate, monkeypatch):
+    gate.opened = True
+    cid = new_chat(synced)
+    entry = question(synced, "표", cid)
+    monkeypatch.setitem(sys.modules, "xlsxwriter", None)
+    assert synced.get("/api/status").json()["xlsx"] is False
+    for path in (f"{CHATS}/{cid}/export.xlsx", f"{CHATS}/{cid}/entries/{entry['id']}/result.xlsx"):
+        reply = synced.get(path)
+        assert reply.status_code == 501 and reply.json()["code"] == "unavailable" and "엑셀" in reply.json()["error"]
+    assert synced.get(f"{CHATS}/{cid}/export.md").status_code == 200  # the rest goes on
+
+
+def test_an_answer_without_a_table_has_no_excel_table(synced, gate, monkeypatch):
+    gate.opened = True
+    cid = new_chat(synced)
+    entry = question(synced, "표", cid)
+    store = synced.app.state.hubs["shop"].store
+    lines = store.entries(cid)
+    assert lines[0]["result"]  # the fake model answers with a table; take it away to see the refusal
+    path = store._path(cid)
+    rewritten = [json.dumps({**line, "result": None}, ensure_ascii=False) for line in lines]
+    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    reply = synced.get(f"{CHATS}/{cid}/entries/{entry['id']}/result.xlsx")
+    assert reply.status_code == 404 and reply.json()["code"] == "not_found"
 
 
 def test_the_preview_route(synced, gate):
@@ -953,7 +1027,7 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
     started = post(synced, "/api/settings/test")
     assert (started.status_code, started.json()["error"]) == (400, backends.CLI_ONLY)
     assert synced.get("/api/settings/test").json() == {"running": False, "steps": [], "result": None,
-                                                       "report": None, "error": None}
+                                                       "report": None, "error": None, "model": None}
     assert post(synced, "/api/settings/test/cancel").json() == {"cancelled": False}
 
 
@@ -972,12 +1046,17 @@ def test_mcp_snippets(synced):
 
 def test_settings_api(synced, fake_cli):
     shown = synced.get("/api/settings").json()
-    assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None}}
+    assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
+                                 "direct": backends.direct.defaults(), "cite": True,
+                                 "followups": True}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
-    opencode, api = shown["backends"]
+    opencode, api, direct, *own_apps = shown["backends"]
+    assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
+        ("claude_code", True, False), ("codex", True, False)]  # offered, none installed
     assert (opencode["id"], opencode["external"], opencode["version"], opencode["source"], opencode["proof"],
             opencode["models"]) == ("opencode", False, "2.3.2", "env", None, ["corp/llm-a", "corp/llm-b"])
     assert api["id"] == "claude_api" and api["external"] and api["models"] == [] and api["proof"] is None
+    assert direct["id"] == "direct" and direct["external"] and direct["models"] == [] and direct["proof"] is None
 
     synced.get("/api/settings")
     models = [c for c in fake_cli.calls() if c["argv"] == ["models", "--standalone"]]
@@ -985,14 +1064,16 @@ def test_settings_api(synced, fake_cli):
     synced.get("/api/settings?refresh=1")
     assert len([c for c in fake_cli.calls() if c["argv"] == ["models", "--standalone"]]) == 2
 
-    for bad in ({"backend": "claude_code"}, {"opencode": {"model": "a b"}}, {"opencode": "x"},
+    for bad in ({"backend": "antigravity"}, {"opencode": {"model": "a b"}}, {"opencode": "x"},
                 {"claude_api": {"model": 3}}):
         reply = post(synced, "/api/settings", bad, method="PUT")
         assert reply.status_code == 400 and re.search("[가-힣]", reply.json()["error"]), (bad, reply.text)
     assert not backends.settings_path().exists()
     assert use_opencode(synced, "corp/llm-a")["settings"]["opencode"] == {"model": "corp/llm-a"}
     kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
-    assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"}}
+    assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
+                    "direct": backends.direct.defaults(), "cite": True,
+                                 "followups": True}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 
@@ -1142,3 +1223,252 @@ def test_diagnosis_without_a_terminal(tmp_path, monkeypatch):
     with client(tmp_path) as c:
         reply = post(c, "/api/doctor", {})
         assert reply.status_code == 200 and reply.json()["text"].startswith("askdb doctor")
+
+
+# --- the model picker and stopping (0.7) ---------------------------------------------------------
+
+from conftest import alive, vanished  # noqa: E402
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+MODELS = "/api/models"
+
+
+def patch(c, cid, data):
+    return c.patch(f"{CHATS}/{cid}", json=data, headers=POST)
+
+
+def test_the_model_list(synced, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    found = synced.get(MODELS).json()
+    assert (found["supported"], found["backend"], found["variants_known"]) == (True, "opencode", True)
+    assert [m["id"] for m in found["models"]] == ["corp/llm-a", "corp/llm-b"]
+    assert set(found["models"][0]) == {"id", "name", "tools", "variants", "proven", "text_mode"}
+    assert found["default"] == {"id": None, "resolved": "corp/llm-a", "proven": False}
+    assert "sk-catalog" not in synced.get(MODELS).text and "llm.corp.example" not in synced.get(MODELS).text
+    assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 2
+    synced.get(f"{MODELS}?refresh=1")
+    assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 4
+    use_opencode(synced, "corp/llm-b")
+    api_choice = post(synced, "/api/settings", {"backend": "claude_api"}, method="PUT")
+    assert api_choice.status_code == 200
+    assert synced.get(MODELS).json()["supported"] is False
+    assert synced.get(MODELS, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert synced.get(MODELS, headers={"Cookie": f"askdb_{PORT}=wrong"}).status_code == 401
+
+
+def test_a_conversation_chooses_its_model_and_level(synced, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    cid = new_chat(synced)
+    node = show(synced, cid)["node"]
+    assert "model" not in node and "effort" not in node
+    reply = patch(synced, cid, {"model": "corp/llm-a", "effort": "high"})
+    assert reply.status_code == 200, reply.text
+    assert (reply.json()["node"]["model"], reply.json()["node"]["effort"]) == ("corp/llm-a", "high")
+    assert show(synced, cid)["node"]["effort"] == "high"
+    refusals = [({"effort": "max"}, "'max' 단계는 이 모델에 없습니다."), ({"model": "corp/zzz"}, "이 연결에 없는 모델"),
+                ({"model": "corp/llm-b", "effort": "high"}, "'high' 단계는"), ({"model": "a b"}, "모델 ID"),
+                ({"effort": "a/b"}, "추론 강도"), ({"model": 5}, "모델 ID")]
+    for data, message in refusals:
+        reply = patch(synced, cid, data)
+        assert (reply.status_code, reply.json()["code"]) == (400, "bad_choice"), (data, reply.text)
+        assert message in reply.json()["error"], reply.text
+    assert show(synced, cid)["node"]["effort"] == "high"
+    # another model drops the level; the default model's level needs a resolved default
+    assert "effort" not in patch(synced, cid, {"model": "corp/llm-b"}).json()["node"]
+    assert patch(synced, cid, {"model": None, "effort": "medium"}).json()["node"]["effort"] == "medium"
+    assert "model" not in show(synced, cid)["node"]
+    assert "effort" not in patch(synced, cid, {"effort": None}).json()["node"]
+    assert patch(synced, cid, {"title": "이름"}).json()["node"]["title"] == "이름"
+    monkeypatch.setenv("FAKE_CATALOG", "404")  # the levels are unknown from now on
+    post(synced, "/api/settings", {}, method="PUT")
+    synced.get(f"{MODELS}?refresh=1")
+    reply = patch(synced, cid, {"model": "corp/llm-a", "effort": "low"})
+    assert reply.status_code == 400 and "알려 주지 않습니다" in reply.json()["error"]
+    assert patch(synced, cid, {"model": "corp/llm-a"}).status_code == 200
+    # without the catalog's default the level of "the default model" cannot be told
+    monkeypatch.delenv("FAKE_CATALOG")
+    synced.get(f"{MODELS}?refresh=1")
+    reply = patch(synced, cid, {"model": None, "effort": "low"})
+    assert reply.status_code == 400 and backends.NO_DEFAULT in reply.json()["error"]
+    post(synced, "/api/settings", {"backend": "claude_api"}, method="PUT")
+    assert patch(synced, cid, {"effort": "low"}).status_code == 400
+    assert patch(synced, cid, {"model": None}).status_code == 200  # back to the default is always allowed
+
+
+def test_a_question_runs_with_the_conversations_model_and_level(synced, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    pass_test(synced)
+    cid = new_chat(synced)
+    assert patch(synced, cid, {"model": "corp/llm-b", "effort": "low"}).status_code == 200
+    refused = ask(synced, cid)  # this model has not passed its own test
+    assert (refused.status_code, refused.json()["code"]) == (409, "ai_not_ready")
+    assert "corp/llm-b" in refused.json()["error"] and "연결 테스트" in refused.json()["error"]
+    assert synced.get(MODELS).json()["models"][1]["proven"] is False
+    assert post(synced, "/api/settings/test", {"model": "corp/llm-b"}).status_code == 202
+    assert wait_test(synced)["result"]["ok"]
+    assert synced.get("/api/settings/test").json()["model"] == "corp/llm-b"
+    assert [m["proven"] for m in synced.get(MODELS).json()["models"]] == [False, True]
+    assert synced.get("/api/settings").json()["settings"]["opencode"] == {"model": None}  # the default stays
+    entry = question(synced, "금액은?", cid)
+    assert entry["error"] is None, entry
+    assert fake_cli.runs()[-1]["argv"][-2:] == ["--model", "corp/llm-b#low"]
+    assert (entry["model"], entry["effort"]) == ("corp/llm-b", "low")
+    store = synced.app.state.hubs["shop"].store
+    assert store.estimate("opencode|corp/llm-b#low")["n"] == 1 and store.estimate("opencode|corp/llm-b") is None
+    assert show(synced, cid)["estimate"]["n"] == 1
+    # only a level, on the default model (its resolved id comes from the catalog read above)
+    other = new_chat(synced)
+    assert patch(synced, other, {"effort": "high"}).status_code == 200
+    entry = question(synced, "다시", other)
+    assert fake_cli.runs()[-1]["argv"][-2:] == ["--model", "corp/llm-a#high"] and entry["effort"] == "high"
+    assert show(synced, other)["estimate"] is None or show(synced, other)["estimate"]["n"] >= 1
+    plain = question(synced, "그냥")
+    assert "--model" not in fake_cli.runs()[-1]["argv"] and plain["effort"] is None and plain["model"] == "기본 모델"
+
+
+def test_an_unknown_level_ends_the_question_with_the_programs_message(synced, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    pass_test(synced)
+    cid = new_chat(synced)
+    assert patch(synced, cid, {"effort": "high"}).status_code == 200
+    monkeypatch.setenv("FAKE_CATALOG", "novariants")  # the program changed its mind; askdb's catalog is the old one
+    entry = question(synced, "?", cid)
+    assert entry["error"] == "OpenCode가 오류를 알렸습니다: Variant unavailable for corp/llm-a: high"
+    assert entry["effort"] == "high" and entry["digest"] is None
+    # a stale choice is refused before anything runs once the catalog is read again
+    synced.get(f"{MODELS}?refresh=1")
+    reply = ask(synced, cid)
+    assert (reply.status_code, reply.json()["code"]) == (409, "bad_choice")
+
+
+def test_the_api_connection_ignores_the_conversations_choice(synced, monkeypatch):
+    cid = new_chat(synced)
+    store = synced.app.state.hubs["shop"].store
+    store.update(cid, model="corp/llm-a", effort="high")  # as if chosen while OpenCode was the connection
+    scripted(monkeypatch, [("report", {"answer": "답"})])
+    entry = question(synced, "?", cid)
+    assert entry["error"] is None and entry["effort"] is None and entry["model"] == agent.MODEL
+
+
+def test_a_test_for_one_model_is_checked_first(synced, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    use_opencode(synced)
+    for bad in ({"model": "corp/nope"}, {"model": "a b"}, {"model": 5}):
+        reply = post(synced, "/api/settings/test", bad)
+        assert (reply.status_code, reply.json()["code"]) == (400, "bad_choice"), bad
+    assert post(synced, "/api/settings/test", [1]).status_code == 400
+    assert synced.post("/api/settings/test", content="", headers={**POST, "Content-Type": "application/json"}
+                       ).status_code == 202  # no body: the saved default, as before
+    found = wait_test(synced)
+    assert found["result"]["ok"] and found["model"] is None
+    assert backends.load_settings()[0]["opencode"] == {"model": None}
+
+
+def test_a_stopped_answer_is_not_timed_and_keeps_its_queries(copied, gate):
+    with client(copied) as c:
+        cid = new_chat(c)
+        gate.opened = True
+        assert question(c, "성공", cid)["error"] is None
+        store = c.app.state.hubs["shop"].store
+        timings = store.timings.read_bytes()
+        gate.opened = False
+        assert ask(c, cid, "멈출 질문").status_code == 202
+        until(lambda: (r := show(c, cid)["running"]) and r["queries"] and r)
+        assert post(c, f"{CHATS}/{cid}/cancel").json() == {"cancelled": True}
+        stopped = show(c, cid)["entries"][-1]
+        assert (stopped["error"], stopped["queries"], stopped["digest"]) == ("중지했습니다.", ["SELECT 1"], None)
+        assert stopped["effort"] is None
+        assert store.timings.read_bytes() == timings
+
+
+def two_questions(c, fake_cli, monkeypatch):
+    """One question running (in a hung stand-in) and one waiting behind it. Gives the chats."""
+    first, second = new_chat(c), new_chat(c)
+    assert ask(c, first, "먼저").status_code == 202
+    until(fake_cli.pids, "the fake CLI")
+    until(lambda: any(g for g in fake_cli.calls() if g.get("role") == "run"), "its grandchild")
+    assert ask(c, second, "나중").status_code == 202
+    assert show(c, second)["running"]["started_at"] is None
+    return first, second
+
+
+def served(fake_cli):
+    return [c for c in fake_cli.calls() if c.get("argv", [])[:1] == ["serve"]]
+
+
+@posix_only
+def test_stopping_a_running_question_leaves_no_process(copied, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_GRAND", "1")
+    with client(copied) as c:
+        pass_test(c)
+        fake_cli.mode("hang")
+        cid = new_chat(c)
+        assert ask(c, cid, "느린 질문").status_code == 202
+        until(fake_cli.pids, "the fake CLI")
+        until(lambda: any(g.get("role") == "run" for g in fake_cli.calls()), "the grandchild of run")
+        grand = fake_cli.grandchildren()
+        assert len(grand) >= 4 and all(alive(pid) for pid in grand[-2:])  # serve's and run's are alive
+        assert post(c, f"{CHATS}/{cid}/cancel").json() == {"cancelled": True}
+        assert answered(c, cid)["entries"][-1]["error"] == "중지했습니다."
+        assert all(vanished(pid) for pid in [*grand, *fake_cli.pids()])
+
+
+@posix_only
+def test_stopping_a_queued_question_starts_nothing(copied, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_GRAND", "1")
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "1")
+    with client(copied) as c:
+        pass_test(c)
+        fake_cli.mode("hang")
+        first, second = two_questions(c, fake_cli, monkeypatch)
+        servers = len(served(fake_cli))
+        assert post(c, f"{CHATS}/{second}/cancel").json() == {"cancelled": True}
+        assert answered(c, second)["entries"][-1]["error"] == "중지했습니다."
+        assert show(c, first)["running"] is not None
+        assert len(served(fake_cli)) == servers and len(fake_cli.grandchildren()) == len(set(fake_cli.grandchildren()))
+        assert post(c, f"{CHATS}/{first}/cancel").json() == {"cancelled": True}
+        assert answered(c, first)["entries"][-1]["error"] == "중지했습니다."
+        assert len(served(fake_cli)) == servers  # the waiting one never started a server
+        assert all(vanished(pid) for pid in [*fake_cli.grandchildren(), *fake_cli.pids()])
+
+
+@posix_only
+def test_stopping_all_questions_at_once(copied, fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_GRAND", "1")
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "1")
+    with client(copied) as c:
+        assert post(c, f"{CHATS}/cancel-all").json() == {"cancelled": 0}
+        pass_test(c)
+        fake_cli.mode("hang")
+        first, second = two_questions(c, fake_cli, monkeypatch)
+        servers = len(served(fake_cli))
+        assert post(c, f"{CHATS}/cancel-all").json() == {"cancelled": 2}
+        for cid in (first, second):
+            assert show(c, cid)["running"] is None
+            assert show(c, cid)["entries"][-1]["error"] == "중지했습니다."
+        assert c.get(CHATS).json()["running"] == [] and len(served(fake_cli)) == servers
+        assert all(vanished(pid) for pid in [*fake_cli.grandchildren(), *fake_cli.pids()])
+        assert post(c, f"{CHATS}/cancel-all").json() == {"cancelled": 0}
+        assert c.post(f"{CHATS}/cancel-all", json={}).status_code == 403  # no Origin
+        assert c.get(f"{CHATS}/cancel-all").status_code == 405 or c.get(f"{CHATS}/cancel-all").status_code == 404
+
+
+def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
+    """`sql=0` (고급 기능 표시 off): no SQL in the Markdown, the workbook or the automatic slides."""
+    gate.opened = True
+    cid = new_chat(synced)
+    entry = question(synced, "지역별 매출 보여줘", cid)
+    sql = entry["sql"].strip()
+    assert sql
+    base = f"{CHATS}/{cid}/entries/{entry['id']}"
+    for path in (f"{CHATS}/{cid}/export.md", f"{CHATS}/{cid}/markdown?turn=1"):
+        full, cut = synced.get(path), synced.get(f"{path}{'&' if '?' in path else '?'}sql=0")
+        assert sql in full.text and "```sql" not in cut.text and "지역별 매출 보여줘" in cut.text
+    for address, has in ((f"{CHATS}/{cid}/export.xlsx", True), (f"{CHATS}/{cid}/export.xlsx?sql=0", False)):
+        with zipfile.ZipFile(io.BytesIO(synced.get(address).content)) as z:
+            strings = ElementTree.fromstring(z.read("xl/sharedStrings.xml"))
+        assert ("SQL" in [e.text for e in strings.iter() if e.tag.endswith("}t")]) is has, address
+    titles = lambda query: [s["title"] for s in synced.get(f"{base}/deck?block=auto{query}").json()["slides"]]
+    assert "근거 SQL" in titles("") and "근거 SQL" not in titles("&sql=0")
+    cut = synced.get(f"{base}/deck.pptx?block=auto&sql=0")
+    assert len(Presentation(io.BytesIO(cut.content)).slides) == len(titles("&sql=0"))

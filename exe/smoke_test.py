@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FAKE = ROOT / "tests" / "fakes" / "fake_opencode.py"
 SHOP = ROOT / "examples" / "shop"
+VERSION = re.search(r'__version__ = "([^"]+)"', (ROOT / "askdb" / "__init__.py").read_text(encoding="utf-8")).group(1)
 WINDOWS = os.name == "nt"
 # No proxy between this script and the server on this machine.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}),
@@ -95,12 +96,41 @@ class Server:
         self.proc.wait(30)
 
 
-def fetch(url, data=None):
+def fetch(url, data=None, method=None, headers=None):
+    """GET, or POST of `data`: JSON, or bytes as they are (an upload)."""
     origin = re.match(r"http://[^/]+", url).group()
-    headers = {} if data is None else {"Origin": origin, "Content-Type": "application/json"}
-    request = urllib.request.Request(url, None if data is None else json.dumps(data).encode(), headers)
-    with OPENER.open(request, timeout=60) as reply:
-        return reply.read().decode("utf-8")
+    sent = {} if data is None else {"Origin": origin, "Content-Type": "application/json"}
+    if isinstance(data, bytes):
+        sent["Content-Type"] = "application/octet-stream"
+    elif data is not None:
+        data = json.dumps(data).encode()
+    request = urllib.request.Request(url, data, {**sent, **(headers or {})}, method=method)
+    try:
+        with OPENER.open(request, timeout=60) as reply:
+            return reply.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        check(False, f"{request.get_method()} {url}: {exc.code} {exc.read().decode('utf-8', 'replace')}")
+
+
+def call(url, data=None, method=None, headers=None):
+    return json.loads(fetch(url, data, method, headers))
+
+
+def wait_until(read, done, timeout=300):
+    end = time.monotonic() + timeout
+    while True:
+        found = read()
+        if done(found):
+            return found
+        check(time.monotonic() < end, f"timed out: {found}")
+        time.sleep(0.5)
+
+
+def sync(api, data):
+    fetch(api + "/sync", data)  # a second askdb, started by the server
+    state = wait_until(lambda: call(api)["sync"], lambda s: not s["running"])
+    check(state["result"] and not state["error"], state)
+    return state["result"]
 
 
 def open_page(url):
@@ -199,6 +229,206 @@ def fetch_bytes(url):
         return reply.read(), reply.headers
 
 
+def fetch_raw(url, headers=None):
+    """(status, headers, body) of a GET, whatever the status."""
+    try:
+        with OPENER.open(urllib.request.Request(url, headers=headers or {}), timeout=60) as reply:
+            return reply.status, reply.headers, reply.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+def ask_and_wait(api, question, **more):
+    """One question in a new chat; the chat's entry once it has answered."""
+    chats = api + "/chats"
+    cid = call(chats, {"type": "chat", "parent": None})["node"]["id"]
+    fetch(f"{chats}/{cid}/ask", {"question": question, **more})
+    found = wait_until(lambda: call(f"{chats}/{cid}"), lambda f: f["running"] is None)
+    check(len(found["entries"]) == 1 and found["entries"][0]["error"] is None, found)
+    return found["entries"][0]
+
+
+def refused(url, data, method=None):
+    """(status, JSON body) of a request, whatever the status."""
+    origin = re.match(r"http://[^/]+", url).group()
+    request = urllib.request.Request(url, json.dumps(data).encode(), method=method,
+                                     headers={"Origin": origin, "Content-Type": "application/json"})
+    try:
+        with OPENER.open(request, timeout=60) as reply:
+            return reply.status, json.loads(reply.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def model_picker(base, api, log):
+    """The model and effort picker: the catalog the stand-in answers, a choice per conversation, a refused
+    level, a question that carries both, and a stop of everything."""
+    listed = call(base + "/api/models?refresh=1")
+    ids = [m["id"] for m in listed["models"]]
+    check(listed["supported"] and ids == ["corp/llm-a", "corp/llm-b"], listed)  # no opencode/..., no disabled one
+    check(listed["variants_known"] and {m["id"]: m["variants"] for m in listed["models"]}
+          == {"corp/llm-a": ["low", "medium", "high"], "corp/llm-b": ["low"]}, listed)
+    check("sk-catalog-secret" not in json.dumps(listed), "a key from the catalog reached the browser")
+
+    chats = api + "/chats"
+    cid = call(chats, {"type": "chat", "parent": None})["node"]["id"]
+    call(f"{chats}/{cid}", {"model": "corp/llm-a", "effort": "high"}, "PATCH")
+    node = call(f"{chats}/{cid}")["node"]
+    check(node["model"] == "corp/llm-a" and node["effort"] == "high", node)
+    for bad in ({"effort": "extreme"}, {"model": "corp/llm-b", "effort": "high"}, {"model": "nowhere/none"}):
+        code, reply = refused(f"{chats}/{cid}", bad, "PATCH")
+        check(code == 400 and reply["code"] == "bad_choice", (bad, code, reply))
+    check(call(f"{chats}/{cid}")["node"]["effort"] == "high", "a refused choice changed the conversation")
+
+    step("a model without a connection test is refused; after its own test it answers")
+    code, reply = refused(f"{chats}/{cid}/ask", {"question": "주문 금액"})
+    check(code == 409, (code, reply))
+    fetch(base + "/api/settings/test", {"model": "corp/llm-a"})
+    done = wait_until(lambda: call(base + "/api/settings/test"), lambda s: not s["running"])
+    check(done["result"] and not done["error"], done)
+    check(any(m["id"] == "corp/llm-a" and m["proven"] for m in call(base + "/api/models")["models"]), "not proven")
+    fetch(f"{chats}/{cid}/ask", {"question": "주문 금액"})
+    found = wait_until(lambda: call(f"{chats}/{cid}"), lambda f: f["running"] is None)
+    entry = found["entries"][0]
+    check(entry["error"] is None and entry["effort"] == "high" and "llm-a" in str(entry["model"]), entry)
+    runs = [json.loads(line)["argv"] for line in log.read_text(encoding="utf-8").splitlines()
+            if '"argv": ["run"' in line]
+    check(any("corp/llm-a#high" in argv for argv in runs), runs)
+
+    step("a conversation without a choice runs as before: no #variant")
+    plain = ask_and_wait(api, "주문 금액")
+    check(plain.get("effort") in (None, ""), plain)
+    last = [json.loads(line)["argv"] for line in log.read_text(encoding="utf-8").splitlines()
+            if '"argv": ["run"' in line][-1]
+    check(not any("#" in part for part in last[:last.index("--model") + 2]) if "--model" in last else True, last)
+
+    step("stop everything")
+    check(call(chats + "/cancel-all", {})["cancelled"] == 0, "nothing runs, nothing to stop")
+
+
+class FakeLlm:
+    """A loopback OpenAI-compatible server for the direct connection: /models and a one-token completion.
+    It remembers whether every request carried the key as a Bearer token (never the key itself)."""
+    KEY = "sk-smoke-FAKE-0123456789wxyz"
+
+    def __init__(self):
+        import http.server
+        outer = self
+        self.bearer = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, body):
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                outer.bearer.append(self.headers.get("Authorization") == "Bearer " + outer.KEY)
+                self.reply({"object": "list", "data": [{"id": "smoke-a", "object": "model"},
+                                                       {"id": "smoke-b", "object": "model"}]})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.bearer.append(self.headers.get("Authorization") == "Bearer " + outer.KEY)
+                self.reply({"choices": [{"message": {"role": "assistant", "content": "pong"}}]})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def direct_connection(base, api, project, work):
+    """The direct connection (an address and an API key) against a local OpenAI-compatible stand-in, played
+    through the stand-in OpenCode: no consent, no test; listing; D1-D3 and P1-P4; a question; the key nowhere."""
+    key, llm = FakeLlm.KEY, FakeLlm()
+    origin = re.match(r"http://[^/]+", base).group()
+    seen = []
+
+    def api_call(path, data=None, method=None):
+        text = fetch(base + path, data, method, {"Origin": origin, "Content-Type": "application/json"} if data is None else None)
+        seen.append(text)
+        return json.loads(text) if text else None
+
+    def direct():
+        return next(b for b in api_call("/api/settings")["backends"] if b["id"] == "direct")
+
+    try:
+        host = f"127.0.0.1:{llm.port}"
+        step("direct connection: address, key, models; nothing is sent before consent")
+        api_call("/api/settings/direct", {"base_url": f"http://{host}/v1", "models": [], "model": None,
+                                          "ca_file": None, "header": None, "allow_http": False, "effort": False}, "PUT")
+        api_call("/api/settings/direct/secret", {"secret": key}, "PUT")
+        check(direct()["direct"]["secret"] == {"present": True, "last4": key[-4:], "stale": False}, direct())
+        code, reply = refused(base + "/api/settings/direct/models", {})
+        check(code == 409 and reply["code"] == "direct_not_ready" and not llm.bearer, (code, reply, llm.bearer))
+        code, reply = refused(base + "/api/settings/direct/consent", {"host": "elsewhere.example"})
+        check(code == 409, (code, reply))
+        api_call("/api/settings/direct/consent", {"host": host})
+        listed = api_call("/api/settings/direct/models", {})["models"]
+        check(listed == ["smoke-a", "smoke-b"], listed)
+        api_call("/api/settings/direct", {"base_url": f"http://{host}/v1", "models": listed, "model": "smoke-a",
+                                          "ca_file": None, "header": None, "allow_http": False, "effort": False}, "PUT")
+        check(direct()["direct"]["consent"]["host"] == host, direct())
+        for bad in ("https://user:pw@x.example/v1", "https://x.example/v1?key=" + key, "http://169.254.169.254/v1",
+                    "https://x.example/{file:~/x}/v1"):
+            code, reply = refused(base + "/api/settings/direct", {"base_url": bad, "models": ["a"], "model": None,
+                                                                  "ca_file": None, "header": None, "allow_http": False,
+                                                                  "effort": False}, "PUT")
+            check(code == 400 and key not in json.dumps(reply), (bad, code, reply))
+
+        step("direct connection: D1-D3 and P1-P4, then a question")
+        api_call("/api/settings", {"backend": "direct"}, "PUT")
+        api_call("/api/settings/test", {})
+        done = wait_until(lambda: call(base + "/api/settings/test"), lambda s: not s["running"])
+        seen.append(json.dumps(done))
+        check(done["result"] and not done["error"], done)
+        codes = {s["code"]: s["state"] for s in done["steps"]}
+        check([codes.get(c) for c in ("D1", "D2", "D3", "P1", "P2", "P3", "P4")] == ["ok"] * 7, done["steps"])
+        check(llm.bearer and all(llm.bearer), f"the key did not reach the server as a Bearer token: {llm.bearer}")
+        entry = ask_and_wait(api, "주문 금액")
+        check(host in str(entry["backend"]) and key not in json.dumps(entry), entry)
+
+        step("direct connection: the key is in no response, not in the project, not in the backup")
+        fetch(api + "/backup", {"with_reports": False})
+        state = wait_until(lambda: call(api + "/backup"), lambda s: not s["running"])
+        check(state["file"] and not state["error"], state)
+        seen += [json.dumps(call(api)), json.dumps(call(api + "/chats")), json.dumps(call(base + "/api/status")),
+                 json.dumps(call(base + "/api/models?refresh=1")), json.dumps(call(base + "/api/backups"))]
+        check(not any(key in text for text in seen), "the key appeared in an API response")
+        needle = key.encode()
+        for folder in (project, project.parent / "_backups"):
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if path.suffix == ".zip":
+                        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                            data = b"".join(archive.read(name) for name in archive.namelist())
+                    check(needle not in data, f"the key is in {path}")
+        settings = work / "설정"  # ASKDB_CONFIG_DIR: the vault is the one place the key may be
+        check(needle in (settings / "vault.json").read_bytes(), "the key is not in the vault")
+        check(needle not in (settings / "settings.json").read_bytes(), "the key is in settings.json")
+        if not WINDOWS:
+            check(stat.S_IMODE((settings / "vault.json").stat().st_mode) == 0o600, "vault.json is not private")
+
+        step("direct connection: clearing the key, and back to OpenCode")
+        cleared = api_call("/api/settings/direct/secret", {}, "DELETE")
+        check(key not in json.dumps(cleared), "the key came back")
+        check(not direct()["direct"]["secret"]["present"], direct())
+        api_call("/api/settings", {"backend": "opencode"}, "PUT")
+    finally:
+        llm.close()
+
+
 def conversations(api):
     """Ask through the web routes, then read the conversation back in every form it has."""
     from pptx import Presentation
@@ -221,6 +451,7 @@ def conversations(api):
     check(cid in [hit["chat"] for hit in hits], hits)
     text, _ = fetch_bytes(f"{chats}/{cid}/export.md")
     check("## 질문" in text.decode("utf-8"), text)
+    excel(api, chats, cid, eid, text.decode("utf-8"))
     base = f"{chats}/{cid}/entries/{eid}"
     deck = json.loads(fetch(base + "/deck"))
     data, headers = fetch_bytes(base + "/deck.pptx")
@@ -228,6 +459,192 @@ def conversations(api):
     slides = Presentation(io.BytesIO(data)).slides
     check(len(slides) == len(deck["slides"]) > 1, (len(slides), deck))
     check(any(shape.has_chart for slide in slides for shape in slide.shapes), "no chart in the deck")
+
+
+def sheet_names(data):
+    """The sheet names of an .xlsx, read with the zip and XML modules alone."""
+    from xml.etree import ElementTree
+
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        check(archive.testzip() is None, "damaged zip")
+        root = ElementTree.fromstring(archive.read("xl/workbook.xml"))
+        check(all(b"<f>" not in archive.read(n) and b"<f " not in archive.read(n)
+                  for n in archive.namelist() if n.startswith("xl/worksheets/")), "a formula in the workbook")
+    return [e.get("name") for e in root.iter() if e.tag.endswith("}sheet")]
+
+
+def excel(api, chats, cid, eid, exported):
+    """The Excel downloads and the copy route: what they hold is what the conversation holds."""
+    check(json.loads(fetch(api.rsplit("/projects/", 1)[0] + "/status")).get("xlsx") is True, "no xlsx flag")
+    data, headers = fetch_bytes(f"{chats}/{cid}/entries/{eid}/result.xlsx")
+    check("attachment" in headers["Content-Disposition"] and ".xlsx" in urllib.parse.unquote(
+        headers["Content-Disposition"]), headers)
+    check(sheet_names(data) == ["결과"], sheet_names(data))
+    data, _ = fetch_bytes(f"{chats}/{cid}/export.xlsx")
+    names = sheet_names(data)
+    check(names[0] == "요약" and names[-1] == "근거" and len(names) == 3 and names[1].startswith("1. "), names)
+    copied = json.loads(fetch(f"{chats}/{cid}/markdown?turn=1"))
+    check(copied["turns"] == 1 and copied["text"].startswith("## 질문\n"), copied)
+    check(json.loads(fetch(f"{chats}/{cid}/markdown"))["text"] == exported, "whole copy differs from the export")
+    check(json.loads(fetch(f"{chats}/{cid}/markdown?turn=1&upto=1"))["text"] == exported, "upto copy differs")
+    check(fetch_raw(f"{chats}/{cid}/markdown?turn=9")[0] == 404, "turn 9 should not exist")
+
+
+def upload(api, source, path, content, **headers):
+    return call(f"{api}/sources/{source}/files", content,
+                headers={"X-Askdb-Path": urllib.parse.quote(path), **headers})
+
+
+def bundle_and_quick_sync(api):
+    """A file bundle: upload and unzip, the quick sync, then the files as the browser reads them."""
+    source = call(api + "/sources", {"type": "files", "name": "upload"})["source"]["name"]
+    sync(api, {"pull": False})  # project.yaml changed: only after a full build can files be appended
+    code = 'class Order {\n  String password = "hunter22";\n  int total;  // 주문 합계\n}\n'
+    done = upload(api, source, "src/Order.java", code.encode())
+    check([f["path"] for f in done["stored"]] == ["src/Order.java"] and not done["refused"], done)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("docs/정책.md", "# 환불 정책\n환불은 순매출에서 뺀다.\n")
+        archive.writestr(".env", "A=1\n")
+    done = upload(api, source, "묶음.zip", packed.getvalue(), **{"X-Askdb-Unpack": "zip"})
+    check([f["path"] for f in done["stored"]] == ["docs/정책.md"] and len(done["refused"]) == 1, done)
+    stats = sync(api, {"quick": True})
+    check(stats["quick"] is True and [f["state"] for f in stats["files"]] == ["ready", "ready"], stats)
+
+    listed = call(f"{api}/files?source={source}&dir=src")
+    check([f["path"] for f in listed["files"]] == ["src/Order.java"], listed)
+    shown = call(f"{api}/files/text?source={source}&path=" + urllib.parse.quote("src/Order.java"))
+    check(shown["lines"] == 4 and "주문 합계" in shown["text"] and "[REDACTED]" in shown["text"]
+          and "hunter22" not in shown["text"], shown)
+    return source
+
+
+def compare(api, source):
+    """Two pasted texts, and a loaded file against one: `difflib` is in the build."""
+    def text(body):
+        return {"kind": "text", "text": body}
+
+    made = call(api + "/diff", {"a": text("가\n나\n"), "b": text("가\n다\n"), "context": 3})
+    check("\n-나\n+다" in made["patch"]["text"] and made["files"][0]["added"] == 1, made)
+    made = call(api + "/diff", {"a": {"kind": "file", "source": source, "path": "src/Order.java"},
+                               "b": text("class Order {}\n"), "context": "all"})
+    check(made["files"][0]["deleted"] == 4 and "hunter22" not in made["patch"]["text"], made)
+    return made["id"]
+
+
+def categories(api, source):
+    sha = call(api + "/categories")["sha"]
+    made = call(api + "/categories", {"name": "제품", "parent": None, "sha": sha})
+    kid = made["category"]["id"]
+    call(f"{api}/sources/{source}/category", {"category": kid, "sha": made["sha"]}, "PUT")
+    found = call(api + "/categories")
+    check(found["sources"] == {source: kid} and found["categories"][0]["count"] == 1, found)
+    return kid
+
+
+def attached_question(api, kid, diff):
+    """One question with a chat attachment, a category scope and a compared diff."""
+    done = upload(api, "attachments", "메모.md", "# 메모\n주문 금액 기준\n".encode(), **{"X-Askdb-Chat": "1"})
+    check(done["stored"] and not done["refused"], done)
+    sync(api, {"quick": True})
+    chats = api + "/chats"
+    cid = call(chats, {"type": "chat", "parent": None})["node"]["id"]
+    call(f"{chats}/{cid}", {"scope": [kid]}, "PATCH")
+    fetch(f"{chats}/{cid}/ask", {"question": "주문 금액", "attachments": ["메모.md"], "diff": diff})
+    found = wait_until(lambda: call(f"{chats}/{cid}"), lambda f: f["running"] is None)
+    entry = found["entries"][0]
+    check(entry["error"] is None and entry["attachments"] == ["메모.md"] and entry["scope"] == ["제품"]
+          and entry["attached"]["kind"] == "diff", entry)
+    call(f"{chats}/{cid}/seen", {"count": 1})
+
+
+def schedule(api):
+    saved = call(api + "/autosync", {"every": "1h", "at": None, "paused": False}, "PUT")
+    check(saved["every"] == "1h" and saved["next"], saved)
+    call(api + "/autosync", {"every": "off", "at": None, "paused": False}, "PUT")
+
+
+def backup_and_restore(base, api, project, source, kid):
+    fetch(api + "/backup", {"with_reports": False})
+    state = wait_until(lambda: call(api + "/backup"), lambda s: not s["running"])
+    check(state["file"] and not state["error"], state)
+    listed = call(base + "/api/backups")
+    check(state["file"] in [b["file"] for b in listed["backups"]], listed)
+    name = project.name + "_restored"
+    fetch(base + "/api/backups/restore", {"file": state["file"], "name": name})
+    done = wait_until(lambda: call(base + "/api/backups")["restore"], lambda s: not s["running"])
+    check(not done["error"], done)
+    restored = f"{base}/api/projects/{name}"
+    shown = call(restored)
+    check(source in [s["name"] for s in shown["sources"]] and not shown["warehouse"]["exists"], shown)
+    check(call(restored + "/categories")["sources"] == {source: kid}, "categories were not restored")
+    check(len(call(restored + "/chats")["nodes"]) == len(call(api + "/chats")["nodes"]), "chats were not restored")
+    code = Path("uploads", "upload", "src", "Order.java")
+    check((project.parent / name / code).read_bytes() == (project / code).read_bytes(), "uploads were not restored")
+
+
+def evaluation_and_wiki(api):
+    """Neither asks the model: the gold SQL runs, and the wiki only plans."""
+    found = call(api + "/evals")
+    added = {"question": "환불 기준은?", "kind": "text", "must_include": ["환불"]}
+    saved = call(api + "/evals", {"cases": [*found["cases"], added], "sha": found["sha"]}, "PUT")
+    check(len(saved["cases"]) == len(found["cases"]) + 1, saved)
+    records = call(api + "/evals/gold", {})["records"]
+    check(records and all(record["passed"] for record in records), records)
+    wiki = call(api + "/wiki")
+    check(wiki["pages"] == [] and wiki["plan"]["documents"] > 0 and not wiki["build"]["running"], wiki)
+
+
+def media_and_files(base, api, data):
+    """Photos, videos and two code files added to the sample folder, then one sync."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import make_showcase  # make_png, make_webm: written by hand, nothing is downloaded
+
+    png, webm = make_showcase.make_png(32, 20), make_showcase.make_webm()
+    (data / "media").mkdir()
+    (data / "media" / "photo.png").write_bytes(png)
+    (data / "media" / "clip.webm").write_bytes(webm)
+    (data / "a.py").write_text("def total(x):\n    return x\n", encoding="utf-8")
+    (data / "b.py").write_text("def total(x):\n    return x + 1\n", encoding="utf-8")
+    sync(api, {"pull": False})  # a new sync: only then are photos and videos listed
+
+    step("media route: original bytes, Range, a path the sync did not list")
+    route = f"{api}/media?source=shop&path="
+    status, headers, body = fetch_raw(route + urllib.parse.quote("media/photo.png"))
+    check(status == 200 and headers["Content-Type"] == "image/png" and body == png, (status, dict(headers)))
+    status, headers, body = fetch_raw(route + urllib.parse.quote("media/clip.webm"), {"Range": "bytes=0-99"})
+    check(status == 206 and len(body) == 100 and headers["Content-Range"] == f"bytes 0-99/{len(webm)}"
+          and body == webm[:100], (status, dict(headers), len(body)))
+    for path in ("media/missing.png", "policy.md"):  # not listed in docs.media
+        status, _, _ = fetch_raw(route + urllib.parse.quote(path))
+        check(status == 404, (path, status))
+
+    step("the page's policy allows media from itself only")
+    _, headers = fetch_bytes(base + "/")
+    check("media-src 'self'" in headers["Content-Security-Policy"], headers["Content-Security-Policy"])
+
+    step("a question that names two files: the diff is guessed without the model")
+    entry = ask_and_wait(api, "a.py 와 b.py 코드 비교해서 바뀐 점")
+    groups = entry.get("shows") or []
+    check(groups and groups[0]["guessed"] is True and groups[0]["items"][0]["kind"] == "diff", entry)
+
+    step("settings: numbered evidence can be switched off and on")
+    for value in (False, True):
+        call(base + "/api/settings", {"cite": value}, "PUT")
+        check(call(base + "/api/settings")["settings"]["cite"] is value, call(base + "/api/settings"))
+    entry = ask_and_wait(api, "policy.md 환불 정책 문서 내용")
+    check(isinstance(entry.get("evidence"), list), entry)
+
+
+def new_features(base, api, project, data):
+    source = bundle_and_quick_sync(api)
+    diff = compare(api, source)
+    kid = categories(api, source)
+    attached_question(api, kid, diff)
+    schedule(api)
+    backup_and_restore(base, api, project, source, kid)
+    evaluation_and_wiki(api)
+    media_and_files(base, api, data)
 
 
 def ticket_sign_in(askdb, project, work):
@@ -261,21 +678,22 @@ def ticket_sign_in(askdb, project, work):
         server.close()
 
 
-def web_app(askdb, project, packaged):
+def web_app(askdb, project, packaged, data, log, work):
     server = Server(askdb, "web", str(project.parent), "--no-open")
     try:
-        api = f"{open_page(server.wait_for(ADDRESS))}/api/projects/{project.name}"
+        base = open_page(server.wait_for(ADDRESS))
+        api = f"{base}/api/projects/{project.name}"
+        status = call(base + "/api/status")
+        check(status["version"] == VERSION, f"version {status['version']}, expected {VERSION}")
         snippet = json.loads(fetch(api))["mcp"]["claude"]
         check(snippet.startswith("claude mcp add askdb -- "), snippet)
         check(not packaged or "-m askdb" not in snippet, snippet)
-        fetch(api + "/sync", {"pull": False})  # a second askdb, started by the server
-        for _ in range(600):
-            state = json.loads(fetch(api))["sync"]
-            if not state["running"]:
-                break
-            time.sleep(0.5)
-        check(not state["running"] and state["result"] and not state["error"], state)
+        sync(api, {"pull": False})
         conversations(api)
+        step("model and effort picker")
+        model_picker(base, api, log)
+        new_features(base, api, project, data)
+        direct_connection(base, api, project, work)
     finally:
         server.close()
 
@@ -297,15 +715,31 @@ def double_click(askdb, work):
     finally:
         server.close()
 
-    step("no arguments: a start-up error stays on screen until Enter")
+    step("no arguments: a second askdb on the same data is refused and stays on screen until Enter")
+    first = Server(askdb, env=env)
+    try:
+        open_page(first.wait_for(ADDRESS))
+        second = Server(askdb, env=env)
+        try:
+            second.wait_for("Enter 키를 누르면")
+            time.sleep(1)
+            check(second.proc.poll() is None, "closed without waiting")
+            second.send("\n")
+            check(second.proc.wait(60) == 1, f"exit {second.proc.returncode}")
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+    step("no arguments: an unusable data folder opens the setup screen and creates nothing")
     (workspace / "project.yaml").write_text("sources: []\n", encoding="utf-8")
+    before = sorted(path.name for path in workspace.iterdir())
     server = Server(askdb, env=env)
     try:
-        server.wait_for("Enter 키를 누르면")
-        time.sleep(1)
-        check(server.proc.poll() is None, "closed without waiting")
-        server.send("\n")
-        check(server.proc.wait(60) == 1, f"exit {server.proc.returncode}")
+        base = open_page(server.wait_for(ADDRESS))
+        status = json.loads(fetch(base + "/api/status"))
+        check((status["data"]["setup"] or {}).get("state") == "unusable" and status["projects"] == [], status)
+        check(sorted(path.name for path in workspace.iterdir()) == before, "the folder was written to")
     finally:
         server.close()
 
@@ -369,15 +803,24 @@ def main():
     check(".pdf 읽음" in text and ".hwp 읽음" in text, text)
 
     step("doctor and ask through a stand-in OpenCode")
-    askdb.env = {**env, "ASKDB_OPENCODE_BIN": str(fake_opencode(work))}
+    log = work / "opencode 호출.jsonl"
+    askdb.env = {**env, "ASKDB_OPENCODE_BIN": str(fake_opencode(work)), "FAKE_CATALOG": "variants",
+                 "FAKE_LOG": str(log)}
     askdb.run("doctor", "--no-model", "--output", str(report))
     askdb.run("settings", "--backend", "opencode")
     askdb.run("doctor", "--output", str(report))  # P1-P4: the run config starts this askdb as MCP server
     out = askdb.run("ask", str(project), "주문 금액")
     check("확인했습니다." in out and "리포트:" in out, out)
 
-    step("web --no-open: sync, ask, search, export, a deck")
-    web_app(askdb, project, packaged=not args.source)
+    step("web --no-open: sync, ask, search, export, a deck; bundle, diff, categories, attachment, "
+         "backup and restore, evaluation, wiki, media, show guess, cite, model and effort picker")
+    web_app(askdb, project, packaged=not args.source, data=data, log=log, work=work)
+
+    step("wiki plan, and a build that calls no model")
+    out = askdb.run("wiki", "plan", str(project))
+    check("아무것도 보내지 않았습니다" in out, out)
+    out = askdb.run("wiki", "build", str(project), "--max-calls", "0")
+    check('"calls": 0' in out and '"error"' not in out, out)
 
     step("web: the opened address signs in once")
     ticket_sign_in(askdb, project, work)

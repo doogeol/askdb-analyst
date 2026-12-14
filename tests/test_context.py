@@ -10,6 +10,7 @@ from askdb import agent, backends, sources, textmode
 from askdb.config import Project
 from askdb.model import sync
 from askdb.review import review_data
+from conftest import Streams
 
 QUESTION = "환불 승인은 어디에서 처리해?"
 VUE = ("<script>\nexport default {\n  methods: { approveRefund() {} }  // 환불 승인 처리\n}\n</script>\n"
@@ -31,7 +32,7 @@ def project(tmp_path_factory):
     p.init()
     sources.add(p, str(data), "app")
     stats = sync(p)
-    assert stats["skipped_by_reason"] == {"지원하지 않는 형식 또는 크기": 2, "비밀값 가림": 1}, stats
+    assert stats["skipped_by_reason"] == {"지원하지 않는 형식 또는 크기": 1, "비밀값 가림": 1}, stats
     return p
 
 
@@ -116,7 +117,7 @@ def test_cli_questions_carry_the_snippets(fake_cli, project, mode):
 def test_claude_api_questions_carry_the_snippets(project):
     seen = []
 
-    class Messages:
+    class Messages(Streams):
         async def create(self, **kwargs):
             seen.append(kwargs["messages"][-1]["content"])
             report = NS(type="tool_use", id="t", name="report", input={"answer": "여기"})
@@ -136,4 +137,4 @@ def test_claude_api_questions_carry_the_snippets(project):
 
 def test_the_review_counts_what_was_left_out(project):
     skipped = review_data(project)["skipped"]
-    assert skipped["by_reason"] == {"지원하지 않는 형식 또는 크기": 2, "비밀값 가림": 1}
+    assert skipped["by_reason"] == {"지원하지 않는 형식 또는 크기": 1, "비밀값 가림": 1}

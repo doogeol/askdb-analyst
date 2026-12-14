@@ -161,7 +161,7 @@ def test_crawl_and_sync(open_site, tmp_path):
                     page("<p>배송 안내</p>", head='<meta charset="ks_c_5601-1987">').encode("cp949")),
         "/docs/c": (200, {"Content-Type": "text/plain"}, "plain <b>text</b>"),
     }
-    project = project_with(tmp_path, (open_site.url("/docs/"), {"name": "wiki"}))
+    project = project_with(tmp_path, (open_site.url("/docs/"), {"name": "wk"}))
     entry = project.load()["sources"][0]
     assert entry["type"] == "site" and entry["network"] == "public" and entry["max_pages"] == 50
     events = []
@@ -172,16 +172,16 @@ def test_crawl_and_sync(open_site, tmp_path):
     assert "URL: " + open_site.url("/docs/a") in contents and "배송 안내" in contents
     assert "# 안내서" in contents and "plain <b>text</b>" in contents
     assert "hidden" not in contents and "메뉴글자" not in contents
-    pages = select(project, "SELECT url, state FROM raw.wiki__pages ORDER BY url")
+    pages = select(project, "SELECT url, state FROM raw.wk__pages ORDER BY url")
     assert [p[0].removeprefix(open_site.url("")) for p in pages] == [
         "/docs/", "/docs/a", "/docs/b", "/docs/c"]
     assert {p[1] for p in pages} == {"fresh"}
-    assert select(project, "SELECT count(*) FROM raw.wiki__pages p JOIN docs.files f USING (path)"
+    assert select(project, "SELECT count(*) FROM raw.wk__pages p JOIN docs.files f USING (path)"
                   )[0][0] == 4
     assert any("raw.<소스>__pages" in r[0] for r in
                select(project, "SELECT content FROM agents.root WHERE section='how_to'"))
     crawled = [e for e in events if e["stage"] == "crawl"]
-    assert crawled[-1] == {"stage": "crawl", "source": "wiki", "done": 4, "total": 50}
+    assert crawled[-1] == {"stage": "crawl", "source": "wk", "done": 4, "total": 50}
     stages = [e["stage"] for e in events]
     assert stages.index("pull") < stages.index("crawl") < stages.index("load")
 

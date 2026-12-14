@@ -1,10 +1,14 @@
 """Register local folders, GitHub repositories and websites as sources."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
+import queue
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -75,35 +79,198 @@ class GitMissing(RuntimeError):
 
 
 # Company rule: remote repositories are only ever read. Nothing else may be added here
-# without keeping that true (`reset` and `log` work on askdb's own clone and never connect).
-READ_ONLY = frozenset({"clone", "fetch", "ls-remote", "log", "reset"})
+# without keeping that true (`reset` works on askdb's own clone only; `reset`, `log`, `diff`,
+# `for-each-ref`, `ls-tree` and `cat-file` never connect: `ls-tree` and `cat-file` only read
+# objects already on this computer).
+READ_ONLY = frozenset({"clone", "fetch", "ls-remote", "log", "reset", "diff", "for-each-ref",
+                       "ls-tree", "cat-file"})
 NO_PUSH = "remote.origin.pushurl=no-push://askdb-reads-only"
 
 
-def git(args: list[str], cwd: Path | None = None, timeout: float = 600) -> str:
+def git_env() -> dict:
+    """The environment every git call gets."""
+    # GCM_INTERACTIVE: a background sync must not open Git Credential Manager's sign-in window.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+           "GIT_LITERAL_PATHSPECS": "1", "GIT_PAGER": "cat",  # a path is a name, never a pattern
+           "GIT_NO_LAZY_FETCH": "1",  # a partial clone of the user's own must not fetch on `diff`
+           "GIT_LFS_SKIP_SMUDGE": "1"}  # an installed LFS filter must not download on checkout
+    env.pop("GIT_EXTERNAL_DIFF", None)  # would run a program of the user's choice on `diff`
+    env.pop("GIT_DIFF_OPTS", None)
+    return env
+
+
+def _git_command(args: list[str]) -> list[str]:
+    """The full command line; refuses what is not read only."""
     if args[0] not in READ_ONLY:
         raise RuntimeError(f"askdb 는 저장소를 읽기만 합니다. 허용하지 않는 git 명령: {args[0]}")
-    # GCM_INTERACTIVE: a background sync must not open Git Credential Manager's sign-in window.
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
     executable = osdep.which("git")  # a full path: Windows would run a git.exe in the current folder
     if not executable:
         raise GitMissing(NO_GIT)
+    return [executable, *SAFE_GIT, *args]
+
+
+def git(args: list[str], cwd: Path | None = None, timeout: float = 600,
+        input: str | bytes | None = None) -> str:
+    command = _git_command(args)
+    options = {} if isinstance(input, bytes) else {"encoding": "utf-8", "errors": "replace"}
     try:
-        done = subprocess.run([executable, *SAFE_GIT, *args], cwd=cwd, env=env, capture_output=True,
-                              encoding="utf-8", errors="replace", timeout=timeout)
+        done = subprocess.run(command, cwd=cwd, env=git_env(), capture_output=True, input=input,
+                              timeout=timeout, **options)
     except FileNotFoundError:
         raise GitMissing(NO_GIT) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"git {args[0]} 시간 초과({timeout}초)") from None
+    out, err = done.stdout, done.stderr
+    if isinstance(out, bytes):
+        out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
     if done.returncode != 0:
-        raise RuntimeError(f"git {args[0]} 실패: {done.stderr.strip()[:500]}")
-    return done.stdout
+        raise RuntimeError(f"git {args[0]} 실패: {err.strip()[:500]}")
+    return out
+
+
+PROGRESS = re.compile(r"^(?:remote: )?([A-Za-z][A-Za-z ]*?):\s+(\d{1,3})%")
+
+
+def _pump_stdin(pipe, data: bytes) -> None:
+    """Feed stdin from its own thread, so that a large input can never deadlock the reads."""
+    try:
+        view = memoryview(data)
+        while view:  # an unbuffered pipe may take only part of it
+            view = view[pipe.write(view[:65536]) or 0:]
+        pipe.close()
+    except (OSError, ValueError):  # git exited or was killed first
+        pass
+
+
+def _put(chunks: queue.Queue, item, stop: threading.Event) -> None:
+    """Bounded queue: a slow consumer holds git back; gives up when the consumer is gone."""
+    while not stop.is_set():
+        try:
+            chunks.put(item, timeout=0.5)
+            return
+        except queue.Full:
+            continue
+
+
+def _pump_stdout(pipe, chunks: queue.Queue, active: list, stop: threading.Event) -> None:
+    try:
+        while chunk := pipe.read(65536):
+            active[0] = time.monotonic()
+            _put(chunks, chunk, stop)
+    except (OSError, ValueError):
+        pass
+    finally:
+        _put(chunks, None, stop)
+
+
+def _pump_stderr(pipe, tail: bytearray, active: list, progress) -> None:
+    """Keep the last 16 000 bytes and report `--progress` lines (they end with \\r or \\n)."""
+    line, last = b"", None
+    try:
+        while chunk := pipe.read(4096):
+            active[0] = time.monotonic()
+            tail += chunk
+            del tail[:-16000]
+            parts = re.split(rb"[\r\n]", line + chunk)
+            line = parts.pop()
+            for part in parts:
+                found = PROGRESS.match(part.decode("utf-8", "replace"))
+                if found and progress is not None and (found[1], found[2]) != last:
+                    last = found[1], found[2]
+                    progress(found[1], min(int(found[2]), 100))
+    except (OSError, ValueError):
+        pass
+
+
+def _stderr_text(tail: bytearray) -> str:
+    """The last meaningful stderr lines, progress lines left out."""
+    lines = [x.strip() for x in re.split(r"[\r\n]+", bytes(tail).decode("utf-8", "replace")) if x.strip()]
+    lines = [x for x in lines if not PROGRESS.match(x)] or lines
+    return " ".join(lines[-3:])[-500:]
+
+
+def git_stream(args: list[str], cwd: Path | None = None, *, input: bytes | None = None,
+               stall: float = 300, limit: float = 6 * 3600, progress=None, check=None):
+    """Run a long git command and yield its stdout as raw chunks (<= 64 KiB).
+
+    `progress(stage, percent)` follows git's `--progress` lines. `check()` runs about once a second;
+    when it raises, the process tree is killed and the exception propagates. Killed too: when no
+    byte arrives for `stall` seconds, past `limit`, or when the consumer stops early. The command
+    is refused (or git missing) at the call; the process starts with the first chunk asked for."""
+    return _stream_run(_git_command(args), args, cwd, input, stall, limit, progress, check)
+
+
+def _stream_run(command: list[str], args: list[str], cwd, input, stall, limit, progress, check):
+    try:
+        proc = subprocess.Popen(command, cwd=cwd, env=git_env(), bufsize=0,
+                                stdin=subprocess.PIPE if input else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **osdep.group_options())
+    except FileNotFoundError:
+        raise GitMissing(NO_GIT) from None
+    started = time.monotonic()
+    active, tail, stop = [started], bytearray(), threading.Event()
+    chunks: queue.Queue = queue.Queue(maxsize=64)
+    threads = [threading.Thread(target=_pump_stdout, args=(proc.stdout, chunks, active, stop), daemon=True),
+               threading.Thread(target=_pump_stderr, args=(proc.stderr, tail, active, progress), daemon=True)]
+    if input:
+        threads.append(threading.Thread(target=_pump_stdin, args=(proc.stdin, input), daemon=True))
+    for thread in threads:
+        thread.start()
+    checked = started
+    try:
+        while True:
+            try:
+                chunk = chunks.get(timeout=1)
+            except queue.Empty:
+                chunk = b""
+            now = time.monotonic()
+            if chunk:  # time the consumer spent is not git's silence
+                active[0] = now
+            if check is not None and now - checked >= 1:
+                checked = now
+                check()
+            if chunk is None:
+                break
+            if not chunk and now - active[0] > stall:
+                raise RuntimeError(f"git {args[0]} 응답 없음({int(stall)}초)")
+            if now - started > limit:
+                raise RuntimeError(f"git {args[0]} 시간 초과")
+            if chunk:
+                yield chunk
+        proc.wait()
+        threads[1].join(5)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git {args[0]} 실패: {_stderr_text(tail)}")
+    finally:
+        stop.set()
+        if proc.poll() is None:
+            osdep.kill_tree(proc.pid, True)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(10)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
 
 
 def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
-        verify: bool = True, max_pages: int | None = None) -> dict:
+        verify: bool = True, max_pages: int | None = None, kind: str | None = None,
+        analytics: bool | None = None) -> dict:
+    """`kind="files"` makes an empty bundle for uploaded files; `target` is then not used.
+    `analytics` turns repository analytics on for a repository (every branch, full history), so that
+    branches made or deleted on the server follow without a further step; False records that this
+    was declined."""
     config = project.load()
+    if name is not None and slug(name) == "wiki":
+        raise SystemExit("wiki 는 위키가 쓰는 이름입니다. 다른 이름을 지정하세요 (--name).")
+    if kind == "files":
+        from . import uploads  # uploads -> ingest -> sources
+
+        entry = uploads.new_bundle(project, config, name, exclude, include)
+        config["sources"].append(entry)
+        project.save(config)
+        return entry
     target = target.strip().strip("\"'")
     site = target.startswith(("http://", "https://")) and not looks_like_repo(target)
     if max_pages is not None and not site:
@@ -140,8 +307,10 @@ def add(project: Project, target: str, name: str | None = None,
                 raise SystemExit(f"저장소에 접근할 수 없습니다: {url} ({exc})  "
                                  "(확인 없이 추가하려면 --no-verify)") from None
         entry = {"type": "github", "url": url, "dir": folder}
+        if analytics is not None:
+            entry["analytics"] = {} if analytics else False  # {}: the defaults of `config.ANALYTICS_DEFAULTS`
         default = url.removesuffix(".git").rsplit("/", 1)[-1]
-    used = {s["name"] for s in config["sources"]}
+    used = {"wiki", *(s["name"] for s in config["sources"])}  # a folder called wiki becomes wiki_2
     base = slug(name or default)
     candidate, n = base, 2
     while candidate in used:
@@ -154,6 +323,22 @@ def add(project: Project, target: str, name: str | None = None,
     config["sources"].append(entry)
     project.save(config)
     return entry
+
+
+def adopt_repositories(project: Project) -> list[str]:
+    """Turn analytics on for repositories registered by an earlier version, which recorded no
+    choice. One that was switched off says `analytics: false` and stays off. The file's time is
+    kept, so that the warehouse is not reported as out of date by this alone."""
+    config = project.load()
+    found = [s for s in config["sources"] if s.get("type") == "github" and "analytics" not in s]
+    if not found:
+        return []
+    before = project.config_path.stat()
+    for source in found:
+        source["analytics"] = {}
+    project.save(config)
+    os.utime(project.config_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    return [source["name"] for source in found]
 
 
 def _site(target: str, verify: bool, max_pages: int) -> tuple[dict, str]:
@@ -182,12 +367,18 @@ def _site(target: str, verify: bool, max_pages: int) -> tuple[dict, str]:
 
 
 def remove(project: Project, name: str) -> dict:
-    """Drop one entry from project.yaml. Files, including a clone cache, are left alone."""
+    """Drop one entry from project.yaml. Files, including a clone cache, are left alone;
+    the uploaded files of a `files` bundle are deleted."""
     config = project.load()
     entry = next((s for s in config["sources"] if s["name"] == name), None)
     if entry is None:
         raise SystemExit(f"없는 대상입니다: {name}")
     config["sources"].remove(entry)
+    if entry.get("type") == "files" and not any(
+            s.get("type") == "files" and s.get("dir") == entry.get("dir") for s in config["sources"]):
+        from . import uploads
+
+        uploads.drop_bundle(project, entry)  # first: if it fails the source stays and can be retried
     project.save(config)
     return entry
 
@@ -200,6 +391,10 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
         if not path.is_dir():
             raise RuntimeError(f"폴더가 없습니다: {path}")
         return path
+    if source["type"] == "files":
+        from . import uploads
+
+        return uploads.bundle_dir(project, source)
     # project.yaml may come from someone else, and the cache folder is removed, reset and renamed.
     folder = str(source.get("dir", ""))
     pattern = r"[\w-]+" if source["type"] == "site" else r"[\w][\w.-]*"
@@ -219,7 +414,7 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
              source["url"], str(target)])
     elif pull:
         # This clone is askdb's own cache, so resetting it loses nothing of the user's.
-        git(["fetch", "--depth", "2000", "origin"], cwd=target)
+        git(["fetch", "--depth", "2000", "--no-recurse-submodules", "origin"], cwd=target)
         git(["reset", "--hard", "FETCH_HEAD"], cwd=target)
     return target
 
@@ -249,3 +444,118 @@ def commits(root: Path, limit: int = 5000) -> list[dict]:
         rows.append({"sha": sha, "author": author, "committed_at": date, "subject": subject,
                      "files_changed": files, "insertions": insertions, "deletions": deletions})
     return rows
+
+
+# --- comparing revisions (read-only; design 0.7 §5.2) -------------------------------------------
+
+HEX40 = re.compile(r"[0-9a-f]{40}")
+BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}")
+# Nothing a repository or the user's git settings name may run: no external diff, no textconv.
+DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=all"]
+REF_KINDS = {"refs/heads/": "branch", "refs/remotes/": "remote", "refs/tags/": "tag"}
+
+
+def git_root(project: Project, source: dict) -> Path | None:
+    """Where the repository behind a source is: askdb's clone, or the registered folder when it
+    is one itself. None when there is none to compare in."""
+    if source.get("type") == "github":
+        folder = str(source.get("dir", ""))
+        if not re.fullmatch(r"[\w][\w.-]*", folder) or ".." in folder:
+            return None
+        root = project.repos / folder
+    elif source.get("type") == "folder":
+        root = Path(source["path"])
+    else:
+        return None
+    try:
+        return root if (root / ".git").exists() else None
+    except OSError:  # an unreachable network share
+        return None
+
+
+def local_root(project: Project, source: dict) -> Path | None:
+    """Where the files of a source are on disk now, for reading only: no clone, fetch, reset or
+    git call. None for a website, a clone that is not there, or a bad folder name."""
+    kind = source.get("type")
+    if kind == "folder":
+        return Path(source["path"])
+    if kind == "files":
+        from . import uploads
+
+        try:
+            return uploads.bundle_dir(project, source)
+        except RuntimeError:
+            return None
+    if kind == "github":
+        folder = str(source.get("dir", ""))
+        if not re.fullmatch(r"[\w][\w.-]*", folder) or ".." in folder:
+            return None
+        return project.repos / folder
+    return None
+
+
+def refs(root: Path) -> list[dict]:
+    """Branches, remote branches and tags as {"name", "kind", "sha"}."""
+    out = git(["for-each-ref", "--count=500", "--format=%(objectname)%00%(refname)",
+               "refs/heads", "refs/remotes", "refs/tags"], cwd=root, timeout=60)
+    found = []
+    for line in out.split("\n"):
+        sha, _, full = line.partition("\0")
+        for prefix, kind in REF_KINDS.items():
+            if full.startswith(prefix) and not (kind == "remote" and full.endswith("/HEAD")):
+                found.append({"name": full[len(prefix):], "kind": kind, "sha": sha})
+    return found
+
+
+def _revisions(a: str, b: str) -> list[str]:
+    if not (HEX40.fullmatch(a) and HEX40.fullmatch(b)):  # so none can be read as an option
+        raise RuntimeError("커밋은 40자리 해시여야 합니다.")
+    return [a, b]
+
+
+def changed(root: Path, a: str, b: str) -> list[dict]:
+    """The files that differ between two commits: {"path", "status", "added", "deleted", "binary"}."""
+    revisions = [*_revisions(a, b), "--"]
+    status = git([*DIFF, "--name-status", "-z", *revisions], cwd=root, timeout=60).split("\0")
+    counts = {}
+    for record in git([*DIFF, "--numstat", "-z", *revisions], cwd=root, timeout=60).split("\0"):
+        if record:
+            added, deleted, path = record.split("\t", 2)
+            counts[path] = added, deleted
+    found = []
+    for letter, path in zip(status[::2], status[1::2]):
+        added, deleted = counts.get(path, ("0", "0"))
+        found.append({"path": path, "status": letter if letter in ("A", "D") else "M",
+                      "added": int(added) if added.isdigit() else 0,
+                      "deleted": int(deleted) if deleted.isdigit() else 0, "binary": added == "-"})
+    return found
+
+
+def patch(root: Path, a: str, b: str, path: str, context: int) -> str:
+    """The unified diff of one file; `path` is one that `changed` listed."""
+    out = git([*DIFF, f"--unified={context}", *_revisions(a, b), "--", path], cwd=root, timeout=60)
+    # Where a file became a folder the pathspec takes what is inside too, which may be hidden:
+    # only the leading section(s) of this very file are kept (a type change has two).
+    sections = re.split(r"(?m)^(?=diff --git )", out)
+    first = next((s for s in sections if s), "")
+    header = first.split("\n", 1)[0]
+    return "".join(s for s in sections if s.split("\n", 1)[0] == header)
+
+
+def remote_branches(url: str) -> list[str]:
+    """Branch names of a remote repository; reads it, writes nothing."""
+    out = git(["ls-remote", "--heads", "--", url], timeout=60)
+    names = [line.split("\t", 1)[1].removeprefix("refs/heads/") for line in out.split("\n") if "\t" in line]
+    return names[:500]
+
+
+def fetch_branch(root: Path, branch: str) -> None:
+    """Bring one remote branch into askdb's own clone (never a folder of the user's)."""
+    if (not BRANCH.fullmatch(branch) or any(part in branch for part in ("..", "//", "@{"))
+            or branch.endswith(("/", ".", ".lock"))):
+        raise RuntimeError("브랜치 이름이 올바르지 않습니다.")
+    # The refspec starts with "+refs/heads/", so the name can never be read as an option.
+    # An analytics clone (deeper or complete) is never made shallow again: --depth only on a shallow one.
+    depth = ["--depth", "2000"] if (root / ".git" / "shallow").is_file() else []
+    git(["fetch", *depth, "--no-tags", "--no-recurse-submodules", "origin",
+         f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=root)

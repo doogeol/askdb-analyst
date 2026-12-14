@@ -71,7 +71,7 @@ def test_invalid_values_fall_back_and_unknown_keys_are_dropped():
                                           "proofs": [{"key": "k", "ok": True, "at": "t", "failed": []}]}
 
 
-@pytest.mark.parametrize("data", [{"backend": "claude_code"}, {"backend": 1}, {"opencode": {"model": "a b"}},
+@pytest.mark.parametrize("data", [{"backend": "antigravity"}, {"backend": 1}, {"opencode": {"model": "a b"}},
                                   {"opencode": {"model": "a\n"}}, {"opencode": {"model": "x" * 201}},
                                   {"claude_api": []}])
 def test_validation_errors_are_korean(data):
@@ -214,8 +214,8 @@ def test_the_users_tool_servers_are_switched_off(fake_cli):
     seen = {}
     real = backends.write_layer
 
-    def spy(adapter, run_dir, root, others):
-        real(adapter, run_dir, root, others)
+    def spy(adapter, run_dir, root, others, *more):
+        real(adapter, run_dir, root, others, *more)
         seen["layer"] = json.loads((run_dir / "work" / "opencode.json").read_text())
         assert (run_dir / "opencode.json").read_text() == (run_dir / "work" / "opencode.json").read_text()
         assert os.name == "nt" or stat.S_IMODE(run_dir.stat().st_mode) == 0o700
@@ -880,3 +880,213 @@ def test_a_settings_file_being_replaced_is_read_again(monkeypatch, failures):
     monkeypatch.setattr(Path, "read_text", locked)
     settings, error = backends.load_settings()
     assert (settings["backend"], error is None) == (("claude_api", True) if failures == 1 else (None, False))
+
+
+# --- the model catalog, levels and the run string (0.7 model picker) ----------------------------
+
+SECRET = "sk-catalog-secret-0123456789abcdef"
+
+
+def item(provider="corp", name="llm-a", variants=("low", "high"), **more):
+    return {"providerID": provider, "id": name, "name": f"Model {name}", "enabled": True,
+            "capabilities": {"tools": True}, "variants": [{"id": v, "settings": {}} for v in variants],
+            "settings": {"baseURL": "https://x.example/v1", "apiKey": SECRET}, **more}
+
+
+def test_the_catalog_keeps_only_what_the_picker_needs():
+    text = json.dumps({"data": [
+        item(), item(name="llm-a"), item("opencode", "free"), item(name="off", enabled=False),
+        item(name="bad id"), item("corp", "no-caps", variants=(), capabilities=None),
+        item(name="odd", variants=("ok", "bad id", "x" * 41))]})
+    found = cli_opencode.parse_catalog(text)
+    assert found == [{"id": "corp/llm-a", "name": "Model llm-a", "tools": True, "variants": ["low", "high"]},
+                     {"id": "corp/no-caps", "name": "Model no-caps", "tools": None, "variants": []},
+                     {"id": "corp/odd", "name": "Model odd", "tools": True, "variants": ["ok"]}]
+    assert SECRET not in repr(found) and "baseURL" not in repr(found)
+    assert len(cli_opencode.parse_catalog(json.dumps({"data": [item(name=f"m{n}") for n in range(600)]}))) == 500
+    assert cli_opencode.parse_catalog(json.dumps({"data": []})) == []
+    for bad in ("HTTP 404 Not Found", "", "[1]", '{"data": 3}', '{"models": []}', "{"):
+        assert cli_opencode.parse_catalog(bad) is None, bad
+    assert cli_opencode.catalog_args() == ["api", "--standalone", "GET", "/api/model"]
+    assert cli_opencode.default_args() == ["api", "--standalone", "GET", "/api/model/default"]
+
+
+def test_the_default_model_and_error_events():
+    assert cli_opencode.parse_default(json.dumps({"data": item()})) == "corp/llm-a"
+    assert cli_opencode.parse_default(json.dumps(item("corp", "x"))) == "corp/x"
+    for bad in (json.dumps({"data": item("opencode", "free")}), "HTTP 404 Not Found", "[]", "{}", "null"):
+        assert cli_opencode.parse_default(bad) is None, bad
+    event = cli_opencode.parse_event
+    error = {"type": "error", "error": {"type": "provider.no-route", "message": "Variant unavailable for a/b: x" + "!" * 600}}
+    assert event(json.dumps(error)) == {"error": ("Variant unavailable for a/b: x" + "!" * 600)[:500]}
+    assert event('{"type": "error", "error": {}}') is None and event('{"type": "error"}') is None
+
+
+def test_the_run_string_and_the_unchanged_question():
+    plain = backends.Choice("opencode", "corp/llm-a", "saved")
+    assert plain.variant is None
+    assert backends.run_model(plain) == "corp/llm-a" and backends.run_model(backends.Choice("opencode", None, "auto")) is None
+    assert backends.run_model(backends.Choice("opencode", "corp/llm-a", "saved", "high")) == "corp/llm-a#high"
+    assert backends.run_model(backends.Choice("opencode", None, "auto", "high"), "corp/x") == "corp/x#high"
+    assert backends.run_model(backends.Choice("opencode", "corp/llm-a", "saved", "high"), "corp/x") == "corp/llm-a#high"
+    with pytest.raises(backends.BackendError, match="기본 모델을 알 수 없어"):
+        backends.run_model(backends.Choice("opencode", None, "auto", "high"))
+
+
+def test_a_question_without_a_level_is_what_it_was(fake_cli, shop):
+    """Pins the run arguments and the proof key of a question nobody chose a level for."""
+    det = backends.detect(cli_opencode)
+    stat = os.stat(det["path"])
+    for model in (None, "corp/llm-a"):
+        parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], cli_opencode.layer(["<mcp>"], []),
+                 cli_opencode.run_args(model, "<prompt>", "<url>"), model or "",
+                 bool(cli_opencode.layer_env(Path("run")))]
+        legacy = hashlib_sha(parts)
+        assert backends.proof_key(cli_opencode, det, model) == legacy
+        assert cli_opencode.run_args(backends.run_model(chosen(model)), None, "U") == [
+            "run", "--server", "U", "--format", "json", *(["--model", model] if model else [])]
+    assert prove("corp/llm-a")["ok"]
+    ask(shop, None, "corp/llm-a")
+    assert fake_cli.runs()[-1]["argv"] == expected_argv(None, "--model", "corp/llm-a")
+
+
+def hashlib_sha(parts):
+    import hashlib
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def read_catalog(refresh=False):
+    return asyncio.run(backends.catalog(refresh))
+
+
+def test_the_catalog_through_the_cli(fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    assert prove("corp/llm-b")["ok"]
+    found = read_catalog()
+    assert (found["supported"], found["reason"], found["backend"], found["variants_known"], found["error"]) == (
+        True, None, "opencode", True, None)
+    assert [(m["id"], m["variants"], m["tools"]) for m in found["models"]] == [
+        ("corp/llm-a", ["low", "medium", "high"], True), ("corp/llm-b", ["low"], True)]
+    assert [(m["id"], m["proven"], m["text_mode"]) for m in found["models"]] == [
+        ("corp/llm-a", False, False), ("corp/llm-b", True, False)]
+    assert found["default"] == {"id": None, "resolved": "corp/llm-a", "proven": False}
+    assert found["fetched_at"] and SECRET not in json.dumps(found)
+    assert backends.cached_catalog() == found
+    calls = [c["argv"] for c in fake_cli.calls() if c["argv"][:1] == ["api"]]
+    assert calls == [["api", "--standalone", "GET", "/api/model"], ["api", "--standalone", "GET", "/api/model/default"]]
+    read_catalog()
+    assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 2  # cached
+    read_catalog(refresh=True)
+    assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 4
+    # the saved model is the default's: its proof is the default's
+    backends.update_settings({"opencode": {"model": "corp/llm-b"}})
+    again = read_catalog()
+    assert again["default"] == {"id": "corp/llm-b", "resolved": "corp/llm-b", "proven": True}
+    assert not again["models"][0]["proven"]  # recomputed from the settings, not cached
+
+
+def test_a_catalog_fetch_is_shared_and_never_logs_or_keeps_the_text(fake_cli, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+
+    async def both():
+        return await asyncio.gather(backends.catalog(), backends.catalog(), backends.catalog())
+
+    one, two, three = asyncio.run(both())
+    assert one == two == three
+    assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 2  # one fetch for all three
+    shown = capsys.readouterr()
+    assert SECRET not in shown.out + shown.err
+    assert SECRET not in repr(backends._catalogs) and SECRET not in repr(backends._models)
+
+
+@pytest.mark.parametrize("kind", [None, "404", "{"])
+def test_the_catalog_falls_back_to_the_plain_list(fake_cli, monkeypatch, kind):
+    if kind:
+        monkeypatch.setenv("FAKE_CATALOG", kind)
+    found = read_catalog()
+    assert found["supported"] and found["variants_known"] is False and found["error"] == backends.IDS_ONLY
+    assert found["models"] == [{"id": i, "name": i, "tools": None, "variants": None, "proven": False,
+                                "text_mode": False} for i in ("corp/llm-a", "corp/llm-b")]
+    assert found["default"]["resolved"] is None
+
+
+def test_a_catalog_that_cannot_be_read_is_not_kept(fake_cli, monkeypatch):
+    fake_cli.path.write_text("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.3.2; else exit 3; fi\n",
+                             encoding="utf-8")
+    found = read_catalog()
+    assert found["supported"] and found["models"] == [] and found["error"] == backends.NO_CATALOG
+    assert backends.cached_catalog() is None  # it is asked for again next time
+
+
+def test_no_catalog_for_the_api_or_without_a_program(fake_cli, monkeypatch):
+    backends.update_settings({"backend": "claude_api"})
+    found = read_catalog()
+    assert (found["supported"], found["reason"], found["models"]) == (False, "Claude API 연결에서는 설정의 모델을 씁니다.", [])
+    monkeypatch.delenv("ASKDB_OPENCODE_BIN")
+    backends.update_settings({"backend": "opencode"})
+    gone_cli = read_catalog()
+    assert not gone_cli["supported"] and gone_cli["reason"].startswith("OpenCode를 찾지 못했습니다.")
+    assert backends.cached_catalog()["supported"] is False
+
+
+def listing(**variants):
+    return {"models": [{"id": name, "variants": levels} for name, levels in variants.items()],
+            "default": {"resolved": "corp/a"}}
+
+
+@pytest.mark.parametrize("model, effort, cat, expected", [
+    (None, None, None, None),
+    ("corp/a", None, None, None),
+    ("corp/a", "high", None, None),  # nothing read: only the spelling
+    (None, "high", None, backends.NO_DEFAULT),
+    ("a b", None, None, "모델 ID는"),
+    ("corp/a", "x y", None, "추론 강도는"),
+    ("corp/c", None, listing(**{"corp/a": ["low"]}), "이 연결에 없는 모델"),
+    ("corp/a", "high", listing(**{"corp/a": ["low", "high"]}), None),
+    ("corp/a", "max", listing(**{"corp/a": ["low", "high"]}), "'max' 단계는 이 모델에 없습니다."),
+    ("corp/a", "low", listing(**{"corp/a": []}), "'low' 단계는 이 모델에 없습니다."),
+    ("corp/a", "low", listing(**{"corp/a": None}), backends.NO_EFFORT),
+    (None, "low", listing(**{"corp/a": ["low"]}), None),
+    (None, "low", {**listing(**{"corp/b": ["low"]})}, backends.NO_EFFORT),
+    (None, "low", {"models": [], "default": {"resolved": None}}, backends.NO_DEFAULT),
+])
+def test_check_choice(model, effort, cat, expected):
+    problem = backends.check_choice(model, effort, cat)
+    assert (problem is None) if expected is None else (problem and expected in problem), problem
+
+
+def test_a_level_reaches_the_run_but_not_the_proof(fake_cli, shop, no_leftovers):
+    assert prove("corp/llm-a")["ok"]
+    key = backends.proof_key(cli_opencode, backends.detect(cli_opencode), "corp/llm-a")
+    history = []
+    answer = asyncio.run(backends.ask_cli(shop, "금액은?", history, backends.Choice("opencode", "corp/llm-a", "saved", "high")))
+    assert fake_cli.runs()[-1]["argv"] == expected_argv(None, "--model", "corp/llm-a#high")
+    assert (answer.effort, answer.model) == ("high", "corp/llm-a") and answer.sql
+    assert backends.status_of(backends.load_settings()[0], backends.Choice("opencode", "corp/llm-a", "saved", "high"))["ready"]
+    assert key in {p["key"] for p in backends.load_settings()[0]["proofs"]}
+    assert not backends.text_marker(key).exists()
+
+
+def test_a_level_on_the_default_model_uses_the_one_the_catalog_resolved(fake_cli, shop, monkeypatch):
+    monkeypatch.setenv("FAKE_CATALOG", "variants")
+    assert prove()["ok"]
+    choice = backends.Choice("opencode", None, "auto", "medium")
+    with pytest.raises(backends.BackendError, match="기본 모델을 알 수 없어"):  # not read yet
+        asyncio.run(backends.ask_cli(shop, "금액은?", [], choice))
+    read_catalog()
+    asyncio.run(backends.ask_cli(shop, "금액은?", [], choice))
+    assert fake_cli.runs()[-1]["argv"][-2:] == ["--model", "corp/llm-a#medium"]
+
+
+def test_an_error_event_ends_the_question_with_its_message(fake_cli, shop, no_leftovers):
+    assert prove("corp/llm-a")["ok"]
+    bad = backends.Choice("opencode", "corp/llm-a", "saved", "nope")
+    with pytest.raises(backends.BackendError) as caught:
+        asyncio.run(backends.ask_cli(shop, "금액은?", [], bad))
+    assert str(caught.value) == "OpenCode가 오류를 알렸습니다: Variant unavailable for corp/llm-a: nope"
+    with pytest.raises(backends.BackendError, match="OpenCode가 오류를 알렸습니다: Variant unavailable"):
+        asyncio.run(backends.complete(bad, "질문\n마지막 줄", shop.root))
+    fake_cli.mode("text-only")  # a model that answers in text: the same
+    assert prove("corp/llm-a")["ok"]
+    with pytest.raises(backends.BackendError, match="OpenCode가 오류를 알렸습니다"):
+        asyncio.run(backends.ask_cli(shop, "금액은?", [], bad))

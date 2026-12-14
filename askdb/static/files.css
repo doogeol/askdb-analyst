@@ -1,0 +1,128 @@
+/* 자료 › 파일 (design §6.3) and the source panel (design §5.7). */
+#v-files{container:view/inline-size}
+
+.fv-body{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column}
+.fv{flex:1;min-height:0;display:grid;grid-template-columns:280px minmax(0,1fr);grid-template-rows:minmax(0,1fr);border-top:1px solid var(--line)}
+:root[data-mode=app] #v-files .seghead{border-bottom:0}
+
+/* the tree; on the desktop it stands in the sidebar */
+.fv.pn-away{grid-template-columns:minmax(0,1fr)}
+.pn .fv-side{flex:1;padding:var(--sp-2);border-right:0}
+.fv-side[hidden]{display:none}
+.fv-side{display:flex;flex-direction:column;gap:var(--sp-2);min-height:0;min-width:0;padding:var(--sp-3) var(--pane-x);border-right:1px solid var(--line);background:var(--bg-subtle)}
+.fv-side select{flex:none}
+.fv-tree{flex:1;min-height:0;overflow:auto;position:relative;scrollbar-gutter:stable}
+.fv-kids{padding-left:var(--sp-4);margin-left:var(--sp-2);border-left:1px solid var(--line)}
+.fv-row,.fv-table{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:var(--row);padding:var(--sp-1) var(--sp-2);border-radius:var(--r-1);font:var(--f-ui);text-align:left}
+.fv-row{border:0;background:transparent;color:var(--ink)}
+.fv-row:hover{background:var(--bg-sunken)}
+.fv-row:active{background:var(--bg-press)}
+.fv-row:focus-visible{outline-offset:-2px}
+.fv-row[aria-current]{background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}
+.fv-row>.icon,.fv-table>.icon{width:16px;height:16px;flex:none;color:var(--ink2)}
+.fv-row[aria-current]>.icon{color:var(--accent-ink)}
+.fv-row>.fv-chev{width:14px;height:14px;color:var(--ink3);transition:rotate var(--t-2) var(--ease)}
+.fv-row[aria-expanded=true]>.fv-chev{rotate:90deg}
+.fv-file{padding-left:var(--sp-6)}
+.fv-source{font-weight:700}
+.fv-name{flex:1;min-width:0;overflow-wrap:anywhere}
+.fv-name small{display:block;color:var(--ink2);font:var(--f-code)}
+.fv-table{flex-wrap:wrap;padding-left:var(--sp-6)}
+.fv-table .fv-name{flex:1 1 120px}
+.fv-table>.btn{flex:none;margin-left:auto}
+.fv-note{padding:var(--sp-1) var(--sp-2)}
+
+/* the viewer: head, numbered lines, foot */
+.fv-main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.fv-main>.empty{padding:0 var(--sp-4)}
+.fv-head{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--line)}
+.fv-head>.btn{align-self:flex-start}
+.fv-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-3);min-width:0}
+.fv-title h2,.fv-path{min-width:0;font:var(--f-title);overflow-wrap:anywhere}
+/* a document's name is set in the sans; the mono is for code files only (by extension) */
+.fv-path.code{font-family:var(--mono);word-break:break-all}
+.fv-path:focus-visible{outline-offset:2px;border-radius:var(--r-1)}
+.fv-meta{font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.fv-acts{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.fv-acts .btn[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-edge);color:var(--accent-ink)}
+.fv-compare{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font:var(--f-meta)}
+.fv-compare .chip{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.fv-main>.lineblock{flex:1;min-height:0;position:relative}
+.fv-main>.copy-error{padding:0 var(--sp-4)}
+.fv-pad{flex:1;min-height:0;overflow:auto;padding:var(--sp-4)}
+.fv-foot{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-3);padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--line);font:var(--f-meta);color:var(--ink3)}
+.fv-notes{flex:1 1 200px;min-width:0;display:flex;align-items:flex-start;gap:var(--sp-2);overflow-wrap:anywhere}
+.fv-notes>.icon{flex:none;width:16px;height:16px;margin-top:2px}
+.fv-pager{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1)}
+.fv-pager .num{margin-right:var(--sp-2);font-variant-numeric:tabular-nums}
+/* 줄바꿈 */
+.lineblock.wrap{grid-template-columns:max-content minmax(0,1fr)}
+.lineblock.wrap .lb-code{white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* narrow: the tree, then the file over it with a way back */
+:root[data-mode=app] .fv{display:flex;flex-direction:column}
+:root[data-mode=app] .fv-side{flex:1;border-right:0}
+:root[data-mode=app] .fv-main,:root[data-mode=app] .fv.reading>.fv-side{display:none}
+:root[data-mode=app] .fv.reading>.fv-main{display:flex;flex:1}
+:root[data-mode=app] .fv-head{padding:var(--sp-2) var(--sp-4)}
+:root[data-mode=app] .fv-foot{padding:var(--sp-2) var(--sp-4)}
+
+/* --- the source panel: docked beside the answer from 1360 px, over the text below, a sheet, the window ------ */
+:root{--sp-w:min(440px,60vw)}
+@media (min-width:1360px){:root{--sp-w:clamp(380px,28vw,520px)}}
+#srcpanel:not([hidden]){display:flex}
+#srcpanel{position:fixed;top:0;right:0;bottom:var(--sp-bottom,0);z-index:var(--z-panel);flex-direction:column;width:var(--sp-w);max-width:100vw;min-width:0;background:var(--bg-raised);color:var(--ink);border-left:1px solid var(--line);box-shadow:var(--e-3)}
+/* the lines lie on the surface of the panel (side surface docked, raised surface over the text), as in the mockup */
+#srcpanel>.lineblock{flex:1;min-height:0;position:relative;background:transparent}
+#srcpanel>.copy-error{padding:0 var(--sp-4)}
+/* head and the number column share one 16 px left inset */
+#srcpanel .lb-no:not(.mark){padding-left:var(--sp-4)}
+#srcpanel .lb-no.mark{padding-left:calc(var(--sp-4) - 3px)}
+#srcpanel .lb-label{padding-left:var(--sp-4)}
+/* docked: no shadow, on the side surface; the thread gives way */
+@media (min-width:1360px){
+  :root[data-mode=desktop] #srcpanel{background:var(--bg-subtle);box-shadow:none}
+  :root[data-mode=desktop][data-srcpanel] main{padding-right:var(--sp-w)}
+  :root[data-mode=desktop] main{transition:padding-right var(--t-3) var(--ease)}
+  :root[data-resizing] main{transition:none}
+}
+/* a sheet from the right at 600–1023 px, with a scrim; the window itself under 600 */
+:root[data-mode=app] #srcpanel{bottom:0;width:min(480px,100vw);box-shadow:var(--e-3);padding-bottom:env(safe-area-inset-bottom)}
+:root[data-mode=app] #srcpanel::before{content:"";position:fixed;inset:0 min(480px,100vw) 0 0;z-index:-1;background:var(--scrim)}
+@media (max-width:599px){:root[data-mode=app] #srcpanel{left:0;width:auto;border:0;box-shadow:none}:root[data-mode=app] #srcpanel::before{content:none}}
+.sp-head{padding-top:var(--sp-3)}
+.sp-top{display:flex;align-items:flex-start;gap:var(--sp-2)}
+.sp-top>.fv-title{flex:1;flex-direction:column;gap:0}
+.sp-top>.btn{flex:none;margin:calc(-1 * var(--sp-1)) calc(-1 * var(--sp-2)) 0 0}
+.sp-back{margin:var(--sp-1) var(--sp-2) 0}
+:root[data-mode=desktop] .sp-back{display:none}
+.sp-stale{display:flex;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--warn-soft);color:var(--ink);font:var(--f-meta)}
+.sp-stale>.icon{flex:none;width:16px;height:16px;margin-top:2px;color:var(--warn)}
+.sp-stale b{color:var(--warn)}
+.sp-sentences{flex:none;max-height:30%;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--line)}
+.sp-sentences h3{font:var(--f-cap);color:var(--ink2)}
+.sp-sentence{display:block;padding:var(--sp-1) var(--sp-2);margin:0 calc(-1 * var(--sp-2));border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:var(--f-meta);text-align:left;overflow-wrap:anywhere}
+.sp-sentence:hover{background:var(--bg-sunken)}
+.sp-sentence:active{background:var(--bg-press)}
+/* the splitter: the left edge; a wide hit box, one visible line */
+.sp-split{position:absolute;z-index:var(--z-split);top:0;bottom:0;left:calc(-1 * var(--sp-1));width:var(--sp-2);cursor:col-resize;touch-action:none}
+.sp-split::after{content:"";position:absolute;inset:0 calc(var(--sp-1) - 1px);background:transparent;transition:background-color var(--t-1) var(--ease)}
+.sp-split:hover::after,:root[data-resizing] .sp-split::after{background:var(--accent-edge)}
+.sp-split:focus-visible{outline:0}
+.sp-split:focus-visible::after{background:var(--focus)}
+:root[data-mode=app] .sp-split{display:none}
+
+/* what opens it: the 참고한 자료 row, references in an answer, rows of 계산 방법 */
+.srcref{display:inline;max-width:100%;padding:1px 6px;border:1px solid var(--line);border-radius:var(--r-1);background:var(--bg);color:var(--accent-ink);font:var(--f-code);text-align:left;overflow-wrap:anywhere;word-break:break-all}
+.srcref:hover{background:var(--accent-soft);border-color:var(--accent-edge)}
+.files li.sp-li{padding:0;border:0;overflow:visible;white-space:normal}
+.sp-rows{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.sp-rows li{display:flex;align-items:center;gap:var(--sp-2);font:var(--f-code)}
+.sp-rows li>span{flex:1;min-width:0;overflow-wrap:anywhere}
+:root[data-mode=app] .files .srcref{min-height:var(--ctl)}
+/* inside a line of text the chip keeps its size; the hit area is 44 high through ::after */
+:root[data-mode=app] .srcref{position:relative}
+:root[data-mode=app] .srcref::after{content:"";position:absolute;inset:calc(-1 * var(--sp-3)) calc(-1 * var(--sp-1))}
+:root[data-mode=app] .sp-sentence{display:flex;align-items:center;min-height:var(--ctl)}
+.pn .fv-side{overflow:auto}
+.pn .fv-side>.fv-tree{flex:1 0 8rem}

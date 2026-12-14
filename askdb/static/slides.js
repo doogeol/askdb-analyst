@@ -1,6 +1,6 @@
 // The deck viewer (design §8.4). It draws the same deck model the .pptx file is made from, on a
 // white 16:9 "paper" sized in cqw, with the geometry of slides.py (1 inch = 7.5cqw).
-import { h, btn, callout, codeBlock, cellText, toast, fill } from "./ui.js";
+import { h, icon, btn, callout, codeBlock, cellText, toast, fill } from "./ui.js";
 import { parse, render } from "./markdown.js";
 
 const NUMERIC = /^[+-]?[0-9][0-9,]*(\.[0-9]+)?%?$/;
@@ -86,7 +86,8 @@ function viewer(app, deck, file, name) {
   return [full, h("div", { class: "deck-bar" },
     h("div", { class: "deck-nav" }, prev, count, next),
     fullButton,
-    h("a", { class: "btn quiet small", href: file, download: "" }, "PPTX 받기"))];
+    h("a", { class: "btn quiet small", href: file, download: "", "aria-label": "슬라이드를 PPTX 파일로 내려받기" },
+      icon("down"), "내려받기"))];
 }
 
 // --- one slide ----------------------------------------------------------------------------------

@@ -1,96 +1,153 @@
-/* 질문: thread, Markdown answers, HTML preview, decks, the answer in the making and
-   the composer (design §5, §8). Tokens, code blocks, syntax colours and chart
-   text come from app.css; this file is loaded after it. */
+/* 질문: thread, turns, prose, chart, preview, decks, the answer in the making, the composer (design §5, §8).
+   Tokens, buttons, chips, tables, code blocks and popovers come from app.css; this file is loaded after it. */
 
-/* --- thread ------------------------------------------------------------------------------- */
-.thread{flex:1;min-height:0;overflow:auto;padding:24px 32px;scroll-padding-top:8px}
-.thread>*{width:100%;max-width:880px;margin-inline:auto}
-.entry{display:flex;flex-direction:column;gap:16px;margin-bottom:32px;scroll-margin-top:8px}
-.entry.found>.qblock{outline:2px solid var(--accent);outline-offset:1px}
+/* --- thread: one reading column (§3.3) -------------------------------------------------------- */
+/* .thread is a size container: wide blocks (a table, code, a photo) grow to the right of the 680 px column
+   while the window has room, up to 920, and never move the left edge. */
+.thread,.composer{--gutter:var(--sp-7)}
+.thread{--col:min(var(--read),100% - 2 * var(--gutter));--bleed:clamp(0px,(100cqw - var(--read)) / 2 - var(--gutter),240px);
+  container:thread / inline-size;flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:var(--sp-6) 0 var(--sp-9);scroll-padding-top:var(--sp-2);scroll-padding-bottom:var(--sp-9)}
+.thread>div{min-width:0}
+.thread>div:first-child{padding-inline:var(--gutter)}
+@media (max-width:1023px){.thread,.composer{--gutter:var(--sp-6)}}
+@media (max-width:599px){.thread,.composer{--gutter:var(--sp-4)}}
 
-.qblock{background:var(--bg-subtle);border-radius:var(--r-3);border-left:2px solid var(--accent);padding:4px 8px 12px 14px;min-width:0}
-.q-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px}
-.q-label{font-size:11px;line-height:16px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink2)}
-.q-acts{display:flex;gap:4px;opacity:0;transition:opacity 120ms ease-out}
-.qblock:hover .q-acts,.qblock:focus-within .q-acts{opacity:1}
+/* The turn is as wide as the thread so that a bleeding block is not cut by the containment below; its parts
+   (the question, the answer, the footer) are the column. */
+.entry{display:flex;flex-direction:column;min-width:0;padding-top:var(--sp-2);scroll-margin-top:var(--sp-2)}
+.entry>*{width:var(--col);margin-inline:auto;min-width:0}
+.entries>.entry{content-visibility:auto;contain-intrinsic-size:auto 600px}
+/* 56 px between turns with a hairline (not above the first). The answer in the making is the last turn. */
+.entries>.entry:not(:first-child),.entries:not(:empty)+div>.entry{margin-top:var(--sp-4)}
+.entries>.entry:not(:first-child)::before,.entries:not(:empty)+div>.entry::before{content:"";display:block;width:var(--col);margin:0 auto var(--sp-7);border-top:1px solid var(--line)}
+.entry.found .q{outline:2px solid var(--accent);outline-offset:var(--sp-1);border-radius:var(--r-1)}
+
+/* --- the question: the heading of its turn (§5.2) ------------------------------------------------ */
+.q{margin-bottom:var(--sp-6);padding-bottom:var(--sp-4);border-bottom:1px solid var(--line)}
+.q-row{display:flex;align-items:flex-start;gap:var(--sp-3)}
+.q-title{flex:1;min-width:0;margin:0;font:var(--f-h2);text-wrap:balance;overflow-wrap:anywhere}
+:where(.entries>.entry:first-child,.entries:empty+div .entry) .q-title{font:var(--f-h1);letter-spacing:-.01em}
+/* More than 120 characters or a line break: 16/26, 600, six lines and 펼치기. */
+.q-title[data-long]{font:var(--w-med) 16px/26px var(--font);letter-spacing:0;text-wrap:pretty;white-space:pre-wrap}
+.q-title[data-long]:not([data-open]) .q-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:6;line-clamp:6;overflow:hidden}
+.q-acts{display:flex;gap:var(--sp-1);flex:none;margin-top:var(--sp-1);opacity:0;transition:opacity var(--t-1) var(--ease)}
+.q:hover .q-acts,.q:focus-within .q-acts{opacity:1}
 @media (hover:none){.q-acts{opacity:1}}
-.q-text{font-size:15px;line-height:24px;font-weight:500;white-space:pre-wrap;overflow-wrap:anywhere;padding-right:6px}
+/* The ⋯ button of the phone layout: not on the desktop, where the two words appear beside the heading. */
+.q-more{display:none;flex:none}
+.q>.btn{margin:var(--sp-1) 0 0 -10px}
+.q-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-4);margin-top:var(--sp-3);font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.q-fact{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.q-fact .icon{width:14px;height:14px;stroke-width:2}
+.q-files{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.q-meta .q-files .btn{max-width:100%}
+.q-diff{flex-basis:100%;min-width:0}
 
-.answer{display:flex;flex-direction:column;gap:16px;min-width:0}
+/* --- the answer -------------------------------------------------------------------------------- */
+.answer{display:flex;flex-direction:column;gap:var(--sp-6);min-width:0}
 .answer>*{min-width:0}
-.stat .label{display:block;font-size:12px;line-height:16px;color:var(--ink2)}
-.stat .value{display:block;font-size:28px;line-height:34px;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stat .label{display:block;font:var(--f-meta);color:var(--ink2)}
+.stat .value{display:block;font:var(--f-stat);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 
-/* --- Markdown ----------------------------------------------------------------------------- */
-.md{display:flex;flex-direction:column;gap:12px;min-width:0;font-size:15px;line-height:24px;overflow-wrap:break-word}
+/* --- prose (§5.3) ------------------------------------------------------------------------------- */
+.md{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0;font:var(--f-chat);overflow-wrap:break-word}
 .md>*{min-width:0;margin:0}
-.md>p,.md>ul,.md>ol,.md>blockquote,.md>h1,.md>h2,.md>h3,.md>h4{max-width:76ch}
-.md h1,.md h2,.md h3,.md h4{margin:8px 0 0;font-weight:700;letter-spacing:0}
+.md>:is(p,ul,ol,blockquote,h1,h2,h3,h4){max-width:var(--measure)}
+.md>p{text-wrap:pretty}
+.md :is(h1,h2,h3,h4){margin:var(--sp-4) 0 calc(-1 * var(--sp-1));letter-spacing:0;text-wrap:balance}
 .md>:first-child{margin-top:0}
-.md h1{font-size:20px;line-height:28px}
-.md h2{font-size:17px;line-height:26px}
-.md h3{font-size:15px;line-height:24px}
-.md h4{font-size:14px;line-height:22px}
-.md p{margin:0}
-.md ul,.md ol{margin:0;padding-left:20px}
-.md li+li{margin-top:4px}
-.md li>ul,.md li>ol{margin-top:4px}
+.md h1{font:var(--f-h1)}
+.md h2{font:var(--f-h2)}
+.md h3{font:var(--f-h3)}
+.md h4{font:var(--f-h4)}
+.md strong,.md em{font-weight:700}
+.md :is(em,i){font-style:normal}
+.md ul,.md ol{margin:0;padding-left:var(--sp-6)}
+.md li+li{margin-top:var(--sp-1)}
+.md li>:is(ul,ol){margin-top:var(--sp-1)}
 .md li::marker{color:var(--ink3)}
-.md li.md-task{list-style:none;margin-left:-20px}
-.md-task>input{width:14px;height:14px;margin:0 6px 0 0;vertical-align:-2px;accent-color:var(--accent-fill)}
-.md blockquote{display:flex;flex-direction:column;gap:8px;margin:0;padding:0 0 0 12px;border-left:3px solid var(--line);color:var(--ink2)}
-.md hr{width:100%;height:0;margin:4px 0;border:0;border-top:1px solid var(--line)}
-.md-code{font-family:var(--mono);font-size:12.5px;line-height:19px;background:var(--bg-sunken);color:var(--ink);border-radius:var(--r-1);padding:1px 4px;overflow-wrap:anywhere;word-break:normal;-webkit-box-decoration-break:clone;box-decoration-break:clone}
-.md-link{color:var(--accent);text-decoration:underline;text-underline-offset:2px;cursor:pointer;overflow-wrap:anywhere;border-radius:2px}
+/* A numbered list reads as a list of causes: a 20 px round number (the counter honours start="…"). */
+.md>ol{padding-left:0;list-style:none}
+.md>ol>li{position:relative;padding-left:var(--sp-7)}
+.md>ol>li+li{margin-top:var(--sp-2)}
+.md>ol>li::before{content:counter(list-item);position:absolute;left:0;top:var(--sp-1);display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--bg-sunken);color:var(--ink2);font:var(--f-cap);font-variant-numeric:tabular-nums}
+.md li.md-task{list-style:none;margin-left:calc(-1 * var(--sp-6))}
+.md>ol>li.md-task::before{content:none}
+.md-task>input{width:14px;height:14px;margin:0 var(--sp-2) 0 0;vertical-align:-2px;accent-color:var(--accent-fill)}
+.md blockquote{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0 0 0 var(--sp-4);border-left:3px solid var(--line-btn);color:var(--ink2)}
+.md hr{width:100%;height:0;margin:var(--sp-4) 0;border:0;border-top:1px solid var(--line)}
+/* Inline code: 1px 5px, --bg-sunken, 0.875em (§4.6). */
+.md-code{font-family:var(--mono);font-size:.875em;line-height:inherit;background:var(--bg-sunken);color:var(--ink);border-radius:var(--r-1);padding:1px 5px;overflow-wrap:anywhere;word-break:normal;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.md-link{color:var(--accent);text-decoration:underline;text-underline-offset:3px;cursor:pointer;overflow-wrap:anywhere;border-radius:2px}
 .md-link:hover{text-decoration-thickness:2px}
-.md-link:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.md-img{color:var(--ink3);font-size:13px}
+.md-img{color:var(--ink3);font:var(--f-meta)}
 .md-pre{white-space:pre-wrap;overflow-wrap:anywhere}
-.md .tablecard{max-width:100%}
-.md .tablecard table{width:max-content;min-width:100%}
 .md .tablecard td.wrap{white-space:normal;min-width:220px;max-width:360px}
 .md .tablecard th.c,.md .tablecard td.c{text-align:center}
+/* Wide blocks grow to the right when their content needs it (§3.3), the left edge stays. */
+:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock),.show-group>.show-media{min-width:0}
+:is(.answer,.md)>.tablecard{min-width:100%}
+:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock).bleed,.show-group>.show-media.bleed{width:max-content;min-width:100%;max-width:calc(100% + var(--bleed))}
+.codebox.fade>.code{-webkit-mask-image:linear-gradient(to right,black calc(100% - var(--sp-7)),transparent);mask-image:linear-gradient(to right,black calc(100% - var(--sp-7)),transparent)}
+:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock).measure,.show-group>.show-media.measure{width:max-content;min-width:100%;max-width:none}
 
-/* --- chart, evidence, files, calculation --------------------------------------------------- */
-.figure{padding:16px 16px 8px}
+/* --- chart, evidence, files, calculation ---------------------------------------------------------- */
+.figure{min-width:0}
 .chart{margin:0;min-width:0}
+.chart-title{margin-bottom:var(--sp-2);font:700 13px/20px var(--font);color:var(--ink)}
+.chart .legend{margin-bottom:var(--sp-2);color:var(--ink2)}
+.chart svg text{font:12px var(--font)}
+.chart svg text.v.end{font-size:13px;font-weight:700}
 
-.files{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;font-size:12px;line-height:16px;color:var(--ink2)}
-.files-label{font-weight:600}
-.files ul{display:flex;flex-wrap:wrap;gap:4px;margin:0;padding:0;list-style:none;min-width:0}
+.files{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.files-label{font-weight:var(--w-med)}
+.files ul{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin:0;padding:0;list-style:none;min-width:0}
 .files li{max-width:100%;padding:2px 6px;border:1px solid var(--line);border-radius:var(--r-1);font-family:var(--mono);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .files-more{color:var(--ink3)}
 
-.evidence{display:flex;flex-wrap:wrap;align-items:center;gap:4px;border-top:1px solid var(--line);padding-top:8px;font-size:12px;line-height:16px;color:var(--ink2);font-variant-numeric:tabular-nums}
-.evidence .facts{margin-right:auto;padding-right:8px;overflow-wrap:anywhere}
-.how{display:flex;flex-direction:column;gap:12px;padding:16px}
-.how h3{font-size:14px;line-height:20px;font-weight:700}
-.how details .codebox{margin-bottom:8px}
-.how-tokens{font-size:12px;line-height:16px;color:var(--ink2);font-variant-numeric:tabular-nums}
+/* The footer of a turn (§5.2): one row, the facts left (13 --ink3; the line wraps between facts, never inside one),
+   the quiet actions right; a column narrower than 560 px puts the actions on a row of their own. */
+.evidence{container:evidence / inline-size;margin-top:var(--sp-6);padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.evidence-row{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.evidence .facts{display:flex;flex-wrap:wrap;gap:0 var(--sp-1);max-width:100%;margin:0;font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.evidence .fact{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.evidence .fact:not(:last-child)::after{content:"·";margin-left:var(--sp-1)}
+.fact-changed{color:var(--ink2);font-weight:700}
+.evidence-acts{display:flex;align-items:center;gap:var(--sp-1);max-width:100%;margin-left:-10px}
+.evidence-acts .btn-lbl{white-space:nowrap}
+@container evidence (min-width:560px){
+  .evidence-row{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-3)}
+  .evidence .facts{flex:1 1 16em;min-width:0}
+  .evidence-acts{flex:none;margin-left:0;margin-right:calc(-1 * var(--sp-2))}
+}
+.entry>:is(.how,.auto-deck){margin-top:var(--sp-4)}
+.how{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-4)}
+.how h3{font:var(--f-title)}
+.how details .codebox{margin-bottom:var(--sp-2)}
+.how-tokens{font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 
-/* --- HTML preview -------------------------------------------------------------------------- */
+/* --- HTML preview ---------------------------------------------------------------------------------- */
 .preview{overflow:hidden}
-.preview-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bg-subtle)}
+.preview-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line);background:var(--bg-subtle)}
 .preview-bar .seg{flex:none}
-.preview-bar .seg span{padding:2px 12px}
-.preview-note{margin-left:auto;font-size:12px;line-height:16px;color:var(--ink2)}
+.preview-note{margin-left:auto;font:var(--f-meta);color:var(--ink2)}
 /* The padding keeps the resize handle clear of the frame, which would otherwise take the pointer. */
-.preview-frame{height:420px;min-height:160px;resize:vertical;overflow:hidden;padding-bottom:12px;background:var(--bg-subtle)}
+.preview-frame{height:420px;min-height:160px;resize:vertical;overflow:hidden;padding-bottom:var(--sp-3);background:var(--bg-subtle)}
+/* The page inside is the document's own: white in both themes (the frame around it is --line). */
 .preview-frame iframe{display:block;width:100%;height:100%;border:0;border-bottom:1px solid var(--line);background:#fff}
-.preview-code{padding:12px}
+.preview-code{padding:var(--sp-3)}
 
-/* --- decks --------------------------------------------------------------------------------- */
-.deck{display:flex;flex-direction:column;gap:8px;min-width:0;width:100%}
-.deck-skel{width:100%;aspect-ratio:16/9;border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-sunken);animation:deck-wait 1.2s ease-in-out infinite}
-@keyframes deck-wait{50%{opacity:.45}}
+/* --- decks ------------------------------------------------------------------------------------------ */
+.deck{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;width:100%}
+.deck-skel{width:100%;aspect-ratio:16/9;border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-sunken);animation:pulse 1.2s ease-in-out infinite}
 .deck-full{border-radius:var(--r-3)}
 .deck-stage{position:relative;width:100%;aspect-ratio:16/9;container-type:inline-size;overflow:hidden;border:1px solid var(--line);border-radius:var(--r-3)}
-.deck-full:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* Full screen: the stage is letterboxed on black, as a projector would. */
 .deck-full:fullscreen{display:flex;align-items:center;justify-content:center;background:#000;border-radius:0;cursor:pointer}
 .deck-full:fullscreen .deck-stage{width:min(100vw,177.78vh);border:0;border-radius:0}
-.deck-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.deck-nav{display:flex;align-items:center;gap:4px;margin-right:auto}
-.deck-count{min-width:56px;text-align:center;font-size:12px;line-height:16px;color:var(--ink2);font-variant-numeric:tabular-nums}
+.deck-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.deck-nav{display:flex;align-items:center;gap:var(--sp-1);margin-right:auto}
+.deck-count{min-width:56px;text-align:center;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 
 /* The paper is white in both themes, as the file is. Series colours are those of slides.py. */
 .paper{color-scheme:light;--bg:#FFFFFF;--bg-subtle:#F5F6F8;--bg-sunken:#ECEEF2;--ink:#14171C;--ink2:#4A5160;--ink3:#667085;--line:#E2E5EA;--accent:#1D4ED8;--grid:#E7E7E7;--axis:#C2C2C2;--s1:#257DE0;--s2:#F47230;--s3:#00B894;--s4:#F2A600;--s5:#EE7FAC;--s6:#008A17;--s7:#6A4CE2;--s8:#EC4647;background:var(--bg);color:var(--ink);font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",var(--font);text-align:left;word-break:keep-all;overflow-wrap:anywhere}
@@ -130,64 +187,241 @@
 .slide-chart svg{flex:1 1 0;min-height:0;width:100%}
 .slide>.slide-foot{position:absolute;left:4.5cqw;top:52.5cqw;width:91cqw;display:flex;justify-content:space-between;gap:2cqw;font-size:1.04cqw;line-height:1.3;color:var(--ink3)}
 
-/* --- the answer in the making --------------------------------------------------------------- */
-.steps-card{display:flex;flex-direction:column;gap:8px;padding:12px 16px 16px;font-size:13px;line-height:20px}
-.steps-head{display:flex;align-items:center;gap:8px}
-.steps-head b{margin-right:auto;font-weight:600}
+/* --- the answer in the making (§5.8): no card, a 2 px accent bar at the left -------------------------- */
+.steps-card{display:flex;flex-direction:column;gap:var(--sp-2);padding:0 0 0 var(--sp-4);border-left:2px solid var(--accent);font:var(--f-meta)}
+.steps-head{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm)}
+.steps-head b{font:700 14px/22px var(--font)}
 .steps-head .spin{color:var(--accent)}
-.steps-list{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none}
-.steps-list li{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 8px;font-variant-numeric:tabular-nums}
-.steps-list .mark{width:16px;text-align:center;color:var(--good)}
+.steps-clock{margin-right:auto;min-width:4ch;color:var(--ink2);font-variant-numeric:tabular-nums}
+.steps-list{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.steps-list li{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--sp-2);font-variant-numeric:tabular-nums}
+.steps-list .mark{display:grid;place-items:center;flex:none;width:14px;height:20px;color:var(--good)}
+.steps-list .mark .icon{stroke-width:2.25}
+.steps-list .mark .spin{width:12px;height:12px}
 .steps-list .active .mark{color:var(--accent)}
-.steps-list .active .label{font-weight:600}
+.steps-list .active .label{font-weight:700}
 .steps-list .took{color:var(--ink2)}
 .steps-list .extra{color:var(--ink3)}
-.steps-queries{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 12px;padding-left:24px}
+.steps-queries{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-3);padding-left:var(--sp-6)}
 .steps-queries details{min-width:0}
 .steps-queries details[open]{flex-basis:100%}
-.steps-sql{display:flex;flex-direction:column;gap:8px}
-.steps-time{white-space:pre-line;color:var(--ink2);font-variant-numeric:tabular-nums}
-.steps-card progress{height:4px}
+.steps-sql{display:flex;flex-direction:column;gap:var(--sp-2)}
+.steps-time{margin:0;white-space:pre-line;color:var(--ink2);font-variant-numeric:tabular-nums}
+.steps-over{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;color:var(--warn);font-weight:700}
+.steps-over .icon{margin-top:3px}
+.steps-card progress{height:4px;max-width:var(--read)}
 .steps-card progress.over::-webkit-progress-value{background:var(--warn)}
 .steps-card progress.over::-moz-progress-bar{background:var(--warn)}
+.steps-esc{margin:0;color:var(--ink3)}
+.steps-queued{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm);font:var(--f-ui)}
+.steps-queued>.icon{color:var(--info)}
+.steps-wait{font-weight:var(--w-med)}
+.steps-queued .btn{margin-left:var(--sp-2)}
 
-/* --- empty state suggestions ---------------------------------------------------------------- */
-.suggest{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
-.suggest button{min-height:32px;padding:6px 12px;border-radius:var(--r-2);border:1px solid var(--line);background:var(--bg);font-size:13px;line-height:20px;text-align:left;transition:background-color 120ms ease-out}
+/* The loading conversation: the heights of the first turn (question 34, facts 20, lines of 28) in the column. */
+.thread-skel{display:flex;flex-direction:column;width:min(var(--read),100%);margin-inline:auto;padding-top:var(--sp-2)}
+.thread-skel .sk-title{width:60%;height:34px;border-block-width:7px}
+.thread-skel .sk-meta{width:30%;height:20px;border-block-width:4px;margin-top:var(--sp-3)}
+.thread-skel .sk-line{height:28px;border-block-width:8px}
+.thread-skel .sk-title+.sk-meta+.sk-line{margin-top:calc(var(--sp-4) + var(--sp-6) + 1px)}
+
+/* --- empty conversation (§5.10): suggestions are rows, not pills ------------------------------------ */
+.thread .empty h2{font:var(--f-h2)}
+.thread .empty:has(.suggest){max-width:480px}
+.suggest{display:flex;flex-direction:column;gap:var(--sp-2);width:100%;text-align:left}
+.suggest button{display:flex;align-items:center;gap:var(--sp-3);width:100%;min-height:var(--ctl-lg);padding:0 var(--sp-4);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease)}
+.suggest button>span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.suggest button .icon{width:16px;height:16px;color:var(--ink3)}
 .suggest button:hover{background:var(--bg-sunken)}
+.suggest button:active{background:var(--bg-press)}
 
-/* --- composer ------------------------------------------------------------------------------- */
-.composer{flex:none;display:flex;flex-direction:column;gap:4px;padding:0 32px 12px}
-.composer>*{width:100%;max-width:880px;margin-inline:auto}
-.composer-why{display:flex;flex-direction:column;gap:8px}
+/* --- new answer pill ------------------------------------------------------------------------------- */
+.jump{position:sticky;bottom:0;height:0;z-index:var(--z-sticky)}
+.jump .btn{position:absolute;left:50%;bottom:var(--sp-3);translate:-50% 0;border-radius:999px;box-shadow:var(--e-2)}
+
+/* --- composer (§5.9) ----------------------------------------------------------------------------------
+   One box, drawn by .composer::before behind its rows: the tray of chips, the textarea and the control row
+   (attach, scope, model, effort, send; models.js owns the row). The rows are grid items so that the tab
+   order is the reading order. .composer-bar is transparent to layout: its row and notice are items here. */
+.composer{container:composer / inline-size;background:var(--bg);flex:none;display:grid;grid-template-columns:min(var(--read),100% - 2 * var(--gutter));justify-content:center;padding-bottom:var(--sp-3)}
+.composer>*,.composer-bar>*{grid-column:1;min-width:0}
+.composer>.composer-bar{display:contents}
+.composer>.composer-saved{grid-row:1}
+.composer>.composer-why{grid-row:2}
+.composer-bar>.mp-notice{grid-row:3}
+.composer>.composer-chips{grid-row:4;display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.composer>.composer-tray{grid-row:5}
+.composer>.composer-box{grid-row:6}
+.composer-bar>.mp-row{grid-row:7}
+.composer>.composer-hint{grid-row:8}
+.composer>.composer-note{grid-row:9}
+/* The thread fades out over its last 24 px above the composer instead of ending on a hard edge; the thread's bottom padding clears it. */
+.composer{position:relative}
+.composer::after{content:"";position:absolute;left:0;right:0;bottom:100%;height:var(--sp-6);background:linear-gradient(to bottom,transparent,var(--bg));pointer-events:none}
+.composer::before{content:"";grid-column:1;grid-row:4 / 8;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
+.composer:has(.composer-box:focus-within)::before{outline:2px solid var(--focus);outline-offset:0}
 .composer-why:empty{display:none}
-.composer-why:not(:empty){margin-bottom:4px}
-.composer-box{display:flex;align-items:flex-end;gap:8px;padding:6px 6px 6px 16px;background:var(--bg);border:1px solid var(--line-strong);border-radius:var(--r-4);box-shadow:var(--e-1)}
-.composer-box:focus-within{border-color:var(--accent);outline:1px solid var(--accent)}
-.composer textarea{flex:1;min-width:0;border:0;outline:0;resize:none;background:transparent;padding:6px 0;font-size:15px;line-height:24px;max-height:160px}
+.composer-why{display:flex;flex-direction:column;gap:var(--sp-2)}
+.composer-why:not(:empty),.mp-notice:not(:empty){margin-bottom:var(--sp-2)}
+.composer>.composer-chips,.composer>.composer-tray{padding:var(--sp-3) var(--sp-3) 0 var(--sp-4)}
+.composer>.composer-tray{gap:var(--sp-1)}
+.composer .composer-chips .chip{min-height:var(--chip);padding:0 0 0 var(--sp-2);font:var(--f-meta);overflow-wrap:anywhere}
+.composer .composer-chips .btn.small{min-height:var(--ctl-sm)}
+.composer-box{padding:var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4);min-height:calc(var(--composer) - var(--ctl) - var(--sp-2))}
+.composer-chips:not([hidden])~.composer-box,.composer-tray:not([hidden])~.composer-box{padding-top:var(--sp-2)}
+.composer textarea{display:block;width:100%;min-width:0;min-height:28px;max-height:calc(8 * 28px);margin:0;padding:0;border:0;outline:0;resize:none;background:transparent;font:var(--f-chat);overflow-y:auto}
 .composer textarea:focus-visible{outline:0}
-.composer-box .btn.iconbtn{flex:none;width:36px;min-height:36px;align-self:flex-end}
-.composer-hint,.composer-note{text-align:center;font-size:12px;line-height:16px;color:var(--ink2);font-variant-numeric:tabular-nums}
-.composer-note{color:var(--ink3)}
+/* A browser without :has() still shows where the focus is. */
+@supports not selector(:has(*)){.composer textarea:focus-visible{outline:2px solid var(--focus);outline-offset:var(--sp-1)}}
+.composer-bar>.mp-row{display:flex;align-items:center;gap:var(--sp-1);min-height:calc(var(--ctl) + var(--sp-2));padding:0 var(--sp-2) var(--sp-2) 10px}
+.mp-fill{flex:1;min-width:0}
+.composer .btn.cbtn{border-color:var(--line-btn);flex:none;min-width:0}
+.composer .btn.cbtn:hover:not(:is(:disabled,[aria-disabled=true])){border-color:var(--line-strong)}
+.cb-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scope-pick{max-width:200px}
+.scope-pick.narrowed{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.scope-pick.narrowed:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent)}
+.composer .btn.iconbtn.small{border-color:transparent}
+.composer .send-stop{padding:0 var(--sp-3) 0 10px}
+.composer .btn.primary.iconbtn{border-radius:var(--r-2)}
+.composer-hint,.composer-note{margin:var(--sp-1) 0 0;font:400 12px/16px var(--font);color:var(--ink3);font-variant-numeric:tabular-nums}
+.composer-hint{padding-inline:0}
+/* One line, its left edge on the column edge; the info button closes it (the long sentences open from there). */
+.composer-note{display:flex;align-items:center;gap:var(--sp-1);min-width:0}
+.composer-note[hidden]{display:none}
+.cn-text{margin:0;min-width:0;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cn-info{position:relative;flex:none;display:grid;place-items:center;width:16px;height:16px;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink3);cursor:pointer}
+.cn-info::before{content:"";position:absolute;inset:-4px}
+.cn-info:hover{color:var(--ink)}
+.cn-info[aria-expanded=true]{color:var(--accent)}
+.cn-info[hidden]{display:none}
+.composer-note.armed .cn-text{color:var(--ink);font-weight:var(--w-med)}
+/* Narrow composer: the labels give way (§5.9): first the word before the value, then the value. */
+@container composer (max-width:559px){
+  .cbtn .cb-lbl,.cbtn .mp-lbl{display:none}
+  .send-stop .send-label{display:none}
+  .composer .send-stop{width:var(--ctl);padding:0}
+}
+@container composer (max-width:439px){
+  .scope-pick .cb-val,.mp-effort .mp-val,.scope-pick .chev,.mp-effort .chev,.mp-model .chev{display:none}
+  .scope-pick,.mp-effort{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
+  .scope-pick.narrowed{padding-inline:var(--sp-2)}
+  .mp-model{max-width:112px}
+}
 
-/* --- move dialog ----------------------------------------------------------------------------- */
+/* Files dragged over the 질문 view (chat attachments): the whole view is the target. */
+.attach-host{position:relative}
+.attach-drop{position:absolute;inset:var(--sp-2);z-index:var(--z-pop);display:grid;place-items:center;border:2px dashed var(--accent);border-radius:var(--r-3);color:var(--accent-ink);text-align:center;pointer-events:none}
+.attach-drop::before{content:"";position:absolute;inset:0;border-radius:var(--r-2);background:var(--accent-soft);opacity:.6}
+.attach-drop[hidden]{display:none}
+.attach-drop-note{position:relative;display:flex;flex-direction:column;align-items:center;gap:var(--sp-1);padding:var(--sp-4) var(--sp-6);border-radius:var(--r-3);background:var(--bg-raised);box-shadow:var(--e-2)}
+.attach-drop-head{margin:0;font:var(--f-title)}
+.attach-drop-sub{margin:0;font:var(--f-meta);color:var(--ink2)}
+
+/* --- move dialog ---------------------------------------------------------------------------------- */
 .move-list{display:flex;flex-direction:column}
-.move-row{min-height:32px;gap:8px}
+.move-row{min-height:var(--row);gap:var(--sp-2)}
 .move-row>span{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 
-/* --- app mode -------------------------------------------------------------------------------- */
-:root[data-mode=app] .thread{padding:12px 16px}
-:root[data-mode=app] .entry{margin-bottom:24px}
-:root[data-mode=app] .q-acts{opacity:1}
+/* --- app mode (§8): question 20/30, turns 40 apart, controls 44, nothing hides behind hover ---------------- */
+:root[data-mode=app] .thread{padding:var(--sp-3) 0 var(--sp-9)}
+:root[data-mode=app] .entries>.entry:not(:first-child),:root[data-mode=app] .entries:not(:empty)+div>.entry{margin-top:var(--sp-2)}
+:root[data-mode=app] .entries>.entry:not(:first-child)::before,:root[data-mode=app] .entries:not(:empty)+div>.entry::before{margin-bottom:var(--sp-6)}
+:root[data-mode=app] .q-title:not([data-long]){font:var(--f-h2);letter-spacing:0}
+:root[data-mode=app] .q-acts{display:none}
+:root[data-mode=app] .q-more{display:inline-flex;margin:calc(-1 * var(--sp-2)) calc(-1 * var(--sp-3)) 0 0}
 :root[data-mode=app] .md .tablecard td.wrap{min-width:180px}
-:root[data-mode=app] .evidence .facts{flex-basis:100%}
+/* A phone: the three actions are icons (the words stay as aria-label and tooltip), one row. */
+@media (max-width:599px){:root[data-mode=app] .evidence-acts{margin-left:-14px}:root[data-mode=app] .evidence-acts .btn-lbl{display:none}:root[data-mode=app] .evidence-acts .btn.small{padding-inline:0;min-width:var(--ctl)}}
 :root[data-mode=app] .preview-frame{height:320px}
-:root[data-mode=app] .preview-bar .seg span{min-height:44px}
 :root[data-mode=app] .preview-note{flex-basis:100%;margin-left:0}
-:root[data-mode=app] .composer{padding:0 12px 8px}
-:root[data-mode=app] .composer textarea{font-size:16px;min-height:44px;padding:10px 0}
-:root[data-mode=app] .composer-box .btn.iconbtn{width:44px;min-height:44px}
-:root[data-mode=app] .composer-note{font-size:11px}
-:root[data-mode=app] .suggest button,:root[data-mode=app] .move-row{min-height:44px}
+:root[data-mode=app] .composer{padding-bottom:var(--sp-2)}
+:root[data-mode=app] .composer textarea{box-sizing:border-box;min-height:var(--ctl);padding:var(--sp-2) 0;font-size:16px}
+:root[data-mode=app] .composer-note{font-size:12px}
+:root[data-mode=app] .cn-info::before{inset:-14px}
+/* A phone keeps the box compact (about 144 px with the two lines under it): one line of text, one row of controls. */
+:root[data-mode=app] .composer-box{min-height:var(--ctl);padding:var(--sp-1) var(--sp-3) 0 var(--sp-4)}
+:root[data-mode=app] .composer-bar>.mp-row{min-height:calc(var(--ctl) + var(--sp-1));padding-bottom:var(--sp-1)}
+:root[data-mode=app] .suggest button,:root[data-mode=app] .move-row{min-height:var(--ctl)}
+/* A phone: a long suggestion takes a second line instead of losing its end. */
+:root[data-mode=app] .suggest button{height:auto;padding-block:var(--sp-2)}
+:root[data-mode=app] .suggest button>span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;overflow-wrap:anywhere}
 
 @media (prefers-reduced-motion:reduce){.deck-skel{animation:none}.q-acts{transition:none}}
+@media (forced-colors:active){
+  .composer::before{border-color:CanvasText}
+  .composer::after{display:none}
+  .scope-pick.narrowed{border:1px solid Highlight}
+  .steps-card,.steps-list .mark{forced-color-adjust:none;border-color:Highlight}
+  .attach-drop{border-color:Highlight}
+}
+
+/* --- 이어서 물어보기 (design-ask-dashboard §A4): the whole text of each, under the last answer ------- */
+.followups{display:flex;flex-direction:column;gap:var(--sp-2);width:var(--col);margin:var(--sp-4) auto 0}
+.followups-label{margin:0;font:700 13px/20px var(--font);color:var(--ink3)}
+.followups-list{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+.followup{max-width:100%;min-height:var(--ctl-sm);padding:var(--sp-1) var(--sp-3);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);font:var(--f-ui);text-align:left;overflow-wrap:anywhere;cursor:pointer}
+.followup:hover:not([aria-disabled=true]){background:var(--bg-sunken)}
+.followup[aria-disabled=true]{color:var(--ink3);cursor:default}
+:root[data-mode=app] .followup{min-height:var(--ctl)}
+@media print{.followups{display:none}}
+
+/* --- 저장한 질문 (design-ask-dashboard §A3): folded above the box, its own scroll when open ---------- */
+.saved{margin-bottom:var(--sp-2);font:var(--f-ui)}
+.saved>summary{min-height:var(--ctl-sm);color:var(--ink2)}
+.saved-list{display:flex;flex-direction:column;max-height:min(220px,28vh);overflow-y:auto;margin:var(--sp-1) 0 0;padding:0;list-style:none;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.saved-row{display:flex;align-items:center;gap:var(--sp-1);padding-right:var(--sp-1);min-width:0}
+.saved-row+.saved-row{border-top:1px solid var(--line)}
+.saved-run{display:flex;flex:1;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-3);min-width:0;min-height:var(--ctl);padding:var(--sp-1) var(--sp-3);border:0;background:none;text-align:left;cursor:pointer}
+.saved-run:hover{background:var(--bg-sunken)}
+.saved-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.saved-when{font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.composer-saved[hidden]{display:none}
+
+/* --- 정정 (design-ask-dashboard §A2) ---------------------------------------------------------------- */
+.corrected{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);margin-block:var(--sp-3) 0;font:var(--f-meta);color:var(--ink2)}
+.corrected a{text-decoration:underline}
+:root[data-mode=app] .corrected a{display:inline-flex;align-items:center;min-height:var(--ctl)}
+.fix-form,.fix-done{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.fix-form textarea{width:100%;resize:vertical}
+.fix-form textarea.mono{font:var(--f-code)}
+.fix-form .help:empty{display:none}
+
+/* --- 위키 문서 제안 (design chat wiki §3) ------------------------------------------------------------- */
+.wikinotes{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0;padding:var(--sp-4);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);font:var(--f-ui)}
+.wn-head{margin:0;font:var(--f-cap);color:var(--ink2)}
+.wn-list{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.wn-note{display:flex;align-items:flex-start;gap:var(--sp-3);min-width:0;padding:var(--sp-3) 0;border-top:1px solid var(--line)}
+.wn-note>input{flex:none;width:18px;height:18px;margin:calc(20px + (var(--ctl) - 18px) / 2) 0 0}
+.wn-body{display:flex;flex:1;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wn-row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--sp-2) var(--sp-3)}
+.wn-field{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wn-field label{font:var(--f-meta);color:var(--ink2)}
+.wn-field .input{width:100%;min-width:0}
+.wn-title{flex:2 1 220px}
+.wn-folder{flex:1 1 160px}
+.wn-new{margin-bottom:calc((var(--ctl) - var(--chip)) / 2)}
+.wn-new[hidden]{display:none}
+.wn-preview{max-height:min(360px,45vh);overflow:auto;margin-top:var(--sp-2);padding:var(--sp-3);border-radius:var(--r-1);background:var(--bg-sunken);overflow-wrap:anywhere}
+.wn-notices{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none;color:var(--warn);overflow-wrap:anywhere}
+.wn-notices li{display:flex;align-items:flex-start;gap:var(--sp-2)}
+.wn-notices .icon{flex:none;margin-top:3px}
+.wn-out{margin:0;color:var(--ink2);overflow-wrap:anywhere}
+.wn-out.error{color:var(--crit)}
+.wn-out:empty{display:none}
+.wn-out a,.wn-note.made a{text-decoration:underline}
+.wn-note.made{flex-wrap:wrap;align-items:center;justify-content:space-between}
+.wn-note.made p{display:flex;flex:1;align-items:center;gap:var(--sp-2);min-width:0;margin:0;overflow-wrap:anywhere}
+.wn-note.made .icon{flex:none;color:var(--good)}
+.wn-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--sp-2) var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.wn-foot .help{flex:1 1 240px;margin:0}
+.wn-go[aria-disabled=true]{opacity:.55;cursor:default}
+.wn-hint{margin:0;font:var(--f-meta);color:var(--ink3)}
+.wn-print{display:none}
+:root[data-mode=app] .wn-note.made a{display:inline-flex;align-items:center;min-height:var(--ctl)}
+@media (max-width:600px){
+.wikinotes{padding:var(--sp-3)}
+.wn-title,.wn-folder{flex-basis:100%}
+.wn-go{width:100%;justify-content:center}
+}
+@media print{.wikinotes{border:0;padding:0;background:none}.wikinotes>:not(.wn-print){display:none!important}.wn-print{display:block;margin:0}}

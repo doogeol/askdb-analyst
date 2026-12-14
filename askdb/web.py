@@ -17,6 +17,7 @@ import traceback
 import unicodedata
 import uuid
 import webbrowser
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -34,7 +35,14 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, agent, backends, chats, md, osdep, review, slides, sources, website
+from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chats, cite, direct, extract,
+                location, md, osdep, repo_watch, review, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
+# Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
+from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, web_evals, web_files, web_material,
+               web_media, web_repo, web_show, web_wiki, web_wiki_ai,
+               web_wiki_tree, web_share, web_saved, web_board, web_reports, reports,
+               web_wiki_more,
+               web_corrections, web_wiki_chat, wiki_chat)
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
@@ -46,25 +54,57 @@ RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt"
 MAX_BODY, MAX_ROWS, KEEP_EVENTS, KEEP_PHASES = 65536, 500, 50, 40
 MAX_ASKS, MOST_ASKS, QUEUE = 3, 8, 5  # answered at once by default and at most; how many more may wait
 MAX_HTML = 300_000  # characters of one ```html block
+DIFF_ID = re.compile(r"d[0-9a-f]{10}")
+MAX_ATTACHMENTS = 10
+MAX_FILE, MAX_ZIP, MAX_DIFF, MAX_EVALS = 50_000_000, 200_000_000, 5_000_000, 1_000_000  # body bytes
+MAX_WIKI = 256_000  # an edited page of 60,000 characters
+MAX_DRAFT = 400_000  # unsaved text of 120,000 characters: one too long to be saved is kept too
+JSON, OCTETS = "application/json", "application/octet-stream"
+# Routes whose body differs from (JSON, MAX_BODY): method, path, content type, most bytes
+# (a number, or a function of the request headers).
+BODY_RULES = [
+    ("POST", re.compile(r"/api/projects/[^/]+/sources/[^/]+/files"), OCTETS,
+     lambda headers: MAX_ZIP if headers.get("x-askdb-unpack") == "zip" else MAX_FILE),
+    ("POST", re.compile(r"/api/projects/[^/]+/diff"), JSON, MAX_DIFF),
+    ("PUT", re.compile(r"/api/projects/[^/]+/evals"), JSON, MAX_EVALS),
+    ("POST", re.compile(r"/api/projects/[^/]+/corrections"), JSON, MAX_WIKI),  # up to 26,000 characters of text
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/pages/.+"), JSON, MAX_WIKI),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/templates"), JSON, MAX_DRAFT),
+    ("PUT", re.compile(r"/api/projects/[^/]+/wiki/templates/[^/]+"), JSON, MAX_DRAFT),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/requests"), JSON, MAX_DRAFT),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/ai"), JSON, MAX_WIKI),  # the text the editor holds
+    ("PUT", re.compile(r"/api/projects/[^/]+/wiki/drafts/.+"), JSON, MAX_DRAFT),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/history/.+"), JSON, MAX_DRAFT),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/assets"), OCTETS, wiki_assets.MAX_IMAGE + 1),
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/html"), OCTETS, wiki_assets.MAX_DOC + 1),
+]
 TICKET_SECONDS = 60
 STOPPED = "중지했습니다."
 QUEUE_FULL = "동시에 답변할 수 있는 수를 넘었습니다. 진행 중인 답변이 끝난 뒤 다시 보내세요."
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                               "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; "
-                               "frame-ancestors 'none'",
+                               "media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; "
+                               "form-action 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Resource-Policy": "same-origin",
     "X-Frame-Options": "DENY",
 }
 # The one thing askdb lets itself frame: HTML a model wrote, which may not run or fetch anything.
-PREVIEW = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/html/[0-9]+")
+PREVIEW = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/(?:html|svg)/[0-9]+")
 PREVIEW_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
                                "form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox",
     "X-Frame-Options": "SAMEORIGIN",
 }
+# A wiki picture: it replaces the page's policy with its own, and may be kept by the browser.
+ASSET = re.compile(r"/api/projects/[^/]+/wiki/assets/[0-9a-f]{20}\.(?:png|jpg|gif|webp)")
+# An uploaded HTML document of the wiki, and the same file as a download (design wiki html §4).
+DOC = re.compile(r"/api/projects/[^/]+/wiki/assets/[0-9a-f]{20}\.html")
+DOC_FILE = re.compile(r"/api/projects/[^/]+/wiki/assets/[0-9a-f]{20}\.html/file")
+# A note exported as a file (design wiki share §1.2): the preview in its sandbox, and the same bytes as a download.
+SHARE = re.compile(r"/api/projects/[^/]+/wiki/share/builds/b[0-9a-f]{10}")
+SHARE_FILE = re.compile(r"/api/projects/[^/]+/wiki/share/builds/b[0-9a-f]{10}/file")
 NO_CLICKS = "<style>a,area{pointer-events:none!important}</style>"
 NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
                    '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,">'
@@ -74,10 +114,15 @@ NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
                    "askdb 창에 표시된 주소로 다시 여세요.</p></main></body></html>")
 
 
+# The automatic-sync scheduler: seconds until its first pass, then between passes.
+AUTO_FIRST = 120
+AUTO_EVERY = 60
+
+
 class ApiError(Exception):
-    def __init__(self, status: int, message: str, code: str = "bad_request"):
+    def __init__(self, status: int, message: str, code: str = "bad_request", **extra):
         super().__init__(message)
-        self.status, self.code = status, code
+        self.status, self.code, self.extra = status, code, extra  # extra: more keys of the reply
 
 
 def new_sync_state(**changes) -> dict:
@@ -116,6 +161,9 @@ class Ask:
     started_at: str | None = None
     task: asyncio.Task | None = None
     cancelled: bool = False
+    extra: object | None = None  # `agent.Extra` when a hook added to what the model is given
+    entry: dict = field(default_factory=dict)  # what hooks add to the stored entry
+    attachments: list = field(default_factory=list)  # paths the request attached, in order, without repeats
 
     def enter(self, name: str, turn: int = 0) -> None:
         if name == "starting" == self.phase:  # said here and again by `ask_cli`
@@ -143,19 +191,73 @@ class Hub:
     asks: dict = field(default_factory=dict)  # conversation id -> Ask
     store: chats.ChatStore | None = None  # read when first needed; the only writer of its folder
     edit: asyncio.Lock = field(default_factory=asyncio.Lock)  # one change to project files at a time
+    diffs: OrderedDict = field(default_factory=OrderedDict)  # the newest comparisons, by id
+    auto: dict = field(default_factory=dict)  # automatic sync
+    eval: dict = field(default_factory=dict)  # evaluation run
+    wiki: dict = field(default_factory=dict)  # wiki build
+    assist: dict = field(default_factory=dict)  # the AI request on the wiki
+    wiki_saved: float = float("-inf")  # `time.monotonic()` of the last page save or draft
+    wiki_index: dict = field(default_factory=dict)  # the index of saved pages that is waiting
+    wiki_text: dict = field(default_factory=dict)  # the reading of pictures
+    last_ask: float = float("-inf")  # `time.monotonic()` of the last question, refused ones too
+    backup: dict = field(default_factory=dict)
+    repo: dict = field(default_factory=dict)  # repository analytics: the job, a publish hold, the toast
+    share: dict = field(default_factory=dict)  # notes built as files: the newest previews
+    version: dict = field(default_factory=dict)  # what `backup.on_open` said when the project was first opened
 
     @property
     def busy(self) -> str | None:
         return "sync" if self.sync["running"] else "ask" if self.asks else None
 
 
+def body_rule(method: str, path: str, headers) -> tuple[str, int]:
+    """(content type, most bytes) of a request that has a body."""
+    for verb, pattern, kind, most in BODY_RULES:
+        if verb == method and pattern.fullmatch(path):
+            return kind, most(headers) if callable(most) else most
+    return JSON, MAX_BODY
+
+
+UPLOAD = BODY_RULES[0][1]  # the one request that streams a file in (bundle files, chat attachments)
+NO_WORKSPACE = "저장 위치를 열 수 없습니다."
+MOVING = "저장 위치를 옮기는 중입니다."
+CLOSING = "저장 위치를 바꾸는 중입니다. 화면을 다시 엽니다."
+
+
+def maintenance_refusal(state: dict, method: str, path: str) -> tuple[int, str, str] | None:
+    """The early answers of design §2.3 and §4.2: without a usable workspace, while a move runs,
+    and while the app restarts on another one. By path prefix only, before any routing."""
+    if not path.startswith("/api/") or (method in ("GET", "HEAD") and path == "/api/status"):
+        return None
+    if state.get("setup") and not (path == "/api/data" or path.startswith("/api/data/")):
+        return 503, "no_workspace", NO_WORKSPACE
+    if state.get("moving") and not (
+            (method in ("GET", "HEAD") and path == "/api/data")
+            or (method in ("GET", "HEAD", "POST") and (path == "/api/data/move" or path.startswith("/api/data/move/")))):
+        return 503, "moving", MOVING
+    if state.get("closing") and not (method in ("GET", "HEAD") and path in ("/api/data", "/api/data/move")):
+        return 503, "restarting", CLOSING  # the end of a move stays readable until the new app answers
+    return None
+
+
 class Guard:
     """Runs before everything, static files included."""
 
-    def __init__(self, app, port: int, token: str):
-        self.app, self.cookie, self.token = app, f"askdb_{port}", token
-        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-        self.origins = {f"http://{host}" for host in self.hosts}
+    def __init__(self, app, port: int, token: str, state: dict | None = None, control=None):
+        self.app, self.cookie, self.token = app, cookie_name(port, control), token
+        self.port, self.control = port, control
+        self.state = state if state is not None else {}  # setup, moving, closing, uploads (see create_app)
+
+    @property
+    def hosts(self) -> set[str]:
+        """Behind a Unix socket there is no port of its own: the local ports of the tunnels, which the
+        caller names with `front`, are what a browser may write into Host and Origin."""
+        ports = self.control.front if self.control is not None and self.control.socket_path else (self.port,)
+        return {f"{name}:{port}" for port in list(ports) for name in ("127.0.0.1", "localhost")}
+
+    @property
+    def origins(self) -> set[str]:
+        return {f"http://{host}" for host in self.hosts}
 
     def refusal(self, scope) -> tuple[int, str, str] | None:
         request, method, path = Request(scope), scope["method"], scope["path"]
@@ -172,14 +274,18 @@ class Guard:
         if not reading:
             if origin is None:
                 return 403, "bad_origin", "Origin 이 없는 요청입니다."
-            if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            kind, most = body_rule(method, path, headers)
+            given = headers.get("content-type", "")
+            if kind == JSON and given.split(";")[0].strip().lower() != JSON:
                 return 415, "bad_type", "JSON 요청만 받습니다."
+            if kind != JSON and given != kind:  # exactly: no parameters, no other spelling
+                return 415, "bad_type", f"{kind} 요청만 받습니다."
             length = headers.get("content-length", "")
-            if "transfer-encoding" in headers or not length.isdigit() or int(length) > MAX_BODY:
+            if "transfer-encoding" in headers or not length.isdigit() or int(length) > most:
                 return 413, "too_large", "요청이 너무 큽니다."
         if path.startswith("/api/") and not self.signed_in(request):
             return 401, "no_session", "세션이 없습니다. 터미널에 표시된 주소로 다시 여세요."
-        return None
+        return maintenance_refusal(self.state, method, path)
 
     def signed_in(self, request: Request) -> bool:
         return hmac.compare_digest(request.cookies.get(self.cookie, "").encode(), self.token.encode())
@@ -189,6 +295,8 @@ class Guard:
             return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await send({"type": "websocket.close"})
+        if self.control is not None:
+            self.control.touch()
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
@@ -200,12 +308,25 @@ class Guard:
                     headers["Cache-Control"] = "no-store"
                 elif scope["path"].startswith("/static/"):  # revalidate: never mix two versions
                     headers["Cache-Control"] = "no-cache"
+                if message["status"] == 200 and ASSET.fullmatch(scope["path"]):
+                    headers.update(wiki_assets.SERVE_HEADERS)
+                if message["status"] == 200 and (DOC.fullmatch(scope["path"]) or SHARE.fullmatch(scope["path"])):
+                    headers.update(wiki_assets.DOC_HEADERS)
+                if message["status"] == 200 and (DOC_FILE.fullmatch(scope["path"])
+                                                 or SHARE_FILE.fullmatch(scope["path"])):
+                    headers.update({k: v for k, v in wiki_assets.DOWNLOAD_HEADERS.items() if k != "Content-Type"})
             await send(message)
 
         refused = self.refusal(scope)
         if refused:
             status, code, message = refused
             return await JSONResponse({"error": message, "code": code}, status)(scope, receive, send_with_headers)
+        if scope["method"] == "POST" and UPLOAD.fullmatch(scope["path"]):  # counted for `activity()`
+            self.state["uploads"] = self.state.get("uploads", 0) + 1
+            try:
+                return await self.app(scope, receive, send_with_headers)
+            finally:
+                self.state["uploads"] -= 1
         await self.app(scope, receive, send_with_headers)
 
 
@@ -215,7 +336,7 @@ def api(handler):
         try:
             result = await handler(request)
         except ApiError as exc:
-            result = {"error": str(exc), "code": exc.code}, exc.status
+            result = {**exc.extra, "error": str(exc), "code": exc.code}, exc.status
         except chats.ChatError as exc:
             result = {"error": exc.message, "code": exc.code}, exc.status
         except review.ReviewError as exc:
@@ -316,25 +437,47 @@ def site_target(target: str) -> str:
     return url
 
 
+def newer_page(folder: Path, than: float) -> bool:
+    """Whether a wiki page was written after `than`: by hand, or by `git pull`."""
+    try:
+        for pattern in ("*.md", "*/*.md"):
+            for page in folder.glob(pattern):
+                with contextlib.suppress(OSError):  # gone meanwhile, or not readable
+                    if page.stat().st_mtime > than:
+                        return True
+    except OSError:
+        pass
+    return False
+
+
 def warehouse_state(project: Project) -> dict:
     if not project.warehouse.is_file():
         return {"exists": False, "synced_at": None, "stale": False}
     synced = project.warehouse.stat().st_mtime
     stale = any(p.exists() and p.stat().st_mtime > synced for p in (project.config_path, project.overrides))
+    stale = stale or newer_page(project.wiki, synced)
     return {"exists": True, "stale": stale,
             "synced_at": dt.datetime.fromtimestamp(synced).isoformat(timespec="seconds")}
 
 
-def sync_command(root: Path, pull: bool) -> list[str]:
-    return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"])]
+def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False,
+                 publish: bool = False) -> list[str]:
+    if publish:  # only the new snapshots of repository analytics; no pull, no build
+        return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
+    return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
+            *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else [])]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
     state, stderr, proc = hub.sync, bytearray(), None
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+        # "auto": an automatic sync; "quick": only what was uploaded is read.
+        kind = {key: True for key in ("auto", "quick") if state.get(key)}
+        if state.get("kind") == "publish":
+            kind["publish"] = True
         proc = hub.proc = await asyncio.create_subprocess_exec(
-            *sync_command(project.root, pull), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            *sync_command(project.root, pull, **kind), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={**env, "PYTHONIOENCODING": "utf-8"}, limit=2**24, **osdep.group_options())
 
         async def drain():
@@ -353,6 +496,11 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
                 event = None
             if not (isinstance(event, dict) and "stage" in event):
                 event = {"stage": "log", "message": line[:500]}
+            if event["stage"] == "item":  # what is being read now: replaced, never a part of the events
+                state["item"] = str(event.get("name", ""))[:100]
+                continue
+            if event["stage"] in ("pull", "model", "swap", "done"):
+                state.pop("item", None)
             if event["stage"] == "done":
                 state["result"], event = event.get("stats"), {"stage": "done"}
             state["events"] = [*state["events"], event][-KEEP_EVENTS:]
@@ -371,6 +519,7 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         if proc is not None:
             osdep.kill_tree(proc.pid, proc.returncode is None)
         state["running"] = False
+        state.pop("item", None)
         hub.proc = None
 
 
@@ -387,9 +536,10 @@ def make_entry(ask: Ask, answer: agent.Answer | None, error: str | None, choice:
             "result": result, "chart": answer.chart, "queries": ask.queries,
             "tokens": {"in": answer.input_tokens, "out": answer.output_tokens},
             "artifact": answer.artifact, "error": error,
-            "backend": answer.backend or label, "model": answer.model or model_label,
+            "backend": answer.backend or label, "model": answer.model or model_label, "effort": choice.variant,
             "seconds": seconds, "digest": digest,
-            "sources": list(getattr(answer, "sources", None) or [])}
+            "sources": list(getattr(answer, "sources", None) or []),
+            **({"followups": answer.followups} if answer.followups and not error else {}), **ask.entry}
 
 
 def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | None, error: str | None,
@@ -408,9 +558,52 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
         del hub.asks[ask.chat]
 
 
+async def answer(project: Project, question: str, history: list, choice: backends.Choice, on_query, enter,
+                 extra=None, cite: bool = False, followups: bool = False) -> tuple[agent.Answer | None, str | None]:
+    """(answer, error text) of one question, through whichever AI connection `choice` names: what a
+    chat question and an evaluation case have in common. The caller holds a slot of `slots`.
+
+    `on_query(sql)` is told each query and `enter(phase, turn=0)` each phase. `history` is added to
+    when the question was answered. A failure while the model is asked through `claude_api` is
+    returned; every other failure, those of the CLI backends included, is raised, and the caller
+    words it with `agent.describe_error`."""
+    # The one place `Extra` is handed on. Without it the calls are those of a plain question.
+    more = {} if extra is None else {"extra": extra}
+    if cite:  # numbered snippets: only a chat question asks for them (design 0.7b §0.1 R-a)
+        more["cite"] = True
+    if choice.backend != "claude_api":  # the CLI starts the MCP server itself
+        if followups:  # only a model without tools has to be told in words
+            more["followups"] = True
+        return await backends.ask_cli(project, question, history, choice, on_query, enter, **more), None
+
+    def queried(sql: str) -> None:
+        on_query(sql)
+        enter("query")
+
+    found, error = None, None
+    client = anthropic.AsyncAnthropic()
+    try:
+        async with agent.mcp_session(project) as session:
+            # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
+            try:
+                enter("model")
+                found = await agent.ask_once(project, question, client, session, history,
+                                             on_query=queried, model=choice.model, **more)
+                enter("finishing")
+            except (Exception, SystemExit) as exc:
+                error = agent.describe_error(exc)
+    except (Exception, SystemExit) as exc:
+        if found is None:
+            raise
+        error = agent.describe_error(exc)  # closing the session failed: the answer is kept
+    return found, error
+
+
 async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
-                  slots: asyncio.Semaphore) -> None:
-    answer, error, digest, clock = None, None, None, None
+                  slots: asyncio.Semaphore, hooks: list = ()) -> None:
+    """`hooks` is `ctx.answer_hooks`: each `hook(project, hub, ask, found) -> dict` runs in a worker
+    thread once there is an answer, inside the slot, and what it returns is added to the entry."""
+    found, error, digest, clock = None, None, None, None
     try:
         if slots.locked():
             ask.enter("queued")
@@ -420,27 +613,25 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             ask.enter("starting")
             history = hub.store.history(ask.chat)
             before = len(history)
-            if choice.backend != "claude_api":  # the CLI starts the MCP server itself
-                answer = await backends.ask_cli(project, ask.question, history, choice,
-                                                ask.queries.append, ask.enter)
-            else:
-                def queried(sql: str) -> None:
-                    ask.queries.append(sql)
-                    ask.enter("query")
-
-                client = anthropic.AsyncAnthropic()
-                async with agent.mcp_session(project) as session:
-                    # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
+            settings = (await blocking(backends.load_settings))[0]
+            suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
+            with apps.clicked():  # a question a person just sent
+                found, error = await answer(project, ask.question, history, choice, ask.queries.append, ask.enter,
+                                            extra=ask.extra, cite=agent.citing(settings), followups=suggest)
+            if found is not None and not suggest:
+                found.followups = []
+            if found is not None:
+                for hook in hooks:
                     try:
-                        ask.enter("model")
-                        answer = await agent.ask_once(project, ask.question, client, session, history,
-                                                      on_query=queried, model=choice.model)
-                        ask.enter("finishing")
-                    except (Exception, SystemExit) as exc:
-                        error = agent.describe_error(exc)
+                        added = await blocking(hook, project, hub, ask, found)
+                    except Exception:  # an answer is never lost to a hook
+                        traceback.print_exc()
+                        continue
+                    if isinstance(added, dict):
+                        ask.entry.update(added)
             # A refused exchange is not added to the history, and is not told to later questions.
-            if answer is not None and len(history) > before:
-                digest = agent.digest(answer)
+            if found is not None and len(history) > before:
+                digest = agent.digest(found)
     except asyncio.CancelledError:
         error = STOPPED
         raise
@@ -448,7 +639,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
         error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
         seconds = 0.0 if clock is None else round(time.monotonic() - clock, 1)  # waiting not counted
-        record(hub, ask, choice, answer, error, seconds, None if error else digest)
+        record(hub, ask, choice, found, error, seconds, None if error else digest)
 
 
 def entry_of(entries: list[dict], eid: str) -> dict:
@@ -469,19 +660,86 @@ def attachment(content, media_type: str, name: str) -> Response:
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='', errors='replace')}"})
 
 
-def create_app(workspace: Path, port: int, token: str) -> Starlette:
+async def run_scheduler(ctx) -> None:
+    """The one clock of the server. A pass that fails is printed and the next one still comes."""
+    first = min(repo_watch.FIRST, AUTO_FIRST)  # the first poll comes early, autosync keeps its own start
+    await asyncio.sleep(first)
+    if AUTO_FIRST > first:
+        try:
+            adopt_repositories(ctx)
+            await repo_watch.pass_once(ctx)
+        except (Exception, SystemExit):
+            traceback.print_exc()
+        await asyncio.sleep(AUTO_FIRST - first)
+    while True:
+        try:
+            await autosync.tick(ctx)
+        except (Exception, SystemExit):
+            traceback.print_exc()
+        await asyncio.sleep(AUTO_EVERY)
+
+
+def adopt_repositories(ctx) -> None:
+    """Once per start: repositories of an earlier version are analysed like new ones. No await, so
+    no request changes `project.yaml` in between."""
+    for name in ctx.project_names():
+        try:
+            _, project, hub = ctx.open_named(name)
+            if hub.busy is None and not hub.edit.locked():
+                sources.adopt_repositories(project)
+        except (Exception, SystemExit):  # one damaged project must not keep the others waiting
+            traceback.print_exc()
+
+
+class Context:
+    """What the `web_*` modules are given of this server: its attributes, by name."""
+
+    def __init__(self, **shared):
+        self.__dict__.update(shared)
+
+
+def cookie_name(port: int, control=None) -> str:
+    return f"askdb_{control.instance}" if control is not None and control.socket_path else f"askdb_{port}"
+
+
+def create_app(workspace: Path | location.Place, port: int, token: str, control=None) -> Starlette:
+    """`workspace` is a resolved `location.Place`; a plain `Path` stands for one given on the
+    command line that is usable. A place that is not usable starts the app in setup mode: only
+    `GET /api/status` and `/api/data*` answer, and nothing runs (design §2.3)."""
     # Windows takes these from the registry; with `.js` as text/plain and `nosniff` the page stays blank.
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
-    workspace = Path(workspace).expanduser().resolve()
+    if isinstance(workspace, location.Place):
+        place = workspace
+    else:
+        place = location.Place(Path(workspace).expanduser().resolve(), "cli", "ok")
+    workspace = place.path = Path(place.path).expanduser().resolve()
+    # Shared with `Guard`: setup (no usable workspace), moving, closing (restarting), uploads in flight.
+    maintenance = {"setup": not place.usable, "moving": False, "closing": False, "uploads": 0}
+    if control is not None and control.remote:  # a daemon for another PC: no app connection here (§12.2)
+        apps.server_edition()
+    boot = secrets.token_hex(8)  # a new one per app: the page reloads when it changes
+    first_run = place.usable and location.first_run(place)
+    scheduler_task: list = []  # the running scheduler, so that a restart can stop it at once
     hubs: dict[str, Hub] = {}
-    cookie = f"askdb_{port}"
+    cookie = cookie_name(port, control)
     limit = max_asks()
     slots = asyncio.Semaphore(limit)  # one for the whole server, whatever the project
     arrived = [0]  # questions accepted so far
     tickets: dict[str, float] = {}  # unused one-time sign-ins -> when they expire
     # The one connection test, shared by all projects.
-    test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None}
+    test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None,
+            "model": None}  # model: the one asked for, None for the saved default
+    # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
+    extra_hooks: list = [wiki_chat.extra_hook]
+    # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
+    answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook]
+    # fn() -> list of activity entries (see `activity`), appended by the `web_*` modules.
+    activity_hooks: list = []
+    # async fn() run first at shutdown, appended by the `web_*` modules.
+    shutdown_hooks: list = []
+    startup_hooks: list = []  # async fn(), run once the loop is up and the workspace is usable
+    app_state: dict = {}  # what a `web_*` module makes for the whole app, put on `app.state`
 
     def listed() -> set[str]:
         try:
@@ -500,7 +758,33 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         name = nfc(request.path_params["id"])
         if not (PROJECT_ID.fullmatch(name) and is_project(workspace / name, listed())):
             raise ApiError(404, "없는 프로젝트입니다.", "not_found")
-        return name, Project(workspace / name), hubs.setdefault(name, Hub())
+        return open_named(name)
+
+    def open_named(name: str) -> tuple[str, Project, Hub]:
+        """A project of `project_names()`. The first opening in this server run is told to `backup`."""
+        project, hub = Project(workspace / name), hubs.get(name)
+        if hub is None:
+            hub = hubs[name] = Hub()
+            try:
+                hub.version = backup.on_open(project) or {}
+            except (Exception, SystemExit):  # the project opens all the same
+                traceback.print_exc()
+            catch_up(project, hub)
+        return name, project, hub
+
+    def catch_up(project: Project, hub: Hub) -> None:
+        """A save whose index was lost to a restart."""
+        with contextlib.suppress(OSError, RuntimeError):  # no warehouse, or no loop to wait in
+            if project.warehouse.is_file() and wiki.newer(project.wiki, project.warehouse.stat().st_mtime):
+                asyncio.get_running_loop()
+                web_wiki.index_soon(project, hub)
+
+    def project_folders() -> list[Path]:
+        names = listed()
+        return sorted(p for p in workspace.iterdir() if is_project(p, names)) if workspace.is_dir() else []
+
+    def project_names() -> list[str]:
+        return [nfc(p.name) for p in project_folders()]
 
     def idle_for_edit(hub: Hub) -> None:
         if hub.busy == "sync":
@@ -516,6 +800,15 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             raise ApiError(409, "연결 테스트 중입니다.", "busy")
         if any(hub.asks for hub in hubs.values()):
             raise ApiError(409, "답변 중에는 바꿀 수 없습니다.", "busy")
+        if any(hub.eval.get("running") for hub in hubs.values()):
+            raise ApiError(409, "평가 중에는 바꿀 수 없습니다.", "busy")
+        if any(hub.wiki.get("running") for hub in hubs.values()):
+            raise ApiError(409, "위키를 만드는 중에는 바꿀 수 없습니다.", "busy")
+        if any(hub.assist.get("running") for hub in hubs.values()):
+            raise ApiError(409, "AI가 위키를 쓰는 중에는 바꿀 수 없습니다.", "busy")
+
+    def testing() -> bool:
+        return test["running"]
 
     def new_ticket() -> str:
         """What stands in the address askdb opens itself: it signs in once, soon, so neither
@@ -544,7 +837,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
                 return HTMLResponse(NO_SESSION_PAGE, 403)
             return sign_in()
         if hmac.compare_digest(request.cookies.get(cookie, "").encode(), token.encode()):
-            return FileResponse(STATIC / "index.html")
+            # `/?table`: one wiki table in a window of its own (table.html); what it shows stays in the address's `#`
+            return FileResponse(STATIC / ("table.html" if "table" in request.query_params else "index.html"))
         return HTMLResponse(NO_SESSION_PAGE)
 
     def summary(root: Path) -> dict:
@@ -555,14 +849,89 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             count = 0
         state = warehouse_state(project)
         return {"id": nfc(root.name), "sources": count, "synced_at": state["synced_at"], "stale": state["stale"],
-                "busy": hub.busy if hub else None}
+                "busy": hub.busy if hub else None, **autosync.summary(project), **reports.summary(project),
+                **repo_watch.summary(project, hub)}
+
+    def data_status() -> dict:
+        setup = None
+        if maintenance["setup"]:
+            setup = {"state": place.state, "path": str(place.path), "how": place.how,
+                     "problem": place.detail.get("problem")}
+            previous = location.read()[0]["previous"]
+            if place.state == "missing" and previous and isinstance(previous.get("path"), str):
+                tomb = location.tombstone(Path(previous["path"])) or {}
+                if tomb.get("move") == previous.get("move"):
+                    setup["previous"] = previous["path"]  # the copy left by the move is still there
+            if place.state in ("moved", "lost", "incoming"):
+                pending = place.detail.get("move")
+                setup["to"] = place.detail.get("to") or (pending.get("to") if isinstance(pending, dict) else None)
+        return {"origin": place.origin, "first_run": first_run and not location.path().exists(),
+                "setup": setup, "boot": boot, "moving": maintenance["moving"]}
 
     @api
     async def status(request):
         _, _, ai = await blocking(backends.current)
-        names = listed()
-        found = sorted(p for p in workspace.iterdir() if is_project(p, names)) if workspace.is_dir() else []
-        return {"workspace": str(workspace), "projects": [summary(p) for p in found], "ai": ai, "version": __version__}
+        listed_projects = [] if maintenance["setup"] else [summary(p) for p in project_folders()]
+        return {"workspace": str(workspace), "projects": listed_projects, "ai": ai,
+                "version": __version__, "formats": extract.available(), "xlsx": xlsx.available(),
+                "data": data_status(),
+                **({"remote": control.remote} if control is not None and control.remote else {})}
+
+    def activity() -> list[dict]:
+        """What must end before the workspace may change (design §4.2). Read with no `await`, so
+        a caller that finds it empty and then sets `moving` or `closing` leaves no gap."""
+        found = []
+        asking = sum(len(hub.asks) for hub in hubs.values())
+        if asking:
+            found.append({"kind": "ask", "text": f"답변 중인 대화 {asking}개"})
+        for name, hub in sorted(hubs.items()):
+            if hub.sync["running"]:
+                found.append({"kind": "sync", "project": name, "text": f"동기화 중: {name}"})
+            if hub.backup.get("running"):
+                found.append({"kind": "backup", "project": name, "text": f"백업/복원 중: {name}"})
+            if hub.eval.get("running"):
+                found.append({"kind": "eval", "project": name, "text": f"평가/위키 만드는 중: {name}"})
+            if hub.wiki.get("running"):
+                found.append({"kind": "wiki", "project": name, "text": f"평가/위키 만드는 중: {name}"})
+        for hook in activity_hooks:  # the restore of `web_backup`
+            found.extend(hook())
+        # A repository job writes into the workspace, and a poll may start one.
+        polling = ctx.repo.get("poll")
+        if (polling is not None and not polling.done()) or repo_watch.job_running(ctx):
+            found.append({"kind": "repo", "text": "저장소 받는 중"})
+        if maintenance["uploads"]:
+            found.append({"kind": "upload", "text": "파일 올리는 중"})
+        if test["running"]:
+            found.append({"kind": "test", "text": "연결 테스트 중"})
+        return found
+
+    def stop_scheduler() -> list:
+        """Cancel the scheduler; the caller awaits what is returned before the first byte moves."""
+        stopping = [task for task in scheduler_task if not task.done()]
+        polling = ctx.repo.get("poll")
+        if polling is not None and not polling.done():  # it could still start a repository job
+            stopping.append(polling)
+        # an index of saved wiki pages writes the warehouse: it too is over before anything moves
+        stopping += [task for hub in hubs.values() for held in (hub.wiki_index, hub.wiki_text)   # and pictures
+                     if (task := held.get("task")) and not task.done()]
+        for task in stopping:
+            task.cancel()
+        return stopping
+
+    def start_scheduler() -> None:
+        """After a failed or cancelled move the same app goes on, and so does its clock."""
+        if place.usable and not any(not task.done() for task in scheduler_task):
+            scheduler_task.append(asyncio.create_task(run_scheduler(ctx)))
+
+    def restart() -> None:
+        """Ask `serve` for a fresh app (design §4.6). Callers have found `activity()` empty first.
+        Every route but the status answers 503 from here, the scheduler stops now, and the server
+        ends once the current answer has been sent."""
+        maintenance["closing"] = True
+        stop_scheduler()
+        again = getattr(app.state, "restart", None)
+        if again is not None:
+            asyncio.get_running_loop().call_later(0.2, again)
 
     @api
     async def create_project(request):
@@ -571,11 +940,31 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             raise ApiError(400, "프로젝트 이름은 영문·숫자·한글·_·- 로 1~64자여야 합니다.", "bad_name")
         if name.lower() in RESERVED:
             raise ApiError(400, "Windows에서 쓸 수 없는 이름입니다.", "bad_name")
+        if name.casefold() == backup.FOLDER.casefold():  # the folder of the backups
+            raise ApiError(400, "백업 폴더 이름은 프로젝트 이름으로 쓸 수 없습니다.", "bad_name")
         if os.path.lexists(workspace / name):
             raise ApiError(409, "같은 이름이 이미 있습니다.", "exists")
         workspace.mkdir(parents=True, exist_ok=True)
         await blocking(Project(workspace / name).init)
+        if first_run and not location.path().exists():  # the default was taken: no picker again (§2.1)
+            with contextlib.suppress(OSError):
+                await blocking(location.update, workspace=None, workspace_id=None)
         return {"id": name}, 201
+
+    def described_sources(project: Project) -> list[dict]:
+        """The sources of `project.yaml` with their category, a bundle's size, and whether git
+        can compare in them."""
+        cats = categories.load(project)
+        listed = []
+        for source in project.load()["sources"]:
+            item = {**source, "category": cats.sources.get(source["name"])}
+            if source.get("type") == "files":
+                with contextlib.suppress(Exception):  # a missing or odd folder: shown without a size
+                    item.update(uploads.usage(project, source))
+            elif sources.git_root(project, source) is not None:
+                item["git"] = True
+            listed.append(item)
+        return listed
 
     @api
     async def show_project(request):
@@ -584,51 +973,30 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         server = "mcp add askdb -- " + " ".join(map(osdep.quote, command))
         return {"id": name, "root": str(project.root), "overrides_path": str(project.overrides),
                 "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
-                "sources": project.load()["sources"], "warehouse": warehouse_state(project),
-                "busy": hub.busy, "sync": hub.sync}
-
-    @api
-    async def add_source(request):
-        _, project, hub = open_project(request)
-        data = await body(request)
-        kind, target = data.get("type"), string(data, "target", 1000)
-        if kind not in ("folder", "github", "site"):
-            raise ApiError(400, "type 은 folder, github, site 중 하나입니다.")
-        name = string(data, "name", 64, optional=True).strip() or None
-        include, exclude = patterns(data, "include"), patterns(data, "exclude")
-        verify = boolean(data, "verify", True)
-        max_pages = None
-        if kind == "site":
-            if include:
-                raise ApiError(400, "웹사이트에는 include 를 쓸 수 없습니다.")
-            max_pages = data.get("max_pages", 50)
-            if type(max_pages) is not int or not 1 <= max_pages <= 500:
-                raise ApiError(400, "max_pages 는 1에서 500 사이의 정수입니다.")
-        target = {"folder": folder_target, "github": github_target, "site": site_target}[kind](target)
-        async with hub.edit:
-            idle_for_edit(hub)
-            entry = await blocking(sources.add, project, target, name, exclude, include, verify=verify,
-                                   max_pages=max_pages)
-        return {"source": entry}, 201
-
-    @api
-    async def remove_source(request):
-        _, project, hub = open_project(request)
-        async with hub.edit:
-            idle_for_edit(hub)
-            return {"removed": await blocking(sources.remove, project, request.path_params["name"])}
+                "sources": await blocking(described_sources, project), "warehouse": warehouse_state(project),
+                "busy": hub.busy, "sync": hub.sync,
+                **({"newer_format": hub.version["newer_format"]} if hub.version.get("newer_format") else {})}
 
     @api
     async def start_sync(request):
         _, project, hub = open_project(request)
-        pull = boolean(await body(request), "pull", True)
+        data = await body(request)
+        pull, quick = boolean(data, "pull", True), boolean(data, "quick", False)
+        pull = pull and not quick
+        await autosync.make_way(hub)  # a manual sync replaces a running automatic one
+        await web_wiki.past_index(hub)
         # No await from here to the task: two requests cannot both pass the check.
         must_be_free(hub)
         if hub.edit.locked():  # a source or review change is still being written
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+        if hub.eval.get("running"):
+            raise ApiError(409, "평가 중입니다. 평가를 중지한 뒤 동기화하세요.", "busy")
+        if hub.wiki.get("running"):
+            raise ApiError(409, "위키 만들기를 중지한 뒤 동기화하세요.", "busy")
         if not project.load()["sources"]:
             raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
-        hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"))
+        hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"),
+                                  **({"quick": True} if quick else {}))
         hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
         return {}, 202
 
@@ -700,10 +1068,21 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             for hub in hubs.values() for other in hub.asks.values())
         return {"chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
                 "phases": ask.phases, "queries": ask.queries, "queued_at": ask.queued_at,
-                "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate}
+                "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
+                **({"attachments": ask.entry["attachments"]} if ask.entry.get("attachments") else {})}
 
     def timing_key(choice: backends.Choice) -> str:
-        return f"{choice.backend}|{choice.model or 'default'}"
+        """Whose past times estimate a question: the connection, the model and, when chosen, the level."""
+        return f"{choice.backend}|{choice.model or 'default'}" + (f"#{choice.variant}" if choice.variant else "")
+
+    def effective(choice: backends.Choice, node: dict) -> backends.Choice:
+        """What a question of this conversation runs with: its own model and level over the project's
+        default. The API connection takes neither."""
+        if (backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS  # settings only
+                or not (node.get("model") or node.get("effort"))):
+            return choice
+        return backends.Choice(choice.backend, node.get("model") or choice.model, choice.source,
+                               node.get("effort") or None)
 
     @api
     async def list_chats(request):
@@ -722,12 +1101,32 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         node = store.create(kind, parent, data.get("title"))
         return {"node": node, "rev": store.rev}, 201
 
+    async def check_picked(node: dict, data: dict) -> None:
+        """Refuse a model or level this connection cannot run. It may wait for the catalog."""
+        model = data["model"] if "model" in data else node.get("model")
+        effort = data["effort"] if "effort" in data else (
+            None if (model or None) != node.get("model") else node.get("effort"))
+        model, effort = model or None, effort or None
+        if model is None and effort is None:
+            return  # back to the default
+        cat = await backends.catalog()
+        problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
+        if problem:
+            raise ApiError(400, problem, "bad_choice")
+
+    @api
+    async def list_models(request):
+        return await backends.catalog(refresh=request.query_params.get("refresh") == "1")
+
     @api
     async def update_chat(request):
         _, _, _, store = open_store(request)
         node_id = path_id(request)
         data = await body(request)
-        node = store.update(node_id, **{key: data[key] for key in ("title", "parent", "pinned") if key in data})
+        keys = ("title", "parent", "pinned", "scope", "model", "effort")
+        if "model" in data or "effort" in data:
+            await check_picked(chat_node(store, node_id), data)
+        node = store.update(node_id, **{key: data[key] for key in keys if key in data})
         return {"node": node, "rev": store.rev}
 
     @api
@@ -743,23 +1142,57 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
 
     @api
     async def show_chat(request):
-        _, _, hub, store = open_store(request)
+        _, project, hub, store = open_store(request)
         cid = path_id(request)
         _, choice, _ = await blocking(backends.current)
         # No await from here on: the entries and the running item belong to one moment.
         node, ask = chat_node(store, cid), hub.asks.get(cid)
-        return {"node": node, "entries": store.entries(cid), "running": running_item(ask) if ask else None,
-                "estimate": store.estimate(timing_key(choice)) if choice.backend else None, "busy": hub.busy}
+        entries = wiki_chat.shown(project, store, cid, store.entries(cid))
+        return {"node": node, "entries": entries, "running": running_item(ask) if ask else None,
+                "estimate": store.estimate(timing_key(effective(choice, node))) if choice.backend else None,
+                "busy": hub.busy}
+
+    def ask_extra(project: Project, hub: Hub, node: dict, data: dict) -> tuple[object | None, dict]:
+        """What goes with a question besides its words: (`agent.Extra` or None, entry fields).
+
+        Each of `extra_hooks` is called as `fn(project, hub, node, data)` and returns
+        `(notes: list[str], only: list[str] | None, entry_fields: dict)`; nothing to add is
+        `([], None, {})`. `node` is the conversation and `data` the request body, in which
+        `diff` and `attachments` are already of the right shape. A hook may raise ApiError. It
+        is a plain function: nothing may be awaited between the checks of `ask` and its task.
+        `agent.Extra` is imported and made only when a hook gave notes or `only`."""
+        notes, only, fields = [], None, {}
+        for hook in extra_hooks:
+            added, narrowed, stored = hook(project, hub, node, data)
+            notes += added
+            only = only if narrowed is None else narrowed
+            fields.update(stored)
+        if not notes and only is None:
+            return None, fields
+        from .agent import Extra
+
+        return Extra(only=only, notes=notes), fields
 
     @api
     async def ask(request):
         _, project, hub, store = open_store(request)
         cid = path_id(request)
-        question = (await body(request)).get("question")
+        hub.last_ask = time.monotonic()
+        data = await body(request)
+        question = data.get("question")
         question = question.strip() if isinstance(question, str) else ""
         if not 1 <= len(question) <= 4000:
             raise ApiError(400, "질문은 1~4000자여야 합니다.")
-        _, choice, ai = await blocking(backends.current)
+        diff, attached = data.get("diff"), data.get("attachments")
+        if diff is not None and not (isinstance(diff, str) and DIFF_ID.fullmatch(diff)):
+            raise ApiError(400, "diff: 형식이 잘못되었습니다.")
+        if attached is not None and not (isinstance(attached, list) and len(attached) <= MAX_ATTACHMENTS
+                                         and all(isinstance(item, str) for item in attached)):
+            raise ApiError(400, f"attachments: 파일 경로 {MAX_ATTACHMENTS}개까지입니다.")
+        settings, choice, ai = await blocking(backends.current)
+        cat = await blocking(backends.cached_catalog, settings)  # never read here: a question does not wait for it
+        await autosync.yield_to_person(hub)  # an automatic sync gives way to a question
+        await web_wiki.past_index(hub)
         # No await from here to the task: two requests cannot both pass the checks.
         node = chat_node(store, cid)
         if hub.busy == "sync":
@@ -774,17 +1207,32 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
             raise ApiError(409, QUEUE_FULL, "queue_full")
         if not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
+        picked = effective(choice, node)
+        if picked is not choice:
+            problem = backends.check_choice(node.get("model"), node.get("effort"), cat)
+            if problem:
+                raise ApiError(409, problem, "bad_choice")
+            if picked.model != choice.model:  # its own connection test, not the default's
+                ai = backends.status_of(settings, picked)
+                if not ai["ready"] and ai["reason"] == backends.NO_PROOF:
+                    ai["reason"] = (f"{picked.model} 모델은 연결 테스트를 통과하지 않았습니다. "
+                                    "이 모델로 연결 테스트를 먼저 실행하세요.")
+        choice = picked
         if not ai["ready"]:
             raise ApiError(409, ai["reason"], "ai_not_ready")
         if node["count"] >= chats.MAX_ENTRIES:
             raise ApiError(409, chats.FULL, "too_long")
+        extra, fields = ask_extra(project, hub, node, data)  # may refuse: before anything is written
         store.name_from_question(cid, question)
         key = timing_key(choice)
         arrived[0] += 1
         item = Ask(uuid.uuid4().hex[:8], cid, question, arrived[0], key, store.estimate(key),
-                   None if choice.backend == "claude_api" else max(1, round(backends.time_limit())))
+                   None if choice.backend == "claude_api" or not backends.time_limit()
+                   else max(1, round(backends.time_limit())),
+                   extra=extra, entry=fields,
+                   attachments=list(dict.fromkeys(attached or [])))
         hub.asks[cid] = item
-        item.task = asyncio.create_task(run_ask(project, hub, item, choice, slots))
+        item.task = asyncio.create_task(run_ask(project, hub, item, choice, slots, answer_hooks))
         # A task cancelled before it first ran never entered its `try`.
         item.task.add_done_callback(
             lambda task: task.cancelled() and record(hub, item, choice, None, STOPPED, 0.0, None))
@@ -803,11 +1251,60 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         return {"cancelled": True}
 
     @api
+    async def cancel_all(request):
+        """Stop every question of the project, the queued ones too."""
+        _, _, hub, _ = open_store(request)
+        items = list(hub.asks.values())
+        for item in items:  # all before anything is awaited: a freed slot must not start a queued one
+            item.stop()
+        if items:
+            await asyncio.wait([item.task for item in items], timeout=10)
+        return {"cancelled": len(items)}
+
+    def with_sql(request: Request) -> bool:
+        """`sql=0`: the screen does not show SQL, so what is copied, downloaded or shown as slides leaves it out."""
+        return request.query_params.get("sql") != "0"
+
+    @api
     async def export_chat(request):
         _, _, _, store = open_store(request)
         cid = path_id(request)
         title = chat_node(store, cid)["title"]
-        return attachment(await blocking(store.export_markdown, cid), "text/markdown", f"{title}.md")
+        return attachment(await blocking(store.export_markdown, cid, with_sql(request)), "text/markdown", f"{title}.md")
+
+    @api
+    async def export_chat_xlsx(request):
+        _, _, _, store = open_store(request)
+        cid = path_id(request)
+        title = chat_node(store, cid)["title"]
+        needs_xlsx()
+        data = await blocking(lambda: xlsx.chat_file(store.entries(cid), with_sql(request)))
+        return attachment(data, xlsx.XLSX_TYPE, f"{file_stem(title)}.xlsx")
+
+    @api
+    async def copy_markdown(request):
+        """The Markdown of one exchange (`turn`), of the start through it (`turn` and `upto=1`), or of all."""
+        _, _, _, store = open_store(request)
+        cid = path_id(request)
+        title = chat_node(store, cid)["title"]
+        entries = await blocking(store.entries, cid)
+        query = request.query_params
+        turn = query.get("turn")
+        if turn is None:
+            return {"text": chats.markdown_of(title, entries, with_sql(request)), "turns": len(entries)}
+        if not (turn.isascii() and turn.isdigit() and len(turn) <= 6 and 1 <= int(turn) <= len(entries)):
+            raise ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
+        upto = query.get("upto") in ("1", "true")
+        picked = entries[:int(turn)] if upto else entries[int(turn) - 1:int(turn)]
+        return {"text": chats.markdown_of(title if upto else None, picked, with_sql(request)), "turns": len(picked)}
+
+    def needs_xlsx() -> None:
+        if not xlsx.available():
+            raise ApiError(501, xlsx.UNAVAILABLE, "unavailable")
+
+    def file_stem(text: str, fallback: str = "askdb") -> str:
+        """A file name made of a title or a question: short, without what a file system refuses."""
+        return re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", " ".join(str(text).split())).strip()[:60].strip() or fallback
 
     async def read_entry(request: Request) -> tuple[str, str, dict]:
         """(project id, conversation title, entry) of an `/entries/{eid}/` route."""
@@ -818,6 +1315,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
 
     async def make_deck(request: Request) -> tuple[str, str, dict]:
         name, title, entry = await read_entry(request)
+        if not with_sql(request):
+            entry = {**entry, "sql": None}  # no 근거 SQL slide
         try:
             deck = await blocking(slides.deck, entry, name, request.query_params.get("block", "auto"))
         except LookupError:
@@ -834,6 +1333,27 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         return attachment(await blocking(slides.to_pptx, deck, name), slides.PPTX_TYPE, f"{title}.pptx")
 
     @api
+    async def download_result(request):
+        """The result table of one answer, from what is stored: nothing the page sends is used."""
+        _, _, entry = await read_entry(request)
+        result = entry.get("result")
+        if not (isinstance(result, dict) and result.get("columns")):
+            raise ApiError(404, "이 답에는 결과 표가 없습니다.", "not_found")
+        needs_xlsx()
+        return attachment(await blocking(xlsx.table_file, result), xlsx.XLSX_TYPE,
+                          f"{file_stem(entry.get('question'))}.xlsx")
+
+    @api
+    async def download_answer(request):
+        """One answer as a workbook: the question and answer, its table, the SQL (unless `sql=0`) and 근거."""
+        _, _, entry = await read_entry(request)
+        if entry.get("error"):
+            raise ApiError(404, "내보낼 답이 없습니다.", "not_found")
+        needs_xlsx()
+        return attachment(await blocking(xlsx.chat_file, [entry], with_sql(request)), xlsx.XLSX_TYPE,
+                          f"{file_stem(entry.get('question'))}.xlsx")
+
+    @api
     async def preview(request):
         _, _, entry = await read_entry(request)
         found = [text for lang, text, _ in md.fences(str(entry.get("text") or "")) if lang == "html"]
@@ -843,6 +1363,19 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         if len(found[int(number)]) > MAX_HTML:
             raise ApiError(413, "HTML 블록이 너무 커서 미리 볼 수 없습니다.", "too_large")
         return Response(preview_page(found[int(number)]), media_type="text/html")
+
+    @api
+    async def draw(request):
+        _, _, entry = await read_entry(request)
+        found = [text for lang, text, _ in md.fences(str(entry.get("text") or "")) if lang == "svg"]
+        number = request.path_params["n"]
+        if not (number.isascii() and number.isdigit() and len(number) <= 6 and int(number) < len(found)):
+            raise ApiError(404, "SVG 블록을 그릴 수 없습니다.", "not_found")
+        if len(found[int(number)]) > MAX_HTML:
+            raise ApiError(413, "SVG 블록이 너무 커서 그릴 수 없습니다.", "too_large")
+        if not svg.safe(found[int(number)]):
+            raise ApiError(404, "SVG 블록을 그릴 수 없습니다.", "not_found")
+        return Response(svg.page(found[int(number)]), media_type="text/html")
 
     @api
     async def show_settings(request):
@@ -857,6 +1390,70 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         return await backends.overview()
+
+    @api
+    async def put_direct(request):
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            backends.update_settings({"direct": data})
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        return await backends.overview()
+
+    @api
+    async def put_direct_secret(request):
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            backends.set_direct_secret(data.get("secret"))  # the answer never carries it
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        return await backends.overview()
+
+    @api
+    async def delete_direct_secret(request):
+        no_ask_and_no_test()
+        backends.clear_direct_secret()
+        return await backends.overview()
+
+    @api
+    async def grant_direct_consent(request):
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            backends.grant_direct_consent(data.get("host"))
+        except ValueError as exc:
+            raise ApiError(409, str(exc), "stale") from None
+        return await backends.overview()
+
+    @api
+    async def app_consent(request):
+        data = await body(request)
+        no_ask_and_no_test()
+        name = data.get("backend")
+        if not isinstance(name, str):
+            raise ApiError(400, "backend: 문자열이어야 합니다.")
+        try:
+            if data.get("revoke") is True:
+                backends.revoke_app_consent(name)
+            else:
+                boxes = data.get("boxes") if isinstance(data.get("boxes"), dict) else {}
+                backends.grant_app_consent(name, data.get("login"), boxes)
+        except ValueError as exc:
+            raise ApiError(409, str(exc), "stale") from None
+        return await backends.overview()
+
+    @api
+    async def list_direct_models(request):
+        """The models the server lists, read with the stored key. Nothing is saved."""
+        section = (await blocking(backends.load_settings))[0]["direct"]
+        if problem := direct.problem(section, models=False):
+            raise ApiError(409, problem, "direct_not_ready")  # no address, another address's key, no consent
+        try:
+            return {"models": await asyncio.to_thread(direct.fetch_models, section)}
+        except direct.DirectError as exc:
+            raise ApiError(400, str(exc), "direct_error") from None
 
     async def run_test(choice: backends.Choice) -> None:
         try:
@@ -879,20 +1476,43 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         test["task"].cancel()
         await asyncio.wait([test["task"]], timeout=10)
 
+    async def test_model(request: Request) -> str | None:
+        """The model a test is asked for (the body is optional), after checking it against the catalog."""
+        raw = await request.body()
+        if not raw.strip():
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ApiError(400, "요청 본문이 JSON 객체가 아닙니다.")
+        model = data.get("model") or None
+        if model is None:
+            return None
+        cat = await backends.catalog()
+        problem = backends.check_choice(model, None, cat) if cat["supported"] else cat["reason"]
+        if problem:
+            raise ApiError(400, problem, "bad_choice")
+        return model
+
     @api
     async def start_test(request):
+        model = await test_model(request)
         _, choice, _ = await blocking(backends.current)
         no_ask_and_no_test()  # no await from here to the task
         if backends.BACKENDS.get(choice.backend) is None:
             raise ApiError(400, backends.CLI_ONLY)
-        test.update(running=True, steps=[], result=None, report=None, error=None)
+        if model:  # this model only: the saved default stays as it is
+            choice = backends.Choice(choice.backend, model, choice.source)
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=model)
         test["task"] = asyncio.create_task(run_test(choice))
         test["task"].add_done_callback(test_ended)
         return {}, 202
 
     @api
     async def show_test(request):
-        return {key: test[key] for key in ("running", "steps", "result", "report", "error")}
+        return {key: test[key] for key in ("running", "steps", "result", "report", "error", "model")}
 
     @api
     async def make_diagnosis(request):
@@ -903,8 +1523,9 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         if test["report"]:
             return {"text": test["report"]}
         _, choice, _ = await blocking(backends.current)
-        proof = await backends.prove(backends.Choice("opencode", choice.model if choice.backend == "opencode"
-                                                     else None, "auto"), model_run=False)
+        if choice.backend not in apps.ADAPTERS:
+            choice = backends.Choice("opencode", choice.model if choice.backend == "opencode" else None, "auto")
+        proof = await backends.prove(choice, model_run=False)
         return {"text": await backends.report(proof)}
 
     @api
@@ -916,13 +1537,35 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        if control is not None:
+            control.attach(app, asyncio.get_running_loop())
+        # Setup mode runs nothing: no workspace, so nothing to sync or back up.
+        scheduler = asyncio.create_task(run_scheduler(ctx) if place.usable else asyncio.sleep(0))
+        scheduler_task.append(scheduler)
+        for hook in startup_hooks if place.usable else ():
+            await hook()
         yield
+        for hook in shutdown_hooks:  # a running move: cancelled and waited for before anything else ends
+            await hook()
+        for task in scheduler_task:  # the first one, or the one started again after a failed move
+            task.cancel()
+        polling = ctx.repo.get("poll")
+        if polling is not None:  # with the scheduler, in this turn: neither can start a job after this
+            polling.cancel()
         asked = [item for hub in hubs.values() for item in hub.asks.values()]
         for item in asked:  # all before anything is awaited: a freed slot must not start a queued one
             item.stop()
+        jobs = [task for hub in hubs.values()
+                for task in (hub.eval.get("task"), hub.wiki.get("task"), hub.wiki_index.get("task"),
+                             hub.assist.get("task"), hub.wiki_text.get("task"))
+                if task is not None and not task.done()]  # evaluations and wiki builds
+        for task in jobs:
+            task.cancel()
+        await asyncio.wait(scheduler_task, timeout=10)  # before the syncs are ended: it starts them
         if test["running"]:
             await stop_test()
-        tasks = [item.task for item in asked]
+        await repo_watch.shutdown(ctx)  # the jobs and their git processes
+        tasks = [item.task for item in asked] + jobs
         for hub in hubs.values():
             if hub.proc is not None:
                 hub.sync["cancelled"] = True
@@ -932,6 +1575,8 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
                 tasks.append(hub.sync_task)
         if tasks:
             await asyncio.wait(tasks, timeout=10)
+        if control is not None:
+            control.detach()
 
     async def http_error(request, exc):
         return JSONResponse({"error": exc.detail, "code": "http"}, exc.status_code)
@@ -941,10 +1586,14 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
               Route("/api/status", status)]
     routes += [Route(path, handler, methods=[method]) for method, path, handler in (
         ("GET", "/api/settings", show_settings), ("PUT", "/api/settings", put_settings),
+        ("PUT", "/api/settings/direct", put_direct), ("PUT", "/api/settings/direct/secret", put_direct_secret),
+        ("DELETE", "/api/settings/direct/secret", delete_direct_secret),
+        ("POST", "/api/settings/direct/consent", grant_direct_consent),
+        ("POST", "/api/settings/app/consent", app_consent),
+        ("POST", "/api/settings/direct/models", list_direct_models),
         ("POST", "/api/settings/test", start_test), ("GET", "/api/settings/test", show_test),
         ("POST", "/api/settings/test/cancel", cancel_test), ("POST", "/api/doctor", make_diagnosis),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
-        ("POST", base + "/sources", add_source), ("DELETE", base + "/sources/{name}", remove_source),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
         ("GET", base + "/review", show_review), ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
@@ -952,13 +1601,40 @@ def create_app(workspace: Path, port: int, token: str) -> Starlette:
         ("GET", base + "/chats/search", search_chats),  # before "{cid}", which would take it
         ("GET", base + "/chats/{cid}", show_chat), ("PATCH", base + "/chats/{cid}", update_chat),
         ("DELETE", base + "/chats/{cid}", delete_chat), ("POST", base + "/chats/{cid}/ask", ask),
+        ("POST", base + "/chats/cancel-all", cancel_all), ("GET", "/api/models", list_models),
         ("POST", base + "/chats/{cid}/cancel", cancel_ask), ("GET", base + "/chats/{cid}/export.md", export_chat),
+        ("GET", base + "/chats/{cid}/export.xlsx", export_chat_xlsx),
+        ("GET", base + "/chats/{cid}/markdown", copy_markdown),
+        ("GET", base + "/chats/{cid}/entries/{eid}/result.xlsx", download_result),
+        ("GET", base + "/chats/{cid}/entries/{eid}/answer.xlsx", download_answer),
         ("GET", base + "/chats/{cid}/entries/{eid}/deck", show_deck),
         ("GET", base + "/chats/{cid}/entries/{eid}/deck.pptx", download_deck),
-        ("GET", base + "/chats/{cid}/entries/{eid}/html/{n}", preview))]
+        ("GET", base + "/chats/{cid}/entries/{eid}/html/{n}", preview),
+        ("GET", base + "/chats/{cid}/entries/{eid}/svg/{n}", draw))]
+    ctx = Context(
+        open_project=open_project, open_store=open_store, path_id=path_id, chat_node=chat_node,
+        hubs=hubs, workspace=workspace, slots=slots, limit=limit, base=base,
+        api=api, body=body, blocking=blocking, string=string, boolean=boolean, patterns=patterns,
+        folder_target=folder_target, github_target=github_target, site_target=site_target,
+        ApiError=ApiError, must_be_free=must_be_free, idle_for_edit=idle_for_edit,
+        extra_hooks=extra_hooks, answer_hooks=answer_hooks,
+        open_named=open_named, project_names=project_names, run_sync=run_sync, new_sync_state=new_sync_state,
+        answer=answer, testing=testing, warehouse_state=warehouse_state, sync_command=sync_command,
+        place=place, maintenance=maintenance, activity=activity, activity_hooks=activity_hooks,
+        shutdown_hooks=shutdown_hooks, startup_hooks=startup_hooks, app_state=app_state, control=control,
+        restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment,
+        scheduler_task=scheduler_task, repo={"poll": None})
+    for module in (web_chats, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
+                    web_wiki, web_wiki_tree, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
+                    web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more):
+        routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
-                    middleware=[Middleware(Guard, port=port, token=token)])
-    app.state.hubs, app.state.new_ticket = hubs, new_ticket
+                    middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control)])
+    app.state.hubs, app.state.new_ticket, app.state.place, app.state.ctx = hubs, new_ticket, place, ctx
+    app.state.activity = activity
+    for name, value in app_state.items():
+        setattr(app.state, name, value)
+    app.state.restart = None  # set by `serve`: ends this app so that the next one starts
     return app
 
 
@@ -974,6 +1650,20 @@ def listen(port: int) -> socket.socket:
         sock.listen(128)
         return sock
     raise SystemExit(f"포트 {port}~{port + 10} 이 모두 사용 중입니다. --port 로 지정하세요.")
+
+
+def listen_unix(path: str) -> socket.socket:
+    """A socket only this account can open. The caller has made the folder private and removed a
+    socket a dead server left behind."""
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.bind(path)
+        os.chmod(path, 0o600)
+        sock.listen(128)
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
 
 def open_ui(url: str, window: str) -> None:
@@ -993,20 +1683,132 @@ def open_ui(url: str, window: str) -> None:
     webbrowser.open(url)
 
 
-def serve(workspace: Path, port: int = 8765, open_browser: bool = True, window: str = "browser") -> None:
-    workspace = Path(workspace).expanduser().resolve()
-    if (workspace / "project.yaml").exists():
-        raise SystemExit("프로젝트 폴더가 아니라 그 상위 폴더(작업 공간)를 지정하세요.")
+def recover_moves() -> dict | None:
+    """Finish or ask about a move a crash interrupted (design §4.5), before the place is resolved.
+    None, or what the setup screen must ask (`move.recover`)."""
+    from . import move
+
+    return move.recover()
+
+
+def start_place(argument: Path | None) -> location.Place:
+    """Resolve where the projects are, and make a usable place real (folder 0700, marker)."""
+    try:
+        pending = recover_moves()
+    except location.Held:  # a move is running in another askdb: that one is the place to look
+        raise SystemExit("다른 askdb가 저장 위치를 옮기는 중입니다. 그 창을 쓰거나 끝난 뒤 다시 실행하세요.") from None
+    except Exception as exc:  # the setting or a marker cannot be written: say so, do not crash every start
+        trouble = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+        place = location.resolve(argument, osdep.frozen())
+        return location.Place(place.path, place.origin, "unusable", None,
+                              {"problem": f"끝나지 않은 옮기기를 정리하지 못했습니다: {trouble}"})
+    place = location.resolve(argument, osdep.frozen())
+    if pending:  # an unfinished move outranks whatever the setting says: one question first
+        place = location.Place(Path(pending["path"]), place.origin, pending["state"], None,
+                               {"to": pending.get("to"), "move": pending["move"]})
+    if place.usable:
+        try:
+            place = location.prepare(place)
+        except OSError as exc:  # a read-only disk, a folder without permission
+            place = location.Place(place.path, place.origin, "unusable", None,
+                                   {"problem": f"이 폴더에 쓸 수 없습니다 ({exc.strerror or type(exc).__name__})."})
+    if not place.usable and place.origin == "cli":  # a script must not hang on a question nobody sees
+        raise SystemExit(place.detail.get("problem") or SETUP_TEXT.get(place.state, NO_WORKSPACE).format(**{
+            "to": place.detail.get("to") or ""}))
+    return place
+
+
+SETUP_TEXT = {"missing": "폴더가 없습니다. 디스크가 연결되어 있는지 확인하세요.",
+              "mismatch": "같은 경로에 다른 폴더가 있습니다. 다른 디스크가 연결된 것일 수 있습니다.",
+              "moved": "이 폴더는 {to} 로 옮겨졌습니다.", "incoming": "옮기다가 끝나지 않은 폴더입니다.",
+              "lost": "옮긴 위치를 찾을 수 없습니다."}
+
+
+def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, window: str = "browser",
+          control=None) -> None:
+    """Resolve the place, hold its lock, and serve; a request may ask for a fresh app on another
+    place (design §4.6): then the same socket, port and token serve the next one.
+
+    With `control` (the desktop app's child or the remote daemon, design-desktop-app §2) nothing is
+    printed that signs anyone in: the caller gets one-use tickets instead."""
     chosen = os.environ.get("ASKDB_WINDOW", "").strip().lower()
     window = chosen if chosen in ("app", "browser") else window
-    sock = listen(port)
-    port, token = sock.getsockname()[1], secrets.token_urlsafe(32)
-    app = create_app(workspace, port, token)
+
+    def refuse(code: str, message: str):
+        if control is not None:
+            control.fail(code, message)
+        return SystemExit(message)
+
+    try:
+        place = start_place(workspace)
+    except SystemExit as exc:
+        raise refuse("unusable_place", str(exc.code)) from None
+    held = None
+    if place.usable:
+        try:
+            held = location.hold(place.path)
+        except location.Held as exc:
+            raise refuse("held", exc.message) from None
+        except OSError as exc:
+            place = location.Place(place.path, place.origin, "unusable", None,
+                                   {"problem": f"이 폴더에 쓸 수 없습니다 ({exc.strerror or type(exc).__name__})."})
+    token = secrets.token_urlsafe(32)
+    if control is not None and control.socket_path:
+        sock, port = listen_unix(control.socket_path), 0
+    else:
+        sock = listen(port)
+        port = sock.getsockname()[1]
+    if control is not None:
+        control.port, control.data = port, str(place.path)
+        control.start()
     address = f"http://127.0.0.1:{port}/"
-    print(f"askdb 웹: {address}?token={token}\n종료: Ctrl+C", flush=True)
-    if open_browser:
-        open_ui(f"{address}?ticket={app.state.new_ticket()}", window)
-    # No `reload` or `workers`: with them uvicorn's loop on Windows cannot start child processes.
-    config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
-    with contextlib.suppress(KeyboardInterrupt):  # uvicorn re-raises Ctrl+C after shutting down
-        uvicorn.Server(config).run(sockets=[sock])
+    first = True
+    try:
+        while True:
+            if held is not None:  # the port, now that it is known
+                with contextlib.suppress(OSError):
+                    held.seek(0)
+                    held.write(b"\n" + json.dumps({"pid": os.getpid(), "port": port}).encode("utf-8"))
+                    held.truncate()
+                    held.flush()
+            app = create_app(place, port, token, control)
+            if place.origin != "cli" or not first:  # a folder typed on the command line is known already
+                print(f"프로젝트 저장 위치: {place.path} ({place.how})", flush=True)
+            if first and control is None:
+                print(f"askdb 웹: {address}?token={token}\n종료: Ctrl+C", flush=True)
+                if open_browser:
+                    open_ui(f"{address}?ticket={app.state.new_ticket()}", window)
+                first = False
+            # No `reload` or `workers`: with them uvicorn's loop on Windows cannot start child processes.
+            config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
+            server = uvicorn.Server(config)
+            again = []
+
+            def restart(server=server, again=again) -> None:
+                again.append(True)
+                server.should_exit = True
+            app.state.restart = restart
+            if control is not None:
+                control.server, control.data = server, str(place.path)
+                if control.stopping:
+                    break
+            with contextlib.suppress(KeyboardInterrupt):  # uvicorn re-raises Ctrl+C after shutting down
+                server.run(sockets=[sock.dup()])  # uvicorn closes the socket it is given
+            if not again or control is not None and control.stopping:
+                break
+            if held is not None:
+                location.release(held)
+                held = None
+            place = start_place(None if place.origin != "cli" else place.path)
+            if place.usable:
+                try:
+                    held = location.hold(place.path, port)
+                except location.Held as exc:  # another askdb opened it meanwhile: say so on the page
+                    place = location.Place(place.path, place.origin, "unusable", place.id, {"problem": exc.message})
+                except OSError as exc:
+                    place = location.Place(place.path, place.origin, "unusable", place.id,
+                                           {"problem": f"이 폴더에 쓸 수 없습니다 ({exc.strerror or type(exc).__name__})."})
+    finally:
+        if held is not None:
+            location.release(held)
+        sock.close()

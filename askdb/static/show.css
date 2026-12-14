@@ -1,0 +1,37 @@
+/* Diff, photo, video and link cards of an answer (design §5.5). Tokens come from app.css. */
+.show-group{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0;margin:0}
+.show-guess{margin:0;font:var(--f-meta);color:var(--ink2)}
+.show-card{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;margin:0;text-align:left}
+.show-name{min-width:0;flex:1 1 200px;overflow-wrap:anywhere;color:var(--ink2)}
+
+/* Photos and videos: a frame (--bg-sunken, r 8) that keeps 16:9 until the picture is there, and a caption row. */
+.show-media{padding:0}
+.show-frame{display:flex;justify-content:center;min-width:0;aspect-ratio:16/9;background:var(--bg-sunken);border-radius:var(--r-2);overflow:clip}
+.show-frame.ready{aspect-ratio:auto}
+.show-img,.show-video{display:block;max-width:100%;max-height:480px;object-fit:contain}
+.show-video{width:100%;background:var(--bg-sunken)}
+.show-fail{display:grid;place-items:center;width:100%;padding:var(--sp-4);margin:0;font:var(--f-meta);text-align:center}
+.show-cap{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0}
+.show-cap .show-name{font:var(--f-code);color:var(--ink2)}
+.show-zoom{width:min(96vw,1200px);max-width:calc(100% - 16px);max-height:calc(100% - 16px);padding:0;border:1px solid var(--line);border-radius:var(--r-4);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3);overflow:hidden}
+.show-zoom[open]{display:flex;flex-direction:column}
+.show-zoom-head{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line)}
+.show-zoom-body{display:flex;justify-content:center;align-items:center;min-height:0;overflow:auto;padding:var(--sp-2)}
+.show-zoom-img{display:block;max-width:100%;max-height:calc(100vh - 120px);max-height:calc(100dvh - 120px);object-fit:contain}
+
+/* Files and links: one row card (--bg-raised, 12 16). */
+.show-file,.show-link{padding:var(--sp-3) var(--sp-4)}
+.show-file{flex-direction:row;flex-wrap:wrap;align-items:center}
+.show-file .icon{flex:none;width:16px;height:16px;color:var(--ink2)}
+.show-linkhead{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
+.show-linkhead .icon{flex:none;width:16px;height:16px;color:var(--ink2)}
+.show-host{flex:1 1 160px;min-width:0;overflow-wrap:anywhere;font:700 14px/22px var(--mono)}
+.show-actions{flex:none}
+.show-url{margin:0;overflow-wrap:anywhere;word-break:break-all;color:var(--ink2)}
+/* Where the address comes from: inside the registered sources it is quiet; outside it is --warn, bold, with the
+   warning glyph and the words 외부 주소. */
+.show-from{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;font:var(--f-meta);color:var(--ink3)}
+.show-from.outside{color:var(--warn);font-weight:700}
+.show-from .icon{margin-top:3px;flex:none}
+.show-line{margin:0;overflow-wrap:anywhere}
+.show-message{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}

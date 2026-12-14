@@ -15,7 +15,7 @@ import math
 import re
 import unicodedata
 
-from . import md
+from . import cite, md
 
 MAX_SLIDES = 40
 MAX_BULLETS = 7
@@ -393,10 +393,10 @@ def from_entry(entry: dict, project_id: str) -> dict:
     slides = [{"title": question, "kind": "title",
                "subtitle": " · ".join(p for p in (date, str(project_id)) if p), "blocks": []}]
     sections: list[tuple[str, list]] = [("요약", [])]
-    for block in md.blocks(str(entry.get("text") or "")):
+    for block in md.blocks(cite.strip(str(entry.get("text") or ""))):  # no [n] on a slide
         if block["type"] == "heading" and block["level"] <= 2 and block["text"]:
             sections.append((block["text"], []))
-        elif not (block["type"] == "code" and block["lang"] in ("html", "slides")):
+        elif not (block["type"] == "code" and block["lang"] in ("html", "slides", "show")):
             sections[-1][1].extend(_convert(block, 300, True))
     for title, found in sections:
         slides += _fit(title, found)
@@ -423,7 +423,7 @@ def deck(entry: dict, project_id: str, block: str | int = "auto") -> dict:
     found = [body for lang, body, _ in md.fences(str(entry.get("text") or "")) if lang == "slides"]
     if type(block) is not int or not 0 <= block < len(found):
         raise LookupError(f"슬라이드 블록이 없습니다: {block}")
-    return from_block(found[block], entry)
+    return from_block(cite.strip(found[block]), entry)
 
 
 # ---- .pptx -----------------------------------------------------------------------------------

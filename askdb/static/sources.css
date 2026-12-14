@@ -1,0 +1,224 @@
+/* --- 자료 › 등록 (design §6.2): page title block, sync line, categories, rows without cards, add dialog, upload ------ */
+
+#v-sources{container:view/inline-size}
+
+/* the 48 px bar of the three 자료 views holds the segment only; its title is the page's own block */
+.seghead .seg{flex:none}
+/* the track on the header surface keeps a hairline: --bg-sunken alone is too near the page in the dark theme */
+.viewhead .seg{background:var(--bg-sunken);box-shadow:inset 0 0 0 1px var(--line-btn)}
+.viewhead .seg :is(input:checked+span,>a[aria-current]:not([aria-current=false])){background:var(--bg-raised)}
+/* One left edge (design 4.9): on the page views (등록, 비교, 기준) the segment starts where the centred 960 column
+   starts. The bar reserves the same scroll-bar gutter as the page under it; the spacer is half of what is left of the
+   bar's width after the 960 column (nothing when the column fills it). */
+:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-review,#v-evals)>.viewhead{overflow-y:auto;scrollbar-gutter:stable}
+:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-review,#v-evals)>.viewhead::before{content:"";flex:0 0 max(0px,calc((100% - 960px) / 2));margin-right:calc(-1 * var(--sp-2))}
+#v-sources>.scroll{scrollbar-gutter:stable}
+/* the page title block starts at one height on every page view (the same on a phone, as 기준) */
+:root[data-mode=app] :is(#v-sources,#v-diff)>.scroll{padding-top:var(--sp-4)}
+@media (max-width:599px){:root[data-mode=app] .seghead .seg{flex:1}}
+
+.pagehead{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:var(--sp-3) var(--sp-4)}
+.pagehead-text{flex:1 1 320px;min-width:0}
+.pagehead h1{font:var(--f-h2)}
+.pagehead .help{margin-top:var(--sp-1);text-wrap:balance}
+.pagehead>.actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+@media (max-width:599px){:root[data-mode=app] .pagehead>.actions{flex:1 1 100%}}
+@media (max-width:599px){:root[data-mode=app] .pagehead>.actions>.btn{flex:1}}
+
+/* the sync line: glyph, 14/700 sentence, counts; the automatic sync at the right */
+.syncline-box:empty{display:none}
+.syncline{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-4);padding-bottom:var(--sp-3);border-bottom:1px solid var(--line)}
+.syncline-text{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);min-width:0;flex:1 1 320px}
+.syncline-text>.icon{align-self:center;flex:none;width:16px;height:16px}
+.syncline-text>.icon.good{color:var(--good)}
+.syncline-text>.icon.warn{color:var(--warn)}
+.syncline b.title{font:var(--f-ui);font-weight:700}
+.syncline .small{min-width:0}
+.syncline>.btn{flex:none}
+
+/* the running card and the result of a sync */
+.sync{display:flex;flex-direction:column;gap:var(--sp-2);flex:none}
+.sync .head{display:flex;align-items:center;gap:var(--sp-3)}
+.sync .head>.spin{color:var(--info)}
+.sync b.title{display:block;font:var(--f-ui);font-weight:700}
+.sync .sync-detail{overflow-wrap:anywhere}
+/* one line of a fixed height, so that nothing moves when the name changes or goes */
+.sync-item{height:1.5em;max-width:100%;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;transition:opacity .4s}
+.sync-item.gone{opacity:0}
+.sync-item>span{animation:sync-item .25s ease-out}
+@keyframes sync-item{from{opacity:0}}
+.sync pre{margin:0}
+.stats{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.options{position:relative}
+.options>summary{width:auto;padding:0 var(--sp-2);min-height:var(--ctl)}
+.options .panel{position:absolute;right:0;top:100%;z-index:var(--z-pop);width:max-content;max-width:min(320px,80vw);padding:var(--sp-2) var(--sp-3);background:var(--bg-raised);box-shadow:var(--e-2)}
+.section-title{font:var(--f-h3);margin-top:var(--sp-3)}
+.skipfilter{max-width:260px;margin-bottom:var(--sp-2)}
+
+/* the automatic sync: a card opened from the sync line */
+.autocard{margin-top:var(--sp-1)}
+.autocard .section-title{margin-top:0}
+.autoform{align-items:flex-end}
+.autoform .field{min-width:160px}
+.autoruns{list-style:none;margin:0;padding:var(--sp-1) var(--sp-4);max-height:calc(var(--cell) * 6)}
+.autoruns:focus-visible{outline-offset:-2px}
+.autoruns li{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);min-height:var(--cell);padding:var(--sp-1) 0;border-top:1px solid var(--line)}
+.autoruns li:first-child{border-top:0}
+.autotime{flex:none;min-width:calc(var(--sp-10) + var(--sp-8))}
+.autowhy{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+
+/* --- two panes: categories and the list ---------------------------------------------------------------- */
+.src-page{max-width:960px;margin-inline:auto;gap:var(--sp-4)}  /* one centred column, as 기준 and 설정 */
+.src-page>:empty{display:none}
+.src-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:var(--sp-6);align-items:start}
+.src-layout.bare{grid-template-columns:minmax(0,1fr)}
+.src-side{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;position:sticky;top:0}
+.src-side[hidden]{display:none}
+.src-layout.pn-away{grid-template-columns:minmax(0,1fr)}
+/* 검색 and the 분류 tree while they stand in the sidebar */
+.pn .src-side{position:static;flex:1;min-height:0;overflow:auto;padding:var(--sp-2)}
+.pn .src-side>*{flex:none}
+.src-main{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.src-left{gap:var(--sp-2)}
+.cat-tree{display:flex;flex-direction:column;gap:1px}
+.cat-row{position:relative;display:flex;align-items:center;gap:var(--sp-1);min-height:var(--row);padding:0 var(--sp-3) 0 0;border-radius:var(--r-1);font:var(--f-ui);cursor:pointer;user-select:none;-webkit-user-select:none}
+.cat-row.cat-d2{padding-left:var(--sp-4)}
+.cat-row.cat-d3{padding-left:var(--sp-7)}
+.cat-row:hover{background:var(--bg-sunken)}
+.cat-row:active{background:var(--bg-press)}
+.cat-row[aria-selected=true]{background:var(--accent-soft);color:var(--accent-ink);font-weight:700}
+.cat-row:focus-visible{outline-offset:-2px}
+.cat-row.cat-drop{outline:2px solid var(--focus);outline-offset:-2px;background:var(--accent-soft)}
+.cat-chev{flex:none;width:var(--sp-4);height:var(--sp-4);display:grid;place-items:center}
+.cat-chev .icon{width:14px;height:14px;color:var(--ink3)}
+.cat-row[aria-expanded=true] .cat-chev .icon{rotate:90deg}
+.cat-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.cat-n{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.cat-row[aria-selected=true] .cat-n,.cat-row[aria-selected=true] .cat-more{color:var(--accent-ink)}
+.cat-more{flex:none;width:var(--ctl-sm);height:var(--ctl-sm);display:grid;place-items:center;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2)}
+/* the count sits at the right padding of the pane; the menu button takes its place on hover and focus */
+span.cat-more{display:none}
+button.cat-more{position:absolute;right:var(--sp-1);top:50%;translate:0 -50%;opacity:0;transition:opacity var(--t-1) var(--ease)}
+.cat-row:is(:hover,:focus-within):has(button.cat-more) .cat-n,.cat-row:has(button.cat-more[aria-expanded=true]) .cat-n{visibility:hidden}
+button.cat-more .icon{width:16px;height:16px}
+button.cat-more:hover{background:var(--bg-press)}
+.cat-row:hover button.cat-more,.cat-row:focus-within button.cat-more,button.cat-more[aria-expanded=true]{opacity:1}
+.cat-new{align-self:flex-start}
+.cat-narrow{display:none}
+:root[data-mode=app] .src-layout{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
+:root[data-mode=app] .src-side{position:static}
+:root[data-mode=app] .cat-tree{display:none}
+:root[data-mode=app] .cat-narrow{display:flex;flex-direction:row;align-items:center}
+/* the second pane stacks above the list below 900 px of the main area, not of the window */
+@container view (max-width:899px){
+  .src-layout{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
+  .src-side{position:static}
+  .cat-tree{display:none}
+  .cat-narrow{display:flex;flex-direction:row;align-items:center}
+}
+
+/* --- the list: no cards ---------------------------------------------------------------------------------- */
+.src-list{container-type:inline-size;min-width:0}
+.src-group+.src-group{margin-top:var(--sp-6)}
+.src-path{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);padding-bottom:var(--sp-2);border-bottom:1px solid var(--line-btn);font:var(--f-meta);font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+.src-count{font:var(--f-meta);color:var(--ink2)}
+.src-none{padding:var(--sp-4) 0}
+
+.src{--src-h:calc(var(--sp-9) + var(--sp-2));position:relative;isolation:isolate;display:grid;grid-template-columns:var(--ico) minmax(0,1fr) auto auto var(--ctl-sm);align-items:start;column-gap:var(--sp-3);min-height:var(--src-h);padding:var(--sp-2) 0;border-bottom:1px solid var(--line)}
+/* the hover and the focus of a row reach beyond its rules, so that the left edge stays single */
+.src::before{content:"";position:absolute;inset:0 calc(-1 * var(--sp-3));z-index:-1;border-radius:var(--r-2);background:transparent;transition:background-color var(--t-1) var(--ease)}
+.src:hover::before{background:var(--bg-sunken)}
+.src:focus-within::before{background:var(--bg-sunken)}
+.src .tile{display:grid;place-items:center;padding-top:2px;color:var(--ink2)}
+.src .tile .icon{width:var(--ico);height:var(--ico)}
+.src .body{min-width:0;display:flex;flex-direction:column;gap:0}
+.src-name{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);min-width:0}
+.src .name{font:var(--f-title);overflow-wrap:anywhere}
+.src .kind{font:var(--f-meta);color:var(--ink2)}
+.src-target{color:var(--ink2);overflow-wrap:anywhere}
+.src .meta{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin-top:var(--sp-1)}
+.src .meta:empty{display:none}
+.src-right{display:flex;flex-direction:column;align-items:flex-end;align-self:center;min-width:0;text-align:right;font:var(--f-meta);white-space:nowrap}
+.src-right:empty{display:none}
+.src-counts{color:var(--ink)}
+.src-counts:empty{min-height:1lh}  /* no counts: the sync time stays on the second line */
+.src-time{color:var(--ink3)}
+.src-state{display:flex;align-items:center;align-self:center;grid-column:4}
+.src-state .chip .spin{width:12px;height:12px;border-width:2px}
+.src>.btn.src-more{grid-column:5;justify-self:end;align-self:center}
+.src>.src-extra{grid-column:1/-1;min-width:0;margin-top:var(--sp-2)}
+.src-extra{padding-left:calc(var(--ico) + var(--sp-3))}
+.src.updrop{outline:2px dashed var(--focus);outline-offset:-2px;border-radius:var(--r-2)}
+/* the right block has no room beside the name: it goes under the name, at the left */
+@container (max-width:560px){
+  .src{grid-template-columns:var(--ico) minmax(0,1fr) var(--ctl-sm);row-gap:var(--sp-1)}
+  .src-right{grid-column:2;grid-row:2;align-self:start;flex-direction:row;flex-wrap:wrap;gap:0 var(--sp-2);align-items:baseline;text-align:left}
+  .src-counts:empty{display:none}
+  .src-state{grid-column:2;grid-row:3;align-self:start}
+  .src>.btn.src-more{grid-column:3;grid-row:1}
+}
+:root[data-mode=app] .src{padding:var(--sp-3) 0}
+/* under 600 px the right block goes under the name; from 600 up it stays at the right with the state chip */
+@media (max-width:599px){
+  :root[data-mode=app] .src{grid-template-columns:var(--ico) minmax(0,1fr) var(--ctl-sm);row-gap:var(--sp-1)}
+  :root[data-mode=app] .src-right{grid-column:2;grid-row:2;align-self:start;flex-direction:row;flex-wrap:wrap;gap:0 var(--sp-2);align-items:baseline;text-align:left}
+  :root[data-mode=app] .src-counts:empty{display:none}
+  :root[data-mode=app] .src-state{grid-column:2;grid-row:3;align-self:start}
+  :root[data-mode=app] .src>.btn.src-more{grid-column:3;grid-row:1}
+}
+/* compact density: one line per source (name · path · counts · state) */
+:root[data-density=compact]:not([data-mode=app]) .src{--src-h:var(--row);align-items:center;padding:var(--sp-1) 0}
+:root[data-density=compact]:not([data-mode=app]) .src .body{flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-3)}
+:root[data-density=compact]:not([data-mode=app]) .src .src-target{flex:1 1 160px;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+:root[data-density=compact]:not([data-mode=app]) .src-time{display:none}
+:root[data-density=compact]:not([data-mode=app]) .src>.btn.src-more{margin-top:0;align-self:center}
+
+.options>.panel .check{min-height:var(--row)}
+.src-extra .row{gap:var(--sp-3)}
+.src-extra details{margin-top:var(--sp-1)}
+
+/* the kinds of a new source: rows, then the form of the one chosen */
+.kindlist{display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.kindrow{display:flex;align-items:center;gap:var(--sp-3);width:100%;min-height:var(--sp-9);padding:var(--sp-2) var(--sp-2);border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);text-align:left}
+.kindrow:hover{background:var(--bg-sunken)}
+.kindrow:active{background:var(--bg-press)}
+.kindrow:focus-visible{outline-offset:-2px;border-radius:var(--r-2)}
+.kindrow>.icon{flex:none;width:var(--ico);height:var(--ico);color:var(--ink2)}
+.kindrow>.icon:last-child{width:14px;height:14px;color:var(--ink3)}
+.kindrow .grow{display:flex;flex-direction:column}
+.kindrow b{font:var(--f-ui);font-weight:700}
+.kindhead{display:flex;align-items:center;gap:var(--sp-2)}
+.kindname{font:var(--f-title)}
+.picker textarea{width:100%;padding:var(--sp-2);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--bg-raised);font:var(--f-code);resize:vertical;white-space:pre;word-break:normal;overflow-wrap:normal}
+
+/* moving a source to a category */
+.cat-picker{display:flex;flex-direction:column;max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:var(--r-3);padding:var(--sp-1)}
+.cat-pick{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:var(--row);padding:0 var(--sp-2);border-radius:var(--r-1);font:var(--f-ui);cursor:pointer}
+.cat-pick.cat-d2{padding-left:var(--sp-6)}
+.cat-pick.cat-d3{padding-left:var(--sp-8)}
+.cat-pick:hover{background:var(--bg-sunken)}
+.cat-pick:has(input:checked){background:var(--accent-soft);color:var(--accent-ink)}
+.cat-pick:has(input:disabled){opacity:.45;cursor:default;background:transparent}
+.cat-pick input{flex:none;margin:0;accent-color:var(--accent-fill)}
+.cat-pick span{min-width:0;overflow-wrap:anywhere}
+
+/* --- upload: drop zone, staged, refused, job rows ----------------------------------------------------------- */
+.upzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-3);min-height:120px;padding:var(--sp-4);border:1px dashed var(--line-strong);border-radius:var(--r-3);background:var(--bg-subtle);text-align:center}
+.upzone-text{font:var(--f-ui);color:var(--ink2)}
+.upzone-buttons{justify-content:center}
+.updrop{outline:2px dashed var(--focus);outline-offset:-2px;background:var(--accent-soft)}
+.upzone.updrop{outline:0;border-color:var(--focus);background:var(--accent-soft)}
+.upstaged:empty{display:none}
+.upstaged{display:flex;flex-direction:column;gap:var(--sp-2)}
+.upsum{justify-content:space-between}
+.upnames{display:block;overflow-wrap:anywhere}
+.upjob{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-subtle);font:var(--f-ui)}
+.upjob b{font:var(--f-ui);font-weight:700}
+.upjob p:empty{display:none}
+.uprefused,.upfiles{list-style:none;margin:0;padding:0;max-height:240px;overflow:auto;font:var(--f-meta);overflow-wrap:anywhere}
+.uprefused li{padding:var(--sp-1) 0}
+.upfiles{border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.upfiles li{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--row);padding:var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);border-top:1px solid var(--line)}
+.upfiles li:first-child{border-top:0}
+.upfiles li>.grow{display:flex;flex-direction:column}
+.upstagedlist li>.mono{overflow-wrap:anywhere}

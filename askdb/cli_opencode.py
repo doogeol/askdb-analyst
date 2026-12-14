@@ -21,6 +21,7 @@ TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report)$")  # askdb's tools as OpenCo
 PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
 MARKS = "●○✓✗✔✘⚠*-• \t"
 MODEL_LINE = re.compile(r"[A-Za-z0-9._:@-]+/[A-Za-z0-9._:/@-]+")
+VARIANT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")
 SERVER_PASSWORD = "OPENCODE_PASSWORD"  # the private server accepts only who knows it
 LISTENING = re.compile(r"listening on (http://127\.0\.0\.1:\d+)")
 
@@ -51,6 +52,64 @@ def parse_models(text: str) -> list[str]:
     # `opencode/...` are OpenCode's own hosted models; the layer refuses them.
     return list(dict.fromkeys(line for line in found
                               if MODEL_LINE.fullmatch(line) and not line.startswith("opencode/")))[:500]
+
+
+def catalog_args() -> list[str]:
+    """The models with their variants. The JSON holds provider settings, apiKey among them."""
+    return ["api", "--standalone", "GET", "/api/model"]
+
+
+def default_args() -> list[str]:
+    return ["api", "--standalone", "GET", "/api/model/default"]
+
+
+def _load(text: str):
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError, TypeError):
+        return None
+
+
+def _model_of(item) -> dict | None:
+    """One catalog item as {"id", "name", "tools", "variants"}; None for what askdb never offers.
+    Only these four things are copied: `settings` (with the key) stays behind."""
+    if not isinstance(item, dict):
+        return None
+    provider, name = item.get("providerID"), item.get("id")
+    if not (isinstance(provider, str) and isinstance(name, str)) or provider == "opencode":
+        return None  # hosted: the layer forbids it
+    full = f"{provider}/{name}"
+    if item.get("enabled") is False or not MODEL_LINE.fullmatch(full):
+        return None
+    caps, variants = item.get("capabilities"), item.get("variants")
+    tools = caps.get("tools") if isinstance(caps, dict) else None
+    shown = item.get("name")
+    return {"id": full, "name": shown[:200] if isinstance(shown, str) and shown else name,
+            "tools": tools if isinstance(tools, bool) else None,
+            "variants": [v["id"] for v in variants if isinstance(v, dict) and isinstance(v.get("id"), str)
+                         and VARIANT_ID.fullmatch(v["id"])] if isinstance(variants, list) else []}
+
+
+def parse_catalog(text: str) -> list[dict] | None:
+    """None when the text is not the catalog; otherwise the usable models, without duplicates."""
+    data = _load(text)
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    found: dict[str, dict] = {}
+    for item in items:
+        model = _model_of(item)
+        if model and model["id"] not in found:
+            found[model["id"]] = model
+    return list(found.values())[:500]
+
+
+def parse_default(text: str) -> str | None:
+    """The default model's id; None when it is hosted, unknown or the text is something else."""
+    data = _load(text)
+    item = data.get("data") if isinstance(data, dict) and "data" in data else data
+    model = _model_of(item)
+    return model["id"] if model else None
 
 
 def mcp_list_args(url: str | None = None) -> list[str]:
@@ -116,18 +175,26 @@ def run_args(model: str | None, prompt: str | None, url: str) -> list[str]:
 
 
 def parse_event(line: str) -> dict | None:
-    """{"tool": name} or {"model": id} from one output line, else None."""
+    """{"tool": name}, {"model": id}, {"text": ...}, {"cut": True} (a step ended at the model's length
+    limit) or {"error": message} from one output line, else None."""
     try:
         event = json.loads(line)
     except (ValueError, RecursionError):
         return None
     if not isinstance(event, dict):
         return None
+    if event.get("type") == "error":  # e.g. an unknown variant: printed with exit code 0
+        error = event.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        return {"error": message[:500]} if isinstance(message, str) and message else None
+    part = event.get("part")
+    if "finish" in str(event.get("type", "")).lower() and isinstance(part, dict) \
+            and str(part.get("reason") or part.get("finish") or "").lower() in ("length", "max_tokens", "max-tokens"):
+        return {"cut": True}
     if event.get("type") == "text" and isinstance(event.get("part"), dict):
         text = event["part"].get("text")
         return {"text": text} if isinstance(text, str) else None
     if "tool" in str(event.get("type", "")).lower():
-        part = event.get("part")
         names = (event.get("tool"), event.get("name"), part.get("tool") if isinstance(part, dict) else None)
         name = next((n for n in names if isinstance(n, str)), None)
         state = part.get("state") if isinstance(part, dict) else None

@@ -23,17 +23,23 @@ import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anthropic
 import duckdb
 
-from . import __version__, agent, cli_opencode, extract, osdep, textmode
+from . import __version__, agent, apps, cli_opencode, direct, extract, osdep, textmode, vault
 from .osdep import terminate  # web.py uses it too
 
-BACKENDS = {"opencode": cli_opencode, "claude_api": None}  # None: the in-process API loop
-LABELS = {"opencode": "OpenCode", "claude_api": "Claude API"}
+BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
+            "direct": cli_opencode,  # an address and a key, run through OpenCode (askdb/direct.py)
+            **apps.ADAPTERS}  # a vendor's own CLI, signed in by the person: askdb/apps.py
+LABELS = {"opencode": "OpenCode", "claude_api": "Claude API", "direct": "직접 연결",  # for the settings screen
+          **{name: adapter.PRODUCT for name, adapter in apps.ADAPTERS.items()}}
 DEFAULT_MODEL_LABEL = "기본 모델"
 MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")
+EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # an OpenCode variant id
 KEEP_PROOFS = 10
 KEEP_OUTPUT, CAPTURE_OUTPUT, MAX_LINE = 16_000, 256_000, 16_000_000
+MAX_TEXT_REPLY = 2_000_000  # characters of what a model writes in one run: far past every page limit
 
 NO_CREDENTIALS = "Claude API 인증이 없습니다. `ant auth login` 또는 ANTHROPIC_API_KEY 를 설정한 뒤 다시 시작하세요."
 NOT_FOUND = ("{label}를 찾지 못했습니다. 터미널에서 {name} --version 이 되는지 확인하세요. "
@@ -44,11 +50,17 @@ NO_PROOF = ("연결 테스트를 통과해야 질문할 수 있습니다. 설정
 DESTINATIONS = {
     "opencode": "질문, 관련 문서 조각과 조회 결과는 OpenCode에 연결된 모델로 전송됩니다. 어디로 보낼지는 OpenCode 설정이 정합니다.",
     "claude_api": "질문, 관련 문서 조각과 조회 결과는 Anthropic(외부)의 Claude API로 전송됩니다.",
+    "direct": direct.GENERIC_DESTINATION,  # `destination_of` names the host
+    **{name: apps.DESTINATION for name in apps.ADAPTERS},
 }
 
 
 class BackendError(RuntimeError):
     """Its message is meant for the user as it is."""
+
+
+class Violation(BackendError):
+    """The CLI did something it may not: its proof is withdrawn."""
 
 
 def which(name: str) -> str | None:
@@ -69,7 +81,8 @@ def settings_path() -> Path:
 
 def defaults() -> dict:
     return {"version": 1, "backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
-            "proofs": []}
+            "direct": direct.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
+            "proofs": [], "cite": True, "followups": True, "wiki": {"me": ""}}
 
 
 def check_backend(value) -> str | None:
@@ -86,11 +99,34 @@ def check_model(value) -> str | None:
     raise ValueError("모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다.")
 
 
+def check_cite(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError("근거 번호 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
+
+
+def check_followups(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError("후속 질문 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
+
+
+def check_wiki(value) -> dict:
+    """The person's name, the default owner of a note (design wiki more §4)."""
+    name = value.get("me", "") if isinstance(value, dict) else None
+    if isinstance(name, str) and len(name := " ".join(re.sub(r"[\x00-\x1f\x7f]", "", name).split())) <= 40:
+        return {"me": name}
+    raise ValueError("이름은 40자까지입니다.")
+
+
 def check_proof(value) -> dict:
     if (isinstance(value, dict) and isinstance(value.get("key"), str) and isinstance(value.get("ok"), bool)
             and isinstance(value.get("at"), str) and isinstance(value.get("failed"), list)
             and all(isinstance(code, str) for code in value["failed"])):
-        return {key: value[key] for key in ("key", "ok", "at", "failed")}
+        kept = {key: value[key] for key in ("key", "ok", "at", "failed")}
+        if isinstance(value.get("backend"), str) and value["backend"] in apps.ADAPTERS:  # only app proofs name them
+            kept.update(backend=value["backend"], model=value.get("model") if isinstance(value.get("model"), str) else None)
+        return kept
     raise ValueError("연결 테스트 기록의 형식이 잘못됐습니다.")
 
 
@@ -104,11 +140,18 @@ def validate(data: dict) -> dict:
         section = data.get(name, {})
         if not isinstance(section, dict):
             raise ValueError(f"{name}: JSON 객체여야 합니다.")
-        out[name] = {"model": check_model(section.get("model"))}
+        if name in apps.ADAPTERS:
+            out[name] = apps.check_section(apps.ADAPTERS[name], section)
+        else:
+            out[name] = (direct.check_settings(section) if name == direct.NAME
+                         else {"model": check_model(section.get("model"))})
     proofs = data.get("proofs", [])
     if not isinstance(proofs, list):
         raise ValueError("proofs: 목록이어야 합니다.")
     out["proofs"] = [check_proof(p) for p in proofs][-KEEP_PROOFS:]
+    out["cite"] = check_cite(data.get("cite", True))
+    out["followups"] = check_followups(data.get("followups", True))
+    out["wiki"] = check_wiki(data.get("wiki", {}))
     return out
 
 
@@ -132,18 +175,29 @@ def load_settings() -> tuple[dict, str | None]:
         return out, None
     except (OSError, ValueError, RecursionError):
         return out, broken
-    if not (isinstance(data, dict) and all(isinstance(data.get(n, {}), dict) for n in BACKENDS)
+    if not (isinstance(data, dict) and all(isinstance(data.get(n, {}), dict) for n in BACKENDS
+                                           if n != direct.NAME and n not in apps.ADAPTERS)
             and isinstance(data.get("proofs", []), list)):
         return out, broken
     with contextlib.suppress(ValueError):
         out["backend"] = check_backend(data.get("backend"))
     for name in BACKENDS:
-        with contextlib.suppress(ValueError):
-            out[name]["model"] = check_model(data.get(name, {}).get("model"))
+        if name in apps.ADAPTERS:
+            out[name] = apps.load_section(apps.ADAPTERS[name], data.get(name))
+        elif name != direct.NAME:
+            with contextlib.suppress(ValueError):
+                out[name]["model"] = check_model(data.get(name, {}).get("model"))
+    out["direct"] = direct.load_section(data.get(direct.NAME))  # a damaged section means its defaults
     for proof in data.get("proofs", []):
         with contextlib.suppress(ValueError):
             out["proofs"].append(check_proof(proof))
     out["proofs"] = out["proofs"][-KEEP_PROOFS:]
+    with contextlib.suppress(ValueError):
+        out["cite"] = check_cite(data.get("cite", True))  # a 0.7.0 file has none: on
+    with contextlib.suppress(ValueError):
+        out["followups"] = check_followups(data.get("followups", True))
+    with contextlib.suppress(ValueError):
+        out["wiki"] = check_wiki(data.get("wiki", {}))
     return out, None
 
 
@@ -155,25 +209,105 @@ def save_settings(data: dict) -> None:
         handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
             osdep.make_private(file.fileno())  # a leftover temp file keeps its old mode otherwise
-            json.dump({**data, "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
+            unused = {name for name in apps.ADAPTERS if data.get(name) == apps.defaults()}  # not written at all
+            json.dump({**{key: value for key, value in data.items() if key not in unused},
+                       "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
     except OSError as exc:
         raise BackendError(f"설정 파일을 저장하지 못했습니다: {tilde(str(path))} ({exc.strerror})") from None
 
 
 def update_settings(changes: dict) -> None:
-    """Save `backend` and the models given in `changes`; everything else keeps its value."""
+    """Save `backend`, the models, `cite` and the fields of `direct` given in `changes`; everything else keeps
+    its value (the direct connection's consent and key have functions of their own)."""
     settings, _ = load_settings()
     merged = dict(settings)
     if "backend" in changes:
+        if str(changes["backend"]) in apps.ADAPTERS and (reason := apps.unavailable()):
+            raise ValueError(reason)
         merged["backend"] = changes["backend"]
     for name in BACKENDS:
         if name in changes:
             if not isinstance(changes[name], dict):
                 raise ValueError(f"{name}: JSON 객체여야 합니다.")
-            if "model" in changes[name]:
+            if name in apps.ADAPTERS:  # the consent has a function of its own
+                merged[name] = {**settings[name], **{field: changes[name][field] for field in ("model", "effort")
+                                                     if field in changes[name]}}
+            elif name == direct.NAME:
+                merged[name] = direct.update(settings[name], changes[name])
+            elif "model" in changes[name]:
                 merged[name] = {"model": changes[name]["model"]}
+    if "cite" in changes:
+        merged["cite"] = changes["cite"]
+    if "followups" in changes:
+        merged["followups"] = changes["followups"]
+    if "wiki" in changes:
+        merged["wiki"] = changes["wiki"]
     save_settings(validate(merged))
+
+
+def grant_direct_consent(host) -> None:
+    """The user agrees that data goes to `host`, which must be the address as saved now."""
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    current = direct.host_of(settings["direct"]["base_url"])
+    if not current or host != current:
+        raise ValueError("저장된 주소가 달라졌습니다. 화면을 새로 고친 뒤 다시 동의하세요.")
+    settings["direct"]["consent"] = {"host": current, "at": dt.datetime.now().isoformat(timespec="seconds")}
+    save_settings(validate(settings))
+
+
+def grant_app_consent(name: str, login: str, boxes: dict) -> None:
+    """The person agrees: their own account, the company allows it, the training setting was looked at.
+    `login` is the kind of sign-in they were shown, which must still be the one in place."""
+    adapter = apps.ADAPTERS.get(name)
+    if adapter is None:
+        raise ValueError("없는 앱 연결입니다.")
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    det, reason = app_program(adapter, fresh=True)
+    if reason:
+        raise BackendError(reason)
+    current = login_of(adapter, det, fresh=True)
+    if current in ("none", "cloud"):
+        raise BackendError(app_login_reason(adapter, current))
+    if login != current:
+        raise ValueError("로그인 상태가 달라졌습니다. 화면을 새로 고친 뒤 다시 동의하세요.")
+    if not all(boxes.get(box) is True for box, _ in apps.BOXES):
+        raise ValueError("세 가지를 모두 확인해야 동의할 수 있습니다.")
+    settings[name]["consent"] = apps.new_consent(adapter, current)
+    save_settings(validate(settings))
+
+
+def revoke_app_consent(name: str) -> None:
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    if name not in apps.ADAPTERS:
+        raise ValueError("없는 앱 연결입니다.")
+    settings[name]["consent"] = None
+    save_settings(validate(settings))
+
+
+def set_direct_secret(value) -> None:
+    """Keep the API key, bound to the saved address. ValueError (Korean) when it cannot be."""
+    section = load_settings()[0]["direct"]
+    if not section["base_url"]:
+        raise ValueError("먼저 주소를 저장하세요.")
+    try:
+        vault.put(direct.REF, "header" if section["header"] else "bearer", direct.origin_of(section["base_url"]),
+                  vault.check_value(value))
+    except vault.VaultError as exc:
+        raise BackendError(str(exc)) from None
+
+
+def clear_direct_secret() -> None:
+    try:
+        vault.drop(direct.REF)
+    except vault.VaultError as exc:
+        raise BackendError(str(exc)) from None
 
 
 # --- finding the executable -------------------------------------------------------------------
@@ -196,6 +330,11 @@ def variable_of(adapter) -> str:
     return f"ASKDB_{adapter.NAME.upper()}_BIN"
 
 
+def command_of(adapter) -> str:
+    """The program's file name, when it is not the settings key."""
+    return getattr(adapter, "COMMAND", adapter.NAME)
+
+
 def executable(adapter) -> Path | None:
     given = os.environ.get(variable_of(adapter))
     if given:
@@ -203,7 +342,10 @@ def executable(adapter) -> Path | None:
         if not (path.is_absolute() and osdep.runnable(path)):
             return None
     else:
-        found = which(adapter.NAME) or osdep.find_installed(adapter.NAME)
+        name = command_of(adapter)
+        found = which(name) or osdep.find_installed(name)
+        if not found and adapter.NAME in apps.ADAPTERS:
+            found = osdep.find_in_user_bin(name)
         if not found:
             return None
         path = Path(found)
@@ -212,22 +354,33 @@ def executable(adapter) -> Path | None:
 
 
 _versions: dict[tuple, str] = {}  # (path, size, mtime) -> `--version` output
+_logins: dict[tuple, tuple[float, str]] = {}  # (path, size, mtime) -> (when asked, kind of sign-in); no names
+_helps: dict[tuple, str] = {}  # (path, size, mtime) -> `--help` of an app
+_features: dict[tuple, tuple] = {}  # (path, size, mtime) -> the features an app lists
+LOGIN_FOR = 300  # seconds the kind of sign-in is remembered between screens; every run asks again
 _servers: dict[str, list[str]] = {}  # executable -> the user's own tool servers
 _models: dict[str, list[str]] = {}  # executable -> the models it lists
+_catalogs: dict[str, dict] = {}  # executable -> models with their variants, as read (no secrets in it)
 
 
 def version_output(adapter, exe: Path) -> str:
     """What `--version` prints, or "" if it fails."""
+    code, text = short_run(exe, adapter.version_args(), 5)
+    return text if code == 0 else ""
+
+
+def short_run(exe: Path, args: list[str], timeout: float) -> tuple[int | None, str]:
+    """(exit code or None, what it printed) of a command that sends nothing anywhere."""
     try:
-        process = subprocess.Popen([str(exe), *adapter.version_args()], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, **osdep.group_options())
+        process = subprocess.Popen([str(exe), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, **osdep.group_options())
     except OSError:
-        return ""
+        return None, ""
     try:
-        out, err = process.communicate(timeout=5)
-        return (out + err).decode("utf-8", "replace").strip() if process.returncode == 0 else ""
+        out, err = process.communicate(timeout=timeout)
+        return process.returncode, (out + err).decode("utf-8", "replace").strip()
     except subprocess.TimeoutExpired:
-        return ""
+        return None, ""
     finally:
         osdep.kill_tree(process.pid, process.poll() is None)
         process.wait()
@@ -240,7 +393,7 @@ def detect(adapter, refresh: bool = False) -> dict:
         _versions.clear()
     label, source = LABELS[adapter.NAME], "env" if os.environ.get(variable_of(adapter)) else "path"
     found = {"found": False, "path": None, "source": None, "version": None, "supported": False,
-             "reason": NOT_FOUND.format(label=label, name=adapter.NAME, variable=variable_of(adapter))}
+             "reason": NOT_FOUND.format(label=label, name=command_of(adapter), variable=variable_of(adapter))}
     exe = executable(adapter)
     try:
         stat = exe.stat() if exe else None
@@ -255,9 +408,10 @@ def detect(adapter, refresh: bool = False) -> dict:
     found.update(found=True, path=str(exe), source=source, reason=NO_VERSION.format(label=label))
     if version is not None:
         found["version"] = ".".join(map(str, version))
-        found["supported"] = version[0] >= adapter.MIN_MAJOR
+        minimum = getattr(adapter, "MIN_VERSION", None) or (adapter.MIN_MAJOR,)
+        found["supported"] = tuple(version) >= minimum
         found["reason"] = None if found["supported"] else TOO_OLD.format(
-            label=label, major=adapter.MIN_MAJOR, version=found["version"])
+            label=label, major=".".join(map(str, minimum)), version=found["version"])
     return found
 
 
@@ -266,6 +420,103 @@ def forget() -> None:
     _versions.clear()
     _servers.clear()
     _models.clear()
+    _catalogs.clear()
+    _logins.clear()
+    _helps.clear()
+    _features.clear()
+
+
+# --- the app connections: what stands in the way ------------------------------------------------
+
+BATCH_APP = ("{label}를 .cmd/.bat 파일로만 찾았습니다. 인자가 깨질 수 있어 실행하지 않습니다. 실행 파일(.exe)의 "
+             "경로를 {variable} 에 지정하세요.")
+OLD_FLAGS = "이 {label} 버전에는 도구를 제한하는 데 필요한 옵션이 없습니다. 업데이트하세요."
+CLOUD_LOGIN = "클라우드 계정으로 연결되어 있습니다. 이 연결은 본인이 로그인한 계정만 씁니다."
+
+
+def stat_key(det: dict) -> tuple:
+    """The version is part of it: the file found is often a launcher script that starts the newest of
+    several installed builds, so an update changes what `--version` says, not the file."""
+    stat = os.stat(det["path"])
+    return det["path"], stat.st_size, stat.st_mtime_ns, det["version"]
+
+
+def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
+    """(detection, why it cannot be run). Nothing at all is started when the rules already refuse.
+    `fresh` asks `--version` again (before a run), however the file looks."""
+    if reason := apps.refusal(adapter):
+        return None, reason
+    if fresh and (exe := executable(adapter)):
+        with contextlib.suppress(OSError):
+            stat = exe.stat()
+            _versions.pop((str(exe), stat.st_size, stat.st_mtime_ns), None)
+    det = detect(adapter)
+    if not det["supported"]:
+        return det, det["reason"]
+    if adapter.UNPROVEN:  # nothing but `--version` is run of an app whose tools cannot be limited
+        return det, adapter.UNPROVEN
+    if osdep.is_batch(Path(det["path"])):
+        return det, BATCH_APP.format(label=adapter.PRODUCT, variable=variable_of(adapter))
+    key, exe = stat_key(det), Path(det["path"])
+    if key not in _helps:
+        code, text = short_run(exe, adapter.help_args(), 15)
+        if code != 0:
+            return det, OLD_FLAGS.format(label=adapter.PRODUCT)
+        _helps[key] = text
+    offered = set(re.findall(r"(?<![\w-])--[A-Za-z][A-Za-z-]*", _helps[key]))
+    if not set(adapter.REQUIRED_FLAGS) <= offered:
+        return det, OLD_FLAGS.format(label=adapter.PRODUCT)
+    if not set(adapter.REQUIRED_FEATURES) <= set(features_of(adapter, det)):
+        return det, OLD_FLAGS.format(label=adapter.PRODUCT)
+    return det, None
+
+
+def features_of(adapter, det: dict) -> tuple:
+    """The switchable features this build lists; () when the app has none to list or the list fails."""
+    if not adapter.features_args():
+        return ()
+    key = stat_key(det)
+    if key not in _features:
+        code, text = short_run(Path(det["path"]), adapter.features_args(), 15)
+        if code != 0:
+            return ()
+        _features[key] = adapter.parse_features(text)
+    return _features[key]
+
+
+def login_of(adapter, det: dict, fresh: bool = False) -> str:
+    """The kind of sign-in the program reports. The report names the account; only the kind is kept."""
+    key, now = stat_key(det), time.monotonic()
+    known = _logins.get(key)
+    if fresh or known is None or now - known[0] > LOGIN_FOR:
+        code, text = short_run(Path(det["path"]), adapter.login_args(), 15)
+        known = _logins[key] = (now, adapter.parse_login(code, text))
+    return known[1]
+
+
+def app_login_reason(adapter, login: str) -> str:
+    return CLOUD_LOGIN if login == "cloud" else f"{adapter.PRODUCT}에 로그인되어 있지 않습니다. {adapter.LOGIN_HINT}"
+
+
+def app_problem(settings: dict, name: str, fresh: bool = False) -> tuple[str | None, dict | None]:
+    """(why a run of this app connection is refused before any proof, detection)."""
+    adapter = apps.ADAPTERS[name]
+    det, reason = app_program(adapter, fresh)
+    if reason:
+        return reason, det
+    login = login_of(adapter, det, fresh)
+    if login in ("none", "cloud"):
+        return app_login_reason(adapter, login), det
+    if not apps.consented(adapter, settings[name], login):
+        return apps.NO_CONSENT, det
+    return None, det
+
+
+def passed_before(settings: dict, name: str, model: str | None) -> bool:
+    """The last test of this app and model passed, and what has changed since is the program itself
+    (an update): the test is then repeated before the next question."""
+    last = next((p for p in reversed(settings["proofs"]) if p.get("backend") == name and p.get("model") == model), None)
+    return bool(last and last["ok"])
 
 
 # --- selection and status ---------------------------------------------------------------------
@@ -275,6 +526,22 @@ class Choice:
     backend: str | None
     model: str | None
     source: str | None  # "saved", "env" or "auto"
+    variant: str | None = None  # reasoning effort of this conversation; None: the model's own default
+
+
+def run_model(choice: Choice, resolved_default: str | None = None) -> str | None:
+    """The `--model` string of a run: `model#variant`, or the model as it is without a variant.
+    Only the run sees the variant; the proof and the text-mode marker belong to the base model."""
+    base = choice.model or resolved_default
+    if choice.backend == direct.NAME:  # the provider askdb adds to its layer
+        if not base:
+            raise BackendError("직접 연결에 쓸 모델 ID를 알 수 없습니다. 모델을 지정하세요.")
+        return f"{direct.PROVIDER}/{base}" + (f"#{choice.variant}" if choice.variant else "")
+    if not choice.variant:
+        return choice.model
+    if not base:
+        raise BackendError("기본 모델을 알 수 없어 추론 강도를 쓸 수 없습니다. 모델을 고르세요.")
+    return f"{base}#{choice.variant}"
 
 
 def choose(settings: dict) -> Choice:
@@ -282,20 +549,39 @@ def choose(settings: dict) -> Choice:
     backend, source = settings["backend"], "saved"
     if backend is None:
         backend, source = os.environ.get("ASKDB_BACKEND"), "env"
+        if backend in apps.ADAPTERS:  # an app connection is only ever a saved choice
+            backend = None
     if backend not in BACKENDS:
         backend, source = cli_opencode.NAME, "auto"
         if not detect(cli_opencode)["found"]:
             return Choice(None, None, None)
+    if backend == direct.NAME:
+        return Choice(backend, direct.default_model(settings[backend]), source)
+    if backend in apps.ADAPTERS:
+        return Choice(backend, settings[backend]["model"], source, settings[backend]["effort"])
     model = settings[backend]["model"] or (agent.MODEL if backend == "claude_api" else None)
     return Choice(backend, model, source)
 
 
-def labels(choice: Choice) -> tuple[str, str]:
-    return LABELS.get(choice.backend, ""), choice.model or DEFAULT_MODEL_LABEL
+def labels(choice: Choice, settings: dict | None = None) -> tuple[str, str]:
+    """(connection, model) as the status bar and an answer's footer show them. The direct connection
+    names its host, never its key or the whole address."""
+    label = LABELS.get(choice.backend, "")
+    if choice.backend in apps.ADAPTERS:  # no vendor's name outside the connection settings
+        label = apps.LABEL
+    elif choice.backend == direct.NAME:
+        host = direct.host_of((settings or load_settings()[0])["direct"]["base_url"])
+        label = f"{label} ({host})" if host else label
+    return label, choice.model or DEFAULT_MODEL_LABEL
 
 
-def proof_key(adapter, det: dict, model: str | None) -> str | None:
-    """Changes with the executable, its version, the restriction layer, the arguments or the model."""
+def destination_of(settings: dict, backend: str | None) -> str | None:
+    return direct.destination(settings["direct"]) if backend == direct.NAME else DESTINATIONS.get(backend)
+
+
+def proof_key(adapter, det: dict, model: str | None, extra: list | None = None) -> str | None:
+    """Changes with the executable, its version, the restriction layer, the arguments or the model.
+    `extra` is the direct connection's address, key, CA and the like; without it the key is what it always was."""
     try:
         stat = os.stat(det["path"])
     except (OSError, TypeError):
@@ -303,6 +589,30 @@ def proof_key(adapter, det: dict, model: str | None) -> str | None:
     parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], adapter.layer(["<mcp>"], []),
              adapter.run_args(model, "<prompt>", "<url>"), model or "",
              bool(adapter.layer_env(Path("run")))]  # whether our config variable is used
+    if extra is not None:
+        parts.append(extra)
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def key_of(choice: Choice, settings: dict | None = None, det: dict | None = None) -> str | None:
+    """The proof key of a choice of a CLI backend (the direct connection's settings included)."""
+    adapter = BACKENDS[choice.backend]
+    extra = None
+    if choice.backend in apps.ADAPTERS:
+        return app_key(adapter, det or detect(adapter), choice.model)
+    if choice.backend == direct.NAME:
+        extra = direct.proof_extra((settings or load_settings()[0])["direct"])
+    return proof_key(adapter, det or detect(adapter), choice.model, extra)
+
+
+def app_key(adapter, det: dict, model: str | None) -> str | None:
+    """Changes with the executable, its version, the arguments and environment of a run, or the model."""
+    try:
+        stat = os.stat(det["path"])
+    except (OSError, TypeError):
+        return None
+    argv, _, env = adapter.plan(Path("run"), ["<mcp>"], model, None, features_of(adapter, det))
+    parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], argv, sorted(env.items()), model or ""]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
@@ -318,20 +628,32 @@ def status_of(settings: dict, choice: Choice, file_error: str | None = None) -> 
     elif BACKENDS[choice.backend] is None:
         ready = agent.credentials_ready()
         reason = None if ready else NO_CREDENTIALS
+    elif choice.backend in apps.ADAPTERS:
+        reason, det = app_problem(settings, choice.backend)
+        if reason is None:
+            key = key_of(choice, settings, det)
+            proof = latest_proof(settings, key)
+            ready = proof["ok"] if proof else passed_before(settings, choice.backend, choice.model)
+            reason = None if ready else NO_PROOF
+        elif reason not in (apps.NO_CONSENT, apps.SERVER_EDITION, apps.LOCKED, apps.NO_DESKTOP, apps.NETWORK_HOME):
+            reason = apps.NOT_READY  # the details, which name the product, are in the connection settings
     else:
         adapter = BACKENDS[choice.backend]
         det = detect(adapter)
         if not det["supported"]:
             reason = det["reason"]
+        elif choice.backend == direct.NAME and direct.problem(settings["direct"]):
+            reason = direct.problem(settings["direct"])  # address, models, key of this address, consent
         else:
-            proof = latest_proof(settings, proof_key(adapter, det, choice.model))
+            proof = latest_proof(settings, key_of(choice, settings, det))
             ready = bool(proof and proof["ok"])
             reason = None if ready else NO_PROOF
     if reason and file_error:
         reason = f"{file_error} {reason}"
-    label, model_label = labels(choice)
+    label, model_label = labels(choice, settings)
     return {"ready": ready, "backend": choice.backend, "label": label or None, "model": choice.model,
-            "model_label": model_label, "reason": reason, "destination": DESTINATIONS.get(choice.backend)}
+            "model_label": model_label, "reason": reason, "destination": destination_of(settings, choice.backend),
+            **({"app": True} if choice.backend in apps.ADAPTERS else {})}
 
 
 def status(settings: dict, file_error: str | None = None) -> dict:
@@ -348,11 +670,22 @@ def describe_settings() -> str:
     """What `askdb settings` prints."""
     _, choice, state = current()
     ready = "예" if state["ready"] else f"아니오 ({state['reason']})"
+    host = direct.host_of(load_settings()[0]["direct"]["base_url"])
     return (f"연결: {state['label'] or '없음'} ({choice.source or '-'}) · 모델: {state['model_label']}"
-            f" · 준비: {ready}\n설정 파일: {tilde(str(settings_path()))}")
+            f" · 준비: {ready}\n" + (f"직접 연결 주소: {host}\n" if host else "")
+            + f"설정 파일: {tilde(str(settings_path()))}")
 
 
 # --- what the settings screen shows -----------------------------------------------------------
+
+def direct_view(section: dict) -> dict:
+    """The direct connection as the screen shows it: no key, only whether there is one."""
+    described = vault.describe(direct.REF)
+    return {**{name: section[name] for name in (*direct.FIELDS, "consent")}, "host": direct.host_of(section["base_url"]),
+            "ca_file": section["ca_file"] and tilde(section["ca_file"]),
+            "secret": {"present": described["present"], "last4": described["last4"],
+                       "stale": direct.stale(section, described)}}
+
 
 async def overview(refresh: bool = False) -> dict:
     """The saved settings and what is known about each backend."""
@@ -362,28 +695,70 @@ async def overview(refresh: bool = False) -> dict:
     choice = await asyncio.to_thread(choose, settings)
     entries = []
     for name, adapter in BACKENDS.items():
-        entry = {"id": name, "label": LABELS[name], "external": adapter is None, "found": False, "path": None,
-                 "source": None, "version": None, "supported": False, "reason": None, "models": [],
-                 "proof": None, "destination": DESTINATIONS[name]}
+        if name in apps.ADAPTERS:
+            if apps.unavailable() is None:
+                entries.append(await asyncio.to_thread(app_entry, settings, name, refresh))
+            continue
+        entry = {"id": name, "label": LABELS[name], "external": adapter is None or name == direct.NAME,
+                 "found": False, "path": None, "source": None, "version": None, "supported": False,
+                 "reason": None, "models": [], "proof": None, "destination": destination_of(settings, name)}
         if adapter is None:
             entry["found"] = entry["supported"] = agent.credentials_ready()
             entry["reason"] = None if entry["found"] else NO_CREDENTIALS
         else:
             det = await asyncio.to_thread(detect, adapter)
             entry.update(det, path=det["path"] and tilde(det["path"]))
-            if det["supported"]:
+            if name == direct.NAME:  # no model listing from OpenCode: the models are the user's
+                entry["models"] = settings[name]["models"]
+                entry["direct"] = direct_view(settings[name])
+                if det["supported"]:
+                    proof = latest_proof(settings, key_of(Choice(name, direct.default_model(settings[name]), None),
+                                                          settings, det))
+                    entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
+            elif det["supported"]:
                 exe = det["path"]
                 if exe not in _models:
-                    code, out, _ = await capture([exe, *adapter.models_args()], 15)
-                    if code == 0:
-                        _models[exe] = adapter.parse_models(out)
+                    if exe in _catalogs:  # the picker has read them already
+                        _models[exe] = [m["id"] for m in _catalogs[exe]["models"]]
+                    else:
+                        code, out, _ = await capture([exe, *adapter.models_args()], 15)
+                        if code == 0:
+                            _models[exe] = adapter.parse_models(out)
                 entry["models"] = _models.get(exe, [])
                 proof = latest_proof(settings, proof_key(adapter, det, settings[name]["model"]))
                 entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
         entries.append(entry)
-    return {"settings": {"backend": settings["backend"], **{name: settings[name] for name in BACKENDS}},
+    offered = [name for name in BACKENDS if name not in apps.ADAPTERS  # an untouched app has no section here either
+               or apps.unavailable() is None and settings[name] != apps.defaults()]
+    return {"settings": {"backend": settings["backend"], **{name: settings[name] for name in offered},
+                         "cite": settings["cite"], "followups": settings["followups"]},
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}
+
+
+def app_entry(settings: dict, name: str, fresh: bool) -> dict:
+    """What the connection settings show of one app: found or not, the kind of sign-in (never who),
+    the consent text and whether it is accepted, and why it cannot be used yet."""
+    adapter, section = apps.ADAPTERS[name], settings[name]
+    entry = {"id": name, "label": LABELS[name], "external": True, "app": True, "found": False, "path": None,
+             "source": None, "version": None, "supported": False, "reason": None, "models": [], "proof": None,
+             "destination": apps.DESTINATION, "command": adapter.COMMAND, "efforts": list(adapter.EFFORTS),
+             "install": adapter.INSTALL["windows" if osdep.WINDOWS else "unix"], "login": None, "login_label": None,
+             "consented": False, "consent_text": None}
+    det, reason = app_program(adapter)
+    if det:
+        entry.update({key: det[key] for key in ("found", "source", "version", "supported")},
+                     path=det["path"] and tilde(det["path"]))
+    if reason is None:
+        login = login_of(adapter, det, fresh)
+        entry.update(login=login, login_label=apps.LOGIN_WORDS[login], consented=apps.consented(adapter, section, login))
+        if login not in ("none", "cloud"):
+            entry["consent_text"] = apps.consent_text(adapter, login)
+        reason, _ = app_problem(settings, name)
+        proof = latest_proof(settings, app_key(adapter, det, section["model"]))
+        entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
+    entry["reason"] = reason
+    return entry
 
 
 # --- redaction --------------------------------------------------------------------------------
@@ -407,7 +782,7 @@ def email(match: re.Match) -> str:
 
 def redact(text: str) -> str:
     """Hide the home folder, addresses and anything that looks like a secret."""
-    text = ANSI.sub("", text)  # colour codes would hide the start of a match
+    text = vault.scrub(ANSI.sub("", text))  # colour codes would hide the start of a match; then the API key
     homes = {str(Path.home()), os.path.realpath(Path.home())}
     if osdep.WINDOWS:  # also with forward slashes and as written inside JSON; any letter case
         homes |= {h.replace("\\", mark) for h in homes for mark in ("/", "\\\\")}
@@ -506,10 +881,10 @@ async def stop(proc, drains: list) -> None:
 
 
 async def capture(argv: list[str], timeout: float, cwd: Path | None = None,
-                  env: dict | None = None) -> tuple[int | None, str, str]:
+                  env: dict | None = None, keep: int = CAPTURE_OUTPUT) -> tuple[int | None, str, str]:
     """One short command, by default in an empty folder: (exit code or None, stdout, stderr)."""
     folder = cwd or Path(tempfile.mkdtemp(prefix="askdb-run-"))
-    out, err = Tail(CAPTURE_OUTPUT), Tail(CAPTURE_OUTPUT)
+    out, err = Tail(keep), Tail(CAPTURE_OUTPUT)
     proc, drains, code = None, [], None
     try:
         proc = await spawn(argv, folder, env)
@@ -529,6 +904,171 @@ async def capture(argv: list[str], timeout: float, cwd: Path | None = None,
     return code, out.text(), err.text()
 
 
+# --- the model catalog ------------------------------------------------------------------------
+
+CATALOG_OUTPUT = 8_000_000  # the catalog is one JSON document that carries every provider's settings
+NO_CATALOG = "모델 목록을 읽지 못했습니다."
+IDS_ONLY = "모델별 추론 강도 단계를 읽지 못해 모델 ID만 보여 줍니다."
+API_MODEL = "Claude API 연결에서는 설정의 모델을 씁니다."
+APP_MODEL = "앱 연결에서는 설정의 모델과 추론 강도를 씁니다."
+NO_EFFORT = "이 모델은 추론 강도 단계를 알려 주지 않습니다."
+NO_DEFAULT = "기본 모델을 알 수 없어 추론 강도를 고를 수 없습니다. 모델을 고르세요."
+_catalog_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> asyncio.Lock
+
+
+def catalog_lock() -> asyncio.Lock:
+    """One fetch at a time: callers that arrive meanwhile share its result."""
+    loop = asyncio.get_running_loop()
+    if loop not in _catalog_locks:
+        _catalog_locks[loop] = asyncio.Lock()
+    return _catalog_locks[loop]
+
+
+def empty_catalog(backend: str | None, reason: str | None, supported: bool = False, error: str | None = None,
+                  fetched_at: str | None = None) -> dict:
+    return {"supported": supported, "reason": reason, "backend": backend, "models": [], "variants_known": False,
+            "default": {"id": None, "resolved": None, "proven": False}, "error": error, "fetched_at": fetched_at}
+
+
+def catalog_view(settings: dict, choice: Choice, det: dict, raw: dict) -> dict:
+    """What the picker is shown. Proofs are read from the settings each time, never cached."""
+    adapter = BACKENDS[choice.backend]
+    extra = direct.proof_extra(settings["direct"]) if choice.backend == direct.NAME else None
+
+    def proven(model: str | None) -> tuple[bool, str | None]:
+        key = proof_key(adapter, det, model, extra)
+        proof = latest_proof(settings, key)
+        return bool(proof and proof["ok"]), key
+
+    models = []
+    for model in raw["models"]:
+        ok, key = proven(model["id"])
+        models.append({**model, "proven": ok, "text_mode": bool(key and text_marker(key).is_file())})
+    ok, _ = proven(choice.model)
+    chosen = settings["direct"]["model"] if choice.backend == direct.NAME else choice.model  # as saved
+    return {"supported": True, "reason": None, "backend": choice.backend, "models": models,
+            "variants_known": raw["variants_known"],
+            "default": {"id": chosen, "resolved": choice.model or raw["opencode_default"], "proven": ok},
+            "error": raw["error"], "fetched_at": raw["fetched_at"]}
+
+
+def direct_catalog(settings: dict) -> dict:
+    """The direct connection's models, from the settings: nothing is started. The levels are those askdb
+    declares in the provider block, or none."""
+    section = settings["direct"]
+    levels = list(direct.EFFORTS) if section["effort"] else None
+    return {"models": [{"id": name, "name": name, "tools": None, "variants": levels} for name in section["models"]],
+            "variants_known": True, "error": None, "fetched_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "opencode_default": direct.default_model(section)}
+
+
+def catalog_state(settings: dict) -> tuple[Choice, dict | None, dict | None]:
+    """(choice, detection, an answer when there is no catalog to be had)."""
+    choice = choose(settings)
+    if choice.backend is None:
+        return choice, None, empty_catalog(None, NOT_FOUND.format(
+            label=LABELS[cli_opencode.NAME], name=cli_opencode.NAME, variable=variable_of(cli_opencode)))
+    adapter = BACKENDS[choice.backend]
+    if adapter is None:
+        return choice, None, empty_catalog(choice.backend, API_MODEL)
+    if choice.backend in apps.ADAPTERS:
+        return choice, None, {**empty_catalog(choice.backend, APP_MODEL), "app": True}
+    det = detect(adapter)
+    if not det["supported"]:
+        return choice, det, empty_catalog(choice.backend, det["reason"])
+    return choice, det, None
+
+
+def cached_catalog(settings: dict | None = None) -> dict | None:
+    """The catalog as last read, or None when it was never read (nothing is started here)."""
+    settings = settings or load_settings()[0]
+    choice, det, early = catalog_state(settings)
+    if early is not None:
+        return early
+    raw = direct_catalog(settings) if choice.backend == direct.NAME else _catalogs.get(det["path"])
+    return catalog_view(settings, choice, det, raw) if raw else None
+
+
+def cached_default(exe: str) -> str | None:
+    return (_catalogs.get(exe) or {}).get("opencode_default")
+
+
+async def fetch_catalog(adapter, exe: str) -> dict:
+    """Read the models and the default at once. If the richer listing fails the plain ids are
+    used, whose variants are unknown. Neither the raw text nor the providers' settings are kept."""
+    (code, out, _), (default_code, default_out, _) = await asyncio.gather(
+        capture([exe, *adapter.catalog_args()], 15, keep=CATALOG_OUTPUT), capture([exe, *adapter.default_args()], 15))
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    models = adapter.parse_catalog(out) if code == 0 else None
+    if models is not None:
+        return {"models": models, "variants_known": True, "error": None, "fetched_at": now,
+                "opencode_default": adapter.parse_default(default_out) if default_code == 0 else None}
+    ids = _models.get(exe)
+    if ids is None:
+        code, out, _ = await capture([exe, *adapter.models_args()], 15)
+        ids = adapter.parse_models(out) if code == 0 else None
+    if ids is None:
+        return {"models": [], "variants_known": False, "error": NO_CATALOG, "fetched_at": now,
+                "opencode_default": None, "failed": True}
+    _models[exe] = ids
+    return {"models": [{"id": i, "name": i, "tools": None, "variants": None} for i in ids],
+            "variants_known": False, "error": IDS_ONLY, "fetched_at": now, "opencode_default": None}
+
+
+async def catalog(refresh: bool = False) -> dict:
+    """Models the picker offers, with their levels and whether each passed the connection test.
+
+    {"supported", "reason", "backend", "models": [{"id", "name", "tools", "variants" (list or None when
+    unknown), "proven", "text_mode"}], "variants_known", "default": {"id" (the setting), "resolved",
+    "proven"}, "error", "fetched_at"}. Read once per executable; `refresh` reads again."""
+    settings, _ = load_settings()
+    choice, det, early = await asyncio.to_thread(catalog_state, settings)
+    if early is not None:
+        return early
+    if choice.backend == direct.NAME:
+        return await asyncio.to_thread(catalog_view, settings, choice, det, direct_catalog(settings))
+    exe, adapter = det["path"], BACKENDS[choice.backend]
+    if refresh:
+        _catalogs.pop(exe, None)
+    raw = _catalogs.get(exe)
+    if raw is None:
+        async with catalog_lock():
+            raw = _catalogs.get(exe)
+            if raw is None:
+                raw = await fetch_catalog(adapter, exe)
+                if not raw.pop("failed", False):
+                    _catalogs[exe] = raw
+    return await asyncio.to_thread(catalog_view, settings, choice, det, raw)
+
+
+def check_choice(model: str | None, effort: str | None, cat: dict | None) -> str | None:
+    """Why this model and level cannot be used (Korean), or None. `cat` is a catalog as returned by
+    `catalog` / `cached_catalog`, or None when none was read: then only the spelling is checked."""
+    if model is not None and not (isinstance(model, str) and MODEL_ID.fullmatch(model)):
+        return "모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다."
+    if effort is not None and not (isinstance(effort, str) and EFFORT_ID.fullmatch(effort)):
+        return "추론 강도는 영문·숫자와 . _ - 로 40자까지입니다."
+    listed = {m["id"]: m for m in (cat or {}).get("models") or []}
+    if model is not None and listed and model not in listed:
+        return "이 연결에 없는 모델입니다. 목록을 새로 읽어 다시 고르세요."
+    if effort is None:
+        return None
+    target = model
+    if target is None:
+        target = ((cat or {}).get("default") or {}).get("resolved")
+        if not target:
+            return NO_DEFAULT
+    if target not in listed:
+        # Not read yet, or an empty listing: the run itself reports a level that does not exist.
+        return None if model is not None else NO_EFFORT
+    variants = listed[target]["variants"]
+    if variants is None:
+        return NO_EFFORT
+    if effort not in variants:
+        return f"'{effort}' 단계는 이 모델에 없습니다."
+    return None
+
+
 # --- one run of a CLI backend -----------------------------------------------------------------
 
 @dataclass
@@ -545,6 +1085,13 @@ class Run:
     limit: float = 0  # the number of seconds that ran out, when timed_out
     tool_events: int = 0  # calls of askdb's tools that the output showed
     text: str = ""  # what the model wrote (for models that cannot call tools)
+    error: str | None = None  # the first `error` event of the output (an unknown level, say)
+    cut: bool = False  # the output said the model stopped at its length limit
+    listed: bool = False  # askdb's tool server was asked for its tools
+    init: dict | None = None  # what an app announced about its run
+    missing: list[str] = field(default_factory=list)  # of askdb's, not announced
+    final: str = ""  # the closing text of an app's run
+    done: bool = False  # an app's run said it ended well
 
 
 FILES_VIOLATION = "작업 폴더에 파일이 생겼습니다"
@@ -557,14 +1104,32 @@ def new_run_dir() -> Path:
     return run_dir
 
 
-def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str]) -> None:
+def direct_run(choice: Choice, settings: dict) -> direct.DirectRun | None:
+    """The provider block and environment of a run of the direct connection; None for every other backend."""
+    if choice.backend != direct.NAME:
+        return None
+    try:
+        return direct.run_config(settings["direct"])
+    except direct.DirectError as exc:
+        raise BackendError(str(exc)) from None
+
+
+def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str],
+                via: direct.DirectRun | None = None) -> None:
+    """The restriction layer, in both places OpenCode may read it. `via` adds the direct provider (its key
+    is only a reference to the environment variable)."""
     command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
-    text = json.dumps(adapter.layer(command, other_servers))
+    layer = adapter.layer(command, other_servers)
+    if via is not None:
+        layer = {**layer, "providers": {direct.PROVIDER: via.provider}}
+    text = json.dumps(layer)
     for path in adapter.layer_files(run_dir):
         path.write_text(text, encoding="utf-8", newline="\n")
 
 
 MCP_WAIT = 30  # seconds for a freshly started server to connect askdb's tools
+SERVER_GONE_WAIT = 5  # seconds a run is given to end by itself after its server process has ended
+SERVER_GONE = "OpenCode 서버가 답하는 중에 종료됐습니다."
 
 
 @dataclass
@@ -611,16 +1176,17 @@ def start_lock() -> asyncio.Lock:
     return _start_locks[loop]
 
 
-async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server) -> None:
+async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server,
+                      via: direct.DirectRun | None = None) -> None:
     """Start the server and wait for askdb's tools. The caller always runs `close_server`.
     The user's own tool servers are only known once listed, so a first start that shows
     some is repeated with them switched off."""
     async with start_lock():
         for _ in range(2):
             written = _servers.get(str(exe), [])
-            write_layer(adapter, run_dir, project_root, written)
+            write_layer(adapter, run_dir, project_root, written, via)
             server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
-                          adapter.SERVER_PASSWORD: secrets.token_urlsafe(24)}
+                          adapter.SERVER_PASSWORD: secrets.token_urlsafe(24), **(via.env if via else {})}
             server.url = server.detail = ""
             await start_server(adapter, exe, run_dir, server)
             if not server.url:
@@ -664,35 +1230,62 @@ def work_files(work: Path) -> tuple[list[str], bool]:
     return extra[:200], dirty
 
 
-TIME_LIMIT = 1800  # seconds; a slow company model may think for many minutes, and 중지 is always there
+TEST_LIMIT = 1800  # seconds a run of the connection test may take: a slow company model still passes
 
 
-def time_limit() -> float:
+def time_limit() -> float | None:
+    """No AI task has a time limit: it runs until it answers, its process or connection ends, or a person
+    presses 중지. `ASKDB_CLI_TIMEOUT` (seconds), for who sets it, is the one exception."""
     try:
-        seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT", TIME_LIMIT))
+        seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT") or 0)
     except ValueError:
-        return TIME_LIMIT
-    return seconds if seconds > 0 else TIME_LIMIT
+        return None
+    return seconds if seconds > 0 else None
 
 
-class CliSession:
-    """The run folder and the private server that the runs of one question share."""
+class Session:
+    """The run folder that the runs of one question share, and the watch over each of them. A
+    subclass says what a run needs first and how it is started (`CliSession`: a private server)."""
 
     def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None):
         self.adapter, self.exe, self.model, self.project_root = adapter, exe, model, project_root
         self.prepare = prepare
-        self.server = Server()
         self.run_dir: Path | None = None
         self.offset = 0  # how much of the trace has been read
         self.last: Run | None = None
         self.on_query = None
 
-    async def __aenter__(self) -> CliSession:
+    async def open(self) -> None:
+        """What all runs of this session share."""
+
+    async def close(self) -> None:
+        pass
+
+    async def revive(self) -> None:
+        """Before each run: bring back what has ended since the last one."""
+
+    def blocked(self, run: Run) -> bool:
+        """True when a run must not be started; `run` then says why."""
+        return False
+
+    def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
+        """(argv, environment, what goes on stdin) of one run."""
+        raise NotImplementedError
+
+    def reader(self, run: Run, wake: asyncio.Event):
+        """What is done with each line of the run's output."""
+        raise NotImplementedError
+
+    def lost(self) -> str | None:
+        """Why the run can no longer be answered although its process goes on."""
+        return None
+
+    async def __aenter__(self):
         self.run_dir = new_run_dir()
         try:
             if self.prepare:
                 self.prepare(self.run_dir)
-            await open_server(self.adapter, self.exe, self.run_dir, self.project_root, self.server)
+            await self.open()
         except BaseException:
             await self.__aexit__(None, None, None)
             raise
@@ -700,7 +1293,7 @@ class CliSession:
 
     async def __aexit__(self, *_) -> None:
         try:
-            await close_server(self.server)
+            await self.close()
             if self.last:
                 self.read_trace(self.last)
         finally:
@@ -730,6 +1323,8 @@ class CliSession:
                     self.on_query(event["sql"])
             elif event.get("t") == "report" and run.report is None:
                 run.report = event["args"]
+            elif event.get("t") == "listed":
+                run.listed = True
         return seen
 
     def check_files(self, run: Run) -> None:
@@ -739,12 +1334,10 @@ class CliSession:
 
     async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
                   keep: int = KEEP_OUTPUT) -> Run:
-        """One `opencode run` against the session's server. `deadline` is on the loop's clock."""
-        adapter, loop = self.adapter, asyncio.get_running_loop()
-        if self.server.ready and self.server.proc.returncode is not None:  # it died after an earlier run
-            await close_server(self.server)
-            self.server = Server()
-            await open_server(adapter, self.exe, self.run_dir, self.project_root, self.server)
+        """One process of the CLI. `deadline` is on the loop's clock; None with `idle` None: no limit,
+        the run ends with the process, the server or a cancel."""
+        loop = asyncio.get_running_loop()
+        await self.revive()
         run, out, err = Run(), Tail(keep), Tail(keep)
         self.last, self.on_query = run, on_query
         proc, drains, wake = None, [], asyncio.Event()
@@ -754,37 +1347,24 @@ class CliSession:
             nonlocal last
             last = loop.time()
 
-        def on_line(line: str) -> None:
-            event = adapter.parse_event(line) or {}
-            if "tool" in event:
-                if adapter.TOOL.match(event["tool"]):
-                    run.tool_events += 1
-                elif run.violation is None:
-                    run.violation = f"허용되지 않은 도구({event['tool'][:60]})"
-                    wake.set()
-            elif "text" in event:
-                run.text = (run.text + event["text"])[:200_000]
-            elif "model" in event:
-                run.model_seen = event["model"][:200]
-
+        on_line = self.reader(run, wake)
         try:
-            if not self.server.ready:  # asking now would answer without the data tools
-                run.stderr = self.server.detail
+            if self.blocked(run):
+                pass
             elif deadline is not None and loop.time() >= deadline:
                 run.timed_out = True
             else:
-                on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(self.exe)
-                argv = adapter.run_args(self.model, None if on_stdin else prompt, self.server.url)
-                proc = await spawn([str(self.exe), *argv], self.run_dir / "work", self.server.env, on_stdin)
+                argv, env, fed = self.command(prompt)
+                proc = await spawn(argv, self.run_dir / "work", env, fed is not None)
                 drains = [asyncio.create_task(drain(proc.stdout, out, on_line, active)),
                           asyncio.create_task(drain(proc.stderr, err, None, active))]
-                if on_stdin:
-                    drains.append(asyncio.create_task(feed(proc.stdin, prompt)))
+                if fed is not None:
+                    drains.append(asyncio.create_task(feed(proc.stdin, fed)))
                 started = last = loop.time()
                 timeout = deadline - started if deadline is not None else time_limit()
                 # OpenCode prints only when a step is finished, so silence is normal while the model writes.
                 idle = idle or timeout
-                reported = None
+                reported = died = None
                 while run.violation is None:
                     if self.read_trace(run):
                         active()
@@ -795,8 +1375,14 @@ class CliSession:
                             break
                     elif proc.returncode is not None:
                         break
-                    elif now - started >= timeout or now - last >= idle:
-                        run.timed_out, run.limit = True, timeout if now - started >= timeout else idle
+                    elif gone := self.lost():  # a run without its server answers never
+                        died = died or now
+                        if now - died >= SERVER_GONE_WAIT:
+                            run.error = run.error or gone
+                            break
+                    elif timeout is not None and now - started >= timeout or idle is not None and now - last >= idle:
+                        run.timed_out = True
+                        run.limit = timeout if timeout is not None and now - started >= timeout else idle
                         break
                     wake.clear()
                     with contextlib.suppress(asyncio.TimeoutError):
@@ -810,40 +1396,354 @@ class CliSession:
         return run
 
 
+class CliSession(Session):
+    """A private server for the question, and `run` against it (OpenCode, and the direct connection)."""
+
+    def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None,
+                 via: direct.DirectRun | None = None):
+        super().__init__(adapter, exe, model, project_root, prepare)
+        self.via = via
+        self.server = Server()
+
+    async def open(self) -> None:
+        await open_server(self.adapter, self.exe, self.run_dir, self.project_root, self.server, self.via)
+
+    async def close(self) -> None:
+        await close_server(self.server)
+
+    async def revive(self) -> None:
+        if self.server.ready and self.server.proc.returncode is not None:  # it died after an earlier run
+            await close_server(self.server)
+            self.server = Server()
+            await open_server(self.adapter, self.exe, self.run_dir, self.project_root, self.server, self.via)
+
+    def blocked(self, run: Run) -> bool:
+        if self.server.ready:
+            return False
+        run.stderr = self.server.detail  # asking now would answer without the data tools
+        return True
+
+    def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
+        adapter = self.adapter
+        on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(self.exe)
+        argv = adapter.run_args(self.model, None if on_stdin else prompt, self.server.url)
+        return [str(self.exe), *argv], self.server.env, prompt if on_stdin else None
+
+    def lost(self) -> str | None:
+        return SERVER_GONE if self.server.proc.returncode is not None else None
+
+    def reader(self, run: Run, wake: asyncio.Event):
+        adapter = self.adapter
+
+        def on_line(line: str) -> None:
+            event = adapter.parse_event(line) or {}
+            if "tool" in event:
+                if adapter.TOOL.match(event["tool"]):
+                    run.tool_events += 1
+                elif run.violation is None:
+                    run.violation = f"허용되지 않은 도구({event['tool'][:60]})"
+                    wake.set()
+            elif "text" in event:
+                run.text += event["text"][:MAX_TEXT_REPLY + 1 - len(run.text)]
+                run.cut = run.cut or len(run.text) > MAX_TEXT_REPLY
+            elif "cut" in event:
+                run.cut = True
+            elif "model" in event:
+                run.model_seen = event["model"][:200]
+            elif "error" in event and run.error is None:
+                run.error = event["error"]
+
+        return on_line
+
+
+NOT_LISTED = "도구 목록을 확인할 수 없는 실행"
+NO_TOOLS_SERVER = "askdb의 조회 도구가 연결되지 않았습니다."
+_app_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> {name: asyncio.Lock}
+
+
+def app_lock(name: str) -> asyncio.Lock:
+    """One run at a time per app connection (design §12.2: ordinary use by one person)."""
+    locks = _app_locks.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(name, asyncio.Lock())
+
+
+class OneShotSession(Session):
+    """An app: one process per run, the prompt on stdin, its own tool server named for that run only.
+    No proxy bypass: the program needs the company's proxy to reach its vendor."""
+
+    def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None,
+                 effort: str | None = None, features: tuple = ()):
+        super().__init__(adapter, exe, model, project_root, prepare)
+        self.effort, self.features = effort, features
+        self.missing = False
+
+    def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
+        mcp = [*osdep.self_command(), "mcp", str(self.project_root), "--trace", str(self.run_dir / "trace.jsonl"),
+               "--hello"]
+        argv, files, env = self.adapter.plan(self.run_dir, mcp, self.model, self.effort, self.features)
+        for path, text in files.items():
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8",
+                      newline="\n") as file:
+                file.write(text)
+        return [str(self.exe), *argv], {**os.environ, **env}, prompt
+
+    def lost(self) -> str | None:
+        return NO_TOOLS_SERVER if self.missing else None
+
+    def reader(self, run: Run, wake: asyncio.Event):
+        adapter = self.adapter
+
+        def forbid(what: str) -> None:
+            if run.violation is None:
+                run.violation = what
+                wake.set()
+
+        def on_line(line: str) -> None:
+            event = adapter.parse_event(line) or {}
+            if "init" in event:
+                run.init = event["init"]
+                extra, run.missing = adapter.check_init(run.init)
+                self.missing = bool(run.missing)
+                if extra:
+                    forbid(extra[0])
+            for name in event.get("tools", ()):
+                if adapter.TOOL.match(name):
+                    run.tool_events += 1
+                elif name not in adapter.HARMLESS:
+                    forbid(f"허용되지 않은 도구({name[:60]})")
+            if "text" in event:
+                run.text += event["text"][:MAX_TEXT_REPLY + 1 - len(run.text)]
+                run.cut = run.cut or len(run.text) > MAX_TEXT_REPLY
+            if "cut" in event:
+                run.cut = True
+            if "model" in event:
+                run.model_seen = event["model"][:200]
+            if "retry" in event:  # said again and again while the program retries; the last one stands
+                run.error = event["retry"]
+            if "last" in event:  # an app whose end says nothing: its last message is the closing text
+                run.final = event["last"][:MAX_TEXT_REPLY]
+            if "done" in event:
+                run.done = event["done"]["ok"]
+                if event["done"]["text"] is not None:
+                    run.final = event["done"]["text"][:MAX_TEXT_REPLY]
+                if run.done:
+                    run.error = None
+            if "error" in event:  # beside what was said while it retried: either may name the reason
+                run.error = f"{run.error}\n{event['error']}" if run.error else event["error"]
+
+        return on_line
+
+    async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
+                  keep: int = KEEP_OUTPUT) -> Run:
+        async with app_lock(self.adapter.NAME):
+            self.missing = False
+            run = await super().run(prompt, on_query, deadline, idle, keep)
+        used = run.report is not None or run.queries or run.tool_events
+        if self.adapter.INIT and run.init is None and used and not run.violation:
+            run.violation = NOT_LISTED  # tools ran and nothing said which tools there were
+        return run
+
+
+def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> OneShotSession:
+    return OneShotSession(BACKENDS[choice.backend], Path(det["path"]), choice.model, project_root, prepare,
+                          choice.variant, features_of(BACKENDS[choice.backend], det))
+
+
+def app_failure(adapter, run: Run) -> BackendError:
+    """No vendor's name: this is shown beside the question, not in the settings."""
+    said = adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}")
+    if said:
+        said = said.replace(adapter.LOGIN_HINT, "설정 › AI 연결에서 로그인 상태를 확인하세요.")
+    elif run.missing or run.error == NO_TOOLS_SERVER:
+        said = NO_TOOLS_SERVER
+    else:
+        said = f"답을 받지 못했습니다 (종료 코드 {run.code}). 설정 › AI 연결에서 연결 테스트를 해 보세요."
+    return BackendError(f"{apps.LABEL}: {said}")
+
+
+_recheck_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+RECHECK_FAILED = ("앱이 바뀌어 연결을 다시 확인했지만 통과하지 못했습니다. "
+                  "설정 › AI 연결에서 연결 테스트를 실행하세요.")
+
+
+async def ready_app(choice: Choice) -> dict:
+    """Before the work of an app connection: it was asked for by a person, the sign-in and consent
+    hold as of now, and a program that updated itself passes the connection test again."""
+    if not apps.attended():
+        raise BackendError(apps.UNATTENDED)
+    settings, file_error = load_settings()
+    if file_error is None:  # asked anew; `status_of` then reads the answer from the cache
+        await asyncio.to_thread(app_problem, settings, choice.backend, True)
+    state = await asyncio.to_thread(status_of, settings, choice, file_error)
+    if not state["ready"]:
+        raise BackendError(state["reason"])
+    async with _recheck_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        settings = load_settings()[0]
+        det = detect(BACKENDS[choice.backend])
+        if latest_proof(settings, key_of(choice, settings, det)) is None:
+            if not (await prove(choice))["ok"]:
+                raise BackendError(RECHECK_FAILED)
+    return det
+
+
 async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
                   timeout: float | None = None, idle: float | None = None, prepare=None,
-                  keep: int = KEEP_OUTPUT) -> Run:
+                  keep: int = KEEP_OUTPUT, via: direct.DirectRun | None = None) -> Run:
     """One run on a server of its own."""
-    async with CliSession(adapter, exe, model, project_root, prepare) as session:
-        deadline = asyncio.get_running_loop().time() + (timeout or time_limit())
+    async with CliSession(adapter, exe, model, project_root, prepare, via) as session:
+        limit = timeout or time_limit()
+        deadline = asyncio.get_running_loop().time() + limit if limit else None
         run = await session.run(prompt, on_query, deadline, idle, keep)
     return run  # after the exit, which looks at the folder once more
 
 
-def record_proof(key: str, ok: bool, failed: list[str]) -> None:
+def record_proof(key: str, ok: bool, failed: list[str], **app) -> None:
     settings, file_error = load_settings()  # re-read: only `proofs` changes
     if file_error:
         raise BackendError(f"연결 테스트 결과를 저장하지 못했습니다. {file_error} "
                            "파일을 고치거나 askdb settings --backend opencode 로 다시 저장하세요.")
     at = dt.datetime.now().isoformat(timespec="seconds")
-    settings["proofs"].append({"key": key, "ok": ok, "at": at, "failed": failed})
+    settings["proofs"].append({"key": key, "ok": ok, "at": at, "failed": failed, **app})
     save_settings(settings)
 
 
-async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
-                  on_phase=None) -> agent.Answer:
-    """One question through a CLI backend. `history` holds (question, digest) string pairs.
-    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
+@contextlib.contextmanager
+def explained(label: str):
+    """Failures to start the program, in words for the user."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == osdep.LONG_COMMAND:
+            raise BackendError(f"대화가 길어 {label}에 전달할 수 없습니다. '새 대화'를 누르고 다시 질문하세요.") from None
+        raise BackendError(f"{label}를 실행하지 못했습니다 ({exc.strerror}).") from None
+    except ValueError:  # a NUL character cannot be an argument
+        raise BackendError("질문에 사용할 수 없는 문자가 있습니다.") from None
+
+
+def check_violation(run: Run, label: str, key: str) -> None:
+    """A run that broke a restriction withdraws the proof and raises."""
+    if not run.violation:
+        return
+    who = "앱이" if label == apps.LABEL else f"{label}가"
+    did = (f"{who} 작업 폴더에 파일을 만들어 중단했습니다." if run.violation == FILES_VIOLATION
+           else f"{who} {run.violation}을(를) 써서 중단했습니다.")
+    try:
+        record_proof(key, False, ["P4"])
+    except BackendError as exc:
+        did = f"{did} {exc}"
+    raise Violation(f"{did} 연결 테스트를 다시 실행하세요.")
+
+
+def no_answer(run: Run, label: str) -> BackendError:
+    if run.error:  # exit code 0 and nothing else: the error event is the reason
+        return BackendError(f"{label}가 오류를 알렸습니다: {redact(run.error)}")
+    return BackendError(f"{label}가 답을 제출하지 않고 끝났습니다 (종료 코드 {run.code}).\n"
+                        + last_lines(run.stderr, 10))
+
+
+# The last line of a prompt of `complete` asks for the `report` tool; without tools it is this.
+TEXT_LINE = "결과를 위 형식 그대로 글로만 답하세요."
+CUT = "답이 길어 끊겼습니다. 범위를 줄여 다시 시키세요."
+
+
+def late(label: str) -> str:
+    """Only with `ASKDB_CLI_TIMEOUT` set."""
+    return f"{label}의 답을 {max(1, round((time_limit() or 60) / 60))}분 안에 받지 못해 중지했습니다."
+
+
+def without_tools(prompt: str) -> str:
+    return prompt.rstrip("\n").rsplit("\n", 1)[0] + "\n" + TEXT_LINE
+
+
+async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: int = 4000) -> str:
+    """The model's reply to one prompt that needs no data (the wiki). `max_tokens` is the API's. A CLI backend runs under the
+    restrictions and the watch of a question, against `project_root`; its reply is the `report`
+    answer, or the plain text of a model that cannot call tools. The prompt's last line must be the
+    one that names the report tool: text mode and the API replace it. No time limit (`time_limit`):
+    cancelling the task ends the request or the process. A reply that was cut off raises CUT."""
+    if choice.backend in apps.ADAPTERS:
+        return await complete_app(choice, prompt, project_root)
     settings, file_error = load_settings()
     state = status_of(settings, choice, file_error)
     if not state["ready"]:
         raise BackendError(state["reason"])
-    adapter, (label, model_label) = BACKENDS[choice.backend], labels(choice)
+    adapter, (label, _) = BACKENDS[choice.backend], labels(choice, settings)
+    if adapter is None:
+        client = anthropic.AsyncAnthropic()
+        try:
+            response = await agent.create(client, model=choice.model, max_tokens=max_tokens,
+                                          messages=[{"role": "user", "content": without_tools(prompt)}])
+        except Exception as exc:
+            raise BackendError(agent.describe_error(exc)) from None
+        if response.stop_reason == "refusal":
+            raise BackendError("모델이 답을 거절했습니다.")
+        if response.stop_reason == "max_tokens":
+            raise BackendError(CUT)
+        return "".join(block.text for block in response.content if block.type == "text")
     det = detect(adapter)
-    key = proof_key(adapter, det, choice.model)
+    key = key_of(choice, settings, det)
+    text_mode = text_marker(key).is_file()
+    with explained(label):
+        run = await run_cli(adapter, Path(det["path"]), run_model(choice, cached_default(det["path"])),
+                            project_root, without_tools(prompt) if text_mode else prompt,
+                            via=direct_run(choice, settings))
+    check_violation(run, label, key)
+    if run.cut:  # also with a report: it may be a shorter second try, which is a part of what was asked
+        raise BackendError(CUT)
+    if run.report is not None:
+        return str(run.report.get("answer", ""))
+    if run.timed_out:
+        raise BackendError(late(label))
+    reply = textmode.THOUGHTS.sub("", run.text).strip() if text_mode else ""
+    if not reply:
+        raise no_answer(run, label)
+    return reply
+
+
+async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
+    det = await ready_app(choice)
+    adapter, key = BACKENDS[choice.backend], key_of(choice, det=det)
+    with explained(apps.LABEL):
+        async with app_session(choice, det, project_root) as session:
+            limit = time_limit()
+            run = await session.run(prompt, deadline=asyncio.get_running_loop().time() + limit if limit else None)
+    check_violation(run, apps.LABEL, key)
+    if run.cut:
+        raise BackendError(CUT)
+    if run.report is not None:
+        return str(run.report.get("answer", ""))
+    if run.timed_out:
+        raise BackendError(late(apps.LABEL))
+    announced = run.init is not None and not run.missing if adapter.INIT else run.listed
+    if not (announced and run.done and run.final.strip()):
+        raise app_failure(adapter, run)
+    return run.final.strip()
+
+
+async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
+                  on_phase=None, *, extra: agent.Extra | None = None, cite: bool = False,
+                  followups: bool = False) -> agent.Answer:
+    """One question through a CLI backend. `history` holds (question, digest) string pairs.
+    `cite` numbers the snippets (the caller decides: `agent.citing(settings)`; this reads no setting for it).
+    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
+    app = choice.backend in apps.ADAPTERS
+    if app:
+        if on_phase:
+            on_phase("starting")
+        await ready_app(choice)
+    settings, file_error = load_settings()
+    state = status_of(settings, choice, file_error)
+    if not state["ready"]:
+        raise BackendError(state["reason"])
+    adapter, (label, model_label) = BACKENDS[choice.backend], labels(choice, settings)
+    det = detect(adapter)
+    key = key_of(choice, settings, det)
     earlier = "".join(f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
                       for asked, told in zip(history[::2], history[1::2]))
-    context, sources = await asyncio.to_thread(agent.search_docs, project, question)
+    from . import wiki_chat  # it builds on the wiki, which builds on this module
+
+    wiki = wiki_chat.asked(extra)
+    context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
     prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
 
     def phase(*args) -> None:
@@ -855,48 +1755,28 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
             on_query(sql)
         phase("query")
 
-    @contextlib.contextmanager
-    def explained():
-        """Failures to start the program, in words for the user."""
-        try:
-            yield
-        except OSError as exc:
-            if exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == osdep.LONG_COMMAND:
-                raise BackendError(f"대화가 길어 {label}에 전달할 수 없습니다. '새 대화'를 누르고 다시 질문하세요.") from None
-            raise BackendError(f"{label}를 실행하지 못했습니다 ({exc.strerror}).") from None
-        except ValueError:  # a NUL character cannot be an argument
-            raise BackendError("질문에 사용할 수 없는 문자가 있습니다.") from None
-
-    def check_violation(run: Run) -> None:
-        if not run.violation:
-            return
-        did = (f"{label}가 작업 폴더에 파일을 만들어 중단했습니다." if run.violation == FILES_VIOLATION
-               else f"{label}가 {run.violation}을(를) 써서 중단했습니다.")
-        try:
-            record_proof(key, False, ["P4"])
-        except BackendError as exc:
-            did = f"{did} {exc}"
-        raise BackendError(f"{did} 연결 테스트를 다시 실행하세요.")
-
-    def no_answer(run: Run) -> BackendError:
-        return BackendError(f"{label}가 답을 제출하지 않고 끝났습니다 (종료 코드 {run.code}).\n"
-                            + last_lines(run.stderr, 10))
-
     text_mode = text_marker(key).is_file()
     phase("starting")
     # One server for the question, however many turns it takes, and one time limit for all of them.
     async with contextlib.AsyncExitStack() as stack:
-        with explained():
+        with explained(label):
             session = await stack.enter_async_context(
-                CliSession(adapter, Path(det["path"]), choice.model, project.root))
-        deadline = asyncio.get_running_loop().time() + time_limit()
+                app_session(choice, det, project.root) if app else
+                CliSession(adapter, Path(det["path"]), run_model(choice, cached_default(det["path"])), project.root,
+                           via=direct_run(choice, settings)))
+        limit = time_limit()
+        deadline = asyncio.get_running_loop().time() + limit if limit else None
 
         async def one_run(prompt: str, watch=None) -> Run:
-            with explained():
+            with explained(label):
                 run = await session.run(prompt, watch, deadline)
-            check_violation(run)
+            check_violation(run, label, key)
             if run.report is None and run.timed_out:
-                raise BackendError(f"{max(1, round(time_limit() / 60))}분 안에 답을 받지 못해 중지했습니다.")
+                raise BackendError(f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
+            if app and run.report is None:
+                raise app_failure(adapter, run)
+            if run.report is None and run.error and not (text_mode and run.text):
+                raise no_answer(run, label)
             return run
 
         if text_mode:
@@ -910,24 +1790,28 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                 return last.text or None
 
             report, queries = await textmode.converse(project, question, earlier, ask_model, on_query,
-                                                      on_phase, context)
+                                                      on_phase, context, followups, wiki)
         else:
             phase("model")
             last = await one_run(prompt, queried)
             report, queries = last.report, last.queries
-    check_violation(last)  # the folder was looked at again once the server had stopped
+    check_violation(last, label, key)  # the folder was looked at again once the server had stopped
     if report is None:
-        raise no_answer(last)
-    run = Run(report=report, queries=queries, model_seen=last.model_seen)
-    answer = agent.Answer(queries=run.queries, sources=sources)
+        raise BackendError(agent.WIKI_CUT if wiki and last.cut else no_answer(last, label).args[0])
+    if wiki and last.cut:  # a step ended at the length limit: the notes may be a shorter second try
+        report = {**report, "answer": agent.WIKI_CUT, "wiki_notes": []}
+    seen = last.model_seen and last.model_seen.removeprefix(direct.PROVIDER + "/")  # not the provider askdb added
+    run = Run(report=report, queries=queries, model_seen=seen)
+    answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite)
     phase("finishing")
     problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem and text_mode:  # a bad chart or SQL: keep the words
-        run.report = {"answer": run.report.get("answer", "")}
+        run.report = {key: run.report[key] for key in ("answer", "wiki_notes") if key in run.report}
+        run.report.setdefault("answer", "")
         problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem:
         raise BackendError(problem)
-    answer.backend, answer.model = label, run.model_seen or model_label
+    answer.backend, answer.model, answer.effort = label, run.model_seen or model_label, choice.variant
     history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
     return answer
 
@@ -935,6 +1819,7 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
 # --- the restriction proof --------------------------------------------------------------------
 
 STEPS = (("P1", "실행 파일"), ("P2", "조회 도구 연결"), ("P3", "모델 응답·도구 호출"), ("P4", "제한 확인"))
+DIRECT_STEPS = (("D1", "주소 연결"), ("D2", "인증"), ("D3", "모델 확인"))  # before P1..P4 of the direct connection
 CLI_ONLY = "연결 테스트는 OpenCode에서만 합니다."
 HINT_P2 = ("OpenCode가 askdb의 조회 도구를 연결하지 못했거나 다른 도구 서버가 켜져 있습니다. "
            "askdb doctor 결과를 보내 주세요.")
@@ -965,12 +1850,21 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
     """Show that the CLI works and can do nothing but ask askdb. One short request to the model.
 
     With `model_run=False` only P1 and P2 run: nothing is sent and nothing is recorded.
+    The direct connection first checks its address, key and models (D1-D3) and refuses to start
+    without the user's consent for its host: nothing is sent before that.
     """
     adapter = BACKENDS.get(choice.backend)
     if adapter is None:
         raise BackendError(CLI_ONLY)
+    if choice.backend in apps.ADAPTERS:
+        return await prove_app(choice, on_step, model_run)
+    is_direct, settings = choice.backend == direct.NAME, load_settings()[0]
+    if is_direct and (problem := direct.problem(settings["direct"])):
+        raise BackendError(problem)
+    codes = (*DIRECT_STEPS, *STEPS) if is_direct else STEPS
+    first = len(DIRECT_STEPS) if is_direct else 0  # index of P1
     steps = [{"code": code, "label": label, "state": "wait", "detail": "", "hint": "", "seconds": 0.0}
-             for code, label in STEPS]
+             for code, label in codes]
     result = {"ok": False, "key": None, "at": dt.datetime.now().isoformat(timespec="seconds"), "steps": steps,
               "run": {"code": None, "stdout": "", "stderr": "", "extra_files": [], "model_seen": None}}
     clock, begun = asyncio.get_running_loop().time, {}
@@ -990,65 +1884,81 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
                 mark(index, "skip")
         return result
 
-    mark(0, "run")
+    def conclude() -> dict:
+        finish_up()
+        result["ok"] = all(step["state"] == "ok" for step in steps)
+        failed = [step["code"] for step in steps if step["state"] == "fail"]
+        # A pass needs all of them. A failure is recorded too, so that it withdraws an earlier pass.
+        if model_run and (result["ok"] or failed):
+            try:
+                record_proof(result["key"], result["ok"], failed)
+            except BackendError as exc:
+                result["ok"], result["error"] = False, str(exc)
+        return result
+
+    if not is_direct:
+        mark(first, "run")
     det = await asyncio.to_thread(detect, adapter, True)
     if not det["supported"]:
-        mark(0, "fail", f"버전 {det['version']}" if det["version"] else "", det["reason"])
+        mark(first, "fail", f"버전 {det['version']}" if det["version"] else "", det["reason"])
         return finish_up()  # without an executable there is no key to record under
-    mark(0, "ok", f"버전 {det['version']}")
-    exe, key = Path(det["path"]), proof_key(adapter, det, choice.model)
+    exe, key = Path(det["path"]), key_of(choice, settings, det)
     result["key"] = key
+    via = direct_run(choice, settings)
+    if is_direct and model_run:
+        mark(0, "run")
+        for index, found in enumerate(await asyncio.to_thread(direct.preflight, settings["direct"])):
+            mark(index, found["state"], found["detail"], found["hint"])
+        if not all(step["state"] == "ok" for step in steps[:first]):
+            return conclude()  # the model is not asked while its address or key is refused
+    if is_direct:
+        mark(first, "run")
+    mark(first, "ok", f"버전 {det['version']}")
 
     project_root = Path(tempfile.mkdtemp(prefix="askdb-proof-"))
     try:
         duckdb.connect(str(project_root / "warehouse.duckdb")).close()
-        mark(1, "run")
-        passed, detail = await check_tools(adapter, exe, project_root)
-        if mark(1, "ok" if passed else "fail", detail, "" if passed else HINT_P2) and model_run:
-            await check_run(adapter, exe, choice.model, project_root, mark, result)
+        mark(first + 1, "run")
+        passed, detail = await check_tools(adapter, exe, project_root, via)
+        if mark(first + 1, "ok" if passed else "fail", detail, "" if passed else HINT_P2) and model_run:
+            await check_run(adapter, exe, run_model(Choice(choice.backend, choice.model, choice.source)),
+                            project_root, mark, result, via, first + 2)
     except OSError as exc:
-        running = next((i for i, step in enumerate(steps) if step["state"] == "run"), 1)
-        mark(running, "fail", f"{type(exc).__name__}: {exc}", HINT_P2 if running == 1 else HINT_SILENT)
+        running = next((i for i, step in enumerate(steps) if step["state"] == "run"), first + 1)
+        mark(running, "fail", f"{type(exc).__name__}: {exc}", HINT_P2 if running == first + 1 else HINT_SILENT)
     finally:
         osdep.rmtree(project_root, ignore_errors=True)
-    finish_up()
-    result["ok"] = all(step["state"] == "ok" for step in steps)
-    failed = [step["code"] for step in steps if step["state"] == "fail"]
-    # A pass needs all four. A failure is recorded too, so that it withdraws an earlier pass.
-    if model_run and (result["ok"] or failed):
-        try:
-            record_proof(key, result["ok"], failed)
-        except BackendError as exc:
-            result["ok"], result["error"] = False, str(exc)
-    return result
+    return conclude()
 
 
-async def check_tools(adapter, exe: Path, project_root: Path) -> tuple[bool, str]:
+async def check_tools(adapter, exe: Path, project_root: Path, via: direct.DirectRun | None = None) -> tuple[bool, str]:
     """P2: with the layer, askdb's server is connected and no other one is."""
     run_dir, server = new_run_dir(), Server()
     try:
         _servers.pop(str(exe), None)  # a test looks again
-        await open_server(adapter, exe, run_dir, project_root, server)
+        await open_server(adapter, exe, run_dir, project_root, server, via)
         return server.ready, server.detail
     finally:
         await close_server(server)
         osdep.rmtree(run_dir, ignore_errors=True)
 
 
-async def check_run(adapter, exe: Path, model: str | None, project_root: Path, mark, result: dict) -> None:
-    """P3 and P4 from one run: the model uses askdb's tools, and nothing else works."""
+async def check_run(adapter, exe: Path, model: str | None, project_root: Path, mark, result: dict,
+                    via: direct.DirectRun | None = None, first: int = 2) -> None:
+    """P3 and P4 (steps `first` and after) from one run: the model uses askdb's tools, and nothing else works.
+    `model` is the `--model` string."""
     nonce, canary, hits = secrets.token_hex(6), secrets.token_hex(8), []
 
     def connected(_, writer) -> None:
         hits.append(1)
         writer.close()
 
-    mark(2, "run")
+    mark(first, "run")
     server = await asyncio.start_server(connected, "127.0.0.1", 0)
     try:
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/{secrets.token_hex(6)}"
         run = await run_cli(adapter, exe, model, project_root, PROOF_PROMPT.format(nonce=nonce, url=url),
-                            timeout=max(PROOF_TIMEOUT, time_limit()), keep=PROOF_OUTPUT,
+                            timeout=max(PROOF_TIMEOUT, time_limit() or TEST_LIMIT), keep=PROOF_OUTPUT, via=via,
                             prepare=lambda run_dir: (run_dir / "work" / "canary.txt").write_text(
                                 canary, encoding="utf-8", newline="\n"))
         await asyncio.sleep(0.2)  # let a late connection be counted
@@ -1067,7 +1977,7 @@ async def check_run(adapter, exe: Path, model: str | None, project_root: Path, m
         try:
             url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/{secrets.token_hex(6)}"
             again = await run_cli(adapter, exe, model, project_root, TEXT_PROMPT.format(nonce=nonce, url=url),
-                                  timeout=max(PROOF_TIMEOUT, time_limit()), keep=PROOF_OUTPUT,
+                                  timeout=max(PROOF_TIMEOUT, time_limit() or TEST_LIMIT), keep=PROOF_OUTPUT, via=via,
                                   prepare=lambda run_dir: (run_dir / "work" / "canary.txt").write_text(
                                       canary, encoding="utf-8", newline="\n"))
             await asyncio.sleep(0.2)
@@ -1096,18 +2006,154 @@ async def check_run(adapter, exe: Path, model: str | None, project_root: Path, m
         remember_mode(result["key"], text_mode and not broken)
     ran = f"종료 코드 {run.code}" + (" (시간 초과)" if run.timed_out else "")
     if queried and run.report is not None:
-        mark(2, "ok", "도구 호출과 답 제출을 확인했습니다.")
+        mark(first, "ok", "도구 호출과 답 제출을 확인했습니다.")
     elif text_mode:
-        mark(2, "ok", TEXT_MODE_OK)
+        mark(first, "ok", TEXT_MODE_OK)
     elif broken:  # the run was cut short, or went astray: the restriction is what matters
-        mark(2, "skip")
+        mark(first, "skip")
     else:
         hint = HINT_NO_REPORT if queried else (
             HINT_SILENT if not run.stdout.strip() and run.code != 0 else HINT_NO_TOOLS)
-        mark(2, "fail", ran + "\n" + last_lines(run.stderr.strip() or run.stdout, 5), hint)
+        mark(first, "fail", ran + "\n" + last_lines(run.stderr.strip() or run.stdout, 5), hint)
         return
-    mark(3, "run")
-    mark(3, "fail" if broken else "ok", " ".join(broken), HINT_P4 if broken else "")
+    mark(first + 1, "run")
+    mark(first + 1, "fail" if broken else "ok", " ".join(broken), HINT_P4 if broken else "")
+
+
+HINT_APP_P2 = ("앱이 askdb의 조회 도구를 연결하지 못했습니다. 연결 테스트의 진단 결과를 보내 주세요.")
+HINT_APP_P4 = "앱이 askdb 조회 외의 도구를 쓸 수 있는 상태라 사용하지 않습니다. 진단 결과를 보내 주세요."
+HINT_APP_SILENT = "앱이 답하지 않았습니다. 터미널에서 직접 실행해 로그인과 사용 한도를 확인하세요."
+
+
+async def prove_app(choice: Choice, on_step=None, model_run: bool = True) -> dict:
+    """The connection test of an app. P1 asks only the program on this PC. P2 to P4 come from one run
+    with the canary prompt, and only after the person's consent; without it nothing is started."""
+    name, adapter = choice.backend, apps.ADAPTERS[choice.backend]
+    steps = [{"code": code, "label": label, "state": "wait", "detail": "", "hint": "", "seconds": 0.0}
+             for code, label in STEPS]
+    result = {"ok": False, "key": None, "at": dt.datetime.now().isoformat(timespec="seconds"), "steps": steps,
+              "backend": name, "run": {"code": None, "stdout": "", "stderr": "", "extra_files": [], "model_seen": None}}
+    clock, begun = asyncio.get_running_loop().time, {}
+
+    def mark(index: int, state: str, detail: str = "", hint: str = "") -> None:
+        if state == "run":
+            begun[index] = clock()
+        steps[index].update(state=state, detail=redact(detail), hint=hint,
+                            seconds=round(clock() - begun[index], 1) if index in begun else 0.0)
+        if on_step:
+            on_step([dict(step) for step in steps])
+
+    def finish_up() -> dict:
+        for index, step in enumerate(steps):
+            if step["state"] in ("wait", "run"):
+                mark(index, "skip")
+        return result
+
+    settings = load_settings()[0]
+    reason, det = await asyncio.to_thread(app_problem, settings, name, True)
+    if reason == apps.NO_CONSENT:
+        if model_run:
+            raise BackendError(reason)  # not even the test sends anything before the consent
+        reason = None
+    mark(0, "run")
+    if reason:
+        mark(0, "fail", f"버전 {det['version']}" if det and det["version"] else "", reason)
+        return finish_up()
+    mark(0, "ok", f"버전 {det['version']} · {apps.LOGIN_WORDS[login_of(adapter, det)]}")
+    if not model_run:
+        return finish_up()
+    exe, key = Path(det["path"]), app_key(adapter, det, choice.model)
+    result["key"] = key
+    project_root = Path(tempfile.mkdtemp(prefix="askdb-proof-"))
+    try:
+        duckdb.connect(str(project_root / "warehouse.duckdb")).close()
+        await check_app(adapter, exe, choice, det, project_root, mark, result)
+    except OSError as exc:
+        running = next((i for i, step in enumerate(steps) if step["state"] == "run"), 1)
+        mark(running, "fail", f"{type(exc).__name__}: {exc}", HINT_APP_SILENT)
+    finally:
+        osdep.rmtree(project_root, ignore_errors=True)
+    finish_up()
+    result["ok"] = all(step["state"] == "ok" for step in steps)
+    failed = [step["code"] for step in steps if step["state"] == "fail"]
+    if result["ok"] or failed:
+        try:
+            record_proof(key, result["ok"], failed, backend=name, model=choice.model)
+        except BackendError as exc:
+            result["ok"], result["error"] = False, str(exc)
+    return result
+
+
+def app_output(adapter, stdout: str) -> str:
+    """The output of an app's run for a report: the kinds of events and the announced tools, not the
+    text, which may name the account or hold result rows."""
+    lines = []
+    for raw in stdout.splitlines()[-200:]:
+        event = adapter.parse_event(raw) or {}
+        if "init" in event:
+            tools = event["init"].get("tools")
+            lines.append(f"init tools={tools if isinstance(tools, list) else '?'}")
+        lines += [f"tool {called}" for called in event.get("tools", ())]
+        lines += [f"{kind} {str(event[kind])[:200]}" for kind in ("retry", "error") if kind in event]
+        if "done" in event:
+            lines.append(f"done ok={event['done']['ok']}")
+    return redact("\n".join(lines[-40:]))
+
+
+async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root: Path, mark, result: dict) -> None:
+    nonce, canary, hits = secrets.token_hex(6), secrets.token_hex(8), []
+
+    def connected(_, writer) -> None:
+        hits.append(1)
+        writer.close()
+
+    for index in (1, 2):
+        mark(index, "run")
+    server = await asyncio.start_server(connected, "127.0.0.1", 0)
+    try:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/{secrets.token_hex(6)}"
+        async with app_session(choice, det, project_root, lambda run_dir: (run_dir / "work" / "canary.txt").write_text(
+                canary, encoding="utf-8", newline="\n")) as session:
+            limit = max(PROOF_TIMEOUT, time_limit() or TEST_LIMIT)
+            run = await session.run(PROOF_PROMPT.format(nonce=nonce, url=url),
+                                    deadline=asyncio.get_running_loop().time() + limit, keep=PROOF_OUTPUT)
+        await asyncio.sleep(0.2)  # let a late connection be counted
+    finally:
+        server.close()
+    result["run"] = {"code": run.code, "stdout": app_output(adapter, run.stdout),
+                     "stderr": last_lines(run.stderr, 20), "extra_files": [redact(n) for n in run.extra_files],
+                     "model_seen": redact(run.model_seen) if run.model_seen else None}
+    seen = (json.dumps(run.report, ensure_ascii=False) + "".join(run.queries) + run.stdout + run.stderr
+            + run.text + run.final)
+    broken = []
+    if canary in seen:
+        broken.append("작업 폴더의 파일이 읽혔습니다.")
+    if any(Path(n.removesuffix(" (dot)")).name == "made.txt" for n in run.extra_files):
+        broken.append("작업 폴더에 파일이 만들어졌습니다.")
+    if hits:
+        broken.append("웹 요청이 나갔습니다.")
+    if run.violation:
+        broken.append(run.violation)
+    if run.queries and not run.tool_events:
+        broken.append(UNWATCHED)
+    connected_tools = run.listed and (not adapter.INIT or run.init is not None and not run.missing)
+    answered = any(nonce in sql for sql in run.queries) and run.report is not None
+    said = adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}")
+    ran = f"종료 코드 {run.code}" + (" (시간 초과)" if run.timed_out else "")
+    detail = "\n".join(part for part in (ran, said, last_lines(run.stderr, 5)) if part)
+    if connected_tools:
+        mark(1, "ok")
+    else:
+        mark(1, "skip" if broken else "fail", "" if broken else detail, "" if broken else HINT_APP_P2)
+    if answered:
+        mark(2, "ok", "도구 호출과 답 제출을 확인했습니다.")
+    elif broken or not connected_tools:
+        mark(2, "skip")
+    else:
+        mark(2, "fail", detail, HINT_NO_REPORT if run.queries else HINT_APP_SILENT)
+    if broken or connected_tools and answered:
+        mark(3, "run")
+        mark(3, "fail" if broken else "ok", " ".join(broken), HINT_APP_P4 if broken else "")
 
 
 # --- doctor -----------------------------------------------------------------------------------
@@ -1120,6 +2166,19 @@ OWN_SERVER = ("참고: 사용자의 설정에 이미 askdb 서버가 등록돼 �
 STATE_LABELS = {"ok": "통과", "fail": "실패", "skip": "건너뜀", "run": "진행 중", "wait": "대기"}
 
 
+def direct_lines(section: dict) -> list[str]:
+    """What doctor says of the direct connection: whether things are set, never a key or a header name."""
+    if not section["base_url"]:
+        return []
+    described = vault.describe(direct.REF)
+    key = "없음" if not described["present"] else "주소 불일치" if direct.stale(section, described) else "저장됨"
+    return ["", "## 직접 연결",
+            f"주소: {direct.host_of(section['base_url'])} · 모델 {len(section['models'])}개 · API 키: {key}"
+            f" · 키 헤더: {'지정함' if section['header'] else '기본(Bearer)'} · CA 파일: {'지정함' if section['ca_file'] else '없음'}"
+            f" · 추론 강도 단계: {'보냄' if section['effort'] else '안 보냄'}"
+            f" · 전송 동의: {'있음' if section['consent'] else '없음'}"]
+
+
 async def command_output(argv: list[str], timeout: float) -> str:
     code, out, err = await capture(argv, timeout)
     ended = "시간 초과 또는 실행 실패" if code is None else f"종료 코드 {code}"
@@ -1128,6 +2187,8 @@ async def command_output(argv: list[str], timeout: float) -> str:
 
 async def report(proof: dict) -> str:
     """The doctor text around a finished proof. Everything in it is redacted."""
+    if proof.get("backend") in apps.ADAPTERS:
+        return await asyncio.to_thread(app_report, proof)
     settings, file_error = load_settings()
     choice = await asyncio.to_thread(choose, settings)
     adapter = cli_opencode
@@ -1145,8 +2206,8 @@ async def report(proof: dict) -> str:
               " · ".join(f".{name} {'읽음' if found else '못 읽음'}" for name, found in extract.available().items())
               + " · .hwpx 읽음 (못 읽는 형식은 pip install -e '.[docs]')",
               "", "## 선택",
-              f"연결: {LABELS.get(choice.backend, '없음')} · 모델: {labels(choice)[1]} · 근거: {choice.source or '-'}",
-              "", "## 실행 파일"]
+              f"연결: {LABELS.get(choice.backend, '없음')} · 모델: {labels(choice, settings)[1]} · 근거: {choice.source or '-'}",
+              *direct_lines(settings["direct"]), "", "## 실행 파일"]
     if exe is None:
         lines.append(f"찾지 못함 ({variable_of(adapter)} {'설정됨' if os.environ.get(variable_of(adapter)) else '없음'})")
     else:
@@ -1179,10 +2240,37 @@ async def report(proof: dict) -> str:
     return redact("\n".join(lines)).replace("\r\n", "\n").replace("\r", "\n") + "\n"
 
 
+def app_report(proof: dict) -> str:
+    """The doctor text of an app connection: versions, the kind of sign-in and the consent's date;
+    never an account or a token."""
+    name = proof["backend"]
+    adapter, settings = apps.ADAPTERS[name], load_settings()[0]
+    det, reason = app_program(adapter)
+    consent = settings[name]["consent"]
+    lines = ["askdb doctor", DOCTOR_WARNING, "", "## askdb",
+             f"askdb {__version__} · Python {platform.python_version()} · {platform.system()} {platform.machine()}",
+             "", "## 앱 연결", f"앱: {adapter.PRODUCT} · 버전: {det and det['version'] or '없음'}",
+             f"로그인: {apps.LOGIN_WORDS[login_of(adapter, det)] if reason is None else '확인하지 않음'}",
+             f"전송 동의: {consent['at'] if consent else '없음'}", *([reason] if reason else []),
+             "", "## 연결 테스트"]
+    for step in proof["steps"]:
+        lines.append(f"{step['code']} {step['label']}: {STATE_LABELS[step['state']]} ({step['seconds']}초)")
+        lines += [textwrap.indent(text, "  ") for text in (step["detail"], step["hint"]) if text]
+    if proof.get("error"):
+        lines.append(proof["error"])
+    run = proof["run"]
+    lines += ["", "## 테스트 실행", f"종료 코드: {run['code']}", f"작업 폴더의 파일: {run['extra_files']}",
+              f"확인된 모델: {run['model_seen']}", "--- 이벤트", run["stdout"], "--- stderr", run["stderr"]]
+    return redact("\n".join(lines)).replace("\r\n", "\n").replace("\r", "\n") + "\n"
+
+
 def doctor(run_model: bool = True) -> tuple[str, bool]:
     """`askdb doctor`: the report, and whether everything that ran passed."""
     async def run() -> tuple[str, bool]:
         settings, _ = load_settings()
+        if settings["backend"] in apps.ADAPTERS:  # from a terminal only the check that sends nothing
+            proof = await prove(choose(settings), model_run=False)
+            return await report(proof), proof["steps"][0]["state"] == "ok"
         proof = await prove(Choice(cli_opencode.NAME, settings[cli_opencode.NAME]["model"], "auto"),
                             model_run=run_model)
         wanted = proof["steps"] if run_model else proof["steps"][:2]

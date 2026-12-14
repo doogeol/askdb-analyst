@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "askdb"
-version = "0.6.0"
+version = "0.7.0"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",
@@ -12,6 +12,7 @@ dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+desktop = ["pywebview>=6.2,<7"]  # the window of `askdb app`; a server needs none
 docs = ["pypdf>=7.3.1", "olefile>=0.47"]  # .pdf and .hwp text; .hwpx needs nothing
 
 [project.scripts]
@@ -25,4 +26,4 @@ addopts = "-m 'not live'"
 packages = ["askdb"]
 
 [tool.setuptools.package-data]
-askdb = ["sql/*.sql", "static/*"]
+askdb = ["sql/*.sql", "static/*", "shim.js"]

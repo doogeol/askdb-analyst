@@ -8,6 +8,7 @@ Source files are only ever read.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import datetime as dt
 import decimal
 import fnmatch
@@ -18,12 +19,13 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
 import duckdb
 
-from . import extract, osdep, sources
+from . import config, extract, osdep, sources
 from .config import Project, slug
 from .extract import office_lines
 
@@ -75,6 +77,9 @@ CSV_EXT = {".csv", ".tsv"}
 JSON_EXT = {".json", ".jsonl", ".ndjson"}
 SQLITE_EXT = {".db", ".sqlite", ".sqlite3"}
 OFFICE_EXT = {".docx", ".pptx"}
+# Photos and videos are listed, not read; the browser may later ask for them (design 0.7b §2.1).
+MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".m4v", ".webm"}
+MEDIA_TABLE = "docs.media (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT)"
 MAX_OFFICE = 50_000_000  # the file itself, and the XML unpacked from it
 DATA_EXT = CSV_EXT | JSON_EXT | SQLITE_EXT | {".parquet", ".xlsx"}
 MAX_TEXT = 1_000_000
@@ -92,16 +97,52 @@ def lit(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def redact(text: str) -> tuple[str, list[int]]:
-    """Replace secret values. Also return the 1-based line numbers where they started."""
+def redact(text: str, keep_lines: bool = False) -> tuple[str, list[int]]:
+    """Replace secret values. Also return the 1-based line numbers where they started.
+    `keep_lines`: a replaced block leaves as many lines (as `splitlines` counts them) as it had,
+    so that what follows it keeps its numbers. `redact_sql` has no such mode."""
     lines: set[int] = set()
     for pattern, _ in SECRET_PATTERNS:  # all on the original: a replaced block shifts lines
         for match in re.finditer(pattern, text, re.ASCII):  # ASCII \b and \s, like RE2
             start = match.start() + match[0].startswith("\n")
             lines.add(text.count("\n", 0, start) + 1)
     for pattern, replacement in SECRET_PATTERNS:
-        text = re.sub(pattern, replacement, text, flags=re.ASCII)
+        def replaced(match: re.Match) -> str:
+            new = match.expand(replacement)
+            if not keep_lines:
+                return new
+            # The "." makes a break at the very end count too.
+            lost = len(f"{match[0]}.".splitlines()) - len(f"{new}.".splitlines())
+            if lost <= 0:
+                return new
+            # A break that ends the text starts no line: a last line with text must stay one.
+            last = (match.end() == len(match.string)
+                    and match[0].splitlines()[-1] == match[0].splitlines(keepends=True)[-1])
+            return new + "\n" * lost + (" " if last else "")
+
+        text = re.sub(pattern, replaced, text, flags=re.ASCII)
     return text, sorted(lines)
+
+
+ITEM_EVERY, ITEM_CHARS = 0.35, 80  # seconds between two names of what is being read; their length
+
+
+def item_reporter(progress):
+    """`show(name)`: tell a running sync which file or page is being read, at most one name each
+    ITEM_EVERY seconds. A name only (no folders), secrets masked, never kept."""
+    last = float("-inf")
+
+    def show(name: str) -> None:
+        nonlocal last
+        if progress is None or time.monotonic() - last < ITEM_EVERY:
+            return
+        last = time.monotonic()
+        name = " ".join(redact(name[:500])[0].split())
+        if len(name) > ITEM_CHARS:
+            name = name[:ITEM_CHARS - 1] + "…"
+        progress({"stage": "item", "name": name})
+
+    return show
 
 
 def redact_sql(expr: str) -> str:
@@ -245,6 +286,8 @@ class Loader:
         self.chunk_id = 0
         self.options: dict[str, dict] = {}  # source name -> its project.yaml entry
         self.failed_sources: list[str] = []
+        self.ledger: list[tuple] = []  # (source, path, bytes, mtime_ns) of every file of a bundle
+        self.repo_published: dict[str, dict] = {}  # repository snapshots this build took in (repo_publish.load)
 
     def name(self, *parts: str) -> str:
         base = "__".join(slug(p) for p in parts if p)
@@ -456,7 +499,7 @@ class Loader:
         self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)",
                          [source, rel, ext, len(raw), len(lines),
                           hashlib.sha256(raw).hexdigest(), "BEGIN " in body and "PRIVATE KEY" in body])
-        body, redacted = redact(body)
+        body, redacted = redact(body, keep_lines=True)
         if redacted:
             self.skipped.append({"source": source, "path": f"{rel}:{','.join(map(str, redacted[:20]))}",
                                  "reason": f"비밀값 가림 {len(redacted)}줄"})
@@ -498,6 +541,8 @@ class Loader:
             self.sqlite(source, path, rel, stem)
         elif ext == ".xlsx":
             self.xlsx(source, path, rel, stem)
+        elif ext in MEDIA_EXT:
+            self.con.execute("INSERT INTO docs.media VALUES (?,?,?,?)", [source, rel, ext, size])
         elif ext in OFFICE_EXT and size <= MAX_OFFICE:
             self.office(source, path, rel)
         elif ext in extract.FORMATS:
@@ -518,11 +563,93 @@ class Loader:
             return handle.read(4096).lstrip().startswith(b"[")
 
 
+def cached(project: Project, source: dict) -> bool:
+    """Whether an earlier copy of a remote source is there to read when it cannot be updated."""
+    folder = str(source.get("dir", ""))
+    if source["type"] == "github":
+        return (project.repos / folder / ".git").exists()
+    return source["type"] == "site" and (project.sites / folder / "pages.csv").is_file()
+
+
+def signature(path: Path) -> tuple[int | None, int | None]:
+    """What tells a file of a bundle apart from what it was when it was read."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None, None
+    return info.st_size, info.st_mtime_ns
+
+
+def source_entries(project: Project, source: dict, root: Path, report) -> list[tuple]:
+    """What `walk` finds of one source, after its `exclude` and `include`. `report(path, reason)`
+    gets the folders that cannot be listed and how many files `include` left out."""
+    site = source["type"] == "site"
+    # A site's exclude is about URL paths and was applied by the crawler.
+    exclude = [] if site else list(source.get("exclude", []))
+    if project.root.is_relative_to(root.resolve()):  # never ingest our own outputs
+        exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
+    unreadable: list[tuple[str, str]] = []
+    # A page called secrets-guide is a title, not a key file; its text is still redacted.
+    entries = [(path, rel, None if site and reason == "secret" else reason)
+               for path, rel, reason in walk(root, exclude, unreadable)]
+    top = root.resolve()
+    if top.is_relative_to(project.wiki) or project.wiki.is_relative_to(top):  # the wiki is not its own input
+        entries = [e for e in entries if not (top / e[1]).is_relative_to(project.wiki)]
+    for rel, reason in unreadable:
+        report(rel, reason)
+    include = source.get("include")
+    if include:
+        wanted = [e for e in entries if matches(e[1], e[0].name, include)]
+        if len(wanted) < len(entries):
+            report("(include)", f"include 에 맞지 않아 제외: {len(entries) - len(wanted)}개")
+        entries = wanted
+    return entries
+
+
+def data_stem(rel: str) -> str:
+    return slug(rel.rsplit(".", 1)[0])
+
+
+def ambiguous_stems(entries: list[tuple]) -> set[str]:
+    """Decided up front, so a table name never depends on which file was walked first."""
+    stems = Counter(data_stem(rel) for path, rel, reason in entries
+                    if not reason and path.suffix.lower() in DATA_EXT)
+    return {stem for stem, count in stems.items() if count > 1}
+
+
+def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set[str], progress=None) -> None:
+    """Read the files of one source; one that cannot be read is listed, not raised."""
+    ledgered = loader.options[name]["type"] == "files"
+
+    def loaded(done: int) -> None:
+        if progress:
+            progress({"stage": "load", "source": name, "done": done, "total": len(entries)})
+
+    loaded(0)
+    show = item_reporter(progress)
+    for done, (path, rel, reason) in enumerate(entries):
+        if done and done % 25 == 0:
+            loaded(done)
+        if ledgered:  # taken before reading, so a change made meanwhile shows next time
+            loader.ledger.append((name, rel, *signature(path)))
+        if reason:
+            loader.skipped.append({"source": name, "path": rel, "reason": reason})
+            continue
+        show(rel.replace("\\", "/").rsplit("/", 1)[-1])
+        try:
+            loader.file(name, path, rel, ambiguous)
+        except Exception as exc:  # one bad file must not stop the sync
+            loader.skipped.append({"source": name, "path": rel,
+                                   "reason": osdep.describe(exc, path)[:250]})
+    loaded(len(entries))
+
+
 def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,
                  progress=None) -> Loader:
     con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
     con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
                 "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
+    con.execute(f"CREATE TABLE {MEDIA_TABLE}")
     con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, "
                 "start_line BIGINT, end_line BIGINT, content VARCHAR)")
     configured = project.load()["sources"]
@@ -537,64 +664,63 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
             loader.options[name] = source
             if progress:
                 progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
-            site = source["type"] == "site"
 
             def report(path: str, reason: str) -> None:
                 loader.skipped.append({"source": name, "path": path, "reason": reason})
 
+            analytic = False
+            if source["type"] == "github":
+                try:
+                    analytic = config.analytics(source) is not None
+                except ValueError as exc:
+                    loader.failed_sources.append(name)
+                    errors.append(f"{name}: {exc}")
+                    loader.skipped.append({"source": name, "path": "(저장소 분석)",
+                                           "reason": f"분석 설정 오류: {exc}"[:250]})
+                    continue
+            if analytic:  # the repository job and the snapshot of repo_publish (imported here: it needs this module)
+                from . import repo_publish
+
+                def resolve(pulling: bool) -> Path:
+                    return repo_publish.resolve(project, source, pulling, progress, report)
+            else:
+                def resolve(pulling: bool) -> Path:
+                    return sources.resolve(project, source, pulling, progress, report)
+
             try:
-                root = sources.resolve(project, source, pull, progress, report)
+                try:
+                    root = resolve(pull)
+                except Exception as exc:
+                    # An address the crawler may not contact is not an outage: that source fails.
+                    if getattr(exc.__context__, "refused", False) or not (pull and cached(project, source)):
+                        raise
+                    try:
+                        root = resolve(False)
+                    except Exception:
+                        raise exc from None
+                    report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
             except Exception as exc:  # one unreachable source must not stop the sync
                 loader.failed_sources.append(name)
                 errors.append(f"{name}: {exc}")
                 loader.skipped.append({"source": name, "path": "(소스 전체)",
                                        "reason": f"소스 실패: {exc}"[:250]})
                 continue
-            # A site's exclude is about URL paths and was applied by the crawler.
-            exclude = [] if site else list(source.get("exclude", []))
-            if project.root.is_relative_to(root.resolve()):  # never ingest our own outputs
-                exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
-            unreadable: list[tuple[str, str]] = []
-            # A page called secrets-guide is a title, not a key file; its text is still redacted.
-            entries = [(path, rel, None if site and reason == "secret" else reason)
-                       for path, rel, reason in walk(root, exclude, unreadable)]
-            for rel, reason in unreadable:
-                report(rel, reason)
-            include = source.get("include")
-            if include:
-                wanted = [e for e in entries if matches(e[1], e[0].name, include)]
-                if len(wanted) < len(entries):
-                    loader.skipped.append({
-                        "source": name, "path": "(include)",
-                        "reason": f"include 에 맞지 않아 제외: {len(entries) - len(wanted)}개"})
-                entries = wanted
-            # Decided up front, so a table name never depends on which file was walked first.
-            stems = Counter(slug(rel.rsplit(".", 1)[0]) for path, rel, reason in entries
-                            if not reason and path.suffix.lower() in DATA_EXT)
-            ambiguous = {stem for stem, count in stems.items() if count > 1}
-
-            def loaded(done: int) -> None:
-                if progress:
-                    progress({"stage": "load", "source": name, "done": done, "total": len(entries)})
-
-            loaded(0)
-            for done, (path, rel, reason) in enumerate(entries):
-                if done and done % 25 == 0:
-                    loaded(done)
-                if reason:
-                    loader.skipped.append({"source": name, "path": rel, "reason": reason})
-                    continue
+            guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
+            with guard as held:
+                if not held:
+                    report("(저장소 분석)", "작업 폴더를 쓰는 중이라 지금 상태 그대로 읽었습니다")
+                if analytic:  # the head of the tree that is read next, for repo_publish.load
+                    if getattr(loader, "repo_heads", None) is None:
+                        loader.repo_heads = {}
+                    loader.repo_heads[name] = repo_publish.clone_head(project, source)
+                entries = source_entries(project, source, root, report)
+                load_entries(loader, name, entries, ambiguous_stems(entries), progress)
+            history = []
+            if not (analytic and repo_publish.has_snapshot(project, source)):
                 try:
-                    loader.file(name, path, rel, ambiguous)
-                except Exception as exc:  # one bad file must not stop the sync
-                    loader.skipped.append({"source": name, "path": rel,
-                                           "reason": osdep.describe(exc, path)[:250]})
-            loaded(len(entries))
-            try:
-                history = sources.commits(root)
-            except sources.GitMissing as exc:
-                history = []
-                report(".git (commit log)", str(exc))
+                    history = sources.commits(root)
+                except sources.GitMissing as exc:
+                    report(".git (commit log)", str(exc))
             if history:
                 loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
                                  list(history[0]), (list(r.values()) for r in history),

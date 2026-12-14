@@ -293,6 +293,28 @@ const named = (lang) => LANGUAGES.get(String(lang || "").toLowerCase());
 
 export const known = (lang) => named(lang) !== undefined;
 
+// Extension -> language name. Names without rules of their own get the plain colouring (strings and
+// numbers); prose and data without strings are left out and stay uncoloured.
+const EXTENSIONS = new Map(Object.entries({
+  sql: "sql", py: "python", pyw: "python", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "jsx",
+  ts: "typescript", mts: "typescript", cts: "typescript", tsx: "tsx", vue: "html", svelte: "html",
+  json: "json", jsonl: "json", ndjson: "json", html: "html", htm: "html", xml: "xml", svg: "svg",
+  xsd: "xml", css: "css", scss: "css", less: "css", sh: "bash", bash: "bash", zsh: "bash", ps1: "powershell",
+  psm1: "powershell", java: "java", kt: "kotlin", kts: "kotlin", scala: "scala", groovy: "groovy",
+  gradle: "groovy", go: "go", rs: "rust", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp", cs: "csharp",
+  rb: "ruby", php: "php", swift: "swift", m: "objc", r: "r", lua: "lua", pl: "perl", yml: "yaml",
+  yaml: "yaml", toml: "toml", ini: "ini", cfg: "ini", conf: "ini", properties: "properties", bat: "bat",
+  cmd: "bat", tf: "hcl", proto: "protobuf", graphql: "graphql", dockerfile: "bash",
+}));
+
+// "" when the name says nothing about the language.
+export function langOf(path) {
+  const name = String(path ?? "").split("/").pop().toLowerCase();
+  if (name === "dockerfile" || name === "makefile") return "bash";
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : EXTENSIONS.get(name.slice(dot + 1)) || "";
+}
+
 function tooLong(text) {
   if (text.length > MAX_CHARS) return true;
   let lines = 1;

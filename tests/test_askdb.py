@@ -31,6 +31,7 @@ from askdb.db import QueryError, run_query
 from askdb.ingest import lit, office_lines, redact, redact_sql, sensitive_column, walk
 from askdb.mcp_server import build_server
 from askdb.model import sync
+from conftest import Streams
 
 SHOP = Path(__file__).parent.parent / "examples" / "shop"
 
@@ -273,7 +274,7 @@ def test_row_limit_and_timeout(project):
 
 
 def test_gold_sql_matches_hand_computed_values(project):
-    assert evals.check_gold(project)
+    assert all(r["passed"] for r in evals.check_gold(project))
 
 
 def test_result_comparison():
@@ -309,7 +310,7 @@ def test_agent_loop_over_real_mcp_server(project, monkeypatch):
     ]
     seen = []
 
-    class Messages:
+    class Messages(Streams):
         async def create(self, **kwargs):
             seen.append(kwargs["messages"][-1])
             return NS(content=script.pop(0), stop_reason="tool_use", usage=NS(
@@ -352,7 +353,7 @@ def test_chat_history_carries_only_a_digest(project, monkeypatch):
               [call("report", {"answer": "둘"})]]
     seen = []
 
-    class Messages:
+    class Messages(Streams):
         async def create(self, **kwargs):
             seen.append(list(kwargs["messages"]))
             return NS(content=script.pop(0), stop_reason="tool_use", usage=NS(
@@ -554,6 +555,7 @@ def test_sync_reports_progress(tmp_path):
     p = folder_project(tmp_path, {f"t{i:02}.csv": "n\n1\n" for i in range(30)})
     events = []
     sync(p, progress=events.append)
+    events = [e for e in events if e["stage"] != "item"]  # names: test_sync_item.py
     assert [e["stage"] for e in events] == ["pull", "load", "load", "load", "model", "swap"]
     assert events[0] == {"stage": "pull", "source": "s", "i": 1, "n": 1}
     assert [e["done"] for e in events[1:4]] == [0, 25, 30] and events[3]["total"] == 30

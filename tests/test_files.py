@@ -521,3 +521,208 @@ def test_files_without_an_extension_are_read_only_when_they_are_plain_text(tmp_p
     reasons = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
     assert reasons == {**{name: "지원하지 않는 형식 또는 크기" for name in {**binary, **hidden}},
                        **{name: "secret" for name in refused_}}
+
+
+# ---- the file API (`askdb.files`, `GET /files`, `GET /files/text`) ----
+
+import contextlib  # noqa: E402
+
+import duckdb  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+
+from askdb import files, web  # noqa: E402
+
+LONG = [f"line {n}" for n in range(1, 501)]
+LONG[99:250] = [""] * 151  # lines 100-250: whole chunks of nothing but blank lines
+LONG[300:303] = ["", "   ", "\t"]
+LONG[-1] = "마지막 줄"
+HOSTILE = ["'", "' OR '1'='1", '"', "%", "a\0b", "../..", "s'; DROP TABLE docs.files; --", "x" * 5000,
+           "\ud800"]
+
+
+def tree_project(base, contents: dict) -> Project:
+    data = base / "data"
+    for name, content in contents.items():
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        (data / name).write_bytes(content.encode() if isinstance(content, str) else content)
+    project = Project(base / "ws" / "p")
+    project.init()
+    project.save({"sources": [{"name": "s", "type": "folder", "path": str(data)}]})
+    return project
+
+
+@pytest.fixture(scope="module")
+def browsed(tmp_path_factory):
+    project = tree_project(tmp_path_factory.mktemp("browse"), {
+        "long.py": "\n".join(LONG) + "\n",
+        "src/order/OrderService.java": 'class A {\n  String password = "hunter22";\n}\n',
+        "src/Readme.md": "읽어 주세요\n",
+        "src/it's 100%/a_b.txt": "quoted\n",
+        "data/매출.csv": "a,b\n1,2\n",
+        "data/C#.csv": "a\n1\n",
+        "empty.txt": "",
+        "blank.txt": "\n\n\n",
+        "wide.txt": "a\n" + "w" * 9000 + "\nafter\n",
+    })
+    sync(project)
+    return project
+
+
+def test_read_rebuilds_a_file_line_for_line(browsed):
+    found = files.read(browsed, "s", "long.py", 1, 2000)
+    assert found["text"].split("\n") == LONG[:300] + ["", "   ", "\t"] + LONG[303:]
+    assert (found["from"], found["to"], found["lines"], found["ext"]) == (1, 500, 500, ".py")
+    assert found["notes"] == [] and found["synced_at"] and found["bytes"] > 0
+    assert (found["source"], found["path"]) == ("s", "long.py")
+
+
+def test_read_pages(browsed):
+    def page(start, count):
+        found = files.read(browsed, "s", "long.py", start, count)
+        return found["from"], found["to"], found["text"].split("\n")
+
+    assert page(251, 5) == (251, 255, LONG[250:255])
+    assert page(58, 6) == (58, 63, LONG[57:63])  # across two chunks
+    assert page(100, 151) == (100, 250, [""] * 151)
+    assert page(499, 500) == (499, 500, ["line 499", "마지막 줄"])
+    assert page(501, 10) == (501, 500, [""])
+    empty = files.read(browsed, "s", "empty.txt")
+    assert (empty["lines"], empty["from"], empty["to"], empty["text"]) == (0, 1, 0, "")
+    assert files.read(browsed, "s", "blank.txt")["text"] == "\n\n"
+
+
+def test_read_says_what_was_cut_and_what_was_redacted(browsed):
+    wide = files.read(browsed, "s", "wide.txt")
+    assert wide["text"].split("\n") == ["a", "w" * (ingest.CHUNK_CHARS * 2 - 2), "after"]
+    assert wide["notes"] == [files.CUT_NOTE]
+    assert files.read(browsed, "s", "wide.txt", 1, 1)["notes"] == [files.CUT_NOTE]
+    java = files.read(browsed, "s", "src/order/OrderService.java")
+    assert "hunter22" not in java["text"] and '"[REDACTED]"' in java["text"]
+    assert java["notes"] == ["비밀값 가림 1줄"]
+
+
+def test_listing_one_folder(browsed):
+    root = files.list_dir(browsed, "s")
+    assert root["dirs"] == ["data", "src"] and not root["truncated"] and root["tables"] == []
+    assert [f["path"] for f in root["files"]] == ["blank.txt", "empty.txt", "long.py", "wide.txt"]
+    assert root["files"][2] == {"source": "s", "path": "long.py", "ext": ".py",
+                                "bytes": (browsed.root.parent.parent / "data" / "long.py").stat().st_size,
+                                "lines": 500}
+    src = files.list_dir(browsed, "s", "src/")
+    assert src["dirs"] == ["it's 100%", "order"] and [f["path"] for f in src["files"]] == ["src/Readme.md"]
+    assert [f["path"] for f in files.list_dir(browsed, "s", "src/it's 100%")["files"]] == ["src/it's 100%/a_b.txt"]
+    data = files.list_dir(browsed, "s", "data")  # a folder of data files only
+    assert data["files"] == [] and sorted(t["origin"] for t in data["tables"]) == ["data/C#.csv", "data/매출.csv"]
+    assert all(t["name"].startswith("model.") and t["source"] == "s" for t in data["tables"])
+
+
+def test_tables_of_sheets_sit_where_their_file_is(tmp_path):
+    project = tree_project(tmp_path, {"a.txt": "x\n"})
+    sync(project)
+    with duckdb.connect(str(project.warehouse)) as con:
+        for n, origin in enumerate(("d/book.XLSX#1/4분기", "d/shop.db#a/b", ".git (commit log)")):
+            con.execute("INSERT INTO agents.tables VALUES (?,'','','',0,'s',?,'draft')", [f"model.t{n}", origin])
+    assert files.list_dir(project, "s")["dirs"] == ["d"] and files.list_dir(project, "s")["tables"] == []
+    assert [t["origin"] for t in files.list_dir(project, "s", "d")["tables"]] == ["d/book.XLSX#1/4분기",
+                                                                                  "d/shop.db#a/b"]
+    assert [t["name"] for t in files.search(project, "book")["tables"]] == ["model.t0"]
+
+
+def test_search_by_file_name(browsed):
+    def names(q):
+        found = files.search(browsed, q)
+        assert found["dirs"] == []
+        return [f["path"] for f in found["files"]], [t["origin"] for t in found["tables"]]
+
+    assert names("SERVICE") == (["src/order/OrderService.java"], [])
+    assert names("매출") == ([], ["data/매출.csv"])
+    assert names("a_b") == (["src/it's 100%/a_b.txt"], [])
+    assert names("src") == ([], [])  # names, not folders
+    assert names("_") == (["src/it's 100%/a_b.txt"], [])  # not a wildcard
+    assert names("%%") == ([], []) and names("' OR '1'='1") == ([], [])
+
+
+def test_unknown_and_hostile_names_find_nothing(browsed):
+    assert files.read(browsed, "s", "no.py") is None
+    assert files.read(browsed, "other", "long.py") is None
+    assert files.read(browsed, "s", "data/매출.csv") is None  # a table, not a document
+    assert files.list_dir(browsed, "other") is None
+    assert files.list_dir(browsed, "s", "nowhere") is None
+    assert files.list_dir(browsed, "s", "long.py") is None
+    for bad in HOSTILE:
+        assert files.read(browsed, bad, "long.py") is None, bad
+        assert files.read(browsed, "s", bad) is None, bad
+        assert files.list_dir(browsed, bad) is None, bad
+        assert files.list_dir(browsed, "s", bad) is None, bad
+        found = files.search(browsed, bad)  # "%" is only in a folder name, which is not searched
+        assert found["files"] == [] and found["tables"] == [], bad
+    assert files.read(browsed, "s", "long.py")["lines"] == 500  # nothing was dropped
+
+
+def test_without_a_warehouse(tmp_path):
+    project = tree_project(tmp_path, {"a.txt": "x\n"})
+    nothing = {"dirs": [], "files": [], "tables": [], "truncated": False}
+    assert files.list_dir(project, "s") == nothing and files.search(project, "txt") == nothing
+    assert files.list_dir(project, "t") is None and files.list_dir(project, "s", "d") is None
+    assert files.read(project, "s", "a.txt") is None
+    assert not project.warehouse.exists()
+
+
+def test_listing_and_search_are_capped_and_fast(tmp_path):
+    project = tree_project(tmp_path, {"a.txt": "x\n"})
+    sync(project)
+    with duckdb.connect(str(project.warehouse)) as con:
+        con.execute("INSERT INTO docs.files SELECT 's', 'big/d' || (i % 20) || '/file' || i || '.java', '.java', "
+                    "100, 10, 'x', false FROM range(20000) t(i)")
+        con.execute("INSERT INTO docs.files SELECT 's', 'flat/f' || i || '.py', '.py', 1, 1, 'x', false "
+                    "FROM range(2001) t(i)")
+    started = time.perf_counter()
+    one = files.list_dir(project, "s", "big/d7")
+    took = time.perf_counter() - started
+    print(f"one folder of a source with 22 001 files: {took:.3f}s")
+    assert len(one["files"]) == 1000 and not one["truncated"] and took < 1
+    assert len(files.list_dir(project, "s", "big")["dirs"]) == 20
+    flat = files.list_dir(project, "s", "flat")
+    assert len(flat["files"]) == files.MAX_LIST and flat["truncated"]
+    found = files.search(project, "java")
+    assert len(found["files"]) == files.MAX_FOUND and found["truncated"]
+
+
+@contextlib.contextmanager
+def signed_in(project):
+    app = web.create_app(project.root.parent, 8765, "t")
+    with TestClient(app, base_url="http://127.0.0.1:8765", follow_redirects=False) as client:
+        client.cookies.set("askdb_8765", "t")
+        yield client
+
+
+def test_file_routes(browsed):
+    base = "/api/projects/p/files"
+    with signed_in(browsed) as c:
+        listed = c.get(base, params={"source": "s", "dir": "src"})
+        assert listed.status_code == 200 and listed.json()["dirs"] == ["it's 100%", "order"]
+        assert c.get(base, params={"source": "s", "q": ""}).json()["dirs"] == ["data", "src"]
+        assert [f["path"] for f in c.get(base, params={"q": "readme"}).json()["files"]] == ["src/Readme.md"]
+        for q in ("a", "x" * 101):
+            assert c.get(base, params={"q": q}).status_code == 400
+        assert c.get(base).status_code == 400
+
+        text = c.get(base + "/text", params={"source": "s", "path": "long.py", "from": 499, "count": 2000})
+        assert text.status_code == 200 and text.json()["text"] == "line 499\n마지막 줄"
+        assert set(text.json()) == {"source", "path", "ext", "lines", "bytes", "from", "to", "text", "notes",
+                                    "synced_at"}
+        assert c.get(base + "/text", params={"source": "s", "path": "long.py"}).json()["to"] == 500
+        for bad in ({"from": 0}, {"from": "x"}, {"from": "9" * 40}, {"count": 0}, {"count": 2001},
+                    {"count": "-1"}):
+            assert c.get(base + "/text", params={"source": "s", "path": "long.py", **bad}).status_code == 400, bad
+        missing = c.get(base + "/text", params={"source": "s", "path": "no.py"})
+        assert missing.status_code == 404
+        assert missing.json() == {"error": "이 파일은 지금 자료에 없습니다", "code": "not_found"}
+        for query in ("source=%27&path=long.py", "source=s&path=%00", "source=s&path=%25%27%22",
+                      "source=%00&path=%00", "source=s&path=..%2F..%2Fproject.yaml", "path=long.py"):
+            assert c.get(f"{base}/text?{query}").status_code == 404, query
+        for query in ("source=%00", "source=s&dir=%27%25", "source=s&dir=..", "source=%27"):
+            assert c.get(f"{base}?{query}").status_code == 404, query
+        assert c.get("/api/projects/nope/files?source=s").status_code == 404
+        c.cookies.clear()
+        assert c.get(base + "?source=s").status_code == 401

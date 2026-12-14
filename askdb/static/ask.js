@@ -1,24 +1,76 @@
 // 질문: one thread of question/answer blocks, each answer carrying its own evidence, the answer in
 // the making with its expected time, and a composer that is never re-created (design §5, §8).
-import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, openDialog, dataTable, emptyState,
-  num, seconds, skeleton, tableButtons, copyText, cellText, viewhead } from "./ui.js";
+import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
+  num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
+  when, floatingOpen, summary, openPopover } from "./ui.js";
 import { renderText } from "./markdown.js";
 import { deckViewer } from "./slides.js";
-import { syncInfo, start as startSync, openAdd } from "./sources.js";
+import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
+import { appButton } from "./tabs.js";
+import * as diffView from "./diff.js";
+import * as showView from "./show.js";
+import * as citeView from "./cite.js";
+import * as basisView from "./basis.js";
+import * as followups from "./followups.js";
+import * as saved from "./saved.js";
+import * as wikinotes from "./wikinotes.js";
+import * as correct from "./correct.js";
+import * as board from "./board.js";
+import * as files from "./files.js";
+import * as upload from "./upload.js";
+import * as evals from "./evals.js";
+import * as models from "./models.js";
+
+// A code block scrolls and takes the keyboard focus: it is a named region (the name says what is in it).
+const codeBlock = (text, options = {}) => {
+  const box = plainCode(text, options);
+  const pre = box.querySelector("pre.code");
+  pre?.setAttribute("role", "region");
+  pre?.setAttribute("aria-label", options.lang === "sql" ? "SQL 코드" : "코드");
+  return box;
+};
 
 const STOPPED = "중지했습니다.";
+const ESC_HINT = "Esc 두 번으로 중지";
+const NOTE_SHORT = "질문과 조회 결과는 연결된 모델로 전송됩니다.";
 const LONG = 25 * 60;  // seconds after which the limit is announced
 const SOURCES_SHOWN = 5;
+const ROWS_SHOWN = 50;  // files of a result that get an 열기 button
+// `source/path`, `source/path:12` or `source/path:12-15`
+const REFERENCE = /^([^/\n]+)\/([^:\n]*[^:/\n])(?::(\d{1,7})(?:-(\d{1,7}))?)?$/;
 const PHASES = [["queued", "대기"], ["starting", "준비"], ["model", "모델 응답 대기"], ["query", "조회 실행"],
   ["finishing", "표와 차트 만드는 중"]];
 
-let app, root, head, thread, emptyBox, items, pendingBox, composer, why, form, input, send, hint, note;
-let shownCid = null, headKey = "", whyKey = "", sendKind = "", composerError = null, sending = false;
+// Chat attachments (design §10). The types are uploads.ACCEPTED (tests/test_attach.py compares);
+// a name without an extension is left to the server, which reads it.
+const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp cs cshtml css csv cxx dart docx erl ex exs "
+  + "f90 go gradle graphql groovy h hh hpp html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
+  + "mjs mk mm ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
+  + "swift tf toml ts tsv tsx txt vb vue xlsx xml yaml yml"
+  + " png jpg jpeg gif webp bmp mp4 m4v webm").split(" ");  // photos and videos (design 0.7b §2.1)
+const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
+const UNREAD = ["uploading", "reading", "stalled"];  // a question waits for these
+const READING = "파일을 읽는 중입니다";
+const STALLED = "읽지 못한 첨부 파일이 있습니다. 다시 읽거나 첨부에서 빼세요.";
+const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장되어 다음 질문에도 쓰입니다. 원본 파일은 AI로 보내지 않습니다.";
+const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
+  refused: "올리지 못함" };
+
+let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo;
+let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
+let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
+let scopeButton, categories = [];  // of the open project, for the scope chip
+let jump, escArmed = null;  // the 새 답 pill; the timer of the first Esc
 let position = null;  // null: show the latest
 let pending = null, ticking = null;
 const shown = new Map();   // entry id -> its element
-const drafts = new Map();  // conversation id -> unsent text
+const working = new Set();  // conversations whose send or stop request is on its way
 const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
+
+let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
+let queue = Promise.resolve(), sending = 0;  // attached files are sent one by one
+// Stored files that may not be in the warehouse yet, and the sync asked for to read them.
+const unread = { paths: new Set(), timer: null, looking: false, asked: false, rounds: 0, after: 0 };
 
 export function init(given) {
   app = given;
@@ -27,37 +79,127 @@ export function init(given) {
   emptyBox = h("div");
   items = h("div", { class: "entries" });
   pendingBox = h("div");
-  thread = h("div", { class: "thread" }, emptyBox, items, pendingBox);
+  followBox = h("div");
+  // The pill that says an answer arrived below while the thread is scrolled up (design §11.2).
+  jump = h("div", { class: "jump", role: "status", hidden: true },
+    btn("새 답", toLatest, { kind: "small", glyph: "chev-down", attrs: { "data-key": "new-answer" } }));
+  thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용" }, emptyBox, items, pendingBox, followBox, jump);
+  thread.addEventListener("scroll", () => { if (!jump.hidden && nearBottom()) jump.hidden = true; }, { passive: true });
+  new MutationObserver((list) => { for (const { addedNodes } of list) addedNodes.forEach(watchWide); })
+    .observe(thread, { childList: true, subtree: true });
   why = h("div", { class: "composer-why" });
+  chips = h("div", { class: "composer-chips", hidden: true });
+  // The scope chip of the control row (design §5.9, owner decision Q6): the same dialog and requests as ever.
+  scopeButton = h("button", { type: "button", class: "btn quiet small cbtn scope-pick", "data-key": "scope",
+    "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") scopeDialog().catch(app.fail); } },
+  icon("src"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "범위: "), h("span", { class: "cb-val" })),
+  icon("chev-down", "chev"));
   input = h("textarea", { id: "question", rows: "1", maxlength: "4000", "aria-label": "질문", enterkeyhint: "send",
-    placeholder: "데이터에 대해 물어보세요", oninput: () => { grow(); paintSend(); },
+    placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229 || app.state.mode === "app") return;
       e.preventDefault();
       submit();
     } });
-  send = h("button", { type: "submit", class: "btn iconbtn primary", "data-key": "send" });
+  // The send slot: 보내기 while idle, 중지 while this tab answers (paintSend).
+  send = h("button", { type: "button", class: "btn iconbtn primary", "data-key": "send",
+    onclick: () => {
+      if (runningItem()) { stop(send); return; }
+      submit();
+      input.focus({ preventScroll: true });  // after sending, the focus stays in the textarea (design §10.5)
+    } });
+  picker = h("input", { type: "file", multiple: true, hidden: true, accept: EXTENSIONS.map((e) => `.${e}`).join(","),
+    onchange: () => { const found = [...picker.files]; picker.value = ""; attach(found); } });
+  clip = btn(null, () => picker.click(), { kind: "quiet iconbtn small", glyph: "clip",
+    attrs: { "aria-label": "파일 첨부", "data-tip": "파일 첨부", "data-key": "attach", hidden: true } });
   form = h("form", { class: "composer-box", novalidate: true,
-    onsubmit: (e) => { e.preventDefault(); if (runningItem()) stop(send); else submit(); } }, input, send);
+    onsubmit: (e) => { e.preventDefault(); if (runningItem()) stop(send); else submit(); } }, picker, input);
+  tray = h("div", { class: "stack composer-tray", role: "group", "aria-label": "첨부 파일", hidden: true });
   hint = h("p", { class: "composer-hint" });
-  note = h("p", { class: "composer-note" });
-  composer = h("div", { class: "composer" }, why, form, hint, note);
+  // One line under the box: the estimate and where the question goes; the long sentences sit behind the info button.
+  noteText = h("p", { class: "cn-text", role: "status" });
+  noteInfo = h("button", { type: "button", class: "cn-info", "aria-label": "전송 방식과 입력 방법 자세히 보기",
+    "data-tip": "전송 방식과 입력 방법", "data-key": "note-info", hidden: true, onclick: () => openNoteInfo() }, icon("info", "s16"));
+  note = h("div", { class: "composer-note" }, noteText, noteInfo);
+  models.init(app, {
+    choice: choiceOf,
+    choose: chooseModel,
+    answering: () => !!runningItem(),
+    repaint: () => { if (app.state.view === "ask") paint(); },
+  });
+  composer = h("div", { class: "composer" }, why, chips, tray, form, models.bar, hint, note);
+  // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
+  // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
+  composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
+  models.row.prepend(clip, scopeButton);
+  models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), send);
   root.append(head, thread, composer);
+  dropTarget();
+  input.addEventListener("paste", (e) => {
+    const found = [...(e.clipboardData?.files || [])];
+    if (!found.length || !canAttach()) return;
+    e.preventDefault();
+    attach(found);
+  });
   new ResizeObserver(grow).observe(input);
+  document.addEventListener("visibilitychange", seen);
+  document.addEventListener("keydown", escape);
+  correct.init(app, { changed: markCorrected });
+  addEventListener("beforeprint", () => openForPrint());
+  addEventListener("afterprint", () => closeAfterPrint());
+}
+
+// Paper has the 근거 of every answer it shows, opened or not; the screen goes back to what it was.
+let unfolded = [], restore = [];
+function openForPrint() {
+  restore = [...items.querySelectorAll(".tablecard")].map((box) => box.unfold?.()).filter(Boolean);
+  for (const panel of items.querySelectorAll(".how[hidden]")) {
+    if (!panel.childElementCount) builders.get(panel)?.();
+    panel.hidden = false;
+    unfolded.push(panel);
+  }
+}
+function closeAfterPrint() {
+  for (const panel of unfolded) panel.hidden = true;
+  for (const fold of restore) fold();
+  unfolded = [];
+  restore = [];
 }
 
 export function reset() {
   clearThread();
-  drafts.clear();
+  working.clear();
   estimates.clear();
+  categories = [];
+  models.reset();
   shownCid = null;
   input.value = "";
-  headKey = "";
+  headKey = chipKey = trayKey = "";
+  clearTimeout(unread.timer);
+  unread.timer = null;
+  unread.paths.clear();
+  unread.asked = false;
+  fill(tray);
+  tray.hidden = true;
+  fill(chips);
   fill(emptyBox);
 }
 
-export function leave() { position = nearBottom() ? null : thread.scrollTop; }
+// The scroll position belongs to the tab. Called while the view still shows it.
+export function leave() {
+  if (root.hidden) return;
+  position = nearBottom() ? null : thread.scrollTop;
+  const cache = app.state.tabs.get(shownCid);  // a tab just closed keeps no cache
+  if (cache) cache.scroll = position === null ? null : { top: position, count: current()?.entries.length ?? 0 };
+}
+
+// 고급 기능 표시 moved: the turns drawn so far are dropped and drawn again when the thread is next painted.
+export function advanced() {
+  for (const element of shown.values()) element.remove();
+  shown.clear();
+  endPending();
+}
 
 export function enter() {
   // `askdb doctor` in a terminal may have changed this since the page loaded.
@@ -67,6 +209,10 @@ export function enter() {
   else thread.scrollTop = position;
   toScrollTarget();
   grow();
+  loadCategories();
+  saved.load();
+  correct.load();
+  models.warm();
 }
 
 // --- state --------------------------------------------------------------------------------------
@@ -93,9 +239,31 @@ const node = () => {
 
 const url = (cid) => `${app.base()}/chats/${cid}`;
 
+// What the tab of a conversation keeps, if it keeps anything yet.
+const peek = (cid) => app.state.tabs.get(cid);
+
+function keepDraft() {
+  if (shownCid) app.tabs.cache(shownCid).draft = input.value;
+}
+
+// Seen: the tab is in front, the window can be seen, and the newest entry is on the page.
+function seen() {
+  const chat = current();
+  if (!chat || app.state.view !== "ask" || root.hidden || document.visibilityState !== "visible") return;
+  const newest = chat.entries[chat.entries.length - 1];
+  if (newest && shown.has(newest.id)) app.markSeen(app.state.cid, chat.entries.length);
+}
+
 // --- scrolling ----------------------------------------------------------------------------------
 
 const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// The 새 답 pill: something arrived below the place the reader is at.
+function toLatest() {
+  jump.hidden = true;
+  thread.scrollTo({ top: thread.scrollHeight, behavior: calm() ? "auto" : "smooth" });
+}
 
 // The newest answer from its question on; the answer in the making at its end.
 function showLatest() {
@@ -141,26 +309,37 @@ export function paint() {
   paintPending();
   paintEmpty();
   paintComposer();
-  if (!project) fill(emptyBox, skeleton());
+  paintFollowups(chat);
+  saved.paint();
+  if (!project) fill(emptyBox, threadSkeleton());
   toScrollTarget();
+  seen();
+}
+
+// Under the last answer only, and not while the next one is being made.
+function paintFollowups(chat) {
+  const entry = chat && !app.state.deleted && !runningItem() ? chat.entries[chat.entries.length - 1] : null;
+  followups.paint(followBox, { entry, held: working.has(app.state.cid) ? "보내는 중입니다" : sendWhy(true),
+    ask: (text) => { if (app.state.mode !== "app") input.focus({ preventScroll: true }); submit(text); } });
 }
 
 function clearThread() {
   shown.clear();
   fill(items);
+  followups.paint(followBox, { entry: null });
   endPending();
   widths.disconnect();
   composerError = null;
   whyKey = sendKind = "";
   position = null;
+  jump.hidden = true;
 }
 
 function switchTo(cid) {
-  if (isReal(shownCid) || shownCid === "new") drafts.set(shownCid, input.value);
   clearThread();
   fill(emptyBox);
   shownCid = cid;
-  input.value = drafts.get(cid) || "";
+  input.value = peek(cid)?.draft || "";
 }
 
 const modelName = () => {
@@ -190,24 +369,27 @@ function paintHead() {
   if (head.querySelector("input")) return;  // a rename is being typed there
   const { cid, mode, newParent, deleted } = app.state;
   const found = isReal(cid) && !deleted ? node() : null;
-  const title = found ? found.title : cid === "new" ? "새 대화" : "질문";
+  const title = found ? found.title : cid === "new" ? "새 대화" : "대화";
   const crumbs = [app.state.id, ...folders(found ? found.parent : cid === "new" ? newParent : null)].filter(Boolean);
   const answering = !!runningItem();
-  const key = JSON.stringify([mode, cid, title, crumbs, found?.pinned, !!found, answering]);
+  // 고급 기능 표시 is in the key: the 내보내기 link's address carries it (`sql=0`).
+  const key = JSON.stringify([mode, cid, title, crumbs, found?.pinned, !!found, answering, app.hasExcel(), app.advanced()]);
   if (key === headKey) return;
   headKey = key;
 
   const appMode = mode === "app";
   const newButton = appMode && btn(null, () => app.newChat(found?.parent ?? null),
     { kind: "quiet iconbtn", glyph: "edit", attrs: { "aria-label": "새 대화", "data-tip": "새 대화", "data-key": "new-chat" } });
-  const exportName = "Markdown으로 내보내기";
+  const exportName = "Markdown으로 내보내기", excelName = "엑셀로 내보내기";
   const actions = [];
-  if (appMode) actions.push(newButton);
-  else if (found) {
+  if (appMode) actions.push(newButton, cid && appButton());
+  if (!appMode && found) {
     actions.push(
       btn("새 창", () => app.openWindow(cid), { kind: "quiet small", glyph: "window", attrs: { "data-key": "open-window" } }),
       h("a", { class: "btn quiet small", href: app.exportUrl(cid), download: "", "data-key": "export", title: exportName },
-        icon("export"), "내보내기"));
+        icon("export"), "내보내기"),
+      app.hasExcel() && btn("엑셀", () => downloadFrom(app.excelUrl(cid), "askdb.xlsx"),
+        { kind: "quiet small", glyph: "down", attrs: { "data-key": "export-xlsx", title: excelName } }));
   }
   const menu = found && [
     appMode && { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(cid) },
@@ -215,6 +397,8 @@ function paintHead() {
     { label: found.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => patch(found.id, { pinned: !found.pinned }) },
     { label: "이동…", icon: "move", onSelect: () => moveDialog(found) },
     appMode && { label: exportName, icon: "export", onSelect: () => download(app.exportUrl(cid)) },
+    appMode && app.hasExcel() && { label: excelName, icon: "export",
+      onSelect: () => downloadFrom(app.excelUrl(cid), "askdb.xlsx") },
     "sep",
     { label: "삭제", icon: "trash", danger: true, disabled: answering, onSelect: () => remove(found) },
   ].filter(Boolean);
@@ -223,8 +407,129 @@ function paintHead() {
     // viewhead puts the old title back and reports when this rejects.
     titleEdit: found ? (value) => app.mutateChats(() => app.api(url(found.id), "PATCH", { title: value })) : null,
   });
+  const focused = head.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
   head.replaceWith(next);
   head = next;
+  if (focused) head.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+// --- the scope of a question ---------------------------------------------------------------------
+
+async function loadCategories() {
+  const id = app.state.id;
+  if (!id) return;
+  try {
+    const data = await app.api(`${app.base(id)}/categories`);
+    if (id !== app.state.id) return;
+    categories = data.categories;
+  } catch {
+    return;  // the chip stays as it was; a lost connection has its own banner
+  }
+  if (app.state.view === "ask") paintComposer();
+}
+
+// A conversation not yet made keeps its choice in the tab until it exists.
+const scopeOf = (cid) => peek(cid)?.scope ?? (isReal(cid) ? node()?.scope : null) ?? [];
+
+// Updates the chip; false only where there is no conversation. The chip stays in its place whatever the state, so that the
+// row of controls never shifts: while an answer is made, or when there is no category to choose, it is aria-disabled.
+function paintScope() {
+  const { cid, deleted } = app.state;
+  if (!cid || deleted) return false;
+  const ids = scopeOf(cid);
+  const found = ids.map((id) => categories.find((c) => c.id === id));
+  const first = found[0]?.name ?? "삭제된 분류";
+  const text = !ids.length ? "전체" : ids.length > 1 ? `${first} 외 ${ids.length - 1}` : first;
+  const label = ids.length ? `질문 범위: ${found.map((c) => c?.path ?? "삭제된 분류").join(", ")}` : "질문 범위: 전체";
+  const span = scopeButton.querySelector(".cb-val");
+  if (span.textContent !== text) span.textContent = text;
+  scopeButton.classList.toggle("narrowed", ids.length > 0);
+  const why = runningItem() ? "답변 중에는 범위를 바꿀 수 없습니다"
+    : !categories.length && !ids.length ? "나눠 둔 분류가 없어 전체 자료에서 찾습니다" : "";
+  if (why) scopeButton.setAttribute("aria-disabled", "true");
+  else scopeButton.removeAttribute("aria-disabled");
+  scopeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  scopeButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
+  return true;
+}
+
+// --- the model and the level of a question ------------------------------------------------------------
+
+// What the tab holds for a conversation not yet made, or one whose choice was not stored yet.
+const chosenInTab = (cid) => {
+  const tab = peek(cid);
+  return tab && ("model" in tab || "effort" in tab) ? tab : null;
+};
+
+const chosenModel = () => choiceOf().model || "";
+
+function choiceOf() {
+  const { cid, deleted } = app.state;
+  if (!cid || deleted) return { model: null, effort: null };
+  const tab = chosenInTab(cid);
+  const from = tab || (isReal(cid) ? node() : null);
+  return { model: from?.model ?? null, effort: from?.effort ?? null };
+}
+
+// A conversation not yet made keeps the choice in its tab; the question stores it first (see submit).
+// Throws when the server refuses, which the picker shows.
+async function chooseModel(change) {
+  const { cid } = app.state;
+  const tab = chosenInTab(cid) || (cid === "new" ? app.tabs.cache(cid) : null);
+  if (tab) {
+    if ("model" in change) {
+      tab.model = change.model;
+      tab.effort = null;  // a new model drops the level (the server does the same)
+    }
+    if ("effort" in change) tab.effort = change.effort;
+    if (cid === "new" && !tab.model && !tab.effort) { delete tab.model; delete tab.effort; }
+    return;
+  }
+  await app.mutateChats(() => app.api(url(cid), "PATCH", change));
+}
+
+async function scopeDialog() {
+  const { cid, id: project } = app.state;
+  await loadCategories();
+  if (app.state.cid !== cid || app.state.id !== project) return;
+  const chosen = new Set(scopeOf(cid));
+  const boxes = [];
+  const rows = (parent, depth) => categories.filter((c) => (c.parent ?? null) === parent).flatMap((c) => {
+    const box = h("input", { type: "checkbox", value: c.id, checked: chosen.has(c.id) });
+    boxes.push(box);
+    return [h("label", { class: `check scope-d${Math.min(depth, 2)}` }, box, h("span", null, c.name)),
+      ...rows(c.id, depth + 1)];
+  });
+  const tree = rows(null, 0);
+  const all = h("input", { type: "checkbox", checked: !boxes.some((box) => box.checked) });
+  all.addEventListener("change", () => {
+    for (const box of boxes) box.checked = false;
+    all.checked = true;
+  });
+  for (const box of boxes) box.addEventListener("change", () => { all.checked = !boxes.some((b) => b.checked); });
+  const ok = h("button", { type: "submit", class: "btn primary" }, "적용");
+  const dialog = openDialog({
+    title: "질문 범위",
+    body: [h("div", { class: "scope-list", role: "group", "aria-label": "분류" },
+      h("label", { class: "check" }, all, h("span", null, "전체")), tree),
+    h("p", { class: "help" }, "범위는 안내입니다. 모델이 다른 자료를 볼 수도 있습니다.")],
+    footer: [btn("취소", () => dialog.close()), ok],
+    onSubmit: () => busy(ok, async () => {
+      const ids = boxes.filter((box) => box.checked).map((box) => box.value);
+      if (cid === "new") app.tabs.cache(cid).scope = ids;
+      else {
+        try {
+          await app.mutateChats(() => app.api(url(cid), "PATCH", { scope: ids }));
+        } catch (error) {
+          dialog.setError(error);
+          return;
+        }
+        delete peek(cid)?.scope;
+      }
+      dialog.close();
+      paint();
+    }),
+  });
 }
 
 function download(href) {
@@ -243,7 +548,7 @@ async function patch(id, change) {
   paint();
 }
 
-function renameDialog(chat) {
+export function renameDialog(chat) {
   const field = h("input", { type: "text", class: "input", maxlength: "80", value: chat.title,
     "aria-label": "대화 이름", autocomplete: "off" });
   const ok = h("button", { type: "submit", class: "btn primary" }, "바꾸기");
@@ -306,7 +611,6 @@ async function remove(chat) {
   if (!sure) return;
   try {
     await app.mutateChats(() => app.api(url(chat.id), "DELETE"));
-    drafts.delete(chat.id);
     if (app.state.cid === chat.id) app.newChat(chat.parent ?? null);
   } catch (error) {
     app.fail(error);
@@ -319,49 +623,195 @@ function paintEntries(chat) {
   const entries = chat.entries;
   const ids = new Set(entries.map((e) => e.id));
   for (const [id, element] of shown) if (!ids.has(id)) { element.remove(); shown.delete(id); }
+  for (const entry of entries) if (shown.has(entry.id)) wikinotes.update(shown.get(entry.id), entry);
   const added = entries.filter((e) => !shown.has(e.id));
-  if (!added.length) return;
-  const follow = nearBottom() || !shown.size;
+  if (!added.length) { markCorrected(); return; }
+  const first = !shown.size;
+  const follow = nearBottom() || first;
   for (const entry of added) {
-    const element = entryNode(chat.node.id, entry);
+    const at = entries.indexOf(entry);
+    const element = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
     shown.set(entry.id, element);
     items.append(element);
   }
+  markCorrected();
   if (pending && ids.has(pending.id)) endPending();
   drawCharts();  // now, so that scrolling counts their height
-  if (follow && !root.hidden) showLatest();
+  // The tab comes back where it was left, unless something was added since.
+  const left = first ? peek(shownCid)?.scroll : null;
+  if (left && left.count === entries.length) thread.scrollTop = position = left.top;
+  else if (follow && !root.hidden) showLatest();
+  else if (!first && !root.hidden) jump.hidden = false;  // arrived below the reader: never moved under them
+}
+
+function markCorrected() {
+  const chat = current();
+  if (chat) for (const [id, element] of shown) correct.mark(element, chat.node.id, id);
 }
 
 function reuse(question) {
   input.value = question;
+  keepDraft();
   grow();
   paintSend();
   input.focus();
 }
 
-function questionBlock(question, id) {
-  const text = h("p", { class: "q-text" }, question);
-  return h("div", { class: "qblock" },
-    h("div", { class: "q-head" }, h("span", { class: "q-label" }, "질문"),
+// The diff attached to a question is askdb's own, so it carries askdb's chip, not the model's.
+const diffNode = (text, key) => (typeof diffView.block === "function" ? diffView.block(text, { chip: diffView.CHIP_RESOLVED })
+  : codeBlock(text, { key }));
+
+// The diff that went with a question, folded; drawn when it is first opened.
+function attachedDiff(attached, key) {
+  if (attached?.kind !== "diff") return null;
+  const body = h("div");
+  const box = h("details", { class: "q-diff" }, summary(`첨부 diff: ${attached.title}`, { "data-key": key }), body);
+  box.addEventListener("toggle", () => {
+    if (box.open && !body.childElementCount) fill(body, diffNode(attached.text, `${key}-code`));
+  });
+  return box;
+}
+
+// A name cut in the middle, so that its start and its extension stay.
+const short = (name) => (name.length > 24 ? `${name.slice(0, 13)}…${name.slice(-10)}` : name);
+
+// The files that went with a question; each opens in the source panel.
+function attachedFiles(paths, id, at) {
+  if (!app.FEATURES.attach || !paths?.length) return null;
+  return h("div", { class: "q-files" }, paths.map((path, i) => (app.FEATURES.panel
+    ? h("button", { type: "button", class: "btn quiet small", title: path, "aria-haspopup": "dialog",
+      "aria-label": `첨부 파일 ${path}`, "data-key": `${id}-att-${i}`,
+      onclick: () => files.openPanel({ source: upload.ATTACHMENTS, path, at }) },
+    icon("clip"), h("span", { translate: "no" }, short(path)))
+    : h("span", { class: "chip", title: path, translate: "no" }, short(path)))));
+}
+
+// A question of more than 120 characters or with a line break is a quieter 16/26 and folded to six lines.
+const FOLD_CHARS = 120;
+// Wide blocks (a table, code, a photo) grow to the right of the column only when their content needs 80 px or more
+// (design 3.3, H7); otherwise they keep the column, so that neighbours share the right edge.
+const BLEED_NEEDS = 80;
+const WIDE = ":is(.answer,.md)>:is(.tablecard,.codebox,.diffblock),.show-group>.show-media";
+const watched = new WeakSet();
+// A code box grows for any line that does not fit; what still does not fit scrolls inside, with a fade on the
+// clipped right edge (the fade goes when the end is in view).
+const fade = (box) => {
+  const code = box.querySelector(":scope>.code");
+  if (code) box.classList.toggle("fade", code.scrollWidth - code.clientWidth - code.scrollLeft > 1);
+};
+const fitting = new ResizeObserver((list) => {
+  for (const { target: box } of list) {
+    const column = box.parentElement?.clientWidth;
+    if (!box.isConnected || !column) continue;
+    box.classList.remove("bleed");
+    box.classList.add("measure");
+    const need = box.offsetWidth - column;
+    box.classList.remove("measure");
+    box.classList.toggle("bleed", need >= (box.classList.contains("codebox") ? 1 : BLEED_NEEDS));
+    if (box.classList.contains("codebox")) fade(box);
+  }
+});
+function watchWide(node) {
+  if (node.nodeType !== 1) return;
+  for (const box of [...(node.matches(WIDE) ? [node] : []), ...node.querySelectorAll(WIDE)]) {
+    if (watched.has(box)) continue;
+    watched.add(box);
+    fitting.observe(box);
+    box.querySelector(":scope>.code")?.addEventListener("scroll", () => fade(box), { passive: true });
+    box.addEventListener("click", () => requestAnimationFrame(() => fade(box)));  // 줄바꿈 changes what is clipped
+  }
+}
+
+const measures = new WeakMap();
+const clamps = new ResizeObserver((list) => { for (const { target } of list) measures.get(target)?.(); });
+
+// The facts of the question, one line (13 --ink3): when, the scope it was asked in, what went with it.
+function questionMeta({ at, scope, paths, id, attached }) {
+  const facts = [
+    at && h("span", { class: "q-fact" }, icon("clock", "s14"), when(at)),
+    scope?.length > 0 && h("span", { class: "q-fact", title: scope.join(", ") }, icon("src", "s14"),
+      `범위: ${scope.length > 1 ? `${scope[0]} 외 ${num(scope.length - 1)}` : scope[0]}`),
+  ].filter(Boolean);
+  const attachments = attachedFiles(paths, id, at);
+  const diff = attachedDiff(attached, `${id}-diff`);
+  if (!facts.length && !attachments && !diff) return null;
+  return h("div", { class: "q-meta" }, facts, attachments, diff);
+}
+
+// The question as the heading of its turn (design §5.2). The word 질문 stays for screen readers only.
+function questionBlock(question, id, details) {
+  const long = question.length > FOLD_CHARS || question.includes("\n");
+  const text = h("span", { class: "q-text" }, question);
+  const title = h("h2", { class: "q-title", "data-long": long || null }, h("span", { class: "sr" }, "질문: "), text);
+  let fold = null;
+  if (long) {
+    // Only a question that really is cut shows the button.
+    const measure = () => { fold.hidden = !title.hasAttribute("data-open") && text.scrollHeight <= text.clientHeight + 1; };
+    fold = btn("펼치기", () => {
+      const open = title.toggleAttribute("data-open");
+      fold.textContent = open ? "접기" : "펼치기";
+      fold.setAttribute("aria-expanded", String(open));
+    }, { kind: "quiet small", attrs: { "aria-expanded": "false", "data-key": `${id}-qfold`, hidden: true } });
+    measures.set(text, measure);
+    clamps.observe(text);
+  }
+  // Desktop: the two words beside the heading, revealed by hover or focus. App: one ⋯ button at the right of the heading.
+  const more = iconButton("more", "질문 메뉴", () => openMenu(more, [
+    { label: "다시 질문", icon: "ask", onSelect: () => reuse(question) },
+    { label: "복사", icon: "copy", onSelect: () => copyText(question, text) },
+    { label: "질문 저장", icon: "star", onSelect: () => saved.save(question) },
+  ]), { tip: "질문 메뉴", cls: "q-more" });
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("data-key", `${id}-qmenu`);
+  return h("header", { class: "q" },
+    h("div", { class: "q-row" }, title,
       h("div", { class: "q-acts" },
         btn("다시 질문", () => reuse(question), { kind: "quiet small", attrs: { "data-key": `${id}-again` } }),
-        btn("복사", () => copyText(question, text), { kind: "quiet small", attrs: { "data-key": `${id}-qcopy` } }))),
-    text);
+        btn("복사", () => copyText(question, text), { kind: "quiet small", attrs: { "data-key": `${id}-qcopy` } }),
+        btn("저장", () => saved.save(question), { kind: "quiet small", glyph: "star",
+          attrs: { "data-key": `${id}-qsave`, "aria-label": "질문 저장" } })),
+      more),
+    fold, questionMeta({ id, ...details }));
 }
 
 function headline(error) {
-  if (error.includes("인증")) return { head: "AI 연결을 확인하세요", settings: true };
-  if (error.includes("연결 테스트")) return { head: "답을 만들지 못했습니다", settings: true };
-  if (error.includes("한도")) return { head: "요청이 많아 잠시 쉬어야 합니다" };
-  if (error.includes("연결할 수 없습니다")) return { head: "AI 서비스에 연결하지 못했습니다" };
-  return { head: "답을 만들지 못했습니다" };
+  if (error.includes("인증")) return { head: "AI 연결을 확인하세요", settings: true, next: "AI 연결 정보를 확인한 뒤 다시 질문하세요." };
+  if (error.includes("연결 테스트")) return { head: "답을 만들지 못했습니다", settings: true, next: "설정에서 연결을 확인한 뒤 다시 질문하세요." };
+  if (error.includes("한도")) return { head: "요청이 많아 잠시 쉬어야 합니다", next: "잠시 뒤에 다시 질문하세요." };
+  if (error.includes("연결할 수 없습니다")) return { head: "AI 서비스에 연결하지 못했습니다", next: "연결 상태를 확인한 뒤 다시 질문하세요." };
+  return { head: "답을 만들지 못했습니다", next: "같은 질문을 다시 해 보세요. 되풀이되면 아래 내용을 확인하세요." };
+}
+
+// A stopped answer keeps what it did before: the queries that ran and how long it ran. It is an
+// information row with the square glyph, never an error (design §5.8).
+function stoppedBlock(entry, again) {
+  const ran = entry.queries || [];
+  const queries = app.advanced() ? ran : [];
+  const waited = !ran.length && !(entry.seconds > 0);  // stopped before it started: it only waited
+  return callout("info", [
+    h("p", null, waited ? "대기 중에 중지했습니다." : "답변을 중지했습니다."),
+    entry.seconds > 0 && h("p", { class: "small muted" }, `${seconds(Math.round(entry.seconds))} 동안 실행하다 중지했습니다.`),
+    queries.length > 0 && h("details", { class: "stopped-queries" },
+      summary(`중지 전에 실행한 조회 ${num(queries.length)}개`),
+      queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${entry.id}-stop-${i}` }))),
+  ], { action: again, glyph: "stop" });
 }
 
 function errorBlock(entry) {
-  const again = btn("다시 질문", () => reuse(entry.question), { kind: "small", attrs: { "data-key": `${entry.id}-retry` } });
-  if (entry.error === STOPPED) return callout("info", h("p", null, "답변을 중지했습니다."), { action: again });
-  const { head: title, settings } = headline(entry.error);
-  return callout("crit", h("p", { class: "message" }, entry.error), {
+  const stopped = entry.error === STOPPED;
+  // 다시 질문 is the one primary action of a failure; a stopped answer is not one, so its button is plain.
+  const again = btn("다시 질문", () => reuse(entry.question),
+    { kind: stopped ? "small" : "primary small", attrs: { "data-key": `${entry.id}-retry` } });
+  if (stopped) return stoppedBlock(entry, again);
+  const { head: title, settings, next } = headline(entry.error);
+  // The technical message folds; a short one is left open, it is often all there is to say.
+  const open = entry.error.length <= 140 && !entry.error.includes("\n");
+  return callout("crit", [
+    h("p", null, next),
+    h("details", { class: "error-more", open },
+      summary("자세한 내용", { "data-key": `${entry.id}-error-more` }),
+      h("p", { class: "message mono" }, entry.error)),
+  ], {
     head: title,
     action: h("div", { class: "row" },
       settings && btn("설정에서 연결하기", () => app.go("settings"), { kind: "small" }), again),
@@ -370,16 +820,26 @@ function errorBlock(entry) {
 
 // What markdown.js asks its caller to build.
 function context(cid, entry) {
-  let blocks = 0;
+  let blocks = 0, refs = 0;
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   return {
     codeBlock: (text, { lang }) => codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }),
     htmlPreview: (code, index) => previewCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`),
+    // Only a block the server found safe is drawn; any other stays a code block.
+    svgPreview: (code, index) => (entry.svgs || []).includes(index)
+      ? previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" })
+      : null,
     deck: (code, index) => deckViewer({
       app, code, source: `${entryUrl}/deck?block=${index}`, file: `${entryUrl}/deck.pptx?block=${index}`,
     }),
     table: (align, headCells, rows) => markdownTable(align, headCells, rows, `${entry.id}-md-${blocks++}`),
     openExternal: app.openExternal,
+    fileRef: app.FEATURES.panel ? (text) => fileRef(text, entry, `${entry.id}-ref-${refs++}`) : undefined,
+    diff: typeof diffView.block === "function" ? (text) => diffView.block(text) : undefined,
+    show: app.FEATURES.show ? (text, n) => showView.group(cid, entry, n) : undefined,
+    // Numbers in the text are bound only when the question asked for them: with the request off a
+    // "[1]" the model wrote means nothing and stays as typed (the 근거 list still shows).
+    cite: app.FEATURES.cite && entry.evidence && entry.cite ? (n) => citeView.marker(entry, n, { sql: app.advanced() }) : undefined,
   };
 }
 
@@ -390,7 +850,8 @@ function markdownTable(align, headCells, rows, key) {
     if (td.textContent.length > 32) td.classList.add("wrap");
     return td;
   })));
-  return h("div", { class: "card tablecard" },
+  // In an answer a table has no card (design §4.5): rules only, the caption above when there is one.
+  return h("div", { class: "tablecard" },
     h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "표", "data-scroll": key },
       h("table", null,
         h("thead", null, h("tr", null, headCells.map((cell, i) => h("th", { class: cls(i), scope: "col" }, cell)))),
@@ -398,14 +859,14 @@ function markdownTable(align, headCells, rows, key) {
 }
 
 // The page a model wrote: framed with every sandbox restriction, from its own strict route.
-function previewCard(src, code, key) {
-  const frame = h("div", { class: "preview-frame" }, h("iframe", { sandbox: "", src, title: "HTML 미리보기",
+function previewCard(src, code, key, { lang = "html", title = "HTML 미리보기" } = {}) {
+  const frame = h("div", { class: "preview-frame" }, h("iframe", { sandbox: "", src, title,
     loading: "lazy", referrerpolicy: "no-referrer" }));
   const source = h("div", { class: "preview-code", hidden: true });
   const choose = (value) => {
     frame.hidden = value !== "view";
     source.hidden = value === "view";
-    if (value !== "view" && !source.childElementCount) fill(source, codeBlock(code, { lang: "html", key: `${key}-code` }));
+    if (value !== "view" && !source.childElementCount) fill(source, codeBlock(code, { lang, key: `${key}-code` }));
   };
   const option = (value, label) => h("label", null,
     h("input", { type: "radio", name: key, value, checked: value === "view", "data-key": `${key}-${value}`,
@@ -420,42 +881,108 @@ function previewCard(src, code, key) {
     frame, source);
 }
 
-function sourcesRow(sources) {
+// --- the files behind an answer: they open in the source panel (design §6) ----------------------
+
+function refButton(label, ref, key) {
+  return h("button", { type: "button", class: "srcref", "aria-haspopup": "dialog", "data-key": key,
+    // A reference inside a link opens the panel, not the link.
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); files.openPanel(ref); } }, label);
+}
+
+// The text of an inline code span that names a file of a registered source, as a button.
+function fileRef(text, entry, key) {
+  const found = REFERENCE.exec(text);
+  if (!found || !app.state.project?.sources.some((s) => s.name === found[1])) return null;
+  const [, source, path, from, to] = found;
+  return refButton(text, { source, path, from: from ? Number(from) : null, to: to ? Number(to) : null,
+    at: entry.at }, key);
+}
+
+const spanText = (source, path, from, to) => `${source}/${path}${from ? ` · ${from}${to && to !== from ? `-${to}` : ""}행` : ""}`;
+
+// The rows of the result that name a file (a docs.chunks or docs.search query), for the 근거 panel.
+function resultFiles(entry) {
+  const result = app.FEATURES.panel && entry.result;
+  if (!result) return null;
+  const columns = result.columns.map((c) => String(c).toLowerCase());
+  const [source, path, start, end] = ["source", "path", "start_line", "end_line"].map((c) => columns.indexOf(c));
+  if (source < 0 || path < 0) return null;
+  const found = new Map();
+  for (const row of result.rows) {
+    if (typeof row[source] !== "string" || typeof row[path] !== "string") continue;
+    const from = Number(row[start]) || null, to = from && (Number(row[end]) || from);
+    found.set(JSON.stringify([row[source], row[path], from, to]), { source: row[source], path: row[path], from, to });
+    if (found.size >= ROWS_SHOWN) break;
+  }
+  if (!found.size) return null;
+  return h("div", null, h("h3", null, "결과에 나온 자료"), h("ul", { class: "sp-rows" }, [...found.values()].map((ref, i) => {
+    const label = spanText(ref.source, ref.path, ref.from, ref.to);
+    return h("li", null, h("span", null, label), btn("열기", () => files.openPanel({ ...ref, at: entry.at }),
+      { kind: "small", attrs: { "aria-label": `${label} 열기`, "aria-haspopup": "dialog",
+        "data-key": `${entry.id}-row-${i}` } }));
+  })));
+}
+
+function sourcesRow(entry) {
+  const sources = entry.sources;
   if (!sources?.length) return null;
+  const panel = app.FEATURES.panel;
   return h("div", { class: "files" },
-    h("span", { class: "files-label" }, "참고한 파일"),
-    h("ul", null, sources.slice(0, SOURCES_SHOWN).map((s) => {
-      const text = `${s.source} · ${s.path}${s.lines ? `:${s.lines}` : ""}`;
-      return h("li", { title: text }, text);
+    h("span", { class: "files-label" }, panel ? "참고한 자료" : "참고한 파일"),
+    h("ul", null, sources.slice(0, SOURCES_SHOWN).map((s, i) => {
+      if (!panel) {
+        const text = `${s.source} · ${s.path}${s.lines ? `:${s.lines}` : ""}`;
+        return h("li", { title: text }, text);
+      }
+      const [from, to] = String(s.lines || "").split("-").map((n) => Number(n) || null);
+      return h("li", { class: "sp-li" }, refButton(spanText(s.source, s.path, from, to),
+        { source: s.source, path: s.path, from, to, at: entry.at }, `${entry.id}-src-${i}`));
     })),
     sources.length > SOURCES_SHOWN && h("span", { class: "files-more" }, `외 ${num(sources.length - SOURCES_SHOWN)}개`));
 }
 
-function entryNode(cid, entry) {
+// "추론 높음"; "추론 자동" when the model has levels and none was chosen; nothing when it has none.
+function effortFact(entry) {
+  if (entry.effort) return h("span", { title: entry.effort }, `추론 ${models.effortLabel(entry.effort)}`);
+  return models.hasLevels(entry.model) ? "추론 자동" : null;
+}
+
+// The footer facts of a turn (13 --ink3, tabular): what it cost and what answered. Model and effort are on every
+// answer, and stand out (700) when they are not those of the turn before.
+function turnFacts(entry, before) {
+  const queries = entry.queries || [];
+  const stopped = entry.error === STOPPED;
+  const changed = !!before?.model && !!entry.model && (before.model !== entry.model || before.effort !== entry.effort);
+  // Each fact is one unbroken piece (the stylesheet puts the dot after it): the line may wrap between facts, never inside one.
+  const who = [entry.backend, h("span", { class: changed ? "fact-changed" : null }, [entry.model, effortFact(entry)].filter(Boolean)
+    .flatMap((part, i) => (i ? [" · ", part] : [part])))].filter((part) => part && (typeof part === "string" || part.textContent))
+    .flatMap((part, i) => (i ? [" · ", part] : [part]));
+  const parts = [[`쿼리 ${num(queries.length)}개`],
+    [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))], who];
+  return parts.filter((part) => part.length && part[0]).map((part) => h("span", { class: "fact" }, part));
+}
+
+function entryNode(cid, entry, turn, before) {
   const result = entry.result;
   const single = result && result.columns.length === 1 && result.rows.length === 1;
-  const queries = entry.queries || [];
-  const tokens = entry.tokens || { in: 0, out: 0 };
   const how = h("div", { class: "card how", hidden: true, id: `how-${entry.id}` });
   const deck = h("div", { class: "auto-deck", hidden: true, id: `deck-${entry.id}` });
   const panelButton = (label, glyph, panel, build, key) => {
-    const button = btn(label, () => {
+    const button = btn(h("span", { class: "btn-lbl" }, label), () => {
       panel.hidden = !panel.hidden;
       button.setAttribute("aria-expanded", String(!panel.hidden));
       if (!panel.hidden && !panel.childElementCount) build();
-    }, { kind: "quiet small", glyph, attrs: { "aria-expanded": "false", "aria-controls": panel.id, "data-key": key } });
+    }, { kind: "quiet small", glyph, attrs: { "aria-expanded": "false", "aria-controls": panel.id, "data-key": key,
+      "aria-label": label, "data-tip": label } });
     return button;
   };
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
-  const explain = entry.sql || queries.length || tokens.in || tokens.out || entry.artifact;
-  const facts = [result && `${num(result.rows.length)}${result.truncated ? "+" : ""}행`, `쿼리 ${num(queries.length)}개`,
-    typeof entry.seconds === "number" && seconds(Math.round(entry.seconds)), entry.at?.slice(11, 16),
-    entry.backend, entry.model].filter(Boolean).join(" · ");
-
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
     single && h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))),
     entry.text && h("div", { class: "md" }, renderText(entry.text, context(cid, entry))),
+    wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
+    app.FEATURES.show && showView.rest(cid, entry),
     entry.clarification && callout("info", h("p", { class: "message" }, entry.clarification), {
       head: "확인이 필요해요", glyph: "ask", action: btn("답하기", () => input.focus(), { kind: "small" }),
     }),
@@ -463,32 +990,109 @@ function entryNode(cid, entry) {
       { head: "이렇게 가정했어요" }),
     entry.error && errorBlock(entry),
     entry.chart && chartCard(entry.chart),
-    result && !single && dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}` }),
-    sourcesRow(entry.sources),
-    h("div", { class: "evidence" }, h("span", { class: "facts" }, facts),
-      explain && panelButton("계산 방법", "code", how, () => fillHow(how, entry), `${entry.id}-how`),
-      result && tableButtons(result, entry.question, entry.id),
-      (entry.text || result) && panelButton("슬라이드", "slides", deck, () => fill(deck, deckViewer({
-        app, source: `${entryUrl}/deck?block=auto`, file: `${entryUrl}/deck.pptx?block=auto`,
+    // The caption above and the copy buttons in the foot are the table's own (ui.js); an answer shows no card.
+    result && !single && dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
+      card: false, caption: "표 1. 조회 결과",
+      actions: tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null) }));
+  // Made now, in the same call as the answer text: cite.js hands the numbers of that text to it.
+  const cited = app.FEATURES.cite && citeView.section(entry, { sql: app.advanced() });
+
+  const documents = [cited || sourcesRow(entry), resultFiles(entry)].filter(Boolean);
+  const explain = basisView.has(entry, basisParts(entry, documents));
+  const buildHow = () => basisView.fillPanel(how, entry, basisParts(entry, documents));
+  builders.set(how, buildHow);
+  // A number in the text opens the panel to show its item (cite.js).
+  how.addEventListener("basis-open", () => {
+    if (!how.childElementCount) buildHow();
+    how.hidden = false;
+    how.parentElement.querySelector(`[aria-controls="${how.id}"]`)?.setAttribute("aria-expanded", "true");
+  });
+
+  const foot = h("footer", { class: "evidence" }, h("div", { class: "evidence-row" }, h("p", { class: "facts" }, turnFacts(entry, before)),
+    h("div", { class: "evidence-acts" },
+      explain && panelButton("근거", "doc", how, buildHow, `${entry.id}-how`),
+      (entry.text || result) && panelButton("슬라이드로", "slides", deck, () => fill(deck, deckViewer({
+        app, source: app.sqlFree(`${entryUrl}/deck?block=auto`), file: app.sqlFree(`${entryUrl}/deck.pptx?block=auto`),
       })), `${entry.id}-slides`),
-      entry.text && btn("답 복사", () => copyText(entry.text, null, "답변을 복사했습니다"),
-        { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy` } })),
-    how, deck);
-  return h("div", { class: "entry" }, questionBlock(entry.question, entry.id), answer);
+      !entry.error && (entry.text || result) && btn(h("span", { class: "btn-lbl" }, "정정"), () => correct.open(cid, entry, turn),
+        { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-fix`, "aria-label": "정정", "data-tip": "정정" } }),
+      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(entry.text, null, "답변을 복사했습니다"),
+        { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
+      board.pinnable(entry) && btn(h("span", { class: "btn-lbl" }, "대시보드에 고정"), () => board.pin(cid, entry),
+        { kind: "quiet small", glyph: "pin", attrs: { "data-key": `${entry.id}-pin`, "aria-label": "대시보드에 고정", "data-tip": "대시보드에 고정" } }),
+      !entry.error && exportButton(entry, entryUrl),
+      turnMenuButton(cid, entry, turn))));
+  return h("section", { class: "entry" },
+    questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
+      attached: entry.attached }), answer, foot, how, deck);
 }
 
-function fillHow(how, entry) {
-  const queries = entry.queries || [];
+// The Markdown of this turn, of the start through it, or of the whole conversation, to the clipboard.
+async function copyMarkdown(cid, turn, scope) {
+  const query = scope === "all" ? "" : scope === "upto" ? `?turn=${turn}&upto=1` : `?turn=${turn}`;
+  let data;
+  try {
+    data = await app.api(app.sqlFree(`${url(cid)}/markdown${query}`));
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  const done = { turn: "이 답을 Markdown으로 복사했습니다", upto: `처음부터 ${turn}번째 답까지 복사했습니다`,
+    all: "대화 전체를 Markdown으로 복사했습니다" }[scope];
+  await copyOrShow(data.text, done, "Markdown");
+}
+
+// Prints one turn: the print style sheet shows only the marked turn (design 9.3).
+function printTurn(entry) {
+  const node = shown.get(entry.id);
+  if (!node) return;
+  node.dataset.print = "";
+  window.print();
+  delete node.dataset.print;
+}
+
+// One place to take an answer out of askdb: a file of the server's (xlsx, pptx) or the browser's
+// print window, where "PDF로 저장" makes the PDF.
+function exportButton(entry, entryUrl) {
+  const button = btn(h("span", { class: "btn-lbl" }, "내보내기"), () => openMenu(button, [
+    app.hasExcel() && { label: "엑셀 (.xlsx)", icon: "down",
+      onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/answer.xlsx`), "askdb.xlsx") },
+    (entry.text || entry.result) && { label: "파워포인트 (.pptx)", icon: "slides",
+      onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "askdb.pptx") },
+    { label: "PDF로 저장 (인쇄)", icon: "print", onSelect: () => savePdf(entry) },
+  ].filter(Boolean)), { kind: "quiet small", glyph: "export", menu: true, attrs: { "data-key": `${entry.id}-export`,
+    "aria-label": "이 답 내보내기", "data-tip": "내보내기" } });
+  return button;
+}
+
+function savePdf(entry) {
+  toast("인쇄 창에서 'PDF로 저장'을 고르세요", { ms: 8000 });
+  // After the menu has closed and the notice is drawn: printing holds the page.
+  setTimeout(() => printTurn(entry), 200);
+}
+
+function turnMenuButton(cid, entry, turn) {
+  const button = iconButton("more", `${turn}번째 답 메뉴`, () => openMenu(button, [
+    { label: "Markdown 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "turn") },
+    { label: "여기까지 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "upto") },
+    { label: "대화 전체 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "all") },
+    app.FEATURES.evals && app.advanced() && "sep",
+    app.FEATURES.evals && app.advanced() && { label: "평가 문항으로 추가", icon: "check",
+      onSelect: () => evals.addCaseFrom({ question: entry.question, sql: entry.sql || "" }).catch(app.fail) },
+  ].filter(Boolean)), { tip: "이 답 메뉴" });
+  button.setAttribute("aria-haspopup", "menu");
+  button.setAttribute("data-key", `${entry.id}-menu`);
+  return button;
+}
+
+const builders = new WeakMap();  // panel element -> fills it
+
+// What basis.js needs of this view. With 고급 기능 표시 off no SQL reaches the panel.
+function basisParts(entry, documents) {
   const tokens = entry.tokens || { in: 0, out: 0 };
-  fill(how,
-    entry.sql && [h("h3", null, "최종 SQL"), codeBlock(entry.sql, { lang: "sql", key: `${entry.id}-sql` }),
-      h("div", { class: "row" }, btn("SQL 화면에서 열기", () => app.openSql(entry.sql), { kind: "small", glyph: "table" }))],
-    queries.length > 0 && h("details", { open: !entry.sql }, h("summary", null, `살펴본 쿼리 ${num(queries.length)}개`),
-      queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${entry.id}-q${i}` }))),
-    (tokens.in > 0 || tokens.out > 0)
-      && h("p", { class: "how-tokens" }, `토큰 입력 ${num(tokens.in)} · 출력 ${num(tokens.out)}`),
-    entry.artifact && h("div", null, h("p", { class: "how-tokens" }, "리포트 파일"),
-      codeBlock(entry.artifact, { key: `${entry.id}-artifact` })));
+  return { documents, sql: app.advanced(), open: (sql) => app.openSql(sql),
+    code: (text, key, lang = "sql") => codeBlock(text, lang ? { lang, key } : { key }),
+    tokens: tokens.in > 0 || tokens.out > 0 ? `토큰 입력 ${num(tokens.in)} · 출력 ${num(tokens.out)}` : null };
 }
 
 // --- charts -------------------------------------------------------------------------------------
@@ -515,11 +1119,12 @@ function draw(box) {
 
 const drawCharts = () => items.querySelectorAll(".figure>.chart").forEach(draw);
 
+// No card (design §5.4): the caption above ("그림 1. …"), the plot, nothing around them.
 function chartCard(spec) {
   const box = h("figure", { class: "chart" });
-  box.spec = spec;
+  box.spec = spec.title ? { ...spec, title: `그림 1. ${spec.title}` } : spec;
   widths.observe(box);
-  return h("div", { class: "card figure" }, box);
+  return h("div", { class: "figure" }, box);
 }
 
 // --- the answer being made ----------------------------------------------------------------------
@@ -536,45 +1141,75 @@ function endPending() {
   if (pendingBox) fill(pendingBox);
 }
 
+// Elapsed time as 0:42, in the head of the block (read out only when a step changes, never every second).
+const clock = (total) => `${Math.floor(total / 60)}:${String(Math.floor(total % 60)).padStart(2, "0")}`;
+
+function pendingEntry(item, answer) {
+  const sent = peek(app.state.cid)?.sent;
+  return h("section", { class: "entry pending" },
+    questionBlock(item.question, item.id, { at: item.queued_at, paths: sent?.id === item.id ? sent.paths : item.attachments }),
+    h("article", { class: "answer", "aria-label": "답변 작성 중" }, answer));
+}
+
+// Queued (design §5.8): one row, nothing else moves. The question heading is already in place.
+function queuedPending(item) {
+  const cancel = btn("대기 취소", () => stop(cancel), { kind: "quiet small", attrs: { "data-key": "pending-stop" } });
+  const wait = h("span", { class: "steps-wait" });
+  const live = h("p", { class: "sr", "aria-live": "polite" });
+  fill(pendingBox, pendingEntry(item, h("div", { class: "steps-queued" }, icon("queue"), wait, cancel, live)));
+  return { id: item.id, item, queued: true, wait, live };
+}
+
+// The 진행 block: no card, a 2 px accent bar at its left; steps, queries, the time line and a bar.
+function workingPending(item) {
+  const stopButton = btn("중지", () => stop(stopButton), { kind: "small", glyph: "stop", attrs: { "data-key": "pending-stop" } });
+  const list = h("ol", { class: "steps-list" });
+  const queries = h("div", { class: "steps-sql" });
+  const count = h("span", { class: "steps-count" });
+  const details = app.advanced() && h("details", null, summary("실행한 쿼리 보기"), queries);
+  const box = h("div", { class: "steps-queries", hidden: true }, count, details);
+  const time = h("p", { class: "steps-time" });
+  const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
+    h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
+  const bar = h("progress", { max: "100", value: "0", "aria-label": "예상 시간 대비 진행", hidden: true });
+  const live = h("p", { class: "sr", "aria-live": "polite" });
+  const elapsed = h("span", { class: "steps-clock" });
+  fill(pendingBox, pendingEntry(item,
+    h("section", { class: "steps-card" },
+      h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
+        h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
+      list, box, bar, time, over,
+      h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
+  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, bar, live, elapsed };
+}
+
 function paintPending() {
   const item = runningItem();
   if (!item) { endPending(); return; }
   const follow = nearBottom();
   let made = false;
-  if (!pending || pending.id !== item.id) {
+  const queued = item.phase === "queued";
+  if (!pending || pending.id !== item.id || pending.queued !== queued) {
     endPending();
     made = true;
-    const stopButton = btn("중지", () => stop(stopButton), { kind: "small", glyph: "stop", attrs: { "data-key": "pending-stop" } });
-    const list = h("ol", { class: "steps-list" });
-    const queries = h("div", { class: "steps-sql" });
-    const summary = h("summary", null, "실행한 쿼리 보기");
-    const count = h("span", { class: "steps-count" });
-    const details = h("details", null, summary, queries);
-    const box = h("div", { class: "steps-queries", hidden: true }, count, details);
-    const time = h("p", { class: "steps-time" });
-    const bar = h("progress", { max: "100", value: "0", "aria-label": "예상 시간 대비 진행", hidden: true });
-    const live = h("p", { class: "sr", "aria-live": "polite" });
-    pending = { id: item.id, item, list, box, count, queries, shownQueries: -1, time, bar, live };
-    fill(pendingBox, h("div", { class: "entry pending" }, questionBlock(item.question, item.id),
-      h("article", { class: "answer", "aria-label": "답변 작성 중" },
-        h("section", { class: "card steps-card" },
-          h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
-            h("b", null, "답변 작성 중"), stopButton),
-          list, box, time, bar, live))));
+    pending = queued ? queuedPending(item) : workingPending(item);
     ticking = setInterval(tickPending, 1000);
   }
   pending.item = item;
   const queries = item.queries || [];
-  if (pending.shownQueries !== queries.length) {
+  if (!pending.queued && pending.shownQueries !== queries.length) {
     pending.shownQueries = queries.length;
     pending.box.hidden = !queries.length;
     pending.count.textContent = `조회 ${num(queries.length)}개 실행`;
-    fill(pending.queries, queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${item.id}-live-${i}` })));
+    fill(pending.queries, app.advanced() && queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${item.id}-live-${i}` })));
   }
   tickPending();
-  if (!root.hidden && (made || follow)) thread.scrollTop = thread.scrollHeight;
+  // A tab that comes back to an answer in the making keeps the place it was left at.
+  if (!root.hidden && (follow || (made && position === null))) thread.scrollTop = thread.scrollHeight;
+  else if (made && !root.hidden) jump.hidden = false;
 }
 
+// Done: a tick (--good); now: the turning arc; the steps to come are not guessed.
 function phaseRows(item, now) {
   const spent = new Map();
   const phases = item.phases || [];
@@ -587,14 +1222,11 @@ function phaseRows(item, now) {
     // A finished query or table step is told by the query count, not by a row of its own.
     if (!active && (!spent.has(name) || name === "query" || name === "finishing")) return [];
     let text = label, extra = null;
-    if (name === "queued" && active) {
-      text = "대기 중";
-      if (item.ahead > 0) text += ` · 앞에 ${num(item.ahead)}개`;
-    } else if (name === "model" && item.turn > 0) text += ` · ${num(item.turn)}번째 응답`;
+    if (name === "model" && item.turn > 0) text += ` · ${num(item.turn)}번째 응답`;
     else if (name === "query") text += ` (${num((item.queries || []).length)}번째)`;
     if (name === "starting") extra = "AI를 시작하고 조회 도구를 연결";
     return [h("li", { class: active ? "active" : "done" },
-      h("span", { class: "mark", "aria-hidden": "true" }, active ? "●" : "✓"),
+      h("span", { class: "mark", "aria-hidden": "true" }, active ? h("span", { class: "spin" }) : icon("tick", "s14")),
       h("span", { class: "label" }, text),
       !active && h("span", { class: "took" }, seconds(Math.round(spent.get(name)))),
       extra && h("span", { class: "extra" }, extra))];
@@ -603,7 +1235,14 @@ function phaseRows(item, now) {
 
 function tickPending() {
   if (!pending) return;
-  const { item, list, time, bar, live } = pending;
+  const { item, live } = pending;
+  if (pending.queued) {
+    const text = `대기 중${item.ahead > 0 ? ` · 앞에 ${num(item.ahead)}개` : ""}`;
+    if (pending.wait.textContent !== text) pending.wait.textContent = text;
+    if (live.textContent !== text) live.textContent = text;
+    return;
+  }
+  const { list, time, bar, over: overLine, elapsed: clockNode } = pending;
   const now = Date.now();
   fill(list, phaseRows(item, now));
   const started = item.started_at ? Date.parse(item.started_at) : null;
@@ -611,41 +1250,90 @@ function tickPending() {
   const estimate = item.estimate;
   const measured = estimate?.n >= 3 && estimate.p80 > 0 && started;
   const over = !!measured && elapsed > estimate.p80;
-  const lines = [started ? `경과 ${seconds(Math.floor(elapsed))} · ${estimateText(estimate)}` : estimateText(estimate)];
-  if (over) lines.push("평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다.");
+  const lines = [measured ? `예상 ${seconds(Math.round(estimate.median))} · 지금 ${seconds(Math.floor(elapsed))}`
+    : started ? `경과 ${seconds(Math.floor(elapsed))} · ${estimateText(estimate)}` : estimateText(estimate)];
   if (typeof item.limit === "number" && elapsed > LONG) {
     lines.push(`${Math.round(item.limit / 60)}분이 되면 자동으로 중지합니다.`);
   }
   time.textContent = lines.join("\n");
+  clockNode.textContent = started ? clock(elapsed) : "";
+  overLine.hidden = !over;
   bar.hidden = !measured;
   if (measured) bar.value = Math.min(100, Math.round((elapsed / estimate.p80) * 100));
   bar.classList.toggle("over", over);
   // Read out only when the step changes, not every second.
   const label = PHASES.find(([name]) => name === item.phase)?.[1] || "";
   const queries = (item.queries || []).length;
-  const summary = `답변 작성 중: ${label}${queries ? `, 조회 ${queries}개` : ""}${over ? ", 평소보다 오래 걸림" : ""}`;
-  if (live.textContent !== summary) live.textContent = summary;
+  const said = `답변 작성 중: ${label}${queries ? `, 조회 ${queries}개` : ""}${over ? ", 평소보다 오래 걸림" : ""}`;
+  if (live.textContent !== said) live.textContent = said;
 }
 
 // --- empty states -------------------------------------------------------------------------------
+
+// One phrasing per kind of question, so that the rows do not read as the same sentence four times.
+const TABLE_ASKS = [
+  (name) => `${name}에서 가장 큰 항목 5개를 보여줘`,
+  (name) => `${name}의 월별 추이를 보여줘`,
+  (name) => `${name}에서 비어 있는 값이 많은 열을 알려줘`,
+  (name) => `${name}의 행 수와 열 구성을 알려줘`,
+];
+
+const REPO_TABLE = /^model\.git_(?!_)/;  // model.git_commits, … (a source named "git" gives model.git__x)
 
 function suggestions() {
   const { review, meta } = app.state;
   const found = (review?.metrics || []).filter((m) => m.file_status === "reviewed" && m.description)
     .slice(0, 3).map((m) => `${m.description} 알려줘`);
+  let asked = 0;
+  const repo = meta.tables.some((t) => t.table_name === "model.git_commits");
   for (const table of meta.tables) {
     if (found.length >= 4) break;
-    if (table.description) found.push(`${table.description} 데이터를 요약해줘`);
+    // The repository tables have their own group of starters; their descriptions make poor questions.
+    if (REPO_TABLE.test(table.table_name) || (repo && /__git_commits(_\d+)?$/.test(table.table_name))) continue;
+    if (table.description) found.push(TABLE_ASKS[asked++ % TABLE_ASKS.length](table.description));
   }
   if (found.length < 4 && meta.counts?.docs > 0) found.push("문서에서 중요한 내용을 찾아 요약해줘");
   return found.length ? found : ["어떤 데이터가 있는지 알려줘"];
 }
 
+// 저장소 분석 starters (design repo-analytics 6.4): only when the repository tables are there; the ones about issues and
+// pull requests only when those exist. At most four, in this order.
+const REPO_ASKS = ["월별 커밋 수와 기여자 수 추이를 보여줘", "최근 3개월 동안 가장 자주 바뀐 파일 20개와 주로 바꾼 사람을 알려줘",
+  "오래 방치된 브랜치를 찾아줘", "한 사람에게 변경이 몰린 폴더를 찾아줘"];
+
+function repoSuggestions() {
+  const names = new Set(app.state.meta.tables.map((t) => String(t.table_name).replace(/^model\./, "")));
+  if (!names.has("git_commits")) return [];
+  const issues = names.has("issues"), pulls = names.has("pulls");
+  return [...REPO_ASKS,
+    issues && "이슈가 닫히기까지 걸리는 시간이 어떻게 변했는지 보여줘",
+    pulls && "PR이 첫 리뷰를 받기까지 걸리는 시간을 주별로 보여줘",
+    (issues || pulls) && "이슈 번호가 없는 커밋 비율을 월별로 보여줘"].filter(Boolean).slice(0, 4);
+}
+
+// One group of starters under its own small heading.
+function repoGroup(texts) {
+  return h("div", { class: "suggest", role: "group", "aria-labelledby": "suggest-repo-label" },
+    h("p", { class: "suggest-label", id: "suggest-repo-label" }, "저장소 분석"),
+    texts.map((text, i) => h("button", { type: "button", "data-key": `suggest-repo-${i}`, onclick: () => reuse(text) },
+      h("span", null, text), icon("right"))));
+}
+
+// What a conversation is while it loads, in the heights of what comes: the question (34), its facts (20), three lines of
+// the answer (28 each) in the reading column, so that nothing moves when the turn arrives.
+const threadSkeleton = () => h("div", { class: "thread-skel", "aria-busy": "true" },
+  h("span", { class: "sr" }, "불러오는 중"),
+  h("div", { class: "skel sk-title" }), h("div", { class: "skel sk-meta" }),
+  h("div", { class: "skel sk-line" }), h("div", { class: "skel sk-line" }), h("div", { class: "skel sk-line w60" }));
+
+// The usual suggestions as they were; with repository tables, the labelled group under them.
+const withRepo = (usual, texts) => (texts.length ? h("div", { class: "suggest-groups" }, usual, repoGroup(texts)) : usual);
+
 function paintEmpty() {
   const { project, cid, deleted, meta, status } = app.state;
   const chat = current();
   if (!project || deleted || items.childElementCount || pending) { fill(emptyBox); return; }
-  if (isReal(cid) && !chat) { fill(emptyBox, skeleton()); return; }
+  if (isReal(cid) && !chat) { fill(emptyBox, threadSkeleton()); return; }
   if (!cid) { fill(emptyBox); return; }
   const syncing = project.busy === "sync";
   const goSources = () => app.go("sources");
@@ -656,7 +1344,7 @@ function paintEmpty() {
   } else if (!project.warehouse.exists && syncing) {
     const info = syncInfo();
     fill(emptyBox, emptyState({ glyph: "sync", title: "자료를 읽는 중입니다", text: info.label,
-      extra: h("div", { class: "stack" }, h("progress", { max: "100", value: info.percent, "aria-label": "동기화 진행" }),
+      extra: h("div", { class: "stack" }, h("progress", { max: "100", value: info.percent, "aria-label": "동기화 진행" }), itemLine(itemNode()),
         h("p", { class: "small muted" }, info.detail)),
       actions: btn("진행 상황 보기", goSources, { attrs: { "data-key": "ask-progress" } }) }));
   } else if (!project.warehouse.exists) {
@@ -665,11 +1353,13 @@ function paintEmpty() {
       actions: btn("동기화", (e) => busy(e.currentTarget, async () => { goSources(); await startSync(); }),
         { kind: "primary", glyph: "sync", attrs: { "data-key": "ask-sync" } }) }));
   } else {
-    const summary = [app.state.id, meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
+    const line = [app.state.id, meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
       `${app.when(project.warehouse.synced_at)} 동기화`].filter(Boolean).join(" · ");
-    fill(emptyBox, emptyState({ glyph: "ask", title: "무엇이 궁금하세요?", text: summary,
-      extra: status?.ai.ready && !syncing && h("div", { class: "suggest" }, suggestions().map((text, i) =>
-        h("button", { type: "button", "data-key": `suggest-${i}`, onclick: () => reuse(text) }, text))) }));
+    // Up to four suggestions as left-aligned rows with an arrow (design §5.10), not centred pills.
+    fill(emptyBox, emptyState({ glyph: "ask", title: "무엇이 궁금하세요?", text: line,
+      extra: status?.ai.ready && !syncing && withRepo(h("div", { class: "suggest" }, suggestions().map((text, i) =>
+        h("button", { type: "button", "data-key": `suggest-${i}`, onclick: () => reuse(text) },
+          h("span", null, text), icon("right")))), repoSuggestions()) }));
   }
 }
 
@@ -680,30 +1370,76 @@ function blocked() {
   const { project, status, chats, cid, deleted } = app.state;
   if (deleted) return "gone";
   if (!project || !status || !cid || !project.warehouse.exists) return "wait";
-  if (project.busy === "sync" || chats?.busy === "sync") return "sync";
-  return status.ai.ready ? "" : "ai";
+  if (project.busy === "sync" || chats?.busy === "sync") {
+    // A quick sync only reads what was added: the question can be written meanwhile.
+    return app.FEATURES.attach && project.busy === "sync" && project.sync.quick ? "reading" : "sync";
+  }
+  if (!status.ai.ready) return "ai";
+  return models.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
 
+// Why 보내기 does nothing now; "" when it will send. `given`: a question that does not come from the box,
+// so neither an empty box nor the files in the tray hold it.
+function sendWhy(given = false) {
+  const reason = blocked();
+  if (reason === "gone") return "이 대화는 삭제됐습니다";
+  if (reason === "wait") return "자료를 읽는 중입니다";
+  if (reason === "sync") return "동기화 중에는 질문할 수 없습니다";
+  if (reason === "ai") return "AI 연결이 필요합니다";
+  if (reason === "model") return "다른 모델을 고르세요";
+  if (given) return reason === "reading" ? READING : "";  // a quick sync runs: the server would refuse
+  return holding() || (input.value.trim() ? "" : "질문을 입력하세요");
+}
+
+// The send slot: 보내기 (36×36, primary) while idle; 중지 (.ink, icon and word) while this tab answers.
 function paintSend() {
-  const kind = runningItem() ? "stop" : "send";
-  if (kind !== sendKind) {
-    sendKind = kind;
-    fill(send, icon(kind === "stop" ? "stop" : "up"));
-    send.setAttribute("aria-label", kind === "stop" ? "중지" : "보내기");
-    send.classList.toggle("primary", kind === "send");
+  const running = !!runningItem();
+  const held = working.has(app.state.cid);  // only the tab that sent waits
+  const shape = `${running ? "stop" : "send"} ${held}`;
+  if (shape !== sendKind) {
+    sendKind = shape;
+    send.className = running ? "btn ink send-stop" : "btn iconbtn primary";
+    fill(send, held ? h("span", { class: "spin", "aria-hidden": "true" }) : icon(running ? "stop" : "up"),
+      running && h("span", { class: "send-label" }, held ? "중지하는 중" : "중지"));
+    send.setAttribute("aria-label", running ? (held ? "중지하는 중" : "답변 중지 (Esc)") : "보내기");
+    if (held) send.setAttribute("aria-busy", "true");
+    else send.removeAttribute("aria-busy");
   }
-  if (!send.hasAttribute("aria-busy")) {
-    send.disabled = kind === "send" && (sending || !!blocked() || !input.value.trim());
+  send.disabled = held;
+  const why = running ? "" : sendWhy();
+  if (why) {
+    send.setAttribute("aria-disabled", "true");
+    send.setAttribute("data-tip", why);
+  } else {
+    send.removeAttribute("aria-disabled");
+    send.removeAttribute("data-tip");
   }
+}
+
+// "diff: …" that goes with the next question of this tab.
+function paintChips(reason) {
+  const { cid } = app.state;
+  const diff = reason === "gone" ? null : peek(cid)?.diff;
+  const key = diff ? JSON.stringify([cid, diff.id, diff.title]) : "";
+  chips.hidden = !diff;
+  if (key === chipKey) return;
+  chipKey = key;
+  fill(chips, diff && h("span", { class: "chip" }, `diff: ${diff.title}`,
+    btn(null, () => {
+      delete peek(cid)?.diff;
+      paintChips(blocked());
+      input.focus();
+    }, { kind: "quiet iconbtn small", glyph: "x", attrs: { "aria-label": `첨부한 diff 빼기: ${diff.title}`, "data-key": "diff-remove" } })));
 }
 
 function paintComposer() {
   const { project, status, cid, deleted, mode } = app.state;
   const chat = current();
   composer.hidden = !project || !cid
-    || (!deleted && !project.warehouse.exists && !chat?.entries.length && !items.childElementCount);
+    || (!deleted && !project.warehouse.exists && !chat?.entries.length && !items.childElementCount
+      && !(app.FEATURES.attach && trayOf(cid).length));
   const reason = blocked();
-  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || ""].join("|");
+  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : ""].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
@@ -712,21 +1448,60 @@ function paintComposer() {
       composerError && callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" }),
       reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
         { action: btn("진행 상황 보기", () => app.go("sources"), { kind: "small" }) }),
+      reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
+        { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && callout("warn", h("p", null, status.ai.reason), { head: "AI 연결이 필요합니다.",
         action: btn("설정에서 연결하기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "connect" } }) }));
   }
   const answering = !!runningItem();
+  // Changed from outside the box: "이 diff 설명 요청" while the new tab is already in front.
+  const draft = peek(cid)?.draft || "";
+  if (shownCid === cid && input.value !== draft) input.value = draft;
+  paintChips(reason);
+  paintTray();
   form.hidden = reason === "gone";
+  clip.hidden = !app.FEATURES.attach;
+  scopeButton.hidden = !paintScope();
+  if (!answering && escArmed) disarmEsc();
   input.disabled = !answering && (reason === "sync" || reason === "ai" || (!!project && !project.warehouse.exists));
-  hint.textContent = reason === "gone" ? "" : answering
-    ? "이 대화는 답변 중입니다. 다른 대화에서는 바로 질문할 수 있습니다."
-    : expected();
+  const held = holding();
+  hint.textContent = reason === "gone" ? "" : held ? held
+    : reason === "reading" ? "첨부 파일을 읽는 중입니다"
+    : answering ? "이 대화는 답변 중입니다. 다른 대화에서는 바로 질문할 수 있습니다." : "";
+  noteEstimate = hint.textContent || reason === "gone" ? "" : expected();
   hint.hidden = !hint.textContent;
-  note.textContent = reason !== "gone" && status?.ai.destination
-    ? `${status.ai.destination}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}` : "";
-  note.hidden = !note.textContent;
+  paintNote(reason);
   paintSend();
+  models.paint(reason !== "gone");
   grow();
+}
+
+// The note line (12/16 --ink3), one line: the estimate and where the question goes; for two seconds after a first
+// Esc, the hint that a second one stops the answer (a polite live region, design §5.9). The whole sentences
+// (where the data goes, the connection's settings, Enter and Shift+Enter) open from the info button at its end.
+const noteFull = () => {
+  const { status, mode } = app.state;
+  return `${status?.ai.destination || ""}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
+};
+
+function openNoteInfo() {
+  openPopover(noteInfo, { title: "전송 방식", status: { kind: "info", text: noteFull(), action: false }, foot: "", placement: "top" });
+}
+
+function paintNote(reason = blocked()) {
+  const { status } = app.state;
+  const dest = reason !== "gone" && !!status?.ai.destination;
+  noteText.textContent = escArmed ? ESC_HINT : reason === "gone" ? "" : [noteEstimate, dest && NOTE_SHORT].filter(Boolean).join(" · ");
+  noteText.title = noteText.textContent;  // a narrow window ellipsises the line; the tooltip has all of it
+  noteInfo.hidden = !dest;
+  note.hidden = !noteText.textContent && !dest;
+  note.classList.toggle("armed", !!escArmed);
+}
+
+function disarmEsc() {
+  clearTimeout(escArmed);
+  escArmed = null;
+  paintNote();
 }
 
 // A conversation not yet made has no estimate of its own: the last one seen for this model is used.
@@ -734,47 +1509,301 @@ function expected() {
   const { cid, status } = app.state;
   const chat = current();
   if (!status?.ai.ready) return "";
-  if (chat) return `예상 답변 시간: ${estimateText(chat.estimate)}`;
-  return cid === "new" && estimates.has(modelName()) ? `예상 답변 시간: ${estimateText(estimates.get(modelName()))}` : "";
+  const line = (estimate) => `예상 답변 시간: ${estimate?.n ? estimateText(estimate) : "아직 기록이 없습니다"}`;
+  if (chat) return line(chat.estimate);
+  return cid === "new" && estimates.has(modelName()) ? line(estimates.get(modelName())) : "";
 }
 
-async function submit() {
-  const question = input.value.trim();
-  if (!question || sending || blocked() || runningItem()) return;
+// --- attachments (design §10) --------------------------------------------------------------------
+
+const trayOf = (cid) => peek(cid)?.tray || [];
+const everyItem = () => [...app.state.tabs.values()].flatMap((tab) => tab.tray);
+const canAttach = () => app.FEATURES.attach && !!app.state.project && !!app.state.cid && !app.state.deleted;
+
+// Why a question must wait for the tray of this tab; "" when it need not.
+function holding() {
+  if (!app.FEATURES.attach) return "";
+  const states = trayOf(app.state.cid).map((i) => i.state);
+  if (states.some((state) => state === "uploading" || state === "reading")) return READING;
+  return states.some((state) => UNREAD.includes(state)) ? STALLED : "";
+}
+
+function repaint() {
+  if (app.state.view === "ask" && !root.hidden) paintComposer();
+}
+
+// The refusals that need no request, in the server's words.
+function refusal(file) {
+  const name = file.name || "";
+  if (/\.zip$/i.test(name)) return "zip 은 자료 추가에서 올리세요";
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && !EXTENSIONS.includes(name.slice(dot + 1).toLowerCase())) return "지원하지 않는 형식";
+  return file.size > MAX_BYTES ? "파일이 너무 큽니다" : "";
+}
+
+// Files from the picker, a drop or a paste: into the tray of the open tab, then to the server.
+function attach(found) {
+  if (!canAttach() || !found.length) return;
+  const tab = app.tabs.cache(app.state.cid), base = app.base();
+  for (const file of found) {
+    if (tab.tray.filter((i) => i.state !== "refused").length >= MAX_ATTACHED) {
+      toast(`첨부는 ${MAX_ATTACHED}개까지입니다.`);
+      break;
+    }
+    const reason = refusal(file);
+    const item = { key: ++keys, name: file.name || "파일", path: null, state: reason ? "refused" : "uploading",
+      notes: reason ? [reason] : [] };
+    tab.tray = [...tab.tray, item];
+    if (reason) continue;
+    sending += 1;
+    queue = queue.then(() => store(base, tab, item, file)).catch(app.fail).finally(() => {
+      sending -= 1;
+      repaint();
+      watch();
+    });
+  }
+  repaint();
+}
+
+async function store(base, tab, item, file) {
+  // Not sent once it was taken out of the tray or another project was opened.
+  while (base === app.base() && tab.tray.includes(item)) {
+    try {
+      const data = await upload.attach(base, file);
+      const stored = data.stored?.[0];
+      if (!stored) {
+        Object.assign(item, { state: "refused", notes: [data.refused?.[0]?.reason || "올리지 못했습니다"] });
+      } else if (base === app.base()) {
+        tab.tray = tab.tray.filter((other) => other === item || other.path !== stored.path);
+        Object.assign(item, { path: stored.path, name: stored.path, state: "reading", replaced: !!stored.replaced });
+        unread.paths.add(stored.path);
+        unread.rounds = 0;
+      }
+      return;
+    } catch (error) {
+      if (error.code !== "busy") {
+        Object.assign(item, { state: "refused", notes: [error.message] });
+        if (error.status === 401) app.loadStatus().catch(() => {});  // shows that the session ended
+        return;
+      }
+      // The first attachment makes the bundle, which has to wait for a running sync.
+      await new Promise((done) => setTimeout(done, 3000));
+    }
+  }
+}
+
+// Looks once a second while a stored file is not yet read.
+function watch() {
+  if (unread.timer || unread.looking || !unread.paths.size) return;
+  unread.timer = setTimeout(async () => {
+    unread.timer = null;
+    unread.looking = true;
+    try {
+      await settle();
+    } catch (error) {
+      if (error.status === 404) stall("첨부 자료가 지워졌습니다");
+      else unread.after = Date.now() + 5000;  // a lost connection has its own banner
+    }
+    unread.looking = false;
+    repaint();
+    watch();
+  }, 1000);
+}
+
+// Reads the states of what was attached, and asks for the quick sync that is still needed.
+async function settle() {
+  const { project } = app.state, base = app.base();
+  if (sending || !project || Date.now() < unread.after) return;
+  // A running sync is waited for; an automatic one is replaced by ours.
+  if (project.busy === "sync" && !project.sync.auto) return;
+  const data = await app.api(`${base}/sources/${upload.ATTACHMENTS}/files`);
+  if (base !== app.base()) return;
+  const listed = new Map(data.files.map((file) => [file.path, file]));
+  for (const path of [...unread.paths]) {
+    const file = listed.get(path);
+    if (file?.state === "pending") continue;
+    unread.paths.delete(path);
+    for (const item of everyItem()) {
+      if (item.path !== path || item.state === "refused") continue;
+      if (!file) Object.assign(item, { state: "refused", notes: ["자료에서 지워진 파일입니다"] });
+      else Object.assign(item, { state: file.state, document: file.document, tables: file.tables.length,
+        notes: [...file.notes, ...(item.replaced ? ["같은 이름의 파일을 덮어썼습니다"] : [])] });
+    }
+  }
+  if (!unread.paths.size) { unread.asked = false; return; }
+  if (unread.asked) {  // the sync asked for here has ended, and files are still not read
+    unread.asked = false;
+    const { error, cancelled } = app.state.project.sync;
+    if (error) return stall("동기화하지 못했습니다. 자료에서 확인하세요");
+    if (cancelled) return stall("동기화를 중지했습니다");
+    unread.rounds += 1;  // added after that sync began: once more
+    if (unread.rounds > 2) return stall("읽지 못했습니다. 자료에서 확인하세요");
+  }
+  if (app.state.chats?.busy === "ask") return;  // no sync while an answer is being made
+  try {
+    // Without a warehouse there is nothing to append to: the first full sync.
+    await app.api(`${base}/sync`, "POST", project.warehouse.exists ? { quick: true } : { pull: true });
+  } catch (error) {
+    if (error.code !== "busy") return stall(error.message);
+    unread.after = Date.now() + 5000;
+    return;
+  }
+  unread.asked = true;
+  app.state.justSynced = false;
+  await app.loadProject();
+  app.render();
+  app.schedule();
+}
+
+function stall(reason) {
+  for (const item of everyItem()) {
+    if (item.state === "reading" && unread.paths.has(item.path)) Object.assign(item, { state: "stalled", notes: [reason] });
+  }
+  unread.paths.clear();
+}
+
+function readAgain(item) {
+  Object.assign(item, { state: "reading", notes: [] });
+  unread.paths.add(item.path);
+  unread.rounds = 0;
+  unread.after = 0;
+  repaint();
+  watch();
+}
+
+function takeOut(item) {
+  const tab = peek(app.state.cid);
+  if (!tab) return;
+  tab.tray = tab.tray.filter((other) => other !== item);
+  paintComposer();
+  input.focus();
+}
+
+function chipState(item) {
+  if (item.state !== "ready") return WORDS[item.state];
+  const what = [item.document && "문서", item.tables && `표 ${num(item.tables)}개`].filter(Boolean);
+  return [WORDS.ready, ...what].join(" · ");
+}
+
+function trayChip(item) {
+  const moving = item.state === "uploading" || item.state === "reading";
+  const tone = item.state === "ready" ? "good" : moving ? "" : "crit";
+  return h("span", { class: `chip ${tone}`.trim(), title: item.name },
+    moving && h("span", { class: "spin", "aria-hidden": "true" }),
+    h("span", { translate: "no" }, short(item.name)), h("span", null, `· ${chipState(item)}`),
+    item.state === "stalled" && btn("다시 읽기", () => readAgain(item), { kind: "quiet small", attrs: { "data-key": `att-again-${item.key}` } }),
+    btn(null, () => takeOut(item), { kind: "quiet iconbtn small", glyph: "x",
+      attrs: { "aria-label": `첨부에서 빼기: ${item.name}`, title: "첨부에서 빼기", "data-key": `att-x-${item.key}` } }));
+}
+
+// The attached files of this tab. Drawn again only when something in it changed, to keep the focus.
+function paintTray() {
+  const list = canAttach() ? trayOf(app.state.cid) : [];
+  const key = JSON.stringify([app.state.cid, noticed,
+    list.map((i) => [i.key, i.state, i.name, i.notes[0], i.document, i.tables])]);
+  tray.hidden = !list.length;
+  if (key === trayKey) return;
+  trayKey = key;
+  const focused = tray.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+  const noted = list.filter((item) => item.notes[0]);
+  fill(tray, list.length > 0 && [
+    h("div", { class: "row" }, list.map(trayChip)),
+    noted.length > 0 && h("div", { role: "status" },
+      noted.map((item) => h("p", { class: "help" }, `${short(item.name)}: ${item.notes[0]}`))),
+    !noticed && h("div", { class: "row" }, h("p", { class: "help grow" }, NOTICE),
+      btn(null, () => { noticed = true; paintTray(); input.focus(); }, { kind: "quiet iconbtn small", glyph: "x",
+        attrs: { "aria-label": "안내 닫기", "data-key": "att-notice" } })),
+  ]);
+  if (focused) (tray.querySelector(`[data-key="${CSS.escape(focused)}"]`) || input).focus({ preventScroll: true });
+}
+
+// Files dragged over the 질문 view: an overlay says what a drop does.
+function dropTarget() {
+  drop = h("div", { class: "attach-drop", hidden: true, "aria-hidden": "true" },
+    h("div", { class: "attach-drop-note" }, icon("clip", "s24"), h("p", { class: "attach-drop-head" }, "여기에 놓아 첨부"),
+      h("p", { class: "attach-drop-sub" }, "이 프로젝트의 자료로 저장되어 다음 질문에도 쓰입니다")));
+  root.classList.add("attach-host");
+  root.append(drop);
+  const dragged = (e) => !!e.dataTransfer?.types.includes("Files") && canAttach();
+  const over = (e) => {
+    if (!dragged(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    drop.hidden = false;
+  };
+  root.addEventListener("dragenter", over);
+  root.addEventListener("dragover", over);
+  root.addEventListener("dragleave", (e) => { if (!root.contains(e.relatedTarget)) drop.hidden = true; });
+  root.addEventListener("drop", (e) => {
+    drop.hidden = true;
+    if (!dragged(e)) return;
+    e.preventDefault();
+    // Entries and files are taken inside the event: the transfer is empty afterwards.
+    const entries = [...(e.dataTransfer.items || [])].filter((i) => i.kind === "file");
+    const folder = (item) => !!item.webkitGetAsEntry?.()?.isDirectory;
+    const found = entries.length ? entries.filter((i) => !folder(i)).map((i) => i.getAsFile()).filter(Boolean)
+      : [...e.dataTransfer.files];
+    if (entries.some(folder)) toast("폴더는 자료 추가에서 등록하세요");
+    attach(found);
+  });
+}
+
+// `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
+async function submit(given) {
+  const own = given === undefined;
+  const question = (own ? input.value : given).trim();
   const { state } = app;
   const project = state.id, from = state.cid;
+  if (!question || working.has(from) || blocked() || runningItem() || (own && holding())) return;
+  const tab = app.tabs.cache(from);  // the same object stays with the tab when it gets its id
+  const attached = own ? tab.diff : undefined;
+  const carried = own && app.FEATURES.attach ? tab.tray.filter((i) => i.state === "ready" || i.state === "failed") : [];
+  const paths = [...new Set(carried.map((i) => i.path))];
+  const body = { question };
+  if (attached) body.diff = attached.id;
+  if (paths.length) body.attachments = paths;
   let cid = from, failed = null;
-  sending = true;
+  working.add(from);
   composerError = null;
-  await busy(send, async () => {
-    try {
-      if (cid === "new") {
-        const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats`, "POST",
-          { type: "chat", parent: state.newParent ?? null }));
-        cid = made.node.id;
+  paintSend();
+  try {
+    if (cid === "new") {
+      const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats`, "POST",
+        { type: "chat", parent: state.newParent ?? null }));
+      cid = made.node.id;
+      working.add(cid);
+      // At once, also when the question is then refused: asking again must not make a second conversation.
+      if (state.id === project && state.cid === "new" && state.view === "ask") {
+        working.delete(from);
+        app.chatCreated(cid);
       }
-      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", { question }));
-    } catch (error) {
-      failed = error;
     }
-  });
-  sending = false;
-  if (state.id !== project) return;
-  const stayed = state.cid === from;
-  if (stayed && from === "new" && cid !== "new") {
-    // Even when the question was refused: asking again must not make a second conversation.
-    shownCid = cid;
-    drafts.delete("new");
-    app.chatCreated(cid);
+    if (tab.scope) {  // chosen before the conversation existed: stored before the question goes
+      const scope = tab.scope;
+      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
+      if (tab.scope === scope) delete tab.scope;
+    }
+    const picked = chosenInTab(cid) === tab ? { model: tab.model, effort: tab.effort } : null;
+    if (picked) {  // chosen before the conversation existed (or refused earlier): stored before the question goes
+      const change = Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined));
+      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));
+      if (tab.model === picked.model && tab.effort === picked.effort) { delete tab.model; delete tab.effort; }
+    }
+    const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
+    if (paths.length) tab.sent = { id: made.id, paths };  // the running item does not say them
+  } catch (error) {
+    failed = error;
   }
+  working.delete(from);
+  working.delete(cid);
+  if (state.id !== project) return;
   if (!failed) {
-    drafts.delete(from);
-    drafts.delete(cid);
-    if (state.cid === cid) {
-      input.value = "";
-      grow();
-    }
-  } else if (stayed) {
+    if (own && tab.draft.trim() === question) tab.draft = "";
+    if (attached && tab.diff === attached) delete tab.diff;
+    // The tray is emptied of what went with the question; files added meanwhile stay.
+    if (app.FEATURES.attach) tab.tray = tab.tray.filter((i) => !carried.includes(i) && i.state !== "refused");
+    if (paths.length && pending?.id === tab.sent?.id) endPending();  // drawn again with its files
+  } else if (state.cid === cid || state.cid === from) {
     composerError = failed;
     await app.loadStatus().catch(() => {});
   } else {
@@ -786,16 +1815,81 @@ async function submit() {
   app.schedule();
 }
 
+// Esc stops the question of the conversation in front, unless something else owns the key, and only on a
+// second press within two seconds (owner decision Q4): the first one shows the hint in the note line.
+function escape(e) {
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat
+    || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (app.state.ended || app.state.view !== "ask" || root.hidden) return;
+  if (document.querySelector("dialog[open]") || !document.getElementById("menu").hidden || models.isOpen() || floatingOpen()
+    || document.querySelector(".tb-dragged")) return;
+  const target = e.target;
+  const field = target instanceof Element && target.closest("input, textarea, select, [contenteditable]");
+  if (field && (field !== input || input.selectionStart !== input.selectionEnd)) return;
+  // Focus in the composer or the thread (or nowhere in particular), not in the sidebar or the tab strip.
+  const spot = document.activeElement;
+  if (spot && spot !== document.body && spot.id !== "main" && !composer.contains(spot) && !thread.contains(spot)) return;
+  const cid = app.state.cid;
+  if (!runningItem() || working.has(cid)) return;
+  e.preventDefault();
+  if (!escArmed) {
+    escArmed = setTimeout(disarmEsc, 2000);
+    paintNote();
+    return;
+  }
+  disarmEsc();
+  stopChat(cid).then((stopped) => { if (stopped) toast("답변을 중지했습니다"); }, app.fail);
+}
+
+// Stops the question of one conversation, whichever tab is in front. True when the server stopped it.
+export async function stopChat(cid) {
+  if (!isReal(cid) || working.has(cid)) return false;
+  working.add(cid);
+  if (cid === app.state.cid) paintSend();
+  let stopped = true;
+  try {
+    await app.mutateChats(() => app.api(`${url(cid)}/cancel`, "POST"));
+    if (cid === app.state.cid) await app.loadChat();
+  } catch (error) {
+    stopped = false;
+    app.fail(error);
+  }
+  working.delete(cid);
+  if (app.state.view === "ask") paint();
+  return stopped;
+}
+
+// Every question of the project, the queued ones too.
+export async function stopAll() {
+  const project = app.state.id;
+  try {
+    const done = await app.mutateChats(() => app.api(`${app.base(project)}/chats/cancel-all`, "POST"));
+    toast(done.cancelled ? `질문 ${num(done.cancelled)}개를 중지했습니다` : "중지할 질문이 없습니다");
+    if (project === app.state.id && isReal(app.state.cid)) await app.loadChat();
+  } catch (error) {
+    app.fail(error);
+  }
+  if (app.state.view === "ask") paint();
+}
+
 async function stop(button) {
   const cid = app.state.cid;
   if (!isReal(cid)) return;
-  await busy(button, async () => {
+  const cancel = async () => {
     try {
       await app.mutateChats(() => app.api(`${url(cid)}/cancel`, "POST"));
       await app.loadChat();
     } catch (error) {
       app.fail(error);
     }
-  });
+  };
+  if (button === send) {  // shared by every tab: held for this one only
+    working.add(cid);
+    paintSend();
+    await cancel();
+    working.delete(cid);
+  } else {
+    await busy(button, cancel);
+  }
   paint();
 }

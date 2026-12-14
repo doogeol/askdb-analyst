@@ -31,7 +31,7 @@ from urllib.parse import quote, unquote, unquote_plus, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 from . import __version__, osdep
-from .ingest import decode_text, redact, sensitive_column
+from .ingest import decode_text, item_reporter, redact, sensitive_column
 
 DELAY, TIMEOUT, RESPONSE_TIME, CRAWL_TIME = 1.0, 10, 30, 900  # seconds
 MAX_BODY, MAX_STORED, MAX_TOTAL, MAX_ROBOTS = 2_000_000, 900_000, 100_000_000, 500_000
@@ -745,6 +745,7 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
     queue: deque[str] = deque()
     stop = incomplete = None
     fails = 0
+    show = item_reporter(progress)
 
     def offer(link: str) -> None:
         try:
@@ -797,6 +798,8 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
                 _write_csv(new / f"{stem}.t{k}.csv", rows)
             now = dt.datetime.now().isoformat(timespec="seconds")
             stored[final] = [final, f"{stem}.md", title, now, "fresh"]
+            # The title, else the last part of the path: never the address, its login or its query.
+            show(title if title and "://" not in title else unquote(urlsplit(final).path.rstrip("/").rsplit("/", 1)[-1]))
 
     def step(url: str, result) -> None:
         nonlocal stop, incomplete, fails
