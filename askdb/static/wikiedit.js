@@ -7,6 +7,7 @@ import { h, btn, openMenu, openDialog, toast } from "./ui.js";
 import * as tables from "./wikitable.js";
 import { docNotice, linkKey } from "./wikiview.js";
 import { folderLabel, SYSTEM } from "./wikitree.js";
+import { htmlToMarkdown, isProse, indented, INDENT } from "./wikimd.js";
 
 // ================================================================================================
 // Core: apply(op), history, IME. Nothing below this section writes to the textarea except through it.
@@ -205,8 +206,17 @@ export function createCore(box, { changed }) {
     setTimeout(flush, 0);               // after the last input event the browser may still send
   });
 
+  // Every change `work` makes counts as one: one undo takes them all back.
+  function group(work) {
+    const from = undoStack.length;
+    fresh = true;
+    work();
+    for (const rec of undoStack.slice(from + 1)) rec.joined = true;
+    fresh = true;
+  }
+
   return {
-    apply, applyDoc, undo, redo, value, narrow, widen,
+    apply, applyDoc, undo, redo, value, narrow, widen, group,
     window: span,
     composing: () => composing,
     dirty: () => value() !== baseline,
@@ -481,6 +491,74 @@ export function createEditor(opts) {
     change(s, sel, `${head}${sel}\n\`\`\`${post}`, [s + head.length, s + head.length + sel.length]);
   }
 
+  // `text` on lines of its own: in place of a blank line, else under the line the caret is in, a blank line between
+  // it and what stands around it. `pick` [from, to]: what of `text` is selected afterwards.
+  function putBlock(text, pick = [text.length, text.length]) {
+    const v = box.value, [s] = here();
+    const from = lineStart(v, s), to = lineEnd(v, s);
+    const empty = blankLine(v.slice(from, to));
+    const at = empty ? from : to, end = to;
+    const before = v.slice(0, at), after = v.slice(end);
+    const lead = !before || /\n[ \t]*\n$/.test(before) ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+    const post = !after || /^\n[ \t]*\n/.test(after) ? "" : "\n";
+    change(at, v.slice(at, end), `${lead}${text}${post}`, [at + lead.length + pick[0], at + lead.length + pick[1]]);
+  }
+
+  function callout() { putBlock("> [!note] 알림\n> 내용", [14, 16]); }
+
+  // A web address as a markdown link, around the selection; the address is picked, to be typed over.
+  function webLink() {
+    const [s, e] = here(), sel = box.value.slice(s, e);
+    const words = sel || "글";
+    const at = s + words.length + 3;
+    change(s, sel, `[${words}](https://)`, [at, at + 8]);
+  }
+
+  // --- the clipboard, from a menu ------------------------------------------------------------------
+
+  // True when the selection really is on the clipboard: a cut removes nothing otherwise.
+  async function copySelection() {
+    const [s, e] = here();
+    if (s === e) return false;
+    try {
+      await navigator.clipboard.writeText(box.value.slice(s, e));
+      return true;
+    } catch {   // e.g. a page opened by address over plain http: the keys still work
+      box.focus({ preventScroll: true });
+      box.setSelectionRange(s, e);
+      toast(`브라우저가 메뉴에서의 복사를 막았습니다. ${MOD}+C (잘라내기는 ${MOD}+X)를 누르세요.`, { ms: 6000 });
+      return false;
+    }
+  }
+
+  async function cutSelection() {
+    const [s, e] = here(), text = box.value.slice(s, e), whole = core.value();
+    if (!(await copySelection())) return;
+    core.later(() => {   // only the very words that were copied, and only if the text has not moved since
+      if (core.value() !== whole || box.value.slice(s, e) !== text) return;
+      core.apply({ at: s, del: text, ins: "", before: [s, e], after: [s, s] });
+      box.focus({ preventScroll: true });
+    });
+  }
+
+  const noPaste = () => toast(`브라우저가 메뉴에서의 붙여넣기를 막았습니다. ${MOD}+V를 누르세요.`, { ms: 6000 });
+
+  async function pasteClipboard() {
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch { noPaste(); return; }
+    if (!text) { noPaste(); return; }
+    core.later(() => {
+      if (staged && !placed) return;
+      let ins = text.replace(/\r\n?/g, "\n");
+      if (scope() === "cell") ins = ins.replace(/\n$/, "").replace(/[\t\n]+/g, " ");
+      const [s, e] = here();
+      core.apply({ at: s, del: box.value.slice(s, e), ins, before: [s, e], after: [s + ins.length, s + ins.length] });
+      box.focus({ preventScroll: true });
+    });
+  }
+
   // A starter fence on lines of its own; the drawing follows the typing in 나란히.
   function diagram(kind) {
     const v = box.value, [s] = here();
@@ -516,20 +594,35 @@ export function createEditor(opts) {
     core.later(() => evaluate(true));
   }
 
-  function table() {
+  function table(anchor) {
     const found = tables.find(box.value, box.selectionStart);
-    if (!found) {   // a template on an empty line, or under the line the caret is on
-      const v = box.value, [s, e] = here();
-      const from = lineStart(v, s), empty = blankLine(v.slice(from, lineEnd(v, s)));
-      const at = empty ? from : lineEnd(v, e);
-      const text = tables.template(), lead = empty ? "" : "\n\n";
-      const [head, rule] = text.split("\n");
-      const caret = at + lead.length + head.length + 1 + rule.length + 1 + 2;   // in the first cell of the second row
-      core.apply({ at, del: empty ? v.slice(from, lineEnd(v, s)) : "", ins: `${lead}${text}\n`, before: here(), after: [caret, caret] });
+    if (found) openGrid(found); else pickTable(anchor);
+  }
+
+  // A new table of `rows` × `cols` (the head row counts) on lines of its own.
+  function insertTable(rows, cols, typed = null) {
+    const grid = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => (r ? "" : `제목 ${c + 1}`)));
+    const text = tables.format(grid);
+    const [head, rule] = text.split("\n");
+    // in the first cell of the second row; a table of one row: its first head, picked
+    const pick = rows > 1 ? [head.length + rule.length + 4, head.length + rule.length + 4] : [2, 2 + grid[0][0].length];
+    core.later(() => core.group(() => {
+      if (typed) dropTyped(typed);
+      putBlock(text, pick);
       box.focus({ preventScroll: true });
-      return;
-    }
-    openGrid(found);
+      api.showAt?.((core.window()?.from || 0) + box.selectionStart);
+    }));
+  }
+
+  // The size is chosen on a grid (wikimenu.js, `onPick`); without one, three columns and two rows.
+  function pickTable(anchor, typed = null) {
+    const done = (rows, cols) => insertTable(rows, cols, typed);
+    if (api.onPick) api.onPick(anchor, done); else done(2, 3);
+  }
+
+  // The "/…" typed for a command goes, where it still stands.
+  function dropTyped({ at, text }) {
+    if (box.value.slice(at, at + text.length) === text) change(at, text, "", [at, at]);
   }
 
   function openGrid(found) {
@@ -548,11 +641,39 @@ export function createEditor(opts) {
     } });
   }
 
+  // One level in or out for the lines the selection touches: a paragraph's full-width space, a list item's (and a
+  // code line's) two spaces. Headings, quotes, tables and rules stay as they are.
   function indent(out) {
+    const v = box.value, start = lineStart(v, box.selectionStart);
+    const upto = core.value().slice(0, (core.window()?.from || 0) + start);
+    let fence = (upto.match(/^ {0,3}(?:```|~~~)/gm) || []).length % 2 === 1;
+    let at = start;
     onLines((line) => {
-      if (!out) return `  ${line}`;
-      return line.startsWith("\t") ? line.slice(1) : line.replace(/^ {1,2}/, "");
+      const here_ = at;
+      at += line.length + 1;
+      if (/^ {0,3}(?:```|~~~)/.test(line)) { fence = !fence; return line; }
+      const spaced = !out ? `  ${line}` : line.startsWith("\t") ? line.slice(1) : line.replace(/^ {1,2}/, "");
+      if (fence || LIST.test(line)) return spaced;
+      if (isProse(line) && !tables.find(v, here_)) return indented(line, out);
+      return line;
     });
+  }
+
+  const proseHere = () => {
+    const v = box.value, s = box.selectionStart, line = v.slice(lineStart(v, s), lineEnd(v, s));
+    return scope() !== "cell" && isProse(line) && !fenced() && !tables.find(v, s);
+  };
+
+  // The lines the selection touches, one line up or down; false at an edge of the text box.
+  function lineMove(up) {
+    const v = box.value, [s, e] = here();
+    const from = lineStart(v, s), to = lineEnd(v, e > s && v[e - 1] === "\n" ? e - 1 : e);
+    if (up ? from === 0 : to === v.length) return false;
+    const a = up ? lineStart(v, from - 1) : from, b = up ? to : lineEnd(v, to + 1);
+    const own = v.slice(from, to), other = up ? v.slice(a, from - 1) : v.slice(to + 1, b);
+    const shift = up ? a - from : other.length + 1;
+    change(a, v.slice(a, b), up ? `${own}\n${other}` : `${other}\n${own}`, [s + shift, e + shift]);
+    return true;
   }
 
   // --- paste and drop ------------------------------------------------------------------------------
@@ -629,8 +750,19 @@ export function createEditor(opts) {
     if (!data || core.composing()) return;
     const files = [...(data.files || [])];
     const text = data.getData("text/plain") || "";
+    if (plainAsked) { plainAsked = false; return; }   // Ctrl/Cmd+Shift+V: the browser's own plain paste
     const grid = tables.parseGrid(text);
     const sheet = tables.isSheet(text, data.getData("text/html"));
+    const [ss, se] = here(), picked = box.value.slice(ss, se), url = text.trim();
+    if (picked && !/[[\]\n]/.test(picked) && !/^https?:/i.test(picked) && /^https?:\/\/[^\s<>]+$/i.test(url) && !fenced()) {
+      e.preventDefault();   // an address over words: the words become the link
+      const to = /[()]/.test(url) ? `<${url}>` : url, ins = `[${picked}](${to})`;
+      core.apply({ at: ss, del: picked, ins, before: [ss, se], after: [ss + ins.length, ss + ins.length] });
+      return;
+    }
+    // a web page's or a word processor's headings, lists, links and tables, as markdown
+    const rich = scope() !== "cell" && !fenced() && htmlToMarkdown(data.getData("text/html"), text);
+    if (rich && rich !== text.trim()) { e.preventDefault(); pasteRich(text.replace(/\r\n?/g, "\n"), rich); return; }
     if (files.length && !sheet) { e.preventDefault(); takeFiles(files, false); return; }
     if (sheet && (!grid || scope() === "cell")) {   // one cell, row or column; or any of it into a table cell
       e.preventDefault();
@@ -652,7 +784,21 @@ export function createEditor(opts) {
     core.apply({ at: s, del: plain, ins: md, before: [s + plain.length, s + plain.length], after: [s + md.length, s + md.length] });
   }
 
+  // Two records, as for a grid: the plain text as it came, then the markdown in its place; one undo gives the text.
+  function pasteRich(plain, markdown) {
+    const v = box.value, [s, end] = here(), before = v.slice(0, s), after = v.slice(end);
+    const many = /\n/.test(markdown) || /^(?:#{1,6} |[-*] |\d+\. |> |\|)/.test(markdown);
+    const lead = !many || !before || /\n[ \t]*\n$/.test(before) ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+    const post = !many || !after || /^\n[ \t]*\n/.test(after) ? "" : after.startsWith("\n") ? "\n" : "\n\n";
+    core.apply({ at: s, del: v.slice(s, end), ins: plain, before: [s, end], after: [s + plain.length, s + plain.length] });
+    const ins = `${lead}${markdown}${post}`, caret = s + lead.length + markdown.length;
+    core.apply({ at: s, del: plain, ins, before: [s + plain.length, s + plain.length], after: [caret, caret] });
+    if (many) api.showAt?.((core.window()?.from || 0) + caret);
+  }
+
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+  let plainAsked = false;
+  box.addEventListener("keydown", (e) => { plainAsked = e.shiftKey && (e.ctrlKey || e.metaKey) && e.code === "KeyV"; });
   box.addEventListener("paste", onPaste);
   box.addEventListener("dragover", (e) => {
     if (!hasFiles(e)) return;
@@ -684,9 +830,49 @@ export function createEditor(opts) {
   let turn = 0;                       // a heading list that arrives late is dropped
   const headings = new Map();         // target path -> its headings (one read per opening)
 
+  // "/" at the start of a line: what can be put there, narrowed by what is typed after it.
+  const marker = (mark) => (rest, at, del) => change(at, del, `${mark}${rest}`, [at + mark.length, at + mark.length]);
+  const inPlace = (run) => (rest, at, del) => core.group(() => { change(at, del, rest, [at, at]); run(); });
+  const SLASH = [
+    ["본문", "text p", marker("")], ["제목 1", "h1 heading", marker("# ")], ["제목 2", "h2", marker("## ")], ["제목 3", "h3", marker("### ")],
+    ["글머리 목록", "ul bullet list", marker("- ")], ["번호 목록", "ol number", marker("1. ")], ["체크 목록", "todo task check 할 일", marker("- [ ] ")],
+    ["인용", "quote", marker("> ")],
+    ["표", "table", (rest, at, del, query) => pickTable(pointBelow(), { at: at + del.indexOf("/"), text: `/${query}` })],
+    // the typed words stay picked: the picture put in takes their place, in one change
+    ["그림", "image", (rest, at, del) => { box.setSelectionRange(at + del.indexOf("/"), at + del.length - rest.length); picker.click(); }],
+    ["링크", "link url", inPlace(webLink)], ["위키 링크", "wiki [[", inPlace(link)],
+    ["구분선", "hr rule", inPlace(() => putBlock("---"))], ["코드 블록", "code", inPlace(codeBlock)], ["콜아웃", "callout note", inPlace(callout)],
+    ["순서도", "flow diagram 다이어그램", inPlace(() => diagram("flow"))], ["순서 다이어그램", "sequence 다이어그램", inPlace(() => diagram("sequence"))],
+    ["날짜", "date today", inPlace(() => opts.date?.())],
+  ];
+  let slashed = false;   // "/" was typed: a line that merely starts with one opens nothing
+
+  const pointBelow = () => { const p = pointOf(box.selectionStart); return { x: p.x, y: p.y + p.height + 4 }; };
+
+  function fenced() {
+    const upto = core.value().slice(0, (core.window()?.from || 0) + box.selectionStart);
+    return (upto.match(/^ {0,3}(?:```|~~~)/gm) || []).length % 2 === 1;
+  }
+
+  const squash = (text) => text.toLowerCase().replace(/\s+/g, "");
+  function slashRows(query) {
+    const want = squash(query);
+    return SLASH.filter(([label, alias]) => !want || squash(label).includes(want) || alias.split(" ").some((a) => a.startsWith(want)))
+      .map(([label, , run]) => ({ title: label, meta: "", run }));
+  }
+
+  function runSlash(row, now) {
+    const v = box.value, from = lineStart(v, now.caret), to = lineEnd(v, now.caret), rest = v.slice(now.caret, to);
+    close();
+    box.focus({ preventScroll: true });   // first: a command may move it on (the table's size grid)
+    row.run(rest, from, v.slice(from, to), now.query);
+  }
+
   // Where the caret stands inside an open `[[`: {mode, start, caret, query, target?} or null.
   function context() {
     const v = box.value, caret = box.selectionEnd, from = lineStart(v, caret);
+    const command = scope() !== "cell" && /^[ \t]*\/([^\s/[\]]{0,12}(?: [^\s/[\]]{0,8})?)$/.exec(v.slice(from, caret));
+    if (command && slashed && !fenced()) return { mode: "slash", start: caret - command[1].length, caret, query: command[1] };
     const upto = v.slice(from, caret), open = upto.lastIndexOf("[[");
     if (open < 0 || upto.length - open > 400) return null;
     const typed = upto.slice(open + 2);
@@ -699,7 +885,7 @@ export function createEditor(opts) {
   function evaluate(allowOpen) {
     if (!opts.links) return;
     const now = context();
-    if (!now) { close(); return; }
+    if (!now) { const armed = slashed && box.value[box.selectionEnd - 1] === "/"; close(); slashed = armed; return; }
     if (comp || allowOpen) show(now);
   }
 
@@ -712,6 +898,7 @@ export function createEditor(opts) {
   }
 
   function close() {
+    slashed = false;
     if (!comp && list.hidden) return;
     comp = null;
     turn += 1;
@@ -780,6 +967,7 @@ export function createEditor(opts) {
     const key = `${now.mode} ${now.start} ${now.query}`;
     if (comp?.key === key) { place(); return; }
     const mine = ++turn;
+    if (now.mode === "slash") { draw(now, key, slashRows(now.query)); return; }
     if (now.mode === "page") { draw(now, key, pageRows(now.query)); return; }
     const path = now.target ? opts.links.names()[linkKey(now.target)] : opts.links.self();
     if (!path) { draw(now, key, []); return; }
@@ -791,13 +979,15 @@ export function createEditor(opts) {
 
   function draw(now, key, rows) {
     comp = { key, rows, active: 0, at: now.caret };
+    list.setAttribute("aria-label", now.mode === "slash" ? "넣기" : "링크할 문서");
     list.replaceChildren(...rows.map((row, i) => h("div", { class: `wk-sopt${row.create ? " is-new" : ""}`, role: "option",
       id: `${listId}-${i}`, "aria-selected": String(i === 0), "data-key": `wk-suggest ${i}`,
       onpointerdown: (e) => e.preventDefault(),   // the textarea keeps the focus
       onclick: () => core.later(() => accept(i)) },
     h("span", { class: "wk-stitle" }, row.title), row.meta && h("span", { class: "wk-smeta" }, row.meta))));
     list.hidden = rows.length === 0;
-    said.textContent = rows.length ? `링크 후보 ${rows.length}개` : "링크 후보가 없습니다";
+    const what = now.mode === "slash" ? "넣을 것" : "링크 후보";
+    said.textContent = rows.length ? `${what} ${rows.length}개` : `${what}이 없습니다`.replace("후보이", "후보가");
     if (rows.length) box.setAttribute("aria-activedescendant", `${listId}-0`); else box.removeAttribute("aria-activedescendant");
     place();
   }
@@ -846,6 +1036,7 @@ export function createEditor(opts) {
   function accept(i) {
     const row = comp?.rows[i], now = context();
     if (!row || !now) { close(); return; }
+    if (row.run) { if (now.mode === "slash") runSlash(row, now); else close(); return; }
     if (!row.create) { insert(now, row.insert); return; }
     close();
     Promise.resolve(opts.links.make(row.create)).then((made) => {
@@ -869,7 +1060,10 @@ export function createEditor(opts) {
 
   if (opts.links) {
     box.addEventListener("keydown", onSuggestKey);   // before the editor's own keys below
-    box.addEventListener("input", (e) => evaluate(String(e.inputType || "").startsWith("insert")));
+    box.addEventListener("input", (e) => {
+      if (e.data === "/") slashed = true;
+      evaluate(String(e.inputType || "").startsWith("insert"));
+    });
     box.addEventListener("compositionend", () => evaluate(true));
     box.addEventListener("keyup", (e) => { if (!["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key) && !e.isComposing) evaluate(false); });
     box.addEventListener("pointerup", () => evaluate(false));
@@ -901,8 +1095,9 @@ export function createEditor(opts) {
   function onTab(shift) {
     if (escaped) { escaped = false; return false; }
     const v = box.value, [s, e] = here();
-    const multi = v.slice(s, e).includes("\n");
-    if (!multi && !LIST.test(v.slice(lineStart(v, s), lineEnd(v, s)))) return false;   // no trap: focus moves
+    const multi = v.slice(s, e).includes("\n"), line = v.slice(lineStart(v, s), lineEnd(v, s));
+    // no trap: focus moves (Esc, then Tab, always does)
+    if (!multi && !LIST.test(line) && !(proseHere() && (!shift || line.startsWith(INDENT)))) return false;
     indent(shift);
     return true;
   }
@@ -931,6 +1126,11 @@ export function createEditor(opts) {
       if (level !== undefined) { stop(); if (scope() !== "cell") setHeading(level); }
       return;
     }
+    if (e.altKey && e.shiftKey && !mod && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      stop();
+      lineMove(e.key === "ArrowUp");
+      return;
+    }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "Enter" && !e.shiftKey && onEnter()) e.preventDefault();
     else if (e.key === "Tab" && onTab(e.shiftKey)) e.preventDefault();
@@ -938,6 +1138,15 @@ export function createEditor(opts) {
   }
 
   box.addEventListener("keydown", onKey);
+  // "[] " at the start of a line is a checkbox (the other starts — "- ", "1. ", "# ", "> ", "---" — are markdown as typed).
+  box.addEventListener("input", (e) => {
+    if (e.isComposing || core.composing() || e.inputType !== "insertText" || e.data !== " " || scope() === "cell") return;
+    const v = box.value, s = box.selectionStart, from = lineStart(v, s);
+    const found = /^([ \t]*)(?:[-*+] )?\[ ?\] $/.exec(v.slice(from, s));
+    if (!found || fenced()) return;
+    const text = `${found[1]}- [ ] `;
+    if (text !== found[0]) change(from, found[0], text, [from + text.length, from + text.length]);
+  });
   for (const name of ["keyup", "pointerup", "focus"]) box.addEventListener(name, () => { if (!core.composing()) refresh(); });
 
   // --- the toolbar ---------------------------------------------------------------------------------------
@@ -956,11 +1165,13 @@ export function createEditor(opts) {
     tool("ol", "번호 목록", "list-ol", () => setList("ol"), { keys: `${MOD}+Shift+7`, pressed: () => kindHere() === "ol" }),
     tool("task", "체크 목록", "list-check", () => setList("task"), { keys: `${MOD}+Shift+9`, pressed: () => kindHere() === "task" }),
     tool("quote", "인용", "quote", setQuote, { pressed: () => QUOTE.test(lineHere()) }),
+    tool("indent", "들여쓰기", "indent", () => indent(false), { keys: "Tab" }),
+    tool("outdent", "내어쓰기", "outdent", () => indent(true), { keys: "Shift+Tab" }),
     "sep",
     tool("link", "링크", "link", link, { keys: `${MOD}+K` }),
     // with the caret in a picture's source the tool opens that picture's card, else the file picker
     tool("image", "그림", "image", () => { if (!opts.image?.fromCaret(el)) picker.click(); }),
-    tool("table", "표", "table", table, { pressed: () => !!tables.find(box.value, box.selectionStart) }),
+    tool("table", "표", "table", (e) => table(e.currentTarget), { pressed: () => !!tables.find(box.value, box.selectionStart) }),
     tool("codeblock", "코드 블록", "codeblock", codeBlock),
     tool("diagram", "다이어그램", "diagram", (e) => diagramMenu(e.currentTarget), { menu: true }),
     tool("rule", "구분선", "rule", rule),
@@ -1042,7 +1253,7 @@ export function createEditor(opts) {
       check: !!item.pressed, checked: !!item.pressed?.(), disabled: !allowed(item.key),
       onSelect: () => core.later(() => {
         use(item, { currentTarget: anchor });
-        if ((!staged || placed) && !["heading", "image", "diagram"].includes(item.key)) box.focus({ preventScroll: true });
+        if ((!staged || placed) && !["heading", "image", "diagram", "table"].includes(item.key)) box.focus({ preventScroll: true });
       }),
     })));
   }
@@ -1224,8 +1435,35 @@ export function createEditor(opts) {
     }).observe(field);
   }
 
+  // Where the character at box offset `pos` stands on the screen: {x, y (its top), height}.
+  function pointOf(pos) {
+    const z = opts.zoom?.() || 1, at = topOf(pos), rect = box.getBoundingClientRect();
+    return { x: rect.left + (at.left - box.scrollLeft) * z, y: rect.top + (at.top - box.scrollTop) * z, height: at.height * z };
+  }
+
+  // A row or column change of the table at the caret (the block view does it its own way, `onTable`).
+  function tableChange(kind) {
+    if (api.onTable?.(kind)) return true;
+    const found = tables.change(box.value, box.selectionStart, kind);
+    if (!found) return false;
+    core.apply({ at: found.from, del: box.value.slice(found.from, found.to), ins: found.text, before: here(),
+      after: [found.caret, found.caret] });
+    box.focus({ preventScroll: true });
+    return true;
+  }
+
+  const cmd = {
+    bold: () => wrap("**"), italic: () => wrap("*"), strike: () => wrap("~~"), mark: () => wrap("=="), code: () => wrap("`"),
+    marked: (mark) => on(mark), heading: setHeading, list: setList, quote: setQuote,
+    link: link, weblink: webLink, image: () => picker.click(), codeblock: codeBlock, diagram: (kind) => diagram(kind),
+    rule: () => putBlock("---"), callout, date: () => opts.date?.(), put: putBlock,
+    table: pickTable,
+    indent: () => indent(false), outdent: () => indent(true),
+    cut: cutSelection, copy: copySelection, paste: pasteClipboard, diagramHelp,
+  };
+
   const api = {
-    el, box, core,
+    el, box, core, cmd, pointOf, tableChange, onTable: null, onPick: null, showAt: null, lineMove,
     keys: null, tool: null, outside: null,
     stage, open, shut, move, scope,
     windowed: () => core.window(),

@@ -975,12 +975,21 @@ function paintTools() {
 }
 
 let advancedSwitch = null;
+// Also here: the sidebar's own line is not on a phone, nor on a folded sidebar.
+let versionLine = null;
+
+function paintVersion() {
+  const version = app.state.status?.version;
+  versionLine.textContent = version ? `askdb 버전 ${version}` : "";
+}
 
 function buildScreen() {
   advancedSwitch = switchControl({ label: "고급 기능 표시", checked: app.advanced(), key: "advanced",
     describedby: "advanced-help", onchange: (next) => app.setAdvanced(next) });
   limits = h("div", { class: "notes" });
   limits.hidden = true;
+  versionLine = h("p", { class: "help num" });
+  paintVersion();
   // The density radios (data-choice=density) are wired by app.js, like the theme and mode ones.
   fill(screen,
     segment("theme", "테마", [["auto", "시스템"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)),
@@ -991,11 +1000,12 @@ function buildScreen() {
     h("div", { class: "set-row set-advanced" }, advancedSwitch,
       h("p", { class: "help", id: "advanced-help" },
         "SQL 화면, 답의 SQL 문, 답변 평가를 보여 줍니다. 화면에서 숨길 뿐이며 접근을 막지는 않습니다.")),
-    limits);
+    limits, versionLine);
 }
 
 // The server's setting, shown for reference only; nothing until the conversations are loaded.
 function paintLimits() {
+  paintVersion();
   const limit = app.state.chats?.max_asks;
   fill(limits, limit && [h("p", { class: "help num" }, `동시 답변 ${limit}개`),
     h("details", null, summary("자세히"), h("p", { class: "help" }, "서버 설정 ASKDB_MAX_ASKS 의 값이며, 여기서는 바꿀 수 없습니다."))]);

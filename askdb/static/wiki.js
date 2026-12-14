@@ -16,6 +16,7 @@ import { openReadText } from "./wikireadtext.js";
 import { createEditor } from "./wikiedit.js";
 import { createBlocks } from "./wikiblocks.js";
 import { createImages } from "./wikiimage.js";
+import { createComfort } from "./wikimenu.js";
 import { view as diffView } from "./diff.js";
 import { createFind } from "./wikifind.js";
 import { assistAt, initAssist, openAssist, openJob, refresh, syncAssist } from "./wikiai.js";
@@ -894,8 +895,12 @@ const KEYS_NOTES = [
 ];
 const KEYS_BLOCK = [["위 / 아래 블록, 처음 / 끝", "↑ ↓ Home End"], ["블록 고치기", "Enter / F2"], ["블록 닫기", "Esc"],
   ["아래에 블록 추가", `${MOD_WORD}+Enter`], ["블록 지우기", "Delete / Backspace"], ["고치는 중 이전 / 다음 블록", "↑ ↓ (글의 처음 / 끝에서)"],
-  ["표: 아래 칸", "Enter"], ["표: 다음 / 이전 칸", "Tab / Shift+Tab"]];
-const KEYS_OTHER = [["다음 목록 항목 / 인용", "Enter"], ["들여쓰기 / 내어쓰기 (목록, 여러 줄)", "Tab / Shift+Tab"],
+  ["표: 아래 칸", "Enter"], ["표: 다음 / 이전 칸 (마지막 칸의 Tab은 새 행)", "Tab / Shift+Tab"],
+  ["다음 블록 / 문단 나누기, 줄만 바꾸기", "Enter, Shift+Enter"], ["빈 블록 지우기 · 앞 문단과 합치기", "블록 처음에서 Backspace"],
+  ["블록(줄) 위 / 아래로 옮기기", "Alt+Shift+↑ ↓"], ["표의 행 / 열 옮기기", "Alt+Shift+↑ ↓ ← →"]];
+const KEYS_OTHER = [["넣기 메뉴 (줄 처음에서)", "/"], ["편집 메뉴", "오른쪽 클릭, Shift+F10"], ["브라우저 메뉴 (맞춤법)", "Shift+오른쪽 클릭"],
+  ["서식 없이 붙여넣기", `${MOD_WORD}+Shift+V`], ["고른 글을 링크로", "주소 붙여넣기"], ["체크 칸", "[] 뒤에 띄어쓰기"],
+  ["다음 목록 항목 / 인용", "Enter"], ["들여쓰기 / 내어쓰기 (문단, 목록)", "Tab / Shift+Tab (Esc 뒤의 Tab은 다음 칸으로 이동)"],
   ["링크 후보 닫기", "Esc"], ["링크 후보 고르기", "↑ ↓ Enter Tab"]];
 const KEYS_TREE = [["위 / 아래 행", "↑ ↓"], ["폴더 열기 / 안으로", "→"], ["폴더 닫기 / 위로", "←"], ["처음 / 끝", "Home / End"],
   ["열기", "Enter"], ["이름 바꾸기", "F2"], ["삭제", "Delete"], ["행 메뉴", "Shift+F10"], ["이름으로 찾아가기", "글자 입력"],
@@ -1230,7 +1235,7 @@ function withMemo(text, refs) {
   const lines = text.split("\n");
   const at = memoAt(lines);
   if (at < 0) return renderText(text, refs);
-  const written = lines.slice(at + 1).join("\n").trim();
+  const written = lines.slice(at + 1).join("\n").replace(/^(?:[ \t\r]*\n)+|\s+$/g, "");
   const empty = !written || written === MEMO_HINT;
   return [renderText(lines.slice(0, at).join("\n"), refs),
     h("section", { class: empty ? "wk-memo blank" : "wk-memo", "aria-label": "메모" }, h("h3", null, "메모"),
@@ -1555,6 +1560,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
     },
     onCaret: (line) => { if (edit.view === "split") edit.preview?.mark(line); if (edit.ed) paintEdit(edit); },   // not while being made
     zoom: () => zoomer.value(),
+    date: () => insertDate(edit),
     image: { atCaret: () => !!edit.images?.atCaret(), fromCaret: (anchor) => !!edit.images?.fromCaret(anchor) },
     links: {
       pages: () => data?.pages || [], names: () => data?.names || {}, ambiguous: () => data?.ambiguous || [],
@@ -1568,6 +1574,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
   edit.images = createImages(pictureHost(edit));
   edit.images.attach(edit.blocks.el);
   edit.images.attach(edit.preview.el);
+  createComfort({ ed: edit.ed, blocks: edit.blocks });
   edit.ed.box.addEventListener("scroll", () => { if (edit.view === "split") edit.preview.follow(edit.ed.box); });
   edit.ed.box.setSelectionRange(0, 0);
   edit.ed.setWrap(wrap);

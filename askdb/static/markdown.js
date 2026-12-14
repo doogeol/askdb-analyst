@@ -448,7 +448,9 @@ function tagged(nodes, top) {
 const isRule = (line) => /^ {0,3}[-*_]/.test(line) && /^(?:-{3,}|\*{3,}|_{3,})$/.test(line.replace(/[ \t]+/g, ""));
 const blank = (line) => line.trim() === "";
 const indentOf = (space) => space.replaceAll("\t", "    ").length;
-const leading = (line) => indentOf(line.slice(0, line.length - line.trimStart().length));
+// Spaces and tabs only: a full-width space (U+3000) at the start of a paragraph is its indent, not white space.
+const bare = (line) => line.replace(/^[ \t\r\f\v]+|[ \t\r\f\v]+$/g, "");
+const leading = (line) => indentOf(/^[ \t]*/.exec(line)[0]);
 
 function itemAt(line) {
   const match = ITEM.exec(line);
@@ -643,8 +645,8 @@ function parseBlocks(lines, depth, seen, base = 0) {
       put(list);
       continue;
     }
-    const held = [line.trim()];
-    for (i++; i < lines.length && !blank(lines[i]) && !interrupts(lines, i, depth); i++) held.push(lines[i].trim());
+    const held = [bare(line)];
+    for (i++; i < lines.length && !blank(lines[i]) && !interrupts(lines, i, depth); i++) held.push(bare(lines[i]));
     put({ type: "paragraph", inline: parseInline(held.join("\n")) });
   }
   return blocks;

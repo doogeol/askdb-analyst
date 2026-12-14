@@ -811,3 +811,26 @@ def test_only_the_root_robots_file_may_have_any_type(open_site, tmp_path):
     response = website.fetch(open_site.url("/a/robots.txt"), "public", time.monotonic() + 5)
     assert response.body is None
     assert website.fetch(open_site.url("/robots.txt"), "public", time.monotonic() + 5).body == b""
+
+
+@pytest.mark.parametrize("rules,path,allowed", [
+    ("Disallow: /\nAllow: /latest/\n", "/latest/a.html", True),  # a documentation site: only the newest pages
+    ("Disallow: /\nAllow: /latest/\n", "/3.1/a.html", False),
+    ("Allow: /\nDisallow: /private/\n", "/private/a", False),
+    ("Disallow: /a\nAllow: /a\n", "/a", True),
+    ("Disallow:\n", "/a", True),
+    ("Disallow: /*.pdf$\n", "/x/y.pdf", False),
+    ("Disallow: /*.pdf$\n", "/x/y.pdf.html", True),
+    ("Disallow: /a*b*c\n", "/a-b-c", False),
+    ("Disallow: /%7Euser\n", "/~user/x", False),
+])
+def test_robots_takes_the_longest_rule(rules, path, allowed):
+    robots = website.Robots()
+    robots.parse(("User-agent: *\n" + rules).splitlines())
+    assert robots.can_fetch("askdb", "https://example.test" + path) is allowed
+
+
+def test_robots_a_group_for_askdb_replaces_the_general_one():
+    robots = website.Robots()
+    robots.parse("User-agent: *\nAllow: /\n\nUser-agent: askdb\nDisallow: /\n".splitlines())
+    assert not robots.can_fetch("askdb", "https://example.test/a")

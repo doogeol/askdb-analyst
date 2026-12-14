@@ -513,3 +513,8 @@ def test_the_menu_and_the_dialog():
     assert '"근거(출처 파일 이름·인용)"' in share and "`${EVIDENCE} 넣기`" in share
     assert 'type: "checkbox", "data-key": "wk-share-evidence" }' in share  # not checked until the person ticks it
     assert "evidence: evidence.checked" in share and 'evidence.addEventListener("change", () => make())' in share
+
+
+def test_a_snapshot_keeps_a_paragraphs_indent(project):
+    write(project, "노트/들여.md", "　　들여쓴 문단\n")
+    assert "　　들여쓴 문단" in wiki_share.build(project, "노트/들여.md").data.decode("utf-8")

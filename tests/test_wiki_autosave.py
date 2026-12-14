@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from askdb import autosync, model, web, web_wiki, wiki, wiki_fs, wiki_history
+from askdb import autosync, md, model, web, web_wiki, wiki, wiki_ai, wiki_fs, wiki_history
 
 from test_wiki import (API, TERM, body_of, build, client, page, post, project, quick,  # noqa: F401
                        rows, scripted, text, until)
@@ -410,3 +410,16 @@ def test_a_mask_written_by_askdb_itself_reads_no_history(project, note, monkeypa
     monkeypatch.setattr(wiki_history, "raw_bodies", lambda *a: pytest.fail("history read"))
     save(project, note, "# 메모\n출처의 [REDACTED] 값\n더 쓴 줄\n")
     assert "출처의 [REDACTED] 값\n더 쓴 줄" in text(project, note)
+
+
+INDENTED = "# 메모\n\n　　첫 문단은 들여썼다.\n　둘째 줄.\n\n- 목록\n\n　　목록 뒤의 문단\n\n보통 문단\n"
+
+
+def test_a_paragraphs_indent_is_kept_byte_for_byte_and_drawn(project, note):
+    """A level of indent is a leading U+3000: white space to strip() and trim(), so every step is checked."""
+    save(project, note, INDENTED)
+    assert (project.wiki / note).read_bytes().endswith(INDENTED.encode("utf-8"))
+    paragraphs = [b["text"] for b in md.blocks(INDENTED) if b["type"] == "paragraph"]
+    assert paragraphs == ["　　첫 문단은 들여썼다.\n　둘째 줄.", "　　목록 뒤의 문단", "보통 문단"]
+    assert "　　첫 문단" in md.to_html(INDENTED)
+    assert wiki_ai.parse(INDENTED.split("\n", 2)[2], "edit")["body"] == INDENTED.split("\n", 2)[2].rstrip("\n")

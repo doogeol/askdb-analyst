@@ -17,7 +17,7 @@ PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
 SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
-           "wikiblocks.js", "wikifind.js", "wikizoom.js", "show.js", "cite.js", "models.js", "data.js", "repo.js",
+           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js"}
@@ -91,7 +91,7 @@ def test_the_page_and_the_style_sheets_load_nothing_from_outside():
             assert "@import" not in text and "url(" not in text, name
 
 
-WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
+WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikimenu.js", "wikimd.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
                 "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js")
 
 
@@ -174,8 +174,12 @@ def test_the_wiki_editor_has_no_editable_markup():
         if name in WIKI_SCRIPTS:
             assert "contenteditable" not in text.replace("isContentEditable", "").lower(), name
         assert "execCommand" not in text, name
-        # the clipboard's HTML is only asked whether it is a spreadsheet's table, never inserted
+        # the clipboard's HTML is only asked whether it is a spreadsheet's table, or read as characters into markdown
+        # (wikimd.js, which has no page to put anything into); it is never inserted
         looked = text.replace('isSheet(text, data.getData("text/html"))', "")
+        looked = looked.replace('htmlToMarkdown(data.getData("text/html"), text)', "")
+        if name == "wikimd.js":
+            assert "document" not in text and "createElement" not in text
         assert 'getData("text/html")' not in looked and "getData('text/html')" not in looked, name
 
 

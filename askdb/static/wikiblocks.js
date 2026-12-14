@@ -5,6 +5,7 @@
 import { h, btn, toast } from "./ui.js";
 import * as tables from "./wikitable.js";
 import { linesBefore, offsetOfLine, lineEnd } from "./wikiedit.js";
+import { turnInto, reorder } from "./wikimd.js";
 
 const HELP = "블록을 누르거나 Enter를 누르면 그 자리에서 고칩니다. 위아래 화살표로 블록을 옮깁니다.";
 const INERT = ".wk-link, .wk-tag, .md-link, a";
@@ -97,6 +98,18 @@ export function createBlocks({ ed, render, onTask }) {
   const tableButton = (label, glyph, key, run) => btn(null, run, { kind: "quiet iconbtn small", glyph,
     attrs: { "aria-label": label, "data-tip": label, "data-key": key } });
 
+  // The + at the foot and at the side of a table: one more row, one more column.
+  const grow = (way, label, line) => {
+    const button = btn(way === "row" ? "행" : "열", () => {
+      const table = blockAt(line)?.querySelector("table");
+      if (!table) return;
+      tableOp(way === "row" ? "rowBelow" : "colRight", line,
+        way === "row" ? { row: table.rows.length - 1, col: 0 } : { row: 0, col: table.rows[0].cells.length - 1 });
+    }, { kind: `quiet small wk-tadd wk-tadd-${way}`, glyph: "plus",
+      attrs: { "aria-label": label, "data-tip": label, "data-key": `wk-tadd-${way} ${line}`, tabindex: "-1" } });
+    return button;
+  };
+
   // What was drawn becomes the blocks of the stage: links and boxes leave the tab order, a table gets its buttons.
   function dress() {
     for (const node of md.querySelectorAll("a, button, input, iframe, [tabindex]")) node.setAttribute("tabindex", "-1");
@@ -104,6 +117,7 @@ export function createBlocks({ ed, render, onTask }) {
       const line = lineOf(node);
       node.setAttribute("data-key", `wk-blk ${line}`);
       if (!isTable(node)) continue;
+      node.append(grow("row", "행 추가", line), grow("col", "열 추가", line));
       node.prepend(h("div", { class: "wk-tblacts" },
         tableButton("표 편집", "table", `wk-tbl-edit ${line}`, () => editTable(lineOf(node))),
         tableButton("표 지우기", "trash", `wk-tbl-drop ${line}`, () => removeBlock(node))));
@@ -429,7 +443,156 @@ export function createBlocks({ ed, render, onTask }) {
     if (next >= 0 && next < rows * cols) {
       stop();
       open(table, { row: Math.floor(next / cols), col: next % cols });
-    } else leaveWindow({ focusVisible: true });   // the key then moves on from the table: no trap
+    } else if (next >= 0) { stop(); tableOp("rowBelow", table, { row: rows - 1, col: 0 }); }   // Esc leaves
+    else leaveWindow({ focusVisible: true });   // the key then moves on from the table: no trap
+    return true;
+  }
+
+  // --- Enter and Backspace in an open block: one document, block after block -----------------------------------
+
+  // Enter at the end of a block opens the next one; in the middle of a paragraph it makes two. Lists and quotes go on
+  // as the editor continues them; code and tables typed by hand keep their line breaks. True: the key was taken.
+  function enterKey(stop) {
+    const { selectionStart: s, selectionEnd: end, value } = ed.box;
+    if (s !== end) return false;
+    const fences = (value.match(/^ {0,3}(?:```|~~~)/gm) || []).length;
+    if (fences) {
+      if (fences % 2 || s !== value.length || !/(?:```|~~~)[ \t]*$/.test(value)) return false;
+    } else if (/^[ \t]*(?:\||<!--)/m.test(value)) return false;
+    const from = value.lastIndexOf("\n", s - 1) + 1;
+    const line = value.slice(s ? from : 0, lineEnd(value, s ? from : 0));
+    const marked = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]|>)/.test(line);
+    if (marked && s > 0) return false;
+    if (!value.trim()) { stop(); return true; }
+    if (s === value.length) {
+      stop();
+      const kept = value.trimEnd().length;
+      ed.core.group(() => {
+        if (kept < value.length) ed.core.apply({ at: kept, del: value.slice(kept), ins: "", before: [s, s], after: [kept, kept] });
+        under();
+      });
+      return true;
+    }
+    if (s === 0) {   // an empty block above
+      stop();
+      ed.core.later(() => {
+        const first = mine.line;
+        closeNow();
+        draw();
+        const v = ed.value();
+        addAt(offsetOfLine(v, first), true);
+      });
+      return true;
+    }
+    if (marked || /^[ \t]*(?:[-*+]|\d{1,9}[.)]|>)[ \t]/.test(value)) return false;
+    stop();
+    ed.core.later(() => {
+      const head = value.slice(0, s).endsWith("\n") ? 1 : 0, tail = value[s] === "\n" ? 1 : 0;
+      const ins = "\n".repeat(Math.max(0, 2 - head - tail));
+      const at = ed.windowed().from + s + ins.length + tail;
+      ed.core.apply({ at: s, del: "", ins, before: [s, s], after: [s + ins.length, s + ins.length] });
+      closeNow();
+      draw();
+      openAt(at);
+    });
+    return true;
+  }
+
+  // Backspace at the start: an empty block goes and the one above is typed in; a paragraph joins the one above.
+  function backKey(stop) {
+    const { selectionStart: s, selectionEnd: end, value } = ed.box;
+    if (s !== 0 || end !== 0) return false;
+    if (!value.trim()) {
+      const node = sibling(true);
+      if (!node) return false;
+      stop();
+      open(lineOf(node), { caret: "end" });
+      return true;
+    }
+    const prev = ed.field().previousElementSibling;
+    if (prev?.tagName !== "P" || /^[ \t]*(?:#|[-*+] |\d+[.)] |>|\||```|~~~|!\[)/.test(value)) return false;
+    stop();
+    ed.core.later(() => {
+      const first = mine.line, above = lineOf(prev), last = endOf(prev);
+      closeNow();
+      draw();
+      const v = ed.value(), a = lineEnd(v, offsetOfLine(v, last)), b = offsetOfLine(v, first);
+      if (!blockAt(above) || v.slice(a, b).trim()) { openAt(b); return; }
+      ed.core.applyDoc({ at: a, del: v.slice(a, b), ins: "\n", before: [b, b], after: [a + 1, a + 1] });
+      draw();
+      openAt(a + 1);
+    });
+    return true;
+  }
+
+  // --- a block as a whole ----------------------------------------------------------------------------
+
+  const rangesOf = (v) => blocks().map((node) => [offsetOfLine(v, lineOf(node)), lineEnd(v, offsetOfLine(v, endOf(node)))]);
+
+  // Runs `work(node, index, text)` on the block of the line `line`, the window closed and the page drawn.
+  function onBlock(line, work) {
+    ed.core.later(() => {
+      const was = closeNow();
+      if (line > was.line) line += was.delta;
+      draw();
+      const node = blockAt(line);
+      if (node) work(node, blocks().indexOf(node), ed.value());
+    });
+  }
+
+  const replace = (at, del, ins) => ed.core.applyDoc({ at, del, ins, before: [at, at], after: [at, at] });
+
+  // `to(index)` -> the new place. `again`: what to do with the block where it lands.
+  function moveBlock(line, to, again) {
+    onBlock(line, (node, i, v) => {
+      const ranges = rangesOf(v);
+      const j = Math.max(0, Math.min(to(i), ranges.length - 1));
+      const next = reorder(v, ranges, i, j);
+      if (!next) { if (i !== j) toast("이 블록은 옮길 수 없습니다. 마크다운에서 옮기세요."); again?.(node); return; }
+      replace(next.at, next.del, next.ins);
+      draw();
+      const moved = blockAt(linesBefore(ed.value(), next.caret));
+      if (moved) { if (again) again(moved); else focusBlock(moved, { focusVisible: false }); }
+    });
+  }
+
+  function duplicate(line) {
+    onBlock(line, (node, i, v) => {
+      const [from, to] = rangesOf(v)[i];
+      const tail = /^\n[ \t]*(?:\n|$)/.test(v.slice(to)) || to === v.length ? "" : "\n";
+      replace(to, "", `\n\n${v.slice(from, to)}${tail}`);
+      draw();
+      focusBlock(blockAt(linesBefore(ed.value(), to + 2)), { focusVisible: false });
+    });
+  }
+
+  function turn(line, kind) {
+    onBlock(line, (node, i, v) => {
+      if (isTable(node) || node.tagName === "HR") return;
+      const [from, to] = rangesOf(v)[i], text = turnInto(v.slice(from, to), kind);
+      if (text !== v.slice(from, to)) replace(from, v.slice(from, to), text);
+      draw();
+      openAt(from + text.length);
+    });
+  }
+
+  // Alt+Shift+arrows: a table's row or column, else the lines of the open block, else the block itself.
+  function moveKey(e, stop) {
+    const way = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right" }[e.key];
+    if (!way) return false;
+    if (mine.kind === "cell") {
+      stop();
+      tableOp({ Up: "rowUp", Down: "rowDown", Left: "colMoveLeft", Right: "colMoveRight" }[way]);
+      return true;
+    }
+    if (way === "Left" || way === "Right") return false;
+    stop();
+    const up = way === "Up", caret = ed.box.selectionStart;
+    if (!ed.lineMove(up) && mine.kind === "block") {
+      moveBlock(mine.line, (i) => i + (up ? -1 : 1), (node) => {
+        if (!isTable(node)) openBlock(node, caret);
+      });
+    }
     return true;
   }
 
@@ -440,8 +603,11 @@ export function createBlocks({ ed, render, onTask }) {
     const stop = () => { e.preventDefault(); e.stopPropagation(); };
     if (e.key === "Escape") { stop(); leaveWindow(); return true; }
     if (mod && !e.altKey && !e.shiftKey && e.key === "Enter") { stop(); under(); return true; }
+    if (e.altKey && e.shiftKey && !mod) return moveKey(e, stop);
     if (mod || e.altKey) return false;
     if (mine.kind === "cell") return cellKey(e, stop);
+    if (!e.shiftKey && e.key === "Enter") return enterKey(stop);
+    if (!e.shiftKey && e.key === "Backspace") return backKey(stop);
     if (e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
     const up = e.key === "ArrowUp", { selectionStart: s, selectionEnd: end, value } = ed.box;
     if (s !== end || s !== (up ? 0 : value.length)) return false;
@@ -465,6 +631,12 @@ export function createBlocks({ ed, render, onTask }) {
       return;
     }
     if (mod && !e.altKey && !e.shiftKey && e.key === "Enter") { e.preventDefault(); under(lineOf(node)); return; }
+    if (e.altKey && e.shiftKey && !mod && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      const by = e.key === "ArrowUp" ? -1 : 1;
+      moveBlock(lineOf(node), (i) => i + by, (moved) => focusBlock(moved, { focusVisible: true }));
+      return;
+    }
     if (mod || e.altKey || e.shiftKey) return;
     const list = blocks(), i = list.indexOf(node);
     const to = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: list.length - 1 }[e.key];
@@ -507,7 +679,14 @@ export function createBlocks({ ed, render, onTask }) {
     if (!link && target.closest("button, input, select, textarea, label")) return;   // a box, a button
     if (String(getSelection())) return;   // words are being picked up
     const node = topBlock(target);
-    if (!node) { if (mine) leaveWindow({ focusVisible: false }); return; }
+    if (!node) {
+      const last = blocks().pop() || (mine ? ed.field() : null);
+      // under the last block: the next one is typed there
+      if (e.detail && (!last || e.clientY > last.getBoundingClientRect().bottom)) {
+        if (!(mine?.kind === "new" && !ed.box.value.trim())) ed.core.later(addAtEnd);
+      } else if (mine) leaveWindow({ focusVisible: false });
+      return;
+    }
     if (!isTable(node)) { open(lineOf(node), { caret: probe(e, node, target) }); return; }
     const cell = target.closest("th, td");
     if (cell && !cell.contains(field)) {
@@ -546,7 +725,145 @@ export function createBlocks({ ed, render, onTask }) {
     });
   });
 
+  // --- for the menus ---------------------------------------------------------------------------------------
+
+  // The window opened on what is under `target` (where it already is, it stays): {kind: "text"} with the caret at the
+  // press, {kind: "cell"}, or {kind: "page"} for the empty page. `words` picked on the drawn page are picked in the
+  // source when they stand there exactly once. Null: nothing of the page's.
+  function openFor(target, event, words = "") {
+    const field = ed.field();
+    if (mine && field.contains(target)) return { kind: mine.kind === "cell" ? "cell" : "text" };
+    const node = topBlock(target);
+    if (!node) return { kind: "page" };
+    const cell = isTable(node) ? target.closest("th, td") : null;
+    if (isTable(node) && !cell) return { kind: "table", line: lineOf(node) };
+    const caret = probe({ detail: 1, clientX: event.clientX, clientY: event.clientY }, cell || node, target);
+    let found = -1, size = 0;
+    const at = !words ? caret : (source) => {
+      const i = source.indexOf(words);
+      if (i < 0 || source.indexOf(words, i + 1) >= 0) return caret(source);
+      found = i;
+      size = words.length;
+      return i;
+    };
+    open(lineOf(node), cell ? { row: cell.parentElement.rowIndex, col: cell.cellIndex, caret: at } : { caret: at });
+    if (!mine) return null;
+    if (found >= 0) ed.box.setSelectionRange(found, found + size);
+    return { kind: mine.kind === "cell" ? "cell" : "text", missed: !!words && found < 0 };
+  }
+
+  // Runs `work` with a window to type in: the open one, or a new block at the end.
+  function withWindow(work) {
+    ed.core.later(() => {
+      if (!mine) addAtEnd();
+      work();
+    });
+  }
+
+  // Rows and columns of the table of the line `line` (the open cell's when null).
+  function tableOp(kind, line = null, cell = null) {
+    if (line === null && mine?.kind !== "cell") return false;
+    ed.core.later(() => {
+      let { row, col } = cell || { row: 0, col: 0 };
+      if (line === null) ({ table: line, row, col } = mine);
+      const was = closeNow();
+      if (line > was.line) line += was.delta;
+      draw();
+      const v = ed.value();
+      let at = offsetOfLine(v, row === 0 ? line : line + 1 + row);
+      at += tables.spans(v.slice(at, lineEnd(v, at)))[col]?.from || 0;
+      const next = tables.change(v, at, kind);
+      if (next) {
+        ed.core.applyDoc({ at: next.from, del: v.slice(next.from, next.to), ins: next.text, before: [at, at], after: [next.caret, next.caret] });
+        draw();
+      }
+      const node = blockAt(line);
+      if (node && isTable(node)) openCell(node, next?.row ?? row, next?.col ?? col, "end");
+    });
+    return true;
+  }
+
+  // A table just put into the open window: it is drawn, and the cell at `offset` of the text opened.
+  function showAt(offset) {
+    ed.core.later(() => {
+      if (!mine) return;
+      closeNow();
+      draw();
+      openAt(offset);
+    });
+  }
+
+  function dropBlock(line) {
+    const node = blockAt(line);
+    if (node) removeBlock(node);
+  }
+
+  // --- the handle beside a block: a press for its menu, a drag to move it ----------------------------------------
+
+  const handle = h("button", { type: "button", class: "wk-handle", tabindex: "-1", hidden: true, "aria-label": "블록 메뉴 (끌어서 옮기기)",
+    "data-tip": "눌러서 메뉴, 끌어서 옮기기", "data-key": "wk-handle" }, "⋮⋮");
+  const dropLine = h("div", { class: "wk-dropline", hidden: true, "aria-hidden": "true" });
+  el.append(handle, dropLine);
+  let handled = 0, drag = null;   // the line of the handle's block
+
+  const offsetIn = (y) => y - el.getBoundingClientRect().top + el.scrollTop;
+  el.addEventListener("pointermove", (e) => {
+    if (drag || e.pointerType === "touch" || e.target === handle) return;
+    let node = e.target;
+    while (node && node.parentElement !== md) node = node.parentElement;
+    if (!node) return;   // the gutter keeps the handle of the block beside it
+    handled = node.hasAttribute("data-end") ? lineOf(node) : mine && node === ed.field() ? mine.line : 0;
+    handle.hidden = !handled;
+    if (handled) handle.style.setProperty("top", `${offsetIn(node.getBoundingClientRect().top)}px`);
+  });
+  el.addEventListener("pointerleave", () => { if (!drag) handle.hidden = true; });
+  el.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (!drag) handle.hidden = true;
+  }, true);
+
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();   // the open field keeps its focus and its composition
+    e.stopPropagation();
+    drag = { y: e.clientY, line: handled, moved: false, to: null };
+    handle.setPointerCapture?.(e.pointerId);
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!drag || (!drag.moved && Math.abs(e.clientY - drag.y) < 6)) return;
+    drag.moved = true;
+    const nodes = [...md.children].filter((node) => node.hasAttribute("data-end") || node === ed.field());
+    let to = nodes.findIndex((node) => { const r = node.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; });
+    if (to < 0) to = nodes.length;
+    drag.to = to;
+    drag.from = nodes.findIndex((node) => (node === ed.field() ? mine?.line : lineOf(node)) === drag.line);
+    const rect = (nodes[to] || nodes.at(-1))?.getBoundingClientRect();
+    if (!rect) return;
+    dropLine.style.setProperty("top", `${offsetIn(to < nodes.length ? rect.top : rect.bottom) - 2}px`);
+    dropLine.hidden = false;
+    const view = el.getBoundingClientRect();
+    if (e.clientY < view.top + 32) el.scrollTop -= 16; else if (e.clientY > view.bottom - 32) el.scrollTop += 16;
+  });
+  const dropped = (cancelled) => {
+    const was = drag;
+    drag = null;
+    dropLine.hidden = true;
+    if (!was || cancelled) return;
+    if (!was.moved) {
+      const r = handle.getBoundingClientRect();
+      api.onHandle?.(was.line, { x: Math.round(r.right), y: Math.round(r.bottom) });
+    } else if (was.to !== null && was.from >= 0) {
+      handle.hidden = true;
+      moveBlock(was.line, () => (was.to > was.from ? was.to - 1 : was.to));
+    }
+  };
+  handle.addEventListener("pointerup", () => dropped(false));
+  handle.addEventListener("pointercancel", () => dropped(true));
+  handle.addEventListener("click", (e) => e.stopPropagation());
+
   ed.keys = windowKey;
+  ed.onTable = (kind) => tableOp(kind);
+  ed.showAt = (offset) => { if (el.isConnected) showAt(offset); };
   ed.tool = (key) => {
     if (key === "block") { under(); return true; }
     if (key === "table" && mine?.kind === "cell") { editTable(mine.table, { row: mine.row, col: mine.col }); return true; }
@@ -576,8 +893,10 @@ export function createBlocks({ ed, render, onTask }) {
     });
   }
 
-  return {
-    el, open,
+  const api = {
+    moveBlock, duplicate, turn, onHandle: null,
+    el, open, openFor, withWindow, tableOp, dropBlock, editTable,
+    opened: () => (mine ? { ...mine } : null),
     // The page from the text as it is; an open window stays open.
     paint: () => ed.core.later(draw),
     // Every change of the text (the editor's onChange): typing in the open window redraws nothing.
@@ -657,7 +976,8 @@ export function createBlocks({ ed, render, onTask }) {
     },
     destroy() {
       cancelAnimationFrame(frame);
-      ed.keys = ed.tool = ed.outside = null;
+      ed.keys = ed.tool = ed.outside = ed.onTable = ed.showAt = null;
     },
   };
+  return api;
 }

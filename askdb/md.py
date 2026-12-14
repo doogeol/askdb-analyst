@@ -31,6 +31,7 @@ _PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _STYLE = {"**": "bold", "__": "bold", "*": "italic", "_": "italic", "~~": "strike"}
 MAX_COLUMNS = 64   # a wider "table" stays text: padding short rows would otherwise be quadratic
 MAX_QUOTE = 6
+_BLANKS = " \t\r\f\v\n"
 MAX_LEVEL = 4
 
 
@@ -180,7 +181,7 @@ def _list_at(lines: list[str], i: int) -> tuple[dict, int]:
                 body, checked = body[4:], body[1] != " "
             items.append({"level": level, "ordered": numbered, "checked": checked})
             parts.append([body])
-        elif line[:2].isspace() and len(line) > 2 and not _FENCE.match(line) and items:
+        elif not line[:2].strip(" \t") and len(line) > 2 and not _FENCE.match(line) and items:
             parts[-1].append(line.strip())  # a continuation line of the last item
         else:
             break
@@ -239,10 +240,10 @@ def _parse(lines: list[str], depth: int) -> list[dict]:
                 i += 1
             out.append({"type": "table", "align": align, "head": head, "rows": rows})
             continue
-        part = [line.strip()]
+        part = [line.strip(_BLANKS)]  # a leading U+3000 is the paragraph's indent: kept
         i += 1
         while i < len(lines) and lines[i].strip() and not _starts_block(lines, i):
-            part.append(lines[i].strip())
+            part.append(lines[i].strip(_BLANKS))
             i += 1
         out.append({"type": "paragraph", "text": "\n".join(part)})
     return out

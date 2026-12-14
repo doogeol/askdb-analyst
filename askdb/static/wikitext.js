@@ -18,7 +18,8 @@ export function withoutFront(text) {
 }
 
 export const readable = (text) => withoutFront(text).split("\n")
-  .filter((line) => !/^\s*<!--\s*askdb:auto\b.*-->\s*$/.test(line)).join("\n").trim();
+  .filter((line) => !/^\s*<!--\s*askdb:auto\b.*-->\s*$/.test(line)).join("\n")
+  .replace(/^(?:[ \t\r]*\n)+|\s+$/g, "");   // blank lines, not the first paragraph's indent
 
 // The page head already says the title: a leading h1 that repeats it is not drawn again (display only).
 export function dropTitle(lines, title) {
@@ -81,7 +82,7 @@ export function tablesOf(text, title, rel, pages) {
   };
   for (const part of cut ? [lines.slice(0, cut[0]), lines.slice(cut[1])] : [lines]) {
     const at = memoAt(part);
-    for (const piece of at < 0 ? [part.join("\n")] : [part.slice(0, at).join("\n"), part.slice(at + 1).join("\n").trim()]) {
+    for (const piece of at < 0 ? [part.join("\n")] : [part.slice(0, at).join("\n"), part.slice(at + 1).join("\n").replace(/^(?:[ \t\r]*\n)+|\s+$/g, "")]) {
       const { source, links } = marked(piece, rel, pages);
       walk(unlink(markdown.parse(source, { wiki: true })), links);
     }

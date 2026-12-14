@@ -464,6 +464,68 @@ def _origin(url: str) -> tuple[str, str, int]:
     return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
+def _robots_path(text: str) -> str:
+    """One spelling for a path of a rule and of an address: the same percent-encoding on both."""
+    return quote(unquote(text), safe="/?=&*$:;,@!'()+")
+
+
+def _matches(pattern: str, path: str) -> bool:
+    """`*` is any run, a last `$` the end. No regular expression: a hostile file cannot make it backtrack."""
+    anchored = pattern.endswith("$")
+    first, *rest = (pattern[:-1] if anchored else pattern).split("*")
+    if not path.startswith(first):
+        return False
+    at = len(first)
+    last = rest.pop() if anchored and rest else None
+    for piece in rest:
+        found = path.find(piece, at)
+        if found < 0:
+            return False
+        at = found + len(piece)
+    if last is not None:
+        return len(path) - len(last) >= at and path.endswith(last)
+    return not anchored or at == len(path)
+
+
+class Robots(RobotFileParser):
+    """robots.txt as RFC 9309 reads it: the longest matching rule wins and `Allow` wins a tie. The
+    standard library takes the first rule that matches, so `Disallow: /` followed by `Allow: /latest/`
+    closed the whole site. `crawl_delay` stays the standard library's."""
+
+    def __init__(self):
+        super().__init__()
+        self.groups: dict[str, list[tuple[str, bool]]] = {}
+
+    def parse(self, lines) -> None:
+        lines = list(lines)
+        super().parse(lines)
+        self.groups, agents, ruled = {}, [], False
+        for line in lines:
+            key, colon, value = line.split("#", 1)[0].partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if not colon:
+                continue
+            if key == "user-agent":
+                if ruled:
+                    agents, ruled = [], False
+                agents.append(value.split("/")[0].lower())
+                self.groups.setdefault(agents[-1], [])
+            elif key in ("allow", "disallow"):
+                ruled = True
+                if value:  # `Disallow:` with nothing closes nothing
+                    for agent in agents:
+                        self.groups[agent].append((_robots_path(value), key == "allow"))
+
+    def can_fetch(self, useragent: str, url: str) -> bool:
+        parts = urlsplit(url)
+        path = _robots_path((parts.path or "/") + (f"?{parts.query}" if parts.query else ""))
+        if path == "/robots.txt":
+            return True
+        rules = self.groups.get(useragent.lower(), self.groups.get("*", []))
+        found = [(len(pattern), allow) for pattern, allow in rules if _matches(pattern, path)]
+        return max(found)[1] if found else True
+
+
 def _delay(robots: RobotFileParser) -> float:
     asked = robots.crawl_delay("askdb")
     return DELAY if asked is None else max(DELAY, min(float(asked), 10))
@@ -475,7 +537,7 @@ class _Crawl:
     def __init__(self, url: str, network: str, max_pages: int = 1, exclude=()):
         self.start, self.network, self.exclude = url, network, list(exclude or [])
         self.origin = _origin(url)
-        self.robots = RobotFileParser()
+        self.robots = Robots()
         self.robots.parse([])
         self.scope(url)
         self.requests, self.limit, self.bytes = 0, 2 * max_pages + 5, 0
@@ -561,7 +623,7 @@ class _Crawl:
         except Failed as exc:
             raise Failed(f"robots.txt 를 읽을 수 없습니다: {exc.reason}", refused=exc.refused) from None
         if status == 200:
-            self.robots = RobotFileParser()
+            self.robots = Robots()
             self.robots.parse((response.body or b"").decode("utf-8-sig", "replace").splitlines())
         self.delay = _delay(self.robots)
 

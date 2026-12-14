@@ -119,10 +119,13 @@ export function find(value, caret) {
     if (!align) continue;
     const found = [lines[i], ...lines.slice(i + 2, bottom + 1)].map((line) => {
       const cells = cellsOf(line).map((c) => c.replaceAll("\\|", "|"));
-      return Array.from({ length: align.length }, (_, c) => cells[c] ?? "");
+      // cells beyond the head's columns are kept (empty ones at the end are only spare bars)
+      let size = cells.length;
+      while (size > align.length && !cells[size - 1]) size -= 1;
+      return Array.from({ length: Math.max(size, align.length) }, (_, c) => cells[c] ?? "");
     });
     return { from: starts[i], to: starts[bottom] + lines[bottom].length, rows: found, align,
-      big: found.length > MAX_ROWS || align.length > MAX_COLS };
+      big: found.length > MAX_ROWS || found.some((cells) => cells.length > MAX_COLS) || align.length > MAX_COLS };
   }
   return null;
 }
@@ -144,6 +147,90 @@ export function cellAt(value, found, caret) {
   return { r: Math.max(0, r), c: Math.max(0, Math.min(bars - lead, found.align.length - 1)) };
 }
 
+// --- rows and columns in place ----------------------------------------------------------------------
+// Only the bars move: every cell's own bytes stay, also cells a ragged row has beyond the head's columns.
+
+function splitRow(line) {
+  const source = line.trim(), raw = spans(line).map((s) => line.slice(...s.raw));
+  const last = spans(line).at(-1);
+  return { lead: line.slice(0, line.length - line.trimStart().length), raw,
+    left: source.startsWith("|"), right: source.length > 1 && !!last && last.raw[1] < line.trimEnd().length };
+}
+
+function joinRow({ lead, raw, left, right }) {
+  const l = left || raw.length < 2 || !raw[0].trim(), r = right || raw.length < 2 || !raw.at(-1).trim();
+  return `${lead}${l ? "|" : ""}${raw.join("|")}${r ? "|" : ""}`;
+}
+
+// `kind`: rowAbove rowBelow rowDelete rowUp rowDown colLeft colRight colDelete colMoveLeft colMoveRight
+// left center right (the column's alignment). The table around `caret`, or null when there is none or the change
+// cannot be: {from, to, text, caret, row, col} — `text` replaces from..to, the caret stands in the cell (row, col).
+export function change(value, caret, kind) {
+  const found = find(value, caret);
+  if (!found) return null;
+  const lines = value.slice(found.from, found.to).split("\n").map(splitRow);
+  const rule = lines.splice(1, 1)[0];
+  let { r, c } = cellAt(value, found, caret);
+  const cols = found.align.length, fill = (row, n) => { while (row.raw.length < n) row.raw.push("  "); };
+  const blank = () => ({ ...lines[r], raw: Array.from({ length: cols }, () => "  "), left: true, right: true });
+  const swapRows = (to) => {
+    if (to < 0 || to >= lines.length) return false;
+    [lines[r], lines[to]] = [lines[to], lines[r]];
+    r = to;
+    return true;
+  };
+  const swapCols = (to) => {
+    if (to < 0 || to >= cols) return false;
+    for (const row of [...lines, rule]) {
+      if (row.raw.length <= Math.min(c, to)) continue;
+      fill(row, Math.max(c, to) + 1);
+      [row.raw[c], row.raw[to]] = [row.raw[to], row.raw[c]];
+    }
+    c = to;
+    return true;
+  };
+  const addCol = (at) => {
+    for (const row of lines) if (row.raw.length >= at) row.raw.splice(at, 0, "  ");
+    rule.raw.splice(at, 0, " --- ");
+    c = at;
+    return true;
+  };
+  const work = {
+    rowAbove: () => { lines.splice(r, 0, blank()); return true; },
+    rowBelow: () => { lines.splice(r + 1, 0, blank()); r += 1; return true; },
+    rowDelete: () => {
+      if (lines.length < 2) return false;
+      lines.splice(r, 1);
+      r = Math.min(r, lines.length - 1);
+      return true;
+    },
+    rowUp: () => swapRows(r - 1),
+    rowDown: () => swapRows(r + 1),
+    colLeft: () => addCol(c),
+    colRight: () => addCol(c + 1),
+    colDelete: () => {
+      if (cols < 2) return false;
+      for (const row of [...lines, rule]) row.raw.splice(c, 1);
+      for (const row of lines) if (!row.raw.length) row.raw.push("  ");
+      c = Math.min(c, cols - 2);
+      return true;
+    },
+    colMoveLeft: () => swapCols(c - 1),
+    colMoveRight: () => swapCols(c + 1),
+  };
+  for (const [name, mark] of [["left", ":---"], ["center", ":---:"], ["right", "---:"]]) {
+    work[name] = () => { rule.raw[c] = ` ${found.align[c] === name ? "---" : mark} `; return true; };
+  }
+  if (!work[kind]?.()) return null;
+  const out = [lines[0], rule, ...lines.slice(1)].map(joinRow);
+  const text = out.join("\n");
+  const at = r === 0 ? 0 : r + 1;
+  const cell = spans(out[at])[c];
+  const start = out.slice(0, at).reduce((n, line) => n + line.length + 1, 0);
+  return { from: found.from, to: found.to, text, row: r, col: c,
+    caret: found.from + start + (cell ? cell.to : out[at].length) };
+}
+
 // --- the grid dialog ------------------------------------------------------------------------------
 
 export function tooBig() {
@@ -157,9 +244,11 @@ export function tooBig() {
 
 // config: {rows, align, onApply({rows, align})}. `적용` is one change for the editor's history.
 export function openTableDialog({ rows: given, align: aligned, at: start = { r: 0, c: 0 }, onApply }) {
-  const rows = given.map((row) => [...row]);
-  const align = [...aligned];
-  let at = { r: Math.min(start.r, Math.max(0, given.length - 1)), c: Math.min(start.c, Math.max(0, aligned.length - 1)) };
+  // a row longer than the head widens the grid: every cell is shown, and `적용` writes every one
+  const width = Math.max(aligned.length, ...given.map((row) => row.length));
+  const rows = given.map((row) => Array.from({ length: width }, (_, c) => row[c] ?? ""));
+  const align = Array.from({ length: width }, (_, c) => aligned[c] ?? "");
+  let at = { r: Math.min(start.r, Math.max(0, given.length - 1)), c: Math.min(start.c, Math.max(0, width - 1)) };
   const holder = h("div", { class: "wk-gridwrap", role: "region", "aria-label": "표 칸", tabindex: "-1" });
   const tools = {};
   const cols = () => align.length;

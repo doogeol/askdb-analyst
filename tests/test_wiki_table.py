@@ -207,3 +207,146 @@ say(JSON.stringify({{ preview, window, read }}));
     numbered = [[head, str(n)] for n, head in enumerate(found["window"], 1)]
     assert found["preview"] == numbered    # the evidence table EV, drawn as text there, has no link
     assert found["read"] == numbered       # nor in the 읽기 view, where it stands in the evidence rows
+
+
+def run_script(tmp_path, modules: dict, body: str):
+    """`body` with the named exports of static modules imported; what it prints, as JSON."""
+    node = "node" in ENGINE[0]
+    head = "".join(f"import {{ {names} }} from {json.dumps((web.STATIC / name).as_uri() if node else str(web.STATIC / name))};\n"
+                   for name, names in modules.items())
+    probe = tmp_path / "probe.mjs"
+    probe.write_text(head + body, encoding="utf-8")
+    done = subprocess.run([*ENGINE, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(done.stdout)
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_rows_and_columns_move_without_touching_the_cells(tmp_path):
+    # the second body row has a cell more than the head, and no outer bars stand on the first
+    table = "| a | b |\n|:--|---|\nc\\|d | e\n| f | g | extra |"
+    found = run_script(tmp_path, {"wikitable.js": "change"}, f"""
+const t = {json.dumps(table)};
+const at = (s) => t.indexOf(s);
+const kinds = ["rowAbove", "rowBelow", "rowDelete", "rowUp", "rowDown", "colLeft", "colRight", "colDelete",
+  "colMoveLeft", "colMoveRight", "center"];
+const out = Object.fromEntries(kinds.map((k) => [k, change(t, at("e"), k)?.text ?? null]));
+out.none = change("그냥 글", 0, "rowBelow");
+(globalThis.print || console.log)(JSON.stringify(out));
+""")
+    assert found["rowAbove"] == "| a | b |\n|:--|---|\n|  |  |\nc\\|d | e\n| f | g | extra |"
+    assert found["rowBelow"] == "| a | b |\n|:--|---|\nc\\|d | e\n|  |  |\n| f | g | extra |"
+    assert found["rowDelete"] == "| a | b |\n|:--|---|\n| f | g | extra |"
+    assert found["rowUp"].startswith("c\\|d | e\n|:--|---|\n| a | b |")
+    assert found["colLeft"] == "| a |  | b |\n|:--| --- |---|\nc\\|d |  | e\n| f |  | g | extra |"
+    assert found["colDelete"] == "| a |\n|:--|\n|c\\|d |\n| f | extra |"
+    assert found["colMoveLeft"] == "| b | a |\n|---|:--|\n e|c\\|d \n| g | f | extra |"
+    assert found["colMoveRight"] is None and found["none"] is None
+    assert found["center"] == "| a | b |\n|:--| :---: |\nc\\|d | e\n| f | g | extra |"
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_pasted_html_becomes_markdown_or_nothing(tmp_path):
+    web_page = ("<html><head><style>p{}</style></head><body><h2>제목</h2><p>첫 <b>굵은</b> 글과 <a href='https://a.example/x'>링크</a></p>"
+                "<ul><li>하나<ul><li><em>둘</em></li></ul></li></ul><ol><li>셋</li></ol>"
+                "<table><tr><th>이름</th><th>값</th></tr><tr><td>a|b</td><td>1</td></tr></table>"
+                "<pre>x = 1\n  y</pre><script>alert(1)</script><p>&lt;b&gt; [1] * 2</p></body></html>")
+    word = ('<p class=MsoListParagraph style="mso-list:l0 level1 lfo1"><![if !supportLists]><span>·&nbsp; </span><![endif]>항목</p>'
+            '<p class=MsoListParagraph style="mso-list:l0 level2 lfo1"><![if !supportLists]><span>1.</span><![endif]>아래 <b>글</b></p>')
+    cases = {"web": [web_page, "제목 첫 굵은 글과 링크 하나 둘 셋 이름 값 a|b 1 x = 1 y <b> [1] * 2"],
+             "word": [word, "·\t항목\n1.\t아래 글"],
+             "lost": ["<p><b>one</b></p>", "one two"], "bare": ["<div><span>x</span></div>", "x"],
+             "sheet": ['<meta name="google-sheets-html-origin"><table><tr><td>1</td></tr></table>', "1"],
+             "docs": ['<b style="font-weight:normal"><p><span style="font-weight:700">굵</span> 보통</p></b>', "굵 보통"],
+             "script": ["<p><b>a</b><a href='javascript:x()'>b</a><img src='data:x' alt='c'></p>", "a b"]}
+    found = run_script(tmp_path, {"wikimd.js": "htmlToMarkdown"}, f"""
+const cases = {json.dumps(cases)};
+const out = Object.fromEntries(Object.entries(cases).map(([k, [html, plain]]) => [k, htmlToMarkdown(html, plain)]));
+(globalThis.print || console.log)(JSON.stringify(out));
+""")
+    assert found["web"] == ("## 제목\n\n첫 **굵은** 글과 [링크](https://a.example/x)\n\n- 하나\n  - *둘*\n\n1. 셋\n\n"
+                            "| 이름 | 값 |\n| --- | --- |\n| a\\|b | 1 |\n\n```\nx = 1\n  y\n```\n\n<b> \\[1\\] \\* 2")
+    assert found["word"] == "- 항목\n  1. 아래 **글**"
+    assert found["lost"] is None and found["bare"] is None and found["sheet"] is None
+    assert found["docs"] == "**굵** 보통"
+    assert found["script"] == "**a**bc"
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_pasted_html_with_many_open_tags_and_stray_closes_is_read_at_once(tmp_path):
+    # Thousands of open tags followed by thousands of closes (or implied closes) of tags that are not open walked
+    # the whole stack each time: a paste of ~1 MB froze the tab for half a minute.
+    found = run_script(tmp_path, {"wikimd.js": "htmlToMarkdown"}, """
+const cases = {
+  stray: "<b>a</b>" + "<span>".repeat(150000) + "</q>".repeat(100000),
+  implied: "<b>a</b><li><ul>" + "<span>".repeat(150000) + "<li/>".repeat(100000),
+  voids: "<b>a</b>" + "<span>".repeat(150000) + "<td/>".repeat(100000) + "<hr>".repeat(100000),
+};
+const out = {};
+for (const [k, html] of Object.entries(cases)) {
+  const t = Date.now();
+  out[k] = [htmlToMarkdown(html, "a"), Date.now() - t];
+}
+out.normal = htmlToMarkdown("<ul><li>one<li>two<ul><li>in</ul><li>three</ul><p>p1<p>p2", "one two in three p1 p2");
+(globalThis.print || console.log)(JSON.stringify(out));
+""")
+    for k in ("stray", "implied", "voids"):
+        assert found[k][1] < 3000, (k, found[k][1])
+    assert found["normal"] == "- one\n- two\n  - in\n- three\n\np1\n\np2"
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_a_block_is_turned_and_moved_without_losing_words(tmp_path):
+    found = run_script(tmp_path, {"wikimd.js": "turnInto, reorder"}, """
+const text = "# 제목\\n\\n하나\\n\\n둘\\n\\n<!-- m -->\\n\\n셋";
+const at = (w) => [text.indexOf(w), text.indexOf(w) + w.length];
+const ranges = [at("하나"), at("둘"), at("셋")];
+const run = (i, j) => { const n = reorder(text, ranges, i, j); return n && text.slice(0, n.at) + n.ins + text.slice(n.at + n.del.length); };
+(globalThis.print || console.log)(JSON.stringify({
+  swap: run(1, 0), stuck: run(2, 1), same: run(0, 0),
+  task: turnInto("- [x] a\\n- b", "task"), ol: turnInto("## a\\nb", "ol"), p: turnInto("- a\\n- b", "p"),
+  h: turnInto("> [!note] 알림\\n> 내용", "h2"), code: turnInto("a ``` b", "code"), back: turnInto("```py\\nx\\n```", "p"),
+  callout: turnInto("a\\nb", "callout"), quote: turnInto("> a", "p"),
+}));
+""")
+    assert found["swap"] == "# 제목\n\n둘\n\n하나\n\n<!-- m -->\n\n셋"
+    assert found["stuck"] is None and found["same"] is None
+    assert found["task"] == "- [x] a\n- [ ] b" and found["ol"] == "1. a\n2. b" and found["p"] == "a\n\nb"
+    assert found["h"] == "## 알림\n내용" and found["quote"] == "a" and found["callout"] == "> [!note]\n> a\n> b"
+    assert found["code"] == "````\na ``` b\n````" and found["back"] == "x"
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_the_screen_keeps_a_paragraphs_indent(tmp_path):
+    text = "　　첫 문단\n　둘째 줄\n\n- 목록\n\n　　뒤의 문단\n"
+    found = run_script(tmp_path, {"markdown.js": "parse", "wikimd.js": "isProse, indented, turnInto"}, f"""
+const blocks = parse({json.dumps(text)}, {{ wiki: true }});
+(globalThis.print || console.log)(JSON.stringify({{
+  drawn: blocks.map((b) => [b.type, (b.inline || []).map((n) => n.text || (n.type === "br" ? "\\n" : "")).join("")]),
+  prose: ["글", "- 글", "# 글", "> 글", "| 글 |", "```", "1. 글", ""].map(isProse),
+  level: [indented("글", false), indented("\\u3000글", true), indented("글", true)], p: turnInto("\\u3000글", "p"),
+}}));
+""")
+    assert found["drawn"][0] == ["paragraph", "　　첫 문단\n　둘째 줄"]
+    assert [kind for kind, _ in found["drawn"]] == ["paragraph", "list", "paragraph"]
+    assert found["drawn"][2][1] == "　　뒤의 문단"
+    assert found["prose"] == [True] + [False] * 7
+    assert found["level"] == ["　글", "글", "글"] and found["p"] == "　글"
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_the_table_dialog_keeps_cells_beyond_the_heads_columns(tmp_path):
+    """A row with more cells than the head lost them when the grid was applied."""
+    table = "| a | b |\n|:--|---|\n| c | d | 남는 칸 | 또 |\n| e |\n| f | g |  |"
+    found = run_script(tmp_path, {"wikitable.js": "find, format"}, f"""
+const got = find({json.dumps(table)}, 0);
+(globalThis.print || console.log)(JSON.stringify({{ rows: got.rows, align: got.align, text: format(got.rows, got.align),
+  big: find("|a|\\n|---|\\n" + "|x".repeat(13) + "|", 0).big }}));
+""")
+    assert found["rows"] == [["a", "b"], ["c", "d", "남는 칸", "또"], ["e", ""], ["f", "g"]] and found["big"]
+    assert found["align"] == ["left", ""]
+    assert found["text"] == ("| a | b |  |  |\n| :--- | --- | --- | --- |\n| c | d | 남는 칸 | 또 |\n"
+                             "| e |  |  |  |\n| f | g |  |  |")
+    # what the grid starts from is every one of those columns
+    source = (web.STATIC / "wikitable.js").read_text(encoding="utf-8")
+    assert "Math.max(aligned.length, ...given.map((row) => row.length))" in source

@@ -470,3 +470,48 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 :root[data-mode=app] .md .wk-tblopen{min-height:44px}
 @media (pointer:coarse){.md .wk-tblopen{min-height:44px}}
 @media print{.md .wk-tblopen{display:none}}
+
+/* a finger held on a drawn block asks for the menu, not for the phone's own picking */
+@media (pointer:coarse){.wk-stage .md>[data-end]{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.wk-stage .md>[data-end] .wk-editor{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}}
+
+/* a table's + at its foot and side (the block view) */
+.wk-stage .tablecard>.wk-tadd{position:absolute;opacity:0;background:var(--bg-raised);border-color:var(--line-btn)}
+.wk-stage .tablecard>.wk-tadd-row{left:calc(50% - var(--ctl-sm) / 2);top:calc(100% - var(--sp-2));z-index:1}
+.wk-stage .tablecard>.wk-tadd-col{top:calc(50% - var(--ctl-sm) / 2);left:calc(100% - var(--sp-2));z-index:1}
+.wk-stage .tablecard:is(:hover,:focus-within)>.wk-tadd{opacity:1}
+.wk-stage .tablecard>.wk-tadd{width:var(--ctl-sm);min-height:var(--ctl-sm);height:var(--ctl-sm);padding:0;justify-content:center;font-size:0;gap:0}
+@media (pointer:coarse){.wk-stage .tablecard>.wk-tadd{opacity:1}}
+/* narrow: under the table with their words, over nothing */
+:root[data-mode=app] .wk-stage .tablecard>.wk-tadd{position:static;display:inline-flex;width:auto;height:auto;min-height:var(--ctl);margin:var(--sp-1) var(--sp-1) var(--sp-1) 0;padding:0 var(--sp-3);font-size:inherit;gap:var(--sp-1);opacity:1}
+
+/* the size of a new table */
+.wk-picker-pop{position:fixed;z-index:var(--z-menu);display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);background:var(--bg-raised);color:var(--ink);border:1px solid var(--line);border-radius:var(--r-3);box-shadow:var(--e-2);font:var(--f-ui)}
+.wk-pick-said{text-align:center;font-variant-numeric:tabular-nums}
+.wk-pick-grid{display:flex;flex-direction:column;gap:2px;touch-action:none}
+.wk-pick-row{display:flex;gap:2px}
+.wk-pick-cell{width:22px;height:22px;min-height:0;padding:0;border:1px solid var(--line-btn);border-radius:2px;background:var(--bg);cursor:pointer}
+.wk-pick-cell.on{background:var(--accent-soft);border-color:var(--accent)}
+.wk-pick-cell:focus-visible{outline:2px solid var(--focus);outline-offset:0}
+@media (pointer:coarse){.wk-pick-cell{width:28px;height:28px}}
+@media (forced-colors:active){.wk-picker-pop{border-color:CanvasText}.wk-pick-cell.on{background:Highlight}}
+
+/* the block view reads as one document: the open block is marked, not boxed */
+.wk-stage .md>.wk-editor{border-color:transparent;background:var(--bg-subtle)}
+.wk-stage .md>.wk-editor:focus-within{border-color:var(--line)}
+.wk-stage{cursor:text}
+.wk-stage :is(button,a){cursor:pointer}
+
+/* the handle beside a block, and where a dragged block would land */
+.wk-handle{position:absolute;left:2px;width:18px;height:24px;min-height:0;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink3);font:600 12px/24px var(--font);letter-spacing:-3px;cursor:grab;touch-action:none}
+.wk-handle:hover{background:var(--bg-sunken);color:var(--ink)}
+.wk-handle:active{cursor:grabbing}
+.wk-handle[hidden],.wk-dropline[hidden],.wk-mini[hidden]{display:none}
+.wk-dropline{position:absolute;left:var(--sp-5);right:var(--sp-5);height:2px;background:var(--accent);pointer-events:none}
+@media (pointer:coarse){.wk-handle{display:none}}
+
+/* the bar over picked words */
+.wk-mini{position:fixed;z-index:var(--z-pop);display:flex;gap:2px;padding:2px;background:var(--bg-raised);color:var(--ink);border:1px solid var(--line-btn);border-radius:var(--r-2);box-shadow:var(--e-2)}
+.wk-mini>.btn{border-color:transparent;min-width:var(--ctl-sm)}
+@media (pointer:coarse){.wk-mini>.btn{min-width:40px;min-height:40px}}
+@media print{.wk-mini,.wk-handle{display:none}}
