@@ -636,3 +636,23 @@ too, as for every AI task: the dialog shows the time it has taken, `중지` ends
 the process, leaving the app cleans up, and a dead process or a closed connection ends the run with
 an error. A reply that was cut off is refused; nothing of it is applied. Limit: a model that answers
 in plain text through OpenCode can only be seen to be cut off when OpenCode's output says so.
+
+## 13. Owner request (2026-12-14): the request runs in the background
+
+Sections 4.2 and "closing forgets the proposal" (§4) are replaced by this.
+
+- **Sending closes the dialog.** Nothing about a dialog cancels a job; only `중지` (indicator, or the dialog that
+  says one is running) and `버리기` do.
+- **Indicator** (`#aijob`): in the foot of the sidebar, a bar above the tabs on a phone. The note, the elapsed time
+  and `중지` while it runs; `AI 제안 도착` when it is done. A toast says so, the tree row and the page button mark
+  the note. It shows the jobs of other projects too, with their names.
+- **One job per project**, and one unreviewed proposal: a second start is refused (`busy`, `waiting`;
+  `replace: true` drops the waiting one, which the person chooses in words).
+- **The server is the memory** while it runs: `GET /wiki/ai` also gives `mode, path, title, ask, folder, gone`.
+  `cancel {id}` touches that job only. A rename or move takes the job along (`web_wiki_ai.retarget`).
+- **Restart:** the job is gone. The browser remembers the id it waits for (`aiJobs` in its settings); an id the
+  server neither holds nor forgot on purpose is said to be lost.
+- **Review** opens from anywhere: diff against the text the request was made from, preview, `적용 / 다시 시키기 /
+  버리기`; `×` keeps it. `적용` goes to the note first. If the text changed since, `적용` is off (only the trailing
+  line breaks and a renamed `# title` line are carried over); a deleted note likewise. §4.4 is otherwise unchanged:
+  nothing is written until the person presses `저장`.

@@ -630,9 +630,7 @@ export function createEditor(opts) {
     const files = [...(data.files || [])];
     const text = data.getData("text/plain") || "";
     const grid = tables.parseGrid(text);
-    // Excel (and other spreadsheets) put a picture of the cells next to their text: the text wins. A copied picture
-    // or a screenshot has no text, or HTML that is only an <img>, and stays a picture.
-    const sheet = text.trim() !== "" && (!!grid || /<table[\s>]/i.test(data.getData("text/html") || ""));
+    const sheet = tables.isSheet(text, data.getData("text/html"));
     if (files.length && !sheet) { e.preventDefault(); takeFiles(files, false); return; }
     if (sheet && (!grid || scope() === "cell")) {   // one cell, row or column; or any of it into a table cell
       e.preventDefault();

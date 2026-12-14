@@ -206,7 +206,7 @@ def test_copy_never_overwrites_existing_target_file(world, monkeypatch):
 
     def plant(path, mode):
         fd = real(path, mode)
-        if str(path).endswith("alpha/project.yaml" + move.PART):
+        if Path(path).as_posix().endswith("alpha/project.yaml" + move.PART):
             Path(str(path)[:-len(move.PART)]).write_bytes(b"mine")  # someone else was faster
         return fd
 
@@ -220,11 +220,12 @@ def test_copy_never_overwrites_existing_target_file(world, monkeypatch):
 
 
 def test_copy_never_leaves_target(world, tmp_path):
-    file(world.src / "alpha" / "uploads" / "a\\b.txt")
-    with pytest.raises(move.MoveError) as caught:
-        move.plan(world.src)
-    assert caught.value.code == "bad_name"
-    os.unlink(world.src / "alpha" / "uploads" / "a\\b.txt")
+    if os.name != "nt":  # there a backslash cannot be part of a name
+        file(world.src / "alpha" / "uploads" / "a\\b.txt")
+        with pytest.raises(move.MoveError) as caught:
+            move.plan(world.src)
+        assert caught.value.code == "bad_name"
+        os.unlink(world.src / "alpha" / "uploads" / "a\\b.txt")
     found = move.plan(world.src)
     evil = dataclasses.replace(found, files=[move.Entry("../evil.txt", 1, 1, 0o644)], dirs=["../x"])
     move_id = move.begin(world.src, world.dst, evil)
@@ -242,7 +243,7 @@ def test_copy_into_folder_swapped_for_link_is_refused(world, tmp_path, monkeypat
     real = osdep.open_nofollow
 
     def swap(path):
-        if str(path).endswith("alpha/chats/a.json"):
+        if Path(path).as_posix().endswith("alpha/chats/a.json"):
             folder = world.dst / "alpha" / "chats"
             os.rmdir(folder)
             os.symlink(outside, folder)
@@ -260,7 +261,7 @@ def test_copy_into_folder_swapped_for_link_is_refused(world, tmp_path, monkeypat
 def test_source_changed_during_copy_fails_the_move(world, monkeypatch):
     stale = move.plan(world.src)
     victim = world.src / "alpha" / "uploads" / "data.csv"
-    os.utime(victim, ns=(OLD + 5, OLD + 5))  # someone outside askdb touched it after the survey
+    os.utime(victim, ns=(OLD + 10**9, OLD + 10**9))  # NTFS keeps 100 ns steps  # someone outside askdb touched it after the survey
     move_id = move.begin(world.src, world.dst, stale)
     with pytest.raises(move.MoveError) as caught:
         move.copy(stale, world.dst, move_id, world.state, world.cancel)
@@ -381,7 +382,7 @@ def test_crash_between_every_step_never_leaves_two_live(world, monkeypatch, step
         world.run()
     monkeypatch.setattr(move, "_step", lambda name: None)  # a new process
     if lost:
-        shutil.rmtree(world.dst)  # the disk is gone
+        osdep.rmtree(world.dst)  # the disk is gone
     found = move.recover()
     live = [servable(world.src), servable(world.dst)]
     assert live.count(True) <= 1

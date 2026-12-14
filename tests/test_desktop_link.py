@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from askdb import control, link, osdep
+from askdb.config import Project
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,6 +67,52 @@ def test_a_ticket_signs_in_once_and_the_token_is_never_said(local):
     assert status == 200 and "remote" not in json.loads(body)
     seen = local.helper.stderr_text()
     assert token not in seen and "token=" not in seen and "ticket=" not in seen
+
+
+def test_a_sync_ends_while_the_control_channel_is_idle(env, short):
+    """The desktop app's server blocks reading its stdin, a pipe, while `askdb sync` and git run as
+    its children. A child that touched that pipe would wait until the app next spoke."""
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    origin = short / "origin"
+    origin.mkdir()
+    (origin / "guide.md").write_text("# 안내\n환불은 7일 안에\n", encoding="utf-8")
+
+    def git(*args, cwd=origin):
+        subprocess.run(["git", "-c", "user.email=a@b", "-c", "user.name=a", *args], cwd=cwd, check=True,
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    project = Project(short / "ws" / "shop")
+    project.init()
+    project.save({"sources": [{"name": "docs", "type": "github", "url": str(origin), "dir": "docs"}]})
+    project.repos.mkdir(exist_ok=True)
+    git("clone", "-q", str(origin), str(project.repos / "docs"), cwd=short)
+
+    one = link.LocalLink(command=COMMAND, env=env)
+    try:
+        one.connect()
+        cookie = fetch(one.ticket_url())[1]["set-cookie"].split(";")[0]
+        address = one.base + "/api/projects/shop"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        started = time.monotonic()
+        request = urllib.request.Request(address + "/sync", data=b"{}", method="POST", headers={
+            "Cookie": cookie, "Origin": one.base, "Content-Type": "application/json"})
+        with opener.open(request, timeout=30) as response:
+            assert response.status in (200, 202)
+        while True:  # over HTTP only: nothing is written to the control pipe meanwhile
+            status, _, body = fetch(address, cookie)
+            found = json.loads(body)
+            assert status == 200
+            if not found["sync"]["running"]:
+                break
+            assert time.monotonic() - started < 120, found["sync"]
+            time.sleep(0.2)
+        print(f"sync through the control server: {time.monotonic() - started:.1f} s")
+        assert not found["sync"].get("error") and found["warehouse"]["exists"], found["sync"]
+    finally:
+        one.close()
 
 
 def test_front_status_and_an_unknown_request(local):

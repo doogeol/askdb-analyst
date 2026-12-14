@@ -20,7 +20,7 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "wikiblocks.js", "wikifind.js", "wikizoom.js", "show.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "basis.js",
-           "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js"}
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js"}
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -175,7 +175,7 @@ def test_the_wiki_editor_has_no_editable_markup():
             assert "contenteditable" not in text.replace("isContentEditable", "").lower(), name
         assert "execCommand" not in text, name
         # the clipboard's HTML is only asked whether it is a spreadsheet's table, never inserted
-        looked = text.replace('/<table[\\s>]/i.test(data.getData("text/html") || "")', "")
+        looked = text.replace('isSheet(text, data.getData("text/html"))', "")
         assert 'getData("text/html")' not in looked and "getData('text/html')" not in looked, name
 
 
@@ -432,7 +432,9 @@ def test_spreadsheet_cells_paste_as_text_not_as_their_picture():
     (Simulated clipboards only: real Excel is checked by hand.)"""
     paste = static_files()["wikiedit.js"].split("function onPaste(e)", 1)[1].split("\n  }\n", 1)[0]
     assert paste.index("const sheet") < paste.index("takeFiles(files")
-    assert "files.length && !sheet" in paste and "<table[\\s>]" in paste and "parseGrid(text)" in paste
+    assert "files.length && !sheet" in paste and "tables.isSheet(text" in paste and "parseGrid(text)" in paste
+    rule = static_files()["wikitable.js"]
+    assert "export const isSheet" in rule and "<table[\\s>]" in rule
 
 
 def test_the_ai_modules_cannot_write():
@@ -455,6 +457,14 @@ def test_the_ai_dialog_only_proposes():
     assert bodies and all(line.startswith("if (e.isComposing || e.keyCode === 229) return;") for line in bodies)
     # the focus goes to the proposal, never to 적용, and no submit button stands for it
     assert text.count('type: "submit"') == 1 and '"data-key": "wa-go"' in text
+
+
+def test_the_ai_job_runs_in_the_background():
+    text = static_files()["wikiai.js"]
+    ask = text[text.index("export async function openAssist("):].split("\n}\n", 1)[0]
+    assert "onClose: () => { closed = true; }" in ask and "discard(" not in ask   # closing the dialog cancels nothing
+    for words in ("AI 제안 도착", "AI 작성 중", "프로젝트마다 한 번에 하나만", "앱이 다시 시작되어"):
+        assert words in text, words
 
 
 def test_the_ai_words_are_in_place():
@@ -726,3 +736,15 @@ def test_a_dialog_ignores_the_close_of_the_one_it_replaced():
     body = ui[start:ui.index("\nexport function", start + 1)]
     assert "if (turn === opened && dialog.open) return;" in body
     assert 'dialog.addEventListener("close", closed);' in body and "once: true" not in body
+
+
+def test_a_conversation_opens_at_its_last_line():
+    static = static_files()
+    ask = static["ask.js"]
+    # opening, coming back and sending all go to the last line: no place is remembered per tab
+    assert re.search(r"export function enter\(\) \{.{0,300}?\n  stick\(\);\n  toScrollTarget\(\);", ask, re.S)
+    assert "stick();  // whoever asks" in ask and "cache.scroll" not in ask and "showLatest" not in ask
+    # late content is followed only while the reader has not gone up, and a link to one answer stays on it
+    assert "if (stuck && !root.hidden) toBottom();" in ask and "for (const box of [thread, emptyBox, items" in ask
+    assert re.search(r"hold\(false\);[^\n]*\n  target\.scrollIntoView", ask)
+    assert '"맨 아래로"' in ask and ".thread.stuck{overflow-anchor:none}" in static["chat.css"]

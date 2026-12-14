@@ -26,7 +26,7 @@ from pathlib import Path
 import anthropic
 import duckdb
 
-from . import __version__, agent, apps, cli_opencode, direct, extract, osdep, textmode, vault
+from . import __version__, agent, apps, cli_claude, cli_opencode, direct, extract, osdep, textmode, vault
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
@@ -82,7 +82,7 @@ def settings_path() -> Path:
 def defaults() -> dict:
     return {"version": 1, "backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "wiki": {"me": ""}}
+            "proofs": [], "cite": True, "followups": True, "wiki": {"me": ""}, "image_models": {}}
 
 
 def check_backend(value) -> str | None:
@@ -119,6 +119,22 @@ def check_wiki(value) -> dict:
     raise ValueError("이름은 40자까지입니다.")
 
 
+MAX_IMAGE_MODELS = 50  # marked models of one connection, and connections that have marks
+
+
+def check_image_models(value) -> dict:
+    """{"opencode" or "direct:<host>": [model ids]}: the models the person said read pictures. Only
+    what is sound is kept: a damaged mark means that model is not marked."""
+    if not isinstance(value, dict):
+        raise ValueError("image_models: JSON 객체여야 합니다.")
+    out = {}
+    for key, models in list(value.items())[:MAX_IMAGE_MODELS]:
+        kept = [m for m in models if isinstance(m, str) and MODEL_ID.fullmatch(m)] if isinstance(models, list) else []
+        if isinstance(key, str) and len(key) <= 300 and kept:
+            out[key] = list(dict.fromkeys(kept))[-MAX_IMAGE_MODELS:]
+    return out
+
+
 def check_proof(value) -> dict:
     if (isinstance(value, dict) and isinstance(value.get("key"), str) and isinstance(value.get("ok"), bool)
             and isinstance(value.get("at"), str) and isinstance(value.get("failed"), list)
@@ -152,6 +168,7 @@ def validate(data: dict) -> dict:
     out["cite"] = check_cite(data.get("cite", True))
     out["followups"] = check_followups(data.get("followups", True))
     out["wiki"] = check_wiki(data.get("wiki", {}))
+    out["image_models"] = check_image_models(data.get("image_models", {}))
     return out
 
 
@@ -198,6 +215,8 @@ def load_settings() -> tuple[dict, str | None]:
         out["followups"] = check_followups(data.get("followups", True))
     with contextlib.suppress(ValueError):
         out["wiki"] = check_wiki(data.get("wiki", {}))
+    with contextlib.suppress(ValueError):
+        out["image_models"] = check_image_models(data.get("image_models", {}))
     return out, None
 
 
@@ -210,6 +229,7 @@ def save_settings(data: dict) -> None:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
             osdep.make_private(file.fileno())  # a leftover temp file keeps its old mode otherwise
             unused = {name for name in apps.ADAPTERS if data.get(name) == apps.defaults()}  # not written at all
+            unused |= set() if data.get("image_models") else {"image_models"}
             json.dump({**{key: value for key, value in data.items() if key not in unused},
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
@@ -1069,6 +1089,75 @@ def check_choice(model: str | None, effort: str | None, cat: dict | None) -> str
     return None
 
 
+# --- pictures with a question (docs/design-chat-images.md) ----------------------------------------
+
+NO_IMAGES_CONNECTION = ("지금 연결({label})은 사진을 보낼 수 없습니다. 사진을 빼고 질문하거나 "
+                        "설정 › AI 연결에서 다른 연결을 고르세요.")
+NO_IMAGES_UNMARKED = ("{model} 모델이 사진을 읽는지 askdb 는 확인할 수 없어 보내지 않습니다. 사진을 읽는 모델이 "
+                      "맞다면 아래에서 표시하세요. 사진을 빼면 글만 질문할 수 있습니다.")
+NO_IMAGES_TEXT_ONLY = ("{model} 모델은 OpenCode 설정에 사진 입력이 없는 모델입니다. 보내면 사진이 빠지므로 "
+                       "보내지 않습니다. 다른 모델을 고르거나 사진을 빼세요.")
+NO_IMAGES_UNREAD = ("OpenCode의 모델 정보를 읽지 못해 {model} 모델에 사진을 보낼 수 있는지 알 수 없습니다. "
+                    "사진을 빼거나 모델 목록을 새로 읽은 뒤 다시 하세요.")
+NO_IMAGES_NO_MODEL = "기본 모델이 무엇인지 알 수 없어 사진을 보내지 않습니다. 모델을 고르거나 사진을 빼세요."
+NO_IMAGES_NO_CONNECTION = "AI 연결이 없어 사진을 보낼 수 없습니다."
+
+
+def image_scope(settings: dict, backend: str) -> str | None:
+    """Under which name the marks of a connection are kept; None for one that takes no marks. A
+    model id of the direct connection means something else at another address."""
+    if backend == cli_opencode.NAME:
+        return backend
+    if backend == direct.NAME:
+        host = direct.host_of(settings[direct.NAME]["base_url"])
+        return host and f"{backend}:{host}"
+    return None
+
+
+def image_support(settings: dict, choice: Choice, cat: dict | None) -> dict:
+    """Whether a question of `choice` may carry pictures: {"ok", "reason", "model", "declarable"
+    (the person may mark this model), "declared"}. Fails closed: what cannot be known is a no. `cat`
+    is the catalog as `catalog` gives it; only OpenCode needs one."""
+    out = {"ok": False, "reason": None, "model": choice.model, "declarable": False, "declared": False}
+    if choice.backend in ("claude_api", cli_claude.NAME):  # every Claude model reads pictures
+        return {**out, "ok": True}
+    if choice.backend is None:
+        return {**out, "reason": NO_IMAGES_NO_CONNECTION}
+    scope = image_scope(settings, choice.backend)
+    if scope is None:
+        return {**out, "reason": NO_IMAGES_CONNECTION.format(label=labels(choice, settings)[0])}
+    model = out["model"] = choice.model or (((cat or {}).get("default") or {}).get("resolved")
+                                            if choice.backend == cli_opencode.NAME else None)
+    if not model:
+        return {**out, "reason": NO_IMAGES_NO_MODEL}
+    if choice.backend == cli_opencode.NAME:
+        listed = next((m for m in (cat or {}).get("models") or [] if m["id"] == model), None)
+        takes = (listed or {}).get("image_input")
+        if takes is None:
+            return {**out, "reason": NO_IMAGES_UNREAD.format(model=model)}
+        if not takes:
+            return {**out, "reason": NO_IMAGES_TEXT_ONLY.format(model=model)}
+    declared = model in settings["image_models"].get(scope, [])
+    return {**out, "ok": declared, "declarable": True, "declared": declared,
+            "reason": None if declared else NO_IMAGES_UNMARKED.format(model=model)}
+
+
+def mark_image_model(model, on: bool) -> None:
+    """The person says a model of the current connection reads pictures (or takes it back)."""
+    settings, file_error = load_settings()
+    if file_error:
+        raise ValueError(file_error)
+    choice = choose(settings)
+    scope = choice.backend and image_scope(settings, choice.backend)
+    if not scope:
+        raise ValueError("지금 연결에는 표시할 것이 없습니다.")
+    if not (isinstance(model, str) and MODEL_ID.fullmatch(model)):
+        raise ValueError("모델 ID가 잘못됐습니다.")
+    marked = [m for m in settings["image_models"].get(scope, []) if m != model]
+    models = {**settings["image_models"], scope: [*marked, model] if on else marked}
+    save_settings({**settings, "image_models": check_image_models(models)})
+
+
 # --- one run of a CLI backend -----------------------------------------------------------------
 
 @dataclass
@@ -1086,6 +1175,7 @@ class Run:
     tool_events: int = 0  # calls of askdb's tools that the output showed
     text: str = ""  # what the model wrote (for models that cannot call tools)
     error: str | None = None  # the first `error` event of the output (an unknown level, say)
+    failed: bool = False  # an `error` event was said; a retry notice is not one (ERROR_QUIET)
     cut: bool = False  # the output said the model stopped at its length limit
     listed: bool = False  # askdb's tool server was asked for its tools
     init: dict | None = None  # what an app announced about its run
@@ -1129,6 +1219,9 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
 
 MCP_WAIT = 30  # seconds for a freshly started server to connect askdb's tools
 SERVER_GONE_WAIT = 5  # seconds a run is given to end by itself after its server process has ended
+# A run that reported an error and then says nothing for this long is over: without a time limit a
+# program that stays alive would keep the error from ever being shown.
+ERROR_QUIET = 60
 SERVER_GONE = "OpenCode 서버가 답하는 중에 종료됐습니다."
 
 
@@ -1250,6 +1343,7 @@ class Session:
     def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None):
         self.adapter, self.exe, self.model, self.project_root = adapter, exe, model, project_root
         self.prepare = prepare
+        self.pictures: list = []  # `chat_images.Picture`s of the question, sent with every run of it
         self.run_dir: Path | None = None
         self.offset = 0  # how much of the trace has been read
         self.last: Run | None = None
@@ -1267,6 +1361,19 @@ class Session:
     def blocked(self, run: Run) -> bool:
         """True when a run must not be started; `run` then says why."""
         return False
+
+    def picture_files(self) -> list[Path]:
+        """The pictures as files of the run folder. Not in `work/`: what is new there is a violation."""
+        folder, found = self.run_dir / "pictures", []
+        for number, picture in enumerate(self.pictures, 1):
+            path = folder / f"{number}.{picture.ext}"
+            if not path.is_file():
+                folder.mkdir(mode=0o700, exist_ok=True)
+                binary = getattr(os, "O_BINARY", 0)  # text mode, the Windows default, would rewrite line ends
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o600), "wb") as file:
+                    file.write(picture.data)
+            found.append(path)
+        return found
 
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
         """(argv, environment, what goes on stdin) of one run."""
@@ -1380,6 +1487,8 @@ class Session:
                         if now - died >= SERVER_GONE_WAIT:
                             run.error = run.error or gone
                             break
+                    elif run.failed and run.error is not None and now - last >= ERROR_QUIET:
+                        break
                     elif timeout is not None and now - started >= timeout or idle is not None and now - last >= idle:
                         run.timed_out = True
                         run.limit = timeout if timeout is not None and now - started >= timeout else idle
@@ -1426,7 +1535,8 @@ class CliSession(Session):
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
         adapter = self.adapter
         on_stdin = adapter.PROMPT_VIA == "stdin" or osdep.is_batch(self.exe)
-        argv = adapter.run_args(self.model, None if on_stdin else prompt, self.server.url)
+        attached = {"files": tuple(self.picture_files())} if self.pictures else {}
+        argv = adapter.run_args(self.model, None if on_stdin else prompt, self.server.url, **attached)
         return [str(self.exe), *argv], self.server.env, prompt if on_stdin else None
 
     def lost(self) -> str | None:
@@ -1451,7 +1561,7 @@ class CliSession(Session):
             elif "model" in event:
                 run.model_seen = event["model"][:200]
             elif "error" in event and run.error is None:
-                run.error = event["error"]
+                run.error, run.failed = event["error"], True
 
         return on_line
 
@@ -1485,6 +1595,9 @@ class OneShotSession(Session):
             with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8",
                       newline="\n") as file:
                 file.write(text)
+        if self.pictures:
+            more, prompt = self.adapter.picture_input(prompt, self.pictures)
+            argv = [*argv, *more]
         return [str(self.exe), *argv], {**os.environ, **env}, prompt
 
     def lost(self) -> str | None:
@@ -1527,9 +1640,10 @@ class OneShotSession(Session):
                 if event["done"]["text"] is not None:
                     run.final = event["done"]["text"][:MAX_TEXT_REPLY]
                 if run.done:
-                    run.error = None
+                    run.error, run.failed = None, False
             if "error" in event:  # beside what was said while it retried: either may name the reason
                 run.error = f"{run.error}\n{event['error']}" if run.error else event["error"]
+                run.failed = True
 
         return on_line
 
@@ -1722,7 +1836,7 @@ async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
 
 async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
                   on_phase=None, *, extra: agent.Extra | None = None, cite: bool = False,
-                  followups: bool = False) -> agent.Answer:
+                  followups: bool = False, images: list | None = None) -> agent.Answer:
     """One question through a CLI backend. `history` holds (question, digest) string pairs.
     `cite` numbers the snippets (the caller decides: `agent.citing(settings)`; this reads no setting for it).
     `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
@@ -1738,12 +1852,22 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     adapter, (label, model_label) = BACKENDS[choice.backend], labels(choice, settings)
     det = detect(adapter)
     key = key_of(choice, settings, det)
+    if images and not app:  # checked again as it will run: a default, an address or a mark may have changed
+        checked = choice.model or (cached_default(det["path"]) if choice.backend == cli_opencode.NAME else None)
+        if not checked:
+            raise BackendError(NO_IMAGES_NO_MODEL)
+        cat = await asyncio.to_thread(cached_catalog, settings) if choice.backend == cli_opencode.NAME else None
+        support = image_support(settings, Choice(choice.backend, checked, choice.source, choice.variant), cat)
+        if not support["ok"]:
+            raise BackendError(support["reason"])
     earlier = "".join(f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
                       for asked, told in zip(history[::2], history[1::2]))
     from . import wiki_chat  # it builds on the wiki, which builds on this module
 
     wiki = wiki_chat.asked(extra)
     context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
+    if images:  # the line that says what the pictures are stands last, before the question
+        context = "\n\n".join(part for part in (context, agent.picture_note(images)) if part)
     prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
 
     def phase(*args) -> None:
@@ -1760,10 +1884,13 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     # One server for the question, however many turns it takes, and one time limit for all of them.
     async with contextlib.AsyncExitStack() as stack:
         with explained(label):
+            model = None if app else run_model(choice, cached_default(det["path"]))
+            if images and not app and model is None:  # the pictures go to the model that was checked
+                model = cached_default(det["path"])
             session = await stack.enter_async_context(
                 app_session(choice, det, project.root) if app else
-                CliSession(adapter, Path(det["path"]), run_model(choice, cached_default(det["path"])), project.root,
-                           via=direct_run(choice, settings)))
+                CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
+            session.pictures = list(images or [])
         limit = time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
 

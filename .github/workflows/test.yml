@@ -12,11 +12,16 @@ jobs:
   test:
     strategy:
       fail-fast: false
+      # Windows runners are several times slower, so their tests run in two halves (by test file).
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.12"]
+        shard: [0, 1]
+        exclude:
+          - {os: ubuntu-latest, shard: 1}
+          - {os: macos-latest, shard: 1}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60  # about 18 minutes on a fast Mac; Windows runners are several times slower
+    timeout-minutes: 60  # about 18 minutes on a fast Mac; a Windows half is about 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,4 +29,8 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q
+      - if: runner.os != 'Windows'
+        run: python -m pytest -q
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: python -m pytest -q -rfE --tb=short --durations=15 $(ls tests/test_*.py | awk 'NR % 2 == ${{ matrix.shard }}')

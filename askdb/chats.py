@@ -13,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 import unicodedata
@@ -45,6 +46,9 @@ SAMPLES = 50
 TRASH_DAYS = 30
 EXPORT_ROWS = 50
 
+PICTURES = "images"  # chats/images/<chat>/: the pictures sent with its questions (design-chat-images)
+# Said after an earlier question that had pictures: only the question they came with sends them.
+SEEN = "\n(이 질문에는 사진 {n}장이 함께 있었습니다. 사진은 이번에 다시 보내지 않습니다.)"
 TITLES = {"chat": "새 대화", "folder": "새 폴더"}
 FULL = "대화가 너무 길어졌습니다. 새 대화를 시작하세요."
 STOPPED = "중지했습니다."  # the error of an answer the user stopped: the same text as `web.STOPPED`
@@ -189,6 +193,13 @@ class ChatStore:
                         moved.append((path, target))
                         with contextlib.suppress(OSError):
                             os.utime(target)  # the purge counts from now, not from the last answer
+                    pictures = self.picture_folder(nid)
+                    if nodes[nid]["type"] == "chat" and pictures.is_dir() and not osdep.is_link(pictures):
+                        target = self.trash / f"{nid}.images"
+                        os.replace(pictures, target)
+                        moved.append((pictures, target))
+                        with contextlib.suppress(OSError):
+                            os.utime(target)
                 self._commit({nid: n for nid, n in nodes.items() if nid not in removed})
             except BaseException:
                 for path, target in moved:
@@ -233,12 +244,23 @@ class ChatStore:
 
     def history(self, cid: str) -> list[dict]:
         """What the next question sees: the last exchanges that have a digest, oldest first."""
-        told = [(str(e.get("question") or ""), str(e["digest"]))
+        told = [(_asked(e), str(e["digest"]))
                 for e in self.entries(cid) if e.get("digest")][-HISTORY_EXCHANGES:]
         while told and sum(len(q) + len(a) for q, a in told) > HISTORY_CHARS:
             del told[0]
         return [message for question, answer in told for message in
                 ({"role": "user", "content": question}, {"role": "assistant", "content": answer})]
+
+    def picture_folder(self, cid: str, make: bool = False) -> Path:
+        """Where the pictures of a conversation are (`cid` is one `ID` passed). OSError with `make`
+        when a link stands there."""
+        folder = self.dir / PICTURES / cid
+        if make:
+            for part in (self.dir, self.dir / PICTURES, folder):
+                if os.path.lexists(part) and osdep.is_link(part):  # on Windows a missing one "is" a link
+                    raise OSError(20, "링크는 쓸 수 없습니다")
+                _folder(part)
+        return folder
 
     # --- search and export ---------------------------------------------------------------------
 
@@ -413,6 +435,10 @@ class ChatStore:
                 if path.stat().st_mtime < limit:
                     path.unlink()
                     (self.dir / f"{path.stem}.wiki.json").unlink(missing_ok=True)  # what was made from it
+        for folder in self.trash.glob("c*.images"):
+            with contextlib.suppress(OSError):
+                if folder.stat().st_mtime < limit and not osdep.is_link(folder):
+                    shutil.rmtree(folder)
         listing = self.trash / "index.jsonl"
         with contextlib.suppress(OSError):
             lines = listing.read_bytes().decode("utf-8", errors="replace").split("\n")
@@ -516,6 +542,12 @@ def _find(text, needle: str) -> tuple[str, str, str] | None:
                  (text[max(0, start - SNIPPET):start], text[start:end], text[end:end + SNIPPET]))
 
 
+def _asked(entry: dict) -> str:
+    """An earlier question as later ones are told it."""
+    question, pictures = str(entry.get("question") or ""), entry.get("images")
+    return question + SEEN.format(n=len(pictures)) if isinstance(pictures, list) and pictures else question
+
+
 def markdown_of(title: str | None, entries: list[dict], sql: bool = True) -> str:
     """Markdown of some of a conversation's exchanges: with its title as the heading, or without when
     `title` is None (one exchange copied out of the middle)."""
@@ -527,6 +559,8 @@ def markdown_of(title: str | None, entries: list[dict], sql: bool = True) -> str
 
 def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
     parts = ["## 질문", str(entry.get("question") or "")]
+    if isinstance(entry.get("images"), list) and entry["images"]:
+        parts.append(f"(사진 {len(entry['images'])}장 첨부 — 내보낸 파일에는 들어 있지 않습니다)")
     parts += ["### 답"]
     if entry.get("text"):
         parts.append(str(entry["text"]))

@@ -84,7 +84,11 @@ def _model_of(item) -> dict | None:
     caps, variants = item.get("capabilities"), item.get("variants")
     tools = caps.get("tools") if isinstance(caps, dict) else None
     shown = item.get("name")
-    return {"id": full, "name": shown[:200] if isinstance(shown, str) and shown else name,
+    takes = caps.get("input") if isinstance(caps, dict) else None
+    # False is certain (OpenCode would put a note in a picture's place); True may be its own assumption
+    # for a model nobody described.
+    seen = {"image_input": "image" in takes} if isinstance(takes, list) else {}
+    return {**seen, "id": full, "name": shown[:200] if isinstance(shown, str) and shown else name,
             "tools": tools if isinstance(tools, bool) else None,
             "variants": [v["id"] for v in variants if isinstance(v, dict) and isinstance(v.get("id"), str)
                          and VARIANT_ID.fullmatch(v["id"])] if isinstance(variants, list) else []}
@@ -168,10 +172,11 @@ def env_note() -> str:
     return "OPENCODE_CONFIG: " + ("설정됨(유지)" if os.environ.get("OPENCODE_CONFIG") else "없음")
 
 
-def run_args(model: str | None, prompt: str | None, url: str) -> list[str]:
-    """`prompt` None: it is sent on stdin instead (always so for a .cmd on Windows)."""
+def run_args(model: str | None, prompt: str | None, url: str, files: tuple = ()) -> list[str]:
+    """`prompt` None: it is sent on stdin instead (always so for a .cmd on Windows). `files` are the
+    pictures of the question: `--file` attaches each to the message (checked with 2.3.2)."""
     return ["run", "--server", url, "--format", "json", *(["--model", model] if model else []),
-            *([] if prompt is None else [prompt])]
+            *(part for path in files for part in ("--file", str(path))), *([] if prompt is None else [prompt])]
 
 
 def parse_event(line: str) -> dict | None:

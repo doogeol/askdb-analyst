@@ -273,6 +273,10 @@ async def tick(ctx) -> None:
         await repo_watch.tick(ctx, found)
     except (Exception, SystemExit):
         traceback.print_exc()
+    if catch_up := getattr(ctx, "catch_up_wiki", None):  # pages edited by hand: indexed, only those
+        for project, hub in found:
+            if hub.busy is None and not hub.edit.locked() and not hub.backup.get("running"):
+                await catch_up(project, hub)
     if read := getattr(ctx, "read_pictures", None):   # pictures that were there before: one batch
         for project, hub in found:
             if _quiet(hub):

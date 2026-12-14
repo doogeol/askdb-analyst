@@ -511,6 +511,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-pull", action="store_true")
     p.add_argument("--quick", action="store_true",
                    help="새로 올린 파일만 빠르게 읽기 (가능하지 않으면 전체 동기화, pull 없음)")
+    p.add_argument("--full", action="store_true", help="전체 다시 만들기: 바뀌지 않은 파일도 처음부터 다시 읽기")
     p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
     p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
     p.add_argument("--keep-if-source-fails", action="store_true", help="실패한 소스가 있으면 기존 웨어하우스 유지")
@@ -686,7 +687,7 @@ def main(argv: list[str] | None = None) -> None:
             with stoppable():
                 stats = sync(project, pull=not (args.no_pull or args.quick), strict=args.strict,
                              progress=emit if args.progress else None, keep_if_source_fails=args.keep_if_source_fails,
-                             **({"quick": True} if args.quick else {}), **({"publish": True} if args.publish else {}))
+                             **({"quick": True} if args.quick else {}), **({"publish": True} if args.publish else {}), **({"full": True} if args.full else {}))
         except repo_sync.Stopped:
             sys.exit(repo_sync.STOPPED)
         if args.progress:
@@ -718,6 +719,9 @@ def main(argv: list[str] | None = None) -> None:
 
                 if not project.warehouse.exists():
                     raise QueryError("먼저 `askdb sync` 를 실행하세요.")
+                from . import wiki
+
+                wiki.catch_up_quietly(project, {})  # pages edited by hand
                 questions = [args.question] if args.command == "ask" else prompt_lines()
                 asyncio.run(analyst(project, questions,
                                     lambda _, a: print(render_text(a)), verbose=True))

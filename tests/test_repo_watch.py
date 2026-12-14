@@ -289,11 +289,13 @@ def test_no_socket_listens_during_a_cycle(tmp_path, shop, clock, monkeypatch):
     def boom(self, *args):
         raise AssertionError("a listening socket")
 
-    monkeypatch.setattr(socket.socket, "listen", boom)
     project = cycle_project(tmp_path, shop)
     ctx, hub, found = fake(project)
     p = repo_store.paths(project, source_of(project))
-    asyncio.run(ticks(ctx, found, lambda: p.published.is_file() and not hub.sync["running"]))
+    with asyncio.Runner() as runner:
+        runner.get_loop()  # on Windows a new loop listens on loopback to make its own socket pair
+        monkeypatch.setattr(socket.socket, "listen", boom)
+        runner.run(ticks(ctx, found, lambda: p.published.is_file() and not hub.sync["running"]))
     assert hub.sync["error"] is None and repo_publish.stale_sources(project) == []
 
 

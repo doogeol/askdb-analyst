@@ -376,6 +376,28 @@
 .wa-preview,.wa-diff{max-height:45vh;overflow:auto;border:1px solid var(--line);border-radius:var(--r-3);min-width:0}
 .wa-preview{padding:var(--sp-3) var(--sp-4);overflow-wrap:anywhere}
 .wa-newai{margin-right:auto}
+/* the AI's job: always in sight, in the foot of the sidebar; on a phone a bar above the tabs */
+#aijob{display:flex;flex-direction:column;gap:2px;min-width:0;width:100%}
+#aijob[hidden]{display:none}
+.aj-row{display:flex;align-items:center;gap:var(--sp-1);min-width:0}
+#aijob .aj-main{display:flex;flex:1;align-items:center;gap:var(--sp-2);min-width:0;min-height:40px;height:auto;padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:var(--f-meta);text-align:left;cursor:pointer}
+#aijob .aj-main:hover{background:var(--bg-sunken)}
+.aj-main>.icon,.aj-main>.spin{flex:none;color:var(--accent)}
+.aj-main>.spin{width:12px;height:12px}
+.aj-row:is([data-state=failed],[data-state=lost]) .aj-main>.icon{color:var(--warn)}
+.aj-row[data-state=ready] .aj-main{background:var(--accent-soft)}
+.aj-text{display:flex;flex-direction:column;min-width:0}
+.aj-word{font-weight:var(--w-med);font-variant-numeric:tabular-nums}
+.aj-title{color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#statusbar .aj-side{flex:none;justify-content:center;width:var(--ctl-sm);padding:0}
+:root[data-rail] #aijob{width:auto}
+:root[data-rail] #aijob :is(.aj-text,.aj-side){display:none}
+:root[data-rail] #statusbar .aj-main{justify-content:center;width:var(--sp-8);height:var(--sp-8);min-height:0;padding:0}
+:root[data-mode=app] #aijob{order:1;flex:none;padding:2px var(--sp-2);border-top:1px solid var(--line);background:var(--bg-subtle)}
+:root[data-mode=app] #aijob .aj-main{min-height:44px}
+.wk-aichip,.wk-aispin{flex:none}
+.wk-aispin{width:10px;height:10px;border-width:1.5px}
+.wk-ai-ready{color:var(--accent);background:var(--accent-soft)}
 /* on a phone the row of the page holds four: the modes, AI, 정보 and ⋯ */
 :root[data-mode=app] .wk-bar:has([data-key=wk-ai]){gap:var(--sp-1)}
 

@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from typing_extensions import TypedDict
 
+from . import wiki
 from .agent import check_report
 from .config import Project
 from .db import QueryError, run_query
@@ -56,6 +57,8 @@ def build_server(project: Project, trace: Path | None = None, hello: bool = Fals
     server = (Heard(trace, "askdb", log_level="WARNING") if hello and trace is not None
               else MCPServer("askdb", log_level="WARNING"))
 
+    seen: dict = {}
+
     @server.tool()
     def run_sql(sql: str, max_rows: int = 200) -> str:
         """Run one read-only DuckDB SELECT on the warehouse and return JSON.
@@ -65,6 +68,8 @@ def build_server(project: Project, trace: Path | None = None, hello: bool = Fals
         """
         if trace is not None:
             record(trace, {"t": "query", "sql": sql})
+        else:  # asked from another tool: the app is not there to bring hand edits in
+            wiki.catch_up_quietly(project, seen)
         try:
             result = run_query(project.warehouse, sql, min(max_rows, MAX_TOOL_ROWS),
                                max_bytes=MAX_TOOL_BYTES)

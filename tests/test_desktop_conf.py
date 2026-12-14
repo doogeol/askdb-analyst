@@ -17,7 +17,7 @@ def test_the_file_is_private_and_keeps_what_it_does_not_know(tmp_path):
     assert not config.first_run and config.ask_at_start and not config.login_start
     assert config.remembered() == ["local"]
     entry = config.put({"label": "분석", "host": "me@10.0.3.7", "extra": "x"})
-    saved = json.loads((tmp_path / "desktop.json").read_text())
+    saved = json.loads((tmp_path / "desktop.json").read_text(encoding="utf-8"))
     assert saved["future"] == 1 and saved["version"] == 1 and saved["connections"] == [entry]
     assert "extra" not in entry and entry["askdb"] == link.DEFAULT_ASKDB and entry["port"] is None
     if os.name != "nt":
@@ -70,7 +70,9 @@ def test_one_app_per_account(tmp_path):
         assert not second.acquire(shown.append) and second.hand_over("launcher")
         if os.name != "nt":
             assert stat.S_IMODE((tmp_path / "desktop.lock").stat().st_mode) == 0o600
-        note = json.loads((tmp_path / "desktop.lock").read_bytes()[1:])
+        with open(tmp_path / "desktop.lock", "rb") as held:  # Windows refuses reads of the locked byte 0
+            held.seek(1)
+            note = json.loads(held.read(400))
         with socket.create_connection(("127.0.0.1", note["port"])) as sock:  # without the nonce
             sock.sendall(b'{"nonce":"guess","show":"launcher"}')
             assert sock.recv(2) == b""

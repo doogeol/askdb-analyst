@@ -23,7 +23,7 @@ import openpyxl
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from askdb import agent, cli, evals, osdep, sources, website
+from askdb import agent, cli, evals, osdep, sources, website, ingest
 from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
@@ -551,7 +551,8 @@ def test_cloned_repository_and_odd_file_names(tmp_path):
     assert rows(p, "SELECT subject, files_changed FROM model.repo__git_commits") == [["첫 커밋", 2]]
 
 
-def test_sync_reports_progress(tmp_path):
+def test_sync_reports_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest, "REPORT_EVERY", float("inf"))  # counts by time: test_sync_item.py
     p = folder_project(tmp_path, {f"t{i:02}.csv": "n\n1\n" for i in range(30)})
     events = []
     sync(p, progress=events.append)

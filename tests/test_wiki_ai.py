@@ -481,7 +481,8 @@ def test_web_job(project, model, monkeypatch):
     model.hold = True
     with client(project.root.parent) as c:
         assert c.get(AI).json() == {"running": False, "id": None, "stage": None, "started_at": None,
-                                    "result": None, "error": None, "code": None}
+                                    "result": None, "error": None, "code": None, "mode": None, "path": None,
+                                    "title": None, "ask": None, "folder": None, "gone": None}
         for bad in ({**request, "mode": "x"}, {**request, "ask": ""}, {**request, "ask": "가" * 2001},
                     {**request, "path": "index.md"}, {**request, "to": 10_000}):
             assert post(c, AI, bad).status_code == 400, bad
@@ -594,3 +595,57 @@ def test_a_new_page_the_way_a_person_takes(project, model):
         assert post(c, f"{API}/pages/{rel}", {"action": "save", "sha": sha, "text": body, "ai": True}).status_code == 200
         saved = c.get(f"{API}/pages/{rel}").json()
         assert saved["status"] == "draft" and saved["origin"] == "human" and "환불 본문" in saved["text"]
+
+
+def test_the_job_is_found_again_and_is_not_lost_by_accident(project, model):
+    rel = note(project)
+    wiki.write_index(project)
+    request = requests(project, rel)[0]
+    model.hold = True
+    with client(project.root.parent) as c:
+        first = post(c, AI, request).json()["id"]
+        shown = c.get(AI).json()   # a reloaded page, a second window: what runs and for which note
+        assert (shown["id"], shown["mode"], shown["path"], shown["title"], shown["ask"]) == (first, "edit", rel, "메모",
+                                                                                            request["ask"])
+        busy = post(c, AI, request)
+        assert busy.status_code == 409 and busy.json()["code"] == "busy" and "'메모' 문서" in busy.json()["error"]
+        model.hold = False
+        finished(c)
+        kept = post(c, AI, request)   # a proposal nobody looked at is not dropped by asking again
+        assert kept.status_code == 409 and kept.json()["code"] == "waiting" and c.get(AI).json()["result"]
+        second = post(c, AI, {**request, "replace": True}).json()["id"]
+        assert finished(c)["gone"] == [first]
+        # a window that still holds the old job does not discard the new one
+        assert post(c, AI + "/cancel", {"id": first}).json() == {"cancelled": False}
+        assert c.get(AI).json()["id"] == second and c.get(AI).json()["result"]
+        post(c, AI + "/cancel", {"id": second})
+        after = c.get(AI).json()
+        assert after["id"] is None and after["result"] is None and after["gone"] == [first, second]
+
+
+def test_the_job_goes_with_a_renamed_or_moved_note(project, model):
+    rel = note(project)
+    wiki.write_index(project)
+    request = requests(project, rel)[0]
+    origin = {"Origin": "http://127.0.0.1:8765"}
+    model.hold = True
+    with client(project.root.parent) as c:
+        post(c, AI, request)
+
+        def sha(path):
+            return c.get(f"{API}/pages/{path}").json()["sha"]
+
+        renamed = post(c, API + "/tree/rename", {"type": "page", "path": rel, "title": "새 이름", "sha": sha(rel)})
+        assert renamed.status_code == 200, renamed.text
+        now = renamed.json()["path"]
+        assert now != rel and (c.get(AI).json()["path"], c.get(AI).json()["title"]) == (now, "새 이름")
+        folder = c.post(API + "/tree/folder", json={"parent": "", "name": "묶음"}, headers=origin).json()["path"]
+        moved = post(c, API + "/tree/move", {"type": "page", "path": now, "to": folder, "sha": sha(now)}).json()["path"]
+        assert c.get(AI).json()["path"] == moved
+        other = post(c, API + "/tree/rename", {"type": "folder", "path": folder, "name": "다른 묶음"}).json()["path"]
+        assert c.get(AI).json()["path"] == other + moved[len(folder):]
+        model.hold = False
+        done = finished(c)
+        assert done["result"] and done["path"].startswith(other + "/")
+    assert model.calls
+

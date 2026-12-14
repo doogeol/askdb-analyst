@@ -466,6 +466,15 @@ def test_a_stopped_run_leaves_nothing(app, shop, monkeypatch, stop):
     assert all(gone(pid) for pid in pids)
 
 
+def test_a_retry_that_worked_does_not_end_a_slow_answer(claude, shop, monkeypatch):
+    # A retry notice is not a reported error: the quiet that follows is the model writing.
+    claude.ready()
+    claude.mode("retry-then-slow")
+    monkeypatch.setenv("FAKE_DELAY", "2.5")
+    monkeypatch.setattr(backends, "ERROR_QUIET", 1)
+    assert claude.ask(shop).text
+
+
 def test_one_run_at_a_time(app, shop, monkeypatch):
     app.ready()
     monkeypatch.setenv("FAKE_DELAY", "1")

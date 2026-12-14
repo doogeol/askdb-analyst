@@ -18,8 +18,11 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
+import threading
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -127,6 +130,12 @@ def redact(text: str, keep_lines: bool = False) -> tuple[str, list[int]]:
 ITEM_EVERY, ITEM_CHARS = 0.35, 80  # seconds between two names of what is being read; their length
 
 
+def shown_name(name: str) -> str:
+    """A name fit for the progress line: secrets masked, on one line, cut."""
+    name = " ".join(redact(name[:500])[0].split())
+    return name if len(name) <= ITEM_CHARS else name[:ITEM_CHARS - 1] + "…"
+
+
 def item_reporter(progress):
     """`show(name)`: tell a running sync which file or page is being read, at most one name each
     ITEM_EVERY seconds. A name only (no folders), secrets masked, never kept."""
@@ -137,12 +146,138 @@ def item_reporter(progress):
         if progress is None or time.monotonic() - last < ITEM_EVERY:
             return
         last = time.monotonic()
-        name = " ".join(redact(name[:500])[0].split())
-        if len(name) > ITEM_CHARS:
-            name = name[:ITEM_CHARS - 1] + "…"
-        progress({"stage": "item", "name": name})
+        progress({"stage": "item", "name": shown_name(name)})
 
     return show
+
+
+REPORT_EVERY = 1.0  # seconds between two counts, besides every 25th file
+SLOW_NAMED, SLOW_LOGGED = 3.0, 10.0  # a file that takes this long is named again; is written down
+WATCH_EVERY = 0.5
+# A file that yields nothing for this long is given up: a security (DRM) program or a scanner can
+# hold a read for ever. After MAX_STALLS of them the sync stops, and the old warehouse stays.
+READ_STALL, MAX_STALLS = 60.0, 10
+PROBED = 50_000_000  # larger files are data that DuckDB reads once, by itself
+STALLED = "읽기 멈춤: {seconds:g}초 동안 읽히지 않아 건너뜀 (보안·DRM 프로그램을 확인하세요)"
+TOO_MANY_STALLS = ("파일 {count}개의 읽기가 멈춰 동기화를 중지했습니다 (마지막: {name}). "
+                   "보안·DRM 프로그램이 askdb의 파일 읽기를 막는지 확인하세요. 이전 데이터는 그대로입니다.")
+
+
+class Watch:
+    """The progress of one source, told from its own thread too: the thread that reads may be
+    stuck, and what is stuck must be named. `progress` is never called by two threads at once."""
+
+    def __init__(self, progress, source: str, total: int):
+        self.progress, self.source, self.total = progress, source, total
+        self.lock, self.ended = threading.Lock(), threading.Event()
+        self.done, self.told, self.told_at = 0, None, float("-inf")
+        self.name, self.started, self.named_at, self.logged = None, 0.0, float("-inf"), False
+        self.show = item_reporter(progress)
+        self.thread = threading.Thread(target=self._watch, name="askdb-watch", daemon=True)
+
+    def __enter__(self):
+        self.count(0, True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.ended.set()
+        self.thread.join(5)
+
+    def count(self, done: int, now: bool = False) -> None:
+        with self.lock:
+            self.done = done
+            if now or time.monotonic() - self.told_at >= REPORT_EVERY:
+                self._count()
+
+    def _count(self) -> None:
+        self.told, self.told_at = self.done, time.monotonic()
+        if self.progress:
+            self.progress({"stage": "load", "source": self.source, "done": self.done, "total": self.total})
+
+    def begin(self, rel: str) -> None:
+        with self.lock:
+            self.name = rel.replace("\\", "/")
+            self.started, self.named_at, self.logged = time.monotonic(), float("-inf"), False
+            self.show(self.name.rsplit("/", 1)[-1])
+
+    def end(self) -> None:
+        with self.lock:
+            if self.logged:
+                self._log(f"{time.monotonic() - self.started:.0f}초 걸렸습니다")
+            self.name = None
+
+    def _log(self, what: str) -> None:
+        message = f"오래 걸리는 파일 {shown_name(self.name)}: {what}"
+        print(message, file=sys.stderr, flush=True)
+        if self.progress:
+            self.progress({"stage": "log", "slow": True, "message": message})
+
+    def _watch(self) -> None:
+        while not self.ended.wait(WATCH_EVERY):
+            try:
+                with self.lock:
+                    now = time.monotonic()
+                    if self.done != self.told and now - self.told_at >= REPORT_EVERY:
+                        self._count()
+                    if self.name is None or now - self.started < SLOW_NAMED:
+                        continue
+                    if self.progress and now - self.named_at >= REPORT_EVERY:
+                        self.named_at = now
+                        self.progress({"stage": "item", "name": f"{shown_name(self.name.rsplit('/', 1)[-1])} "
+                                                                f"({now - self.started:.0f}초)"})
+                    if not self.logged and now - self.started >= SLOW_LOGGED:
+                        self.logged = True
+                        self._log(f"{now - self.started:.0f}초째 읽는 중입니다")
+            except Exception:  # a listener that fails must not end the watch
+                traceback.print_exc()
+
+
+class Stalled(Exception):
+    pass
+
+
+def read_within(path: Path, stall: float, keep: bool, digest=None) -> bytes | None:
+    """Read a file in a thread of its own, so that a read that never returns can be left behind.
+    Returns its bytes when `keep`; `digest` (a hashlib object) takes every piece. Stalled when `stall` seconds pass without one more piece; a file
+    that is slow but moving is read to its end."""
+    pieces, failed, finished = [], [], threading.Event()
+    moved = [time.monotonic()]
+    left = threading.Event()
+
+    def read() -> None:
+        try:
+            with open(path, "rb") as handle:
+                while not left.is_set() and (piece := handle.read(1 << 16)):
+                    moved[0] = time.monotonic()
+                    if digest:
+                        digest.update(piece)
+                    if keep:
+                        pieces.append(piece)
+        except BaseException as exc:
+            failed.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=read, name="askdb-read", daemon=True).start()
+    while not finished.wait(min(stall / 4, 1.0)):
+        if time.monotonic() - moved[0] >= stall:
+            left.set()
+            raise Stalled
+    if failed:
+        raise failed[0]
+    return b"".join(pieces) if keep else None
+
+
+def reading(path: Path, rel: str) -> tuple[bool, bool]:
+    """(whether the file is read through `read_within` before `Loader.file`, whether that wants the
+    bytes as they are). Only a file read this way has a content hash, so only such a file may be
+    taken over from the last build (`reuse`): not one that is never opened, nor data over PROBED."""
+    ext, size = path.suffix.lower(), path.stat().st_size
+    text = (ext in TEXT_EXT or path.name in {"Dockerfile", "Makefile"}
+            or not ext and plain_name(rel)) and size <= MAX_TEXT
+    other = ext in DATA_EXT | OFFICE_EXT | extract.FORMATS and size <= PROBED
+    return text or other, text
 
 
 def redact_sql(expr: str) -> str:
@@ -186,8 +321,8 @@ def plain_name(rel: str) -> bool:
             and name.lower() not in BARE_SECRETS and not sensitive_column(name))
 
 
-def is_utf8_text(path: Path) -> bool:
-    raw = path.read_bytes()
+def is_utf8_text(path: Path, raw: bytes | None = None) -> bool:
+    raw = path.read_bytes() if raw is None else raw
     if b"\0" in raw:
         return False
     try:
@@ -286,6 +421,8 @@ class Loader:
         self.chunk_id = 0
         self.options: dict[str, dict] = {}  # source name -> its project.yaml entry
         self.failed_sources: list[str] = []
+        self.stalls = 0  # files whose reading was given up
+        self.cache = None  # reuse.Cache of a full build
         self.ledger: list[tuple] = []  # (source, path, bytes, mtime_ns) of every file of a bundle
         self.repo_published: dict[str, dict] = {}  # repository snapshots this build took in (repo_publish.load)
 
@@ -312,7 +449,8 @@ class Loader:
         keep, drop = options.get("keep_columns") or [], options.get("drop_columns") or []
         columns = self.con.execute(
             "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema='raw' AND table_name=? ORDER BY ordinal_position", [table]).fetchall()
+            "WHERE table_schema='raw' AND table_name=? AND table_catalog = current_database() "
+            "ORDER BY ordinal_position", [table]).fetchall()  # not the old warehouse a build reuses from
         dropped: dict[str, str] = {}
         for column, _ in columns:
             names = (column.lower(), f"{table}.{column}".lower())
@@ -453,21 +591,24 @@ class Loader:
         import openpyxl
 
         book = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        for sheet in book.worksheets:
-            rows = sheet.iter_rows(values_only=True)
-            header = next(rows, None)
-            if not header:
-                continue
-            columns: list[str] = []
-            for i, cell in enumerate(header):
-                name = str(cell).strip() if cell is not None else f"column_{i + 1}"
-                columns.append(name if name not in columns else f"{name}_{i + 1}")
-            self.from_rows(self.name(source, stem, sheet.title), source,
-                           f"{rel}#{sheet.title}", columns,
-                           (r for r in rows if any(v is not None for v in r)))
+        try:
+            for sheet in book.worksheets:
+                rows = sheet.iter_rows(values_only=True)
+                header = next(rows, None)
+                if not header:
+                    continue
+                columns: list[str] = []
+                for i, cell in enumerate(header):
+                    name = str(cell).strip() if cell is not None else f"column_{i + 1}"
+                    columns.append(name if name not in columns else f"{name}_{i + 1}")
+                self.from_rows(self.name(source, stem, sheet.title), source,
+                               f"{rel}#{sheet.title}", columns,
+                               (r for r in rows if any(v is not None for v in r)))
+        finally:  # read-only mode holds the file open: on Windows it could not be renamed or deleted
+            book.close()
 
-    def text(self, source: str, path: Path, rel: str) -> None:
-        raw = path.read_bytes()
+    def text(self, source: str, path: Path, rel: str, raw: bytes | None = None) -> None:
+        raw = path.read_bytes() if raw is None else raw
         if b"\0" in raw[:4096] and not raw.startswith(UTF16_BOMS):  # UTF-16 is full of NULs
             self.skipped.append({"source": source, "path": rel, "reason": "바이너리"})
             return
@@ -494,7 +635,18 @@ class Loader:
         self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
 
     def store_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
-        """Record the original file, then index its redacted text in chunks."""
+        """Record the original file, then index its redacted text in chunks. One transaction: a
+        commit for every row cost several milliseconds each on Windows, and a document that fails
+        leaves nothing behind."""
+        self.con.execute("BEGIN")
+        try:
+            self._insert_document(source, rel, ext, raw, body)
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        self.con.execute("COMMIT")
+
+    def _insert_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
         lines = body.splitlines()
         self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)",
                          [source, rel, ext, len(raw), len(lines),
@@ -517,7 +669,8 @@ class Loader:
                                  [self.chunk_id, source, rel, start + 1, end, content])
             start = end
 
-    def file(self, source: str, path: Path, rel: str, ambiguous: set[str]) -> None:
+    def file(self, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None = None) -> None:
+        """`raw`: the bytes of a text file that are already read."""
         ext, size = path.suffix.lower(), path.stat().st_size
         stem = rel.rsplit(".", 1)[0]
         if slug(stem) in ambiguous:  # several data files share the name: keep the extension
@@ -548,9 +701,9 @@ class Loader:
         elif ext in extract.FORMATS:
             self.extracted(source, path, rel)
         elif (ext in TEXT_EXT | JSON_EXT or path.name in {"Dockerfile", "Makefile"}) and size <= MAX_TEXT:
-            self.text(source, path, rel)
-        elif not ext and size <= MAX_TEXT and plain_name(rel) and is_utf8_text(path):
-            self.text(source, path, rel)
+            self.text(source, path, rel, raw)
+        elif not ext and size <= MAX_TEXT and plain_name(rel) and is_utf8_text(path, raw):
+            self.text(source, path, rel, raw)
         else:
             self.skipped.append({"source": source, "path": rel, "reason": "지원하지 않는 형식 또는 크기"})
 
@@ -620,32 +773,41 @@ def ambiguous_stems(entries: list[tuple]) -> set[str]:
 def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set[str], progress=None) -> None:
     """Read the files of one source; one that cannot be read is listed, not raised."""
     ledgered = loader.options[name]["type"] == "files"
-
-    def loaded(done: int) -> None:
-        if progress:
-            progress({"stage": "load", "source": name, "done": done, "total": len(entries)})
-
-    loaded(0)
-    show = item_reporter(progress)
-    for done, (path, rel, reason) in enumerate(entries):
-        if done and done % 25 == 0:
-            loaded(done)
-        if ledgered:  # taken before reading, so a change made meanwhile shows next time
-            loader.ledger.append((name, rel, *signature(path)))
-        if reason:
-            loader.skipped.append({"source": name, "path": rel, "reason": reason})
-            continue
-        show(rel.replace("\\", "/").rsplit("/", 1)[-1])
-        try:
-            loader.file(name, path, rel, ambiguous)
-        except Exception as exc:  # one bad file must not stop the sync
-            loader.skipped.append({"source": name, "path": rel,
-                                   "reason": osdep.describe(exc, path)[:250]})
-    loaded(len(entries))
+    with Watch(progress, name, len(entries)) as watch:
+        for done, (path, rel, reason) in enumerate(entries):
+            if done:
+                watch.count(done, done % 25 == 0)
+            if ledgered:  # taken before reading, so a change made meanwhile shows next time
+                loader.ledger.append((name, rel, *signature(path)))
+            if reason:
+                loader.skipped.append({"source": name, "path": rel, "reason": reason})
+                continue
+            watch.begin(rel)
+            try:
+                opened, keep = reading(path, rel)
+                before = path.stat()  # before the read, so a write made from here on is noticed
+                digest = hashlib.sha256() if opened and loader.cache else None
+                raw = read_within(path, READ_STALL, keep, digest) if opened else None
+                if loader.cache:
+                    loader.cache.file(loader, name, path, rel, ambiguous, raw,
+                                      digest.hexdigest() if digest else None, before)
+                else:
+                    loader.file(name, path, rel, ambiguous, raw)
+            except Stalled:
+                loader.skipped.append({"source": name, "path": rel, "reason": STALLED.format(seconds=READ_STALL)})
+                loader.stalls += 1
+                if loader.stalls >= MAX_STALLS:
+                    raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
+            except Exception as exc:  # one bad file must not stop the sync
+                loader.skipped.append({"source": name, "path": rel,
+                                       "reason": osdep.describe(exc, path)[:250]})
+            finally:
+                watch.end()
+        watch.count(len(entries), True)
 
 
 def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,
-                 progress=None) -> Loader:
+                 progress=None, cache=None) -> Loader:
     con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
     con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
                 "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
@@ -658,6 +820,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     # A scanner holding a temporary file on Windows must not fail a finished sync.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         loader = Loader(con, Path(tmp))
+        loader.cache = cache
         errors = []
         for position, source in enumerate(configured, 1):
             name = source["name"]

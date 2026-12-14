@@ -18,7 +18,7 @@ import { createBlocks } from "./wikiblocks.js";
 import { createImages } from "./wikiimage.js";
 import { view as diffView } from "./diff.js";
 import { createFind } from "./wikifind.js";
-import { openAssist } from "./wikiai.js";
+import { assistAt, initAssist, openAssist, openJob, refresh, syncAssist } from "./wikiai.js";
 import { openShare, shareChip } from "./wikishare.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
 import { assetUrl, createInfo, createPreview, hooks as viewHooks, imagePath, infoButton, linkKey, outlineOf, plainExcerpt, resolvePage,
@@ -84,6 +84,14 @@ const MOVE_WAIT = 1000;        // how long another page waits for a save in flig
 
 export function init(given) {
   app = given;
+  initAssist(app, { textNow, apply: applyJob, create: createJob, again: askAgain, folders: jobFolders, open: (path) => go(path),
+    render: (rel, value) => renderText(rel ? unmarked(value) : value, new Map(), { rel }) || h("div", { class: "md" }),
+    changed: () => {
+      if (!visible || !data) return;
+      paintList();
+      const shown = col.querySelector("[data-key=wk-ai]");   // in place: nothing else of the page is drawn again
+      if (shown && page?.data) shown.replaceWith(assistButton());
+    } });
   root = document.getElementById("v-wiki");
   const search = searchBox({ label: "문서 제목 찾기", placeholder: "검색", key: "wk-search", attrs: { maxlength: "100" },
     oninput: (value) => { term = value; askServer(); paintList(); } });
@@ -100,6 +108,7 @@ export function init(given) {
   card = h("div", { class: "wk-cardbox" });
   list = h("div", { class: "wk-list", "data-scroll": "wk-list" });
   tree = createTree({
+    aiAt: (path) => assistAt(path),
     app,
     data: () => data,
     reload: () => load(),
@@ -356,9 +365,13 @@ export function reset() {
   fill(list);
   fill(col);
   fill(body);
+  queueMicrotask(() => { if (app.FEATURES.wiki) syncAssist(app.state.id); });   // its AI job, if it has one
   // The nav count of the project just opened, before the view is ever shown.
   queueMicrotask(() => { if (app.FEATURES.wiki && app.state.id && !visible) load(true); });
 }
+
+// Another window started or discarded an AI job.
+export const jobChanged = (project) => { refresh(project); };
 
 // Pages or folders were made outside this screen (a chat answer's proposal): the list is read again.
 export function reloadList() {
@@ -1728,16 +1741,7 @@ function barOf(found, edit, view, editable) {
     { label: "단축키", icon: "help", hint: "?", key: "wk-keys", onSelect: openKeys }]), { cls: "small" });
   more.setAttribute("data-key", "wk-more");
   more.setAttribute("aria-haspopup", "menu");
-  let assist = null;
-  if (editable && app.state.status?.ai) {
-    const ask = () => askAI();
-    if (app.state.mode === "app") {
-      assist = iconButton("spark", "AI에게 시키기", ask, { cls: "small" });
-      assist.setAttribute("data-key", "wk-ai");
-    } else {
-      assist = btn("AI에게 시키기", ask, { kind: "small", glyph: "spark", attrs: { "data-key": "wk-ai" } });
-    }
-  }
+  const assist = editable && app.state.status?.ai ? assistButton() : null;
   if (compact) {
     // One row `‹ 목록 · save state`, then the mode and 정보 · ⋯.
     const back = btn("목록", toList, { kind: "quiet small only-app", glyph: "left", attrs: { "data-key": "wk-back" } });
@@ -1748,6 +1752,17 @@ function barOf(found, edit, view, editable) {
   parts.push(state, h("span", { class: "grow" }), shareChip(app, page.path, () => sharePage("link")));
   parts.push(assist, infoButton(toggleInfo), more);
   return h("div", { class: "wk-bar" }, parts);
+}
+
+// The page bar's button; it says so when a proposal waits for this note.
+function assistButton() {
+  const ready = assistAt(page.path) === "ready";
+  const word = ready ? "AI 제안 도착" : "AI에게 시키기";
+  const ask = () => askAI();
+  if (app.state.mode !== "app") return btn(word, ask, { kind: ready ? "small primary" : "small", glyph: "spark", attrs: { "data-key": "wk-ai" } });
+  const button = iconButton("spark", word, ask, { cls: ready ? "small wk-ai-ready" : "small" });
+  button.setAttribute("data-key", "wk-ai");
+  return button;
 }
 
 function workOf(edit, view) {
@@ -2496,7 +2511,8 @@ function pageScope(text, title) {
   return 0;
 }
 
-async function askAI() {
+async function askAI(ask = "") {
+  if (page?.data && assistAt(page.path) === "ready") { openJob(app.state.id); return; }
   const wanted = page, turn = app.state.turn, found = page?.data;
   if (!found || !canEdit(found)) return;
   const gone = () => turn !== app.state.turn || page !== wanted || !wanted.data;
@@ -2529,10 +2545,59 @@ async function askAI() {
   const scopes = [];
   if (part && part.from >= start && part.to > part.from) scopes.push({ key: "part", label, from: part.from, to: part.to });
   scopes.push({ key: "page", label: "문서 전체", from: start, to: text.length });
-  openAssist({ app, mode: "edit", path: wanted.path, title: found.title, scopes,
-    base: () => (gone() ? null : base()),
-    render: (value) => renderText(unmarked(value), new Map(), { rel: wanted.path }) || h("div", { class: "md" }),
-    onApply: (result, how) => applyProposal(wanted, turn, result, how) });
+  openAssist({ mode: "edit", path: wanted.path, title: found.title, scopes, ask, base: () => (gone() ? null : base()) });
+}
+
+// --- what the review of a proposal asks of this screen (wikiai.js) --------------------------------------------
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+// The text of a note as it is now: what an open editor holds, else the page's own.
+async function textNow(path) {
+  const edit = edits.get(path);
+  if (edit) return edit.ed.value();
+  return withoutFront((await app.api(pageUrl(argOf(path).rest))).text);
+}
+
+// The note is shown, and its page read.
+async function visit(path) {
+  const turn = app.state.turn;
+  const there = () => visible && page?.path === path && !!page.data;
+  if (!there()) go(path);
+  for (let n = 0; n < 100 && turn === app.state.turn && !there(); n++) await pause();
+  if (turn !== app.state.turn || !there()) throw new Error("문서를 열지 못했습니다. 문서를 연 뒤에 다시 하세요.");
+}
+
+async function applyJob(result, path, how) {
+  await visit(path);
+  const edit = edits.get(path), found = page.data;
+  if (!canEdit(found)) throw new Error("이 문서는 고칠 수 없습니다.");
+  if (edit?.ed.uploading()) throw new Error("그림을 올리는 중입니다. 끝난 뒤에 적용하세요.");
+  if (!edit && found.draft) throw new Error("저장하지 않은 글이 있습니다. 이어서 쓰거나 버린 뒤 적용하세요.");
+  if (edit?.hold === "conflict") throw new Error("먼저 문서의 충돌을 해결하세요.");
+  if (edit && held(edit) && unsaved(edit)) throw new Error("먼저 넣은 AI 제안을 저장하거나 되돌리세요.");
+  await applyProposal(page, app.state.turn, result, how);
+}
+
+async function askAgain(job) {
+  if (job.mode === "new") {
+    await jobFolders();
+    assistNew({ folder: job.folder, ask: job.ask });
+    return;
+  }
+  try {
+    await visit(job.path);
+    await askAI(job.ask);
+  } catch (error) {
+    toast(error.message || String(error), { ms: 6000 });
+  }
+}
+
+// The folders a new note can be made in; the list is read first when the wiki was not looked at yet.
+async function jobFolders(folder) {
+  if (!data) await load();
+  if (!data) throw new Error("위키를 불러오지 못했습니다.");
+  return tree.noteFolders(folder);
 }
 
 function saidProposal(edit) {
@@ -2612,25 +2677,23 @@ async function undoProposal(edit) {
 // A new page: the model's text for a note that does not exist yet. 적용 makes the blank note as 새 노트 does and keeps
 // the text as a held draft of it, which the page then opens with; so nothing is lost if the tab goes now.
 function assistNew(given = {}) {
-  const turn = app.state.turn;
   const known = given.options ? { options: given.options, start: given.folder } : tree.noteFolders(given.folder);
-  const { options, start: folder } = known;
-  openAssist({ app, mode: "new", folders: options, folder,
-    ask: given.title ? `"${given.title}" 문서를 만들어 줘.` : "",
-    render: (value) => renderText(value, new Map(), { rel: "" }) || h("div", { class: "md" }),
-    open: (path) => go(path),
-    onApply: async (result, how) => {
-      const made = await app.api(`${app.base()}/wiki/tree/note`, "POST", { folder: how.folder, title: how.title.trim() });
-      if (turn !== app.state.turn) return;
-      const found = await app.api(pageUrl(argOf(made.path).rest));
-      await app.api(`${app.base()}/wiki/drafts/${made.path.split("/").map(encodeURIComponent).join("/")}`, "PUT",
-        { sha: found.sha, text: `# ${found.title}\n\n${result.text}`, hold: "ai" });
-      if (turn !== app.state.turn) return;
-      how.close();
-      proposedNote = made.path;
-      await load();
-      go(made.path);
-    } });
+  openAssist({ mode: "new", folders: known.options, folder: known.start,
+    ask: given.ask || (given.title ? `"${given.title}" 문서를 만들어 줘.` : "") });
+}
+
+async function createJob(result, how) {
+  const turn = app.state.turn;
+  const made = await app.api(`${app.base()}/wiki/tree/note`, "POST", { folder: how.folder, title: how.title.trim() });
+  if (turn !== app.state.turn) return;
+  const found = await app.api(pageUrl(argOf(made.path).rest));
+  await app.api(`${app.base()}/wiki/drafts/${made.path.split("/").map(encodeURIComponent).join("/")}`, "PUT",
+    { sha: found.sha, text: `# ${found.title}\n\n${result.text}`, hold: "ai" });
+  if (turn !== app.state.turn) return;
+  how.close();
+  proposedNote = made.path;
+  await load();
+  go(made.path);
 }
 
 // --- pictures (design wiki image edit §3.6, §5.4) ------------------------------------------------------------

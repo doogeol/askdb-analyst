@@ -141,6 +141,12 @@ def main(argv):
         emit(type="system", subtype="api_retry", error="rate_limit")
         result("Claude AI usage limit reached", ok=False)
         sys.exit(1)
+    elif MODE == "retry-then-slow":  # a retry that worked, then a model that writes for a while
+        emit(type="system", subtype="api_retry", error="overloaded_error")
+        time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
+        with open(argv[argv.index("--mcp-config") + 1], encoding="utf-8") as file:
+            config = json.load(file)
+        asyncio.run(work(prompt, config, None))
     elif MODE == "garbage":
         print("not json\n[1]\n{}\n", flush=True)
         sys.exit(1)

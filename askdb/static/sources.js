@@ -33,7 +33,7 @@ export function segHead(app, current, key = "") {
 }
 
 let app, root, actions, column, guide, card, layout, side, search, searchField, tree, treeSelect, selectMore, newTop, damaged, list, left;
-let noPull = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
+let noPull = false, fullBuild = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
 let head = null, headFor = "", seg = null;
 let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, autoAll = false, autoPainted = "", shownAuto = false;
 let autoOpen = false, line, lineFor = "", reading = "";  // reading: the source the running sync is on
@@ -96,7 +96,7 @@ function clearSearch() {
 }
 
 export function reset() {
-  noPull = logsOpen = skippedOpen = false;
+  noPull = fullBuild = logsOpen = skippedOpen = false;
   lastPull = runningCard = null;
   reading = "";
   cats = catsError = catsLoading = null;
@@ -182,10 +182,12 @@ function paintActions() {
   shownAuto = syncing() && automatic();
   const open = actions.querySelector("details")?.open;
   fill(actions, [
-    sources.length > 0 && remote && !syncing() && h("details", { class: "options", open }, summary("옵션", { "data-key": "sync-options" }),
-      h("div", { class: "card panel" }, h("label", { class: "check" },
+    sources.length > 0 && !syncing() && h("details", { class: "options", open }, summary("옵션", { "data-key": "sync-options" }),
+      h("div", { class: "card panel" }, remote && h("label", { class: "check" },
         h("input", { type: "checkbox", checked: noPull, "data-key": "no-pull", onchange: (e) => { noPull = e.target.checked; } }),
-        h("span", null, "원격 자료는 새로 받지 않기")))),
+        h("span", null, "원격 자료는 새로 받지 않기")), h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: fullBuild, "data-key": "full-build", onchange: (e) => { fullBuild = e.target.checked; } }),
+        h("span", null, "전체 다시 만들기 (바뀌지 않은 파일도 처음부터 읽기)")))),
     btn("자료 추가", () => openAdd(), { glyph: "plus", attrs: { "data-key": "add-source" } }),
     shownAuto && btn("자동 동기화 중 · 중지", (e) => busy(e.currentTarget, stop), { glyph: "stop", attrs: { "data-key": "auto-stop" } }),
     sources.length > 0 && !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start),
@@ -387,7 +389,8 @@ function restingCard() {
 export async function start() {
   try {
     app.state.justSynced = false;
-    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull });
+    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull, ...(fullBuild && { full: true }) });
+    fullBuild = false;  // once
     lastPull = runningCard = null;
     await app.loadProject();
   } catch (error) {

@@ -85,6 +85,32 @@ async def past_index(hub) -> None:
         await asyncio.wait([running])
 
 
+async def catch_up(project, hub) -> None:
+    """Pages changed outside the app are in the warehouse before it is asked (`wiki.catch_up`)."""
+    seen = hub.wiki_index.setdefault("seen", {})
+    try:
+        touched = seen.get(project.root) != await to_thread.run_sync(wiki.stamp, project)
+    except OSError:
+        return
+    await past_index(hub)  # also one that another question started here
+    if hub.wiki_index.get("running"):
+        return await past_index(hub)
+    # A held lock is a change being written: the caller refuses then, and must not wait here.
+    if not touched or hub.busy == "sync" or hub.edit.locked():
+        return
+    async with hub.edit:
+        hub.wiki_index["running"] = running = asyncio.get_running_loop().create_future()
+        try:
+            await to_thread.run_sync(wiki.catch_up, project, seen)
+        except model.Busy:  # a command-line sync holds the warehouse
+            pass
+        except (Exception, SystemExit):
+            traceback.print_exc()
+        finally:
+            hub.wiki_index.pop("running", None)
+            running.set_result(None)
+
+
 def read_soon(project, hub, batches: int | None = None) -> None:
     """Starts reading the pictures that have not been read, if an engine is here and nobody is
     working. One task per project, one batch at a time."""
@@ -300,6 +326,7 @@ def routes(ctx) -> list:
     base = ctx.base + "/wiki"
     # --- the words in pictures (design wiki more §1.5) -----------------------------------------
 
+    ctx.catch_up_wiki = catch_up
     ctx.read_pictures = read_soon   # for the scheduler's catch-up, one batch a pass
 
     def reading(hub) -> bool:

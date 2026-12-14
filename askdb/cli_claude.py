@@ -10,6 +10,7 @@ tools, tool servers and plugins of the run; anything there besides askdb's two t
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -119,6 +120,17 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
             *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
     servers = {"mcpServers": {"askdb": {"command": mcp_command[0], "args": mcp_command[1:]}}}
     return argv, {config: json.dumps(servers)}, dict(ENV)
+
+
+def picture_input(prompt: str, pictures: list) -> tuple[list[str], str]:
+    """(more arguments, stdin) of a run whose question has pictures: one user message of blocks, as
+    `--input-format stream-json` reads it. Seen with 2.1.345 against a stand-in server."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": picture.type,
+                                            "data": base64.b64encode(picture.data).decode("ascii")}}
+               for picture in pictures]
+    content.append({"type": "text", "text": prompt})
+    line = json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False)
+    return ["--input-format", "stream-json"], line + "\n"
 
 
 def _init(event: dict) -> dict:

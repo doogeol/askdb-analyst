@@ -47,6 +47,10 @@ export function parseGrid(text) {
   return rows;
 }
 
+// Spreadsheets (and tables of a web page) put a picture of the cells next to their text: the text wins. A copied
+// picture or a screenshot has no text, or HTML that is only an <img>, and stays a picture.
+export const isSheet = (text, html) => String(text).trim() !== "" && (!!parseGrid(text) || /<table[\s>]/i.test(html || ""));
+
 export const toMarkdown = (rows) => format(rows.map((r) => r.map((c) => c.trim())), []);
 
 // `표` on an empty spot: 3 columns, a head row and one more.

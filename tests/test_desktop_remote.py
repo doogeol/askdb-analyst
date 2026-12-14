@@ -359,7 +359,9 @@ def alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True).stdout.strip()[:1] != b"Z"
+    # Nothing from ps: a zombie that was reaped since the signal above. It is gone, not running.
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True).stdout.strip()[:1]
+    return stat not in (b"", b"Z")
 
 
 @posix

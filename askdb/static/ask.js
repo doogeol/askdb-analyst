@@ -18,6 +18,7 @@ import * as correct from "./correct.js";
 import * as board from "./board.js";
 import * as files from "./files.js";
 import * as upload from "./upload.js";
+import * as pictures from "./pictures.js";
 import * as evals from "./evals.js";
 import * as models from "./models.js";
 
@@ -51,6 +52,7 @@ const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp c
 const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
 const UNREAD = ["uploading", "reading", "stalled"];  // a question waits for these
 const READING = "파일을 읽는 중입니다";
+const QUIET = 180;  // seconds in one step before the person is told what is being waited for
 const STALLED = "읽지 못한 첨부 파일이 있습니다. 다시 읽거나 첨부에서 빼세요.";
 const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장되어 다음 질문에도 쓰입니다. 원본 파일은 AI로 보내지 않습니다.";
 const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
@@ -60,14 +62,17 @@ let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, w
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let scopeButton, categories = [];  // of the open project, for the scope chip
-let jump, escArmed = null;  // the 새 답 pill; the timer of the first Esc
-let position = null;  // null: show the latest
+let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
+let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
 let pending = null, ticking = null;
 const shown = new Map();   // entry id -> its element
 const working = new Set();  // conversations whose send or stop request is on its way
 const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
 
 let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
+let waitLine = null, leaving = false;  // what a held question waits for; "send without" is under way
+let photo, photoPicker, shots, shotKey = "", dropHead, dropSub;  // pictures to show the AI (pictures.js)
+let support = { key: null, value: null };  // whether they may be sent: /image-support for `key`
 let queue = Promise.resolve(), sending = 0;  // attached files are sent one by one
 // Stored files that may not be in the warehouse yet, and the sync asked for to read them.
 const unread = { paths: new Set(), timer: null, looking: false, asked: false, rounds: 0, after: 0 };
@@ -80,11 +85,18 @@ export function init(given) {
   items = h("div", { class: "entries" });
   pendingBox = h("div");
   followBox = h("div");
-  // The pill that says an answer arrived below while the thread is scrolled up (design §11.2).
+  // The pill shown while the thread is scrolled up: 새 답 when one arrived below (design §11.2), else 맨 아래로.
+  jumpText = h("span");
   jump = h("div", { class: "jump", role: "status", hidden: true },
-    btn("새 답", toLatest, { kind: "small", glyph: "chev-down", attrs: { "data-key": "new-answer" } }));
+    btn(jumpText, toLatest, { kind: "small", glyph: "chev-down", attrs: { "data-key": "new-answer" } }));
   thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용" }, emptyBox, items, pendingBox, followBox, jump);
-  thread.addEventListener("scroll", () => { if (!jump.hidden && nearBottom()) jump.hidden = true; }, { passive: true });
+  thread.addEventListener("scroll", scrolled, { passive: true });
+  // What is opened by a press (근거, a long question, a table) stays where it is read: nothing moves under it.
+  thread.addEventListener("click", (e) => { if (e.target.closest("button, summary")) hold(false); }, true);
+  // Late content (a chart, a picture, a font, a turn laid out when it comes into view) and a box resized by the
+  // composer or a phone keyboard: a thread that was at its last line stays there.
+  const pin = new ResizeObserver(() => { if (stuck && !root.hidden) toBottom(); });
+  for (const box of [thread, emptyBox, items, pendingBox, followBox]) pin.observe(box);
   new MutationObserver((list) => { for (const { addedNodes } of list) addedNodes.forEach(watchWide); })
     .observe(thread, { childList: true, subtree: true });
   why = h("div", { class: "composer-why" });
@@ -113,8 +125,13 @@ export function init(given) {
     onchange: () => { const found = [...picker.files]; picker.value = ""; attach(found); } });
   clip = btn(null, () => picker.click(), { kind: "quiet iconbtn small", glyph: "clip",
     attrs: { "aria-label": "파일 첨부", "data-tip": "파일 첨부", "data-key": "attach", hidden: true } });
+  photoPicker = h("input", { type: "file", multiple: true, hidden: true, accept: pictures.KINDS.join(","),
+    onchange: () => { const found = [...photoPicker.files]; photoPicker.value = ""; attachPictures(found); } });
+  photo = btn(null, () => photoPicker.click(), { kind: "quiet iconbtn small", glyph: "image",
+    attrs: { "aria-label": "사진 붙이기 (AI에게 보여 주기)", "data-tip": "사진 붙이기", "data-key": "photo" } });
   form = h("form", { class: "composer-box", novalidate: true,
-    onsubmit: (e) => { e.preventDefault(); if (runningItem()) stop(send); else submit(); } }, picker, input);
+    onsubmit: (e) => { e.preventDefault(); if (runningItem()) stop(send); else submit(); } }, picker, photoPicker, input);
+  shots = h("div", { class: "stack composer-shots", role: "group", "aria-label": "붙일 사진", hidden: true });
   tray = h("div", { class: "stack composer-tray", role: "group", "aria-label": "첨부 파일", hidden: true });
   hint = h("p", { class: "composer-hint" });
   // One line under the box: the estimate and where the question goes; the long sentences sit behind the info button.
@@ -128,20 +145,16 @@ export function init(given) {
     answering: () => !!runningItem(),
     repaint: () => { if (app.state.view === "ask") paint(); },
   });
-  composer = h("div", { class: "composer" }, why, chips, tray, form, models.bar, hint, note);
+  composer = h("div", { class: "composer" }, why, chips, tray, shots, form, models.bar, hint, note);
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
   composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
-  models.row.prepend(clip, scopeButton);
+  models.row.prepend(clip, photo, scopeButton);
   models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), send);
   root.append(head, thread, composer);
   dropTarget();
-  input.addEventListener("paste", (e) => {
-    const found = [...(e.clipboardData?.files || [])];
-    if (!found.length || !canAttach()) return;
-    e.preventDefault();
-    attach(found);
-  });
+  // Also with the focus elsewhere on this view: a screenshot is pasted "into the chat".
+  document.addEventListener("paste", paste);
   new ResizeObserver(grow).observe(input);
   document.addEventListener("visibilitychange", seen);
   document.addEventListener("keydown", escape);
@@ -175,23 +188,18 @@ export function reset() {
   models.reset();
   shownCid = null;
   input.value = "";
-  headKey = chipKey = trayKey = "";
+  headKey = chipKey = trayKey = shotKey = "";
+  support = { key: null, value: null };
   clearTimeout(unread.timer);
   unread.timer = null;
   unread.paths.clear();
   unread.asked = false;
   fill(tray);
   tray.hidden = true;
+  fill(shots);
+  shots.hidden = true;
   fill(chips);
   fill(emptyBox);
-}
-
-// The scroll position belongs to the tab. Called while the view still shows it.
-export function leave() {
-  if (root.hidden) return;
-  position = nearBottom() ? null : thread.scrollTop;
-  const cache = app.state.tabs.get(shownCid);  // a tab just closed keeps no cache
-  if (cache) cache.scroll = position === null ? null : { top: position, count: current()?.entries.length ?? 0 };
 }
 
 // 고급 기능 표시 moved: the turns drawn so far are dropped and drawn again when the thread is next painted.
@@ -205,8 +213,7 @@ export function enter() {
   // `askdb doctor` in a terminal may have changed this since the page loaded.
   if (app.state.status && !app.state.status.ai.ready) app.loadStatus().then(paint, () => {});
   drawCharts();
-  if (position === null) showLatest();
-  else thread.scrollTop = position;
+  stick();
   toScrollTarget();
   grow();
   loadCategories();
@@ -259,18 +266,45 @@ function seen() {
 const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
 const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// The 새 답 pill: something arrived below the place the reader is at.
-function toLatest() {
-  jump.hidden = true;
-  thread.scrollTo({ top: thread.scrollHeight, behavior: calm() ? "auto" : "smooth" });
+function toBottom() {
+  thread.scrollTop = thread.scrollHeight;
+  lastTop = thread.scrollTop;  // our own move is not the reader going up
 }
 
-// The newest answer from its question on; the answer in the making at its end.
-function showLatest() {
-  if (pending) thread.scrollTop = thread.scrollHeight;
-  else if (items.lastElementChild) {
-    thread.scrollTop += items.lastElementChild.getBoundingClientRect().top - thread.getBoundingClientRect().top - 8;
-  }
+// While held, the browser's scroll anchoring is off (chat.css): it would move the thread as turns are laid out
+// and pass for the reader going up.
+function hold(on) {
+  stuck = on;
+  thread.classList.toggle("stuck", on);
+}
+
+// Opening or coming back to a conversation, and sending: the last line, and follow from there.
+function stick() {
+  hold(true);
+  jump.hidden = true;
+  toBottom();
+}
+
+function offerJump(text) {
+  jumpText.textContent = text;
+  jump.hidden = false;
+}
+
+// Going up lets go of the last line; coming back near it takes hold again.
+function scrolled() {
+  const top = thread.scrollTop;
+  if (top < lastTop && thread.scrollHeight - top - thread.clientHeight > 1) hold(false);
+  else if (top > lastTop && nearBottom()) hold(true);
+  lastTop = top;
+  if (nearBottom()) jump.hidden = true;
+  else if (!stuck && pending && jump.hidden) offerJump("맨 아래로");
+}
+
+// The pill: to the last line, smoothly.
+function toLatest() {
+  hold(true);
+  jump.hidden = true;
+  thread.scrollTo({ top: thread.scrollHeight, behavior: calm() ? "auto" : "smooth" });
 }
 
 // A search hit: bring its exchange to the top, once. Deferred, so that the `enter()` which follows
@@ -286,6 +320,7 @@ function scrollToEntry() {
     return;
   }
   app.state.scrollTo = null;
+  hold(false);  // a link to one answer goes there and stays
   target.scrollIntoView({ block: "start" });
   target.classList.add("found");
   setTimeout(() => target.classList.remove("found"), 2000);
@@ -331,7 +366,7 @@ function clearThread() {
   widths.disconnect();
   composerError = null;
   whyKey = sendKind = "";
-  position = null;
+  hold(true);
   jump.hidden = true;
 }
 
@@ -627,7 +662,7 @@ function paintEntries(chat) {
   const added = entries.filter((e) => !shown.has(e.id));
   if (!added.length) { markCorrected(); return; }
   const first = !shown.size;
-  const follow = nearBottom() || first;
+  const follow = first || stuck || nearBottom();
   for (const entry of added) {
     const at = entries.indexOf(entry);
     const element = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
@@ -637,11 +672,9 @@ function paintEntries(chat) {
   markCorrected();
   if (pending && ids.has(pending.id)) endPending();
   drawCharts();  // now, so that scrolling counts their height
-  // The tab comes back where it was left, unless something was added since.
-  const left = first ? peek(shownCid)?.scroll : null;
-  if (left && left.count === entries.length) thread.scrollTop = position = left.top;
-  else if (follow && !root.hidden) showLatest();
-  else if (!first && !root.hidden) jump.hidden = false;  // arrived below the reader: never moved under them
+  if (root.hidden) return;
+  if (follow) stick();
+  else offerJump("새 답");  // arrived below the reader: never moved under them
 }
 
 function markCorrected() {
@@ -649,7 +682,8 @@ function markCorrected() {
   if (chat) for (const [id, element] of shown) correct.mark(element, chat.node.id, id);
 }
 
-function reuse(question) {
+function reuse(question, images, cid) {
+  if (images?.length) reattach(cid, images);  // never asked again without what it was about
   input.value = question;
   keepDraft();
   grow();
@@ -740,8 +774,11 @@ function questionMeta({ at, scope, paths, id, attached }) {
 
 // The question as the heading of its turn (design §5.2). The word 질문 stays for screen readers only.
 function questionBlock(question, id, details) {
-  const long = question.length > FOLD_CHARS || question.includes("\n");
-  const text = h("span", { class: "q-text" }, question);
+  const { images, cid } = details;
+  const parts = pictures.split(question);  // pasted tables are drawn as tables below the words
+  const long = parts.text.length > FOLD_CHARS || parts.text.includes("\n");
+  const text = h("span", { class: "q-text" }, parts.text);
+  const again = () => reuse(question, images, cid);
   const title = h("h2", { class: "q-title", "data-long": long || null }, h("span", { class: "sr" }, "질문: "), text);
   let fold = null;
   if (long) {
@@ -757,7 +794,7 @@ function questionBlock(question, id, details) {
   }
   // Desktop: the two words beside the heading, revealed by hover or focus. App: one ⋯ button at the right of the heading.
   const more = iconButton("more", "질문 메뉴", () => openMenu(more, [
-    { label: "다시 질문", icon: "ask", onSelect: () => reuse(question) },
+    { label: "다시 질문", icon: "ask", onSelect: again },
     { label: "복사", icon: "copy", onSelect: () => copyText(question, text) },
     { label: "질문 저장", icon: "star", onSelect: () => saved.save(question) },
   ]), { tip: "질문 메뉴", cls: "q-more" });
@@ -766,12 +803,14 @@ function questionBlock(question, id, details) {
   return h("header", { class: "q" },
     h("div", { class: "q-row" }, title,
       h("div", { class: "q-acts" },
-        btn("다시 질문", () => reuse(question), { kind: "quiet small", attrs: { "data-key": `${id}-again` } }),
+        btn("다시 질문", again, { kind: "quiet small", attrs: { "data-key": `${id}-again` } }),
         btn("복사", () => copyText(question, text), { kind: "quiet small", attrs: { "data-key": `${id}-qcopy` } }),
         btn("저장", () => saved.save(question), { kind: "quiet small", glyph: "star",
           attrs: { "data-key": `${id}-qsave`, "aria-label": "질문 저장" } })),
       more),
-    fold, questionMeta({ id, ...details }));
+    fold, ...pictures.tableViews(parts.tables),
+    pictures.sent(images, (name) => pictureUrl(cid, name), { again: () => reattach(cid, images) }),
+    questionMeta({ id, ...details }));
 }
 
 function headline(error) {
@@ -797,10 +836,10 @@ function stoppedBlock(entry, again) {
   ], { action: again, glyph: "stop" });
 }
 
-function errorBlock(entry) {
+function errorBlock(entry, cid) {
   const stopped = entry.error === STOPPED;
   // 다시 질문 is the one primary action of a failure; a stopped answer is not one, so its button is plain.
-  const again = btn("다시 질문", () => reuse(entry.question),
+  const again = btn("다시 질문", () => reuse(entry.question, entry.images, cid),
     { kind: stopped ? "small" : "primary small", attrs: { "data-key": `${entry.id}-retry` } });
   if (stopped) return stoppedBlock(entry, again);
   const { head: title, settings, next } = headline(entry.error);
@@ -988,7 +1027,7 @@ function entryNode(cid, entry, turn, before) {
     }),
     entry.assumptions?.length > 0 && callout("warn", h("ul", null, entry.assumptions.map((a) => h("li", null, a))),
       { head: "이렇게 가정했어요" }),
-    entry.error && errorBlock(entry),
+    entry.error && errorBlock(entry, cid),
     entry.chart && chartCard(entry.chart),
     // The caption above and the copy buttons in the foot are the table's own (ui.js); an answer shows no card.
     result && !single && dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
@@ -1024,7 +1063,7 @@ function entryNode(cid, entry, turn, before) {
       turnMenuButton(cid, entry, turn))));
   return h("section", { class: "entry" },
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
-      attached: entry.attached }), answer, foot, how, deck);
+      attached: entry.attached, images: entry.images, cid }), answer, foot, how, deck);
 }
 
 // The Markdown of this turn, of the start through it, or of the whole conversation, to the clipboard.
@@ -1147,7 +1186,8 @@ const clock = (total) => `${Math.floor(total / 60)}:${String(Math.floor(total % 
 function pendingEntry(item, answer) {
   const sent = peek(app.state.cid)?.sent;
   return h("section", { class: "entry pending" },
-    questionBlock(item.question, item.id, { at: item.queued_at, paths: sent?.id === item.id ? sent.paths : item.attachments }),
+    questionBlock(item.question, item.id, { at: item.queued_at, paths: sent?.id === item.id ? sent.paths : item.attachments,
+      images: item.images, cid: app.state.cid }),
     h("article", { class: "answer", "aria-label": "답변 작성 중" }, answer));
 }
 
@@ -1171,6 +1211,8 @@ function workingPending(item) {
   const time = h("p", { class: "steps-time" });
   const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
     h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
+  const waited = h("span", null);
+  const quiet = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"), waited);
   const bar = h("progress", { max: "100", value: "0", "aria-label": "예상 시간 대비 진행", hidden: true });
   const live = h("p", { class: "sr", "aria-live": "polite" });
   const elapsed = h("span", { class: "steps-clock" });
@@ -1178,15 +1220,16 @@ function workingPending(item) {
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
         h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
-      list, box, bar, time, over,
+      list, box, bar, time, over, quiet,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
-  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, bar, live, elapsed };
+  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, quiet, waited, bar, live,
+    elapsed };
 }
 
 function paintPending() {
   const item = runningItem();
   if (!item) { endPending(); return; }
-  const follow = nearBottom();
+  const follow = stuck || nearBottom();
   let made = false;
   const queued = item.phase === "queued";
   if (!pending || pending.id !== item.id || pending.queued !== queued) {
@@ -1204,9 +1247,9 @@ function paintPending() {
     fill(pending.queries, app.advanced() && queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${item.id}-live-${i}` })));
   }
   tickPending();
-  // A tab that comes back to an answer in the making keeps the place it was left at.
-  if (!root.hidden && (follow || (made && position === null))) thread.scrollTop = thread.scrollHeight;
-  else if (made && !root.hidden) jump.hidden = false;
+  if (root.hidden) return;
+  if (follow) stick();
+  else if (made) offerJump("맨 아래로");
 }
 
 // Done: a tick (--good); now: the turning arc; the steps to come are not guessed.
@@ -1258,6 +1301,14 @@ function tickPending() {
   time.textContent = lines.join("\n");
   clockNode.textContent = started ? clock(elapsed) : "";
   overLine.hidden = !over;
+  // Nothing ends a question by itself: after a long quiet step, say what it waits for and how to stop.
+  const since = item.phases?.length ? (now - Date.parse(item.phases[item.phases.length - 1][1])) / 1000 : 0;
+  pending.quiet.hidden = since < QUIET || !["model", "query"].includes(item.phase);
+  if (!pending.quiet.hidden) {
+    const what = item.phase === "model" ? "AI 모델의 응답" : "조회 결과를 받은 AI 모델의 다음 응답";
+    pending.waited.textContent = `${Math.floor(since / 60)}분째 ${what}을 기다리고 있습니다. 모델이 오래 걸리는 중일 수도, `
+      + "연결이 멈췄을 수도 있습니다. 중지를 누르고 다시 물을 수 있습니다.";
+  }
   bar.hidden = !measured;
   if (measured) bar.value = Math.min(100, Math.round((elapsed / estimate.p80) * 100));
   bar.classList.toggle("over", over);
@@ -1388,7 +1439,7 @@ function sendWhy(given = false) {
   if (reason === "ai") return "AI 연결이 필요합니다";
   if (reason === "model") return "다른 모델을 고르세요";
   if (given) return reason === "reading" ? READING : "";  // a quick sync runs: the server would refuse
-  return holding() || (input.value.trim() ? "" : "질문을 입력하세요");
+  return holding() || holdingShots() || (input.value.trim() ? "" : "질문을 입력하세요");
 }
 
 // The send slot: 보내기 (36×36, primary) while idle; 중지 (.ink, icon and word) while this tab answers.
@@ -1437,30 +1488,38 @@ function paintComposer() {
   const chat = current();
   composer.hidden = !project || !cid
     || (!deleted && !project.warehouse.exists && !chat?.entries.length && !items.childElementCount
-      && !(app.FEATURES.attach && trayOf(cid).length));
+      && !(app.FEATURES.attach && trayOf(cid).length) && !shotsOf(cid).length);
   const reason = blocked();
-  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : ""].join("|");
+  // A question held by attached files, or by the sync that reads them, is never held silently.
+  const waiting = reason !== "gone" && (reason === "reading" || !!holding());
+  const running = project?.busy === "sync";
+  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : "",
+    waiting, running, !!project?.warehouse.exists, leaving].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
       reason === "gone" && callout("warn", h("p", null, "이 대화는 다른 창에서 삭제됐습니다."),
         { action: btn("새 대화", () => app.newChat(), { kind: "small", attrs: { "data-key": "gone-new" } }) }),
       composerError && callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" }),
-      reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
+      waiting && waitNote(running, project.warehouse.exists),
+      !waiting && reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
         { action: btn("진행 상황 보기", () => app.go("sources"), { kind: "small" }) }),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && callout("warn", h("p", null, status.ai.reason), { head: "AI 연결이 필요합니다.",
         action: btn("설정에서 연결하기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "connect" } }) }));
   }
+  if (waiting && waitLine) waitLine.textContent = waitingFor();
   const answering = !!runningItem();
   // Changed from outside the box: "이 diff 설명 요청" while the new tab is already in front.
   const draft = peek(cid)?.draft || "";
   if (shownCid === cid && input.value !== draft) input.value = draft;
   paintChips(reason);
   paintTray();
+  paintShots();
   form.hidden = reason === "gone";
   clip.hidden = !app.FEATURES.attach;
+  photo.hidden = reason === "gone";
   scopeButton.hidden = !paintScope();
   if (!answering && escArmed) disarmEsc();
   input.disabled = !answering && (reason === "sync" || reason === "ai" || (!!project && !project.warehouse.exists));
@@ -1528,6 +1587,67 @@ function holding() {
   return states.some((state) => UNREAD.includes(state)) ? STALLED : "";
 }
 
+// What the held question waits for, in words that change as it goes.
+function waitingFor() {
+  const { project, chats } = app.state;
+  const states = trayOf(app.state.cid).map((i) => i.state);
+  if (states.includes("uploading")) return "첨부 파일을 올리는 중입니다.";
+  if (project?.busy === "sync") {
+    const info = syncInfo();
+    return [info.label, info.detail, project.sync.item].filter(Boolean).join(" · ");
+  }
+  if (states.includes("stalled")) return STALLED;
+  return chats?.busy === "ask" ? "다른 답변이 끝나면 첨부 파일을 읽습니다." : "첨부 파일 읽기를 기다립니다.";
+}
+
+function waitNote(running, built) {
+  waitLine = h("p", { class: "message" }, waitingFor());
+  const actions = h("div", { class: "row" },
+    built && btn(running ? "읽기 중지하고 첨부 없이 보내기" : "첨부 없이 보내기", (e) => busy(e.currentTarget, sendWithout),
+      { kind: "small", attrs: { "data-key": "att-without" } }),
+    running && btn("읽기 중지", (e) => busy(e.currentTarget, stopReading), { kind: "quiet small", attrs: { "data-key": "att-stop" } }),
+    running && btn("진행 상황 보기", () => app.go("sources"), { kind: "quiet small" }));
+  return callout("info", [waitLine, !built && h("p", null, "첫 동기화가 끝나야 질문할 수 있습니다.")],
+    { head: "질문이 기다리는 중입니다", action: actions });
+}
+
+// Ends the sync that is running; the data of before stays. Files it had not read are marked so.
+async function stopReading() {
+  const base = app.base();
+  stall("읽기를 중지했습니다");
+  unread.asked = false;
+  await app.api(`${base}/sync/cancel`, "POST");
+  for (let i = 0; i < 100 && base === app.base() && app.state.project.busy === "sync"; i += 1) {
+    await new Promise((done) => setTimeout(done, 200));
+    await app.loadProject();
+  }
+  if (base === app.base()) await app.loadChats();  // the list says "busy" too, and would still hold the question
+  app.render();
+}
+
+// Takes what is not read out of the tray and sends the question with the rest.
+async function sendWithout() {
+  if (!input.value.trim()) { toast("질문을 입력하세요"); input.focus(); return; }
+  const tab = peek(app.state.cid);
+  if (!tab || leaving) return;
+  leaving = true;
+  try {
+    const left = tab.tray.filter((i) => UNREAD.includes(i.state));
+    tab.tray = tab.tray.filter((i) => !left.includes(i));
+    for (const item of left) forgetUnread(item.path);
+    if (app.state.project.busy === "sync") await stopReading();
+  } finally {
+    leaving = false;
+  }
+  paintComposer();
+  await submit();
+}
+
+// A file nobody holds in a tray any more is not read for its own sake.
+function forgetUnread(path) {
+  if (path && !everyItem().some((i) => i.path === path && i.state === "reading")) unread.paths.delete(path);
+}
+
 function repaint() {
   if (app.state.view === "ask" && !root.hidden) paintComposer();
 }
@@ -1571,6 +1691,7 @@ async function store(base, tab, item, file) {
     try {
       const data = await upload.attach(base, file);
       const stored = data.stored?.[0];
+      if (!tab.tray.includes(item)) return;  // taken out while it was being sent
       if (!stored) {
         Object.assign(item, { state: "refused", notes: [data.refused?.[0]?.reason || "올리지 못했습니다"] });
       } else if (base === app.base()) {
@@ -1675,6 +1796,7 @@ function takeOut(item) {
   const tab = peek(app.state.cid);
   if (!tab) return;
   tab.tray = tab.tray.filter((other) => other !== item);
+  forgetUnread(item.path);
   paintComposer();
   input.focus();
 }
@@ -1717,18 +1839,157 @@ function paintTray() {
   if (focused) (tray.querySelector(`[data-key="${CSS.escape(focused)}"]`) || input).focus({ preventScroll: true });
 }
 
+// --- pictures to show the AI (docs/design-chat-images.md) -----------------------------------------
+
+const shotsOf = (cid) => peek(cid)?.shots || [];
+const canPaste = () => !!app.state.project && !!app.state.cid && !app.state.deleted && !composer.hidden;
+
+// Screenshots and picture files go to the tray of pictures; any other file is project data, as before.
+function takeFiles(found) {
+  attachPictures(found.filter(pictures.isPicture));
+  attach(found.filter((file) => !pictures.isPicture(file)));
+}
+
+function paste(e) {
+  if (app.state.view !== "ask" || root.hidden || e.defaultPrevented || document.querySelector("dialog[open]")) return;
+  const inBox = e.target === input;
+  if (!inBox && e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (!canPaste()) return;
+  const found = pictures.pasted(e.clipboardData);
+  if (found.files) {
+    if (!found.files.some(pictures.isPicture) && !canAttach()) return;
+    e.preventDefault();
+    takeFiles(found.files);
+  } else if (found.table || (found.text && !inBox)) {
+    e.preventDefault();
+    if (input.disabled) return;
+    if (!pictures.insert(input, found.table || found.text, !!found.table)) {
+      toast("표가 너무 깁니다. 질문은 4,000자까지입니다. 필요한 부분만 복사하거나 파일로 첨부하세요.");
+    }
+    input.focus();
+  }
+}
+
+function attachPictures(found) {
+  if (!canPaste() || !found.length) return;
+  const tab = app.tabs.cache(app.state.cid);
+  for (const file of found) {
+    const list = tab.shots || [];
+    if (list.filter((i) => i.state !== "refused").length >= pictures.MAX_PICTURES) {
+      toast(`사진은 질문 하나에 ${pictures.MAX_PICTURES}장까지입니다.`);
+      break;
+    }
+    const item = { key: ++keys, state: "reading", url: null };
+    tab.shots = [...list.filter((i) => i.state !== "refused"), item];
+    pictures.prepare(file).then(
+      (made) => Object.assign(item, made, { state: "ready" }),
+      () => Object.assign(item, { state: "refused", note: "읽지 못한 사진입니다. PNG, JPEG, WebP 만 보낼 수 있습니다." }),
+    ).finally(repaint);
+  }
+  repaint();
+}
+
+// The model a question of this tab would go to, as far as the screen knows: what support is asked for.
+function supportKey() {
+  const { project, status, cid } = app.state;
+  return JSON.stringify([project?.name, cid, choiceOf().model, status?.ai.backend, status?.ai.model, status?.ai.label]);
+}
+
+function askSupport() {
+  const key = supportKey();
+  if (support.key === key) return;
+  support = { key, value: null };
+  const { cid } = app.state, model = choiceOf().model;
+  const query = new URLSearchParams({ ...(isReal(cid) ? { chat: cid } : {}), ...(model ? { model } : {}) });
+  app.api(`${app.base()}/image-support?${query}`).then(
+    (value) => { if (support.key === key) { support.value = value; repaint(); } },
+    (error) => { if (support.key === key) { support.value = { ok: false, reason: error.message }; repaint(); } });
+}
+
+// Why a question with pictures must wait; "" without pictures or when they can go.
+function holdingShots() {
+  const list = shotsOf(app.state.cid).filter((i) => i.state !== "refused");
+  if (!list.length) return "";
+  if (list.some((i) => i.state === "reading")) return "사진을 읽는 중입니다";
+  if (support.key !== supportKey() || !support.value) return "사진을 보낼 수 있는지 확인하는 중입니다";
+  return support.value.ok ? "" : "이 연결에는 사진을 보낼 수 없습니다. 사진을 빼거나 위의 안내를 확인하세요.";
+}
+
+async function markModel(on) {
+  try {
+    await app.api("/api/settings/image-model", "POST", { model: support.value.model, on });
+  } catch (error) {
+    app.fail(error);
+  }
+  support = { key: null, value: null };
+  repaint();
+}
+
+function paintShots() {
+  const list = app.state.deleted ? [] : shotsOf(app.state.cid);
+  if (list.length) askSupport();
+  const value = support.key === supportKey() ? support.value : null;
+  const key = JSON.stringify([app.state.cid, list.map((i) => [i.key, i.state]), value]);
+  shots.hidden = !list.length;
+  if (key === shotKey) return;
+  shotKey = key;
+  const focused = shots.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+  fill(shots, list.length > 0 && pictures.tray(list, value, {
+    remove: (item) => {
+      const tab = peek(app.state.cid);
+      if (tab) tab.shots = shotsOf(app.state.cid).filter((other) => other !== item);
+      paintComposer();
+      input.focus();
+    },
+    mark: markModel,
+  }));
+  if (focused) (shots.querySelector(`[data-key="${CSS.escape(focused)}"]`) || input).focus({ preventScroll: true });
+}
+
+// 다시 첨부, 다시 질문: the stored pictures of an earlier question back into the tray.
+async function reattach(cid, images) {
+  const tab = app.tabs.cache(app.state.cid);
+  try {
+    const found = [];
+    for (const image of images) {
+      const response = await fetch(pictureUrl(cid, image.name));
+      if (!response.ok) throw new Error("저장한 사진을 읽지 못했습니다.");
+      const data = await pictures.dataUrl(await response.blob());
+      found.push({ key: ++keys, state: "ready", url: data, data: data.slice(data.indexOf(",") + 1),
+        width: image.width, height: image.height });
+    }
+    // Added to what is there: a picture just pasted is not thrown away, and the same one is not put in twice.
+    const kept = (tab.shots || []).filter((i) => i.state !== "refused");
+    const fresh = found.filter((one) => !kept.some((other) => other.data === one.data));
+    if (kept.length + fresh.length > pictures.MAX_PICTURES) toast(`사진은 질문 하나에 ${pictures.MAX_PICTURES}장까지입니다.`);
+    tab.shots = [...kept, ...fresh].slice(0, pictures.MAX_PICTURES);
+    repaint();
+    input.focus();
+  } catch (error) {
+    app.fail(error);
+  }
+}
+
+const pictureUrl = (cid, name) => `${url(cid)}/images/${name}`;
+
 // Files dragged over the 질문 view: an overlay says what a drop does.
 function dropTarget() {
+  dropHead = h("p", { class: "attach-drop-head" });
+  dropSub = h("p", { class: "attach-drop-sub" });
   drop = h("div", { class: "attach-drop", hidden: true, "aria-hidden": "true" },
-    h("div", { class: "attach-drop-note" }, icon("clip", "s24"), h("p", { class: "attach-drop-head" }, "여기에 놓아 첨부"),
-      h("p", { class: "attach-drop-sub" }, "이 프로젝트의 자료로 저장되어 다음 질문에도 쓰입니다")));
+    h("div", { class: "attach-drop-note" }, icon("clip", "s24"), dropHead, dropSub));
   root.classList.add("attach-host");
   root.append(drop);
-  const dragged = (e) => !!e.dataTransfer?.types.includes("Files") && canAttach();
+  // On the question box a picture is shown to the AI; anywhere else a file becomes project data.
+  const onBox = (e) => composer.contains(e.target);
+  const dragged = (e) => !!e.dataTransfer?.types.includes("Files") && (canAttach() || (onBox(e) && canPaste()));
   const over = (e) => {
     if (!dragged(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
+    dropHead.textContent = onBox(e) ? "여기에 놓아 질문에 붙이기" : "여기에 놓아 첨부";
+    dropSub.textContent = onBox(e) ? "PNG·JPEG·WebP 사진은 AI에게 보여 줍니다. 다른 파일은 자료로 저장됩니다"
+      : "이 프로젝트의 자료로 저장되어 다음 질문에도 쓰입니다";
     drop.hidden = false;
   };
   root.addEventListener("dragenter", over);
@@ -1744,7 +2005,8 @@ function dropTarget() {
     const found = entries.length ? entries.filter((i) => !folder(i)).map((i) => i.getAsFile()).filter(Boolean)
       : [...e.dataTransfer.files];
     if (entries.some(folder)) toast("폴더는 자료 추가에서 등록하세요");
-    attach(found);
+    if (onBox(e)) takeFiles(found);
+    else attach(found);
   });
 }
 
@@ -1754,18 +2016,21 @@ async function submit(given) {
   const question = (own ? input.value : given).trim();
   const { state } = app;
   const project = state.id, from = state.cid;
-  if (!question || working.has(from) || blocked() || runningItem() || (own && holding())) return;
+  if (!question || working.has(from) || blocked() || runningItem() || (own && (holding() || holdingShots()))) return;
   const tab = app.tabs.cache(from);  // the same object stays with the tab when it gets its id
   const attached = own ? tab.diff : undefined;
   const carried = own && app.FEATURES.attach ? tab.tray.filter((i) => i.state === "ready" || i.state === "failed") : [];
   const paths = [...new Set(carried.map((i) => i.path))];
+  const shown = own ? (tab.shots || []).filter((i) => i.state === "ready") : [];
   const body = { question };
+  if (shown.length) body.images = shown.map((i) => i.data);
   if (attached) body.diff = attached.id;
   if (paths.length) body.attachments = paths;
   let cid = from, failed = null;
   working.add(from);
   composerError = null;
   paintSend();
+  stick();  // whoever asks is taken to the last line, and follows the answer from there
   try {
     if (cid === "new") {
       const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats`, "POST",
@@ -1802,16 +2067,17 @@ async function submit(given) {
     if (attached && tab.diff === attached) delete tab.diff;
     // The tray is emptied of what went with the question; files added meanwhile stay.
     if (app.FEATURES.attach) tab.tray = tab.tray.filter((i) => !carried.includes(i) && i.state !== "refused");
+    tab.shots = (tab.shots || []).filter((i) => !shown.includes(i) && i.state !== "refused");
     if (paths.length && pending?.id === tab.sent?.id) endPending();  // drawn again with its files
   } else if (state.cid === cid || state.cid === from) {
     composerError = failed;
+    if (failed.code === "no_images") support = { key: null, value: null };  // ask again what it takes
     await app.loadStatus().catch(() => {});
   } else {
     app.fail(failed);
   }
   if (state.cid === cid && isReal(cid)) await app.loadChat().catch(app.fail);
   if (state.view === "ask") paint();
-  if (!failed && state.cid === cid) thread.scrollTop = thread.scrollHeight;
   app.schedule();
 }
 

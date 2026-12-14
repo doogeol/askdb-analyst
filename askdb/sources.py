@@ -325,6 +325,20 @@ def add(project: Project, target: str, name: str | None = None,
     return entry
 
 
+def add_bundle_in_step(project: Project, name: str) -> dict:
+    """Add an empty bundle of uploaded files without making a warehouse look out of date: it holds
+    nothing yet, so a quick sync may still read only what is added to it. A warehouse that was
+    already behind `project.yaml` stays so."""
+    try:
+        before, built = project.config_path.stat(), project.warehouse.stat().st_mtime_ns
+    except OSError:  # no warehouse yet: the first sync reads everything anyway
+        return add(project, "", name, kind="files")
+    entry = add(project, "", name, kind="files")
+    if before.st_mtime_ns <= built:
+        os.utime(project.config_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    return entry
+
+
 def adopt_repositories(project: Project) -> list[str]:
     """Turn analytics on for repositories registered by an earlier version, which recorded no
     choice. One that was switched off says `analytics: false` and stays off. The file's time is

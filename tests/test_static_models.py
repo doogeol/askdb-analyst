@@ -11,7 +11,7 @@ def text(name: str) -> str:
 
 def test_the_bar_sits_under_the_composer_box_before_the_hint():
     ask, models = text("ask.js"), text("models.js")
-    assert re.search(r"h\(\"div\", \{ class: \"composer\" \}, why, chips, tray, form, models\.bar, hint, note\)", ask)
+    assert re.search(r"h\(\"div\", \{ class: \"composer\" \}, why, chips, tray, shots, form, models\.bar, hint, note\)", ask)
     assert "composer-bar" in models and 'button("model"' in models and 'button("effort"' in models
     assert 'aria-haspopup": "listbox"' in models and 'role: "option"' in models and '"aria-selected"' in models
     assert "/api/models" in models and "?refresh=1" in models and "목록 새로 고침" in models

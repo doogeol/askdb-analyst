@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -661,11 +662,23 @@ def schema(con) -> None:
                 con.execute(statement.query)
 
 
-def load(con, project: Project, first_chunk_id: int) -> int:
+def load(con, project: Project, first_chunk_id: int, held: dict | None = None) -> int:
     """Put the pages into `docs.files` / `docs.chunks` (numbered after `first_chunk_id`) and the
-    `agents.wiki_*` tables. The caller indexes the chunks. Returns the number of pages."""
+    `agents.wiki_*` tables. The caller indexes the chunks. Returns the number of pages.
+    `held`: {path: sha256} of the pages the warehouse already has; one with the same hash keeps its
+    chunks, and those of changed and vanished pages are removed."""
     schema(con)
+    held = dict(held or {})
+
+    def drop(rel: str) -> None:
+        con.execute("DELETE FROM docs.terms WHERE chunk_id IN (SELECT chunk_id FROM docs.chunks "
+                    "WHERE source = 'wiki' AND path = ?)", [rel])
+        for table in ("docs.chunks", "docs.files"):
+            con.execute(f"DELETE FROM {table} WHERE source = 'wiki' AND path = ?", [rel])
+
     if reserved(project):
+        for rel in held:
+            drop(rel)
         return 0
     with lock(project):
         found, pending = listed(project), load_pending(project)
@@ -676,7 +689,11 @@ def load(con, project: Project, first_chunk_id: int) -> int:
                 after = "" if page.after.replace("\r\n", "\n").strip() == MEMO.strip() else page.after
                 text = page.before + (page.block or "") + after
                 raw, attached = indexed(project, page)
-                loader.store_document(SOURCE, page.rel, ".md", raw, text + attached)
+                before = held.pop(page.rel, None)
+                if before != sha(raw):
+                    if before is not None:
+                        drop(page.rel)
+                    loader.store_document(SOURCE, page.rel, ".md", raw, text + attached)
                 con.execute("INSERT INTO agents.wiki_pages VALUES (?,?,?,?,?,?,?)", [
                     page.rel, redact(page.title)[0], page.kind,
                     "reviewed" if page.status == "reviewed" else "draft", page.origin,
@@ -684,6 +701,8 @@ def load(con, project: Project, first_chunk_id: int) -> int:
                 for item in page.sources:
                     con.execute("INSERT INTO agents.wiki_sources VALUES (?,?,?,?)",
                                 [page.rel, *(redact(item[key])[0] for key in ("source", "path", "lines"))])
+        for rel in held:
+            drop(rel)
     return len(found)
 
 
@@ -726,14 +745,11 @@ def change(con, project: Project) -> None:
     from .model import index_chunks
 
     schema(con)
-    con.execute("DELETE FROM docs.terms WHERE chunk_id IN (SELECT chunk_id FROM docs.chunks "
-                "WHERE source = 'wiki')")
-    for table in ("docs.chunks", "docs.files"):
-        con.execute(f"DELETE FROM {table} WHERE source = 'wiki'")
+    held = dict(con.execute("SELECT path, sha256 FROM docs.files WHERE source = 'wiki'").fetchall())
     con.execute("DELETE FROM agents.wiki_pages")
     con.execute("DELETE FROM agents.wiki_sources")
     last = con.execute("SELECT coalesce(max(chunk_id), 0) FROM docs.chunks").fetchone()[0]
-    count = load(con, project, last)
+    count = load(con, project, last, held)
     index_chunks(con, last)
     con.execute("DELETE FROM agents.root WHERE section = 'how_to' AND content = ?", [HOW_TO])
     if count:  # after the other "how_to" rows, where a full build puts it
@@ -753,6 +769,39 @@ def index(project: Project) -> bool:
             return False
         model.patch(project, lambda con: change(con, project))
         return True
+
+
+def stamp(project: Project) -> tuple:
+    """What tells that a page, or the list of pages, was touched since it was last looked at. Stats
+    only; `ctime` moves even when a tool puts the old modification time back."""
+    found = []
+    for rel, path in [*_listing(project.wiki), ("", pending_path(project))]:
+        with contextlib.suppress(OSError):
+            info = path.stat()
+            found.append((rel, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(found)
+
+
+def catch_up(project: Project, seen: dict) -> bool:
+    """Bring in pages changed outside the app (Notepad, `git pull`): only the changed ones are
+    indexed again. `seen` remembers, per caller, the stamp that is already in the warehouse.
+    Returns whether the warehouse was replaced. `model.Busy` while a sync runs."""
+    now = stamp(project)
+    if seen.get(project.root) == now:
+        return False
+    if not project.warehouse.is_file() or outdated(project):  # a sync is due and reads the pages
+        return False
+    done = index(project)
+    seen[project.root] = now
+    return done
+
+
+def catch_up_quietly(project: Project, seen: dict) -> None:
+    """`catch_up` before a question: a warehouse that cannot be changed now stays as it is."""
+    try:
+        catch_up(project, seen)
+    except Exception as exc:  # Busy, or a page that cannot be read
+        print(f"위키의 바뀐 페이지를 아직 반영하지 못했습니다: {exc}", file=sys.stderr)
 
 
 # --- what a person does with a page -----------------------------------------------------------

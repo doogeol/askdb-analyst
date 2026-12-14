@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "askdb"
-version = "0.7.0"
+version = "0.7.1"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",
@@ -21,6 +21,9 @@ askdb = "askdb.cli:main"
 [tool.pytest.ini_options]
 markers = ["live: calls the real Claude API"]
 addopts = "-m 'not live'"
+# A test that hangs ends the run with every thread's stack instead of running into the job's time limit.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 
 [tool.setuptools]
 packages = ["askdb"]

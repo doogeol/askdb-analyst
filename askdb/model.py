@@ -17,7 +17,7 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import basis, osdep, repo_publish, sources, wiki
+from . import basis, osdep, repo_publish, reuse, sources, wiki
 from .config import Project
 from .db import TIMEOUT_SECONDS
 from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, load_entries, load_sources, q,
@@ -149,9 +149,18 @@ def unique_keys(info: dict) -> list[str]:
             and not s["type"].startswith(("DOUBLE", "FLOAT", "DECIMAL", "TIMESTAMP", "STRUCT"))]
 
 
-def infer_joins(con, profiles: dict) -> list[dict]:
+def infer_joins(con, profiles: dict, cache=None) -> list[dict]:
     """Same key name (or <entity>_id -> <entity>s.id) and >=90% of values contained."""
-    joins = []
+    joins, prints = [], {}
+
+    def fingerprint(table: str, column: str) -> str:
+        """The set of values of a column, as the join test sees it."""
+        if (table, column) not in prints:
+            prints[table, column] = ":".join(map(str, con.execute(
+                f"SELECT count(*), bit_xor(hash(v)), sum(hash(v)::HUGEINT) FROM (SELECT DISTINCT "
+                f"{q(column)}::VARCHAR AS v FROM {qualified(table)} WHERE {q(column)} IS NOT NULL)").fetchone()))
+        return prints[table, column]
+
     parents = [(t, key) for t, info in profiles.items() for key in unique_keys(info)]
     for child, info in profiles.items():
         for column, stats in info["columns"].items():
@@ -167,11 +176,15 @@ def infer_joins(con, profiles: dict) -> list[dict]:
                 id_style = key.lower() == "id" and leaf.rstrip("s") == entity.rstrip("s")
                 if not (same_name or id_style):
                     continue
-                total, hit = con.execute(
-                    f"SELECT count(*), count(p.k) FROM "
-                    f"(SELECT DISTINCT {q(column)}::VARCHAR AS k FROM {qualified(child)} "
-                    f" WHERE {q(column)} IS NOT NULL) c LEFT JOIN "
-                    f"(SELECT {q(key)}::VARCHAR AS k FROM {qualified(parent)}) p USING (k)").fetchone()
+                def count():
+                    return con.execute(
+                        f"SELECT count(*), count(p.k) FROM "
+                        f"(SELECT DISTINCT {q(column)}::VARCHAR AS k FROM {qualified(child)} "
+                        f" WHERE {q(column)} IS NOT NULL) c LEFT JOIN "
+                        f"(SELECT {q(key)}::VARCHAR AS k FROM {qualified(parent)}) p USING (k)").fetchone()
+
+                total, hit = (cache.containment(fingerprint(child, column), fingerprint(parent, key), count)
+                              if cache else count())
                 if total and hit / total >= 0.9:
                     one = column in unique_keys(info)
                     joins.append({"left_table": child, "left_column": column,
@@ -310,16 +323,17 @@ def overview(con, project: Project) -> str:
 
 
 def write_agents(con, project: Project, tables: list[dict], notes: list[str],
-                 problems: list[str]) -> tuple[dict, tuple]:
+                 problems: list[str], cache=None) -> tuple[dict, tuple]:
     """Fill the agents schema. Returns the stats and the arguments for write_generated."""
     overrides = project.load_overrides()
     profiles, failures = profile(con)
     problems = problems + failures + overrides["problems"] + check_overrides(overrides, profiles)
     describe(con, profiles, tables, overrides)
 
-    joins = merge_joins(infer_joins(con, profiles), overrides["joins"])
-    for j in joins:
-        con.execute("INSERT INTO agents.joins VALUES (?,?,?,?,?,?,?)", list(j.values()))
+    joins = merge_joins(infer_joins(con, profiles, cache), overrides["joins"])
+    if joins:  # one statement: a row at a time takes seconds with thousands
+        columns = ", ".join(f"unnest(?::{kind}[])" for kind in ("VARCHAR",) * 5 + ("DOUBLE", "VARCHAR"))
+        con.execute(f"INSERT INTO agents.joins SELECT {columns}", [list(c) for c in zip(*(j.values() for j in joins))])
 
     broken = 0
     for metric in overrides["metrics"]:
@@ -616,9 +630,11 @@ def publish_snapshots(project: Project, progress) -> dict:
 
 
 def sync(project: Project, pull: bool = True, strict: bool = False, progress=None,
-         keep_if_source_fails: bool = False, quick: bool = False, publish: bool = False) -> dict:
+         keep_if_source_fails: bool = False, quick: bool = False, publish: bool = False,
+         full: bool = False) -> dict:
     """Build the warehouse. `quick` only reads files new to the bundles when that is enough, and
     otherwise builds everything without pulling; the stats then say which (`quick`, `files`).
+    A build reuses what `reuse` can prove unchanged; `full` reads everything again.
     `publish`: no build; the git tables and documents of repository sources are brought to their
     snapshots (`repo_publish.publish`), and the warehouse is not swapped when nothing differs."""
     project.load()
@@ -628,8 +644,8 @@ def sync(project: Project, pull: bool = True, strict: bool = False, progress=Non
         with locked(project):
             if publish:
                 return publish_snapshots(project, progress)
-            if not quick:
-                return build_warehouse(project, pull, strict, progress, keep_if_source_fails)
+            if not quick or full:
+                return build_warehouse(project, pull, strict, progress, keep_if_source_fails, full=full)
             plan = plan_append(project)
             if plan is None:
                 return build_warehouse(project, False, strict, progress, keep_if_source_fails, report=True)
@@ -642,14 +658,28 @@ def sync(project: Project, pull: bool = True, strict: bool = False, progress=Non
 
 
 def build_warehouse(project: Project, pull: bool, strict: bool, progress,
-                    keep_if_source_fails: bool = False, report: bool = False) -> dict:
+                    keep_if_source_fails: bool = False, report: bool = False, full: bool = False) -> dict:
+    """A build, again without any reuse when a reuse goes wrong."""
+    options = (project, pull, strict, progress, keep_if_source_fails, report)
+    if not full:
+        try:
+            return _build(*options, project.warehouse)
+        except reuse.Failed:
+            pass
+    return _build(*options, None)
+
+
+def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_fails: bool,
+           report: bool, previous: Path | None) -> dict:
     """The full build. `report`: add the file states a quick sync answers with."""
     project.models.mkdir(parents=True, exist_ok=True)
     building = building_path(project)
     con = duckdb.connect(str(building))
     try:
         con.execute(sql_file("agents_schema.sql"))
-        loader = load_sources(project, con, pull, progress)
+        cache = reuse.Cache(con, previous)
+        loader = load_sources(project, con, pull, progress, cache)
+        cache.loaded()
         if keep_if_source_fails and loader.failed_sources:  # an automatic sync empties nothing
             raise SystemExit("소스 실패로 웨어하우스를 바꾸지 않았습니다: " + ", ".join(loader.failed_sources))
         for row in loader.ledger:
@@ -671,10 +701,12 @@ def build_warehouse(project: Project, pull: bool, strict: bool, progress,
         notes = [SKIPPED_NOTE.format(len(loader.skipped))] if loader.skipped else []
         problems = [f"모델 실행 실패: {e}" for e in model_errors]
         problems += [f"소스 실패: {name}" for name in loader.failed_sources]
-        stats, generated = write_agents(con, project, loader.tables, notes, problems)
+        stats, generated = write_agents(con, project, loader.tables, notes, problems, cache)
         repo_publish.describe(con, project, compat)
         stats.update(skipped=len(loader.skipped), model_errors=model_errors,
-                     skipped_by_reason=reason_counts((item["reason"], 1) for item in loader.skipped))
+                     skipped_by_reason=reason_counts((item["reason"], 1) for item in loader.skipped),
+                     reused_files=cache.reused)
+        cache.save()
         if strict and stats["problems"]:
             raise SystemExit(strict_message(stats["problems"]))
         if report:

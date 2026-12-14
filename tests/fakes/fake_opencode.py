@@ -22,9 +22,20 @@ ROWS = "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
 
 
 def log(**entry):
-    if os.environ.get("FAKE_LOG"):
-        with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as file:
+    path = os.environ.get("FAKE_LOG")
+    if not path:
+        return
+    with open(path + ".lock", "a+b") as held:
+        if os.name == "nt":  # an append is not atomic there, and two of these often run at once
+            import msvcrt
+
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_LOCK, 1)
+        with open(path, "a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if os.name == "nt":
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def emit(**event):
@@ -189,12 +200,20 @@ async def work(prompt):
 def main(argv):
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-    prompt, files = None, []
+    prompt, files, pictures = None, [], []
+    given = list(argv)
+    while "--file" in argv:  # the pictures of a question: what they are is logged, not their bytes
+        at = argv.index("--file")
+        with open(argv[at + 1], "rb") as file:
+            data = file.read()
+        pictures.append({"path": argv[at + 1], "size": len(data), "head": data[:4].hex()})
+        argv = argv[:at] + argv[at + 2:]
     if argv[0] == "run" and argv[-1] != "--help":  # the prompt is the last argument, or comes on stdin
         files = sorted(os.listdir("."))
         rest = argv[argv.index("--model") + 2:] if "--model" in argv else argv[argv.index("json") + 1:]
         prompt = rest[0] if rest else sys.stdin.read()
-    log(argv=argv, cwd=os.getcwd(), config=os.environ.get("OPENCODE_CONFIG"), files=files, prompt=prompt,
+    log(argv=given, cwd=os.getcwd(), config=os.environ.get("OPENCODE_CONFIG"), files=files, prompt=prompt,
+        **({"pictures": pictures} if pictures else {}),
         no_proxy=[os.environ.get("NO_PROXY"), os.environ.get("no_proxy")], **direct_info())
     if MODE == "noisy" and argv != ["--version"]:
         print(NOISE, file=sys.stderr, flush=True)
@@ -262,6 +281,9 @@ def main(argv):
         elif MODE == "hang":
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
             log(pids=[os.getpid(), child.pid])
+            time.sleep(300)
+        elif MODE == "error-hang":  # says what went wrong and does not end
+            emit(type="error", error={"type": "provider.api", "message": "upstream 504"})
             time.sleep(300)
         elif MODE == "other-tool":
             emit(type="tool_use", part={"tool": "bash"})

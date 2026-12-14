@@ -151,7 +151,8 @@ def test_a_connection_that_fails_says_why_in_its_window(tmp_path):
     running(tmp_path, scenario)
 
 
-def test_without_a_window_layer_nothing_is_started(tmp_path):
+def test_without_a_window_layer_nothing_is_started(tmp_path, monkeypatch):
+    monkeypatch.setattr(osdep, "browser_can_stand_in", lambda: False)  # Windows: test_desktop_install
     with pytest.raises(SystemExit, match="런타임"):
         shell.Shell(Layer(ok=False), Local, tmp_path).run()
     assert not Local.made

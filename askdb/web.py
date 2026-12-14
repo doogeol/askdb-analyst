@@ -12,6 +12,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import time
 import traceback
 import unicodedata
@@ -35,7 +36,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chats, cite, direct, extract,
+from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, direct, extract,
                 location, md, osdep, repo_watch, review, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, web_evals, web_files, web_material,
@@ -57,6 +58,7 @@ MAX_HTML = 300_000  # characters of one ```html block
 DIFF_ID = re.compile(r"d[0-9a-f]{10}")
 MAX_ATTACHMENTS = 10
 MAX_FILE, MAX_ZIP, MAX_DIFF, MAX_EVALS = 50_000_000, 200_000_000, 5_000_000, 1_000_000  # body bytes
+MAX_ASK = 17_000_000  # a question with its pictures, as base64
 MAX_WIKI = 256_000  # an edited page of 60,000 characters
 MAX_DRAFT = 400_000  # unsaved text of 120,000 characters: one too long to be saved is kept too
 JSON, OCTETS = "application/json", "application/octet-stream"
@@ -66,6 +68,7 @@ BODY_RULES = [
     ("POST", re.compile(r"/api/projects/[^/]+/sources/[^/]+/files"), OCTETS,
      lambda headers: MAX_ZIP if headers.get("x-askdb-unpack") == "zip" else MAX_FILE),
     ("POST", re.compile(r"/api/projects/[^/]+/diff"), JSON, MAX_DIFF),
+    ("POST", re.compile(r"/api/projects/[^/]+/chats/[^/]+/ask"), JSON, MAX_ASK),
     ("PUT", re.compile(r"/api/projects/[^/]+/evals"), JSON, MAX_EVALS),
     ("POST", re.compile(r"/api/projects/[^/]+/corrections"), JSON, MAX_WIKI),  # up to 26,000 characters of text
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/pages/.+"), JSON, MAX_WIKI),
@@ -164,6 +167,7 @@ class Ask:
     extra: object | None = None  # `agent.Extra` when a hook added to what the model is given
     entry: dict = field(default_factory=dict)  # what hooks add to the stored entry
     attachments: list = field(default_factory=list)  # paths the request attached, in order, without repeats
+    pictures: list = field(default_factory=list)  # `chat_images.Picture`s, sent with this question only
 
     def enter(self, name: str, turn: int = 0) -> None:
         if name == "starting" == self.phase:  # said here and again by `ask_cli`
@@ -461,11 +465,12 @@ def warehouse_state(project: Project) -> dict:
 
 
 def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False,
-                 publish: bool = False) -> list[str]:
+                 publish: bool = False, full: bool = False) -> list[str]:
     if publish:  # only the new snapshots of repository analytics; no pull, no build
         return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
     return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
-            *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else [])]
+            *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else []),
+            *(["--full"] if full else [])]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
@@ -473,7 +478,7 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
         # "auto": an automatic sync; "quick": only what was uploaded is read.
-        kind = {key: True for key in ("auto", "quick") if state.get(key)}
+        kind = {key: True for key in ("auto", "quick", "full") if state.get(key)}
         if state.get("kind") == "publish":
             kind["publish"] = True
         proc = hub.proc = await asyncio.create_subprocess_exec(
@@ -503,7 +508,13 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
                 state.pop("item", None)
             if event["stage"] == "done":
                 state["result"], event = event.get("stats"), {"stage": "done"}
-            state["events"] = [*state["events"], event][-KEEP_EVENTS:]
+            if event.get("slow"):
+                print(str(event.get("message", ""))[:300], file=sys.stderr, flush=True)
+            past = state["events"]
+            if (event["stage"] == "load" and past and past[-1]["stage"] == "load"
+                    and past[-1].get("source") == event.get("source")):
+                past = past[:-1]  # a count a second would push everything else out
+            state["events"] = [*past, event][-KEEP_EVENTS:]
         await draining
         code = await proc.wait()
         if state["cancelled"]:
@@ -559,7 +570,8 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
 
 
 async def answer(project: Project, question: str, history: list, choice: backends.Choice, on_query, enter,
-                 extra=None, cite: bool = False, followups: bool = False) -> tuple[agent.Answer | None, str | None]:
+                 extra=None, cite: bool = False, followups: bool = False,
+                 images: list | None = None) -> tuple[agent.Answer | None, str | None]:
     """(answer, error text) of one question, through whichever AI connection `choice` names: what a
     chat question and an evaluation case have in common. The caller holds a slot of `slots`.
 
@@ -571,6 +583,8 @@ async def answer(project: Project, question: str, history: list, choice: backend
     more = {} if extra is None else {"extra": extra}
     if cite:  # numbered snippets: only a chat question asks for them (design 0.7b §0.1 R-a)
         more["cite"] = True
+    if images:  # already checked against what the connection takes
+        more["images"] = images
     if choice.backend != "claude_api":  # the CLI starts the MCP server itself
         if followups:  # only a model without tools has to be told in words
             more["followups"] = True
@@ -617,7 +631,8 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
             with apps.clicked():  # a question a person just sent
                 found, error = await answer(project, ask.question, history, choice, ask.queries.append, ask.enter,
-                                            extra=ask.extra, cite=agent.citing(settings), followups=suggest)
+                                            extra=ask.extra, cite=agent.citing(settings), followups=suggest,
+                                            images=ask.pictures)
             if found is not None and not suggest:
                 found.followups = []
             if found is not None:
@@ -982,6 +997,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         _, project, hub = open_project(request)
         data = await body(request)
         pull, quick = boolean(data, "pull", True), boolean(data, "quick", False)
+        full = boolean(data, "full", False)  # 전체 다시 만들기
+        quick = quick and not full
         pull = pull and not quick
         await autosync.make_way(hub)  # a manual sync replaces a running automatic one
         await web_wiki.past_index(hub)
@@ -996,7 +1013,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if not project.load()["sources"]:
             raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
         hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"),
-                                  **({"quick": True} if quick else {}))
+                                  **({"quick": True} if quick else {}), **({"full": True} if full else {}))
         hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
         return {}, 202
 
@@ -1069,7 +1086,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         return {"chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
                 "phases": ask.phases, "queries": ask.queries, "queued_at": ask.queued_at,
                 "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
-                **({"attachments": ask.entry["attachments"]} if ask.entry.get("attachments") else {})}
+                **{key: ask.entry[key] for key in ("attachments", "images") if ask.entry.get(key)}}
 
     def timing_key(choice: backends.Choice) -> str:
         """Whose past times estimate a question: the connection, the model and, when chosen, the level."""
@@ -1189,10 +1206,13 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if attached is not None and not (isinstance(attached, list) and len(attached) <= MAX_ATTACHMENTS
                                          and all(isinstance(item, str) for item in attached)):
             raise ApiError(400, f"attachments: 파일 경로 {MAX_ATTACHMENTS}개까지입니다.")
+        pictures = await blocking(chat_images.decode, data.get("images"))
         settings, choice, ai = await blocking(backends.current)
+        if pictures and choice.backend == "opencode":
+            await backends.catalog()  # what a model takes must be known; read once and kept
         cat = await blocking(backends.cached_catalog, settings)  # never read here: a question does not wait for it
         await autosync.yield_to_person(hub)  # an automatic sync gives way to a question
-        await web_wiki.past_index(hub)
+        await web_wiki.catch_up(project, hub)  # pages edited by hand are in before it is asked
         # No await from here to the task: two requests cannot both pass the checks.
         node = chat_node(store, cid)
         if hub.busy == "sync":
@@ -1222,14 +1242,20 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, ai["reason"], "ai_not_ready")
         if node["count"] >= chats.MAX_ENTRIES:
             raise ApiError(409, chats.FULL, "too_long")
+        if pictures:  # never dropped silently: a connection that cannot take them refuses the question
+            support = backends.image_support(settings, choice, cat)
+            if not support["ok"]:
+                raise ApiError(409, support["reason"], "no_images")
         extra, fields = ask_extra(project, hub, node, data)  # may refuse: before anything is written
+        if pictures:
+            fields["images"] = chat_images.save(store, cid, pictures)
         store.name_from_question(cid, question)
         key = timing_key(choice)
         arrived[0] += 1
         item = Ask(uuid.uuid4().hex[:8], cid, question, arrived[0], key, store.estimate(key),
                    None if choice.backend == "claude_api" or not backends.time_limit()
                    else max(1, round(backends.time_limit())),
-                   extra=extra, entry=fields,
+                   extra=extra, entry=fields, pictures=pictures,
                    attachments=list(dict.fromkeys(attached or [])))
         hub.asks[cid] = item
         item.task = asyncio.create_task(run_ask(project, hub, item, choice, slots, answer_hooks))
@@ -1237,6 +1263,38 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         item.task.add_done_callback(
             lambda task: task.cancelled() and record(hub, item, choice, None, STOPPED, 0.0, None))
         return {"id": item.id}, 202
+
+    @api
+    async def show_picture(request):
+        _, _, _, store = open_store(request)
+        cid = path_id(request)
+        chat_node(store, cid)
+        data, media_type = await blocking(chat_images.read, store, cid, request.path_params["name"])
+        return Response(data, media_type=media_type)
+
+    @api
+    async def show_image_support(request):
+        """Whether the next question of a conversation (or of a new one) may carry pictures."""
+        _, _, _, store = open_store(request)
+        wanted, model = request.query_params.get("chat"), request.query_params.get("model") or None
+        if model and not backends.MODEL_ID.fullmatch(model):
+            raise ApiError(400, "모델 ID가 잘못됐습니다.")
+        node = {**(chat_node(store, wanted) if wanted else {}), **({"model": model} if model else {})}
+        settings, choice, _ = await blocking(backends.current)
+        picked = effective(choice, node)
+        cat = None
+        if picked.backend == "opencode":
+            cat = await backends.catalog()
+        return backends.image_support(settings, picked, cat)
+
+    @api
+    async def put_image_model(request):
+        data = await body(request)
+        try:  # no await until the file is written
+            backends.mark_image_model(data.get("model"), boolean(data, "on", True))
+        except ValueError as exc:
+            raise ApiError(409, str(exc), "stale") from None
+        return {}
 
     @api
     async def cancel_ask(request):
@@ -1591,6 +1649,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("POST", "/api/settings/direct/consent", grant_direct_consent),
         ("POST", "/api/settings/app/consent", app_consent),
         ("POST", "/api/settings/direct/models", list_direct_models),
+        ("POST", "/api/settings/image-model", put_image_model),
+        ("GET", base + "/image-support", show_image_support),
+        ("GET", base + "/chats/{cid}/images/{name}", show_picture),
         ("POST", "/api/settings/test", start_test), ("GET", "/api/settings/test", show_test),
         ("POST", "/api/settings/test/cancel", cancel_test), ("POST", "/api/doctor", make_diagnosis),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),

@@ -1,6 +1,8 @@
 """Web server: asking the model for a wiki page (design wiki ai §2). `ctx` is built by `web.create_app`.
 
-One job per project, kept in memory: a proposal is gone after a restart, and nothing was saved. The
+One job per project, kept in memory: a proposal is gone after a restart, and nothing was saved. It runs
+whether or not a screen is waiting for it, and its result is kept until the person applies or discards it
+(design wiki ai §13), so that a reloaded or second window finds it. The
 job takes no edit lock and does not make the project busy; it takes one slot of the server's limit
 of model runs, and a wiki build's next call waits for it."""
 from __future__ import annotations
@@ -15,7 +17,29 @@ from starlette.routing import Route
 from . import agent, apps, backends, wiki, wiki_ai
 
 STOPPED = "중지했습니다."
-KEYS = ("running", "id", "stage", "started_at", "result", "error", "code")
+KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone")
+GONE = 20  # how many forgotten jobs are remembered, so that a window holding one knows it was not lost
+
+
+def busy_message(state: dict) -> str:
+    name = f"'{state['title']}' 문서" if state.get("title") else "새 문서"
+    return f"이미 AI가 {name}를 쓰는 중입니다. 끝나거나 중지한 뒤에 시키세요."
+
+
+WAITING = "아직 확인하지 않은 AI 제안이 있습니다. 적용하거나 버린 뒤에 시키세요."
+
+
+def forgotten(state: dict) -> list:
+    return [*state.get("gone", []), *([state["id"]] if state.get("id") else [])][-GONE:]
+
+
+def retarget(hub, old: str, new: str, title: str | None = None) -> None:
+    """A note or folder was renamed or moved: the job goes with it."""
+    path = hub.assist.get("path")
+    if path and (path == old or path.startswith(old + "/")):
+        hub.assist["path"] = new + path[len(old):]
+        if title is not None and path == old:
+            hub.assist["title"] = title
 
 
 def routes(ctx) -> list:
@@ -46,12 +70,14 @@ def routes(ctx) -> list:
                  if name in data}
         _, choice, ai = await ctx.blocking(backends.current)
         try:
-            await ctx.blocking(wiki_ai.check, project, given)  # a bad request never shows as a job
+            asked = await ctx.blocking(wiki_ai.check, project, given)  # a bad request never shows as a job
         except wiki.WikiError as exc:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         # No await from here to the task: two requests cannot both pass the checks.
         if hub.assist.get("running"):
-            raise ctx.ApiError(409, "이미 AI가 쓰는 중입니다.", "busy")
+            raise ctx.ApiError(409, busy_message(hub.assist), "busy")
+        if hub.assist.get("result") and data.get("replace") is not True:
+            raise ctx.ApiError(409, WAITING, "waiting")
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 AI에게 시킬 수 없습니다.", "busy")
         if not ai["ready"]:
@@ -60,7 +86,10 @@ def routes(ctx) -> list:
             raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
         state = {"running": True, "id": secrets.token_hex(8), "stage": "search" if given.get("evidence") else "model",
                  "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                 "result": None, "error": None, "code": None, "task": None, "cancelled": False}
+                 "result": None, "error": None, "code": None, "task": None, "cancelled": False,
+                 "mode": asked["mode"], "path": asked["path"], "title": asked["title"], "ask": asked["ask"],
+                 "folder": data.get("folder") if isinstance(data.get("folder"), str) else "",
+                 "gone": forgotten(hub.assist)}
         hub.assist = state
         task = state["task"] = asyncio.create_task(execute(project, hub, state, choice, given))
         # A task cancelled before it first ran never entered its `try`.
@@ -76,10 +105,12 @@ def routes(ctx) -> list:
     @ctx.api
     async def cancel(request):
         _, _, hub = ctx.open_project(request)
-        await ctx.body(request)
+        data = await ctx.body(request)
         state = hub.assist
+        if data.get("id") and data["id"] != state.get("id"):
+            return {"cancelled": False}  # another window has started a new one meanwhile
         if not state.get("running"):
-            hub.assist = {}  # the kept result is forgotten
+            hub.assist = {"gone": forgotten(state)}  # the kept result is forgotten
             return {"cancelled": False}
         if not state["cancelled"]:
             state["cancelled"] = True

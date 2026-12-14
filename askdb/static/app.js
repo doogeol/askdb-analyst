@@ -399,7 +399,6 @@ function lostChat(strip = readTabs()) {
       return;
     }
     history.replaceState(null, "", hashOf(state.id, "ask", next));
-    ask.leave?.();
     writeTabs(readTabs().filter((id) => id !== cid));
     ensureTab(next);
     selectChat(next);
@@ -563,7 +562,7 @@ const readTabs = () => pref("tabs");
 const listed = (cid) => cid === "new" || !state.chats || !!nodeOf(cid);
 
 function cacheOf(cid) {
-  if (!state.tabs.has(cid)) state.tabs.set(cid, { chat: null, draft: "", scroll: null, tray: [] });
+  if (!state.tabs.has(cid)) state.tabs.set(cid, { chat: null, draft: "", tray: [] });
   return state.tabs.get(cid);
 }
 
@@ -1323,8 +1322,6 @@ function enter(view, cid) {
     railOpen = false;  // a rail opened by hand closes again on the next list view
     failure = null;
     $("tip").style.display = "none";
-  } else if (switching && state.cid) {
-    ask.leave?.();  // while `state.cid` still names the conversation being left
   }
   closeMenu(false);
   state.view = view;
@@ -1756,6 +1753,7 @@ export const app = {
   mutateChats, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
   togglePanel, openSide, pane, openDrawer, closeDrawer, busyChat, unread,
   FEATURES, tabs: tabApi, isUnseen, markSeen, askNew, setBadge, wikiChanged: () => wiki.reloadList(),
+  announceJob: (project) => channel?.postMessage({ project, job: true }),
   hashOf: (view, arg = null, id = state.id) => hashOf(id, view, arg),
 };
 
@@ -1815,6 +1813,7 @@ function wire() {
     schedule();
   });
   channel?.addEventListener("message", (e) => {
+    if (e.data?.job) { wiki.jobChanged(e.data.project); return; }
     if (e.data?.project !== state.id) return;
     if (e.data.tabs) tabsElsewhere();
     else refresh();

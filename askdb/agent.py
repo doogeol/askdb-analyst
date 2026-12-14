@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 
 from . import cite as marks
 from . import osdep
+from .chat_images import NOTE as PICTURE_NOTE
 from .chart import chart_spec, write_report
 from .config import Project
 from .db import QueryError, run_query
@@ -126,6 +128,21 @@ class Extra:
     """What goes with one question besides its words."""
     only: list[str] | None = None  # sources the document search is limited to
     notes: list[str] = field(default_factory=list)  # blocks put in front of the question
+
+
+def picture_note(images: list | None) -> str:
+    """The line that goes before a question with pictures; "" without any."""
+    return PICTURE_NOTE.format(n=len(images)) if images else ""
+
+
+def picture_content(text: str, images: list | None):
+    """The content of the question's user message: the text as it is without pictures, else the
+    pictures and then the text, with `picture_note` before the question."""
+    if not images:
+        return text
+    return [*({"type": "image", "source": {"type": "base64", "media_type": picture.type,
+                                           "data": base64.b64encode(picture.data).decode("ascii")}}
+              for picture in images), {"type": "text", "text": text}]
 
 
 def scope_note(only: list[str], labels: list[str]) -> str:
@@ -355,7 +372,8 @@ async def create(client, **request):
 
 
 async def run_loop(project: Project, question: str, client, session, history: list,
-                   on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False) -> Answer:
+                   on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False,
+                   images: list | None = None) -> Answer:
     """One question. `session` is an MCP ClientSession; `history` is extended in place.
     `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`)."""
     tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
@@ -363,7 +381,11 @@ async def run_loop(project: Project, question: str, client, session, history: li
     context, sources, evidence = await asyncio.to_thread(prepare, project, question, extra, cite)
     answer = Answer(sources=sources, evidence=evidence, cite=cite)
     start = len(history)
-    history.append({"role": "user", "content": f"{context}\n\n질문: {question}" if context else question})
+    if images:  # the pictures, and the line that says what they are
+        text = "\n\n".join(part for part in (context, picture_note(images), f"질문: {question}") if part)
+    else:
+        text = f"{context}\n\n질문: {question}" if context else question
+    history.append({"role": "user", "content": picture_content(text, images)})
     for _ in range(MAX_TURNS):
         response = await create(client, model=model, max_tokens=MAX_OUTPUT, system=SYSTEM, tools=tools,
                                 messages=history, output_config={"effort": "high"},
@@ -454,12 +476,13 @@ async def mcp_session(project: Project):
 
 
 async def ask_once(project: Project, question: str, client, session, history: list,
-                   on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False) -> Answer:
+                   on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False,
+                   images: list | None = None) -> Answer:
     """One question on top of `history`, which only keeps a digest of each exchange."""
     mark = len(history)
     try:
         answer = await run_loop(project, question, client, session, history, on_query, model, extra=extra,
-                                 cite=cite)
+                                 cite=cite, images=images)
     except BaseException:  # a cancelled question must not leave a dangling tool_use behind
         del history[mark:]
         raise

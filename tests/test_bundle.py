@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import backends, backup, cli, move, osdep, sources, vault
+from askdb import __version__, backends, backup, cli, move, osdep, sources, vault
 from askdb.config import Project
 from test_backup import filled, join_threads, settle, tree
 from test_web import client, post
@@ -31,7 +31,7 @@ def workspace(tmp_path, name="ws") -> Path:
 def project_with_everything(ws, name="shop") -> Project:
     """`filled` (everything a backup holds and leaves out) plus what only a bundle decides about."""
     p = filled(ws, name)
-    for rel, data in {"local/version.json": '{"askdb": "0.7.0", "format": 7}', "local/backup.json": '{"every": "daily"}',
+    for rel, data in {"local/version.json": json.dumps({"askdb": __version__, "format": 7}), "local/backup.json": '{"every": "daily"}',
                       "local/runs/eval-1.json": "{}", "chats/trash/c9.jsonl": "{}", "chats/trash/index.jsonl": "{}",
                       "categories.yml": "tree: []\n"}.items():
         path = p.root / rel

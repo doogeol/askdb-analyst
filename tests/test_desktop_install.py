@@ -60,8 +60,6 @@ def launcher(tmp_path, scenario):
 
 
 def test_the_option_is_off_and_only_the_installed_app_can_turn_it_on(tmp_path, monkeypatch):
-    monkeypatch.setattr(osdep, "WINDOWS", False)
-
     def scenario(layer, app):
         settings = layer.windows[0].say("state")["settings"]
         assert settings["login_start"] is False and settings["login_available"] is False
@@ -72,7 +70,6 @@ def test_the_option_is_off_and_only_the_installed_app_can_turn_it_on(tmp_path, m
 
 def test_turning_it_on_and_off_and_following_an_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(osdep, "login_start_possible", lambda: True)
-    monkeypatch.setattr(osdep, "WINDOWS", False)
     monkeypatch.setattr(sys, "executable", PROGRAM)
 
     def on(layer, app):

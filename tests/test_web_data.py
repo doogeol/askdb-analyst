@@ -14,6 +14,8 @@ from starlette.testclient import TestClient
 from askdb import location, model, move, osdep, web
 from askdb.config import Project
 
+pytestmark = pytest.mark.usefixtures("long_temp_paths_are_fine")
+
 PORT, TOKEN = 8765, "test-token"
 BASE = f"http://127.0.0.1:{PORT}"
 POST = {"Origin": BASE}

@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from askdb import cli, location, move, osdep, web
+from askdb import backends, cli, location, move, osdep, web
+
+pytestmark = pytest.mark.usefixtures("long_temp_paths_are_fine")
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +22,7 @@ def run(*argv) -> None:
 def test_data_show_prints_origin(capsys, tmp_path, monkeypatch):
     run("data", "show")
     out = capsys.readouterr().out
-    assert "지정 방식: 기본 위치" in out and str(tmp_path / "projects") in out
+    assert "지정 방식: 기본 위치" in out and backends.tilde(str(tmp_path / "projects")) in out  # Windows: under home
     run("data", "show", "--json")
     shown = json.loads(capsys.readouterr().out)
     assert shown["origin"] == "default" and shown["workspace"] == str((tmp_path / "projects").resolve())

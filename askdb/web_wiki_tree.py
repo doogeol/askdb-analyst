@@ -13,7 +13,7 @@ import time
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import autosync, backends, model, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_text
+from . import autosync, backends, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_text
 
 BUILDING = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
 KINDS = ("page", "folder")
@@ -84,8 +84,10 @@ def routes(ctx) -> list:
         links, dry = ctx.boolean(data, "links", True), ctx.boolean(data, "dry", False)
         if dry:  # writes nothing: the lock only, no gate, no new index
             return await ctx.blocking(refused, wiki_fs.rename, project, path, type, new, sha_of(data, type), links, True)
-        return await gated(ctx, hub, project, True, wiki_fs.rename, project, path, type, new, sha_of(data, type),
+        done = await gated(ctx, hub, project, True, wiki_fs.rename, project, path, type, new, sha_of(data, type),
                            links, dry)
+        web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"], new if type == "page" else None)
+        return done
 
     @ctx.api
     async def move(request):
@@ -95,8 +97,10 @@ def routes(ctx) -> list:
         links, dry = ctx.boolean(data, "links", True), ctx.boolean(data, "dry", False)
         if dry:
             return await ctx.blocking(refused, wiki_fs.move, project, path, type, to, sha_of(data, type), links, True)
-        return await gated(ctx, hub, project, True, wiki_fs.move, project, path, type, to, sha_of(data, type),
+        done = await gated(ctx, hub, project, True, wiki_fs.move, project, path, type, to, sha_of(data, type),
                            links, dry)
+        web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"])
+        return done
 
     @ctx.api
     async def duplicate(request):

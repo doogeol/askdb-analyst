@@ -17,6 +17,7 @@
 .entry{display:flex;flex-direction:column;min-width:0;padding-top:var(--sp-2);scroll-margin-top:var(--sp-2)}
 .entry>*{width:var(--col);margin-inline:auto;min-width:0}
 .entries>.entry{content-visibility:auto;contain-intrinsic-size:auto 600px}
+.thread.stuck{overflow-anchor:none}
 /* 56 px between turns with a hairline (not above the first). The answer in the making is the last turn. */
 .entries>.entry:not(:first-child),.entries:not(:empty)+div>.entry{margin-top:var(--sp-4)}
 .entries>.entry:not(:first-child)::before,.entries:not(:empty)+div>.entry::before{content:"";display:block;width:var(--col);margin:0 auto var(--sp-7);border-top:1px solid var(--line)}
@@ -251,24 +252,41 @@
 .composer-bar>.mp-notice{grid-row:3}
 .composer>.composer-chips{grid-row:4;display:flex;flex-wrap:wrap;gap:var(--sp-1)}
 .composer>.composer-tray{grid-row:5}
-.composer>.composer-box{grid-row:6}
-.composer-bar>.mp-row{grid-row:7}
-.composer>.composer-hint{grid-row:8}
-.composer>.composer-note{grid-row:9}
+.composer>.composer-shots{grid-row:6}
+.composer>.composer-box{grid-row:7}
+.composer-bar>.mp-row{grid-row:8}
+.composer>.composer-hint{grid-row:9}
+.composer>.composer-note{grid-row:10}
 /* The thread fades out over its last 24 px above the composer instead of ending on a hard edge; the thread's bottom padding clears it. */
 .composer{position:relative}
 .composer::after{content:"";position:absolute;left:0;right:0;bottom:100%;height:var(--sp-6);background:linear-gradient(to bottom,transparent,var(--bg));pointer-events:none}
-.composer::before{content:"";grid-column:1;grid-row:4 / 8;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
+.composer::before{content:"";grid-column:1;grid-row:4 / 9;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
 .composer:has(.composer-box:focus-within)::before{outline:2px solid var(--focus);outline-offset:0}
 .composer-why:empty{display:none}
 .composer-why{display:flex;flex-direction:column;gap:var(--sp-2)}
 .composer-why:not(:empty),.mp-notice:not(:empty){margin-bottom:var(--sp-2)}
 .composer>.composer-chips,.composer>.composer-tray{padding:var(--sp-3) var(--sp-3) 0 var(--sp-4)}
 .composer>.composer-tray{gap:var(--sp-1)}
+.composer>.composer-shots{gap:var(--sp-2);padding:var(--sp-3) var(--sp-3) 0 var(--sp-4);max-height:40vh;overflow-y:auto}
+.composer>.composer-shots[hidden]{display:none}
+/* pictures to show the AI (design-chat-images): in the composer and under their question */
+.pic-row{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.pic{position:relative;display:flex}
+.pic-open,.pic-wait{display:grid;place-items:center;width:88px;height:64px;padding:0;overflow:hidden;background:var(--bg);border:1px solid var(--line-strong);border-radius:var(--r-2)}
+.pic-open{cursor:zoom-in}
+.pic-open img{width:100%;height:100%;object-fit:cover}
+.pic-x{position:absolute;top:0;right:0;background:var(--bg-raised);border-radius:0 var(--r-2) 0 var(--r-2)}
+.pic-no{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.pic-why{margin:0;font:var(--f-meta);color:var(--ink);font-weight:700}
+.pic-full{display:block;max-width:100%;max-height:70vh;margin:0 auto}
+:root[data-mode=app] :is(.pic-open,.pic-wait){width:112px;height:88px}
+.q-pics{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);margin-top:var(--sp-3)}
+.q-table{margin-top:var(--sp-3);max-height:320px;overflow:auto}
+.q-table td,.q-table th{white-space:pre-wrap;overflow-wrap:anywhere}
 .composer .composer-chips .chip{min-height:var(--chip);padding:0 0 0 var(--sp-2);font:var(--f-meta);overflow-wrap:anywhere}
 .composer .composer-chips .btn.small{min-height:var(--ctl-sm)}
 .composer-box{padding:var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4);min-height:calc(var(--composer) - var(--ctl) - var(--sp-2))}
-.composer-chips:not([hidden])~.composer-box,.composer-tray:not([hidden])~.composer-box{padding-top:var(--sp-2)}
+.composer-chips:not([hidden])~.composer-box,.composer-tray:not([hidden])~.composer-box,.composer-shots:not([hidden])~.composer-box{padding-top:var(--sp-2)}
 .composer textarea{display:block;width:100%;min-width:0;min-height:28px;max-height:calc(8 * 28px);margin:0;padding:0;border:0;outline:0;resize:none;background:transparent;font:var(--f-chat);overflow-y:auto}
 .composer textarea:focus-visible{outline:0}
 /* A browser without :has() still shows where the focus is. */
@@ -307,6 +325,7 @@
   .scope-pick,.mp-effort{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
   .scope-pick.narrowed{padding-inline:var(--sp-2)}
   .mp-model{max-width:112px}
+  .composer .btn.cbtn.mp-model{flex:0 1 auto}  /* the one that gives way: two attach buttons and 보내기 must fit */
 }
 
 /* Files dragged over the 질문 view (chat attachments): the whole view is the target. */

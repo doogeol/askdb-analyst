@@ -97,6 +97,9 @@ def craft(workspace, members, manifest=None, name=NAME, compression=zipfile.ZIP_
         if manifest is not False:
             archive.writestr("askdb-backup.json", manifest if isinstance(manifest, str) else json.dumps(manifest))
         for member, data in members:
+            if isinstance(member, str) and "\\" in member:  # on Windows ZipInfo() would store it as "/"
+                name_stored, member = member, zipfile.ZipInfo()
+                member.filename, member.compress_type = name_stored, compression
             archive.writestr(member, data)
     return folder / name
 

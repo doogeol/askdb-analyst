@@ -103,9 +103,9 @@ def read_files(monkeypatch) -> list:
     """The files a sync opens from here on."""
     seen, original = [], ingest.Loader.file
 
-    def file(self, source, path, rel, ambiguous):
+    def file(self, source, path, rel, *args):
         seen.append((source, rel))
-        original(self, source, path, rel, ambiguous)
+        original(self, source, path, rel, *args)
 
     monkeypatch.setattr(ingest.Loader, "file", file)
     return seen
@@ -233,7 +233,8 @@ def test_quick_falls_back_to_a_full_build(project, monkeypatch, change):
     opened, events = read_files(monkeypatch), []
     stats = sync(project, quick=True, progress=events.append)
     assert stats["quick"] is False
-    assert ("base", "policy.md") in opened  # everything was read again
+    assert "reused_files" in stats  # the full build, which takes over what did not change
+    assert ("docs", "travel.md") in opened
     assert {e["source"] for e in events if e["stage"] == "pull"} == {"base", "docs"}
     assert {"source": "docs", "path": "travel.md", "state": "ready", "notes": []} in stats["files"]
     no_leftovers(project)
@@ -353,3 +354,35 @@ def test_cli_quick_sync_end_to_end(project):
     assert stats["quick"] is True
     assert stats["files"] == [{"source": "docs", "path": "travel.md", "state": "ready", "notes": []}]
     assert rows(project, "SELECT path FROM docs.search('출장비 정산') LIMIT 1") == [["travel.md"]]
+
+
+def first_attachment(tmp_path):
+    """A synced project with a folder source and no bundle yet."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "policy.md").write_text("환불 규정: 14일.\n", encoding="utf-8")
+    project = Project(tmp_path / "project")
+    project.init()
+    project.save({"sources": [{"name": "base", "type": "folder", "path": str(data)}]})
+    sync(project)
+    return project
+
+
+def test_the_bundle_of_a_first_attachment_needs_no_full_build(tmp_path):
+    project = first_attachment(tmp_path)
+    sources.add_bundle_in_step(project, "docs")
+    put(project, "intro.md", "환불 안내 문서\n".encode())
+    stats = sync(project, quick=True)
+    assert stats["quick"] is True and [f["path"] for f in stats["files"]] == ["intro.md"]
+    appended = snapshot(project)
+    sync(project)
+    assert snapshot(project) == appended
+
+
+def test_a_warehouse_already_behind_the_config_stays_so(tmp_path):
+    project = first_attachment(tmp_path)
+    later = project.warehouse.stat().st_mtime_ns + 10**9
+    os.utime(project.config_path, ns=(later, later))  # a source changed since the build
+    sources.add_bundle_in_step(project, "docs")
+    put(project, "intro.md", "환불 안내 문서\n".encode())
+    assert sync(project, quick=True)["quick"] is False
