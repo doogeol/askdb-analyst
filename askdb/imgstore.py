@@ -45,6 +45,13 @@ CAPTION_CLASS = [("timing", re.compile(r"\btiming\b|타이밍", re.I)), ("flow",
                  ("schematic", re.compile(r"schematic|회로도", re.I)), ("chart", re.compile(r"\bgraph\b|\bchart\b|그래프", re.I))]
 
 
+L2_STATUSES = ("read", "agreed", "conflict", "failed")
+# The first line of a picture's chunk (design §3.5): what the words are and how far they may be trusted.
+GRADE = {"read": "모델이 읽은 구조 · 미검증", "agreed": "모델이 읽은 구조 · 기계 대조 통과",
+         "conflict": "모델이 읽은 구조 · 원문과 다름(원문이 우선)"}
+MARK = "(그림 id: {sha})"  # the last line of a picture's chunk: how an answer's evidence finds the picture
+
+
 class Limits(NamedTuple):
     image_bytes: int = 20_000_000  # one picture
     per_doc: int = 5000  # pictures one document may hold
@@ -79,6 +86,23 @@ def _redact(text: str | None) -> str | None:
     from .ingest import redact
 
     return redact(text, keep_lines=True)[0]
+
+
+def _s(value) -> str | None:
+    return None if value is None else str(value)[:300]
+
+
+def _f(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _when(text):
+    import datetime as dt
+
+    try:
+        return dt.datetime.fromisoformat(text).replace(tzinfo=None) if isinstance(text, str) else None
+    except ValueError:
+        return None
 
 
 def _write(target: Path, data: bytes) -> None:
@@ -176,7 +200,14 @@ class Store:
             self._set_ocr(row, _redact(text), words, "svg")
         else:
             self._from_cache(row)
+        self._from_l2(row)
         return row
+
+    def _from_l2(self, row: dict) -> None:
+        """What a picture-reading model said of it (imgread, L2), as the cache keeps it."""
+        l2 = self._read_json(row["sha"]).get("l2")
+        if isinstance(l2, dict) and l2.get("status") in L2_STATUSES:
+            row["l2"] = l2
 
     @staticmethod
     def _decoration(data: bytes, known) -> bool:
@@ -433,11 +464,15 @@ class Store:
         chunks, meta, next_id = [], [], first_id
         for use in self.uses:
             image = self.images.get(use["sha"])
-            if not image or image["decoration"] or image["status"] != "ocr" or use.get("source") is None:
+            l2 = image.get("l2") if image else None
+            read = bool(l2 and l2["status"] != "failed")
+            if (not image or image["decoration"] or (image["status"] != "ocr" and not read)
+                    or use.get("source") is None):
                 use["chunk_id"] = None
                 continue
             caption = _redact(use.get("caption") or "") or ""
-            body = "\n".join(p for p in (caption, image["text"]) if p)
+            said = "\n".join(p for p in (_redact(l2.get("description")), _redact(l2.get("text"))) if p) if read else ""
+            body = "\n".join(p for p in (caption, image["text"], said) if p)
             if not body.strip():
                 use["chunk_id"] = None
                 continue
@@ -447,8 +482,11 @@ class Store:
             name = use.get("label") or os.path.basename(use["path"])
             page = use.get("page")
             how = "그림 속 글자(원문)" if image["engine"] == "svg" else "그림 속 글자(글자 인식)"
+            if read:
+                how = GRADE[l2["status"]]
             head = f"[그림 {name}" + (f" · {page}쪽" if page else "") + f" · {how}]"
-            chunks.append((next_id, use["source"], path, 0, 0, body[:6000]))
+            body = f"{head}\n{body[:6000]}\n{MARK.format(sha=use['sha'])}"
+            chunks.append((next_id, use["source"], path, 0, 0, body))
             meta.append((use["source"], path, next_id, use.get("section_id"), page, None, "image", 1, 1, head))
         return chunks, meta
 
@@ -466,11 +504,35 @@ class Store:
             else:
                 text = captions.get(sha) or ""
                 kind = next((name for name, pattern in CAPTION_CLASS if pattern.search(text)), None)
+            l2 = r.get("l2") or {}
+            by = "rule" if kind else None
+            status, why = r["status"], r["why"]
+            if l2:
+                if l2["status"] == "failed":
+                    why = "l2_failed"
+                else:
+                    status = l2["status"]
+                    if l2.get("class") and kind != "decoration":
+                        if kind and kind != l2["class"]:
+                            l2.setdefault("checks", {})["class"] = "differs"
+                        kind, by = l2["class"], "model"
             out["docs.images"].append((
                 sha, r["bytes"], r["width"], r["height"], r["format"], r["file"], kind,
-                "rule" if kind else None, r["decoration"], r["text"],
+                by, r["decoration"], r["text"],
                 json.dumps(r["words"], ensure_ascii=False) if r["words"] is not None else None, r["engine"],
-                None, None, None, None, None, None, None, r["status"], r["why"], None))
+                _redact(l2.get("description")) if l2 else None,
+                json.dumps(l2.get("structured"), ensure_ascii=False) if l2.get("structured") is not None else None,
+                l2.get("schema"), l2.get("model"), l2.get("prompt_rev"), _when(l2.get("read_at")),
+                l2.get("confidence"), status, why,
+                json.dumps(l2.get("checks"), ensure_ascii=False) if l2.get("checks") else None))
+            if l2 and l2["status"] != "failed":
+                for n, fact in enumerate(l2.get("facts") or [], 1):
+                    if isinstance(fact, dict):
+                        out["docs.image_facts"].append((
+                            sha, n, str(fact.get("kind") or "")[:40], _redact(str(fact.get("name") or "")[:200]),
+                            _redact(_s(fact.get("a"))), _redact(_s(fact.get("b"))), _redact(_s(fact.get("label"))),
+                            _f(fact.get("min")), _f(fact.get("typ")), _f(fact.get("max")), _s(fact.get("unit")),
+                            _redact(_s(fact.get("cond"))), bool(fact.get("seen")), fact.get("agree")))
         numbers: dict = {}
         for use in self.uses:
             if use.get("source") is None:

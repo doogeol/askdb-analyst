@@ -91,6 +91,9 @@ MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".m4v", "
 # Kinds that must be readable as text; anything binary under these names is taken as encrypted.
 extract.TEXTUAL.update(TEXT_EXT | CSV_EXT | JSON_EXT | {".eml"})
 VIDEO_EXT = {".mp4", ".m4v", ".webm"}
+# Pictures that are listed and read (imgstore) but not served to the browser as media.
+PICTURE_EXT = {".svg", ".tif", ".tiff", ".emf", ".wmf", ".emz", ".wmz", ".heic", ".heif"}
+ODF_EXT = {".odt", ".ods", ".odp"}
 MEDIA_TABLE = "docs.media (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT)"
 MAX_OFFICE = 50_000_000  # the file itself, and the XML unpacked from it
 DATA_EXT = CSV_EXT | JSON_EXT | SQLITE_EXT | {".parquet", ".xlsx"}
@@ -678,6 +681,7 @@ class Loader:
         finally:
             for _, _, rows, _ in sheets:
                 Path(rows).unlink(missing_ok=True)
+        self.embedded_pictures(source, path, rel)  # only after the workbook opened: never out of a locked one
 
     def text(self, source: str, path: Path, rel: str, raw: bytes | None = None) -> None:
         raw = path.read_bytes() if raw is None else raw
@@ -693,7 +697,7 @@ class Loader:
             body, note = website._decode(raw, None)
             head = body[:200_000]
             if PAGE_TAG.search(head) and not TEMPLATE.search(head):
-                self.web_page(source, rel, raw, body.replace("\0", ""), note)
+                self.web_page(source, rel, raw, body.replace("\0", ""), note, path)
                 return
         body, note = decode_text(raw)
         if note:
@@ -736,9 +740,10 @@ class Loader:
                                      "label": use.label, "caption": use.caption})
         return True
 
-    def web_page(self, source: str, rel: str, raw: bytes, html: str, note: str | None) -> None:
+    def web_page(self, source: str, rel: str, raw: bytes, html: str, note: str | None, path: Path | None = None) -> None:
         """A local .html page: its main text (scripts, styles and menus left out) as the document,
-        each well-formed table also as a table, as the site collector stores them."""
+        each well-formed table also as a table, as the site collector stores them, and its pictures
+        listed (imgstore): base64 ones and files beside it inside the registered folder, never remote."""
         from . import website
 
         doc = website.extract(html, "")
@@ -752,6 +757,32 @@ class Loader:
             for i, cell in enumerate(rows[0]):
                 columns.append(cell if cell not in columns else f"{cell}_{i + 1}")
             self.from_rows(self.name(source, stem, f"t{k}"), source, f"{rel}#t{k}", columns, rows[1:])
+        if path is not None and self.images is not None:
+            self.page_pictures(source, path, rel)
+
+    def page_pictures(self, source: str, path: Path, rel: str) -> None:
+        from . import htmlpdf
+
+        root = path
+        for _ in Path(rel).parts:
+            root = root.parent
+        sink = htmlpdf.DirSink(self.tmp / "htmlpage")
+        try:
+            uses = htmlpdf.page_pictures(path, root, sink)
+        except Exception as exc:  # the text of the page is already stored
+            self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
+            return
+        remote = 0
+        for use in uses:
+            if use.sha and use.sha in sink.ext:
+                self.images.add(sink.folder / f"{use.sha}.{sink.ext[use.sha]}",
+                                {"source": source, "path": rel, "origin": "html", "label": use.label,
+                                 "caption": use.caption})
+            elif use.why == "remote":
+                remote += 1
+        if remote:
+            self.skipped.append({"source": source, "path": rel,
+                                 "reason": f"인터넷 주소의 그림 {remote}개는 가져오지 않았습니다"})
 
     def parse_base(self, source: str) -> float | None:
         """`read_timeout` of the source: seconds a document may take to parse before it is given up."""
@@ -768,8 +799,7 @@ class Loader:
             self.skipped.append({"source": source, "path": rel, "reason": "압축 해제 크기 초과"})
             return
         self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
-        if path.suffix.lower() == ".pptx":
-            self.embedded_pictures(source, path, rel)
+        self.embedded_pictures(source, path, rel)
 
     def extracted(self, source: str, path: Path, rel: str) -> None:
         """A PDF or Hancom file: stored as a document, or listed with the reason it cannot be. A PDF
@@ -793,20 +823,27 @@ class Loader:
             return
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
         self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
-        if path.suffix.lower() == ".pdf":
+        if path.suffix.lower() in (".pdf", ".hwpx"):
             self.embedded_pictures(source, path, rel)
 
     def picture(self, source: str, path: Path, rel: str) -> None:
         """List a picture file (imgstore, L0); words are read when the sync ends."""
         if self.images is not None:
             try:
-                self.images.add(path, {"source": source, "path": rel, "origin": "file"})
+                place = Path(rel)
+                caption = " / ".join(p for p in (place.parent.as_posix() if place.parent.name else "",
+                                                  re.sub(r"[_\-.]+", " ", place.stem).strip()) if p)
+                added = self.images.add(path, {"source": source, "path": rel, "origin": "file", "caption": caption})
+                if added.status == "skipped" and path.suffix.lower() in (".heic", ".heif"):
+                    self.skipped.append({"source": source, "path": rel,
+                                         "reason": "HEIC 그림은 이 PC에 읽을 도구가 없어 목록만 남겼습니다"})
             except Exception as exc:  # a picture must never stop a sync
                 self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
 
     def embedded_pictures(self, source: str, path: Path, rel: str, pages: int | None = None,
                           quiet: bool = False) -> None:
-        """The bitmaps of a PDF and the pictures of a pptx's slides (imgstore, L0)."""
+        """The bitmaps of a PDF and the pictures of an Office/ODF/HWPX file (imgstore, L0). Called only after
+        the document itself was read: a locked or protected file gives no picture."""
         if self.images is None:
             return
         pdf = path.suffix.lower() == ".pdf"
@@ -814,14 +851,25 @@ class Loader:
             if pages:
                 self.images.set_pages(source, rel, pages)
             if pdf:
+                total = 0
                 for page, ext, data, _ in imgtools.pdf_bitmaps(path, time.monotonic() + extract.TIMEOUT):
                     if data is not None:
+                        total += len(data)
+                        if total > imgtools.LIST_BYTES:
+                            if not quiet:
+                                self.skipped.append({"source": source, "path": rel,
+                                                     "reason": "그림 목록 일부만: 풀어 낸 크기 한도"})
+                            break
                         self.images.add(data, {"source": source, "path": rel, "origin": "pdf_bitmap", "page": page})
                 self.images.attach_figures(source, rel, (self.side or {}).get("docs.figures", []))
-            else:
-                for slide, _, name, data in imgtools.pptx_pictures(path):
-                    self.images.add(data, {"source": source, "path": rel, "origin": "slide", "page": slide,
-                                           "label": name})
+            elif path.suffix.lower() in imgtools.OFFICE_PICTURES:
+                origin = "slide" if path.suffix.lower() in (".pptx", ".odp") else "office"
+                notes: list[str] = []
+                for item in imgtools.office_pictures(path, deadline=time.monotonic() + extract.TIMEOUT, notes=notes):
+                    self.images.add(item["data"], {"source": source, "path": rel, "origin": origin, "page": item["page"],
+                                                   "label": item["label"] or item["name"], "caption": item["caption"]})
+                if notes and not quiet:  # what was found before the limit is kept
+                    self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 일부만: {notes[0]}"})
         except Exception as exc:  # the text of the document is already stored
             if not quiet:
                 self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
@@ -992,6 +1040,11 @@ class Loader:
                 self.picture(source, path, rel)
         elif ext in OFFICE_EXT and size <= MAX_OFFICE:
             self.office(source, path, rel)
+        elif ext in PICTURE_EXT:
+            self.picture(source, path, rel)
+        elif ext in ODF_EXT and size <= MAX_OFFICE:
+            self.skipped.append({"source": source, "path": rel, "reason": "글은 읽지 않는 형식입니다. 그림만 목록에 넣었습니다"})
+            self.embedded_pictures(source, path, rel)
         elif ext in extract.FORMATS:
             self.extracted(source, path, rel)
         elif (ext in TEXT_EXT | JSON_EXT or path.name in {"Dockerfile", "Makefile"}) and size <= MAX_TEXT:

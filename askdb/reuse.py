@@ -340,7 +340,8 @@ class Cache:
 
         add([whole_program(), _limits(ingest, extract, mail, model, sources, wiki)])
         for path in (self.project.config_path, self.project.overrides,
-                     self.project.root / "specs" / "relations.json"):  # a person's decisions (specrel)
+                     self.project.root / "specs" / "relations.json",  # a person's decisions (specrel)
+                     self.project.root / "specs" / "img" / "l2.stamp"):  # what a model read of pictures (imgjob)
             add(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
         add(sorted([s, p, key, [t["table"] for t in entry["tables"]]] for (s, p), (key, entry) in self.made.items()))
         add(sorted(self.inert))

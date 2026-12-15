@@ -20,7 +20,7 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "searchsettings.js", "basis.js",
-           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js"}
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js"}
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")

@@ -3,6 +3,7 @@ import * as models from "./models.js";
 import { netCard } from "./netsettings.js";
 import { shareCard } from "./sharesettings.js";
 import { searchCard } from "./searchsettings.js";
+import { pictureCard, bind as bindPictures } from "./imgread.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
   summary, switchControl, toast, viewhead, when } from "./ui.js";
@@ -38,13 +39,14 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, network, search;
+let shares, network, search, pictures;
 let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["answers", "답변", "답에 붙는 근거에 관한 설정입니다."],
   ["search", "검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다."],
+  ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "회사 프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
@@ -76,6 +78,8 @@ export function init(given) {
   shares = shareCard(app, secs.share.card);
   network = netCard(app, secs.network.card);
   search = searchCard(app, secs.search.card);
+  bindPictures(app);
+  pictures = pictureCard(app, secs.pictures.card);
   app.openNetworkSettings = () => open("network");
   app.openShareSettings = () => open("share");
   storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
@@ -195,6 +199,7 @@ export async function enter() {
   shares.load();
   network.load();
   search.load();
+  pictures.load();
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
     data = settings;

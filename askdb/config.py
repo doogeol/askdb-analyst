@@ -147,7 +147,9 @@ class Project:
             self.overrides.write_text(OVERRIDES_TEMPLATE, encoding="utf-8", newline="\n")
         ignore = self.root / ".gitignore"
         if not ignore.exists():
-            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\nchats/\n",
+            # specs/: parsed documents and pictures (and what models read of them); relations.json is a person's
+            ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\nchats/\nspecs/*\n!specs/relations.json\n"
+                              "vectors/\nmailstore/\nscoped/\n",
                               encoding="utf-8", newline="\n")
 
     def load(self) -> dict:

@@ -12,7 +12,7 @@
 
 폴더·GitHub 저장소·웹사이트를 가리키면 DuckDB 한 곳에 모아 두고, 한국어 질문에 SQL로 계산한 표·차트와 근거로 답합니다.
 
-![version](https://img.shields.io/badge/version-0.8.2-blue) ![license](https://img.shields.io/badge/license-Apache%202.0-blue) ![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
+![version](https://img.shields.io/badge/version-0.8.3-blue) ![license](https://img.shields.io/badge/license-Apache%202.0-blue) ![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
 
 <img src="docs/images/00-hero.png" width="860" alt="월별 매출을 물으면 표와 차트로 답하는 askdb 대화 화면">
 
@@ -29,7 +29,7 @@
 - [확인된 것과 확인되지 않은 것](#확인된-것과-확인되지-않은-것) · [자주 묻는 질문](#자주-묻는-질문) · [로드맵](#로드맵) · [라이선스](#라이선스)
 - [상세 문서](#상세-문서) (아키텍처, 설치, AI 연결, 데스크톱 앱, 웹 화면, 자료, 위키, 보안 범위): [버전별 안내](#버전별-안내) · [1. 아키텍처](#1-아키텍처) · [2. 설치와 샘플 실행](#2-설치와-샘플-실행) · [AI 연결](#ai-연결) · [저장 위치](#저장-위치) · [데스크톱 앱](#데스크톱-앱) · [웹 화면](#웹-화면) · [3. 내 자료를 대상으로 하기](#3-내-자료를-대상으로-하기) · [4. 사람 검수 체크포인트](#4-사람-검수-체크포인트) · [5. 평가(Eval) 설계](#5-평가eval-설계) · [6. 위키](#6-위키) · [7. 보안 범위와 한계](#7-보안-범위와-한계)
 
-최신 버전은 **0.8.2**입니다: 의미 검색, Outlook 파일(.pst/.ost), 읽을 수 없는 문서 건너뛰기, 동기화 중 질문, 웹사이트 실시간 읽기, 긴 기술 스펙 PDF, 대화 공유 등. **모두 회사 PC에서는 확인되지 않았습니다.** 올린 뒤에는 프로젝트마다 `지금 동기화`를 누르고 모든 모델의 연결 테스트를 다시 하세요. 바뀐 것과 알려진 한계는 [0.8.2 릴리즈 노트](docs/release-notes-0.8.2.md)에 있습니다.
+최신 버전은 **0.8.3**입니다: **그림 읽기**(HTML·Word·Excel·PowerPoint·PDF·그림 파일 속 그림을 그림을 읽는 모델이 해석해 검색에 넣고, 답에서 썸네일로 보여 줍니다. 기본은 꺼짐이며 동의가 필요합니다). 0.8.2의 내용(의미 검색, Outlook 파일, 읽을 수 없는 문서 건너뛰기, 동기화 중 질문, 웹사이트 실시간 읽기, 긴 기술 스펙 PDF, 대화 공유, 웹앱 실행 등)은 [릴리즈 설명](docs/release-notes-0.8.2.md)을 보세요.
 
 ## 왜 askdb인가
 

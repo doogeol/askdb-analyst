@@ -24,6 +24,10 @@ from . import extract, osdep
 
 MAX_DECODE = 24_000_000  # bytes of pixels that pure Python will unfilter
 MAX_PICTURE = 20_000_000  # one picture taken out of a file
+MAX_PIXELS = 100_000_000  # a picture larger than this (from its header) is never handed to sips/PowerShell
+LIST_BYTES = 200_000_000  # bytes unpacked from one file while listing its pictures (XML and pictures)
+LIST_MEMBERS = 10_000  # members read from one file while listing its pictures
+HWPX_BINDATA = 2_000  # BinData entries of one HWPX file
 TOOL_TIMEOUT = 60
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 ZIPPED = {".emz": "emf", ".wmz": "wmf"}
@@ -438,9 +442,15 @@ class _Work:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
+def too_many_pixels(data: bytes) -> bool:
+    """Whether the header says the picture has more than MAX_PIXELS pixels (a decompression bomb)."""
+    known = sniff(data)
+    return bool(known and known.width and known.height and known.width * known.height > MAX_PIXELS)
+
+
 def _convert(data: bytes, fmt: str, crop_box, max_side: int, tmp: Path | None) -> bytes | None:
     kind = backend()
-    if kind is None:
+    if kind is None or too_many_pixels(data):
         return None
     with _Work(tmp) as work:
         src, dst = work / f"in{EXT.get(fmt, '.bin')}", work / "out.png"
@@ -499,7 +509,7 @@ def to_png(data: bytes, tmp: Path | None = None) -> bytes | None:
     if known.format == "png":
         return data
     if known.format in ("emf", "wmf"):
-        if backend() != "windows":
+        if backend() != "windows" or too_many_pixels(data):
             return None
         with _Work(tmp) as work:
             src, dst = work / f"in.{known.format}", work / "out.png"
@@ -547,10 +557,39 @@ def render_pdf_page(path: Path, page: int, width: int = 1600, tmp: Path | None =
 
 # --- text that is already text: SVG --------------------------------------------------------------------
 
-_SVG_TEXT = re.compile(r"<text\b([^>]*)>(.*?)</text>", re.IGNORECASE | re.DOTALL)
-_SVG_TITLE = re.compile(r"<(title|desc)\b[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
 _ATTR = re.compile(r"""\b(x|y|font-size)\s*=\s*["']\s*(-?[\d.]+)""", re.IGNORECASE)
-_TAG = re.compile(r"<[^>]+>")
+_TAG = re.compile(r"<[^<>]+>")
+
+
+def _blocks(text: str, opener: str, flags: int = 0) -> Iterator[tuple[re.Match, str]]:
+    """(opening match, whole block) of every `<tag ...>...</tag>` whose opening matches `opener` (group 1:
+    the tag name), in one linear pass. The closing tag is looked for once, from the opening on; a tag with
+    no closing tag left is not looked for again. (`<tag>.*?</tag>` is quadratic on repeated unclosed tags.)
+    An opener must not use `[^>]*` (use `[^<>]*`: it stops at the next tag)."""
+    pattern = re.compile(opener, flags)
+    fold = bool(flags & re.IGNORECASE)
+    pos, dead = 0, set()
+    while True:
+        m = pattern.search(text, pos)
+        if m is None:
+            return
+        tag = m[1].lower() if fold else m[1]
+        if tag in dead:
+            pos = m.end()
+            continue
+        close = f"</{tag}>"
+        if fold:  # a literal pattern: still one linear search (str.lower() may change lengths)
+            found = re.compile(re.escape(close), re.IGNORECASE).search(text, m.end())
+            end = found.start() if found else -1
+        else:
+            end = text.find(close, m.end())
+        if end < 0:
+            dead.add(tag)
+            pos = m.end()
+            continue
+        end += len(close)
+        yield m, text[m.start():end]
+        pos = end
 
 
 def svg_words(data: bytes) -> tuple[str, list[dict]]:
@@ -558,7 +597,8 @@ def svg_words(data: bytes) -> tuple[str, list[dict]]:
     `<title>` and `<desc>` (no position). The text is the original: better than any OCR. Nothing is run."""
     text = data[:5_000_000].decode("utf-8", "replace")
     words, lines = [], []
-    for attrs, body in _SVG_TEXT.findall(text):
+    for m, block in _blocks(text, r"<(text)\b([^<>]*)>", re.IGNORECASE):
+        attrs, body = m[2], block[len(m[0]):-len("</text>")]
         values = {k.lower(): float(v) for k, v in _ATTR.findall(attrs) if re.fullmatch(r"-?\d+(\.\d+)?", v)}
         line = " ".join(html.unescape(_TAG.sub(" ", body)).split())
         if not line:
@@ -570,7 +610,8 @@ def svg_words(data: bytes) -> tuple[str, list[dict]]:
             words.append({"t": part, "x": int(x), "y": int(values.get("y", 0.0) - size),
                           "w": int(len(part) * size * 0.6), "h": int(size)})
             x += (len(part) + 1) * size * 0.6
-    for _, body in _SVG_TITLE.findall(text):
+    for m, block in _blocks(text, r"<(title|desc)\b[^<>]*>", re.IGNORECASE):
+        body = block[len(m[0]):-len(m[1]) - 3]
         line = " ".join(html.unescape(_TAG.sub(" ", body)).split())
         if line:
             lines.append(line)
@@ -677,7 +718,7 @@ def pptx_pictures(path: Path, budget: int = MAX_PICTURE) -> Iterator[tuple[int, 
             if not found:
                 continue
             rels = extract.zip_member(archive, names[name], 2_000_000).decode("utf-8", "replace")
-            for target in re.findall(r'Target\s*=\s*"\.\./media/([^"/\\]+)"', rels):
+            for target in re.findall(r'Target\s*=\s*"\.\./media/([^"/\\<]+)"', rels):
                 member = names.get("ppt/media/" + target)
                 suffix = os.path.splitext(target)[1].lower()
                 if member is None or member.file_size > budget or suffix not in {
@@ -687,6 +728,234 @@ def pptx_pictures(path: Path, budget: int = MAX_PICTURE) -> Iterator[tuple[int, 
                     yield int(found[1]), suffix, target, extract.zip_member(archive, member, budget)
                 except extract.Unreadable:
                     continue
+
+
+PICTURE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".emf", ".wmf", ".svg",
+                    ".emz", ".wmz"}
+OFFICE_PICTURES = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".hwpx"}
+
+
+def _xml_text(fragment: str) -> str:
+    return " ".join(html.unescape(t) for t in re.findall(r"<(?:a|w|hp):t(?:\s[^<>]*)?>([^<]*)</", fragment)).strip()
+
+
+def _attr(tag: str, name: str) -> str:
+    found = re.search(rf'\b{name}\s*=\s*"([^"<]*)"', tag)
+    return html.unescape(found[1]).strip() if found else ""
+
+
+def _rels(archive, names, path: str, read=None) -> dict[str, str]:
+    """rId -> target of a part's .rels (targets relative to the part's folder, normalised)."""
+    if "/" not in path:
+        return {}
+    folder, base = path.rsplit("/", 1)
+    info = names.get(f"{folder}/_rels/{base}.rels")
+    if info is None:
+        return {}
+    text = (read(info, 2_000_000) if read else extract.zip_member(archive, info, 2_000_000)).decode("utf-8", "replace")
+    out = {}
+    for tag in re.findall(r"<Relationship\b[^<>]*>", text):
+        target = _attr(tag, "Target")
+        if not target or _attr(tag, "TargetMode") == "External":
+            continue  # a linked (remote) picture is never fetched
+        parts = (target.lstrip("/") if target.startswith("/") else f"{folder}/{target}").split("/")
+        norm: list[str] = []
+        for part in parts:
+            if part == "..":
+                if norm:
+                    norm.pop()
+            elif part not in ("", "."):
+                norm.append(part)
+        out[_attr(tag, "Id")] = "/".join(norm)
+    return out
+
+
+def _col(n: int) -> str:
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+class _Stop(Exception):
+    """Picture listing went over a limit: what was found so far is kept."""
+
+
+def office_pictures(path: Path, budget: int = MAX_PICTURE, most: int = 5000, deadline: float | None = None,
+                    max_bytes: int = LIST_BYTES, max_members: int = LIST_MEMBERS,
+                    notes: list | None = None) -> Iterator[dict]:
+    """The pictures of an Office/ODF/HWPX file, each with where it is: {"page" (slide; None elsewhere),
+    "name" (file in the package), "data", "label" (sheet!cell, slide title ...), "caption" (alt text, a
+    heading before it, the slide title)}. Pictures of layouts, masters and themes are left out. A member
+    that is encrypted, too big or not a picture is skipped. Linked (remote) pictures are never fetched.
+    Listing stops at `deadline` (time.monotonic()), after `max_bytes` unpacked or `max_members` members
+    read: the reason goes to `notes` and the pictures found so far are kept. The XML is scanned in linear
+    time (no `.*?` between tags)."""
+    suffix = path.suffix.lower()
+    used = {"bytes": 0, "members": 0}
+
+    def check() -> None:
+        if deadline is not None and time.monotonic() > deadline:
+            raise _Stop("시간 초과")
+
+    with extract.open_zip(path) as archive:
+        infos = archive.infolist()
+        if len(infos) > 20 * max_members:
+            if notes is not None:
+                notes.append("파일 안 항목이 너무 많음")
+            return
+        names = {info.filename: info for info in infos}
+        sent = 0
+
+        def read(info, limit: int) -> bytes:
+            check()
+            if used["members"] >= max_members:
+                raise _Stop("읽은 항목 수 한도")
+            if used["bytes"] + min(info.file_size, limit) > max_bytes:
+                raise _Stop("풀어 낸 크기 한도")
+            data = extract.zip_member(archive, info, limit)
+            used["members"] += 1
+            used["bytes"] += len(data)
+            if used["bytes"] > max_bytes:
+                raise _Stop("풀어 낸 크기 한도")
+            return data
+
+        def take(member: str):
+            info = names.get(member)
+            if info is None or info.file_size > budget or os.path.splitext(member)[1].lower() not in PICTURE_SUFFIXES:
+                return None
+            try:
+                data = read(info, budget)
+            except extract.Unreadable:
+                return None
+            return data if len(data) <= budget else None
+
+        def xml(member: str) -> str:
+            info = names.get(member)
+            return "" if info is None else read(info, 50_000_000).decode("utf-8", "replace")
+
+        def rels_of(member: str) -> dict[str, str]:
+            check()
+            return _rels(archive, names, member, read)
+
+        found: list[dict] = []
+        try:
+            if suffix == ".docx":
+                rels = rels_of("word/document.xml")
+                heading = ""
+                for n, (_, para) in enumerate(_blocks(xml("word/document.xml"), r"<(w:p)\b")):
+                    if n % 256 == 0:
+                        check()
+                    if re.search(r'<w:pStyle w:val="(?:Heading|heading|제목)\s*\d*"', para) or "<w:outlineLvl" in para:
+                        heading = _xml_text(para) or heading
+                    for _, d in _blocks(para, r"<(w:drawing|w:pict)>"):
+                        doc = re.search(r"<wp:docPr\b[^<>]*>", d)
+                        alt = (_attr(doc[0], "descr") or _attr(doc[0], "title")) if doc else ""
+                        rid = re.search(r'r:(?:embed|id)="([^"<]+)"', d)
+                        target = rels.get(rid[1]) if rid else None
+                        if target:
+                            found.append({"page": None, "member": target, "label": "",
+                                          "caption": " — ".join(p for p in (heading, alt) if p)})
+            elif suffix == ".pptx":
+                for name in sorted(names, key=lambda n: (len(n), n)):
+                    slide = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)
+                    if not slide:
+                        continue
+                    body, rels = xml(name), rels_of(name)
+                    title = ""
+                    for _, sp in _blocks(body, r"<(p:sp)>"):
+                        if re.search(r'<p:ph\b[^<>]*type="(?:title|ctrTitle)"', sp):
+                            title = _xml_text(sp)
+                            break
+                    shown = set()
+                    for _, pic in _blocks(body, r"<(p:pic)>"):
+                        nv = re.search(r"<p:cNvPr\b[^<>]*>", pic)
+                        alt = _attr(nv[0], "descr") if nv else ""
+                        rid = re.search(r'r:embed="([^"<]+)"', pic)
+                        target = rels.get(rid[1]) if rid else None
+                        if target and target not in shown:
+                            shown.add(target)
+                            found.append({"page": int(slide[1]), "member": target, "label": title,
+                                          "caption": " — ".join(p for p in (title, alt) if p)})
+                    for target in rels.values():  # a picture the slide refers to some other way (a fill, a graphic frame)
+                        if target.startswith("ppt/media/") and target not in shown:
+                            shown.add(target)
+                            found.append({"page": int(slide[1]), "member": target, "label": title, "caption": title})
+            elif suffix == ".xlsx":
+                book = xml("xl/workbook.xml")
+                book_rels = rels_of("xl/workbook.xml")
+                for sheet in re.findall(r"<sheet\b[^<>]*>", book):
+                    title, part = _attr(sheet, "name"), book_rels.get(_attr(sheet, "r:id"))
+                    if not part:
+                        continue
+                    for drawing in dict.fromkeys(rels_of(part).values()):
+                        if "/drawings/" not in drawing:
+                            continue
+                        rels = rels_of(drawing)
+                        for _, a in _blocks(xml(drawing), r"<(xdr:(?:twoCellAnchor|oneCellAnchor|absoluteAnchor))\b"):
+                            nv = re.search(r"<xdr:cNvPr\b[^<>]*>", a)
+                            rid = re.search(r'r:embed="([^"<]+)"', a)
+                            col, row = re.search(r"<xdr:col>(\d+)</xdr:col>", a), re.search(r"<xdr:row>(\d+)</xdr:row>", a)
+                            cell = f"{_col(int(col[1]))}{int(row[1]) + 1}" if col and row else ""
+                            target = rels.get(rid[1]) if rid else None
+                            if target:
+                                found.append({"page": None, "member": target, "label": f"{title}!{cell}" if cell else title,
+                                              "caption": " — ".join(p for p in (title, _attr(nv[0], "descr") if nv else "") if p)})
+            elif suffix in (".odt", ".ods", ".odp"):
+                page, number, pos = "", 0, 0
+                content = xml("content.xml")
+                opener = re.compile(r"<draw:(page|frame)\b[^<>]*>")
+                while True:
+                    m = opener.search(content, pos)
+                    if m is None:
+                        break
+                    if m[1] == "page":
+                        number += 1
+                        page = _attr(m[0], "draw:name")
+                        pos = m.end()
+                        continue
+                    end = content.find("</draw:frame>", m.end())
+                    if end < 0:
+                        break  # no frame is closed from here on
+                    frame, pos = content[m.start():end], end + len("</draw:frame>")
+                    href = re.search(r'<draw:image\b[^<>]*xlink:href="([^"<]+)"', frame)
+                    if not href or "://" in href[1]:
+                        continue
+                    desc = " ".join(html.unescape(t) for t in re.findall(r"<svg:(?:title|desc)>([^<]*)<", frame))
+                    found.append({"page": number or None, "member": href[1].lstrip("./"), "label": page,
+                                  "caption": " — ".join(p for p in (page, desc.strip()) if p)})
+            elif suffix == ".hwpx":
+                for name in sorted(names):
+                    if name.lower().startswith("bindata/"):
+                        if len(found) >= HWPX_BINDATA:
+                            raise _Stop("그림 항목 수 한도")
+                        found.append({"page": None, "member": name, "label": "", "caption": ""})
+        except _Stop as stop:
+            if notes is not None:
+                notes.append(str(stop))
+        seen: set[str] = set()
+        cache: dict[str, bytes | None] = {}  # pptx: a picture on many slides is unpacked once
+        try:
+            for item in found:
+                if (item["member"] in seen and suffix != ".pptx") or sent >= most:
+                    continue
+                seen.add(item["member"])
+                if item["member"] in cache:
+                    data = cache[item["member"]]
+                else:
+                    data = take(item["member"])
+                    if suffix == ".pptx":
+                        cache[item["member"]] = data
+                if data is None:
+                    continue
+                sent += 1
+                yield {"page": item["page"], "name": item["member"].rsplit("/", 1)[-1], "data": data,
+                       "label": item["label"][:200], "caption": item["caption"][:500]}
+        except _Stop as stop:
+            if notes is not None:
+                notes.append(str(stop))
 
 
 # --- a synthetic picture: 5x7 dot font -----------------------------------------------------------------

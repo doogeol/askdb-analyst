@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from starlette.routing import Route
 
-from . import autosync, repo_watch, vault
+from . import autosync, imgjob, repo_watch, vault
 from .config import Project
 from .ingest import redact
 
@@ -28,7 +28,8 @@ STALL = 45  # seconds without progress before the page asks whether it still run
 
 WORDS = {"sync": "동기화", "full": "전체 동기화", "quick": "첨부 파일 읽기", "auto": "자동 동기화",
          "publish": "저장소 반영", "wiki": "위키 만들기", "assist": "위키 AI", "eval": "평가",
-         "test": "연결 테스트", "test_all": "모든 모델 테스트", "repo": "저장소 받기", "upload": "파일 올리기"}
+         "test": "연결 테스트", "test_all": "모든 모델 테스트", "repo": "저장소 받기", "upload": "파일 올리기",
+         "imgread": "그림 읽기"}
 STAGES = {"pull": "자료 가져오는 중", "crawl": "사이트 수집하는 중", "load": "파일 읽는 중",
           "model": "분석용 데이터 만드는 중", "swap": "마무리하는 중", "done": "마무리하는 중",
           "swap_wait": "답변이 끝나기를 기다리는 중", "swapped": "마무리하는 중",
@@ -192,6 +193,14 @@ def repo_job(name: str, job: dict) -> dict:
             "cancel": f"/api/projects/{quote(name, safe='')}/sources/{quote(source, safe='')}/repo/stop", "view": "sources"}
 
 
+def imgread_outcome(job: dict) -> dict:
+    if job.get("state") == "paused":
+        return {"result": "cancelled", "text": f"멈췄습니다. {job.get('done', 0)}/{job.get('total', 0)}장. 다시 시작하면 이어서 읽습니다."}
+    if job.get("state") == "failed":
+        return {"result": "failed", "text": short(job.get("error"))}
+    return {"result": "done", "text": f"{job.get('done', 0)}장 읽음 · 실패 {job.get('failed', 0)}장"}
+
+
 # --- the registry ------------------------------------------------------------------------------------
 
 class Registry:
@@ -280,6 +289,16 @@ def routes(ctx) -> list:
                 found.append({**eval_job(name, state), "key": f"eval:{name}:{state.get('id')}",
                               "fp": fingerprint(state.get("done"), state.get("case"), state.get("phase")),
                               "end": lambda state=state: eval_outcome(state)})
+            pictures = imgjob.JOBS.get(imgjob.key_of(ctx.workspace / name))
+            if pictures and pictures.get("state") == "running":
+                found.append({"kind": "imgread", "project": name, "word": WORDS["imgread"],
+                              "started_at": aware(pictures.get("started_at")), "stage": "그림을 모델이 읽는 중",
+                              "done": pictures.get("done"), "total": pictures.get("total") or None,
+                              "item": str(pictures.get("item") or "")[:100],
+                              "cancel": f"/api/projects/{quote(name, safe='')}/images/reading/pause", "view": "settings",
+                              "key": f"imgread:{name}:{pictures.get('started_at')}",
+                              "fp": fingerprint(pictures.get("done"), pictures.get("item")),
+                              "end": lambda p=pictures: imgread_outcome(p)})
             job = repo_watch.job_of(hub)
             if job:
                 found.append({**repo_job(name, job), "key": f"repo:{name}:{job.get('started_at')}",

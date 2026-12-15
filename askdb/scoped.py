@@ -81,6 +81,25 @@ def narrowed(project: Project, only: list[str]) -> Project:
     return scoped
 
 
+def no_data(project: Project) -> Path:
+    """An empty warehouse in the folder of the narrowed copies: what the tool server of a run that must not
+    reach any data (a picture-reading model) is given. Touched on every use so the clean-up keeps it."""
+    folder = project.root / "scoped"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "no-data.duckdb"
+    if target.is_file():
+        os.utime(target)
+        return target
+    making = folder / f"no-data.{uuid.uuid4().hex[:8]}.building"
+    try:
+        duckdb.connect(str(making)).close()
+        os.replace(making, target)
+    finally:
+        making.unlink(missing_ok=True)
+        making.with_name(making.name + ".wal").unlink(missing_ok=True)
+    return target
+
+
 def _strip(path: Path, only: set[str]) -> None:
     from .model import IDF_SQL
     from .repo_publish import COLUMNS

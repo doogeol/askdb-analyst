@@ -187,6 +187,9 @@ def citing(settings: dict) -> bool:
     return bool(settings.get("cite", CITE_DEFAULT))
 
 
+PICTURE_MARK = re.compile(r"\n?\(그림 id: ([0-9a-f]{64})\)\s*$")
+
+
 def find_snippets(project: Project, question: str, only: list[str] | None = None) -> list[dict]:
     """Search the documents for the question, so that finding them is not left to the model:
     [{"n", "source", "path", "lines", "content"}], n counting from 1; a spec chunk brings its whole
@@ -214,15 +217,27 @@ def find_snippets(project: Project, question: str, only: list[str] | None = None
     # Whole words, and for Korean the pairs of letters that docs.tokenize makes.
     words = set(re.findall(r"[a-z0-9]{2,}", asked.lower()))
     words |= {run[i:i + 2] for run in re.findall(r"[가-힣]{2,}", asked) for i in range(len(run) - 1)}
-    # end_line: the spec chunks are known by it (specsearch); 의미 검색's own finds have none.
+    # end_line: the spec chunks are known by it (specsearch); 의미 검색's own finds have none. A picture's
+    # chunk (imgstore) is known by its last line and is never a section.
+    picture = {id(item): PICTURE_MARK.search(item["content"] or "") for item in found}
     spec = specsearch.lookup(project.warehouse, [(item["source"], item["path"], item["start_line"], item["end_line"])
-                                                 for item in found if item.get("end_line") is not None])
+                                                 for item in found if item.get("end_line") is not None
+                                                 and not picture[id(item)]])
     snippets, left = [], specsearch.SPEC_TOTAL if spec else SNIPPET_TOTAL
     brought: set[tuple] = set()
     for item in found:
         if left <= 0:
             break
         source, path, start, content = item["source"], item["path"], item["start_line"], item["content"]
+        mark = picture[id(item)]
+        if mark:  # a picture: its words, what was read of it and how far that is trusted, and the picture's id
+            text = PICTURE_MARK.sub("", content).strip()[:min(SNIPPET_CHARS, left)]
+            left -= len(text)
+            head = text.split("\n", 1)[0]
+            snippets.append({"n": len(snippets) + 1, "source": source, "path": path, "lines": "0-0", "content": text,
+                             "kind": "image", "image": mark[1], "spec": head.strip("[]")[:200],
+                             **({"by": "meaning"} if item["by"] == "meaning" else {})})
+            continue
         info = spec.get((source, path, start))
         if info:  # a spec chunk: its whole section, once (specsearch)
             place = (source, path, info["sid"] if info["sid"] is not None else start)

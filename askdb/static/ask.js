@@ -51,7 +51,8 @@ const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp c
   + "f90 go gradle graphql groovy h hh hpp htm html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
   + "mjs mk mm msg ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
   + "swift tf toml ts tsv tsx txt vb vue xlsx xml yaml yml"
-  + " png jpg jpeg gif webp bmp mp4 m4v webm").split(" ");  // photos and videos (design 0.7b §2.1)
+  + " png jpg jpeg gif webp bmp mp4 m4v webm"  // photos and videos (design 0.7b §2.1)
+  + " svg tif tiff emf wmf emz wmz").split(" ");  // pictures that are read, not shown (그림 읽기)
 const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
 const UNREAD = ["uploading", "reading", "stalled"];  // a question waits for these
 const READING = "파일을 읽는 중입니다";

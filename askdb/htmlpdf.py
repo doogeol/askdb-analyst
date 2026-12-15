@@ -1340,3 +1340,44 @@ def attach_figures(pdf: specparse.Parsed, uses: list[Use], page_height: float = 
         if pick is not None:
             out.append((use, pick))
     return out
+
+
+# --- the pictures of an ordinary page (not a converted PDF) ------------------------------------------
+
+MAX_PAGE_PICTURES = 300  # listed of one ordinary page
+
+
+def page_pictures(path: Path, root: Path, sink, limits: Limits | None = None, listed=None,
+                  most: int = MAX_PAGE_PICTURES) -> list[Use]:
+    """The pictures an ordinary local .html/.htm shows: base64 `data:` pictures and files beside it inside
+    `root` (the registered folder). Each `Use` has its caption: the `<figcaption>` of its `<figure>`, else its
+    alt/title, with the heading it stands under. A remote address is never fetched (why='remote')."""
+    from . import website
+
+    limits = limits or Limits()
+    stripped = strip(Path(path), sink, limits)
+    html, _ = website._decode(stripped.data, None)
+    tree = parse_tree(html)
+    resolve = Resolver(root, Path(path).parent, sink, stripped, listed, limits)
+    uses: list[Use] = []
+    heading = ""
+    for n in walk(tree.root):
+        if n.tag in HEADING_SIZE:
+            heading = " ".join("".join(_strs(n)).split())[:200]
+            continue
+        if n.tag != "img" or len(uses) >= most:
+            continue
+        src = n.attrs.get("src", "") or n.attrs.get("data-src", "")
+        sha, why = resolve(src.strip())
+        alt = " ".join((n.attrs.get("alt") or n.attrs.get("title") or "").split())
+        caption = ""
+        for up in _ancestors(n):
+            if up.tag == "figure":
+                cap = next((k for k in walk(up) if k.tag == "figcaption"), None)
+                if cap is not None:
+                    caption = " ".join("".join(_strs(cap)).split())
+                break
+        found = re.match(r"^\s*(?:Figure|Fig\.?|그림)\s*([0-9]+(?:[-.][0-9]+)*)", caption or alt, re.I)
+        text = " — ".join(p for p in (heading, caption or alt) if p)[:500]
+        uses.append(Use(sha, None, [], "picture", why, "" if sha else src[:200], found[1] if found else "", text))
+    return uses

@@ -10,6 +10,7 @@
 // never leaks numbers into the next. A section() call without a matching state sees no markers.
 import { h, btn, icon, num, dataTable, summary } from "./ui.js";
 import * as files from "./files.js";
+import { thumb, openPicture, stamp } from "./imgread.js";
 // A snippet only 의미 검색 found: no word of the question is in it (설정 › 검색).
 export const MEANING_TITLE = "질문과 같은 단어는 없지만 뜻이 비슷해서 찾은 자료입니다.";
 
@@ -54,6 +55,7 @@ const total = (result) => `${num(result.rows.length)}${result.truncated ? "+" : 
 // The kind of a source for the row: a word and a glyph (a table, code, a document, a web page).
 const CODE = /\.(?:py|js|jsx|ts|tsx|java|kt|go|rs|rb|php|c|h|cc|cpp|hpp|cs|swift|sql|sh|ps1|bat|lua|scala|r|dart|vue|svelte|css|scss|html|xml|json|ya?ml|toml|ini|gradle|tf|proto)$/i;
 function kindOf(item) {
+  if (item.image) return { word: "그림", glyph: "doc", code: false };
   if (item.kind === "sql") return { word: "표", glyph: "table", code: false };
   if (item.source === "wiki") return { word: "문서", glyph: "doc", code: false };
   if (/^https?:\/\//i.test(String(item.path || ""))) return { word: "웹", glyph: "globe", code: false };
@@ -167,6 +169,7 @@ function sentencesOf(entry, n, from) {
 
 // Opens the source panel for a file item: at its lines, with the number and the sentences that cite it.
 function openSource(entry, item, from) {
+  if (item?.image) { openPicture(item, entry); return; }  // a picture opens large, with what was read of it
   if (!item || item.kind === "sql" || item.source === "wiki") return;
   const { from: a, to: b } = span(item);
   files.openPanel({ source: item.source, path: item.path, from: a, to: b, at: entry.at, n: item.n,
@@ -187,6 +190,9 @@ function actionOf(entry, item) {
   if (item.source === "wiki") {
     return { label: "위키에서 열기", aria: `위키 ${wikiPage(item)} 열기`,
       run: () => { const hash = wikiHash(item.path); if (hash) location.hash = hash; } };
+  }
+  if (item.image) {
+    return { label: "그림 열기", aria: `${stamp(item)} 크게 보기`, popup: "dialog", run: () => openPicture(item, entry) };
   }
   return { label: "원문 열기", aria: `${plainLabel(entry, item)} 원문 열기`, popup: "dialog",
     run: (e) => openSource(entry, item, e.currentTarget) };
@@ -238,7 +244,8 @@ function itemNode(entry, item, { number, folded }) {
   const sql = item.kind === "sql";
   const kind = kindOf(item);
   let expandAll = null;
-  const content = sql ? tableOf(entry, key) : excerptOf(item.text, key, (open) => { expandAll = open; }, !!kind.code);
+  const excerpt = sql ? tableOf(entry, key) : excerptOf(item.text, key, (open) => { expandAll = open; }, !!kind.code);
+  const content = item.image ? h("div", { class: "cite-pic-row" }, thumb(item, entry), excerpt) : excerpt;
   const body = h("div", { class: "cite-body", id: bodyId, hidden: folded }, content);
   const fold = folded && btn("내용 보기", () => show(body.hidden), { kind: "quiet small",
     attrs: { "aria-expanded": "false", "aria-controls": bodyId, "data-key": `${key}-fold` } });
@@ -253,7 +260,8 @@ function itemNode(entry, item, { number, folded }) {
     : h("button", { type: "button", class: "cite-name", "data-key": opener, "aria-label": action.aria,
       "aria-haspopup": action.popup || null, onclick: action.run },
     item.source === "wiki" ? `위키 · ${wikiPage(item)}` : `${item.source}/${item.path}`);
-  const where = !sql && item.source !== "wiki" ? [item.spec, rangeText(span(item))].filter(Boolean).join(" · ") : "";
+  const where = item.image ? stamp(item)
+    : !sql && item.source !== "wiki" ? [item.spec, rangeText(span(item))].filter(Boolean).join(" · ") : "";
   const node = h("li", { class: "cite-item", "data-key": key, "data-kind": kind.code ? "code" : sql ? "sql" : "doc", tabindex: "-1" },
     number === null ? h("span", { class: "cite-no", "aria-hidden": "true" }, "–")
       : h("span", { class: "cite-no" }, h("span", { class: "sr" }, "근거 "), String(number)),

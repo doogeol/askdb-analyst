@@ -2040,9 +2040,10 @@ async def ready_app(choice: Choice) -> dict:
 
 async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
                   timeout: float | None = None, idle: float | None = None, prepare=None,
-                  keep: int = KEEP_OUTPUT, via: direct.DirectRun | None = None) -> Run:
-    """One run on a server of its own."""
+                  keep: int = KEEP_OUTPUT, via: direct.DirectRun | None = None, pictures: list | None = None) -> Run:
+    """One run on a server of its own. `pictures` go with the prompt (`Session.pictures`)."""
     async with CliSession(adapter, exe, model, project_root, prepare, via) as session:
+        session.pictures = list(pictures or [])
         limit = timeout or time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
         run = await session.run(prompt, on_query, deadline, idle, keep)
@@ -2117,7 +2118,7 @@ def without_tools(prompt: str) -> str:
 
 
 async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: int = 4000,
-                   loose: bool = False) -> str:
+                   loose: bool = False, pictures: list | None = None) -> str:
     """The model's reply to one prompt that needs no data (the wiki). `max_tokens` is the API's. A CLI backend runs under the
     restrictions and the watch of a question, against `project_root`; its reply is the `report`
     answer, or the plain text of a model that cannot call tools. The prompt's last line must be the
@@ -2126,6 +2127,8 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
     `loose`: a model that wrote its answer as text instead of calling `report` is taken at its word
     when its run ended well, and one that said nothing gives ""; the caller judges what came."""
     if choice.backend in apps.ADAPTERS:
+        if pictures:  # an app connection is not sent pictures (design-chat-images)
+            raise BackendError(NO_IMAGES_CONNECTION.format(label=apps.LABEL))
         return await complete_app(choice, prompt, project_root)
     settings, file_error = load_settings()
     state = status_of(settings, choice, file_error)
@@ -2136,7 +2139,8 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
         client = anthropic.AsyncAnthropic()
         try:
             response = await agent.create(client, model=choice.model, max_tokens=max_tokens,
-                                          messages=[{"role": "user", "content": without_tools(prompt)}])
+                                          messages=[{"role": "user",
+                                                     "content": agent.picture_content(without_tools(prompt), pictures)}])
         except Exception as exc:
             raise BackendError(agent.describe_error(exc)) from None
         if response.stop_reason == "refusal":
@@ -2149,9 +2153,12 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
     key = key_of(choice, settings, det)
     text_mode = text_marker(key).is_file()
     with explained(label):
-        run = await run_cli(adapter, Path(det["path"]), run_model(choice, cached_default(det["path"])),
+        model = run_model(choice, cached_default(det["path"]))
+        if pictures and model is None:  # the pictures go to the model that was checked
+            model = cached_default(det["path"])
+        run = await run_cli(adapter, Path(det["path"]), model,
                             project_root, without_tools(prompt) if text_mode else prompt,
-                            via=direct_run(choice, settings))
+                            via=direct_run(choice, settings), pictures=pictures)
     check_violation(run, label, key)
     if run.cut:  # also with a report: it may be a shorter second try, which is a part of what was asked
         raise Cut(textmode.THOUGHTS.sub("", run.text).strip() if run.report is None else "")

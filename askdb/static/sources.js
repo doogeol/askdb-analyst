@@ -3,6 +3,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, 
   errorCallout, iconButton, num, openDialog, openMenu, searchBox, skeleton, summary, switchControl, toast, viewhead,
   when } from "./ui.js";
 import * as upload from "./upload.js";
+import { sourceDialog } from "./imgread.js";
 import { repointDialog } from "./data.js";
 import * as repo from "./repo.js";
 import * as jobs from "./jobs.js";
@@ -1066,6 +1067,7 @@ function sourceCard(source) {
   const { warehouse } = app.state.project;
   const menu = iconButton("more", `${name} 메뉴`, (e) => openMenu(e.currentTarget, [
     warehouse.exists && { label: "파일 보기", icon: "doc", onSelect: () => app.go("files", app.state.id, { source: source.name }) },
+    warehouse.exists && { label: "그림 읽기…", icon: "doc", onSelect: () => sourceDialog(app, source.name) },
     cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
     bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },

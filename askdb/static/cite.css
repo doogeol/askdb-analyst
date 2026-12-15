@@ -73,3 +73,18 @@
   .cite:is(:hover,:focus-visible,[aria-expanded=true]){forced-color-adjust:none;background:Highlight;color:HighlightText}
   .cite-item.hit{outline:2px solid Highlight;outline-offset:-2px}
 }
+
+/* A picture an answer cites (그림 읽기): a small picture with its stamp beside the words read from it. */
+.cite-pic-row{display:flex;gap:12px;align-items:flex-start}
+.cite-pic-row > :last-child{flex:1;min-width:0}
+.cite-pic{display:flex;flex-direction:column;gap:4px;flex:none;width:136px;padding:4px;border:1px solid var(--line);border-radius:6px;background:none;cursor:zoom-in;text-align:left;font:inherit}
+.cite-pic:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.cite-pic-img{display:block;width:100%;height:88px;object-fit:contain}
+.cite-pic-stamp{font-size:12px;line-height:1.35;color:var(--ink3)}
+.img-facts{margin:0;padding-left:18px;font-size:13px}
+.img-unseen{color:var(--ink3)}
+.img-where{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
+.img-where dt{font-weight:600}
+.img-est{margin:0;padding-left:18px}
+.img-cap input{width:72px}
+@media (max-width:560px){.cite-pic-row{flex-direction:column}.cite-pic{width:100%}}

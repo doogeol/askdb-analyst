@@ -44,7 +44,7 @@ from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, we
                web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai,
                web_wiki_tree, web_share, web_saved, web_board, web_reports, reports,
                web_wiki_more, web_spectrust, web_htmlapp,
-               web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs)
+               web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs, web_images)
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
@@ -1908,7 +1908,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     for module in (web_chats, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
                     web_wiki, web_wiki_tree, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
                     web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
-                    web_spectrust, web_htmlapp):
+                    web_spectrust, web_htmlapp, web_images):
         routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
                     middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control)])

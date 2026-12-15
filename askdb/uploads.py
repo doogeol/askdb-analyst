@@ -32,7 +32,7 @@ MAX_SEGMENTS, MAX_PATH, MAX_STEM = 8, 240, 80
 
 OFFICE = {".xlsx", ".docx", ".pptx", ".hwpx"}
 TEXT = ingest.TEXT_EXT | ingest.CSV_EXT | ingest.JSON_EXT
-ACCEPTED = TEXT | OFFICE | ingest.MEDIA_EXT | {".parquet", ".pdf", ".hwp", ".msg", ".eml"}
+ACCEPTED = TEXT | OFFICE | ingest.MEDIA_EXT | (ingest.PICTURE_EXT - {".heic", ".heif"}) | {".parquet", ".pdf", ".hwp", ".msg", ".eml"}
 TEXT_NAMES = {"Dockerfile", "Makefile"}
 DEVICES = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -240,6 +240,11 @@ def _check_content(name: str, path: Path) -> None:
             raise Refused(MISMATCH)
     elif extension in ingest.MEDIA_EXT:
         if not media_matches(extension, head[:16]):
+            raise Refused(UNSUPPORTED)
+    elif extension in ingest.PICTURE_EXT:
+        from . import imgtools
+
+        if not (head.startswith(b"\x1f\x8b") and extension in (".emz", ".wmz")) and imgtools.sniff(head) is None:
             raise Refused(UNSUPPORTED)
     else:
         if head.startswith((*ZIPPED, OLE, b"%PDF", b"MZ", b"\x7fELF")):
