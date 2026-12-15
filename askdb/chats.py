@@ -40,7 +40,8 @@ HISTORY_EXCHANGES = 8
 HISTORY_CHARS = 24_000
 MAX_QUERY = 100
 MAX_HITS = 50
-MAX_SCOPE = 20  # categories of one conversation
+MAX_SCOPE = 200  # categories and sources of one conversation
+PICKED = re.compile(r"s:[^\x00-\x1f\x7f]{1,200}")  # one source, by name
 SNIPPET = 40
 SAMPLES = 50
 TRASH_DAYS = 30
@@ -133,8 +134,9 @@ class ChatStore:
         if scope is not _KEEP:
             if node["type"] != "chat" or not (
                     isinstance(scope, list) and len(scope) <= MAX_SCOPE
-                    and all(isinstance(item, str) and CATEGORY.fullmatch(item) for item in scope)):
-                raise ChatError(400, f"범위는 대화에만, 분류 {MAX_SCOPE}개까지 정할 수 있습니다.")
+                    and all(isinstance(item, str) and (CATEGORY.fullmatch(item) or PICKED.fullmatch(item))
+                            for item in scope)):
+                raise ChatError(400, f"범위는 대화에만, 분류·자료 {MAX_SCOPE}개까지 정할 수 있습니다.")
             if scope != node.get("scope", []):
                 changed["scope"] = list(scope)
         if model is not _KEEP or effort is not _KEEP:

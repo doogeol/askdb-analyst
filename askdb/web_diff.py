@@ -44,13 +44,19 @@ def repository(project: Project, name: str):
     return entry, root
 
 
+def own_of(project: Project, entry: dict, root) -> str | None:
+    """As in ingest: our own outputs are never shown."""
+    if entry["type"] == "folder" and project.root.is_relative_to(root.resolve()):
+        return project.root.relative_to(root.resolve()).as_posix()
+    return None
+
+
 def git_result(project: Project, a: dict, b: dict, path: str | None, context) -> dict:
     entry, root = repository(project, a["source"])
-    own = None  # as in ingest: our own outputs are never shown
-    if entry["type"] == "folder" and project.root.is_relative_to(root.resolve()):
-        own = project.root.relative_to(root.resolve()).as_posix()
+    own = own_of(project, entry, root)
     found = diffs.compare_git(root, entry, a["rev"], b["rev"], path, context, own)
-    names = [s["rev"][:7] if sources.HEX40.fullmatch(s["rev"]) else s["rev"] for s in (a, b)]
+    names = ["(처음)" if s["rev"] == diffs.EMPTY_TREE else s["rev"][:7] if sources.HEX40.fullmatch(s["rev"])
+             else s["rev"] for s in (a, b)]
     title = f"{a['source']}: {names[0]} → {names[1]}" + (f" · {path}" if path else "")
     patch = found["patch"]
     if patch is not None:
@@ -168,6 +174,37 @@ def routes(ctx) -> list:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
 
     @ctx.api
+    async def read_git(request):
+        """History, one commit's changes, a whole file, or the file names of one revision."""
+        from . import gitview, show  # both import this module
+
+        _, project, _ = ctx.open_project(request)
+        name, what = request.path_params["name"], request.path_params["what"]
+        params = request.query_params
+        rev, path = params.get("rev", "")[:250], params.get("path", "")[:2000]
+        number = params.get("from" if what == "file" else "skip", "0")
+        number = int(number) if number.isascii() and number.isdigit() and len(number) < 9 else 0
+        if "\0" in path:
+            raise ctx.ApiError(400, "path 가 올바르지 않습니다.")
+
+        def read() -> dict:
+            if what == "log":
+                return gitview.log(project, name, rev, path, number)
+            if what == "file":
+                return gitview.code(project, name, path, rev, number or 1)
+            if what == "commit":
+                return show.commit_item(project, name, rev, path, show.Budget())
+            entry, root, own = gitview.root_of(project, name)
+            found = [p for p in gitview.paths(root, gitview.resolve_rev(root, rev))
+                     if not diffs.hidden(p, entry, own)]
+            return {"paths": found[:gitview.MAX_PATHS], "more": max(0, len(found) - gitview.MAX_PATHS)}
+
+        try:
+            return await ctx.blocking(read)
+        except diffs.DiffError as exc:
+            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
+
+    @ctx.api
     async def fetch_git(request):
         _, project, hub = ctx.open_project(request)
         branch = ctx.string(await ctx.body(request), "branch", 200)
@@ -201,4 +238,5 @@ def routes(ctx) -> list:
     ctx.extra_hooks.append(attach)
     return [Route(ctx.base + "/diff", compare, methods=["POST"]),
             Route(ctx.base + "/sources/{name}/git", show_git, methods=["GET"]),
-            Route(ctx.base + "/sources/{name}/git/fetch", fetch_git, methods=["POST"])]
+            Route(ctx.base + "/sources/{name}/git/fetch", fetch_git, methods=["POST"]),
+            Route(ctx.base + "/sources/{name}/git/{what:str}", read_git, methods=["GET"])]

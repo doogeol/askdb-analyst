@@ -1,8 +1,9 @@
 // 질문: one thread of question/answer blocks, each answer carrying its own evidence, the answer in
 // the making with its expected time, and a composer that is never re-created (design §5, §8).
+import { diagramNode } from "./wikidiagram.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
-  when, floatingOpen, summary, openPopover } from "./ui.js";
+  when, floatingOpen, summary, openPopover, scopeList } from "./ui.js";
 import { renderText } from "./markdown.js";
 import { deckViewer } from "./slides.js";
 import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
@@ -44,9 +45,9 @@ const PHASES = [["queued", "대기"], ["starting", "준비"], ["model", "모델 
 
 // Chat attachments (design §10). The types are uploads.ACCEPTED (tests/test_attach.py compares);
 // a name without an extension is left to the server, which reads it.
-const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp cs cshtml css csv cxx dart docx erl ex exs "
+const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp cs cshtml css csv cxx dart docx eml erl ex exs "
   + "f90 go gradle graphql groovy h hh hpp html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
-  + "mjs mk mm ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
+  + "mjs mk mm msg ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
   + "swift tf toml ts tsv tsx txt vb vue xlsx xml yaml yml"
   + " png jpg jpeg gif webp bmp mp4 m4v webm").split(" ");  // photos and videos (design 0.7b §2.1)
 const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
@@ -61,7 +62,7 @@ const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준�
 let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
-let scopeButton, categories = [];  // of the open project, for the scope chip
+let scopeButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
 let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
 let pending = null, ticking = null;
@@ -185,6 +186,7 @@ export function reset() {
   working.clear();
   estimates.clear();
   categories = [];
+  sourceNames = [];
   models.reset();
   shownCid = null;
   input.value = "";
@@ -457,6 +459,7 @@ async function loadCategories() {
     const data = await app.api(`${app.base(id)}/categories`);
     if (id !== app.state.id) return;
     categories = data.categories;
+    sourceNames = [...data.names, ...(data.wiki ? ["wiki"] : [])];
   } catch {
     return;  // the chip stays as it was; a lost connection has its own banner
   }
@@ -466,21 +469,27 @@ async function loadCategories() {
 // A conversation not yet made keeps its choice in the tab until it exists.
 const scopeOf = (cid) => peek(cid)?.scope ?? (isReal(cid) ? node()?.scope : null) ?? [];
 
+// A choice is a category id ("k…") or "s:" and the name of a source.
+function scopeName(id, full) {
+  if (id.startsWith("s:")) return id === "s:wiki" ? "위키" : id.slice(2);
+  const found = categories.find((c) => c.id === id);
+  return (full ? found?.path : found?.name) ?? "삭제된 분류";
+}
+
 // Updates the chip; false only where there is no conversation. The chip stays in its place whatever the state, so that the
-// row of controls never shifts: while an answer is made, or when there is no category to choose, it is aria-disabled.
+// row of controls never shifts: while an answer is made, or when there is nothing to choose, it is aria-disabled.
 function paintScope() {
   const { cid, deleted } = app.state;
   if (!cid || deleted) return false;
   const ids = scopeOf(cid);
-  const found = ids.map((id) => categories.find((c) => c.id === id));
-  const first = found[0]?.name ?? "삭제된 분류";
+  const first = ids.length ? scopeName(ids[0]) : "";
   const text = !ids.length ? "전체" : ids.length > 1 ? `${first} 외 ${ids.length - 1}` : first;
-  const label = ids.length ? `질문 범위: ${found.map((c) => c?.path ?? "삭제된 분류").join(", ")}` : "질문 범위: 전체";
+  const label = ids.length ? `질문 범위: ${ids.map((id) => scopeName(id, true)).join(", ")}` : "질문 범위: 전체";
   const span = scopeButton.querySelector(".cb-val");
   if (span.textContent !== text) span.textContent = text;
   scopeButton.classList.toggle("narrowed", ids.length > 0);
   const why = runningItem() ? "답변 중에는 범위를 바꿀 수 없습니다"
-    : !categories.length && !ids.length ? "나눠 둔 분류가 없어 전체 자료에서 찾습니다" : "";
+    : !categories.length && !sourceNames.length && !ids.length ? "고를 자료가 없습니다" : "";
   if (why) scopeButton.setAttribute("aria-disabled", "true");
   else scopeButton.removeAttribute("aria-disabled");
   scopeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
@@ -527,30 +536,15 @@ async function scopeDialog() {
   const { cid, id: project } = app.state;
   await loadCategories();
   if (app.state.cid !== cid || app.state.id !== project) return;
-  const chosen = new Set(scopeOf(cid));
-  const boxes = [];
-  const rows = (parent, depth) => categories.filter((c) => (c.parent ?? null) === parent).flatMap((c) => {
-    const box = h("input", { type: "checkbox", value: c.id, checked: chosen.has(c.id) });
-    boxes.push(box);
-    return [h("label", { class: `check scope-d${Math.min(depth, 2)}` }, box, h("span", null, c.name)),
-      ...rows(c.id, depth + 1)];
-  });
-  const tree = rows(null, 0);
-  const all = h("input", { type: "checkbox", checked: !boxes.some((box) => box.checked) });
-  all.addEventListener("change", () => {
-    for (const box of boxes) box.checked = false;
-    all.checked = true;
-  });
-  for (const box of boxes) box.addEventListener("change", () => { all.checked = !boxes.some((b) => b.checked); });
+  const picker = scopeList(categories, sourceNames, scopeOf(cid));
   const ok = h("button", { type: "submit", class: "btn primary" }, "적용");
   const dialog = openDialog({
     title: "질문 범위",
-    body: [h("div", { class: "scope-list", role: "group", "aria-label": "분류" },
-      h("label", { class: "check" }, all, h("span", null, "전체")), tree),
-    h("p", { class: "help" }, "범위는 안내입니다. 모델이 다른 자료를 볼 수도 있습니다.")],
+    body: [...picker.nodes,
+    h("p", { class: "help" }, "고르면 모델의 조회와 문서 검색에는 고른 자료만 보입니다. 앞선 대화 내용은 그대로 전해집니다.")],
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
-      const ids = boxes.filter((box) => box.checked).map((box) => box.value);
+      const ids = picker.ids();
       if (cid === "new") app.tabs.cache(cid).scope = ids;
       else {
         try {
@@ -864,6 +858,7 @@ function context(cid, entry) {
   return {
     codeBlock: (text, { lang }) => codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }),
     htmlPreview: (code, index) => previewCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`),
+    diagram: (code) => diagramNode(app, code),
     // Only a block the server found safe is drawn; any other stays a code block.
     svgPreview: (code, index) => (entry.svgs || []).includes(index)
       ? previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" })

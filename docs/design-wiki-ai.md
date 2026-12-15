@@ -656,3 +656,27 @@ Sections 4.2 and "closing forgets the proposal" (§4) are replaced by this.
   버리기`; `×` keeps it. `적용` goes to the note first. If the text changed since, `적용` is off (only the trailing
   line breaks and a renamed `# title` line are carried over); a deleted note likewise. §4.4 is otherwise unchanged:
   nothing is written until the person presses `저장`.
+
+## Added 2026-12-15: model, source scope, reference notes
+
+Nothing chosen: the request and the prompt are as before.
+
+- **Model and effort**: the chat's catalog; a model without a passed connection test cannot be chosen (the server
+  checks as for a conversation). Remembered in this browser (`aiModel`); "현재 설정" follows the settings.
+- **자료 범위**: the chat's picker. Evidence is searched in the narrowed warehouse copy (`scoped`), which holds only the
+  chosen sources; the model has no data tool. The request, the text to change and the reference notes are sent whatever
+  the scope. No scope applies when evidence is off.
+- **참고 노트**: up to 30 notes, 60,000 characters together, secrets masked, askdb's marker lines left out. Read only.
+  A new page may be asked for from them with an empty request. Outside addresses in them are still "new" to
+  `clean_body`, so a copied link arrives as code text with the usual notice.
+
+## Added 2026-12-15: weak or slow models ("AI 답을 받지 못함")
+
+- A model with tools that answers in text is read (`complete(loose=True)`), only when its run ended well.
+- Empty, thought only, tool calls only, or a reply without the head form: asked once more with a stricter line. If the
+  second is no better, the first usable one is shown with a notice; with none, it says so and what to do.
+- A reply cut at the output limit is asked to be continued once. It is joined only when the continuation repeats the
+  end of the first part and finishes with `⟪끝⟫`; otherwise nothing is proposed.
+- No time limit of askdb's own (SDK and the direct connection's OpenCode limits are switched off).
+  `ASKDB_CLI_TIMEOUT`, when set, is named in the message. A run that said an error and then nothing for 60 s is ended.
+- The reason is in the toast, the indicator, the tree mark and the dialog.

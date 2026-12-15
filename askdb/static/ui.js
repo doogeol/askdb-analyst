@@ -1061,3 +1061,43 @@ export function splitter(element, { min = 220, max = 480, reset = () => 280, rea
   });
   element.addEventListener("dblclick", () => commit(set(reset())));
 }
+
+// --- a scope: categories and sources to narrow to (the chat's 질문 범위, the wiki's 자료 범위) --------------------
+
+// A choice is a category id ("k…") or "s:" and the name of a source.
+export function scopeList(categories, sourceNames, scope, { onchange } = {}) {
+  const chosen = new Set(scope);
+  const boxes = [];
+  const row = (value, name, depth = 0) => {
+    const box = h("input", { type: "checkbox", value, checked: chosen.has(value) });
+    boxes.push(box);
+    return h("label", { class: `check scope-d${Math.min(depth, 2)}` }, box, h("span", null, name));
+  };
+  const rows = (parent, depth) => categories.filter((c) => (c.parent ?? null) === parent)
+    .flatMap((c) => [row(c.id, c.name, depth), ...rows(c.id, depth + 1)]);
+  const group = (title, items) => items.length ? [h("div", { class: "scope-head" }, title), ...items] : [];
+  const listed = [...group("자료", sourceNames.map((name) => row(`s:${name}`, name === "wiki" ? "위키" : name))),
+    ...group("분류", rows(null, 0))];
+  const ids = () => boxes.filter((box) => box.checked).map((box) => box.value);
+  const all = h("input", { type: "checkbox", checked: !boxes.some((box) => box.checked) });
+  const changed = () => onchange?.(ids());
+  all.addEventListener("change", () => {
+    for (const box of boxes) box.checked = false;
+    all.checked = true;
+    changed();
+  });
+  for (const box of boxes) {
+    box.addEventListener("change", () => { all.checked = !boxes.some((b) => b.checked); changed(); });
+  }
+  const search = boxes.length > 8 && h("input", { type: "search", class: "input", placeholder: "이름으로 찾기",
+    "aria-label": "범위 이름으로 찾기", autocomplete: "off" });
+  if (search) {
+    search.addEventListener("input", () => {
+      const wanted = search.value.trim().toLowerCase();
+      for (const box of boxes) box.parentElement.hidden = !box.parentElement.textContent.toLowerCase().includes(wanted);
+    });
+    search.addEventListener("keydown", (e) => { if (e.key === "Enter") e.preventDefault(); });
+  }
+  return { nodes: [search, h("div", { class: "scope-list", role: "group", "aria-label": "범위" },
+    h("label", { class: "check" }, all, h("span", null, "전체")), listed)], ids };
+}

@@ -11,6 +11,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from askdb import autosync, backends, sources, uploads, web
+from askdb import extract
 from askdb.config import Project
 from askdb.model import sync
 
@@ -199,7 +200,7 @@ def test_the_chat_refuses_zip_and_folders(tmp_path):
                 ("..\\a.py", b"x = 1\n", {}, "폴더는 자료 추가에서 등록하세요"),
                 (".env", b"A=1\n", {}, uploads.SECRET),
                 ("a.exe", b"MZ", {}, uploads.UNSUPPORTED),
-                ("a.pdf", b"not a pdf", {}, uploads.MISMATCH)]:
+                ("a.pdf", b"not a pdf", {}, extract.ENCRYPTED)]:
             reply = attach(c, name, data, **headers)
             assert reply.status_code == 201, name
             assert reply.json() == {"stored": [], "refused": [{"path": name, "reason": reason}]}, name

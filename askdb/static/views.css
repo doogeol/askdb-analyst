@@ -204,6 +204,8 @@
 .block{display:flex;flex-direction:column;gap:var(--sp-3);border-top:1px solid var(--line);padding-top:var(--sp-4)}
 .set-card h3{font:var(--f-title)}
 .steplist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border-block:1px solid var(--line);font:var(--f-ui)}
+.steplist.allmodels{max-height:min(50vh,420px);overflow:auto}
+.at-once{width:auto}
 .steplist li{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) 0;border-top:1px solid var(--line)}
 .steplist li:first-child{border-top:0}
 .steplist .line{display:flex;align-items:center;gap:var(--sp-3)}

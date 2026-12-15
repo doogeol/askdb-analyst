@@ -14,10 +14,10 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, wiki, wiki_ai
+from . import agent, apps, backends, chats, web_cats, wiki, wiki_ai
 
 STOPPED = "중지했습니다."
-KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone")
+KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "scope")
 GONE = 20  # how many forgotten jobs are remembered, so that a window holding one knows it was not lost
 
 
@@ -62,13 +62,51 @@ def routes(ctx) -> list:
         finally:
             state["running"] = False
 
+    async def picked(choice, ai: dict, settings: dict, data: dict):
+        """The request's own model and level over the current setting, as a conversation's (web.effective)."""
+        model, effort = data.get("model") or None, data.get("effort") or None
+        if not (model or effort) or backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS:
+            return choice, ai
+        cat = await backends.catalog()
+        problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
+        if problem:
+            raise ctx.ApiError(400, problem, "bad_choice")
+        chosen = backends.Choice(choice.backend, model or choice.model, choice.source, effort)
+        if chosen.model != choice.model:  # its own connection test
+            ai = await ctx.blocking(backends.status_of, settings, chosen)
+            if not ai["ready"] and ai["reason"] == backends.NO_PROOF:
+                ai = {**ai, "reason": f"{chosen.model} 모델은 연결 테스트를 통과하지 않았습니다. "
+                                      "이 모델로 연결 테스트를 먼저 실행하세요."}
+        return chosen, ai
+
+    def narrowed(project, data: dict) -> dict:
+        scope = data.get("scope")
+        if not scope or data.get("evidence", data.get("mode") == "new") is not True:
+            return {}
+        if not (isinstance(scope, list) and len(scope) <= chats.MAX_SCOPE and all(
+                isinstance(x, str) and (chats.CATEGORY.fullmatch(x) or chats.PICKED.fullmatch(x)) for x in scope)):
+            raise ctx.ApiError(400, f"범위는 분류·자료 {chats.MAX_SCOPE}개까지입니다.", "bad_request")
+        try:
+            only, labels = web_cats.resolve_scope(project, scope)
+        except LookupError as exc:
+            raise ctx.ApiError(409, str(exc), "empty_scope") from None
+        return {"only": only, "labels": labels}
+
+    @ctx.api
+    async def list_notes(request):
+        _, project, _ = ctx.open_project(request)
+        return {"notes": await ctx.blocking(wiki_ai.notes, project), "limit": wiki_ai.MAX_REFS,
+                "most": wiki_ai.MAX_REF_NOTES}
+
     @ctx.api
     async def start(request):
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
-        given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence")
+        given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence", "refs")
                  if name in data}
-        _, choice, ai = await ctx.blocking(backends.current)
+        settings, choice, ai = await ctx.blocking(backends.current)
+        choice, ai = await picked(choice, ai, settings, data)
+        given.update(await ctx.blocking(narrowed, project, data))
         try:
             asked = await ctx.blocking(wiki_ai.check, project, given)  # a bad request never shows as a job
         except wiki.WikiError as exc:
@@ -89,6 +127,8 @@ def routes(ctx) -> list:
                  "result": None, "error": None, "code": None, "task": None, "cancelled": False,
                  "mode": asked["mode"], "path": asked["path"], "title": asked["title"], "ask": asked["ask"],
                  "folder": data.get("folder") if isinstance(data.get("folder"), str) else "",
+                 "refs": [r["path"] for r in asked["refs"]],
+                 "scope": data.get("scope") if "only" in given else None,
                  "gone": forgotten(hub.assist)}
         hub.assist = state
         task = state["task"] = asyncio.create_task(execute(project, hub, state, choice, given))
@@ -120,4 +160,4 @@ def routes(ctx) -> list:
 
     base = ctx.base + "/wiki/ai"
     return [Route(path, handler, methods=[method]) for method, path, handler in (
-        ("POST", base, start), ("GET", base, show), ("POST", base + "/cancel", cancel))]
+        ("GET", base + "/notes", list_notes), ("POST", base, start), ("GET", base, show), ("POST", base + "/cancel", cancel))]

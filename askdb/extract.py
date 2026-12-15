@@ -5,6 +5,7 @@ disk and nothing inside a file is run. pypdf and olefile are optional and import
 """
 from __future__ import annotations
 
+import codecs
 import html
 import importlib
 import logging
@@ -26,9 +27,8 @@ MAX_CHARS = 5_000_000  # text kept per document
 MAX_ENTRIES, MAX_SECTIONS, MAX_PAGES, MAX_DEPTH = 10_000, 1000, 2000, 20
 TIMEOUT = 60.0  # seconds per file, checked between pages, sections and paragraphs
 CUT = "본문 잘림"
-LOCKED = "암호가 걸린 문서입니다"
-LOCKED_PDF = "암호가 걸린 PDF입니다"
-LOCKED_HWP = "암호나 DRM이 걸린 한글 문서입니다"
+ENCRYPTED = "암호화(DRM 또는 비밀번호)되어 건너뜀"
+LOCKED = LOCKED_PDF = LOCKED_HWP = ENCRYPTED
 NOT_HWP = "한글(hwp) 형식이 아닙니다"
 TAG = re.compile(r"(/?)(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)")
 UNMAPPED = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f-�]")
@@ -51,6 +51,102 @@ def deadline():
             raise Unreadable(f"시간 초과({TIMEOUT:g}초)")
 
     return check
+
+
+OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+# First bytes of other well known formats: a file renamed from one of these is not an encrypted one.
+KNOWN = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", OLE, b"%PDF", b"MZ", b"\x7fELF", b"\x89PNG",
+         b"\xff\xd8\xff", b"GIF8", b"\x1f\x8b")
+BOMS = (b"\xff\xfe", b"\xfe\xff")
+ZIP_BASED = {".docx", ".docm", ".pptx", ".pptm", ".xlsx", ".xlsm", ".hwpx"}
+LEGACY = {".doc", ".xls", ".ppt", ".hwp", ".msg"}
+SQLITE = {".sqlite", ".sqlite3", ".db"}
+PACKAGE_MARK = "EncryptedPackage".encode("utf-16-le")
+PROBE = 65536
+TEXTUAL: set[str] = set()  # filled by ingest, which knows the text extensions
+
+
+def binary(head: bytes) -> bool:
+    """Bytes that are no text in UTF-8, UTF-16 or CP949. A few stray bytes are not enough."""
+    if head.startswith(BOMS):
+        return False
+    if b"\0" in head:
+        return True
+    for encoding in ("utf-8", "cp949"):
+        try:
+            codecs.getincrementaldecoder(encoding)().decode(head)  # a character cut at the end is fine
+            return False
+        except UnicodeDecodeError:
+            pass
+    text = head.decode("utf-8", "replace")
+    odd = sum(c == "\ufffd" or c < " " and c not in "\t\n\r\f\x1b" for c in text)
+    return odd > max(8, len(text) * 0.1)
+
+
+def holds(path: Path, mark: bytes) -> bool:
+    """Whether the first MAX_BYTES of a file contain `mark`."""
+    tail, left = b"", MAX_BYTES
+    with path.open("rb") as handle:
+        while left > 0 and (piece := handle.read(1 << 20)):
+            if mark in tail + piece:
+                return True
+            tail, left = piece[-len(mark):], left - len(piece)
+    return False
+
+
+def legacy_locked(path: Path, suffix: str) -> bool:
+    """Password protection that a .doc, .xls or .ppt records inside itself."""
+    try:
+        import olefile
+
+        with olefile.OleFileIO(str(path)) as ole:
+            if suffix == ".doc" and ole.exists("WordDocument"):
+                head = ole.openstream("WordDocument").read(12)
+                return len(head) == 12 and bool(head[11] & 1)  # fEncrypted of the FIB
+            if suffix == ".ppt":
+                return ole.exists("EncryptedSummary")
+            if suffix == ".xls" and ole.exists("Workbook"):
+                data, at = ole.openstream("Workbook").read(PROBE), 0
+                for _ in range(100):  # FILEPASS is among the first records
+                    if data[at:at + 2] == b"\x2f\x00":
+                        return True
+                    at += 4 + int.from_bytes(data[at + 2:at + 4], "little")
+    except Exception:  # no olefile, or damaged: the reader of the file reports it
+        pass
+    return False
+
+
+def locked(path: Path, suffix: str) -> str | None:
+    """ENCRYPTED when a file of this extension is encrypted (DRM or password), judged before any
+    parsing. Company DRM headers are not known, so the main rule is that the first bytes do not
+    fit the extension. Nothing is ever decrypted."""
+    with path.open("rb") as handle:
+        head = handle.read(PROBE)
+    if not head:
+        return None
+    if suffix in ZIP_BASED:
+        if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    return ENCRYPTED if any(i.flag_bits & 1 for i in archive.infolist()) else None
+            except Exception:  # damaged: its reader says so
+                return None
+        if head.startswith(OLE):  # an encrypted Office file, or an old one under a new name
+            return ENCRYPTED if holds(path, PACKAGE_MARK) else None
+        return None if head.startswith(KNOWN) else ENCRYPTED
+    if suffix in LEGACY:
+        if head.startswith(OLE):
+            return ENCRYPTED if holds(path, PACKAGE_MARK) or legacy_locked(path, suffix) else None
+        # Old extensions often hold text: HTML or XML exports, RTF, HWP 3.
+        plain = head.startswith((*KNOWN, b"{\\rtf", b"HWP Document File")) or not binary(head)
+        return None if plain else ENCRYPTED
+    if suffix == ".pdf":
+        return None if b"%PDF-" in head[:1029] or head.startswith(KNOWN) else ENCRYPTED
+    if suffix == ".parquet":
+        return None if head.startswith((b"PAR1", *KNOWN)) else ENCRYPTED
+    if suffix in SQLITE:
+        return None if head.startswith((b"SQLite format 3\0", *KNOWN)) else ENCRYPTED
+    return ENCRYPTED if suffix in TEXTUAL and not head.startswith(KNOWN) and binary(head) else None
 
 
 def tags(xml: str):

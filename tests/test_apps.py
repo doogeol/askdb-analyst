@@ -96,9 +96,6 @@ def claude(tmp_path, monkeypatch):
 
 @pytest.fixture
 def codex(tmp_path, monkeypatch):
-    # The real program cannot be limited to askdb's tools, so the connection is refused (the tests of that
-    # are below). Everything under the refusal is still tested with the stand-in.
-    monkeypatch.setattr(cli_codex, "UNPROVEN", None)
     return install(cli_codex, "fake_codex.py", tmp_path, monkeypatch)
 
 
@@ -174,7 +171,7 @@ def test_codex_arguments(tmp_path):
         "mcp_servers.askdb.enabled_tools": '["run_sql", "report"]',
         "mcp_servers.askdb.default_tools_approval_mode": '"approve"',
         "mcp_servers.askdb.startup_timeout_sec": "30", "mcp_servers.askdb.tool_timeout_sec": "600",
-        "model_reasoning_effort": '"low"'}
+        "model_reasoning_effort": '"low"', "model_catalog_json": json.dumps(str(tmp_path / "models.json"))}
     assert argv[-1] == "-" and argv[argv.index("--model") + 1] == "gpt-x"
     assert not any("dangerously" in a or "approve-for-me" in a for a in argv)
     # a background program that would outlive a stopped run, and tool servers a skill asks for, stay off
@@ -241,7 +238,8 @@ def test_claude_sign_in_report_of_a_real_program_that_is_not_signed_in():
     assert cli_claude.parse_login(1, report) == cli_claude.parse_login(0, report) == "none"
 
 
-def test_codex_is_not_run_while_its_tools_cannot_be_limited(tmp_path, monkeypatch, shop):
+def test_an_app_marked_unproven_is_not_run(tmp_path, monkeypatch, shop):
+    monkeypatch.setattr(cli_codex, "UNPROVEN", "이 앱은 다른 도구를 줍니다.")
     app = install(cli_codex, "fake_codex.py", tmp_path, monkeypatch)
     backends.update_settings({"backend": app.name})
     with pytest.raises(backends.BackendError, match="다른 도구"):
@@ -265,6 +263,104 @@ def test_an_earlier_pass_and_consent_do_not_open_codex(codex, shop, monkeypatch)
     with pytest.raises(backends.BackendError):
         codex.ask(shop)
     assert codex.runs() == []
+
+
+OFFERED = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "request_user_input"]
+
+
+def captured(tools=OFFERED, extra=(), flat=False, header=None, **change):
+    """The two requests of the check, in the shape codex-cli 0.174.0-alpha.17 sent them to a stand-in:
+    tools in an `additional_tools` item (gpt-6 models) or in `tools` (gpt-5.5), then the outputs."""
+    function = lambda name: {"type": "function", "name": name, "description": "", "parameters": {}}
+    ours = {"type": "namespace", "name": "mcp__askdb", "tools": [function("run_sql"), function("report")]}
+    listed = [function(n) for n in tools]
+    offered = ([*listed, ours] if flat else [{"type": "namespace", "name": "functions", "tools": listed}, ours])
+    offered += extra
+    body = {"model": "m", "input": [{"type": "message", "role": "user", "content": []}], "stream": True}
+    if flat:
+        body["tools"] = offered
+    else:
+        body["input"].insert(0, {"type": "additional_tools", "role": "developer", "tools": offered})
+    outputs = [{"type": "function_call_output", "call_id": "askdb0", "output": '{"resources":[]}'},
+               {"type": "function_call_output", "call_id": "askdb1", "output": '{"resourceTemplates":[]}'}]
+    headers = ("content-type", "originator", "x-codex-turn-metadata", *([header] if header else []))
+    second = {**body, "input": [*body["input"], *outputs], **change}
+    return [(headers, json.dumps(body).encode()), (headers, json.dumps(second).encode())]
+
+
+def test_codex_resource_readers_do_not_end_a_run(codex, shop):
+    """As a real run printed the call: the program itself is named as the server."""
+    line = ('{"type":"item.started","item":{"id":"item_2","type":"mcp_tool_call","server":"codex",'
+            '"tool":"list_mcp_resources","arguments":{},"result":null,"error":null,"status":"in_progress"}}')
+    assert cli_codex.parse_event(line)["tools"][0] in cli_codex.HARMLESS
+    codex.ready()
+    codex.mode("lists-resources")
+    codex.ask(shop)
+    assert backends.current()[2]["ready"]
+
+
+def test_codex_offered_tools_are_judged():
+    assert cli_codex.judge(captured()) is None and cli_codex.judge(captured(flat=True)) is None
+    # the two ways the real program offered more, and other things that could run, edit, reach or start
+    for extra in ({"type": "tool_search", "execution": "client"}, {"type": "web_search"},
+                  {"type": "custom", "name": "exec"}, {"type": "function", "name": "apply_patch"},
+                  {"type": "namespace", "name": "collaboration", "tools": [{"type": "function", "name": "spawn"}]},
+                  {"type": "namespace", "name": "mcp__mine", "tools": [{"type": "function", "name": "run_sql"}]}):
+        for flat in (False, True):
+            assert "허용하지 않은" in cli_codex.judge(captured(extra=[extra], flat=flat)), extra
+    assert cli_codex.judge(captured(header="authorization")) and cli_codex.judge(captured(header="chatgpt-account-id"))
+    assert cli_codex.judge(captured(more_tools=[]))  # a key no version sent before
+    assert cli_codex.judge(captured(input=[{"type": "new_thing"}]))
+    assert cli_codex.judge(captured(input=[]))  # nothing came back from the resource readers
+    assert cli_codex.judge(captured()[:1]) and cli_codex.judge([((), b"\x28\xb5")]) and cli_codex.judge([])
+
+
+def test_codex_catalog_loses_what_gives_more_tools():
+    real = {"slug": "gpt-6.2-sol", "tool_mode": "code_mode_only", "multi_agent_version": "v2",
+            "apply_patch_tool_type": "freeform", "shell_type": "unified_exec", "supports_search_tool": True,
+            "experimental_supported_tools": ["request_user_input_async", "clock"]}
+    made = json.loads(cli_codex.restrict_catalog("WARNING: x\n" + json.dumps({"models": [real]})))["models"][0]
+    assert made == {"slug": "gpt-6.2-sol", "shell_type": "unified_exec", "supports_search_tool": False,
+                    "experimental_supported_tools": []}
+    for text in ("", "no", "{}", '{"models": []}', '{"models": [1]}', '{"models": {"a": 1}}'):
+        assert cli_codex.restrict_catalog(text) is None, text
+
+
+@pytest.mark.parametrize("mode", ["offers-exec", "offers-tool-search", "offers-web", "offers-agent",
+                                  "has-resources", "sends-key", "no-request"])
+def test_codex_that_offers_more_is_refused_before_any_question(codex, shop, mode):
+    codex.mode(mode)
+    codex.consent()
+    result = codex.prove()
+    assert not result["ok"] and states(result) == ["ok", "skip", "skip", "fail"], result
+    assert codex.runs() == []  # only the stand-in heard anything
+    assert backends.load_settings()[0]["proofs"][-1]["failed"] == ["P4"]
+
+
+def test_codex_test_and_question_use_the_reduced_catalog(codex, shop):
+    codex.ready()
+    codex.ask(shop)
+    runs = [c for c in codex.calls() if c["argv"][:1] == ["exec"] and "--json" in c["argv"]]
+    assert [bool(c.get("checking")) for c in runs] == [True, False, False]
+    assert all(any(a.startswith("model_catalog_json=") for a in c["argv"]) for c in runs)
+    assert all(("askdbcheck" in " ".join(c["argv"])) == bool(c.get("checking")) for c in runs)
+
+
+def test_codex_without_a_readable_catalog_is_refused(codex):
+    codex.mode("bad-catalog")
+    codex.consent()
+    result = codex.prove()
+    assert states(result) == ["ok", "skip", "skip", "fail"] and codex.runs() == []
+
+
+def test_codex_checks_the_offered_tools_again_in_a_new_process(codex, shop):
+    codex.ready()
+    backends.forget()  # as after a restart: the pass is on file, the catalog is read anew
+    codex.mode("offers-exec")
+    codex.log.unlink()
+    with pytest.raises(backends.BackendError):
+        codex.ask(shop)
+    assert codex.runs() == [] and not backends.current()[2]["ready"]
 
 
 def test_codex_without_a_shell_switch_is_refused(codex):

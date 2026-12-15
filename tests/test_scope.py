@@ -166,9 +166,8 @@ def test_the_note_stands_before_the_question(fake_cli, project, mode, golden):
 
 def test_scope_note_text():
     assert agent.scope_note(["a", "o'b"], ["제품 / 백엔드", "규정"]) == (
-        "[질문 범위] 사용자가 이 질문을 분류 제품 / 백엔드, 규정 의 자료로 한정했다. 자료(source) 이름: a, o'b. "
-        "표는 agents.tables 의 source 가 이 중 하나인 것만 쓰고, 문서는 docs.search·docs.chunks 결과를 source 로 "
-        "좁힌다. 범위 밖 자료가 꼭 필요하면 쓰되 답에 밝힌다.")
+        "[질문 범위] 사용자가 이 질문을 제품 / 백엔드, 규정 의 자료로 한정했다. 자료(source) 이름: a, o'b. "
+        "도구의 웨어하우스에는 이 자료의 표와 문서만 있다. 답에 범위 밖 자료가 필요하면 지어내지 말고 그렇다고 답한다.")
 
 
 def test_search_is_limited_to_the_sources(two):

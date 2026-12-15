@@ -4,6 +4,7 @@ import { h, icon, fill, btn, busy, callout, copyText, emptyState, errorCallout, 
 import { langOf } from "./code.js";
 import { segHead } from "./sources.js";
 
+import * as gitview from "./gitview.js";
 const CHUNK = 5000;  // rows drawn at a time
 const WORD_LIMIT = 500;  // longer lines are not compared word by word
 const HUNK = /^@@(?: -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@)?/;
@@ -369,13 +370,32 @@ export function answer(item, key) {
   const drawn = new Map();  // path + mode -> its drawing
   let selected = (files.find((f) => !f.hidden && patches.has(f.path)) || files[0])?.path ?? null;
   let wanted = "unified", problem = null;
+  const failed = new Map(), asking = new Set();
+  // A file the answer did not carry is asked for when it is chosen, so that every change can be read.
+  const fetchPatch = async (path) => {
+    if (asking.has(path)) return;
+    asking.add(path);
+    try {
+      const data = await app.api(`${app.base()}/diff`, "POST", { ...item.sides, context: 3, path });
+      patches.set(path, data.patch);
+    } catch (error) {
+      failed.set(path, error);
+    }
+    asking.delete(path);
+    box.repaint();
+  };
 
   const body = (file, patch, mode) => {
     if (!file) return callout("info", h("p", null, "바뀐 파일이 없습니다."));
     if (file.hidden) {
       return callout("info", h("p", null, `${typeof file.hidden === "string" ? file.hidden : "비밀값 파일"}: 내용을 보여 주지 않습니다.`));
     }
-    if (!patch) return callout("info", h("p", null, "이 파일의 변경은 여기에 싣지 않았습니다. 비교 화면에서 열어 보세요."));
+    if (!patch) {
+      if (item.by !== "git") return callout("info", h("p", null, "이 파일의 변경은 여기에 싣지 않았습니다. 비교 화면에서 열어 보세요."));
+      if (failed.has(file.path)) return errorCallout(failed.get(file.path));
+      fetchPatch(file.path);
+      return skeleton();
+    }
     const notes = [patch.note, patch.truncated && "너무 길어 앞부분만 표시합니다."].filter(Boolean)
       .map((note) => callout("info", h("p", null, note)));
     if (!patch.text) {
@@ -383,7 +403,7 @@ export function answer(item, key) {
     }
     const id = `${patch.path}\n${mode}`;
     if (!drawn.has(id)) {
-      drawn.set(id, view(patch, { mode, lang: patch.lang || langOf(patch.path), key: `${key}-${files.indexOf(file)}-${mode}` }));
+      drawn.set(id, view(patch, { mode, lang: langOf(patch.path) || patch.lang, key: `${key}-${files.indexOf(file)}-${mode}` }));
     }
     return [notes, drawn.get(id)];
   };
@@ -425,7 +445,7 @@ export function answer(item, key) {
     h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${f.added ?? 0}`), " ",
       h("span", { class: "minus" }, `−${f.deleted ?? 0}`)),
     f.hidden && h("span", { class: "dv-reason" }, typeof f.hidden === "string" ? f.hidden : "비밀값 파일")))));
-    const rest = [item.left > 0 && `나머지 ${item.left}개 파일`,
+    const rest = [item.left > 0 && `나머지 ${item.left}개 파일은 고르면 가져옵니다`,
       item.more > 0 && `목록에 없는 파일 ${item.more}개`].filter(Boolean);
     fill(box,
       provenance(CHIP_RESOLVED),
@@ -434,6 +454,7 @@ export function answer(item, key) {
         canSplit() && modeSeg(mode, `${key}-mode`, (value) => { wanted = value; box.repaint(); }),
         btn("복사", () => copyText(patch?.text || ""), { kind: "quiet small", glyph: "copy",
           attrs: { "data-key": `${key}-copy`, disabled: !patch?.text } })),
+      item.note && callout("info", h("p", null, item.note)),
       list,
       h("div", { class: "dv-abody" }, body(file, patch, mode)),
       problem && errorCallout(problem),
@@ -450,6 +471,7 @@ export function answer(item, key) {
 
 // --- the 비교 view -----------------------------------------------------------------------------
 
+let repoBox = null;
 let app, root, introBox, formBox, resultBox, headFor = "", asked = 0, turn = 0;
 let sides, context, gitSource, taken, result, error, pending, wantedMode, shown;
 const gitData = new Map();  // source -> {loading, error, refs, commits, remote, branches, stamp}
@@ -555,10 +577,11 @@ export function paint() {
   for (const [name, data] of gitData) if (data.stamp !== stamp()) gitData.delete(name);  // a sync brings commits
   introBox = h("div", { class: "dv-intro" });
   formBox = h("div", { class: "dv-formbox" });
+  repoBox = gitSources().length ? gitview.browser(app, gitSources()) : null;
   resultBox = h("div", { class: "dv-resultbox" });
   fill(root,
     segHead(app, "diff", "dv-seg"),
-    h("div", { class: "scroll dv-scroll", role: "region", "aria-label": "비교 내용", "data-scroll": "dv-view" }, app.state.project ? [introBox, formBox, resultBox] : skeleton()));
+    h("div", { class: "scroll dv-scroll", role: "region", "aria-label": "비교 내용", "data-scroll": "dv-view" }, app.state.project ? [introBox, formBox, repoBox, resultBox] : skeleton()));
   fill(introBox, intro());
   if (!app.state.project) return;
   drawForm();

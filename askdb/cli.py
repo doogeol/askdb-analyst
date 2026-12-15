@@ -530,6 +530,7 @@ def main(argv: list[str] | None = None) -> None:
     p = command("mcp", "MCP 서버(stdio) 실행")
     p.add_argument("--trace", metavar="FILE", help=argparse.SUPPRESS)
     p.add_argument("--hello", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--warehouse", metavar="FILE", help=argparse.SUPPRESS)
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
@@ -704,6 +705,10 @@ def main(argv: list[str] | None = None) -> None:
         trace = Path(args.trace).resolve() if args.trace else None
         if trace is not None and not trace.is_file():
             sys.exit("trace 파일이 없습니다")
+        if args.warehouse:  # a narrowed question: only the copy made for it
+            project.warehouse = Path(args.warehouse).resolve()
+            if not project.warehouse.is_file():
+                sys.exit("warehouse 파일이 없습니다")
         serve(project, trace, True) if args.hello else serve(project, trace)
     elif args.command == "eval":
         ok = evals.print_gold(project) if args.gold_only else evals.run(project, args.repeat)

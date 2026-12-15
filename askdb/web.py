@@ -36,7 +36,8 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, direct, extract,
+from . import scoped
+from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract,
                 location, md, osdep, repo_watch, review, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, web_evals, web_files, web_material,
@@ -585,6 +586,12 @@ async def answer(project: Project, question: str, history: list, choice: backend
         more["cite"] = True
     if images:  # already checked against what the connection takes
         more["images"] = images
+    if extra is not None and extra.only is not None:
+        # Every tool of this question reads a copy that holds only what was chosen.
+        project = await blocking(scoped.narrowed, project, extra.only)
+        scoped.FILE.set(project.warehouse)
+    else:
+        scoped.FILE.set(None)
     if choice.backend != "claude_api":  # the CLI starts the MCP server itself
         if followups:  # only a model without tools has to be told in words
             more["followups"] = True
@@ -653,6 +660,12 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
     except (Exception, SystemExit) as exc:
         error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
+        if found is None and error and error != STOPPED:  # no answer: what askdb can show itself
+            for hook in (h for h in hooks if getattr(h, "without_answer", False)):
+                try:
+                    ask.entry.update(await blocking(hook, project, hub, ask, None) or {})
+                except Exception:
+                    traceback.print_exc()
         seconds = 0.0 if clock is None else round(time.monotonic() - clock, 1)  # waiting not counted
         record(hub, ask, choice, found, error, seconds, None if error else digest)
 
@@ -744,9 +757,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     tickets: dict[str, float] = {}  # unused one-time sign-ins -> when they expire
     # The one connection test, shared by all projects.
     test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None,
-            "model": None}  # model: the one asked for, None for the saved default
+            "model": None, "all": None}  # model: the one asked for, None for the saved default
+    # "all": the test of every listed model, [{"id", "state", "step", "reason"}]
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
-    extra_hooks: list = [wiki_chat.extra_hook]
+    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook]
     # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
     answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook]
     # fn() -> list of activity entries (see `activity`), appended by the `web_*` modules.
@@ -1523,12 +1537,43 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             traceback.print_exc()
             test["error"] = f"내부 오류: {type(exc).__name__}"
 
+    async def run_all(choice: backends.Choice, items: list, at_once: int) -> None:
+        """The same test as for one model, for each listed one, a few at a time."""
+        slot = asyncio.Semaphore(at_once)
+
+        async def one(item: dict) -> None:
+            async with slot:
+                item["state"] = "run"
+
+                def told(steps: list) -> None:
+                    item["step"] = next((s["label"] for s in steps if s["state"] == "run"), item["step"])
+
+                try:
+                    result = await backends.prove(backends.Choice(choice.backend, item["id"], choice.source), told)
+                except backends.BackendError as exc:
+                    item.update(state="fail", reason=str(exc))
+                    return
+                except Exception as exc:
+                    traceback.print_exc()
+                    item.update(state="fail", reason=f"내부 오류: {type(exc).__name__}")
+                    return
+                failed = next((s for s in result["steps"] if s["state"] == "fail"), None)
+                reason = result.get("error") or (
+                    f"{failed['code']} {failed['label']}: {failed['hint'] or failed['detail']}" if failed else "")
+                item.update(state="ok" if result["ok"] else "fail", step="",
+                            reason="" if result["ok"] else reason or "연결 테스트를 통과하지 못했습니다.")
+
+        await asyncio.gather(*(one(item) for item in items))
+
     def test_ended(task: asyncio.Task) -> None:
         test["running"] = False
         if task.cancelled():
             test["error"] = "중지했습니다."
             test["steps"] = [{**step, "state": "skip"} if step["state"] in ("wait", "run") else step
                              for step in test["steps"]]
+            for item in test["all"] or []:
+                if item["state"] in ("wait", "run"):
+                    item.update(state="skip", step="")
 
     async def stop_test() -> None:
         test["task"].cancel()
@@ -1563,14 +1608,33 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(400, backends.CLI_ONLY)
         if model:  # this model only: the saved default stays as it is
             choice = backends.Choice(choice.backend, model, choice.source)
-        test.update(running=True, steps=[], result=None, report=None, error=None, model=model)
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None)
         test["task"] = asyncio.create_task(run_test(choice))
         test["task"].add_done_callback(test_ended)
         return {}, 202
 
     @api
+    async def start_test_all(request):
+        data = await body(request)
+        at_once = data.get("concurrency", 3)
+        if type(at_once) is not int or not 1 <= at_once <= 6:
+            raise ApiError(400, "concurrency: 1~6 사이의 정수여야 합니다.")
+        _, choice, _ = await blocking(backends.current)
+        if backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS:
+            raise ApiError(400, "OpenCode 연결에서만 전체 모델을 테스트할 수 있습니다.")
+        cat = await backends.catalog()
+        if not (cat["supported"] and cat["models"]):
+            raise ApiError(409, cat["error"] or cat["reason"] or "OpenCode가 알려 준 모델이 없습니다.", "no_models")
+        no_ask_and_no_test()  # no await from here to the task
+        items = [{"id": m["id"], "state": "wait", "step": "", "reason": ""} for m in cat["models"]]
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items)
+        test["task"] = asyncio.create_task(run_all(choice, items, at_once))
+        test["task"].add_done_callback(test_ended)
+        return {"total": len(items)}, 202
+
+    @api
     async def show_test(request):
-        return {key: test[key] for key in ("running", "steps", "result", "report", "error", "model")}
+        return {key: test[key] for key in ("running", "steps", "result", "report", "error", "model", "all")}
 
     @api
     async def make_diagnosis(request):
@@ -1653,7 +1717,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("GET", base + "/image-support", show_image_support),
         ("GET", base + "/chats/{cid}/images/{name}", show_picture),
         ("POST", "/api/settings/test", start_test), ("GET", "/api/settings/test", show_test),
-        ("POST", "/api/settings/test/cancel", cancel_test), ("POST", "/api/doctor", make_diagnosis),
+        ("POST", "/api/settings/test/cancel", cancel_test),
+        ("POST", "/api/settings/test/all", start_test_all), ("POST", "/api/doctor", make_diagnosis),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
         ("GET", base + "/review", show_review), ("POST", base + "/review/joins", review_join),

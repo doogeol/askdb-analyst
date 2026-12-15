@@ -2519,7 +2519,7 @@ function pageScope(text, title) {
 }
 
 async function askAI(ask = "") {
-  if (page?.data && assistAt(page.path) === "ready") { openJob(app.state.id); return; }
+  if (page?.data && ["ready", "failed"].includes(assistAt(page.path))) { openJob(app.state.id); return; }
   const wanted = page, turn = app.state.turn, found = page?.data;
   if (!found || !canEdit(found)) return;
   const gone = () => turn !== app.state.turn || page !== wanted || !wanted.data;

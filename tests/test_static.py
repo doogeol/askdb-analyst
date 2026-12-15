@@ -17,7 +17,7 @@ PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
 SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
-           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "cite.js", "models.js", "data.js", "repo.js",
+           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js"}
@@ -95,7 +95,7 @@ WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikime
                 "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js")
 
 
-@pytest.mark.parametrize("name", ["diff.js", "files.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
+@pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
                                   "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js"])
 def test_the_viewers_open_no_window_and_store_nothing(name):
     text = static_files()[name]  # they show file and diff text, which is data from outside

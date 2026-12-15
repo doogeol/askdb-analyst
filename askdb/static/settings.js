@@ -735,6 +735,38 @@ function stepRow(step) {
 
 let said = "";
 
+const atOnce = h("select", { class: "input at-once", "aria-label": "동시에 테스트할 모델 수", "data-key": "at-once" },
+  [1, 2, 3, 4, 5, 6].map((n) => h("option", { value: String(n), selected: n === 3 }, `${n}개씩`)));
+
+function modelRow(model) {
+  const glyph = model.state === "run" ? h("span", { class: "spin" }) : model.state === "ok" ? icon("tick")
+    : model.state === "fail" ? icon("x") : icon("ring");
+  return h("li", { class: model.state },
+    h("div", { class: "line" }, h("span", { class: "state", "aria-hidden": "true" }, glyph),
+      h("span", { class: "step-name" }, model.id, h("span", { class: "muted small" },
+        ` · ${STATE_WORDS[model.state]}${model.state === "run" && model.step ? ` (${model.step})` : ""}`))),
+    model.reason && h("p", { class: "small muted" }, model.reason));
+}
+
+async function startAll() {
+  saveError = null;
+  try {
+    if (dirty() && !await save()) return;
+    const listed = await app.api("/api/models?refresh=1");
+    const count = listed.models?.length || 0;
+    if (!count) throw new Error(listed.error || listed.reason || "OpenCode가 알려 준 모델이 없습니다.");
+    if (!await confirmDialog({ title: "전체 모델 테스트", ok: "테스트 시작",
+      text: `모델 ${count}개를 ${atOnce.value}개씩 테스트합니다. 모델마다 짧은 테스트 요청이 그 모델로 전송되며(연습용 데이터 사용), `
+        + "사용량이나 비용이 생길 수 있습니다." })) return;
+    await app.api("/api/settings/test/all", "POST", { concurrency: Number(atOnce.value) });
+    await poll();
+    app.schedule();
+  } catch (error) {
+    saveError = error;
+    paintFooter();
+  }
+}
+
 function paintTest() {
   if (!slots) return;
   const backend = data.backends.find((b) => b.id === draft.backend);
@@ -749,11 +781,13 @@ function paintTest() {
     : empty ? "주소와 모델 ID를 입력하고 저장하세요." : "";
   slots.test.className = "block";
   const running = testing();
+  const every = test?.all;
   const proof = proofOf(backend);
   const result = test?.result;
   const steps = test?.steps?.length ? test.steps : running ? (direct ? [...DIRECT_STEPS, ...STEPS] : STEPS).map(([code, label]) => ({ code, label, state: "wait" })) : [];
   const current = steps.find((s) => s.state === "run");
-  said = current ? `${current.label} 확인 중` : "";
+  const done = every?.filter((m) => m.state !== "wait" && m.state !== "run").length;
+  said = current ? `${current.label} 확인 중` : every && running ? `모델 ${every.length}개 중 ${done}개 확인` : "";
   const live = slots.test.querySelector(".live") || h("p", { class: "sr live", "aria-live": "polite" });
   const passed = !running && !connectionDirty() && proof?.ok;
   fill(slots.test,
@@ -768,11 +802,17 @@ function paintTest() {
         : btn("연결 테스트", (e) => busy(e.currentTarget, startTest), { attrs: {
           "data-key": "test", disabled: !!reason || !!modelError(), title: reason || null,
           "aria-describedby": reason ? "test-reason" : null } }),
+      !running && !backend.app && btn("전체 모델 테스트", (e) => busy(e.currentTarget, startAll), { attrs: {
+        "data-key": "test-all", disabled: !!reason || !!modelError(), title: reason || null } }),
+      !running && !backend.app && atOnce,
       reason && h("span", { class: "small muted", id: "test-reason" }, reason),
       unconsented && backend.supported && btn("전송 동의…", (e) => busy(e.currentTarget, consentNow),
         { kind: "small", attrs: { "data-key": "consent-open" } })),
     live,
     steps.length > 0 && h("ol", { class: "steplist" }, steps.map(stepRow)),
+    every && h("p", { class: "small" }, `모델 ${every.length}개 · 통과 ${every.filter((m) => m.state === "ok").length}`
+      + ` · 실패 ${every.filter((m) => m.state === "fail").length} · 남음 ${every.length - done}`),
+    every && h("ol", { class: "steplist allmodels" }, every.map(modelRow)),
     test?.error && callout("crit", h("p", { class: "message" }, test.error)),
     result?.error && callout("crit", h("p", { class: "message" }, result.error)),
     passed && callout("good", [h("p", null, "연결을 확인했습니다. 이제 질문할 수 있습니다."),

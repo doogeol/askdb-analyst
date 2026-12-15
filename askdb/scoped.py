@@ -1,0 +1,156 @@
+"""The warehouse of a narrowed question: a copy that holds only the chosen sources.
+
+Telling the model which sources to use does not stop it reading the others, so the query tools of a
+narrowed question are given a different file. What is not chosen is not in it. Anything whose source
+cannot be told (a hand-written model that is a table, a metric that no longer binds) is left out.
+"""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import copy
+import hashlib
+import json
+import os
+import shutil
+import time
+import uuid
+from pathlib import Path
+
+import duckdb
+
+from .config import Project
+
+# The file the tool servers of the question being asked must open; None for the whole warehouse.
+FILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("askdb_scoped", default=None)
+KEPT_FOR = 24 * 3600  # seconds an unused copy stays
+FORMAT = 2  # 2: the reuse caches are taken out (copies made before still held them)
+# askdb's own tables whose rows name their source.
+BY_SOURCE = ("docs.files", "docs.chunks", "docs.media", "agents.skipped", "agents.uploads",
+             "agents.wiki_sources", "agents.repo_state")
+
+
+def mcp_args() -> list[str]:
+    """What a tool server's command gets besides the project."""
+    found = FILE.get()
+    return [] if found is None else ["--warehouse", str(found)]
+
+
+def q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def lit(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def narrowed(project: Project, only: list[str]) -> Project:
+    """`project` with its warehouse replaced by the copy for `only`. Blocks. Raises rather than
+    ever handing back the whole warehouse."""
+    stat = project.warehouse.stat()
+    name = hashlib.sha256(json.dumps([FORMAT, stat.st_mtime_ns, stat.st_size, sorted(set(only))])
+                          .encode()).hexdigest()[:20]
+    folder = project.root / "scoped"  # outside every folder a backup takes
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{name}.duckdb"
+    for old in folder.iterdir():
+        with contextlib.suppress(OSError):
+            if old != target and time.time() - old.stat().st_mtime > KEPT_FOR:
+                old.unlink()
+    if target.is_file():
+        os.utime(target)
+    else:
+        making = folder / f"{name}.{uuid.uuid4().hex[:8]}.building"
+        try:
+            shutil.copyfile(project.warehouse, making)
+            _strip(making, set(only))
+            os.replace(making, target)
+        finally:
+            making.unlink(missing_ok=True)
+            making.with_name(making.name + ".wal").unlink(missing_ok=True)
+    scoped = copy.copy(project)
+    scoped.warehouse = target
+    return scoped
+
+
+def _strip(path: Path, only: set[str]) -> None:
+    from .model import IDF_SQL
+    from .repo_publish import COLUMNS
+
+    inside = ", ".join(map(lit, sorted(only))) or "''"
+    con = duckdb.connect(str(path), config={"enable_external_access": "false"})
+    try:
+        have = {f"{s}.{n}": kind for s, n, kind in con.execute(
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables").fetchall()}
+        with_source = {f"{s}.{n}" for s, n in con.execute(
+            "SELECT table_schema, table_name FROM information_schema.columns "
+            "WHERE column_name = 'source'").fetchall()}
+        listed = dict(con.execute("SELECT table_name, source FROM agents.tables").fetchall())
+        repo = set()
+        if "agents.repo_state" in have and con.execute("SELECT count(*) FROM agents.repo_state").fetchone()[0]:
+            repo = {f"{s}.{n}" for s in ("raw", "model") for n in COLUMNS} & set(have)
+
+        kept = set()
+        for table, source in listed.items():
+            if source in only:
+                kept |= {table, "raw." + table.partition(".")[2]}
+        kept |= repo
+
+        def drop(table: str) -> None:
+            schema, _, short = table.partition(".")
+            kind = "VIEW" if have.pop(table) == "VIEW" else "TABLE"
+            con.execute(f"DROP {kind} {q(schema)}.{q(short)}")
+
+        def binds(sql: str) -> bool:
+            try:
+                con.execute("EXPLAIN " + sql)
+                return True
+            except duckdb.Error:
+                return False
+
+        data = [t for t in have if not t.startswith(("agents.", "docs."))]
+        for table in [t for t in data if t not in kept and have[t] != "VIEW"]:
+            drop(table)
+        # A view over what is gone no longer binds. One with no source of its own that still does reads
+        # only what is left.
+        for table in [t for t in data if t in have and have[t] == "VIEW" and t not in repo]:
+            schema, _, short = table.partition(".")
+            if (table not in kept and listed.get(table) is not None) or not binds(
+                    f"SELECT * FROM {q(schema)}.{q(short)}"):
+                drop(table)
+
+        # The reuse caches hold every source's paths, notes and mail lists; a copy is never built from.
+        for table in ("agents.ingest_cache", "agents.join_cache"):
+            if table in have:
+                drop(table)
+        for table in BY_SOURCE:
+            if table in have and table in with_source:
+                con.execute(f"DELETE FROM {table} WHERE source IS NULL OR source NOT IN ({inside})")
+        for table in repo:
+            if table.startswith("raw.") and table in with_source:
+                con.execute(f"DELETE FROM {table} WHERE source NOT IN ({inside})")
+        if "raw.git_blobs" in repo:
+            con.execute("DELETE FROM raw.git_blobs WHERE blob_sha NOT IN "
+                        "(SELECT blob_sha FROM raw.git_files WHERE blob_sha IS NOT NULL)")
+        if "wiki" not in only and "agents.wiki_pages" in have:
+            con.execute("DELETE FROM agents.wiki_pages")
+        if "docs.terms" in have:
+            con.execute("DELETE FROM docs.terms WHERE chunk_id NOT IN (SELECT chunk_id FROM docs.chunks)")
+            con.execute(IDF_SQL)
+
+        gone = [t for t in listed if t not in have]
+        for table in gone:
+            con.execute("DELETE FROM agents.tables WHERE table_name = ?", [table])
+            con.execute("DELETE FROM agents.columns WHERE table_name = ?", [table])
+            con.execute("DELETE FROM agents.joins WHERE left_table = ? OR right_table = ?", [table, table])
+            con.execute("DELETE FROM agents.root WHERE contains(content, ?)", [table])
+        for name, sql in con.execute("SELECT name, sql FROM agents.metrics").fetchall():
+            if not binds(sql):
+                con.execute("DELETE FROM agents.metrics WHERE name = ?", [name])
+                con.execute("DELETE FROM agents.root WHERE contains(content, ?)", [name])
+        # The overview names every source and counts them all.
+        con.execute("UPDATE agents.root SET content = ? WHERE section = 'overview' AND content LIKE '소스: %'",
+                    [f"소스: {', '.join(sorted(only))}. 이 질문에 고른 자료만 있다."])
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()

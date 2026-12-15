@@ -2,11 +2,13 @@
 // indicator, and the review of the proposal. The model only proposes: this file sends the request, shows what came
 // back and hands it to the hooks of `wiki.js`. It calls no page, draft or tree route and touches no editor. The
 // proposal is data: it becomes text nodes only.
-import { h, btn, callout, copyText, fill, icon, iconButton, num, openDialog, openMenu, switchControl, toast } from "./ui.js";
+import { h, btn, callout, copyText, fill, icon, iconButton, num, openDialog, openMenu, scopeList, switchControl, toast } from "./ui.js";
+import { effortLabel } from "./models.js";
 import { view as diffView } from "./diff.js";
 
 const POLL = 1500;
-const STAGES = { queued: "다른 답변이 끝나기를 기다리는 중", search: "자료 찾는 중", model: "AI가 쓰는 중" };
+const STAGES = { queued: "다른 답변이 끝나기를 기다리는 중", search: "자료 찾는 중", model: "AI가 쓰는 중",
+  retry: "답을 쓸 수 없어 한 번 더 시키는 중", rest: "끊긴 답을 이어 받는 중" };
 const PROMISE = "AI는 제안만 합니다. 적용을 눌러도 저장하기 전에는 문서가 바뀌지 않습니다.";
 const COMPARED = "askdb가 계산한 비교입니다. 모델이 쓴 diff가 아닙니다.";
 const EMPTY_NAME = "이름을 입력하세요.";
@@ -22,6 +24,9 @@ const GONE = "이미 처리했거나 없는 AI 제안입니다.";
 const STALE = "시킨 뒤에 글이 바뀌어 적용할 수 없습니다. 제안을 복사하거나 다시 시키세요.";
 const DELETED = "그 사이 문서가 없어져 적용할 수 없습니다. 휴지통에서 되살리거나 제안을 복사하세요.";
 
+const MERGE = "고른 참고 노트를 정리해 문서 하나를 새로 만들어 줘.";
+let carry = null;  // {project, refs, scope} of the request that is asked again
+
 // --- the jobs: one for a project, kept by the server; here is what it last said -----------------------------
 
 let app = null, hooks = null, box = null, poller = null, ticker = null, drawn = "", swept = false, marked = "";
@@ -30,6 +35,7 @@ const asked = new Map();  // project id -> how many times it was asked about: an
 
 const jobUrl = (project, tail = "") => `${app.base(project)}/wiki/ai${tail}`;
 const nameOf = (job) => job.title || "새 노트 초안";
+const reasonOf = (job) => (job.error || "이유를 알 수 없습니다.").split("\n")[0];
 const stateOf = (job) => (job.lost ? "lost" : job.running ? "running" : job.result ? "ready" : "failed");
 const bump = (project) => { asked.set(project, (asked.get(project) || 0) + 1); return asked.get(project); };
 
@@ -101,8 +107,8 @@ export async function refresh(project) {
 
 function arrived(job) {
   const ready = !!job.result;
-  toast(`${ready ? "AI 제안 도착" : "AI 답을 받지 못했습니다"}: ${nameOf(job)}`,
-    { ms: 8000, action: { label: "보기", onclick: () => openJob(job.project) } });
+  toast(ready ? `AI 제안 도착: ${nameOf(job)}` : `AI 답을 받지 못했습니다: ${nameOf(job)} — ${reasonOf(job)}`,
+    { ms: ready ? 8000 : 20000, action: { label: "보기", onclick: () => openJob(job.project) } });
 }
 
 function schedule() {
@@ -134,7 +140,7 @@ async function stopJob(job) {
 export function assistAt(path) {
   const job = jobs.get(app?.state.id);
   if (!job || !job.path || job.path !== path) return "";
-  return job.running ? "running" : job.result ? "ready" : "";
+  return job.running ? "running" : job.result ? "ready" : "failed";
 }
 
 // --- the indicator ------------------------------------------------------------------------------------------
@@ -153,7 +159,7 @@ const clock = (since) => {
 
 function wordOf(job) {
   const state = stateOf(job);
-  if (state === "running") return job.stage === "queued" ? "AI 차례 대기" : "AI 작성 중";
+  if (state === "running") return { queued: "AI 차례 대기", retry: "AI 다시 시도 중", rest: "AI 이어 받는 중" }[job.stage] || "AI 작성 중";
   return state === "ready" ? "AI 제안 도착" : state === "lost" ? "AI 작업이 사라짐" : "AI 답을 받지 못함";
 }
 
@@ -163,7 +169,8 @@ function rowOf(job) {
   const title = [nameOf(job), project && (project.name || project.id)].filter(Boolean).join(" · ");
   const seconds = state === "running" && h("span", { class: "aj-time", "data-since": job.started_at, "aria-hidden": "true" });
   const main = h("button", { type: "button", class: "aj-main", "data-key": `aj-open-${job.project}`,
-    "aria-label": `${wordOf(job)}: ${title}`, "data-tip": `${wordOf(job)}: ${title}`,
+    "aria-label": `${wordOf(job)}: ${title}`,
+    "data-tip": `${wordOf(job)}: ${title}${state === "failed" ? ` — ${reasonOf(job)}` : ""}`,
     onclick: (e) => {
       // the narrow rail shows the glyph only: what can be done is in a menu
       if (document.documentElement.hasAttribute("data-rail") && state === "running") {
@@ -237,6 +244,7 @@ function failure(job) {
 
 async function retry(job) {
   await discard(job.project, job.id);
+  carry = { project: job.project, refs: job.refs || [], scope: job.scope || [] };
   if (app.state.id === job.project) await hooks.again(job);
 }
 
@@ -252,6 +260,14 @@ export async function openAssist(opts) {
   let ask = opts.ask || "", folder = opts.folder ?? "";
   let evidence = mode === "new" && !!app.state.project?.warehouse.exists;
   let state = "opening", replace = false, closed = false;
+  // the model, the sources and the reference notes of this request; nothing chosen is sent as nothing
+  const again = carry?.project === project ? carry : null;
+  carry = null;
+  let catalog = null, cats = null, listed = null;
+  let scope = again?.scope || [];
+  const refs = new Set(again?.refs || []);
+  const stored = app.pref("aiModel") || {};
+  let model = stored.model || "", effort = stored.effort || "";
 
   const holder = h("div", { class: "wa" });
   const dialog = openDialog({ title: "AI에게 시키기", wide: true, body: [holder], footer: [h("span")],
@@ -274,10 +290,117 @@ export async function openAssist(opts) {
 
   const scopeNow = () => scopes.find((s) => s.key === chosen) || null;
 
+  const picks = () => (listed?.notes || []).filter((n) => refs.has(n.path) && n.path !== opts.path);
+  const refChars = () => picks().reduce((sum, n) => sum + n.chars, 0);
+  const tooMuch = () => !!listed && (refChars() > listed.limit || picks().length > listed.most);
+  const request = () => ask.trim() || (mode === "new" && picks().length ? MERGE : "");
+
+  // The models a question can choose from; one that has not passed the connection test is listed and cannot be taken.
+  function modelFields(check) {
+    const ai = app.state.status?.ai;
+    if (!catalog?.supported || !catalog.models.length || catalog.backend === "claude_api" || ai?.app) {
+      model = effort = "";
+      return null;
+    }
+    const found = (id) => catalog.models.find((m) => m.id === id);
+    if (model && !found(model)?.proven) model = effort = "";
+    const levels = h("select", { id: "wa-effort", "data-key": "wa-effort" });
+    const keep = () => app.setPref("aiModel", { model, effort });
+    const paint = () => {
+      const variants = found(model || catalog.default.resolved)?.variants || [];
+      if (!variants.includes(effort)) effort = "";
+      fill(levels, h("option", { value: "", selected: !effort }, "현재 설정"),
+        variants.map((v) => h("option", { value: v, selected: v === effort }, effortLabel(v))));
+      levels.disabled = !variants.length;
+    };
+    levels.addEventListener("change", () => { effort = levels.value; keep(); });
+    const usual = catalog.default.resolved ? `현재 설정 · ${catalog.default.resolved}` : "현재 설정";
+    const select = h("select", { id: "wa-model", "data-key": "wa-model",
+      onchange: (e) => { model = e.currentTarget.value; paint(); keep(); check(); } },
+    h("option", { value: "", selected: !model }, usual),
+    catalog.models.map((m) => h("option", { value: m.id, selected: m.id === model, disabled: !m.proven },
+      m.proven ? m.id : `${m.id} — 연결 테스트 필요`)));
+    paint();
+    return h("div", { class: "row wa-model" }, h("div", { class: "field" }, h("label", { for: "wa-model" }, "모델"), select),
+      h("div", { class: "field" }, h("label", { for: "wa-effort" }, "추론 강도"), levels));
+  }
+
+  function scopeField(check) {
+    const names = [...(cats?.names || []), ...(cats?.wiki ? ["wiki"] : [])];
+    if (!names.length) return null;
+    const word = h("summary", null);
+    const paint = () => { word.textContent = `자료 범위: ${scope.length ? `${num(scope.length)}개 고름` : "전체"}`; };
+    const picker = scopeList(cats.categories, names, scope, { onchange: (ids) => { scope = ids; paint(); check(); } });
+    scope = picker.ids();   // what was carried and is gone is dropped
+    paint();
+    return h("details", { class: "wa-pick", "data-key": "wa-scope-pick" }, word, picker.nodes,
+      h("p", { class: "help" }, "고르면 고른 자료만 담은 사본에서 근거를 찾습니다. 다른 자료의 조각은 모델에게 가지 않습니다. "
+        + "요청, 고칠 글, 참고 노트는 범위와 상관없이 보냅니다."));
+  }
+
+  // Other notes the model may read: by folder, with a search, a folder's box for all that is shown under it.
+  function refField(check) {
+    const notes = (listed?.notes || []).filter((n) => n.path !== opts.path);
+    if (!notes.length) return null;
+    const folderOf = (path) => path.slice(0, path.lastIndexOf("/"));
+    const folders = [...new Set(notes.map((n) => folderOf(n.path)))].sort((a, b) => a.localeCompare(b));
+    const rows = [], heads = [];
+    const list = h("div", { class: "scope-list", role: "group", "aria-label": "참고 노트" });
+    const word = h("summary", null), total = h("p", { class: "help", role: "status" });
+    const under = (folder) => rows.filter((r) => !r.label.hidden && `${r.folder}/`.startsWith(`${folder}/`));
+    const paint = () => {
+      for (const r of rows) r.box.checked = refs.has(r.path);
+      for (const head of heads) {
+        const inside = under(head.folder), on = inside.filter((r) => refs.has(r.path)).length;
+        head.box.checked = inside.length > 0 && on === inside.length;
+        head.box.indeterminate = on > 0 && on < inside.length;
+        head.label.hidden = !inside.length;
+      }
+      word.textContent = `참고 노트: ${picks().length ? `${num(picks().length)}개 · ${num(refChars())}자` : "없음"}`;
+      total.textContent = `고른 노트 ${num(picks().length)}개 · ${num(refChars())}자 / ${num(listed.limit)}자, ${num(listed.most)}개까지`
+        + (tooMuch() ? " — 넘었습니다. 몇 개를 빼세요." : ". 비밀값은 가려서 보내며 참고 노트는 바뀌지 않습니다.");
+      total.classList.toggle("wa-over", tooMuch());
+      check();
+    };
+    const take = (path, on) => (on ? refs.add(path) : refs.delete(path));
+    for (const folder of folders) {
+      const box = h("input", { type: "checkbox", onchange: (e) => {
+        for (const r of under(folder)) take(r.path, e.currentTarget.checked);
+        paint();
+      } });
+      const head = { folder, box, label: h("label", { class: "check scope-head" }, box, h("span", null, folder || "위키")) };
+      heads.push(head);
+      list.append(head.label);
+      for (const note of notes.filter((n) => folderOf(n.path) === folder)) {
+        const tick = h("input", { type: "checkbox", value: note.path,
+          onchange: (e) => { take(note.path, e.currentTarget.checked); paint(); } });
+        const row = { folder, path: note.path, box: tick, text: `${note.title} ${note.path}`.toLowerCase(),
+          label: h("label", { class: "check scope-d1" }, tick, h("span", null, `${note.title} · ${num(note.chars)}자`)) };
+        rows.push(row);
+        list.append(row.label);
+      }
+    }
+    const search = h("input", { type: "search", class: "input", placeholder: "이름이나 폴더로 찾기",
+      "aria-label": "참고 노트 찾기", autocomplete: "off", "data-key": "wa-ref-search" });
+    search.addEventListener("input", () => {
+      const wanted = search.value.trim().toLowerCase();
+      for (const r of rows) r.label.hidden = !r.text.includes(wanted);
+      paint();
+    });
+    search.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") e.preventDefault();
+    });
+    const node = h("details", { class: "wa-pick", "data-key": "wa-ref-pick", open: refs.size > 0 }, word, search, list, total);
+    return { node, paint };
+  }
+
   function sentence() {
-    const found = evidence ? ", 요청으로 찾은 자료 조각(최대 5개)" : "";
-    const scope = scopeNow();
-    const what = mode === "edit" ? `요청, 문서 제목, 고칠 글${scope ? ` ${num(scope.chars)}자` : ""}${found}` : `요청${found}`;
+    const found = evidence ? `, 요청으로 ${scope.length ? "고른 자료에서 " : ""}찾은 자료 조각(최대 5개)` : "";
+    const part = scopeNow();
+    const notes = picks().length ? `, 참고 노트 ${num(picks().length)}개 ${num(refChars())}자` : "";
+    const what = mode === "edit" ? `요청, 문서 제목, 고칠 글${part ? ` ${num(part.chars)}자` : ""}${found}${notes}`
+      : `요청${found}${notes}`;
     const where = app.state.status?.ai?.destination;
     return `보내는 것: ${what}. 비밀값이 든 줄은 보내지 않습니다. ${where ? `${where} ` : ""}${PROMISE}`;
   }
@@ -294,10 +417,16 @@ export async function openAssist(opts) {
       placeholder: EXAMPLES[mode], "aria-describedby": "wa-sent" }, ask);
     const sent = h("p", { class: "help", id: "wa-sent" }, sentence());
     const go = h("button", { type: "submit", class: "btn primary", "data-key": "wa-go" }, "시키기");
+    let sources = null;
     const check = () => {
-      go.disabled = !box.value.trim();
+      go.disabled = !request() || tooMuch();
+      if (sources) sources.hidden = !evidence;
       sent.textContent = sentence();
     };
+    const models = modelFields(check);
+    sources = scopeField(check);
+    const referred = refField(check);
+    if (referred && mode === "new") box.placeholder = `${EXAMPLES.new} · 참고 노트를 고르고 비워 두면 하나로 정리합니다`;
     box.addEventListener("input", () => { ask = box.value; check(); });
     box.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -315,9 +444,10 @@ export async function openAssist(opts) {
     const toggle = switchControl({ label: "자료에서 찾아 근거로 쓰기", key: "wa-evidence", checked: evidence, disabled: !warehouse,
       onchange: (next) => { evidence = next; check(); } });
     show("ask", [h("div", { class: "field" }, h("label", { for: "wa-ask" }, "무엇을 할까요?"), box), range, where,
-      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sent,
+      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sources, referred?.node, models, sent,
       code === "ai_not_ready" && h("div", { class: "row" }, settings())], [close, go]);
     if (problem) dialog.setError(new Error(problem));
+    if (referred) referred.paint();
     check();
     box.focus({ preventScroll: true });
   }
@@ -339,11 +469,14 @@ export async function openAssist(opts) {
   }
 
   async function start() {
-    if (state !== "ask" || !ask.trim()) return;
-    const scope = scopeNow();
-    if (mode === "edit" && !scope) return;
-    const given = { mode, ask, evidence, ...(replace ? { replace: true } : {}),
-      ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: scope.from, to: scope.to } : { folder }) };
+    if (state !== "ask" || !request() || tooMuch()) return;
+    const part = scopeNow();
+    if (mode === "edit" && !part) return;
+    const wanted = request();
+    const given = { mode, ask: wanted, evidence, ...(replace ? { replace: true } : {}),
+      ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(evidence && scope.length ? { scope } : {}),
+      ...(picks().length ? { refs: picks().map((n) => n.path) } : {}),
+      ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: part.from, to: part.to } : { folder }) };
     show("sending", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
       h("span", { role: "status" }, "보내는 중")), [shutButton()]);
     bump(project);
@@ -363,7 +496,8 @@ export async function openAssist(opts) {
     // Closing the dialog now cancels nothing: the job is the indicator's.
     bump(project);
     jobs.set(project, { project, id: reply.id, running: true, stage: evidence ? "search" : "model", mode,
-      path: mode === "edit" ? opts.path : null, title: mode === "edit" ? opts.title : "", ask, folder,
+      path: mode === "edit" ? opts.path : null, title: mode === "edit" ? opts.title : "", ask: wanted, folder,
+      refs: given.refs || [], scope: given.scope || [],
       started_at: new Date().toISOString() });
     remember(project, reply.id);
     paint();
@@ -375,7 +509,9 @@ export async function openAssist(opts) {
 
   show("opening", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
     h("span", { role: "status" }, "연결을 확인하는 중")), [shutButton("취소")]);
-  await Promise.all([refresh(project), app.loadStatus().catch(() => {})]);
+  const quiet = (url) => app.api(url).catch(() => null);
+  [, , catalog, cats, listed] = await Promise.all([refresh(project), app.loadStatus().catch(() => {}),
+    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes"))]);
   if (!here()) return;
   const job = jobs.get(project);
   if (job && (job.running || job.result)) taken(job);
@@ -450,6 +586,8 @@ async function review(job) {
     const sent = result.sent;
     const found = sent.snippets.map((s) => `${s.source}/${s.path} ${s.lines.replace("-", "–")}행`);
     const parts = [`요청 ${num(sent.ask)}자`, mode === "edit" && `고칠 글 ${num(sent.scope)}자`,
+      sent.refs && `참고 노트 ${num(sent.refs.length)}개 ${num(sent.ref_chars)}자: ${sent.refs.join(", ")}`,
+      sent.sources && `자료 범위 ${sent.sources.join(", ")}`, sent.model && `모델 ${sent.model}`,
       found.length > 0 && `자료 조각 ${num(found.length)}개: ${found.join(", ")}`].filter(Boolean);
     return `보낸 것: ${parts.join(" · ")}${sent.destination ? `. ${sent.destination}` : ""}`;
   }

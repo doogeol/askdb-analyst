@@ -336,7 +336,7 @@ def test_the_direct_provider_block(llm, tmp_path):
     via = direct.run_config(section())
     assert via.provider == {
         "name": "askdb 직접 연결", "package": "@opencode/ai/providers/openai-compatible",
-        "settings": {"baseURL": llm.url, "apiKey": "{env:ASKDB_DIRECT_KEY}"},
+        "settings": {"baseURL": llm.url, "apiKey": "{env:ASKDB_DIRECT_KEY}", "headerTimeout": False, "chunkTimeout": False},
         "models": {name: {"name": name, "variants": [{"id": v, "settings": {"reasoningEffort": v}}
                                                      for v in ("low", "medium", "high")]} for name in MODELS}}
     assert via.env == {"ASKDB_DIRECT_KEY": KEY} and KEY not in json.dumps(via.provider)
@@ -357,12 +357,12 @@ def test_another_header_no_key_and_a_ca_file(llm, tmp_path):
     pem.write_text("x", encoding="utf-8")
     connect(llm, header="X-Api-Key", ca_file=str(pem))
     via = direct.run_config(section())
-    assert via.provider["settings"] == {"baseURL": llm.url, "headers": {"X-Api-Key": "{env:ASKDB_DIRECT_KEY}"}}
+    assert via.provider["settings"] == {"baseURL": llm.url, "headerTimeout": False, "chunkTimeout": False, "headers": {"X-Api-Key": "{env:ASKDB_DIRECT_KEY}"}}
     assert all(m["variants"] == [] for m in via.provider["models"].values())
     assert via.env == {"ASKDB_DIRECT_KEY": KEY, "NODE_EXTRA_CA_CERTS": str(pem)}
     backends.clear_direct_secret()
     bare = direct.run_config(section())
-    assert bare.provider["settings"] == {"baseURL": llm.url} and "ASKDB_DIRECT_KEY" not in bare.env
+    assert bare.provider["settings"] == {"baseURL": llm.url, "headerTimeout": False, "chunkTimeout": False} and "ASKDB_DIRECT_KEY" not in bare.env
     assert bare.env == {"NODE_EXTRA_CA_CERTS": str(pem)}
 
 
@@ -622,7 +622,7 @@ def test_the_whole_test_passes_in_seven_steps(llm, fake_cli):
     [run] = fake_cli.runs()
     assert run["argv"][-2:] == ["--model", "askdb-direct/corp-llm-a"]
     assert run["key_set"] is True and run["direct"]["settings"] == {"baseURL": llm.url,
-                                                                    "apiKey": "{env:ASKDB_DIRECT_KEY}"}
+                                                                    "apiKey": "{env:ASKDB_DIRECT_KEY}", "headerTimeout": False, "chunkTimeout": False}
     assert KEY not in fake_cli.log.read_text(encoding="utf-8") and KEY not in json.dumps(result)
     assert "NODE_EXTRA_CA_CERTS" not in json.dumps(run) and run["ca"] is None
     # opencode stays what it was: no provider, no variable

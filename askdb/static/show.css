@@ -35,3 +35,14 @@
 .show-from .icon{margin-top:3px;flex:none}
 .show-line{margin:0;overflow-wrap:anywhere}
 .show-message{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.git-log,.git-code{padding:var(--sp-3) var(--sp-4)}
+.git-head{margin:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.git-commits{list-style:none;margin:0;padding:0;min-width:0}
+.git-commits li{min-width:0;border-top:1px solid var(--line)}
+.git-commit{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);align-items:baseline;width:100%;padding:var(--sp-2) 0;border:0;background:none;color:var(--ink);text-align:left;cursor:pointer}
+.git-sha{color:var(--ink2)}
+.git-subject{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.git-browser{min-width:0}
+.git-browser summary{cursor:pointer}
+.git-form{flex-wrap:wrap;margin:var(--sp-3) 0}
+.git-form select{max-width:260px}

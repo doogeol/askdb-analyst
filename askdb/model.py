@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import os
 import re
 import shutil
 import tempfile
+import time
 from collections import Counter, defaultdict
 from importlib import resources
 from pathlib import Path
@@ -19,7 +21,7 @@ import yaml
 
 from . import basis, osdep, repo_publish, reuse, sources, wiki
 from .config import Project
-from .db import TIMEOUT_SECONDS
+from .db import LOCKED, TIMEOUT_SECONDS
 from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, load_entries, load_sources, q,
                      reason_counts, signature, source_entries)
 
@@ -669,23 +671,57 @@ def build_warehouse(project: Project, pull: bool, strict: bool, progress,
     return _build(*options, None)
 
 
+def _keep(project: Project, pull: bool, progress, loader, cache, fingerprint: str, stats: dict,
+          began: int) -> dict:
+    """Nothing the warehouse is made from has changed: it stays. Only the day of the last sync in
+    agents.root is brought up to date, and the times a full build would move."""
+    con = duckdb.connect(str(project.warehouse), read_only=True, config=LOCKED)
+    try:
+        said = con.execute("SELECT content FROM agents.root WHERE ord = 0").fetchone()[0]
+    finally:
+        con.close()
+    day = dt.date.today().isoformat()
+    if not said.endswith(day + "."):
+        patch_locked(project, lambda c: c.execute(
+            "UPDATE agents.root SET content = ? WHERE ord = 0",
+            [said.rsplit("마지막 sync ", 1)[0] + "마지막 sync " + day + "."]), progress)
+    # As new as the last thing checked, so that nothing edited before this sync asks for another one.
+    with contextlib.suppress(OSError):
+        os.utime(project.warehouse, ns=(began, began))
+    if fresh_read(project, pull, loader):
+        basis.mark_data_time(project)
+    cache.remember(fingerprint, {k: v for k, v in stats.items() if k not in ("reused_files", "unchanged", "note")})
+    return stats
+
+
 def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_fails: bool,
            report: bool, previous: Path | None) -> dict:
     """The full build. `report`: add the file states a quick sync answers with."""
+    began = time.time_ns()
     project.models.mkdir(parents=True, exist_ok=True)
     building = building_path(project)
     con = duckdb.connect(str(building))
     try:
         con.execute(sql_file("agents_schema.sql"))
-        cache = reuse.Cache(con, previous)
+        cache = reuse.Cache(con, previous, project)
         loader = load_sources(project, con, pull, progress, cache)
-        cache.loaded()
         if keep_if_source_fails and loader.failed_sources:  # an automatic sync empties nothing
             raise SystemExit("소스 실패로 웨어하우스를 바꾸지 않았습니다: " + ", ".join(loader.failed_sources))
         for row in loader.ledger:
             con.execute("INSERT INTO agents.uploads VALUES (?,?,?,?)", list(row))
         con.execute(sql_file("search.sql"))
         wiki.load(con, project, loader.chunk_id)
+        fingerprint = cache.fingerprint(loader)
+        kept = None
+        if (previous and not report and fingerprint and cache.pristine and project.generated.is_file()
+                and fingerprint == cache.state.get("fingerprint")
+                and not (strict and cache.state["stats"]["problems"])):
+            kept = {**cache.state["stats"], "reused_files": cache.reused, "unchanged": True,
+                    "note": "바뀐 것이 없어 데이터는 그대로 두었습니다."}
+            con.close()
+            remove_building(building)
+            return _keep(project, pull, progress, loader, cache, fingerprint, kept, began)
+        cache.loaded()
         index_chunks(con)
         if progress:
             progress({"stage": "model"})
@@ -719,6 +755,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
     swap(project, building, progress)
     if fresh_read(project, pull, loader):
         basis.mark_data_time(project)
+    cache.remember(fingerprint, {k: v for k, v in stats.items() if k not in ("reused_files", "files")})
     if getattr(loader, "repo_published", None):  # what a full build took in is published as much as a publish's
         repo_publish.write_published(project, {"state": loader.repo_published})
     write_generated(project, *generated)

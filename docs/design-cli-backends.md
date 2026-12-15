@@ -683,3 +683,40 @@ in the same stand-in check, leaving `list_mcp_resources`, `list_mcp_resource_tem
 to accept those four (they reach askdb's own server, which has no resources, or nobody); a connection test
 that reads the offered tools from a stand-in as above; and the same check for the vendor's own provider,
 which may add tools the stand-in does not get.
+
+---
+
+## 14. Codex connection opened (2026-12-15, macOS, demo data only)
+
+Supersedes the refusal of section 13. Codex CLI 0.174.0-alpha.17, ChatGPT sign-in.
+
+**What a run gets.** A per-run `model_catalog_json`: the signed-in account's list (`codex debug models`)
+without `tool_mode`, `multi_agent_version`, `apply_patch_tool_type`, with `experimental_supported_tools`
+empty and `supports_search_tool` off. The bundled list is not usable: its first model (`gpt-6.2-sol`) was
+refused for a ChatGPT account. With tool search on, askdb's two tools are hidden behind `tool_search`.
+
+**What is left.** askdb's `run_sql` and `report`, `list_mcp_resources`, `list_mcp_resource_templates`,
+`read_mcp_resource`, `request_user_input`. Nothing that runs code, edits files, reaches the web or starts
+agents.
+
+**How it is proven.** The connection test first runs the program with the same arguments against a
+stand-in on 127.0.0.1 with no credential (`model_providers` for that run only). The request is accepted
+only when its tools are in the list above, it holds no item or key of an unknown kind and no credential
+header, and the two listing calls the stand-in asks for come back empty (askdb's server has no
+resources, and no other server with resources is attached; one with tools would show in the list).
+Anything else, or no readable request, refuses, and no question is sent. The check costs no model request
+and runs again once in every askdb process before the first question, because the account's catalog can
+change without the program changing.
+
+**Run watch.** A call of one of the three readers no longer stops a run (the live model made one during
+the connection test, and it found nothing). Every other item still does.
+
+**Live, 4 runs** (driven through the adapter; the consent boxes of the app were not touched): a model
+refusal with the bundled list; a run stopped by the watch on `list_mcp_resources` (before the change
+above); the connection test passing all four steps; a question on the demo shop answering 235,000 with
+only `run_sql` and `report` calls, no process or folder left.
+
+**Not proven.** The vendor's own service may add tools on its side that the stand-in does not receive;
+the real runs used none, which is all that can be seen. A diagram asked for in the app (the live question
+was sent without the app's diagram instruction, and the model wrote an `erDiagram`, which askdb does not
+draw). Stop was checked in section 13, not repeated. Windows, Linux, other sign-in kinds, pictures.

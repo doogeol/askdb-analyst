@@ -1027,7 +1027,8 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
     started = post(synced, "/api/settings/test")
     assert (started.status_code, started.json()["error"]) == (400, backends.CLI_ONLY)
     assert synced.get("/api/settings/test").json() == {"running": False, "steps": [], "result": None,
-                                                       "report": None, "error": None, "model": None}
+                                                       "report": None, "error": None, "model": None,
+                                                       "all": None}
     assert post(synced, "/api/settings/test/cancel").json() == {"cancelled": False}
 
 

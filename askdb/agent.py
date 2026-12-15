@@ -10,6 +10,7 @@ import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+from . import scoped
 from . import cite as marks
 from . import osdep
 from .chat_images import NOTE as PICTURE_NOTE
@@ -146,10 +147,10 @@ def picture_content(text: str, images: list | None):
 
 
 def scope_note(only: list[str], labels: list[str]) -> str:
-    """What a category scope tells the model. It guides; nothing is walled off."""
-    return (f"[질문 범위] 사용자가 이 질문을 분류 {', '.join(labels)} 의 자료로 한정했다. 자료(source) 이름: "
-            f"{', '.join(only)}. 표는 agents.tables 의 source 가 이 중 하나인 것만 쓰고, 문서는 "
-            "docs.search·docs.chunks 결과를 source 로 좁힌다. 범위 밖 자료가 꼭 필요하면 쓰되 답에 밝힌다.")
+    """What a narrowed question tells the model. The tools hold only these sources (`scoped`)."""
+    return (f"[질문 범위] 사용자가 이 질문을 {', '.join(labels)} 의 자료로 한정했다. 자료(source) 이름: "
+            f"{', '.join(only)}. 도구의 웨어하우스에는 이 자료의 표와 문서만 있다. 답에 범위 밖 자료가 "
+            "필요하면 지어내지 말고 그렇다고 답한다.")
 
 
 def with_notes(context: str, extra: Extra | None) -> str:
@@ -360,6 +361,8 @@ async def create(client, **request):
     its limit: a reply cut there says so in its `stop_reason`, as any other."""
     import anthropic
 
+    # No time limit on an AI task (the SDK's own is 10 minutes of silence); only connecting is bounded.
+    request.setdefault("timeout", anthropic.Timeout(None, connect=60.0))
     try:
         async with client.beta.messages.stream(**request) as stream:
             return await stream.get_final_message()
@@ -467,7 +470,7 @@ async def mcp_session(project: Project):
 
     # The server process gets no API credentials.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
-    command, *args = [*osdep.self_command(), "mcp", str(project.root)]
+    command, *args = [*osdep.self_command(), "mcp", str(project.root), *scoped.mcp_args()]
     server = StdioServerParameters(command=command, args=args, env=env)
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:

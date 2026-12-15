@@ -73,6 +73,8 @@
 .scope-list{display:flex;flex-direction:column;max-height:min(46vh,360px);overflow:auto}
 .scope-list .check{min-height:var(--row)}
 .scope-list .check>span{min-width:0;overflow-wrap:anywhere}
+.scope-head{padding-top:var(--sp-2);color:var(--ink3);font-size:13px}
+.scope-list .check[hidden]{display:none}
 .scope-d1{padding-left:var(--sp-5)}
 .scope-d2{padding-left:calc(2 * var(--sp-5))}
 

@@ -21,6 +21,7 @@ ALL = 1_000_000_000  # "all" lines of context
 TOO_DIFFERENT = "차이가 커서 줄을 맞추지 않고 표시합니다"
 BINARY = "바이너리 파일은 내용을 보여 주지 않습니다"
 SECRET_REASON, EXCLUDED_REASON = "비밀값 파일", "자료에서 제외한 경로"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what a first commit is compared with
 # What can be part of a key whose first or last line is outside the hunk.
 KEY_LIKE = re.compile(r"PRIVATE KEY|[A-Za-z0-9+/]{48}")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -133,6 +134,8 @@ def check_rev(rev: str) -> str:
 
 def commit_of(root: Path, rev: str) -> str:
     """The 40-hex commit of a listed ref name or of a full hash. Nothing else reaches `git diff`."""
+    if rev == EMPTY_TREE:
+        return rev
     if not sources.HEX40.fullmatch(check_rev(rev)):
         rev = next((r["sha"] for r in sources.refs(root) if r["name"] == rev), "")
         if not sources.HEX40.fullmatch(rev):

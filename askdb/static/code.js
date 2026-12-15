@@ -170,6 +170,59 @@ const java = [
   }, "u"),
 ];
 
+// C and its relatives: comments, strings and keywords; a call and a capitalised name as in Java.
+// A character literal is short, so that a lone quote (a Rust lifetime) takes nothing with it.
+const CHAR = "'(?:\\\\[^\\n'][^\\n']{0,8}|[^'\\\\\\n])'";
+
+function cLike(keywords, types, ...first) {
+  const reserved = words(keywords), typed = words(types);
+  return [
+    SPACE,
+    rule("\\/\\/[^\\n]*", "t-c"),
+    rule(BLOCK_COMMENT, "t-c"),
+    ...first,
+    rule(DOUBLE, "t-s"),
+    rule(CHAR, "t-s"),
+    rule(NUMBER, "t-n"),
+    rule("[\\p{L}_][\\p{L}\\p{N}_]*", (word, text, start, end) => {
+      if (reserved.has(word)) return "t-k";
+      if (typed.has(word)) return "t-t";
+      if (call(text, end)) return "t-f";
+      return /^\p{Lu}.*\p{Ll}/u.test(word) ? "t-t" : "";
+    }, "u"),
+  ];
+}
+
+const cpp = cLike("alignas auto break case catch class const constexpr continue default delete do else enum explicit export extern false final for friend goto if inline mutable namespace new noexcept nullptr NULL operator override private protected public register return sizeof static static_assert struct switch template this throw true try typedef typename union using virtual volatile while",
+  "bool char char16_t char32_t double float int long short signed unsigned void wchar_t size_t ssize_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t",
+  rule("#[ \\t]*[a-z]+", "t-k"));
+const kotlin = cLike("abstract actual annotation as break by catch class companion const constructor continue crossinline data do else enum expect external false final finally for fun if import in infix init inline inner interface internal is lateinit noinline null object open operator out override package private protected public reified return sealed super suspend tailrec this throw true try typealias val var vararg when where while",
+  "Any Array Boolean Byte Char Double Float Int List Long Map Nothing Set Short String Unit",
+  rule(tripled('"'), "t-s"), rule("@[A-Za-z_][\\w.:]*", "t-f"));
+const go = cLike("break case chan const continue default defer else fallthrough false for func go goto if import interface iota map nil package range return select struct switch true type var",
+  "any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr",
+  rule("`[^`]*`?", "t-s"));
+const rust = cLike("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+  "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize",
+  rule('b?r#"[^]*?(?:"#|$)', "t-s"), rule("#!?\\[[^\\]\\n]*\\]?", "t-f"), rule("'[A-Za-z_]\\w*(?!')", "t-v"));
+
+const yaml = [
+  SPACE,
+  [lineComment((text, at) => text[at] === "#" && (at === 0 || /\s/.test(text[at - 1]))), "t-c"],
+  rule('"[^"\\\\\\n]*(?:\\\\[^][^"\\\\\\n]*)*"?', (word, text, start, end) => (peek(text, end) === ":" ? "t-a" : "t-s")),
+  [{ exec(text, at) {  // a quote inside a plain word is an apostrophe
+    if (text[at] !== "'" || (at > 0 && /[\p{L}\p{N}]/u.test(text[at - 1]))) return null;
+    QUOTED.lastIndex = at;
+    return QUOTED.exec(text)[0];
+  } }, "t-s"],
+  rule("[&*][\\w-]+", "t-v"),
+  rule("[\\p{L}\\p{N}_][\\p{L}\\p{N}_./-]*", (word, text, start, end) => {
+    if (text[end] === ":" && (end + 1 >= text.length || /\s/.test(text[end + 1]))) return "t-a";
+    if (/^(?:true|false|null|yes|no|on|off)$/i.test(word)) return "t-k";
+    return /^\d+(?:\.\d+)?$/.test(word) ? "t-n" : "";
+  }, "u"),
+];
+
 const QUOTED = sticky(SINGLE);
 
 // Anything else: strings and numbers; line comments are left plain (their quotes are no strings).
@@ -286,7 +339,7 @@ const LANGUAGES = new Map(Object.entries({
   javascript, js: javascript, jsx: javascript, typescript: javascript, ts: javascript, tsx: javascript,
   json, html: markup, xml: markup, svg: markup, css,
   bash, sh: bash, shell: bash, zsh: bash, powershell, ps1: powershell,
-  java,
+  java, c: cpp, cpp, kotlin, go, rust, yaml, yml: yaml,
 }));
 
 const named = (lang) => LANGUAGES.get(String(lang || "").toLowerCase());

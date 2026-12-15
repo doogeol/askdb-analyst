@@ -79,15 +79,15 @@ def test_validation_errors_are_korean(data):
         backends.validate({**backends.defaults(), **data})
 
 
-def test_saving_is_private_and_keeps_ten_proofs():
+def test_saving_is_private_and_keeps_the_latest_proofs():
     data = backends.validate({**backends.defaults(), "opencode": {"model": ""}})
     assert data["opencode"]["model"] is None
-    data["proofs"] = [{"key": str(i), "ok": True, "at": "t", "failed": []} for i in range(12)]
+    data["proofs"] = [{"key": str(i), "ok": True, "at": "t", "failed": []} for i in range(backends.KEEP_PROOFS + 2)]
     backends.save_settings(data)
     path = backends.settings_path()
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-    assert [p["key"] for p in backends.load_settings()[0]["proofs"]] == [str(i) for i in range(2, 12)]
+    assert [p["key"] for p in backends.load_settings()[0]["proofs"]] == [str(i) for i in range(2, backends.KEEP_PROOFS + 2)]
     assert not path.with_name("settings.json.tmp").exists()
 
 

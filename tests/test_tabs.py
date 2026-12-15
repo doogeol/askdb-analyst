@@ -124,10 +124,10 @@ def test_scope(project, store):
     store.update(cid, scope=list(wanted))
     store.update(cid, title="이름")  # other changes keep it
     assert node_of(ChatStore(project), cid)["scope"] == wanted and store.tree()[0] == rev + 1
-    most = [f"k{n:08x}" for n in range(20)]
+    most = [f"k{n:08x}" for n in range(chats.MAX_SCOPE - 1)] + ["s:영업 자료"]
     assert store.update(cid, scope=most)["scope"] == most
     for bad in (None, "k0123abcd", {}, [1], ["k0123abc"], ["k0123abcde"], ["K0123abcd"], ["c0123abcd"],
-                ["k0123abcd\n"], most + ["k0123abcd"]):
+                ["k0123abcd\n"], ["s:"], ["s:a\n"], most + ["k0123abcd"]):
         with pytest.raises(ChatError) as caught:
             store.update(cid, scope=bad)
         assert caught.value.status == 400, bad

@@ -29,7 +29,7 @@ class Model:
     def __init__(self, reply=ANSWER):
         self.reply, self.calls, self.hold, self.error = reply, [], False, None
 
-    async def __call__(self, choice, prompt, project_root, max_tokens=4000):
+    async def __call__(self, choice, prompt, project_root, max_tokens=4000, loose=False):
         self.calls.append(NS(prompt=prompt, root=project_root, max_tokens=max_tokens))
         while self.hold:
             await asyncio.sleep(0.01)
@@ -482,7 +482,8 @@ def test_web_job(project, model, monkeypatch):
     with client(project.root.parent) as c:
         assert c.get(AI).json() == {"running": False, "id": None, "stage": None, "started_at": None,
                                     "result": None, "error": None, "code": None, "mode": None, "path": None,
-                                    "title": None, "ask": None, "folder": None, "gone": None}
+                                    "title": None, "ask": None, "folder": None, "gone": None,
+                                       "refs": None, "scope": None}
         for bad in ({**request, "mode": "x"}, {**request, "ask": ""}, {**request, "ask": "가" * 2001},
                     {**request, "path": "index.md"}, {**request, "to": 10_000}):
             assert post(c, AI, bad).status_code == 400, bad
@@ -649,3 +650,128 @@ def test_the_job_goes_with_a_renamed_or_moved_note(project, model):
         assert done["result"] and done["path"].startswith(other + "/")
     assert model.calls
 
+
+
+# --- the model, the sources and the reference notes of a request -------------------------------
+
+def test_reference_notes_are_read_masked_and_never_written(project, model):
+    rel = note(project)
+    other = note(project, "# 참고\n\n환불은 7일 안에 합니다.\npassword: hunter2secret\n", "참고")
+    before = (project.wiki / other).read_bytes()
+    model.reply = ANSWER
+    result = propose(project, given(project, rel, refs=[other, rel]))   # the target itself is not a reference
+    prompt = model.calls[-1].prompt
+    assert "[참고 노트] <<<" in prompt and "환불은 7일 안에" in prompt and "hunter2secret" not in prompt
+    assert result["sent"]["refs"] == [other] and (project.wiki / other).read_bytes() == before
+    propose(project, given(project, rel))
+    assert "참고 노트" not in model.calls[-1].prompt
+    request = {"mode": "new", "ask": "하나로", "refs": [rel, other], "evidence": False}
+    assert propose(project, request)["sent"]["refs"] == [rel, other]
+    refused(project, given(project, rel, refs=["노트/없음.md"]), "bad_request")
+    big = note(project, "# 큰\n\n" + "가" * 40_000 + "\n", "큰1")
+    bigger = note(project, "# 큰\n\n" + "나" * 40_000 + "\n", "큰2")
+    refused(project, given(project, rel, refs=[big, bigger]), "too_long")
+
+
+def test_a_chosen_source_is_all_the_evidence_can_come_from(project, model, monkeypatch):
+    from askdb import scoped
+    seen = []
+    monkeypatch.setattr(scoped, "narrowed", lambda p, only: seen.append(only) or p)
+    monkeypatch.setattr(agent, "find_snippets", lambda p, q, only=None: seen.append(only) or [])
+    project.warehouse.parent.mkdir(parents=True, exist_ok=True)
+    project.warehouse.touch()
+    propose(project, {"mode": "new", "ask": "환불", "only": ["docs"], "labels": ["docs"]})
+    assert seen == [["docs"], ["docs"]]
+    with client(project.root.parent) as c:
+        reply = post(c, AI, {"mode": "new", "ask": "환불", "scope": ["s:nothing"]})
+        assert reply.status_code == 409 and reply.json()["code"] == "empty_scope"
+        assert c.get(AI + "/notes").json()["limit"] == wiki_ai.MAX_REFS
+
+
+def test_the_model_of_one_request(project, model, monkeypatch):
+    async def catalog(refresh=False):
+        return {"supported": True, "models": [{"id": "a/b", "variants": ["high"]}], "default": {"resolved": "a/b"}}
+    used = []
+
+    async def complete(choice, prompt, root, max_tokens=0, loose=False):
+        used.append((choice.model, choice.variant))
+        return "제목: 가\n요약: 나\n===\n본문"
+    monkeypatch.setattr(backends, "catalog", catalog)
+    monkeypatch.setattr(backends, "complete", complete)
+    opencode = backends.Choice(backends.cli_opencode.NAME, None, "settings")
+    monkeypatch.setattr(backends, "current", lambda: ({}, opencode, READY))
+    monkeypatch.setattr(backends, "status_of",
+                        lambda settings, choice, error=None: {**READY, "ready": False, "reason": backends.NO_PROOF})
+    with client(project.root.parent) as c:
+        asked = {"mode": "new", "ask": "써 줘", "evidence": False, "model": "a/b", "effort": "high"}
+        reply = post(c, AI, asked)
+        assert reply.status_code == 409 and reply.json()["code"] == "ai_not_ready" and not used
+        assert post(c, AI, {**asked, "model": "no/such"}).json()["code"] == "bad_choice"
+        monkeypatch.setattr(backends, "status_of", lambda *args: READY)
+        assert post(c, AI, asked).status_code == 202
+        until(lambda: not c.get(AI).json()["running"])
+        assert used == [("a/b", "high")]
+
+
+# --- a weak or slow model ----------------------------------------------------------------------
+
+def replies(model, *given):
+    left = list(given)
+
+    def answer(prompt):
+        said = left.pop(0)
+        if isinstance(said, Exception):
+            raise said
+        return said
+    model.reply = answer
+
+
+def test_a_reply_that_cannot_be_used_is_asked_again_once(project, model):
+    rel = note(project)
+    for bad in ("", "<think>음</think>", "<think>끝나지 않는 생각", "제가 도구로 확인해 보겠습니다."):
+        model.calls.clear()
+        replies(model, bad, ANSWER)
+        assert "새 문단입니다." in propose(project, given(project, rel))["text"]
+        assert len(model.calls) == 2 and wiki_ai.STRICT in model.calls[1].prompt
+    replies(model, "본문만 씁니다.", "")   # loose, and nothing better came: kept, and said
+    result = propose(project, given(project, rel))
+    assert [n["code"] for n in result["notices"]].count("unformed") == 1
+    replies(model, "", "<think>x</think>")
+    refused(project, given(project, rel), "empty")
+    model.calls.clear()
+    replies(model, '<tool_call>{"name": "report", "arguments": {"answer": "요약: 가\\n===\\n새 문단입니다."}}</tool_call>')
+    assert "새 문단입니다." in propose(project, given(project, rel))["text"] and len(model.calls) == 1
+
+
+def test_a_cut_reply_is_never_applied_in_part(project, model):
+    rel = note(project)
+    start = "요약: 고쳤습니다.\n===\n" + "".join(f"{n}번째 줄의 내용입니다.\n" for n in range(1, 9))
+    replies(model, backends.Cut(start), start[-40:] + "아홉 번째 줄입니다.\n" + wiki_ai.END)
+    result = propose(project, given(project, rel))
+    assert "8번째 줄의 내용입니다.\n아홉 번째 줄입니다." in result["text"] and result["text"].count("8번째") == 1
+    assert result["notices"][0]["code"] == "joined"
+    for rest in (start[-40:] + "끝 표시 없음", "겹치지 않는 이어 쓰기\n" + wiki_ai.END, backends.Cut("")):
+        replies(model, backends.Cut(start), rest)
+        refused(project, given(project, rel), "cut")
+    replies(model, backends.Cut(""))
+    refused(project, given(project, rel), "cut")
+
+
+def test_failures_say_what_to_do(project, model):
+    rel = note(project)
+    for said, word in (("maximum context length is 8192 tokens", "자료 범위"), ("upstream 504", "headerTimeout"),
+                       ("무언가", "다른 모델")):
+        model.error = backends.BackendError(said)
+        with pytest.raises(backends.BackendError, match=word):
+            propose(project, given(project, rel))
+
+
+@pytest.mark.parametrize("mode", ["wiki", "no-tools"])
+def test_text_from_a_model_with_tools_is_read(fake_cli, monkeypatch, tmp_path, mode):
+    proven(fake_cli, monkeypatch)
+    root = tmp_path / "empty"
+    root.mkdir()
+    fake_cli.mode(mode)
+    prompt = "askdb 위키 작업(고치기)\n" + wiki_build.TOOL_LINE
+    reply = asyncio.run(backends.complete(CHOICE, prompt, root, loose=True))
+    assert ("| 환불 |" in reply) if mode == "wiki" else reply == ""

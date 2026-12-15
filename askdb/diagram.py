@@ -134,10 +134,11 @@ class Edge:
 
 
 ID = re.compile(r"[^\s\[\](){}<>|;&\"'=.\-]+(?:[-.](?![-.>=])[^\s\[\](){}<>|;&\"'=.\-]+)*")
-SHAPES = (("[[", "]]", "sub"), ("((", "))", "circle"), ("[", "]", "box"), ("(", ")", "round"), ("{", "}", "diamond"))
+SHAPES = (("[[", "]]", "sub"), ("((", "))", "circle"), ("{{", "}}", "box"), (">", "]", "box"), ("[", "]", "box"), ("(", ")", "round"), ("{", "}", "diamond"))
 # No two neighbouring quantifiers may take the same characters: a long run of spaces would make the match
 # take minutes (the closing arrow of `A -- words --> B` is found by `link`, not by one regex).
-LINK = re.compile(r"\s*(?:(-->|---|-\.->|==>)(?:\s*\|([^|]*)\|)?|(--|==|-\.)[ \t]+(?=\S))")
+LINK = re.compile(r"\s*(?:(<-->|-->|---|-\.->|==>|--x(?![^\s|])|--o(?![^\s|]))(?:\s*\|([^|]*)\|)?|(--|==|-\.)[ \t]+(?=\S))")
+AND = re.compile(r"[ \t]*&[ \t]*")
 CLOSE = re.compile(r"(?<![ \t])[ \t]+(-->|---|==>|\.->)")
 
 
@@ -224,17 +225,30 @@ def read_flow(lines: list[tuple[int, str]]):
             continue
         if first in ("style", "classDef", "class", "linkStyle", "direction"):
             continue  # colours and such: the drawing has its own
-        previous, at = read_node(text, 0, number, nodes, group)
+        def together(at: int) -> tuple[list[str], int]:
+            """`A & B`: the names that share the arrows on either side."""
+            found = []
+            while True:
+                ident, at = read_node(text, at, number, nodes, group)
+                found.append(ident)
+                more = AND.match(text, at)
+                if not more:
+                    return found, at
+                at = more.end()
+
+        previous, at = together(0)
         while at < len(text):
             found = link(text, at)
             if not found:
                 raise DiagramError(number, "이 줄은 지원하지 않는 문법입니다.")
-            current, at = read_node(text, found.end, number, nodes, group)
-            if len(edges) >= MAX_EDGES:
-                raise DiagramError(number, f"화살표는 {MAX_EDGES}개까지 그립니다.", "too_big")
-            edges.append(Edge(previous, current, label_of(found.label or "", number),
-                              dashed="." in found.opening, thick=found.opening.startswith("="),
-                              head=found.kind != "---"))
+            current, at = together(found.end)
+            label = label_of(found.label or "", number)
+            for a in previous:
+                for b in current:
+                    if len(edges) >= MAX_EDGES:
+                        raise DiagramError(number, f"화살표는 {MAX_EDGES}개까지 그립니다.", "too_big")
+                    edges.append(Edge(a, b, label, dashed="." in found.opening, thick=found.opening.startswith("="),
+                                      head=found.kind != "---"))
             previous = current
     if group is not None:
         raise DiagramError(lines[-1][0], "subgraph 를 닫는 end 가 없습니다.")
@@ -687,3 +701,22 @@ def render(source: str, theme: str = "light") -> Drawn:
     if kind.lower() in OTHER_KINDS:
         raise DiagramError(number, UNSUPPORTED, "unsupported")
     raise DiagramError(number, "첫 줄은 flowchart TD 또는 sequenceDiagram 처럼 종류를 적습니다.", "unsupported")
+
+
+# --- a diagram asked for in a conversation ------------------------------------------------------
+
+ASKED = re.compile(r"다이어그램|순서도|흐름도|플로우|시퀀스|관계도|diagram|flow ?chart|flow|mermaid", re.IGNORECASE)
+RULE = """[다이어그램] 사용자가 그림(순서도·흐름·순서 다이어그램)을 요청했다. 글자(│ ─ → +)로 그리지 말고 answer 에
+```mermaid 블록으로 넣는다. askdb 는 두 가지만 그린다: `flowchart TD`(또는 LR) 순서도와 `sequenceDiagram`. 예:
+```mermaid
+flowchart TD
+  A[요청] --> B{조건?}
+  B -->|예| C[처리]
+  B -->|아니오| D[검토]
+```
+노드 글자는 짧게 쓰고, style·classDef·subgraph·click 같은 그 밖의 문법은 쓰지 않는다."""
+
+
+def extra_hook(project, hub, node, data) -> tuple[list[str], None, dict]:
+    """`ctx.extra_hooks`: the rule goes with a question that asks for a diagram, and with no other."""
+    return ([RULE] if ASKED.search(str(data.get("question") or "")) else []), None, {}

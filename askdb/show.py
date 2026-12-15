@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from . import diffs, files, md, sources, web_diff
+from . import diffs, files, gitview, md, sources, web_diff
 from .config import Project, slug
 from .db import QueryError
 from .ingest import lit, q
@@ -24,7 +24,8 @@ MAX_LINES = 8  # requests resolved per answer
 BUDGET_SECONDS, BUDGET_CHARS = 30, 200_000  # of one answer, and of its patch text
 MAX_PATCHES, MAX_PATCH_LINES, MAX_LISTED = 10, 20_000, 300
 MAX_BRANCHES, MAX_URL = 20, 2000
-KEYS = ("diff", "git", "file", "link")
+KEYS = ("diff", "git", "commit", "log", "code", "file", "link")
+VIEWS = ("diff", "log", "code")  # items that already show what was asked of a repository
 IMAGES, VIDEOS = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}, {"mp4", "m4v", "webm"}
 TOO_MANY = "한 답에 8개까지 보여 줍니다"
 NO_MEDIA = "동기화하면 사진과 동영상을 볼 수 있습니다"
@@ -41,6 +42,7 @@ OPEN = re.compile(rf"(?i)(?:{_THING}).{{0,30}}(?:{_DO})|(?:{_DO}).{{0,30}}(?:{_T
 SHOW_NOTE = (
     "[보여 주기] 사용자가 diff·사진·동영상·파일·링크를 보여 달라고 하면 answer 에 ```show 블록을 넣는다. 한 줄에 하나:\n"
     "diff: 자료/경로 -> 자료/경로 · git: 자료 브랜치 -> 브랜치 · file: 자료/경로 · link: https://주소\n"
+    "commit: 자료 커밋 · log: 자료 브랜치 -- 경로 · code: 자료 브랜치 -- 경로 (Git 저장소의 커밋 변경·이력·파일 전체. 브랜치와 -- 경로는 생략 가능)\n"
     "내용은 프로그램이 채워 화면에 그린다. diff 내용이나 파일 내용을 직접 옮겨 적지 마라. "
     "사진·동영상 목록은 docs.media (source, path) 에 있다.")
 
@@ -81,8 +83,8 @@ def parse(body: str) -> list[Request]:
         if len(found) >= MAX_LINES:
             found.append(Request("error", line, message=TOO_MANY))
         elif not colon or key not in KEYS or not rest:
-            found.append(Request("error", line, message="알 수 없는 줄입니다. diff, git, file, link 중 하나로 시작하세요"))
-        elif key in ("file", "link"):
+            found.append(Request("error", line, message="알 수 없는 줄입니다. diff, git, commit, log, code, file, link 중 하나로 시작하세요"))
+        elif key in ("file", "link", "commit", "log", "code"):
             found.append(Request(key, line, left=rest))
         else:
             left, arrow, right = rest.partition(" -> ")
@@ -170,12 +172,29 @@ def resolve_git(project: Project, request: Request, budget: Budget) -> dict:
     second, path = second.strip(), path.strip()
     if not source or not first or not second:
         raise diffs.DiffError(400, "‘git: 자료 브랜치 -> 브랜치’ 형식이어야 합니다", "bad_name")
-    diffs.check_rev(first), diffs.check_rev(second)  # before git runs at all
+    return git_diff(project, source, first, second, path, budget)
+
+
+def git_diff(project: Project, source: str, first: str, second: str, path: str, budget: Budget) -> dict:
+    for rev in (first, second):  # before git runs at all
+        diffs.check_rev(re.sub(r"(?:~\d{0,4}|\^)+$", "", rev))
     entry, root = web_diff.repository(project, source)
     budget.check()
     known = sources.refs(root)
-    revs = [pick_rev(r, known, entry) for r in (first, second)]
-    a, b = ({"kind": "git", "source": source, "rev": r} for r in revs)
+
+    def pick(rev: str) -> str:
+        if rev.startswith("HEAD") or "~" in rev or "^" in rev or re.fullmatch(r"(?=.*\d)[0-9a-f]{4,39}", rev):
+            return gitview.resolve_rev(root, rev, known)
+        diffs.check_rev(rev)
+        return pick_rev(rev, known, entry)
+
+    return diff_item(project, source, pick(first), pick(second), path, budget)
+
+
+def diff_item(project: Project, source: str, first: str, second: str, path: str, budget: Budget) -> dict:
+    """The card of two revisions: every changed file listed, the first patches with it (the screen
+    asks for the others one by one)."""
+    a, b = ({"kind": "git", "source": source, "rev": r} for r in (first, second))
     found = web_diff.git_result(project, a, b, path or None, 3)
     listed = found["files"]
     patches = []
@@ -193,6 +212,8 @@ def resolve_git(project: Project, request: Request, budget: Budget) -> dict:
                 one = web_diff.git_result(project, a, b, f["path"], 3)["patch"]
             except diffs.DiffError:
                 continue
+            if patches and len(one["text"]) > budget.chars:
+                break
             patches.append(budget.fit(one))
         left = len(listed) - len(patches)
     item = {"kind": "diff", "by": "git", "title": found["title"], "files": listed[:MAX_LISTED],
@@ -200,6 +221,47 @@ def resolve_git(project: Project, request: Request, budget: Budget) -> dict:
     if len(listed) > MAX_LISTED:
         item["more"] = len(listed) - MAX_LISTED
     return item
+
+
+def commit_item(project: Project, source: str, rev: str, path: str, budget: Budget) -> dict:
+    """What one commit changed."""
+    _, root = web_diff.repository(project, source)
+    sha = gitview.resolve_rev(root, rev)
+    parent, note = gitview.parent_of(root, sha)
+    item = diff_item(project, source, parent, sha, path, budget)
+    subject = sources.git(["log", "-1", "--no-ext-diff", "--no-textconv", "--format=%s", sha, "--"],
+                          cwd=root, timeout=60).strip()
+    item["title"] = f"{source}: {sha[:7]} {gitview.redact(subject)[0]}" + (f" · {path}" if path else "")
+    if path and not item["files"]:
+        note = f"이 커밋은 {path} 를 바꾸지 않았습니다."
+    if note:
+        item["note"] = note
+    return item
+
+
+def repo_item(project: Project, kind: str, source: str, rest: tuple, budget: Budget) -> dict:
+    if kind == "diff":
+        return git_diff(project, source, *rest, budget)
+    if kind == "commit":
+        return commit_item(project, source, *rest, budget)
+    budget.check()
+    if kind == "log":
+        return gitview.log(project, source, *rest)
+    rev, path = rest
+    return gitview.code(project, source, path, rev)
+
+
+def resolve_repo(project: Project, request: Request, names: list[str], budget: Budget) -> dict:
+    """`commit: 자료 rev [-- path]`, `log:`/`code: 자료 [rev] [-- path]`."""
+    head, _, path = f"{request.left} ".partition(" -- ")
+    head, path = head.strip(), path.strip()
+    source = next((n for n in sorted(names, key=len, reverse=True) if head == n or head.startswith(n + " ")), None)
+    if source is None:
+        raise diffs.DiffError(404, f"없는 자료입니다: {head[:100]}", "not_found")
+    rev = head[len(source):].strip()
+    if request.kind == "code" and not path:
+        raise diffs.DiffError(400, "‘code: 자료 브랜치 -- 경로’ 형식이어야 합니다", "bad_name")
+    return repo_item(project, request.kind, source, (rev or ("HEAD" if request.kind == "commit" else ""), path), budget)
 
 
 def rows(project: Project, sql: str, most: int = 2) -> list:
@@ -227,6 +289,11 @@ def resolve_file(project: Project, request: Request, names: list[str]) -> dict:
         found = []
     if found:
         return {"kind": "file", "source": source, "path": found[0][0], "lines": found[0][1]}
+    try:  # not indexed: the committed file of a repository
+        return gitview.code(project, source, path)
+    except diffs.DiffError as exc:
+        if exc.code not in ("not_git", "not_found", "no_branch"):
+            raise
     raise diffs.DiffError(404, NO_MEDIA if media_missing else MISSING, "not_found")
 
 
@@ -286,6 +353,8 @@ def run(project: Project, request: Request, question: str, names: list[str], bud
             return resolve_git(project, request, budget)
         if request.kind == "file":
             return resolve_file(project, request, names)
+        if request.kind in ("commit", "log", "code"):
+            return resolve_repo(project, request, names, budget)
         item = link(project, question, request.left)
         return error(request.line, item["message"]) if item["kind"] == "error" else item
     except diffs.DiffError as exc:
@@ -314,11 +383,35 @@ def resolve(project: Project, hub, text: str, question: str, attachments: list) 
 
     for body in bodies:
         groups.append({"guessed": False, "items": items(parse(body))})
-    if not bodies and wanted(question):
+    shown = any(item["kind"] in VIEWS for group in groups for item in group["items"])
+    asked = [] if shown or attachments else repo_views(project, question, budget)
+    if asked:
+        groups.append({"guessed": True, "items": asked})
+    elif not bodies and wanted(question):
         lines = guess(project, question, attachments)
         if lines:
             groups.append({"guessed": True, "items": items(parse("\n".join(lines)))})
     return groups
+
+
+def repo_views(project: Project, question: str, budget: Budget) -> list[dict]:
+    """What askdb itself shows of a repository for this question, whatever the model answered."""
+    try:
+        views = gitview.recognise(project, question)
+    except Exception:
+        traceback.print_exc()
+        return []
+    out = []
+    for kind, source, *rest in views:
+        line = " ".join([kind, source, *filter(None, rest)])
+        try:
+            out.append(repo_item(project, kind, source, tuple(rest), budget))
+        except (diffs.DiffError, RuntimeError, QueryError, OSError) as exc:
+            out.append(error(line, str(exc).split("\n")[0][:200]))
+        except Exception:
+            traceback.print_exc()
+            out.append(error(line, "보여 주지 못했습니다"))
+    return out
 
 
 # --- guess (design §1.4) ----------------------------------------------------------------------------

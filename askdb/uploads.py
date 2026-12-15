@@ -19,7 +19,7 @@ import unicodedata
 import zipfile
 from pathlib import Path
 
-from . import extract, ingest, osdep
+from . import extract, ingest, mail, osdep
 from .config import Project, slug
 from .db import QueryError, run_query
 
@@ -32,7 +32,7 @@ MAX_SEGMENTS, MAX_PATH, MAX_STEM = 8, 240, 80
 
 OFFICE = {".xlsx", ".docx", ".pptx", ".hwpx"}
 TEXT = ingest.TEXT_EXT | ingest.CSV_EXT | ingest.JSON_EXT
-ACCEPTED = TEXT | OFFICE | ingest.MEDIA_EXT | {".parquet", ".pdf", ".hwp"}
+ACCEPTED = TEXT | OFFICE | ingest.MEDIA_EXT | {".parquet", ".pdf", ".hwp", ".msg", ".eml"}
 TEXT_NAMES = {"Dockerfile", "Makefile"}
 DEVICES = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -205,6 +205,8 @@ def clean_path(rel: str) -> list[str]:
         raise Refused(f"경로가 {MAX_PATH}자를 넘습니다")
     name = cleaned[-1]
     extension = os.path.splitext(name)[1].lower()
+    if extension in mail.ARCHIVES:
+        raise Refused(mail.ARCHIVE_REASON)
     if extension and extension not in ACCEPTED:
         raise Refused(UNSUPPORTED)
     return cleaned
@@ -215,14 +217,19 @@ def _check_content(name: str, path: Path) -> None:
     extension = os.path.splitext(name)[1].lower()
     with path.open("rb") as handle:
         head = handle.read(4096)
+    if reason := extract.locked(path, extension):
+        raise Refused(reason)
     if extension in OFFICE:
         if head.startswith(OLE):
-            raise Refused("암호가 걸린 문서는 읽을 수 없습니다")
+            raise Refused(MISMATCH)
         if not head.startswith(b"PK\x03\x04"):
             raise Refused(MISMATCH)
     elif extension == ".hwp":
         if head.startswith(b"HWP Document File V"):
             raise Refused("HWP 3.x 이하 형식은 지원하지 않습니다")
+        if not head.startswith(OLE):
+            raise Refused(MISMATCH)
+    elif extension == ".msg":
         if not head.startswith(OLE):
             raise Refused(MISMATCH)
     elif extension == ".pdf":
@@ -375,7 +382,7 @@ def unpack(project: Project, source: dict, path: Path) -> tuple[list[dict], list
         if len(infos) > MAX_ENTRIES:
             raise Refused(f"압축 파일 안의 항목이 {MAX_ENTRIES}개를 넘습니다")
         if any(info.flag_bits & 1 for info in infos):
-            raise Refused("암호가 걸린 zip 파일은 풀 수 없습니다")
+            raise Refused(extract.ENCRYPTED)
         declared = sum(info.file_size for info in infos)
         if declared > MAX_UNPACKED:
             raise Refused(f"압축을 풀면 {MAX_UNPACKED // 1_000_000}MB를 넘습니다")

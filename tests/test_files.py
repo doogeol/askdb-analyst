@@ -358,7 +358,7 @@ def test_sync_indexes_hwpx_like_any_document(tmp_path, monkeypatch):
     assert rows(project, "SELECT content FROM docs.chunks") == [["환불 규정 안내\npassword: [REDACTED]"]]
     assert rows(project, "SELECT path FROM docs.search('환불 규정') LIMIT 1") == [["규정.hwpx"]]
     skipped = dict(rows(project, "SELECT path, reason FROM agents.skipped"))
-    assert skipped["규정.hwpx:2"] == "비밀값 가림 1줄" and skipped["bad.hwpx"].startswith("읽기 실패")
+    assert skipped["규정.hwpx:2"] == "비밀값 가림 1줄" and skipped["bad.hwpx"] == extract.ENCRYPTED
     monkeypatch.setattr(ingest, "MAX_OFFICE", 10)
     sync(project)
     assert dict(rows(project, "SELECT path, reason FROM agents.skipped"))["규정.hwpx"] == "크기 초과"

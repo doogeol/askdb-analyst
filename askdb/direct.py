@@ -309,7 +309,8 @@ def run_config(section: dict) -> DirectRun:
     if not section["models"]:
         raise DirectError(NO_MODELS)
     key = stored_key(section)
-    settings = {"baseURL": section["base_url"]}
+    # No time limit on an AI task: OpenCode's own are 5 minutes for the first byte and 15 between chunks.
+    settings = {"baseURL": section["base_url"], "headerTimeout": False, "chunkTimeout": False}
     if key:
         if section["header"]:
             settings["headers"] = {section["header"]: "{env:" + ENV_KEY + "}"}

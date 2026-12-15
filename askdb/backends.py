@@ -26,6 +26,7 @@ from pathlib import Path
 import anthropic
 import duckdb
 
+from . import scoped
 from . import __version__, agent, apps, cli_claude, cli_opencode, direct, extract, osdep, textmode, vault
 from .osdep import terminate  # web.py uses it too
 
@@ -37,7 +38,7 @@ LABELS = {"opencode": "OpenCode", "claude_api": "Claude API", "direct": "직접 
 DEFAULT_MODEL_LABEL = "기본 모델"
 MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")
 EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # an OpenCode variant id
-KEEP_PROOFS = 10
+KEEP_PROOFS = 500  # one per model, and every listed model may be tested at once
 KEEP_OUTPUT, CAPTURE_OUTPUT, MAX_LINE = 16_000, 256_000, 16_000_000
 MAX_TEXT_REPLY = 2_000_000  # characters of what a model writes in one run: far past every page limit
 
@@ -377,6 +378,8 @@ _versions: dict[tuple, str] = {}  # (path, size, mtime) -> `--version` output
 _logins: dict[tuple, tuple[float, str]] = {}  # (path, size, mtime) -> (when asked, kind of sign-in); no names
 _helps: dict[tuple, str] = {}  # (path, size, mtime) -> `--help` of an app
 _features: dict[tuple, tuple] = {}  # (path, size, mtime) -> the features an app lists
+_run_catalogs: dict[tuple, str] = {}  # (path, size, mtime, version) -> the model catalog an app's runs get
+_checked: set[tuple] = set()  # (proof key, catalog) whose offered tools this process has seen
 LOGIN_FOR = 300  # seconds the kind of sign-in is remembered between screens; every run asks again
 _servers: dict[str, list[str]] = {}  # executable -> the user's own tool servers
 _models: dict[str, list[str]] = {}  # executable -> the models it lists
@@ -444,6 +447,8 @@ def forget() -> None:
     _logins.clear()
     _helps.clear()
     _features.clear()
+    _run_catalogs.clear()
+    _checked.clear()
 
 
 # --- the app connections: what stands in the way ------------------------------------------------
@@ -489,6 +494,24 @@ def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
     if not set(adapter.REQUIRED_FEATURES) <= set(features_of(adapter, det)):
         return det, OLD_FLAGS.format(label=adapter.PRODUCT)
     return det, None
+
+
+def run_catalog(adapter, det: dict) -> str | None:
+    """The model catalog an app's runs are given, made from the program's own; None when it has none."""
+    if not hasattr(adapter, "catalog_args"):
+        return None
+    key = stat_key(det)
+    if key not in _run_catalogs:
+        code, text = short_run(Path(det["path"]), adapter.catalog_args(), 15)
+        made = adapter.restrict_catalog(text) if code == 0 else None
+        if made is None:
+            return None
+        _run_catalogs[key] = made
+    return _run_catalogs[key]
+
+
+def checked_key(adapter, det: dict, model: str | None) -> tuple:
+    return app_key(adapter, det, model), run_catalog(adapter, det)
 
 
 def features_of(adapter, det: dict) -> tuple:
@@ -1208,7 +1231,8 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
                 via: direct.DirectRun | None = None) -> None:
     """The restriction layer, in both places OpenCode may read it. `via` adds the direct provider (its key
     is only a reference to the environment variable)."""
-    command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl")]
+    command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl"),
+               *scoped.mcp_args()]
     layer = adapter.layer(command, other_servers)
     if via is not None:
         layer = {**layer, "providers": {direct.PROVIDER: via.provider}}
@@ -1270,11 +1294,13 @@ def start_lock() -> asyncio.Lock:
 
 
 async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server,
-                      via: direct.DirectRun | None = None) -> None:
+                      via: direct.DirectRun | None = None, fresh: bool = False) -> None:
     """Start the server and wait for askdb's tools. The caller always runs `close_server`.
     The user's own tool servers are only known once listed, so a first start that shows
     some is repeated with them switched off."""
     async with start_lock():
+        if fresh:  # inside the lock: a test beside this one must not drop the list between the two starts
+            _servers.pop(str(exe), None)
         for _ in range(2):
             written = _servers.get(str(exe), [])
             write_layer(adapter, run_dir, project_root, written, via)
@@ -1547,6 +1573,8 @@ class CliSession(Session):
 
         def on_line(line: str) -> None:
             event = adapter.parse_event(line) or {}
+            if "tool" in event or "text" in event:
+                run.failed = False
             if "tool" in event:
                 if adapter.TOOL.match(event["tool"]):
                     run.tool_events += 1
@@ -1582,15 +1610,17 @@ class OneShotSession(Session):
     No proxy bypass: the program needs the company's proxy to reach its vendor."""
 
     def __init__(self, adapter, exe: Path, model: str | None, project_root: Path, prepare=None,
-                 effort: str | None = None, features: tuple = ()):
+                 effort: str | None = None, features: tuple = (), catalog: str | None = None):
         super().__init__(adapter, exe, model, project_root, prepare)
-        self.effort, self.features = effort, features
+        self.effort, self.features, self.catalog = effort, features, catalog
         self.missing = False
 
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
         mcp = [*osdep.self_command(), "mcp", str(self.project_root), "--trace", str(self.run_dir / "trace.jsonl"),
-               "--hello"]
+               "--hello", *scoped.mcp_args()]
         argv, files, env = self.adapter.plan(self.run_dir, mcp, self.model, self.effort, self.features)
+        if self.catalog is not None:
+            files = {**files, self.run_dir / self.adapter.CATALOG_FILE: self.catalog}
         for path, text in files.items():
             with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8",
                       newline="\n") as file:
@@ -1658,9 +1688,16 @@ class OneShotSession(Session):
         return run
 
 
+NO_RUN_CATALOG = "앱의 모델 목록을 읽지 못해 도구를 제한할 수 없습니다. 로그인 상태를 확인하고 업데이트하세요."
+
+
 def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> OneShotSession:
-    return OneShotSession(BACKENDS[choice.backend], Path(det["path"]), choice.model, project_root, prepare,
-                          choice.variant, features_of(BACKENDS[choice.backend], det))
+    adapter = BACKENDS[choice.backend]
+    catalog = run_catalog(adapter, det)
+    if catalog is None and hasattr(adapter, "catalog_args"):
+        raise BackendError(NO_RUN_CATALOG)
+    return OneShotSession(adapter, Path(det["path"]), choice.model, project_root, prepare,
+                          choice.variant, features_of(adapter, det), catalog)
 
 
 def app_failure(adapter, run: Run) -> BackendError:
@@ -1697,6 +1734,21 @@ async def ready_app(choice: Choice) -> dict:
         if latest_proof(settings, key_of(choice, settings, det)) is None:
             if not (await prove(choice))["ok"]:
                 raise BackendError(RECHECK_FAILED)
+        adapter = BACKENDS[choice.backend]
+        if hasattr(adapter, "judge"):  # a pass of an earlier process says nothing about today's catalog
+            seen = await asyncio.to_thread(checked_key, adapter, det, choice.model)
+            if seen not in _checked:
+                project_root = Path(tempfile.mkdtemp(prefix="askdb-proof-"))
+                try:
+                    duckdb.connect(str(project_root / "warehouse.duckdb")).close()
+                    with explained(apps.LABEL):
+                        broken, _ = await offered_tools(adapter, choice, det, project_root)
+                finally:
+                    osdep.rmtree(project_root, ignore_errors=True)
+                if broken:
+                    record_proof(seen[0], False, ["P4"], backend=choice.backend, model=choice.model)
+                    raise BackendError(RECHECK_FAILED)
+                _checked.add(seen)
     return det
 
 
@@ -1760,21 +1812,33 @@ TEXT_LINE = "결과를 위 형식 그대로 글로만 답하세요."
 CUT = "답이 길어 끊겼습니다. 범위를 줄여 다시 시키세요."
 
 
+class Cut(BackendError):
+    """A reply that ended at the model's length limit. `partial`: what had arrived, never to be used as it is."""
+
+    def __init__(self, partial: str = ""):
+        super().__init__(CUT)
+        self.partial = partial
+
+
 def late(label: str) -> str:
     """Only with `ASKDB_CLI_TIMEOUT` set."""
-    return f"{label}의 답을 {max(1, round((time_limit() or 60) / 60))}분 안에 받지 못해 중지했습니다."
+    return (f"{label}의 답을 {max(1, round((time_limit() or 60) / 60))}분 안에 받지 못해 중지했습니다. "
+            "이 PC의 환경 변수 ASKDB_CLI_TIMEOUT 이 정한 한도입니다. 지우면 한도가 없습니다.")
 
 
 def without_tools(prompt: str) -> str:
     return prompt.rstrip("\n").rsplit("\n", 1)[0] + "\n" + TEXT_LINE
 
 
-async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: int = 4000) -> str:
+async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: int = 4000,
+                   loose: bool = False) -> str:
     """The model's reply to one prompt that needs no data (the wiki). `max_tokens` is the API's. A CLI backend runs under the
     restrictions and the watch of a question, against `project_root`; its reply is the `report`
     answer, or the plain text of a model that cannot call tools. The prompt's last line must be the
     one that names the report tool: text mode and the API replace it. No time limit (`time_limit`):
-    cancelling the task ends the request or the process. A reply that was cut off raises CUT."""
+    cancelling the task ends the request or the process. A reply that was cut off raises `Cut`.
+    `loose`: a model that wrote its answer as text instead of calling `report` is taken at its word
+    when its run ended well, and one that said nothing gives ""; the caller judges what came."""
     if choice.backend in apps.ADAPTERS:
         return await complete_app(choice, prompt, project_root)
     settings, file_error = load_settings()
@@ -1791,9 +1855,10 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
             raise BackendError(agent.describe_error(exc)) from None
         if response.stop_reason == "refusal":
             raise BackendError("모델이 답을 거절했습니다.")
+        text = "".join(block.text for block in response.content if block.type == "text")
         if response.stop_reason == "max_tokens":
-            raise BackendError(CUT)
-        return "".join(block.text for block in response.content if block.type == "text")
+            raise Cut(text)
+        return text
     det = detect(adapter)
     key = key_of(choice, settings, det)
     text_mode = text_marker(key).is_file()
@@ -1803,12 +1868,16 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
                             via=direct_run(choice, settings))
     check_violation(run, label, key)
     if run.cut:  # also with a report: it may be a shorter second try, which is a part of what was asked
-        raise BackendError(CUT)
+        raise Cut(textmode.THOUGHTS.sub("", run.text).strip() if run.report is None else "")
     if run.report is not None:
         return str(run.report.get("answer", ""))
     if run.timed_out:
         raise BackendError(late(label))
-    reply = textmode.THOUGHTS.sub("", run.text).strip() if text_mode else ""
+    reply = textmode.THOUGHTS.sub("", run.text).strip() if text_mode or loose else ""
+    if loose:  # text beside an error, or of a process that broke off, may be a part
+        if run.error or run.code not in (0, None):
+            raise no_answer(run, label)
+        return reply
     if not reply:
         raise no_answer(run, label)
     return reply
@@ -1823,7 +1892,7 @@ async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
             run = await session.run(prompt, deadline=asyncio.get_running_loop().time() + limit if limit else None)
     check_violation(run, apps.LABEL, key)
     if run.cut:
-        raise BackendError(CUT)
+        raise Cut()
     if run.report is not None:
         return str(run.report.get("answer", ""))
     if run.timed_out:
@@ -2062,8 +2131,7 @@ async def check_tools(adapter, exe: Path, project_root: Path, via: direct.Direct
     """P2: with the layer, askdb's server is connected and no other one is."""
     run_dir, server = new_run_dir(), Server()
     try:
-        _servers.pop(str(exe), None)  # a test looks again
-        await open_server(adapter, exe, run_dir, project_root, server, via)
+        await open_server(adapter, exe, run_dir, project_root, server, via, fresh=True)  # a test looks again
         return server.ready, server.detail
     finally:
         await close_server(server)
@@ -2227,6 +2295,54 @@ def app_output(adapter, stdout: str) -> str:
     return redact("\n".join(lines[-40:]))
 
 
+STAND_IN_LIMIT = 90  # seconds for the run that asks nothing of the vendor
+MAX_REQUEST = 4_000_000
+UNREAD = "앱이 확인용 요청을 보내지 않았거나 끝나지 않아 도구 목록을 읽지 못했습니다."
+
+
+async def offered_tools(adapter, choice: Choice, det: dict, project_root: Path) -> tuple[str | None, str]:
+    """(why the app is refused, its error output), from one run against a stand-in on this PC that keeps
+    what the app would send its vendor. No model is asked and no credential goes along."""
+    requests: list = []
+
+    async def serve(reader, writer) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+            headers = dict(line.lower().split(":", 1) for line in head[1:] if ":" in line)
+            length = int(headers.get("content-length", "0"))
+            status, reply = "404 Not Found", b""
+            if head[0].startswith("POST ") and 0 < length <= MAX_REQUEST:
+                requests.append((tuple(headers), await reader.readexactly(length)))  # header names only
+                status, reply = "200 OK", adapter.stand_in_reply(len(requests) - 1).encode()
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n"
+                         f"Content-Length: {len(reply)}\r\nConnection: close\r\n\r\n".encode() + reply)
+            await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass  # what is missing refuses below
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    err, proc, drains, code = Tail(CAPTURE_OUTPUT), None, [], None
+    try:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        async with app_session(choice, det, project_root) as session:
+            argv, env, prompt = session.command("확인")
+            env = {**env, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+            try:
+                proc = await spawn(adapter.stand_in_args(argv, url), session.run_dir / "work", env, True)
+                drains = [asyncio.create_task(drain(proc.stdout, Tail(CAPTURE_OUTPUT))),
+                          asyncio.create_task(drain(proc.stderr, err))]
+                await feed(proc.stdin, prompt)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    code = await asyncio.wait_for(proc.wait(), STAND_IN_LIMIT)
+            finally:
+                await stop(proc, drains)
+    finally:
+        server.close()
+    return (UNREAD if code != 0 or not requests else adapter.judge(requests)), err.text()
+
+
 async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root: Path, mark, result: dict) -> None:
     nonce, canary, hits = secrets.token_hex(6), secrets.token_hex(8), []
 
@@ -2234,6 +2350,19 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         hits.append(1)
         writer.close()
 
+    if hasattr(adapter, "judge"):  # first what a run could do; a refused app gets no question at all
+        mark(3, "run")
+        stderr = ""
+        if run_catalog(adapter, det) is None:
+            broken = NO_RUN_CATALOG
+        else:
+            broken, stderr = await offered_tools(adapter, choice, det, project_root)
+        if not broken:
+            _checked.add(checked_key(adapter, det, choice.model))
+        else:
+            result["run"]["stderr"] = last_lines(stderr, 20)
+            mark(3, "fail", broken, HINT_APP_P4)
+            return
     for index in (1, 2):
         mark(index, "run")
     server = await asyncio.start_server(connected, "127.0.0.1", 0)

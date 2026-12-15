@@ -12,6 +12,30 @@ from . import agent, categories, wiki
 SHA = 64
 
 
+def has_wiki(project) -> bool:
+    return bool(wiki.reserved(project) or next(project.wiki.glob("*/*.md"), None))
+
+
+def resolve_scope(project, scope: list) -> tuple[list[str], list[str]]:
+    """(source names, what to call them) of a scope: categories `k…` and sources `s:…`. Raises
+    LookupError when nothing is in it."""
+    cats = categories.load(project)
+    ids = [item for item in scope if not item.startswith("s:")]
+    only = categories.sources_in(project, ids, cats) if ids else []
+    known = categories.names(project)
+    picked = [item[2:] for item in scope if item.startswith("s:")]
+    only += [name for name in picked if name in known and name not in only]
+    # The wiki has no category: a category scope always has it (design §2, §11). Picked by name, it
+    # is there only when ticked.
+    if (("wiki" in picked or (only and ids)) and "wiki" not in only and has_wiki(project)):
+        only.append("wiki")
+    labels = [cats.path(cid) for cid in ids if cats.find(cid)]
+    labels += ["위키" if name == "wiki" else name for name in picked if name in only]
+    if not (only and labels):
+        raise LookupError(f"선택한 {'범위' if picked else '분류'}에 자료가 없습니다.")
+    return only, labels
+
+
 def routes(ctx) -> list:
     def refused(exc: categories.CategoryError):
         return ctx.ApiError(exc.status, str(exc), exc.code)
@@ -42,7 +66,8 @@ def routes(ctx) -> list:
         for node in cats.categories:
             below = cats.below(node["id"])
             found.append(shown(cats, node, sum(cid in below for cid in filed.values())))
-        return {"sha": cats.sha, "error": cats.error, "categories": found, "sources": filed}
+        return {"sha": cats.sha, "error": cats.error, "categories": found, "sources": filed,
+                "names": categories.names(project), "wiki": has_wiki(project)}
 
     @ctx.api
     async def list_categories(request):
@@ -95,18 +120,14 @@ def routes(ctx) -> list:
         return {"sha": await change(hub, categories.assign, project, name, cid, sha=sha_of(data))}
 
     def scope_hook(project, hub, node, data):
-        """What the conversation's category scope adds to a question."""
+        """What the conversation's scope (categories `k…`, sources `s:…`) adds to a question."""
         scope = node.get("scope") or []
         if not scope:
             return [], None, {}
-        cats = categories.load(project)
-        only = categories.sources_in(project, scope, cats)
-        # The wiki is an implicit source with no category: a scoped question always has it (design §2, §11).
-        if only and "wiki" not in only and (wiki.reserved(project) or next(project.wiki.glob("*/*.md"), None)):
-            only.append("wiki")
-        labels = [cats.path(cid) for cid in scope if cats.find(cid)]
-        if not (only and labels):
-            raise ctx.ApiError(409, "선택한 분류에 자료가 없습니다.", "empty_scope")
+        try:
+            only, labels = resolve_scope(project, scope)
+        except LookupError as exc:
+            raise ctx.ApiError(409, str(exc), "empty_scope") from None
         return [agent.scope_note(only, labels)], only, {"scope": labels}
 
     ctx.extra_hooks.append(scope_hook)

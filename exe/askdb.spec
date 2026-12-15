@@ -33,6 +33,10 @@ hiddenimports = ["_duckdb", "olefile", "anyio._backends._asyncio", *submodules("
                  # Decks: charts embed a workbook (xlsxwriter); lxml loads _elementpath from C.
                  *submodules("pptx"), *submodules("xlsxwriter"), "lxml._elementpath"]
 
+if sys.platform == "win32":  # zoneinfo finds its zones in the tzdata package
+    datas += collect_data_files("tzdata")
+    hiddenimports += submodules("tzdata")
+
 DESKTOP = sys.platform in ("win32", "darwin") and importlib.util.find_spec("webview") is not None
 if DESKTOP:  # pywebview's own hook brings its scripts and the WebView2 loader DLLs
     datas += collect_data_files("webview")

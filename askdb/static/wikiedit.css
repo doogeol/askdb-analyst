@@ -365,6 +365,13 @@
 .wa p{margin:0;overflow-wrap:anywhere}
 .wa .switch{align-self:flex-start}
 .wa-ask{width:100%}
+.wa-model{flex-wrap:wrap;align-items:flex-end;gap:var(--sp-3)}
+.wa-pick{min-width:0}
+.wa-pick>summary{cursor:pointer;font:var(--f-cap);color:var(--ink2)}
+.wa-pick[open]>summary{margin-bottom:var(--sp-2)}
+.wa-pick .scope-list{max-height:min(30vh,260px)}
+.wa-pick>input{width:100%}
+.wa .wa-over{color:var(--ink);font-weight:var(--w-med)}
 .wa-scope,.wa-tabs{margin:0;padding:0;border:0;display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);min-width:0}
 .wa-scope>legend{padding:0;margin-bottom:var(--sp-1);font:var(--f-cap);color:var(--ink2)}
 .wa-wait{display:flex;align-items:center;gap:var(--sp-2)}

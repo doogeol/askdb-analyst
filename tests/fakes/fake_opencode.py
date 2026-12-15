@@ -253,6 +253,9 @@ def main(argv):
                                           "message": f"Variant unavailable for {model}: {variant}"})
                 return
             emit(type="message", modelID=model)
+            if model in os.environ.get("FAKE_BROKEN", "").split(","):
+                emit(type="error", error={"type": "provider.auth", "message": "no access to this model"})
+                sys.exit(1)
         grandchild("run")
         if MODE == "noisy":
             sys.exit(1)

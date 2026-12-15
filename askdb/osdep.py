@@ -467,6 +467,44 @@ def data_home() -> Path:
     return (Path(base) if os.path.isabs(base) else Path.home() / ".local" / "share") / "askdb"
 
 
+def change_time_ns(path: Path, info: os.stat_result) -> int | None:
+    """When the file was last changed, by a clock no ordinary program sets back. POSIX: ctime.
+    Windows: ctime is the time of creation there, so NTFS's ChangeTime is asked for. None where
+    there is none (FAT and exFAT keep none): then an unchanged stat proves nothing."""
+    if not WINDOWS:
+        return info.st_ctime_ns
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):  # FILE_BASIC_INFO
+            _fields_ = [("creation", ctypes.c_int64), ("access", ctypes.c_int64), ("write", ctypes.c_int64),
+                        ("change", ctypes.c_int64), ("attributes", wintypes.DWORD)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                                        wintypes.DWORD]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # FILE_READ_ATTRIBUTES, shared with everyone, OPEN_EXISTING: the content is not opened.
+        handle = kernel.CreateFileW(os.path.abspath(path), 0x80, 7, None, 3, 0x02000000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            basic = Basic()
+            if not kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                return None
+        finally:
+            kernel.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+    if basic.change <= 0:
+        return None
+    return (basic.change - 116_444_736_000_000_000) * 100  # 100 ns since 1601 -> ns since 1970
+
+
 def make_private(handle: int) -> None:
     """Owner-only mode on an open file. Windows relies on the profile folder's permissions."""
     if not WINDOWS:

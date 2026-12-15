@@ -1,27 +1,80 @@
 """What a full build may take over from the warehouse it replaces (docs/design-incremental-sync.md).
 
-The build itself is always the full one: every source is listed, every table name is decided again,
-and models, profiles, metadata and the search index are made anew. Only two results are reused,
-each only with proof:
+Every source is listed and every table name is decided again. When every input of the build is the
+same as the last time, the warehouse is kept as it is (`Cache.fingerprint`); otherwise models,
+profiles, metadata and the search index are made anew. Reused, each only with proof:
 
 - what one file became (tables, chunks, notes), when the file's bytes, the entry of its source and
   this program are the same, and what the old warehouse holds is still what was read then;
 - how many values of one column are found in another, when both columns hold the same values.
+
+A file whose stat (`_stamp`) is the one it had when it was read is not read again.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import sys
+import time
 from functools import lru_cache
 from pathlib import Path
 
 import duckdb
 
 from . import __version__, osdep
+from .config import Project
 
 CACHE, JOIN_CACHE = "agents.ingest_cache", "agents.join_cache"
 DOCUMENT_COLUMNS = "source, path, ext, bytes, lines, sha256, has_private_key"
+
+
+STATE, STAMPS = "build-state.json", "file-stamps.json"  # in `project.local`
+# A file written this shortly before it was read may be written again without its times moving
+# (coarse clocks of some file systems and shares): its stat is not remembered.
+RACY_NS = 3_000_000_000
+
+
+def _stamp(path: Path, info) -> list | None:
+    """What moves when a file is written or replaced; the change time cannot be set back by a
+    program. None: the file system keeps none, and the file is read every time."""
+    changed = osdep.change_time_ns(path, info)
+    return None if changed is None else [info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev]
+
+
+def warehouse_stamp(path: Path) -> list | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return [info.st_size, info.st_mtime_ns, info.st_ino]
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
+        osdep.replace(temp, path)
+    except OSError:  # without it the next sync reads and builds more, never less
+        pass
+
+
+@lru_cache(maxsize=1)
+def whole_program() -> str:
+    """`program()` and every other module: any of them may decide what a build holds."""
+    here = Path(__file__).parent
+    digest = hashlib.sha256(program().encode())
+    for path in sorted(here.glob("*.py")) + sorted(here.glob("sql/*.sql")):
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 class Failed(BaseException):
@@ -45,7 +98,7 @@ def program() -> str:
         parts.append(f"{info.st_size}:{info.st_mtime_ns}")
     digest = hashlib.sha256("\0".join(parts).encode())
     for path in sources:
-        if path.name.startswith(("ingest", "extract", "config", "reuse", "model", "xlsx")) or path.suffix == ".sql":
+        if path.name.startswith(("ingest", "extract", "mail", "config", "reuse", "model", "xlsx")) or path.suffix == ".sql":
             digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -88,8 +141,24 @@ def chunk_signatures(con, table: str) -> dict:
 class Cache:
     """One per build. `previous` None: nothing is reused, but the next build may reuse this one."""
 
-    def __init__(self, con, previous: Path | None):
-        self.con = con
+    def __init__(self, con, previous: Path | None, project: Project):
+        self.con, self.project = con, project
+        self.state = _read_json(project.local / STATE)
+        self.models = sorted(project.models.glob("*.sql"))
+        # The old warehouse is byte for byte what a build without user models left: what it holds
+        # needs no second look.
+        self.pristine = bool(previous and self.state.get("program") == program() and self.state.get("models") is False
+                             and self.state.get("warehouse") == warehouse_stamp(previous))
+        stamps = _read_json(project.local / STAMPS) if previous else {}
+        self.old_stamps = stamps.get("files", {}) if stamps.get("program") == program() else {}
+        self.stamps: dict[str, list] = {}
+        self.expected = 0  # files of the sources that are to be read or listed
+        self.inert: list[tuple] = []  # files that are never opened: (source, path, bytes)
+        self.history = hashlib.sha256()
+        self.texts: dict[tuple[str, str], str] = {}  # entries as they were stored
+        self.tables: list[tuple[str, str]] = []  # (old, new) still to be copied
+        self.documents: list[list] = []
+        self.media: list[list] = []
         self.entries: dict[tuple[str, str], tuple[str, dict]] = {}  # of the old warehouse
         self.joins: dict[tuple[str, str], tuple[int, int]] = {}
         self.used_joins: dict[tuple[str, str], tuple[int, int]] = {}
@@ -106,31 +175,65 @@ class Cache:
             self.attached = True
             for source, path, key, data in con.execute(f"SELECT * FROM previous.{CACHE}").fetchall():
                 self.entries[source, path] = key, json.loads(data)
+                self.texts[source, path] = data
             for child, parent, total, hit, made_by in con.execute(f"SELECT * FROM previous.{JOIN_CACHE}").fetchall():
                 if made_by == program():
                     self.joins[child, parent] = total, hit
-            self.chunks = chunk_signatures(con, "previous.docs.chunks")
+            if not self.pristine:
+                self.chunks = chunk_signatures(con, "previous.docs.chunks")
         except (duckdb.Error, ValueError):  # built before this, damaged, or held open: read everything
-            self.entries, self.joins = {}, {}
+            self.entries, self.joins, self.pristine = {}, {}, False
 
     # --- files ----------------------------------------------------------------------------------
 
-    def file(self, loader, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None,
-             content: str | None, before) -> None:
-        """`loader.file`, or what it did the last time. `raw`, `content` (the SHA-256) and `before`
-        (the stat) come from the guarded read of `ingest.load_entries`; nothing is read here. No
-        `content`: the file was not read that way and is never taken over."""
-        from . import extract, ingest
-        from .ingest import SQLITE_EXT, data_stem
+    def _key(self, loader, source: str, rel: str, ambiguous: set[str], content: str) -> str:
+        from . import extract, ingest, mail
+        from .ingest import data_stem
 
-        # SQLite: rows may sit in a journal beside the file.
-        if content is None or path.suffix.lower() in SQLITE_EXT:
-            loader.file(source, path, rel, ambiguous, raw)
-            return
-        key = hashlib.sha256(json.dumps(
-            [program(), _limits(ingest, extract), content, loader.options[source],
+        return hashlib.sha256(json.dumps(
+            [program(), _limits(ingest, extract, mail), content, loader.options[source],
              data_stem(rel) in ambiguous],
             sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+    def take(self, loader, source: str, rel: str, ambiguous: set[str], path: Path, before) -> bool:
+        """Without reading the file: its stat is the one it had when it was last read."""
+        place = json.dumps([source, rel], ensure_ascii=False)
+        known = self.old_stamps.get(place)
+        found = self.entries.get((source, rel))
+        if not known or not found or known[0] != _stamp(path, before):
+            return False
+        if found[0] != self._key(loader, source, rel, ambiguous, known[1]) or not self._replay(
+                loader, source, rel, found[1]):
+            return False
+        self.stamps[place] = known
+        self.made[source, rel] = found
+        self.reused += 1
+        return True
+
+    def file(self, loader, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None,
+             content: str | None, before, began: int) -> None:
+        """`loader.file`, or what it did the last time. `raw`, `content` (the SHA-256), `before`
+        (the stat) and `began` (the time the read began) come from the guarded read of
+        `ingest.load_entries`; nothing is read here. No `content`: the file was not read that way
+        and is never taken over."""
+        from . import extract, ingest
+        from .ingest import DATA_EXT, MEDIA_EXT, OFFICE_EXT, PROBED, SQLITE_EXT
+
+        ext = path.suffix.lower()
+        # SQLite: rows may sit in a journal beside the file.
+        if content is None or ext in SQLITE_EXT:
+            loader.file(source, path, rel, ambiguous, raw)
+            # What is never opened is listed by its name and size alone.
+            if content is None and (ext in MEDIA_EXT or ext not in DATA_EXT | OFFICE_EXT | extract.FORMATS
+                                    or ext not in SQLITE_EXT and before.st_size > max(PROBED, ingest.MAX_DATA,
+                                                                                     ingest.MAX_OFFICE)):
+                self.inert.append((source, rel, before.st_size))
+            return
+        stamp = _stamp(path, before)
+        # stamp[2] is the change time; one that moved while the file was read is recent, too.
+        if stamp and max(before.st_mtime_ns, stamp[2]) < began - RACY_NS:
+            self.stamps[json.dumps([source, rel], ensure_ascii=False)] = [stamp, content]
+        key = self._key(loader, source, rel, ambiguous, content)
         found = self.entries.get((source, rel))
         if found and found[0] == key and self._replay(loader, source, rel, found[1]):
             self.made[source, rel] = found
@@ -138,6 +241,7 @@ class Cache:
             return
         tables, skipped, chunk = len(loader.tables), len(loader.skipped), loader.chunk_id
         asked: list[tuple] = []
+        mails = len(loader.mails)
         given: list[str] = []
         original = loader.name
 
@@ -146,7 +250,7 @@ class Cache:
             given.append(original(*parts))
             return given[-1]
 
-        loader.name = name
+        loader.name, loader.document = name, None
         try:
             loader.file(source, path, rel, ambiguous, raw)
         finally:
@@ -158,11 +262,17 @@ class Cache:
                 or any(str(n["reason"]).startswith(PASSING) for n in notes)):
             return
         made = loader.tables[tables:]
-        document = self.con.execute(f"SELECT {DOCUMENT_COLUMNS} FROM docs.files WHERE source = ? AND path = ?",
-                                    [source, rel]).fetchone()
-        media = self.con.execute("SELECT * FROM docs.media WHERE source = ? AND path = ?", [source, rel]).fetchone()
+        if loader.batch:
+            document = loader.document
+        else:
+            document = self.con.execute(f"SELECT {DOCUMENT_COLUMNS} FROM docs.files WHERE source = ? AND path = ?",
+                                        [source, rel]).fetchone()
+        media = None
+        if ext in MEDIA_EXT:
+            media = self.con.execute("SELECT * FROM docs.media WHERE source = ? AND path = ?", [source, rel]).fetchone()
         entry = {"asked": asked, "notes": notes, "document": document, "media": media,
                  "chunks": loader.chunk_id - chunk,
+                 "mail": loader.mails[mails:],
                  "tables": [{**t, "signature": table_signature(self.con, "raw", t["table"]),
                              "name": given.index(t["table"]) if t["table"] in given else None} for t in made]}
         if any(t["name"] is None for t in entry["tables"]):
@@ -171,7 +281,7 @@ class Cache:
 
     def _replay(self, loader, source: str, rel: str, entry: dict) -> bool:
         held = self.chunks.get((source, rel))
-        if entry["chunks"]:
+        if entry["chunks"] and not self.pristine:
             if not held or held[1] != entry["chunks"] or held[2] != entry.get("chunk_sum"):
                 return False
         if entry["tables"]:
@@ -182,7 +292,7 @@ class Cache:
             if sum(t["source"] == source for t in loader.tables) + len(entry["asked"]) > limit:
                 return False
             try:
-                for table in entry["tables"]:
+                for table in [] if self.pristine else entry["tables"]:
                     if table_signature(self.con, "previous.raw", table["table"]) != table["signature"]:
                         return False
             except duckdb.Error:
@@ -193,49 +303,87 @@ class Cache:
             # what the file becomes under its new name is read, not assumed.
             loader.names.difference_update(names)
             return False
-        try:
-            self.con.execute("BEGIN")  # one commit a file, as `store_document`: each cost ms on Windows
-            for table in entry["tables"]:
-                new = names[table["name"]]
-                self.con.execute(f"CREATE TABLE raw.{_quote(new)} AS FROM previous.raw.{_quote(table['table'])}")
-                loader.tables.append({"table": new, "source": source, "origin": table["origin"]})
-                table["table"] = new
-            loader.skipped += entry["notes"]
-            if entry["document"]:
-                self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)", list(entry["document"]))
-            if entry["media"]:
-                self.con.execute("INSERT INTO docs.media VALUES (?,?,?,?)", list(entry["media"]))
-            if entry["chunks"]:
-                self.moved.append((source, rel, loader.chunk_id + 1))
-                loader.chunk_id += entry["chunks"]
-            self.con.execute("COMMIT")
-        except duckdb.Error as exc:
-            raise Failed(str(exc)) from None
+        for table in entry["tables"]:
+            new = names[table["name"]]
+            self.tables.append((table["table"], new))
+            loader.tables.append({"table": new, "source": source, "origin": table["origin"]})
+        loader.skipped += entry["notes"]
+        loader.mails += [tuple(found) for found in entry.get("mail", [])]
+        if entry["document"]:
+            self.documents.append(entry["document"])
+        if entry["media"]:
+            self.media.append(entry["media"])
+        if entry["chunks"]:
+            self.moved.append((source, rel, loader.chunk_id + 1))
+            loader.chunk_id += entry["chunks"]
         return True
+
+    def fingerprint(self, loader) -> str | None:
+        """Everything the build is made from, or None when that cannot be told: a file that has to
+        be read again, a source that failed, user models (they may give other rows from the same
+        data) or repository analysis (its snapshots are outside the sources' files). The wiki is
+        what `wiki.load` just put into the new warehouse."""
+        from . import extract, ingest, mail, model, sources, wiki
+
+        if (self.models or loader.failed_sources or len(self.made) + len(self.inert) != self.expected
+                or any(s.get("analytics") is not None for s in loader.options.values())):
+            return None
+        digest = hashlib.sha256()
+
+        def add(value) -> None:
+            digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode() + b"\n")
+
+        add([whole_program(), _limits(ingest, extract, mail, model, sources, wiki)])
+        for path in (self.project.config_path, self.project.overrides):
+            add(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+        add(sorted([s, p, key, [t["table"] for t in entry["tables"]]] for (s, p), (key, entry) in self.made.items()))
+        add(sorted(self.inert))
+        add(sorted(loader.ledger))
+        add(loader.skipped)
+        add(loader.tables)
+        add(self.history.hexdigest())
+        for sql in ("SELECT * FROM agents.wiki_pages", "SELECT * FROM agents.wiki_sources",
+                    "SELECT path, bytes, lines, sha256, has_private_key FROM docs.files WHERE source = 'wiki'"):
+            add(sorted(map(repr, self.con.execute(sql).fetchall())))
+        return digest.hexdigest()
+
+    def remember(self, fingerprint: str | None, stats: dict) -> None:
+        """After the warehouse at its place is the one these belong to."""
+        _write_json(self.project.local / STATE, {
+            "program": program(), "warehouse": warehouse_stamp(self.project.warehouse),
+            "models": bool(self.models), "fingerprint": fingerprint, "stats": stats})
+        _write_json(self.project.local / STAMPS, {"program": program(), "files": self.stamps})
 
     def loaded(self) -> None:
         """After every source, before anything else writes: copy the reused chunks in one statement,
         note what the new chunks hold, and let the old file go."""
+        from .ingest import insert_rows
+
         try:
+            self.con.execute("BEGIN")
+            for old, new in self.tables:
+                self.con.execute(f"CREATE TABLE raw.{_quote(new)} AS FROM previous.raw.{_quote(old)}")
+            insert_rows(self.con, "docs.files", ("VARCHAR",) * 3 + ("BIGINT", "BIGINT", "VARCHAR", "BOOLEAN"),
+                    self.documents)
+            insert_rows(self.con, "docs.media", ("VARCHAR",) * 3 + ("BIGINT",), self.media)
             if self.moved:
                 self.con.execute("CREATE TEMP TABLE moved (source VARCHAR, path VARCHAR, first BIGINT)")
-                self.con.execute("BEGIN")
-                self.con.executemany("INSERT INTO moved VALUES (?,?,?)", self.moved)
-                self.con.execute("COMMIT")
+                insert_rows(self.con, "moved", ("VARCHAR", "VARCHAR", "BIGINT"), self.moved)
                 self.con.execute(
                     "INSERT INTO docs.chunks SELECT m.first + c.chunk_id - min(c.chunk_id) OVER "
                     "(PARTITION BY c.source, c.path), c.source, c.path, c.start_line, c.end_line, c.content "
                     "FROM previous.docs.chunks c JOIN moved m USING (source, path) ORDER BY 1")
                 self.con.execute("DROP TABLE moved")
+            self.con.execute("COMMIT")
             if self.attached:
                 self.con.execute("DETACH previous")
                 self.attached = False
         except duckdb.Error as exc:
             raise Failed(str(exc)) from None
-        held = chunk_signatures(self.con, "docs.chunks")
-        for (source, rel), (_, entry) in self.made.items():
-            if entry["chunks"]:
-                entry["chunk_sum"] = held.get((source, rel), [0, 0, None])[2]
+        new = [(place, entry) for place, (_, entry) in self.made.items() if entry["chunks"] and "chunk_sum" not in entry]
+        held = chunk_signatures(self.con, "docs.chunks") if new else {}
+        for place, entry in new:
+            entry["chunk_sum"] = held.get(place, [0, 0, None])[2]
 
     # --- joins ----------------------------------------------------------------------------------
 
@@ -248,15 +396,19 @@ class Cache:
         return found
 
     def save(self) -> None:
+        from .ingest import insert_rows
+
         self.con.execute("BEGIN")  # one commit for all rows; a failure here discards the whole build
         self.con.execute(f"CREATE TABLE {CACHE} (source VARCHAR, path VARCHAR, key VARCHAR, data VARCHAR)")
         self.con.execute(f"CREATE TABLE {JOIN_CACHE} (child VARCHAR, parent VARCHAR, total BIGINT, "
                          "hit BIGINT, program VARCHAR)")
-        rows = [(source, rel, key, json.dumps(entry, ensure_ascii=False, default=str))
-                for (source, rel), (key, entry) in self.made.items()]
-        if rows:
-            self.con.executemany(f"INSERT INTO {CACHE} VALUES (?,?,?,?)", rows)
+        rows = []
+        for (source, rel), found in self.made.items():
+            old = self.entries.get((source, rel))  # taken over as it was: its text is at hand
+            text = (self.texts[source, rel] if old is found
+                    else json.dumps(found[1], ensure_ascii=False, default=str))
+            rows.append((source, rel, found[0], text))
+        insert_rows(self.con, CACHE, ("VARCHAR",) * 4, rows)
         rows = [(c, p, t, h, program()) for (c, p), (t, h) in self.used_joins.items()]
-        if rows:
-            self.con.executemany(f"INSERT INTO {JOIN_CACHE} VALUES (?,?,?,?,?)", rows)
+        insert_rows(self.con, JOIN_CACHE, ("VARCHAR", "VARCHAR", "BIGINT", "BIGINT", "VARCHAR"), rows)
         self.con.execute("COMMIT")

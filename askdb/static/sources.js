@@ -383,6 +383,7 @@ function restingCard() {
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
+    stats.unchanged && h("p", { class: "small muted" }, stats.note),
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
 
@@ -1196,7 +1197,7 @@ function leftOut(review) {
     review.problems.map((p) => callout("crit", h("p", { class: "message" }, p))),
     rows.length > 0 && h("details", { open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
       summary(`제외된 파일 ${count}개${why ? ` · ${why}` : ""}`, { "data-key": "skipped" }),
-      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF와 한글(.hwp)은 읽는 구성 요소가 설치되어 있어야 가져옵니다."),
+      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF, 한글(.hwp), Outlook 메일(.msg)은 읽는 구성 요소가 설치되어 있어야 가져옵니다. 메일은 .msg·.eml로 저장해 넣으세요(.pst/.ost는 읽지 않습니다)."),
       names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
         h("select", { id: "skip-source", "data-key": "skip-source", onchange: (e) => { filter = e.target.value; paintTable(); } },
           h("option", { value: "" }, "전체"), names.map((n) => h("option", { value: n, selected: n === filter }, n)))),

@@ -1,13 +1,17 @@
 """The only place that knows Codex's arguments, sign-in report and output.
 
-**The connection is refused (`UNPROVEN`).** Checked with the signed-in 0.174.0-alpha.17 on macOS
-(design §13): the options and `-c` keys are accepted with `--strict-config` and the JSON lines are read
-as below, but a run offers the model more than askdb's two tools and no switch of this module removes
-them. The code under the refusal stays, tested with `tests/fakes/fake_codex.py`.
+Unlike Claude Code, a run does not announce its tools, and the catalog's models offer a code-running
+tool that no switch removes. So (design §14):
 
-Unlike Claude Code, a run does not announce its tools. So the lock rests on the switches below, on the
-behaviour test (canary file, a file to write, an address to fetch) and on the watch of every run: any
-item of the output that is not text, a plan or a call of askdb's two tools is a violation.
+- every run gets a model catalog of its own, the bundled one with those capabilities taken out;
+- the connection test runs the program once against a stand-in on this PC, without a credential, and
+  accepts the connection only when the request holds nothing but `ALLOWED` and the MCP resource readers
+  find nothing to read; the same check, which costs no request to the vendor, is repeated once in every
+  askdb process before its first question;
+- every run is watched: any item of the output that is not text, a plan or a call of askdb's two tools
+  is a violation.
+
+What the vendor's own service may add on its side is not seen by this.
 """
 from __future__ import annotations
 
@@ -23,15 +27,14 @@ MIN_VERSION = (0, 174, 0)  # the version whose --help this was written against
 MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh")
 INIT = False  # nothing lists the tools of a run
-# Why this app is not run at all. Seen with 0.174: a JavaScript `exec` tool with `apply_patch` and the MCP
-# resource readers inside it stays, whatever is switched off. The connection test passed all the same (the
-# model did not use them), so passing it proves nothing here. Lift this only with a list of the tools a
-# run really offers that holds askdb's two and nothing else.
-UNPROVEN = ("이 Codex는 모델에게 askdb의 조회 도구 말고도 다른 도구(코드 실행 도구 등)를 주며, askdb가 끌 방법이 "
-            "없습니다. 그래서 지금은 이 연결을 쓰지 않습니다. 다른 연결 방식을 고르세요.")
+UNPROVEN = None  # a text here refuses the connection before anything but `--version` is run
+CATALOG_FILE = "models.json"  # in the run folder
 TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report")  # askdb's tools as `parse_event` names them
 TOOL = re.compile(r"^mcp__askdb__(run_sql|report)$")
-HARMLESS: frozenset = frozenset()
+# The MCP resource readers, which no switch removes: the check of a run's tools has shown that they find
+# nothing to read and that no other server is attached. A call of them ends nothing; anything else does.
+HARMLESS = frozenset(f"mcp__codex__{name}" for name in ("list_mcp_resources", "list_mcp_resource_templates",
+                                                       "read_mcp_resource"))
 BANNED_ENV = ("CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN",
               # also read by 0.174 (names found in the program): another sign-in, identity or place that runs tools
               "CODEX_AUTH", "CODEX_EXEC_SERVER_URL", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_IDENTITY_TOKEN_SOURCE")
@@ -93,6 +96,118 @@ def parse_login(code: int | None, text: str) -> str:
     return "api_key" if "api key" in low else "unknown"
 
 
+# --- the model catalog of a run -------------------------------------------------------------
+
+DROPPED = ("tool_mode", "multi_agent_version", "apply_patch_tool_type")  # code tool, sub-agents, file edits
+
+
+def catalog_args() -> list[str]:
+    # The signed-in account's list, which the program keeps itself. The one shipped in the program names
+    # models an account may not have, and its first one is what a run without `--model` would take.
+    return ["debug", "models"]
+
+
+def restrict_catalog(text: str) -> str | None:
+    """The catalog without what gives a model more tools; None when it cannot be read."""
+    try:
+        catalog = json.JSONDecoder().raw_decode(text, text.index("{"))[0]
+        models = catalog["models"]
+        if not models or not all(isinstance(model, dict) and model.get("slug") for model in models):
+            return None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    for model in models:
+        for key in DROPPED:
+            model.pop(key, None)
+        model["experimental_supported_tools"] = []
+        model["supports_search_tool"] = False  # otherwise askdb's tools hide behind a tool that searches for tools
+    return json.dumps(catalog, ensure_ascii=False)
+
+
+# --- what a run offers the model ------------------------------------------------------------
+
+READERS = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")  # of the tool servers
+OURS = ("mcp__askdb.run_sql", "mcp__askdb.report")
+ALLOWED = frozenset((*OURS, *READERS, "request_user_input"))  # the last one has nobody to ask in `exec`
+NAMESPACES = ("functions", "mcp__askdb")
+BODY_KEYS = frozenset({"client_metadata", "include", "input", "instructions", "model", "parallel_tool_calls",
+                       "prompt_cache_key", "reasoning", "service_tier", "store", "stream", "text", "tool_choice",
+                       "tools"})
+INPUT_TYPES = frozenset({"message", "additional_tools", "function_call", "function_call_output", "reasoning"})
+CREDENTIAL_HEADERS = re.compile(r"authorization|cookie|api-?key|account-id|token", re.IGNORECASE)
+# The stand-in asks for these two without a server's name, so every attached server answers.
+ASKED = (("list_mcp_resources", {"resources": []}), ("list_mcp_resource_templates", {"resourceTemplates": []}))
+
+
+def stand_in_args(argv: list[str], url: str) -> list[str]:
+    """The arguments of a run, sent to `url` instead of the vendor. No credential goes with them."""
+    provider = "model_providers.askdbcheck."
+    settings = {"model_provider": "askdbcheck", provider + "name": "askdbcheck", provider + "base_url": url,
+                provider + "wire_api": "responses", provider + "request_max_retries": 0,
+                provider + "stream_max_retries": 0}
+    assert argv[-1] == "-"
+    return [*argv[:-1], *(part for key, value in settings.items()
+                          for part in ("--config", f"{key}={json.dumps(value)}")), "-"]
+
+
+def stand_in_reply(number: int) -> str:
+    """The event stream that answers the request `number` (from 0): first the two calls, then the end."""
+    events = [{"type": "response.created", "response": {"id": "r"}}]
+    if number == 0:
+        events += [{"type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": f"askdb{i}", "name": name, "arguments": "{}"}}
+            for i, (name, _) in enumerate(ASKED)]
+    usage = {"input_tokens": 0, "input_tokens_details": None, "output_tokens": 0, "output_tokens_details": None,
+             "total_tokens": 0}
+    events.append({"type": "response.completed", "response": {"id": "r", "usage": usage}})
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+def _names(tools: list, space: str = "") -> list[str]:
+    names = []
+    for tool in tools:
+        kind, name = tool.get("type"), tool.get("name")
+        if kind == "namespace" and name in NAMESPACES and space in ("", "functions."):
+            names += _names(tool["tools"], f"{name}.")
+        elif kind == "function" and isinstance(name, str):
+            names.append(name if space == "functions." else space + name)
+        else:  # a hosted tool has a type and no name
+            names.append(f"{space}{name or kind}" + ("" if kind == "function" else f" ({kind})"))
+    return names
+
+
+def judge(requests: list) -> str | None:
+    """Why the connection is refused, from what the stand-in received as (header names, body) pairs; None
+    when the offered tools are all allowed and there is nothing to read. Anything unexpected refuses."""
+    try:
+        if any(CREDENTIAL_HEADERS.search(header) for headers, _ in requests for header in headers):
+            return "확인용 요청에 계정 정보가 실렸습니다."
+        offered, answers = set(), {}
+        for _, raw in requests:
+            body = json.loads(raw)
+            if not set(body) <= BODY_KEYS:
+                return "요청에 모르는 항목이 있습니다: " + ", ".join(sorted(set(body) - BODY_KEYS))[:200]
+            offered.update(_names(body.get("tools") or []))
+            for item in body["input"]:
+                kind = item.get("type")
+                if kind not in INPUT_TYPES:
+                    return f"요청에 모르는 항목이 있습니다: {str(kind)[:80]}"
+                if kind == "additional_tools":
+                    offered.update(_names(item["tools"]))
+                elif kind == "function_call_output":
+                    answers[item["call_id"]] = item["output"]
+        if extra := sorted(offered - ALLOWED):
+            return "허용하지 않은 도구가 있습니다: " + ", ".join(extra)[:300]
+        if missing := sorted(set(OURS) - offered):
+            return "askdb의 조회 도구가 요청에 없습니다: " + ", ".join(missing)
+        for i, (name, empty) in enumerate(ASKED):
+            if json.loads(answers[f"askdb{i}"]) != empty:
+                return f"도구 서버에 읽을 수 있는 자료가 있습니다 ({name})."
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return "도구 목록을 읽지 못했습니다."
+    return None
+
+
 def home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
@@ -115,6 +230,7 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
             *setting(server + "command", mcp_command[0]), *setting(server + "args", mcp_command[1:]),
             *setting(server + "required", True), *setting(server + "enabled_tools", ["run_sql", "report"]),
             *setting(server + "default_tools_approval_mode", "approve"),
+            *setting("model_catalog_json", str(run_dir / CATALOG_FILE)),
             *setting(server + "startup_timeout_sec", 30), *setting(server + "tool_timeout_sec", 600),
             *(["--model", model] if model else []),
             *(setting("model_reasoning_effort", effort) if effort else []), "-"]

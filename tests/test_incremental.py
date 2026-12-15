@@ -63,6 +63,8 @@ def same_as_full(project):
     full = model.sync(project, full=True)
     assert full.pop("reused_files") == 0
     reused = incremental.pop("reused_files")
+    if incremental.pop("unchanged", False):
+        incremental.pop("note")
     assert incremental == full
     assert held == contents(project)
     return reused
@@ -284,3 +286,168 @@ def test_a_workbook_is_closed_after_it_was_read(shop, monkeypatch):
     monkeypatch.setattr(openpyxl, "load_workbook", watched)
     model.sync(project)
     assert books and all(book._archive.fp is None for book in books)
+
+
+@pytest.fixture
+def eager(monkeypatch):
+    """A file written a moment ago has its stat remembered too."""
+    monkeypatch.setattr(reuse, "RACY_NS", -10**12)
+
+
+def opened_by(monkeypatch):
+    opened, real = [], ingest.read_within
+    monkeypatch.setattr(ingest, "read_within", lambda path, *a: opened.append(path.name) or real(path, *a))
+    return opened
+
+
+def test_nothing_changed_keeps_the_warehouse_and_reads_nothing(shop, monkeypatch, eager):
+    project, data = shop
+    rng = random.Random(0)
+    for name in ("a.csv", "n.md", "sub/c.xlsx"):
+        write(rng, data / name)
+    (data / "p.png").write_bytes(b"\x89PNG")
+    first = model.sync(project)
+    before = project.warehouse.stat()
+    was = contents(project)
+    opened = opened_by(monkeypatch)
+    again = model.sync(project)
+    assert again["unchanged"] and again["reused_files"] == 3 and not opened
+    assert project.warehouse.stat().st_ino == before.st_ino
+    assert {k: again[k] for k in ("tables", "docs", "joins", "skipped")} == {
+        k: first[k] for k in ("tables", "docs", "joins", "skipped")}
+    assert contents(project) == was
+    assert "unchanged" not in model.sync(project, full=True) and len(opened) == 3
+    same_as_full(project)
+
+
+@pytest.mark.parametrize("what", ["change", "same size and time", "delete", "add", "picture", "rules", "model",
+                                  "wiki", "patched"])
+def test_anything_that_changed_is_built(shop, what, eager):
+    import os
+
+    project, data = shop
+    (data / "a.md").write_text("alpha one\n", encoding="utf-8")
+    (data / "b.csv").write_text("id,v\n1,2\n", encoding="utf-8")
+    model.sync(project)
+    if what == "change":
+        (data / "a.md").write_text("alpha two, longer\n", encoding="utf-8")
+    elif what == "same size and time":  # a tool that puts the old time back
+        old = (data / "a.md").stat()
+        (data / "a.md").write_text("alpha two\n", encoding="utf-8")
+        os.utime(data / "a.md", ns=(old.st_atime_ns, old.st_mtime_ns))
+    elif what == "delete":
+        (data / "a.md").unlink()
+    elif what == "add":
+        (data / "c.md").write_text("new\n", encoding="utf-8")
+    elif what == "picture":
+        (data / "p.png").write_bytes(b"\x89PNG")
+    elif what == "rules":
+        project.overrides.write_text("rules: [환불 제외]\n", encoding="utf-8")
+    elif what == "model":
+        (project.models / "x.sql").write_text("CREATE TABLE model.x AS SELECT 1 AS v;", encoding="utf-8")
+    elif what == "wiki":
+        (project.wiki / "index.md").parent.mkdir(parents=True, exist_ok=True)
+        (project.wiki / "index.md").write_text("# 목차\n\n본문\n", encoding="utf-8")
+    else:
+        model.patch(project, lambda con: con.execute("DELETE FROM docs.chunks"))
+    stats = model.sync(project)
+    assert "unchanged" not in stats
+    same_as_full(project)
+
+
+def test_a_repository_is_read_only_where_it_changed(tmp_path, monkeypatch, eager):
+    from gitfix import Remote
+
+    origin = Remote(tmp_path)
+    origin.commit({"a.md": "alpha\n", "b.csv": "id,v\n1,2\n", "c.md": "gamma\n"})
+    origin.push()
+    project = Project(tmp_path / "shop")
+    project.root.mkdir()
+    project.config_path.write_text(
+        f"name: shop\nsources:\n- {{name: repo, type: github, url: '{origin.url}', dir: repo}}\n",
+        encoding="utf-8")
+    project.load_overrides()
+    model.sync(project)
+    opened = opened_by(monkeypatch)
+    assert model.sync(project)["unchanged"] and not opened
+    origin.commit({"a.md": "alpha changed\n", "d.md": "delta\n", "c.md": None})
+    origin.push()
+    stats = model.sync(project)
+    assert sorted(opened) == ["a.md", "d.md"] and stats["reused_files"] == 1
+    same_as_full(project)
+    del opened[:]
+    assert model.sync(project)["unchanged"] and not opened
+    # a work tree edited behind git's back is what is read, as a full build reads it
+    (project.repos / "repo" / "a.md").write_text("edited here\n", encoding="utf-8")
+    assert "unchanged" not in model.sync(project, pull=False)
+    assert opened == ["a.md"]
+
+
+def test_the_day_of_the_last_sync_moves_when_the_warehouse_is_kept(shop, monkeypatch, eager):
+    import datetime
+    import types
+
+    project, data = shop
+    (data / "a.md").write_text("alpha\n", encoding="utf-8")
+    model.sync(project)
+
+    class Later(datetime.date):
+        @classmethod
+        def today(cls):
+            return datetime.date(2031, 1, 2)
+
+    monkeypatch.setattr(model, "dt", types.SimpleNamespace(date=Later, datetime=datetime.datetime))
+    assert model.sync(project)["unchanged"]
+    assert "마지막 sync 2031-01-02." in contents(project)["agents.root"][0]
+    same_as_full(project)
+    assert model.sync(project)["unchanged"]  # still known after the day was written
+
+
+def test_mails_and_encrypted_files_are_kept_and_built_again(shop, eager):
+    from test_mail import eml_file
+
+    project, data = shop
+    eml_file(data / "a.eml")
+    eml_file(data / "b.eml", html=True)
+    (data / "locked.xlsx").write_bytes(bytes(range(256)) * 20)
+    first = model.sync(project)
+    was = contents(project)
+    assert len(was["raw.data__mails"]) == 2
+    assert any("locked.xlsx" in s for s in was["agents.skipped"])
+    again = model.sync(project)
+    assert again["unchanged"] and again["skipped"] == first["skipped"]
+    assert contents(project) == was
+    (data / "n.md").write_text("alpha\n", encoding="utf-8")  # built again, the mails taken over
+    assert same_as_full(project) >= 2
+    eml_file(data / "b.eml", attachment=b"a,b\n3,4\n5,6\n")
+    model.sync(project, full=False)
+    assert len(contents(project)["raw.data__mails"]) == 2
+    same_as_full(project)
+    (data / "a.eml").unlink()
+    assert "unchanged" not in model.sync(project)
+    assert len(contents(project)["raw.data__mails"]) == 1
+
+
+def test_a_narrowed_copy_follows_the_warehouse(tmp_path, eager):
+    from askdb import scoped
+
+    for name in ("sales", "staff"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}.md").write_text(f"{name} old\n", encoding="utf-8")
+    project = Project(tmp_path / "p")
+    project.root.mkdir()
+    project.config_path.write_text("name: p\nsources: []\n", encoding="utf-8")
+    project.load_overrides()
+    for name in ("sales", "staff"):
+        sources.add(project, str(tmp_path / name), name=name)
+
+    def seen():
+        where = scoped.narrowed(project, ["sales"]).warehouse
+        return run_query(where, "SELECT content FROM docs.chunks ORDER BY 1", max_rows=10)["rows"]
+
+    model.sync(project)
+    assert seen() == [["sales old"]]
+    assert model.sync(project)["unchanged"] and seen() == [["sales old"]]
+    (tmp_path / "sales" / "sales.md").write_text("sales new, longer\n", encoding="utf-8")
+    assert "unchanged" not in model.sync(project)
+    assert seen() == [["sales new, longer"]]

@@ -209,7 +209,8 @@ def failed(reply, status, code):
 def test_the_routes(project):
     before = config_of(project)
     with client(project.root.parent) as c:
-        empty = {"sha": "", "error": None, "categories": [], "sources": {}}
+        empty = {"sha": "", "error": None, "categories": [], "sources": {},
+                 "names": ["api", "web", "docs"], "wiki": False}
         assert c.get(f"{API}/categories").json() == empty
         assert not project.categories.exists()
         # Neither a sync nor an answer is in the way: the warehouse is not involved.

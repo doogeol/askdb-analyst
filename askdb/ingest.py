@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, extract, osdep, sources
+from . import config, extract, mail, osdep, sources
 from .config import Project, slug
 from .extract import office_lines
 
@@ -82,12 +82,15 @@ SQLITE_EXT = {".db", ".sqlite", ".sqlite3"}
 OFFICE_EXT = {".docx", ".pptx"}
 # Photos and videos are listed, not read; the browser may later ask for them (design 0.7b §2.1).
 MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".m4v", ".webm"}
+# Kinds that must be readable as text; anything binary under these names is taken as encrypted.
+extract.TEXTUAL.update(TEXT_EXT | CSV_EXT | JSON_EXT | {".eml"})
 MEDIA_TABLE = "docs.media (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT)"
 MAX_OFFICE = 50_000_000  # the file itself, and the XML unpacked from it
 DATA_EXT = CSV_EXT | JSON_EXT | SQLITE_EXT | {".parquet", ".xlsx"}
 MAX_TEXT = 1_000_000
 MAX_DATA = 500_000_000
 CHUNK_LINES, CHUNK_CHARS = 60, 3000
+FLUSH_FILES, FLUSH_CHUNKS = 1000, 4000  # documents and chunks written in one statement
 MAX_TABLES = 200  # per source
 UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
 
@@ -276,7 +279,8 @@ def reading(path: Path, rel: str) -> tuple[bool, bool]:
     ext, size = path.suffix.lower(), path.stat().st_size
     text = (ext in TEXT_EXT or path.name in {"Dockerfile", "Makefile"}
             or not ext and plain_name(rel)) and size <= MAX_TEXT
-    other = ext in DATA_EXT | OFFICE_EXT | extract.FORMATS and size <= PROBED
+    other = (ext in DATA_EXT | OFFICE_EXT | extract.FORMATS and size <= PROBED
+             or ext in mail.FORMATS and size <= mail.MAX_BYTES)
     return text or other, text
 
 
@@ -412,6 +416,13 @@ def jsonable(value):
     return str(value)
 
 
+def insert_rows(con, table: str, kinds: tuple, rows: list) -> None:
+    """All rows in one statement: a statement a row takes seconds with tens of thousands."""
+    if rows:
+        columns = ", ".join(f"unnest(?::{kind}[])" for kind in kinds)
+        con.execute(f"INSERT INTO {table} SELECT {columns}", [list(c) for c in zip(*rows)])
+
+
 class Loader:
     def __init__(self, con: duckdb.DuckDBPyConnection, tmp: Path):
         self.con, self.tmp = con, tmp
@@ -423,6 +434,11 @@ class Loader:
         self.failed_sources: list[str] = []
         self.stalls = 0  # files whose reading was given up
         self.cache = None  # reuse.Cache of a full build
+        self.mails: list[tuple[str, dict]] = []  # (source, row of its mail list)
+        self.batch = False  # documents are written many at a time (`flush`)
+        self.waiting: list[tuple] = []  # (docs.files row, docs.chunks rows) not written yet
+        self.waiting_chunks = 0
+        self.document: tuple | None = None  # the docs.files row of the last document
         self.ledger: list[tuple] = []  # (source, path, bytes, mtime_ns) of every file of a bundle
         self.repo_published: dict[str, dict] = {}  # repository snapshots this build took in (repo_publish.load)
 
@@ -634,23 +650,91 @@ class Loader:
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
         self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
 
-    def store_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
+    def mail(self, source: str, path: Path, rel: str) -> None:
+        """A .msg or .eml: a document and one row of the mail list. The file is never held whole."""
+        try:
+            row, body, notes = mail.read(path)
+        except extract.Unreadable as exc:
+            self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
+            return
+        self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+        self.store_document(source, rel, path.suffix.lower(), None, body,
+                            (path.stat().st_size, digest.hexdigest()))
+        self.mails.append((source, {"path": rel, **row}))
+
+    def store_document(self, source: str, rel: str, ext: str, raw: bytes | None, body: str,
+                       measured: tuple[int, str] | None = None) -> None:
         """Record the original file, then index its redacted text in chunks. One transaction: a
         commit for every row cost several milliseconds each on Windows, and a document that fails
-        leaves nothing behind."""
+        leaves nothing behind. `measured`: (bytes, sha256) of a file too large to be `raw`."""
+        size, sha = measured or (len(raw), hashlib.sha256(raw).hexdigest())
+        if self.batch:
+            chunk_id = self.chunk_id
+            try:
+                document, chunks = self._document(source, rel, ext, size, sha, body)
+            except BaseException:
+                self.chunk_id = chunk_id
+                raise
+            self.document = document
+            self.waiting.append((document, chunks))
+            self.waiting_chunks += len(chunks)
+            if len(self.waiting) >= FLUSH_FILES or self.waiting_chunks >= FLUSH_CHUNKS:
+                self.flush()
+            return
         self.con.execute("BEGIN")
         try:
-            self._insert_document(source, rel, ext, raw, body)
+            self._insert_document(source, rel, ext, size, sha, body)
         except BaseException:
             self.con.execute("ROLLBACK")
             raise
         self.con.execute("COMMIT")
 
-    def _insert_document(self, source: str, rel: str, ext: str, raw: bytes, body: str) -> None:
+    def _insert_document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str) -> None:
+        document, chunks = self._document(source, rel, ext, size, sha, body)
+        self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)", list(document))
+        for chunk in chunks:
+            self.con.execute("INSERT INTO docs.chunks VALUES (?,?,?,?,?,?)", list(chunk))
+
+    def flush(self) -> None:
+        """Write the documents that wait, in one statement a table. When that fails, one document
+        at a time, so that only the one that cannot be written is left out."""
+        waiting, self.waiting, self.waiting_chunks = self.waiting, [], 0
+        if not waiting:
+            return
+
+        def write(part: list) -> None:
+            self.con.execute("BEGIN")
+            try:
+                insert_rows(self.con, "docs.files", ("VARCHAR",) * 3 + ("BIGINT", "BIGINT", "VARCHAR", "BOOLEAN"),
+                            [document for document, _ in part])
+                insert_rows(self.con, "docs.chunks", ("BIGINT", "VARCHAR", "VARCHAR", "BIGINT", "BIGINT", "VARCHAR"),
+                            [chunk for _, chunks in part for chunk in chunks])
+            except BaseException:
+                self.con.execute("ROLLBACK")
+                raise
+            self.con.execute("COMMIT")
+
+        try:
+            write(waiting)
+        except Exception:
+            for one in waiting:
+                try:
+                    write([one])
+                except Exception as exc:
+                    self.skipped.append({"source": one[0][0], "path": one[0][1], "reason": str(exc)[:250]})
+                    if self.cache:
+                        self.cache.expected += 1  # not complete: build again the next time
+
+    def _document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str) -> tuple[tuple, list[tuple]]:
+        """The rows of one document; the chunks take the next numbers."""
         lines = body.splitlines()
-        self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)",
-                         [source, rel, ext, len(raw), len(lines),
-                          hashlib.sha256(raw).hexdigest(), "BEGIN " in body and "PRIVATE KEY" in body])
+        document = (source, rel, ext, size, len(lines), sha,
+                    "BEGIN " in body and "PRIVATE KEY" in body)
+        chunks: list[tuple] = []
         body, redacted = redact(body, keep_lines=True)
         if redacted:
             self.skipped.append({"source": source, "path": f"{rel}:{','.join(map(str, redacted[:20]))}",
@@ -665,9 +749,9 @@ class Loader:
             content = "\n".join(lines[start:end])[:CHUNK_CHARS * 2]
             if content.strip():
                 self.chunk_id += 1
-                self.con.execute("INSERT INTO docs.chunks VALUES (?,?,?,?,?,?)",
-                                 [self.chunk_id, source, rel, start + 1, end, content])
+                chunks.append((self.chunk_id, source, rel, start + 1, end, content))
             start = end
+        return document, chunks
 
     def file(self, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None = None) -> None:
         """`raw`: the bytes of a text file that are already read."""
@@ -680,7 +764,14 @@ class Loader:
             plain = self.tmp / f"input{ext}"
             shutil.copyfile(path, plain)
             path = plain
-        if (ext in DATA_EXT and size > MAX_DATA) or (ext in extract.FORMATS and size > MAX_OFFICE):
+        locked = None if ext in mail.ARCHIVES else extract.locked(path, ext)
+        if locked:
+            self.skipped.append({"source": source, "path": rel, "reason": locked})
+        elif ext in mail.ARCHIVES:
+            self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
+        elif ext in mail.FORMATS:
+            self.mail(source, path, rel)
+        elif (ext in DATA_EXT and size > MAX_DATA) or (ext in extract.FORMATS and size > MAX_OFFICE):
             self.skipped.append({"source": source, "path": rel, "reason": "크기 초과"})
         elif ext in CSV_EXT:
             self.csv(self.name(source, stem), source, path, rel)
@@ -783,14 +874,19 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
                 loader.skipped.append({"source": name, "path": rel, "reason": reason})
                 continue
             watch.begin(rel)
+            if loader.cache:
+                loader.cache.expected += 1
             try:
                 opened, keep = reading(path, rel)
                 before = path.stat()  # before the read, so a write made from here on is noticed
+                if opened and loader.cache and loader.cache.take(loader, name, rel, ambiguous, path, before):
+                    continue
+                began = time.time_ns()
                 digest = hashlib.sha256() if opened and loader.cache else None
                 raw = read_within(path, READ_STALL, keep, digest) if opened else None
                 if loader.cache:
                     loader.cache.file(loader, name, path, rel, ambiguous, raw,
-                                      digest.hexdigest() if digest else None, before)
+                                      digest.hexdigest() if digest else None, before, began)
                 else:
                     loader.file(name, path, rel, ambiguous, raw)
             except Stalled:
@@ -821,6 +917,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         loader = Loader(con, Path(tmp))
         loader.cache = cache
+        loader.batch = True
         errors = []
         for position, source in enumerate(configured, 1):
             name = source["name"]
@@ -878,6 +975,11 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
                     loader.repo_heads[name] = repo_publish.clone_head(project, source)
                 entries = source_entries(project, source, root, report)
                 load_entries(loader, name, entries, ambiguous_stems(entries), progress)
+                loader.flush()
+            mails = [row for owner, row in loader.mails if owner == name]
+            if mails:
+                loader.from_rows(loader.name(name, "mails"), name, "(메일 목록)",
+                                 list(mails[0]), (list(r.values()) for r in mails), limited=False)
             history = []
             if not (analytic and repo_publish.has_snapshot(project, source)):
                 try:
@@ -885,6 +987,8 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
                 except sources.GitMissing as exc:
                     report(".git (commit log)", str(exc))
             if history:
+                if loader.cache:
+                    loader.cache.history.update(json.dumps([name, history], default=str).encode())
                 loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
                                  list(history[0]), (list(r.values()) for r in history),
                                  limited=False)

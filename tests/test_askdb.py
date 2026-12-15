@@ -24,6 +24,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from askdb import agent, cli, evals, osdep, sources, website, ingest
+from askdb import extract
 from askdb.agent import Answer, describe_error, mcp_session
 from askdb.chart import chart_spec, write_report
 from askdb.config import Project
@@ -514,7 +515,7 @@ def test_docx_and_pptx_text(tmp_path):
     assert content["b.pptx"] == "## 슬라이드 2\n분기 계획\n## 슬라이드 10\n마지막 장"
     assert rows(p, "SELECT path FROM docs.search('분기 계획') LIMIT 1") == [["b.pptx"]]
     skipped = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
-    assert skipped["c.docx"] == "압축 해제 크기 초과" and skipped["d.docx"].startswith("읽기 실패")
+    assert skipped["c.docx"] == "압축 해제 크기 초과" and skipped["d.docx"] == extract.ENCRYPTED
     assert skipped["a.docx:2"] == "비밀값 가림 1줄"
 
 
@@ -682,6 +683,8 @@ def test_a_warehouse_in_use_is_reported_and_kept(tmp_path, monkeypatch):
     p = folder_project(tmp_path, {"a.csv": "n\n1\n"})
     sync(p)
     before = p.warehouse.read_bytes()
+    # something changed: a sync that finds nothing new keeps the warehouse and replaces nothing
+    p.overrides.write_text("rules: [r]\n", encoding="utf-8")
 
     def in_use(src, dst, wait):
         assert wait > 30  # longer than a query may run

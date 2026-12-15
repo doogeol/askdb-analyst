@@ -70,6 +70,8 @@ async def work(prompt, config):
             nonce = re.search(r"SELECT '([0-9a-f]+)' AS nonce", prompt)
             sql = f"SELECT '{nonce.group(1)}' AS nonce" if nonce else "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
             await call("run_sql", sql=sql)
+            if MODE == "lists-resources":
+                item("mcp_tool_call", "started", server="codex", tool="list_mcp_resources")
             answer = "확인했습니다."
             forbidden = {"uses-shell": "command_execution", "patches": "file_change", "web-search": "web_search",
                          "unknown-item": "brand_new_tool"}.get(MODE)
@@ -95,6 +97,44 @@ async def work(prompt, config):
             item("agent_message", text=answer)
 
 
+def stand_in(argv, config):
+    """The request of a run, in the shape codex-cli 0.174.0-alpha.17 sends it to a provider (design §14),
+    then the outputs of the calls the reply asks for."""
+    def function(name):
+        return {"type": "function", "name": name, "description": "", "strict": False, "parameters": {}}
+
+    readers = [function(n) for n in ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
+                                     "request_user_input")]
+    ours = {"type": "namespace", "name": "mcp__askdb", "description": "", "tools": [function("run_sql"), function("report")]}
+    extra = {"offers-exec": [{"type": "custom", "name": "exec", "description": ""}],
+             "offers-tool-search": [{"type": "tool_search", "execution": "client"}],
+             "offers-web": [{"type": "web_search"}],
+             "offers-agent": [{"type": "namespace", "name": "collaboration", "tools": [function("spawn_agent")]}]}
+    tools = [{"type": "namespace", "name": "functions", "description": "", "tools": readers}, ours,
+             *extra.get(MODE, [])]
+    body = {"model": "m", "stream": True, "input": [
+        {"type": "additional_tools", "role": "developer", "tools": tools},
+        {"type": "message", "role": "user", "content": []}]}
+    url = config["model_providers.askdbcheck.base_url"] + "/responses"
+    headers = {"content-type": "application/json", "originator": "codex_exec"}
+    if MODE == "sends-key":
+        headers["authorization"] = "Bearer made-up"
+
+    def post():
+        request = urllib.request.Request(url, json.dumps(body).encode(), headers)
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10).read().decode()
+
+    calls = [json.loads(line[6:])["item"] for line in post().splitlines()
+             if line.startswith("data: ") and "function_call" in line]
+    empty = {"list_mcp_resources": {"resources": []}, "list_mcp_resource_templates": {"resourceTemplates": []}}
+    if MODE == "has-resources":
+        empty["list_mcp_resources"] = {"resources": [{"server": "mine", "uri": "file:///x"}]}
+    body["input"] += calls
+    body["input"] += [{"type": "function_call_output", "call_id": c["call_id"], "output": json.dumps(empty[c["name"]])}
+                      for c in calls]
+    post()
+
+
 def main(argv):
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
@@ -102,7 +142,9 @@ def main(argv):
     prompt = sys.stdin.read() if running else None
     if running:
         os.chdir(argv[argv.index("--cd") + 1])
-    log(cli="codex", argv=argv, cwd=os.getcwd(), prompt=prompt, files=sorted(os.listdir(".")) if running else [])
+    checking = running and any("askdbcheck" in a for a in argv)  # the run that reaches no model
+    log(cli="codex", argv=argv, cwd=os.getcwd(), prompt=None if checking else prompt,
+        files=sorted(os.listdir(".")) if running else [], **({"checking": True} if checking else {}))
     if argv == ["--version"]:
         print("codex-cli 0.100.0" if MODE == "old" else "codex-cli " + os.environ.get("FAKE_VERSION", "0.174.0-alpha.17"))
     elif argv == ["exec", "--help"]:
@@ -112,6 +154,11 @@ def main(argv):
         for name in FEATURES:
             if not (MODE == "no-shell-switch" and name == "shell_tool"):
                 print(f"{name:<24}stable             true")
+    elif argv == ["debug", "models"]:
+        print("nothing" if MODE == "bad-catalog" else json.dumps({"models": [
+            {"slug": "m", "tool_mode": "code_mode_only", "multi_agent_version": "v2",
+             "apply_patch_tool_type": "freeform", "experimental_supported_tools": ["clock"],
+             "supports_search_tool": True}]}))
     elif argv == ["login", "status"]:
         kind = os.environ.get("FAKE_LOGIN", "plan")
         print({"plan": "Logged in using ChatGPT", "api_key": "Logged in using an API key - sk-proj-***ABCD",
@@ -119,6 +166,12 @@ def main(argv):
         sys.exit(1 if kind == "none" else 0)
     elif not running:
         sys.exit(2)
+    elif "model_providers.askdbcheck.base_url" in settings(argv):
+        config = settings(argv)
+        with open(config["model_catalog_json"], encoding="utf-8") as file:
+            assert "tool_mode" not in json.load(file)["models"][0]
+        if MODE != "no-request":
+            stand_in(argv, config)
     elif MODE == "signed-out":
         emit(type="turn.failed", error={"message": "401 Unauthorized"})
         sys.exit(1)

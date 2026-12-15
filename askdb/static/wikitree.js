@@ -218,7 +218,7 @@ export function createTree(host) {
     const stuck = row.type === "page" && !!host.stuckAt?.(row.p.path);
     const late = row.type === "page" && !row.p.snoozed && isDue(row.p);
     const ai = row.type === "page" ? host.aiAt?.(row.p.path) : "";
-    const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : "";
+    const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : ai === "failed" ? "AI 답을 받지 못함" : "";
     const label = folder ? `${title} ${num(row.count)}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
       : [title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");  // the name starts with the words that are seen
     const draggable = app.state.mode === "desktop" && !row.pinned
@@ -236,6 +236,7 @@ export function createTree(host) {
     // the proposal's mark takes the status chip's place, so that the title is still read
     ai === "ready" ? h("span", { class: "chip info wk-aichip", "aria-hidden": "true" }, aiWord) : chip,
     ai === "running" && h("span", { class: "spin wk-aispin", "aria-hidden": "true", title: aiWord }),
+    ai === "failed" && h("span", { "aria-hidden": "true", title: aiWord }, icon("warn", "s16")),
     (folder || (trash && row.count > 0)) && " ",
     (folder || (trash && row.count > 0)) && h("span", { class: "wk-tcount", "aria-hidden": "true" }, num(row.count)),
     !trash && h("button", { type: "button", class: "wk-more", tabindex: "-1", "aria-haspopup": "menu",
