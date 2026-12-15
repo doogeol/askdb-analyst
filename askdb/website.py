@@ -774,6 +774,9 @@ class _Crawl:
         except RuntimeError as exc:  # refused address
             raise Failed(str(exc), transient=True, stop=True, refused=True) from None
         except (OSError, http.client.HTTPException) as exc:
+            # Windows reports a read that ran past its deadline as an aborted connection, not as a timeout.
+            if time.monotonic() >= min(self.end, self.last + RESPONSE_TIME):
+                raise Failed(f"시간 초과{via or hint}", transient=True) from None
             raise Failed(f"네트워크 오류: {type(exc).__name__}{via or hint}", transient=True) from None
         if via and response.status >= 400:  # the proxy or the site may have said this
             self.via = via

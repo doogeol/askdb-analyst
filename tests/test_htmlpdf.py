@@ -164,7 +164,7 @@ def test_scanner_across_tiny_blocks_and_limits(tmp_path, sink):
 
 
 def test_scanner_streams_a_large_file_in_small_memory(tmp_path):
-    import resource
+    resource = pytest.importorskip("resource")  # not on Windows
 
     path = tmp_path / "huge.html"
     with open(path, "wb") as f:
