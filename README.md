@@ -4,7 +4,7 @@
 
 </p>
 
-> **사용 조건:** 개인·연구·교육·비영리 목적은 무료입니다. **회사나 조직의 업무, 영리 목적 사용은 허용되지 않으며 별도의 상용 라이선스가 필요합니다.** [LICENSE](LICENSE)(PolyForm Noncommercial 1.0.0) · [상용 라이선스 안내](COMMERCIAL.md)
+> **라이선스:** [Apache License 2.0](LICENSE) 오픈소스입니다. 개인과 회사, 영리 목적을 포함해 누구나 쓰고 고치고 배포할 수 있습니다(저작권과 라이선스 고지를 유지해 주세요).
 
 <p align="center">
 
@@ -12,7 +12,7 @@
 
 폴더·GitHub 저장소·웹사이트를 가리키면 DuckDB 한 곳에 모아 두고, 한국어 질문에 SQL로 계산한 표·차트와 근거로 답합니다.
 
-![version](https://img.shields.io/badge/version-0.8.2-blue) ![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-lightgrey) ![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
+![version](https://img.shields.io/badge/version-0.8.2-blue) ![license](https://img.shields.io/badge/license-Apache%202.0-blue) ![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
 
 <img src="docs/images/00-hero.png" width="860" alt="월별 매출을 물으면 표와 차트로 답하는 askdb 대화 화면">
 
@@ -386,7 +386,7 @@ flowchart LR
 <details>
 <summary>회사 PC에서 되나요?</summary>
 
-기술적으로는 Windows 실행 파일로 돌아가도록 만들었지만, **0.8.x는 회사 PC에서 확인되지 않았습니다**(위 표). 그리고 이 프로그램의 라이선스는 **회사나 조직의 업무 사용을 허용하지 않습니다.** 회사에서 쓰려면 [상용 라이선스](COMMERCIAL.md)가 필요합니다. 또 질문·문서 조각·조회 결과가 연결한 모델로 전송되므로 회사의 허용된 연결인지 먼저 확인하세요.
+기술적으로는 Windows 실행 파일로 돌아가도록 만들었지만, **0.8.x는 회사 PC에서 확인되지 않았습니다**(위 표). 질문·문서 조각·조회 결과가 연결한 모델로 전송되므로 회사의 허용된 연결인지 먼저 확인하세요.
 </details>
 
 <details>
@@ -404,13 +404,13 @@ askdb는 AI 모델을 직접 호출하지 않고, 이 PC에 연결해 둔 모델
 <details>
 <summary>비용은요?</summary>
 
-askdb 자체는 개인·연구·교육·비영리 목적이면 무료입니다. 연결한 AI 서비스의 사용료는 별도이며 askdb가 정하지 않습니다. 회사·영리 목적은 상용 라이선스가 필요합니다.
+askdb 자체는 무료 오픈소스(Apache-2.0)입니다. 연결한 AI 서비스의 사용료는 별도이며 askdb가 정하지 않습니다.
 </details>
 
 <details>
 <summary>라이선스는요?</summary>
 
-PolyForm Noncommercial 1.0.0입니다. 개인·연구·교육·비영리 목적은 무료이고, 회사 업무와 영리 목적은 별도 상용 라이선스가 필요합니다. [라이선스](#라이선스)를 보세요.
+Apache License 2.0입니다. 개인, 회사, 영리 목적 모두 쓸 수 있습니다. [라이선스](#라이선스)를 보세요.
 </details>
 
 <details>
@@ -442,7 +442,7 @@ AI가 만든 SQL이 틀릴 수 있습니다. 답 아래 `근거`에서 SQL과 �
 
 ## 라이선스
 
-[PolyForm Noncommercial License 1.0.0](LICENSE)입니다. 개인·연구·교육·비영리 목적은 무료이고, **회사나 조직의 업무, 영리 목적 사용은 별도의 상용 라이선스가 필요합니다.** 자세한 안내는 [COMMERCIAL.md](COMMERCIAL.md)를 보세요.
+[Apache License 2.0](LICENSE)입니다. 쓰고, 고치고, 배포하고, 판매할 수 있으며, 저작권과 라이선스 고지([NOTICE](NOTICE))를 유지해야 합니다. 프로그램에 들어 있는 제3자 구성 요소(의미 검색 모델, Outlook 파일을 읽는 라이브러리 등)는 각자의 라이선스를 따르고, 고지문은 앱의 설정 → 화면 → 오픈 소스 라이선스에 있습니다. 보증은 없습니다.
 
 ---
 
