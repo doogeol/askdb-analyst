@@ -71,7 +71,43 @@ export function shareChip(app, path, open) {
   return chip;
 }
 
-export function openShare(app, path, first = "file") {
+// A conversation is shared by the same dialog: `chat` says what differs (design: the chat side of the note share).
+export function openChatShare(app, cid) {
+  const sql = h("input", { type: "checkbox", checked: app.advanced(), "data-key": "chat-share-sql" });
+  const limit = h("select", { "data-key": "chat-share-rows", "aria-label": "표 행 수" },
+    [[0, "표 빼기"], [10, "10행까지"], [50, "50행까지"], [200, "200행까지"], [1000, "1000행까지"]].map(
+      ([value, label]) => h("option", { value, selected: value === 50 }, label)));
+  const chat = {
+    title: "대화 공유", path: `chat:${cid}`, noun: "대화", url: `${app.base()}/chats/${encodeURIComponent(cid)}/share/build`,
+    body: () => ({ sql: sql.checked, rows: Number(limit.value) }),
+    options: (again) => {
+      sql.onchange = limit.onchange = again;
+      return h("div", { class: "stack" },
+        h("label", { class: "check" }, sql, "SQL 넣기"), h("label", { class: "row" }, "결과 표", limit),
+        callout("warn", h("p", null, "결과 표와 SQL에는 회사 데이터(고객·금액·내부 이름 등)가 그대로 들어 있을 수 있습니다. 미리보기에서 확인한 뒤 보내세요.")),
+        h("p", { class: "help" }, "다른 형식: ",
+          h("a", { href: app.exportUrl(cid), download: "", "data-key": "chat-share-md" }, "Markdown(.md)"),
+          app.hasExcel() && [" · ", h("a", { href: app.excelUrl(cid), download: "", "data-key": "chat-share-xlsx" }, "엑셀(.xlsx)")]));
+    },
+    rows: (report) => {
+      const row = (label, value) => [h("dt", null, label), h("dd", null, value)];
+      const said = (list) => list.filter(Boolean).join(" · ") || "없음";
+      return h("dl", { class: "wk-share-report" },
+        row("들어가는 것", said([`질문 ${num(report.turns)}개와 답`, some(report.tables, (n) => `표 ${n}개(${num(report.rows)}행)`),
+          some(report.charts, (n) => `차트 ${n}개`), report.sql_on && some(report.sql, (n) => `SQL ${n}개`),
+          some(report.diagrams, (n) => `다이어그램 ${n}개는 글자로`)])),
+        row("바뀌는 것", said([some(report.masks, (n) => `가린 비밀 ${n}곳`),
+          some(report.secret_columns, (n) => `비밀 이름의 열 ${n}개는 값을 가림`),
+          some(report.cut, (n) => `표 ${n}행은 잘림`), some(report.tables_off, (n) => `표 ${n}개는 뺌`)])),
+        row("빠지는 것", said(["근거·참고 파일 목록", "모델·소요 시간", "다른 대화", some(report.photos, (n) => `첨부 사진 ${n}장`)])),
+        row("주의", [report.large && h("p", null, "파일이 10 MB를 넘어 메일 첨부 한도를 넘을 수 있습니다."), h("p", null, ALWAYS)]));
+    },
+    stale: "대화가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.",
+  };
+  openShare(app, chat.path, "file", chat);
+}
+
+export function openShare(app, path, first = "file", chat = null) {
   const base = app.base();
   const books = `${base}/wiki/shares`;
   const preview = h("div", { class: "wk-share", "aria-live": "polite" }, skeleton());
@@ -83,13 +119,13 @@ export function openShare(app, path, first = "file") {
   let tab = first, made = null, turn = 0, shares = null;
   const tabs = [["file", "파일로 내보내기"], ["link", "링크로 공유"]].map(([id, label]) => h("button",
     { type: "button", class: "btn small", "data-key": `wk-share-tab-${id}`, onclick: () => show(id) }, label));
-  const dialog = openDialog({ title: "노트 공유", wide: true, cls: "wk-share-dlg",
+  const dialog = openDialog({ title: chat ? chat.title : "노트 공유", wide: true, cls: "wk-share-dlg",
     body: h("div", { class: "wk-share" }, h("div", { class: "row", role: "group", "aria-label": "공유 방법" }, tabs), preview, panel),
     footer: [btn("취소", () => dialog.close(), { attrs: { "data-key": "wk-share-close" } }), download, create],
     onClose: () => {  // the links may have changed: the header says so at once
       asked = null;
       const chip = document.querySelector(".wk-share-chip");
-      if (chip && base === app.base()) fillChip(app, path, chip);
+      if (chip && !chat && base === app.base()) fillChip(app, path, chip);
     } });
   const address = () => `${base}/wiki/share/builds/${made.build}`;
   // Off unless asked for: the 근거 section names the source files and quotes them. Shown only when the page has one;
@@ -97,6 +133,7 @@ export function openShare(app, path, first = "file") {
   const evidence = h("input", { type: "checkbox", "data-key": "wk-share-evidence" });
   const evidenceRow = h("label", { class: "check" }, evidence, `${EVIDENCE} 넣기`);
   evidence.addEventListener("change", () => make());
+  const extra = chat?.options(() => make());
   const expiry = h("select", { "data-key": "wk-share-expiry", "aria-label": "기간" },
     EXPIRIES.map(([value, label]) => h("option", { value, selected: value === "7d" }, label)));
 
@@ -106,7 +143,8 @@ export function openShare(app, path, first = "file") {
     made = null;
     let got;
     try {
-      got = await app.api(`${base}/wiki/share/build`, "POST", { path, evidence: evidence.checked });
+      got = await app.api(chat ? chat.url : `${base}/wiki/share/build`, "POST",
+        chat ? chat.body() : { path, evidence: evidence.checked });
     } catch (error) {
       if (mine !== turn) return;
       fill(preview);
@@ -120,7 +158,7 @@ export function openShare(app, path, first = "file") {
       title: "미리보기 (실제로 나가는 파일)", referrerpolicy: "no-referrer" });
     const focused = document.activeElement === evidence;  // a newer answer redraws the box under the keyboard
     fill(preview, h("p", { class: "help" }, "미리보기 (실제로 나가는 파일)"), frame,
-      made.report.evidence ? evidenceRow : null, rows(made.report),
+      chat ? extra : made.report.evidence ? evidenceRow : null, chat ? chat.rows(made.report) : rows(made.report),
       h("p", { class: "wk-share-file" }, "파일 ", h("strong", null, made.name), ` · ${bytes(made.report.bytes)}`));
     if (focused) evidence.focus();
     download.disabled = create.disabled = false;
@@ -176,7 +214,7 @@ export function openShare(app, path, first = "file") {
         : h("p", { class: "help" }, link.running ? "주소는 저장하지 않아 다시 보여 줄 수 없습니다. 필요하면 새 링크로 바꾸세요."
           : "멈춤 · 지금은 열리지 않습니다."),
       h("p", { class: "help" }, `${link.running ? "열림" : "멈춤"} · ${leftWords(link.left)} · 열린 횟수 ${num(link.opens)}`),
-      link.stale && callout("warn", h("p", null, "노트가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.")),
+      link.stale && callout("warn", h("p", null, chat ? chat.stale : "노트가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.")),
       h("div", { class: "row" },
         !link.running && act("다시 켜기", "wk-share-resume", () => change(() => app.api(`${books}/${link.id}/resume`, "POST", {}))),
         link.stale && act("공유본 갱신", "wk-share-refresh", () => change(

@@ -38,6 +38,7 @@ MAX_LOG = 1_000_000
 CONNECTIONS, HEADER_SECONDS, CONNECTION_SECONDS = 64, 10, 600
 SWEEP_SECONDS = 30
 SHARE_ID = re.compile(r"s[0-9a-f]{10}")
+CHAT = "chat:"  # the `path` of a link to a conversation: "chat:<id>" (a note's is a wiki path)
 
 TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -209,8 +210,10 @@ def _find(items: list[dict], sid: str) -> dict:
     return found
 
 
-def create(project: Project, rel: str, data: bytes, source_sha: str, expires: str) -> tuple[str, str]:
-    """(id, token). `data` is a build of the page `rel`; the link does not run until armed."""
+def create(project: Project, rel: str, data: bytes, source_sha: str, expires: str,
+           title: str | None = None) -> tuple[str, str]:
+    """(id, token). `data` is a build of the page `rel` (or, with `title`, of the conversation `rel`);
+    the link does not run until armed."""
     if expires not in CHOICES:
         raise ShareError("기간은 1시간, 1일, 7일, 30일 중 하나입니다.", 400, "bad_request")
     with wiki.lock(project):
@@ -221,11 +224,15 @@ def create(project: Project, rel: str, data: bytes, source_sha: str, expires: st
         if len(items) >= MAX_LINKS:
             raise ShareError(f"한 프로젝트에 살아 있는 링크는 {MAX_LINKS}개까지입니다. 쓰지 않는 링크를 끄세요.")
         _room(items, len(data))
-        page = wiki.find(project, rel)
+        if rel.startswith(CHAT):
+            path, name = rel, redact(title or "대화")[0]
+        else:
+            page = wiki.find(project, rel)
+            path, name = page.rel, redact(page.title)[0]
         sid, token, now = "s" + secrets.token_hex(5), secrets.token_urlsafe(32), time.time()
         _put_snapshot(project, sid, data)
         _save(project, items + [{
-            "id": sid, "path": page.rel, "title": redact(page.title)[0], "token_sha": share_server.token_sha(token),
+            "id": sid, "path": path, "title": name, "token_sha": share_server.token_sha(token),
             "created": now, "expires": now + CHOICES[expires], "source_sha": source_sha,
             "file_sha": wiki.sha(data), "bytes": len(data), "opens": 0, "last_open": None}])
     return sid, token
@@ -276,13 +283,31 @@ def follow(project: Project, mapped) -> None:
             return
         kept = []
         for item in items:
-            target = mapped(item["path"])
+            target = item["path"] if item["path"].startswith(CHAT) else mapped(item["path"])  # a chat is no note
             if target is None:
                 _drop(project, item["id"])
             else:
                 kept.append({**item, "path": target})
         if kept != items:
             _save(project, kept)
+
+
+def drop_chats(project: Project, ids) -> int:
+    """A deleted conversation loses its links; their snapshots are removed first. How many ended."""
+    gone = {CHAT + cid for cid in ids}
+    if not gone or not book_path(project).exists():
+        return 0
+    with wiki.lock(project):
+        items = _read(project)
+        if items is None:
+            return 0
+        for item in items:
+            if item["path"] in gone:
+                _drop(project, item["id"])
+        kept = [item for item in items if item["path"] not in gone]
+        if kept != items:
+            _save(project, kept)
+        return len(items) - len(kept)
 
 
 def forget_picture(project: Project, data: bytes) -> None:
@@ -499,6 +524,7 @@ class Sharing:
         sid = item["id"]
         running = sid in self.armed and self.listener.running
         return {"id": sid, "path": item["path"], "title": item["title"], "created": item["created"],
+                "kind": "chat" if item["path"].startswith(CHAT) else "note",
                 "expires": item["expires"], "left": max(0, int(item["expires"] - time.time())),
                 "bytes": item["bytes"], "opens": item["opens"] + self.opens.get(sid, [0])[0],
                 "running": running, "url": self.url(sid) if running else None,

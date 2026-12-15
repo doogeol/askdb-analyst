@@ -1,6 +1,7 @@
 // State, requests, routing, polling and the shell around the views.
 import { h, icon, fill, btn, busy, callout, errorCallout, skeleton, copyText, openDialog, confirmDialog, toast, when,
   setApp, openMenu, closeMenu, splitter, summary } from "./ui.js";
+import { setColouring } from "./code.js";
 import * as explorer from "./explorer.js";
 import * as ask from "./ask.js";
 import * as sources from "./sources.js";
@@ -14,6 +15,7 @@ import * as wiki from "./wiki.js";
 import * as evals from "./evals.js";
 import * as storage from "./data.js";
 import * as dash from "./board.js";
+import * as jobs from "./jobs.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
@@ -95,7 +97,9 @@ function pref(name) {
   if (name === "panelW") return Number.isFinite(value) ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(value))) : null;
   if (name === "srcW") return Number.isFinite(value) ? Math.min(720, Math.max(360, Math.round(value))) : null;  // files.js
   if (name === "collapsed") return value === true;
+  if (name === "diffMode") return value === "unified" ? "unified" : "split";  // diff.js
   if (name === "advanced") return value !== false;  // 고급 기능 표시 is on unless it was switched off
+  if (name === "syntax") return value !== false;  // 코드 문법 색 is on unless it was switched off
   if (name === "density") return value === "compact" ? "compact" : "standard";
   if (name === "expanded") return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
   if (name === "last") return typeof value === "string" ? value : null;
@@ -892,6 +896,7 @@ function paintLayout() {
   if (state.view) rootElement.setAttribute("data-view", state.view);
   else rootElement.removeAttribute("data-view");
   applyDensity();
+  applySyntax();
   $("panel").hidden = $("split").hidden = !desktop || rail || !state.id;
   const section = SECTION[state.view] || "ask";
   for (const slot of $("panel-body").children) slot.hidden = slot.dataset.sec !== section;
@@ -1127,6 +1132,7 @@ function paintTitle() {
       : state.cid === "new" ? "새 대화" : nodeOf(state.cid)?.title || state.chat?.node.title || VIEWS.ask;
     title = `${arrived ? "● " : ""}${name} · ${state.id} · askdb`;
   }
+  title = `${jobs.titlePrefix()}${title}`;  // "⟳ 동기화 중 1,204/4,000 — " while something runs
   if (document.title !== title) document.title = title;
 }
 
@@ -1416,8 +1422,7 @@ async function synced() {
   const done = !error && !cancelled;
   state.justSynced = done;
   await Promise.all([loadStatus(), loadMeta(), loadReview()]);
-  render();
-  if (done) toast("동기화를 마쳤습니다");
+  render();  // what it did is told once by the 작업 chip (jobs.js), with its numbers
 }
 
 // --- first run and new projects -----------------------------------------------------------------
@@ -1686,6 +1691,17 @@ function applyDensity() {
   for (const radio of document.querySelectorAll("input[data-choice=density]")) radio.checked = radio.value === value;
 }
 
+// 코드 문법 색 (설정 > 화면): off, code is shown plain. The attribute (a CSS rule) takes the colour from what is drawn at once;
+// code.js draws nothing coloured while it is off, and render() draws it again when it is back on.
+let syntaxDrawn = true;
+function applySyntax(again = false) {
+  const on = pref("syntax");
+  setColouring(on);
+  rootElement.setAttribute("data-syntax", on ? "on" : "off");
+  if (again && on !== syntaxDrawn) render();
+  syntaxDrawn = on;
+}
+
 function chooseDensity(value) {
   setPref("density", value === "compact" ? "compact" : "standard");
   applyDensity();
@@ -1746,8 +1762,9 @@ export const app = {
   state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
   loadStatus, loadProject, loadChats, loadChat, loadMeta, loadReview, when,
   openSql: (text) => { if (advanced()) { sql.load(text); go("sql"); } },
+  setSyntax: (value) => { setPref("syntax", !!value); applySyntax(true); }, syntax: () => pref("syntax"),
   advanced, sqlFree, setAdvanced: (value) => { setPref("advanced", !!value); applyAdvanced(); },
-  go, fail, render, paintShell, schedule,
+  go, fail, render, paintShell, paintTitle, schedule,
   chooseMode, chooseTheme, chooseDensity, stopAll: stopEverything,
   choices: () => ({ mode: mode || "auto", theme: theme || "auto", density: pref("density") }),
   mutateChats, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
@@ -1797,6 +1814,7 @@ function wire() {
   addEventListener("storage", (e) => {
     if (e.key !== UI_KEY && e.key !== null) return;
     applyDensity();
+    applySyntax(true);
     applyAdvanced();
     tabsElsewhere();
   });
@@ -1835,6 +1853,7 @@ async function start() {
   }
   buildSlots();
   for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
+  jobs.init(app);  // the 작업 chip of every page
   resetProject();
   advancedDrawn = advanced();
   stowAdvanced();

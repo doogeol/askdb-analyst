@@ -17,7 +17,7 @@ from starlette.routing import Route
 from . import agent, apps, backends, chats, web_cats, wiki, wiki_ai
 
 STOPPED = "중지했습니다."
-KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "scope")
+KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "chats", "scope")
 GONE = 20  # how many forgotten jobs are remembered, so that a window holding one knows it was not lost
 
 
@@ -43,14 +43,14 @@ def retarget(hub, old: str, new: str, title: str | None = None) -> None:
 
 
 def routes(ctx) -> list:
-    async def execute(project, hub, state: dict, choice, given: dict) -> None:
+    async def execute(project, hub, state: dict, choice, given: dict, store=None) -> None:
         try:
             if ctx.slots.locked():
                 state["stage"] = "queued"
             async with ctx.slots:
                 with apps.clicked():  # "AI에게 시키기" is a press of a button
                     state["result"] = await wiki_ai.propose(project, choice, given,
-                                                            lambda name: state.update(stage=name))
+                                                            lambda name: state.update(stage=name), store)
         except asyncio.CancelledError:
             state.update(error=STOPPED, code="stopped")
             raise
@@ -99,16 +99,22 @@ def routes(ctx) -> list:
                 "most": wiki_ai.MAX_REF_NOTES}
 
     @ctx.api
+    async def list_chats(request):
+        _, project, _, store = ctx.open_store(request)
+        return {"chats": await ctx.blocking(wiki_ai.chat_list, project, store), "limit": wiki_ai.MAX_REFS,
+                "most": wiki_ai.MAX_REF_NOTES, "each": wiki_ai.MAX_CHAT_EACH}
+
+    @ctx.api
     async def start(request):
-        _, project, hub = ctx.open_project(request)
+        _, project, hub, store = ctx.open_store(request)
         data = await ctx.body(request)
-        given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence", "refs")
+        given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence", "refs", "chats")
                  if name in data}
         settings, choice, ai = await ctx.blocking(backends.current)
         choice, ai = await picked(choice, ai, settings, data)
         given.update(await ctx.blocking(narrowed, project, data))
         try:
-            asked = await ctx.blocking(wiki_ai.check, project, given)  # a bad request never shows as a job
+            asked = await ctx.blocking(wiki_ai.check, project, given, store)  # a bad request never shows as a job
         except wiki.WikiError as exc:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         # No await from here to the task: two requests cannot both pass the checks.
@@ -127,11 +133,11 @@ def routes(ctx) -> list:
                  "result": None, "error": None, "code": None, "task": None, "cancelled": False,
                  "mode": asked["mode"], "path": asked["path"], "title": asked["title"], "ask": asked["ask"],
                  "folder": data.get("folder") if isinstance(data.get("folder"), str) else "",
-                 "refs": [r["path"] for r in asked["refs"]],
+                 "refs": [r["path"] for r in asked["refs"]], "chats": [c["id"] for c in asked["chats"]],
                  "scope": data.get("scope") if "only" in given else None,
                  "gone": forgotten(hub.assist)}
         hub.assist = state
-        task = state["task"] = asyncio.create_task(execute(project, hub, state, choice, given))
+        task = state["task"] = asyncio.create_task(execute(project, hub, state, choice, given, store))
         # A task cancelled before it first ran never entered its `try`.
         task.add_done_callback(lambda done: state.update(running=False, **(
             {"error": STOPPED, "code": "stopped"} if done.cancelled() else {})))
@@ -160,4 +166,4 @@ def routes(ctx) -> list:
 
     base = ctx.base + "/wiki/ai"
     return [Route(path, handler, methods=[method]) for method, path, handler in (
-        ("GET", base + "/notes", list_notes), ("POST", base, start), ("GET", base, show), ("POST", base + "/cancel", cancel))]
+        ("GET", base + "/notes", list_notes), ("GET", base + "/chats", list_chats), ("POST", base, start), ("GET", base, show), ("POST", base + "/cancel", cancel))]

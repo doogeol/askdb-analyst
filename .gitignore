@@ -10,3 +10,4 @@ projects/
 .claude/
 build/
 dist/
+models/

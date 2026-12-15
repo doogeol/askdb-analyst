@@ -86,11 +86,13 @@
 .md .tablecard td.wrap{white-space:normal;min-width:220px;max-width:360px}
 .md .tablecard th.c,.md .tablecard td.c{text-align:center}
 /* Wide blocks grow to the right when their content needs it (§3.3), the left edge stays. */
-:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock),.show-group>.show-media{min-width:0}
+:is(.answer,.md)>:is(.tablecard,.codebox),.show-group>.show-media{min-width:0}
+/* A diff takes the whole width of the chat pane, out of the reading column (the text around it keeps its measure). */
+:is(.answer,.md)>.diffblock,.show-group>.diffblock,.show-group>.show-media>.diffblock,.q-diff .diffblock{width:calc(100cqw - 2 * var(--sp-2));max-width:none;min-width:0;margin-inline:calc((100% - 100cqw) / 2 + var(--sp-2))}
 :is(.answer,.md)>.tablecard{min-width:100%}
-:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock).bleed,.show-group>.show-media.bleed{width:max-content;min-width:100%;max-width:calc(100% + var(--bleed))}
+:is(.answer,.md)>:is(.tablecard,.codebox).bleed,.show-group>.show-media.bleed{width:max-content;min-width:100%;max-width:calc(100% + var(--bleed))}
 .codebox.fade>.code{-webkit-mask-image:linear-gradient(to right,black calc(100% - var(--sp-7)),transparent);mask-image:linear-gradient(to right,black calc(100% - var(--sp-7)),transparent)}
-:is(.answer,.md)>:is(.tablecard,.codebox,.diffblock).measure,.show-group>.show-media.measure{width:max-content;min-width:100%;max-width:none}
+:is(.answer,.md)>:is(.tablecard,.codebox).measure,.show-group>.show-media.measure{width:max-content;min-width:100%;max-width:none}
 
 /* --- chart, evidence, files, calculation ---------------------------------------------------------- */
 .figure{min-width:0}
@@ -104,6 +106,7 @@
 .files-label{font-weight:var(--w-med)}
 .files ul{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin:0;padding:0;list-style:none;min-width:0}
 .files li{max-width:100%;padding:2px 6px;border:1px solid var(--line);border-radius:var(--r-1);font-family:var(--mono);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.by-meaning{margin-left:var(--sp-1);padding:0 4px;border:1px dashed var(--line);border-radius:var(--r-1);color:var(--ink3);font-family:inherit;font-size:12px;white-space:nowrap}
 .files-more{color:var(--ink3)}
 
 /* The footer of a turn (§5.2): one row, the facts left (13 --ink3; the line wraps between facts, never inside one),
@@ -137,6 +140,18 @@
 /* The page inside is the document's own: white in both themes (the frame around it is --line). */
 .preview-frame iframe{display:block;width:100%;height:100%;border:0;border-bottom:1px solid var(--line);background:#fff}
 .preview-code{padding:var(--sp-3)}
+/* A page run on a press (design chat web app): the run button, the rows switch, the error list, the big view. */
+.app-data{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);color:var(--ink2);cursor:pointer}
+.app-stuck{display:flex;align-items:center;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink);background:var(--warn-soft);border-bottom:1px solid var(--line)}
+.app-log{padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);font:var(--f-meta)}
+.app-log-head,.app-log-more{margin:0;color:var(--ink2)}
+.app-log-lines{margin:var(--sp-1) 0;padding-left:1.6em;max-height:9.5em;overflow:auto;font:var(--f-code);overflow-wrap:anywhere}
+.app-log-error{color:var(--crit)}
+.app-card.app-big{position:fixed;inset:3vh 3vw;width:auto;height:auto;max-width:none;max-height:none;margin:0;padding:0;z-index:var(--z-panel);display:flex;flex-direction:column;background:var(--bg);color:var(--ink);border:1px solid var(--line);box-shadow:var(--e-3)}
+.app-card.app-big::backdrop{background:var(--scrim)}
+.app-card.app-big .preview-frame{flex:1;height:auto;resize:none}
+.app-card.app-big .preview-code{flex:1;overflow:auto}
+@media (max-width:600px){.app-card.app-big{inset:0}}
 
 /* --- decks ------------------------------------------------------------------------------------------ */
 .deck{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;width:100%}

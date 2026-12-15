@@ -51,7 +51,7 @@ export function shareCard(app, card) {
     const port = h("input", { type: "number", min: 1024, max: 65535, value: now.port, "data-key": "set-share-port",
       "aria-label": "포트", onchange: () => send("/api/share", "PUT", { port: Number(port.value) }) });
     const links = now.links.map((link) => h("li", { class: "wk-share-link" },
-      h("p", null, h("strong", null, link.title), ` · ${link.project} · ${link.running ? "열림" : "멈춤"} · ${leftWords(link.left)} · 열린 횟수 ${num(link.opens)}`),
+      h("p", null, h("strong", null, link.title), ` · ${link.kind === "chat" ? "대화 · " : ""}${link.project} · ${link.running ? "열림" : "멈춤"} · ${leftWords(link.left)} · 열린 횟수 ${num(link.opens)}`),
       btn("끄기", () => send(`/api/projects/${encodeURIComponent(link.project)}/wiki/shares/${link.id}`, "DELETE").then(load),
         { kind: "small danger", attrs: { "data-key": "set-share-revoke", "aria-label": `${link.title} 링크 끄기` } })));
     const stopped = now.links.some((link) => !link.running);

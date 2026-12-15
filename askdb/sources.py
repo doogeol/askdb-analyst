@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -256,8 +257,9 @@ def _stream_run(command: list[str], args: list[str], cwd, input, stall, limit, p
 def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
         verify: bool = True, max_pages: int | None = None, kind: str | None = None,
-        analytics: bool | None = None) -> dict:
-    """`kind="files"` makes an empty bundle for uploaded files; `target` is then not used.
+        analytics: bool | None = None, proxy: bool = True, live: bool = False, agreed: bool = False) -> dict:
+    """`live` reads the site at question time (design-live-web §3); turning it on needs `agreed`.
+    `kind="files"` makes an empty bundle for uploaded files; `target` is then not used.
     `analytics` turns repository analytics on for a repository (every branch, full history), so that
     branches made or deleted on the server follow without a further step; False records that this
     was declined."""
@@ -275,14 +277,19 @@ def add(project: Project, target: str, name: str | None = None,
     site = target.startswith(("http://", "https://")) and not looks_like_repo(target)
     if max_pages is not None and not site:
         raise SystemExit("--max-pages 는 웹사이트에만 쓸 수 있습니다")
+    if live and not site:
+        raise SystemExit(NOT_LIVE)
+    if live and not agreed:
+        raise SystemExit(NEED_AGREED)
     local = Path("." if site else target).expanduser()
     try:
         exists = local.exists()
     except OSError as exc:  # an unreachable network share raises on Windows (Python 3.11)
         raise SystemExit(f"폴더에 접근할 수 없습니다: {target} ({exc.strerror})") from None
-    if exists and not local.is_dir():
+    mailbox_file = exists and local.is_file() and local.suffix.lower() in (".pst", ".ost")
+    if exists and not local.is_dir() and not mailbox_file:
         raise SystemExit(f"폴더가 아닙니다: {target}")
-    if not site and not local.is_dir() and not REMOTE.match(target):
+    if not site and not local.is_dir() and not mailbox_file and not REMOTE.match(target):
         # `data/sales` also reads as owner/repo; a mistyped path must not become a repository.
         if (target.startswith(("/", ".", "~")) or WINDOWS_PATH.match(target)
                 or Path(target.split("/")[0]).is_dir()):
@@ -291,7 +298,13 @@ def add(project: Project, target: str, name: str | None = None,
     if site:
         if include:
             raise SystemExit("웹사이트에는 include 를 쓸 수 없습니다 (--exclude 를 쓰세요)")
-        entry, default = _site(target, verify, 50 if max_pages is None else max_pages)
+        entry, default = _site(target, verify, 50 if max_pages is None else max_pages, proxy)
+    elif mailbox_file:  # an Outlook data file: read by itself, its folder is not walked (mailbox.py)
+        if include:
+            raise SystemExit("Outlook 데이터 파일에는 include 를 쓸 수 없습니다")
+        full = local.resolve()
+        entry = {"type": "folder", "path": str(full.parent), "file": full.name}
+        default = full.stem
     elif local.is_dir():
         entry = {"type": "folder", "path": str(local.resolve())}
         default = local.resolve().name
@@ -316,6 +329,10 @@ def add(project: Project, target: str, name: str | None = None,
     while candidate in used:
         candidate, n = f"{base}_{n}", n + 1
     entry = {"name": candidate, **entry}
+    if live:
+        if not live_capable(entry):
+            raise SystemExit(NOT_LIVE)
+        entry.update(live=True, live_agreed=_now())
     if exclude:
         entry["exclude"] = exclude
     if include:
@@ -355,29 +372,74 @@ def adopt_repositories(project: Project) -> list[str]:
     return [source["name"] for source in found]
 
 
-def _site(target: str, verify: bool, max_pages: int) -> tuple[dict, str]:
+def _site(target: str, verify: bool, max_pages: int, proxy: bool = True) -> tuple[dict, str]:
     """The project.yaml entry of a website and its default name."""
     from . import website  # website -> ingest -> sources
 
     if type(max_pages) is not int or not 1 <= max_pages <= 500:
         raise SystemExit("--max-pages 는 1에서 500 사이의 정수입니다")
-    try:
-        url = website.normalize(target)
-        parts = urlsplit(url)
-        host = parts.hostname
-        # DNS only, even without verification: records whether this is an intranet host.
-        network = website.probe(host, parts.port or (443 if parts.scheme == "https" else 80))
-    except (ValueError, RuntimeError, website.Unresolvable) as exc:
-        raise SystemExit(str(exc)) from None
-    if verify:
+    with website.direct_only(not proxy):
         try:
-            url = website.check(url, network)
-        except RuntimeError as exc:
-            raise SystemExit(f"웹사이트를 확인할 수 없습니다: {exc}  "
-                             "(확인 없이 추가하려면 --no-verify)") from None
+            url = website.normalize(target)
+            parts = urlsplit(url)
+            host = parts.hostname
+            # DNS only, even without verification: records whether this is an intranet host.
+            network = website.probe(host, parts.port or (443 if parts.scheme == "https" else 80),
+                                    parts.scheme)
+        except (ValueError, RuntimeError, website.Unresolvable) as exc:
+            raise SystemExit(str(exc)) from None
+        if verify:
+            try:
+                url = website.check(url, network)
+            except RuntimeError as exc:
+                raise SystemExit(f"웹사이트를 확인할 수 없습니다: {exc}  "
+                                 "(확인 없이 추가하려면 --no-verify)") from None
     folder = f"{slug(host)[:40]}_{hashlib.sha1(url.encode()).hexdigest()[:8]}"
     return {"type": "site", "url": url, "dir": folder, "network": network,
-            "max_pages": max_pages}, host
+            "max_pages": max_pages, **({} if proxy else {"proxy": False})}, host
+
+
+NOT_LIVE = "실시간으로 읽기는 웹사이트 자료에만 쓸 수 있습니다."
+NEED_AGREED = "동의가 필요합니다."
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def live_capable(entry: dict) -> bool:
+    """Only a website that is not a code host (design-live-web §3; checked again here in code)."""
+    if entry.get("type") != "site":
+        return False
+    host = (urlsplit(str(entry.get("url") or "")).hostname or "").lower()
+    return bool(host) and not (host == "github.com" or host.endswith(".github.com")) \
+        and not looks_like_repo(str(entry.get("url") or ""))
+
+
+def live_agreed(entry: dict) -> bool:
+    """On only with the consent time recorded; a hand-edited `live: true` alone reads as off."""
+    return entry.get("live") is True and isinstance(entry.get("live_agreed"), str) and bool(entry["live_agreed"]) \
+        and live_capable(entry)
+
+
+def set_live(project: Project, name: str, live: bool, agreed: bool = False) -> dict:
+    """Switch `live` of one website source. On needs `agreed`; off needs nothing and drops both keys."""
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    if not live_capable(entry):
+        raise SystemExit(NOT_LIVE)
+    if live:
+        if not agreed:
+            raise SystemExit(NEED_AGREED)
+        if not live_agreed(entry):
+            entry["live"], entry["live_agreed"] = True, _now()
+    else:
+        entry.pop("live", None)
+        entry.pop("live_agreed", None)
+    project.save(config)
+    return entry
 
 
 def remove(project: Project, name: str) -> dict:
@@ -394,6 +456,10 @@ def remove(project: Project, name: str) -> dict:
 
         uploads.drop_bundle(project, entry)  # first: if it fails the source stays and can be retried
     project.save(config)
+    if entry.get("file"):  # what was read of an Outlook data file is not kept for a source that is gone
+        from . import mailbox
+
+        mailbox.forget(project.root / mailbox.STORE_DIR, name)
     return entry
 
 
@@ -404,6 +470,8 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
         path = Path(source["path"])
         if not path.is_dir():
             raise RuntimeError(f"폴더가 없습니다: {path}")
+        if source.get("file") and not (path / str(source["file"])).is_file():
+            raise RuntimeError(f"파일이 없습니다: {path / str(source['file'])}")
         return path
     if source["type"] == "files":
         from . import uploads

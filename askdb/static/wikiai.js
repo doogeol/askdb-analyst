@@ -24,8 +24,9 @@ const GONE = "이미 처리했거나 없는 AI 제안입니다.";
 const STALE = "시킨 뒤에 글이 바뀌어 적용할 수 없습니다. 제안을 복사하거나 다시 시키세요.";
 const DELETED = "그 사이 문서가 없어져 적용할 수 없습니다. 휴지통에서 되살리거나 제안을 복사하세요.";
 
+const CHAT_WORD = /대화|채팅|chat/i;   // a request about a conversation: it is offered to pick one before it is sent
 const MERGE = "고른 참고 노트를 정리해 문서 하나를 새로 만들어 줘.";
-let carry = null;  // {project, refs, scope} of the request that is asked again
+let carry = null;  // {project, refs, chats, scope} of the request that is asked again
 
 // --- the jobs: one for a project, kept by the server; here is what it last said -----------------------------
 
@@ -244,7 +245,7 @@ function failure(job) {
 
 async function retry(job) {
   await discard(job.project, job.id);
-  carry = { project: job.project, refs: job.refs || [], scope: job.scope || [] };
+  carry = { project: job.project, refs: job.refs || [], chats: job.chats || [], scope: job.scope || [] };
   if (app.state.id === job.project) await hooks.again(job);
 }
 
@@ -263,9 +264,10 @@ export async function openAssist(opts) {
   // the model, the sources and the reference notes of this request; nothing chosen is sent as nothing
   const again = carry?.project === project ? carry : null;
   carry = null;
-  let catalog = null, cats = null, listed = null;
+  let catalog = null, cats = null, listed = null, talks = null, skipChat = false;
   let scope = again?.scope || [];
   const refs = new Set(again?.refs || []);
+  const chatIds = new Set(again?.chats || []);
   const stored = app.pref("aiModel") || {};
   let model = stored.model || "", effort = stored.effort || "";
 
@@ -292,8 +294,13 @@ export async function openAssist(opts) {
 
   const picks = () => (listed?.notes || []).filter((n) => refs.has(n.path) && n.path !== opts.path);
   const refChars = () => picks().reduce((sum, n) => sum + n.chars, 0);
-  const tooMuch = () => !!listed && (refChars() > listed.limit || picks().length > listed.most);
-  const request = () => ask.trim() || (mode === "new" && picks().length ? MERGE : "");
+  const talked = () => (talks?.chats || []).filter((c) => chatIds.has(c.id));
+  const talkChars = () => talked().reduce((sum, c) => sum + c.chars, 0);
+  const tooMuch = () => (!!listed && (refChars() > listed.limit || picks().length > listed.most))
+    || (!!talks && (talkChars() > talks.limit || talked().length > talks.most));
+  const request = () => ask.trim() || (mode === "new" && (picks().length || talked().length) ? MERGE : "");
+  // the conversation the person came from: the one last open in the ask view, when it is still there
+  const openChat = () => (talks?.chats || []).find((c) => c.id === app.state.cid) || null;
 
   // The models a question can choose from; one that has not passed the connection test is listed and cannot be taken.
   function modelFields(check) {
@@ -395,10 +402,55 @@ export async function openAssist(opts) {
     return { node, paint };
   }
 
+  // Conversations the model may read: the one that was open first, then the others newest first.
+  function chatField(check) {
+    const all = talks?.chats || [];
+    if (!all.length) return null;
+    const rows = [];
+    const list = h("div", { class: "scope-list", role: "group", "aria-label": "참고 대화" });
+    const word = h("summary", null), total = h("p", { class: "help", role: "status" });
+    const paint = () => {
+      for (const r of rows) r.box.checked = chatIds.has(r.id);
+      word.textContent = `참고 대화: ${talked().length ? `${num(talked().length)}개 · ${num(talkChars())}자` : "없음"}`;
+      total.textContent = `고른 대화 ${num(talked().length)}개 · ${num(talkChars())}자 / ${num(talks.limit)}자, ${num(talks.most)}개까지`
+        + (tooMuch() && talkChars() > talks.limit ? " — 넘었습니다. 몇 개를 빼세요."
+          : ". 대화마다 최근 내용 " + `${num(talks.each)}자까지 보내고 잘린 대화는 표시합니다. 사진 내용과 키는 보내지 않습니다.`);
+      total.classList.toggle("wa-over", tooMuch());
+      check();
+    };
+    const now = openChat();
+    const ordered = now ? [now, ...all.filter((c) => c.id !== now.id)] : all;
+    for (const chat of ordered) {
+      const tick = h("input", { type: "checkbox", value: chat.id, "data-key": chat === now ? "wa-chat-now" : undefined,
+        onchange: (e) => { if (e.currentTarget.checked) chatIds.add(chat.id); else chatIds.delete(chat.id); paint(); } });
+      const label = `${chat === now ? "지금 열려 있는 대화 · " : ""}${chat.title}${chat.folder ? ` (${chat.folder})` : ""} · ${num(chat.chars)}자`
+        + (chat.cut ? ` · 앞의 ${num(chat.cut)}개 교환은 잘림` : "");
+      rows.push({ id: chat.id, box: tick });
+      list.append(h("label", { class: "check scope-d1" }, tick, h("span", null, label)));
+    }
+    const node = h("details", { class: "wa-pick", "data-key": "wa-chat-pick", open: chatIds.size > 0 }, word, list, total);
+    return { node, paint };
+  }
+
+  // A request about a conversation with none chosen: pick one (the open one, else the newest) or go on without.
+  function chatOffer() {
+    const all = talks?.chats || [];
+    const first = openChat() || all[0];
+    const select = h("select", { id: "wa-offer", "data-key": "wa-offer" },
+      all.map((c) => h("option", { value: c.id, selected: c.id === first.id }, `${c.title} · ${num(c.chars)}자`)));
+    show("offer", [callout("info", h("p", { class: "message" },
+      "요청이 대화를 가리키는데 고른 대화가 없습니다. AI는 대화를 볼 수 없어 고르지 않으면 요약할 수 없다고 답합니다.")),
+    h("div", { class: "field" }, h("label", { for: "wa-offer" }, "요약할 대화"), select)],
+    [btn("돌아가기", () => asking(), { attrs: { "data-key": "wa-offer-back" } }),
+      btn("대화 없이 시키기", () => { skipChat = true; start(); }, { attrs: { "data-key": "wa-offer-skip" } }),
+      btn("이 대화로 시키기", () => { chatIds.add(select.value); start(); }, { kind: "primary", attrs: { "data-key": "wa-offer-go" } })]);
+  }
+
   function sentence() {
     const found = evidence ? `, 요청으로 ${scope.length ? "고른 자료에서 " : ""}찾은 자료 조각(최대 5개)` : "";
     const part = scopeNow();
-    const notes = picks().length ? `, 참고 노트 ${num(picks().length)}개 ${num(refChars())}자` : "";
+    const notes = (picks().length ? `, 참고 노트 ${num(picks().length)}개 ${num(refChars())}자` : "")
+      + (talked().length ? `, 참고 대화 ${num(talked().length)}개 ${num(talkChars())}자(질문·답·SQL·참고한 파일 이름, 비밀값은 가림)` : "");
     const what = mode === "edit" ? `요청, 문서 제목, 고칠 글${part ? ` ${num(part.chars)}자` : ""}${found}${notes}`
       : `요청${found}${notes}`;
     const where = app.state.status?.ai?.destination;
@@ -426,6 +478,7 @@ export async function openAssist(opts) {
     const models = modelFields(check);
     sources = scopeField(check);
     const referred = refField(check);
+    const talking = chatField(check);
     if (referred && mode === "new") box.placeholder = `${EXAMPLES.new} · 참고 노트를 고르고 비워 두면 하나로 정리합니다`;
     box.addEventListener("input", () => { ask = box.value; check(); });
     box.addEventListener("keydown", (e) => {
@@ -444,10 +497,11 @@ export async function openAssist(opts) {
     const toggle = switchControl({ label: "자료에서 찾아 근거로 쓰기", key: "wa-evidence", checked: evidence, disabled: !warehouse,
       onchange: (next) => { evidence = next; check(); } });
     show("ask", [h("div", { class: "field" }, h("label", { for: "wa-ask" }, "무엇을 할까요?"), box), range, where,
-      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sources, referred?.node, models, sent,
+      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sources, referred?.node, talking?.node, models, sent,
       code === "ai_not_ready" && h("div", { class: "row" }, settings())], [close, go]);
     if (problem) dialog.setError(new Error(problem));
     if (referred) referred.paint();
+    if (talking) talking.paint();
     check();
     box.focus({ preventScroll: true });
   }
@@ -469,13 +523,15 @@ export async function openAssist(opts) {
   }
 
   async function start() {
-    if (state !== "ask" || !request() || tooMuch()) return;
+    if ((state !== "ask" && state !== "offer") || !request() || tooMuch()) return;
     const part = scopeNow();
     if (mode === "edit" && !part) return;
     const wanted = request();
+    if (!talked().length && !skipChat && CHAT_WORD.test(wanted) && talks?.chats?.length) { chatOffer(); return; }
     const given = { mode, ask: wanted, evidence, ...(replace ? { replace: true } : {}),
       ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(evidence && scope.length ? { scope } : {}),
       ...(picks().length ? { refs: picks().map((n) => n.path) } : {}),
+      ...(talked().length ? { chats: talked().map((c) => c.id) } : {}),
       ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: part.from, to: part.to } : { folder }) };
     show("sending", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
       h("span", { role: "status" }, "보내는 중")), [shutButton()]);
@@ -497,7 +553,7 @@ export async function openAssist(opts) {
     bump(project);
     jobs.set(project, { project, id: reply.id, running: true, stage: evidence ? "search" : "model", mode,
       path: mode === "edit" ? opts.path : null, title: mode === "edit" ? opts.title : "", ask: wanted, folder,
-      refs: given.refs || [], scope: given.scope || [],
+      refs: given.refs || [], chats: given.chats || [], scope: given.scope || [],
       started_at: new Date().toISOString() });
     remember(project, reply.id);
     paint();
@@ -510,8 +566,8 @@ export async function openAssist(opts) {
   show("opening", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
     h("span", { role: "status" }, "연결을 확인하는 중")), [shutButton("취소")]);
   const quiet = (url) => app.api(url).catch(() => null);
-  [, , catalog, cats, listed] = await Promise.all([refresh(project), app.loadStatus().catch(() => {}),
-    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes"))]);
+  [, , catalog, cats, listed, talks] = await Promise.all([refresh(project), app.loadStatus().catch(() => {}),
+    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes")), quiet(jobUrl(project, "/chats"))]);
   if (!here()) return;
   const job = jobs.get(project);
   if (job && (job.running || job.result)) taken(job);
@@ -584,9 +640,10 @@ async function review(job) {
 
   function sentLine() {
     const sent = result.sent;
-    const found = sent.snippets.map((s) => `${s.source}/${s.path} ${s.lines.replace("-", "–")}행`);
+    const found = sent.snippets.map((s) => `${s.source}/${s.path} ${s.lines.replace("-", "–")}행${s.by === "meaning" ? " (뜻으로 찾음)" : ""}`);
     const parts = [`요청 ${num(sent.ask)}자`, mode === "edit" && `고칠 글 ${num(sent.scope)}자`,
       sent.refs && `참고 노트 ${num(sent.refs.length)}개 ${num(sent.ref_chars)}자: ${sent.refs.join(", ")}`,
+      sent.chats && `참고 대화 ${num(sent.chats.length)}개 ${num(sent.chat_chars)}자: ${sent.chats.join(", ")}${sent.chat_cut?.length ? ` (앞부분 잘림: ${sent.chat_cut.join(", ")})` : ""}`,
       sent.sources && `자료 범위 ${sent.sources.join(", ")}`, sent.model && `모델 ${sent.model}`,
       found.length > 0 && `자료 조각 ${num(found.length)}개: ${found.join(", ")}`].filter(Boolean);
     return `보낸 것: ${parts.join(" · ")}${sent.destination ? `. ${sent.destination}` : ""}`;

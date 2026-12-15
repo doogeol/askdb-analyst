@@ -301,8 +301,17 @@ const altOf = (name) => String(name).replace(/\.[^.]*$/, "").replace(/[[\]|\\\n]
 const DIAGRAMS = {
   flow: "flowchart TD\n  A[시작] --> B{확인?}\n  B -- 예 --> C[처리]\n  B -- 아니오 --> A",
   sequence: "sequenceDiagram\n  participant 요청자\n  participant 담당자\n  요청자->>담당자: 요청\n  담당자-->>요청자: 답변",
+  boxes: "제목: 구조\n[화면] #파랑\nweb: 웹 화면\n[서버] #초록\napi: API | 요청 처리\ndb: DB\nweb -> api: 요청\napi -> db",
 };
-const DIAGRAM_HELP = `flowchart TD        (위에서 아래로. LR 은 왼쪽에서 오른쪽)
+const DIAGRAM_HELP = `\`\`\`diagram   (구조도: 상자와 화살표)
+  제목: 그림 제목
+  [묶음 이름] #파랑            묶음(층). 다음 [묶음]까지의 상자가 듭니다
+  id: 상자 이름 | 메모 #초록    상자 (메모와 색은 선택)
+  a -> b: 화살표 글             a -> b -> c, a <-> b 도 됩니다
+  색: #파랑 #초록 #주황 #빨강 #보라 #청록 #회색
+
+\`\`\`mermaid
+flowchart TD        (위에서 아래로. LR 은 왼쪽에서 오른쪽)
   A[상자]  B(둥근 상자)  C{갈림}  D((원))  E[[겹상자]]
   A --> B        화살표
   A --- B        선
@@ -564,7 +573,7 @@ export function createEditor(opts) {
     const v = box.value, [s] = here();
     const at = lineEnd(v, s), sample = DIAGRAMS[kind];
     const pre = blankLine(v.slice(lineStart(v, s), at)) ? "" : "\n\n", post = at < v.length ? "\n" : "";
-    const head = `${pre}\`\`\`mermaid\n`;
+    const head = `${pre}\`\`\`${kind === "boxes" ? "diagram" : "mermaid"}\n`;
     change(at, "", `${head}${sample}\n\`\`\`${post}`, [at + head.length, at + head.length + sample.length]);
   }
 
@@ -573,6 +582,7 @@ export function createEditor(opts) {
     openMenu(anchor, [
       { label: "순서도", key: "wk-diagram-flow", onSelect: add("flow") },
       { label: "시퀀스", key: "wk-diagram-seq", onSelect: add("sequence") },
+      { label: "구조도", key: "wk-diagram-boxes", onSelect: add("boxes") },
       "sep",
       { label: "지원하는 문법", icon: "help", key: "wk-diagram-help", onSelect: diagramHelp },
     ]);

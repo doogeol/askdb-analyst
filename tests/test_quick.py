@@ -128,7 +128,7 @@ def test_quick_sync_equals_a_full_build(project, monkeypatch):
     files = {f["path"]: f for f in stats["files"]}
     assert set(files) == set(ATTACHED) and all(f["source"] == "docs" for f in files.values())
     assert {rel for rel, f in files.items() if f["state"] == "failed"} == {"broken.parquet"}
-    assert files["broken.parquet"]["notes"][0].startswith("읽기 실패")
+    assert files["broken.parquet"]["notes"][0].startswith("읽다가 오류")
     assert any("비밀값" in note for note in files["OrderService.java"]["notes"])
     assert rows(project, "SELECT path FROM docs.search('출장비 정산') LIMIT 1") == [["travel.md"]]
     assert "hunter22" not in repr(rows(project, "SELECT content FROM docs.chunks"))

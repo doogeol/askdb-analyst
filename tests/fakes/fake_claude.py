@@ -17,7 +17,7 @@ MODE = os.environ.get("FAKE_MODE", "ok")
 FLAGS = ("--print --output-format --verbose --restricted --strict-mcp-config --mcp-config --tools --disallowedTools "
          "--allowedTools --permission-mode --permission-prompts --disable-slash-commands --no-session-persistence "
          "--model --effort")
-TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report"]
+TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web"]
 ACCOUNT = "person@corp.example"
 
 
@@ -52,8 +52,15 @@ def status():
 
 
 def init(tools, servers, model):
+    # 2.1.345 lists its built-in plugins in every run (seen with the real program, signed out)
+    builtin = [{"name": n, "path": "builtin", "source": f"{n}@builtin"} for n in ("cc-plugin-agents-md", "cc-plugin-privacy")]
     event = {"type": "system", "subtype": "init", "model": model or "claude-fake-1", "tools": tools,
-             "mcp_servers": servers, "plugins": [], "permissionMode": "dontAsk", "cwd": os.getcwd()}
+             "mcp_servers": servers, "plugins": builtin, "permissionMode": "dontAsk", "cwd": os.getcwd(),
+             "apiKeySource": "none"}
+    if MODE == "api-key-source":
+        event["apiKeySource"] = "ANTHROPIC_API_KEY"
+    if MODE == "fake-builtin":
+        event["plugins"] = builtin + [{"name": "mine", "path": "builtin", "source": "mine@marketplace"}]
     if MODE == "extra-tool":
         event["tools"] = tools + ["Bash"]
     if MODE == "extra-server":
@@ -128,7 +135,9 @@ def main(argv):
         print("2.0.1 (Claude Code)" if MODE == "old" else os.environ.get("FAKE_VERSION", "2.1.345") + " (Claude Code)")
     elif argv == ["--help"]:
         print("Usage: claude [options]\n" + "\n".join(
-            f"  {flag} <x>  text" for flag in FLAGS.split() if not (MODE == "old-help" and flag == "--restricted")))
+            f"  {flag} <x>  text" for flag in FLAGS.split() if flag != "--model" and not (MODE == "old-help" and flag == "--restricted"))
+            + "\n  --model <model>   Model for the current session. Use an\n      alias for the latest model (e.g.\n"
+              "      'fable', 'opus', or 'sonnet') or a\n      model's full name.\n  -n, --name <name>  x")
     elif argv == ["auth", "status"]:
         status()
     elif not running:
@@ -140,6 +149,12 @@ def main(argv):
     elif MODE == "rate-limit":
         emit(type="system", subtype="api_retry", error="rate_limit")
         result("Claude AI usage limit reached", ok=False)
+        sys.exit(1)
+    elif MODE == "signed-out-real":  # what 2.1.345 printed signed out (seen on a Mac, nothing sent)
+        init([], [{"name": "askdb", "status": "connected"}], None)
+        say({"type": "text", "text": "Not logged in · Please run /login"}, error="authentication_failed")
+        emit(type="result", subtype="success", is_error=True, result="Not logged in · Please run /login",
+             api_error="no_credential")
         sys.exit(1)
     elif MODE == "retry-then-slow":  # a retry that worked, then a model that writes for a while
         emit(type="system", subtype="api_retry", error="overloaded_error")

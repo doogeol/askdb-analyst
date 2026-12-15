@@ -1,0 +1,29 @@
+/* Trust screens (spectrust.js). Colours come from app.css tokens, so light and dark follow it. */
+.trust-main{max-width:960px;margin:0 auto;padding:var(--sp-4) var(--sp-4) var(--sp-8)}
+.trust-head h1{margin:0 0 var(--sp-1)}
+.trust-doc{margin:0;color:var(--ink2);overflow-wrap:anywhere}
+.trust-headline{margin:var(--sp-3) 0;font:var(--w-med) 15px/22px var(--font);overflow-wrap:anywhere}
+.trust-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3);margin:var(--sp-3) 0}
+.trust-part{margin:var(--sp-5) 0}
+.trust-part h2{font:var(--w-med) 16px/24px var(--font);margin:0 0 var(--sp-2)}
+.trust-label{margin:0 0 var(--sp-2);font-weight:var(--w-med)}
+.trust-claims,.trust-items,.trust-cites,.trust-reasons,.trust-plain{list-style:none;margin:0;padding:0;display:grid;gap:var(--sp-2)}
+.trust-claim,.trust-item{padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.trust-claim.m-bad{border-color:var(--crit)}
+.trust-claim.m-warn{border-color:var(--warn)}
+.trust-claim-head{display:flex;gap:var(--sp-2);align-items:flex-start;flex-wrap:wrap}
+.trust-claim-text,.trust-q{margin:0;flex:1 1 12em;min-width:0;overflow-wrap:anywhere}
+.trust-reasons{margin-top:var(--sp-1);color:var(--ink2)}
+.trust-checks{display:flex;flex-wrap:wrap;gap:var(--sp-1);margin:var(--sp-1) 0 0}
+.trust-more{margin-top:var(--sp-1)}
+.trust-more>summary{cursor:pointer;min-height:var(--ctl-sm,32px);display:flex;align-items:center;color:var(--accent-ink)}
+.trust-more>summary:focus-visible,.trust-page-link:focus-visible,.trust-scroll:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.trust-quote{margin:var(--sp-1) 0 0;padding-left:var(--sp-2);border-left:3px solid var(--line-strong);color:var(--ink2);overflow-wrap:anywhere}
+.trust-cite-n{font-weight:var(--w-med)}
+.trust-dl{display:grid;grid-template-columns:max-content 1fr;gap:2px var(--sp-3);margin:var(--sp-1) 0 0}
+.trust-dl dt{color:var(--ink2)}.trust-dl dd{margin:0;overflow-wrap:anywhere}
+.trust-scroll{overflow-x:auto}
+.trust-grid{border-collapse:collapse;width:100%;min-width:480px}
+.trust-grid th,.trust-grid td{border:1px solid var(--line);padding:var(--sp-2);text-align:left;vertical-align:top}
+.trust-grid thead th{background:var(--bg-sunken)}
+@media (max-width:480px){.trust-main{padding:var(--sp-3)}.trust-dl{grid-template-columns:1fr}}

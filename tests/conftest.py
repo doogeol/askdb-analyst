@@ -32,6 +32,14 @@ def temporary_folders_may_be_sources(tmp_path_factory):
 
 
 @pytest.fixture
+def inline(monkeypatch):
+    """Office, PDF, Hancom and mail files are read in this process, where a test's patches apply."""
+    from askdb import isolate
+
+    monkeypatch.setattr(isolate, "ENABLED", False)
+
+
+@pytest.fixture
 def short():
     """A folder whose path leaves room for a socket's name (tmp_path does not), and one a child
     askdb may keep data in: the patch above does not reach a child, and macOS's usual temporary
@@ -64,6 +72,8 @@ def isolated_ai(tmp_path, monkeypatch):
     for name in ("ASKDB_EXTERNAL_APPS", "SSH_CONNECTION", "SSH_TTY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(apps, "_server", False)
+    # 의미 검색: no test loads a model this machine may have in models/; test_vectors.py asks for "fake".
+    monkeypatch.setenv("ASKDB_EMBED_MODEL", "off")
     backends.forget()
 
 

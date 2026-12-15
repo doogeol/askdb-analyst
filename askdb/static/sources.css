@@ -222,3 +222,10 @@ button.cat-more:hover{background:var(--bg-press)}
 .upfiles li:first-child{border-top:0}
 .upfiles li>.grow{display:flex;flex-direction:column}
 .upstagedlist li>.mono{overflow-wrap:anywhere}
+/* 실시간으로 읽기 (design-live-web §10): the switch of a website card and the consent of the add form */
+.live-box{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.live-box .row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.live-result{overflow-wrap:anywhere;min-width:0}
+.live-consent ul{padding-left:18px}
+.live-consent .callout{margin-bottom:var(--sp-2)}
+.basis-live .basis-meta{margin-left:0;min-width:0;overflow-wrap:anywhere}

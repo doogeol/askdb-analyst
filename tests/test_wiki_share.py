@@ -113,7 +113,8 @@ def test_a_note_as_it_reads(project):
     assert '<div class="scroll"><table><thead><tr><th>월</th><th class="r">금액</th>' in text
     assert '<div class="callout warn"><p class="head">주의 · 확인할 것</p><p>환불은 뺍니다.</p></div>' in text
     assert "<blockquote><p>인용</p></blockquote>" in text and "<hr>" in text
-    assert "<pre><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>" in text
+    # a fence is coloured with classed spans; the markup stays escaped text
+    assert '<pre><code><span class="t-t">&lt;script&gt;</span>' in text and "<script>" not in text.split("<body>")[1]
     assert f'<img src="data:image/png;base64,{base64.b64encode(png()).decode()}" alt="화면" width="300">' in text
     assert found.hrefs == ["https://example.com/a?b=1&c=2", "mailto:a@b.kr"]
     assert '<a href="https://example.com/a?b=1&amp;c=2" rel="noreferrer noopener">안내</a>' in text

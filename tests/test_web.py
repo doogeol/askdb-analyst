@@ -330,7 +330,7 @@ def test_cancelled_and_failed_sync(tmp_path, monkeypatch):
             data = {"type": "folder", "target": str(tmp_path), "left": "a.b", "right": "c.d", "status": "reviewed",
                     "sha": "x"}
             assert post(c, f"/api/projects/shop/{path}", data).json()["code"] == "busy"
-        assert ask(c, new_chat(c)).json()["code"] == "busy"
+        assert ask(c, new_chat(c)).json()["code"] != "busy"  # questions read the warehouse of before meanwhile
         assert post(c, "/api/projects/shop/sync/cancel").json() == {"cancelled": True}
         found = wait_idle(c)
         assert found["sync"]["cancelled"] and found["sync"]["error"] is None
@@ -545,7 +545,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     entry = question(synced, "  지난달 매출?\n자세히  ", cid)
     assert entry["error"] is None and entry["text"] == text and entry["sql"] == sql
     assert entry["result"]["rows"] and entry["chart"]["series"] and entry["queries"] == ["SELECT 1"]
-    assert set(entry) == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
+    # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
+    assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
                           "sources", "evidence", "cite", "effort", "basis"}  # numbered evidence is on by default (0.7b)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
@@ -560,7 +561,7 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert ask(synced, cid, "느린 질문").status_code == 202
     running = until(lambda: (r := show(synced, cid)["running"])["queries"] and len(script) == 1 and r)
     assert set(running) == {"chat", "id", "question", "phase", "turn", "phases", "queries", "queued_at",
-                            "started_at", "ahead", "limit", "estimate"}
+                            "started_at", "ahead", "limit", "estimate", "web"}
     assert (running["chat"], running["phase"], running["ahead"], running["limit"], running["turn"]) == (
         cid, "query", 0, None, 0)
     assert [name for name, _ in running["phases"]] == ["starting", "model", "query"] and running["started_at"]
@@ -639,8 +640,10 @@ def test_three_answer_at_once_and_the_rest_wait(synced, gate):
 
     again = ask(synced, cids[0])
     assert (again.status_code, again.json()["code"]) == (409, "busy")
-    sync = post(synced, "/api/projects/shop/sync")
-    assert (sync.status_code, sync.json()["code"]) == (409, "busy")
+    # a sync may start meanwhile: the answers read the warehouse of before, and its swap waits for them
+    assert post(synced, "/api/projects/shop/sync").status_code == 202
+    assert post(synced, "/api/projects/shop/sync/cancel").json() == {"cancelled": True}
+    until(lambda: not synced.get("/api/projects/shop").json()["sync"]["running"], "the cancelled sync")
     refused = post(synced, f"{CHATS}/{cids[4]}", method="DELETE")
     assert (refused.status_code, refused.json()["code"]) == (409, "busy")
     for reply in (post(synced, "/api/settings", {}, method="PUT"), post(synced, "/api/settings/test")):
@@ -712,19 +715,100 @@ def test_a_question_stopped_before_it_began_is_still_recorded(synced, gate, monk
     assert answered(synced, cid)["entries"][-1]["error"] == "중지했습니다." and gate.started == []
 
 
-def test_sync_and_questions_exclude_each_other(copied, gate, monkeypatch):
+def test_questions_go_on_during_a_sync_on_the_data_of_before(copied, gate, monkeypatch):
+    """A running sync builds a new file: a question reads the last one, and says so."""
     sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
-    monkeypatch.setattr(web, "sync_command", lambda root, pull: sleeper)
+    monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: sleeper)
+    gate.opened = True
     with client(copied) as c:
         cid = new_chat(c)
         assert post(c, "/api/projects/shop/sync").status_code == 202
-        reply = ask(c, cid)
-        assert (reply.status_code, reply.json()["code"]) == (409, "busy")
         assert c.get(CHATS).json()["busy"] == "sync"
+        entry = question(c, "동기화 중 질문", cid)
+        assert entry["error"] is None and entry["sync_note"]["syncing"] and entry["sync_note"]["synced_at"]
+        assert post(c, "/api/projects/shop/sync").json()["code"] == "busy"  # one sync at a time
         post(c, "/api/projects/shop/sync/cancel")
         wait_idle(c)
-        assert ask(c, cid).status_code == 202
-        assert post(c, "/api/projects/shop/sync").json()["code"] == "busy"
+
+
+def test_a_sync_starts_while_an_answer_runs(copied, gate, monkeypatch):
+    sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+    monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: sleeper)
+    with client(copied) as c:
+        cid = new_chat(c)
+        assert ask(c, cid, "길게").status_code == 202
+        until(lambda: gate.started == ["길게"])
+        assert post(c, "/api/projects/shop/sync").status_code == 202
+        gate.opened = True
+        entry = answered(c, cid)["entries"][-1]
+        assert entry["error"] is None and not entry.get("sync_note", {}).get("syncing")  # it read data that was current when it began
+        post(c, "/api/projects/shop/sync/cancel")
+        wait_idle(c)
+
+
+def test_pending_changes_are_named_on_the_answer(copied, gate):
+    gate.opened = True
+    project = Project(copied / "shop")
+    os.utime(project.overrides)  # newer than the warehouse: 바뀐 내용이 있습니다
+    later = project.warehouse.stat().st_mtime + 10
+    os.utime(project.overrides, (later, later))
+    with client(copied) as c:
+        assert c.get("/api/projects/shop").json()["warehouse"]["stale"]
+        entry = question(c, "바뀐 뒤 질문")
+        assert entry["sync_note"]["stale"] is True and entry["error"] is None
+
+
+def test_the_first_sync_still_holds_questions(tmp_path, gate, monkeypatch):
+    shutil.copytree(SHOP / "data", tmp_path / "data")
+    sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+    monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: sleeper)
+    with client(tmp_path / "ws") as c:
+        new_project(c, tmp_path / "data")
+        cid = new_chat(c)
+        assert post(c, "/api/projects/shop/sync").status_code == 202
+        reply = ask(c, cid)
+        assert (reply.status_code, reply.json()["code"]) == (409, "busy") and "첫 동기화" in reply.json()["error"]
+        post(c, "/api/projects/shop/sync/cancel")
+        wait_idle(c)
+
+
+SWAPPER = """
+import json, pathlib, sys
+mark = pathlib.Path(sys.argv[1])
+print(json.dumps({"stage": "model"}), flush=True)
+print(json.dumps({"stage": "swap"}), flush=True)
+print(json.dumps({"stage": "swap_wait"}), flush=True)
+sys.stdin.readline()
+mark.write_text("swapped")
+print(json.dumps({"stage": "swapped"}), flush=True)
+print(json.dumps({"stage": "done", "stats": {"tables": 1, "docs": 0, "skipped": 0, "problems": []}}), flush=True)
+"""
+
+
+def test_the_swap_waits_for_the_answer_reading_the_old_file(copied, gate, monkeypatch, tmp_path):
+    """No answer reads two versions, and on Windows nothing holds the old file while it is replaced."""
+    script, mark = tmp_path / "swapper.py", tmp_path / "swapped"
+    script.write_text(SWAPPER, encoding="utf-8")
+    monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: [sys.executable, str(script), str(mark)])
+    with client(copied) as c:
+        first, second = new_chat(c), new_chat(c)
+        assert ask(c, first, "읽는 중").status_code == 202
+        until(lambda: gate.started == ["읽는 중"])
+        assert post(c, "/api/projects/shop/sync").status_code == 202
+        until(lambda: c.get("/api/projects/shop").json()["sync"].get("swapping"), "the swap gate")
+        time.sleep(0.5)
+        assert not mark.exists()  # the answer still reads the old file
+        jobs = c.get("/api/jobs").json()["running"]
+        assert jobs[0]["swapping"] and jobs[0]["stage"] == "답변이 끝나기를 기다리는 중" and jobs[0]["chat"]
+        assert ask(c, second, "교체 중 질문").status_code == 202  # accepted, and waits for the new file
+        time.sleep(0.3)
+        assert gate.started == ["읽는 중"]
+        gate.released.add("읽는 중")
+        until(lambda: mark.exists(), "the swap")
+        until(lambda: "교체 중 질문" in gate.started, "the waiting question")
+        gate.released.add("교체 중 질문")
+        assert answered(c, second)["entries"][-1]["error"] is None
+        assert wait_idle(c)["sync"]["error"] is None
 
 
 def test_refusals_before_a_question_is_accepted(copied, gate, monkeypatch):

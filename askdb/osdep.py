@@ -53,6 +53,23 @@ def group_options() -> dict:
     return {"start_new_session": True}
 
 
+def background_options() -> dict:
+    """Popen arguments for a helper that must not slow the person down (의미 검색's model): its own
+    group, no window, and on Windows below-normal priority (POSIX lowers it with `os.nice` itself)."""
+    if WINDOWS:
+        return {"creationflags": getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def bundled_dir() -> Path | None:
+    """Where the packaged app keeps its data files (PyInstaller's _internal); None when run from source."""
+    if not frozen():
+        return None
+    return Path(getattr(sys, "_MEIPASS", None) or Path(sys.executable).parent)
+
+
 def detached_options() -> dict:
     """Popen arguments for a program that outlives askdb and ignores its Ctrl+C (a browser)."""
     if WINDOWS:
@@ -588,7 +605,7 @@ def describe(exc: BaseException, path) -> str:
     """Why one file was not read."""
     if WINDOWS and len(str(path)) >= MAX_PATH:
         return "경로가 너무 깁니다 (Windows 260자 제한). README의 '긴 경로' 설정을 참고하세요."
-    return f"읽기 실패: {type(exc).__name__}: {exc}"
+    return f"읽다가 오류: {type(exc).__name__}: {exc}"
 
 
 # --- replacing and removing what others may hold open -----------------------------------------
@@ -852,3 +869,35 @@ def list_roots() -> list[dict]:
                 names = sorted(entry.name for entry in entries if entry.is_dir() and not entry.name.startswith("."))
             found += [{"path": f"{base}/{name}", "label": name} for name in names]
     return found
+
+
+# --- a lock file held while a process works ----------------------------------------------------------
+
+def try_lock(handle) -> bool:
+    """Take the lock of an open file without waiting; the system drops it when the process ends."""
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def unlock(handle) -> None:
+    with contextlib.suppress(OSError):
+        if WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

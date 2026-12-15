@@ -10,17 +10,17 @@ from askdb import web
 from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
-          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "models.css",
-          "shell.css", "sources.css", "views.css", "data.css", "repo.css",
+          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css",
+          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css"}  # the desktop app's 연결 선택
 SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
-           "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
-           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "basis.js",
-           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js"}
+           "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
+           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "searchsettings.js", "basis.js",
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js"}
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -50,6 +50,9 @@ def test_static_files_cannot_inject_markup():
     scripts = {name: text for name, text in read.items() if name.endswith(".js")}
     for name, text in read.items():
         for banned in BANNED:
+            if banned == "allow-scripts" and name == "ask.js":  # the one running frame (test_frames_are_always_sandboxed)
+                assert text.count(banned) == 1
+                continue
             assert banned not in text, (name, banned)
     for name, text in scripts.items():
         assert not re.search(r"[\"']style[\"']?\s*:", text), name  # `h()` must not set a style attribute
@@ -59,13 +62,32 @@ def test_static_files_cannot_inject_markup():
 
 
 def test_frames_are_always_sandboxed():
+    running = []
     for name, text in static_files().items():
         if not name.endswith(".js"):
             continue
+        assert "allow-same-origin" not in text and "allow-top-navigation" not in text and "allow-popups" not in text, name
         calls = list(re.finditer(r"\bh(\()\s*[\"'`]iframe[\"'`]", text))
         for found in calls:
-            assert re.search(r"\bsandbox: \"\"[,\s}]", call_text(text, found.start(1))), name
+            call = call_text(text, found.start(1))
+            if re.search(r"\bsandbox: \"allow-scripts allow-forms\",", call):  # the one frame that runs a page
+                running.append((name, call))
+                continue
+            assert re.search(r"\bsandbox: \"\"[,\s}]", call), name
         assert len(re.findall(r"[\"'`]iframe[\"'`]", text)) == len(calls), name  # no other way to make one
+    # Only from the run route, and without a referrer (design chat web app).
+    assert len(running) == 1 and running[0][0] == "ask.js", running
+    assert "${src}/run" in running[0][1] and 'referrerpolicy: "no-referrer"' in running[0][1]
+
+
+def test_a_running_app_is_heard_as_words_only():
+    text = static_files()["ask.js"]
+    listener = text[text.index('addEventListener("message"'):text.index("function appCard(")]
+    assert "e.source === frame.contentWindow" in listener and 'e.origin === "null"' in listener
+    card = text[text.index("function appCard("):text.index("// --- the files behind an answer")]
+    assert "typeof data.text !== \"string\"" in card and ".slice(0, 300)" in card
+    assert "innerHTML" not in card and "insertAdjacentHTML" not in card and "target: \"_blank\"" not in card
+    assert "APP_LINES" in card and "중지" in card and "큰 창으로" in card and "위키에 저장" in card
 
 
 def test_only_the_app_opens_windows_and_stores():
@@ -96,7 +118,7 @@ WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikime
 
 
 @pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
-                                  "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js"])
+                                  "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js"])
 def test_the_viewers_open_no_window_and_store_nothing(name):
     text = static_files()[name]  # they show file and diff text, which is data from outside
     assert "window.open" not in text and "localStorage" not in text
@@ -207,6 +229,23 @@ def test_the_block_view_is_the_default_editing_mode():
     wiki = static_files()["wiki.js"]
     assert '[["read", "읽기"], ["block", "편집"], ["edit", "마크다운"], ["split", "나란히"]]' in wiki
     assert 'let lastMode = "block";' in wiki
+
+
+def test_both_sides_of_the_split_view_edit_with_one_text_box():
+    read = static_files()
+    wiki, view = read["wiki.js"], read["wikiview.js"]
+    assert "onLine(Number(block.getAttribute(\"data-line\")), e.target)" in view
+    assert "onLine: (line, target) => takeBlocks(edit, line, target)" in wiki
+    for name in ("takeBlocks", "takeSource"):
+        body = wiki[wiki.index(f"function {name}("):]
+        body = body[:body.index("\n}\n")]
+        # the side changes only after an IME composition, on the page it was clicked on, once per click
+        assert "edit.ed.core.later(() => {" in body and "!current(edit)" in body and "edit.dead" in body
+    # the source on the right of the page is read-only and shows the text as it will be saved
+    mirror = wiki[wiki.index("function mirrorOf("):wiki.index("function mirrorLater(")]
+    assert '"aria-readonly": "true"' in mirror and "edit.blocks.settled()" in mirror and "box.textContent = text;" in mirror
+    assert "if (edit) edit.pair = false;" in wiki   # any mode chosen leaves the pair
+    assert "modeSeg(paired(edit) ? \"split\" : view)" in wiki
 
 
 def test_block_keys_wait_for_the_ime():
@@ -463,6 +502,14 @@ def test_the_ai_dialog_only_proposes():
     assert text.count('type: "submit"') == 1 and '"data-key": "wa-go"' in text
 
 
+def test_the_ai_dialog_can_refer_to_chats():
+    text = static_files()["wikiai.js"]
+    for part in ('"/chats"', "참고 대화", "wa-chat-pick", "지금 열려 있는 대화", "chatOffer()", "CHAT_WORD",
+                 "chats: talked().map", "wa-offer-skip", "잘림", "app.state.cid"):
+        assert part in text, part
+    assert "attachment" not in text and "result.rows" not in text
+
+
 def test_the_ai_job_runs_in_the_background():
     text = static_files()["wikiai.js"]
     ask = text[text.index("export async function openAssist("):].split("\n}\n", 1)[0]
@@ -710,7 +757,7 @@ def test_the_link_graph_draws_with_dom_calls_and_no_styles():
 
 def test_diagrams_are_pictures_drawn_by_the_server():
     read = static_files()
-    assert "diagramNode(app, code" in read["wiki.js"] and "ctx.diagram(block.text)" in read["markdown.js"]
+    assert "diagramNode(app, code" in read["wiki.js"] and "ctx.diagram(block.text, block.lang)" in read["markdown.js"]
     assert "data:image/svg+xml;base64," in read["wikidiagram.js"] and "innerHTML" not in read["wikidiagram.js"]
 
 
@@ -752,3 +799,17 @@ def test_a_conversation_opens_at_its_last_line():
     assert "if (stuck && !root.hidden) toBottom();" in ask and "for (const box of [thread, emptyBox, items" in ask
     assert re.search(r"hold\(false\);[^\n]*\n  target\.scrollIntoView", ask)
     assert '"맨 아래로"' in ask and ".thread.stuck{overflow-anchor:none}" in static["chat.css"]
+
+
+def test_background_work_is_shown_on_every_page_and_never_silent():
+    read = static_files()
+    text, css, page, app, sources, ask = (read[n] for n in ("jobs.js", "jobs.css", "index.html", "app.js", "sources.js", "ask.js"))
+    assert not re.search(r"\.style\b|\bstyle\s*[:=]|setProperty|innerHTML|Notification", text)  # no inline style, no OS prompt
+    assert "@import" not in css and "url(" not in css and not re.search(r"#[0-9a-fA-F]{3,8}\b", css)
+    assert 'href="/static/jobs.css"' in page and 'id="sb-jobs"' in page and 'id="dr-jobs"' in page and 'id="jobstrip"' in page
+    assert 'import * as jobs from "./jobs.js";' in app and "jobs.init(app)" in app and "jobs.titlePrefix()" in app
+    assert '"/api/jobs"' in text and "visibilitychange" in text and '"online"' in text and '"pageshow"' in text
+    assert "서버와 연결이 끊겼습니다" in text and "초째 진행 없음" in text and "진단 정보 복사" in text
+    assert "다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다" in text and "창을 닫거나 새로 고치면 멈춥니다" in text
+    assert "jobs.starting(" in sources and "jobs.refused(error)" in sources and "동기화를 시작하는 중" in sources
+    assert "동기화 중에는 질문할 수 없습니다" not in ask and "데이터로 답합니다" in ask and "sync_note" in ask

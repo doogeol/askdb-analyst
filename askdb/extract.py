@@ -15,7 +15,7 @@ import time
 import zipfile
 import zlib
 from array import array
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -27,7 +27,7 @@ MAX_CHARS = 5_000_000  # text kept per document
 MAX_ENTRIES, MAX_SECTIONS, MAX_PAGES, MAX_DEPTH = 10_000, 1000, 2000, 20
 TIMEOUT = 60.0  # seconds per file, checked between pages, sections and paragraphs
 CUT = "본문 잘림"
-ENCRYPTED = "암호화(DRM 또는 비밀번호)되어 건너뜀"
+ENCRYPTED = "암호화/보안 문서: DRM 또는 비밀번호로 잠겨 건너뜀"
 LOCKED = LOCKED_PDF = LOCKED_HWP = ENCRYPTED
 NOT_HWP = "한글(hwp) 형식이 아닙니다"
 TAG = re.compile(r"(/?)(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)")
@@ -116,12 +116,14 @@ def legacy_locked(path: Path, suffix: str) -> bool:
     return False
 
 
-def locked(path: Path, suffix: str) -> str | None:
+def locked(path: Path, suffix: str, head: bytes | None = None) -> str | None:
     """ENCRYPTED when a file of this extension is encrypted (DRM or password), judged before any
     parsing. Company DRM headers are not known, so the main rule is that the first bytes do not
-    fit the extension. Nothing is ever decrypted."""
-    with path.open("rb") as handle:
-        head = handle.read(PROBE)
+    fit the extension. Nothing is ever decrypted. `head`: the first PROBE bytes, already read."""
+    if head is None:
+        with path.open("rb") as handle:
+            head = handle.read(PROBE)
+    head = head[:PROBE]
     if not head:
         return None
     if suffix in ZIP_BASED:
@@ -396,7 +398,10 @@ def hwp_text(path: Path, check) -> tuple[str, list[str]]:
         ole.close()
 
 
-def pdf_text(path: Path, check) -> tuple[str, list[str]]:
+@contextmanager
+def pdf_reader(path: Path):
+    """An open pypdf reader under the limits every PDF read here keeps: bounded decompression, no
+    external program. Raises Unreadable for a locked file. The one place a PdfReader is made."""
     import pypdf
 
     logging.getLogger("pypdf").setLevel(logging.ERROR)  # broken files warn once per object
@@ -409,11 +414,18 @@ def pdf_text(path: Path, check) -> tuple[str, list[str]]:
             reader = pypdf.PdfReader(path, strict=False)
             if reader.is_encrypted and not reader.decrypt(""):  # "" opens print-restricted files
                 raise Unreadable(LOCKED_PDF)
-            total = len(reader.pages)
+            len(reader.pages)
         except Exception as exc:  # AES without `cryptography`, or a password after all
-            if type(exc).__name__ in ("DependencyError", "FileNotDecryptedError", "WrongPasswordError"):
+            if type(exc).__name__ in ("DependencyError", "FileNotDecryptedError", "WrongPasswordError",
+                                      "NotImplementedError"):  # the last: a handler other than Standard (DRM)
                 raise Unreadable(LOCKED_PDF) from None
             raise
+        yield reader
+
+
+def pdf_text(path: Path, check) -> tuple[str, list[str]]:
+    with pdf_reader(path) as reader:
+        total = len(reader.pages)
         if not total:
             raise Unreadable("페이지가 없는 PDF입니다")
         parts: list[str] = []

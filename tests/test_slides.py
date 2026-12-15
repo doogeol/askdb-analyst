@@ -124,7 +124,7 @@ def test_to_html_escapes_everything():
     assert "<script" not in out and "<img" not in out and "<b>" not in out and "<u>" not in out
     assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp;amp;" in out
     assert "href" not in out and "(https://e.com/&quot;onmouseover=x)" in out
-    assert "<pre><code>&lt;script&gt;x&lt;/script&gt;</code></pre>" in out
+    assert '<pre><code><span class="t-t">&lt;script&gt;</span>x<span class="t-t">&lt;/script&gt;</span></code></pre>' in out
     assert md.to_html("- a\n  - b\n- c") == "<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>"
 
 
@@ -296,4 +296,4 @@ def test_saved_report_renders_markdown(tmp_path):
                     result={"columns": ["a"], "rows": [[1]], "truncated": False})
     page = write_report(project, "질문", answer).read_text(encoding="utf-8")
     assert "<h2>요약</h2>" in page and "<ul><li><strong>&lt;b&gt;x&lt;/b&gt;</strong></li></ul>" in page
-    assert "<pre><code>&lt;script&gt;y&lt;/script&gt;</code></pre>" in page
+    assert '<pre><code><span class="t-t">&lt;script&gt;</span>y<span class="t-t">&lt;/script&gt;</span></code></pre>' in page

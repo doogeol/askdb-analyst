@@ -130,6 +130,7 @@ export function createComfort({ ed, blocks }) {
     { label: "콜아웃", icon: "help", key: "wk-ins-callout", onSelect: place(cmd.callout) },
     { label: "순서도", icon: "diagram", key: "wk-ins-flow", onSelect: place(() => cmd.diagram("flow")) },
     { label: "순서 다이어그램", icon: "diagram", key: "wk-ins-seq", onSelect: place(() => cmd.diagram("sequence")) },
+    { label: "구조도", icon: "diagram", key: "wk-ins-boxes", onSelect: place(() => cmd.diagram("boxes")) },
     { label: "날짜", icon: "plus", key: "wk-ins-date", onSelect: place(cmd.date) },
   ];
 

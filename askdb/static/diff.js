@@ -18,6 +18,67 @@ const SIDE_NAMES = ["왼쪽", "오른쪽"];
 const ROOM = 900;
 let roomy = innerWidth >= ROOM;
 const canSplit = () => roomy && document.documentElement.getAttribute("data-mode") !== "app";
+// The big window has the whole screen, whatever the main area measures.
+const canSplitBig = () => innerWidth >= ROOM && document.documentElement.getAttribute("data-mode") !== "app";
+const NARROW = "좁은 화면에서는 한 줄로 보여 줍니다. 나란히 보기는 넓은 화면에서 고를 수 있습니다.";
+const narrowNote = () => h("span", { class: "help dv-narrow", title: NARROW }, "한 줄로만 표시 · 좁은 화면");
+
+// How a diff is drawn is remembered by the person (the app keeps it with its other preferences):
+// side by side unless they chose one line.
+const preferred = () => (app?.pref?.("diffMode") === "unified" ? "unified" : "split");
+const prefer = (value) => app?.setPref?.("diffMode", value === "unified" ? "unified" : "split");
+
+// --- what was already fetched or drawn ----------------------------------------------------------
+// A file of a comparison is asked for once per page: switching files, closing and reopening the big
+// window and coming back all find it here. Keyed by the two sides, the context and the path.
+const KEEP_FETCHED = 300, KEEP_VIEWS = 40;
+const fetched = new Map();  // key -> {data, promise}
+const views = new Map();  // key + mode -> drawing
+const patchKey = (sides, context, path) => JSON.stringify([sides, context, path]);
+
+function lastly(map, key, limit) {
+  const found = map.get(key);
+  if (found !== undefined) {
+    map.delete(key);
+    map.set(key, found);
+  }
+  while (map.size > limit) map.delete(map.keys().next().value);
+  return found;
+}
+
+// The answer of POST …/diff for one file: from here when it was asked for before.
+export function patchOf(api, base, sides, context, path) {
+  const key = patchKey(sides, context, path);
+  let entry = lastly(fetched, key, KEEP_FETCHED);
+  if (!entry) {
+    entry = {};
+    entry.promise = api(`${base}/diff`, "POST", { ...sides, context, path }).then((data) => {
+      entry.data = data;
+      return data;
+    }, (error) => {
+      fetched.delete(key);
+      throw error;
+    });
+    fetched.set(key, entry);
+    lastly(fetched, key, KEEP_FETCHED);
+  }
+  return entry;
+}
+const peekPatch = (sides, context, path) => fetched.get(patchKey(sides, context, path))?.data?.patch;
+
+function drawing(id, mode, patch, options) {
+  const key = `${id}\n${mode}`;
+  let node = lastly(views, key, KEEP_VIEWS);
+  if (!node) {
+    node = view(patch, { ...options, mode });
+    views.set(key, node);
+    lastly(views, key, KEEP_VIEWS);
+  }
+  return node;
+}
+
+const later = (work) => (typeof requestIdleCallback === "function" ? requestIdleCallback(work, { timeout: 2000 })
+  : setTimeout(work, 200));
 
 // --- parsing -----------------------------------------------------------------------------------
 
@@ -76,6 +137,16 @@ export function parse(unified) {
     }
   }
   return files;
+}
+
+// A file that exists on one side only: git writes /dev/null there and a hunk of "-0,0" or "+0,0".
+function wholly(files) {
+  const one = files.length === 1 ? files[0] : null;
+  if (!one || !one.hunks.length) return "";
+  const first = one.hunks[0].header, only = one.hunks.length === 1;
+  if (one.oldName === "/dev/null" || (only && /^@@ -0,0 /.test(first))) return "A";
+  if (one.newName === "/dev/null" || (only && / \+0,0 @@/.test(first))) return "D";
+  return "";
 }
 
 // A fence in an answer may hold only "-" and "+" lines, with no hunk header at all.
@@ -209,7 +280,7 @@ function lineRow(line, numbers, parts) {
 const shownRows = new Map();  // key of an answer's block -> rows the reader has asked for
 
 // `patch`: unified text, or {text, path}. Returns a node with `jump(±1)` between hunks.
-export function view(patch, { mode = "unified", lang = "", key = "" } = {}) {
+export function view(patch, { mode = "unified", lang = "", key = "", chunk = CHUNK, state = "" } = {}) {
   const text = typeof patch === "string" ? patch : patch?.text || "";
   const files = read(text);
   const split = mode === "split";
@@ -217,17 +288,20 @@ export function view(patch, { mode = "unified", lang = "", key = "" } = {}) {
   const languages = new Map(files.map((file) => [file, lang || langOf(named(file))]));
   const last = Math.max(0, ...files.flatMap((f) => f.hunks.map((x) => x.lines.reduce(
     (most, l) => Math.max(most, l.old || 0, l.new || 0), 0))));
+  const whole = state === "A" || state === "D" ? state : wholly(files);  // a file that is new or gone
   const wide = !last ? " nonum" : last > 99999 ? " w7" : last > 9999 ? " w5" : "";
 
   const labels = split ? ["왼쪽 (이전)", "오른쪽 (이후)"] : ["비교 결과"];
-  const lists = labels.map(() => h("div", { class: "dv-rows" }));
+  const lists = labels.map((_, i) => h("div", { class: "dv-rows" },
+    split && whole && (whole === "A" ? i === 0 : i === 1)
+      ? h("div", { class: "dv-emptynote" }, whole === "A" ? "없음 · 새 파일" : "없음 · 삭제된 파일") : null));
   const panes = labels.map((label, i) => h("div", { class: "dv-pane", tabindex: "0", role: "region",
     "aria-label": label, lang: "en", translate: "no", "data-scroll": key ? `${key}-${mode}-${i}` : null }, lists[i]));
   const anchors = [];  // [index in rows, element once drawn]
   rows.forEach((row, i) => { if (row.header !== undefined) anchors.push({ at: i, node: null }); });
 
   let drawn = 0, anchor = 0;
-  const more = btn("더 보기", () => draw(drawn + CHUNK), { kind: "quiet small dv-more",
+  const more = btn("더 보기", () => draw(drawn + chunk), { kind: "quiet small dv-more",
     attrs: { "data-key": key ? `${key}-more` : "dv-more" } });
 
   function draw(until) {
@@ -257,11 +331,14 @@ export function view(patch, { mode = "unified", lang = "", key = "" } = {}) {
     lists.forEach((list, i) => list.append(parts[i]));
     more.hidden = drawn >= rows.length;
     if (!more.hidden) more.textContent = `더 보기 (${(rows.length - drawn).toLocaleString("ko-KR")}줄 남음)`;
-    if (key && drawn > CHUNK) shownRows.set(key, drawn);
+    if (key && drawn > chunk) shownRows.set(key, drawn);
   }
-  draw(Math.max(CHUNK, shownRows.get(key) || 0));
+  draw(Math.max(chunk, shownRows.get(key) || 0));
 
-  const node = h("div", { class: `dv${split ? " dv-split" : ""}${wide}` }, h("div", { class: "dv-panes" }, panes), more);
+  const banner = whole && h("div", { class: `dv-banner ${whole === "A" ? "add" : "del"}`, role: "note" },
+    whole === "A" ? "+ 새 파일 · 모든 줄이 추가되었습니다 (이전 내용 없음)" : "− 삭제된 파일 · 모든 줄이 삭제되었습니다 (이후 내용 없음)");
+  const node = h("div", { class: `dv${split ? " dv-split" : ""}${wide}${whole ? ` dv-${whole === "A" ? "new" : "gone"}` : ""}` },
+    banner, h("div", { class: "dv-panes" }, panes), more);
 
   // Side by side: one vertical position for both, each its own horizontal one.
   if (split) {
@@ -282,7 +359,7 @@ export function view(patch, { mode = "unified", lang = "", key = "" } = {}) {
       if (top > 0) next = step > 0 ? reached : reached - 1;
     }
     next = Math.max(0, Math.min(anchors.length - 1, next));
-    while (!anchors[next].node) draw(drawn + CHUNK);
+    while (!anchors[next].node) draw(drawn + chunk);
     anchors[current]?.node?.classList.remove("cur");
     current = next;
     anchors[current].node.classList.add("cur");
@@ -319,8 +396,6 @@ function modeSeg(mode, key, choose) {
 
 // --- diffs inside answers ------------------------------------------------------------------------
 
-const splitBlocks = new Set();  // keys of the blocks the reader turned side by side
-
 function hash(text) {
   let value = 5381;
   for (let i = 0; i < text.length; i++) value = (value * 33 + text.charCodeAt(i)) | 0;
@@ -342,17 +417,18 @@ export function block(text, { chip = CHIP_MODEL } = {}) {
   const box = h("div", { class: "diffblock" });
   const names = [...new Set(parse(source).map((file) => named(file).replace(/^[ab]\//, "")).filter(Boolean))];
   box.repaint = () => {
-    const mode = canSplit() && splitBlocks.has(key) ? "split" : "unified";
+    const mode = canSplit() && preferred() === "split" ? "split" : "unified";
     const body = view(source, { mode, key });
     fill(box,
       chip && provenance(chip),
       h("div", { class: "codehead" },
         h("span", { class: "codelang" }, "diff"),
         h("span", { class: "dv-names mono", title: names.join("\n") }, names.join(", ")),
-        canSplit() && modeSeg(mode, key, (value) => {
-          splitBlocks[value === "split" ? "add" : "delete"](key);
-          box.repaint();
-        }),
+        canSplit() ? modeSeg(mode, key, (value) => { prefer(value); box.repaint(); }) : narrowNote(),
+        btn("큰 창", () => openBig({ title: names.join(", ") || "diff", id: key,
+          files: [{ path: names.join(", ") || "diff", status: "M", added: null, deleted: null }],
+          peek: () => ({ text: source, path: names[0] || "" }), load: async () => ({ text: source, path: names[0] || "" }) }),
+        { kind: "quiet small", glyph: "diff", attrs: { "data-key": `${key}-big`, "aria-label": "큰 창으로 보기" } }),
         btn("복사", () => copyText(source, body), { kind: "quiet small", glyph: "copy",
           attrs: { "data-key": `${key}-copy` } })),
       body);
@@ -367,16 +443,17 @@ export function answer(item, key) {
   const files = item.files || [];
   const patches = new Map((item.patches || []).map((p) => [p.path, p]));
   const box = h("div", { class: "diffblock dv-answer" });
-  const drawn = new Map();  // path + mode -> its drawing
+  const sidesId = JSON.stringify(item.sides);
   let selected = (files.find((f) => !f.hidden && patches.has(f.path)) || files[0])?.path ?? null;
-  let wanted = "unified", problem = null;
+  let problem = null;
   const failed = new Map(), asking = new Set();
+  const peek = (path) => patches.get(path) || (item.by === "git" ? peekPatch(item.sides, 3, path) : null);
   // A file the answer did not carry is asked for when it is chosen, so that every change can be read.
   const fetchPatch = async (path) => {
     if (asking.has(path)) return;
     asking.add(path);
     try {
-      const data = await app.api(`${app.base()}/diff`, "POST", { ...item.sides, context: 3, path });
+      const data = await patchOf(app.api, app.base(), item.sides, 3, path).promise;
       patches.set(path, data.patch);
     } catch (error) {
       failed.set(path, error);
@@ -401,11 +478,8 @@ export function answer(item, key) {
     if (!patch.text) {
       return [notes, !patch.note && callout("info", h("p", null, "두 내용이 같습니다."))];
     }
-    const id = `${patch.path}\n${mode}`;
-    if (!drawn.has(id)) {
-      drawn.set(id, view(patch, { mode, lang: langOf(patch.path) || patch.lang, key: `${key}-${files.indexOf(file)}-${mode}` }));
-    }
-    return [notes, drawn.get(id)];
+    return [notes, drawing(`${sidesId}\n${patch.path}`, mode, patch,
+      { lang: langOf(patch.path) || patch.lang, key: `${key}-${files.indexOf(file)}-${mode}`, state: file.status })];
   };
 
   const explain = async (button) => {
@@ -424,10 +498,22 @@ export function answer(item, key) {
     }
   };
 
+  const big = () => openBig({
+    title: item.title, id: sidesId, files, start: selected,
+    peek, onClose: () => box.isConnected && box.repaint(),
+    load: async (path) => {
+      if (peek(path)) return peek(path);
+      if (item.by !== "git") throw new Error("이 파일의 변경은 여기에 싣지 않았습니다. 비교 화면에서 열어 보세요.");
+      const data = await patchOf(app.api, app.base(), item.sides, 3, path).promise;
+      patches.set(path, data.patch);
+      return data.patch;
+    },
+  });
+
   box.repaint = () => {
     const file = files.find((f) => f.path === selected);
-    const patch = file && !file.hidden ? patches.get(file.path) : null;
-    const mode = canSplit() && wanted === "split" ? "split" : "unified";
+    const patch = file && !file.hidden ? peek(file.path) : null;
+    const mode = canSplit() && preferred() === "split" ? "split" : "unified";
     const list = files.length > 1 && h("ul", { class: "dv-files dv-afiles", "aria-label": "바뀐 파일",
       "data-scroll": `${key}-files`,
       onkeydown: (e) => {
@@ -444,6 +530,7 @@ export function answer(item, key) {
     h("span", { class: "dv-path mono" }, f.path),
     h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${f.added ?? 0}`), " ",
       h("span", { class: "minus" }, `−${f.deleted ?? 0}`)),
+    h("span", { class: `dv-state ${STATES[fileState(f, null)][1]} small` }, STATES[fileState(f, null)][0]),
     f.hidden && h("span", { class: "dv-reason" }, typeof f.hidden === "string" ? f.hidden : "비밀값 파일")))));
     const rest = [item.left > 0 && `나머지 ${item.left}개 파일은 고르면 가져옵니다`,
       item.more > 0 && `목록에 없는 파일 ${item.more}개`].filter(Boolean);
@@ -451,7 +538,10 @@ export function answer(item, key) {
       provenance(CHIP_RESOLVED),
       h("div", { class: "codehead dv-ahead" },
         h("span", { class: "dv-names mono", title: item.title }, item.title),
-        canSplit() && modeSeg(mode, `${key}-mode`, (value) => { wanted = value; box.repaint(); }),
+        legend(),
+        canSplit() ? modeSeg(mode, `${key}-mode`, (value) => { prefer(value); box.repaint(); }) : narrowNote(),
+        btn("큰 창", () => big(), { kind: "quiet small", glyph: "diff",
+          attrs: { "data-key": `${key}-big`, "aria-label": "큰 창으로 보기", disabled: !files.length } }),
         btn("복사", () => copyText(patch?.text || ""), { kind: "quiet small", glyph: "copy",
           attrs: { "data-key": `${key}-copy`, disabled: !patch?.text } })),
       item.note && callout("info", h("p", null, item.note)),
@@ -465,15 +555,155 @@ export function answer(item, key) {
         btn("이 diff 설명 요청", (e) => explain(e.currentTarget), { kind: "small", glyph: "chat",
           attrs: { "data-key": `${key}-explain`, disabled: !file || !!file.hidden } })));
   };
+  // The next and the previous file are fetched while the page is idle, so that choosing one is instant.
+  const warm = () => {
+    if (item.by !== "git") return;
+    const at = files.findIndex((f) => f.path === selected);
+    for (const near of [files[at + 1], files[at - 1]]) {
+      if (near && !near.hidden && !peek(near.path)) later(() => box.isConnected && patchOf(app.api, app.base(), item.sides, 3, near.path).promise.catch(() => {}));
+    }
+  };
+  const paint = box.repaint;
+  box.repaint = () => { paint(); warm(); };
   box.repaint();
   return box;
+}
+
+// --- the big window ----------------------------------------------------------------------------
+// One file or a list of files in nearly the whole screen (a full screen sheet on a phone). `peek(path)`
+// gives a patch already known, `load(path)` fetches one. j/k and the arrows move between files.
+const BIG_CHUNK = 1500;
+
+export function openBig({ title, id, files, peek, load, start = null, onClose = null }) {
+  const usable = (f) => !f.hidden;
+  let selected = (files.find((f) => f.path === start && usable(f)) || files.find(usable) || files[0])?.path ?? null;
+  let turn = 0;
+  const main = h("section", { class: "dvb-main", "aria-label": "비교 결과", "aria-live": "polite" });
+  const many = files.length > 1;
+  const sum = (key) => files.reduce((n, f) => n + (f[key] || 0), 0);
+  const buttons = new Map();
+  const list = many && h("ul", { class: "dv-files dvb-files", "aria-label": "바뀐 파일", "data-scroll": "dvb-files" },
+    files.map((f) => h("li", null, (() => {
+      const b = fileButton(f, f.path === selected, () => show(f.path));
+      buttons.set(f.path, b);
+      return b;
+    })())));
+
+  const paint = (file, patch) => {
+    const mode = canSplitBig() && preferred() === "split" ? "split" : "unified";
+    const notes = patch && [patch.note, patch.truncated && "너무 길어 앞부분만 표시합니다."].filter(Boolean)
+      .map((note) => callout("info", h("p", null, note)));
+    const state = fileState(file, patch);
+    const same = patch && !patch.text && !patch.note;
+    fill(main,
+      h("div", { class: "dv-head" },
+        h("h2", { class: "mono", title: patch?.path || file?.path || title }, patch?.path || file?.path || title),
+        stateBadge(state, file),
+        legend(),
+        file && file.added !== null && file.added !== undefined && counts(file),
+        canSplitBig() ? modeSeg(mode, "dvb-mode", (value) => { prefer(value); paint(file, patch); }) : narrowNote(),
+        btn("복사", () => copyText(patch?.text || ""), { kind: "quiet small", glyph: "copy",
+          attrs: { "data-key": "dvb-copy", disabled: !patch?.text } })),
+      notes,
+      same && callout("info", h("p", null, "두 내용이 같습니다."), { head: "바뀐 것 없음" }),
+      patch?.text && drawing(`${id}\nbig\n${patch.path}`, mode, patch,
+        { lang: langOf(patch.path || file?.path || ""), key: `dvb-${patch.path}`, chunk: BIG_CHUNK, state }));
+  };
+
+  const show = async (path, focus = false) => {
+    selected = path;
+    const mine = ++turn;
+    for (const [p, b] of buttons) b.setAttribute("aria-current", p === path ? "true" : "false");
+    if (focus) buttons.get(path)?.focus({ preventScroll: true });
+    buttons.get(path)?.scrollIntoView?.({ block: "nearest" });
+    const file = files.find((f) => f.path === path);
+    if (!file) return;
+    if (file.hidden) {
+      fill(main, h("div", { class: "dv-head" }, h("h2", { class: "mono" }, file.path)),
+        callout("info", h("p", null, `${typeof file.hidden === "string" ? file.hidden : "비밀값 파일"}: 내용을 보여 주지 않습니다.`)));
+      return;
+    }
+    const known = peek(path);
+    if (known) paint(file, known);
+    else {
+      fill(main, h("div", { class: "dv-head" }, h("h2", { class: "mono" }, file.path)), skeleton());
+      try {
+        const patch = await load(path);
+        if (mine === turn) paint(file, patch);
+      } catch (problem) {
+        if (mine === turn) fill(main, h("div", { class: "dv-head" }, h("h2", { class: "mono" }, file.path)), errorCallout(problem));
+      }
+    }
+    const at = files.findIndex((f) => f.path === path);  // the next and the previous, while idle
+    for (const near of [files[at + 1], files[at - 1]]) {
+      if (near && usable(near) && !peek(near.path)) later(() => load(near.path).catch(() => {}));
+    }
+  };
+  const step = (by) => {
+    const order = files.filter(usable);
+    const at = order.findIndex((f) => f.path === selected);
+    const next = order[Math.max(0, Math.min(order.length - 1, at + by))];
+    if (next && next.path !== selected) show(next.path, true);
+  };
+  const body = h("div", { class: `dvb${many ? " many" : ""}`, onkeydown: (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || !many) return;
+    if (e.target.closest?.("input, textarea, select")) return;
+    const by = e.code === "KeyJ" ? 1 : e.code === "KeyK" ? -1
+      : e.target.closest?.(".dvb-files") ? { ArrowDown: 1, ArrowUp: -1 }[e.key] : 0;
+    if (!by) return;
+    e.preventDefault();
+    step(by);
+  } },
+  many && h("div", { class: "dvb-side" },
+    h("h3", { class: "dv-cap" }, `바뀐 파일 ${files.length}개`),
+    h("p", { class: "dv-counts num dvb-total" }, h("span", { class: "plus" }, `+${sum("added")}`), " ",
+      h("span", { class: "minus" }, `−${sum("deleted")}`)),
+    list,
+    h("p", { class: "help dvb-keys" }, "↑↓ 또는 j k: 파일 이동 · Esc: 닫기")),
+  main);
+  const dialog = openDialog({ title: title || "diff", body, cls: "dv-big", onClose });
+  show(selected, many);
+  return dialog;
+}
+
+// What happened to a file, in words: never by colour alone.
+const STATES = { A: ["추가됨", "add"], D: ["삭제됨", "del"], M: ["수정됨", "mod"], R: ["이름 바뀜", "ren"], same: ["바뀐 것 없음", "same"] };
+
+export function fileState(file, patch) {
+  if (patch && !patch.text && !patch.note && !(file?.added || file?.deleted)) return "same";
+  if (file?.oldPath && file.oldPath !== file.path) return "R";
+  return STATES[file?.status] ? file.status : "M";
+}
+
+function stateBadge(state, file) {
+  const [word, kind] = STATES[state] || STATES.M;
+  return h("span", { class: `dv-state ${kind}`, title: word },
+    word, state === "R" && file?.oldPath ? h("span", { class: "mono dv-was" }, ` ${file.oldPath} → ${file.path}`) : null);
+}
+
+const legend = () => h("span", { class: "dv-legend", "aria-label": "범례: 더하기는 추가, 빼기는 삭제" },
+  h("span", { class: "plus" }, "+ 추가"), " ", h("span", { class: "minus" }, "− 삭제"));
+
+const counts = (f) => h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${f.added ?? 0}`), " ",
+  h("span", { class: "minus" }, `−${f.deleted ?? 0}`));
+
+function fileButton(f, current, onclick) {
+  const state = fileState(f, null);
+  const [word, kind] = STATES[state];
+  return h("button", { type: "button", "aria-current": current ? "true" : "false", onclick },
+    h("span", { class: `dv-status ${f.status}`, title: STATUS[f.status] || f.status }, f.status),
+    h("span", { class: "dv-path mono" }, f.path),
+    h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${f.added ?? 0}`), " ",
+      h("span", { class: "minus" }, `−${f.deleted ?? 0}`)),
+    h("span", { class: `dv-state ${kind} small` }, word),
+    f.hidden && h("span", { class: "dv-reason" }, typeof f.hidden === "string" ? f.hidden : "비밀값 파일"));
 }
 
 // --- the 비교 view -----------------------------------------------------------------------------
 
 let repoBox = null;
 let app, root, introBox, formBox, resultBox, headFor = "", asked = 0, turn = 0;
-let sides, context, gitSource, taken, result, error, pending, wantedMode, shown;
+let sides, context, gitSource, taken, result, error, pending, shown;
 const gitData = new Map();  // source -> {loading, error, refs, commits, remote, branches, stamp}
 
 const blankSide = () => ({ kind: "file", file: null, name: "", text: "", rev: "", branch: "", fetching: false });
@@ -488,7 +718,6 @@ function clear() {
   taken = { a: null, b: null };
   result = error = shown = null;
   pending = false;
-  wantedMode = "split";
   gitData.clear();
 }
 
@@ -807,9 +1036,10 @@ async function load(request, path) {
   shown = null;
   drawResult();
   let data;
+  const wanted = context === "all" ? "all" : Number(context);
   try {
-    data = await app.api(`${app.base()}/diff`, "POST",
-      { ...request, context: context === "all" ? "all" : Number(context), ...(path ? { path } : {}) });
+    data = git && path ? await patchOf(app.api, app.base(), request, wanted, path).promise
+      : await app.api(`${app.base()}/diff`, "POST", { ...request, context: wanted, ...(path ? { path } : {}) });
   } catch (problem) {
     if (mine !== asked) return;
     pending = false;
@@ -828,6 +1058,12 @@ async function load(request, path) {
     return;
   }
   drawResult();
+  if (git && path) {  // the next and the previous file, while idle
+    const at = result.files.findIndex((f) => f.path === path);
+    for (const near of [result.files[at + 1], result.files[at - 1]]) {
+      if (near && !near.hidden && !peekPatch(request, wanted, near.path)) later(() => patchOf(app.api, app.base(), request, wanted, near.path).promise.catch(() => {}));
+    }
+  }
 }
 
 // Selecting in the list of a Git comparison. A hidden file is not asked for.
@@ -860,6 +1096,7 @@ function fileList() {
     h("span", { class: "dv-path mono" }, f.path),
     h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${f.added}`), " ",
       h("span", { class: "minus" }, `−${f.deleted}`)),
+    h("span", { class: `dv-state ${STATES[fileState(f, null)][1]} small` }, STATES[fileState(f, null)][0]),
     f.hidden && h("span", { class: "dv-reason" }, f.hidden)))));
 }
 
@@ -868,7 +1105,7 @@ function patchArea(mode) {
   if (error) return errorCallout(error);
   const file = result.files.find((f) => f.path === result.selected);
   if (file?.hidden) return callout("info", h("p", null, `${file.hidden}: 내용을 보여 주지 않습니다.`));
-  const patch = result.patch;
+  const patch = result.patch, current = file;
   if (!patch) return null;
   const notes = [patch.note, patch.truncated && "너무 길어 앞부분만 표시합니다."].filter(Boolean)
     .map((note) => callout("info", h("p", null, note)));
@@ -877,9 +1114,41 @@ function patchArea(mode) {
     return [notes, same && callout("info", h("p", null, "두 내용이 같습니다."))];
   }
   if (shown?.patch !== patch || shown.mode !== mode) {
-    shown = { patch, mode, node: view(patch, { mode, lang: langOf(patch.path), key: `dv-main-${asked}` }) };
+    const id = JSON.stringify([result.request, context, patch.path]);
+    shown = { patch, mode, node: drawing(id, mode, patch, { lang: langOf(patch.path), key: `dv-main-${id.length}-${patch.path}`, state: current?.status }) };
   }
   return [notes, shown.node];
+}
+
+// A comparison id older than the twenty the server keeps is gone: ask again (the server has it computed).
+async function explainMain(button) {
+  const { request, git, selected } = result, wanted = context === "all" ? "all" : Number(context);
+  try {
+    await busy(button, async () => {
+      const data = await app.api(`${app.base()}/diff`, "POST", { ...request, context: wanted, ...(git && selected ? { path: selected } : {}) });
+      if (!data.id) throw new Error("이 파일은 설명을 요청할 수 있는 내용이 없습니다.");
+      app.askNew(QUESTION, { diff: { id: data.id, title: data.title } });
+    });
+  } catch (problem) {
+    error = problem;
+    drawResult();
+  }
+}
+
+function bigOfResult() {
+  const { request, git, files, selected } = result, wanted = context === "all" ? "all" : Number(context);
+  const own = new Map(result.patch && !git ? [[result.patch.path, result.patch]] : []);
+  const had = result.patch ? result.patch : null;
+  if (git && had) own.set(had.path, had);
+  openBig({
+    title: result.range || result.title, id: JSON.stringify([request, wanted]), files, start: selected,
+    peek: (path) => own.get(path) || (git ? peekPatch(request, wanted, path) : null),
+    load: async (path) => {
+      if (own.has(path)) return own.get(path);
+      const data = await patchOf(app.api, app.base(), request, wanted, path).promise;
+      return data.patch;
+    },
+  });
 }
 
 function drawResult() {
@@ -894,7 +1163,7 @@ function drawResult() {
     fill(resultBox, callout("good", h("p", null, "두 버전 사이에 바뀐 파일이 없습니다."), { head: "차이가 없습니다." }));
     return;
   }
-  const mode = canSplit() ? wantedMode : "unified";
+  const mode = canSplit() && preferred() === "split" ? "split" : "unified";
   const text = result.patch?.text || "";
   const current = result.files.find((f) => f.path === result.selected);
   fill(resultBox, h("div", { class: "dv-result" },
@@ -903,11 +1172,15 @@ function drawResult() {
       h("div", { class: "dv-box" },
         h("div", { class: "dv-head" },
           h("h2", { class: "mono", title: result.title }, result.title),
+          current && stateBadge(fileState(current, result.patch), current),
           current && h("span", { class: "dv-counts num" }, h("span", { class: "plus" }, `+${current.added ?? 0}`), " ",
             h("span", { class: "minus" }, `−${current.deleted ?? 0}`)),
-          canSplit() && modeSeg(mode, "dv-main", (value) => { wantedMode = value; drawResult(); }),
+          legend(),
+          canSplit() ? modeSeg(mode, "dv-main", (value) => { prefer(value); drawResult(); }) : narrowNote(),
+          btn("큰 창", () => bigOfResult(), { kind: "quiet small", glyph: "diff",
+            attrs: { "data-key": "dv-big", "aria-label": "큰 창으로 보기", disabled: pending || !result.files.length } }),
           btn("복사", () => copyText(text), { kind: "quiet small", glyph: "copy", attrs: { "data-key": "dv-copy", disabled: !text } }),
-          btn("이 diff 설명 요청", () => app.askNew(QUESTION, { diff: { id: result.id, title: result.title } }),
+          btn("이 diff 설명 요청", (e) => explainMain(e.currentTarget),
             { kind: "small", glyph: "chat", attrs: { "data-key": "dv-explain", disabled: !text || !result.id || pending } })),
         patchArea(mode)))));
 }

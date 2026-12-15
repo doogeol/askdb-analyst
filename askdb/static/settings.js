@@ -1,6 +1,8 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
 import * as models from "./models.js";
+import { netCard } from "./netsettings.js";
 import { shareCard } from "./sharesettings.js";
+import { searchCard } from "./searchsettings.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
   summary, switchControl, toast, viewhead, when } from "./ui.js";
@@ -36,12 +38,14 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares;
+let shares, network, search;
 let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["answers", "답변", "답에 붙는 근거에 관한 설정입니다."],
+  ["search", "검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다."],
+  ["network", "네트워크 (프록시)", "회사 프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["share", "공유", "위키 노트를 이 PC가 여는 링크로 보냅니다. 꺼져 있으면 아무것도 열지 않습니다."],
@@ -70,6 +74,9 @@ export function init(given) {
   secs.backup.el.hidden = true;
   buildMore(secs.more.card);
   shares = shareCard(app, secs.share.card);
+  network = netCard(app, secs.network.card);
+  search = searchCard(app, secs.search.card);
+  app.openNetworkSettings = () => open("network");
   app.openShareSettings = () => open("share");
   storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
   bar = h("div", { class: "set-bar", role: "region", "aria-label": "저장하지 않은 변경" });
@@ -107,6 +114,7 @@ export function advanced() {
   buildMore(secs.more.card);
   paintCounts();
   advancedSwitch.setChecked(app.advanced());
+  syntaxSwitch?.setChecked(app.syntax());
 }
 
 // From the old address of a hidden screen: the page at its switch.
@@ -185,6 +193,8 @@ export async function enter() {
   loadBackups();
   storage.load();
   shares.load();
+  network.load();
+  search.load();
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
     data = settings;
@@ -451,37 +461,183 @@ function paintDetail() {
 function appDetail(backend) {
   const id = backend.id;
   const installed = backend.found && backend.supported;
-  const problem = h("p", { class: "error", id: "model-error" }, modelError());
-  problem.hidden = !modelError();
-  const model = h("input", { type: "text", id: "model-id", value: draft.models[id], maxlength: "200", autocomplete: "off",
-    spellcheck: "false", "aria-describedby": "model-help model-error", "data-key": "model-id", oninput: (e) => {
-      draft.models[id] = e.target.value;
-      problem.textContent = modelError();
-      problem.hidden = !modelError();
-      paintChoices();
-      paintTest();
-      paintFooter();
-    } });
   const effort = h("select", { id: "app-effort", "data-key": "app-effort",
     onchange: (e) => { draft.efforts[id] = e.target.value; paintFooter(); } },
   h("option", { value: "" }, "기본값"), backend.efforts.map((level) => h("option", { value: level }, level)));
   effort.value = draft.efforts[id];
+  const consentShown = installed && backend.login_label && !backend.consented && backend.consent_text;
   return [
     installed && h("div", { class: "found" },
       h("p", { class: "found-line" }, icon("tick"),
         `찾았습니다 · 버전 ${backend.version}${backend.login_label ? ` · ${backend.login_label}` : ""}`),
-      backend.path && h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path)),
-    backend.reason && !(installed && backend.login_label && !backend.consented && backend.consent_text)
-      && callout("warn", h("p", null, backend.reason)),
+      backend.path && h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path),
+      whereLines(backend)),
+    !installed && backend.path && h("div", { class: "found" },
+      h("p", { class: "small" }, backend.located ? "찾은 파일 (아직 실행하지 않았습니다)" : "찾은 파일"),
+      h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path), whereLines(backend)),
+    !installed && !backend.path && whereLines(backend),
+    backend.reason && !consentShown && callout("warn", h("p", { "data-key": "app-reason" }, backend.reason)),
+    (backend.managed || []).length > 0 && h("details", null, summary("회사 관리 설정"),
+      h("p", { class: "small" }, "이 PC에는 회사가 넣어 둔 이 앱의 관리 설정이 있습니다. API 키나 다른 연결 경로를 지정하지 않는 경우에만 사용할 수 있습니다."),
+      backend.managed.map((path) => h("p", { class: "mono small", lang: "en", translate: "no" }, path))),
+    binField(backend),
     !backend.found && h("details", null, summary(`${backend.label} 설치 방법`),
       h("p", { class: "small" }, "askdb는 아무것도 설치하지 않습니다. 터미널에서 직접 설치하고 로그인한 뒤 ‘다시 확인’을 누르세요."),
       codeBlock(backend.install, { key: `install-${id}` })),
-    h("div", { class: "field" }, h("label", { for: "model-id" }, "모델"), model,
-      h("p", { class: "help", id: "model-help" }, "비워 두면 앱의 기본 모델을 씁니다. 모델 이름을 바꾸면 연결 테스트를 다시 합니다."), problem),
+    appModelField(backend),
     h("div", { class: "field" }, h("label", { for: "app-effort" }, "추론 강도"), effort),
     consentBox(backend),
+    widerBox(backend),
     h("p", { class: "help" }, APP_FINE_PRINT),
   ];
+}
+
+// How the program was found on Windows: the place, what is started instead of a .cmd, and what was passed over.
+function whereLines(backend) {
+  const where = backend.where;
+  if (!where) return null;
+  return h("div", { class: "stack" },
+    where.origin && h("p", { class: "small muted" }, where.origin),
+    where.shim && h("p", { class: "small" }, "npm 실행 파일(.cmd)을 cmd.exe 없이 직접 실행합니다: ",
+      h("span", { class: "mono", lang: "en", translate: "no" }, where.shim)),
+    where.launch && h("p", { class: "mono small", lang: "en", translate: "no" }, where.launch.join("  ")),
+    where.skipped.length > 0 && h("details", null, summary(`건너뛴 위치 ${where.skipped.length}곳`),
+      where.skipped.map((item) => h("div", { class: "stack" },
+        h("p", { class: "mono small", lang: "en", translate: "no" }, item.path), h("p", { class: "small" }, item.why)))),
+    (where.desktop || []).length > 0 && h("details", null, summary("Claude 데스크톱 앱 (실행하지 않음)"),
+      where.desktop.map((path) => h("p", { class: "mono small", lang: "en", translate: "no" }, path))),
+    (where.searched || []).length > 0 && h("details", { "data-key": "app-searched" }, summary(`찾아본 위치 ${where.searched.length}곳`),
+      where.searched.map((path) => h("p", { class: "mono small", lang: "en", translate: "no" }, path))));
+}
+
+// The executable named by hand: checked by its --version (never through a shell) before it is saved.
+function binField(backend) {
+  const id = backend.id;
+  const input = h("input", { type: "text", id: "app-bin", value: backend.bin || "", maxlength: "1000", autocomplete: "off",
+    spellcheck: "false", placeholder: "C:\\Users\\…\\.local\\bin\\claude.exe", "aria-describedby": "app-bin-help", "data-key": "app-bin" });
+  return h("div", { class: "field" }, h("label", { for: "app-bin" }, "실행 파일 경로"), input,
+    h("p", { class: "help", id: "app-bin-help" }, `비워 두면 자동으로 찾습니다. 터미널에서 \`where.exe ${backend.command}\` 로 나온 .exe 경로를 넣으면 버전을 확인한 뒤 저장합니다. (${backend.variable} 환경 변수가 있으면 그것이 먼저입니다.)`),
+    h("div", { class: "row" },
+      btn("확인하고 저장", (e) => busy(e.currentTarget, () => sendBin(id, input.value.trim())), { kind: "small", attrs: { "data-key": "app-bin-save" } }),
+      backend.bin && btn("지우기", (e) => busy(e.currentTarget, () => sendBin(id, null)), { kind: "quiet small", attrs: { "data-key": "app-bin-clear" } }),
+      btn("다시 찾아보기", (e) => busy(e.currentTarget, async () => {
+        try {
+          data = await app.api("/api/settings?refresh=1");
+          saveError = null;
+        } catch (error) {
+          saveError = error;
+        }
+        paintAi();
+      }), { kind: "quiet small", glyph: "sync", attrs: { "data-key": "app-bin-search" } })));
+}
+
+async function sendBin(id, path) {
+  try {
+    data = await app.api("/api/settings/app/bin", "POST", { backend: id, path });
+    saveError = null;
+    await app.loadStatus();
+    models.stale();
+    app.paintShell();
+  } catch (error) {
+    saveError = error;
+  }
+  paintAi();
+}
+
+// The model: the account's default (no --model), the aliases the program names, or a full model ID typed in.
+const testWord = (backend, model) => {
+  const ok = (backend.model_proofs || {})[model];
+  return ok === true ? " · 테스트 통과" : ok === false ? " · 테스트 실패" : "";
+};
+
+function appModelField(backend) {
+  const id = backend.id;
+  const listed = backend.models || [];
+  const saved = savedModel(id);
+  const options = saved && !listed.includes(saved) ? [saved, ...listed] : listed;
+  const custom = draft.custom[id] || (draft.models[id] && !options.includes(draft.models[id]));
+  const problem = h("p", { class: "error", id: "model-error" }, modelError());
+  problem.hidden = !modelError();
+  const select = h("select", { id: "model", "data-key": "model", "aria-describedby": "model-help", onchange: (e) => {
+    draft.custom[id] = e.target.value === CUSTOM;
+    draft.models[id] = draft.custom[id] ? "" : e.target.value;
+    paintAi();
+    if (draft.custom[id]) document.getElementById("model-id")?.focus();
+  } },
+  h("option", { value: "" }, `계정의 기본 모델 (모델을 지정하지 않음)${testWord(backend, "")}`),
+  options.map((m) => h("option", { value: m }, `${m}${listed.includes(m) ? " (최신 모델 별칭)" : ""}${testWord(backend, m)}`)),
+  h("option", { value: CUSTOM }, "모델 ID 직접 입력…"));
+  select.value = custom ? CUSTOM : draft.models[id];
+  const input = h("input", { type: "text", id: "model-id", value: draft.models[id], maxlength: "200", autocomplete: "off",
+    spellcheck: "false", placeholder: "claude-…", "aria-describedby": "model-error", "data-key": "model-id", oninput: (e) => {
+      draft.models[id] = e.target.value;
+      problem.textContent = modelError();
+      problem.hidden = !modelError();
+      e.target.setAttribute("aria-invalid", String(!!modelError()));
+      paintChoices();
+      paintTest();
+      paintFooter();
+    } });
+  return [
+    h("div", { class: "field" }, h("label", { for: "model" }, "모델"), select,
+      h("p", { class: "help", id: "model-help" }, "모델은 연결 테스트 전에도 고를 수 있습니다. 고른 모델은 --model 로 앱에 전달되고, 바꾸면 그 모델로 연결 테스트를 다시 해야 질문할 수 있습니다.")),
+    custom && h("div", { class: "field" }, h("label", { for: "model-id" }, "모델 ID"), input, problem),
+    !(backend.found && backend.supported) && h("p", { class: "small muted", "data-key": "model-note" },
+      "앱을 아직 쓸 수 없어도 모델은 미리 고를 수 있습니다. 목록의 별칭은 앱을 찾으면 앱이 알려 주는 것으로 바뀝니다."),
+  ];
+}
+
+// Wider use: each feature by its own switch and consent, with the caps and the usage counter.
+function widerBox(backend) {
+  const wider = backend.wider;
+  if (!wider) return null;
+  const id = backend.id;
+  const usage = wider.usage || {};
+  const why = !backend.consented ? "먼저 위의 데이터 전송에 동의해야 켤 수 있습니다." : "";
+  const caps = wider.caps;
+  const hour = h("input", { type: "number", min: "1", max: "1000", step: "1", value: String(caps.hour), id: "cap-hour", "data-key": "cap-hour", class: "input" });
+  const day = h("input", { type: "number", min: "1", max: "1000", step: "1", value: String(caps.day), id: "cap-day", "data-key": "cap-day", class: "input" });
+  const line = `최근 1시간 ${usage.hour || 0}회 · 24시간 ${usage.day || 0}회 · 자동 작업 ${usage.wider_hour || 0}/${caps.hour}회(시간) ${usage.wider_day || 0}/${caps.day}회(하루)`;
+  return h("div", { class: "stack consent", role: "group", "aria-labelledby": "wider-title" },
+    h("h3", { id: "wider-title" }, "더 넓게 쓰기"),
+    h("p", { class: "small" }, wider.text),
+    why && h("p", { class: "small muted", id: "wider-why" }, why),
+    wider.features.map((feature) => featureRow(id, feature, wider.states[feature.id], why)),
+    h("div", { class: "row" },
+      h("label", { for: "cap-hour", class: "small" }, "시간당 최대"), hour,
+      h("label", { for: "cap-day", class: "small" }, "하루 최대"), day,
+      btn("한도 저장", (e) => busy(e.currentTarget, () => sendWider(id, { caps: { hour: Number(hour.value), day: Number(day.value) } })),
+        { kind: "quiet small", attrs: { "data-key": "cap-save" } })),
+    h("p", { class: "small", "data-key": "app-usage", "aria-live": "polite" }, line),
+    usage.running && h("p", { class: "small" }, `지금 실행 중: ${usage.running}${usage.waiting ? ` · 대기 ${usage.waiting}건` : ""}`),
+    !usage.running && usage.waiting > 0 && h("p", { class: "small" }, `대기 ${usage.waiting}건 (다른 askdb 창의 요청이 끝나기를 기다리는 중)`),
+    usage.backoff && callout("warn", h("p", null, `${usage.backoff.why}: 자동 작업을 ${usage.backoff.until}까지 멈췄습니다. 다시 시도하지 않습니다.`)),
+    !wider.limit_known && h("p", { class: "small muted" }, "이 앱은 사용 한도 알림을 askdb가 읽지 못합니다. 위 한도로만 멈춥니다."));
+}
+
+function featureRow(id, feature, state, why) {
+  const on = !!state?.on;
+  const box = h("input", { type: "checkbox", "data-key": `wider-agree-${feature.id}` });
+  const switchOn = btn(on ? "끄기" : "동의하고 켜기", (e) => busy(e.currentTarget, () => sendWider(id,
+    on ? { feature: feature.id, on: false } : { feature: feature.id, on: true, agreed: box.checked })),
+  { kind: on ? "quiet small" : "small", attrs: { "data-key": `wider-${feature.id}`, disabled: !on,
+    "aria-describedby": why ? "wider-why" : null } });
+  box.addEventListener("change", () => { if (!on) switchOn.disabled = !!why || !box.checked; });
+  return h("div", { class: "stack" },
+    h("p", null, h("b", null, feature.label), " · ", on ? "켜짐" : "꺼짐"),
+    h("p", { class: "small muted" }, feature.help),
+    !on && h("label", { class: "check" }, box, h("span", null, "위 내용(본인 한도 차감, 회사 약관 적용)을 확인했고 이 기능에 동의합니다.")),
+    h("div", { class: "row" }, switchOn));
+}
+
+async function sendWider(id, body) {
+  try {
+    data = await app.api("/api/settings/app/wider", "POST", { backend: id, ...body });
+    saveError = null;
+  } catch (error) {
+    saveError = error;
+  }
+  paintAi();
 }
 
 // The consent of design §12.3: the words come from the server, which keeps their version.
@@ -775,8 +931,9 @@ function paintTest() {
   // Nothing is sent before consent: with unsaved changes the save asks for it first.
   const unconsented = direct && !connectionDirty() && !directConsented(backend.direct);
   const empty = direct && !connectionDirty() && !(backend.direct?.base_url && backend.direct?.models?.length);
-  const reason = !backend.supported ? `${backend.app ? backend.label : "OpenCode"}를 먼저 설치하세요.`
-    : backend.app && !backend.consented && !backend.consent_text ? "지금은 시험할 수 없습니다."
+  const reason = backend.app && backend.reason && !backend.consent_text ? backend.reason
+    : !backend.supported ? (backend.app ? backend.reason || `${backend.label}를 먼저 설치하세요.` : "OpenCode를 먼저 설치하세요.")
+    : backend.app && !backend.consented && !backend.consent_text ? backend.reason || "로그인 상태를 확인한 뒤 ‘다시 확인’을 누르세요."
     : unconsented || (backend.app && !backend.consented) ? "먼저 데이터 전송 동의가 필요합니다."
     : empty ? "주소와 모델 ID를 입력하고 저장하세요." : "";
   slots.test.className = "block";
@@ -1015,6 +1172,7 @@ function paintTools() {
 }
 
 let advancedSwitch = null;
+let syntaxSwitch = null;
 // Also here: the sidebar's own line is not on a phone, nor on a folded sidebar.
 let versionLine = null;
 
@@ -1026,10 +1184,13 @@ function paintVersion() {
 function buildScreen() {
   advancedSwitch = switchControl({ label: "고급 기능 표시", checked: app.advanced(), key: "advanced",
     describedby: "advanced-help", onchange: (next) => app.setAdvanced(next) });
+  syntaxSwitch = switchControl({ label: "코드 문법 색", checked: app.syntax(), key: "syntax",
+    describedby: "syntax-help", onchange: (next) => app.setSyntax(next) });
   limits = h("div", { class: "notes" });
   limits.hidden = true;
   versionLine = h("p", { class: "help num" });
   paintVersion();
+  const notices = btn("오픈 소스 라이선스", () => openNotices().catch(app.fail), { kind: "quiet small", attrs: { "data-key": "notices" } });
   // The density radios (data-choice=density) are wired by app.js, like the theme and mode ones.
   fill(screen,
     segment("theme", "테마", [["auto", "시스템"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)),
@@ -1037,10 +1198,24 @@ function buildScreen() {
       (value) => app.chooseMode(value), "자동은 창 너비에 맞춥니다."),
     segment("density", "밀도", [["standard", "보통"], ["compact", "촘촘하게"]], "standard",
       () => {}, "촘촘하게는 한 화면에 더 많은 줄을 보여 줍니다."),
+    h("div", { class: "set-row set-advanced" }, syntaxSwitch,
+      h("p", { class: "help", id: "syntax-help" },
+        "코드, SQL, 파일 미리보기에 문법 색을 입힙니다. 끄면 모두 한 가지 색으로 보이며, 복사되는 글자는 같습니다.")),
     h("div", { class: "set-row set-advanced" }, advancedSwitch,
       h("p", { class: "help", id: "advanced-help" },
         "SQL 화면, 답의 SQL 문, 답변 평가를 보여 줍니다. 화면에서 숨길 뿐이며 접근을 막지는 않습니다.")),
-    limits, versionLine);
+    limits, versionLine, h("div", { class: "set-row" }, notices));
+}
+
+// The licences of what the app carries (libpff-python, LGPL), as plain text.
+async function openNotices() {
+  const { notices } = await app.api("/api/notices");
+  const dialog = openDialog({
+    title: "오픈 소스 라이선스",
+    body: notices.map((n) => h("details", { open: n === notices[0] }, summary(n.name),
+      h("pre", { class: "notice-text", tabindex: "0" }, n.text))),
+    footer: [btn("닫기", () => dialog.close())],
+  });
 }
 
 // The server's setting, shown for reference only; nothing until the conversations are loaded.

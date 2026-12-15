@@ -128,7 +128,7 @@ def test_a_read_that_never_returns_is_skipped_and_listed(tmp_path, monkeypatch, 
     project = folder_project(tmp_path, {"a.md": "a\n", "stuck.md": "s\n", "z.md": "z\n"})
     held("stuck.md")
     model.sync(project)
-    assert skipped(project)["stuck.md"].startswith("읽기 멈춤")
+    assert skipped(project)["stuck.md"].startswith("읽는 중 응답 없음")
     assert run_query(project.warehouse, "SELECT path FROM docs.files ORDER BY 1")["rows"] == [["a.md"], ["z.md"]]
 
 

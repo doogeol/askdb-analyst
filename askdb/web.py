@@ -36,15 +36,15 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import scoped
-from . import (__version__, agent, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract,
-                location, md, osdep, repo_watch, review, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
+from . import live, scoped, specfacts, spectrust
+from . import (__version__, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
+                location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, web_evals, web_files, web_material,
-               web_media, web_repo, web_show, web_wiki, web_wiki_ai,
+               web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai,
                web_wiki_tree, web_share, web_saved, web_board, web_reports, reports,
-               web_wiki_more,
-               web_corrections, web_wiki_chat, wiki_chat)
+               web_wiki_more, web_spectrust, web_htmlapp,
+               web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs)
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
@@ -101,6 +101,8 @@ PREVIEW_HEADERS = {
                                "form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox",
     "X-Frame-Options": "SAMEORIGIN",
 }
+# The same block run on a person's press (design chat web app): scripts in an opaque origin, nothing else.
+RUN = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/html/[0-9]+/run")
 # A wiki picture: it replaces the page's policy with its own, and may be kept by the browser.
 ASSET = re.compile(r"/api/projects/[^/]+/wiki/assets/[0-9a-f]{20}\.(?:png|jpg|gif|webp)")
 # An uploaded HTML document of the wiki, and the same file as a download (design wiki html §4).
@@ -169,6 +171,8 @@ class Ask:
     entry: dict = field(default_factory=dict)  # what hooks add to the stored entry
     attachments: list = field(default_factory=list)  # paths the request attached, in order, without repeats
     pictures: list = field(default_factory=list)  # `chat_images.Picture`s, sent with this question only
+    reading: bool = False  # past the swap gate: it may read the warehouse, and a sync's swap waits for it
+    read: list = field(default_factory=list)  # addresses of the live pages read so far, for the progress line
 
     def enter(self, name: str, turn: int = 0) -> None:
         if name == "starting" == self.phase:  # said here and again by `ask_cli`
@@ -274,7 +278,9 @@ class Guard:
             return 400, "bad_host", "허용되지 않은 Host 입니다."
         if origin is not None and origin not in self.origins:
             return 403, "bad_origin", "허용되지 않은 Origin 입니다."
-        if site is not None and site != "same-origin" and not (site == "none" and method == "GET" and path == "/"):
+        # Typed in the address bar: the start page, and the trust report page (static, its data comes from /api).
+        if site is not None and site != "same-origin" and not (site == "none" and method == "GET"
+                                                                and path in ("/", "/spec/trust")):
             return 403, "cross_site", "다른 사이트에서 온 요청입니다."
         if not reading:
             if origin is None:
@@ -309,6 +315,8 @@ class Guard:
                 headers.update(HEADERS)
                 if message["status"] == 200 and PREVIEW.fullmatch(scope["path"]):
                     headers.update(PREVIEW_HEADERS)
+                if message["status"] == 200 and RUN.fullmatch(scope["path"]):
+                    headers.update(htmlapp.RUN_HEADERS)
                 if scope["path"] == "/" or scope["path"].startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
                 elif scope["path"].startswith("/static/"):  # revalidate: never mix two versions
@@ -409,6 +417,11 @@ def folder_target(target: str) -> str:
     if not path.is_absolute():
         raise ApiError(400, "절대 경로를 입력하세요")
     path = path.resolve()
+    # An Outlook data file is registered by itself (mailbox.py): that one file is read, its folder
+    # never walked, so it may lie where no folder may become a source (Outlook keeps .ost files, and
+    # older versions .pst files, in AppData\Local\Microsoft\Outlook).
+    if path.is_file() and path.suffix.lower() in (".pst", ".ost"):
+        return str(path)
     if not path.is_dir():
         raise ApiError(400, f"폴더가 없습니다: {path}")
     # `same` also catches another spelling of the same folder on a case-insensitive disk.
@@ -471,11 +484,11 @@ def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False
         return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
     return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
             *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else []),
-            *(["--full"] if full else [])]
+            *(["--full"] if full else []), "--swap-gate"]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
-    state, stderr, proc = hub.sync, bytearray(), None
+    state, stderr, proc, gate = hub.sync, bytearray(), None, None
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
         # "auto": an automatic sync; "quick": only what was uploaded is read.
@@ -483,7 +496,8 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         if state.get("kind") == "publish":
             kind["publish"] = True
         proc = hub.proc = await asyncio.create_subprocess_exec(
-            *sync_command(project.root, pull, **kind), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            *sync_command(project.root, pull, **kind), stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={**env, "PYTHONIOENCODING": "utf-8"}, limit=2**24, **osdep.group_options())
 
         async def drain():
@@ -496,17 +510,27 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
             await terminate(proc)
         async for raw in proc.stdout:
             line = raw.decode("utf-8", "replace").rstrip()
+            # the heartbeat of the 작업 panel: the last time the process said anything
+            state["beat_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
             try:
                 event = json.loads(line)
             except ValueError:
                 event = None
             if not (isinstance(event, dict) and "stage" in event):
                 event = {"stage": "log", "message": line[:500]}
+            if event["stage"] == "swap_wait":  # the new warehouse is built: swapped in once no answer reads the old one
+                state["swapping"] = True
+                gate = asyncio.create_task(open_gate(hub, proc))
             if event["stage"] == "item":  # what is being read now: replaced, never a part of the events
                 state["item"] = str(event.get("name", ""))[:100]
+                if event.get("path"):  # which file, from when: a sync that hangs shows what holds it
+                    state["current"] = {key: str(event.get(key) or "")[:400] for key in ("source", "path", "since", "step")}
                 continue
             if event["stage"] in ("pull", "model", "swap", "done"):
                 state.pop("item", None)
+                state.pop("current", None)
+            if event["stage"] in ("swapped", "done"):
+                state.pop("swapping", None)
             if event["stage"] == "done":
                 state["result"], event = event.get("stats"), {"stage": "done"}
             if event.get("slow"):
@@ -530,9 +554,31 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
     finally:
         if proc is not None:
             osdep.kill_tree(proc.pid, proc.returncode is None)
+        if gate is not None and not gate.done():
+            gate.cancel()
         state["running"] = False
         state.pop("item", None)
+        state.pop("swapping", None)
+        state.pop("current", None)
         hub.proc = None
+    if not state["cancelled"] and not state.get("error") and state.get("result") is not None:
+        with contextlib.suppress(Exception):  # 의미 검색 of what is new, in the background
+            vectors.synced(project)
+
+
+async def open_gate(hub: Hub, proc) -> None:
+    """Tells the sync process to swap its new warehouse in once no answer is reading the old one. Answers that
+    start meanwhile wait (`run_ask`), so one answer never reads two versions and, on Windows, nothing holds the
+    old file open while it is replaced."""
+    def reading() -> bool:  # an answer, or the wiki AI while it searches the warehouse for evidence
+        return (any(ask.reading for ask in hub.asks.values())
+                or (bool(hub.assist.get("running")) and hub.assist.get("stage") == "search"))
+
+    while proc.returncode is None and reading():
+        await asyncio.sleep(0.2)
+    with contextlib.suppress(Exception):  # a process that ended meanwhile
+        proc.stdin.write(b"go\n")
+        await proc.stdin.drain()
 
 
 def make_entry(ask: Ask, answer: agent.Answer | None, error: str | None, choice: backends.Choice,
@@ -572,7 +618,8 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
 
 async def answer(project: Project, question: str, history: list, choice: backends.Choice, on_query, enter,
                  extra=None, cite: bool = False, followups: bool = False,
-                 images: list | None = None) -> tuple[agent.Answer | None, str | None]:
+                 images: list | None = None, live_ok: bool = False,
+                 on_web=None) -> tuple[agent.Answer | None, str | None]:
     """(answer, error text) of one question, through whichever AI connection `choice` names: what a
     chat question and an evaluation case have in common. The caller holds a slot of `slots`.
 
@@ -586,6 +633,16 @@ async def answer(project: Project, question: str, history: list, choice: backend
         more["cite"] = True
     if images:  # already checked against what the connection takes
         more["images"] = images
+    # Live web (design-live-web §8): only a chat question reads pages, and only the live sources the question
+    # may use. Worked out from the project as it is, before a narrowed copy replaces it.
+    names = (await blocking(live.allowed, project, extra.only if extra else None)) if live_ok else None
+    live.ALLOWED.set(names)
+    if names:
+        from .agent import Extra
+
+        extra = Extra(only=extra.only if extra else None,
+                      notes=[*(extra.notes if extra else []), live.note(project, names)])
+        more["extra"] = extra
     if extra is not None and extra.only is not None:
         # Every tool of this question reads a copy that holds only what was chosen.
         project = await blocking(scoped.narrowed, project, extra.only)
@@ -595,6 +652,8 @@ async def answer(project: Project, question: str, history: list, choice: backend
     if choice.backend != "claude_api":  # the CLI starts the MCP server itself
         if followups:  # only a model without tools has to be told in words
             more["followups"] = True
+        if on_web:
+            more["on_web"] = on_web
         return await backends.ask_cli(project, question, history, choice, on_query, enter, **more), None
 
     def queried(sql: str) -> None:
@@ -629,6 +688,15 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
         if slots.locked():
             ask.enter("queued")
         async with slots:
+            while hub.sync.get("swapping"):  # a sync is swapping its new warehouse in: the answer reads the new one
+                await asyncio.sleep(0.1)
+            ask.reading = True  # no await since the check: the swap gate sees it
+            if hub.sync.get("running"):
+                ask.entry["sync_note"] = {"syncing": True, "synced_at": (await blocking(warehouse_state, project))["synced_at"]}
+            else:
+                shown = await blocking(warehouse_state, project)
+                if shown["stale"]:
+                    ask.entry["sync_note"] = {"stale": True, "synced_at": shown["synced_at"]}
             clock = time.monotonic()
             ask.started_at = stamp()
             ask.enter("starting")
@@ -636,10 +704,15 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             before = len(history)
             settings = (await blocking(backends.load_settings))[0]
             suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
-            with apps.clicked():  # a question a person just sent
-                found, error = await answer(project, ask.question, history, choice, ask.queries.append, ask.enter,
-                                            extra=ask.extra, cite=agent.citing(settings), followups=suggest,
-                                            images=ask.pictures)
+            held = specfacts.gated(ask.entry)
+            if held is not None:  # a spec question with no ground: answered without the model (specfacts.gate)
+                found = agent.Answer(backend=choice.backend or "", model=choice.model or "", **held)
+            else:
+                with apps.clicked():  # a question a person just sent
+                    found, error = await answer(project, ask.question, history, choice, ask.queries.append,
+                                                ask.enter, extra=ask.extra, cite=agent.citing(settings),
+                                                followups=suggest, images=ask.pictures, live_ok=True,
+                                                on_web=ask.read.append)
             if found is not None and not suggest:
                 found.followups = []
             if found is not None:
@@ -660,6 +733,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
     except (Exception, SystemExit) as exc:
         error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
+        ask.reading = False
         if found is None and error and error != STOPPED:  # no answer: what askdb can show itself
             for hook in (h for h in hooks if getattr(h, "without_answer", False)):
                 try:
@@ -668,6 +742,15 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                     traceback.print_exc()
         seconds = 0.0 if clock is None else round(time.monotonic() - clock, 1)  # waiting not counted
         record(hub, ask, choice, found, error, seconds, None if error else digest)
+
+
+def trust_hook(project: Project, hub: Hub, ask, found) -> dict:
+    """`answer_hooks`: the deterministic checks of an answer that stands on spec text (spectrust.hook) give
+    entry["trust"] for the 근거 panel, with the fact rows the question carried. The model judges
+    (specjudge) are not run here yet: the verdict says `결정적 검사만`."""
+    if found is not None and getattr(found, "frame", None) is None:
+        found.frame = specfacts.frame_for_trust(ask.entry.get("spec_frame"))
+    return spectrust.hook(project, hub, ask, found)
 
 
 def entry_of(entries: list[dict], eid: str) -> dict:
@@ -702,6 +785,10 @@ async def run_scheduler(ctx) -> None:
     while True:
         try:
             await autosync.tick(ctx)
+        except (Exception, SystemExit):
+            traceback.print_exc()
+        try:  # 의미 검색: a job for a warehouse that changed (a sync, a saved wiki page) and has no vectors yet
+            await asyncio.to_thread(vectors.tick, [ctx.open_named(name)[1] for name in ctx.project_names()])
         except (Exception, SystemExit):
             traceback.print_exc()
         await asyncio.sleep(AUTO_EVERY)
@@ -760,9 +847,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             "model": None, "all": None}  # model: the one asked for, None for the saved default
     # "all": the test of every listed model, [{"id", "state", "step", "reason"}]
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
-    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook]
+    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, specfacts.extra_hook, htmlapp.extra_hook]
     # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
-    answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook]
+    answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook, trust_hook]
     # fn() -> list of activity entries (see `activity`), appended by the `web_*` modules.
     activity_hooks: list = []
     # async fn() run first at shutdown, appended by the `web_*` modules.
@@ -945,6 +1032,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                      if (task := held.get("task")) and not task.done()]
         for task in stopping:
             task.cancel()
+        vectors.stop_all(wait=False)  # its thread only reads the warehouse and writes `vectors/`
         return stopping
 
     def start_scheduler() -> None:
@@ -990,6 +1078,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             if source.get("type") == "files":
                 with contextlib.suppress(Exception):  # a missing or odd folder: shown without a size
                     item.update(uploads.usage(project, source))
+            elif source.get("file"):  # an Outlook data file: the counts of its last sync
+                from . import mailbox
+
+                item["mailbox"] = mailbox.summary_of(mailbox.store_paths(
+                    project.root / mailbox.STORE_DIR, source["name"], str(source["file"]))[1])
             elif sources.git_root(project, source) is not None:
                 item["git"] = True
             listed.append(item)
@@ -1016,8 +1109,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         pull = pull and not quick
         await autosync.make_way(hub)  # a manual sync replaces a running automatic one
         await web_wiki.past_index(hub)
-        # No await from here to the task: two requests cannot both pass the check.
-        must_be_free(hub)
+        # No await from here to the task: two requests cannot both pass the check. Answers may run: they read the
+        # warehouse of before, and the new one is swapped in once they are done (`open_gate`).
+        if hub.sync["running"]:
+            raise ApiError(409, "이미 동기화 중입니다. 진행 상황은 자료 화면과 ‘작업’에 있습니다.", "busy")
         if hub.edit.locked():  # a source or review change is still being written
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if hub.eval.get("running"):
@@ -1045,6 +1140,18 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     async def show_review(request):
         _, project, _ = open_project(request)
         return await blocking(review.review_data, project)
+
+    @api
+    async def retry_skipped(request):
+        """다시 시도: files remembered as unreadable are opened again by the next sync. `source`,
+        `path` and `kind` (the kind of reason) narrow which; none of them: all."""
+        _, project, hub = open_project(request)
+        data = await body(request)
+        if hub.busy == "sync":
+            raise ApiError(409, "동기화 중에는 다시 시도할 수 없습니다.", "busy")
+        given = {key: string(data, key, 2000) if data.get(key) is not None else None for key in ("source", "path", "kind")}
+        memory = isolate.Memory(project.local / isolate.MEMORY_FILE)
+        return {"forgotten": await blocking(memory.forget, given["source"], given["path"], given["kind"])}
 
     @api
     async def review_join(request):
@@ -1098,7 +1205,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             other.started_at is None and other.order < ask.order
             for hub in hubs.values() for other in hub.asks.values())
         return {"chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
-                "phases": ask.phases, "queries": ask.queries, "queued_at": ask.queued_at,
+                "phases": ask.phases, "queries": ask.queries, "web": ask.read[-5:], "queued_at": ask.queued_at,
                 "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
                 **{key: ask.entry[key] for key in ("attachments", "images") if ask.entry.get(key)}}
 
@@ -1162,8 +1269,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     @api
     async def delete_chat(request):
-        _, _, hub, store = open_store(request)
+        _, project, hub, store = open_store(request)
         removed = store.delete(path_id(request), set(hub.asks))
+        if await blocking(share.drop_chats, project, removed) and (sharing := app_state.get("sharing")):
+            await sharing.apply()  # a deleted conversation stops being served at once
         return {"removed": removed, "rev": store.rev}
 
     @api
@@ -1229,8 +1338,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         await web_wiki.catch_up(project, hub)  # pages edited by hand are in before it is asked
         # No await from here to the task: two requests cannot both pass the checks.
         node = chat_node(store, cid)
-        if hub.busy == "sync":
-            raise ApiError(409, "동기화 중에는 질문할 수 없습니다.", "busy")
+        # A running sync builds a new file: questions read the last one until it is swapped in. Only the
+        # first sync, with nothing to read yet, holds them.
+        if hub.busy == "sync" and not project.warehouse.is_file():
+            raise ApiError(409, "첫 동기화가 끝나야 질문할 수 있습니다. 진행 상황은 자료 화면에 있습니다.", "busy")
         if hub.edit.locked():  # a source or review change is still being written
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if cid in hub.asks:
@@ -1428,13 +1539,15 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     @api
     async def preview(request):
         _, _, entry = await read_entry(request)
-        found = [text for lang, text, _ in md.fences(str(entry.get("text") or "")) if lang == "html"]
         number = request.path_params["n"]
-        if not (number.isascii() and number.isdigit() and len(number) <= 6 and int(number) < len(found)):
+        page = None
+        if number.isascii() and number.isdigit() and len(number) <= 6:
+            page = htmlapp.source(str(entry.get("text") or ""), int(number))
+        if page is None:
             raise ApiError(404, "HTML 블록이 없습니다.", "not_found")
-        if len(found[int(number)]) > MAX_HTML:
+        if len(page) > MAX_HTML:
             raise ApiError(413, "HTML 블록이 너무 커서 미리 볼 수 없습니다.", "too_large")
-        return Response(preview_page(found[int(number)]), media_type="text/html")
+        return Response(preview_page(htmlapp.defused(page)), media_type="text/html")
 
     @api
     async def draw(request):
@@ -1514,6 +1627,38 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 backends.grant_app_consent(name, data.get("login"), boxes)
         except ValueError as exc:
             raise ApiError(409, str(exc), "stale") from None
+        return await backends.overview()
+
+    @api
+    async def app_bin(request):
+        """The executable of an app named by the person (checked by its `--version`), or cleared."""
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            await blocking(backends.set_app_bin, data.get("backend"), data.get("path"))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except backends.BackendError as exc:
+            raise ApiError(409, str(exc)) from None
+        return await backends.overview(refresh=True)
+
+    @api
+    async def app_wider(request):
+        """A wider use of an app connection switched on (with its consent) or off, or its caps changed."""
+        data = await body(request)
+        name = data.get("backend")
+        if name not in apps.ADAPTERS:
+            raise ApiError(400, "없는 앱 연결입니다.")
+        try:
+            if "feature" in data:
+                await blocking(app_usage.set_feature, name, data.get("feature"), data.get("on"), data.get("agreed") is True)
+            if "caps" in data:
+                caps = data["caps"] if isinstance(data["caps"], dict) else {}
+                await blocking(app_usage.set_caps, name, caps.get("hour"), caps.get("day"))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except OSError as exc:
+            raise ApiError(500, f"설정을 저장하지 못했습니다 ({exc.strerror}).") from None
         return await backends.overview()
 
     @api
@@ -1608,7 +1753,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(400, backends.CLI_ONLY)
         if model:  # this model only: the saved default stays as it is
             choice = backends.Choice(choice.backend, model, choice.source)
-        test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None)
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None,
+                    started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_test(choice))
         test["task"].add_done_callback(test_ended)
         return {}, 202
@@ -1627,7 +1773,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, cat["error"] or cat["reason"] or "OpenCode가 알려 준 모델이 없습니다.", "no_models")
         no_ask_and_no_test()  # no await from here to the task
         items = [{"id": m["id"], "state": "wait", "step": "", "reason": ""} for m in cat["models"]]
-        test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items)
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items,
+                    started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_all(choice, items, at_once))
         test["task"].add_done_callback(test_ended)
         return {"total": len(items)}, 202
@@ -1669,6 +1816,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         yield
         for hook in shutdown_hooks:  # a running move: cancelled and waited for before anything else ends
             await hook()
+        await asyncio.to_thread(vectors.stop_all)
         for task in scheduler_task:  # the first one, or the one started again after a failed move
             task.cancel()
         polling = ctx.repo.get("poll")
@@ -1700,18 +1848,24 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if control is not None:
             control.detach()
 
+    async def notices(request):
+        from . import pst
+
+        return JSONResponse({"notices": await blocking(pst.notices)})
+
     async def http_error(request, exc):
         return JSONResponse({"error": exc.detail, "code": "http"}, exc.status_code)
 
     base = "/api/projects/{id}"
     routes = [Route("/", index), Mount("/static", StaticFiles(directory=STATIC)),
-              Route("/api/status", status)]
+              Route("/api/status", status), Route("/api/notices", notices)]
     routes += [Route(path, handler, methods=[method]) for method, path, handler in (
         ("GET", "/api/settings", show_settings), ("PUT", "/api/settings", put_settings),
         ("PUT", "/api/settings/direct", put_direct), ("PUT", "/api/settings/direct/secret", put_direct_secret),
         ("DELETE", "/api/settings/direct/secret", delete_direct_secret),
         ("POST", "/api/settings/direct/consent", grant_direct_consent),
-        ("POST", "/api/settings/app/consent", app_consent),
+        ("POST", "/api/settings/app/consent", app_consent), ("POST", "/api/settings/app/wider", app_wider),
+        ("POST", "/api/settings/app/bin", app_bin),
         ("POST", "/api/settings/direct/models", list_direct_models),
         ("POST", "/api/settings/image-model", put_image_model),
         ("GET", base + "/image-support", show_image_support),
@@ -1721,7 +1875,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("POST", "/api/settings/test/all", start_test_all), ("POST", "/api/doctor", make_diagnosis),
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
-        ("GET", base + "/review", show_review), ("POST", base + "/review/joins", review_join),
+        ("GET", base + "/review", show_review), ("POST", base + "/skipped/retry", retry_skipped),
+        ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
         ("GET", base + "/chats", list_chats), ("POST", base + "/chats", create_chat),
         ("GET", base + "/chats/search", search_chats),  # before "{cid}", which would take it
@@ -1749,10 +1904,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         place=place, maintenance=maintenance, activity=activity, activity_hooks=activity_hooks,
         shutdown_hooks=shutdown_hooks, startup_hooks=startup_hooks, app_state=app_state, control=control,
         restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment,
-        scheduler_task=scheduler_task, repo={"poll": None})
+        scheduler_task=scheduler_task, repo={"poll": None}, test=test, boot=boot)
     for module in (web_chats, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
                     web_wiki, web_wiki_tree, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
-                    web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more):
+                    web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
+                    web_spectrust, web_htmlapp):
         routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
                     middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control)])

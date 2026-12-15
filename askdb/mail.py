@@ -20,8 +20,12 @@ from .extract import Unreadable
 
 FORMATS = {".msg", ".eml"}
 ARCHIVES = {".pst", ".ost"}
-ARCHIVE_REASON = ("Outlook 데이터 파일(.pst/.ost)은 읽지 않습니다. "
-                  "필요한 메일을 Outlook에서 .msg나 .eml로 저장해 넣어 주세요")
+# A data file inside a folder source is not read with it: its first sync can take an hour. It is
+# registered by itself (자료 추가 › 폴더, the path of the file), and then read incrementally (mailbox.py).
+ARCHIVE_REASON = ("Outlook 데이터 파일(.pst/.ost)은 폴더와 함께 읽지 않습니다. "
+                  "자료 추가 › 폴더에 이 파일의 경로를 적어 따로 등록하세요")
+UPLOAD_REASON = ("Outlook 데이터 파일(.pst/.ost)은 올리지 않습니다(복사하지 않음). "
+                 "자료 추가 › 폴더에 이 파일의 경로를 적어 등록하세요")
 MAX_BYTES = 1_000_000_000  # the mail file; olefile slows down sharply above this
 MAX_ATTACHMENTS, MAX_PARTS, MAX_DEPTH = 100, 500, 20
 MAX_BODY, MAX_CHARS = 200_000, 500_000  # characters of the body; of the whole document
@@ -346,7 +350,12 @@ def read(path: Path) -> tuple[dict, str, list[str]]:
     if path.stat().st_size > MAX_BYTES:
         raise Unreadable(f"크기 초과(메일 {MAX_BYTES // 1_000_000}MB까지)")
     check = extract.deadline()
-    mail = (msg if path.suffix.lower() == ".msg" else eml)(path, check)
+    return compose((msg if path.suffix.lower() == ".msg" else eml)(path, check))
+
+
+def compose(mail: dict, folder: str | None = None) -> tuple[dict, str, list[str]]:
+    """(row of the mail list, text of the document, notes) of a mail read into `empty()`'s shape.
+    `folder`: where it lies in an Outlook data file (.pst/.ost), a line of the text and the row."""
     notes = mail["notes"]
     body = mail["plain"].replace("\r\n", "\n").strip()
     if not body and mail["html"]:
@@ -364,6 +373,8 @@ def read(path: Path) -> tuple[dict, str, list[str]]:
     names = ", ".join(" ".join(n.split()) for n in mail["attachments"])
     parts = [f"제목: {line['subject']}", f"보낸 사람: {line['sender']}", f"받는 사람: {line['to']}",
              f"참조: {line['cc']}", f"날짜: {mail['date'] or ''}", f"첨부: {names}", "", body]
+    if folder is not None:
+        parts.insert(0, f"폴더: {' '.join(folder.split())}")
     if CUT in notes:
         parts.append("(본문이 잘렸습니다)")
     text = "\n".join(parts)
@@ -372,6 +383,8 @@ def read(path: Path) -> tuple[dict, str, list[str]]:
         notes.append(CUT)
     row = {"date": mail["date"], "subject": line["subject"], "sender": line["sender"],
            "recipients": line["to"], "cc": line["cc"], "attachments": names}
+    if folder is not None:
+        row["folder"] = " ".join(folder.split())
 
     def clean(value):  # the database only takes valid Unicode
         if value is None:

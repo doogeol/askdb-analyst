@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, extract, mail, osdep, sources
+from . import config, extract, imgstore, imgtools, isolate, mail, osdep, sources, specstore
 from .config import Project, slug
 from .extract import office_lines
 
@@ -68,12 +68,18 @@ PLAIN_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT"
                "DATE", "TIME", "INTERVAL", "BLOB")
 TEXT_EXT = {".md", ".txt", ".rst", ".adoc", ".log", ".py", ".js", ".ts", ".tsx", ".jsx",
             ".java", ".kt", ".go", ".rs", ".rb", ".php", ".c", ".h", ".cpp", ".cs", ".swift",
-            ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".html", ".css",
+            ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".html", ".htm", ".css",
             ".vue", ".svelte", ".scala", ".kts", ".gradle", ".groovy", ".xml", ".properties", ".conf",
             ".jsp", ".asp", ".aspx", ".cshtml", ".ps1", ".bat", ".cmd", ".proto", ".graphql", ".dart",
             ".m", ".mm", ".r", ".pl", ".pm", ".lua", ".tf", ".scss", ".less", ".cc", ".hpp", ".cxx",
             ".hh", ".mjs", ".cjs", ".sbt", ".clj", ".ex", ".exs", ".erl", ".vb", ".pas", ".f90",
             ".asm", ".mk", ".cmake", ".json5"}
+# A local web page is read like a collected one (website.extract): its text and its tables, not
+# its markup. One with template syntax is a template: it stays code, like .jsp, .vue and .cshtml.
+HTML_EXT = {".html", ".htm"}
+TEMPLATE = re.compile(r"\{\{|\{%|<%|<\?php|\bth:[a-z-]+=|\bv-(?:if|for|bind|model)\b|\*ng(?:If|For)\b|"
+                      r"@(?:model|using|Html\.)|\$\{|<jsp:|<c:(?:if|forEach)\b")
+PAGE_TAG = re.compile(r"(?i)<(?:!doctype\s+html|html|body|p|table|h[1-6]|article|main)\b")
 # Key and password files that are only known by a name without an extension.
 BARE_SECRETS = {"id_ecdsa", "id_dsa", "shadow", "htpasswd", "passwords", "kubeconfig"}
 CSV_EXT = {".csv", ".tsv"}
@@ -84,6 +90,7 @@ OFFICE_EXT = {".docx", ".pptx"}
 MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".m4v", ".webm"}
 # Kinds that must be readable as text; anything binary under these names is taken as encrypted.
 extract.TEXTUAL.update(TEXT_EXT | CSV_EXT | JSON_EXT | {".eml"})
+VIDEO_EXT = {".mp4", ".m4v", ".webm"}
 MEDIA_TABLE = "docs.media (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT)"
 MAX_OFFICE = 50_000_000  # the file itself, and the XML unpacked from it
 DATA_EXT = CSV_EXT | JSON_EXT | SQLITE_EXT | {".parquet", ".xlsx"}
@@ -144,16 +151,17 @@ def item_reporter(progress):
     ITEM_EVERY seconds. A name only (no folders), secrets masked, never kept."""
     last = float("-inf")
 
-    def show(name: str) -> None:
+    def show(name: str, **current) -> None:
         nonlocal last
         if progress is None or time.monotonic() - last < ITEM_EVERY:
             return
         last = time.monotonic()
-        progress({"stage": "item", "name": shown_name(name)})
+        progress({"stage": "item", "name": shown_name(name), **current})
 
     return show
 
 
+CURRENT_CHARS = 300  # of the path of the file being read, in the progress
 REPORT_EVERY = 1.0  # seconds between two counts, besides every 25th file
 SLOW_NAMED, SLOW_LOGGED = 3.0, 10.0  # a file that takes this long is named again; is written down
 WATCH_EVERY = 0.5
@@ -161,7 +169,7 @@ WATCH_EVERY = 0.5
 # hold a read for ever. After MAX_STALLS of them the sync stops, and the old warehouse stays.
 READ_STALL, MAX_STALLS = 60.0, 10
 PROBED = 50_000_000  # larger files are data that DuckDB reads once, by itself
-STALLED = "읽기 멈춤: {seconds:g}초 동안 읽히지 않아 건너뜀 (보안·DRM 프로그램을 확인하세요)"
+STALLED = isolate.HUNG_READ
 TOO_MANY_STALLS = ("파일 {count}개의 읽기가 멈춰 동기화를 중지했습니다 (마지막: {name}). "
                    "보안·DRM 프로그램이 askdb의 파일 읽기를 막는지 확인하세요. 이전 데이터는 그대로입니다.")
 
@@ -175,6 +183,7 @@ class Watch:
         self.lock, self.ended = threading.Lock(), threading.Event()
         self.done, self.told, self.told_at = 0, None, float("-inf")
         self.name, self.started, self.named_at, self.logged = None, 0.0, float("-inf"), False
+        self.since, self.doing = 0.0, ""  # wall-clock start of the current file; what is done to it
         self.show = item_reporter(progress)
         self.thread = threading.Thread(target=self._watch, name="askdb-watch", daemon=True)
 
@@ -202,7 +211,21 @@ class Watch:
         with self.lock:
             self.name = rel.replace("\\", "/")
             self.started, self.named_at, self.logged = time.monotonic(), float("-inf"), False
-            self.show(self.name.rsplit("/", 1)[-1])
+            self.since, self.doing = time.time(), ""
+            self.show(self.name.rsplit("/", 1)[-1], **self._current())
+
+    def step(self, doing: str) -> None:
+        """What is being done to the current file: "열기" (opening, first bytes), "읽기"."""
+        with self.lock:
+            self.doing = doing
+
+    def _current(self) -> dict:
+        """The file being read, from the root of its source, and since when (ISO time): a sync
+        that seems stuck shows which file holds it."""
+        path = " ".join(redact(self.name[:1000])[0].split())
+        return {"path": path if len(path) <= CURRENT_CHARS else "…" + path[-(CURRENT_CHARS - 1):],
+                "since": dt.datetime.fromtimestamp(self.since).isoformat(timespec="seconds"),
+                "step": self.doing, "source": self.source}
 
     def end(self) -> None:
         with self.lock:
@@ -228,7 +251,7 @@ class Watch:
                     if self.progress and now - self.named_at >= REPORT_EVERY:
                         self.named_at = now
                         self.progress({"stage": "item", "name": f"{shown_name(self.name.rsplit('/', 1)[-1])} "
-                                                                f"({now - self.started:.0f}초)"})
+                                                                f"({now - self.started:.0f}초)", **self._current()})
                     if not self.logged and now - self.started >= SLOW_LOGGED:
                         self.logged = True
                         self._log(f"{now - self.started:.0f}초째 읽는 중입니다")
@@ -401,9 +424,30 @@ def walk(root: Path, exclude: list[str], unreadable: list | None = None):
             elif matches(rel, name, exclude):
                 yield path, rel, "excluded"
             elif osdep.online_only(path):
-                yield path, rel, "온라인 전용 파일(OneDrive 등): '항상 이 장치에 유지'로 바꾸면 가져옵니다"
+                yield path, rel, isolate.CLOUD_ONLY
             else:
                 yield path, rel, None
+
+
+def split_document(body: str) -> tuple[int, bool, list[int], list[tuple[int, int, str]]]:
+    """(lines, whether it holds a private key, the redacted line numbers, the chunks as (first line,
+    last line, redacted text)) of one document: every document is cut the same way."""
+    lines = body.splitlines()
+    count, has_key = len(lines), "BEGIN " in body and "PRIVATE KEY" in body
+    body, redacted = redact(body, keep_lines=True)
+    lines = body.splitlines()
+    pieces: list[tuple[int, int, str]] = []
+    start = 0
+    while start < len(lines):
+        end, size = start, 0
+        while end < len(lines) and end - start < CHUNK_LINES and size < CHUNK_CHARS:
+            size += len(lines[end]) + 1
+            end += 1
+        content = "\n".join(lines[start:end])[:CHUNK_CHARS * 2]
+        if content.strip():
+            pieces.append((start + 1, end, content))
+        start = end
+    return count, has_key, redacted, pieces
 
 
 def jsonable(value):
@@ -441,6 +485,21 @@ class Loader:
         self.document: tuple | None = None  # the docs.files row of the last document
         self.ledger: list[tuple] = []  # (source, path, bytes, mtime_ns) of every file of a bundle
         self.repo_published: dict[str, dict] = {}  # repository snapshots this build took in (repo_publish.load)
+        # Office, PDF, Hancom and mail files are parsed through this (isolate.Reader); the default
+        # reads in this process. `checked`: the file whose header the reader judged already.
+        self.reading = isolate.Reader(READ_STALL, isolated=False)
+        self.checked: Path | None = None
+        self.memory: isolate.Memory | None = None  # files known to be unreadable
+        self.produced = 0  # documents, tables and media made: whether a file was read
+        self.files_total = self.files_read = 0
+        self.unread: Counter = Counter()  # kinds of reasons of the files that were not read
+        self.mailbox_dir: Path | None = None  # where the stores of Outlook data files are (mailbox.py)
+        self.mailbox_keys: set[str] = set()  # the stores this build read
+        self.mailbox_tokens: dict[tuple[str, str], object] = {}  # what changes whenever a store does
+        self.report = None  # progress events of the file being read, from the thread that reads
+        self.specs: Path | None = None  # where the parses of PDFs are kept (specstore)
+        self.side: dict | None = None  # side-table rows of the last document (specstore)
+        self.images: imgstore.Store | None = None  # the pictures of this build (imgstore)
 
     def name(self, *parts: str) -> str:
         base = "__".join(slug(p) for p in parts if p)
@@ -488,6 +547,7 @@ class Loader:
         for column in dropped:
             self.con.execute(f"ALTER TABLE raw.{q(table)} DROP COLUMN {q(column)}")
         self.tables.append({"table": table, "source": source, "origin": origin})
+        self.produced += 1
 
     def scrub(self, table: str, source: str, origin: str, columns: list, dropped: dict) -> None:
         """Redact secret values in text cells; mark nested columns holding one as dropped."""
@@ -527,7 +587,7 @@ class Loader:
                 self.con.execute(f"CREATE TABLE raw.{q(table)} AS {again}")
             except duckdb.Error:
                 self.skipped.append({"source": source, "path": origin,
-                                     "reason": f"읽기 실패: {str(exc).splitlines()[0][:200]}"})
+                                     "reason": f"{isolate.FAILED}: {str(exc).splitlines()[0][:200]}"})
                 return
         try:
             self.register(table, source, origin)
@@ -580,11 +640,16 @@ class Loader:
                 out.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False,
                                      default=jsonable) + "\n")
                 count += 1
+        self.from_ndjson(table, source, origin, columns, path, count, limited)
+
+    def from_ndjson(self, table: str, source: str, origin: str, columns: list[str], path: Path, count: int,
+                    limited: bool = True) -> None:
+        """A table of the `count` rows in an NDJSON file; columns of text when there is none."""
         if count:
             self.from_query(table, source, origin,
                             f"SELECT * FROM read_json({lit(str(path))}, format='newline_delimited', "
                             "sample_size=-1, maximum_object_size=33554432)", limited=limited)
-        else:
+        elif not (limited and self.full(source, origin)):
             body = ", ".join(f"{q(c)} VARCHAR" for c in columns)
             self.con.execute(f"CREATE TABLE raw.{q(table)} ({body})")
             self.register(table, source, origin)
@@ -604,100 +669,227 @@ class Loader:
             lite.close()
 
     def xlsx(self, source: str, path: Path, rel: str, stem: str) -> None:
-        import openpyxl
-
-        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        """Every sheet with a header row is a table. The workbook is read by the worker
+        (isolate.xlsx_sheets), which leaves the rows of each sheet in a file of `tmp`."""
+        sheets = self.reading.parse("xlsx", path, path.stat().st_size, self.tmp, self.parse_base(source))
         try:
-            for sheet in book.worksheets:
-                rows = sheet.iter_rows(values_only=True)
-                header = next(rows, None)
-                if not header:
-                    continue
-                columns: list[str] = []
-                for i, cell in enumerate(header):
-                    name = str(cell).strip() if cell is not None else f"column_{i + 1}"
-                    columns.append(name if name not in columns else f"{name}_{i + 1}")
-                self.from_rows(self.name(source, stem, sheet.title), source,
-                               f"{rel}#{sheet.title}", columns,
-                               (r for r in rows if any(v is not None for v in r)))
-        finally:  # read-only mode holds the file open: on Windows it could not be renamed or deleted
-            book.close()
+            for title, columns, rows, count in sheets:
+                self.from_ndjson(self.name(source, stem, title), source, f"{rel}#{title}", columns, Path(rows), count)
+        finally:
+            for _, _, rows, _ in sheets:
+                Path(rows).unlink(missing_ok=True)
 
     def text(self, source: str, path: Path, rel: str, raw: bytes | None = None) -> None:
         raw = path.read_bytes() if raw is None else raw
         if b"\0" in raw[:4096] and not raw.startswith(UTF16_BOMS):  # UTF-16 is full of NULs
             self.skipped.append({"source": source, "path": rel, "reason": "바이너리"})
             return
+        ext = path.suffix.lower()
+        if ext in HTML_EXT:
+            from . import website  # it imports this module
+
+            if self.converted_page(source, path, rel, raw):
+                return
+            body, note = website._decode(raw, None)
+            head = body[:200_000]
+            if PAGE_TAG.search(head) and not TEMPLATE.search(head):
+                self.web_page(source, rel, raw, body.replace("\0", ""), note)
+                return
         body, note = decode_text(raw)
         if note:
             self.skipped.append({"source": source, "path": rel, "reason": note})
-        self.store_document(source, rel, path.suffix.lower(), raw, body)
+        self.store_document(source, rel, ext, raw, body)
+
+    def converted_page(self, source: str, path: Path, rel: str, raw: bytes) -> bool:
+        """A local page a PDF converter wrote (htmlpdf: pdf2htmlEX, poppler, Acrobat, Word ...): read like
+        the PDF, by its sections, and its pictures listed (imgstore). The converted copy of a PDF beside it
+        of the same name is not indexed a second time: the PDF is. False: an ordinary page."""
+        from . import htmlpdf
+
+        if not htmlpdf.sniff(raw[:300_000]):
+            return False
+        twin = next((p for p in (path.with_suffix(".pdf"), path.with_suffix(".PDF")) if p.is_file()), None)
+        sink = htmlpdf.DirSink(self.tmp / "htmlpdf")
+        try:
+            result = htmlpdf.read(path, path.parent, sink=sink, indexed=twin is None)
+        except Exception as exc:  # the page is then read as an ordinary one
+            self.skipped.append({"source": source, "path": rel, "reason": f"변환 HTML 읽기 실패: {type(exc).__name__}"})
+            return False
+        if result is None:
+            return False
+        self.skipped += [{"source": source, "path": rel, "reason": note} for note in result.notes]
+        if twin is not None:
+            self.skipped.append({"source": source, "path": rel,
+                                 "reason": f"{twin.name} 의 변환본이라 글은 PDF에서 한 번만 색인했습니다"})
+        elif result.parsed is not None and result.parsed.lines:
+            self.store_document(source, rel, path.suffix.lower(), raw, "\n".join(result.parsed.lines),
+                                parsed=result.parsed)
+        elif result.verdict is None:
+            return False
+        else:  # the text is a picture, a glyph-mapped font or garbage: said so, not indexed
+            self.skipped.append({"source": source, "path": rel, "reason": result.verdict.message[:250]})
+        if self.images is not None:
+            for use in result.uses:
+                if use.sha and use.sha in sink.ext:
+                    self.images.add(sink.folder / f"{use.sha}.{sink.ext[use.sha]}",
+                                    {"source": source, "path": rel, "origin": "html", "page": use.page,
+                                     "label": use.label, "caption": use.caption})
+        return True
+
+    def web_page(self, source: str, rel: str, raw: bytes, html: str, note: str | None) -> None:
+        """A local .html page: its main text (scripts, styles and menus left out) as the document,
+        each well-formed table also as a table, as the site collector stores them."""
+        from . import website
+
+        doc = website.extract(html, "")
+        if note:
+            self.skipped.append({"source": source, "path": rel, "reason": note})
+        body = f"# {doc.title}\n\n{doc.text}" if doc.title else doc.text
+        self.store_document(source, rel, Path(rel).suffix.lower(), raw, body)
+        stem = rel.rsplit(".", 1)[0]
+        for k, rows in enumerate(doc.tables, 1):
+            columns: list[str] = []
+            for i, cell in enumerate(rows[0]):
+                columns.append(cell if cell not in columns else f"{cell}_{i + 1}")
+            self.from_rows(self.name(source, stem, f"t{k}"), source, f"{rel}#t{k}", columns, rows[1:])
+
+    def parse_base(self, source: str) -> float | None:
+        """`read_timeout` of the source: seconds a document may take to parse before it is given up."""
+        value = self.options.get(source, {}).get("read_timeout")
+        return float(value) if isinstance(value, (int, float)) and value > 0 else None
 
     def office(self, source: str, path: Path, rel: str) -> None:
-        body = office_text(path)
-        if body is None:
-            self.skipped.append({"source": source, "path": rel, "reason": "압축 해제 크기 초과"})
-            return
-        self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
-
-    def extracted(self, source: str, path: Path, rel: str) -> None:
-        """A PDF or Hancom file: stored as a document, or listed with the reason it cannot be."""
         try:
-            body, notes = extract.text_of(path)
+            body, size, sha = self.reading.parse("office", path, path.stat().st_size, None, self.parse_base(source))
         except extract.Unreadable as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
             return
+        if body is None:
+            self.skipped.append({"source": source, "path": rel, "reason": "압축 해제 크기 초과"})
+            return
+        self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
+        if path.suffix.lower() == ".pptx":
+            self.embedded_pictures(source, path, rel)
+
+    def extracted(self, source: str, path: Path, rel: str) -> None:
+        """A PDF or Hancom file: stored as a document, or listed with the reason it cannot be. A PDF
+        whose structure is found is stored by its sections (specstore); any other the old way."""
+        if path.suffix.lower() == ".pdf":
+            raw = path.read_bytes()
+            parsed, notes = specstore.structure(self.specs, raw, path)
+            self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
+            if parsed:
+                self.skipped += [{"source": source, "path": rel, "reason": note} for note in parsed.notes]
+                self.store_document(source, rel, ".pdf", raw, "\n".join(parsed.lines), parsed=parsed)
+                self.embedded_pictures(source, path, rel, len(parsed.pages))
+                return
+        try:
+            body, notes, size, sha = self.reading.parse("document", path, path.stat().st_size, None,
+                                                        self.parse_base(source))
+        except extract.Unreadable as exc:
+            self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
+            if path.suffix.lower() == ".pdf" and str(exc) != extract.LOCKED_PDF:  # a scan: no text, still pictures
+                self.embedded_pictures(source, path, rel, quiet=True)  # the reason above stays the file's
+            return
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
-        self.store_document(source, rel, path.suffix.lower(), path.read_bytes(), body)
+        self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
+        if path.suffix.lower() == ".pdf":
+            self.embedded_pictures(source, path, rel)
+
+    def picture(self, source: str, path: Path, rel: str) -> None:
+        """List a picture file (imgstore, L0); words are read when the sync ends."""
+        if self.images is not None:
+            try:
+                self.images.add(path, {"source": source, "path": rel, "origin": "file"})
+            except Exception as exc:  # a picture must never stop a sync
+                self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
+
+    def embedded_pictures(self, source: str, path: Path, rel: str, pages: int | None = None,
+                          quiet: bool = False) -> None:
+        """The bitmaps of a PDF and the pictures of a pptx's slides (imgstore, L0)."""
+        if self.images is None:
+            return
+        pdf = path.suffix.lower() == ".pdf"
+        try:
+            if pages:
+                self.images.set_pages(source, rel, pages)
+            if pdf:
+                for page, ext, data, _ in imgtools.pdf_bitmaps(path, time.monotonic() + extract.TIMEOUT):
+                    if data is not None:
+                        self.images.add(data, {"source": source, "path": rel, "origin": "pdf_bitmap", "page": page})
+                self.images.attach_figures(source, rel, (self.side or {}).get("docs.figures", []))
+            else:
+                for slide, _, name, data in imgtools.pptx_pictures(path):
+                    self.images.add(data, {"source": source, "path": rel, "origin": "slide", "page": slide,
+                                           "label": name})
+        except Exception as exc:  # the text of the document is already stored
+            if not quiet:
+                self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
 
     def mail(self, source: str, path: Path, rel: str) -> None:
         """A .msg or .eml: a document and one row of the mail list. The file is never held whole."""
         try:
-            row, body, notes = mail.read(path)
+            row, body, notes, size, sha = self.reading.parse("mail", path, path.stat().st_size, None,
+                                                             self.parse_base(source))
         except extract.Unreadable as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
             return
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            while chunk := handle.read(1 << 20):
-                digest.update(chunk)
-        self.store_document(source, rel, path.suffix.lower(), None, body,
-                            (path.stat().st_size, digest.hexdigest()))
+        self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
         self.mails.append((source, {"path": rel, **row}))
 
+    def mailbox(self, source: str, path: Path, rel: str) -> None:
+        """An Outlook data file registered by itself: its store is brought up to date (only what
+        changed is read) and copied in."""
+        from . import mailbox
+
+        if self.mailbox_dir is None:
+            self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
+            return
+        kinds = self.options.get(source, {}).get("outlook_items") or mailbox.DEFAULT_KINDS
+        result = mailbox.sync(self.mailbox_dir, source, rel, path, kinds, self.report)
+        self.mailbox_keys.add(mailbox.key_of(source, rel))
+        self.mailbox_tokens[source, rel] = result["token"]
+        self.skipped += [{"source": source, "path": rel, "reason": note} for note in result["notes"]]
+        if result["load"]:
+            mailbox.load(self.con, self, source, rel, mailbox.store_paths(self.mailbox_dir, source, rel)[0])
+
     def store_document(self, source: str, rel: str, ext: str, raw: bytes | None, body: str,
-                       measured: tuple[int, str] | None = None) -> None:
+                       measured: tuple[int, str] | None = None, parsed=None) -> None:
         """Record the original file, then index its redacted text in chunks. One transaction: a
         commit for every row cost several milliseconds each on Windows, and a document that fails
         leaves nothing behind. `measured`: (bytes, sha256) of a file too large to be `raw`."""
         size, sha = measured or (len(raw), hashlib.sha256(raw).hexdigest())
+        self.produced += 1
         if self.batch:
             chunk_id = self.chunk_id
             try:
-                document, chunks = self._document(source, rel, ext, size, sha, body)
+                document, chunks = self._document(source, rel, ext, size, sha, body, parsed)
             except BaseException:
                 self.chunk_id = chunk_id
                 raise
             self.document = document
-            self.waiting.append((document, chunks))
+            self.waiting.append((document, chunks, self.side))
             self.waiting_chunks += len(chunks)
             if len(self.waiting) >= FLUSH_FILES or self.waiting_chunks >= FLUSH_CHUNKS:
                 self.flush()
             return
         self.con.execute("BEGIN")
         try:
-            self._insert_document(source, rel, ext, size, sha, body)
+            self._insert_document(source, rel, ext, size, sha, body, parsed)
         except BaseException:
             self.con.execute("ROLLBACK")
             raise
         self.con.execute("COMMIT")
 
-    def _insert_document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str) -> None:
-        document, chunks = self._document(source, rel, ext, size, sha, body)
+    def _insert_document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str,
+                         parsed=None) -> None:
+        document, chunks = self._document(source, rel, ext, size, sha, body, parsed)
         self.con.execute("INSERT INTO docs.files VALUES (?,?,?,?,?,?,?)", list(document))
         for chunk in chunks:
             self.con.execute("INSERT INTO docs.chunks VALUES (?,?,?,?,?,?)", list(chunk))
+        if self.side:
+            specstore.insert(self.con, self.side)
 
     def flush(self) -> None:
         """Write the documents that wait, in one statement a table. When that fails, one document
@@ -710,9 +902,12 @@ class Loader:
             self.con.execute("BEGIN")
             try:
                 insert_rows(self.con, "docs.files", ("VARCHAR",) * 3 + ("BIGINT", "BIGINT", "VARCHAR", "BOOLEAN"),
-                            [document for document, _ in part])
+                            [document for document, *_ in part])
                 insert_rows(self.con, "docs.chunks", ("BIGINT", "VARCHAR", "VARCHAR", "BIGINT", "BIGINT", "VARCHAR"),
-                            [chunk for _, chunks in part for chunk in chunks])
+                            [chunk for _, chunks, *_ in part for chunk in chunks])
+                for *_, side in part:
+                    if side:
+                        specstore.insert(self.con, side)
             except BaseException:
                 self.con.execute("ROLLBACK")
                 raise
@@ -729,28 +924,27 @@ class Loader:
                     if self.cache:
                         self.cache.expected += 1  # not complete: build again the next time
 
-    def _document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str) -> tuple[tuple, list[tuple]]:
-        """The rows of one document; the chunks take the next numbers."""
-        lines = body.splitlines()
-        document = (source, rel, ext, size, len(lines), sha,
-                    "BEGIN " in body and "PRIVATE KEY" in body)
-        chunks: list[tuple] = []
-        body, redacted = redact(body, keep_lines=True)
+    def _document(self, source: str, rel: str, ext: str, size: int, sha: str, body: str,
+                  parsed=None) -> tuple[tuple, list[tuple]]:
+        """The rows of one document; the chunks take the next numbers. With `parsed` (a PDF's
+        structure) the chunks follow its sections and `self.side` holds the rows of the side tables."""
+        self.side = None
+        lines, has_key, redacted, pieces = split_document(body)
+        document = (source, rel, ext, size, lines, sha, has_key)
         if redacted:
             self.skipped.append({"source": source, "path": f"{rel}:{','.join(map(str, redacted[:20]))}",
                                  "reason": f"비밀값 가림 {len(redacted)}줄"})
-        lines = body.splitlines()
-        start = 0
-        while start < len(lines):
-            end, size = start, 0
-            while end < len(lines) and end - start < CHUNK_LINES and size < CHUNK_CHARS:
-                size += len(lines[end]) + 1
-                end += 1
-            content = "\n".join(lines[start:end])[:CHUNK_CHARS * 2]
-            if content.strip():
-                self.chunk_id += 1
-                chunks.append((self.chunk_id, source, rel, start + 1, end, content))
-            start = end
+        if parsed is not None and lines == len(parsed.lines):
+            # The same redaction split_document made: a replaced block keeps its line count.
+            clean = redact(body, keep_lines=True)[0].splitlines()
+            if len(clean) == len(parsed.lines):
+                chunks, self.side = specstore.build(parsed, clean, source, rel, self.chunk_id, CHUNK_CHARS, CHUNK_LINES)
+                self.chunk_id += len(chunks)
+                return document, chunks
+        chunks: list[tuple] = []
+        for start, end, content in pieces:
+            self.chunk_id += 1
+            chunks.append((self.chunk_id, source, rel, start, end, content))
         return document, chunks
 
     def file(self, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None = None) -> None:
@@ -764,15 +958,21 @@ class Loader:
             plain = self.tmp / f"input{ext}"
             shutil.copyfile(path, plain)
             path = plain
-        locked = None if ext in mail.ARCHIVES else extract.locked(path, ext)
+        checked = self.checked is not None and self.checked == path
+        locked = None if ext in mail.ARCHIVES or checked else extract.locked(path, ext, raw)
         if locked:
             self.skipped.append({"source": source, "path": rel, "reason": locked})
         elif ext in mail.ARCHIVES:
-            self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
+            if self.options.get(source, {}).get("file") == rel:
+                self.mailbox(source, path, rel)
+            else:
+                self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
         elif ext in mail.FORMATS:
             self.mail(source, path, rel)
-        elif (ext in DATA_EXT and size > MAX_DATA) or (ext in extract.FORMATS and size > MAX_OFFICE):
-            self.skipped.append({"source": source, "path": rel, "reason": "크기 초과"})
+        elif (ext in DATA_EXT and size > MAX_DATA) or (ext in extract.FORMATS | OFFICE_EXT and size > MAX_OFFICE):
+            limit = MAX_DATA if ext in DATA_EXT else MAX_OFFICE
+            self.skipped.append({"source": source, "path": rel,
+                                 "reason": f"{isolate.TOO_BIG}: {size / 1e6:,.1f}MB (한도 {limit / 1e6:,.1f}MB)"})
         elif ext in CSV_EXT:
             self.csv(self.name(source, stem), source, path, rel)
         elif ext == ".parquet":
@@ -787,6 +987,9 @@ class Loader:
             self.xlsx(source, path, rel, stem)
         elif ext in MEDIA_EXT:
             self.con.execute("INSERT INTO docs.media VALUES (?,?,?,?)", [source, rel, ext, size])
+            self.produced += 1
+            if ext not in VIDEO_EXT:
+                self.picture(source, path, rel)
         elif ext in OFFICE_EXT and size <= MAX_OFFICE:
             self.office(source, path, rel)
         elif ext in extract.FORMATS:
@@ -834,6 +1037,9 @@ def source_entries(project: Project, source: dict, root: Path, report) -> list[t
         exclude.append(project.root.relative_to(root.resolve()).as_posix() + "/*")
     unreadable: list[tuple[str, str]] = []
     # A page called secrets-guide is a title, not a key file; its text is still redacted.
+    if source.get("file"):  # one Outlook data file registered by itself: its folder is not walked
+        path = root / str(source["file"])
+        return [(path, path.name, None)]
     entries = [(path, rel, None if site and reason == "secret" else reason)
                for path, rel, reason in walk(root, exclude, unreadable)]
     top = root.resolve()
@@ -862,44 +1068,96 @@ def ambiguous_stems(entries: list[tuple]) -> set[str]:
 
 
 def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set[str], progress=None) -> None:
-    """Read the files of one source; one that cannot be read is listed, not raised."""
+    """Read the files of one source; one that cannot be read is listed, not raised. Office, PDF,
+    Hancom and mail files are checked and parsed by `loader.reading` (a worker process that is
+    replaced when a file makes it hang); one known to be unreadable and unchanged is not opened."""
     ledgered = loader.options[name]["type"] == "files"
     with Watch(progress, name, len(entries)) as watch:
+        loader.reading.step = watch.step
+        def report(event: dict) -> None:
+            with watch.lock:  # never with the watch's own thread at once
+                progress(event)
+
+        loader.report = report if progress else None
         for done, (path, rel, reason) in enumerate(entries):
             if done:
                 watch.count(done, done % 25 == 0)
             if ledgered:  # taken before reading, so a change made meanwhile shows next time
                 loader.ledger.append((name, rel, *signature(path)))
+            loader.files_total += 1
+            made, noted = loader.produced, len(loader.skipped)
             if reason:
                 loader.skipped.append({"source": name, "path": rel, "reason": reason})
-                continue
-            watch.begin(rel)
-            if loader.cache:
-                loader.cache.expected += 1
-            try:
-                opened, keep = reading(path, rel)
-                before = path.stat()  # before the read, so a write made from here on is noticed
-                if opened and loader.cache and loader.cache.take(loader, name, rel, ambiguous, path, before):
-                    continue
-                began = time.time_ns()
-                digest = hashlib.sha256() if opened and loader.cache else None
-                raw = read_within(path, READ_STALL, keep, digest) if opened else None
-                if loader.cache:
-                    loader.cache.file(loader, name, path, rel, ambiguous, raw,
-                                      digest.hexdigest() if digest else None, before, began)
+            else:
+                if path.suffix.lower() in mail.ARCHIVES:  # it tells its own progress, a folder at a time
+                    watch.show(path.name)
                 else:
-                    loader.file(name, path, rel, ambiguous, raw)
-            except Stalled:
-                loader.skipped.append({"source": name, "path": rel, "reason": STALLED.format(seconds=READ_STALL)})
-                loader.stalls += 1
-                if loader.stalls >= MAX_STALLS:
-                    raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
-            except Exception as exc:  # one bad file must not stop the sync
-                loader.skipped.append({"source": name, "path": rel,
-                                       "reason": osdep.describe(exc, path)[:250]})
-            finally:
-                watch.end()
+                    watch.begin(rel)
+                try:
+                    load_entry(loader, name, path, rel, ambiguous)
+                finally:
+                    loader.checked = None
+                    watch.end()
+            whole = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
+            if loader.produced > made or not whole:  # a file with nothing in it was read too
+                loader.files_read += 1
+            else:
+                loader.unread[isolate.kind_of(whole[0])] += 1
         watch.count(len(entries), True)
+    if loader.memory:
+        loader.memory.keep_seen(name)
+
+
+def load_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[str]) -> None:
+    risky, noted, made, stamp = path.suffix.lower() in isolate.RISKY, len(loader.skipped), loader.produced, None
+    try:
+        before = path.stat()  # before the read, so a write made from here on is noticed
+        if risky and loader.memory:
+            stamp = isolate.stamp(path, before)
+            known = loader.memory.known(name, rel, stamp)
+            if known:  # the same file that could not be read last time: not opened again, told the same
+                loader.skipped.append({"source": name, "path": rel, "reason": known})
+                return
+        read_entry(loader, name, path, rel, ambiguous, risky, before)
+    except Stalled:
+        loader.skipped.append({"source": name, "path": rel, "reason": STALLED.format(seconds=READ_STALL)})
+        loader.stalls += 1
+        if loader.stalls >= MAX_STALLS:
+            raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
+    except Exception as exc:  # one bad file must not stop the sync
+        loader.skipped.append({"source": name, "path": rel,
+                               "reason": osdep.describe(exc, path)[:250]})
+    # A file the reuse cache holds (it was read whole and its verdict kept) needs no memory here.
+    if (risky and loader.memory and stamp is not None and loader.produced == made
+            and not (loader.cache and (name, rel) in loader.cache.made)):
+        failed = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
+        if failed and isolate.sticky(failed[0]):
+            loader.memory.remember(name, rel, stamp, failed[0])
+
+
+def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[str], risky: bool, before) -> None:
+    if loader.cache:
+        loader.cache.expected += 1
+    opened, keep = reading(path, rel)
+    if opened and loader.cache and loader.cache.take(loader, name, rel, ambiguous, path, before):
+        return
+    began = time.time_ns()
+    if risky:
+        checked = loader.reading.check(path, path.suffix.lower(), bool(opened and loader.cache))
+        if checked.reason:
+            loader.skipped.append({"source": name, "path": rel, "reason": checked.reason})
+            if loader.cache and loader.memory and isolate.sticky(checked.reason):
+                loader.cache.expected -= 1  # remembered below, so the same next time without a read
+            return
+        raw, content, loader.checked = None, checked.sha, path
+    else:
+        digest = hashlib.sha256() if opened and loader.cache else None
+        raw = read_within(path, READ_STALL, keep, digest) if opened else None
+        content = digest.hexdigest() if digest else None
+    if loader.cache:
+        loader.cache.file(loader, name, path, rel, ambiguous, raw, content, before, began)
+    else:
+        loader.file(name, path, rel, ambiguous, raw)
 
 
 def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,
@@ -910,88 +1168,120 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     con.execute(f"CREATE TABLE {MEDIA_TABLE}")
     con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, "
                 "start_line BIGINT, end_line BIGINT, content VARCHAR)")
+    specstore.create(con)
     configured = project.load()["sources"]
     if not configured:
         raise SystemExit("대상이 없습니다. `askdb add <프로젝트> <폴더 | owner/repo>` 로 추가하세요.")
     # A scanner holding a temporary file on Windows must not fail a finished sync.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         loader = Loader(con, Path(tmp))
+        loader.specs = project.root / "specs" / "parsed"
         loader.cache = cache
+        loader.images = imgstore.Store(project.root / "specs" / "img", Path(tmp))
         loader.batch = True
-        errors = []
-        for position, source in enumerate(configured, 1):
-            name = source["name"]
-            loader.options[name] = source
-            if progress:
-                progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
+        loader.mailbox_dir = project.root / "mailstore"
+        with guarded(loader, project):
+            load_configured(project, loader, configured, pull, progress)
+        reused = set()
+        if cache is not None:  # files this build did not read again keep the pictures they had
+            reused = {(row[0], row[1]) for row in [*cache.documents, *cache.media]}
+        try:
+            loader.chunk_id += imgstore.finish(loader.images, con, loader.chunk_id, reused)
+        except Exception as exc:  # the pictures are an addition: the sync stands without them
+            loader.skipped.append({"source": "-", "path": "(그림)", "reason": f"그림 색인 실패: {type(exc).__name__}: {exc}"[:250]})
+    from . import mailbox  # stores of data files no source reads any more: their mail goes
 
-            def report(path: str, reason: str) -> None:
-                loader.skipped.append({"source": name, "path": path, "reason": reason})
+    mailbox.prune(loader.mailbox_dir, loader.mailbox_keys, {s["name"] for s in configured},
+                  set(loader.failed_sources))
+    return loader
 
-            analytic = False
-            if source["type"] == "github":
-                try:
-                    analytic = config.analytics(source) is not None
-                except ValueError as exc:
-                    loader.failed_sources.append(name)
-                    errors.append(f"{name}: {exc}")
-                    loader.skipped.append({"source": name, "path": "(저장소 분석)",
-                                           "reason": f"분석 설정 오류: {exc}"[:250]})
-                    continue
-            if analytic:  # the repository job and the snapshot of repo_publish (imported here: it needs this module)
-                from . import repo_publish
 
-                def resolve(pulling: bool) -> Path:
-                    return repo_publish.resolve(project, source, pulling, progress, report)
-            else:
-                def resolve(pulling: bool) -> Path:
-                    return sources.resolve(project, source, pulling, progress, report)
+@contextlib.contextmanager
+def guarded(loader: Loader, project: Project):
+    """Office, PDF, Hancom and mail files are read by a worker process for the time of `with`,
+    and the files known to be unreadable are remembered in the project."""
+    loader.reading = isolate.Reader(READ_STALL)
+    loader.memory = isolate.Memory(project.local / isolate.MEMORY_FILE)
+    try:
+        yield loader
+    finally:
+        loader.reading.close()
 
+
+def load_configured(project: Project, loader: Loader, configured: list[dict], pull: bool, progress) -> None:
+    errors = []
+    for position, source in enumerate(configured, 1):
+        name = source["name"]
+        loader.options[name] = source
+        if progress:
+            progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
+
+        def report(path: str, reason: str) -> None:
+            loader.skipped.append({"source": name, "path": path, "reason": reason})
+
+        analytic = False
+        if source["type"] == "github":
             try:
-                try:
-                    root = resolve(pull)
-                except Exception as exc:
-                    # An address the crawler may not contact is not an outage: that source fails.
-                    if getattr(exc.__context__, "refused", False) or not (pull and cached(project, source)):
-                        raise
-                    try:
-                        root = resolve(False)
-                    except Exception:
-                        raise exc from None
-                    report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
-            except Exception as exc:  # one unreachable source must not stop the sync
+                analytic = config.analytics(source) is not None
+            except ValueError as exc:
                 loader.failed_sources.append(name)
                 errors.append(f"{name}: {exc}")
-                loader.skipped.append({"source": name, "path": "(소스 전체)",
-                                       "reason": f"소스 실패: {exc}"[:250]})
+                loader.skipped.append({"source": name, "path": "(저장소 분석)",
+                                       "reason": f"분석 설정 오류: {exc}"[:250]})
                 continue
-            guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
-            with guard as held:
-                if not held:
-                    report("(저장소 분석)", "작업 폴더를 쓰는 중이라 지금 상태 그대로 읽었습니다")
-                if analytic:  # the head of the tree that is read next, for repo_publish.load
-                    if getattr(loader, "repo_heads", None) is None:
-                        loader.repo_heads = {}
-                    loader.repo_heads[name] = repo_publish.clone_head(project, source)
-                entries = source_entries(project, source, root, report)
-                load_entries(loader, name, entries, ambiguous_stems(entries), progress)
-                loader.flush()
-            mails = [row for owner, row in loader.mails if owner == name]
-            if mails:
-                loader.from_rows(loader.name(name, "mails"), name, "(메일 목록)",
-                                 list(mails[0]), (list(r.values()) for r in mails), limited=False)
-            history = []
-            if not (analytic and repo_publish.has_snapshot(project, source)):
+        if analytic:  # the repository job and the snapshot of repo_publish (imported here: it needs this module)
+            from . import repo_publish
+
+            def resolve(pulling: bool) -> Path:
+                return repo_publish.resolve(project, source, pulling, progress, report)
+        else:
+            def resolve(pulling: bool) -> Path:
+                return sources.resolve(project, source, pulling, progress, report)
+
+        try:
+            try:
+                root = resolve(pull)
+            except Exception as exc:
+                # An address the crawler may not contact is not an outage: that source fails.
+                if getattr(exc.__context__, "refused", False) or not (pull and cached(project, source)):
+                    raise
                 try:
-                    history = sources.commits(root)
-                except sources.GitMissing as exc:
-                    report(".git (commit log)", str(exc))
-            if history:
-                if loader.cache:
-                    loader.cache.history.update(json.dumps([name, history], default=str).encode())
-                loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
-                                 list(history[0]), (list(r.values()) for r in history),
-                                 limited=False)
-        if len(loader.failed_sources) == len(configured):
-            raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))
-    return loader
+                    root = resolve(False)
+                except Exception:
+                    raise exc from None
+                report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
+        except Exception as exc:  # one unreachable source must not stop the sync
+            loader.failed_sources.append(name)
+            errors.append(f"{name}: {exc}")
+            loader.skipped.append({"source": name, "path": "(소스 전체)",
+                                   "reason": f"소스 실패: {exc}"[:250]})
+            continue
+        guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
+        with guard as held:
+            if not held:
+                report("(저장소 분석)", "작업 폴더를 쓰는 중이라 지금 상태 그대로 읽었습니다")
+            if analytic:  # the head of the tree that is read next, for repo_publish.load
+                if getattr(loader, "repo_heads", None) is None:
+                    loader.repo_heads = {}
+                loader.repo_heads[name] = repo_publish.clone_head(project, source)
+            entries = source_entries(project, source, root, report)
+            load_entries(loader, name, entries, ambiguous_stems(entries), progress)
+            loader.flush()
+        mails = [row for owner, row in loader.mails if owner == name]
+        if mails:
+            loader.from_rows(loader.name(name, "mails"), name, "(메일 목록)",
+                             list(mails[0]), (list(r.values()) for r in mails), limited=False)
+        history = []
+        if not (analytic and repo_publish.has_snapshot(project, source)):
+            try:
+                history = sources.commits(root)
+            except sources.GitMissing as exc:
+                report(".git (commit log)", str(exc))
+        if history:
+            if loader.cache:
+                loader.cache.history.update(json.dumps([name, history], default=str).encode())
+            loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
+                             list(history[0]), (list(r.values()) for r in history),
+                             limited=False)
+    if len(loader.failed_sources) == len(configured):
+        raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))

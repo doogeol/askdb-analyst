@@ -32,7 +32,7 @@
 //     htmlPreview(code, index) -> Node           a top-level `html` fence; index is the n of .../html/{n}
 //     svgPreview(code, index) -> Node | null     optional: a top-level `svg` fence, counted from 0 (the n of
 //                                                .../svg/{n}); null leaves it a plain code block
-//     diagram(code) -> Node                      optional: a top-level `mermaid` fence (the wiki's own drawing).
+//     diagram(code, lang) -> Node                optional: a top-level `mermaid` or `diagram` fence (the wiki's own drawing).
 //     deck(code, slidesIndex) -> Node            a top-level `slides` fence; counted from 0, the n of ?block={n}
 //     table(align, head, rows) -> Node           align: as above, with "right" filled in for columns that
 //                                                look numeric; head: Node[][] (one list per column);
@@ -61,6 +61,7 @@
 //   Quoted `html`, `slides` and `show` fences go to codeBlock.
 
 import { h } from "./ui.js";
+import { sniff } from "./code.js";
 
 const LIMIT = 200000;       // characters
 const MAX_NEST = 16;        // emphasis inside emphasis
@@ -72,6 +73,8 @@ let WIKI = false;           // set by parse() for the duration of one call
 
 const SAFE_URL = /^(?:https?:\/\/|mailto:)[^\u0000- \u007f-\u009f]*$/i;
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([\w+#.-]*)/;  // ASCII, as in md.py
+const PAGE_LANGS = ["html", "htm", "xhtml"];  // htmlapp.LANGS
+const BARE_PAGE = /^\s*(?:<!doctype\s+html|<html[\s>])/i;  // htmlapp.BARE
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const HEADING = /^ {0,3}(#{1,6})(?=[ \t]|$)/;
 const QUOTE = /^ {0,3}>/;
@@ -590,8 +593,10 @@ function parseBlocks(lines, depth, seen, base = 0) {
       }
       if (i === lines.length && body[body.length - 1] === "") body.pop();  // the text's last newline
       i++;
-      const name = lang.toLowerCase();
-      put({ type: "code", lang: name, text: body.join("\n"),
+      // A page labelled htm/xhtml, or with no label but plainly a page, is an html block (the server's htmlapp.pages).
+      const text = body.join("\n");
+      const name = PAGE_LANGS.includes(lang.toLowerCase()) || (!lang && BARE_PAGE.test(text)) ? "html" : lang.toLowerCase();
+      put({ type: "code", lang: name, text,
         index: depth === 0 && (name === "html" || name === "svg") ? seen[name]++ : null });
       continue;
     }
@@ -775,17 +780,17 @@ function drawBlock(block, ctx, seen, top) {
       if (top && block.lang === "svg" && block.index !== null && ctx.svgPreview) {
         const drawn = ctx.svgPreview(block.text, block.index);
         if (drawn) return drawn;
-        return ctx.codeBlock(block.text, { lang: block.lang });
+        return ctx.codeBlock(block.text, { lang: block.lang || sniff(block.text) });
       }
-      if (top && block.lang === "mermaid" && ctx.diagram) return ctx.diagram(block.text);
+      if (top && (block.lang === "mermaid" || block.lang === "diagram") && ctx.diagram) return ctx.diagram(block.text, block.lang);
       if (top && block.lang === "slides") return ctx.deck(block.text, seen.slides++);
       if (top && block.lang === "show" && ctx.show) {
         const shown = ctx.show(block.text, seen.shows++);
         if (shown) return shown;
-        return ctx.codeBlock(block.text, { lang: block.lang });
+        return ctx.codeBlock(block.text, { lang: block.lang || sniff(block.text) });
       }
       if (ctx.diff && (block.lang === "diff" || block.lang === "patch")) return ctx.diff(block.text, seen.diffs++);
-      return ctx.codeBlock(block.text, { lang: block.lang });
+      return ctx.codeBlock(block.text, { lang: block.lang || sniff(block.text) });
     }
   }
 }

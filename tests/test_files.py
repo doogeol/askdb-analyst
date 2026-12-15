@@ -358,13 +358,13 @@ def test_sync_indexes_hwpx_like_any_document(tmp_path, monkeypatch):
     assert rows(project, "SELECT content FROM docs.chunks") == [["환불 규정 안내\npassword: [REDACTED]"]]
     assert rows(project, "SELECT path FROM docs.search('환불 규정') LIMIT 1") == [["규정.hwpx"]]
     skipped = dict(rows(project, "SELECT path, reason FROM agents.skipped"))
-    assert skipped["규정.hwpx:2"] == "비밀값 가림 1줄" and skipped["bad.hwpx"] == extract.ENCRYPTED
+    assert skipped["규정.hwpx:2"] == "비밀값 가림 1줄" and skipped["bad.hwpx"].startswith(extract.ENCRYPTED)
     monkeypatch.setattr(ingest, "MAX_OFFICE", 10)
     sync(project)
-    assert dict(rows(project, "SELECT path, reason FROM agents.skipped"))["규정.hwpx"] == "크기 초과"
+    assert dict(rows(project, "SELECT path, reason FROM agents.skipped"))["규정.hwpx"].startswith("너무 큼")
 
 
-def test_missing_packages_never_fail_a_sync(tmp_path, monkeypatch):
+def test_missing_packages_never_fail_a_sync(tmp_path, monkeypatch, inline):
     monkeypatch.setitem(sys.modules, "pypdf", None)  # makes `import pypdf` raise ImportError
     monkeypatch.setitem(sys.modules, "olefile", None)
     assert extract.available() == {"pdf": False, "hwp": False}
@@ -375,7 +375,7 @@ def test_missing_packages_never_fail_a_sync(tmp_path, monkeypatch):
     assert skipped == {path: extract.PACKAGES[path[1:]][1] for path in ("a.pdf", "b.hwp")}
 
 
-def test_a_slow_file_times_out_and_the_next_one_loads(tmp_path, monkeypatch):
+def test_a_slow_file_times_out_and_the_next_one_loads(tmp_path, monkeypatch, inline):
     def forever(visitor):
         while True:
             visitor(None, None, None, None)
@@ -495,7 +495,7 @@ def test_real_packages_through_a_sync(tmp_path):
     assert rows(project, "SELECT path FROM docs.search('출장비 정산') LIMIT 1") == [["b.hwp"]]
     skipped = dict(rows(project, "SELECT path, reason FROM agents.skipped"))
     assert set(skipped) == {"c.pdf", "d.hwp"}
-    assert all(reason.startswith("읽기 실패") for reason in skipped.values()), skipped
+    assert all(reason.startswith("읽다가 오류") for reason in skipped.values()), skipped
 
 
 def test_source_and_config_files_are_read(tmp_path):

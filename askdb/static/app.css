@@ -285,6 +285,8 @@ details[open]>summary>.icon.chev{rotate:0deg}
 pre.code:not(.codebox .code){background:var(--bg-code);border:1px solid var(--line);border-radius:var(--r-3)}
 .t-k{color:var(--t-k)}.t-s{color:var(--t-s)}.t-c{color:var(--t-c)}.t-n{color:var(--t-n)}
 .t-f{color:var(--t-f)}.t-t{color:var(--t-t)}.t-a{color:var(--t-a)}.t-v{color:var(--t-v)}
+:root[data-syntax=off] :is(.t-k,.t-s,.t-c,.t-n,.t-f,.t-t,.t-a,.t-v){color:inherit}
+.codenote{margin:0;padding:var(--sp-1) var(--sp-4) var(--sp-2);font:var(--f-cap);color:var(--ink3)}
 
 /* numbered lines (ui.lineBlock): cited lines carry a 3 px accent bar and a label row */
 .lineblock{display:grid;grid-template-columns:max-content minmax(max-content,1fr);align-content:start;overflow:auto;padding:var(--sp-2) 0;background:var(--bg-code);font:var(--f-code);tab-size:4;word-break:normal}
@@ -555,3 +557,6 @@ html body{--line-btn:var(--line-strong)}
 :root .dv-files button{height:auto;min-height:0}
 :root .deck-stage{break-inside:avoid;border-color:CanvasText;print-color-adjust:exact;-webkit-print-color-adjust:exact}
 }
+
+/* 설정 › 화면 › 오픈 소스 라이선스: licence texts as they are */
+.notice-text { white-space: pre-wrap; font-size: 12px; max-height: 50vh; overflow: auto; margin: 0; }

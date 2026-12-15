@@ -176,7 +176,7 @@ function paintTab(tab, found, active) {
   const measured = found.state === "answering" && estimate?.n >= 3 && estimate.p80 > 0;
   bar.hidden = found.state !== "answering";
   // Unknown expected time: the bar has no value and runs back and forth.
-  if (measured) bar.value = Math.min(100, Math.round((elapsed / estimate.p80) * 100));
+  if (measured) { const share = Math.round((elapsed / estimate.p80) * 100); if (Number.isFinite(share)) bar.value = Math.max(0, Math.min(100, share)); }
   else bar.removeAttribute("value");
   bar.classList.toggle("over", measured && elapsed > estimate.p80);
 }

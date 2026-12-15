@@ -26,10 +26,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install ".[docs]" "pyinstaller>=6.10,<7"
+      # libpff-python only as a wheel: never built from source on a runner.
+      - run: python -m pip install --only-binary libpff-python ".[docs,mail]" "pyinstaller>=6.10,<7"
       - name: The desktop app's window (a server needs none)
         if: runner.os != 'Linux'
         run: python -m pip install ".[desktop]"
+      # 의미 검색: the runtime (no extra dependencies: nothing that downloads) and the model, checked
+      # against the sha256 pinned in askdb/vectors.py. Only this build step reaches huggingface.co.
+      - run: python -m pip install --no-deps "onnxruntime==1.32.0" "tokenizers==0.23.3" "numpy>=2,<3"
+      - run: python exe/fetch_model.py
       - run: python -m PyInstaller --noconfirm exe/askdb.spec
       - run: python exe/make_zip.py
       - name: Smoke test the built executable

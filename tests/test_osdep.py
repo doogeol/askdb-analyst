@@ -311,7 +311,7 @@ def test_the_port_cannot_be_taken_over_on_windows(windows, monkeypatch):
 
 def test_a_long_path_is_explained_on_windows(windows):
     assert "긴 경로" in osdep.describe(FileNotFoundError(), Path("C:/" + "a/" * 140))
-    assert osdep.describe(ValueError("x"), Path("C:/a")) == "읽기 실패: ValueError: x"
+    assert osdep.describe(ValueError("x"), Path("C:/a")) == "읽다가 오류: ValueError: x"
 
 
 def test_only_osdep_asks_what_the_system_is():

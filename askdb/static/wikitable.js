@@ -243,6 +243,23 @@ export function tooBig() {
 }
 
 // config: {rows, align, onApply({rows, align})}. `적용` is one change for the editor's history.
+// Where a plain arrow goes from the cell at `row`, `col`: {row, col, caret}, {leave: "up" | "down", caret} past an
+// edge of the table, or null when the key is the text's own. `start`..`end` is the selection in `length` characters;
+// `top`, `bottom`: the caret is on the first, the last line as drawn.
+export function arrowStep(key, { row, col, rows, cols, start, end, length, top = true, bottom = true }) {
+  const back = key === "ArrowUp" || key === "ArrowLeft", caret = back ? "end" : "start";
+  let next;
+  if (key === "ArrowUp" || key === "ArrowDown") {
+    if (!(back ? top : bottom)) return null;
+    next = (row + (back ? -1 : 1)) * cols + col;
+  } else if (key === "ArrowLeft" || key === "ArrowRight") {
+    if (start !== end || start !== (back ? 0 : length)) return null;
+    next = row * cols + col + (back ? -1 : 1);
+  } else return null;
+  if (next < 0 || next >= rows * cols) return { leave: back ? "up" : "down", caret };
+  return { row: Math.floor(next / cols), col: next % cols, caret };
+}
+
 export function openTableDialog({ rows: given, align: aligned, at: start = { r: 0, c: 0 }, onApply }) {
   // a row longer than the head widens the grid: every cell is shown, and `적용` writes every one
   const width = Math.max(aligned.length, ...given.map((row) => row.length));
@@ -300,7 +317,18 @@ export function openTableDialog({ rows: given, align: aligned, at: start = { r: 
 
   function onKey(e, r, c) {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    const box = e.target;
+    const step = arrowStep(e.key, { row: r, col: c, rows: rows.length, cols: cols(), start: box.selectionStart,
+      end: box.selectionEnd, length: box.value.length });
+    if (step && !step.leave) {   // past an edge the key stays the field's own
+      e.preventDefault();
+      focusCell(step.row, step.col);
+      const to = holder.querySelector(`input[data-r="${step.row}"][data-c="${step.col}"]`);
+      const at = step.caret === "start" ? 0 : to.value.length;
+      to.setSelectionRange(at, at);
+    }
+    if (e.key !== "Enter") return;
     e.preventDefault();
     if (r + 1 < rows.length) focusCell(r + 1, c);
     else if (rows.length < MAX_ROWS) { rows.push(blankRow()); at = { r: r + 1, c }; paint(at); }
@@ -328,7 +356,7 @@ export function openTableDialog({ rows: given, align: aligned, at: start = { r: 
   const dialog = openDialog({
     title: "표 편집",
     wide: true,
-    body: [h("p", { class: "help" }, `${MAX_ROWS}행 ${MAX_COLS}열까지 여기서 고칩니다. 첫 줄은 머리글입니다. Tab으로 칸을 옮기고 Enter로 아래 칸으로 갑니다.`),
+    body: [h("p", { class: "help" }, `${MAX_ROWS}행 ${MAX_COLS}열까지 여기서 고칩니다. 첫 줄은 머리글입니다. Tab과 화살표로 칸을 옮기고 Enter로 아래 칸으로 갑니다.`),
       bar, holder],
     footer: [btn("취소", () => dialog.close()), apply],
     onSubmit: () => {

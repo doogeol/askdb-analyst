@@ -5,6 +5,7 @@ HTML, robots.txt and the cache is here. URLs, DNS answers, headers and pages are
 """
 from __future__ import annotations
 
+import base64
 import codecs
 import contextlib
 import contextvars
@@ -20,6 +21,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+import urllib.request
 import zlib
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -30,7 +32,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, unquote_plus, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from . import __version__, osdep
+from . import __version__, netconf, osdep, winproxy
 from .ingest import decode_text, item_reporter, redact, sensitive_column
 
 DELAY, TIMEOUT, RESPONSE_TIME, CRAWL_TIME = 1.0, 10, 30, 900  # seconds
@@ -54,6 +56,7 @@ JS_ONLY = "JavaScript로 그리는 페이지(본문 없음)"
 WHOLE = "(사이트 전체)"
 COLUMNS = ["url", "path", "title", "fetched_at", "state"]
 _TLS: contextvars.ContextVar = contextvars.ContextVar("askdb_tls", default=None)
+_PROXY: contextvars.ContextVar = contextvars.ContextVar("askdb_proxy", default=None)  # settings being tried
 
 
 def normalize(url: str) -> str:
@@ -155,14 +158,131 @@ def _judge(host: str, port: int) -> tuple[list[str], str | None]:
     return ips, private
 
 
-def probe(host: str, port: int) -> str:
-    return "private" if _judge(host, port)[1] else "public"
+class ProxyError(OSError):
+    """The failure was at the proxy. The text names its host and port, never its credentials."""
 
 
-def addresses(host: str, port: int, network: str) -> list[str]:
+@dataclass
+class Proxy:
+    host: str
+    port: int
+    auth: str | None = field(default=None, repr=False)  # Proxy-Authorization value
+
+    @property
+    def shown(self) -> str:
+        return f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
+
+    def headers(self) -> dict:
+        return {"Proxy-Authorization": self.auth} if self.auth else {}
+
+
+NO_NTLM = "NTLM·Kerberos(Negotiate) 프록시 인증은 지원하지 않습니다"
+PROXY_HINT = " (바깥 접속에 프록시가 필요한 회사라면 설정 › 네트워크에 적거나 HTTPS_PROXY 를 설정하세요)"
+
+
+def _loopback(host: str) -> bool:
+    name = host.rstrip(".")
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        ip = ip_address(name.split("%")[0])
+    except ValueError:
+        return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def proxy_for(scheme: str, host: str, port: int) -> Proxy | None:
+    """The proxy for this address: the one typed in 설정 › 네트워크, else (자동) what the HTTP(S)_PROXY
+    variables or the Windows/macOS system settings name. PAC scripts are not evaluated. Loopback never
+    goes through a proxy."""
+    config = _PROXY.get() or netconf.current()
+    if config["mode"] == "off" or _loopback(host):
+        return None
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if netconf.bypassed(host, port, config["no_proxy"]):
+        return None
+    manual = config["mode"] == "manual"
+    if manual:
+        value = config["address"]
+    else:
+        value = winproxy.lookup(scheme, host, port)[0]  # Windows: what a PAC script or 자동 검색 says
+        if value is None:
+            value = (urllib.request.getproxies().get(scheme) or "").strip()
+            if value and urllib.request.proxy_bypass(target):
+                return None
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value if "://" in value else "http://" + value)
+        kind, name, number = parts.scheme.lower(), parts.hostname, parts.port or 80
+        user, password = parts.username, parts.password
+        if "@" in parts.path + parts.query + parts.fragment:  # an unencoded / ? # in a password:
+            raise ValueError  # the "host" would be a piece of it
+    except ValueError:  # the value may hold a password: never quote it
+        kind, name = "", None
+    # "https://" is what people and old Windows settings write for an ordinary HTTP proxy
+    if kind not in ("http", "https") or not name or not re.fullmatch(r"[\w.:-]+", name):
+        raise ProxyError("프록시 설정을 읽을 수 없습니다. HTTP(S)_PROXY 는 http://호스트:포트 형식이어야 "
+                         "합니다(SOCKS 는 지원하지 않습니다)")
+    pair = config["userpass"] if manual else None
+    if not manual and user is not None:
+        pair = f"{unquote(user)}:{unquote(password or '')}"
+    auth = "Basic " + base64.b64encode(pair.encode()).decode() if pair else None
+    return Proxy(name, number, auth)
+
+
+def _no_proxy_hint(scheme: str, host: str, port: int) -> str:
+    """What to add to a failure of a direct connection."""
+    config = _PROXY.get() or netconf.current()
+    if config["mode"] != "auto":
+        return ""
+    note = winproxy.lookup(scheme, host, port)[1]
+    return f" ({note})" if note else PROXY_HINT
+
+
+@contextlib.contextmanager
+def direct_only(wanted: bool):
+    """A source registered without "Windows 프록시 설정 사용": no proxy at all while this is open."""
+    token = _PROXY.set({**netconf.defaults(), "mode": "off", "userpass": None}) if wanted else None
+    try:
+        yield
+    finally:
+        if token:
+            _PROXY.reset(token)
+
+
+def _refused(proxy: Proxy, status: int) -> ProxyError:
+    if status == 407:
+        return ProxyError(f"프록시 {proxy.shown} 가 인증을 요구하거나 거절했습니다 (407). "
+                          f"설정 › 네트워크에 아이디·비밀번호를 적으세요(자동이면 HTTPS_PROXY=http://아이디:비밀번호@호스트:포트). "
+                          f"Basic 인증만 쓸 수 있고 "
+                          f"{NO_NTLM}")
+    return ProxyError(f"프록시 {proxy.shown} 가 연결을 거부했습니다 (HTTP {status})")
+
+
+def probe(host: str, port: int, scheme: str = "https") -> str:
+    try:
+        return "private" if _judge(host, port)[1] else "public"
+    except Unresolvable as exc:  # behind a proxy this computer may not resolve outside names
+        if proxy_for(scheme, host, port) is None:
+            raise Unresolvable(f"{exc}{_no_proxy_hint(scheme, host, port)}") from None
+        addresses(host, port, "public", proxied=True)
+        return "public"
+
+
+def addresses(host: str, port: int, network: str, proxied: bool = False) -> list[str]:
     """Every address a request may connect to. The ONLY place that judges addresses.
-    Policy changes (e.g. an allowlist) belong here and nowhere else."""
-    ips, private = _judge(host, port)
+    Policy changes (e.g. an allowlist) belong here and nowhere else.
+    `proxied`: the proxy resolves and connects, so this only refuses what can be seen here,
+    and a name that does not resolve here gives [] instead of an outage."""
+    try:
+        ips, private = _judge(host, port)
+    except Unresolvable:
+        if not proxied:
+            raise
+        if re.fullmatch(r"0x[0-9a-f]*|\d+", host.rstrip(".").rsplit(".", 1)[-1]):  # an IP in disguise
+            raise RuntimeError(f"연결하지 않는 주소입니다: {host}") from None
+        return []
     if private and network != "private":
         raise RuntimeError(f"{host} 는 공개 주소로 등록됐는데 내부 주소({private})로 바뀌었습니다. "
                            "의도한 변경이면 이 자료를 지우고 다시 추가하세요.")
@@ -228,6 +348,45 @@ class Pinned(http.client.HTTPConnection):
             raise
 
 
+class Tunneled(Pinned):
+    """Through the proxy: CONNECT for https (TLS to the real name inside), else a plain request."""
+
+    def __init__(self, host: str, port: int, proxy: Proxy, context: ssl.SSLContext | None):
+        super().__init__(host, port, "", context)
+        self.proxy = proxy
+
+    def connect(self) -> None:
+        try:
+            sock = socket.create_connection((self.proxy.host, self.proxy.port), TIMEOUT)
+        except OSError as exc:
+            raise ProxyError(f"프록시 {self.proxy.shown} 에 연결하지 못했습니다 "
+                             f"({type(exc).__name__})") from None
+        try:
+            if self.context:
+                self._connect_tunnel(sock)
+                sock = self.context.wrap_socket(sock, server_hostname=self.host)
+            self.sock = sock
+        except BaseException:
+            sock.close()
+            raise
+
+    def _connect_tunnel(self, sock: socket.socket) -> None:
+        name = f"[{self.host}]" if ":" in self.host else self.host
+        lines = [f"CONNECT {name}:{self.port} HTTP/1.1", f"Host: {name}:{self.port}",
+                 f"User-Agent: askdb/{__version__} (site crawler)",
+                 *(f"{k}: {v}" for k, v in self.proxy.headers().items())]
+        try:
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            with http.client.HTTPResponse(sock, method="CONNECT") as reply:
+                reply.begin()
+                status = reply.status
+        except (OSError, http.client.HTTPException) as exc:
+            raise ProxyError(f"프록시 {self.proxy.shown} 가 응답하지 않습니다 "
+                             f"({type(exc).__name__})") from None
+        if status != 200:
+            raise _refused(self.proxy, status)
+
+
 def _abort(sock: socket.socket) -> None:
     with contextlib.suppress(OSError):  # unblocks a read that a trickling server keeps alive
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
@@ -239,25 +398,38 @@ def fetch(url: str, network: str, deadline: float) -> Response:
     https = parts.scheme == "https"
     host, port = parts.hostname, parts.port or (443 if https else 80)
     context = (_TLS.get() or tls_context()) if https else None
-    error: OSError | None = None
-    for ip in addresses(host, port, network):
-        connection = Pinned(host, port, ip, context)
-        try:
-            connection.connect()
-            break
-        except OSError as exc:
-            error = exc
+    # a site registered as internal is always fetched directly
+    proxy = proxy_for(parts.scheme, host, port) if network == "public" else None
+    if proxy:
+        addresses(host, port, network, proxied=True)
+        connection = Tunneled(host, port, proxy, context)
+        connection.connect()
     else:
-        raise error
+        error: OSError | None = None
+        for ip in addresses(host, port, network):
+            connection = Pinned(host, port, ip, context)
+            try:
+                connection.connect()
+                break
+            except OSError as exc:
+                error = exc
+        else:
+            raise error
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    extra = {}
+    if proxy and not https:  # a proxy takes the whole address
+        target, extra = f"http://{parts.netloc}{target}", proxy.headers()
     watchdog = threading.Timer(max(deadline - time.monotonic(), 0.1), _abort, [connection.sock])
     watchdog.daemon = True
     watchdog.start()
     try:
-        connection.request("GET", parts.path + (f"?{parts.query}" if parts.query else ""), headers={
+        connection.request("GET", target, headers={
             "User-Agent": f"askdb/{__version__} (site crawler)",
-            "Accept-Encoding": "gzip", "Connection": "close"})
+            "Accept-Encoding": "gzip", "Connection": "close", **extra})
         with connection.getresponse() as raw:
             ctype = (raw.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if proxy and not https and raw.status == 407:
+                raise _refused(proxy, 407)
             if raw.status != 200:
                 return Response(raw.status, raw.headers, ctype, b"")
             if ctype not in PAGE_TYPES and parts.path != "/robots.txt":
@@ -428,6 +600,14 @@ def extract(html: str, base: str) -> Extracted:
     return doc
 
 
+def converted(path, root=None, **kw):
+    """A local page that a PDF converter wrote (pdf2htmlEX, poppler, Acrobat, Word, MHTML ...), read like
+    the PDF: htmlpdf.Result, or None for an ordinary page. The entry point of docs/design-spec-images.md §1."""
+    from . import htmlpdf
+
+    return htmlpdf.read(path, root, **kw)
+
+
 def _decode(body: bytes, charset: str | None) -> tuple[str, str | None]:
     """BOM, HTTP charset, <meta> charset, then the same guess as for local files."""
     bom = body.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
@@ -536,6 +716,7 @@ class _Crawl:
 
     def __init__(self, url: str, network: str, max_pages: int = 1, exclude=()):
         self.start, self.network, self.exclude = url, network, list(exclude or [])
+        self.via = ""
         self.origin = _origin(url)
         self.robots = Robots()
         self.robots.parse([])
@@ -569,19 +750,33 @@ class _Crawl:
         if wait > 0:
             time.sleep(wait)
         self.last = time.monotonic()
+        via, hint = "", ""
         try:
+            if self.network == "public":
+                parts = urlsplit(url)
+                proxy = proxy_for(parts.scheme, parts.hostname,
+                                  parts.port or (443 if parts.scheme == "https" else 80))
+                if proxy:
+                    via = f" (프록시 {proxy.shown} 경유)"
+                else:
+                    hint = _no_proxy_hint(parts.scheme, parts.hostname,
+                                          parts.port or (443 if parts.scheme == "https" else 80))
             response = fetch(url, self.network, min(self.end, self.last + RESPONSE_TIME))
         except ssl.SSLCertVerificationError as exc:
             raise Failed(f"인증서를 확인할 수 없습니다: {exc.verify_message} "
-                         "(사내 인증서라면 README 6절 참고)", transient=True) from None
+                         f"(사내 인증서라면 README 6절 참고){via}", transient=True) from None
+        except ProxyError as exc:  # every other page would fail the same way
+            raise Failed(str(exc), transient=True, stop=True) from None
         except TimeoutError:
-            raise Failed("시간 초과", transient=True) from None
+            raise Failed(f"시간 초과{via or hint}", transient=True) from None
         except Unresolvable as exc:  # an outage: the previous copy stays usable
             raise Failed(str(exc), transient=True, stop=True) from None
         except RuntimeError as exc:  # refused address
             raise Failed(str(exc), transient=True, stop=True, refused=True) from None
         except (OSError, http.client.HTTPException) as exc:
-            raise Failed(f"네트워크 오류: {type(exc).__name__}", transient=True) from None
+            raise Failed(f"네트워크 오류: {type(exc).__name__}{via or hint}", transient=True) from None
+        if via and response.status >= 400:  # the proxy or the site may have said this
+            self.via = via
         self.bytes += len(response.body or b"")
         return response
 
@@ -617,7 +812,7 @@ class _Crawl:
             if status in (401, 403):
                 raise Failed(f"robots.txt 접근이 거부되어 수집하지 않습니다 (HTTP {status})")
             if status != 200 and (status == 429 or not 400 <= status < 500):
-                raise Failed(f"HTTP {status}")
+                raise Failed(f"HTTP {status}{self.via}")
             if status == 200 and len(response.body or b"") > MAX_ROBOTS:
                 raise Failed("크기 초과")
         except Failed as exc:
@@ -653,7 +848,7 @@ class _Crawl:
             raise Failed(f"지원하지 않는 형식: {response.ctype[:60] or '없음'}", definite=True)
         if status in (401, 403):
             raise Failed(f"로그인이 필요하거나 접근이 거부된 페이지입니다 (HTTP {status})")
-        raise Failed(f"HTTP {status}", definite=status in (404, 410),
+        raise Failed(f"HTTP {status}{'' if status in (404, 410) else self.via}", definite=status in (404, 410),
                      transient=status == 429 or status >= 500, stop=status == 429)
 
 
@@ -780,7 +975,7 @@ def crawl(source: dict, target: Path, progress=None, report=None) -> None:
         _replace(old, target)
     previous = _previous(target)
     network = "private" if source.get("network") == "private" else "public"
-    with _trust(url):
+    with _trust(url), direct_only(source.get("proxy") is False):
         job = _Crawl(url, network, max_pages, source.get("exclude"))
         try:
             job.load_robots()

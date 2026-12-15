@@ -2,6 +2,7 @@
 // The tree is updated row by row, never rebuilt, so that a poll cannot take away the keyboard
 // position, a rename that is being typed, a drag or a running spinner.
 import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
+import { openChatShare } from "./wikishare.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -284,6 +285,7 @@ function nodeItems(m, node, key) {
     "sep", rename,
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },
     move,
+    { label: "공유…", icon: "export", onSelect: () => openChatShare(app, id) },
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },
     app.hasExcel() && { label: "엑셀로 내보내기", icon: "export", onSelect: () => downloadFrom(app.excelUrl(id), "askdb.xlsx") },
     "sep", erase,

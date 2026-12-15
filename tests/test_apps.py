@@ -121,7 +121,7 @@ def test_claude_arguments(tmp_path):
         "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
         "--mcp-config", str(tmp_path / "mcp.json"), "--tools", "", "--disallowedTools", "Bash", "Edit", "Write",
         "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "--allowedTools", "mcp__askdb__run_sql",
-        "mcp__askdb__report", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        "mcp__askdb__report", "mcp__askdb__read_web", "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]
     assert not any("{" in a for a in argv) and "--dangerously-skip-permissions" not in argv
     assert json.loads(files[tmp_path / "mcp.json"]) == {
@@ -141,7 +141,7 @@ def test_claude_login_kinds(code, report, kind):
     assert cli_claude.parse_login(code, report if isinstance(report, str) else json.dumps(report)) == kind
 
 
-GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "EndConversation"],
+GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "EndConversation"],
         "mcp_servers": [{"name": "askdb", "status": "connected"}], "plugins": [], "permissionMode": "dontAsk"}
 
 
@@ -168,7 +168,7 @@ def test_codex_arguments(tmp_path):
         "skills.bundled.enabled": "false", "skills.include_instructions": "false", "agents.enabled": "false",
         "mcp_servers.askdb.command": '"py"',
         "mcp_servers.askdb.args": '["-m", "askdb"]', "mcp_servers.askdb.required": "true",
-        "mcp_servers.askdb.enabled_tools": '["run_sql", "report"]',
+        "mcp_servers.askdb.enabled_tools": '["run_sql", "report", "read_web"]',
         "mcp_servers.askdb.default_tools_approval_mode": '"approve"',
         "mcp_servers.askdb.startup_timeout_sec": "30", "mcp_servers.askdb.tool_timeout_sec": "600",
         "model_reasoning_effort": '"low"', "model_catalog_json": json.dumps(str(tmp_path / "models.json"))}
@@ -272,7 +272,7 @@ def captured(tools=OFFERED, extra=(), flat=False, header=None, **change):
     """The two requests of the check, in the shape codex-cli 0.174.0-alpha.17 sent them to a stand-in:
     tools in an `additional_tools` item (gpt-6 models) or in `tools` (gpt-5.5), then the outputs."""
     function = lambda name: {"type": "function", "name": name, "description": "", "parameters": {}}
-    ours = {"type": "namespace", "name": "mcp__askdb", "tools": [function("run_sql"), function("report")]}
+    ours = {"type": "namespace", "name": "mcp__askdb", "tools": [function("run_sql"), function("report"), function("read_web")]}
     listed = [function(n) for n in tools]
     offered = ([*listed, ours] if flat else [{"type": "namespace", "name": "functions", "tools": listed}, ours])
     offered += extra
@@ -712,11 +712,11 @@ def test_only_work_a_person_clicked(app, shop, monkeypatch):
     app.log.unlink()
     for call in (backends.ask_cli(shop, "금액은?", [], app.choice()),
                  backends.complete(app.choice(), "써 주세요.\n보고", shop.root)):
-        with pytest.raises(backends.BackendError, match="예약 실행"):
+        with pytest.raises(backends.BackendError, match="일괄 실행과 터미널 실행"):
             asyncio.run(call)
-    with pytest.raises(backends.BackendError, match="일괄"):
+    with pytest.raises(backends.BackendError, match="더 넓게 쓰기"):
         asyncio.run(wiki_build.build(shop, app.choice(), {}))
-    with pytest.raises(SystemExit, match="일괄 실행"):
+    with pytest.raises(SystemExit, match="더 넓게 쓰기"):
         evals.run(shop)
     assert app.runs() == []
 

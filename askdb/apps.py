@@ -27,10 +27,14 @@ NOT_READY = "앱 연결을 지금 쓸 수 없습니다. 설정 › AI 연결에�
 SERVER_EDITION = "서버판에서는 앱 연결을 쓸 수 없습니다. 각자 자신의 PC에서 사용하세요."
 LOCKED = "이 PC에서는 앱 연결이 꺼져 있습니다 (ASKDB_EXTERNAL_APPS=off)."
 NO_DESKTOP = "화면이 있는 본인 PC에서만 쓸 수 있습니다. 원격 접속이나 서비스로 실행한 askdb에서는 쓰지 않습니다."
-NETWORK_HOME = "이 앱의 설정 폴더가 네트워크 드라이브에 있어 사용할 수 없습니다. 본인 PC의 계정만 씁니다."
+NETWORK_HOME = ("이 앱의 설정 폴더가 네트워크 드라이브에 있어 사용할 수 없습니다. 본인 PC의 계정만 씁니다. "
+                "해결: 앱의 설정 폴더를 이 PC의 로컬 디스크로 옮기세요(위치는 설정 › AI 연결에 나옵니다).")
 INJECTED = ("이 연결은 본인이 직접 로그인한 계정으로만 씁니다. 환경 변수 {name}이(가) 설정되어 있어 "
-            "사용할 수 없습니다.")
-UNATTENDED = "앱 연결은 화면에서 직접 누른 질문과 AI 작업에만 씁니다. 예약 실행과 일괄 실행에는 쓸 수 없습니다."
+            "사용할 수 없습니다. 해결: 이 변수를 지우고(Windows: 시스템 › 환경 변수, 또는 askdb를 실행한 터미널) "
+            "askdb를 다시 시작하세요. Claude Code 안에서 askdb를 실행했다면 일반 터미널이나 바로 가기로 실행하세요.")
+UNATTENDED = ("앱 연결은 화면에서 직접 누른 질문과 AI 작업에만 씁니다. 일괄 실행과 터미널 실행은 설정 › AI 연결 › "
+              "'더 넓게 쓰기'에서 기능별로 켠 경우에만 씁니다.")
+LOGGED_OUT = "앱의 로그인이 풀렸습니다. 터미널에서 다시 로그인한 뒤 설정 › AI 연결에서 ‘다시 확인’을 누르세요."
 NO_CONSENT = "설정 › AI 연결에서 데이터 전송에 동의해야 사용할 수 있습니다."
 POLICY_FILE = "external-apps-off.txt"  # beside the packaged program: its presence switches the feature off
 BOXES = (("own", "이 계정은 내 계정이며 다른 사람과 함께 쓰지 않습니다."),
@@ -41,7 +45,9 @@ LOGIN_WORDS = {"plan": "개인 요금제 계정", "org": "조직 계정", "api_k
 PERSONAL_WARNING = "개인 요금제 계정입니다. 회사 데이터 전송이 허용되는지 확인하세요."
 
 _server = False  # set once by a process that serves people who are not at this PC
-_clicked: contextvars.ContextVar[bool] = contextvars.ContextVar("askdb_clicked", default=False)
+# What the work in this context is for: "click" (a person just asked, on the screen), or one of the wider
+# uses of app_usage.FEATURES that the person switched on; None: nothing that may use an app connection.
+_purpose: contextvars.ContextVar[str | None] = contextvars.ContextVar("askdb_app_purpose", default=None)
 
 
 def server_edition(on: bool = True) -> None:
@@ -59,17 +65,26 @@ def unavailable() -> str | None:
 
 
 @contextlib.contextmanager
-def clicked():
-    """Marks the work inside as asked for by a person just now; tasks started inside inherit it."""
-    token = _clicked.set(True)
+def purpose(name: str):
+    """Marks what the work inside is for; tasks started inside inherit it."""
+    token = _purpose.set(name)
     try:
         yield
     finally:
-        _clicked.reset(token)
+        _purpose.reset(token)
+
+
+def clicked():
+    """Marks the work inside as asked for by a person just now."""
+    return purpose("click")
 
 
 def attended() -> bool:
-    return _clicked.get()
+    return _purpose.get() == "click"
+
+
+def current_purpose() -> str | None:
+    return _purpose.get()
 
 
 def injected(adapter) -> str | None:
@@ -87,13 +102,25 @@ def refusal(adapter) -> str | None:
         return INJECTED.format(name=name)
     if not osdep.has_display() or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return NO_DESKTOP
-    return NETWORK_HOME if osdep.volume_kind(Path(adapter.home())) == "remote" else None
+    if osdep.volume_kind(Path(adapter.home())) == "remote":
+        return NETWORK_HOME
+    managed = getattr(adapter, "managed_problem", None)
+    return managed() if managed else None
 
 
 # --- settings ---------------------------------------------------------------------------------
 
 def defaults() -> dict:
-    return {"model": None, "effort": None, "consent": None}
+    return {"model": None, "effort": None, "consent": None, "bin": None}
+
+
+def check_bin(value) -> str | None:
+    """The executable the person named: an absolute path (checked further when it is set)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and len(value) <= 1000 and not re.search(r"[\x00-\x1f]", value) and os.path.isabs(value):
+        return value
+    raise ValueError("실행 파일 경로는 전체 경로(예: C:\\Users\\…\\claude.exe)여야 합니다.")
 
 
 def check_model(value) -> str | None:
@@ -121,7 +148,7 @@ def check_consent(value) -> dict | None:
 
 def check_section(adapter, data: dict) -> dict:
     return {"model": check_model(data.get("model")), "effort": check_effort(adapter, data.get("effort")),
-            "consent": check_consent(data.get("consent"))}
+            "consent": check_consent(data.get("consent")), "bin": check_bin(data.get("bin"))}
 
 
 def load_section(adapter, data) -> dict:
@@ -132,6 +159,8 @@ def load_section(adapter, data) -> dict:
     with contextlib.suppress(ValueError):
         out["effort"] = check_effort(adapter, data.get("effort"))
     out["consent"] = check_consent(data.get("consent"))
+    with contextlib.suppress(ValueError):
+        out["bin"] = check_bin(data.get("bin"))
     return out
 
 

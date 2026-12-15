@@ -236,7 +236,8 @@ def routes(ctx) -> list:
             limit = int(request.query_params.get("limit", wiki_links.MAX_RESULTS))
         except ValueError:
             raise ctx.ApiError(400, "limit: 정수여야 합니다.") from None
-        return await ctx.blocking(wiki_links.search, project, q, limit)
+        found = await ctx.blocking(wiki_links.search, project, q, limit)
+        return await ctx.blocking(wiki_links.by_meaning, project, q, found)
 
     @ctx.api
     async def draft_show(request):

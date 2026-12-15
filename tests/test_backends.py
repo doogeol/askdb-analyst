@@ -140,7 +140,7 @@ def test_adapter_parsing():
     assert layer["mcp"]["servers"]["askdb"] == {"type": "local", "command": ["py", "x"], "disabled": False}
     assert layer["mcp"]["servers"]["mine"]["disabled"] is True and set(layer["mcp"]["servers"]) == {"askdb", "mine"}
     assert [(r["action"], r["effect"]) for r in layer["permissions"]] == [
-        ("*", "deny"), ("askdb_run_sql", "allow"), ("askdb_report", "allow")]
+        ("*", "deny"), ("askdb_run_sql", "allow"), ("askdb_report", "allow"), ("askdb_read_web", "allow")]
     assert all(r["resource"] == "*" for r in layer["permissions"])
     assert layer["update"] == "disable" and layer["share"] == "disabled" and "autoupdate" not in layer
 
@@ -750,7 +750,7 @@ def test_the_prompts_ask_for_markdown(fake_cli, shop):
     assert agent.FORMAT in agent.SYSTEM and agent.FORMAT in agent.SYSTEM_CLI and agent.FORMAT in textmode.RULES
     assert '{"answer": "## 요약\\n- 한국어 요약"' in textmode.RULES and "반드시 json 블록" in textmode.RULES
     described = agent.REPORT_TOOL["input_schema"]["properties"]["answer"]["description"]
-    assert described == "사용자에게 보여 줄 한국어 답 (Markdown)"
+    assert described.startswith("사용자에게 보여 줄 한국어 답 (Markdown)") and "충분히 설명한다" in described
     tools = asyncio.run(mcp_server.build_server(shop, Path("unused")).list_tools())
     assert described in next(t.description for t in tools if t.name == "report")
     assert prove()["ok"]

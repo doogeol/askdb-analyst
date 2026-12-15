@@ -10,6 +10,8 @@
 // never leaks numbers into the next. A section() call without a matching state sees no markers.
 import { h, btn, icon, num, dataTable, summary } from "./ui.js";
 import * as files from "./files.js";
+// A snippet only 의미 검색 found: no word of the question is in it (설정 › 검색).
+export const MEANING_TITLE = "질문과 같은 단어는 없지만 뜻이 비슷해서 찾은 자료입니다.";
 
 const SHOWN_LINES = 6, SHOWN_ROWS = 5, SHOWN_COLUMNS = 6, KEPT_STATES = 100, OPEN_FIRST = 3;
 const TITLE_CHARS = 120;
@@ -251,12 +253,13 @@ function itemNode(entry, item, { number, folded }) {
     : h("button", { type: "button", class: "cite-name", "data-key": opener, "aria-label": action.aria,
       "aria-haspopup": action.popup || null, onclick: action.run },
     item.source === "wiki" ? `위키 · ${wikiPage(item)}` : `${item.source}/${item.path}`);
-  const where = !sql && item.source !== "wiki" ? rangeText(span(item)) : "";
+  const where = !sql && item.source !== "wiki" ? [item.spec, rangeText(span(item))].filter(Boolean).join(" · ") : "";
   const node = h("li", { class: "cite-item", "data-key": key, "data-kind": kind.code ? "code" : sql ? "sql" : "doc", tabindex: "-1" },
     number === null ? h("span", { class: "cite-no", "aria-hidden": "true" }, "–")
       : h("span", { class: "cite-no" }, h("span", { class: "sr" }, "근거 "), String(number)),
     h("span", { class: "cite-kind" }, icon(kind.glyph, "s14"), kind.word),
-    h("div", { class: "cite-main" }, name, where && h("span", { class: "cite-loc" }, where)),
+    h("div", { class: "cite-main" }, name, where && h("span", { class: "cite-loc" }, where),
+      item.by === "meaning" && h("span", { class: "by-meaning", title: MEANING_TITLE }, "뜻으로 찾음")),
     sql && entry.result && h("span", { class: "cite-meta" }, `${total(entry.result)}행`),
     body,
     // The SQL of a query result is in the 근거 panel; the row does not offer it a second time.

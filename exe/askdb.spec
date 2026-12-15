@@ -1,7 +1,9 @@
 # One-folder build: python -m PyInstaller --noconfirm exe/askdb.spec  (output: dist/askdb)
 # With the `desktop` extra installed, Windows and macOS also get `askdb-app`, the windowed desktop app
 # (macOS: dist/askdb.app too). The Linux server build leaves it out.
+import importlib.metadata
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -33,6 +35,25 @@ hiddenimports = ["_duckdb", "olefile", "anyio._backends._asyncio", *submodules("
                  # Decks: charts embed a workbook (xlsxwriter); lxml loads _elementpath from C.
                  *submodules("pptx"), *submodules("xlsxwriter"), "lxml._elementpath"]
 
+# 의미 검색: the model folder (exe/fetch_model.py puts it in models/, or ASKDB_MODEL_DIR names it) and the
+# runtime that reads it. Without the folder the build is as before and the app searches by words only.
+MODEL = Path(os.environ.get("ASKDB_MODEL_DIR") or ROOT / "models" / "multilingual-e5-small")
+if (MODEL / "model.onnx").is_file():
+    for package in ("onnxruntime", "tokenizers", "numpy"):  # a model the app cannot run is not shipped
+        if importlib.util.find_spec(package) is None:
+            raise SystemExit(f"{MODEL} is there but {package} is not installed")
+    datas += [(str(MODEL / name), "models/multilingual-e5-small") for name in ("model.onnx", "tokenizer.json", "LICENSE.txt")]
+    hiddenimports += ["onnxruntime", "tokenizers", "numpy"]
+# Outlook data files: libpff-python's one extension module (libpff is linked into it). LGPL: it stays a
+# file of its own in _internal, so it can be replaced, and its licence texts go beside it.
+if importlib.util.find_spec("pypff") is None:
+    raise SystemExit("libpff-python is not installed: pip install --only-binary libpff-python '.[mail]'")
+hiddenimports += ["pypff"]
+datas += copy_metadata("libpff-python")
+LIBPFF = Path(importlib.util.find_spec("pypff").origin).parent / f"libpff_python-{importlib.metadata.version('libpff-python')}.dist-info"
+datas += [(str(LIBPFF / "licenses" / name), "licenses/libpff-python") for name in ("COPYING", "COPYING.LESSER")]
+datas += [(str(ROOT / "askdb" / "NOTICE-libpff.txt"), "licenses/libpff-python"), (str(ROOT / "askdb" / "NOTICE-libpff.txt"), "askdb")]
+
 if sys.platform == "win32":  # zoneinfo finds its zones in the tzdata package
     datas += collect_data_files("tzdata")
     hiddenimports += submodules("tzdata")
@@ -47,7 +68,9 @@ if DESKTOP:  # pywebview's own hook brings its scripts and the WebView2 loader D
         hiddenimports += ["webview.platforms.cocoa"]
 
 a = Analysis([str(ROOT / "exe" / "entry.py")], pathex=[str(ROOT)], datas=datas,
-             hiddenimports=hiddenimports, excludes=["tkinter", "pytest"])
+             # huggingface_hub would only download models: the app never does. _build: a build script the
+             # libpff-python wheel installs.
+             hiddenimports=hiddenimports, excludes=["tkinter", "pytest", "huggingface_hub", "_build"])
 pyz = PYZ(a.pure)
 # No UPX: antivirus programs flag packed executables.
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="askdb", console=True, upx=False)

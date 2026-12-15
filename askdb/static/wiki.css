@@ -230,6 +230,42 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wk-diagram-view img{display:block;max-width:100%;height:auto}
 .wk-diagram [hidden]{display:none}
 .wk-diagram-help{max-height:56vh}
+/* the box diagram (```diagram): layers of boxes, arrows drawn in an SVG under them; colours are the theme's tokens */
+.wk-diagram.bx{align-items:stretch}
+.wk-diagram.bx>:not(.bx-view):not(.md-code):not(pre):not(.codebox){align-self:flex-start}
+.bx-title{font:var(--f-title);color:var(--ink)}
+.bx-view{max-width:100%;overflow:auto;-webkit-overflow-scrolling:touch}
+.bx-stage{position:relative;display:flex;flex-direction:column;gap:40px;padding:var(--sp-1) var(--sp-1) var(--sp-2);min-width:min-content}
+.bx-lines{position:absolute;left:0;top:0;overflow:visible;pointer-events:none;z-index:1}
+.bx-line{fill:none;stroke:var(--line-strong);stroke-width:1.5}
+.bx-head{fill:var(--line-strong);stroke:none}
+.bx-tag{font:var(--f-meta);font-size:12px;fill:var(--ink2);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.bx-layer{position:relative;border-radius:10px}
+.bx-layer.bx-named{border:1px solid var(--line);background:var(--bg-subtle);padding:var(--sp-2)}
+.bx-layer-name{margin:0 0 var(--sp-2);font:var(--f-cap);color:var(--ink2)}
+.bx-row{display:flex;flex-wrap:wrap;justify-content:center;gap:var(--sp-3)}
+.bx-node{position:relative;z-index:2;display:flex;flex-direction:column;gap:2px;min-width:7em;max-width:16em;padding:8px 12px;
+  border:1.5px solid var(--line-strong);border-radius:8px;background:var(--bg-raised);color:var(--ink);text-align:center;
+  font:var(--f-ui);overflow-wrap:anywhere;user-select:text}
+.bx-node:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.bx-label{font-weight:var(--w-med)}
+.bx-note{font:var(--f-meta);color:var(--ink2)}
+.bx-node.bx-c-blue{border-color:var(--info);background:var(--info-soft)}
+.bx-node.bx-c-green{border-color:var(--good);background:var(--good-soft)}
+.bx-node.bx-c-orange{border-color:var(--warn);background:var(--warn-soft)}
+.bx-node.bx-c-red{border-color:var(--crit);background:var(--crit-soft)}
+.bx-node.bx-c-teal{border-color:var(--accent);background:var(--accent-soft)}
+.bx-node.bx-c-purple{border-color:var(--t-k)}
+.bx-node.bx-c-gray{background:var(--bg-sunken)}
+.bx-layer.bx-c-blue{border-color:var(--info)}.bx-layer.bx-c-blue>.bx-layer-name{color:var(--info)}
+.bx-layer.bx-c-green{border-color:var(--good)}.bx-layer.bx-c-green>.bx-layer-name{color:var(--good)}
+.bx-layer.bx-c-orange{border-color:var(--warn)}.bx-layer.bx-c-orange>.bx-layer-name{color:var(--warn)}
+.bx-layer.bx-c-red{border-color:var(--crit)}.bx-layer.bx-c-red>.bx-layer-name{color:var(--crit)}
+.bx-layer.bx-c-teal{border-color:var(--accent)}.bx-layer.bx-c-teal>.bx-layer-name{color:var(--accent)}
+.bx-layer.bx-c-purple{border-color:var(--t-k)}.bx-layer.bx-c-purple>.bx-layer-name{color:var(--t-k)}
+.bx-layer.bx-c-gray{background:var(--bg-sunken)}
+@media (max-width:600px){.bx-stage{gap:32px}.bx-row{gap:var(--sp-2)}.bx-node{min-width:6em;max-width:100%}}
+@media print{.bx-view{overflow:visible}}
 
 /* Comments (design wiki more §5). */
 ::highlight(wk-comment){background:var(--warn-soft);text-decoration:underline;text-decoration-color:var(--warn)}

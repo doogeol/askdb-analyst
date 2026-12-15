@@ -423,8 +423,8 @@ export function createBlocks({ ed, render, onTask }) {
   // --- keys ----------------------------------------------------------------------------------------------
 
   // The block next to the open one that can be typed in as a whole (tables and rules are stepped over).
-  function sibling(up) {
-    let node = ed.field();
+  function sibling(up, from = ed.field()) {
+    let node = from;
     do node = up ? node.previousElementSibling : node.nextElementSibling;
     while (node && (!node.hasAttribute("data-end") || isTable(node) || node.tagName === "HR"));
     return node;
@@ -438,13 +438,31 @@ export function createBlocks({ ed, render, onTask }) {
       if (row + 1 < rows) open(table, { row: row + 1, col }); else leaveWindow();
       return true;
     }
-    if (e.key !== "Tab") return false;
+    if (e.key !== "Tab") return !e.shiftKey && arrowKey(e, stop);
     const next = row * cols + col + (e.shiftKey ? -1 : 1);
     if (next >= 0 && next < rows * cols) {
       stop();
       open(table, { row: Math.floor(next / cols), col: next % cols });
     } else if (next >= 0) { stop(); tableOp("rowBelow", table, { row: rows - 1, col: 0 }); }   // Esc leaves
     else leaveWindow({ focusVisible: true });   // the key then moves on from the table: no trap
+    return true;
+  }
+
+  // Plain arrows in a cell: to the next cell once the caret has nowhere to go in this one, and past the table's edges
+  // to the block above or below. A selection keeps the arrows for itself.
+  function arrowKey(e, stop) {
+    const { table, row, col, rows, cols } = mine;
+    const { selectionStart: start, selectionEnd: end, value } = ed.box;
+    if (start !== end || !e.key.startsWith("Arrow")) return false;
+    const here = ed.pointOf(start), level = (pos) => Math.abs(ed.pointOf(pos).y - here.y) < here.height / 2;
+    const step = tables.arrowStep(e.key, { row, col, rows, cols, start, end, length: value.length,
+      top: level(0), bottom: level(value.length) });
+    if (!step) return false;
+    if (!step.leave) { stop(); open(table, step); return true; }
+    const node = sibling(step.leave === "up", blockAt(table));
+    if (!node) return false;
+    stop();
+    open(lineOf(node), { caret: step.caret });
     return true;
   }
 

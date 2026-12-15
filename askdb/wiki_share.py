@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-from . import md, wiki, wiki_assets, wiki_links
+from . import codecolor, md, wiki, wiki_assets, wiki_links
 from .config import Project
 from .ingest import redact
 
@@ -46,6 +46,7 @@ TAGS = frozenset("h1 h2 h3 h4 h5 h6 p br strong em del code pre blockquote ul ol
                  "div span mark a img".split())
 ATTRIBUTES = {"a": {"href", "rel"}, "img": {"src", "alt", "width"}, "ol": {"start"}}  # and `class`, anywhere
 CLASSES = frozenset({"meta", "foot", "scroll", "head", "left", "gone", "r", "c",
+                     *(f"t-{c}" for c in "kscnftav"), "codenote",
                      *(f"callout {kind}" for kind in CALLOUTS)})
 ADDRESS = re.compile(r"(?:https?://|mailto:)", re.IGNORECASE)
 PICTURE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]*={0,2}")
@@ -103,7 +104,7 @@ hr{border:0;border-top:1px solid var(--line);margin:1.5em 0}
 .meta{margin-top:-.4em}
 .foot{border-top:1px solid var(--line);padding-top:.8rem;margin-top:2.5rem}
 @media print{body{max-width:none;padding:0}.scroll,pre{overflow:visible}pre code{white-space:pre-wrap;overflow-wrap:anywhere}tr,img{break-inside:avoid}}
-"""
+""" + codecolor.CSS
 
 
 class ShareError(wiki.WikiError):
@@ -360,7 +361,8 @@ class _Draw:
             elif kind == "code":  # every fence, html and slides too, is shown as its text
                 text = self.masked(block["text"])
                 extra = "\n" if text.startswith("\n") else ""  # a parser drops the first one after <pre>
-                out.append(f"<pre><code>{extra}{html.escape(text)}</code></pre>")
+                out.append(f"<pre><code>{extra}{codecolor.render(block.get('lang', ''), text)}</code></pre>"
+                           + (f'<p class="codenote">{html.escape(codecolor.note(text))}</p>' if codecolor.note(text) else ""))
             elif kind == "quote":
                 out.append(self.quote(block))
             elif kind == "rule":

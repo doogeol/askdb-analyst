@@ -10,6 +10,7 @@ import datetime as dt
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -19,24 +20,30 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import basis, osdep, repo_publish, reuse, sources, wiki
+from . import (basis, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
+               specversions, wiki)
 from .config import Project
 from .db import LOCKED, TIMEOUT_SECONDS
-from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, load_entries, load_sources, q,
+from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, guarded, load_entries, load_sources, q,
                      reason_counts, signature, source_entries)
 
 MAX_ENUM = 12
 # The document index (tables and `docs.search` in sql/search.sql). One definition for a full
 # build (`after` 0) and for whatever adds chunks to a copy of the warehouse.
+# A spec chunk is also found by its section path and table header (docs.chunk_meta.head, specstore).
 TERMS_SQL = ("INSERT INTO docs.terms SELECT term, chunk_id, count(*) AS tf FROM "
-             "(SELECT chunk_id, unnest(docs.tokenize(path || ' ' || content)) AS term "
-             "FROM docs.chunks WHERE chunk_id > ?) GROUP BY term, chunk_id")
+             "(SELECT c.chunk_id, unnest(docs.tokenize(c.path || ' ' || coalesce(m.head, '') || ' ' || c.content)) "
+             "AS term FROM docs.chunks c LEFT JOIN docs.chunk_meta m USING (chunk_id) WHERE c.chunk_id > ?) "
+             "GROUP BY term, chunk_id")
 IDF_SQL = ("CREATE OR REPLACE TABLE docs.idf AS "
            "SELECT term, ln(1 + (SELECT count(*) FROM docs.chunks) / count(*)) AS idf "
            "FROM docs.terms GROUP BY term")
 # Documents of the sources; wiki pages are not counted.
 DOCS_SQL = ("SELECT count(*) FROM docs.files f WHERE NOT EXISTS (SELECT 1 FROM agents.wiki_pages p "
             "WHERE f.source = 'wiki' AND p.path = f.path)")
+SPEC_HOW_TO = ("규격서(PDF)는 절 단위로 나뉘어 있다: 절 목록 docs.sections, 조각의 절·쪽 docs.chunk_meta. "
+               "절 전체 읽기 SELECT * FROM docs.section('문서 이름 일부', '3.5.1.2'); 레지스터 행 "
+               "SELECT * FROM docs.register('00600h') 또는 docs.register('SET_POWER'). 답에는 (§절, N쪽) 을 적는다.")
 SKIPPED_NOTE = "적재하지 않은 항목 {}건은 agents.skipped 참조."
 JOINS_LATER = "빠른 동기화로 더한 표의 조인은 아직 추정하지 않았습니다. 다음 전체 동기화에서 추정합니다."
 IN_USE = ("웨어하우스를 다른 프로그램이 쓰고 있어 바꾸지 못했습니다. askdb mcp 로 연결한 AI 도구나 "
@@ -47,14 +54,60 @@ class Busy(RuntimeError):
     """The warehouse cannot be changed now; str() says why, in Korean."""
 
 
+# The keys of 의미 검색 (vectors.py): one per chunk, the md5 of its text as stored. A vector is found only
+# through these, so a copy that holds some sources (scoped.py) reaches only their vectors.
+KEYS_TABLE = "CREATE TABLE IF NOT EXISTS docs.chunk_keys (chunk_id BIGINT, source VARCHAR, hash VARCHAR)"
+
+
 def index_chunks(con, after: int = 0) -> None:
-    """Add the terms of the chunks above `after` and weigh all terms again."""
+    """Add the terms and keys of the chunks above `after` and weigh all terms again."""
+    specstore.create(con)  # a warehouse built before the spec tables
     con.execute(TERMS_SQL, [after])
     con.execute(IDF_SQL)
+    key_chunks(con, after)
+
+
+def key_chunks(con, after: int = 0) -> None:
+    """The keys of the chunks above `after`; those of chunks that are gone are dropped. A warehouse of an
+    earlier version gets the keys of all its chunks."""
+    fresh = not con.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'docs' "
+                            "AND table_name = 'chunk_keys'").fetchone()[0]
+    con.execute(KEYS_TABLE)
+    after = 0 if fresh else after
+    # Kept: the keys of chunks that are still there, of the same source, at or below `after`. (A table made
+    # again, not a DELETE: every delete of document rows names its source, and this one has none to name.)
+    con.execute("CREATE OR REPLACE TABLE docs.chunk_keys AS SELECT k.chunk_id, k.source, k.hash "
+                "FROM docs.chunk_keys k JOIN docs.chunks c USING (chunk_id, source) WHERE k.chunk_id <= ?", [after])
+    con.execute("INSERT INTO docs.chunk_keys SELECT chunk_id, source, md5(content) FROM docs.chunks "
+                "WHERE chunk_id > ?", [after])
 
 
 def sql_file(name: str) -> str:
     return resources.files("askdb").joinpath("sql", name).read_text(encoding="utf-8")
+
+
+def spec_side(con, project: Project) -> None:
+    """The tables made from the spec parses once the documents are in (0.8.2), in order: relations
+    (specrel), editions and conflicts (specversions), terms (speclearn), the trust witnesses of every
+    spec document (specquiz, which reads the relations), and the picture tables (imgstore; the full
+    build fills them in ingest). Each step after the relations is an addition: one that fails is told
+    on stderr and the sync stands without it."""
+    specrel.build_all(con, project)
+    imgstore.create(con)
+    specquiz.create(con)
+    for name, step in (("specversions", specversions.build), ("speclearn", speclearn.build)):
+        try:
+            step(con, project)
+        except Exception as exc:
+            print(f"스펙 보조 표({name}) 만들기 실패: {type(exc).__name__}: {exc}"[:300], file=sys.stderr, flush=True)
+    specversions.create(con)
+    speclearn.create(con)
+    con.execute(sql_file("speclearn.sql"))
+    for source, path in con.execute("SELECT DISTINCT source, path FROM docs.sections ORDER BY 1, 2").fetchall():
+        try:
+            specquiz.witnesses(con, source, path)
+        except Exception as exc:
+            print(f"스펙 근거 행 만들기 실패 {path}: {type(exc).__name__}: {exc}"[:300], file=sys.stderr, flush=True)
 
 
 def qualified(table: str) -> str:
@@ -365,6 +418,7 @@ def write_agents(con, project: Project, tables: list[dict], notes: list[str],
                    "원문은 docs.chunks, 파일 목록은 docs.files."),
         *([("how_to", "웹페이지 주소는 raw.<소스>__pages (url, path) 에 있고 path 로 docs.chunks 와 조인한다.")]
           if any(s["type"] == "site" for s in project.load()["sources"]) else []),
+        *([("how_to", SPEC_HOW_TO)] if con.execute("SELECT count(*) FROM docs.sections").fetchone()[0] else []),
         *([("how_to", wiki.HOW_TO)] if con.execute("SELECT count(*) FROM agents.wiki_pages").fetchone()[0] else []),
         ("warning", "status 가 draft/inferred 인 정의는 사람이 검수하지 않은 추정이다. 답에 사용하면 "
                     "가정으로 밝힌다. broken 지표는 쓰지 않는다."),
@@ -426,14 +480,23 @@ def remove_building(path: Path) -> None:
     path.with_name(path.name + ".wal").unlink(missing_ok=True)  # would be replayed onto a copy
 
 
+# Set by `askdb sync --swap-gate` (the server's syncs): called before the new warehouse replaces the old one,
+# it returns once no answer of the server reads the old file (see `web.open_gate`).
+SWAP_GATE = None
+
+
 def swap(project: Project, building: Path, progress=None) -> None:
     if progress:
         progress({"stage": "swap"})
+    if SWAP_GATE is not None:
+        SWAP_GATE()
     try:  # a running query ends within its own time limit
         osdep.replace(building, project.warehouse, wait=TIMEOUT_SECONDS + 5)
     except PermissionError:
         remove_building(building)
         raise Busy(IN_USE) from None
+    if SWAP_GATE is not None and progress:
+        progress({"stage": "swapped"})
 
 
 def patch(project: Project, change):
@@ -530,6 +593,11 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         loader = Loader(con, Path(tmp))
         con.execute(f"CREATE TABLE IF NOT EXISTS {MEDIA_TABLE}")  # a warehouse built before 0.7b
+        specstore.create(con)
+        con.execute(sql_file("spec.sql"))
+        loader.specs = project.root / "specs" / "parsed"
+        specrel.create(con)
+        con.execute(sql_file("specrel.sql"))
         loader.names = {name for name, in con.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema='raw'").fetchall()}
         loader.chunk_id = last = con.execute("SELECT coalesce(max(chunk_id), 0) FROM docs.chunks").fetchone()[0]
@@ -538,12 +606,14 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
                              "SELECT table_name, source, origin FROM agents.tables "
                              "WHERE source IS NOT NULL").fetchall()]
         kept = len(loader.tables)  # so that max_tables still counts the old ones
-        for source, new, ambiguous, rows in plan:
-            loader.options[source["name"]] = source
-            loader.skipped += rows
-            if new:
-                load_entries(loader, source["name"], new, ambiguous, progress)
+        with guarded(loader, project):
+            for source, new, ambiguous, rows in plan:
+                loader.options[source["name"]] = source
+                loader.skipped += rows
+                if new:
+                    load_entries(loader, source["name"], new, ambiguous, progress)
     index_chunks(con, last)
+    spec_side(con, project)
     if progress:
         progress({"stage": "model"})
     tables = loader.tables[kept:]
@@ -710,6 +780,9 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
         for row in loader.ledger:
             con.execute("INSERT INTO agents.uploads VALUES (?,?,?,?)", list(row))
         con.execute(sql_file("search.sql"))
+        con.execute(sql_file("spec.sql"))
+        specrel.create(con)
+        con.execute(sql_file("specrel.sql"))
         wiki.load(con, project, loader.chunk_id)
         fingerprint = cache.fingerprint(loader)
         kept = None
@@ -722,6 +795,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
             remove_building(building)
             return _keep(project, pull, progress, loader, cache, fingerprint, kept, began)
         cache.loaded()
+        spec_side(con, project)
         index_chunks(con)
         if progress:
             progress({"stage": "model"})
@@ -741,6 +815,8 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
         repo_publish.describe(con, project, compat)
         stats.update(skipped=len(loader.skipped), model_errors=model_errors,
                      skipped_by_reason=reason_counts((item["reason"], 1) for item in loader.skipped),
+                     files_total=loader.files_total, files_read=loader.files_read,
+                     unread_by_reason=dict(loader.unread.most_common()),
                      reused_files=cache.reused)
         cache.save()
         if strict and stats["problems"]:

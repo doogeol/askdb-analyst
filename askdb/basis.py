@@ -130,15 +130,22 @@ def tables_of(project: Project, sql: str) -> list[dict]:
 
 
 def hook(project: Project, hub, ask, answer) -> dict:
-    """Answer hook: `basis` of the entry, {"synced_at", "tables"}; `synced_at` is None when the time
-    of the data is not known (see `data_time`)."""
+    """Answer hook: `basis` of the entry, {"synced_at", "tables"} and, when live pages were read, "live"
+    (design-live-web §9: address, time, title, state, reason; never a text); `synced_at` is None when the
+    time of the data is not known (see `data_time`)."""
+    from .backends import web_lines
+
+    lines = web_lines(getattr(answer, "web", None) or [])
     if not project.warehouse.is_file():
-        return {}
+        return {"basis": {"synced_at": None, "tables": [], "live": lines}} if lines else {}
     at, started = _read_time(project), getattr(ask, "started_at", None)
     try:  # a sync that ended while the answer was made: which data its numbers came from is not known
         if at and started and at > dt.datetime.fromisoformat(started):
             at = None
     except (TypeError, ValueError):
         at = None
-    return {"basis": {"synced_at": at and at.isoformat(timespec="seconds"),
-                      "tables": tables_of(project, answer.sql) if answer.sql else []}}
+    found = {"synced_at": at and at.isoformat(timespec="seconds"),
+             "tables": tables_of(project, answer.sql) if answer.sql else []}
+    if lines:
+        found["live"] = lines
+    return {"basis": found}

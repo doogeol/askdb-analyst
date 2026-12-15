@@ -1,12 +1,17 @@
 // The 근거 panel of an answer (design-ask-dashboard §A1): how old the data was, the tables the answer
 // read, the documents it was given, and, with 고급 기능 표시, its SQL. One panel, filled when first opened.
 import { h, fill, btn, summary, num } from "./ui.js";
+import { claimsSection } from "./spectrust.js";
 
 export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " ");
 
 // Whether there is anything for the panel to hold. `parts.sql` is false while 고급 기능 표시 is off.
-export const has = (entry, parts) => !!(entry.basis || parts.documents.length
-  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact
+// Pages the answer read live (`basis.live`, design-live-web §9): the ones that were read, or with `all` every line.
+export const livePages = (entry, all = false) => (Array.isArray(entry.basis?.live) ? entry.basis.live : [])
+  .filter((line) => all || line.state === "ok").length;
+
+export const has = (entry, parts) => !!(entry.basis?.live?.length || entry.basis || parts.documents.length
+  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.trust
   || (entry.sql && !entry.error));
 
 function tableRow(table) {
@@ -30,6 +35,20 @@ function tables(entry) {
   return h("ul", { class: "basis-tables" }, basis.tables.map(tableRow));
 }
 
+// One line per page: "실시간 · 12:03:44 · address" and its title, or "읽지 못함 · reason · address". The address is
+// text only (selectable): nothing opens or fetches it.
+function liveRow(line) {
+  const failed = line.state !== "ok";
+  const clock = String(line.at || "").slice(11, 19);
+  return h("li", { class: "basis-table basis-live", "data-state": failed ? "failed" : "ok" },
+    h("span", { class: "basis-meta" }, (failed ? ["읽지 못함", line.reason, line.url] : ["실시간", clock, line.url])
+      .filter(Boolean).join(" · ")),
+    !failed && line.title && h("span", { class: "basis-desc" }, line.title));
+}
+
+const live = (entry) => Array.isArray(entry.basis?.live) && entry.basis.live.length > 0
+  && h("ul", { class: "basis-tables" }, entry.basis.live.map(liveRow));
+
 function section(key, title, ...content) {
   const found = content.flat().filter(Boolean);
   return found.length > 0 && h("section", { class: "basis-sec", "aria-labelledby": key },
@@ -41,7 +60,9 @@ export function fillPanel(panel, entry, parts) {
   const queries = parts.sql ? entry.queries || [] : [];
   const sql = parts.sql && entry.sql;
   fill(panel,
-    entry.basis?.synced_at && h("p", { class: "basis-time" }, `자료 기준 ${timeText(entry.basis.synced_at)}`),
+    entry.basis?.synced_at && h("p", { class: "basis-time" },
+      `${entry.basis.live?.length ? "모아 둔 자료 기준" : "자료 기준"} ${timeText(entry.basis.synced_at)}`),
+    section(`basis-l-${entry.id}`, "실시간", live(entry)),
     section(`basis-t-${entry.id}`, "표", tables(entry)),
     section(`basis-d-${entry.id}`, "문서", parts.documents),
     section(`basis-s-${entry.id}`, "SQL",
@@ -50,6 +71,7 @@ export function fillPanel(panel, entry, parts) {
       queries.length > 0 && h("details", { open: !entry.sql },
         summary(`중간 조회 ${num(queries.length)}개`, { "data-key": `${entry.id}-queries` }),
         queries.map((q, i) => parts.code(q, `${entry.id}-q${i}`)))),
+    claimsSection(entry),  // 주장: per-sentence marks of the checks (spectrust.js)
     parts.tokens && h("p", { class: "how-tokens" }, parts.tokens),
     // a path on this computer: not part of a page that is printed or saved as PDF to be handed on
     entry.artifact && h("div", { class: "basis-file" }, h("p", { class: "how-tokens" }, "리포트 파일"),

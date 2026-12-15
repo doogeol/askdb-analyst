@@ -24,10 +24,18 @@ from .config import Project
 # The file the tool servers of the question being asked must open; None for the whole warehouse.
 FILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("askdb_scoped", default=None)
 KEPT_FOR = 24 * 3600  # seconds an unused copy stays
-FORMAT = 2  # 2: the reuse caches are taken out (copies made before still held them)
+FORMAT = 4  # 2: the reuse caches are taken out; 3: the keys of 의미 검색 are kept per source;
+# 4: the spec, relation, trust and picture side tables are stripped too (0.8.2)
 # askdb's own tables whose rows name their source.
-BY_SOURCE = ("docs.files", "docs.chunks", "docs.media", "agents.skipped", "agents.uploads",
-             "agents.wiki_sources", "agents.repo_state")
+BY_SOURCE = ("docs.files", "docs.chunks", "docs.chunk_keys", "docs.media", "agents.skipped", "agents.uploads",
+             "agents.wiki_sources", "agents.repo_state",
+             "docs.sections", "docs.chunk_meta", "docs.xrefs", "docs.spec_tables", "docs.spec_rows", "docs.figures",
+             "docs.regs", "docs.fields", "docs.field_values", "docs.procs", "docs.proc_steps", "docs.edges",
+             "docs.rel_issues", "docs.spec_docs", "docs.conflicts", "docs.spec_terms", "docs.trust_rows",
+             "docs.image_uses")
+# Tables without a source column whose rows belong to the rows of another: (table, key, owner). A picture
+# (docs.images, docs.image_facts) is anyone's that uses it, so it stays while one kept use does.
+BY_OWNER = (("docs.images", "image_sha", "docs.image_uses"), ("docs.image_facts", "image_sha", "docs.image_uses"))
 
 
 def mcp_args() -> list[str]:
@@ -126,6 +134,12 @@ def _strip(path: Path, only: set[str]) -> None:
         for table in BY_SOURCE:
             if table in have and table in with_source:
                 con.execute(f"DELETE FROM {table} WHERE source IS NULL OR source NOT IN ({inside})")
+        for table, key, owner in BY_OWNER:
+            if table in have:
+                kept_keys = f"SELECT {key} FROM {owner} WHERE {key} IS NOT NULL" if owner in have else "SELECT NULL"
+                con.execute(f"DELETE FROM {table} WHERE {key} IS NULL OR {key} NOT IN ({kept_keys})")
+        if "docs.conflicts" in have:  # a conflict names the other document too: both must be kept
+            con.execute(f"DELETE FROM docs.conflicts WHERE b_source IS NOT NULL AND b_source NOT IN ({inside})")
         for table in repo:
             if table.startswith("raw.") and table in with_source:
                 con.execute(f"DELETE FROM {table} WHERE source NOT IN ({inside})")

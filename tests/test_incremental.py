@@ -229,7 +229,7 @@ def test_files_that_are_not_read_are_not_hashed(shop, monkeypatch):
         con.close()
 
 
-def test_a_read_that_ran_out_of_time_is_tried_again(shop, monkeypatch):
+def test_a_read_that_ran_out_of_time_is_tried_again(shop, monkeypatch, inline):
     from askdb import extract
 
     project, data = shop
@@ -269,11 +269,11 @@ def test_a_read_that_hangs_is_skipped_and_nothing_is_taken_over_for_it(shop, mon
     held("stuck.md")
     stats = model.sync(project)
     assert stats["reused_files"] == 1
-    assert skipped(project)["stuck.md"].startswith("읽기 멈춤")
+    assert skipped(project)["stuck.md"].startswith("읽는 중 응답 없음")
     assert run_query(project.warehouse, "SELECT DISTINCT path FROM docs.chunks")["rows"] == [["a.md"]]
 
 
-def test_a_workbook_is_closed_after_it_was_read(shop, monkeypatch):
+def test_a_workbook_is_closed_after_it_was_read(shop, monkeypatch, inline):
     """Read-only mode keeps the file open until closed; on Windows it then cannot be changed."""
     project, data = shop
     write(random.Random(0), data / "a.xlsx")
@@ -295,8 +295,12 @@ def eager(monkeypatch):
 
 
 def opened_by(monkeypatch):
-    opened, real = [], ingest.read_within
+    """Names of the files read: text by `read_within`, documents by the reader's check."""
+    from askdb import isolate
+
+    opened, real, check = [], ingest.read_within, isolate.Reader.check
     monkeypatch.setattr(ingest, "read_within", lambda path, *a: opened.append(path.name) or real(path, *a))
+    monkeypatch.setattr(isolate.Reader, "check", lambda self, path, *a: opened.append(path.name) or check(self, path, *a))
     return opened
 
 

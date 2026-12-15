@@ -350,3 +350,22 @@ const got = find({json.dumps(table)}, 0);
     # what the grid starts from is every one of those columns
     source = (web.STATIC / "wikitable.js").read_text(encoding="utf-8")
     assert "Math.max(aligned.length, ...given.map((row) => row.length))" in source
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_arrows_step_through_the_cells_and_past_the_edges(tmp_path):
+    found = run_script(tmp_path, {"wikitable.js": "arrowStep"}, """
+const at = (key, row, col, start = 0, end = start, more = {}) =>
+  arrowStep(key, { row, col, rows: 2, cols: 3, start, end, length: 4, ...more });
+(globalThis.print || console.log)(JSON.stringify([
+  at("ArrowDown", 0, 1, 2), at("ArrowUp", 1, 1, 2), at("ArrowRight", 0, 2, 4), at("ArrowLeft", 1, 0),
+  at("ArrowUp", 0, 1), at("ArrowDown", 1, 1), at("ArrowLeft", 0, 0), at("ArrowRight", 1, 2, 4),
+  at("ArrowRight", 0, 0, 2), at("ArrowLeft", 0, 1, 0, 4), at("ArrowUp", 1, 1, 2, 2, { top: false }),
+  at("ArrowDown", 0, 1, 2, 2, { bottom: false }), at("Home", 0, 0),
+]));
+""")
+    cell = lambda row, col, caret: {"row": row, "col": col, "caret": caret}
+    assert found[:4] == [cell(1, 1, "start"), cell(0, 1, "end"), cell(1, 0, "start"), cell(0, 2, "end")]
+    up, down = {"leave": "up", "caret": "end"}, {"leave": "down", "caret": "start"}
+    assert found[4:8] == [up, down, up, down]
+    assert found[8:] == [None] * 5

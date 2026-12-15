@@ -313,15 +313,17 @@ def test_redact_covers_the_key_wherever_the_text_comes_from(llm):
 LEGACY_LAYER = {"mcp": {"servers": {"askdb": {"type": "local", "command": ["<mcp>"], "disabled": False}}},
                 "permissions": [{"action": "*", "resource": "*", "effect": "deny"},
                                 {"action": "askdb_run_sql", "resource": "*", "effect": "allow"},
-                                {"action": "askdb_report", "resource": "*", "effect": "allow"}],
+                                {"action": "askdb_report", "resource": "*", "effect": "allow"},
+                                {"action": "askdb_read_web", "resource": "*", "effect": "allow"}],
                 "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
                 "share": "disabled", "update": "disable"}
-LEGACY_KEYS = {None: "20b14379c05093fc56ad221a921aaafe27f8eaa40fb86951caaaba35a95052f7",
-               "corp/llm-a": "c8731f53a63430af8f03385108590fb0cdaafbda759a823c1d543f51476e9ae4"}
+LEGACY_KEYS = {None: "4769fb0dbdabd0e4aea20aff14120cc65c23829084d79bcabac25d72d6cfaffb",
+               "corp/llm-a": "0400724a3c3afdb1ce2af100d52818fd5b45cd44a0300b09bd3804aa74dcd97e"}
 
 
 def test_the_opencode_layer_and_its_proof_key_are_pinned(monkeypatch):
-    """Existing users' connection tests stay valid: this must never change for the `opencode` backend."""
+    """The layer and key of the `opencode` backend. Changed once on purpose by `read_web` (design-live-web §7): the
+    connection test is asked again after that update; it must not change otherwise."""
     assert cli_opencode.layer(["<mcp>"], []) == LEGACY_LAYER
     assert "providers" not in cli_opencode.layer(["<mcp>"], ["x"])
     monkeypatch.setattr(backends.os, "stat", lambda path: type("S", (), {"st_size": 11, "st_mtime_ns": 22})())
@@ -744,7 +746,7 @@ def test_mcp_drops_the_key_from_its_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_DIRECT_KEY", KEY)
     from askdb import mcp_server
 
-    monkeypatch.setattr(mcp_server, "serve", lambda project, trace: seen.update(env=os.environ.get("ASKDB_DIRECT_KEY", "gone")))
+    monkeypatch.setattr(mcp_server, "serve", lambda project, trace, *more: seen.update(env=os.environ.get("ASKDB_DIRECT_KEY", "gone")))
     cli.main(["mcp", str(p.root)])
     assert seen == {"env": "gone"} and "ASKDB_DIRECT_KEY" not in os.environ
 

@@ -29,8 +29,8 @@ EFFORTS = ("low", "medium", "high", "xhigh")
 INIT = False  # nothing lists the tools of a run
 UNPROVEN = None  # a text here refuses the connection before anything but `--version` is run
 CATALOG_FILE = "models.json"  # in the run folder
-TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report")  # askdb's tools as `parse_event` names them
-TOOL = re.compile(r"^mcp__askdb__(run_sql|report)$")
+TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web")  # askdb's tools as `parse_event` names them
+TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web)$")
 # The MCP resource readers, which no switch removes: the check of a run's tools has shown that they find
 # nothing to read and that no other server is attached. A call of them ends nothing; anything else does.
 HARMLESS = frozenset(f"mcp__codex__{name}" for name in ("list_mcp_resources", "list_mcp_resource_templates",
@@ -127,7 +127,7 @@ def restrict_catalog(text: str) -> str | None:
 # --- what a run offers the model ------------------------------------------------------------
 
 READERS = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")  # of the tool servers
-OURS = ("mcp__askdb.run_sql", "mcp__askdb.report")
+OURS = ("mcp__askdb.run_sql", "mcp__askdb.report", "mcp__askdb.read_web")
 ALLOWED = frozenset((*OURS, *READERS, "request_user_input"))  # the last one has nobody to ask in `exec`
 NAMESPACES = ("functions", "mcp__askdb")
 BODY_KEYS = frozenset({"client_metadata", "include", "input", "instructions", "model", "parallel_tool_calls",
@@ -228,7 +228,7 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
             # the person's own skills are otherwise listed to the model; sub-agent tools are offered without this
             *setting("skills.include_instructions", False), *setting("agents.enabled", False),
             *setting(server + "command", mcp_command[0]), *setting(server + "args", mcp_command[1:]),
-            *setting(server + "required", True), *setting(server + "enabled_tools", ["run_sql", "report"]),
+            *setting(server + "required", True), *setting(server + "enabled_tools", ["run_sql", "report", "read_web"]),
             *setting(server + "default_tools_approval_mode", "approve"),
             *setting("model_catalog_json", str(run_dir / CATALOG_FILE)),
             *setting(server + "startup_timeout_sec", 30), *setting(server + "tool_timeout_sec", 600),

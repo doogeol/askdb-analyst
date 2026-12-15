@@ -326,12 +326,21 @@ def print_gold(project: Project) -> bool:
 
 
 def run(project: Project, repeat: int = 1) -> bool:
-    from . import apps, backends
-    from .agent import analyst
+    from . import app_usage, apps, backends
 
     _, choice, status = backends.current()
-    if choice.backend in apps.ADAPTERS:
-        raise SystemExit(apps.UNATTENDED)
+    if choice.backend in apps.ADAPTERS:  # only when the person switched "evals" on; the cases then run as one
+        if reason := app_usage.refusal(choice.backend, "evals"):
+            raise SystemExit(reason)
+        with apps.purpose("evals"):
+            return _run(project, repeat, choice, status)
+    return _run(project, repeat, choice, status)
+
+
+def _run(project: Project, repeat: int, choice, status) -> bool:
+    from . import backends
+    from .agent import analyst
+
     if not status["ready"]:
         raise SystemExit(status["reason"])
     print("연결: {} · {}".format(*backends.labels(choice)))

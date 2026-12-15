@@ -17,7 +17,7 @@ from urllib.parse import quote
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import share, wiki, wiki_share
+from . import chat_share, chats, share, wiki, wiki_share
 from .config import Project
 
 KEPT, SECONDS = 2, 600  # builds of one project, and how long each stays
@@ -104,20 +104,25 @@ def routes(ctx) -> list:
         await refused(sharing.resume_all())
         return await ctx.blocking(overview)
 
-    def listing(project, path: str) -> dict:
+    def listing(project, path: str, store=None) -> dict:
         items = [item for item in share.rows(project)  # no path: every link of the project
                  if (not path or item["path"] == path) and item["expires"] > time.time()]
         page_sha = None
-        if items and path:
+        if items and path.startswith(share.CHAT):
+            with contextlib.suppress(chats.ChatError, OSError):
+                cid = path[len(share.CHAT):]
+                store._node(cid, "chat")
+                page_sha = chat_share.source_sha(store.entries(cid))
+        elif items and path:
             with contextlib.suppress(wiki.WikiError, OSError):
                 page_sha = wiki.sha(wiki.find(project, path).raw)
         return {**machine(), "links": [sharing.public(project, item, page_sha) for item in items]}
 
     @ctx.api
     async def links(request):
-        _, project, _ = ctx.open_project(request)
+        _, project, _, store = ctx.open_store(request)
         path = wiki.nfc(request.query_params.get("path", ""))[:400]
-        return await ctx.blocking(listing, project, path)
+        return await ctx.blocking(listing, project, path, store)
 
     def kept_build(hub, bid):
         found = builds(hub).get(bid) if BUILD_ID.fullmatch(bid) else None
@@ -149,8 +154,10 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         _, built, rel = kept_build(hub, ctx.string(data, "build", 20))
         checked()
+        if rel.startswith(share.CHAT):  # the conversation may have been deleted since the preview
+            ctx.open_store(request)[3]._node(rel[len(share.CHAT):], "chat")
         sid, token = await done(share.create, project, rel, built.data, built.source_sha,
-                          ctx.string(data, "expires", 4))
+                          ctx.string(data, "expires", 4), built.report.get("title"))
         try:
             await refused(sharing.run(project, sid, token))
         except BaseException:  # no row for a link that never ran
@@ -210,6 +217,21 @@ def routes(ctx) -> list:
             kept.popitem(last=False)
         return {"build": bid, "name": built.name, "report": built.report}
 
+    @ctx.api
+    async def build_chat(request):
+        """The file of one conversation, with the person's options (SQL in or out, rows per table)."""
+        _, project, hub, store = ctx.open_store(request)
+        cid = ctx.path_id(request)
+        store._node(cid, "chat")
+        data = await ctx.body(request)
+        rows = data.get("rows", 50)
+        built = await done(chat_share.build, project, cid, ctx.boolean(data, "sql", True), rows)
+        kept, bid = builds(hub), "b" + secrets.token_hex(5)
+        kept[bid] = (time.monotonic() + SECONDS, built, share.CHAT + cid)
+        while len(kept) > KEPT:
+            kept.popitem(last=False)
+        return {"build": bid, "name": built.name, "report": built.report}
+
     def held(request):
         _, _, hub = ctx.open_project(request)
         bid = request.path_params["bid"]
@@ -232,6 +254,7 @@ def routes(ctx) -> list:
     books = ctx.base + "/wiki/shares"
     ctx.app_state["sharing"] = sharing
     return [Route(base + "/build", build, methods=["POST"]),
+            Route(ctx.base + "/chats/{cid}/share/build", build_chat, methods=["POST"]),
             Route(base + "/builds/{bid}", preview), Route(base + "/builds/{bid}/file", download),
             Route("/api/share", show), Route("/api/share", put, methods=["PUT"]),
             Route("/api/share/stop", stop, methods=["POST"]), Route("/api/share/start", start, methods=["POST"]),

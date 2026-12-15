@@ -11,21 +11,25 @@ tools, tool servers and plugins of the run; anything there besides askdb's two t
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
 from pathlib import Path
 
+from . import osdep
+
 NAME = "claude_code"  # the settings key
 COMMAND = "claude"
 PRODUCT, VENDOR = "Claude Code", "Anthropic"
+VERSION_MARK = "Claude Code"  # `--version` says "2.1.345 (Claude Code)"; the desktop app does not
 MIN_VERSION = (2, 1, 259)  # `--permission-prompts`; `--restricted` needs 2.1.248
 MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 INIT = True  # the run announces its tools
 UNPROVEN = None  # a run says which tools it has, and anything else than askdb's stops it
-TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report")
-TOOL = re.compile(r"^mcp__askdb__(run_sql|report)$")
+TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web")
+TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web)$")
 HARMLESS = frozenset({"EndConversation"})  # ends the conversation; stays listed beside tool servers
 # A credential or destination put in by the environment is not "the person's own sign-in" (design §12.2).
 BANNED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
@@ -134,7 +138,15 @@ def picture_input(prompt: str, pictures: list) -> tuple[list[str], str]:
 
 
 def _init(event: dict) -> dict:
-    return {key: event.get(key) for key in ("tools", "mcp_servers", "plugins", "permissionMode")}
+    return {key: event.get(key) for key in ("tools", "mcp_servers", "plugins", "permissionMode", "apiKeySource")}
+
+
+def built_in(plugin) -> bool:
+    """A plugin that ships inside the program (2.1.345 lists four in every run, `--safe-mode` too):
+    `{"name": n, "path": "builtin", "source": "n@builtin"}`. What it could add is still checked: the
+    run's tools, tool servers and permission mode."""
+    return (isinstance(plugin, dict) and plugin.get("path") == "builtin" and isinstance(plugin.get("name"), str)
+            and plugin.get("source") == f"{plugin['name']}@builtin")
 
 
 def parse_event(line: str) -> dict | None:
@@ -176,7 +188,8 @@ def parse_event(line: str) -> dict | None:
         ok = sub == "success" and event.get("is_error") is not True
         found = {"done": {"ok": ok, "text": text}}
         if not ok:
-            found["error"] = (text or str(sub))[:500]
+            said = event.get("api_error") if isinstance(event.get("api_error"), str) else ""
+            found["error"] = " ".join(part for part in (text or str(sub), said) if part)[:500]
         return found
     return None
 
@@ -189,10 +202,11 @@ def check_init(init: dict) -> tuple[list[str], list[str]]:
         return ["도구 목록을 읽을 수 없는 실행"], []
     found = [f"허용되지 않은 도구({t[:60]})" for t in tools if t not in TOOLS and t not in HARMLESS]
     found += [f"다른 도구 서버({str(s.get('name'))[:60]})" for s in servers if s.get("name") != "askdb"]
-    if plugins:
-        found.append("플러그인")
+    found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
     if init.get("permissionMode") not in (None, "dontAsk"):
         found.append(f"다른 권한 방식({str(init['permissionMode'])[:40]})")
+    if init.get("apiKeySource") not in (None, "none"):  # a key, not the person's sign-in, would pay for the run
+        found.append(f"API 키로 실행됨({str(init['apiKeySource'])[:40]})")
     connected = any(s.get("name") == "askdb" and s.get("status") == "connected" for s in servers)
     missing = [] if connected else ["askdb"]
     missing += [t for t in TOOLS if t not in tools]
@@ -210,3 +224,88 @@ ERRORS = (
 
 def explain(error: str | None) -> str | None:
     return next((said for pattern, said in ERRORS if error and re.search(pattern, error, re.IGNORECASE)), None)
+
+
+# --- what the settings screen offers and what a run's end says ------------------------------------
+
+ALIASES = ("opus", "sonnet", "haiku")  # when `--help` names none
+
+
+def aliases(help_text: str) -> list[str]:
+    """The model aliases `--help` names (2.1.345: "Use an alias for the latest model (e.g. 'fable',
+    'opus', or 'sonnet') or a model's full name"), else the long-standing three."""
+    match = re.search(r"--model <\w+>(.{0,600}?)(?:\n\s*-|\Z)", help_text, re.DOTALL)
+    named = re.findall(r"'([a-z][a-z0-9.-]{1,30})'", match.group(1)) if match else []
+    return list(dict.fromkeys(named or ALIASES))
+
+
+LIMIT = re.compile(r"usage limit|limit reached|hit your (?:usage )?limit|rate.?limit|\b429\b|out of (?:extra )?usage|"
+                   r"(?:weekly|session|5-hour|daily) limit|quota", re.IGNORECASE)
+BUSY = re.compile(r"overloaded|\b529\b", re.IGNORECASE)
+RESET = re.compile(r"limit reached\|(\d{10})")  # an older form ends with the time the limit lifts
+
+
+def limit_of(text: str | None) -> tuple[str | None, float | None]:
+    """("limit" or "busy" or None, the epoch second it lifts when the message says)."""
+    if not text:
+        return None, None
+    if LIMIT.search(text):
+        reset = RESET.search(text)
+        return "limit", float(reset.group(1)) if reset else None
+    return ("busy", None) if BUSY.search(text) else (None, None)
+
+
+# Left behind by a Claude Code session that started askdb (a terminal inside it, the desktop app): they
+# would change how the started program signs in (CLAUDE_CODE_SIMPLE skips the sign-in) or who it reports
+# to. Not the person's settings folder. A credential among them has already refused the connection.
+KEPT = frozenset({"CLAUDE_CONFIG_DIR"})
+
+
+def inherited(name: str) -> bool:
+    return name not in KEPT and (name == "CLAUDECODE" or name.startswith(("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_"))
+                                 or name in ("CLAUDE_PID", "CLAUDE_EFFORT"))
+
+
+# --- settings an administrator put on this PC ---------------------------------------------------
+
+MANAGED_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh")
+MANAGED_ROUTE = ("회사 관리 설정({path})이 이 앱에 API 키나 다른 연결 경로({what})를 지정합니다. 이 연결은 본인이 로그인한 "
+                 "계정으로만 쓰므로 사용할 수 없습니다. 회사 IT 담당자에게 확인하세요.")
+MANAGED_UNREAD = ("회사 관리 설정 파일({path})을 읽을 수 없어 안전한지 확인하지 못했습니다. 이 연결은 쓸 수 없습니다. "
+                  "회사 IT 담당자에게 확인하세요.")
+
+
+def managed_files() -> list[Path]:
+    """The managed-settings files of this PC as the vendor documents their places (not verified on
+    Windows); the registry and macOS profiles are not read."""
+    if osdep.WINDOWS:
+        roots = [Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "ClaudeCode",
+                 Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "ClaudeCode"]
+    elif osdep.macos():
+        roots = [Path("/Library/Application Support/ClaudeCode")]
+    else:
+        roots = [Path("/etc/claude-code")]
+    found = []
+    for root in roots:
+        found += [root / "managed-settings.json"] if (root / "managed-settings.json").is_file() else []
+        with contextlib.suppress(OSError):
+            found += sorted(p for p in (root / "managed-settings.d").glob("*.json") if p.is_file())
+    return found
+
+
+def managed_problem(files: list[Path] | None = None) -> str | None:
+    """Why managed settings refuse the connection: they give the app a key, a helper that makes one,
+    or a credential or address through `env`. Only names are looked at; no value is kept or shown."""
+    for path in managed_files() if files is None else files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
+            return MANAGED_UNREAD.format(path=path)
+        if not isinstance(data, dict):
+            return MANAGED_UNREAD.format(path=path)
+        what = [key for key in MANAGED_KEYS if data.get(key)]
+        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+        what += [name for name in env if isinstance(name, str) and (name in BANNED_ENV or BANNED_PATTERN.fullmatch(name))]
+        if what:
+            return MANAGED_ROUTE.format(path=path, what=", ".join(what[:3]))
+    return None

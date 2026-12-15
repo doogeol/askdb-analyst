@@ -1,6 +1,8 @@
 // 질문: one thread of question/answer blocks, each answer carrying its own evidence, the answer in
 // the making with its expected time, and a composer that is never re-created (design §5, §8).
 import { diagramNode } from "./wikidiagram.js";
+import { openChatShare } from "./wikishare.js";
+import { ASKED, textArt } from "./boxdiagram.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
   when, floatingOpen, summary, openPopover, scopeList } from "./ui.js";
@@ -46,7 +48,7 @@ const PHASES = [["queued", "대기"], ["starting", "준비"], ["model", "모델 
 // Chat attachments (design §10). The types are uploads.ACCEPTED (tests/test_attach.py compares);
 // a name without an extension is left to the server, which reads it.
 const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp cs cshtml css csv cxx dart docx eml erl ex exs "
-  + "f90 go gradle graphql groovy h hh hpp html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
+  + "f90 go gradle graphql groovy h hh hpp htm html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
   + "mjs mk mm msg ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
   + "swift tf toml ts tsv tsx txt vb vue xlsx xml yaml yml"
   + " png jpg jpeg gif webp bmp mp4 m4v webm").split(" ");  // photos and videos (design 0.7b §2.1)
@@ -423,6 +425,7 @@ function paintHead() {
   if (!appMode && found) {
     actions.push(
       btn("새 창", () => app.openWindow(cid), { kind: "quiet small", glyph: "window", attrs: { "data-key": "open-window" } }),
+      btn("공유…", () => openChatShare(app, cid), { kind: "quiet small", glyph: "export", attrs: { "data-key": "chat-share" } }),
       h("a", { class: "btn quiet small", href: app.exportUrl(cid), download: "", "data-key": "export", title: exportName },
         icon("export"), "내보내기"),
       app.hasExcel() && btn("엑셀", () => downloadFrom(app.excelUrl(cid), "askdb.xlsx"),
@@ -433,6 +436,7 @@ function paintHead() {
     { label: "이름 바꾸기", icon: "edit", onSelect: () => renameDialog(found) },
     { label: found.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => patch(found.id, { pinned: !found.pinned }) },
     { label: "이동…", icon: "move", onSelect: () => moveDialog(found) },
+    { label: "공유…", icon: "export", onSelect: () => openChatShare(app, cid) },
     appMode && { label: exportName, icon: "export", onSelect: () => download(app.exportUrl(cid)) },
     appMode && app.hasExcel() && { label: excelName, icon: "export",
       onSelect: () => downloadFrom(app.excelUrl(cid), "askdb.xlsx") },
@@ -719,7 +723,7 @@ const FOLD_CHARS = 120;
 // Wide blocks (a table, code, a photo) grow to the right of the column only when their content needs 80 px or more
 // (design 3.3, H7); otherwise they keep the column, so that neighbours share the right edge.
 const BLEED_NEEDS = 80;
-const WIDE = ":is(.answer,.md)>:is(.tablecard,.codebox,.diffblock),.show-group>.show-media";
+const WIDE = ":is(.answer,.md)>:is(.tablecard,.codebox),.show-group>.show-media";  // a diff takes the whole pane (chat.css)
 const watched = new WeakSet();
 // A code box grows for any line that does not fit; what still does not fit scrolls inside, with a fade on the
 // clipped right edge (the fade goes when the end is in view).
@@ -857,8 +861,8 @@ function context(cid, entry) {
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   return {
     codeBlock: (text, { lang }) => codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }),
-    htmlPreview: (code, index) => previewCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`),
-    diagram: (code) => diagramNode(app, code),
+    htmlPreview: (code, index) => appCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`, entry),
+    diagram: (code, lang) => diagramNode(app, code, false, lang),
     // Only a block the server found safe is drawn; any other stays a code block.
     svgPreview: (code, index) => (entry.svgs || []).includes(index)
       ? previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" })
@@ -915,6 +919,167 @@ function previewCard(src, code, key, { lang = "html", title = "HTML 미리보기
     frame, source);
 }
 
+// --- a page the model wrote, run on a press (design chat web app) -------------------------------
+// The first view is the dead preview. 실행 puts in its place a frame of the `/run` route: an opaque
+// origin with scripts only (the route's policy forbids every connection, frame, form target and base,
+// and its boot script refuses navigations). Messages from it are words for the error list, nothing more.
+
+const APP_MAX = 512 * 1024;  // htmlapp.MAX_APP: bytes of a page that may run
+const APP_LINES = 30;  // error lines kept in a card
+const APP_SILENT = 6000;  // ms without a beat from a visible running app before it is called stuck
+const appRunning = new Map();  // card key -> { data }: what runs, for this page's life only
+const appFrames = new Map();  // running iframe -> its card's handler
+
+addEventListener("message", (e) => {
+  for (const [frame, heard] of appFrames) {
+    if (e.source && e.source === frame.contentWindow) {
+      if (e.origin === "null") heard(e.data);
+      return;
+    }
+  }
+});
+
+function appCard(src, code, key, entry) {
+  const bytes = new TextEncoder().encode(code).length;
+  const hasData = Array.isArray(entry.result?.columns) && entry.result.columns.length > 0;
+  const tooBig = bytes > APP_MAX;
+  const box = h("div", { class: "preview-frame" });
+  const source = h("div", { class: "preview-code", hidden: true });
+  const lines = h("ol", { class: "app-log-lines" });
+  const more = h("p", { class: "app-log-more", hidden: true });
+  const log = h("div", { class: "app-log", role: "log", "aria-label": "앱 오류", hidden: true },
+    h("p", { class: "app-log-head" }, "앱이 알린 오류와 막힌 동작"), lines, more);
+  const stuck = h("p", { class: "app-stuck", role: "status", hidden: true },
+    icon("warn"), "앱이 응답하지 않습니다. 중지를 누르면 멈춥니다.");
+  const note = h("p", { class: "preview-note" });
+  const dataBox = hasData && h("input", { type: "checkbox", "data-key": `${key}-data`,
+    checked: !!appRunning.get(key)?.data, onchange: () => { if (appRunning.has(key)) start(); } });
+  let frame = null, dropped = 0, beat = 0, timer = null, loads = 0, shown = false;
+
+  const say = (kind, text) => {
+    if (lines.childElementCount >= APP_LINES) {
+      dropped++;
+      more.hidden = false;
+      more.textContent = `외 ${num(dropped)}건`;
+      return;
+    }
+    lines.append(h("li", { class: kind === "error" ? "app-log-error" : null }, String(text).slice(0, 300)));
+    log.hidden = false;
+  };
+  const heard = (data) => {
+    if (!data || typeof data !== "object" || data.askdbApp !== 1 || typeof data.kind !== "string"
+      || typeof data.text !== "string") return;
+    if (data.kind === "tick") { beat = Date.now(); stuck.hidden = true; return; }
+    if (data.kind === "error" || data.kind === "blocked") say(data.kind, data.text);
+  };
+  const deadFrame = () => h("iframe", { sandbox: "", src, title: "HTML 미리보기", loading: "lazy",
+    referrerpolicy: "no-referrer" });
+  const forget = () => {
+    clearInterval(timer);
+    timer = null;
+    if (frame) appFrames.delete(frame);
+  };
+  const stop = (why) => {
+    forget();
+    appRunning.delete(key);
+    frame = null;
+    fill(box, deadFrame());
+    stuck.hidden = true;
+    if (why) say("blocked", why);
+    draw();
+  };
+  function start() {
+    forget();
+    const data = !!dataBox?.checked;
+    appRunning.set(key, { data });
+    lines.replaceChildren();
+    log.hidden = more.hidden = true;
+    dropped = loads = 0;
+    shown = false;
+    beat = Date.now();
+    frame = h("iframe", { sandbox: "allow-scripts allow-forms", src: `${src}/run${data ? "?data=1" : ""}`,
+      title: "HTML 앱 실행 화면", referrerpolicy: "no-referrer",
+      // A second load is the page navigating (refused by askdb's frame-src, or a reload the guard refuses): the frame goes.
+      onload: () => { if (++loads > 1) stop("앱이 다른 페이지로 이동하려 해서 멈췄습니다."); } });
+    appFrames.set(frame, heard);
+    fill(box, frame);
+    timer = setInterval(() => {
+      if (!frame?.isConnected) { if (shown) forget(); return; }  // the card was drawn over
+      shown = true;
+      const visible = document.visibilityState === "visible" && !box.hidden;
+      if (!visible) { beat = Date.now(); return; }
+      if (Date.now() - beat > APP_SILENT) stuck.hidden = false;
+    }, 2000);
+    draw();
+  }
+  const runBtn = btn("실행", () => (appRunning.has(key) ? stop() : start()), {
+    kind: "small primary", attrs: { "data-key": `${key}-run` } });
+  const bigBtn = btn("큰 창으로", () => big(!card.classList.contains("app-big")), {
+    kind: "quiet small", glyph: "full", attrs: { "data-key": `${key}-big`, "aria-pressed": "false" } });
+  const onKey = (e) => { if (e.key === "Escape") big(false); };
+  // The card itself goes to the top layer (a manual popover): moved in the DOM, the frame would load again.
+  function big(on) {
+    if (on === card.classList.contains("app-big")) return;
+    if (on) {
+      card.setAttribute("popover", "manual");
+      card.showPopover?.();
+    } else if (card.hasAttribute("popover")) {
+      if (card.matches(":popover-open")) card.hidePopover();
+      card.removeAttribute("popover");
+    }
+    card.classList.toggle("app-big", on);
+    bigBtn.setAttribute("aria-pressed", String(on));
+    bigBtn.lastChild.textContent = on ? "작게 보기" : "큰 창으로";
+    if (on) document.addEventListener("keydown", onKey);
+    else document.removeEventListener("keydown", onKey);
+  }
+  const draw = () => {
+    const on = appRunning.has(key);
+    runBtn.textContent = on ? "중지" : "실행";
+    runBtn.setAttribute("aria-label", on ? "앱 중지" : "앱 실행");
+    note.textContent = tooBig
+      ? "앱이 너무 커서(512KB 초과) 실행하지 않고 코드만 보여 줍니다."
+      : on ? "실행 중 · 네트워크·저장소·페이지 이동은 막혀 있습니다."
+        : "스크립트는 꺼져 있습니다. 실행을 누르면 격리된 칸에서 켜집니다.";
+  };
+  const choose = (value) => {
+    box.hidden = value !== "view";
+    source.hidden = value === "view";
+    if (value !== "view" && !source.childElementCount) fill(source, codeBlock(code, { lang: "html", key: `${key}-code` }));
+  };
+  const option = (value, label) => h("label", null,
+    h("input", { type: "radio", name: key, value, checked: value === (tooBig ? "code" : "view"), disabled: tooBig && value === "view",
+      "data-key": `${key}-${value}`, onchange: () => choose(value) }),
+    h("span", null, label));
+  const save = (e) => busy(e.currentTarget, async () => {
+    try {
+      const made = await app.api(`${src}/wiki`, "POST", {});
+      toast(`위키에 ‘${made.title}’ 문서를 만들었습니다`);
+    } catch (error) {
+      toast(error.message || "위키에 저장하지 못했습니다");
+    }
+  });
+  const card = h("div", { class: "card preview app-card" },
+    h("div", { class: "preview-bar" },
+      h("div", { class: "seg", role: "radiogroup", "aria-label": "보기 방식" }, option("view", "미리보기"), option("code", "코드 보기")),
+      !tooBig && runBtn,
+      !tooBig && hasData && h("label", { class: "app-data", title: "결과 표를 마스킹해 window.ASKDB_DATA 로 넣습니다" },
+        dataBox, h("span", null, "답의 표를 앱에 넣기")),
+      !tooBig && bigBtn,
+      btn("다운로드", () => downloadFrom(`${src}/file`, "askdb-app.html"), {
+        kind: "quiet small", glyph: "down", attrs: { "data-key": `${key}-file` } }),
+      btn("위키에 저장", save, { kind: "quiet small", glyph: "book", attrs: { "data-key": `${key}-wiki` } }),
+      btn("복사", (e) => copyText(code, e.currentTarget, "HTML을 복사했습니다"), {
+        kind: "quiet small", glyph: "copy", attrs: { "data-key": `${key}-copy` } }),
+      note),
+    stuck, box, source, log);
+  if (tooBig) choose("code");
+  else if (appRunning.has(key)) start();
+  else fill(box, deadFrame());
+  draw();
+  return card;
+}
+
 // --- the files behind an answer: they open in the source panel (design §6) ----------------------
 
 function refButton(label, ref, key) {
@@ -964,13 +1129,14 @@ function sourcesRow(entry) {
   return h("div", { class: "files" },
     h("span", { class: "files-label" }, panel ? "참고한 자료" : "참고한 파일"),
     h("ul", null, sources.slice(0, SOURCES_SHOWN).map((s, i) => {
+      const meaning = s.by === "meaning" && h("span", { class: "by-meaning", title: citeView.MEANING_TITLE }, "뜻으로 찾음");
       if (!panel) {
         const text = `${s.source} · ${s.path}${s.lines ? `:${s.lines}` : ""}`;
-        return h("li", { title: text }, text);
+        return h("li", { title: text }, text, meaning);
       }
       const [from, to] = String(s.lines || "").split("-").map((n) => Number(n) || null);
       return h("li", { class: "sp-li" }, refButton(spanText(s.source, s.path, from, to),
-        { source: s.source, path: s.path, from, to, at: entry.at }, `${entry.id}-src-${i}`));
+        { source: s.source, path: s.path, from, to, at: entry.at }, `${entry.id}-src-${i}`), meaning);
     })),
     sources.length > SOURCES_SHOWN && h("span", { class: "files-more" }, `외 ${num(sources.length - SOURCES_SHOWN)}개`));
 }
@@ -991,9 +1157,24 @@ function turnFacts(entry, before) {
   const who = [entry.backend, h("span", { class: changed ? "fact-changed" : null }, [entry.model, effortFact(entry)].filter(Boolean)
     .flatMap((part, i) => (i ? [" · ", part] : [part])))].filter((part) => part && (typeof part === "string" || part.textContent))
     .flatMap((part, i) => (i ? [" · ", part] : [part]));
-  const parts = [[`쿼리 ${num(queries.length)}개`],
+  const note = entry.sync_note;
+  const pages = basisView.livePages(entry);
+  const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
+    : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [],
+  [`쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
     [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))], who];
   return parts.filter((part) => part.length && part[0]).map((part) => h("span", { class: "fact" }, part));
+}
+
+// A diagram was asked for and the answer typed it in characters (─│┌, +---+): one press asks again for a drawing.
+// Not done by itself: a second run costs the person's model time, and a typed tree may be what they wanted.
+export const REDRAW = "방금 답에서 글자로 그린 그림을 다이어그램(```diagram 블록)으로 다시 그려줘. 선 문자로 그리지 마.";
+function redrawOffer(entry) {
+  if (!entry.text || entry.error || !ASKED.test(entry.question || "") || !textArt(entry.text)) return null;
+  return callout("info", h("p", { class: "message" }, "글자로 그린 그림이 있습니다. 상자와 화살표로 다시 그리게 할 수 있습니다."), {
+    glyph: "diagram", action: btn("다이어그램으로 다시 그리기", () => submit(REDRAW),
+      { kind: "small", attrs: { "data-key": `${entry.id}-redraw` } }),
+  });
 }
 
 function entryNode(cid, entry, turn, before) {
@@ -1015,6 +1196,7 @@ function entryNode(cid, entry, turn, before) {
     single && h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))),
     entry.text && h("div", { class: "md" }, renderText(entry.text, context(cid, entry))),
+    redrawOffer(entry),
     wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
     app.FEATURES.show && showView.rest(cid, entry),
     entry.clarification && callout("info", h("p", { class: "message" }, entry.clarification), {
@@ -1100,7 +1282,8 @@ function exportButton(entry, entryUrl) {
 }
 
 function savePdf(entry) {
-  toast("인쇄 창에서 'PDF로 저장'을 고르세요", { ms: 8000 });
+  const live = basisView.livePages(entry, true);
+  toast("인쇄 창에서 'PDF로 저장'을 고르세요" + (live ? ` · 실시간으로 읽은 주소 ${num(live)}개가 포함됩니다` : ""), { ms: 8000 });
   // After the menu has closed and the notice is drawn: printing holds the page.
   setTimeout(() => printTurn(entry), 200);
 }
@@ -1305,7 +1488,7 @@ function tickPending() {
       + "연결이 멈췄을 수도 있습니다. 중지를 누르고 다시 물을 수 있습니다.";
   }
   bar.hidden = !measured;
-  if (measured) bar.value = Math.min(100, Math.round((elapsed / estimate.p80) * 100));
+  if (measured) { const share = Math.round((elapsed / estimate.p80) * 100); if (Number.isFinite(share)) bar.value = Math.max(0, Math.min(100, share)); }
   bar.classList.toggle("over", over);
   // Read out only when the step changes, not every second.
   const label = PHASES.find(([name]) => name === item.phase)?.[1] || "";
@@ -1389,7 +1572,7 @@ function paintEmpty() {
       actions: btn("자료 추가", () => { goSources(); openAdd(); }, { kind: "primary", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
   } else if (!project.warehouse.exists && syncing) {
     const info = syncInfo();
-    fill(emptyBox, emptyState({ glyph: "sync", title: "자료를 읽는 중입니다", text: info.label,
+    fill(emptyBox, emptyState({ glyph: "sync", title: "첫 동기화 중입니다", text: `${info.label} · 끝나면 바로 질문할 수 있습니다.`,
       extra: h("div", { class: "stack" }, h("progress", { max: "100", value: info.percent, "aria-label": "동기화 진행" }), itemLine(itemNode()),
         h("p", { class: "small muted" }, info.detail)),
       actions: btn("진행 상황 보기", goSources, { attrs: { "data-key": "ask-progress" } }) }));
@@ -1403,7 +1586,7 @@ function paintEmpty() {
       `${app.when(project.warehouse.synced_at)} 동기화`].filter(Boolean).join(" · ");
     // Up to four suggestions as left-aligned rows with an arrow (design §5.10), not centred pills.
     fill(emptyBox, emptyState({ glyph: "ask", title: "무엇이 궁금하세요?", text: line,
-      extra: status?.ai.ready && !syncing && withRepo(h("div", { class: "suggest" }, suggestions().map((text, i) =>
+      extra: status?.ai.ready && withRepo(h("div", { class: "suggest" }, suggestions().map((text, i) =>
         h("button", { type: "button", "data-key": `suggest-${i}`, onclick: () => reuse(text) },
           h("span", null, text), icon("right")))), repoSuggestions()) }));
   }
@@ -1416,10 +1599,7 @@ function blocked() {
   const { project, status, chats, cid, deleted } = app.state;
   if (deleted) return "gone";
   if (!project || !status || !cid || !project.warehouse.exists) return "wait";
-  if (project.busy === "sync" || chats?.busy === "sync") {
-    // A quick sync only reads what was added: the question can be written meanwhile.
-    return app.FEATURES.attach && project.busy === "sync" && project.sync.quick ? "reading" : "sync";
-  }
+  // A running sync builds a new file: questions read the last one meanwhile (the server swaps it in after them).
   if (!status.ai.ready) return "ai";
   return models.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
@@ -1430,10 +1610,9 @@ function sendWhy(given = false) {
   const reason = blocked();
   if (reason === "gone") return "이 대화는 삭제됐습니다";
   if (reason === "wait") return "자료를 읽는 중입니다";
-  if (reason === "sync") return "동기화 중에는 질문할 수 없습니다";
   if (reason === "ai") return "AI 연결이 필요합니다";
   if (reason === "model") return "다른 모델을 고르세요";
-  if (given) return reason === "reading" ? READING : "";  // a quick sync runs: the server would refuse
+  if (given) return "";
   return holding() || holdingShots() || (input.value.trim() ? "" : "질문을 입력하세요");
 }
 
@@ -1489,7 +1668,7 @@ function paintComposer() {
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
   const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : "",
-    waiting, running, !!project?.warehouse.exists, leaving].join("|");
+    waiting, running, !!project?.warehouse.exists, leaving, project?.warehouse.stale, project?.warehouse.synced_at].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
@@ -1497,8 +1676,7 @@ function paintComposer() {
         { action: btn("새 대화", () => app.newChat(), { kind: "small", attrs: { "data-key": "gone-new" } }) }),
       composerError && callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" }),
       waiting && waitNote(running, project.warehouse.exists),
-      !waiting && reason === "sync" && callout("info", h("p", null, "동기화 중에는 질문할 수 없습니다."),
-        { action: btn("진행 상황 보기", () => app.go("sources"), { kind: "small" }) }),
+      !waiting && reason !== "gone" && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && callout("warn", h("p", null, status.ai.reason), { head: "AI 연결이 필요합니다.",
@@ -1517,7 +1695,7 @@ function paintComposer() {
   photo.hidden = reason === "gone";
   scopeButton.hidden = !paintScope();
   if (!answering && escArmed) disarmEsc();
-  input.disabled = !answering && (reason === "sync" || reason === "ai" || (!!project && !project.warehouse.exists));
+  input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists));
   const held = holding();
   hint.textContent = reason === "gone" ? "" : held ? held
     : reason === "reading" ? "첨부 파일을 읽는 중입니다"
@@ -1580,6 +1758,20 @@ function holding() {
   const states = trayOf(app.state.cid).map((i) => i.state);
   if (states.some((state) => state === "uploading" || state === "reading")) return READING;
   return states.some((state) => UNREAD.includes(state)) ? STALLED : "";
+}
+
+// One quiet line over the box while the data is not the newest: questions are answered all the same, from the
+// last sync, and the line says from when.
+function dataNote(project, running) {
+  const warehouse = project?.warehouse;
+  if (!warehouse?.exists || !(running || warehouse.stale)) return null;
+  const at = app.when(warehouse.synced_at);
+  const text = running ? `동기화 중 · 질문은 ${at} 동기화 데이터로 답합니다. 끝나면 새 데이터로 바뀝니다.`
+    : `마지막 동기화 ${at} 기준입니다 · 바뀐 내용은 아직 반영되지 않았습니다.`;
+  return h("p", { class: "small muted datanote", "data-key": "data-note" }, text, " ",
+    running ? btn("진행 보기", () => app.go("sources"), { kind: "quiet small" })
+      : btn("지금 동기화", (e) => busy(e.currentTarget, async () => { app.go("sources"); await startSync(); }),
+        { kind: "quiet small", attrs: { "data-key": "note-sync" } }));
 }
 
 // What the held question waits for, in words that change as it goes.

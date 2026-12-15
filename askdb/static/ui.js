@@ -1,6 +1,6 @@
 // Shared building blocks. Everything from the server reaches the page as text nodes or
 // attributes, never as markup.
-import { tokens } from "./code.js";
+import { isColouring, tokens } from "./code.js";
 
 let app = null;
 
@@ -250,15 +250,26 @@ export const copyButton = (text, source, key, label = "복사") =>
 
 const unfolded = new Set();  // keys of long code blocks the reader has opened
 const FOLD = 24;
+const LAZY = 20000;  // characters from which colour is put on after the text is shown
 
 // Highlighted with code.js when `lang` is given. `cls: "pre"` keeps long lines unwrapped.
 export function codeBlock(text, options = {}) {
   const { key, lang = "", cls = "" } = options;
   const source = String(text ?? "");
   const pre = h("pre", { class: `code ${lang ? "" : "wrap"} ${cls}`.replace(/\s+/g, " ").trim(),
-    lang: "en", translate: "no", tabindex: "0", role: "region", "aria-label": "코드" },
-  lang ? tokens(lang, source).map(([name, part]) => (name ? h("span", { class: name }, part) : part)) : source);
+    lang: "en", translate: "no", tabindex: "0", role: "region", "aria-label": "코드" });
   const box = h("div", { class: "codebox" });
+  const note = h("p", { class: "codenote", hidden: true });
+  // Colour is only paint: the text is the source, so copying never takes markup. A long text is shown plain
+  // first and coloured a moment later, so the page never waits for it.
+  const paint = () => {
+    const parts = tokens(lang, source);
+    pre.replaceChildren(...parts.map(([name, part]) => (name ? h("span", { class: name }, part) : part)));
+    if (parts.partial) { note.textContent = `처음 ${num(parts.partial)}줄만 색을 입혔습니다.`; note.hidden = false; }
+  };
+  if (!lang || !isColouring()) pre.append(source);
+  else if (source.length > LAZY) { pre.append(source); setTimeout(paint, 0); }
+  else paint();
   let more = null;
   if (source.replace(/\n$/, "").split("\n").length > FOLD) {
     const set = (open) => {
@@ -281,7 +292,7 @@ export function codeBlock(text, options = {}) {
     pre.classList.toggle("pre", !on);
     wrapper.setAttribute("aria-pressed", String(on));
   }, { kind: "quiet small", attrs: { "aria-pressed": String(wrapped()), "data-key": key ? `${key}-wrap` : null } });
-  box.append(h("div", { class: "codehead" }, h("span", { class: "codelang" }, lang), more, wrapper, copyButton(source, pre, key)), pre);
+  box.append(h("div", { class: "codehead" }, h("span", { class: "codelang" }, lang), more, wrapper, copyButton(source, pre, key)), pre, note);
   return box;
 }
 

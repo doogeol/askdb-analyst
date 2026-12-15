@@ -116,7 +116,9 @@ def bind(project: Project, answer) -> list[dict]:
     snippet covers (the next numbers). Item: {"n", "kind", "source", "path", "lines", "text"}; `sql`
     has only "n" and "kind"."""
     items = [{"n": int(s["n"]), "kind": "doc", "source": s["source"], "path": s["path"], "lines": s["lines"],
-              "text": str(s.get("content") or s.get("text") or "")[:TEXT_CHARS]}
+              "text": str(s.get("content") or s.get("text") or "")[:TEXT_CHARS],
+              **({"by": "meaning"} if s.get("by") == "meaning" else {}),  # found by 의미 검색 alone
+              **({"spec": s["spec"]} if s.get("spec") else {})}  # '§3.5.1.2 · 212쪽' of a spec section
              for s in answer.evidence or []]
     if items and answer.sql and answer.cite:  # the number was only offered when they were numbered
         items.append({"n": len(items) + 1, "kind": "sql"})

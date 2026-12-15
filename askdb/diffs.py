@@ -10,7 +10,7 @@ import difflib
 import re
 from pathlib import Path
 
-from . import files, sources
+from . import diffcache, files, sources
 from .config import Project
 from .ingest import BARE_SECRETS, SECRET_FILES, SECRET_PATTERNS, SKIP_DIRS, matches, redact
 
@@ -51,8 +51,21 @@ def cut(text: str, limit: int | None = None) -> tuple[str, bool]:
 
 # --- two texts ------------------------------------------------------------------------------------
 
-def unified(a: str, b: str, a_name: str, b_name: str, context: int | str = 3) -> dict:
+def unified(a: str, b: str, a_name: str, b_name: str, context: int | str = 3,
+            project: Project | None = None) -> dict:
     """{"text", "note", "truncated", "added", "deleted"} of two texts, both redacted first."""
+    if project is None:
+        return unified_of(a, b, a_name, b_name, context)
+    key = diffcache.key_of(project.root, "text", diffcache.text_hash(a), diffcache.text_hash(b),
+                           a_name, b_name, context)
+    kept = diffcache.STORE.get(project, key)
+    if kept is None:
+        kept = unified_of(a, b, a_name, b_name, context)
+        diffcache.STORE.put(project, key, kept)
+    return kept
+
+
+def unified_of(a: str, b: str, a_name: str, b_name: str, context: int | str = 3) -> dict:
     if max(len(a.splitlines()), len(b.splitlines())) > MAX_LINES:
         raise DiffError(413, f"한쪽이 {MAX_LINES:,}줄을 넘어 비교할 수 없습니다.", "too_large")
     a, b = redact(a)[0].splitlines(), redact(b)[0].splitlines()
@@ -132,9 +145,14 @@ def check_rev(rev: str) -> str:
     return rev
 
 
+KNOWN: set[tuple[str, str]] = set()  # (repository, commit) pairs git has confirmed
+
+
 def commit_of(root: Path, rev: str) -> str:
     """The 40-hex commit of a listed ref name or of a full hash. Nothing else reaches `git diff`."""
     if rev == EMPTY_TREE:
+        return rev
+    if (str(root), rev) in KNOWN:  # a full hash names the same commit for good
         return rev
     if not sources.HEX40.fullmatch(check_rev(rev)):
         rev = next((r["sha"] for r in sources.refs(root) if r["name"] == rev), "")
@@ -149,6 +167,9 @@ def commit_of(root: Path, rev: str) -> str:
         raise DiffError(400, "이 커밋은 askdb가 받아 둔 범위(최근 2000개)에 없습니다.", "not_in_clone") from None
     if not sources.HEX40.fullmatch(found):
         raise DiffError(400, "알 수 없는 커밋이나 브랜치입니다.", "bad_rev")
+    if len(KNOWN) > 4000:
+        KNOWN.clear()
+    KNOWN.add((str(root), found))
     return found
 
 
@@ -246,11 +267,19 @@ def git_patch(root: Path, a: str, b: str, path: str, context: int | str) -> str:
 
 
 def compare_git(root: Path, entry: dict, a_rev: str, b_rev: str, path: str | None,
-                context: int | str, own: str | None = None) -> dict:
-    """{"files", "patch"}: the files that differ, and with `path` that file's patch."""
+                context: int | str, own: str | None = None, project: Project | None = None) -> dict:
+    """{"files", "patch"}: the files that differ, and with `path` that file's patch. With
+    `project`, what was calculated for the same two commits is kept (see `diffcache`)."""
     check_rev(a_rev), check_rev(b_rev)  # both, before the first git call
     a, b = commit_of(root, a_rev), commit_of(root, b_rev)
-    listed = [{**f, "hidden": hidden(f["path"], entry, own)} for f in sources.changed(root, a, b)]
+    store = diffcache.STORE if project is not None else None
+    base = (str(root), a, b)
+    raw = store.get(project, diffcache.key_of(project.root, "list", *base)) if store else None
+    if raw is None:
+        raw = sources.changed(root, a, b)
+        if store:
+            store.put(project, diffcache.key_of(project.root, "list", *base), raw)
+    listed = [{**f, "hidden": hidden(f["path"], entry, own)} for f in raw]  # rules may change: never kept
     if path is None:
         return {"files": listed, "patch": None}
     found = next((f for f in listed if f["path"] == path), None)
@@ -260,6 +289,11 @@ def compare_git(root: Path, entry: dict, a_rev: str, b_rev: str, path: str | Non
         raise DiffError(403, f"{found['hidden']}: 내용을 보여 주지 않습니다.", "hidden")
     if found["added"] + found["deleted"] > MAX_LINES:
         raise DiffError(413, f"바뀐 줄이 {MAX_LINES:,}줄을 넘어 보여 줄 수 없습니다.", "too_large")
-    text, truncated = ("", False) if found["binary"] else cut(git_patch(root, a, b, path, context))
-    return {"files": listed, "patch": {"path": path, "text": text, "truncated": truncated,
-                                       "note": BINARY if found["binary"] else None}}
+    key = diffcache.key_of(project.root, "patch", *base, path, context) if store else None
+    kept = store.get(project, key) if store else None
+    if kept is None:
+        text, truncated = ("", False) if found["binary"] else cut(git_patch(root, a, b, path, context))
+        kept = {"path": path, "text": text, "truncated": truncated, "note": BINARY if found["binary"] else None}
+        if store:
+            store.put(project, key, kept)
+    return {"files": listed, "patch": dict(kept)}

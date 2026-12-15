@@ -179,6 +179,12 @@ def _basis(basis) -> list[list[str]]:
                 f"{table['rows']:,}행" if isinstance(table.get("rows"), int) else ""]
         more = ", ".join(part for part in more if part)
         rows.append(["표", f"{table.get('schema')}.{table.get('table')}" + (f" ({more})" if more else "")])
+    for page in basis.get("live") or []:
+        if not isinstance(page, dict):
+            continue
+        at = str(page.get("at") or "").replace("T", " ")
+        detail = page.get("title") if page.get("state") == "ok" else f"읽지 못함: {page.get('reason') or ''}"
+        rows.append(["실시간", " · ".join(part for part in (at, str(page.get("url") or ""), str(detail or "")) if part)])
     return rows
 
 

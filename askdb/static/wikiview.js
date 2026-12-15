@@ -286,7 +286,7 @@ export function createPreview({ render, onLine }) {
   el.addEventListener("click", (e) => {
     if (e.target.closest("button, a, input, select, textarea") || String(getSelection()).length) return;
     const block = e.target.closest("[data-line]");
-    if (block) onLine(Number(block.getAttribute("data-line")));
+    if (block) onLine(Number(block.getAttribute("data-line")), e.target);
   });
 
   return {

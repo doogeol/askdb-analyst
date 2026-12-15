@@ -355,6 +355,7 @@
 .wk-findlayer mark{background:var(--warn-soft);color:transparent;border-radius:2px}
 .wk-findlayer mark.now{background:var(--accent-soft);box-shadow:0 0 0 2px var(--accent)}
 .wk-ed .wk-text{position:relative}
+.wk-pair .wk-text{overflow:auto}  /* 나란히: the read-only source beside the page */
 :root[data-mode=app] .wk-findlayer{font-size:1rem;line-height:var(--sp-6)}
 /* 자동 줄 바꿈 off: the source views only (a block window stands in the reading column) */
 .wk-ed.nowrap:not(.staged) :is(.wk-text,.wk-mirror,.wk-findlayer){white-space:pre;overflow-wrap:normal}

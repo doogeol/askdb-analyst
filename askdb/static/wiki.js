@@ -257,7 +257,7 @@ function insertDate(edit) {
 function toggleWrap() {
   wrap = !wrap;
   app.setPref("wikiView", { ...readView(app), wrap });
-  for (const edit of allEdits()) edit.ed.setWrap(wrap);
+  for (const edit of allEdits()) { edit.ed.setWrap(wrap); edit.mirror?.el.classList.toggle("nowrap", !wrap); }
   findAgain();
 }
 
@@ -792,7 +792,7 @@ function hitRows(heading) {
     return rows.length > 0 && [heading(word, rows.length), rows.map(row)];
   };
   return [group("tag", "태그"), group("body", "본문에서 찾음"),
-    group("html", "HTML 문서 속 글자"), group("image", "그림 속 글자"),
+    group("html", "HTML 문서 속 글자"), group("image", "그림 속 글자"), group("meaning", "뜻이 비슷한 문서"),
     found.more && h("p", { class: "help wk-note" }, "결과가 더 있습니다. 검색어를 더 길게 쓰면 줄어듭니다.")].flat(Infinity).filter(Boolean);
 }
 
@@ -1125,7 +1125,7 @@ function renderText(text, refs = new Map(), extra = {}) {
     codeBlock: (code, { lang }) => codeBlock(code, { lang }),
     htmlPreview: (code) => codeBlock(code, { lang: "html" }),
     deck: (code) => codeBlock(code),
-    diagram: (code) => diagramNode(app, code, !!extra.live),
+    diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang),
     table: simpleTable,
     fileRef: (value) => {
       const found = value.startsWith(LINK_MARK) && links[Number(value.slice(LINK_MARK.length))];
@@ -1361,7 +1361,7 @@ function paintPage() {
   const view = edit?.view || "read";
   const editable = canEdit(found);
   col.classList.toggle("editing", view !== "read");
-  col.classList.toggle("split", view === "split");
+  col.classList.toggle("split", view === "split" || paired(edit));
   const headBox = headOf(found, entry, view, editable);
   const bar = barOf(found, edit, view, editable);
 
@@ -1557,6 +1557,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
       if (info.reset) Object.assign(edit, { ai: false, asked: false });   // another text: the proposal is not in it
       changed(edit, info.value);
       edit.blocks.changed(info);
+      if (edit.pair) mirrorLater(edit);
     },
     onCaret: (line) => { if (edit.view === "split") edit.preview?.mark(line); if (edit.ed) paintEdit(edit); },   // not while being made
     zoom: () => zoomer.value(),
@@ -1568,7 +1569,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
       make: (title) => makeNote(title, false), self: () => edit.path,
     },
   });
-  edit.preview = createPreview({ render: (value) => linkTables(renderEditing(edit, value), edit.path, value.split("\n")), onLine: (line) => edit.ed.gotoLine(line) });
+  edit.preview = createPreview({ render: (value) => linkTables(renderEditing(edit, value), edit.path, value.split("\n")), onLine: (line, target) => takeBlocks(edit, line, target) });
   edit.blocks = createBlocks({ ed: edit.ed, render: (value) => renderEditing(edit, unmarked(value)),
     onTask: (line) => edit.ed.toggleTask(line) });
   edit.images = createImages(pictureHost(edit));
@@ -1612,6 +1613,7 @@ function setView(value) {
   if (!found) return;
   const edit = edits.get(page.path);
   edit?.images.close();
+  if (edit) edit.pair = false;
   if (value === "read") {
     if (edit) { edit.blocks.close(); edit.view = "read"; flush(edit, { leaving: false }); }
     paintPage();
@@ -1720,7 +1722,7 @@ function modeSeg(view) {
 function barOf(found, edit, view, editable) {
   if (edit) edit.nodes = {};
   const compact = compactHead(view);
-  const modes = editable && modeSeg(view);
+  const modes = editable && modeSeg(paired(edit) ? "split" : view);
   let state = null;
   if (edit) state = edit.nodes.state = h("span", { class: "wk-state" });   // silent: `said` tells what matters
   const writing = !!edit && view !== "read", source = view === "edit" || view === "split";
@@ -1776,8 +1778,85 @@ function workOf(edit, view) {
   edit.nodes.notes = h("div", { class: "wk-notes" });
   if (view === "block") edit.ed.stage(edit.blocks.el);
   else { edit.blocks.close(); edit.ed.stage(null); }
-  return h("div", { class: "wk-work", "data-view": view }, edit.nodes.notes,
-    h("div", { class: "wk-panes" }, edit.ed.el, view === "split" && edit.preview.el));
+  return h("div", { class: "wk-work", "data-view": paired(edit) ? "split" : view }, edit.nodes.notes,
+    h("div", { class: "wk-panes" }, paired(edit) && mirrorOf(edit), edit.ed.el, view === "split" && edit.preview.el));
+}
+
+// 나란히 edits on both sides. There is one text box: the side clicked takes it. The source on the left (view "split")
+// has the drawn page beside it; the page on the right (view "block" with `pair`) has the source beside it, read-only,
+// drawn from the text as it will be saved (a short table row completed only to open a cell is not shown). A side is
+// taken only after an IME composition has ended, and only on the page it was clicked on.
+const paired = (edit) => !!edit && edit.pair === true && edit.view === "block";
+
+function mirrorOf(edit) {
+  if (!edit.mirror) {
+    // not a second text box: one text node, so that a click's offset in it is the offset in the text
+    const box = h("div", { class: "wk-text", tabindex: "0", role: "textbox", "aria-readonly": "true", "aria-multiline": "true",
+      "data-key": "wk-mirror", "aria-label": `${edit.title} 문서 내용 (누르면 여기서 편집)` });
+    box.addEventListener("click", () => takeSource(edit));
+    box.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); takeSource(edit); } });
+    edit.mirror = { box, el: h("div", { class: "wk-ed wk-pair" }, h("div", { class: "wk-editor" }, box)) };
+  }
+  edit.mirror.el.classList.toggle("nowrap", !wrap);
+  paintMirror(edit);
+  return edit.mirror.el;
+}
+
+function paintMirror(edit) {
+  const box = edit.mirror?.box;
+  if (!box || !paired(edit) || edit.dead) return;
+  const text = edit.blocks.settled();
+  if (box.textContent === text) return;
+  const top = box.scrollTop;
+  box.textContent = text;
+  box.scrollTop = top;
+}
+
+// After the change is done (a cell opened in a short row first completes it, then says it is only for the cell).
+function mirrorLater(edit) {
+  if (edit.mirrorFrame) return;
+  edit.mirrorFrame = requestAnimationFrame(() => { edit.mirrorFrame = 0; paintMirror(edit); });
+}
+
+// The page on the right was clicked: it takes the text box, at the block (or table cell) clicked.
+function takeBlocks(edit, line, target) {
+  if (edit.view !== "split" || !current(edit)) return;
+  if (tooBigToDraw(edit.ed.value())) { edit.ed.gotoLine(line); return; }
+  const cell = target?.closest?.("td, th"), row = cell?.closest("tr");
+  edit.ed.core.later(() => {
+    if (edit.view !== "split" || !current(edit) || edit.dead) return;
+    const top = edit.ed.box.scrollTop;
+    edit.images.close();
+    edit.pair = true;
+    edit.view = "block";
+    paintPage();
+    edit.mirror.box.scrollTop = top;
+    edit.blocks.open(line, cell && row ? { row: row.rowIndex, col: cell.cellIndex } : {});
+  });
+}
+
+// The source on the left was clicked: it takes the text box, with the caret (or selection) where it was clicked.
+function takeSource(edit) {
+  if (!paired(edit) || !current(edit)) return;
+  const box = edit.mirror.box, top = box.scrollTop, sel = getSelection(), node = box.firstChild;
+  const offset = (at, n) => (at === node ? n : at === box && n > 0 ? box.textContent.length : 0);
+  let from = 0, to = 0;
+  if (node && sel.rangeCount && box.contains(sel.anchorNode)) {
+    const range = sel.getRangeAt(0);
+    from = offset(range.startContainer, range.startOffset);
+    to = offset(range.endContainer, range.endOffset);
+  }
+  edit.ed.core.later(() => {
+    if (!paired(edit) || !current(edit) || edit.dead) return;
+    edit.images.close();
+    edit.pair = false;
+    edit.view = "split";
+    paintPage();   // the block is closed: the text is as the left side showed it
+    const ed = edit.ed.box, n = ed.value.length;
+    ed.focus({ preventScroll: true });
+    ed.setSelectionRange(Math.min(from, n), Math.min(to, n));
+    ed.scrollTop = top;
+  });
 }
 
 function footOf(edit, found) {
@@ -2003,7 +2082,7 @@ function layout() {
   if (!width) return;
   const desktop = app.state.mode === "desktop";
   const edit = page ? edits.get(page.path) : null;
-  const split = edit?.view === "split";
+  const split = edit?.view === "split" || paired(edit);
   canSplit = desktop && width >= 880;
   docked = !!page?.data && desktop && width >= (split ? 1160 : 1000);
   if (docked || !page?.data) infoOpen = false;
@@ -2029,7 +2108,7 @@ function layout() {
       label.setAttribute("data-tip", SPLIT_TIP);
     }
   }
-  if (split && !canSplit) { edit.view = "edit"; paintPage(); }
+  if (split && !canSplit) { edit.pair = false; edit.view = "edit"; paintPage(); }
 }
 
 function toggleInfo() {

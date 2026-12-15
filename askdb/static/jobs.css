@@ -1,0 +1,31 @@
+/* 작업: the background-work chip (status bar, drawer, a strip at the top of the phone screen) and its panel. Tokens only. */
+#sb-jobs{width:100%}
+#sb-jobs .text{flex:1}
+#sb-jobs .spin,#jobstrip .spin,#dr-jobs .spin{width:12px;height:12px;flex:none;color:var(--accent)}
+#sb-jobs[data-tone=quiet]{color:var(--ink3)}
+:is(#sb-jobs,#dr-jobs,#jobstrip)[data-tone=warn]{color:var(--warn)}
+:is(#sb-jobs,#dr-jobs,#jobstrip)[data-tone=crit]{color:var(--crit)}
+:root[data-rail] #sb-jobs{width:var(--sp-8)}
+#jobstrip{display:none}
+:root[data-mode=app] #jobstrip:not([hidden]){display:flex;order:1;flex:none;align-items:center;gap:var(--sp-2);width:100%;min-height:var(--ctl-sm);padding:var(--sp-1) var(--sp-4);border:0;border-bottom:1px solid var(--line);background:var(--bg-subtle);color:var(--ink2);font:var(--f-meta);font-variant-numeric:tabular-nums;text-align:left}
+:root[data-mode=app] #jobstrip .text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-mode=app] #jobstrip:focus-visible{outline-offset:-3px}
+#jobstrip[data-tone=warn]{background:var(--warn-soft)}
+#jobstrip[data-tone=crit]{background:var(--crit-soft)}
+.jobs-panel .section-title{margin:0}
+.jobcard{gap:var(--sp-2)}
+.jobcard.late{border-color:var(--warn)}
+.jobhead{align-items:center;gap:var(--sp-2)}
+.jobhead .grow{min-width:0;overflow-wrap:anywhere}
+.jobcard p{margin:0;overflow-wrap:anywhere}
+.jobcard p>.icon{vertical-align:-3px}
+.jobcard progress{width:100%}
+.jobcard progress.frozen{opacity:.45}
+.jobitem{font-family:var(--mono,inherit)}
+.jobs-recent{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.jobs-recent li{display:flex;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-2) 0;border-top:1px solid var(--line)}
+.jobs-recent li:first-child{border-top:0}
+.jobs-recent .grow{flex:1;min-width:0;overflow-wrap:anywhere}
+.jobwhy{display:block;color:var(--ink2)}
+.datanote{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);margin:0}
+@media print{#jobstrip,#sb-jobs{display:none!important}}

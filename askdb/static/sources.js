@@ -1,10 +1,11 @@
 // 자료: what to read, filed under categories, the sync that reads it, and what could not be read.
-import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, dataTable, duration, emptyState,
+import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, emptyState,
   errorCallout, iconButton, num, openDialog, openMenu, searchBox, skeleton, summary, switchControl, toast, viewhead,
   when } from "./ui.js";
 import * as upload from "./upload.js";
 import { repointDialog } from "./data.js";
 import * as repo from "./repo.js";
+import * as jobs from "./jobs.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
   files: { word: "파일", glyph: "doc" } };
@@ -34,6 +35,7 @@ export function segHead(app, current, key = "") {
 
 let app, root, actions, column, guide, card, layout, side, search, searchField, tree, treeSelect, selectMore, newTop, damaged, list, left;
 let noPull = false, fullBuild = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
+let kindFilter = "", skipSearch = "";
 let head = null, headFor = "", seg = null;
 let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, autoAll = false, autoPainted = "", shownAuto = false;
 let autoOpen = false, line, lineFor = "", reading = "";  // reading: the source the running sync is on
@@ -97,6 +99,7 @@ function clearSearch() {
 
 export function reset() {
   noPull = fullBuild = logsOpen = skippedOpen = false;
+  kindFilter = skipSearch = "";
   lastPull = runningCard = null;
   reading = "";
   cats = catsError = catsLoading = null;
@@ -212,13 +215,20 @@ export function syncInfo() {
   const quick = !!project.sync.quick;
   const table = {
     pull: ["자료 가져오는 중", 1, 10 * (i - 1) / n, now?.source],
-    crawl: ["사이트 수집하는 중", 1, 10 * ((i - 1) + part) / n, `페이지 ${now?.done}/최대 ${now?.total} · ${now?.source}`],
-    load: ["파일 읽는 중", 2, 10 + 70 * ((i - 1) + part) / n, `${now?.source} · 파일 ${now?.done}/${now?.total}`],
+    crawl: ["사이트 수집하는 중", 1, 10 * ((i - 1) + part) / n, `페이지 ${count(now?.done)}/최대 ${count(now?.total)} · ${now?.source}`],
+    load: ["파일 읽는 중", 2, 10 + 70 * ((i - 1) + part) / n, `${now?.source} · 파일 ${count(now?.done)}/${count(now?.total)}`],
     model: ["분석용 데이터 만드는 중", 3, 85],
     swap: ["마무리하는 중", 4, 97],
+    swap_wait: ["답변이 끝나기를 기다리는 중", 4, 97, "진행 중인 답변이 이전 데이터를 읽고 있습니다. 끝나면 새 데이터로 바꿉니다."],
+    swapped: ["마무리하는 중", 4, 99],
     done: ["마무리하는 중", 4, 100],
   };
   let [label, step, percent, detail] = table[now?.stage] || ["시작하는 중", 1, null, ""];
+  // An Outlook data file tells its folders (mailbox.py): 폴더 n/m · 메일 x건 새로.
+  if (now?.stage === "load" && now.unit === "folder") {
+    label = "메일 읽는 중";
+    detail = `${now.source} · 폴더 ${num(now.done)}/${num(now.total)} · 메일 ${num(now.new || 0)}건 새로`;
+  }
   // A quick sync reads only the files added to the bundles. When it has to build everything
   // after all, its load events name other sources too, and the ordinary words stay.
   const added = project.sources.some((s) => s.type === "files" && s.name === now?.source);
@@ -227,9 +237,11 @@ export function syncInfo() {
     percent = now?.total !== undefined ? 90 * part : null;
     detail = now?.source ? upload.shownName(now.source) : "";
   }
-  return { label, step, quick, percent: percent === null ? null : Math.min(100, percent), detail: detail || "",
+  return { label, step, quick, percent: Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : null, detail: detail || "",
     logs: events.filter((e) => e.stage === "log").slice(-5).map((e) => e.message) };
 }
+
+const count = (n) => (typeof n === "number" ? num(n) : "?");
 
 // The name of the file being read: one quiet line that the next one replaces. It is kept out of
 // screen readers (the title and the bar say how far the sync is). Without a name the last one fades.
@@ -263,6 +275,14 @@ export function progress() {
   if (runningCard) loadAuto();  // a sync just ended: the history and the next time have moved
   runningCard = lastPull = null;
   reading = "";
+  if (asking) {  // pressed, and the server has not answered yet
+    fill(card, h("div", { class: "card sync pad sync-running", "data-key": "sync-asking" },
+      h("div", { class: "head" }, h("span", { class: "spin", "aria-hidden": "true" }),
+        h("div", { class: "grow" }, h("b", { class: "title", "aria-live": "polite" }, "동기화를 시작하는 중…"),
+          h("p", { class: "small muted" }, "서버에 요청을 보냈습니다. 곧 진행 상황이 나타납니다.")))));
+    paintLine();
+    return;
+  }
   fill(card, restingCard());
   paintLine();
   holdSync();
@@ -275,13 +295,16 @@ function buildRunning() {
   const detail = h("p", { class: "small muted num sync-detail" });
   const item = itemNode();
   const log = h("pre", { class: "code", lang: "en" });
+  const where = h("p", { class: "small muted" }, "서버에서 실행 중입니다. 다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다. "
+    + "그동안 대화는 이전 동기화 데이터로 답합니다.");
+  const late = h("div");
   const details = h("details", { hidden: true, open: logsOpen, ontoggle: (e) => { logsOpen = e.target.open; } },
     summary("자세한 기록"), log);
   const cancel = btn("중지", (e) => busy(e.currentTarget, stop), { kind: "small", glyph: "stop", attrs: { "data-key": "sync-stop" } });
   const node = h("div", { class: "card sync pad sync-running" },
     h("div", { class: "head" }, h("span", { class: "spin", "aria-hidden": "true" }), h("div", { class: "grow" }, title, meta), cancel),
-    bar, item, detail, details);
-  return { node, title, meta, bar, detail, item, log, details };
+    bar, item, detail, late, where, details);
+  return { node, title, meta, bar, detail, item, log, details, late, where, lateFor: -1 };
 }
 
 async function stop() {
@@ -310,6 +333,17 @@ function updateRunning() {
   else ui.bar.value = info.percent;
   set(ui.detail, info.detail);
   itemLine(ui.item);
+  // No sign of life for a while: said, with what was read last, instead of a bar that only looks frozen.
+  const job = jobs.jobOf("sync");
+  const quiet = jobs.stalled(job);
+  const step = quiet ? Math.floor(quiet / 15) : -1;
+  if (step !== ui.lateFor) {
+    ui.lateFor = step;
+    fill(ui.late, quiet > 0 && callout("warn", h("p", null, `${quiet}초째 진행이 없습니다.${job.item ? ` 마지막: ${job.item}.` : ""} `
+      + "큰 파일은 오래 걸릴 수 있습니다. 기다리거나 중지하세요."), { head: "아직 실행 중일까요?",
+      action: btn("작업 보기", () => jobs.open(), { kind: "small", attrs: { "data-key": "sync-late" } }) }));
+  }
+  if (job && !job.chat) set(ui.where, "서버에서 실행 중입니다. 다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다. 첫 동기화가 끝나면 질문할 수 있습니다.");
   ui.details.hidden = !info.logs.length;
   set(ui.log, info.logs.join("\n"));
 }
@@ -384,18 +418,31 @@ function restingCard() {
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
+    filesLine(stats) && h("p", { class: "small num", "data-key": "sync-files" }, filesLine(stats)),
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
 
+// The press is answered at once: the card says the request went out before the server answers, and every
+// answer is said (started, already running, refused), never nothing.
+let asking = false;
 export async function start() {
+  const word = fullBuild ? "전체 동기화" : "동기화";
+  const done = jobs.starting(word);
+  asking = true;
+  progress();
   try {
     app.state.justSynced = false;
     await app.api(`${app.base()}/sync`, "POST", { pull: !noPull, ...(fullBuild && { full: true }) });
     fullBuild = false;  // once
     lastPull = runningCard = null;
     await app.loadProject();
+    toast(`${word}를 시작했습니다. 서버에서 실행되므로 다른 메뉴로 가도 계속됩니다.`);
   } catch (error) {
-    app.fail(error);
+    if (error.code === "busy") jobs.refused(error);
+    else app.fail(error);
+  } finally {
+    asking = false;
+    done();
   }
   app.render();
   app.schedule();
@@ -407,7 +454,7 @@ async function syncFiles(base) {
   try {
     await app.api(`${base}/sync`, "POST", { quick: true });
   } catch (error) {
-    if (error.code === "busy") toast("지금은 동기화할 수 없습니다. 작업이 끝난 뒤 ‘지금 동기화’를 누르세요.");
+    if (error.code === "busy") jobs.refused(error);
     else app.fail(error);
   }
   if (base !== app.base()) return;
@@ -918,7 +965,24 @@ function paintSources() {
   paintList();
 }
 
-const targetOf = (source) => source.path || source.url || "";
+const targetOf = (source) => (source.file ? `${source.path}${source.path.includes("\\") ? "\\" : "/"}${source.file}`
+  : source.path || source.url || "");
+const isMailbox = (source) => source.type === "folder" && !!source.file;
+
+// The counts of an Outlook data file's last sync (mailbox.py summary): 폴더, 메일, 새로, 삭제, when.
+function mailboxLine(source) {
+  const box = source.mailbox;
+  if (!box) {
+    return h("p", { class: "small muted", "data-key": `mailbox-${source.name}` },
+      "아직 동기화하지 않았습니다. 첫 동기화는 오래 걸리고, 다음부터는 바뀐 메일만 읽습니다.");
+  }
+  const parts = [box.folders !== undefined && `폴더 ${num(box.folders)}`, box.mails !== undefined && `메일 ${num(box.mails)}`,
+    box.new !== undefined && `새로 ${num(box.new + (box.modified || 0))}`, box.deleted !== undefined && `삭제 ${num(box.deleted)}`,
+    box.bytes !== undefined && upload.bytes(box.bytes), box.synced_at && `마지막 동기화 ${when(box.synced_at)}`].filter(Boolean);
+  const warn = ["locked", "refused", "failed"].includes(box.state);
+  return [h("p", { class: "small muted num", "data-key": `mailbox-${source.name}` }, parts.join(" · ")),
+    box.reason && callout(warn ? "warn" : "info", h("p", null, box.reason))];
+}
 const matches = (source, wanted) => [source.name, labelOf(source), targetOf(source), source.type, KINDS[source.type]?.word]
   .some((value) => String(value || "").toLocaleLowerCase().includes(wanted));
 
@@ -1005,7 +1069,7 @@ function sourceCard(source) {
     cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
     bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },
-    source.type === "folder" && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },
+    source.type === "folder" && !isMailbox(source) && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },
     "sep",
     { label: "제거", icon: "trash", danger: true, disabled: syncing(), hint: syncing() ? "동기화 중" : null, onSelect: () => remove(source) },
   ]), { cls: "small src-more" });
@@ -1028,12 +1092,15 @@ function sourceCard(source) {
       : h("p", { class: "mono src-target", lang: "en", translate: "no" }, targetOf(source)),
     h("div", { class: "meta" },
       source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
+      source.proxy === false && h("span", { class: "chip" }, "프록시 없이"),
       source.network === "private" && h("span", { class: "chip" }, "내부망"),
+      liveOn(source) && h("span", { class: "chip" }, "실시간"),
       count("pending") > 0 && h("span", { class: "chip warn" }, `대기 ${num(count("pending"))}`),
       count("failed") > 0 && h("span", { class: "chip crit" }, `실패 ${num(count("failed"))}`),
       source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
       source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
     missing && callout("info", missing.map((text) => h("p", null, text))),
+    isMailbox(source) && mailboxLine(source),
     folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
       action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
   h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
@@ -1041,9 +1108,76 @@ function sourceCard(source) {
   h("div", { class: "src-state" }, stateChip(source)),
   menu,
   bundle && bundleBody(source, listing, count("pending")),
-  source.type === "github" && repoSection(source));
+  source.type === "github" && repoSection(source),
+  source.type === "site" && liveSection(source));
   if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
   return element;
+}
+
+// --- 실시간으로 읽기 (design-live-web §3, §10) --------------------------------------------------
+
+// On only with the consent time recorded; a hand-edited `live: true` alone reads as off.
+const liveOn = (source) => source.type === "site" && source.live === true && !!source.live_agreed;
+const consentLines = (priv) => [
+  h("p", null, h("strong", null, "실시간으로 읽기를 켭니다.")),
+  h("ul", null,
+    h("li", null, "질문에 답하는 동안 이 사이트의 페이지를 이 컴퓨터에서 바로 읽습니다. 사이트의 접속 기록에 이 컴퓨터(또는 회사 프록시)의 주소와 읽은 시각이 남습니다."),
+    h("li", null, priv ? h("strong", null, "내부 사이트입니다. ") : null,
+      priv ? h("strong", null, "읽은 글은 답을 만들기 위해 연결된 AI 서비스로 보내집니다. 내부 사이트라면 내부 글이 바깥으로 나갈 수 있습니다.")
+        : "읽은 글은 답을 만들기 위해 연결된 AI 서비스로 보내집니다. 내부 사이트라면 내부 글이 바깥으로 나갈 수 있습니다."),
+    h("li", null, "읽은 내용은 저장하지 않습니다. 등록한 주소 아래의 페이지만, 읽기(GET)만, 로그인 없이 읽습니다.")),
+];
+
+async function setLive(source, on) {
+  const base = app.base();
+  if (on) {
+    const sure = await new Promise((resolve) => {
+      let answer = false;
+      const dialog = openDialog({ title: "실시간으로 읽기", body: h("div", { class: "stack" }, consentLines(source.network === "private")),
+        footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }),
+          h("button", { type: "submit", class: "btn primary", "data-key": "live-agree" }, "켜기")],
+        onSubmit: () => { answer = true; dialog.close(); }, onClose: () => resolve(answer) });
+    });
+    if (!sure) return false;
+  }
+  await app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "PATCH", on ? { live: true, agreed: true } : { live: false });
+  if (base === app.base()) await app.loadProject();
+  toast(on ? "실시간으로 읽기를 켰습니다." : "실시간으로 읽기를 껐습니다.");
+  app.render();
+  return true;
+}
+
+const lastCheck = new Map();  // source -> when it was read last (the server asks for 60 seconds between two)
+
+function liveSection(source) {
+  const on = liveOn(source);
+  const result = h("p", { class: "small muted live-result", role: "status", "aria-live": "polite", "data-key": `live-result-${source.name}` });
+  const check = btn("지금 읽어 보기", async () => {
+    const base = app.base();
+    if (Date.now() - (lastCheck.get(source.name) || 0) < 60000) {
+      fill(result, "60초에 한 번만 읽어 볼 수 있습니다.");
+      return;
+    }
+    lastCheck.set(source.name, Date.now());
+    fill(result, "읽는 중…");
+    try {
+      await busy(check, async () => {
+        const got = await app.api(`${base}/sources/${encodeURIComponent(source.name)}/live-check`, "POST", {});
+        fill(result, got.ok ? `읽음 · ${got.title || "제목 없음"} · ${num(got.chars)}자` : `읽지 못함 · ${got.reason}`);
+      });
+    } catch (error) {
+      fill(result, `읽지 못함 · ${error.message || error}`);
+    }
+  }, { kind: "small", attrs: { "data-key": `live-check-${source.name}` } });
+  const toggle = switchControl({ label: "실시간으로 읽기", checked: on, key: `live-${source.name}`,
+    describedby: `live-help-${source.name}`,
+    onchange: async (next, element) => { if (!(await setLive(source, next))) element.setChecked(!next); } });
+  return h("div", { class: "src-extra live-box", "data-live": on ? "on" : "off" },
+    toggle,
+    h("p", { class: "small muted", id: `live-help-${source.name}` }, on
+      ? `질문할 때 지금 페이지를 읽습니다 · 동의 ${String(source.live_agreed).slice(0, 10)}`
+      : "질문할 때 이 사이트의 지금 페이지를 읽습니다. 메뉴·공지처럼 자주 바뀌는 사이트에 켜세요."),
+    on && h("div", { class: "row" }, check, result));
 }
 
 // 저장소 분석 of a GitHub source (repo.js keeps the section across repaints of the list).
@@ -1175,20 +1309,70 @@ function breakdown(byReason) {
   return parts.join(" · ");
 }
 
+// Kinds of reasons a file could not be opened or parsed (askdb/isolate.py), as the summary names them.
+const UNREAD = { "암호화/보안 문서": "보안 문서", "읽는 중 응답 없음": "응답 없음", "다른 프로그램이 사용 중": "사용 중",
+  "클라우드 전용 파일": "클라우드 전용", "형식이 맞지 않음": "형식 불일치", "너무 큼": "너무 큼", "읽다가 오류": "오류" };
+const kindOf = (reason) => String(reason).split(":")[0].trim();
+
+// "파일 4,000개 중 3,950개 읽음 · 50개 건너뜀: 보안 문서 41, 응답 없음 3, …"
+function filesLine(stats) {
+  if (!stats || stats.files_total === undefined) return null;
+  const left = stats.files_total - stats.files_read;
+  const kinds = Object.entries(stats.unread_by_reason || {}).filter(([kind]) => UNREAD[kind])
+    .map(([kind, count]) => `${UNREAD[kind]} ${num(count)}`);
+  return `파일 ${num(stats.files_total)}개 중 ${num(stats.files_read)}개 읽음`
+    + (left > 0 ? ` · ${num(left)}개 건너뜀${kinds.length ? `: ${kinds.join(", ")}` : ""}` : "");
+}
+
+// 다시 시도: the files remembered as unreadable are opened again, by a sync started now.
+async function retrySkipped(target, what) {
+  try {
+    await app.api(`${app.base()}/skipped/retry`, "POST", what);
+  } catch (error) {
+    if (error.code === "busy") { toast("동기화가 끝난 뒤 다시 시도하세요."); return; }
+    app.fail(error);
+    return;
+  }
+  await busy(target, start);
+}
+
+function skippedTable(found) {
+  const shown = found.slice(0, 200);
+  return h("div", { class: "card tablecard" },
+    h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "제외된 파일", "data-scroll": "skipped" },
+      h("table", null,
+        h("thead", null, h("tr", null, ["자료", "경로", "이유", ""].map((c) => h("th", { scope: "col" }, c)))),
+        h("tbody", null, shown.map((r) => h("tr", null,
+          h("td", null, r.source), h("td", { class: "wrap mono", lang: "en", translate: "no" }, r.path),
+          h("td", { class: "wrap" }, r.reason),
+          h("td", null, UNREAD[kindOf(r.reason)] && btn("다시 시도",
+            (e) => retrySkipped(e.currentTarget, { source: r.source, path: r.path }),
+            { kind: "quiet small", attrs: { "data-key": `skip-retry-${r.source}-${r.path}`, "aria-label": `${r.path} 다시 시도` } }))))))),
+    h("div", { class: "tablefoot" }, h("span", null, found.length > 200 ? `${num(found.length)}개 중 처음 200개` : `${num(found.length)}개`)));
+}
+
 function leftOut(review) {
   const { rows, truncated, by_reason: byReason } = review.skipped;
   if (!review.problems.length && !rows.length) return null;
   const names = [...new Set(rows.map((r) => r.source))];
   if (!names.includes(filter)) filter = "";
-  const chosen = filter ? rows.filter((r) => r.source === filter) : rows;
+  const kinds = Object.keys(byReason || {});
+  if (!kinds.includes(kindFilter)) kindFilter = "";
+  const pick = () => {
+    const words = skipSearch.trim().toLowerCase();
+    return rows.filter((r) => (!filter || r.source === filter) && (!kindFilter || kindOf(r.reason) === kindFilter)
+      && (!words || `${r.path} ${r.reason}`.toLowerCase().includes(words)));
+  };
   const table = h("div");
   const paintTable = () => {
-    const found = filter ? rows.filter((r) => r.source === filter) : rows;
-    fill(table, dataTable({ columns: ["자료", "경로", "이유"], rows: found.slice(0, 200).map((r) => [r.source, r.path, r.reason]) },
-      { key: "skipped", label: "제외된 파일" }),
-    found.length > 200 && h("p", { class: "help" }, "처음 200개만 보입니다."));
+    const found = pick();
+    const again = kindFilter && UNREAD[kindFilter] && found.length > 0 && btn(`‘${UNREAD[kindFilter]}’ 모두 다시 시도`,
+      (e) => retrySkipped(e.currentTarget, { kind: kindFilter, ...(filter && { source: filter }) }),
+      { kind: "small", attrs: { "data-key": "skip-retry-kind" } });
+    fill(table, again && h("div", { class: "row" }, again), found.length ? skippedTable(found)
+      : h("p", { class: "help" }, "맞는 파일이 없습니다."));
   };
-  if (chosen.length) paintTable();
+  paintTable();
   // The reasons are counted over all rows, also when the list itself is cut off.
   const count = total(byReason) ? num(total(byReason)) : `${num(rows.length)}${truncated ? "+" : ""}`;
   const why = breakdown(byReason);
@@ -1197,10 +1381,19 @@ function leftOut(review) {
     review.problems.map((p) => callout("crit", h("p", { class: "message" }, p))),
     rows.length > 0 && h("details", { open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
       summary(`제외된 파일 ${count}개${why ? ` · ${why}` : ""}`, { "data-key": "skipped" }),
-      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF, 한글(.hwp), Outlook 메일(.msg)은 읽는 구성 요소가 설치되어 있어야 가져옵니다. 메일은 .msg·.eml로 저장해 넣으세요(.pst/.ost는 읽지 않습니다)."),
-      names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
-        h("select", { id: "skip-source", "data-key": "skip-source", onchange: (e) => { filter = e.target.value; paintTable(); } },
-          h("option", { value: "" }, "전체"), names.map((n) => h("option", { value: n, selected: n === filter }, n)))),
+      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF, 한글(.hwp), Outlook 메일(.msg)은 읽는 구성 요소가 설치되어 있어야 가져옵니다. Outlook 데이터 파일(.pst/.ost)은 폴더와 함께 읽지 않고, 자료 추가 › 폴더에 파일 경로를 적어 따로 등록하면 바뀐 메일만 읽습니다."),
+      h("p", { class: "help" }, "보안(DRM)·암호화 문서, 여는 데 응답이 없는 파일, 다른 프로그램이 잠근 파일은 건너뛰고 동기화를 계속합니다. 바뀌지 않은 보안 문서는 다음 동기화 때 다시 열지 않습니다. ‘다시 시도’를 누르면 다시 열어 봅니다."),
+      h("div", { class: "row skipfilters" },
+        names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
+          h("select", { id: "skip-source", "data-key": "skip-source", onchange: (e) => { filter = e.target.value; paintTable(); } },
+            h("option", { value: "" }, "전체"), names.map((n) => h("option", { value: n, selected: n === filter }, n)))),
+        kinds.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-kind" }, "이유"),
+          h("select", { id: "skip-kind", "data-key": "skip-kind", onchange: (e) => { kindFilter = e.target.value; paintTable(); } },
+            h("option", { value: "" }, "전체"),
+            kinds.map((k) => h("option", { value: k, selected: k === kindFilter }, `${k} ${num(byReason[k])}`)))),
+        h("div", { class: "field skipfilter" }, h("label", { for: "skip-search" }, "찾기"),
+          searchBox({ label: "경로나 이유로 찾기", value: skipSearch, key: "skip-search", attrs: { id: "skip-search" },
+            oninput: (value) => { skipSearch = value; paintTable(); } }))),
       table),
   ];
 }
@@ -1228,15 +1421,74 @@ export function openAdd() {
   const checks = { github: checkbox(), site: checkbox() };
   const verify = (kind) => h("label", { class: "check" }, checks[kind], h("span", null, "추가하기 전에 접근할 수 있는지 확인"));
   let dialog = null;
+  // Whether this site is collected through the proxy the computer is set to; on unless it is unchecked.
+  const useProxy = checkbox(), proxyName = h("span", null, "시스템 설정 프록시 사용"), proxyFound = h("span", null, "확인하는 중");
+  const proxyRow = h("div", { class: "field" }, h("label", { class: "check" }, useProxy, proxyName),
+    h("p", { class: "help", "data-key": "add-proxy-found" }, proxyFound, " · ",
+      btn("설정 › 네트워크", () => { document.getElementById("dlg").close(); app.openNetworkSettings(); },
+        { kind: "quiet small", attrs: { "data-key": "add-proxy-settings" } })));
+  app.api("/api/settings/proxy").then((net) => {
+    const now = net.found;
+    proxyName.textContent = net.mode === "manual" ? "설정 › 네트워크의 프록시 사용"
+      : `${net.windows ? "Windows" : "시스템 설정"} 프록시 ${net.windows ? "설정 " : ""}사용`;
+    proxyFound.textContent = net.mode === "manual" ? `직접 입력한 프록시: ${net.address}`
+      : net.mode === "off" ? "설정에서 '사용 안 함'이라 직접 접속합니다"
+      : now.script ? `자동 구성 스크립트가 주소마다 정합니다 (지금 예: ${now.proxy || "직접"})`
+      : `찾은 프록시: ${now.proxy || "없음"}`;
+  }).catch(() => { proxyFound.textContent = "프록시 설정을 확인하지 못했습니다"; });
+  // 실시간으로 읽기: off by default; turning it on opens the consent text, and 추가 waits for the second box.
+  const liveBox = checkbox(), liveSure = checkbox();
+  liveBox.checked = false;
+  liveSure.checked = false;
+  const sureRow = h("div", { class: "field live-consent", hidden: true },
+    h("div", { class: "callout info" }, h("div", { class: "body" }, consentLines(false))),
+    h("label", { class: "check" }, liveSure, h("span", null, "위 내용을 확인했습니다")));
+  const liveRow = h("div", { class: "field" }, h("label", { class: "check" }, liveBox, h("span", null, "실시간으로 읽기")),
+    h("p", { class: "help" }, "질문할 때 이 사이트의 지금 페이지를 읽습니다. 메뉴·공지처럼 자주 바뀌는 사이트에 켜세요."), sureRow);
+  const gate = () => {
+    sureRow.hidden = !liveBox.checked;
+    add.disabled = kind === "site" && liveBox.checked && !liveSure.checked;
+  };
+  liveBox.addEventListener("change", () => { liveSure.checked = false; gate(); });
+  liveSure.addEventListener("change", gate);
   const pick = upload.picker({ onError: (error) => dialog?.setError(error) });
+  // A path to an Outlook data file: its size and the time of a first sync, before it is added.
+  const mailboxNote = h("div", { "data-key": "add-mailbox", "aria-live": "polite" });
+  let mailboxAsked = "";
+  const checkMailbox = async () => {
+    const value = folder.value.trim().replace(/^["']+|["']+$/g, "").trim();
+    if (!/\.(pst|ost)$/i.test(value)) {
+      mailboxAsked = "";
+      fill(mailboxNote);
+      return;
+    }
+    if (value === mailboxAsked) return;
+    mailboxAsked = value;
+    fill(mailboxNote, h("p", { class: "help" }, "파일을 확인하는 중"));
+    try {
+      const found = await app.api(`${base}/sources/mailbox-check`, "POST", { target: value });
+      if (mailboxAsked !== value) return;
+      const [low, high] = found.estimate.map((s) => Math.max(1, Math.round(s / 60)));
+      fill(mailboxNote, callout(found.problem ? "warn" : "info", [
+        h("p", { class: "num" }, `Outlook 데이터 파일 · ${upload.bytes(found.size)} · 첫 동기화 예상 ${num(low)}~${num(high)}분`),
+        h("p", null, "큰 파일의 첫 동기화는 오래 걸립니다. 그동안 다른 자료의 동기화도 함께 기다립니다. 다음부터는 바뀐 메일만 읽어 빠릅니다."),
+        h("p", null, "메일 본문과 보낸·받는 사람, 날짜를 읽습니다. 첨부는 이름과 크기만 적고 내용은 읽지 않습니다. 일정·연락처·작업은 읽지 않습니다."),
+        found.problem && h("p", { class: "message" }, found.problem)]));
+    } catch (error) {
+      if (mailboxAsked === value) fill(mailboxNote, callout("warn", h("p", { class: "message" }, error.message || String(error))));
+    }
+  };
+  folder.addEventListener("change", () => { checkMailbox(); });
+  folder.addEventListener("blur", () => { checkMailbox(); });
   const panels = {
-    folder: h("div", { class: "stack", "data-type-panel": "folder" }, field("add-folder", "폴더 경로", folder,
-      "Finder에서 폴더를 고르고 ⌥⌘C(경로 이름 복사), Windows에서는 Shift+우클릭 > 경로로 복사 후 붙여 넣으세요. ~/ 로 시작해도 됩니다.")),
+    folder: h("div", { class: "stack", "data-type-panel": "folder" }, field("add-folder", "폴더 또는 Outlook 데이터 파일 경로", folder,
+      "Finder에서 폴더를 고르고 ⌥⌘C(경로 이름 복사), Windows에서는 Shift+우클릭 > 경로로 복사 후 붙여 넣으세요. ~/ 로 시작해도 됩니다. "
+      + "Outlook 메일은 .pst/.ost 파일의 경로를 적습니다(복사하지 않고 그 자리에서 읽음)."), mailboxNote),
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
       field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
       field("add-url", "주소", address, "같은 사이트의 하위 페이지만 수집합니다. 로그인이 필요한 사이트와 JavaScript로 그리는 화면은 지원하지 않습니다."),
-      field("add-scope", "범위", scope), field("add-pages", "최대 페이지 수", pages), verify("site")),
+      field("add-scope", "범위", scope), field("add-pages", "최대 페이지 수", pages), verify("site"), proxyRow, liveRow),
     files: h("div", { class: "stack", "data-type-panel": "files", hidden: true }, pick.node,
       upload.missingFormats(app.state.status)
         && callout("info", upload.missingFormats(app.state.status).map((text) => h("p", null, text)))),
@@ -1271,7 +1523,7 @@ export function openAdd() {
     field("add-exclude", "이 파일은 빼기", exclude, "쉼표로 구분합니다. * 는 아무 글자나 뜻합니다.")));
   let kind = "folder";
   // Two steps in one dialog: the kinds as a list of rows, then the form of the kind that was chosen.
-  const KIND_ROWS = [["folder", "폴더", "src", "이 컴퓨터나 공유 폴더의 문서와 표를 읽습니다."],
+  const KIND_ROWS = [["folder", "폴더", "src", "이 컴퓨터나 공유 폴더의 문서와 표, Outlook 메일 파일(.pst/.ost)을 읽습니다."],
     ["github", "GitHub 저장소", "git", "저장소의 코드와 문서를 가져옵니다."],
     ["site", "웹사이트", "globe", "주소 아래의 페이지를 수집합니다."],
     ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."]];
@@ -1295,6 +1547,7 @@ export function openAdd() {
       return;
     }
     choose(value);
+    gate();
     kindHead.querySelector(".kindname").textContent = KIND_ROWS.find(([key]) => key === value)[1];
     const first = form.querySelector(`[data-type-panel=${value}] input:not([type=hidden],[type=checkbox],[type=file]),[data-type-panel=${value}] .picker .btn`);
     first?.focus();
@@ -1339,6 +1592,11 @@ export function openAdd() {
       const split = (s) => s.split(",").map((p) => p.trim()).filter(Boolean);
       Object.assign(body, { target: value, exclude: split(exclude.value), verify: kind === "folder" ? true : checks[kind].checked });
       if (kind === "site") {
+        body.proxy = useProxy.checked;
+        if (liveBox.checked) {
+          if (!liveSure.checked) return wrong(liveSure, "실시간으로 읽기의 안내를 확인했는지 체크하세요.");
+          Object.assign(body, { live: true, agreed: true });
+        }
         body.max_pages = scope.value === "page" ? 1 : Number(pages.value);
         if (!Number.isInteger(body.max_pages) || body.max_pages < 1 || body.max_pages > 500) {
           return wrong(pages, "최대 페이지 수는 1에서 500 사이의 정수입니다.");
@@ -1365,7 +1623,8 @@ export function openAdd() {
       return target()?.setAttribute("aria-invalid", "true");
     }
     dialog.close();
-    toast(kind === "files" ? "자료를 추가했습니다."
+    toast(entry.file ? "자료를 추가했습니다. 첫 동기화는 오래 걸리고, 다음부터는 바뀐 메일만 읽습니다."
+      : kind === "files" ? "자료를 추가했습니다."
       : kind === "github" ? "자료를 추가했습니다. 모든 브랜치와 전체 이력을 곧 받습니다."
       : "자료를 추가했습니다. 동기화하면 반영됩니다.");
     // The new card is brought into view.

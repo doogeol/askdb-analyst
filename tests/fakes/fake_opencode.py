@@ -192,6 +192,11 @@ async def work(prompt):
             if not nonce:
                 sql = ROWS
                 report["chart"] = {"type": "bar", "title": "금액", "x": "order_id", "y": ["amount"]}
+            if MODE == "text-art" and not nonce:  # draws in characters first; draws a ```diagram when asked again
+                if "글자로 그린 그림을 다이어그램" in prompt:
+                    answer = "구조입니다.\n\n```diagram\n[화면]\nweb: 웹 화면\n[서버]\napi: 주문 API\nweb -> api\n```"
+                else:
+                    answer = "구조입니다.\n\n```\n┌──────┐\n│ 웹   │\n└──┬───┘\n   ▼\n┌──────┐\n│ API  │\n└──────┘\n```"
             if MODE == "bad-report":
                 assert await call("report", answer=answer, sql="SELECT nope")
             assert not await call("report", answer=answer, sql=sql, **report)

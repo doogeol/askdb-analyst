@@ -206,7 +206,7 @@ def clean_path(rel: str) -> list[str]:
     name = cleaned[-1]
     extension = os.path.splitext(name)[1].lower()
     if extension in mail.ARCHIVES:
-        raise Refused(mail.ARCHIVE_REASON)
+        raise Refused(mail.UPLOAD_REASON)
     if extension and extension not in ACCEPTED:
         raise Refused(UNSUPPORTED)
     return cleaned

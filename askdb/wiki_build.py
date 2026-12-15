@@ -24,7 +24,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import apps, backends, model, wiki
+from . import app_usage, apps, backends, model, wiki
 from .config import Project
 from .db import LOCKED
 
@@ -553,14 +553,23 @@ def empty_project():
 
 async def build(project: Project, choice, given: dict, on_event=None, gate=None) -> dict:
     """`given`: {"sources": [..] | None, "minutes": n | None (no limit), "max_calls": n | None}. Every stop, cancel
-    included, still writes what the notes gave. `max_calls` 0 needs no model."""
+    included, still writes what the notes gave. `max_calls` 0 needs no model. Through an app connection
+    only when the person switched "wiki_build" on (app_usage): each call then waits for its turn and counts."""
+    if given.get("max_calls") != 0 and choice.backend in apps.ADAPTERS:
+        refuse(project)
+        if reason := app_usage.refusal(choice.backend, "wiki_build"):
+            raise backends.BackendError(reason)
+        with apps.purpose("wiki_build"):
+            return await _build(project, choice, given, on_event, gate)
+    return await _build(project, choice, given, on_event, gate)
+
+
+async def _build(project: Project, choice, given: dict, on_event=None, gate=None) -> dict:
     began = time.monotonic()
     emit = on_event or (lambda event: None)
     most = given.get("max_calls")
     refuse(project)
     if most != 0:
-        if choice.backend in apps.ADAPTERS:  # many calls in a row: not through a person's own app
-            raise backends.BackendError("위키 만들기는 여러 번 묻는 일괄 작업이라 앱 연결로는 할 수 없습니다.")
         settings, file_error = backends.load_settings()
         state = backends.status_of(settings, choice, file_error)
         if not state["ready"]:

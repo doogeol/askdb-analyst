@@ -9,7 +9,7 @@ from test_web import ask, client, new_chat, post
 
 def test_only_an_automatic_sync_asks_to_keep_the_warehouse(tmp_path):
     assert "--keep-if-source-fails" not in web.sync_command(tmp_path, pull=True)
-    assert web.sync_command(tmp_path, pull=True, auto=True)[-1] == "--keep-if-source-fails"
+    assert web.sync_command(tmp_path, pull=True, auto=True)[-2:] == ["--keep-if-source-fails", "--swap-gate"]
 
 
 def test_the_command_line_hands_the_flag_to_sync(tmp_path, monkeypatch, capsys):

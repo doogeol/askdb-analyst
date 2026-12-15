@@ -705,16 +705,55 @@ def render(source: str, theme: str = "light") -> Drawn:
 
 # --- a diagram asked for in a conversation ------------------------------------------------------
 
-ASKED = re.compile(r"다이어그램|순서도|흐름도|플로우|시퀀스|관계도|diagram|flow ?chart|flow|mermaid", re.IGNORECASE)
-RULE = """[다이어그램] 사용자가 그림(순서도·흐름·순서 다이어그램)을 요청했다. 글자(│ ─ → +)로 그리지 말고 answer 에
-```mermaid 블록으로 넣는다. askdb 는 두 가지만 그린다: `flowchart TD`(또는 LR) 순서도와 `sequenceDiagram`. 예:
-```mermaid
-flowchart TD
-  A[요청] --> B{조건?}
-  B -->|예| C[처리]
-  B -->|아니오| D[검토]
-```
-노드 글자는 짧게 쓰고, style·classDef·subgraph·click 같은 그 밖의 문법은 쓰지 않는다."""
+# The same words as `ASKED` of static/boxdiagram.js (tests/test_chat_diagram.py keeps the two equal).
+ASKED = re.compile(r"다이어그램|순서도|흐름도|플로우|시퀀스|관계도|구조도|구성도|아키텍처|diagram|flow ?chart|flow|mermaid|architecture",
+                   re.IGNORECASE)
+# askdb's own box diagram (static/boxdiagram.js draws it in the page): the syntax, and two drawings of it.
+SYNTAX = """```diagram 문법(한 줄에 하나):
+제목: 그림 제목            (선택)
+[묶음 이름] #파랑           묶음(층). 아래 상자들이 다음 [묶음]까지 이 묶음에 든다. 색은 선택
+id: 상자 이름 | 짧은 메모 #초록   상자. id 는 영문·숫자·한글, 메모와 색은 선택
+a -> b: 화살표 글            화살표. 글은 선택, a -> b -> c 처럼 이어도 되고 <-> 는 양쪽
+색은 #파랑 #초록 #주황 #빨강 #보라 #청록 #회색 만 쓴다. 묶음이 없으면 화살표 순서대로 위에서 아래로 놓인다."""
+EXAMPLE_STRUCTURE = """```diagram
+제목: 주문 시스템 구조
+[화면] #파랑
+web: 웹 화면 | 고객 주문
+admin: 관리자 화면
+[서버] #초록
+api: 주문 API
+pay: 결제 모듈 | 외부 PG 연동
+[저장소] #회색
+db: 주문 DB
+web -> api: 주문 요청
+admin -> api
+api -> pay
+api -> db: 저장
+```"""
+EXAMPLE_FLOW = """```diagram
+제목: 환불 처리 흐름
+req: 환불 요청
+check: 7일 이내인가?
+ok: 바로 환불 #초록
+review: 담당자 검토 #주황
+req -> check
+check -> ok: 예
+check -> review: 아니오
+```"""
+RULE = f"""[다이어그램] 사용자가 그림(구조·흐름·관계·순서)을 요청했다. 글자 그림은 절대 그리지 않는다:
+│ ─ ┌ ┐ └ ┘ ├ 같은 선 문자, +---+ 상자, 줄 사이의 ↓ ▼ v 화살표를 코드 블록에도 본문에도 쓰지 않는다.
+대신 answer 에 ```diagram 블록을 넣는다(구조·구성·관계·흐름). 순서대로 주고받는 메시지(시퀀스)만 ```mermaid 의
+sequenceDiagram 으로 쓴다. 블록 앞뒤에 짧은 설명 글을 붙인다.
+{SYNTAX}
+예 1(구조):
+{EXAMPLE_STRUCTURE}
+예 2(흐름):
+{EXAMPLE_FLOW}
+상자 이름은 짧게(20자 안팎), 상자는 30개 이내로 쓴다."""
+# The wiki's AI: the same, shorter, for a page that needs a drawing.
+WIKI_RULE = ("- 구조·흐름·관계를 그림으로 보여야 하면 선 문자(│ ─ ┌ +---+)로 그리지 말고 ```diagram 블록으로 씁니다"
+             "(순서대로 주고받는 메시지만 ```mermaid sequenceDiagram).\n"
+             "  ```diagram 문법: `제목: 글`, `[묶음] #파랑`, `id: 상자 이름 | 메모 #초록`, `a -> b: 화살표 글` 한 줄에 하나.\n")
 
 
 def extra_hook(project, hub, node, data) -> tuple[list[str], None, dict]:

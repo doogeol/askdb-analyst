@@ -8,7 +8,7 @@ import uuid
 from importlib import resources
 from pathlib import Path
 
-from . import md
+from . import codecolor, md
 from .config import Project
 
 PAGE = """<!doctype html>
@@ -31,11 +31,11 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.c,th.c{text-alig
 .md h1,.md h2{font-size:17px;margin:20px 0 8px}.md h3,.md h4{font-size:15px;margin:16px 0 6px}.md p,.md ul,.md ol{margin:12px 0}.md ul,.md ol{padding-left:20px}
 .md blockquote{margin:12px 0;padding-left:12px;border-left:3px solid var(--grid);color:var(--ink2)}.md hr{border:0;border-top:1px solid var(--grid)}
 code{font-size:12.5px;background:color-mix(in srgb,var(--grid) 40%,transparent);border-radius:4px;padding:1px 4px}pre code{font-size:inherit;background:none;padding:0}
-</style></head><body>
+__CODECSS__</style></head><body>
 <h1>__QUESTION__</h1><p class="muted">__WHEN__</p><div class="md">__ANSWER__</div>__ASSUMPTIONS__
 <figure id="chart"></figure><div id="tip"></div>
 <h2>표</h2><div class="scroll">__TABLE__</div>
-<h2>SQL</h2><pre>__SQL__</pre>
+<h2>SQL</h2><pre><code>__SQL__</code></pre>
 <script>__CHARTJS__
 drawChart(document.getElementById("chart"), document.getElementById("tip"), __SPEC__);</script></body></html>
 """
@@ -90,7 +90,8 @@ def write_report(project: Project, question: str, answer) -> Path:
         "__ANSWER__": md.to_html(answer.text),
         "__ASSUMPTIONS__": f"<h2>가정</h2><ul>{assumptions}</ul>" if assumptions else "",
         "__TABLE__": table_html(answer.result),
-        "__SQL__": html.escape(answer.sql),
+        "__SQL__": codecolor.render("sql", answer.sql),
+        "__CODECSS__": codecolor.CSS,
         "__SPEC__": spec_json,
         "__CHARTJS__": resources.files("askdb").joinpath("static", "chart.js").read_text(encoding="utf-8"),
     }

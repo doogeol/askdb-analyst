@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
 import errno
+import glob
 import hashlib
 import json
 import os
@@ -27,7 +29,7 @@ import anthropic
 import duckdb
 
 from . import scoped
-from . import __version__, agent, apps, cli_claude, cli_opencode, direct, extract, osdep, textmode, vault
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, direct, extract, netconf, osdep, textmode, vault, winshim
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
@@ -82,8 +84,8 @@ def settings_path() -> Path:
 
 def defaults() -> dict:
     return {"version": 1, "backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
-            "direct": direct.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "wiki": {"me": ""}, "image_models": {}}
+            "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
+            "proofs": [], "cite": True, "followups": True, "semantic": True, "wiki": {"me": ""}, "image_models": {}}
 
 
 def check_backend(value) -> str | None:
@@ -104,6 +106,12 @@ def check_cite(value) -> bool:
     if isinstance(value, bool):
         return value
     raise ValueError("근거 번호 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
+
+
+def check_semantic(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError("의미 검색 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
 
 
 def check_followups(value) -> bool:
@@ -168,6 +176,7 @@ def validate(data: dict) -> dict:
     out["proofs"] = [check_proof(p) for p in proofs][-KEEP_PROOFS:]
     out["cite"] = check_cite(data.get("cite", True))
     out["followups"] = check_followups(data.get("followups", True))
+    out["semantic"] = check_semantic(data.get("semantic", True))
     out["wiki"] = check_wiki(data.get("wiki", {}))
     out["image_models"] = check_image_models(data.get("image_models", {}))
     return out
@@ -206,6 +215,7 @@ def load_settings() -> tuple[dict, str | None]:
             with contextlib.suppress(ValueError):
                 out[name]["model"] = check_model(data.get(name, {}).get("model"))
     out["direct"] = direct.load_section(data.get(direct.NAME))  # a damaged section means its defaults
+    out["proxy"] = netconf.load_section(data.get("proxy"))
     for proof in data.get("proofs", []):
         with contextlib.suppress(ValueError):
             out["proofs"].append(check_proof(proof))
@@ -214,6 +224,8 @@ def load_settings() -> tuple[dict, str | None]:
         out["cite"] = check_cite(data.get("cite", True))  # a 0.7.0 file has none: on
     with contextlib.suppress(ValueError):
         out["followups"] = check_followups(data.get("followups", True))
+    with contextlib.suppress(ValueError):
+        out["semantic"] = check_semantic(data.get("semantic", True))  # files before 0.8.1 have none: on
     with contextlib.suppress(ValueError):
         out["wiki"] = check_wiki(data.get("wiki", {}))
     with contextlib.suppress(ValueError):
@@ -231,6 +243,7 @@ def save_settings(data: dict) -> None:
             osdep.make_private(file.fileno())  # a leftover temp file keeps its old mode otherwise
             unused = {name for name in apps.ADAPTERS if data.get(name) == apps.defaults()}  # not written at all
             unused |= set() if data.get("image_models") else {"image_models"}
+            unused |= {"proxy"} if data.get("proxy") == netconf.defaults() else set()
             json.dump({**{key: value for key, value in data.items() if key not in unused},
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
@@ -262,6 +275,8 @@ def update_settings(changes: dict) -> None:
         merged["cite"] = changes["cite"]
     if "followups" in changes:
         merged["followups"] = changes["followups"]
+    if "semantic" in changes:
+        merged["semantic"] = changes["semantic"]
     if "wiki" in changes:
         merged["wiki"] = changes["wiki"]
     save_settings(validate(merged))
@@ -302,6 +317,39 @@ def grant_app_consent(name: str, login: str, boxes: dict) -> None:
     save_settings(validate(settings))
 
 
+def set_app_bin(name: str, value) -> None:
+    """Save the executable the person named, after its `--version` (started as an argument list, never
+    through a shell) says it is the CLI; None or "" clears it. ValueError (Korean) when it is not."""
+    adapter = apps.ADAPTERS.get(name)
+    if adapter is None:
+        raise ValueError("없는 앱 연결입니다.")
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    path = apps.check_bin(value.strip() if isinstance(value, str) else value)
+    if path:
+        if not os.path.isfile(path):
+            raise ValueError(f"파일이 없습니다: {path}")
+        if winshim.desktop_app(path):
+            raise ValueError("Claude 데스크톱 앱 자체는 쓸 수 없습니다. 명령줄 도구(claude.exe)의 경로를 넣으세요.")
+        if windows_lookup():
+            found = winshim.locate(command_of(adapter), {**os.environ, variable_of(adapter): path},
+                                   os.path.expanduser("~"), variable_of(adapter))
+            if not found.program:
+                raise ValueError((found.reason or "").replace(variable_of(adapter), "실행 파일 경로"))
+            _launch[os.path.abspath(found.program)] = found.launch
+            program = found.program
+        else:
+            if not osdep.runnable(Path(path)):
+                raise ValueError(f"실행할 수 있는 파일이 아닙니다: {path}")
+            program = path
+        if not is_the_cli(adapter, program):
+            raise ValueError(NOT_THE_CLI.format(label=LABELS[name]))
+    settings[name]["bin"] = path
+    save_settings(validate(settings))
+    forget()
+
+
 def revoke_app_consent(name: str) -> None:
     settings, file_error = load_settings()
     if file_error:
@@ -310,6 +358,7 @@ def revoke_app_consent(name: str) -> None:
         raise ValueError("없는 앱 연결입니다.")
     settings[name]["consent"] = None
     save_settings(validate(settings))
+    app_usage.drop(name)  # every wider use rests on this consent
 
 
 def set_direct_secret(value) -> None:
@@ -356,8 +405,91 @@ def command_of(adapter) -> str:
     return getattr(adapter, "COMMAND", adapter.NAME)
 
 
-def executable(adapter) -> Path | None:
-    given = os.environ.get(variable_of(adapter))
+_found: dict[str, winshim.Found] = {}  # app name -> how it was found on Windows (no secrets in it)
+_launch: dict[str, list[str]] = {}  # program -> the argument list that starts it, when not the program alone
+
+
+def launch_of(exe) -> list[str]:
+    """The argument list that starts `exe`: on Windows an npm shim's `node.exe cli.js`; else the file."""
+    return list(_launch.get(str(exe)) or [str(exe)])
+
+
+def windows_lookup() -> bool:
+    """Whether apps are found the Windows way (`winshim`); tests switch it on alone."""
+    return osdep.WINDOWS
+
+
+NOT_THE_CLI = "버전 확인 실패: `--version` 이 {label} 명령줄 도구의 버전을 알려 주지 않았습니다(다른 프로그램이거나 데스크톱 앱)."
+
+
+def saved_bin(adapter) -> str | None:
+    """The executable the person named in the connection settings (설정 › AI 연결 › 실행 파일 경로)."""
+    if adapter.NAME not in apps.ADAPTERS:
+        return None
+    return load_settings()[0][adapter.NAME].get("bin")
+
+
+def is_the_cli(adapter, program: str) -> bool:
+    """`--version` of the program, started as an argument list, names the CLI (its own words, e.g.
+    "2.1.345 (Claude Code)"): a window program (the desktop app) does not. Remembered like `detect`."""
+    try:
+        stat = os.stat(program)
+    except OSError:
+        return False
+    key = (str(Path(program)), stat.st_size, stat.st_mtime_ns)
+    if key not in _versions:
+        _versions[key] = version_output(adapter, Path(program))
+    mark = getattr(adapter, "VERSION_MARK", None)
+    return adapter.parse_version(_versions[key]) is not None and (mark is None or mark in _versions[key])
+
+
+def found_on_windows(adapter, verify: bool = True) -> winshim.Found:
+    """Where the app is on Windows: the variable, else the saved path, else the first place (PATH of this
+    process and of the registry, App Paths, the installers' folders, the desktop app's own copy) whose
+    program starts without cmd.exe and, with `verify`, whose `--version` says it is the CLI."""
+    env, home, variable, name = dict(os.environ), os.path.expanduser("~"), variable_of(adapter), command_of(adapter)
+    saved = None if env.get(variable) else saved_bin(adapter)
+    if env.get(variable) or saved:
+        found = winshim.locate(name, {**env, variable: env.get(variable) or saved}, home, variable)
+        if saved:
+            found.origin = "saved" if found.origin == "env" else found.origin
+            found.reason = found.reason and found.reason.replace(variable, "설정의 실행 파일 경로")
+        candidates, searched, desktop = [found], [], []
+    else:
+        everything = winshim.search(name, env, home, variable, winshim.registry_path(), winshim.app_paths(name))
+        candidates, searched, desktop = everything.items, everything.searched, everything.desktop
+    chosen, skipped = None, []
+    for item in candidates:
+        if item.program:
+            _launch[os.path.abspath(item.program)] = item.launch
+            if not verify or is_the_cli(adapter, item.program):
+                chosen = item
+                break
+            item = winshim.Found(shim=item.program, reason=NOT_THE_CLI.format(label=LABELS[adapter.NAME]))
+        skipped.append((item.shim or "", item.reason or ""))
+    if chosen is None:
+        reason = skipped[0][1] if skipped else winshim.DESKTOP_ONLY if desktop else winshim.NOT_FOUND
+        if skipped and desktop and all(why.startswith("버전 확인 실패") for _, why in skipped):
+            reason = winshim.DESKTOP_ONLY
+        chosen = winshim.Found(reason=reason, origin="saved" if saved else "")
+    chosen.skipped, chosen.searched, chosen.desktop = skipped, searched, desktop
+    _found[adapter.NAME] = chosen
+    return chosen
+
+
+def desktop_cli_mac() -> str | None:
+    """The Claude Code the Claude desktop app keeps on a Mac (seen: 2.1.335, 2.1.345), newest first."""
+    pattern = os.path.join(glob.escape(os.path.expanduser("~/Library/Application Support/Claude/claude-code")),
+                           "*", "*", "claude.app", "Contents", "MacOS", "claude")
+    found = sorted(glob.glob(pattern), key=winshim._version_key, reverse=True)
+    return next((p for p in found if os.access(p, os.X_OK)), None)
+
+
+def executable(adapter, verify: bool = True) -> Path | None:
+    if windows_lookup() and adapter.NAME in apps.ADAPTERS:
+        found = found_on_windows(adapter, verify)
+        return Path(os.path.abspath(found.program)) if found.program else None
+    given = os.environ.get(variable_of(adapter)) or saved_bin(adapter)
     if given:
         path = Path(given)
         if not (path.is_absolute() and osdep.runnable(path)):
@@ -367,6 +499,8 @@ def executable(adapter) -> Path | None:
         found = which(name) or osdep.find_installed(name)
         if not found and adapter.NAME in apps.ADAPTERS:
             found = osdep.find_in_user_bin(name)
+        if not found and adapter.NAME == cli_claude.NAME and osdep.macos():
+            found = desktop_cli_mac()
         if not found:
             return None
         path = Path(found)
@@ -388,15 +522,24 @@ _catalogs: dict[str, dict] = {}  # executable -> models with their variants, as 
 
 def version_output(adapter, exe: Path) -> str:
     """What `--version` prints, or "" if it fails."""
-    code, text = short_run(exe, adapter.version_args(), 5)
+    code, text = short_run(exe, adapter.version_args(), 5, adapter)
     return text if code == 0 else ""
 
 
-def short_run(exe: Path, args: list[str], timeout: float) -> tuple[int | None, str]:
+def child_env(adapter) -> dict | None:
+    """The environment an app is started with: what this process has, without what a parent session of
+    the same app left behind (it would change how the app signs in); None for other programs."""
+    scrub = getattr(adapter, "inherited", None)
+    if adapter is None or scrub is None:
+        return None
+    return {name: value for name, value in os.environ.items() if not scrub(name)}
+
+
+def short_run(exe: Path, args: list[str], timeout: float, adapter=None) -> tuple[int | None, str]:
     """(exit code or None, what it printed) of a command that sends nothing anywhere."""
     try:
-        process = subprocess.Popen([str(exe), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, **osdep.group_options())
+        process = subprocess.Popen([*launch_of(exe), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=child_env(adapter), **osdep.group_options())
     except OSError:
         return None, ""
     try:
@@ -415,9 +558,16 @@ def detect(adapter, refresh: bool = False) -> dict:
     if refresh:
         _versions.clear()
     label, source = LABELS[adapter.NAME], "env" if os.environ.get(variable_of(adapter)) else "path"
+    if source == "path" and saved_bin(adapter):
+        source = "saved"
     found = {"found": False, "path": None, "source": None, "version": None, "supported": False,
              "reason": NOT_FOUND.format(label=label, name=command_of(adapter), variable=variable_of(adapter))}
     exe = executable(adapter)
+    located = _found.get(adapter.NAME) if windows_lookup() and adapter.NAME in apps.ADAPTERS else None
+    if located is not None:
+        source = located.origin or source
+        if exe is None and located.reason:
+            found["reason"] = located.reason
     try:
         stat = exe.stat() if exe else None
     except OSError:
@@ -484,7 +634,7 @@ def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
         return det, BATCH_APP.format(label=adapter.PRODUCT, variable=variable_of(adapter))
     key, exe = stat_key(det), Path(det["path"])
     if key not in _helps:
-        code, text = short_run(exe, adapter.help_args(), 15)
+        code, text = short_run(exe, adapter.help_args(), 15, adapter)
         if code != 0:
             return det, OLD_FLAGS.format(label=adapter.PRODUCT)
         _helps[key] = text
@@ -502,7 +652,7 @@ def run_catalog(adapter, det: dict) -> str | None:
         return None
     key = stat_key(det)
     if key not in _run_catalogs:
-        code, text = short_run(Path(det["path"]), adapter.catalog_args(), 15)
+        code, text = short_run(Path(det["path"]), adapter.catalog_args(), 15, adapter)
         made = adapter.restrict_catalog(text) if code == 0 else None
         if made is None:
             return None
@@ -520,7 +670,7 @@ def features_of(adapter, det: dict) -> tuple:
         return ()
     key = stat_key(det)
     if key not in _features:
-        code, text = short_run(Path(det["path"]), adapter.features_args(), 15)
+        code, text = short_run(Path(det["path"]), adapter.features_args(), 15, adapter)
         if code != 0:
             return ()
         _features[key] = adapter.parse_features(text)
@@ -532,7 +682,7 @@ def login_of(adapter, det: dict, fresh: bool = False) -> str:
     key, now = stat_key(det), time.monotonic()
     known = _logins.get(key)
     if fresh or known is None or now - known[0] > LOGIN_FOR:
-        code, text = short_run(Path(det["path"]), adapter.login_args(), 15)
+        code, text = short_run(Path(det["path"]), adapter.login_args(), 15, adapter)
         known = _logins[key] = (now, adapter.parse_login(code, text))
     return known[1]
 
@@ -656,6 +806,8 @@ def app_key(adapter, det: dict, model: str | None) -> str | None:
         return None
     argv, _, env = adapter.plan(Path("run"), ["<mcp>"], model, None, features_of(adapter, det))
     parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], argv, sorted(env.items()), model or ""]
+    if (launch := launch_of(det["path"])) != [det["path"]]:  # node.exe and its script: which node counts too
+        parts.append(launch)
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
@@ -792,6 +944,18 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
     if det:
         entry.update({key: det[key] for key in ("found", "source", "version", "supported")},
                      path=det["path"] and tilde(det["path"]))
+    else:  # refused before anything ran: where it is can still be said (finding it starts nothing)
+        exe = executable(adapter, verify=False)
+        entry.update(path=exe and tilde(str(exe)), located=bool(exe))
+    entry["where"] = where_view(adapter, det)
+    entry["bin"] = section.get("bin")
+    entry["variable"] = variable_of(adapter)
+    entry["managed"] = [tilde(str(p)) for p in adapter.managed_files()] if hasattr(adapter, "managed_files") else []
+    listed = adapter.aliases(_helps.get(stat_key(det), "")) if det and det["supported"] and hasattr(adapter, "aliases") \
+        else list(getattr(adapter, "ALIASES", ()))
+    entry["models"] = listed
+    entry["model_proofs"] = {model or "": ok for model in [None, *listed, section["model"]]
+                             if (ok := last_app_proof(settings, name, model)) is not None}
     if reason is None:
         login = login_of(adapter, det, fresh)
         entry.update(login=login, login_label=apps.LOGIN_WORDS[login], consented=apps.consented(adapter, section, login))
@@ -801,7 +965,30 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
         proof = latest_proof(settings, app_key(adapter, det, section["model"]))
         entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
     entry["reason"] = reason
+    switches = app_usage.wider(name)
+    entry["wider"] = {**app_usage.consent_text(), "states": switches["features"], "caps": switches["caps"],
+                      "usage": app_usage.counts(name), "limit_known": hasattr(adapter, "limit_of")}
     return entry
+
+
+def last_app_proof(settings: dict, name: str, model: str | None) -> bool | None:
+    """Whether the last connection test of this app with this model passed; None: never tested."""
+    last = next((p for p in reversed(settings["proofs"]) if p.get("backend") == name and p.get("model") == model), None)
+    return None if last is None else last["ok"]
+
+
+def where_view(adapter, det: dict | None) -> dict | None:
+    """How the app was found on Windows: the place, what is started (an npm shim's node.exe and script,
+    never cmd.exe), and the places that were passed over with why. None elsewhere."""
+    found = _found.get(adapter.NAME) if windows_lookup() else None
+    if found is None:
+        return None
+    launch = found.launch if found.program else []
+    return {"origin": winshim.ORIGINS.get(found.origin, found.origin or ""), "shim": found.shim and tilde(found.shim),
+            "launch": [tilde(part) for part in launch] if len(launch) > 1 else None,
+            "skipped": [{"path": tilde(path), "why": why} for path, why in found.skipped[:8]],
+            "searched": [tilde(path) for path in found.searched[:80]] if not found.program else [],
+            "desktop": [tilde(path) for path in found.desktop[:8]]}
 
 
 # --- redaction --------------------------------------------------------------------------------
@@ -1205,6 +1392,51 @@ class Run:
     missing: list[str] = field(default_factory=list)  # of askdb's, not announced
     final: str = ""  # the closing text of an app's run
     done: bool = False  # an app's run said it ended well
+    web: list[dict] = field(default_factory=list)  # live pages read (design-live-web §7): no text of them
+
+
+LIVE_NOTE = "[실시간 웹]"  # how `live.note` begins
+WEB_MAX, WEB_URL, WEB_TITLE, WEB_REASON = 20, 500, 200, 200
+
+
+def web_event(event: dict) -> dict:
+    """A `web` trace line cut to what the 근거 keeps: addresses, times, titles, states and reasons, never
+    a text (design-live-web §7, §9). A line of another shape is a failed one without an address."""
+    def text(key: str, size: int) -> str:
+        value = event.get(key)
+        return value[:size] if isinstance(value, str) else ""
+
+    item = {"source": text("source", WEB_TITLE), "url": text("url", WEB_URL), "at": text("at", 40),
+            "state": "ok" if event.get("state") == "ok" else "failed", "cached": event.get("cached") is True}
+    if title := text("title", WEB_TITLE):
+        item["title"] = title
+    if item["state"] == "failed":
+        item["reason"] = text("reason", WEB_REASON)
+    return item
+
+
+def without_live_note(extra):
+    """`extra` without the live-web notice; the same object when it holds none."""
+    if extra is None or not any(n.startswith(LIVE_NOTE) for n in extra.notes):
+        return extra
+    return dataclasses.replace(extra, notes=[n for n in extra.notes if not n.startswith(LIVE_NOTE)])
+
+
+def web_lines(events: list[dict]) -> list[dict]:
+    """The live lines of an answer: a cached read of an address already shown is one line; at most 20."""
+    out, seen = [], set()
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        item = {k: v for k, v in web_event(event).items() if k != "cached"}
+        key = (item["url"], item["state"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+        if len(out) == WEB_MAX:
+            break
+    return out
 
 
 FILES_VIOLATION = "작업 폴더에 파일이 생겼습니다"
@@ -1227,13 +1459,26 @@ def direct_run(choice: Choice, settings: dict) -> direct.DirectRun | None:
         raise BackendError(str(exc)) from None
 
 
+def live_args() -> list[str]:
+    """`--live` and the sources of the question. A run askdb starts always offers `read_web` (design-live-web
+    D2); the names are what the question may read, none when the question has no live source."""
+    from . import live
+
+    names = live.ALLOWED.get()
+    return ["--live", *(names or [])]
+
+
+def mcp_command(project_root: Path, trace: Path, hello: bool = False) -> list[str]:
+    """The one place the tool server's command is made (design-live-web §7)."""
+    return [*osdep.self_command(), "mcp", str(project_root), "--trace", str(trace),
+            *(["--hello"] if hello else []), *scoped.mcp_args(), *live_args()]
+
+
 def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str],
                 via: direct.DirectRun | None = None) -> None:
     """The restriction layer, in both places OpenCode may read it. `via` adds the direct provider (its key
     is only a reference to the environment variable)."""
-    command = [*osdep.self_command(), "mcp", str(project_root), "--trace", str(run_dir / "trace.jsonl"),
-               *scoped.mcp_args()]
-    layer = adapter.layer(command, other_servers)
+    layer = adapter.layer(mcp_command(project_root, run_dir / "trace.jsonl"), other_servers)
     if via is not None:
         layer = {**layer, "providers": {direct.PROVIDER: via.provider}}
     text = json.dumps(layer)
@@ -1374,6 +1619,7 @@ class Session:
         self.offset = 0  # how much of the trace has been read
         self.last: Run | None = None
         self.on_query = None
+        self.on_web = None  # told the address of each live page the model reads
 
     async def open(self) -> None:
         """What all runs of this session share."""
@@ -1456,6 +1702,11 @@ class Session:
                     self.on_query(event["sql"])
             elif event.get("t") == "report" and run.report is None:
                 run.report = event["args"]
+            elif event.get("t") == "web":
+                item = web_event(event)
+                run.web.append(item)
+                if self.on_web:
+                    self.on_web(item["url"])
             elif event.get("t") == "listed":
                 run.listed = True
         return seen
@@ -1614,10 +1865,11 @@ class OneShotSession(Session):
         super().__init__(adapter, exe, model, project_root, prepare)
         self.effort, self.features, self.catalog = effort, features, catalog
         self.missing = False
+        self.on_wait = None  # told when the run has to wait for another one of the same account
+        self.on_turn = None  # told when, after waiting, its turn has come
 
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
-        mcp = [*osdep.self_command(), "mcp", str(self.project_root), "--trace", str(self.run_dir / "trace.jsonl"),
-               "--hello", *scoped.mcp_args()]
+        mcp = mcp_command(self.project_root, self.run_dir / "trace.jsonl", hello=True)
         argv, files, env = self.adapter.plan(self.run_dir, mcp, self.model, self.effort, self.features)
         if self.catalog is not None:
             files = {**files, self.run_dir / self.adapter.CATALOG_FILE: self.catalog}
@@ -1628,7 +1880,7 @@ class OneShotSession(Session):
         if self.pictures:
             more, prompt = self.adapter.picture_input(prompt, self.pictures)
             argv = [*argv, *more]
-        return [str(self.exe), *argv], {**os.environ, **env}, prompt
+        return [*launch_of(self.exe), *argv], {**(child_env(self.adapter) or os.environ), **env}, prompt
 
     def lost(self) -> str | None:
         return NO_TOOLS_SERVER if self.missing else None
@@ -1679,9 +1931,36 @@ class OneShotSession(Session):
 
     async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
                   keep: int = KEEP_OUTPUT) -> Run:
-        async with app_lock(self.adapter.NAME):
-            self.missing = False
-            run = await super().run(prompt, on_query, deadline, idle, keep)
+        """One request: it waits for the account's turn (`app_usage.turn`: this process and any other
+        askdb of this PC), is counted, and a limit the app reports stops the wider uses for a while."""
+        name, wait = self.adapter.NAME, self.on_wait
+        purpose = apps.current_purpose() or "test"  # nothing else reaches a run without `ready_app`
+        lock = app_lock(name)
+        told = lock.locked()
+        if told and wait:
+            wait()
+        app_usage.queued(name, told)
+        try:
+            await lock.acquire()
+        finally:
+            app_usage.queued(name, told, done=True)
+        try:
+            try:
+                waited = []
+                async with app_usage.turn(name, purpose, None if told else lambda: (waited.append(1), wait and wait())):
+                    if (told or waited) and self.on_turn:
+                        self.on_turn()
+                    self.missing = False
+                    run = await super().run(prompt, on_query, deadline, idle, keep)
+            except app_usage.Refused as exc:
+                raise BackendError(str(exc)) from None
+        finally:
+            lock.release()
+        if hasattr(self.adapter, "limit_of"):
+            kind, reset = self.adapter.limit_of(f"{run.error or ''}\n{run.stderr[-2000:]}")
+            if kind or run.done:
+                with contextlib.suppress(OSError):
+                    app_usage.finished(name, kind, reset)
         used = run.report is not None or run.queries or run.tool_events
         if self.adapter.INIT and run.init is None and used and not run.violation:
             run.violation = NOT_LISTED  # tools ran and nothing said which tools there were
@@ -1720,13 +1999,20 @@ RECHECK_FAILED = ("앱이 바뀌어 연결을 다시 확인했지만 통과하�
 async def ready_app(choice: Choice) -> dict:
     """Before the work of an app connection: it was asked for by a person, the sign-in and consent
     hold as of now, and a program that updated itself passes the connection test again."""
-    if not apps.attended():
-        raise BackendError(apps.UNATTENDED)
+    purpose = apps.current_purpose()
+    if reason := await asyncio.to_thread(app_usage.refusal, choice.backend, purpose):
+        raise BackendError(reason)  # also asked again when the run gets its turn
     settings, file_error = load_settings()
     if file_error is None:  # asked anew; `status_of` then reads the answer from the cache
         await asyncio.to_thread(app_problem, settings, choice.backend, True)
     state = await asyncio.to_thread(status_of, settings, choice, file_error)
     if not state["ready"]:
+        if purpose in app_usage.FEATURES:  # work no one watches says which work stopped, and why
+            reason = state["reason"]
+            adapter = apps.ADAPTERS[choice.backend]
+            if reason == apps.NOT_READY and app_problem(settings, choice.backend)[0] == app_login_reason(adapter, "none"):
+                reason = apps.LOGGED_OUT  # no vendor's name outside the connection settings
+            raise BackendError(f"{app_usage.FEATURES[purpose][0]}을(를) 멈췄습니다: {reason}")
         raise BackendError(state["reason"])
     async with _recheck_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
         settings = load_settings()[0]
@@ -1905,7 +2191,7 @@ async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
 
 async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
                   on_phase=None, *, extra: agent.Extra | None = None, cite: bool = False,
-                  followups: bool = False, images: list | None = None) -> agent.Answer:
+                  followups: bool = False, images: list | None = None, on_web=None) -> agent.Answer:
     """One question through a CLI backend. `history` holds (question, digest) string pairs.
     `cite` numbers the snippets (the caller decides: `agent.citing(settings)`; this reads no setting for it).
     `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
@@ -1934,6 +2220,9 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     from . import wiki_chat  # it builds on the wiki, which builds on this module
 
     wiki = wiki_chat.asked(extra)
+    text_mode = text_marker(key).is_file()
+    if text_mode:  # a model that cannot call tools cannot read a page: it is not asked to (design-live-web D8)
+        extra = without_live_note(extra)
     context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
     if images:  # the line that says what the pictures are stands last, before the question
         context = "\n\n".join(part for part in (context, agent.picture_note(images)) if part)
@@ -1948,7 +2237,6 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
             on_query(sql)
         phase("query")
 
-    text_mode = text_marker(key).is_file()
     phase("starting")
     # One server for the question, however many turns it takes, and one time limit for all of them.
     async with contextlib.AsyncExitStack() as stack:
@@ -1960,6 +2248,9 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                 app_session(choice, det, project.root) if app else
                 CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
             session.pictures = list(images or [])
+            session.on_web = on_web
+            if app:  # another run of the same account goes first: the question shows it waits
+                session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model"))
         limit = time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
 
@@ -1975,6 +2266,7 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                 raise no_answer(run, label)
             return run
 
+        web = []  # a model that cannot call tools reads no page
         if text_mode:
             last = Run()
 
@@ -1991,6 +2283,7 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
             phase("model")
             last = await one_run(prompt, queried)
             report, queries = last.report, last.queries
+            web = last.web
     check_violation(last, label, key)  # the folder was looked at again once the server had stopped
     if report is None:
         raise BackendError(agent.WIKI_CUT if wiki and last.cut else no_answer(last, label).args[0])
@@ -1998,7 +2291,8 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
         report = {**report, "answer": agent.WIKI_CUT, "wiki_notes": []}
     seen = last.model_seen and last.model_seen.removeprefix(direct.PROVIDER + "/")  # not the provider askdb added
     run = Run(report=report, queries=queries, model_seen=seen)
-    answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite)
+    answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite,
+                          web=web_lines(web))
     phase("finishing")
     problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem and text_mode:  # a bad chart or SQL: keep the words
@@ -2478,7 +2772,7 @@ async def report(proof: dict) -> str:
         _, out, _ = await capture([str(exe), *adapter.mcp_list_args()], 30)
         others = [name for name in adapter.parse_mcp_list(out) if name != "askdb"]
         shown = osdep.self_command("<askdb>" if osdep.frozen() else "<python>")
-        layer = adapter.layer([*shown, "mcp", "<project>", "--trace", "<trace>"],
+        layer = adapter.layer([*shown, "mcp", "<project>", "--trace", "<trace>", "--live"],
                               [f"<server-{n}>" for n in range(1, len(others) + 1)])
         note = [OWN_SERVER] if "askdb" in adapter.parse_mcp_list(out) else []
         lines += ["", "## 도구 서버 목록", listing, *note, "", "## askdb가 만드는 설정",

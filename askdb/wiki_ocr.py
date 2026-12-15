@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 from . import osdep
 
@@ -21,6 +22,15 @@ NO_ENGINE = "이 PC에서는 그림 속 글자를 읽을 수 없습니다. HTML 
 
 class Failed(RuntimeError):
     """One picture, or a whole batch, that could not be read."""
+
+
+class Reading(NamedTuple):
+    """What `read_words` gives for one picture: the text, and each word with its box in the pixels of the
+    file that was read (`{"t", "x", "y", "w", "h"}`), the file's size when the engine told it."""
+    text: str
+    words: list
+    width: int | None
+    height: int | None
 
 
 class Tesseract:
@@ -64,6 +74,42 @@ class Tesseract:
         return out
 
 
+    max_side = 8000
+
+    def read_words(self, paths: list[Path]) -> dict:
+        out = {}
+        for path in paths:
+            try:
+                out[path] = self.parse_tsv(self.run(str(path), "stdout", "-l", "kor+eng", "tsv"))
+            except Failed as exc:
+                out[path] = exc
+        return out
+
+    @staticmethod
+    def parse_tsv(tsv: str) -> Reading:
+        """Tesseract's `tsv` output: level 5 rows are words (left, top, width, height, conf, text)."""
+        words, lines, last, size = [], [], None, [None, None]
+        for row in tsv.splitlines()[1:]:
+            cols = row.split("\t")
+            if len(cols) < 12:
+                continue
+            try:
+                level, block, par, line = (int(c) for c in cols[:5][:1] + cols[2:5])
+                x, y, w, h = (int(c) for c in cols[6:10])
+            except ValueError:
+                continue
+            if level == 1:
+                size = [w, h]
+            elif level == 5 and cols[11].strip():
+                words.append({"t": cols[11].strip(), "x": x, "y": y, "w": w, "h": h})
+                key = (block, par, line)
+                if key != last:
+                    lines.append([])
+                    last = key
+                lines[-1].append(cols[11].strip())
+        return Reading("\n".join(" ".join(line) for line in lines), words, size[0], size[1])
+
+
 # The whole script, constant: no name, path or other text is ever put into it. It holds no double quote, so that
 # it goes through the Windows command line unchanged. Picture paths come as JSON (ASCII only) on stdin;
 # every reply is one JSON line, the words in base64 of UTF-8 so that no console code page touches them.
@@ -80,7 +126,7 @@ function Say($value) { [Console]::Out.WriteLine((ConvertTo-Json -Compress -Input
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('ko'))
 $korean = $null -ne $engine
 if (-not $korean) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
-Say @{ready = ($null -ne $engine); korean = $korean}
+Say @{ready = ($null -ne $engine); korean = $korean; max = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension}
 $paths = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
 $i = 0
 foreach ($path in $paths) {
@@ -92,8 +138,13 @@ foreach ($path in $paths) {
       $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
       $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
       $text = ($result.Lines | ForEach-Object { $_.Text }) -join [string][char]10
+      $list = New-Object System.Collections.ArrayList
+      foreach ($line in $result.Lines) { foreach ($word in $line.Words) { $r = $word.BoundingRect; $null = $list.Add(@{t = [string]$word.Text; x = [int][Math]::Round($r.X); y = [int][Math]::Round($r.Y); w = [int][Math]::Round($r.Width); h = [int][Math]::Round($r.Height)}) } }
+      $words = ConvertTo-Json -Compress -InputObject @($list)
+      $width = [int]$bitmap.PixelWidth
+      $height = [int]$bitmap.PixelHeight
     } finally { $stream.Dispose() }
-    Say @{i = $i; text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$text))}
+    Say @{i = $i; text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$text)); words = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$words)); width = $width; height = $height}
   } catch {
     Say @{i = $i; error = $_.Exception.GetType().Name}
   }
@@ -107,6 +158,7 @@ class WinOcr:
     """The OCR that is part of Windows 10/11, called through Windows PowerShell as a child process.
     **Not yet verified on a Windows PC** (design wiki more §8, step 9a)."""
     name, label = "winocr", "이 PC의 Windows 글자 인식(한국어)"
+    max_side = 8000   # a little under the engine's own limit (about 10,000), which `available` reads
 
     def __init__(self):
         self._found: tuple[bool, str] | None = None
@@ -148,6 +200,8 @@ class WinOcr:
         if self._found is None:
             try:
                 head, _ = self.run([])
+                if type(head.get("max")) is int and head["max"] > 100:
+                    self.max_side = min(head["max"] - 100, 10_000)
                 ok = head.get("ready") is True and head.get("korean") is True
                 self._found = (ok, "" if ok else NO_KOREAN)
             except Failed as exc:
@@ -166,6 +220,60 @@ class WinOcr:
             except (KeyError, TypeError, ValueError):
                 out[paths[at]] = Failed(str(line.get("error") or "bad reply")[:100])
         return out
+
+    def read_words(self, paths: list[Path]) -> dict:
+        """Like `read`, with the box of every word. **Not yet verified on a Windows PC.**"""
+        _, lines = self.run([str(path) for path in paths])
+        out: dict = {path: Failed("no reply") for path in paths}
+        for line in lines:
+            at = line.get("i")
+            if type(at) is not int or not 0 <= at < len(paths):
+                continue
+            try:
+                text = base64.b64decode(line["text"], validate=True).decode("utf-8", "replace")
+                words = []
+                if line.get("words"):
+                    raw = json.loads(base64.b64decode(line["words"], validate=True).decode("utf-8", "replace"))
+                    for item in raw if isinstance(raw, list) else []:
+                        if (isinstance(item, dict) and isinstance(item.get("t"), str)
+                                and all(type(item.get(k)) is int for k in "xywh")):
+                            words.append({k: item[k] for k in ("t", "x", "y", "w", "h")})
+                size = [line.get(k) if type(line.get(k)) is int else None for k in ("width", "height")]
+                out[paths[at]] = Reading(text, words, *size)
+            except (KeyError, TypeError, ValueError):
+                out[paths[at]] = Failed(str(line.get("error") or "bad reply")[:100])
+        return out
+
+
+def powershell(script: str, jobs: list, timeout: float = TIMEOUT) -> list[dict]:
+    """Run a constant Windows PowerShell script with `jobs` (JSON, ASCII) on stdin; every JSON line it
+    prints, the first being its `ready` line. Raises Failed. Used by `imgtools` for pixel work."""
+    engine = WinOcr()
+    command = engine.command()
+    command[-1] = script
+    try:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, **osdep.hidden_options())
+    except OSError as exc:
+        raise Failed(type(exc).__name__) from None
+    try:
+        out, _ = child.communicate(json.dumps(jobs).encode("ascii"), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        osdep.kill_tree(child.pid, child.poll() is None)
+        child.kill()
+        child.communicate()
+        raise Failed("시간 초과") from None
+    lines = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            lines.append(value)
+    if not lines or "ready" not in lines[0]:
+        raise Failed("Windows PowerShell에서 실행하지 못했습니다.")
+    return lines
 
 
 ENGINES = [WinOcr(), Tesseract()]   # tried in this order

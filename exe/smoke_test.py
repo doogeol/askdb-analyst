@@ -773,6 +773,15 @@ def main():
     step("--help")
     check("doctor" in askdb.run("--help"), "no command list")
 
+    step("the Outlook data file reader (libpff-python) is in the app; no data file is needed")
+    head = bytearray(564)
+    head[:4], head[8:10], head[10:12] = b"!BDN", b"SM", (23).to_bytes(2, "little")
+    (work / "깨진 메일.pst").write_bytes(bytes(head) + b"\x01" * 600)
+    done = subprocess.run([*askdb.command, "pst-check", str(work / "깨진 메일.pst")], cwd=work, env=env,
+                          capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    out = (done.stdout + done.stderr).decode("utf-8", "replace")
+    check(done.returncode == 1 and "libpff-python 2" in out and "열기: 실패" in out, out)
+
     step("init, add, sync")
     data, project = work / "자료 폴더", work / "작업 공간" / "shop"
     sample_data(data)
@@ -781,6 +790,18 @@ def main():
     shutil.copy(SHOP / "overrides.yml", project / "semantic")
     shutil.copy(SHOP / "evals.yml", project)
     askdb.run("sync", str(project))
+
+    step("의미 검색: the bundled model answers offline in a child of its own (or, without it, says so)")
+    folder = Path(command[0]).parent / "_internal" if not args.source else ROOT
+    bundled = (folder / "models" / "multilingual-e5-small" / "model.onnx").is_file()
+    done = subprocess.run([*command, "embed-worker"], cwd=work, env=env, capture_output=True, timeout=300,
+                          input=json.dumps({"texts": ["퇴직연금 안내"], "kind": "passage"}).encode("utf-8") + b"\n")
+    replies = [json.loads(line) for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    check(replies and ("id" in replies[0]) == bundled, f"bundled={bundled} exit {done.returncode}\n{replies}\n"
+          + done.stderr.decode("utf-8", "replace")[-2000:])
+    if bundled:
+        import base64
+        check(len(replies) == 2 and len(base64.b64decode(replies[1]["v"])) == 4 * replies[0]["dim"], replies)
 
     step("sql, eval --gold-only")
     result = json.loads(askdb.run("sql", str(project), "SELECT label FROM model.shop__codes__sheet"))

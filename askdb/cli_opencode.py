@@ -17,7 +17,7 @@ from pathlib import Path
 
 NAME = "opencode"
 MIN_MAJOR = 2
-TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report)$")  # askdb's tools as OpenCode reports them
+TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report|read_web)$")  # askdb's tools as OpenCode reports them
 PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
 MARKS = "●○✓✗✔✘⚠*-• \t"
 MODEL_LINE = re.compile(r"[A-Za-z0-9._:@-]+/[A-Za-z0-9._:/@-]+")
@@ -149,7 +149,8 @@ def layer(mcp_command: list[str], other_servers: list[str]) -> dict:
     return {"mcp": {"servers": {"askdb": {"type": "local", "command": mcp_command, "disabled": False},
                                 **{n: off for n in other_servers if n != "askdb"}}},
             # The last matching rule wins.
-            "permissions": [rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow")],
+            "permissions": [rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow"),
+                            rule("askdb_read_web", "allow")],
             # Never fall back to OpenCode's own hosted models: data stays with the user's.
             "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
             "share": "disabled", "update": "disable"}

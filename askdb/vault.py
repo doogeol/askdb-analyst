@@ -65,12 +65,12 @@ def save(items: dict) -> None:
         raise VaultError(f"API 키를 저장하지 못했습니다 ({exc.strerror}).") from None
 
 
-def put(ref: str, kind: str, origin: str, value: str) -> None:
+def put(ref: str, kind: str, origin: str, value: str, use: str = "llm", label: str = "직접 연결") -> None:
     """Keep `value` for `ref`, bound to `origin`; `kind` is "bearer" or "header"."""
     check_value(value)
     with _lock:
         items = load()
-        items[ref] = {"kind": kind, "origin": origin, "use": "llm", "value": value, "label": "직접 연결",
+        items[ref] = {"kind": kind, "origin": origin, "use": use, "value": value, "label": label,
                       "created_at": datetime.now().isoformat(timespec="seconds")}
         save(items)
         _known.add(value)
@@ -86,6 +86,12 @@ def get(ref: str, origin: str) -> str | None:
     if item.get("origin") != origin:
         raise VaultError("주소가 바뀌어 API 키를 다시 입력해야 합니다.")
     return value
+
+
+def remember(value: str) -> None:
+    """Have `scrub` hide this too."""
+    if value:
+        _known.add(value)
 
 
 def drop(ref: str) -> None:

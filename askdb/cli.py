@@ -486,6 +486,10 @@ def import_command(args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if (sys.argv[1:] if argv is None else argv)[:1] == ["embed-worker"]:  # the child of 의미 검색 (vectors.py)
+        from . import vectors
+
+        sys.exit(vectors.worker_main())
     osdep.utf8_output()
     parser = argparse.ArgumentParser(prog="askdb", description="폴더·GitHub 저장소를 대상으로 한 AI 데이터 분석")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -514,6 +518,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--full", action="store_true", help="전체 다시 만들기: 바뀌지 않은 파일도 처음부터 다시 읽기")
     p.add_argument("--strict", action="store_true", help="정의 문제가 있으면 기존 웨어하우스 유지")
     p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
+    p.add_argument("--swap-gate", action="store_true",
+                   help="새 웨어하우스로 바꾸기 전에 swap_wait 를 출력하고 표준 입력 한 줄을 기다림 (서버용)")
     p.add_argument("--keep-if-source-fails", action="store_true", help="실패한 소스가 있으면 기존 웨어하우스 유지")
     p.add_argument("--publish", action="store_true",
                    help="저장소 분석 자료의 새 스냅샷을 웨어하우스에 반영(전체 빌드 없음)")
@@ -531,6 +537,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--trace", metavar="FILE", help=argparse.SUPPRESS)
     p.add_argument("--hello", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--warehouse", metavar="FILE", help=argparse.SUPPRESS)
+    p.add_argument("--live", nargs="*", metavar="NAME", default=None, help=argparse.SUPPRESS)
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
@@ -602,6 +609,10 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")
     p.add_argument("--no-model", action="store_true", help="모델에 아무것도 보내지 않음")
     p.add_argument("--output", metavar="FILE", help="결과를 UTF-8 파일로 저장 (Windows PowerShell 에서 권장)")
+    p = sub.add_parser("pst-check", help="Outlook 데이터 파일(.pst/.ost) 진단: 형식, 폴더별 메일 수, 읽기 시간 (메일 내용은 출력하지 않음)")
+    p.add_argument("file", help=".pst 또는 .ost 파일")
+    p.add_argument("--names", action="store_true", help="폴더 이름도 출력")
+    p.add_argument("--limit", type=int, default=200_000, help="머리글을 읽을 최대 메일 수 (기본 200000)")
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
@@ -622,6 +633,10 @@ def main(argv: list[str] | None = None) -> None:
         else:
             print(text, end="")
         sys.exit(0 if ok else 1)
+    if args.command == "pst-check":
+        from . import mailbox
+
+        sys.exit(mailbox.diagnose(Path(args.file).expanduser(), args.names, max(1, args.limit)))
     if args.command == "settings":
         settings_command(args.backend, args.model)
         return
@@ -682,6 +697,14 @@ def main(argv: list[str] | None = None) -> None:
         def emit(event: dict) -> None:
             print(json.dumps(event, ensure_ascii=False), flush=True)
 
+        if getattr(args, "swap_gate", False):
+            from . import model as model_module
+
+            def gate() -> None:
+                emit({"stage": "swap_wait"})
+                sys.stdin.readline()  # "go", or nothing when the server is gone: nobody reads the old file then
+
+            model_module.SWAP_GATE = gate
         if args.publish and args.quick:
             sys.exit("--publish 는 --quick 과 함께 쓸 수 없습니다. 저장소 자료만 반영하거나, 빠른 동기화만 하세요.")
         try:
@@ -709,7 +732,7 @@ def main(argv: list[str] | None = None) -> None:
             project.warehouse = Path(args.warehouse).resolve()
             if not project.warehouse.is_file():
                 sys.exit("warehouse 파일이 없습니다")
-        serve(project, trace, True) if args.hello else serve(project, trace)
+        serve(project, trace, bool(args.hello), args.live)
     elif args.command == "eval":
         ok = evals.print_gold(project) if args.gold_only else evals.run(project, args.repeat)
         sys.exit(0 if ok else 1)
@@ -727,8 +750,12 @@ def main(argv: list[str] | None = None) -> None:
                 from . import wiki
 
                 wiki.catch_up_quietly(project, {})  # pages edited by hand
+                from . import apps
+
                 questions = [args.question] if args.command == "ask" else prompt_lines()
-                asyncio.run(analyst(project, questions,
-                                    lambda _, a: print(render_text(a)), verbose=True))
+                # An app connection answers here only when the person switched "terminal" on (app_usage).
+                with apps.purpose("terminal"):
+                    asyncio.run(analyst(project, questions,
+                                        lambda _, a: print(render_text(a)), verbose=True))
         except QueryError as exc:
             sys.exit(str(exc))

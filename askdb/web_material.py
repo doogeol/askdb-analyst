@@ -11,12 +11,14 @@ refused. The question that names attachments gets one block of text (the extra h
 from __future__ import annotations
 
 import asyncio
+import time
 import unicodedata
+from pathlib import Path
 from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, sources, uploads
+from . import autosync, categories, files, mailbox, pst, sources, uploads
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -60,8 +62,12 @@ def _line(text: str) -> str:
     return " ".join(text.split())[:200]
 
 
+CHECK_EVERY = 60  # seconds between two 지금 읽어 보기 of one source
+
+
 def routes(ctx) -> list:
     bundles: dict[tuple, asyncio.Lock] = {}
+    checked: dict[tuple, float] = {}
 
     def locked(project, name: str) -> asyncio.Lock:
         return bundles.setdefault((str(project.root), name), asyncio.Lock())
@@ -149,6 +155,12 @@ def routes(ctx) -> list:
         if not (cid is None or isinstance(cid, str)):
             raise ctx.ApiError(400, "category: 분류 id 또는 null 이어야 합니다.")
         max_pages = None
+        proxy = ctx.boolean(data, "proxy", True)
+        live, agreed = ctx.boolean(data, "live", False), ctx.boolean(data, "agreed", False)
+        if live and kind != "site":
+            raise ctx.ApiError(400, sources.NOT_LIVE)
+        if live and not agreed:
+            raise ctx.ApiError(400, sources.NEED_AGREED, "agree")
         if kind == "site":
             if include:
                 raise ctx.ApiError(400, "웹사이트에는 include 를 쓸 수 없습니다.")
@@ -164,9 +176,94 @@ def routes(ctx) -> list:
                 await ctx.blocking(category_of, project, cid)
             entry = await ctx.blocking(sources.add, project, target, name, exclude, include, verify=verify,
                                        max_pages=max_pages, kind="files" if kind == "files" else None,
-                                       analytics=kind == "github")
+                                       analytics=kind == "github", proxy=proxy,
+                                       live=live, agreed=agreed)
             await ctx.blocking(categories.assign, project, entry["name"], cid)
         return {"source": entry}, 201
+
+    @ctx.api
+    async def set_live(request):
+        """Design-live-web §10: the switch `실시간으로 읽기` of one website source."""
+        _, project, hub = ctx.open_project(request)
+        name = request.path_params["name"]
+        data = await ctx.body(request)
+        if "live" not in data:
+            raise ctx.ApiError(400, "live: true 또는 false 여야 합니다.")
+        live, agreed = ctx.boolean(data, "live", False), ctx.boolean(data, "agreed", False)
+
+        def apply() -> dict:
+            entry = next((s for s in project.load()["sources"] if s["name"] == name), None)
+            if entry is None:
+                raise ctx.ApiError(404, "없는 자료입니다.", "not_found")
+            if not sources.live_capable(entry):
+                raise ctx.ApiError(400, sources.NOT_LIVE)
+            if live and not agreed:
+                raise ctx.ApiError(400, sources.NEED_AGREED, "agree")
+            return sources.set_live(project, name, live, agreed)
+
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            async with locked(project, name):
+                entry = await ctx.blocking(apply)
+        return {"source": entry}
+
+    @ctx.api
+    async def live_check(request):
+        """Read the start address once, the way a question would (no text is returned)."""
+        _, project, _ = ctx.open_project(request)
+        name = request.path_params["name"]
+        entry = next((s for s in project.load()["sources"] if s["name"] == name), None)
+        if entry is None:
+            raise ctx.ApiError(404, "없는 자료입니다.", "not_found")
+        if not sources.live_capable(entry):
+            raise ctx.ApiError(400, sources.NOT_LIVE)
+        if not sources.live_agreed(entry):
+            raise ctx.ApiError(409, "실시간으로 읽기가 꺼져 있습니다.", "live_off")
+        key, now = (str(project.root), name), time.monotonic()
+        if now - checked.get(key, -CHECK_EVERY) < CHECK_EVERY:
+            raise ctx.ApiError(429, "잠시 뒤에 다시 읽어 보세요. (60초에 한 번)", "too_soon")
+        checked[key] = now
+
+        def read() -> dict:
+            from . import live  # written beside this file; the contract is design-live-web §4.1
+            try:
+                found = live.Reader(project, [name]).read(entry["url"])
+            except live.Refused as exc:
+                return {"ok": False, "reason": _line(exc.reason)}
+            return {"ok": True, "title": _line(str(found.get("title") or "")),
+                    "chars": int(found.get("total") or 0)}
+
+        return await ctx.blocking(read)
+
+    @ctx.api
+    async def check_mailbox(request):
+        """What registering an Outlook data file means: its size, the time of a first sync, and
+        whether it can be read at all. Reads the header only."""
+        ctx.open_project(request)
+        data = await ctx.body(request)
+        target = ctx.folder_target(ctx.string(data, "target", 1000).strip().strip("\"'"))
+        path = Path(target)
+        if not path.is_file():
+            raise ctx.ApiError(400, "Outlook 데이터 파일(.pst/.ost)의 경로가 아닙니다.", "not_mailbox")
+
+        def check() -> dict:
+            found = {"path": target, "size": path.stat().st_size, "available": pst.version() is not None}
+            found["estimate"] = mailbox.estimate(found["size"])
+            try:
+                head = pst.header(path)
+            except pst.Locked as exc:
+                found["problem"], found["locked"] = str(exc), True
+            except (pst.Unreadable, OSError) as exc:
+                found["problem"] = str(exc)
+            else:
+                if head["crypt"] == "wip":
+                    found["problem"] = mailbox.WIP_REASON
+                found["ost"] = head["ost"]
+            if not found["available"]:
+                found["problem"] = pst.MISSING
+            return found
+
+        return await ctx.blocking(check)
 
     @ctx.api
     async def remove_source(request):
@@ -257,7 +354,10 @@ def routes(ctx) -> list:
 
     bundle_files = ctx.base + "/sources/{name}/files"
     return [Route(ctx.base + "/sources", add_source, methods=["POST"]),
+            Route(ctx.base + "/sources/mailbox-check", check_mailbox, methods=["POST"]),
             Route(ctx.base + "/sources/{name}", remove_source, methods=["DELETE"]),
+            Route(ctx.base + "/sources/{name}", set_live, methods=["PATCH"]),
+            Route(ctx.base + "/sources/{name}/live-check", live_check, methods=["POST"]),
             Route(bundle_files, upload_file, methods=["POST"]),
             Route(bundle_files, list_files, methods=["GET"]),
             Route(bundle_files, delete_file, methods=["DELETE"])]

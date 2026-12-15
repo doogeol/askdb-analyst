@@ -1,18 +1,23 @@
 """Website sources against a loopback server. No test resolves a real name or leaves 127.0.0.1."""
+import base64
+import ctypes
 import gzip
 import os
+import select as selecting
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
 import threading
+import urllib.request
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from askdb import cli, sources, website
+from askdb import cli, osdep, sources, website, winproxy
 from askdb.config import Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -101,6 +106,8 @@ def seams(monkeypatch):
     monkeypatch.setattr(website, "lookup", lookup)
     monkeypatch.setattr(website, "classify", lambda ip: state.kinds.get(str(ip)))
     monkeypatch.setattr(website, "DELAY", 0)
+    monkeypatch.setenv("NO_PROXY", "*")  # a proxy of the machine running the tests is not used
+    monkeypatch.setenv("no_proxy", "*")
     return state
 
 
@@ -834,3 +841,266 @@ def test_robots_a_group_for_askdb_replaces_the_general_one():
     robots = website.Robots()
     robots.parse("User-agent: *\nAllow: /\n\nUser-agent: askdb\nDisallow: /\n".splitlines())
     assert not robots.can_fetch("askdb", "https://example.test/a")
+
+
+# --- proxy: a stand-in on 127.0.0.1; "site.test" does not resolve, as behind a company proxy
+
+
+class StandInProxy:
+    """CONNECT is tunnelled to `upstream` whatever name is asked; a plain GET is answered from `pages`."""
+
+    def __init__(self):
+        self.seen, self.pages, self.upstream, self.status = [], {}, None, 200
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                proxy.seen.append((f"CONNECT {self.path}", self.headers.get("Proxy-Authorization")))
+                self.send_response(proxy.status)
+                self.end_headers()
+                if proxy.status != 200:
+                    return
+                with socket.create_connection(("127.0.0.1", proxy.upstream), 5) as far:
+                    ends = {self.connection: far, far: self.connection}
+                    while True:
+                        for ready in selecting.select(list(ends), [], [], 5)[0] or [None]:
+                            data = ready.recv(65536) if ready else b""
+                            if not data:
+                                return
+                            ends[ready].sendall(data)
+
+            def do_GET(self):
+                proxy.seen.append((f"GET {self.path}", self.headers.get("Proxy-Authorization")))
+                body = proxy.pages.get(self.path)
+                self.send_response(proxy.status if proxy.status != 200 else 200 if body else 404)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body or "")))
+                self.end_headers()
+                self.wfile.write((body or "").encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05},
+                         daemon=True).start()
+
+
+@pytest.fixture
+def proxy(monkeypatch, seams):
+    stand_in = StandInProxy()
+    seams.hosts.clear()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, f"http://kim:s3cr%40t@127.0.0.1:{stand_in.port}")
+    yield stand_in
+    stand_in.server.shutdown()
+    stand_in.server.server_close()
+
+
+def test_proxy_http_uses_credentials_without_showing_them(proxy):
+    proxy.pages["http://site.test/"] = "<p>hello</p>"
+    assert website.probe("site.test", 80, "http") == "public"
+    assert website.check("http://site.test/", "public") == "http://site.test/"
+    token = "Basic " + base64.b64encode(b"kim:s3cr@t").decode()
+    assert proxy.seen[-1] == ("GET http://site.test/", token)
+    assert "s3cr" not in repr(website.proxy_for("http", "site.test", 80))
+    for status, words in ((407, ("407", "NTLM")), (502, ("HTTP 502", "경유"))):
+        proxy.status = status
+        with pytest.raises(RuntimeError) as error:
+            website.check("http://site.test/", "public")
+        assert all(w in str(error.value) for w in (*words, f"127.0.0.1:{proxy.port}"))
+        assert "s3cr" not in str(error.value) and "kim" not in str(error.value)
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="openssl 없음")
+def test_proxy_connect_verifies_the_real_host(proxy, tmp_path, monkeypatch):
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=site.test", "-addext", "subjectAltName=DNS:site.test",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    site = Site(tls)
+    site.pages["/"] = "<p>hello</p>"
+    proxy.upstream = site.port
+    try:
+        with pytest.raises(RuntimeError, match="인증서.*경유"):  # not trusted yet
+            website.check("https://site.test/", "public")
+        trusting = ssl.create_default_context(cafile=str(cert))
+        monkeypatch.setattr(website, "tls_context", lambda: trusting)
+        assert website.check("https://site.test/", "public") == "https://site.test/"
+        assert proxy.seen[-1][0] == "CONNECT site.test:443" and proxy.seen[-1][1]
+        with pytest.raises(RuntimeError, match="인증서"):
+            website.check("https://evil.test/", "public")
+        proxy.status = 403
+        with pytest.raises(RuntimeError, match="프록시 127.*거부.*403"):
+            website.check("https://site.test/", "public")
+    finally:
+        site.close()
+
+
+def test_proxy_refused_connection_names_the_proxy(proxy, monkeypatch):
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("http_proxy", f"127.0.0.1:{port}")
+    with pytest.raises(RuntimeError, match=f"프록시 127.0.0.1:{port} 에 연결하지 못했습니다"):
+        website.check("http://site.test/", "public")
+
+
+def test_proxy_is_not_used_for_internal_or_forbidden_targets(proxy, seams, monkeypatch):
+    seams.hosts.update({"inner.test": ["10.0.0.1"], "10.0.0.1": ["10.0.0.1"],
+                        "meta.test": ["169.254.169.254"]})
+    seams.kinds["10.0.0.1"] = "private"
+    for host in ("inner.test", "10.0.0.1", "meta.test"):
+        with pytest.raises(RuntimeError):
+            website.fetch(f"http://{host}/", "public", time.monotonic() + 5)
+    with pytest.raises(RuntimeError):
+        website.addresses("999.1", 80, "public", proxied=True)
+    for host in ("localhost", "a.localhost", "127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        assert website.proxy_for("http", host, 80) is None
+    monkeypatch.setattr(website.Pinned, "connect", lambda self: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(OSError):  # registered as internal: direct
+        website.fetch("http://inner.test/", "private", time.monotonic() + 5)
+    monkeypatch.setenv("NO_PROXY", "site.test")
+    assert website.proxy_for("http", "site.test", 80) is None
+    assert not proxy.seen
+
+
+def test_proxy_typed_in_settings_keeps_the_password_in_the_vault(proxy, monkeypatch, tmp_path):
+    from askdb import backends, netconf, vault, web_net
+
+    for name in ("http_proxy", "https_proxy"):
+        monkeypatch.delenv(name)
+    address = f"127.0.0.1:{proxy.port}"
+    form = {"mode": "manual", "address": address, "no_proxy": "", "user": "lee", "password": "pw-9z!Q"}
+    web_net.save(form)
+    kept = backends.settings_path().read_text(encoding="utf-8")
+    assert address in kept and "pw-9z" not in kept and "lee" not in kept
+    assert "pw-9z" not in repr(web_net.view()) and web_net.view()["secret"] == {"present": True}
+
+    proxy.pages["http://site.test/"] = "<p>hello</p>"
+    again = {"mode": "manual", "address": address, "url": "http://site.test/"}
+    assert web_net.check(again) == {"ok": True, "message": f"프록시 {address} 를 거쳐 접속했습니다 (HTTP 200)."}
+    assert proxy.seen[-1] == ("GET http://site.test/", "Basic " + base64.b64encode(b"lee:pw-9z!Q").decode())
+    assert website.check("http://site.test/", "public") == "http://site.test/"  # what collecting uses
+
+    proxy.status = 407
+    answer = web_net.check(again)
+    assert not answer["ok"] and "407" in answer["message"] and "pw-9z" not in answer["message"]
+
+    assert website.proxy_for("http", "a.corp.local", 80).port == proxy.port
+    web_net.save({"mode": "manual", "address": address, "no_proxy": "*.corp.local"})
+    assert website.proxy_for("http", "a.corp.local", 80) is None
+    web_net.save({"mode": "manual", "address": "other.test:3128"})  # the password was for the old address
+    assert vault.describe(netconf.REF)["present"] is False
+    web_net.save({"mode": "off"})
+    assert website.proxy_for("http", "site.test", 80) is None
+    for bad in ("u:pw@host:1", "host", "host:99999", "a b:1", "h:1\r\nX: y"):
+        with pytest.raises(ValueError) as error:
+            netconf.check_address(bad)
+        assert "pw" not in str(error.value)
+
+
+class FakeWinHttp:
+    """What WinHTTP and GlobalFree do, on the ctypes structures the module passes."""
+
+    def __init__(self, script="http://wpad.corp/proxy.pac", answer=None, fixed=None, detect=False):
+        self.script, self.answer, self.fixed, self.detect = script, answer, fixed, detect
+        self.buffers, self.freed, self.asked, self.closed = {}, [], [], 0
+
+    def text(self, value):
+        if value is None:
+            return None
+        buffer = ctypes.create_unicode_buffer(value)
+        self.buffers[ctypes.addressof(buffer)] = buffer
+        return ctypes.addressof(buffer)
+
+    def WinHttpGetIEProxyConfigForCurrentUser(self, ref):
+        ie = ref._obj
+        ie.fAutoDetect, ie.lpszAutoConfigUrl, ie.lpszProxy = self.detect, self.text(self.script), self.text(self.fixed)
+        return 1
+
+    def WinHttpOpen(self, *args):
+        return 7
+
+    def WinHttpSetTimeouts(self, *args):
+        return 1
+
+    def WinHttpCloseHandle(self, handle):
+        self.closed += 1
+
+    def WinHttpGetProxyForUrl(self, session, url, options, info):
+        self.asked.append((url, options._obj.dwFlags, options._obj.lpszAutoConfigUrl))
+        if self.answer is None:
+            return 0
+        info._obj.dwAccessType = 3 if self.answer else 1
+        info._obj.lpszProxy = self.text(self.answer or None)
+        return 1
+
+    def GlobalFree(self, pointer):
+        self.freed.append(pointer)
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+
+    def use(**kwargs):
+        fake = FakeWinHttp(**kwargs)
+        monkeypatch.setattr(winproxy, "_load", lambda: (fake, fake))
+        winproxy._kept.clear()
+        return fake
+    yield use
+    winproxy._kept.clear()
+
+
+def test_windows_proxy_script_is_asked_through_winhttp(windows):
+    fake = windows(answer="http=a.corp:80;https=b.corp:8443")
+    assert website.proxy_for("https", "site.test", 443).shown == "b.corp:8443"
+    assert website.proxy_for("https", "site.test", 443).shown == "b.corp:8443"
+    assert fake.asked == [("https://site.test:443/", winproxy.CONFIG_URL, fake.script)]  # kept for a while
+    assert len(fake.freed) == 2 and fake.closed == 1  # the script's address and the proxy list
+    assert website.proxy_for("http", "localhost", 80) is None and len(fake.asked) == 1
+
+    windows(answer="", fixed="fixed.corp:80")  # the script says direct
+    assert website.proxy_for("https", "site.test", 443) is None
+
+    windows(answer=None)  # the script cannot be read
+    assert website.proxy_for("https", "site.test", 443) is None
+    assert winproxy.FAILED in website._no_proxy_hint("https", "site.test", 443)
+
+    windows(script=None, detect=True, answer=None)  # 자동 검색 finds nothing: the usual hint only
+    assert website._no_proxy_hint("https", "site.test", 443) == website.PROXY_HINT
+
+
+def test_a_source_without_the_proxy_box_connects_directly(windows):
+    windows(answer="a.corp:80")
+    with website.direct_only(True):
+        assert website.proxy_for("https", "site.test", 443) is None
+    assert website.proxy_for("https", "site.test", 443).shown == "a.corp:80"
+
+
+@pytest.mark.parametrize("password", ["12#abc", "12/abc", "12?abc", "p@12#abc"])
+def test_a_badly_encoded_proxy_password_is_never_shown_as_a_host(monkeypatch, password):
+    from askdb import web_net
+
+    value = f"http://hong:{password}@proxy.example.com:8080"
+    monkeypatch.setattr(web_net.urllib.request, "getproxies", lambda: {"http": value, "https": value})
+    monkeypatch.setattr(website.winproxy, "lookup", lambda *a: (None, ""))
+    monkeypatch.setattr(website.urllib.request, "proxy_bypass", lambda target: False)
+    assert set(web_net.detected().values()) == {"읽을 수 없는 값"}
+    token = website._PROXY.set({"mode": "auto", "address": "", "no_proxy": "", "userpass": None})
+    try:
+        with pytest.raises(website.ProxyError) as error:
+            website.proxy_for("https", "site.example.com", 443)
+    finally:
+        website._PROXY.reset(token)
+    assert "hong" not in str(error.value) and "abc" not in str(error.value)

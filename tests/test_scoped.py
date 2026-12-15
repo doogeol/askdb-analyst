@@ -60,3 +60,34 @@ def test_nothing_of_another_source_is_left_in_any_table(project):
     for schema, name in tables:
         for row in rows(narrow, f'SELECT * FROM "{schema}"."{name}"'):
             assert "staff.md" not in str(row) and "secretword_staff" not in str(row), (schema, name, row)
+
+
+def test_spec_and_picture_side_tables_keep_only_the_chosen_source(project):
+    """Every docs table with a source column is narrowed (0.8.2 spec, trust and picture tables too); a
+    picture with no source of its own stays only while a kept source uses it."""
+    import duckdb
+
+    con = duckdb.connect(str(project.warehouse))
+    try:
+        tables = con.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = 'docs' "
+                             "AND column_name = 'source' AND table_name IN (SELECT table_name FROM "
+                             "information_schema.tables WHERE table_type = 'BASE TABLE')").fetchall()
+        for (name,) in tables:
+            columns = [c for c, in con.execute("SELECT column_name FROM information_schema.columns WHERE "
+                                               "table_schema = 'docs' AND table_name = ?", [name]).fetchall()]
+            for owner in ("sales", "staff"):
+                values = ", ".join(f"'{owner}'" if c == "source" else ("'sha_" + owner + "'" if c == "image_sha"
+                                                                       else "NULL") for c in columns)
+                con.execute(f"INSERT INTO docs.{name} ({', '.join(columns)}) VALUES ({values})")
+        for owner in ("sales", "staff"):
+            con.execute("INSERT INTO docs.images (image_sha) VALUES (?)", [f"sha_{owner}"])
+            con.execute("INSERT INTO docs.image_facts (image_sha) VALUES (?)", [f"sha_{owner}"])
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+    assert {"sections", "regs", "trust_rows", "spec_terms", "conflicts", "image_uses"} <= {n for n, in tables}
+    narrow = scoped.narrowed(project, ["sales"])
+    for (name,) in tables:
+        assert rows(narrow, f"SELECT count(*) FROM docs.{name} WHERE source = 'staff'") == [[0]], name
+    for name in ("images", "image_facts"):
+        assert rows(narrow, f"SELECT image_sha FROM docs.{name}") == [["sha_sales"]], name

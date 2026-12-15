@@ -98,7 +98,7 @@ def program() -> str:
         parts.append(f"{info.st_size}:{info.st_mtime_ns}")
     digest = hashlib.sha256("\0".join(parts).encode())
     for path in sources:
-        if path.name.startswith(("ingest", "extract", "mail", "config", "reuse", "model", "xlsx")) or path.suffix == ".sql":
+        if path.name.startswith(("ingest", "extract", "mail", "config", "reuse", "model", "xlsx", "spec")) or path.suffix == ".sql":
             digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -110,7 +110,8 @@ def _limits(*modules) -> list:
 
 
 # Notes of a read that may come out otherwise next time: such a file is not taken over.
-PASSING = ("읽기 실패", "테이블 수 제한", "시간 초과", "읽기 멈춤")
+PASSING = ("읽기 실패", "테이블 수 제한", "시간 초과", "읽기 멈춤", "읽는 중 응답 없음", "읽다가 오류",
+           "다른 프로그램이 사용 중")
 
 
 def _quote(name: str) -> str:
@@ -227,7 +228,9 @@ class Cache:
             if content is None and (ext in MEDIA_EXT or ext not in DATA_EXT | OFFICE_EXT | extract.FORMATS
                                     or ext not in SQLITE_EXT and before.st_size > max(PROBED, ingest.MAX_DATA,
                                                                                      ingest.MAX_OFFICE)):
-                self.inert.append((source, rel, before.st_size))
+                # An Outlook data file is in its store (mailbox.py), which says when it changed.
+                token = loader.mailbox_tokens.get((source, rel), "")
+                self.inert.append((source, rel, before.st_size, *([token] if token != "" else [])))
             return
         stamp = _stamp(path, before)
         # stamp[2] is the change time; one that moved while the file was read is recent, too.
@@ -308,6 +311,8 @@ class Cache:
             self.tables.append((table["table"], new))
             loader.tables.append({"table": new, "source": source, "origin": table["origin"]})
         loader.skipped += entry["notes"]
+        if entry["document"] or entry["tables"] or entry["media"] or entry.get("mail"):
+            loader.produced = getattr(loader, "produced", 0) + 1
         loader.mails += [tuple(found) for found in entry.get("mail", [])]
         if entry["document"]:
             self.documents.append(entry["document"])
@@ -334,7 +339,8 @@ class Cache:
             digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode() + b"\n")
 
         add([whole_program(), _limits(ingest, extract, mail, model, sources, wiki)])
-        for path in (self.project.config_path, self.project.overrides):
+        for path in (self.project.config_path, self.project.overrides,
+                     self.project.root / "specs" / "relations.json"):  # a person's decisions (specrel)
             add(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
         add(sorted([s, p, key, [t["table"] for t in entry["tables"]]] for (s, p), (key, entry) in self.made.items()))
         add(sorted(self.inert))
@@ -373,6 +379,7 @@ class Cache:
                     "INSERT INTO docs.chunks SELECT m.first + c.chunk_id - min(c.chunk_id) OVER "
                     "(PARTITION BY c.source, c.path), c.source, c.path, c.start_line, c.end_line, c.content "
                     "FROM previous.docs.chunks c JOIN moved m USING (source, path) ORDER BY 1")
+                self._copy_spec()
                 self.con.execute("DROP TABLE moved")
             self.con.execute("COMMIT")
             if self.attached:
@@ -384,6 +391,24 @@ class Cache:
         held = chunk_signatures(self.con, "docs.chunks") if new else {}
         for place, entry in new:
             entry["chunk_sum"] = held.get(place, [0, 0, None])[2]
+
+    def _copy_spec(self) -> None:
+        """The side tables of the reused PDFs (specstore), chunk ids moved like the chunks'."""
+        from . import specstore
+
+        for table in specstore.TABLES:
+            columns = specstore.TABLES[table].split(", ")
+            names = [c.split()[0] for c in columns]
+            if table in specstore.BY_CHUNK:
+                select = ", ".join(
+                    "m.first + c.chunk_id - f.low" if n == "chunk_id" else f"c.{n}" for n in names)
+                self.con.execute(
+                    f"INSERT INTO {table} SELECT {select} FROM previous.{table} c JOIN moved m USING (source, path) "
+                    "JOIN (SELECT source, path, min(chunk_id) AS low FROM previous.docs.chunks GROUP BY ALL) f "
+                    "USING (source, path)")
+            else:
+                self.con.execute(f"INSERT INTO {table} SELECT c.* FROM previous.{table} c "
+                                 "JOIN moved m USING (source, path)")
 
     # --- joins ----------------------------------------------------------------------------------
 

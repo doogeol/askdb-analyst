@@ -27,7 +27,8 @@ def test_askdb_is_started_again_through_the_interpreter():
 
 def test_the_frozen_executable_is_started_directly(frozen, tmp_path):
     assert osdep.self_command() == [frozen]
-    assert web.sync_command(tmp_path, pull=False) == [frozen, "sync", str(tmp_path), "--progress", "--no-pull"]
+    assert web.sync_command(tmp_path, pull=False) == [frozen, "sync", str(tmp_path), "--progress", "--no-pull",
+                                                              "--swap-gate"]
 
 
 def test_the_opencode_run_config_names_the_frozen_executable(frozen, tmp_path):
@@ -36,7 +37,7 @@ def test_the_opencode_run_config_names_the_frozen_executable(frozen, tmp_path):
     backends.write_layer(cli_opencode, run_dir, tmp_path / "p", [])
     config = json.loads((run_dir / "opencode.json").read_text(encoding="utf-8"))
     assert config["mcp"]["servers"]["askdb"]["command"] == [
-        frozen, "mcp", str(tmp_path / "p"), "--trace", str(run_dir / "trace.jsonl")]
+        frozen, "mcp", str(tmp_path / "p"), "--trace", str(run_dir / "trace.jsonl"), "--live"]  # read_web: always offered
 
 
 def test_the_copied_snippet_names_the_frozen_executable(frozen, tmp_path):

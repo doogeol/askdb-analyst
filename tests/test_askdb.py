@@ -213,7 +213,7 @@ def test_undecodable_text_and_csv_are_reported(tmp_path):
     sync(p)
     found = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
     assert found["x.txt"].startswith("인코딩 불명")
-    assert found["x.csv"].startswith("읽기 실패")
+    assert found["x.csv"].startswith("읽다가 오류")
 
 
 def test_agents_schema(project):
@@ -515,7 +515,7 @@ def test_docx_and_pptx_text(tmp_path):
     assert content["b.pptx"] == "## 슬라이드 2\n분기 계획\n## 슬라이드 10\n마지막 장"
     assert rows(p, "SELECT path FROM docs.search('분기 계획') LIMIT 1") == [["b.pptx"]]
     skipped = dict(rows(p, "SELECT path, reason FROM agents.skipped"))
-    assert skipped["c.docx"] == "압축 해제 크기 초과" and skipped["d.docx"] == extract.ENCRYPTED
+    assert skipped["c.docx"] == "압축 해제 크기 초과" and skipped["d.docx"].startswith(extract.ENCRYPTED)
     assert skipped["a.docx:2"] == "비밀값 가림 1줄"
 
 
@@ -779,7 +779,7 @@ def test_junctions_and_online_only_files_on_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "lstat", lstat)
     found = {rel: reason for _, rel, reason in walk(tmp_path / "data", [])}
     assert set(found) == {"cloud.md", "local.md"} and found["local.md"] is None
-    assert found["cloud.md"].startswith("온라인 전용 파일")
+    assert found["cloud.md"].startswith("클라우드 전용 파일")
 
 
 def test_a_symlinked_folder_and_a_loop_are_not_walked(tmp_path):

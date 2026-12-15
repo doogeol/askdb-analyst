@@ -603,6 +603,34 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
     return {"results": ordered[:limit], "more": len(ordered) > limit}
 
 
+MAX_MEANING = 5  # pages the search adds that only 의미 검색 found
+
+
+def by_meaning(project, q: str, found: dict) -> dict:
+    """`found` (what `search` returned) with up to MAX_MEANING pages of close meaning that it does not
+    hold yet, as "where": "meaning" after the rest. Nothing changes without the model or its vectors."""
+    from . import vectors
+
+    q = nfc(str(q)).strip()
+    if not 2 <= len(q) <= 100 or q.startswith("#"):
+        return found
+    hits = vectors.similar(project, q, [wiki.SOURCE], limit=20)
+    if not hits:
+        return found
+    held = {item["path"] for item in found["results"]}
+    shown = {page.rel: page for page in wiki.pages(project) if page.status != "rejected" and page.kind != "index"}
+    added = []
+    for hit in hits:
+        page = shown.get(hit["path"])
+        if page is None or page.rel in held or len(added) == MAX_MEANING:
+            continue
+        held.add(page.rel)
+        line = next((text for text in hit["content"].split("\n") if text.strip()), "")
+        added.append({"path": page.rel, "title": redact(page.title)[0], "where": "meaning",
+                      "line": hit["start_line"], "excerpt": _excerpt(line, 0, 0)["text"]})
+    return {**found, "results": found["results"] + added}
+
+
 # --- the link graph (design wiki more §3) -----------------------------------------------------
 
 MAX_NODES, MAX_EDGES, MAX_GHOSTS, MAX_ORPHANS = 400, 2000, 100, 200

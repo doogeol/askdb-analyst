@@ -1,0 +1,15 @@
+libpff-python 20261030 (the Python binding of libpff, module pypff)
+Reads Outlook data files (.pst/.ost) for askdb. https://github.com/libyal/libpff
+Copyright: the authors of libpff (maintainer: Joachim Metz, as named in the package's metadata).
+
+Licence: GNU Lesser General Public License, version 3 or later (LGPL-3.0-or-later).
+The full texts are beside this file: COPYING.LESSER (the LGPL) and COPYING (the GPL it refers to).
+
+askdb uses the library unchanged, as the separate file pypff (pypff.*.pyd on Windows, pypff.*.so
+elsewhere) in the _internal folder of the program. You may replace that file with another build of
+libpff-python of the same Python version, built from the source of this version or a later one.
+The source of this version is published at https://pypi.org/project/libpff-python/20261030/
+(libpff_python-20261030.tar.gz) and at https://github.com/libyal/libpff.
+
+This library is distributed WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License.

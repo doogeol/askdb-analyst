@@ -11,6 +11,8 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 
+from . import codecolor
+
 # ASCII \w: the same languages as the JavaScript rule.
 _FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})[ \t]*([\w+#.-]*)", re.ASCII)
 _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*))?$")
@@ -580,7 +582,7 @@ def _blocks_html(found: list[dict]) -> str:
         elif kind == "list":
             out.append(_list_html(block["items"]))
         elif kind == "code":
-            out.append(f"<pre><code>{html.escape(block['text'])}</code></pre>")
+            out.append(f"<pre><code>{codecolor.render(block.get('lang', ''), block['text'])}</code></pre>")
         elif kind == "quote":
             out.append(f"<blockquote>{_blocks_html(block['blocks'])}</blockquote>")
         elif kind == "rule":

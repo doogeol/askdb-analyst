@@ -54,7 +54,7 @@ def own_of(project: Project, entry: dict, root) -> str | None:
 def git_result(project: Project, a: dict, b: dict, path: str | None, context) -> dict:
     entry, root = repository(project, a["source"])
     own = own_of(project, entry, root)
-    found = diffs.compare_git(root, entry, a["rev"], b["rev"], path, context, own)
+    found = diffs.compare_git(root, entry, a["rev"], b["rev"], path, context, own, project)
     names = ["(처음)" if s["rev"] == diffs.EMPTY_TREE else s["rev"][:7] if sources.HEX40.fullmatch(s["rev"])
              else s["rev"] for s in (a, b)]
     title = f"{a['source']}: {names[0]} → {names[1]}" + (f" · {path}" if path else "")
@@ -73,7 +73,7 @@ def text_result(project: Project, a: dict, b: dict, context) -> dict:
         else:
             texts.append(given["text"])
             names.append(given["name"])
-    found = diffs.unified(*texts, *names, context)
+    found = diffs.unified(*texts, *names, context, project)
     named = b if b["kind"] == "file" else a if a["kind"] == "file" else None
     path = named["path"] if named else b["name"]
     status = "A" if not texts[0] and texts[1] else "D" if texts[0] and not texts[1] else "M"

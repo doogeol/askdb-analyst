@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import anthropic
 import pytest
 
-from askdb import agent, backends, web, wiki, wiki_ai, wiki_build, wiki_fs
+from askdb import agent, backends, chats, web, wiki, wiki_ai, wiki_build, wiki_fs
 
 from conftest import Streams, gone
 from test_direct import connect, llm, pick, prove  # noqa: F401
@@ -483,7 +483,7 @@ def test_web_job(project, model, monkeypatch):
         assert c.get(AI).json() == {"running": False, "id": None, "stage": None, "started_at": None,
                                     "result": None, "error": None, "code": None, "mode": None, "path": None,
                                     "title": None, "ask": None, "folder": None, "gone": None,
-                                       "refs": None, "scope": None}
+                                       "refs": None, "chats": None, "scope": None}
         for bad in ({**request, "mode": "x"}, {**request, "ask": ""}, {**request, "ask": "가" * 2001},
                     {**request, "path": "index.md"}, {**request, "to": 10_000}):
             assert post(c, AI, bad).status_code == 400, bad
@@ -671,6 +671,80 @@ def test_reference_notes_are_read_masked_and_never_written(project, model):
     big = note(project, "# 큰\n\n" + "가" * 40_000 + "\n", "큰1")
     bigger = note(project, "# 큰\n\n" + "나" * 40_000 + "\n", "큰2")
     refused(project, given(project, rel, refs=[big, bigger]), "too_long")
+
+
+def talk(project, title="환불 이야기", entries=None):
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None, title)["id"]
+    for entry in entries or [{"question": "환불 규칙은?", "text": "7일 안에 합니다.", "sql": "select 1",
+                              "sources": [{"source": "docs", "path": "refund.md", "lines": "1-3"}],
+                              "result": {"columns": ["고객"], "rows": [["홍길동"]]}}]:
+        store.append(cid, entry)
+    return cid
+
+
+def test_a_chat_is_given_for_reference_without_rows_or_keys(project, model):
+    cid = talk(project, entries=[{"question": "환불 규칙은?", "text": "7일 안에 합니다. password: hunter2secret",
+                                  "sql": "select 1", "images": ["a.png"],
+                                  "sources": [{"source": "docs", "path": "refund.md", "lines": "1-3"}],
+                                  "result": {"columns": ["고객"], "rows": [["홍길동"]]}}])
+    result = propose(project, {"mode": "new", "ask": "대화를 요약해줘", "evidence": False, "chats": [cid]})
+    prompt = model.calls[-1].prompt
+    assert "[참고 대화] <<<" in prompt and "질문 1: 환불 규칙은?" in prompt and "7일 안에" in prompt
+    assert "select 1" in prompt and "docs/refund.md" in prompt and "사진 1장" in prompt
+    assert "hunter2secret" not in prompt and "홍길동" not in prompt and "불가: 참고에서" not in prompt
+    assert result["sent"]["chats"] == ["환불 이야기"] and "chat_cut" in result["sent"]
+    propose(project, {"mode": "new", "ask": "요약", "evidence": False})
+    assert "[참고 대화] <<<" not in model.calls[-1].prompt and "불가: 참고에서 대화를 골라" in model.calls[-1].prompt
+
+
+def test_a_long_chat_keeps_its_newest_exchanges_and_says_so(project, model):
+    cid = talk(project, entries=[{"question": f"질문{n}", "text": "가" * 5000} for n in range(10)])
+    result = propose(project, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": [cid]})
+    prompt = model.calls[-1].prompt
+    assert "질문 10:" in prompt and "질문 1:" not in prompt and len(prompt) < 40_000
+    assert result["sent"]["chat_cut"] == ["환불 이야기"]
+    [listed] = wiki_ai.chat_list(project, None)
+    assert listed["cut"] == 5 and listed["chars"] <= wiki_ai.MAX_CHAT_EACH
+    many = [talk(project, f"긴{n}", [{"question": "q", "text": "나" * 20_000}]) for n in range(4)]
+    refused(project, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": many}, "too_long")
+
+
+def test_a_missing_removed_or_foreign_chat_is_refused(project, model, tmp_path):
+    cid = talk(project)
+    refused(project, {"mode": "new", "ask": "대화 요약", "chats": ["c0123456789"]}, "bad_request")
+    refused(project, {"mode": "new", "ask": "대화 요약", "chats": ["../x"]}, "bad_request")
+    refused(project, {"mode": "new", "ask": "대화 요약", "chats": "c"}, "bad_request")
+    store = chats.ChatStore(project)
+    store.delete(cid, set())
+    refused(project, {"mode": "new", "ask": "대화 요약", "chats": [cid]}, "bad_request")
+    assert not model.calls
+    # another project's chat id is not found here
+    other = chats.ChatStore(project).create("chat", None, "다른")["id"]
+    folder = chats.ChatStore(project).create("folder", None, "폴더")["id"]
+    refused(project, {"mode": "new", "ask": "대화 요약", "chats": [folder]}, "bad_request")
+    assert other
+
+
+def test_a_refusal_about_a_chat_says_which_choice_to_make(project, model):
+    model.reply = "불가: 대화 내용이 없습니다."
+    message = refused(project, {"mode": "new", "ask": "대화창을 요약해줘", "evidence": False}, "refused")
+    assert "참고 대화" in message
+    cid = talk(project)
+    message = refused(project, {"mode": "new", "ask": "대화창을 요약해줘", "evidence": False, "chats": [cid]}, "refused")
+    assert "참고 대화" not in message
+
+
+def test_the_chat_list_route(project, model):
+    cid = talk(project)
+    with client(project.root.parent) as c:
+        found = c.get(AI + "/chats").json()
+        assert [x["id"] for x in found["chats"]] == [cid] and found["limit"] == wiki_ai.MAX_REFS
+        reply = post(c, AI, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": [cid]})
+        assert reply.status_code == 202
+        until(lambda: not c.get(AI).json()["running"])
+        assert c.get(AI).json()["chats"] == [cid] and "질문 1:" in model.calls[-1].prompt
+        assert post(c, AI, {"mode": "new", "ask": "x", "chats": ["c0123456789"], "replace": True}).status_code == 400
 
 
 def test_a_chosen_source_is_all_the_evidence_can_come_from(project, model, monkeypatch):

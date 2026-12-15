@@ -93,6 +93,7 @@ export function codeCard(app, item, key) {
     fill(box,
       h("div", { class: "show-cap" },
         h("span", { class: "mono show-name" }, `${data.source}/${data.path} · 커밋 ${data.sha.slice(0, 7)} · ${num(data.total)}행`),
+        h("span", { class: "dv-state same", title: "이 커밋 시점의 파일 전체입니다. 무엇이 추가·삭제됐는지는 표시하지 않습니다." }, "전체 파일 · 변경 표시 없음"),
         btn("복사", () => copyText(data.text), { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${key}-copy` } })),
       block,
       paged && h("p", { class: "help" }, `파일이 길어 ${num(data.page)}행씩 보여 줍니다. 지금 ${num(data.from)}–${num(data.to)}행입니다.`),

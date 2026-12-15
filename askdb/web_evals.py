@@ -8,7 +8,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import __version__, agent, apps, autosync, backends, evals, web_wiki
+from . import __version__, agent, app_usage, apps, autosync, backends, evals, web_wiki
 
 
 def routes(ctx) -> list:
@@ -128,7 +128,8 @@ def routes(ctx) -> list:
             try:
                 # No history, and nothing is written to a conversation.
                 # One question a person started by hand may use an app connection; a batch may not.
-                with apps.clicked() if len(cases) == 1 else contextlib.nullcontext():
+                # Several only when the person switched "evals" on (app_usage); each then waits its turn.
+                with apps.clicked() if len(cases) == 1 else apps.purpose("evals"):
                     answer, error = await ctx.answer(project, case["question"], [], choice, queries.append, enter)
             except (Exception, SystemExit) as exc:
                 answer, error = None, agent.describe_error(exc)
@@ -195,7 +196,8 @@ def routes(ctx) -> list:
         if len(cases) > evals.MAX_CASES:
             raise ctx.ApiError(400, f"문항은 {evals.MAX_CASES}개까지입니다.")
         if choice.backend in apps.ADAPTERS and len(cases) > 1:
-            raise ctx.ApiError(409, "앱 연결로는 문항을 하나씩만 평가할 수 있습니다. 문항 하나를 고르세요.", "app_batch")
+            if reason := await ctx.blocking(app_usage.refusal, choice.backend, "evals"):
+                raise ctx.ApiError(409, f"{reason} 또는 문항 하나만 고르세요.", "app_batch")
         label, model_label = backends.labels(choice)
         now = dt.datetime.now().isoformat(timespec="seconds")
         run = {"id": evals.new_run_id(project), "started_at": now, "ended_at": None, "askdb": __version__,

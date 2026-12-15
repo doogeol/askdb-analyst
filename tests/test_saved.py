@@ -103,7 +103,7 @@ def test_the_page_runs_a_saved_question_in_a_new_conversation():
     ask = (web.STATIC / "ask.js").read_text(encoding="utf-8")
     assert '{ type: "chat", parent: null }' in script and "/ask`" in script and "/ran`" in script
     assert '"질문 저장"' in ask and "저장한 질문" in script
-    assert 'return reason === "reading" ? READING : "";' in ask  # nothing is made for a question the server refuses
+    assert 'if (given) return "";' in ask  # a running sync no longer holds a question: it reads the data of before
 
 
 def test_the_bundle_to_move_to_another_pc_holds_boards(project, tmp_path):

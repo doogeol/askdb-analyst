@@ -138,8 +138,35 @@ const lineComment = (opens) => ({
   },
 });
 
+// A here-document: `<<WORD`, `<<-WORD`, `<<'WORD'`. The lines after the one that opens it, up to and
+// with the closing line, are one string.
+const HEREDOC = /<<(-?)[ \t]*(?:"([^"\n]+)"|'([^'\n]+)'|(\\?[A-Za-z_]\w*))/y;
+const heredocHead = {
+  exec(text, at, state) {
+    if (!text.startsWith("<<", at) || text.startsWith("<<<", at) || text[at - 1] === "<") return null;
+    HEREDOC.lastIndex = at;
+    const found = HEREDOC.exec(text);
+    if (!found) return null;
+    state.heredoc = { word: (found[2] || found[3] || found[4]).replace(/^\\/, ""), dashed: !!found[1] };
+    return found[0];
+  },
+};
+const heredocBody = {
+  exec(text, at, state) {
+    if (!state.heredoc || text[at] !== "\n") return null;
+    const { word, dashed } = state.heredoc;
+    state.heredoc = null;
+    const closing = new RegExp(`\\n${dashed ? "\\t*" : ""}${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*(?=\\n|$)`, "g");
+    closing.lastIndex = at;
+    const found = closing.exec(text);
+    return text.slice(at, found ? found.index + found[0].length : text.length);
+  },
+};
+
 const bash = [
+  [heredocBody, "t-s"],
   SPACE,
+  [heredocHead, "t-k"],
   // "#" inside a word is an ordinary character in a shell.
   [lineComment((text, at) => text[at] === "#" && (at === 0 || /[\s;|&(]/.test(text[at - 1]))), "t-c"],
   rule('"[^"\\\\]*(?:\\\\[^][^"\\\\]*)*"?', "t-s"),
@@ -150,7 +177,7 @@ const bash = [
   rule("[A-Za-z_][\\w.-]*", (word) => (SHELL_KEYWORDS.has(word.toLowerCase()) ? "t-k" : "")),
   rule("\\\\[^]", ""),
 ];
-const powershell = [SPACE, rule("<#[^]*?(?:#>|$)", "t-c"), ...bash.slice(1)];
+const powershell = [SPACE, rule("<#[^]*?(?:#>|$)", "t-c"), ...bash.slice(3)];
 
 const JAVA_KEYWORDS = words("abstract assert break case catch class const continue default do else enum extends false final finally for goto if implements import instanceof interface native new null package permits private protected public record return sealed static strictfp super switch synchronized this throw throws transient true try var volatile while yield");
 const JAVA_TYPES = words("boolean byte char double float int long short void");
@@ -241,6 +268,89 @@ const fallback = [
   rule("[\\p{L}_][\\p{L}\\p{N}_]*", "", "u"),
 ];
 
+
+// --- more languages (the label of a fence or the extension of a file picks them) -----------------
+
+const csharp = cLike("abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern false finally fixed for foreach goto if implicit in interface internal is lock namespace new null operator out override params private protected public readonly ref return sealed sizeof static struct switch this throw true try typeof unchecked unsafe using var virtual void volatile while yield",
+  "bool byte char decimal double dynamic float int long object sbyte short string uint ulong ushort",
+  rule('@"[^"]*(?:""[^"]*)*"', "t-s"), rule("#[ \\t]*[a-z]+", "t-k"));
+const scala = cLike("abstract case catch class def do else enum extends false final finally for given if implicit import lazy match new null object override package private protected return sealed super then this throw trait true try type using val var while with yield",
+  "Any Boolean Double Float Int List Long Map Nothing Option Seq Set String Unit", rule(tripled('"'), "t-s"));
+const swift = cLike("actor as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough false fileprivate for func guard if import in init inout internal is let nil open operator private protocol public repeat rethrows return self Self static struct subscript super switch throw throws true try typealias var where while",
+  "Any Array Bool Character Dictionary Double Float Int Optional Set String UInt Void",
+  rule(tripled('"'), "t-s"), rule("[@#][A-Za-z_]\\w*", "t-f"));
+const php = cLike("abstract and array as break case catch class clone const continue declare default do echo else elseif empty extends false final finally fn for foreach function global if implements include instanceof interface isset list match namespace new null or print private protected public readonly require return static switch throw trait true try unset use var while yield",
+  "array bool callable float int iterable mixed object string void",
+  rule("#[^\\n]*", "t-c"), rule("\\$[A-Za-z_]\\w*", "t-v"), rule(SINGLE, "t-s"));
+
+// Names and numbers with the comments of the language; the words in `keywords` are keywords.
+function simple({ comments, strings = [rule(DOUBLE, "t-s"), rule(SINGLE, "t-s")], keywords = "", types = "", fold = false, extra = [] }) {
+  const reserved = words(keywords), typed = words(types);
+  const key = (word) => (fold ? word.toLowerCase() : word);
+  return [SPACE, ...comments, ...extra, ...strings, rule(NUMBER, "t-n"), rule("[\\p{L}_][\\p{L}\\p{N}_$]*", (word, text, start, end) => {
+    if (reserved.has(key(word))) return "t-k";
+    if (typed.has(key(word))) return "t-t";
+    return call(text, end) ? "t-f" : "";
+  }, "u")];
+}
+
+// A "#" comment after a space or at the start; a quote inside a word is an apostrophe.
+const apostrophe = { exec(text, at) {
+  if (text[at] !== "'" || (at > 0 && /[\p{L}\p{N}]/u.test(text[at - 1]))) return null;
+  QUOTED.lastIndex = at;
+  return QUOTED.exec(text)[0];
+} };
+const hashed = simple({
+  comments: [[lineComment((text, at) => (text[at] === "#" || (text[at] === ";" && /^[ \t]*$/.test(text.slice(text.lastIndexOf("\n", at - 1) + 1, at))))
+    && (at === 0 || /\s/.test(text[at - 1]))), "t-c"]],
+  strings: [rule(DOUBLE, "t-s"), [apostrophe, "t-s"], rule("[@$:]{1,2}[A-Za-z_]\\w*", "t-v")],
+  keywords: "alias and begin break case class def defined do else elsif end ensure false for foreach function if in include loop module next nil not or our package rescue require return self sub then true unless until use when while yield TRUE FALSE NULL NA repeat ifeq ifdef ifndef endif define set project",
+});
+// TOML, INI and properties: [section] lines and the key before "=".
+const ini = simple({
+  comments: [[lineComment((text, at) => (text[at] === "#" && (at === 0 || /\s/.test(text[at - 1])))
+    || (text[at] === ";" && /^[ \t]*$/.test(text.slice(text.lastIndexOf("\n", at - 1) + 1, at)))), "t-c"]],
+  strings: [rule(DOUBLE, "t-s"), [apostrophe, "t-s"], rule("^[ \\t]*\\[+[\\w. -]+\\]+", "t-t", "m"), rule("^[ \\t]*[\\w.-]+(?=[ \\t]*[=:])", "t-a", "m")],
+  keywords: "true false",
+});
+const lua = simple({
+  comments: [rule("--\\[\\[[^]*?(?:\\]\\]|$)", "t-c"), rule("--[^\\n]*", "t-c")],
+  strings: [rule("\\[\\[[^]*?(?:\\]\\]|$)", "t-s"), rule(DOUBLE, "t-s"), rule(SINGLE, "t-s")],
+  keywords: "and break do else elseif end false for function goto if in local nil not or repeat return then true until while",
+});
+const bat = simple({
+  comments: [rule("(?:@?rem(?![\\w])|::)[^\\n]*", "t-c", "i")],
+  strings: [rule('"[^"\\n]*"?', "t-s")], fold: true,
+  extra: [rule("%[~\\w]+%?|%%\\w", "t-v"), rule(":[A-Za-z_]\\w*", "t-f")],
+  keywords: "call copy del dir do echo else endlocal equ exist exit for geq goto gtr if in leq lss md move neq not pause rd set setlocal shift start",
+});
+const verilog = simple({
+  comments: [rule("\\/\\/[^\\n]*", "t-c"), rule(BLOCK_COMMENT, "t-c")],
+  strings: [rule(DOUBLE, "t-s")],
+  extra: [rule("\\d*'[sS]?[bBoOdDhH][\\da-fA-FxXzZ_?]+", "t-n"), rule("`[A-Za-z_]\\w*", "t-k"), rule("\\$[A-Za-z_]\\w*", "t-f")],
+  keywords: "always always_comb always_ff always_latch and assign begin case casex casez class default else end endcase endclass endfunction endgenerate endinterface endmodule endpackage endtask enum for function generate genvar if import initial inout input interface localparam module negedge not or output package parameter posedge struct task typedef union while",
+  types: "bit byte int integer logic real reg signed time unsigned wire",
+});
+const vhdl = simple({
+  comments: [rule("--[^\\n]*", "t-c")], strings: [rule(DOUBLE, "t-s"), rule("'.'", "t-s")], fold: true,
+  extra: [rule('[xXbBoO]"[\\da-fA-F_]*"', "t-n")],
+  keywords: "after and architecture assert begin block body case component constant downto else elsif end entity for function generate if in inout is library loop map nand nor not of or others out package port procedure process report return select signal subtype then to type until use variable wait when while with xor",
+  types: "bit bit_vector boolean integer natural positive real signed std_logic std_logic_vector std_ulogic string time unsigned",
+});
+const asm = simple({
+  comments: [rule(";[^\\n]*", "t-c"), rule("\\/\\/[^\\n]*", "t-c"), rule(BLOCK_COMMENT, "t-c"),
+    [lineComment((text, at) => text[at] === "#" && /^[ \t]*$/.test(text.slice(text.lastIndexOf("\n", at - 1) + 1, at))), "t-c"]],
+  strings: [rule(DOUBLE, "t-s"), rule(SINGLE, "t-s")], fold: true,
+  extra: [rule("^[A-Za-z_.][\\w.$]*:(?=\\s|$)", "t-f", "m"), rule("\\.[A-Za-z_]\\w*", "t-k"), rule("%[A-Za-z]\\w*", "t-v")],
+  keywords: "adc add adds and b bl bx beq bne bge blt call cbnz cbz cmp dec div idiv imul inc int jg jge jl jle jmp je jne jnz jz ldp ldr lea lsl lsr mov movs mul neg nop not or orr pop push ret shl shr str stp sub subs syscall test xor eor",
+  types: "al ah ax bl bp bx cl cx dl dx eax ebp ebx ecx edi edx esi esp lr pc rax rbp rbx rcx rdi rdx rsi rsp sp xzr",
+});
+const markdown = [
+  rule("^#{1,6}[ \\t].*", "t-k", "m"), rule("^[ \\t]*(?:```|~~~)[^\\n]*", "t-c", "m"), rule("`[^`\\n]+`", "t-s"),
+  rule("\\[[^\\]\\n]*\\]\\([^)\\n]*\\)", "t-f"), rule("^[ \\t]*(?:[-*+]|\\d+\\.)(?=[ \\t])", "t-a", "m"), rule("^>.*", "t-c", "m"),
+  rule("[\\p{L}\\p{N}_]+", "", "u"), SPACE,
+];
+
 // --- scanning -----------------------------------------------------------------------------------
 
 function put(out, cls, text) {
@@ -252,7 +362,7 @@ function put(out, cls, text) {
 
 function scan(rules, text, out) {
   // last: the previous token that is neither space nor comment, for the few rules that need it.
-  const state = { last: "", braces: 0, value: false };
+  const state = { last: "", braces: 0, value: false, heredoc: null };
   let at = 0;
   while (at < text.length) {
     let found = null, cls = "";
@@ -340,7 +450,24 @@ const LANGUAGES = new Map(Object.entries({
   json, html: markup, xml: markup, svg: markup, css,
   bash, sh: bash, shell: bash, zsh: bash, powershell, ps1: powershell,
   java, c: cpp, cpp, kotlin, go, rust, yaml, yml: yaml,
+  csharp: java, cs: java, scala: java, groovy: java, swift: java, php: java,
+  toml: yaml, ini: yaml, properties: yaml, bat: bash, cmd: bash, dockerfile: bash, makefile: bash,
 }));
+
+// Names the fence labels and extensions use for the languages above.
+for (const [names, rules] of [
+  [["postgres", "postgresql", "pgsql", "mysql", "tsql", "sqlite", "plsql"], sql],
+  [["mjs", "cjs", "mts", "cts", "node"], javascript], [["jsonc", "json5", "jsonl", "ndjson"], json],
+  [["htm", "vue", "svelte", "xhtml", "xsd"], markup], [["scss", "less", "sass"], css],
+  [["console", "shellscript", "dockerfile", "makefile", "make", "mk"], bash], [["bat", "cmd", "batch"], bat],
+  [["h", "cc", "cxx", "hpp", "hh", "c++", "objc", "objective-c", "m", "mm", "cuda", "cu"], cpp],
+  [["kt", "kts"], kotlin], [["rs"], rust], [["golang"], go], [["cs", "csharp", "c#"], csharp], [["scala", "sc"], scala],
+  [["groovy", "gradle"], java], [["swift"], swift], [["php"], php],
+  [["rb", "ruby", "perl", "pl", "r", "cmake", "hcl", "tf", "proto", "graphql"], hashed],
+  [["toml", "ini", "cfg", "conf", "properties"], ini],
+  [["lua"], lua], [["verilog", "v", "sv", "svh", "systemverilog"], verilog], [["vhdl", "vhd"], vhdl],
+  [["asm", "s", "nasm", "gas", "masm", "assembly"], asm], [["md", "markdown"], markdown],
+]) for (const name of names) LANGUAGES.set(name, rules);
 
 const named = (lang) => LANGUAGES.get(String(lang || "").toLowerCase());
 
@@ -361,29 +488,95 @@ const EXTENSIONS = new Map(Object.entries({
 }));
 
 // "" when the name says nothing about the language.
+for (const [ext, name] of Object.entries({ scss: "scss", sass: "scss", v: "verilog", sv: "verilog", svh: "verilog", vhd: "vhdl",
+  vhdl: "vhdl", asm: "asm", s: "asm", mk: "make", cmake: "cmake", md: "markdown", markdown: "markdown", lua: "lua", pm: "perl", rake: "ruby",
+  gemspec: "ruby", jsonc: "json", json5: "json", cu: "cpp", cxx: "cpp", hh: "cpp", mm: "cpp", hxx: "cpp", ipp: "cpp", php: "php", rb: "ruby",
+  pl: "perl", r: "r", scala: "scala", swift: "swift", cs: "csharp", toml: "toml", ini: "ini", cfg: "ini", conf: "ini",
+  properties: "properties", bat: "bat", cmd: "bat", m: "cpp" })) EXTENSIONS.set(ext, name);
+
 export function langOf(path) {
   const name = String(path ?? "").split("/").pop().toLowerCase();
-  if (name === "dockerfile" || name === "makefile") return "bash";
+  if (name === "dockerfile" || name.startsWith("dockerfile.") || name === "makefile" || name === "gnumakefile") return "bash";
+  if (name === "cmakelists.txt") return "cmake";
   const dot = name.lastIndexOf(".");
   return dot < 0 ? "" : EXTENSIONS.get(name.slice(dot + 1)) || "";
 }
 
-function tooLong(text) {
-  if (text.length > MAX_CHARS) return true;
-  let lines = 1;
-  for (let at = text.indexOf("\n"); at >= 0 && lines <= MAX_LINES; at = text.indexOf("\n", at + 1)) {
-    if (at + 1 < text.length) lines++;
+// Where the coloured part ends: the whole text, or the end of the 3000th line, or the last line that
+// ends within 100,000 characters.
+export function cutAt(text) {
+  let end = text.length;
+  if (end > MAX_CHARS) {
+    end = text.lastIndexOf("\n", MAX_CHARS);
+    if (end < 0) end = MAX_CHARS;
   }
-  return lines > MAX_LINES;
+  let at = -1;
+  for (let n = 0; n < MAX_LINES; n++) {
+    at = text.indexOf("\n", at + 1);
+    if (at < 0 || at >= end) return end;
+  }
+  return at;
 }
 
+// The display setting 코드 문법 색: off, every text comes back as one plain piece.
+let colouring = true;
+export const setColouring = (on) => { colouring = on !== false; };
+export const isColouring = () => colouring;
+
+// The pieces (as `tokens`); `.partial` says that the text was longer than what is coloured.
 export function tokens(lang, text) {
   const source = String(text ?? "");
   if (!source) return [];
-  if (tooLong(source)) return [["", source]];
+  if (!colouring) return [["", source]];
+  const head = cutAt(source);
   const language = named(lang) || fallback;
   const out = [];
-  if (language === markup) markup(source, out);
-  else scan(language, source, out);
+  if (language === markup) markup(source.slice(0, head), out);
+  else scan(language, source.slice(0, head), out);
+  if (head < source.length) {
+    put(out, "", source.slice(head));
+    out.partial = source.slice(0, head).split("\n").length;
+  }
   return out;
+}
+
+// --- an unlabelled fence ----------------------------------------------------------------------
+
+const SQL_START = /^\s*(?:--[^\n]*\n\s*)*(?:select\s+(?:distinct\s+)?(?:[\w."`*]+(?:\([^)]*\))?(?:\s+as\s+\w+)?)(?:\s*,\s*(?:[\w."`*]+(?:\([^)]*\))?(?:\s+as\s+\w+)?))*\s+from\s+[\w"`.[\]]+|select\s+[\d'"*][^\n]*|with\s+\w+(?:\s*\([^)]*\))?\s+as\s*\(|insert\s+into\s+\S+|update\s+\S+\s+set\s|delete\s+from\s+\S+|create\s+(?:or\s+replace\s+)?(?:temp\w*\s+)?(?:table|view|index)\s+\S+|alter\s+table\s+\S+|drop\s+table\s+\S+)/i;
+const SIGNS = {
+  python: [2, /^[ \t]*def \w+\(.*\)[^\n]*:[ \t]*$/m, /^[ \t]*class \w+[^\n]*:[ \t]*$/m, /^(?:import \w[\w.]*|from [\w.]+ import \w)/m,
+    /^if __name__ ?== ?["']__main__["']/m, /\bprint\(/, /^[ \t]*(?:elif|else|try|finally)[^\n]*:[ \t]*$/m, /\bself\.\w+/],
+  javascript: [2, /^[ \t]*(?:const|let|var) \w+ ?=/m, /^[ \t]*(?:async )?function \w*\(/m, /=> ?[{(\w]/, /\bconsole\.\w+\(/,
+    /^import [\w{}*, ]+ from ['"]/m, /^export (?:default|const|function|class)\b/m, /===?/],
+  java: [2, /^(?:public |private |protected )?(?:static )?class \w+/m, /^import java\./m, /\bSystem\.out\.print/, /^package [\w.]+;/m],
+  cpp: [1, /^#include ?[<"]/m, /^(?:int|void) main\(/m, /\bstd::\w+/],
+  go: [2, /^package \w+$/m, /^func (?:\(\w+ \*?\w+\) )?\w+\(/m, /\bfmt\.\w+\(/],
+  rust: [2, /^fn \w+[(<]/m, /^use \w+::/m, /^let mut \w+/m, /\bprintln!\(/],
+};
+const SHELL_START = /^(?:\$ )?(?:sudo |git |npm |npx |pip3? |python3? |cd |ls |curl |wget |echo |export |mkdir |rm |cp |mv |cat |grep |docker |apt(?:-get)? |brew |make |chmod |source |uv |cargo |go )/;
+const YAML_LINE = /^[ \t]*(?:- )?[\w.-]+:(?: [^\n]*)?$/;
+
+// The language of a text that has no label, or "" unless it is plain: no colour is better than a wrong
+// one. Only the first 20,000 characters are read.
+export function sniff(text) {
+  const source = String(text ?? "").slice(0, 20000).replace(/^\n+|\n+$/g, "");
+  const body = source.trim();
+  if (body.length < 3) return "";
+  if ("{[".includes(body[0]) && "}]".includes(body[body.length - 1])) {
+    try { JSON.parse(body); return "json"; } catch { /* not JSON */ }
+  }
+  const head = body.split("\n", 1)[0];
+  if (head.startsWith("#!")) return /\b(?:ba|z)?sh\b/.test(head) ? "bash" : head.includes("python") ? "python" : head.includes("node") ? "javascript" : "";
+  if (/^\s*<(?:!doctype html|html|svg|\?xml)/i.test(body)) return "html";
+  if (body[0] === "<" && body.endsWith(">") && /<\/\w[\w:.-]*>/.test(body)) return "html";
+  if (SQL_START.test(body)) return "sql";
+  for (const [lang, [need, ...signs]] of Object.entries(SIGNS)) {
+    if (signs.filter((sign) => sign.test(source)).length >= need) return lang;
+  }
+  const lines = body.split("\n").filter((line) => line.trim());
+  if (SHELL_START.test(lines[0]) && lines.every((line) => SHELL_START.test(line) || line.trimStart().startsWith("#") || /^[ \t|&]/.test(line))) return "bash";
+  const keys = lines.filter((line) => YAML_LINE.test(line)).length;
+  if (lines.length >= 3 && keys >= 3 && lines.every((line) => YAML_LINE.test(line) || line.trimStart().startsWith("#")) && !/[{;]/.test(body)) return "yaml";
+  if (/^[\w.#:[\]>~ *,-]+\s*\{\s*[\w-]+\s*:[^{}]*;/.test(body)) return "css";
+  return "";
 }
