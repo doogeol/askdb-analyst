@@ -125,3 +125,11 @@ def test_fifty_files_are_faster_the_second_time(tmp_path, capsys):
     with capsys.disabled():
         print(f"\n50 files: before {plain:.2f}s, first with store {first:.2f}s, again {again:.3f}s")
     assert again < plain
+
+
+def test_a_change_of_the_redaction_rules_asks_for_new_keys(tmp_path, monkeypatch):
+    from askdb import ingest
+    before = diffcache.key_of(tmp_path, "a", "b")
+    assert diffcache.key_of(tmp_path, "a", "b") == before
+    monkeypatch.setattr(ingest, "SECRET_PATTERNS", [*ingest.SECRET_PATTERNS, (r"xyz\d+", "[REDACTED]")])
+    assert diffcache.key_of(tmp_path, "a", "b") != before

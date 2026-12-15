@@ -142,7 +142,7 @@
 .preview-code{padding:var(--sp-3)}
 /* A page run on a press (design chat web app): the run button, the rows switch, the error list, the big view. */
 .app-data{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);color:var(--ink2);cursor:pointer}
-.app-stuck{display:flex;align-items:center;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink);background:var(--warn-soft);border-bottom:1px solid var(--line)}
+.app-stuck,.app-data-warn{display:flex;align-items:center;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink);background:var(--warn-soft);border-bottom:1px solid var(--line)}
 .app-log{padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);font:var(--f-meta)}
 .app-log-head,.app-log-more{margin:0;color:var(--ink2)}
 .app-log-lines{margin:var(--sp-1) 0;padding-left:1.6em;max-height:9.5em;overflow:auto;font:var(--f-code);overflow-wrap:anywhere}

@@ -169,3 +169,41 @@ def test_markdown_js_counts_pages_as_the_server_does():
     assert 'const PAGE_LANGS = ["html", "htm", "xhtml"];' in text and list(htmlapp.LANGS) == ["html", "htm", "xhtml"]
     assert "const BARE_PAGE = /^\\s*(?:<!doctype\\s+html|<html[\\s>])/i;" in text
     assert htmlapp.BARE.pattern == r"\s*(?:<!doctype\s+html|<html[\s>])"
+
+
+# --- links, base and frames: nothing that opens a connection before the policy is asked (0.8.2) ------
+
+def test_links_base_and_http_equiv_are_renamed_or_taken_out_in_the_run_and_the_preview():
+    page = ("<!doctype html><head><LINK rel=preconnect href=http://x.example><link\nrel=dns-prefetch href=//y.example>"
+            "<base href=http://z.example/><meta http-equiv='x-dns-prefetch-control' content='on'>"
+            "<meta name=viewport content='width=device-width'></head><body><p>link</p><linked></linked>"
+            "<script>const s = '<link rel=preconnect href=//w.example>';</script></body>")
+    for out in (htmlapp.run_page(page).decode(), htmlapp.defused(page)):
+        assert not re.search(r"<link[\s/>]", out, re.IGNORECASE) and "<base" not in out and "http-equiv" not in out
+        assert "<askdb-blocked-link rel=preconnect" in out and "<askdb-blocked-link\nrel=dns-prefetch" in out
+        assert "<askdb-blocked-base href" in out and "<linked></linked>" in out and "name=viewport" in out
+    # a split answer's CSS is put inline before the renaming: its style survives
+    assert "<style>" in htmlapp.run_page(htmlapp.source(f"```html\n{SPLIT}\n```\n```css\np{{}}\n```\n", 0)).decode()
+
+
+def test_the_boot_script_keeps_a_script_from_making_links_or_frames():
+    boot = htmlapp.BOOT
+    for needed in ('"link,base,iframe,frame,frameset,object,embed,portal,fencedframe"', "createElement", "createElementNS",
+                   '"innerHTML"', '"outerHTML"', '"insertAdjacentHTML"', '"write"', '"createContextualFragment"',
+                   '"parseFromString"', '"setHTMLUnsafe"', '"execCommand"', "appendChild insertBefore replaceChild",
+                   "HTMLLinkElement.prototype", '"setAttribute"', '"contentWindow"', "MutationObserver",
+                   "CustomElementRegistry", "askdb-blocked-"):
+        assert needed in boot, needed
+    assert boot.index("askdb-blocked-") > boot.index('"tick"') and "configurable=false" in boot
+
+
+def test_a_sensitive_column_goes_in_hidden_whole():
+    entry = {"question": "q", "result": {"columns": ["이름", "password", "주민번호"], "rows": [["a", "x1y2z3", "123"]]},
+             "chart": {"type": "bar", "x": ["a"], "series": [{"name": "password", "values": ["x1y2z3"]}]}}
+    data = htmlapp.data_of(entry)
+    assert data["rows"] == [["a", htmlapp.HIDDEN, htmlapp.HIDDEN]] and "chart" not in data
+
+
+def test_the_run_response_names_no_link_header(synced, app_entry):  # noqa: F811
+    page = synced.get(f"{app_entry}/0/run", headers=FRAME)
+    assert "link" not in {name.lower() for name in page.headers}

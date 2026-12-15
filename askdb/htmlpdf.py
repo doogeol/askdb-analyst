@@ -997,6 +997,7 @@ class Use:
 
 
 UNSAFE = re.compile(r"^(?:[a-zA-Z]:|\\\\|/|\\)")
+SKIPPED = {"other", "too_many", "too_big", "empty"}  # the reasons `_Writer` writes as `askdb-skip:`
 
 
 class Resolver:
@@ -1008,9 +1009,10 @@ class Resolver:
 
     def __call__(self, src: str) -> tuple[str | None, str]:
         """(sha, "") or (None, why): remote | unsafe | outside | missing | unlisted | not_image | too_big | too_many."""
-        if src.startswith("askdb-img:"):
+        # The scanner's own placeholders only: a page that writes `askdb-img:<hash>` itself names no picture of its own.
+        if src.startswith("askdb-img:") and src[10:] in self.stripped.pictures:
             return src[10:], ""
-        if src.startswith("askdb-skip:"):
+        if src.startswith("askdb-skip:") and src[11:] in SKIPPED:
             return None, src[11:]
         if src in self.cache:
             return self.cache[src]

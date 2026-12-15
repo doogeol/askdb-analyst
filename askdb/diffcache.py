@@ -20,8 +20,15 @@ MAX_FILES, MAX_DISK = 300, 40_000_000  # on disk, per project
 MAX_ONE = 4_000_000  # a result larger than this is not kept
 
 
+def rules() -> str:
+    """A hash of the redaction rules: a change of them asks for new keys, as `mailbox.config_of` does."""
+    from .ingest import SECRET_PATTERNS
+
+    return hashlib.sha256(json.dumps(SECRET_PATTERNS, default=str).encode()).hexdigest()[:16]
+
+
 def key_of(project_root: Path, *parts) -> str:
-    raw = json.dumps([VERSION, str(project_root), *parts], ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps([VERSION, rules(), str(project_root), *parts], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 

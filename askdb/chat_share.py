@@ -18,6 +18,7 @@ from html.parser import HTMLParser
 
 from . import chats, md, wiki, wiki_share
 from .config import Project
+from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
 from .wiki_share import ADDRESS, ShareError, _escape
 
@@ -96,6 +97,8 @@ class _Tally:
     def text(self, value) -> str:
         new = redact(str(value or ""))[0]
         self.masks += new.count(MASK) - str(value or "").count(MASK) if new != str(value or "") else 0
+        new, found = RRN.subn(HIDDEN, new)
+        self.masks += found
         return new
 
 
@@ -208,6 +211,8 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
         said = str(entry["text"])[:100_000]
         masked = redact(said, keep_lines=True)[0]
         tally.masks += max(0, masked.count(MASK) - said.count(MASK))
+        masked, found = RRN.subn(HIDDEN, masked)
+        tally.masks += found
         parts.append(draw.blocks(md.blocks(masked)))
     if isinstance(entry.get("assumptions"), list) and entry["assumptions"]:
         parts.append("<p><strong>가정</strong></p><ul>"

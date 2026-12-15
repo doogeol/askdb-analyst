@@ -475,3 +475,18 @@ def test_a_second_start_shows_the_launcher_of_the_first(tmp_path):
         app.show_launcher()
         assert len(layer.windows) == 2 and layer.windows[1].shown == 1
     running(tmp_path, scenario)
+
+
+def test_webview2_is_told_that_no_host_but_this_pc_exists():
+    from askdb import winlayer
+    env = {}
+    winlayer.webview2_arguments(env)
+    value = env[winlayer.WEBVIEW2_ARGUMENTS]
+    assert value.startswith("--disable-features=ElasticOverscroll ")
+    assert '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"' in value
+    env = {winlayer.WEBVIEW2_ARGUMENTS: "--lang=ko"}
+    winlayer.webview2_arguments(env)
+    assert env[winlayer.WEBVIEW2_ARGUMENTS].startswith("--lang=ko --host-resolver-rules=")
+    own = {winlayer.WEBVIEW2_ARGUMENTS: "--host-resolver-rules=\"MAP x y\""}
+    winlayer.webview2_arguments(own)
+    assert own[winlayer.WEBVIEW2_ARGUMENTS] == "--host-resolver-rules=\"MAP x y\""

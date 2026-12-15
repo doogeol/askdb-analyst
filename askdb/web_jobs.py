@@ -18,8 +18,9 @@ from urllib.parse import quote
 
 from starlette.routing import Route
 
-from . import autosync, repo_watch
+from . import autosync, repo_watch, vault
 from .config import Project
+from .ingest import redact
 
 KEEP = 10  # finished jobs kept for the panel
 EVERY = 2.0  # seconds between two readings of the watcher
@@ -55,7 +56,8 @@ def aware(text) -> str | None:
 
 
 def short(text, most: int = 300) -> str:
-    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    # An error can quote a command line or a connection string: masked as every other shown text.
+    lines = [line for line in redact(vault.scrub(str(text or "")))[0].splitlines() if line.strip()]
     last = lines[-1] if lines else ""
     return last if len(last) <= most else last[: most - 1] + "…"
 

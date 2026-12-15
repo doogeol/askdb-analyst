@@ -159,3 +159,9 @@ def test_the_cli_waits_at_the_swap_gate_and_goes_on_when_told(tmp_path):
             proc.stdin.flush()
     assert proc.wait(timeout=120) == 0 and project.warehouse.is_file()
     assert stages.index("swap") < stages.index("swap_wait") < stages.index("swapped") < stages.index("done")
+
+
+def test_an_error_is_shown_masked():
+    from askdb import vault
+    vault.remember("S3cretValue!")
+    assert web_jobs.short("Traceback\nfailed: password=hunter22 and S3cretValue!") == "failed: password=[REDACTED] and <redacted>"

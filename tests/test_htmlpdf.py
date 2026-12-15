@@ -231,3 +231,12 @@ def test_pairing_real_parse_and_attach(tmp_path, sink):
     assert htmlpdf.jaccard(fp, res.fingerprint) > 0.8
     attached = htmlpdf.attach_figures(res.parsed, [u for u in res.uses if u.label == "2-1"])
     assert attached and attached[0][1] == 0 and res.indexed is False
+
+
+def test_only_the_scanners_own_placeholders_count(tmp_path, sink):
+    st = htmlpdf.Stripped(b"")
+    st.pictures["a" * 64] = htmlpdf.Picture("a" * 64, "png", 10, "image/png")
+    res = htmlpdf.Resolver(tmp_path, tmp_path, sink, st, set(), htmlpdf.Limits())
+    assert res("askdb-img:" + "a" * 64) == ("a" * 64, "")
+    assert res("askdb-skip:too_big") == (None, "too_big")
+    assert res("askdb-img:" + "b" * 64)[0] is None and res("askdb-skip:made-up") != (None, "made-up")

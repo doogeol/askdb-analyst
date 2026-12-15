@@ -5,7 +5,8 @@ loads the same block from `/run`, a page served under its own policy: scripts ma
 fetched, stored, opened or navigated to, and the frame has an opaque origin (`sandbox allow-scripts
 allow-forms`, also sent as a CSP `sandbox`, so the page is sandboxed even outside the frame). A tiny
 script put first (`BOOT`) only reports errors to the card, stops link clicks and form submissions
-before they start and takes away WebRTC and history traversal. A navigation a script starts itself
+before they start and takes away WebRTC and history traversal, and keeps a script from making a `<link>`, `<base>` or frame (the server has
+renamed those of the markup: Chrome opens a preconnect whatever the policy says). A navigation a script starts itself
 (`location.href = ...`) cannot be stopped from inside an opaque origin (the Navigation API sends it no
 events); it is refused by askdb's own page policy (`frame-src 'self'`), and the card then drops the frame. The rows of the answer go in only when the person ticked it, as a frozen
 `window.ASKDB_DATA` written into the page by the server, masked as exports are: the frame never calls
@@ -17,7 +18,7 @@ import json
 import re
 
 from . import md
-from .ingest import redact
+from .ingest import redact, sensitive_column
 
 MAX_APP = 512 * 1024  # bytes of a page that may run (the card shows bigger ones as code only)
 MAX_DATA = 256 * 1024  # bytes of the rows written into it
@@ -70,6 +71,39 @@ if(a&&S(a.getAttribute("href")).charAt(0)!=="#"){A(pd,e,[]);send("blocked","링�
 ["back","forward","go"].forEach(function(k){try{D(History.prototype,k,{value:function(){},writable:false,configurable:false});}catch(e){}});
 ["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel","RTCIceTransport"].forEach(function(k){try{D(W,k,{value:undefined,writable:false,configurable:false});}catch(e){}});
 setInterval(function(){send("tick","");},1000);
+var G=Object.getOwnPropertyDescriptor,SP=String.prototype,io=SP.indexOf,sl=SP.slice,lc=SP.toLowerCase,cc=SP.charCodeAt,
+TE=TypeError,EP=Element.prototype,NP=Node.prototype,DP=Document.prototype,FP=DocumentFragment.prototype,BL=Object.create(null),
+SEL="link,base,iframe,frame,frameset,object,embed,portal,fencedframe",lnG=G(EP,"localName").get,ntG=G(NP,"nodeType").get,
+qE=EP.querySelector,qF=FP.querySelector,qaE=EP.querySelectorAll,rmv=EP.remove,nlL=G(NodeList.prototype,"length").get,nlI=NodeList.prototype.item;
+SEL.split(",").forEach(function(k){BL[k]=1;});
+function low(x){return A(lc,S(x),[]);}
+function fix(p,k,d){try{d.configurable=false;D(p,k,d);}catch(e){}}
+function no(){send("blocked","링크·프레임 요소는 넣을 수 없습니다.");throw new TE("askdb: blocked element");}
+function clean(s){s=S(s);var o="",i=0,j,k,e,c,t;for(;;){j=A(io,s,["<",i]);if(j<0)break;k=j+1;if(A(cc,s,[k])===47)k++;
+for(e=k;e<s.length&&e-k<13;e++){c=A(cc,s,[e]);if(c===9||c===10||c===12||c===13||c===32||c===47||c===62)break;}
+t=low(A(sl,s,[k,e]));if(e<s.length&&BL[t]){o+=A(sl,s,[i,k])+"askdb-blocked-"+t;i=e;}else{o+=A(sl,s,[i,k]);i=k;}}
+return o+A(sl,s,[i]);}
+function bad(x){var t;try{t=A(ntG,x,[]);}catch(e){return false;}if(t===1)return !!BL[low(A(lnG,x,[]))]||!!A(qE,x,[SEL]);
+return t===11&&!!A(qF,x,[SEL]);}
+function gN(p,k){var f=p&&p[k];if(typeof f==="function")fix(p,k,{value:function(){for(var i=0;i<arguments.length;i++)if(bad(arguments[i]))no();return A(f,this,arguments);},writable:false});}
+function gS(p,k){var d=p&&G(p,k),s=d&&d.set;if(s)fix(p,k,{get:d.get,set:function(v){A(s,this,[v===null?"":clean(v)]);},enumerable:d.enumerable});}
+function gM(p,k,x){var f=p&&p[k];if(typeof f==="function")fix(p,k,{value:function(){var a=[];for(var i=0;i<arguments.length;i++)D(a,i,{value:x<0||i===x?clean(arguments[i]):arguments[i],writable:true,enumerable:true,configurable:true});return A(f,this,a);},writable:false});}
+[[NP,"appendChild insertBefore replaceChild"],[EP,"append prepend replaceChildren before after replaceWith insertAdjacentElement moveBefore"],
+[DP,"append prepend replaceChildren moveBefore"],[FP,"append prepend replaceChildren moveBefore"],[CharacterData.prototype,"before after replaceWith"],
+[DocumentType.prototype,"before after replaceWith"],[Range.prototype,"insertNode surroundContents"]].forEach(function(r){r[1].split(" ").forEach(function(k){gN(r[0],k);});});
+gS(EP,"innerHTML");gS(EP,"outerHTML");gS(W.ShadowRoot&&ShadowRoot.prototype,"innerHTML");
+gM(EP,"insertAdjacentHTML",1);gM(DP,"write",-1);gM(DP,"writeln",-1);gM(Range.prototype,"createContextualFragment",0);
+gM(W.DOMParser&&DOMParser.prototype,"parseFromString",0);gM(EP,"setHTMLUnsafe",0);gM(W.ShadowRoot&&ShadowRoot.prototype,"setHTMLUnsafe",0);gM(Document,"parseHTMLUnsafe",0);
+(function(f){if(f)fix(DP,"execCommand",{value:function(c,u,v){c=S(c);if(low(c)==="inserthtml")v=clean(v);return A(f,this,[c,u,v]);},writable:false});})(DP.execCommand);
+(function(f){fix(DP,"createElement",{value:function(n,o){n=S(n);var l=low(n);return A(f,this,[BL[l]?"askdb-blocked-"+l:n,o]);},writable:false});})(DP.createElement);
+(function(f){fix(DP,"createElementNS",{value:function(s,q,o){q=S(q);var l=low(q),c=A(io,l,[":"]);if(c>=0)l=A(sl,l,[c+1]);return A(f,this,[s,BL[l]?"askdb-blocked-"+l:q,o]);},writable:false});})(DP.createElementNS);
+(function(p){var f=p&&p.define;if(f)fix(p,"define",{value:function(n,c,o){var e=o==null?undefined:o.extends;if(e===undefined)return A(f,this,[n,c]);e=S(e);if(BL[low(e)])no();return A(f,this,[n,c,{extends:e}]);},writable:false});})(W.CustomElementRegistry&&CustomElementRegistry.prototype);
+["setAttribute","setAttributeNS","setAttributeNode","setAttributeNodeNS","toggleAttribute"].forEach(function(k){var f=EP[k];if(typeof f==="function")fix(EP,k,{value:function(){if(BL[low(A(lnG,this,[]))])return;return A(f,this,arguments);},writable:false});});
+(function(p){["rel","href","as","imageSrcset","imageSizes","relList"].forEach(function(k){var d=G(p,k);if(d)fix(p,k,{get:k==="relList"?function(){}:d.get,set:function(){},enumerable:d.enumerable});});})(HTMLLinkElement.prototype);
+["HTMLIFrameElement","HTMLFrameElement","HTMLObjectElement","HTMLEmbedElement"].forEach(function(c){var p=W[c]&&W[c].prototype;if(p)["contentWindow","contentDocument","getSVGDocument"].forEach(function(k){if(k in p)fix(p,k,{get:function(){return null;}});});});
+function sweep(x){var t,l,m,i;try{t=A(ntG,x,[]);}catch(e){return;}if(t!==1)return;if(BL[low(A(lnG,x,[]))]){A(rmv,x,[]);send("blocked","링크·프레임 요소를 지웠습니다.");return;}
+l=A(qaE,x,[SEL]);m=A(nlL,l,[]);for(i=0;i<m;i++)A(rmv,A(nlI,l,[i]),[]);if(m)send("blocked","링크·프레임 요소를 지웠습니다.");}
+try{var anG=G(MutationRecord.prototype,"addedNodes").get;A(MutationObserver.prototype.observe,new MutationObserver(function(rs){for(var r=0;r<rs.length;r++){var a=A(anG,rs[r],[]),m=A(nlL,a,[]);for(var i=0;i<m;i++)sweep(A(nlI,a,[i]));}}),[document,{childList:true,subtree:true}]);}catch(e){}
 })();"""
 DATA = ('<script>Object.defineProperty(window,"ASKDB_DATA",{{enumerable:true,value:(function f(v){{'
         'if(v&&typeof v==="object"){{Object.freeze(v);for(var k in v)f(v[k]);}}return v;}})({data})}});</script>')
@@ -119,12 +153,16 @@ def _with_head(page: str, head: str) -> str:
 
 # Elements that start a load or a navigation on their own, refused by the policy but only after the browser
 # has already opened a connection to the host they name: renamed, so that they are never tried.
-FRAMES = re.compile(r"<(/?)(iframe|frame|frameset|object|embed|portal|fencedframe)(?=[\s/>])", re.IGNORECASE)
+# `<link>` (preconnect, dns-prefetch: Chrome opens those connections whatever the policy says) and `<base>` go too: an
+# app has no use for either (its CSS is inline). The boot script keeps a script from making them again.
+FRAMES = re.compile(r"<(/?)(iframe|frame|frameset|object|embed|portal|fencedframe|link|base)(?=[\s/>])", re.IGNORECASE)
+HTTP_EQUIV = re.compile(r"<meta\b[^>]*http-equiv[^>]*>", re.IGNORECASE)
 
 
 def defused(page: str) -> str:
-    """The page without its meta refresh and with its frames and plugins renamed to inert elements."""
-    return FRAMES.sub(lambda m: f"<{m[1]}askdb-blocked-{m[2].lower()}", REFRESH.sub("", page))
+    """The page without its `http-equiv` metas (refresh among them) and with its frames, plugins, links and
+    base renamed to inert elements."""
+    return FRAMES.sub(lambda m: f"<{m[1]}askdb-blocked-{m[2].lower()}", HTTP_EQUIV.sub("", REFRESH.sub("", page)))
 
 
 def run_page(page: str, data: dict | None = None) -> bytes:
@@ -166,9 +204,11 @@ def data_of(entry: dict) -> dict | None:
     if not (isinstance(result, dict) and isinstance(result.get("columns"), list) and result["columns"]):
         return None
     columns = [masked(str(c)) for c in result["columns"]]
+    secret = [sensitive_column(str(c)) for c in result["columns"]]  # whole columns, as a shared chat hides them
     rows, size, truncated = [], 0, bool(result.get("truncated"))
     for row in result.get("rows") or []:
         cells = _clean(list(row) if isinstance(row, (list, tuple)) else [row])
+        cells = [HIDDEN if n < len(secret) and secret[n] and cell is not None else cell for n, cell in enumerate(cells)]
         size += len(json.dumps(cells, ensure_ascii=False, default=str).encode()) + 1
         if len(rows) >= MAX_DATA_ROWS or size > MAX_DATA:
             truncated = True
@@ -177,7 +217,7 @@ def data_of(entry: dict) -> dict | None:
     data = {"question": masked(str(entry.get("question") or ""))[:300], "columns": columns, "rows": rows,
             "truncated": truncated}
     chart = entry.get("chart")
-    if isinstance(chart, dict) and len(json.dumps(chart, default=str)) <= MAX_DATA // 4:
+    if isinstance(chart, dict) and not any(secret) and len(json.dumps(chart, default=str)) <= MAX_DATA // 4:
         data["chart"] = _clean(chart)
     return data
 

@@ -169,3 +169,10 @@ def test_the_screens():
     for name, needle in (("ask.js", "openChatShare(app, cid)"), ("explorer.js", "openChatShare(app, id)")):
         assert needle in (static / name).read_text(encoding="utf-8"), name
     assert 'link.kind === "chat"' in (static / "sharesettings.js").read_text(encoding="utf-8")
+
+
+def test_a_resident_number_is_hidden_everywhere(project):
+    cid = chat(project, question="주민 900101-1234567 의 매출", text="본문 800101 2234567 끝",
+               result={"columns": ["메모"], "rows": [["9001011234567"]], "truncated": False})
+    text = chat_share.build(project, cid, True, 10).data.decode()
+    assert "1234567" not in text and "2234567" not in text and text.count("(가린 값)") >= 3

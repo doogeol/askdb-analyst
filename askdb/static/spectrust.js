@@ -16,7 +16,7 @@ const QUESTION_KINDS = { field: "필드·값", deps: "선행 조건", proc: "순
 
 const text = (value) => (typeof value === "string" ? value : value == null ? "" : String(value));
 const list = (value) => (Array.isArray(value) ? value : []);
-const safeHref = (href) => (/^(\/(?!\/)|#)/.test(text(href)) ? href : null);
+const safeHref = (href) => (/^(\/(?![\/\\])|#)/.test(text(href)) ? href : null);  // not //host nor /\host
 
 // Names of the checks that passed, over the claims of an answer.
 export function passedKinds(trust) {

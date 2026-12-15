@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import importlib
 import json
+import os
 import threading
 import traceback
 import webbrowser
@@ -323,6 +324,21 @@ def _guarded(open_url):
     return opened
 
 
+# Every page of an askdb window is on 127.0.0.1. A chat app could still leak through a name lookup or a
+# bare connection (`<link rel=preconnect>`: Chromium opens those whatever the page policy says), so
+# WebView2 is told that no other name or address exists. Its own arguments (pywebview's) may be replaced
+# by the variable, hence pywebview's one argument again. WKWebView (macOS) takes no such arguments.
+WEBVIEW2_ARGUMENTS = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+NO_OTHER_HOSTS = '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"'
+
+
+def webview2_arguments(environ) -> None:
+    """Add `NO_OTHER_HOSTS` to WebView2's extra arguments, unless the person set resolver rules of their own."""
+    current = environ.get(WEBVIEW2_ARGUMENTS, "").strip()
+    if "--host-resolver-rules" not in current:
+        environ[WEBVIEW2_ARGUMENTS] = f"{current or '--disable-features=ElasticOverscroll'} {NO_OTHER_HOSTS}"
+
+
 def run(on_ready, storage, menu: list[MenuItem] | None = None) -> None:
     """Show the windows and block, on the main thread, until the last one is closed. `on_ready`
     runs on a thread of its own. `storage` keeps what the pages keep (not private mode, which would
@@ -332,6 +348,8 @@ def run(on_ready, storage, menu: list[MenuItem] | None = None) -> None:
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     webview.settings["ALLOW_FILE_URLS"] = False
     webview.settings["REMOTE_DEBUGGING_PORT"] = None  # never in a release: it opens the pages to any program
+    if osdep.WINDOWS:
+        webview2_arguments(os.environ)
     _menu[:] = menu or []
 
     def started() -> None:

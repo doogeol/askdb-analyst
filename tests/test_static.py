@@ -813,3 +813,21 @@ def test_background_work_is_shown_on_every_page_and_never_silent():
     assert "다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다" in text and "창을 닫거나 새로 고치면 멈춥니다" in text
     assert "jobs.starting(" in sources and "jobs.refused(error)" in sources and "동기화를 시작하는 중" in sources
     assert "동기화 중에는 질문할 수 없습니다" not in ask and "데이터로 답합니다" in ask and "sync_note" in ask
+
+
+def test_rows_go_into_an_app_only_after_a_warning_and_a_second_yes():
+    text = static_files()["ask.js"]
+    card = text[text.index("function appCard("):text.index("// --- the files behind an answer")]
+    warning = ("이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. "
+               "신뢰하는 앱에만 켜세요")
+    assert warning in text and "APP_DATA_WARN" in card and "confirmDialog(" in card
+    assert "appDataOk.has(key)" in card and "appDataOk.add(key)" in card and "dataBox.checked = false" in card
+    assert '? stop() : begin()' in card and "if (appRunning.has(key)) begin();" in card
+
+
+def test_a_spec_page_link_is_only_a_path_of_askdb():
+    text = static_files()["spectrust.js"]
+    pattern = re.search(r"const safeHref = \(href\) => \(/(.+?)/\.test", text)[1]
+    for href, ok in (("/api/x", True), ("#p3", True), ("//evil.com", False), ("/\\evil.com", False),
+                     ("https://evil.com", False), ("javascript:alert(1)", False)):
+        assert bool(re.match(pattern, href)) is ok, href

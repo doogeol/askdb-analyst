@@ -929,6 +929,10 @@ const APP_LINES = 30;  // error lines kept in a card
 const APP_SILENT = 6000;  // ms without a beat from a visible running app before it is called stuck
 const appRunning = new Map();  // card key -> { data }: what runs, for this page's life only
 const appFrames = new Map();  // running iframe -> its card's handler
+const appDataOk = new Set();  // card keys whose rows the person agreed to give the app, for this page's life only
+// A running app could still send what it holds out through a name lookup the browser makes for a link
+// (docs/release-notes-0.8.2.md 알려진 한계): the rows go in only after a warning and a second yes.
+const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
 
 addEventListener("message", (e) => {
   for (const [frame, heard] of appFrames) {
@@ -953,7 +957,10 @@ function appCard(src, code, key, entry) {
     icon("warn"), "앱이 응답하지 않습니다. 중지를 누르면 멈춥니다.");
   const note = h("p", { class: "preview-note" });
   const dataBox = hasData && h("input", { type: "checkbox", "data-key": `${key}-data`,
-    checked: !!appRunning.get(key)?.data, onchange: () => { if (appRunning.has(key)) start(); } });
+    checked: !!appRunning.get(key)?.data, onchange: () => { warn(); if (appRunning.has(key)) begin(); } });
+  const dataWarn = hasData && h("p", { class: "app-data-warn", role: "note", hidden: !dataBox.checked },
+    icon("warn"), APP_DATA_WARN);
+  const warn = () => { if (dataWarn) dataWarn.hidden = !dataBox.checked; };
   let frame = null, dropped = 0, beat = 0, timer = null, loads = 0, shown = false;
 
   const say = (kind, text) => {
@@ -988,6 +995,18 @@ function appCard(src, code, key, entry) {
     if (why) say("blocked", why);
     draw();
   };
+  // The rows go in after a second yes, asked once per app block in this page's life.
+  async function begin() {
+    if (dataBox?.checked && !appDataOk.has(key)) {
+      const yes = await confirmDialog({ title: "앱에 답의 표를 넣을까요?", text: APP_DATA_WARN, ok: "표를 넣고 실행", danger: true });
+      if (yes) appDataOk.add(key);
+      else {
+        dataBox.checked = false;
+        warn();
+      }
+    }
+    start();
+  }
   function start() {
     forget();
     const data = !!dataBox?.checked;
@@ -1012,7 +1031,7 @@ function appCard(src, code, key, entry) {
     }, 2000);
     draw();
   }
-  const runBtn = btn("실행", () => (appRunning.has(key) ? stop() : start()), {
+  const runBtn = btn("실행", () => (appRunning.has(key) ? stop() : begin()), {
     kind: "small primary", attrs: { "data-key": `${key}-run` } });
   const bigBtn = btn("큰 창으로", () => big(!card.classList.contains("app-big")), {
     kind: "quiet small", glyph: "full", attrs: { "data-key": `${key}-big`, "aria-pressed": "false" } });
@@ -1072,7 +1091,7 @@ function appCard(src, code, key, entry) {
       btn("복사", (e) => copyText(code, e.currentTarget, "HTML을 복사했습니다"), {
         kind: "quiet small", glyph: "copy", attrs: { "data-key": `${key}-copy` } }),
       note),
-    stuck, box, source, log);
+    dataWarn || null, stuck, box, source, log);
   if (tooBig) choose("code");
   else if (appRunning.has(key)) start();
   else fill(box, deadFrame());
