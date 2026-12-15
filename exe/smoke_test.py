@@ -536,9 +536,13 @@ def categories(api, source):
     sha = call(api + "/categories")["sha"]
     made = call(api + "/categories", {"name": "제품", "parent": None, "sha": sha})
     kid = made["category"]["id"]
-    call(f"{api}/sources/{source}/category", {"category": kid, "sha": made["sha"]}, "PUT")
+    # The question below runs a query on the shop tables; a category holds only what is filed in it
+    # (a narrowed question reads nothing else), so the shop is filed in it too.
+    sha = made["sha"]
+    for name in (source, "shop"):
+        sha = call(f"{api}/sources/{name}/category", {"category": kid, "sha": sha}, "PUT")["sha"]
     found = call(api + "/categories")
-    check(found["sources"] == {source: kid} and found["categories"][0]["count"] == 1, found)
+    check(found["sources"] == {source: kid, "shop": kid} and found["categories"][0]["count"] == 2, found)
     return kid
 
 
@@ -577,7 +581,7 @@ def backup_and_restore(base, api, project, source, kid):
     restored = f"{base}/api/projects/{name}"
     shown = call(restored)
     check(source in [s["name"] for s in shown["sources"]] and not shown["warehouse"]["exists"], shown)
-    check(call(restored + "/categories")["sources"] == {source: kid}, "categories were not restored")
+    check(call(restored + "/categories")["sources"] == {source: kid, "shop": kid}, "categories were not restored")
     check(len(call(restored + "/chats")["nodes"]) == len(call(api + "/chats")["nodes"]), "chats were not restored")
     code = Path("uploads", "upload", "src", "Order.java")
     check((project.parent / name / code).read_bytes() == (project / code).read_bytes(), "uploads were not restored")
