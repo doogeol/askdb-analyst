@@ -1376,7 +1376,8 @@ def describe(facts: dict) -> dict:
     elif not f["enabled"]:
         phase, line = "off", "꺼짐 (설정에서 꺼 둠)"
     elif f["running"] and (f["paused"] or f["waiting"]):
-        phase, line = "paused", f"멈춤 ({f['waiting'] or '일시정지함'})"
+        # a person's 일시정지 is said first: the job's own reason (battery, an answer) may lag one poll behind
+        phase, line = "paused", f"멈춤 ({'일시정지함' if f['paused'] else f['waiting']})"
     elif f["running"]:
         left = f" · {_duration(f['eta'])} 남음" if f["eta"] else " · 남은 시간 계산 중"
         what = "새로 만드는 중" if f["rebuild"] else "색인 중"

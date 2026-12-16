@@ -931,10 +931,15 @@ def wiki_body(entry: dict, names: dict[str, str], depth: int) -> str:
 CARD_VIEW = "pictures"
 
 
+def gallery_ok(card: dict) -> bool:
+    """The answer a gallery card came from and its items (the old board and the dashboard tree keep the same)."""
+    return (isinstance(card.get("from"), dict) and isinstance(card.get("items"), list)
+            and all(isinstance(i, dict) and isinstance(i.get("id"), str) for i in card["items"]))
+
+
 def card_ok(card: dict) -> bool:
     return (isinstance(card.get("id"), str) and isinstance(card.get("title"), str) and card.get("w") in (1, 2)
-            and isinstance(card.get("from"), dict) and isinstance(card.get("items"), list)
-            and all(isinstance(i, dict) and isinstance(i.get("id"), str) for i in card["items"]))
+            and gallery_ok(card))
 
 
 def card_view(card: dict) -> dict:

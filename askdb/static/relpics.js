@@ -286,7 +286,9 @@ export function inline(container, app, cid, entry, entryUrl, open) {
 async function pin(ctx, ids) {
   try {
     const got = await ctx.app.api(`${ctx.entryUrl}/related/pin`, "POST", ids ? { ids } : {});
-    toast(`대시보드에 고정했습니다: ${got.title}`, { action: { label: "대시보드 열기", onclick: () => ctx.app.go("dash") } });
+    const words = got.dashboard_title ? `‘${got.dashboard_title}’ 대시보드에 고정했습니다` : `대시보드에 고정했습니다: ${got.title}`;
+    toast(words, { action: { label: "대시보드 열기",
+      onclick: () => (got.dashboard && ctx.app.openDash ? ctx.app.openDash(got.dashboard) : ctx.app.go("dash")) } });
   } catch (error) {
     toast(error.message || String(error), { ms: 8000 });
   }

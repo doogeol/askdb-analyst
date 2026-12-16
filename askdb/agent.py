@@ -93,7 +93,7 @@ REPORT_TOOL = {
             "chart": {
                 "type": "object",
                 "properties": {
-                    "type": {"type": "string", "enum": ["bar", "line"]},
+                    "type": {"type": "string", "enum": ["bar", "line", "area", "stacked", "scatter", "donut"]},
                     "title": {"type": "string"},
                     "x": {"type": "string", "description": "x축 컬럼명"},
                     "y": {"type": "array", "items": {"type": "string"},

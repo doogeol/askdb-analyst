@@ -1,18 +1,94 @@
-/* 대시보드 (design-ask-dashboard §B6, §B7). Card widths are the classes w1 and w2: no inline style. */
-.board-column.column{max-width:1200px;gap:var(--sp-3);container-type:inline-size}
+/* 대시보드 (design-dashboard-tree §4): a 12-column grid. Sizes are the classes w3..w12 and h1..h6: no inline style. */
+.board-column.column{max-width:1280px;gap:var(--sp-3);container-type:inline-size}
+.board-note{margin:0;font:var(--f-meta);color:var(--ink2)}
 .board-note:empty{display:none}
 .board-empty{margin:var(--sp-7) 0;text-align:center;color:var(--ink2)}
-.board-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-4);align-items:start}
-.board-grid>.board-empty,.board-grid>.callout,.board-grid>.row,.board-grid>.skel,.board-card.w2{grid-column:1/-1}
-@container (max-width:720px){.board-grid{grid-template-columns:minmax(0,1fr)}}
-.board-card{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-3) var(--sp-4) var(--sp-4)}
-.board-card>header{display:flex;align-items:center;gap:var(--sp-2)}
-.board-card h2{flex:1;min-width:0;margin:0;font:var(--w-med) 15px/22px var(--font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.board-times,.board-wait{margin:0;font:var(--f-meta);color:var(--ink2)}
-.board-failed{display:flex;align-items:center;gap:var(--sp-2);margin:0;color:var(--crit)}
-.board-number{display:flex;flex-direction:column;margin:0;padding:var(--sp-3) 0}
-.board-number strong{font:700 36px/44px var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.board-number span{font:var(--f-meta);color:var(--ink2)}
+.dc-empty{display:flex;flex-direction:column;align-items:center;gap:var(--sp-3)}
+.dc-empty p{margin:0}
+.dc-empty .row{justify-content:center}
+.dc-print-title{display:none}
+.dc-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:96px;grid-auto-flow:row;gap:var(--sp-4)}
+.dc-grid>.board-empty,.dc-grid>.callout,.dc-grid>.row,.dc-grid>.stack{grid-column:1/-1;grid-row:auto}
+.dc-card.w3{grid-column:span 3}.dc-card.w4{grid-column:span 4}.dc-card.w6{grid-column:span 6}.dc-card.w8{grid-column:span 8}.dc-card.w12{grid-column:span 12}
+.dc-card.h1{grid-row:span 1}.dc-card.h2{grid-row:span 2}.dc-card.h3{grid-row:span 3}.dc-card.h4{grid-row:span 4}.dc-card.h5{grid-row:span 5}.dc-card.h6{grid-row:span 6}
+@container (max-width:759px){
+  .dc-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .dc-card.w3{grid-column:span 3}.dc-card.w4,.dc-card.w6,.dc-card.w8,.dc-card.w12{grid-column:span 6}
+}
+@container (max-width:559px){
+  .dc-grid{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto}
+  .dc-card:is(.w3,.w4,.w6,.w8,.w12){grid-column:auto}
+  .dc-card:is(.h1,.h2,.h3,.h4,.h5,.h6){grid-row:auto}
+  .dc-card .dc-body{overflow:visible}
+  .dc-card .tablewrap{max-height:320px}
+  .dc-card.t-app .dc-body{min-height:420px}
+  .dc-handle,.dc-sizer{display:none}
+}
+.dc-card{position:relative;display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;min-height:0;padding:var(--sp-3) var(--sp-4) var(--sp-3)}
+.dc-card>header{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:28px}
+.dc-card h2{flex:1;min-width:0;margin:0;font:var(--w-med) 15px/22px var(--font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dc-body{flex:1;min-height:0;overflow:auto;overflow-wrap:anywhere}
+.dc-times{flex:none;margin:0;font:var(--f-meta);color:var(--ink2)}
+.dc-wait,.dc-failed p{display:flex;align-items:center;gap:var(--sp-2);margin:0;font:var(--f-meta);color:var(--ink2)}
+.dc-failed{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2)}
+.dc-failed p{color:var(--crit);font:var(--f-ui)}
+.dc-number{display:flex;flex-direction:column;margin:0;padding:var(--sp-2) 0}
+.dc-number strong{font:700 36px/44px var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dc-number span{font:var(--f-meta);color:var(--ink2)}
+.dc-card.h1{gap:var(--sp-1);padding-top:var(--sp-2);padding-bottom:var(--sp-2)}
+.dc-card.h1 .dc-number{padding:0}
+.dc-card.h1 .dc-number strong{font:700 24px/28px var(--font)}
+.dc-card.h1 .dc-link{min-height:0}
+.dc-image{display:block;max-width:100%;max-height:100%;margin:0 auto;object-fit:contain}
+.dc-link{display:flex;align-items:center;gap:var(--sp-2);min-height:44px;color:var(--accent-ink);text-decoration:none;font:var(--w-med) 15px/22px var(--font)}
+.dc-link:hover .dc-link-title{text-decoration:underline}
+.dc-link-url{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--f-meta);color:var(--ink2)}
+.dc-slot{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2)}
+.dc-diagram{display:flex;flex-direction:column;gap:var(--sp-1)}
+.dc-diagram>figure{margin:0}
+.dc-diagram figure.wk-diagram>button.btn{display:none}
+.dc-diagram-foot{display:flex}
+.dc-wiki{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2)}
+.dc-wiki .md{align-self:stretch}
+/* a card with no name of its own keeps only its menu, in the corner (edit mode shows the whole head) */
+.dc-card.untitled>header{position:absolute;top:var(--sp-1);right:var(--sp-1);z-index:1;min-height:0;padding:0}
+.dc-card.untitled>header h2{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%)}
+.dc-card.untitled>header .btn{opacity:0;transition:opacity var(--t-1) var(--ease)}
+.dc-card.untitled:is(:hover,:focus-within)>header .btn{opacity:1}
+.editing .dc-card.untitled>header{position:static;padding:0}
+.editing .dc-card.untitled>header h2{position:static;width:auto;height:auto;margin:0;clip-path:none;color:var(--ink2);font:var(--f-meta)}
+.editing .dc-card.untitled>header .btn{opacity:1}
+@media (hover:none){.dc-card.untitled>header .btn{opacity:1}}
+/* edit mode */
+.dc-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-3)}
+.dc-toolbar[hidden]{display:none}
+.dc-hint{font:var(--f-meta);color:var(--ink2)}
+.editing .dc-card{outline:1px dashed var(--line-btn);outline-offset:0}
+.dc-handle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:var(--ctl-sm,32px);height:var(--ctl-sm,32px);margin:-2px 0 -2px -6px;padding:0;border:1px solid transparent;border-radius:var(--r-2);background:transparent;color:var(--ink2);cursor:grab;touch-action:none}
+.dc-handle:hover{background:var(--bg-sunken);color:var(--ink)}
+.dc-handle[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-edge);color:var(--accent-ink)}
+.dc-sizer{position:absolute;right:2px;bottom:2px;width:18px;height:18px;cursor:nwse-resize;touch-action:none;border-right:3px solid var(--ink3);border-bottom:3px solid var(--ink3);border-bottom-right-radius:4px;opacity:.7}
+.dc-size-note{position:absolute;right:26px;bottom:4px;font:var(--f-cap);color:var(--ink3)}
+.dc-card.dragging{opacity:.5}
+.dc-card.sizing{outline:2px solid var(--accent)}
+.dc-card.drop-before{box-shadow:-10px 0 0 -8px var(--accent),-2px 0 0 0 var(--accent)}
+.dc-card.drop-after{box-shadow:10px 0 0 -8px var(--accent),2px 0 0 0 var(--accent)}
+.dc-card.fresh{outline-style:solid;outline-color:var(--accent-edge)}
+:root[data-mode=app] .dc-handle,:root[data-mode=app] .dc-card .dc-sizer{display:none}
+.dc-foot{position:sticky;bottom:0;z-index:2;flex:none;padding:var(--sp-2) var(--page-x);border-top:1px solid var(--line);background:var(--bg-raised)}
+.dc-foot[hidden]{display:none}
+.dc-foot-bar{display:flex;align-items:center;gap:var(--sp-3)}
+.dc-foot-state{flex:1;min-width:0;font:var(--f-meta);color:var(--ink2)}
+.dc-foot-actions{display:flex;gap:var(--sp-2)}
+.dc-conflict{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3);padding-bottom:var(--sp-2)}
+.dc-conflict p{display:flex;align-items:center;gap:var(--sp-2);margin:0;color:var(--crit)}
+.dp-answers{display:flex;flex-direction:column;gap:var(--sp-1);max-height:240px;overflow-y:auto}
+.dp-answer{align-items:flex-start}
+.dp-views{border:0;padding:0;margin:var(--sp-2) 0}
+.dp-views[hidden]{display:none}
+@media (prefers-reduced-motion:reduce){.dc-card.untitled>header .btn{transition:none}}
+/* A card's chart (chart.css): the 2 px gaps and marker rings are the card's own surface. */
+.dc-card .ch-root{--ch-surface:var(--bg-raised)}
 .report-list{display:flex;flex-direction:column;gap:var(--sp-4)}
 .report-item{display:flex;flex-direction:column;gap:var(--sp-2);padding-bottom:var(--sp-3);border-bottom:1px solid var(--line)}
 .report-item h3{margin:0;font:var(--w-med) 15px/22px var(--font)}
@@ -24,4 +100,25 @@
 .report-more{color:var(--ink2);min-width:0;overflow-wrap:anywhere}
 .report-pick{max-height:200px;overflow-y:auto;padding-left:var(--sp-6)}
 .report-pick[hidden]{display:none}
-@media print{.board-grid{display:block}.board-card{break-inside:avoid;margin-bottom:12px}.board-card>header .btn{display:none}}
+@media print{
+  .dc-print-title{display:block;margin:0 0 var(--sp-2);font:700 20px/28px var(--font)}
+  .dc-grid{display:block}
+  .dc-card{break-inside:avoid;margin-bottom:12px;height:auto;outline:0}
+  .dc-card>header .btn,.dc-card>header .dc-handle,.dc-sizer,.dc-size-note,.dc-toolbar,.dc-foot{display:none!important}
+  .dc-card.untitled>header{display:none}
+  .dc-body{overflow:visible}
+  .viewhead{display:none}
+}
+.dc-body .tablewrap{max-width:100%}
+/* kept results, drawings and apps made from an answer */
+.dc-snap{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2)}
+.dc-snap>.tablecard,.dc-snap>.figure{align-self:stretch}
+.dc-asof{margin:0;font:var(--f-meta);color:var(--ink2)}
+.dc-failed-note{display:flex;align-items:center;gap:var(--sp-2);margin:0;font:var(--f-ui);color:var(--crit)}
+.dc-svg{display:flex;flex-direction:column;gap:var(--sp-1);min-height:100%}
+.dc-svg iframe{flex:1;width:100%;min-height:160px;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg)}
+.dc-wait-app{display:flex;flex-direction:column;gap:var(--sp-1)}
+/* a block of a text card shown first as itself, its code one press away (dashcards.js folded) */
+.dc-folded{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);margin:0 0 var(--sp-2)}
+.dc-folded>.codebox{align-self:stretch}.dc-folded>.dc-image{max-width:100%;height:auto}
+@media print{.dc-folded-foot,.dc-folded>.codebox{display:none!important}}

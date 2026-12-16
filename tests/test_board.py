@@ -174,5 +174,5 @@ def test_the_page_offers_the_pin_and_the_menu_entry():
 
     read = static_files()
     assert 'data-view="dash"' in read["index.html"] and 'id="v-dash"' in read["index.html"]
-    assert "board.pin(cid, entry)" in read["ask.js"]
+    assert "board.pin(cid, entry)" in read["ask.js"]  # the whole answer; each object has its own pin (dashobj.js)
     assert ".sql" not in read["board.js"].replace("entry.sql", "")

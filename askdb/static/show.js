@@ -8,6 +8,7 @@ import { app } from "./app.js";
 import * as diffView from "./diff.js";
 import * as files from "./files.js";
 import * as gitview from "./gitview.js";
+import * as objects from "./dashobj.js";
 
 const IMAGE_FAILED = "사진을 불러오지 못했습니다. 동기화한 뒤 파일이 바뀌었을 수 있습니다.";
 const VIDEO_FAILED = "동영상을 불러오지 못했습니다. 동기화한 뒤 파일이 바뀌었을 수 있습니다.";
@@ -37,7 +38,7 @@ function card(entry, item, key) {
     case "diff": return diffView.answer(item, key);
     case "log": return gitview.logCard(app, item, key);
     case "code": return gitview.codeCard(app, item, key);
-    case "image": return image(item, key);
+    case "image": return image(entry, item, key);
     case "video": return video(item, key);
     case "file": return fileCard(entry, item, key);
     case "link": return link(item, key);
@@ -64,15 +65,16 @@ const caption = (item) => [`${item.source}/${item.path}`, size(item.bytes)].filt
 // --- photos and videos -----------------------------------------------------------------------
 
 // The frame keeps a 16:9 box until the picture is there (no jump); a failure is a neutral tile with the reason.
-function image(item, key) {
+function image(entry, item, key) {
   const frame = h("div", { class: "show-frame" });
   const img = h("img", { class: "show-img", src: route(item), alt: item.path, loading: "lazy", decoding: "async" });
   img.addEventListener("load", () => frame.classList.add("ready"));
   img.addEventListener("error", () => { frame.classList.add("ready"); frame.replaceChildren(h("p", { class: "error show-fail", role: "alert" }, IMAGE_FAILED)); });
   frame.append(img);
   const big = btn("크게 보기", () => zoom(item, big), { kind: "quiet small", glyph: "full", attrs: { "data-key": `${key}-zoom` } });
-  return h("figure", { class: "show-card show-media" }, frame,
-    h("figcaption", { class: "show-cap" }, h("span", { class: "mono show-name" }, caption(item)), big));
+  // The pin box of the picture goes in its caption (dashobj.js fetches these bytes when it is pinned).
+  return objects.markImage(entry, item, h("figure", { class: "show-card show-media" }, frame,
+    h("figcaption", { class: "show-cap" }, h("span", { class: "mono show-name" }, caption(item)), big)), route(item));
 }
 
 function video(item, key) {

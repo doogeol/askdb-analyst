@@ -227,7 +227,7 @@ def test_the_ask_route_adds_the_note_unless_off(fake_cli, scope_project, tmp_pat
     """Through the web ask: the 0.7.0 bytes of test_show with "off", one more note before the question otherwise."""
     monkeypatch.setenv("ASKDB_CITE", "0")
     monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # the data's map (0.8.5) has its own test in test_show
-    backends.update_settings({"followups": False})
+    backends.update_settings({"followups": False, "visuals": "off"})  # 시각화 has its own note and test
     fake_cli.mode("ok")
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     with show_client(tmp_path / "ws") as c:

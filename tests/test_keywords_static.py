@@ -130,9 +130,9 @@ def test_the_question_says_the_mode_and_a_copied_answer_is_plain_text():
 
 def test_short_texts_outside_markdown_are_marked_and_names_and_tips_are_words_only():
     read = static_files()
-    board = read["board.js"]
-    assert "keywords.decorate(card.number.label" in board
-    assert "keywords.strip(card.title)" in board and "title: keywords.strip(card.question)" in board
+    board, cards = read["board.js"], read["dashcards.js"]
+    assert "keywords.decorate(card.number.label" in cards
+    assert "keywords.strip(cards.nameOf(card))" in board and "title: keywords.strip(card.question" in board
     assert "keywords.decorate(text(claim.text))" in read["spectrust.js"]
     explorer = read["explorer.js"]
     assert "mark(...unmarked(hit.before, hit.match, hit.after))" in explorer

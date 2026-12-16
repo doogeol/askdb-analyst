@@ -58,6 +58,9 @@ def notices() -> list[dict]:
             text = bundled.read_text(encoding="utf-8", errors="replace")
         if text:
             found.append({"name": f"libpff-python: {name}", "text": text})
+    design = here / "NOTICE-diagram-design.txt"   # the look of the diagrams (MIT)
+    if design.is_file():
+        found.append({"name": "diagram-design (MIT)", "text": design.read_text(encoding="utf-8")})
     return found
 
 

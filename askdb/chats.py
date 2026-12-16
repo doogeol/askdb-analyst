@@ -43,6 +43,7 @@ OLD_DIGEST = 2000  # characters of an answer's words that a digest kept before 0
 TOO_LARGE = "\n\n(답이 {mb}MB를 넘어 저장할 때 여기서 잘랐습니다. 원래 {n:,}자였습니다.)"
 MAX_QUERY = 100
 MAX_HITS = 50
+VISUAL_LEVELS = ("off", "auto", "always")  # the same as `visuals.LEVELS`
 MAX_SCOPE = 200  # categories and sources of one conversation
 PICKED = re.compile(r"s:[^\x00-\x1f\x7f]{1,200}")  # one source, by name
 SNIPPET = 40
@@ -134,10 +135,11 @@ class ChatStore:
         return _view(node)
 
     def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
-               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP) -> dict:
+               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP) -> dict:
         """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
         moves only with new entries. `model` and `effort` of None (or "") go back to the default;
-        a new model drops the level unless one is given with it."""
+        a new model drops the level unless one is given with it. `visuals` (시각화: off, auto,
+        always) is the conversation's own; None goes back to the saved setting."""
         node = self._node(id)
         changed = dict(node)
         if title is not _KEEP:
@@ -204,6 +206,13 @@ class ChatStore:
                 changed["connection"] = connection
             else:
                 raise ChatError(400, "연결 형식이 잘못되었습니다.")
+        if visuals is not _KEEP:
+            if node["type"] != "chat" or not (visuals is None or visuals in VISUAL_LEVELS):
+                raise ChatError(400, "시각화는 대화에만 off, auto, always 중 하나로 정할 수 있습니다.")
+            if visuals is None:
+                changed.pop("visuals", None)
+            else:
+                changed["visuals"] = visuals
         if changed != node:
             if node["type"] == "folder":
                 changed["updated_at"] = _now()

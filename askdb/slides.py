@@ -4,6 +4,8 @@ Deck  = {"title": str, "source": "block"|"auto", "slides": [Slide]}            a
 Slide = {"title": str, "kind": "title"|"content", "subtitle"?: str, "blocks": [Block]}
 Block = bullets{items:[{text, level 0-2}]} | para{text} | code{lang, text}
       | table{columns, rows, note} | chart{spec} | note{text}
+      | diagram{lang, text, svg, width, height, h}   a ```diagram / ```mermaid fence, drawn (diagram_svg):
+        the viewer shows `svg` (light), the .pptx draws the same scene as native shapes, `h` in inches
 
 Titles, bullets and paragraphs keep inline Markdown; code and table cells are literal.
 """
@@ -15,7 +17,7 @@ import math
 import re
 import unicodedata
 
-from . import cite, keywords, md
+from . import chart as chart_spec_layer, cite, diagram_svg, keywords, look, md
 
 MAX_SLIDES = 40
 MAX_BULLETS = 7
@@ -32,7 +34,11 @@ MORE = " (계속)"
 
 FONT, MONO = "맑은 고딕", "Consolas"
 INK, INK2, MUTED, ACCENT, PAPER2, LINE = "14171C", "4A5160", "667085", "1D4ED8", "F5F6F8", "E2E5EA"
-SERIES = ("257DE0", "F47230", "00B894", "F2A600", "EE7FAC", "008A17", "6A4CE2", "EC4647")
+# A chart takes the light look (look.json), as the viewer's paper does: series slots, grid, text inks.
+_LIGHT = look.colours("light")
+SERIES = tuple(c.lstrip("#").upper() for c in look.series("light"))
+CHART_INK, CHART_MUTED, CHART_GRID, CHART_OTHER = (_LIGHT[k].lstrip("#").upper() for k in ("ink", "muted", "grid", "gray"))
+CHART_LINE_PT = look.get("chart", "line")  # 2 pt lines, as the 2 px of the screen
 PPTX_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 _BAD_XML = re.compile("[\x00-\x08\x0b-\x1f\ud800-\udfff￾￿]")
@@ -145,6 +151,8 @@ class _Pages:
             self.add_table(block["columns"], block["rows"], block.get("note", ""))
         elif kind == "chart":
             self.add_chart(block["spec"])
+        elif kind == "diagram":
+            self.add_diagram(block)
         else:
             if kind == "code":
                 block = _code_block(block)
@@ -233,6 +241,30 @@ class _Pages:
         self.visuals += 1
 
 
+    def add_diagram(self, block: dict):
+        """A drawing, as large as fits a slide's body (never more than 1.25 times its own size)."""
+        drawn = _diagram_block(block)
+        if self.visuals >= 2 or (drawn["h"] > self.room() and self.blocks):
+            self.flush()
+        self.put(drawn, drawn["h"])
+        self.visuals += 1
+
+
+def _scene(block: dict):
+    try:
+        return diagram_svg.scene_of(block.get("lang", "diagram"), block.get("text", ""))
+    except diagram_svg.DiagramError as exc:
+        return diagram_svg.fail_scene(exc)
+
+
+def _diagram_block(block: dict) -> dict:
+    scene = _scene(block)
+    svg, width, height = diagram_svg.to_svg(scene, "light")
+    scale = min(BODY_W * 96 / width, BODY_H * 96 / height, 1.25)
+    return {"type": "diagram", "lang": block.get("lang", "diagram"), "text": block.get("text", ""), "svg": svg,
+            "width": width, "height": height, "h": round(height * scale / 96, 3)}
+
+
 def _code_block(block: dict) -> dict:
     lines = str(block.get("text", "")).expandtabs(4).split("\n")
     if len(lines) > MAX_CODE_LINES:
@@ -275,6 +307,8 @@ def _convert(block: dict, limit: int, bulleted: bool) -> list[dict]:
             box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
             items.append({"text": _cut(box + item["text"], limit), "level": min(item["level"], 2)})
         return [{"type": "bullets", "items": items}]
+    if kind == "code" and block["lang"] in diagram_svg.LANGS:
+        return [{"type": "diagram", "lang": block["lang"], "text": block["text"]}]
     if kind == "code":
         return [{"type": "code", "lang": block["lang"], "text": block["text"]}]
     if kind == "table":
@@ -559,6 +593,8 @@ def _height(block: dict, bullet_size: int) -> float:
         return _code_height(block["text"])
     if kind == "table":
         return _table_height(block, _column_widths(block["columns"], block["rows"]))
+    if kind == "diagram":
+        return block["h"]
     return _text_height(block["text"], 14 if kind == "note" else 18, after=8)
 
 
@@ -587,6 +623,8 @@ def _body(shapes, found: list[dict]):
             _code(shapes, y, height, block["text"])
         elif kind == "table":
             _table(shapes, y, block)
+        elif kind == "diagram":
+            _diagram(shapes, y, height, block)
         else:
             _chart(shapes, y, height, block["spec"])
         y += height + GAP
@@ -682,58 +720,280 @@ def _workbook_text(value) -> str:
     return text
 
 
+def _finite(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _alpha(series, value: float) -> None:
+    """A wash: the solid fill of `series` at `value` opacity (python-pptx has no word for it)."""
+    from pptx.oxml.ns import qn
+
+    solid = series._element.spPr.find(qn("a:solidFill"))
+    colour = solid.find(qn("a:srgbClr")) if solid is not None else None
+    if colour is not None:
+        colour.append(colour.makeelement(qn("a:alpha"), {"val": str(int(value * 100000))}))
+
+
 def _chart(shapes, y: float, height: float, spec: dict):
-    from pptx.chart.data import CategoryChartData
+    """A native chart of the spec, in the look of the screen: the same kinds (bar, line, area, stacked,
+    scatter, donut), series slots, grid and text inks; 2 pt lines; a legend from two series on."""
+    from pptx.chart.data import CategoryChartData, XyChartData
     from pptx.dml.color import RGBColor
-    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_MARKER_STYLE
+    from pptx.oxml.ns import qn
     from pptx.util import Inches, Pt
 
-    line = spec.get("type") == "line"
+    kind = spec.get("type") if spec.get("type") in chart_spec_layer.KINDS else "bar"
+    if kind == "stacked" and len(spec["series"]) < 2:
+        kind = "bar"
+    if kind == "donut" and len(spec["series"]) != 1:
+        kind = "bar"
     labels = [_workbook_text(v) for v in spec["x"]]
     values = []
     for series in spec["series"][:len(SERIES)]:
-        got = [v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
-               for v in series.get("values", [])[:len(labels)]]
+        got = [_finite(v) for v in series.get("values", [])[:len(labels)]]
         values.append(got + [None] * (len(labels) - len(got)))
+    other = False
+    if kind == "donut":
+        labels, folded, count = chart_spec_layer.fold(labels, [max(0, v or 0) for v in values[0]])
+        values = [folded]
+        other = bool(count or spec.get("folded"))
     whole = all(v is None or float(v).is_integer() for got in values for v in got)
     # "#,##0.##" prints whole numbers as "5."
     number_format = "#,##0" if whole else "#,##0.##"
-    data = CategoryChartData(number_format=number_format)
-    data.categories = labels
-    for series, got in zip(spec["series"], values):
-        data.add_series(_workbook_text(series.get("name", "")), got)
-    kind = XL_CHART_TYPE.LINE_MARKERS if line else XL_CHART_TYPE.COLUMN_CLUSTERED
-    chart = shapes.add_chart(kind, Inches(BODY_X), Inches(y), Inches(BODY_W), Inches(height), data).chart
-    _font(chart.font, 12, INK2)
+    stacked_area = kind == "area" and len(values) > 1 and all(v is None or v >= 0 for got in values for v in got)
+    if kind == "scatter":
+        xs = spec.get("xv") or [_finite(_number_of(v)) for v in spec["x"]]
+        data = XyChartData(number_format=number_format)
+        for series, got in zip(spec["series"], values):
+            xy = data.add_series(_workbook_text(series.get("name", "")))
+            for xv, yv in zip(xs, got):
+                if _finite(xv) is not None and yv is not None:
+                    xy.add_data_point(xv, yv)
+        chart_type = XL_CHART_TYPE.XY_SCATTER
+    else:
+        data = CategoryChartData(number_format=number_format)
+        data.categories = labels
+        for series, got in zip(spec["series"], values):
+            data.add_series(_workbook_text(series.get("name", "")), got)
+        chart_type = {"bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS,
+                      "area": XL_CHART_TYPE.AREA_STACKED if stacked_area else XL_CHART_TYPE.AREA,
+                      "stacked": XL_CHART_TYPE.COLUMN_STACKED, "donut": XL_CHART_TYPE.DOUGHNUT}[kind]
+    chart = shapes.add_chart(chart_type, Inches(BODY_X), Inches(y), Inches(BODY_W), Inches(height), data).chart
+    _font(chart.font, 12, CHART_MUTED)
     plot = chart.plots[0]
-    plot.vary_by_categories = False
-    for i, series in enumerate(plot.series):
-        color = RGBColor.from_string(SERIES[i])
-        if line:
-            series.smooth = False
-            series.format.line.color.rgb = color
-            series.format.line.width = Pt(2.25)
-            series.marker.format.fill.solid()
-            series.marker.format.fill.fore_color.rgb = color
-            series.marker.format.line.color.rgb = color
-        else:
-            series.format.fill.solid()
-            series.format.fill.fore_color.rgb = color
-    axis = chart.value_axis
-    axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked = number_format, False
-    axis.major_gridlines.format.line.color.rgb = RGBColor.from_string(LINE)
-    if len(values) > 1:
+    plot.vary_by_categories = kind == "donut"
+    if kind == "donut":
+        series = plot.series[0]
+        for i in range(len(labels)):
+            point = series.points[i]
+            point.format.fill.solid()
+            point.format.fill.fore_color.rgb = RGBColor.from_string(
+                CHART_OTHER if other and i == len(labels) - 1 else SERIES[i % len(SERIES)])
+            point.format.line.color.rgb = RGBColor.from_string("FFFFFF")  # the 2 px surface gap
+            point.format.line.width = Pt(1.5)
+        hole = plot._element.find(qn("c:holeSize"))
+        if hole is None:
+            hole = plot._element.makeelement(qn("c:holeSize"), {})
+            plot._element.append(hole)
+        hole.set("val", "60")
+        plot.has_data_labels = True
+        labels_ = plot.data_labels
+        labels_.show_percentage, labels_.show_value, labels_.show_category_name = True, False, False
+        labels_.number_format, labels_.number_format_is_linked = "0%", False
         chart.has_legend = True
-        chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+        chart.legend.position = XL_LEGEND_POSITION.RIGHT
         chart.legend.include_in_layout = False
     else:
-        chart.has_legend = False
-        if len(labels) <= 12:
-            plot.has_data_labels = True
-            plot.data_labels.number_format = number_format
-            plot.data_labels.number_format_is_linked = False
+        for i, series in enumerate(plot.series):
+            color = RGBColor.from_string(SERIES[i])
+            if kind in ("line", "scatter"):
+                if kind == "line":
+                    series.smooth = False
+                    series.format.line.color.rgb = color
+                    series.format.line.width = Pt(CHART_LINE_PT)
+                else:
+                    series.format.line.fill.background()  # points only
+                series.marker.style = XL_MARKER_STYLE.CIRCLE
+                series.marker.size = 7
+                series.marker.format.fill.solid()
+                series.marker.format.fill.fore_color.rgb = color
+                series.marker.format.line.color.rgb = RGBColor.from_string("FFFFFF")
+            elif kind == "area":
+                series.format.fill.solid()
+                series.format.fill.fore_color.rgb = color
+                _alpha(series, .35)
+                series.format.line.color.rgb = color
+                series.format.line.width = Pt(CHART_LINE_PT)
+            else:
+                series.format.fill.solid()
+                series.format.fill.fore_color.rgb = color
+                if kind == "stacked":  # the surface gap between segments
+                    series.format.line.color.rgb = RGBColor.from_string("FFFFFF")
+                    series.format.line.width = Pt(1.5)
+        if kind in ("bar", "stacked"):
+            plot.gap_width = 80
+            if kind == "stacked":
+                plot.overlap = 100
+        axis = chart.value_axis
+        axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked = number_format, False
+        axis.major_gridlines.format.line.color.rgb = RGBColor.from_string(CHART_GRID)
+        axis.format.line.fill.background()  # one baseline, no axis rule beside the ticks
+        if len(values) > 1:
+            chart.has_legend = True
+            chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+            chart.legend.include_in_layout = False
+        else:
+            chart.has_legend = False
+            if kind in ("bar", "line") and len(labels) <= 12:
+                plot.has_data_labels = True
+                plot.data_labels.number_format = number_format
+                plot.data_labels.number_format_is_linked = False
     title = _clean(spec.get("title", ""))
     chart.has_title = bool(title)  # False also stops a lone series' name becoming the title
     if title:
         paragraph = chart.chart_title.text_frame.paragraphs[0]
-        _runs(paragraph, _cut(title, 80), 14, bold=True, markdown=False)
+        _runs(paragraph, _cut(title, 80), 14, CHART_INK, bold=True, markdown=False)
+
+
+def _number_of(text):
+    try:
+        return float(str(text).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _diagram(shapes, y: float, height: float, block: dict):
+    """The drawing as native shapes (boxes, lines, words that stay editable), in the light colours, centred
+    in the body box. The same scene as the SVG the viewer shows."""
+    from pptx.dml.color import RGBColor
+    from pptx.enum.dml import MSO_LINE
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+    from pptx.oxml.ns import qn
+    from pptx.util import Emu, Pt
+
+    scene = _scene(block)
+    left, top, right, bottom = diagram_svg.bounds(scene)
+    pad = diagram_svg.PAD
+    head = 40 if scene.title else 0
+    left, top = left - pad, top - pad - head
+    width, tall = right + pad - left, bottom + pad - top
+    scale = min(BODY_W * 96 / width, height * 96 / tall, 1.25) / 96   # inches per px
+    emu = 914400 * scale
+    x0 = BODY_X + (BODY_W - width * scale) / 2
+    colours = diagram_svg.TOKENS["light"]
+
+    def at(x, y_):
+        return Emu(int((x0 + (x - left) * scale) * 914400)), Emu(int((y + (y_ - top) * scale) * 914400))
+
+    def colour(role):
+        return RGBColor.from_string(colours[role].lstrip("#"))
+
+    def dash(look: dict):
+        return MSO_LINE.ROUND_DOT if look["dash"] == diagram_svg.LOOKS["ln-dot"]["dash"] else MSO_LINE.DASH
+
+    def paint(shape, look: dict, closed: bool = True):
+        shape.shadow.inherit = False
+        if closed and look.get("fill") not in (None, "none"):
+            shape.fill.solid()
+            shape.fill.fore_color.rgb = colour(look["fill"])
+        else:
+            shape.fill.background()
+        if look.get("stroke"):
+            shape.line.color.rgb = colour(look["stroke"])
+            shape.line.width = Pt(max(.5, look["sw"] * .75 * scale * 96))
+            if look.get("dash"):
+                shape.line.dash_style = dash(look)
+        else:
+            shape.line.fill.background()
+
+    def segment(x1, y1, x2, y2, look, start_head=False, end_head=False):
+        line = shapes.add_connector(MSO_CONNECTOR.STRAIGHT, *at(x1, y1), *at(x2, y2))
+        line.line.color.rgb = colour(look["stroke"])
+        line.line.width = Pt(max(.5, look["sw"] * .75 * scale * 96))
+        if look.get("dash"):
+            line.line.dash_style = dash(look)
+        ln = line.line._get_or_add_ln()   # the ends go last: the schema fixes the order inside a:ln
+        for wanted, tag in ((start_head, "a:headEnd"), (end_head, "a:tailEnd")):
+            if wanted:
+                ln.append(ln.makeelement(qn(tag), {"type": "triangle", "w": "lg", "len": "lg"}))
+
+    if scene.title:
+        _diagram_text(shapes, scene.title, left + pad, top + pad + 18, "title", "start", at, scale)
+    items = scene.items
+    used = set()
+    for index, item in enumerate(items):
+        kind = item[0]
+        if index in used:
+            continue
+        if kind == "rect":
+            _, x, y_, w, h, rx, name = item
+            shape = shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE if rx else MSO_SHAPE.RECTANGLE, *at(x, y_),
+                                     Emu(int(w * emu)), Emu(int(h * emu)))
+            if rx:
+                shape.adjustments[0] = min(.5, rx / max(min(w, h), 1))
+            paint(shape, diagram_svg.LOOKS[name])
+        elif kind == "shape":   # a cylinder (data) or a note with a folded corner: the preset shapes
+            _, form, x, y_, w, h, name = item
+            shape = shapes.add_shape(MSO_SHAPE.CAN if form == "can" else MSO_SHAPE.FOLDED_CORNER, *at(x, y_),
+                                     Emu(int(w * emu)), Emu(int(h * emu)))
+            paint(shape, diagram_svg.LOOKS[name])
+        elif kind == "circle":
+            _, cx, cy, r, name = item
+            shape = shapes.add_shape(MSO_SHAPE.OVAL, *at(cx - r, cy - r), Emu(int(2 * r * emu)), Emu(int(2 * r * emu)))
+            paint(shape, diagram_svg.LOOKS[name])
+        elif kind == "poly" and not item[2].startswith("hd"):   # a decision: the preset diamond
+            xs, ys = [p_[0] for p_ in item[1]], [p_[1] for p_ in item[1]]
+            shape = shapes.add_shape(MSO_SHAPE.DIAMOND, *at(min(xs), min(ys)), Emu(int((max(xs) - min(xs)) * emu)),
+                                     Emu(int((max(ys) - min(ys)) * emu)))
+            paint(shape, diagram_svg.LOOKS[item[2]])
+        elif kind == "path":
+            points = list(item[1])
+            ends = {"start": False, "end": False}
+            for later in range(index + 1, min(index + 3, len(items))):   # its heads, drawn just after it
+                follow = items[later]
+                if follow[0] != "poly" or not follow[2].startswith("hd"):
+                    break
+                tip = follow[1][0]
+                near_end = math.dist(tip, points[-1]) <= math.dist(tip, points[0])
+                if near_end:
+                    points[-1] = tip
+                else:
+                    points[0] = tip
+                ends["end" if near_end else "start"] = True
+                used.add(later)
+            look = diagram_svg.LOOKS[item[2]]
+            pairs = list(zip(points, points[1:]))
+            for n, ((x1, y1), (x2, y2)) in enumerate(pairs):
+                segment(x1, y1, x2, y2, look, ends["start"] and n == 0, ends["end"] and n == len(pairs) - 1)
+        elif kind == "line":
+            _, x1, y1, x2, y2, name = item
+            segment(x1, y1, x2, y2, diagram_svg.LOOKS[name])
+        elif kind == "text":
+            _, x, y_, words, name, anchor = item
+            _diagram_text(shapes, words, x, y_, name, anchor, at, scale)
+
+
+def _diagram_text(shapes, words: str, x: float, y: float, name: str, anchor: str, at, scale: float):
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.util import Emu
+
+    look = diagram_svg.LOOKS[name]
+    size = look["size"]
+    wide = diagram_svg.measure(words, size, look["font"] == "mono", look.get("weight", 400), look.get("track", 0)) + 8
+    left = x - wide / 2 if anchor == "middle" else x - wide + 4 if anchor == "end" else x - 4
+    (ex, ey), (ew, eh) = at(left, y - size * 1.05), (int(wide * 914400 * scale), int(size * 1.5 * 914400 * scale))
+    box = shapes.add_textbox(ex, ey, Emu(ew), Emu(eh))
+    frame = box.text_frame
+    frame.word_wrap = False
+    frame.vertical_anchor = MSO_ANCHOR.TOP
+    frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+    paragraph = frame.paragraphs[0]
+    paragraph.alignment = {"middle": PP_ALIGN.CENTER, "end": PP_ALIGN.RIGHT}.get(anchor, PP_ALIGN.LEFT)
+    run = paragraph.add_run()
+    run.text = _clean(words)
+    colour = diagram_svg.TOKENS["light"][look["fill"]].lstrip("#")
+    _font(run.font, max(5.0, size * .75 * scale * 96), colour, look.get("weight", 400) >= 600,
+          name=MONO if look["font"] == "mono" else FONT)
+    run.font.color.rgb = RGBColor.from_string(colour)

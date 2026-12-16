@@ -39,7 +39,8 @@ def routes(ctx) -> list:
             raise ctx.ApiError(403, ONLY_FRAMED, "not_framed")
         _, _, _, entry, page = await read(request)
         data = htmlapp.data_of(entry) if request.query_params.get("data") == "1" else None
-        return Response(htmlapp.run_page(page, data), media_type="text/html")
+        fit = request.query_params.get("fit")  # the frame's id for its size messages (htmlapp.FIT)
+        return Response(htmlapp.run_page(page, data, fit), media_type="text/html")
 
     @ctx.api
     async def download(request):

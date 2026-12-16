@@ -3,11 +3,13 @@
 import { diagramNode } from "./wikidiagram.js";
 import { openChatShare } from "./wikishare.js";
 import { ASKED, textArt } from "./boxdiagram.js";
+import * as visuals from "./visuals.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
   when, floatingOpen, summary, openPopover, scopeList, koreanCount } from "./ui.js";
 import { renderInto, renderText } from "./markdown.js";
 import * as keywords from "./keywords.js";
+import { fitFrame, fitId, routeMessage } from "./appfit.js";
 import { deckViewer } from "./slides.js";
 import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
 import { appButton } from "./tabs.js";
@@ -21,6 +23,7 @@ import * as saved from "./saved.js";
 import * as wikinotes from "./wikinotes.js";
 import * as correct from "./correct.js";
 import * as board from "./board.js";
+import * as objects from "./dashobj.js";
 import * as files from "./files.js";
 import * as upload from "./upload.js";
 import * as pictures from "./pictures.js";
@@ -69,7 +72,7 @@ const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준�
 let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
-let onceButton, scopeButton, modeButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
+let onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
 let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
 let pending = null, ticking = null;
@@ -121,6 +124,11 @@ export function init(given) {
     "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") modeMenu(e.currentTarget); } },
   icon("gauge"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "답: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
+  // The 시각화 chip: this conversation's own level of 시각화 기본 포함, or the saved one (visuals.js).
+  visualButton = h("button", { type: "button", class: "btn quiet small cbtn vis-pick", "data-key": "visuals",
+    "aria-haspopup": "menu", onclick: (e) => visualMenu(e.currentTarget) },
+  icon("diagram"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "시각화: "), h("span", { class: "cb-val" })),
+  icon("chev-down", "chev"));
   input = h("textarea", { id: "question", rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
@@ -168,7 +176,7 @@ export function init(given) {
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
   composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
-  models.row.prepend(clip, photo, scopeButton, modeButton);
+  models.row.prepend(clip, photo, scopeButton, modeButton, visualButton);
   onceButton = btn(null, () => {
     if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
     openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
@@ -525,6 +533,53 @@ function paintScope() {
   scopeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
   scopeButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
   return true;
+}
+
+// --- 시각화: the conversation's own level, or the saved one ------------------------------------------------
+
+const savedVisuals = () => visuals.levelOr(app.state.status?.visuals);
+// The conversation's own choice (null: the saved setting): the tab's while it is not stored yet.
+function ownVisuals(cid) {
+  const tab = peek(cid);
+  if (tab && "visuals" in tab) return tab.visuals;
+  return isReal(cid) ? visuals.levelOr(node()?.visuals, null) : null;
+}
+
+function paintVisuals() {
+  const { cid, deleted } = app.state;
+  if (!cid || deleted) return false;
+  const own = ownVisuals(cid);
+  const level = own ?? savedVisuals();
+  const span = visualButton.querySelector(".cb-val");
+  if (span.textContent !== visuals.WORDS[level]) span.textContent = visuals.WORDS[level];
+  visualButton.classList.toggle("narrowed", own !== null);
+  const label = `시각화: ${visuals.WORDS[level]}${own === null ? " (설정 따름)" : " (이 대화만)"}`;
+  visualButton.setAttribute("aria-label", `${label}, 시각화 선택`);
+  visualButton.setAttribute("data-tip", label);
+  return true;
+}
+
+const VISUAL_SUB = { always: "표·차트·다이어그램을 늘 함께", auto: "도움이 될 때만 AI가 넣음", off: "요청할 때만" };
+function visualMenu(button) {
+  const { cid } = app.state;
+  const own = ownVisuals(cid);
+  const item = (value, label, sub) => ({ label, sub, radio: true, checked: own === value, key: `visuals-${value ?? "saved"}`,
+    onSelect: () => chooseVisuals(cid, value).catch(app.fail) });
+  openMenu(button, [item(null, `설정 따름 (${visuals.WORDS[savedVisuals()]})`, "설정 › 대화의 값"), "sep",
+    ...["always", "auto", "off"].map((value) => item(value, visuals.WORDS[value], VISUAL_SUB[value]))]);
+}
+
+// Remembered by the conversation (PATCH visuals); one not yet made keeps it in its tab until the question goes.
+async function chooseVisuals(cid, value) {
+  if (cid !== app.state.cid) return;
+  if (!isReal(cid)) {
+    app.tabs.cache(cid).visuals = value;
+  } else {
+    await app.mutateChats(() => app.api(url(cid), "PATCH", { visuals: value }));
+    const tab = peek(cid);
+    if (tab) delete tab.visuals;
+  }
+  if (app.state.view === "ask") paint();
 }
 
 // --- the model and the level of a question ------------------------------------------------------------
@@ -952,21 +1007,32 @@ function errorBlock(entry, cid) {
 }
 
 // What markdown.js asks its caller to build.
-function context(cid, entry) {
-  let blocks = 0, refs = 0;
+// A turn drawn without pins (a summary): every object is left as it is.
+const NO_PINS = { mark: (node) => node };
+
+function context(cid, entry, pins = NO_PINS) {
+  let blocks = 0, refs = 0, tables = 0, drawings = 0;
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   return {
-    codeBlock: (text, { lang }) => codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }),
-    htmlPreview: (code, index) => appCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`, entry),
-    diagram: (code, lang) => diagramNode(app, code, false, lang),
+    codeBlock: (text, { lang }) => pins.mark(codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }), { kind: "code", text }, ".codehead"),
+    htmlPreview: (code, index) => pins.mark(appCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`, entry),
+      { kind: "html", n: index }, ".preview-bar"),
+    diagram: (code, lang) => {
+      const n = drawings++;
+      return pins.mark(diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, n) }),
+        { kind: "diagram", text: code });
+    },
     // Only a block the server found safe is drawn; any other stays a code block.
     svgPreview: (code, index) => (entry.svgs || []).includes(index)
-      ? previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" })
+      ? pins.mark(previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" }),
+        { kind: "svg", n: index }, ".preview-bar")
       : null,
     deck: (code, index) => deckViewer({
       app, code, source: `${entryUrl}/deck?block=${index}`, file: `${entryUrl}/deck.pptx?block=${index}`,
     }),
-    table: (align, headCells, rows) => markdownTable(align, headCells, rows, `${entry.id}-md-${blocks++}`),
+    // The n of a Markdown table is its place among the tables of this text, counted here (the server counts the same way).
+    table: (align, headCells, rows) => pins.mark(markdownTable(align, headCells, rows, `${entry.id}-md-${blocks++}`),
+      { kind: "mdtable", n: tables++ }),
     openExternal: app.openExternal,
     fileRef: app.FEATURES.panel ? (text) => fileRef(text, entry, `${entry.id}-ref-${refs++}`) : undefined,
     diff: typeof diffView.block === "function" ? (text) => diffView.block(text) : undefined,
@@ -1028,16 +1094,17 @@ const appFrames = new Map();  // running iframe -> its card's handler
 const appDataOk = new Set();  // card keys whose rows the person agreed to give the app, for this page's life only
 // A running app could still send what it holds out through a name lookup the browser makes for a link
 // (docs/release-notes-0.8.2.md 알려진 한계): the rows go in only after a warning and a second yes.
-const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
+export const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
 
-addEventListener("message", (e) => {
-  for (const [frame, heard] of appFrames) {
-    if (e.source && e.source === frame.contentWindow) {
-      if (e.origin === "null") heard(e.data);
-      return;
-    }
-  }
-});
+// The one frame that runs a page (the chat's app card and the dashboard's, dashapp.js): scripts and forms only, from a
+// `/run` route, without a referrer.
+export function runFrame(src, query, { title, onload } = {}) {
+  return h("iframe", { sandbox: "allow-scripts allow-forms", src: `${src}/run${query}`, title, referrerpolicy: "no-referrer", onload });
+}
+
+const appFit = new Map();  // card key -> { height, auto, shrink }: the last fit, so a card drawn again does not jump
+// Only the frame's own window, from an opaque origin, reaches its card (appfit.routeMessage).
+addEventListener("message", (e) => routeMessage(e, appFrames));
 
 function appCard(src, code, key, entry) {
   const bytes = new TextEncoder().encode(code).length;
@@ -1057,7 +1124,8 @@ function appCard(src, code, key, entry) {
   const dataWarn = hasData && h("p", { class: "app-data-warn", role: "note", hidden: !dataBox.checked },
     icon("warn"), APP_DATA_WARN);
   const warn = () => { if (dataWarn) dataWarn.hidden = !dataBox.checked; };
-  let frame = null, dropped = 0, beat = 0, timer = null, loads = 0, shown = false;
+  let frame = null, dropped = 0, beat = 0, timer = null, loads = 0, shown = false, fitter = null;
+  const fitPrefs = () => appFit.get(key) || { auto: true, shrink: true };
 
   const say = (kind, text) => {
     if (lines.childElementCount >= APP_LINES) {
@@ -1070,6 +1138,7 @@ function appCard(src, code, key, entry) {
     log.hidden = false;
   };
   const heard = (data) => {
+    if (fitter?.heard(data)) return;  // a size, for the frame only (appfit.fitReader)
     if (!data || typeof data !== "object" || data.askdbApp !== 1 || typeof data.kind !== "string"
       || typeof data.text !== "string") return;
     if (data.kind === "tick") { beat = Date.now(); stuck.hidden = true; return; }
@@ -1081,6 +1150,9 @@ function appCard(src, code, key, entry) {
     clearInterval(timer);
     timer = null;
     if (frame) appFrames.delete(frame);
+    fitter?.stop();
+    fitter = null;
+    drawFit(null);
   };
   const stop = (why) => {
     forget();
@@ -1112,11 +1184,14 @@ function appCard(src, code, key, entry) {
     dropped = loads = 0;
     shown = false;
     beat = Date.now();
-    frame = h("iframe", { sandbox: "allow-scripts allow-forms", src: `${src}/run${data ? "?data=1" : ""}`,
-      title: "HTML 앱 실행 화면", referrerpolicy: "no-referrer",
+    const id = fitId();  // its size messages carry it (htmlapp.FIT); messages with another are dropped
+    frame = runFrame(src, `?fit=${id}${data ? "&data=1" : ""}`, { title: "HTML 앱 실행 화면",
       // A second load is the page navigating (refused by askdb's frame-src, or a reload the guard refuses): the frame goes.
       onload: () => { if (++loads > 1) stop("앱이 다른 페이지로 이동하려 해서 멈췄습니다."); } });
     appFrames.set(frame, heard);
+    const prefs = fitPrefs();
+    fitter = fitFrame(box, frame, { id, start: prefs.height, auto: prefs.auto, shrink: prefs.shrink,
+      onState: (state) => { appFit.set(key, { height: state.height, auto: state.auto, shrink: state.shrink }); drawFit(state); } });
     fill(box, frame);
     timer = setInterval(() => {
       if (!frame?.isConnected) { if (shown) forget(); return; }  // the card was drawn over
@@ -1132,6 +1207,27 @@ function appCard(src, code, key, entry) {
   const bigBtn = btn("큰 창으로", () => big(!card.classList.contains("app-big")), {
     kind: "quiet small", glyph: "full", attrs: { "data-key": `${key}-big`, "aria-pressed": "false" } });
   const onKey = (e) => { if (e.key === "Escape") big(false); };
+  // The frame's height: fitted to the page (auto) or as the person drags it (fixed); wide pages shrunk or scrolled.
+  const autoBtn = btn("높이 자동 맞춤", () => { const on = autoBtn.getAttribute("aria-pressed") !== "true"; fitter?.auto(on); }, {
+    kind: "quiet small", attrs: { "data-key": `${key}-fit-auto`, "aria-pressed": "true", hidden: true,
+      title: "끄면 높이가 고정되고 아래 모서리를 끌어 바꿀 수 있습니다" } });
+  const shrinkBtn = btn("축소해서 맞추기", () => { const on = shrinkBtn.getAttribute("aria-pressed") !== "true"; fitter?.shrink(on); }, {
+    kind: "quiet small", attrs: { "data-key": `${key}-fit-shrink`, "aria-pressed": "true", hidden: true,
+      title: "앱 화면이 칸보다 넓을 때 줄여서 한눈에 보여 줍니다. 끄면 옆으로 스크롤합니다" } });
+  const reloadBtn = btn("새로고침", () => start(), {
+    kind: "quiet small", glyph: "sync", attrs: { "data-key": `${key}-reload`, hidden: true } });
+  const fullBtn = btn("전체 화면", () => (document.fullscreenElement === card ? document.exitFullscreen() : card.requestFullscreen?.())
+    ?.catch?.(() => toast("전체 화면으로 열 수 없습니다")), {
+    kind: "quiet small", glyph: "window", attrs: { "data-key": `${key}-fullscreen`, hidden: true } });
+  function drawFit(state) {
+    const on = !!state;
+    autoBtn.hidden = reloadBtn.hidden = !on;
+    fullBtn.hidden = !on || !document.fullscreenEnabled;
+    if (!on) { shrinkBtn.hidden = true; return; }
+    autoBtn.setAttribute("aria-pressed", String(state.auto));
+    shrinkBtn.setAttribute("aria-pressed", String(state.shrink));
+    shrinkBtn.hidden = !(state.over === "shrink" || state.scaled);  // only when the page is wider than the frame
+  }
   // The card itself goes to the top layer (a manual popover): moved in the DOM, the frame would load again.
   function big(on) {
     if (on === card.classList.contains("app-big")) return;
@@ -1143,6 +1239,7 @@ function appCard(src, code, key, entry) {
       card.removeAttribute("popover");
     }
     card.classList.toggle("app-big", on);
+    fitter?.refit();
     bigBtn.setAttribute("aria-pressed", String(on));
     bigBtn.lastChild.textContent = on ? "작게 보기" : "큰 창으로";
     if (on) document.addEventListener("keydown", onKey);
@@ -1181,6 +1278,10 @@ function appCard(src, code, key, entry) {
       !tooBig && hasData && h("label", { class: "app-data", title: "결과 표를 마스킹해 window.ASKDB_DATA 로 넣습니다" },
         dataBox, h("span", null, "답의 표를 앱에 넣기")),
       !tooBig && bigBtn,
+      !tooBig && fullBtn,
+      !tooBig && reloadBtn,
+      !tooBig && autoBtn,
+      !tooBig && shrinkBtn,
       btn("다운로드", () => downloadFrom(`${src}/file`, "askdb-app.html"), {
         kind: "quiet small", glyph: "down", attrs: { "data-key": `${key}-file` } }),
       btn("위키에 저장", save, { kind: "quiet small", glyph: "book", attrs: { "data-key": `${key}-wiki` } }),
@@ -1308,9 +1409,9 @@ function answerNotes(entry) {
 }
 
 // The answer text: a long one is drawn in steps (markdown.js renderInto), once, when the turn is made.
-function answerText(cid, entry) {
+function answerText(cid, entry, pins) {
   const box = h("div", { class: "md" });
-  renderInto(box, entry.text, context(cid, entry));
+  renderInto(box, entry.text, context(cid, entry, pins));
   return box;
 }
 
@@ -1358,6 +1459,46 @@ function summaryEntry(entry) {
   return h("section", { class: "entry entry-summary", "aria-label": entry.question || "이전 대화 요약" }, marker);
 }
 
+// A drawing of the answer that cannot be drawn: a short note, its lines as words, 다시 그리기 (only the picture is
+// asked again), and the source behind a button. Never the code as the picture.
+function diagramFailed(entry, source, lang, why, n) {
+  const lines = visuals.asText(source);
+  const code = codeBlock(source, { lang: lang === "diagram" ? "diagram" : "mermaid" });
+  code.hidden = true;
+  const toggle = btn("원본 보기", () => {
+    code.hidden = !code.hidden;
+    toggle.setAttribute("aria-expanded", String(!code.hidden));
+  }, { kind: "quiet small", attrs: { "aria-expanded": "false", "data-key": `${entry.id}-vis-src-${n}` } });
+  return h("div", { class: "vis-fail", role: "note" },
+    h("p", { class: "vis-fail-head" }, icon("warn", "s16"), h("span", null, "다이어그램을 그리지 못했습니다 (형식 오류)")),
+    why && h("p", { class: "help" }, String(why).slice(0, 200)),
+    lines.length > 0 && h("ul", { class: "vis-fail-lines" }, lines.map((line) => h("li", null, line))),
+    h("div", { class: "row" },
+      !entry.error && btn("다시 그리기", () => submit(visuals.redrawQuestion(why)),
+        { kind: "small", glyph: "diagram", attrs: { "data-key": `${entry.id}-vis-redraw-${n}` } }),
+      toggle),
+    code);
+}
+
+// 차트로 보기: a chart made from the result table here, with no model call (visuals.autoChart). 항상 draws it
+// under the table (folded when the table is long); 자동 offers it folded; 끔 and an answer with a chart: nothing.
+function autoChartNode(entry, result) {
+  const level = visuals.levelOr(entry.visuals, "auto");
+  if (level === "off" || entry.chart || entry.error) return null;
+  const spec = visuals.autoChart(result);
+  if (!spec) return null;
+  const { reason, ...drawn } = spec;
+  const body = h("div", { class: "vis-auto-body" });
+  if (level === "always" && result.rows.length <= visuals.AUTO_FOLD_ROWS) {
+    fill(body, h("p", { class: "vis-why" }, reason), chartCard(drawn, false));  // the one-line reason, then the chart
+    return h("div", { class: "vis-auto" }, body);
+  }
+  const build = () => { if (!body.childElementCount) fill(body, chartCard(drawn, false)); };  // the summary says why
+  const box = h("details", { class: "vis-auto", ontoggle: () => { if (box.open) build(); } },
+    summary(`차트로 보기 · ${reason.replace(/^차트: /, "")}`, { "data-key": `${entry.id}-autochart` }), body);
+  return box;
+}
+
 function entryNode(cid, entry, turn, before) {
   if (entry.kind === "summary") return summaryEntry(entry);
   const result = entry.result;
@@ -1374,14 +1515,16 @@ function entryNode(cid, entry, turn, before) {
     return button;
   };
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
+  const pins = objects.scope(cid, entry);
+  const tableBox = result && !single ? pins.button({ kind: "table" }) : null;
   // A long answer is drawn in steps (answerText); one with pictures in its words is drawn whole, so that every
   // {{img:…}} is there for relpics.inline.
-  const md = entry.text && (String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry)))
-    : answerText(cid, entry));
+  const md = entry.text && (String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
+    : answerText(cid, entry, pins));
   relpics.inline(md, app, cid, entry, entryUrl); // relpics
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
-    single && h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
-      h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))),
+    single && pins.mark(h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
+      h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))), { kind: "number" }),
     compactedNote(entry),
     md,
     redrawOffer(entry),
@@ -1394,12 +1537,15 @@ function entryNode(cid, entry, turn, before) {
     entry.assumptions?.length > 0 && callout("warn", h("ul", null, entry.assumptions.map((a) => h("li", null, keywords.decorate(a)))),
       { head: "이렇게 가정했어요" }),
     entry.error && errorBlock(entry, cid),
-    entry.chart && chartCard(entry.chart),
+    // The result table follows right below; a chart without one offers its own 표로 보기.
+    entry.chart && pins.mark(chartCard(entry.chart, !(result && !single)), { kind: "chart" }),
     // The caption above and the copy buttons in the foot are the table's own (ui.js); an answer shows no card.
-    result && !single && dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
+    result && !single && pins.own(dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
       card: false, caption: "표 1. 조회 결과",
-      actions: tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null) }),
-    relpics.strip(app, cid, entry, entryUrl)); // relpics
+      actions: [tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null), tableBox] }), tableBox),
+    relpics.strip(app, cid, entry, entryUrl), // relpics
+    result && !single && autoChartNode(entry, result));
+  pins.attach(answer);
   // Made now, in the same call as the answer text: cite.js hands the numbers of that text to it.
   const cited = app.FEATURES.cite && citeView.section(entry, { sql: app.advanced() });
 
@@ -1424,9 +1570,9 @@ function entryNode(cid, entry, turn, before) {
         { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-fix`, "aria-label": "정정", "data-tip": "정정" } }),
       entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다"),
         { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
-      board.pinnable(entry) && btn(h("span", { class: "btn-lbl" }, "대시보드에 고정"), () => board.pin(cid, entry),
-        { kind: "quiet small", glyph: "pin", attrs: { "data-key": `${entry.id}-pin`, "aria-label": "대시보드에 고정", "data-tip": "대시보드에 고정" } }),
-      !entry.error && exportButton(entry, entryUrl),
+      pins.answerButton(() => board.pin(cid, entry)),
+      pins.foot(),
+      !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
   return h("section", { class: "entry" },
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
@@ -1457,21 +1603,69 @@ function printTurn(entry) {
   delete node.dataset.print;
 }
 
-// One place to take an answer out of askdb: a file of the server's (xlsx, pptx) or the browser's
+// One place to take an answer out of askdb: a file of the server's (xlsx, pptx, pdf) or the browser's
 // print window, where "PDF로 저장" makes the PDF.
-function exportButton(entry, entryUrl) {
+function exportButton(entry, entryUrl, cid, turn) {
   const button = btn(h("span", { class: "btn-lbl" }, "내보내기"), () => openMenu(button, [
     app.hasExcel() && { label: "엑셀 (.xlsx)", icon: "down",
       onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/answer.xlsx`), "askdb.xlsx") },
     (entry.text || entry.result) && { label: "파워포인트 (.pptx)", icon: "slides",
       onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "askdb.pptx") },
-    { label: "PDF로 저장 (인쇄)", icon: "print", onSelect: () => savePdf(entry) },
+    { label: "PDF로 저장", icon: "down", onSelect: () => savePdf(entry, cid, turn) },
+    { label: "PDF로 저장 (인쇄 창)", icon: "print", onSelect: () => printPdf(entry) },
+    (entry.text || entry.result) && { label: "위키에 보내기", icon: "book", onSelect: () => sendToWiki(entryUrl) },
   ].filter(Boolean)), { kind: "quiet small", glyph: "export", menu: true, attrs: { "data-key": `${entry.id}-export`,
     "aria-label": "이 답 내보내기", "data-tip": "내보내기" } });
   return button;
 }
 
-function savePdf(entry) {
+// 위키에 보내기: the whole answer as a new note (charts, tables, diagrams, pictures and apps as blocks the wiki draws).
+async function sendToWiki(entryUrl) {
+  try {
+    const made = await app.api(`${entryUrl}/wiki-note`, "POST", {});
+    toast(`위키에 ‘${made.title}’ 문서를 만들었습니다`);
+  } catch (error) {
+    toast(error.message || "위키에 보내지 못했습니다");
+  }
+}
+
+// The server's PDF of this answer: drawn as the share file is, with each web app as a picture of its first
+// screen. Without Edge or Chrome on this PC (409) the browser's print window does it instead.
+async function savePdf(entry, cid, turn) {
+  toast("PDF를 만드는 중입니다…", { ms: 3000 });
+  let response;
+  try {
+    response = await fetch(app.sqlFree(`${url(cid)}/export.pdf?turn=${turn}`));
+  } catch {
+    toast("서버에 연결하지 못했습니다");
+    return;
+  }
+  if (response.status === 409) {
+    printPdf(entry);
+    return;
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    toast(data.error || `PDF를 만들지 못했습니다 (HTTP ${response.status})`, { ms: 8000,
+      action: { label: "인쇄 창으로", onclick: () => printPdf(entry) } });
+    return;
+  }
+  const named = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") || "");
+  let file = "askdb.pdf";
+  try { file = named ? decodeURIComponent(named[1]) : file; } catch { /* keep the fallback */ }
+  const blobUrl = URL.createObjectURL(await response.blob());
+  const link = h("a", { href: blobUrl, download: file, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  const apps = /boxed=(\d+)/.exec(response.headers.get("X-Askdb-Apps") || "");
+  const boxed = apps ? Number(apps[1]) : 0;
+  toast(boxed ? `PDF를 내려받았습니다 · 앱 ${num(boxed)}개는 화면을 그리지 못해 안내 상자로 들어갔습니다` : "PDF를 내려받았습니다",
+    { ms: boxed ? 8000 : 4000 });
+}
+
+function printPdf(entry) {
   const live = basisView.livePages(entry, true);
   toast("인쇄 창에서 'PDF로 저장'을 고르세요" + (live ? ` · 실시간으로 읽은 주소 ${num(live)}개가 포함됩니다` : ""), { ms: 8000 });
   // After the menu has closed and the notice is drawn: printing holds the page.
@@ -1521,14 +1715,15 @@ function draw(box) {
   if (!width || width === box.drawnAt) return;
   box.drawnAt = width;
   box.replaceChildren();
-  window.drawChart(box, document.getElementById("tip"), box.spec);
+  window.drawChart(box, document.getElementById("tip"), box.spec, { table: box.table });
 }
 
 const drawCharts = () => items.querySelectorAll(".figure>.chart").forEach(draw);
 
 // No card (design §5.4): the caption above ("그림 1. …"), the plot, nothing around them.
-function chartCard(spec) {
+function chartCard(spec, table) {
   const box = h("figure", { class: "chart" });
+  box.table = table;
   box.spec = spec.title ? { ...spec, title: `그림 1. ${spec.title}` } : spec;
   widths.observe(box);
   return h("div", { class: "figure" }, box);
@@ -1969,6 +2164,7 @@ function paintComposer() {
   scopeButton.hidden = !paintScope();
   modeButton.hidden = scopeButton.hidden || !paintMode();
   onceButton.hidden = !connections.multi() || answering || reason === "gone";
+  visualButton.hidden = !paintVisuals();
   if (!answering && escArmed) disarmEsc();
   input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists));
   const held = holding();
@@ -2642,7 +2838,13 @@ async function submit(given, once = null) {
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
       if (tab.scope === scope) delete tab.scope;
     }
+    if ("visuals" in tab) {  // 시각화 chosen before the conversation existed: stored before the question goes
+      const level = tab.visuals;
+      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { visuals: level }));
+      if (tab.visuals === level) delete tab.visuals;
+    }
     const picked = chosenInTab(cid) === tab ? { connection: tab.connection, model: tab.model, effort: tab.effort } : null;
+
     if (picked) {  // chosen before the conversation existed (or refused earlier): stored before the question goes
       const change = Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined));
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));

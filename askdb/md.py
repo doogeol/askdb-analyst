@@ -661,6 +661,7 @@ class _Marks:
     def __init__(self, names=frozenset(), auto: bool = True, prefs: dict | None = None):
         self.names, self.prefs = keywords.known_names(names) if names else frozenset(), prefs
         self.auto = auto and keywords.normalize(prefs)["mode"] == "auto"
+        self.drawn = 0  # diagrams drawn so far: their numbers in the page
 
     def inline(self, text: str, zone: str = PLAIN) -> str:
         runs = inline(text)
@@ -697,9 +698,15 @@ class _Marks:
         return "".join(out)
 
     def blocks(self, found: list[dict], zone: str = PROSE) -> str:
+        from . import diagram_svg  # it imports diagram, which needs nothing of this module
+
         out = []
         for block in found:
             kind = block["type"]
+            if kind == "code" and block.get("lang") in diagram_svg.LANGS:
+                self.drawn += 1
+                out.append(diagram_svg.figure_html(block["lang"], block["text"], self.drawn)[0])
+                continue
             if kind == "heading":
                 out.append(f"<h{block['level']}>{self.inline(block['text'], PLAIN)}</h{block['level']}>")
             elif kind == "paragraph":
@@ -735,6 +742,9 @@ def to_html(text: str, names=None, keywords: bool | dict = False) -> str:
     cells; auto marks (numbers, dates, warning words, acronyms, quoted terms, the table and column
     `names`) only in paragraphs and list items, and only when the caller asks with `keywords=True`
     (the default False keeps the words as they were: model marks only); a dict is a 설정 › 화면 choice
-    (keywords.normalize: mode "auto" adds auto marks, "off" draws no mark at all)."""
+    (keywords.normalize: mode "auto" adds auto marks, "off" draws no mark at all).
+
+    A ```diagram or ```mermaid fence is drawn (`diagram_svg.figure_html`: the page needs
+    `diagram_svg.page_css()`); every other fence, html and slides included, is shown as code."""
     prefs = keywords if isinstance(keywords, dict) else None
     return _Marks(names or (), keywords is True or prefs is not None, prefs).blocks(blocks(text))

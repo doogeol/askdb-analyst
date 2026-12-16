@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from html.parser import HTMLParser
 
 import pytest
 
-from askdb import md, web, web_share, wiki, wiki_assets as assets, wiki_share
+from askdb import faithful, md, web, web_share, wiki, wiki_assets as assets, wiki_share
 from tests.test_wiki_assets import API, BASE, client, gif, jpg, png, project  # noqa: F401
 
 SHARE = API + "/share"
@@ -76,17 +77,23 @@ HEAD_TAGS = {"html", "head", "meta", "title", "style", "body"}
 def safe(data: bytes) -> Parsed:
     """What every file must be, whatever the page held."""
     found = Parsed(data)
-    assert set(found.tags) <= wiki_share.TAGS | HEAD_TAGS
-    assert found.tags.count("style") == 1 and found.tags.count("meta") == 5
+    running = 'class="fx-frame"' in data.decode()  # a web app of the note runs in the chat's sandbox (faithful.View)
+    assert set(found.tags) <= wiki_share.TAGS | faithful.TAGS | HEAD_TAGS | ({"script"} if running else set())
+    assert found.tags.count("style") == 1 and found.tags.count("meta") == (7 if running else 6)
+    assert found.tags.count("script") == (1 if running else 0)  # the page's resize handler, with its nonce
     for tag, name, value in found.attrs:
         assert not name.startswith("on"), (tag, name)
         assert name != "style"
+        assert not (tag == "iframe" and name == "sandbox") or value == faithful.SANDBOX
+    assert "allow-same-origin" not in data.decode()
     assert all(re.match(r"(?i)(https?://|mailto:)", h) for h in found.hrefs), found.hrefs
     assert all(s.startswith("data:image/") for s in found.srcs)
     text = data.decode()
-    assert f'content="{wiki_share.CSP}"' in text and "default-src 'none'" in wiki_share.CSP
+    policies = [html.unescape(p) for p in re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)]
+    assert policies and all(p.startswith("default-src 'none'; script-src ") for p in policies)
+    assert running or policies == ["default-src 'none'; script-src 'none'; " + faithful.View.WALLS]
     style = text.split("<style>")[1].split("</style>")[0]
-    assert style == wiki_share.STYLE and "url(" not in style and "@import" not in style
+    assert style.startswith(wiki_share.STYLE) and "url(" not in style and "@import" not in style
     return found
 
 
@@ -284,7 +291,8 @@ def test_nothing_in_a_note_becomes_markup(project):
 @pytest.mark.parametrize("bad", [
     "<script>x</script>", "<p onclick=x>a</p>", '<p style="a">', '<p class="other">', '<a href="javascript:x">',
     '<img src="http://t/x">', '<img src="data:image/svg+xml;base64,AAAA">', "<!-- c -->", "<!doctype html>",
-    '<a href="https://t" target="_blank">', "</iframe>", "<?pi ?>"])
+    '<a href="https://t" target="_blank">', "</object>", '<iframe src="https://t"></iframe>',
+    '<iframe class="fx-frame" sandbox="allow-scripts allow-forms allow-same-origin" srcdoc="x"></iframe>', "<?pi ?>"])
 def test_the_check_refuses_what_is_not_on_the_list(bad):
     with pytest.raises(wiki_share.ShareError):
         wiki_share.check("<p>a</p>" + bad)

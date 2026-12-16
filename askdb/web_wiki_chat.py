@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from starlette.routing import Route
 
-from . import agent, wiki, wiki_chat, web_wiki_tree
+from . import agent, wiki, wiki_apps, wiki_chat, web_wiki_tree
 
 BUILDING = "위키를 만드는 중입니다. 끝난 뒤 다시 누르세요."
 
@@ -58,5 +58,18 @@ def routes(ctx) -> list:
             ctx, hub, project, True, make, project, store, cid, eid, [(item, notes[item["n"]]) for item in items])
         return {"made": done, "failed": failed}
 
-    path = ctx.base + "/chats/{cid}/entries/{eid}/wiki-notes"
-    return [Route(path, create, methods=["POST"])]
+    @ctx.api
+    async def send(request):
+        """위키에 보내기: the whole answer as a new note (wiki_apps.answer_body), made from the stored entry."""
+        _, project, hub, store = ctx.open_store(request)
+        cid, eid = ctx.path_id(request), request.path_params["eid"]
+        ctx.chat_node(store, cid)
+        entry = next((e for e in await ctx.blocking(store.entries, cid) if e.get("id") == eid), None)
+        if entry is None:
+            raise ctx.ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
+        if await ctx.blocking(wiki.reserved, project):
+            raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
+        return await web_wiki_tree.gated(ctx, hub, project, True, wiki_apps.send_answer, project, store, cid, entry)
+
+    path = ctx.base + "/chats/{cid}/entries/{eid}"
+    return [Route(path + "/wiki-notes", create, methods=["POST"]), Route(path + "/wiki-note", send, methods=["POST"])]

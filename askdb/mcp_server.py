@@ -30,7 +30,7 @@ BUDGET_TEXT = ("이 질문의 도구 호출 한도에 이르렀습니다. 더 �
 
 
 class Chart(TypedDict):
-    type: Literal["bar", "line"]
+    type: Literal["bar", "line", "area", "stacked", "scatter", "donut"]
     title: str
     x: str
     y: list[str]

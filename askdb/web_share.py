@@ -13,17 +13,44 @@ import secrets
 import socket
 import time
 from collections import OrderedDict
+from functools import partial
 from urllib.parse import quote
 
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import chat_share, chats, keyword_note, netaddr, share, wiki, wiki_share
+from . import appshot, chat_share, chats, keyword_note, netaddr, share, wiki, wiki_share
 from .config import Project
 
 KEPT, SECONDS = 2, 600  # builds of one project, and how long each stays
 BUILD_ID = re.compile(r"b[0-9a-f]{10}")
 EXPIRED = "미리보기가 만료되었습니다. 공유 창을 다시 여세요."
+NO_PDF = ("이 PC에서 Microsoft Edge·Google Chrome을 찾지 못해 PDF 파일을 바로 만들 수 없습니다. "
+          "브라우저의 인쇄 창에서 'PDF로 저장'을 고르세요.")
+
+
+class _Pages(dict):
+    """A stand-in for `faithful.View(shots=...)` that writes down every app page a build asks for (exactly
+    the masked text the build draws) and has a picture of none."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen: list[str] = []
+
+    def get(self, key, default=None):
+        self.seen.append(key)
+        return None
+
+
+def chat_pdf(project, cid: str, sql: bool, turns) -> tuple[bytes, str, dict]:
+    """(PDF, file name, report) of a conversation or some of its answers: the share file with each app
+    as a picture of its first screen (`appshot`), printed by the PC's Edge or Chrome."""
+    asked = _Pages()
+    chat_share.build(project, cid, sql, turns=turns, shots=asked)
+    shots = appshot.shots(asked.seen) if asked.seen else {}
+    built = chat_share.build(project, cid, sql, turns=turns, shots=shots)
+    pdf = appshot.print_pdf(built.data, built.report["title"])
+    return pdf, built.name[:-len(".html")] + ".pdf", built.report
 
 
 def builds(hub) -> OrderedDict:
@@ -182,7 +209,8 @@ def routes(ctx) -> list:
         conf = share.settings()
         sid, token = await done(share.create, project, rel, built.data, built.source_sha,
                                 ctx.string(data, "expires", 10), built.report.get("title"), sharing.host(),
-                                data.get("at"), conf["allow_unlimited"], sharing.clock.now())
+                                data.get("at"), conf["allow_unlimited"], sharing.clock.now(),
+                                built.report.get("policy"))
         try:
             await refused(sharing.run(project, sid, token))
         except BaseException:  # no row for a link that never ran
@@ -196,7 +224,7 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         _, built, rel = kept_build(hub, ctx.string(data, "build", 20))
         checked()
-        await done(share.refresh, project, sid_of(request), rel, built.data, built.source_sha)
+        await done(share.refresh, project, sid_of(request), rel, built.data, built.source_sha, built.report.get("policy"))
         await refused(sharing.apply())
         return {}
 
@@ -239,7 +267,7 @@ def routes(ctx) -> list:
         checked()
         sid = sid_of(request)
         await done(share.reopen, project, sid, rel, built.data, built.source_sha, ctx.string(data, "expires", 10),
-                   sharing.clock.now(), data.get("at"), share.settings()["allow_unlimited"])
+                   sharing.clock.now(), data.get("at"), share.settings()["allow_unlimited"], built.report.get("policy"))
         await refused(sharing.run(project, sid))
         return {}
 
@@ -286,7 +314,8 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         path, evidence = ctx.string(data, "path", 400), ctx.boolean(data, "evidence", False)
         try:
-            built = await ctx.blocking(wiki_share.build, project, path, None, evidence, keyword_note.mode_of(data))
+            built = await ctx.blocking(partial(wiki_share.build, project, path, None, evidence,
+                                               keywords_mode=keyword_note.mode_of(data)))
         except wiki.WikiError as exc:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         kept, bid = builds(hub), "b" + secrets.token_hex(5)
@@ -297,19 +326,46 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def build_chat(request):
-        """The file of one conversation, with the person's options (SQL in or out, rows per table)."""
+        """The file of one conversation, with the person's options (SQL in or out, rows per table, apps
+        running, the answer's rows in its apps, the pictures sent with questions)."""
         _, project, hub, store = ctx.open_store(request)
         cid = ctx.path_id(request)
         store._node(cid, "chat")
         data = await ctx.body(request)
         rows = data.get("rows", 50)
-        built = await done(chat_share.build, project, cid, ctx.boolean(data, "sql", True), rows, None,
-                           keyword_note.mode_of(data))
+        built = await done(partial(chat_share.build, project, cid, ctx.boolean(data, "sql", True), rows, None,
+                                   ctx.boolean(data, "apps", True), ctx.boolean(data, "data", False),
+                                   ctx.boolean(data, "photos", True), keywords_mode=keyword_note.mode_of(data)))
         kept, bid = builds(hub), "b" + secrets.token_hex(5)
         kept[bid] = (time.monotonic() + SECONDS, built, share.CHAT + cid)
         while len(kept) > KEPT:
             kept.popitem(last=False)
         return {"build": bid, "name": built.name, "report": built.report}
+
+    @ctx.api
+    async def export_pdf(request):
+        """The PDF of a conversation (`turn`: one answer; with `upto=1` the start through it; `sql=0`: no SQL).
+        409 when this PC has no Edge or Chrome: the screen then opens the browser's print window."""
+        _, project, _, store = ctx.open_store(request)
+        cid = ctx.path_id(request)
+        store._node(cid, "chat")
+        query, turns = request.query_params, None
+        turn = query.get("turn")
+        if turn is not None:
+            if not (turn.isascii() and turn.isdigit() and len(turn) <= 6 and int(turn) >= 1):
+                raise ctx.ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
+            turns = (1 if query.get("upto") in ("1", "true") else int(turn), int(turn))
+        if not await ctx.blocking(appshot.available):
+            raise ctx.ApiError(409, NO_PDF, "no_browser")
+        try:
+            pdf, name, report = await done(chat_pdf, project, cid, query.get("sql") != "0", turns)
+        except appshot.NoBrowser:
+            raise ctx.ApiError(409, NO_PDF, "no_browser") from None
+        except appshot.RenderError as exc:
+            raise ctx.ApiError(502, f"{exc} 브라우저의 인쇄 창에서 'PDF로 저장'을 고를 수 있습니다.", "render_failed") from None
+        return Response(pdf, media_type="application/pdf", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='', errors='replace')}",
+            "X-Askdb-Apps": f"shot={int(report.get('apps_shot') or 0)};boxed={int(report.get('apps_boxed') or 0)}"})
 
     def held(request):
         _, _, hub = ctx.open_project(request)
@@ -334,6 +390,7 @@ def routes(ctx) -> list:
     ctx.app_state["sharing"] = sharing
     return [Route(base + "/build", build, methods=["POST"]),
             Route(ctx.base + "/chats/{cid}/share/build", build_chat, methods=["POST"]),
+            Route(ctx.base + "/chats/{cid}/export.pdf", export_pdf),
             Route(base + "/builds/{bid}", preview), Route(base + "/builds/{bid}/file", download),
             Route("/api/share", show), Route("/api/share", put, methods=["PUT"]),
             Route("/api/share/selftest", selftest, methods=["POST"]), Route("/api/share/clock", clock_ok, methods=["POST"]),

@@ -13,8 +13,9 @@ PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
           "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css",
           "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "relpics.css",
           "table.html", "tablewin.css",
-          "launcher.html", "launcher.css", "treekinds.css"}  # the desktop app's 연결 선택
-SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
+          "launcher.html", "launcher.css", "treekinds.css", "dashtree.css",  # the desktop app's 연결 선택
+          "look.css", "look.json", "chart.css", "dashapp.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
+SCRIPTS = {"look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
@@ -23,7 +24,7 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
            "connections.js",
-           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js"}  # the native selection window and the paths written the way their computer writes them
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -86,7 +87,10 @@ def test_frames_are_always_sandboxed():
 def test_a_running_app_is_heard_as_words_only():
     text = static_files()["ask.js"]
     listener = text[text.index('addEventListener("message"'):text.index("function appCard(")]
-    assert "e.source === frame.contentWindow" in listener and 'e.origin === "null"' in listener
+    assert "routeMessage(e, appFrames)" in listener and text.count('addEventListener("message"') == 1
+    fit = static_files()["appfit.js"]
+    route = fit[fit.index("export function routeMessage("):fit.index("const size =")]
+    assert "e.source === frame.contentWindow" in route and 'e.origin === "null"' in route
     card = text[text.index("function appCard("):text.index("// --- the files behind an answer")]
     assert "typeof data.text !== \"string\"" in card and ".slice(0, 300)" in card
     assert "innerHTML" not in card and "insertAdjacentHTML" not in card and "target: \"_blank\"" not in card
@@ -129,7 +133,7 @@ WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikime
 
 
 @pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
-                                  "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js"])
+                                  "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js", "visuals.js"])
 def test_the_viewers_open_no_window_and_store_nothing(name):
     text = static_files()[name]  # they show file and diff text, which is data from outside
     assert "window.open" not in text and "localStorage" not in text
@@ -139,7 +143,7 @@ def test_the_shell_of_0_7_is_in_place():
     read = static_files()
     page, app = read["index.html"], read["app.js"]
     # table.html and tablewin.css are the table window's, launcher.* the desktop app's own page
-    for name in PAGES - {"index.html", "table.html", "tablewin.css", "launcher.html", "launcher.css"}:
+    for name in PAGES - {"index.html", "table.html", "tablewin.css", "launcher.html", "launcher.css", "look.json"}:
         assert f'href="/static/{name}"' in page, name
     for part in ("tabstrip", "srcpanel", "v-files", "v-diff", "v-wiki", "v-evals"):
         assert f'id="{part}"' in page, part

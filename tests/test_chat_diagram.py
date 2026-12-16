@@ -34,7 +34,8 @@ def test_the_rule_forbids_typed_drawings_and_gives_the_syntax_with_two_examples(
 
 def test_an_answer_draws_its_mermaid_and_diagram_blocks():
     text = (STATIC / "ask.js").read_text(encoding="utf-8")
-    assert "diagram: (code, lang) => diagramNode(app, code, false, lang)," in text
+    assert "return pins.mark(diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, n) })," in text
+    assert '{ kind: "diagram", text: code });' in text  # each drawing keeps its own dashboard pin (dashobj.js)
     assert "diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang)," in (STATIC / "wiki.js").read_text(encoding="utf-8")
     assert '(block.lang === "mermaid" || block.lang === "diagram") && ctx.diagram' in (STATIC / "markdown.js").read_text(encoding="utf-8")
 
@@ -84,11 +85,13 @@ def test_the_examples_of_the_rule_are_drawn(tmp_path):
     spec, layers = first
     assert spec["title"] == "주문 시스템 구조" and [g["name"] for g in spec["groups"]] == ["화면", "서버", "저장소"]
     assert [layer["ids"] for layer in layers] == [["web", "admin"], ["api", "pay"], ["db"]]
-    assert spec["nodes"][0]["note"] == "고객 주문" and spec["groups"][0]["colour"] == "blue"
-    assert {"from": "api", "to": "db", "both": False, "label": "저장"} in spec["edges"]
+    assert spec["nodes"][0]["note"] == "고객 주문" and spec["groups"][0]["colour"] is None   # no rainbow
+    assert [n["id"] for n in spec["nodes"] if n["colour"]] == ["api"] and spec["nodes"][2]["colour"] == "accent"
+    assert {"from": "api", "to": "db", "both": False, "label": "저장", "style": "solid"} in spec["edges"]
+    assert {n["role"] for n in spec["nodes"]} == {"process"}   # no role word: every box a process
     spec, layers = second   # no groups: layered by the arrows
     assert [layer["ids"] for layer in layers] == [["req"], ["check"], ["ok", "review"]]
-    assert spec["nodes"][2]["colour"] == "green"
+    assert [(n["id"], n["colour"]) for n in spec["nodes"] if n["colour"]] == [("ok", "accent")]   # one focal box
 
 
 @needs_js
@@ -111,6 +114,8 @@ HOSTILE = {
     "groups": "\n".join(f"[g{i}]\nn{i}" for i in range(13)),
     "garbage": "a: 상자\n<script>alert(1)</script>",
     "empty": "%% 아무것도\n\n",
+    "group role": "[화면] @데이터",   # a role word belongs to a box, never to a group
+    "bad arrow": "a => b",
 }
 
 

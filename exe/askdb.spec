@@ -53,6 +53,7 @@ datas += copy_metadata("libpff-python")
 LIBPFF = Path(importlib.util.find_spec("pypff").origin).parent / f"libpff_python-{importlib.metadata.version('libpff-python')}.dist-info"
 datas += [(str(LIBPFF / "licenses" / name), "licenses/libpff-python") for name in ("COPYING", "COPYING.LESSER")]
 datas += [(str(ROOT / "askdb" / "NOTICE-libpff.txt"), "licenses/libpff-python"), (str(ROOT / "askdb" / "NOTICE-libpff.txt"), "askdb")]
+datas += [(str(ROOT / "askdb" / "NOTICE-diagram-design.txt"), "askdb")]   # the look of the diagrams (MIT)
 
 if sys.platform == "win32":  # zoneinfo finds its zones in the tzdata package
     datas += collect_data_files("tzdata")

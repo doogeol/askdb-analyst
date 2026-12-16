@@ -39,14 +39,15 @@ KEEP = {"auto": 5, "upgrade": 5}  # the newest of each project; manual ones stay
 TOP_FILES = ("project.yaml", "categories.yml", "evals.yml", ".gitignore")
 # `pictures/` (0.8.7): the pictures taken out of documents, their thumbnails and what was read of them. A
 # backup that has it is refused by askdb 0.8.6 and older, as one with `boards/` is by 0.7.0.
-TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "boards", "local", "pictures")
+# `dashboards/` (0.8.8): the dashboard tree; refused by 0.8.7 and older.
+TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "dashboards", "boards", "local", "pictures")
 REPORTS = "artifacts"  # only when asked for
 # What a project bundle (kind "export", design §7.1) holds. Anything not named here is not in it:
 # the list is an allow-list, so `local/`, the warehouse, `repos/`, `sites/` and the config folder
 # (vault, settings.json, location.json) are out because nobody walks them.
 EXPORT_DIRS = ("semantic", "boards")  # always, with TOP_FILES. `boards/` (saved questions, 정정) is not
 # known to the askdb 0.7.0 release: a bundle that has it is refused there, as a backup that has it is.
-EXPORT_OPTIONS = ("wiki", "chats", "uploads")  # in by default, out when the person unticks them
+EXPORT_OPTIONS = ("wiki", "dashboards", "chats", "uploads")  # in by default, out when the person unticks them
 EXPORT_FROM_LOCAL = ("local/version.json",)  # the one file of `local/` that travels
 EXPORT_SKIP = {"chats": ("trash",)}  # a folder below a folder that stays out
 EXPORT_NEVER = ("local", "warehouse", "repos", "sites")  # named in the manifest's `left_out`

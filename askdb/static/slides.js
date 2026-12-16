@@ -39,7 +39,7 @@ export function deckViewer({ app, source, file, code, name }) {
 function viewer(app, deck, file, name) {
   const total = deck.slides.length;
   let at = 0;
-  const stage = h("div", { class: "deck-stage paper" });
+  const stage = h("div", { class: "deck-stage paper lk-light" });
   const count = h("span", { class: "deck-count", "aria-live": "polite" });
   const arrow = (glyph, label, step) => btn(null, () => show(at + step),
     { kind: "quiet iconbtn small", glyph, attrs: { "aria-label": label, "data-tip": label } });
@@ -67,6 +67,7 @@ function viewer(app, deck, file, name) {
     at = Math.max(0, Math.min(total - 1, index));
     const tip = document.getElementById("tip");
     if (tip) tip.style.display = "none";
+    tip?.classList.remove("ch-tip");  // a chart's readout (chart.js) goes with its slide
     stage.replaceChildren(slideNode(app, deck.slides[at], at + 1));
     count.textContent = `${at + 1} / ${total}`;
     prev.disabled = at === 0;
@@ -133,11 +134,23 @@ function blockNode(app, block) {
     case "code": return h("pre", { class: "slide-code", translate: "no" }, block.text);
     case "table": return tableNode(block);
     case "chart": return chartNode(block.spec);
+    case "diagram": return diagramNode(block);
     default: return null;
   }
 }
 
 const width = (text) => [...text].reduce((n, c) => n + (WIDE.test(c) ? 2 : 1), 0);
+
+// A drawn diagram: the server's SVG (askdb/diagram_svg.py) as a picture, which runs nothing and loads nothing;
+// the .pptx draws the same scene as shapes.
+function diagramNode(block) {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(block.svg || "")) binary += String.fromCharCode(byte);
+  const name = String(block.text || "").split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("%%")) || "";
+  return h("figure", { class: "slide-diagram" },
+    h("img", { src: `data:image/svg+xml;base64,${btoa(binary)}`, width: String(block.width), height: String(block.height),
+      alt: `다이어그램: ${name.slice(0, 80)}` }));
+}
 
 function tableNode(block) {
   const { columns, rows, note } = block;
@@ -171,7 +184,7 @@ function tableNode(block) {
 function chartNode(spec) {
   const figure = h("figure", { class: "chart" });
   try {
-    window.drawChart(figure, document.getElementById("tip"), spec);
+    window.drawChart(figure, document.getElementById("tip"), spec, { table: false });  // a slide shows its own table
   } catch (error) {
     console.error(error);
   }

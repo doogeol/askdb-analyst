@@ -77,13 +77,13 @@ def test_picture_reading_goes_through_the_consent():
 
 def test_the_hooks_are_one_line_each():
     read = static_files()
-    ask, board, page = read["ask.js"], read["board.js"], read["index.html"]
+    ask, cards, page = read["ask.js"], read["dashcards.js"], read["index.html"]
     assert 'import * as relpics from "./relpics.js"; // relpics' in ask
     assert "relpics.inline(md, app, cid, entry, entryUrl); // relpics" in ask
-    assert "relpics.strip(app, cid, entry, entryUrl)); // relpics" in ask
+    assert "relpics.strip(app, cid, entry, entryUrl), // relpics" in ask
     assert "copyText(keywords.strip(relpics.plainText(entry))" in ask
-    assert 'import * as relpics from "./relpics.js"; // relpics' in board
-    assert 'if (card.view === "pictures") return relpics.boardBody(app, card); // relpics' in board
+    assert 'import * as relpics from "./relpics.js";' in cards
+    assert 'register("pictures"' in cards and "body: (card, { app }) => relpics.boardBody(app, card)," in cards
     assert page.index('href="/static/board.css"') < page.index('href="/static/relpics.css"')
     for name in ("strip", "inline", "openViewer", "boardBody"):
         assert re.search(rf"export function {name}\(", read["relpics.js"]), name

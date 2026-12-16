@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-from . import codecolor, keywords, md, wiki, wiki_assets, wiki_limits, wiki_links
+from . import codecolor, diagram_svg, faithful, keywords, md, wiki, wiki_assets, wiki_limits, wiki_links
 from .config import Project
 from .ingest import redact
 
@@ -45,7 +45,7 @@ UNEXPECTED = "예상하지 못한 내용이 있어 공유 파일을 만들지 �
 
 # What the body of the file may hold, and nothing else.
 TAGS = frozenset("h1 h2 h3 h4 h5 h6 p br strong em del code pre blockquote ul ol li hr table thead tbody tr th td "
-                 "div span mark a img".split())
+                 "div span mark a img".split()) | diagram_svg.SVG_TAGS | diagram_svg.HTML_TAGS  # and a drawn diagram
 ATTRIBUTES = {"a": {"href", "rel"}, "img": {"src", "alt", "width"}, "ol": {"start"}}  # and `class`, anywhere
 CLASSES = frozenset({"meta", "foot", "scroll", "head", "left", "gone", "r", "c",
                      *(f"t-{c}" for c in "kscnftav"), "codenote",
@@ -107,7 +107,7 @@ hr{border:0;border-top:1px solid var(--line);margin:1.5em 0}
 .meta{margin-top:-.4em}
 .foot{border-top:1px solid var(--line);padding-top:.8rem;margin-top:2.5rem}
 @media print{body{max-width:none;padding:0}.scroll,pre{overflow:visible}pre code{white-space:pre-wrap;overflow-wrap:anywhere}tr,img{break-inside:avoid}}
-""" + codecolor.CSS + keywords.CSS + "\n"
+""" + codecolor.CSS + keywords.CSS + diagram_svg.page_css() + "\n"
 
 
 class ShareError(wiki.WikiError):
@@ -203,15 +203,17 @@ def _stored(rel: str, src: str, pattern: re.Pattern) -> str | None:
 
 
 class _Draw:
-    def __init__(self, project: Project, rel: str, retired: set[str], prefs: dict | None = None):
+    def __init__(self, project: Project, rel: str, retired: set[str], prefs: dict | None = None,
+                 view: faithful.View | None = None):
         self.project, self.rel, self.retired = project, rel, retired
         self.prefs = keywords.normalize(prefs)  # 설정 › 화면 › 중요 키워드 색: what the marks of the file follow
         self.zone = md.PLAIN  # where the words being drawn stand (`zoned`)
+        self.view, self.depth = view, 0  # `view`: draw apps, charts, SVG and KPI blocks as the chat does
         self.pictures: dict[str, str] = {}  # name -> data address
         self.sizes: list[tuple[int, str, str]] = []  # (bytes, name, alt)
         self.embedded = 0  # characters of picture data written, every appearance counted
         self.counts = dict.fromkeys(("masks", "tables", "page_links", "documents", "outside", "retired",
-                                     "missing", "exif"), 0)
+                                     "missing", "exif", "diagrams", "diagrams_failed"), 0)
 
     def masked(self, text: str) -> str:
         """The text once more through `redact`, now that the Markdown marks are gone: a secret
@@ -364,6 +366,13 @@ class _Draw:
         first = inner[0] if inner and inner[0]["type"] == "paragraph" else None
         line, _, rest = first["text"].partition("\n") if first else ("", "", "")
         found = _CALLOUT.fullmatch(line)
+        self.depth += 1
+        try:
+            return self._quote(inner, first, rest, found, zone)
+        finally:
+            self.depth -= 1
+
+    def _quote(self, inner, first, rest, found, zone: str = md.PROSE) -> str:
         if not found:
             return f"<blockquote>{self.blocks(inner, md.MODEL)}</blockquote>"
         kind, title = found[1].lower(), self.masked(md.plain(found[2].strip()))
@@ -383,7 +392,15 @@ class _Draw:
                 out.append(self.items(block, zone))
             elif kind == "table":
                 out.append(self.table(block, zone))
-            elif kind == "code":  # every fence, html and slides too, is shown as its text
+            elif kind == "code" and self.view is not None and not self.depth and (
+                    drawn := self.view.fence(block.get("lang", ""), self.masked(block["text"]))) is not None:
+                out.append(drawn)  # a web app, a chart, a diagram, an SVG or a KPI, as the chat shows it
+            elif kind == "code" and block.get("lang") in diagram_svg.LANGS:  # drawn, its source under it
+                figure, drawn = diagram_svg.figure_html(
+                    block["lang"], self.masked(block["text"]), self.counts["diagrams"] + self.counts["diagrams_failed"] + 1)
+                self.counts["diagrams" if drawn else "diagrams_failed"] += 1
+                out.append(figure)
+            elif kind == "code":  # every other fence, html and slides too, is shown as its text
                 text = self.masked(block["text"])
                 extra = "\n" if text.startswith("\n") else ""  # a parser drops the first one after <pre>
                 out.append(f"<pre><code>{extra}{codecolor.render(block.get('lang', ''), text)}</code></pre>"
@@ -400,15 +417,41 @@ class _Draw:
 # --- the check of what was drawn --------------------------------------------------------------------
 
 class _Allowed(HTMLParser):
+    """The tags and attributes of the list, plus what `faithful` draws: inside a model's SVG (rebuilt by
+    `faithful.clean_svg`) only its allow-list; an app frame only with the chat's exact sandbox."""
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
+        self.user = 0  # depth inside a model's SVG
 
     def handle_starttag(self, tag, attrs):
-        if tag not in TAGS:
+        if self.user or (tag == "svg" and ("class", "fx-user-svg") in attrs):
+            if tag not in faithful.SVG_ELEMENTS or not all(
+                    faithful.attribute_ok(tag, name, value or "", True) for name, value in attrs):
+                raise ShareError(UNEXPECTED)
+            self.user += 1
+            return
+        self.start(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.user:
+            self.user -= 1
+            return
+        self.end(tag)
+
+    def start(self, tag, attrs):
+        if tag not in TAGS and tag not in faithful.TAGS:
+            raise ShareError(UNEXPECTED)
+        if tag == "iframe" and dict(attrs).get("sandbox") != faithful.SANDBOX:
             raise ShareError(UNEXPECTED)
         for name, value in attrs:
             value = value or ""
-            if name == "class":
+            judged = faithful.attribute_ok(tag, name, value)
+            if judged is None:
+                judged = diagram_svg.attribute_ok(tag, name, value)   # a drawn diagram's own short list
+            if judged is not None:
+                ok = judged
+            elif name == "class":
                 ok = value in CLASSES
             elif name not in ATTRIBUTES.get(tag, ()):
                 ok = False
@@ -425,8 +468,8 @@ class _Allowed(HTMLParser):
             if not ok:
                 raise ShareError(UNEXPECTED)
 
-    def handle_endtag(self, tag):
-        if tag not in TAGS:
+    def end(self, tag):
+        if tag not in TAGS and tag not in faithful.TAGS:
             raise ShareError(UNEXPECTED)
 
     def handle_comment(self, data):
@@ -505,16 +548,24 @@ def _key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
-def build(project: Project, rel: str, today: dt.date | None = None, evidence: bool = False,
-          keywords_mode: str = "auto") -> Built:
+APPS_BANNER = ('<div class="callout warn"><p class="head">이 파일에는 AI가 만든 앱이 들어 있습니다</p>'
+               "<p>앱은 이 페이지 안의 격리된 칸에서 실행됩니다. 네트워크·저장소·새 창·페이지 이동은 막혀 있습니다. "
+               "각 앱 아래 코드 보기로 코드를 볼 수 있습니다.</p></div>")
+
+
+def build(project: Project, rel: str, today: dt.date | None = None, evidence: bool = False, apps: bool = True,
+          shots: dict | None = None, keywords_mode: str = "auto") -> Built:
     """The file of the saved page `rel` (a path of the listing; `wiki.NotFound` otherwise). The 근거
-    section (source file names and quotes) goes only when `evidence` asks for it. `keywords_mode`
-    ("off" | "model" | "auto", keywords.MODES): which keyword marks the file draws, as the screen does."""
+    section (source file names and quotes) goes only when `evidence` asks for it. Blocks are drawn as the wiki
+    shows them (`faithful.View`): charts, diagrams, SVG and KPI blocks as drawings, a web app running in the
+    chat's sandbox (`apps`; never with rows) or, for a PDF, as the picture `shots` holds for it.
+    `keywords_mode` ("off" | "model" | "auto", keywords.MODES): which keyword marks the file draws, as the screen does."""
+    view = faithful.View(apps=bool(apps), shots=shots)
     with wiki.lock(project):  # no save and no erase while the page and its pictures are read
         page = wiki.find(project, rel)
         if page.big:
             raise ShareError(TOO_BIG_PAGE, 413, "too_large")
-        draw = _Draw(project, page.rel, _retired(project), {"mode": keywords_mode})
+        draw = _Draw(project, page.rel, _retired(project), {"mode": keywords_mode}, view)
         written = _body(page)
         body = redact(written, keep_lines=True)[0]
         title = redact(keywords.strip(page.title))[0]
@@ -534,22 +585,32 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
                 and _key(md.plain(found[0]["text"])) == _key(title):
             del found[0]  # the title is said once
         date = _DATE.match(page.updated)
+        day = (today or dt.date.today()).isoformat()
+        drawn = draw.blocks(found)
         inner = (f"<h1>{_escape(title)}</h1>"
                  + (f'<p class="meta">고친 날 {date[0]}</p>' if date else "")
-                 + draw.blocks(found)
-                 + f'<p class="foot">askdb에서 내보낸 노트 · {(today or dt.date.today()).isoformat()}</p>')
+                 + (APPS_BANNER if view.counts["apps_running"] else "")
+                 + drawn
+                 + f'<p class="foot">askdb에서 내보낸 노트 · {day}</p>')
         source_sha = wiki.sha(page.raw)
     check(inner)
     data = ('<!doctype html>\n<html lang="ko">\n<head>\n<meta charset="utf-8">\n'
-            f'<meta http-equiv="Content-Security-Policy" content="{CSP}">\n'
+            f"{view.metas()}"
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             '<meta name="referrer" content="no-referrer">\n<meta name="robots" content="noindex">\n'
-            f"<title>{html.escape(title)}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n"
-            f"{inner}\n</body>\n</html>\n").encode("utf-8", "replace")
+            f"<title>{html.escape(title)}</title>\n<style>{STYLE}{faithful.css(title, day)}</style>\n</head>\n<body>\n"
+            f"{inner}\n{view.script()}</body>\n</html>\n").encode("utf-8", "replace")
     if len(data) > MAX_FILE:
         raise ShareError(f"파일이 {_size_words(MAX_FILE)}를 넘어 만들지 않았습니다. 노트를 나누세요.", 413, "too_large")
+    counts = view.counts
     report = {**draw.counts, "wiki_links": wiki_count, "pictures": len(draw.sizes),
               "picture_bytes": sum(size for size, _, _ in draw.sizes), "evidence": bool(cut),
-              "evidence_in": bool(cut) and evidence,
+              "evidence_in": bool(cut) and evidence, "title": title,
+              "diagrams": draw.counts["diagrams"] + counts["diagrams"],
+              "diagrams_failed": draw.counts["diagrams_failed"] + counts["diagrams_failed"],
+              "charts": counts["charts"], "svgs": counts["svgs"], "svgs_failed": counts["svgs_failed"],
+              "kpis": counts["kpis"], "apps": counts["apps"], "apps_running": counts["apps_running"],
+              "apps_shot": counts["apps_shot"], "apps_boxed": counts["apps_boxed"], "apps_on": bool(apps),
+              "policy": view.header_policy(),
               "bytes": len(data), "large": len(data) > LARGE_FILE, "sha256": hashlib.sha256(data).hexdigest()}
     return Built(data, wiki.file_name(title) + ".html", report, source_sha)

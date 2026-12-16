@@ -283,12 +283,19 @@ def _find(items: list[dict], sid: str) -> dict:
     return found
 
 
+def policy_of(policy) -> str | None:
+    """The response policy a link's page asked for (`faithful.View.header_policy`, kept with the link so that
+    the header says exactly what the page's own policies say), or None for the listener's fixed safe one.
+    Only a policy of the expected words is kept; the listener checks it again before it sends it."""
+    return policy if share_server.policy_ok(policy) else None
+
+
 def create(project: Project, rel: str, data: bytes, source_sha: str, expires: str,
            title: str | None = None, host: str | None = None, at=None, allow_unlimited: bool = False,
-           now: float | None = None) -> tuple[str, str]:
+           now: float | None = None, policy: str | None = None) -> tuple[str, str]:
     """(id, token). `data` is a build of the page `rel` (or, with `title`, of the conversation `rel`);
     the link does not run until armed. `host` is what its address will say; `expires` a preset,
-    "custom" (with `at`) or "unlimited"."""
+    "custom" (with `at`) or "unlimited". `policy`: the build's own response policy (`policy_of`)."""
     now = time.time() if now is None else now
     end, unlimited = resolve_expiry(expires, now, at, allow_unlimited)
     with wiki.lock(project):
@@ -309,11 +316,12 @@ def create(project: Project, rel: str, data: bytes, source_sha: str, expires: st
         _save(project, items + [{
             "id": sid, "path": path, "title": name, "token_sha": share_server.token_sha(token),
             "created": now, "expires": end, "unlimited": unlimited, "host": host, "source_sha": source_sha,
-            "file_sha": wiki.sha(data), "bytes": len(data), "opens": 0, "last_open": None}])
+            "file_sha": wiki.sha(data), "bytes": len(data), "opens": 0, "last_open": None,
+            "policy": policy_of(policy)}])
     return sid, token
 
 
-def refresh(project: Project, sid: str, rel: str, data: bytes, source_sha: str) -> None:
+def refresh(project: Project, sid: str, rel: str, data: bytes, source_sha: str, policy: str | None = None) -> None:
     """A new snapshot under the same link and time."""
     with wiki.lock(project):
         _sweep(project)
@@ -325,7 +333,7 @@ def refresh(project: Project, sid: str, rel: str, data: bytes, source_sha: str) 
             raise ShareError("다른 노트의 미리보기입니다. 공유 창을 다시 여세요.")
         _room([other for other in items if other is not item], len(data))
         _put_snapshot(project, sid, data)
-        item.update(source_sha=source_sha, file_sha=wiki.sha(data), bytes=len(data))
+        item.update(source_sha=source_sha, file_sha=wiki.sha(data), bytes=len(data), policy=policy_of(policy))
         _save(project, items)
 
 
@@ -367,7 +375,7 @@ def set_expiry(project: Project, sid: str, expires: str, now: float, at=None, de
 
 
 def reopen(project: Project, sid: str, rel: str, data: bytes, source_sha: str, expires: str, now: float,
-           at=None, allow_unlimited: bool = False) -> None:
+           at=None, allow_unlimited: bool = False, policy: str | None = None) -> None:
     """An ended link (still listed) opens again with a new end and a new snapshot; its address is the same."""
     end, unlimited = resolve_expiry(expires, now, at, allow_unlimited)
     with wiki.lock(project):
@@ -382,7 +390,8 @@ def reopen(project: Project, sid: str, rel: str, data: bytes, source_sha: str, e
             raise ShareError(f"한 프로젝트에 살아 있는 링크는 {MAX_LINKS}개까지입니다. 쓰지 않는 링크를 끄세요.")
         _room(items, len(data))
         _put_snapshot(project, sid, data)
-        item.update(expires=end, unlimited=unlimited, source_sha=source_sha, file_sha=wiki.sha(data), bytes=len(data))
+        item.update(expires=end, unlimited=unlimited, source_sha=source_sha, file_sha=wiki.sha(data), bytes=len(data),
+                    policy=policy_of(policy))
         _save(project, items)
 
 
@@ -686,7 +695,8 @@ class Sharing:
                         if item.get("unlimited") and not conf["allow_unlimited"]:
                             continue  # '무기한 링크 허용' was turned off: a link without an end does not open
                         if self.armed.get(item["id"]) == root and item["expires"] > now and path.is_file():
-                            entries[item["token_sha"]] = share_server.Entry(item["id"], str(path), item["expires"])
+                            entries[item["token_sha"]] = share_server.Entry(item["id"], str(path), item["expires"],
+                                                                            policy_of(item.get("policy")))
                         elif item["expires"] <= now:
                             ended.add(item["token_sha"])  # asked for later, it is told that its time is over
             alive = {entry.id for entry in entries.values()}

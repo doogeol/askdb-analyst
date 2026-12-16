@@ -97,10 +97,7 @@
 /* --- chart, evidence, files, calculation ---------------------------------------------------------- */
 .figure{min-width:0}
 .chart{margin:0;min-width:0}
-.chart-title{margin-bottom:var(--sp-2);font:700 13px/20px var(--font);color:var(--ink)}
-.chart .legend{margin-bottom:var(--sp-2);color:var(--ink2)}
-.chart svg text{font:12px var(--font)}
-.chart svg text.v.end{font-size:13px;font-weight:700}
+.answer .ch-root{--ch-surface:var(--bg)}  /* chart.css: gaps and rings in the answer's surface */
 
 .files{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-2);font:var(--f-meta);color:var(--ink2)}
 .files-label{font-weight:var(--w-med)}
@@ -153,6 +150,24 @@
 .app-log-head,.app-log-more{margin:0;color:var(--ink2)}
 .app-log-lines{margin:var(--sp-1) 0;padding-left:1.6em;max-height:9.5em;overflow:auto;font:var(--f-code);overflow-wrap:anywhere}
 .app-log-error{color:var(--crit)}
+/* A running app's frame fitted to its page (static/appfit.js sets --fit-h on the box, --fit-ih, --fit-w and
+   --fit-s on the frame through the CSSOM). The frame takes the card's whole width, so the page's media queries
+   see the real width; a page up to twice as wide is drawn at its own width and shrunk (--fit-s). Its paper is
+   the chat surface; in the dark theme a page that does not say it can be dark keeps white paper, as the
+   browser itself would give it. */
+.preview-frame.fit{--app-paper:var(--bg);height:var(--fit-h,240px);resize:none;padding-bottom:0;overscroll-behavior:auto;transition:height .18s ease}
+.preview-frame.fit iframe{width:var(--fit-w,100%);height:var(--fit-ih,100%);max-width:none;transform:scale(var(--fit-s,1));transform-origin:0 0;border-bottom:0;background:var(--app-paper)}
+@media screen{:root[data-theme=dark] .preview-frame.fit:not(.fit-dark){--app-paper:#fff}}
+@media screen and (prefers-color-scheme:dark){:root:not([data-theme]) .preview-frame.fit:not(.fit-dark){--app-paper:#fff}}
+.preview-frame.fit.fit-fixed{resize:vertical;padding-bottom:var(--sp-3)}
+.preview-frame.fit-scaled{overflow:hidden}
+/* Until the first measure: a skeleton at a sensible height, the page loading unseen behind it. */
+.preview-frame.fit-wait{transition:none;background:var(--bg-sunken);animation:pulse 1.2s ease-in-out infinite}
+.preview-frame.fit-wait iframe{opacity:0}
+@media (prefers-reduced-motion:reduce){.preview-frame.fit{transition:none}.preview-frame.fit-wait{animation:none}}
+.app-card:fullscreen{display:flex;flex-direction:column;overflow:auto;background:var(--bg);color:var(--ink)}
+.app-card:fullscreen .preview-frame{flex:1;height:auto;resize:none}
+.app-card:fullscreen .preview-code{flex:1;overflow:auto}
 .app-card.app-big{position:fixed;inset:3vh 3vw;width:auto;height:auto;max-width:none;max-height:none;margin:0;padding:0;z-index:var(--z-panel);display:flex;flex-direction:column;background:var(--bg);color:var(--ink);border:1px solid var(--line);box-shadow:var(--e-3)}
 .app-card.app-big::backdrop{background:var(--scrim)}
 .app-card.app-big .preview-frame{flex:1;height:auto;resize:none}
@@ -171,8 +186,9 @@
 .deck-nav{display:flex;align-items:center;gap:var(--sp-1);margin-right:auto}
 .deck-count{min-width:56px;text-align:center;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 
-/* The paper is white in both themes, as the file is. Series colours are those of slides.py. */
-.paper{color-scheme:light;--bg:#FFFFFF;--bg-subtle:#F5F6F8;--bg-sunken:#ECEEF2;--ink:#14171C;--ink2:#4A5160;--ink3:#667085;--line:#E2E5EA;--accent:#1D4ED8;--grid:#E7E7E7;--axis:#C2C2C2;--s1:#257DE0;--s2:#F47230;--s3:#00B894;--s4:#F2A600;--s5:#EE7FAC;--s6:#008A17;--s7:#6A4CE2;--s8:#EC4647;background:var(--bg);color:var(--ink);font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",var(--font);text-align:left;word-break:keep-all;overflow-wrap:anywhere}
+/* The paper is white in both themes, as the file is. Its drawings take the light look: the stage also
+   carries the class lk-light (look.css), so charts read the light --lk-* values there. */
+.paper{color-scheme:light;--bg:#FFFFFF;--bg-subtle:#F5F6F8;--bg-sunken:#ECEEF2;--ink:#14171C;--ink2:#4A5160;--ink3:#667085;--line:#E2E5EA;--accent:#1D4ED8;background:var(--bg);color:var(--ink);font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",var(--font);text-align:left;word-break:keep-all;overflow-wrap:anywhere}
 .paper .md-code{font-size:inherit;line-height:inherit;background:none;padding:0}
 
 /* Geometry of slides.py: 13.333in is 100cqw, so 1in is 7.5cqw. */
@@ -201,12 +217,14 @@
 .slide-table th{background:var(--bg-subtle);font-weight:700}
 .slide-table th.n,.slide-table td.n{text-align:right}
 .slide-body>.slide-chart{flex:1 1 0;min-height:0;max-height:37.5cqw}
+.slide-body>.slide-diagram{flex:1 1 0;min-height:0;margin:0;display:flex;justify-content:center;align-items:flex-start}
+.slide-diagram>img{max-width:100%;max-height:38cqw;width:auto;height:auto;object-fit:contain}
 .slide-body.halves>*{flex:1 1 0;min-height:0;overflow:hidden}
 .slide-chart>.chart{display:flex;flex-direction:column;height:100%}
 .slide-chart .chart-title{flex:none;text-align:center;font-size:1.46cqw;line-height:1.3;margin-bottom:.4cqw}
 .slide-chart .legend{flex:none;justify-content:center;order:2;margin:.4cqw 0 0;gap:.4cqw 1.5cqw;font-size:1.25cqw;line-height:1.3}
-.slide-chart .legend i{width:1cqw;height:1cqw}
-.slide-chart svg{flex:1 1 0;min-height:0;width:100%}
+.slide-chart .ch-sw{width:1.2cqw;height:1cqw}
+.slide-chart .ch-svg{flex:1 1 0;min-height:0;width:100%}
 .slide>.slide-foot{position:absolute;left:4.5cqw;top:52.5cqw;width:91cqw;display:flex;justify-content:space-between;gap:2cqw;font-size:1.04cqw;line-height:1.3;color:var(--ink3)}
 
 /* --- the answer in the making (§5.8): no card, a 2 px accent bar at the left -------------------------- */
@@ -401,7 +419,7 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 :root[data-mode=app] .md .tablecard td.wrap{min-width:180px}
 /* A phone: the three actions are icons (the words stay as aria-label and tooltip), one row. */
 @media (max-width:599px){:root[data-mode=app] .evidence-acts{margin-left:-14px}:root[data-mode=app] .evidence-acts .btn-lbl{display:none}:root[data-mode=app] .evidence-acts .btn.small{padding-inline:0;min-width:var(--ctl)}}
-:root[data-mode=app] .preview-frame{height:320px}
+:root[data-mode=app] .preview-frame:not(.fit){height:320px}
 :root[data-mode=app] .preview-note{flex-basis:100%;margin-left:0}
 :root[data-mode=app] .composer{padding-bottom:var(--sp-2)}
 :root[data-mode=app] .composer textarea{box-sizing:border-box;min-height:var(--ctl);padding:var(--sp-2) 0;font-size:16px}
@@ -493,3 +511,46 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .wn-go{width:100%;justify-content:center}
 }
 @media print{.wikinotes{border:0;padding:0;background:none}.wikinotes>:not(.wn-print){display:none!important}.wn-print{display:block;margin:0}}
+/* 시각화 (visuals.js): the composer chip, the chart made from the result table, a drawing that could not be drawn. */
+.vis-pick{max-width:160px}
+.vis-pick.narrowed{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.vis-pick.narrowed:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent)}
+@container composer (max-width:439px){
+  .vis-pick .cb-val,.vis-pick .chev{display:none}
+  .vis-pick{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
+}
+.vis-auto{margin:var(--sp-3) 0}
+.vis-auto>summary{cursor:pointer;font:var(--f-ui);color:var(--ink2);display:inline-flex;align-items:center;gap:var(--sp-1)}
+.vis-why{margin:0 0 var(--sp-1);font:var(--f-ui);color:var(--ink2)}
+.vis-fail{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-radius:var(--r-3);
+  border:1px solid var(--line);background:var(--warn-soft);align-self:stretch}
+.vis-fail-head{display:flex;align-items:center;gap:var(--sp-2);margin:0;font-weight:700;color:var(--ink)}
+.vis-fail-head .icon{color:var(--warn)}
+.vis-fail .help{margin:0}
+.vis-fail-lines{margin:0;padding-left:20px}
+.vis-fail [hidden]{display:none}
+/* a long drawing (a sequence of many messages) scrolls in its own box instead of growing the page without end */
+.answer .wk-diagram-view{max-height:min(80vh,1600px)}
+/* 대시보드에 고정 (dashobj.js): a quiet pin on each object of an answer. It shows on hover and on keyboard focus, always on touch and narrow screens. */
+.pinnable{position:relative}
+.obj-pin-box{display:inline-flex;align-items:center;gap:var(--sp-1);flex:none}
+.obj-pin-box [hidden]{display:none}
+.obj-pin-box .obj-pin{opacity:0;transition:opacity var(--t-1) var(--ease)}
+.pinnable:is(:hover,:focus-within) .obj-pin-box .obj-pin,.obj-pin-box .obj-pin:focus-visible,.obj-pin-box.foot .obj-pin{opacity:1}
+@media (hover:none),(max-width:759px){.obj-pin-box .obj-pin{opacity:1}}
+.obj-pin-box.float{position:absolute;top:var(--sp-1);right:var(--sp-1);z-index:2}
+.obj-pin-box.float .btn{background:var(--bg);border-color:var(--line)}
+.obj-chip{color:var(--accent-ink)}
+.obj-pick{width:18px;height:18px;margin:0 var(--sp-1);flex:none}
+.picking .obj-pin-box .obj-pin{display:none}
+.picking .pinnable:has(.obj-pick:checked){outline:2px solid var(--accent);outline-offset:2px}
+.pick-bar{position:sticky;bottom:var(--sp-2);z-index:var(--z-sticky,3);display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3);margin-top:var(--sp-3);padding:var(--sp-2) var(--sp-3);background:var(--bg-raised);border:1px solid var(--line);border-radius:var(--r-3);box-shadow:var(--e-1)}
+.pick-count{flex:1;min-width:0;font:var(--f-meta);color:var(--ink2)}
+/* the picker dialog */
+.op-new{display:flex;flex-direction:column;gap:var(--sp-2);margin:0 0 var(--sp-3);padding-left:var(--sp-3);border-left:2px solid var(--line)}
+.op-new[hidden]{display:none}
+.op-again,.op-views{border:0;padding:0;margin:var(--sp-3) 0}
+.op-again legend,.op-views legend{padding:0;font:var(--f-meta);color:var(--ink2)}
+.op-keep .help{margin:var(--sp-1) 0 0 var(--sp-6)}
+@media (prefers-reduced-motion:reduce){.obj-pin-box .obj-pin{transition:none}}
+@media print{.obj-pin-box,.pick-bar{display:none!important}}

@@ -4,64 +4,124 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import re
 import uuid
 from importlib import resources
 from pathlib import Path
 
-from . import codecolor, keywords, md
+from . import codecolor, diagram_svg, keywords, look, md, visuals
 from .config import Project
 
+# The report page. Its colours are look.css's (look.page_css: the reader's system on screen, light on
+# paper) and its chart is chart.js with chart.css, inlined, as in the app: the same spec, the same look.
 PAGE = """<!doctype html>
 <html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>__TITLE__</title>
 <style>
-:root{color-scheme:light;--bg:#FFFFFF;--ink:#16181D;--ink2:#5A6070;--grid:#E7E7E7;--axis:#C2C2C2;
---s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--ink:#ECEDEF;--ink2:#A3A8B3;--grid:#303030;--axis:#474747;
---s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263}}
-body{background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;word-break:keep-all;overflow-wrap:break-word;max-width:900px;margin:32px auto;padding:0 16px}
-h1{font-size:20px}h2{font-size:15px;margin-top:28px}.muted{color:var(--ink2);font-size:13px}
-.legend span{display:inline-block;margin-right:14px;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
-svg text{fill:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums}svg text.v{fill:var(--ink);font-weight:600}
-figure{margin:0}.chart-title{font-size:15px;font-weight:700;margin:28px 0 8px}#tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--grid);border-radius:6px;padding:6px 9px;font-size:12px;display:none;white-space:pre}
-.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid var(--grid);padding:5px 10px;text-align:left}
-td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.c,th.c{text-align:center}pre{background:color-mix(in srgb,var(--grid) 40%,transparent);padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
+__LOOKCSS__
+:root{color-scheme:light}@media screen and (prefers-color-scheme:dark){:root{color-scheme:dark}}
+body{background:var(--lk-paper);color:var(--lk-ink);font:15px/1.6 var(--lk-font-sans);word-break:keep-all;overflow-wrap:break-word;max-width:900px;margin:32px auto;padding:0 16px}
+h1{font-size:20px}h2{font-size:15px;margin-top:28px}.muted{color:var(--lk-muted);font-size:13px}
+figure{margin:0}.ch-root>.chart-title{font-size:15px;font-weight:700;margin:28px 0 8px}#tip{display:none}
+.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid var(--lk-rule);padding:5px 10px;text-align:left}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.c,th.c{text-align:center}pre{background:var(--lk-wash);padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
 .md h1,.md h2{font-size:17px;margin:20px 0 8px}.md h3,.md h4{font-size:15px;margin:16px 0 6px}.md p,.md ul,.md ol{margin:12px 0}.md ul,.md ol{padding-left:20px}
-.md blockquote{margin:12px 0;padding-left:12px;border-left:3px solid var(--grid);color:var(--ink2)}.md hr{border:0;border-top:1px solid var(--grid)}
-code{font-size:12.5px;background:color-mix(in srgb,var(--grid) 40%,transparent);border-radius:4px;padding:1px 4px}pre code{font-size:inherit;background:none;padding:0}
-__CODECSS__</style></head><body>
+.md blockquote{margin:12px 0;padding-left:12px;border-left:3px solid var(--lk-rule);color:var(--lk-muted)}.md hr{border:0;border-top:1px solid var(--lk-rule)}
+code{font-size:12.5px;background:var(--lk-wash);border-radius:4px;padding:1px 4px}pre code{font-size:inherit;background:none;padding:0}
+__CHARTCSS__
+__CODECSS____DIAGRAMCSS__</style></head><body>
 <h1>__QUESTION__</h1><p class="muted">__WHEN__</p><div class="md">__ANSWER__</div>__ASSUMPTIONS__
 <figure id="chart"></figure><div id="tip"></div>
 <h2>표</h2><div class="scroll">__TABLE__</div>
 <h2>SQL</h2><pre><code>__SQL__</code></pre>
-<script>__CHARTJS__
-drawChart(document.getElementById("chart"), document.getElementById("tip"), __SPEC__);</script></body></html>
+<script>__LOOKJS__
+__CHARTJS__
+drawChart(document.getElementById("chart"), document.getElementById("tip"), __SPEC__, {table: false});</script></body></html>
 """
+
+KINDS = tuple(look.get("chart", "kinds"))  # bar line area stacked scatter donut
+SERIES_MAX = look.get("chart", "seriesMax")
+DONUT_MAX = look.get("chart", "donutMax")
+OTHER = "기타"
+
+# Which chart for which job, for the model; it goes with a question that asks for a chart (chart_hook).
+CHART_RULE = """[차트] 차트는 report 의 chart 로만 그린다. 종류: bar 막대(항목 비교), line 선(시간 추이), area 영역(누적 추이),
+stacked 누적 막대(항목별 구성), scatter 산점도(두 수치의 관계, x 도 숫자 컬럼), donut 도넛(한 계열의 구성비, 6개 이하).
+y 는 모두 같은 단위의 숫자 컬럼이고 축은 하나뿐이다. 단위가 다른 값을 한 차트에 넣지 말고 나눠서 보여 준다.
+계열은 8개까지. 도넛은 계열 하나, 값은 0 이상이며 7개부터는 작은 것이 '기타'로 묶인다.
+수치 하나만 답하는 질문에는 차트를 붙이지 않는다."""
+# Words of a question that asks for a chart, a graph or a comparison that wants one.
+ASKED = re.compile(r"차트|그래프|추이|비교|분포|구성비|비율|도넛|파이|산점도|막대|꺾은선|chart|graph|plot|visuali[sz]", re.IGNORECASE)
+
+
+def chart_hook(project, hub, node, data) -> tuple[list[str], None, dict]:
+    """`ctx.extra_hooks`: the chart rule goes with a question that asks for a chart, and with no other."""
+    return ([CHART_RULE] if ASKED.search(str(data.get("question") or "")) else []), None, {}
+
+
+def fold(labels: list[str], values: list, most: int = DONUT_MAX) -> tuple[list[str], list, int]:
+    """At most `most` slices: the most - 1 largest in their order, the rest summed as 기타 (as chart.js
+    drawChart.fold). (labels, values, how many were folded)."""
+    if len(labels) <= most:
+        return list(labels), list(values), 0
+    keep = {i for _, i in sorted(((-(v or 0), i) for i, v in enumerate(values)))[:most - 1]}
+    out_l = [label for i, label in enumerate(labels) if i in keep]
+    out_v = [v for i, v in enumerate(values) if i in keep]
+    rest = sum(v or 0 for i, v in enumerate(values) if i not in keep)
+    return out_l + [OTHER], out_v + [rest], len(labels) - len(keep)
 
 
 def chart_spec(result: dict, chart: dict | None) -> dict | None:
+    """The drawable chart of a result: {type, title, x, series} (+ xname; xv for scatter; folded for a
+    donut). ValueError, in Korean, when the chart does not fit the result."""
     if not chart or not result["rows"]:
         return None
+    chart = visuals.repair_chart(chart) or chart  # "Pie", y as one name, ...: the common slips, mended
     columns = result["columns"]
     wanted = [chart["x"], *chart["y"]]
     missing = [c for c in wanted if c not in columns]
     if missing:
         raise ValueError(f"차트 컬럼이 결과에 없습니다: {missing} (결과 컬럼: {columns})")
-    if not 1 <= len(chart["y"]) <= 8:
-        raise ValueError("차트 계열은 1~8개여야 합니다.")
+    if not 1 <= len(chart["y"]) <= SERIES_MAX:
+        raise ValueError(f"차트 계열은 1~{SERIES_MAX}개여야 합니다.")
+    kind = chart.get("type") if chart.get("type") in KINDS else "bar"
     rows = result["rows"][:500]
     series = []
     for name in chart["y"]:
         i = columns.index(name)
-        values = [r[i] for r in rows]
-        if any(v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))) for v in values):
-            raise ValueError(f"차트 y 컬럼은 숫자여야 합니다: {name}")
+        try:  # "1,234", "12%" and "42건" are the numbers they say (visuals.to_number)
+            values = [visuals.to_number(r[i]) for r in rows]
+        except ValueError:
+            raise ValueError(f"차트 y 컬럼은 숫자여야 합니다: {name}") from None
         series.append({"name": name, "values": values})
     x = columns.index(chart["x"])
-    return {"type": "line" if chart.get("type") == "line" else "bar", "title": str(chart.get("title", "")),
-            "x": [str(r[x]) for r in rows], "series": series}
+    labels = [str(r[x]) for r in rows]
+    spec = {"type": kind, "title": str(chart.get("title", "")), "x": labels, "series": series}
+    if kind in ("bar", "line"):
+        return spec  # as before the other kinds came
+    spec["xname"] = chart["x"]
+    if kind == "stacked" and len(series) < 2:
+        spec["type"] = "bar"
+    elif kind == "scatter":
+        try:
+            xs = [visuals.to_number(r[x]) for r in rows]
+        except ValueError:
+            xs = [None]
+        if all(v is None for v in xs):
+            raise ValueError(f"산점도의 x 컬럼은 숫자여야 합니다: {chart['x']}")
+        spec["xv"] = xs
+    elif kind == "donut":
+        if len(series) != 1:
+            raise ValueError("도넛 차트는 계열이 하나여야 합니다. 여러 계열은 stacked 나 bar 로 그리세요.")
+        values = series[0]["values"]
+        if any(v is not None and v < 0 for v in values):
+            raise ValueError(f"도넛 차트의 값은 0 이상이어야 합니다: {series[0]['name']}")
+        spec["x"], series[0]["values"], folded = fold(labels, [v or 0 for v in values])
+        if folded:
+            spec["folded"] = folded
+    return spec
 
 
 def table_html(result: dict) -> str:
@@ -78,6 +138,17 @@ def table_html(result: dict) -> str:
     return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>{note}"
 
 
+def static_text(name: str) -> str:
+    return resources.files("askdb").joinpath("static", name).read_text(encoding="utf-8")
+
+
+def assets() -> dict[str, str]:
+    """What a page of its own inlines to draw charts as the app does: the look's properties (auto), chart.css,
+    look.js and chart.js."""
+    return {"__LOOKCSS__": look.page_css("auto"), "__CHARTCSS__": static_text("chart.css"),
+            "__LOOKJS__": static_text("look.js"), "__CHARTJS__": static_text("chart.js")}
+
+
 def write_report(project: Project, question: str, answer) -> Path:
     # "<" is escaped so data can never close the script element.
     spec_json = json.dumps(answer.chart, ensure_ascii=False).replace("<", "\\u003c")
@@ -92,10 +163,10 @@ def write_report(project: Project, question: str, answer) -> Path:
         "__TABLE__": table_html(answer.result),
         "__SQL__": codecolor.render("sql", answer.sql),
         "__CODECSS__": codecolor.CSS + keywords.CSS,  # the answer's keyword marks, light and print colours
+        "__DIAGRAMCSS__": diagram_svg.page_css(),
         "__SPEC__": spec_json,
-        "__CHARTJS__": resources.files("askdb").joinpath("static", "chart.js").read_text(encoding="utf-8"),
+        **assets(),
     }
-    import re
     page = re.sub("|".join(parts), lambda m: parts[m.group()], PAGE)  # single pass
     project.artifacts.mkdir(parents=True, exist_ok=True)
     path = project.artifacts / f"{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}.html"

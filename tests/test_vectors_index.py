@@ -324,6 +324,7 @@ def test_an_automatic_job_waits_on_battery_and_a_paused_one_goes_on_after_resume
     assert vectors.status(project)["line"] == "멈춤 (배터리로 실행 중)" and worker.texts == []
     monkeypatch.setattr(vectors, "on_battery", lambda: False)
     assert vectors.pause(project)
+    assert vectors.status(project)["line"] == "멈춤 (일시정지함)"  # at once, whatever the job's last poll saw
     threading.Event().wait(0.05)
     assert vectors.status(project)["line"] == "멈춤 (일시정지함)" and worker.texts == []
     assert vectors.resume(project)

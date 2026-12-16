@@ -8,9 +8,7 @@
 --good:#2A6B2E;--good-soft:#E4F0E2;--warn:#855000;--warn-soft:#FAEDCF;--crit:#AB291F;--crit-soft:#F9E7E3;--crit-fill:#AB291F;--crit-fill-hover:#9D251D;
 --info:#28599A;--info-soft:#E3ECF7;
 --t-k:#8A3A8F;--t-s:#2A6B2E;--t-c:#5E594F;--t-n:#8F3F0C;--t-f:#0A6266;--t-t:#28599A;--t-a:#7A5A00;--t-v:#AB291F;
---grid:#EBE8E0;--axis:#B9B3A6;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#CBE6C8;--diff-del-word:#F5D2CB;--diff-hunk:var(--bg-sunken);
---s1:#0A6266;--s2:#BF5418;--s3:#5559C4;--s4:#86691A;--s5:#B03868;--s6:#4A7A28;--s7:#7B4FA3;--s8:#5F6B73;
 --e-1:0 1px 2px rgb(40 32 16/.06);--e-2:0 8px 24px -6px rgb(40 32 16/.14);--e-3:0 24px 56px -16px rgb(40 32 16/.24);
 --font:"Pretendard Variable",Pretendard,-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Segoe UI","Malgun Gothic","맑은 고딕","Noto Sans KR","Noto Sans CJK KR",NanumGothic,system-ui,sans-serif;
 --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,"D2Coding","Noto Sans Mono CJK KR",NanumGothicCoding,Menlo,"DejaVu Sans Mono","Liberation Mono",monospace;
@@ -38,9 +36,7 @@
 --good:#84CC86;--good-soft:#18301A;--warn:#EDB652;--warn-soft:#382B0E;--crit:#FF9A8E;--crit-soft:#3A1A16;--crit-fill:#B93A2F;--crit-fill-hover:#AA352B;
 --info:#86B6EE;--info-soft:#172A40;
 --t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6FCBC6;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
---grid:#2B2926;--axis:#55504A;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#1A3E1C;--diff-del-word:#5E2520;--diff-hunk:var(--bg-sunken);
---s1:#58C2BD;--s2:#EE8E52;--s3:#9EA2F5;--s4:#D4B04C;--s5:#EE82AD;--s6:#94C76A;--s7:#C29BE8;--s8:#A9B4BC;
 --e-1:0 1px 2px rgb(0 0 0/.5);--e-2:0 8px 24px -6px rgb(0 0 0/.6);--e-3:0 24px 56px -16px rgb(0 0 0/.7)}}
 /* Before the script sets data-theme, and on the no-session page, follow the system. */
 @media screen and (prefers-color-scheme:dark){:root:not([data-theme]){color-scheme:dark;
@@ -52,9 +48,7 @@
 --good:#84CC86;--good-soft:#18301A;--warn:#EDB652;--warn-soft:#382B0E;--crit:#FF9A8E;--crit-soft:#3A1A16;--crit-fill:#B93A2F;--crit-fill-hover:#AA352B;
 --info:#86B6EE;--info-soft:#172A40;
 --t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6FCBC6;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
---grid:#2B2926;--axis:#55504A;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#1A3E1C;--diff-del-word:#5E2520;--diff-hunk:var(--bg-sunken);
---s1:#58C2BD;--s2:#EE8E52;--s3:#9EA2F5;--s4:#D4B04C;--s5:#EE82AD;--s6:#94C76A;--s7:#C29BE8;--s8:#A9B4BC;
 --e-1:0 1px 2px rgb(0 0 0/.5);--e-2:0 8px 24px -6px rgb(0 0 0/.6);--e-3:0 24px 56px -16px rgb(0 0 0/.7)}}
 
 /* --- base ----------------------------------------------------------------------------------- */
@@ -301,14 +295,7 @@ pre.code:not(.codebox .code){background:var(--bg-code);border:1px solid var(--li
 #tabstrip{flex:none;min-width:0}
 #tabstrip:empty{display:none}
 
-/* charts (chart.js) */
-.chart-title{font:600 13px/20px var(--font);margin-bottom:var(--sp-2)}
-.legend{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);font:var(--f-meta);margin-bottom:var(--sp-2)}
-.legend span{display:inline-flex;align-items:center;gap:6px}
-.legend i{width:10px;height:10px;border-radius:2px}
-.chart svg{display:block;touch-action:pan-y}
-.chart svg text{fill:var(--ink2);font:11px var(--font);font-variant-numeric:tabular-nums}
-.chart svg text.v{fill:var(--ink);font-weight:600}
+/* charts: chart.css (chart.js), in the one look of look.css */
 
 /* --- progress, skeleton, empty (4.8) -------------------------------------------------------- */
 progress{appearance:none;-webkit-appearance:none;display:block;width:100%;height:4px;border:0;border-radius:2px;overflow:hidden;background:var(--bg-sunken)}

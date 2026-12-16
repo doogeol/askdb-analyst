@@ -15,7 +15,7 @@ import * as diff from "./diff.js";
 import * as wiki from "./wiki.js";
 import * as evals from "./evals.js";
 import * as storage from "./data.js";
-import * as dash from "./board.js";
+import * as dash from "./dashtree.js";
 import * as jobs from "./jobs.js";
 import * as uiprefs from "./uiprefs.js";
 import * as account from "./account.js";
@@ -27,7 +27,7 @@ const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
-const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs"]);  // in this order dropped when over the limit
+const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
   files: "파일", diff: "비교", wiki: "위키", evals: "답변 평가" };
 const modules = { ask, dash, sources, review, sql, settings, files, diff, wiki, evals };
@@ -1252,7 +1252,7 @@ function closeDrawer() {
 
 // --- routing ------------------------------------------------------------------------------------
 
-// `arg`: ask — the conversation id; files — {source, path, from, to}; wiki — {rest: [segment]}.
+// `arg`: ask — the conversation id; files — {source, path, from, to}; wiki — {rest: [segment]}; dash — {id}.
 function hashOf(id, view, arg) {
   const parts = view === "evals" ? ["review", "evals"] : view ? [view] : [];
   if (view === "ask" && arg) parts.push(arg);
@@ -1261,6 +1261,7 @@ function hashOf(id, view, arg) {
     if (arg.path) parts.push(encodeURIComponent(arg.path));
     if (arg.path && arg.from) parts.push(`${arg.from}-${arg.to || arg.from}`);
   } else if (view === "wiki" && arg?.rest) parts.push(...arg.rest.map(encodeURIComponent));
+  else if (view === "dash" && arg?.id) parts.push(encodeURIComponent(arg.id));
   return [`#/${encodeURIComponent(id)}`, ...parts].join("/");
 }
 
@@ -1281,6 +1282,8 @@ function parseHash() {
         params = { source, path: path || null, from: path && range ? Number(range[1]) : null,
           to: path && range ? Number(range[2]) : null };
       }
+    } else if (view === "dash") {
+      if (/^b[0-9a-f]{10}$/.test(rest[0] || "")) params = { id: rest[0] };
     } else if (view === "wiki") {
       if (!FEATURES.wiki) view = null;
       else if (rest.length) params = { rest: rest.map(decodeURIComponent) };
@@ -1383,6 +1386,7 @@ function enter(view, cid) {
     railOpen = false;  // a rail opened by hand closes again on the next list view
     failure = null;
     $("tip").style.display = "none";
+    $("tip").classList.remove("ch-tip");  // a chart's readout (chart.js) goes with its view
   }
   closeMenu(false);
   state.view = view;

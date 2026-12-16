@@ -93,7 +93,7 @@ def test_long_text_is_read_in_pieces_and_drawn_in_steps():
     assert "export function chunkLines(" in md and "export function renderInto(" in md
     assert 'throw new RangeError("table too large")' not in md
     ask = read("ask.js")
-    assert "renderInto(box, entry.text, context(cid, entry))" in ask
+    assert "renderInto(box, entry.text, context(cid, entry, pins))" in ask
     ui = read("ui.js")
     assert "ROW_STEP = 500" in ui and "paint(true)" in ui
 

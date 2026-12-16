@@ -4,8 +4,11 @@ Same rules as a note: every word is masked with `ingest.redact` and escaped here
 markup is read again against a short list of tags and attributes before it is given out (a tag
 outside it means there is no file). Left out for good: the evidence and source lists, the model, the
 backend, the duration, attached photos (only their number is said), the names of notes an answer
-proposed, and other conversations. Charts are drawn here as plain SVG from the answer's chart spec;
-a diagram in an answer is shown as its text.
+proposed, and other conversations. Everything else comes out as the chat shows it, drawn by `faithful`:
+charts as SVG from the answer's chart spec, diagrams by `diagram_svg`, a model's SVG rebuilt from an
+allow-list, a one-value result as its tile, the pictures sent with a question (`photos`), and a web app
+as the working app in the chat's sandbox (`apps`; its rows only when `data` was ticked) or, for a PDF
+(`shots`), as a picture of its first screen.
 """
 from __future__ import annotations
 
@@ -16,7 +19,8 @@ import json
 import math
 from html.parser import HTMLParser
 
-from . import chats, keywords, md, relpics, wiki, wiki_share
+from . import chats  # noqa: I001 - first: chat_images and agent import each other
+from . import chat_images, diagram_svg, faithful, htmlapp, keywords, md, relpics, wiki, wiki_share
 from .config import Project
 from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
@@ -53,11 +57,20 @@ STYLE = wiki_share.STYLE + """
 
 
 class _Allowed(wiki_share._Allowed):
-    def handle_starttag(self, tag, attrs):
-        if tag not in TAGS:
+    def start(self, tag, attrs):
+        if tag not in TAGS and tag not in faithful.TAGS:
+            raise ShareError(wiki_share.UNEXPECTED)
+        if tag == "iframe" and dict(attrs).get("sandbox") != faithful.SANDBOX:
             raise ShareError(wiki_share.UNEXPECTED)
         for name, value in attrs:
             value = value or ""
+            judged = faithful.attribute_ok(tag, name, value)
+            if judged is None:
+                judged = diagram_svg.attribute_ok(tag, name, value)   # a drawn diagram's own short list
+            if judged is not None:
+                if not judged:
+                    raise ShareError(wiki_share.UNEXPECTED)
+                continue
             if name == "class":
                 ok = value in CLASSES
             elif tag in SVG_ATTRIBUTES:
@@ -68,15 +81,19 @@ class _Allowed(wiki_share._Allowed):
                 ok = False
             elif name == "href":
                 ok = bool(ADDRESS.match(value))
+            elif name == "src":
+                ok = bool(wiki_share.PICTURE.fullmatch(value))
             elif name == "rel":
                 ok = value == "noreferrer noopener"
+            elif name == "alt":
+                ok = True
             else:
                 ok = name == "start" and value.isdigit()
             if not ok:
                 raise ShareError(wiki_share.UNEXPECTED)
 
-    def handle_endtag(self, tag):
-        if tag not in TAGS:
+    def end(self, tag):
+        if tag not in TAGS and tag not in faithful.TAGS:
             raise ShareError(wiki_share.UNEXPECTED)
 
 
@@ -142,74 +159,37 @@ def _table(tally: _Tally, result: dict, limit: int) -> str:
     return out
 
 
-def _tick(value: float) -> str:
-    return f"{value:,.0f}" if abs(value) >= 100 else f"{value:,.3g}"
+def _photos(store, cid: str, entry: dict, draw, tally: _Tally, photos: bool) -> str:
+    """The pictures sent with the question, embedded (`photos`), or the line that says they were left out."""
+    names = [item.get("name") if isinstance(item, dict) else item for item in entry["images"]]
+    if not photos:
+        tally.photos += len(names)
+        return f'<p class="meta">사진 {len(names)}장 첨부 — 이 파일에는 들어 있지 않습니다.</p>'
+    out = []
+    for name in names:
+        try:
+            data, kind = chat_images.read(store, cid, str(name or ""))
+        except chats.ChatError:
+            tally.photos += 1
+            out.append('<p class="meta">사진 1장을 찾을 수 없어 넣지 못했습니다.</p>')
+            continue
+        out.append(draw.view.picture(data, kind, "질문과 함께 보낸 사진"))
+    return "".join(out)
 
 
-def _chart(tally: _Tally, spec: dict, limit: int) -> str:
-    """A bar or line chart as plain SVG. Nothing here comes from the page: numbers are formatted by
-    this function and every label is escaped."""
-    try:
-        xs = [tally.text(x)[:12] for x in spec["x"]][:min(limit, MAX_POINTS)]
-        series = [{"name": tally.text(s["name"])[:40],
-                   "values": [v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                              else None for v in s["values"][:len(xs)]]} for s in spec["series"][:8]]
-    except (KeyError, TypeError, AttributeError):
-        return ""
-    numbers = [v for s in series for v in s["values"] if v is not None]
-    if not xs or not numbers:
-        return ""
-    low, high = min(0, min(numbers)), max(0, max(numbers))
-    high = high if high > low else low + 1
-    left, right, top, bottom, width, height = 58, 628, 14, 218, 640, 250
-
-    def y(v):
-        return round(bottom - (v - low) / (high - low) * (bottom - top), 1)
-
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" '
-           f'aria-label="{html.escape(tally.text(spec.get("title") or "차트"))}">']
-    for k in range(5):
-        value = low + (high - low) * k / 4
-        out.append(f'<line class="grid" x1="{left}" y1="{y(value)}" x2="{right}" y2="{y(value)}"/>'
-                   f'<text x="{left - 6}" y="{y(value) + 4}" text-anchor="end">{_tick(value)}</text>')
-    step = (right - left) / len(xs)
-    every = max(1, math.ceil(len(xs) / 12))
-    for n, label in enumerate(xs):
-        if n % every == 0:
-            out.append(f'<text x="{round(left + step * (n + .5), 1)}" y="{bottom + 16}" text-anchor="middle">'
-                       f'{html.escape(label)}</text>')
-    kind = "line" if spec.get("type") == "line" else "bar"
-    inner = step * .8 / len(series)
-    for index, one in enumerate(series):
-        color = f"s{index % 8 + 1}"
-        if kind == "line":
-            points = " ".join(f"{round(left + step * (n + .5), 1)},{y(v)}" for n, v in enumerate(one["values"]) if v is not None)
-            if points:
-                out.append(f'<polyline class="ln {color}" points="{points}"/>')
-        else:
-            for n, v in enumerate(one["values"]):
-                if v is not None:
-                    top_y, base = sorted((y(v), y(0)))
-                    out.append(f'<rect class="b {color}" x="{round(left + step * n + step * .1 + inner * index, 1)}" '
-                               f'y="{top_y}" width="{round(max(inner - 1, 1), 1)}" height="{round(max(base - top_y, .5), 1)}"/>')
-    out.append(f'<line class="ax" x1="{left}" y1="{y(0)}" x2="{right}" y2="{y(0)}"/></svg>')
-    legend = "".join(f'<span><span class="sw s{n % 8 + 1}"></span>{html.escape(s["name"])} </span>'
-                     for n, s in enumerate(series))
-    title = tally.text(spec.get("title") or "")
-    tally.charts += 1
-    heading = f'<p class="who">{_escape(title)}</p>' if title else ""
-    return f'<div class="chart">{heading}{"".join(out)}<p class="legend">{legend}</p></div>'
-
-
-def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) -> str:
+def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int, store=None, cid: str = "",
+          photos: bool = True, data: bool = False) -> str:
+    view = draw.view
     parts = [f'<div class="turn"><p class="who">질문 {number}'
              + (f' · {_escape(str(entry["at"])[:16].replace("T", " "))}' if entry.get("at") else "") + "</p>"
              f'<div class="ask"><p>{_escape(tally.text(entry.get("question")))}</p></div>']
     if isinstance(entry.get("images"), list) and entry["images"]:
-        tally.photos += len(entry["images"])
-        parts.append(f'<p class="meta">사진 {len(entry["images"])}장 첨부 — 이 파일에는 들어 있지 않습니다.</p>')
+        parts.append(_photos(store, cid, entry, draw, tally, photos))
+    result = entry.get("result")
+    has_rows = isinstance(result, dict) and bool(result.get("columns"))
+    # The rows an app may read, a masked read-only copy, only when the person ticked it for this file.
+    draw.app_data = htmlapp.data_of(entry) if data and has_rows else None
     if entry.get("text"):
-        tally.diagrams += str(entry["text"]).count("```mermaid")
         said = str(entry["text"])  # whole (0.9: was cut at 100,000); MAX_FILE refuses a file too big, in words
         masked = redact(said, keep_lines=True)[0]
         tally.masks += max(0, masked.count(MASK) - said.count(MASK))
@@ -226,12 +206,19 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
         if entry.get(key):
             parts.append(f'<div class="callout warn"><p class="head">{word}</p>'
                          f'<p>{_escape(tally.text(entry[key]))}</p></div>')
-    result = entry.get("result")
-    if isinstance(result, dict) and result.get("columns"):
+    if has_rows:
+        single = len(result["columns"]) == 1 and len(result.get("rows") or []) == 1 and \
+            isinstance(result["rows"][0], (list, tuple)) and len(result["rows"][0]) == 1
         if limit > 0:
             if isinstance(entry.get("chart"), dict):
-                parts.append(_chart(tally, entry["chart"], limit))
-            parts.append(_table(tally, result, limit))
+                drawn = view.chart(entry["chart"])
+                tally.charts += bool(drawn)
+                parts.append(drawn)
+            if single and not sensitive_column(str(result["columns"][0])):  # the chat's one-number tile
+                tally.tables += 1
+                parts.append(view.kpi(result["columns"][0], result["rows"][0][0]))
+            else:
+                parts.append(_table(tally, result, limit))
         else:
             tally.hidden += 1
     if sql and entry.get("sql"):
@@ -241,9 +228,24 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
     return "".join(parts) + "</div>"
 
 
+class _ChatDraw(wiki_share._Draw):
+    """The note drawer with the chat's view: an app block of an answer gets that answer's rows when asked."""
+
+    def __init__(self, project, view, prefs: dict | None = None):
+        super().__init__(project, "", set(), prefs, view)
+        self.app_data = None
+        view_fence = view.fence
+        view.fence = lambda lang, text, top=True, **kw: view_fence(lang, text, top, apps_data=self.app_data)
+
+
 def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
-          today: dt.date | None = None, keywords_mode: str = "auto") -> wiki_share.Built:
-    """The file of the conversation `cid` (`chats.ChatError` 404 when it is not one of this project's)."""
+          today: dt.date | None = None, apps: bool = True, data: bool = False, photos: bool = True,
+          shots: dict | None = None, turns: tuple[int, int] | None = None, keywords_mode: str = "auto") -> wiki_share.Built:
+    """The file of the conversation `cid` (`chats.ChatError` 404 when it is not one of this project's).
+    `apps`: web apps run in the file (else a box says they were left out); `data`: the rows of an answer go
+    into its apps as a masked read-only copy; `photos`: the pictures sent with questions are embedded;
+    `shots`: page -> PNG for a page that runs no script (a PDF), see `faithful.View`; `turns`: [first, last]
+    1-based, for one answer or the start through one. `keywords_mode`: the keyword marks, as the screen draws them."""
     if type(rows) is not int or not 0 <= rows <= MAX_ROWS:
         raise ShareError(f"표 행 수는 0~{MAX_ROWS} 사이입니다.", 400, "bad_request")
     store = chats.ChatStore(project)
@@ -253,29 +255,49 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
     entries = store.entries(cid)
     if not entries:
         raise ShareError("공유할 내용이 없는 대화입니다.", 409, "empty")
+    numbered = list(enumerate(entries, 1))
+    if turns is not None:
+        numbered = [(n, e) for n, e in numbered if turns[0] <= n <= turns[1]]
+        if not numbered:
+            raise ShareError("그 답을 찾을 수 없습니다.", 404, "not_found")
     tally = _Tally()
-    draw = wiki_share._Draw(project, "", set(), {"mode": keywords_mode})  # keyword marks as the screen draws them
+    view = faithful.View(apps=bool(apps), shots=shots, mask=tally.text)
+    draw = _ChatDraw(project, view, {"mode": keywords_mode})  # keyword marks as the screen draws them
     title = tally.text(keywords.strip(node["title"]))
     budget = relpics.Budget()  # thumbnails as data addresses, capped per picture, per answer and per file
-    body = "".join(_turn(draw, tally, n, relpics.embedded(project, cid, entry, budget), sql, rows)
-                   for n, entry in enumerate(entries, 1))
+    body = "".join(_turn(draw, tally, n, relpics.embedded(project, cid, entry, budget), sql, rows, store, cid, photos, data)
+                   for n, entry in numbered)
     tally.masks += draw.counts["masks"]
+    tally.diagrams = draw.counts["diagrams"] + view.counts["diagrams"]
+    day = (today or dt.date.today()).isoformat()
+    banner = ""
+    if view.counts["apps_running"]:
+        banner = ('<div class="callout warn"><p class="head">이 파일에는 AI가 만든 앱이 들어 있습니다</p>'
+                  "<p>앱은 이 페이지 안의 격리된 칸에서 실행됩니다. 네트워크·저장소·새 창·페이지 이동은 막혀 있습니다. "
+                  "각 앱 아래 코드 보기로 코드를 볼 수 있습니다.</p></div>")
     inner = (f"<h1>{_escape(title)}</h1>"
-             f'<p class="meta">질문 {len(entries)}개</p>{body}'
-             f'<p class="foot">askdb에서 내보낸 대화 · {(today or dt.date.today()).isoformat()}</p>')
+             f'<p class="meta">질문 {len(numbered)}개</p>{banner}{body}'
+             f'<p class="foot">askdb에서 내보낸 대화 · {day}</p>')
     check(inner)
-    data = ('<!doctype html>\n<html lang="ko">\n<head>\n<meta charset="utf-8">\n'
-            f'<meta http-equiv="Content-Security-Policy" content="{wiki_share.CSP}">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            '<meta name="referrer" content="no-referrer">\n<meta name="robots" content="noindex">\n'
-            f"<title>{html.escape(title)}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n"
-            f"{inner}\n</body>\n</html>\n").encode("utf-8", "replace")
-    if len(data) > MAX_FILE:
+    data_bytes = ('<!doctype html>\n<html lang="ko">\n<head>\n<meta charset="utf-8">\n'
+                  f"{view.metas()}"
+                  '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+                  '<meta name="referrer" content="no-referrer">\n<meta name="robots" content="noindex">\n'
+                  f"<title>{html.escape(title)}</title>\n<style>{STYLE}{faithful.css(title, day)}</style>\n</head>\n<body>\n"
+                  f"{inner}\n{view.script()}</body>\n</html>\n").encode("utf-8", "replace")
+    if len(data_bytes) > MAX_FILE:
         raise ShareError(TOO_BIG, 413, "too_large")
-    report = {"title": title, "turns": len(entries), "tables": tally.tables, "rows": tally.rows, "cut": tally.cut,
+    counts = view.counts
+    report = {"title": title, "turns": len(numbered), "tables": tally.tables, "rows": tally.rows, "cut": tally.cut,
               "tables_off": tally.hidden, "charts": tally.charts, "sql": tally.sql, "sql_on": bool(sql),
               "masks": tally.masks, "secret_columns": tally.columns, "photos": tally.photos,
-              "diagrams": tally.diagrams,
-              "bytes": len(data), "large": len(data) > LARGE_FILE, "limit": rows,
-              "sha256": hashlib.sha256(data).hexdigest()}
-    return wiki_share.Built(data, wiki.file_name(title) + ".html", report, source_sha(entries))
+              "photos_in": counts["pictures"], "diagrams": tally.diagrams,
+              "diagrams_failed": draw.counts["diagrams_failed"] + counts["diagrams_failed"],
+              "svgs": counts["svgs"], "kpis": counts["kpis"], "apps": counts["apps"],
+              "apps_running": counts["apps_running"], "apps_shot": counts["apps_shot"],
+              "apps_boxed": counts["apps_boxed"], "apps_data": counts["apps_data"],
+              "apps_on": bool(apps), "data_on": bool(data), "photos_on": bool(photos),
+              "policy": view.header_policy(),
+              "bytes": len(data_bytes), "large": len(data_bytes) > LARGE_FILE, "limit": rows,
+              "sha256": hashlib.sha256(data_bytes).hexdigest()}
+    return wiki_share.Built(data_bytes, wiki.file_name(title) + ".html", report, source_sha(entries))

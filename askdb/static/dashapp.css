@@ -1,0 +1,56 @@
+/* 대시보드의 웹 앱 카드 (dashapp.js, design-dashboard-tree §5): a placeholder until 실행, then the run frame fills the
+   card's body, so the app gets the grid cell's real size. Prefix dap-. No inline style. */
+.dc-card.t-app .dc-body{display:flex;flex-direction:column;overflow:hidden}
+.dap{flex:1;display:flex;flex-direction:column;gap:var(--sp-2);min-height:0}
+.dap-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.dap-chip{flex:none}
+.dap-stage{flex:1;display:flex;flex-direction:column;min-height:120px}
+.dc-card.t-app.h1 .dc-body,.dc-card.t-app.h2 .dc-body{overflow:auto}
+/* The page inside is the document's own: white in both themes. */
+.dap-stage>iframe{display:block;flex:1;width:100%;height:100%;min-height:0;border:1px solid var(--line);border-radius:var(--r-2);background:#fff;color-scheme:light}
+.dap-idle{display:flex;flex-direction:column;gap:var(--sp-1);min-height:0;overflow:auto}
+.dap-desc,.dap-data{margin:0;font:var(--f-ui);color:var(--ink);overflow-wrap:anywhere}
+.dap-desc:empty,.dap-data:empty{display:none}
+.dap-data{font:var(--f-meta);color:var(--ink2)}
+.dap-note{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;font:var(--f-meta);color:var(--ink2)}
+.dap-stuck,.dap-warn{display:flex;align-items:center;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);font:var(--f-meta);color:var(--ink);background:var(--warn-soft)}
+.dap-stuck[hidden],.dap-warn[hidden],.dap-log[hidden],.dap-source[hidden]{display:none}
+.dap-log{flex:none;font:var(--f-meta)}
+.dap-log-head,.dap-log-more{margin:0;color:var(--ink2)}
+.dap-log-head{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dap-log-lines{margin:var(--sp-1) 0 0;padding-left:1.6em;max-height:6em;overflow:auto;font:var(--f-code);overflow-wrap:anywhere}
+.dap-log-error{color:var(--crit)}
+.dap-print{display:none}
+/* 큰 창으로: the body in the top layer */
+.dap.dap-big{position:fixed;inset:3vh 3vw;width:auto;height:auto;max-width:none;max-height:none;margin:0;padding:var(--sp-3);z-index:var(--z-panel);background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:var(--r-3);box-shadow:var(--e-3)}
+.dap.dap-big::backdrop{background:var(--scrim)}
+@media (max-width:600px){.dap.dap-big{inset:0;border-radius:0}}
+/* dialogs */
+.dap-warnings{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none;font:var(--f-meta);color:var(--warn)}
+.dap-warnings li{display:flex;align-items:center;gap:var(--sp-2)}
+.dap-preview-label{margin:var(--sp-2) 0 0;font:var(--f-meta);color:var(--ink2)}
+.dap-preview{height:260px;border:1px solid var(--line);border-radius:var(--r-2);overflow:hidden}
+.dap-preview>iframe{display:block;width:100%;height:100%;border:0;background:#fff;color-scheme:light}
+.dap-check{display:flex;flex-direction:column;gap:var(--sp-2)}
+.dap-check:empty{display:none}
+.dap-diff{max-height:320px;overflow:auto}
+.dap-ai-result{display:flex;flex-direction:column;gap:var(--sp-2)}
+.dap-versions{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.dap-version{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2) 0;border-top:1px solid var(--line)}
+.dap-version-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font:var(--f-meta)}
+.dap-version-at{font-variant-numeric:tabular-nums}
+.dap-version-size{color:var(--ink2)}
+.dap-version-acts{display:flex;gap:var(--sp-2);margin-left:auto}
+.dap-version-note{margin:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.dap-pick{display:flex;flex-direction:column;border:0;margin:0;padding:0}
+/* edit mode: 44 px targets */
+.editing .dc-card.t-app .btn{min-height:44px}
+/* Print: a running app prints as it is (its frame is its picture, kept whole on one page); one that is not running
+   prints its name and where its screen goes in (the PDF export). Never its code. */
+@media print{
+  .dap-bar .btn,.dap-stuck,.dap-log,.dap-note,.dap-source{display:none!important}
+  .dap.dap-on .dap-stage{break-inside:avoid;min-height:240px}
+  .dap.dap-on .dap-stage>iframe{min-height:240px}
+  .dap:not(.dap-on) .dap-stage,.dap:not(.dap-on) .dap-bar{display:none!important}
+  .dap:not(.dap-on) .dap-print{display:block;margin:0;padding:var(--sp-3);border:1px dashed var(--line);border-radius:var(--r-2);font:var(--f-meta);color:var(--ink2)}
+}

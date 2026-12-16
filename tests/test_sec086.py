@@ -28,6 +28,7 @@ def test_a_resident_number_split_by_a_mark_is_hidden_in_the_shared_file():
 
     class Draw:
         counts = {"masks": 0}
+        view = None
 
         def blocks(self, found):
             return "".join(block.get("text", "") for block in found if isinstance(block, dict))

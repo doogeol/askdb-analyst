@@ -1,5 +1,6 @@
 """The dashboard as files (design-ask-dashboard §B6): workbook, presentation, page."""
 import io
+import re
 import zipfile
 
 from pptx import Presentation
@@ -28,8 +29,9 @@ def test_three_files_hold_the_numbers_the_time_and_no_sql(project):
     at = boardfiles.time_text(boardfiles.data_time(shown))
     page = boardfiles.to_html(shown, "주간 <매출>", ["자료가 3일 전 것입니다"])
     assert at in page and "자료가 3일 전 것입니다" in page and "&lt;b&gt;매출" in page and "<b>매출" not in page
-    assert "drawChart(document.getElementById(\"c1\")" in page and "default-src 'none'" in page
-    assert dashboard.FAILED in page and "FROM sales" not in page and "http://" not in page.split("<script>")[0]
+    assert 'class="fx-chart-svg"' in page and "drawChart" not in page and "default-src &#x27;none&#x27;" in page
+    assert dashboard.FAILED in page and "FROM sales" not in page and "<script" not in page
+    assert not re.search(r'(?:src|href)="https?:', page)
     book = text_of(boardfiles.to_xlsx(shown, "대시보드"))
     assert at in book and dashboard.FAILED in book and "FROM sales" not in book and "<f>" not in book
     deck = boardfiles.to_pptx(shown, "대시보드", "shop")

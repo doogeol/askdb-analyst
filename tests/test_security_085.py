@@ -74,6 +74,23 @@ def test_a_signed_in_pc_cannot_make_the_changes_only_this_pc_may_make(tmp_path):
         assert c.get("/api/settings").status_code == 200, "reading stays open to a signed-in PC"
 
 
+def test_only_this_pc_agrees_that_an_app_runs(tmp_path):
+    app = web.create_app(tmp_path / "ws", PORT, TOKEN, lan=(lan := gate()))
+    card = "/api/projects/shop/dash/b/x/cards/y/app/consent"
+    note = "/api/projects/shop/wiki/apps/consent"
+    with TestClient(app, base_url=LAN) as c:
+        enter(c)
+        for method, path in (("POST", card), ("DELETE", card), ("POST", note)):
+            reply = c.request(method, path, json={}, headers={"Origin": LAN})
+            assert reply.status_code == 403 and reply.json()["code"] == "from_here_only", (method, path)
+    local = f"http://127.0.0.1:{PORT}"
+    with TestClient(web.create_app(tmp_path / "ws", PORT, TOKEN, lan=lan), base_url=local) as c:
+        c.cookies.set(f"askdb_{PORT}", TOKEN)
+        for method, path in (("POST", card), ("DELETE", card), ("POST", note)):
+            reply = c.request(method, path, json={}, headers={"Origin": local})
+            assert reply.json().get("code") != "from_here_only", (method, path)  # it reaches the route
+
+
 def test_with_every_adapter_open_a_request_arriving_on_another_address_is_refused(tmp_path):
     app = web.create_app(tmp_path / "ws", PORT, TOKEN, lan=gate())
     # The client writes an allowed Host, but the connection reached a public address of this PC.

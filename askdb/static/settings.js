@@ -9,6 +9,7 @@ import { searchCard } from "./searchsettings.js";
 import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
 import { wikiCard } from "./wikisettings.js";
 import { liveCard } from "./livesettings.js";
+import { WORDS, levelOr } from "./visuals.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
@@ -48,7 +49,7 @@ const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
 let shares, access, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox;
-let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
+let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
@@ -58,6 +59,7 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["catalog", "그림과 표", "동기화할 때 문서 속 그림과 표를 목록으로 만들어 검색과 답에 씁니다."],
   ["wiki", "위키", "위키 노트에 관한 설정입니다. 이 PC에만 저장됩니다."],
   ["conversation", "긴 대화", "긴 대화와 긴 답을 다루는 방법입니다."],
+  ["talk", "시각화", "질문 창의 답에 표·차트·다이어그램을 함께 넣을지 정합니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["live", "실시간 웹", "질문할 때 웹사이트를 지금 읽는 양의 상한입니다."],
@@ -85,7 +87,7 @@ export function init(given) {
     secs[id] = { card, heading, lead, el: h("section", { class: "set-sec", id: `set-${id}`, "aria-labelledby": `set-${id}-h` },
       heading, lead, card) };
   }
-  ({ ai, answers, tools, screen, project: projectCard, backup: backupCard, storage: storageEl } = Object.fromEntries(
+  ({ ai, answers, talk, tools, screen, project: projectCard, backup: backupCard, storage: storageEl } = Object.fromEntries(
     Object.entries(secs).map(([id, { card }]) => [id, card])));
   secs.backup.el.hidden = true;
   buildMore(secs.more.card);
@@ -312,7 +314,7 @@ const windowProblem = () => (draft && Object.values(windowsBody()).some((n) => !
 // What both ways of saving send besides the connection.
 const savedBody = () => {
   const windows = windowsBody();
-  return { cite: draft.cite, followups: draft.followups, ...answerKeys(), length: lengthBody(draft.length),
+  return { cite: draft.cite, followups: draft.followups, visuals: draft.visuals, ...answerKeys(), length: lengthBody(draft.length),
     ...(Object.keys(windows).length ? { context_windows: windows } : {}) };
 };
 const lengthProblem = () => {
@@ -324,12 +326,14 @@ const lengthProblem = () => {
   }
   return "";
 };
+const savedVisuals = () => levelOr(data.settings.visuals);
 
 function ensureDraft() {
   if (draft || !data) return;
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
     answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit(),
-    length: savedLength(), windows: {} };
+    length: savedLength(), windows: {},
+    visuals: savedVisuals() };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
@@ -370,7 +374,8 @@ const connectionDirty = () => draft.backend !== savedBackend() || draft.models[d
   || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
   || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit()
-  || lengthDirty() || windowsDirty();
+  || lengthDirty() || windowsDirty()
+  || draft.visuals !== savedVisuals();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
@@ -435,6 +440,7 @@ function paintAi() {
       : [h("p", { class: "help" }, "이 컴퓨터에서 쓸 수 있는 연결을 찾는 중입니다."), skeleton()]);
     fill(answers, skeleton());
     fill(secs.conversation.card, skeleton());
+    fill(talk, skeleton());
     paintBar();
     return;
   }
@@ -453,6 +459,7 @@ function paintAi() {
   paintTest();
   paintAnswers();
   paintConversation();
+  paintTalk();
   paintFooter();
 }
 
@@ -972,6 +979,27 @@ function paintConversation() {
     custom,
     h("p", { class: "help" }, "제한 없음으로 두어도 모델이 한 번에 읽을 수 있는 양(모델 한도)은 정해져 있습니다. 대화가 그보다 길어지면 앞부분 대화를 자동으로 요약해 이어가고, 원래 대화는 그대로 남습니다. 모델마다의 한도는 AI 연결에서 보고 직접 입력할 수 있습니다."),
     problem);
+}
+
+// 시각화 기본 포함 (askdb/visuals.py): saved with the same bar. A conversation may choose its own in the question
+// window (the 시각화 chip beside 범위).
+const VISUAL_HELP = { always: "내용이 있는 답에는 표·차트·다이어그램을 늘 함께 넣도록 AI에게 요청합니다.",
+  auto: "그림이 도움이 될 때만 AI가 골라 넣습니다.", off: "그림은 질문에서 요청할 때만 넣습니다." };
+function paintTalk() {
+  if (!data || !draft) return;
+  if (talk.contains(document.activeElement) && document.activeElement.name === "visuals") return;  // the radios repaint themselves
+  fill(talk,
+    segment("visuals", "시각화 기본 포함", [["off", WORDS.off], ["auto", WORDS.auto], ["always", WORDS.always]], draft.visuals,
+      (next) => { draft.visuals = next; saveError = null; paintTalkHelp(); paintFooter(); }, null),
+    h("p", { class: "help", id: "visuals-help" }, VISUAL_HELP[draft.visuals]),
+    h("details", null, summary("자세히"),
+      h("p", { class: "help" }, "항상: 조회 결과는 표로, 수치의 비교·추이·구성은 차트로, 절차·흐름·주고받는 메시지는 다이어그램(흐름도·시퀀스·상태)으로 보이도록 짧은 안내를 질문에 붙입니다. 결과 표가 차트에 맞으면 표 아래에 차트를 바로 그립니다(AI를 다시 부르지 않습니다)."),
+      h("p", { class: "help" }, "자동: 그림이 도움이 될 때만 넣도록 안내하고, 표 아래에는 '차트로 보기'만 보입니다. 끔: 안내를 붙이지 않습니다."),
+      h("p", { class: "help" }, "AI가 안내를 따르는지는 모델마다 다릅니다. 답의 근거에 '시각화 안내: 항상'처럼 어떤 안내가 붙었는지 보입니다.")));
+}
+function paintTalkHelp() {
+  const help = talk.querySelector("#visuals-help");
+  if (help) help.textContent = VISUAL_HELP[draft.visuals];
 }
 
 // --- the direct connection: address, key, models ------------------------------------------------

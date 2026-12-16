@@ -33,7 +33,7 @@ import anthropic
 import duckdb
 
 from . import scoped, timing
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, netconf, osdep, shellfind, textmode, vault, winshim
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, netconf, osdep, shellfind, textmode, vault, visuals, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
@@ -98,7 +98,7 @@ def defaults() -> dict:
     return {"version": 2, "backend": None, "connections": {}, "features": connections.check_features({}), "runs": connections.check_runs(None),
             "legacy_connection": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "semantic": True, "semantic_auto": "sync",
+            "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "semantic": True, "semantic_auto": "sync",
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
             "answer_limit": None, "length": longctx.load(None), "context_windows": {},
@@ -286,6 +286,7 @@ def validate(data: dict) -> dict:
     out["proofs"] = [check_proof(p) for p in proofs][-KEEP_PROOFS:]
     out["cite"] = check_cite(data.get("cite", True))
     out["followups"] = check_followups(data.get("followups", True))
+    out["visuals"] = visuals.check_level(data.get("visuals", visuals.DEFAULT))
     out["semantic"] = check_semantic(data.get("semantic", True))
     out["semantic_auto"] = check_semantic_auto(data.get("semantic_auto", "sync"))
     out["semantic_device"] = check_semantic_device(data.get("semantic_device", "auto"))
@@ -347,6 +348,8 @@ def load_settings() -> tuple[dict, str | None]:
         out["cite"] = check_cite(data.get("cite", True))  # a 0.7.0 file has none: on
     with contextlib.suppress(ValueError):
         out["followups"] = check_followups(data.get("followups", True))
+    with contextlib.suppress(ValueError):
+        out["visuals"] = visuals.check_level(data.get("visuals", visuals.DEFAULT))  # older files: 항상
     with contextlib.suppress(ValueError):
         out["semantic"] = check_semantic(data.get("semantic", True))  # files before 0.8.1 have none: on
     with contextlib.suppress(ValueError):
@@ -463,6 +466,8 @@ def _update_settings(changes: dict) -> None:
         merged["cite"] = changes["cite"]
     if "followups" in changes:
         merged["followups"] = changes["followups"]
+    if "visuals" in changes:
+        merged["visuals"] = changes["visuals"]
     if "semantic" in changes:
         merged["semantic"] = changes["semantic"]
     if "semantic_auto" in changes:
@@ -1467,7 +1472,8 @@ async def overview(refresh: bool = False) -> dict:
                          "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
                          "answer_limit": settings["answer_limit"],
                          "length": longctx.shown(settings["length"]),
-                         "context_windows": settings["context_windows"]},
+                         "context_windows": settings["context_windows"],
+                         "visuals": settings["visuals"]},
             "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}

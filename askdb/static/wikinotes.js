@@ -3,6 +3,7 @@
 // nodes (the body through markdown.js), and only the title and the folder can be changed here.
 import { h, icon, fill, btn, num, summary, toast } from "./ui.js";
 import { renderText } from "./markdown.js";
+import { hooks as faithfulHooks } from "./wikiapps.js";
 
 const AI = "아직 만들지 않았습니다. 초안으로 만들어지며, 조회 결과에서 온 값이 들어 있을 수 있습니다. 읽어 보고 만드세요.";
 const DROPPED = '문서 제안은 질문에서 문서를 만들어 달라고 할 때만 보여 줍니다. 예: "환불 처리 문서 작성해줘"';
@@ -157,8 +158,10 @@ function preview(root, note, id) {
   const fill_ = () => {
     if (shown.childElementCount) return;
     shown.append(...[renderText(note.body, {
-      codeBlock: code, table: (align, head, rows) => context.table(align, head, rows, `${id}-table-${blocks++}`),
-      htmlPreview: (text) => code(text, { lang: "html" }), deck: (text) => code(text),
+      // an app as its placeholder (it runs once the note is in the wiki), SVG, charts and KPI tiles drawn (wikiapps.js)
+      ...faithfulHooks(context.app, { mode: "proposal", plain: code }),
+      table: (align, head, rows) => context.table(align, head, rows, `${id}-table-${blocks++}`),
+      deck: (text) => code(text),
       openExternal: context.app.openExternal,
     })].flat().filter(Boolean));
   };

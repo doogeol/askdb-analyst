@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 
 import pytest
 
-from askdb import chat_share, chats, share, web, wiki_share
+from askdb import chat_share, chats, faithful, share, web, wiki_share
 from askdb.chats import ChatStore
 from tests.test_share_link import API, client, get, only_here, path_of, switch_on, project  # noqa: F401
 
@@ -56,7 +56,10 @@ def test_the_file_masks_escapes_and_leaves_out(project):
                  "NOTE-X", "a.png", "<script", "<b>x</b>", "<2월>", "분기 <보고>"):
         assert gone not in text, gone
     assert "&lt;2월&gt;" in text and "분기 &lt;보고&gt;" in text and "graph TD" in text and "<svg" in text
-    assert f'content="{wiki_share.CSP}"' in text and "<script" not in text.lower() and "style=" not in text
+    # no app in it: the one policy of a page without a script (faithful.View), and no script at all
+    assert text.count('http-equiv="Content-Security-Policy"') == 1 and faithful.View().metas() in text
+    assert built.report["policy"] == faithful.View().header_policy() and "script-src 'none'" in built.report["policy"]
+    assert "<script" not in text.lower() and "style=" not in text
     found = Tags(built.data)
     assert set(found.tags) <= chat_share.TAGS | {"html", "head", "meta", "title", "style", "body"}
     assert not [a for a in found.attrs if a[1].startswith("on") or a[1] in ("style", "src")]
@@ -70,7 +73,7 @@ def test_options_sql_and_rows(project):
     cid = chat(project)
     plain = chat_share.build(project, cid, False, 0)
     text = plain.data.decode()
-    assert "select 1" not in text and "<table" not in text and "<svg" not in text
+    assert "select 1" not in text and "<table" not in text and 'class="chart"' not in text  # the diagram stays
     assert plain.report["tables_off"] == 1 and plain.report["sql"] == 0
     assert "<table" in chat_share.build(project, cid, False, 1000).data.decode()
     for bad in (-1, 1001, True, "5", 1.5):
@@ -105,7 +108,7 @@ def test_the_checker_fails_closed():
                 '<img src="https://x/y.png">', '<svg><use href="#a"/></svg>', '<p class="evil">a</p>'):
         with pytest.raises(chat_share.ShareError):
             chat_share.check(bad)
-    chat_share.check('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9" role="img" aria-label="a"><rect class="b s1" x="1" y="1" width="1" height="1"/></svg>')
+    chat_share.check(faithful.chart({"type": "bar", "x": ["a", "b"], "series": [{"name": "n", "values": [1, 2]}]}))
 
 
 def test_links_to_a_chat(project):

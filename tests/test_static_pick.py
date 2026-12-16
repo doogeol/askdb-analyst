@@ -29,6 +29,9 @@ NOT_A_LOCAL_PATH = {
     ("settings.js", '("base_url"'): "the AI server's web address (its API path is a URL, not a file)",
     ("sources.js", "...attrs })"): "the helper that makes the add dialog's boxes: its uses are checked one by one",
     ("picker.js", "`${id}-name`"): "the file name inside askdb's own browser (the folder is chosen above it)",
+    ("dashobj.js", 'id: "op-new-title"'): "the name of a new dashboard (its folder is a dashboard folder, not the disk's)",
+    ("dashobj.js", 'id: "op-name"'): "a card's name",
+    ("dashtree.js", '"dt-fname"'): "the name of a new dashboard folder (the dashboard tree's own)",
 }
 WIRED_INSIDE = {("data.js", "folderField"), ("picker.js", "pathField")}  # the field builders themselves
 

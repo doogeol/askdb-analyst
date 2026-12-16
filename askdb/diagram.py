@@ -1,5 +1,6 @@
 """Diagrams of the wiki (design wiki more §6): a subset of the Mermaid flowchart and sequence
-syntax, drawn as SVG by own code. Pure, no I/O; every loop is bounded by the caps.
+syntax, read here; `diagram_svg` draws it (and askdb's own ```diagram spec, and a few more Mermaid
+kinds) in one editorial look. Pure, no I/O; every loop is bounded by the caps.
 
 The source is data: every label is escaped, and the drawing must pass `svg.safe` or it is refused.
 """
@@ -10,21 +11,11 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
-from . import svg
-
 MAX_SOURCE, MAX_LABEL, MAX_NODES, MAX_EDGES, MAX_PARTICIPANTS, MAX_MESSAGES = 20_000, 200, 200, 400, 60, 300
 MAX_DUMMIES = 1500
 FONT, LINE, PAD, WRAP = 14, 18, 12, 16 * 14
-FAMILY = "system-ui, -apple-system, Segoe UI, Malgun Gothic, Apple SD Gothic Neo, sans-serif"
-PALETTES = {
-    "light": {"node": "#ffffff", "edge": "#5f5b55", "text": "#1f1d1a", "border": "#8a857d", "soft": "#f1efea",
-              "note": "#fdf3d7"},
-    "dark": {"node": "#26241f", "edge": "#b8b3aa", "text": "#eeebe5", "border": "#8f8a82", "soft": "#1d1b18",
-             "note": "#3a3320"},
-}
-OTHER_KINDS = {"gantt", "classdiagram", "statediagram", "statediagram-v2", "erdiagram", "journey", "pie",
-               "mindmap", "timeline", "gitgraph", "quadrantchart", "requirementdiagram", "c4context",
-               "xychart-beta", "sankey-beta", "block-beta"}
+OTHER_KINDS = {"gantt", "classdiagram", "journey", "pie", "mindmap", "gitgraph", "quadrantchart",
+               "requirementdiagram", "c4context", "xychart-beta", "sankey-beta", "block-beta"}
 UNSUPPORTED = "이 종류의 다이어그램은 아직 그리지 못합니다. 코드는 그대로 둡니다."
 
 
@@ -81,32 +72,6 @@ def n(value: float) -> str:
     return f"{value:.1f}".removesuffix(".0")
 
 
-def words(lines: list[str], x: float, y: float, fill: str, anchor: str = "middle", bold: bool = False) -> str:
-    """Lines of text centred on `y`."""
-    top = y - (len(lines) - 1) * LINE / 2 + FONT * 0.36
-    weight = ' font-weight="600"' if bold else ""
-    return "".join(f'<text x="{n(x)}" y="{n(top + i * LINE)}" fill="{fill}" text-anchor="{anchor}"{weight}>'
-                   f"{esc(line)}</text>" for i, line in enumerate(lines))
-
-
-def arrow(x: float, y: float, fx: float, fy: float, colour: str) -> str:
-    """A head at (x, y) of a line coming from (fx, fy)."""
-    d = math.hypot(x - fx, y - fy) or 1
-    ux, uy = (x - fx) / d, (y - fy) / d
-    points = [(x, y), (x - 9 * ux - 4.5 * uy, y - 9 * uy + 4.5 * ux), (x - 9 * ux + 4.5 * uy, y - 9 * uy - 4.5 * ux)]
-    return f'<polygon points="{" ".join(f"{n(a)},{n(b)}" for a, b in points)}" fill="{colour}"/>'
-
-
-def document(parts: list[str], left: float, top: float, right: float, bottom: float, name: str) -> Drawn:
-    width, height = math.ceil(right - left + 24), math.ceil(bottom - top + 24)
-    out = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-           f'viewBox="{n(left - 12)} {n(top - 12)} {width} {height}" font-family="{FAMILY}" font-size="{FONT}" '
-           f'role="img"><title>{esc(name[:MAX_LABEL])}</title>{"".join(parts)}</svg>')
-    if not svg.safe(out):   # fails closed
-        raise DiagramError(1, "이 다이어그램은 너무 커서 그리지 못합니다.", "too_big")
-    return Drawn(out, width, height)
-
-
 # --- flowchart: reading -------------------------------------------------------------------------
 
 @dataclass
@@ -131,10 +96,12 @@ class Edge:
     dashed: bool = False
     thick: bool = False
     head: bool = True
+    both: bool = False
 
 
 ID = re.compile(r"[^\s\[\](){}<>|;&\"'=.\-]+(?:[-.](?![-.>=])[^\s\[\](){}<>|;&\"'=.\-]+)*")
-SHAPES = (("[[", "]]", "sub"), ("((", "))", "circle"), ("{{", "}}", "box"), (">", "]", "box"), ("[", "]", "box"), ("(", ")", "round"), ("{", "}", "diamond"))
+# ([ ]) a stadium (a person or role), [( )] a cylinder (data): diagram_svg draws each by its role
+SHAPES = (("([", "])", "pill"), ("[(", ")]", "can"), ("[[", "]]", "sub"), ("((", "))", "circle"), ("{{", "}}", "box"), (">", "]", "box"), ("[", "]", "box"), ("(", ")", "round"), ("{", "}", "diamond"))
 # No two neighbouring quantifiers may take the same characters: a long run of spaces would make the match
 # take minutes (the closing arrow of `A -- words --> B` is found by `link`, not by one regex).
 LINK = re.compile(r"\s*(?:(<-->|-->|---|-\.->|==>|--x(?![^\s|])|--o(?![^\s|]))(?:\s*\|([^|]*)\|)?|(--|==|-\.)[ \t]+(?=\S))")
@@ -248,7 +215,7 @@ def read_flow(lines: list[tuple[int, str]]):
                     if len(edges) >= MAX_EDGES:
                         raise DiagramError(number, f"화살표는 {MAX_EDGES}개까지 그립니다.", "too_big")
                     edges.append(Edge(a, b, label, dashed="." in found.opening, thick=found.opening.startswith("="),
-                                      head=found.kind != "---"))
+                                      head=found.kind != "---", both=found.kind == "<-->"))
             previous = current
     if group is not None:
         raise DiagramError(lines[-1][0], "subgraph 를 닫는 end 가 없습니다.")
@@ -370,147 +337,34 @@ def arrange(nodes: dict, down: list):
     return every, layers, chains
 
 
-def border(node: Node, tx: float, ty: float) -> tuple[float, float]:
-    """Where the line from the node's middle to (tx, ty) leaves its shape."""
-    dx, dy = tx - node.x, ty - node.y
-    if not dx and not dy:
-        return node.x, node.y
-    hw, hh = node.w / 2, node.h / 2
-    if node.shape == "circle":
-        k = hw / math.hypot(dx, dy)
-    elif node.shape == "diamond":
-        k = 1 / (abs(dx) / hw + abs(dy) / hh)
-    else:
-        k = min(hw / abs(dx) if dx else math.inf, hh / abs(dy) if dy and hh else math.inf)
-    return node.x + dx * k, node.y + dy * k
-
-
-def curve(points: list) -> str:
-    out = [f"M{n(points[0][0])} {n(points[0][1])}"]
-    for (ax, ay), (bx, by), (cx, cy) in zip(points, points[1:], points[2:]):
-        first, second = math.hypot(bx - ax, by - ay) or 1, math.hypot(cx - bx, cy - by) or 1
-        r, s = min(14, first / 2) / first, min(14, second / 2) / second
-        out.append(f"L{n(bx - (bx - ax) * r)} {n(by - (by - ay) * r)} Q{n(bx)} {n(by)} "
-                   f"{n(bx + (cx - bx) * s)} {n(by + (cy - by) * s)}")
-    out.append(f"L{n(points[-1][0])} {n(points[-1][1])}")
-    return " ".join(out)
-
-
-def shape_of(node: Node, c: dict) -> str:
-    x, y, w, h = node.x, node.y, node.w, node.h
-    look = f'fill="{c["node"]}" stroke="{c["border"]}" stroke-width="1.5"'
-    if node.shape == "diamond":
-        points = f"{n(x)},{n(y - h / 2)} {n(x + w / 2)},{n(y)} {n(x)},{n(y + h / 2)} {n(x - w / 2)},{n(y)}"
-        return f'<polygon points="{points}" {look}/>'
-    if node.shape == "circle":
-        return f'<circle cx="{n(x)}" cy="{n(y)}" r="{n(w / 2)}" {look}/>'
-    radius = h / 2 if node.shape == "round" else 4
-    out = (f'<rect x="{n(x - w / 2)}" y="{n(y - h / 2)}" width="{n(w)}" height="{n(h)}" rx="{n(radius)}" '
-           f"{look}/>")
-    if node.shape == "sub":
-        for edge in (x - w / 2 + 7, x + w / 2 - 7):
-            out += (f'<line x1="{n(edge)}" y1="{n(y - h / 2)}" x2="{n(edge)}" y2="{n(y + h / 2)}" '
-                    f'stroke="{c["border"]}"/>')
-    return out
-
-
-def flowchart(lines: list, sideways: bool, c: dict, name: str) -> Drawn:
-    nodes, edges, groups = read_flow(lines)
-    for node in nodes.values():
-        size(node)
-        if sideways:   # laid out downwards, then turned
-            node.w, node.h = node.h, node.w
-    down = layers_of(nodes, edges)
-    every, layers, chains = arrange(nodes, down)
-    labelled = 24 if any(e.label for e in edges) else 0
-    widest = max((width_of(e.label) for e in edges if e.label), default=0) if sideways else 0
-    gap = 48 + max(labelled, min(widest, WRAP)) + (28 if groups else 0)
-    top = 0.0
-    for layer in layers:
-        tall = max(every[key].h for key in layer) if layer else 0
-        for key in layer:
-            every[key].y = top + tall / 2
-        top += tall + gap
-    if sideways:
-        for node in every.values():
-            node.x, node.y, node.w, node.h = node.y, node.x, node.h, node.w
-    boxes, lines_out, shapes, labels = [], [], [], []
-    xs = [v for node in every.values() for v in (node.x - node.w / 2, node.x + node.w / 2)]
-    ys = [v for node in every.values() for v in (node.y - node.h / 2, node.y + node.h / 2)]
-    for i, title in enumerate(groups):
-        members = [node for node in nodes.values() if node.group == i]
-        if not members:
-            continue
-        left = min(m.x - m.w / 2 for m in members) - 14
-        right = max(m.x + m.w / 2 for m in members) + 14
-        upper = min(m.y - m.h / 2 for m in members) - 28
-        lower = max(m.y + m.h / 2 for m in members) + 14
-        right = max(right, left + width_of(title) + 2 * PAD)
-        boxes.append(f'<rect x="{n(left)}" y="{n(upper)}" width="{n(right - left)}" height="{n(lower - upper)}" '
-                     f'rx="8" fill="{c["soft"]}" stroke="{c["border"]}" stroke-dasharray="4 4"/>'
-                     + words([title], left + PAD, upper + 14, c["text"], "start", True))
-        xs += [left, right]
-        ys += [upper, lower]
-    pairs = {(e.a, e.b) for e in edges}
-    turned = {i for a, b, i in down if a != edges[i].a}
-    for i, edge in enumerate(edges):
-        look = f'fill="none" stroke="{c["edge"]}" stroke-width="{3 if edge.thick else 1.5}"'
-        look += ' stroke-dasharray="5 4"' if edge.dashed else ""
-        if edge.a == edge.b:
-            node = nodes[edge.a]
-            x, y = node.x + node.w / 2, node.y
-            points = [(x - 4, y - 8), (x + 26, y - 14), (x + 26, y + 14), (x - 4, y + 8)]
-            xs.append(x + 30 + width_of(edge.label))
-        else:
-            chain = chains[i][::-1] if i in turned else chains[i]
-            middle = [(every[k].x, every[k].y) for k in chain[1:-1]]
-            a, b = nodes[edge.a], nodes[edge.b]
-            points = [(a.x, a.y), *middle, (b.x, b.y)]
-            if (edge.b, edge.a) in pairs:   # two ways between the same two: side by side
-                dx, dy = b.x - a.x, b.y - a.y
-                d = math.hypot(dx, dy) or 1
-                points = [(x - dy / d * 8, y + dx / d * 8) for x, y in points]
-            points[0] = border(a, *points[1])
-            points[-1] = border(b, *points[-2])
-        lines_out.append(f'<path d="{curve(points)}" {look}/>')
-        if edge.head:
-            lines_out.append(arrow(*points[-1], *points[-2], c["edge"]))
-        if edge.label:
-            half = len(points) // 2
-            (ax, ay), (bx, by) = points[half - 1], points[half]
-            x, y = (ax + bx) / 2, (ay + by) / 2
-            if edge.a == edge.b:
-                x, y = points[1][0] + width_of(edge.label) / 2 + 4, nodes[edge.a].y
-            parts = wrap(edge.label)
-            w, h = max(width_of(p) for p in parts) + 8, len(parts) * LINE
-            labels.append(f'<rect x="{n(x - w / 2)}" y="{n(y - h / 2)}" width="{n(w)}" height="{n(h)}" rx="3" '
-                          f'fill="{c["node"]}"/>' + words(parts, x, y, c["text"]))
-            xs += [x - w / 2, x + w / 2]
-    for node in nodes.values():
-        shapes.append(shape_of(node, c) + words(node.lines, node.x, node.y, c["text"]))
-    return document([*boxes, *lines_out, *shapes, *labels], min(xs), min(ys), max(xs), max(ys), name)
-
-
 # --- sequence ------------------------------------------------------------------------------------
 
-# Read by hand, not by one regex: `\s*[+-]?\s*([^:]+?)\s*` took minutes on a line of spaces.
-ARROW = re.compile(r"-->>|->>|--x|-x|-->|->")
+# Read by hand, not by one regex: `\s*[+-]?\s*([^:]+?)\s*` took minutes on a line of spaces. ARROW is a flat
+# list of literals (no nested repeat, nothing to backtrack into); a longer arrow comes before its prefix.
+ARROW = re.compile(r"<<-->>|<<->>|-->>|->>|--x|-x|--\)|-\)|-->|->")
 NOTE = re.compile(r"note\s+(over|left of|right of)\s(.*)", re.IGNORECASE | re.DOTALL)
 
 
 def message_of(text: str) -> tuple[str, str, str, str] | None:
-    """(from, arrow, to, words) of `A ->> B: words`, or None."""
+    """(from, arrow, to, words) of `A ->> B: words`, or None; `+`/`-` before `to` is read by `shorthand_of`."""
+    found = shorthand_of(text)
+    return found[:4] if found else None
+
+
+def shorthand_of(text: str) -> tuple[str, str, str, str, str] | None:
+    """(from, arrow, to, words, sign) of `A ->>+ B: words`; sign "+" activates `to`, "-" ends `from`'s activation."""
     arrow_at = ARROW.search(text, 1)
     if not arrow_at:
         return None
     rest = text[arrow_at.end():]
     target, colon, said = rest.partition(":")
     target = target.strip()
+    sign = ""
     if target[:1] in ("+", "-"):
-        target = target[1:].strip()
+        sign, target = target[0], target[1:].strip()
     if not colon or not target:
         return None
-    return text[:arrow_at.start()].strip(), arrow_at[0], target, said.strip()
+    return text[:arrow_at.start()].strip(), arrow_at[0], target, said.strip(), sign
 
 
 def note_of(text: str) -> tuple[str, str, str] | None:
@@ -521,13 +375,19 @@ def note_of(text: str) -> tuple[str, str, str] | None:
     if not colon or not names.strip():
         return None
     return found[1], names.strip(), said.strip()
-FRAMES = {"loop": "반복", "alt": "조건", "opt": "선택", "par": "동시"}
+FRAMES = {"loop": "반복", "alt": "조건", "opt": "선택", "par": "동시", "critical": "필수", "break": "중단", "rect": ""}
+DIVIDERS = ("else", "and", "option")
 
 
 def read_sequence(lines: list):
+    """(who, items): who maps a participant to its name; items, in order:
+    ("message", from, to, arrow, words, sign) · ("note", where, names, words) · ("open", frame, words) ·
+    ("else", "", words) · ("end",) · ("activate", who) · ("deactivate", who) · ("autonumber", start, step) (start
+    None: numbering stops) · ("actor", who) (drawn as a person, not a box). `box ... end` is read and not drawn."""
     who: dict[str, str] = {}
     items: list[tuple] = []
-    open_frames = 0
+    frames: list[str] = []   # the open frames; "box" draws nothing
+    drawn = 0
 
     def one(text: str, line: int) -> str:
         text = label_of(text, line)
@@ -541,139 +401,72 @@ def read_sequence(lines: list):
 
     for number, text in lines:
         first, _, rest = text.partition(" ")
-        if first in ("participant", "actor"):
+        rest = rest.strip()
+        low = first.lower()
+        if low in ("create", "destroy") and rest.split(" ", 1)[0] in ("participant", "actor"):
+            first, _, rest = rest.partition(" ")
+            low, rest = first, rest.strip()
+        if low in ("participant", "actor"):
             key, _, alias = rest.partition(" as ")
+            known = key.strip() in who
             key = one(key, number)
             if alias:
                 who[key] = label_of(alias, number)
+            if low == "actor" and not known:
+                items.append(("actor", key))
             continue
-        if first in ("autonumber", "activate", "deactivate"):
+        if low == "autonumber":
+            words = rest.split()
+            if words[:1] == ["off"]:
+                items.append(("autonumber", None, 1))
+            else:
+                numbers = [int(w) for w in words[:2] if w.isdigit() and len(w) <= 6]
+                items.append(("autonumber", numbers[0] if numbers else 1, numbers[1] if len(numbers) > 1 else 1))
             continue
-        if len(items) >= MAX_MESSAGES:
+        if low == "box":
+            frames.append("box")
+            continue
+        if text == "end" and frames and frames[-1] == "box":
+            frames.pop()
+            continue
+        if drawn >= MAX_MESSAGES:
             raise DiagramError(number, f"줄은 {MAX_MESSAGES}개까지 그립니다.", "too_big")
-        if first.lower() in FRAMES:
-            open_frames += 1
-            items.append(("open", FRAMES[first.lower()], label_of(rest, number)))
-        elif first in ("else", "and"):
-            if not open_frames:
+        drawn += 1
+        if low in ("activate", "deactivate"):
+            items.append((low, one(rest, number)))
+        elif low in FRAMES:
+            frames.append(low)
+            items.append(("open", FRAMES[low], "" if low == "rect" else label_of(rest, number)))
+        elif low in DIVIDERS:
+            if not frames or frames[-1] == "box":
                 raise DiagramError(number, f"{first} 는 alt 안에서만 씁니다.")
             items.append(("else", "", label_of(rest, number)))
         elif text == "end":
-            if not open_frames:
+            if not frames:
                 raise DiagramError(number, "짝이 없는 end 입니다.")
-            open_frames -= 1
+            frames.pop()
             items.append(("end",))
         elif note := note_of(text):
             names = [one(part, number) for part in note[1].split(",")[:2]]
             items.append(("note", note[0].lower(), names, label_of(note[2], number)))
-        elif message := message_of(text):
+        elif message := shorthand_of(text):
             a = one(message[0], number)
-            items.append(("message", a, one(message[2], number), message[1], label_of(message[3], number)))
+            items.append(("message", a, one(message[2], number), message[1], label_of(message[3], number), message[4]))
         else:
             raise DiagramError(number, "이 줄은 지원하지 않는 문법입니다.")
-    if open_frames:
+    if frames:
         raise DiagramError(lines[-1][0], "틀을 닫는 end 가 없습니다.")
     if not who:
         raise DiagramError(1, "그릴 것이 없습니다.")
     return who, items
 
 
-def sequence(lines: list, c: dict, name: str) -> Drawn:
-    who, items = read_sequence(lines)
-    keys = list(who)
-    column = {key: i for i, key in enumerate(keys)}
-    heads = {key: wrap(who[key], 10 * FONT) for key in keys}
-    box = max(90.0, *(max(width_of(t) for t in heads[k]) + 2 * PAD for k in keys))
-    tall = max(len(heads[k]) for k in keys) * LINE + 2 * PAD
-    step = box + 40
-    for item in items:   # columns far enough apart for the words between them
-        if item[0] == "message" and item[1] != item[2]:
-            span = abs(column[item[1]] - column[item[2]])
-            step = max(step, (min(width_of(item[4]), WRAP) + 30) / span)
-    xs = {key: i * step for key, i in column.items()}
-    body, frames, stack = [], [], []
-    left, right = -box / 2, (len(keys) - 1) * step + box / 2
-    y = tall + 16
-    for item in items:
-        if item[0] == "message":
-            _, a, b, kind, text = item
-            parts = wrap(text)
-            y += len(parts) * LINE + 8
-            dash = ' stroke-dasharray="5 4"' if kind.startswith("--") else ""
-            look = f'fill="none" stroke="{c["edge"]}" stroke-width="1.5"{dash}'
-            x1, x2 = xs[a], xs[b]
-            if a == b:
-                body.append(words(parts, x1 + 10, y - len(parts) * LINE / 2 - 2, c["text"], "start"))
-                body.append(f'<path d="M{n(x1)} {n(y)} L{n(x1 + 36)} {n(y)} L{n(x1 + 36)} {n(y + 16)} '
-                            f'L{n(x1)} {n(y + 16)}" {look}/>')
-                end, came, at = (x1, y + 16), (x1 + 36, y + 16), y + 16
-                right = max(right, x1 + 14 + max(width_of(p) for p in parts))
-                y += 22
-            else:
-                body.append(words(parts, (x1 + x2) / 2, y - len(parts) * LINE / 2 - 2, c["text"]))
-                body.append(f'<line x1="{n(x1)}" y1="{n(y)}" x2="{n(x2)}" y2="{n(y)}" {look}/>')
-                end, came, at = (x2, y), (x1, y), y
-            if kind.endswith("x"):
-                body.append(words(["✕"], end[0] + (8 if came[0] > end[0] else -8), at, c["edge"]))
-            elif kind.endswith(">>") or kind in ("->", "-->"):
-                if kind.endswith(">>"):
-                    body.append(arrow(*end, *came, c["edge"]))
-            y += 8
-        elif item[0] == "note":
-            _, where, names, text = item
-            parts = wrap(text)
-            w, h = max(width_of(p) for p in parts) + 2 * PAD, len(parts) * LINE + 12
-            first, last = sorted(xs[k] for k in (names[0], names[-1]))
-            if where == "over":
-                w = max(w, last - first + 60)
-                x = (first + last) / 2 - w / 2
-            else:
-                x = first - w - 10 if where == "left of" else first + 10
-            y += 8
-            body.append(f'<rect x="{n(x)}" y="{n(y)}" width="{n(w)}" height="{n(h)}" rx="3" fill="{c["note"]}" '
-                        f'stroke="{c["border"]}"/>' + words(parts, x + w / 2, y + h / 2, c["text"]))
-            left, right = min(left, x), max(right, x + w)
-            y += h + 8
-        elif item[0] == "open":
-            y += 10
-            stack.append((item[1], item[2], y))
-            y += 26
-        elif item[0] == "else":
-            y += 10
-            body.append(f'<line x1="{n(-box / 2)}" y1="{n(y)}" x2="{n((len(keys) - 1) * step + box / 2)}" y2="{n(y)}" '
-                        f'stroke="{c["border"]}" stroke-dasharray="3 3"/>')
-            if item[2]:
-                body.append(words([f"[{item[2]}]"], -box / 2 + 8, y + 13, c["text"], "start"))
-            y += 20
-        else:
-            kind, text, began = stack.pop()
-            y += 8
-            inset = len(stack) * 6
-            title = f"{kind} [{text}]" if text else kind
-            end = max((len(keys) - 1) * step + box / 2 - inset, -box / 2 + inset + width_of(title) + 16)
-            frames.append(f'<rect x="{n(-box / 2 + inset)}" y="{n(began)}" width="{n(end + box / 2 - inset)}" '
-                          f'height="{n(y - began)}" rx="4" fill="none" stroke="{c["border"]}"/>'
-                          + words([title], -box / 2 + inset + 8, began + 13, c["text"], "start", True))
-            right = max(right, end)
-    y += 20
-    fixed = []
-    for key in keys:
-        x = xs[key]
-        fixed.append(f'<line x1="{n(x)}" y1="{n(tall)}" x2="{n(x)}" y2="{n(y)}" stroke="{c["border"]}" '
-                     f'stroke-dasharray="4 4"/>'
-                     f'<rect x="{n(x - box / 2)}" y="0" width="{n(box)}" height="{n(tall)}" rx="4" '
-                     f'fill="{c["node"]}" stroke="{c["border"]}" stroke-width="1.5"/>'
-                     + words(heads[key], x, tall / 2, c["text"]))
-    return document([*fixed, *frames, *body], left, 0, right, y, name)
-
-
 # --- the door -------------------------------------------------------------------------------------
 
-def render(source: str, theme: str = "light") -> Drawn:
-    """The drawing of `source`, or DiagramError with the line and why in Korean."""
+def lines_of(source: str) -> list[tuple[int, str]]:
+    """(line number, text) of the lines that say something; `a; b` is two lines where that is safe."""
     if not isinstance(source, str) or len(source) > MAX_SOURCE:
         raise DiagramError(1, f"다이어그램 코드는 {MAX_SOURCE}자까지입니다.", "too_big")
-    colours = PALETTES.get(theme, PALETTES["light"])
     lines = []
     for number, raw in enumerate(source.split("\n"), 1):
         text = raw.strip()
@@ -684,23 +477,17 @@ def render(source: str, theme: str = "light") -> Drawn:
                 lines.append((number, part.strip().removesuffix(";").rstrip()))
     if not lines:
         raise DiagramError(1, "그릴 것이 없습니다.")
-    number, head = lines[0]
-    words_of = head.split()
-    kind = words_of[0]
-    if kind in ("flowchart", "graph"):
-        way = words_of[1] if len(words_of) > 1 else "TD"
-        if way not in ("TD", "TB", "LR") or len(words_of) > 2:
-            raise DiagramError(number, "방향은 TD, TB, LR 중 하나입니다.")
-        if len(lines) < 2:
-            raise DiagramError(number, "그릴 것이 없습니다.")
-        return flowchart(lines[1:], way == "LR", colours, lines[1][1])
-    if kind == "sequenceDiagram" and len(words_of) == 1:
-        if len(lines) < 2:
-            raise DiagramError(number, "그릴 것이 없습니다.")
-        return sequence(lines[1:], colours, lines[1][1])
-    if kind.lower() in OTHER_KINDS:
-        raise DiagramError(number, UNSUPPORTED, "unsupported")
-    raise DiagramError(number, "첫 줄은 flowchart TD 또는 sequenceDiagram 처럼 종류를 적습니다.", "unsupported")
+    return lines
+
+
+def render(source: str, theme: str = "light") -> Drawn:
+    """The drawing of `source` for the app (an <img> of the theme's colours on the app's paper), or
+    DiagramError with the line and why in Korean."""
+    from . import diagram_svg   # it reads with the functions above
+
+    theme = theme if theme in ("light", "dark") else "light"
+    picture = diagram_svg.render("mermaid", source, theme, diagram_svg.APP_PAPER[theme])
+    return Drawn(picture.svg, picture.width, picture.height)
 
 
 # --- a diagram asked for in a conversation ------------------------------------------------------
@@ -711,19 +498,24 @@ ASKED = re.compile(r"다이어그램|순서도|흐름도|플로우|시퀀스|관
 # askdb's own box diagram (static/boxdiagram.js draws it in the page): the syntax, and two drawings of it.
 SYNTAX = """```diagram 문법(한 줄에 하나):
 제목: 그림 제목            (선택)
-[묶음 이름] #파랑           묶음(층). 아래 상자들이 다음 [묶음]까지 이 묶음에 든다. 색은 선택
-id: 상자 이름 | 짧은 메모 #초록   상자. id 는 영문·숫자·한글, 메모와 색은 선택
+[묶음 이름]                묶음(층). 아래 상자들이 다음 [묶음]까지 이 묶음에 든다. 색 #파랑 등은 선택
+id: 상자 이름 | 짧은 메모 #강조   상자. id 는 영문·숫자·한글, 메모와 색은 선택
 a -> b: 화살표 글            화살표. 글은 선택, a -> b -> c 처럼 이어도 되고 <-> 는 양쪽
-색은 #파랑 #초록 #주황 #빨강 #보라 #청록 #회색 만 쓴다. 묶음이 없으면 화살표 순서대로 위에서 아래로 놓인다."""
+모양(선택): 상자 줄 끝에 @판단 @데이터 @사람 @외부 @메모. 선: a ~> b 점선, a ..> b 점점선
+색은 #강조 #파랑 #초록 #주황 #빨강 #보라 #청록 #회색 만 쓴다. 묶음이 없으면 화살표 순서대로 위에서 아래로 놓인다."""
+# How a good drawing is made (the editorial rules askdb draws in; see diagram_svg).
+PRINCIPLES = """그리는 원칙: 상자는 9개 이하로 한다(넘으면 개요 그림과 자세한 그림 둘로 나눈다).
+빼도 뜻이 통하는 상자·화살표·글은 지운다. 늘 함께 다니는 두 상자는 하나로 합친다.
+독자가 먼저 볼 상자 1~2개에만 #강조 를 붙이고 나머지는 색을 쓰지 않는다(무지개처럼 칠하지 않는다)."""
 EXAMPLE_STRUCTURE = """```diagram
 제목: 주문 시스템 구조
-[화면] #파랑
+[화면]
 web: 웹 화면 | 고객 주문
 admin: 관리자 화면
-[서버] #초록
-api: 주문 API
+[서버]
+api: 주문 API #강조
 pay: 결제 모듈 | 외부 PG 연동
-[저장소] #회색
+[저장소]
 db: 주문 DB
 web -> api: 주문 요청
 admin -> api
@@ -734,8 +526,8 @@ EXAMPLE_FLOW = """```diagram
 제목: 환불 처리 흐름
 req: 환불 요청
 check: 7일 이내인가?
-ok: 바로 환불 #초록
-review: 담당자 검토 #주황
+ok: 바로 환불 #강조
+review: 담당자 검토
 req -> check
 check -> ok: 예
 check -> review: 아니오
@@ -745,15 +537,18 @@ RULE = f"""[다이어그램] 사용자가 그림(구조·흐름·관계·순서)
 대신 answer 에 ```diagram 블록을 넣는다(구조·구성·관계·흐름). 순서대로 주고받는 메시지(시퀀스)만 ```mermaid 의
 sequenceDiagram 으로 쓴다. 블록 앞뒤에 짧은 설명 글을 붙인다.
 {SYNTAX}
+{PRINCIPLES}
 예 1(구조):
 {EXAMPLE_STRUCTURE}
 예 2(흐름):
 {EXAMPLE_FLOW}
-상자 이름은 짧게(20자 안팎), 상자는 30개 이내로 쓴다."""
+상자 이름은 짧게(20자 안팎) 쓴다."""
 # The wiki's AI: the same, shorter, for a page that needs a drawing.
 WIKI_RULE = ("- 구조·흐름·관계를 그림으로 보여야 하면 선 문자(│ ─ ┌ +---+)로 그리지 말고 ```diagram 블록으로 씁니다"
              "(순서대로 주고받는 메시지만 ```mermaid sequenceDiagram).\n"
-             "  ```diagram 문법: `제목: 글`, `[묶음] #파랑`, `id: 상자 이름 | 메모 #초록`, `a -> b: 화살표 글` 한 줄에 하나.\n")
+             "  ```diagram 문법: `제목: 글`, `[묶음]`, `id: 상자 이름 | 메모 #강조`, `a -> b: 화살표 글` 한 줄에 하나.\n"
+             "  모양은 상자 줄 끝에 @판단 @데이터 @사람 @외부 @메모, 선은 `a ~> b` 점선 `a ..> b` 점점선.\n"
+             "  상자는 9개 이하, 필요 없는 상자·화살표는 지우고, 가장 중요한 상자 1~2개에만 #강조 를 붙입니다.\n")
 
 
 def extra_hook(project, hub, node, data) -> tuple[list[str], None, dict]:

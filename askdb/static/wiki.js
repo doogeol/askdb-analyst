@@ -22,6 +22,7 @@ import { view as diffView } from "./diff.js";
 import { createFind } from "./wikifind.js";
 import { assistAt, initAssist, openAssist, openJob, refresh, syncAssist } from "./wikiai.js";
 import { openShare, shareChip } from "./wikishare.js";
+import { hooks as faithfulHooks, exportPdf } from "./wikiapps.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
 import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks as viewHooks, imagePath, infoButton, linkKey, onGrown,
   outlineOf, partsOf, plainExcerpt, reach, resolvePage, scrollToHeading, shiftLines, textOutline } from "./wikiview.js";
@@ -89,7 +90,7 @@ const MOVE_WAIT = 1000;        // how long another page waits for a save in flig
 export function init(given) {
   app = given;
   initAssist(app, { textNow, apply: applyJob, create: createJob, again: askAgain, folders: jobFolders, open: (path) => go(path),
-    render: (rel, value) => renderText(rel ? unmarked(value) : value, new Map(), { rel }) || h("div", { class: "md" }),
+    render: (rel, value) => renderText(rel ? unmarked(value) : value, new Map(), { rel, proposal: true }) || h("div", { class: "md" }),
     changed: () => {
       if (!visible || !data) return;
       paintList();
@@ -288,6 +289,17 @@ async function copyPage() {
   } catch (error) {
     if (turn === app.state.turn) toast(error.message || String(error), { ms: 6000 });
   }
+}
+
+// PDF로 저장: the server's PDF of the saved page (apps as pictures of their first screen); the print window without a browser.
+async function pdfPage() {
+  const wanted = page, turn = app.state.turn;
+  if (!wanted?.data) return;
+  const edit = edits.get(wanted.path);
+  if (edit && !(await saveNow(edit))) { toast("저장하지 못한 글이 있어 PDF를 만들 수 없습니다.", { ms: 6000 }); return; }
+  if (turn !== app.state.turn || page?.path !== wanted.path) return;
+  toast("PDF를 만드는 중입니다…");
+  await exportPdf(app, wanted.path, () => window.print());
 }
 
 async function printPage() {
@@ -1156,8 +1168,9 @@ function renderText(text, refs = new Map(), extra = {}) {
   const rel = extra.rel ?? page?.path ?? "";
   const ctxOf = (links) => ({
     ...viewHooks({ base: app.base(), rel, live: !!extra.live, onTask: extra.onTask, links: linkTools(), zoom: zoomer }),
-    codeBlock: (code, { lang }) => codeBlock(code, { lang }),
-    htmlPreview: (code) => codeBlock(code, { lang: "html" }),
+    // Apps, SVG, ```chart and ```kpi blocks as the chat shows them (wikiapps.js); an app runs only in 읽기.
+    ...faithfulHooks(app, { rel, mode: extra.live ? "edit" : extra.proposal ? "proposal" : "read",
+      plain: (code, { lang }) => codeBlock(code, { lang }) }),
     deck: (code) => codeBlock(code),
     diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang),
     table: simpleTable,
@@ -1793,6 +1806,7 @@ function barOf(found, edit, view, editable) {
     ...(writing && source ? [{ label: "자동 줄 바꿈", check: true, checked: wrap, hint: "Alt+Z", key: "wk-menu-wrap", onSelect: toggleWrap }] : []),
     ...(found.kind !== "index" ? [{ label: "복사본 만들기", icon: "copy", hint: `${MOD_WORD}+Shift+S`, key: "wk-menu-copy", onSelect: copyPage }] : []),
     { label: "인쇄", icon: "print", hint: `${MOD_WORD}+P`, key: "wk-menu-print", onSelect: printPage },
+    { label: "PDF로 저장", icon: "down", key: "wk-menu-pdf", onSelect: pdfPage },
     { label: "공유…", icon: "export", key: "wk-menu-share", onSelect: sharePage },
     ...(editable && found.kind !== "index" ? [{ label: "받은 파일로 변경 요청…", icon: "up", key: "wk-menu-request",
       onSelect: () => requestFromFile(app, page.path, { changed: afterCheck }) }] : []),

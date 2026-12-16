@@ -36,6 +36,56 @@ SAFE = [
 ]
 
 
+# A page that runs web apps (a shared conversation, design: the faithful share) brings its own policy:
+# the policies of its <meta> tags plus no framing and a sandbox, as one header. It is sent only when it is
+# made of these words: every fetch, frame, worker, form target, plugin and base is 'none', scripts only
+# by nonce, hash, inline or eval (never an address), and the sandbox never gives the page an origin.
+DIRECTIVES = frozenset({"default-src", "script-src", "style-src", "img-src", "font-src", "media-src", "connect-src",
+                        "form-action", "frame-src", "child-src", "worker-src", "manifest-src", "object-src",
+                        "base-uri", "frame-ancestors", "sandbox"})
+SHUT = frozenset({"default-src", "connect-src", "form-action", "frame-src", "child-src", "worker-src",
+                  "manifest-src", "object-src", "base-uri", "frame-ancestors"})
+SOURCE = re.compile(r"'none'|'unsafe-inline'|'unsafe-eval'|'unsafe-hashes'|'nonce-[A-Za-z0-9_-]{16,64}'"
+                    r"|'sha256-[A-Za-z0-9+/]{43}='|data:|blob:")
+SANDBOX = frozenset({"allow-scripts", "allow-forms"})
+POLICY_CHARS = re.compile(r"[A-Za-z0-9 ;,:'+/=_-]{1,20000}")
+
+
+def policy_ok(text) -> bool:
+    """`text` is a page policy this listener may send instead of its own (see above)."""
+    if not isinstance(text, str) or not POLICY_CHARS.fullmatch(text):
+        return False
+    parts = text.split(", ")
+    if len(parts) > 4:
+        return False
+    for part in parts:
+        seen: dict[str, list[str]] = {}
+        for directive in part.split("; "):
+            name, _, rest = directive.partition(" ")
+            values = rest.split(" ") if rest else []
+            if name not in DIRECTIVES or name in seen or "" in values:
+                return False
+            seen[name] = values
+            if name == "sandbox":
+                ok = set(values) <= SANDBOX
+            elif name in SHUT:
+                ok = values == ["'none'"]
+            else:
+                ok = bool(values) and all(SOURCE.fullmatch(value) for value in values)
+            if not ok:
+                return False
+        if not {"default-src", "frame-ancestors", "sandbox", "script-src"} <= set(seen):
+            return False
+    return True
+
+
+def headers_of(policy) -> list:
+    """The answer headers of a page: the safe ones, with the page's own policy when it is one of the expected words."""
+    if not policy_ok(policy):
+        return SAFE
+    return [(b"content-security-policy", policy.encode("ascii")), *SAFE[1:]]
+
+
 def token_sha(token: str) -> str:
     return hashlib.sha256(token.encode("ascii", "replace")).hexdigest()
 
@@ -45,6 +95,7 @@ class Entry:
     id: str
     path: str  # the snapshot; never anything a request named
     expires: float  # wall clock
+    policy: str | None = None  # the page's own policy (`policy_ok`), else the safe one
 
 
 class Table:
@@ -163,7 +214,8 @@ class App:
         data, stamp = first
         size, sent = stamp[1], 0
         await send({"type": "http.response.start", "status": 200, "headers": [
-            (b"content-type", b"text/html; charset=utf-8"), (b"content-length", str(size).encode()), *SAFE]})
+            (b"content-type", b"text/html; charset=utf-8"), (b"content-length", str(size).encode()),
+            *headers_of(entry.policy)]})
         try:
             while method == "GET" and data:
                 sent += len(data)

@@ -1,0 +1,83 @@
+/* 차트 (chart.js): one look for every chart, in the app and on the pages of their own (askdb/chart.py
+   inlines this file). Colours come only from look.css (--lk-*); a series is the class ch-k1…ch-k8 (its
+   slot, never cycled), 기타 is ch-ko. Text wears text inks, never a series colour. Textures and dashes
+   carry identity in print and under forced colours only. */
+.ch-root{--ch-surface:var(--lk-paper);position:relative;margin:0;min-width:0;font-family:var(--lk-font-sans);color:var(--lk-ink)}
+.ch-root>.chart-title{margin:0 0 8px;font:600 14px/20px var(--lk-font-sans);color:var(--lk-ink)}
+.ch-legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin:0 0 8px;font:var(--lk-t-legend);line-height:18px;color:var(--lk-muted)}
+.ch-item{display:inline-flex;align-items:center;gap:6px}
+.ch-sw{flex:none;vertical-align:-2px;overflow:visible}
+.ch-svg{display:block;overflow:visible;touch-action:pan-y}
+.ch-svg:focus{outline:none}
+.ch-svg:focus-visible{outline:2px solid var(--lk-focus);outline-offset:2px;border-radius:4px}
+.ch-svg text{font:var(--lk-t-tick);fill:var(--lk-muted);font-variant-numeric:tabular-nums}
+.ch-svg .ch-val,.ch-svg .ch-end{font:var(--lk-t-value);fill:var(--lk-ink)}
+.ch-svg .ch-total{font-size:18px}.ch-svg .ch-total.ch-small{font-size:13px}
+.ch-svg .ch-name{font:var(--lk-t-label);fill:var(--lk-muted)}
+.ch-grid{stroke:var(--lk-grid);stroke-width:var(--lk-sw-grid);shape-rendering:crispEdges}
+.ch-axis{stroke:var(--lk-axis);stroke-width:var(--lk-sw-hair);shape-rendering:crispEdges}
+.ch-leader{fill:none;stroke:var(--lk-axis);stroke-width:var(--lk-sw-hair)}
+.ch-k1{--ch-c:var(--lk-s1)}.ch-k2{--ch-c:var(--lk-s2)}.ch-k3{--ch-c:var(--lk-s3)}.ch-k4{--ch-c:var(--lk-s4)}
+.ch-k5{--ch-c:var(--lk-s5)}.ch-k6{--ch-c:var(--lk-s6)}.ch-k7{--ch-c:var(--lk-s7)}.ch-k8{--ch-c:var(--lk-s8)}.ch-ko{--ch-c:var(--lk-gray)}
+.ch-f{fill:var(--ch-c)}
+.ch-slice{stroke:var(--ch-surface);stroke-width:var(--lk-sw-ring);stroke-linejoin:round}
+.ch-slice.on{stroke:var(--lk-ink)}
+.ch-l{fill:none;stroke:var(--ch-c);stroke-width:var(--lk-sw-mark);stroke-linejoin:round;stroke-linecap:round}
+/* A marker is filled with its series and ringed 2 px in the surface (the stroke under the fill). */
+.ch-p{fill:var(--ch-c);stroke:var(--ch-surface);stroke-width:4px;paint-order:stroke;stroke-linejoin:round}
+.ch-p.ch-hollow{fill:var(--ch-surface);stroke:var(--ch-c);stroke-width:var(--lk-sw-mark)}
+.ch-tex{display:none;pointer-events:none}
+.ch-texline{stroke:var(--lk-ink);stroke-opacity:.45}
+.ch-band{fill:var(--lk-ink);fill-opacity:.06;pointer-events:none}
+.ch-cross{stroke:var(--lk-axis);stroke-width:var(--lk-sw-hair);pointer-events:none}
+.ch-focus{fill:none;stroke:var(--lk-ink);stroke-width:1.5px;pointer-events:none}
+.ch-hit{fill:transparent;pointer-events:all}
+.ch-live{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.ch-in .ch-marks,.ch-in .ch-slice{animation:ch-fade var(--lk-motion) var(--lk-ease) both}
+@keyframes ch-fade{from{opacity:0}}
+/* The tooltip: the page's one #tip, placed through two custom properties (no inline style). */
+#tip.ch-tip{display:block!important;position:fixed;left:var(--ch-x)!important;top:var(--ch-y)!important;z-index:40;pointer-events:none;
+  max-width:300px;padding:6px 10px;white-space:normal;border:1px solid var(--lk-rule);border-radius:var(--lk-r-tip);
+  background:var(--lk-paper);color:var(--lk-ink);box-shadow:0 8px 24px -8px rgb(0 0 0/.28);font:var(--lk-t-sub);line-height:18px;animation:none}
+.ch-tip-head{color:var(--lk-muted);margin-bottom:2px;overflow-wrap:anywhere}
+.ch-tip-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.ch-tip-row strong{font:var(--lk-t-value);line-height:18px;color:var(--lk-ink);font-variant-numeric:tabular-nums}
+.ch-tip-row span:last-child{color:var(--lk-muted);overflow:hidden;text-overflow:ellipsis}
+.ch-key{flex:none;width:12px;height:3px;border-radius:2px;background:var(--ch-c)}
+/* 표로 보기: the same numbers, for any reader. */
+.ch-tablebtn{margin-top:8px;min-height:28px;padding:3px 10px;border:1px solid var(--lk-rule);border-radius:6px;background:none;color:var(--lk-link);font:var(--lk-t-label);cursor:pointer}
+.ch-tablebtn:hover{background:var(--lk-wash)}
+.ch-tablebtn:focus-visible{outline:2px solid var(--lk-focus);outline-offset:2px}
+.ch-tablewrap{margin-top:8px;overflow-x:auto}
+.ch-tablewrap[hidden]{display:none}
+.ch-table{border-collapse:collapse;font:var(--lk-t-sub);color:var(--lk-ink)}
+.ch-table th,.ch-table td{padding:4px 10px;border-bottom:1px solid var(--lk-rule);text-align:left;white-space:nowrap}
+.ch-table thead th{color:var(--lk-muted);font-weight:600}
+.ch-table tbody th{font-weight:400}
+.ch-table .n{text-align:right;font-variant-numeric:tabular-nums}
+/* Print and forced colours: textures on fills, dashes on lines, so a series never rests on hue alone. */
+@media print{
+  .ch-root{break-inside:avoid;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  .ch-root .ch-tex{display:inline}
+  .ch-tablebtn,#tip.ch-tip{display:none!important}
+  .ch-d2{stroke-dasharray:6 3}.ch-d3{stroke-dasharray:2 3}.ch-d4{stroke-dasharray:8 3 2 3}.ch-d5{stroke-dasharray:12 4}
+  .ch-d6{stroke-dasharray:4 4}.ch-d7{stroke-dasharray:1 4}.ch-d8{stroke-dasharray:10 3 2 3 2 3}
+}
+@media (forced-colors:active){
+  .ch-svg,.ch-sw,.ch-key{forced-color-adjust:none}
+  .ch-svg text{fill:CanvasText}
+  .ch-f{fill:Canvas;stroke:CanvasText;stroke-width:1px}
+  .ch-area{fill-opacity:1}
+  .ch-l{stroke:CanvasText}
+  .ch-p{fill:CanvasText;stroke:Canvas}
+  .ch-p.ch-hollow{fill:Canvas;stroke:CanvasText}
+  .ch-tex{display:inline}
+  .ch-texline{stroke:CanvasText;stroke-opacity:1}
+  .ch-grid{stroke:GrayText}
+  .ch-axis,.ch-leader,.ch-cross{stroke:CanvasText}
+  .ch-band{fill:Highlight;fill-opacity:.3}
+  .ch-focus,.ch-slice.on{stroke:Highlight}
+  .ch-key{background:CanvasText}
+  .ch-d2{stroke-dasharray:6 3}.ch-d3{stroke-dasharray:2 3}.ch-d4{stroke-dasharray:8 3 2 3}.ch-d5{stroke-dasharray:12 4}
+  .ch-d6{stroke-dasharray:4 4}.ch-d7{stroke-dasharray:1 4}.ch-d8{stroke-dasharray:10 3 2 3 2 3}
+}

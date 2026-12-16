@@ -1,0 +1,274 @@
+"""The dashboard routes (design-dashboard-tree §2): tree, sha, refresh, exports, AI proposal, backup."""
+import asyncio
+import io
+import json
+import zipfile
+
+import duckdb
+import pytest
+
+from askdb import backends, backup, basis, dash_fs, dashboard
+from askdb.config import Project
+from test_board import SQL, answer, seed
+from test_web import POST, client, post
+from test_wiki import CHOICE, READY
+
+BASE = "/api/projects/shop"
+DASH = BASE + "/dash"
+
+
+@pytest.fixture
+def project(tmp_path):
+    p = Project(tmp_path / "ws" / "shop")
+    p.init()
+    con = duckdb.connect(str(p.warehouse))
+    con.execute("CREATE TABLE sales AS SELECT * FROM (VALUES ('n', 1), ('n', 2), ('s', 4)) t(region, amount)")
+    con.close()
+    basis.mark_data_time(p)
+    return p
+
+
+def new(c, title="주간 매출", folder="", template="blank"):
+    made = post(c, DASH + "/new", {"title": title, "folder": folder, "template": template})
+    assert made.status_code == 201, made.text
+    return made.json()
+
+
+def show(c, bid):
+    return c.get(f"{DASH}/b/{bid}").json()
+
+
+def test_the_tree_over_http(project):
+    with client(project.root.parent) as c:
+        assert c.get(DASH).json()["dashboards"] == [] and c.get(DASH).json()["max"] == 200
+        a = new(c, "하나", "영업/북부")
+        assert post(c, DASH + "/folders", {"parent": "영업", "name": "남부"}).json() == {"path": "영업/남부"}
+        listed = c.get(DASH).json()
+        assert [f["path"] for f in listed["folders"]] == ["영업", "영업/남부", "영업/북부"]
+        assert listed["dashboards"][0]["path"] == "영업/북부/하나.dash.json"
+        done = post(c, DASH + "/rename", {"type": "dashboard", "id": a["id"], "title": "둘", "sha": a["sha"]})
+        assert done.status_code == 200 and done.json()["path"] == "영업/북부/둘.dash.json"
+        stale = post(c, DASH + "/rename", {"type": "dashboard", "id": a["id"], "title": "셋", "sha": a["sha"]})
+        assert stale.status_code == 409 and stale.json()["code"] == "changed" and stale.json()["server"]["title"] == "둘"
+        assert post(c, DASH + "/rename", {"type": "dashboard", "id": a["id"], "title": "셋"}).status_code == 400  # sha needed
+        moved = post(c, DASH + "/move", {"type": "dashboard", "id": a["id"], "to": "영업/남부", "sha": done.json()["sha"]})
+        assert moved.json()["path"] == "영업/남부/둘.dash.json"
+        assert post(c, DASH + "/move", {"type": "folder", "path": "영업", "to": "영업/남부"}).status_code == 409
+        twin = post(c, DASH + "/duplicate", {"id": a["id"]})
+        assert twin.status_code == 201 and twin.json()["id"] != a["id"]
+        dry = post(c, DASH + "/delete", {"type": "folder", "path": "영업", "dry": True}).json()
+        assert dry == {"dashboards": 2, "cards": 0}
+        gone = post(c, DASH + "/delete", {"type": "dashboard", "id": a["id"], "sha": moved.json()["sha"]}).json()["trash"]
+        assert c.get(DASH + "/trash").json()["items"][0]["id"] == gone and c.get(DASH).json()["trash"] == 1
+        back = post(c, f"{DASH}/trash/{gone}/restore").json()
+        assert back["id"] == a["id"] and back["path"] == "영업/남부/둘.dash.json"
+        assert post(c, DASH + "/delete", {"type": "folder", "path": "영업"}).status_code == 200
+        assert post(c, DASH + "/trash", method="DELETE").status_code == 200 and c.get(DASH).json()["trash"] == 0
+        assert c.get(DASH + "/b/b0000000000").status_code == 404 and c.get(DASH + "/b/..%2Fx").status_code == 404
+        for name in ("../x", "CON", ".a"):
+            assert post(c, DASH + "/folders", {"parent": "", "name": name}).status_code == 400
+        assert post(c, DASH + "/new", {"title": "x", "folder": "../..", "template": "blank"}).status_code in (400, 404)
+        assert post(c, DASH + "/new", {"title": "x", "template": "nope"}).status_code == 400
+
+
+def test_the_page_has_no_sql_and_no_route_takes_it(project):
+    cid, eid = seed(project, answer())
+    with client(project.root.parent) as c:
+        a = new(c)
+        made = post(c, f"{DASH}/b/{a['id']}/cards", {"chat": cid, "entry": eid, "view": "chart", "sql": "SELECT 1"})
+        assert made.status_code == 201
+        card = made.json()["id"]
+        assert dash_fs.cards_of(project, a["id"])[0]["sql"] == SQL  # from the stored answer, not from the request
+        assert post(c, f"{DASH}/b/{a['id']}/cards", {"chat": cid, "entry": "nope", "view": "table"}).status_code == 404
+        page = show(c, a["id"])
+        assert "sql" not in json.dumps(page) and "SELECT" not in json.dumps(page) and page["cards"][0]["id"] == card
+        # a private key in an op is dropped, and an op that names SQL does not exist
+        bad = post(c, f"{DASH}/b/{a['id']}", {"sha": page["sha"], "ops": [{"op": "sql", "sql": "SELECT 1"}]}, method="PATCH")
+        assert bad.status_code == 400
+        slot = post(c, f"{DASH}/b/{a['id']}", {"sha": page["sha"], "ops": [{"op": "slot", "want": "table"}]}, method="PATCH").json()
+        sid = slot["dashboard"]["cards"][-1]["id"]
+        forged = post(c, f"{DASH}/b/{a['id']}", {"sha": slot["sha"], "ops": [
+            {"op": "fill", "id": sid, "chat": cid, "entry": "nope", "view": "table", "_entry": answer(sql="SELECT 2")}]},
+            method="PATCH")
+        assert forged.status_code == 404
+        filled = post(c, f"{DASH}/b/{a['id']}", {"sha": slot["sha"], "ops": [
+            {"op": "fill", "id": sid, "chat": cid, "entry": eid, "view": "table", "sql": "SELECT 3"}]}, method="PATCH")
+        assert filled.status_code == 200 and "SELECT" not in filled.text
+        assert [x["sql"] for x in dash_fs.cards_of(project, a["id"])] == [SQL, SQL]
+        stale = post(c, f"{DASH}/b/{a['id']}", {"sha": page["sha"], "ops": [{"op": "note", "note": "x"}]}, method="PATCH")
+        assert stale.status_code == 409 and stale.json()["server"]["sha"] == filled.json()["sha"]
+
+
+def test_refresh_computes_only_stale_cards_and_one_failure_spares_the_rest(project, monkeypatch):
+    cid, eid = seed(project, answer())
+    ran = []
+    real = dashboard.compute
+    monkeypatch.setattr(dashboard, "compute", lambda p, card: (ran.append(card["id"]), real(p, card))[1])
+    with client(project.root.parent) as c:
+        a = new(c)
+        ids = [post(c, f"{DASH}/b/{a['id']}/cards", {"chat": cid, "entry": eid, "view": v}).json()["id"]
+               for v in ("table", "chart")]
+        found = post(c, f"{DASH}/b/{a['id']}/refresh").json()
+        assert found["busy"] is False and [x["state"] for x in found["cards"]] == ["ok", "ok"] and ran == ids
+        post(c, f"{DASH}/b/{a['id']}/refresh")
+        assert ran == ids  # nothing was stale
+        post(c, f"{DASH}/b/{a['id']}/refresh", {"force": True, "card": ids[0]})
+        assert ran == [*ids, ids[0]]
+        con = duckdb.connect(str(project.warehouse))  # the warehouse changes: every cached card is stale
+        con.execute("INSERT INTO sales VALUES ('e', 9)")
+        con.close()
+        card = dash_fs.find(project, a["id"])["_doc"]["cards"][0]
+        doc = dash_fs.find(project, a["id"])["_doc"]
+        assert show(c, a["id"])["cards"][0]["state"] == "pending"
+        # a card whose SQL no longer fits the data fails alone
+        file = dash_fs.find(project, a["id"])["_file"]
+        doc["cards"][0]["sql"] = "SELECT nothing FROM nowhere"
+        dash_fs.write_entry(file, doc)
+        ran.clear()
+        found = post(c, f"{DASH}/b/{a['id']}/refresh").json()
+        assert [x["state"] for x in found["cards"]] == ["error", "ok"] and found["cards"][0]["message"] == dashboard.FAILED
+        assert "nowhere" not in json.dumps(found) and ran == ids
+        c.get(BASE)
+        c.app.state.hubs["shop"].sync["running"] = True
+        assert post(c, f"{DASH}/b/{a['id']}/refresh", {"force": True}).json()["busy"] is True and ran == ids
+        c.app.state.hubs["shop"].sync["running"] = False
+
+
+def test_the_old_board_routes_close_after_the_move(project):
+    cid, eid = seed(project, answer())
+    with client(project.root.parent) as c:
+        assert post(c, BASE + "/board/cards", {"chat": cid, "entry": eid, "view": "table"}).status_code == 201
+        found = c.get(DASH).json()  # the first request moves it
+        assert [d["title"] for d in found["dashboards"]] == ["대시보드"] and found["dashboards"][0]["cards"] == 1
+        for call in (c.get(BASE + "/board"), post(c, BASE + "/board/refresh"), c.get(BASE + "/board/export.xlsx")):
+            assert call.status_code == 410 and call.json()["code"] == "moved"
+        assert c.get(DASH).json()["notice"] is None
+
+
+def test_a_damaged_old_board_is_shown_as_a_notice(project):
+    (project.root / "boards").mkdir()
+    (project.root / "boards" / "dashboard.json").write_text("{", encoding="utf-8")
+    with client(project.root.parent) as c:
+        found = c.get(DASH).json()
+        assert found["dashboards"] == [] and "dashboard.json" in found["notice"]
+        assert c.get(BASE + "/board").status_code == 409
+    assert (project.root / "boards" / "dashboard.json").read_text(encoding="utf-8") == "{"
+
+
+def test_exports_hold_no_sql_and_no_app_script(project):
+    cid, eid = seed(project, answer())
+    with client(project.root.parent) as c:
+        a = new(c, template="weekly")
+        post(c, f"{DASH}/b/{a['id']}/cards", {"chat": cid, "entry": eid, "view": "chart"})
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 10
+        up = c.post(DASH + "/assets", content=png, headers={**POST, "Content-Type": "application/octet-stream"})
+        assert up.status_code == 201
+        name = up.json()["asset"]
+        got = c.get(f"{DASH}/assets/{name}")
+        assert got.content == png and got.headers["content-type"] == "image/png" and got.headers["x-content-type-options"] == "nosniff"
+        page = show(c, a["id"])
+        post(c, f"{DASH}/b/{a['id']}", {"sha": page["sha"], "ops": [{"op": "image", "asset": name, "alt": "로고"},
+                                                                     {"op": "link", "title": "회사", "url": "https://example.com/x"}]}, method="PATCH")
+        html = c.get(f"{DASH}/b/{a['id']}/export.html")
+        assert html.status_code == 200 and "attachment" in html.headers["content-disposition"]
+        text = html.text
+        assert "SELECT" not in text and "example.com" not in text and "data:image/png;base64," in text
+        assert "빈 칸" not in text and "주간 매출 · " in text  # text cards are in, slots are not
+        for kind in ("xlsx", "pptx"):
+            got = c.get(f"{DASH}/b/{a['id']}/export.{kind}")
+            assert got.status_code == 200
+            assert b"SELECT" not in zipfile.ZipFile(io.BytesIO(got.content)).read("xl/sharedStrings.xml" if kind == "xlsx" else "ppt/slides/slide1.xml")
+        assert c.get(f"{DASH}/b/{a['id']}/export.csv").status_code == 404
+        assert c.get(f"{DASH}/assets/..%2Fx.png").status_code == 404
+        assert c.get(f"{DASH}/assets/{'0' * 20}.html").status_code == 404
+
+
+def test_drafts_over_http(project):
+    with client(project.root.parent) as c:
+        a = new(c)
+        assert c.get(f"{DASH}/b/{a['id']}/draft").status_code == 404
+        saved = post(c, f"{DASH}/b/{a['id']}/draft", {"sha": a["sha"], "ops": [{"op": "note", "note": "n"}]}, method="PUT")
+        assert saved.status_code == 200 and show(c, a["id"])["draft"] is True
+        found = c.get(f"{DASH}/b/{a['id']}/draft").json()
+        assert found["ops"] == [{"op": "note", "note": "n"}] and found["stale"] is False
+        refused = post(c, DASH + "/rename", {"type": "dashboard", "id": a["id"], "title": "x", "sha": a["sha"]})
+        assert refused.status_code == 409 and refused.json()["code"] == "draft"
+        assert post(c, f"{DASH}/b/{a['id']}/draft", method="DELETE").status_code == 200
+        assert show(c, a["id"])["draft"] is False
+
+
+def test_backup_and_export_hold_the_dashboards_and_scoped_copies_do_not_touch_them(project):
+    with client(project.root.parent) as c:
+        a = new(c, "백업", "폴더")
+    kept = [m[0] for m in backup._members(project, False)]
+    assert "dashboards/폴더/백업.dash.json" in kept
+    assert "dashboards/폴더/백업.dash.json" in [m[0] for m in backup._members(project, False, {"dashboards"})]
+    assert "dashboards/폴더/백업.dash.json" not in [m[0] for m in backup._members(project, False, {"wiki"})]
+    assert "dashboards" in backup.EXPORT_OPTIONS
+    (project.root / "scoped").mkdir()
+    (project.root / "scoped" / "x.duckdb").write_bytes(b"copy")  # a narrowed copy of the warehouse stays outside
+    before = (project.root / "dashboards" / "폴더" / "백업.dash.json").read_bytes()
+    assert (project.root / "dashboards" / "폴더" / "백업.dash.json").read_bytes() == before
+    assert not any(m[0].startswith("scoped/") for m in backup._members(project, False))
+
+
+# --- AI ---------------------------------------------------------------------------------------------
+
+REPLY = json.dumps({"title": "매출 현황", "cards": [
+    {"kind": "query", "title": "지역별", "view": "table", "sql": SQL, "why": "지역별 합계"},
+    {"kind": "query", "title": "삭제", "view": "table", "sql": "DELETE FROM sales", "why": "x"},
+    {"kind": "query", "title": "둘", "view": "table", "sql": "SELECT 1; SELECT 2", "why": "x"},
+    {"kind": "query", "title": "차트", "view": "chart", "sql": SQL, "chart": {"type": "bar", "x": "region", "y": ["total"]}},
+    {"kind": "query", "title": "총", "view": "number", "sql": "SELECT sum(amount) AS total FROM sales", "column": "total"},
+    {"kind": "text", "text": "메모입니다"}, {"kind": "slot", "want": "table", "hint": "표"},
+    {"kind": "query", "title": "차트 없음", "view": "chart", "sql": SQL}], "extra": "ignored"}, ensure_ascii=False)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    calls = []
+
+    async def complete(choice, prompt, root, max_tokens=4000, loose=False):
+        calls.append(prompt)
+        return REPLY
+
+    monkeypatch.setattr(backends, "complete", complete)
+    monkeypatch.setattr(backends, "current", lambda: ({}, CHOICE, READY))
+    return calls
+
+
+def test_a_proposal_writes_nothing_until_it_is_created(project, model):
+    with client(project.root.parent) as c:
+        found = post(c, DASH + "/ai/propose", {"ask": "매출을 보는 대시보드", "folder": "영업"})
+        assert found.status_code == 200, found.text
+        proposal = found.json()
+        assert len(model) == 1 and "매출을 보는 대시보드" in model[0] and "sales" in model[0]  # table names are given
+        assert [x["title"] for x in proposal["cards"]] == ["지역별", "차트", "총", "카드 6", "카드 7"]
+        assert len(proposal["dropped"]) == 3 and any("읽기 전용" in line for line in proposal["dropped"])
+        assert proposal["cards"][0]["sql"] == SQL  # for reading in the review
+        assert not (project.root / "dashboards").exists()  # nothing was made
+        assert c.get(DASH).json()["dashboards"] == []
+        bad = post(c, DASH + "/ai/create", {"proposal": proposal["proposal"], "keep": [99]})
+        assert bad.status_code == 400 and not (project.root / "dashboards").exists()
+        assert post(c, DASH + "/ai/create", {"proposal": "0" * 16, "keep": [0]}).status_code == 404
+        made = post(c, DASH + "/ai/create", {"proposal": proposal["proposal"], "keep": [0, 2, 3],
+                                             "titles": {"0": "내 이름"}, "title": "만든 것"})
+        assert made.status_code == 201, made.text
+        doc = dash_fs.find(project, made.json()["id"])["_doc"]
+        assert doc["title"] == "만든 것" and [c["type"] for c in doc["cards"]] == ["query", "query", "text"]
+        assert doc["cards"][0]["title"] == "내 이름" and doc["cards"][0]["sql"] == SQL
+        assert made.json()["path"] == "영업/만든 것.dash.json"
+        page = show(c, made.json()["id"])
+        assert "SELECT" not in json.dumps(page)
+
+
+def test_the_proposal_needs_a_model_and_a_readable_reply(project, monkeypatch, model):
+    with client(project.root.parent) as c:
+        for reply in ("그냥 글", "{}", json.dumps({"cards": [{"kind": "query", "view": "table", "sql": "DROP TABLE sales"}]})):
+            async def complete(choice, prompt, root, max_tokens=4000, loose=False, reply=reply):
+                return reply
+            monkeypatch.setattr(backends, "complete", complete)
+            assert post(c, DASH + "/ai/propose", {"ask": "x"}).status_code == 422
+        monkeypatch.setattr(backends, "current", lambda: ({}, CHOICE, {**READY, "ready": False, "reason": "연결 안 됨"}))
+        assert post(c, DASH + "/ai/propose", {"ask": "x"}).json()["code"] == "ai_not_ready"
+        assert not (project.root / "dashboards").exists()

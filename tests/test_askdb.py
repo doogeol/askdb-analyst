@@ -651,7 +651,7 @@ def test_mcp_trace_records_queries_and_reports(project, tmp_path):
     schema = tools["report"].input_schema
     assert schema["required"] == ["answer"]
     chart = schema["$defs"]["Chart"]
-    assert chart["properties"]["type"]["enum"] == ["bar", "line"]
+    assert chart["properties"]["type"]["enum"] == ["bar", "line", "area", "stacked", "scatter", "donut"]
     assert set(chart["required"]) == {"type", "title", "x", "y"}
 
     def call(name, args):

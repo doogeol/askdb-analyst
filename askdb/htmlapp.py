@@ -105,6 +105,48 @@ function sweep(x){var t,l,m,i;try{t=A(ntG,x,[]);}catch(e){return;}if(t!==1)retur
 l=A(qaE,x,[SEL]);m=A(nlL,l,[]);for(i=0;i<m;i++)A(rmv,A(nlI,l,[i]),[]);if(m)send("blocked","링크·프레임 요소를 지웠습니다.");}
 try{var anG=G(MutationRecord.prototype,"addedNodes").get;A(MutationObserver.prototype.observe,new MutationObserver(function(rs){for(var r=0;r<rs.length;r++){var a=A(anG,rs[r],[]),m=A(nlL,a,[]);for(var i=0;i<m;i++)sweep(A(nlI,a,[i]));}}),[document,{childList:true,subtree:true}]);}catch(e){}
 })();"""
+# Put right after BOOT when askdb gave the frame an id (`?fit=`): the page measures itself and tells the
+# card its size, so that the frame fits it (static/appfit.js). Only sizes and three flags go out, at most
+# about ten times a second and only when they change. Its height is its content's, not its viewport's (the
+# body's box and margins; the document's own height only when it really overflows), so a frame grown to
+# fit never makes the page taller; a page whose height follows its frame anyway (100vh, min-height:100vh)
+# is seen growing by exactly what the frame grew and is reported as `fill`, and the card stops growing it.
+# `--askdb-frame-height` on the root tells the page the frame's height (its viewport) in CSS too.
+FIT_ID = re.compile(r"[A-Za-z0-9]{16,64}")
+FIT = r"""(function(){"use strict";
+var I=%s,W=window,P=W.parent,A=Reflect.apply,post=P.postMessage,D=document,M=Math,gcs=W.getComputedStyle,
+RO=W.ResizeObserver,MO=W.MutationObserver,st=W.setTimeout,now=Date.now,t=0,last=-1e9,lh=-1,l2=-1,lw=-1,lf="",lv=-1,pv=-1,ph=-1,fill=false;
+function px(v){v=parseFloat(v);return v>0?v:0;}
+function clear(c){c=String(c||"").replace(/\s/g,"");return c===""||c==="transparent"||c==="rgba(0,0,0,0)";}
+function own(e){if(!e)return false;var s=A(gcs,W,[e]);return !clear(s.backgroundColor)||(s.backgroundImage&&s.backgroundImage!=="none");}
+function dark(){var d=D.documentElement,m=D.querySelector('meta[name="color-scheme"]');
+return String(A(gcs,W,[d]).colorScheme||"").indexOf("dark")>=0||!!(m&&String(m.getAttribute("content")||"").indexOf("dark")>=0);}
+function measure(){t=0;var d=D.documentElement,b=D.body,v=W.innerHeight,h=0,w,s,f,e,m,n=now();if(!d)return;
+if(n-last<100){later(101-(n-last));return;}
+if(v!==lv){lv=v;try{d.style.setProperty("--askdb-frame-height",v+"px");}catch(e){}}
+if(b){s=A(gcs,W,[b]);e=b.lastElementChild;m=px(s.marginBottom);if(e)m=M.max(m,px(A(gcs,W,[e]).marginBottom));h=M.max(b.getBoundingClientRect().bottom+(W.scrollY||0),b.scrollHeight+px(s.marginTop))+m;}
+if(!b||d.scrollHeight>v+1)h=M.max(h,d.scrollHeight);
+w=M.max(d.scrollWidth,b?b.scrollWidth:0);
+if(pv>=0&&v!==pv&&h>=v-2&&ph>=pv-2&&M.abs((h-v)-(ph-pv))<=2)fill=true;
+pv=v;ph=h;h=M.min(M.ceil(h),100000);w=M.min(M.ceil(w),100000);if(h===l2&&h!==lh)h=M.max(h,lh);
+f=(fill?1:0)+","+(own(d)||own(b)?1:0)+","+(dark()?1:0);
+if(h===lh&&w===lw&&f===lf)return;
+if(h!==lh){l2=lh;lh=h;}lw=w;lf=f;last=n;
+try{A(post,P,[{askdbApp:1,kind:"fit",id:I,height:h,width:w,fill:fill,own:f.charAt(2)==="1",dark:f.charAt(4)==="1"},"*"]);}catch(e){}}
+function later(ms){if(!t)t=A(st,W,[measure,ms]);}
+function watch(){try{if(RO){var r=new RO(function(){later(60);});r.observe(D.documentElement);if(D.body)r.observe(D.body);}}catch(e){}
+try{new MO(function(){later(120);}).observe(D.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}
+later(0);}
+if(D.readyState==="loading")D.addEventListener("DOMContentLoaded",watch);else watch();
+W.addEventListener("load",function(){later(0);});W.addEventListener("resize",function(){later(30);});
+var wl=0,wn=0;function can(x,dy){for(;x&&x.nodeType===1&&x!==D.documentElement&&x!==D.body;x=x.parentNode){var o=A(gcs,W,[x]).overflowY;
+if((o==="auto"||o==="scroll")&&x.scrollHeight>x.clientHeight+1&&(dy>0?x.scrollTop+x.clientHeight<x.scrollHeight-1:x.scrollTop>0))return true;}return false;}
+W.addEventListener("wheel",function(e){var dy=e.deltaY,se=D.scrollingElement||D.documentElement,n=now();if(e.defaultPrevented||e.ctrlKey||!dy||!(dy===dy))return;
+dy*=e.deltaMode===1?16:e.deltaMode===2?W.innerHeight:1;
+if(dy>0?se.scrollTop+W.innerHeight<se.scrollHeight-1:se.scrollTop>0)return;if(can(e.target,dy))return;
+if(n-wl>=1000){wl=n;wn=0;}if(++wn>40)return;dy=M.max(-400,M.min(400,dy));
+try{A(post,P,[{askdbApp:1,kind:"wheel",id:I,dy:dy},"*"]);}catch(x){}},{passive:true});
+})();"""
 DATA = ('<script>Object.defineProperty(window,"ASKDB_DATA",{{enumerable:true,value:(function f(v){{'
         'if(v&&typeof v==="object"){{Object.freeze(v);for(var k in v)f(v[k]);}}return v;}})({data})}});</script>')
 HEAD = '<meta charset="utf-8"><script>' + BOOT + "</script>"
@@ -165,9 +207,17 @@ def defused(page: str) -> str:
     return FRAMES.sub(lambda m: f"<{m[1]}askdb-blocked-{m[2].lower()}", HTTP_EQUIV.sub("", REFRESH.sub("", page)))
 
 
-def run_page(page: str, data: dict | None = None) -> bytes:
-    """The page that runs: the boot script first, then the rows if given, then the page `defused`."""
-    head = HEAD
+def fit_script(fit: str | None) -> str:
+    """The measuring script for the frame id `fit`, or nothing when it is not one askdb makes."""
+    if not isinstance(fit, str) or not FIT_ID.fullmatch(fit):
+        return ""
+    return "<script>" + FIT % json.dumps(fit) + "</script>"
+
+
+def run_page(page: str, data: dict | None = None, fit: str | None = None) -> bytes:
+    """The page that runs: the boot script first, then the measuring script when the frame has an id
+    (`fit`), then the rows if given, then the page `defused`."""
+    head = HEAD + fit_script(fit)
     if data is not None:
         blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
         blob = blob.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
@@ -223,10 +273,11 @@ def data_of(entry: dict) -> dict | None:
 
 
 def wiki_body(page: str) -> str:
-    """The body of a wiki note holding the page as code: the wiki never runs it."""
+    """The body of a wiki note holding the page as an ```html block: the wiki shows it as the app (a placeholder
+    until 실행, run only after this PC agreed to that version, `wiki_apps`), its code behind 코드 보기."""
     longest = max((len(run) for run in re.findall(r"`+", page)), default=0)
     fence = "`" * max(3, longest + 1)
-    return (f"대화에서 만든 HTML 앱입니다. 위키에서는 코드로만 보입니다.\n\n{fence}html\n{masked(page).rstrip()}\n{fence}")
+    return (f"대화에서 만든 HTML 앱입니다. 위키에서 실행하려면 실행을 누르세요.\n\n{fence}html\n{masked(page).rstrip()}\n{fence}")
 
 
 # --- what the model is told when the question asks for an app -----------------------------------

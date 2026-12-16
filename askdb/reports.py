@@ -95,6 +95,17 @@ def find(project: Project, rid: str) -> dict:
     return item
 
 
+def _cards(project: Project, ident) -> list[dict]:
+    """The query cards a report runs: those of its dashboard, or of the old single board."""
+    if isinstance(ident, str):
+        from . import dash_fs  # it builds on this module's neighbours
+        try:
+            return dash_fs.cards_of(project, ident)
+        except Exception:  # the dashboard is gone: nothing to run
+            return []
+    return dashboard.load_cards(project)
+
+
 def _checked(project: Project, data: dict) -> dict:
     title = dashboard.title_of(data.get("title"))
     if not title:
@@ -108,7 +119,7 @@ def _checked(project: Project, data: dict) -> dict:
         raise BoardError("요일을 고르세요.")
     cards = data.get("cards", "all")
     if cards != "all":
-        held = {c["id"] for c in dashboard.load_cards(project)}
+        held = {c["id"] for c in _cards(project, data.get("dashboard"))}
         if not (isinstance(cards, list) and cards and all(isinstance(c, str) and c in held for c in cards)):
             raise BoardError("보고서에 담을 카드를 하나 이상 고르세요.")
     formats = data.get("formats")
@@ -117,8 +128,17 @@ def _checked(project: Project, data: dict) -> dict:
     paused = data.get("paused", False)
     if not isinstance(paused, bool):
         raise BoardError("일시 중지 값이 올바르지 않습니다.")
-    return {"title": title, "every": every, "weekday": weekday if every == "weekly" else None, "at": at,
+    made = {"title": title, "every": every, "weekday": weekday if every == "weekly" else None, "at": at,
             "cards": cards, "formats": [f for f in FORMATS if f in formats], "paused": paused}
+    if data.get("dashboard") is not None:
+        from . import dash_fs
+        try:
+            assert isinstance(data["dashboard"], str)
+            dash_fs.find(project, data["dashboard"])
+        except Exception:
+            raise BoardError("대시보드를 고르세요.", 404, "not_found") from None
+        made["dashboard"] = data["dashboard"]
+    return made
 
 
 def add(project: Project, data: dict) -> dict:
@@ -284,7 +304,7 @@ def build(project: Project, item: dict, due: dt.datetime | None) -> dict:
            "result": "failed", "reason": "", "synced_at": None, "files": []}
     path = None
     try:
-        cards = dashboard.load_cards(project)
+        cards = _cards(project, item.get("dashboard"))
         if item["cards"] != "all":
             cards = [c for c in cards if c["id"] in item["cards"]]
         if not cards:

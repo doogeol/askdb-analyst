@@ -551,7 +551,7 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context"}  # numbered evidence is on by default (0.7b)
+                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context", "visuals"}  # numbered evidence is on by default (0.7b)
     assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
     assert entry["retrieval"]["keyword_runs"] == 1  # how the documents were found (의미 검색 or keywords alone)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
@@ -1143,7 +1143,7 @@ def test_settings_api(synced, fake_cli):
     shown = synced.get("/api/settings").json()
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "proof_skip": True, "proof_override": {},
+                                 "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
                                  "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
                                  "context_windows": {}}
@@ -1171,7 +1171,7 @@ def test_settings_api(synced, fake_cli):
     kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "proof_skip": True, "proof_override": {},
+                                 "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
                                  "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
                                  "context_windows": {}}

@@ -139,6 +139,16 @@ def test_rows_go_in_only_when_asked_and_masked(synced, app_entry):  # noqa: F811
     assert data["chart"]["type"] == "bar" and page.index("ASKDB_DATA") > page.index("\"tick\"")
 
 
+def test_the_frame_id_puts_the_measuring_script_in_once_and_a_bad_one_none(synced, app_entry):  # noqa: F811
+    fid = "a1b2c3d4e5f60718293a4b5c"
+    page = synced.get(f"{app_entry}/0/run?fit={fid}&data=1", headers=FRAME)
+    assert page.status_code == 200 and page.headers["content-security-policy"] == POLICY
+    assert page.text.count('kind:"fit"') == 1 and f'var I="{fid}"' in page.text
+    assert page.text.index('"tick"') < page.text.index('kind:"fit"') < page.text.index("ASKDB_DATA")
+    for bad in ("x", "%3C/script%3E" + "a" * 20, fid + "%22", fid * 3):
+        assert 'kind:"fit"' not in synced.get(f"{app_entry}/0/run?fit={bad}", headers=FRAME).text, bad
+
+
 def test_a_huge_app_is_not_run(synced, app_entry, monkeypatch):  # noqa: F811
     monkeypatch.setattr(htmlapp, "MAX_APP", len(CALC) - 1)
     assert synced.get(f"{app_entry}/0/run", headers=FRAME).status_code == 413

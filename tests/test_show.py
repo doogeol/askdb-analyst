@@ -515,7 +515,7 @@ MODES = [("ok", TOOL), ("text-only", TEXT)]
 @pytest.mark.parametrize("mode, golden", MODES)
 def test_a_plain_question_sends_the_0_7_0_bytes(fake_cli, scope_project, tmp_path, monkeypatch, mode, golden):
     monkeypatch.setenv("ASKDB_CITE", "0")
-    backends.update_settings({"followups": False})  # like cite: its sentence for a model without tools is off too
+    backends.update_settings({"followups": False, "visuals": "off"})  # like cite: its sentence (and the 시각화 note) off too
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     with client(tmp_path / "ws") as c:
@@ -537,7 +537,7 @@ def with_map(golden: str, project) -> str:
 @pytest.mark.parametrize("mode, golden", MODES)
 def test_a_gated_question_differs_by_the_note_alone(fake_cli, scope_project, tmp_path, monkeypatch, mode, golden):
     monkeypatch.setenv("ASKDB_CITE", "0")
-    backends.update_settings({"followups": False})  # like cite: its sentence for a model without tools is off too
+    backends.update_settings({"followups": False, "visuals": "off"})  # like cite: its sentence (and the 시각화 note) off too
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     question = f"{QUESTION} diff 해줘"

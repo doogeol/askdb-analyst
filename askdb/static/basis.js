@@ -11,7 +11,7 @@ export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " "
 export const livePages = (entry, all = false) => (Array.isArray(entry.basis?.live) ? entry.basis.live : [])
   .filter((line) => (all || line.state === "ok") && (all || !line.kind || line.kind === "page")).length;
 
-export const has = (entry, parts) => !!(entry.connection || entry.basis?.live?.length || entry.basis || parts.documents.length
+export const has = (entry, parts) => !!(entry.connection || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
   || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
   || (entry.sql && !entry.error));
 
@@ -106,6 +106,17 @@ function section(key, title, ...content) {
     h("h3", { id: key }, title), found);
 }
 
+// Which 시각화 note went with the question (askdb/visuals.py), and what of the drawings could not be drawn: how a
+// person tells whether a model follows the note.
+const VISUAL_WORDS = { off: "끔", auto: "자동", always: "항상" };
+function visualLine(entry) {
+  if (!VISUAL_WORDS[entry.visuals]) return null;
+  const check = entry.visual_check || {};
+  const failed = Array.isArray(check.failed) ? check.failed.length : 0;
+  const more = [check.fixed > 0 && `형식 고침 ${num(check.fixed)}개`, failed > 0 && `그리지 못한 그림 ${num(failed)}개`].filter(Boolean);
+  return h("p", { class: "how-tokens" }, `시각화 안내: ${VISUAL_WORDS[entry.visuals]}${more.length ? ` · ${more.join(" · ")}` : ""}`);
+}
+
 // parts: {documents: [nodes], sql: bool, code(text, key), open(sql), tokens: string|null}
 export function fillPanel(panel, entry, parts) {
   const queries = parts.sql ? entry.queries || [] : [];
@@ -125,6 +136,7 @@ export function fillPanel(panel, entry, parts) {
         summary(`중간 조회 ${num(queries.length)}개`, { "data-key": `${entry.id}-queries` }),
         queries.map((q, i) => parts.code(q, `${entry.id}-q${i}`)))),
     claimsSection(entry),  // 주장: per-sentence marks of the checks (spectrust.js)
+    visualLine(entry),
     parts.tokens && h("p", { class: "how-tokens" }, parts.tokens),
     // a path on this computer: not part of a page that is printed or saved as PDF to be handed on
     entry.artifact && h("div", { class: "basis-file" }, h("p", { class: "how-tokens" }, "리포트 파일"),

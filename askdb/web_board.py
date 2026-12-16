@@ -5,10 +5,18 @@ import asyncio
 
 from starlette.routing import Route
 
-from . import boardfiles, boards, dashboard, slides, xlsx
+from . import boardfiles, boards, dash_fs, dashboard, slides, xlsx
+
+
+MOVED = "대시보드는 새 화면(대시보드 목록)으로 옮겼습니다."
 
 
 def routes(ctx) -> list:
+    def live(project) -> None:
+        """The single board is closed once the dashboards have a tree (design-dashboard-tree §2)."""
+        if dash_fs.moved(project):
+            raise ctx.ApiError(410, MOVED, "moved")
+
     async def changed(hub, function, *args):
         async with hub.edit:  # one change at a time; nothing is awaited inside
             try:
@@ -39,11 +47,13 @@ def routes(ctx) -> list:
     @ctx.api
     async def show(request):
         _, project, _ = ctx.open_project(request)
+        live(project)
         return await guarded(dashboard.show, project)
 
     @ctx.api
     async def add(request):
         _, project, hub, store = ctx.open_store(request)
+        live(project)
         data = await ctx.body(request)
         cid, eid = ctx.string(data, "chat", 40), ctx.string(data, "entry", 40)
         ctx.chat_node(store, cid)
@@ -56,6 +66,7 @@ def routes(ctx) -> list:
     @ctx.api
     async def change(request):
         _, project, hub = ctx.open_project(request)
+        live(project)
         data = await ctx.body(request)
         card = await changed(hub, dashboard.change_card, project, request.path_params["card"], data)
         return {"id": card["id"], "title": card["title"], "w": card["w"]}
@@ -63,12 +74,14 @@ def routes(ctx) -> list:
     @ctx.api
     async def remove(request):
         _, project, hub = ctx.open_project(request)
+        live(project)
         await changed(hub, dashboard.remove_card, project, request.path_params["card"])
         return {}
 
     @ctx.api
     async def order(request):
         _, project, hub = ctx.open_project(request)
+        live(project)
         data = await ctx.body(request)
         await changed(hub, dashboard.reorder, project, data.get("order"))
         return {}
@@ -76,6 +89,7 @@ def routes(ctx) -> list:
     @ctx.api
     async def refresh(request):
         _, project, hub = ctx.open_project(request)
+        live(project)
         data = await ctx.body(request)
         done = await bring_up_to_date(project, hub, ctx.boolean(data, "force", False))
         return {**await guarded(dashboard.show, project), "busy": not done}
@@ -83,6 +97,7 @@ def routes(ctx) -> list:
     async def export(request):
         """The dashboard as one file, of cards computed from the warehouse there is now."""
         name, project, hub = ctx.open_project(request)
+        live(project)
         kind = request.path_params["kind"]
         if kind not in ("xlsx", "pptx"):
             raise ctx.ApiError(404, "없는 형식입니다.", "not_found")

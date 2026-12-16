@@ -7,7 +7,7 @@ stored it: the conversation, the answer and the item's id name it, never a path.
   against the catalog id and its sha256; never SVG).
 - `GET {entry}/related/{rid}/table`: the rows of a related table (the catalog's, else the stored first rows).
 - `POST {entry}/related/wiki`: a new wiki page with the pictures (as wiki pictures) and their ids.
-- `POST {entry}/related/pin`: a 대시보드 card of the pictures.
+- `POST {entry}/related/pin`: a 대시보드 card of the pictures (`dashboard`: which one, when there is a tree).
 Nothing here calls a model.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ import secrets
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import chats, dashboard, imgjob, osdep, relpics, wiki, wiki_fs, web_wiki_tree
+from . import autosync, boards, chats, dash_fs, dashboard, imgjob, osdep, relpics, wiki, wiki_fs, web_wiki_tree
 from .db import run_query
 
 MAX_ORIGINAL = 20_000_000
@@ -184,16 +184,41 @@ def routes(ctx) -> list:
         project, hub, _, cid, entry = await read(request)
         data = await ctx.body(request)
         picked = chosen(entry, data)
+        heading = dashboard.title_of(data.get("title")) or dashboard.title_of("관련 그림 · " + str(entry.get("question") or ""))
+        source = {"chat": cid, "entry": str(entry.get("id"))}
+        question = str(entry.get("question") or "")[:500]
+
+        def add_to_tree() -> tuple:
+            target = data.get("dashboard")
+            if target is not None and not (isinstance(target, str) and dash_fs.DASH_ID.fullmatch(target)):
+                raise ctx.ApiError(404, "대시보드를 찾을 수 없습니다.", "not_found")
+            sha = data.get("sha")
+            if sha is not None and not isinstance(sha, str):
+                raise ctx.ApiError(400, "sha: 문자열이어야 합니다.")
+            try:
+                if dash_fs.pending(project):
+                    dash_fs.migrate(project)
+                return dash_fs.pin_pictures(project, target, sha, heading or "관련 그림",
+                                            relpics.card_items(picked, None), source, question)
+            except (wiki.WikiError, boards.BoardError) as exc:
+                raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
+
+        if dash_fs.moved(project):  # the old board is no longer shown: the card goes into a dashboard file
+            await autosync.yield_to_person(hub)
+            async with hub.edit:
+                ctx.idle_for_edit(hub)
+                card, board = await ctx.blocking(add_to_tree)
+            return {"id": card["id"], "title": card["title"], "dashboard": board["id"],
+                    "dashboard_title": board["title"]}, 201
 
         def add() -> dict:
             cards = dashboard.load_cards(project)
             if len(cards) >= dashboard.MAX_CARDS:
                 raise dashboard.BoardError(f"대시보드 카드는 {dashboard.MAX_CARDS}장까지입니다. 쓰지 않는 카드를 떼세요.", 409, "full")
             items = relpics.card_items(picked, None)
-            title = dashboard.title_of(data.get("title")) or dashboard.title_of("관련 그림 · " + str(entry.get("question") or ""))
-            card = {"id": f"d{secrets.token_hex(5)}", "title": title or "관련 그림", "view": relpics.CARD_VIEW,
-                    "w": 2 if len(items) > 2 else 1, "from": {"chat": cid, "entry": str(entry.get("id"))},
-                    "items": items, "question": str(entry.get("question") or "")[:500], "created": chats._now()}
+            card = {"id": f"d{secrets.token_hex(5)}", "title": heading or "관련 그림", "view": relpics.CARD_VIEW,
+                    "w": 2 if len(items) > 2 else 1, "from": source,
+                    "items": items, "question": question, "created": chats._now()}
             dashboard._store(project, [*cards, card])
             return card
 

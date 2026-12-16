@@ -108,7 +108,7 @@ def test_export_leaves_out_local_repos_sites_warehouse(tmp_path):
 def test_export_options_drop_chats_uploads_wiki(tmp_path):
     ws = workspace(tmp_path)
     p = project_with_everything(ws)
-    by_option = {"wiki": WIKI, "chats": CHATS, "uploads": UPLOADS}
+    by_option = {"wiki": WIKI, "dashboards": [], "chats": CHATS, "uploads": UPLOADS}  # no dashboards in this project
     for on in ([], ["wiki"], ["chats"], ["uploads"], ["wiki", "chats"], ["chats", "uploads"], ["wiki", "chats", "uploads"]):
         path = backup.create(p, "export", options=set(on))
         assert shape(names_of(path)) == sorted(FIXED + [rel for option in on for rel in by_option[option]]), on
@@ -117,7 +117,7 @@ def test_export_options_drop_chats_uploads_wiki(tmp_path):
                         *(["chats/trash"] if "chats" in on else [])], left
     assert manifest_of(backup.create(p, "export", with_reports=True))["left_out"] == ["local", "warehouse", "repos", "sites", "chats/trash"]
     with pytest.raises(ValueError):
-        backup.create(p, "export", options={"local"})  # only the three options exist
+        backup.create(p, "export", options={"local"})  # only the options named in EXPORT_OPTIONS exist
 
 
 def secrets_found(needles: set[bytes], *roots: Path) -> list[str]:

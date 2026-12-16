@@ -3,3 +3,10 @@ Copyright 2026 doogeol
 
 This product includes third-party components that keep their own licences; see the notices shown in the app
 (설정 > 화면 > 오픈 소스 라이선스) and askdb/NOTICE-libpff.txt.
+
+The look of askdb's diagrams and charts (askdb/static/look.json) is adapted from diagram-design by Cathryn Lavery
+(https://github.com/cathrynlavery/diagram-design, MIT License, Copyright (c) 2025 Cathryn Lavery);
+its notice and licence text are in askdb/NOTICE-diagram-design.txt.
+The categorical and sequential chart colours follow the validated reference palette of the dataviz
+charting method (the red arm of the diverging ramp is askdb's own); the colour checks in tests/test_look.py are re-implemented from its published
+formulas (WCAG 2 contrast, OKLab, Machado et al. 2009 colour-vision simulation).

@@ -512,7 +512,7 @@ Zoom: the existing picture zoom (`wikizoom.js`) on click.
 - Block editing: the code on the left, the drawing live on the right (300 ms after typing stops).
 - Help popover with the subset on one screen: `지원하는 문법`.
 - Unsupported kind (`gantt`, `classDiagram`…): `이 종류의 다이어그램은 아직 그리지 못합니다. 코드는 그대로 둡니다.`
-- Print: the `<img>` prints. Share file: still code in v1; embedding the SVG there is a later one-line use of `diagram.render`.
+- Print: the `<img>` prints. Share file, link, report and slides: drawn since 0.8.3, see §6.7.
 
 ### 6.6 Safety, tests, size
 
@@ -527,6 +527,37 @@ Zoom: the existing picture zoom (`wikizoom.js`) on click.
 - Size: ~600 lines Python (flowchart ~400, sequence ~200), ~150 JS, 3-4 days. Flowchart ships first; sequence is its own commit.
 
 ---
+
+
+### 6.7 Diagrams that leave the app, and one look everywhere (0.8.3)
+
+The owner's rule: a shared or exported diagram is a drawing, never its Mermaid or ```diagram text.
+
+- `askdb/diagram_svg.py` draws, in pure Python and deterministically, askdb's own ```diagram spec (a line by
+  line port of `boxdiagram.js` `parseSpec`/`layersOf`; `tests/test_diagram_svg.py` runs both on the same
+  specs and compares the readings) and the Mermaid subset: flowchart, sequenceDiagram, and small subsets of
+  stateDiagram(-v2), erDiagram and timeline. Caps: the box spec's 60 boxes / 120 arrows / 12 groups (as the
+  JS), the Mermaid flowchart's 200 / 400 (as before), 60 states or entities, 40 timeline periods.
+- Layout: ranks by the arrows with cycles turned (`diagram.layers_of`), barycentre ordering with stand-ins
+  for long arrows (`diagram.arrange`), each arrow its own attach point (spread in the order of the other
+  end, 12 px or more apart; a box grows to make room) and its own track in each gap, right-angled with
+  rounded bends; groups of the box spec are bands, an arrow that skips a band takes a corridor at the side.
+  Labels sit beside their own line on a paper mask, clear of boxes and of other lines.
+- Look (adapted from diagram-design by Cathryn Lavery, MIT; `askdb/NOTICE-diagram-design.txt`): paper and
+  ink, quiet tones for the colour words, `#강조` (accent) for the one or two focal boxes, 1 px strokes, no
+  shadows, sans for names, mono for Latin technical labels (12 px sans for Hangul), a serif title.
+  One table of looks (`LOOKS`) makes both the CSS classes and the slide shapes.
+- Where: share files and links of notes and conversations (`wiki_share._Draw`), the answer report
+  (`md.to_html` → `chart.write_report`), slides (`slides.py`: the viewer shows the SVG as a picture, the
+  .pptx draws the same scene as native shapes and connectors). Under each picture a `<details>` holds the
+  source, and an `SVG로 내려받기` link carries a standalone copy (its own `<style>`, light and dark).
+  What cannot be drawn is a short box saying why, with the source open under it.
+- Safety: classes only, no `style` attribute, no link, no script; `svg.safe` must pass; the share pages'
+  tag check knows each element and attribute a diagram makes (`diagram_svg.attribute_ok`) and nothing more.
+  Secrets are masked in the source before it is drawn.
+- In the app: the server picture (`POST /wiki/diagram`) is the same drawing on the app's paper; the
+  ```diagram view keeps its focusable HTML boxes and is restyled with the same tokens (`--dg-*` in
+  `wiki.css`), arrows at right angles with their own attach points.
 
 ## 7. Files touched (summary)
 

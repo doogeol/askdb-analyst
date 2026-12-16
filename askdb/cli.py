@@ -761,6 +761,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-chats", action="store_true", help="대화를 넣지 않기")
     p.add_argument("--no-uploads", action="store_true", help="올린 파일을 넣지 않기")
     p.add_argument("--no-wiki", action="store_true", help="위키를 넣지 않기")
+    p.add_argument("--no-dashboards", action="store_true", help="대시보드를 넣지 않기")
     p.add_argument("--reports", action="store_true", help="리포트 파일(artifacts)도 넣기")
     given = argparse.ArgumentParser(add_help=False)  # `import` takes its folder after `--name`: parsed apart, below
     given.add_argument("zip", help="askdb가 만든 zip 파일")

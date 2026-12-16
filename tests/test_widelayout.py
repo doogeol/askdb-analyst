@@ -72,7 +72,7 @@ def test_no_fixed_reading_column_is_left_unoverridden():
     assert found, "the scan found nothing: the pattern is out of date"
     for selector in found:
         assert selector in kept or (selector in overridden and overridden[selector] in layout), selector
-    assert read("board.css").count("max-width:1200px") == 1 and ".board-column.column{max-width:var(--column-max)}" in layout
+    assert read("board.css").count("max-width:1280px") == 1 and ".board-column.column{max-width:var(--column-max)}" in layout
 
 
 def test_layout_css_loads_last_and_layout_js_before_the_first_paint():

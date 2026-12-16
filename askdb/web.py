@@ -38,14 +38,14 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import connections, ctxwindow, imgjob, keyword_note, lanaccess, live, longctx, ports, runq, schema_digest, scoped, specfacts, spectrust, timing, web_connections
-from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
-                location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
+from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chart, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
+                location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, visuals, website, wiki, wiki_assets, xlsx)
 from . import wiki_limits
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_account, web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material, web_outlook,
                web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai,
-               web_wiki_tree, web_wiki_organize, web_share, web_saved, web_board, web_reports, reports,
-               web_wiki_more, web_spectrust, web_htmlapp,
+               web_wiki_tree, web_wiki_organize, web_share, web_saved, web_board, web_reports, reports, web_dash, dash_fs, dash_ai, dash_templates,
+               web_wiki_more, web_spectrust, web_htmlapp, web_dashapp, web_wiki_apps,
                web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs, web_images, web_access, web_pick, web_catalog)
 from . import web_relpics  # 관련 그림 · 표 (chat-pictures)
 from .config import Project
@@ -96,6 +96,11 @@ BODY_RULES = [
     ("PUT", re.compile(r"/api/projects/[^/]+/wiki/drafts/.+"), JSON, MAX_DRAFT),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/history/.+"), JSON, MAX_DRAFT),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/assets"), OCTETS, wiki_assets.MAX_IMAGE + 1),
+    ("POST", re.compile(r"/api/projects/[^/]+/dash/assets"), OCTETS, wiki_assets.MAX_IMAGE + 1),
+    ("PATCH", re.compile(r"/api/projects/[^/]+/dash/b/[^/]+"), JSON, MAX_WIKI),  # a text card of 20,000 characters
+    ("PUT", re.compile(r"/api/projects/[^/]+/dash/b/[^/]+/draft"), JSON, MAX_DRAFT),
+    ("POST", re.compile(r"/api/projects/[^/]+/dash/b/[^/]+/objects"), JSON, MAX_DRAFT),  # code blocks named by their text
+    ("POST", re.compile(r"/api/projects/[^/]+/dash/app-assets"), OCTETS, htmlapp.MAX_APP + 1),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/html"), OCTETS, wiki_assets.MAX_DOC + 1),
 ]
 TICKET_SECONDS = 60
@@ -128,14 +133,16 @@ HEADERS = {
     "X-Frame-Options": "DENY",
 }
 # The one thing askdb lets itself frame: HTML a model wrote, which may not run or fetch anything.
-PREVIEW = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/(?:html|svg)/[0-9]+")
+PREVIEW = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/(?:html|svg)/[0-9]+"
+                     r"|/api/projects/[^/]+/dash/b/b[0-9a-f]{10}/cards/d[0-9a-f]{10}/svg")  # a dashboard's svg card
 PREVIEW_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
                                "form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox",
     "X-Frame-Options": "SAMEORIGIN",
 }
 # The same block run on a person's press (design chat web app): scripts in an opaque origin, nothing else.
-RUN = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/html/[0-9]+/run")
+RUN = re.compile(r"/api/projects/[^/]+/chats/c[0-9a-f]{10}/entries/[^/]+/html/[0-9]+/run"
+                 r"|/api/projects/[^/]+/wiki/apps/run")  # and a wiki note's app (web_wiki_apps)
 # A wiki picture: it replaces the page's policy with its own, and may be kept by the browser.
 ASSET = re.compile(r"/api/projects/[^/]+/wiki/assets/[0-9a-f]{20}\.(?:png|jpg|gif|webp)")
 # An uploaded HTML document of the wiki, and the same file as a download (design wiki html §4).
@@ -349,7 +356,7 @@ class Guard:
                 return 403, "not_local", "이 PC에서만 열 수 있습니다."
             if path not in REMOTE_OPEN and not self.signed_in(request):
                 return 401, "no_access", "접속 키가 필요합니다. askdb를 켠 PC의 설정 › 공유에 보이는 주소로 여세요."
-            if not reading and (path in FROM_HERE_ONLY or here_only_prefix(path)):
+            if not reading and (path in FROM_HERE_ONLY or here_only_prefix(path) or RUN_CONSENT.fullmatch(path)):
                 return 403, "from_here_only", web_access.FROM_HERE_ONLY
         if origin is not None and origin not in self.origins:
             return 403, "bad_origin", "허용되지 않은 Origin 입니다."
@@ -394,9 +401,9 @@ class Guard:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers.update(HEADERS)
-                if message["status"] == 200 and PREVIEW.fullmatch(scope["path"]):
+                if message["status"] == 200 and (PREVIEW.fullmatch(scope["path"]) or web_dashapp.PREVIEW.fullmatch(scope["path"])):
                     headers.update(PREVIEW_HEADERS)
-                if message["status"] == 200 and RUN.fullmatch(scope["path"]):
+                if message["status"] == 200 and (RUN.fullmatch(scope["path"]) or web_dashapp.RUN.fullmatch(scope["path"])):
                     headers.update(htmlapp.RUN_HEADERS)
                 if scope["path"] == "/" or scope["path"].startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
@@ -1150,6 +1157,8 @@ FROM_HERE_PREFIXES = ("/api/data", "/api/pick")
 
 def here_only_prefix(path: str) -> bool:
     return any(path == prefix or path.startswith(prefix + "/") for prefix in FROM_HERE_PREFIXES)
+# The same for agreeing (or taking it back) that an app runs on this PC: a dashboard card's and a wiki note's.
+RUN_CONSENT = re.compile(r"/api/projects/[^/]+/(?:dash/b/[^/]+/cards/[^/]+/app|wiki/apps)/consent")
 
 
 def cookie_name(port: int, control=None) -> str:
@@ -1192,10 +1201,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     # saved: the connection and model a passing test made the default (there was no usable one), for the toast
     # "all": the test of every listed model, [{"id", "state", "step", "reason"}]
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
-    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, specfacts.extra_hook, htmlapp.extra_hook,
-                         keyword_note.extra_hook]
+    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, chart.chart_hook, specfacts.extra_hook, htmlapp.extra_hook,
+                         keyword_note.extra_hook, visuals.extra_hook]
     # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
-    answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook, trust_hook]
+    answer_hooks: list = [visuals.answer_hook, cite.hook, svg.hook, basis.hook, wiki_chat.hook, trust_hook]
     # fn() -> list of activity entries (see `activity`), appended by the `web_*` modules.
     activity_hooks: list = []
     # async fn() run first at shutdown, appended by the `web_*` modules.
@@ -1366,7 +1375,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         listed_projects = [] if maintenance["setup"] else [summary(p) for p in project_folders()]
         return {"workspace": str(workspace), "projects": listed_projects, "ai": ai,
                 "version": __version__, "formats": extract.available(), "xlsx": xlsx.available(),
-                "data": data_status(), "os": {"kind": osdep.os_kind(), "sep": os.sep, "home": str(Path.home())},
+                "data": data_status(), "visuals": await blocking(visuals.saved_level), "os": {"kind": osdep.os_kind(), "sep": os.sep, "home": str(Path.home())},
                 **({"remote": control.remote} if control is not None and control.remote else {})}
 
     def activity() -> list[dict]:
@@ -1657,7 +1666,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         _, _, _, store = open_store(request)
         node_id = path_id(request)
         data = await body(request)
-        keys = ("title", "parent", "pinned", "scope", "model", "effort", "answer_mode", "connection")
+        keys = ("title", "parent", "pinned", "scope", "model", "effort", "answer_mode", "connection", "visuals")
         if data.get("connection") is not None and data["connection"] not in backends.BACKENDS:
             raise ApiError(400, "없는 연결입니다.", "bad_choice")
         if "model" in data or "effort" in data:
@@ -2475,7 +2484,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     for module in (web_chats, web_chats_tree, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
                     web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
                     web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
-                    web_spectrust, web_htmlapp, web_catalog, web_images, web_account, web_access, web_pick, web_connections, web_relpics, web_outlook):
+                    web_spectrust, web_htmlapp, web_catalog, web_images, web_account, web_access, web_pick, web_connections, web_relpics, web_outlook, web_dash, web_dashapp, web_wiki_apps):
         routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
                     middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control,

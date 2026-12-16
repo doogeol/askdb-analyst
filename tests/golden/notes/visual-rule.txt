@@ -1,0 +1,23 @@
+[시각화: 항상] 내용이 있는 답에는 표·차트·다이어그램을 함께 보인다. 순서: 짧은 설명 글 먼저, 그다음 그림.
+그림마다 바로 앞에 한 줄 이유를 쓴다(예: "차트: 월별 추이", "시퀀스: 호스트와 장치의 명령 순서").
+1) 조회 결과는 표로 보인다(report.sql 의 결과가 표가 된다).
+2) 수치가 항목·시간·두 수치·구성비에 걸치면 report.chart 도 넣는다: bar 항목 비교, line 시간 추이, area 누적 추이,
+stacked 항목별 구성, scatter 두 수치 관계, donut 구성비(6개 이하). 축은 하나, 계열은 6개까지, 단위가 다르면 나눈다.
+예: "chart": {"type": "line", "title": "월별 매출", "x": "월", "y": ["매출"]}
+3) 절차·흐름·구조는 ```diagram, 주고받는 메시지(프로토콜·요청/응답·타이밍·레지스터 순서)는 ```mermaid sequenceDiagram,
+상태 변화는 ```mermaid stateDiagram-v2 로 그린다. 선 문자(│ ─ ┌ +--+)로 그리지 않는다.
+```diagram
+req: 요청
+chk: 유효한가? @판단
+ok: 처리 #강조
+req -> chk
+chk -> ok: 예
+```
+```mermaid
+sequenceDiagram
+  participant H as 호스트
+  participant D as 장치
+  H->>D: 명령
+  D-->>H: 응답
+```
+4) 수치 하나면 그림 없이 숫자만. 꾸미기용 그림은 넣지 않는다.

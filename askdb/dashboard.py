@@ -61,6 +61,18 @@ def _store(project: Project, cards: list[dict]) -> None:
     chats._write_json(boards.folder(project, make=True) / FILE, {"version": VERSION, "cards": cards})
 
 
+def _same_x(spec: dict, labels: list[str], head: list, columns: list, names: list) -> bool:
+    """Whether `labels` are the x of the stored chart: as they are, or, for a donut whose small slices were
+    folded into 기타, as chart.fold makes them of the stored values."""
+    if labels == spec.get("x"):
+        return True
+    if spec.get("type") != "donut" or not spec.get("folded") or len(names) != 1:
+        return False
+    at = columns.index(names[0])
+    values = [r[at] if isinstance(r[at], (int, float)) and not isinstance(r[at], bool) else 0 for r in head]
+    return chart.fold(labels, values)[0] == spec.get("x")
+
+
 def definition(entry: dict, view: str) -> dict:
     """What a card of `view` keeps of a stored answer; BoardError when the answer cannot make one."""
     result = entry.get("result")
@@ -84,7 +96,7 @@ def definition(entry: dict, view: str) -> dict:
             head = rows[:MAX_ROWS]
             # the stored chart holds the x values, not the name of their column: it is the one that has them
             x = next((name for i, name in enumerate(columns)
-                      if name not in names and [str(r[i]) for r in head] == spec.get("x")), None)
+                      if name not in names and _same_x(spec, [str(r[i]) for r in head], head, columns, names)), None)
             if x is not None and names and all(name in columns for name in names):
                 return {"sql": sql, "chart": {"type": spec.get("type"), "x": x, "y": names,
                                               "title": title_of(spec.get("title"))}}
@@ -205,11 +217,17 @@ def compute(project: Project, card: dict) -> dict | None:
     return found
 
 
-def refresh(project: Project, force: bool = False) -> None:
-    """Compute the cards that have nothing from the warehouse of now (all of them with `force`)."""
-    for card in load_cards(project):
+def refresh_cards(project: Project, cards: list[dict], force: bool = False) -> None:
+    """Compute the given cards (their stored SQL, through `run_query`) that have nothing from the
+    warehouse of now, all of them with `force`. One failing card never stops the others."""
+    for card in cards:
         if force or cached(project, card) is None:
             compute(project, card)
+
+
+def refresh(project: Project, force: bool = False) -> None:
+    """Compute the cards that have nothing from the warehouse of now (all of them with `force`)."""
+    refresh_cards(project, load_cards(project), force)
 
 
 def view(project: Project, card: dict) -> dict:
@@ -217,6 +235,7 @@ def view(project: Project, card: dict) -> dict:
     if card.get("view") == relpics.CARD_VIEW:
         return relpics.card_view(card)
     out = {key: card.get(key) for key in ("id", "title", "view", "w", "from", "question", "created")}
+    out.update({key: card[key] for key in ("type", "h") if key in card})  # cards of a dashboard tree
     found = cached(project, card)
     if found is None:
         out["state"] = "pending"

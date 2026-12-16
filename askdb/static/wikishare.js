@@ -14,9 +14,11 @@ function rows(report) {
   const inside = ["글",
     some(report.pictures, (n) => `그림 ${n}개(${bytes(report.picture_bytes)})`),
     some(report.tables, (n) => `표 ${n}개`),
+    some(report.diagrams, (n) => `다이어그램 ${n}개(그림과 원본)`),
     report.evidence_in ? EVIDENCE : null];
   const changed = [
     some(report.masks, (n) => `가린 비밀 ${n}곳`),
+    some(report.diagrams_failed, (n) => `그리지 못한 다이어그램 ${n}개는 원본 글로`),
     some(report.wiki_links, (n) => `위키 링크 ${n}개는 글자로`),
     some(report.page_links, (n) => `문서 링크 ${n}개는 글자로`)];
   const left = [
@@ -165,19 +167,39 @@ export function shareChip(app, path, open) {
   return chip;
 }
 
+// The words of ask.js APP_DATA_WARN (not imported: ask.js imports this module).
+export const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
+export const APPS_RUN = "받는 사람의 브라우저에서 AI가 만든 앱이 격리된 칸 안에서 실행됩니다. 네트워크·저장소는 막혀 있습니다.";
+export const PREVIEW_DEAD = "미리보기에서는 앱이 실행되지 않습니다. 공유한 파일과 링크에서는 실행됩니다.";
+
 // A conversation is shared by the same dialog: `chat` says what differs (design: the chat side of the note share).
 export function openChatShare(app, cid) {
   const sql = h("input", { type: "checkbox", checked: app.advanced(), "data-key": "chat-share-sql" });
+  const apps = h("input", { type: "checkbox", checked: true, "data-key": "chat-share-apps" });
+  const data = h("input", { type: "checkbox", "data-key": "chat-share-data" });
+  const photos = h("input", { type: "checkbox", checked: true, "data-key": "chat-share-photos" });
+  const dataWarn = callout("warn", h("p", null, APP_DATA_WARN));
+  const dataRow = h("label", { class: "check" }, data, "답의 표를 앱에 넣기");
+  const syncApps = () => {
+    dataRow.hidden = !apps.checked;
+    dataWarn.hidden = !(apps.checked && data.checked);
+  };
+  syncApps();
   const limit = h("select", { "data-key": "chat-share-rows", "aria-label": "표 행 수" },
     [[0, "표 빼기"], [10, "10행까지"], [50, "50행까지"], [200, "200행까지"], [1000, "1000행까지"]].map(
       ([value, label]) => h("option", { value, selected: value === 50 }, label)));
   const chat = {
     title: "대화 공유", path: `chat:${cid}`, noun: "대화", url: `${app.base()}/chats/${encodeURIComponent(cid)}/share/build`,
-    body: () => ({ sql: sql.checked, rows: Number(limit.value) }),
+    body: () => ({ sql: sql.checked, rows: Number(limit.value), apps: apps.checked, data: apps.checked && data.checked,
+      photos: photos.checked }),
     options: (again) => {
-      sql.onchange = limit.onchange = again;
+      sql.onchange = limit.onchange = photos.onchange = again;
+      apps.onchange = data.onchange = () => { syncApps(); again(); };
       return h("div", { class: "stack" },
         h("label", { class: "check" }, sql, "SQL 넣기"), h("label", { class: "row" }, "결과 표", limit),
+        h("label", { class: "check" }, apps, "앱을 동작하는 상태로 포함"), h("p", { class: "help" }, APPS_RUN),
+        dataRow, dataWarn,
+        h("label", { class: "check" }, photos, "질문과 함께 보낸 사진 포함"),
         callout("warn", h("p", null, "결과 표와 SQL에는 내부 데이터(고객·금액·내부 이름 등)가 그대로 들어 있을 수 있습니다. 미리보기에서 확인한 뒤 보내세요.")),
         h("p", { class: "help" }, "다른 형식: ",
           h("a", { href: app.exportUrl(cid), download: "", "data-key": "chat-share-md" }, "Markdown(.md)"),
@@ -189,12 +211,17 @@ export function openChatShare(app, cid) {
       return h("dl", { class: "wk-share-report" },
         row("들어가는 것", said([`질문 ${num(report.turns)}개와 답`, some(report.tables, (n) => `표 ${n}개(${num(report.rows)}행)`),
           some(report.charts, (n) => `차트 ${n}개`), report.sql_on && some(report.sql, (n) => `SQL ${n}개`),
-          some(report.diagrams, (n) => `다이어그램 ${n}개는 글자로`)])),
+          some(report.diagrams, (n) => `다이어그램 ${n}개(그림과 원본)`), some(report.svgs, (n) => `그림(SVG) ${n}개`),
+          some(report.photos_in, (n) => `사진 ${n}장`), some(report.apps_running, (n) => `실행되는 앱 ${n}개`),
+          some(report.apps_data, (n) => `표가 들어간 앱 ${n}개`)])),
         row("바뀌는 것", said([some(report.masks, (n) => `가린 비밀 ${n}곳`),
+          some(report.diagrams_failed, (n) => `그리지 못한 다이어그램 ${n}개는 원본 글로`),
           some(report.secret_columns, (n) => `비밀 이름의 열 ${n}개는 값을 가림`),
           some(report.cut, (n) => `표 ${n}행은 잘림`), some(report.tables_off, (n) => `표 ${n}개는 뺌`)])),
-        row("빠지는 것", said(["근거·참고 파일 목록", "모델·소요 시간", "다른 대화", some(report.photos, (n) => `첨부 사진 ${n}장`)])),
-        row("주의", [report.large && h("p", null, "파일이 10 MB를 넘어 메일 첨부 한도를 넘을 수 있습니다."), h("p", null, ALWAYS)]));
+        row("빠지는 것", said(["근거·참고 파일 목록", "모델·소요 시간", "다른 대화", some(report.photos, (n) => `첨부 사진 ${n}장`),
+          !report.apps_on && some(report.apps_boxed, (n) => `앱 ${n}개는 실행하지 않고 코드만`)])),
+        row("주의", [report.large && h("p", null, "파일이 10 MB를 넘어 메일 첨부 한도를 넘을 수 있습니다."),
+          report.apps_data > 0 && h("p", null, APP_DATA_WARN), h("p", null, ALWAYS)]));
     },
     stale: "대화가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.",
   };
@@ -251,6 +278,7 @@ export function openShare(app, path, first = "file", chat = null) {
       title: "미리보기 (실제로 나가는 파일)", referrerpolicy: "no-referrer" });
     const focused = document.activeElement === evidence;  // a newer answer redraws the box under the keyboard
     fill(preview, h("p", { class: "help" }, "미리보기 (실제로 나가는 파일)"), frame,
+      made.report.apps_running > 0 && h("p", { class: "help", "data-key": "wk-share-apps-dead" }, PREVIEW_DEAD),
       chat ? extra : made.report.evidence ? evidenceRow : null, chat ? chat.rows(made.report) : rows(made.report),
       h("p", { class: "wk-share-file" }, "파일 ", h("strong", null, made.name), ` · ${bytes(made.report.bytes)}`));
     if (focused) evidence.focus();

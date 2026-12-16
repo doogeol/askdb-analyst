@@ -1,0 +1,2 @@
+[시각화: 빠른 답] 결과는 표로 보인다. 도움이 되면 차트나 다이어그램 하나만 더한다(앞에 한 줄 이유).
+차트는 report.chart(bar·line·area·stacked·scatter·donut), 흐름은 ```diagram, 메시지 순서는 ```mermaid sequenceDiagram.
