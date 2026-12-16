@@ -94,12 +94,131 @@ def injected(adapter) -> str | None:
                  and (name in adapter.BANNED_ENV or pattern is not None and pattern.fullmatch(name))), None)
 
 
-def refusal(adapter) -> str | None:
+# --- the company environment: address and credential variables, used only with an informed consent ------
+
+ENV_VERSION = 1  # of the environment consent's words; raising it asks again
+ENV_PENDING = ("이 PC의 환경 변수({names})가 이 연결의 주소나 인증 정보를 정합니다. 설정 › AI 연결에서 내용을 확인하고 "
+               "'이 환경 그대로 사용'을 눌러야 씁니다.")
+ENV_CHANGED = ("환경 변수가 동의한 때와 달라졌습니다({what}). 설정 › AI 연결에서 다시 확인하고 "
+               "'이 환경 그대로 사용'을 눌러 주세요.")
+CREDENTIAL = re.compile(r".*(KEY|TOKEN|SECRET|HEADERS|AUTH|FILE_DESCRIPTOR|PASSWORD|CREDENTIALS).*")
+LOOPBACK = re.compile(r"localhost|127(?:\.\d{1,3}){3}|::1", re.IGNORECASE)
+# Used by a cloud route that a USE_* switch turns on; listed (names only) only when such a switch is set.
+ROUTE_NAMES = re.compile(r"AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|PROFILE|REGION|DEFAULT_REGION)"
+                         r"|GOOGLE_APPLICATION_CREDENTIALS|CLOUD_ML_REGION|ANTHROPIC_VERTEX_PROJECT_ID"
+                         r"|AZURE_\w*|ANTHROPIC_FOUNDRY_\w*")
+ROUTES = {"BEDROCK": "AWS Bedrock", "VERTEX": "Google Vertex AI", "FOUNDRY": "Microsoft Foundry",
+          "ANTHROPIC_AWS": "Anthropic on AWS", "MANTLE": "Mantle", "GATEWAY": "게이트웨이"}
+
+
+def origin_of(value: str) -> str | None:
+    """scheme://host[:port] of an address, nothing else (no user, password, path or query); None if unreadable."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(str(value).strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not host or not re.fullmatch(r"[A-Za-z0-9._:-]+", host):
+        return None
+    host = f"[{host}]" if ":" in host else host.lower()
+    return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "")
+
+
+def loopback(origin: str) -> bool:
+    from urllib.parse import urlsplit
+    try:
+        return bool(LOOPBACK.fullmatch(urlsplit(origin).hostname or ""))
+    except ValueError:
+        return False
+
+
+def env_names(adapter) -> list[str]:
+    """The names (never the values) of the set variables that give the app an address, a route or a credential."""
+    pattern = getattr(adapter, "BANNED_PATTERN", None)
+    names = {name for name in os.environ if os.environ.get(name) and (
+        name in adapter.BANNED_ENV or pattern is not None and pattern.fullmatch(name))}
+    if any("_USE_" in name for name in names):
+        names |= {name for name in os.environ if os.environ.get(name) and ROUTE_NAMES.fullmatch(name)}
+    return sorted(names)
+
+
+def env_origins(adapter, names: list[str]) -> list[str]:
+    """Where the app sends with this environment: the address variables' origins, a cloud route, or the
+    vendor's own address. Only the address variables' values are read, and only for their origin."""
+    out = []
+    for name in names:
+        if name.endswith(("BASE_URL", "SERVER_URL", "OAUTH_URL")):
+            out.append(origin_of(os.environ.get(name, "")) or f"읽을 수 없는 주소({name})")
+        elif "UNIX_SOCKET" in name:
+            out.append("unix socket")
+        elif "_USE_" in name:
+            out.append(next((label for key, label in ROUTES.items() if name.endswith("_USE_" + key)), name))
+    return sorted(set(out)) or [getattr(adapter, "DEFAULT_ORIGIN", adapter.VENDOR)]
+
+
+def env_state(adapter) -> dict | None:
+    """What the card shows and the consent binds to; None when no such variable is set."""
+    names = env_names(adapter)
+    if not names:
+        return None
+    origins = env_origins(adapter, names)
+    credentials = [name for name in names if CREDENTIAL.fullmatch(name)]
+    warnings = []
+    if credentials:
+        warnings.append("이 키/토큰으로 요금이 부과되고 회사 정책이 적용됩니다.")
+    for origin in origins:
+        if origin.startswith("http://") and not loopback(origin):
+            warnings.append(f"{origin} 는 암호화되지 않은 주소(http)입니다. 전송 내용이 네트워크에서 보일 수 있습니다.")
+    return {"names": names, "origins": origins, "credentials": credentials, "warnings": warnings}
+
+
+def env_text(state: dict) -> str:
+    return (f"질문, 관련 문서 조각과 조회 결과가 {', '.join(state['origins'])} 로 전송됩니다"
+            + (" (이 변수들의 인증 정보로)" if state["credentials"] else "") + ". askdb는 비밀값을 읽거나 복사·저장·"
+            "기록·표시하지 않고, 본인의 터미널에서와 똑같이 앱이 이 변수들을 그대로 물려받게만 합니다.")
+
+
+def check_env_consent(value) -> dict | None:
+    if (isinstance(value, dict) and type(value.get("version")) is int and isinstance(value.get("at"), str)
+            and all(isinstance(value.get(k), list) and all(isinstance(x, str) and len(x) <= 300 for x in value[k])
+                    for k in ("names", "origins"))):
+        return {key: value[key] for key in ("names", "origins", "at", "version")}
+    return None
+
+
+def new_env_consent(state: dict) -> dict:
+    return {"names": list(state["names"]), "origins": list(state["origins"]),
+            "at": dt.datetime.now().isoformat(timespec="seconds"), "version": ENV_VERSION}
+
+
+def env_problem(adapter, consent: dict | None) -> str | None:
+    """Why the company environment keeps this app from running: no consent, or a consent to another one."""
+    state = env_state(adapter)
+    if state is None:
+        return None
+    if consent and consent.get("version") == ENV_VERSION and consent.get("names") == state["names"] \
+            and consent.get("origins") == state["origins"]:
+        return None
+    if consent:
+        what = [f"변수 {', '.join(sorted(set(state['names']) ^ set(consent.get('names') or [])))}"] \
+            if state["names"] != consent.get("names") else []
+        what += ["전송 주소"] if state["origins"] != consent.get("origins") else []
+        return ENV_CHANGED.format(what=", ".join(what) or "동의 문구")
+    return ENV_PENDING.format(names=", ".join(state["names"][:6]))
+
+
+def env_active(adapter, consent: dict | None) -> bool:
+    """The app runs with the company environment the person agreed to."""
+    return env_state(adapter) is not None and env_problem(adapter, consent) is None
+
+
+def refusal(adapter, env_consent: dict | None = None) -> str | None:
     """Why nothing of this app may be started, not even its `--version`."""
     if reason := unavailable():
         return reason
-    if name := injected(adapter):
-        return INJECTED.format(name=name)
+    if reason := env_problem(adapter, env_consent):
+        return reason
     if not osdep.has_display() or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return NO_DESKTOP
     if osdep.volume_kind(Path(adapter.home())) == "remote":
@@ -111,7 +230,18 @@ def refusal(adapter) -> str | None:
 # --- settings ---------------------------------------------------------------------------------
 
 def defaults() -> dict:
-    return {"model": None, "effort": None, "consent": None, "bin": None}
+    return {"model": None, "effort": None, "consent": None, "bin": None, "env": None, "found": None}
+
+
+def check_found(value) -> dict | None:
+    """How a saved executable was found by askdb itself (shell discovery): the method key and when."""
+    if isinstance(value, dict) and isinstance(value.get("method"), str) and re.fullmatch(r"[a-z_]{1,30}", value["method"]) \
+            and isinstance(value.get("at"), str) and len(value["at"]) <= 40:
+        out = {"method": value["method"], "at": value["at"]}
+        if isinstance(value.get("replaced"), str) and len(value["replaced"]) <= 1000:
+            out["replaced"] = value["replaced"]
+        return out
+    return None
 
 
 def check_bin(value) -> str | None:
@@ -148,7 +278,8 @@ def check_consent(value) -> dict | None:
 
 def check_section(adapter, data: dict) -> dict:
     return {"model": check_model(data.get("model")), "effort": check_effort(adapter, data.get("effort")),
-            "consent": check_consent(data.get("consent")), "bin": check_bin(data.get("bin"))}
+            "consent": check_consent(data.get("consent")), "bin": check_bin(data.get("bin")),
+            "env": check_env_consent(data.get("env")), "found": check_found(data.get("found"))}
 
 
 def load_section(adapter, data) -> dict:
@@ -161,6 +292,8 @@ def load_section(adapter, data) -> dict:
     out["consent"] = check_consent(data.get("consent"))
     with contextlib.suppress(ValueError):
         out["bin"] = check_bin(data.get("bin"))
+    out["env"] = check_env_consent(data.get("env"))
+    out["found"] = check_found(data.get("found"))
     return out
 
 
@@ -186,7 +319,8 @@ def consent_text(adapter, login: str) -> dict:
                      "계정 정보나 토큰을 읽거나 저장하지 않습니다. 사용량은 본인 계정의 한도·요금에서 차감됩니다."],
         ["학습 사용과 보관", training],
         ["askdb가 하는 일", "이 앱이 askdb의 읽기 전용 조회 도구 외에는 아무것도 쓰지 못하게 제한하고, 연결 테스트와 "
-                        "매 실행에서 확인합니다. 전송 이후의 처리는 askdb가 통제할 수 없습니다. " + adapter.REDUCED],
+                        "매 실행에서 확인합니다. 연결 확인에 짧은 요청 한 번이 쓰입니다. 전송 이후의 처리는 askdb가 통제할 수 "
+                        "없습니다. " + adapter.REDUCED],
     ]
     return {"title": "본인 계정으로, 이 PC에서만 쓰는 연결입니다", "paragraphs": paragraphs,
             "boxes": [list(box) for box in BOXES], "version": TEXT_VERSION,

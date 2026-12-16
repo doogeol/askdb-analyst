@@ -20,7 +20,7 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "searchsettings.js", "basis.js",
-           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js"}
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js"}
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -831,3 +831,23 @@ def test_a_spec_page_link_is_only_a_path_of_askdb():
     for href, ok in (("/api/x", True), ("#p3", True), ("//evil.com", False), ("/\\evil.com", False),
                      ("https://evil.com", False), ("javascript:alert(1)", False)):
         assert bool(re.match(pattern, href)) is ok, href
+
+
+def test_the_conversation_tree_is_sorted_in_bulk_and_the_model_only_proposes():
+    tree, ai = static_files()["explorer.js"], static_files()["explorerai.js"]
+    for needle in ('role: "tree"', '"aria-multiselectable"', "FINE.matches", "/bulk", "/bulk-delete", "/restore", '"F2"',
+                   "Alt+↑", "Ctrl+X", "ex-drop-before", "ex-hole", "openOrganize(app)", "되돌리기"):
+        assert needle in tree, needle
+    assert 'app.state.mode === "desktop" && !editing' not in tree  # dragging is not for the desktop layout only
+    # The proposal is read from `/chats/organize`; only `/chats/organize/apply` (after 적용) changes anything.
+    assert ai.count("/organize/apply") == 1 and "how.apply(plan)" in ai and ai.index("how.apply(plan)") > ai.index("const plan = []")
+    assert "제목과 첫 질문만" in ai and "‘적용’" in ai
+
+
+def test_the_wiki_tree_picks_drags_and_proposes_like_the_conversation_tree():
+    tree = static_files()["wikitree.js"]
+    for needle in ("FINE.matches", "/tree/move-many", "/tree/delete-many", "/organize/apply", "openOrganize(app", "is-picked",
+                   "wikiOpen", "wikiSort", "Ctrl+V"):
+        assert needle in tree, needle
+    assert 'app.state.mode === "desktop" && !row.pinned' not in tree
+    assert "wiki.js" and "tree.bar" in static_files()["wiki.js"]

@@ -280,13 +280,8 @@ def model_picker(base, api, log):
         check(code == 400 and reply["code"] == "bad_choice", (bad, code, reply))
     check(call(f"{chats}/{cid}")["node"]["effort"] == "high", "a refused choice changed the conversation")
 
-    step("a model without a connection test is refused; after its own test it answers")
-    code, reply = refused(f"{chats}/{cid}/ask", {"question": "주문 금액"})
-    check(code == 409, (code, reply))
-    fetch(base + "/api/settings/test", {"model": "corp/llm-a"})
-    done = wait_until(lambda: call(base + "/api/settings/test"), lambda s: not s["running"])
-    check(done["result"] and not done["error"], done)
-    check(any(m["id"] == "corp/llm-a" and m["proven"] for m in call(base + "/api/models")["models"]), "not proven")
+    step("a model without a connection test answers at once (0.8.4); its own test then marks it checked")
+    check(not any(m["id"] == "corp/llm-a" and m["proven"] for m in call(base + "/api/models")["models"]), "proven early")
     fetch(f"{chats}/{cid}/ask", {"question": "주문 금액"})
     found = wait_until(lambda: call(f"{chats}/{cid}"), lambda f: f["running"] is None)
     entry = found["entries"][0]
@@ -294,6 +289,10 @@ def model_picker(base, api, log):
     runs = [json.loads(line)["argv"] for line in log.read_text(encoding="utf-8").splitlines()
             if '"argv": ["run"' in line]
     check(any("corp/llm-a#high" in argv for argv in runs), runs)
+    fetch(base + "/api/settings/test", {"model": "corp/llm-a"})
+    done = wait_until(lambda: call(base + "/api/settings/test"), lambda s: not s["running"])
+    check(done["result"] and not done["error"], done)
+    check(any(m["id"] == "corp/llm-a" and m["proven"] for m in call(base + "/api/models")["models"]), "not proven")
 
     step("a conversation without a choice runs as before: no #variant")
     plain = ask_and_wait(api, "주문 금액")

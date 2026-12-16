@@ -6,6 +6,10 @@ import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, n
 import { docNotice } from "./wikiview.js";
 import { templateField, manageTemplates } from "./wikitemplates.js";
 import { isDue } from "./wikidue.js";
+import { openOrganize } from "./explorerai.js";
+
+// A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
+const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
 
 export const SYSTEM = { terms: "용어", rules: "규칙", topics: "주제", sources: "자료 개요" };
 const TYPE = "application/x-askdb-wiki";
@@ -95,9 +99,9 @@ export function createTree(host) {
   let selected = null;            // a folder chosen in the tree or the breadcrumb
   let rowFocus = "";              // the roving tab stop
   let wanted = null;              // {id, at}: where the keyboard goes once the row is drawn
-  let drag = null, hover = null, refused = "";
+  let drag = null, hover = null, refused = "", dragMany = [];
   let later = false;
-  let typed = "", typedAt = 0;
+  let typed = "", typedAt = 0, swallow = false, press = null;
 
   const api = (path, method = "GET", body) => app.api(`${app.base()}/wiki${path}`, method, body);
   const say = (error) => toast(error?.message || String(error), { ms: 6000 });
@@ -119,7 +123,11 @@ export function createTree(host) {
   }
   const openSet = () => {
     const id = app.state.id;
-    if (!expanded.has(id)) expanded.set(id, new Set());
+    if (!expanded.has(id)) {
+      const saved = app.pref("wikiOpen");
+      expanded.set(id, new Set(Array.isArray(saved) ? saved.filter((x) => typeof x === "string") : []));
+      sortMode = app.pref("wikiSort") === "recent" ? "recent" : "name";
+    }
     return expanded.get(id);
   };
 
@@ -151,7 +159,7 @@ export function createTree(host) {
       pages.set(p.folder, [...(pages.get(p.folder) || []), p]);
       for (let at = p.folder; at; at = dirOf(at)) count.set(at, (count.get(at) || 0) + 1);
     }
-    for (const list of pages.values()) list.sort((a, b) => ko(a.title, b.title));
+    for (const list of pages.values()) list.sort((a, b) => (sortMode === "recent" && b.changed !== a.changed ? b.changed - a.changed : ko(a.title, b.title)));
     const tops = [...system].sort((a, b) => Object.keys(SYSTEM).indexOf(a) - Object.keys(SYSTEM).indexOf(b));
     return { system, kids, pages, count, byPath, known, tops: [...tops, ...(kids.get("") || [])] };
   }
@@ -214,17 +222,18 @@ export function createTree(host) {
     const title = folder ? folderName(row.path) : trash ? "휴지통" : row.p.title;
     const chip = row.type === "page" ? chipOf(row.p) : null;
     const word = chip?.textContent || "";
-    const isSelected = folder ? selected === row.path : trash ? false : selected === null && current === row.p.path;
+    const isPicked = !trash && selectable(row) && sel.has(keyOf(row));
+    const isSelected = sel.size ? isPicked : folder ? selected === row.path : trash ? false : selected === null && current === row.p.path;
     const stuck = row.type === "page" && !!host.stuckAt?.(row.p.path);
     const late = row.type === "page" && !row.p.snoozed && isDue(row.p);
     const ai = row.type === "page" ? host.aiAt?.(row.p.path) : "";
     const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : ai === "failed" ? "AI 답을 받지 못함" : "";
     const label = folder ? `${title} ${num(row.count)}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
       : [title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");  // the name starts with the words that are seen
-    const draggable = app.state.mode === "desktop" && !row.pinned
+    const draggable = FINE.matches && !row.pinned
       && ((row.type === "page" && row.p.kind !== "index") || (folder && !row.system));
     const key = trash ? "wk-trash" : row.pinned ? `wk-pin ${row.p.path}` : folder ? `wk-f ${row.path}` : `wk-p ${row.p.path}`;
-    const node = h("div", { class: `wk-trow${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${row.system ? " is-system" : ""}`, role: "treeitem",
+    const node = h("div", { class: `wk-trow${isPicked ? " is-picked" : ""}${clip.some((c) => c.path === (folder ? row.path : row.p?.path)) ? " is-cut" : ""}${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${row.system ? " is-system" : ""}`, role: "treeitem",
       tabindex: "-1", "data-key": key, "data-row": row.id, "aria-level": String(row.level),
       "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(isSelected), "aria-label": label,
       title: !folder && !trash && row.p.html ? `${title} · ${HTML_NOTE}` : title, draggable: draggable ? "true" : null },
@@ -250,6 +259,7 @@ export function createTree(host) {
     if (!host.data()) return;
     if (drag) { later = true; return; }
     later = false;
+    openSet();
     const m = model();
     const rows = rowsOf(m);
     const current = host.current();
@@ -303,6 +313,7 @@ export function createTree(host) {
     const open = openSet();
     const next = force ?? !open.has(path);
     if (next) open.add(path); else open.delete(path);
+    saveOpen();
     paint();
   }
 
@@ -323,7 +334,16 @@ export function createTree(host) {
   function onKey(e) {
     if (e.isComposing || e.keyCode === 229) return;
     const node = e.target.closest?.(".wk-trow");
-    if (!node || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!node || e.altKey) return;
+    if (e.ctrlKey || e.metaKey) {
+      const here = rowOf.get(node);
+      if (!here || e.shiftKey || !["KeyX", "KeyV", "KeyA"].includes(e.code)) return;
+      if (e.code === "KeyX" && selectable(here)) { clip = sel.size && sel.has(keyOf(here)) ? picked() : [itemOf(here)]; paint(); toast(`${num(clip.length)}개를 잘라냈습니다. 놓을 폴더에서 Ctrl+V 를 누르세요.`); }
+      else if (e.code === "KeyV") pasteInto(here);
+      else if (e.code === "KeyA") pick(rows().map((n) => rowOf.get(n)).filter((r) => r && selectable(r) && r.type === here.type && dirOf(r.type === "folder" ? r.path : r.p.path) === dirOf(here.type === "folder" ? here.path : here.p.path)));
+      e.preventDefault();
+      return;
+    }
     if (e.target.matches(".wk-more") && (e.key === "Enter" || e.key === " ")) return;  // the ⋯ button itself
     const row = rowOf.get(node);
     if (!row) return;
@@ -332,7 +352,14 @@ export function createTree(host) {
     const level = Number(node.getAttribute("aria-level"));
     const folder = row.type === "folder";
     const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
-    if (e.key === "ArrowDown") go(list[i + 1]);
+    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && selectable(row)) {
+      const to = list[i + (e.key === "ArrowUp" ? -1 : 1)];
+      if (!to || !rowOf.get(to) || !selectable(rowOf.get(to))) return;
+      if (!sel.size) { anchor = keyOf(row); sel.set(anchor, itemOf(row)); }
+      to.focus();
+      rangeTo(to);
+    } else if (e.key === "Escape" && (sel.size || selecting || clip.length)) { clip = []; endPick(); }
+    else if (e.key === "ArrowDown") go(list[i + 1]);
     else if (e.key === "ArrowUp") go(list[i - 1]);
     else if (e.key === "Home") go(list[0]);
     else if (e.key === "End") go(list[list.length - 1]);
@@ -344,7 +371,7 @@ export function createTree(host) {
       else go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
     } else if (e.key === "Enter" || e.key === " ") activate(row);
     else if (e.key === "F2") rename(row);
-    else if (e.key === "Delete") remove(row);
+    else if (e.key === "Delete") { if (sel.size > 1 && sel.has(keyOf(row))) deleteMany(picked()); else remove(row); }
     else if (menuKey) menu(node);
     else if (e.key.length === 1) {
       // type-ahead: letters typed within 700 ms make one prefix
@@ -374,13 +401,17 @@ export function createTree(host) {
     if (e.target.closest(".wk-more")) { menu(node); return; }
     node.focus({ preventScroll: true });  // Safari does not focus on click by itself
     rove(node);
+    if (swallow) { swallow = false; return; }
+    if (selectable(row) && e.shiftKey) { rangeTo(node); return; }
+    if (selectable(row) && (e.ctrlKey || e.metaKey || (selecting && !e.target.closest(".wk-tchev")))) { togglePick(row); return; }
+    if (sel.size && !selecting) { sel.clear(); paintBar(); }
     activate(row);
   }
 
   function onContext(e) {
     const node = e.target.closest?.(".wk-trow");
     if (!node || !rowOf.get(node)) return;
-    if (app.state.mode === "app") { e.preventDefault(); return; }  // a long press is not used
+    if (press || FINE.matches === false) { e.preventDefault(); return; }  // a long press is ours (below)
     e.preventDefault();
     node.focus({ preventScroll: true });
     rove(node);
@@ -396,7 +427,9 @@ export function createTree(host) {
     const item = itemOf(row, m);
     const anchor = node.querySelector(".wk-more") || node;
     let items;
-    if (row.type === "page" && row.p.kind === "index") {
+    if (sel.size > 1 && selectable(row) && sel.has(keyOf(row))) {
+      items = bulkItems(picked());
+    } else if (row.type === "page" && row.p.kind === "index") {
       items = [{ label: "열기", icon: "doc", onSelect: () => activate(row) }];
     } else if (row.type === "page") {
       const p = row.p, pinned = (host.data().pinned || []).includes(p.path);
@@ -404,6 +437,7 @@ export function createTree(host) {
         { label: "열기", icon: "doc", onSelect: () => activate(row) },
         { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
+        { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
         { label: "복사본 만들기", icon: "copy", onSelect: () => duplicate(item) },
         { label: pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => pin(p, !pinned) },
         "sep",
@@ -422,6 +456,8 @@ export function createTree(host) {
         segments(row.path).length < LEVELS && { label: "새 폴더", icon: "folder-plus", onSelect: () => newFolder({ parent: row.path }) },
         { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
+        { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
+        clip.length > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => pasteInto(row) },
         "sep",
         { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
@@ -459,8 +495,9 @@ export function createTree(host) {
   function onDragStart(e) {
     const node = e.target.closest?.(".wk-trow");
     const row = node && rowOf.get(node);
-    if (!row || app.state.mode !== "desktop" || row.pinned || row.system) { e.preventDefault(); return; }
+    if (!row || !FINE.matches || row.pinned || row.system) { e.preventDefault(); return; }
     drag = itemOf(row);
+    dragMany = sel.has(keyOf(row)) && sel.size > 1 ? picked() : [];
     refused = "";
     e.dataTransfer.setData(TYPE, row.id);
     e.dataTransfer.effectAllowed = "move";
@@ -487,8 +524,10 @@ export function createTree(host) {
     e.preventDefault();
     const row = dropOf(e)?.row, item = drag;
     const result = row ? verdict(item, row.path, model()) : { ok: false };
+    const many = dragMany;
     endDrag();
-    if (row && result.ok) moveTo(item, row.path);
+    if (row && many.length > 1) moveMany(many, row.path);
+    else if (row && result.ok) moveTo(item, row.path);
   }
 
   function onDragEnd(e) {
@@ -1044,6 +1083,291 @@ export function createTree(host) {
     (back || dialog.form.querySelector(".wk-trashrow .btn") || closeButton).focus({ preventScroll: true });
   }
 
+  // --- several at once (the pattern of explorer.js): pick with Ctrl/Shift-click or 선택, then move, delete, pin ---------
+
+  const selectable = (row) => (row.type === "page" && row.p.kind !== "index" && !row.pinned)
+    || (row.type === "folder" && !row.system);
+  const keyOf = (row) => (row.type === "folder" ? `f:${row.path}` : `p:${row.p.path}`);
+  const sel = new Map();   // key -> item (re-read from the listing before it is used)
+  let selecting = false, anchor = "", clip = [];
+  let sortMode = "name";
+
+  // The chosen items as the listing has them now (one that is gone is dropped).
+  function picked() {
+    const m = model(), out = [];
+    for (const [key, old] of sel) {
+      if (old.type === "page") {
+        const p = m.byPath.get(old.path);
+        if (p) out.push({ type: "page", path: p.path, title: p.title, built: !!p.built, p });
+      } else if (m.known.has(old.path)) {
+        out.push({ type: "folder", path: old.path, title: folderName(old.path), count: m.count.get(old.path) || 0, system: false });
+      }
+    }
+    return out;
+  }
+
+  function pick(next) {
+    sel.clear();
+    for (const row of next) sel.set(keyOf(row), itemOf(row));
+    paintBar();
+    paint();
+  }
+
+  function togglePick(row) {
+    const key = keyOf(row);
+    if (sel.has(key)) sel.delete(key); else sel.set(key, itemOf(row));
+    anchor = key;
+    paintBar();
+    paint();
+  }
+
+  function rangeTo(node) {
+    const list = rows().filter((n) => rowOf.get(n) && selectable(rowOf.get(n)));
+    const from = list.findIndex((n) => keyOf(rowOf.get(n)) === anchor), to = list.indexOf(node);
+    if (to < 0) return;
+    if (from < 0) { anchor = keyOf(rowOf.get(node)); pick([rowOf.get(node)]); return; }
+    pick(list.slice(Math.min(from, to), Math.max(from, to) + 1).map((n) => rowOf.get(n)));
+  }
+
+  function endPick() {
+    selecting = false;
+    sel.clear();
+    anchor = "";
+    paintBar();
+    paint();
+  }
+
+  const saveOpen = () => app.setPref("wikiOpen", [...openSet()]);
+
+  function setSortMode(mode) {
+    sortMode = mode;
+    app.setPref("wikiSort", mode);
+    paint();
+  }
+
+  // After several changes: the listing again, an open page followed to where it went.
+  async function afterMany(turn, moved, gone = []) {
+    const now0 = host.current();
+    const own = moved.find((m) => now0 && within(now0, m.from)) || gone.find((g) => now0 && within(now0, g));
+    host.leaving?.(typeof own === "string" ? own : own?.from || "");
+    await host.reload();
+    host.leaving?.("");
+    if (turn !== app.state.turn) return;
+    for (const m of moved) {
+      if (m.type === "folder") rekey(m.from, m.path);
+      host.moved?.(m.from, m.path);
+    }
+    const now = host.current();
+    const hit = moved.find((m) => now && within(now, m.from));
+    if (hit) host.open(hit.path + now.slice(hit.from.length));
+    else if (now && gone.some((g) => within(now, g))) host.closed();
+    paint();
+  }
+
+  const itemsBody = async (items) => Promise.all(items.map(async (i) => ({ path: i.path, type: i.type,
+    ...(i.type === "page" ? { sha: await pageSha(i.path) } : {}) })));
+
+  async function flushAll(items) {
+    for (const item of items) {
+      if (host.flushUnder && !(await host.flushUnder(item.path))) {
+        toast("저장하지 못한 글이 있어 옮기지 않았습니다.");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const said = (failed) => failed.length > 0 && toast(`${num(failed.length)}개는 하지 못했습니다: ${failed[0].error}`, { ms: 7000 });
+
+  async function moveMany(items, to) {
+    const m = model();
+    items = items.filter((i) => verdict(i, to, m).ok);
+    if (!items.length) { toast("그 위치로는 옮길 수 없습니다."); return false; }
+    const turn = app.state.turn;
+    if (!(await flushAll(items))) return false;
+    try {
+      const done = await api("/tree/move-many", "POST", { items: await itemsBody(items), to, links: true });
+      sel.clear();
+      paintBar();
+      await afterMany(turn, done.moved);
+      said(done.failed);
+      if (done.moved.length) {
+        const where = to ? folderName(to) : "위키 맨 위";
+        undoToast(`${num(done.moved.length)}개를 ${where}${toParticle(where)} 옮겼습니다`, async () => {
+          const back = new Map();
+          for (const mv of done.moved) back.set(dirOf(mv.from), [...(back.get(dirOf(mv.from)) || []), { path: mv.path, type: mv.type }]);
+          try {
+            for (const [dir, list] of back) {
+              const undone = await api("/tree/move-many", "POST", { items: list, to: dir, links: true });
+              await afterMany(turn, undone.moved);
+            }
+            toast("되돌렸습니다");
+          } catch (error) { say(error); }
+        });
+      }
+      return true;
+    } catch (error) {
+      say(error);
+      host.reload();
+      return false;
+    }
+  }
+
+  function deleteMany(items) {
+    items = items.filter((i) => !(i.type === "page" && i.built));
+    if (!items.length) return;
+    const turn = app.state.turn, total = items.reduce((n, i) => n + (i.type === "folder" ? i.count : 0), 0);
+    const submit = h("button", { type: "submit", class: "btn danger", "data-key": "wt-ok" }, "삭제");
+    const unsaved = items.some((i) => host.dirtyUnder?.(i.path));
+    const dialog = openDialog({
+      title: "선택한 항목 삭제",
+      body: [h("p", null, `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
+        total > 0 && h("p", null, `폴더 안의 문서 ${num(total)}개도 함께 옮깁니다.`),
+        unsaved && h("p", { class: "help" }, "저장하지 않은 변경은 함께 사라집니다.")],
+      footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }), submit],
+      onSubmit: () => {
+        busy(submit, async () => {
+          dialog.setError(null);
+          const done = await api("/tree/delete-many", "POST", { items: await itemsBody(items) });
+          if (turn !== app.state.turn) return;
+          dialog.close();
+          const gone = items.filter((i) => !done.failed.some((f) => f.path === i.path)).map((i) => i.path);
+          for (const path of gone) host.dropUnder?.(path);
+          sel.clear();
+          paintBar();
+          await afterMany(turn, [], gone);
+          said(done.failed);
+          if (done.ids.length) {
+            undoToast("휴지통으로 옮겼습니다", async () => {
+              try {
+                for (const id of done.ids) await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {});
+                await host.reload();
+                paint();
+                toast("되살렸습니다");
+              } catch (error) { say(error); }
+            });
+          }
+        }).catch((error) => dialog.setError(error));
+      },
+    });
+  }
+
+  async function pinMany(items) {
+    const pages = items.filter((i) => i.type === "page");
+    if (!pages.length) return;
+    const current = host.data().pinned || [];
+    const on = !pages.every((i) => current.includes(i.path));
+    try {
+      for (const i of pages) {
+        const done = await api("/pin", "POST", { path: i.path, pinned: on });
+        host.data().pinned = done.pinned || [];
+      }
+      paint();
+      undoToast(`${num(pages.length)}개를 ${on ? "고정했습니다" : "고정에서 풀었습니다"}`, async () => {
+        try {
+          for (const i of pages) host.data().pinned = (await api("/pin", "POST", { path: i.path, pinned: !on })).pinned || [];
+          paint();
+        } catch (error) { say(error); }
+      });
+    } catch (error) { say(error); }
+  }
+
+  function moveManyDialog(items) {
+    const m = model();
+    items = items.filter((i) => !(i.type === "page" && i.built));
+    if (!items.length) return;
+    const top = items.every((i) => i.type === "folder");
+    const options = folderList(m, { people: true }).filter((f) => items.some((i) => verdict(i, f.path, m).ok));
+    if (top && items.some((i) => verdict(i, "", m).ok)) options.unshift({ path: "", depth: 0 });
+    if (!options.length) { toast("옮길 수 있는 폴더가 없습니다."); return; }
+    const select = h("select", { class: "input", "aria-label": "옮길 폴더" },
+      options.map((o) => h("option", { value: o.path }, `${"　".repeat(o.depth)}${o.path ? folderName(o.path) : "위키 맨 위"}`)));
+    const ok = h("button", { type: "submit", class: "btn primary" }, "옮기기");
+    const dialog = openDialog({
+      title: "옮기기",
+      body: [h("p", null, `선택한 ${num(items.length)}개를 옮길 폴더를 고르세요. 링크도 함께 고칩니다.`), select],
+      footer: [btn("취소", () => dialog.close()), ok],
+      onSubmit: () => { busy(ok, () => moveMany(items, select.value)).then(dialog.close, dialog.setError); },
+    });
+  }
+
+  function bulkItems(items) {
+    return [
+      { label: `${num(items.length)}개 옮기기…`, icon: "move", onSelect: () => moveManyDialog(items) },
+      { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => { clip = items; toast(`${num(items.length)}개를 잘라냈습니다. 놓을 폴더에서 Ctrl+V 를 누르세요.`); } },
+      items.some((i) => i.type === "page") && { label: "고정 / 고정 해제", icon: "pin", onSelect: () => pinMany(items) },
+      "sep", { label: "선택 끝내기", icon: "x", onSelect: () => endPick() },
+      "sep", { label: `${num(items.length)}개 삭제`, icon: "trash", danger: true, hint: "Delete", onSelect: () => deleteMany(items) },
+    ];
+  }
+
+  function pasteInto(row) {
+    if (!clip.length) return;
+    const to = row.type === "folder" ? row.path : dirOf(row.p.path);
+    const items = clip;
+    clip = [];
+    moveMany(items, to);
+  }
+
+  // The bar above the list (wiki.js puts it under the 노트·폴더 buttons): pick, sort, open and close all, AI.
+  const tool = (glyph, label, onclick) => h("button", { type: "button", class: "btn quiet small iconbtn", "aria-label": label,
+    "data-tip": label, onclick }, icon(glyph));
+  const count = h("span", { class: "wk-pickcount", role: "status" });
+  const pickBar = h("div", { class: "wk-pickbar", role: "toolbar", "aria-label": "선택한 항목", hidden: true }, count,
+    btn("이동…", () => moveManyDialog(picked()), { kind: "quiet small", glyph: "move" }),
+    btn("고정", () => pinMany(picked()), { kind: "quiet small", glyph: "pin" }),
+    btn("삭제", () => deleteMany(picked()), { kind: "quiet small", glyph: "trash" }),
+    tool("x", "선택 끝내기", () => endPick()));
+  const selectButton = tool("list-check", "여러 개 선택", () => { selecting = !selecting; if (!selecting) sel.clear(); paintBar(); paint(); });
+  selectButton.setAttribute("aria-pressed", "false");
+  const sortButton = tool("list", "정렬과 펼치기", () => openMenu(sortButton, [
+    { label: "이름 순", radio: true, checked: sortMode === "name", onSelect: () => setSortMode("name") },
+    { label: "최근 수정 순", radio: true, checked: sortMode === "recent", onSelect: () => setSortMode("recent") },
+    "sep",
+    { label: "모두 펴기", icon: "expand-right", onSelect: () => { const m = model(); for (const f of m.known) if (!m.system.has(f)) openSet().add(f); saveOpen(); paint(); } },
+    { label: "모두 접기", icon: "collapse", onSelect: () => { openSet().clear(); saveOpen(); paint(); } },
+  ]));
+  sortButton.setAttribute("aria-haspopup", "menu");
+  const organizeButton = tool("spark", "AI로 정리하기", () => organize());
+  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, selectButton, organizeButton, sortButton), pickBar);
+
+  function paintBar() {
+    count.textContent = sel.size ? `${num(sel.size)}개 선택` : "고를 항목을 누르세요";
+    pickBar.hidden = !sel.size && !selecting;
+    selectButton.setAttribute("aria-pressed", String(selecting));
+    for (const b of pickBar.querySelectorAll("button.btn:not(.iconbtn)")) b.disabled = !sel.size;
+  }
+
+  // "AI로 정리하기": the model sees titles and folder paths only (the server builds that); the review dialog is explorer's.
+  function organize() {
+    const turn = app.state.turn;
+    openOrganize(app, {
+      noun: "노트",
+      intro: "연결된 모델에 노트의 제목과 폴더 경로만 보냅니다(최근 200개까지). 노트 본문은 보내지 않습니다.",
+      propose: () => api("/organize", "POST", {}),
+      apply: async (plan) => {
+        const items = plan.flatMap((g) => g.chats.map((path) => ({ path, type: "page" })));
+        if (!(await flushAll(items))) throw new Error("저장하지 못한 글이 있어 옮기지 않았습니다.");
+        const done = await api("/organize/apply", "POST", { folders: plan });
+        await afterMany(turn, done.moved.map((m) => ({ from: m.from, path: m.path, type: "page" })));
+        said(done.failed);
+        return done;
+      },
+      count: (done) => done.moved.length,
+      undo: async (done) => {
+        try {
+          const back = new Map();
+          for (const mv of done.moved) back.set(mv.folder, [...(back.get(mv.folder) || []), { path: mv.path, type: "page" }]);
+          for (const [dir, list] of back) await afterMany(turn, (await api("/tree/move-many", "POST", { items: list, to: dir, links: true })).moved);
+          if (done.created.length) await api("/tree/delete-many", "POST", { items: done.created.map((path) => ({ path, type: "folder" })) });
+          await host.reload();
+          paint();
+          toast("정리하기 전으로 되돌렸습니다.");
+        } catch (error) { say(error); }
+      },
+    });
+  }
+
   // --- wiring -------------------------------------------------------------------------------------
 
   el.addEventListener("keydown", onKey);
@@ -1054,6 +1378,17 @@ export function createTree(host) {
     const node = e.target.closest?.(".wk-trow");
     if (node && node.getAttribute("tabindex") !== "0") rove(node);
   });
+  el.addEventListener("pointerdown", (e) => {
+    clearTimeout(press?.timer);
+    press = null;
+    swallow = false;
+    const node = e.target.closest?.(".wk-trow");
+    if (e.pointerType !== "touch" || !node || !rowOf.get(node) || e.target.closest(".wk-more")) return;
+    const at = { x: e.clientX, y: e.clientY };
+    press = { ...at, timer: setTimeout(() => { press = null; swallow = true; navigator.vibrate?.(10); menu(node, at); }, 500) };
+  });
+  el.addEventListener("pointermove", (e) => { if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) { clearTimeout(press.timer); press = null; } });
+  for (const name of ["pointerup", "pointercancel"]) el.addEventListener(name, () => { clearTimeout(press?.timer); press = null; });
   el.addEventListener("dragstart", onDragStart);
   el.addEventListener("dragover", onDragOver);
   el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) { stopHover(); outline(null); } });
@@ -1061,7 +1396,7 @@ export function createTree(host) {
   el.addEventListener("dragend", onDragEnd);
 
   return {
-    el, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
+    el, bar, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
     // The title dialog of a page that is open in the editor.
     renamePage: (p) => rename({ type: "page", p }),
     selected: () => selected,

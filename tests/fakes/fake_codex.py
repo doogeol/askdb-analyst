@@ -5,6 +5,7 @@ to it and prints JSON lines shaped as the vendor documents them. No real program
 FAKE_LOGIN is the sign-in `login status` reports: "plan" (default), "api_key", "none".
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -144,7 +145,8 @@ def main(argv):
         os.chdir(argv[argv.index("--cd") + 1])
     checking = running and any("askdbcheck" in a for a in argv)  # the run that reaches no model
     log(cli="codex", argv=argv, cwd=os.getcwd(), prompt=None if checking else prompt,
-        files=sorted(os.listdir(".")) if running else [], **({"checking": True} if checking else {}))
+        files=sorted(os.listdir(".")) if running else [],
+        passed={n: hashlib.sha256(os.environ[n].encode()).hexdigest() for n in os.environ if n.startswith(("OPENAI_", "CODEX_"))}, **({"checking": True} if checking else {}))
     if argv == ["--version"]:
         print("codex-cli 0.100.0" if MODE == "old" else "codex-cli " + os.environ.get("FAKE_VERSION", "0.174.0-alpha.17"))
     elif argv == ["exec", "--help"]:

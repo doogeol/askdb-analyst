@@ -72,6 +72,48 @@
 /* Where a drop would land. */
 .ex-row.ex-drop{outline:2px solid var(--focus);outline-offset:-2px;background:var(--accent-soft)}
 .ex-main.ex-drop{border-color:var(--accent)}
+.ex-row.ex-drop-before{box-shadow:inset 0 2px 0 var(--accent)}
+.ex-row.ex-drop-after{box-shadow:inset 0 -2px 0 var(--accent)}
+.ex-hole.ex-drop{outline:2px solid var(--focus);outline-offset:-2px;background:var(--accent-soft)}
+.ex-row.is-dragging,.ex-row.is-cut{opacity:.5}
+
+/* A folder's count, picked rows, the bar of bulk actions, the line of an empty folder. */
+.ex-count{flex:none;min-width:1.5em;padding:0 var(--sp-1);font:var(--f-meta);color:var(--ink2);text-align:right;font-variant-numeric:tabular-nums}
+.ex-row.is-picked{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.ex-row.is-picked .ex-title{font-weight:var(--w-med)}
+.ex-row.is-open:not(.is-picked) .ex-title{text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
+.ex-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-2);margin:0 var(--sp-2) var(--sp-2);padding:var(--sp-1) var(--sp-2);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--bg-raised)}
+.ex-bar[hidden]{display:none}
+.ex-barcount{font:var(--f-ui);font-weight:var(--w-med);color:var(--accent-ink)}
+.ex-barbtns{display:flex;flex-wrap:wrap;align-items:center;gap:2px}
+.ex-hole{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm);margin:0 var(--sp-2);border-radius:var(--r-1);font:var(--f-meta);color:var(--ink3)}
+.ex .ex-holebtn{margin:0;padding:0 var(--sp-1);border:0;background:transparent;color:var(--accent-ink);font:inherit;text-decoration:underline;cursor:pointer}
+.ex .ex-holebtn:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.ex .ex-act[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.ex-results .ex-section{padding-left:var(--sp-2)}
+
+/* The review of the model's proposal. */
+.org-lead,.org-note{margin:0 0 var(--sp-2);overflow-wrap:anywhere}
+.org-note{color:var(--ink2);font:var(--f-meta)}
+.org-groups{display:flex;flex-direction:column;gap:var(--sp-3);max-height:min(60vh,520px);overflow:auto}
+.org-group{border:1px solid var(--line);border-radius:var(--r-2);padding:var(--sp-2)}
+.org-head{display:flex;align-items:center;gap:var(--sp-2);margin-bottom:var(--sp-1)}
+.org-head>.icon{flex:none;width:16px;height:16px;color:var(--ink2)}
+.org-name{flex:1;min-width:0;font:var(--f-ui);font-weight:var(--w-med)}
+input.org-name{height:var(--ctl-sm);padding:0 var(--sp-2);border:1px solid var(--line-strong);border-radius:var(--r-1);background:var(--bg-raised);color:var(--ink)}
+input.org-name:focus-visible{outline:2px solid var(--focus);outline-offset:-1px}
+input.org-name[aria-invalid=true]{border-color:var(--crit)}
+.org-n{flex:none;font:var(--f-meta);color:var(--ink2)}
+.org-chats{list-style:none;margin:0;padding:0}
+.org-chat{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--row);border-top:1px solid var(--line)}
+.org-main{flex:1;min-width:0;display:flex;align-items:center;gap:var(--sp-2);cursor:pointer}
+.org-main input{flex:none;margin:0;accent-color:var(--accent-fill)}
+.org-main .icon{flex:none;width:16px;height:16px;color:var(--ink2)}
+.org-text{min-width:0;display:flex;flex-direction:column}
+.org-title,.org-first{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.org-first{font:var(--f-meta);color:var(--ink2)}
+.org-to{flex:none;max-width:40%;min-width:0;height:var(--ctl-sm);font:var(--f-meta)}
+.org-empty{margin:0;font:var(--f-meta);color:var(--ink2)}
 
 .ex-results{display:flex;flex-direction:column;padding:0 var(--sp-2) var(--sp-4)}
 .ex .ex-hit{display:flex;align-items:flex-start;gap:var(--sp-2);width:100%;min-height:var(--row);margin:0;padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink);font:inherit;text-align:left;cursor:pointer;transition:background-color var(--t-1) var(--ease)}
@@ -109,6 +151,10 @@
 :root[data-mode=app] .ex .ex-more{opacity:1}
 :root[data-mode=app] .ex-snippet{font:var(--f-ui)}
 :root[data-mode=app] .ex-pick{font:var(--f-chat)}
+:root[data-mode=app] .ex-hole{min-height:var(--row)}
+:root[data-mode=app] .ex-bar .btn{min-height:var(--row)}
+:root[data-mode=app] .org-chat{flex-wrap:wrap}
+:root[data-mode=app] .org-to{max-width:100%;width:100%}
 
 @media (prefers-reduced-motion:reduce){.ex-chev .icon{transition:none}}
-@media (forced-colors:active){.ex-dot{forced-color-adjust:none;background:CanvasText}.ex-state .ex-sq{color:CanvasText}.ex-row[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}}
+@media (forced-colors:active){.ex-row.is-picked{outline:2px solid Highlight;outline-offset:-2px}.ex-row.ex-drop-before,.ex-row.ex-drop-after{outline:2px solid Highlight;outline-offset:-2px}.ex-dot{forced-color-adjust:none;background:CanvasText}.ex-state .ex-sq{color:CanvasText}.ex-row[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}}

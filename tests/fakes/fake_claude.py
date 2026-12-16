@@ -5,6 +5,7 @@ and prints events shaped as the vendor documents them. No real program was ever 
 FAKE_LOGIN is the sign-in `auth status` reports: "plan" (default), "org", "api_key", "cloud", "none".
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -130,6 +131,7 @@ def main(argv):
     prompt = sys.stdin.read() if running else None
     log(cli="claude", argv=argv, cwd=os.getcwd(), prompt=prompt,
         files=sorted(os.listdir(".")) if running else [],
+        passed={n: hashlib.sha256(os.environ[n].encode()).hexdigest() for n in os.environ if n.startswith(("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "CLAUDE_CODE_USE_"))},
         env={name: os.environ[name] for name in os.environ if name.startswith(("CLAUDE_CODE_DISABLE", "DISABLE_"))})
     if argv == ["--version"]:
         print("2.0.1 (Claude Code)" if MODE == "old" else os.environ.get("FAKE_VERSION", "2.1.345") + " (Claude Code)")

@@ -23,6 +23,7 @@ from pathlib import Path
 NAME = "codex"  # the settings key
 COMMAND = "codex"
 PRODUCT, VENDOR = "Codex", "OpenAI"
+DEFAULT_ORIGIN = "https://api.openai.com"
 MIN_VERSION = (0, 174, 0)  # the version whose --help this was written against
 MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -267,7 +268,7 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict) -> tuple[list[str], list[str]]:
+def check_init(init: dict, company_env: bool = False) -> tuple[list[str], list[str]]:
     return [], []
 
 

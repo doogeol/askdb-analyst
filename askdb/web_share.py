@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import re
 import secrets
+import socket
 import time
 from collections import OrderedDict
 from urllib.parse import quote
@@ -17,7 +18,7 @@ from urllib.parse import quote
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import chat_share, chats, share, wiki, wiki_share
+from . import chat_share, chats, netaddr, share, wiki, wiki_share
 from .config import Project
 
 KEPT, SECONDS = 2, 600  # builds of one project, and how long each stays
@@ -52,15 +53,19 @@ def routes(ctx) -> list:
 
     def machine() -> dict:
         conf, why = share.settings(), sharing.why_not()
+        local = [] if why else share.candidates()
+        notes = netaddr.host_warnings(conf["host"], local) if conf["host"] else []
         return {"allowed": why is None, "why": why, "enabled": conf["enabled"] and why is None,
                 "running": sharing.listener.running, "address": conf["address"], "port": conf["port"],
-                "problem": sharing.problem}
+                "host": conf["host"], "host_notes": notes, "shown_host": sharing.host(),
+                "default_expiry": conf["default_expiry"], "allow_unlimited": conf["allow_unlimited"],
+                "clock_unsure": sharing.clock.unsure, "problem": sharing.problem}
 
     def overview() -> dict:
-        links = []
+        links, now = [], time.time()
         for project in sharing.projects():
-            links += [{**sharing.public(project, item), "project": project.root.name}
-                      for item in share.rows(project) if item["expires"] > time.time()]
+            links += [{**sharing.public(project, item, None, now), "project": project.root.name}
+                      for item in share.rows(project) if share.live(item, now) or now - item["expires"] <= share.EXPIRED_KEEP]
         addresses = [] if sharing.why_not() else share.candidates()
         return {**machine(), "addresses": addresses, "links": links}
 
@@ -81,13 +86,28 @@ def routes(ctx) -> list:
         if not share.valid_port(port):
             raise ctx.ApiError(400, "포트는 1024~65535의 숫자입니다.")
         address = data.get("address", conf["address"])
-        if enabled and ("address" in data or address is None):
-            usable = [item["ip"] for item in await ctx.blocking(share.candidates) if item["usable"]]
-            if address is None:
-                address = usable[0] if usable else None
-            if address not in usable:
-                raise ctx.ApiError(409, share.BAD_ADDRESS if address else share.NO_ADDRESS, "share_refused")
-        share.save_settings({"enabled": enabled, "address": address, "port": port, "allowed": conf["allowed"]})
+        host = conf["host"]
+        if "host" in data:
+            try:
+                host = netaddr.clean_host(data["host"]) if data["host"] else None
+            except netaddr.BadHost as exc:
+                raise ctx.ApiError(400, str(exc), "bad_request") from None
+        expiry = data.get("default_expiry", conf["default_expiry"])
+        unlimited_ok = ctx.boolean(data, "allow_unlimited", conf["allow_unlimited"])
+        if expiry not in (*share.CHOICES, "unlimited") or (expiry == "unlimited" and not unlimited_ok):
+            raise ctx.ApiError(400, "기본 기한을 확인하세요. 무기한은 '무기한 링크 허용'을 켠 뒤에만 고릅니다.", "bad_request")
+        if enabled and ("address" in data or "host" in data or address is None):
+            found = await ctx.blocking(share.candidates)
+            usable = [item["ip"] for item in found if item["usable"]]
+            if address is None:  # never a virtual adapter: the personal address, or the typed host if it is one of this PC's
+                address = netaddr.default_address(found)
+                if address is None and host and share.kind_of(host) in ("lan", "tailscale") and host in usable:
+                    address = host
+            if address not in usable:  # the listener holds one of this PC's own addresses, whatever host the links say
+                raise ctx.ApiError(409, share.BAD_ADDRESS if address else
+                                   share.NO_ADDRESS + " 직접 입력한 주소로 열려도 이 PC의 주소 하나는 골라 두어야 합니다.", "share_refused")
+        share.save_settings({"enabled": enabled, "address": address, "port": port, "allowed": conf["allowed"],
+                             "host": host, "default_expiry": expiry, "allow_unlimited": unlimited_ok})
         if not enabled:
             await sharing.stop_all()
         else:
@@ -105,18 +125,20 @@ def routes(ctx) -> list:
         return await ctx.blocking(overview)
 
     def listing(project, path: str, store=None) -> dict:
+        now = time.time()
         items = [item for item in share.rows(project)  # no path: every link of the project
-                 if (not path or item["path"] == path) and item["expires"] > time.time()]
+                 if (not path or item["path"] == path) and (share.live(item, now) or now - item["expires"] <= share.EXPIRED_KEEP)]
         page_sha = None
-        if items and path.startswith(share.CHAT):
+        items_live = any(share.live(item, now) for item in items)
+        if items_live and path.startswith(share.CHAT):
             with contextlib.suppress(chats.ChatError, OSError):
                 cid = path[len(share.CHAT):]
                 store._node(cid, "chat")
                 page_sha = chat_share.source_sha(store.entries(cid))
-        elif items and path:
+        elif items_live and path:
             with contextlib.suppress(wiki.WikiError, OSError):
                 page_sha = wiki.sha(wiki.find(project, path).raw)
-        return {**machine(), "links": [sharing.public(project, item, page_sha) for item in items]}
+        return {**machine(), "links": [sharing.public(project, item, page_sha, now) for item in items]}
 
     @ctx.api
     async def links(request):
@@ -156,8 +178,10 @@ def routes(ctx) -> list:
         checked()
         if rel.startswith(share.CHAT):  # the conversation may have been deleted since the preview
             ctx.open_store(request)[3]._node(rel[len(share.CHAT):], "chat")
+        conf = share.settings()
         sid, token = await done(share.create, project, rel, built.data, built.source_sha,
-                          ctx.string(data, "expires", 4), built.report.get("title"))
+                                ctx.string(data, "expires", 10), built.report.get("title"), sharing.host(),
+                                data.get("at"), conf["allow_unlimited"], sharing.clock.now())
         try:
             await refused(sharing.run(project, sid, token))
         except BaseException:  # no row for a link that never ran
@@ -180,7 +204,7 @@ def routes(ctx) -> list:
         _, project, _ = ctx.open_project(request)
         checked()
         sid = sid_of(request)
-        token = await done(share.rotate, project, sid)
+        token = await done(share.rotate, project, sid, sharing.host())
         sharing.tokens.pop(sid, None)
         await refused(sharing.run(project, sid, token))
         return {"url": sharing.url(sid)}
@@ -194,6 +218,59 @@ def routes(ctx) -> list:
             raise ctx.ApiError(404, "없는 링크입니다.", "not_found")
         await refused(sharing.run(project, sid))
         return {}
+
+    @ctx.api
+    async def expiry(request):
+        _, project, _ = ctx.open_project(request)
+        checked()
+        data = await ctx.body(request)
+        sid = sid_of(request)
+        end = await done(share.set_expiry, project, sid, ctx.string(data, "expires", 10, True),
+                         sharing.clock.now(), data.get("at"), data.get("delta"), share.settings()["allow_unlimited"])
+        await refused(sharing.apply())
+        return {"expires": None if end >= share.FOREVER else end}
+
+    @ctx.api
+    async def reopen(request):
+        _, project, hub = ctx.open_project(request)
+        data = await ctx.body(request)
+        _, built, rel = kept_build(hub, ctx.string(data, "build", 20))
+        checked()
+        sid = sid_of(request)
+        await done(share.reopen, project, sid, rel, built.data, built.source_sha, ctx.string(data, "expires", 10),
+                   sharing.clock.now(), data.get("at"), share.settings()["allow_unlimited"])
+        await refused(sharing.run(project, sid))
+        return {}
+
+    @ctx.api
+    async def clock_ok(request):
+        sharing.clock.confirm()
+        if sharing.problem == share.CLOCK_UNSURE:
+            sharing.problem = None
+        return await ctx.blocking(overview)
+
+    def probe() -> dict:
+        conf = share.settings()
+        host, port = sharing.host(), conf["port"]
+        if not sharing.listener.running or not host:
+            return {"ok": False, "message": "지금 열려 있는 링크가 없어 시험할 수 없습니다. 링크를 하나 만든 뒤 다시 하세요."}
+        try:
+            found = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return {"ok": False, "message": f"이 PC가 '{host}' 이름을 찾지 못했습니다. 이름이나 주소를 확인하세요."}
+        target = found[0][4][0]
+        try:
+            with socket.create_connection((target, port), timeout=3):
+                pass
+        except OSError:
+            return {"ok": False, "message": f"{host}:{port} 에 이 PC에서도 연결되지 않습니다. 입력한 주소가 이 PC로 오는 주소가 아니거나, "
+                    f"공유가 열린 주소({sharing.listener.address})와 다릅니다."}
+        return {"ok": True, "message": f"이 PC에서 {host}:{port} 로 연결되었습니다. 다른 PC에서 열리는지는 확인하지 못했습니다. "
+                "방화벽, 같은 네트워크·VPN 여부, 회사 네트워크의 차단은 그 PC에서 직접 열어 봐야 압니다."}
+
+    @ctx.api
+    async def selftest(request):
+        return await ctx.blocking(probe)
 
     @ctx.api
     async def revoke(request):
@@ -257,9 +334,12 @@ def routes(ctx) -> list:
             Route(ctx.base + "/chats/{cid}/share/build", build_chat, methods=["POST"]),
             Route(base + "/builds/{bid}", preview), Route(base + "/builds/{bid}/file", download),
             Route("/api/share", show), Route("/api/share", put, methods=["PUT"]),
+            Route("/api/share/selftest", selftest, methods=["POST"]), Route("/api/share/clock", clock_ok, methods=["POST"]),
             Route("/api/share/stop", stop, methods=["POST"]), Route("/api/share/start", start, methods=["POST"]),
             Route(books, links), Route(books, make, methods=["POST"]),
             Route(books + "/{sid}/refresh", refresh, methods=["POST"]),
             Route(books + "/{sid}/rotate", rotate, methods=["POST"]),
             Route(books + "/{sid}/resume", resume, methods=["POST"]),
+            Route(books + "/{sid}/expiry", expiry, methods=["PUT"]),
+            Route(books + "/{sid}/reopen", reopen, methods=["POST"]),
             Route(books + "/{sid}", revoke, methods=["DELETE"])]

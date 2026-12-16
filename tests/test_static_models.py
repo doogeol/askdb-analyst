@@ -19,7 +19,7 @@ def test_the_bar_sits_under_the_composer_box_before_the_hint():
 
 def test_the_picker_says_why_it_cannot_help():
     models = text("models.js")
-    for words in ("프로젝트 기본값", "연결 테스트 필요", "글로 답하는 방식", "단계는 OpenCode 설정이 알려 준 것입니다",
+    for words in ("프로젝트 기본값", "연결 확인 중…", "확인됨", "확인 실패", "글로 답하는 방식", "단계는 OpenCode 설정이 알려 준 것입니다",
                   "이 모델은 추론 강도 단계를 알려 주지 않습니다.", "OpenCode가 단계 목록을 알려 주지 않아 고를 수 없습니다.",
                   "기본 모델을 알 수 없어 추론 강도를 고를 수 없습니다. 모델을 고르세요.", "기본 모델", "기본 ·"):
         assert words in models, words
@@ -45,9 +45,10 @@ def test_the_choice_is_stored_like_the_scope():
     assert "effort: entry.effort" not in ask and "entry.effort" in ask and "추론 ${models.effortLabel(entry.effort)}" in ask
 
 
-def test_a_model_without_a_passing_test_offers_one():
+def test_a_model_whose_check_failed_offers_another():
     models = text("models.js")
-    assert "이 모델은 연결 테스트를 아직 통과하지 않았습니다" in models and "이 모델로 연결 테스트" in models
+    assert "이 모델은 연결 확인에 실패했습니다" in models and "이 모델로 연결 테스트" in models
+    assert "found.failed || retesting" in models  # no notice (no gate) for a model never checked
     assert '"/api/settings/test", "POST", { model }' in models and 'app.api("/api/settings/test")' in models
     assert "await load()" in models  # the tag goes when the proof is there
 

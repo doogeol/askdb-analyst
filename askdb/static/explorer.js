@@ -3,19 +3,33 @@
 // position, a rename that is being typed, a drag or a running spinner.
 import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
 import { openChatShare } from "./wikishare.js";
+import { openOrganize } from "./explorerai.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
 const MAX_TITLE = 80;
 const names = new Intl.Collator("ko");
+// A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
+const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
 
 let app = null;
 let el = null;  // the one explorer element and its parts
 const rows = new Map();  // "p-<id>" (pinned) and "t-<id>" (tree) -> row element
+const holes = new Map();  // folder id -> the "empty" line of an open folder without anything in it
+const SORTS = [["recent", "최근 순"], ["name", "이름 순"], ["manual", "수동"]];
 
 const ui = {
   project: null,
   expanded: new Set(),
+  sort: {},  // folder id ("" for the top) -> "name" | "manual"; "recent" is not written
+  sel: new Set(),  // ids picked for a bulk action
+  anchor: null,  // where a shift-click or shift-arrow range starts
+  selecting: false,  // taps pick instead of open (the phone's 선택, and after a long press)
+  clip: new Set(),  // ids cut with Ctrl+X, waiting for Ctrl+V
+  show: null,  // while the search box has text: { show, hit } ids of the rows that stay
+  dragIds: [],
+  press: null,  // { x, y, timer } of a long press
+  swallow: false,  // the click that ends a long press is not a click
   focus: { p: null, t: null },  // roving tabindex: the last focused row of each tree
   revealed: null,  // the open conversation whose folders were already opened
   renaming: null,  // { key, id, input, started }
@@ -49,6 +63,9 @@ export function mount(parent) {
 
 // --- the nodes ----------------------------------------------------------------------------------
 
+const sortOf = (parent) => ui.sort[parent ?? ""] || "recent";
+const isOpen = (id) => (ui.show ? ui.show.show.has(id) : ui.expanded.has(id));
+const norm = (text) => String(text).normalize("NFC").toLowerCase();
 const newest = (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0);
 const byName = (a, b) => names.compare(a.title, b.title) || (a.id < b.id ? -1 : 1);
 
@@ -61,8 +78,16 @@ function model() {
     if (!kids.has(parent)) kids.set(parent, []);
     kids.get(parent).push(node);
   }
-  for (const list of kids.values()) {
-    list.sort((a, b) => (a.type !== b.type ? (a.type === "folder" ? -1 : 1) : a.type === "folder" ? byName(a, b) : newest(a, b)));
+  for (const [parent, list] of kids) {
+    const mode = sortOf(parent);
+    list.sort((a, b) => {
+      if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+      if (mode === "manual") {
+        const by = (a.rank ?? 1e9) - (b.rank ?? 1e9);
+        if (by) return by;
+      }
+      return mode === "name" || a.type === "folder" ? byName(a, b) : newest(a, b);
+    });
   }
   return { nodes, byId, kids, children: (id) => kids.get(id) || [] };
 }
@@ -188,12 +213,100 @@ async function finishRename(keep, refocus) {
   paint();
 }
 
-const togglePin = (node) => attempt(() => change(`/${node.id}`, "PATCH", { pinned: !node.pinned }));
+// One bulk change on the server (move, order, pin); a toast offers to take it back.
+const noun = (node) => (node.type === "folder" ? "폴더" : "대화");
+const placeText = (m, parent) => (parent ? `‘${title(m.byId.get(parent))}’ 폴더` : "맨 위");
+const plural = (m, ids, text) => (ids.length === 1 ? `‘${title(m.byId.get(ids[0]))}’ ${noun(m.byId.get(ids[0]))}를 ${text}` : `${ids.length}개를 ${text}`);
 
-async function moveTo(id, target, base = app.base()) {
-  if (target) reveal(model(), target);
-  await change(`/${id}`, "PATCH", { parent: target }, base);
+let undoing = null;  // { node, run }: while its toast is shown, Ctrl+Z does the same
+function undoToast(message, run) {
+  const mine = { node: null, run: () => { undoing = null; run(); } };
+  toast(message, { ms: 8000, action: { label: "되돌리기", onclick: mine.run } });
+  mine.node = document.getElementById("toasts")?.lastElementChild || null;
+  undoing = mine;
+}
+
+async function put(ids, body, base = app.base()) {
+  const m = model();
+  ids = ids.filter((id) => m.byId.has(id));
+  if (!ids.length) return false;
+  if (body.parent) reveal(m, body.parent);
+  const done = await attempt(() => change("/bulk", "POST", { ids, ...body }, base));
+  if (!done) return false;
+  const kept = model();
+  if (body.pinned !== undefined) {
+    undoToast(plural(kept, ids, body.pinned ? "고정했습니다" : "고정에서 풀었습니다"),
+      () => attempt(() => change("/bulk", "POST", { ids, pinned: !body.pinned }, base)));
+    return true;
+  }
+  const back = new Map();
+  for (const node of done.nodes) {
+    const was = done.was[node.id];
+    if (body.parent === undefined || was === undefined || was === (node.parent ?? null)) continue;
+    if (!back.has(was)) back.set(was, []);
+    back.get(was).push(node.id);
+  }
+  if (back.size) {
+    const moved = [...back.values()].flat();
+    undoToast(plural(kept, moved, `${placeText(kept, body.parent)}로 옮겼습니다`), () => attempt(async () => {
+      for (const [parent, group] of back) await change("/bulk", "POST", { ids: group, parent }, base);
+    }));
+  }
+  return true;
+}
+
+const togglePin = (node) => put([node.id], { pinned: !node.pinned });
+
+// A folder that is put in order by hand becomes 수동, with the order it was shown in.
+function setSort(parent, mode) {
+  if (mode === "recent") delete ui.sort[parent ?? ""];
+  else ui.sort[parent ?? ""] = mode;
+  const m = model();
+  app.setPref("sort", Object.fromEntries(Object.entries(ui.sort).filter(([id]) => id === "" || m.byId.has(id))));
   paint();
+}
+
+function shownOrder(parent) {
+  return model().children(parent).map((n) => n.id);
+}
+
+// Before `before` (a sibling's id, null for the end) in `parent`.
+function placeAt(ids, parent, before) {
+  const order = shownOrder(parent);
+  if (sortOf(parent) !== "manual") setSort(parent, "manual");
+  return put(ids, { parent, before, order });
+}
+
+function nudge(ids, step) {
+  const m = model();
+  const nodes = ids.map((id) => m.byId.get(id)).filter(Boolean);
+  if (!nodes.length) return;
+  const parent = nodes[0].parent ?? null;
+  if (nodes.some((n) => (n.parent ?? null) !== parent)) {
+    toast("같은 폴더 안의 항목만 순서를 바꿀 수 있습니다.");
+    return;
+  }
+  const kind = nodes[0].type;
+  const same = m.children(parent).filter((n) => n.type === kind).map((n) => n.id);
+  const mine = same.filter((id) => ids.includes(id));
+  const at = same.map((id, i) => (mine.includes(id) ? i : -1)).filter((i) => i >= 0);
+  if (step < 0 ? at[0] === 0 : at[at.length - 1] === same.length - 1) return;
+  placeAt(mine, parent, step < 0 ? same[at[0] - 1] : same[at[at.length - 1] + 2] ?? null);
+}
+
+function cut(ids) {
+  ui.clip = new Set(ids);
+  paint();
+  toast(`${ids.length}개를 잘라냈습니다. 놓을 폴더에서 Ctrl+V 를 누르세요.`);
+}
+
+function paste(parent) {
+  const m = model();
+  const ids = [...ui.clip].filter((id) => canMove(m, id, parent));
+  ui.clip = new Set();
+  paint();
+  if (!ids.length) toast("그 위치로는 옮길 수 없습니다.");
+  else put(ids, { parent });
 }
 
 function exportChat(id) {
@@ -203,42 +316,52 @@ function exportChat(id) {
   link.remove();
 }
 
-async function remove(id) {
+async function remove(ids) {
   const m = model();
-  const node = m.byId.get(id);
-  if (!node) return;
+  ids = ids.filter((id) => m.byId.has(id));
+  if (!ids.length) return;
   const base = app.base();
+  const all = new Set(ids.flatMap((id) => subtree(m, id)));
+  const folders = [...all].filter((id) => m.byId.get(id).type === "folder").length;
+  const chats = all.size - folders;
+  const node = m.byId.get(ids[0]);
   const folder = node.type === "folder";
+  const hint = " 지운 직후에는 ‘복구’ 단추로 되살릴 수 있습니다.";
   const yes = await confirmDialog({
-    title: folder ? "폴더 삭제" : "대화 삭제",
-    text: folder ? `‘${title(node)}’ 폴더와 안의 대화 ${chatsUnder(m, id)}개를 삭제할까요?`
-      : `‘${title(node)}’ 대화를 삭제할까요? 질문 ${node.count || 0}개가 지워집니다.`,
+    title: ids.length > 1 ? "선택한 항목 삭제" : folder ? "폴더 삭제" : "대화 삭제",
+    text: ids.length > 1 ? `선택한 ${ids.length}개를 삭제할까요? 대화 ${chats}개${folders ? `와 폴더 ${folders}개` : ""}가 지워집니다.${hint}`
+      : folder ? `‘${title(node)}’ 폴더와 안의 대화 ${chatsUnder(m, ids[0])}개를 삭제할까요?${hint}`
+        : `‘${title(node)}’ 대화를 삭제할까요? 질문 ${node.count || 0}개가 지워집니다.${hint}`,
     ok: "삭제", danger: true,
   });
   if (!yes) return;
   // The row that gets the keyboard afterwards.
-  const gone = new Set(subtree(m, id));
   const shown = visibleRows();
-  const at = shown.findIndex((row) => row.dataset.id === id);
-  const stays = (row) => !gone.has(row.dataset.id);
+  const at = shown.findIndex((row) => row.dataset.id === ids[0]);
+  const stays = (row) => !all.has(row.dataset.id);
   const next = at < 0 ? null : shown.slice(at + 1).find(stays) || shown.slice(0, at).reverse().find(stays);
-  const result = await attempt(() => change(`/${id}`, "DELETE", undefined, base));
-  if (result && next?.isConnected) next.focus();
+  const result = await attempt(() => change("/bulk-delete", "POST", { ids }, base));
+  if (!result) return;
+  ui.sel = new Set([...ui.sel].filter((id) => !all.has(id)));
+  paint();
+  if (next?.isConnected) next.focus();
+  toast(`${result.removed.length}개를 삭제했습니다.`, { ms: 9000, action: { label: "복구", onclick: () => attempt(() => change("/restore", "POST", { ids: result.removed }, base)) } });
 }
 
-function moveDialog(id) {
+function moveDialog(ids) {
   const m = model();
-  const node = m.byId.get(id);
-  if (!node) return;
+  ids = ids.filter((id) => m.byId.has(id));
+  if (!ids.length) return;
   const base = app.base();
-  const current = node.parent ?? null;
+  const parents = new Set(ids.map((id) => m.byId.get(id).parent ?? null));
+  const current = parents.size === 1 ? [...parents][0] : undefined;
   let target = current;
   const ok = h("button", { type: "submit", class: "btn primary", disabled: true }, "이동");
   const option = (folder, level) => {
     const value = folder?.id ?? null;
     const here = value === current;
     const radio = h("input", { type: "radio", name: "ex-target", checked: here, autofocus: here,
-      disabled: !here && !canMove(m, id, value),
+      disabled: !here && !ids.some((id) => canMove(m, id, value)),
       onchange: () => { target = value; ok.disabled = target === current; } });
     const row = h("label", { class: "ex-pick" }, radio, icon("folder"),
       h("span", { class: "ex-pickname" }, folder ? title(folder) : "루트"),
@@ -250,33 +373,62 @@ function moveDialog(id) {
     .flatMap((folder) => [option(folder, level), ...options(folder.id, level + 1)]);
   const dialog = openDialog({
     title: "이동",
-    body: [h("p", { class: "ex-moving" }, `‘${title(node)}’ 을(를) 옮길 위치를 고르세요.`),
+    body: [h("p", { class: "ex-moving" }, ids.length === 1 ? `‘${title(m.byId.get(ids[0]))}’ 을(를) 옮길 위치를 고르세요.` : `선택한 ${ids.length}개를 옮길 위치를 고르세요.`),
       h("div", { class: "ex-picker", role: "radiogroup", "aria-label": "옮길 위치" }, option(null, 0), options(null, 1))],
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => {
-      if (target === current) return;
-      busy(ok, () => moveTo(id, target, base)).then(dialog.close, dialog.setError);
+      if (target === undefined || target === current) return;
+      busy(ok, () => put(ids.filter((id) => canMove(model(), id, target)), { parent: target }, base)).then(dialog.close, dialog.setError);
     },
   });
 }
 
 // --- menus --------------------------------------------------------------------------------------
 
+const sortItems = (parent) => SORTS.map(([mode, label]) => ({
+  label: `정렬: ${label}`, radio: true, checked: sortOf(parent) === mode, onSelect: () => setSort(parent, mode) }));
+
 const emptyItems = () => [
   { label: "새 대화", icon: "plus", onSelect: () => app.newChat(null) },
   { label: "새 폴더", icon: "folder-plus", onSelect: () => newFolder(null) },
+  ui.clip.size > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => paste(null) },
+  "sep", ...sortItems(null),
+  "sep", { label: "AI로 정리하기", icon: "spark", onSelect: () => openOrganize(app) },
 ];
+
+function bulkItems(ids) {
+  const m = model();
+  const chats = ids.map((id) => m.byId.get(id)).filter((n) => n?.type === "chat");
+  const all = chats.length > 0 && chats.every((n) => n.pinned);
+  return [
+    { label: `${ids.length}개 이동…`, icon: "move", onSelect: () => moveDialog(ids) },
+    { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => cut(ids) },
+    chats.length > 0 && { label: all ? "고정 해제" : "고정", icon: "pin", onSelect: () => put(chats.map((n) => n.id), { pinned: !all }) },
+    "sep", { label: "선택 해제", icon: "x", onSelect: () => endSelecting() },
+    "sep", { label: `${ids.length}개 삭제`, icon: "trash", hint: "Del", danger: true, onSelect: () => remove(ids) },
+  ];
+}
 
 function nodeItems(m, node, key) {
   const id = node.id;
+  const manual = sortOf(node.parent ?? null) === "manual";
   const rename = { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => startRename(key) };
-  const move = { label: "이동…", icon: "move", onSelect: () => moveDialog(id) };
-  const erase = { label: "삭제", icon: "trash", hint: "Del", danger: true, onSelect: () => remove(id) };
+  const move = { label: "이동…", icon: "move", onSelect: () => moveDialog([id]) };
+  const common = [
+    { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => cut([id]) },
+    manual && { label: "위로 옮기기", icon: "up", hint: "Alt+↑", onSelect: () => nudge([id], -1) },
+    manual && { label: "아래로 옮기기", icon: "down", hint: "Alt+↓", onSelect: () => nudge([id], 1) },
+    { label: "여러 개 선택", icon: "list-check", onSelect: () => { ui.selecting = true; select([id], id); } },
+  ];
+  const erase = { label: "삭제", icon: "trash", hint: "Del", danger: true, onSelect: () => remove([id]) };
   if (node.type === "folder") {
     return [
-      { label: "여기에 새 대화", icon: "plus", onSelect: () => { reveal(model(), id); paint(); app.newChat(id); } },
+      { label: "이 폴더에 새 대화", icon: "plus", onSelect: () => { reveal(model(), id); paint(); app.newChat(id); } },
       { label: "새 폴더", icon: "folder-plus", disabled: chain(m, id).length >= MAX_DEPTH, onSelect: () => newFolder(id) },
-      "sep", rename, move, "sep", erase,
+      ui.clip.size > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => paste(id) },
+      "sep", rename, move, ...common,
+      "sep", ...sortItems(id),
+      "sep", erase,
     ];
   }
   return [
@@ -284,7 +436,7 @@ function nodeItems(m, node, key) {
     { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(id) },
     "sep", rename,
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },
-    move,
+    move, ...common,
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, id) },
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },
     app.hasExcel() && { label: "엑셀로 내보내기", icon: "export", onSelect: () => downloadFrom(app.excelUrl(id), "askdb.xlsx") },
@@ -301,7 +453,9 @@ const below = (element) => {
 function rowMenu(row, anchor = row, at = anchor === row ? below(row) : undefined) {
   const m = model();
   const node = m.byId.get(row.dataset.id);
-  if (node) openMenu(anchor, nodeItems(m, node, row.dataset.row), at ? { at } : {});
+  if (!node) return;
+  const items = ui.sel.size > 1 && ui.sel.has(node.id) ? bulkItems(picked()) : nodeItems(m, node, row.dataset.row);
+  openMenu(anchor, items, at ? { at } : {});
 }
 
 // --- search -------------------------------------------------------------------------------------
@@ -327,6 +481,31 @@ function toggleSearch() {
   ui.searchOpen = true;
   paint();
   el.input.focus();
+}
+
+// While the search box has text: the rows whose name has it, the folders above them and what is in a
+// folder that has it.
+function visibleSet(m) {
+  const q = norm(ui.query);
+  const hit = new Set(m.nodes.filter((n) => norm(title(n)).includes(q)).map((n) => n.id));
+  const show = new Set();
+  for (const id of hit) {
+    for (const up of chain(m, id)) show.add(up);
+    if (m.byId.get(id).type === "folder") for (const down of subtree(m, id)) show.add(down);
+  }
+  return { show, hit };
+}
+
+function paintBar(m) {
+  const n = ui.sel.size;
+  el.bar.hidden = !n && !ui.selecting;
+  el.barCount.textContent = n ? `${n}개 선택` : "고를 항목을 누르세요";
+  const chats = [...ui.sel].map((id) => m.byId.get(id)).filter((x) => x?.type === "chat");
+  const all = chats.length > 0 && chats.every((x) => x.pinned);
+  for (const button of el.bar.querySelectorAll("[data-bulk]")) button.disabled = !n;
+  el.barPin.disabled = !chats.length;
+  el.barPin.lastChild.textContent = all ? "고정 해제" : "고정";
+  el.select.setAttribute("aria-pressed", String(ui.selecting));
 }
 
 function typed() {
@@ -373,20 +552,20 @@ function hitRow(hit, i) {
       message && h("span", { class: "ex-snippet" }, mark(hit.before, hit.match, hit.after))));
 }
 
-function paintResults() {
+// The tree above keeps the titles that match; this list is what the questions and answers say.
+function paintResults(matches) {
   const { found } = ui;
   const waiting = !found || found.q !== ui.query;
-  const hits = found?.hits || [];
+  const hits = (found?.hits || []).filter((hit) => hit.entry !== null && hit.entry !== undefined);
   let note = null;
-  if (!hits.length) {
-    note = waiting ? "검색 중…" : found.error || `‘${ui.query}’ 가 들어간 대화가 없습니다.`;
-  }
+  if (!hits.length) note = waiting ? "대화 내용 검색 중…" : found.error || (matches ? null : `‘${ui.query}’ 가 들어간 대화가 없습니다.`);
   const signature = JSON.stringify([note, hits]);
   if (el.results.dataset.signature !== signature) {
     el.results.dataset.signature = signature;
-    fill(el.results, note && h("p", { class: "ex-note" }, note), hits.map(hitRow));
+    fill(el.results, hits.length > 0 && h("p", { class: "ex-cap ex-section" }, "대화 내용에서"),
+      note && h("p", { class: "ex-note" }, note), hits.map(hitRow));
   }
-  const said = waiting ? "" : hits.length ? `검색 결과 ${hits.length}개` : note;
+  const said = waiting ? "" : `이름이 맞는 항목 ${matches}개, 내용이 맞는 대화 ${hits.length}개`;
   if (el.status.textContent !== said) el.status.textContent = said;
 }
 
@@ -404,6 +583,7 @@ function makeRow(key) {
     h("span", { class: "ex-chev" }, icon("chev")),
     kind,
     h("span", { class: "ex-title" }),
+    h("span", { class: "ex-count", "aria-hidden": "true", hidden: true }),
     h("span", { class: "ex-state", "aria-hidden": "true", hidden: true }),
     h("button", { type: "button", class: "ex-more", tabindex: "-1" }, icon("more")));
   rows.set(key, row);
@@ -413,13 +593,16 @@ function makeRow(key) {
 function updateRow(m, key, node, level, position, size) {
   const row = rows.get(key) || makeRow(key);
   const folder = node.type === "folder";
-  const open_ = folder && ui.expanded.has(node.id);
+  const open_ = folder && isOpen(node.id);
+  const count = folder ? chatsUnder(m, node.id) : 0;
+  const isPicked = ui.sel.has(node.id);
   const name = title(node);
   const running = folder ? null : app.busyChat(node.id);
   const unread = !folder && app.isUnseen(node);  // the server's rule, as on the tabs
   const failed = unread && node.last === "error";
   const stopped = unread && node.last === "stopped";
-  const selected = !folder && node.id === app.state.cid;
+  const current = !folder && node.id === app.state.cid;
+  const selected = ui.sel.size ? isPicked : current;
   const editing = ui.renaming?.key === key ? ui.renaming : null;
   const queued = running?.phase === "queued";
   // Glyph and word, never a colour alone (design 2.4); the short word is shown, the longer one is the name.
@@ -432,17 +615,29 @@ function updateRow(m, key, node, level, position, size) {
   set(row, "aria-setsize", String(size));
   set(row, "aria-expanded", folder ? String(open_) : null);
   set(row, "aria-selected", String(selected));
-  set(row, "aria-label", status ? `${name}, ${status}` : name);
-  set(row, "draggable", app.state.mode === "desktop" && !editing ? "true" : null);
+  set(row, "aria-label", [name, folder && `대화 ${count}개`, status].filter(Boolean).join(", "));
+  set(row, "draggable", FINE.matches && !editing ? "true" : null);  // not on a touch screen: it scrolls and long-presses
   row.style.paddingInlineStart = `${4 + (level - 1) * 16}px`;
   row.style.setProperty("--ex-depth", String(level - 1));
   row.classList.toggle("is-folder", folder);
   row.classList.toggle("is-new", unread && !failed && !stopped);
+  row.classList.toggle("is-picked", isPicked);
+  row.classList.toggle("is-open", current);
+  row.classList.toggle("is-cut", ui.clip.has(node.id));
   set(row.querySelector(".ex-kind use"), "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : "chat"}`);
 
   const label = row.querySelector(".ex-title");
-  if (label.textContent !== name) label.textContent = name;
+  const marked = ui.show && ui.show.hit.has(node.id) ? ui.query : "";
+  if (label.dataset.sig !== `${name}|${marked}`) {
+    label.dataset.sig = `${name}|${marked}`;
+    const at = marked ? norm(name).indexOf(norm(marked)) : -1;
+    if (at < 0) label.textContent = name;
+    else label.replaceChildren(...mark(name.slice(0, at), name.slice(at, at + marked.length), name.slice(at + marked.length)));
+  }
   set(label, "title", name);
+  const counter = row.querySelector(".ex-count");
+  counter.hidden = !folder;
+  if (folder && counter.textContent !== String(count)) counter.textContent = String(count);
   label.hidden = !!editing;
   if (editing) {
     editing.input ||= renameInput(name);
@@ -483,22 +678,42 @@ function arrange(box, wanted) {
 }
 
 function rove(box, tree) {
-  const list = [...box.children];
+  const list = [...box.children].filter((row) => row.classList.contains("ex-row"));
   if (!list.length) return;
   const find = (id) => id && list.find((row) => row.dataset.id === id);
   const stop = find(ui.focus[tree]) || find(app.state.cid) || list[0];
   for (const row of list) set(row, "tabindex", row === stop ? "0" : "-1");
 }
 
+// The line of an open folder with nothing in it: a place to drop, and a way to start.
+function hole(folder, level) {
+  let line = holes.get(folder);
+  if (!line) {
+    line = h("div", { class: "ex-hole", role: "none", "data-folder": folder },
+      h("span", null, "비어 있음"),
+      h("button", { type: "button", class: "ex-holebtn", tabindex: "-1", onclick: () => app.newChat(folder) }, "새 대화"));
+    holes.set(folder, line);
+  }
+  line.style.paddingInlineStart = `${4 + level * 16 + 20}px`;
+  return line;
+}
+
 function paintTree(m) {
-  const pinned = m.nodes.filter((n) => n.type === "chat" && n.pinned).sort(newest);
+  const kept = (n) => !ui.show || ui.show.show.has(n.id);
+  const pinned = m.nodes.filter((n) => n.type === "chat" && n.pinned && kept(n)).sort(newest);
   const pins = pinned.map((n, i) => updateRow(m, `p-${n.id}`, n, 1, i + 1, pinned.length));
   const tree = [];
+  const used = new Set();
   const walk = (parent, level) => {
-    const list = m.children(parent);
+    const list = m.children(parent).filter(kept);
     list.forEach((node, i) => {
       tree.push(updateRow(m, `t-${node.id}`, node, level, i + 1, list.length));
-      if (node.type === "folder" && ui.expanded.has(node.id)) walk(node.id, level + 1);
+      if (node.type !== "folder" || !isOpen(node.id)) return;
+      walk(node.id, level + 1);
+      if (!ui.show && !m.children(node.id).length) {
+        used.add(node.id);
+        tree.push(hole(node.id, level));
+      }
     });
   };
   walk(null, 1);
@@ -510,9 +725,11 @@ function paintTree(m) {
   rove(el.tree, "t");
   const shown = new Set([...pins, ...tree]);
   for (const [key, row] of rows) if (!shown.has(row)) rows.delete(key);
+  for (const id of [...holes.keys()]) if (!used.has(id)) holes.delete(id);
+  el.nomatch.hidden = !ui.show || tree.length > 0 || pins.length > 0;
 }
 
-const visibleRows = () => (el.trees.hidden ? [] : [...el.pins.children, ...el.tree.children]);
+const visibleRows = () => (el.trees.hidden ? [] : [...el.pins.children, ...el.tree.children].filter((r) => r.classList.contains("ex-row")));
 
 // --- painting -----------------------------------------------------------------------------------
 
@@ -521,9 +738,13 @@ function newProject() {
   ui.project = app.state.id;
   const saved = app.state.id ? app.pref("expanded") : null;
   ui.expanded = new Set(Array.isArray(saved) ? saved : []);
-  Object.assign(ui, { renaming: null, revealed: null, drag: null, focus: { p: null, t: null }, searchOpen: false });
+  const sorts = app.state.id ? app.pref("sort") : {};
+  ui.sort = Object.fromEntries(Object.entries(sorts).filter(([, mode]) => mode === "name" || mode === "manual"));
+  Object.assign(ui, { renaming: null, revealed: null, drag: null, dragIds: [], focus: { p: null, t: null }, searchOpen: false,
+    sel: new Set(), anchor: null, selecting: false, clip: new Set(), show: null });
   ui.titles.clear();
   rows.clear();
+  holes.clear();
   el.pins.replaceChildren();
   el.tree.replaceChildren();
 }
@@ -540,21 +761,23 @@ export function paint() {
   const loaded = !!app.state.chats?.nodes;
   const m = model();
   const searching = isSearching();
+  ui.show = ui.query ? visibleSet(m) : null;
   el.clear.hidden = !el.input.value;
   el.results.hidden = !searching;
-  el.loading.hidden = searching || loaded;
-  el.empty.hidden = searching || !loaded || m.nodes.length > 0;
-  el.trees.hidden = searching || !loaded || !m.nodes.length;
+  el.loading.hidden = loaded;
+  el.empty.hidden = !loaded || m.nodes.length > 0;
+  el.trees.hidden = !loaded || !m.nodes.length;
   if (!loaded && !el.loading.firstChild) el.loading.append(skeleton());
   if (loaded) el.loading.replaceChildren();
+  paintBar(m);
 
   if (searching) {
     // Renamed, moved or deleted meanwhile: ask again.
     if (ui.found && ui.found.rev !== app.state.chats?.rev && !ui.searching && !ui.timer) ui.timer = setTimeout(search, 250);
-    paintResults();
-    return;
+    paintResults(ui.show?.hit.size || 0);
+  } else {
+    el.status.textContent = "";
   }
-  el.status.textContent = "";
   if (!loaded) return;
 
   // Open the folders around the conversation that was just opened.
@@ -591,6 +814,42 @@ export function paint() {
   if (scrollTo) rows.get(scrollTo)?.scrollIntoView({ block: "nearest" });
 }
 
+// --- selection ----------------------------------------------------------------------------------
+
+const picked = () => [...ui.sel].filter((id) => model().byId.has(id));
+const targetsOf = (id) => (ui.sel.has(id) ? picked() : [id]);
+
+function select(ids, anchor = ui.anchor) {
+  ui.sel = new Set(ids);
+  ui.anchor = anchor;
+  paint();
+}
+
+function endSelecting() {
+  ui.selecting = false;
+  select([], null);
+}
+
+function toggleSel(id) {
+  const next = new Set(ui.sel);
+  if (!next.delete(id)) next.add(id);
+  select(next, id);
+}
+
+function range(row) {
+  const list = [...row.parentNode.children].filter((r) => r.classList.contains("ex-row"));
+  const from = list.findIndex((r) => r.dataset.id === ui.anchor);
+  const to = list.indexOf(row);
+  if (from < 0) select([row.dataset.id], row.dataset.id);
+  else select(list.slice(Math.min(from, to), Math.max(from, to) + 1).map((r) => r.dataset.id));
+}
+
+async function pinPicked() {
+  const m = model();
+  const chats = picked().map((id) => m.byId.get(id)).filter((n) => n.type === "chat");
+  if (chats.length) await put(chats.map((n) => n.id), { pinned: !chats.every((n) => n.pinned) });
+}
+
 // --- the keyboard and the pointer ---------------------------------------------------------------
 
 function onTreeKey(e) {
@@ -598,7 +857,7 @@ function onTreeKey(e) {
   if (!row || e.target.matches("input")) return;
   const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
   const eraseKey = e.key === "Delete" || (e.key === "Backspace" && e.metaKey);
-  if (e.altKey || ((e.ctrlKey || e.metaKey) && !eraseKey)) return;
+  const mod = (e.ctrlKey || e.metaKey) && !eraseKey;
   if (e.target.matches("button") && (e.key === "Enter" || e.key === " ")) return;  // the ⋯ button itself
   const list = visibleRows();
   const i = list.indexOf(row);
@@ -606,9 +865,29 @@ function onTreeKey(e) {
   const folder = row.classList.contains("is-folder");
   const expanded = row.getAttribute("aria-expanded") === "true";
   const go = (target) => target?.focus();
+  const up = e.key === "ArrowUp", down = e.key === "ArrowDown";
 
-  if (e.key === "ArrowDown") go(list[i + 1]);
-  else if (e.key === "ArrowUp") go(list[i - 1]);
+  if (e.altKey && !mod && (up || down)) nudge(targetsOf(id), up ? -1 : 1);
+  else if (e.altKey) return;
+  else if (mod && e.code === "KeyA") select(list.filter((r) => r.parentNode === row.parentNode).map((r) => r.dataset.id), id);
+  else if (mod && e.code === "KeyX") cut(targetsOf(id));
+  else if (mod && e.code === "KeyV") {
+    if (!ui.clip.size) return;
+    const node = model().byId.get(id);
+    paste(folder ? id : node?.parent ?? null);
+  } else if (mod && e.code === "KeyZ" && !e.shiftKey && undoing?.node?.isConnected) {
+    const { node, run } = undoing;
+    node.remove();
+    run();
+  } else if (mod) return;
+  else if (e.shiftKey && (up || down)) {
+    const to = list[i + (up ? -1 : 1)];
+    if (!to) return go(null);
+    if (!ui.sel.size || !ui.anchor) ui.anchor = id;
+    to.focus();
+    range(to);
+  } else if (down) go(list[i + 1]);
+  else if (up) go(list[i - 1]);
   else if (e.key === "Home") go(list[0]);
   else if (e.key === "End") go(list[list.length - 1]);
   else if (e.key === "ArrowRight") {
@@ -621,10 +900,14 @@ function onTreeKey(e) {
       go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
     }
   } else if (e.key === "Enter" || e.key === " ") {
-    if (folder) setExpanded(id, !expanded);
+    if (ui.selecting) toggleSel(id);
+    else if (folder) setExpanded(id, !expanded);
     else app.openChat(id);
+  } else if (e.key === "Escape" && (ui.sel.size || ui.clip.size || ui.selecting)) {
+    ui.clip = new Set();
+    endSelecting();
   } else if (e.key === "F2") startRename(row.dataset.row);
-  else if (eraseKey) remove(id);
+  else if (eraseKey) remove(targetsOf(id));
   else if (menuKey) rowMenu(row);
   else return;
   e.preventDefault();
@@ -632,17 +915,22 @@ function onTreeKey(e) {
 
 function onClick(e) {
   const row = e.target.closest(".ex-row");
+  if (ui.swallow) { ui.swallow = false; return; }
   if (!row || e.target.matches("input")) return;
   const more = e.target.closest(".ex-more");
   if (more) { rowMenu(row, more); return; }
   row.focus({ preventScroll: true });  // Safari does not focus on click by itself
-  if (row.classList.contains("is-folder")) setExpanded(row.dataset.id, !ui.expanded.has(row.dataset.id));
-  else app.openChat(row.dataset.id);
+  const id = row.dataset.id;
+  if (e.shiftKey) { range(row); return; }
+  if (e.ctrlKey || e.metaKey || (ui.selecting && !e.target.closest(".ex-chev"))) { toggleSel(id); return; }
+  if (ui.sel.size && !ui.selecting) select([], null);
+  if (row.classList.contains("is-folder")) setExpanded(id, !ui.expanded.has(id));
+  else app.openChat(id);
 }
 
 function onContextMenu(e) {
-  if (e.target.matches("input") || isSearching()) return;  // the platform's own menu
-  if (app.state.mode === "app" && ui.touch) { e.preventDefault(); return; }  // long press is not used
+  if (e.target.matches("input")) return;  // the platform's own menu
+  if (ui.touch) { e.preventDefault(); return; }  // a long press is ours (below)
   const row = e.target.closest(".ex-row");
   e.preventDefault();
   // A menu key (not a pointer) gives no position: open at the row.
@@ -651,19 +939,65 @@ function onContextMenu(e) {
     row.focus({ preventScroll: true });
     rowMenu(row, row, at);
   } else {
-    openMenu(el.scroll, emptyItems(), { at: at || below(row || el.input) });
+    openMenu(el.scroll, emptyItems(), { at: at || below(el.input) });
   }
 }
 
-// --- drag and drop (desktop mode) ---------------------------------------------------------------
+function clearPress() {
+  clearTimeout(ui.press?.timer);
+  ui.press = null;
+}
 
-// Where a drop at this event would put the node: a folder id, null (root) or undefined (nowhere).
-function dropTarget(e) {
+// A finger held on a row for half a second opens its menu (the same as right-click).
+function startPress(e) {
+  clearPress();
+  ui.swallow = false;
+  const row = e.target.closest?.(".ex-row");
+  if (e.pointerType !== "touch" || !row || e.target.closest(".ex-more, input")) return;
+  const at = { x: e.clientX, y: e.clientY };
+  ui.press = { ...at, timer: setTimeout(() => {
+    ui.press = null;
+    ui.swallow = true;
+    navigator.vibrate?.(10);
+    rowMenu(row, row, at);
+  }, 500) };
+}
+
+function movePress(e) {
+  if (ui.press && Math.hypot(e.clientX - ui.press.x, e.clientY - ui.press.y) > 10) clearPress();
+}
+
+// --- drag and drop ------------------------------------------------------------------------------
+
+// Where a drop at this event would put what is dragged: { parent, before (undefined: no order, null: the
+// end, an id), mark: [element, class] } or undefined (nowhere).
+function dropPlace(e) {
   const under = e.target.nodeType === 1 ? e.target : e.target.parentElement;
+  if (!under || el.pinned.contains(under)) return undefined;
+  const m = model();
+  const dragged = ui.dragIds.map((id) => m.byId.get(id)).filter(Boolean);
+  const folders = dragged.filter((n) => n.type === "folder").length;
+  const hole = under.closest(".ex-hole");
+  if (hole) return { parent: hole.dataset.folder, mark: [hole, "ex-drop"] };
   const row = under.closest(".ex-row");
-  if (el.pinned.contains(under)) return undefined;
-  if (!row) return null;
-  return row.classList.contains("is-folder") ? row.dataset.id : undefined;
+  if (!row) return { parent: null, mark: [el.tree, "ex-drop"] };
+  const node = m.byId.get(row.dataset.id);
+  if (!node || ui.dragIds.includes(node.id)) return undefined;
+  const box = row.getBoundingClientRect();
+  const f = (e.clientY - box.top) / box.height;
+  const sibling = (after) => {
+    if (!after) return { parent: node.parent ?? null, before: node.id, mark: [row, "ex-drop-before"] };
+    const same = m.children(node.parent ?? null).filter((n) => n.type === node.type && !ui.dragIds.includes(n.id));
+    return { parent: node.parent ?? null, before: same[same.findIndex((n) => n.id === node.id) + 1]?.id ?? null,
+      mark: [row, "ex-drop-after"] };
+  };
+  if (node.type === "folder") {
+    if (dragged.length && folders === dragged.length && (f < 0.25 || f > 0.75)) return sibling(f > 0.75);
+    return { parent: node.id, mark: [row, "ex-drop"] };
+  }
+  if (dragged.length && folders === 0) return sibling(f >= 0.5);
+  const above = node.parent ?? null;  // a folder dropped on a conversation goes next to it
+  return { parent: above, mark: [above ? rows.get(`t-${above}`) : el.tree, "ex-drop"] };
 }
 
 function noHover() {
@@ -671,38 +1005,61 @@ function noHover() {
   ui.hover = null;
 }
 
-function outline(target) {
-  const wanted = target === undefined ? null : target === null ? el.tree : rows.get(`t-${target}`);
-  for (const old of el.scroll.querySelectorAll(".ex-drop")) if (old !== wanted) old.classList.remove("ex-drop");
-  wanted?.classList.add("ex-drop");
+function outline(place) {
+  const wanted = place?.mark?.[0] ?? null;
+  for (const old of el.scroll.querySelectorAll(".ex-drop,.ex-drop-before,.ex-drop-after")) {
+    if (old !== wanted) old.classList.remove("ex-drop", "ex-drop-before", "ex-drop-after");
+  }
+  if (!wanted) return;
+  wanted.classList.remove("ex-drop", "ex-drop-before", "ex-drop-after");
+  wanted.classList.add(place.mark[1]);
+}
+
+// What of the dragged nodes may go to this place; empty when nothing may.
+function movable(place) {
+  const m = model();
+  return ui.dragIds.filter((id) => {
+    const node = m.byId.get(id);
+    if (!node || id === place.before) return false;
+    const same = (node.parent ?? null) === place.parent;
+    if (same) return place.before !== undefined;  // a reorder
+    return canMove(m, id, place.parent);
+  });
 }
 
 function endDrag() {
   noHover();
   outline(undefined);
   ui.drag = null;
+  ui.dragIds = [];
+  for (const row of el.scroll.querySelectorAll(".is-dragging")) row.classList.remove("is-dragging");
 }
 
 function onDragStart(e) {
   const row = e.target.closest?.(".ex-row");
-  if (!row || app.state.mode !== "desktop") return;
+  if (!row) return;
   ui.drag = row.dataset.id;
+  ui.dragIds = targetsOf(row.dataset.id);
   e.dataTransfer.setData(TYPE, row.dataset.id);
   e.dataTransfer.effectAllowed = "move";
+  for (const id of ui.dragIds) rows.get(`t-${id}`)?.classList.add("is-dragging");
 }
 
 function onDragOver(e) {
   if (!e.dataTransfer.types.includes(TYPE) || el.trees.hidden) return;
-  const target = dropTarget(e);
+  const box = el.scroll.getBoundingClientRect();
+  if (e.clientY < box.top + 28) el.scroll.scrollTop -= 14;  // the list follows a drag to its edge
+  else if (e.clientY > box.bottom - 28) el.scroll.scrollTop += 14;
+  const place = dropPlace(e);
   // A closed folder opens after 600 ms under the pointer.
-  const closed = typeof target === "string" && target !== ui.drag && !ui.expanded.has(target) ? target : null;
-  if (closed !== (ui.hover?.id ?? null)) {
+  const folder = place && place.before === undefined && place.parent && !ui.expanded.has(place.parent) && !ui.show ? place.parent : null;
+  if (folder !== (ui.hover?.id ?? null)) {
     noHover();
-    if (closed) ui.hover = { id: closed, timer: setTimeout(() => setExpanded(closed, true), 600) };
+    if (folder && !ui.dragIds.includes(folder)) ui.hover = { id: folder, timer: setTimeout(() => setExpanded(folder, true), 600) };
   }
   // A drag from another window cannot be read before the drop; it is checked then.
-  const valid = target !== undefined && (!ui.drag || canMove(model(), ui.drag, target));
-  outline(valid ? target : undefined);
+  const valid = !!place && (!ui.drag || movable(place).length > 0);
+  outline(valid ? place : undefined);
   if (!valid) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = "move";
@@ -712,9 +1069,13 @@ function onDrop(e) {
   const id = e.dataTransfer.getData(TYPE);
   if (!id) return;
   e.preventDefault();
-  const target = dropTarget(e);
+  if (!ui.dragIds.length) ui.dragIds = [id];
+  const place = dropPlace(e);
+  const ids = place ? movable(place) : [];
   endDrag();
-  if (target !== undefined && canMove(model(), id, target)) attempt(() => moveTo(id, target));
+  if (!place || !ids.length) return;
+  if (place.before === undefined) put(ids, { parent: place.parent });
+  else placeAt(ids, place.parent, place.before);
 }
 
 // --- the element --------------------------------------------------------------------------------
@@ -722,6 +1083,20 @@ function onDrop(e) {
 function build() {
   const action = (glyph, label, onclick) => iconButton(glyph, label, onclick, { tip: label, cls: "small ex-act" });
   const parts = {};
+  parts.ai = action("spark", "AI로 정리하기", () => openOrganize(app));
+  parts.select = action("list-check", "여러 개 선택", () => (ui.selecting ? endSelecting() : (ui.selecting = true, paint())));
+  parts.select.setAttribute("aria-pressed", "false");
+  parts.tools = action("list", "정렬과 펼치기", () => openMenu(parts.tools, [
+    ...SORTS.map(([mode, label]) => ({ label, radio: true, checked: sortOf(null) === mode, onSelect: () => setSort(null, mode) })),
+    "sep",
+    { label: "모두 펴기", icon: "expand-right", onSelect: () => {
+      ui.expanded = new Set(model().nodes.filter((n) => n.type === "folder").map((n) => n.id));
+      saveExpanded();
+      paint();
+    } },
+    { label: "모두 접기", icon: "collapse", onSelect: () => { ui.expanded.clear(); saveExpanded(); paint(); } },
+  ]));
+  parts.tools.setAttribute("aria-haspopup", "menu");
   parts.search = action("search", "대화 검색", () => toggleSearch());
   parts.search.setAttribute("aria-expanded", "false");
   const head = h("div", { class: "ex-head" },
@@ -730,6 +1105,9 @@ function build() {
       parts.search,
       action("edit", "새 대화", () => app.newChat(null)),
       action("folder-plus", "새 폴더", () => newFolder(null)),
+      parts.ai,
+      parts.select,
+      parts.tools,
       action("collapse", "모두 접기", () => { ui.expanded.clear(); saveExpanded(); paint(); })));
 
   parts.input = h("input", { type: "text", class: "ex-input", name: "ex-search", placeholder: "대화 검색", "aria-label": "대화 검색",
@@ -759,18 +1137,29 @@ function build() {
     }
   });
 
-  parts.pins = h("div", { class: "ex-tree", role: "tree", "aria-label": "고정한 대화" });
+  parts.barCount = h("span", { class: "ex-barcount", role: "status" });
+  parts.barPin = h("button", { type: "button", class: "btn quiet small", "data-bulk": "", onclick: () => pinPicked() },
+    icon("pin"), h("span", null, "고정"));
+  parts.bar = h("div", { class: "ex-bar", role: "toolbar", "aria-label": "선택한 항목", hidden: true },
+    parts.barCount,
+    h("div", { class: "ex-barbtns" },
+      btn("이동…", () => moveDialog(picked()), { kind: "quiet small", glyph: "move", attrs: { "data-bulk": "" } }),
+      parts.barPin,
+      btn("삭제", () => remove(picked()), { kind: "quiet small", glyph: "trash", attrs: { "data-bulk": "" } }),
+      iconButton("x", "선택 끝내기", () => endSelecting(), { tip: "선택 끝내기 (Esc)", cls: "small" })));
+  parts.nomatch = h("p", { class: "ex-note", hidden: true }, "이름이 맞는 항목이 없습니다.");
+  parts.pins = h("div", { class: "ex-tree", role: "tree", "aria-multiselectable": "true", "aria-label": "고정한 대화" });
   parts.pinned = h("div", { class: "ex-pinned", hidden: true }, h("p", { class: "ex-cap ex-section" }, "고정"), parts.pins);
   parts.treeLabel = h("p", { class: "ex-cap ex-section", hidden: true }, "대화");
-  parts.tree = h("div", { class: "ex-tree ex-main", role: "tree", "aria-label": "대화" });
-  parts.trees = h("div", { class: "ex-trees", hidden: true }, parts.pinned, parts.treeLabel, parts.tree);
+  parts.tree = h("div", { class: "ex-tree ex-main", role: "tree", "aria-multiselectable": "true", "aria-label": "대화" });
+  parts.trees = h("div", { class: "ex-trees", hidden: true }, parts.pinned, parts.treeLabel, parts.nomatch, parts.tree);
   parts.results = h("div", { class: "ex-results", hidden: true });
   parts.empty = h("div", { class: "ex-empty", hidden: true }, h("p", null, "아직 대화가 없습니다"),
     btn("새 대화", () => app.newChat(null), { kind: "primary small", glyph: "plus", attrs: { "data-key": "ex-first" } }));
   parts.loading = h("div", { class: "ex-loading", hidden: true });
   parts.status = h("p", { class: "sr", role: "status" });
   parts.scroll = h("div", { class: "ex-scroll", tabindex: "-1" }, parts.loading, parts.trees, parts.results, parts.empty);
-  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, parts.searchBox, parts.scroll, parts.status);
+  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, parts.searchBox, parts.bar, parts.scroll, parts.status);
 
   // `ui.closeMenu` clears aria-expanded on its anchor, which may be a folder row: put it back.
   new MutationObserver((records) => {
@@ -802,7 +1191,9 @@ function build() {
   });
 
   parts.scroll.addEventListener("contextmenu", onContextMenu);
-  parts.scroll.addEventListener("pointerdown", (e) => { ui.touch = e.pointerType === "touch"; if (ui.drag) endDrag(); });
+  parts.scroll.addEventListener("pointerdown", (e) => { ui.touch = e.pointerType === "touch"; if (ui.drag) endDrag(); startPress(e); });
+  parts.scroll.addEventListener("pointermove", movePress);
+  for (const name of ["pointerup", "pointercancel", "scroll"]) parts.scroll.addEventListener(name, clearPress);
   parts.scroll.addEventListener("dragstart", onDragStart);
   parts.scroll.addEventListener("dragover", onDragOver);
   parts.scroll.addEventListener("drop", onDrop);

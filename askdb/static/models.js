@@ -14,7 +14,7 @@ const WHY = { minimal: "추론을 거의 하지 않습니다", low: "가장 빠�
 
 const SEARCH_FROM = 8;  // more models than this get a search field
 const STALE = 20_000;  // ms after which entering the question view reads the catalog again, quietly
-const NOT_TESTED = "이 모델은 연결 테스트를 아직 통과하지 않았습니다";
+const NOT_TESTED = "이 모델은 연결 확인에 실패했습니다";
 const NO_LEVELS = "이 모델은 추론 강도 단계를 알려 주지 않습니다.";
 const LEVELS_UNKNOWN = "OpenCode가 단계 목록을 알려 주지 않아 고를 수 없습니다.";
 const NO_DEFAULT = "기본 모델을 알 수 없어 추론 강도를 고를 수 없습니다. 모델을 고르세요.";
@@ -117,6 +117,13 @@ export function warm() {
 }
 
 const modelOf = (id) => catalog?.models.find((m) => m.id === id) ?? null;
+
+// The background connection check of the connection in use is running (status.ai.proof).
+const checking = () => app.state.status?.ai?.proof === "checking";
+
+// Checked first (확인됨), then not checked (usable all the same: no test is needed before asking), then failed
+// (not selectable); the listed order within.
+const ORDER = (m) => (m.proven ? 0 : m.failed ? 2 : 1);
 
 // What the effort button can offer for the model in use: { variants } or { reason }.
 function levels() {
@@ -412,17 +419,22 @@ function renderModels() {
       const resolved = catalog.default.resolved;
       rows.push(option({ key: "opt-default", selected: !model, pick: "", main: "프로젝트 기본값",
         sub: resolved ? `지금은 ${resolved}` : "기본 모델을 알 수 없습니다",
-        tags: resolved && !catalog.default.proven && h("span", { class: "chip warn" }, "연결 테스트 필요"),
+        tags: resolved && (catalog.default.proven ? h("span", { class: "chip good" }, "확인됨")
+          : checking() && h("span", { class: "chip" }, "연결 확인 중…")),
         title: resolved ? `프로젝트 기본값: ${resolved}` : "프로젝트 기본값", onpick: () => pick(null) }));
     }
-    for (const m of models) {
+    const sorted = models.map((m, i) => [m, i]).sort((a, b) => ORDER(a[0]) - ORDER(b[0]) || a[1] - b[1]).map(([m]) => m);
+    for (const m of sorted) {
       if (query && !`${m.id} ${m.name}`.toLowerCase().includes(query)) continue;
-      rows.push(option({ key: `opt-${m.id}`, selected: model === m.id, pick: m.id, main: m.id, title: m.id,
-        sub: m.name && m.name !== m.id ? m.name : null,
-        tags: [!m.proven && h("span", { class: "chip warn" }, "연결 테스트 필요"),
+      // A failed model is shown with its reason; picking it opens the notice that tests it again.
+      rows.push(option({ key: `opt-${m.id}`, selected: model === m.id, pick: m.id, main: m.id, title: m.failed ? `${m.id}: ${m.failed}` : m.id,
+        sub: m.failed ? `연결 테스트 실패 · ${m.failed}` : m.name && m.name !== m.id ? m.name : null,
+        tags: [m.proven ? h("span", { class: "chip good" }, "확인됨")
+          : m.failed ? h("span", { class: "chip crit" }, "확인 실패")
+          : checking() && h("span", { class: "chip" }, "연결 확인 중…"),
           m.text_mode && h("span", { class: "chip" }, "글로 답하는 방식")],
         aside: m.variants?.length > 0 && [icon("gauge", "s14"), "추론"],
-        onpick: () => pick(m.id) }));
+        onpick: () => (m.failed ? retry(m.id) : pick(m.id)) }));
     }
     // A chosen model the list no longer has stays visible and can be left.
     if (model && !modelOf(model) && !query) {
@@ -475,7 +487,14 @@ function renderEffort() {
     level.variants && hooks.answering?.() && h("p", { class: "mp-note" }, "다음 질문부터 적용됩니다."));
 }
 
+// A model that failed is not chosen: its test runs again, and it can be chosen once it passes.
+function retry(id) {
+  closePop(true);
+  startTrial(id);
+}
+
 async function pick(id) {
+  if (trial && !trial.running && !trial.chosen) trial = null;  // another choice leaves the notice of a retest
   if ((hooks.choice().model ?? null) === id) {
     closePop(true);
     return;
@@ -506,19 +525,27 @@ async function choose(change) {
   hooks.repaint();
 }
 
+// A passing test made a connection and model the default of new conversations (there was no usable one).
+export function savedToast(given, saved) {
+  toast(`${saved.label} · ${saved.model_label}을(를) 기본으로 저장했습니다`,
+    { action: { label: "바꾸기", onclick: () => given.go("settings") } });
+}
+
 // --- a model that never passed the connection test --------------------------------------------------
 
 function paintNotice() {
-  const { model } = hooks.choice();
+  const model = trial && !trial.chosen ? trial.model : hooks.choice().model;
   const found = model && catalog?.supported ? modelOf(model) : null;
-  if (!found || found.proven) {
+  // Only a model that failed its check (or one being checked again from here) has a notice: no gate otherwise.
+  const retesting = trial?.model === model && (trial.running || trial.error || !trial.chosen);
+  if (!found || !(found.failed || retesting)) {
     if (notice.firstChild) notice.replaceChildren();
     return;
   }
   const mine = trial?.model === model ? trial : null;
   const steps = mine?.steps || [];
   const current = steps.find((s) => s.state === "run");
-  const key = JSON.stringify([model, mine?.running, mine?.error, current?.label]);
+  const key = JSON.stringify([model, mine?.running, mine?.error, current?.label, found.proven, found.failed]);
   if (notice.dataset.key === key) return;
   notice.dataset.key = key;
   if (mine?.running) {
@@ -527,20 +554,34 @@ function paintNotice() {
     { glyph: null, action: h("span", { class: "spin", "aria-hidden": "true" }) }));
     return;
   }
-  fill(notice, callout("warn", [h("p", null, NOT_TESTED),
+  if (found.proven) {  // a failed model tested again from the list, now passing: one click chooses it
+    fill(notice, callout("good", h("p", null, `${model} 연결 테스트를 통과했습니다.`), { head: model,
+      action: btn("이 모델 쓰기", (e) => busy(e.currentTarget, async () => {
+        try {
+          await hooks.choose({ model });
+          trial = null;
+        } catch (error) {
+          toast(error.message);
+        }
+        paint();
+        hooks.repaint();
+      }), { kind: "small", attrs: { "data-key": "model-use" } }) }));
+    return;
+  }
+  fill(notice, callout("warn", [h("p", null, found.failed && !mine ? `연결 테스트를 통과하지 못했습니다 · ${found.failed}` : NOT_TESTED),
     mine?.error && h("p", { class: "message small" }, mine.error),
-    h("p", { class: "small muted" }, "통과한 뒤에 이 모델로 질문할 수 있습니다.")],
+    h("p", { class: "small muted" }, "다시 확인해 통과하면 이 모델로 질문할 수 있습니다.")],
   { head: model, action: btn("이 모델로 연결 테스트", () => startTrial(model),
     { kind: "small", attrs: { "data-key": "model-test" } }) }));
 }
 
 async function startTrial(model) {
-  trial = { model, running: true, steps: [], error: null };
+  trial = { model, running: true, steps: [], error: null, chosen: hooks.choice().model === model };
   paintNotice();
   try {
     await app.api("/api/settings/test", "POST", { model });
   } catch (error) {
-    trial = { model, running: false, steps: [], error: error.message };
+    trial = { ...trial, running: false, error: error.message };
     paintNotice();
     return;
   }
@@ -569,12 +610,13 @@ async function poll() {
   const ok = !data.error && data.result?.ok === true;
   const reason = data.error || data.result?.error || (failed && `${failed.label}${failed.detail ? `: ${failed.detail}` : ""}`)
     || "연결 테스트를 통과하지 못했습니다.";
-  trial = { model: mine.model, running: false, steps: data.steps || [], error: ok ? null : reason };
+  trial = { ...mine, running: false, steps: data.steps || [], error: ok ? null : reason };
   try {
     await load();
     await app.loadStatus();
   } catch { /* the notice keeps what it knows */ }
-  if (ok) toast(`${mine.model} 연결을 확인했습니다`);
+  if (ok && data.saved) savedToast(app, data.saved);
+  else if (ok) toast(`${mine.model} 연결을 확인했습니다`);
   paint();
   hooks.repaint();
 }

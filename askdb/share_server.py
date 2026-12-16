@@ -17,6 +17,7 @@ from dataclasses import dataclass
 PATH = re.compile(rb"/s/([A-Za-z0-9_-]{43})")
 CHUNK = 64 * 1024
 GONE = "링크가 없거나 기간이 끝났습니다.\n".encode("utf-8")
+EXPIRED = "기한이 지난 링크입니다.\n".encode("utf-8")
 BUSY = "요청이 너무 많습니다. 잠시 뒤 다시 여세요.\n".encode("utf-8")
 NO_METHOD = "열기만 할 수 있습니다.\n".encode("utf-8")
 
@@ -51,9 +52,16 @@ class Table:
 
     def __init__(self):
         self._entries: dict[str, Entry] = {}
+        self._ended: frozenset = frozenset()  # hashes of links whose time is over (listed for a while)
 
-    def set(self, entries: dict[str, Entry]) -> None:
-        self._entries = dict(entries)
+    def set(self, entries: dict[str, Entry], ended=()) -> None:
+        self._entries, self._ended = dict(entries), frozenset(ended)
+
+    def over(self, token: str, now: float) -> bool:
+        """The token is one whose time is over (by the list, or by `now`)."""
+        sha = token_sha(token)
+        entry = self._entries.get(sha)
+        return sha in self._ended or (entry is not None and not now < entry.expires)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -148,6 +156,8 @@ class App:
             except OSError:  # revoked a moment ago
                 entry = None
         if entry is None:
+            if found and not scope.get("query_string") and self.table.over(found[1].decode("ascii"), self.clock()):
+                return await self._say(send, method, client, 410, EXPIRED)  # a known link: not counted as a miss
             self.limiter.miss(client)
             return await self._say(send, method, client, 404, GONE)
         data, stamp = first

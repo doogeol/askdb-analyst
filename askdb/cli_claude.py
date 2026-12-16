@@ -22,6 +22,7 @@ from . import osdep
 NAME = "claude_code"  # the settings key
 COMMAND = "claude"
 PRODUCT, VENDOR = "Claude Code", "Anthropic"
+DEFAULT_ORIGIN = "https://api.anthropic.com"
 VERSION_MARK = "Claude Code"  # `--version` says "2.1.345 (Claude Code)"; the desktop app does not
 MIN_VERSION = (2, 1, 259)  # `--permission-prompts`; `--restricted` needs 2.1.248
 MIN_MAJOR = MIN_VERSION[0]
@@ -194,8 +195,9 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict) -> tuple[list[str], list[str]]:
-    """(what is there that may not be, what of askdb's is not there) of the announced run."""
+def check_init(init: dict, company_env: bool = False) -> tuple[list[str], list[str]]:
+    """(what is there that may not be, what of askdb's is not there) of the announced run. With the company
+    environment the person agreed to, a key from it is expected: what the run reports is recorded instead."""
     tools, servers, plugins = init.get("tools"), init.get("mcp_servers"), init.get("plugins")
     if not (isinstance(tools, list) and all(isinstance(t, str) for t in tools) and isinstance(plugins, list)
             and isinstance(servers, list) and all(isinstance(s, dict) for s in servers)):
@@ -205,7 +207,7 @@ def check_init(init: dict) -> tuple[list[str], list[str]]:
     found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
     if init.get("permissionMode") not in (None, "dontAsk"):
         found.append(f"다른 권한 방식({str(init['permissionMode'])[:40]})")
-    if init.get("apiKeySource") not in (None, "none"):  # a key, not the person's sign-in, would pay for the run
+    if init.get("apiKeySource") not in (None, "none") and not company_env:  # a key, not the person's sign-in, would pay for the run
         found.append(f"API 키로 실행됨({str(init['apiKeySource'])[:40]})")
     connected = any(s.get("name") == "askdb" and s.get("status") == "connected" for s in servers)
     missing = [] if connected else ["askdb"]

@@ -451,7 +451,7 @@ def test_another_tool_during_a_proposal_revokes_the_proof(fake_cli, monkeypatch,
     fake_cli.mode("other-tool")
     with pytest.raises(backends.Violation, match="bash"):
         propose(project, request)
-    assert not backends.current()[2]["ready"] and files(project) == before
+    assert backends.current()[2]["proof"] == "failed" and files(project) == before
 
 
 def test_stopping_a_proposal_stops_the_process(fake_cli, monkeypatch, project):

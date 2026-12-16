@@ -40,9 +40,9 @@ from . import live, scoped, specfacts, spectrust
 from . import (__version__, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
                 location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
-from . import (web_auto, web_backup, web_cats, web_chats, web_data, web_diff, web_evals, web_files, web_material,
+from . import (web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material,
                web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai,
-               web_wiki_tree, web_share, web_saved, web_board, web_reports, reports,
+               web_wiki_tree, web_wiki_organize, web_share, web_saved, web_board, web_reports, reports,
                web_wiki_more, web_spectrust, web_htmlapp,
                web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs, web_images)
 from .config import Project
@@ -844,7 +844,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     tickets: dict[str, float] = {}  # unused one-time sign-ins -> when they expire
     # The one connection test, shared by all projects.
     test = {"task": None, "running": False, "steps": [], "result": None, "report": None, "error": None,
-            "model": None, "all": None}  # model: the one asked for, None for the saved default
+            "model": None, "all": None, "saved": None}  # model: the one asked for, None for the saved default
+    # saved: the connection and model a passing test made the default (there was no usable one), for the toast
     # "all": the test of every listed model, [{"id", "state", "step", "reason"}]
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
     extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, specfacts.extra_hook, htmlapp.extra_hook]
@@ -1643,6 +1644,46 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         return await backends.overview(refresh=True)
 
     @api
+    async def app_env(request):
+        """The company environment (address and credential variables) agreed to as shown, or withdrawn."""
+        data = await body(request)
+        no_ask_and_no_test()
+        names, origins = data.get("names"), data.get("origins")
+        try:
+            await blocking(backends.set_env_consent, data.get("backend"), names, origins, data.get("revoke") is True)
+        except ValueError as exc:
+            raise ApiError(409, str(exc), "stale") from None
+        except backends.BackendError as exc:
+            raise ApiError(409, str(exc)) from None
+        return await backends.overview(refresh=True)
+
+    @api
+    async def proof_override(request):
+        """'그래도 사용' of an app connection whose background check failed, or taking it back."""
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            await blocking(backends.set_override, data.get("backend"), data.get("on"))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except backends.BackendError as exc:
+            raise ApiError(409, str(exc)) from None
+        return await backends.overview()
+
+    @api
+    async def use_tested(request):
+        """One click: the connection and model of a passing test become the default."""
+        data = await body(request)
+        no_ask_and_no_test()
+        try:
+            await blocking(backends.use_tested, data.get("backend"), data.get("model"))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except backends.BackendError as exc:
+            raise ApiError(409, str(exc)) from None
+        return await backends.overview()
+
+    @api
     async def app_wider(request):
         """A wider use of an app connection switched on (with its consent) or off, or its caps changed."""
         data = await body(request)
@@ -1675,6 +1716,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     async def run_test(choice: backends.Choice) -> None:
         try:
             test["result"] = await backends.prove(choice, lambda steps: test.update(steps=steps))
+            if test["result"]["ok"]:  # kept without another click: the default, when there is no usable one
+                test["saved"] = await blocking(backends.adopt_passing, choice.backend, choice.model)
             test["report"] = await backends.report(test["result"])
         except backends.BackendError as exc:
             test["error"] = str(exc)
@@ -1709,6 +1752,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                             reason="" if result["ok"] else reason or "연결 테스트를 통과하지 못했습니다.")
 
         await asyncio.gather(*(one(item) for item in items))
+        passing = [item["id"] for item in items if item["state"] == "ok"]
+        if passing:  # the best of them: the connection's own default model when it passed, else the first listed
+            resolved = ((await backends.catalog()).get("default") or {}).get("resolved")
+            best = resolved if resolved in passing else passing[0]
+            test["saved"] = await blocking(backends.adopt_passing, choice.backend, best)
 
     def test_ended(task: asyncio.Task) -> None:
         test["running"] = False
@@ -1739,7 +1787,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if model is None:
             return None
         cat = await backends.catalog()
-        problem = backends.check_choice(model, None, cat) if cat["supported"] else cat["reason"]
+        problem = backends.check_choice(model, None, cat, to_test=True) if cat["supported"] else cat["reason"]
         if problem:
             raise ApiError(400, problem, "bad_choice")
         return model
@@ -1753,7 +1801,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(400, backends.CLI_ONLY)
         if model:  # this model only: the saved default stays as it is
             choice = backends.Choice(choice.backend, model, choice.source)
-        test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None,
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None, saved=None,
                     started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_test(choice))
         test["task"].add_done_callback(test_ended)
@@ -1773,7 +1821,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, cat["error"] or cat["reason"] or "OpenCode가 알려 준 모델이 없습니다.", "no_models")
         no_ask_and_no_test()  # no await from here to the task
         items = [{"id": m["id"], "state": "wait", "step": "", "reason": ""} for m in cat["models"]]
-        test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items,
+        test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items, saved=None,
                     started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_all(choice, items, at_once))
         test["task"].add_done_callback(test_ended)
@@ -1781,7 +1829,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     @api
     async def show_test(request):
-        return {key: test[key] for key in ("running", "steps", "result", "report", "error", "model", "all")}
+        return {key: test[key] for key in ("running", "steps", "result", "report", "error", "model", "all", "saved")}
 
     @api
     async def make_diagnosis(request):
@@ -1865,7 +1913,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("DELETE", "/api/settings/direct/secret", delete_direct_secret),
         ("POST", "/api/settings/direct/consent", grant_direct_consent),
         ("POST", "/api/settings/app/consent", app_consent), ("POST", "/api/settings/app/wider", app_wider),
-        ("POST", "/api/settings/app/bin", app_bin),
+        ("POST", "/api/settings/app/bin", app_bin), ("POST", "/api/settings/app/env", app_env),
+        ("POST", "/api/settings/use", use_tested), ("POST", "/api/settings/override", proof_override),
         ("POST", "/api/settings/direct/models", list_direct_models),
         ("POST", "/api/settings/image-model", put_image_model),
         ("GET", base + "/image-support", show_image_support),
@@ -1905,8 +1954,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         shutdown_hooks=shutdown_hooks, startup_hooks=startup_hooks, app_state=app_state, control=control,
         restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment,
         scheduler_task=scheduler_task, repo={"poll": None}, test=test, boot=boot)
-    for module in (web_chats, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
-                    web_wiki, web_wiki_tree, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
+    for module in (web_chats, web_chats_tree, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
+                    web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
                     web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
                     web_spectrust, web_htmlapp, web_images):
         routes.extend(module.routes(ctx))

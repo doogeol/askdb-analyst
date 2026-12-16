@@ -223,7 +223,7 @@ def main(argv):
     if MODE == "noisy" and argv != ["--version"]:
         print(NOISE, file=sys.stderr, flush=True)
     if argv == ["--version"]:
-        print("1.4.0" if MODE == "v1" else "2.3.2")
+        print("1.4.0" if MODE == "v1" else os.environ.get("FAKE_VERSION", "2.3.2"))
     elif argv[-1] == "--help":
         print("usage: opencode " + " ".join(argv[:-1]))
         print("  --model   provider/model")

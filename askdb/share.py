@@ -15,8 +15,8 @@ import asyncio
 import base64
 import contextlib
 import datetime as dt
-import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -27,12 +27,17 @@ from pathlib import Path
 import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from . import backends, osdep, share_server, wiki, wiki_fs
+from . import backends, netaddr, osdep, share_server, wiki, wiki_fs
 from .config import Project
 from .ingest import redact
 
 PORT = 8780
-CHOICES = {"1h": 3600, "1d": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+CHOICES = {"1h": 3600, "8h": 8 * 3600, "1d": 86400, "3d": 3 * 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+DEFAULT_EXPIRY = "7d"
+MAX_SECONDS, MIN_SECONDS = 365 * 86400, 60  # a chosen date: at most a year ahead, at least a minute
+FOREVER = 4102444800.0  # 2100-01-01: the stored `expires` of a link without an end (its row says `unlimited`)
+EXPIRED_KEEP = 7 * 86400  # an ended link stays in the list this long, then its row goes
+CLOCK_BACK = 300  # seconds the PC clock may be found behind what was seen before it is not believed
 MAX_LINKS, MAX_BYTES = 20, 200_000_000  # of one project
 MAX_LOG = 1_000_000
 CONNECTIONS, HEADER_SECONDS, CONNECTION_SECONDS = 64, 10, 600
@@ -40,9 +45,7 @@ SWEEP_SECONDS = 30
 SHARE_ID = re.compile(r"s[0-9a-f]{10}")
 CHAT = "chat:"  # the `path` of a link to a conversation: "chat:<id>" (a note's is a wiki path)
 
-TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
-PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
-LOOPBACK = ipaddress.ip_network("127.0.0.0/8")
+TAILSCALE, PRIVATE, LOOPBACK = netaddr.TAILSCALE, netaddr.PRIVATE, netaddr.LOOPBACK
 
 OFF_BY_ADMIN = "이 PC에서는 링크 공유가 꺼져 있습니다(관리자 설정)."
 NOT_HERE = "링크 공유는 askdb를 웹 화면(askdb web)으로 연 PC에서만 됩니다. 데스크톱 앱과 원격 서버에서는 파일로 내보내세요."
@@ -61,42 +64,12 @@ class ShareError(wiki.WikiError):
 
 # --- addresses ----------------------------------------------------------------------------------
 
-def kind_of(address: str) -> str | None:
-    """"tailscale" | "lan" | "loopback", or None for one that is never listened on."""
-    try:
-        found = ipaddress.IPv4Address(address)
-    except ValueError:
-        return None
-    if found in TAILSCALE:
-        return "tailscale"
-    if any(found in network for network in PRIVATE):
-        return "lan"
-    return "loopback" if found in LOOPBACK else None
-
-
-def _source_toward(target: str) -> str | None:
-    """The address this PC would send from. Connecting a UDP socket sends nothing."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect((target, 9))
-            return probe.getsockname()[0]
-        except OSError:
-            return None
+kind_of = netaddr.kind_of
 
 
 def candidates() -> list[dict]:
-    """What may be chosen, Tailscale first. Public addresses are listed as not usable."""
-    found = [_source_toward("100.100.100.100"), _source_toward("192.0.2.1")]
-    with contextlib.suppress(OSError, UnicodeError):
-        found += [item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
-    out = []
-    for address in dict.fromkeys(a for a in found if a):
-        parsed, kind = ipaddress.IPv4Address(address), kind_of(address)
-        if parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified or kind == "loopback":
-            continue
-        label = {"tailscale": "Tailscale (암호화됨)", "lan": "사내·같은 네트워크"}.get(kind, "공인 주소로는 공유하지 않습니다")
-        out.append({"ip": address, "kind": kind or "public", "label": label, "usable": kind is not None})
-    return sorted(out, key=lambda item: ("tailscale", "lan", "public").index(item["kind"]))
+    """This PC's addresses, each judged (see `netaddr.classify`): personal, VPN, Tailscale, virtual."""
+    return netaddr.candidates()
 
 
 def present(address: str) -> bool:
@@ -117,7 +90,8 @@ def settings_path() -> Path:
 
 def settings() -> dict:
     """A damaged or missing file means off; only `allowed: false` (an administrator's) forbids."""
-    out = {"enabled": False, "address": None, "port": PORT, "allowed": True}
+    out = {"enabled": False, "address": None, "port": PORT, "allowed": True, "host": None,
+           "default_expiry": DEFAULT_EXPIRY, "allow_unlimited": False}
     try:
         data = json.loads(backends.read_text(settings_path()))
     except FileNotFoundError:
@@ -128,10 +102,24 @@ def settings() -> dict:
         out["enabled"] = data.get("enabled") is True
         if isinstance(data.get("address"), str) and kind_of(data["address"]):
             out["address"] = data["address"]
+        with contextlib.suppress(netaddr.BadHost):
+            if data.get("host"):
+                out["host"] = netaddr.clean_host(data["host"])
+        if data.get("default_expiry") in (*CHOICES, "unlimited"):
+            out["default_expiry"] = data["default_expiry"]
+        out["allow_unlimited"] = data.get("allow_unlimited") is True
+        if out["default_expiry"] == "unlimited" and not out["allow_unlimited"]:
+            out["default_expiry"] = DEFAULT_EXPIRY
         if valid_port(data.get("port")):
             out["port"] = data["port"]
         out["allowed"] = data.get("allowed", True) is True
     return out
+
+
+def display_host(conf: dict | None = None) -> str | None:
+    """The host written into links: the one the person typed, else the address the listener has."""
+    conf = conf or settings()
+    return conf["host"] or conf["address"]
 
 
 def valid_port(value) -> bool:
@@ -142,6 +130,91 @@ def save_settings(data: dict) -> None:
     path = settings_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     wiki_fs.write_private(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+# --- time -----------------------------------------------------------------------------------------
+
+CLOCK_UNSURE = ("이 PC의 시계가 이전에 확인한 시각보다 늦어졌습니다. 시계를 되돌려 기한이 지난 링크를 다시 여는 것을 막기 위해 "
+                "모든 링크를 닫았습니다. 시계가 맞다면 설정 > 공유에서 '시계 확인'을 누르세요.")
+CLOCK_PATH_NAME = "share-clock.json"
+
+
+class Clock:
+    """The time links are judged by. Expiry is an absolute time (UTC seconds). The latest time seen is kept
+    beside the settings; a PC clock found behind it by more than `CLOCK_BACK` seconds (checked against
+    the steady clock too) is not believed: every link answers as ended until the person confirms."""
+
+    def __init__(self, wall=time.time, steady=time.monotonic, active=lambda: True):
+        self.wall, self.steady, self.active = wall, steady, active  # `active`: only then is the file written
+        self.seen, self.seen_steady, self.written = self._load(), None, 0.0
+        self.unsure = False
+
+    @staticmethod
+    def _path() -> Path:
+        return backends.settings_path().with_name(CLOCK_PATH_NAME)
+
+    def _load(self) -> float:
+        try:
+            value = json.loads(backends.read_text(self._path())).get("seen")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return 0.0
+        return float(value) if type(value) in (int, float) else 0.0
+
+    def check(self) -> bool:
+        """Look at the clock once; True while it is believed."""
+        wall, steady = self.wall(), self.steady()
+        expected = self.seen + (steady - self.seen_steady if self.seen_steady is not None else 0.0)
+        if wall < expected - CLOCK_BACK:
+            self.unsure = True
+        if not self.unsure:
+            if wall > self.seen or self.seen_steady is None:
+                self.seen, self.seen_steady = max(wall, self.seen), steady
+            if wall - self.written > 30 and self.active():
+                self.save(wall)
+        return not self.unsure
+
+    def now(self) -> float:
+        """The time to judge by: infinite (everything over) while the clock is not believed."""
+        return self.wall() if self.check() else float("inf")
+
+    def save(self, at: float) -> None:
+        self.written = at
+        with contextlib.suppress(OSError):
+            path = self._path()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            wiki_fs.write_private(path, json.dumps({"seen": self.seen}))
+
+    def confirm(self) -> None:
+        """The person says the clock is right now."""
+        wall = self.wall()
+        self.seen, self.seen_steady, self.unsure = wall, self.steady(), False
+        self.save(wall)
+
+
+def resolve_expiry(kind: str, now: float, at=None, allow_unlimited: bool = False) -> tuple[float, bool]:
+    """(expires, unlimited) from a preset key, "custom" with an absolute time `at` (UTC seconds), or "unlimited".
+    A clock that is not believed (`Clock.now()` is inf) makes no expiry: never a link without an end."""
+    if type(now) not in (int, float) or not math.isfinite(now):
+        raise ShareError(CLOCK_UNSURE, 409, "clock")
+    if kind == "unlimited":
+        if not allow_unlimited:
+            raise ShareError("기한 없는 링크는 설정 > 공유에서 '무기한 링크 허용'을 켠 뒤에만 만듭니다.", 400, "bad_request")
+        return FOREVER, True
+    if kind == "custom":
+        if type(at) not in (int, float) or at != at or at in (float("inf"), float("-inf")):
+            raise ShareError("기한 날짜와 시각을 확인하세요.", 400, "bad_request")
+        if at < now + MIN_SECONDS:
+            raise ShareError("기한은 지금보다 뒤여야 합니다.", 400, "bad_request")
+        if at > now + MAX_SECONDS:
+            raise ShareError("기한은 오늘부터 365일 안에서 정합니다.", 400, "bad_request")
+        return float(at), False
+    if kind not in CHOICES:
+        raise ShareError("기한은 1시간, 8시간, 1일, 3일, 7일, 30일, 직접 정한 날짜 중 하나입니다.", 400, "bad_request")
+    return now + CHOICES[kind], False
+
+
+def live(item: dict, now: float) -> bool:
+    return math.isfinite(item["expires"]) and item["expires"] > now  # a stored inf is never a live link
 
 
 # --- the book of one project ----------------------------------------------------------------------
@@ -199,7 +272,7 @@ def _put_snapshot(project: Project, sid: str, data: bytes) -> None:
 
 
 def _room(items: list[dict], size: int) -> None:
-    if sum(item["bytes"] for item in items) + size > MAX_BYTES:
+    if sum(item["bytes"] for item in items if item["expires"] > time.time()) + size > MAX_BYTES:
         raise ShareError("공유본이 200 MB를 넘습니다. 쓰지 않는 링크를 끄고 다시 하세요.", 413, "too_large")
 
 
@@ -211,17 +284,19 @@ def _find(items: list[dict], sid: str) -> dict:
 
 
 def create(project: Project, rel: str, data: bytes, source_sha: str, expires: str,
-           title: str | None = None) -> tuple[str, str]:
+           title: str | None = None, host: str | None = None, at=None, allow_unlimited: bool = False,
+           now: float | None = None) -> tuple[str, str]:
     """(id, token). `data` is a build of the page `rel` (or, with `title`, of the conversation `rel`);
-    the link does not run until armed."""
-    if expires not in CHOICES:
-        raise ShareError("기간은 1시간, 1일, 7일, 30일 중 하나입니다.", 400, "bad_request")
+    the link does not run until armed. `host` is what its address will say; `expires` a preset,
+    "custom" (with `at`) or "unlimited"."""
+    now = time.time() if now is None else now
+    end, unlimited = resolve_expiry(expires, now, at, allow_unlimited)
     with wiki.lock(project):
-        _sweep(project)
+        _sweep(project, now)
         items = _read(project)
         if items is None:
             raise ShareError("공유 목록(local/shares.json)을 읽을 수 없어 링크를 만들지 않았습니다.")
-        if len(items) >= MAX_LINKS:
+        if sum(1 for item in items if live(item, now)) >= MAX_LINKS:
             raise ShareError(f"한 프로젝트에 살아 있는 링크는 {MAX_LINKS}개까지입니다. 쓰지 않는 링크를 끄세요.")
         _room(items, len(data))
         if rel.startswith(CHAT):
@@ -229,11 +304,11 @@ def create(project: Project, rel: str, data: bytes, source_sha: str, expires: st
         else:
             page = wiki.find(project, rel)
             path, name = page.rel, redact(page.title)[0]
-        sid, token, now = "s" + secrets.token_hex(5), secrets.token_urlsafe(32), time.time()
+        sid, token = "s" + secrets.token_hex(5), secrets.token_urlsafe(32)
         _put_snapshot(project, sid, data)
         _save(project, items + [{
             "id": sid, "path": path, "title": name, "token_sha": share_server.token_sha(token),
-            "created": now, "expires": now + CHOICES[expires], "source_sha": source_sha,
+            "created": now, "expires": end, "unlimited": unlimited, "host": host, "source_sha": source_sha,
             "file_sha": wiki.sha(data), "bytes": len(data), "opens": 0, "last_open": None}])
     return sid, token
 
@@ -244,6 +319,8 @@ def refresh(project: Project, sid: str, rel: str, data: bytes, source_sha: str) 
         _sweep(project)
         items = rows(project)
         item = _find(items, sid)
+        if not live(item, time.time()):
+            raise ShareError("기한이 지난 링크입니다. '다시 열기'로 새 기한을 정하세요.", 409, "expired")
         if item["path"] != rel:
             raise ShareError("다른 노트의 미리보기입니다. 공유 창을 다시 여세요.")
         _room([other for other in items if other is not item], len(data))
@@ -252,15 +329,61 @@ def refresh(project: Project, sid: str, rel: str, data: bytes, source_sha: str) 
         _save(project, items)
 
 
-def rotate(project: Project, sid: str) -> str:
-    """A new token; the old link opens nothing from the next request on."""
+def rotate(project: Project, sid: str, host: str | None = None) -> str:
+    """A new token (and the host the address now says); the old link opens nothing from the next request on."""
     with wiki.lock(project):
         _sweep(project)
         items = rows(project)
         item, token = _find(items, sid), secrets.token_urlsafe(32)
+        if not live(item, time.time()):
+            raise ShareError("기한이 지난 링크입니다. '다시 열기'로 새 기한을 정하세요.", 409, "expired")
         item["token_sha"] = share_server.token_sha(token)
+        if host:
+            item["host"] = host
         _save(project, items)
     return token
+
+
+def set_expiry(project: Project, sid: str, expires: str, now: float, at=None, delta=None,
+               allow_unlimited: bool = False) -> float:
+    """A later (or earlier) end for a live link; its address does not change. `delta` moves the end by
+    that many seconds instead of naming it. Returns the new end."""
+    with wiki.lock(project):
+        _sweep(project, now)
+        items = rows(project)
+        item = _find(items, sid)
+        if not live(item, now):
+            raise ShareError("기한이 지난 링크입니다. '다시 열기'로 새 기한을 정하세요.", 409, "expired")
+        if delta is not None:
+            if type(delta) not in (int, float) or delta != delta or abs(delta) > MAX_SECONDS:
+                raise ShareError("바꿀 기간을 확인하세요.", 400, "bad_request")
+            base = now if item.get("unlimited") else item["expires"]
+            end, unlimited = resolve_expiry("custom", now, min(base + delta, now + MAX_SECONDS), False)
+        else:
+            end, unlimited = resolve_expiry(expires, now, at, allow_unlimited)
+        item.update(expires=end, unlimited=unlimited)
+        _save(project, items)
+    return end
+
+
+def reopen(project: Project, sid: str, rel: str, data: bytes, source_sha: str, expires: str, now: float,
+           at=None, allow_unlimited: bool = False) -> None:
+    """An ended link (still listed) opens again with a new end and a new snapshot; its address is the same."""
+    end, unlimited = resolve_expiry(expires, now, at, allow_unlimited)
+    with wiki.lock(project):
+        _sweep(project, now)
+        items = rows(project)
+        item = _find(items, sid)
+        if live(item, now):
+            raise ShareError("이 링크는 아직 열려 있습니다.", 409, "share_refused")
+        if item["path"] != rel:
+            raise ShareError("다른 노트의 미리보기입니다. 공유 창을 다시 여세요.")
+        if sum(1 for other in items if live(other, now)) >= MAX_LINKS:
+            raise ShareError(f"한 프로젝트에 살아 있는 링크는 {MAX_LINKS}개까지입니다. 쓰지 않는 링크를 끄세요.")
+        _room(items, len(data))
+        _put_snapshot(project, sid, data)
+        item.update(expires=end, unlimited=unlimited, source_sha=source_sha, file_sha=wiki.sha(data), bytes=len(data))
+        _save(project, items)
 
 
 def revoke(project: Project, sid: str) -> None:
@@ -328,30 +451,39 @@ def forget_picture(project: Project, data: bytes) -> None:
         _sweep(project)
 
 
-def _sweep(project: Project) -> None:
-    """Remove the links whose time is over, rows without a file and files without a row."""
+def _sweep(project: Project, now: float | None = None) -> None:
+    """The links whose time is over lose their snapshot at once and stay listed (as ended) for a week;
+    rows without a file and files without a row go."""
     items = _read(project)
     if items is None:
         return
-    now, kept = time.time(), []
+    now = time.time() if now is None else now
+    if now == float("inf"):  # a clock that is not believed ends nothing for good
+        return
+    kept = []
     for item in items:
-        if item["expires"] > now and snapshot_path(project, item["id"]).is_file():
-            kept.append(item)
+        if live(item, now):
+            if snapshot_path(project, item["id"]).is_file():
+                kept.append(item)
+            else:
+                _drop(project, item["id"])
         else:
             _drop(project, item["id"])
+            if now - item["expires"] <= EXPIRED_KEEP:
+                kept.append({**item, "bytes": 0} if item["bytes"] else item)
     if kept != items:
         _save(project, kept)
-    known = {item["id"] for item in kept}
+    known = {item["id"] for item in kept if live(item, now)}
     with contextlib.suppress(OSError):
         for path in (project.local / "shares").iterdir():
             if path.stem not in known:
                 path.unlink(missing_ok=True)
 
 
-def sweep(project: Project) -> None:
+def sweep(project: Project, now: float | None = None) -> None:
     if book_path(project).exists():
         with wiki.lock(project):
-            _sweep(project)
+            _sweep(project, now)
 
 
 # --- the log --------------------------------------------------------------------------------------
@@ -474,7 +606,8 @@ class Sharing:
         self.tokens: dict[str, str] = {}  # for showing a link again during this run
         self.opens: dict[str, list] = {}  # id -> [count, last], not yet written to the book
         self.table = share_server.Table()
-        self.listener = Listener(share_server.App(self.table, self._note))
+        self.clock = Clock(active=lambda: bool(self.armed))
+        self.listener = Listener(share_server.App(self.table, self._note, clock=self.clock.now))
         self.problem: str | None = None
         self.lock = asyncio.Lock()
         self.sweeper: asyncio.Task | None = None
@@ -492,12 +625,19 @@ class Sharing:
             raise ShareError(why, 403, "forbidden")
         if not settings()["enabled"]:
             raise ShareError(IS_OFF)
+        if not self.clock.check():
+            raise ShareError(CLOCK_UNSURE, 409, "clock")
+
+    def host(self) -> str | None:
+        """What links say before the port: the typed host, else the address the listener holds."""
+        conf = settings()
+        return conf["host"] or (self.listener.address if self.listener.running else conf["address"])
 
     def url(self, sid: str) -> str | None:
-        token = self.tokens.get(sid)
-        if token is None or not self.listener.running:
+        token, host = self.tokens.get(sid), self.host()
+        if token is None or host is None or not self.listener.running:
             return None
-        return f"http://{self.listener.address}:{self.listener.port}/s/{token}"
+        return f"http://{netaddr.url_host(host)}:{self.listener.port}/s/{token}"
 
     def _note(self, event: dict) -> None:
         if event.get("status") == 200 and event.pop("method", "") == "GET":
@@ -519,38 +659,49 @@ class Sharing:
                 with contextlib.suppress(OSError):
                     _save(project, items)
 
-    def public(self, project: Project, item: dict, page_sha: str | None = None) -> dict:
-        """A row as the screen gets it: no hash, no token except in the address made this run."""
-        sid = item["id"]
-        running = sid in self.armed and self.listener.running
+    def public(self, project: Project, item: dict, page_sha: str | None = None, now: float | None = None) -> dict:
+        """A row as the screen gets it: no hash, no token except in the address made this run.
+        `expired`: its time is over (listed for a week); `host_changed`: made with a host that links no
+        longer carry, so those who got it cannot open it."""
+        sid, now = item["id"], time.time() if now is None else now
+        ended = not live(item, now)
+        running = sid in self.armed and self.listener.running and not ended
+        unlimited = bool(item.get("unlimited"))
+        mine, made = self.host(), item.get("host")
         return {"id": sid, "path": item["path"], "title": item["title"], "created": item["created"],
                 "kind": "chat" if item["path"].startswith(CHAT) else "note",
-                "expires": item["expires"], "left": max(0, int(item["expires"] - time.time())),
+                "expires": None if unlimited else item["expires"], "unlimited": unlimited, "expired": ended,
+                "left": None if unlimited else max(0, int(item["expires"] - now)),
                 "bytes": item["bytes"], "opens": item["opens"] + self.opens.get(sid, [0])[0],
                 "running": running, "url": self.url(sid) if running else None,
+                "host": made, "host_changed": bool(made and mine and made != mine and not ended),
                 "stale": page_sha is not None and page_sha != item["source_sha"]}
 
     async def apply(self) -> None:
         """Make the table and the listener what the books, the switch and `armed` say."""
         async with self.lock:
             conf = settings()
-            entries = {}
+            entries, ended = {}, set()
             if self.why_not() is None and conf["enabled"]:
                 now = time.time()
                 for root in set(self.armed.values()):
                     project = Project(root)
                     for item in rows(project):
                         path = snapshot_path(project, item["id"])
+                        if item.get("unlimited") and not conf["allow_unlimited"]:
+                            continue  # '무기한 링크 허용' was turned off: a link without an end does not open
                         if self.armed.get(item["id"]) == root and item["expires"] > now and path.is_file():
                             entries[item["token_sha"]] = share_server.Entry(item["id"], str(path), item["expires"])
+                        elif item["expires"] <= now:
+                            ended.add(item["token_sha"])  # asked for later, it is told that its time is over
             alive = {entry.id for entry in entries.values()}
             self.armed = {sid: root for sid, root in self.armed.items() if sid in alive}
             self.tokens = {sid: token for sid, token in self.tokens.items() if sid in alive}
-            self.table.set(entries)
+            self.table.set(entries, ended)
             if not entries:
                 await self.listener.stop()
                 return
-            address, port = conf["address"], conf["port"]
+            address, port = self.bind_address(conf), conf["port"]
             if self.listener.running and (self.listener.address, self.listener.port) == (address, port):
                 return
             await self.listener.stop()
@@ -563,6 +714,16 @@ class Sharing:
                 self.halt()
                 raise
             self.problem = None
+
+    @staticmethod
+    def bind_address(conf: dict) -> str | None:
+        """The one address of this PC the listener holds. The host written into links (`host`) may be
+        a name or an address the network maps to this PC; it is never bound itself, except when it is
+        one of this PC's own addresses. Never 0.0.0.0, never a public address."""
+        host = conf["host"]
+        if host and kind_of(host) in ("lan", "tailscale") and present(host):
+            return host
+        return conf["address"]
 
     def halt(self) -> None:
         """Every link stopped (none revoked)."""
@@ -593,6 +754,11 @@ class Sharing:
     async def tick(self) -> None:
         """Expired links out, a changed address noticed."""
         self.flush()
+        if not self.clock.check():  # the server itself answers "ended" meanwhile; nothing is removed on a doubtful clock
+            self.problem = CLOCK_UNSURE
+            return
+        if self.problem == CLOCK_UNSURE:
+            self.problem = None
         for project in self.projects():
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(sweep, project)

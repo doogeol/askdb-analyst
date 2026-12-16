@@ -317,8 +317,9 @@ LEGACY_LAYER = {"mcp": {"servers": {"askdb": {"type": "local", "command": ["<mcp
                                 {"action": "askdb_read_web", "resource": "*", "effect": "allow"}],
                 "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
                 "share": "disabled", "update": "disable"}
-LEGACY_KEYS = {None: "4769fb0dbdabd0e4aea20aff14120cc65c23829084d79bcabac25d72d6cfaffb",
-               "corp/llm-a": "0400724a3c3afdb1ce2af100d52818fd5b45cd44a0300b09bd3804aa74dcd97e"}
+# 0.8.3: the file's size and time left the key (the same on every start); changed once more on purpose.
+LEGACY_KEYS = {None: "21c1610e4aae9765b65b039ee4306601740c7922cf3c8eadefd693c853712c6c",
+               "corp/llm-a": "9943c4e8d80cb3e715eaf6ecffaccbb20255e207f3a7fb9411a5a3bfbfc4590a"}
 
 
 def test_the_opencode_layer_and_its_proof_key_are_pinned(monkeypatch):
@@ -326,7 +327,7 @@ def test_the_opencode_layer_and_its_proof_key_are_pinned(monkeypatch):
     connection test is asked again after that update; it must not change otherwise."""
     assert cli_opencode.layer(["<mcp>"], []) == LEGACY_LAYER
     assert "providers" not in cli_opencode.layer(["<mcp>"], ["x"])
-    monkeypatch.setattr(backends.os, "stat", lambda path: type("S", (), {"st_size": 11, "st_mtime_ns": 22})())
+    monkeypatch.setattr(backends, "present", lambda path: True)
     det = {"path": "/x/opencode", "version": "2.3.2"}
     for model, key in LEGACY_KEYS.items():
         assert backends.proof_key(cli_opencode, det, model) == key
@@ -592,9 +593,9 @@ def test_status_follows_the_design_order(llm, fake_cli, monkeypatch):
     backends.update_settings({"direct": {"models": MODELS}})
     assert reason() == direct.CONSENT  # no key at all is allowed
     backends.grant_direct_consent(direct.host_of(llm.url))
-    assert reason() == backends.NO_PROOF
+    assert reason() is None  # 0.8.3: usable without a test
     backends.set_direct_secret(KEY)
-    assert reason() == backends.NO_PROOF
+    assert reason() is None
     other = Llm().start()
     try:
         backends.update_settings({"direct": {"base_url": other.url}})  # the key belongs to the old address
@@ -657,7 +658,7 @@ def test_a_failing_address_stops_before_the_model_is_asked(llm, fake_cli):
     assert fake_cli.runs() == []  # nothing was sent to the model
     [proof] = backends.load_settings()[0]["proofs"]
     assert proof["ok"] is False and proof["failed"] == ["D2"]
-    assert not backends.current()[2]["ready"]
+    assert backends.current()[2]["warning"].startswith("연결 확인에 실패했습니다")
 
 
 def test_text_mode_through_the_direct_connection(llm, fake_cli, shop):
@@ -815,7 +816,7 @@ def test_the_api_flow_never_returns_the_key(workspace, llm, fake_cli, project, m
         replies.append(status)
         ai = status.json()["ai"]
         assert (ai["backend"], ai["label"], ai["model"], ai["ready"], ai["reason"]) == (
-            "direct", f"직접 연결 ({host})", "corp-llm-a", False, backends.NO_PROOF)
+            "direct", f"직접 연결 ({host})", "corp-llm-a", True, None)
         assert ai["destination"].startswith(f"질문, 관련 문서 조각과 조회 결과는 {host} 로")
 
         assert post(c, "/api/settings/test").status_code == 202
@@ -955,10 +956,6 @@ def test_a_conversation_picks_among_the_configured_models_and_levels(workspace, 
         headers = {"Origin": "http://127.0.0.1:8765"}
         assert c.patch(f"{CHATS}/{cid}", json={"model": "nope"}, headers=headers).status_code == 400
         assert c.patch(f"{CHATS}/{cid}", json={"model": "corp-llm-b", "effort": "high"}, headers=headers).status_code == 200
-        reply = ask(c, cid, "금액은?")
-        assert reply.status_code == 409 and "연결 테스트를 통과하지 않았습니다" in reply.json()["error"]
-        assert post(c, "/api/settings/test", {"model": "corp-llm-b"}).status_code == 202
-        assert wait_test(c)["result"]["ok"]
-        assert ask(c, cid, "금액은?").status_code == 202
+        assert ask(c, cid, "금액은?").status_code == 202  # 0.8.3: an untested model is asked at once
         assert answered(c, cid)["entries"][-1]["error"] is None
         assert fake_cli.runs()[-1]["argv"][-2:] == ["--model", "askdb-direct/corp-llm-b#high"]

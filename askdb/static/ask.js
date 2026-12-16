@@ -1624,13 +1624,58 @@ function blocked() {
   return models.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
 
+// What exactly is missing for questions (status.ai.need), and the one button that fixes it or opens the place
+// that does. A connection that passed its test elsewhere is offered first: never the bare "connection needed".
+const NEEDS = {
+  choose: "AI 연결을 고르지 않았습니다", credentials: "API 인증이 없습니다", not_found: "AI 프로그램을 찾지 못했습니다",
+  lost: "전에 쓰던 연결을 지금 쓸 수 없습니다", login: "로그인이 풀렸습니다", consent: "데이터 전송 동의가 필요합니다",
+  env: "환경 변수 사용 확인이 필요합니다", blocked: "이 PC에서는 이 연결을 쓸 수 없습니다",
+  settings: "연결 설정을 고쳐야 합니다", proof_failed: "연결 확인에 실패했습니다",
+};
+const NEED_BUTTONS = { choose: "연결 고르기", consent: "동의하러 가기", env: "환경 변수 확인하기", test: "연결 테스트하러 가기",
+  not_found: "설치·경로 확인하기", lost: "다시 찾아보기", login: "로그인 확인하기" };
+
+export function aiFix(ai) {
+  const head = NEEDS[ai?.need] || "AI 연결을 확인하세요";
+  const alt = ai?.alternative;
+  if (alt) {
+    const name = `${alt.label} · ${alt.model_label}`;
+    return { head, label: `${name}(으)로 바꾸기`, key: "use-tested", note: `${name}은(는) 연결 테스트를 통과했습니다.`,
+      run: async () => {
+        await app.api("/api/settings/use", "POST", { backend: alt.backend, model: alt.model });
+        await app.loadStatus();
+        models.stale();
+        app.paintShell();
+        toast(`${name}을(를) 기본으로 저장했습니다`);
+      } };
+  }
+  if (ai?.need === "proof_failed") {
+    return { head, label: "그래도 사용", key: "proof-override", run: async () => {
+      if (!await confirmDialog({ title: "그래도 사용", ok: "그래도 사용",
+        text: "잠금(askdb의 조회 도구만 쓰기)이 확인되지 않은 연결입니다. 매 실행의 검사는 그대로 하지만, 이 확인 없이 씁니다." })) return;
+      await app.api("/api/settings/override", "POST", { backend: ai.backend, on: true });
+      await app.loadStatus();
+      app.paintShell();
+    } };
+  }
+  return { head, label: NEED_BUTTONS[ai?.need] || "설정 › AI 연결 열기", key: "connect", run: () => app.go("settings") };
+}
+
+function aiCallout(ai) {
+  const fix = aiFix(ai);
+  return callout("warn", [h("p", null, ai.reason), fix.note && h("p", { class: "small" }, fix.note)], { head: `${fix.head}.`,
+    action: btn(fix.label, (e) => busy(e.currentTarget, async () => {
+      try { await fix.run(); } catch (error) { app.fail(error); }
+    }), { kind: "small", attrs: { "data-key": fix.key } }) });
+}
+
 // Why 보내기 does nothing now; "" when it will send. `given`: a question that does not come from the box,
 // so neither an empty box nor the files in the tray hold it.
 function sendWhy(given = false) {
   const reason = blocked();
   if (reason === "gone") return "이 대화는 삭제됐습니다";
   if (reason === "wait") return "자료를 읽는 중입니다";
-  if (reason === "ai") return "AI 연결이 필요합니다";
+  if (reason === "ai") return aiFix(app.state.status.ai).head;
   if (reason === "model") return "다른 모델을 고르세요";
   if (given) return "";
   return holding() || holdingShots() || (input.value.trim() ? "" : "질문을 입력하세요");
@@ -1687,7 +1732,7 @@ function paintComposer() {
   // A question held by attached files, or by the sync that reads them, is never held silently.
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
-  const key = [reason, reason === "ai" ? status.ai.reason : "", composerError?.message || "", reason === "model" ? chosenModel() : "",
+  const key = [reason, JSON.stringify(reason === "ai" ? [status.ai.reason, status.ai.need, status.ai.alternative] : [status?.ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
     waiting, running, !!project?.warehouse.exists, leaving, project?.warehouse.stale, project?.warehouse.synced_at].join("|");
   if (key !== whyKey) {
     whyKey = key;
@@ -1699,8 +1744,9 @@ function paintComposer() {
       !waiting && reason !== "gone" && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
-      reason === "ai" && callout("warn", h("p", null, status.ai.reason), { head: "AI 연결이 필요합니다.",
-        action: btn("설정에서 연결하기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "connect" } }) }));
+      reason === "ai" && aiCallout(status.ai),
+      reason !== "ai" && status?.ai?.warning && callout("warn", h("p", { class: "small" }, status.ai.warning),
+        { action: btn("설정 열기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "proof-warning" } }) }));
   }
   if (waiting && waitLine) waitLine.textContent = waitingFor();
   const answering = !!runningItem();

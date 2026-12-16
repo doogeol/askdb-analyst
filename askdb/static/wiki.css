@@ -288,3 +288,9 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wk-req-line.del{background:var(--diff-del)}
 .wk-req-line.add{background:var(--diff-add)}
 .wk-read-body{display:flex;flex-direction:column;gap:var(--sp-1)}
+.wk-share-soon{font-weight:600;background:var(--warn-soft);padding:0 var(--sp-1);border-radius:4px}
+.wk-share-addr label{align-items:flex-start}
+.wk-share-addr .help{margin:0 0 0 var(--sp-5)}
+.wk-share-host{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wk-share-host input[type=text]{width:100%;max-width:28rem}
+.wk-share-addr label>span{display:flex;flex-direction:column;min-width:0}

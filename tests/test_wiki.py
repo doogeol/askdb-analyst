@@ -704,9 +704,9 @@ def test_another_tool_during_a_build_revokes_the_proof(fake_cli, monkeypatch, pr
     fake_cli.mode("other-tool")
     result = build(project)
     assert result["stopped"] == "errors" and result["calls"] == 1 and "bash" in result["error"]
-    assert not backends.current()[2]["ready"]
-    with pytest.raises(backends.BackendError):
-        build(project)
+    assert backends.current()[2]["proof"] == "failed"  # 0.8.3: OpenCode warns; every run keeps its own guard
+    again = build(project)
+    assert again["stopped"] == "errors" and "bash" in again["error"]
 
 
 def test_the_command_line(project, scripted, monkeypatch, capsys):

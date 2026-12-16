@@ -309,7 +309,8 @@ function chipFor(backend) {
   const proof = proofOf(backend);
   if (proof?.ok) return chip("good", `사용 가능 · ${backend.version}`);
   if (proof) return chip("crit", proof.failed.includes("P4") ? "제한 확인 실패" : "연결 테스트 실패");
-  return chip("warn", "연결 테스트 필요");
+  if (backend.checking) return chip("", "연결 확인 중…");
+  return chip("", "확인 전 · 바로 사용 가능");
 }
 
 function appChip(backend, chip) {
@@ -321,7 +322,8 @@ function appChip(backend, chip) {
   const proof = proofOf(backend);
   if (proof?.ok) return chip("good", `사용 가능 · ${backend.version}`);
   if (proof) return chip("crit", proof.failed.includes("P4") ? "제한 확인 실패" : "연결 테스트 실패");
-  return chip("warn", "연결 테스트 필요");
+  if (backend.checking) return chip("", "연결 확인 중…");
+  return chip("", "확인 전 · 바로 사용 가능");
 }
 
 function directChip(backend, chip) {
@@ -334,7 +336,8 @@ function directChip(backend, chip) {
   const proof = proofOf(backend);
   if (proof?.ok) return chip("good", `사용 가능 · ${d.host}`);
   if (proof) return chip("crit", "연결 테스트 실패");
-  return chip("warn", "연결 테스트 필요");
+  if (backend.checking) return chip("", "연결 확인 중…");
+  return chip("", "확인 전 · 바로 사용 가능");
 }
 
 // A test result holds for the model it ran with, so an unsaved model has none.
@@ -481,7 +484,11 @@ function appDetail(backend) {
       h("p", { class: "small" }, backend.located ? "찾은 파일 (아직 실행하지 않았습니다)" : "찾은 파일"),
       h("p", { class: "mono small", lang: "en", translate: "no" }, backend.path), whereLines(backend)),
     !installed && !backend.path && whereLines(backend),
-    backend.reason && !consentShown && callout("warn", h("p", { "data-key": "app-reason" }, backend.reason)),
+    envBox(backend),
+    backend.reason && !consentShown && !(backend.env && !backend.env.consented && !backend.env.gone)
+      && callout("warn", h("p", { "data-key": "app-reason" }, backend.reason)),
+    foundByLine(backend),
+    discoveryLines(backend),
     (backend.managed || []).length > 0 && h("details", null, summary("회사 관리 설정"),
       h("p", { class: "small" }, "이 PC에는 회사가 넣어 둔 이 앱의 관리 설정이 있습니다. API 키나 다른 연결 경로를 지정하지 않는 경우에만 사용할 수 있습니다."),
       backend.managed.map((path) => h("p", { class: "mono small", lang: "en", translate: "no" }, path))),
@@ -495,6 +502,83 @@ function appDetail(backend) {
     widerBox(backend),
     h("p", { class: "help" }, APP_FINE_PRINT),
   ];
+}
+
+// The company environment: variable names (never values) and where they send; used only after the person agrees.
+function envBox(backend) {
+  const env = backend.env;
+  if (!env) return null;
+  const id = backend.id;
+  const mono = (text) => h("span", { class: "mono", lang: "en", translate: "no" }, text);
+  if (env.gone) {
+    return h("div", { class: "stack consent", "data-key": "app-env" },
+      h("p", { class: "small" }, "이전에 동의한 회사 환경 변수가 지금은 없습니다. 본인 로그인으로 씁니다."),
+      h("div", { class: "row" }, btn("동의 기록 지우기", (e) => busy(e.currentTarget, () => sendEnv(id, { revoke: true })),
+        { kind: "quiet small", attrs: { "data-key": "app-env-revoke" } })));
+  }
+  const lines = [
+    h("p", { class: "small" }, h("b", null, "설정된 변수: "), env.names.map((name, i) => [i ? ", " : "", mono(name)])),
+    h("p", { class: "small" }, h("b", null, "전송 주소: "), env.origins.map((origin, i) => [i ? ", " : "", mono(origin)])),
+    h("p", { class: "small" }, env.text),
+    env.warnings.map((line) => h("p", { class: "small warn-text" }, icon("warn"), h("span", null, line))),
+  ];
+  if (env.consented) {
+    return h("div", { class: "stack consent", "data-key": "app-env" },
+      h("p", { class: "found-line" }, icon("tick"), "이 PC의 회사 환경 그대로 사용합니다."), ...lines,
+      h("div", { class: "row" }, btn("동의 철회", (e) => busy(e.currentTarget, () => sendEnv(id, { revoke: true })),
+        { kind: "quiet small", attrs: { "data-key": "app-env-revoke" } })));
+  }
+  return h("div", { class: "stack consent", role: "group", "aria-label": "회사 환경 변수", "data-key": "app-env" },
+    h("h3", null, "회사 환경 변수가 설정되어 있습니다"),
+    env.problem && callout("warn", h("p", null, env.problem)), ...lines,
+    h("div", { class: "row" }, btn("이 환경 그대로 사용", (e) => busy(e.currentTarget,
+      () => sendEnv(id, { names: env.names, origins: env.origins })), { kind: "small", attrs: { "data-key": "app-env-consent" } })));
+}
+
+async function sendEnv(id, body) {
+  try {
+    data = await app.api("/api/settings/app/env", "POST", { backend: id, ...body });
+    saveError = null;
+    await app.loadStatus();
+    models.stale();
+  } catch (error) {
+    saveError = error;
+  }
+  paintAi();
+}
+
+// The executable askdb found by asking the person's shells, and saved: the method and the exact path.
+function foundByLine(backend) {
+  const by = backend.found_by;
+  if (!by) return null;
+  return h("div", { class: "stack", "data-key": "app-found-by" },
+    h("p", { class: "small" }, icon("tick"), ` ${by.label} · 자동으로 저장했습니다`),
+    h("p", { class: "mono small", lang: "en", translate: "no" }, by.path),
+    by.replaced && h("p", { class: "small warn-text" }, icon("warn"),
+      h("span", null, "전에 저장한 경로를 더 이상 쓸 수 없어 다시 찾았습니다: ", h("span", { class: "mono" }, by.replaced))));
+}
+
+// The last resort: what askdb asked cmd/PowerShell/the login shell, each command and its answer.
+let discoveryTimer = null;
+function discoveryLines(backend) {
+  const found = backend.discovery;
+  if (!found) return null;
+  if (found.running && !discoveryTimer) {
+    discoveryTimer = setTimeout(async () => {
+      discoveryTimer = null;
+      try { data = await app.api("/api/settings"); } catch (error) { saveError = error; }
+      paintAi();
+    }, 2000);
+  }
+  return h("div", { class: "stack", "data-key": "app-discovery" },
+    found.running ? h("p", { class: "small muted" }, "터미널(cmd/PowerShell/셸)에 claude 위치를 물어보는 중…")
+      : found.summary && h("p", { class: "small" }, found.summary),
+    (found.methods || []).length > 0 && h("details", { open: !found.found && !found.running }, summary("물어본 방법과 결과"),
+      found.methods.map((method) => h("div", { class: "stack" },
+        h("p", { class: "small" }, h("b", null, method.label), " — ", method.result),
+        h("p", { class: "mono small", lang: "en", translate: "no" }, method.command),
+        (method.candidates || []).map((item) => h("p", { class: "small" }, item.ok ? "통과: " : "거절: ",
+          h("span", { class: "mono", lang: "en", translate: "no" }, item.path), item.why ? ` — ${item.why}` : ""))))));
 }
 
 // How the program was found on Windows: the place, what is started instead of a .cmd, and what was passed over.
@@ -954,6 +1038,9 @@ function paintTest() {
   const passed = !running && !connectionDirty() && proof?.ok;
   fill(slots.test,
     h("h3", null, "연결 테스트"),
+    proofSwitch(),
+    memoLine(backend),
+    proofProblem(backend, proof),
     h("p", { class: "help" }, backend.app
       ? "이 앱이 askdb의 조회 도구만 쓰도록 제한되는지 확인합니다. 본인 계정으로 짧은 요청을 한 번 보냅니다(연습용 데이터 사용)."
       : direct
@@ -977,7 +1064,7 @@ function paintTest() {
     every && h("ol", { class: "steplist allmodels" }, every.map(modelRow)),
     test?.error && callout("crit", h("p", { class: "message" }, test.error)),
     result?.error && callout("crit", h("p", { class: "message" }, result.error)),
-    passed && callout("good", [h("p", null, "연결을 확인했습니다. 이제 질문할 수 있습니다."),
+    passed && callout("good", [h("p", null, "연결을 확인했습니다. 결과는 저장되어 다시 시작해도 유지됩니다. 이제 질문할 수 있습니다."),
       h("p", { class: "small muted" }, `${when(proof.at)} 확인`)],
     { action: btn("질문하러 가기", () => app.go("ask"), { kind: "small", attrs: { "data-key": "to-ask" } }) }),
     !running && proof && !proof.ok && !steps.length && callout("crit",
@@ -986,6 +1073,61 @@ function paintTest() {
       btn("진단 결과 복사", (e) => copyText(test.report, null), { kind: "quiet small", glyph: "copy", attrs: { "data-key": "report" } }),
       h("span", { class: "small muted" }, "비밀값과 주소는 가려져 있습니다.")));
   if (live.textContent !== said) live.textContent = said;
+}
+
+// '연결 확인 없이 바로 사용' (on by default): saved at once, it is not part of the connection's draft.
+function proofSwitch() {
+  return h("div", { class: "field" },
+    switchControl({ label: "연결 확인 없이 바로 사용", checked: data.settings.proof_skip !== false, key: "proof-skip",
+      describedby: "proof-skip-help", onchange: async (next) => {
+        data = await app.api("/api/settings", "PUT", { proof_skip: next });
+        await app.loadStatus();
+        models.stale();
+        app.paintShell();
+        paintAi();
+      } }),
+    h("p", { class: "help", id: "proof-skip-help" }, data.proof_protects || ""));
+}
+
+// Where this connection's state is kept, when it was last checked, and why it is asked for again.
+function memoLine(backend) {
+  const memo = backend.memo;
+  if (!memo) return null;
+  return h("p", { class: "small muted", "data-key": "proof-memo" },
+    `저장 위치: ${memo.path}${memo.at ? ` · 마지막 확인 ${when(memo.at)}` : ""}`,
+    memo.why && h("span", { class: "warn-text" }, ` · 다시 묻는 이유: ${memo.why}`));
+}
+
+// A failed check: an app connection stops until '그래도 사용'; the others only warn.
+function proofProblem(backend, proof) {
+  if (!proof || proof.ok || connectionDirty()) return null;
+  const why = proof.reason || (proof.failed || []).join(", ") || "?";
+  if (!backend.app) return callout("warn", h("p", null, `연결 확인에 실패했습니다: ${why}. 질문은 할 수 있습니다.`));
+  if (backend.overridden) {
+    return callout("warn", h("p", null, `연결 확인에 실패했지만 '그래도 사용'을 골라 쓰고 있습니다: ${why}.`),
+      { action: btn("사용 멈추기", (e) => busy(e.currentTarget, () => override(backend.id, false)),
+        { kind: "small", attrs: { "data-key": "proof-override-off" } }) });
+  }
+  return callout("crit", h("p", null, `연결 확인에 실패했습니다: ${why}. 이 연결은 잠금이 확인되지 않아 사용을 멈췄습니다.`),
+    { action: btn("그래도 사용", (e) => busy(e.currentTarget, async () => {
+      if (await confirmDialog({ title: "그래도 사용", ok: "그래도 사용",
+        text: "잠금(askdb의 조회 도구만 쓰기)이 확인되지 않은 연결입니다. 매 실행의 검사는 그대로 하지만, 이 확인 없이 씁니다." })) {
+        await override(backend.id, true);
+      }
+    }), { kind: "small", attrs: { "data-key": "proof-override" } }) });
+}
+
+async function override(id, on) {
+  try {
+    data = await app.api("/api/settings/override", "POST", { backend: id, on });
+    saveError = null;
+    await app.loadStatus();
+    models.stale();
+    app.paintShell();
+  } catch (error) {
+    saveError = error;
+  }
+  paintAi();
 }
 
 async function consentNow() {
@@ -1027,8 +1169,10 @@ async function stopTest() {
 
 // Called by the app's polling while a test runs.
 export async function poll() {
+  const was = test?.running;
   test = await app.api("/api/settings/test");
   if (!test.running) {
+    if (was && test.saved) models.savedToast(app, test.saved);  // a pass made it the default: said once
     data = await app.api("/api/settings");
     await app.loadStatus();
     models.stale();

@@ -1101,7 +1101,8 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     ai = synced.get("/api/status").json()["ai"]
     assert ai == {"ready": False, "backend": None, "label": None, "model": None, "model_label": "기본 모델",
-                  "reason": ai["reason"], "destination": None}
+                  "reason": ai["reason"], "destination": None, "need": "choose", "proof": "none", "warning": None,
+                  "overridden": False, "alternative": None}
     assert ai["reason"].startswith("OpenCode를 찾지 못했습니다.")
     cid = new_chat(synced)
     reply = ask(synced, cid)
@@ -1112,7 +1113,7 @@ def test_status_and_refusal_with_nothing_configured(synced, monkeypatch):
     assert (started.status_code, started.json()["error"]) == (400, backends.CLI_ONLY)
     assert synced.get("/api/settings/test").json() == {"running": False, "steps": [], "result": None,
                                                        "report": None, "error": None, "model": None,
-                                                       "all": None}
+                                                       "all": None, "saved": None}
     assert post(synced, "/api/settings/test/cancel").json() == {"cancelled": False}
 
 
@@ -1133,7 +1134,7 @@ def test_settings_api(synced, fake_cli):
     shown = synced.get("/api/settings").json()
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True}
+                                 "followups": True, "proof_skip": True, "proof_override": {}}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
     opencode, api, direct, *own_apps = shown["backends"]
     assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
@@ -1158,7 +1159,7 @@ def test_settings_api(synced, fake_cli):
     kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True}
+                                 "followups": True, "proof_skip": True, "proof_override": {}}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 
@@ -1166,8 +1167,7 @@ def test_connect_ask_and_change_the_model(synced, fake_cli, monkeypatch):
     monkeypatch.setattr(agent, "run_loop", None)  # calling the API loop would fail the entry
     use_opencode(synced)
     cid = new_chat(synced)
-    refused = ask(synced, cid)
-    assert (refused.status_code, refused.json()["error"]) == (409, backends.NO_PROOF)
+    assert synced.get("/api/status").json()["ai"]["ready"]  # 0.8.3: usable before any test
 
     found = pass_test(synced)
     assert [s["state"] for s in found["steps"]] == ["ok"] * 4 and found["error"] is None
@@ -1183,8 +1183,8 @@ def test_connect_ask_and_change_the_model(synced, fake_cli, monkeypatch):
     assert len(synced.app.state.hubs["shop"].store.history(cid)) == 2
 
     use_opencode(synced, "corp/llm-b")
-    refused = ask(synced, cid)
-    assert (refused.status_code, refused.json()["code"]) == (409, "ai_not_ready")
+    ai = synced.get("/api/status").json()["ai"]
+    assert ai["ready"] and ai["proof"] == "skipped"  # never tested, usable all the same
 
 
 def test_several_conversations_through_the_cli(synced, fake_cli, monkeypatch):
@@ -1327,7 +1327,8 @@ def test_the_model_list(synced, fake_cli, monkeypatch):
     found = synced.get(MODELS).json()
     assert (found["supported"], found["backend"], found["variants_known"]) == (True, "opencode", True)
     assert [m["id"] for m in found["models"]] == ["corp/llm-a", "corp/llm-b"]
-    assert set(found["models"][0]) == {"id", "name", "tools", "variants", "proven", "text_mode"}
+    assert set(found["models"][0]) == {"id", "name", "tools", "variants", "proven", "text_mode", "failed", "tested_at",
+                                       "tested_version"}
     assert found["default"] == {"id": None, "resolved": "corp/llm-a", "proven": False}
     assert "sk-catalog" not in synced.get(MODELS).text and "llm.corp.example" not in synced.get(MODELS).text
     assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 2
@@ -1385,10 +1386,7 @@ def test_a_question_runs_with_the_conversations_model_and_level(synced, fake_cli
     pass_test(synced)
     cid = new_chat(synced)
     assert patch(synced, cid, {"model": "corp/llm-b", "effort": "low"}).status_code == 200
-    refused = ask(synced, cid)  # this model has not passed its own test
-    assert (refused.status_code, refused.json()["code"]) == (409, "ai_not_ready")
-    assert "corp/llm-b" in refused.json()["error"] and "연결 테스트" in refused.json()["error"]
-    assert synced.get(MODELS).json()["models"][1]["proven"] is False
+    assert synced.get(MODELS).json()["models"][1]["proven"] is False  # untested: asked all the same (0.8.3)
     assert post(synced, "/api/settings/test", {"model": "corp/llm-b"}).status_code == 202
     assert wait_test(synced)["result"]["ok"]
     assert synced.get("/api/settings/test").json()["model"] == "corp/llm-b"

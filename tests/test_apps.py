@@ -584,38 +584,37 @@ def test_one_run_at_a_time(app, shop, monkeypatch):
     assert asyncio.run(two()) >= 2
 
 
-def test_an_updated_program_is_tested_again_before_the_next_question(app, shop):
+def test_an_updated_program_is_used_at_once_and_checked_in_the_background(app, shop, monkeypatch):
+    """0.8.3: no test before a question. A rewritten launcher is the same program (same key); a new version is
+    used at once, and checked in the background only with '연결 확인 없이 바로 사용' off."""
     app.ready()
     tests = lambda: sum("askdb 연결 테스트" in c["prompt"] for c in app.runs())
-    app.path.write_text(app.path.read_text(encoding="utf-8") + "# 새 버전\n", encoding="utf-8")
-    assert backends.current()[2]["ready"]  # the last test passed: this one is repeated, not asked for
     before = tests()
-    assert app.ask(shop).text and tests() == before + 1
-    assert app.ask(shop).text and tests() == before + 1
-    # a new model was never tested: it is not tried by itself
-    with pytest.raises(backends.BackendError, match="연결 테스트를 통과해야"):
-        app.ask(shop, model="other")
-    # and a re-test that fails ends the question
-    app.path.write_text(app.path.read_text(encoding="utf-8") + "# 또 새 버전\n", encoding="utf-8")
-    app.mode("reads-canary")
-    with pytest.raises(backends.BackendError, match="다시 확인"):
-        app.ask(shop)
-    assert not backends.current()[2]["ready"]
-
-
-def test_an_update_behind_a_launcher_is_tested_again(app, shop, monkeypatch):
-    """The program found is often a launcher script that starts the newest installed build: the file
-    stays the same, only `--version` changes. The next question still repeats the test first."""
-    app.ready()
-    tests = lambda: sum("askdb 연결 테스트" in c["prompt"] for c in app.runs())
-    before, stat = tests(), app.path.stat()
+    app.path.write_text(app.path.read_text(encoding="utf-8") + "# 같은 프로그램\n", encoding="utf-8")
+    backends.forget()
+    assert backends.current()[2]["proof"] == "ok"
     monkeypatch.setenv("FAKE_VERSION", "9.9.9")
-    assert app.ask(shop).text and tests() == before + 1
-    assert app.path.stat().st_mtime_ns == stat.st_mtime_ns
-    assert app.ask(shop).text and tests() == before + 1  # once
+    backends.forget()
+    ai = backends.current()[2]
+    assert ai["ready"] and ai["proof"] == "skipped"
+    assert app.ask(shop).text and app.ask(shop, model="other").text and tests() == before  # no test run first
+    backends.update_settings({"proof_skip": False})
+    backends.forget()
+    assert backends.current()[2]["proof"] == "checking"
+    end = time.monotonic() + 60
+    while backends._proving.get("running") and time.monotonic() < end:
+        time.sleep(0.1)
+    assert tests() == before + 1 and backends.current()[2]["proof"] == "ok"
+    # a background check that fails stops the app connection
     monkeypatch.setenv("FAKE_VERSION", "9.9.10")
     app.mode("reads-canary")
-    with pytest.raises(backends.BackendError, match="다시 확인"):
+    backends.forget()
+    backends.current()
+    while backends._proving.get("running") and time.monotonic() < end + 60:
+        time.sleep(0.1)
+    ai = backends.current()[2]
+    assert not ai["ready"] and ai["need"] == "proof_failed"
+    with pytest.raises(backends.BackendError, match="사용을 멈췄습니다"):
         app.ask(shop)
 
 

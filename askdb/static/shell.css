@@ -252,3 +252,20 @@ dialog#drawer[open]{display:flex;flex-direction:column;animation:drawer var(--t-
 :root[data-mode=app] .guide,.empty .guide{grid-template-columns:minmax(0,1fr)}
 :root[data-mode=app] .guide li,.empty .guide li{border-left:0;border-top:1px solid var(--line)}
 :root[data-mode=app] .guide li:first-child,.empty .guide li:first-child{border-top:0}
+
+/* --- the top of the sidebar, larger (project, main menu, section headings). 보통 density: nav 16/24 with 20 px icons,
+   project 17, second lines 13, headings 13; 촘촘하게 keeps the old sizes. Rows are 40 high (44 on a phone). ---- */
+:root{--side-nav:40px;--sf-nav:400 16px/24px var(--font);--sf-name:700 17px/24px var(--font);--sf-meta:400 13px/18px var(--font);--sf-cap:700 13px/18px var(--font);--sf-ico:20px;--sf-av:32px}
+:root[data-density=compact]{--side-nav:32px;--sf-nav:var(--f-ui);--sf-name:700 14px/20px var(--font);--sf-meta:400 12px/16px var(--font);--sf-cap:700 12px/16px var(--font);--sf-ico:18px;--sf-av:28px}
+:root[data-mode=app]{--side-nav:44px}
+.sw{height:auto;min-height:calc(var(--ctl-lg) + var(--sp-4))}
+#projbtn{min-height:var(--ctl-lg)}
+.pj-av{width:var(--sf-av);height:var(--sf-av)}
+.pj-name{font:var(--sf-name)}
+.pj-meta{font:var(--sf-meta)}
+#tabs a{height:auto;min-height:var(--side-nav);font:var(--sf-nav)}
+#tabs a .icon,#tabs a svg{width:var(--sf-ico);height:var(--sf-ico)}
+.pn-nav a{min-height:var(--side-nav);font:var(--sf-nav);padding-left:calc(var(--sp-2) + var(--sf-ico) + var(--sp-2))}
+.pn .set-link{min-height:var(--side-nav);font:var(--sf-nav);padding-left:calc(var(--sp-2) + var(--sf-ico) + var(--sp-2))}
+.pn-cap,.ex .ex-cap{font:var(--sf-cap)}
+.ex-head{min-height:var(--side-nav)}

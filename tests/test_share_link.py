@@ -262,10 +262,11 @@ def test_expiry(project, monkeypatch):
         later = time.time() + 3601
         app = c.app.state.sharing.listener.app
         app.clock = lambda: later
-        assert get(port, path)[0] == 404, "on every request, before any sweep"
+        assert get(port, path)[0] == 410, "on every request, before any sweep"
         monkeypatch.setattr(share.time, "time", lambda: later)
         c.portal.call(c.app.state.sharing.tick)
-        assert not share.snapshot_path(project, sid).exists() and share.rows(project) == [] and closed(port)
+        assert not share.snapshot_path(project, sid).exists() and closed(port)
+        assert [row["id"] for row in share.rows(project)] == [sid], "listed as ended for a week"
 
 
 def test_links_are_stopped_after_a_restart_until_turned_on_again(project):

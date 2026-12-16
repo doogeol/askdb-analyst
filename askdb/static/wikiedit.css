@@ -523,3 +523,14 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 .wk-mini>.btn{border-color:transparent;min-width:var(--ctl-sm)}
 @media (pointer:coarse){.wk-mini>.btn{min-width:40px;min-height:40px}}
 @media print{.wk-mini,.wk-handle{display:none}}
+
+/* Several notes at once (wikitree.js): picked rows, cut rows, the tool row and the bar of the picked. */
+.wk-trow.is-picked{box-shadow:inset 3px 0 0 var(--accent)}
+.wk-trow.is-cut{opacity:.5}
+.wk-tbar{flex:none;display:flex;flex-direction:column;gap:var(--sp-1);padding:0 var(--sp-2)}
+.wk-tools{display:flex;align-items:center;justify-content:flex-end;gap:2px}
+.wk-tools .iconbtn[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.wk-pickbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-2);padding:var(--sp-1) var(--sp-2);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--bg-raised)}
+.wk-pickbar[hidden]{display:none}
+.wk-pickcount{font:var(--f-ui);font-weight:var(--w-med);color:var(--accent-ink)}
+@media (forced-colors:active){.wk-trow.is-picked{outline:2px solid Highlight;outline-offset:-2px}}

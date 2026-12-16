@@ -17,9 +17,11 @@ import os
 import platform
 import re
 import secrets
+import stat as stat_module
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -29,7 +31,7 @@ import anthropic
 import duckdb
 
 from . import scoped
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, direct, extract, netconf, osdep, textmode, vault, winshim
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, direct, extract, netconf, osdep, shellfind, textmode, vault, winshim
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
@@ -50,6 +52,11 @@ NOT_FOUND = ("{label}를 찾지 못했습니다. 터미널에서 {name} --versio
 NO_VERSION = "{label} 버전을 확인하지 못했습니다."
 TOO_OLD = "{label} {major} 이상이 필요합니다 (설치된 버전 {version})."
 NO_PROOF = ("연결 테스트를 통과해야 질문할 수 있습니다. 설정의 연결 테스트나 터미널의 askdb doctor 로 확인하세요.")
+NO_CONNECTION = " 고른 AI 연결도 없습니다. 다른 연결(앱 연결, 직접 연결)은 설정 › AI 연결에서 고르고 연결 테스트를 하세요."
+APP_NOT_FOUND = "앱 연결에 쓸 프로그램을 이 PC에서 찾지 못했습니다. 설정 › AI 연결에서 설치 방법과 실행 파일 경로를 확인하세요."
+APP_LOST = ("전에 연결 테스트를 통과한 앱 연결의 프로그램을 지금 찾지 못했습니다(지워졌거나 옮겨졌습니다). "
+            "설정 › AI 연결에서 다시 찾아보세요.")
+LOST = "전에 연결 테스트를 통과한 연결을 지금 쓸 수 없습니다."
 DESTINATIONS = {
     "opencode": "질문, 관련 문서 조각과 조회 결과는 OpenCode에 연결된 모델로 전송됩니다. 어디로 보낼지는 OpenCode 설정이 정합니다.",
     "claude_api": "질문, 관련 문서 조각과 조회 결과는 Anthropic(외부)의 Claude API로 전송됩니다.",
@@ -85,7 +92,22 @@ def settings_path() -> Path:
 def defaults() -> dict:
     return {"version": 1, "backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "semantic": True, "wiki": {"me": ""}, "image_models": {}}
+            "proofs": [], "cite": True, "followups": True, "semantic": True, "wiki": {"me": ""}, "image_models": {},
+            "proof_skip": True, "proof_override": {}}
+
+
+def check_proof_skip(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError("proof_skip: true 또는 false 여야 합니다.")
+
+
+def check_overrides(value) -> dict:
+    """{app connection: when the person chose to use it although its check failed}."""
+    if isinstance(value, dict) and all(name in apps.ADAPTERS and isinstance(at, str) and len(at) <= 40
+                                       for name, at in value.items()):
+        return dict(value)
+    raise ValueError("proof_override: 형식이 잘못됐습니다.")
 
 
 def check_backend(value) -> str | None:
@@ -149,8 +171,17 @@ def check_proof(value) -> dict:
             and isinstance(value.get("at"), str) and isinstance(value.get("failed"), list)
             and all(isinstance(code, str) for code in value["failed"])):
         kept = {key: value[key] for key in ("key", "ok", "at", "failed")}
-        if isinstance(value.get("backend"), str) and value["backend"] in apps.ADAPTERS:  # only app proofs name them
+        if isinstance(value.get("backend"), str) and value["backend"] in BACKENDS:  # since 0.8.3 every proof names them
             kept.update(backend=value["backend"], model=value.get("model") if isinstance(value.get("model"), str) else None)
+            env = value.get("env")
+            if isinstance(env, dict) and all(isinstance(env.get(k), list) and all(isinstance(x, str) for x in env[k])
+                                             for k in ("names", "origins")):
+                kept["env"] = {"names": env["names"][:30], "origins": env["origins"][:10]}
+            if isinstance(value.get("key_source"), str):
+                kept["key_source"] = value["key_source"][:40]
+            for name, size in (("version", 40), ("reason", 300)):  # the program's version; the failed steps' names
+                if isinstance(value.get(name), str) and value[name]:
+                    kept[name] = value[name][:size]
         return kept
     raise ValueError("연결 테스트 기록의 형식이 잘못됐습니다.")
 
@@ -179,6 +210,8 @@ def validate(data: dict) -> dict:
     out["semantic"] = check_semantic(data.get("semantic", True))
     out["wiki"] = check_wiki(data.get("wiki", {}))
     out["image_models"] = check_image_models(data.get("image_models", {}))
+    out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))
+    out["proof_override"] = check_overrides(data.get("proof_override", {}))
     return out
 
 
@@ -230,6 +263,10 @@ def load_settings() -> tuple[dict, str | None]:
         out["wiki"] = check_wiki(data.get("wiki", {}))
     with contextlib.suppress(ValueError):
         out["image_models"] = check_image_models(data.get("image_models", {}))
+    with contextlib.suppress(ValueError):
+        out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))  # before 0.8.3: none, i.e. on
+    with contextlib.suppress(ValueError):
+        out["proof_override"] = check_overrides(data.get("proof_override", {}))
     return out, None
 
 
@@ -248,7 +285,25 @@ def save_settings(data: dict) -> None:
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
     except OSError as exc:
+        _save_error["last"] = f"설정 파일을 쓰지 못했습니다: {tilde(str(path))} ({exc.strerror})"
         raise BackendError(f"설정 파일을 저장하지 못했습니다: {tilde(str(path))} ({exc.strerror})") from None
+    _save_error.pop("last", None)
+
+
+_save_error: dict = {}  # "last": why the last write of the settings file failed (shown in each connection card)
+
+
+def memo_of(settings: dict, name: str, version: str | None, model: str | None) -> dict:
+    """Where the connection's state is kept and, when it is asked for again, why: the program's version
+    changed since the last check, the consent text changed, or the settings file could not be written."""
+    last = last_test(settings, name, model)
+    why = _save_error.get("last")
+    consent = settings[name].get("consent") if name in apps.ADAPTERS else None
+    if not why and consent and consent.get("version") != apps.TEXT_VERSION:
+        why = "동의 문구가 바뀌었습니다"
+    if not why and last and last.get("version") and version and last["version"] != version:
+        why = f"CLI 버전이 바뀌었습니다 {last['version']} → {version}"
+    return {"path": tilde(str(settings_path())), "at": last and last["at"], "why": why}
 
 
 def update_settings(changes: dict) -> None:
@@ -279,7 +334,23 @@ def update_settings(changes: dict) -> None:
         merged["semantic"] = changes["semantic"]
     if "wiki" in changes:
         merged["wiki"] = changes["wiki"]
+    if "proof_skip" in changes:
+        merged["proof_skip"] = changes["proof_skip"]
     save_settings(validate(merged))
+
+
+def set_override(name, on) -> None:
+    """'그래도 사용': an app connection whose background check failed is used all the same (or no longer)."""
+    if name not in apps.ADAPTERS or not isinstance(on, bool):
+        raise ValueError("없는 앱 연결입니다.")
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    if on:
+        settings["proof_override"][name] = dt.datetime.now().isoformat(timespec="seconds")
+    else:
+        settings["proof_override"].pop(name, None)
+    save_settings(validate(settings))
 
 
 def grant_direct_consent(host) -> None:
@@ -307,7 +378,7 @@ def grant_app_consent(name: str, login: str, boxes: dict) -> None:
     if reason:
         raise BackendError(reason)
     current = login_of(adapter, det, fresh=True)
-    if current in ("none", "cloud"):
+    if current in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")):
         raise BackendError(app_login_reason(adapter, current))
     if login != current:
         raise ValueError("로그인 상태가 달라졌습니다. 화면을 새로 고친 뒤 다시 동의하세요.")
@@ -346,6 +417,34 @@ def set_app_bin(name: str, value) -> None:
         if not is_the_cli(adapter, program):
             raise ValueError(NOT_THE_CLI.format(label=LABELS[name]))
     settings[name]["bin"] = path
+    settings[name]["found"] = None  # named by the person, not found by askdb
+    save_settings(validate(settings))
+    forget()
+
+
+def env_consent_of(adapter) -> dict | None:
+    """The company-environment consent saved for this app (names and origins only, never a value)."""
+    return load_settings()[0][adapter.NAME].get("env") if adapter.NAME in apps.ADAPTERS else None
+
+
+def set_env_consent(name: str, names, origins, revoke: bool = False) -> None:
+    """The person agrees to run the app with the environment as it is now: the names and origins they were
+    shown must still be the ones in place. Or the agreement is withdrawn."""
+    adapter = apps.ADAPTERS.get(name)
+    if adapter is None:
+        raise ValueError("없는 앱 연결입니다.")
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    if revoke:
+        settings[name]["env"] = None
+    else:
+        state = apps.env_state(adapter)
+        if state is None:
+            raise ValueError("해당하는 환경 변수가 없습니다. 화면을 새로 고치세요.")
+        if names != state["names"] or origins != state["origins"]:
+            raise ValueError("환경 변수가 달라졌습니다. 화면을 새로 고친 뒤 다시 확인하세요.")
+        settings[name]["env"] = apps.new_env_consent(state)
     save_settings(validate(settings))
     forget()
 
@@ -477,6 +576,126 @@ def found_on_windows(adapter, verify: bool = True) -> winshim.Found:
     return chosen
 
 
+# --- the last resort: asking the person's shells (shellfind), and saving what passes ----------------------
+
+DISCOVERY_EVERY = 60  # seconds: the shells are asked at most this often per app
+DISCOVERY_WAIT = 60  # seconds a question waits for a search that is running
+_discovery: dict[str, dict] = {}  # app name -> {"at", "running", "report", "event"}
+_discovery_lock = threading.Lock()
+
+
+def discovery_wanted(adapter) -> bool:
+    """Only Claude Code (its `--version` names it), and not when the variable names the file."""
+    return adapter is cli_claude and not os.environ.get(variable_of(adapter)) and apps.unavailable() is None
+
+
+def check_candidate(adapter, path: str) -> tuple[bool, str, str | None]:
+    """(passes, why not, the path to save) of a file a shell named: an existing regular file, not the
+    desktop app, startable without a shell (a `.cmd` read as text), whose `--version` says it is the CLI."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        if "windowsapps" in path.lower():
+            return False, "Microsoft Store 실행 별칭(WindowsApps)은 열어 볼 수 없어 쓰지 않습니다.", None
+        return False, "파일이 없습니다.", None
+    if not stat_module.S_ISREG(info.st_mode):
+        return False, "일반 파일이 아닙니다.", None
+    if winshim.desktop_app(path):
+        return False, "Claude 데스크톱 앱(창 프로그램)이라 실행하지 않습니다.", None
+    if windows_lookup():
+        stem, suffix = os.path.splitext(path)
+        if suffix.lower() not in winshim.RUNNABLE + winshim.SHIMS:
+            sibling = next((stem + s for s in (".exe", ".cmd") if os.path.isfile(stem + s)), None)
+            if sibling is None:
+                kind = "PowerShell 스크립트(.ps1)" if suffix.lower() == ".ps1" else "이 형식의 파일"
+                return False, f"{kind}는 실행하지 않습니다. 같은 폴더에 claude.exe 나 claude.cmd 가 없습니다.", None
+            path = sibling
+        found = winshim._one(path, "saved", dict(os.environ), variable_of(adapter))
+        if not found.program:
+            return False, (found.reason or "").replace(variable_of(adapter), "실행 파일 경로"), None
+        _launch[os.path.abspath(found.program)] = found.launch
+        program = found.program
+    else:
+        if not osdep.runnable(Path(path)):
+            return False, "실행할 수 있는 파일이 아닙니다.", None
+        program = path
+    if not is_the_cli(adapter, program):
+        return False, "--version 이 Claude Code라고 답하지 않았습니다(다른 프로그램).", None
+    return True, "", path
+
+
+def discover_now(adapter) -> dict:
+    """Ask the shells (blocking: a worker thread calls it) and save what passes as the executable."""
+    report = shellfind.discover(windows=windows_lookup(), env=dict(os.environ), home=os.path.expanduser("~"),
+                                check=lambda path: check_candidate(adapter, path), child_env=child_env(adapter))
+    view = {"methods": report.methods, "found": report.found, "summary": report.summary,
+            "at": dt.datetime.now().isoformat(timespec="seconds")}
+    if report.found:
+        settings, file_error = load_settings()
+        if file_error:
+            view["summary"] += f" 하지만 설정을 저장하지 못했습니다: {file_error}"
+            return view
+        old = settings[adapter.NAME].get("bin")
+        settings[adapter.NAME]["bin"] = report.found["path"]
+        settings[adapter.NAME]["found"] = {"method": report.found["method"], "at": view["at"],
+                                           **({"replaced": old} if old and old != report.found["path"] else {})}
+        save_settings(validate(settings))
+        forget()
+    return view
+
+
+def start_discovery(adapter, wait: float | None = None) -> dict | None:
+    """Ask the shells in a worker thread, at most once a minute; with `wait`, wait for the answer that long."""
+    if not discovery_wanted(adapter):
+        return None
+    with _discovery_lock:
+        state = _discovery.get(adapter.NAME)
+        if state is None or not state["running"] and time.monotonic() - state["at"] >= DISCOVERY_EVERY:
+            state = _discovery[adapter.NAME] = {"at": time.monotonic(), "running": True, "report": None,
+                                                "event": threading.Event()}
+
+            def work(state=state) -> None:
+                try:
+                    state["report"] = discover_now(adapter)
+                except Exception as exc:  # noqa: BLE001 - said on the settings screen instead
+                    state["report"] = {"methods": [], "found": None,
+                                       "summary": f"찾는 중 오류가 났습니다: {type(exc).__name__}"}
+                finally:
+                    state["running"] = False
+                    state["at"] = time.monotonic()
+                    state["event"].set()
+
+            threading.Thread(target=work, name="askdb-find-claude", daemon=True).start()
+    if wait:
+        state["event"].wait(wait)
+    return state["report"]
+
+
+def ensure_found(adapter) -> None:
+    """Before a question: when the program is not found (or the saved one stopped working), ask the shells."""
+    if not discovery_wanted(adapter) or apps.refusal(adapter, env_consent_of(adapter)):
+        return
+    det = detect(adapter)
+    if not det["found"] or det["version"] is None:
+        start_discovery(adapter, wait=DISCOVERY_WAIT)
+
+
+def discovery_view(adapter, section: dict, det: dict | None) -> tuple[dict | None, dict | None]:
+    """(the last search of the shells for the screen, how the saved path was found)."""
+    state = _discovery.get(adapter.NAME)
+    found = section.get("found")
+    by = None
+    if found and section.get("bin"):
+        by = {"label": shellfind.FOUND_WORDS.get(found["method"], found["method"]), "path": tilde(section["bin"]),
+              "at": found["at"], "replaced": found.get("replaced") and tilde(found["replaced"])}
+    if state is None:
+        return None, by
+    report = state["report"] or {}
+    if not state["running"] and report.get("found") and det and det.get("found"):
+        return None, by  # found and saved: the line above says how
+    return {"running": state["running"], **report}, by
+
+
 def desktop_cli_mac() -> str | None:
     """The Claude Code the Claude desktop app keeps on a Mac (seen: 2.1.335, 2.1.345), newest first."""
     pattern = os.path.join(glob.escape(os.path.expanduser("~/Library/Application Support/Claude/claude-code")),
@@ -532,7 +751,8 @@ def child_env(adapter) -> dict | None:
     scrub = getattr(adapter, "inherited", None)
     if adapter is None or scrub is None:
         return None
-    return {name: value for name, value in os.environ.items() if not scrub(name)}
+    keep = set(apps.env_names(adapter))  # the company environment: only ever started after its consent (apps.refusal)
+    return {name: value for name, value in os.environ.items() if not scrub(name) or name in keep}
 
 
 def short_run(exe: Path, args: list[str], timeout: float, adapter=None) -> tuple[int | None, str]:
@@ -619,13 +839,15 @@ def stat_key(det: dict) -> tuple:
 def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
     """(detection, why it cannot be run). Nothing at all is started when the rules already refuse.
     `fresh` asks `--version` again (before a run), however the file looks."""
-    if reason := apps.refusal(adapter):
+    if reason := apps.refusal(adapter, env_consent_of(adapter)):
         return None, reason
     if fresh and (exe := executable(adapter)):
         with contextlib.suppress(OSError):
             stat = exe.stat()
             _versions.pop((str(exe), stat.st_size, stat.st_mtime_ns), None)
     det = detect(adapter)
+    if (not det["found"] or det["version"] is None) and discovery_wanted(adapter):
+        start_discovery(adapter)  # in the background; the screen asks again while it runs
     if not det["supported"]:
         return det, det["reason"]
     if adapter.UNPROVEN:  # nothing but `--version` is run of an app whose tools cannot be limited
@@ -698,7 +920,7 @@ def app_problem(settings: dict, name: str, fresh: bool = False) -> tuple[str | N
     if reason:
         return reason, det
     login = login_of(adapter, det, fresh)
-    if login in ("none", "cloud"):
+    if login in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")):
         return app_login_reason(adapter, login), det
     if not apps.consented(adapter, settings[name], login):
         return apps.NO_CONSENT, det
@@ -772,14 +994,18 @@ def destination_of(settings: dict, backend: str | None) -> str | None:
     return direct.destination(settings["direct"]) if backend == direct.NAME else DESTINATIONS.get(backend)
 
 
+def present(path) -> bool:
+    """The executable a key is made for is there (tests pin the keys of a place that is not)."""
+    return isinstance(path, str) and os.path.isfile(path)
+
+
 def proof_key(adapter, det: dict, model: str | None, extra: list | None = None) -> str | None:
-    """Changes with the executable, its version, the restriction layer, the arguments or the model.
-    `extra` is the direct connection's address, key, CA and the like; without it the key is what it always was."""
-    try:
-        stat = os.stat(det["path"])
-    except (OSError, TypeError):
+    """Changes with the executable's place, its reported version, the restriction layer, the arguments or the
+    model, and nothing else: the same on every start (no file size or time, no temporary folder, pid or port).
+    `extra` is the direct connection's address, key digest, CA and the like."""
+    if not present(det.get("path")):
         return None
-    parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], adapter.layer(["<mcp>"], []),
+    parts = [det["path"], det["version"], adapter.layer(["<mcp>"], []),
              adapter.run_args(model, "<prompt>", "<url>"), model or "",
              bool(adapter.layer_env(Path("run")))]  # whether our config variable is used
     if extra is not None:
@@ -799,15 +1025,16 @@ def key_of(choice: Choice, settings: dict | None = None, det: dict | None = None
 
 
 def app_key(adapter, det: dict, model: str | None) -> str | None:
-    """Changes with the executable, its version, the arguments and environment of a run, or the model."""
-    try:
-        stat = os.stat(det["path"])
-    except (OSError, TypeError):
+    """Changes with the executable's place, its reported version, the arguments and environment askdb gives a
+    run, or the model; the same on every start (no file size or time)."""
+    if not present(det.get("path")):
         return None
     argv, _, env = adapter.plan(Path("run"), ["<mcp>"], model, None, features_of(adapter, det))
-    parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], argv, sorted(env.items()), model or ""]
+    parts = [det["path"], det["version"], argv, sorted(env.items()), model or ""]
     if (launch := launch_of(det["path"])) != [det["path"]]:  # node.exe and its script: which node counts too
         parts.append(launch)
+    if company := apps.env_state(adapter):  # the company environment: its names and destinations, never a value
+        parts.append({"env": company["names"], "origins": company["origins"]})
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
@@ -815,40 +1042,176 @@ def latest_proof(settings: dict, key: str | None) -> dict | None:
     return next((p for p in reversed(settings["proofs"]) if p["key"] == key), None)
 
 
+def last_test(settings: dict, backend: str | None, model: str | None) -> dict | None:
+    """The last connection test of this connection and model, whatever the program's version then."""
+    return next((p for p in reversed(settings["proofs"])
+                 if p.get("backend") == backend and p.get("model") == model), None)
+
+
+def alternative(settings: dict, choice: Choice) -> dict | None:
+    """Another connection and model whose last test passed: what the person can switch to in one click."""
+    seen = set()
+    for proof in reversed(settings["proofs"]):
+        pair = (proof.get("backend"), proof.get("model"))
+        if pair[0] not in BACKENDS or pair in seen:
+            continue
+        seen.add(pair)
+        if proof["ok"] and pair != (choice.backend, choice.model):
+            if pair[0] in apps.ADAPTERS and apps.unavailable():
+                continue
+            label, model_label = labels(Choice(pair[0], pair[1], "saved"), settings)
+            return {"backend": pair[0], "model": pair[1], "label": label, "model_label": model_label}
+    return None
+
+
+PROOF_FAILED = "연결 확인에 실패했습니다: {why}. 이 연결은 잠금이 확인되지 않아 사용을 멈췄습니다."
+PROOF_WARNING = "연결 확인에 실패했습니다: {why}. 질문은 할 수 있지만 설정 › AI 연결에서 확인하세요."
+PROOF_PROTECTS = ("연결 확인은 짧은 요청 한 번으로, 이 연결이 askdb의 읽기 전용 조회 도구만 쓰도록 잠겨 있는지 미리 "
+                  "확인합니다. 끄면(기본) 확인 없이 바로 쓰고, 매 실행의 잠금 검사는 그대로 합니다.")
+_proving: dict = {}  # "running": the key the background check runs for (one at a time)
+_proving_lock = threading.Lock()
+
+
+def proof_state(settings: dict, choice: Choice, key: str | None) -> tuple[str, dict | None]:
+    """("ok" | "failed" | "checking" | "skipped" | "none", the proof) of this connection and model as it is now."""
+    proof = latest_proof(settings, key) if key else None
+    if proof:
+        return ("ok" if proof["ok"] else "failed"), proof
+    if _proving.get("running") == key and key:
+        return "checking", None
+    return ("skipped" if settings["proof_skip"] else "none"), None
+
+
+def kick_proof(settings: dict, choice: Choice, key: str | None) -> bool:
+    """The background check of a usable connection without one: one short request, one at a time, never with
+    the switch '연결 확인 없이 바로 사용' on, never before consent (the caller found no problem first)."""
+    if not key or settings["proof_skip"] or BACKENDS.get(choice.backend) is None:
+        return False
+    with _proving_lock:
+        if _proving.get("running"):
+            return False
+        _proving["running"] = key
+
+    def work():
+        try:
+            with apps.clicked():  # the person's own connection settings asked for it
+                asyncio.run(prove(choice))
+        except Exception:  # noqa: BLE001  the result, a failure included, is in the proofs when there is one
+            pass
+        finally:
+            with _proving_lock:
+                _proving.pop("running", None)
+    threading.Thread(target=work, name="askdb-proof", daemon=True).start()
+    return True
+
+
 def status_of(settings: dict, choice: Choice, file_error: str | None = None) -> dict:
-    ready, reason = False, None
+    """Whether questions can go now, and if not, what exactly is missing: `need` is one of "choose" (no
+    connection), "credentials", "not_found", "lost" (it passed before and is gone now), "login", "consent",
+    "env" (variables of the environment wait for the person's decision), "blocked" (this PC refuses),
+    "settings" (something to fix in the connection settings) or "proof_failed" (an app connection whose check
+    failed; '그래도 사용' overrides). No test is needed before the first question: `proof` says how the check
+    stands ("ok", "failed", "checking", "skipped", "none") and the check runs in the background when allowed."""
+    ready, reason, need, proof, key = False, None, None, "none", None
+    passed = bool((last := last_test(settings, choice.backend, choice.model)) and last["ok"])
     if choice.backend is None:
         reason = NOT_FOUND.format(label=LABELS[cli_opencode.NAME], name=cli_opencode.NAME,
-                                  variable=variable_of(cli_opencode))
+                                  variable=variable_of(cli_opencode)) + NO_CONNECTION
+        need = "choose"
     elif BACKENDS[choice.backend] is None:
         ready = agent.credentials_ready()
-        reason = None if ready else NO_CREDENTIALS
+        reason, need = (None, None) if ready else (NO_CREDENTIALS, "credentials")
+        proof = "skipped"
     elif choice.backend in apps.ADAPTERS:
         reason, det = app_problem(settings, choice.backend)
         if reason is None:
             key = key_of(choice, settings, det)
-            proof = latest_proof(settings, key)
-            ready = proof["ok"] if proof else passed_before(settings, choice.backend, choice.model)
-            reason = None if ready else NO_PROOF
-        elif reason not in (apps.NO_CONSENT, apps.SERVER_EDITION, apps.LOCKED, apps.NO_DESKTOP, apps.NETWORK_HOME):
-            reason = apps.NOT_READY  # the details, which name the product, are in the connection settings
+            proof, found = proof_state(settings, choice, key)
+            ready = True
+            if proof == "failed" and choice.backend not in settings["proof_override"]:
+                ready, need = False, "proof_failed"
+                reason = PROOF_FAILED.format(why=found.get("reason") or ", ".join(found["failed"]) or "?")
+        elif reason == apps.NO_CONSENT:
+            need = "consent"
+        elif reason in (apps.SERVER_EDITION, apps.LOCKED, apps.NO_DESKTOP, apps.NETWORK_HOME):
+            need = "blocked"
+        elif det is None:  # refused by the rules before anything ran: said as the rules say it
+            need = "env" if "환경 변수" in reason else "blocked"
+        elif not det["found"]:
+            reason, need = (APP_LOST, "lost") if passed else (APP_NOT_FOUND, "not_found")
+        elif reason == app_login_reason(apps.ADAPTERS[choice.backend], "none"):
+            reason, need = apps.LOGGED_OUT, "login"
+        else:
+            reason, need = apps.NOT_READY, "settings"  # the details, which name the product, are in the settings
     else:
         adapter = BACKENDS[choice.backend]
         det = detect(adapter)
         if not det["supported"]:
             reason = det["reason"]
+            need = "lost" if passed and not det["found"] else "not_found" if not det["found"] else "settings"
+            if need == "lost":
+                reason = f"{LOST} {reason}"
         elif choice.backend == direct.NAME and direct.problem(settings["direct"]):
             reason = direct.problem(settings["direct"])  # address, models, key of this address, consent
+            need = "settings"
         else:
-            proof = latest_proof(settings, key_of(choice, settings, det))
-            ready = bool(proof and proof["ok"])
-            reason = None if ready else NO_PROOF
+            key = key_of(choice, settings, det)
+            proof, _ = proof_state(settings, choice, key)
+            ready = True
+    if ready and proof == "none" and kick_proof(settings, choice, key):
+        proof = "checking"
+    warning = None
+    if ready and proof == "failed":
+        found = latest_proof(settings, key) or {}
+        warning = PROOF_WARNING.format(why=found.get("reason") or ", ".join(found.get("failed") or []) or "?")
     if reason and file_error:
         reason = f"{file_error} {reason}"
     label, model_label = labels(choice, settings)
     return {"ready": ready, "backend": choice.backend, "label": label or None, "model": choice.model,
-            "model_label": model_label, "reason": reason, "destination": destination_of(settings, choice.backend),
+            "model_label": model_label, "reason": reason, "need": need, "proof": proof, "warning": warning,
+            "overridden": ready and proof == "failed" and choice.backend in settings["proof_override"],
+            "alternative": None if ready else alternative(settings, choice),
+            "destination": destination_of(settings, choice.backend),
             **({"app": True} if choice.backend in apps.ADAPTERS else {})}
+
+
+def adopt_passing(backend: str, model: str | None) -> dict | None:
+    """After a passing test of `backend` and `model`: when the saved choice cannot be used now, the tested
+    one becomes the default of new conversations. A usable choice is never replaced. What was saved, or None."""
+    settings, file_error = load_settings()
+    if file_error or backend not in BACKENDS:
+        return None
+    current = choose(settings)
+    if current.backend is not None and status_of(settings, current)["ready"]:
+        return None
+    settings["backend"] = backend
+    if backend != direct.NAME:  # the direct connection's model list is its own setting
+        settings[backend]["model"] = model
+    chosen = choose(settings)
+    if not status_of(settings, chosen)["ready"]:
+        return None
+    save_settings(validate(settings))
+    label, model_label = labels(chosen, settings)
+    return {"backend": backend, "model": chosen.model, "label": label, "model_label": model_label}
+
+
+def use_tested(backend, model) -> None:
+    """The person picked a connection and model that passed its test (the one-click switch)."""
+    if backend not in BACKENDS:
+        raise ValueError("없는 연결입니다.")
+    model = check_model(model)
+    settings, file_error = load_settings()
+    if file_error:
+        raise BackendError(file_error)
+    last = last_test(settings, backend, model)
+    if not (last and last["ok"]):
+        raise ValueError("이 연결과 모델은 연결 테스트를 통과한 기록이 없습니다. 설정 › AI 연결에서 테스트하세요.")
+    if backend in apps.ADAPTERS and (reason := apps.unavailable()):
+        raise ValueError(reason)
+    settings["backend"] = backend
+    if backend != direct.NAME:
+        settings[backend]["model"] = model
+    save_settings(validate(settings))
 
 
 def status(settings: dict, file_error: str | None = None) -> dict:
@@ -909,7 +1272,8 @@ async def overview(refresh: bool = False) -> dict:
                 if det["supported"]:
                     proof = latest_proof(settings, key_of(Choice(name, direct.default_model(settings[name]), None),
                                                           settings, det))
-                    entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
+                    entry["proof"] = proof and {key: proof.get(key) for key in ("ok", "at", "failed", "reason")}
+                entry["memo"] = memo_of(settings, name, det["version"], direct.default_model(settings[name]))
             elif det["supported"]:
                 exe = det["path"]
                 if exe not in _models:
@@ -921,12 +1285,16 @@ async def overview(refresh: bool = False) -> dict:
                             _models[exe] = adapter.parse_models(out)
                 entry["models"] = _models.get(exe, [])
                 proof = latest_proof(settings, proof_key(adapter, det, settings[name]["model"]))
-                entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
+                entry["proof"] = proof and {key: proof.get(key) for key in ("ok", "at", "failed", "reason")}
+                entry["memo"] = memo_of(settings, name, det["version"], settings[name]["model"])
+        entry["checking"] = bool(_proving.get("running"))
         entries.append(entry)
     offered = [name for name in BACKENDS if name not in apps.ADAPTERS  # an untouched app has no section here either
                or apps.unavailable() is None and settings[name] != apps.defaults()]
     return {"settings": {"backend": settings["backend"], **{name: settings[name] for name in offered},
-                         "cite": settings["cite"], "followups": settings["followups"]},
+                         "cite": settings["cite"], "followups": settings["followups"],
+                         "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"]},
+            "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}
 
@@ -948,6 +1316,8 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
         exe = executable(adapter, verify=False)
         entry.update(path=exe and tilde(str(exe)), located=bool(exe))
     entry["where"] = where_view(adapter, det)
+    entry["env"] = env_view(adapter, section.get("env"))
+    entry["discovery"], entry["found_by"] = discovery_view(adapter, section, det)
     entry["bin"] = section.get("bin")
     entry["variable"] = variable_of(adapter)
     entry["managed"] = [tilde(str(p)) for p in adapter.managed_files()] if hasattr(adapter, "managed_files") else []
@@ -963,8 +1333,11 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
             entry["consent_text"] = apps.consent_text(adapter, login)
         reason, _ = app_problem(settings, name)
         proof = latest_proof(settings, app_key(adapter, det, section["model"]))
-        entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed")}
+        entry["proof"] = proof and {key: proof[key] for key in ("ok", "at", "failed", "reason", "env", "key_source") if key in proof}
     entry["reason"] = reason
+    entry["memo"] = memo_of(settings, name, det and det["version"], section["model"])
+    entry["checking"] = bool(_proving.get("running"))
+    entry["overridden"] = name in settings["proof_override"]
     switches = app_usage.wider(name)
     entry["wider"] = {**app_usage.consent_text(), "states": switches["features"], "caps": switches["caps"],
                       "usage": app_usage.counts(name), "limit_known": hasattr(adapter, "limit_of")}
@@ -975,6 +1348,15 @@ def last_app_proof(settings: dict, name: str, model: str | None) -> bool | None:
     """Whether the last connection test of this app with this model passed; None: never tested."""
     last = next((p for p in reversed(settings["proofs"]) if p.get("backend") == name and p.get("model") == model), None)
     return None if last is None else last["ok"]
+
+
+def env_view(adapter, consent: dict | None) -> dict | None:
+    """The company-environment card: variable names, origins, what is sent where; never a value."""
+    state = apps.env_state(adapter)
+    if state is None:
+        return {"consent": consent, "gone": True} if consent else None
+    return {**state, "text": apps.env_text(state), "consented": apps.env_active(adapter, consent),
+            "problem": apps.env_problem(adapter, consent) if consent else None, "consent": consent}
 
 
 def where_view(adapter, det: dict | None) -> dict | None:
@@ -1170,10 +1552,20 @@ def catalog_view(settings: dict, choice: Choice, det: dict, raw: dict) -> dict:
         proof = latest_proof(settings, key)
         return bool(proof and proof["ok"]), key
 
+    def failed(model: str | None) -> str | None:
+        """Why the last test of this model on this version of the program failed; None when it did not."""
+        last = last_test(settings, choice.backend, model)
+        if last and not last["ok"] and last.get("version") in (None, det["version"]):
+            return last.get("reason") or ", ".join(last["failed"]) or "연결 테스트 실패"
+        return None
+
     models = []
     for model in raw["models"]:
         ok, key = proven(model["id"])
-        models.append({**model, "proven": ok, "text_mode": bool(key and text_marker(key).is_file())})
+        last = last_test(settings, choice.backend, model["id"])
+        models.append({**model, "proven": ok, "text_mode": bool(key and text_marker(key).is_file()),
+                       "failed": None if ok else failed(model["id"]),
+                       "tested_at": last and last["at"], "tested_version": last and last.get("version")})
     ok, _ = proven(choice.model)
     chosen = settings["direct"]["model"] if choice.backend == direct.NAME else choice.model  # as saved
     return {"supported": True, "reason": None, "backend": choice.backend, "models": models,
@@ -1271,9 +1663,10 @@ async def catalog(refresh: bool = False) -> dict:
     return await asyncio.to_thread(catalog_view, settings, choice, det, raw)
 
 
-def check_choice(model: str | None, effort: str | None, cat: dict | None) -> str | None:
+def check_choice(model: str | None, effort: str | None, cat: dict | None, to_test: bool = False) -> str | None:
     """Why this model and level cannot be used (Korean), or None. `cat` is a catalog as returned by
-    `catalog` / `cached_catalog`, or None when none was read: then only the spelling is checked."""
+    `catalog` / `cached_catalog`, or None when none was read: then only the spelling is checked.
+    A model whose last test failed is refused, except `to_test` (testing it again)."""
     if model is not None and not (isinstance(model, str) and MODEL_ID.fullmatch(model)):
         return "모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다."
     if effort is not None and not (isinstance(effort, str) and EFFORT_ID.fullmatch(effort)):
@@ -1281,6 +1674,8 @@ def check_choice(model: str | None, effort: str | None, cat: dict | None) -> str
     listed = {m["id"]: m for m in (cat or {}).get("models") or []}
     if model is not None and listed and model not in listed:
         return "이 연결에 없는 모델입니다. 목록을 새로 읽어 다시 고르세요."
+    if model is not None and not to_test and (why := (listed.get(model) or {}).get("failed")):
+        return f"이 모델은 연결 테스트를 통과하지 못했습니다({why}). 다시 테스트하거나 다른 모델을 고르세요."
     if effort is None:
         return None
     target = model
@@ -1897,7 +2292,7 @@ class OneShotSession(Session):
             event = adapter.parse_event(line) or {}
             if "init" in event:
                 run.init = event["init"]
-                extra, run.missing = adapter.check_init(run.init)
+                extra, run.missing = adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)))
                 self.missing = bool(run.missing)
                 if extra:
                     forbid(extra[0])
@@ -1998,10 +2393,11 @@ RECHECK_FAILED = ("앱이 바뀌어 연결을 다시 확인했지만 통과하�
 
 async def ready_app(choice: Choice) -> dict:
     """Before the work of an app connection: it was asked for by a person, the sign-in and consent
-    hold as of now, and a program that updated itself passes the connection test again."""
+    hold as of now. No connection test is needed first (0.8.3); every run keeps its own guards."""
     purpose = apps.current_purpose()
     if reason := await asyncio.to_thread(app_usage.refusal, choice.backend, purpose):
         raise BackendError(reason)  # also asked again when the run gets its turn
+    await asyncio.to_thread(ensure_found, apps.ADAPTERS[choice.backend])  # the shells, when nothing is found
     settings, file_error = load_settings()
     if file_error is None:  # asked anew; `status_of` then reads the answer from the cache
         await asyncio.to_thread(app_problem, settings, choice.backend, True)
@@ -2016,10 +2412,7 @@ async def ready_app(choice: Choice) -> dict:
         raise BackendError(state["reason"])
     async with _recheck_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
         settings = load_settings()[0]
-        det = detect(BACKENDS[choice.backend])
-        if latest_proof(settings, key_of(choice, settings, det)) is None:
-            if not (await prove(choice))["ok"]:
-                raise BackendError(RECHECK_FAILED)
+        det = detect(BACKENDS[choice.backend])  # no test first (0.8.3): every run's own guards still hold
         adapter = BACKENDS[choice.backend]
         if hasattr(adapter, "judge"):  # a pass of an earlier process says nothing about today's catalog
             seen = await asyncio.to_thread(checked_key, adapter, det, choice.model)
@@ -2056,8 +2449,18 @@ def record_proof(key: str, ok: bool, failed: list[str], **app) -> None:
         raise BackendError(f"연결 테스트 결과를 저장하지 못했습니다. {file_error} "
                            "파일을 고치거나 askdb settings --backend opencode 로 다시 저장하세요.")
     at = dt.datetime.now().isoformat(timespec="seconds")
-    settings["proofs"].append({"key": key, "ok": ok, "at": at, "failed": failed, **app})
+    if "backend" not in app and (same := latest_proof(settings, key)) and same.get("backend"):
+        app = {"backend": same["backend"], "model": same.get("model"), "version": same.get("version")}  # a withdrawal
+    if not ok and failed and "reason" not in app:
+        app["reason"] = ", ".join(failed)
+    settings["proofs"].append({"key": key, "ok": ok, "at": at, "failed": failed,
+                               **{name: value for name, value in app.items() if value is not None or name == "model"}})
     save_settings(settings)
+
+
+def failed_words(steps: list[dict]) -> str:
+    """The failed steps of a test by their names (fixed words: no detail, which may hold what a program said)."""
+    return ", ".join(f"{step['code']} {step['label']}" for step in steps if step["state"] == "fail")
 
 
 @contextlib.contextmanager
@@ -2388,7 +2791,8 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
         # A pass needs all of them. A failure is recorded too, so that it withdraws an earlier pass.
         if model_run and (result["ok"] or failed):
             try:
-                record_proof(result["key"], result["ok"], failed)
+                record_proof(result["key"], result["ok"], failed, backend=choice.backend, model=choice.model,
+                             version=result.get("version"), reason=failed_words(steps) or None)
             except BackendError as exc:
                 result["ok"], result["error"] = False, str(exc)
         return result
@@ -2400,7 +2804,7 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
         mark(first, "fail", f"버전 {det['version']}" if det["version"] else "", det["reason"])
         return finish_up()  # without an executable there is no key to record under
     exe, key = Path(det["path"]), key_of(choice, settings, det)
-    result["key"] = key
+    result["key"], result["version"] = key, det["version"]
     via = direct_run(choice, settings)
     if is_direct and model_run:
         mark(0, "run")
@@ -2555,7 +2959,11 @@ async def prove_app(choice: Choice, on_step=None, model_run: bool = True) -> dic
     if reason:
         mark(0, "fail", f"버전 {det['version']}" if det and det["version"] else "", reason)
         return finish_up()
-    mark(0, "ok", f"버전 {det['version']} · {apps.LOGIN_WORDS[login_of(adapter, det)]}")
+    company = apps.env_state(adapter) if apps.env_active(adapter, settings[name].get("env")) else None
+    if company:
+        result["env"] = {"names": company["names"], "origins": company["origins"]}
+    mark(0, "ok", f"버전 {det['version']} · {apps.LOGIN_WORDS[login_of(adapter, det)]}"
+         + (f" · 회사 환경 {', '.join(company['names'])} → {', '.join(company['origins'])}" if company else ""))
     if not model_run:
         return finish_up()
     exe, key = Path(det["path"]), app_key(adapter, det, choice.model)
@@ -2574,7 +2982,9 @@ async def prove_app(choice: Choice, on_step=None, model_run: bool = True) -> dic
     failed = [step["code"] for step in steps if step["state"] == "fail"]
     if result["ok"] or failed:
         try:
-            record_proof(key, result["ok"], failed, backend=name, model=choice.model)
+            record_proof(key, result["ok"], failed, backend=name, model=choice.model, version=det["version"],
+                         reason=failed_words(steps) or None,
+                         **{k: result[k] for k in ("env", "key_source") if result.get(k)})
         except BackendError as exc:
             result["ok"], result["error"] = False, str(exc)
     return result
@@ -2677,6 +3087,8 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         await asyncio.sleep(0.2)  # let a late connection be counted
     finally:
         server.close()
+    if run.init and isinstance(run.init.get("apiKeySource"), str):
+        result["key_source"] = run.init["apiKeySource"][:40]  # what the run says pays for it; recorded, shown
     result["run"] = {"code": run.code, "stdout": app_output(adapter, run.stdout),
                      "stderr": last_lines(run.stderr, 20), "extra_files": [redact(n) for n in run.extra_files],
                      "model_seen": redact(run.model_seen) if run.model_seen else None}

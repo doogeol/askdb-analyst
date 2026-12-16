@@ -45,6 +45,8 @@ PICKED = re.compile(r"s:[^\x00-\x1f\x7f]{1,200}")  # one source, by name
 SNIPPET = 40
 SAMPLES = 50
 TRASH_DAYS = 30
+MAX_BULK = 200  # nodes in one bulk change, and chats in one proposal of folders
+MAX_GROUPS = 30  # folders in one proposal
 EXPORT_ROWS = 50
 
 PICTURES = "images"  # chats/images/<chat>/: the pictures sent with its questions (design-chat-images)
@@ -209,6 +211,207 @@ class ChatStore:
                         osdep.replace(target, path)
                 raise
         return removed
+
+    # --- several at once -----------------------------------------------------------------------
+
+    def bulk(self, ids, *, parent=_KEEP, before=_KEEP, pinned=_KEEP, order=None) -> list[dict]:
+        """Move, order and pin several nodes in one saved step: all of it or none. A node whose folder
+        is chosen too goes with that folder. `before` (a sibling's id, None for the end) puts the
+        moved nodes at that place among the siblings of their kind and gives those siblings a manual
+        order (`rank`); `order` (the siblings' ids as the person sees them) is the order they start from. `pinned` is for the chosen conversations. Gives back the changed nodes."""
+        chosen = self._chosen(ids)
+        nodes = {nid: dict(n) for nid, n in self._nodes.items()}
+        top = [i for i in chosen if not any(a in chosen for a in _above(nodes, i))]
+        if parent is not _KEEP:
+            self._check_parent(parent)
+            for i in top:
+                if nodes[i]["type"] == "folder" and (parent == i or i in _above(nodes, parent)):
+                    raise ChatError(409, "폴더를 자기 안으로 옮길 수 없습니다.", "cycle")
+            for i in top:
+                nodes[i]["parent"] = parent
+            for i in top:
+                if nodes[i]["type"] == "folder" and _depth(nodes, nodes[i]["parent"]) + _height(nodes, i) > MAX_DEPTH:
+                    raise ChatError(409, f"폴더는 {MAX_DEPTH}단계까지 만들 수 있습니다.", "too_deep")
+        if before is not _KEEP:
+            places = {nodes[i]["parent"] for i in top}
+            if len(places) != 1:
+                raise ChatError(400, "같은 폴더 안의 항목만 순서를 바꿀 수 있습니다.")
+            if before is not None and not (isinstance(before, str) and before in nodes
+                                           and nodes[before]["parent"] in places and before not in top):
+                raise ChatError(409, "기준이 된 항목이 그 자리에 없습니다. 목록을 새로 고치세요.", "stale")
+            if not (order is None or (isinstance(order, list) and len(order) <= len(nodes)
+                                       and all(isinstance(i, str) for i in order))):
+                raise ChatError(400, "order 는 id 목록이어야 합니다.")
+            _place(nodes, places.pop(), top, before, order or [])
+        if pinned is not _KEEP:
+            if not isinstance(pinned, bool):
+                raise ChatError(400, "pinned 는 true 또는 false 여야 합니다.")
+            chats = [i for i in chosen if nodes[i]["type"] == "chat"]
+            if not chats:
+                raise ChatError(400, "대화만 고정할 수 있습니다.")
+            for i in chats:
+                nodes[i]["pinned"] = pinned
+        if nodes != self._nodes:
+            self._commit(nodes)
+        return [_view(nodes[i]) for i in chosen]
+
+    def delete_many(self, ids, busy_ids) -> list[str]:
+        """`delete` for each chosen node (one that sits in a chosen folder goes with it). A busy one
+        stops all of it before anything moves."""
+        chosen = self._chosen(ids)
+        removed: list[str] = []
+        for i in chosen:
+            if i in self._nodes:
+                removed += self._subtree(i)
+        if set(removed) & set(busy_ids):
+            raise ChatError(409, "답변 중인 대화는 삭제할 수 없습니다.", "busy")
+        gone: list[str] = []
+        for i in chosen:
+            if i in self._nodes:
+                gone += self.delete(i, busy_ids)
+        return gone
+
+    def restore(self, ids) -> list[str]:
+        """Take nodes back out of the trash (what `delete` gave back as `removed`). One whose folder is
+        gone, or too deep now, comes back at the root."""
+        if not (isinstance(ids, list) and 1 <= len(ids) <= MAX_BULK * 3 and all(
+                isinstance(i, str) and ID.fullmatch(i) for i in ids)):
+            raise ChatError(400, "되살릴 항목이 올바르지 않습니다.")
+        wanted = list(dict.fromkeys(ids))
+        kept = self._trashed()
+        for i in wanted:
+            if i not in kept:
+                raise ChatError(404, "휴지통에 없습니다. 30일이 지났거나 이미 되살렸습니다.", "not_found")
+            if i in self._nodes:
+                raise ChatError(409, "이미 있는 항목입니다.", "exists")
+        nodes = dict(self._nodes)
+        for i in wanted:
+            node = {k: v for k, v in kept[i].items() if k != "deleted_at"}
+            if node["parent"] is not None and node["parent"] not in nodes and node["parent"] not in wanted:
+                node["parent"] = None
+            nodes[i] = node
+        for i in wanted:  # a folder whose parent is not there to hold it, or one that would be too deep
+            if nodes[i]["type"] == "folder" and nodes[i]["parent"] is not None and (
+                    _depth(nodes, nodes[i]["parent"]) + _height(nodes, i) > MAX_DEPTH):
+                nodes[i] = {**nodes[i], "parent": None}
+        for type_, limit, what in (("chat", MAX_CHATS, "대화"), ("folder", MAX_FOLDERS, "폴더")):
+            if sum(n["type"] == type_ for n in nodes.values()) > limit:
+                raise ChatError(409, f"{what}는 프로젝트마다 {limit}개까지 만들 수 있습니다.", "limit")
+        moved: list[tuple[Path, Path]] = []
+        with self._writing():
+            try:
+                for i in wanted:
+                    if nodes[i]["type"] != "chat":
+                        continue
+                    for source, target in ((self.trash / f"{i}.jsonl", self._path(i)),
+                                           (self.trash / f"{i}.images", self.picture_folder(i))):
+                        if os.path.lexists(source) and not os.path.lexists(target):
+                            osdep.replace(source, target) if source.suffix == ".jsonl" else os.replace(source, target)
+                            moved.append((target, source))
+                    if nodes[i]["count"] and not self._path(i).is_file():
+                        raise ChatError(404, "대화 파일이 휴지통에 없습니다.", "not_found")
+                self._commit(nodes)
+            except BaseException:
+                for target, source in moved:
+                    with contextlib.suppress(OSError):
+                        os.replace(target, source)
+                raise
+            with contextlib.suppress(OSError):
+                listing = self.trash / "index.jsonl"
+                lines = listing.read_bytes().decode("utf-8", errors="replace").split("\n")
+                left = []
+                for line in lines:
+                    try:
+                        if json.loads(line)["id"] in wanted:
+                            continue
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                    if line:
+                        left.append(line)
+                _write(listing, "".join(line + "\n" for line in left))
+        return wanted
+
+    def organize(self, plan) -> dict:
+        """A proposal of folders, applied: `plan` is [{"name", "existing" (a folder id or None), "chats"
+        [ids]}]. New folders are made at the root; each conversation goes to one folder. All of it or
+        none. Gives {"created": [folder ids], "moved": {chat id: the folder it was in}}."""
+        if not (isinstance(plan, list) and 1 <= len(plan) <= MAX_GROUPS):
+            raise ChatError(400, f"폴더는 한 번에 1~{MAX_GROUPS}개까지 정할 수 있습니다.")
+        nodes = {nid: dict(n) for nid, n in self._nodes.items()}
+        seen: set[str] = set()
+        created: list[str] = []
+        moved: dict[str, str | None] = {}
+        now = _now()
+        for group in plan:
+            if not (isinstance(group, dict) and isinstance(group.get("chats"), list)):
+                raise ChatError(400, "제안의 형식이 잘못되었습니다.")
+            existing = group.get("existing")
+            if existing is not None:
+                if existing not in self._nodes or self._nodes[existing]["type"] != "folder":
+                    raise ChatError(409, "제안에 쓰인 폴더가 없어졌습니다. 다시 제안받으세요.", "stale")
+                target = existing
+            else:
+                title = _title(group.get("name"))
+                if sum(n["type"] == "folder" for n in nodes.values()) >= MAX_FOLDERS:
+                    raise ChatError(409, f"폴더는 프로젝트마다 {MAX_FOLDERS}개까지 만들 수 있습니다.", "limit")
+                target = self._new_id("f")
+                while target in nodes:
+                    target = self._new_id("f")
+                nodes[target] = {"id": target, "type": "folder", "title": title, "parent": None,
+                                 "created_at": now, "updated_at": now}
+                created.append(target)
+            for cid in group["chats"]:
+                if not (isinstance(cid, str) and cid in nodes and nodes[cid]["type"] == "chat") or cid in seen:
+                    raise ChatError(409, "제안에 쓰인 대화가 없어졌거나 겹칩니다. 다시 제안받으세요.", "stale")
+                seen.add(cid)
+                if nodes[cid]["parent"] != target:
+                    moved[cid] = nodes[cid]["parent"]
+                    nodes[cid]["parent"] = target
+        if nodes != self._nodes:
+            self._commit(nodes)
+        return {"created": created, "moved": moved}
+
+    def digest(self, limit: int = MAX_BULK) -> list[dict]:
+        """What a model may read to sort conversations: id, title, folder and the first question,
+        newest `limit` first. No answer and no data."""
+        out = []
+        for node in _newest(self._nodes)[:limit]:
+            first = ""
+            for entry in self._read(node["id"]):
+                first = _clean(str(entry.get("question") or "")).replace("\n", " ").strip()
+                break
+            out.append({"id": node["id"], "title": node["title"], "parent": node["parent"], "first": first[:120]})
+        return out
+
+    def _chosen(self, ids) -> list[str]:
+        if not (isinstance(ids, list) and 1 <= len(ids) <= MAX_BULK and all(isinstance(i, str) for i in ids)):
+            raise ChatError(400, f"한 번에 1~{MAX_BULK}개까지 고를 수 있습니다.")
+        chosen = list(dict.fromkeys(ids))
+        for i in chosen:
+            self._node(i)
+        return chosen
+
+    def _subtree(self, id: str) -> list[str]:
+        found = [id]
+        for parent in found:
+            found += [n["id"] for n in self._nodes.values() if n["parent"] == parent]
+        return found
+
+    def _trashed(self) -> dict[str, dict]:
+        """The nodes the trash lists, the latest line of each."""
+        found: dict[str, dict] = {}
+        try:
+            lines = (self.trash / "index.jsonl").read_bytes().decode("utf-8", errors="replace").split("\n")
+        except OSError:
+            return found
+        for line in lines:
+            try:
+                node = json.loads(line)
+                if ID.fullmatch(node["id"]) and node["type"] in TITLES and isinstance(node["title"], str):
+                    found[node["id"]] = node
+            except (ValueError, KeyError, TypeError):
+                continue
+        return found
 
     # --- entries -------------------------------------------------------------------------------
 
@@ -495,6 +698,42 @@ def _view(node: dict) -> dict:
 def _newest(nodes: dict[str, dict]) -> list[dict]:
     return sorted((n for n in nodes.values() if n["type"] == "chat"),
                   key=lambda n: (n["updated_at"], n["id"]), reverse=True)
+
+
+def _above(nodes: dict[str, dict], id) -> list[str]:
+    """The folders above a node, nearest first (the node itself is not in it)."""
+    found: list[str] = []
+    at = nodes[id]["parent"] if id in nodes else None
+    while at is not None and at not in found:
+        found.append(at)
+        at = nodes[at]["parent"]
+    return found
+
+
+def _siblings(nodes: dict[str, dict], parent, type_: str) -> list[dict]:
+    """The nodes of one kind in a folder, in the order they are shown by default and then by `rank`."""
+    same = [n for n in nodes.values() if n["parent"] == parent and n["type"] == type_]
+    if type_ == "folder":
+        same.sort(key=lambda n: (n["title"].casefold(), n["id"]))
+    else:
+        same.sort(key=lambda n: (n["updated_at"], n["id"]), reverse=True)
+    return sorted(same, key=lambda n: (n.get("rank") is None, n.get("rank") or 0))
+
+
+def _place(nodes: dict[str, dict], parent, moved: list[str], before, order: list[str]) -> None:
+    """Give the siblings of each kind a manual order with `moved` put in front of `before`
+    (at the end of its kind when `before` is of the other kind or None)."""
+    for type_ in ("folder", "chat"):
+        mine = [i for i in moved if nodes[i]["type"] == type_]
+        if not mine:
+            continue
+        base = [n["id"] for n in _siblings(nodes, parent, type_)]
+        shown = [i for i in dict.fromkeys(order) if i in base]
+        rest = [i for i in [*shown, *base] if i not in mine]
+        rest = list(dict.fromkeys(rest))
+        at = rest.index(before) if before in rest else len(rest)
+        for rank, i in enumerate([*rest[:at], *mine, *rest[at:]], 1):
+            nodes[i]["rank"] = rank
 
 
 def _depth(nodes: dict[str, dict], folder: str | None) -> int:

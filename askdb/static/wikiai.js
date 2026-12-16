@@ -326,7 +326,7 @@ export async function openAssist(opts) {
       onchange: (e) => { model = e.currentTarget.value; paint(); keep(); check(); } },
     h("option", { value: "", selected: !model }, usual),
     catalog.models.map((m) => h("option", { value: m.id, selected: m.id === model, disabled: !m.proven },
-      m.proven ? m.id : `${m.id} — 연결 테스트 필요`)));
+      m.proven ? m.id : `${m.id} — 확인 전`)));
     paint();
     return h("div", { class: "row wa-model" }, h("div", { class: "field" }, h("label", { for: "wa-model" }, "모델"), select),
       h("div", { class: "field" }, h("label", { for: "wa-effort" }, "추론 강도"), levels));

@@ -21,7 +21,7 @@ const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
-const PER_PROJECT = new Set(["expanded", "last", "tabs"]);  // in this order dropped when over the limit
+const PER_PROJECT = new Set(["sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
   files: "파일", diff: "비교", wiki: "위키", evals: "답변 평가" };
 const modules = { ask, dash, sources, review, sql, settings, files, diff, wiki, evals };
@@ -101,6 +101,7 @@ function pref(name) {
   if (name === "advanced") return value !== false;  // 고급 기능 표시 is on unless it was switched off
   if (name === "syntax") return value !== false;  // 코드 문법 색 is on unless it was switched off
   if (name === "density") return value === "compact" ? "compact" : "standard";
+  if (name === "sort") return isMap(value) ? value : {};  // explorer.js: folder id (or "") -> "name" | "manual"
   if (name === "expanded") return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
   if (name === "last") return typeof value === "string" ? value : null;
   if (name === "tabs") {

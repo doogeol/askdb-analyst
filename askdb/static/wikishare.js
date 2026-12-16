@@ -37,7 +37,7 @@ function rows(report) {
     row("주의", care.filter(Boolean).map((line) => h("p", null, line))));
 }
 
-export const EXPIRIES = [["1h", "1시간"], ["1d", "1일"], ["7d", "7일"], ["30d", "30일"]];
+export const EXPIRIES = [["1h", "1시간"], ["8h", "8시간"], ["1d", "1일"], ["3d", "3일"], ["7d", "7일"], ["30d", "30일"]];
 // The four sentences of design §2.4, said where a link is made and before the switch goes on.
 export const WARNINGS = [
   "이 링크는 암호화되지 않습니다(HTTP). 같은 네트워크의 통신을 볼 수 있는 사람은 내용도 볼 수 있습니다. Tailscale 주소는 Tailscale이 암호화합니다.",
@@ -45,10 +45,104 @@ export const WARNINGS = [
   "링크를 아는 사람은 로그인 없이 누구나 봅니다. 링크를 보낸 메신저·메일에도 주소가 남습니다.",
   "다른 PC에서 열리지 않으면 Windows 방화벽이나 회사 네트워크가 막고 있는 것입니다. 허용은 관리자 권한이 필요할 수 있습니다."];
 
+const pad = (value) => String(value).padStart(2, "0");
+const inputStamp = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+export const zoneName = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } };
+
+// Exact local date and time ("2026-12-20 14:30"), for a tooltip.
+export function localStamp(epoch) {
+  const date = new Date(epoch * 1000);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function leftWords(seconds) {
+  if (seconds === null || seconds === undefined) return "기한 없음";
   const days = Math.floor(seconds / 86400), hours = Math.floor(seconds % 86400 / 3600), minutes = Math.ceil(seconds % 3600 / 60);
   if (days) return `${days}일 ${hours}시간 남음`;
-  return hours ? `${hours}시간 남음` : `${minutes}분 남음`;
+  if (hours) return `${hours}시간 남음`;
+  return minutes > 0 ? `${minutes}분 남음` : "곧 끝남";
+}
+
+// The 기한 control of a new link: presets, a date of one's own, and 무기한 only when the settings allow it.
+// `update(shares)` takes the allowed choices and the person's default; `value()` is what the server is sent (or throws).
+export function expiryPicker() {
+  const select = h("select", { "data-key": "wk-share-expiry", "aria-label": "기한" });
+  const at = h("input", { type: "datetime-local", "data-key": "wk-share-expiry-at", "aria-label": "기한 날짜와 시각" });
+  const note = h("p", { class: "help" });
+  const el = h("div", { class: "stack" }, h("div", { class: "row" }, select, at), note);
+  let shown = null;
+  function sync() {
+    at.hidden = select.value !== "custom";
+    if (select.value === "custom") {
+      const now = new Date();
+      at.min = inputStamp(new Date(now.getTime() + 120000));
+      at.max = inputStamp(new Date(now.getTime() + 365 * 86400000 - 60000));
+      if (!at.value) at.value = inputStamp(new Date(now.getTime() + 7 * 86400000));
+    }
+    note.textContent = select.value === "custom" ? `내 PC의 시간대(${zoneName() || "지역 시간"}) 기준입니다. 지금부터 365일 안에서 고릅니다.`
+      : select.value === "unlimited" ? "기한이 없어 끄기 전에는 계속 열립니다(이 PC가 켜져 있고 askdb가 열려 있는 동안). 링크를 받은 사람이 오래 볼 수 있으니 꼭 필요할 때만 쓰세요." : "";
+  }
+  select.addEventListener("change", sync);
+  return {
+    el,
+    update(shares) {
+      const unlimited = Boolean(shares?.allow_unlimited), key = `${unlimited}`;
+      if (shown !== key) {
+        const keep = select.value;
+        fill(select, [...EXPIRIES, ["custom", "날짜 직접 정하기…"], ...(unlimited ? [["unlimited", "무기한"]] : [])]
+          .map(([value, label]) => h("option", { value }, label)));
+        select.value = keep && [...select.options].some((option) => option.value === keep) ? keep : (shares?.default_expiry || "7d");
+        shown = key;
+      }
+      if (![...select.options].some((option) => option.value === select.value)) select.value = "7d";
+      sync();
+    },
+    value() {
+      if (select.value !== "custom") return { expires: select.value };
+      const time = new Date(at.value).getTime();
+      if (!at.value || Number.isNaN(time)) throw new Error("기한의 날짜와 시각을 확인하세요.");
+      if (time < Date.now() + 60000) throw new Error("기한은 지금보다 뒤여야 합니다.");
+      if (time > Date.now() + 365 * 86400000) throw new Error("기한은 오늘부터 365일 안에서 정합니다.");
+      return { expires: "custom", at: time / 1000 };
+    },
+  };
+}
+
+// What one link says about its time, and the ways to change it later (the address stays). `apply(call, done)` runs a call and redraws.
+export function timeBlock(app, link, books, apply) {
+  const soon = !link.expired && !link.unlimited && link.left < 86400;
+  const words = link.unlimited ? "기한 없음" : link.expired ? `기한이 지났습니다 · ${localStamp(link.expires)}` : leftWords(link.left);
+  const label = h("span", { class: soon ? "wk-share-soon" : "", "data-key": "wk-share-left",
+    title: link.unlimited ? "기한 없음" : `끝나는 때 ${localStamp(link.expires)} (${zoneName() || "내 PC 시간"})` }, soon ? `${words} · 곧 끝납니다` : words);
+  if (link.expired) return h("p", null, label);
+  const set = (body, done) => apply(() => app.api(`${books}/${link.id}/expiry`, "PUT", body), done);
+  const at = h("input", { type: "datetime-local", "aria-label": "바꿀 기한", "data-key": "wk-share-change-at" });
+  const form = h("div", { class: "row", hidden: true }, at,
+    btn("적용", () => {
+      const time = new Date(at.value).getTime();
+      if (!at.value || Number.isNaN(time)) { toast("기한의 날짜와 시각을 확인하세요.", { ms: 5000 }); return; }
+      set({ expires: "custom", at: time / 1000 }, "기한을 바꿨습니다.");
+    }, { kind: "small primary", attrs: { "data-key": "wk-share-change-go" } }),
+    btn("닫기", () => { form.hidden = true; }, { kind: "small" }));
+  return h("div", { class: "stack" }, h("p", null, label),
+    h("div", { class: "row" },
+      btn("1일 연장", () => set({ delta: 86400 }, "기한을 하루 늘렸습니다."), { kind: "small", attrs: { "data-key": "wk-share-extend" } }),
+      !link.unlimited && btn("1일 줄이기", () => set({ delta: -86400 }, "기한을 하루 줄였습니다."),
+        { kind: "small", attrs: { "data-key": "wk-share-shorten" } }),
+      btn("날짜로 바꾸기", () => {
+        const now = new Date();
+        at.min = inputStamp(new Date(now.getTime() + 120000));
+        at.max = inputStamp(new Date(now.getTime() + 365 * 86400000 - 60000));
+        at.value = at.value || inputStamp(new Date((link.expires || now.getTime() / 1000 + 86400) * 1000));
+        form.hidden = !form.hidden;
+      }, { kind: "small", attrs: { "data-key": "wk-share-change" } })),
+    form);
+}
+
+// A link made with an address the PC no longer uses cannot be opened by those who got it; the one-click fix makes a new link on the current one.
+export function addressWarning(link, remake) {
+  return link.host_changed && callout("warn", h("p", null, `주소가 바뀌었습니다. 이 링크는 예전 주소(${link.host})로 만들어져 받은 사람이 열 수 없습니다.`),
+    h("div", { class: "row" }, btn("새 주소로 다시 만들기", remake, { kind: "small", attrs: { "data-key": "wk-share-remake" } })));
 }
 
 // The chip of a shared note in its header. Asked once in a while, not at every redraw.
@@ -59,9 +153,9 @@ function fillChip(app, path, chip) {
     asked = { at, time: Date.now(), got: app.api(`${app.base()}/wiki/shares?path=${encodeURIComponent(path)}`).catch(() => null) };
   }
   asked.got.then((found) => {
-    const links = found?.links || [], running = links.filter((link) => link.running);
+    const links = (found?.links || []).filter((link) => !link.expired), running = links.filter((link) => link.running);
     chip.hidden = !links.length;
-    chip.textContent = running.length ? `공유 중 · ${leftWords(Math.max(...running.map((link) => link.left)))}` : "공유 멈춤";
+    chip.textContent = running.length ? `공유 중 · ${leftWords(running.some((link) => link.left === null) ? null : Math.max(...running.map((link) => link.left)))}` : "공유 멈춤";
   });
 }
 
@@ -134,8 +228,7 @@ export function openShare(app, path, first = "file", chat = null) {
   const evidenceRow = h("label", { class: "check" }, evidence, `${EVIDENCE} 넣기`);
   evidence.addEventListener("change", () => make());
   const extra = chat?.options(() => make());
-  const expiry = h("select", { "data-key": "wk-share-expiry", "aria-label": "기간" },
-    EXPIRIES.map(([value, label]) => h("option", { value, selected: value === "7d" }, label)));
+  const expiry = expiryPicker();
 
   async function make() {
     const mine = ++turn;
@@ -209,11 +302,27 @@ export function openShare(app, path, first = "file", chat = null) {
   function row(link) {
     const act = (label, key, run, kind = "small") => btn(label, run, { kind, attrs: { "data-key": key } });
     const url = link.url && h("code", { class: "wk-share-url" }, link.url);
+    const reopen = () => {
+      let chosen;
+      try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
+      return change(() => app.api(`${books}/${link.id}/reopen`, "POST", { build: made?.build || "", ...chosen }),
+        "링크를 다시 열었습니다. 전에 보낸 주소로 열립니다.");
+    };
+    if (link.expired) {
+      return h("li", { class: "wk-share-link" },
+        h("p", { class: "help" }, "기한이 지난 링크입니다. 지금은 열리지 않고, 일주일 동안 이 목록에 남습니다."),
+        timeBlock(app, link, books, change),
+        h("p", { class: "help" }, "위 '기한'에서 새 기한을 고르고 다시 열면, 위의 미리보기 내용으로 전에 보낸 주소가 다시 열립니다."),
+        act("다시 열기(새 기한)", "wk-share-reopen", reopen));
+    }
     return h("li", { class: "wk-share-link" },
-      url ? h("div", { class: "row" }, url, copyButton(() => link.url, () => url))
+      url ? h("div", { class: "row" }, url, copyButton(() => link.url, () => url),
+        h("a", { class: "btn small", href: link.url, target: "_blank", rel: "noopener noreferrer", "data-key": "wk-share-open-here" }, "이 주소로 열어 보기"))
         : h("p", { class: "help" }, link.running ? "주소는 저장하지 않아 다시 보여 줄 수 없습니다. 필요하면 새 링크로 바꾸세요."
           : "멈춤 · 지금은 열리지 않습니다."),
-      h("p", { class: "help" }, `${link.running ? "열림" : "멈춤"} · ${leftWords(link.left)} · 열린 횟수 ${num(link.opens)}`),
+      addressWarning(link, () => change(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 주소로 링크를 만들었습니다.")),
+      h("p", { class: "help" }, `${link.running ? "열림" : "멈춤"} · 열린 횟수 ${num(link.opens)}`),
+      timeBlock(app, link, books, change),
       link.stale && callout("warn", h("p", null, chat ? chat.stale : "노트가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.")),
       h("div", { class: "row" },
         !link.running && act("다시 켜기", "wk-share-resume", () => change(() => app.api(`${books}/${link.id}/resume`, "POST", {}))),
@@ -234,18 +343,23 @@ export function openShare(app, path, first = "file", chat = null) {
         btn("설정에서 켜기", () => { dialog.close(); app.openShareSettings(); }, { attrs: { "data-key": "wk-share-settings" } })));
       return;
     }
+    expiry.update(shares);
     fill(panel,
       shares.problem && callout("warn", h("p", null, shares.problem)),
-      h("p", null, "주소 ", h("strong", null, shares.address ? `${shares.address}:${shares.port}` : "없음"), " · 설정 > 공유에서 바꿉니다."),
-      h("label", { class: "row" }, "기간", expiry),
+      shares.clock_unsure && btn("시계 확인(지금 시각이 맞습니다)", () => change(() => app.api("/api/share/clock", "POST", {})), { kind: "small" }),
+      h("p", { "data-key": "wk-share-host" }, "공유 주소: ", h("strong", null, shares.shown_host ? `${shares.shown_host}:${shares.port}` : "없음"),
+        shares.host ? " (직접 입력)" : "", " · 설정 > 공유에서 바꿉니다."),
+      h("div", { class: "stack" }, h("span", null, "기한"), expiry.el),
       callout("warn", WARNINGS.map((line) => h("p", null, line))),
       shares.links.length > 0 && h("ul", { class: "wk-share-links" }, shares.links.map(row)));
   }
 
   create.addEventListener("click", async () => {
     if (!made) return;
+    let chosen;
+    try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
     create.disabled = true;
-    await change(() => app.api(books, "POST", { build: made.build, expires: expiry.value }), "링크를 만들었습니다.");
+    await change(() => app.api(books, "POST", { build: made.build, ...chosen }), "링크를 만들었습니다.");
     create.disabled = !made;
   });
 

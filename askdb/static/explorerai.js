@@ -1,0 +1,145 @@
+// "AI로 정리하기" of the conversation explorer: the model proposes folders and which conversations go in
+// them; the person reviews it here (renames folders, unticks or moves conversations) and nothing moves until
+// 적용 is pressed. The model reads titles and first questions only (the server builds that, at most 200).
+import { h, icon, btn, busy, toast, openDialog } from "./ui.js";
+
+const MAX_NAME = 40;
+
+// `how` replaces what is different for another kind of item (the wiki's notes): { noun, intro, propose(),
+// apply(plan), undo(done), count(done) }. The default is the conversations of the explorer.
+export function openOrganize(app, how = {}) {
+  const base = app.base();
+  how = {
+    noun: "대화",
+    intro: "연결된 모델에 대화의 제목과 첫 질문만 보냅니다(최근 200개까지). 답변과 결과 데이터는 보내지 않습니다.",
+    propose: () => app.api(`${base}/chats/organize`, "POST", {}),
+    apply: (plan) => app.mutateChats(() => app.api(`${base}/chats/organize/apply`, "POST", { folders: plan })),
+    undo: (done) => undo(app, base, done),
+    count: (done) => Object.keys(done.moved).length,
+    ...how,
+  };
+  const project = app.state.id;
+  let closed = false;
+  const ask = h("button", { type: "submit", class: "btn primary" }, "제안 받기");
+  const dialog = openDialog({
+    title: "AI로 정리하기",
+    body: [
+      h("p", null, how.intro),
+      h("p", null, `모델은 폴더와 옮길 ${how.noun}를 제안만 합니다. 다음 화면에서 고친 뒤 ‘적용’을 눌러야 ${how.noun}가 옮겨지고, 적용한 직후에는 되돌릴 수 있습니다.`),
+    ],
+    footer: [btn("취소", () => dialog.close()), ask],
+    onClose: () => { closed = true; },
+    onSubmit: () => {
+      busy(ask, () => how.propose()).then((proposal) => {
+        if (closed || project !== app.state.id) return;
+        review(app, how, proposal);
+      }, dialog.setError);
+    },
+  });
+}
+
+function review(app, how, proposal) {
+  if (!proposal.folders.length) {
+    const dialog = openDialog({ title: "AI로 정리하기",
+      body: h("p", null, `모델이 옮길 만한 묶음을 찾지 못했습니다. ${how.noun}가 더 쌓인 뒤 다시 해 보세요.`),
+      footer: [btn("닫기", () => dialog.close(), { kind: "primary" })] });
+    return;
+  }
+  const groups = proposal.folders.map((g) => ({ existing: g.existing, name: g.name, input: null }));
+  const items = proposal.folders.flatMap((g, at) => g.chats.map((c) => ({ ...c, group: at, on: true })));
+  const ok = h("button", { type: "submit", class: "btn primary" }, "적용");
+  const list = h("div", { class: "org-groups" });
+  const note = h("p", { class: "org-note" });
+
+  const count = () => items.filter((i) => i.on).length;
+  const tally = () => {
+    ok.textContent = `적용 (${how.noun} ${count()}개)`;
+    ok.disabled = count() === 0;
+    note.textContent = `${how.noun} ${proposal.total}개를 살펴 ${proposal.moves}개의 이동을 제안했습니다.`;
+    for (const [at, group] of groups.entries()) {
+      const n = items.filter((i) => i.on && i.group === at).length;
+      group.count.textContent = `${n}개`;
+    }
+  };
+  const label = (at) => (groups[at].existing ? groups[at].name : groups[at].input?.value.trim() || groups[at].name);
+  const relabel = () => {
+    for (const option of list.querySelectorAll("option")) option.textContent = label(Number(option.value));
+  };
+
+  const chatRow = (item) => {
+    const box = h("input", { type: "checkbox", checked: item.on, "aria-label": `${item.title} 옮기기`,
+      onchange: () => { item.on = box.checked; tally(); } });
+    const pick = h("select", { class: "org-to", "aria-label": `${item.title} 폴더`, "data-id": item.id,
+      onchange: () => { item.group = Number(pick.value); draw(); list.querySelector(`select[data-id="${item.id}"]`)?.focus(); } },
+    groups.map((_, at) => h("option", { value: String(at), selected: at === item.group }, label(at))));
+    return h("li", { class: "org-chat" },
+      h("label", { class: "org-main" }, box, icon("chat"),
+        h("span", { class: "org-text" }, h("span", { class: "org-title" }, item.title),
+          item.first && h("span", { class: "org-first" }, item.first))),
+      pick);
+  };
+
+  const draw = () => {
+    list.replaceChildren(...groups.map((group, at) => {
+      if (!group.input) {
+        group.input = group.existing ? null : h("input", { type: "text", class: "org-name", maxlength: String(MAX_NAME),
+          value: group.name, autocomplete: "off", spellcheck: "false", "aria-label": "폴더 이름", oninput: relabel });
+        group.count = h("span", { class: "org-n" });
+      }
+      const mine = items.filter((i) => i.group === at);
+      return h("section", { class: "org-group" },
+        h("div", { class: "org-head" }, icon("folder"),
+          group.input || h("span", { class: "org-name org-existing" }, group.name),
+          group.existing ? h("span", { class: "ex-here" }, "기존 폴더") : h("span", { class: "ex-here" }, "새 폴더"),
+          group.count),
+        mine.length ? h("ul", { class: "org-chats" }, mine.map(chatRow)) : h("p", { class: "org-empty" }, "대화가 없으면 폴더를 만들지 않습니다."));
+    }));
+    tally();
+  };
+  draw();
+
+  const dialog = openDialog({
+    title: "AI가 제안한 정리",
+    wide: true,
+    body: [h("p", { class: "org-lead" }, `아래는 제안일 뿐 아직 아무것도 옮기지 않았습니다. 폴더 이름을 고치고, 옮기지 않을 ${how.noun}는 체크를 끄고, 다른 폴더로 보낼 ${how.noun}는 오른쪽에서 고르세요.`),
+      note, list],
+    footer: [btn("취소", () => dialog.close()), ok],
+    onSubmit: () => {
+      const plan = [];
+      for (const [at, group] of groups.entries()) {
+        const chats = items.filter((i) => i.on && i.group === at).map((i) => i.id);
+        if (!chats.length) continue;
+        const name = group.existing ? group.name : group.input.value.trim();
+        if (!group.existing && (!name || [...name].length > MAX_NAME)) {
+          group.input.setAttribute("aria-invalid", "true");
+          group.input.focus();
+          dialog.setError(`폴더 이름은 1~${MAX_NAME}자여야 합니다.`);
+          return;
+        }
+        plan.push({ name, existing: group.existing, chats });
+      }
+      busy(ok, () => how.apply(plan)).then((done) => {
+        dialog.close();
+        toast(`${how.noun} ${how.count(done)}개를 정리했습니다.`, { ms: 9000, action: { label: "되돌리기", onclick: () => how.undo(done) } });
+      }, dialog.setError);
+    },
+  });
+}
+
+// Every conversation back where it was; the folders this made are removed when they are empty again.
+async function undo(app, base, done) {
+  const back = new Map();
+  for (const [id, parent] of Object.entries(done.moved)) {
+    if (!back.has(parent)) back.set(parent, []);
+    back.get(parent).push(id);
+  }
+  try {
+    await app.mutateChats(async () => {
+      for (const [parent, ids] of back) await app.api(`${base}/chats/bulk`, "POST", { ids, parent });
+      if (done.created.length) await app.api(`${base}/chats/bulk-delete`, "POST", { ids: done.created });
+    });
+    toast("정리하기 전으로 되돌렸습니다.");
+  } catch (error) {
+    toast(error.message || String(error));
+  }
+}

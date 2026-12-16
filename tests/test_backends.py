@@ -248,15 +248,17 @@ def test_proof_failures_refuse(fake_cli, no_leftovers, shop, mode, expected, hin
         assert fake_cli.runs() == []  # nothing was sent to the model
     fake_cli.mode("ok")
     backends.forget()
-    with pytest.raises(backends.BackendError, match="연결 테스트를 통과해야"):
-        ask(shop)
+    assert ask(shop).text  # 0.8.3: no test in front of questions; for OpenCode a failed check only warns
+    if mode != "v1":  # an old OpenCode has no key to keep a result under
+        assert backends.current()[2]["warning"].startswith("연결 확인에 실패했습니다")
 
 
 def test_a_failed_retest_withdraws_the_pass(fake_cli):
     assert prove()["ok"]
     fake_cli.mode("leaky-mcp")
     assert not prove()["ok"]
-    assert backends.current()[2]["reason"] == backends.NO_PROOF
+    state = backends.current()[2]
+    assert state["ready"] and state["proof"] == "failed" and "P2 " in state["warning"]
 
 
 def test_dot_directories_are_not_a_violation(fake_cli):
@@ -269,9 +271,12 @@ def test_a_proof_belongs_to_model_and_executable(fake_cli):
     assert prove()["ok"]
     settings = backends.load_settings()[0]
     assert backends.status_of(settings, chosen())["ready"]
-    assert not backends.status_of(settings, chosen("corp/llm-b"))["ready"]
+    assert backends.status_of(settings, chosen("corp/llm-b"))["proof"] == "skipped"  # usable all the same
     fake_cli.path.write_text(fake_cli.path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    assert backends.status_of(settings, chosen())["reason"] == backends.NO_PROOF
+    assert backends.status_of(settings, chosen())["proof"] == "ok"  # the same program: the same key (0.8.3)
+    fake_cli.monkeypatch.setenv("FAKE_VERSION", "2.4.0")
+    backends.forget()
+    assert backends.status_of(settings, chosen())["proof"] == "skipped"  # another version: checked again
 
 
 def test_ask(fake_cli, shop, no_leftovers):
@@ -331,7 +336,7 @@ def test_a_violation_while_asking_revokes_the_proof(fake_cli, shop, no_leftovers
         ask(shop)
     assert str(caught.value) == message and time.monotonic() - started < 30
     assert backends.latest_proof(backends.load_settings()[0], prove_key())["failed"] == ["P4"]
-    assert not backends.current()[2]["ready"]
+    assert backends.current()[2]["proof"] == "failed"  # OpenCode: a warning; an app connection stops
 
 
 def prove_key():
@@ -360,8 +365,6 @@ def test_an_executable_that_cannot_start(fake_cli, shop, monkeypatch):
 
 def test_analyst_and_eval_use_the_cli(fake_cli, shop, monkeypatch, capsys):
     monkeypatch.setattr(agent, "run_loop", None)  # falling back to the API would fail loudly
-    with pytest.raises(SystemExit, match="연결 테스트를 통과해야"):
-        asyncio.run(agent.analyst(shop, ["?"], lambda *_: None))
     assert prove()["ok"]
     got = []
     asyncio.run(agent.analyst(shop, ["?"], lambda _, a: got.append(a)))
@@ -589,7 +592,7 @@ def test_the_users_own_config_variable_is_kept(fake_cli, shop, monkeypatch, tmp_
     own.write_text("{}", encoding="utf-8")
     assert prove()["ok"]
     monkeypatch.setenv("OPENCODE_CONFIG", str(own))
-    assert backends.current()[2]["reason"] == backends.NO_PROOF  # the layer reaches it another way: test again
+    assert backends.current()[2]["proof"] == "skipped"  # the layer reaches it another way: checked again
     assert prove()["ok"]
     ask(shop)
     assert [run["config"] for run in fake_cli.runs()[1:]] == [str(own)] * 2
@@ -945,9 +948,8 @@ def test_the_run_string_and_the_unchanged_question():
 def test_a_question_without_a_level_is_what_it_was(fake_cli, shop):
     """Pins the run arguments and the proof key of a question nobody chose a level for."""
     det = backends.detect(cli_opencode)
-    stat = os.stat(det["path"])
     for model in (None, "corp/llm-a"):
-        parts = [det["path"], stat.st_size, stat.st_mtime_ns, det["version"], cli_opencode.layer(["<mcp>"], []),
+        parts = [det["path"], det["version"], cli_opencode.layer(["<mcp>"], []),
                  cli_opencode.run_args(model, "<prompt>", "<url>"), model or "",
                  bool(cli_opencode.layer_env(Path("run")))]
         legacy = hashlib_sha(parts)
@@ -1016,7 +1018,8 @@ def test_the_catalog_falls_back_to_the_plain_list(fake_cli, monkeypatch, kind):
     found = read_catalog()
     assert found["supported"] and found["variants_known"] is False and found["error"] == backends.IDS_ONLY
     assert found["models"] == [{"id": i, "name": i, "tools": None, "variants": None, "proven": False,
-                                "text_mode": False} for i in ("corp/llm-a", "corp/llm-b")]
+                                "text_mode": False, "failed": None, "tested_at": None, "tested_version": None}
+                               for i in ("corp/llm-a", "corp/llm-b")]
     assert found["default"]["resolved"] is None
 
 

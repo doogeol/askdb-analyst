@@ -138,7 +138,7 @@ export function init(given) {
   requestButton = btn("변경 요청", () => showRequests(null), { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-requests" } });
   requestButton.hidden = true;
   side = h("aside", { class: "wk-side", "aria-label": "문서 목록" },
-    search, filterSeg, adds, h("div", { class: "wk-sidetools" }, dueButton,
+    search, filterSeg, adds, tree.bar, h("div", { class: "wk-sidetools" }, dueButton,
       btn("링크 그래프", () => showGraph(null), { kind: "quiet small", attrs: { "data-key": "wk-graph" } }), requestButton), card, list);
   col = h("div", { class: "wk-page" });
   info = createInfo({ setProps, go: (path) => go(path), close: () => closeInfo(true), history: () => openHistory(),
