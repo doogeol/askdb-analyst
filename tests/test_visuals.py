@@ -17,7 +17,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from askdb import agent, backends, chart, chats, diagram_svg, visuals, web
+from askdb import agent, backends, chart, chats, diagram_svg, koguard, visuals, web
 from askdb.config import Project
 from test_chat_diagram import ENGINE, needs_js
 from test_show import CHOICE, MODES, asked, client, fresh, scope_project  # noqa: F401 (scope_project is a fixture)
@@ -147,6 +147,7 @@ def test_a_conversation_remembers_its_own_level(tmp_path):
 def test_with_always_the_note_is_the_only_addition(fake_cli, scope_project, tmp_path, monkeypatch, mode, golden):
     monkeypatch.setenv("ASKDB_CITE", "0")
     monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # the data's map (0.8.5) has its own test in test_show
+    koguard.save_settings({"language": "any"})  # and the language rule (제한 없음)
     backends.update_settings({"followups": False})  # the default level: 항상
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
@@ -344,7 +345,7 @@ def test_the_page_has_the_setting_the_chip_the_chart_and_the_note():
             ("ask.js", "settings.js", "basis.js", "wikidiagram.js", "visuals.js", "chat.css")}
     ask, settings = read["ask.js"], read["settings.js"]
     assert 'import * as visuals from "./visuals.js";' in ask
-    assert "models.row.prepend(clip, photo, scopeButton, modeButton, visualButton);" in ask
+    assert "models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);" in ask
     assert '"PATCH", { visuals: value }' in ask and '"PATCH", { visuals: level }' in ask
     assert "다이어그램을 그리지 못했습니다 (형식 오류)" in ask and '"다시 그리기"' in ask
     assert "result && !single && autoChartNode(entry, result)" in ask and "visuals.AUTO_FOLD_ROWS" in ask

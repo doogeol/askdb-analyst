@@ -32,7 +32,7 @@ from pathlib import Path
 import anthropic
 import duckdb
 
-from . import scoped, timing
+from . import ext_runtime, scoped, timing
 from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, netconf, osdep, shellfind, textmode, vault, visuals, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
@@ -102,7 +102,7 @@ def defaults() -> dict:
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
             "answer_limit": None, "length": longctx.load(None), "context_windows": {},
-            "live_ceiling": dict(LIVE_CEILING)}
+            "live_ceiling": dict(LIVE_CEILING), "chat_mode": "data"}
 
 
 ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히 (chats.ANSWER_MODES)
@@ -221,6 +221,13 @@ def check_followups(value) -> bool:
     raise ValueError("후속 질문 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
 
 
+def check_chat_mode(value) -> str:
+    """설정 › 답변 › 새 대화 › 기본 모드: the mode of a new conversation (plainchat). 자료 질문 unless chosen."""
+    if value in ("data", "plain"):
+        return value
+    raise ValueError("대화의 기본 모드는 '자료 질문'(data) 또는 '일반 대화'(plain)여야 합니다.")
+
+
 def check_wiki(value) -> dict:
     """The person's name, the default owner of a note (design wiki more §4)."""
     name = value.get("me", "") if isinstance(value, dict) else None
@@ -303,6 +310,7 @@ def validate(data: dict) -> dict:
     out["context_windows"] = ctxwindow.check(data.get("context_windows", {}))
     out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))
     connections.finish(data, out)
+    out["chat_mode"] = check_chat_mode(data.get("chat_mode", "data"))
     return out
 
 
@@ -378,6 +386,8 @@ def load_settings() -> tuple[dict, str | None]:
     with contextlib.suppress(ValueError):
         out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))  # damaged: the highest allowed
     connections.finish(data, out, strict=False)
+    with contextlib.suppress(ValueError):
+        out["chat_mode"] = check_chat_mode(data.get("chat_mode", "data"))  # before 일반 대화: none, i.e. 자료 질문
     return out, None
 
 
@@ -491,6 +501,8 @@ def _update_settings(changes: dict) -> None:
         merged["context_windows"] = ctxwindow.update(settings.get("context_windows"), changes["context_windows"])
     if "live_ceiling" in changes:
         merged["live_ceiling"] = changes["live_ceiling"]
+    if "chat_mode" in changes:
+        merged["chat_mode"] = changes["chat_mode"]
     save_settings(validate(merged))
 
 
@@ -1467,7 +1479,7 @@ async def overview(refresh: bool = False) -> dict:
     offered = [name for name in BACKENDS if name not in apps.ADAPTERS  # an untouched app has no section here either
                or apps.unavailable() is None and settings[name] != apps.defaults()]
     return {"settings": {"backend": settings["backend"], **{name: settings[name] for name in offered},
-                         "cite": settings["cite"], "followups": settings["followups"],
+                         "cite": settings["cite"], "followups": settings["followups"], "chat_mode": settings["chat_mode"],
                          "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"],
                          "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
                          "answer_limit": settings["answer_limit"],
@@ -2111,7 +2123,7 @@ def live_args() -> list[str]:
     from . import live
 
     names = live.ALLOWED.get()
-    return ["--live", *(names or [])]
+    return ["--live", *(names or []), *(live.research_args() if names else [])]
 
 
 def mcp_command(project_root: Path, trace: Path, hello: bool = False) -> list[str]:
@@ -2120,7 +2132,9 @@ def mcp_command(project_root: Path, trace: Path, hello: bool = False) -> list[st
     budget = BUDGET.get()
     tools = budget[1] if budget and budget[1] != MAX_TOOL_CALLS else None
     return [*osdep.self_command(), "mcp", str(project_root), "--trace", str(trace),
-            *(["--hello"] if hello else []), *scoped.mcp_args(), *live_args(),
+            *(["--hello"] if hello else []), *scoped.mcp_args(),
+            # 일반 대화: no live web and no external tool
+            *([] if scoped.PLAIN.get() else [*live_args(), *ext_runtime.mcp_args()]),
             *(["--budget", str(tools)] if tools else [])]
 
 
@@ -2313,6 +2327,8 @@ class Session:
         self.on_activity = None  # told of every sign of life of a run (an output line, a trace line)
         self.max_turns: int | None = None  # model steps a run may take (counted only when the program prints them)
         self.max_tools: int | None = None  # tool calls past which askdb ends a run that ignores the refusals
+        # A question of 일반 대화: its server offers no tool, so ANY tool call, askdb's included, stops the run.
+        self.plain = scoped.PLAIN.get()
 
     async def open(self) -> None:
         """What all runs of this session share."""
@@ -2540,7 +2556,7 @@ class CliSession(Session):
             if "tool" in event or "text" in event:
                 run.failed = False
             if "tool" in event:
-                if adapter.TOOL.match(event["tool"]):
+                if adapter.TOOL.match(event["tool"]) and not self.plain:
                     run.tool_events += 1
                 elif run.violation is None:
                     run.violation = f"허용되지 않은 도구({event['tool'][:60]})"
@@ -2617,12 +2633,13 @@ class OneShotSession(Session):
             event = adapter.parse_event(line) or {}
             if "init" in event:
                 run.init = event["init"]
-                extra, run.missing = adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)))
+                extra, run.missing = adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)),
+                                                        plain=self.plain)
                 self.missing = bool(run.missing)
                 if extra:
                     forbid(extra[0])
             for name in event.get("tools", ()):
-                if adapter.TOOL.match(name):
+                if adapter.TOOL.match(name) and not self.plain:
                     run.tool_events += 1
                 elif name not in adapter.HARMLESS:
                     forbid(f"허용되지 않은 도구({name[:60]})")
@@ -3098,6 +3115,96 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
     if problem:
         raise BackendError(problem)
     answer.backend, answer.model, answer.effort = label, run.model_seen or model_label, choice.variant
+    history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
+    return answer
+
+
+PLAIN_TOOL_USED = "일반 대화의 실행이 도구를 쓰려고 해서 중단했습니다."
+
+
+async def ask_plain(project, question: str, history: list, choice: Choice, on_phase=None, *,
+                    notes: list[str] | None = None, images: list | None = None,
+                    on_activity=None) -> agent.Answer:
+    """One question of 일반 대화 through a CLI or app connection (design-plain-chat §3). The run is the one of a
+    question, with every guard of it (the connection's state and consent, the restriction layer, the watch of
+    each output line, the work folder), and in addition: its tool server is started with `--plain` and offers
+    NO tool, over an empty warehouse; the program is launched with askdb's tools disabled too (cli_claude,
+    cli_codex, cli_opencode read `--plain`); any tool call stops it. The answer is the model's text: no
+    `report`, no schema read, one turn. `history` holds (question, digest) pairs and is extended."""
+    from . import live
+
+    app = choice.backend in apps.ADAPTERS
+
+    def phase(*args) -> None:
+        if on_phase:
+            on_phase(*args)
+
+    phase("starting")
+    det = None
+    if app:  # before the plain context: the check of an app's offered tools looks at askdb's usual ones
+        det = await ready_app(choice)
+    settings, file_error = load_settings()
+    state = status_of(settings, choice, file_error)
+    if not state["ready"]:
+        raise BackendError(state["reason"])
+    adapter, (label, model_label) = BACKENDS[choice.backend], labels(choice, settings)
+    if not app:
+        det = detect(adapter)
+    key = key_of(choice, settings, det)
+    if images and not app:  # as `ask_cli`: checked again as it will run
+        checked = choice.model or (cached_default(det["path"]) if choice.backend == cli_opencode.NAME else None)
+        if not checked:
+            raise BackendError(NO_IMAGES_NO_MODEL)
+        cat = await asyncio.to_thread(cached_catalog, settings) if choice.backend == cli_opencode.NAME else None
+        support = image_support(settings, Choice(choice.backend, checked, choice.source, choice.variant), cat)
+        if not support["ok"]:
+            raise BackendError(support["reason"])
+    earlier = "".join(f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
+                      for asked, told in zip(history[::2], history[1::2]))
+    before = "\n\n".join(part for part in (*(notes or []), agent.picture_note(images)) if part)
+    prompt = agent.PLAIN_CLI + earlier + (f"\n\n{before}" if before else "") + f"\n\n질문: {question}"
+    empty = await asyncio.to_thread(scoped.no_data, project)
+    tokens = (scoped.PLAIN.set(True), scoped.FILE.set(empty), live.ALLOWED.set(None))
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            with explained(label):
+                model = None if app else run_model(choice, cached_default(det["path"]))
+                if images and not app and model is None:
+                    model = cached_default(det["path"])
+                session = await stack.enter_async_context(
+                    app_session(choice, det, project.root) if app else
+                    CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
+                session.pictures = list(images or [])
+                session.on_activity = on_activity
+                if app:
+                    session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model", 1))
+            limit = time_limit()
+            deadline = asyncio.get_running_loop().time() + limit if limit else None
+            phase("model", agent.PLAIN_TURNS)
+            with explained(label):
+                run = await session.run(prompt, None, deadline)
+    finally:
+        for var, token in zip((scoped.PLAIN, scoped.FILE, live.ALLOWED), tokens):
+            var.reset(token)
+    check_violation(run, label, key)
+    if run.report is not None or run.queries or run.tool_events or run.web:  # nothing to call: never expected
+        raise Violation(PLAIN_TOOL_USED)
+    if run.timed_out:
+        raise BackendError(late(label))
+    if app:
+        announced = run.init is not None and not run.missing if adapter.INIT else run.listed
+        text = textmode.THOUGHTS.sub("", run.final or run.text).strip()
+        if not (announced and (run.done or run.cut) and text):
+            raise app_failure(adapter, run)
+    else:
+        text = textmode.THOUGHTS.sub("", run.text).strip()
+        if not text or (not run.cut and (run.error or run.code not in (0, None))):
+            raise no_answer(run, label)
+    phase("finishing")
+    if run.cut:
+        text += agent.PLAIN_CUT
+    seen = run.model_seen and run.model_seen.removeprefix(direct.PROVIDER + "/")
+    answer = agent.Answer(text=text, backend=label, model=seen or model_label, effort=choice.variant)
     history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
     return answer
 

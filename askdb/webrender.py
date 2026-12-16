@@ -43,6 +43,7 @@ from . import __version__, osdep, website
 ENV = "ASKDB_BROWSER_BIN"
 PAGE_TIME = 20.0  # seconds: the hard limit of one page, browser start included
 START_TIME = 10.0  # seconds for the browser to answer at all
+DUMP_GRACE = 2.0  # seconds a `--dump-dom` browser has to close its output once the whole DOM came
 WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 5000, 1000, 20000  # ms the page may take to settle after loading
 QUIET = 0.6  # seconds without requests or DOM changes that count as "drawn"
 MAX_HTML = website.MAX_BODY  # characters of the serialised DOM
@@ -1125,18 +1126,27 @@ def _dump(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: fl
     out = bytearray()
     try:
         stream = run.proc.stdout
-        done = threading.Event()
+        done, whole = threading.Event(), threading.Event()
 
         def drain():
             with contextlib.suppress(OSError, ValueError):
                 while chunk := stream.read1(1 << 16):
                     out.extend(chunk)
+                    if out[-64:].rstrip().lower().endswith(b"</html>"):
+                        whole.set()
                     if len(out) > MAX_HTML * 4:
                         break
             done.set()
 
         threading.Thread(target=drain, daemon=True).start()
-        if not done.wait(max(deadline - time.monotonic(), 0.1)):
+        # The DOM is printed in one piece at the end. A browser whose helper processes still hold the pipe (seen
+        # on Windows) does not close it at once: a whole document is taken after a short grace, not timed out.
+        while not done.is_set() and time.monotonic() < deadline:
+            if whole.is_set():
+                done.wait(min(DUMP_GRACE, max(deadline - time.monotonic(), 0.0)))
+                break
+            done.wait(min(0.1, max(deadline - time.monotonic(), 0.0)))
+        if not (done.is_set() or whole.is_set()):
             raise RenderError("시간 초과: 페이지의 스크립트가 제한 시간 안에 끝나지 않습니다")
         why = "" if out.strip() else run.why()
     finally:

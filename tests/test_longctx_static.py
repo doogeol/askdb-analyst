@@ -39,7 +39,7 @@ def test_compaction_marker_and_answer_facts():
     assert "답이 길어 ${num(entry.continued)}번 이어서 썼습니다" in ask
     assert "설정한 길이 제한 ${num(entry.length_cut)}자 적용" in ask
     css = read("chat.css")
-    assert ".turn-compacted" in css and ".composer>.composer-usage{grid-row:11}" in css
+    assert ".turn-compacted" in css and ".composer>.composer-usage{grid-row:12}" in css
 
 
 def test_context_gauge_follows_the_chat():

@@ -54,7 +54,11 @@ async def work(prompt, config):
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            await session.list_tools()
+            listed = await session.list_tools()
+            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+                log(plain_tools=[tool.name for tool in listed.tools], enabled=config.get("mcp_servers.askdb.enabled_tools"))
+                item("agent_message", text="일반 답입니다.")
+                return
 
             async def call(name, **args):
                 if MODE != "silent-events":

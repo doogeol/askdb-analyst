@@ -347,7 +347,8 @@ async function loadChats() {
 
   const before = state.chats;
   const next = { rev: data.rev, nodes: data.nodes || before?.nodes || [], running: data.running,
-    busy: data.busy, max_asks: data.max_asks };
+    busy: data.busy, max_asks: data.max_asks,
+    default_mode: data.default_mode === "plain" ? "plain" : "data" };  // the mode a new conversation starts in
   const same = before && JSON.stringify([before.rev, before.running, before.busy])
     === JSON.stringify([next.rev, next.running, next.busy]);
   state.chats = next;

@@ -350,9 +350,15 @@ def test_thumbnails_only_has_no_original(api, workspace):
 def test_plain_chat_has_no_strip(api, workspace):
     with client(workspace) as c:
         cid = new_chat(c)
-        entry = ask(c, cid, "부팅 순서도", mode="plain")
-        assert "related" not in entry
+        made = c.patch(f"{CHATS}/{cid}", json={"mode": "plain"}, headers={"Origin": str(c.base_url)})
+        assert made.status_code == 200, made.text
+        entry = ask(c, cid, "부팅 순서도")
+        assert entry["mode"] == "plain" and "related" not in entry
         assert relpics.NOTE not in json.dumps(api.seen, ensure_ascii=False)
+    # also a plain conversation that looks data up: the conversation's mark is what the hook reads
+    project = project_of(workspace)
+    got = relpics.extra_hook(project, None, {"mode": "plain", "search": True}, {"question": "부팅 순서도"})
+    assert got == ([], None, {"relpics": "off"})
 
 
 # --- hand-off ----------------------------------------------------------------------------------------

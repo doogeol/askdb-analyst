@@ -18,7 +18,7 @@ import re
 import secrets
 import time
 
-from . import (agent, backends, chats, diagram, diffs, keywords, scoped, textmode, wiki, wiki_build, wiki_fs,
+from . import (agent, backends, chats, diagram, diffs, keywords, koguard, scoped, textmode, wiki, wiki_build, wiki_fs,
                wiki_limits, wiki_longgen)
 from .config import Project
 from .ingest import SECRET_PATTERNS, redact
@@ -988,6 +988,7 @@ async def propose(project: Project, choice, given: dict, on_stage=None, store=No
     refs, talks, material = await read_sources(choice, ask, asked["title"], asked["refs"], asked["chats"], stage)
     digested, chosen = bool(material and material["digested"]), bool(asked["chats"])
     sections = 0
+    sent = (was, str(snippets), str(refs), str(talks))  # what the model was shown: its names are not strays
     if mode == "edit" and len(was) > wiki_longgen.SCOPE_PART:
         reply, asked_again, sections = await edit_in_parts(choice, asked["title"], ask, was, snippets, refs, talks,
                                                            digested, chosen, stage)
@@ -996,6 +997,7 @@ async def propose(project: Project, choice, given: dict, on_stage=None, store=No
     else:
         prompt, _ = prompt_for(mode, asked["title"], ask, was, snippets, refs, talks, digested=digested,
                                chats_chosen=chosen)
+        sent = (prompt,)
         reply, asked_again = await ask_model(choice, prompt, stage)
     said = parse(reply, mode, was)
     if said["refused"]:
@@ -1009,6 +1011,10 @@ async def propose(project: Project, choice, given: dict, on_stage=None, store=No
         now = f"{now.rstrip(chr(10))}\n{fence}"
     if not now.strip():
         raise error(422, "empty", EMPTY)
+    now, checked = koguard.guard_text(now, ask, sent)  # 언어 점검: repaired before it is saved
+    notices += [{"code": "koguard", "text": checked}] if checked else []
+    if said.get("title"):
+        said["title"] = koguard.guard_text(said["title"], ask, sent)[0]
 
     title, path, patch = asked["title"], asked["path"], None
     if mode == "new":

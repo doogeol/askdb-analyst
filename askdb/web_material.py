@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, mailbox, pst, pst_open, sources, uploads, webrender
+from . import autosync, categories, files, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -104,19 +104,13 @@ def routes(ctx) -> list:
         if source.get("type") != "files":
             raise ctx.ApiError(409, TAKEN, "exists")
 
-    def attachments(project, hub, node, data):
-        """The extra hook of `attachments` (design §10): one note that says where the attached
-        files are, and the entry's list. Refuses before anything of the question is written."""
-        paths = list(dict.fromkeys(data.get("attachments") or []))
-        if not paths:
-            return [], None, {}
+    def checked_attachments(project, paths: list[str]) -> tuple[dict, set, dict, set]:
+        """(the stored files by path, documents, tables, media) of the attachments of a question. Refuses a
+        path that is not a stored attachment, or one not read yet, before anything of the question is written."""
         source = next((s for s in project.load()["sources"] if s["name"] == ATTACHMENTS), None)
         held = {}
         if source is not None and source.get("type") == "files":
             held = {file["path"]: file for file in uploads.listing(project, source)["files"]}
-        documents, tables = read_into(project, ATTACHMENTS)
-        media = media_in(project, ATTACHMENTS)
-        lines = [ATTACHED_HEAD]
         for path in paths:
             file = held.get(path)
             # A name placed in the folder by hand may hold what a stored name cannot.
@@ -125,6 +119,29 @@ def routes(ctx) -> list:
                                    "no_attachment")
             if file["state"] == "pending":
                 raise ctx.ApiError(409, f"아직 읽지 않은 첨부 파일입니다. 읽기가 끝난 뒤 보내세요: {path}", "pending")
+        documents, tables = read_into(project, ATTACHMENTS)
+        return held, documents, tables, media_in(project, ATTACHMENTS)
+
+    def plain_attachments(project, hub, node, data):
+        """The extra hook of attachments for a question of 일반 대화, which has no tool to read them: their read
+        text itself goes with the question (plainchat.attached_text: redacted, capped). Nothing else of the
+        project does."""
+        paths = list(dict.fromkeys(data.get("attachments") or []))
+        if not paths:
+            return [], None, {}
+        held, documents, tables, media = checked_attachments(project, paths)
+        return [plainchat.attached_text(project, paths, held, documents, tables, media)], None, {"attachments": paths}
+
+    def attachments(project, hub, node, data):
+        """The extra hook of `attachments` (design §10): one note that says where the attached
+        files are, and the entry's list. Refuses before anything of the question is written."""
+        paths = list(dict.fromkeys(data.get("attachments") or []))
+        if not paths:
+            return [], None, {}
+        held, documents, tables, media = checked_attachments(project, paths)
+        lines = [ATTACHED_HEAD]
+        for path in paths:
+            file = held[path]
             what = []
             if path in media:
                 what.append("사진·동영상. 내용은 읽을 수 없다. 보여 달라고 하면 show 블록의 file: 로.")
@@ -140,6 +157,9 @@ def routes(ctx) -> list:
         return ["\n".join(lines)], None, {"attachments": paths}
 
     ctx.extra_hooks.append(attachments)
+    plainchat.mark(plain_attachments)
+    if hasattr(ctx, "plain_hooks"):  # in place of `attachments` for a plain question
+        ctx.plain_hooks.append(plain_attachments)
 
     @ctx.api
     async def add_source(request):

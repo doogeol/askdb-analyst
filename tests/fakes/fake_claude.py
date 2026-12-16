@@ -88,6 +88,14 @@ async def work(prompt, config, model):
             await session.initialize()
             names = [f"mcp__askdb__{tool.name}" for tool in (await session.list_tools()).tools]
             init(names + ["EndConversation"], [{"name": "askdb", "status": "connected"}], model)
+            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+                log(plain_tools=names)
+                if MODE == "plain-tool":  # tries askdb's tool anyway
+                    say({"type": "tool_use", "id": "t", "name": "mcp__askdb__run_sql", "input": {"sql": "SELECT 1"}})
+                    await asyncio.sleep(300)
+                say({"type": "text", "text": "일반 답입니다."})
+                result("일반 답입니다.")
+                return
 
             async def call(name, **args):
                 if MODE != "silent-events":

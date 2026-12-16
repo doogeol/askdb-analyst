@@ -767,8 +767,10 @@ def extra_hook(project, hub, node, data) -> tuple[list[str], None, dict]:
     """`ctx.extra_hooks`: the note goes with a 자료 질문 on a project whose documents hold pictures, never with a
     plain chat."""
     question = data.get("question") if isinstance(data, dict) else None
-    if not isinstance(question, str) or plain_mode(data):
-        return [], None, ({"relpics": "off"} if plain_mode(data) else {})
+    # 일반 대화 is marked on the conversation (also when it looks data up); 빠른 답 comes with the request
+    plain = plain_mode(node) or plain_mode(data)
+    if not isinstance(question, str) or plain:
+        return [], None, ({"relpics": "off"} if plain else {})
     if os.environ.get("ASKDB_RELPICS", "1").strip() == "0":
         return [], None, {"relpics": "off"}
     if not has_pictures(project):

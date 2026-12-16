@@ -286,7 +286,7 @@ def test_a_restart_says_which_answers_were_cut_off(tmp_path):
 # --- 같은 질문 다시 보기 --------------------------------------------------------------------------------
 
 def test_the_same_question_is_reused_only_when_asked_and_unchanged(shop):
-    ask = NS(question="환불  금액은?", pictures=[], attachments=[], extra=None, mode="normal")
+    ask = NS(question="환불  금액은?", pictures=[], attachments=[], extra=None, mode="normal", plain=False, entry={})
     choice = chosen()
     assert web.reuse_of(shop, ask, choice, {"answer_cache": False}) is None  # off by default
     key = web.reuse_of(shop, ask, choice, {"answer_cache": True})

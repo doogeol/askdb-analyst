@@ -11,7 +11,7 @@ import duckdb
 import pytest
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, diffs, md, schema_digest, show, sources, web, web_show
+from askdb import agent, backends, diffs, koguard, md, schema_digest, show, sources, web, web_show
 from askdb.config import Project
 from askdb.model import sync
 from test_diffs import commit, fixture_git, logged, repository, write  # noqa: F401 (logged is a fixture)
@@ -516,6 +516,7 @@ MODES = [("ok", TOOL), ("text-only", TEXT)]
 def test_a_plain_question_sends_the_0_7_0_bytes(fake_cli, scope_project, tmp_path, monkeypatch, mode, golden):
     monkeypatch.setenv("ASKDB_CITE", "0")
     backends.update_settings({"followups": False, "visuals": "off"})  # like cite: its sentence (and the 시각화 note) off too
+    koguard.save_settings({"language": "any"})  # and the language rule (제한 없음)
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     with client(tmp_path / "ws") as c:
@@ -535,9 +536,26 @@ def with_map(golden: str, project) -> str:
 
 
 @pytest.mark.parametrize("mode, golden", MODES)
+def test_the_language_rule_is_the_only_difference_by_default(fake_cli, scope_project, tmp_path, monkeypatch, mode,
+                                                             golden):
+    """언어 점검: with the default 답변 언어 (한국어) the pinned note stands before the question, nothing else changes."""
+    monkeypatch.setenv("ASKDB_CITE", "0")
+    monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")
+    backends.update_settings({"followups": False, "visuals": "off"})
+    fake_cli.mode(mode)
+    assert asyncio.run(backends.prove(CHOICE))["ok"]
+    assert "qwen" not in str(CHOICE.model).lower()  # a Qwen model would also get the rule at the end
+    with client(tmp_path / "ws") as c:
+        entry, prompt = asked(c, fake_cli, {"question": QUESTION})
+    assert entry["error"] is None
+    assert prompt == fresh(golden).replace("\n\n질문:", f"\n\n{koguard.LANGUAGE_NOTE}\n\n질문:")
+
+
+@pytest.mark.parametrize("mode, golden", MODES)
 def test_a_gated_question_differs_by_the_note_alone(fake_cli, scope_project, tmp_path, monkeypatch, mode, golden):
     monkeypatch.setenv("ASKDB_CITE", "0")
     backends.update_settings({"followups": False, "visuals": "off"})  # like cite: its sentence (and the 시각화 note) off too
+    koguard.save_settings({"language": "any"})  # and the language rule (제한 없음)
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     question = f"{QUESTION} diff 해줘"

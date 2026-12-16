@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 import anthropic
 import pytest
 
-from askdb import agent, backends, chat_images, chats, cli_claude, cli_opencode, web
+from askdb import agent, backends, chat_images, chats, cli_claude, cli_opencode, koguard, web
 from askdb.config import Project
 from askdb.model import sync
 from askdb import sources
@@ -150,6 +150,7 @@ def api(monkeypatch):
 
 def test_pictures_reach_the_api_once_and_are_kept_with_the_chat(api, workspace):
     backends.update_settings({"visuals": "off"})  # the bare question, as it always was (the 시각화 note is off)
+    koguard.save_settings({"language": "any"})  # 제한 없음: no language rule, the bytes of before
     with client(workspace) as c:
         cid = new_chat(c)
         assert ask(c, cid, "글만").status_code == 202

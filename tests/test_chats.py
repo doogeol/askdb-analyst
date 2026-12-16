@@ -224,7 +224,7 @@ def test_a_damaged_index_is_rebuilt_and_kept(project, store, damage):
     assert nodes[0] == {"id": chat["id"], "type": "chat", "title": "첫 질문", "parent": None,
                         "created_at": "2026-12-01T09:00:00", "updated_at": "2026-12-02T09:00:00",
                         "pinned": False, "titled": False, "count": 2, "seen": 2, "last": None,
-                        "scope": []}
+                        "scope": [], "mode": "data", "search": False, "switches": []}
     assert (project.chats / "index.json.bad").read_bytes() == damage
     assert ChatStore(project).tree() == (rev, nodes)
 

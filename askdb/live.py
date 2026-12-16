@@ -59,9 +59,33 @@ AFTER = " 모아 둔 자료(run_sql)로 답하고, 실시간으로 읽지 못했
 NO_INVENTING = "사이트에 실제로 있는 링크만 읽을 수 있습니다. find_pages·site_search·sitemap 의 결과나 읽은 페이지의 links 를 쓰세요."
 
 
+# The 딥리서치 sub-question this run answers: (research id, its share of pages, of page requests).
+RESEARCH: contextvars.ContextVar = contextvars.ContextVar("askdb_live_research", default=None)
+
+
 def mcp_args() -> list[str]:
     names = ALLOWED.get()
-    return [] if names is None else ["--live", *names]
+    return [] if names is None else ["--live", *names, *research_args()]
+
+
+def research_args() -> list[str]:
+    found = RESEARCH.get()
+    if found is None:
+        return []
+    rid, pages, requests = found
+    return ["--live-research", rid, "--live-pages", str(pages), "--live-requests", str(requests)]
+
+
+def _research_rows(project: Project, rid: str) -> list[tuple[str, list]]:
+    """(sql, rows) of what the sub-questions of a research have already queried."""
+    from . import research
+
+    try:
+        store = research.Store(project, rid)
+        found = [store.finding(q["id"]) for q in store.plan().get("questions") or []]
+    except Exception:  # no such research: nothing to remember
+        return []
+    return [(f.get("sql") or "", (f.get("result") or {}).get("rows") or []) for f in found if f]
 
 
 def sources_of(project: Project, only: list[str] | None = None) -> list[dict]:
@@ -292,8 +316,12 @@ class _Live(website._Crawl):
 class Reader:
     """One per tool-server process. Thread-safe: `read_many` fetches several pages at once."""
 
-    def __init__(self, project: Project, names: list[str], sources: list[dict] | None = None):
+    def __init__(self, project: Project, names: list[str], sources: list[dict] | None = None,
+                 research: str | None = None, pages: int | None = None, requests: int | None = None):
+        """`research`: the values its earlier sub-questions queried are refused in searches too. `pages`,
+        `requests`: a ceiling over all sites together (a sub-question's share of the research's budget)."""
         self.project = project
+        self.most_pages, self.most_requests, self.asked = pages, requests, 0
         self.sources = sources_of(project, list(names)) if sources is None else sources
         limit = ceiling()
         self.lock = threading.RLock()
@@ -313,6 +341,9 @@ class Reader:
         self.tried: list[str] = []
         self.events: list[dict] = []  # what each call did, content-free: the tool server writes them to the trace
         self.values: set[str] = set()  # words of this question's SQL result values (site_search refuses them)
+        if research:
+            for sql, rows in _research_rows(project, research):
+                self.note_rows(sql, rows)
 
     def note_rows(self, sql: str, rows) -> None:
         """Remember the words of a SELECT's values. The data map (`agents.*`) and prose are left out."""
@@ -473,12 +504,17 @@ class Reader:
 
     def _reserve(self, site: _Site, url: str) -> None:
         with self.lock:
+            flying = sum(s.inflight for s in self.sites.values())
+            if ((self.most_pages is not None and self.pages + flying >= self.most_pages)
+                    or (self.most_requests is not None and self.asked >= self.most_requests)):
+                raise self._fail("이 조사에서 이 하위 질문 몫의 쪽수를 다 썼습니다", url, site.name)
             if site.pages + site.inflight >= site.budget["pages"]:
                 raise self._fail(f"이 질문에서 이 사이트에서 읽을 수 있는 쪽수({site.budget['pages']})를 다 썼습니다",
                                  url, site.name)
             if self._room() <= 0:
                 raise self._fail(f"이 답에 쓸 수 있는 웹 글({MAX_CONTEXT:,}자)을 다 썼습니다", url, site.name)
             site.inflight += 1
+            self.asked += 1
 
     def _load(self, site: _Site, url: str) -> dict:
         """Fetch one page (the reservation is taken); remembers a failure for a minute."""

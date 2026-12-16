@@ -15,9 +15,13 @@ import os
 import re
 from pathlib import Path
 
+from . import ext_runtime
+
 NAME = "opencode"
 MIN_MAJOR = 2
-TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$")  # askdb's tools as OpenCode reports them
+# askdb's tools as OpenCode reports them, and the external tools picked for the running question
+TOOL = ext_runtime.ToolPattern(r"^askdb[_.:/-]+(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$",
+                              r"^askdb[_.:/-]+")
 PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
 WEB = ("read_web", "read_many", "find_pages", "site_search", "sitemap")  # live reading (design-live-web §14)
 MARKS = "●○✓✗✔✘⚠*-• \t"
@@ -155,8 +159,10 @@ def layer(mcp_command: list[str], other_servers: list[str]) -> dict:
     return {"mcp": {"servers": {"askdb": {"type": "local", "command": mcp_command, "disabled": False},
                                 **{n: off for n in other_servers if n != "askdb"}}},
             # The last matching rule wins.
-            "permissions": [rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow"),
-                            *(rule(f"askdb_{name}", "allow") for name in WEB)],
+            # 일반 대화 (`--plain` in the server's command): every tool is denied, askdb's too
+            "permissions": [rule("*", "deny")] if "--plain" in mcp_command else [
+                rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow"),
+                *(rule(f"askdb_{name}", "allow") for name in (*WEB, *ext_runtime.tool_names()))],
             # Never fall back to OpenCode's own hosted models: data stays with the user's.
             "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
             "share": "disabled", "update": "disable"}

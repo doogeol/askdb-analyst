@@ -8,6 +8,7 @@ import { templateField, manageTemplates } from "./wikitemplates.js";
 import { isDue } from "./wikidue.js";
 import { openOrganize } from "./explorerai.js";
 import { attach as attachFold } from "./treefold.js";
+import * as ao from "./autoorg.js";
 
 // A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
 const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
@@ -502,6 +503,7 @@ export function createTree(host) {
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
         { label: "복사본 만들기", icon: "copy", onSelect: () => duplicate(item) },
         { label: pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => pin(p, !pinned) },
+        ...ao.itemItems("wiki", [p.path]),
         "sep",
         p.built ? (p.status === "rejected"
           ? { label: "되살리기", icon: "history", onSelect: () => host.restore(p) }
@@ -521,6 +523,7 @@ export function createTree(host) {
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
         clip.length > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => pasteInto(row) },
+        ...ao.folderItems("wiki", row.path, folderName(row.path)),
         "sep",
         { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
@@ -1379,8 +1382,11 @@ export function createTree(host) {
     { label: "최근 수정 순", radio: true, checked: sortMode === "recent", onSelect: () => setSortMode("recent") },
   ]));
   sortButton.setAttribute("aria-haspopup", "menu");
-  const organizeButton = tool("spark", "AI로 정리하기", () => organize());
-  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, fold.bar(), selectButton, organizeButton, sortButton), pickBar);
+  const organizeButton = tool("spark", "정리", () => ao.menu("wiki", organizeButton));  // the 정리 menu holds the old 'AI로 정리하기' too
+  const org = ao.attach(app, "wiki", { button: organizeButton, selected: () => picked().filter((i) => i.type === "page").map((i) => i.path),
+    refresh: async () => { await host.reload(); paint(); }, empty: () => ![...model().known].some((f) => !model().system.has(f)),
+    legacy: { label: "AI로 정리하기 (직접 고르기)", run: () => organize() } });
+  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, fold.bar(), selectButton, organizeButton, sortButton), org.slot, pickBar);
 
   function paintBar() {
     count.textContent = sel.size ? `${num(sel.size)}개 선택` : "고를 항목을 누르세요";
@@ -1421,6 +1427,11 @@ export function createTree(host) {
 
   // --- wiring -------------------------------------------------------------------------------------
 
+  ao.decorate("wiki", el, () => [...el.querySelectorAll(".wk-trow")].flatMap((node) => {
+    const row = rowOf.get(node);
+    if (!row || row.type === "trash" || row.system || (row.type === "page" && row.p.kind === "index")) return [];
+    return [{ row: node, kind: row.type === "folder" ? "folder" : "item", id: row.type === "folder" ? row.path : row.p.path, at: node.querySelector(".wk-more") }];
+  }));
   el.addEventListener("keydown", onKey);
   el.addEventListener("keydown", onUndoKey);
   el.addEventListener("click", onClick);

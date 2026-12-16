@@ -196,6 +196,35 @@ def test_no_browser_says_what_to_do(monkeypatch, tmp_path):
         webrender.render("http://site.test/", "private")
 
 
+@pytest.mark.parametrize("ending, drawn", [("</body></html>\n", True), ("<p>절반", False)])
+def test_a_dumped_page_is_taken_when_the_browser_keeps_its_output_open(monkeypatch, ending, drawn):
+    """CI on Windows: the DOM came but the pipe stayed open (helper processes) and the page timed out."""
+    reader, writer = os.pipe()
+
+    class Held:  # a browser that printed its DOM and then did not close its output
+        def __init__(self, *args):
+            os.write(writer, f"<html><body><p>그려진 문서</p>{ending}".encode())
+            self.proc = type("P", (), {"stdout": os.fdopen(reader, "rb")})()
+
+        def why(self):
+            return ""
+
+        def close(self):
+            os.close(writer)
+            self.proc.stdout.close()
+
+    monkeypatch.setattr(webrender, "Run", Held)
+    plan = webrender.Plan(("http", "site.test", 80))
+    began = time.monotonic()
+    call = lambda: webrender._dump(webrender.Browser("x", "edge"), plan, "http://site.test/", 1000,  # noqa: E731
+                                   time.monotonic() + 5)
+    if drawn:
+        assert "그려진 문서" in call().html and time.monotonic() - began < 4
+    else:
+        with pytest.raises(webrender.RenderError, match="시간 초과"):
+            call()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a shell script stands in for the browser")
 @pytest.mark.parametrize("transport", ["pipe", "port", "dump"])
 def test_a_browser_that_cannot_start_says_why(net, scratch, monkeypatch, transport):

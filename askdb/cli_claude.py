@@ -17,7 +17,7 @@ import os
 import re
 from pathlib import Path
 
-from . import osdep
+from . import ext_runtime, osdep
 
 NAME = "claude_code"  # the settings key
 COMMAND = "claude"
@@ -31,7 +31,9 @@ INIT = True  # the run announces its tools
 UNPROVEN = None  # a run says which tools it has, and anything else than askdb's stops it
 TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
          "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap")
-TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$")
+PLAIN_FLAG = "--plain"  # in the tool server's command: a question of 일반 대화, whose server offers no tool
+TOOL = ext_runtime.ToolPattern(r"^mcp__askdb__(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$",
+                              r"^mcp__askdb__")  # + the question's external tools
 HARMLESS = frozenset({"EndConversation"})  # ends the conversation; stays listed beside tool servers
 # A credential or destination put in by the environment is not "the person's own sign-in" (design §12.2).
 BANNED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
@@ -118,14 +120,21 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
     """(arguments, files to write first, environment to add) of one run. The command line holds no user
     text and no JSON: the tool server is named in a file of the run folder."""
     config = run_dir / "mcp.json"
+    # 일반 대화: nothing is allowed at all (no --allowedTools); every built-in tool stays off and disallowed.
+    allowed = [] if PLAIN_FLAG in mcp_command else ["--allowedTools", *TOOLS, *ext_tools()]
     argv = ["-p", "--output-format", "stream-json", "--verbose",
             "--restricted", "--strict-mcp-config", "--mcp-config", str(config),
-            "--tools", "", "--disallowedTools", *BUILT_IN, "--allowedTools", *TOOLS,
+            "--tools", "", "--disallowedTools", *BUILT_IN, *allowed,
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--disable-slash-commands", "--no-session-persistence",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
     servers = {"mcpServers": {"askdb": {"command": mcp_command[0], "args": mcp_command[1:]}}}
     return argv, {config: json.dumps(servers)}, dict(ENV)
+
+
+def ext_tools() -> list[str]:
+    """The external tools of the running question (ext_runtime), as this program names them."""
+    return [f"mcp__askdb__{name}" for name in ext_runtime.tool_names()]
 
 
 def picture_input(prompt: str, pictures: list) -> tuple[list[str], str]:
@@ -196,14 +205,17 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict, company_env: bool = False) -> tuple[list[str], list[str]]:
+def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tuple[list[str], list[str]]:
     """(what is there that may not be, what of askdb's is not there) of the announced run. With the company
-    environment the person agreed to, a key from it is expected: what the run reports is recorded instead."""
+    environment the person agreed to, a key from it is expected: what the run reports is recorded instead.
+    `plain` (일반 대화): no tool may be there, askdb's own included; only askdb's server must be connected."""
+    expected = () if plain else TOOLS
+    picked = () if plain else ext_tools()  # the external tools picked for this question: may be there
     tools, servers, plugins = init.get("tools"), init.get("mcp_servers"), init.get("plugins")
     if not (isinstance(tools, list) and all(isinstance(t, str) for t in tools) and isinstance(plugins, list)
             and isinstance(servers, list) and all(isinstance(s, dict) for s in servers)):
         return ["도구 목록을 읽을 수 없는 실행"], []
-    found = [f"허용되지 않은 도구({t[:60]})" for t in tools if t not in TOOLS and t not in HARMLESS]
+    found = [f"허용되지 않은 도구({t[:60]})" for t in tools if t not in expected and t not in picked and t not in HARMLESS]
     found += [f"다른 도구 서버({str(s.get('name'))[:60]})" for s in servers if s.get("name") != "askdb"]
     found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
     if init.get("permissionMode") not in (None, "dontAsk"):
@@ -212,7 +224,7 @@ def check_init(init: dict, company_env: bool = False) -> tuple[list[str], list[s
         found.append(f"API 키로 실행됨({str(init['apiKeySource'])[:40]})")
     connected = any(s.get("name") == "askdb" and s.get("status") == "connected" for s in servers)
     missing = [] if connected else ["askdb"]
-    missing += [t for t in TOOLS if t not in tools]
+    missing += [t for t in expected if t not in tools]
     return found, missing
 
 

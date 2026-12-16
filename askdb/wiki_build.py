@@ -24,7 +24,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import app_usage, apps, backends, model, wiki
+from . import app_usage, apps, backends, koguard, model, wiki
 from .config import Project
 from .db import LOCKED
 
@@ -458,8 +458,9 @@ async def read_parts(project, calls: Calls, needed: list[dict], result: dict, ti
         if cached_notes(project, part) is not None:  # the same text twice
             counts["cached"] += 1
             continue
-        reply = await calls.call(extract_prompt(part, titles))
-        notes = None if reply is None else parse_notes(reply)
+        asked = extract_prompt(part, titles)
+        reply = await calls.call(asked)
+        notes = None if reply is None else parse_notes(koguard.guard_text(reply, evidence=(asked,))[0])
         if notes is None or not (notes["summary"] or notes["items"]):
             counts["failed"] += 1
             continue

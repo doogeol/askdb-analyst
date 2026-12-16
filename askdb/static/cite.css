@@ -129,3 +129,10 @@ dialog#dlg.dc-wide{width:min(1040px,calc(100% - 32px))}
 .dc-tname{flex:1 1 240px;min-width:0;font-weight:600;overflow-wrap:anywhere}
 .src-docbar{margin-bottom:var(--sp-3)}
 @media (max-width:560px){.dc-grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}.dc-filters select{flex:1}}
+/* 언어 점검 (koguard.js): the notice in the 근거 panel, the model's original behind 원문 보기 */
+.kg-notice{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.kg-notice-text{margin:0;font:var(--f-ui);color:var(--ink2)}
+.kg-original{margin:0;max-height:320px;overflow:auto;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--bg-sunken);font:var(--f-code);white-space:pre-wrap;overflow-wrap:anywhere}
+.kg-set{margin-top:var(--sp-3)}
+.kg-set>h3{margin:0}
+.kg-status:empty{display:none}

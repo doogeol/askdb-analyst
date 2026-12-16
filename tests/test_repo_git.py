@@ -709,7 +709,8 @@ def test_a_garbled_cat_file_stream_is_an_error(tmp_path, monkeypatch):
 
 
 def test_the_readme_lists_exactly_the_commands_askdb_may_run():
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text("utf-8")
-    line = next(l for l in readme.splitlines() if l.startswith("askdb 가 실행하는 git 명령은"))
+    # The list moved from README.md to the guide in the docs refactor.
+    readme = (Path(__file__).resolve().parent.parent / "docs" / "guide" / "자료-추가와-동기화.md").read_text("utf-8")
+    line = next(l for l in readme.splitlines() if l.startswith("- askdb가 실행하는 git 명령은"))
     assert set(re.findall(r"`([a-z-]+)`", line)) == set(sources.READ_ONLY)
     assert "ls-tree" in readme and "cat-file" in readme

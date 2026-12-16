@@ -133,6 +133,8 @@
 .set-card{--pad-x:var(--sp-6);--pad-y:var(--sp-5);display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--pad-y) var(--pad-x);min-width:0}
 .set-card>:empty{display:none}
 .set-card>.switch+.help{margin-top:calc(-1 * var(--sp-2))}
+/* a named group inside one card (답변 › 대화) */
+.set-card>.set-group{margin-top:var(--sp-2);padding-top:var(--sp-4);border-top:1px solid var(--line);font:var(--f-title)}
 .set-licence{max-height:16rem;overflow:auto;margin:var(--sp-2) 0 0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-1);font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .set-card .stack{gap:var(--sp-4)}
 .set-card .notes{display:flex;flex-direction:column;gap:var(--sp-1)}
@@ -146,8 +148,8 @@
 .set-main>.pagehead{margin-bottom:calc(-1 * var(--sp-3))}
 /* While a card waits for its data it keeps about the height it will have, so that the sections under it do not jump
    when it arrives (a card of the settings is 122-1226 px tall, mostly the AI connection). */
-.set-layout{--hold-ai:850px;--hold-answers:122px;--hold-backup:314px}
-@container (max-width:600px){.set-layout{--hold-ai:1226px;--hold-answers:146px;--hold-backup:444px}}
+.set-layout{--hold-ai:850px;--hold-answers:236px;--hold-backup:314px}
+@container (max-width:600px){.set-layout{--hold-ai:1226px;--hold-answers:300px;--hold-backup:444px}}
 #set-ai .set-card:has(>.stack[aria-busy=true]){min-height:var(--hold-ai)}
 #set-answers .set-card:has(>.stack[aria-busy=true]){height:var(--hold-answers);overflow:hidden}
 #set-backup .set-card:has(>.stack[aria-busy=true]){min-height:var(--hold-backup)}
@@ -267,3 +269,20 @@
 .win-said{margin:var(--sp-1) 0 0}
 .win-field{margin-top:var(--sp-1)}
 .win-field .input{max-width:16em}
+/* 외부 도구 (extensions.js) */
+.ext-rows>.ext-row+.ext-row{padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.ext-row>summary .label{font:700 14px/22px var(--font);color:var(--ink)}
+.ext-list{list-style:none;padding:0;margin:0}
+.ext-tool+.ext-tool,.ext-item+.ext-item{padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.ext-desc{white-space:pre-wrap;overflow-wrap:anywhere}
+.ext-name{font-weight:700}
+.ext-args{gap:var(--sp-1)}
+.ext-line>.input{flex:1 1 160px}
+.ext-flow{padding-left:18px}
+.ext-files{list-style:none;padding:0}
+.ext-text{max-height:20rem;margin:0}
+.ext-diff{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--sp-2)}
+.ext-pick{position:relative}
+.ext-pick>.ext-count{position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;padding:0 4px;font-size:10px;line-height:16px}
+.ext-pending:empty{display:none}
+.ext-ask{border-color:var(--warn)}

@@ -1,0 +1,1176 @@
+"""딥리서치: a broad question answered with a long, sourced report instead of one quick answer.
+
+Steps (each written to disk as it ends, so a stopped or crashed research goes on where it was):
+clarify → plan → research (each sub-question its own read-only answering run, a few at a time) →
+review rounds (contradictions, gaps, a few follow-up sub-questions) → write (outline, sections,
+summary) → check (every [S#] and every quote against the evidence ledger) → done.
+
+Storage, under the project (and so in its backups): research/<rid>/
+  state.json   phase, status, heartbeat, counts, settings of this run
+  plan.json    the sub-questions with their scopes, expected evidence and status
+  ledger.jsonl the evidence: one line per new source (stable id S1, S2 …) or per further reference
+  findings/<qid>.json  what one sub-question found
+  rounds.json  the review rounds
+  sections/    outline.json, NN.md, summary.md
+  report.md, check.json
+
+Seams for work on other branches: `run_model(purpose, ...)` is the one way a model is asked (today the
+configured connection; later a registry by purpose), `concurrency()` the one place the number of
+sub-questions at once is read, `research_report.window_chars()` the size of one prompt.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import live as livemod
+from . import research_live as weblive
+from . import research_plan as rp
+from . import research_report as rr
+from .config import Project
+
+ID = re.compile(r"r[0-9a-f]{10}")
+QID = re.compile(r"q[0-9]{1,3}")
+FOLDER = "research"
+STALE = 60  # seconds without a heartbeat after which a run that is not this process's is interrupted
+HEARTBEAT = 5
+MAX_TOKENS = 32_000
+CONTINUES = 3  # continuations of a reply cut off by the output limit
+RESERVE = 2_500  # characters of a prompt kept free for a continuation's tail
+MAX_RESEARCHES = 200  # per project
+MAX_SNIPPETS, SNIPPET_CHARS, SQL_ROWS = 5, 1200, 8
+MAX_RESULT_ROWS = 200
+DIGEST_CHARS = 4000
+SETTINGS_FILE = "research.json"
+DEFAULTS = {"confirm_plan": None, "concurrency": 3, "max_calls": 150, "max_rounds": 2,
+            "web_pages": weblive.PAGES, "web_requests": weblive.REQUESTS, "used": False}
+RANGES = {"concurrency": (1, 8), "max_calls": (10, 2000), "max_rounds": (0, 5),
+          "web_pages": (0, 2000), "web_requests": (0, 4000)}
+PER_SUB, PER_TEXT = 3.0, 1.0  # minutes a sub-question and a writing call take, for the estimate
+
+STATUS_WORDS = {"clarifying": "범위 확인", "planning": "계획 세우는 중", "waiting_plan": "계획 확인",
+                "running": "진행 중", "stopped": "중지됨", "interrupted": "멈춤", "limit": "한도 도달",
+                "failed": "실패", "done": "완료", "elsewhere": "다른 곳에서 진행 중"}
+PHASE_WORDS = {"clarify": "범위 확인", "plan": "계획", "research": "조사", "review": "점검", "write": "작성",
+               "check": "확인", "done": "완료"}
+CEILING = "모델 호출 한도({n}회)에 닿아 멈췄습니다. 설정에서 한도를 올린 뒤 '이어서 하기'를 누르세요."
+NOT_READY = "AI 연결이 준비되지 않았습니다: {reason}"
+
+
+class ResearchError(Exception):
+    def __init__(self, message: str, status: int = 409, code: str = "research"):
+        super().__init__(message)
+        self.message, self.status, self.code = message, status, code
+
+
+class CeilingReached(Exception):
+    pass
+
+
+def now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _seconds_since(stamp: str | None) -> float | None:
+    try:
+        return (dt.datetime.now() - dt.datetime.fromisoformat(stamp)).total_seconds() if stamp else None
+    except ValueError:
+        return None
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+def settings_path() -> Path:
+    from . import backends
+
+    return backends.settings_path().parent / SETTINGS_FILE
+
+
+def load_settings() -> dict:
+    try:
+        given = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        given = {}
+    out = dict(DEFAULTS)
+    if isinstance(given, dict):
+        for key, (low, high) in RANGES.items():
+            if type(given.get(key)) is int and low <= given[key] <= high:
+                out[key] = given[key]
+        if given.get("confirm_plan") in (True, False, None):
+            out["confirm_plan"] = given.get("confirm_plan")
+        out["used"] = given.get("used") is True
+    return out
+
+
+def save_settings(changes: dict) -> dict:
+    """Checked, merged and written; ValueError (Korean) for a value out of range."""
+    out = load_settings()
+    for key, value in (changes or {}).items():
+        if key in RANGES:
+            low, high = RANGES[key]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{key}: {low}~{high} 사이의 정수여야 합니다.")
+            out[key] = value
+        elif key == "confirm_plan":
+            if value not in (True, False, None):
+                raise ValueError("confirm_plan: true, false 또는 null 이어야 합니다.")
+            out[key] = value
+        elif key == "used":
+            out[key] = value is True
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, json.dumps(out, ensure_ascii=False, indent=1))
+    return out
+
+
+def confirm_first(settings: dict) -> bool:
+    """'계획 확인 후 시작': on for the first research, then as set (auto-approve once used)."""
+    return settings["confirm_plan"] if settings["confirm_plan"] is not None else not settings["used"]
+
+
+def global_limit() -> int:
+    """The app's own limit on answers at once (`ASKDB_MAX_ASKS`)."""
+    from .web import max_asks
+
+    return max_asks()
+
+
+def concurrency(settings: dict | None = None) -> int:
+    """Sub-questions answered at once: the research setting, never above the global limit."""
+    settings = settings or load_settings()
+    return max(1, min(settings["concurrency"], global_limit()))
+
+
+def settings_view() -> dict:
+    s = load_settings()
+    return {**{k: s[k] for k in ("concurrency", "max_calls", "max_rounds", "web_pages", "web_requests")},
+            "confirm_plan": confirm_first(s), "max_concurrency": global_limit(),
+            "max_web_pages": RANGES["web_pages"][1], "max_web_requests": RANGES["web_requests"][1]}
+
+
+# --- the model seam ---------------------------------------------------------------------------
+
+@dataclass
+class Reply:
+    text: str = ""
+    cut: bool = False  # the output limit cut the reply
+    evidence: list = field(default_factory=list)  # numbered snippets the run was given
+    web: list = field(default_factory=list)  # live pages read: source, url, at, title, state
+    sql: str | None = None
+    result: dict | None = None
+    chart: dict | None = None
+    queries: list = field(default_factory=list)
+    error: str | None = None
+    tokens: tuple = (0, 0)
+    backend: str = ""
+    model: str = ""
+
+
+def connection(purpose: str):
+    """The AI connection of a purpose. Today every purpose uses the configured one; the connection
+    registry (another branch) answers here by purpose. ResearchError when it is not ready."""
+    from . import backends
+
+    _, choice, status = backends.current()
+    if not status["ready"]:
+        raise ResearchError(NOT_READY.format(reason=status["reason"]), code="ai_not_ready")
+    return choice
+
+
+class Models:
+    """How a research asks a model. Tests give their own object with the same `run`."""
+
+    async def run(self, purpose: str, *, project: Project, prompt: str, tools: bool = False,
+                  scopes: list | None = None, live: bool = False, extra=None, gate=None,
+                  max_tokens: int = MAX_TOKENS) -> Reply:
+        choice = connection(purpose)
+        from . import backends
+
+        label, model_label = backends.labels(choice)
+        if not tools:
+            from . import wiki_ai, wiki_build
+
+            cut = False
+            with wiki_build.empty_project() as root:
+                try:
+                    text = await backends.complete(choice, prompt, root, max_tokens=max_tokens, loose=True)
+                except backends.Cut as exc:
+                    text, cut = exc.partial or "", True
+            return Reply(text=wiki_ai.unwrapped(text), cut=cut, backend=label, model=model_label)
+        from . import web
+
+        queries: list = []
+        holder = gate if gate is not None else _nothing()
+        async with holder:
+            found, error = await web.answer(project, prompt, [], choice, queries.append, lambda *a, **k: None,
+                                            extra=extra, cite=True, live_ok=live)
+        if found is None:
+            return Reply(error=error or "답을 받지 못했습니다.", queries=queries, backend=label, model=model_label)
+        return Reply(text=found.text or "", evidence=list(found.evidence or []), web=list(found.web or []),
+                     sql=found.sql, result=found.result, chart=found.chart, queries=queries, error=error,
+                     tokens=(found.input_tokens, found.output_tokens), backend=found.backend or label,
+                     model=found.model or model_label)
+
+
+class _nothing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+MODELS = Models()
+
+
+async def run_model(purpose: str = "research", **kwargs) -> Reply:
+    """The one way a research asks a model (see `Models.run`)."""
+    return await MODELS.run(purpose, **kwargs)
+
+
+# --- storage ----------------------------------------------------------------------------------
+
+def _write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def folder(project: Project) -> Path:
+    return project.root / FOLDER
+
+
+def size_of(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.is_dir() else 0
+
+
+class Store:
+    """The files of one research. The engine is the only writer while it runs."""
+
+    def __init__(self, project: Project, rid: str):
+        if not ID.fullmatch(str(rid)):
+            raise ResearchError("조사를 찾을 수 없습니다.", 404, "not_found")
+        self.project, self.id = project, rid
+        self.dir = folder(project) / rid
+        self.findings = self.dir / "findings"
+        self.sections = self.dir / "sections"
+
+    def exists(self) -> bool:
+        return (self.dir / "state.json").is_file()
+
+    def must_exist(self) -> "Store":
+        if not self.exists():
+            raise ResearchError("조사를 찾을 수 없습니다.", 404, "not_found")
+        return self
+
+    def state(self) -> dict:
+        return _read_json(self.dir / "state.json", {})
+
+    def save_state(self, state: dict) -> None:
+        state["updated_at"] = now()
+        _write(self.dir / "state.json", json.dumps(state, ensure_ascii=False, indent=1))
+
+    def plan(self) -> dict:
+        return _read_json(self.dir / "plan.json", {"approved": False, "questions": []})
+
+    def save_plan(self, plan: dict) -> None:
+        _write(self.dir / "plan.json", json.dumps(plan, ensure_ascii=False, indent=1))
+
+    def rounds(self) -> list:
+        return _read_json(self.dir / "rounds.json", [])
+
+    def save_rounds(self, rounds: list) -> None:
+        _write(self.dir / "rounds.json", json.dumps(rounds, ensure_ascii=False, indent=1))
+
+    def finding(self, qid: str) -> dict | None:
+        return _read_json(self.findings / f"{qid}.json", None)
+
+    def save_finding(self, qid: str, data: dict) -> None:
+        self.findings.mkdir(parents=True, exist_ok=True)
+        _write(self.findings / f"{qid}.json", json.dumps(data, ensure_ascii=False, indent=1))
+
+    def drop_finding(self, qid: str) -> None:
+        (self.findings / f"{qid}.json").unlink(missing_ok=True)
+
+    def ledger(self) -> "Ledger":
+        return Ledger(self.dir / "ledger.jsonl")
+
+    def report(self) -> str | None:
+        try:
+            return (self.dir / "report.md").read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def drop_writing(self) -> None:
+        """What the write and check steps made: they are made again from the findings."""
+        shutil.rmtree(self.sections, ignore_errors=True)
+        for name in ("report.md", "check.json"):
+            (self.dir / name).unlink(missing_ok=True)
+
+
+def new_store(project: Project, chat: str | None, question: str, settings: dict | None = None,
+              scope: list | None = None) -> Store:
+    settings = settings or load_settings()
+    base = folder(project)
+    base.mkdir(parents=True, exist_ok=True)
+    if sum(1 for p in base.iterdir() if ID.fullmatch(p.name)) >= MAX_RESEARCHES:
+        raise ResearchError(f"조사는 프로젝트마다 {MAX_RESEARCHES}개까지입니다. 지난 조사를 지운 뒤 다시 하세요.", code="too_many")
+    while True:
+        store = Store(project, "r" + secrets.token_hex(5))
+        if not store.dir.exists():
+            break
+    store.dir.mkdir()
+    store.save_state({
+        "id": store.id, "chat": chat, "question": question, "scope": list(scope or []),
+        "created_at": now(), "started_at": None, "phase": "clarify", "status": "planning",
+        "heartbeat": None, "owner": None, "last_activity": "시작을 기다리는 중", "calls": 0,
+        "max_calls": settings["max_calls"], "max_rounds": settings["max_rounds"],
+        "concurrency": settings["concurrency"], "confirm": confirm_first(settings),
+        "clarify": {"questions": [], "answers": None, "skipped": False, "done": False},
+        "round": 0, "review_done": False, "entry": None, "error": None, "stop_reason": None,
+        "web": {"pages": 0, "requests": 0, "max_pages": settings["web_pages"],
+                "max_requests": settings["web_requests"], "skipped": False},
+        "tokens": [0, 0], "backend": "", "model": "", "check": None, "seconds": 0.0})
+    return store
+
+
+def list_ids(project: Project) -> list[str]:
+    base = folder(project)
+    if not base.is_dir():
+        return []
+    found = [(Store(project, p.name).state().get("created_at") or "", p.name)
+             for p in base.iterdir() if ID.fullmatch(p.name) and (p / "state.json").is_file()]
+    return [rid for _, rid in sorted(found)]
+
+
+def delete(project: Project, rid: str) -> None:
+    store = Store(project, rid).must_exist()
+    shutil.rmtree(store.dir)
+
+
+# --- the evidence ledger ----------------------------------------------------------------------
+
+def clean_snippet(text) -> str:
+    """A snippet as the ledger keeps it: secret-looking values replaced (as stored chunks already are), short."""
+    from .ingest import redact
+
+    return redact(str(text or "")[:SNIPPET_CHARS * 2])[0][:SNIPPET_CHARS]
+
+
+def key_of(item: dict) -> str:
+    """What makes two evidence items the same source."""
+    kind = item["kind"]
+    if kind == "web":
+        return "web:" + re.sub(r"#.*$", "", str(item.get("url") or "")).rstrip("/").lower()
+    if kind == "sql":
+        return "sql:" + hashlib.sha256(" ".join(str(item.get("locator") or "").split()).lower().encode()).hexdigest()[:16]
+    return f"{kind}:{item.get('path') or item.get('locator')}"
+
+
+class Ledger:
+    """Append-only JSON lines. A source keeps the id it got first; later references add snippets and
+    sub-questions to it."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.sources: dict[str, dict] = {}  # id -> source
+        self.keys: dict[str, str] = {}  # key -> id
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue  # a line cut by a crash
+            self._fold(item)
+
+    def _fold(self, item: dict) -> None:
+        if item.get("t") == "source" and item.get("id") and item.get("key") not in self.keys:
+            source = {k: v for k, v in item.items() if k != "t"}
+            source.setdefault("snippets", [])
+            source.setdefault("questions", [])
+            self.sources[source["id"]] = source
+            self.keys[source["key"]] = source["id"]
+        elif item.get("t") == "ref" and item.get("id") in self.sources:
+            source = self.sources[item["id"]]
+            if item.get("q") and item["q"] not in source["questions"]:
+                source["questions"].append(item["q"])
+            snippet = item.get("snippet")
+            if snippet and snippet not in source["snippets"] and len(source["snippets"]) < MAX_SNIPPETS:
+                source["snippets"].append(snippet)
+
+    def _append(self, item: dict) -> None:
+        with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+        self._fold(item)
+
+    def add(self, item: dict, qid: str) -> str:
+        """The id of the item's source, made when it is new."""
+        key = key_of(item)
+        snippet = clean_snippet(item.get("snippet"))
+        if key in self.keys:
+            sid = self.keys[key]
+            source = self.sources[sid]
+            if qid not in source["questions"] or (snippet and snippet not in source["snippets"]):
+                self._append({"t": "ref", "id": sid, "q": qid, "snippet": snippet})
+            return sid
+        sid = f"S{len(self.sources) + 1}"
+        while sid in self.sources:
+            sid = f"S{int(sid[1:]) + 1}"
+        self._append({"t": "source", "id": sid, "key": key, "kind": item["kind"],
+                      "title": rp.one_line(item.get("title"), 200), "locator": rp.one_line(item.get("locator"), 500),
+                      "url": item.get("url") or "", "path": item.get("path") or "", "at": item.get("at") or now(),
+                      "snippets": [snippet] if snippet else [], "questions": [qid]})
+        return sid
+
+    def add_snippet(self, sid: str, snippet: str) -> None:
+        snippet = clean_snippet(snippet)
+        if sid in self.sources and snippet and snippet not in self.sources[sid]["snippets"]:
+            self._append({"t": "ref", "id": sid, "snippet": snippet})
+
+    def listed(self) -> list[dict]:
+        return sorted(self.sources.values(), key=lambda s: int(s["id"][1:]))
+
+
+def rows_text(result: dict | None) -> str:
+    if not result or not result.get("columns"):
+        return ""
+    lines = [" | ".join(map(str, result["columns"]))]
+    lines += [" | ".join("" if v is None else str(v) for v in row) for row in (result.get("rows") or [])[:SQL_ROWS]]
+    return "\n".join(lines)
+
+
+def evidence_of(reply: Reply) -> tuple[list[dict], dict]:
+    """(evidence items of one sub-question's run, {ref: index into the items}) — refs as the model may
+    write them: the snippet number, the page address, "sql"."""
+    items, refs = [], {}
+    for snip in reply.evidence:
+        source, path = str(snip.get("source") or ""), str(snip.get("path") or "")
+        kind = "wiki" if source == "wiki" else "doc"
+        title = snip.get("section") or snip.get("spec") or path
+        refs[str(snip.get("n"))] = len(items)
+        items.append({"kind": kind, "title": title, "path": f"{source}/{path}",
+                      "locator": f"{source}/{path}:{snip.get('lines') or ''}".rstrip(":"),
+                      "snippet": str(snip.get("content") or "")[:SNIPPET_CHARS]})
+    for event in reply.web:
+        if event.get("state") != "ok" or not event.get("url"):
+            continue
+        refs[str(event["url"]).rstrip("/")] = len(items)
+        items.append({"kind": "web", "title": event.get("title") or event["url"], "url": event["url"],
+                      "locator": event["url"], "at": event.get("at") or now(), "snippet": ""})
+    if reply.sql:
+        refs["sql"] = len(items)
+        items.append({"kind": "sql", "title": "조회: " + rp.one_line(reply.sql, 80), "locator": rp.one_line(reply.sql, 500),
+                      "snippet": rows_text(reply.result)})
+    return items, refs
+
+
+def ref_index(ref: str, refs: dict) -> int | None:
+    ref = str(ref).strip().strip("[]")
+    for form in (ref, ref.rstrip("/"), ref.lower(), re.sub(r"^n\s*=?\s*", "", ref)):
+        if form in refs:
+            return refs[form]
+    return None
+
+
+# --- the estimate -----------------------------------------------------------------------------
+
+def estimate(n: int, rounds: int, limit: int) -> dict:
+    sections = min(max(n, rr.MIN_SECTIONS), rr.MAX_SECTIONS)
+    calls = 2 + n + rounds * (1 + rp.MAX_FOLLOWUPS) + 1 + sections + 1
+    minutes = math.ceil(math.ceil(n / max(limit, 1)) * PER_SUB
+                        + rounds * (PER_TEXT + math.ceil(rp.MAX_FOLLOWUPS / max(limit, 1)) * PER_SUB)
+                        + (sections + 2) * PER_TEXT)
+    return {"calls": calls, "minutes": minutes,
+            "text": f"모델 호출 약 {calls}회, 예상 시간 약 {minutes}분 (연결된 모델과 자료 양에 따라 크게 달라집니다)"}
+
+
+# --- the engine -------------------------------------------------------------------------------
+
+def joined(text: str, more: str) -> str:
+    """A cut reply and its continuation, without the words the continuation repeats."""
+    for size in range(min(len(text), len(more), 400), 9, -1):
+        if text.endswith(more[:size]):
+            return text + more[size:]
+    return text + more
+
+
+def before_last(prompt: str, extra: str) -> str:
+    head, _, last = prompt.rstrip("\n").rpartition("\n")
+    return f"{head}{extra}\n{last}"
+
+
+class Engine:
+    """Runs one research from where it stands to the next point that waits for the person, or to the end.
+
+    `models`: an object with `run(purpose, **kw) -> Reply` (default `MODELS`). `gate`: an async context
+    manager each sub-question holds while it runs (the app's own answer slots). `extra`: the chat's
+    `agent.Extra` (scope narrowing and notes), handed to every sub-question. `on_done(store, state,
+    report) -> entry id | None` posts the report to the chat. `owner` marks the process that runs it."""
+
+    def __init__(self, project: Project, rid: str, *, models=None, settings: dict | None = None, gate=None,
+                 extra=None, on_done=None, on_change=None, live_names: list[str] | None = None, reader=None,
+                 owner: str = "", skip_clarify: bool = False, approve: bool = False, scopes: list | None = None):
+        self.project, self.store = project, Store(project, rid).must_exist()
+        self.models = models or MODELS
+        self.settings = settings or load_settings()
+        self.gate, self.extra, self.on_done, self.on_change = gate, extra, on_done, on_change
+        self.live_names = live_names
+        self.reader, self.owner = reader, owner or f"pid{os.getpid()}"
+        self.skip_clarify, self.approve = skip_clarify, approve
+        self.scopes = scopes or self.store.state().get("scope_limit") or None  # `askdb research --scope`
+        self.state = self.store.state()
+        self.prompts: list[tuple[str, int]] = []  # (purpose, characters) of every prompt sent, for tests
+        self.held = [0, 0]  # pages and requests reserved by the sub-questions that are running
+        self.clock = time.monotonic()
+
+    # -- bookkeeping
+
+    def save(self, **changes) -> None:
+        self.state.update(changes)
+        self.state["heartbeat"] = now()
+        self.store.save_state(self.state)
+        if self.on_change:
+            self.on_change(self.store.id)
+
+    def activity(self, text: str) -> None:
+        self.save(last_activity=text)
+
+    def call(self) -> None:
+        if self.state["calls"] >= self.state["max_calls"]:
+            raise CeilingReached()
+        self.save(calls=self.state["calls"] + 1)
+
+    def window(self) -> int:
+        return rr.window_chars() - RESERVE
+
+    def note_reply(self, reply: Reply) -> None:
+        tokens = self.state.get("tokens") or [0, 0]
+        self.state["tokens"] = [tokens[0] + reply.tokens[0], tokens[1] + reply.tokens[1]]
+        if reply.backend:
+            self.state["backend"], self.state["model"] = reply.backend, reply.model
+
+    async def text(self, purpose: str, prompt: str) -> str:
+        """One writing call, continued while the output limit cuts it."""
+        if len(prompt) > rr.window_chars():
+            raise ResearchError("내부 오류: 프롬프트가 창 크기를 넘었습니다.")
+        self.call()
+        self.prompts.append((purpose, len(prompt)))
+        reply = await self.models.run(purpose, project=self.project, prompt=prompt, tools=False)
+        self.note_reply(reply)
+        if reply.error and not reply.text:
+            raise ResearchError(reply.error, code="model")
+        text = reply.text
+        for _ in range(CONTINUES):
+            if not reply.cut:
+                break
+            self.activity("끊긴 답을 이어 받는 중")
+            more = before_last(prompt, rr.CONTINUE.format(tail=rp.guard(text[-1500:])))
+            self.call()
+            self.prompts.append((purpose, len(more)))
+            reply = await self.models.run(purpose, project=self.project, prompt=more, tools=False)
+            self.note_reply(reply)
+            text = joined(text, reply.text)
+        return text
+
+    def available(self) -> list[str]:
+        """Scopes this research can use: the documents, wiki and tables always; the live web only with a site
+        the person turned live and agreed to."""
+        names = self.live_names if self.live_names is not None else weblive.allowed(
+            self.project, getattr(self.extra, "only", None))
+        self.live_names = names
+        return [s for s in rp.SCOPES if (s != "web" or names) and (not self.scopes or s in self.scopes)] or ["docs"]
+
+    # -- the run
+
+    async def run(self) -> dict:
+        """Drive to the next wait or the end. Never raises but for cancellation; the state says what happened."""
+        self.save(status="planning" if self.state["phase"] in ("clarify", "plan") else "running",
+                  owner=self.owner, error=None, stop_reason=None,
+                  started_at=self.state.get("started_at") or now())
+        beat = asyncio.create_task(self._beat())
+        try:
+            await self._drive()
+        except asyncio.CancelledError:
+            self._stopped("stopped", "중지했습니다.")
+            raise
+        except CeilingReached:
+            self._stopped("limit", CEILING.format(n=self.state["max_calls"]))
+        except ResearchError as exc:
+            self._stopped("failed", None, exc.message)
+        except Exception as exc:  # a research never leaves a running state behind
+            self._stopped("failed", None, f"{type(exc).__name__}: {exc}")
+        finally:
+            beat.cancel()
+            self.state["seconds"] = round(self.state.get("seconds", 0.0) + time.monotonic() - self.clock, 1)
+            self.clock = time.monotonic()
+            self.save(owner=None)
+        return self.state
+
+    def _stopped(self, status: str, reason: str | None, error: str | None = None) -> None:
+        plan = self.store.plan()
+        for q in plan["questions"]:
+            if q["status"] == "running":
+                q["status"] = "stopped"
+        self.store.save_plan(plan)
+        self.state.update(status=status, stop_reason=reason, error=error,
+                          last_activity=reason or error or STATUS_WORDS[status])
+
+    async def _beat(self) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT)
+            self.save()
+
+    async def _drive(self) -> None:
+        while True:
+            phase = self.state["phase"]
+            if phase == "clarify":
+                if not await self._clarify():
+                    return
+            elif phase == "plan":
+                if not await self._plan():
+                    return
+            elif phase == "research":
+                self.save(status="running")
+                await self._research()
+                self.save(phase="review")
+            elif phase == "review":
+                await self._review()
+                self.save(phase="write")
+            elif phase == "write":
+                await self._write()
+                self.save(phase="check")
+            elif phase == "check":
+                await self._check()
+                return
+            else:
+                return
+
+    async def _clarify(self) -> bool:
+        clarify = self.state["clarify"]
+        if clarify["done"] or self.skip_clarify:
+            clarify["done"] = True
+            self.save(phase="plan")
+            return True
+        if clarify["questions"]:  # asked earlier: waits for the answers
+            self.save(status="clarifying")
+            return False
+        self.activity("되물을 점을 찾는 중")
+        reply = await self.text("research-clarify", rp.CLARIFY.format(question=self.state["question"],
+                                                                      most=rp.MAX_CLARIFY))
+        clarify["questions"] = rp.parse_clarify(reply)
+        if clarify["questions"]:
+            self.save(status="clarifying", last_activity="범위·기간·기준을 정해 주세요")
+            return False
+        clarify["done"] = True
+        self.save(phase="plan")
+        return True
+
+    async def _plan(self) -> bool:
+        plan = self.store.plan()
+        if not plan["questions"]:
+            self.activity("계획을 세우는 중")
+            available = self.available()
+            clarify = self.state["clarify"]
+            reply = await self.text("research-plan", rp.PLAN.format(
+                question=self.state["question"], least=rp.MIN_QUESTIONS, most=rp.MAX_QUESTIONS,
+                scopes=rp.scope_words(available), clarified=rp.clarified(clarify["questions"], clarify["answers"])))
+            questions = rp.parse_plan(reply, available)
+            plan = {"approved": False, "questions": [
+                {"id": f"q{n}", **q, "origin": "plan", "round": 0, "status": "pending", "sources": 0, "error": None}
+                for n, q in enumerate(questions, 1)]}
+            self.store.save_plan(plan)
+        self.state["estimate"] = estimate(len(plan["questions"]), self.state["max_rounds"], self.limit())
+        if not plan["approved"]:
+            if self.state["confirm"] and not self.approve:
+                self.save(status="waiting_plan", last_activity="계획을 확인해 주세요")
+                return False
+            plan["approved"] = True
+            self.store.save_plan(plan)
+        self.save(phase="research", status="running")
+        return True
+
+    def limit(self) -> int:
+        wanted = self.state["concurrency"]
+        try:
+            return max(1, min(wanted, global_limit()))
+        except Exception:
+            return max(1, wanted)
+
+    async def _research(self) -> None:
+        self.available()  # which live sites may be read, worked out once per run
+        plan = self.store.plan()
+        for q in plan["questions"]:
+            if q["status"] in ("running", "stopped"):  # left by a stop or a crash: asked again
+                q["status"] = "pending"
+        self.store.save_plan(plan)
+        pending = [q["id"] for q in plan["questions"] if q["status"] == "pending"]
+        if not pending:
+            return
+        slots = asyncio.Semaphore(self.limit())
+
+        async def one(qid: str) -> None:
+            async with slots:
+                await self._sub(qid)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for qid in pending:
+                    group.create_task(one(qid))
+        except BaseExceptionGroup as group:  # the first cause, as one sub-question alone would raise it
+            if any(isinstance(e, CeilingReached) for e in group.exceptions):
+                raise CeilingReached() from None
+            raise group.exceptions[0] from None
+
+    def _set_question(self, qid: str, **changes) -> dict:
+        plan = self.store.plan()
+        for q in plan["questions"]:
+            if q["id"] == qid:
+                q.update(changes)
+                self.store.save_plan(plan)
+                return q
+        raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
+
+    async def _sub(self, qid: str) -> None:
+        q = self._set_question(qid, status="running", error=None)
+        done = sum(1 for x in self.store.plan()["questions"] if x["status"] == "done")
+        self.activity(f"조사 중: {q['text'][:60]}")
+        web = self.state["web"]
+        live = "web" in q["scopes"] and bool(self.live_names) and weblive.left(web, self.held)
+        if "web" in q["scopes"] and self.live_names and not live:
+            web["skipped"] = True
+        try:
+            self.call()
+        except CeilingReached:
+            self._set_question(qid, status="pending")
+            raise
+        prompt = q["text"]  # the question of the run, and what the documents are searched for
+        self.prompts.append(("research", len(prompt)))
+        share = self._share(web) if live else (0, 0)  # reserved until this sub-question's reads are counted
+        self.held = [held + more for held, more in zip(self.held, share)]
+        token = livemod.RESEARCH.set((self.store.id, *share))
+        try:
+            reply = await self.models.run("research", project=self.project, prompt=prompt, tools=True,
+                                          scopes=q["scopes"], live=live, extra=self.sub_extra(q), gate=self.gate)
+        except asyncio.CancelledError:
+            self._set_question(qid, status="stopped")
+            raise
+        except ResearchError as exc:
+            self._set_question(qid, status="failed", error=exc.message)
+            return
+        except Exception as exc:  # one sub-question's failure is recorded; the others go on
+            self._set_question(qid, status="failed", error=f"{type(exc).__name__}: {exc}"[:300])
+            return
+        finally:
+            livemod.RESEARCH.reset(token)
+            self.held = [held - more for held, more in zip(self.held, share)]  # no await before the charge
+        self.note_reply(reply)
+        weblive.charge(web, reply.web)
+        if reply.error and not reply.text:
+            self._set_question(qid, status="failed", error=rp.one_line(reply.error, 300))
+            return
+        text, claims = rp.parse_findings(reply.text)
+        items, refs = evidence_of(reply)
+        ledger = self.store.ledger()
+        ids = [ledger.add(item, qid) for item in items]
+        findings = []
+        wanted = []  # (url, quote) of web claims whose page text was not kept
+        for claim in claims:
+            picked = [i for i in (ref_index(r, refs) for r in claim["refs"]) if i is not None]
+            sources = list(dict.fromkeys(ids[i] for i in picked))
+            verified = None
+            if claim["quote"] and sources:
+                texts = [s for sid in sources for s in ledger.sources[sid]["snippets"]]
+                verified = any(rr.squash(claim["quote"]) in rr.squash(t) for t in texts) or None
+                if verified is None:
+                    wanted += [(ledger.sources[sid]["url"], claim["quote"]) for sid in sources
+                               if ledger.sources[sid]["kind"] == "web"]
+                    if not any(ledger.sources[sid]["kind"] == "web" for sid in sources):
+                        verified = False
+            findings.append({**claim, "sources": sources, "verified": verified})
+        if wanted and self.live_names:
+            seen = await weblive.look_again(self.project, self.live_names, wanted, web, self.reader, self.held)
+            for item in findings:
+                for sid in item["sources"]:
+                    url = ledger.sources[sid]["url"]
+                    if url in seen:
+                        ledger.add_snippet(sid, seen[url])
+                if item["verified"] is None and item["quote"] and item["sources"]:
+                    texts = [s for sid in item["sources"] for s in ledger.sources[sid]["snippets"]]
+                    item["verified"] = any(rr.squash(item["quote"]) in rr.squash(t) for t in texts)
+        for item in findings:
+            if item["verified"] is None and item["quote"]:
+                item["verified"] = False
+        result = reply.result
+        if result and len(result.get("rows") or []) > MAX_RESULT_ROWS:
+            result = {**result, "rows": result["rows"][:MAX_RESULT_ROWS], "truncated": True}
+        self.store.save_finding(qid, {"qid": qid, "text": text, "findings": findings, "queries": reply.queries,
+                                      "web": reply.web, "sql": reply.sql, "result": result, "chart": reply.chart,
+                                      "error": reply.error, "at": now()})
+        self._set_question(qid, status="done", sources=len(set(ids)), error=reply.error)
+        self.save(web=web, last_activity=f"조사 {done + 1}개 끝: {q['text'][:60]}")
+
+    def _share(self, web: dict) -> tuple[int, int]:
+        """One sub-question's part of what is left of the web budget: an equal part for each that has
+        not had one yet, rounded up."""
+        waiting = sum(1 for x in self.store.plan()["questions"] if x["status"] == "pending" and "web" in x["scopes"])
+        return tuple(-(-n // (waiting + 1)) for n in weblive.free(web, self.held))
+
+    def sub_extra(self, q: dict):
+        """The chat's scope and notes for one sub-question, and the research note last; a wiki-only
+        question reads only the wiki."""
+        from .agent import Extra
+
+        only = getattr(self.extra, "only", None)
+        notes = list(getattr(self.extra, "notes", None) or [])
+        if q["scopes"] == ["wiki"]:
+            only = ["wiki"] if only is None or "wiki" in only else only
+        return Extra(only=only, notes=[*notes, rp.sub_note(self.state["question"], q)])
+
+    def findings(self) -> dict[str, dict]:
+        out = {}
+        for q in self.store.plan()["questions"]:
+            found = self.store.finding(q["id"]) if q["status"] == "done" else None
+            if found:
+                out[q["id"]] = found
+        return out
+
+    async def _review(self) -> None:
+        if self.state["review_done"]:
+            await self._research()  # a sub-question asked again after the review
+            return
+        rounds = self.store.rounds()
+        while True:
+            await self._research()  # the follow-ups of the last round, also after a stop
+            if len(rounds) >= self.state["max_rounds"] or (rounds and not rounds[-1]["added"]):
+                break
+            number = len(rounds) + 1
+            self.activity(f"점검 {number}/{self.state['max_rounds']}: 모순과 빈 곳을 찾는 중")
+            plan = self.store.plan()
+            available = self.available()
+            base = dict(round=number, rounds=self.state["max_rounds"], most=rp.MAX_FOLLOWUPS,
+                        scopes=rp.scope_words(available), question=self.state["question"],
+                        plan="\n".join(f"- [{q['id']}] {q['text']}" for q in plan["questions"]))
+            budget = self.window()
+            fixed = len(rr.fill(rp.REVIEW, findings="", ledger="", **base))
+            half = max(0, (budget - fixed) // 2)
+            findings = rr.fit([rp.guard(line) for line in rr.finding_lines(self.findings())], half)
+            ledger = rr.fit(rr.ledger_lines(self.store.ledger().listed()), budget - fixed - len(findings))
+            reply = await self.text("research-review", rr.fill(rp.REVIEW, findings=findings, ledger=ledger, **base))
+            found = rp.parse_review(reply, available, [q["text"] for q in plan["questions"]])
+            plan = self.store.plan()
+            room = rp.MAX_QUESTIONS + self.state["max_rounds"] * rp.MAX_FOLLOWUPS - len(plan["questions"])
+            added = []
+            for item in found["followups"][:max(0, room)]:
+                qid = f"q{max([int(q['id'][1:]) for q in plan['questions']] + [0]) + 1}"
+                plan["questions"].append({"id": qid, **item, "origin": "review", "round": number,
+                                          "status": "pending", "sources": 0, "error": None})
+                added.append(qid)
+            self.store.save_plan(plan)
+            rounds.append({"n": number, "contradictions": found["contradictions"], "gaps": found["gaps"],
+                           "added": added})
+            self.store.save_rounds(rounds)
+            self.save(round=number)
+        self.save(review_done=True)
+
+    async def _write(self) -> None:
+        sections_dir = self.store.sections
+        sections_dir.mkdir(parents=True, exist_ok=True)
+        findings = self.findings()
+        ledger = self.store.ledger()
+        sources = ledger.sources
+        question = self.state["question"]
+        outline = _read_json(sections_dir / "outline.json", None)
+        if outline is None:
+            lines = [rp.guard(line) for line in rr.finding_lines(findings)]
+            budget = self.window()
+            lines = await self._condense(lines, rr.room(rr.OUTLINE, budget, findings="", question=question,
+                                                        least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
+            self.activity("목차를 정하는 중")
+            reply = await self.text("research-outline", rr.fill(rr.OUTLINE, findings="\n".join(lines), question=question,
+                                                                least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
+            outline = rr.parse_outline(reply, list(findings))
+            if len(outline["sections"]) < 1:
+                plan = {q["id"]: q for q in self.store.plan()["questions"]}
+                outline["sections"] = [{"title": plan[qid]["text"][:80], "questions": [qid], "focus": plan[qid]["text"]}
+                                       for qid in findings][:rr.MAX_SECTIONS] or [
+                    {"title": "조사 결과", "questions": [], "focus": question}]
+            _write(sections_dir / "outline.json", json.dumps(outline, ensure_ascii=False, indent=1))
+        total = len(outline["sections"])
+        self.save(writing=[sum(1 for n in range(total) if (sections_dir / f"{n + 1:02d}.md").is_file()), total])
+        for n, section in enumerate(outline["sections"], 1):
+            path = sections_dir / f"{n:02d}.md"
+            if path.is_file():
+                continue
+            self.activity(f"작성 {n}/{total}: {section['title']}")
+            body = await self.text("research-section", rr.section_prompt(question, section, findings, sources,
+                                                                         self.window()))
+            _write(path, body.strip() + "\n")
+            self.save(writing=[n, total])
+        summary_path = sections_dir / "summary.md"
+        if not summary_path.is_file():
+            self.activity("한눈에 보기를 쓰는 중")
+            bodies = [f"## {s['title']}\n" + (sections_dir / f"{n:02d}.md").read_text(encoding="utf-8")
+                      for n, s in enumerate(outline["sections"], 1)]
+            budget = rr.room(rr.SUMMARY, self.window(), body="", question=question)
+            per = max(400, budget // max(1, len(bodies)) - 1)
+            body = "\n".join(text[:per] for text in bodies)[:budget]
+            summary = await self.text("research-summary", rr.fill(rr.SUMMARY, body=rp.guard(body), question=question))
+            _write(summary_path, summary.strip() + "\n")
+
+    async def _condense(self, lines: list[str], budget: int) -> list[str]:
+        """Findings that fit `budget`: condensed in chunks by the model while they do not (three passes at most)."""
+        for _ in range(3):
+            if len("\n".join(lines)) <= budget:
+                return lines
+            self.activity("발견을 줄이는 중")
+            most = max(1000, budget // 2)
+            chunk_room = rr.room(rr.CONDENSE, self.window(), findings="", most=most)
+            out = []
+            for chunk in rr.pack(lines, chunk_room):
+                reply = await self.text("research-condense", rr.fill(rr.CONDENSE, findings="\n".join(chunk), most=most))
+                out += [rp.guard(line.strip()) for line in reply.splitlines() if line.strip().startswith("-")]
+            if not out or len("\n".join(out)) >= len("\n".join(lines)):
+                break
+            lines = out
+        return rr.pack(lines, budget)[0] if lines else []
+
+    async def _check(self) -> None:
+        self.activity("근거를 맞춰 보는 중")
+        store, sections_dir = self.store, self.store.sections
+        outline = _read_json(sections_dir / "outline.json", {"title": "", "sections": []})
+        findings = self.findings()
+        ledger = store.ledger()
+        rounds = store.rounds()
+        contradictions = [line for r in rounds for line in r.get("contradictions") or []]
+        key = rr.key_findings(findings, ledger.sources, contradictions)
+        bodies = [(s["title"], (sections_dir / f"{n:02d}.md").read_text(encoding="utf-8"))
+                  for n, s in enumerate(outline["sections"], 1) if (sections_dir / f"{n:02d}.md").is_file()]
+        summary = (sections_dir / "summary.md").read_text(encoding="utf-8") if (sections_dir / "summary.md").is_file() else ""
+        plan = store.plan()
+        used = set()
+        draft_text = summary + "".join(body for _, body in bodies)
+        used |= {sid for m in rr.CITATION.finditer(draft_text) for sid in re.findall(r"S\d+", m[1])}
+        used |= {sid for item in key for sid in item.get("sources") or []}
+        used |= {sid for f in findings.values() for item in f.get("findings") or [] for sid in item.get("sources") or []}
+        listed = [s for s in ledger.listed() if s["id"] in used]
+        kinds: dict[str, int] = {}
+        for s in listed:
+            kinds[s["kind"]] = kinds.get(s["kind"], 0) + 1
+        gaps = list(dict.fromkeys(line for r in rounds for line in r.get("gaps") or []))
+        failed = [q["text"][:80] for q in plan["questions"] if q["status"] == "failed"]
+        draft = rr.assemble(outline.get("title") or "", self.state["question"], summary, rr.findings_table(key), bodies,
+                            rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed],
+                            rr.sources_table(listed), rr.stamp_now())
+        checked, counts = rr.verify(draft, ledger.sources)
+        method = rr.methods({"questions": len(plan["questions"]), "rounds": len(rounds), "sources": len(listed),
+                             "kinds": kinds, "calls": self.state["calls"], "failed": failed,
+                             "skipped_web": self.state["web"].get("skipped"), "unverified": counts["unverified"],
+                             "unknown_ids": counts["unknown_ids"], "available": self.available()})
+        report = checked.replace("{methods}", method, 1)
+        _write(store.dir / "report.md", report)
+        _write(store.dir / "check.json", json.dumps(counts, ensure_ascii=False, indent=1))
+        self.state["check"] = counts
+        entry = None
+        self.state["seconds"] = round(self.state.get("seconds", 0.0) + time.monotonic() - self.clock, 1)
+        self.clock = time.monotonic()  # the time the report took, as its entry says it
+        if self.on_done is not None and not self.state.get("entry"):
+            entry = self.on_done(store, self.state, report)
+        self.save(phase="done", status="done", entry=self.state.get("entry") or entry, last_activity="보고서를 마쳤습니다")
+
+
+def first_chart(project: Project, rid: str) -> dict:
+    """The table and chart of the first sub-question that drew a chart, for the report's entry."""
+    store = Store(project, rid)
+    for q in store.plan()["questions"]:
+        found = store.finding(q["id"]) or {}
+        if found.get("result") and found.get("sql") and found.get("chart"):
+            return {"sql": found["sql"], "result": found["result"], "chart": found.get("chart")}
+    return {}
+
+
+def digest(report: str) -> str:
+    """What later questions of the chat are told of the report: its summary and key findings."""
+    keep = []
+    for part in re.split(r"(?m)^## ", report):
+        head = part.split("\n", 1)[0].strip()
+        if head in ("한눈에 보기", "주요 발견", "열린 질문") or part.startswith("# "):
+            keep.append(("## " if not part.startswith("# ") else "") + part.strip())
+    return ("[딥리서치 보고서]\n" + "\n\n".join(keep))[:DIGEST_CHARS]
+
+
+# --- what the person does between runs --------------------------------------------------------
+
+def answer_clarify(project: Project, rid: str, answers: list | None, skip: bool) -> dict:
+    store = Store(project, rid).must_exist()
+    state = store.state()
+    clarify = state["clarify"]
+    if state["phase"] != "clarify" or not clarify["questions"]:
+        raise ResearchError("지금은 되묻는 단계가 아닙니다.", code="stale")
+    if not skip:
+        if not isinstance(answers, list) or not all(isinstance(a, str) for a in answers):
+            raise ResearchError("answers: 글 목록이어야 합니다.", 400, "bad_request")
+        clarify["answers"] = [rp.one_line(a, rp.MAX_ANSWER) for a in answers[:len(clarify["questions"])]]
+    clarify.update(skipped=bool(skip), done=True)
+    state.update(phase="plan", status="planning")
+    store.save_state(state)
+    return state
+
+
+def edit_plan(project: Project, rid: str, given) -> dict:
+    """The person's own plan: kept ids keep their findings while their words stay; new rows get new ids."""
+    store = Store(project, rid).must_exist()
+    state = store.state()
+    if not isinstance(given, list) or not 1 <= len(given) <= rp.MAX_QUESTIONS + 2 * rp.MAX_FOLLOWUPS:
+        raise ResearchError(f"하위 질문은 1~{rp.MAX_QUESTIONS + 2 * rp.MAX_FOLLOWUPS}개여야 합니다.", 400, "bad_request")
+    if state["phase"] in ("clarify",):
+        raise ResearchError("계획이 아직 없습니다.", code="stale")
+    plan = store.plan()
+    old = {q["id"]: q for q in plan["questions"]}
+    available = [s for s in rp.SCOPES]
+    out, next_id = [], max([int(q[1:]) for q in old] + [0]) + 1
+    for item in given:
+        question = rp.question_of(item, available) if isinstance(item, dict) else None
+        if not question:
+            raise ResearchError("하위 질문마다 4자 이상의 글이 있어야 합니다.", 400, "bad_request")
+        qid = item.get("id")
+        if isinstance(qid, str) and qid in old and qid not in (q["id"] for q in out):
+            kept = old[qid]
+            same = kept["text"] == question["text"] and kept["scopes"] == question["scopes"]
+            out.append({**kept, **question, **({} if same else {"status": "pending", "sources": 0, "error": None})})
+            if not same:
+                store.drop_finding(qid)
+        else:
+            out.append({"id": f"q{next_id}", **question, "origin": "person", "round": state.get("round", 0),
+                        "status": "pending", "sources": 0, "error": None})
+            next_id += 1
+    for qid in set(old) - {q["id"] for q in out}:
+        store.drop_finding(qid)
+    changed = [q["id"] for q in out] != list(old) or any(q["status"] == "pending" for q in out)
+    plan["questions"] = out
+    store.save_plan(plan)
+    if changed and state["phase"] in ("research", "review", "write", "check", "done"):
+        store.drop_writing()
+        state.update(phase="research", entry=None)
+    state["estimate"] = estimate(len(out), state["max_rounds"], state["concurrency"])
+    store.save_state(state)
+    return state
+
+
+def approve(project: Project, rid: str) -> dict:
+    store = Store(project, rid).must_exist()
+    state = store.state()
+    plan = store.plan()
+    if not plan["questions"]:
+        raise ResearchError("계획이 아직 없습니다.", code="stale")
+    plan["approved"] = True
+    store.save_plan(plan)
+    if state["phase"] == "plan":
+        state["phase"] = "research"
+    state["status"] = "running"
+    store.save_state(state)
+    try:
+        save_settings({"used": True})
+    except OSError:
+        pass
+    return state
+
+
+def redo(project: Project, rid: str, qid: str) -> dict:
+    """One sub-question asked again; the report is then written again from the findings."""
+    store = Store(project, rid).must_exist()
+    if not QID.fullmatch(str(qid)):
+        raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
+    plan = store.plan()
+    target = next((q for q in plan["questions"] if q["id"] == qid), None)
+    if target is None:
+        raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
+    target.update(status="pending", sources=0, error=None)
+    store.save_plan(plan)
+    store.drop_finding(qid)
+    store.drop_writing()
+    state = store.state()
+    if state["phase"] in ("research", "review", "write", "check", "done"):
+        state.update(phase="research", entry=None)
+    store.save_state(state)
+    return state
+
+
+def prepare_continue(project: Project, rid: str, settings: dict | None = None) -> dict:
+    """A stopped, interrupted, limited or failed research made ready to run again with today's ceilings."""
+    store = Store(project, rid).must_exist()
+    state = store.state()
+    settings = settings or load_settings()
+    state["max_calls"] = max(state["max_calls"], settings["max_calls"])
+    state["web"]["max_pages"] = max(state["web"]["max_pages"], settings["web_pages"])
+    state["web"]["max_requests"] = max(state["web"]["max_requests"], settings["web_requests"])
+    state["concurrency"] = settings["concurrency"]
+    store.save_state(state)
+    return state
+
+
+# --- the view the page and the command line show ----------------------------------------------
+
+def status_of(state: dict, running: bool) -> str:
+    """The status as shown: a run this process does not own is someone else's while its heartbeat is fresh,
+    and interrupted once it is stale."""
+    status = state.get("status") or "stopped"
+    if status in ("running", "planning") and not running:
+        age = _seconds_since(state.get("heartbeat"))
+        if state.get("owner") and age is not None and age < STALE:
+            return "elsewhere"
+        return "interrupted"
+    return status
+
+
+def view(project: Project, rid: str, running: bool = False) -> dict:
+    store = Store(project, rid).must_exist()
+    state, plan, rounds = store.state(), store.plan(), store.rounds()
+    status = status_of(state, running)
+    questions = plan["questions"]
+    done = sum(1 for q in questions if q["status"] in ("done", "failed"))
+    writing = state.get("writing") or [0, 0]
+    if state["phase"] in ("check", "done"):
+        writing = [writing[1], writing[1]]
+    return {"id": rid, "chat": state.get("chat"), "question": state.get("question"), "status": status,
+            "status_label": STATUS_WORDS.get(status, status), "phase": state["phase"],
+            "phase_label": PHASE_WORDS.get(state["phase"], state["phase"]),
+            "created_at": state.get("created_at"), "started_at": state.get("started_at"),
+            "updated_at": state.get("updated_at"), "heartbeat": state.get("heartbeat"),
+            "last_activity": state.get("last_activity") or "", "calls": state.get("calls", 0),
+            "max_calls": state.get("max_calls"), "estimate": state.get("estimate"),
+            "clarify": {k: state["clarify"].get(k) for k in ("questions", "answers", "skipped")},
+            "plan": {"approved": plan["approved"],
+                     "questions": [{k: q.get(k) for k in ("id", "text", "scopes", "expect", "origin", "round", "status",
+                                                          "sources", "error")} for q in questions]},
+            "progress": {"research": [done, len(questions)], "write": writing, "round": state.get("round", 0),
+                         "rounds": state.get("max_rounds", 0)},
+            "rounds": rounds, "sources_count": len(store.ledger().sources), "size_bytes": size_of(store.dir),
+            "entry": state.get("entry"), "error": state.get("error"), "stop_reason": state.get("stop_reason"),
+            "check": state.get("check"), "seconds": state.get("seconds", 0.0),
+            "web": {k: state["web"].get(k) for k in ("pages", "requests", "max_pages", "max_requests")}}
+
+
+def ledger_view(project: Project, rid: str) -> list[dict]:
+    return [{k: s.get(k) for k in ("id", "title", "kind", "locator", "url", "path", "at", "questions")}
+            | {"snippet": rp.one_line((s.get("snippets") or [""])[0], 300)}
+            for s in Store(project, rid).must_exist().ledger().listed()]

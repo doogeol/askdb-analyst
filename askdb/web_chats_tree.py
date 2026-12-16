@@ -13,7 +13,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, chats, connections, share, wiki, wiki_ai, wiki_build
+from . import agent, apps, backends, chats, connections, koguard, share, wiki, wiki_ai, wiki_build
 
 MAX_NAME = 40
 MAX_REPLY = 60_000
@@ -141,6 +141,7 @@ def routes(ctx) -> list:
                 with apps.clicked():  # "AI로 정리하기" is a press of a button
                     with wiki_build.empty_project() as root:
                         reply = await backends.complete(choice, text, root, max_tokens=agent.MAX_OUTPUT, loose=True)
+                        reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
         except backends.Cut:
             raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
         except backends.BackendError as exc:

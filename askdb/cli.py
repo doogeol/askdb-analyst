@@ -696,6 +696,12 @@ def main(argv: list[str] | None = None) -> None:
         each.add_argument("--model", help="--connection 의 모델 ID")
         each.add_argument("--effort", help="--connection 의 추론 강도")
     sub.add_parser("connections", help="AI 연결 목록: 상태, 기본, 동시 처리 수")
+    p = command("research", "딥리서치: 넓은 질문을 하위 질문으로 나눠 조사하고 출처를 단 보고서(report.md) 쓰기")
+    p.add_argument("question", nargs="?", help="조사할 질문 (--resume 이면 생략)")
+    p.add_argument("--scope", help="조사할 곳: docs,wiki,web,sql 중 쉼표로")
+    p.add_argument("--yes", action="store_true", help="되묻기와 계획 확인 없이 바로 진행")
+    p.add_argument("--resume", metavar="ID", help="멈춘 조사를 이어서 하기")
+    p.add_argument("--out", metavar="FILE", help="보고서를 이 파일로도 복사")
     p = command("mcp", "MCP 서버(stdio) 실행")
     mcp_args.add_arguments(p)
     p = command("eval", "평가 셋 실행")
@@ -930,6 +936,10 @@ def main(argv: list[str] | None = None) -> None:
         from .mcp_server import run as mcp_run
 
         mcp_run(project, args)
+    elif args.command == "research":  # 딥리서치 (research_cli)
+        from . import research_cli
+
+        sys.exit(research_cli.run(project, args))
     elif args.command == "eval":
         ok = evals.print_gold(project) if args.gold_only else evals.run(project, args.repeat)
         sys.exit(0 if ok else 1)

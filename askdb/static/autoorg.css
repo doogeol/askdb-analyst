@@ -1,0 +1,67 @@
+/* 자동 정리 (autoorg): the line under a sidebar header, the marks on rows, the review sheet, the log, 설정 › 정리. */
+.ao-slot{flex:none;display:flex;flex-direction:column;gap:2px;padding:0 var(--sp-2) var(--sp-2)}
+.ao-slot[hidden]{display:none}
+.ao-line{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--row);padding:0 var(--sp-2);border-radius:var(--r-1);background:var(--bg-subtle);color:var(--ink2);font:var(--f-meta)}
+.ao-line .icon{width:16px;height:16px}
+.ao-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.ao-phase{color:var(--ink3)}
+.ao-count{margin-inline-start:var(--sp-2);color:var(--ink2);font-variant-numeric:tabular-nums}
+.ao-run{background:var(--accent-soft);color:var(--accent-ink)}
+.ao-pending{background:var(--info-soft);color:var(--info)}
+.ao-undo{background:var(--good-soft);color:var(--good)}
+.ao-line .btn{flex:none}
+/* marks on tree rows: AI folder badge, lock, why */
+.ao-deco{display:inline-flex;align-items:center;gap:var(--sp-1);flex:none;margin-inline:var(--sp-1)}
+.ao-glyph{display:inline-flex;align-items:center;color:var(--ink3)}
+.ao-glyph .icon{width:12px;height:12px}
+.ao-badge{color:var(--accent)}
+.ao-ex{padding:0 var(--sp-1);border-radius:var(--r-1);background:var(--bg-sunken);font:var(--f-cap)}
+.ao-inline{flex:none;margin-inline-start:var(--sp-1)}
+.cat-org{align-self:flex-start}
+/* 지금 정리 */
+.ao-scopes{margin:0;padding:0;border:0;display:flex;flex-direction:column}
+.ao-legend{padding:0;margin-bottom:var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.ao-opt{align-items:flex-start;padding-block:var(--sp-1)}
+.ao-opt input{margin-top:3px}
+.ao-help{display:block}
+/* the review sheet */
+.ao-group{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2)}
+.ao-group h3{margin:0;font:var(--f-title)}
+.ao-ghead{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.ao-ghead h3{flex:1;min-width:0;overflow-wrap:anywhere}
+.ao-items{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.ao-item .check{align-items:flex-start;padding-block:var(--sp-1)}
+.ao-item .check input{margin-top:3px}
+.ao-itext{display:flex;flex-direction:column;min-width:0}
+.ao-ititle{overflow-wrap:anywhere}
+.ao-sum{margin:0;font:var(--f-ui);font-weight:var(--w-med)}
+.ao-notes{margin:0;padding-inline-start:var(--sp-4)}
+.ao-diff summary{cursor:pointer;font:var(--f-cap);color:var(--ink2)}
+.ao-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);margin-top:var(--sp-2)}
+.ao-col h4{margin:0 0 var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.ao-paths{list-style:none;margin:0;padding:0}
+.ao-path{display:flex;align-items:center;gap:var(--sp-1);min-height:24px;padding:0 var(--sp-1);border-radius:var(--r-1);font:var(--f-meta)}
+.ao-pico{width:14px;height:14px}
+.ao-d2{padding-inline-start:calc(var(--sp-1) + 12px)}.ao-d3{padding-inline-start:calc(var(--sp-1) + 24px)}
+.ao-d4{padding-inline-start:calc(var(--sp-1) + 36px)}.ao-d5{padding-inline-start:calc(var(--sp-1) + 48px)}.ao-d6{padding-inline-start:calc(var(--sp-1) + 60px)}
+.ao-add{background:var(--diff-add);color:var(--good)}
+.ao-del{background:var(--diff-del);color:var(--crit);text-decoration:line-through}
+.ao-chip-mark{margin-inline-start:auto;text-decoration:none}
+/* the log */
+.ao-batches{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.ao-batch{padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2)}
+.ao-bhead{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}
+.ao-when{font:var(--f-title)}
+.ao-facts{flex:1;min-width:0;color:var(--ink2);font:var(--f-meta)}
+.ao-more summary{cursor:pointer;margin-top:var(--sp-2);color:var(--ink2);font:var(--f-meta)}
+.ao-ops{list-style:none;margin:var(--sp-2) 0 0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.ao-op{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap;font:var(--f-meta)}
+.ao-failed .chip{background:var(--crit-soft);color:var(--crit)}
+.ao-undone .chip,.ao-skipped .chip{background:var(--warn-soft);color:var(--warn)}
+/* 설정 › 정리 */
+.ao-ctl{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2)}
+.ao-seg{width:max-content;max-width:100%}
+.ao-num{width:5em}
+.ao-minline{display:flex;align-items:center;gap:var(--sp-2)}
+@media (max-width:640px){.ao-cols{grid-template-columns:minmax(0,1fr)}}
+@media (forced-colors:active){.ao-line,.ao-group,.ao-batch{border:1px solid CanvasText}}

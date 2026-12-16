@@ -10,7 +10,7 @@ from askdb import web
 from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
-          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css",
+          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css", "research.css", "autoorg.css",
           "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "relpics.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css", "treekinds.css", "dashtree.css",  # the desktop app's 연결 선택
@@ -24,7 +24,7 @@ SCRIPTS = {"look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
            "connections.js",
-           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js"}  # the native selection window and the paths written the way their computer writes them
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "autoorg.js", "extensions.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")

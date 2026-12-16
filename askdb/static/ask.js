@@ -31,6 +31,9 @@ import * as evals from "./evals.js";
 import * as models from "./models.js";
 import * as connections from "./connections.js";
 import * as relpics from "./relpics.js"; // relpics
+import * as koguard from "./koguard.js";
+import * as research from "./research.js";  // research.js: 딥리서치
+import * as ext from "./extensions.js";
 
 // A code block scrolls and takes the keyboard focus: it is a named region (the name says what is in it).
 const codeBlock = (text, options = {}) => {
@@ -44,6 +47,14 @@ const codeBlock = (text, options = {}) => {
 const STOPPED = "중지했습니다.";
 const ESC_HINT = "Esc 두 번으로 중지";
 const NOTE_SHORT = "질문과 조회 결과는 연결된 모델로 전송됩니다.";
+// 일반 대화 (design-plain-chat): a conversation that needs no data category. The model gets no tools and no data
+// unless the person asks: the conversation's search switch, or @ picks for one message.
+const NOTE_PLAIN = "질문과 대화 내용만 연결된 모델로 전송됩니다.";
+const KINDS = { data: "자료 질문", plain: "일반 대화" };  // the kind of a conversation (not the answer mode)
+const KIND_GLYPHS = { data: "table", plain: "chat" };
+const PLAIN_NOTICE = "이 대화에는 등록한 자료가 사용되지 않습니다";
+const PLAIN_SEARCH = "필요하면 등록한 모든 자료를 찾아봅니다";
+const MAX_PICKS = 20;  // plainchat.MAX_PICKS
 const LONG = 25 * 60;  // seconds after which the limit is announced
 const SOURCES_SHOWN = 5;
 const ROWS_SHOWN = 50;  // files of a result that get an 열기 button
@@ -73,6 +84,8 @@ let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, w
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
+let kindButton, pickButton, plainLine, plainText, searchBox;  // 일반 대화: the mode chip, @자료, the notice and its switch
+const markers = new Map();  // "index:mode" -> the line drawn before that entry (node.switches)
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
 let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
 let pending = null, ticking = null;
@@ -82,6 +95,7 @@ const estimates = new Map();  // model name -> last seen estimate, for a convers
 
 let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
 let waitLine = null, leaving = false;  // what a held question waits for; "send without" is under way
+let extButton, extPending;  // 외부 도구·스킬 picker and the '물어보고 실행' cards (extensions.js)
 let photo, photoPicker, shots, shotKey = "", dropHead, dropSub;  // pictures to show the AI (pictures.js)
 let support = { key: null, value: null };  // whether they may be sent: /image-support for `key`
 let shotLine, shotMoved = "";  // what is being done to the pictures, or where one was moved to
@@ -129,6 +143,17 @@ export function init(given) {
     "aria-haspopup": "menu", onclick: (e) => visualMenu(e.currentTarget) },
   icon("diagram"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "시각화: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
+  // The mode of the conversation (자료 질문 / 일반 대화): a chip of the control row that opens a two-row menu.
+  kindButton = h("button", { type: "button", class: "btn quiet small cbtn kind-pick", "data-key": "mode",
+    "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") kindMenu(); } });
+  // 일반 대화 only: sources for the next message only (the same picker as the scope dialog).
+  pickButton = h("button", { type: "button", class: "btn quiet small cbtn pick-src", "data-key": "picks", hidden: true,
+    "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") picksDialog().catch(app.fail); } },
+  h("span", { class: "cb-text" }, "@자료"));
+  plainText = h("span", { class: "cp-text", role: "status" });
+  searchBox = h("input", { type: "checkbox", "data-key": "plain-search", onchange: () => chooseSearch(searchBox.checked) });
+  plainLine = h("div", { class: "composer-plain", hidden: true }, icon("info", "s14"), plainText,
+    h("label", { class: "check cp-search" }, searchBox, h("span", null, "필요하면 자료도 찾아보기")));
   input = h("textarea", { id: "question", rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
@@ -176,7 +201,13 @@ export function init(given) {
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
   composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
-  models.row.prepend(clip, photo, scopeButton, modeButton, visualButton);
+  // 외부 도구·스킬: picks are kept per chat in memory; the cards of a waiting call sit above the box.
+  extButton = ext.composerButton(app, () => app.state.cid, () => kindOf() === "plain");
+  extPending = ext.pendingWatcher(app, () => app.state.cid, () => !!runningItem());
+  composer.prepend(extPending.node);
+  composer.insertBefore(plainLine, chips);  // above the box: what this conversation sends
+  models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);
+  scopeButton.after(research.init(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } }));  // research.js: switch and cards
   onceButton = btn(null, () => {
     if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
     openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
@@ -379,10 +410,14 @@ export function paint() {
   paintHead();
   if (chat) paintEntries(chat);
   paintPending();
+  research.paint();  // research.js: the cards of this conversation and the switch
   paintEmpty();
   paintComposer();
   paintFollowups(chat);
   saved.paint();
+  extButton.paint();
+  // A running question may wait for 허용 (also after a reload, when this window no longer knows the picks).
+  if (runningItem() && !extPending.watching()) extPending.watch(true);
   if (!project) fill(emptyBox, threadSkeleton());
   toScrollTarget();
   seen();
@@ -397,6 +432,7 @@ function paintFollowups(chat) {
 
 function clearThread() {
   shown.clear();
+  markers.clear();
   fill(items);
   followups.paint(followBox, { entry: null });
   endPending();
@@ -444,8 +480,9 @@ function paintHead() {
   const title = found ? found.title : cid === "new" ? "새 대화" : "대화";
   const crumbs = [app.state.id, ...folders(found ? found.parent : cid === "new" ? newParent : null)].filter(Boolean);
   const answering = !!runningItem();
+  const talk = cid && !deleted ? kindOf() : null;  // 자료 질문 / 일반 대화
   // 고급 기능 표시 is in the key: the 내보내기 link's address carries it (`sql=0`).
-  const key = JSON.stringify([mode, cid, title, crumbs, found?.pinned, !!found, answering, app.hasExcel(), app.advanced()]);
+  const key = JSON.stringify([mode, cid, title, crumbs, found?.pinned, !!found, answering, app.hasExcel(), app.advanced(), talk]);
   if (key === headKey) return;
   headKey = key;
 
@@ -454,6 +491,12 @@ function paintHead() {
     { kind: "quiet iconbtn", glyph: "edit", attrs: { "aria-label": "새 대화", "data-tip": "새 대화", "data-key": "new-chat" } });
   const exportName = "Markdown으로 내보내기", excelName = "엑셀로 내보내기";
   const actions = [];
+  // The mode of the conversation, always in sight: prominent for 일반 대화, quiet for 자료 질문 (not on a phone).
+  if (talk && (talk === "plain" || !appMode)) {
+    actions.push(h("span", { class: `chip mode-chip${talk === "plain" ? " plain" : ""}`, "data-key": "mode-chip",
+      title: talk === "plain" ? "일반 대화: 등록한 자료 없이 답합니다" : "자료 질문: 등록한 자료에서 찾아 답합니다" },
+    icon(KIND_GLYPHS[talk], "s14"), KINDS[talk]));
+  }
   if (appMode) actions.push(newButton, cid && appButton());
   if (!appMode && found) {
     actions.push(
@@ -470,6 +513,7 @@ function paintHead() {
     { label: "이름 바꾸기", icon: "edit", onSelect: () => renameDialog(found) },
     { label: found.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => patch(found.id, { pinned: !found.pinned }) },
     { label: "이동…", icon: "move", onSelect: () => moveDialog(found) },
+    { label: "답변 언어…", icon: "globe", onSelect: () => koguard.chatLanguagePicker(app.state.id, cid, app) },
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, cid) },
     appMode && { label: exportName, icon: "export", onSelect: () => download(app.exportUrl(cid)) },
     appMode && app.hasExcel() && { label: excelName, icon: "export",
@@ -651,6 +695,134 @@ function paintMode() {
   return true;
 }
 
+// --- 일반 대화: the mode of a conversation, its search switch and the @ picks of one message ------------
+
+// A conversation not yet made keeps its mode in the tab; its first value is the listing's `default_mode`.
+function kindOf() {
+  const { cid, chats } = app.state;
+  const kept = peek(cid)?.kind;
+  if (kept) return kept;
+  if (isReal(cid)) return node()?.mode === "plain" ? "plain" : "data";
+  return chats?.default_mode === "plain" ? "plain" : "data";
+}
+
+const plainNow = () => !!app.state.cid && kindOf() === "plain";
+
+function searchOf() {
+  const { cid } = app.state;
+  const kept = peek(cid)?.search;
+  return typeof kept === "boolean" ? kept : !!(isReal(cid) && node()?.search);
+}
+
+const picksOf = () => peek(app.state.cid)?.picks || [];
+
+// Whether the next message of a plain conversation looks the data up (the switch, or @ picks).
+const looksUp = () => plainNow() && (searchOf() || picksOf().length > 0);
+
+function kindMenu() {
+  const now = kindOf();
+  openMenu(kindButton, ["data", "plain"].map((mode) => ({
+    label: KINDS[mode], icon: KIND_GLYPHS[mode], radio: true, checked: now === mode, key: `mode-${mode}`,
+    sub: mode === "plain" ? "자료 없이 대화합니다" : "등록한 자료에서 찾아 답합니다",
+    onSelect: () => chooseKind(mode),
+  })));
+}
+
+// Mid-chat switching keeps the history; the server draws the marker line (node.switches).
+async function chooseKind(mode) {
+  const { cid } = app.state;
+  if (!cid || mode === kindOf()) return;
+  if (!isReal(cid)) app.tabs.cache(cid).kind = mode;
+  else {
+    try {
+      await app.mutateChats(() => app.api(url(cid), "PATCH", { mode }));
+    } catch (error) {
+      app.fail(error);  // 409 busy while it answers: the chip is disabled then, another window may not be
+      paint();
+      return;
+    }
+  }
+  if (mode === "data") delete peek(cid)?.picks;  // @ picks are of 일반 대화 only
+  paint();
+}
+
+// 필요하면 자료도 찾아보기: kept in the tab until the server has it, so that a repaint does not undo the press.
+async function chooseSearch(on) {
+  const { cid } = app.state;
+  if (!cid) return;
+  const tab = app.tabs.cache(cid);
+  tab.search = on;
+  paintComposer();
+  if (!isReal(cid)) return;  // stored with the first question (see submit)
+  try {
+    await app.mutateChats(() => app.api(url(cid), "PATCH", { search: on }));
+  } catch (error) {
+    app.fail(error);
+  }
+  if (tab.search === on) delete tab.search;
+  paint();
+}
+
+// The categories and sources the next message alone looks in (the scope picker; nothing chosen is nothing looked up).
+async function picksDialog() {
+  const { cid, id: project } = app.state;
+  await loadCategories();
+  if (app.state.cid !== cid || app.state.id !== project) return;
+  const picker = scopeList(categories, sourceNames, picksOf());
+  const none = picker.nodes.find((n) => n?.classList?.contains("scope-list"))?.querySelector(":scope>label.check>span");
+  if (none) none.textContent = "고르지 않음";
+  const ok = h("button", { type: "submit", class: "btn primary" }, "고르기");
+  const dialog = openDialog({
+    title: "이번 메시지에 쓸 자료",
+    body: [...picker.nodes,
+      h("p", { class: "help" }, `고른 자료는 다음 메시지 하나에만 쓰이고, 보낸 뒤에는 지워집니다. ${MAX_PICKS}개까지 고를 수 있습니다.`)],
+    footer: [btn("취소", () => dialog.close()), ok],
+    onSubmit: () => {
+      const ids = picker.ids();
+      if (ids.length > MAX_PICKS) {
+        dialog.setError(new Error(`자료는 ${MAX_PICKS}개까지 고를 수 있습니다.`));
+        return;
+      }
+      if (app.state.cid !== cid) { dialog.close(); return; }
+      const tab = app.tabs.cache(cid);
+      if (ids.length) tab.picks = ids;
+      else delete tab.picks;
+      dialog.close();
+      paint();
+      input.focus({ preventScroll: true });
+    },
+  });
+}
+
+function takePick(id) {
+  const tab = peek(app.state.cid);
+  if (!tab?.picks) return;
+  tab.picks = tab.picks.filter((other) => other !== id);
+  if (!tab.picks.length) delete tab.picks;
+  paintComposer();
+  input.focus({ preventScroll: true });
+}
+
+// The mode chip of the control row; false where there is no conversation. Disabled (not hidden) while it answers.
+function paintKind() {
+  const { cid, deleted } = app.state;
+  if (!cid || deleted) return false;
+  const mode = kindOf();
+  if (kindButton.getAttribute("data-mode") !== mode) {
+    kindButton.setAttribute("data-mode", mode);
+    fill(kindButton, icon(KIND_GLYPHS[mode]), h("span", { class: "cb-text" }, h("span", { class: "cb-val" }, KINDS[mode])),
+      icon("chev-down", "chev"));
+  }
+  kindButton.classList.toggle("plain", mode === "plain");
+  const label = `대화 방식: ${KINDS[mode]}`;
+  const why = runningItem() ? "답변 중에는 대화 방식을 바꿀 수 없습니다" : "";
+  if (why) kindButton.setAttribute("aria-disabled", "true");
+  else kindButton.removeAttribute("aria-disabled");
+  kindButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  kindButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
+  return true;
+}
+
 async function chooseMode(mode) {
   const { cid } = app.state;
   if (cid === "new") {
@@ -670,6 +842,50 @@ function modeMenu(anchor) {
     "sep",
     { label: "설정의 기본값 따르기", radio: true, checked: now === null, key: "mode-default", onSelect: () => chooseMode(null) },
   ]);
+}
+
+// 일반 대화: the notice line with its switch above the box, and the @자료 button. Hidden in 자료 질문.
+function paintPlain(reason) {
+  const plain = reason !== "gone" && !app.state.deleted && plainNow();
+  plainLine.hidden = !plain;
+  pickButton.hidden = !plain;
+  if (!plain) return;
+  const picks = picksOf(), search = searchOf();
+  const text = picks.length ? `이번 메시지는 고른 자료 ${num(picks.length)}개를 찾아봅니다` : search ? PLAIN_SEARCH : PLAIN_NOTICE;
+  if (plainText.textContent !== text) plainText.textContent = text;
+  if (searchBox.checked !== search) searchBox.checked = search;
+  plainLine.classList.toggle("looks", picks.length > 0 || search);
+  const why = runningItem() ? "답변 중입니다"
+    : !app.state.project?.warehouse.exists ? "동기화한 자료가 없어 고를 수 없습니다"
+    : !categories.length && !sourceNames.length ? "고를 자료가 없습니다" : "";
+  const label = "이번 메시지에 쓸 자료 고르기";
+  if (why) pickButton.setAttribute("aria-disabled", "true");
+  else pickButton.removeAttribute("aria-disabled");
+  pickButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  pickButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
+}
+
+// The thin line before the entry where the conversation changed its mode.
+const switchLine = (mode) => h("div", { class: "mode-switch", role: "separator",
+  "aria-label": mode === "plain" ? "여기부터 일반 대화" : "여기부터 자료 질문" },
+h("span", null, mode === "plain" ? "여기부터 일반 대화" : "여기부터 자료 질문"));
+
+// node.switches: [entry index, mode], drawn before the entry at that index (at the end while it has not come yet).
+function paintSwitches(chat) {
+  const entries = chat.entries;
+  const switches = (isReal(app.state.cid) && node()?.switches) || chat.node.switches || [];
+  const wanted = new Set();
+  for (const [at, mode] of switches) {
+    if (!Number.isInteger(at) || at <= 0 || !KINDS[mode]) continue;  // nothing before the first entry to set apart
+    const key = `${at}:${mode}`;
+    wanted.add(key);
+    let line = markers.get(key);
+    if (!line) markers.set(key, line = switchLine(mode));
+    const next = entries[at] ? shown.get(entries[at].id) : null;
+    if (next) { if (line.nextSibling !== next) items.insertBefore(line, next); }
+    else if (line.parentNode !== items || line.nextSibling) items.append(line);
+  }
+  for (const [key, line] of markers) if (!wanted.has(key)) { line.remove(); markers.delete(key); }
 }
 
 async function scopeDialog() {
@@ -809,7 +1025,7 @@ function paintEntries(chat) {
   for (const [id, element] of shown) if (!ids.has(id)) { element.remove(); shown.delete(id); }
   for (const entry of entries) if (shown.has(entry.id)) wikinotes.update(shown.get(entry.id), entry);
   const added = entries.filter((e) => !shown.has(e.id));
-  if (!added.length) { markCorrected(); return; }
+  if (!added.length) { paintSwitches(chat); markCorrected(); return; }
   const first = !shown.size;
   const follow = first || stuck || nearBottom();
   for (const entry of added) {
@@ -818,6 +1034,7 @@ function paintEntries(chat) {
     shown.set(entry.id, element);
     items.append(element);
   }
+  paintSwitches(chat);
   markCorrected();
   if (pending && ids.has(pending.id)) endPending();
   drawCharts();  // now, so that scrolling counts their height
@@ -909,9 +1126,11 @@ const measures = new WeakMap();
 const clamps = new ResizeObserver((list) => { for (const { target } of list) measures.get(target)?.(); });
 
 // The facts of the question, one line (13 --ink3): when, the scope it was asked in, what went with it.
-function questionMeta({ at, scope, paths, id, attached }) {
+function questionMeta({ at, scope, paths, id, attached, mode, lookup }) {
   const facts = [
     at && h("span", { class: "q-fact" }, icon("clock", "s14"), when(at)),
+    mode === "plain" && h("span", { class: "q-fact q-plain", title: lookup === "all" ? "필요하면 등록한 모든 자료를 찾아봄"
+      : lookup === "picked" ? "고른 자료를 찾아봄" : "등록한 자료 없이 답함" }, icon("chat", "s14"), "일반 대화"),
     scope?.length > 0 && h("span", { class: "q-fact", title: scope.join(", ") }, icon("src", "s14"),
       `범위: ${scope.length > 1 ? `${scope[0]} 외 ${num(scope.length - 1)}` : scope[0]}`),
   ].filter(Boolean);
@@ -1380,7 +1599,7 @@ function turnFacts(entry, before) {
   const tag = entry.answer_mode === "fast" ? "빠른 답" : entry.answer_mode === "detailed" ? "자세히" : null;
   const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
     : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
-  [`쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
+  [!(entry.mode === "plain" && !entry.lookup) && `쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
     [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))],
     [connections.switchedFrom(entry)],
     [entry.continued > 0 && `답이 길어 ${num(entry.continued)}번 이어서 썼습니다`],
@@ -1519,13 +1738,17 @@ function entryNode(cid, entry, turn, before) {
   const tableBox = result && !single ? pins.button({ kind: "table" }) : null;
   // A long answer is drawn in steps (answerText); one with pictures in its words is drawn whole, so that every
   // {{img:…}} is there for relpics.inline.
-  const md = entry.text && (String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
+  // 언어 점검: an answer with stray runs left is drawn whole, so that every one gets its mark.
+  const stray = entry.koguard?.left > 0 && entry.koguard.left_scripts;
+  const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins))), stray)
+    : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
     : answerText(cid, entry, pins));
   relpics.inline(md, app, cid, entry, entryUrl); // relpics
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
     single && pins.mark(h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))), { kind: "number" }),
     compactedNote(entry),
+    koguard.reasoningSection(entry),
     md,
     redrawOffer(entry),
     answerNotes(entry),
@@ -1574,9 +1797,9 @@ function entryNode(cid, entry, turn, before) {
       pins.foot(),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
-  return h("section", { class: "entry" },
+  return research.decorate(cid, entry, h("section", { class: "entry" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
-      attached: entry.attached, images: entry.images, cid }), answer, foot, how, deck);
+      attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
 }
 
 // The Markdown of this turn, of the start through it, or of the whole conversation, to the clipboard.
@@ -1985,6 +2208,13 @@ function paintEmpty() {
   if (!cid) { fill(emptyBox); return; }
   const syncing = project.busy === "sync";
   const goSources = () => app.go("sources");
+  if (plainNow()) {  // 일반 대화 needs no data: neither the sources nor a sync hold it
+    fill(emptyBox, emptyState({ glyph: "chat", title: "무엇이든 물어보세요",
+      text: "일반 대화는 등록한 자료 없이 답합니다. 자료에서 찾아 답하게 하려면 아래에서 자료 질문으로 바꾸세요.",
+      actions: !project.sources.length && btn("자료 추가", () => { goSources(); openAdd(); },
+        { kind: "quiet", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
+    return;
+  }
   if (!project.sources.length) {
     fill(emptyBox, emptyState({ glyph: "src", title: "먼저 자료를 추가하세요", text: "질문하려면 분석할 자료가 필요합니다.",
       extra: app.stepsGuide(),
@@ -2017,7 +2247,8 @@ function paintEmpty() {
 function blocked() {
   const { project, status, chats, cid, deleted } = app.state;
   if (deleted) return "gone";
-  if (!project || !status || !cid || !project.warehouse.exists) return "wait";
+  // 일반 대화 without @ picks needs no data, so no sync either (the server answers it as a plain question).
+  if (!project || !status || !cid || (!project.warehouse.exists && !(plainNow() && !picksOf().length))) return "wait";
   // A running sync builds a new file: questions read the last one meanwhile (the server swaps it in after them).
   if (!status.ai.ready) return "ai";
   return models.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
@@ -2106,33 +2337,41 @@ function paintSend() {
 }
 
 // "diff: …" that goes with the next question of this tab.
+// In 일반 대화, also the @ picks of the next message, each with its own 빼기.
 function paintChips(reason) {
   const { cid } = app.state;
   const diff = reason === "gone" ? null : peek(cid)?.diff;
-  const key = diff ? JSON.stringify([cid, diff.id, diff.title]) : "";
-  chips.hidden = !diff;
+  const picks = reason === "gone" || !plainNow() ? [] : picksOf();
+  const key = diff || picks.length ? JSON.stringify([cid, diff?.id, diff?.title, picks, picks.map((id) => scopeName(id, true))]) : "";
+  chips.hidden = !diff && !picks.length;
   if (key === chipKey) return;
   chipKey = key;
-  fill(chips, diff && h("span", { class: "chip" }, `diff: ${diff.title}`,
+  const focused = chips.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+  fill(chips, picks.map((id, i) => h("span", { class: "chip pick", title: scopeName(id, true) }, `@${scopeName(id)}`,
+    btn(null, () => takePick(id), { kind: "quiet iconbtn small", glyph: "x",
+      attrs: { "aria-label": `고른 자료 빼기: ${scopeName(id, true)}`, "data-key": `pick-x-${i}` } }))),
+  diff && h("span", { class: "chip" }, `diff: ${diff.title}`,
     btn(null, () => {
       delete peek(cid)?.diff;
       paintChips(blocked());
       input.focus();
     }, { kind: "quiet iconbtn small", glyph: "x", attrs: { "aria-label": `첨부한 diff 빼기: ${diff.title}`, "data-key": "diff-remove" } })));
+  if (focused && !chips.querySelector(`[data-key="${CSS.escape(focused)}"]`)) input.focus({ preventScroll: true });
 }
 
 function paintComposer() {
   const { project, status, cid, deleted, mode } = app.state;
   const chat = current();
   composer.hidden = !project || !cid
-    || (!deleted && !project.warehouse.exists && !chat?.entries.length && !items.childElementCount
+    || (!deleted && !project.warehouse.exists && !plainNow() && !chat?.entries.length && !items.childElementCount
       && !(app.FEATURES.attach && trayOf(cid).length) && !shotsOf(cid).length);
   const reason = blocked();
   // A question held by attached files, or by the sync that reads them, is never held silently.
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
   const key = [reason, JSON.stringify(reason === "ai" ? [status.ai.reason, status.ai.need, status.ai.alternative] : [status?.ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
-    waiting, running, !!project?.warehouse.exists, leaving, project?.warehouse.stale, project?.warehouse.synced_at].join("|");
+    waiting, running, !!project?.warehouse.exists, leaving, project?.warehouse.stale, project?.warehouse.synced_at,
+    plainNow() && !looksUp()].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
@@ -2143,7 +2382,7 @@ function paintComposer() {
           again: (once) => { composerError = null; submit(undefined, once); } })
         : callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" })),
       waiting && waitNote(running, project.warehouse.exists),
-      !waiting && reason !== "gone" && dataNote(project, running),
+      !waiting && reason !== "gone" && !(plainNow() && !looksUp()) && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && aiCallout(status.ai),
@@ -2161,12 +2400,20 @@ function paintComposer() {
   form.hidden = reason === "gone";
   clip.hidden = !app.FEATURES.attach;
   photo.hidden = reason === "gone";
-  scopeButton.hidden = !paintScope();
-  modeButton.hidden = scopeButton.hidden || !paintMode();
+  const plain = plainNow();
+  scopeButton.hidden = !paintScope() || plain;  // 일반 대화 has no scope: @자료 picks for one message instead
+  kindButton.hidden = !paintKind();
+  modeButton.hidden = !paintMode();
   onceButton.hidden = !connections.multi() || answering || reason === "gone";
-  visualButton.hidden = !paintVisuals();
+  visualButton.hidden = !paintVisuals() || (plain && !looksUp());  // no chart note goes with a talk without data
+  paintPlain(reason);
+  composer.classList.toggle("plain-chat", plain);  // the 딥리서치 switch searches the data: not offered here
+  composer.classList.toggle("plain-talk", plain && !looksUp());  // a talk has no tool: no external tool to pick
+  // Only this view's own placeholder is put back: the 딥리서치 switch has words of its own.
+  if (plain) input.placeholder = "무엇이든 물어보세요";
+  else if (input.placeholder === "무엇이든 물어보세요") input.placeholder = "데이터에 대해 물어보세요";
   if (!answering && escArmed) disarmEsc();
-  input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists));
+  input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists && !plain));
   const held = holding();
   hint.textContent = reason === "gone" ? "" : held ? held
     : reason === "reading" ? "첨부 파일을 읽는 중입니다"
@@ -2195,7 +2442,9 @@ function openNoteInfo() {
 function paintNote(reason = blocked()) {
   const { status } = app.state;
   const dest = reason !== "gone" && !!status?.ai.destination;
-  noteText.textContent = escArmed ? ESC_HINT : reason === "gone" ? "" : [noteEstimate, dest && NOTE_SHORT].filter(Boolean).join(" · ");
+  // 일반 대화 that looks nothing up sends the talk only; with the switch on or @ picks, the data note applies.
+  const sent = plainNow() && !looksUp() ? NOTE_PLAIN : NOTE_SHORT;
+  noteText.textContent = escArmed ? ESC_HINT : reason === "gone" ? "" : [noteEstimate, dest && sent].filter(Boolean).join(" · ");
   noteText.title = noteText.textContent;  // a narrow window ellipsises the line; the tooltip has all of it
   noteInfo.hidden = !dest;
   note.hidden = !noteText.textContent && !dest;
@@ -2799,6 +3048,7 @@ function dropTarget() {
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
 async function submit(given, once = null) {
+  if (given === undefined && !once && research.on() && !plainNow()) return research.start();  // research.js: the switch is on
   const own = given === undefined;
   const question = (own ? input.value : given).trim();
   const { state } = app;
@@ -2811,11 +3061,15 @@ async function submit(given, once = null) {
   const shown = own ? (tab.shots || []).filter((i) => i.state === "ready") : [];
   // 중요 키워드 색 강조: off | model | auto; with off the model is not asked to mark words at all.
   const body = { question, keywords: app.keywords().mode };
+  const kind = kindOf();  // of the conversation as it is shown: a new one is made in it
+  const picks = kind === "plain" ? (tab.picks || []) : [];  // @ picks: this message only, 일반 대화 only
+  if (picks.length) body.picks = picks;
   if (shown.length) body.images = shown.map((i) => i.data);
   if (attached) body.diff = attached.id;
   if (paths.length) body.attachments = paths;
   if (from === "new" && tab.mode) body.mode = tab.mode;  // chosen before the conversation existed
   if (once) Object.assign(body, once);  // 이 질문만 다른 연결로: {connection, model}, for this one question
+  Object.assign(body, extButton.body(from));  // ext_tools, skills picked for this chat (extensions.js)
   let cid = from, failed = null;
   working.add(from);
   composerError = null;
@@ -2824,9 +3078,11 @@ async function submit(given, once = null) {
   try {
     if (cid === "new") {
       const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats`, "POST",
-        { type: "chat", parent: state.newParent ?? null }));
+        { type: "chat", parent: state.newParent ?? null, mode: kind }));
       cid = made.node.id;
+      if (tab.kind === kind) delete tab.kind;  // the conversation has it now
       working.add(cid);
+      extButton.carry(from, cid);  // the picks of the new chat go with its id
       // At once, also when the question is then refused: asking again must not make a second conversation.
       if (state.id === project && state.cid === "new" && state.view === "ask") {
         working.delete(from);
@@ -2837,6 +3093,11 @@ async function submit(given, once = null) {
       const scope = tab.scope;
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
       if (tab.scope === scope) delete tab.scope;
+    }
+    if (typeof tab.search === "boolean") {  // 필요하면 자료도 찾아보기, chosen before the conversation existed
+      const search = tab.search;
+      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { search }));
+      if (tab.search === search) delete tab.search;
     }
     if ("visuals" in tab) {  // 시각화 chosen before the conversation existed: stored before the question goes
       const level = tab.visuals;
@@ -2853,6 +3114,7 @@ async function submit(given, once = null) {
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
     if (body.mode && tab.mode === body.mode) delete tab.mode;  // the conversation holds it from now on
     if (paths.length) tab.sent = { id: made.id, paths };  // the running item does not say them
+    if (body.ext_tools) extPending.watch(true);  // a picked tool may ask before it runs; the watcher stops itself
   } catch (error) {
     failed = error;
   }
@@ -2862,6 +3124,7 @@ async function submit(given, once = null) {
   if (!failed) {
     if (own && tab.draft.trim() === question) tab.draft = "";
     if (attached && tab.diff === attached) delete tab.diff;
+    if (picks.length && tab.picks === picks) delete tab.picks;  // the next message starts without them
     // The tray is emptied of what went with the question; files added meanwhile stay.
     if (app.FEATURES.attach) tab.tray = tab.tray.filter((i) => !carried.includes(i) && i.state !== "refused");
     tab.shots = (tab.shots || []).filter((i) => !shown.includes(i) && i.state !== "refused");

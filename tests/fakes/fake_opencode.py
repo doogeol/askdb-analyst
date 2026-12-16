@@ -190,6 +190,14 @@ async def work(prompt):
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+                names = [tool.name for tool in (await session.list_tools()).tools]
+                log(plain_tools=names, permissions=layer()["permissions"])
+                if MODE == "plain-tool":
+                    emit(type="tool_use", part={"tool": "askdb_run_sql"})
+                    time.sleep(300)
+                emit(type="text", part={"type": "text", "text": "<think>생각</think>일반 답입니다."})
+                return
 
             async def call(name, **args):
                 if MODE != "silent-events":

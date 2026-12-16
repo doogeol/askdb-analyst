@@ -2,6 +2,7 @@
 by summarising older exchanges and by continuing a reply that stopped at the output limit."""
 import asyncio
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -283,6 +284,36 @@ def test_a_500k_answer_is_stored_and_shown_whole(synced, fake):  # noqa: F811
     assert found.histories[-1][1]["content"] == LONG
     exported = synced.get(f"{CHATS}/{cid}/export.md")
     assert exported.status_code == 200 and LONG.split("\n\n")[-1] in exported.text
+
+
+def test_the_footer_is_of_the_same_moment_as_the_entries(synced, fake, monkeypatch):  # noqa: F811
+    """The footer is measured in a worker thread; an answer recorded meanwhile must not leave a reply that
+    shows the answer with the footer of before it (CI on Windows: chars 0 next to a 542,499-char answer)."""
+    found = fake(text="가나다" * 1000)
+    slow = found.ask_cli
+
+    async def ask_cli(*args, **kwargs):
+        await asyncio.sleep(0.4)  # the page looks while it answers
+        return await slow(*args, **kwargs)
+
+    monkeypatch.setattr(backends, "ask_cli", ask_cli)
+    original, held = web.context_of, []
+
+    def late(store, cid, settings, choice):
+        seen = original(store, cid, settings, choice)
+        if not held and not store.entries(cid):  # measured before the answer: it lands before this returns
+            held.append(True)
+            for _ in range(200):
+                if store.entries(cid):
+                    break
+                time.sleep(0.02)
+        return seen
+
+    monkeypatch.setattr(web, "context_of", late)
+    cid = new_chat(synced)
+    shown = settle(synced, cid, "짧은 질문")
+    assert held and shown["entries"][-1]["text"] == "가나다" * 1000
+    assert shown["context"]["chars"] >= 3000 and shown["context"]["turns"] == 1
 
 
 def test_an_overflow_through_the_web_is_summarised_once_and_marked(synced, fake, monkeypatch):  # noqa: F811

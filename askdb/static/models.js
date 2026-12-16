@@ -5,6 +5,7 @@
 // nothing here ever waits for it before a question is sent.
 import { h, icon, fill, btn, callout, busy, toast, searchBox, windowChip } from "./ui.js";
 import * as connections from "./connections.js";
+import { modelHint, counts as koguardCounts } from "./koguard.js";
 
 // The labels of the levels OpenCode may report; anything else is shown as itself (M9).
 export const EFFORTS = { minimal: "최소", low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대" };
@@ -459,7 +460,8 @@ function renderModels() {
           : m.failed ? h("span", { class: "chip crit" }, "확인 실패")
           : checking() && h("span", { class: "chip" }, "연결 확인 중…"),
           m.text_mode && h("span", { class: "chip" }, "글로 답하는 방식"),
-          windowChip(m.window)],  // its context window; where the number came from is in the tooltip
+          windowChip(m.window),  // its context window; where the number came from is in the tooltip
+          modelHint(`${catalog.backend}|${m.id}`, koguardCounts(app))],
         aside: m.variants?.length > 0 && [icon("gauge", "s14"), "추론"],
         onpick: () => (m.failed ? retry(m.id) : pick(m.id)) }));
     }

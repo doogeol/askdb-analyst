@@ -473,7 +473,7 @@ def copied(synced, tmp_path):
 
 def test_the_tree(synced):
     first = synced.get(CHATS).json()
-    assert set(first) == {"rev", "nodes", "running", "busy", "max_asks"}
+    assert set(first) == {"rev", "nodes", "running", "busy", "max_asks", "default_mode"}
     assert (first["running"], first["busy"], first["max_asks"]) == ([], None, 20)  # 설정 › 대화 › 동시에 실행할 수
     assert synced.get(f"{CHATS}?rev={first['rev']}").json()["nodes"] is None
     folder = post(synced, CHATS, {"type": "folder", "parent": None, "title": "분기 보고"}).json()["node"]
@@ -1146,7 +1146,7 @@ def test_settings_api(synced, fake_cli):
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
                                  "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
-                                 "context_windows": {}}
+                                 "context_windows": {}, "chat_mode": "data"}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
     opencode, api, direct, *own_apps = shown["backends"]
     assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
@@ -1174,7 +1174,7 @@ def test_settings_api(synced, fake_cli):
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
                                  "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
-                                 "context_windows": {}}
+                                 "context_windows": {}, "chat_mode": "data"}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 

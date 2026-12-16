@@ -45,6 +45,8 @@ MAX_QUERY = 100
 MAX_HITS = 50
 VISUAL_LEVELS = ("off", "auto", "always")  # the same as `visuals.LEVELS`
 MAX_SCOPE = 200  # categories and sources of one conversation
+MODES = ("data", "plain")  # 자료 질문, 일반 대화 (plainchat)
+MAX_SWITCHES = 100  # the mode markers one conversation keeps
 PICKED = re.compile(r"s:[^\x00-\x1f\x7f]{1,200}")  # one source, by name
 SNIPPET = 40
 SAMPLES = 50
@@ -113,7 +115,9 @@ class ChatStore:
                          key=lambda n: (n["title"].casefold(), n["id"]))
         return rev, [_view(n) for n in [*folders, *_newest(nodes)]]
 
-    def create(self, type: str, parent: str | None, title: str | None = None) -> dict:
+    def create(self, type: str, parent: str | None, title: str | None = None, mode: str | None = None) -> dict:
+        """`mode` of a conversation: "data" (자료 질문) or "plain" (일반 대화); None leaves it unset, which
+        reads as "data" (every conversation made before 일반 대화 existed)."""
         if type not in TITLES:
             raise ChatError(400, "종류는 chat 또는 folder 입니다.")
         nodes = self._nodes
@@ -131,15 +135,24 @@ class ChatStore:
                 "created_at": now, "updated_at": now}
         if type == "chat":
             node.update(pinned=False, titled=title is not None, count=0)
+            if mode is not None:
+                if mode not in MODES:
+                    raise ChatError(400, "대화 방식은 data 또는 plain 입니다.")
+                node["mode"] = mode
         self._commit({**nodes, node_id: node})
         return _view(node)
 
     def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
-               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP) -> dict:
+               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP, mode=_KEEP,
+               search=_KEEP) -> dict:
         """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
         moves only with new entries. `model` and `effort` of None (or "") go back to the default;
         a new model drops the level unless one is given with it. `visuals` (시각화: off, auto,
-        always) is the conversation's own; None goes back to the saved setting."""
+        always) is the conversation's own; None goes back to the saved setting.
+
+        `mode` switches between 자료 질문 and 일반 대화 at any point: the entries stay, and `switches` gets
+        [entries so far, new mode], the marker line the page draws before the next entry. `search` is the
+        switch 필요하면 자료도 찾아보기 of a plain conversation."""
         node = self._node(id)
         changed = dict(node)
         if title is not _KEEP:
@@ -169,6 +182,21 @@ class ChatStore:
                 raise ChatError(400, f"범위는 대화에만, 분류·자료 {MAX_SCOPE}개까지 정할 수 있습니다.")
             if scope != node.get("scope", []):
                 changed["scope"] = list(scope)
+        if mode is not _KEEP:
+            if node["type"] != "chat" or mode not in MODES:
+                raise ChatError(400, "대화 방식은 대화에만, data 또는 plain 으로 정할 수 있습니다.")
+            if mode != node.get("mode", "data"):
+                changed["mode"] = mode
+                marks = [m for m in node.get("switches") or [] if m[0] != node["count"]]
+                # Two modes: a switch back before any new entry undoes the marker at this place.
+                if len(marks) == len(node.get("switches") or []):
+                    marks.append([node["count"], mode])
+                changed["switches"] = marks[-MAX_SWITCHES:]
+        if search is not _KEEP:
+            if node["type"] != "chat" or not isinstance(search, bool):
+                raise ChatError(400, "자료 찾아보기는 대화에만, 켜짐/꺼짐으로 정할 수 있습니다.")
+            if search != bool(node.get("search")):
+                changed["search"] = search
         if model is not _KEEP or effort is not _KEEP:
             if node["type"] != "chat":
                 raise ChatError(400, "모델은 대화에만 정할 수 있습니다.")
@@ -609,7 +637,7 @@ class ChatStore:
 
     def export_markdown(self, cid: str, sql: bool = True) -> str:
         node = self._node(cid, "chat")
-        return markdown_of(node["title"], self._read(cid), sql)
+        return markdown_of(node["title"], self._read(cid), sql, node.get("switches"))
 
     # --- expected time -------------------------------------------------------------------------
 
@@ -812,7 +840,9 @@ def _view(node: dict) -> dict:
     only when chosen: their absence means the project's default."""
     if node["type"] != "chat":
         return dict(node)
-    return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or [])}
+    return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or []),
+            "mode": node.get("mode") if node.get("mode") in MODES else "data", "search": node.get("search") is True,
+            "switches": [list(m) for m in node.get("switches") or []]}
 
 
 def _newest(nodes: dict[str, dict]) -> list[dict]:
@@ -924,11 +954,21 @@ def _asked(entry: dict) -> str:
     return question + SEEN.format(n=len(pictures)) if isinstance(pictures, list) and pictures else question
 
 
-def markdown_of(title: str | None, entries: list[dict], sql: bool = True) -> str:
+SWITCHED = {"plain": "— 여기부터 일반 대화 (등록한 자료 없이) —", "data": "— 여기부터 자료 질문 —"}
+
+
+def markdown_of(title: str | None, entries: list[dict], sql: bool = True, switches=None) -> str:
     """Markdown of some of a conversation's exchanges: with its title as the heading, or without when
-    `title` is None (one exchange copied out of the middle)."""
+    `title` is None (one exchange copied out of the middle). `switches`: the mode markers of the whole
+    conversation ([index, mode]), drawn before the entry at that index."""
     parts = [] if title is None else [f"# {title}"]
-    for entry in entries:
+    marks = {}
+    for item in switches or []:
+        if isinstance(item, list) and len(item) == 2 and item[1] in SWITCHED:
+            marks[item[0]] = item[1]
+    for index, entry in enumerate(entries):
+        if index in marks:
+            parts.append(f"*{SWITCHED[marks[index]]}*")
         parts += _entry_parts(entry, sql)
     return "\n\n".join(parts) + "\n"
 
@@ -960,7 +1000,9 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
     if entry.get("sources"):
         parts += ["**참고한 파일**", "\n".join(_source(s) for s in entry["sources"])]
     seconds = entry.get("seconds")
-    meta = [entry.get("at"), entry.get("backend"), entry.get("model"),
+    plain = entry.get("mode") == "plain"
+    meta = [entry.get("at"), "일반 대화" if plain and not entry.get("lookup") else
+            "일반 대화 (자료 찾아봄)" if plain else None, entry.get("backend"), entry.get("model"),
             None if seconds is None else f"{seconds}초"]
     parts.append(" · ".join(str(item) for item in meta if item))
     return parts

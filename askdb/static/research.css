@@ -1,0 +1,82 @@
+/* 딥리서치 (research.js): the switch of the composer, the cards of the investigations after the entries, and
+   the outline, citations and actions of a report entry. Tokens only (app.css), so light and dark follow. */
+
+/* --- the switch ---------------------------------------------------------------------------------- */
+.composer .btn.rs-toggle[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.composer .btn.rs-toggle[aria-pressed=true]:hover{background:var(--accent-soft);border-color:var(--accent)}
+@media (max-width:599px){.rs-toggle{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}}
+
+/* --- the cards ----------------------------------------------------------------------------------- */
+.rs-box{display:flex;flex-direction:column;gap:var(--sp-4);padding-top:var(--sp-6)}
+.rs-box[hidden]{display:none}
+.rs-card{width:var(--col);margin-inline:auto;display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-4);
+  background:var(--bg-raised);border:1px solid var(--line);border-left:2px solid var(--accent);border-radius:var(--r-3);font:var(--f-ui);color:var(--ink);min-width:0}
+.rs-card[data-status=failed]{border-left-color:var(--crit)}
+.rs-card:is([data-status=stopped],[data-status=interrupted],[data-status=limit]){border-left-color:var(--warn)}
+.rs-head{display:flex;align-items:flex-start;gap:var(--sp-2)}
+.rs-badge{flex:none;margin-top:2px}
+.rs-question{flex:1;min-width:0;margin:0;font:var(--f-h3);overflow-wrap:anywhere}
+.rs-steps{overflow-x:auto}
+.rs-steps .stepper{flex-wrap:wrap}
+.rs-facts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-4);margin:0;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.rs-facts .spin{color:var(--accent)}
+.rs-phase{color:var(--ink);font-weight:var(--w-med)}
+.rs-beat-line{color:var(--ink3)}
+.rs-hint{margin:0;font:var(--f-ui);color:var(--ink2)}
+.rs-wait{margin:0;font:var(--f-meta);color:var(--ink2)}
+.rs-sub{margin:var(--sp-2) 0 0;font:var(--f-cap);color:var(--ink2)}
+.rs-clarify,.rs-plan{display:flex;flex-direction:column;gap:var(--sp-3)}
+
+/* sub-questions */
+.rs-qs{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding-left:var(--sp-5)}
+.rs-q{min-width:0}
+.rs-q-text{margin:0;overflow-wrap:anywhere}
+.rs-q-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);margin-top:var(--sp-1)}
+.rs-q-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2)}
+.rs-q-line .rs-q-text{flex:1 1 16em}
+.rs-q-line .chip .spin{width:10px;height:10px}
+.rs-q-count{font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
+.rs-progress .rs-q[data-status=pending] .rs-q-text{color:var(--ink2)}
+.rs-edit{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) 0;border-bottom:1px solid var(--line)}
+.rs-edit-top{display:flex;align-items:center;gap:var(--sp-2)}
+.rs-edit-top .input{flex:1}
+.rs-scopes{display:flex;flex-wrap:wrap;gap:0 var(--sp-4)}
+
+/* rounds and the sources */
+.rs-rounds{display:flex;flex-direction:column;gap:var(--sp-1)}
+.rs-card details>summary{display:flex;align-items:center;gap:var(--sp-1);min-height:var(--row);cursor:pointer;font:var(--f-meta);color:var(--ink2);list-style:none}
+.rs-card details>summary::-webkit-details-marker{display:none}
+.rs-card details>summary .chev{width:14px;height:14px;rotate:-90deg;transition:rotate var(--t-2) var(--ease)}
+.rs-card details[open]>summary .chev{rotate:0deg}
+.rs-round-body{padding:0 0 var(--sp-2) var(--sp-5);font:var(--f-meta)}
+.rs-round-body ul{margin:var(--sp-1) 0 0;padding-left:18px}
+.rs-ledger{padding-top:var(--sp-2)}
+.rs-table table{font:var(--f-meta)}
+.rs-table td.wrap{max-width:28em;overflow-wrap:anywhere;white-space:normal}
+.rs-table td .chip+.chip{margin-left:var(--sp-1)}
+.rs-table .rs-at{white-space:nowrap;font-variant-numeric:tabular-nums}
+.rs-table tr.rs-hit td{background:var(--accent-soft)}
+.rs-table td:first-child{white-space:nowrap}
+.rs-link{display:block;max-width:100%;margin-top:2px;padding:0;border:0;background:none;color:var(--accent-ink);font:var(--f-meta);text-align:left;text-decoration:underline;overflow-wrap:anywhere;cursor:pointer}
+.rs-acts{padding-top:var(--sp-1)}
+
+/* --- the report entry ------------------------------------------------------------------------------ */
+.rs-slot{order:-1}
+.rs-chip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);margin:0 0 var(--sp-3);font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.rs-outline{position:sticky;top:0;z-index:var(--z-sticky);margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);
+  background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--r-2);font:var(--f-meta)}
+.rs-outline summary{display:flex;align-items:center;gap:var(--sp-1);cursor:pointer;color:var(--ink2);font:var(--f-cap);list-style:none}
+.rs-outline summary::-webkit-details-marker{display:none}
+.rs-outline summary .chev{width:14px;height:14px;rotate:-90deg;transition:rotate var(--t-2) var(--ease)}
+.rs-outline details[open] summary .chev{rotate:0deg}
+.rs-outline ol{display:flex;flex-direction:column;max-height:40vh;overflow:auto;margin:var(--sp-1) 0 0;padding:0;list-style:none}
+.rs-outline li.sub{padding-left:var(--sp-4)}
+.rs-outline button{width:100%;padding:2px var(--sp-1);border:0;border-radius:var(--r-1);background:none;color:var(--ink);font:var(--f-meta);text-align:left;cursor:pointer}
+.rs-outline button:hover{background:var(--bg-sunken)}
+.rs-cite{display:inline;padding:0 2px;border:0;border-radius:var(--r-1);background:var(--accent-soft);color:var(--accent-ink);font:inherit;font-size:.85em;vertical-align:baseline;cursor:pointer}
+.rs-cite:hover{background:var(--accent-edge)}
+.rs-report-acts{margin-top:var(--sp-3)}
+
+@media (prefers-reduced-motion:reduce){.rs-card details>summary .chev,.rs-outline summary .chev{transition:none}}
+@media (forced-colors:active){.rs-card{border-left-color:Highlight}.rs-cite{border:1px solid LinkText}.rs-table tr.rs-hit td{outline:2px solid Highlight}}
+@media print{.rs-outline{position:static}.rs-report-acts,.rs-box{display:none}}

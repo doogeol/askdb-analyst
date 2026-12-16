@@ -31,6 +31,7 @@ NOT_A_LOCAL_PATH = {
     ("picker.js", "`${id}-name`"): "the file name inside askdb's own browser (the folder is chosen above it)",
     ("dashobj.js", 'id: "op-new-title"'): "the name of a new dashboard (its folder is a dashboard folder, not the disk's)",
     ("dashobj.js", 'id: "op-name"'): "a card's name",
+    ("extensions.js", '"data-key": key, value'): "one argument, variable name or header name of an external tool server",
     ("dashtree.js", '"dt-fname"'): "the name of a new dashboard folder (the dashboard tree's own)",
 }
 WIRED_INSIDE = {("data.js", "folderField"), ("picker.js", "pathField")}  # the field builders themselves

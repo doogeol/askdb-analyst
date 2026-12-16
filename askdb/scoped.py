@@ -24,6 +24,8 @@ from .config import Project
 
 # The file the tool servers of the question being asked must open; None for the whole warehouse.
 FILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("askdb_scoped", default=None)
+# True while a plain question (일반 대화) runs: its tool server offers no tool at all (`askdb mcp --plain`).
+PLAIN: contextvars.ContextVar[bool] = contextvars.ContextVar("askdb_plain", default=False)
 KEPT_FOR = 24 * 3600  # seconds an unused copy stays
 FORMAT = 5  # 2: the reuse caches are taken out; 3: the keys of 의미 검색 are kept per source;
 # 4: the spec, relation, trust and picture side tables are stripped too (0.8.2); 5: the tables inside documents
@@ -53,7 +55,7 @@ def _build_lock(name: str) -> threading.Lock:
 def mcp_args() -> list[str]:
     """What a tool server's command gets besides the project."""
     found = FILE.get()
-    return [] if found is None else ["--warehouse", str(found)]
+    return [*(["--plain"] if PLAIN.get() else []), *([] if found is None else ["--warehouse", str(found)])]
 
 
 def q(name: str) -> str:

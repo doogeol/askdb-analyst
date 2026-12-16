@@ -2,6 +2,10 @@
 
 Without a trace file it has exactly one tool (`run_sql`). With one (a CLI backend's
 run) it also has `report`, and both calls are recorded for askdb to read.
+
+`plain` (`askdb mcp --plain`, a question of 일반 대화): the server offers NO tool at all, whatever else
+is given. It still answers the client's list request (recorded as `listed` with `hello`), so the run's
+watch sees askdb's server connected with nothing on it.
 """
 from __future__ import annotations
 
@@ -131,9 +135,12 @@ def _run_batch(project: Project, statements: list[str], max_rows: int, trace: Pa
 
 
 def build_server(project: Project, trace: Path | None = None, hello: bool = False,
-                 live: list[str] | None = None, budget: int | None = None) -> MCPServer:
+                 live: list[str] | None = None, budget: int | None = None, plain: bool = False,
+                 ext: str | None = None, research: dict | None = None) -> MCPServer:
     server = (Heard(trace, "askdb", log_level="WARNING") if hello and trace is not None
               else MCPServer("askdb", log_level="WARNING"))
+    if plain:  # 일반 대화: no data tool, no report, no live web
+        return server
 
     seen: dict = {}
     tally = Tally(trace, budget)
@@ -177,7 +184,11 @@ def build_server(project: Project, trace: Path | None = None, hello: bool = Fals
     if trace is not None:
         _report_tool(server, project, trace, tally)
     if live is not None:  # `--live` given: askdb started this run. Names only narrow what the project allows.
-        readers.append(_web_tool(server, project, trace, live, tally))
+        readers.append(_web_tool(server, project, trace, live, tally, research))
+    if ext is not None:  # `--ext` given: the external tools the person picked for this question (ext_runtime)
+        from .ext_runtime import attach
+
+        attach(server, ext)
     return server
 
 
@@ -185,13 +196,13 @@ WEB_TOOLS = ("read_web", "read_many", "find_pages", "site_search", "sitemap")  #
 
 
 def _web_tool(server: MCPServer, project: Project, trace: Path | None, names: list[str],
-              tally: Tally):
+              tally: Tally, research: dict | None = None):
     """The tools of live reading (design-live-web §4, §14). Every call writes its content-free lines to the
     trace (addresses, times, titles, states, the words searched), never a page's text. Each call counts
     against the question's budget of tool calls (`Tally`)."""
     from . import live as livemod  # only with --live: the server starts faster without it
 
-    reader = livemod.Reader(project, names)
+    reader = livemod.Reader(project, names, **(research or {}))
 
     def call(tool: str, work) -> str:
         with tally.call(tool):
@@ -273,8 +284,14 @@ def _report_tool(server: MCPServer, project: Project, trace: Path, tally: Tally)
 
 
 def serve(project: Project, trace: Path | None = None, hello: bool = False,
-          live: list[str] | None = None, budget: int | None = None) -> None:
-    build_server(project, trace, hello, live, budget).run("stdio")
+          live: list[str] | None = None, budget: int | None = None, plain: bool = False,
+          ext: str | None = None, research: dict | None = None) -> None:
+    server = build_server(project, trace, hello, live, budget, plain, ext, research)
+    if ext is not None and not plain:  # a signal from the AI program also ends the external servers this process started
+        from .ext_runtime import stop_children_on_signal
+
+        stop_children_on_signal(server.ext_proxy)
+    server.run("stdio")
 
 
 def run(project: Project, args) -> None:
@@ -289,7 +306,10 @@ def run(project: Project, args) -> None:
         project.warehouse = Path(args.warehouse).resolve()
         if not project.warehouse.is_file():
             sys.exit("warehouse 파일이 없습니다")
-    serve(project, trace, bool(args.hello), args.live, args.budget)
+    research = ({"research": args.live_research, "pages": args.live_pages, "requests": args.live_requests}
+                if args.live_research else None)
+    serve(project, trace, bool(args.hello), None if args.plain else args.live, args.budget, bool(args.plain), args.ext,
+          research)
 
 
 def main(argv: list[str]) -> None:

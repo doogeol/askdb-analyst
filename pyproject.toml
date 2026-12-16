@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "askdb"
-version = "0.8.8"
+version = "0.8.9"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",
@@ -41,4 +41,4 @@ faulthandler_exit_on_timeout = true
 packages = ["askdb"]
 
 [tool.setuptools.package-data]
-askdb = ["sql/*.sql", "static/*", "data/*.json", "shim.js", "NOTICE-*.txt"]
+askdb = ["sql/*.sql", "static/*", "data/*.json", "shim.js", "NOTICE-*.txt", "koguard_hanja.txt"]

@@ -11,6 +11,7 @@ import * as jobs from "./jobs.js";
 import { attach as attachFold } from "./treefold.js";
 import { statusLine as semanticLine } from "./semanticstatus.js";
 import { detailBox, mailPicker, scopeWords } from "./mailpick.js";
+import * as ao from "./autoorg.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
   files: { word: "파일", glyph: "doc" }, "outlook-live": { word: "Outlook 앱 (실험적)", glyph: "mail" } };
@@ -90,8 +91,14 @@ export function init(given) {
   selectMore = iconButton("more", "고른 분류 메뉴", (e) => openMenu(e.currentTarget, categoryItems(selected)), { cls: "cat-selmore" });
   selectMore.setAttribute("data-key", "cat-selmore");
   newTop = btn("분류", () => createDialog(null), { kind: "quiet small cat-new", glyph: "plus", attrs: { "data-key": "cat-new" } });
-  side = h("div", { class: "src-side" }, searchField, fold.bar(), tree,
-    h("div", { class: "cat-narrow field" }, treeSelect, selectMore), newTop);
+  const orgButton = btn("정리", () => ao.menu("sources", orgButton), { kind: "quiet small cat-org", glyph: "spark", menu: true });
+  const org = ao.attach(app, "sources", { button: orgButton, selected: () => [], inbox: false, refresh: () => loadCategories(), empty: () => nodes().length === 0 });
+  side = h("div", { class: "src-side" }, searchField, fold.bar(), org.slot, tree,
+    h("div", { class: "cat-narrow field" }, treeSelect, selectMore), newTop, orgButton);
+  ao.decorate("sources", tree, (box) => [...box.querySelectorAll(".cat-row[data-id]")].filter((row) => row.dataset.id !== "all").map((row) => ({
+    row, id: row.dataset.id, kind: row.dataset.id === "none" ? "inbox" : "folder", at: row.dataset.id === "none" ? row.querySelector(".cat-more") : row.querySelector(".cat-n") })));
+  ao.decorate("sources", list, (box) => [...box.querySelectorAll(".src[data-source] .src-name")].map((row) => ({
+    row, id: row.closest(".src").dataset.source, kind: "item" })));
   layout = h("div", { class: "src-layout" }, side, h("div", { class: "src-main" }, damaged, list, left));
   app.pane("sources", side, layout, { view: "sources", rail: false });
   column = h("div", { class: "column src-page" },
@@ -875,6 +882,7 @@ function categoryItems(id) {
     { label: "하위 분류", icon: "folder-plus", disabled: depthOf(node) >= DEPTH, onSelect: () => { keep(id); createDialog(id); } },
     ...(childrenOf(id).length ? fold.menuItems(id) : []),
     { label: "이동…", icon: "move", onSelect: () => { keep(id); moveDialog(id); } },
+    ...ao.folderItems("sources", id, node.name),
     "sep",
     { label: "삭제", icon: "trash", hint: "Delete", danger: true, onSelect: () => { keep(id); removeCategory(id); } },
   ];
@@ -1195,6 +1203,7 @@ function sourceCard(source) {
     warehouse.exists && { label: "그림과 표…", icon: "image", onSelect: () => openCatalog(app, { source: source.name }) },
     warehouse.exists && { label: "그림 읽기…", icon: "doc", onSelect: () => sourceDialog(app, source.name) },
     cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
+    cats && !cats.error && ao.itemItems("sources", [source.name])[0],
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
     bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },
     source.type === "folder" && !isMailbox(source) && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },

@@ -6,6 +6,7 @@ import { openChatShare } from "./wikishare.js";
 import { openOrganize } from "./explorerai.js";
 import { attach as attachFold } from "./treefold.js";
 import * as keywords from "./keywords.js";
+import * as ao from "./autoorg.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -392,6 +393,7 @@ function bulkItems(ids) {
     { label: `${ids.length}개 이동…`, icon: "move", onSelect: () => moveDialog(ids) },
     { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => cut(ids) },
     chats.length > 0 && { label: all ? "고정 해제" : "고정", icon: "pin", onSelect: () => put(chats.map((n) => n.id), { pinned: !all }) },
+    ...ao.itemItems("chats", ids),
     "sep", { label: "선택 해제", icon: "x", onSelect: () => endSelecting() },
     "sep", { label: `${ids.length}개 삭제`, icon: "trash", hint: "Del", danger: true, onSelect: () => remove(ids) },
   ];
@@ -416,6 +418,7 @@ function nodeItems(m, node, key) {
       ui.clip.size > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => paste(id) },
       "sep", rename, move, ...common,
       "sep", ...fold.menuItems(id), ...sortItems(id),
+      ...ao.folderItems("chats", id, title(node)),
       "sep", erase,
     ];
   }
@@ -425,6 +428,7 @@ function nodeItems(m, node, key) {
     "sep", rename,
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },
     move, ...common,
+    ...ao.itemItems("chats", [id]),
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, id) },
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },
     app.hasExcel() && { label: "엑셀로 내보내기", icon: "export", onSelect: () => downloadFrom(app.excelUrl(id), "askdb.xlsx") },
@@ -1084,7 +1088,7 @@ function onDrop(e) {
 function build() {
   const action = (glyph, label, onclick) => iconButton(glyph, label, onclick, { tip: label, cls: "small ex-act" });
   const parts = {};
-  parts.ai = action("spark", "AI로 정리하기", () => openOrganize(app));
+  parts.ai = action("spark", "정리", () => ao.menu("chats", parts.ai));  // the 정리 menu holds the old 'AI로 정리하기' too
   parts.select = action("list-check", "여러 개 선택", () => (ui.selecting ? endSelecting() : (ui.selecting = true, paint())));
   parts.select.setAttribute("aria-pressed", "false");
   parts.tools = action("list", "정렬", () => openMenu(parts.tools, [
@@ -1167,7 +1171,11 @@ function build() {
   parts.loading = h("div", { class: "ex-loading", hidden: true });
   parts.status = h("p", { class: "sr", role: "status" });
   parts.scroll = h("div", { class: "ex-scroll", tabindex: "-1" }, parts.loading, parts.trees, parts.results, parts.empty);
-  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, fold.bar(), parts.searchBox, parts.bar, parts.scroll, parts.status);
+  const org = ao.attach(app, "chats", { button: parts.ai, selected: () => picked(), refresh: () => app.loadChats(),
+    empty: () => !model().nodes.some((n) => n.type === "folder"), legacy: { label: "AI로 정리하기 (직접 고르기)", run: () => openOrganize(app) } });
+  ao.decorate("chats", parts.trees, (root) => [...root.querySelectorAll(".ex-row[data-id]")].map((row) => ({
+    row, id: row.dataset.id, kind: row.classList.contains("is-folder") ? "folder" : "item", at: row.querySelector(".ex-count") })));
+  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, fold.bar(), org.slot, parts.searchBox, parts.bar, parts.scroll, parts.status);
 
   // `ui.closeMenu` clears aria-expanded on its anchor, which may be a folder row: put it back.
   new MutationObserver((records) => {

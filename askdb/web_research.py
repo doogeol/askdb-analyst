@@ -1,0 +1,432 @@
+"""Web server: 딥리서치 routes. `ctx` is built by `web.create_app`.
+
+A research runs as one task per research id, held in `hub.research["tasks"]`. Each sub-question holds
+one of the app's answer slots (`ctx.slots`) while it runs, waits for a sync that is swapping its
+warehouse in, and is counted in `hub.research["reading"]` so that a swap waits for it in turn.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime as dt
+import json
+import traceback
+import uuid
+
+from starlette.responses import Response
+from starlette.routing import Route
+
+from . import agent, apps, backends, chats, research
+from . import research_plan as rp
+from .research import ResearchError
+
+MAX_RUNNING = 3  # researches running at once over all projects (each also holds answer slots)
+MAX_QUESTION = 4000
+
+
+def routes(ctx) -> list:
+    def state_of(hub) -> dict:
+        if not isinstance(getattr(hub, "research", None), dict):
+            hub.research = {}
+        hub.research.setdefault("tasks", {})
+        hub.research.setdefault("reading", 0)
+        return hub.research
+
+    def running(hub, rid: str) -> bool:
+        task = state_of(hub)["tasks"].get(rid)
+        return task is not None and not task.done()
+
+    def refused(exc: ResearchError):
+        return ctx.ApiError(exc.status, exc.message, exc.code)
+
+    def view(project, hub, rid: str) -> dict:
+        try:
+            return research.view(project, rid, running(hub, rid))
+        except ResearchError as exc:
+            raise refused(exc) from None
+
+    def owned(project, rid: str, chat: str | None = None) -> research.Store:
+        try:
+            store = research.Store(project, rid).must_exist()
+        except ResearchError as exc:
+            raise refused(exc) from None
+        return store
+
+    def idle(project, hub, rid: str) -> dict:
+        """The state of a research no one runs now; 409 while this app or the command line runs it."""
+        if running(hub, rid):
+            raise ctx.ApiError(409, "이 조사는 진행 중입니다. 먼저 중지하세요.", "busy")
+        shown = research.view(project, rid, False)
+        if shown["status"] == "elsewhere":
+            raise ctx.ApiError(409, "다른 곳(명령줄)에서 진행 중인 조사입니다.", "busy")
+        return shown
+
+    class Gate:
+        """What one sub-question holds while it runs: an answer slot, and the swap gate."""
+
+        def __init__(self, hub):
+            self.hub = hub
+
+        async def __aenter__(self):
+            await ctx.slots.acquire()
+            try:
+                while self.hub.sync.get("swapping"):
+                    await asyncio.sleep(0.1)
+            except BaseException:
+                ctx.slots.release()
+                raise
+            state_of(self.hub)["reading"] += 1  # no await since the check: the swap gate sees it
+            return self
+
+        async def __aexit__(self, *exc):
+            state_of(self.hub)["reading"] -= 1
+            ctx.slots.release()
+            return False
+
+    def chat_extra(project, node: dict):
+        """The chat's scope, as a question of the chat has it (web_cats.scope_hook)."""
+        scope = node.get("scope") or []
+        if not scope:
+            return None
+        from .web_cats import resolve_scope
+
+        try:
+            only, labels = resolve_scope(project, scope)
+        except LookupError as exc:
+            raise ctx.ApiError(409, str(exc), "empty_scope") from None
+        return agent.Extra(only=only, notes=[agent.scope_note(only, labels)])
+
+    def posted(project, hub):
+        def on_done(store: research.Store, state: dict, report: str) -> str | None:
+            """The report as an entry of its chat, so that it reads, exports and is followed up as an answer."""
+            cid = state.get("chat")
+            if not cid or hub.store is None:
+                return None
+            from .web import MAX_ROWS
+
+            shown = research.first_chart(project, store.id)
+            if shown.get("result") and len(shown["result"]["rows"]) > MAX_ROWS:
+                shown["result"] = {**shown["result"], "rows": shown["result"]["rows"][:MAX_ROWS], "truncated": True}
+            tokens = state.get("tokens") or [0, 0]
+            eid = uuid.uuid4().hex[:8]
+            entry = {"id": eid, "question": state["question"], "at": dt.datetime.now().isoformat(timespec="seconds"),
+                     "text": report, "assumptions": [], "clarification": None, "sql": shown.get("sql"),
+                     "result": shown.get("result"), "chart": shown.get("chart"), "queries": [],
+                     "tokens": {"in": tokens[0], "out": tokens[1]}, "artifact": None, "error": None,
+                     "backend": state.get("backend") or "", "model": state.get("model") or "", "effort": None,
+                     "seconds": state.get("seconds", 0.0), "digest": research.digest(report), "sources": [],
+                     "research": store.id}
+            try:
+                hub.store.append(cid, entry)
+            except chats.ChatError:  # a deleted or full chat: the report stays in the research folder
+                return None
+            except Exception:
+                traceback.print_exc()
+                return None
+            return eid
+        return on_done
+
+    def launch(name: str, project, hub, rid: str, extra, **options) -> None:
+        tasks = state_of(hub)["tasks"]
+
+        async def go():
+            with apps.clicked():  # started by a person's press, as a question is
+                engine = research.Engine(project, rid, gate=Gate(hub), extra=extra, on_done=posted(project, hub),
+                                         owner=f"app:{id(ctx)}", **options)
+                await engine.run()
+
+        task = asyncio.create_task(go())
+        tasks[rid] = task
+        task.add_done_callback(lambda done: tasks.pop(rid, None) if tasks.get(rid) is done else None)
+
+    def total_running() -> int:
+        return sum(1 for hub in ctx.hubs.values() for task in state_of(hub)["tasks"].values() if not task.done())
+
+    def not_plain(node: dict) -> None:
+        if node.get("mode") == "plain":  # 일반 대화 says no registered data is used
+            raise ctx.ApiError(409, "일반 대화에서는 딥리서치를 쓸 수 없습니다. 자료 질문으로 바꾼 뒤 하세요.", "plain_chat")
+
+    def not_plain_research(project, hub, store, rid: str) -> None:
+        """Before anything of a stored research changes: its chat may have become 일반 대화 meanwhile."""
+        chat = research.Store(project, rid).state().get("chat")
+        not_plain(chat_of(project, hub, store, chat))
+
+    def can_start(project, hub, node: dict) -> None:
+        settings, choice, ai = backends.current()
+        if not ai["ready"]:
+            raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
+        if ctx.testing():
+            raise ctx.ApiError(409, "연결 테스트 중에는 조사할 수 없습니다.", "busy")
+        if hub.busy == "sync" and not project.warehouse.is_file():
+            raise ctx.ApiError(409, "첫 동기화가 끝나야 조사할 수 있습니다.", "busy")
+        if not project.warehouse.is_file():
+            raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
+        if node["count"] >= chats.MAX_ENTRIES:
+            raise ctx.ApiError(409, chats.FULL, "too_long")
+        if total_running() >= MAX_RUNNING:
+            raise ctx.ApiError(409, f"딥리서치는 동시에 {MAX_RUNNING}개까지 진행합니다. 진행 중인 조사가 끝난 뒤 다시 하세요.",
+                               "queue_full")
+
+    def chat_of(project, hub, store, cid) -> dict:
+        if not isinstance(cid, str) or not chats.ID.fullmatch(cid):
+            raise ctx.ApiError(404, "대화를 찾을 수 없습니다.", "not_found")
+        return ctx.chat_node(store, cid)
+
+    def modes_path(project):
+        return research.folder(project) / "modes.json"
+
+    def modes(project) -> dict:
+        try:
+            found = json.loads(modes_path(project).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {k: True for k, v in found.items() if v is True and chats.ID.fullmatch(str(k))} if isinstance(found, dict) else {}
+
+    # -- routes
+
+    @ctx.api
+    async def list_items(request):
+        _, project, hub, store = ctx.open_store(request)
+        cid = request.query_params.get("chat")
+        chat_of(project, hub, store, cid)
+        ids = await ctx.blocking(research.list_ids, project)
+        items = []
+        for rid in ids:
+            shown = view(project, hub, rid)
+            if shown["chat"] == cid:
+                items.append(shown)
+        return {"items": items, "mode": bool(modes(project).get(cid)), "settings": research.settings_view()}
+
+    @ctx.api
+    async def create(request):
+        _, project, hub, store = ctx.open_store(request)
+        data = await ctx.body(request)
+        node = chat_of(project, hub, store, data.get("chat"))
+        not_plain(node)
+        question = data.get("question")
+        question = question.strip() if isinstance(question, str) else ""
+        if not 1 <= len(question) <= MAX_QUESTION:
+            raise ctx.ApiError(400, f"질문은 1~{MAX_QUESTION}자여야 합니다.")
+        for rid in await ctx.blocking(research.list_ids, project):
+            if running(hub, rid) and research.Store(project, rid).state().get("chat") == node["id"]:
+                raise ctx.ApiError(409, "이 대화에서 진행 중인 조사가 있습니다.", "busy")
+        can_start(project, hub, node)
+        extra = chat_extra(project, node)
+        try:
+            made = research.new_store(project, node["id"], question, scope=node.get("scope"))
+        except ResearchError as exc:
+            raise refused(exc) from None
+        store.name_from_question(node["id"], question)
+        launch("", project, hub, made.id, extra)
+        return {"research": view(project, hub, made.id)}, 202
+
+    @ctx.api
+    async def show(request):
+        _, project, hub = ctx.open_project(request)
+        return {"research": view(project, hub, request.path_params["rid"])}
+
+    @ctx.api
+    async def clarify(request):
+        _, project, hub, store = ctx.open_store(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        idle(project, hub, rid)
+        data = await ctx.body(request)
+        not_plain_research(project, hub, store, rid)
+        try:
+            state = research.answer_clarify(project, rid, data.get("answers"), ctx.boolean(data, "skip", False))
+        except ResearchError as exc:
+            raise refused(exc) from None
+        node = chat_of(project, hub, store, state.get("chat"))
+        can_start(project, hub, node)
+        launch("", project, hub, rid, chat_extra(project, node))
+        return {"research": view(project, hub, rid)}
+
+    @ctx.api
+    async def edit_plan(request):
+        _, project, hub = ctx.open_project(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        idle(project, hub, rid)
+        data = await ctx.body(request)
+        try:
+            research.edit_plan(project, rid, data.get("questions"))
+        except ResearchError as exc:
+            raise refused(exc) from None
+        return {"research": view(project, hub, rid)}
+
+    async def run_again(request, prepare) -> dict:
+        _, project, hub, store = ctx.open_store(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        idle(project, hub, rid)
+        not_plain_research(project, hub, store, rid)
+        try:
+            state = prepare(project, rid)
+        except ResearchError as exc:
+            raise refused(exc) from None
+        node = chat_of(project, hub, store, state.get("chat"))
+        can_start(project, hub, node)
+        launch("", project, hub, rid, chat_extra(project, node))
+        return {"research": view(project, hub, rid)}
+
+    @ctx.api
+    async def approve(request):
+        return await run_again(request, research.approve)
+
+    @ctx.api
+    async def resume(request):
+        def prepare(project, rid):
+            shown = research.view(project, rid, False)
+            if shown["status"] not in ("stopped", "interrupted", "limit", "failed"):
+                raise ResearchError("멈춘 조사만 이어서 할 수 있습니다.", code="stale")
+            return research.prepare_continue(project, rid)
+        return await run_again(request, prepare)
+
+    @ctx.api
+    async def redo(request):
+        qid = request.path_params["qid"]
+        return await run_again(request, lambda project, rid: research.redo(project, rid, qid))
+
+    @ctx.api
+    async def stop(request):
+        _, project, hub = ctx.open_project(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        task = state_of(hub)["tasks"].get(rid)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(task), 10)
+        return {"research": view(project, hub, rid)}
+
+    @ctx.api
+    async def remove(request):
+        _, project, hub = ctx.open_project(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        idle(project, hub, rid)
+        await ctx.blocking(research.delete, project, rid)
+        return {}
+
+    @ctx.api
+    async def ledger(request):
+        _, project, _ = ctx.open_project(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        return {"sources": await ctx.blocking(research.ledger_view, project, rid)}
+
+    @ctx.api
+    async def report(request):
+        _, project, _ = ctx.open_project(request)
+        store = owned(project, request.path_params["rid"])
+        text = await ctx.blocking(store.report)
+        if text is None:
+            raise ctx.ApiError(404, "보고서가 아직 없습니다.", "not_found")
+        return ctx.attachment(text.encode("utf-8"), "text/markdown; charset=utf-8", f"딥리서치-{store.id}.md")
+
+    @ctx.api
+    async def to_wiki(request):
+        """The report offered as a wiki note under its chat entry; the person still confirms it there."""
+        _, project, hub, store = ctx.open_store(request)
+        rid = request.path_params["rid"]
+        made = owned(project, rid)
+        state = made.state()
+        text = made.report()
+        if text is None or not state.get("entry") or not state.get("chat"):
+            raise ctx.ApiError(409, "보고서가 대화에 올라간 뒤 보낼 수 있습니다.", "stale")
+        from . import wiki_chat
+
+        title = rp.one_line(text.split("\n", 1)[0].lstrip("# "), 120) or "딥리서치 보고서"
+        notes, _ = await ctx.blocking(wiki_chat.prepare, project, state["question"],
+                                      [{"folder": "딥리서치", "title": title, "body": text}])
+        if not notes:
+            raise ctx.ApiError(409, "보고서가 위키 문서로 쓰기에 너무 깁니다. 내려받아 나눠서 옮기세요.", "too_long")
+        try:
+            entries = store.entries(state["chat"])
+        except chats.ChatError as exc:
+            raise ctx.ApiError(exc.status, exc.message, exc.code) from None
+        if not any(e.get("id") == state["entry"] for e in entries):
+            raise ctx.ApiError(404, "보고서 답변을 찾을 수 없습니다.", "not_found")
+        # No await between reading and writing the chat: an answer appended meanwhile is not lost.
+        _rewrite(store, state["chat"], state["entry"], {"wiki_notes": notes})
+        return {"ok": True, "note": {"folder": notes[0]["folder"], "title": notes[0]["title"]}}
+
+    @ctx.api
+    async def put_mode(request):
+        _, project, hub, store = ctx.open_store(request)
+        data = await ctx.body(request)
+        node = chat_of(project, hub, store, data.get("chat"))
+        on = ctx.boolean(data, "on", False)
+
+        def write():
+            found = modes(project)
+            if on:
+                found[node["id"]] = True
+            else:
+                found.pop(node["id"], None)
+            research.folder(project).mkdir(parents=True, exist_ok=True)
+            research._write(modes_path(project), json.dumps(found))
+        await ctx.blocking(write)
+        return {"mode": on}
+
+    @ctx.api
+    async def show_settings(request):
+        return research.settings_view()
+
+    @ctx.api
+    async def put_settings(request):
+        data = await ctx.body(request)
+        changes = {k: data[k] for k in ("confirm_plan", "concurrency", "max_calls", "max_rounds", "web_pages",
+                                        "web_requests") if k in data}
+        try:
+            await ctx.blocking(research.save_settings, changes)
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+        return research.settings_view()
+
+    async def stopping():
+        tasks = [task for hub in ctx.hubs.values() for task in state_of(hub)["tasks"].values() if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=10)
+
+    def activity() -> list[dict]:
+        return [{"kind": "research", "project": name, "text": f"딥리서치 진행 중: {name}"}
+                for name, hub in ctx.hubs.items()
+                if any(not task.done() for task in state_of(hub)["tasks"].values())]
+
+    ctx.shutdown_hooks.append(stopping)
+    ctx.activity_hooks.append(activity)
+    base = ctx.base + "/research"
+    one = base + "/{rid}"
+    return [Route("/api/research/settings", show_settings, methods=["GET"]),
+            Route("/api/research/settings", put_settings, methods=["PUT"]),
+            Route(base, list_items, methods=["GET"]), Route(base, create, methods=["POST"]),
+            Route(base + "/mode", put_mode, methods=["PUT"]),  # before "{rid}"
+            Route(one, show, methods=["GET"]), Route(one, remove, methods=["DELETE"]),
+            Route(one + "/clarify", clarify, methods=["POST"]), Route(one + "/plan", edit_plan, methods=["PUT"]),
+            Route(one + "/approve", approve, methods=["POST"]), Route(one + "/stop", stop, methods=["POST"]),
+            Route(one + "/continue", resume, methods=["POST"]),
+            Route(one + "/questions/{qid}/redo", redo, methods=["POST"]),
+            Route(one + "/ledger", ledger, methods=["GET"]), Route(one + "/report.md", report, methods=["GET"]),
+            Route(one + "/wiki", to_wiki, methods=["POST"])]
+
+
+def _rewrite(store: chats.ChatStore, cid: str, eid: str, fields: dict) -> None:
+    """One entry of a chat with `fields` added, the file written whole (the store has no such call yet)."""
+    path = store._path(cid)
+    with store._writing():
+        lines = path.read_text(encoding="utf-8").splitlines()
+        out = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                out.append(line)
+                continue
+            if isinstance(entry, dict) and entry.get("id") == eid:
+                line = chats._line({**entry, **fields})
+            out.append(line)
+        research._write(path, "\n".join(out) + "\n")

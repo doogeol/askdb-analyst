@@ -58,5 +58,6 @@ def test_a_project_is_opened_once_per_run_and_a_question_is_announced(tmp_path, 
         for _ in range(2):
             assert c.get("/api/projects/shop").json()["newer_format"] == {"folder": "backups"}
         assert opened == ["shop"]
-        assert ask(c, new_chat(c)).json()["code"] == "no_warehouse"
+        # a project without sources starts new chats in 일반 대화; a chat of 자료 질문 still needs a sync
+        assert ask(c, new_chat(c, mode="data")).json()["code"] == "no_warehouse"
         assert asked == [c.app.state.hubs["shop"]]

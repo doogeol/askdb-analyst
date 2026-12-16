@@ -40,7 +40,8 @@ TOP_FILES = ("project.yaml", "categories.yml", "evals.yml", ".gitignore")
 # `pictures/` (0.8.7): the pictures taken out of documents, their thumbnails and what was read of them. A
 # backup that has it is refused by askdb 0.8.6 and older, as one with `boards/` is by 0.7.0.
 # `dashboards/` (0.8.8): the dashboard tree; refused by 0.8.7 and older.
-TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "dashboards", "boards", "local", "pictures")
+# `research/` (0.8.9): 깊이 조사 reports; refused by 0.8.8 and older.
+TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "dashboards", "boards", "local", "pictures", "research")  # research: 딥리서치
 REPORTS = "artifacts"  # only when asked for
 # What a project bundle (kind "export", design §7.1) holds. Anything not named here is not in it:
 # the list is an allow-list, so `local/`, the warehouse, `repos/`, `sites/` and the config folder

@@ -295,18 +295,19 @@
 .composer>.composer-saved{grid-row:1}
 .composer>.composer-why{grid-row:2}
 .composer-bar>.mp-notice{grid-row:3}
-.composer>.composer-chips{grid-row:4;display:flex;flex-wrap:wrap;gap:var(--sp-1)}
-.composer>.composer-tray{grid-row:5}
-.composer>.composer-shots{grid-row:6}
-.composer>.composer-box{grid-row:7}
-.composer-bar>.mp-row{grid-row:8}
-.composer>.composer-hint{grid-row:9}
-.composer>.composer-note{grid-row:10}
-.composer>.composer-usage{grid-row:11}
+.composer>.composer-plain{grid-row:4}
+.composer>.composer-chips{grid-row:5;display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.composer>.composer-tray{grid-row:6}
+.composer>.composer-shots{grid-row:7}
+.composer>.composer-box{grid-row:8}
+.composer-bar>.mp-row{grid-row:9}
+.composer>.composer-hint{grid-row:10}
+.composer>.composer-note{grid-row:11}
+.composer>.composer-usage{grid-row:12}
 /* The thread fades out over its last 24 px above the composer instead of ending on a hard edge; the thread's bottom padding clears it. */
 .composer{position:relative}
 .composer::after{content:"";position:absolute;left:0;right:0;bottom:100%;height:var(--sp-6);background:linear-gradient(to bottom,transparent,var(--bg));pointer-events:none}
-.composer::before{content:"";grid-column:1;grid-row:4 / 9;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
+.composer::before{content:"";grid-column:1;grid-row:5 / 10;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
 .composer:has(.composer-box:focus-within)::before{outline:2px solid var(--focus);outline-offset:0}
 .composer-why:empty{display:none}
 .composer-why{display:flex;flex-direction:column;gap:var(--sp-2)}
@@ -554,3 +555,41 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .op-keep .help{margin:var(--sp-1) 0 0 var(--sp-6)}
 @media (prefers-reduced-motion:reduce){.obj-pin-box .obj-pin{transition:none}}
 @media print{.obj-pin-box,.pick-bar{display:none!important}}
+
+/* --- 일반 대화 (design-plain-chat) ---------------------------------------------------------------------
+   The mode chip of the control row and of the head, the notice line with its switch above the box, the @ picks
+   among the chips, and the thin line in the thread where the conversation changed its mode. */
+.kind-pick{max-width:160px}
+.kind-pick.plain{background:var(--info-soft);color:var(--info);border-color:transparent}
+.kind-pick.plain:hover:not(:is(:disabled,[aria-disabled=true])){background:var(--info-soft);border-color:var(--info)}
+.pick-src{max-width:120px}
+.pick-src[hidden],.composer-plain[hidden]{display:none}
+.composer-plain{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);margin-bottom:var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.composer-plain>.icon{flex:none;color:var(--info)}
+.composer-plain .cp-text{flex:1 1 12em;min-width:0}
+.composer-plain.looks>.icon{color:var(--accent)}
+.composer-plain .cp-search{flex:none;font:var(--f-meta)}
+.composer .composer-chips .chip.pick{background:var(--accent-soft);color:var(--accent-ink)}
+.viewhead .mode-chip{flex:none}
+.viewhead .mode-chip.plain{background:var(--info-soft);color:var(--info);font-weight:var(--w-med)}
+.q-fact.q-plain{color:var(--info)}
+.mode-switch{display:flex;align-items:center;gap:var(--sp-3);margin:var(--sp-5) 0;color:var(--ink3);font:var(--f-meta)}
+.mode-switch::before,.mode-switch::after{content:"";flex:1;border-top:1px solid var(--line)}
+.mode-switch>span{flex:none;white-space:nowrap}
+.basis-mode{margin:0 0 var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+@container composer (max-width:439px){
+  .kind-pick .cb-val,.kind-pick .chev{display:none}
+  .kind-pick{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
+}
+@media (forced-colors:active){
+  .kind-pick.plain,.viewhead .mode-chip.plain{border:1px solid Highlight}
+  .mode-switch::before,.mode-switch::after{border-top-color:CanvasText}
+}
+/* 언어 점검 (koguard.js): a part of another script the server could not fix, dimmed with a '?'; the folded reasoning */
+.kg-stray{opacity:.55;text-decoration:underline dotted;text-decoration-color:var(--ink3);text-underline-offset:3px;cursor:help}
+.kg-stray>sup{margin-left:1px;font:var(--f-cap);color:var(--ink3)}
+.kg-reasoning>summary{cursor:pointer;color:var(--ink3);font:var(--f-meta)}
+.kg-reasoning-text{margin:var(--sp-2) 0 0;max-height:320px;overflow:auto;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--bg-sunken);color:var(--ink2);font:var(--f-code);white-space:pre-wrap;overflow-wrap:anywhere}
+@media print{.kg-reasoning{display:none}}
+.composer.plain-chat .rs-toggle{display:none}
+.composer.plain-talk .ext-pick{display:none}

@@ -3,6 +3,8 @@
 import { h, fill, btn, summary, num, seconds } from "./ui.js";
 import { claimsSection } from "./spectrust.js";
 import { answeredBy, switchedFrom } from "./connections.js";
+import { noticeLine as koguardNotice } from "./koguard.js";
+import { basisSections } from "./extensions.js";
 
 export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " ");
 
@@ -11,9 +13,15 @@ export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " "
 export const livePages = (entry, all = false) => (Array.isArray(entry.basis?.live) ? entry.basis.live : [])
   .filter((line) => (all || line.state === "ok") && (all || !line.kind || line.kind === "page")).length;
 
-export const has = (entry, parts) => !!(entry.connection || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
+// An answer of 일반 대화 always has one line to say (with or without data), so the 근거 button is there.
+export const PLAIN_NONE = "일반 대화 — 자료 없이 답함";
+export const PLAIN_LOOKUP = "일반 대화 — 자료를 찾아보고 답함";
+const plainOnly = (entry) => entry.mode === "plain" && !entry.lookup;
+
+export const has = (entry, parts) => !!(entry.mode === "plain" || entry.connection || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
   || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
-  || (entry.sql && !entry.error));
+  || (entry.sql && !entry.error) || !!entry.koguard?.notice
+  || entry.ext_calls?.length || entry.skills_applied?.length);
 
 function tableRow(table) {
   const name = `${table.schema}.${table.table}`;
@@ -123,18 +131,21 @@ export function fillPanel(panel, entry, parts) {
   const sql = parts.sql && entry.sql;
   fill(panel,
     entry.connection && h("p", { class: "basis-conn" }, [answeredBy(entry), switchedFrom(entry)].filter(Boolean).join("\n")),
+    entry.mode === "plain" && h("p", { class: "basis-mode" }, plainOnly(entry) ? PLAIN_NONE : PLAIN_LOOKUP),
     entry.basis?.synced_at && h("p", { class: "basis-time" },
       `${entry.basis.live?.length ? "모아 둔 자료 기준" : "자료 기준"} ${timeText(entry.basis.synced_at)}`),
     section(`basis-l-${entry.id}`, "실시간", live(entry)),
     section(`basis-m-${entry.id}`, "시간", timing(entry)),
-    section(`basis-t-${entry.id}`, "표", tables(entry)),
+    !plainOnly(entry) && section(`basis-t-${entry.id}`, "표", tables(entry)),
     section(`basis-d-${entry.id}`, "문서", parts.documents),
+    basisSections(entry),  // 외부 도구, 적용한 스킬 (extensions.js)
     section(`basis-s-${entry.id}`, "SQL",
       sql && [parts.code(entry.sql, `${entry.id}-sql`),
         h("div", { class: "row" }, btn("SQL 화면에서 열기", () => parts.open(entry.sql), { kind: "small", glyph: "table" }))],
       queries.length > 0 && h("details", { open: !entry.sql },
         summary(`중간 조회 ${num(queries.length)}개`, { "data-key": `${entry.id}-queries` }),
         queries.map((q, i) => parts.code(q, `${entry.id}-q${i}`)))),
+    section(`basis-k-${entry.id}`, "언어 점검", koguardNotice(entry)),  // what koguard.py changed, and the original
     claimsSection(entry),  // 주장: per-sentence marks of the checks (spectrust.js)
     visualLine(entry),
     parts.tokens && h("p", { class: "how-tokens" }, parts.tokens),

@@ -1,0 +1,158 @@
+"""딥리서치 through the web routes (web_research.py) and the command line (research_cli.py), with fake models."""
+from __future__ import annotations
+
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+from askdb import backends, cli, research, web
+from askdb.config import Project
+from test_research import Fake
+
+BASE = "http://127.0.0.1:8765"
+API = "/api/projects/shop"
+POST = {"Origin": BASE}
+READY = {"ready": True, "reason": None}
+
+
+@pytest.fixture
+def project(tmp_path):
+    project = Project(tmp_path / "ws" / "shop")
+    project.init()
+    project.warehouse.touch()
+    return project
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    choice = backends.Choice("claude_api", "fake-1", "saved")
+    monkeypatch.setattr(backends, "current", lambda: ({}, choice, dict(READY)))
+    found = Fake(delay=0.01)
+    monkeypatch.setattr(research, "MODELS", found)
+    return found
+
+
+@pytest.fixture
+def c(project, fake):
+    with TestClient(web.create_app(project.root.parent, 8765, "tok"), base_url=BASE) as client:
+        client.cookies.set("askdb_8765", "tok")
+        yield client
+
+
+def send(c, method, path, data=None):
+    return c.request(method, path, json=data if data is not None else {}, headers=POST)
+
+
+def until(c, rid, statuses, seconds=20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        shown = c.get(f"{API}/research/{rid}").json()["research"]
+        if shown["status"] in statuses:
+            return shown
+        time.sleep(0.05)
+    raise AssertionError(shown)
+
+
+def new_chat(c) -> str:
+    # 자료 질문: a project with no source yet would start a 일반 대화, where 딥리서치 is refused
+    made = send(c, "POST", f"{API}/chats", {"type": "chat", "parent": None, "mode": "data"})
+    assert made.status_code in (200, 201), made.text
+    return made.json()["node"]["id"]
+
+
+def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
+    cid = new_chat(c)
+    assert send(c, "PUT", f"{API}/research/mode", {"chat": cid, "on": True}).json() == {"mode": True}
+    listed = c.get(f"{API}/research", params={"chat": cid}).json()
+    assert listed["mode"] is True and listed["items"] == [] and listed["settings"]["confirm_plan"] is True
+    made = send(c, "POST", f"{API}/research", {"chat": cid, "question": "환불 정책과 매출의 관계는?"})
+    assert made.status_code == 202, made.text
+    rid = made.json()["research"]["id"]
+    shown = until(c, rid, {"waiting_plan"})  # the first research waits for its plan to be approved
+    assert len(shown["plan"]["questions"]) == 4 and shown["estimate"]["calls"] > 4
+    assert send(c, "POST", f"{API}/research/{rid}/approve").status_code == 200
+    shown = until(c, rid, {"done", "failed"})
+    assert shown["status"] == "done" and shown["entry"], shown
+    assert shown["progress"]["research"] == [4, 4] and shown["sources_count"] >= 2
+    chat = c.get(f"{API}/chats/{cid}").json()
+    entry = chat["entries"][-1]
+    assert entry["research"] == rid and entry["id"] == shown["entry"] and "## 출처 목록" in entry["text"]
+    assert entry["digest"].startswith("[딥리서치 보고서]") and entry["sql"] and entry["result"]["rows"] == [[100]]
+    ledger = c.get(f"{API}/research/{rid}/ledger").json()["sources"]
+    assert ledger[0]["id"] == "S1" and {s["kind"] for s in ledger} >= {"doc", "sql"}
+    report = c.get(f"{API}/research/{rid}/report.md")
+    assert report.status_code == 200 and report.text.startswith("# ") and "attachment" in report.headers["content-disposition"]
+    wiki = send(c, "POST", f"{API}/research/{rid}/wiki")
+    assert wiki.status_code == 200 and wiki.json()["note"]["folder"] == "딥리서치", wiki.text
+    entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
+    assert entry["wiki_notes"][0]["title"] and entry["research"] == rid
+    # one sub-question again: a new report entry
+    assert send(c, "POST", f"{API}/research/{rid}/questions/q2/redo").status_code == 200
+    shown = until(c, rid, {"done", "failed"})
+    assert shown["status"] == "done" and len(c.get(f"{API}/chats/{cid}").json()["entries"]) == 2
+    assert send(c, "DELETE", f"{API}/research/{rid}").json() == {}
+    assert c.get(f"{API}/research/{rid}").status_code == 404
+    assert c.get(f"{API}/research", params={"chat": cid}).json()["items"] == []
+
+
+def test_stop_continue_settings_and_refusals(c, fake, project):
+    research.save_settings({"used": True})  # plans start at once
+    fake.delay = 0.5
+    cid = new_chat(c)
+    rid = send(c, "POST", f"{API}/research", {"chat": cid, "question": "느린 조사"}).json()["research"]["id"]
+    until(c, rid, {"running"})
+    again = send(c, "POST", f"{API}/research", {"chat": cid, "question": "또 하나"})
+    assert again.status_code == 409 and again.json()["code"] == "busy"
+    assert send(c, "DELETE", f"{API}/research/{rid}").status_code == 409  # stop first
+    stopped = send(c, "POST", f"{API}/research/{rid}/stop").json()["research"]
+    assert stopped["status"] == "stopped"
+    fake.delay = 0.0
+    assert send(c, "POST", f"{API}/research/{rid}/continue").status_code == 200
+    assert until(c, rid, {"done", "failed"})["status"] == "done"
+    assert send(c, "POST", f"{API}/research/{rid}/continue").json()["code"] == "stale"
+    settings = c.get("/api/research/settings").json()
+    assert settings["max_calls"] == 150 and settings["web_pages"] == 200 and settings["max_concurrency"] >= 1
+    assert send(c, "PUT", "/api/research/settings", {"max_calls": 5}).status_code == 400
+    assert send(c, "PUT", "/api/research/settings", {"max_calls": 60}).json()["max_calls"] == 60
+    assert send(c, "POST", f"{API}/research", {"chat": "c0000000000", "question": "x"}).status_code == 404
+    assert send(c, "POST", f"{API}/research", {"chat": cid, "question": ""}).status_code == 400
+    assert c.get(f"{API}/research/zzz").status_code == 404
+
+
+def test_a_research_waits_for_the_ai_connection(c, monkeypatch):
+    cid = new_chat(c)
+    monkeypatch.setattr(backends, "current", lambda: ({}, backends.Choice(None, None, None), {"ready": False,
+                                                                                                "reason": "연결 없음"}))
+    refused = send(c, "POST", f"{API}/research", {"chat": cid, "question": "질문"})
+    assert refused.status_code == 409 and refused.json()["code"] == "ai_not_ready"
+
+
+def test_the_command_line_writes_the_report(project, fake, tmp_path, capsys):
+    out = tmp_path / "보고서.md"
+    with pytest.raises(SystemExit) as done:
+        cli.main(["research", str(project.root), "환불 정책은?", "--yes", "--scope", "docs,sql", "--out", str(out)])
+    assert done.value.code == 0
+    printed = capsys.readouterr()
+    assert printed.out.strip() == str(out) and out.read_text(encoding="utf-8").startswith("# ")
+    assert "[계획]" in printed.err and "완료:" in printed.err
+    plan = next(call["prompt"] for call in fake.calls if call["purpose"] == "research-plan")
+    assert "wiki(" not in plan and "docs(내 자료), sql(데이터베이스)" in plan
+    with pytest.raises(SystemExit) as wrong:
+        cli.main(["research", str(project.root), "질문", "--yes", "--scope", "nope"])
+    assert "--scope" in str(wrong.value.code)
+
+
+def test_the_command_line_stops_at_the_ceiling_and_resumes(project, fake, capsys):
+    research.save_settings({"max_calls": 10})
+    fake.plan = [f"하위 질문 {i}" for i in range(1, 11)]  # more calls than the ceiling allows
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["research", str(project.root), "환불 정책은?", "--yes"])
+    assert stopped.value.code == 1
+    err = capsys.readouterr().err
+    assert "모델 호출 한도(10회)" in err and "--resume r" in err
+    rid = err.split("--resume ")[1].split()[0]
+    research.save_settings({"max_calls": 200})
+    with pytest.raises(SystemExit) as resumed:
+        cli.main(["research", str(project.root), "--resume", rid, "--yes"])
+    assert resumed.value.code == 0 and research.Store(project, rid).report()

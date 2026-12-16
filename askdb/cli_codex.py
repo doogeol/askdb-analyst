@@ -20,6 +20,8 @@ import os
 import re
 from pathlib import Path
 
+from . import ext_runtime
+
 NAME = "codex"  # the settings key
 COMMAND = "codex"
 PRODUCT, VENDOR = "Codex", "OpenAI"
@@ -32,7 +34,8 @@ UNPROVEN = None  # a text here refuses the connection before anything but `--ver
 CATALOG_FILE = "models.json"  # in the run folder
 WEB = ("read_web", "read_many", "find_pages", "site_search", "sitemap")  # live reading (design-live-web §14)
 TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", *(f"mcp__askdb__{n}" for n in WEB))  # as `parse_event` names them
-TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$")
+TOOL = ext_runtime.ToolPattern(r"^mcp__askdb__(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$",
+                              r"^mcp__askdb__")  # + the question's external tools
 # The MCP resource readers, which no switch removes: the check of a run's tools has shown that they find
 # nothing to read and that no other server is attached. A call of them ends nothing; anything else does.
 HARMLESS = frozenset(f"mcp__codex__{name}" for name in ("list_mcp_resources", "list_mcp_resource_templates",
@@ -230,7 +233,10 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
             # the person's own skills are otherwise listed to the model; sub-agent tools are offered without this
             *setting("skills.include_instructions", False), *setting("agents.enabled", False),
             *setting(server + "command", mcp_command[0]), *setting(server + "args", mcp_command[1:]),
-            *setting(server + "required", True), *setting(server + "enabled_tools", ["run_sql", "report", *WEB]),
+             *setting(server + "required", True),
+             # 일반 대화 (`--plain` in the server's command): no tool of askdb's is enabled, and the server offers none
+             *setting(server + "enabled_tools", [] if "--plain" in mcp_command
+                     else ["run_sql", "report", *WEB, *ext_runtime.tool_names()]),
             *setting(server + "default_tools_approval_mode", "approve"),
             *setting("model_catalog_json", str(run_dir / CATALOG_FILE)),
             *setting(server + "startup_timeout_sec", 30), *setting(server + "tool_timeout_sec", 600),
@@ -269,7 +275,7 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict, company_env: bool = False) -> tuple[list[str], list[str]]:
+def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tuple[list[str], list[str]]:
     return [], []
 
 

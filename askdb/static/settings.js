@@ -3,6 +3,7 @@ import * as models from "./models.js";
 import * as width from "./width.js";
 import { netCard } from "./netsettings.js";
 import { connectionsCard, chatCard } from "./connections.js";
+import { extCard } from "./extensions.js";
 import { shareCard } from "./sharesettings.js";
 import { accessCard } from "./accesssettings.js";
 import { searchCard } from "./searchsettings.js";
@@ -10,6 +11,8 @@ import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
 import { wikiCard } from "./wikisettings.js";
 import { liveCard } from "./livesettings.js";
 import { WORDS, levelOr } from "./visuals.js";
+import { settingsSection as koguardCard } from "./koguard.js";
+import { settingsCard as organizeCard } from "./autoorg.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
@@ -48,21 +51,23 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, access, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox;
+let shares, access, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
 let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
-  ["answers", "답변", "답 방식, 시간 제한, 근거 표시처럼 답에 관한 설정입니다."],
+  ["answers", "답변", "답 방식, 시간 제한, 근거 표시, 새 대화의 방식, 답변 언어처럼 답에 관한 설정입니다."],
   ["search", "의미 검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다. 색인이 있으면 단어가 달라도 뜻이 비슷한 조각을 함께 찾습니다."],
   ["catalog", "그림과 표", "동기화할 때 문서 속 그림과 표를 목록으로 만들어 검색과 답에 씁니다."],
   ["wiki", "위키", "위키 노트에 관한 설정입니다. 이 PC에만 저장됩니다."],
   ["conversation", "긴 대화", "긴 대화와 긴 답을 다루는 방법입니다."],
   ["talk", "시각화", "질문 창의 답에 표·차트·다이어그램을 함께 넣을지 정합니다."],
+  ["organize", "정리", "새 대화, 노트, 자료를 알맞은 폴더로 옮기는 자동 정리의 설정입니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["live", "실시간 웹", "질문할 때 웹사이트를 지금 읽는 양의 상한입니다."],
+  ["ext", "외부 도구", "AI가 답할 때 쓸 수 있는 외부 도구(MCP 서버)와 스킬을 등록합니다. 등록만으로는 아무것도 실행되지 않습니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
@@ -100,12 +105,17 @@ export function init(given) {
   shares = shareCard(app, secs.share.card);
   network = netCard(app, secs.network.card);
   liveCard(app, secs.live.card);
+  ext = extCard(app, secs.ext.card);
   search = searchCard(app, secs.search.card);
   wikiSize = wikiCard(app, secs.wiki.card);
+  secs.answers.el.append(koguardCard(app));  // 언어 점검: its own card, saved at once
+  organize = organizeCard(app, secs.organize.card);
+  app.openOrganizeSettings = () => open("organize");
   bindPictures(app);
   catalog = catalogCard(app, secs.catalog.card);
   pictures = pictureCard(app, secs.pictures.card);
   app.openNetworkSettings = () => open("network");
+  app.openExtSettings = () => open("ext");
   app.openShareSettings = () => open("share");
   app.openSemanticSettings = () => open("search");
   storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
@@ -232,9 +242,11 @@ export async function enter() {
   prefsBackup.load();
   shares.load();
   network.load();
+  ext.load();
   search.load();
   catalog.load();
   wikiSize.load();
+  organize.load();
   pictures.load();
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
@@ -314,7 +326,7 @@ const windowProblem = () => (draft && Object.values(windowsBody()).some((n) => !
 // What both ways of saving send besides the connection.
 const savedBody = () => {
   const windows = windowsBody();
-  return { cite: draft.cite, followups: draft.followups, visuals: draft.visuals, ...answerKeys(), length: lengthBody(draft.length),
+  return { cite: draft.cite, followups: draft.followups, chat_mode: draft.chat_mode, visuals: draft.visuals, ...answerKeys(), length: lengthBody(draft.length),
     ...(Object.keys(windows).length ? { context_windows: windows } : {}) };
 };
 const lengthProblem = () => {
@@ -327,13 +339,15 @@ const lengthProblem = () => {
   return "";
 };
 const savedVisuals = () => levelOr(data.settings.visuals);
+// 대화 › 기본 모드: how a new conversation starts (자료 질문 unless the settings say 일반 대화).
+const savedChatMode = () => (data.settings.chat_mode === "plain" ? "plain" : "data");
 
 function ensureDraft() {
   if (draft || !data) return;
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
     answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit(),
     length: savedLength(), windows: {},
-    visuals: savedVisuals() };
+    visuals: savedVisuals(), chat_mode: savedChatMode() };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
@@ -375,7 +389,7 @@ const connectionDirty = () => draft.backend !== savedBackend() || draft.models[d
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
   || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit()
   || lengthDirty() || windowsDirty()
-  || draft.visuals !== savedVisuals();
+  || draft.visuals !== savedVisuals() || draft.chat_mode !== savedChatMode();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
@@ -918,7 +932,7 @@ function paintAnswers() {
   if (!data || !draft) return;
   const active = document.activeElement;
   // the switch repaints itself
-  if (answers.contains(active) && ["cite", "followups", "answer-cache", "answer-mode", "answer-limit"].includes(active.getAttribute("data-key"))) return;
+  if (answers.contains(active) && ["cite", "followups", "answer-cache", "answer-mode", "answer-limit", "chat-mode-data", "chat-mode-plain"].includes(active.getAttribute("data-key"))) return;
   const modeSelect = h("select", { id: "answer-mode", "data-key": "answer-mode", "aria-describedby": "answer-mode-help",
     onchange: (e) => { draft.answer_mode = e.target.value; saveError = null; paintFooter(); } },
   MODES.map(([id, label]) => h("option", { value: id }, label)));
@@ -942,7 +956,11 @@ function paintAnswers() {
       onchange: (next) => { draft.answer_cache = next; saveError = null; paintFooter(); } }),
     h("p", { class: "help", id: "answer-cache-help" }, "같은 프로젝트에서 10분 안에 똑같은 질문을 하고 자료가 그대로면 이전 답을 바로 보여 줍니다. 꺼 두면 늘 새로 답합니다."),
     h("div", { class: "field" }, h("label", { for: "answer-limit" }, "시간 제한"), limitSelect,
-      h("p", { class: "help", id: "answer-limit-help" }, "없음이면 답이 올 때까지 기다립니다. 언제든 중지할 수 있습니다.")));
+      h("p", { class: "help", id: "answer-limit-help" }, "없음이면 답이 올 때까지 기다립니다. 언제든 중지할 수 있습니다.")),
+    h("h3", { class: "set-group" }, "새 대화"),
+    segment("chat-mode", "기본 모드", [["data", "자료 질문"], ["plain", "일반 대화"]], draft.chat_mode,
+      (value) => { draft.chat_mode = value; saveError = null; paintFooter(); },
+      "새 대화를 어떤 방식으로 시작할지 정합니다. 등록한 자료가 하나도 없으면 일반 대화로 시작합니다."));
 }
 
 // 설정 › 대화 › 길이 제한: saved with the connection choice, like the citation switch (one bar of unsaved changes).
