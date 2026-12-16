@@ -3,6 +3,8 @@
 
 - `GET/PUT {base}/images/reading`: what can be read, where it would go, the agreement, the estimate, the job.
 - `POST {base}/images/reading/start|pause`: the background job (imgjob), shown in the 작업 panel.
+- `POST {base}/images/reading/try`: 그림 1장 읽어 보기, the whole path on one picture (imgjob.try_one).
+- `POST {base}/images/reading/now`: 읽어 달라는 그림, a few pictures an answer shows, read right away (imgjob.read_now).
 - `POST {base}/images/{sha}/again|hold`: 다시 읽기 and 읽지 않기 of one picture.
 - `GET {base}/images/{sha}?source=` and `/file?source=`: what was read of a picture and the picture itself,
   only from the project's own store, only a picture one of whose uses is in that source (and in `only`, the
@@ -20,7 +22,7 @@ import os
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import backends, connections, direct, imgcheck, imgjob, imgread, live, osdep, scoped
+from . import backends, connections, direct, imgcheck, imgjob, imgread, imgtriage, live, osdep, scoped
 from .config import Project
 from .db import run_query
 
@@ -55,18 +57,60 @@ def endpoint_now() -> str:
     return endpoint_of(settings, choice)
 
 
+CLI_BATCH = 6  # pictures in one request of a CLI connection: every request starts a process (seconds)
+
+
 def picture_call(project: Project, choice):
-    """The call that sends one picture: the model is given no data. Its tool server opens an empty warehouse
-    (never the project's), and no site may be read live, so text in a picture cannot steer a query."""
+    """The call that sends one picture, or several (a list): the model is given no data. Over the direct
+    connection it is a plain HTTP request with no tools at all, its connections kept for the next pictures
+    (imgdirect); over a CLI its tool server opens an empty warehouse (never the project's), and no site may be
+    read live, so text in a picture cannot steer a query. `call.batch_most`: how many pictures one request
+    takes; `call.close()`: the end of the job."""
+    if choice.backend == direct.NAME:
+        return direct_call(choice)
+
     async def call(prompt: str, sent) -> str:
+        pictures = list(sent) if isinstance(sent, (list, tuple)) else [sent]
         empty = await asyncio.to_thread(scoped.no_data, project)
         file_token, live_token = scoped.FILE.set(empty), live.ALLOWED.set([])
         try:
-            return await backends.complete(choice, prompt, project.root, loose=True, pictures=[sent])
+            return await backends.complete(choice, prompt, project.root, loose=True, pictures=pictures)
         finally:
             scoped.FILE.reset(file_token)
             live.ALLOWED.reset(live_token)
+    call.batch_most = CLI_BATCH
     return call
+
+
+def direct_call(choice):
+    """Pictures over the direct connection without OpenCode (imgdirect): no process per picture, temperature
+    0, the answer's length capped, a model's <think> dropped. The client is made at the first request."""
+    from . import imgdirect
+
+    holder: dict = {}
+
+    async def call(prompt: str, sent) -> str:
+        pictures = list(sent) if isinstance(sent, (list, tuple)) else [sent]
+        client = holder.get("client")
+        if client is None:
+            settings, file_error = await asyncio.to_thread(backends.load_settings)
+            if file_error:
+                raise backends.BackendError(file_error)
+            section = settings["direct"]
+            client = holder["client"] = await asyncio.to_thread(
+                imgdirect.Client, section, choice.model or direct.default_model(section) or "",
+                timeout=imgjob.PICTURE_SECONDS, pool=imgjob.PARALLEL_MOST)
+        return await client.acomplete(backends.without_tools(prompt), pictures,
+                                      max_tokens=min(MAX_ANSWER_TOKENS * len(pictures), 4000))
+
+    def close() -> None:
+        if holder.get("client") is not None:
+            holder.pop("client").close()
+    call.batch_most, call.close = imgjob.BATCH, close
+    return call
+
+
+MAX_ANSWER_TOKENS = 900  # of one picture's JSON (caption ≤ 120자, text ≤ 600자, labels, the frame)
 
 
 async def support() -> dict:
@@ -97,14 +141,22 @@ def routes(ctx) -> list:
         planned = await ctx.blocking(imgjob.plan, project, data)
         every = await ctx.blocking(imgjob.plan, project, data, True) if not data["all"] else planned
         current = can["connection"]
+        fresh = bool(data["connection"]) and data["connection"] == current and data["endpoint"] == can.get("endpoint")
+        job = imgjob.state(project)
         return {"support": {k: v for k, v in can.items() if k not in ("choice", "endpoint")},
+                "view": imgjob.describe(job, can, data, fresh, planned["counts"]), "trial": imgjob.trial(project),
                 "consent": {k: v for k, v in data.items() if k != "endpoint"},
-                "consent_current": bool(data["connection"]) and data["connection"] == current
-                and data["endpoint"] == can.get("endpoint"),
+                "consent_current": fresh,
                 "text": imgjob.CONSENT_TEXT.format(connection=current or "(연결 없음)", destination=can["destination"] or ""),
-                "counts": planned["counts"], "estimate": imgread.estimate(planned["counts"]["pending"]),
-                "estimate_all": imgread.estimate(every["counts"]["pending"]), "job": imgjob.state(project),
-                "limits": {"per_doc": data["per_doc"], "per_doc_most": imgjob.PER_DOC_MOST, "per_run": imgjob.PER_RUN}}
+                "counts": planned["counts"], "estimate": imgread.estimate(planned["counts"]["pending"], data["parallel"]),
+                "estimate_all": imgread.estimate(every["counts"]["pending"], data["parallel"]), "job": job,
+                "limits": {"per_doc": data["per_doc"], "per_doc_most": imgjob.PER_DOC_MOST, "per_run": imgjob.PER_RUN,
+                           "parallel_most": imgjob.PARALLEL_MOST, "sides": list(imgjob.SIDES)},
+                "speed": {"policy": data["policy"], "parallel": data["parallel"], "batch": data["batch"],
+                          "reuse": data["reuse"], "second": data["second"], "side": data["side"],
+                          "prefetch": imgjob.prefetching(data, planned["counts"]), "prefetch_set": data["prefetch"],
+                          "kinds": [{"id": k, "label": imgtriage.KIND_WORDS[k], "on": data["policy"][k]}
+                                    for k in imgtriage.POLICY_KEYS]}}
 
     def synced_later(name: str, project: Project, hub) -> None:
         """Pictures were read: sync (without pulling) so that they are searched; not now if anything runs."""
@@ -114,7 +166,8 @@ def routes(ctx) -> list:
         hub.sync = ctx.new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"))
         hub.sync_task = asyncio.create_task(ctx.run_sync(project, hub, False))
 
-    async def begin(name: str, project: Project, hub) -> dict:
+    async def ready(project: Project) -> tuple[dict, dict]:
+        """(support, agreement) when pictures may go now; otherwise a 409 that says why (the card says it too)."""
         can = await support()
         if not can["ok"]:
             raise ctx.ApiError(409, can["reason"] or "그림을 읽는 모델이 연결되어 있지 않습니다.", "no_reader")
@@ -123,9 +176,23 @@ def routes(ctx) -> list:
             raise ctx.ApiError(409, "그림 읽기에 동의한 문서가 없습니다.", "no_consent")
         if data["connection"] != can["connection"] or data["endpoint"] != can.get("endpoint"):
             raise ctx.ApiError(409, "동의한 뒤 AI 연결이 바뀌었습니다. 새 연결로 보내는 데 다시 동의하세요.", "stale_consent")
+        return can, data
+
+    async def begin(name: str, project: Project, hub) -> dict:
+        can, data = await ready(project)
+        if (imgjob.TRIALS.get(imgjob.key_of(project.root)) or {}).get("state") == "running":
+            raise ctx.ApiError(409, "그림 1장 읽어 보기가 끝난 뒤에 시작하세요.", "busy")
         call = picture_call(project, can["choice"])
         return imgjob.start(project, call, can["connection"], call if data["second"] else None,
                             lambda: synced_later(name, project, hub), endpoint_now)
+
+    async def now(name: str, project: Project, hub, shas: list) -> dict:
+        can, data = await ready(project)
+        if (imgjob.TRIALS.get(imgjob.key_of(project.root)) or {}).get("state") == "running":
+            raise ctx.ApiError(409, "그림 1장 읽어 보기가 끝난 뒤에 하세요.", "busy")
+        call = picture_call(project, can["choice"])
+        return imgjob.read_now(project, shas, call, can["connection"], call if data["second"] else None,
+                               lambda: synced_later(name, project, hub), endpoint_now)
 
     @ctx.api
     async def show(request):
@@ -155,6 +222,23 @@ def routes(ctx) -> list:
         if "all" in data and not isinstance(data["all"], bool):
             raise ctx.ApiError(400, "all 은 true/false 여야 합니다.")
         # The agreement is stamped with the connection only when something is turned on with 동의 checked.
+        speed = {k: data[k] for k in ("policy", "parallel", "batch", "reuse", "prefetch", "side") if k in data}
+        if "policy" in speed and not (isinstance(speed["policy"], dict) and all(
+                k in imgtriage.POLICY_KEYS and isinstance(v, bool) for k, v in speed["policy"].items())):
+            raise ctx.ApiError(400, "읽을 종류를 잘못 골랐습니다.")
+        if "parallel" in speed and not (type(speed["parallel"]) is int and 1 <= speed["parallel"] <= imgjob.PARALLEL_MOST):
+            raise ctx.ApiError(400, f"동시에 보내는 수는 1~{imgjob.PARALLEL_MOST} 입니다.")
+        if "side" in speed and speed["side"] not in imgjob.SIDES:
+            raise ctx.ApiError(400, "보내는 크기를 잘못 골랐습니다.")
+        for k in ("batch", "reuse"):
+            if k in speed and not isinstance(speed[k], bool):
+                raise ctx.ApiError(400, f"{k} 은 true/false 여야 합니다.")
+        if "prefetch" in speed and speed["prefetch"] is not None and not isinstance(speed["prefetch"], bool):
+            raise ctx.ApiError(400, "prefetch 는 true/false/null 이어야 합니다.")
+        if speed:
+            await ctx.blocking(imgjob.tune, project, **speed)
+        if speed and not any(k in data for k in ("all", "source", "doc", "per_doc", "second")):
+            return await status(project)
         await ctx.blocking(imgjob.agree, project, can["connection"] or "", all_docs=data.get("all"), source=source,
                            doc=doc, on=on if (source is not None or doc is not None) else bool(data.get("all", on)),
                            per_doc=data.get("per_doc"), second=data.get("second"),
@@ -167,6 +251,30 @@ def routes(ctx) -> list:
     async def start(request):
         name, project, hub = ctx.open_project(request)
         await begin(name, project, hub)
+        return await status(project)
+
+    @ctx.api
+    async def read_now(request):
+        """읽어 달라는 그림: up to imgjob.ASK_MOST pictures (shas) an answer shows with no model reading yet, read
+        now with the agreement that holds (only pictures of agreed documents go; a held one never)."""
+        name, project, hub = ctx.open_project(request)
+        data = await ctx.body(request)
+        shas = data.get("shas")
+        if not (isinstance(shas, list) and 0 < len(shas) <= imgjob.ASK_MOST
+                and all(isinstance(s, str) and imgread.SHA.fullmatch(s) for s in shas)):
+            raise ctx.ApiError(400, f"읽을 그림을 1~{imgjob.ASK_MOST}장 고르세요.")
+        await now(name, project, hub, shas)
+        return await status(project)
+
+    @ctx.api
+    async def try_one(request):
+        """그림 1장 읽어 보기: the whole path on one picture, in the background; the card shows what was sent
+        (size, type, never a pixel) and the exact result or error."""
+        _, project, _ = ctx.open_project(request)
+        if imgjob.running(project):
+            raise ctx.ApiError(409, "그림 읽기가 진행 중입니다. 멈춘 뒤에 해 보세요.", "busy")
+        can, _ = await ready(project)
+        imgjob.start_trial(project, picture_call(project, can["choice"]), can["connection"], endpoint_now)
         return await status(project)
 
     @ctx.api
@@ -270,8 +378,13 @@ def routes(ctx) -> list:
         for name in ctx.project_names():
             with contextlib.suppress(Exception):
                 _, project, hub = ctx.open_named(name)
-                if imgjob.consent(project)["running"] and not imgjob.running(project):
-                    await begin(name, project, hub)
+                data = imgjob.consent(project)
+                if data["running"] and not imgjob.running(project) and (
+                        data["prefetch"] is not False):  # 미리 모두 읽기 turned off: not in the background
+                    try:
+                        await begin(name, project, hub)
+                    except Exception as exc:  # said on the card: the reading was not picked up again
+                        imgjob.refused(project, f"앱을 다시 열 때 그림 읽기를 이어서 하지 못했습니다: {exc}")
 
     async def started() -> None:
         asyncio.create_task(resume())
@@ -280,5 +393,7 @@ def routes(ctx) -> list:
 
     return [Route(base + "/reading", show, methods=["GET"]), Route(base + "/reading", put, methods=["PUT"]),
             Route(base + "/reading/start", start, methods=["POST"]), Route(base + "/reading/pause", pause, methods=["POST"]),
+            Route(base + "/reading/try", try_one, methods=["POST"]),
+            Route(base + "/reading/now", read_now, methods=["POST"]),
             Route(base + "/{sha}/again", again, methods=["POST"]), Route(base + "/{sha}/hold", hold, methods=["POST"]),
             Route(base + "/{sha}/file", file, methods=["GET"]), Route(base + "/{sha}", info, methods=["GET"])]

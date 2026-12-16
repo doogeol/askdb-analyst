@@ -17,8 +17,8 @@ import duckdb
 from anyio import to_thread
 from starlette.routing import Route
 
-from . import (agent, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs, wiki_history, wiki_links,
-               wiki_notes, wiki_ocr, wiki_text)
+from . import (agent, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs,
+               wiki_history, wiki_limits, wiki_links, wiki_notes, wiki_ocr, wiki_text)
 from .ingest import redact
 
 GATE_POLL = 0.3  # seconds between looks while the build waits for a question
@@ -173,8 +173,8 @@ def routes(ctx) -> list:
                 "names": names, "ambiguous": ambiguous,
                 "pinned": wiki_fs.pins(project), "requests": wiki_notes.open_requests(project),
                 "trash": {"count": len(held), "bytes": sum(item["bytes"] for item in held)},
-                "limits": {"pages": wiki.MAX_PAGES, "edit": wiki.MAX_EDIT, "image": IMAGE, "images": IMAGES,
-                           "depth": wiki.MAX_DEPTH}}
+                "limits": {"pages": wiki.MAX_PAGES, "edit": wiki_limits.limit(), "ceiling": wiki_limits.CEILING,
+                           "image": IMAGE, "images": IMAGES, "depth": wiki.MAX_DEPTH}}
 
     @ctx.api
     async def show(request):
@@ -375,7 +375,21 @@ def routes(ctx) -> list:
         index_soon(project, hub)
         return found
 
+    @ctx.api
+    async def size_settings(request):
+        """설정 › 위키 › 노트 크기 제한: this PC's, like the other settings."""
+        return await ctx.blocking(wiki_limits.settings)
+
+    @ctx.api
+    async def size_settings_put(request):
+        data = await ctx.body(request)
+        try:
+            return await ctx.blocking(wiki_limits.save_settings, data)
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc), "bad_limit") from None
+
     return [Route(path, handler, methods=[method]) for method, path, handler in (
+        ("GET", "/api/settings/wiki", size_settings), ("PUT", "/api/settings/wiki", size_settings_put),
         ("GET", base, show), ("POST", base + "/build", start), ("POST", base + "/build/cancel", cancel),
         ("GET", base + "/pages/{rel:path}", show_page), ("POST", base + "/pages/{rel:path}", change_page),
         ("GET", base + "/text", text_status), ("POST", base + "/text/run", text_run),

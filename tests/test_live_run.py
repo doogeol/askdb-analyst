@@ -26,18 +26,26 @@ from test_scope import project  # noqa: E402,F401
 
 # --- the three connections offer the three tools, exactly ----------------------------------------
 
-def test_every_adapter_names_the_three_tools():
-    assert cli_claude.TOOLS[-1] == "mcp__askdb__read_web" and len(cli_claude.TOOLS) == 3
+WEB = ("read_web", "read_many", "find_pages", "site_search", "sitemap")
+
+
+def test_every_adapter_names_the_seven_tools():
+    assert cli_claude.TOOLS == ("mcp__askdb__run_sql", "mcp__askdb__report", *(f"mcp__askdb__{n}" for n in WEB))
+    assert cli_codex.TOOLS == cli_claude.TOOLS and cli_codex.OURS == tuple(t.replace("__", ".", 2).replace(".", "__", 1)
+                                                                         for t in cli_claude.TOOLS)
+    for name in WEB:
+        assert cli_claude.TOOL.match(f"mcp__askdb__{name}") and cli_codex.TOOL.match(f"mcp__askdb__{name}")
+        assert cli_opencode.TOOL.match(f"askdb_{name}") and not cli_opencode.TOOL.match(f"askdb_{name}x")
     assert cli_claude.TOOL.match("mcp__askdb__read_web") and not cli_claude.TOOL.match("mcp__askdb__read_web2")
     assert cli_codex.TOOL.match("mcp__askdb__read_web") and "mcp__askdb.read_web" in cli_codex.OURS
     assert set(cli_codex.OURS) <= cli_codex.ALLOWED and "mcp__askdb__read_web" in cli_codex.TOOLS
     assert cli_opencode.TOOL.match("askdb_read_web") and cli_opencode.TOOL.match("askdb.read_web")
     assert not cli_opencode.TOOL.match("askdb_read_webx") and not cli_opencode.TOOL.match("read_web")
     layer = cli_opencode.layer(["py"], [])
-    assert ("askdb_read_web", "allow") in [(r["action"], r["effect"]) for r in layer["permissions"]]
+    assert {(f"askdb_{n}", "allow") for n in WEB} <= {(r["action"], r["effect"]) for r in layer["permissions"]}
     assert layer["permissions"][0]["action"] == "*" and layer["permissions"][0]["effect"] == "deny"
     argv, _, _ = cli_claude.plan(Path("run"), ["py"], None, None)
-    assert argv[argv.index("--allowedTools") + 1:][:3] == list(cli_claude.TOOLS)
+    assert argv[argv.index("--allowedTools") + 1:][:7] == list(cli_claude.TOOLS)
 
 
 def test_codex_judges_the_third_tool():
@@ -62,7 +70,7 @@ def test_claude_init_checks_the_three():
             "plugins": [], "permissionMode": "dontAsk"}
     assert cli_claude.check_init(good) == ([], [])
     fewer = {**good, "tools": list(cli_claude.TOOLS[:2])}
-    assert cli_claude.check_init(fewer) == ([], ["mcp__askdb__read_web"])
+    assert cli_claude.check_init(fewer) == ([], [f"mcp__askdb__{n}" for n in WEB])
     more = {**good, "tools": [*cli_claude.TOOLS, "mcp__askdb__write_web"]}
     assert cli_claude.check_init(more)[0] == ["허용되지 않은 도구(mcp__askdb__write_web)"]
 
@@ -131,7 +139,7 @@ def test_a_web_line_goes_to_the_run_without_any_text(tmp_path):
            "state": "failed", "reason": "r" * 900},
           {"t": "web", "url": 7, "state": "weird"})
     assert session.read_trace(run) and run.queries == ["SELECT 1"]
-    assert told == ["https://x.example/menu", "https://x.example/n", ""]
+    assert [item["url"] for item in told] == ["https://x.example/menu", "https://x.example/n", ""]
     first, second, third = run.web
     assert first == {"source": "구내식당", "url": "https://x.example/menu", "at": "2026-12-15T12:03:44",
                      "state": "ok", "cached": False, "title": "주간 식단"}
@@ -141,14 +149,14 @@ def test_a_web_line_goes_to_the_run_without_any_text(tmp_path):
     assert run.tool_events == 0  # the violation check follows `TOOL` only
 
 
-def test_web_lines_merge_cache_hits_and_stop_at_twenty():
+def test_web_lines_merge_cache_hits_and_stop_at_sixty():
     one = {"source": "s", "url": "https://x.example/a", "at": "t", "state": "ok", "title": "A"}
     lines = backends.web_lines([one, {**one, "cached": True}, {**one, "state": "failed", "reason": "x"}, "junk"])
     assert [(l["url"], l["state"]) for l in lines] == [("https://x.example/a", "ok"),
                                                        ("https://x.example/a", "failed")]
     assert all("cached" not in l for l in lines)
-    many = [{**one, "url": f"https://x.example/{n}"} for n in range(30)]
-    assert len(backends.web_lines(many)) == 20
+    many = [{**one, "url": f"https://x.example/{n}"} for n in range(80)]
+    assert len(backends.web_lines(many)) == 60
     long = backends.web_lines([{**one, "url": "https://x.example/" + "a" * 900, "title": "t" * 900}])[0]
     assert len(long["url"]) == 500 and len(long["title"]) == 200
 
@@ -164,14 +172,15 @@ LIVE = [{"source": "구내식당", "url": "https://x.example/menu", "at": "2026-
 def test_the_basis_holds_the_live_lines(project, tmp_path):  # noqa: F811
     answered = agent.Answer(sql="SELECT * FROM model.shop__orders", web=LIVE)
     found = basis.hook(project, None, None, answered)["basis"]
+    assert found["live_summary"] == {"pages": 1, "searches": 0, "sitemaps": 0, "finds": 0, "failed": 1, "chars": 0,
+                                     "found": True}
     assert found["live"] == LIVE and [t["table"] for t in found["tables"]] == ["shop__orders"]
     assert "live" not in basis.hook(project, None, None, agent.Answer(sql="SELECT 1"))["basis"]
     from askdb.config import Project
 
     empty = Project(tmp_path / "empty")
     empty.init()  # no warehouse: the live lines still go with the answer
-    assert basis.hook(empty, None, None, agent.Answer(web=LIVE)) == {
-        "basis": {"synced_at": None, "tables": [], "live": LIVE}}
+    assert basis.hook(empty, None, None, agent.Answer(web=LIVE))["basis"]["live"] == LIVE
     assert basis.hook(empty, None, None, agent.Answer()) == {}
 
 
@@ -179,6 +188,8 @@ def test_the_export_has_the_live_rows():
     rows = xlsx._basis({"synced_at": "2026-12-15T09:00:00", "tables": [], "live": LIVE})
     assert rows[1] == ["실시간", "2026-12-15 12:03:44 · https://x.example/menu · 주간 식단"]
     assert rows[2] == ["실시간", "2026-12-15 12:04:00 · https://x.example/n · 읽지 못함: 사이트가 막았습니다 (HTTP 403)"]
+    summed = xlsx._basis({"live": LIVE, "live_summary": {"pages": 3, "searches": 2, "chars": 4500, "found": False}})
+    assert summed[0] == ["실시간", "3쪽 읽음 · 검색 2번 · 웹 글 4,500자 · 찾는 페이지를 읽지 못함"]
     assert xlsx._basis({"live": ["junk"]}) == []
     assert xlsx.chat_file([{"question": "q", "basis": {"live": LIVE}}])  # a workbook is made
 
@@ -224,7 +235,20 @@ def test_claude_api_collects_what_it_read(project, monkeypatch):  # noqa: F811
     assert len(answered.web) == 2 and {w["state"] for w in answered.web} == {"ok"}
     assert "SECRET BODY" not in json.dumps(answered.web)
     assert answered.web[0] == {"source": "구내식당", "url": "https://x.example/menu", "at": "2026-12-15T12:03:44",
-                               "state": "ok", "title": "주간 식단"}
+                               "state": "ok", "title": "주간 식단", "kind": "page"}
+
+
+def test_claude_api_takes_the_lines_a_result_carries(project, monkeypatch):  # noqa: F811
+    log = [{"t": "web", "kind": "search", "source": "s", "url": "https://x.example/s?q=a", "at": "t", "state": "ok",
+            "query": "a", "count": 3, "chars": 100},
+           {"t": "web", "kind": "page", "source": "s", "url": "https://x.example/a", "at": "t", "state": "ok", "chars": 900}]
+    session = Session({"site_search": (json.dumps({"text": "BODY", "log": log}), False)})
+    play(monkeypatch, [[("site_search", {"query": "a"})], [("report", {"answer": "ok"})]])
+    heard = []
+    answered = asyncio.run(agent.run_loop(project, "q", None, session, [], on_web=heard.append))
+    assert answered.web == log and heard == log and "BODY" not in json.dumps(answered.web)
+    assert backends.web_summary(answered.web) == {"pages": 1, "searches": 1, "sitemaps": 0, "finds": 0, "failed": 0,
+                                                   "chars": 1000, "found": True}
 
 
 def test_claude_api_failure_has_a_reason(project, monkeypatch):  # noqa: F811
@@ -236,8 +260,8 @@ def test_claude_api_failure_has_a_reason(project, monkeypatch):  # noqa: F811
     assert answered.queries == []
 
 
-def test_the_prompt_names_three_tools_and_web_text_as_data():
-    assert "`read_web`" in agent.SYSTEM_CLI and "웹페이지의 글" in agent.SYSTEM
+def test_the_prompt_names_the_tools_and_web_text_as_data():
+    assert all(f"`{n}`" in agent.SYSTEM_CLI for n in WEB) and "웹페이지의 글" in agent.SYSTEM
 
 
 # --- which question reads which pages ------------------------------------------------------------
@@ -300,7 +324,10 @@ def test_a_model_without_tools_is_not_told_to_read_pages():
     assert backends.without_live_note(plain) is plain and backends.without_live_note(None) is None
 
 
-def test_the_progress_line_holds_the_last_addresses():
+def test_the_progress_line_counts_pages_and_searches():
     ask = web.Ask("i", "c", "q", 0, "k", None, None)
-    ask.read.append("https://x.example/a")
-    assert ask.read == ["https://x.example/a"]
+    assert ask.browsing() is None
+    ask.read.append({"kind": "search", "url": "https://x.example/s?q=a", "state": "ok", "query": "a", "count": 2})
+    ask.read.append({"url": "https://x.example/a", "state": "ok", "chars": 50})
+    ask.read.append({"url": "https://x.example/a", "state": "ok", "cached": True})
+    assert ask.browsing() == {"pages": 1, "searches": 1, "chars": 50, "host": "x.example"}

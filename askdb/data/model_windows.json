@@ -1,0 +1,118 @@
+{
+ "about": "Built-in hints of model context windows (tokens), shown as '추정 · 내장 힌트'. Anything typed by the person, reported by the connection, or learned from an overflow error wins. Rows are matched in order by a case-insensitive regular expression on the model id (a provider prefix such as 'anthropic/' is allowed by the patterns). 'self_hosted': the server may run a smaller window than the model supports. Rows with \"confirmed_by\": \"user\" were told by the person who runs askdb (no public page): they have no source_url.",
+ "updated": "2026-12-16",
+ "models": [
+  {
+   "pattern": "qwen[-_ ]?3\\.8(?!\\d)",
+   "window": 1000000,
+   "output": null,
+   "source_url": null,
+   "verified": "2026-12-16",
+   "confirmed_by": "user",
+   "note": "askdb 기본 모델: 사용자가 알려 준 값"
+  },
+  {
+   "pattern": "qwen[-_ ]?4(?![.\\d]*b)(?!\\d)",
+   "window": 1000000,
+   "output": null,
+   "source_url": null,
+   "verified": "2026-12-16",
+   "confirmed_by": "user",
+   "note": "askdb 기본 모델: 사용자가 알려 준 값"
+  },
+  {
+   "pattern": "claude-(opus|sonnet|haiku)-4-5",
+   "window": 200000,
+   "output": 64000,
+   "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "claude-(opus|sonnet)-5",
+   "window": 1000000,
+   "output": 128000,
+   "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "gpt-5-chat",
+   "window": 128000,
+   "output": 16384,
+   "source_url": "https://openai.com/index/introducing-gpt-5-for-developers",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "gpt-5\\.4",
+   "window": 1050000,
+   "output": 128000,
+   "input": 1050000,
+   "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4",
+   "verified": "2026-12-16",
+   "note": "272K 토큰이 넘는 입력은 요금이 더 높습니다."
+  },
+  {
+   "pattern": "gpt-5(?![.\\d])",
+   "window": 400000,
+   "output": 128000,
+   "input": 272000,
+   "source_url": "https://openai.com/index/introducing-gpt-5-for-developers",
+   "verified": "2026-12-16",
+   "note": "입력은 272,000토큰까지입니다."
+  },
+  {
+   "pattern": "gemini-.*live",
+   "window": 128000,
+   "output": null,
+   "source_url": "https://cloud.google.com/vertex-ai/generative-ai/docs/models",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "gemini-(2\\.5-pro|3)",
+   "window": 1048576,
+   "output": 65536,
+   "source_url": "https://cloud.google.com/vertex-ai/generative-ai/docs/models",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "qwen3\\.5-397b-a17b",
+   "window": 262144,
+   "output": null,
+   "self_hosted": true,
+   "source_url": "https://huggingface.co/Qwen/Qwen3.5-397B-A17B",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "qwen3-.*2507",
+   "window": 262144,
+   "output": null,
+   "self_hosted": true,
+   "source_url": "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "qwen3-",
+   "window": 32768,
+   "output": null,
+   "self_hosted": true,
+   "source_url": "https://huggingface.co/Qwen/Qwen3-32B",
+   "verified": "2026-12-16",
+   "note": "YaRN 확장 시 131,072토큰까지 됩니다."
+  },
+  {
+   "pattern": "deepseek-(v3\\.2|chat)",
+   "window": 131072,
+   "output": null,
+   "unverified": true,
+   "source_url": "https://openrouter.ai/deepseek/deepseek-v3.2",
+   "verified": "2026-12-16"
+  },
+  {
+   "pattern": "deepseek-(r1-0528|reasoner)",
+   "window": 163840,
+   "output": null,
+   "unverified": true,
+   "source_url": "https://openrouter.ai/deepseek/deepseek-r1-0528",
+   "verified": "2026-12-16"
+  }
+ ]
+}

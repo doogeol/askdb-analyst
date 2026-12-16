@@ -7,8 +7,11 @@ import { effortLabel } from "./models.js";
 import { view as diffView } from "./diff.js";
 
 const POLL = 1500;
-const STAGES = { queued: "다른 답변이 끝나기를 기다리는 중", search: "자료 찾는 중", model: "AI가 쓰는 중",
-  retry: "답을 쓸 수 없어 한 번 더 시키는 중", rest: "끊긴 답을 이어 받는 중" };
+// What a running job says it is doing (the server's `stage`), and how far a long one is (`progress`: {sources, section,
+// rest} as [done, of], each only while it applies): a long note is read in chunks, written section by section and a
+// reply cut at the model's length is continued.
+const STAGES = { queued: "AI 차례 대기", search: "AI 자료 찾는 중", sources: "AI 자료 읽는 중", outline: "AI 개요 쓰는 중",
+  retry: "AI 다시 시도 중", rest: "AI 이어 받는 중" };
 const PROMISE = "AI는 제안만 합니다. 적용을 눌러도 저장하기 전에는 문서가 바뀌지 않습니다.";
 const COMPARED = "askdb가 계산한 비교입니다. 모델이 쓴 diff가 아닙니다.";
 const EMPTY_NAME = "이름을 입력하세요.";
@@ -158,9 +161,19 @@ const clock = (since) => {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 };
 
+function progressOf(job) {
+  const { sources, section, rest } = job.progress || {};
+  const of = (pair) => `${num(pair[0])}/${num(pair[1])}`;
+  return [sources && `자료 읽는 중 ${of(sources)}`, section && `${of(section)} ${job.mode === "edit" ? "부분" : "섹션"}`,
+    rest && `이어 쓰는 중 ${of(rest)}`].filter(Boolean).join(" · ");
+}
+
 function wordOf(job) {
   const state = stateOf(job);
-  if (state === "running") return { queued: "AI 차례 대기", retry: "AI 다시 시도 중", rest: "AI 이어 받는 중" }[job.stage] || "AI 작성 중";
+  if (state === "running") {
+    const more = progressOf(job);
+    return more ? `AI ${more}` : STAGES[job.stage] || "AI 작성 중";
+  }
   return state === "ready" ? "AI 제안 도착" : state === "lost" ? "AI 작업이 사라짐" : "AI 답을 받지 못함";
 }
 
@@ -296,8 +309,8 @@ export async function openAssist(opts) {
   const refChars = () => picks().reduce((sum, n) => sum + n.chars, 0);
   const talked = () => (talks?.chats || []).filter((c) => chatIds.has(c.id));
   const talkChars = () => talked().reduce((sum, c) => sum + c.chars, 0);
-  const tooMuch = () => (!!listed && (refChars() > listed.limit || picks().length > listed.most))
-    || (!!talks && (talkChars() > talks.limit || talked().length > talks.most));
+  // no limit on their size (long ones are read in chunks); only how many may be picked
+  const tooMuch = () => (!!listed && picks().length > listed.most) || (!!talks && talked().length > talks.most);
   const request = () => ask.trim() || (mode === "new" && (picks().length || talked().length) ? MERGE : "");
   // the conversation the person came from: the one last open in the ask view, when it is still there
   const openChat = () => (talks?.chats || []).find((c) => c.id === app.state.cid) || null;
@@ -364,8 +377,9 @@ export async function openAssist(opts) {
         head.label.hidden = !inside.length;
       }
       word.textContent = `참고 노트: ${picks().length ? `${num(picks().length)}개 · ${num(refChars())}자` : "없음"}`;
-      total.textContent = `고른 노트 ${num(picks().length)}개 · ${num(refChars())}자 / ${num(listed.limit)}자, ${num(listed.most)}개까지`
-        + (tooMuch() ? " — 넘었습니다. 몇 개를 빼세요." : ". 비밀값은 가려서 보내며 참고 노트는 바뀌지 않습니다.");
+      total.textContent = `고른 노트 ${num(picks().length)}개 · ${num(refChars())}자`
+        + (picks().length > listed.most ? ` — ${num(listed.most)}개까지 고를 수 있습니다. 몇 개를 빼세요.`
+          : ". 길면 나눠 읽고 요청에 쓸 내용만 줄여 보내며, 자료 몇 개를 썼는지 결과에 적습니다. 비밀값은 가려서 보내며 참고 노트는 바뀌지 않습니다.");
       total.classList.toggle("wa-over", tooMuch());
       check();
     };
@@ -412,9 +426,9 @@ export async function openAssist(opts) {
     const paint = () => {
       for (const r of rows) r.box.checked = chatIds.has(r.id);
       word.textContent = `참고 대화: ${talked().length ? `${num(talked().length)}개 · ${num(talkChars())}자` : "없음"}`;
-      total.textContent = `고른 대화 ${num(talked().length)}개 · ${num(talkChars())}자 / ${num(talks.limit)}자, ${num(talks.most)}개까지`
-        + (tooMuch() && talkChars() > talks.limit ? " — 넘었습니다. 몇 개를 빼세요."
-          : ". 대화마다 최근 내용 " + `${num(talks.each)}자까지 보내고 잘린 대화는 표시합니다. 사진 내용과 키는 보내지 않습니다.`);
+      total.textContent = `고른 대화 ${num(talked().length)}개 · ${num(talkChars())}자`
+        + (talked().length > talks.most ? ` — ${num(talks.most)}개까지 고를 수 있습니다. 몇 개를 빼세요.`
+          : ". 긴 대화도 잘림 없이 나눠 읽고 요청에 쓸 내용만 줄여 보냅니다. 사진 내용과 키는 보내지 않습니다.");
       total.classList.toggle("wa-over", tooMuch());
       check();
     };
@@ -423,8 +437,7 @@ export async function openAssist(opts) {
     for (const chat of ordered) {
       const tick = h("input", { type: "checkbox", value: chat.id, "data-key": chat === now ? "wa-chat-now" : undefined,
         onchange: (e) => { if (e.currentTarget.checked) chatIds.add(chat.id); else chatIds.delete(chat.id); paint(); } });
-      const label = `${chat === now ? "지금 열려 있는 대화 · " : ""}${chat.title}${chat.folder ? ` (${chat.folder})` : ""} · ${num(chat.chars)}자`
-        + (chat.cut ? ` · 앞의 ${num(chat.cut)}개 교환은 잘림` : "");
+      const label = `${chat === now ? "지금 열려 있는 대화 · " : ""}${chat.title}${chat.folder ? ` (${chat.folder})` : ""} · ${num(chat.chars)}자`;
       rows.push({ id: chat.id, box: tick });
       list.append(h("label", { class: "check scope-d1" }, tick, h("span", null, label)));
     }
@@ -643,7 +656,11 @@ async function review(job) {
     const found = sent.snippets.map((s) => `${s.source}/${s.path} ${s.lines.replace("-", "–")}행${s.by === "meaning" ? " (뜻으로 찾음)" : ""}`);
     const parts = [`요청 ${num(sent.ask)}자`, mode === "edit" && `고칠 글 ${num(sent.scope)}자`,
       sent.refs && `참고 노트 ${num(sent.refs.length)}개 ${num(sent.ref_chars)}자: ${sent.refs.join(", ")}`,
-      sent.chats && `참고 대화 ${num(sent.chats.length)}개 ${num(sent.chat_chars)}자: ${sent.chats.join(", ")}${sent.chat_cut?.length ? ` (앞부분 잘림: ${sent.chat_cut.join(", ")})` : ""}`,
+      sent.chats && `참고 대화 ${num(sent.chats.length)}개 ${num(sent.chat_chars)}자: ${sent.chats.join(", ")}`,
+      sent.material && `자료 ${num(sent.material.total)}개 중 ${num(sent.material.used)}개 사용`
+        + (sent.material.digested ? " (길어서 나눠 읽고 줄여 보냄)" : ""),
+      sent.sections && (mode === "edit" ? `${num(sent.sections)}부분으로 나눠 고침` : `${num(sent.sections)}개 섹션으로 나눠 씀`),
+      sent.continued && `끊긴 답을 ${num(sent.continued)}번 이어 받음`,
       sent.sources && `자료 범위 ${sent.sources.join(", ")}`, sent.model && `모델 ${sent.model}`,
       found.length > 0 && `자료 조각 ${num(found.length)}개: ${found.join(", ")}`].filter(Boolean);
     return `보낸 것: ${parts.join(" · ")}${sent.destination ? `. ${sent.destination}` : ""}`;

@@ -149,7 +149,7 @@ class Project:
         if not ignore.exists():
             # specs/: parsed documents and pictures (and what models read of them); relations.json is a person's
             ignore.write_text("warehouse.duckdb*\nrepos/\nsites/\nartifacts/\nchats/\nspecs/*\n!specs/relations.json\n"
-                              "vectors/\nmailstore/\nscoped/\n",
+                              "vectors/\nmailstore/\nscoped/\npictures/\n",
                               encoding="utf-8", newline="\n")
 
     def load(self) -> dict:

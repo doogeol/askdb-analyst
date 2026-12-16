@@ -152,6 +152,14 @@ export function scrollToHeading(root, text) {
     node.scrollIntoView({ block: "start", behavior: calm() });
     return true;
   }
+  // a long page drawn in parts: its outline knows the heading's line, which is then drawn
+  for (const grown of growing(root)) {
+    const at = growers.get(grown).outline.find((item) => headingKey(item.text) === want);
+    if (!at) continue;
+    growers.get(grown).reach(at.line, Infinity);
+    const node = grown.querySelector(`[data-line="${at.line}"]`);
+    if (node) { node.scrollIntoView({ block: "start", behavior: calm() }); return true; }
+  }
   return false;
 }
 
@@ -231,6 +239,216 @@ export function outlineOf(blocks) {
   return found;
 }
 
+// --- long pages: read and drawn in parts (display only; the text itself is never cut) ----------------------
+//
+// markdown.js reads a text of up to WHOLE characters at once and shows a longer one as plain text. A longer page is
+// cut at blank lines outside code fences into parts of about PART characters, each read on its own (`partsOf`).
+// `grow` draws the parts: the first ones at once, the rest a part at a time while the browser is idle, up to AUTO
+// characters; past that a 더 보기 button draws the next AUTO. The outline of such a page comes from its lines
+// (`textOutline`), so that every heading is listed before its part is drawn; `reach` draws up to a line on demand.
+
+export const WHOLE = 200_000;   // characters markdown.js reads at once (its LIMIT)
+const PART = 50_000, FIRST = 100_000, AUTO = 1_000_000, REACH_MOST = 3_000_000;
+const FENCE_LINE = /^ {0,3}(?:```|~~~)/gm;
+
+const linesIn = (text, from, to) => {
+  let n = 0;
+  for (let at = text.indexOf("\n", from); at >= 0 && at < to; at = text.indexOf("\n", at + 1)) n++;
+  return n;
+};
+
+// How many of the sorted offsets `list` are below `at`.
+function below(list, at) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid] < at) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+// The end of the part that starts at `from`: a blank line soon after PART characters, else the next line end; never
+// inside a code fence (a fence longer than a part stays whole). -1: the rest is one part.
+function cutAfter(text, from, fences) {
+  let at = from + PART;
+  for (;;) {
+    const first = text.indexOf("\n", at);
+    if (first < 0) return -1;
+    let cut = first;
+    for (let nl = first, n = 0; nl >= 0 && n < 4000 && nl < at + PART; nl = text.indexOf("\n", nl + 1), n++) {
+      let j = nl + 1;
+      while (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9) j++;
+      if (text.charCodeAt(j) === 10) { cut = nl; break; }
+    }
+    const open = below(fences, cut);
+    if (open % 2 === 0) return cut;
+    if (open >= fences.length) return -1;   // a fence never closed: the rest is one part
+    at = fences[open] + 1;
+  }
+}
+
+// [{text, line}]: `line` is the number of lines before the part. A text of up to WHOLE characters is one part.
+export function partsOf(text) {
+  if (text.length <= WHOLE) return [{ text, line: 0 }];
+  const fences = [];
+  for (const found of text.matchAll(FENCE_LINE)) fences.push(found.index);
+  const parts = [];
+  let from = 0, line = 0;
+  while (text.length - from > PART) {
+    const cut = cutAfter(text, from, fences);
+    if (cut < 0) break;
+    parts.push({ text: text.slice(from, cut), line });
+    line += linesIn(text, from, cut) + 1;
+    from = cut + 1;
+  }
+  parts.push({ text: text.slice(from), line });
+  return parts;
+}
+
+// Line numbers of parsed blocks moved down by `by` (a part's blocks count from its own first line).
+export function shiftLines(blocks, by) {
+  if (!by) return blocks;
+  const walk = (list) => {
+    for (const block of list || []) {
+      if (typeof block.line === "number") block.line += by;
+      if (typeof block.end === "number") block.end += by;
+      walk(block.blocks);
+      for (const item of block.items || []) {
+        if (typeof item.line === "number") item.line += by;
+        walk(item.children);
+      }
+    }
+  };
+  walk(blocks);
+  return blocks;
+}
+
+// The headings of a long text from its lines ({level, text, line}), outside code fences. A heading's words lose
+// the marks of links and emphasis; display only.
+export function textOutline(text) {
+  const found = [];
+  const heading = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+  let fence = false, line = 0;
+  for (let from = 0; from <= text.length; line++) {
+    let to = text.indexOf("\n", from);
+    if (to < 0) to = text.length;
+    const head = text.charCodeAt(from);
+    // only lines that may matter are cut out of the text: a fence (` or ~) or a heading (#), after up to 3 spaces
+    if (head === 35 || head === 96 || head === 126 || head === 32) {
+      const row = text.slice(from, Math.min(to, from + 1000));
+      if (/^ {0,3}(?:```|~~~)/.test(row)) fence = !fence;
+      else if (!fence) {
+        const hit = heading.exec(row);
+        if (hit) {
+          const words = hit[2].replace(/!?\[\[([^\]|]*)\|?([^\]]*)\]\]/g, (all, a, b) => b || a)
+            .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`~]+/g, "").trim();
+          found.push({ level: Math.min(hit[1].length, 4), text: words, line: line + 1 });
+        }
+      }
+    }
+    from = to + 1;
+  }
+  return found;
+}
+
+const growers = new WeakMap();
+const idle = (run) => (typeof requestIdleCallback === "function" ? requestIdleCallback(run, { timeout: 400 }) : setTimeout(run, 16));
+const sameParts = (a, b) => !!a && !!b && a.line === b.line && a.text === b.text;
+
+// Draws `parts` into `root` with `draw(part) -> [Node]`. Options: `whole` (all at once: the block editor counts on
+// every block being there), `outline` (of the whole text), `reuse` (an earlier root of the same view: its parts
+// that are unchanged and in the same lines are moved over, not drawn again).
+export function grow(root, parts, draw, { whole = false, outline = [], reuse = null } = {}) {
+  const before = reuse && growers.get(reuse);
+  const state = { parts, nodes: [], next: 0, drawn: 0, budget: whole ? Infinity : Math.max(AUTO, before?.budget || 0),
+    after: [], outline, more: null, timer: 0, seen: false, tries: 0 };
+  root.classList.add("wk-grow");
+  growers.set(root, state);
+
+  const one = () => {
+    const i = state.next++, part = parts[i];
+    const kept = before && sameParts(before.parts[i], part) && before.nodes[i];
+    const nodes = kept || draw(part);
+    state.nodes[i] = nodes;
+    if (state.more) state.more.before(...nodes); else root.append(...nodes);
+    state.drawn += part.text.length;
+    return nodes;
+  };
+  const told = (added) => { if (added.length) for (const run of state.after) run(added); };
+
+  function paintMore() {
+    const rest = state.next < parts.length && state.drawn >= state.budget;
+    if (!rest) { state.more?.remove(); state.more = null; return; }
+    let left = 0;
+    for (let i = state.next; i < parts.length; i++) left += parts[i].text.length;
+    const button = btn(`더 보기 (남은 글 ${num(left)}자)`, () => {
+      state.budget = state.drawn + AUTO;
+      const added = one();
+      told(added);
+      const first = added.find((node) => node instanceof HTMLElement);
+      if (first) { first.setAttribute("tabindex", "-1"); first.focus({ preventScroll: true }); }
+      schedule();
+    }, { kind: "small", attrs: { "data-key": "wk-grow-more" } });
+    const row = h("div", { class: "row wk-grow-more" }, button,
+      h("span", { class: "help" }, "긴 문서라 나누어 보여 줍니다. 글은 모두 그대로 있습니다."));
+    if (state.more) state.more.replaceWith(row); else root.append(row);
+    state.more = row;
+  }
+
+  function tick() {
+    state.timer = 0;
+    if (!root.isConnected) {   // replaced by a newer drawing (or not yet shown): stop, or wait a little
+      if (state.seen || ++state.tries > 40) return;
+      state.timer = idle(tick);
+      return;
+    }
+    state.seen = true;
+    const until = performance.now() + 12, added = [];
+    do added.push(...one()); while (state.next < parts.length && state.drawn < state.budget && performance.now() < until);
+    told(added);
+    schedule();
+  }
+
+  function schedule() {
+    if (state.next < parts.length && state.drawn < state.budget && !state.timer) state.timer = idle(tick);
+    paintMore();
+  }
+
+  state.reach = (line, most = REACH_MOST) => {
+    const added = [];
+    let spent = 0;
+    while (state.next < parts.length && parts[state.next].line < line && spent < most) {
+      spent += parts[state.next].text.length;
+      added.push(...one());
+    }
+    state.budget = Math.max(state.budget, state.drawn);
+    told(added);
+    schedule();
+  };
+
+  // the first parts now (and every part an earlier drawing already had, unchanged)
+  const first = [];
+  do first.push(...one());
+  while (state.next < parts.length && (state.drawn < (whole ? Infinity : FIRST)
+    || (before && sameParts(before.parts[state.next], parts[state.next]) && before.nodes[state.next])));
+  told(first);
+  schedule();
+  return root;
+}
+
+const growing = (container) => (container ? [container, ...container.querySelectorAll(".wk-grow")].filter((node) => growers.has(node)) : []);
+
+// Every part up to `line` drawn now (the outline, a link to a heading, the caret in the preview). `most`: characters
+// drawn at most by this call.
+export function reach(container, line, most) {
+  for (const root of growing(container)) growers.get(root).reach(line, most);
+}
+
+// `run(nodes)` for what is drawn later in the drawings inside `container` (the links under tables).
+export function onGrown(container, run) {
+  for (const root of growing(container)) growers.get(root).after.push(run);
+}
+
+// The outline of a drawing made by `grow` (all of its text), or null for one drawn whole at once.
+export const grownOutline = (root) => (growers.get(root)?.outline || null);
+
 // --- the live preview ---------------------------------------------------------------------------------
 
 const watchers = new Set();
@@ -257,6 +475,7 @@ export function createPreview({ render, onLine }) {
     held = null;
     const top = el.scrollTop;
     el.replaceChildren(render(text));
+    reach(el, line);   // a long page: drawn at least down to the caret, so that the place read stays
     el.scrollTop = top;
     mark(line, false);
   }
@@ -295,7 +514,8 @@ export function createPreview({ render, onLine }) {
     schedule(text) {
       held = text;
       clearTimeout(timer);
-      timer = setTimeout(() => { if (pressed) return; paint(text); }, text.length > 20000 ? 400 : 150);
+      // a long text waits longer (it is read again whole for its parts): up to 3 s for 30 MB and more
+      timer = setTimeout(() => { if (pressed) return; paint(text); }, text.length > 20000 ? Math.min(3000, Math.max(400, Math.round(text.length / 10_000))) : 150);
     },
     now: (text) => { clearTimeout(timer); paint(text); },
     mark: (next) => { if (next !== line || !el.querySelector(".wk-here")) mark(next, true); },
@@ -306,6 +526,7 @@ export function createPreview({ render, onLine }) {
       el.scrollTop = own > 0 ? (box.scrollTop / own) * (el.scrollHeight - el.clientHeight) : 0;
     },
     toLine(target) {
+      reach(el, target, Infinity);   // asked for: drawn down to there, however far
       let found = null;
       for (const node of el.querySelectorAll("[data-line]")) {
         if (Number(node.getAttribute("data-line")) > target) break;
@@ -382,6 +603,7 @@ function excerptNodes(line) {
 // --- the info pane --------------------------------------------------------------------------------------
 
 const MAX_ALIASES = 10, MAX_ALIAS = 60, MAX_TAGS = 20, MAX_TAG = 50;
+const OUTLINE_SHOWN = 300;   // rows of the outline drawn at once (display only)
 let infoSeq = 0;
 
 // The pane: 개요, 백링크, 속성. wiki.js gives `setProps({aliases, tags}) -> Promise` and `go(path)`.
@@ -402,16 +624,28 @@ export function createInfo({ setProps, go, close, history, check, graph }) {
       graph && btn("연결 보기", graph, { kind: "quiet small wk-graphbtn", attrs: { "data-key": "wk-info-graph" } })),
     h("section", { class: "wk-isec", "aria-labelledby": `wk-i${id}-props` }, parts.props, props));
 
-  // items: [{level, text, go()}]
+  // items: [{level, text, go()}]. A long page may have thousands of headings: OUTLINE_SHOWN rows are drawn, and
+  // 더 보기 draws the next ones (display only; every heading stays reachable). What was opened stays opened while
+  // the text is typed in (the outline is drawn again then).
+  let outlineShown = OUTLINE_SHOWN;
   function paintOutline(items) {
     if (!items.length) { outline.replaceChildren(h("p", { class: "help" }, "제목이 없습니다.")); return; }
-    const least = Math.min(...items.map((item) => item.level));
-    outline.replaceChildren(h("ul", { class: "wk-outl" }, items.map((item) => {
-      const row = h("button", { type: "button", class: "wk-outbtn", "data-key": `wk-out ${item.line ?? item.text}`,
+    let least = Infinity;
+    for (const item of items) least = Math.min(least, item.level);   // not Math.min(...items): a long list overflows the stack
+    const row = (item) => {
+      const button = h("button", { type: "button", class: "wk-outbtn", "data-key": `wk-out ${item.line ?? item.text}`,
         onclick: item.go }, item.text || "(제목 없음)");
-      row.style.setProperty("--wk-lvl", String(item.level - least));
-      return h("li", null, row);
-    })));
+      button.style.setProperty("--wk-lvl", String(item.level - least));
+      return h("li", null, button);
+    };
+    const list = h("ul", { class: "wk-outl" }, items.slice(0, outlineShown).map(row));
+    const left = items.length - outlineShown;
+    const more = left > 0 && btn(`더 보기 (제목 ${num(left)}개 더)`, () => {
+      outlineShown += OUTLINE_SHOWN;
+      paintOutline(items);
+      outline.querySelectorAll(".wk-outbtn")[outlineShown - OUTLINE_SHOWN]?.focus({ preventScroll: true });
+    }, { kind: "quiet small", attrs: { "data-key": "wk-outline-more" } });
+    outline.replaceChildren(...(more ? [list, more] : [list]));
   }
 
   // list: the pages that point here, [{path, title, excerpts: [{line, text, start, end}]}]; start/end (in code points)

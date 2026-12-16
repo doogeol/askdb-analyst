@@ -457,6 +457,7 @@ def routes(ctx) -> list:
     @ctx.api
     async def put_paths(request):
         """New folders for some folder sources: each through `folder_target`, all or nothing."""
+        ctx.here_only(request)
         _, project, hub = ctx.open_project(request)
         rows = (await ctx.body(request)).get("map")
         if not (isinstance(rows, list) and 1 <= len(rows) <= repoint.MAX_ROWS and all(isinstance(row, dict) for row in rows)):

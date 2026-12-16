@@ -389,7 +389,7 @@ def test_exif_is_warned_about_and_left_as_it_is(project):
 
 def test_the_size_cap_names_the_large_pictures(project, monkeypatch):
     name = stored(project, png(extra=b"x" * 3000))
-    monkeypatch.setattr(wiki_share, "MAX_FILE", 12000)
+    monkeypatch.setattr(wiki_share, "MAX_PICTURES", 12000)
     with pytest.raises(wiki_share.ShareError) as refused:
         built(project, f"![큰그림](../assets/{name})\n" * 50)  # one picture, many times
     assert refused.value.status == 413 and "큰그림" in str(refused.value)

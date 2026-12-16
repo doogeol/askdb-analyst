@@ -5,8 +5,8 @@ import { openChatShare } from "./wikishare.js";
 import { ASKED, textArt } from "./boxdiagram.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
-  when, floatingOpen, summary, openPopover, scopeList } from "./ui.js";
-import { renderText } from "./markdown.js";
+  when, floatingOpen, summary, openPopover, scopeList, koreanCount } from "./ui.js";
+import { renderInto, renderText } from "./markdown.js";
 import * as keywords from "./keywords.js";
 import { deckViewer } from "./slides.js";
 import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
@@ -27,6 +27,7 @@ import * as pictures from "./pictures.js";
 import * as evals from "./evals.js";
 import * as models from "./models.js";
 import * as connections from "./connections.js";
+import * as relpics from "./relpics.js"; // relpics
 
 // A code block scrolls and takes the keyboard focus: it is a named region (the name says what is in it).
 const codeBlock = (text, options = {}) => {
@@ -45,8 +46,8 @@ const SOURCES_SHOWN = 5;
 const ROWS_SHOWN = 50;  // files of a result that get an 열기 button
 // `source/path`, `source/path:12` or `source/path:12-15`
 const REFERENCE = /^([^/\n]+)\/([^:\n]*[^:/\n])(?::(\d{1,7})(?:-(\d{1,7}))?)?$/;
-const PHASES = [["queued", "대기"], ["starting", "준비"], ["model", "모델 응답 대기"], ["query", "조회 실행"],
-  ["finishing", "표와 차트 만드는 중"]];
+const PHASES = [["queued", "대기"], ["starting", "준비"], ["compacting", "앞부분 대화를 요약하는 중"],
+  ["model", "모델 응답 대기"], ["query", "조회 실행"], ["continuing", "이어서 쓰는 중…"], ["finishing", "표와 차트 만드는 중"]];
 
 // Chat attachments (design §10). The types are uploads.ACCEPTED (tests/test_attach.py compares);
 // a name without an extension is left to the server, which reads it.
@@ -65,7 +66,7 @@ const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장
 const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
   refused: "올리지 못함" };
 
-let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo;
+let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let onceButton, scopeButton, modeButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
@@ -120,7 +121,7 @@ export function init(given) {
     "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") modeMenu(e.currentTarget); } },
   icon("gauge"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "답: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
-  input = h("textarea", { id: "question", rows: "1", maxlength: "4000", "aria-label": "질문", enterkeyhint: "send",
+  input = h("textarea", { id: "question", rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
@@ -161,6 +162,9 @@ export function init(given) {
     repaint: () => { if (app.state.view === "ask") paint(); },
   });
   composer = h("div", { class: "composer" }, why, chips, tray, shots, form, models.bar, hint, note);
+  // How much of the model's window this conversation fills, as the next question would send it (show_chat's `context`).
+  usage = gaugeBox();
+  composer.append(usage);
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
   composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
@@ -1277,7 +1281,9 @@ function turnFacts(entry, before) {
     : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
   [`쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
     [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))],
-    [connections.switchedFrom(entry)], who];
+    [connections.switchedFrom(entry)],
+    [entry.continued > 0 && `답이 길어 ${num(entry.continued)}번 이어서 썼습니다`],
+    [entry.length_cut > 0 && `설정한 길이 제한 ${num(entry.length_cut)}자 적용`], who];
   return parts.filter((part) => part.length && part[0]).map((part) => h("span", { class: "fact" }, part));
 }
 
@@ -1301,7 +1307,59 @@ function answerNotes(entry) {
   return notes;
 }
 
+// The answer text: a long one is drawn in steps (markdown.js renderInto), once, when the turn is made.
+function answerText(cid, entry) {
+  const box = h("div", { class: "md" });
+  renderInto(box, entry.text, context(cid, entry));
+  return box;
+}
+
+// Older exchanges were summarised for this answer (show_chat `compacted`); they are still the first turns above.
+function compactedNote(entry, said = null) {
+  const done = entry.compacted;
+  if (!done || !(done.turns > 0)) return null;
+  const toFirst = () => {
+    const first = items.querySelector(".entry");
+    if (!first) return;
+    hold(false);
+    first.scrollIntoView({ block: "start" });
+    const target = first.querySelector(".q-title") || first;
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  };
+  return h("div", { class: "turn-compacted" },
+    h("p", { class: "tc-line" }, icon("info", "s14"), h("span", null, said || `앞부분 ${num(done.turns)}개 대화를 요약해 이어갑니다`),
+      btn("원래 대화 보기", toFirst, { kind: "quiet small", attrs: { "data-key": `${entry.id}-compacted-first` } })),
+    (done.summary || said && entry.text) && h("details", { class: "tc-summary", "data-key": `${entry.id}-compacted` },
+      summary("요약 보기", { "data-key": `${entry.id}-compacted-toggle` }),
+      h("div", { class: "md" }, renderText(done.summary || entry.text, summaryContext(entry)))));
+}
+
+// The summary is askdb's own text, not the answer: its blocks are shown as code, never run or numbered.
+function summaryContext(entry) {
+  let blocks = 0;
+  const code = (text, { lang } = {}) => codeBlock(text, { lang, key: `${entry.id}-sum-code-${blocks++}` });
+  return { codeBlock: code, htmlPreview: (text) => code(text, { lang: "html" }), deck: (text) => code(text, { lang: "slides" }),
+    table: (align, headCells, rows) => markdownTable(align, headCells, rows, `${entry.id}-sum-${blocks++}`),
+    openExternal: app.openExternal };
+}
+
+// A summary made by 요약하기 or 새 대화로 이어가기 (kind "summary"): a quiet turn, the summary folded, no answer controls.
+function summaryEntry(entry) {
+  const from = entry.continued_from;
+  const known = from && (app.state.chats?.nodes || []).some((n) => n.id === from);
+  const marker = entry.compacted ? compactedNote(entry, entry.question) : h("div", { class: "turn-compacted" },
+    h("p", { class: "tc-line" }, icon("info", "s14"), h("span", null, entry.question || "이전 대화 요약"),
+      from && btn("원래 대화 열기", () => app.openChat(from), { kind: "quiet small",
+        attrs: { "data-key": `${entry.id}-continued-from`, disabled: !known, title: known ? null : "원래 대화를 찾을 수 없습니다" } })),
+    entry.text && h("details", { class: "tc-summary", "data-key": `${entry.id}-summary` },
+      summary("요약 보기", { "data-key": `${entry.id}-summary-toggle` }),
+      h("div", { class: "md" }, renderText(entry.text, summaryContext(entry)))));
+  return h("section", { class: "entry entry-summary", "aria-label": entry.question || "이전 대화 요약" }, marker);
+}
+
 function entryNode(cid, entry, turn, before) {
+  if (entry.kind === "summary") return summaryEntry(entry);
   const result = entry.result;
   const single = result && result.columns.length === 1 && result.rows.length === 1;
   const how = h("div", { class: "card how", hidden: true, id: `how-${entry.id}` });
@@ -1316,10 +1374,16 @@ function entryNode(cid, entry, turn, before) {
     return button;
   };
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
+  // A long answer is drawn in steps (answerText); one with pictures in its words is drawn whole, so that every
+  // {{img:…}} is there for relpics.inline.
+  const md = entry.text && (String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry)))
+    : answerText(cid, entry));
+  relpics.inline(md, app, cid, entry, entryUrl); // relpics
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
     single && h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))),
-    entry.text && h("div", { class: "md" }, renderText(entry.text, context(cid, entry))),
+    compactedNote(entry),
+    md,
     redrawOffer(entry),
     answerNotes(entry),
     wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
@@ -1334,7 +1398,8 @@ function entryNode(cid, entry, turn, before) {
     // The caption above and the copy buttons in the foot are the table's own (ui.js); an answer shows no card.
     result && !single && dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
       card: false, caption: "표 1. 조회 결과",
-      actions: tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null) }));
+      actions: tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null) }),
+    relpics.strip(app, cid, entry, entryUrl)); // relpics
   // Made now, in the same call as the answer text: cite.js hands the numbers of that text to it.
   const cited = app.FEATURES.cite && citeView.section(entry, { sql: app.advanced() });
 
@@ -1357,7 +1422,7 @@ function entryNode(cid, entry, turn, before) {
       })), `${entry.id}-slides`),
       !entry.error && (entry.text || result) && btn(h("span", { class: "btn-lbl" }, "정정"), () => correct.open(cid, entry, turn),
         { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-fix`, "aria-label": "정정", "data-tip": "정정" } }),
-      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(keywords.strip(entry.text), null, "답변을 복사했습니다"),
+      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다"),
         { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
       board.pinnable(entry) && btn(h("span", { class: "btn-lbl" }, "대시보드에 고정"), () => board.pin(cid, entry),
         { kind: "quiet small", glyph: "pin", attrs: { "data-key": `${entry.id}-pin`, "aria-label": "대시보드에 고정", "data-tip": "대시보드에 고정" } }),
@@ -1513,6 +1578,8 @@ function workingPending(item) {
   const box = h("div", { class: "steps-queries", hidden: true }, count, details);
   const time = h("p", { class: "steps-time" });
   const conn = h("p", { class: "steps-conn", hidden: true });
+  // Live web (design-live-web §14.4): "웹에서 찾는 중 · 12쪽 읽음 · 검색 3번 · example.co.kr". 중지 stops it too.
+  const web = h("p", { class: "steps-web", hidden: true, "data-key": "pending-web" });
   const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
     h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
   const waited = h("span", null);
@@ -1527,10 +1594,16 @@ function workingPending(item) {
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
         h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
-      list, box, bar, time, conn, beat, over, quiet, draft,
+      list, box, web, bar, time, conn, beat, over, quiet, draft,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
   return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
-    elapsed, beat, draft, draftText, shownDraft: "" };
+    elapsed, beat, draft, draftText, shownDraft: "", web };
+}
+
+export function webProgress(web) {
+  const pages = Number.isFinite(web.pages) ? web.pages : 0, searches = Number.isFinite(web.searches) ? web.searches : 0;
+  return ["웹에서 찾는 중", `${num(pages)}쪽 읽음`, searches > 0 && `검색 ${num(searches)}번`,
+    typeof web.host === "string" && web.host].filter(Boolean).join(" · ");
 }
 
 function paintPending() {
@@ -1546,6 +1619,12 @@ function paintPending() {
     ticking = setInterval(tickPending, 1000);
   }
   pending.item = item;
+  if (!pending.queued && pending.web) {
+    const web = item.web && typeof item.web === "object" ? item.web : null;
+    const text = web ? webProgress(web) : "";
+    pending.web.hidden = !text;
+    if (pending.web.textContent !== text) pending.web.textContent = text;
+  }
   const queries = item.queries || [];
   if (!pending.queued && pending.shownQueries !== queries.length) {
     pending.shownQueries = queries.length;
@@ -1899,6 +1978,7 @@ function paintComposer() {
   noteEstimate = hint.textContent || reason === "gone" ? "" : expected();
   hint.hidden = !hint.textContent;
   paintNote(reason);
+  paintUsage(reason === "gone" ? null : chat?.context);
   paintSend();
   models.paint(reason !== "gone");
   grow();
@@ -1924,6 +2004,88 @@ function paintNote(reason = blocked()) {
   noteInfo.hidden = !dest;
   note.hidden = !noteText.textContent && !dest;
   note.classList.toggle("armed", !!escArmed);
+}
+
+// --- the context gauge (show_chat `context`) under the composer -------------------------------------------------
+// "이 대화 약 3.4만토큰(추정) / 한도 20만토큰 (17%) · 연결이 알려준 값", a bar coloured by step with the same words for
+// screen readers, 자세히 for the parts, and for a very long conversation the two ways to make it shorter.
+const STEP_WORDS = { ok: "여유", warn: "주의", high: "거의 가득" };
+const PARTS = [["system", "지시문"], ["tools", "도구 (추정)"], ["history", "이전 대화"], ["attachments", "첨부"], ["reserve", "답 자리"]];
+const SLOW = "이 대화는 길어서 답이 느려질 수 있습니다";
+let gauge = null;  // its parts
+let shrink = { cid: null, busy: null, error: "" };  // 새 대화로 이어가기 / 요약하기 of one conversation
+
+function gaugeBox() {
+  const text = h("span", { class: "cu-text" });
+  const bar = h("progress", { class: "cu-bar", max: "100", value: "0" });
+  const parts = h("ul", { class: "cu-parts" });
+  const method = h("p", { class: "cu-method" });
+  const noteLine = h("p", { class: "cu-note" });
+  const more = h("details", { class: "cu-more", "data-key": "gauge-more" }, summary("자세히", { "data-key": "gauge-more-toggle" }),
+    parts, method, noteLine);
+  const again = btn("새 대화로 이어가기", () => shorten("continue"), { kind: "small", attrs: { "data-key": "gauge-continue" } });
+  const compact = btn("요약하기", () => shorten("compact"), { kind: "quiet small", attrs: { "data-key": "gauge-compact" } });
+  const busyLine = h("p", { class: "cu-busy", role: "status" });
+  const error = h("p", { class: "error cu-error", role: "alert" });
+  const slow = h("div", { class: "cu-slow" }, h("p", { class: "cu-slow-text" }, icon("warn", "s14"), h("span", null, SLOW)),
+    h("div", { class: "row" }, again, compact), busyLine, error);
+  gauge = { text, bar, parts, method, noteLine, more, again, compact, busyLine, error, slow };
+  return h("div", { class: "composer-usage", hidden: true }, h("p", { class: "cu-line" }, text, bar), more, slow);
+}
+
+async function shorten(kind) {
+  const cid = app.state.cid;
+  if (!current() || shrink.busy) return;
+  shrink = { cid, busy: kind, error: "" };
+  paintUsage(current()?.context);
+  try {
+    const path = kind === "continue" ? "/continue" : "/compact";
+    const done = await app.mutateChats(() => app.api(`${url(cid)}${path}`, "POST", {}));
+    shrink = { cid, busy: null, error: "" };
+    if (kind === "continue" && done?.node?.id) app.openChat(done.node.id);
+    else if (app.state.cid === cid) await app.loadChat();
+  } catch (error) {
+    shrink = { cid, busy: null, error: error?.message || "요청을 처리하지 못했습니다." };
+  }
+  if (app.state.cid === cid) paintUsage(current()?.context);
+}
+
+function paintUsage(context) {
+  const g = gauge;
+  const tokens = Number(context?.tokens) || 0, chars = Number(context?.chars) || 0;
+  const shown = tokens > 0 || chars > 0;
+  usage.hidden = !shown;
+  if (!shown) return;
+  const measured = context.basis === "measured";
+  const used = tokens > 0 ? `${measured ? "" : "약 "}${koreanCount(tokens)}토큰(${measured ? "측정" : "추정"})` : `약 ${koreanCount(chars)}자`;
+  const known = context.window > 0;
+  const percent = Number.isFinite(context.percent) ? context.percent : null;
+  const step = ["ok", "warn", "high"].includes(context.step) ? context.step : null;
+  const line = [`이 대화 ${used}${known ? ` / 한도 ${koreanCount(context.window)}토큰${percent !== null ? ` (${num(percent)}%)` : ""}` : ""}`,
+    known ? context.source_label : "한도 알 수 없음",
+    context.compacting && "곧 앞부분을 요약합니다"].filter(Boolean).join(" · ");
+  if (g.text.textContent !== line) g.text.textContent = line;
+  g.text.title = [line, context.note].filter(Boolean).join("\n");
+  g.bar.hidden = !known || percent === null;
+  g.bar.value = Math.max(0, Math.min(100, percent ?? 0));
+  for (const name of ["ok", "warn", "high"]) g.bar.classList.toggle(`cu-${name}`, step === name);
+  g.bar.setAttribute("aria-label", percent === null ? "한도 사용량" : `한도의 ${percent}% 사용${step ? ` · ${STEP_WORDS[step]}` : ""}`);
+  const breakdown = context.breakdown || {};
+  fill(g.parts, PARTS.filter(([key]) => typeof breakdown[key] === "number")
+    .map(([key, label]) => h("li", null, h("span", null, label), h("span", { class: "cu-n" }, `${koreanCount(breakdown[key])}토큰`))));
+  g.method.textContent = context.method || "";
+  g.method.hidden = !context.method;
+  g.noteLine.textContent = context.note || "";
+  g.noteLine.hidden = !context.note;
+  g.more.hidden = !g.parts.childElementCount && !context.method && !context.note;
+  const mine = shrink.cid === app.state.cid;
+  const busyNow = mine && !!shrink.busy;
+  g.slow.hidden = !context.slow && !(mine && (shrink.busy || shrink.error));
+  g.again.disabled = g.compact.disabled = busyNow || !!runningItem();
+  g.busyLine.textContent = busyNow ? "요약하는 중…" : "";
+  g.busyLine.hidden = !busyNow;
+  g.error.textContent = mine ? shrink.error : "";
+  g.error.hidden = !g.error.textContent;
 }
 
 function disarmEsc() {

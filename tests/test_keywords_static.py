@@ -123,7 +123,7 @@ def test_the_settings_words_are_as_the_keywords_module_names_them():
 def test_the_question_says_the_mode_and_a_copied_answer_is_plain_text():
     ask = static_files()["ask.js"]
     assert "const body = { question, keywords: app.keywords().mode };" in ask
-    assert 'copyText(keywords.strip(entry.text), null, "답변을 복사했습니다")' in ask
+    assert 'copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다")' in ask
     assert "copyText(entry.text" not in ask
     assert "keywords.decorate(entry.clarification)" in ask and "keywords.decorate(a)" in ask
 

@@ -259,3 +259,11 @@
 .consent{padding:var(--sp-3) var(--pad-x);border:1px solid var(--line)}
 .consent .check{align-items:flex-start}
 .consent .check input{margin-top:3px}
+/* 설정 › AI 연결 › 모델 한도: one row per model, its window chip, where it came from, a number of the person's own. */
+.set-windows>summary{cursor:pointer}
+.win-list{list-style:none;margin:var(--sp-2) 0 0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
+.win-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.win-model{overflow-wrap:anywhere}
+.win-said{margin:var(--sp-1) 0 0}
+.win-field{margin-top:var(--sp-1)}
+.win-field .input{max-width:16em}

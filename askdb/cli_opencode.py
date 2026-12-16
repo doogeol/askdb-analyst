@@ -17,8 +17,9 @@ from pathlib import Path
 
 NAME = "opencode"
 MIN_MAJOR = 2
-TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report|read_web)$")  # askdb's tools as OpenCode reports them
+TOOL = re.compile(r"^askdb[_.:/-]+(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$")  # askdb's tools as OpenCode reports them
 PROMPT_VIA = "stdin"  # `run` reads it; it stays out of the process list and cmd.exe
+WEB = ("read_web", "read_many", "find_pages", "site_search", "sitemap")  # live reading (design-live-web §14)
 MARKS = "●○✓✗✔✘⚠*-• \t"
 MODEL_LINE = re.compile(r"[A-Za-z0-9._:@-]+/[A-Za-z0-9._:/@-]+")
 VARIANT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")
@@ -88,7 +89,12 @@ def _model_of(item) -> dict | None:
     # False is certain (OpenCode would put a note in a picture's place); True may be its own assumption
     # for a model nobody described.
     seen = {"image_input": "image" in takes} if isinstance(takes, list) else {}
-    return {**seen, "id": full, "name": shown[:200] if isinstance(shown, str) and shown else name,
+    # The window and output limit OpenCode's catalog states (`limit.context`, `limit.output`), when it does:
+    # remembered as 연결이 알려준 값 (ctxwindow). Read defensively: anything else is left out.
+    limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+    sizes = {name: limit[field] for name, field in (("context", "context"), ("output", "output"))
+             if isinstance(limit.get(field), int) and not isinstance(limit.get(field), bool) and limit[field] > 0}
+    return {**seen, **sizes, "id": full, "name": shown[:200] if isinstance(shown, str) and shown else name,
             "tools": tools if isinstance(tools, bool) else None,
             "variants": [v["id"] for v in variants if isinstance(v, dict) and isinstance(v.get("id"), str)
                          and VARIANT_ID.fullmatch(v["id"])] if isinstance(variants, list) else []}
@@ -150,7 +156,7 @@ def layer(mcp_command: list[str], other_servers: list[str]) -> dict:
                                 **{n: off for n in other_servers if n != "askdb"}}},
             # The last matching rule wins.
             "permissions": [rule("*", "deny"), rule("askdb_run_sql", "allow"), rule("askdb_report", "allow"),
-                            rule("askdb_read_web", "allow")],
+                            *(rule(f"askdb_{name}", "allow") for name in WEB)],
             # Never fall back to OpenCode's own hosted models: data stays with the user's.
             "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
             "share": "disabled", "update": "disable"}

@@ -111,6 +111,12 @@
 
 /* The footer of a turn (§5.2): one row, the facts left (13 --ink3; the line wraps between facts, never inside one),
    the quiet actions right; a column narrower than 560 px puts the actions on a row of their own. */
+/* Older exchanges were summarised for this answer: a quiet line above it, the summary folded. */
+.turn-compacted{margin:0 0 var(--sp-3);font:var(--f-meta);color:var(--ink3)}
+.turn-compacted .tc-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);margin:0}
+.turn-compacted .tc-summary{margin-top:var(--sp-1)}
+.turn-compacted .tc-summary>summary{cursor:pointer;color:var(--ink2)}
+.turn-compacted .tc-summary>.md{margin-top:var(--sp-2);padding-left:var(--sp-3);border-left:2px solid var(--line);color:var(--ink2)}
 .evidence{container:evidence / inline-size;margin-top:var(--sp-6);padding-top:var(--sp-3);border-top:1px solid var(--line)}
 .evidence-row{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
 .evidence .facts{display:flex;flex-wrap:wrap;gap:0 var(--sp-1);max-width:100%;margin:0;font:var(--f-meta);color:var(--ink3);font-variant-numeric:tabular-nums}
@@ -223,6 +229,7 @@
 .steps-queries details[open]{flex-basis:100%}
 .steps-sql{display:flex;flex-direction:column;gap:var(--sp-2)}
 .steps-time{margin:0;white-space:pre-line;color:var(--ink2);font-variant-numeric:tabular-nums}
+.steps-web{margin:0;color:var(--ink2);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .steps-over{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;color:var(--warn);font-weight:700}
 .steps-over .icon{margin-top:3px}
 .steps-beat{margin:0;color:var(--ink3);font-variant-numeric:tabular-nums}
@@ -277,6 +284,7 @@
 .composer-bar>.mp-row{grid-row:8}
 .composer>.composer-hint{grid-row:9}
 .composer>.composer-note{grid-row:10}
+.composer>.composer-usage{grid-row:11}
 /* The thread fades out over its last 24 px above the composer instead of ending on a hard edge; the thread's bottom padding clears it. */
 .composer{position:relative}
 .composer::after{content:"";position:absolute;left:0;right:0;bottom:100%;height:var(--sp-6);background:linear-gradient(to bottom,transparent,var(--bg));pointer-events:none}
@@ -328,6 +336,26 @@
 /* One line, its left edge on the column edge; the info button closes it (the long sentences open from there). */
 .composer-note{display:flex;align-items:center;gap:var(--sp-1);min-width:0}
 .composer-note[hidden]{display:none}
+/* The context gauge (show_chat context): one quiet line with a small bar under the note, 자세히 below it. */
+.composer-usage{margin-top:2px;font:400 12px/16px var(--font);color:var(--ink3);font-variant-numeric:tabular-nums;min-width:0}
+.composer-usage[hidden]{display:none}
+.cu-line{display:flex;align-items:center;gap:var(--sp-2);margin:0;min-width:0}
+.cu-text{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.composer-usage progress.cu-bar{flex:none;width:64px;height:4px}
+progress.cu-ok::-webkit-progress-value{background:var(--good)}
+progress.cu-ok::-moz-progress-bar{background:var(--good)}
+progress.cu-warn::-webkit-progress-value{background:var(--warn)}
+progress.cu-warn::-moz-progress-bar{background:var(--warn)}
+progress.cu-high::-webkit-progress-value{background:var(--crit)}
+progress.cu-high::-moz-progress-bar{background:var(--crit)}
+.cu-more>summary{cursor:pointer;width:max-content}
+.cu-parts{list-style:none;margin:var(--sp-1) 0 0;padding:0;display:grid;grid-template-columns:max-content max-content;gap:0 var(--sp-3)}
+.cu-parts li{display:contents}
+.cu-n{text-align:right}
+.cu-method,.cu-note{margin:var(--sp-1) 0 0}
+.cu-slow{margin-top:var(--sp-1);display:flex;flex-direction:column;gap:var(--sp-1)}
+.cu-slow-text{display:flex;align-items:center;gap:var(--sp-1);margin:0;color:var(--ink2)}
+.cu-busy,.cu-error{margin:0}
 .cn-text{margin:0;min-width:0;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cn-info{position:relative;flex:none;display:grid;place-items:center;width:16px;height:16px;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink3);cursor:pointer}
 .cn-info::before{content:"";position:absolute;inset:-4px}

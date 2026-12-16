@@ -20,7 +20,7 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import (basis, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
+from . import (basis, doctables, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
                specversions, wiki)
 from .config import Project
 from .db import LOCKED, TIMEOUT_SECONDS
@@ -86,6 +86,18 @@ def sql_file(name: str) -> str:
     return resources.files("askdb").joinpath("sql", name).read_text(encoding="utf-8")
 
 
+PICTURES_HOW_TO = ("문서 속 그림: docs.image_uses (source, path, page, label, caption=대체 글·캡션·앞 제목, origin) 와 "
+                   "docs.images (image_sha 로 조인: width, height, format, ocr_text, description, status) 에 있다. "
+                   "status 가 listed 인 그림은 아무도 읽지 않았고 캡션으로만 검색된다.")
+
+
+def has_rows(con, table: str) -> bool:
+    try:
+        return bool(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+    except duckdb.Error:
+        return False
+
+
 def spec_side(con, project: Project) -> None:
     """The tables made from the spec parses once the documents are in (0.8.2), in order: relations
     (specrel), editions and conflicts (specversions), terms (speclearn), the trust witnesses of every
@@ -94,6 +106,7 @@ def spec_side(con, project: Project) -> None:
     on stderr and the sync stands without it."""
     specrel.build_all(con, project)
     imgstore.create(con)
+    doctables.mirror_spec(con)  # the tables of spec PDFs also in docs.tables (the full build filled the others)
     specquiz.create(con)
     for name, step in (("specversions", specversions.build), ("speclearn", speclearn.build)):
         try:
@@ -419,6 +432,8 @@ def write_agents(con, project: Project, tables: list[dict], notes: list[str],
         *([("how_to", "웹페이지 주소는 raw.<소스>__pages (url, path) 에 있고 path 로 docs.chunks 와 조인한다.")]
           if any(s["type"] == "site" for s in project.load()["sources"]) else []),
         *([("how_to", SPEC_HOW_TO)] if con.execute("SELECT count(*) FROM docs.sections").fetchone()[0] else []),
+        *([("how_to", doctables.HOW_TO)] if has_rows(con, "docs.tables") else []),
+        *([("how_to", PICTURES_HOW_TO)] if has_rows(con, "docs.image_uses") else []),
         *([("how_to", wiki.HOW_TO)] if con.execute("SELECT count(*) FROM agents.wiki_pages").fetchone()[0] else []),
         ("warning", "status 가 draft/inferred 인 정의는 사람이 검수하지 않은 추정이다. 답에 사용하면 "
                     "가정으로 밝힌다. broken 지표는 쓰지 않는다."),
@@ -435,7 +450,8 @@ def write_agents(con, project: Project, tables: list[dict], notes: list[str],
         con.execute("INSERT INTO agents.root VALUES (?,?,?)", [i, section, content])
 
     return {"tables": len(profiles), "joins": len(joins), "docs": docs,
-            "metrics": len(overrides["metrics"]), "broken_metrics": broken, "problems": problems}, (profiles, joins)
+            "metrics": len(overrides["metrics"]), "broken_metrics": broken, "problems": problems,
+            **doc_items(con)}, (profiles, joins)
 
 
 def write_generated(project: Project, profiles: dict, joins: list[dict]) -> None:
@@ -606,12 +622,25 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
                              "SELECT table_name, source, origin FROM agents.tables "
                              "WHERE source IS NOT NULL").fetchall()]
         kept = len(loader.tables)  # so that max_tables still counts the old ones
+        folder = imgstore.folder_of(project.root)
+        chosen = imgstore.settings(folder)
+        loader.extract_key = imgstore.extract_key(chosen)
+        loader.images = imgstore.Store(folder, Path(tmp), imgstore.limits_of(chosen))
+        loader.doc_tables = doctables.Store(project.root / "specs" / doctables.LEDGER)
         with guarded(loader, project):
             for source, new, ambiguous, rows in plan:
                 loader.options[source["name"]] = source
                 loader.skipped += rows
                 if new:
                     load_entries(loader, source["name"], new, ambiguous, progress)
+            # The pictures and tables of the new files, as a full build would add them (it reads them from its ledgers).
+            try:
+                loader.chunk_id += imgstore.finish_append(loader.images, con, loader.chunk_id, loader.reading)
+                uses = loader.images.rows()["docs.image_uses"]
+                loader.chunk_id += doctables.finish_append(loader.doc_tables, con, loader.chunk_id, uses)
+            except Exception as exc:  # an addition: the quick sync stands without it
+                loader.skipped.append({"source": "-", "path": "(그림·표)",
+                                       "reason": f"그림·표 색인 실패: {type(exc).__name__}: {exc}"[:250]})
     index_chunks(con, last)
     spec_side(con, project)
     if progress:
@@ -646,6 +675,9 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
         add("warning", note)
     if tables:
         add("warning", JOINS_LATER)
+    for table, text in (("docs.tables", doctables.HOW_TO), ("docs.image_uses", PICTURES_HOW_TO)):
+        if has_rows(con, table):  # as a full build says it (write_agents)
+            add("how_to", text)
     for failure in failures:
         add("problem", failure)
     stats = built_stats(con)
@@ -671,7 +703,20 @@ def built_stats(con) -> dict:
             "problems": problems, "skipped": one("SELECT count(*) FROM agents.skipped"),
             "model_errors": [p.removeprefix(failed) for p in problems if p.startswith(failed)],
             "skipped_by_reason": reason_counts(con.execute(
-                "SELECT reason, count(*) FROM agents.skipped GROUP BY 1 ORDER BY 1").fetchall())}
+                "SELECT reason, count(*) FROM agents.skipped GROUP BY 1 ORDER BY 1").fetchall()),
+            **doc_items(con)}
+
+
+def doc_items(con) -> dict:
+    """그림 N · 표 N of a sync's result (0.8.5)."""
+    out = {}
+    for key, sql in (("doc_pictures", "SELECT count(*) FROM docs.images WHERE NOT coalesce(decoration, false) AND format IS NOT NULL"),
+                     ("doc_tables", "SELECT count(*) FROM docs.tables")):
+        try:
+            out[key] = con.execute(sql).fetchone()[0]
+        except duckdb.Error:
+            out[key] = 0
+    return out
 
 
 def fresh_read(project: Project, pull: bool, loader) -> bool:

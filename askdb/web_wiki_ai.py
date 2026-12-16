@@ -17,7 +17,8 @@ from starlette.routing import Route
 from . import agent, apps, backends, chats, connections, web_cats, wiki, wiki_ai
 
 STOPPED = "중지했습니다."
-KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "chats", "scope")
+KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "chats", "scope",
+        "progress")
 GONE = 20  # how many forgotten jobs are remembered, so that a window holding one knows it was not lost
 
 
@@ -49,8 +50,10 @@ def routes(ctx) -> list:
                 state["stage"] = "queued"
             async with ctx.slots:
                 with apps.clicked():  # "AI에게 시키기" is a press of a button
-                    state["result"] = await wiki_ai.propose(project, choice, given,
-                                                            lambda name: state.update(stage=name), store)
+                    # progress: {"section": [3, 8], "rest": [2, 8], "sources": [1, 4]}, each only while it applies
+                    state["result"] = await wiki_ai.propose(
+                        project, choice, given, lambda name, progress=None: state.update(stage=name, progress=progress or None),
+                        store)
         except asyncio.CancelledError:
             state.update(error=STOPPED, code="stopped")
             raise
@@ -95,14 +98,13 @@ def routes(ctx) -> list:
     @ctx.api
     async def list_notes(request):
         _, project, _ = ctx.open_project(request)
-        return {"notes": await ctx.blocking(wiki_ai.notes, project), "limit": wiki_ai.MAX_REFS,
-                "most": wiki_ai.MAX_REF_NOTES}
+        # no limit on their size: long ones are read in chunks; `most` is how many may be picked
+        return {"notes": await ctx.blocking(wiki_ai.notes, project), "most": wiki_ai.MAX_REF_NOTES}
 
     @ctx.api
     async def list_chats(request):
         _, project, _, store = ctx.open_store(request)
-        return {"chats": await ctx.blocking(wiki_ai.chat_list, project, store), "limit": wiki_ai.MAX_REFS,
-                "most": wiki_ai.MAX_REF_NOTES, "each": wiki_ai.MAX_CHAT_EACH}
+        return {"chats": await ctx.blocking(wiki_ai.chat_list, project, store), "most": wiki_ai.MAX_REF_NOTES}
 
     @ctx.api
     async def start(request):
@@ -130,7 +132,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
         state = {"running": True, "id": secrets.token_hex(8), "stage": "search" if given.get("evidence") else "model",
                  "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                 "result": None, "error": None, "code": None, "task": None, "cancelled": False,
+                 "result": None, "error": None, "code": None, "task": None, "progress": None, "cancelled": False,
                  "mode": asked["mode"], "path": asked["path"], "title": asked["title"], "ask": asked["ask"],
                  "folder": data.get("folder") if isinstance(data.get("folder"), str) else "",
                  "refs": [r["path"] for r in asked["refs"]], "chats": [c["id"] for c in asked["chats"]],

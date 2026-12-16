@@ -548,7 +548,7 @@ def test_trash_and_assets_are_never_pages(project):
     assert wiki.pages(project) == [] and [f["path"] for f in wiki_fs.tree(project)][4:] == ["노트"]
     assert not wiki.newer(project.wiki, 0)
     refused("not_found", wiki_fs.locate, project, ".trash", "folder")
-    assert wiki.listed(project) == []
+    assert list(wiki.listed(project)) == []
 
 
 # --- pins and stale writes --------------------------------------------------------------------
@@ -620,11 +620,11 @@ def test_drafts_are_kept_swept_and_private(project, monkeypatch):
     assert json.loads(files[0].read_text(encoding="utf-8")) == {"version": 1, "rel": note, "base": sha,
                                                                  "text": "저장 안 한 글\n", "at": kept["at"]}
     assert snapshot(project.wiki) == before and sorted(rels(project)) == sorted([note, other])
-    assert wiki.listed(project) and (project.local / "wiki-drafts") not in project.wiki.parents
+    assert list(wiki.listed(project)) and (project.local / "wiki-drafts") not in project.wiki.parents
     # only an existing page, only text
     refused("not_found", wiki_fs.draft_put, project, "노트/없음.md", sha, "x")
     refused("not_found", wiki_fs.draft_put, project, "../x.md", sha, "x")
-    for bad in (None, 5, "가" * (2 * wiki.MAX_EDIT + 1)):
+    for bad in (None, 5):
         assert error(wiki_fs.draft_put, project, note, sha, bad).status == 400
     # at most MAX_DRAFTS; the one that is there may be kept up to date
     monkeypatch.setattr(wiki_fs, "MAX_DRAFTS", 2)

@@ -16,7 +16,7 @@ import hashlib
 import sys
 from functools import lru_cache
 
-CORE = 1
+CORE = 2  # 0.8.7: pictures and tables inside PDF, Office, HTML and mail are kept, and replayed by a reuse entry
 VERSIONS = {
     "text": 1,      # code, notes, settings (ingest.Loader.text)
     "html": 1,      # local web pages (ingest.Loader.converted_page / web_page)

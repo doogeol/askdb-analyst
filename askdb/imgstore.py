@@ -24,7 +24,7 @@ TABLES = {
                     "class VARCHAR, class_by VARCHAR, decoration BOOLEAN, ocr_text VARCHAR, ocr_words VARCHAR, "
                     "ocr_engine VARCHAR, description VARCHAR, structured_json VARCHAR, schema VARCHAR, model VARCHAR, "
                     "prompt_rev VARCHAR, read_at TIMESTAMP, confidence DOUBLE, status VARCHAR, why VARCHAR, "
-                    "checks VARCHAR"),
+                    "checks VARCHAR, thumb VARCHAR"),
     "docs.image_uses": ("source VARCHAR, path VARCHAR, image_sha VARCHAR, use_id INTEGER, page INTEGER, "
                         "bbox DOUBLE[], figure_id BIGINT, section_id BIGINT, label VARCHAR, caption VARCHAR, "
                         "origin VARCHAR, labels VARCHAR, labels_separate BOOLEAN, chunk_id BIGINT"),
@@ -56,6 +56,111 @@ class Limits(NamedTuple):
     image_bytes: int = 20_000_000  # one picture
     per_doc: int = 5000  # pictures one document may hold
     per_doc_bytes: int = 2_000_000_000
+    max_pixels: int = imgtools.MAX_PIXELS  # width x height from the header: a decompression bomb is refused
+    min_side: int = 48  # a picture narrower or lower than this is an icon, a bullet or a tracker (decoration)
+    budget: int = 0  # bytes of originals the folder may hold; 0: no limit
+    keep: str = "originals"  # or "thumbs": originals live only for the time of the sync
+
+
+# --- 설정 › 그림과 표 (`<folder>/settings.json`) ------------------------------------------------------------
+
+THUMB_SIDE = 320  # the longer side of a thumbnail
+THUMB_FORMATS = {"png", "jpg", "gif", "bmp", "tiff", "webp"}
+THUMBS = "thumbs"
+STAMPS = "stamps.json"  # size and time of every picture file: an unchanged one is not opened again
+SKIPS = ("too_many_pixels", "budget", "too_big", "write_failed")  # reasons a listed picture has no original
+CATALOG = "catalog.json"  # what is known of every picture without its original (keep='thumbs', reused files)
+DEFAULTS = {"keep": "originals", "max_bytes": 20_000_000, "max_pixels": imgtools.MAX_PIXELS, "min_side": 48,
+            "per_doc": 500, "budget_bytes": 2_000_000_000, "generation": 0}
+RANGES = {"max_bytes": (100_000, 100_000_000), "max_pixels": (1_000_000, 200_000_000), "min_side": (1, 1000),
+          "per_doc": (1, 5000), "budget_bytes": (10_000_000, 200_000_000_000)}
+
+
+def folder_of(root: Path, move: bool = False) -> Path:
+    """`<project>/pictures` (in the project backup). A store of 0.8.3 (`specs/img`) is moved there by a sync
+    (`move`); until then, or when it cannot be moved, the old folder is used as it is."""
+    new, old = Path(root) / "pictures", Path(root) / "specs" / "img"
+    if old.is_dir() and not new.exists():
+        if not move:
+            return old
+        try:
+            os.replace(old, new)
+        except OSError:
+            return old
+    return new
+
+
+def settings(folder: Path) -> dict:
+    try:
+        data = json.loads((Path(folder) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    out = dict(DEFAULTS)
+    if isinstance(data, dict):
+        if data.get("keep") in ("originals", "thumbs"):
+            out["keep"] = data["keep"]
+        for key, (low, high) in RANGES.items():
+            value = data.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+                out[key] = value
+        if isinstance(data.get("generation"), int) and data["generation"] >= 0:
+            out["generation"] = data["generation"]
+    return out
+
+
+def save_settings(folder: Path, changes: dict) -> dict:
+    """Validate and keep; raises ValueError (Korean) for a value out of range."""
+    now = settings(folder)
+    for key, value in changes.items():
+        if key == "keep":
+            if value not in ("originals", "thumbs"):
+                raise ValueError("저장 방식은 원본 또는 작은 그림만 중에서 고르세요.")
+        elif key in RANGES:
+            low, high = RANGES[key]
+            if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+                raise ValueError(f"{key} 값은 {low:,} 이상 {high:,} 이하여야 합니다.")
+        elif key == "generation":
+            if not isinstance(value, int) or value < 0:
+                raise ValueError("generation")
+        else:
+            raise ValueError(f"모르는 설정입니다: {key}")
+        now[key] = value
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    _write(Path(folder) / "settings.json", json.dumps(now, ensure_ascii=False).encode("utf-8"))
+    return now
+
+
+def limits_of(found: dict) -> Limits:
+    return Limits(image_bytes=found["max_bytes"], per_doc=found["per_doc"], max_pixels=found["max_pixels"],
+                  min_side=found["min_side"], budget=found["budget_bytes"], keep=found["keep"])
+
+
+def extract_key(found: dict) -> list:
+    """What decides what a document's pictures and tables become: part of the reuse key of every file."""
+    return [found[k] for k in ("keep", "max_bytes", "max_pixels", "min_side", "per_doc", "generation")]
+
+
+def disk_use(folder: Path) -> dict:
+    """{"originals": bytes, "thumbs": bytes, "files": n} of the store on disk."""
+    out = {"originals": 0, "thumbs": 0, "readings": 0, "files": 0}
+    for place, key in ((Path(folder), "originals"), (Path(folder) / THUMBS, "thumbs")):
+        try:
+            entries = list(os.scandir(place))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False) or not SHA_FILE.fullmatch(entry.name):
+                continue
+            size = entry.stat(follow_symlinks=False).st_size
+            if entry.name.endswith(".json"):
+                out["readings"] += size
+            else:
+                out[key] += size
+                out["files"] += 1
+    return out
+
+
+SHA_FILE = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{2,5}")
 
 
 class Added(NamedTuple):
@@ -66,6 +171,10 @@ class Added(NamedTuple):
     width: int | None
     height: int | None
     format: str | None
+
+
+def imgtools_formats() -> set:
+    return {"png", "jpg", "gif", "webp", "bmp", "tiff", "svg", "emf", "wmf", "jp2", "heic"}
 
 
 def create(con) -> None:
@@ -120,6 +229,24 @@ class Store:
         self.docs: dict[tuple, list[int]] = {}  # (source, path) -> [pictures, bytes]
         self.seen: set[tuple] = set()  # (source, path) that were added to this build
         self.marked = False
+        # Where originals are written: the store, or (keep='thumbs') a folder of this sync only.
+        self.orig = self.folder
+        if limits.keep == "thumbs":
+            self.orig = Path(tempfile.mkdtemp(prefix="askdb-orig-", dir=tmp))
+        self.used = disk_use(self.folder)["originals"] if limits.budget and self.orig == self.folder else 0
+        self.thumbs = {"made": 0, "failed": 0, "kept": 0}
+        self.stamps: dict[str, list] = {}  # "source\0path" -> [size, mtime_ns, sha] of picture files listed now
+        self.old_stamps = self._read_stamps()
+        self.unread = 0  # picture files known by their stamp: not opened again
+
+    def original(self, row: dict) -> Path | None:
+        """The original of a listed picture, wherever this sync keeps it."""
+        if not row.get("file"):
+            return None
+        for place in (self.orig, self.folder):
+            if (place / row["file"]).is_file():
+                return place / row["file"]
+        return None
 
     # --- L0 ---------------------------------------------------------------------------------------------
 
@@ -162,6 +289,38 @@ class Store:
             self._use(sha, use)
         return Added(sha, known["status"], known["why"], is_new, known["width"], known["height"], known["format"])
 
+    def _read_stamps(self) -> dict:
+        try:
+            found = json.loads((self.folder / STAMPS).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def add_file(self, path: Path, use: dict) -> Added:
+        """A picture file of a folder. One whose size and modification time are what they were at the last sync,
+        and whose picture is still known, is not opened again."""
+        key = f"{use.get('source')}\0{use.get('path')}"
+        try:
+            info = path.stat()
+        except OSError:
+            return Added("", "skipped", "unreadable", False, None, None, None)
+        known = self.old_stamps.get(key)
+        if (isinstance(known, list) and len(known) == 3 and known[:2] == [info.st_size, info.st_mtime_ns]
+                and isinstance(known[2], str) and re.fullmatch(r"[0-9a-f]{64}", known[2])):
+            sha = known[2]
+            if sha in self.images or self._known_catalog(sha):
+                row = self.images[sha]
+                clean = {k: v for k, v in use.items() if k in USE_KEYS}
+                self.seen.add((clean.get("source"), clean.get("path")))
+                self._use(sha, clean)
+                self.stamps[key] = known
+                self.unread += 1
+                return Added(sha, row["status"], row["why"], False, row["width"], row["height"], row["format"])
+        added = self.add(path, use)
+        if added.sha and added.status != "skipped" or added.why in ("too_many_pixels", "budget"):
+            self.stamps[key] = [info.st_size, info.st_mtime_ns, added.sha]
+        return added
+
     def _skip(self, sha: str, size: int, why: str, use: dict) -> Added:
         if sha not in self.images:
             self.images[sha] = self._blank(sha, size, None, None, None, "skipped", why)
@@ -173,7 +332,7 @@ class Store:
     def _blank(sha: str, size: int, fmt, width, height, status: str, why: str | None) -> dict:
         return {"sha": sha, "bytes": size, "width": width, "height": height, "format": fmt, "file": None,
                 "class": None, "class_by": None, "decoration": False, "text": None, "words": None, "engine": None,
-                "status": status, "why": why, "group": sha}
+                "status": status, "why": why, "group": sha, "thumb": None}
 
     def _new(self, sha: str, data: bytes) -> dict:
         known = imgtools.sniff(data)
@@ -182,13 +341,21 @@ class Store:
             self.images[sha] = row
             return row
         row = self._blank(sha, len(data), known.format, known.width, known.height, "listed", None)
-        row["file"] = f"{sha}.{known.format}"
         self.images[sha] = row
-        target = self.folder / row["file"]
+        if known.width and known.height and known.width * known.height > self.limits.max_pixels:
+            row["status"], row["why"] = "skipped", "too_many_pixels"  # a decompression bomb is never decoded
+            return row
+        row["file"] = f"{sha}.{known.format}"
+        target = self.orig / row["file"]
         try:
-            if not target.is_file():
-                self.folder.mkdir(parents=True, exist_ok=True)
+            if not target.is_file() and not (self.folder / row["file"]).is_file():
+                if self.limits.budget and self.orig == self.folder and self.used + len(data) > self.limits.budget:
+                    row["status"], row["why"], row["file"] = "skipped", "budget", None
+                    return row
+                self.orig.mkdir(parents=True, exist_ok=True)
                 _write(target, data)
+                if self.orig == self.folder:
+                    self.used += len(data)
         except OSError:
             row["status"], row["why"], row["file"] = "skipped", "write_failed", None
             return row
@@ -209,10 +376,9 @@ class Store:
         if isinstance(l2, dict) and l2.get("status") in L2_STATUSES:
             row["l2"] = l2
 
-    @staticmethod
-    def _decoration(data: bytes, known) -> bool:
-        w, h = known.width, known.height
-        if w and h and (w < 48 or h < 48 or max(w, h) / max(min(w, h), 1) > 20):
+    def _decoration(self, data: bytes, known) -> bool:
+        w, h, least = known.width, known.height, self.limits.min_side
+        if w and h and (w < least or h < least or max(w, h) / max(min(w, h), 1) > 20):
             return True
         if len(data) < 2048:
             return True
@@ -269,7 +435,7 @@ class Store:
                 sha = use.get("sha") if isinstance(use, dict) else None
                 if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) or place in self.seen:
                     continue
-                if sha not in self.images and not self._known_file(sha):
+                if sha not in self.images and not self._known_file(sha) and not self._known_catalog(sha):
                     continue
                 self.seen.add(place)
                 self.uses.append({**use, "source": place[0], "path": place[1]})
@@ -286,8 +452,57 @@ class Store:
                     return row["status"] != "skipped"
         return False
 
-    def save_ledger(self) -> None:
+    def _catalog(self) -> dict:
+        if not hasattr(self, "_cat"):
+            try:
+                found = json.loads((self.folder / CATALOG).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                found = {}
+            self._cat = found if isinstance(found, dict) else {}
+        return self._cat
+
+    def _known_catalog(self, sha: str) -> bool:
+        """A picture whose original is not kept (keep='thumbs'), as the last sync knew it."""
+        known = self._catalog().get(sha)
+        if not (isinstance(known, list) and len(known) == 6):
+            return False
+        size, fmt, width, height, decoration, why = known
+        if not isinstance(size, int) or fmt not in imgtools_formats():
+            return False
+        why = why if isinstance(why, str) else None
+        row = self._blank(sha, size, fmt, width if isinstance(width, int) else None,
+                          height if isinstance(height, int) else None, "skipped" if why in SKIPS else "listed", why)
+        row["decoration"] = bool(decoration)
+        if (self.folder / f"{sha}.{fmt}").is_file():
+            row["file"] = f"{sha}.{fmt}"
+        self.images[sha] = row
+        self._from_cache(row)
+        self._from_l2(row)
+        return True
+
+    def save_ledger(self, merge: bool = False) -> None:
+        """`merge` (a quick sync): the places of this sync are added to what the ledgers hold."""
+        catalog = dict(self._catalog()) if merge else {}
+        catalog.update({sha: [r["bytes"], r["format"], r["width"], r["height"], bool(r["decoration"]), r["why"]]
+                        for sha, r in self.images.items() if r["format"]})
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            _write(self.folder / CATALOG, json.dumps(catalog).encode("utf-8"))
+        except OSError:
+            pass
+        stamps = {**(self.old_stamps if merge else {}), **self.stamps}
+        try:
+            _write(self.folder / STAMPS, json.dumps(stamps, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
         by: dict[str, list] = {}
+        if merge:
+            try:
+                old = json.loads((self.folder / "uses.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                old = {}
+            if isinstance(old, dict):
+                by = {k: v for k, v in old.items() if tuple(k.split("\0", 1)) not in self.seen}
         for use in self.uses:
             if use.get("source") is not None:
                 by.setdefault(f"{use['source']}\0{use['path']}", []).append(
@@ -307,7 +522,7 @@ class Store:
         if not row or not row["file"]:
             return None
         try:
-            out = imgtools.crop((self.folder / row["file"]).read_bytes(), box, self.tmp)
+            out = imgtools.crop((self.original(row) or self.folder / row["file"]).read_bytes(), box, self.tmp)
         except OSError:
             return None
         return self.add(out, use) if out else None
@@ -340,7 +555,8 @@ class Store:
         self.mark_repeats()
         count = {"read": 0, "cached": 0, "failed": 0, "skipped": 0}
         count["cached"] = sum(1 for r in self.images.values() if r.get("cached"))
-        todo = [r for r in self.images.values() if r["status"] == "listed" and not r["decoration"] and r["file"]]
+        todo = [r for r in self.images.values() if r["status"] == "listed" and not r["decoration"] and r["file"]
+                and self.original(r) is not None]
         if not todo:
             return count
         engine = self.engine
@@ -383,7 +599,7 @@ class Store:
     def _plan(self, row: dict, work: Path, limit: int):
         """[(tile (x, y, w, h), path to read, factor)] for a picture, or None (and why) when it cannot be."""
         fmt = row["format"]
-        source = self.folder / row["file"]
+        source = self.original(row) or self.folder / row["file"]
         if fmt not in OCR_FORMATS | VIA_PNG:
             row["why"] = "no_decoder"
             return None
@@ -466,13 +682,15 @@ class Store:
             image = self.images.get(use["sha"])
             l2 = image.get("l2") if image else None
             read = bool(l2 and l2["status"] != "failed")
-            if (not image or image["decoration"] or (image["status"] != "ocr" and not read)
+            # A picture nobody read yet is still found by its alt text, caption and heading (no model, no OCR).
+            listed = bool(image) and image["status"] in ("listed", "skipped") and bool(image["format"])
+            if (not image or image["decoration"] or (image["status"] != "ocr" and not read and not listed)
                     or use.get("source") is None):
                 use["chunk_id"] = None
                 continue
             caption = _redact(use.get("caption") or "") or ""
             said = "\n".join(p for p in (_redact(l2.get("description")), _redact(l2.get("text"))) if p) if read else ""
-            body = "\n".join(p for p in (caption, image["text"], said) if p)
+            body = "\n".join(p for p in (caption, image["text"] or "", said) if p)
             if not body.strip():
                 use["chunk_id"] = None
                 continue
@@ -482,6 +700,8 @@ class Store:
             name = use.get("label") or os.path.basename(use["path"])
             page = use.get("page")
             how = "그림 속 글자(원문)" if image["engine"] == "svg" else "그림 속 글자(글자 인식)"
+            if image["status"] != "ocr" and not read:
+                how = "대체 글·캡션"
             if read:
                 how = GRADE[l2["status"]]
             head = f"[그림 {name}" + (f" · {page}쪽" if page else "") + f" · {how}]"
@@ -517,14 +737,16 @@ class Store:
                             l2.setdefault("checks", {})["class"] = "differs"
                         kind, by = l2["class"], "model"
             out["docs.images"].append((
-                sha, r["bytes"], r["width"], r["height"], r["format"], r["file"], kind,
+                sha, r["bytes"], r["width"], r["height"], r["format"],
+                r["file"] if self.limits.keep == "originals" else None, kind,
                 by, r["decoration"], r["text"],
                 json.dumps(r["words"], ensure_ascii=False) if r["words"] is not None else None, r["engine"],
                 _redact(l2.get("description")) if l2 else None,
                 json.dumps(l2.get("structured"), ensure_ascii=False) if l2.get("structured") is not None else None,
                 l2.get("schema"), l2.get("model"), l2.get("prompt_rev"), _when(l2.get("read_at")),
                 l2.get("confidence"), status, why,
-                json.dumps(l2.get("checks"), ensure_ascii=False) if l2.get("checks") else None))
+                json.dumps(l2.get("checks"), ensure_ascii=False) if l2.get("checks") else None,
+                r.get("thumb")))
             if l2 and l2["status"] != "failed":
                 for n, fact in enumerate(l2.get("facts") or [], 1):
                     if isinstance(fact, dict):
@@ -546,6 +768,84 @@ class Store:
                 use.get("chunk_id")))
         return out
 
+    # --- thumbnails (no model; made by the worker process, EXIF and other metadata left behind) ----------
+
+    def thumb_jobs(self) -> list[list]:
+        """[[original, thumbnail path without extension, side, max pixels]] of every picture worth a thumbnail
+        that has none yet; pictures that have one get `thumb` set."""
+        place = self.folder / THUMBS
+        jobs = []
+        for sha, row in self.images.items():
+            if row["decoration"] or row["format"] not in THUMB_FORMATS:
+                continue
+            have = next((name for name in (f"{sha}.png", f"{sha}.jpg") if (place / name).is_file()), None)
+            if have:
+                row["thumb"] = have
+                self.thumbs["kept"] += 1
+                continue
+            source = self.original(row)
+            if source is not None:
+                jobs.append([str(source), str(place / sha), THUMB_SIDE, self.limits.max_pixels])
+        return jobs
+
+    def make_thumbs(self, reader=None, size: int = 0) -> None:
+        jobs = self.thumb_jobs()
+        if not jobs:
+            return
+        (self.folder / THUMBS).mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="askdb-thumb-", dir=self.tmp))
+        try:
+            for start in range(0, len(jobs), THUMB_BATCH):
+                part = jobs[start:start + THUMB_BATCH]
+                job = work / f"job{start}.json"
+                job.write_text(json.dumps(part), encoding="utf-8", newline="\n")
+                try:
+                    got = (reader.parse("thumbs", job, sum(os.path.getsize(j[0]) for j in part), work)
+                           if reader is not None else make_thumbs(job, work))
+                except Exception:  # a worker that died on a picture: those of this batch have none
+                    got = {"made": [], "failed": len(part)}
+                for name in got.get("made", []):
+                    if isinstance(name, str) and SHA_FILE.fullmatch(name) and name[:64] in self.images:
+                        self.images[name[:64]]["thumb"] = name
+                        self.thumbs["made"] += 1
+                self.thumbs["failed"] += int(got.get("failed", 0))
+        finally:
+            import shutil
+
+            shutil.rmtree(work, ignore_errors=True)
+
+    def prune(self) -> int:
+        """Originals and thumbnails of pictures no document uses any more go; with keep='thumbs' every original
+        goes. What was read of a picture (`<sha>.json`: OCR, the model's reading) stays. Returns files removed."""
+        removed = 0
+        for place, originals in ((self.folder, True), (self.folder / THUMBS, False)):
+            try:
+                entries = list(os.scandir(place))
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if not SHA_FILE.fullmatch(name) or name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                sha = name[:64]
+                stale = sha not in self.images or (originals and self.limits.keep == "thumbs")
+                if not originals and sha in self.images and self.images[sha].get("thumb") not in (None, name):
+                    stale = True
+                if stale:
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
+
+    def stats(self) -> dict:
+        shown = [r for r in self.images.values() if not r["decoration"] and r["format"]]
+        return {"pictures": len(shown), "uses": sum(1 for u in self.uses if u.get("source") is not None),
+                "decorations": sum(1 for r in self.images.values() if r["decoration"]),
+                "skipped": sum(1 for r in self.images.values() if r["status"] == "skipped"),
+                "thumbs_made": self.thumbs["made"], "thumbs": self.thumbs["made"] + self.thumbs["kept"]}
+
     def attach_figures(self, source: str, path: str, figures: list) -> None:
         """Tie a PDF's bitmaps to its figure captions (`docs.figures` rows of specstore.build): a bitmap on a
         page with exactly one captioned figure is that figure's picture."""
@@ -560,11 +860,92 @@ class Store:
                     use.update(figure_id=f[2], section_id=f[3], label=f[4], caption=f[5])
 
 
-def finish(store: Store, con, first_chunk_id: int, reused=(), progress=None, deadline: float | None = None) -> int:
-    """End of a sync: bring in the uses of files that were not read again, read what is not read, write the
-    tables and the chunks. Returns how many chunks were made (the caller moves its chunk counter by that)."""
+def finish_append(store: Store, con, first_chunk_id: int, reader=None) -> int:
+    """A quick sync (only new files were read): their pictures join the tables the last full build made; a
+    picture already listed keeps its row. Returns how many chunks were made."""
+    store.read_text()
+    store.mark_repeats()
+    store.make_thumbs(reader)
+    chunks, meta = store.chunks(first_chunk_id)
+    from .ingest import insert_rows
+
+    create(con)
+    if chunks:
+        insert_rows(con, "docs.chunks", ("BIGINT", "VARCHAR", "VARCHAR", "BIGINT", "BIGINT", "VARCHAR"), chunks)
+        from . import specstore
+
+        specstore.insert(con, {"docs.chunk_meta": meta})
+    rows = store.rows()
+    known = {sha for sha, in con.execute("SELECT image_sha FROM docs.images").fetchall()}
+    rows["docs.images"] = [r for r in rows["docs.images"] if r[0] not in known]
+    rows["docs.image_facts"] = [r for r in rows["docs.image_facts"] if r[0] not in known]
+    insert(con, rows)
+    store.save_ledger(merge=True)
+    if store.orig != store.folder:
+        import shutil
+
+        shutil.rmtree(store.orig, ignore_errors=True)
+    return len(chunks)
+
+
+THUMB_BATCH = 200  # pictures one worker request makes thumbnails of
+
+
+def make_thumbs(job: Path, tmp: Path | None = None) -> dict:
+    """In the worker (isolate): thumbnails of the pictures a job file names. Pillow (which python-pptx brings)
+    when it is there, else the OS tool (PNG). The header is checked against the pixel cap before anything is
+    decoded; nothing but pixels is written (no EXIF, no comments). {"made": [file names], "failed": n}."""
+    import io
+
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:  # pragma: no cover - Pillow comes with python-pptx
+        Image = ImageOps = None
+    made, failed = [], 0
+    for source, target, side, most in json.loads(Path(job).read_text(encoding="utf-8")):
+        try:
+            data = Path(source).read_bytes()
+            known = imgtools.sniff(data)
+            if not known or (known.width and known.height and known.width * known.height > most):
+                failed += 1
+                continue
+            out, ext = None, "png"
+            if Image is not None:
+                Image.MAX_IMAGE_PIXELS = most
+                with Image.open(io.BytesIO(data)) as picture:
+                    picture.draft("RGB", (side, side))
+                    shown = ImageOps.exif_transpose(picture)
+                    shown.thumbnail((side, side))
+                    ext = "jpg" if known.format == "jpg" else "png"
+                    if ext == "jpg":
+                        shown = shown.convert("RGB")
+                    elif shown.mode not in ("RGB", "RGBA", "L", "LA"):
+                        shown = shown.convert("RGBA")
+                    buffer = io.BytesIO()
+                    shown.save(buffer, "JPEG" if ext == "jpg" else "PNG", quality=82, optimize=True)
+                    out = buffer.getvalue()
+            else:
+                out = imgtools.scale(data, side, tmp)
+            if not out:
+                failed += 1
+                continue
+            final = Path(f"{target}.{ext}")
+            _write(final, out)
+            made.append(final.name)
+        except Exception:
+            failed += 1
+    return {"made": made, "failed": failed}
+
+
+def finish(store: Store, con, first_chunk_id: int, reused=(), progress=None, deadline: float | None = None,
+           reader=None, prune: bool = False) -> int:
+    """End of a sync: bring in the uses of files that were not read again, read what is not read, make the
+    thumbnails, write the tables and the chunks. Returns how many chunks were made (the caller moves its chunk
+    counter by that). `reader`: the isolate worker that decodes pictures; `prune`: drop files no use names."""
     store.restore(reused)
     store.read_text(progress, deadline)
+    store.mark_repeats()
+    store.make_thumbs(reader)
     chunks, meta = store.chunks(first_chunk_id)
     from .ingest import insert_rows
 
@@ -576,6 +957,12 @@ def finish(store: Store, con, first_chunk_id: int, reused=(), progress=None, dea
         specstore.insert(con, {"docs.chunk_meta": meta})
     insert(con, store.rows())
     store.save_ledger()
+    if prune:
+        store.prune()
+    if store.orig != store.folder:
+        import shutil
+
+        shutil.rmtree(store.orig, ignore_errors=True)
     return len(chunks)
 
 

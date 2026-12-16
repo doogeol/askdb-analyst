@@ -10,13 +10,15 @@ import datetime as dt
 import json
 import re
 
-from . import agent, cite, keywords, wiki, wiki_ai, wiki_build, wiki_fs
+from . import agent, cite, keywords, wiki, wiki_ai, wiki_build, wiki_fs, wiki_limits
 from .config import Project
 from .ingest import redact
 
 THING = re.compile(r"위키|문서|노트|페이지|폴더|wiki|note", re.I)
 MAKING = re.compile(r"만들|작성|써|쓰|정리|저장|남겨|기록|추가|생성|create|write", re.I)
-MAX_ROWS = 20  # data rows of one table: a proposal does not carry a result set into the wiki
+# Data rows of one table: a proposal does not carry a result set into the wiki. A rule about rows of data (no
+# copy of query results), not a size of the note: the note itself has no cap but the person's limit.
+MAX_ROWS = 20
 
 RULE = """[위키 문서 제안] 사용자가 위키 문서를 만들어 달라고 했다. report 의 wiki_notes 에 문서를 넣는다(최대 5개).
 각 문서: folder(폴더 이름, 없으면 ""), title(40자 이내 명사구), body(한국어 Markdown, 제목 줄 없이).
@@ -119,6 +121,8 @@ def body_of(text: str, question: str) -> tuple[str, list[dict]]:
     body, found = RRN.subn(HIDDEN, body)
     if found:
         notices.append({"code": "rrn", "text": f"주민등록번호로 보이는 {found}곳을 가렸습니다."})
+    if why := wiki_limits.too_large(body, "제안한 문서"):   # said before the press; making it is refused too
+        notices.append({"code": "too_large", "text": why.replace("저장하지 않았습니다", "만들 수 없습니다")})
     if contacts := len(CONTACT.findall(body)):
         notices.append({"code": "contacts", "text": f"연락처로 보이는 값 {contacts}곳이 있습니다. 만들기 전에 확인하세요."})
     return body, notices

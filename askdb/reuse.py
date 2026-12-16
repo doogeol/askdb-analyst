@@ -123,7 +123,8 @@ def program() -> str:
         parts.append(f"{info.st_size}:{info.st_mtime_ns}")
     digest = hashlib.sha256("\0".join(parts).encode())
     for path in sources:
-        if path.name.startswith(("ingest", "extract", "mail", "config", "reuse", "model", "xlsx", "spec")) or path.suffix == ".sql":
+        if path.name.startswith(("ingest", "extract", "mail", "config", "reuse", "model", "xlsx", "spec", "tablex",
+                                 "doctables")) or path.suffix == ".sql":
             digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -193,6 +194,7 @@ class Cache:
         self.chunks: dict = {}
         self.attached = False
         self.reused = 0
+        self.replayed: set[tuple[str, str]] = set()  # files taken over without a read (their pictures, tables)
         if previous is None or not previous.is_file():
             return
         try:
@@ -219,7 +221,7 @@ class Cache:
 
         return hashlib.sha256(json.dumps(
             [readers.version(rel), _limits(ingest, extract, mail), content, loader.options[source],
-             data_stem(rel) in ambiguous],
+             data_stem(rel) in ambiguous, getattr(loader, "extract_key", None)],
             sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
     def take(self, loader, source: str, rel: str, ambiguous: set[str], path: Path, before, base=None) -> bool:
@@ -348,6 +350,7 @@ class Cache:
         if entry["chunks"]:
             self.moved.append((source, rel, loader.chunk_id + 1))
             loader.chunk_id += entry["chunks"]
+        self.replayed.add((source, rel))
         return True
 
     def fingerprint(self, loader) -> str | None:
@@ -366,9 +369,13 @@ class Cache:
             digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode() + b"\n")
 
         add([whole_program(), _limits(ingest, extract, mail, model, sources, wiki)])
+        from . import imgstore
+
+        pictures = imgstore.folder_of(self.project.root)
         for path in (self.project.config_path, self.project.overrides,
                      self.project.root / "specs" / "relations.json",  # a person's decisions (specrel)
-                     self.project.root / "specs" / "img" / "l2.stamp"):  # what a model read of pictures (imgjob)
+                     pictures / "l2.stamp",  # what a model read of pictures (imgjob)
+                     pictures / "settings.json"):  # 설정 › 그림과 표
             add(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
         add(sorted([s, p, key, [t["table"] for t in entry["tables"]]] for (s, p), (key, entry) in self.made.items()))
         add(sorted(self.inert))

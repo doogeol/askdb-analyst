@@ -15,7 +15,7 @@ import struct
 import time
 from pathlib import Path
 
-from . import osdep, uploads, wiki
+from . import osdep, uploads, wiki, wiki_limits
 
 KINDS = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 NAME = re.compile(r"[0-9a-f]{20}\.(png|jpg|gif|webp)")   # a picture, and only a picture
@@ -30,7 +30,7 @@ MAX_FILES = 5000
 MAX_MARKERS = 10_000
 MAX_FILL = 256
 MAX_DRAFT_FILES, RECENT = 400, 24 * 3600  # drafts looked through; seconds a new picture is spared
-MAX_READ = 5_000_000  # of one page or trashed page searched for a picture's name
+MAX_READ = wiki_limits.CEILING  # of one page or trashed page searched for a picture's name: all of a note
 MAX_TRASH_FILES = 20_000
 RETIRED = "wiki-retired.json"  # in local/: originals the person asked to erase (design wiki image edit §5)
 MAX_RETIRED, PENDING_DAYS, MAX_SHOWN = 500, 30, 50

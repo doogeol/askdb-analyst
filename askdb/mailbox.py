@@ -36,7 +36,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import ingest, mail, osdep, pst
+from . import ingest, mail, osdep, pst, pst_open
 from .extract import Unreadable
 
 FORMAT = 1  # of what the store holds: another number reads every mail again
@@ -88,6 +88,78 @@ RENUMBER_REASON = "데이터 파일이 다시 만들어져(압축·복구) 메�
 CONFIG_REASON = "읽는 방식이나 설정이 바뀌어 메일을 모두 다시 읽습니다"
 CORRUPT = "손상되어 읽지 못한 메일"
 BAD_FOLDER = "읽지 못한 폴더(이전 내용 유지)"
+# A big file is read by folders and a period the person picks (`mail_scope` of the source).
+BIG_BYTES = pst_open.COPY_CEILING
+DEFAULT_MONTHS = 12
+BIG_NOTE = "이 파일은 {size}입니다. 전체를 읽으면 시간이 오래 걸립니다. 폴더와 기간을 고르세요"
+TRASH_NAMES = {"deleted items", "지운 편지함", "junk email", "junk e-mail", "정크 메일", "정크 전자 메일"}
+MAX_SCOPE_FOLDERS, MAX_MONTHS = 2000, 600
+COPY_DIR = "mailcopy"  # the project's temp area for an explicit snapshot copy (pst_open.snapshot)
+
+
+# --- what of a file is read ---------------------------------------------------------------------
+
+def scope_of(raw) -> dict:
+    """The `mail_scope` of a source, checked: {"folders": [paths] or None (all), "months": n or None,
+    "since": "YYYY-MM-DD" or None, "skip_trash": bool}. Anything else is dropped."""
+    raw = raw if isinstance(raw, dict) else {}
+    folders = raw.get("folders")
+    if isinstance(folders, list):
+        folders = sorted({str(f).strip("/")[:400] for f in folders if isinstance(f, str) and f.strip("/")}
+                         )[:MAX_SCOPE_FOLDERS]
+    else:
+        folders = None
+    months = raw.get("months")
+    months = months if type(months) is int and 1 <= months <= MAX_MONTHS else None
+    since = raw.get("since")
+    try:
+        since = dt.date.fromisoformat(since).isoformat() if isinstance(since, str) and not months else None
+    except ValueError:
+        since = None
+    return {"folders": folders, "months": months, "since": since, "skip_trash": raw.get("skip_trash") is True}
+
+
+def scope_key(scope: dict | None) -> str:
+    """What changes whenever the scope does; "" for the whole file (so a file read whole before
+    keeps its folder marks)."""
+    scope = scope_of(scope)
+    if scope == scope_of(None):
+        return ""
+    return json.dumps(scope, sort_keys=True, ensure_ascii=False)
+
+
+def since_ticks(scope: dict | None, today: dt.date | None = None) -> int | None:
+    """The first FILETIME of the period, or None for all time. `months` counts back from today, so
+    the window moves; a mail that leaves it goes when its folder is walked again."""
+    scope = scope_of(scope)
+    today = today or dt.date.today()
+    if scope["months"]:
+        month = today.year * 12 + today.month - 1 - scope["months"]
+        first = dt.date(month // 12, month % 12 + 1, 1)
+    elif scope["since"]:
+        first = dt.date.fromisoformat(scope["since"])
+    else:
+        return None
+    start = dt.datetime(first.year, first.month, first.day, tzinfo=dt.timezone.utc)
+    return int((start - dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)).total_seconds()) * 10_000_000
+
+
+def trash(path: str) -> bool:
+    return path.split("/", 1)[0].strip().lower() in TRASH_NAMES
+
+
+def in_scope(path: str, scope: dict | None) -> bool:
+    scope = scope_of(scope)
+    if scope["skip_trash"] and trash(path):
+        return False
+    if scope["folders"] is None:
+        return True
+    return any(path == f or path.startswith(f + "/") for f in scope["folders"])
+
+
+def default_scope(size: int) -> dict | None:
+    """What a big file reads when nothing was picked: the last 12 months, not 지운 편지함/정크."""
+    return {"folders": None, "months": DEFAULT_MONTHS, "since": None, "skip_trash": True} if size > BIG_BYTES else None
 
 
 # --- values -------------------------------------------------------------------------------------
@@ -297,12 +369,18 @@ def rtf_text(rtf: bytes) -> tuple[str, bool]:
 
 def head(item, folder_id: int) -> tuple[int, int, str]:
     """(signature, identity, message class) from the few properties a walk reads of every message."""
-    props = item.props(HEAD_TAGS)
+    return head_dated(item, folder_id)[:3]
+
+
+def head_dated(item, folder_id: int) -> tuple[int, int, str, int | None]:
+    """head() and the message's time (delivered, else sent, else created) as FILETIME, in one read."""
+    props = item.props(HEAD_TAGS + (DELIVERED, SENT))
     kind = text(props.get(CLASS), None, 512)[0].strip().lower()
     message_id = text(props.get(MESSAGE_ID), None, 2000)[0].strip()
     identity = h64("id", message_id) if message_id else h64("made", integer(props.get(CREATED)), kind)
     signature = h64(integer(props.get(MODIFIED)), integer(props.get(SIZE)), folder_id, identity, kind)
-    return signature, identity, kind
+    when = integer(props.get(DELIVERED)) or integer(props.get(SENT)) or integer(props.get(CREATED))
+    return signature, identity, kind, when
 
 
 def wanted(kind: str, kinds) -> bool:
@@ -439,11 +517,16 @@ def config_of(kinds) -> str:
 class Walk:
     """One sync of one data file. `report(event)` gets progress events (see `ingest`)."""
 
-    def __init__(self, store: Store, archive, rel: str, kinds, walk: int, full: bool, report, label: str):
+    def __init__(self, store: Store, archive, rel: str, kinds, walk: int, full: bool, report, label: str,
+                 scope: dict | None = None, cancelled=None):
         self.store, self.archive, self.rel, self.kinds, self.walk, self.full = store, archive, rel, kinds, walk, full
         self.report, self.label = report, label
+        self.scope, self.key, self.since = scope_of(scope), scope_key(scope), since_ticks(scope)
+        self.cancelled = cancelled
+        self.batches: list[int] = []  # rows of each commit: memory stays bounded by BATCH_ITEMS/BATCH_CHARS
         self.counts = {"folders": 0, "mails": 0, "new": 0, "modified": 0, "deleted": 0, "corrupt": 0,
-                       "renumbered": 0, "compared": 0, "skipped_folders": 0, "walked": 0}
+                       "renumbered": 0, "compared": 0, "skipped_folders": 0, "walked": 0, "resumed_folders": 0,
+                       "out_of_scope": 0}
         self.header_seconds = self.read_seconds = 0.0
         self.rows: list[tuple] = []
         self.chunks: list[tuple] = []
@@ -486,7 +569,8 @@ class Walk:
                 kind = next((k for prefix, k in FOLDER_KINDS.items() if container.startswith(prefix)), "mail")
                 marks = [integer(props.get(tag)) for tag in (CONTENT_COUNT, CONTENT_UNREAD, COMMIT_MAX, DELETED_TOTAL, MODIFIED)]
                 # Without the time of the last change inside, a folder is always opened.
-                fp = h64(marks) if marks[2] is not None else None
+                key = getattr(self, "key", "")  # diagnose() makes a Walk without __init__
+                fp = (h64(marks, key) if key else h64(marks)) if marks[2] is not None else None
                 listed.append((ident, fp, "/".join(path) or "최상위", kind, child))
                 if depth + 1 < MAX_DEPTH:
                     stack.append((child, path, depth + 1))
@@ -509,6 +593,7 @@ class Walk:
         if not (rows or seen):
             return
         self.rows, self.chunks, self.seen, self.chars = [], [], [], 0
+        self.batches.append(len(rows))
         con = self.store.con
 
         def work() -> None:
@@ -550,11 +635,18 @@ class Walk:
     def folder(self, number: int, total: int, ident: int, fp, path: str, kind: str, node) -> None:
         con = self.store.con
         self.tell(number, total, path)
-        was = con.execute("SELECT fp FROM folders WHERE id = ?", [ident]).fetchone()
+        if self.cancelled and self.cancelled():
+            raise Cancelled()
+        was = con.execute("SELECT fp, seen FROM folders WHERE id = ?", [ident]).fetchone()
         if kind != "mail" and kind not in self.kinds:
             return  # its items (if a setting took them in before) are not met again, and go
-        if not self.full and fp is not None and was and was[0] == fp:
-            self.counts["skipped_folders"] += 1
+        if not in_scope(path, self.scope):
+            self.counts["out_of_scope"] += 1
+            return  # the same: what was read of it before goes
+        # Finished in this same walk before it was interrupted (a fresh walk has a new number).
+        resumed = bool(was and was[1] == self.walk)
+        if resumed or not self.full and fp is not None and was and was[0] == fp:
+            self.counts["resumed_folders" if resumed else "skipped_folders"] += 1
             self.counts["mails"] += con.execute("SELECT count(*) FROM items WHERE folder_id = ? AND NOT failed",
                                                 [ident]).fetchone()[0]
             self.store.commit(lambda: (con.execute("UPDATE items SET seen = ? WHERE folder_id = ?", [self.walk, ident]),
@@ -577,7 +669,7 @@ class Walk:
                 self.counts["corrupt"] += 1
                 continue
             try:
-                signature, identity, cls = head(item, ident)
+                signature, identity, cls, when = head_dated(item, ident)
             except Exception:  # what was read of it before stays
                 self.counts["corrupt"] += 1
                 if item_id in state:
@@ -586,7 +678,7 @@ class Walk:
             finally:
                 self.header_seconds += time.monotonic() - began
             self.counts["walked"] += 1
-            if not wanted(cls, self.kinds):
+            if not wanted(cls, self.kinds) or self.since and when and when < self.since:
                 continue
             old = state.get(item_id)
             if old and old[0] == signature and not self.full:
@@ -622,6 +714,10 @@ class Walk:
         self.tell(len(listed), len(listed), "", True)
 
 
+class Cancelled(Exception):
+    """The sync was cancelled between folders: what was committed stays, the next sync goes on."""
+
+
 def summary_of(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -640,11 +736,46 @@ def write_summary(path: Path, data: dict) -> None:
         pass
 
 
+def kept_reason(exc: Exception) -> tuple[str, str, list[str]]:
+    """(state, the reason on the source, the notes) of a file that cannot be opened now."""
+    if isinstance(exc, pst.Denied):
+        return "denied", str(exc), [str(exc)]
+    return "locked", f"{pst_open.SKIPPED} · {exc}", [str(exc), pst_open.SKIPPED]
+
+
+def os_reason(exc: OSError, path: Path) -> str:
+    """A Korean reason of an OSError that is not about permission (those are pst_open.Blocked)."""
+    if isinstance(exc, FileNotFoundError):
+        return "파일을 찾을 수 없습니다 (옮겨졌거나 이름이 바뀌었는지 확인하세요)"
+    if osdep.WINDOWS and len(str(path)) >= 260:
+        return osdep.describe(exc, path)
+    code = getattr(exc, "winerror", None) or exc.errno
+    return f"파일을 읽지 못했습니다{f' (오류 번호 {code})' if code else ''}"
+
+
+def clear_copies(folder: Path) -> None:
+    """Remove the snapshot copies a killed sync left beside the stores (`folder`): each is plain mail."""
+    place = folder.parent / COPY_DIR
+    if not place.is_dir() or osdep.is_link(place):
+        return
+    for path in place.iterdir():
+        try:
+            path.unlink()
+        except OSError:
+            pass  # still open elsewhere: the next sync tries again
+
+
 def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, report=None,
-         opener=None, read_header=None) -> dict:
+         opener=None, read_header=None, scope=None, copy: bool = False, cancelled=None) -> dict:
     """Bring the store of one data file up to date. Returns {"load": whether the store is to be copied
     into the warehouse, "notes": reasons for the list of what was left out, "token": what changes
-    whenever the store does, "summary": the counts shown on the source}."""
+    whenever the store does, "summary": the counts shown on the source}.
+
+    `scope`: the `mail_scope` of the source (folders and period; scope_of); None reads the whole
+    file, except that a file over BIG_BYTES then reads default_scope(). `copy`: read a snapshot copy
+    (pst_open.snapshot) of a file another program writes, when it is at most COPY_CEILING; never
+    otherwise. A file that cannot be opened now (Locked, Denied) keeps what was read before and is
+    tried again at the next sync: it is never remembered as unreadable."""
     opener = opener or pst.open_archive
     read_header = read_header or pst.header
     store_path, summary_path = store_paths(folder, source, rel)
@@ -652,49 +783,79 @@ def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, r
     config = config_of(kinds)
     summary = {"file": rel, "path": str(path), "state": "unchanged", "reason": None,
                "checked_at": dt.datetime.now().isoformat(timespec="seconds"), **(summary_of(summary_path) or {})}
-    summary.update(checked_at=dt.datetime.now().isoformat(timespec="seconds"), reason=None)
+    summary.update(checked_at=dt.datetime.now().isoformat(timespec="seconds"), reason=None, detail=None, live=False)
 
-    def kept(state: str, reason: str) -> dict:
+    def kept(state: str, reason: str, notes: list[str] | None = None, detail: str | None = None) -> dict:
         """Not read now: what was read before is still answered from."""
-        summary.update(state=state, reason=reason)
+        summary.update(state=state, reason=reason, detail=detail)
         write_summary(summary_path, summary)
         token = summary.get("generation")
-        return {"load": store_path.is_file(), "notes": [reason], "token": token, "summary": summary}
+        return {"load": store_path.is_file(), "notes": notes or [reason], "token": token, "summary": summary}
+
+    def blocked(exc: Exception) -> dict:
+        state, reason, notes = kept_reason(exc)
+        return kept(state, reason, notes, getattr(exc, "detail", None) or None)
 
     try:
         found = read_header(path)
     except pst.Locked as exc:
-        return kept("locked", str(exc))
+        return blocked(exc)
     except pst.Unreadable as exc:
         return dropped(store_path, summary_path, summary, str(exc))
     except OSError as exc:
-        return kept("failed", osdep.describe(exc, path)[:250])
+        return kept("failed", os_reason(exc, path)[:250])
     if found["crypt"] == "wip":
         return dropped(store_path, summary_path, summary, WIP_REASON)
     if found["crypt"] not in ("none", "compressible", "high"):
         return dropped(store_path, summary_path, summary, CRYPT_REASON.format(found["crypt"]))
+    if scope is None:
+        scope = default_scope(found["size"])
+    key = scope_key(scope)
     try:
         store = Store(store_path)
     except duckdb.Error:  # damaged, or written by a DuckDB this one cannot read: read the file again
         remove_store(store_path)
         store = Store(store_path)
+    snapshot = None
     try:
         meta = store.meta
         if (meta.get("complete") and meta.get("token") == found["token"] and meta.get("size") == found["size"]
-                and meta.get("config") == config):
+                and meta.get("mtime") == found.get("mtime") and meta.get("config") == config
+                and meta.get("scope", "") == key):
             summary.update(state="unchanged", bytes=found["size"], generation=meta.get("generation"))
             write_summary(summary_path, summary)
             return {"load": True, "notes": notes_of(store), "token": meta.get("generation"), "summary": summary}
+        reading, live = path, bool(found.get("live"))
+        if copy and live and pst_open.copy_allowed(found["size"]):
+            snapshot = folder.parent / COPY_DIR / f"{key_of(source, rel)}{path.suffix.lower()}"
+
+            def copied(done: int, total: int) -> None:
+                if report:
+                    report({"stage": "item", "name": f"사본 만드는 중 · {sized(done)} / {sized(total)}"})
+
+            try:
+                reading = pst_open.snapshot(path, snapshot, progress=copied, cancelled=cancelled)
+                found = read_header(reading)  # what the copy holds is what the store says it read
+                live = False
+            except pst_open.CopyRefused as exc:
+                store.close()
+                store = None
+                return kept("locked", f"{pst_open.SKIPPED} · {exc}", [str(exc), pst_open.SKIPPED])
+            except pst.Locked as exc:
+                store.close()
+                store = None
+                return blocked(exc)
         try:
-            archive = opener(path)
+            archive = opener(reading)
         except pst.Locked as exc:
             store.close()
             store = None
-            return kept("locked", str(exc))
+            return blocked(exc)
         except pst.Unreadable as exc:
             store.close()
             store = None
             return dropped(store_path, summary_path, summary, str(exc))
+        live = live or bool(getattr(archive, "live", False))
         try:
             protected = archive.store()
             if protected is not None and integer(protected.props((PASSWORD,)).get(PASSWORD)):
@@ -707,8 +868,11 @@ def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, r
             walk = meta.get("walk", 0) if meta.get("walking") else meta.get("walk", 0) + 1
             store.commit(lambda: store.set(walk=walk, walking=True, complete=False, config=config))
             began = time.monotonic()
-            run = Walk(store, archive, rel, kinds, walk, full, report, source)
-            run.run()
+            run = Walk(store, archive, rel, kinds, walk, full, report, source, scope, cancelled)
+            try:
+                run.run()
+            except Cancelled:
+                return kept("cancelled", "동기화를 취소했습니다. 다음 동기화에서 이어서 읽습니다")
         finally:
             archive.close()
         counts = run.counts
@@ -721,27 +885,36 @@ def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, r
             con.execute("DELETE FROM items WHERE seen < ?", [walk])
             con.execute("DELETE FROM folders WHERE seen < ?", [walk])
             store.set(walking=False, complete=True, token=found["token"], size=found["size"],
-                      notes=run.notes + reasons, renumbered=counts["renumbered"])
+                      mtime=found.get("mtime"), scope=key, notes=run.notes + reasons,
+                      renumbered=counts["renumbered"])
 
         store.commit(finish)
         if counts["compared"] >= 20 and counts["renumbered"] / counts["compared"] >= RENUMBERED:
             reasons.append(RENUMBER_REASON)
             store.commit(lambda: store.set(notes=run.notes + reasons))
         seconds = time.monotonic() - began
-        summary.update(state="synced", reason=" · ".join(reasons) or None, bytes=found["size"],
+        shown = reasons + ([pst_open.LIVE] if live else [])
+        summary.update(state="synced", reason=" · ".join(shown) or None, bytes=found["size"], live=live,
                        synced_at=dt.datetime.now().isoformat(timespec="seconds"), seconds=round(seconds, 1),
                        header_seconds=round(run.header_seconds, 2), read_seconds=round(run.read_seconds, 2),
                        generation=store.meta.get("generation"), format=found["kind"], ost=found["ost"],
+                       scope=scope_of(scope) if key else None,
                        **{k: counts[k] for k in ("folders", "mails", "new", "modified", "deleted", "corrupt",
-                                                 "walked", "skipped_folders")})
+                                                 "walked", "skipped_folders", "resumed_folders", "out_of_scope")})
         write_summary(summary_path, summary)
-        if report and reasons:
-            for reason in reasons:
+        if report and shown:
+            for reason in shown:
                 report({"stage": "log", "message": f"{rel}: {reason}"})
-        return {"load": True, "notes": notes_of(store), "token": store.meta.get("generation"), "summary": summary}
+        notes = notes_of(store) + ([pst_open.LIVE] if live else [])
+        return {"load": True, "notes": notes, "token": store.meta.get("generation"), "summary": summary}
     finally:
         if store is not None:
             store.close()
+        if snapshot is not None:
+            try:
+                snapshot.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def dropped(store_path: Path, summary_path: Path, summary: dict, reason: str) -> dict:
@@ -839,6 +1012,41 @@ def forget(folder: Path, source: str) -> None:
                 pass
 
 
+SCAN_FOLDERS = 2000  # folders listed for the picker
+
+
+def folder_scan(path: Path, opener=None) -> dict:
+    """The folders of a data file with their counts, for picking what to read: no message is opened
+    (each folder's count is a property of the folder). {"folders": [{"path", "count", "kind", "trash"}],
+    "total": mails in all of them, "more": whether the list was cut}."""
+    archive = (opener or pst.open_archive)(path)
+    try:
+        walk = Walk.__new__(Walk)
+        walk.archive, walk.notes = archive, []
+        listed, total = [], 0
+        for ident, fp, folder_path, kind, node in walk.folders():
+            if kind != "mail":
+                continue
+            try:
+                count = node.count()
+            except (OSError, ValueError):
+                count = None
+            total += count or 0
+            if len(listed) < SCAN_FOLDERS:
+                listed.append({"path": folder_path, "count": count, "kind": kind, "trash": trash(folder_path)})
+        return {"folders": listed, "total": total, "more": len(listed) >= SCAN_FOLDERS}
+    finally:
+        archive.close()
+
+
+def scoped_estimate(size: int, scan: dict, scope: dict | None) -> dict:
+    """Mails in the picked folders and the time of a first sync, in proportion to the file's size.
+    The period is not counted (that needs every mail's date): it only makes it shorter."""
+    picked = sum(f["count"] or 0 for f in scan["folders"] if in_scope(f["path"], scope))
+    share = picked / scan["total"] if scan["total"] else 1.0
+    return {"mails": picked, "seconds": estimate(int(size * share))}
+
+
 def estimate(size: int) -> list[int]:
     """[low, high] seconds of a first sync of `size` bytes."""
     return [max(1, round(size / RATE[1])), max(1, round(size / RATE[0]))]
@@ -852,8 +1060,11 @@ def diagnose(path: Path, names: bool = False, limit: int = 200_000, out=print, o
     out(f"askdb pst-check · libpff-python {pst.version() or '없음'}")
     try:
         found = pst.header(path)
-    except (pst.Locked, pst.Unreadable, OSError) as exc:
-        out(f"헤더: 읽지 못함 ({exc})")
+    except (pst.Locked, pst.Unreadable) as exc:
+        out(f"헤더: 읽지 못함 ({exc}{' · ' + exc.detail if getattr(exc, 'detail', '') else ''})")
+        return 1
+    except OSError as exc:
+        out(f"헤더: 읽지 못함 ({os_reason(exc, path)})")
         return 1
     out(f"파일: {sized(found['size'])} · 형식 {found['kind']}{' (OST)' if found['ost'] else ''} (버전 {found['version']}) "
         f"· 암호화 {found['crypt']}")

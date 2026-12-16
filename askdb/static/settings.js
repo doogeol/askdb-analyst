@@ -6,13 +6,15 @@ import { connectionsCard, chatCard } from "./connections.js";
 import { shareCard } from "./sharesettings.js";
 import { accessCard } from "./accesssettings.js";
 import { searchCard } from "./searchsettings.js";
-import { pictureCard, bind as bindPictures } from "./imgread.js";
+import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
+import { wikiCard } from "./wikisettings.js";
+import { liveCard } from "./livesettings.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
 import * as keywords from "./keywords.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
-  summary, switchControl, toast, viewhead, when } from "./ui.js";
+  summary, switchControl, toast, viewhead, when, windowChip, windowSource, UNKNOWN_WINDOW } from "./ui.js";
 
 const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,200}$/;
 const CUSTOM = "(custom)";  // not a valid model ID, so it cannot collide with one
@@ -45,7 +47,7 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, access, network, search, pictures, accountInfo, prefsBackup, connCards, cardsBox;
+let shares, access, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox;
 let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
@@ -53,8 +55,12 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
   ["answers", "답변", "답 방식, 시간 제한, 근거 표시처럼 답에 관한 설정입니다."],
   ["search", "의미 검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다. 색인이 있으면 단어가 달라도 뜻이 비슷한 조각을 함께 찾습니다."],
+  ["catalog", "그림과 표", "동기화할 때 문서 속 그림과 표를 목록으로 만들어 검색과 답에 씁니다."],
+  ["wiki", "위키", "위키 노트에 관한 설정입니다. 이 PC에만 저장됩니다."],
+  ["conversation", "긴 대화", "긴 대화와 긴 답을 다루는 방법입니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
+  ["live", "실시간 웹", "질문할 때 웹사이트를 지금 읽는 양의 상한입니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
@@ -91,8 +97,11 @@ export function init(given) {
   chatCard(app, secs.chat.card);
   shares = shareCard(app, secs.share.card);
   network = netCard(app, secs.network.card);
+  liveCard(app, secs.live.card);
   search = searchCard(app, secs.search.card);
+  wikiSize = wikiCard(app, secs.wiki.card);
   bindPictures(app);
+  catalog = catalogCard(app, secs.catalog.card);
   pictures = pictureCard(app, secs.pictures.card);
   app.openNetworkSettings = () => open("network");
   app.openShareSettings = () => open("share");
@@ -222,6 +231,8 @@ export async function enter() {
   shares.load();
   network.load();
   search.load();
+  catalog.load();
+  wikiSize.load();
   pictures.load();
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
@@ -278,11 +289,47 @@ const savedMode = () => (MODES.some(([id]) => id === data.settings.answer_mode) 
 const savedCache = () => data.settings.answer_cache === true;
 const savedLimit = () => (typeof data.settings.answer_limit === "number" ? data.settings.answer_limit : null);
 const answerKeys = () => ({ answer_mode: draft.answer_mode, answer_cache: draft.answer_cache, answer_limit: draft.answer_limit });
+// 설정 › 대화 › 길이 제한 (settings.length): 0 is 제한 없음. Typed as text, compared as numbers.
+const LENGTH_MAX = { answer_chars: 50_000_000, history_turns: 100_000 };
+const savedLength = () => {
+  const l = data.settings.length || {};
+  return { mode: l.mode === "custom" ? "custom" : "none", answer_chars: String(l.answer_chars || 0),
+    history_turns: String(l.history_turns || 0) };
+};
+const lengthNumber = (value) => (/^\d+$/.test(String(value).trim()) ? Number(String(value).trim()) : NaN);
+const lengthBody = (l) => ({ mode: l.mode, answer_chars: lengthNumber(l.answer_chars), history_turns: lengthNumber(l.history_turns) });
+const lengthDirty = () => !!draft.length && JSON.stringify(lengthBody(draft.length)) !== JSON.stringify(lengthBody(savedLength()));
+const LENGTH_NAMES = { answer_chars: "답 글자 수", history_turns: "이전 대화 수" };
+// 모델 한도 직접 입력 (settings.context_windows, "<backend>|<model>" -> tokens; 0 deletes one): only the changed ones are sent.
+const WINDOW_MOST = 100_000_000;
+const savedWindow = (key) => String(data.settings.context_windows?.[key] || "");
+const windowValue = (typed) => (String(typed).trim() === "" ? 0 : lengthNumber(typed));
+const windowsBody = () => Object.fromEntries(Object.entries(draft.windows || {})
+  .filter(([key, typed]) => windowValue(typed) !== windowValue(savedWindow(key))).map(([key, typed]) => [key, windowValue(typed)]));
+const windowsDirty = () => Object.keys(windowsBody()).length > 0;
+const windowProblem = () => (draft && Object.values(windowsBody()).some((n) => !Number.isSafeInteger(n) || n < 0 || n > WINDOW_MOST)
+  ? `모델 한도는 0부터 ${WINDOW_MOST.toLocaleString("ko-KR")}까지의 정수로 적습니다. 0이나 빈칸은 직접 입력한 값을 지웁니다.` : "");
+// What both ways of saving send besides the connection.
+const savedBody = () => {
+  const windows = windowsBody();
+  return { cite: draft.cite, followups: draft.followups, ...answerKeys(), length: lengthBody(draft.length),
+    ...(Object.keys(windows).length ? { context_windows: windows } : {}) };
+};
+const lengthProblem = () => {
+  if (!draft?.length) return "";
+  const body = lengthBody(draft.length);
+  for (const [name, most] of Object.entries(LENGTH_MAX)) {
+    const n = body[name];
+    if (!Number.isSafeInteger(n) || n < 0 || n > most) return `${LENGTH_NAMES[name]}는 0부터 ${most.toLocaleString("ko-KR")}까지의 정수로 적습니다.`;
+  }
+  return "";
+};
 
 function ensureDraft() {
   if (draft || !data) return;
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
-    answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit() };
+    answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit(),
+    length: savedLength(), windows: {} };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
@@ -322,7 +369,8 @@ const directProblem = () => {
 const connectionDirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend)
   || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
-  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit();
+  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit()
+  || lengthDirty() || windowsDirty();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
@@ -386,6 +434,7 @@ function paintAi() {
       ? [errorCallout(loadError, "설정을 불러오지 못했습니다."), h("div", { class: "row" }, btn("다시 시도", enter))]
       : [h("p", { class: "help" }, "이 컴퓨터에서 쓸 수 있는 연결을 찾는 중입니다."), skeleton()]);
     fill(answers, skeleton());
+    fill(secs.conversation.card, skeleton());
     paintBar();
     return;
   }
@@ -400,9 +449,10 @@ function paintAi() {
   fill(slots.error, data.file_error && callout("warn", h("p", null, data.file_error)));
   paintChoices();
   // Not while someone is typing a model ID here.
-  if (!(slots.detail.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=password], textarea"))) paintDetail();
+  if (!(slots.detail.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=password], input[type=number], textarea"))) paintDetail();
   paintTest();
   paintAnswers();
+  paintConversation();
   paintFooter();
 }
 
@@ -500,11 +550,48 @@ function paintDetail() {
     backend.id === "opencode" ? [executableRow(backend), modelField(backend)]
       : backend.id === "direct" ? [executableRow(backend), directForm()] : backend.app ? appDetail(backend) : [
         !backend.found && callout("warn", h("p", null, backend.reason)), modelField(backend)],
+    windowsBox(backend),
     h("div", { class: "notes" },
       h("p", { class: "help" }, backend.destination),
       h("details", null, summary("전송되는 내용"),
         h("p", { class: "help" }, "자료 원본 파일은 보내지 않습니다. 질문, askdb가 실행한 조회의 결과, 문서에서 찾은 구절이 전송됩니다."))),
     h("div", { class: "row" }, again, diagnosisButton()), diagnosisBlock());
+}
+
+// 모델 한도: each listed model's context window, where the number came from, and a number of the person's own.
+let windowsOpen = false;
+function windowsBox(backend) {
+  const windows = Object.entries(backend.windows || {});
+  if (!windows.length) return null;
+  const problem = h("p", { class: "error", id: "windows-error", role: "alert" }, windowProblem());
+  problem.hidden = !problem.textContent;
+  const rows = windows.map(([model, w], i) => {
+    const key = `${backend.id}|${model}`;
+    if (!(key in draft.windows)) draft.windows[key] = savedWindow(key);
+    const id = `win-${i}`;
+    const said = w?.tokens > 0 ? [windowSource(w), w.note].filter(Boolean).join(" · ") : (w?.note || UNKNOWN_WINDOW);
+    return h("li", { class: "win-row" },
+      h("div", { class: "win-head" }, h("span", { class: "mono win-model", lang: "en", translate: "no" }, model),
+        windowChip(w) || h("span", { class: "chip" }, "알 수 없음")),
+      h("p", { class: "help win-said", id: `${id}-help` }, said),
+      h("div", { class: "field win-field" },
+        h("label", { for: id }, "모델 한도 직접 입력 (토큰, 0은 지우기)"),
+        h("input", { type: "number", class: "input", id, min: "0", max: String(WINDOW_MOST), step: "1", inputmode: "numeric",
+          value: draft.windows[key], placeholder: "직접 입력", "data-key": `window-${backend.id}-${model}`,
+          "aria-describedby": `${id}-help windows-error`,
+          oninput: (e) => {
+            draft.windows[key] = e.target.value;
+            problem.textContent = windowProblem();
+            problem.hidden = !problem.textContent;
+            saveError = null;
+            paintFooter();
+          } })));
+  });
+  return h("details", { class: "set-windows", "data-key": "windows", open: windowsOpen,
+    ontoggle: (e) => { windowsOpen = e.currentTarget.open; } },
+  summary("모델 한도 (한 번에 읽을 수 있는 양)", { "data-key": "windows-toggle" }),
+  h("p", { class: "help" }, "직접 입력한 값이 있으면 그 값을 먼저 씁니다. 모델이 실제로 읽을 수 있는 양보다 크게 적으면 한도 오류가 날 수 있습니다."),
+  h("ul", { class: "win-list" }, rows), problem);
 }
 
 // --- an app connection: the vendor's own program, signed in by the person on this PC ------------
@@ -849,6 +936,42 @@ function paintAnswers() {
     h("p", { class: "help", id: "answer-cache-help" }, "같은 프로젝트에서 10분 안에 똑같은 질문을 하고 자료가 그대로면 이전 답을 바로 보여 줍니다. 꺼 두면 늘 새로 답합니다."),
     h("div", { class: "field" }, h("label", { for: "answer-limit" }, "시간 제한"), limitSelect,
       h("p", { class: "help", id: "answer-limit-help" }, "없음이면 답이 올 때까지 기다립니다. 언제든 중지할 수 있습니다.")));
+}
+
+// 설정 › 대화 › 길이 제한: saved with the connection choice, like the citation switch (one bar of unsaved changes).
+function paintConversation() {
+  if (!data || !draft) return;
+  const card = secs.conversation.card;
+  const active = document.activeElement;
+  if (card.contains(active) && active.getAttribute("data-key")?.startsWith("length-")) return;  // being typed or chosen
+  const l = draft.length;
+  const problem = h("p", { class: "error", id: "length-error", role: "alert" }, lengthProblem());
+  problem.hidden = !problem.textContent;
+  const changed = () => {
+    problem.textContent = lengthProblem();
+    problem.hidden = !problem.textContent;
+    saveError = null;
+    paintFooter();
+  };
+  const number = (name, label, help) => h("div", { class: "field" },
+    h("label", { for: `length-${name}` }, label),
+    h("input", { type: "number", class: "input", id: `length-${name}`, min: "0", max: String(LENGTH_MAX[name]), step: "1",
+      inputmode: "numeric", value: l[name], "data-key": `length-${name}`, "aria-describedby": `length-${name}-help length-error`,
+      oninput: (e) => { l[name] = e.target.value; changed(); } }),
+    h("p", { class: "help", id: `length-${name}-help` }, help));
+  const custom = h("div", { class: "stack", id: "length-custom", hidden: l.mode !== "custom" },
+    number("answer_chars", "답 글자 수 (0은 제한 없음)", "답이 이 글자 수를 넘으면 줄이고, 줄였다고 답 끝에 적습니다."),
+    number("history_turns", "이전 대화 수 (0은 제한 없음)", "질문할 때 함께 보내는 앞의 질문과 답의 개수입니다."));
+  const mode = (value, word) => h("label", { class: "option" },
+    h("input", { type: "radio", name: "length-mode", value, checked: l.mode === value, "data-key": `length-mode-${value}`,
+      onchange: () => { l.mode = value; custom.hidden = value !== "custom"; changed(); } }),
+    h("span", null, word));
+  fill(card,
+    h("fieldset", { class: "options-list" }, h("legend", { class: "label" }, "길이 제한"),
+      mode("none", "제한 없음"), mode("custom", "직접 입력")),
+    custom,
+    h("p", { class: "help" }, "제한 없음으로 두어도 모델이 한 번에 읽을 수 있는 양(모델 한도)은 정해져 있습니다. 대화가 그보다 길어지면 앞부분 대화를 자동으로 요약해 이어가고, 원래 대화는 그대로 남습니다. 모델마다의 한도는 AI 연결에서 보고 직접 입력할 수 있습니다."),
+    problem);
 }
 
 // --- the direct connection: address, key, models ------------------------------------------------
@@ -1305,7 +1428,7 @@ function paintBar() {
           saveError = error;
         }
       }).then(paintAi), { kind: "primary", attrs: {
-        "data-key": "save", disabled: !changed || testing() || !!modelError() } })));
+        "data-key": "save", disabled: !changed || testing() || !!modelError() || !!lengthProblem() || !!windowProblem() } })));
   if (wasHidden) keepClear();
 }
 
@@ -1330,7 +1453,7 @@ async function saveDirect() {
       paintAi();
       return false;
     }
-    data = await app.api("/api/settings", "PUT", { backend: "direct", cite: draft.cite, followups: draft.followups, ...answerKeys() });
+    data = await app.api("/api/settings", "PUT", { backend: "direct", ...savedBody() });
     if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
   } catch (error) {
     saveError = error;
@@ -1354,7 +1477,7 @@ async function save() {
   const model = draft.models[draft.backend].trim() || null;
   try {
     data = await app.api("/api/settings", "PUT",
-      { backend: draft.backend, cite: draft.cite, followups: draft.followups, ...answerKeys(),
+      { backend: draft.backend, ...savedBody(),
         [draft.backend]: backendOf(draft.backend).app ? { model, effort: draft.efforts[draft.backend] || null } : { model } });
     if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
   } catch (error) {

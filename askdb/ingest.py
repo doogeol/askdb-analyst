@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, extract, imgstore, imgtools, isolate, mail, osdep, readers, reuse, sources, specstore
+from . import config, doctables, extract, imgstore, imgtools, isolate, mail, osdep, readers, reuse, sources, specstore
 from .config import Project, slug
 from .extract import office_lines
 
@@ -307,6 +307,18 @@ def read_within(path: Path, stall: float, keep: bool, digest=None) -> bytes | No
     return b"".join(pieces) if keep else None
 
 
+def _directly_in(file: Path, folder: Path) -> bool:
+    """Whether `file` lies right inside `folder`, however either is spelled: a reader may hand back its
+    resolved path (C:\\Users\\LONGNAME\\...) for a folder given by the short name of %TEMP%
+    (C:\\Users\\LONGNA~1\\...), or /private/var for /var on a Mac."""
+    if file.parent == folder:
+        return True
+    try:
+        return file.resolve().parent == folder.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def reading(path: Path, rel: str) -> tuple[bool, bool]:
     """(whether the file is read through `read_within` before `Loader.file`, whether that wants the
     bytes as they are). Only a file read this way has a content hash, so only such a file may be
@@ -408,6 +420,35 @@ def office_text(path: Path) -> str | None:
                 parts.append("\n".join([f"## 슬라이드 {number}",
                                         *(line for line in office_lines(xml) if line)]))
     return "\n".join(parts)[:MAX_TEXT]
+
+
+def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_table: str | None) -> dict:
+    """A sheet of a workbook as a docs.tables entry: its header and its first rows (the whole sheet is the
+    raw table)."""
+    from . import tablex
+
+    kept = []
+    try:
+        with rows.open(encoding="utf-8") as handle:
+            for line in handle:
+                if len(kept) >= tablex.MAX_ROWS:
+                    break
+                record = json.loads(line)
+                kept.append(["" if record.get(c) is None else str(record.get(c)) for c in columns])
+    except (OSError, ValueError):
+        pass
+    last = _column_name(max(len(columns), 1))
+    return {"origin": "sheet", "kind": "table", "locator": f"{title} · A1:{last}{count + 1}", "page": None,
+            "caption": "", "heading": title, "header": columns, "rows": kept, "n_rows": count, "n_cols": len(columns),
+            "truncated": count > len(kept), "raw_table": raw_table}
+
+
+def _column_name(n: int) -> str:
+    name = ""
+    while n:
+        n, left = divmod(n - 1, 26)
+        name = chr(65 + left) + name
+    return name
 
 
 def walk(root: Path, exclude: list[str], unreadable: list | None = None):
@@ -515,6 +556,8 @@ class Loader:
         self.specs: Path | None = None  # where the parses of PDFs are kept (specstore)
         self.side: dict | None = None  # side-table rows of the last document (specstore)
         self.images: imgstore.Store | None = None  # the pictures of this build (imgstore)
+        self.doc_tables: doctables.Store | None = None  # the tables inside documents (doctables)
+        self.extract_key = None  # 설정 › 그림과 표: part of every file's reuse key
 
     def name(self, *parts: str) -> str:
         base = "__".join(slug(p) for p in parts if p)
@@ -688,8 +731,15 @@ class Loader:
         (isolate.xlsx_sheets), which leaves the rows of each sheet in a file of `tmp`."""
         sheets = self.reading.parse("xlsx", path, path.stat().st_size, self.tmp, self.parse_base(source))
         try:
+            found = []
             for title, columns, rows, count in sheets:
-                self.from_ndjson(self.name(source, stem, title), source, f"{rel}#{title}", columns, Path(rows), count)
+                table = self.name(source, stem, title)
+                self.from_ndjson(table, source, f"{rel}#{title}", columns, Path(rows), count)
+                if self.doc_tables is not None:
+                    found.append(sheet_table(title, columns, Path(rows), count,
+                                             table if any(t["table"] == table for t in self.tables) else None))
+            if self.doc_tables is not None:
+                self.doc_tables.add(source, rel, found)
         finally:
             for _, _, rows, _ in sheets:
                 Path(rows).unlink(missing_ok=True)
@@ -769,6 +819,15 @@ class Loader:
             for i, cell in enumerate(rows[0]):
                 columns.append(cell if cell not in columns else f"{cell}_{i + 1}")
             self.from_rows(self.name(source, stem, f"t{k}"), source, f"{rel}#t{k}", columns, rows[1:])
+        if self.doc_tables is not None:
+            from . import tablex
+
+            notes: list[str] = []
+            try:
+                self.doc_tables.add(source, rel, tablex.html_tables(html, notes))
+            except Exception as exc:  # the text of the page is already stored
+                notes.append(f"표 목록 실패: {type(exc).__name__}")
+            self.skipped += [{"source": source, "path": rel, "reason": n} for n in notes[:1]]
         if path is not None and self.images is not None:
             self.page_pictures(source, path, rel)
 
@@ -845,7 +904,7 @@ class Loader:
                 place = Path(rel)
                 caption = " / ".join(p for p in (place.parent.as_posix() if place.parent.name else "",
                                                   re.sub(r"[_\-.]+", " ", place.stem).strip()) if p)
-                added = self.images.add(path, {"source": source, "path": rel, "origin": "file", "caption": caption})
+                added = self.images.add_file(path, {"source": source, "path": rel, "origin": "file", "caption": caption})
                 if added.status == "skipped" and path.suffix.lower() in (".heic", ".heif"):
                     self.skipped.append({"source": source, "path": rel,
                                          "reason": "HEIC 그림은 이 PC에 읽을 도구가 없어 목록만 남겼습니다"})
@@ -854,49 +913,72 @@ class Loader:
 
     def embedded_pictures(self, source: str, path: Path, rel: str, pages: int | None = None,
                           quiet: bool = False) -> None:
-        """The bitmaps of a PDF and the pictures of an Office/ODF/HWPX file (imgstore, L0). Called only after
-        the document itself was read: a locked or protected file gives no picture."""
-        if self.images is None:
+        """The pictures (imgstore, L0) and tables (doctables) inside a PDF / Office / ODF / HWPX file, taken out by
+        the isolate worker. Called only after the document itself was read: a locked or protected file gives
+        none. `quiet`: a scan whose own reason is already noted."""
+        if self.images is None and self.doc_tables is None:
             return
-        pdf = path.suffix.lower() == ".pdf"
+        if self.images is not None and pages:
+            self.images.set_pages(source, rel, pages)
+        folder = self.tmp / "embedded"
+        shutil.rmtree(folder, ignore_errors=True)
         try:
-            if pages:
-                self.images.set_pages(source, rel, pages)
-            if pdf:
-                total = 0
-                for page, ext, data, _ in imgtools.pdf_bitmaps(path, time.monotonic() + extract.TIMEOUT):
-                    if data is not None:
-                        total += len(data)
-                        if total > imgtools.LIST_BYTES:
-                            if not quiet:
-                                self.skipped.append({"source": source, "path": rel,
-                                                     "reason": "그림 목록 일부만: 풀어 낸 크기 한도"})
-                            break
-                        self.images.add(data, {"source": source, "path": rel, "origin": "pdf_bitmap", "page": page})
-                self.images.attach_figures(source, rel, (self.side or {}).get("docs.figures", []))
-            elif path.suffix.lower() in imgtools.OFFICE_PICTURES:
-                origin = "slide" if path.suffix.lower() in (".pptx", ".odp") else "office"
-                notes: list[str] = []
-                for item in imgtools.office_pictures(path, deadline=time.monotonic() + extract.TIMEOUT, notes=notes):
-                    self.images.add(item["data"], {"source": source, "path": rel, "origin": origin, "page": item["page"],
-                                                   "label": item["label"] or item["name"], "caption": item["caption"]})
-                if notes and not quiet:  # what was found before the limit is kept
-                    self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 일부만: {notes[0]}"})
+            found = self.reading.parse("embedded", path, path.stat().st_size, folder, self.parse_base(source))
         except Exception as exc:  # the text of the document is already stored
             if not quiet:
-                self.skipped.append({"source": source, "path": rel, "reason": f"그림 목록 실패: {type(exc).__name__}"})
+                reason = str(exc) if isinstance(exc, extract.Unreadable) else type(exc).__name__
+                self.skipped.append({"source": source, "path": rel, "reason": f"그림·표 목록 실패: {reason}"[:250]})
+            shutil.rmtree(folder, ignore_errors=True)
+            return
+        try:
+            if self.images is not None:
+                for item in found.get("pictures", []):
+                    file = Path(item.get("file") or "")
+                    if not _directly_in(file, folder) or not file.is_file():
+                        continue
+                    self.images.add(file, {"source": source, "path": rel, "origin": item.get("origin") or "office",
+                                           "page": item.get("page"), "label": item.get("label"),
+                                           "caption": item.get("caption")})
+                if path.suffix.lower() == ".pdf":
+                    self.images.attach_figures(source, rel, (self.side or {}).get("docs.figures", []))
+            if self.doc_tables is not None:
+                self.doc_tables.add(source, rel, found.get("tables") or [])
+            if not quiet:
+                self.skipped += [{"source": source, "path": rel, "reason": note} for note in found.get("notes", [])[:2]]
+        except Exception as exc:
+            if not quiet:
+                self.skipped.append({"source": source, "path": rel, "reason": f"그림·표 목록 실패: {type(exc).__name__}"})
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def mail(self, source: str, path: Path, rel: str) -> None:
         """A .msg or .eml: a document and one row of the mail list. The file is never held whole."""
+        folder = None
+        if self.images is not None:
+            folder = self.tmp / "mailpics"
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True, exist_ok=True)
+        pictures: list[dict] = []
         try:
-            row, body, notes, size, sha = self.reading.parse("mail", path, path.stat().st_size, None,
-                                                             self.parse_base(source))
+            got = self.reading.parse("mail", path, path.stat().st_size, folder, self.parse_base(source))
         except extract.Unreadable as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
             return
+        if len(got) == 6:
+            row, body, notes, pictures, size, sha = got
+        else:
+            row, body, notes, size, sha = got
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
         self.store_document(source, rel, path.suffix.lower(), None, body, (size, sha))
         self.mails.append((source, {"path": rel, **row}))
+        for item in pictures[:mail.MAX_PICTURES]:
+            file = Path(item.get("file") or "")
+            if folder is not None and _directly_in(file, folder) and file.is_file():
+                self.images.add(file, {"source": source, "path": rel, "origin": "mail",
+                                       "label": str(item.get("name") or "")[:200] or None,
+                                       "caption": str(item.get("caption") or "")[:300] or None})
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def mailbox(self, source: str, path: Path, rel: str) -> None:
         """An Outlook data file registered by itself: its store is brought up to date (only what
@@ -906,11 +988,38 @@ class Loader:
         if self.mailbox_dir is None:
             self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
             return
-        kinds = self.options.get(source, {}).get("outlook_items") or mailbox.DEFAULT_KINDS
-        result = mailbox.sync(self.mailbox_dir, source, rel, path, kinds, self.report)
+        options = self.options.get(source, {})
+        kinds = options.get("outlook_items") or mailbox.DEFAULT_KINDS
+        # mail_scope: folders and period picked for a big file; mail_copy: an explicit snapshot (small files only)
+        result = mailbox.sync(self.mailbox_dir, source, rel, path, kinds, self.report,
+                              scope=options.get("mail_scope"), copy=options.get("mail_copy") is True)
         self.mailbox_keys.add(mailbox.key_of(source, rel))
         self.mailbox_tokens[source, rel] = result["token"]
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in result["notes"]]
+        if result["load"]:
+            mailbox.load(self.con, self, source, rel, mailbox.store_paths(self.mailbox_dir, source, rel)[0])
+
+    def outlook_live(self, source: str, entry: dict) -> None:
+        """Mail read through the running classic Outlook (outlook_live.py): the same store as a data
+        file, copied in the same way. Without consent or off Windows nothing is run and nothing kept."""
+        from . import mailbox, outlook_live
+
+        rel = outlook_live.rel_of(entry.get("store"))
+        if self.mailbox_dir is None:
+            self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
+            return
+        try:
+            result = outlook_live.sync(self.mailbox_dir, source, entry, self.report,
+                                       read_attachment=outlook_live.reader_of(self.reading, self.tmp))
+        except outlook_live.Refused as exc:
+            self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
+            return
+        self.mailbox_keys.add(mailbox.key_of(source, rel))
+        self.mailbox_tokens[source, rel] = result["token"]
+        self.skipped += [{"source": source, "path": rel, "reason": note} for note in result["notes"]]
+        if self.cache is not None:  # the store says when it changed, as for a data file
+            self.cache.expected += 1
+            self.cache.inert.append((source, rel, 0, result["token"] if result["token"] is not None else ""))
         if result["load"]:
             mailbox.load(self.con, self, source, rel, mailbox.store_paths(self.mailbox_dir, source, rel)[0])
 
@@ -1269,18 +1378,38 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
         loader = Loader(con, Path(tmp))
         loader.specs = project.root / "specs" / "parsed"
         loader.cache = cache
-        loader.images = imgstore.Store(project.root / "specs" / "img", Path(tmp))
+        from . import imgjob
+
+        # A picture-reading job of the app (another process) says so in its agreement file: then nothing in the
+        # store is moved or removed by this sync.
+        running = imgjob.running(project) or imgjob.consent(project)["running"]
+        folder = imgstore.folder_of(project.root, move=not running)
+        chosen = imgstore.settings(folder)
+        if not (project.root / "specs" / doctables.LEDGER).is_file() and project.warehouse.is_file():
+            chosen = imgstore.save_settings(folder, {"generation": chosen["generation"] + 1})  # ledger lost: read again
+        loader.extract_key = imgstore.extract_key(chosen)
+        loader.images = imgstore.Store(folder, Path(tmp), imgstore.limits_of(chosen))
+        loader.doc_tables = doctables.Store(project.root / "specs" / doctables.LEDGER)
         loader.batch = True
         loader.mailbox_dir = project.root / "mailstore"
+        from . import mailbox  # here: it imports this module
+
+        mailbox.clear_copies(loader.mailbox_dir)
         with guarded(loader, project):
             load_configured(project, loader, configured, pull, progress)
-        reused = set()
-        if cache is not None:  # files this build did not read again keep the pictures they had
-            reused = {(row[0], row[1]) for row in [*cache.documents, *cache.media]}
-        try:
-            loader.chunk_id += imgstore.finish(loader.images, con, loader.chunk_id, reused)
-        except Exception as exc:  # the pictures are an addition: the sync stands without them
-            loader.skipped.append({"source": "-", "path": "(그림)", "reason": f"그림 색인 실패: {type(exc).__name__}: {exc}"[:250]})
+            reused = set()
+            if cache is not None:  # files this build did not read again keep the pictures and tables they had
+                reused = set(cache.replayed)
+            try:
+                loader.chunk_id += imgstore.finish(loader.images, con, loader.chunk_id, reused,
+                                                   reader=loader.reading, prune=not running)
+            except Exception as exc:  # the pictures are an addition: the sync stands without them
+                loader.skipped.append({"source": "-", "path": "(그림)", "reason": f"그림 색인 실패: {type(exc).__name__}: {exc}"[:250]})
+            try:
+                uses = loader.images.rows()["docs.image_uses"]
+                loader.chunk_id += doctables.finish(loader.doc_tables, con, loader.chunk_id, reused, uses)
+            except Exception as exc:  # the tables are an addition too
+                loader.skipped.append({"source": "-", "path": "(표)", "reason": f"표 색인 실패: {type(exc).__name__}: {exc}"[:250]})
     from . import mailbox  # stores of data files no source reads any more: their mail goes
 
     mailbox.prune(loader.mailbox_dir, loader.mailbox_keys, {s["name"] for s in configured},
@@ -1311,6 +1440,15 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
         def report(path: str, reason: str) -> None:
             loader.skipped.append({"source": name, "path": path, "reason": reason})
 
+        if source["type"] == "outlook-live":  # no folder to walk: read through Outlook (outlook_live.py)
+            loader.report = progress
+            try:
+                loader.outlook_live(name, source)
+            except Exception as exc:  # one source that fails must not stop the sync
+                loader.failed_sources.append(name)
+                errors.append(f"{name}: {exc}")
+                report("(소스 전체)", f"소스 실패: {exc}"[:250])
+            continue
         analytic = False
         if source["type"] == "github":
             try:

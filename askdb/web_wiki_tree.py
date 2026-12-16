@@ -13,7 +13,7 @@ import time
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import autosync, backends, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_text
+from . import autosync, backends, diffs, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_text
 
 BUILDING = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
 KINDS = ("page", "folder")
@@ -269,14 +269,40 @@ def routes(ctx) -> list:
         rel, text = wiki_fs.draft_rel(request.path_params["rel"]), (await ctx.body(request)).get("text")
 
         def keep():
-            if not isinstance(text, str) or len(text) > 2 * wiki.MAX_EDIT:
-                raise wiki.WikiError(f"text: {2 * wiki.MAX_EDIT}자까지의 문자열이어야 합니다.")
+            if not isinstance(text, str):
+                raise wiki.WikiError("text: 문자열이어야 합니다.")
+            wiki.check_size(text, "보관할 글")
             with wiki.lock(project):
                 wiki_fs.locate(project, rel, "page")
                 wiki_history.keep_text(project, rel, text)
             return {}
 
         return await ctx.blocking(refused, keep)
+
+    @ctx.api
+    async def compare(request):
+        """Two texts of a note (a version or the saved page, and the editor's), compared here. No limit on the lines
+        of a note: only what differs is matched; the patch shown is cut for display (`truncated`), the texts never."""
+        _, project, _ = ctx.open_project(request)
+        data = await ctx.body(request)
+        texts, names = [], []
+        for key in ("a", "b"):
+            given = data.get(key)
+            if not (isinstance(given, dict) and isinstance(given.get("text"), str)):
+                raise ctx.ApiError(400, f"{key}: text 가 필요합니다.")
+            texts.append(given["text"].encode("utf-8", "replace").decode("utf-8"))
+            name = given.get("name")
+            names.append(" ".join(name.split())[:80] if isinstance(name, str) and name.strip() else key)
+
+        def run() -> dict:
+            found = diffs.unified_of(*texts, *names, 3, most_lines=None)
+            return {"patch": {"text": found["text"], "truncated": found["truncated"], "note": found["note"]},
+                    "added": found["added"], "deleted": found["deleted"]}
+
+        try:
+            return await ctx.blocking(run)
+        except diffs.DiffError as exc:
+            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
 
     @ctx.api
     async def draft_drop(request):
@@ -297,6 +323,6 @@ def routes(ctx) -> list:
         ("POST", base + "/assets/{name}/retire", picture_retire), ("POST", base + "/assets/{name}/keep", picture_keep),
         ("POST", base + "/trash/{item}/restore", restore),
         ("POST", base + "/trash/{item}/purge", purge_one), ("GET", base + "/search", search),
-        ("GET", base + "/drafts/{rel:path}", draft_show), ("PUT", base + "/drafts/{rel:path}", draft_keep),
+        ("POST", base + "/diff", compare), ("GET", base + "/drafts/{rel:path}", draft_show), ("PUT", base + "/drafts/{rel:path}", draft_keep),
         ("DELETE", base + "/drafts/{rel:path}", draft_drop),
         ("GET", base + "/history/{rel:path}", history_show), ("POST", base + "/history/{rel:path}", history_keep))]

@@ -1345,13 +1345,78 @@ def attach_figures(pdf: specparse.Parsed, uses: list[Use], page_height: float = 
 # --- the pictures of an ordinary page (not a converted PDF) ------------------------------------------
 
 MAX_PAGE_PICTURES = 300  # listed of one ordinary page
+MAX_SVG = 2_000_000  # bytes of the markup of one inline <svg>
+SVG_SKIP = {"script", "foreignobject", "style"}  # never written back (style: url() loads)
+# HTMLParser lower-cases names; SVG's camelCase ones are put back so the markup still draws.
+SVG_CASE = {n.lower(): n for n in (
+    "viewBox preserveAspectRatio gradientUnits gradientTransform patternUnits patternContentUnits "
+    "patternTransform clipPathUnits maskUnits maskContentUnits markerUnits markerWidth markerHeight refX refY "
+    "textLength lengthAdjust startOffset stdDeviation baseFrequency numOctaves stitchTiles kernelMatrix "
+    "primitiveUnits filterUnits pathLength spreadMethod tableValues xChannelSelector yChannelSelector "
+    "linearGradient radialGradient clipPath textPath feGaussianBlur feOffset feBlend feColorMatrix "
+    "feComposite feFlood feMerge feMergeNode feMorphology feTurbulence feDropShadow feImage feTile "
+    "animateTransform animateMotion").split()}
+
+
+def svg_markup(node: N, cap: int | None = None) -> bytes | None:
+    """The markup of an inline <svg> subtree (tags, attributes, text), without <script>, <foreignObject>,
+    <style>, on* attributes and javascript: addresses; None past `cap` bytes. Only ever stored as text."""
+    from html import escape
+
+    cap = MAX_SVG if cap is None else cap
+    out: list[str] = []
+    size = 0
+
+    def put(text: str) -> bool:
+        nonlocal size
+        size += len(text.encode("utf-8", "replace"))
+        out.append(text)
+        return size <= cap
+
+    stack: list = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, tuple):  # the end tag
+            if not put(f"</{item[0]}>"):
+                return None
+            continue
+        if isinstance(item, str):
+            if not put(escape(item, quote=False)):
+                return None
+            continue
+        if item.tag in SVG_SKIP or not re.fullmatch(r"[a-z][a-z0-9:._-]{0,80}", item.tag):
+            continue
+        tag = SVG_CASE.get(item.tag, item.tag)
+        attrs = []
+        for key, value in item.attrs.items():
+            if key.startswith("on") or not re.fullmatch(r"[a-z_][a-z0-9:._-]{0,80}", key):
+                continue
+            if re.match(r"\s*(?:javascript|vbscript|data:text/html)", re.sub(r"[\x00-\x20]", "", value), re.I):
+                continue
+            attrs.append(f' {SVG_CASE.get(key, key)}="{escape(value, quote=True)}"')
+        if item is node and "xmlns" not in item.attrs:
+            attrs.insert(0, ' xmlns="http://www.w3.org/2000/svg"')
+        if not put(f"<{tag}{''.join(attrs)}>"):
+            return None
+        stack.append((tag,))
+        stack.extend(reversed(item.kids))
+    return "".join(out).encode("utf-8", "replace")
+
+
+def _figure_caption(n: N) -> str:
+    for up in _ancestors(n):
+        if up.tag == "figure":
+            cap = next((k for k in walk(up) if k.tag == "figcaption"), None)
+            return " ".join("".join(_strs(cap)).split()) if cap is not None else ""
+    return ""
 
 
 def page_pictures(path: Path, root: Path, sink, limits: Limits | None = None, listed=None,
                   most: int = MAX_PAGE_PICTURES) -> list[Use]:
     """The pictures an ordinary local .html/.htm shows: base64 `data:` pictures and files beside it inside
-    `root` (the registered folder). Each `Use` has its caption: the `<figcaption>` of its `<figure>`, else its
-    alt/title, with the heading it stands under. A remote address is never fetched (why='remote')."""
+    `root` (the registered folder), and inline `<svg>` elements (their markup, see `svg_markup`). Each `Use`
+    has its caption: the `<figcaption>` of its `<figure>`, else its alt/title (an svg: its <title>, else
+    aria-label), with the heading it stands under. A remote address is never fetched (why='remote')."""
     from . import website
 
     limits = limits or Limits()
@@ -1365,18 +1430,21 @@ def page_pictures(path: Path, root: Path, sink, limits: Limits | None = None, li
         if n.tag in HEADING_SIZE:
             heading = " ".join("".join(_strs(n)).split())[:200]
             continue
-        if n.tag != "img" or len(uses) >= most:
+        if n.tag not in ("img", "svg") or len(uses) >= most:
             continue
-        src = n.attrs.get("src", "") or n.attrs.get("data-src", "")
-        sha, why = resolve(src.strip())
-        alt = " ".join((n.attrs.get("alt") or n.attrs.get("title") or "").split())
-        caption = ""
-        for up in _ancestors(n):
-            if up.tag == "figure":
-                cap = next((k for k in walk(up) if k.tag == "figcaption"), None)
-                if cap is not None:
-                    caption = " ".join("".join(_strs(cap)).split())
-                break
+        if n.tag == "svg":  # inline markup: stored as text with its own sha, never drawn here
+            if any(up.tag == "svg" for up in _ancestors(n)):
+                continue  # inside an <svg> already listed
+            data = svg_markup(n)
+            sha, why, src = (sink.add_bytes(data, "svg"), "", "") if data else (None, "too_big", "<svg>")
+            title = next((k for k in walk(n) if k.tag == "title"), None)
+            alt = " ".join(("".join(_strs(title)) if title is not None else "").split()) \
+                or " ".join(n.attrs.get("aria-label", "").split())
+        else:
+            src = n.attrs.get("src", "") or n.attrs.get("data-src", "")
+            sha, why = resolve(src.strip())
+            alt = " ".join((n.attrs.get("alt") or n.attrs.get("title") or "").split())
+        caption = _figure_caption(n)
         found = re.match(r"^\s*(?:Figure|Fig\.?|그림)\s*([0-9]+(?:[-.][0-9]+)*)", caption or alt, re.I)
         text = " — ".join(p for p in (heading, caption or alt) if p)[:500]
         uses.append(Use(sha, None, [], "picture", why, "" if sha else src[:200], found[1] if found else "", text))

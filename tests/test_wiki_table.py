@@ -49,7 +49,8 @@ def test_a_link_stands_under_the_tables_of_the_reading_and_the_split_view():
     wiki, text = read["wiki.js"], read["wikitext.js"]
     assert '"표만 새 창에서 보기"' in text and 'target: "_blank", rel: "noopener"' in text
     assert 'linkTables(col.querySelector(".wk-read-body"), page.path);' in wiki
-    assert "linkTables(renderEditing(edit, value), edit.path, value.split(\"\\n\"))" in wiki   # 나란히
+    assert "linkTables(renderEditing(edit, value, true), edit.path," in wiki   # 나란히
+    assert '/^##\\s+근거\\s*$/m.test(value) ? value.split("\\n") : null' in wiki   # the lines when 근거 may be there
     assert "renderEditing(edit, unmarked(value))," in wiki                      # not the 편집 blocks
     assert "`/?table#${given}`" in wiki    # project, path and number stay after the `#`
     css = read["wikiedit.css"]

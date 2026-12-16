@@ -3,16 +3,17 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, 
   errorCallout, iconButton, num, openDialog, openMenu, searchBox, skeleton, summary, switchControl, toast, viewhead,
   when } from "./ui.js";
 import * as upload from "./upload.js";
-import { sourceDialog } from "./imgread.js";
+import { sourceDialog, openCatalog } from "./imgread.js";
 import { repointDialog } from "./data.js";
 import { OUTLOOK, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
 import * as jobs from "./jobs.js";
 import { attach as attachFold } from "./treefold.js";
 import { statusLine as semanticLine } from "./semanticstatus.js";
+import { detailBox, mailPicker, scopeWords } from "./mailpick.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
-  files: { word: "파일", glyph: "doc" } };
+  files: { word: "파일", glyph: "doc" }, "outlook-live": { word: "Outlook 앱 (실험적)", glyph: "mail" } };
 const DRAGGED = "application/x-askdb-source";
 const DEPTH = 3;  // levels of categories
 const STATES = { pending: ["대기", "warn"], ready: ["준비됨", "good"], failed: ["실패", "crit"] };
@@ -52,6 +53,7 @@ let cats = null, catsError = null, catsLoading = null;
 let selected = "all", query = "", focused = null;  // "all", "none" (미분류) or a category id
 let fold = null;  // treefold.js: the categories closed in the tree
 const bundles = new Map();  // name -> {stamp, data, error}
+let docItems = { stamp: "", data: null };  // 그림 N · 표 N of every source (/doc-items/counts), read once per sync
 const opened = new Map();  // bundle name -> how many of its files are shown, while its list is open
 
 export function init(given) {
@@ -129,6 +131,7 @@ export function reset() {
   focused = null;
   fold?.reset();
   bundles.clear();
+  docItems = { stamp: "", data: null };
   opened.clear();
   repo.reset();
   clearSearch();
@@ -236,7 +239,8 @@ export function syncInfo() {
   const quick = !!project.sync.quick;
   const table = {
     pull: ["자료 가져오는 중", 1, 10 * (i - 1) / n, now?.source],
-    crawl: ["사이트 수집하는 중", 1, 10 * ((i - 1) + part) / n, `페이지 ${count(now?.done)}/최대 ${count(now?.total)} · ${now?.source}`],
+    crawl: ["사이트 수집하는 중", 1, 10 * ((i - 1) + part) / n,
+      `페이지 ${count(now?.done)}/최대 ${count(now?.total)} · ${now?.source}${now?.render ? ` · ${now.render}` : ""}`],
     load: ["파일 읽는 중", 2, 10 + 70 * ((i - 1) + part) / n, `${now?.source} · 파일 ${count(now?.done)}/${count(now?.total)}`],
     model: ["분석용 데이터 만드는 중", 3, 85],
     swap: ["마무리하는 중", 4, 97],
@@ -442,7 +446,7 @@ function restingCard() {
   const files = stats && (readingLine(stats) || filesLine(stats));
   const next = stats && h("div", { class: "row" },
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
-      `계산식 ${num(stats.metrics)}`].map((t) => h("span", { class: "chip" }, t)),
+      `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
     stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
     status?.ai.ready ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
@@ -1052,7 +1056,7 @@ function paintSources() {
   paintList();
 }
 
-const targetOf = (source) => (source.file ? `${source.path}${source.path.includes("\\") ? "\\" : "/"}${source.file}`
+const targetOf = (source) => (source.type === "outlook-live" ? `Outlook › ${source.store || "모든 저장소"}` : source.file ? `${source.path}${source.path.includes("\\") ? "\\" : "/"}${source.file}`
   : source.path || source.url || "");
 const isMailbox = (source) => source.type === "folder" && !!source.file;
 
@@ -1066,9 +1070,43 @@ function mailboxLine(source) {
   const parts = [box.folders !== undefined && `폴더 ${num(box.folders)}`, box.mails !== undefined && `메일 ${num(box.mails)}`,
     box.new !== undefined && `새로 ${num(box.new + (box.modified || 0))}`, box.deleted !== undefined && `삭제 ${num(box.deleted)}`,
     box.bytes !== undefined && upload.bytes(box.bytes), box.synced_at && `마지막 동기화 ${when(box.synced_at)}`].filter(Boolean);
-  const warn = ["locked", "refused", "failed"].includes(box.state);
+  const warn = ["locked", "denied", "refused", "failed"].includes(box.state);
+  const scope = source.type === "folder" && (source.mail_scope || box.scope);
   return [h("p", { class: "small muted num", "data-key": `mailbox-${source.name}` }, parts.join(" · ")),
-    box.reason && callout(warn ? "warn" : "info", h("p", null, box.reason))];
+    box.reason && callout(warn ? "warn" : "info", [h("p", null, box.reason),
+      detailBox(box.detail, `mailbox-detail-${source.name}`)]),
+    isMailbox(source) && h("p", { class: "small muted" }, `읽는 범위: ${scopeWords(scope) || "파일 전체"} `,
+      btn("폴더·기간 바꾸기", () => editMailScope(source), { kind: "small quiet", attrs: { "data-key": `mailbox-scope-${source.name}` } }))];
+}
+
+// The folders and period of a registered data file: the same picker as when it was added.
+async function editMailScope(source) {
+  const base = app.base();
+  const body = h("div", { class: "stack" }, h("p", { class: "help" }, "파일을 확인하는 중"));
+  let pick = null;
+  const save = btn("저장", async () => {
+    if (!pick) return;
+    try {
+      await busy(save, () => app.api(`${base}/sources/${encodeURIComponent(source.name)}/mail-scope`, "PUT",
+        { mail_scope: pick.scope(), mail_copy: pick.copy() }));
+    } catch (error) {
+      return dialog.setError(error);
+    }
+    dialog.close();
+    toast("읽는 범위를 바꿨습니다. 다음 동기화에 반영됩니다.");
+    if (base === app.base()) await app.loadProject();
+    app.render();
+  }, { kind: "primary", attrs: { "data-key": "mail-scope-save", disabled: true } });
+  const dialog = openDialog({ title: "읽을 폴더와 기간", body, footer: save, wide: true });
+  try {
+    const found = await app.api(`${base}/sources/mailbox-check`, "POST", { target: targetOf(source), scope: source.mail_scope || null });
+    pick = mailPicker(found, { scope: source.mail_scope || null, copy: source.mail_copy === true, key: "mail-scope" });
+    fill(body, found.problem ? callout("warn", [h("p", { class: "message" }, found.problem), detailBox(found.detail, "mail-scope-detail")])
+      : pick.element);
+    save.disabled = !!found.problem;
+  } catch (error) {
+    fill(body, callout("warn", h("p", { class: "message" }, error.message || String(error))));
+  }
 }
 const matches = (source, wanted) => [source.name, labelOf(source), targetOf(source), source.type, KINDS[source.type]?.word]
   .some((value) => String(value || "").toLocaleLowerCase().includes(wanted));
@@ -1090,7 +1128,8 @@ function paintList() {
     : selected === "none" ? ["none"] : below(selected);
   const groups = ids.map((id) => [id, sources.filter((s) => categoryOf(s) === id && (!wanted || matches(s, wanted)))])
     .filter(([, found]) => found.length);
-  fill(list, groups.map(([id, found]) => h("section", { class: "src-group" },
+  loadDocItems();
+  fill(list, docItemsBar(), groups.map(([id, found]) => h("section", { class: "src-group" },
     h("h2", { class: "src-path" }, h("span", null, id === "none" ? "미분류" : pathOf(id)),
       h("span", { class: "src-count num" }, `자료 ${num(found.length)}개`)),
     found.map(sourceCard))),
@@ -1153,6 +1192,7 @@ function sourceCard(source) {
   const { warehouse } = app.state.project;
   const menu = iconButton("more", `${name} 메뉴`, (e) => openMenu(e.currentTarget, [
     warehouse.exists && { label: "파일 보기", icon: "doc", onSelect: () => app.go("files", app.state.id, { source: source.name }) },
+    warehouse.exists && { label: "그림과 표…", icon: "image", onSelect: () => openCatalog(app, { source: source.name }) },
     warehouse.exists && { label: "그림 읽기…", icon: "doc", onSelect: () => sourceDialog(app, source.name) },
     cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
@@ -1186,12 +1226,16 @@ function sourceCard(source) {
       source.proxy === false && h("span", { class: "chip" }, "프록시 없이"),
       source.network === "private" && h("span", { class: "chip" }, "내부망"),
       liveOn(source) && h("span", { class: "chip" }, "실시간"),
+      renderOn(source) && h("span", { class: "chip" }, source.render.mode === "always" ? "브라우저로 읽기(항상)" : "브라우저로 읽기"),
       count("pending") > 0 && h("span", { class: "chip warn" }, `대기 ${num(count("pending"))}`),
       count("failed") > 0 && h("span", { class: "chip crit" }, `실패 ${num(count("failed"))}`),
       source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
       source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
     missing && callout("info", missing.map((text) => h("p", null, text))),
     isMailbox(source) && mailboxLine(source),
+    docItemsLine(source),
+    source.type === "outlook-live" && mailboxLine(source),
+    source.type === "outlook-live" && outlookLine(source),
     folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
       action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
   h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
@@ -1200,9 +1244,56 @@ function sourceCard(source) {
   menu,
   bundle && bundleBody(source, listing, count("pending")),
   source.type === "github" && repoSection(source),
-  source.type === "site" && liveSection(source));
+  source.type === "site" && liveSection(source),
+  source.type === "site" && renderSection(source));
   if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
   return element;
+}
+
+// --- 문서 속 그림과 표 (0.8.5) ------------------------------------------------------------------------
+
+// Read once for each sync of the project (the list is painted often); a failure only hides the lines.
+function loadDocItems() {
+  const { project } = app.state;
+  if (!project?.warehouse.exists) return;
+  const stamp = `${app.state.id} ${project.warehouse.synced_at}`;
+  if (docItems.stamp === stamp) return;
+  docItems = { stamp, data: null };
+  app.api(`${app.base()}/doc-items/counts`).then((got) => {
+    if (docItems.stamp !== stamp) return;
+    docItems.data = got.sources || {};
+    if (app.state.view === "sources") paintList();
+  }, () => {});
+}
+
+const docCountOf = (source) => (app.state.project?.warehouse.exists && docItems.data?.[source.name]) || null;
+
+// "그림 12 · 표 3" under a source; nothing when it has neither.
+function docItemsLine(source) {
+  const found = docCountOf(source);
+  if (!found || (!found.pictures && !found.tables)) return null;
+  return h("p", { class: "small muted num src-docitems", "data-key": `src-docitems-${source.name}` },
+    `문서 속 그림 ${num(found.pictures)} · 표 ${num(found.tables)}`);
+}
+
+// The way into the browser of every source, above the list.
+function docItemsBar() {
+  if (!app.state.project?.warehouse.exists || !docItems.data) return null;
+  const all = Object.values(docItems.data).reduce((sum, c) => ({ pictures: sum.pictures + (c.pictures || 0),
+    tables: sum.tables + (c.tables || 0) }), { pictures: 0, tables: 0 });
+  if (!all.pictures && !all.tables) return null;
+  return h("div", { class: "row src-docbar" },
+    h("span", { class: "small muted num grow" }, `문서 속 그림 ${num(all.pictures)}장 · 표 ${num(all.tables)}개`),
+    btn("문서 속 그림과 표", () => openCatalog(app, { source: "" }), { kind: "small", glyph: "image",
+      attrs: { "data-key": "src-docitems-open", "aria-haspopup": "dialog" } }));
+}
+
+// The sync result's 그림 N · 표 N. `tables` of a result is the count of data tables, so the tables inside
+// documents are read from `doc_tables` (or `doc_pictures`/`pictures` for the pictures) when the server sends them.
+function docItemsOf(stats) {
+  const pictures = stats.doc_pictures ?? stats.pictures;
+  if (pictures === undefined) return null;
+  return [`문서 속 그림 ${num(pictures)}`, stats.doc_tables !== undefined && `표 ${num(stats.doc_tables)}`].filter(Boolean).join(" · ");
 }
 
 // --- 실시간으로 읽기 (design-live-web §3, §10) --------------------------------------------------
@@ -1268,7 +1359,154 @@ function liveSection(source) {
     h("p", { class: "small muted", id: `live-help-${source.name}` }, on
       ? `질문할 때 지금 페이지를 읽습니다 · 동의 ${String(source.live_agreed).slice(0, 10)}`
       : "질문할 때 이 사이트의 지금 페이지를 읽습니다. 메뉴·공지처럼 자주 바뀌는 사이트에 켜세요."),
-    on && h("div", { class: "row" }, check, result));
+    on && h("div", { class: "row" }, check, result),
+    on && findingBox(source));
+}
+
+// 검색 주소 and how much one question may read (design-live-web §14): the person enters the site's own search
+// address; askdb fills {q} with the words of a question. The numbers say what reading more costs.
+const BUDGETS = [["live_pages", "쪽수", 20, 1, 100], ["live_requests", "요청 수", 40, 1, 200],
+  ["live_seconds", "시간(초)", 120, 10, 600], ["live_mb", "받는 양(MB)", 20, 1, 100]];
+
+// What the person typed and has not saved, by source: the list is drawn again while a sync or a poll runs.
+const findingDrafts = new Map();
+
+function findingBox(source) {
+  const id = (part) => `live-${part}-${source.name}`;
+  const draft = findingDrafts.get(source.name) || {};
+  const keep = (key) => (e) => { findingDrafts.set(source.name, { ...(findingDrafts.get(source.name) || {}), [key]: e.target.value }); };
+  const search = h("input", { type: "url", id: id("search"), "data-key": id("search"), value: draft.search ?? source.search ?? "", maxlength: "400",
+    spellcheck: "false", autocomplete: "off", placeholder: "https://사이트/search?q={q}", "aria-describedby": id("search-help"),
+    oninput: keep("search") });
+  const probe = h("input", { type: "text", id: id("probe"), "data-key": id("probe"), maxlength: "80", value: draft.probe ?? "",
+    placeholder: "시험할 검색어", "aria-label": "시험할 검색어", oninput: keep("probe") });
+  const tried = h("div", { class: "small muted live-result", role: "status", "aria-live": "polite", "data-key": id("search-result") });
+  const numbers = BUDGETS.map(([key, label, fallback, low, high]) => [key, h("input", { type: "number", id: id(key), "data-key": id(key),
+    inputmode: "numeric", min: String(low), max: String(high), step: "1", value: String(draft[key] ?? source[key] ?? fallback),
+    oninput: keep(key) }), label, low, high]);
+  const testButton = btn("검색 시험", async () => {
+    const base = app.base();
+    fill(tried, "검색하는 중…");
+    try {
+      await busy(testButton, async () => {
+        const got = await app.api(`${base}/sources/${encodeURIComponent(source.name)}/search-check`, "POST",
+          { search: search.value.trim(), query: probe.value });
+        fill(tried, got.ok
+          ? [h("p", null, `검색함 · ${got.url} · 결과 링크 ${num(got.count)}개`),
+            got.results.length > 0 && h("ul", null, got.results.map((r) => h("li", null, `${r.text || "(글 없음)"} · ${r.url}`)))]
+          : h("p", null, `검색하지 못함 · ${got.reason}${got.url ? ` · ${got.url}` : ""}`));
+      });
+    } catch (error) {
+      fill(tried, `검색하지 못함 · ${error.message || error}`);
+    }
+  }, { kind: "small", attrs: { "data-key": id("search-check") } });
+  const saveButton = btn("저장", async () => {
+    const body = { search: search.value.trim() || null };
+    for (const [key, input, label, low, high] of numbers) {
+      const value = Number.parseInt(input.value, 10);
+      if (!Number.isInteger(value) || value < low || value > high) { toast(`${label}는 ${low}에서 ${high} 사이로 적으세요.`); input.focus(); return; }
+      body[key] = value;
+    }
+    const base = app.base();
+    try {
+      await busy(saveButton, () => app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "PATCH", body));
+      findingDrafts.delete(source.name);
+      if (base === app.base()) await app.loadProject();
+      toast("실시간 읽기 설정을 저장했습니다.");
+      app.render();
+    } catch (error) {
+      toast(error.message || String(error), { ms: 8000 });
+    }
+  }, { kind: "small primary", attrs: { "data-key": id("save") } });
+  return h("details", { class: "live-finding", "data-key": id("finding") },
+    summary("페이지 찾기와 읽는 양", { "data-key": id("finding-sum") }),
+    h("div", { class: "stack" },
+      h("div", { class: "field" }, h("label", { for: id("search") }, "검색 주소 (선택)"), search,
+        h("p", { class: "help", id: id("search-help") }, "이 사이트의 검색 결과 주소에서 검색어 자리를 {q} 로 바꿔 적으세요. 등록한 주소 아래의 같은 사이트만 됩니다. "
+          + "질문할 때 AI가 고른 짧은 검색어가 이 주소로 사이트에 보내지고, 근거에 그대로 보입니다.")),
+      h("div", { class: "row" }, probe, testButton), tried,
+      h("p", { class: "help" }, "한 질문이 이 사이트에서 읽을 수 있는 양입니다. 많이 읽을수록 답이 늦어지고 사이트에 요청이 늘어납니다. "
+        + "AI에는 쪽마다 맞는 구절만 보내고, 한 답에 보내는 웹 글은 120,000자까지라 쪽수를 늘려도 AI 사용량은 그 안에서만 늘어납니다. 설정 › 실시간 웹의 상한을 넘지 않습니다."),
+      h("div", { class: "row wrap" }, numbers.map(([key, input, label, low, high]) => h("div", { class: "field" },
+        h("label", { for: id(key) }, label), input, h("p", { class: "help" }, `${num(low)}–${num(high)}`)))),
+      h("div", { class: "row" }, saveButton)));
+}
+
+// --- JavaScript로 그리는 페이지 읽기 (webrender.py) -----------------------------------------------
+
+// On only with the consent time recorded; a hand-edited entry without it reads as off.
+const renderOn = (source) => source.type === "site" && !!source.render && ["auto", "always"].includes(source.render.mode)
+  && !!source.render.agreed;
+function renderLines() {
+  return [
+    h("p", null, h("strong", null, "이 PC의 Edge·Chrome으로 페이지를 그려서 읽습니다.")),
+    h("ul", null,
+      h("li", null, "사이트의 스크립트가 이 PC의 브라우저 안에서 실행됩니다. 쿠키·로그인이 없는 임시 프로필을 쓰고, 끝나면 지웁니다."),
+      h("li", null, "브라우저가 사이트의 다른 호스트(CDN·API)에 접속할 수 있습니다. 이 사이트와 널리 쓰는 CDN, 직접 허용한 호스트만 됩니다. "
+        + "이 컴퓨터와 사내 주소에는 접속하지 못하게 막습니다(내부망으로 등록한 사이트 자신은 예외)."),
+      h("li", null, "robots.txt와 수집 범위는 그대로 지킵니다. 페이지마다 최대 20초, 한 번에 2개까지 그립니다. 읽기만 합니다(글 보내기·클릭·다운로드 없음).")),
+  ];
+}
+
+async function setRender(source, value) {
+  const base = app.base();
+  if (value && !renderOn(source)) {
+    const sure = await new Promise((resolve) => {
+      let answer = false;
+      const dialog = openDialog({ title: "JavaScript로 그리는 페이지 읽기", body: h("div", { class: "stack" }, renderLines()),
+        footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }),
+          h("button", { type: "submit", class: "btn primary", "data-key": "render-agree" }, "켜기")],
+        onSubmit: () => { answer = true; dialog.close(); }, onClose: () => resolve(answer) });
+    });
+    if (!sure) return false;
+  }
+  await app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "PATCH", { render: value ? { ...value, agreed: true } : null });
+  if (base === app.base()) await app.loadProject();
+  toast(value ? "브라우저로 그려 읽기 설정을 저장했습니다. 다음 동기화부터 적용됩니다." : "브라우저로 그려 읽기를 껐습니다.");
+  app.render();
+  return true;
+}
+
+function renderSection(source) {
+  const on = renderOn(source);
+  const now = source.render || {};
+  const toggle = switchControl({ label: "JavaScript로 그리는 페이지 읽기 (이 PC의 Edge/Chrome 사용)", checked: on,
+    key: `render-${source.name}`, describedby: `render-help-${source.name}`,
+    onchange: async (next, element) => {
+      if (!(await setRender(source, next ? { mode: now.mode || "auto", hosts: now.hosts || [], wait: now.wait || 5000 } : null))) {
+        element.setChecked(!next);
+      }
+    } });
+  const help = h("p", { class: "small muted", id: `render-help-${source.name}` }, on
+    ? `동의 ${String(now.agreed).slice(0, 10)} · 받은 HTML에 본문이 없으면 이 PC의 브라우저로 그려서 읽습니다.`
+    : "받은 HTML에 본문이 없는 페이지(React·Vue 문서, 대시보드)를 이 PC의 Edge·Chrome으로 그려서 읽습니다.");
+  if (!on) return h("div", { class: "src-extra live-box", "data-render": "off" }, toggle, help);
+  const mode = h("select", { id: `render-mode-${source.name}` },
+    h("option", { value: "auto" }, "자동 (본문이 없을 때만)"), h("option", { value: "always" }, "항상"));
+  mode.value = now.mode;
+  const hosts = text({ id: `render-hosts-${source.name}`, placeholder: "api.example.com, *.cdn.example.com" });
+  hosts.value = (now.hosts || []).join(", ");
+  const wait = h("input", { type: "number", min: "1", max: "20", value: String(Math.round((now.wait || 5000) / 1000)),
+    inputmode: "numeric", id: `render-wait-${source.name}` });
+  const status = h("p", { class: "small muted live-result", role: "status", "aria-live": "polite" });
+  const save = btn("저장", async () => {
+    const seconds = Number(wait.value);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 20) return fill(status, "기다리는 시간은 1~20초입니다.");
+    try {
+      await busy(save, () => setRender(source, { mode: mode.value, hosts: hosts.value.split(/[,\s]+/).filter(Boolean),
+        wait: seconds * 1000 }));
+    } catch (error) {
+      fill(status, error.message || String(error));
+    }
+    return undefined;
+  }, { kind: "small", attrs: { "data-key": `render-save-${source.name}` } });
+  return h("div", { class: "src-extra live-box", "data-render": "on" }, toggle, help,
+    h("details", null, summary("브라우저로 읽기 설정"), h("div", { class: "stack" },
+      h("div", { class: "field" }, h("label", { for: mode.id }, "언제"), mode),
+      h("div", { class: "field" }, h("label", { for: hosts.id }, "더 허용할 호스트"), hosts,
+        h("p", { class: "help" }, "페이지가 글을 받아 오는 다른 호스트(API 서버 등). 쉼표로 나눕니다. IP 주소·localhost 는 안 됩니다.")),
+      h("div", { class: "field" }, h("label", { for: wait.id }, "그리기를 기다리는 최대 시간(초)"), wait),
+      h("div", { class: "row" }, save, status))));
 }
 
 // 저장소 분석 of a GitHub source (repo.js keeps the section across repaints of the list).
@@ -1516,6 +1754,105 @@ function field(id, label, control, help) {
 const text = (attrs) => h("input", { type: "text", maxlength: "1000", autocomplete: "off", spellcheck: "false", ...attrs });
 const checkbox = () => h("input", { type: "checkbox", checked: true });
 
+// --- Outlook 앱에서 읽기 (outlook_live.py): folders, period and attachments of an 'outlook-live' source ---
+const OUTLOOK_PERIODS = [[3, "최근 3개월"], [6, "최근 6개월"], [12, "최근 12개월"], [24, "최근 2년"], [60, "최근 5년"]];
+
+// The controls of the settings. `ask()`: the body of POST /sources/outlook-live/folders (asking runs
+// the read-only script once). `entry`: the source's settings when it exists. Returns { element, load, values }.
+function outlookOptions(ask, entry = {}) {
+  const tree = h("div", { class: "stack", "data-key": "outlook-folders", "aria-live": "polite" },
+    h("p", { class: "help" }, "고르지 않으면 받은 편지함(하위 폴더 포함)과 보낸 편지함을 읽습니다."));
+  const period = h("select", { id: "outlook-period", "data-key": "outlook-period" },
+    OUTLOOK_PERIODS.map(([months, words]) => h("option", { value: String(months) }, words)),
+    h("option", { value: "since" }, "이 날짜부터"));
+  if (entry.months && !OUTLOOK_PERIODS.some(([months]) => months === entry.months)) {
+    period.append(h("option", { value: String(entry.months) }, `최근 ${num(entry.months)}개월`));
+  }
+  period.value = entry.since ? "since" : String(entry.months || 12);
+  const since = h("input", { type: "date", "data-key": "outlook-since", "aria-label": "이 날짜부터" });
+  since.value = entry.since || "";
+  since.hidden = period.value !== "since";
+  period.addEventListener("change", () => { since.hidden = period.value !== "since"; });
+  const attach = h("input", { type: "checkbox", "data-key": "outlook-attachments" });
+  attach.checked = entry.attachments === true;
+  let rows = null, touched = false;
+  const load = async () => {
+    fill(tree, h("p", { class: "help" }, "Outlook에서 폴더 목록을 받는 중입니다. Outlook 보안 확인 창이 뜨면 답하세요."));
+    try {
+      const found = await app.api(`${app.base()}/sources/outlook-live/folders`, "POST", ask());
+      touched = false;
+      rows = found.folders.filter((f) => !f.top).map((f) => {
+        const box = h("input", { type: "checkbox", "data-key": "outlook-folder", "data-id": f.id, disabled: !f.mail || f.blocked });
+        box.checked = !!f.selected;
+        box.addEventListener("change", () => { touched = true; });
+        const depth = Math.min(5, f.path.split("/").length - 1);
+        return { f, box, label: h("label", { class: `check mail-folder depth-${depth}` }, box, h("span", null, f.name),
+          h("span", { class: "muted num" }, `${num(f.count)}통`), f.blocked ? h("span", { class: "chip" }, "읽지 않음") : null) };
+      });
+      fill(tree, h("fieldset", { class: "mail-folders" }, h("legend", null, "읽을 폴더"), rows.map((row) => row.label)),
+        h("p", { class: "help" }, "처음에는 받은 편지함(하위 폴더 포함)과 보낸 편지함이 골라져 있습니다. 지운 편지함과 정크 메일은 읽지 않습니다."),
+        (found.notes || []).map((note) => h("p", { class: "small muted" }, note)));
+    } catch (error) {
+      rows = null;
+      fill(tree, callout("warn", h("p", { class: "message" }, error.message || String(error))));
+    }
+  };
+  const values = () => {
+    const out = { attachments: attach.checked };
+    if (period.value === "since") {
+      if (!since.value) throw Object.assign(new Error("읽기 시작할 날짜를 고르세요."), { control: since });
+      Object.assign(out, { since: since.value, months: null });
+    } else Object.assign(out, { months: Number(period.value), since: null });
+    if (rows && touched) {
+      const ids = rows.filter((row) => row.box.checked && !row.box.disabled).map((row) => row.f.id);
+      if (!ids.length) throw Object.assign(new Error("읽을 폴더를 하나 이상 고르세요."), { control: tree });
+      out.folders = ids;
+    }
+    return out;
+  };
+  const element = h("div", { class: "stack" }, tree,
+    h("div", { class: "field" }, h("label", { for: "outlook-period" }, "기간"), period, since,
+      h("p", { class: "help" }, "받은 날짜가 이 기간 안인 메일만 읽습니다.")),
+    h("label", { class: "check" }, attach, h("span", null, "첨부 내용도 읽기 (PDF·한글·Word·PowerPoint·텍스트, 한 개 10MB까지)")),
+    h("p", { class: "help" }, "끄면 첨부는 이름과 크기만 적습니다. 켜면 첨부를 Outlook에서 받아 이 컴퓨터에서 글자만 뽑습니다."));
+  return { element, load, values };
+}
+
+const outlookWords = (source) => [Array.isArray(source.folders) ? `폴더 ${num(source.folders.length)}개` : "받은 편지함·보낸 편지함",
+  source.since ? `${source.since}부터` : `최근 ${num(source.months || 12)}개월`, source.attachments === true && "첨부 내용 포함"]
+  .filter(Boolean).join(" · ");
+
+function outlookLine(source) {
+  return h("p", { class: "small muted" }, `읽는 범위: ${outlookWords(source)} `,
+    btn("폴더·기간 바꾸기", () => editOutlook(source), { kind: "small quiet", attrs: { "data-key": `outlook-scope-${source.name}` } }));
+}
+
+// The settings of an added source: the same controls, the folders asked of Outlook again.
+function editOutlook(source) {
+  const base = app.base();
+  const options = outlookOptions(() => ({ name: source.name }), source);
+  const save = btn("저장", async () => {
+    let values;
+    try {
+      values = options.values();
+    } catch (error) {
+      return dialog.setError(error);
+    }
+    try {
+      await busy(save, () => app.api(`${base}/sources/${encodeURIComponent(source.name)}/outlook-live`, "POST", values));
+    } catch (error) {
+      return dialog.setError(error);
+    }
+    dialog.close();
+    toast("읽는 범위를 바꿨습니다. 다음 동기화에 반영됩니다.");
+    if (base === app.base()) await app.loadProject();
+    app.render();
+  }, { kind: "primary", attrs: { "data-key": "outlook-scope-save" } });
+  const dialog = openDialog({ title: "Outlook에서 읽을 폴더와 기간", body: options.element, footer: save, wide: true });
+  options.load();
+}
+// --- end Outlook 앱에서 읽기 ---
+
 export function openAdd() {
   if (!app.state.project || document.getElementById("dlg").open) return;
   const base = app.base();
@@ -1555,18 +1892,46 @@ export function openAdd() {
     h("p", { class: "help" }, "질문할 때 이 사이트의 지금 페이지를 읽습니다. 메뉴·공지처럼 자주 바뀌는 사이트에 켜세요."), sureRow);
   const gate = () => {
     sureRow.hidden = !liveBox.checked;
-    add.disabled = kind === "site" && liveBox.checked && !liveSure.checked;
+    add.disabled = (kind === "site" && liveBox.checked && !liveSure.checked) || (kind === "outlook-live" && !outlookSure.checked);
   };
   liveBox.addEventListener("change", () => { liveSure.checked = false; gate(); });
   liveSure.addEventListener("change", gate);
+  // JavaScript로 그리는 페이지 읽기: off by default; checking it next to its consent text is the consent.
+  const renderBox = checkbox();
+  renderBox.checked = false;
+  const renderConsent = h("div", { class: "field live-consent", hidden: true },
+    h("div", { class: "callout info" }, h("div", { class: "body" }, renderLines())));
+  const renderRow = h("div", { class: "field" }, h("label", { class: "check" }, renderBox,
+    h("span", null, "JavaScript로 그리는 페이지 읽기 (이 PC의 Edge/Chrome 사용)")),
+  h("p", { class: "help" }, "받은 HTML에 본문이 없을 때만 이 PC의 브라우저로 그려서 읽습니다."), renderConsent);
+  renderBox.addEventListener("change", () => { renderConsent.hidden = !renderBox.checked; });
+  // Shown when the check found an empty JavaScript page: one click turns the above on and checks again.
+  const jsNote = h("div", { "data-key": "add-js-note", "aria-live": "polite" });
+  const offerRender = (error) => {
+    const reply = error.reply || {};
+    fill(jsNote, callout("info", [
+      h("p", null, h("strong", null, "이 주소는 페이지를 JavaScript로 그립니다.")),
+      h("p", null, reply.consent || ""),
+      reply.browser ? h("p", { class: "small muted" }, `이 PC의 브라우저: ${reply.browser}`)
+        : h("p", { class: "message" }, reply.browser_missing || "이 PC에서 Edge·Chrome을 찾지 못했습니다.")], {
+      action: reply.browser && btn("이 PC의 브라우저로 읽어 보기", () => {
+        renderBox.checked = true;
+        renderConsent.hidden = false;
+        fill(jsNote);
+        submit().catch((e) => app.fail(e));
+      }, { kind: "small", attrs: { "data-key": "add-render-try" } }) }));
+    jsNote.scrollIntoView({ block: "nearest" });
+    jsNote.querySelector("[data-key=add-render-try]")?.focus();
+  };
   const pick = upload.picker({ onError: (error) => dialog?.setError(error) });
   // A path to an Outlook data file: its size and the time of a first sync, before it is added.
   const mailboxNote = h("div", { "data-key": "add-mailbox", "aria-live": "polite" });
-  let mailboxAsked = "";
+  let mailboxAsked = "", mailboxPick = null;
   const checkMailbox = async () => {
     const value = folder.value.trim().replace(/^["']+|["']+$/g, "").trim();
     if (!/\.(pst|ost)$/i.test(value)) {
       mailboxAsked = "";
+      mailboxPick = null;
       fill(mailboxNote);
       return;
     }
@@ -1581,14 +1946,39 @@ export function openAdd() {
         h("p", { class: "num" }, `Outlook 데이터 파일 · ${upload.bytes(found.size)} · 첫 동기화 예상 ${num(low)}~${num(high)}분`),
         h("p", null, "큰 파일의 첫 동기화는 오래 걸립니다. 그동안 다른 자료의 동기화도 함께 기다립니다. 다음부터는 바뀐 메일만 읽어 빠릅니다."),
         h("p", null, "메일 본문과 보낸·받는 사람, 날짜를 읽습니다. 첨부는 이름과 크기만 적고 내용은 읽지 않습니다. 일정·연락처·작업은 읽지 않습니다."),
-        found.problem && h("p", { class: "message" }, found.problem)]));
+        found.problem && h("p", { class: "message" }, found.problem),
+        found.problem && detailBox(found.detail, "add-mailbox-detail"),
+        found.scan_problem && h("p", { class: "small" }, `폴더 목록을 읽지 못해 폴더와 기간은 나중에 고를 수 있습니다: ${found.scan_problem}`)]));
+      mailboxPick = found.folders ? mailPicker(found, { key: "add-mail" }) : null;
+      if (mailboxPick) {
+        mailboxNote.append(found.big ? mailboxPick.element
+          : h("details", { class: "mail-more" }, summary("읽을 폴더와 기간 고르기 (고르지 않으면 파일 전체)"), mailboxPick.element));
+      }
     } catch (error) {
       if (mailboxAsked === value) fill(mailboxNote, callout("warn", h("p", { class: "message" }, error.message || String(error))));
     }
   };
   folder.addEventListener("change", () => { checkMailbox(); });
   folder.addEventListener("blur", () => { checkMailbox(); });
+  // Outlook 앱에서 읽기 (experimental): 추가 waits for the consent box.
+  const outlookStore = text({ placeholder: "비워 두면 모든 저장소" });
+  const outlookSure = checkbox();
+  outlookSure.checked = false;
+  outlookSure.setAttribute("data-key", "add-outlook-consent");
+  outlookSure.addEventListener("change", () => { gate(); outlookAsk.disabled = !outlookSure.checked; });
+  const outlook = outlookOptions(() => ({ consent: true, store: outlookStore.value.trim() }));
+  const outlookAsk = btn("Outlook에서 폴더 불러오기", () => outlook.load(), { kind: "small", attrs: { "data-key": "add-outlook-folders" } });
+  outlookAsk.disabled = true;
   const panels = {
+    "outlook-live": h("div", { class: "stack", "data-type-panel": "outlook-live", hidden: true },
+      callout("warn", [
+        h("p", null, "실험적 기능입니다. Windows에서 클래식 Outlook이 실행 중일 때만 읽습니다. 새 Outlook은 지원하지 않습니다."),
+        h("p", null, "Outlook에 연결해 고른 폴더의 메일 본문과 보낸·받는 사람, 날짜, 첨부 이름을 읽습니다(첨부 내용은 켰을 때만). 아무것도 보내거나 지우거나 바꾸지 않고, 지운 편지함과 정크 메일은 읽지 않습니다."),
+        h("p", null, "읽는 동안 Outlook 보안 확인 창이 뜰 수 있습니다. 허용해야 읽습니다. 처음에는 오래 걸리고, Outlook이 느려지지 않게 조금씩 나눠 읽습니다. 다음부터는 바뀐 메일만 읽습니다.")],
+        { head: "Outlook 앱에서 읽기 (실험적)" }),
+      field("add-outlook-store", "Outlook 저장소 이름 (선택)", outlookStore, "Outlook 왼쪽 폴더 목록 맨 위의 이름(메일 주소나 데이터 파일 이름)입니다."),
+      h("label", { class: "check" }, outlookSure, h("span", null, "위 내용을 확인했고 Outlook에서 메일을 읽는 데 동의합니다")),
+      h("div", null, outlookAsk), outlook.element),
     folder: h("div", { class: "stack", "data-type-panel": "folder" }, pathField({ input: folder, key: "add-folder", kind: "either",
       label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, title: "읽을 폴더 선택",
       help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. Outlook 메일은 .pst/.ost 파일을 고릅니다(복사하지 않고 그 자리에서 읽음)." }).node,
@@ -1596,8 +1986,9 @@ export function openAdd() {
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
       field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
-      field("add-url", "주소", address, "같은 사이트의 하위 페이지만 수집합니다. 로그인이 필요한 사이트와 JavaScript로 그리는 화면은 지원하지 않습니다."),
-      field("add-scope", "범위", scope), field("add-pages", "최대 페이지 수", pages), verify("site"), proxyRow, liveRow),
+      field("add-url", "주소", address, "같은 사이트의 하위 페이지만 수집합니다. 로그인이 필요한 사이트는 지원하지 않습니다. "
+        + ".html 로 끝나지 않는 주소(/guide/, .php, .aspx, #!/ 화면)도 됩니다."),
+      field("add-scope", "범위", scope), field("add-pages", "최대 페이지 수", pages), verify("site"), proxyRow, liveRow, renderRow, jsNote),
     files: h("div", { class: "stack", "data-type-panel": "files", hidden: true }, pick.node,
       upload.missingFormats(app.state.status)
         && callout("info", upload.missingFormats(app.state.status).map((text) => h("p", null, text)))),
@@ -1635,7 +2026,8 @@ export function openAdd() {
   const KIND_ROWS = [["folder", "폴더", "src", "이 컴퓨터나 공유 폴더의 문서와 표, Outlook 메일 파일(.pst/.ost)을 읽습니다."],
     ["github", "GitHub 저장소", "git", "저장소의 코드와 문서를 가져옵니다."],
     ["site", "웹사이트", "globe", "주소 아래의 페이지를 수집합니다."],
-    ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."]];
+    ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."],
+    ["outlook-live", "Outlook 앱에서 읽기 (실험적)", "mail", "Windows에서 실행 중인 클래식 Outlook의 메일을 읽습니다."]];
   const kindList = h("div", { class: "kindlist", role: "group", "aria-label": "자료 종류" },
     KIND_ROWS.map(([value, label, glyph, line], i) => h("button", { type: "button", class: "kindrow", "data-key": `add-kind-${value}`,
       autofocus: i === 0, onclick: () => step(value) },
@@ -1644,7 +2036,7 @@ export function openAdd() {
     btn("종류", () => step(null), { kind: "quiet small", glyph: "left", attrs: { "data-key": "add-back", "aria-label": "종류 다시 고르기" } }),
     h("b", { class: "kindname" }));
   const form = h("div", { class: "stack", hidden: true }, kindHead, panels.folder, panels.github, panels.site, panels.files,
-    nameField, categoryRow, nameRow, filterBox);
+    panels["outlook-live"], nameField, categoryRow, nameRow, filterBox);
   const step = (value) => {
     const picking = value === null;
     kindList.hidden = !picking;
@@ -1665,7 +2057,7 @@ export function openAdd() {
     kind = value;
     for (const [key, panel] of Object.entries(panels)) panel.hidden = key !== kind;
     includeRow.hidden = kind === "site";
-    filterBox.hidden = kind === "files";
+    filterBox.hidden = kind === "files" || kind === "outlook-live";
     nameField.querySelector(".help").textContent = kind === "files" ? "비워 두면 올린 폴더의 이름을 씁니다."
       : "비워 두면 폴더·저장소·사이트 이름을 씁니다.";
     exclude.placeholder = kind === "site" ? "blog/*" : "backups/*";
@@ -1685,7 +2077,14 @@ export function openAdd() {
     for (const control of [folder, repo, address, pages, categoryName]) control.removeAttribute("aria-invalid");
     dialog.setError(null);
     let body = { type: kind, name: name.value.trim() }, files = null;
-    if (kind === "files") {
+    if (kind === "outlook-live") {
+      if (!outlookSure.checked) return wrong(outlookSure, "Outlook 앱에서 읽기의 안내를 확인하고 동의하세요.");
+      try {
+        Object.assign(body, { store: outlookStore.value.trim(), consent: true }, outlook.values());
+      } catch (error) {
+        return error.control ? wrong(error.control, error.message) : dialog.setError(error);
+      }
+    } else if (kind === "files") {
       try {
         files = pick.collect();
       } catch (error) {
@@ -1700,12 +2099,18 @@ export function openAdd() {
       if (!value) return wrong(target(), { folder: "폴더 경로를 입력하세요.", github: "저장소를 입력하세요.", site: "주소를 입력하세요." }[kind]);
       const split = (s) => s.split(",").map((p) => p.trim()).filter(Boolean);
       Object.assign(body, { target: value, exclude: split(exclude.value), verify: kind === "folder" ? true : checks[kind].checked });
+      // A big data file always says what to read; a small one only when something was picked.
+      if (kind === "folder" && mailboxPick && mailboxAsked === value && (mailboxNote.querySelector("[data-key=add-mail-pick]"))) {
+        const big = !mailboxNote.querySelector("details.mail-more");
+        if (big || mailboxPick.dirty()) Object.assign(body, { mail_scope: mailboxPick.scope(), mail_copy: mailboxPick.copy() });
+      }
       if (kind === "site") {
         body.proxy = useProxy.checked;
         if (liveBox.checked) {
           if (!liveSure.checked) return wrong(liveSure, "실시간으로 읽기의 안내를 확인했는지 체크하세요.");
           Object.assign(body, { live: true, agreed: true });
         }
+        if (renderBox.checked) body.render = { mode: "auto", agreed: true };
         body.max_pages = scope.value === "page" ? 1 : Number(pages.value);
         if (!Number.isInteger(body.max_pages) || body.max_pages < 1 || body.max_pages > 500) {
           return wrong(pages, "최대 페이지 수는 1에서 500 사이의 정수입니다.");
@@ -1729,6 +2134,7 @@ export function openAdd() {
     } catch (error) {
       add.textContent = "추가";
       dialog.setError(error);
+      if (error.code === "js_only") offerRender(error);
       return target()?.setAttribute("aria-invalid", "true");
     }
     dialog.close();

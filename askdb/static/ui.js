@@ -426,6 +426,30 @@ export function confirmDialog({ title, text, ok, danger }) {
 
 export const num = (value) => value.toLocaleString("ko-KR", { maximumFractionDigits: 10 });
 
+// 12,345 -> "1.2만", 980 -> "980", 1,000,000 -> "100만", 1,048,576 -> "104.9만", 250,000,000 -> "2.5억".
+export function koreanCount(value) {
+  const n = Math.max(0, Math.round(Number(value) || 0));
+  const unit = (size, word) => `${num(Math.round((n / size) * 10) / 10)}${word}`;
+  if (n >= 1e8) return unit(1e8, "억");
+  if (n >= 1e4) return unit(1e4, "만");
+  return num(n);
+}
+
+// A model's context window (the server's W: tokens, source, label, note, confidence): "20만 토큰" and where it came from.
+export const UNKNOWN_WINDOW = "알 수 없음 — 직접 입력할 수 있습니다";
+export const windowTokens = (w) => (w?.tokens > 0 ? `${koreanCount(w.tokens)} 토큰` : "");
+export function windowSource(w) {
+  if (!w) return "";
+  if (w.source === "hint") return /사용자 확인/.test(`${w.confidence || ""} ${w.label || ""}`) ? "사용자 확인" : "추정 · 내장 힌트";
+  return w.label || "";
+}
+export function windowChip(w, prefix = "") {
+  if (!(w?.tokens > 0)) return null;
+  const said = [windowSource(w), w.note].filter(Boolean).join(" · ");
+  return h("span", { class: `chip win-chip win-${w.source || "unknown"}`, title: said || null,
+    "aria-label": `${prefix}${windowTokens(w)}${said ? ` (${said})` : ""}` }, `${prefix}${windowTokens(w)}`);
+}
+
 export const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB`
   : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`);
 
@@ -503,29 +527,52 @@ export const tableButtons = (result, name, key, excel = null) => [
     { kind: "quiet small", glyph: "down", attrs: { "data-key": `${key}-xlsx` } }),
 ];
 
-function tableOf(result, rows) {
-  const numeric = result.columns.map((_, i) => result.rows.some((row) => typeof row[i] === "number")
-    && result.rows.every((row) => row[i] === null || typeof row[i] === "number"));
+const numericColumns = (result) => result.columns.map((_, i) => result.rows.some((row) => typeof row[i] === "number")
+  && result.rows.every((row) => row[i] === null || typeof row[i] === "number"));
+const rowNode = (row, numeric) => h("tr", null, row.map((v, i) =>
+  h("td", { class: numeric[i] ? "n" : typeof v === "string" && v.length > 32 ? "wrap" : null },
+    v === null || v === undefined ? h("span", { class: "null" }, "–") : cellText(v))));
+
+function tableOf(result, rows, numeric = numericColumns(result)) {
   return h("table", null,
     h("thead", null, h("tr", null, result.columns.map((c, i) => h("th", { class: numeric[i] ? "n" : null, scope: "col" }, c)))),
-    h("tbody", null, rows.map((row) => h("tr", null, row.map((v, i) =>
-      h("td", { class: numeric[i] ? "n" : typeof v === "string" && v.length > 32 ? "wrap" : null },
-        v === null || v === undefined ? h("span", { class: "null" }, "–") : cellText(v)))))));
+    h("tbody", null, rows.map((row) => rowNode(row, numeric))));
 }
+
+const ROW_STEP = 500;  // rows drawn per task when every row of a long table is shown
+const later = (work) => (typeof requestIdleCallback === "function" ? requestIdleCallback(work, { timeout: 200 })
+  : setTimeout(work, 0));
 
 // `first`: show that many rows, with a button for the rest. `card: false`: no card (a table in an answer);
 // `caption`: the line above it ("표 1. …"); `actions`: nodes at the right of the foot (tableButtons(...)).
 export function dataTable(result, { label, first, key, footer = true, card = true, caption, actions } = {}) {
   const box = h("div", { class: card ? "card tablecard" : "tablecard" });
-  let all = false;
-  const paint = () => {
+  let all = false, drawing = 0;
+  // `now`: every row at once (paper); otherwise a long table gets its rows in steps of ROW_STEP, all of them.
+  const paint = (now = false) => {
     const short = first && !all && result.rows.length > first;
     const count = result.truncated ? `${num(result.rows.length)}행까지만 표시합니다` : `${num(result.rows.length)}행`;
     const more = first && result.rows.length > first;
+    const rows = short ? result.rows.slice(0, first) : result.rows;
+    const numeric = numericColumns(result);
+    const stepped = !now && rows.length > ROW_STEP;
+    const table = tableOf(result, stepped ? rows.slice(0, ROW_STEP) : rows, numeric);
+    const run = ++drawing;
+    if (stepped) {
+      const body = table.tBodies[0];
+      let at = ROW_STEP;
+      const step = () => {
+        if (run !== drawing) return;  // folded or drawn again meanwhile
+        body.append(...rows.slice(at, at + ROW_STEP).map((row) => rowNode(row, numeric)));
+        at += ROW_STEP;
+        if (at < rows.length) later(step);
+      };
+      later(step);
+    }
     fill(box,
       caption && h("div", { class: "tablecap" }, caption),
       h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": label || "결과 표", "data-scroll": key },
-        tableOf(result, short ? result.rows.slice(0, first) : result.rows)),
+        table),
       (footer || more || actions) && h("div", { class: "tablefoot" }, h("span", null, count),
         (more || actions) && h("div", { class: "tablefoot-actions" },
           more && btn(short ? `전체 ${num(result.rows.length)}행 보기` : "접기",
@@ -535,9 +582,12 @@ export function dataTable(result, { label, first, key, footer = true, card = tru
   paint();
   // Paper has every row: shows all of them and gives back how to fold them again.
   box.unfold = () => {
-    if (all || !first || result.rows.length <= first) return () => {};
+    if (all || !first || result.rows.length <= first) {
+      if (result.rows.length > ROW_STEP) paint(true);  // rows still coming in steps are all on paper
+      return () => {};
+    }
     all = true;
-    paint();
+    paint(true);
     return () => { all = false; paint(); };
   };
   return box;

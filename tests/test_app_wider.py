@@ -224,7 +224,7 @@ def test_a_shim_is_started_without_cmd_end_to_end(claude, tmp_path, monkeypatch,
 
 # --- what the real program announces -------------------------------------------------------------------
 
-REAL_INIT = {"type": "system", "subtype": "init", "tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web"],
+REAL_INIT = {"type": "system", "subtype": "init", "tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many", "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap"],
              "mcp_servers": [{"name": "askdb", "status": "connected", "source": "dynamic"}],
              "model": "claude-opus-5-5", "permissionMode": "dontAsk", "slash_commands": [], "apiKeySource": "none",
              "agents": ["claude", "Explore"], "skills": [],

@@ -29,6 +29,7 @@ LIST_BYTES = 200_000_000  # bytes unpacked from one file while listing its pictu
 LIST_MEMBERS = 10_000  # members read from one file while listing its pictures
 HWPX_BINDATA = 2_000  # BinData entries of one HWPX file
 TOOL_TIMEOUT = 60
+JPEG_QUALITY = 80  # a picture sent to a model (shrink)
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 ZIPPED = {".emz": "emf", ".wmz": "wmf"}
 
@@ -319,7 +320,8 @@ EXT = {"png": ".png", "jpg": ".jpg", "gif": ".gif", "webp": ".webp", "bmp": ".bm
        "emf": ".emf", "wmf": ".wmf"}
 
 # The pixel script: constant, no double quote, jobs as JSON on stdin, one JSON line a job. Ops:
-#   convert {src,dst,crop:[x,y,w,h]|null,max:int}  a file in a format Windows decodes -> PNG (cropped, or shrunk)
+#   convert {src,dst,crop:[x,y,w,h]|null,max:int,jpeg:bool}  a file Windows decodes -> PNG, or JPEG (unverified
+#                                                            on Windows; shrink falls back to PNG), cropped or shrunk
 #   gdi {src,dst}                                    an EMF/WMF -> PNG through System.Drawing
 #   pdf {src,dst,page,width}                         a page (0-based) of a PDF -> PNG through Windows.Data.Pdf
 PIXEL_SCRIPT = r"""$ErrorActionPreference = 'Stop'
@@ -338,9 +340,11 @@ $asAction = ($ext.GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.Get
 function Await($op, $type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $null = $task.Wait(-1); $task.Result }
 function AwaitAction($op) { $task = $asAction.Invoke($null, @($op)); $null = $task.Wait(-1) }
 function Say($value) { [Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $value)) }
-function SavePng($bitmap, $dst) {
+function SavePng($bitmap, $dst, $jpeg) {
   $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-  $enc = Await ([Windows.Graphics.Imaging.BitmapEncoder]::CreateAsync([Windows.Graphics.Imaging.BitmapEncoder]::PngEncoderId, $mem)) ([Windows.Graphics.Imaging.BitmapEncoder])
+  $id = [Windows.Graphics.Imaging.BitmapEncoder]::PngEncoderId
+  if ($jpeg) { $id = [Windows.Graphics.Imaging.BitmapEncoder]::JpegEncoderId; $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore) }
+  $enc = Await ([Windows.Graphics.Imaging.BitmapEncoder]::CreateAsync($id, $mem)) ([Windows.Graphics.Imaging.BitmapEncoder])
   $enc.SetSoftwareBitmap($bitmap)
   AwaitAction ($enc.FlushAsync())
   $mem.Seek(0)
@@ -373,7 +377,7 @@ foreach ($job in $jobs) {
           }
         }
         $bitmap = Await ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $tf, [Windows.Graphics.Imaging.ExifOrientationMode]::IgnoreExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
-        SavePng $bitmap $job.dst
+        SavePng $bitmap $job.dst ($job.jpeg -eq $true)
       } finally { $stream.Dispose() }
     } elseif ($job.op -eq 'gdi') {
       $img = [System.Drawing.Image]::FromFile($job.src)
@@ -448,20 +452,20 @@ def too_many_pixels(data: bytes) -> bool:
     return bool(known and known.width and known.height and known.width * known.height > MAX_PIXELS)
 
 
-def _convert(data: bytes, fmt: str, crop_box, max_side: int, tmp: Path | None) -> bytes | None:
+def _convert(data: bytes, fmt: str, crop_box, max_side: int, tmp: Path | None, out: str = "png") -> bytes | None:
     kind = backend()
     if kind is None or too_many_pixels(data):
         return None
     with _Work(tmp) as work:
-        src, dst = work / f"in{EXT.get(fmt, '.bin')}", work / "out.png"
+        src, dst = work / f"in{EXT.get(fmt, '.bin')}", work / ("out.jpg" if out == "jpeg" else "out.png")
         src.write_bytes(data)
         if kind == "windows":
             job = {"op": "convert", "src": str(src), "dst": str(dst),
-                   "crop": list(crop_box) if crop_box else None, "max": max_side or 0}
+                   "crop": list(crop_box) if crop_box else None, "max": max_side or 0, "jpeg": out == "jpeg"}
             if not _windows([job], tmp)[0]:
                 return None
         else:
-            argv = ["sips", "-s", "format", "png"]
+            argv = ["sips", "-s", "format", out] + (["-s", "formatOptions", str(JPEG_QUALITY)] if out == "jpeg" else [])
             if crop_box:
                 x, y, w, h = crop_box
                 argv += ["-c", str(h), str(w), "--cropOffset", str(y), str(x)]
@@ -470,10 +474,10 @@ def _convert(data: bytes, fmt: str, crop_box, max_side: int, tmp: Path | None) -
             if not _run(argv + [str(src), "--out", str(dst)]):
                 return None
         try:
-            out = dst.read_bytes()
+            got = dst.read_bytes()
         except OSError:
             return None
-    return out if out.startswith(PNG_SIG) else None
+    return got if got.startswith(b"\xff\xd8" if out == "jpeg" else PNG_SIG) else None
 
 
 def crop(data: bytes, box: tuple[int, int, int, int], tmp: Path | None = None) -> bytes | None:
@@ -499,6 +503,90 @@ def scale(data: bytes, max_side: int, tmp: Path | None = None) -> bytes | None:
     if known.width and known.height and max(known.width, known.height) <= max_side and known.format == "png":
         return data
     return _convert(data, known.format, None, max_side, tmp)
+
+
+def _pil():
+    """Pillow's Image module when it is there (it is not part of the app: never required)."""
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001
+        return None
+    return Image
+
+
+def _pil_shrink(data: bytes, max_side: int, jpeg: bool) -> bytes | None:
+    import io
+
+    image_mod = _pil()
+    if image_mod is None:
+        return None
+    try:
+        with image_mod.open(io.BytesIO(data)) as im:
+            if im.width * im.height > MAX_PIXELS:
+                return None
+            if im.format == "JPEG":
+                im.draft("RGB", (max_side, max_side))
+            im = im.copy()
+            im.thumbnail((max_side, max_side))  # never larger; the aspect kept
+            out = io.BytesIO()
+            has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+            if jpeg and not has_alpha:
+                im.convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY, optimize=True)  # no EXIF is written
+                return out.getvalue()
+            im.save(out, "PNG", optimize=True)
+            png = out.getvalue()
+            if not has_alpha and len(png) > 400_000:  # a big PNG (a photo inside a PNG): JPEG when much smaller
+                other = io.BytesIO()
+                im.convert("RGB").save(other, "JPEG", quality=JPEG_QUALITY + 5, optimize=True)
+                if len(other.getvalue()) < 0.6 * len(png):
+                    return other.getvalue()
+            return png
+    except Exception:  # noqa: BLE001 (a picture Pillow cannot open goes the OS way)
+        return None
+
+
+def shrink(data: bytes, max_side: int, tmp: Path | None = None, jpeg: bool = False) -> bytes | None:
+    """The picture with its longer side at most `max_side` (never made larger), for sending to a model: JPEG
+    quality JPEG_QUALITY when `jpeg` (a photo-like source), else PNG. Pillow in this process when it is there,
+    else the OS tool (sips on a Mac; on Windows the pixel script, whose JPEG encoder is unverified there and
+    falls back to PNG). None when nothing here can."""
+    known = sniff(data)
+    if not known or too_many_pixels(data):
+        return None
+    if known.width and known.height and max(known.width, known.height) <= max_side and not jpeg and known.format == "png":
+        return data
+    out = _pil_shrink(data, max_side, jpeg)
+    if out is not None:
+        return out
+    if jpeg:
+        out = _convert(data, known.format, None, max_side, tmp, out="jpeg")
+        if out is not None:
+            return out
+    return _convert(data, known.format, None, max_side, tmp)
+
+
+def strip_jpeg_meta(data: bytes) -> bytes:
+    """A JPEG without its APP1..APP13 and APP15 segments (EXIF, XMP, IPTC, thumbnails) and comments; the
+    picture itself is not touched. Anything that does not parse is returned as it is."""
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    out, at = [data[:2]], 2
+    try:
+        while at + 4 <= len(data):
+            if data[at] != 0xFF:
+                return data
+            marker = data[at + 1]
+            if marker == 0xDA:  # start of scan: the rest is the picture
+                out.append(data[at:])
+                return b"".join(out)
+            length = struct.unpack(">H", data[at + 2:at + 4])[0]
+            segment = data[at:at + 2 + length]
+            if not (0xE1 <= marker <= 0xED or marker in (0xEF, 0xFE)):
+                out.append(segment)
+            at += 2 + length
+    except struct.error:
+        return data
+    return data
 
 
 def to_png(data: bytes, tmp: Path | None = None) -> bytes | None:

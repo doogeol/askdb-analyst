@@ -33,7 +33,7 @@ import anthropic
 import duckdb
 
 from . import scoped, timing
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, direct, extract, netconf, osdep, shellfind, textmode, vault, winshim
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, netconf, osdep, shellfind, textmode, vault, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
@@ -46,8 +46,9 @@ DEFAULT_MODEL_LABEL = "기본 모델"
 MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")
 EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # an OpenCode variant id
 KEEP_PROOFS = 500  # one per model, and every listed model may be tested at once
-KEEP_OUTPUT, CAPTURE_OUTPUT, MAX_LINE = 16_000, 256_000, 16_000_000
-MAX_TEXT_REPLY = 2_000_000  # characters of what a model writes in one run: far past every page limit
+KEEP_OUTPUT, CAPTURE_OUTPUT, MAX_LINE = 16_000, 256_000, 64_000_000  # MAX_LINE: one output line (0.9: was 16 MB)
+# Characters of what a model writes in one run: a memory ceiling, not a length cap (0.9 longctx: was 2,000,000).
+MAX_TEXT_REPLY = 50_000_000
 
 NO_CREDENTIALS = "Claude API 인증이 없습니다. `ant auth login` 또는 ANTHROPIC_API_KEY 를 설정한 뒤 다시 시작하세요."
 NOT_FOUND = ("{label}를 찾지 못했습니다. 터미널에서 {name} --version 이 되는지 확인하세요. "
@@ -100,7 +101,8 @@ def defaults() -> dict:
             "proofs": [], "cite": True, "followups": True, "semantic": True, "semantic_auto": "sync",
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
-            "answer_limit": None}
+            "answer_limit": None, "length": longctx.load(None), "context_windows": {},
+            "live_ceiling": dict(LIVE_CEILING)}
 
 
 ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히 (chats.ANSWER_MODES)
@@ -139,6 +141,25 @@ def check_overrides(value) -> dict:
                                        for name, at in value.items()):
         return dict(value)
     raise ValueError("proof_override: 형식이 잘못됐습니다.")
+
+
+# 설정 › 실시간 웹: the most any source may use in one question (design-live-web §14.4); live.MAXIMA.
+LIVE_CEILING = {"pages": 100, "requests": 200, "seconds": 600, "mb": 100}
+LIVE_FLOOR = {"pages": 1, "requests": 1, "seconds": 10, "mb": 1}
+LIVE_NAMES = {"pages": "쪽수", "requests": "요청 수", "seconds": "시간(초)", "mb": "용량(MB)"}
+
+
+def check_live_ceiling(value) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("실시간 웹 상한: JSON 객체여야 합니다.")
+    out = dict(LIVE_CEILING)
+    for key, number in value.items():
+        if key not in LIVE_CEILING:
+            raise ValueError(f"실시간 웹 상한에 없는 항목입니다: {str(key)[:40]}")
+        if type(number) is not int or not LIVE_FLOOR[key] <= number <= LIVE_CEILING[key]:
+            raise ValueError(f"{LIVE_NAMES[key]} 상한은 {LIVE_FLOOR[key]}에서 {LIVE_CEILING[key]} 사이의 정수입니다.")
+        out[key] = number
+    return out
 
 
 def check_backend(value) -> str | None:
@@ -277,6 +298,9 @@ def validate(data: dict) -> dict:
     out["answer_mode"] = check_answer_mode(data.get("answer_mode", "normal"))
     out["answer_cache"] = check_answer_cache(data.get("answer_cache", False))
     out["answer_limit"] = check_answer_limit(data.get("answer_limit"))
+    out["length"] = longctx.check(data.get("length", {}))
+    out["context_windows"] = ctxwindow.check(data.get("context_windows", {}))
+    out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))
     connections.finish(data, out)
     return out
 
@@ -346,6 +370,10 @@ def load_settings() -> tuple[dict, str | None]:
         if name in data:
             with contextlib.suppress(ValueError):
                 out[name] = check(data[name])
+    out["length"] = longctx.load(data.get("length"))  # before 0.8.7: none, i.e. no cap
+    out["context_windows"] = ctxwindow.load(data.get("context_windows"))  # typed per connection|model
+    with contextlib.suppress(ValueError):
+        out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))  # damaged: the highest allowed
     connections.finish(data, out, strict=False)
     return out, None
 
@@ -379,6 +407,7 @@ def _save_settings(data: dict) -> None:
             unused = {name for name in apps.ADAPTERS if data.get(name) == apps.defaults()}  # not written at all
             unused |= set() if data.get("image_models") else {"image_models"}
             unused |= {"proxy"} if data.get("proxy") == netconf.defaults() else set()
+            unused |= {"live_ceiling"} if data.get("live_ceiling") == LIVE_CEILING else set()
             json.dump({**{key: value for key, value in data.items() if key not in unused},
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
@@ -451,6 +480,12 @@ def _update_settings(changes: dict) -> None:
     for name in ("answer_mode", "answer_cache", "answer_limit"):
         if name in changes:
             merged[name] = changes[name]
+    if "length" in changes:
+        merged["length"] = longctx.update(settings.get("length"), changes["length"])
+    if "context_windows" in changes:  # {"<connection>|<model>": tokens}, 0 forgets one
+        merged["context_windows"] = ctxwindow.update(settings.get("context_windows"), changes["context_windows"])
+    if "live_ceiling" in changes:
+        merged["live_ceiling"] = changes["live_ceiling"]
     save_settings(validate(merged))
 
 
@@ -1418,6 +1453,10 @@ async def overview(refresh: bool = False) -> dict:
                 proof = latest_proof(settings, proof_key(adapter, det, settings[name]["model"]))
                 entry["proof"] = proof and {key: proof.get(key) for key in ("ok", "at", "failed", "reason")}
                 entry["memo"] = memo_of(settings, name, det["version"], settings[name]["model"])
+        # Each listed model's window and where it came from (ctxwindow); the API connection's chosen model too.
+        state, named = ctxwindow.read_state(), [*entry["models"], *([settings[name].get("model")] if adapter is None else [])]
+        entry["windows"] = {model: ctxwindow.resolve(settings["context_windows"], state, name, model)
+                            for model in dict.fromkeys(m for m in named if isinstance(m, str) and m)}
         entry["checking"] = bool(_proving.get("running"))
         entries.append(entry)
     offered = [name for name in BACKENDS if name not in apps.ADAPTERS  # an untouched app has no section here either
@@ -1426,7 +1465,9 @@ async def overview(refresh: bool = False) -> dict:
                          "cite": settings["cite"], "followups": settings["followups"],
                          "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"],
                          "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
-                         "answer_limit": settings["answer_limit"]},
+                         "answer_limit": settings["answer_limit"],
+                         "length": longctx.shown(settings["length"]),
+                         "context_windows": settings["context_windows"]},
             "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}
@@ -1692,11 +1733,15 @@ def catalog_view(settings: dict, choice: Choice, det: dict, raw: dict) -> dict:
             return last.get("reason") or ", ".join(last["failed"]) or "연결 테스트 실패"
         return None
 
-    models = []
+    models, state = [], ctxwindow.read_state()
     for model in raw["models"]:
+        if model.get("context"):  # what the listing said is remembered as 연결이 알려준 값
+            ctxwindow.record_reported(choice.backend, model["id"], model["context"], model.get("output"))
+            state = ctxwindow.read_state()
         ok, key = proven(model["id"])
         last = last_test(settings, choice.backend, model["id"])
-        models.append({**model, "proven": ok, "text_mode": bool(key and text_marker(key).is_file()),
+        window = ctxwindow.resolve(settings.get("context_windows"), state, choice.backend, model["id"])
+        models.append({**model, "window": window, "proven": ok, "text_mode": bool(key and text_marker(key).is_file()),
                        "failed": None if ok else failed(model["id"]),
                        "tested_at": last and last["at"], "tested_version": last and last.get("version")})
     ok, _ = proven(choice.model)
@@ -1947,23 +1992,67 @@ class Run:
 
 
 LIVE_NOTE = "[실시간 웹]"  # how `live.note` begins
-WEB_MAX, WEB_URL, WEB_TITLE, WEB_REASON = 20, 500, 200, 200
+WEB_MAX, WEB_URL, WEB_TITLE, WEB_REASON, WEB_QUERY = 60, 500, 200, 200, 80
+WEB_KEEP = 500  # lines of one answer before they are merged for the 근거
+WEB_KINDS = ("page", "search", "sitemap", "find")  # read_web/read_many, site_search, sitemap, find_pages
 
 
 def web_event(event: dict) -> dict:
-    """A `web` trace line cut to what the 근거 keeps: addresses, times, titles, states and reasons, never
-    a text (design-live-web §7, §9). A line of another shape is a failed one without an address."""
+    """A `web` trace line cut to what the 근거 keeps: what was done (a page read, a site search with its words, a
+    sitemap, a look in the stored pages), addresses, times, titles, states and reasons, never a text
+    (design-live-web §7, §9, §14). A line of another shape is a failed one without an address."""
     def text(key: str, size: int) -> str:
         value = event.get(key)
         return value[:size] if isinstance(value, str) else ""
 
+    def number(key: str) -> int:
+        value = event.get(key)
+        return value if type(value) is int and 0 <= value <= 10 ** 7 else 0
+
+    kind = event.get("kind") if event.get("kind") in WEB_KINDS else "page"
     item = {"source": text("source", WEB_TITLE), "url": text("url", WEB_URL), "at": text("at", 40),
             "state": "ok" if event.get("state") == "ok" else "failed", "cached": event.get("cached") is True}
+    if kind != "page":
+        item["kind"] = kind
+        item["query"] = " ".join(text("query", WEB_QUERY).split())
+        item["count"] = number("count")
+    if chars := number("chars"):
+        item["chars"] = chars
+    if event.get("rendered") is True and item["state"] == "ok":  # drawn in the PC's Edge/Chrome (webrender)
+        item["rendered"] = True
     if title := text("title", WEB_TITLE):
         item["title"] = title
     if item["state"] == "failed":
         item["reason"] = text("reason", WEB_REASON)
     return item
+
+
+def web_summary(events: list) -> dict:
+    """{"pages", "searches", "sitemaps", "finds", "failed", "chars", "found"} of one answer: pages read (a page read
+    again from the cache counts once), the site searches, and the characters of web text the model was given."""
+    pages, drawn = set(), set()
+    out = {"pages": 0, "searches": 0, "sitemaps": 0, "finds": 0, "failed": 0, "chars": 0}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        item = web_event(event)
+        kind = item.get("kind", "page")
+        out["chars"] += item.get("chars", 0)
+        if item["state"] != "ok":
+            out["failed"] += 1
+            if kind == "search":
+                out["searches"] += 1
+        elif kind == "page":
+            pages.add(item["url"])
+            if item.get("rendered"):
+                drawn.add(item["url"])
+        else:
+            out[{"search": "searches", "sitemap": "sitemaps", "find": "finds"}[kind]] += 1
+    out["pages"] = len(pages)
+    out["found"] = bool(pages)
+    if drawn:
+        out["rendered"] = len(drawn)  # pages drawn in the PC's browser (webrender)
+    return out
 
 
 def without_live_note(extra):
@@ -1974,13 +2063,13 @@ def without_live_note(extra):
 
 
 def web_lines(events: list[dict]) -> list[dict]:
-    """The live lines of an answer: a cached read of an address already shown is one line; at most 20."""
+    """The live lines of an answer: a cached read of an address already shown is one line; at most WEB_MAX."""
     out, seen = [], set()
     for event in events:
         if not isinstance(event, dict):
             continue
         item = {k: v for k, v in web_event(event).items() if k != "cached"}
-        key = (item["url"], item["state"])
+        key = (item.get("kind", "page"), item["url"], item["state"], item.get("query", ""))
         if key in seen:
             continue
         seen.add(key)
@@ -2213,7 +2302,7 @@ class Session:
         self.offset = 0  # how much of the trace has been read
         self.last: Run | None = None
         self.on_query = None
-        self.on_web = None  # told the address of each live page the model reads
+        self.on_web = None  # told each live-web line (a page read, a search ...) as the model works
         self.on_report = None  # told the answer's words as soon as the report is in the trace
         self.on_activity = None  # told of every sign of life of a run (an output line, a trace line)
         self.max_turns: int | None = None  # model steps a run may take (counted only when the program prints them)
@@ -2302,9 +2391,10 @@ class Session:
                 run.report = event["args"]
             elif event.get("t") == "web":
                 item = web_event(event)
-                run.web.append(item)
+                if len(run.web) < WEB_KEEP:
+                    run.web.append(item)
                 if self.on_web:
-                    self.on_web(item["url"])
+                    self.on_web(item)
             elif event.get("t") == "listed":
                 run.listed = True
                 run.events.append(event)
@@ -2772,9 +2862,11 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
     `loose`: a model that wrote its answer as text instead of calling `report` is taken at its word
     when its run ended well, and one that said nothing gives ""; the caller judges what came."""
     if choice.backend in apps.ADAPTERS:
-        if pictures:  # an app connection is not sent pictures (design-chat-images)
+        # Pictures go to an app only as a question sends them (Claude Code: `picture_input`, stream-json on
+        # stdin); `image_support` says yes to it. An app without that way is refused before anything is sent.
+        if pictures and not hasattr(apps.ADAPTERS[choice.backend], "picture_input"):
             raise BackendError(NO_IMAGES_CONNECTION.format(label=apps.LABEL))
-        return await complete_app(choice, prompt, project_root)
+        return await complete_app(choice, prompt, project_root, pictures)
     settings, file_error = load_settings()
     state = status_of(settings, choice, file_error)
     if not state["ready"]:
@@ -2821,11 +2913,12 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
     return reply
 
 
-async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
+async def complete_app(choice: Choice, prompt: str, project_root: Path, pictures: list | None = None) -> str:
     det = await ready_app(choice)
     adapter, key = BACKENDS[choice.backend], key_of(choice, det=det)
     with explained(apps.LABEL):
         async with app_session(choice, det, project_root) as session:
+            session.pictures = list(pictures or [])
             limit = time_limit()
             run = await session.run(prompt, deadline=asyncio.get_running_loop().time() + limit if limit else None)
     check_violation(run, apps.LABEL, key)
@@ -2948,7 +3041,7 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 raise no_answer(run, label)
             return run
 
-        web = []  # a model that cannot call tools reads no page
+        web, continued = [], 0  # a model that cannot call tools reads no page
         if text_mode:
             last = Run()
 
@@ -2966,6 +3059,17 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
             last = await one_run(prompt, queried)
             report, queries = last.report, last.queries
             web = last.web
+            # A run that stopped at the model's output limit before its report: once more, from where the
+            # words stopped, a bounded number of times, and the parts stitched (longctx).
+            written = ""
+            while last.cut and report is None and not wiki and continued < longctx.MAX_CONTINUATIONS:
+                written = longctx.stitch(written, textmode.THOUGHTS.sub("", last.text).strip())
+                continued += 1
+                phase("continuing")
+                last = await one_run(prompt + "\n\n" + longctx.cli_continue(written), queried)
+                queries, web = [*queries, *last.queries], [*web, *last.web]
+                if last.report is not None:
+                    report = {**last.report, "answer": longctx.stitch(written, str(last.report.get("answer") or ""))}
     check_violation(last, label, key)  # the folder was looked at again once the server had stopped
     if report is None:
         raise BackendError(agent.WIKI_CUT if wiki and last.cut else no_answer(last, label).args[0])
@@ -2974,7 +3078,7 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
     seen = last.model_seen and last.model_seen.removeprefix(direct.PROVIDER + "/")  # not the provider askdb added
     run = Run(report=report, queries=queries, model_seen=seen)
     answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite,
-                          web=web_lines(web), retrieval=getattr(sources, "retrieval", {}))
+                          web=list(web)[:WEB_KEEP], retrieval=getattr(sources, "retrieval", {}), continued=continued)
     if last.budget:
         answer.budget = {"hit": last.budget, "turns": budget[0], "tools": budget[1],
                          "text": BUDGET_NOTE.format(turns=budget[0], tools=budget[1])}
@@ -3453,6 +3557,7 @@ async def report(proof: dict) -> str:
               "", "## 문서 형식",
               " · ".join(f".{name} {'읽음' if found else '못 읽음'}" for name, found in extract.available().items())
               + " · .hwpx 읽음 (못 읽는 형식은 pip install -e '.[docs]')",
+              "", "## JavaScript로 그리는 페이지 (이 PC의 브라우저)", render_line(),
               "", "## 선택",
               f"연결: {LABELS.get(choice.backend, '없음')} · 모델: {labels(choice, settings)[1]} · 근거: {choice.source or '-'}",
               *direct_lines(settings["direct"]), "", "## 실행 파일"]
@@ -3512,6 +3617,16 @@ def app_report(proof: dict) -> str:
     lines += ["", "## 테스트 실행", f"종료 코드: {run['code']}", f"작업 폴더의 파일: {run['extra_files']}",
               f"확인된 모델: {run['model_seen']}", "--- 이벤트", run["stdout"], "--- stderr", run["stderr"]]
     return redact("\n".join(lines)).replace("\r\n", "\n").replace("\r", "\n") + "\n"
+
+
+def render_line() -> str:
+    """The browser that reads JavaScript-drawn pages, or why there is none (paths with ~)."""
+    from . import webrender
+
+    try:
+        return webrender.describe().replace(str(Path.home()), "~")
+    except Exception as exc:  # the doctor report is written all the same
+        return f"확인하지 못함 ({type(exc).__name__})"
 
 
 def doctor(run_model: bool = True) -> tuple[str, bool]:

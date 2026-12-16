@@ -226,6 +226,20 @@ button.cat-more:hover{background:var(--bg-press)}
 .live-box{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
 .live-box .row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
 .live-result{overflow-wrap:anywhere;min-width:0}
+.live-finding{width:100%;min-width:0}
+.live-finding input[type=url]{width:100%}
+.live-finding input[type=number]{width:8ch}
+.live-finding ul{margin:var(--sp-1) 0 0;padding-left:var(--sp-4);overflow-wrap:anywhere}
 .live-consent ul{padding-left:18px}
 .live-consent .callout{margin-bottom:var(--sp-2)}
 .basis-live .basis-meta{margin-left:0;min-width:0;overflow-wrap:anywhere}
+
+/* Outlook 데이터 파일: 읽을 폴더와 기간 (mailpick.js) */
+.mail-folders { max-height: 16rem; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+.mail-folder { display: flex; gap: 8px; align-items: center; padding: 2px 0; }
+.mail-folder .muted { margin-left: auto; }
+.mail-folder.depth-1 { padding-left: 1rem; }
+.mail-folder.depth-2 { padding-left: 2rem; }
+.mail-folder.depth-3 { padding-left: 3rem; }
+.mail-folder.depth-4, .mail-folder.depth-5 { padding-left: 4rem; }
+.mail-detail summary { cursor: pointer; }

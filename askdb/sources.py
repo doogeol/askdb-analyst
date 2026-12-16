@@ -257,8 +257,11 @@ def _stream_run(command: list[str], args: list[str], cwd, input, stall, limit, p
 def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
         verify: bool = True, max_pages: int | None = None, kind: str | None = None,
-        analytics: bool | None = None, proxy: bool = True, live: bool = False, agreed: bool = False) -> dict:
+        analytics: bool | None = None, proxy: bool = True, live: bool = False, agreed: bool = False,
+        render: dict | None = None, mail_scope: dict | None = None, mail_copy: bool = False) -> dict:
     """`live` reads the site at question time (design-live-web §3); turning it on needs `agreed`.
+    `render` (a website only): the settings of reading JavaScript-drawn pages with the PC's browser
+    (webrender.check_settings), given only after the person agreed to it.
     `kind="files"` makes an empty bundle for uploaded files; `target` is then not used.
     `analytics` turns repository analytics on for a repository (every branch, full history), so that
     branches made or deleted on the server follow without a further step; False records that this
@@ -281,6 +284,8 @@ def add(project: Project, target: str, name: str | None = None,
         raise SystemExit(NOT_LIVE)
     if live and not agreed:
         raise SystemExit(NEED_AGREED)
+    if render is not None and not site:
+        raise SystemExit(NOT_RENDER)
     local = Path("." if site else target).expanduser()
     try:
         exists = local.exists()
@@ -298,12 +303,13 @@ def add(project: Project, target: str, name: str | None = None,
     if site:
         if include:
             raise SystemExit("웹사이트에는 include 를 쓸 수 없습니다 (--exclude 를 쓰세요)")
-        entry, default = _site(target, verify, 50 if max_pages is None else max_pages, proxy)
+        entry, default = _site(target, verify, 50 if max_pages is None else max_pages, proxy, render)
     elif mailbox_file:  # an Outlook data file: read by itself, its folder is not walked (mailbox.py)
         if include:
             raise SystemExit("Outlook 데이터 파일에는 include 를 쓸 수 없습니다")
         full = local.resolve()
         entry = {"type": "folder", "path": str(full.parent), "file": full.name}
+        entry.update(mail_options(full, mail_scope, mail_copy))
         default = full.stem
     elif local.is_dir():
         entry = {"type": "folder", "path": str(local.resolve())}
@@ -342,6 +348,62 @@ def add(project: Project, target: str, name: str | None = None,
     return entry
 
 
+OUTLOOK_LIVE = "outlook-live"
+
+
+def add_outlook_live(project: Project, store: str | None = None, name: str | None = None, consent: bool = False,
+                     windows: bool | None = None, options: dict | None = None) -> dict:
+    """Register mail read through the running classic Outlook (outlook_live.py; experimental). Refused
+    without `consent` (the time of it is recorded on the source) and off Windows. `store`: the
+    display name of one Outlook store (data file or mailbox), or None for every store. `options`:
+    folders, months or since, attachments (outlook_live.settings)."""
+    from . import outlook_live
+
+    try:
+        values = outlook_live.settings(options or {})
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if consent is not True:
+        raise SystemExit(outlook_live.NO_CONSENT)
+    if not (outlook_live.on_windows() if windows is None else windows):
+        raise SystemExit(outlook_live.NOT_WINDOWS)
+    store = " ".join(str(store or "").split())[:200] or None
+    config = project.load()
+    if name is not None and slug(name) == "wiki":
+        raise SystemExit("wiki 는 위키가 쓰는 이름입니다. 다른 이름을 지정하세요 (--name).")
+    if any(s.get("type") == OUTLOOK_LIVE and (s.get("store") or None) == store for s in config["sources"]):
+        raise SystemExit("같은 Outlook 저장소를 읽는 자료가 이미 있습니다.")
+    used = {"wiki", *(s["name"] for s in config["sources"])}
+    base = slug(name or (f"outlook_{store}" if store else "outlook"))
+    candidate, n = base, 2
+    while candidate in used:
+        candidate, n = f"{base}_{n}", n + 1
+    entry = outlook_live.apply({"name": candidate, "type": OUTLOOK_LIVE, **({"store": store} if store else {}),
+                                "consent": True, "consent_at": _now()}, values)
+    config["sources"].append(entry)
+    project.save(config)
+    return entry
+
+
+def set_outlook_live(project: Project, name: str, options: dict) -> dict:
+    """Change the folders, the date window or the attachment reading of an 'outlook-live' source."""
+    from . import outlook_live
+
+    try:
+        values = outlook_live.settings(options)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    if entry.get("type") != OUTLOOK_LIVE:
+        raise SystemExit("Outlook 앱에서 읽는 자료가 아닙니다.")
+    outlook_live.apply(entry, values)
+    project.save(config)
+    return entry
+
+
 def add_bundle_in_step(project: Project, name: str) -> dict:
     """Add an empty bundle of uploaded files without making a warehouse look out of date: it holds
     nothing yet, so a quick sync may still read only what is added to it. A warehouse that was
@@ -372,12 +434,36 @@ def adopt_repositories(project: Project) -> list[str]:
     return [source["name"] for source in found]
 
 
-def _site(target: str, verify: bool, max_pages: int, proxy: bool = True) -> tuple[dict, str]:
+class NeedsRender(SystemExit):
+    """The start page is drawn by JavaScript: it can be read only with rendered mode turned on.
+    `short`: the words for the screen, which offers the switch itself."""
+
+    def __init__(self, message: str, short: str):
+        super().__init__(message)
+        self.short = short
+
+
+NOT_RENDER = "브라우저로 그려 읽기는 웹사이트 자료에만 쓸 수 있습니다."
+
+
+def _site(target: str, verify: bool, max_pages: int, proxy: bool = True,
+          render: dict | None = None) -> tuple[dict, str]:
     """The project.yaml entry of a website and its default name."""
-    from . import website  # website -> ingest -> sources
+    from . import website, webrender  # website -> ingest -> sources
 
     if type(max_pages) is not int or not 1 <= max_pages <= 500:
         raise SystemExit("--max-pages 는 1에서 500 사이의 정수입니다")
+    extra: dict = {}
+    if render is not None:
+        try:
+            extra["render"] = webrender.entry_of(render)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+    # An SPA route after the address (#!/page, #/page) is kept for drawing the start page; the
+    # address itself, its scope and its file names stay without it.
+    fragment = target.strip().partition("#")[2]
+    if fragment and re.fullmatch(r"[!/][^\s#]{0,400}", fragment):
+        extra["fragment"] = "#" + fragment
     with website.direct_only(not proxy):
         try:
             url = website.normalize(target)
@@ -390,13 +476,17 @@ def _site(target: str, verify: bool, max_pages: int, proxy: bool = True) -> tupl
             raise SystemExit(str(exc)) from None
         if verify:
             try:
-                url = website.check(url, network)
+                url = website.check(url, network, extra or None)
+            except website.JsOnly as exc:
+                raise NeedsRender(f"웹사이트를 확인할 수 없습니다: {exc}. 이 주소는 페이지를 JavaScript로 그립니다"
+                                  " - 이 PC의 Edge/Chrome으로 그려 읽으려면 --render auto 를 붙여 다시 추가하세요",
+                                  f"웹사이트를 확인할 수 없습니다: {exc}") from None
             except RuntimeError as exc:
                 raise SystemExit(f"웹사이트를 확인할 수 없습니다: {exc}  "
                                  "(확인 없이 추가하려면 --no-verify)") from None
     folder = f"{slug(host)[:40]}_{hashlib.sha1(url.encode()).hexdigest()[:8]}"
     return {"type": "site", "url": url, "dir": folder, "network": network,
-            "max_pages": max_pages, **({} if proxy else {"proxy": False})}, host
+            "max_pages": max_pages, **({} if proxy else {"proxy": False}), **extra}, host
 
 
 NOT_LIVE = "실시간으로 읽기는 웹사이트 자료에만 쓸 수 있습니다."
@@ -442,6 +532,100 @@ def set_live(project: Project, name: str, live: bool, agreed: bool = False) -> d
     return entry
 
 
+LIVE_NUMBERS = {"live_pages": (1, 100), "live_requests": (1, 200), "live_seconds": (10, 600), "live_mb": (1, 100)}
+LIVE_WORDS = {"live_pages": "쪽수", "live_requests": "요청 수", "live_seconds": "시간(초)", "live_mb": "용량(MB)"}
+
+
+def set_live_options(project: Project, name: str, options: dict) -> dict:
+    """The search address and the budgets of live reading of one website source (design-live-web §14).
+    `None` removes a value (the default applies). Raises ValueError in Korean."""
+    from . import live
+
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    if not live_capable(entry):
+        raise ValueError(NOT_LIVE)
+    for key, value in options.items():
+        if key == "search":
+            if value is None or value == "":
+                entry.pop("search", None)
+            else:
+                entry["search"] = live.check_template(entry, value)
+        elif key in LIVE_NUMBERS:
+            low, high = LIVE_NUMBERS[key]
+            if value is None:
+                entry.pop(key, None)
+            elif type(value) is int and low <= value <= high:
+                entry[key] = value
+            else:
+                raise ValueError(f"{LIVE_WORDS[key]}는 {low}에서 {high} 사이의 정수입니다.")
+        else:
+            raise ValueError(f"바꿀 수 없는 항목입니다: {key[:40]}")
+    project.save(config)
+    return entry
+
+
+def set_render(project: Project, name: str, render: dict | None) -> dict:
+    """Turn reading JavaScript-drawn pages of one website on (settings already agreed to) or off."""
+    from . import webrender
+
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    if entry.get("type") != "site":
+        raise SystemExit(NOT_RENDER)
+    if render is None:
+        entry.pop("render", None)
+    else:
+        try:
+            now = webrender.entry_of(render)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        before = webrender.settings(entry)
+        entry["render"] = {**now, "agreed": before["agreed"]} if before else now
+    project.save(config)
+    return entry
+
+
+def mail_options(path: Path, mail_scope, mail_copy: bool) -> dict:
+    """What of an Outlook data file is read: `mail_scope` (mailbox.scope_of) when one was picked,
+    `mail_copy` only for a file a snapshot may be made of (pst_open.COPY_CEILING)."""
+    from . import mailbox, pst_open
+
+    found = {}
+    if mail_scope is not None:
+        found["mail_scope"] = mailbox.scope_of(mail_scope)
+    if mail_copy:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if not pst_open.copy_allowed(size):
+            raise SystemExit(pst_open.COPY_TOO_BIG.format(ceiling=pst_open.sized(pst_open.COPY_CEILING),
+                                                          size=pst_open.sized(size)))
+        found["mail_copy"] = True
+    return found
+
+
+def set_mail_scope(project: Project, name: str, mail_scope, mail_copy: bool = False) -> dict:
+    """Change the folders and period (and the snapshot option) of a registered Outlook data file."""
+    config = project.load()
+    entry = next((s for s in config["sources"] if s["name"] == name), None)
+    if entry is None:
+        raise SystemExit(f"없는 대상입니다: {name}")
+    if entry.get("type") != "folder" or not entry.get("file"):
+        raise SystemExit("Outlook 데이터 파일(.pst/.ost) 자료가 아닙니다")
+    found = mail_options(Path(entry["path"]) / entry["file"], mail_scope, mail_copy)
+    entry.pop("mail_scope", None)
+    entry.pop("mail_copy", None)
+    entry.update(found)
+    project.save(config)
+    return entry
+
+
 def remove(project: Project, name: str) -> dict:
     """Drop one entry from project.yaml. Files, including a clone cache, are left alone;
     the uploaded files of a `files` bundle are deleted."""
@@ -456,7 +640,7 @@ def remove(project: Project, name: str) -> dict:
 
         uploads.drop_bundle(project, entry)  # first: if it fails the source stays and can be retried
     project.save(config)
-    if entry.get("file"):  # what was read of an Outlook data file is not kept for a source that is gone
+    if entry.get("file") or entry.get("type") == OUTLOOK_LIVE:  # what was read of mail is not kept for a source that is gone
         from . import mailbox
 
         mailbox.forget(project.root / mailbox.STORE_DIR, name)
@@ -477,6 +661,8 @@ def resolve(project: Project, source: dict, pull: bool = True, progress=None,
         from . import uploads
 
         return uploads.bundle_dir(project, source)
+    if source["type"] == OUTLOOK_LIVE:  # no folder: ingest reads it through outlook_live
+        raise RuntimeError("Outlook 앱에서 읽는 자료에는 폴더가 없습니다")
     # project.yaml may come from someone else, and the cache folder is removed, reset and renamed.
     folder = str(source.get("dir", ""))
     pattern = r"[\w-]+" if source["type"] == "site" else r"[\w][\w.-]*"

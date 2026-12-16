@@ -133,11 +133,13 @@ def hook(project: Project, hub, ask, answer) -> dict:
     """Answer hook: `basis` of the entry, {"synced_at", "tables"} and, when live pages were read, "live"
     (design-live-web §9: address, time, title, state, reason; never a text); `synced_at` is None when the
     time of the data is not known (see `data_time`)."""
-    from .backends import web_lines
+    from .backends import web_lines, web_summary
 
-    lines = web_lines(getattr(answer, "web", None) or [])
+    events = getattr(answer, "web", None) or []
+    lines = web_lines(events)
+    summary = web_summary(events) if lines else None  # "N쪽 읽음 · 검색 M번 · 웹 글 K자" (design-live-web §14.4)
     if not project.warehouse.is_file():
-        return {"basis": {"synced_at": None, "tables": [], "live": lines}} if lines else {}
+        return {"basis": {"synced_at": None, "tables": [], "live": lines, "live_summary": summary}} if lines else {}
     at, started = _read_time(project), getattr(ask, "started_at", None)
     try:  # a sync that ended while the answer was made: which data its numbers came from is not known
         if at and started and at > dt.datetime.fromisoformat(started):
@@ -147,5 +149,5 @@ def hook(project: Project, hub, ask, answer) -> dict:
     found = {"synced_at": at and at.isoformat(timespec="seconds"),
              "tables": tables_of(project, answer.sql) if answer.sql else []}
     if lines:
-        found["live"] = lines
+        found["live"], found["live_summary"] = lines, summary
     return {"basis": found}

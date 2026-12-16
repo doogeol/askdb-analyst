@@ -2,7 +2,7 @@
 // shows one table (tablewin.js): what is not drawn, links to pages, and which tables there are, in order.
 import { h, icon } from "./ui.js";
 import * as markdown from "./markdown.js";
-import { resolvePage } from "./wikiview.js";
+import { partsOf, resolvePage } from "./wikiview.js";
 
 // A link to a page by its relative path, of any depth: `[x](../terms/y.md)`, `[x](b.md)`. Bounded: the label is at
 // most 500 characters (one level of brackets inside), the address 300; longer lines are left as they are.
@@ -84,7 +84,8 @@ export function tablesOf(text, title, rel, pages) {
     const at = memoAt(part);
     for (const piece of at < 0 ? [part.join("\n")] : [part.slice(0, at).join("\n"), part.slice(at + 1).join("\n").replace(/^(?:[ \t\r]*\n)+|\s+$/g, "")]) {
       const { source, links } = marked(piece, rel, pages);
-      walk(unlink(markdown.parse(source, { wiki: true })), links);
+      // a long page is read in parts, as the 읽기 view draws it (wikiview.partsOf): its tables are counted the same
+      for (const one of partsOf(source)) walk(unlink(markdown.parse(one.text, { wiki: true })), links);
     }
   }
   return found;
@@ -105,6 +106,8 @@ export function tableLinks(root, { address, press, lines = null }) {
     const line = Number(node.closest("[data-line]")?.getAttribute("data-line")) - 1;
     if (cut && line > cut[0] && line < cut[1]) continue;
     const at = ++n;
+    // drawn again for a long page's later parts: the links are numbered again from the first table
+    if (node.nextElementSibling?.classList.contains("wk-tblopen")) node.nextElementSibling.remove();
     node.after(h("a", { class: "wk-tblopen", href: address(at), target: "_blank", rel: "noopener", "data-key": `wk-tblopen ${at}`,
       onclick: (e) => press(e, at) }, icon("window", "s14"), "표만 새 창에서 보기", h("span", { class: "sr" }, ` (${at}번째 표)`)));
   }

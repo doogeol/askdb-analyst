@@ -17,7 +17,7 @@ import secrets
 import time
 from pathlib import Path
 
-from . import osdep, wiki, wiki_assets, wiki_history, wiki_links
+from . import osdep, wiki, wiki_assets, wiki_history, wiki_limits, wiki_links
 from .config import Project
 
 MAX_FOLDERS, MAX_REL, MAX_ABS, MAX_PINS, MAX_TITLE, MAX_SCAN = 200, 120, 240, 20, 120, 100_000
@@ -702,9 +702,11 @@ def draft_data(file: Path) -> dict | None:
 def draft_put(project: Project, rel, sha, text, hold=None) -> dict:
     """Keep the text a person has not saved. Not a page: not listed, not indexed, no `hub.edit`."""
     rel = draft_rel(rel)
-    most = 2 * wiki.MAX_EDIT  # a text too long to be saved must still be kept
-    if not (isinstance(sha, str) and len(sha) <= 64 and isinstance(text, str) and len(text) <= most):
-        raise wiki.WikiError(f"text: {most}자까지의 문자열이어야 합니다.")
+    # A text over the person's limit must still be kept (it is refused only when saved); only the ceiling holds.
+    if not (isinstance(sha, str) and len(sha) <= 64 and isinstance(text, str)):
+        raise wiki.WikiError("text: 문자열이어야 합니다.")
+    if len(text) * 4 > wiki_limits.CEILING and len(text.encode("utf-8", "replace")) > wiki_limits.CEILING:
+        raise wiki.TooLarge(f"저장하지 않은 글이 안전 한도 {wiki_limits.megabytes(wiki_limits.CEILING)}를 넘어 임시 보관하지 않았습니다.")
     with wiki.lock(project):
         locate(project, rel, "page")
         file = draft_file(project, rel)
@@ -913,6 +915,7 @@ def swap_picture(project: Project, old, new, skip) -> list[str]:
         skip = draft_rel(skip)
         with writing():
             for page in wiki.pages(project):
+                page = wiki.whole(page)
                 if page.rel == skip or page.big or page.kind == "index":
                     continue
                 written = swapped(page.raw, old, new)
@@ -1140,8 +1143,7 @@ def new_page(project: Project, folder: str, title, body: str) -> str:
         if count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         text = f"# {title}\n\n{body.strip(chr(10))}\n"
-        if len(text) > wiki.MAX_EDIT:
-            raise error(400, "too_long", f"문서 한도({wiki.MAX_EDIT:,}자)를 넘어 만들 수 없습니다.")
+        wiki.check_size(text)
         meta = {"title": title, "status": "draft", "updated": dt.date.today().isoformat()}
         data = (wiki.dump_front(meta) + text).encode("utf-8", "replace")
         if folder:

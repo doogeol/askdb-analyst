@@ -17,7 +17,7 @@ def submodules(package, *skip):
 
 
 # From the source tree and as whole folders: files added to static/ need no change here.
-datas = [(str(ROOT / "askdb" / folder), f"askdb/{folder}") for folder in ("sql", "static")]
+datas = [(str(ROOT / "askdb" / folder), f"askdb/{folder}") for folder in ("sql", "static", "data")]
 datas += [(str(ROOT / "askdb" / "shim.js"), "askdb")]
 # Read at run time through importlib.metadata (versions, OpenTelemetry's entry points).
 for package in ("mcp", "anthropic", "duckdb", "opentelemetry-api", "python-pptx"):

@@ -479,8 +479,27 @@ def model_ids(reply: Reply) -> list[str] | None:
     return list(dict.fromkeys(i for i in ids if isinstance(i, str) and MODEL_ID.fullmatch(i)))
 
 
+def model_windows(reply) -> dict:
+    """{id: (window, output)} of the models whose `/models` item states them (ctxwindow.from_listing)."""
+    from .ctxwindow import from_listing
+
+    try:
+        data = json.loads(reply.body)
+    except (ValueError, RecursionError):
+        return {}
+    items = data.get("data") if isinstance(data, dict) else data
+    found = {}
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and MODEL_ID.fullmatch(item["id"]):
+            window, output = from_listing(item)
+            if window:
+                found[item["id"]] = (window, output)
+    return found
+
+
 def fetch_models(section: dict) -> list[str]:
-    """The model ids the server lists, with the stored key. DirectError (Korean) when it cannot."""
+    """The model ids the server lists, with the stored key. DirectError (Korean) when it cannot. A window a
+    model's item states is remembered as 연결이 알려준 값 (ctxwindow)."""
     if not section["base_url"]:
         raise DirectError(NO_ADDRESS)
     host = host_of(section["base_url"])
@@ -491,6 +510,10 @@ def fetch_models(section: dict) -> list[str]:
     if ids is None:
         raise DirectError(hint_for(reply, host) if reply.status != 200 else
                           f"{host} 의 응답이 모델 목록 형식이 아닙니다. 주소가 …/v1 처럼 API 경로까지 들어 있는지 확인하세요.")
+    from .ctxwindow import record_reported
+
+    for model, (window, output) in model_windows(reply).items():
+        record_reported(NAME, model, window, output)
     return ids[:200]
 
 

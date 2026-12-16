@@ -65,8 +65,11 @@ def unified(a: str, b: str, a_name: str, b_name: str, context: int | str = 3,
     return kept
 
 
-def unified_of(a: str, b: str, a_name: str, b_name: str, context: int | str = 3) -> dict:
-    if max(len(a.splitlines()), len(b.splitlines())) > MAX_LINES:
+def unified_of(a: str, b: str, a_name: str, b_name: str, context: int | str = 3,
+               most_lines: int | None = MAX_LINES) -> dict:
+    """`most_lines`: None for no limit on the lines of a side (a wiki note: only what differs is matched,
+    and MAX_PAIRS still bounds that)."""
+    if most_lines is not None and max(len(a.splitlines()), len(b.splitlines())) > most_lines:
         raise DiffError(413, f"한쪽이 {MAX_LINES:,}줄을 넘어 비교할 수 없습니다.", "too_large")
     a, b = redact(a)[0].splitlines(), redact(b)[0].splitlines()
     n = max(len(a), len(b)) if context == "all" else context

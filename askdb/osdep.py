@@ -46,6 +46,13 @@ def claim_port(sock) -> None:
 
 # --- processes --------------------------------------------------------------------------------
 
+def dup_high(fd: int, lowest: int) -> int:
+    """POSIX: a close-on-exec copy of `fd` numbered `lowest` or above (webrender puts pipe ends at 3 and 4)."""
+    import fcntl
+
+    return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, lowest)
+
+
 def group_options() -> dict:
     """Arguments for Popen / create_subprocess_exec so that the child's tree can be killed."""
     if WINDOWS:
@@ -795,6 +802,13 @@ def lock(file) -> None:
         import fcntl
 
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def fd_of_handle(handle: int) -> int:
+    """A read-only C file descriptor that owns a Windows file handle (pst_open's shared open)."""
+    import msvcrt
+
+    return msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
 
 def unlock(file) -> None:

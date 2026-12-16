@@ -23,8 +23,8 @@ import { createFind } from "./wikifind.js";
 import { assistAt, initAssist, openAssist, openJob, refresh, syncAssist } from "./wikiai.js";
 import { openShare, shareChip } from "./wikishare.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
-import { assetUrl, createInfo, createPreview, hooks as viewHooks, imagePath, infoButton, linkKey, outlineOf, plainExcerpt, resolvePage,
-  scrollToHeading } from "./wikiview.js";
+import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks as viewHooks, imagePath, infoButton, linkKey, onGrown,
+  outlineOf, partsOf, plainExcerpt, reach, resolvePage, scrollToHeading, shiftLines, textOutline } from "./wikiview.js";
 import { LINK_MARK, dropTitle, evidenceRange, marked, memoAt, readable, tableLinks, unlink, withoutFront } from "./wikitext.js";
 
 const POLL = 1500;
@@ -77,11 +77,13 @@ let zoomer = null, finder = null, findTimer = 0;
 let proposedNote = "";    // a new note whose proposed text is to be opened as soon as the page is read
 let wrap = true;          // 자동 줄 바꿈 (remembered with the zoom)
 const SPLIT_TIP = "창이 좁아 나란히 볼 수 없습니다";
-const MAX_BYTES = 200000;  // a page over this is shown, not edited (wiki.MAX_PAGE)
 // Autosave (design wiki autosave): the file follows the typing; a draft is kept only where the save cannot land.
 const SAVE_AFTER = 2000, SAVE_MOST = 15000, DRAFT_AFTER = 5000, SYNC_RETRY = 3000;
 const OFFLINE_RETRY = [3000, 6000, 12000, 30000, 60000];
 const KEEPALIVE_MAX = 60000;   // bytes of a request the browser still sends when the page goes away
+// Whether a request may go as keepalive: a longer text is not even turned into JSON twice to find out (it goes the
+// usual way, and closing the window meanwhile asks first: atRisk).
+const keepable = (record, text) => text.length <= KEEPALIVE_MAX && new Blob([JSON.stringify(record)]).size <= KEEPALIVE_MAX;
 const MOVE_WAIT = 1000;        // how long another page waits for a save in flight
 
 export function init(given) {
@@ -94,6 +96,15 @@ export function init(given) {
       const shown = col.querySelector("[data-key=wk-ai]");   // in place: nothing else of the page is drawn again
       if (shown && page?.data) shown.replaceWith(assistButton());
     } });
+  // 설정 › 위키 changed the note size limit: the counts and the next save use it before the listing is read again
+  app.wikiLimitChanged = (limit) => {
+    if (data?.limits) data.limits.edit = limit;
+    for (const edit of allEdits()) {
+      // a text refused for its size is tried once more under the new limit
+      if (edit.hold === "refused" && edit.holdText !== null && SIZE_REFUSED.has(edit.holdShort)) { edit.holdText = null; arm(edit, 0); }
+      paintEdit(edit);
+    }
+  };
   root = document.getElementById("v-wiki");
   const search = searchBox({ label: "문서 제목 찾기", placeholder: "검색", key: "wk-search", attrs: { maxlength: "100" },
     oninput: (value) => { term = value; askServer(); paintList(); } });
@@ -832,7 +843,7 @@ function applyHeading() {
   const edit = edits.get(page.path);
   if (edit && edit.view !== "read") {
     const key = linkKey(text);
-    const items = outlineOf(markdown.parse(unmarked(edit.ed.value()), { wiki: true }));
+    const items = outlineFor(unmarked(edit.ed.value()));
     const at = items.find((item) => linkKey(item.text) === key);
     if (at && edit.view === "block") edit.blocks.toLine(at.line);
     else if (at) { if (edit.view === "split") edit.preview.toLine(at.line); edit.ed.gotoLine(at.line); }
@@ -1091,7 +1102,15 @@ const simpleTable = (align, columns, rows) => {
 
 // The "표만 새 창에서 보기" links (wikitext.tableLinks). Text still on its way is saved first: the tab is then opened by
 // the press itself and given its address once the file is written.
-const linkTables = (root, path, lines = null) => tableLinks(root, {
+// A long page drawn in parts gets them as its later parts come (numbered again from the first table).
+function linkTables(root, path, lines = null) {
+  const options = tableOptions(path, lines);
+  tableLinks(root, options);
+  if (root) onGrown(root, () => tableLinks(root, options));
+  return root;
+}
+
+const tableOptions = (path, lines) => ({
   lines,
   address: (n) => tableAddress(path, n),
   press(e, n) {
@@ -1126,14 +1145,16 @@ function tableAddress(path, n, unsaved_ = false) {
   return `/?table#${given}`;
 }
 
-// `extra`: {rel, live, onTask, outline: []}; the headings of what was drawn are added to `extra.outline`.
+// The headings of a text: parsed when markdown.js reads it whole, else from its lines (wikiview.textOutline).
+const outlineFor = (text) => (text.length > WHOLE ? textOutline(text) : outlineOf(markdown.parse(text, { wiki: true })));
+
+// `extra`: {rel, live, onTask, outline: [], grow, reuse}; the headings of the text are added to `extra.outline`.
+// A text longer than markdown.js reads at once is read and drawn in parts (wikiview.grow): with `grow` (the 읽기
+// view, the preview) the first parts now and the rest later or by 더 보기, else all of them now. Display only.
 function renderText(text, refs = new Map(), extra = {}) {
-  if (!text.trim()) return null;
+  if (!/\S/.test(text)) return null;
   const rel = extra.rel ?? page?.path ?? "";
-  const { source, links } = marked(text, rel, knownPages());
-  const blocks = unlink(markdown.parse(source, { wiki: true }));
-  extra.outline?.push(...outlineOf(blocks));
-  const ctx = {
+  const ctxOf = (links) => ({
     ...viewHooks({ base: app.base(), rel, live: !!extra.live, onTask: extra.onTask, links: linkTools(), zoom: zoomer }),
     codeBlock: (code, { lang }) => codeBlock(code, { lang }),
     htmlPreview: (code) => codeBlock(code, { lang: "html" }),
@@ -1144,12 +1165,29 @@ function renderText(text, refs = new Map(), extra = {}) {
       const found = value.startsWith(LINK_MARK) && links[Number(value.slice(LINK_MARK.length))];
       return found ? pageLink(found) : null;
     },
-  };
-  const node = h("div", { class: "md" }, markdown.render(blocks, ctx));
+  });
+  const parts = partsOf(text);
+  if (parts.length > 1) return renderParts(parts, text, refs, extra, rel, ctxOf);
+  const { source, links } = marked(text, rel, knownPages());
+  const blocks = unlink(markdown.parse(source, { wiki: true }));
+  extra.outline?.push(...outlineOf(blocks));
+  const node = h("div", { class: "md" }, markdown.render(blocks, ctxOf(links)));
   // a page that is nothing but one document reads as that web page
   if (node.children.length === 1 && node.firstElementChild.classList.contains("wk-html")) node.firstElementChild.classList.add("solo");
   pills(node, refs);
   return node;
+}
+
+function renderParts(parts, text, refs, extra, rel, ctxOf) {
+  const outline = textOutline(text);
+  if (extra.outline) for (const item of outline) extra.outline.push(item);   // not push(...): a long list overflows
+  const draw = (part) => {
+    const { source, links } = marked(part.text, rel, knownPages());
+    const nodes = markdown.render(shiftLines(unlink(markdown.parse(source, { wiki: true })), part.line), ctxOf(links));
+    for (const node of nodes) if (node instanceof Element) pills(node, refs);
+    return nodes;
+  };
+  return grow(h("div", { class: "md" }), parts, draw, { whole: !extra.grow, outline, reuse: extra.reuse || null });
 }
 
 // "근거": rows as in an answer (design 5.6; the classes of cite.css): the number, the kind, the name that opens the source
@@ -1244,30 +1282,32 @@ function pills(root, refs) {
 // The part a person writes ("## 메모") is a box of its own: dashed while it still holds askdb's placeholder only.
 const MEMO_HINT = "(사람이 쓰는 곳. askdb는 표시 밖을 건드리지 않습니다.)";
 
-function withMemo(text, refs) {
+function withMemo(text, refs, growing = false) {
   const lines = text.split("\n");
   const at = memoAt(lines);
-  if (at < 0) return renderText(text, refs);
+  if (at < 0) return renderText(text, refs, { grow: growing });
   const written = lines.slice(at + 1).join("\n").replace(/^(?:[ \t\r]*\n)+|\s+$/g, "");
   const empty = !written || written === MEMO_HINT;
-  return [renderText(lines.slice(0, at).join("\n"), refs),
+  return [renderText(lines.slice(0, at).join("\n"), refs, { grow: growing }),
     h("section", { class: empty ? "wk-memo blank" : "wk-memo", "aria-label": "메모" }, h("h3", null, "메모"),
       empty ? h("p", { class: "help" }, "아직 쓴 메모가 없습니다. 편집에서 적으면 askdb는 이 부분을 바꾸지 않습니다.")
-        : renderText(written))];
+        : renderText(written, new Map(), { grow: growing }))];
 }
 
 const isBlank = (text, title) => !dropTitle(readable(text).split("\n"), title).join("").trim();
 
-function pageText(text, title, sources) {
+// `growing`: a long page is drawn in parts as it is read (the 읽기 view); printing draws it whole.
+function pageText(text, title, sources, growing = false) {
   const lines = dropTitle(readable(text).split("\n"), title);
   const cut = evidenceRange(lines);
   if (!cut) {
     const { node, refs } = evidence([], sources);
-    return [withMemo(lines.join("\n"), refs), node];
+    return [withMemo(lines.join("\n"), refs, growing), node];
   }
   const [start, end] = cut;
   const { node, refs } = evidence(lines.slice(start + 1, end), sources);
-  return [renderText(lines.slice(0, start).join("\n"), refs), node, withMemo(lines.slice(end).join("\n"), new Map())];
+  return [renderText(lines.slice(0, start).join("\n"), refs, { grow: growing }), node,
+    withMemo(lines.slice(end).join("\n"), new Map(), growing)];
 }
 
 // Title, chips, place and date: the top of the page. Nothing typed is in it, so it is redrawn alone after a save.
@@ -1437,9 +1477,9 @@ function paintPage() {
         found.kind === "note" && isBlank(shown, found.title)
           ? h("div", { class: "wk-blank" }, h("p", { class: "help" }, "아직 쓴 내용이 없습니다."),
             editable && btn("편집", () => setView(lastMode), { glyph: "edit", attrs: { "data-key": "wk-edit-empty" } }))
-          : pageText(shown, found.title, found.sources || []),
+          : pageText(shown, found.title, found.sources || [], true),
         proposed !== null && page.proposed && h("section", { class: "wk-proposed", "aria-label": "새 초안" },
-          h("h3", null, "새 초안"), pageText(proposed, found.title, found.sources || [])))),
+          h("h3", null, "새 초안"), pageText(proposed, found.title, found.sources || [], true)))),
     footRead(shown, actions));
   linkTables(col.querySelector(".wk-read-body"), page.path);
   finding?.focus({ preventScroll: true });
@@ -1520,8 +1560,8 @@ async function reject(button) {
 // timer does not save), `draftAt`/`hasDraft`. It lives in `edits` from the first click on 편집 until its page is left
 // with everything saved.
 
-const isBig = (text) => String(text).length > MAX_BYTES / 3 && new TextEncoder().encode(String(text)).length > MAX_BYTES;
-const canEdit = (found) => found.kind !== "index" && found.status !== "rejected" && !isBig(found.text);
+// No page is too long to edit (wiki_limits): only the safety ceiling and a limit the person set refuse a save.
+const canEdit = (found) => found.kind !== "index" && found.status !== "rejected";
 const pageUrlAt = (project, path) => `${app.base(project)}/wiki/pages/${argOf(path).rest.map(encodeURIComponent).join("/")}`;
 const draftUrl = (edit) => `${app.base(edit.project)}/wiki/drafts/${edit.path.split("/").map(encodeURIComponent).join("/")}`;
 const allEdits = () => [...edits.values(), ...parked.values()];
@@ -1555,6 +1595,8 @@ function blockOf(text) {
 
 function newEdit(found, view, { text = null, sha = found.sha, hold: held = null, ai = false } = {}) {
   const path = page.path, body = withoutFront(found.text);
+  // a text the parser gives up on has no blocks to pick (a draft or a proposal may be one): the source is opened
+  if (view === "block" && tooBigToDraw(text ?? body)) view = "edit";
   const edit = { path, project: app.state.id, title: found.title, view, sha, error: null, outline: [], nodes: {}, timers: {},
     sent: body, opened: body, sending: null, flight: null, sendingKept: false, slow: false, since: 0, savedAt: null,
     saves: 0, savedOnce: false, unsettled: false, hold: null, holdWhy: "", holdShort: "", holdText: null, tries: 0,
@@ -1583,7 +1625,9 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
       make: (title) => makeNote(title, false), self: () => edit.path,
     },
   });
-  edit.preview = createPreview({ render: (value) => linkTables(renderEditing(edit, value), edit.path, value.split("\n")), onLine: (line, target) => takeBlocks(edit, line, target) });
+  // the lines go with the preview only when the text may hold 근거 (tableLinks): a long text is not split for nothing
+  edit.preview = createPreview({ render: (value) => linkTables(renderEditing(edit, value, true), edit.path,
+    /^##\s+근거\s*$/m.test(value) ? value.split("\n") : null), onLine: (line, target) => takeBlocks(edit, line, target) });
   edit.blocks = createBlocks({ ed: edit.ed, render: (value) => renderEditing(edit, unmarked(value)),
     onTask: (line) => edit.ed.toggleTask(line) });
   edit.images = createImages(pictureHost(edit));
@@ -1650,7 +1694,7 @@ function setView(value) {
   focusEditor(now, was);
 }
 
-const tooBigToDraw = (text) => markdown.parse(unmarked(text), { wiki: true })[0]?.pre === true;
+const tooBigToDraw = (text) => text.length > WHOLE || markdown.parse(unmarked(text), { wiki: true })[0]?.pre === true;
 
 // The keyboard into the editor of the view in use.
 function focusEditor(edit, was = null) {
@@ -1913,10 +1957,16 @@ function paintZoom() {
   }
 }
 
-const MAX_CHARS = 60000, WARN_CHARS = 55000;
+// 설정 › 위키 › 노트 크기 제한: null (제한 없음, the default) or characters; the listing says it (limits.edit).
+const sizeLimit = () => (Number.isSafeInteger(data?.limits?.edit) ? data.limits.edit : null);
+const CEILING = 100_000_000;   // bytes of one note (wiki_limits.CEILING): a text longer in characters is surely over
+const ceiling = () => (Number.isSafeInteger(data?.limits?.ceiling) ? data.limits.ceiling : CEILING);
+const overLimit = (n, limit) => `노트 길이(${num(n)}자)가 설정한 노트 크기 제한(${num(limit)}자)을 넘어 저장하지 않았습니다. `
+  + "설정 › 위키에서 제한을 바꾸거나 노트를 나누세요. 입력한 글은 그대로 있고 임시 보관됩니다.";
+const SIZE_REFUSED = new Set(["노트 크기 제한을 넘었습니다", "안전 한도를 넘었습니다", "크기 제한을 넘었습니다"]);
+const OVER_CEILING = "노트가 안전 한도 100 MB를 넘어 저장하지 않았습니다. 노트를 나누세요. 입력한 글은 이 창에 그대로 있습니다.";
 const HINT_OWN = "표시 밖만 고쳤습니다. AI 초안은 계속 갱신됩니다.";
 const HINT_TOOK = `AI가 쓴 부분을 고쳤습니다. 이제 askdb는 이 문서를 덮어쓰지 않습니다. 되돌리면(${/Mac|iPhone|iPad/.test(navigator.platform || "") ? "Cmd" : "Ctrl"}+Z) 다시 갱신됩니다.`;
-const TOO_LONG = "60,000자까지 저장할 수 있습니다. 문서를 나누세요. 넘는 글은 임시 보관만 됩니다.";
 const GONE = "문서가 없어졌습니다. 내 글을 복사해 새 노트에 붙이세요.";
 
 function stateOf(edit) {
@@ -1930,9 +1980,15 @@ function stateOf(edit) {
   return pending(edit) ? ["고치는 중…", "pending"] : ["저장됨", "saved"];
 }
 
-// The words around the editor: the save state, the counts and the hint. Cheap, so it runs on every change.
+// The counts walk the whole text: a long one is counted a moment after the typing stops (longer for a longer text),
+// not on every key. Display only: nothing of the text waits for them.
+const COUNT_NOW = 100_000, UNACKED_LONG = 1_000_000;
+const countDelay = (n) => Math.min(1500, Math.max(150, Math.round(n / 20_000)));
+
+// The words around the editor: the save state, the counts and the hint. The state runs on every change; the counts
+// and the hint too while the text is short (see COUNT_NOW).
 function paintEdit(edit) {
-  const n = edit.nodes, value = edit.ed.value();
+  const n = edit.nodes;
   if (n.state) {
     const [word, tone] = stateOf(edit);
     if (n.state.textContent !== word) n.state.textContent = word;
@@ -1940,14 +1996,25 @@ function paintEdit(edit) {
     if (tone === "saved" && edit.savedAt) n.state.setAttribute("title", `${clock(edit.savedAt)}에 저장`);
     else n.state.removeAttribute("title");
   }
+  if (!n.count && !n.hint) return;
+  clearTimeout(edit.timers.count);
+  const length = edit.ed.core.length?.() ?? edit.ed.value().length;
+  if (length <= COUNT_NOW) paintCounts(edit);
+  else edit.timers.count = setTimeout(() => { if (!edit.dead) paintCounts(edit); }, countDelay(length));
+}
+
+function paintCounts(edit) {
+  const n = edit.nodes, value = edit.ed.value();
   if (n.count) {
     const lines = linesOf(value), caret = edit.view === "read" ? null : edit.ed.caret();
     const where = caret ? `줄 ${num(caret.line)}, 열 ${num(caret.col)} · ` : "";
     const picked = caret?.selected ? ` (${num(caret.selected)}자 선택)` : "";
     const bare = edit.view === "read" ? 0 : (value.match(/!\[\s*(?:\|\d+)?\s*\]\(/g) || []).length;
-    const over = value.length > WARN_CHARS;
-    n.count.classList.toggle("warn", over);
-    n.count.textContent = `${where}${over ? `${num(value.length)} / 60,000자` : `${num(value.length)}자`}${picked} · ${num(lines)}행${bare ? ` · 대체 글이 없는 그림 ${num(bare)}개` : ""}`;
+    // with a limit set (설정 › 위키) the count says it; without one there is none to say
+    const limit = sizeLimit();
+    n.count.classList.toggle("warn", limit !== null && value.length > limit * 0.9);
+    const chars = limit !== null ? `${num(value.length)} / ${num(limit)}자` : `${num(value.length)}자`;
+    n.count.textContent = `${where}${chars}${picked} · ${num(lines)}행${bare ? ` · 대체 글이 없는 그림 ${num(bare)}개` : ""}`;
   }
   if (n.hint) {
     const next = !edit.owned ? (edit.ai && page?.data?.status === "reviewed" && current(edit) ? HINT_AI : "")
@@ -2013,20 +2080,30 @@ function changed(edit, value) {
     clearTimeout(findTimer);
     findTimer = setTimeout(findAgain, 150);
   }
-  if (edit.view === "split") edit.preview.schedule(unmarked(value));
+  // a text without askdb's marker lines is not searched through for them on every key
+  if (edit.view === "split") edit.preview.schedule(value.includes("askdb:auto") ? unmarked(value) : value);
   else if (edit.view === "edit" || edit.view === "block") {
     clearTimeout(edit.timers.outline);
-    edit.timers.outline = setTimeout(() => refreshOutline(edit), value.length > 20000 ? 400 : 150);
+    // a long text is read for its headings a moment after the typing stops, longer for a longer one
+    edit.timers.outline = setTimeout(() => refreshOutline(edit), value.length > 20000 ? Math.max(400, 2 * countDelay(value.length)) : 150);
   }
 }
 
-// The preview's drawing, which also gives the outline of the text it drew.
-function renderEditing(edit, value) {
+// The leading h1 that repeats the title is not drawn, as in 읽기; its lines stay (blank) so that line numbers hold.
+// Only the head of the text is looked at: a long one is not split into lines for it.
+function blankTitle(value, title) {
+  const head = /^(?:[^\S\n]*\n)*[^\n]*/.exec(value)[0];
+  const lines = head.split("\n"), kept = dropTitle([...lines], title);
+  return kept.length < lines.length ? "\n".repeat(lines.length - kept.length) + value.slice(head.length + 1) : value;
+}
+
+// The preview's drawing (and the block view's), which also gives the outline of the text it drew. `growing`: the
+// preview draws a long text in parts, keeping the parts it already drew that did not change.
+function renderEditing(edit, value, growing = false) {
   const outline = [];
-  // the leading h1 that repeats the title is not drawn, as in 읽기; its lines stay (blank) so that line numbers hold
-  const lines = value.split("\n"), kept = dropTitle([...lines], (page?.path === edit.path && page.data?.title) || edit.title);
-  if (kept.length < lines.length) value = "\n".repeat(lines.length - kept.length) + kept.join("\n");
-  const node = renderText(value, new Map(), { rel: edit.path, live: true, outline,
+  value = blankTitle(value, (page?.path === edit.path && page.data?.title) || edit.title);
+  const node = renderText(value, new Map(), { rel: edit.path, live: true, outline, grow: growing,
+    reuse: growing ? edit.preview?.el.querySelector(".wk-grow") : null,
     onTask: (line) => (edit.view === "block" ? edit.blocks.task(line) : edit.ed.toggleTask(line)) }) || h("div", { class: "md" });
   edit.outline = outline;
   paintOutline(edit);
@@ -2034,7 +2111,7 @@ function renderEditing(edit, value) {
 }
 
 function refreshOutline(edit) {
-  edit.outline = outlineOf(markdown.parse(unmarked(edit.ed.value()), { wiki: true }));
+  edit.outline = outlineFor(unmarked(edit.ed.value()));
   paintOutline(edit);
 }
 
@@ -2048,8 +2125,27 @@ const outlineItems = (edit) => edit.outline.map((item) => ({ ...item, go: () => 
   edit.ed.gotoLine(item.line);
 } }));
 
-const domOutline = () => [...col.querySelectorAll(".wk-scroll .md :is(h1,h2,h3,h4)")].map((node) => ({
-  level: Number(node.tagName[1]), text: node.textContent, go: () => node.scrollIntoView({ block: "start", behavior: scrollCalmly() }) }));
+// The 읽기 view's outline: the headings drawn, and every heading of a long page drawn in parts (its part is drawn
+// when its row is pressed).
+function domOutline() {
+  const items = [];
+  for (const md of col.querySelectorAll(".wk-scroll .md")) {
+    const long = grownOutline(md);
+    if (long) {
+      for (const item of long) items.push({ ...item, go: () => {
+        reach(md, item.line, Infinity);
+        const node = md.querySelector(`[data-line="${item.line}"]`);
+        node?.scrollIntoView({ block: "start", behavior: scrollCalmly() });
+      } });
+      continue;
+    }
+    for (const node of md.querySelectorAll(":is(h1,h2,h3,h4)")) {
+      if (node.closest(".md") !== md) continue;
+      items.push({ level: Number(node.tagName[1]), text: node.textContent, go: () => node.scrollIntoView({ block: "start", behavior: scrollCalmly() }) });
+    }
+  }
+  return items;
+}
 
 // --- the info pane and the size of the page ---------------------------------------------------------------
 
@@ -2211,8 +2307,10 @@ function retryOffline() {
 
 // Why the server would refuse a text, before it is sent.
 function refusal(text) {
-  if (text.length > MAX_CHARS) return { why: TOO_LONG, short: "60,000자를 넘었습니다" };
-  if (!text.trim()) return { why: "빈 문서는 저장하지 않습니다.", short: "빈 문서" };
+  const limit = sizeLimit();
+  if (limit !== null && text.length > limit) return { why: overLimit(text.length, limit), short: "노트 크기 제한을 넘었습니다" };
+  if (text.length > ceiling()) return { why: OVER_CEILING, short: "안전 한도를 넘었습니다" };
+  if (!/\S/.test(text)) return { why: "빈 문서는 저장하지 않습니다.", short: "빈 문서" };
   if (/^---\n(?=[A-Za-z_]+:|\{)[\s\S]*?\n---[ \t]*(?:\n|$)/.test(text)) {
     return { why: "본문 맨 앞에 문서 정보(---) 블록을 넣을 수 없습니다.", short: "문서 정보(---)로 시작합니다" };
   }
@@ -2246,7 +2344,7 @@ async function push(edit, how) {
     first: !edit.savedOnce, force: edit.force, restore: edit.restore, ai: edit.ai,
     ...(edit.restore && edit.version ? { version: edit.version } : {}) };
   // sent so that it arrives even if the page goes away meanwhile, when the browser allows that size
-  const kept = new Blob([JSON.stringify(request)]).size <= KEEPALIVE_MAX;
+  const kept = keepable(request, text);
   clearTimeout(edit.timers.save);
   clearTimeout(edit.timers.retry);
   Object.assign(edit, { sending: text, sendingKept: kept, slow: false, error: null, triedAt: Date.now() });
@@ -2292,14 +2390,16 @@ function notSaved(edit, error, text) {
     edit.timers.retry = setTimeout(() => retry(edit), SYNC_RETRY);
   } else if (!error.status || error.status >= 500) {
     hold(edit, "offline");
-    edit.unacked = [...edit.unacked.slice(-4), text];   // the reply may be all that was lost
+    // the reply may be all that was lost; of a long note only the last text is held (memory)
+    edit.unacked = text.length > UNACKED_LONG ? [text] : [...edit.unacked.slice(-4), text];
     edit.timers.retry = setTimeout(() => retry(edit), OFFLINE_RETRY[Math.min(edit.tries, OFFLINE_RETRY.length - 1)]);
     edit.tries += 1;
     edit.timers.draft = setTimeout(() => putDraft(edit), DRAFT_AFTER);
   } else {
-    const gone = error.status === 404;
+    // the server's words as they are (a note over the limit or the ceiling: 413 too_large); nothing is cut
+    const gone = error.status === 404, big = error.code === "too_large";
     const why = gone ? GONE : error.message;
-    hold(edit, "refused", { why, short: why, text: gone ? null : text });
+    hold(edit, "refused", { why, short: big ? "크기 제한을 넘었습니다" : why, text: gone ? null : text });
     edit.timers.draft = setTimeout(() => putDraft(edit), DRAFT_AFTER);
   }
   repaint(edit);
@@ -2322,7 +2422,7 @@ async function staled(edit, text, how) {
   const mine = [edit.sent, text, ...edit.unacked].find((known) => same(server, known));
   if (mine !== undefined && edit.adopted < 3) {
     Object.assign(edit, { sha: found.sha, sent: mine, unacked: [], adopted: edit.adopted + 1, savedOnce: false,
-      saves: edit.saves + 1, hasDraft: true });   // the server kept the refused text
+      saves: edit.saves + 1, hasDraft: true, drafted: null });   // the server kept the refused text
     if (current(edit) && page.data) Object.assign(page.data, found);
     release(edit);
     plan(edit);
@@ -2331,7 +2431,7 @@ async function staled(edit, text, how) {
     return unsaved(edit) ? doSave(edit, how) : true;
   }
   conflicted(edit, found);
-  Object.assign(edit, { hasDraft: true, draftAt: new Date() });   // the server kept it
+  Object.assign(edit, { hasDraft: true, draftAt: new Date(), drafted: null });   // the server kept it
   repaint(edit);
   return false;
 }
@@ -2454,12 +2554,18 @@ function replaceText(edit, text) {
 
 // --- the conflict's choices -----------------------------------------------------------------------------------
 
-// Two texts side by side, compared by the server (both redacted there).
+// Two texts side by side, compared by the wiki's own route (both redacted there): no limit on the length of a
+// note, only what differs is matched. A very long difference is cut for display (`truncated`), never the texts.
 async function difference(project, before, after, names) {
   if (before === after) return h("p", { class: "help" }, "달라진 곳이 없습니다.");
-  const reply = await app.api(`${app.base(project)}/diff`, "POST",
-    { a: { kind: "text", text: before, name: names[0] }, b: { kind: "text", text: after, name: names[1] } });
-  return reply.patch?.text ? diffView(reply.patch.text, { mode: "unified" }) : h("p", { class: "help" }, "달라진 곳이 없습니다.");
+  const reply = await app.api(`${app.base(project)}/wiki/diff`, "POST",
+    { a: { text: before, name: names[0] }, b: { text: after, name: names[1] } });
+  if (!reply.patch?.text) return h("p", { class: "help" }, "달라진 곳이 없습니다.");
+  // diff.js draws a long difference a few thousand rows at a time, with 더 보기 (display only)
+  const view = diffView(reply.patch.text, { mode: "unified" });
+  return reply.patch.truncated
+    ? h("div", { class: "stack" }, callout("info", h("p", { class: "message" }, "차이가 매우 길어 앞부분만 보여 줍니다. 글은 그대로 있습니다.")), view)
+    : view;
 }
 
 async function showConflict(edit) {
@@ -2902,11 +3008,15 @@ function heldCallout(edit, stuck) {
 async function putDraft(edit, leaving_ = false) {
   if (edit.dead || !unsaved(edit)) return;
   const text = edit.blocks.settled();
+  // the server holds this very text already: a long note is not sent again for nothing
+  if (edit.hasDraft && edit.drafted === text && edit.draftedSha === edit.sha && edit.draftedAi === !!edit.ai) {
+    if (!edit.draftAt) { edit.draftAt = new Date(); paintEdit(edit); }
+    return;
+  }
   try {
     const record = { sha: edit.sha, text, ...(edit.ai ? { hold: "ai" } : {}) };
-    await app.api(draftUrl(edit), "PUT", record,
-      { keepalive: leaving_ && new Blob([JSON.stringify(record)]).size <= KEEPALIVE_MAX });
-    edit.hasDraft = true;
+    await app.api(draftUrl(edit), "PUT", record, { keepalive: leaving_ && keepable(record, text) });
+    Object.assign(edit, { hasDraft: true, drafted: text, draftedSha: record.sha, draftedAi: !!record.hold });
     if (!unsaved(edit)) dropDraft(edit);   // saved while it was on its way
     else if (edit.blocks.settled() === text) { edit.draftAt = new Date(); paintEdit(edit); }
   } catch {
@@ -2917,6 +3027,7 @@ async function putDraft(edit, leaving_ = false) {
 function dropDraft(edit) {
   edit.hasDraft = false;
   edit.draftAt = null;
+  edit.drafted = null;
   edit.dropping = app.api(draftUrl(edit), "DELETE", {}).catch(() => {});
 }
 

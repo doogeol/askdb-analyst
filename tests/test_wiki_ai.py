@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import anthropic
 import pytest
 
-from askdb import agent, backends, chats, web, wiki, wiki_ai, wiki_build, wiki_fs
+from askdb import agent, backends, chats, web, wiki, wiki_ai, wiki_build, wiki_fs, wiki_limits
 
 from conftest import Streams, gone
 from test_direct import connect, llm, pick, prove  # noqa: F401
@@ -200,7 +200,7 @@ def test_offsets_are_the_browsers(project, model):
     assert sent_scope(model.calls[-1].prompt) == "바꿀 줄"
 
 
-def test_what_cannot_be_asked(project, model):
+def test_what_cannot_be_asked(project, model, monkeypatch):
     rel = note(project)
     base = held_text(project, rel)
     refused(project, given(project, rel, base.index("문단"), len(base)), "bad_request")
@@ -209,7 +209,10 @@ def test_what_cannot_be_asked(project, model):
     refused(project, {**given(project, rel), "mode": "both"}, "bad_request")
     refused(project, {**given(project, rel), "from": 0, "to": 10_000}, "bad_request")
     refused(project, {**given(project, rel), "path": "../project.yaml"}, "not_found")
-    refused(project, given(project, rel, base="가" * wiki.MAX_EDIT + "\n"), "too_long")
+    with monkeypatch.context() as limited:   # a page over the person's limit: said, and nothing sent
+        limited.setattr(wiki_limits, "limit", lambda: 1000)
+        message = refused(project, given(project, rel, base="가" * 1001 + "\n"), "too_large")
+        assert "설정한 노트 크기 제한(1,000자)" in message and "AI에게 시킬 수 없습니다" in message
     wiki.write_index(project)
     refused(project, {**given(project, rel), "path": "index.md"}, "bad_request")
     assert not model.calls
@@ -268,17 +271,18 @@ def test_askdbs_own_lines_stay(project, model):
     refused(project, given(project, rel, start, len(base)), "kept")
 
 
-def test_answers_that_cannot_be_used(project, model):
+def test_answers_that_cannot_be_used(project, model, monkeypatch):
     rel = note(project)
     request = given(project, rel, *part(held_text(project, rel), "둘째 문단입니다."))
-    for reply, code in (("", "empty"), ("===\n<b></b>", "empty"), ("===\n" + "가" * (wiki.MAX_EDIT + 1), "too_long"),
-                        ("===\n" + "가 " * wiki_ai.MAX_REPLY, "too_long"), ("불가: 모릅니다", "refused")):
+    for reply, code in (("", "empty"), ("===\n<b></b>", "empty"), ("불가: 모릅니다", "refused")):
         model.reply = reply
         refused(project, request, code)
-    model.reply = "===\n" + "가" * 19_000
+    # an answer of any length is taken: the old 60,000 and 200,000 caps are gone
+    model.reply = "===\n" + "가" * 250_000
     long = note(project, "# 긴\n\n" + ("가나다라마바사\n" * 7400) + "끝줄\n", "긴")
     base = held_text(project, long)
-    refused(project, given(project, long, *part(base, "끝줄")), "too_long")
+    made = propose(project, given(project, long, *part(base, "끝줄")))
+    assert len(made["text"]) > 300_000 and made["text"].count("가" * 250_000) == 1
     for error in (backends.BackendError("늦음"), backends.Violation("위반")):
         model.error = error
         with pytest.raises(type(error)):
@@ -293,6 +297,7 @@ def test_the_page_is_the_only_limit_on_what_is_changed(project, model):
     made = propose(project, given(project, rel))
     assert made["sent"]["scope"] == len(base) and made["text"].endswith("끝줄\n덧붙임\n")
     assert len(made["now"]) > 45_000 and len(model.calls[-1].prompt) <= wiki_ai.MAX_PROMPT
+    assert len(model.calls) == 1 and "sections" not in made["sent"]   # one part: one call, as ever
 
 
 def test_a_short_answer_is_said(project, model):
@@ -483,12 +488,15 @@ def test_web_job(project, model, monkeypatch):
         assert c.get(AI).json() == {"running": False, "id": None, "stage": None, "started_at": None,
                                     "result": None, "error": None, "code": None, "mode": None, "path": None,
                                     "title": None, "ask": None, "folder": None, "gone": None,
-                                       "refs": None, "chats": None, "scope": None}
+                                       "refs": None, "chats": None, "scope": None, "progress": None}
         for bad in ({**request, "mode": "x"}, {**request, "ask": ""}, {**request, "ask": "가" * 2001},
                     {**request, "path": "index.md"}, {**request, "to": 10_000}):
             assert post(c, AI, bad).status_code == 400, bad
         assert post(c, AI, {**request, "path": "노트/없음.md"}).status_code == 404
-        assert post(c, AI, {**request, "base": "가" * 200_000}).status_code == 413
+        with monkeypatch.context() as limited:   # a page over the person's limit; no size of its own is refused
+            limited.setattr(wiki_limits, "limit", lambda: 1000)
+            over = post(c, AI, {**request, "base": "가" * 200_000})
+            assert over.status_code == 413 and over.json()["code"] == "too_large"
         assert c.get(AI).json()["id"] is None
         started = post(c, AI, request)
         assert started.status_code == 202
@@ -668,9 +676,13 @@ def test_reference_notes_are_read_masked_and_never_written(project, model):
     request = {"mode": "new", "ask": "하나로", "refs": [rel, other], "evidence": False}
     assert propose(project, request)["sent"]["refs"] == [rel, other]
     refused(project, given(project, rel, refs=["노트/없음.md"]), "bad_request")
+    # notes over what one call carries are read in chunks, never refused for their size
     big = note(project, "# 큰\n\n" + "가" * 40_000 + "\n", "큰1")
     bigger = note(project, "# 큰\n\n" + "나" * 40_000 + "\n", "큰2")
-    refused(project, given(project, rel, refs=[big, bigger]), "too_long")
+    model.calls.clear()
+    result = propose(project, given(project, rel, refs=[big, bigger]))
+    assert result["sent"]["material"]["digested"] and len(model.calls) >= 3
+    assert result["sent"]["refs"] == [big, bigger] and result["sent"]["ref_chars"] > 80_000
 
 
 def talk(project, title="환불 이야기", entries=None):
@@ -693,21 +705,24 @@ def test_a_chat_is_given_for_reference_without_rows_or_keys(project, model):
     assert "[참고 대화] <<<" in prompt and "질문 1: 환불 규칙은?" in prompt and "7일 안에" in prompt
     assert "select 1" in prompt and "docs/refund.md" in prompt and "사진 1장" in prompt
     assert "hunter2secret" not in prompt and "홍길동" not in prompt and "불가: 참고에서" not in prompt
-    assert result["sent"]["chats"] == ["환불 이야기"] and "chat_cut" in result["sent"]
+    assert result["sent"]["chats"] == ["환불 이야기"] and "chat_cut" not in result["sent"]
+    assert result["sent"]["material"] == {"total": 1, "used": 1, "unused": [], "digested": False}
     propose(project, {"mode": "new", "ask": "요약", "evidence": False})
     assert "[참고 대화] <<<" not in model.calls[-1].prompt and "불가: 참고에서 대화를 골라" in model.calls[-1].prompt
 
 
-def test_a_long_chat_keeps_its_newest_exchanges_and_says_so(project, model):
+def test_a_long_chat_is_given_whole(project, model):
     cid = talk(project, entries=[{"question": f"질문{n}", "text": "가" * 5000} for n in range(10)])
     result = propose(project, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": [cid]})
     prompt = model.calls[-1].prompt
-    assert "질문 10:" in prompt and "질문 1:" not in prompt and len(prompt) < 40_000
-    assert result["sent"]["chat_cut"] == ["환불 이야기"]
+    assert "질문 10:" in prompt and "질문 1:" in prompt and len(model.calls) == 1
+    assert "chat_cut" not in result["sent"]
     [listed] = wiki_ai.chat_list(project, None)
-    assert listed["cut"] == 5 and listed["chars"] <= wiki_ai.MAX_CHAT_EACH
+    assert "cut" not in listed and listed["chars"] > 50_000
+    # chats over what one call carries are read in chunks: all of them, none refused, none cut
     many = [talk(project, f"긴{n}", [{"question": "q", "text": "나" * 20_000}]) for n in range(4)]
-    refused(project, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": many}, "too_long")
+    result = propose(project, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": many})
+    assert result["sent"]["material"]["digested"] and result["sent"]["material"]["total"] == 4
 
 
 def test_a_missing_removed_or_foreign_chat_is_refused(project, model, tmp_path):
@@ -739,7 +754,7 @@ def test_the_chat_list_route(project, model):
     cid = talk(project)
     with client(project.root.parent) as c:
         found = c.get(AI + "/chats").json()
-        assert [x["id"] for x in found["chats"]] == [cid] and found["limit"] == wiki_ai.MAX_REFS
+        assert [x["id"] for x in found["chats"]] == [cid] and "limit" not in found and found["most"] == wiki_ai.MAX_REF_NOTES
         reply = post(c, AI, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": [cid]})
         assert reply.status_code == 202
         until(lambda: not c.get(AI).json()["running"])
@@ -759,7 +774,7 @@ def test_a_chosen_source_is_all_the_evidence_can_come_from(project, model, monke
     with client(project.root.parent) as c:
         reply = post(c, AI, {"mode": "new", "ask": "환불", "scope": ["s:nothing"]})
         assert reply.status_code == 409 and reply.json()["code"] == "empty_scope"
-        assert c.get(AI + "/notes").json()["limit"] == wiki_ai.MAX_REFS
+        assert "limit" not in c.get(AI + "/notes").json()
 
 
 def test_the_model_of_one_request(project, model, monkeypatch):
@@ -824,9 +839,16 @@ def test_a_cut_reply_is_never_applied_in_part(project, model):
     result = propose(project, given(project, rel))
     assert "8번째 줄의 내용입니다.\n아홉 번째 줄입니다." in result["text"] and result["text"].count("8번째") == 1
     assert result["notices"][0]["code"] == "joined"
-    for rest in (start[-40:] + "끝 표시 없음", "겹치지 않는 이어 쓰기\n" + wiki_ai.END, backends.Cut("")):
+    # a continuation that ended well is taken without the end mark, and one that repeats nothing is put after
+    # what arrived: never dropped, never doubled
+    for rest, words in ((start[-40:] + "끝 표시 없음", "8번째 줄의 내용입니다.\n끝 표시 없음"),
+                        ("겹치지 않는 이어 쓰기\n" + wiki_ai.END, "8번째 줄의 내용입니다.\n겹치지 않는 이어 쓰기")):
         replies(model, backends.Cut(start), rest)
-        refused(project, given(project, rel), "cut")
+        result = propose(project, given(project, rel))
+        assert words in result["text"] and result["text"].count("8번째") == 1
+    # a cut continuation that brings nothing, or nothing to go on from: nothing is put in
+    replies(model, backends.Cut(start), backends.Cut(""))
+    refused(project, given(project, rel), "cut")
     replies(model, backends.Cut(""))
     refused(project, given(project, rel), "cut")
 

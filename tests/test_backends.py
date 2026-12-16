@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import json
+import threading
 import os
 import re
 import shutil
@@ -140,7 +141,8 @@ def test_adapter_parsing():
     assert layer["mcp"]["servers"]["askdb"] == {"type": "local", "command": ["py", "x"], "disabled": False}
     assert layer["mcp"]["servers"]["mine"]["disabled"] is True and set(layer["mcp"]["servers"]) == {"askdb", "mine"}
     assert [(r["action"], r["effect"]) for r in layer["permissions"]] == [
-        ("*", "deny"), ("askdb_run_sql", "allow"), ("askdb_report", "allow"), ("askdb_read_web", "allow")]
+        ("*", "deny"), ("askdb_run_sql", "allow"), ("askdb_report", "allow"), ("askdb_read_web", "allow"),
+        ("askdb_read_many", "allow"), ("askdb_find_pages", "allow"), ("askdb_site_search", "allow"), ("askdb_sitemap", "allow")]
     assert all(r["resource"] == "*" for r in layer["permissions"])
     assert layer["update"] == "disable" and layer["share"] == "disabled" and "autoupdate" not in layer
 
@@ -771,7 +773,7 @@ def test_the_digest_leaves_out_pages_and_decks():
     for blocks in ("```html\n```", "```html\n\n```", "```html\n<p>", "```html\n<p>\n\n", "~~~html\r\n<p>\r\n~~~"):
         assert agent.digest(agent.Answer(text="앞\n" + blocks)) == "앞\n(HTML 생략)", blocks
     long = agent.digest(agent.Answer(text="가" * 5000, sql="SELECT 2"))
-    assert long == "가" * 2000 + "\nSQL:\nSELECT 2"
+    assert long == "가" * 5000 + "\nSQL:\nSELECT 2"  # 0.9 longctx: no 2000-character cut
 
 
 def serves(fake_cli):
@@ -881,9 +883,11 @@ def test_slow_queries_leave_the_loop_free(fake_cli, shop, monkeypatch, mode):
 def test_a_settings_file_being_replaced_is_read_again(monkeypatch, failures):
     path = write_settings(json.dumps({"backend": "claude_api"}))
     real, left = Path.read_text, [failures]
+    target = path.resolve()  # the same file however its path was spelled (a run's earlier tests may differ)
+    me = threading.get_ident()  # a worker thread an earlier test left running may read the settings too
 
     def locked(self, *args, **kwargs):
-        if self == path and left[0]:
+        if threading.get_ident() == me and self.name == path.name and self.resolve() == target and left[0]:
             left[0] -= 1
             raise PermissionError(13, "in use")
         return real(self, *args, **kwargs)
@@ -1017,7 +1021,9 @@ def test_the_catalog_falls_back_to_the_plain_list(fake_cli, monkeypatch, kind):
         monkeypatch.setenv("FAKE_CATALOG", kind)
     found = read_catalog()
     assert found["supported"] and found["variants_known"] is False and found["error"] == backends.IDS_ONLY
-    assert found["models"] == [{"id": i, "name": i, "tools": None, "variants": None, "proven": False,
+    unknown = {"tokens": None, "output": None, "source": "unknown", "label": "알 수 없음",
+               "note": "알 수 없음 — 직접 입력할 수 있습니다"}  # 0.9: a window only from a source that said it
+    assert found["models"] == [{"id": i, "name": i, "tools": None, "variants": None, "window": unknown, "proven": False,
                                 "text_mode": False, "failed": None, "tested_at": None, "tested_version": None}
                                for i in ("corp/llm-a", "corp/llm-b")]
     assert found["default"]["resolved"] is None

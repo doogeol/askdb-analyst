@@ -812,7 +812,7 @@ def test_web_build_and_questions(project, held, monkeypatch):
         assert {p["path"] for p in done["pages"]} >= {"index.md", "terms/순매출.md", "sources/shop.md"}
         assert done["pages"][1]["kind"] and set(done["pages"][1]) == {
             "path", "title", "kind", "status", "origin", "stale", "body", "updated", "sources",
-            "folder", "aliases", "tags", "built", "changed", "html",  # the editor's (design §9)
+            "folder", "aliases", "tags", "built", "changed", "html", "bytes",  # the editor's (design §9)
             "owner", "review_days", "checked", "due", "snoozed"}  # the review cycle (design wiki more §4)
         assert wiki.read_json(project.local / "wiki.json") == {"version": 1, "sources": ["shop"]}
         assert "wiki" not in project.config_path.read_text(encoding="utf-8")
@@ -920,11 +920,16 @@ def test_web_page_actions(project, held):
         assert (reply.status_code, reply.json()["code"]) == (409, "stale")
         assert files(project)["terms/순매출.md"] == before
         sha = c.get(url).json()["sha"]
-        reply = post(c, url, {"action": "edit", "text": "가" * 60_001, "sha": sha})
+        reply = post(c, url, {"action": "edit", "text": " \n", "sha": sha})
         assert reply.status_code == 400 and files(project)["terms/순매출.md"] == before
         assert post(c, url, {"action": "accept", "sha": sha}).status_code == 409
         assert post(c, url, {"action": "delete", "sha": sha}).status_code == 400
-        assert post(c, url, {"action": "edit", "sha": sha, "text": "x" * 300_000}).status_code == 413
+        assert post(c, url, {"action": "edit", "sha": sha, "text": "x" * 300_000}).status_code == 200  # no cap
+        sha = c.get(url).json()["sha"]
+        assert c.put("/api/settings/wiki", json={"limit": 1000}, headers=HEADERS).json()["limit"] == 1000
+        over = post(c, url, {"action": "edit", "sha": sha, "text": "x" * 1001})
+        assert over.status_code == 413 and "노트 크기 제한(1,000자)" in over.json()["error"]
+        assert c.put("/api/settings/wiki", json={"limit": None}, headers=HEADERS).json()["limit"] is None
         for path in ("/pages/terms/..%2F..%2Fproject.yaml", "/pages/terms/%2E%2E", "/pages/people/x",
                      "/pages/term/순매출", "/pages/terms/%00", "/pages/index/x"):
             assert c.get(API + path).status_code == 404, path
@@ -1033,8 +1038,8 @@ def test_edit_action_is_unchanged(project, scripted):
     assert body_of(project, TERM) == "# 새 글\n본문\n" and "auto_sha" not in page(project, TERM).meta
     assert wiki.act(project, "terms", "순매출.md", "review", None) is not None  # the command line's two-part form
     assert page(project, TERM).status == "reviewed"
-    for bad in (None, "", "  ", "가" * (wiki.MAX_EDIT + 1)):
-        with pytest.raises(wiki.WikiError, match="text: 1~60000"):
+    for bad in (None, "", "  "):
+        with pytest.raises(wiki.WikiError, match="text: "):
             wiki.act(project, "terms", "순매출", "edit", None, bad)
     with pytest.raises(wiki.WikiError, match="action 은"):
         wiki.act(project, "terms", "순매출", "delete", None)
@@ -1167,7 +1172,8 @@ def test_web_tree_routes(project, scripted):
         assert first["names"]["terms/순매출"] == TERM and first["names"]["순매출"] == TERM and first["ambiguous"] == []
         assert first["pinned"] == []
         assert first["trash"] == {"count": 0, "bytes": 0}
-        assert first["limits"] == {"pages": 2000, "edit": 60_000, "image": 10_000_000, "images": 500_000_000, "depth": 3}
+        assert first["limits"] == {"pages": 2000, "edit": None, "ceiling": 100_000_000, "image": 10_000_000,
+                                   "images": 500_000_000, "depth": 3}
         assert all(set(p) >= {"folder", "aliases", "tags", "built", "changed"} for p in first["pages"])
         by_path = {p["path"]: p for p in first["pages"]}
         assert by_path["index.md"]["folder"] == "" and by_path[TERM]["folder"] == "terms" and by_path[TERM]["built"]
@@ -1267,12 +1273,11 @@ def test_web_tree_refusals(project, scripted):
                 reply = c.post(API + path, content=raw, headers={**HEADERS, "Content-Type": "application/json"})
                 assert reply.status_code == 400, (path, raw)
         assert c.post(API + "/tree/note", content="{}", headers={**HEADERS, "Content-Type": "text/plain"}).status_code == 415
-        # sizes: 64 kB for the tree routes, 256 kB for a page
+        # sizes: 64 kB for the tree routes; a page has no cap but the safety ceiling (wiki_limits)
         big = c.post(API + "/tree/note", content=json.dumps({"folder": "", "title": "가" * 30_000}),
                      headers={**HEADERS, "Content-Type": "application/json"})
         assert big.status_code == 413
-        assert post(c, f"{API}/pages/{note}", {"action": "save", "sha": sha, "text": "x" * 300_000}).status_code == 413
-        refused(400, "bad_request", f"/pages/{note}", {"action": "save", "sha": sha, "text": "가" * 60_001})
+        refused(400, "bad_request", f"/pages/{note}", {"action": "save", "sha": sha, "text": " \n"})
         # refusals of the operations
         refused(404, "not_found", "/tree/delete", {"path": "노트/없음.md", "type": "page", "sha": sha})
         refused(404, "not_found", "/tree/delete", {"path": "../x", "type": "folder"})
@@ -1374,11 +1379,9 @@ def test_web_drafts(project, scripted):
         assert rel in [p["path"] for p in c.get(API).json()["pages"]]
         assert c.get(f"{API}/drafts/{rel.removesuffix('.md')}").json() == got
         # sizes and types
-        # a text too long to be saved is still kept, up to twice the limit of a page
+        # no cap on unsaved text but the safety ceiling (wiki_limits)
         assert c.put(f"{API}/drafts/{rel}", json={"sha": sha, "text": "가" * 100_000}, headers=HEADERS).status_code == 200
-        big = c.put(f"{API}/drafts/{rel}", json={"sha": sha, "text": "x" * 120_001}, headers=HEADERS)
-        assert big.status_code == 400
-        assert c.put(f"{API}/drafts/{rel}", json={"sha": sha, "text": "x" * 500_000}, headers=HEADERS).status_code == 413
+        assert c.put(f"{API}/drafts/{rel}", json={"sha": sha, "text": "x" * 500_000}, headers=HEADERS).status_code == 200
         assert c.put(f"{API}/drafts/{rel}", json={"sha": sha}, headers=HEADERS).status_code == 400
         assert c.put(f"{API}/drafts/노트/없음.md", json={"sha": sha, "text": "x"}, headers=HEADERS).status_code == 404
         assert c.put(f"{API}/drafts/..%2Fx.md", json={"sha": sha, "text": "x"}, headers=HEADERS).status_code == 404
@@ -1450,10 +1453,10 @@ def test_an_unreadable_page_keeps_its_draft(project, monkeypatch):
         wiki_fs.draft_put(project, note, c.get(f"{API}/pages/{note}").json()["sha"], "글")
         real = wiki.read_page
 
-        def flaky(rel, path):
+        def flaky(rel, path, *rest):
             if rel == note:
                 raise OSError("busy")
-            return real(rel, path)
+            return real(rel, path, *rest)
 
         monkeypatch.setattr(wiki, "read_page", flaky)
         assert note not in {p["path"] for p in c.get(API).json()["pages"]}

@@ -228,6 +228,8 @@ def parse(kind: str, path: Path, tmp: Path | None = None):
     if kind == "mail":
         from . import mail
 
+        if tmp is not None:  # (row, body, notes, pictures, size, sha); pictures are paths, never bytes
+            return (*mail.read_with_pictures(path, Path(tmp)), *measure(path))
         return (*mail.read(path), *measure(path))
     if kind == "office":  # .docx .pptx
         from . import ingest
@@ -235,6 +237,14 @@ def parse(kind: str, path: Path, tmp: Path | None = None):
         return (ingest.office_text(path), *measure(path))
     if kind == "xlsx":
         return xlsx_sheets(path, tmp)
+    if kind == "embedded":  # the pictures (as files in tmp) and tables inside a PDF / Office / ODF / HWPX file
+        from . import doctables
+
+        return doctables.embedded(path, Path(tmp))
+    if kind == "thumbs":  # `path` is a job file (imgstore.make_thumbs): pictures are decoded here, not in the app
+        from . import imgstore
+
+        return imgstore.make_thumbs(path, tmp)
     if ":" in kind:  # "module:function", asked by this program only (tests give readers that hang or crash)
         import importlib
 

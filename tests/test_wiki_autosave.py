@@ -89,7 +89,7 @@ def test_a_model_text_is_not_approved(project, scripted):
     assert wiki_history.listing(project, TERM)[0]["why"] == "ai"
 
 
-@pytest.mark.parametrize("body", ["가" * 60_001, "", " \n", "---\ntitle: x\n---\n글\n", None, 5])
+@pytest.mark.parametrize("body", ["", " \n", "---\ntitle: x\n---\n글\n", None, 5])
 def test_a_refused_text_changes_nothing(project, note, body):
     before = (project.wiki / note).read_bytes()
     with pytest.raises(wiki.WikiError):
@@ -278,15 +278,18 @@ def found(project, word):
 
 
 def test_a_save_writes_the_file_and_the_search_follows(project, note, monkeypatch):
-    quiet(monkeypatch, 0.4)
+    quiet(monkeypatch, 1.0)
     with client(project.root.parent) as c:
         calls = counted(monkeypatch)
         for word in ("하나", "둘둘", "셋셋"):
+            saved = time.monotonic()  # the server takes the save's moment after this
             reply = put(c, note, f"# 메모\n{word}낱말\n", auto=True)
             assert reply.status_code == 200 and reply.json()["listed"] is False
-        assert "셋셋낱말" in text(project, note) and not calls
+        assert "셋셋낱말" in text(project, note)
         until(lambda: found(project, "셋셋낱말"))
-        assert len(calls) == 1
+        # one index, the quiet time after the last save (measured: a slow runner may take long over
+        # the saves themselves); less one step of the Windows clock
+        assert len(calls) == 1 and calls[0] - saved >= 1.0 - 0.02
         assert put(c, note, "# 메모\n넷넷낱말\n", auto=True, settle=True).status_code == 200
         until(lambda: len(calls) == 2)
         assert calls[1] - calls[0] > 0

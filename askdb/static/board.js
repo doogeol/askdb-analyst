@@ -5,6 +5,7 @@ import { h, fill, btn, icon, openMenu, openDialog, confirmDialog, iconButton, to
 import { timeText } from "./basis.js";
 import * as reports from "./reports.js";
 import * as keywords from "./keywords.js";
+import * as relpics from "./relpics.js"; // relpics
 
 const AGAIN = 3000;  // ms before a refresh that a sync put off is asked for again
 
@@ -180,6 +181,7 @@ function draw(box) {
 }
 
 function body(card) {
+  if (card.view === "pictures") return relpics.boardBody(app, card); // relpics
   if (card.state === "pending") return h("p", { class: "board-wait" }, "아직 계산하지 않았습니다.");
   if (card.state === "error") return h("p", { class: "board-failed", role: "alert" }, icon("warn"), card.message);
   if (card.view === "number") {
@@ -209,7 +211,7 @@ function cardNode(card, index) {
   ].filter(Boolean)), { tip: "카드 메뉴" });
   more.setAttribute("aria-haspopup", "menu");
   more.setAttribute("data-key", `db-menu-${card.id}`);
-  const times = card.state === "pending" ? ""
+  const times = card.state === "pending" || card.view === "pictures" ? ""  // relpics: no data time
     : [`자료 기준 ${card.synced_at ? timeText(card.synced_at) : "알 수 없음"}`,
       card.ran_at && `계산 ${timeText(card.ran_at)}`].filter(Boolean).join(" · ");
   // A heading and its names carry no marks (markdown.js "plain"): the words alone.

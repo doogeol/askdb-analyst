@@ -13,7 +13,7 @@ import re
 import secrets
 from pathlib import Path
 
-from . import basis, boards, chats, chart
+from . import basis, boards, chats, chart, relpics
 from .boards import BoardError
 from .config import Project
 from .db import QueryError, run_query
@@ -36,6 +36,8 @@ def title_of(text) -> str:
 # --- the cards ----------------------------------------------------------------------------------
 
 def _good(card) -> bool:
+    if isinstance(card, dict) and card.get("view") == relpics.CARD_VIEW:  # a gallery of related pictures
+        return CARD_ID.fullmatch(str(card.get("id"))) is not None and relpics.card_ok(card)
     return (isinstance(card, dict) and isinstance(card.get("id"), str) and CARD_ID.fullmatch(card["id"]) is not None
             and isinstance(card.get("title"), str) and card.get("view") in VIEWS
             and isinstance(card.get("sql"), str) and card.get("w") in (1, 2)
@@ -184,6 +186,8 @@ def _shape(card: dict, result: dict) -> dict:
 def compute(project: Project, card: dict) -> dict | None:
     """Run one card and cache the outcome. None when the data changed while it ran: what was read
     cannot be dated, so it is not kept."""
+    if card.get("view") == relpics.CARD_VIEW:  # nothing to compute: the pictures are stored with the card
+        return {}
     key, at = warehouse_key(project), basis.data_time(project)
     if key is None:
         return None
@@ -210,6 +214,8 @@ def refresh(project: Project, force: bool = False) -> None:
 
 def view(project: Project, card: dict) -> dict:
     """A card as the page gets it: never its SQL."""
+    if card.get("view") == relpics.CARD_VIEW:
+        return relpics.card_view(card)
     out = {key: card.get(key) for key in ("id", "title", "view", "w", "from", "question", "created")}
     found = cached(project, card)
     if found is None:

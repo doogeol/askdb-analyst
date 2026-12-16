@@ -69,12 +69,12 @@ import { h } from "./ui.js";
 import { sniff } from "./code.js";
 import * as kw from "./keywords.js";
 
-const LIMIT = 200000;       // characters
+const LIMIT = 200000;       // characters read in one go: a longer text is read in pieces (chunks)
 const MAX_NEST = 16;        // emphasis inside emphasis
 const MAX_QUOTE = 8;        // quotes inside quotes
 const MAX_LEVEL = 4;        // list levels
 const MAX_COLUMNS = 64;     // more is not read as a table
-const MAX_CELLS = 20000;    // more and the text is shown as it is: short rows are padded to every column
+const MAX_CELLS = 20000;    // more and that table is shown as it is: short rows are padded to every column
 let WIKI = false;           // set by parse() for the duration of one call
 
 const SAFE_URL = /^(?:https?:\/\/|mailto:)[^\u0000- \u007f-\u009f]*$/i;
@@ -662,12 +662,15 @@ function parseBlocks(lines, depth, seen, base = 0) {
         return align.map((_, column) => parseInline(found[column] || ""));
       };
       const head = row(line);
-      const rows = [];
+      let rows = [];
       for (i += 2; i < lines.length && lines[i].includes("|") && !interrupts(lines, i, depth); i++) {
+        if (!rows) continue;  // too large: read to its end, kept as typed
         rows.push(row(lines[i]));
-        if (rows.length * align.length > MAX_CELLS) throw new RangeError("table too large");
+        if (rows.length * align.length > MAX_CELLS) rows = null;
       }
-      put({ type: "table", align, head, rows });
+      // Only this table falls back to its text; the rest of the answer keeps its formatting.
+      if (rows) put({ type: "table", align, head, rows });
+      else put({ type: "paragraph", pre: true, inline: [text(lines.slice(at, i).join("\n"))] });
       continue;
     }
     const item = itemAt(line);
@@ -685,16 +688,83 @@ function parseBlocks(lines, depth, seen, base = 0) {
   return blocks;
 }
 
-const asIs = (source) => [{ type: "paragraph", pre: true, inline: [text(kw.strip(source))], line: 1 }];
+const asIs = (source, line = 1, end = line) => [{ type: "paragraph", pre: true, inline: [text(kw.strip(source))], line, end }];
+
+// A text longer than LIMIT is cut at top-level block boundaries (a blank line outside a fence) into pieces of at
+// most LIMIT characters, each read on its own: [from, to) line ranges. A single block longer than LIMIT is a piece
+// of its own (and is kept as typed).
+export function chunkLines(lines, limit = LIMIT) {
+  const pieces = [];
+  let start = 0, size = 0, cut = -1, cutSize = 0, open = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (open) {
+      const end = FENCE_END.exec(line);
+      if (end && end[1][0] === open[0] && end[1].length >= open.length) open = null;
+    } else {
+      const fence = FENCE.exec(line);
+      if (fence) open = fence[1];
+      else if (blank(line) && i > start) { cut = i; cutSize = size; }
+    }
+    size += line.length + 1;
+    if (size > limit && cut > start) {
+      pieces.push([start, cut]);
+      start = cut;
+      size -= cutSize;
+      cut = -1;
+    }
+  }
+  if (start < lines.length || !pieces.length) pieces.push([start, lines.length]);
+  return pieces;
+}
+
+// The top-level html and svg fences of lines that were not read: counted all the same, so the blocks after them
+// keep the numbers of the server's md.fences.
+function countFences(lines, seen) {
+  let open = null;
+  for (const line of lines) {
+    if (open) {
+      const end = FENCE_END.exec(line);
+      if (end && end[1][0] === open[0] && end[1].length >= open.length) open = null;
+      continue;
+    }
+    const fence = FENCE.exec(line);
+    if (!fence) continue;
+    open = fence[1];
+    const lang = fence[2].toLowerCase();
+    const name = PAGE_LANGS.includes(lang) ? "html" : lang;
+    if (name === "html" || name === "svg") seen[name]++;
+  }
+}
 
 export function parse(source, options) {
   const value = options?.partial === true ? kw.settled(source) : String(source ?? "");
-  if (value.length > LIMIT) return asIs(value);
   WIKI = options?.wiki === true;
   try {
-    return parseBlocks(value.split(/\r\n?|\n/), 0, { html: 0, svg: 0 });
-  } catch {
-    return asIs(value);
+    const lines = value.split(/\r\n?|\n/);
+    if (value.length <= LIMIT) {
+      try {
+        return parseBlocks(lines, 0, { html: 0, svg: 0 });
+      } catch {
+        return asIs(value);
+      }
+    }
+    const seen = { html: 0, svg: 0 };
+    return chunkLines(lines).flatMap(([from, to]) => {
+      const part = lines.slice(from, to);
+      const size = part.reduce((sum, line) => sum + line.length + 1, 0);
+      const kept = { ...seen };
+      if (size <= LIMIT) {
+        try {
+          return parseBlocks(part, 0, seen, from);
+        } catch {
+          Object.assign(seen, kept);  // a piece that failed is kept as typed; the others are read as usual
+        }
+      }
+      countFences(part, seen);
+      const typed = part.join("\n").replace(/^\n+|\n+$/g, "");
+      return typed ? asIs(typed, from + 1, to) : [];
+    });
   } finally {
     WIKI = false;
   }
@@ -872,4 +942,56 @@ export function renderText(source, ctx) {
     console.error(error);
     return [h("p", { class: "md-pre" }, kw.strip(source))];
   }
+}
+
+export const PROGRESSIVE = 60000;  // characters: a longer text is drawn into its box in steps
+const STEP = 20000;                // characters of source drawn per step
+
+const later = (work) => (typeof requestIdleCallback === "function" ? requestIdleCallback(work, { timeout: 200 })
+  : setTimeout(work, 0));
+
+// renderText into `box`, all of it. A text longer than PROGRESSIVE (and a ctx without `cite`, whose numbers must all
+// be known when the answer is made) is drawn in steps: the first one now, the rest in later tasks, so that the page
+// keeps answering. Nothing is left out; the steps stop when the box has left the page. aria-busy while drawing.
+export function renderInto(box, source, ctx) {
+  const value = String(source ?? "");
+  if (value.length <= PROGRESSIVE || ctx.cite) {
+    box.append(...renderText(value, ctx));
+    return;
+  }
+  let blocks;
+  try {
+    blocks = parse(value);
+  } catch (error) {
+    console.error(error);
+    box.append(h("p", { class: "md-pre" }, value));
+    return;
+  }
+  const lines = value.split(/\r\n?|\n/);
+  const sizeOf = (block) => {
+    let size = 0;
+    for (let i = (block.line || 1) - 1; i < Math.min(block.end || block.line || 1, lines.length); i++) size += lines[i].length + 1;
+    return size;
+  };
+  const seen = { slides: 0, diffs: 0, shows: 0 };
+  let next = 0, started = false;
+  const step = () => {
+    if (started && !box.isConnected) return;  // the turn was taken off the page
+    started = true;
+    const from = next;
+    let size = 0;
+    while (next < blocks.length && (next === from || size < STEP)) size += sizeOf(blocks[next++]);
+    const part = blocks.slice(from, next);
+    try {
+      box.append(...blockNodes(part, ctx, seen, true));
+    } catch (error) {
+      console.error(error);
+      const first = (part[0].line || 1) - 1, last = part[part.length - 1].end || lines.length;
+      box.append(h("p", { class: "md-pre" }, lines.slice(first, last).join("\n")));
+    }
+    if (next < blocks.length) later(step);
+    else box.removeAttribute("aria-busy");
+  };
+  if (blocks.length > 1) box.setAttribute("aria-busy", "true");
+  step();
 }

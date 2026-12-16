@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import wiki
+from . import wiki, wiki_limits
 from .ingest import redact
 
-MAX_TEXT = 1_000_000          # characters scanned in one text
+MAX_TEXT = wiki_limits.CEILING  # characters scanned in one text: all of a note (no cap but the ceiling)
 MAX_CACHE_TEXT = 64 * 1024 * 1024  # characters of folded text kept in the cache, all pages together
 EXCERPT = 160
 MAX_BACKLINK_PAGES, MAX_BACKLINK_EXCERPTS, MAX_RESULTS = 50, 3, 50
@@ -402,6 +402,7 @@ def apply_retarget(project, moved: dict[str, str], renamed: dict | None = None, 
     with wiki.lock(project):
         texts, found, lossy, before = {}, {}, set(), []
         for page in wiki.pages(project):
+            page = wiki.whole(page)
             old = inverse.get(page.rel, page.rel)
             old_page = wiki.parse_page(old, page.path, page.raw, page.big)
             if old in renamed:
@@ -472,6 +473,7 @@ def _entries(project) -> list[tuple[wiki.Page, _Entry]]:
         key = (stat.st_mtime_ns, stat.st_size)
         entry = cache.get(page.rel)
         if entry is None or entry.key != key:
+            page = wiki.whole(page)
             text = page.raw.decode("utf-8", "replace")
             entry = cache[page.rel] = _Entry(key, scan(text), fold(_body(page)))
         out.append((page, entry))
@@ -523,7 +525,7 @@ def backlinks(project, rel: str) -> list[dict]:
         for page, entry in entries:
             if page.rel == rel or page.status == "rejected" or page.kind == "index":
                 continue
-            raw = page.raw.decode("utf-8", "replace")[:MAX_TEXT]
+            raw = None  # read (whole) only for a page that links here
             excerpts, lines = [], set()
             for link in entry.scan["links"]:
                 if link["kind"] == "wiki":
@@ -533,6 +535,8 @@ def backlinks(project, rel: str) -> list[dict]:
                 if there != rel or link["line"] in lines or len(excerpts) == MAX_BACKLINK_EXCERPTS:
                     continue
                 lines.add(link["line"])
+                if raw is None:
+                    raw = wiki.whole(page).raw.decode("utf-8", "replace")[:MAX_TEXT]
                 first = raw.rfind("\n", 0, link["start"]) + 1
                 last = raw.find("\n", link["end"])
                 last = len(raw) if last < 0 else last
@@ -578,12 +582,20 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
             if match is not None:
                 found["tag"].append({**row, "where": "tag", "line": 0, "excerpt": "#" + redact(match)[0]})
                 continue
-            folded = entry.folded if entry.folded is not None else fold(_body(page))
+            folded = entry.folded if entry.folded is not None else fold(_body(wiki.whole(page)))
             at = folded.find(wanted)
             if at >= 0:
                 number = folded.count("\n", 0, at) + 1
-                lines = nfc(_body(page)).split("\n")
-                line = lines[number - 1] if number <= len(lines) else ""
+                body = nfc(_body(wiki.whole(page)))
+                start = 0
+                for _ in range(number - 1):  # the one line, not a list of every line of a long page
+                    after = body.find("\n", start)
+                    if after < 0:
+                        start = -1
+                        break
+                    start = after + 1
+                end = body.find("\n", start) if start >= 0 else -1
+                line = "" if start < 0 else body[start:end if end >= 0 else len(body)]
                 inside = max(0, fold(line).find(wanted))
                 found["body"].append({**row, "where": "body", "line": number, "excerpt": _excerpt(
                     line, inside, inside + len(wanted))["text"]})

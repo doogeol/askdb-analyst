@@ -52,7 +52,7 @@ def test_read_matches_extract_and_continues(open_site, tmp_path):
                 + "".join("<p>" + "가" * 1000 + "</p>" for _ in range(40)) + "<a href='/menu/week'>w</a><a href='/other/x'>o</a>", title="식단")
     open_site.pages = {"/menu/": html, "/menu/week": page("주간")}
     r = reader(tmp_path, open_site)
-    first = r.read(open_site.url("/menu/"))
+    first = r.read(open_site.url("/menu/"), full=True)
     expect = website.extract(html, open_site.url("/menu/"))
     body = first["text"].split("\n", 1)[1].rsplit("\n", 1)[0]
     assert body.startswith(expect.text[:200]) and first["title"] == "식단"
@@ -242,7 +242,7 @@ def test_a_line_imitating_this_calls_end_marker_is_dropped(open_site, tmp_path, 
 def test_limits(open_site, tmp_path):
     names = [f"/menu/p{i}" for i in range(14)]
     open_site.pages = {"/menu/": home(*names), **{n: page(n) for n in names}}
-    r = reader(tmp_path, open_site)
+    r = reader(tmp_path, open_site, live_pages=5, live_requests=12)
     r.read(open_site.url("/menu/"))
     for n in names[:4]:
         r.read(open_site.url(n))
@@ -251,24 +251,22 @@ def test_limits(open_site, tmp_path):
     # request budget counts failures; page budget does not
     open_site.pages.update({f"/menu/q{i}": (404, {}, b"") for i in range(20)})
     open_site.pages["/menu/"] = home(*[f"/menu/q{i}" for i in range(20)])
-    r = reader(tmp_path, open_site)
+    r = reader(tmp_path, open_site, live_pages=5, live_requests=12)
     r.read(open_site.url("/menu/"))
     reasons = [refusal(r, open_site.url(f"/menu/q{i}")).reason for i in range(14)]
-    assert reasons[0] == "HTTP 404" and "쪽수(5)" in reasons[-1]
+    assert reasons[0] == "HTTP 404" and "요청 수(12)" in reasons[-1]
     assert len(open_site.requests) <= 2 + 12 + 5 + 1
 
 
 def test_byte_budget_and_failure_memory(open_site, tmp_path, monkeypatch):
-    monkeypatch.setattr(live, "MAX_BYTES", 5000)
     open_site.pages = {"/menu/": home("/menu/a", "/menu/b", "/menu/dead"),
-                       "/menu/a": page("a" * 6000), "/menu/b": page("b"), "/menu/dead": (404, {}, b"")}
-    r = reader(tmp_path, open_site)
+                       "/menu/a": page("a " * 600_000), "/menu/b": page("b"), "/menu/dead": (404, {}, b"")}
+    r = reader(tmp_path, open_site, live_mb=1)
     r.read(open_site.url("/menu/"))
-    assert "양을 다 썼습니다" in refusal(r, open_site.url("/menu/a")).reason
+    assert "양(1MB)을 다 썼습니다" in refusal(r, open_site.url("/menu/a")).reason
     n = len(open_site.requests)
-    assert "양을 다 썼습니다" in refusal(r, open_site.url("/menu/b")).reason
+    assert "양(1MB)을 다 썼습니다" in refusal(r, open_site.url("/menu/b")).reason
     assert len(open_site.requests) == n
-    monkeypatch.setattr(live, "MAX_BYTES", 3_000_000)
     r = reader(tmp_path, open_site)
     r.read(open_site.url("/menu/"))
     refusal(r, open_site.url("/menu/dead"))
@@ -278,10 +276,10 @@ def test_byte_budget_and_failure_memory(open_site, tmp_path, monkeypatch):
 
 
 def test_total_time_limit(open_site, tmp_path, monkeypatch):
-    monkeypatch.setattr(live, "TOTAL_TIME", 1.5)
     monkeypatch.setattr(website, "DELAY", 0.8)
     open_site.pages = {"/menu/": home("/menu/a", "/menu/b"), "/menu/a": page("a"), "/menu/b": page("b")}
     r = reader(tmp_path, open_site)
+    r.seconds = 1.5
     r.read(open_site.url("/menu/"))
     assert "시간" in "".join(_try(r, open_site.url(p)) for p in ("/menu/a", "/menu/b"))
 
@@ -306,7 +304,7 @@ def test_allowed_names(tmp_path, open_site):
     assert live.allowed(project, ["폴더"]) == []
     r = live.Reader(project, ["꺼짐", "동의없음", "식당", "없는이름"])
     assert [s["name"] for s in r.sources] == ["식당"]
-    assert "(이 주소 아래만, 내부)" in live.note(project, ["식당"]) and live.note(project, []) == ""
+    assert "(이 주소 아래만, 내부; 한 질문에 20쪽까지" in live.note(project, ["식당"]) and live.note(project, []) == ""
     token = live.ALLOWED.set(["식당", "공지"])
     assert live.mcp_args() == ["--live", "식당", "공지"]
     live.ALLOWED.reset(token)
@@ -324,8 +322,9 @@ def test_tool_exposure_and_trace(open_site, tmp_path):
     trace.touch()
     assert tools(build_server(project)) == ["run_sql"]
     assert tools(build_server(project, trace)) == ["run_sql", "report"]
-    assert tools(build_server(project, trace, live=[])) == ["run_sql", "report", "read_web"]
-    assert tools(build_server(project, None, live=["식당"])) == ["run_sql", "read_web"]
+    web = ["read_web", "read_many", "find_pages", "site_search", "sitemap"]
+    assert tools(build_server(project, trace, live=[])) == ["run_sql", "report", *web]
+    assert tools(build_server(project, None, live=["식당"])) == ["run_sql", *web]
 
     empty = build_server(project, trace, live=[])
     with pytest.raises(Exception) as err:
@@ -343,4 +342,4 @@ def test_tool_exposure_and_trace(open_site, tmp_path):
     assert [x["state"] for x in web] == ["failed", "ok", "failed"]
     assert web[1]["title"] == "큰 페이지" and web[1]["url"].endswith("/menu/")
     assert "나나나" not in trace.read_text(encoding="utf-8") and trace.stat().st_size < 3000
-    assert set(web[1]) == {"t", "source", "url", "at", "title", "state", "reason", "cached"}
+    assert set(web[1]) == {"t", "kind", "source", "url", "at", "title", "state", "reason", "cached", "chars"}

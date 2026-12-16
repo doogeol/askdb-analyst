@@ -16,13 +16,13 @@ import json
 import math
 from html.parser import HTMLParser
 
-from . import chats, keywords, md, wiki, wiki_share
+from . import chats, keywords, md, relpics, wiki, wiki_share
 from .config import Project
 from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
 from .wiki_share import ADDRESS, ShareError, _escape
 
-MAX_FILE, LARGE_FILE = 20_000_000, 10_000_000
+MAX_FILE, LARGE_FILE = 50_000_000, 10_000_000  # MAX_FILE: a safety ceiling with TOO_BIG (0.9: was 20 MB)
 MAX_ROWS = 1000
 ROW_CHOICES = (0, 10, 50, 200, MAX_ROWS)
 MAX_CELL, MAX_POINTS = 300, 60
@@ -32,7 +32,7 @@ TOO_BIG = "대화가 너무 길어 공유 파일을 만들 수 없습니다. 표
 TAGS = wiki_share.TAGS | {"svg", "rect", "polyline", "line", "text", "title"}
 CLASSES = wiki_share.CLASSES | {"turn", "who", "ask", "sql", "legend", "chart", "sw", "ax", "grid", "lbl",
                                 *(f"s{n}" for n in range(1, 9)), *(f"b s{n}" for n in range(1, 9)),
-                                *(f"ln s{n}" for n in range(1, 9)), *(f"sw s{n}" for n in range(1, 9))}
+                                *(f"ln s{n}" for n in range(1, 9)), *(f"sw s{n}" for n in range(1, 9))} | relpics.SHARE_CLASSES
 SVG_ATTRIBUTES = {"svg": {"viewbox", "role", "aria-label", "xmlns"},
                   "rect": {"x", "y", "width", "height"}, "polyline": {"points"},
                   "line": {"x1", "y1", "x2", "y2"}, "text": {"x", "y", "text-anchor"}, "title": set()}
@@ -49,7 +49,7 @@ STYLE = wiki_share.STYLE + """
 .s5{color:#ee7fac;stroke:#ee7fac}.s6{color:#008a17;stroke:#008a17}.s7{color:#6a4ce2;stroke:#6a4ce2}.s8{color:#ec4647;stroke:#ec4647}
 .b.s1,.b.s2,.b.s3,.b.s4,.b.s5,.b.s6,.b.s7,.b.s8{stroke:none}
 .legend{font-size:.85rem;color:var(--soft);margin:0 0 .4em}.legend .sw{display:inline-block;width:.7em;height:.7em;border-radius:2px;margin-right:.3em;background:currentColor}
-"""
+""" + relpics.SHARE_STYLE
 
 
 class _Allowed(wiki_share._Allowed):
@@ -62,6 +62,8 @@ class _Allowed(wiki_share._Allowed):
                 ok = value in CLASSES
             elif tag in SVG_ATTRIBUTES:
                 ok = name in SVG_ATTRIBUTES[tag] and (name != "xmlns" or value == "http://www.w3.org/2000/svg")
+            elif tag == "img":  # a related picture's thumbnail, inline data only (relpics.render_static)
+                ok = relpics.share_attribute_ok(name, value)
             elif name not in wiki_share.ATTRIBUTES.get(tag, ()):
                 ok = False
             elif name == "href":
@@ -208,7 +210,7 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
         parts.append(f'<p class="meta">사진 {len(entry["images"])}장 첨부 — 이 파일에는 들어 있지 않습니다.</p>')
     if entry.get("text"):
         tally.diagrams += str(entry["text"]).count("```mermaid")
-        said = str(entry["text"])[:100_000]
+        said = str(entry["text"])  # whole (0.9: was cut at 100,000); MAX_FILE refuses a file too big, in words
         masked = redact(said, keep_lines=True)[0]
         tally.masks += max(0, masked.count(MASK) - said.count(MASK))
         plain = keywords.strip(masked)
@@ -235,6 +237,7 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
     if sql and entry.get("sql"):
         tally.sql += 1
         parts.append(f'<p class="who">SQL</p><pre><code>{html.escape(tally.text(str(entry["sql"]).strip()))}</code></pre>')
+    parts.append(relpics.render_static(entry.get("related"), entry.get("_relpics_data")))  # 관련 그림 · 표
     return "".join(parts) + "</div>"
 
 
@@ -253,7 +256,9 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
     tally = _Tally()
     draw = wiki_share._Draw(project, "", set(), {"mode": keywords_mode})  # keyword marks as the screen draws them
     title = tally.text(keywords.strip(node["title"]))
-    body = "".join(_turn(draw, tally, n, entry, sql, rows) for n, entry in enumerate(entries, 1))
+    budget = relpics.Budget()  # thumbnails as data addresses, capped per picture, per answer and per file
+    body = "".join(_turn(draw, tally, n, relpics.embedded(project, cid, entry, budget), sql, rows)
+                   for n, entry in enumerate(entries, 1))
     tally.masks += draw.counts["masks"]
     inner = (f"<h1>{_escape(title)}</h1>"
              f'<p class="meta">질문 {len(entries)}개</p>{body}'

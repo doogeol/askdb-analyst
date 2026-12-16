@@ -21,7 +21,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import agent, keywords, md, osdep
+from . import agent, keywords, md, osdep, relpics
 from .config import Project
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
@@ -34,12 +34,13 @@ MAX_FOLDERS = 200
 MAX_DEPTH = 6  # folders inside folders
 MAX_TITLE = 80
 AUTO_TITLE = 40
-MAX_ENTRIES = 500
-MAX_TEXT = 100_000
-MAX_LINE = 2 * 1024 * 1024  # bytes
+# No cap of askdb's own on how long a conversation or an answer is (0.9 longctx): only safety ceilings
+# that are far past any real use, each with words that say so.
+MAX_ENTRIES = 20_000
+MAX_LINE = 50 * 1024 * 1024  # bytes of one stored exchange
 SHORT_ROWS = 100  # rows kept when a line is over MAX_LINE
-HISTORY_EXCHANGES = 8
-HISTORY_CHARS = 24_000
+OLD_DIGEST = 2000  # characters of an answer's words that a digest kept before 0.9
+TOO_LARGE = "\n\n(답이 {mb}MB를 넘어 저장할 때 여기서 잘랐습니다. 원래 {n:,}자였습니다.)"
 MAX_QUERY = 100
 MAX_HITS = 50
 MAX_SCOPE = 200  # categories and sources of one conversation
@@ -49,7 +50,7 @@ SAMPLES = 50
 TRASH_DAYS = 30
 MAX_BULK = 200  # nodes in one bulk change, and chats in one proposal of folders
 MAX_GROUPS = 30  # folders in one proposal
-EXPORT_ROWS = 50
+EXPORT_ROWS = None  # every stored row goes into a copied or exported table (0.9: was 50)
 
 PICTURES = "images"  # chats/images/<chat>/: the pictures sent with its questions (design-chat-images)
 # Said after an earlier question that had pictures: only the question they came with sends them.
@@ -531,14 +532,32 @@ class ChatStore:
         self._commit({**self._nodes, cid: changed})
         return _view(changed)
 
-    def history(self, cid: str) -> list[dict]:
-        """What the next question sees: the last exchanges that have a digest, oldest first."""
-        told = [(_asked(e), str(e["digest"]))
-                for e in self.entries(cid) if e.get("digest")][-HISTORY_EXCHANGES:]
-        while told and sum(len(q) + len(a) for q, a in told) > HISTORY_CHARS:
-            del told[0]
-        return [message for question, answer in told for message in
-                ({"role": "user", "content": question}, {"role": "assistant", "content": answer})]
+    def history(self, cid: str, turns: int | None = None) -> list[dict]:
+        """What the next question sees: every exchange that has a digest, oldest first, untrimmed. The
+        exchanges that a later summary stands for (`longctx`: an entry's `compacted`) are that summary.
+        `turns`: the person's own cap (설정 › 대화 › 길이 제한), the last that many and no summary."""
+        from . import longctx
+
+        summary, told = self._exchanges(cid, turns)
+        head = longctx.summary_pair(int(summary.get("turns") or 0), summary["summary"]) if summary else []
+        return head + [message for e in told for message in
+                       ({"role": "user", "content": _asked(e)}, {"role": "assistant", "content": _told(e)})]
+
+    def exchange_ids(self, cid: str, turns: int | None = None) -> list[str]:
+        """The entry of each exchange of `history`, in its order (a summary: the last entry it stands for)."""
+        summary, told = self._exchanges(cid, turns)
+        return ([summary["upto"]] if summary else []) + [e.get("id") for e in told]
+
+    def _exchanges(self, cid: str, turns: int | None) -> tuple[dict | None, list[dict]]:
+        entries, start, summary = self.entries(cid), 0, None
+        ids = [e.get("id") for e in entries]
+        for entry in reversed(entries):
+            made = entry.get("compacted")
+            if isinstance(made, dict) and isinstance(made.get("summary"), str) and made.get("upto") in ids:
+                start, summary = ids.index(made["upto"]) + 1, made
+                break
+        told = [e for e in entries[start:] if e.get("digest")]
+        return (None, told[-turns:]) if turns else (summary, told)
 
     def picture_folder(self, cid: str, make: bool = False) -> Path:
         """Where the pictures of a conversation are (`cid` is one `ID` passed). OSError with `make`
@@ -875,6 +894,21 @@ def _find(text, needle: str) -> tuple[str, str, str] | None:
                  (text[max(0, start - SNIPPET):start], text[start:end], text[end:end + SNIPPET]))
 
 
+def _told(entry: dict) -> str:
+    """An earlier answer as later questions are told it: its digest. A digest written before 0.9 kept
+    only the first `OLD_DIGEST` characters of the words; the words are still in the entry, so they are
+    told whole."""
+    digest, text = str(entry["digest"]), entry.get("text")
+    if isinstance(text, str) and len(text) > OLD_DIGEST and len(digest) >= OLD_DIGEST:
+        from .agent import digest_text
+
+        for cited in (bool(entry.get("evidence")), not entry.get("evidence")):
+            full = digest_text(text, cited)
+            if len(full) > OLD_DIGEST and digest.startswith(full[:OLD_DIGEST]) and not digest.startswith(full):
+                return full + digest[OLD_DIGEST:]
+    return digest
+
+
 def _asked(entry: dict) -> str:
     """An earlier question as later ones are told it."""
     question, pictures = str(entry.get("question") or ""), entry.get("images")
@@ -896,7 +930,8 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
         parts.append(f"(사진 {len(entry['images'])}장 첨부 — 내보낸 파일에는 들어 있지 않습니다)")
     parts += ["### 답"]
     if entry.get("text"):
-        parts.append(md.unmarked(str(entry["text"])))  # a copy: the words without keyword markers
+        parts.append(md.unmarked(relpics.plain_markers(entry["text"], entry.get("related"))))  # a copy: no keyword markers
+    parts += relpics.markdown(entry)  # 관련 그림 · 표: names and places, no picture data
     if entry.get("assumptions"):
         parts += ["**가정**", "\n".join(f"- {a}" for a in entry["assumptions"])]
     if entry.get("clarification"):
@@ -950,21 +985,40 @@ def _table(result: dict) -> str:
     rows = result.get("rows") or []
     columns = result.get("columns") or []
     lines = [row(columns), row(["---"] * len(columns)), *(row(r) for r in rows[:EXPORT_ROWS])]
-    more = len(rows) - EXPORT_ROWS
-    if more > 0:  # a truncated result had more rows than were kept
+    more = len(rows) - EXPORT_ROWS if EXPORT_ROWS else 0
+    if more > 0:
         lines.append(f"\n… 외 {more}행{' 이상' if result.get('truncated') else ''}")
+    elif result.get("truncated"):  # the stored result itself had more rows than were kept
+        lines.append(f"\n(저장된 {len(rows):,}행까지입니다. 조회 결과는 더 있었습니다.)")
     return "\n".join(lines)
 
 
 def _line(entry: dict) -> str:
-    """One entry as a JSON line within the size limits. The caller's dict is left alone."""
-    if isinstance(entry.get("text"), str) and len(entry["text"]) > MAX_TEXT:
-        entry = {**entry, "text": entry["text"][:MAX_TEXT]}
+    """One entry as a JSON line within the safety ceiling. The caller's dict is left alone. The words are
+    kept whole; only past `MAX_LINE` are the result's rows shortened (the table says so) and, if that is
+    not enough, the words cut with a note that says where and how long they were."""
     line = _dumps(entry)
     result = entry.get("result")
     if len(line.encode("utf-8", errors="replace")) > MAX_LINE and result:
-        line = _dumps({**entry, "result": {**result, "rows": result["rows"][:SHORT_ROWS], "truncated": True}})
+        entry = {**entry, "result": {**result, "rows": result["rows"][:SHORT_ROWS], "truncated": True}}
+        line = _dumps(entry)
+    if len(line.encode("utf-8", errors="replace")) > MAX_LINE:
+        line = _dumps(_within(entry))
     return line
+
+
+def _within(entry: dict) -> dict:
+    """The entry with its words (and their digest) cut to fit `MAX_LINE`, each with a note that says so."""
+    keys = [key for key in ("text", "digest") if isinstance(entry.get(key), str) and entry[key]]
+    raw = {key: entry[key].encode("utf-8", errors="replace") for key in keys}
+    rest = len(_dumps({**entry, **{key: "" for key in keys}}).encode("utf-8", errors="replace"))
+    ratio = max(0, MAX_LINE - rest - 4096) / max(1, sum(map(len, raw.values())))
+    while True:
+        cut = {**entry, **{key: raw[key][:int(len(raw[key]) * ratio)].decode("utf-8", errors="ignore")
+                           + TOO_LARGE.format(mb=f"{MAX_LINE / 1048576:g}", n=len(entry[key])) for key in keys}}
+        if ratio <= 0 or len(_dumps(cut).encode("utf-8", errors="replace")) <= MAX_LINE:
+            return cut
+        ratio *= 0.9  # escapes made the words longer than their bytes
 
 
 def _dumps(value) -> str:

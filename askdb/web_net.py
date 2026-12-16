@@ -169,6 +169,29 @@ def routes(ctx) -> list:
         except ValueError as exc:
             raise ctx.ApiError(400, str(exc)) from None
 
+    @ctx.api
+    async def show_live(request):
+        from . import webrender
+
+        settings = (await ctx.blocking(backends.load_settings))[0]
+        found = await ctx.blocking(webrender.find, True)
+        render = {"available": found is not None, "browser": found.label if found else None,
+                  "message": None if found else webrender.NO_BROWSER, "page_seconds": int(webrender.PAGE_TIME)}
+        return {"ceiling": settings["live_ceiling"], "highest": backends.LIVE_CEILING, "lowest": backends.LIVE_FLOOR,
+                "defaults": {"pages": 20, "requests": 40, "seconds": 120, "mb": 20}, "web_chars": 120_000,
+                "render": render}
+
+    @ctx.api
+    async def put_live(request):
+        data = await ctx.body(request)
+        try:
+            backends.update_settings({"live_ceiling": data.get("ceiling")})  # no await before it is written
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+        return await show_live(request)
+
     return [Route("/api/settings/proxy", show_proxy, methods=["GET"]),
+            Route("/api/settings/live", show_live, methods=["GET"]),
+            Route("/api/settings/live", put_live, methods=["PUT"]),
             Route("/api/settings/proxy", put_proxy, methods=["PUT"]),
             Route("/api/settings/proxy/check", check_proxy, methods=["POST"])]

@@ -23,11 +23,13 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-from . import codecolor, keywords, md, wiki, wiki_assets, wiki_links
+from . import codecolor, keywords, md, wiki, wiki_assets, wiki_limits, wiki_links
 from .config import Project
 from .ingest import redact
 
-MAX_FILE, LARGE_FILE = 30_000_000, 10_000_000
+MAX_PICTURES, LARGE_FILE = 30_000_000, 10_000_000  # pictures put into one file as data; a file said to be large
+# The whole file: a note may be as long as the safety ceiling, and its text grows when written as HTML.
+MAX_FILE = 3 * wiki_limits.CEILING + MAX_PICTURES
 MIN_WIDTH, MAX_WIDTH = 40, 1200  # as the screen draws `![alt|300]` (wikiview.js)
 
 CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
@@ -131,7 +133,7 @@ def _size_words(n: int) -> str:
 def _too_big(pictures: list[tuple[int, str]]) -> ShareError:
     largest = ", ".join(f"{alt or name} ({_size_words(size)})" for size, name, alt in
                         sorted(pictures, reverse=True)[:3])
-    return ShareError(f"파일이 {_size_words(MAX_FILE)}를 넘어 만들지 않았습니다."
+    return ShareError(f"넣을 그림이 합쳐서 {_size_words(MAX_PICTURES)}를 넘어 만들지 않았습니다."
                       + (f" 큰 그림: {largest}" if largest else ""), 413, "too_large")
 
 
@@ -248,7 +250,7 @@ class _Draw:
             self.sizes.append((len(data), name, alt))
             self.counts["exif"] += has_metadata(data, name.rsplit(".", 1)[1])
         self.embedded += len(address)
-        if self.embedded > MAX_FILE:  # before the memory is spent: one picture may stand many times
+        if self.embedded > MAX_PICTURES:  # before the memory is spent: one picture may stand many times
             raise _too_big(self.sizes)
         wide = f' width="{width}"' if width and MIN_WIDTH <= width <= MAX_WIDTH else ""
         return f'<img src="{address}" alt="{html.escape(alt)}"{wide}>'
@@ -545,7 +547,7 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
             f"<title>{html.escape(title)}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n"
             f"{inner}\n</body>\n</html>\n").encode("utf-8", "replace")
     if len(data) > MAX_FILE:
-        raise _too_big(draw.sizes)
+        raise ShareError(f"파일이 {_size_words(MAX_FILE)}를 넘어 만들지 않았습니다. 노트를 나누세요.", 413, "too_large")
     report = {**draw.counts, "wiki_links": wiki_count, "pictures": len(draw.sizes),
               "picture_bytes": sum(size for size, _, _ in draw.sizes), "evidence": bool(cut),
               "evidence_in": bool(cut) and evidence,

@@ -31,7 +31,7 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import keywords, md, osdep
+from . import keywords, md, osdep, wiki_limits
 from .config import Project
 from .db import LOCKED
 from .ingest import Loader, redact
@@ -53,7 +53,10 @@ START = (MARK + " 이 표시 사이는 askdb가 다시 씁니다. 여기를 고�
          "덮어쓰지 않습니다. -->")
 END = "<!-- askdb:auto:end -->"
 MEMO = "## 메모\n(사람이 쓰는 곳. askdb는 표시 밖을 건드리지 않습니다.)\n"
-MAX_PAGES, MAX_PAGE, MAX_FRONT, MAX_EDIT = 2000, 200_000, 8192, 60_000
+MAX_PAGES, MAX_FRONT = 2000, 8192
+# No artificial cap on a note (wiki_limits): only the safety ceiling, and a limit the person may set.
+# MAX_PAGE / MAX_EDIT stay as names for callers outside the wiki (agent.py compares a proposal with it).
+MAX_PAGE = MAX_EDIT = wiki_limits.CEILING
 ORDER = ("title", "kind", "status", "aliases", "updated", "owner", "review_days", "checked", "body", "built_from", "auto_sha", "sources")
 DEVICES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))}
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
@@ -252,8 +255,10 @@ class Page:
     block: str | None
     close: str
     after: str
-    big: bool = False
+    big: bool = False  # not wholly read: over the ceiling, or only the head of it (`partial`)
     mtime: float = 0.0
+    partial: bool = False  # the listing read only the head of a long page: `whole` reads the rest
+    size: int = 0  # bytes of the file when it was read
 
     @property
     def folder(self) -> str:
@@ -371,13 +376,24 @@ def parse_page(rel: str, path: Path, raw: bytes, big: bool = False) -> Page:
     return Page(rel, path, raw, meta, head, *split_block(body), big=big)
 
 
-def read_page(rel: str, path: Path) -> Page:
+def read_page(rel: str, path: Path, most: int | None = None) -> Page:
+    """The page, read whole up to the safety ceiling. `most`: read at most that many bytes (the listing);
+    a longer page is then `partial` (and `big`: nothing may be written from what was read)."""
+    most = MAX_PAGE if most is None else most
     with path.open("rb") as file:
-        raw = file.read(MAX_PAGE + 1)
-        changed = os.fstat(file.fileno()).st_mtime
-    page = parse_page(rel, path, raw, len(raw) > MAX_PAGE)
-    page.mtime = changed
+        info = os.fstat(file.fileno())
+        raw = file.read(most + 1)
+    cut = len(raw) > most
+    if cut:
+        raw = raw[:most]
+    page = parse_page(rel, path, raw, cut)
+    page.mtime, page.size, page.partial = info.st_mtime, info.st_size, cut and most < MAX_PAGE
     return page
+
+
+def whole(page: Page) -> Page:
+    """`page` with all its text: the listing's head of a long page is read again in full."""
+    return read_page(page.rel, page.path) if page.partial else page
 
 
 def _pages_in(folder: Path, prefix: str) -> list[tuple[str, Path]]:
@@ -420,12 +436,14 @@ def _listing(root: Path) -> list[tuple[str, Path]]:
     return list(itertools.islice(_walk(root), MAX_PAGES))
 
 
-def pages(project: Project) -> list[Page]:
-    """`index.md`, the four kind folders and people's folders. Links of any kind are left out."""
+def pages(project: Project, full: bool = False) -> list[Page]:
+    """`index.md`, the four kind folders and people's folders. Links of any kind are left out.
+    Only the first `wiki_limits.LIST_HEAD` bytes of a long page are read (`partial`) unless `full`:
+    a listing never holds every body of a large wiki at once."""
     out = []
     for rel, path in _listing(project.wiki):
         with contextlib.suppress(OSError):
-            out.append(read_page(rel, path))
+            out.append(read_page(rel, path, None if full else wiki_limits.LIST_HEAD))
     return out
 
 
@@ -644,9 +662,13 @@ def write_index(project: Project) -> bool:
 
 # --- the warehouse ----------------------------------------------------------------------------
 
-def listed(project: Project) -> list[Page]:
-    """The pages that go into the warehouse."""
-    return [p for p in pages(project) if p.status != "rejected" and not p.big]
+def listed(project: Project):
+    """The pages that go into the warehouse, one at a time: a long page is read whole only for its turn."""
+    for page in pages(project):
+        if page.status != "rejected":
+            page = whole(page)
+            if not page.big:
+                yield page
 
 
 def schema(con) -> None:
@@ -681,11 +703,12 @@ def load(con, project: Project, first_chunk_id: int, held: dict | None = None) -
             drop(rel)
         return 0
     with lock(project):
-        found, pending = listed(project), load_pending(project)
+        found, pending, count = listed(project), load_pending(project), 0
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             loader = Loader(con, Path(tmp))
             loader.chunk_id = first_chunk_id
             for page in found:
+                count += 1
                 after = "" if page.after.replace("\r\n", "\n").strip() == MEMO.strip() else page.after
                 text = page.before + (page.block or "") + after
                 raw, attached = indexed(project, page)
@@ -704,7 +727,7 @@ def load(con, project: Project, first_chunk_id: int, held: dict | None = None) -
                                 [page.rel, *(redact(item[key])[0] for key in ("source", "path", "lines"))])
         for rel in held:
             drop(rel)
-    return len(found)
+    return count
 
 
 def indexed(project: Project, page: Page) -> tuple[bytes, str]:
@@ -840,7 +863,7 @@ def summary(page: Page, pending: dict, cycle: int = 0) -> dict:
             "updated": page.updated, "sources": len(page.sources),
             "folder": "" if page.rel == "index.md" else page.folder, "aliases": page.aliases,
             "tags": page.tags, "built": bool(page.meta.get("built_from")), "changed": float(page.mtime),
-            "html": bool(HTML_EMBED.search(page.raw))}
+            "html": bool(HTML_EMBED.search(page.raw)), "bytes": page.size or len(page.raw)}
 
 
 def detail(project: Project, folder: str, name: str | None = None) -> dict:
@@ -900,13 +923,25 @@ def review_props(meta: dict, given: dict) -> None:
             meta.pop(key, None)
 
 
+class TooLarge(WikiError):
+    status, code = 413, "too_large"
+
+
+def check_size(text: str, what: str = "노트") -> None:
+    """Refuses a text over the person's limit or the safety ceiling, with a message that says so."""
+    why = wiki_limits.too_large(text, what)
+    if why:
+        raise TooLarge(why)
+
+
 def saved_body(text) -> str:
-    """The body a `save` writes, or why it cannot be written."""
-    if not isinstance(text, str) or len(text) > 2 * MAX_EDIT:
-        raise WikiError(f"text: 1~{MAX_EDIT}자의 문자열이어야 합니다.")
+    """The body a `save` writes, or why it cannot be written. No cap but `check_size`."""
+    if not isinstance(text, str):
+        raise WikiError("text: 문자열이어야 합니다.")
+    check_size(text)
     cleaned = CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    if not cleaned.strip() or len(cleaned) > MAX_EDIT:
-        raise WikiError(f"text: 1~{MAX_EDIT}자의 문자열이어야 합니다.")
+    if not cleaned.strip():
+        raise WikiError("text: 빈 문서는 저장할 수 없습니다.")
     if split_front(cleaned)[0]:
         raise WikiError("본문 맨 앞에 문서 정보(---) 블록을 넣을 수 없습니다.")
     return cleaned.rstrip("\n") + "\n"
@@ -1138,8 +1173,9 @@ def act(project: Project, folder: str, name: str | None, action: str, given: str
                 meta.update(status="draft", auto_sha=block_sha(block), updated=dt.date.today().isoformat(),
                             body=item.get("body"), sources=item.get("sources") or [])
         elif action == "edit":
-            if not isinstance(text, str) or not text.strip() or len(text) > MAX_EDIT:
-                raise WikiError(f"text: 1~{MAX_EDIT}자의 문자열이어야 합니다.")
+            if not isinstance(text, str) or not text.strip():
+                raise WikiError("text: 빈 문서는 저장할 수 없습니다.")
+            check_size(text)
             body = CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).rstrip("\n") + "\n"
             meta.pop("auto_sha", None)  # from now on a person's page
         elif action == "props":

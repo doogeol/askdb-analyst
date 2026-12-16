@@ -121,7 +121,8 @@ def test_claude_arguments(tmp_path):
         "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
         "--mcp-config", str(tmp_path / "mcp.json"), "--tools", "", "--disallowedTools", "Bash", "Edit", "Write",
         "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "--allowedTools", "mcp__askdb__run_sql",
-        "mcp__askdb__report", "mcp__askdb__read_web", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many", "mcp__askdb__find_pages",
+        "mcp__askdb__site_search", "mcp__askdb__sitemap", "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]
     assert not any("{" in a for a in argv) and "--dangerously-skip-permissions" not in argv
     assert json.loads(files[tmp_path / "mcp.json"]) == {
@@ -141,7 +142,7 @@ def test_claude_login_kinds(code, report, kind):
     assert cli_claude.parse_login(code, report if isinstance(report, str) else json.dumps(report)) == kind
 
 
-GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "EndConversation"],
+GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many", "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap", "EndConversation"],
         "mcp_servers": [{"name": "askdb", "status": "connected"}], "plugins": [], "permissionMode": "dontAsk"}
 
 
@@ -168,7 +169,7 @@ def test_codex_arguments(tmp_path):
         "skills.bundled.enabled": "false", "skills.include_instructions": "false", "agents.enabled": "false",
         "mcp_servers.askdb.command": '"py"',
         "mcp_servers.askdb.args": '["-m", "askdb"]', "mcp_servers.askdb.required": "true",
-        "mcp_servers.askdb.enabled_tools": '["run_sql", "report", "read_web"]',
+        "mcp_servers.askdb.enabled_tools": '["run_sql", "report", "read_web", "read_many", "find_pages", "site_search", "sitemap"]',
         "mcp_servers.askdb.default_tools_approval_mode": '"approve"',
         "mcp_servers.askdb.startup_timeout_sec": "30", "mcp_servers.askdb.tool_timeout_sec": "600",
         "model_reasoning_effort": '"low"', "model_catalog_json": json.dumps(str(tmp_path / "models.json"))}
@@ -272,7 +273,8 @@ def captured(tools=OFFERED, extra=(), flat=False, header=None, **change):
     """The two requests of the check, in the shape codex-cli 0.174.0-alpha.17 sent them to a stand-in:
     tools in an `additional_tools` item (gpt-6 models) or in `tools` (gpt-5.5), then the outputs."""
     function = lambda name: {"type": "function", "name": name, "description": "", "parameters": {}}
-    ours = {"type": "namespace", "name": "mcp__askdb", "tools": [function("run_sql"), function("report"), function("read_web")]}
+    ours = {"type": "namespace", "name": "mcp__askdb", "tools": [function(n) for n in (
+        "run_sql", "report", "read_web", "read_many", "find_pages", "site_search", "sitemap")]}
     listed = [function(n) for n in tools]
     offered = ([*listed, ours] if flat else [{"type": "namespace", "name": "functions", "tools": listed}, ours])
     offered += extra

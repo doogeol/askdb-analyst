@@ -220,3 +220,69 @@ def no_sign_in_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(osdep, "run_key", run_key)
     monkeypatch.setattr(osdep, "launch_agents_folder", lambda: tmp_path / "LaunchAgents")
     return stored
+
+
+_DRIVE: list = []  # (reason or None) of the one probe of this run
+
+
+def _drive_problem() -> str | None:
+    """Why the Edge/Chrome/Chromium of this machine cannot draw a page (None: it can). One render of a tiny
+    page from a loopback server, once per run; the browser found may be one a runner has but cannot start
+    (a Linux runner's Edge without a usable sandbox)."""
+    if _DRIVE:
+        return _DRIVE[0]
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from askdb import webrender, website
+
+    body = b"<html><body><div id='a'></div><script>document.getElementById('a').textContent = 'drawn';</script></body></html>"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    problem = None
+    try:
+        with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as folder:
+            patch.setattr(website, "lookup", lambda host, port: ["127.0.0.1"])
+            patch.setattr(website, "classify", lambda ip: "private")
+            patch.setattr(tempfile, "tempdir", folder)
+            patch.setattr(webrender, "_SWEPT", [True])
+            patch.setenv("NO_PROXY", "*")
+            patch.setenv("no_proxy", "*")
+            try:
+                drawn = webrender.render(f"http://probe.test:{server.server_address[1]}/", "private", wait_ms=500)
+                if "drawn" not in drawn.html:
+                    problem = "그린 페이지에 스크립트의 글이 없음"
+            except webrender.RenderError as exc:
+                problem = str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+    _DRIVE.append(problem)
+    return problem
+
+
+@pytest.fixture
+def drivable_browser():
+    """For a test that runs the real browser of this machine: skipped (with the reason) when there is
+    none, or when the one there cannot be driven."""
+    from askdb import webrender
+
+    browser = webrender.find()
+    if browser is None:
+        pytest.skip("Edge·Chrome·Chromium 이 없는 PC")
+    problem = _drive_problem()
+    if problem:
+        pytest.skip(f"{browser.label} 을 이 PC에서 제어할 수 없음: {problem}")
+    return browser

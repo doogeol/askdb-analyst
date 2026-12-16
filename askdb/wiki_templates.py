@@ -11,11 +11,12 @@ import re
 import secrets
 from pathlib import Path
 
-from . import wiki, wiki_fs
+from . import wiki, wiki_fs, wiki_limits
 from .config import Project
 from .ingest import redact
 
-MAX_TEMPLATES, MAX_BODY, MAX_NAME, PREVIEW = 50, 200_000, 60, 400
+MAX_TEMPLATES, MAX_NAME, PREVIEW = 50, 60, 400
+MAX_BODY = wiki_limits.CEILING  # a template is a note to be: no cap but the safety ceiling
 OWN_ID = re.compile(r"t[0-9a-f]{10}")
 HOLES = re.compile(r"\{\{(날짜|시각|제목|담당자)\}\}")
 # A picture or document link relative to the note's folder; stored without the `../`, put back per note.
@@ -128,7 +129,7 @@ def _own_files(project: Project) -> list[tuple[str, Path]]:
 
 def _load(ident: str, path: Path) -> dict | None:
     try:
-        raw = path.read_bytes()[:MAX_BODY * 4 + wiki.MAX_FRONT]
+        raw = path.read_bytes()
     except OSError:
         return None
     meta, _, body = wiki.split_front(raw.decode("utf-8", "replace"))
@@ -173,8 +174,9 @@ def _checked(name, body, title, folder) -> tuple[dict, str]:
     name = " ".join(wiki.CONTROL.sub("", wiki.nfc(name)).split()) if isinstance(name, str) else ""
     if not 1 <= len(name) <= MAX_NAME:
         raise wiki_fs.error(400, "bad_name", f"템플릿 이름은 1~{MAX_NAME}자여야 합니다.")
-    if not isinstance(body, str) or len(body.encode("utf-8", "replace")) > MAX_BODY:
-        raise wiki_fs.error(400, "too_long", "템플릿이 너무 깁니다(200KB까지).")
+    if not isinstance(body, str):
+        raise wiki_fs.error(400, "bad_body", "템플릿 본문은 문자열이어야 합니다.")
+    wiki.check_size(body, "템플릿")
     meta = {"name": name}
     if _words(title):
         meta["title"] = _words(title)
@@ -212,7 +214,7 @@ def from_note(project: Project, name, path: str) -> str:
     with wiki.lock(project):
         page = wiki.read_page(wiki.nfc(path), wiki_fs.locate(project, path, "page"))
         if page.big:
-            raise wiki_fs.error(400, "too_long", "템플릿이 너무 깁니다(200KB까지).")
+            raise wiki_fs.error(413, "too_large", "노트가 안전 한도(100 MB)를 넘어 템플릿으로 만들 수 없습니다.")
         body = page.before + (page.block or "") + page.after
         body = re.sub(r"\A\s*#[ \t][^\n]*(?:\r?\n)*", "", body)  # a note saved on Windows has CRLF
         return _new(project, name, body, days=page.review_days)

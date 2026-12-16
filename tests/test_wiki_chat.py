@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import anthropic
 import pytest
 
-from askdb import agent, backends, chats, textmode, web, wiki, wiki_chat, wiki_fs
+from askdb import agent, backends, chats, textmode, web, wiki, wiki_chat, wiki_fs, wiki_limits
 from askdb.config import Project
 from conftest import Streams
 from test_web import (CHATS, answered, ask, client, copied, gate, new_chat, post, question, scripted, show,  # noqa: F401
@@ -342,7 +342,9 @@ def test_new_page_reuses_a_folder_of_any_case_and_refuses_at_the_limits(synced_p
 
     refused("too_deep", "a/b/c/d", "셋", "x")
     refused("system", "Terms", "셋", "x")
-    refused("too_long", "", "셋", "가" * wiki.MAX_EDIT)
+    with monkeypatch.context() as limited:   # no cap of its own: the person's limit (or the 100 MB ceiling)
+        limited.setattr(wiki_limits, "limit", lambda: 1000)
+        refused("too_large", "", "셋", "가" * 1001)
     monkeypatch.setattr(wiki_fs, "MAX_FOLDERS", 2)
     refused("full", "새 폴더", "셋", "x")
     monkeypatch.setattr(wiki, "MAX_PAGES", 2)

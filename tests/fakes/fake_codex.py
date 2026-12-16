@@ -106,7 +106,8 @@ def stand_in(argv, config):
 
     readers = [function(n) for n in ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
                                      "request_user_input")]
-    ours = {"type": "namespace", "name": "mcp__askdb", "description": "", "tools": [function("run_sql"), function("report"), function("read_web")]}
+    ours = {"type": "namespace", "name": "mcp__askdb", "description": "", "tools": [function("run_sql"), function("report"),
+                                                                          *(function(n) for n in ("read_web", "read_many", "find_pages", "site_search", "sitemap"))]}
     extra = {"offers-exec": [{"type": "custom", "name": "exec", "description": ""}],
              "offers-tool-search": [{"type": "tool_search", "execution": "client"}],
              "offers-web": [{"type": "web_search"}],

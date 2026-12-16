@@ -3,7 +3,7 @@
 // conversation not yet made keeps it in the tab until the question goes (ask.js does that).
 // The catalog (GET /api/models) is read once per page and again when the question view is entered;
 // nothing here ever waits for it before a question is sent.
-import { h, icon, fill, btn, callout, busy, toast, searchBox } from "./ui.js";
+import { h, icon, fill, btn, callout, busy, toast, searchBox, windowChip } from "./ui.js";
 import * as connections from "./connections.js";
 
 // The labels of the levels OpenCode may report; anything else is shown as itself (M9).
@@ -458,7 +458,8 @@ function renderModels() {
         tags: [m.proven ? h("span", { class: "chip good" }, "확인됨")
           : m.failed ? h("span", { class: "chip crit" }, "확인 실패")
           : checking() && h("span", { class: "chip" }, "연결 확인 중…"),
-          m.text_mode && h("span", { class: "chip" }, "글로 답하는 방식")],
+          m.text_mode && h("span", { class: "chip" }, "글로 답하는 방식"),
+          windowChip(m.window)],  // its context window; where the number came from is in the tooltip
         aside: m.variants?.length > 0 && [icon("gauge", "s14"), "추론"],
         onpick: () => (m.failed ? retry(m.id) : pick(m.id)) }));
     }

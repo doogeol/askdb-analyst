@@ -18,7 +18,10 @@ from . import wiki
 from .config import Project
 from .ingest import redact
 
-PER_PAGE, DAYS, TOTAL, GAP = 20, 30, 30_000_000, 600
+PER_PAGE, DAYS, GAP = 20, 30, 600
+# Bytes of all versions together; the newest version of each page is kept even past it, so that a long note
+# (no cap but wiki_limits.CEILING) always has its last version.
+TOTAL = 300_000_000
 WHY = ("edit", "session", "overwrite", "ai", "restore", "mine", "picture", "request")
 NAME = re.compile(r"(\d{8}T\d{12})-[0-9a-f]{8}\.json")
 STAMP = "%Y%m%dT%H%M%S%f"
@@ -125,7 +128,7 @@ def prune(project: Project, folder: Path) -> None:
             remove(file)
     everything = []
     for each in folders(project):
-        for file in versions(each):
+        for file in versions(each)[:-1]:  # the newest one stays
             with contextlib.suppress(OSError):
                 everything.append((file.name, file.stat().st_size, file))
     size = sum(item[1] for item in everything)

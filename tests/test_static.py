@@ -11,7 +11,7 @@ from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
           "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css",
-          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css",
+          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "relpics.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css", "treekinds.css"}  # the desktop app's 연결 선택
 SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
@@ -19,11 +19,11 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
-           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "remote.js", "searchsettings.js", "basis.js",
-           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
+           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "remote.js", "searchsettings.js", "wikisettings.js", "basis.js",
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
            "connections.js",
-           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js"}  # the native selection window and the paths written the way their computer writes them
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -125,7 +125,7 @@ def test_the_page_and_the_style_sheets_load_nothing_from_outside():
 
 
 WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikimenu.js", "wikimd.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
-                "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js")
+                "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "wikisettings.js")
 
 
 @pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
@@ -882,6 +882,19 @@ def test_the_density_radios_change_the_density():
     assert "app.chooseDensity(value)" in row and "() => {}" not in row
     app = static_files()["app.js"]
     assert "function chooseDensity(value)" in app and 'setPref("density"' in app
+
+
+def test_mail_picker_folders_period_copy_and_detail():
+    """Outlook 데이터 파일: 큰 파일은 폴더와 기간을 고르고, 사본은 서버가 허락할 때만, 오류는 자세히에."""
+    read = static_files()
+    pick, src = read["mailpick.js"], read["sources.js"]
+    for part in ('"최근 12개월"', '"전체 기간"', "found.big_note", "found.copy_allowed", "skip_trash",
+                 '"읽을 폴더"', "summary(\"자세히\")"):
+        assert part in pick, part
+    assert "from \"./mailpick.js\"" in src and "mail-scope" in src and "detailBox(box.detail" in src
+    assert "mail_scope: mailboxPick.scope()" in src and "found.detail" in src
+    assert '"denied"' in src  # a permission problem is a warning on the source
+    assert "회사" not in pick
 
 
 def test_every_module_of_the_page_parses():

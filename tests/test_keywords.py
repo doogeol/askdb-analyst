@@ -386,7 +386,7 @@ def test_link_children_are_drawn_in_the_plain_zone():
     source = MD_JS.read_text(encoding="utf-8")
     assert 'inlineNodes(node.children, ctx, "plain"))' in source
     assert 'case "heading": return h(`h${block.level}`, null, inlineNodes(block.inline, ctx, "plain"));' in source
-    assert "const asIs = (source) => [{ type: \"paragraph\", pre: true, inline: [text(kw.strip(source))]" in source
+    assert "const asIs = (source, line = 1, end = line) => [{ type: \"paragraph\", pre: true, inline: [text(kw.strip(source))]" in source
 
 
 @needs_js

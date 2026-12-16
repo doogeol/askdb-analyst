@@ -121,7 +121,8 @@ def bind(project: Project, answer) -> list[dict]:
               **({"found": s["found"]} if s.get("found") in ("words", "meaning", "both") else {}),  # 키워드 · 의미 · 둘 다
               **({"scores": s["scores"]} if isinstance(s.get("scores"), dict) and s["scores"] else {}),
               **({"spec": s["spec"]} if s.get("spec") else {}),  # '§3.5.1.2 · 212쪽' of a spec section
-              **({"image": s["image"]} if s.get("image") else {})}  # a picture's sha (imgstore): its chip shows it
+              **({"image": s["image"]} if s.get("image") else {}),  # a picture's sha (imgstore): its chip shows it
+              **({"table": int(s["table"])} if isinstance(s.get("table"), int) else {})}  # a table's id (doctables)
              for s in answer.evidence or []]
     if items and answer.sql and answer.cite:  # the number was only offered when they were numbered
         items.append({"n": len(items) + 1, "kind": "sql"})

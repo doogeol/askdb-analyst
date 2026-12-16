@@ -9,7 +9,7 @@ export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " "
 // Whether there is anything for the panel to hold. `parts.sql` is false while 고급 기능 표시 is off.
 // Pages the answer read live (`basis.live`, design-live-web §9): the ones that were read, or with `all` every line.
 export const livePages = (entry, all = false) => (Array.isArray(entry.basis?.live) ? entry.basis.live : [])
-  .filter((line) => all || line.state === "ok").length;
+  .filter((line) => (all || line.state === "ok") && (all || !line.kind || line.kind === "page")).length;
 
 export const has = (entry, parts) => !!(entry.connection || entry.basis?.live?.length || entry.basis || parts.documents.length
   || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
@@ -36,19 +36,37 @@ function tables(entry) {
   return h("ul", { class: "basis-tables" }, basis.tables.map(tableRow));
 }
 
-// One line per page: "실시간 · 12:03:44 · address" and its title, or "읽지 못함 · reason · address". The address is
-// text only (selectable): nothing opens or fetches it.
+// One line per step: "실시간 · 12:03:44 · address" and its title, "사이트 검색 · '검색어' · 3건 · address",
+// or "읽지 못함 · reason · address". The address is text only (selectable): nothing opens or fetches it.
+const KINDS = { search: "사이트 검색", sitemap: "사이트맵", find: "모아 둔 페이지에서 찾기" };
+// A page whose server HTML had no text, opened in the PC's Edge/Chrome (webrender.DRAWN).
+export const DRAWN = "자바스크립트로 그려진 페이지: 브라우저로 열어 읽음";
 function liveRow(line) {
   const failed = line.state !== "ok";
   const clock = String(line.at || "").slice(11, 19);
-  return h("li", { class: "basis-table basis-live", "data-state": failed ? "failed" : "ok" },
-    h("span", { class: "basis-meta" }, (failed ? ["읽지 못함", line.reason, line.url] : ["실시간", clock, line.url])
-      .filter(Boolean).join(" · ")),
-    !failed && line.title && h("span", { class: "basis-desc" }, line.title));
+  const kind = KINDS[line.kind];
+  const what = kind ? [kind, line.query ? `'${line.query}'` : "", !failed && `${num(line.count || 0)}건`] : [];
+  return h("li", { class: "basis-table basis-live", "data-state": failed ? "failed" : "ok", "data-kind": line.kind || "page" },
+    h("span", { class: "basis-meta" }, (failed ? [...what, "읽지 못함", line.reason, line.url]
+      : kind ? [...what, clock, line.url] : ["실시간", clock, line.url]).filter(Boolean).join(" · ")),
+    !failed && line.title && h("span", { class: "basis-desc" }, line.title),
+    !failed && line.rendered === true && h("span", { class: "basis-desc", "data-key": "live-rendered" }, DRAWN));
 }
 
-const live = (entry) => Array.isArray(entry.basis?.live) && entry.basis.live.length > 0
-  && h("ul", { class: "basis-tables" }, entry.basis.live.map(liveRow));
+// "12쪽 읽음 · 검색 3번 · 웹 글 34,000자", and when no page was read, that nothing was found and what was tried.
+export function liveSummary(summary) {
+  if (!summary || typeof summary !== "object") return "";
+  const n = (key) => (Number.isFinite(summary[key]) ? summary[key] : 0);
+  return [`${num(n("pages"))}쪽 읽음`, n("searches") && `검색 ${num(n("searches"))}번`, n("sitemaps") && `사이트맵 ${num(n("sitemaps"))}번`,
+    n("finds") && `모아 둔 페이지 찾기 ${num(n("finds"))}번`, n("rendered") && `브라우저로 연 쪽 ${num(n("rendered"))}`,
+    n("chars") && `웹 글 ${num(n("chars"))}자`].filter(Boolean).join(" · ");
+}
+
+const live = (entry) => Array.isArray(entry.basis?.live) && entry.basis.live.length > 0 && [
+  entry.basis.live_summary && h("p", { class: "basis-note", "data-key": `live-sum-${entry.id}` }, liveSummary(entry.basis.live_summary)),
+  entry.basis.live_summary && !entry.basis.live_summary.found
+    && h("p", { class: "basis-note" }, "찾는 페이지를 읽지 못했습니다. 아래가 시도한 것입니다."),
+  h("ul", { class: "basis-tables" }, entry.basis.live.map(liveRow))];
 
 // One step of the time: "모델 1회차 3.2초 (입력 1,200 · 출력 300 토큰)". Names it does not know are shown as they are.
 const secs = (ms) => (ms < 10_000 ? `${(Math.max(0, ms) / 1000).toFixed(1)}초` : seconds(ms / 1000));

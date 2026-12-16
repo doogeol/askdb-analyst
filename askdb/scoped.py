@@ -25,15 +25,16 @@ from .config import Project
 # The file the tool servers of the question being asked must open; None for the whole warehouse.
 FILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar("askdb_scoped", default=None)
 KEPT_FOR = 24 * 3600  # seconds an unused copy stays
-FORMAT = 4  # 2: the reuse caches are taken out; 3: the keys of 의미 검색 are kept per source;
-# 4: the spec, relation, trust and picture side tables are stripped too (0.8.2)
+FORMAT = 5  # 2: the reuse caches are taken out; 3: the keys of 의미 검색 are kept per source;
+# 4: the spec, relation, trust and picture side tables are stripped too (0.8.2); 5: the tables inside documents
+# (docs.tables, docs.table_rows, 0.8.5)
 # askdb's own tables whose rows name their source.
 BY_SOURCE = ("docs.files", "docs.chunks", "docs.chunk_keys", "docs.media", "agents.skipped", "agents.uploads",
              "agents.wiki_sources", "agents.repo_state",
              "docs.sections", "docs.chunk_meta", "docs.xrefs", "docs.spec_tables", "docs.spec_rows", "docs.figures",
              "docs.regs", "docs.fields", "docs.field_values", "docs.procs", "docs.proc_steps", "docs.edges",
              "docs.rel_issues", "docs.spec_docs", "docs.conflicts", "docs.spec_terms", "docs.trust_rows",
-             "docs.image_uses")
+             "docs.image_uses", "docs.tables", "docs.table_rows")
 # Tables without a source column whose rows belong to the rows of another: (table, key, owner). A picture
 # (docs.images, docs.image_facts) is anyone's that uses it, so it stays while one kept use does.
 BY_OWNER = (("docs.images", "image_sha", "docs.image_uses"), ("docs.image_facts", "image_sha", "docs.image_uses"))

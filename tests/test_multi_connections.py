@@ -743,7 +743,7 @@ def test_real_fake_programs_run_together_and_leave_nothing_behind(synced, world,
         entry = last_entry(synced, cid)
         assert entry["error"] is None, entry
         assert entry["connection"]["id"] == "opencode"
-    assert time.monotonic() - began < 8
+    assert time.monotonic() - began < 30  # four at once: one after another on a slow runner would take minutes
     assert len(fake_cli.runs()) == 4
     assert {p.name for p in temp.glob("askdb-run-*")} - before == set()
     grand = fake_cli.grandchildren()

@@ -13,7 +13,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, connections, wiki, wiki_ai, wiki_build, wiki_fs
+from . import agent, apps, backends, connections, wiki, wiki_ai, wiki_build, wiki_fs, wiki_longgen
 from .web_chats_tree import MAX_NAME, RULES, parse_json
 from .web_wiki_tree import gated
 
@@ -148,8 +148,12 @@ def routes(ctx) -> list:
         try:
             async with ctx.slots:
                 with apps.clicked():  # "AI로 정리하기" is a press of a button
-                    with wiki_build.empty_project() as root:
-                        reply = await backends.complete(choice, text, root, max_tokens=agent.MAX_OUTPUT, loose=True)
+                    async def call(prompt: str) -> str:
+                        with wiki_build.empty_project() as root:
+                            return await backends.complete(choice, prompt, root, max_tokens=agent.MAX_OUTPUT, loose=True)
+
+                    # a long answer that reached the output window is continued and stitched, never used in part
+                    reply, _ = await wiki_longgen.generate(call, text)
         except backends.Cut:
             raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
         except backends.BackendError as exc:

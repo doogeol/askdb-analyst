@@ -140,7 +140,8 @@ def test_limits(store, monkeypatch):
 
 
 def test_default_limits_are_those_of_the_design():
-    assert (chats.MAX_CHATS, chats.MAX_FOLDERS, chats.MAX_DEPTH, chats.MAX_ENTRIES) == (500, 200, 6, 500)
+    # 0.9 longctx: a conversation is no longer cut at 500 exchanges; 20 000 is a safety ceiling only.
+    assert (chats.MAX_CHATS, chats.MAX_FOLDERS, chats.MAX_DEPTH, chats.MAX_ENTRIES) == (500, 200, 6, 20_000)
 
 
 def test_order_of_nodes(store):
@@ -175,14 +176,22 @@ def test_append_titles_the_conversation_and_survives_a_restart(project, store):
     assert store.append(manual["id"], entry())["title"] == "내 제목"
 
 
-def test_long_text_and_long_lines_are_cut(store, monkeypatch):
+def test_long_text_is_kept_whole_and_only_the_safety_ceiling_cuts_with_a_note(store, monkeypatch):
     chat = store.create("chat", None)
-    long = entry(text="가" * 100_001)
+    long = entry(text="가" * 500_000)
     store.append(chat["id"], long)
-    assert len(store.entries(chat["id"])[0]["text"]) == 100_000 and len(long["text"]) == 100_001
+    assert store.entries(chat["id"])[0]["text"] == "가" * 500_000  # 0.9: no 100 000 cut
+    monkeypatch.setattr(chats, "MAX_LINE", 300_000)
+    huge = entry(text="나" * 200_000)  # 600 000 bytes
+    store.append(chat["id"], huge)
+    saved = store.entries(chat["id"])[1]
+    assert saved["text"].startswith("나" * 1000) and "저장할 때 여기서 잘랐습니다. 원래 200,000자였습니다." in saved["text"]
+    assert saved["digest"].startswith("나" * 1000)  # the digest (here the same words) is cut with them
+    assert len(huge["text"]) == 200_000
+    monkeypatch.setattr(chats, "MAX_LINE", 2 * 1024 * 1024)
     big = entry(result={"columns": ["v"], "rows": [["x" * 5000]] * 500, "truncated": False})
     store.append(chat["id"], big)
-    saved = store.entries(chat["id"])[1]["result"]
+    saved = store.entries(chat["id"])[2]["result"]
     assert (len(saved["rows"]), saved["truncated"]) == (100, True)
     assert len(big["result"]["rows"]) == 500 and not big["result"]["truncated"]
 
@@ -284,27 +293,47 @@ def test_the_trash_is_emptied_after_30_days(project, store, monkeypatch):
     assert [json.loads(line)["id"] for line in lines] == [new["id"]]
 
 
-def test_history_keeps_the_last_8_exchanges_with_a_digest(store):
+def test_history_sends_every_exchange_with_a_digest_untrimmed(store):
     chat = store.create("chat", None)["id"]
     assert store.history(chat) == []
-    for n in range(11):
-        store.append(chat, entry(f"q{n}", digest=f"d{n}"))
-        store.append(chat, entry(f"failed{n}", digest=None, error="x"))
+    for n in range(200):  # 0.9 longctx: no 8-exchange, no 24 000-character cap
+        store.append(chat, entry(f"q{n}", digest=f"d{n}" + "x" * 30_000, id=f"e{n}"))
+        store.append(chat, entry(f"failed{n}", digest=None, error="x", id=f"f{n}"))
     told = store.history(chat)
-    assert told[:2] == [{"role": "user", "content": "q3"}, {"role": "assistant", "content": "d3"}]
-    assert [m["content"] for m in told[::2]] == [f"q{n}" for n in range(3, 11)]
-    assert [m["role"] for m in told] == ["user", "assistant"] * 8
+    assert [m["content"] for m in told[::2]] == [f"q{n}" for n in range(200)]
+    assert all(len(m["content"]) == len(f"d{n}") + 30_000 for n, m in enumerate(told[1::2]))
+    assert [m["role"] for m in told] == ["user", "assistant"] * 200
+    assert store.exchange_ids(chat) == [f"e{n}" for n in range(200)]
 
 
-def test_history_drops_the_oldest_beyond_24000_characters(store):
+def test_history_honours_the_persons_own_cap_on_earlier_exchanges(store):
     chat = store.create("chat", None)["id"]
-    for n in range(4):
-        store.append(chat, entry(str(n), digest="x" * 7999))
-    assert [m["content"] for m in store.history(chat)[::2]] == ["1", "2", "3"]  # exactly 24 000
-    store.append(chat, entry("4", digest="x" * 8000))
-    assert [m["content"] for m in store.history(chat)[::2]] == ["3", "4"]
-    store.append(chat, entry("5", digest="x" * 30_000))
-    assert store.history(chat) == []
+    for n in range(11):
+        store.append(chat, entry(f"q{n}", digest=f"d{n}", id=f"e{n}"))
+    told = store.history(chat, turns=3)
+    assert [m["content"] for m in told[::2]] == ["q8", "q9", "q10"]
+
+
+def test_a_summary_stands_for_the_exchanges_before_it_and_the_originals_stay(store):
+    chat = store.create("chat", None)["id"]
+    for n in range(6):
+        store.append(chat, entry(f"q{n}", digest=f"d{n}", id=f"e{n}"))
+    store.append(chat, entry("q6", digest="d6", id="e6",
+                             compacted={"turns": 4, "summary": "앞 넷의 요약", "upto": "e3"}))
+    told = store.history(chat)
+    assert told[0]["content"].startswith("(앞부분 대화 4개를 요약한 것입니다")
+    assert told[1]["content"].endswith("앞 넷의 요약")
+    assert [m["content"] for m in told[2::2]] == ["q4", "q5", "q6"]
+    assert store.exchange_ids(chat) == ["e3", "e4", "e5", "e6"]
+    assert [e["question"] for e in store.entries(chat)] == [f"q{n}" for n in range(7)]  # nothing deleted
+    assert [m["content"] for m in store.history(chat, turns=2)[::2]] == ["q5", "q6"]  # a cap: no summary
+
+
+def test_a_digest_cut_at_2000_before_0_9_is_told_whole(store):
+    chat = store.create("chat", None)["id"]
+    words = "가나다 " * 1000
+    store.append(chat, entry("q", text=words, digest=words[:2000] + "\nSQL:\nSELECT 1", id="e1"))
+    assert store.history(chat)[1]["content"] == words + "\nSQL:\nSELECT 1"
 
 
 def test_search_matches_korean_in_any_form_and_any_case(store):
@@ -354,8 +383,8 @@ def test_export_markdown(store):
     text = store.export_markdown(chat)
     assert text.startswith("# 보고\n\n## 질문\n\n지역별 매출\n\n### 답\n\n## 요약\n좋음\n\n**가정**\n\n- 환불 제외\n\n")
     assert "| 지역 | 매출 |\n| --- | --- |\n| a\\|b c |  |\n| 지역1 | 1 |\n" in text
-    assert "| 지역49 | 49 |\n\n… 외 10행\n\n```sql\nSELECT 1\n```\n\n" in text
-    assert "지역50" not in text
+    assert "| 지역59 | 59 |\n\n```sql\nSELECT 1\n```\n\n" in text  # 0.9: every stored row (was 50)
+    assert "| 지역50 | 50 |" in text
     assert "2026-12-11T10:00:00 · OpenCode · corp/llm · 1.5초\n\n## 질문\n\n둘째" in text
     assert text.endswith("### 답\n\n> 확인 요청: 어느 해?\n\n> 오류: 중지했습니다.\n\n"
                          "2026-12-11T10:00:00 · OpenCode\n")
@@ -433,7 +462,7 @@ PINNED_ENTRIES = [
     ("셋째", "끝", dict(backend=None, model=None, seconds=0, at=None)),
 ]
 # What `export_markdown` gave before it was factored over a subset of entries (captured from the old code).
-PINNED_MARKDOWN = "# 보고서\n\n## 질문\n\n지역별 매출\n\n### 답\n\n## 요약\n좋음 [1]\n\n**가정**\n\n- 환불 제외\n- 세금 제외\n\n| 지역 | 매출 |\n| --- | --- |\n| a\\|b c |  |\n| 서울 | 3 |\n| r0 | 0 |\n| r1 | 1 |\n| r2 | 2 |\n| r3 | 3 |\n| r4 | 4 |\n| r5 | 5 |\n| r6 | 6 |\n| r7 | 7 |\n| r8 | 8 |\n| r9 | 9 |\n| r10 | 10 |\n| r11 | 11 |\n| r12 | 12 |\n| r13 | 13 |\n| r14 | 14 |\n| r15 | 15 |\n| r16 | 16 |\n| r17 | 17 |\n| r18 | 18 |\n| r19 | 19 |\n| r20 | 20 |\n| r21 | 21 |\n| r22 | 22 |\n| r23 | 23 |\n| r24 | 24 |\n| r25 | 25 |\n| r26 | 26 |\n| r27 | 27 |\n| r28 | 28 |\n| r29 | 29 |\n| r30 | 30 |\n| r31 | 31 |\n| r32 | 32 |\n| r33 | 33 |\n| r34 | 34 |\n| r35 | 35 |\n| r36 | 36 |\n| r37 | 37 |\n| r38 | 38 |\n| r39 | 39 |\n| r40 | 40 |\n| r41 | 41 |\n| r42 | 42 |\n| r43 | 43 |\n| r44 | 44 |\n| r45 | 45 |\n| r46 | 46 |\n| r47 | 47 |\n\n… 외 7행 이상\n\n````sql\nSELECT '```' AS a\n````\n\n**근거**\n\n- [1] 조회 결과 (아래 SQL)\n- [2] `app/src/a'b.py:3-9`\n\n**참고한 파일**\n\n- `src/a.py` (app, 1-2줄)\n\n2026-12-11T10:00:00 · OpenCode · corp/llm · 1.5초\n\n## 질문\n\n둘째\n\n### 답\n\n> 확인 요청: 어느 해?\n> 정확히\n\n> 오류: 중지했습니다.\n\n2026-12-11T10:00:00 · OpenCode\n\n## 질문\n\n셋째\n\n### 답\n\n끝\n\n0초\n"
+PINNED_MARKDOWN = "# 보고서\n\n## 질문\n\n지역별 매출\n\n### 답\n\n## 요약\n좋음 [1]\n\n**가정**\n\n- 환불 제외\n- 세금 제외\n\n| 지역 | 매출 |\n| --- | --- |\n| a\\|b c |  |\n| 서울 | 3 |\n| r0 | 0 |\n| r1 | 1 |\n| r2 | 2 |\n| r3 | 3 |\n| r4 | 4 |\n| r5 | 5 |\n| r6 | 6 |\n| r7 | 7 |\n| r8 | 8 |\n| r9 | 9 |\n| r10 | 10 |\n| r11 | 11 |\n| r12 | 12 |\n| r13 | 13 |\n| r14 | 14 |\n| r15 | 15 |\n| r16 | 16 |\n| r17 | 17 |\n| r18 | 18 |\n| r19 | 19 |\n| r20 | 20 |\n| r21 | 21 |\n| r22 | 22 |\n| r23 | 23 |\n| r24 | 24 |\n| r25 | 25 |\n| r26 | 26 |\n| r27 | 27 |\n| r28 | 28 |\n| r29 | 29 |\n| r30 | 30 |\n| r31 | 31 |\n| r32 | 32 |\n| r33 | 33 |\n| r34 | 34 |\n| r35 | 35 |\n| r36 | 36 |\n| r37 | 37 |\n| r38 | 38 |\n| r39 | 39 |\n| r40 | 40 |\n| r41 | 41 |\n| r42 | 42 |\n| r43 | 43 |\n| r44 | 44 |\n| r45 | 45 |\n| r46 | 46 |\n| r47 | 47 |\n| r48 | 48 |\n| r49 | 49 |\n| r50 | 50 |\n| r51 | 51 |\n| r52 | 52 |\n| r53 | 53 |\n| r54 | 54 |\n\n(저장된 57행까지입니다. 조회 결과는 더 있었습니다.)\n\n````sql\nSELECT '```' AS a\n````\n\n**근거**\n\n- [1] 조회 결과 (아래 SQL)\n- [2] `app/src/a'b.py:3-9`\n\n**참고한 파일**\n\n- `src/a.py` (app, 1-2줄)\n\n2026-12-11T10:00:00 · OpenCode · corp/llm · 1.5초\n\n## 질문\n\n둘째\n\n### 답\n\n> 확인 요청: 어느 해?\n> 정확히\n\n> 오류: 중지했습니다.\n\n2026-12-11T10:00:00 · OpenCode\n\n## 질문\n\n셋째\n\n### 답\n\n끝\n\n0초\n"
 
 
 def test_export_markdown_is_byte_for_byte_what_it_was(store):

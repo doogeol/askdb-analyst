@@ -300,8 +300,8 @@ def test_sql(synced):
     assert sql("SELECT 42 AS n").json() == {"columns": ["n"], "rows": [[42]], "truncated": False}
     dropped = sql("DROP TABLE agents.root")
     assert dropped.status_code == 400 and "읽기 전용" in dropped.json()["error"]
-    many = sql("SELECT * FROM range(600)").json()
-    assert len(many["rows"]) == 500 and many["truncated"]
+    many = sql("SELECT * FROM range(6000)").json()
+    assert len(many["rows"]) == 5000 and many["truncated"]  # 0.9 longctx: was 500
     with ThreadPoolExecutor(8) as pool:  # overlapping reads must not trip over each other
         assert {r.status_code for r in pool.map(sql, ["SELECT sum(range) FROM range(3000000)"] * 24)} == {200}
 
@@ -485,7 +485,9 @@ def test_the_tree(synced):
     node = reply.json()["node"]
     assert (node["title"], node["pinned"], node["parent"], node["titled"]) == ("환불", True, None, True)
     assert reply.json()["rev"] == synced.get(CHATS).json()["rev"]
-    assert show(synced, cid) == {"node": node, "entries": [], "running": None, "estimate": None, "busy": None}
+    shown = show(synced, cid)
+    assert shown.pop("context")["chars"] == 0  # the gauge: only the instructions and tools so far
+    assert shown == {"node": node, "entries": [], "running": None, "estimate": None, "busy": None}
 
     inner = post(synced, CHATS, {"type": "folder", "parent": folder["id"]}).json()["node"]["id"]
     cycle = post(synced, f"{CHATS}/{folder['id']}", {"parent": inner}, method="PATCH")
@@ -534,7 +536,7 @@ def test_the_guard_covers_the_conversation_routes(synced):
     assert synced.delete(f"{CHATS}/{cid}").status_code == 403
     assert synced.patch(f"{CHATS}/{cid}", content="{}", headers={**POST, "Content-Type": "text/plain"}
                         ).status_code == 415
-    assert ask(synced, cid, " ").status_code == 400 and ask(synced, cid, "x" * 4001).status_code == 400
+    assert ask(synced, cid, " ").status_code == 400 and ask(synced, cid, "x" * (web.MAX_QUESTION + 1)).status_code == 400
 
 
 def test_ask_cancel_and_history(synced, monkeypatch):
@@ -549,7 +551,7 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval"}  # numbered evidence is on by default (0.7b)
+                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context"}  # numbered evidence is on by default (0.7b)
     assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
     assert entry["retrieval"]["keyword_runs"] == 1  # how the documents were found (의미 검색 or keywords alone)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
@@ -1142,7 +1144,9 @@ def test_settings_api(synced, fake_cli):
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None}
+                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
+                                 "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
+                                 "context_windows": {}}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
     opencode, api, direct, *own_apps = shown["backends"]
     assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
@@ -1168,7 +1172,9 @@ def test_settings_api(synced, fake_cli):
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None}
+                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
+                                 "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
+                                 "context_windows": {}}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 
@@ -1337,7 +1343,7 @@ def test_the_model_list(synced, fake_cli, monkeypatch):
     assert (found["supported"], found["backend"], found["variants_known"]) == (True, "opencode", True)
     assert [m["id"] for m in found["models"]] == ["corp/llm-a", "corp/llm-b"]
     assert set(found["models"][0]) == {"id", "name", "tools", "variants", "proven", "text_mode", "failed", "tested_at",
-                                       "tested_version"}
+                                       "tested_version", "window"}
     assert found["default"] == {"id": None, "resolved": "corp/llm-a", "proven": False}
     assert "sk-catalog" not in synced.get(MODELS).text and "llm.corp.example" not in synced.get(MODELS).text
     assert len([c for c in fake_cli.calls() if c["argv"][:1] == ["api"]]) == 2

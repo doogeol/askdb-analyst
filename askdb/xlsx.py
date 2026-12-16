@@ -179,13 +179,32 @@ def _basis(basis) -> list[list[str]]:
                 f"{table['rows']:,}행" if isinstance(table.get("rows"), int) else ""]
         more = ", ".join(part for part in more if part)
         rows.append(["표", f"{table.get('schema')}.{table.get('table')}" + (f" ({more})" if more else "")])
+    summary = basis.get("live_summary")
+    if isinstance(summary, dict) and basis.get("live"):
+        rows.append(["실시간", live_summary_text(summary)])
     for page in basis.get("live") or []:
         if not isinstance(page, dict):
             continue
         at = str(page.get("at") or "").replace("T", " ")
+        kind = {"search": "사이트 검색", "sitemap": "사이트맵", "find": "모아 둔 페이지에서 찾기"}.get(page.get("kind"))
+        what = f"{kind} '{page.get('query') or ''}' {page.get('count') or 0}건" if kind else ""
         detail = page.get("title") if page.get("state") == "ok" else f"읽지 못함: {page.get('reason') or ''}"
-        rows.append(["실시간", " · ".join(part for part in (at, str(page.get("url") or ""), str(detail or "")) if part)])
+        rows.append(["실시간", " · ".join(part for part in (at, what, str(page.get("url") or ""), str(detail or ""))
+                                        if part)])
     return rows
+
+
+def live_summary_text(summary: dict) -> str:
+    """"12쪽 읽음 · 검색 3번 · 사이트맵 1번 · 웹 글 34,000자" (the same words as basis.js)."""
+    def n(key: str) -> int:
+        value = summary.get(key)
+        return value if type(value) is int else 0
+
+    parts = [f"{n('pages')}쪽 읽음", n("searches") and f"검색 {n('searches')}번",
+             n("sitemaps") and f"사이트맵 {n('sitemaps')}번", n("finds") and f"모아 둔 페이지 찾기 {n('finds')}번",
+             n("chars") and f"웹 글 {n('chars'):,}자"]
+    text = " · ".join(str(part) for part in parts if part)
+    return text if summary.get("found") else text + " · 찾는 페이지를 읽지 못함"
 
 
 def chat_file(entries: list[dict], sql: bool = True) -> bytes:

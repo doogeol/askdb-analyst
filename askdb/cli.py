@@ -664,6 +664,11 @@ def main(argv: list[str] | None = None) -> None:
     pages = p.add_mutually_exclusive_group()
     pages.add_argument("--max-pages", type=int, help="웹사이트에서 모을 최대 페이지 수 (1~500, 기본 50)")
     pages.add_argument("--single", dest="max_pages", action="store_const", const=1, help="웹사이트의 이 페이지만")
+    p.add_argument("--render", choices=("auto", "always"),
+                   help="JavaScript로 그리는 페이지를 이 PC의 Edge/Chrome으로 읽기 (auto: 본문이 없을 때만, "
+                        "always: 항상). 사이트의 스크립트가 임시 브라우저 프로필에서 실행되는 데 동의한다는 뜻입니다")
+    p.add_argument("--render-host", action="append", default=[], metavar="HOST",
+                   help="--render 에서 페이지가 더 접속해도 되는 호스트 (반복 가능, *.example.com 형식 가능)")
     p = command("sync", "대상을 웨어하우스로 복제·정제")
     p.add_argument("--no-pull", action="store_true")
     p.add_argument("--quick", action="store_true",
@@ -873,8 +878,17 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "wiki":
         wiki_command(project, args)
     elif args.command == "add":
+        render = None
+        if args.render:
+            from . import webrender
+
+            print(f"브라우저로 그려 읽기: {webrender.CONSENT}\n브라우저: {webrender.describe()}")
+            render = {"mode": args.render, "hosts": args.render_host}
+        elif args.render_host:
+            sys.exit("--render-host 는 --render 와 함께 씁니다")
         entry = sources.add(project, args.target, args.name, args.exclude, args.include,
-                            verify=not args.no_verify, max_pages=args.max_pages, analytics=not args.no_analytics)
+                            verify=not args.no_verify, max_pages=args.max_pages, analytics=not args.no_analytics,
+                            render=render)
         if isinstance(entry.get("analytics"), dict):
             print("모든 브랜치와 전체 이력을 받습니다. 새 브랜치와 삭제된 브랜치는 갱신할 때 반영됩니다. "
                   "(기본 브랜치만: --no-analytics)")

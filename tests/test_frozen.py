@@ -71,7 +71,9 @@ def test_only_osdep_names_the_interpreter():
 def test_the_bundle_holds_every_data_folder():
     """askdb.spec lists the folders; a new one must be added there."""
     folders = {path.name for path in (ROOT / "askdb").iterdir() if path.is_dir() and path.name != "__pycache__"}
-    assert folders == {"sql", "static"}
+    assert folders == {"sql", "static", "data"}  # data: model_windows.json (0.9)
+    spec = (ROOT / "exe" / "askdb.spec").read_text(encoding="utf-8")
+    assert all(f'"{folder}"' in spec for folder in folders)
 
 
 def test_the_users_projects_folder(monkeypatch, tmp_path):

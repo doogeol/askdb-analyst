@@ -18,7 +18,8 @@ MODE = os.environ.get("FAKE_MODE", "ok")
 FLAGS = ("--print --output-format --verbose --restricted --strict-mcp-config --mcp-config --tools --disallowedTools "
          "--allowedTools --permission-mode --permission-prompts --disable-slash-commands --no-session-persistence "
          "--model --effort")
-TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web"]
+TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
+         "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap"]
 ACCOUNT = "person@corp.example"
 
 

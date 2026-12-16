@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, mailbox, pst, sources, uploads
+from . import autosync, categories, files, mailbox, pst, pst_open, sources, uploads, webrender
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -63,6 +63,7 @@ def _line(text: str) -> str:
 
 
 CHECK_EVERY = 60  # seconds between two 지금 읽어 보기 of one source
+SEARCH_EVERY = 10  # seconds between two 검색 시험 of one source
 
 
 def routes(ctx) -> list:
@@ -145,9 +146,14 @@ def routes(ctx) -> list:
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
         kind = data.get("type")
+        if kind == sources.OUTLOOK_LIVE:  # read through the running Outlook: only with consent, on Windows
+            ctx.here_only(request)
+            return await add_outlook_live(project, hub, data)
         target = "" if kind == "files" else ctx.string(data, "target", 1000)
         if kind not in ("folder", "github", "site", "files"):
             raise ctx.ApiError(400, "type 은 folder, github, site 중 하나입니다.")
+        if kind == "folder":  # a folder or data file of this PC
+            ctx.here_only(request)
         name = ctx.string(data, "name", 64, optional=True).strip() or None
         include, exclude = ctx.patterns(data, "include"), ctx.patterns(data, "exclude")
         verify = ctx.boolean(data, "verify", True)
@@ -157,10 +163,18 @@ def routes(ctx) -> list:
         max_pages = None
         proxy = ctx.boolean(data, "proxy", True)
         live, agreed = ctx.boolean(data, "live", False), ctx.boolean(data, "agreed", False)
+        mail_scope, mail_copy = data.get("mail_scope"), ctx.boolean(data, "mail_copy", False)
+        if mail_scope is not None and not isinstance(mail_scope, dict) or (mail_scope or mail_copy) and kind != "folder":
+            raise ctx.ApiError(400, "mail_scope 와 mail_copy 는 Outlook 데이터 파일에만 쓸 수 있습니다.")
         if live and kind != "site":
             raise ctx.ApiError(400, sources.NOT_LIVE)
         if live and not agreed:
             raise ctx.ApiError(400, sources.NEED_AGREED, "agree")
+        render = render_of(data)
+        if render is not None and kind != "site":
+            raise ctx.ApiError(400, sources.NOT_RENDER)
+        if live or render is not None:
+            ctx.here_only(request)
         if kind == "site":
             if include:
                 raise ctx.ApiError(400, "웹사이트에는 include 를 쓸 수 없습니다.")
@@ -174,22 +188,87 @@ def routes(ctx) -> list:
             ctx.idle_for_edit(hub)
             if cid is not None:
                 await ctx.blocking(category_of, project, cid)
-            entry = await ctx.blocking(sources.add, project, target, name, exclude, include, verify=verify,
-                                       max_pages=max_pages, kind="files" if kind == "files" else None,
-                                       analytics=kind == "github", proxy=proxy,
-                                       live=live, agreed=agreed)
+            try:
+                entry = await ctx.blocking(sources.add, project, target, name, exclude, include, verify=verify,
+                                           max_pages=max_pages, kind="files" if kind == "files" else None,
+                                           analytics=kind == "github", proxy=proxy,
+                                           live=live, agreed=agreed, render=render,
+                                           mail_scope=mail_scope, mail_copy=mail_copy)
+            except sources.NeedsRender as exc:
+                found = await ctx.blocking(webrender.find, True)
+                raise ctx.ApiError(400, exc.short, "js_only", consent=webrender.CONSENT,
+                                   browser=found.label if found else None,
+                                   browser_missing=None if found else webrender.NO_BROWSER) from None
             await ctx.blocking(categories.assign, project, entry["name"], cid)
         return {"source": entry}, 201
 
+    async def add_outlook_live(project, hub, data):
+        from . import outlook_live
+
+        name = ctx.string(data, "name", 64, optional=True).strip() or None
+        store = ctx.string(data, "store", 200, optional=True).strip() or None
+        if ctx.boolean(data, "consent", False) is not True:
+            raise ctx.ApiError(400, outlook_live.NO_CONSENT, "agree")
+        if not outlook_live.on_windows():
+            raise ctx.ApiError(400, outlook_live.NOT_WINDOWS, "not_windows")
+        cid = data.get("category")
+        if not (cid is None or isinstance(cid, str)):
+            raise ctx.ApiError(400, "category: 분류 id 또는 null 이어야 합니다.")
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            if cid is not None:
+                await ctx.blocking(category_of, project, cid)
+            options = {key: data[key] for key in ("folders", "months", "since", "attachments") if key in data}
+            entry = await ctx.blocking(sources.add_outlook_live, project, store, name, True, None, options)
+            await ctx.blocking(categories.assign, project, entry["name"], cid)
+        return {"source": entry}, 201
+
+    def render_of(data: dict) -> dict | None:
+        """`render` of a request: null/absent is off; on needs `agreed: true` inside it."""
+        value = data.get("render")
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ctx.ApiError(400, "render: 설정 객체 또는 null 이어야 합니다.")
+        if value.get("agreed") is not True:
+            raise ctx.ApiError(400, "브라우저로 그려 읽기에는 동의가 필요합니다.", "agree")
+        try:
+            return webrender.check_settings({k: v for k, v in value.items() if k != "agreed"})
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+
+    async def set_render(request, project, hub, name, data):
+        render = render_of(data)
+        if render is not None:  # switching off is allowed from another PC
+            ctx.here_only(request)
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            async with locked(project, name):
+                entry = await ctx.blocking(sources.set_render, project, name, render)
+        return {"source": entry}
+
+    @ctx.api
+    async def render_status(request):
+        """Which browser rendered mode would use on this PC, or why there is none."""
+        ctx.open_project(request)
+        found = await ctx.blocking(webrender.find, True)
+        return {"browser": found.label if found else None, "version": found.version if found else None,
+                "missing": None if found else webrender.NO_BROWSER, "consent": webrender.CONSENT}
+
     @ctx.api
     async def set_live(request):
-        """Design-live-web §10: the switch `실시간으로 읽기` of one website source."""
+        """Design-live-web §10: the switch `실시간으로 읽기` of one website source; also `render`."""
         _, project, hub = ctx.open_project(request)
         name = request.path_params["name"]
         data = await ctx.body(request)
-        if "live" not in data:
+        if "render" in data and "live" not in data:
+            return await set_render(request, project, hub, name, data)
+        options = {key: data[key] for key in ("search", *sources.LIVE_NUMBERS) if key in data}
+        if "live" not in data and not options:
             raise ctx.ApiError(400, "live: true 또는 false 여야 합니다.")
         live, agreed = ctx.boolean(data, "live", False), ctx.boolean(data, "agreed", False)
+        if live:
+            ctx.here_only(request)
 
         def apply() -> dict:
             entry = next((s for s in project.load()["sources"] if s["name"] == name), None)
@@ -199,12 +278,36 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(400, sources.NOT_LIVE)
             if live and not agreed:
                 raise ctx.ApiError(400, sources.NEED_AGREED, "agree")
+            if options:  # 검색 주소 and the budgets (design-live-web §14)
+                try:
+                    entry = sources.set_live_options(project, name, options)
+                except ValueError as exc:
+                    raise ctx.ApiError(400, str(exc)) from None
+            if "live" not in data:
+                return entry
             return sources.set_live(project, name, live, agreed)
 
         async with hub.edit:
             ctx.idle_for_edit(hub)
             async with locked(project, name):
                 entry = await ctx.blocking(apply)
+        return {"source": entry}
+
+    @ctx.api
+    async def set_mail_scope(request):
+        """The folders and period read of a registered Outlook data file, and its snapshot option."""
+        _, project, hub = ctx.open_project(request)
+        ctx.here_only(request)
+        name = request.path_params["name"]
+        data = await ctx.body(request)
+        scope = data.get("mail_scope")
+        if not isinstance(scope, dict):
+            raise ctx.ApiError(400, "mail_scope: 폴더와 기간이어야 합니다.")
+        copy = ctx.boolean(data, "mail_copy", False)
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            async with locked(project, name):
+                entry = await ctx.blocking(sources.set_mail_scope, project, name, scope, copy)
         return {"source": entry}
 
     @ctx.api
@@ -236,31 +339,96 @@ def routes(ctx) -> list:
         return await ctx.blocking(read)
 
     @ctx.api
+    async def search_check(request):
+        """검색 시험: one search of the site with the address given (or the stored one), as a question would
+        send it. Returns the address searched and the first results' addresses and words; nothing is kept."""
+        _, project, _ = ctx.open_project(request)
+        name = request.path_params["name"]
+        data = await ctx.body(request)
+        entry = next((s for s in project.load()["sources"] if s["name"] == name), None)
+        if entry is None:
+            raise ctx.ApiError(404, "없는 자료입니다.", "not_found")
+        if not sources.live_capable(entry):
+            raise ctx.ApiError(400, sources.NOT_LIVE)
+        template = data.get("search", entry.get("search"))
+        query = ctx.string(data, "query", 200)
+        key, now = (str(project.root), name, "search"), time.monotonic()
+        if now - checked.get(key, -SEARCH_EVERY) < SEARCH_EVERY:
+            raise ctx.ApiError(429, f"잠시 뒤에 다시 시험하세요. ({SEARCH_EVERY}초에 한 번)", "too_soon")
+
+        def run() -> dict:
+            from . import live
+            try:
+                stored = {**entry, "search": live.check_template(entry, template)}
+            except ValueError as exc:
+                raise ctx.ApiError(400, str(exc)) from None
+            checked[key] = time.monotonic()
+            reader = live.Reader(project, [name], sources=[stored])
+            try:
+                found = reader.site_search(query, name)
+            except live.Refused as exc:
+                return {"ok": False, "reason": _line(exc.reason),
+                        "url": next((e["url"] for e in reader.take_events() if e.get("url")), "")}
+            words = {}
+            for line in found["text"].split("\n"):  # "n. words → address" lines of the fenced text
+                head, arrow, url = line.partition(" → ")
+                if arrow and "." in head:
+                    words[url.strip()] = _line(head.split(".", 1)[1])[:120]
+            return {"ok": True, "url": found["searched"], "query": found["query"], "count": len(found["results"]),
+                    "results": [{"url": u, "text": words.get(u, "")} for u in found["results"][:5]]}
+
+        return await ctx.blocking(run)
+
+    @ctx.api
     async def check_mailbox(request):
         """What registering an Outlook data file means: its size, the time of a first sync, and
         whether it can be read at all. Reads the header only."""
         ctx.open_project(request)
+        ctx.here_only(request)  # opens a data file of this PC
         data = await ctx.body(request)
         target = ctx.folder_target(ctx.string(data, "target", 1000).strip().strip("\"'"))
         path = Path(target)
         if not path.is_file():
             raise ctx.ApiError(400, "Outlook 데이터 파일(.pst/.ost)의 경로가 아닙니다.", "not_mailbox")
 
+        scope = data.get("scope")
+        if scope is not None and not isinstance(scope, dict):
+            raise ctx.ApiError(400, "scope: 폴더와 기간이어야 합니다.")
+
         def check() -> dict:
-            found = {"path": target, "size": path.stat().st_size, "available": pst.version() is not None}
-            found["estimate"] = mailbox.estimate(found["size"])
+            size = path.stat().st_size
+            found = {"path": target, "size": size, "available": pst.version() is not None,
+                     "big": size > mailbox.BIG_BYTES, "copy_allowed": pst_open.copy_allowed(size)}
+            found["estimate"] = mailbox.estimate(size)
+            if found["big"]:
+                found["big_note"] = mailbox.BIG_NOTE.format(size=pst_open.sized(size))
+                found["default_scope"] = mailbox.default_scope(size)
             try:
                 head = pst.header(path)
-            except pst.Locked as exc:
-                found["problem"], found["locked"] = str(exc), True
-            except (pst.Unreadable, OSError) as exc:
+            except pst.Locked as exc:  # Denied too: the reason by cause, the number and path in detail
+                found["problem"], found["locked"], found["detail"] = str(exc), True, exc.detail
+            except pst.Unreadable as exc:
                 found["problem"] = str(exc)
+            except OSError as exc:
+                found["problem"] = mailbox.os_reason(exc, path)
             else:
                 if head["crypt"] == "wip":
                     found["problem"] = mailbox.WIP_REASON
-                found["ost"] = head["ost"]
+                found["ost"], found["live"] = head["ost"], bool(head.get("live"))
             if not found["available"]:
                 found["problem"] = pst.MISSING
+            if not found.get("problem"):
+                # A quick look at the folders and their counts (no message is opened), for the picker.
+                try:
+                    scan = mailbox.folder_scan(path)
+                except (pst.Locked, pst.Unreadable) as exc:  # the header was read: it can still be added
+                    found["scan_problem"], found["detail"] = str(exc), getattr(exc, "detail", None)
+                except OSError as exc:
+                    found["scan_problem"] = mailbox.os_reason(exc, path)
+                else:
+                    found["folders"], found["total"], found["more"] = scan["folders"], scan["total"], scan["more"]
+                    picked = scope if scope is not None else found.get("default_scope")
+                    found["picked"] = mailbox.scoped_estimate(size, scan, picked)
             return found
 
         return await ctx.blocking(check)
@@ -358,6 +526,9 @@ def routes(ctx) -> list:
             Route(ctx.base + "/sources/{name}", remove_source, methods=["DELETE"]),
             Route(ctx.base + "/sources/{name}", set_live, methods=["PATCH"]),
             Route(ctx.base + "/sources/{name}/live-check", live_check, methods=["POST"]),
+            Route(ctx.base + "/sources/{name}/search-check", search_check, methods=["POST"]),
+            Route(ctx.base + "/sources/render-status", render_status, methods=["GET"]),
+            Route(ctx.base + "/sources/{name}/mail-scope", set_mail_scope, methods=["PUT"]),
             Route(bundle_files, upload_file, methods=["POST"]),
             Route(bundle_files, list_files, methods=["GET"]),
             Route(bundle_files, delete_file, methods=["DELETE"])]

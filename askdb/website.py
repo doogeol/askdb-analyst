@@ -45,14 +45,23 @@ PRIVATE = [ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/1
                                    "100.64.0.0/10", "198.18.0.0/15", "fc00::/7")]
 NAT64, LOW6 = ip_network("64:ff9b::/96"), ip_network("::/8")
 PAGE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+# Read and then judged by the body: servers that send a page without a type, or with a generic one
+# (an extensionless address, a .php/.aspx/.jsp/.do page behind a misconfigured server).
+SNIFFED = ("", "application/octet-stream", "binary/octet-stream", "application/unknown", "text/x-html",
+           "application/html", "application/x-httpd-php", "text/xml", "application/xml")
+HTML_START = re.compile(rb"\s*(?:<\?xml[^>]{0,200}>\s*)?(?:<!--.{0,2000}?-->\s*)*"
+                        rb"<(?:!doctype\s+html|html[\s>]|head[\s>]|body[\s>])", re.I | re.S)
 NOT_PAGES = set(".pdf .zip .hwp .hwpx .docx .xlsx .pptx .png .jpg .jpeg .gif .svg .webp .ico "
                 ".css .js .json .xml .mp3 .mp4 .exe .dmg .gz .tar .7z".split())
 TRACKING = {"fbclid", "gclid", "phpsessid", "jsessionid", "sid", "sessionid", "session_id"}
 TEXT_CODECS = ("utf", "cp", "iso", "euc", "shift", "big5", "gb", "ascii", "koi8", "mac", "tis")
 SKIP_TAGS = {"script", "style", "noscript", "template", "svg", "nav", "footer"}
+HIDDEN_TAGS = SKIP_TAGS - {"nav", "footer"}
 BLOCK_TAGS = set("p div br li tr h1 h2 h3 h4 h5 h6 ul ol table section article header aside main "
                  "blockquote pre dl dt dd hr form figure figcaption caption address".split())
 JS_ONLY = "JavaScript로 그리는 페이지(본문 없음)"
+JS_HINT = (" - 자료 설정에서 'JavaScript로 그리는 페이지 읽기(이 PC의 Edge/Chrome 사용)'를 켜면 "
+           "브라우저로 그려서 읽습니다")
 WHOLE = "(사이트 전체)"
 COLUMNS = ["url", "path", "title", "fetched_at", "state"]
 _TLS: contextvars.ContextVar = contextvars.ContextVar("askdb_tls", default=None)
@@ -392,8 +401,9 @@ def _abort(sock: socket.socket) -> None:
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
-def fetch(url: str, network: str, deadline: float) -> Response:
-    """ONE request on a new connection; redirects are not followed."""
+def fetch(url: str, network: str, deadline: float, accept: tuple = PAGE_TYPES, reader=None) -> Response:
+    """ONE request on a new connection; redirects are not followed. `accept`: the content types whose body is
+    read; `reader(raw, deadline) -> bytes` reads it instead of `_read` (a sitemap is parsed while it streams)."""
     parts = urlsplit(url)
     https = parts.scheme == "https"
     host, port = parts.hostname, parts.port or (443 if https else 80)
@@ -432,12 +442,32 @@ def fetch(url: str, network: str, deadline: float) -> Response:
                 raise _refused(proxy, 407)
             if raw.status != 200:
                 return Response(raw.status, raw.headers, ctype, b"")
-            if ctype not in PAGE_TYPES and parts.path != "/robots.txt":
+            if accept is not PAGE_TYPES or reader is not None:  # a sitemap: its own types and reader
+                if ctype not in accept and parts.path != "/robots.txt":
+                    return Response(raw.status, raw.headers, ctype, None)
+                return Response(raw.status, raw.headers, ctype, (reader or _read)(raw, deadline))
+            if ctype not in PAGE_TYPES and ctype not in SNIFFED and parts.path != "/robots.txt":
                 return Response(raw.status, raw.headers, ctype, None)
-            return Response(raw.status, raw.headers, ctype, _read(raw, deadline))
+            body = _read(raw, deadline)
+            if parts.path != "/robots.txt":
+                ctype = sniff(ctype, body)
+                if ctype not in PAGE_TYPES:
+                    return Response(raw.status, raw.headers, ctype or "", None)
+            return Response(raw.status, raw.headers, ctype, body)
     finally:
         watchdog.cancel()
         connection.close()
+
+
+def sniff(ctype: str, body: bytes) -> str:
+    """The type a page is read as. A body that starts like HTML is HTML whatever the server called it
+    (no type, octet-stream, XML, or text/plain from a misconfigured server). Anything else keeps its
+    type, and one without a type is not read (it may be any file)."""
+    if ctype in ("text/html", "application/xhtml+xml"):
+        return ctype
+    if HTML_START.match(body[:4096].lstrip(b"\xef\xbb\xbf")):
+        return "text/html"
+    return ctype if ctype == "text/plain" else ""
 
 
 def _read(raw: http.client.HTTPResponse, deadline: float) -> bytes:
@@ -476,11 +506,29 @@ class Extracted:
     title: str = ""
     text: str = ""
     links: list[str] = field(default_factory=list)
+    anchors: list[str] = field(default_factory=list)  # the words of each link, beside `links`
     tables: list[list[list[str]]] = field(default_factory=list)
     noindex: bool = False
     nofollow: bool = False
     has_script: bool = False
+    app_root: bool = False  # a mount point of a script app (#root, #app, __NEXT_DATA__, "enable JavaScript")
     error: bool = False
+
+
+# Signs that a script draws the page: the mount points of React, Vue, Next, Nuxt, Gatsby, Angular, Svelte,
+# and a <noscript> that asks for JavaScript. With little text such a page is drawn in the browser.
+APP_IDS = {"root", "app", "__next", "__nuxt", "___gatsby", "q-app", "svelte", "react-root", "main-app", "application"}
+APP_DATA = {"__NEXT_DATA__", "__NUXT_DATA__", "__NUXT__"}
+APP_ATTRS = {"ng-app", "data-reactroot", "ng-version", "data-server-rendered", "data-v-app"}
+NOSCRIPT_ASK = re.compile(r"(enable|turn on|need|requires?)\W+(\w+\W+){0,3}javascript|javascript\W+(\w+\W+){0,3}"
+                          r"(required|enabled|disabled|needed)|자바\s*스크립트|javascript\s*(를|을|가|이)", re.I)
+APP_TEXT = 600  # characters: an app root with less text than this is a shell
+
+
+def js_drawn(doc: Extracted) -> bool:
+    """A page whose text was not in the HTML the server sent: scripts and almost no text, or the mount point of
+    a script app with little text. Such a page is read by drawing it in the browser (webrender)."""
+    return (doc.has_script and len(doc.text) < 200) or (doc.app_root and len(doc.text) < APP_TEXT)
 
 
 def _squash(parts: list[str]) -> str:
@@ -496,16 +544,30 @@ class _Parser(HTMLParser):
         self.hrefs: list[str] = []
         self.base: str | None = None
         self.skip, self.in_title = 0, False
+        self.hidden = 0  # inside script, style ...: no words of a link come from there
+        self.noscript = 0
+        self.words: list[list[str]] = []  # the words of each link of `hrefs`
+        self.anchor: list[str] | None = None
         self.open: list[dict] = []  # nested tables, innermost last
 
     def handle_starttag(self, tag, attrs):
         a = {k: v or "" for k, v in attrs}
         self.in_title = tag == "title" and not self.skip and not self.title
         self.doc.has_script |= tag == "script"
+        self.noscript += tag == "noscript"
+        if (a.get("id") in APP_IDS and tag in ("div", "main", "section", "body", "app-root")) \
+                or (tag == "script" and a.get("id") in APP_DATA) or tag == "app-root" \
+                or any(k in APP_ATTRS for k in a):
+            self.doc.app_root = True
         self.skip += tag in SKIP_TAGS
+        self.hidden += tag in HIDDEN_TAGS
         link = a.get("href") if tag == "a" else a.get("src") if tag in ("frame", "iframe") else None
         if link and len(self.hrefs) < MAX_LINKS and "nofollow" not in a.get("rel", "").lower():
             self.hrefs.append(link.strip())
+            self.anchor = [a["title"][:200] + " "] if a.get("title") else []
+            self.words.append(self.anchor)
+            if tag != "a":
+                self.anchor = None
         elif tag == "base" and self.base is None:
             self.base = a.get("href")
         elif tag == "meta" and a.get("name", "").lower() == "robots":
@@ -544,8 +606,14 @@ class _Parser(HTMLParser):
 
     def handle_endtag(self, tag):
         self.in_title = False
+        if tag == "noscript":
+            self.noscript = max(self.noscript - 1, 0)
+        if tag == "a":
+            self.anchor = None
         if tag in SKIP_TAGS:
             self.skip = max(self.skip - 1, 0)
+        if tag in HIDDEN_TAGS:
+            self.hidden = max(self.hidden - 1, 0)
         if self.skip:
             return
         if tag in BLOCK_TAGS:
@@ -567,6 +635,10 @@ class _Parser(HTMLParser):
 
     def handle_data(self, data):
         data = data.replace("\0", "")
+        if self.noscript and not self.doc.app_root and NOSCRIPT_ASK.search(data[:2000]):
+            self.doc.app_root = True
+        if self.anchor is not None and not self.hidden and sum(map(len, self.anchor)) < 300:
+            self.anchor.append(data)
         if self.in_title:
             self.title.append(data)
         elif not self.skip:
@@ -594,9 +666,10 @@ def extract(html: str, base: str) -> Extracted:
     doc.title = _squash(parser.title)
     with contextlib.suppress(ValueError):
         base = urljoin(base, parser.base or "")
-    for href in parser.hrefs:
+    for href, words in zip(parser.hrefs, parser.words):
         with contextlib.suppress(ValueError):
             doc.links.append(urljoin(base, href))
+            doc.anchors.append(_squash(words)[:200])
     return doc
 
 
@@ -745,11 +818,15 @@ class _Crawl:
     def wanted(self, url: str) -> bool:
         return self.in_scope(url) and self.robots.can_fetch("askdb", url)
 
-    def request(self, url: str) -> Response:
+    def request(self, url: str, accept: tuple = PAGE_TYPES, reader=None) -> Response:
         wait = self.last + self.delay - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         self.last = time.monotonic()
+        return self.send(url, min(self.end, self.last + RESPONSE_TIME), accept, reader)
+
+    def send(self, url: str, deadline: float, accept: tuple = PAGE_TYPES, reader=None) -> Response:
+        """One request, paced by the caller, with the crawl's proxy choice and its Korean reasons."""
         via, hint = "", ""
         try:
             if self.network == "public":
@@ -761,7 +838,8 @@ class _Crawl:
                 else:
                     hint = _no_proxy_hint(parts.scheme, parts.hostname,
                                           parts.port or (443 if parts.scheme == "https" else 80))
-            response = fetch(url, self.network, min(self.end, self.last + RESPONSE_TIME))
+            extra = {} if accept is PAGE_TYPES and reader is None else {"accept": accept, "reader": reader}
+            response = fetch(url, self.network, deadline, **extra)
         except ssl.SSLCertVerificationError as exc:
             raise Failed(f"인증서를 확인할 수 없습니다: {exc.verify_message} "
                          f"(사내 인증서라면 README 6절 참고){via}", transient=True) from None
@@ -775,13 +853,20 @@ class _Crawl:
             raise Failed(str(exc), transient=True, stop=True, refused=True) from None
         except (OSError, http.client.HTTPException) as exc:
             # Windows reports a read that ran past its deadline as an aborted connection, not as a timeout.
-            if time.monotonic() >= min(self.end, self.last + RESPONSE_TIME):
+            if time.monotonic() >= deadline:
                 raise Failed(f"시간 초과{via or hint}", transient=True) from None
             raise Failed(f"네트워크 오류: {type(exc).__name__}{via or hint}", transient=True) from None
         if via and response.status >= 400:  # the proxy or the site may have said this
             self.via = via
         self.bytes += len(response.body or b"")
         return response
+
+    def pace(self) -> None:
+        """The politeness delay before a page is drawn in the browser, which then counts as a request."""
+        wait = self.last + self.delay - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self.last = time.monotonic()
 
     def redirect(self, url: str, response: Response) -> tuple[str | None, str]:
         """The normalised target if it is usable, and a name for it that is safe to show."""
@@ -825,22 +910,24 @@ class _Crawl:
             self.robots.parse((response.body or b"").decode("utf-8-sig", "replace").splitlines())
         self.delay = _delay(self.robots)
 
-    def get(self, url: str, first: bool = False) -> tuple[str, Response]:
-        """A page after redirects within the origin; the start page may also change scope."""
+    def get(self, url: str, first: bool = False, accept: tuple = PAGE_TYPES, reader=None,
+            within=None) -> tuple[str, Response]:
+        """A page after redirects within the origin; the start page may also change scope. `within(url)`
+        replaces the scope check of a redirect (a sitemap may sit outside the prefix, on the same origin)."""
         for _ in range(MAX_HOPS + 1):
             if not self.robots.can_fetch("askdb", url):
                 raise Failed("robots.txt 가 수집을 금지합니다", definite=True)
             if self.requests >= self.limit:
                 raise Failed("요청 수 한도 도달", transient=True, stop=True)
             self.requests += 1
-            response = self.request(url)
+            response = self.request(url, accept, reader)
             status = response.status
             if status not in (301, 302, 303, 307, 308):
                 break
             target, shown = self.redirect(url, response)
             if first and (target is None or _origin(target) != self.origin):
                 raise Failed(f"다른 주소로 이동합니다: {shown}", elsewhere=True)
-            if target is None or not (first or self.in_scope(target)):
+            if target is None or not (first or (within or self.in_scope)(target)):
                 raise Failed("범위 밖으로 이동", definite=True)
             url = target
         else:
@@ -865,8 +952,15 @@ def _trust(url: str):
         _TLS.reset(token)
 
 
-def check(url: str, network: str) -> str:
-    """robots.txt and the start page; returns the final URL or raises RuntimeError."""
+class JsOnly(RuntimeError):
+    """The start page has no text without its scripts; rendered mode could read it."""
+
+
+def check(url: str, network: str, source: dict | None = None) -> str:
+    """robots.txt and the start page; returns the final URL or raises RuntimeError. `source`: the
+    entry being added, whose `render` settings (consented) let the page be drawn in the PC's browser."""
+    from . import webrender
+
     with _trust(url):
         job = _Crawl(url, network)
         try:
@@ -875,11 +969,20 @@ def check(url: str, network: str) -> str:
         except Failed as exc:
             hint = " - 그 주소로 다시 추가하세요" if exc.elsewhere else ""
             raise RuntimeError(exc.reason + hint) from None
-    doc = _document(response, final)[0]
-    if doc.error:
-        raise RuntimeError("HTML 해석 실패")
-    if doc.has_script and len(doc.text) < 200:
-        raise RuntimeError(JS_ONLY)
+        doc = _document(response, final)[0]
+        if doc.error:
+            raise RuntimeError("HTML 해석 실패")
+        if source and webrender.wanted(source, doc):
+            job.pace()
+            try:
+                doc = webrender.draw(source, final, network, webrender.fragment_of(source))[0]
+            except Failed as exc:
+                raise RuntimeError(exc.reason) from None
+            if not doc.text.strip():
+                raise RuntimeError("브라우저로 그려도 본문이 없습니다 (로그인이 필요한 화면이거나 기다리는 시간이 짧을 수 있습니다)")
+            return final
+    if js_drawn(doc):
+        raise JsOnly(JS_ONLY)
     return final
 
 
@@ -1000,7 +1103,11 @@ def crawl(source: dict, target: Path, progress=None, report=None) -> None:
 
 
 def _collect(job, source, max_pages, first, previous, target, new, progress, report) -> None:
+    from . import webrender
+
     namer, stored, counts, variants = Namer(), {}, Counter(), Counter()
+    drawing = webrender.settings(source)
+    drawn = {"n": 0, "failed": 0, "browser": "", "blocked": set()}
     seen, settled, hashes = {first[0]}, set(), set()
     queue: deque[str] = deque()
     stop = incomplete = None
@@ -1028,6 +1135,28 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
             queue.append(link)
         seen.add(link)
 
+    def draw(final: str, doc: Extracted) -> Extracted:
+        """The page drawn in the PC's browser when the source allows it and the HTML had no text."""
+        if not drawing or doc.error or doc.noindex or not webrender.wanted(source, doc):
+            return doc
+        if drawn["failed"] >= MAX_FAILS:  # the browser is missing or keeps failing: plain pages only
+            return doc
+        job.pace()
+        try:
+            page, result = webrender.draw(source, final, job.network,
+                                          webrender.fragment_of(source) if final == first[0] else "")
+        except Failed as exc:
+            drawn["failed"] += 1
+            report(final, exc.reason)
+            return doc
+        finally:
+            job.last = time.monotonic()  # the next request waits the delay after the drawing ended
+        drawn["n"], drawn["browser"] = drawn["n"] + 1, result.browser
+        drawn["blocked"].update(result.blocked)
+        if result.cut:
+            report(final, "그린 페이지가 커서 앞부분만 읽음")
+        return page
+
     def handle(final: str, response: Response, parsed) -> None:
         doc, note = parsed or _document(response, final)
         if note:
@@ -1035,14 +1164,15 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
         if doc.error:
             report(final, "HTML 해석 실패")
             return
+        doc = draw(final, doc)
         if not doc.nofollow and max_pages > 1:
             for link in doc.links:
                 offer(link)
         digest = hashlib.sha256(doc.text.encode("utf-8", "replace")).hexdigest()
         if doc.noindex:
             report(final, "noindex")
-        elif doc.has_script and len(doc.text) < 200:
-            report(final, JS_ONLY)
+        elif js_drawn(doc):
+            report(final, JS_ONLY + ("" if drawing else JS_HINT))
         elif digest in hashes:
             counts["same"] += 1
         else:
@@ -1084,8 +1214,8 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
 
     def advanced() -> None:
         if progress:
-            progress({"stage": "crawl", "source": source["name"],
-                      "done": len(stored), "total": max_pages})
+            line = {"render": f"렌더링 {drawn['n']}/{max_pages} · {drawn['browser']}"} if drawn["n"] else {}
+            progress({"stage": "crawl", "source": source["name"], "done": len(stored), "total": max_pages, **line})
 
     step(first[0], first)
     advanced()
@@ -1098,6 +1228,11 @@ def _collect(job, source, max_pages, first, previous, target, new, progress, rep
             step(queue.popleft(), None)
             advanced()
     incomplete = stop or incomplete
+    if drawn["n"]:
+        report(WHOLE, f"브라우저로 그려 읽은 페이지 {drawn['n']}쪽 ({drawn['browser']})")
+    if drawn["blocked"]:
+        report(WHOLE, "브라우저가 막은 다른 호스트: " + ", ".join(sorted(drawn["blocked"])[:10])
+               + " (필요하면 자료 설정의 허용 호스트에 추가)")
     if queue and len(stored) >= max_pages:
         report(WHOLE, f"페이지 한도(max_pages={max_pages}) 도달: 남은 링크 {len(queue)}개")
     for key, what in (("robots", "robots.txt 에서 금지한 링크"), ("same", "내용이 같은 페이지"),

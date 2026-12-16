@@ -302,8 +302,9 @@ def lines_of(body: str) -> list[str]:
 def proposed(text) -> str:
     """A returned file's words as a note body: no front matter and no block markers, so that a
     request never changes a note's status, owner or sources."""
-    if not isinstance(text, str) or len(text) > wiki.MAX_PAGE:
-        raise wiki.WikiError(f"본문은 {wiki.MAX_PAGE:,}자까지입니다.")
+    if not isinstance(text, str):
+        raise wiki.WikiError("본문은 문자열이어야 합니다.")
+    wiki.check_size(text, "본문")
     text = wiki.CONTROL.sub("", wiki.nfc(text.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")))
     while (body := wiki.split_front(text)[2]) != text:
         text = body

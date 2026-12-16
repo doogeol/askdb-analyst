@@ -314,17 +314,19 @@ LEGACY_LAYER = {"mcp": {"servers": {"askdb": {"type": "local", "command": ["<mcp
                 "permissions": [{"action": "*", "resource": "*", "effect": "deny"},
                                 {"action": "askdb_run_sql", "resource": "*", "effect": "allow"},
                                 {"action": "askdb_report", "resource": "*", "effect": "allow"},
-                                {"action": "askdb_read_web", "resource": "*", "effect": "allow"}],
+                                *({"action": f"askdb_{name}", "resource": "*", "effect": "allow"}
+                                  for name in ("read_web", "read_many", "find_pages", "site_search", "sitemap"))],
                 "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}],
                 "share": "disabled", "update": "disable"}
-# 0.8.3: the file's size and time left the key (the same on every start); changed once more on purpose.
-LEGACY_KEYS = {None: "21c1610e4aae9765b65b039ee4306601740c7922cf3c8eadefd693c853712c6c",
-               "corp/llm-a": "9943c4e8d80cb3e715eaf6ecffaccbb20255e207f3a7fb9411a5a3bfbfc4590a"}
+# 0.8.3: the file's size and time left the key (the same on every start); 0.8.5: the tools that find pages.
+LEGACY_KEYS = {None: "b83ccf735230cc80146576bccbb17951ea733447cc9351b5471443f90eb200cb",
+               "corp/llm-a": "2648a68f2ab42958dd40d1436beb5385e4b3ff96f3888632953f9273a3539cb7"}
 
 
 def test_the_opencode_layer_and_its_proof_key_are_pinned(monkeypatch):
-    """The layer and key of the `opencode` backend. Changed once on purpose by `read_web` (design-live-web §7): the
-    connection test is asked again after that update; it must not change otherwise."""
+    """The layer and key of the `opencode` backend. Changed on purpose by `read_web` (design-live-web §7) and
+    again by the tools that find pages (§14): the connection test is asked again after such an update; it must not
+    change otherwise."""
     assert cli_opencode.layer(["<mcp>"], []) == LEGACY_LAYER
     assert "providers" not in cli_opencode.layer(["<mcp>"], ["x"])
     monkeypatch.setattr(backends, "present", lambda path: True)

@@ -29,8 +29,9 @@ MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 INIT = True  # the run announces its tools
 UNPROVEN = None  # a run says which tools it has, and anything else than askdb's stops it
-TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web")
-TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web)$")
+TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
+         "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap")
+TOOL = re.compile(r"^mcp__askdb__(run_sql|report|read_web|read_many|find_pages|site_search|sitemap)$")
 HARMLESS = frozenset({"EndConversation"})  # ends the conversation; stays listed beside tool servers
 # A credential or destination put in by the environment is not "the person's own sign-in" (design §12.2).
 BANNED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",

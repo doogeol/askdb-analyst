@@ -235,7 +235,7 @@ async function api(path, method = "GET", body, { keepalive = false } = {}) {
   }
   if (!response.ok) {
     throw Object.assign(new Error(reply.error || `HTTP ${response.status}`),
-      { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal });
+      { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal, reply });
   }
   return reply;
 }

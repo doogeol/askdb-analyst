@@ -2,7 +2,9 @@
 
 A mail can be hundreds of MB of attachments, so it is never read whole: a .eml is walked line by
 line and only the text parts are kept; a .msg only opens the streams it needs, after their sizes.
-Of an attachment only the name is stored: its data is never loaded.
+Of an attachment only the name is stored: its data is never loaded, except for `read_with_pictures`,
+which streams the pictures (image/* or a picture file name) into generated files of a given folder,
+capped per picture, per count and per mail.
 Every input is hostile: depth, parts, headers, sizes, text and time are all bounded.
 """
 from __future__ import annotations
@@ -32,6 +34,12 @@ MAX_BODY, MAX_CHARS = 200_000, 500_000  # characters of the body; of the whole d
 MAX_BODY_BYTES = 5_000_000  # encoded body kept
 MAX_HEADER_BYTES, MAX_HEADER = 256_000, 4000  # one header block; one header value
 CUT = "본문 잘림"
+MAX_PICTURE_BYTES = 20_000_000  # one picture kept by read_with_pictures
+MAX_PICTURES = 50  # pictures kept of one mail
+MAX_PICTURE_TOTAL = 100_000_000  # bytes of the pictures kept of one mail
+PICTURE_NAMES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".svg", ".emf", ".wmf")
+NOTE_PICTURE_SIZE = "메일 그림 일부만: 크기 한도"
+NOTE_PICTURE_COUNT = f"메일 그림 일부만: {MAX_PICTURES}개 한도"
 ENCODED = re.compile(r"=\?([^?\s]{1,40})\?([bBqQ])\?([^?]*)\?=")
 SLOW_CODECS = {"punycode", "idna"}  # decoding takes time growing with the square of the length
 CODECS = {"ks_c_5601-1987": "cp949", "ks_c_5601": "cp949", "euc-kr": "cp949", "us-ascii": "utf-8"}
@@ -124,12 +132,110 @@ def listed(mail: dict, name: str) -> None:
     mail["attachments"].append(name)
 
 
+# --- pictures (read_with_pictures only) ----------------------------------------------------------
+
+def is_picture(kind: str, name: str) -> bool:
+    return kind.lower().startswith("image/") or name.lower().endswith(PICTURE_NAMES)
+
+
+class Pictures:
+    """The pictures of one mail, written to generated names (`m<n>.bin`) in `folder`, never the
+    attachment's own name. A picture over a cap is dropped (its file deleted) and noted once."""
+
+    def __init__(self, folder: Path, notes: list[str]):
+        self.folder, self.notes = Path(folder), notes
+        self.kept: list[dict] = []  # {"file", "name", "inline", "cid"}
+        self.total, self.made = 0, 0
+
+    def note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def open(self, name: str, inline: bool, cid: str) -> "PictureFile | None":
+        if len(self.kept) >= MAX_PICTURES:
+            self.note(NOTE_PICTURE_COUNT)
+            return None
+        if self.total >= MAX_PICTURE_TOTAL:
+            self.note(NOTE_PICTURE_SIZE)
+            return None
+        self.made += 1
+        return PictureFile(self, self.folder / f"m{self.made}.bin", name, inline, cid)
+
+
+class PictureFile:
+    def __init__(self, owner: Pictures, file: Path, name: str, inline: bool, cid: str):
+        self.owner, self.file, self.name, self.inline, self.cid = owner, file, name, inline, cid
+        self.handle = file.open("xb")
+        self.size, self.dropped = 0, False
+
+    def write(self, data: bytes) -> bool:
+        """False once the picture passed a cap (the file is then gone)."""
+        if self.dropped:
+            return False
+        if (self.size + len(data) > MAX_PICTURE_BYTES
+                or self.owner.total + self.size + len(data) > MAX_PICTURE_TOTAL):
+            self.drop()
+            self.owner.note(NOTE_PICTURE_SIZE)
+            return False
+        if data:
+            self.handle.write(data)
+            self.size += len(data)
+        return True
+
+    def drop(self) -> None:
+        if not self.handle.closed:
+            self.handle.close()
+        self.file.unlink(missing_ok=True)
+        self.dropped = True
+
+    def close(self) -> None:
+        if self.dropped:
+            return
+        self.handle.close()
+        if not self.size:
+            self.file.unlink(missing_ok=True)
+            self.dropped = True
+            return
+        self.owner.total += self.size
+        self.owner.kept.append({"file": str(self.file), "name": self.name, "inline": self.inline,
+                                "cid": self.cid})
+
+
+class Base64Stream:
+    """Base64 decoded piece by piece with `unbase64`'s rules: what follows the first padding is dropped."""
+
+    def __init__(self):
+        self.carry, self.done = b"", False
+
+    def feed(self, line: bytes) -> bytes:
+        if self.done:
+            return b""
+        clean = re.sub(rb"[^A-Za-z0-9+/=]", b"", line)
+        if b"=" in clean:
+            clean, self.done = clean.split(b"=")[0], True
+        data = self.carry + clean
+        if self.done:
+            self.carry = b""
+            return unbase64(data)
+        cut = len(data) - len(data) % 4
+        self.carry = data[cut:]
+        return binascii.a2b_base64(data[:cut]) if cut else b""
+
+    def end(self) -> bytes:
+        data, self.carry = self.carry, b""
+        return unbase64(data) if data and not self.done else b""
+
+
+def content_id(value: str) -> str:
+    return value.strip().strip("<>").strip()[:500]
+
+
 # --- .eml ---------------------------------------------------------------------------------------
 
 class Part:
     """The leaf part being read. Only the bytes of a text body are kept."""
 
-    def __init__(self, mail: dict, head: email.message.Message):
+    def __init__(self, mail: dict, head: email.message.Message, pictures: Pictures | None = None):
         kind = head.get_content_type()
         try:
             name = words(str(head.get_filename() or ""))[:200]
@@ -147,8 +253,17 @@ class Part:
         elif attached and (name or head.get_content_disposition() == "attachment"
                            or kind.startswith(("message/", "application/"))):
             listed(mail, name or ("첨부 메일.eml" if kind == "message/rfc822" else "이름 없는 첨부"))
+        self.picture: PictureFile | None = None
+        if pictures is not None and self.kind is None and is_picture(kind, name):
+            cid = content_id(str(head.get("Content-ID", "")))
+            self.picture = pictures.open(name, head.get_content_disposition() == "inline", cid)
+            self.b64 = Base64Stream() if self.encoding == "base64" else None
+            self.pending, self.cut_line = b"", b""  # the line end held back (the last is the boundary's)
 
     def add(self, line: bytes) -> None:
+        if self.picture is not None:
+            self.add_picture(line)
+            return
         if self.kind is None:
             return
         self.size += len(line)
@@ -156,6 +271,36 @@ class Part:
             self.cut = True
         else:
             self.data.append(line)
+
+    def add_picture(self, line: bytes) -> None:
+        """Decoded into the picture's file as it comes: the part is never held whole."""
+        picture = self.picture
+        if self.b64 is not None:
+            data = self.b64.feed(line)
+        elif self.encoding == "quoted-printable":
+            self.cut_line += line
+            if not line.endswith(b"\n") and len(self.cut_line) < (1 << 20):
+                return  # a line cut by readline: an escape may be split
+            body = self.cut_line.rstrip(b"\r\n")
+            data = self.pending + binascii.a2b_qp(body)
+            self.pending = b"" if body.endswith(b"=") else self.cut_line[len(body):]  # a soft break: none
+            self.cut_line = b""
+        else:  # the line end before the boundary belongs to the boundary
+            body = line.rstrip(b"\r\n")
+            data, self.pending = self.pending + body, line[len(body):]
+        if not picture.write(data):
+            self.picture = None
+
+    def close_picture(self) -> None:
+        picture, self.picture = self.picture, None
+        if self.b64 is not None:
+            tail = self.b64.end()
+        elif self.encoding == "quoted-printable":
+            tail = self.pending + binascii.a2b_qp(self.cut_line.rstrip(b"\r\n")) if self.cut_line else b""
+        else:
+            tail = b""
+        if picture.write(tail):
+            picture.close()
 
     def bytes_(self) -> bytes:
         raw = b"".join(self.data)
@@ -166,6 +311,8 @@ class Part:
         return raw.removesuffix(b"\n").removesuffix(b"\r")
 
     def close(self, mail: dict) -> None:
+        if self.picture is not None:
+            self.close_picture()
         if not self.kind:
             return
         if self.cut:
@@ -176,7 +323,7 @@ class Part:
             mail["html"], mail["html_charset"] = self.bytes_(), self.charset
 
 
-def eml(path: Path, check) -> dict:
+def eml(path: Path, check, pictures: Pictures | None = None) -> dict:
     mail = empty()
     boundaries: list[bytes] = []
     block: list[bytes] | None = []  # header lines being collected
@@ -198,7 +345,7 @@ def eml(path: Path, check) -> dict:
             else:
                 mail["notes"].append("너무 깊이 겹친 부분은 읽지 않았습니다")
         else:
-            part = Part(mail, head)
+            part = Part(mail, head, pictures)
 
     try:
         with path.open("rb") as handle:
@@ -242,6 +389,9 @@ def eml(path: Path, check) -> dict:
             part.close(mail)
     except Unreadable as exc:  # the deadline: keep what was read
         mail["notes"].append(str(exc))
+    finally:
+        if part is not None and getattr(part, "picture", None) is not None:  # cut short: not kept
+            part.picture.drop()
     if not any((mail["subject"], mail["sender"], mail["to"], mail["date"])):
         raise Unreadable("메일(.eml) 형식이 아닙니다")
     return mail
@@ -249,7 +399,7 @@ def eml(path: Path, check) -> dict:
 
 # --- .msg ---------------------------------------------------------------------------------------
 
-def msg(path: Path, check) -> dict:
+def msg(path: Path, check, pictures: Pictures | None = None) -> dict:
     try:
         import olefile
     except ImportError:
@@ -336,11 +486,40 @@ def msg(path: Path, check) -> dict:
                     listed(mail, f"{filename or '첨부 메일'} (첨부된 메일)")
                 else:
                     listed(mail, filename or "이름 없는 첨부")
+                    if pictures is not None:
+                        msg_picture(ole, at, filename, string, pictures, check)
         except Unreadable as exc:
             mail["notes"].append(str(exc))
+        if pictures is not None and pictures.kept and not mail["html"]:  # cid references only
+            name = "__substg1.0_10130102"
+            if ole.exists(name) and ole.get_size(name) <= MAX_BODY_BYTES:
+                mail["html_refs"] = ole.openstream(name).read()
         return mail
     finally:
         ole.close()
+
+
+def msg_picture(ole, at: str, filename: str, string, pictures: Pictures, check) -> None:
+    """The data of one attachment storage of a .msg, if it is a picture, copied in pieces."""
+    data = f"{at}__substg1.0_37010102"
+    if not ole.exists(data) or not is_picture(string("370E", at, 10_000)[:200], filename):
+        return
+    if ole.get_size(data) > MAX_PICTURE_BYTES:
+        pictures.note(NOTE_PICTURE_SIZE)
+        return
+    picture = pictures.open(filename, False, content_id(string("3712", at, 10_000)))
+    if picture is None:
+        return
+    try:
+        source = ole.openstream(data)
+        while piece := source.read(1 << 20):
+            check()
+            if not picture.write(piece):
+                return
+    except BaseException:
+        picture.drop()
+        raise
+    picture.close()
 
 
 # --- the document -------------------------------------------------------------------------------
@@ -351,6 +530,36 @@ def read(path: Path) -> tuple[dict, str, list[str]]:
         raise Unreadable(f"크기 초과(메일 {MAX_BYTES // 1_000_000}MB까지)")
     check = extract.deadline()
     return compose((msg if path.suffix.lower() == ".msg" else eml)(path, check))
+
+
+def read_with_pictures(path: Path, folder: Path) -> tuple[dict, str, list[str], list[dict]]:
+    """`read(path)` plus the pictures attached to or embedded in the mail, each streamed into a file
+    with a generated name inside `folder`: [{"file": absolute path, "name": attachment name or '',
+    "caption": "<subject> — <name>", "inline": referenced by cid: from the HTML body or inline}].
+    Raises Unreadable (no file is then left behind)."""
+    if path.stat().st_size > MAX_BYTES:
+        raise Unreadable(f"크기 초과(메일 {MAX_BYTES // 1_000_000}MB까지)")
+    check = extract.deadline()
+    notes: list[str] = []
+    pictures = Pictures(Path(folder), notes)
+    try:
+        found = (msg if path.suffix.lower() == ".msg" else eml)(path, check, pictures)
+    except BaseException:
+        for kept in pictures.kept:
+            Path(kept["file"]).unlink(missing_ok=True)
+        raise
+    found["notes"].extend(n for n in notes if n not in found["notes"])
+    html = (found["html"] or found.get("html_refs") or b"").lower()
+    row, body, notes_out = compose(found)
+    subject = " ".join(found["subject"].split())[:200]
+    out = []
+    for kept in pictures.kept:
+        name = " ".join(kept["name"].split())[:200]
+        cid = kept["cid"].lower().encode("utf-8", "replace")
+        inline = kept["inline"] or bool(cid and b"cid:" + cid in html)
+        caption = " — ".join(p for p in (subject, name) if p)
+        out.append({"file": str(Path(kept["file"]).resolve()), "name": name, "caption": caption, "inline": inline})
+    return row, body, notes_out, out
 
 
 def compose(mail: dict, folder: str | None = None) -> tuple[dict, str, list[str]]:

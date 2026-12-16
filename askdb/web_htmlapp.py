@@ -52,8 +52,10 @@ def routes(ctx) -> list:
     async def to_wiki(request):
         _, project, hub, entry, page = await read(request)
         body = htmlapp.wiki_body(page)
-        if len(body.encode("utf-8")) > wiki.MAX_PAGE - 2000:
-            raise ctx.ApiError(413, "위키 문서 한도(200KB)를 넘어 저장할 수 없습니다. 다운로드를 쓰세요.", "too_large")
+        try:
+            wiki.check_size(body + " " * 2000, "앱 문서")  # with room for the title and the front matter
+        except wiki.WikiError as exc:
+            raise ctx.ApiError(exc.status, f"{exc} 다운로드를 쓰세요.", exc.code) from None
         if await ctx.blocking(wiki.reserved, project):
             raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
         base = htmlapp.masked(" ".join(str(entry.get("question") or "").split()))[:40].strip() or "HTML 앱"

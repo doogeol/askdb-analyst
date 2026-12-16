@@ -30,12 +30,17 @@ const sizeOf = (op) => (op.ins.length + op.del.length) * 2;
 const isHigh = (code) => code >= 0xD800 && code <= 0xDBFF;
 const isLow = (code) => code >= 0xDC00 && code <= 0xDFFF;
 
-function diff(a, b) {
+// `near`: where the change is believed to start, `kept`: how many characters at the end it is believed to leave (from
+// the selection). Both are checked with one native comparison, so a long note is not walked character by character
+// on every key; a wrong guess only costs that walk. The result is the same either way.
+function diff(a, b, near = 0, kept = 0) {
   let start = 0;
   const most = Math.min(a.length, b.length);
+  if (near > 256 && near <= most && a.startsWith(b.slice(0, near))) start = near;
   while (start < most && a.charCodeAt(start) === b.charCodeAt(start)) start++;
   if (start > 0 && isHigh(a.charCodeAt(start - 1))) start--;   // never between the halves of a pair
   let end = 0;
+  if (kept > 256 && kept <= most - start && a.endsWith(b.slice(b.length - kept))) end = kept;
   while (end < most - start && a.charCodeAt(a.length - 1 - end) === b.charCodeAt(b.length - 1 - end)) end++;
   if (end > 0 && isLow(a.charCodeAt(a.length - end))) end--;
   return { at: start, del: a.slice(start, a.length - end), ins: b.slice(start, b.length - end) };
@@ -168,7 +173,7 @@ export function createCore(box, { changed }) {
   function commit(typed, ended = false) {
     const now = box.value;
     if (now === mirror) return;
-    const op = diff(mirror, now);
+    const op = diff(mirror, now, Math.min(before[0], box.selectionStart), now.length - Math.max(box.selectionEnd, 0));
     mirror = now;
     const off = head.length;
     record({ ...op, at: op.at + off, before: [before[0] + off, before[1] + off],
@@ -218,6 +223,8 @@ export function createCore(box, { changed }) {
 
   return {
     apply, applyDoc, undo, redo, value, narrow, widen, group,
+    // the length of the whole text without copying it out of the box
+    length: () => head.length + (box.textLength ?? box.value.length) + tail.length,
     window: span,
     composing: () => composing,
     dirty: () => value() !== baseline,
