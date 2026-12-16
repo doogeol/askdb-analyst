@@ -7,9 +7,11 @@ import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialo
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
   when, floatingOpen, summary, openPopover, scopeList } from "./ui.js";
 import { renderText } from "./markdown.js";
+import * as keywords from "./keywords.js";
 import { deckViewer } from "./slides.js";
 import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
 import { appButton } from "./tabs.js";
+import * as width from "./width.js";
 import * as diffView from "./diff.js";
 import * as showView from "./show.js";
 import * as citeView from "./cite.js";
@@ -78,6 +80,8 @@ let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
 let waitLine = null, leaving = false;  // what a held question waits for; "send without" is under way
 let photo, photoPicker, shots, shotKey = "", dropHead, dropSub;  // pictures to show the AI (pictures.js)
 let support = { key: null, value: null };  // whether they may be sent: /image-support for `key`
+let shotLine, shotMoved = "";  // what is being done to the pictures, or where one was moved to
+let shotQueue = Promise.resolve();  // pictures are read and shrunk one at a time: twenty at once would fill the memory
 let queue = Promise.resolve(), sending = 0;  // attached files are sent one by one
 // Stored files that may not be in the warehouse yet, and the sync asked for to read them.
 const unread = { paths: new Set(), timer: null, looking: false, asked: false, rounds: 0, after: 0 };
@@ -142,6 +146,7 @@ export function init(given) {
   form = h("form", { class: "composer-box", novalidate: true,
     onsubmit: (e) => { e.preventDefault(); if (runningItem()) stop(send); else submit(); } }, picker, photoPicker, input);
   shots = h("div", { class: "stack composer-shots", role: "group", "aria-label": "붙일 사진", hidden: true });
+  shotLine = h("p", { class: "help", role: "status" });
   tray = h("div", { class: "stack composer-tray", role: "group", "aria-label": "첨부 파일", hidden: true });
   hint = h("p", { class: "composer-hint" });
   // One line under the box: the estimate and where the question goes; the long sentences sit behind the info button.
@@ -217,6 +222,7 @@ export function reset() {
   tray.hidden = true;
   fill(shots);
   shots.hidden = true;
+  shotLine.textContent = shotMoved = "";
   fill(chips);
   fill(emptyBox);
 }
@@ -446,6 +452,7 @@ function paintHead() {
       app.hasExcel() && btn("엑셀", () => downloadFrom(app.excelUrl(cid), "askdb.xlsx"),
         { kind: "quiet small", glyph: "down", attrs: { "data-key": "export-xlsx", title: excelName } }));
   }
+  actions.push(width.button());  // 본문 너비 (width.js)
   const menu = found && [
     appMode && { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(cid) },
     { label: "이름 바꾸기", icon: "edit", onSelect: () => renameDialog(found) },
@@ -610,13 +617,18 @@ async function scopeDialog() {
   const { cid, id: project } = app.state;
   await loadCategories();
   if (app.state.cid !== cid || app.state.id !== project) return;
-  const picker = scopeList(categories, sourceNames, scopeOf(cid));
+  const count = h("span", { class: "scope-count", role: "status" });
+  const paintCount = (ids) => { count.textContent = ids.length ? `선택 ${ids.length}개` : "선택 없음 (전체)"; };
+  const picker = scopeList(categories, sourceNames, scopeOf(cid), { onchange: paintCount });
+  paintCount(picker.ids());
   const ok = h("button", { type: "submit", class: "btn primary" }, "적용");
   const dialog = openDialog({
     title: "질문 범위",
+    wide: true,
+    cls: "scope-dlg",
     body: [...picker.nodes,
     h("p", { class: "help" }, "고르면 모델의 조회와 문서 검색에는 고른 자료만 보입니다. 앞선 대화 내용은 그대로 전해집니다.")],
-    footer: [btn("취소", () => dialog.close()), ok],
+    footer: [count, btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
       const ids = picker.ids();
       if (cid === "new") app.tabs.cache(cid).scope = ids;
@@ -632,6 +644,16 @@ async function scopeDialog() {
       dialog.close();
       paint();
     }),
+  });
+  // Enter applies, the arrows move between the rows (Space toggles, as a checkbox does).
+  dialog.body.addEventListener("keydown", (e) => {
+    const box = e.target;
+    if (!(box instanceof HTMLInputElement) || box.type !== "checkbox") return;
+    if (e.key === "Enter") { e.preventDefault(); dialog.form.requestSubmit(); return; }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const boxes = [...dialog.body.querySelectorAll(".scope-list input[type=checkbox]")].filter((b) => !b.closest("[hidden]"));
+    const next = boxes[boxes.indexOf(box) + (e.key === "ArrowDown" ? 1 : -1)];
+    if (next) { e.preventDefault(); next.focus(); }
   });
 }
 
@@ -1218,7 +1240,7 @@ function sourcesRow(entry) {
   return h("div", { class: "files" },
     h("span", { class: "files-label" }, panel ? "참고한 자료" : "참고한 파일"),
     h("ul", null, sources.slice(0, SOURCES_SHOWN).map((s, i) => {
-      const meaning = s.by === "meaning" && h("span", { class: "by-meaning", title: citeView.MEANING_TITLE }, "뜻으로 찾음");
+      const meaning = citeView.foundChip(s);
       if (!panel) {
         const text = `${s.source} · ${s.path}${s.lines ? `:${s.lines}` : ""}`;
         return h("li", { title: text }, text, meaning);
@@ -1302,10 +1324,10 @@ function entryNode(cid, entry, turn, before) {
     answerNotes(entry),
     wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
     app.FEATURES.show && showView.rest(cid, entry),
-    entry.clarification && callout("info", h("p", { class: "message" }, entry.clarification), {
+    entry.clarification && callout("info", h("p", { class: "message" }, keywords.decorate(entry.clarification)), {
       head: "확인이 필요해요", glyph: "ask", action: btn("답하기", () => input.focus(), { kind: "small" }),
     }),
-    entry.assumptions?.length > 0 && callout("warn", h("ul", null, entry.assumptions.map((a) => h("li", null, a))),
+    entry.assumptions?.length > 0 && callout("warn", h("ul", null, entry.assumptions.map((a) => h("li", null, keywords.decorate(a)))),
       { head: "이렇게 가정했어요" }),
     entry.error && errorBlock(entry, cid),
     entry.chart && chartCard(entry.chart),
@@ -1335,7 +1357,7 @@ function entryNode(cid, entry, turn, before) {
       })), `${entry.id}-slides`),
       !entry.error && (entry.text || result) && btn(h("span", { class: "btn-lbl" }, "정정"), () => correct.open(cid, entry, turn),
         { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-fix`, "aria-label": "정정", "data-tip": "정정" } }),
-      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(entry.text, null, "답변을 복사했습니다"),
+      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(keywords.strip(entry.text), null, "답변을 복사했습니다"),
         { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
       board.pinnable(entry) && btn(h("span", { class: "btn-lbl" }, "대시보드에 고정"), () => board.pin(cid, entry),
         { kind: "quiet small", glyph: "pin", attrs: { "data-key": `${entry.id}-pin`, "aria-label": "대시보드에 고정", "data-tip": "대시보드에 고정" } }),
@@ -2234,20 +2256,42 @@ function paste(e) {
 function attachPictures(found) {
   if (!canPaste() || !found.length) return;
   const tab = app.tabs.cache(app.state.cid);
+  let left = 0;
   for (const file of found) {
-    const list = tab.shots || [];
-    if (list.filter((i) => i.state !== "refused").length >= pictures.MAX_PICTURES) {
-      toast(`사진은 질문 하나에 ${pictures.MAX_PICTURES}장까지입니다.`);
-      break;
-    }
+    const list = (tab.shots || []).filter((i) => i.state !== "refused");
+    if (list.length >= pictures.MAX_PICTURES) { left += 1; continue; }
     const item = { key: ++keys, state: "reading", url: null };
-    tab.shots = [...list.filter((i) => i.state !== "refused"), item];
-    pictures.prepare(file).then(
-      (made) => Object.assign(item, made, { state: "ready" }),
-      () => Object.assign(item, { state: "refused", note: "읽지 못한 사진입니다. PNG, JPEG, WebP 만 보낼 수 있습니다." }),
-    ).finally(repaint);
+    tab.shots = [...list, item];
+    shotQueue = shotQueue.then(() => readShot(tab, item, file));
+  }
+  if (left) toast(`사진은 질문 하나에 ${pictures.MAX_PICTURES}장까지입니다. ${left}장은 붙이지 않았습니다.`);
+  shotQueue = shotQueue.then(() => fitShots(tab));
+  shotMoved = "";
+  repaint();
+}
+
+async function readShot(tab, item, file) {
+  if (!tab.shots?.includes(item)) return;  // taken out while it waited
+  try {
+    Object.assign(item, await pictures.prepare(file), { state: "ready" });
+  } catch {
+    Object.assign(item, { state: "refused", note: "읽지 못한 사진입니다. PNG, JPEG, WebP 만 보낼 수 있습니다." });
   }
   repaint();
+}
+
+// Shrinks the pictures of a tab until they fit one question together. What still does not fit is said, not dropped.
+async function fitShots(tab) {
+  const ready = (tab.shots || []).filter((i) => i.state === "ready");
+  if (pictures.size(ready) <= pictures.MAX_QUESTION_BYTES) return;
+  try {
+    await pictures.fit(ready, (n, of) => { tab.shrinking = `사진 줄이는 중 ${n}/${of}`; repaint(); });
+  } catch (error) {
+    app.fail(error);
+  } finally {
+    delete tab.shrinking;
+    repaint();
+  }
 }
 
 // The model a question of this tab would go to, as far as the screen knows: what support is asked for.
@@ -2272,6 +2316,8 @@ function holdingShots() {
   const list = shotsOf(app.state.cid).filter((i) => i.state !== "refused");
   if (!list.length) return "";
   if (list.some((i) => i.state === "reading")) return "사진을 읽는 중입니다";
+  if (peek(app.state.cid)?.shrinking) return "사진을 줄이는 중입니다";
+  if (pictures.size(list) > pictures.MAX_QUESTION_BYTES) return pictures.OVER;
   if (support.key !== supportKey() || !support.value) return "사진을 보낼 수 있는지 확인하는 중입니다";
   return support.value.ok ? "" : "이 연결에는 사진을 보낼 수 없습니다. 사진을 빼거나 위의 안내를 확인하세요.";
 }
@@ -2290,7 +2336,15 @@ function paintShots() {
   const list = app.state.deleted ? [] : shotsOf(app.state.cid);
   if (list.length) askSupport();
   const value = support.key === supportKey() ? support.value : null;
-  const key = JSON.stringify([app.state.cid, list.map((i) => [i.key, i.state]), value]);
+  // The line is set on its own: the thumbnails are not drawn again for each step of the progress.
+  const kept = list.filter((i) => i.state !== "refused");
+  const reading = kept.filter((i) => i.state === "reading").length;
+  const busy = peek(app.state.cid)?.shrinking
+    || (reading ? `사진 줄이는 중 ${kept.length - reading + 1}/${kept.length}` : "");
+  const line = busy || (list.length ? shotMoved : "");
+  if (shotLine.textContent !== line) shotLine.textContent = line;
+  shotLine.hidden = !line;
+  const key = JSON.stringify([app.state.cid, list.map((i) => [i.key, i.state, i.bytes]), !!busy, value]);
   shots.hidden = !list.length;
   if (key === shotKey) return;
   shotKey = key;
@@ -2302,8 +2356,20 @@ function paintShots() {
       paintComposer();
       input.focus();
     },
+    move: (item, to) => {
+      const tab = peek(app.state.cid);
+      const next = [...shotsOf(app.state.cid)];
+      const at = next.indexOf(item);
+      if (!tab || at < 0 || to < 0 || to >= next.length || to === at) return;
+      next.splice(at, 1);
+      next.splice(to, 0, item);
+      tab.shots = next;
+      shotMoved = `사진을 ${to + 1}번째로 옮겼습니다`;
+      paintComposer();
+    },
     mark: markModel,
-  }));
+    busy: !!busy,
+  }), shotLine);
   if (focused) (shots.querySelector(`[data-key="${CSS.escape(focused)}"]`) || input).focus({ preventScroll: true });
 }
 
@@ -2315,15 +2381,17 @@ async function reattach(cid, images) {
     for (const image of images) {
       const response = await fetch(pictureUrl(cid, image.name));
       if (!response.ok) throw new Error("저장한 사진을 읽지 못했습니다.");
-      const data = await pictures.dataUrl(await response.blob());
+      const blob = await response.blob();
+      const data = await pictures.dataUrl(blob);
       found.push({ key: ++keys, state: "ready", url: data, data: data.slice(data.indexOf(",") + 1),
-        width: image.width, height: image.height });
+        width: image.width, height: image.height, bytes: blob.size, source: blob });
     }
     // Added to what is there: a picture just pasted is not thrown away, and the same one is not put in twice.
     const kept = (tab.shots || []).filter((i) => i.state !== "refused");
     const fresh = found.filter((one) => !kept.some((other) => other.data === one.data));
     if (kept.length + fresh.length > pictures.MAX_PICTURES) toast(`사진은 질문 하나에 ${pictures.MAX_PICTURES}장까지입니다.`);
     tab.shots = [...kept, ...fresh].slice(0, pictures.MAX_PICTURES);
+    shotQueue = shotQueue.then(() => fitShots(tab));
     repaint();
     input.focus();
   } catch (error) {
@@ -2383,7 +2451,8 @@ async function submit(given, once = null) {
   const carried = own && app.FEATURES.attach ? tab.tray.filter((i) => i.state === "ready" || i.state === "failed") : [];
   const paths = [...new Set(carried.map((i) => i.path))];
   const shown = own ? (tab.shots || []).filter((i) => i.state === "ready") : [];
-  const body = { question };
+  // 중요 키워드 색 강조: off | model | auto; with off the model is not asked to mark words at all.
+  const body = { question, keywords: app.keywords().mode };
   if (shown.length) body.images = shown.map((i) => i.data);
   if (attached) body.diff = attached.id;
   if (paths.length) body.attachments = paths;

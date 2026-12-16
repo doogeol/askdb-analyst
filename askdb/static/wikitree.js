@@ -7,13 +7,13 @@ import { docNotice } from "./wikiview.js";
 import { templateField, manageTemplates } from "./wikitemplates.js";
 import { isDue } from "./wikidue.js";
 import { openOrganize } from "./explorerai.js";
+import { attach as attachFold } from "./treefold.js";
 
 // A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
 const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
 
 export const SYSTEM = { terms: "용어", rules: "규칙", topics: "주제", sources: "자료 개요" };
 const TYPE = "application/x-askdb-wiki";
-const HOVER = 800;       // ms over a closed folder while dragging
 const LEVELS = 3;        // folder levels of people's folders (design 2.2)
 const BUILT_STAYS = "AI가 만든 문서는 제자리에 둡니다. 복사본을 만들어 옮기세요.";
 const SYSTEM_FOLDER = "이 폴더는 askdb가 관리합니다.";
@@ -94,12 +94,12 @@ const field = (label, input, id) => h("div", { class: "field" }, h("label", { fo
 export function createTree(host) {
   const app = host.app;
   const el = h("div", { class: "wk-tree", role: "tree", "aria-label": "문서 트리" });
-  const expanded = new Map();     // project -> Set of open folder paths (memory only)
+  let loadedFor = null;           // the project whose 정렬 was read
   let rowOf = new Map();          // row element -> its row
   let selected = null;            // a folder chosen in the tree or the breadcrumb
   let rowFocus = "";              // the roving tab stop
   let wanted = null;              // {id, at}: where the keyboard goes once the row is drawn
-  let drag = null, hover = null, refused = "", dragMany = [];
+  let drag = null, refused = "", dragMany = [];
   let later = false;
   let typed = "", typedAt = 0, swallow = false, press = null;
 
@@ -121,15 +121,33 @@ export function createTree(host) {
     node.remove();
     run();
   }
+  // What is closed is kept by treefold.js (per project); here only the sort is read for a project.
   const openSet = () => {
-    const id = app.state.id;
-    if (!expanded.has(id)) {
-      const saved = app.pref("wikiOpen");
-      expanded.set(id, new Set(Array.isArray(saved) ? saved.filter((x) => typeof x === "string") : []));
+    if (loadedFor !== app.state.id) {
+      loadedFor = app.state.id;
       sortMode = app.pref("wikiSort") === "recent" ? "recent" : "name";
     }
-    return expanded.get(id);
   };
+
+  // Fold and unfold (treefold.js): a folder's id is its path, a note's is `p:` and its path.
+  const idOf = (node) => { const r = rowOf.get(node); return !r ? "" : r.type === "folder" ? r.path : r.type === "trash" ? "trash" : `${r.pinned ? "pin" : "p"}:${r.p.path}`; };
+  const fold = attachFold(el, {
+    key: "wiki", project: () => app.state.id, prefs: { get: app.pref, set: app.setPref },
+    nodes: () => {
+      const data = host.data();
+      if (!data) return null;
+      const known = new Set((data.folders || []).map((f) => f.path));
+      for (const p of data.pages) if (p.folder) known.add(p.folder);
+      for (const path of [...known]) for (let at = dirOf(path); at; at = dirOf(at)) known.add(at);
+      return [...[...known].map((path) => ({ id: path, parent: dirOf(path) || null, folder: true })),
+        ...data.pages.map((p) => ({ id: `p:${p.path}`, parent: p.folder || null, folder: false }))];
+    },
+    rowSelector: ".wk-trow", getId: idOf, getLevel: (node) => Number(node.getAttribute("aria-level")),
+    isFolder: (node) => rowOf.get(node)?.type === "folder", chevron: ".wk-tchev", label: ".wk-tname",
+    active: () => (selected !== null ? selected : host.current() ? `p:${host.current()}` : null),
+    attention: () => (!fold.hasFolders() ? [] : host.data()?.pages || []).filter((p) => host.stuckAt?.(p.path) || ["ready", "running"].includes(host.aiAt?.(p.path))).map((p) => `p:${p.path}`),
+    legacyOpen: () => app.pref("wikiOpen"), rowToggles: () => true, onChange: (change) => patch(change),
+  });
 
   // --- what the listing says ------------------------------------------------------------------
 
@@ -199,13 +217,13 @@ export function createTree(host) {
   // --- drawing --------------------------------------------------------------------------------
 
   function rowsOf(m) {
-    const data = host.data(), open = openSet(), out = [];
+    const data = host.data(), out = [];
     const index = data.pages.find((p) => p.kind === "index");
     if (index) out.push({ type: "page", id: `p:${index.path}`, p: index, level: 1 });
     const pinned = (data.pinned || []).map((path) => m.byPath.get(path)).filter(Boolean);
     pinned.forEach((p) => out.push({ type: "page", id: `pin:${p.path}`, p, level: 1, pinned: true }));
     const walk = (path, level) => {
-      const isOpen = open.has(path);
+      const isOpen = fold.isOpen(path);
       out.push({ type: "folder", id: `f:${path}`, path, level, system: m.system.has(path), open: isOpen,
         count: m.count.get(path) || 0 });
       if (!isOpen) return;
@@ -228,17 +246,19 @@ export function createTree(host) {
     const late = row.type === "page" && !row.p.snoozed && isDue(row.p);
     const ai = row.type === "page" ? host.aiAt?.(row.p.path) : "";
     const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : ai === "failed" ? "AI 답을 받지 못함" : "";
-    const label = folder ? `${title} ${num(row.count)}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
-      : [title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");  // the name starts with the words that are seen
+    // The kind is said first (never only coloured); the name follows with the words that are seen (treekinds.css).
+    const kind = trash ? "archived" : folder ? "folder" : row.pinned ? "pinned" : "note";
+    const label = folder ? `폴더 ${title}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
+      : [row.pinned ? "고정됨 위키 노트" : "위키 노트", title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");
     const draggable = FINE.matches && !row.pinned
       && ((row.type === "page" && row.p.kind !== "index") || (folder && !row.system));
     const key = trash ? "wk-trash" : row.pinned ? `wk-pin ${row.p.path}` : folder ? `wk-f ${row.path}` : `wk-p ${row.p.path}`;
     const node = h("div", { class: `wk-trow${isPicked ? " is-picked" : ""}${clip.some((c) => c.path === (folder ? row.path : row.p?.path)) ? " is-cut" : ""}${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${row.system ? " is-system" : ""}`, role: "treeitem",
-      tabindex: "-1", "data-key": key, "data-row": row.id, "aria-level": String(row.level),
+      "data-kind": kind, tabindex: "-1", "data-key": key, "data-row": row.id, "aria-level": String(row.level),
       "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(isSelected), "aria-label": label,
       title: !folder && !trash && row.p.html ? `${title} · ${HTML_NOTE}` : title, draggable: draggable ? "true" : null },
     h("span", { class: "wk-tchev", "aria-hidden": "true" }, folder && icon("chev")),
-    icon(trash ? "trash" : folder ? (row.system ? "book" : row.open ? "folder-open" : "folder") : row.p.html ? "code" : "doc", "wk-tglyph"),
+    icon(trash ? "trash" : folder ? (row.system ? "book" : row.open ? "folder-open" : "folder") : row.pinned ? "pin" : row.p.html ? "code" : "doc", "wk-tglyph kind-ico"),
     h("span", { class: "wk-tname" }, title),
     stuck && h("span", { class: "wk-dot", "aria-hidden": "true" }),
     late && h("span", { class: "wk-duedot", "aria-hidden": "true" }),
@@ -255,26 +275,43 @@ export function createTree(host) {
     return node;
   }
 
-  function paint() {
+  // `springing`: a folder opens under a dragged row; the dragged row's element stays where it is (a moved
+  // element ends its drag), the others are put around it.
+  function paint(springing = false) {
     if (!host.data()) return;
-    if (drag) { later = true; return; }
+    if (drag && !springing) { later = true; return; }
     later = false;
     openSet();
+    fold.sync();
     const m = model();
     const rows = rowsOf(m);
     const current = host.current();
+    const held = drag ? [...el.querySelectorAll(".wk-trow")].find((n) => { const r = rowOf.get(n); return r && !r.pinned && (r.type === "folder" ? r.path : r.p?.path) === drag.path; }) : null;
     rowOf = new Map();
     const nodes = rows.map((row) => rowEl(row, current));
+    if (held) {
+      const at = nodes.findIndex((n) => (rowOf.get(n).type === "folder" ? rowOf.get(n).path : rowOf.get(n).p?.path) === drag.path && !rowOf.get(n).pinned);
+      if (at >= 0) { rowOf.set(held, rowOf.get(nodes[at])); rowOf.delete(nodes[at]); nodes[at] = held; }
+    }
     const pins = nodes.filter((node) => rowOf.get(node).pinned);
     const rest = nodes.filter((node) => !rowOf.get(node).pinned);
     const at = rest.findIndex((node) => rowOf.get(node).type === "folder");
     const group = pins.length > 0 && h("div", { role: "group", "aria-label": "고정", class: "wk-tgroup" },
       h("div", { class: "wk-tcap", "aria-hidden": "true" }, icon("pin", "s14"), "고정"), pins);
-    fill(el, rest.slice(0, at < 0 ? rest.length : at), group, rest.slice(at < 0 ? rest.length : at));
+    if (held && held.parentNode === el && nodes.includes(held)) {
+      for (const child of [...el.children]) if (child !== held) child.remove();
+      const order = [...rest.slice(0, at < 0 ? rest.length : at), group, ...rest.slice(at < 0 ? rest.length : at)].filter(Boolean);
+      const cut = order.indexOf(held);
+      for (const n of order.slice(0, cut)) el.insertBefore(n, held);
+      for (const n of order.slice(cut + 1)) el.append(n);
+    } else {
+      fill(el, rest.slice(0, at < 0 ? rest.length : at), group, rest.slice(at < 0 ? rest.length : at));
+    }
     const all = [...el.querySelectorAll(".wk-trow")];
     const stop = all.find((node) => node.dataset.row === rowFocus)
       || all.find((node) => node.getAttribute("aria-selected") === "true") || all[0];
     for (const node of all) node.setAttribute("tabindex", node === stop ? "0" : "-1");
+    fold.refresh();
     if (wanted && Date.now() - wanted.at > 2000) wanted = null;
     if (wanted) {
       const target = all.find((node) => node.dataset.row === wanted.id);
@@ -288,6 +325,35 @@ export function createTree(host) {
     }
   }
 
+  // One folder opened or closed: only its rows come or go (the rest of a long tree is left as it is).
+  function patch(change) {
+    if (!change || drag || !host.data()) { paint(!!drag); return; }
+    const all = [...el.querySelectorAll(".wk-trow")];
+    const node = all.find((n) => { const r = rowOf.get(n); return r?.type === "folder" && !r.pinned && r.path === change.id; });
+    if (!node) { paint(); return; }
+    const level = Number(node.getAttribute("aria-level"));
+    const stale = [];
+    for (let i = all.indexOf(node) + 1; i < all.length && Number(all[i].getAttribute("aria-level")) > level; i += 1) stale.push(all[i]);
+    const lost = stale.some((n) => n.contains(document.activeElement));
+    for (const n of stale) { rowOf.delete(n); n.remove(); }
+    openSet();
+    const list = rowsOf(model());
+    const at = list.findIndex((r) => r.type === "folder" && r.path === change.id);
+    if (at < 0) { paint(); return; }
+    rowOf.set(node, list[at]);
+    node.setAttribute("aria-expanded", String(list[at].open));
+    const glyph = node.querySelector(".wk-tglyph use");
+    if (glyph && !list[at].system) glyph.setAttribute("href", list[at].open ? "#i-folder-open" : "#i-folder");
+    if (list[at].open) {
+      const current = host.current(), fresh = [];
+      for (let i = at + 1; i < list.length && list[i].level > list[at].level; i += 1) fresh.push(rowEl(list[i], current));
+      node.after(...fresh);
+    }
+    if (lost) node.focus();
+    if (!el.querySelector('.wk-trow[tabindex="0"]')) node.setAttribute("tabindex", "0");
+    fold.refresh();
+  }
+
   const rows = () => [...el.querySelectorAll(".wk-trow")];
   const rowNode = (id) => rows().find((node) => node.dataset.row === id) || null;
 
@@ -299,9 +365,9 @@ export function createTree(host) {
   // Opens the folders above `path` (a page or a folder); `select` marks a folder; `focus` moves the keyboard to it.
   function reveal(path, { page = false, select = false, focus = true, own = false } = {}) {
     host.showTree?.();
-    const open = openSet();
-    for (let at = page ? dirOf(path) : dirOf(path); at; at = dirOf(at)) open.add(at);
-    if (own) open.add(path);
+    if (dirOf(path)) fold.open(dirOf(path), { quiet: true });
+    if (own) fold.open(path, { quiet: true });
+    fold.reveal(page ? `p:${path}` : path, { quiet: true, flash: false });
     if (select) selected = path;
     else if (page) selected = null;
     if (focus) wanted = { id: page ? `p:${path}` : `f:${path}`, at: Date.now() };
@@ -310,11 +376,7 @@ export function createTree(host) {
   }
 
   function toggle(path, force) {
-    const open = openSet();
-    const next = force ?? !open.has(path);
-    if (next) open.add(path); else open.delete(path);
-    saveOpen();
-    paint();
+    if (force === undefined) fold.toggle(path); else fold.set(path, force);
   }
 
   // --- the keyboard and the pointer -----------------------------------------------------------
@@ -448,12 +510,13 @@ export function createTree(host) {
       ];
     } else if (row.system) {
       items = [{ label: "새 노트", icon: "plus", onSelect: () => newNote({ folder: row.path }) },
-        { label: "HTML 파일 올리기", icon: "up", onSelect: () => uploadHtml({ folder: row.path }) }];
+        { label: "HTML 파일 올리기", icon: "up", onSelect: () => uploadHtml({ folder: row.path }) }, ...fold.menuItems(row.path)];
     } else {
       items = [
         { label: "새 노트", icon: "plus", onSelect: () => newNote({ folder: row.path }) },
         { label: "HTML 파일 올리기", icon: "up", onSelect: () => uploadHtml({ folder: row.path }) },
         segments(row.path).length < LEVELS && { label: "새 폴더", icon: "folder-plus", onSelect: () => newFolder({ parent: row.path }) },
+        ...fold.menuItems(row.path),
         { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
@@ -474,21 +537,19 @@ export function createTree(host) {
     return row?.type === "folder" ? { row, node } : null;
   }
 
-  function stopHover() {
-    clearTimeout(hover?.timer);
-    hover = null;
-  }
+  const stopHover = () => fold.dragOver(null);
 
   function outline(node) {
     for (const old of el.querySelectorAll(".wk-drop")) if (old !== node) old.classList.remove("wk-drop");
     node?.classList.add("wk-drop");
   }
 
-  function endDrag() {
+  function endDrag(dropped = null) {
     stopHover();
     outline(null);
     drag = null;
     refused = "";
+    fold.dragEnd(dropped);  // a folder the drag opened closes again, except the one dropped into
     if (later) paint();
   }
 
@@ -506,11 +567,7 @@ export function createTree(host) {
   function onDragOver(e) {
     if (!drag || !e.dataTransfer.types.includes(TYPE)) return;
     const over = dropOf(e), row = over?.row;
-    const closed = row && !row.open && !within(row.path, drag.path) ? row.path : null;
-    if (closed !== (hover?.path ?? null)) {
-      stopHover();
-      if (closed) hover = { path: closed, timer: setTimeout(() => toggle(closed, true), HOVER) };
-    }
+    fold.dragOver(row && !row.open && !within(row.path, drag.path) ? row.path : null);
     const result = row ? verdict(drag, row.path, model()) : { ok: false, say: null };
     refused = row && !result.ok && result.say ? result.say : "";
     outline(row && result.ok ? over.node : null);
@@ -525,7 +582,7 @@ export function createTree(host) {
     const row = dropOf(e)?.row, item = drag;
     const result = row ? verdict(item, row.path, model()) : { ok: false };
     const many = dragMany;
-    endDrag();
+    endDrag(row?.path ?? null);
     if (row && many.length > 1) moveMany(many, row.path);
     else if (row && result.ok) moveTo(item, row.path);
   }
@@ -607,8 +664,7 @@ export function createTree(host) {
   }
 
   function rekey(from, to) {
-    const open = openSet();
-    for (const path of [...open]) if (within(path, from)) { open.delete(path); open.add(to + path.slice(from.length)); }
+    fold.remap(from, to);
     if (selected && within(selected, from)) selected = to + selected.slice(from.length);
   }
 
@@ -807,7 +863,7 @@ export function createTree(host) {
           const made = await api("/tree/folder", "POST", { parent: where.value, name: input.value });
           if (turn !== app.state.turn) return;
           await shut.close(dialog);
-          if (where.value) openSet().add(where.value);
+          if (where.value) fold.open(where.value, { quiet: true });
           await settle(turn, { focus: made.path, folder: true });
           toast("만들었습니다");
         }).catch((error) => dialog.setError(error));
@@ -868,8 +924,8 @@ export function createTree(host) {
       // The folder the item is in stays choosable (it is where the keyboard starts); choosing it moves nothing.
       const input = h("input", { type: "radio", name: "wt-to", value: c.path, id: `wt-to-${i}`, disabled: !result.ok && !here,
         checked: here, autofocus: here, "data-key": `wt-to ${c.path}` });
-      const row = h("label", { class: "wk-pick", for: `wt-to-${i}` }, input,
-        icon(c.top ? "book" : m.system.has(c.path) ? "book" : "folder"),
+      const row = h("label", { class: "wk-pick", "data-kind": "folder", for: `wt-to-${i}` }, input,
+        icon(c.top ? "book" : m.system.has(c.path) ? "book" : "folder", "kind-ico"), h("span", { class: "tk-word" }, "폴더 "),
         h("span", { class: "wk-pickname" }, c.top ? "위키 맨 위" : folderName(c.path)),
         here && h("span", { class: "wk-here" }, "지금 여기"));
       row.style.setProperty("--wk-depth", String(c.depth));
@@ -1137,8 +1193,6 @@ export function createTree(host) {
     paint();
   }
 
-  const saveOpen = () => app.setPref("wikiOpen", [...openSet()]);
-
   function setSortMode(mode) {
     sortMode = mode;
     app.setPref("wikiSort", mode);
@@ -1320,16 +1374,13 @@ export function createTree(host) {
     tool("x", "선택 끝내기", () => endPick()));
   const selectButton = tool("list-check", "여러 개 선택", () => { selecting = !selecting; if (!selecting) sel.clear(); paintBar(); paint(); });
   selectButton.setAttribute("aria-pressed", "false");
-  const sortButton = tool("list", "정렬과 펼치기", () => openMenu(sortButton, [
+  const sortButton = tool("list", "정렬", () => openMenu(sortButton, [
     { label: "이름 순", radio: true, checked: sortMode === "name", onSelect: () => setSortMode("name") },
     { label: "최근 수정 순", radio: true, checked: sortMode === "recent", onSelect: () => setSortMode("recent") },
-    "sep",
-    { label: "모두 펴기", icon: "expand-right", onSelect: () => { const m = model(); for (const f of m.known) if (!m.system.has(f)) openSet().add(f); saveOpen(); paint(); } },
-    { label: "모두 접기", icon: "collapse", onSelect: () => { openSet().clear(); saveOpen(); paint(); } },
   ]));
   sortButton.setAttribute("aria-haspopup", "menu");
   const organizeButton = tool("spark", "AI로 정리하기", () => organize());
-  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, selectButton, organizeButton, sortButton), pickBar);
+  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, fold.bar(), selectButton, organizeButton, sortButton), pickBar);
 
   function paintBar() {
     count.textContent = sel.size ? `${num(sel.size)}개 선택` : "고를 항목을 누르세요";
@@ -1403,6 +1454,6 @@ export function createTree(host) {
     clearFolder: () => { selected = null; },
     reset: () => { selected = null; rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); },
     // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
-    follow: (path) => { selected = null; const open = openSet(); for (let at = dirOf(path); at; at = dirOf(at)) open.add(at); },
+    follow: (path) => { selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
   };
 }

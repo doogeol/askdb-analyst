@@ -11,8 +11,39 @@
 import { h, btn, icon, num, dataTable, summary } from "./ui.js";
 import * as files from "./files.js";
 import { thumb, openPicture, stamp } from "./imgread.js";
-// A snippet only 의미 검색 found: no word of the question is in it (설정 › 검색).
+// A snippet only 의미 검색 found: no word of the question is in it (설정 › 의미 검색).
 export const MEANING_TITLE = "질문과 같은 단어는 없지만 뜻이 비슷해서 찾은 자료입니다.";
+// How a snippet was found (item.found; an answer of 0.8.4 has only by: "meaning"): the chip's word and its title.
+const FOUND = {
+  words: ["키워드", "질문의 단어가 들어 있어 키워드 검색으로 찾은 자료입니다."],
+  meaning: ["의미", MEANING_TITLE],
+  both: ["둘 다", "키워드 검색과 의미 검색이 모두 찾은 자료입니다."],
+};
+const PARTIAL = "의미 검색은 아직 일부만 반영됨";
+const scoreText = (value) => (Math.abs(value) >= 10 ? value.toFixed(1) : value.toFixed(2));
+
+// The chip of how one snippet was found, with its score(s): '의미 0.86', '키워드 3.20', '둘 다'. null when not known.
+export function foundChip(item) {
+  const found = FOUND[item?.found] ? item.found : item?.by === "meaning" ? "meaning" : null;
+  if (!found) return null;
+  const scores = item.scores || {};
+  const words = typeof scores.words === "number" ? `키워드 ${scoreText(scores.words)}` : "";
+  const meaning = typeof scores.meaning === "number" ? `의미 ${scoreText(scores.meaning)}` : "";
+  const own = found === "words" ? words : found === "meaning" ? meaning : "";
+  const both = [words, meaning].filter(Boolean).join(" · ");
+  return h("span", { class: `by-found found-${found}`, title: both ? `${FOUND[found][1]} (${both})` : FOUND[found][1],
+    "data-found": found }, own || FOUND[found][0]);
+}
+
+// Under the list: how the answer's documents were found (entry.retrieval). Nothing for an answer that has none.
+function retrievalNote(entry) {
+  const r = entry.retrieval;
+  if (!r || typeof r !== "object") return null;
+  const lines = [r.line, r.why && r.why_text, !r.why && r.partial && PARTIAL].filter(Boolean);
+  if (!lines.length) return null;
+  return h("div", { class: "cite-how", "data-key": `${entry.id}-cite-how` }, icon("search", "s14"),
+    h("div", null, lines.map((line) => h("p", null, line))));
+}
 
 const SHOWN_LINES = 6, SHOWN_ROWS = 5, SHOWN_COLUMNS = 6, KEPT_STATES = 100, OPEN_FIRST = 3;
 const TITLE_CHARS = 120;
@@ -267,7 +298,7 @@ function itemNode(entry, item, { number, folded }) {
       : h("span", { class: "cite-no" }, h("span", { class: "sr" }, "근거 "), String(number)),
     h("span", { class: "cite-kind" }, icon(kind.glyph, "s14"), kind.word),
     h("div", { class: "cite-main" }, name, where && h("span", { class: "cite-loc" }, where),
-      item.by === "meaning" && h("span", { class: "by-meaning", title: MEANING_TITLE }, "뜻으로 찾음")),
+      foundChip(item)),
     sql && entry.result && h("span", { class: "cite-meta" }, `${total(entry.result)}행`),
     body,
     // The SQL of a query result is in the 근거 panel; the row does not offer it a second time.
@@ -324,7 +355,7 @@ export function section(entry, { sql = true } = {}) {
       rest.length > 0 && h("details", { class: "cite-rest", "data-key": `${key}-rest` },
         summary(`인용하지 않은 참고 자료 ${num(rest.length)}개`, { "data-key": `${key}-rest-toggle` }),
         list(rest.map((e) => itemNode(entry, e, { number: null, folded: false })))),
-      note);
+      retrievalNote(entry), note);
   }
 
   // Supplied, but no number of the answer points at it.
@@ -333,5 +364,5 @@ export function section(entry, { sql = true } = {}) {
     h("h4", { class: "cite-title" }, `참고한 자료 ${num(items.length)}`),
     silent && h("p", { class: "cite-note" }, icon("info", "s14"), "모델이 근거 번호를 표시하지 않았습니다. 질문과 함께 제공된 자료입니다."),
     list(items.map((e, i) => itemNode(entry, e, { number: null, folded: i >= OPEN_FIRST }))),
-    note);
+    retrievalNote(entry), note);
 }

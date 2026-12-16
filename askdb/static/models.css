@@ -54,3 +54,65 @@
 .tb-stop .icon{width:12px;height:12px;fill:currentColor}
 .tb-stop:hover{background:var(--crit-soft);color:var(--crit)}
 .tb-stop-all{margin-left:var(--sp-1)}
+
+/* --- AI 검색 색인 (의미 검색): 설정 card (searchsettings.js), 자료 line and status-bar pill (semanticstatus.js),
+   the 근거 chip of how a snippet was found (cite.js). Neutral tones: it is not the sync, and not a warning. ------ */
+.sem-title{margin:0;font:700 15px/22px var(--font);color:var(--ink)}
+.sem-status{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
+.sem-status p{margin:0}
+.sem-use{font:700 14px/20px var(--font)}
+.sem-use.on{color:var(--good)}
+.sem-use.off{color:var(--ink2)}
+.sem-line{color:var(--ink)}
+.sem-status progress{width:100%;max-width:var(--read);height:6px}
+.sem-num{font-variant-numeric:tabular-nums}
+.sem-note{color:var(--ink3)}
+.sem-acts{display:flex;flex-direction:column;gap:var(--sp-2);padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.sem-acts>h3{margin:0;font:700 13px/20px var(--font);color:var(--ink2)}
+.sem-act{display:grid;grid-template-columns:minmax(7.5rem,auto) minmax(0,1fr);align-items:center;gap:var(--sp-3)}
+.sem-act>.btn{justify-self:start}
+.sem-act>.help{margin:0}
+.sem-out:empty{display:none}
+.sem-problems,.sem-checks,.sem-hits{margin:var(--sp-1) 0 0;padding-left:var(--sp-5)}
+.sem-checks{list-style:none;padding-left:0}
+.sem-checks li{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:baseline;font:var(--f-meta)}
+.sem-mark{font-weight:700}
+.sem-mark.ok{color:var(--good)}
+.sem-mark.no{color:var(--crit)}
+.sem-pass{margin:0;color:var(--good)}
+.sem-fail{margin:0;color:var(--warn)}
+.sem-score{color:var(--ink3);font:var(--f-meta);font-variant-numeric:tabular-nums;white-space:nowrap}
+.sem-try{display:flex;gap:var(--sp-2);max-width:var(--read)}
+.sem-try input{flex:1;min-width:0}
+.sem-compare{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-3);margin-top:var(--sp-2)}
+.sem-col{min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-1)}
+.sem-col>h4{margin:0 0 var(--sp-1);font:700 13px/20px var(--font)}
+.sem-hits li{margin-bottom:var(--sp-2);font:var(--f-meta)}
+.sem-hit-head{display:flex;gap:var(--sp-2);align-items:baseline;justify-content:space-between;min-width:0}
+.sem-path{min-width:0;overflow-wrap:anywhere;color:var(--ink)}
+.sem-excerpt{margin:2px 0 0;color:var(--ink2);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.sem-found{flex:none}
+.sem-bench{border-collapse:collapse;font:var(--f-meta)}
+.sem-bench th,.sem-bench td{padding:var(--sp-1) var(--sp-3);border-bottom:1px solid var(--line);text-align:left}
+.sem-bench td.sem-num{font-variant-numeric:tabular-nums;text-align:right}
+.sem-device select{justify-self:start}
+.sem-found.found-meaning,.sem-found.found-both{background:var(--info-soft);color:var(--info)}
+@media (max-width:760px){.sem-compare{grid-template-columns:minmax(0,1fr)}.sem-act{grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}}
+/* 자료: one line under the sync line */
+.sem-sl{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);color:var(--ink2);font:var(--f-meta)}
+.sem-sl[hidden]{display:none}
+.sem-sl>.icon{flex:none;color:var(--ink3)}
+.sem-sl-text{min-width:0;overflow-wrap:anywhere}
+.sem-sl[data-phase=failed] .sem-sl-text{color:var(--crit)}
+/* the status-bar pill: muted, dashed edge, the spark glyph (not the sync arrows, not the accent colour) */
+#statusbar .sem-pill{width:100%;border:1px dashed var(--line);color:var(--ink3)}
+#statusbar .sem-pill[hidden]{display:none}
+#statusbar .sem-pill .text{flex:1}
+:root[data-rail] #statusbar .sem-pill{width:var(--sp-8)}
+@media print{#statusbar .sem-pill{display:none!important}}
+/* 근거: how a snippet was found */
+.by-found{margin-left:var(--sp-1);padding:0 4px;border:1px dashed var(--line);border-radius:var(--r-1);color:var(--ink3);font-family:inherit;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.by-found.found-meaning,.by-found.found-both{border-style:solid;color:var(--ink2)}
+.cite-how{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;font:var(--f-meta);color:var(--ink3)}
+.cite-how .icon{flex:none;margin-top:3px}
+.cite-how p{margin:0}

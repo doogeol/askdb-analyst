@@ -4,6 +4,7 @@
 // A mark says what the checks found, never that something is true: the label is always
 // "기계 검사 N종 통과 · 사람 확인 없음". Everything from the server reaches the page as text.
 import { h, fill, btn, callout, switchControl, num } from "./ui.js";
+import * as keywords from "./keywords.js";
 
 const MARKS = {
   ok: ["✔", "통과", "good"], part: ["✔", "일부 통과", "good"], warn: ["⚠", "확인 필요", "warn"], bad: ["✘", "근거와 다름", "crit"],
@@ -57,7 +58,7 @@ function claimNode(claim, i) {
   const reasons = list(claim.reasons).map(text);
   const cites = list(claim.cites);
   return h("li", { class: `trust-claim m-${markOf(claim.mark)}` },
-    h("div", { class: "trust-claim-head" }, markChip(claim.mark), h("p", { class: "trust-claim-text" }, text(claim.text))),
+    h("div", { class: "trust-claim-head" }, markChip(claim.mark), h("p", { class: "trust-claim-text" }, keywords.decorate(text(claim.text)))),
     reasons.length > 0 && h("ul", { class: "trust-reasons" }, reasons.map((r) => h("li", null, r))),
     list(claim.checks).length > 0 && h("p", { class: "trust-checks", "aria-label": "통과한 검사" },
       list(claim.checks).map((c) => h("span", { class: "chip edge" }, text(c)))),

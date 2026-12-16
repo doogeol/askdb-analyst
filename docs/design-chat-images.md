@@ -36,7 +36,7 @@ only when its model list was read and does not say the model takes text alone.
   사진 button (phone: library or camera). PNG, JPEG, WebP. A paste that also carries plain text stays a text paste
   (spreadsheet cells). Dropping elsewhere and the clip button keep their old meaning (the file becomes project data).
 - Each picture is drawn again on a canvas before anything else: metadata is gone, the longer side is at most
-  2000 px, at most 3 MB (PNG, else JPEG, else smaller). At most 4 per question.
+  2000 px, at most 3 MB (PNG, else JPEG, else smaller). At most 20 per question and 20 MB together: over that the largest are drawn again smaller (longest side 1600, 1280, 1024, 800).
 - The tray shows thumbnails with a remove button and, always: pictures go to the AI as they are, secrets in them
   cannot be masked; they are sent with this question only.
 - Where pictures cannot be sent the tray says why and 보내기 is held. Nothing is ever sent without its pictures
@@ -80,7 +80,7 @@ The system prompt is unchanged.
 
 ## 6. API
 
-- `POST …/chats/{cid}/ask` gains `images: [base64, …]` (body limit 17 MB for this route). The type comes from the
+- `POST …/chats/{cid}/ask` gains `images: [base64, …]` (at most 20 pictures and 20 MB of picture bytes together; body limit about 28.7 MB for this route). The type comes from the
   bytes; size and dimensions are checked before anything is written.
 - `GET /api/projects/{id}/image-support?chat=…&model=…` → `{ok, reason, model, declarable, declared}`.
 - `POST /api/settings/image-model {model, on}` marks or unmarks a model of the current connection

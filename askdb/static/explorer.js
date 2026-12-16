@@ -4,6 +4,8 @@
 import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
 import { openChatShare } from "./wikishare.js";
 import { openOrganize } from "./explorerai.js";
+import { attach as attachFold } from "./treefold.js";
+import * as keywords from "./keywords.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -14,13 +16,13 @@ const FINE = { get matches() { return window.matchMedia("(pointer: fine)").match
 
 let app = null;
 let el = null;  // the one explorer element and its parts
+let fold = null;  // treefold.js: what is closed, the chevrons, the bar and the fold keys of the tree
 const rows = new Map();  // "p-<id>" (pinned) and "t-<id>" (tree) -> row element
 const holes = new Map();  // folder id -> the "empty" line of an open folder without anything in it
 const SORTS = [["recent", "최근 순"], ["name", "이름 순"], ["manual", "수동"]];
 
 const ui = {
   project: null,
-  expanded: new Set(),
   sort: {},  // folder id ("" for the top) -> "name" | "manual"; "recent" is not written
   sel: new Set(),  // ids picked for a bulk action
   anchor: null,  // where a shift-click or shift-arrow range starts
@@ -41,7 +43,6 @@ const ui = {
   searching: false,
   timer: null,
   drag: null,  // id of the node being dragged in this window
-  hover: null,  // { id, timer } of a closed folder under the pointer
   touch: false,
   painting: false,
 };
@@ -64,7 +65,7 @@ export function mount(parent) {
 // --- the nodes ----------------------------------------------------------------------------------
 
 const sortOf = (parent) => ui.sort[parent ?? ""] || "recent";
-const isOpen = (id) => (ui.show ? ui.show.show.has(id) : ui.expanded.has(id));
+const isOpen = (id) => (ui.show ? ui.show.show.has(id) : fold.isOpen(id));
 const norm = (text) => String(text).normalize("NFC").toLowerCase();
 const newest = (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0);
 const byName = (a, b) => names.compare(a.title, b.title) || (a.id < b.id ? -1 : 1);
@@ -135,25 +136,9 @@ async function attempt(work) {
 
 // --- actions ------------------------------------------------------------------------------------
 
-function saveExpanded(m = model()) {
-  if (!app.state.chats?.nodes) return;
-  app.setPref("expanded", [...ui.expanded].filter((id) => m.byId.get(id)?.type === "folder"));
-}
-
-function setExpanded(id, value) {
-  if (value === ui.expanded.has(id)) return;
-  if (value) ui.expanded.add(id);
-  else ui.expanded.delete(id);
-  saveExpanded();
-  paint();
-}
-
-function reveal(m, folder) {
-  const hidden = chain(m, folder).filter((id) => !ui.expanded.has(id));
-  if (!hidden.length) return;
-  for (const id of hidden) ui.expanded.add(id);
-  saveExpanded(m);
-}
+// The folder and those above it open (the caller paints next).
+const reveal = (m, folder) => fold.open(folder, { quiet: true });
+const setExpanded = (id, value) => fold.set(id, value);
 
 async function newFolder(parent = null) {
   const project = app.state.id;
@@ -161,6 +146,7 @@ async function newFolder(parent = null) {
   if (!result || project !== app.state.id) return;
   clearSearch();
   if (parent) reveal(model(), parent);
+  fold.reveal(result.node.id, { quiet: true, flash: false });
   // It takes the keyboard in the paint where its row first appears.
   ui.renaming = { key: `t-${result.node.id}`, id: result.node.id, input: null, started: false };
   paint();
@@ -233,6 +219,7 @@ async function put(ids, body, base = app.base()) {
   if (body.parent) reveal(m, body.parent);
   const done = await attempt(() => change("/bulk", "POST", { ids, ...body }, base));
   if (!done) return false;
+  if (body.parent) fold.reveal(ids[0], { quiet: true });  // the moved row is shown and scrolled to
   const kept = model();
   if (body.pinned !== undefined) {
     undoToast(plural(kept, ids, body.pinned ? "고정했습니다" : "고정에서 풀었습니다"),
@@ -363,7 +350,8 @@ function moveDialog(ids) {
     const radio = h("input", { type: "radio", name: "ex-target", checked: here, autofocus: here,
       disabled: !here && !ids.some((id) => canMove(m, id, value)),
       onchange: () => { target = value; ok.disabled = target === current; } });
-    const row = h("label", { class: "ex-pick" }, radio, icon("folder"),
+    const row = h("label", { class: "ex-pick", "data-kind": "folder" }, radio, icon("folder", "kind-ico"),
+      h("span", { class: "tk-word" }, "폴더 "),
       h("span", { class: "ex-pickname" }, folder ? title(folder) : "루트"),
       here && h("span", { class: "ex-here" }, "현재 위치"));
     row.style.paddingInlineStart = `${8 + level * 16}px`;
@@ -427,7 +415,7 @@ function nodeItems(m, node, key) {
       { label: "새 폴더", icon: "folder-plus", disabled: chain(m, id).length >= MAX_DEPTH, onSelect: () => newFolder(id) },
       ui.clip.size > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => paste(id) },
       "sep", rename, move, ...common,
-      "sep", ...sortItems(id),
+      "sep", ...fold.menuItems(id), ...sortItems(id),
       "sep", erase,
     ];
   }
@@ -542,14 +530,24 @@ async function search() {
   paint();
 }
 
+// The pieces of a search hit without keyword markers (keywords.js), stripped as one text so that a mark across the
+// match keeps its words in the right piece. The match stays the <mark> background, never a keyword colour.
+const SEP = "\u0000";
+function unmarked(before, match, after) {
+  const given = [before, match, after].map((piece) => String(piece ?? ""));
+  const pieces = keywords.strip(given.join(SEP)).split(SEP);
+  return pieces.length === 3 ? pieces : given.map(keywords.strip);
+}
+
 function hitRow(hit, i) {
   const message = hit.entry !== null && hit.entry !== undefined;
-  return h("button", { type: "button", class: "ex-hit", "data-key": `ex-hit-${hit.chat}-${hit.entry ?? "title"}`,
+  const snippet = mark(...unmarked(hit.before, hit.match, hit.after));
+  return h("button", { type: "button", class: "ex-hit", "data-kind": "chat", "data-key": `ex-hit-${hit.chat}-${hit.entry ?? "title"}`,
     "data-hit": String(i), onclick: () => app.openChat(hit.chat, message ? { entry: hit.entry } : {}) },
-    icon("chat"),
+    icon("chat", "kind-ico"), h("span", { class: "tk-word" }, "대화 "),
     h("span", { class: "ex-hittext" },
-      h("span", { class: "ex-hittitle", title: hit.title }, message ? hit.title : mark(hit.before, hit.match, hit.after)),
-      message && h("span", { class: "ex-snippet" }, mark(hit.before, hit.match, hit.after))));
+      h("span", { class: "ex-hittitle", title: keywords.strip(hit.title) }, message ? keywords.strip(hit.title) : snippet),
+      message && h("span", { class: "ex-snippet" }, snippet)));
 }
 
 // The tree above keeps the titles that match; this list is what the questions and answers say.
@@ -578,7 +576,7 @@ const set = (element, name, value) => {
 
 function makeRow(key) {
   const id = key.slice(2);
-  const kind = icon("chat", "ex-kind");
+  const kind = icon("chat", "ex-kind kind-ico");
   const row = h("div", { class: "ex-row", role: "treeitem", tabindex: "-1", "data-key": `ex-${key}`, "data-row": key, "data-id": id },
     h("span", { class: "ex-chev" }, icon("chev")),
     kind,
@@ -586,13 +584,19 @@ function makeRow(key) {
     h("span", { class: "ex-count", "aria-hidden": "true", hidden: true }),
     h("span", { class: "ex-state", "aria-hidden": "true", hidden: true }),
     h("button", { type: "button", class: "ex-more", tabindex: "-1" }, icon("more")));
+  // The parts are looked up once: a long tree draws thousands of rows.
+  row.parts = { use: row.querySelector(".ex-kind use"), label: row.querySelector(".ex-title"), counter: row.querySelector(".ex-count"),
+    state: row.querySelector(".ex-state"), more: row.querySelector(".ex-more") };
   rows.set(key, row);
   return row;
 }
 
+let fine = true;  // a mouse or pen (read once for each drawing of the tree)
+
 function updateRow(m, key, node, level, position, size) {
   const row = rows.get(key) || makeRow(key);
   const folder = node.type === "folder";
+  const pinnedRow = !folder && key.startsWith("p-");
   const open_ = folder && isOpen(node.id);
   const count = folder ? chatsUnder(m, node.id) : 0;
   const isPicked = ui.sel.has(node.id);
@@ -615,8 +619,10 @@ function updateRow(m, key, node, level, position, size) {
   set(row, "aria-setsize", String(size));
   set(row, "aria-expanded", folder ? String(open_) : null);
   set(row, "aria-selected", String(selected));
-  set(row, "aria-label", [name, folder && `대화 ${count}개`, status].filter(Boolean).join(", "));
-  set(row, "draggable", FINE.matches && !editing ? "true" : null);  // not on a touch screen: it scrolls and long-presses
+  const kindWord = folder ? "폴더" : pinnedRow ? "고정됨 대화" : "대화";  // the kind is said, never only coloured (treekinds.css)
+  set(row, "data-kind", folder ? "folder" : pinnedRow ? "pinned" : "chat");
+  set(row, "aria-label", [`${kindWord} ${name}`, folder && `대화 ${count}개`, status].filter(Boolean).join(", "));
+  set(row, "draggable", fine && !editing ? "true" : null);  // not on a touch screen: it scrolls and long-presses
   row.style.paddingInlineStart = `${4 + (level - 1) * 16}px`;
   row.style.setProperty("--ex-depth", String(level - 1));
   row.classList.toggle("is-folder", folder);
@@ -624,9 +630,9 @@ function updateRow(m, key, node, level, position, size) {
   row.classList.toggle("is-picked", isPicked);
   row.classList.toggle("is-open", current);
   row.classList.toggle("is-cut", ui.clip.has(node.id));
-  set(row.querySelector(".ex-kind use"), "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : "chat"}`);
+  set(row.parts.use, "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : pinnedRow ? "pin" : "chat"}`);
 
-  const label = row.querySelector(".ex-title");
+  const label = row.parts.label;
   const marked = ui.show && ui.show.hit.has(node.id) ? ui.query : "";
   if (label.dataset.sig !== `${name}|${marked}`) {
     label.dataset.sig = `${name}|${marked}`;
@@ -635,7 +641,7 @@ function updateRow(m, key, node, level, position, size) {
     else label.replaceChildren(...mark(name.slice(0, at), name.slice(at, at + marked.length), name.slice(at + marked.length)));
   }
   set(label, "title", name);
-  const counter = row.querySelector(".ex-count");
+  const counter = row.parts.counter;
   counter.hidden = !folder;
   if (folder && counter.textContent !== String(count)) counter.textContent = String(count);
   label.hidden = !!editing;
@@ -643,9 +649,9 @@ function updateRow(m, key, node, level, position, size) {
     editing.input ||= renameInput(name);
     if (editing.input.parentNode !== row) label.after(editing.input);
   }
-  for (const input of row.querySelectorAll(".ex-rename")) if (input !== editing?.input) input.remove();
+  if (row.children.length > 6) for (const input of row.querySelectorAll(".ex-rename")) if (input !== editing?.input) input.remove();
 
-  const state = row.querySelector(".ex-state");
+  const state = row.parts.state;
   if (state.dataset.shape !== shape) {
     state.dataset.shape = shape;
     const glyph = { spin: () => h("span", { class: "ex-spin" }), dot: () => h("span", { class: "ex-dot" }),
@@ -654,7 +660,7 @@ function updateRow(m, key, node, level, position, size) {
     state.hidden = !shape;
   }
   set(state, "title", status);
-  set(row.querySelector(".ex-more"), "aria-label", `${name} 메뉴`);
+  set(row.parts.more, "aria-label", `${name} 메뉴`);
   return row;
 }
 
@@ -699,6 +705,7 @@ function hole(folder, level) {
 }
 
 function paintTree(m) {
+  fine = FINE.matches;
   const kept = (n) => !ui.show || ui.show.show.has(n.id);
   const pinned = m.nodes.filter((n) => n.type === "chat" && n.pinned && kept(n)).sort(newest);
   const pins = pinned.map((n, i) => updateRow(m, `p-${n.id}`, n, 1, i + 1, pinned.length));
@@ -736,8 +743,6 @@ const visibleRows = () => (el.trees.hidden ? [] : [...el.pins.children, ...el.tr
 function newProject() {
   clearSearch();
   ui.project = app.state.id;
-  const saved = app.state.id ? app.pref("expanded") : null;
-  ui.expanded = new Set(Array.isArray(saved) ? saved : []);
   const sorts = app.state.id ? app.pref("sort") : {};
   ui.sort = Object.fromEntries(Object.entries(sorts).filter(([, mode]) => mode === "name" || mode === "manual"));
   Object.assign(ui, { renaming: null, revealed: null, drag: null, dragIds: [], focus: { p: null, t: null }, searchOpen: false,
@@ -786,7 +791,7 @@ export function paint() {
   if (cid !== ui.revealed) {
     if (m.byId.has(cid)) {
       ui.revealed = cid;
-      reveal(m, m.byId.get(cid).parent);
+      fold.reveal(cid, { quiet: true });
       if (!el.root.contains(document.activeElement)) ui.focus.t = ui.focus.p = null;
       scrollTo = `t-${cid}`;
     } else if (!cid || cid === "new") ui.revealed = cid;  // else: wait until it is in the tree
@@ -797,7 +802,9 @@ export function paint() {
   const had = el.trees.contains(document.activeElement) ? document.activeElement : null;
   ui.painting = true;
   try {
+    fold.sync();
     paintTree(m);
+    fold.refresh();
     if (had?.isConnected && document.activeElement !== had) had.focus({ preventScroll: true });
   } finally {
     ui.painting = false;
@@ -924,7 +931,7 @@ function onClick(e) {
   if (e.shiftKey) { range(row); return; }
   if (e.ctrlKey || e.metaKey || (ui.selecting && !e.target.closest(".ex-chev"))) { toggleSel(id); return; }
   if (ui.sel.size && !ui.selecting) select([], null);
-  if (row.classList.contains("is-folder")) setExpanded(id, !ui.expanded.has(id));
+  if (row.classList.contains("is-folder")) fold.toggle(id);
   else app.openChat(id);
 }
 
@@ -1000,10 +1007,7 @@ function dropPlace(e) {
   return { parent: above, mark: [above ? rows.get(`t-${above}`) : el.tree, "ex-drop"] };
 }
 
-function noHover() {
-  clearTimeout(ui.hover?.timer);
-  ui.hover = null;
-}
+const noHover = () => fold.dragOver(null);
 
 function outline(place) {
   const wanted = place?.mark?.[0] ?? null;
@@ -1027,8 +1031,8 @@ function movable(place) {
   });
 }
 
-function endDrag() {
-  noHover();
+function endDrag(dropped = null) {
+  fold.dragEnd(dropped);  // a folder the drag opened closes again, except the one that was dropped into
   outline(undefined);
   ui.drag = null;
   ui.dragIds = [];
@@ -1052,11 +1056,8 @@ function onDragOver(e) {
   else if (e.clientY > box.bottom - 28) el.scroll.scrollTop += 14;
   const place = dropPlace(e);
   // A closed folder opens after 600 ms under the pointer.
-  const folder = place && place.before === undefined && place.parent && !ui.expanded.has(place.parent) && !ui.show ? place.parent : null;
-  if (folder !== (ui.hover?.id ?? null)) {
-    noHover();
-    if (folder && !ui.dragIds.includes(folder)) ui.hover = { id: folder, timer: setTimeout(() => setExpanded(folder, true), 600) };
-  }
+  const folder = place && place.before === undefined && place.parent && !ui.show && !ui.dragIds.includes(place.parent) ? place.parent : null;
+  fold.dragOver(folder);
   // A drag from another window cannot be read before the drop; it is checked then.
   const valid = !!place && (!ui.drag || movable(place).length > 0);
   outline(valid ? place : undefined);
@@ -1072,7 +1073,7 @@ function onDrop(e) {
   if (!ui.dragIds.length) ui.dragIds = [id];
   const place = dropPlace(e);
   const ids = place ? movable(place) : [];
-  endDrag();
+  endDrag(place?.parent ?? null);
   if (!place || !ids.length) return;
   if (place.before === undefined) put(ids, { parent: place.parent });
   else placeAt(ids, place.parent, place.before);
@@ -1086,15 +1087,8 @@ function build() {
   parts.ai = action("spark", "AI로 정리하기", () => openOrganize(app));
   parts.select = action("list-check", "여러 개 선택", () => (ui.selecting ? endSelecting() : (ui.selecting = true, paint())));
   parts.select.setAttribute("aria-pressed", "false");
-  parts.tools = action("list", "정렬과 펼치기", () => openMenu(parts.tools, [
+  parts.tools = action("list", "정렬", () => openMenu(parts.tools, [
     ...SORTS.map(([mode, label]) => ({ label, radio: true, checked: sortOf(null) === mode, onSelect: () => setSort(null, mode) })),
-    "sep",
-    { label: "모두 펴기", icon: "expand-right", onSelect: () => {
-      ui.expanded = new Set(model().nodes.filter((n) => n.type === "folder").map((n) => n.id));
-      saveExpanded();
-      paint();
-    } },
-    { label: "모두 접기", icon: "collapse", onSelect: () => { ui.expanded.clear(); saveExpanded(); paint(); } },
   ]));
   parts.tools.setAttribute("aria-haspopup", "menu");
   parts.search = action("search", "대화 검색", () => toggleSearch());
@@ -1107,8 +1101,7 @@ function build() {
       action("folder-plus", "새 폴더", () => newFolder(null)),
       parts.ai,
       parts.select,
-      parts.tools,
-      action("collapse", "모두 접기", () => { ui.expanded.clear(); saveExpanded(); paint(); })));
+      parts.tools));
 
   parts.input = h("input", { type: "text", class: "ex-input", name: "ex-search", placeholder: "대화 검색", "aria-label": "대화 검색",
     maxlength: "100", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
@@ -1153,19 +1146,34 @@ function build() {
   parts.treeLabel = h("p", { class: "ex-cap ex-section", hidden: true }, "대화");
   parts.tree = h("div", { class: "ex-tree ex-main", role: "tree", "aria-multiselectable": "true", "aria-label": "대화" });
   parts.trees = h("div", { class: "ex-trees", hidden: true }, parts.pinned, parts.treeLabel, parts.nomatch, parts.tree);
+  fold = attachFold(parts.tree, {
+    key: "chat", project: () => app.state.id, prefs: { get: app.pref, set: app.setPref },
+    nodes: () => {
+      const nodes = app.state.chats?.nodes;
+      if (!nodes) return null;
+      const folders = new Set(nodes.filter((n) => n.type === "folder").map((n) => n.id));
+      return nodes.map((n) => ({ id: n.id, parent: folders.has(n.parent) ? n.parent : null, folder: n.type === "folder" }));
+    },
+    stamp: () => app.state.chats?.nodes,
+    rowSelector: ".ex-row", getId: (row) => row.dataset.id, getLevel: (row) => Number(row.getAttribute("aria-level")),
+    isFolder: (row) => row.classList.contains("is-folder"), chevron: ".ex-chev", label: ".ex-title",
+    active: () => (app.state.chats?.nodes?.some((n) => n.id === app.state.cid) ? app.state.cid : null),
+    attention: () => (!fold.hasFolders() ? [] : app.state.chats?.nodes || []).filter((n) => n.type === "chat" && (app.busyChat(n.id) || app.isUnseen(n))).map((n) => n.id),
+    legacyOpen: () => app.pref("expanded"), typeahead: true, rowToggles: () => true, onChange: () => paint(),
+  });
   parts.results = h("div", { class: "ex-results", hidden: true });
   parts.empty = h("div", { class: "ex-empty", hidden: true }, h("p", null, "아직 대화가 없습니다"),
     btn("새 대화", () => app.newChat(null), { kind: "primary small", glyph: "plus", attrs: { "data-key": "ex-first" } }));
   parts.loading = h("div", { class: "ex-loading", hidden: true });
   parts.status = h("p", { class: "sr", role: "status" });
   parts.scroll = h("div", { class: "ex-scroll", tabindex: "-1" }, parts.loading, parts.trees, parts.results, parts.empty);
-  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, parts.searchBox, parts.bar, parts.scroll, parts.status);
+  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, fold.bar(), parts.searchBox, parts.bar, parts.scroll, parts.status);
 
   // `ui.closeMenu` clears aria-expanded on its anchor, which may be a folder row: put it back.
   new MutationObserver((records) => {
     for (const { target } of records) {
       if (!target.classList.contains("ex-row")) continue;
-      set(target, "aria-expanded", target.classList.contains("is-folder") ? String(ui.expanded.has(target.dataset.id)) : null);
+      set(target, "aria-expanded", target.classList.contains("is-folder") ? String(fold.isOpen(target.dataset.id)) : null);
     }
   }).observe(parts.trees, { subtree: true, attributeFilter: ["aria-expanded"] });
 
@@ -1200,7 +1208,7 @@ function build() {
   parts.scroll.addEventListener("dragleave", (e) => {
     if (!parts.scroll.contains(e.relatedTarget)) { noHover(); outline(undefined); }
   });
-  parts.scroll.addEventListener("dragend", endDrag);
+  parts.scroll.addEventListener("dragend", () => endDrag());
 
   parts.root.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === "KeyN") {

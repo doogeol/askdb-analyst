@@ -8,7 +8,7 @@ import uuid
 from importlib import resources
 from pathlib import Path
 
-from . import codecolor, md
+from . import codecolor, keywords, md
 from .config import Project
 
 PAGE = """<!doctype html>
@@ -87,11 +87,11 @@ def write_report(project: Project, question: str, answer) -> Path:
         "__TITLE__": html.escape(question[:80]),
         "__QUESTION__": html.escape(question),
         "__WHEN__": now.strftime("%Y-%m-%d %H:%M"),
-        "__ANSWER__": md.to_html(answer.text),
+        "__ANSWER__": md.to_html(answer.text, keywords=True),  # model and auto keyword marks
         "__ASSUMPTIONS__": f"<h2>가정</h2><ul>{assumptions}</ul>" if assumptions else "",
         "__TABLE__": table_html(answer.result),
         "__SQL__": codecolor.render("sql", answer.sql),
-        "__CODECSS__": codecolor.CSS,
+        "__CODECSS__": codecolor.CSS + keywords.CSS,  # the answer's keyword marks, light and print colours
         "__SPEC__": spec_json,
         "__CHARTJS__": resources.files("askdb").joinpath("static", "chart.js").read_text(encoding="utf-8"),
     }

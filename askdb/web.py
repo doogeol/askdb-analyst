@@ -37,7 +37,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import connections, lanaccess, live, ports, runq, schema_digest, scoped, specfacts, spectrust, timing, web_connections
+from . import connections, keyword_note, lanaccess, live, ports, runq, schema_digest, scoped, specfacts, spectrust, timing, web_connections
 from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
                 location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
@@ -67,7 +67,9 @@ MAX_HTML = 300_000  # characters of one ```html block
 DIFF_ID = re.compile(r"d[0-9a-f]{10}")
 MAX_ATTACHMENTS = 10
 MAX_FILE, MAX_ZIP, MAX_DIFF, MAX_EVALS = 50_000_000, 200_000_000, 5_000_000, 1_000_000  # body bytes
-MAX_ASK = 17_000_000  # a question with its pictures, as base64
+# A question with its pictures, as base64; the rest is room for the words, and so that a little over the
+# budget still gets `chat_images`' own message.
+MAX_ASK = chat_images.MAX_QUESTION_BYTES * 4 // 3 + 2_000_000
 MAX_WIKI = 256_000  # an edited page of 60,000 characters
 MAX_DRAFT = 400_000  # unsaved text of 120,000 characters: one too long to be saved is kept too
 JSON, OCTETS = "application/json", "application/octet-stream"
@@ -93,6 +95,14 @@ BODY_RULES = [
 TICKET_SECONDS = 60
 STOPPED = "중지했습니다."
 QUEUE_FULL = "동시에 답변할 수 있는 수를 넘었습니다. 진행 중인 답변이 끝난 뒤 다시 보내세요."
+# The pictures of the questions running or waiting, together (each question holds its own until it is answered).
+MAX_HELD_PICTURES = 400_000_000
+PICTURES_WAITING = "사진을 담은 질문이 많이 기다리고 있습니다. 진행 중인 답변이 끝난 뒤 다시 보내세요."
+
+
+def held_picture_bytes(hubs) -> int:
+    return sum(len(picture.data) for hub in hubs.values() for ask in list(hub.asks.values())
+               for picture in (ask.pictures or []))
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
                                "media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; "
@@ -315,7 +325,7 @@ class Guard:
                 return 403, "not_local", "이 PC에서만 열 수 있습니다."
             if path not in REMOTE_OPEN and not self.signed_in(request):
                 return 401, "no_access", "접속 키가 필요합니다. askdb를 켠 PC의 설정 › 공유에 보이는 주소로 여세요."
-            if not reading and path in FROM_HERE_ONLY:
+            if not reading and (path in FROM_HERE_ONLY or here_only_prefix(path)):
                 return 403, "from_here_only", "이 설정은 askdb를 켠 PC에서만 바꿀 수 있습니다."
         if origin is not None and origin not in self.origins:
             return 403, "bad_origin", "허용되지 않은 Origin 입니다."
@@ -833,7 +843,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                         await queue.stagger()  # program starts are spread out: twenty at once would land together
                     started = time.monotonic()
                     try:
-                        with apps.clicked():  # a question a person just sent
+                        with apps.clicked(), vectors.answer_running():  # a question a person just sent; 의미 검색's job waits
                             found, error = await answer(project, ask.question, history, choice, ask.queries.append,
                                                         ask.enter, extra=ask.extra, cite=agent.citing(settings),
                                                         followups=suggest, images=ask.pictures, live_ok=True,
@@ -1042,6 +1052,13 @@ FROM_HERE_ONLY = frozenset({
     "/api/settings/direct/consent", "/api/settings/direct/secret", "/api/settings/override", "/api/settings/proxy",
     "/api/settings-backups", "/api/settings-backups/restore", "/api/data/legacy/import", "/api/data/account/open",
     "/api/backups/restore", "/api/share", "/api/share/start"})
+# Whole families of the same kind: where the projects are kept, moved and backed up, and the folder and file
+# browsers and system dialogs of this PC (every change, and every look into a folder, is a POST or PUT).
+FROM_HERE_PREFIXES = ("/api/data", "/api/pick")
+
+
+def here_only_prefix(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in FROM_HERE_PREFIXES)
 
 
 def cookie_name(port: int, control=None) -> str:
@@ -1084,7 +1101,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     # saved: the connection and model a passing test made the default (there was no usable one), for the toast
     # "all": the test of every listed model, [{"id", "state", "step", "reason"}]
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
-    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, specfacts.extra_hook, htmlapp.extra_hook]
+    extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, specfacts.extra_hook, htmlapp.extra_hook,
+                         keyword_note.extra_hook]
     # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
     answer_hooks: list = [cite.hook, svg.hook, basis.hook, wiki_chat.hook, trust_hook]
     # fn() -> list of activity entries (see `activity`), appended by the `web_*` modules.
@@ -1616,7 +1634,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if attached is not None and not (isinstance(attached, list) and len(attached) <= MAX_ATTACHMENTS
                                          and all(isinstance(item, str) for item in attached)):
             raise ApiError(400, f"attachments: 파일 경로 {MAX_ATTACHMENTS}개까지입니다.")
-        pictures = await blocking(chat_images.decode, data.get("images"))
+        # popped: the base64 text is not kept beside the bytes for the rest of the request
+        pictures = await blocking(chat_images.decode, data.pop("images", None))
         settings, choice, ai = await blocking(backends.current)
         if pictures and choice.backend == "opencode":
             await backends.catalog()  # what a model takes must be known; read once and kept
@@ -1635,6 +1654,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, "이 대화는 답변 중입니다.", "busy")
         if sum(len(other.asks) for other in hubs.values()) >= web_connections.total() + QUEUE:
             raise ApiError(409, QUEUE_FULL, "queue_full")
+        if pictures and held_picture_bytes(hubs) + sum(len(p.data) for p in pictures) > MAX_HELD_PICTURES:
+            raise ApiError(409, PICTURES_WAITING, "queue_full")  # memory: the waiting questions keep their bytes
         if not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         # Several AI connections (web_connections): this question's own, else the chat's, else 용도별 연결 › 대화,
@@ -1682,6 +1703,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             support = backends.image_support(settings, choice, cat)
             if not support["ok"]:
                 raise ApiError(409, support["reason"], "no_images")
+            if over := backends.too_many_pictures(settings, choice, len(pictures)):
+                raise ApiError(409, over, "too_many_pictures")
         mode = data.get("mode")
         if mode is not None and mode not in chats.ANSWER_MODES:
             raise ApiError(400, "mode 는 fast, normal, detailed 중 하나입니다.")

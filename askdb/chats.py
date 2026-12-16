@@ -21,7 +21,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import agent, osdep
+from . import agent, keywords, md, osdep
 from .config import Project
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
@@ -574,7 +574,7 @@ class ChatStore:
                 return hits
         for node in chats:
             for entry in reversed(self._read(node["id"])):
-                found = _find(entry.get("question"), needle) or _find(entry.get("text"), needle)
+                found = _find(entry.get("question"), needle) or _find(keywords.strip(entry.get("text")), needle)
                 if found and add(node, entry.get("id"), entry.get("at"), found):
                     return hits
         return hits
@@ -857,7 +857,7 @@ def _title(title) -> str:
 
 def _first_title(question) -> str:
     lines = str(question or "").strip().splitlines()
-    return _clean(lines[0])[:AUTO_TITLE].strip() if lines else ""
+    return _clean(keywords.strip(lines[0]))[:AUTO_TITLE].strip() if lines else ""
 
 
 def _find(text, needle: str) -> tuple[str, str, str] | None:
@@ -896,7 +896,7 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
         parts.append(f"(사진 {len(entry['images'])}장 첨부 — 내보낸 파일에는 들어 있지 않습니다)")
     parts += ["### 답"]
     if entry.get("text"):
-        parts.append(str(entry["text"]))
+        parts.append(md.unmarked(str(entry["text"])))  # a copy: the words without keyword markers
     if entry.get("assumptions"):
         parts += ["**가정**", "\n".join(f"- {a}" for a in entry["assumptions"])]
     if entry.get("clarification"):

@@ -183,7 +183,7 @@ def test_the_start_does_not_load_the_heavy_modules(project):
             "except SystemExit: pass\n"
             "bad = [m for m in ('anthropic', 'askdb.backends', 'askdb.agent', 'askdb.wiki', 'askdb.vectors',"
             " 'askdb.live', 'askdb.cli') if m in sys.modules]\nprint(bad)" % str(project.root))
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert done.stdout.strip() == "[]", done.stdout + done.stderr
 
 

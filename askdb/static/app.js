@@ -2,6 +2,7 @@
 import { h, icon, fill, btn, busy, callout, errorCallout, skeleton, copyText, openDialog, confirmDialog, toast, when,
   setApp, openMenu, closeMenu, splitter, summary } from "./ui.js";
 import { setColouring } from "./code.js";
+import * as keywords from "./keywords.js";
 import * as explorer from "./explorer.js";
 import * as ask from "./ask.js";
 import * as sources from "./sources.js";
@@ -19,12 +20,14 @@ import * as jobs from "./jobs.js";
 import * as uiprefs from "./uiprefs.js";
 import * as account from "./account.js";
 import * as picker from "./picker.js";
+import * as width from "./width.js";
+import * as semantic from "./semanticstatus.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
-const PER_PROJECT = new Set(["sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs"]);  // in this order dropped when over the limit
+const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
   files: "파일", diff: "비교", wiki: "위키", evals: "답변 평가" };
 const modules = { ask, dash, sources, review, sql, settings, files, diff, wiki, evals };
@@ -103,8 +106,12 @@ function pref(name) {
   if (name === "diffMode") return value === "unified" ? "unified" : "split";  // diff.js
   if (name === "advanced") return value !== false;  // 고급 기능 표시 is on unless it was switched off
   if (name === "syntax") return value !== false;  // 코드 문법 색 is on unless it was switched off
+  if (name === "kinds") return value !== false;  // 이름 색 구분 (treekinds.css) is on unless it was switched off
+  if (name === "kindIcons") return value === "bold" ? "bold" : "normal";  // 아이콘 크기/굵기
   if (name === "density") return value === "compact" ? "compact" : "standard";
+  if (name === "keywords") return keywords.normalize(value);  // 중요 키워드 색 강조 (keywords.js)
   if (name === "sort") return isMap(value) ? value : {};  // explorer.js: folder id (or "") -> "name" | "manual"
+  if (name === "treefold") return isMap(value) ? value : {};  // treefold.js: tree name -> its closed folders
   if (name === "expanded") return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
   if (name === "last") return typeof value === "string" ? value : null;
   if (name === "tabs") {
@@ -156,6 +163,8 @@ function shrink(all) {
     }
   }
   while (size() > UI_LIMIT) {
+    const folds = all.treefold?.[state.id];
+    if (isMap(folds) && Object.keys(folds).length) { delete all.treefold[state.id][Object.keys(folds)[0]]; continue; }
     const open = all.expanded?.[state.id];
     if (!open?.length) return {};  // something else is in there: start over
     all.expanded[state.id] = open.slice(Math.ceil(open.length / 2));
@@ -266,13 +275,29 @@ const records = (result) => result.rows.map((row) => Object.fromEntries(result.c
 async function loadMeta() {
   const warehouse = state.project?.warehouse;
   const turn = state.turn;
-  if (!warehouse?.exists) { state.meta = { stamp: null, tables: [], counts: null }; return; }
+  if (!warehouse?.exists) { state.meta = { stamp: null, tables: [], counts: null }; knownNames(); return; }
   const [tables, counts] = await Promise.all([
     query("SELECT table_name, description, grain, row_count, status, source FROM agents.tables ORDER BY 1").then(records, () => []),
     query("SELECT (SELECT count(*) FROM agents.tables) AS tables, (SELECT count(*) FROM docs.files) AS docs, "
       + "(SELECT count(*) FROM agents.skipped) AS skipped").then((r) => records(r)[0], () => null),
   ]);
-  if (turn === state.turn) state.meta = { stamp: warehouse.synced_at, tables, counts };
+  if (turn !== state.turn) return;
+  state.meta = { stamp: warehouse.synced_at, tables, counts };
+  knownNames();
+}
+
+// The warehouse names the keyword marks know (keywords.js setNames): the tables already read above, each also
+// without its schema and source prefix. Columns are not fetched for this: only what the app already holds.
+function knownNames() {
+  const names = new Set();
+  for (const { table_name: name } of state.meta.tables) {
+    if (typeof name !== "string") continue;
+    names.add(name);
+    const bare = name.split(".").pop();
+    names.add(bare);
+    names.add(bare.split("__").pop());
+  }
+  keywords.setNames([...names]);
 }
 
 async function loadReview() {
@@ -925,6 +950,8 @@ function paintLayout() {
   else rootElement.removeAttribute("data-view");
   applyDensity();
   applySyntax();
+  applyKinds();
+  applyKeywords();
   $("panel").hidden = $("split").hidden = !desktop || rail || !state.id;
   const section = SECTION[state.view] || "ask";
   for (const slot of $("panel-body").children) slot.hidden = slot.dataset.sec !== section;
@@ -1733,6 +1760,32 @@ function applySyntax(again = false) {
   syntaxDrawn = on;
 }
 
+// 이름 색 구분 and 아이콘 크기/굵기 (설정 > 화면): the attributes are read by treekinds.css.
+function applyKinds() {
+  const on = pref("kinds"), size = pref("kindIcons");
+  rootElement.setAttribute("data-kinds", on ? "on" : "off");
+  rootElement.setAttribute("data-kind-icons", size);
+  for (const radio of document.querySelectorAll("input[data-choice=kinds]")) radio.checked = radio.value === (on ? "on" : "off");
+  for (const radio of document.querySelectorAll("input[data-choice=kindIcons]")) radio.checked = radio.value === size;
+}
+
+// 중요 키워드 색 강조 (설정 > 화면): keywords.js draws by the choice, the root's data-kw and data-kw-strength carry it
+// to the style sheet. A change of what is drawn (not only the strength, which is CSS alone) draws the views again.
+let keywordsDrawn = null;
+function applyKeywords(again = false) {
+  const now = pref("keywords");
+  keywords.setPrefs(now);
+  keywords.applyRoot(rootElement, now);
+  const drawn = JSON.stringify({ ...now, strength: null });
+  if (again && keywordsDrawn !== null && drawn !== keywordsDrawn) render();
+  keywordsDrawn = drawn;
+}
+
+function setKeywords(value) {
+  setPref("keywords", keywords.normalize(value));
+  applyKeywords(true);
+}
+
 function chooseDensity(value) {
   setPref("density", value === "compact" ? "compact" : "standard");
   applyDensity();
@@ -1795,7 +1848,10 @@ export const app = {
   state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
   loadStatus, loadProject, loadChats, loadChat, loadMeta, loadReview, when,
   openSql: (text) => { if (advanced()) { sql.load(text); go("sql"); } },
+  setKinds: (value) => { setPref("kinds", !!value); applyKinds(); }, kinds: () => pref("kinds"),
+  setKindIcons: (value) => { setPref("kindIcons", value === "bold" ? "bold" : "normal"); applyKinds(); },
   setSyntax: (value) => { setPref("syntax", !!value); applySyntax(true); }, syntax: () => pref("syntax"),
+  keywords: () => pref("keywords"), setKeywords,
   advanced, sqlFree, setAdvanced: (value) => { setPref("advanced", !!value); applyAdvanced(); },
   go, fail, render, paintShell, paintTitle, schedule,
   chooseMode, chooseTheme, chooseDensity, stopAll: stopEverything,
@@ -1850,6 +1906,9 @@ function wire() {
     if (e.key !== UI_KEY && e.key !== null) return;
     applyDensity();
     applySyntax(true);
+    applyKeywords(true);
+    settings.syncKeywords();
+    applyKinds();
     applyAdvanced();
     tabsElsewhere();
   });
@@ -1891,11 +1950,14 @@ async function start() {
   for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
   jobs.init(app);  // the 작업 chip of every page
   account.init(app);  // the offer of an earlier askdb's places, the account folder, the settings backup
+  width.init(app);  // 본문 너비 (layout.css)
+  $("sb-jobs").after(semantic.indicator(app));  // AI 검색 색인 중 N%, only while it runs
   resetProject();
   advancedDrawn = advanced();
   stowAdvanced();
   applyMode();
   applyTheme();
+  applyKeywords();
   wire();
   placeExplorer();
   try {

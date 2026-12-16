@@ -1,5 +1,6 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
 import * as models from "./models.js";
+import * as width from "./width.js";
 import { netCard } from "./netsettings.js";
 import { connectionsCard, chatCard } from "./connections.js";
 import { shareCard } from "./sharesettings.js";
@@ -9,6 +10,7 @@ import { pictureCard, bind as bindPictures } from "./imgread.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
+import * as keywords from "./keywords.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
   summary, switchControl, toast, viewhead, when } from "./ui.js";
 
@@ -50,14 +52,14 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
   ["answers", "답변", "답 방식, 시간 제한, 근거 표시처럼 답에 관한 설정입니다."],
-  ["search", "검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다."],
+  ["search", "의미 검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다. 색인이 있으면 단어가 달라도 뜻이 비슷한 조각을 함께 찾습니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
   ["share", "공유", "위키 노트를 이 PC가 여는 링크로 보냅니다. 꺼져 있으면 아무것도 열지 않습니다."],
-  ["screen", "화면", "테마, 화면 모드, 줄 간격, 고급 기능 표시는 이 계정의 설정 폴더(ui.json)에 저장되어 주소나 포트, 창이 바뀌어도 그대로입니다."],
+  ["screen", "화면", "테마, 화면 모드, 줄 간격, 이름 색 구분, 키워드 색, 고급 기능 표시는 이 계정의 설정 폴더(ui.json)에 저장되어 주소나 포트, 창이 바뀌어도 그대로입니다."],
   ["project", "이 프로젝트", ""],
   ["tools", "OpenCode에서 직접 쓰기 (선택)", "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 쓰세요."]];
 const secs = {};
@@ -94,6 +96,7 @@ export function init(given) {
   pictures = pictureCard(app, secs.pictures.card);
   app.openNetworkSettings = () => open("network");
   app.openShareSettings = () => open("share");
+  app.openSemanticSettings = () => open("search");
   storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
   const accountEl = h("div", { class: "card set-card", "data-key": "acct-card" });
   secs.storage.el.append(accountEl);
@@ -1373,7 +1376,7 @@ async function save() {
 // --- tools, screen, project ---------------------------------------------------------------------
 
 // One setting as a row: its name and a sentence on the left, the segment on the right.
-const CHOICE = { "mode-setting": "mode", theme: "theme", density: "density" };
+const CHOICE = { "mode-setting": "mode", theme: "theme", density: "density", kinds: "kinds", kindIcons: "kindIcons" };
 const segment = (name, label, options, checked, onchange, help) => h("div", { class: "set-row", role: "radiogroup",
   "aria-labelledby": `set-${name}-label` },
 h("div", { class: "set-label" }, h("span", { class: "label", id: `set-${name}-label` }, label), help && h("p", { class: "help" }, help)),
@@ -1392,6 +1395,60 @@ function paintTools() {
 
 let advancedSwitch = null;
 let syntaxSwitch = null;
+
+// 중요 키워드 색 강조: the choice (app.js keeps it), its controls and a sample drawn by keywords.decorate.
+const KW_MODES = [["off", "끄기"], ["model", "모델 표시만"], ["auto", "자동 + 모델 표시"]];
+const KW_STRENGTHS = [["low", "낮음"], ["normal", "보통"], ["high", "높음"]];
+const KW_SAMPLE = "결론: 3분기 매출은 {{n:12.5%}} 늘었지만 {{k:반품}} 1,240건은 {{w:근거 확인 필요}}합니다. {{t:orders}} 테이블의 KPI 기준입니다.";
+const KW_HELP = "답과 위키 글에서 수치, 경고, 결론 같은 중요한 말에 색을 입히며, 복사되는 글자는 그대로입니다.";
+let kw = null;  // {row, sample, kinds: {n,w,d,t: switch}, cells: switch}
+
+function keywordRow() {
+  const now = app.keywords();
+  const choose = (change) => {
+    const next = { ...app.keywords(), ...change(app.keywords()) };
+    app.setKeywords(next);
+    syncKeywords();
+  };
+  const kinds = Object.fromEntries(keywords.TOGGLED.map((kind) => [kind, switchControl({ label: keywords.KIND_WORDS[kind],
+    checked: now.kinds[kind], key: `kw-kind-${kind}`,
+    onchange: (next) => choose((prefs) => ({ kinds: { ...prefs.kinds, [kind]: next } })) })]));
+  const cells = switchControl({ label: "표 셀에도 자동 표시", checked: now.cells, key: "kw-cells", describedby: "kw-cells-help",
+    onchange: (next) => choose(() => ({ cells: next })) });
+  const sample = h("p", { class: "kw-sample", "data-key": "kw-sample", "aria-label": "미리 보기" });
+  const row = h("div", { class: "set-kw" },
+    segment("kw-mode", "중요 키워드 색 강조", KW_MODES, now.mode, (mode) => choose(() => ({ mode })), KW_HELP),
+    segment("kw-strength", "강조 강도", KW_STRENGTHS, now.strength, (strength) => choose(() => ({ strength }))),
+    h("div", { class: "set-row", role: "group", "aria-label": "강조할 종류" },
+      h("div", { class: "set-label" }, h("span", { class: "label" }, "강조할 종류"),
+        h("p", { class: "help" }, "핵심어는 켜 둔 동안 늘 표시합니다.")),
+      h("div", { class: "kw-kinds" }, Object.values(kinds))),
+    h("div", { class: "set-row" }, cells,
+      h("p", { class: "help", id: "kw-cells-help" }, "끄면 표 칸에는 모델이 표시한 말만 색이 입혀집니다.")),
+    sample);
+  kw = { row, sample, kinds, cells };
+  syncKeywords();
+  return row;
+}
+
+// The controls and the sample as the choice is now (also after another window changed it).
+export function syncKeywords() {
+  if (!kw) return;
+  const now = app.keywords();
+  const off = now.mode === "off";
+  for (const radio of kw.row.querySelectorAll("input[type=radio]")) {
+    radio.checked = radio.value === (radio.name === "kw-mode" ? now.mode : now.strength);
+    if (radio.name === "kw-strength") radio.disabled = off;
+  }
+  for (const [kind, control] of Object.entries(kw.kinds)) {
+    control.setChecked(now.kinds[kind]);
+    control.disabled = off;
+  }
+  kw.cells.setChecked(now.cells);
+  kw.cells.disabled = now.mode !== "auto";
+  kw.sample.replaceChildren(...[keywords.decorate(KW_SAMPLE)].flat());
+}
+
 // Also here: the sidebar's own line is not on a phone, nor on a folded sidebar.
 let versionLine = null;
 
@@ -1410,13 +1467,20 @@ function buildScreen() {
   versionLine = h("p", { class: "help num" });
   paintVersion();
   const notices = btn("오픈 소스 라이선스", () => openNotices().catch(app.fail), { kind: "quiet small", attrs: { "data-key": "notices" } });
-  // The density radios (data-choice=density) are wired by app.js, like the theme and mode ones.
+  // The density radios change it through app.chooseDensity; app.js keeps every data-choice=density radio checked.
   fill(screen,
     segment("theme", "테마", [["auto", "시스템"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)),
     segment("mode-setting", "화면 모드", [["auto", "자동"], ["desktop", "데스크톱"], ["app", "앱"]], "auto",
       (value) => app.chooseMode(value), "자동은 창 너비에 맞춥니다."),
-    segment("density", "밀도", [["standard", "보통"], ["compact", "촘촘하게"]], "standard",
-      () => {}, "촘촘하게는 한 화면에 더 많은 줄을 보여 줍니다."),
+    segment("density", "밀도", [["standard", "보통"], ["compact", "촘촘하게"]], app.choices().density || "standard",
+      (value) => app.chooseDensity(value), "촘촘하게는 데스크톱 화면에서 한 화면에 더 많은 줄을 보여 줍니다."),
+    ...width.settingRows(segment, switchControl),
+    segment("kinds", "이름 색 구분", [["on", "켜기"], ["off", "끄기"]], app.kinds() ? "on" : "off",
+      (value) => app.setKinds(value === "on"),
+      "폴더, 노트, 대화, 자료의 이름을 종류마다 다른 색으로 보여 줍니다. 끄면 한 가지 색이 되며, 종류는 아이콘과 글자 굵기로도 구분됩니다."),
+    segment("kindIcons", "아이콘 크기/굵기", [["normal", "보통"], ["bold", "크고 굵게"]], app.pref("kindIcons"),
+      (value) => app.setKindIcons(value), "목록 앞의 종류 아이콘을 키우고 선을 굵게 합니다."),
+    keywordRow(),
     h("div", { class: "set-row set-advanced" }, syntaxSwitch,
       h("p", { class: "help", id: "syntax-help" },
         "코드, SQL, 파일 미리보기에 문법 색을 입힙니다. 끄면 모두 한 가지 색으로 보이며, 복사되는 글자는 같습니다.")),
@@ -1448,8 +1512,12 @@ function paintLimits() {
 
 function syncChoices() {
   const { mode, theme, density } = app.choices();
-  const now = { theme, "mode-setting": mode, density: density || "standard" };
-  for (const radio of screen.querySelectorAll("input[type=radio]")) radio.checked = radio.value === now[radio.name];
+  const now = { theme, "mode-setting": mode, density: density || "standard", ...width.choices(),
+    kinds: app.kinds() ? "on" : "off", kindIcons: app.pref("kindIcons") };
+  for (const radio of screen.querySelectorAll("input[type=radio]")) {
+    if (Object.hasOwn(now, radio.name)) radio.checked = radio.value === now[radio.name];
+  }
+  syncKeywords();
 }
 
 function paintProject() {

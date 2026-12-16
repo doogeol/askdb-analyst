@@ -183,3 +183,16 @@ def test_the_data_map_masks_userinfo_and_assigned_secrets():
     for secret in ("hunter2pw", "abc123secret", "wJalrXUtnFEMI"):
         assert secret not in out
     assert "agents.tables token_count INTEGER" in out and "password_hash VARCHAR" in out and "db.local" in out
+
+
+def test_another_pc_cannot_move_browse_or_pick_this_pcs_folders(tmp_path):
+    """0.8.6: the data folder, its move and backups, the folder browser and the system pickers are this PC's."""
+    app = web.create_app(tmp_path / "ws", PORT, TOKEN, lan=gate())
+    with TestClient(app, base_url=LAN) as c:
+        enter(c)
+        for method, path in (("put", "/api/data"), ("post", "/api/data/browse"), ("post", "/api/data/check"),
+                             ("post", "/api/data/move"), ("put", "/api/data/backup"), ("post", "/api/pick"),
+                             ("post", "/api/pick/list"), ("post", "/api/pick/reveal")):
+            reply = getattr(c, method)(path, json={}, headers={"Origin": LAN})
+            assert reply.status_code == 403 and reply.json()["code"] == "from_here_only", path
+        assert c.get("/api/data").status_code == 200, "reading where the data is stays open"

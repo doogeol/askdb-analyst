@@ -8,6 +8,7 @@ import * as tables from "./wikitable.js";
 import { docNotice, linkKey } from "./wikiview.js";
 import { folderLabel, SYSTEM } from "./wikitree.js";
 import { htmlToMarkdown, isProse, indented, INDENT } from "./wikimd.js";
+import { KIND_WORDS, MAX_MARK_TEXT, strip as unmarked } from "./keywords.js";
 
 // ================================================================================================
 // Core: apply(op), history, IME. Nothing below this section writes to the textarea except through it.
@@ -490,6 +491,59 @@ export function createEditor(opts) {
     if (outer) change(s - n, mark + sel + mark, sel, [s - n, e - n]);
     else if (inner) change(s, sel, sel.slice(n, -n), [s, e - 2 * n]);
     else change(s, sel, mark + sel + mark, s === e ? [s + n, s + n] : [s + n, e + n]);
+  }
+
+  // 중요 표시 (keywords.js): the selection as `{{k:…}}`, the markers kept as text. The same kind again takes the mark
+  // off, another kind changes it. A mark holds one line of at most 60 characters with no backtick and no brace.
+  const MARKED = /^\{\{([a-z]):([^{}\n`]*)\}\}$/;
+  function markAround() {
+    const v = box.value, [s, e] = here();
+    const inner = MARKED.exec(v.slice(s, e));
+    if (inner) return { from: s, to: e, kind: inner[1], words: inner[2] };
+    const outer = s >= 4 && v.slice(s - 4, s - 2) === "{{" && /^[a-z]$/.test(v[s - 2]) && v[s - 1] === ":" && v.startsWith("}}", e)
+      && !/[{}\n`]/.test(v.slice(s, e));
+    return outer ? { from: s - 4, to: e + 2, kind: v[s - 2], words: v.slice(s, e) } : null;
+  }
+
+  function markKeyword(kind) {
+    const v = box.value, [s, e] = here();
+    const found = markAround();
+    if (found) {
+      const whole = v.slice(found.from, found.to);
+      if (found.kind === kind) change(found.from, whole, found.words, [found.from, found.from + found.words.length]);
+      else change(found.from + 2, found.kind, kind, [s, e]);
+      return;
+    }
+    const sel = v.slice(s, e), words = sel.trim();
+    if (!words) { toast("표시할 글자를 먼저 고르세요."); return; }
+    if (/[\n`{}]/.test(words) || words.length > MAX_MARK_TEXT) {
+      toast(`중요 표시는 한 줄 안의 ${MAX_MARK_TEXT}자 이하에만 쓸 수 있고, \`, {, } 는 넣을 수 없습니다.`, { ms: 6000 });
+      return;
+    }
+    const at = s + sel.indexOf(words), ins = `{{${kind}:${words}}}`;
+    change(at, words, ins, [at + 4, at + 4 + words.length]);
+  }
+
+  function clearKeywords() {
+    const v = box.value, [s, e] = here();
+    const found = markAround();
+    if (found) {
+      change(found.from, v.slice(found.from, found.to), found.words, [found.from, found.from + found.words.length]);
+      return;
+    }
+    const sel = v.slice(s, e), plain = unmarked(sel);
+    if (plain === sel) { toast(sel ? "고른 글자에 중요 표시가 없습니다." : "지울 중요 표시를 먼저 고르세요."); return; }
+    change(s, sel, plain, [s, s + plain.length]);
+  }
+
+  function keywordMenu(anchor) {
+    const run = (work) => () => { work(); box.focus({ preventScroll: true }); };
+    openMenu(anchor, [
+      ...["k", "n", "w", "d", "t"].map((kind) => ({ label: KIND_WORDS[kind], key: `wk-kw-${kind}`,
+        hint: kind === "k" ? `${MOD}+Shift+K` : undefined, onSelect: run(() => markKeyword(kind)) })),
+      "sep",
+      { label: "표시 지우기", key: "wk-kw-clear", onSelect: run(clearKeywords) },
+    ]);
   }
 
   function codeBlock() {
@@ -1125,10 +1179,11 @@ export function createEditor(opts) {
     if (mod && !e.altKey) {
       // `stop` also keeps Ctrl+B from reaching the sidebar toggle of the app
       const run = e.shiftKey
-        ? { Digit7: () => setList("ol"), Digit8: () => setList("ul"), Digit9: () => setList("task"), KeyZ: () => core.redo() }
+        ? { Digit7: () => setList("ol"), Digit8: () => setList("ul"), Digit9: () => setList("task"), KeyZ: () => core.redo(),
+          KeyK: () => markKeyword("k") }
         : { KeyB: () => wrap("**"), KeyI: () => wrap("*"), KeyK: link, KeyZ: () => core.undo(), KeyY: () => core.redo() };
       // in a cell the line tools do nothing (the key is still kept from the browser)
-      if (run[e.code]) { stop(); if (!(scope() === "cell" && e.shiftKey && e.code !== "KeyZ")) run[e.code](); }
+      if (run[e.code]) { stop(); if (!(scope() === "cell" && e.shiftKey && e.code !== "KeyZ" && e.code !== "KeyK")) run[e.code](); }
       return;
     }
     if (mod && e.altKey && !e.shiftKey) {
@@ -1170,6 +1225,7 @@ export function createEditor(opts) {
     tool("italic", "기울임", "italic", () => wrap("*"), { keys: `${MOD}+I`, pressed: () => on("*") }),
     tool("strike", "취소선", "strike", () => wrap("~~"), { pressed: () => on("~~") }),
     tool("code", "코드", "code", () => wrap("`"), { pressed: () => on("`") }),
+    tool("keyword", "중요 표시", null, (e) => keywordMenu(e.currentTarget), { menu: true, text: "A", keys: `${MOD}+Shift+K` }),
     "sep",
     tool("ul", "글머리 목록", "list", () => setList("ul"), { keys: `${MOD}+Shift+8`, pressed: () => kindHere() === "ul" }),
     tool("ol", "번호 목록", "list-ol", () => setList("ol"), { keys: `${MOD}+Shift+7`, pressed: () => kindHere() === "ol" }),
@@ -1204,7 +1260,7 @@ export function createEditor(opts) {
   }
 
   // Which tools work where (design wiki blocks 2.2): with no window open only the history; a cell has no line tools.
-  const ALLOWED = { none: ["undo", "redo"], cell: ["bold", "italic", "strike", "code", "link", "image", "table", "undo", "redo"] };
+  const ALLOWED = { none: ["undo", "redo"], cell: ["bold", "italic", "strike", "code", "keyword", "link", "image", "table", "undo", "redo"] };
   const allowed = (key) => ALLOWED[scope()]?.includes(key) ?? true;
 
   function paintTools() {
@@ -1238,7 +1294,7 @@ export function createEditor(opts) {
       }
       const tip = item.keys ? `${item.label} (${item.keys})` : item.label;
       const button = item.menu
-        ? btn("", (e) => { const target = { currentTarget: e.currentTarget }; core.later(() => use(item, target)); }, { kind: "quiet small wk-tbtn", glyph: item.glyph, menu: true,
+        ? btn(item.text || "", (e) => { const target = { currentTarget: e.currentTarget }; core.later(() => use(item, target)); }, { kind: "quiet small wk-tbtn", glyph: item.glyph, menu: true,
           attrs: { "aria-label": item.label, "data-tip": tip, "data-key": `wk-tool ${item.key}`, tabindex: "-1" } })
         : btn(null, (e) => { const target = { currentTarget: e.currentTarget }; core.later(() => use(item, target)); }, { kind: "quiet iconbtn small wk-tbtn", glyph: item.glyph,
           attrs: { "aria-label": item.label, "data-tip": tip, "data-key": `wk-tool ${item.key}`, tabindex: "-1",
@@ -1263,7 +1319,7 @@ export function createEditor(opts) {
       check: !!item.pressed, checked: !!item.pressed?.(), disabled: !allowed(item.key),
       onSelect: () => core.later(() => {
         use(item, { currentTarget: anchor });
-        if ((!staged || placed) && !["heading", "image", "diagram", "table"].includes(item.key)) box.focus({ preventScroll: true });
+        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table"].includes(item.key)) box.focus({ preventScroll: true });
       }),
     })));
   }
@@ -1464,6 +1520,7 @@ export function createEditor(opts) {
 
   const cmd = {
     bold: () => wrap("**"), italic: () => wrap("*"), strike: () => wrap("~~"), mark: () => wrap("=="), code: () => wrap("`"),
+    keyword: markKeyword, unkeyword: clearKeywords,
     marked: (mark) => on(mark), heading: setHeading, list: setList, quote: setQuote,
     link: link, weblink: webLink, image: () => picker.click(), codeblock: codeBlock, diagram: (kind) => diagram(kind),
     rule: () => putBlock("---"), callout, date: () => opts.date?.(), put: putBlock,

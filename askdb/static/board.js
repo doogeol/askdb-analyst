@@ -4,6 +4,7 @@ import { h, fill, btn, icon, openMenu, openDialog, confirmDialog, iconButton, to
   dataTable, errorCallout, skeleton, downloadFrom } from "./ui.js";
 import { timeText } from "./basis.js";
 import * as reports from "./reports.js";
+import * as keywords from "./keywords.js";
 
 const AGAIN = 3000;  // ms before a refresh that a sync put off is asked for again
 
@@ -185,7 +186,7 @@ function body(card) {
     const value = card.number.value;
     return h("p", { class: "board-number" },
       h("strong", null, typeof value === "number" ? value.toLocaleString("ko-KR") : String(value ?? "-")),
-      h("span", null, card.number.label));
+      h("span", null, keywords.decorate(card.number.label ?? "")));  // a label in words: marks like an answer's
   }
   if (card.view === "chart" && card.chart) {
     const box = h("figure", { class: "chart" });
@@ -211,8 +212,10 @@ function cardNode(card, index) {
   const times = card.state === "pending" ? ""
     : [`자료 기준 ${card.synced_at ? timeText(card.synced_at) : "알 수 없음"}`,
       card.ran_at && `계산 ${timeText(card.ran_at)}`].filter(Boolean).join(" · ");
-  return h("article", { class: `card board-card w${card.w === 2 ? 2 : 1}`, "aria-label": card.title },
-    h("header", null, h("h2", { title: card.question }, card.title), more),
+  // A heading and its names carry no marks (markdown.js "plain"): the words alone.
+  const title = keywords.strip(card.title);
+  return h("article", { class: `card board-card w${card.w === 2 ? 2 : 1}`, "aria-label": title },
+    h("header", null, h("h2", { title: keywords.strip(card.question) }, title), more),
     body(card),
     times && h("p", { class: "board-times" }, times));
 }

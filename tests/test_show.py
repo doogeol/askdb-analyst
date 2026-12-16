@@ -491,6 +491,7 @@ def asked(c, fake_cli, body: dict, wait: bool = True) -> tuple[dict, str]:
     cid = send(c, f"{API}/chats", {"type": "chat", "parent": None}).json()["node"]["id"]
     chat = f"{API}/chats/{cid}"
     before = len(fake_cli.runs())
+    body = {"keywords": "off", **body}  # the keyword note (test_keywords_server) is off: these goldens are its "off"
     assert send(c, f"{chat}/ask", body).status_code == 202
     for _ in range(600):
         shown = c.get(chat).json()

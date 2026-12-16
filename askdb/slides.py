@@ -15,7 +15,7 @@ import math
 import re
 import unicodedata
 
-from . import cite, md
+from . import cite, keywords, md
 
 MAX_SLIDES = 40
 MAX_BULLETS = 7
@@ -474,10 +474,14 @@ def _font(font, size=None, color=None, bold=None, italic=None, name=FONT):
     ea.set("typeface", FONT)
 
 
-def _runs(paragraph, text: str, size: float, color: str = INK, bold: bool = False, markdown: bool = True):
+def _runs(paragraph, text: str, size: float, color: str = INK, bold: bool = False, markdown: bool = True,
+          marks: bool = True):
+    """`marks`: a model mark `{{k:…}}` is a run in its kind's colour (keywords.COLOURS), bold; titles pass
+    False and keep the words in their own colour, as headings do on the screen."""
     runs = md.inline(text) if markdown else [{"text": text, "bold": False, "italic": False,
                                               "code": False, "strike": False}]
     for item in runs:
+        kind = item.get("kw") if marks else None
         for i, piece in enumerate(_clean(item["text"]).split("\n")):
             if i:
                 paragraph.add_line_break()
@@ -485,8 +489,8 @@ def _runs(paragraph, text: str, size: float, color: str = INK, bold: bool = Fals
                 continue
             run = paragraph.add_run()
             run.text = piece
-            _font(run.font, size, color, bold or item["bold"], item["italic"],
-                  MONO if item["code"] else FONT)
+            _font(run.font, size, keywords.COLOURS[kind] if kind else color, bold or item["bold"] or bool(kind),
+                  item["italic"], MONO if item["code"] else FONT)
             if item["strike"]:
                 run.font._rPr.set("strike", "sngStrike")
 
@@ -527,7 +531,7 @@ def _title_slide(shapes, model: dict):
     title = model.get("title", "")
     height = max(.8, _line_count(md.plain(title), 40, BODY_W) * 40 * 1.2 / 72 + .1)
     _rectangle(shapes, BODY_X, 2.35, 1.2, .05, ACCENT)
-    _runs(_textbox(shapes, BODY_X, 2.6, BODY_W, height).paragraphs[0], title, 40, bold=True)
+    _runs(_textbox(shapes, BODY_X, 2.6, BODY_W, height).paragraphs[0], title, 40, bold=True, marks=False)
     if model.get("subtitle"):
         top = min(2.6 + height + .2, 6.3)
         _runs(_textbox(shapes, BODY_X, top, BODY_W, 7.2 - top).paragraphs[0], model["subtitle"], 18, MUTED)
@@ -536,7 +540,8 @@ def _title_slide(shapes, model: dict):
 def _content_slide(shapes, model: dict, project_id: str, number: int):
     from pptx.enum.text import PP_ALIGN
 
-    _runs(_textbox(shapes, BODY_X, .45, BODY_W, .9).paragraphs[0], model.get("title", ""), 28, bold=True)
+    _runs(_textbox(shapes, BODY_X, .45, BODY_W, .9).paragraphs[0], model.get("title", ""), 28, bold=True,
+          marks=False)
     _rectangle(shapes, BODY_X, 1.42, 1.2, .05, ACCENT)
     _body(shapes, model.get("blocks") or [])
     _runs(_textbox(shapes, BODY_X, 7.0, 8, .3).paragraphs[0], f"askdb · {_cut(project_id, 60)}", 10, MUTED,

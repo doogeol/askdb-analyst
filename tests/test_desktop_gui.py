@@ -20,7 +20,7 @@ def test_the_window_does_what_the_browser_does(tmp_path):
     env = {**os.environ, "HOME": str(tmp_path / "home"), "CFFIXED_USER_HOME": str(tmp_path / "home"),
            "ASKDB_CONFIG_DIR": str(tmp_path / "cfg"), "ASKDB_DATA_DIR": str(tmp_path / "ws"), "PYTHONPATH": str(ROOT)}
     done = subprocess.run([sys.executable, str(ROOT / "tests" / "desktop_gui_script.py"), str(tmp_path / "out")],
-                          capture_output=True, text=True, env=env, timeout=240)
+                          capture_output=True, text=True, encoding="utf-8", env=env, timeout=240)
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     assert "error" not in seen, seen["error"]
     assert seen["page"]["url"].startswith("http://127.0.0.1:") and "ticket" not in seen["page"]["url"]

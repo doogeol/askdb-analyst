@@ -1,0 +1,48 @@
+/* 본문 너비 (설정 › 화면, the 너비 button, Ctrl+Shift+.): loaded last, so these win over the sheets before it at equal
+   specificity. The existing rules already read --read (the chat column), --measure (prose line length) and the wiki's
+   --wk-pad; this file only sets those per preset and points the fixed 960 px page columns at --column-max.
+   layout.js puts data-width / data-measure / data-wkinfo on the root before the first paint, width.js afterwards.
+   Screen only: print keeps the A4 rules of app.css. */
+@media screen{
+
+/* --- presets ----------------------------------------------------------------------------------------------------
+   --read        the chat column (thread, composer, banner); 9999px means "no cap": min(--read, 100% - 2 gutters)
+   --measure     paragraphs, lists, quotes and headings of chat and wiki prose (tables, code, pictures never)
+   --column-max  page columns of 자료, 기준, 평가, 대시보드, 비교 (설정 keeps its own 720 px form column)
+   --wl-page     the wiki page column; 100cqw (the page's own width) leaves only the gutter */
+:root{--wl-gut:clamp(12px,2vw,40px)}
+:root,:root[data-width=fit]{--read:9999px;--measure:none;--column-max:none;--wl-page:100cqw}
+:root[data-width=wide]{--read:1500px;--measure:none;--column-max:1500px;--wl-page:1500px}
+:root[data-width=normal]{--read:1100px;--measure:56em;--column-max:1200px;--wl-page:1100px}
+:root[data-width=narrow]{--read:680px;--measure:42em;--column-max:960px;--wl-page:720px}
+/* 글줄 길이 제한: only where the preset sets no measure of its own */
+:root[data-measure=on]:is([data-width=fit],[data-width=wide]){--measure:100ch}
+
+/* --- 대화 ------------------------------------------------------------------------------------------------------- */
+:root[data-width] :is(.thread,.composer){--gutter:var(--wl-gut)}
+:root[data-width][data-view=ask] #banner{--gutter:var(--wl-gut)}
+/* the answer's pictures, video and app frames never pass the column */
+:root[data-width] :is(.answer,.md) :is(img,video,iframe){max-width:100%}
+
+/* --- 위키 ------------------------------------------------------------------------------------------------------- */
+/* head, text, editor, preview and foot share --wk-pad, so 읽기 / 편집 / 나란히 keep one left edge and one width */
+:root[data-width] .wk-page{--wk-gut:var(--wl-gut);--wk-pad:max(var(--wk-gut),calc((100cqw - var(--wl-page)) / 2))}
+:root[data-width] .wk-page.editing.split{--wk-pad:var(--wk-gut)}  /* two panes take the whole pane, as before */
+:root[data-width] .wk-prose .md :is(img,video,iframe){max-width:100%}
+/* the docked 개요 pane put away with the head's 개요 패널 button; the button shows only while the pane is docked */
+:root[data-wkinfo=off] .wk-main[data-info=docked]>.wk-info{display:none}
+:root:not(:has(.wk-main[data-info=docked])) .vh-wkinfo{display:none}
+.vh-wkinfo .icon{scale:-1 1}
+.vh-wkinfo[aria-pressed=true]{color:var(--accent-ink)}
+
+/* --- page views ------------------------------------------------------------------------------------------------- */
+.column{max-width:var(--column-max)}
+#banner>*{max-width:var(--column-max)}
+.column.src-page{max-width:var(--column-max)}
+.dv-scroll>*{max-width:var(--column-max)}
+.trust-main{max-width:var(--column-max)}
+:root:not([data-width=narrow]) .board-column.column{max-width:var(--column-max)}
+
+/* --- the 너비 button: on a phone the column is the screen already ------------------------------------------------ */
+@media (max-width:599px){.vh-width{display:none}}
+}

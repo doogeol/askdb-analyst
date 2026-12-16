@@ -34,6 +34,7 @@ import duckdb
 
 from . import scoped, timing
 from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, direct, extract, netconf, osdep, shellfind, textmode, vault, winshim
+from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
@@ -96,7 +97,8 @@ def defaults() -> dict:
     return {"version": 2, "backend": None, "connections": {}, "features": connections.check_features({}), "runs": connections.check_runs(None),
             "legacy_connection": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "semantic": True, "wiki": {"me": ""}, "image_models": {},
+            "proofs": [], "cite": True, "followups": True, "semantic": True, "semantic_auto": "sync",
+            "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
             "answer_limit": None}
 
@@ -163,6 +165,33 @@ def check_semantic(value) -> bool:
     if isinstance(value, bool):
         return value
     raise ValueError("의미 검색 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
+
+
+SEMANTIC_AUTO = ("sync", "idle", "off")  # 의미 검색 자동 업데이트: 동기화 직후 · 유휴일 때만 · 끔
+
+
+def check_semantic_auto(value) -> str:
+    if value in SEMANTIC_AUTO:
+        return value
+    raise ValueError("자동 업데이트는 sync(동기화 직후), idle(유휴일 때만), off(끔) 중 하나여야 합니다.")
+
+
+def check_semantic_device(value) -> str:
+    from . import embed_device
+
+    return embed_device.check_mode(value)
+
+
+def check_semantic_threads(value) -> int:
+    from . import embed_device
+
+    return embed_device.check_threads(value)
+
+
+def check_semantic_memory(value) -> int:
+    from . import embed_device
+
+    return embed_device.check_memory(value)
 
 
 def check_followups(value) -> bool:
@@ -237,6 +266,10 @@ def validate(data: dict) -> dict:
     out["cite"] = check_cite(data.get("cite", True))
     out["followups"] = check_followups(data.get("followups", True))
     out["semantic"] = check_semantic(data.get("semantic", True))
+    out["semantic_auto"] = check_semantic_auto(data.get("semantic_auto", "sync"))
+    out["semantic_device"] = check_semantic_device(data.get("semantic_device", "auto"))
+    out["semantic_threads"] = check_semantic_threads(data.get("semantic_threads", 0))
+    out["semantic_memory_mb"] = check_semantic_memory(data.get("semantic_memory_mb", 2048))
     out["wiki"] = check_wiki(data.get("wiki", {}))
     out["image_models"] = check_image_models(data.get("image_models", {}))
     out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))
@@ -292,6 +325,14 @@ def load_settings() -> tuple[dict, str | None]:
         out["followups"] = check_followups(data.get("followups", True))
     with contextlib.suppress(ValueError):
         out["semantic"] = check_semantic(data.get("semantic", True))  # files before 0.8.1 have none: on
+    with contextlib.suppress(ValueError):
+        out["semantic_auto"] = check_semantic_auto(data.get("semantic_auto", "sync"))  # before 0.9: 동기화 직후
+    with contextlib.suppress(ValueError):
+        out["semantic_device"] = check_semantic_device(data.get("semantic_device", "auto"))  # before 계산 장치: 자동
+    with contextlib.suppress(ValueError):
+        out["semantic_threads"] = check_semantic_threads(data.get("semantic_threads", 0))
+    with contextlib.suppress(ValueError):
+        out["semantic_memory_mb"] = check_semantic_memory(data.get("semantic_memory_mb", 2048))
     with contextlib.suppress(ValueError):
         out["wiki"] = check_wiki(data.get("wiki", {}))
     with contextlib.suppress(ValueError):
@@ -395,6 +436,14 @@ def _update_settings(changes: dict) -> None:
         merged["followups"] = changes["followups"]
     if "semantic" in changes:
         merged["semantic"] = changes["semantic"]
+    if "semantic_auto" in changes:
+        merged["semantic_auto"] = changes["semantic_auto"]
+    if "semantic_device" in changes:
+        merged["semantic_device"] = changes["semantic_device"]
+    if "semantic_threads" in changes:
+        merged["semantic_threads"] = changes["semantic_threads"]
+    if "semantic_memory_mb" in changes:
+        merged["semantic_memory_mb"] = changes["semantic_memory_mb"]
     if "wiki" in changes:
         merged["wiki"] = changes["wiki"]
     if "proof_skip" in changes:
@@ -1790,6 +1839,23 @@ NO_IMAGES_UNREAD = ("OpenCode의 모델 정보를 읽지 못해 {model} 모델�
                     "사진을 빼거나 모델 목록을 새로 읽은 뒤 다시 하세요.")
 NO_IMAGES_NO_MODEL = "기본 모델이 무엇인지 알 수 없어 사진을 보내지 않습니다. 모델을 고르거나 사진을 빼세요."
 NO_IMAGES_NO_CONNECTION = "AI 연결이 없어 사진을 보낼 수 없습니다."
+TOO_MANY_HERE = "지금 연결({label})은 사진을 질문 하나에 {limit}장까지 보냅니다. 사진 수를 줄이세요."
+# Pictures one question may carry, by connection; one that is not here takes none (`image_support`).
+# No picture is put on a command line: the API and Claude Code take base64 blocks (request body, stdin),
+# OpenCode and the direct connection take files of the run folder (`--file <path>`, about 2,000
+# characters of paths for 20, under Windows' limits).
+PICTURE_LIMITS = {
+    "claude_api": chat_images.MAX_IMAGES,
+    cli_claude.NAME: chat_images.MAX_IMAGES,
+    cli_opencode.NAME: chat_images.MAX_IMAGES,
+    direct.NAME: chat_images.MAX_IMAGES,  # the model server behind it may take fewer: its error is shown
+}
+
+
+def too_many_pictures(settings: dict, choice: Choice, count: int) -> str | None:
+    """Why `count` pictures are more than the connection of `choice` takes; None when they are not."""
+    limit = PICTURE_LIMITS.get(choice.backend, 0)
+    return None if count <= limit else TOO_MANY_HERE.format(label=labels(choice, settings)[0], limit=limit)
 
 
 def image_scope(settings: dict, backend: str) -> str | None:
@@ -2908,7 +2974,7 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
     seen = last.model_seen and last.model_seen.removeprefix(direct.PROVIDER + "/")  # not the provider askdb added
     run = Run(report=report, queries=queries, model_seen=seen)
     answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite,
-                          web=web_lines(web))
+                          web=web_lines(web), retrieval=getattr(sources, "retrieval", {}))
     if last.budget:
         answer.budget = {"hit": last.budget, "turns": budget[0], "tools": budget[1],
                          "text": BUDGET_NOTE.format(turns=budget[0], tools=budget[1])}

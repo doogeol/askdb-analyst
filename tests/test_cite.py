@@ -94,7 +94,9 @@ def test_the_answer_carries_the_evidence(fake_cli, project):
     on = asyncio.run(backends.ask_cli(project, QUESTION, [], CHOICE, cite=True))
     assert on.cite is True and on.evidence == [
         {"n": 1, "source": "shop", "path": "notes.md", "lines": "1-3",
-         "content": "# 환불 정책\n\n환불 금액은 매출에서 뺍니다."}]
+         "content": "# 환불 정책\n\n환불 금액은 매출에서 뺍니다.", "found": "words",
+         "scores": {"words": on.evidence[0]["scores"]["words"]}}]
+    assert on.retrieval["keyword_runs"] == 1 and on.retrieval["line"].startswith("이 답에서 의미 검색")
     off = asyncio.run(backends.ask_cli(project, QUESTION, [], CHOICE))
     assert off.cite is False and off.evidence == [] and off.sources == on.sources
 

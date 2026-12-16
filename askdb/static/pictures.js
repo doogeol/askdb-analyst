@@ -4,7 +4,13 @@
 import { h, icon, fill, btn, openDialog } from "./ui.js";
 import { find, parseGrid, toMarkdown, isSheet } from "./wikitable.js";
 
-export const MAX_PICTURES = 4, MAX_BYTES = 3_000_000, MAX_SIDE = 2000;
+export const MAX_PICTURES = 20, MAX_BYTES = 3_000_000, MAX_SIDE = 2000;
+export const MAX_QUESTION_BYTES = 20_000_000;  // of all pictures of one question, as the server counts them
+const SHRINK_SIDES = [1600, 1280, 1024, 800];  // the longest side, tried in turn when the sum is over
+export const OVER = `사진이 모두 합쳐 ${MAX_QUESTION_BYTES / 1_000_000}MB를 넘어 보낼 수 없습니다. 사진 수를 줄이거나 작은 사진을 고르세요.`;
+const REDRAWN = `사진은 긴 변 2,000px 이하로 다시 그려 보내고, 모두 합쳐 ${MAX_QUESTION_BYTES / 1_000_000}MB를 넘으면 더 줄입니다. `
+  + "대화에 보관하는 것도 원본이 아니라 보낸 사진입니다. 끌어 놓거나 Alt+←/→ 로 순서를 바꿉니다.";
+const MOVING = "application/x-askdb-picture";  // not "Files": the drop overlay leaves it alone
 export const KINDS = ["image/png", "image/jpeg", "image/webp"];
 export const isPicture = (file) => KINDS.includes(file.type);
 const NOTICE = "사진은 화면에 보이는 그대로 AI에게 전송됩니다. 사진 속 비밀번호·개인정보는 가릴 수 없으니 보내기 전에 확인하세요. "
@@ -22,29 +28,70 @@ export const dataUrl = (blob) => new Promise((done, fail) => {
   reader.readAsDataURL(blob);
 });
 
-// A picture file drawn again: {url, data (base64), width, height}. PNG as it is read best; a photo that does not fit
+async function made(blob, width, height) {
+  const url = await dataUrl(blob);
+  return { url, data: url.slice(url.indexOf(",") + 1), width, height, bytes: blob.size };
+}
+
+function drawn(bitmap, scale) {
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = h("canvas", { width, height });
+  const paint = canvas.getContext("2d");
+  paint.drawImage(bitmap, 0, 0, width, height);
+  return { canvas, paint, width, height };
+}
+
+function jpeg({ canvas, paint, width, height }, quality) {
+  paint.globalCompositeOperation = "destination-over";  // JPEG has no transparency
+  paint.fillStyle = "#fff";
+  paint.fillRect(0, 0, width, height);
+  return encoded(canvas, "image/jpeg", quality);
+}
+
+// `source` again with its longest side at most `side`: JPEG, or PNG where that is no larger (screenshots).
+async function reencode(source, side) {
+  const bitmap = await createImageBitmap(source);
+  try {
+    const picture = drawn(bitmap, Math.min(1, side / Math.max(bitmap.width, bitmap.height)));
+    const png = source.type === "image/jpeg" ? null : await encoded(picture.canvas, "image/png");
+    const photo = await jpeg(picture, 0.85);
+    const blob = png && (!photo || png.size <= photo.size) ? png : photo;
+    return blob && made(blob, picture.width, picture.height);
+  } finally {
+    bitmap.close();
+  }
+}
+
+export const size = (items) => items.reduce((sum, item) => sum + (item.bytes || 0), 0);
+
+// Makes the pictures fit one question, the largest first, each drawn again from the file that was picked
+// (`item.source`). `progress(n, of)` before each. False when they still do not fit; none is ever dropped.
+export async function fit(items, progress) {
+  for (const side of SHRINK_SIDES) {
+    if (size(items) <= MAX_QUESTION_BYTES) return true;
+    const share = MAX_QUESTION_BYTES / items.length;
+    const big = items.filter((item) => item.bytes > share).sort((a, b) => b.bytes - a.bytes);
+    for (let n = 0; n < big.length && size(items) > MAX_QUESTION_BYTES; n += 1) {
+      progress(n + 1, big.length);
+      const smaller = await reencode(big[n].source, side).catch(() => null);
+      if (smaller && smaller.bytes < big[n].bytes) Object.assign(big[n], smaller);
+    }
+  }
+  return size(items) <= MAX_QUESTION_BYTES;
+}
+
+// A picture file drawn again: {url, data (base64), width, height, bytes, source}. PNG as it is read best; a photo that does not fit
 // becomes JPEG on white, then smaller. Throws for what the browser cannot read.
 export async function prepare(file) {
   const bitmap = await createImageBitmap(file);
   try {
     let scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
     for (let round = 0; round < 8; round += 1, scale *= 0.75) {
-      const width = Math.max(1, Math.round(bitmap.width * scale));
-      const height = Math.max(1, Math.round(bitmap.height * scale));
-      const canvas = h("canvas", { width, height });
-      const paint = canvas.getContext("2d");
-      paint.drawImage(bitmap, 0, 0, width, height);
-      let blob = await encoded(canvas, "image/png");
-      if (!blob || blob.size > MAX_BYTES) {
-        paint.globalCompositeOperation = "destination-over";  // JPEG has no transparency
-        paint.fillStyle = "#fff";
-        paint.fillRect(0, 0, width, height);
-        blob = await encoded(canvas, "image/jpeg", 0.9);
-      }
-      if (blob && blob.size <= MAX_BYTES) {
-        const url = await dataUrl(blob);
-        return { url, data: url.slice(url.indexOf(",") + 1), width, height };
-      }
+      const picture = drawn(bitmap, scale);
+      let blob = await encoded(picture.canvas, "image/png");
+      if (!blob || blob.size > MAX_BYTES) blob = await jpeg(picture, 0.9);
+      if (blob && blob.size <= MAX_BYTES) return { ...await made(blob, picture.width, picture.height), source: file };
     }
     throw new Error("사진이 너무 큽니다");
   } finally {
@@ -88,22 +135,40 @@ const enlarge = (url, label) => {
     footer: btn("닫기", () => dialog.close()) });
 };
 
-// `list`: [{key, state: "reading"|"ready"|"refused", url, note}]; `support`: what /image-support said, or null while it
-// is asked. `remove(item)` takes one out, `mark(on)` says the model reads pictures or takes it back.
-export function tray(list, support, { remove, mark }) {
+// `list`: [{key, state: "reading"|"ready"|"refused", url, note, bytes}]; `support`: what /image-support said, or null
+// while it is asked. `remove(item)` takes one out, `move(item, to)` puts it at another place, `mark(on)` says the model
+// reads pictures or takes it back. `busy` while pictures are still being made smaller.
+export function tray(list, support, { remove, move, mark, busy }) {
   const ready = list.filter((item) => item.state !== "refused");
   const thumbs = h("ul", { class: "pic-row" }, list.map((item, i) => {
     const label = `붙일 사진 ${i + 1}`;
-    return h("li", { class: "pic" },
+    return h("li", { class: "pic", draggable: "true",
+      ondragstart: (e) => { e.dataTransfer.setData(MOVING, String(i)); e.dataTransfer.effectAllowed = "move"; },
+      ondragover: (e) => { if (e.dataTransfer.types.includes(MOVING)) e.preventDefault(); },
+      ondrop: (e) => {
+        if (!e.dataTransfer.types.includes(MOVING)) return;
+        e.preventDefault();
+        const from = list[Number(e.dataTransfer.getData(MOVING))];
+        if (from) move(from, i);
+      },
+      onkeydown: (e) => {
+        if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+        e.preventDefault();  // Alt+← is 'back' in a browser
+        move(item, i + (e.key === "ArrowLeft" ? -1 : 1));
+      } },
       item.url ? h("button", { type: "button", class: "pic-open", "aria-label": `${label} 크게 보기`, "data-key": `pic-${item.key}`,
-        onclick: () => enlarge(item.url, label) }, h("img", { src: item.url, alt: label }))
+        "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight",
+        onclick: () => enlarge(item.url, label) }, h("img", { src: item.url, alt: label, draggable: "false" }))
         : h("span", { class: "pic-wait" }, item.state === "reading" ? h("span", { class: "spin", "aria-hidden": "true" })
           : icon("x"), h("span", { class: "sr" }, item.state === "reading" ? "사진을 읽는 중" : "읽지 못한 사진")),
       btn(null, () => remove(item), { kind: "iconbtn small pic-x", glyph: "x",
         attrs: { "aria-label": `${label} 빼기`, title: "빼기", "data-key": `pic-x-${item.key}` } }));
   }));
   const refused = list.filter((item) => item.state === "refused");
-  return [thumbs,
+  return [list.length > refused.length && h("p", { class: "help pic-count" }, `사진 ${list.length - refused.length}/${MAX_PICTURES}`),
+    thumbs,
+    !busy && size(ready) > MAX_QUESTION_BYTES && h("p", { class: "pic-why", role: "alert" }, OVER),
+    ready.length > 0 && h("p", { class: "help" }, REDRAWN),
     refused.length > 0 && h("div", { role: "status" }, refused.map((item) => h("p", { class: "help" }, item.note))),
     ready.length > 0 && h("p", { class: "help" }, NOTICE),
     ready.length > 0 && support && !support.ok && h("div", { class: "pic-no", role: "alert" },

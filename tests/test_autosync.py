@@ -155,9 +155,9 @@ def test_a_damaged_file_runs_nothing_and_is_kept(tmp_path, clock):
     path = autosync.file_of(project)
     path.parent.mkdir()
     good = {**autosync.default(), "every": "1h"}
-    for bad in ("{", "[]", json.dumps({**good, "every": "2h"}), json.dumps({**good, "every": "24h"}),
+    for bad in ("{", "[]", json.dumps({**good, "every": "5h"}), json.dumps({**good, "every": "24h"}),
                 json.dumps({**good, "next": "2026-12-11T00:00:00+09:00"}), json.dumps({**good, "fails": "1"}),
-                json.dumps({**good, "version": 2}), "[" * 100_000):
+                json.dumps({**good, "version": 3}), "[" * 100_000):
         path.write_text(bad, encoding="utf-8")
         assert autosync.read(project) == (autosync.default(), True), bad
         assert autosync.summary(project) == {"auto": {"every": "off", "next": None, "paused": False, "fails": 0}}
@@ -183,7 +183,7 @@ def test_only_the_newest_runs_are_kept(tmp_path, clock):
 def test_the_routes_check_what_they_save(server, clock):
     c = server
     assert settings(c) == {**autosync.default(), "damaged": False, "running": False}
-    for data in ({}, {"every": "1h"}, {"every": "2h", "paused": False}, {"every": ["1h"], "paused": False},
+    for data in ({}, {"every": "1h"}, {"every": "5h", "paused": False}, {"every": ["1h"], "paused": False},
                  {"every": "24h", "paused": False}, {"every": "24h", "at": "24:00", "paused": False},
                  {"every": "1h", "paused": "no"}, {"every": "1h", "at": 3, "paused": False}):
         assert post(c, f"{API}/autosync", data, method="PUT").status_code == 400, data
@@ -500,3 +500,161 @@ def test_an_unreachable_site_is_read_from_the_copy(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="모든 소스"):
         model.sync(project, keep_if_source_fails=True)
     assert project.warehouse.read_bytes() == before
+
+
+# --- richer choices (0.8.5) ------------------------------------------------------------------------
+
+AT_NOON = dt.datetime(2026, 12, 11, 12, 30, 5)  # a Friday
+
+
+def due_at(every, at=None, moment=AT_NOON, **extra):
+    return autosync.next_run(every, at, moment, **extra)
+
+
+def test_every_interval_choice_counts_from_now():
+    for key, hours in {"1h": 1, "2h": 2, "3h": 3, "4h": 4, "6h": 6, "8h": 8, "12h": 12}.items():
+        assert due_at(key) == (AT_NOON + dt.timedelta(hours=hours)).isoformat(timespec="seconds"), key
+    assert due_at("custom", hours=5) == "2026-12-11T17:30:05"
+    assert due_at("custom", hours=168) == "2026-12-18T12:30:05"
+
+
+def test_weekdays_skip_the_weekend_and_weekly_waits_for_its_day():
+    assert due_at("weekdays", "09:00") == "2026-12-14T09:00:00"  # Friday noon -> Monday
+    assert due_at("weekdays", "13:00") == "2026-12-11T13:00:00"
+    saturday = dt.datetime(2026, 12, 12, 8, 0)
+    assert due_at("weekdays", "09:00", saturday) == "2026-12-14T09:00:00"
+    assert due_at("weekly", "09:00", day=0) == "2026-12-14T09:00:00"  # Monday
+    assert due_at("weekly", "13:00", day=4) == "2026-12-11T13:00:00"  # today, still ahead
+    assert due_at("weekly", "09:00", day=4) == "2026-12-18T09:00:00"  # today's has passed
+    assert due_at("weekly", "09:00", day=6) == "2026-12-13T09:00:00"
+
+
+def test_a_window_moves_a_run_to_the_time_it_opens():
+    window = {"from": "07:00", "to": "22:00"}
+    assert due_at("3h", window=window) == "2026-12-11T15:30:05"
+    late = dt.datetime(2026, 12, 11, 20, 0)
+    assert due_at("3h", moment=late, window=window) == "2026-12-12T07:00:00"
+    early = dt.datetime(2026, 12, 11, 2, 0)
+    assert due_at("3h", moment=early, window=window) == "2026-12-11T07:00:00"
+    night = {"from": "22:00", "to": "06:00"}  # passes midnight
+    assert due_at("1h", moment=dt.datetime(2026, 12, 11, 23, 0), window=night) == "2026-12-12T00:00:00"
+    assert due_at("1h", moment=dt.datetime(2026, 12, 11, 10, 0), window=night) == "2026-12-11T22:00:00"
+
+
+def test_the_computation_is_wall_clock_across_a_change_of_summer_time():
+    # The module never uses a zone: the night the clocks change, "03:00" is still 03:00 and 6h is 6 hours of the wall.
+    moment = dt.datetime(2026, 3, 28, 23, 0)
+    assert due_at("24h", "02:30", moment) == "2026-03-29T02:30:00"
+    assert due_at("6h", moment=moment) == "2026-03-29T05:00:00"
+
+
+def test_a_version_1_file_keeps_working(tmp_path, clock):
+    project = Project(tmp_path / "p")
+    project.init()
+    path = autosync.file_of(project)
+    path.parent.mkdir()
+    old = {"version": 1, "every": "24h", "at": "03:00", "paused": True, "fails": 1, "yields": 2,
+           "next": "2026-12-12T03:00:00", "history": []}
+    path.write_text(json.dumps(old), encoding="utf-8")
+    data, damaged = autosync.read(project)
+    assert not damaged and {key: data[key] for key in old if key != "version"} == {key: old[key] for key in old if key != "version"}
+    assert (data["catch_up"], data["window"], data["day"], data["hours"]) == (True, None, None, None)
+    for every in ("off", "1h", "6h"):
+        path.write_text(json.dumps({**old, "every": every, "at": None}), encoding="utf-8")
+        assert autosync.read(project)[1] is False
+    autosync.change(project, "24h", "03:00", False)  # saving writes version 2 and loses nothing
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 2
+
+
+def test_changes_are_checked_strictly(tmp_path, clock):
+    project = Project(tmp_path / "p")
+    project.init()
+    window = {"from": "07:00", "to": "22:00"}
+    for kwargs in ({"every": "weekly", "at": "09:00"}, {"every": "weekly", "at": "09:00", "day": 7},
+                   {"every": "weekly", "at": "09:00", "day": True}, {"every": "weekly", "day": 1},
+                   {"every": "weekdays"}, {"every": "custom"}, {"every": "custom", "hours": 0},
+                   {"every": "custom", "hours": 169}, {"every": "custom", "hours": 2.5}, {"every": "custom", "hours": True},
+                   {"every": "1h", "window": {"from": "07:00", "to": "07:00"}}, {"every": "1h", "window": {"from": "7:00", "to": "22:00"}},
+                   {"every": "1h", "window": {"from": "07:00"}}, {"every": "1h", "window": "07:00-22:00"},
+                   {"every": "1h", "catch_up": "yes"}, {"every": "1h", "at": "25:00"}, {"every": "yearly"}):
+        kwargs = {"at": None, **kwargs}
+        with pytest.raises(ValueError) as caught:
+            autosync.change(project, kwargs.pop("every"), kwargs.pop("at"), False, **kwargs)
+        assert caught.value.args[0], kwargs
+    assert not autosync.file_of(project).exists()
+    autosync.change(project, "custom", None, False, hours=30, window=window, catch_up=False)
+    data = autosync.read(project)[0]
+    assert (data["hours"], data["window"], data["catch_up"]) == (30, window, False)
+    autosync.change(project, "weekdays", "08:00", False)  # a window means nothing for a fixed time
+    data = autosync.read(project)[0]
+    assert (data["window"], data["hours"], data["day"]) == (None, None, None) and data["catch_up"] is False
+
+
+def test_the_routes_roundtrip_the_new_choices(server, clock):
+    c = server
+    body = {"every": "weekly", "at": "09:30", "day": 2, "paused": False, "catch_up": False}
+    saved = post(c, f"{API}/autosync", body, method="PUT")
+    assert saved.status_code == 200, saved.text
+    assert (saved.json()["day"], saved.json()["at"], saved.json()["catch_up"]) == (2, "09:30", False)
+    assert dt.datetime.fromisoformat(saved.json()["next"]).weekday() == 2
+    assert settings(c)["every"] == "weekly"
+    window = {"from": "07:00", "to": "22:00"}
+    saved = post(c, f"{API}/autosync", {"every": "custom", "hours": 5, "window": window, "paused": False}, method="PUT").json()
+    assert (saved["hours"], saved["window"], saved["catch_up"], saved["day"]) == (5, window, False, None)
+    for body in ({"every": "custom", "hours": 500, "paused": False}, {"every": "weekly", "at": "09:00", "paused": False},
+                 {"every": "1h", "window": [], "paused": False}):
+        reply = post(c, f"{API}/autosync", body, method="PUT")
+        assert reply.status_code == 400, body
+    assert settings(c)["hours"] == 5
+
+
+def test_an_overdue_run_starts_once_or_is_let_go(server, clock, syncs):
+    c = server
+    assert schedule(c, "2h").status_code == 200
+    clock.pass_time(hours=9)  # the PC slept through four runs
+    c.tick()
+    wait_idle(c)
+    runs = settings(c)["history"]
+    assert [run["result"] for run in runs] == ["ok"]  # once, not four times
+    assert settings(c)["next"] == clock.after(hours=2)
+    post(c, f"{API}/autosync", {"every": "2h", "paused": False, "catch_up": False}, method="PUT")
+    clock.pass_time(hours=9)
+    c.tick()
+    wait_idle(c)
+    data = settings(c)
+    assert len(data["history"]) == 1 and data["next"] == clock.after(hours=2)  # let go, and rescheduled
+    clock.pass_time(hours=3)  # only a little late: runs even with catch_up off
+    c.tick()
+    wait_idle(c)
+    assert len(settings(c)["history"]) == 2
+
+
+def test_a_run_outside_the_window_waits_for_it(server, clock, syncs):
+    c = server
+    base = clock.now.replace(hour=23, minute=0, second=0)
+    clock.now = base
+    window = {"from": "07:00", "to": "22:00"}
+    assert post(c, f"{API}/autosync", {"every": "1h", "window": window, "paused": False}, method="PUT").status_code == 200
+    clock.pass_time(hours=2)  # 01:00, outside
+    c.tick()
+    wait_idle(c)
+    data = settings(c)
+    assert data["history"] == [] and data["next"].endswith("T07:00:00")
+    clock.pass_time(hours=7)
+    c.tick()
+    wait_idle(c)
+    assert len(settings(c)["history"]) == 1
+
+
+def test_projects_start_a_few_seconds_apart(tmp_path):
+    shifts = {autosync.jitter(Project(tmp_path / name)).total_seconds() for name in "abcdefghij"}
+    assert len(shifts) > 1 and all(0 <= shift <= autosync.JITTER for shift in shifts)
+
+
+def test_the_card_offers_every_choice():
+    text = (__import__("pathlib").Path(autosync.__file__).parent / "static" / "sources.js").read_text(encoding="utf-8")
+    for word in ("2시간마다", "3시간마다", "4시간마다", "8시간마다", "12시간마다", "평일만 매일", "매주", "직접 입력", "실행 시간대 제한",
+                 "askdb가 켜져 있을 때만 실행됩니다", "꺼져 있던 동안 놓친 동기화는 시작할 때 한 번 실행", "다음 동기화"):
+        assert word in text, word
+    card = text[text.index("function autoWords"):text.index("// Time · result")]
+    assert "회사" not in card  # markup and style rules are checked for every script by test_static

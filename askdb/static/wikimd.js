@@ -91,6 +91,17 @@ const around = (text, mark) => {
   return body && !body.includes("\n") ? `${lead}${mark}${body}${mark}${tail}` : text;
 };
 
+// A keyword mark copied from an answer or a page (keywords.js span: class "kw kw-k" … "kw kw-t") goes back to its marker
+// `{{k:words}}` (the words as they are: a marker takes no escapes), when they fit one (at most 60 characters, no backtick
+// or brace). An automatic mark ("kw-auto") is drawn again by itself, so only its words are kept.
+const KW_CLASS = /(?:^|\s)kw-([knwdt])(?:\s|$)/;
+function keywordOf(node) {
+  if (node.tag !== "span") return null;
+  const names = String(node.attrs.class || "");
+  if (!/(?:^|\s)kw(?:\s|$)/.test(names) || /(?:^|\s)kw-auto(?:\s|$)/.test(names)) return null;
+  return KW_CLASS.exec(names)?.[1] || null;
+}
+
 const webAddress = (url) => /^(?:https?:|mailto:)/i.test(url || "");
 const address = (url) => (/[()\s<>]/.test(url) ? `<${url.replace(/[<>\s]/g, (c) => encodeURIComponent(c))}>` : url);
 
@@ -106,6 +117,12 @@ function inline(node, on) {
   if (tag === "code" || tag === "tt" || tag === "kbd") {
     const text = flat(node).replace(/\s+/g, " ");
     return text.trim() && !text.includes("`") ? around(text, "`") : escapeText(text);
+  }
+  const kind = keywordOf(node);
+  if (kind) {
+    const words = flat(node).replace(/[ \t\r\n]+/g, " ").replace(/\u00a0/g, " ");
+    const [, lead, body, tail] = /^(\s*)([\s\S]*?)(\s*)$/.exec(words);
+    return body && body.length <= 60 && !/[`{}]/.test(body) ? `${lead}{{${kind}:${body}}}${tail}` : escapeText(words);
   }
   const plain = /font-weight\s*:\s*(normal|400)/.test(style);
   const bold = !on.bold && !plain && (tag === "b" || tag === "strong" || /font-weight\s*:\s*(bold|[6-9]00)/.test(style));
@@ -249,7 +266,7 @@ function keeps(markdown, plain) {
 export function htmlToMarkdown(html, plain) {
   const source = String(html || "");
   if (!source || source.length > MAX_HTML) return null;
-  if (!/<(?:h[1-6]|li|strong|em|blockquote|pre|table)[\s>]|<a\s[^>]*href|<[bi][\s>]|mso-list/i.test(source)) return null;
+  if (!/<(?:h[1-6]|li|strong|em|blockquote|pre|table)[\s>]|<a\s[^>]*href|<[bi][\s>]|mso-list|<span\s[^>]*class=["']?[^"'>]*\bkw-[knwdt]\b/i.test(source)) return null;
   if (/urn:schemas-microsoft-com:office:excel|google-sheets-html-origin|data-sheets-|vscode/i.test(source)) return null;
   let markdown;
   try {

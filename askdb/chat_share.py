@@ -16,7 +16,7 @@ import json
 import math
 from html.parser import HTMLParser
 
-from . import chats, md, wiki, wiki_share
+from . import chats, keywords, md, wiki, wiki_share
 from .config import Project
 from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
@@ -211,6 +211,9 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
         said = str(entry["text"])[:100_000]
         masked = redact(said, keep_lines=True)[0]
         tally.masks += max(0, masked.count(MASK) - said.count(MASK))
+        plain = keywords.strip(masked)
+        if len(RRN.findall(plain)) > len(RRN.findall(masked)):  # a number split by keyword marks: words only
+            masked = plain
         masked, found = RRN.subn(HIDDEN, masked)
         tally.masks += found
         parts.append(draw.blocks(md.blocks(masked)))
@@ -236,7 +239,7 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int) 
 
 
 def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
-          today: dt.date | None = None) -> wiki_share.Built:
+          today: dt.date | None = None, keywords_mode: str = "auto") -> wiki_share.Built:
     """The file of the conversation `cid` (`chats.ChatError` 404 when it is not one of this project's)."""
     if type(rows) is not int or not 0 <= rows <= MAX_ROWS:
         raise ShareError(f"표 행 수는 0~{MAX_ROWS} 사이입니다.", 400, "bad_request")
@@ -248,8 +251,8 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
     if not entries:
         raise ShareError("공유할 내용이 없는 대화입니다.", 409, "empty")
     tally = _Tally()
-    draw = wiki_share._Draw(project, "", set())
-    title = tally.text(node["title"])
+    draw = wiki_share._Draw(project, "", set(), {"mode": keywords_mode})  # keyword marks as the screen draws them
+    title = tally.text(keywords.strip(node["title"]))
     body = "".join(_turn(draw, tally, n, entry, sql, rows) for n, entry in enumerate(entries, 1))
     tally.masks += draw.counts["masks"]
     inner = (f"<h1>{_escape(title)}</h1>"

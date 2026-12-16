@@ -61,7 +61,8 @@ def answered(c, cid):
 
 
 def ask(c, cid, question, images=None):
-    return post(c, f"{CHATS}/{cid}/ask", {"question": question, **({"images": images} if images is not None else {})})
+    return post(c, f"{CHATS}/{cid}/ask", {"question": question, "keywords": "off",  # no keyword note: the bytes as before
+                                         **({"images": images} if images is not None else {})})
 
 
 # --- what is taken --------------------------------------------------------------------------------
@@ -74,7 +75,7 @@ def test_decode_takes_the_three_kinds_and_nothing_else():
         ("png", "image/png", 8, 8), ("jpg", "image/jpeg", 8, 8), ("webp", "image/webp", 8, 8)]
     assert chat_images.decode(None) == [] == chat_images.decode([])
     for wrong in ("x", [1], ["@@@"], [b64(b"GIF89a\x01\x00\x01\x00")], [b64(b"<svg/>")], [b64(SHOT[:20])],
-                  [b64(SHOT)] * 5, [b64(SHOT + b"0" * chat_images.MAX_BYTES)], [b64(png(9000, 1))]):
+                  [b64(SHOT)] * 21, [b64(SHOT + b"0" * chat_images.MAX_BYTES)], [b64(png(9000, 1))]):
         with pytest.raises(chats.ChatError):
             chat_images.decode(wrong)
 
@@ -205,7 +206,7 @@ def test_a_bad_or_refused_picture_writes_nothing(api, workspace, monkeypatch):
     with client(workspace) as c:
         cid = new_chat(c)
         assert ask(c, cid, "?", ["AAAA"]).status_code == 415
-        assert ask(c, cid, "?", [b64(SHOT)] * 5).status_code == 400
+        assert ask(c, cid, "?", [b64(SHOT)] * 21).status_code == 400
         monkeypatch.setattr(chat_images, "MAX_TOTAL", 10)
         refused = ask(c, cid, "?", [b64(SHOT)])
         assert (refused.status_code, refused.json()["code"]) == (409, "full")

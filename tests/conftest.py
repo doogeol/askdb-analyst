@@ -159,7 +159,7 @@ def vanished(pid: int, seconds: float = 6.0) -> bool:
     """POSIX: the process is gone, or a zombie that nobody has collected yet (`ps` says `Z`)."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8").stdout.strip()
         if not state or state.startswith("Z"):
             return True
         time.sleep(0.1)

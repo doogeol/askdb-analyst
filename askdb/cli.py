@@ -789,6 +789,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
+    from . import vectors_cli
+
+    vectors_cli.add_parser(sub)
     words = sys.argv[1:] if argv is None else argv
     if words[:1] == ["import"]:  # argparse would not let the folder follow the option of a sub-command
         args = argparse.ArgumentParser(prog="askdb import", parents=[given]).parse_intermixed_args(words[1:])
@@ -829,6 +832,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             account_legacy(args)
         return
+    if args.command == "embed":
+        sys.exit(vectors_cli.command(args))
     if args.command == "remote":
         if args.action == "set-data":  # the same setting the screen's 저장 위치 writes
             data_set(args.folder, False, False, None, False, None)

@@ -15,7 +15,10 @@ from dataclasses import dataclass
 
 from . import chats, osdep, wiki_assets
 
-MAX_IMAGES = 4  # of one question
+MAX_IMAGES = 20  # of one question
+# Decoded bytes of all pictures of one question: as base64 about 27 MB, under the ~30 MB a model service
+# takes in one request. static/pictures.js holds the same number and shrinks what is over it.
+MAX_QUESTION_BYTES = 20_000_000
 MAX_BYTES = 3_000_000  # of one picture: its base64 stays under the 5 MB a model service takes
 MAX_SIDE = 8000
 MAX_TOTAL = 1_000_000_000  # of all pictures of one project
@@ -28,6 +31,8 @@ NOTE = "[첨부 사진 {n}장] 이 질문과 함께 보낸 사진입니다. 사�
 BAD = "사진을 읽을 수 없습니다. PNG, JPEG, WebP 만 보낼 수 있습니다."
 TOO_MANY = f"사진은 질문 하나에 {MAX_IMAGES}장까지입니다."
 TOO_LARGE = "사진이 너무 큽니다."
+TOO_MUCH = (f"사진을 모두 합한 크기가 {MAX_QUESTION_BYTES // 1_000_000}MB를 넘었습니다. "
+            "사진 수를 줄이거나 작은 사진으로 보내세요.")
 FULL = "이 프로젝트의 대화에 보관한 사진이 한도(1GB)를 넘었습니다. 지난 대화를 삭제한 뒤 다시 보내세요."
 
 
@@ -63,7 +68,10 @@ def decode(items) -> list[Picture]:
         raise _refuse(400, BAD)
     if len(items) > MAX_IMAGES:
         raise _refuse(400, TOO_MANY)
-    found = []
+    # Before anything is decoded (each base64 string is at most 2 characters of padding over its bytes).
+    if sum(len(item) * 3 // 4 for item in items) - 2 * len(items) > MAX_QUESTION_BYTES:
+        raise _refuse(413, TOO_MUCH, "too_large")
+    found, total = [], 0
     for item in items:
         if len(item) > MAX_BYTES * 4 // 3 + 8:
             raise _refuse(413, TOO_LARGE, "too_large")
@@ -81,6 +89,9 @@ def decode(items) -> list[Picture]:
             raise _refuse(400, BAD)
         if max(size) > MAX_SIDE:
             raise _refuse(413, TOO_LARGE, "too_large")
+        total += len(data)
+        if total > MAX_QUESTION_BYTES:
+            raise _refuse(413, TOO_MUCH, "too_large")
         found.append(Picture(ext, data, *size))
     return found
 

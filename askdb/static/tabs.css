@@ -70,13 +70,34 @@
 .tb-new{margin-top:var(--sp-2)}
 
 /* --- scope of a question ---------------------------------------------------------------------- */
-.scope-list{display:flex;flex-direction:column;max-height:min(46vh,360px);overflow:auto}
+.scope-list{display:flex;flex-direction:column;max-height:min(46vh,360px);overflow:auto;overscroll-behavior:contain}
 .scope-list .check{min-height:var(--row)}
 .scope-list .check>span{min-width:0;overflow-wrap:anywhere}
 .scope-head{padding-top:var(--sp-2);color:var(--ink3);font-size:13px}
 .scope-list .check[hidden]{display:none}
 .scope-d1{padding-left:var(--sp-5)}
 .scope-d2{padding-left:calc(2 * var(--sp-5))}
+/* The dialog of 질문 범위 (ask.js): the search, 전체 and the help stay in place and the list is the ONE scroller. The old
+   46vh cap sat inside the scrolling body, so a short window squeezed the list to a row or two (overflow:auto lets a flex
+   child shrink to nothing) and a second scrollbar showed. */
+#dlg.scope-dlg .dlg-body{overflow:hidden;gap:var(--sp-3)}
+#dlg.scope-dlg .scope-list{flex:1 1 auto;min-height:calc(3 * var(--row));max-height:none;padding-inline:var(--sp-1);margin-inline:calc(-1 * var(--sp-1))}
+#dlg.scope-dlg .scope-list>.check:first-child{position:sticky;top:0;z-index:1;background:var(--bg-raised);border-bottom:1px solid var(--line)}
+#dlg.scope-dlg .scope-list .check{padding-inline:var(--sp-1);border-radius:var(--r-2)}
+#dlg.scope-dlg .scope-list .check>span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+#dlg.scope-dlg .scope-list .check:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:-2px}
+#dlg.scope-dlg .scope-list .check input:focus-visible{outline:0}
+#dlg.scope-dlg .help{flex:none;margin:0}
+#dlg.scope-dlg footer .scope-count{margin-right:auto;align-self:center;color:var(--ink2);font:var(--f-meta);font-variant-numeric:tabular-nums}
+:root[data-mode=app] #dlg.scope-dlg footer .scope-count{margin:0;text-align:center;order:3}
+@media (max-height:560px){
+  #dlg.scope-dlg .help{display:none}
+  :root[data-mode=app] #dlg.scope-dlg footer{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp-2)}
+  :root[data-mode=app] #dlg.scope-dlg footer .scope-count{grid-column:1/-1;order:0}
+}
+@media (pointer:coarse),(max-width:600px){#dlg.scope-dlg .scope-list .check,#dlg.scope-dlg input[type=search]{min-height:44px}}
+/* Lists of the other picker dialogs (원본 파일 고르기, 카테고리 편집) have the same cap inside the same body: never squeezed. */
+#dlg .dlg-body>:is(.ex-picker,.cat-picker){flex:0 0 auto}
 
 /* --- attached diff: the folded text under a question ---------------- */
 .q-diff{min-width:0;margin-top:var(--sp-2)}

@@ -114,7 +114,7 @@ def test_a9_the_evidence_shows_section_and_page(spec):
     assert item["spec"] == f"§3.5.1.2 · {page}쪽"
     plain = agent.find_snippets(spec, "memo link training is in the spec")
     memo = next(item for item in plain if item["source"] == "notes")
-    assert set(memo) == {"n", "source", "path", "lines", "content"}  # what it always was
+    assert set(memo) == {"n", "source", "path", "lines", "content", "found", "scores"}  # and how it was found
 
 
 def test_a10_no_structure_or_out_of_time_chunks_as_before(tmp_path, monkeypatch):

@@ -11,7 +11,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 
-from . import codecolor
+from . import codecolor, keywords
 
 # ASCII \w: the same languages as the JavaScript rule.
 _FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})[ \t]*([\w+#.-]*)", re.ASCII)
@@ -19,7 +19,7 @@ _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _ITEM = re.compile(r"([ \t]*)([-*+]|[0-9]{1,9}\.)[ \t]+(.*)$")
 _QUOTE = re.compile(r" {0,3}> ?")
 _ALIGN = re.compile(r":?-+:?")
-_SPECIAL = re.compile(r"[\\`\[\]!<*_~]|(?<![A-Za-z0-9])https?://")
+_SPECIAL = re.compile(r"[\\`\[\]!<*_~]|\{\{|\}\}|(?<![A-Za-z0-9])https?://")
 _ANGLE = re.compile(r"<((?:https?://|mailto:)[^\s<>]*)>", re.IGNORECASE)
 _BARE = re.compile(r"https?://[^\s<>\"'`\[\]]+")
 _TICKS = re.compile(r"`+")
@@ -80,6 +80,41 @@ def fences(text: str) -> list[tuple[str, str, int]]:
         else:
             i += 1
     return found
+
+
+_CODE_SPAN = re.compile(r"(`+)[^\n]*?(?<!`)\1(?!`)")
+
+
+def unmarked(text: str) -> str:
+    """The Markdown source with every keyword marker `{{k:…}}` taken out (its words stay) outside
+    code fences and code spans, which stay byte for byte: copies, exports and the search index."""
+    value = str(text or "")
+    if "{{" not in value:
+        return value
+    lines, out, i = _lines(value), [], 0
+    prose: list[str] = []
+
+    def flush():
+        if prose:
+            chunk = "\n".join(prose)
+            pieces, last = [], 0
+            for span in _CODE_SPAN.finditer(chunk):
+                pieces += [keywords.strip(chunk[last:span.start()]), span[0]]
+                last = span.end()
+            out.append("".join(pieces) + keywords.strip(chunk[last:]))
+            prose.clear()
+
+    while i < len(lines):
+        fence = _fence_at(lines, i)
+        if fence:
+            flush()
+            out.append("\n".join(lines[i:fence[2]]))
+            i = fence[2]
+        else:
+            prose.append(lines[i])
+            i += 1
+    flush()
+    return "\n".join(out)
 
 
 # ---- blocks ----------------------------------------------------------------------------------
@@ -309,7 +344,7 @@ def _flanking(char: str, length: int, before: str, after: str) -> tuple[bool, bo
 
 
 def _tokens(text: str, images: bool = False) -> list[tuple]:
-    """("text", s) · ("code", s) · ("link", label, url) · ["delim", mark, can_open, can_close, role].
+    """("text", s) · ("code", s) · ("link", label, url) · ("kw", kind, s) · ["delim", mark, can_open, can_close, role].
     With `images`: also ("image", alt, url) and ("local", label, url, as typed)."""
     out: list = []
     brackets: list[tuple[int, int, bool]] = []  # (token index, text position, image)
@@ -317,6 +352,7 @@ def _tokens(text: str, images: bool = False) -> list[tuple]:
     for run in _TICKS.finditer(text):
         ticks.setdefault(len(run[0]), []).append(run.start())
     stops: list[int] | None = None
+    made = orphans = 0  # model marks made; stray "}}" still to drop after a nested "{{"
     i, size = 0, len(text)
     while i < size:
         found = _SPECIAL.search(text, i)
@@ -330,6 +366,29 @@ def _tokens(text: str, images: bool = False) -> list[tuple]:
         if char == "\\":
             if i + 1 < size and text[i + 1] in _PUNCT:
                 out.append(("text", text[i + 1]))
+                i += 2
+            else:
+                out.append(("text", char))
+                i += 1
+            continue
+        if char == "{":  # a model mark `{{k:…}}` (keywords.mark_at), as markdown.js parseInline reads one
+            mark = keywords.mark_at(text, i)
+            if not mark:
+                out.append(("text", char))
+                i += 1
+                continue
+            if mark.get("nested"):
+                orphans += 1
+            if mark["kind"] and made < keywords.MAX_MARKS:
+                made += 1
+                out.append(("kw", mark["kind"], mark["text"]))
+            elif mark["text"]:
+                out.append(("text", mark["text"]))
+            i = mark["end"]
+            continue
+        if char == "}":  # "}}": dropped once for each nested "{{" before it, else as typed
+            if orphans:
+                orphans -= 1
                 i += 2
             else:
                 out.append(("text", char))
@@ -469,6 +528,10 @@ def _pair(tokens: list) -> None:
 def inline(text: str, images: bool = False) -> list[dict]:
     """Runs of {text, bold, italic, code, strike, href: str|None}; adjacent equal styles are merged.
 
+    A model mark `{{k:…}}` is a run of its own with "kw": its kind letter (k n w d t); other runs
+    have no "kw" key. Marks are never in code spans or links (a link's label loses its markers), at
+    most `keywords.MAX_MARKS` a call; a broken or unknown marker loses its markers and keeps its words.
+
     With `images`, a picture is a run of its own with "image": {src, alt} and an empty text, and a
     link that is no web or mail address is a run with "local": {url, raw} (its text is the label)."""
     tokens = _tokens(str(text or ""), images)
@@ -515,6 +578,8 @@ def inline(text: str, images: bool = False) -> list[dict]:
                 add_own(plain(label), None, local=local)
         elif token[0] == "code":
             add(token[1], code=True)
+        elif token[0] == "kw":
+            add_own(token[2], None, kw=token[1])
         elif token[0] == "link":
             _, label, url = token
             if images and label != url and "![" in label:
@@ -537,70 +602,139 @@ def plain(text: str) -> str:
 
 # ---- HTML ------------------------------------------------------------------------------------
 
-def _inline_html(text: str) -> str:
-    out = []
-    for run in inline(text):
-        piece = html.escape(run["text"]).replace("\n", "<br>")
-        if run["href"] and run["href"] != run["text"]:
-            piece += f" ({html.escape(run['href'])})"
-        for style, tag in (("code", "code"), ("strike", "del"), ("italic", "em"), ("bold", "strong")):
-            if run[style]:
-                piece = f"<{tag}>{piece}</{tag}>"
-        out.append(piece)
+# Where a run of inline text stands decides which keyword marks it may carry (markdown.js zones):
+#   "prose"  model marks and auto marks (paragraphs, list items)
+#   "model"  model marks only (quotes, table body cells)
+#   "plain"  none: the markers go and the words stay (headings, table header cells; links always)
+PROSE, MODEL, PLAIN = "prose", "model", "plain"
+_UNBROKEN = re.compile(r"\S{300}")  # no auto marks in words like this: data or a URL, never prose
+
+
+def auto_plan(runs: list[dict], names=frozenset(), prefs: dict | None = None) -> dict[int, list[dict]]:
+    """The auto marks of one block, chosen together so the caps hold for the whole block:
+    {run index: [{start, end, kind}, ...]}. Only plain words get one: never code, a link, a model
+    mark or a picture."""
+    found = []
+    for index, run in enumerate(runs):
+        if run.get("code") or run.get("href") or run.get("kw") or "image" in run or "local" in run:
+            continue
+        if _UNBROKEN.search(run["text"]):  # keywords' guard pattern is quadratic on one long unbroken word
+            continue
+        found += [{**one, "index": index} for one in keywords.candidates(run["text"], names)]
+    if not found:
+        return {}
+    plan: dict[int, list[dict]] = {}
+    for one in keywords.choose(found, keywords.word_count("".join(run["text"] for run in runs)), prefs):
+        plan.setdefault(one["index"], []).append(one)
+    return plan
+
+
+def painted(text: str, ranges: list[dict] | None, escape=None) -> str:
+    """`text` escaped, with each range of `ranges` drawn as <span class="kw kw-X">."""
+    escape = escape or html.escape
+    if not ranges:
+        return escape(text)
+    out, last = [], 0
+    for one in ranges:
+        out.append(escape(text[last:one["start"]]))
+        out.append(f'<span class="kw kw-{one["kind"]}">{escape(text[one["start"]:one["end"]])}</span>')
+        last = one["end"]
+    out.append(escape(text[last:]))
     return "".join(out)
 
 
-def _list_html(items: list[dict]) -> str:
-    out, open_tags = [], []
-    for item in items:
-        tag = "ol" if item["ordered"] else "ul"
-        depth = item["level"] + 1
-        while len(open_tags) > depth:
+def kw_span(run: dict, zone: str, prefs: dict | None = None, escape=None) -> str | None:
+    """The span of a model mark run where its zone and the setting draw one, else None."""
+    kind = run.get("kw")
+    if not kind or zone == PLAIN or keywords.normalize(prefs)["mode"] == "off" or not keywords.kind_on(kind, prefs):
+        return None
+    return f'<span class="kw kw-{kind}">{(escape or html.escape)(run["text"])}</span>'
+
+
+def _escape_br(text: str) -> str:
+    return html.escape(text).replace("\n", "<br>")
+
+
+class _Marks:
+    """What `to_html` draws: the zone rules and, when `auto`, the auto marks of prose blocks."""
+
+    def __init__(self, names=frozenset(), auto: bool = True, prefs: dict | None = None):
+        self.names, self.prefs = keywords.known_names(names) if names else frozenset(), prefs
+        self.auto = auto and keywords.normalize(prefs)["mode"] == "auto"
+
+    def inline(self, text: str, zone: str = PLAIN) -> str:
+        runs = inline(text)
+        plan = auto_plan(runs, self.names, self.prefs) if zone == PROSE and self.auto else {}
+        out = []
+        for index, run in enumerate(runs):
+            piece = kw_span(run, zone, self.prefs) or painted(run["text"], plan.get(index), _escape_br)
+            if run["href"] and run["href"] != run["text"]:
+                piece += f" ({html.escape(run['href'])})"
+            for style, tag in (("code", "code"), ("strike", "del"), ("italic", "em"), ("bold", "strong")):
+                if run[style]:
+                    piece = f"<{tag}>{piece}</{tag}>"
+            out.append(piece)
+        return "".join(out)
+
+    def items(self, items: list[dict], zone: str) -> str:
+        out, open_tags = [], []
+        for item in items:
+            tag = "ol" if item["ordered"] else "ul"
+            depth = item["level"] + 1
+            while len(open_tags) > depth:
+                out.append(f"</li></{open_tags.pop()}>")
+            if len(open_tags) == depth:
+                out.append("</li>")
+                if open_tags[-1] != tag:
+                    out.append(f"</{open_tags.pop()}>")
+            while len(open_tags) < depth:
+                open_tags.append(tag)
+                out.append(f"<{tag}>")
+            box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
+            out.append(f"<li>{box}{self.inline(item['text'], zone)}")
+        while open_tags:
             out.append(f"</li></{open_tags.pop()}>")
-        if len(open_tags) == depth:
-            out.append("</li>")
-            if open_tags[-1] != tag:
-                out.append(f"</{open_tags.pop()}>")
-        while len(open_tags) < depth:
-            open_tags.append(tag)
-            out.append(f"<{tag}>")
-        box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
-        out.append(f"<li>{box}{_inline_html(item['text'])}")
-    while open_tags:
-        out.append(f"</li></{open_tags.pop()}>")
-    return "".join(out)
+        return "".join(out)
+
+    def blocks(self, found: list[dict], zone: str = PROSE) -> str:
+        out = []
+        for block in found:
+            kind = block["type"]
+            if kind == "heading":
+                out.append(f"<h{block['level']}>{self.inline(block['text'], PLAIN)}</h{block['level']}>")
+            elif kind == "paragraph":
+                out.append(f"<p>{self.inline(block['text'], zone)}</p>")
+            elif kind == "list":
+                out.append(self.items(block["items"], zone))
+            elif kind == "code":
+                out.append(f"<pre><code>{codecolor.render(block.get('lang', ''), block['text'])}</code></pre>")
+            elif kind == "quote":
+                out.append(f"<blockquote>{self.blocks(block['blocks'], MODEL)}</blockquote>")
+            elif kind == "rule":
+                out.append("<hr>")
+            else:
+                classes = [{"right": ' class="n"', "center": ' class="c"'}.get(a, "") for a in block["align"]]
+                cell = PLAIN if zone == PLAIN else MODEL
+
+                def row(cells, tag, where):
+                    return "<tr>" + "".join(f"<{tag}{c}>{self.inline(v, where)}</{tag}>"
+                                            for v, c in zip(cells, classes)) + "</tr>"
+
+                body = "".join(row(r, "td", cell) for r in block["rows"])
+                out.append(f'<div class="scroll"><table><thead>{row(block["head"], "th", PLAIN)}</thead>'
+                           f"<tbody>{body}</tbody></table></div>")
+        return "\n".join(out)
 
 
-def _blocks_html(found: list[dict]) -> str:
-    out = []
-    for block in found:
-        kind = block["type"]
-        if kind == "heading":
-            out.append(f"<h{block['level']}>{_inline_html(block['text'])}</h{block['level']}>")
-        elif kind == "paragraph":
-            out.append(f"<p>{_inline_html(block['text'])}</p>")
-        elif kind == "list":
-            out.append(_list_html(block["items"]))
-        elif kind == "code":
-            out.append(f"<pre><code>{codecolor.render(block.get('lang', ''), block['text'])}</code></pre>")
-        elif kind == "quote":
-            out.append(f"<blockquote>{_blocks_html(block['blocks'])}</blockquote>")
-        elif kind == "rule":
-            out.append("<hr>")
-        else:
-            classes = [{"right": ' class="n"', "center": ' class="c"'}.get(a, "") for a in block["align"]]
-
-            def row(cells, tag):
-                return "<tr>" + "".join(f"<{tag}{c}>{_inline_html(v)}</{tag}>"
-                                        for v, c in zip(cells, classes)) + "</tr>"
-
-            body = "".join(row(r, "td") for r in block["rows"])
-            out.append(f'<div class="scroll"><table><thead>{row(block["head"], "th")}</thead>'
-                       f"<tbody>{body}</tbody></table></div>")
-    return "\n".join(out)
-
-
-def to_html(text: str) -> str:
+def to_html(text: str, names=None, keywords: bool | dict = False) -> str:
     """Escaped HTML of `blocks(text)`. Links are "text (url)"; every fence, html and slides
-    included, is shown as code."""
-    return _blocks_html(blocks(text))
+    included, is shown as code.
+
+    Keyword marks (the page needs `keywords.CSS`): model marks `{{k:…}}` are <span class="kw kw-X">
+    in paragraphs, list items, quotes and table body cells, plain words in headings and table header
+    cells; auto marks (numbers, dates, warning words, acronyms, quoted terms, the table and column
+    `names`) only in paragraphs and list items, and only when the caller asks with `keywords=True`
+    (the default False keeps the words as they were: model marks only); a dict is a 설정 › 화면 choice
+    (keywords.normalize: mode "auto" adds auto marks, "off" draws no mark at all)."""
+    prefs = keywords if isinstance(keywords, dict) else None
+    return _Marks(names or (), keywords is True or prefs is not None, prefs).blocks(blocks(text))

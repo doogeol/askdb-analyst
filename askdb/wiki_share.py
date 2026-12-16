@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-from . import codecolor, md, wiki, wiki_assets, wiki_links
+from . import codecolor, keywords, md, wiki, wiki_assets, wiki_links
 from .config import Project
 from .ingest import redact
 
@@ -47,7 +47,8 @@ TAGS = frozenset("h1 h2 h3 h4 h5 h6 p br strong em del code pre blockquote ul ol
 ATTRIBUTES = {"a": {"href", "rel"}, "img": {"src", "alt", "width"}, "ol": {"start"}}  # and `class`, anywhere
 CLASSES = frozenset({"meta", "foot", "scroll", "head", "left", "gone", "r", "c",
                      *(f"t-{c}" for c in "kscnftav"), "codenote",
-                     *(f"callout {kind}" for kind in CALLOUTS)})
+                     *(f"callout {kind}" for kind in CALLOUTS),
+                     *(f"kw kw-{kind}" for kind in keywords.KINDS)})
 ADDRESS = re.compile(r"(?:https?://|mailto:)", re.IGNORECASE)
 PICTURE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]*={0,2}")
 
@@ -72,7 +73,7 @@ STYLE = """
 @media screen and (prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#e6e8eb;--soft:#a0a7b1;--line:#3a3f46;--bg:#16181b;--sub:#22252a;--link:#8ab4f8;--mark:#6b5d12}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
-body{max-width:46rem;margin:0 auto;padding:1.5rem 1rem 3rem;background:var(--bg);color:var(--ink);font:1rem/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+body{max-width:min(100%,1400px);margin:0 auto;padding:1.5rem clamp(12px,2vw,40px) 3rem;background:var(--bg);color:var(--ink);font:1rem/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
 h1,h2,h3,h4{line-height:1.35;margin:1.6em 0 .6em}
 h1{font-size:1.6rem;margin-top:0}
 h2{font-size:1.3rem}
@@ -104,7 +105,7 @@ hr{border:0;border-top:1px solid var(--line);margin:1.5em 0}
 .meta{margin-top:-.4em}
 .foot{border-top:1px solid var(--line);padding-top:.8rem;margin-top:2.5rem}
 @media print{body{max-width:none;padding:0}.scroll,pre{overflow:visible}pre code{white-space:pre-wrap;overflow-wrap:anywhere}tr,img{break-inside:avoid}}
-""" + codecolor.CSS
+""" + codecolor.CSS + keywords.CSS + "\n"
 
 
 class ShareError(wiki.WikiError):
@@ -200,8 +201,10 @@ def _stored(rel: str, src: str, pattern: re.Pattern) -> str | None:
 
 
 class _Draw:
-    def __init__(self, project: Project, rel: str, retired: set[str]):
+    def __init__(self, project: Project, rel: str, retired: set[str], prefs: dict | None = None):
         self.project, self.rel, self.retired = project, rel, retired
+        self.prefs = keywords.normalize(prefs)  # 설정 › 화면 › 중요 키워드 색: what the marks of the file follow
+        self.zone = md.PLAIN  # where the words being drawn stand (`zoned`)
         self.pictures: dict[str, str] = {}  # name -> data address
         self.sizes: list[tuple[int, str, str]] = []  # (bytes, name, alt)
         self.embedded = 0  # characters of picture data written, every appearance counted
@@ -259,7 +262,16 @@ class _Draw:
             return None
         return href
 
+    def zoned(self, zone: str, text: str) -> str:
+        """`inline` with `zone` (md.PROSE / MODEL / PLAIN): which keyword marks the words carry, as on the screen."""
+        before, self.zone = self.zone, zone
+        try:
+            return self.inline(text)
+        finally:
+            self.zone = before
+
     def inline(self, text: str) -> str:
+        zone = self.zone
         runs = []
         for run in md.inline(text, images=True):
             words, local = run["text"], run.get("local")
@@ -275,8 +287,12 @@ class _Draw:
         said = "".join(words if run["code"] else _MARKED.sub(r"\1", words) for run, words in runs if words)
         if redact(said)[0] != said:  # found only across the marks: the words, masked, without them
             return _escape(self.masked(said))
+        plan = {}
+        if zone == md.PROSE and self.prefs["mode"] == "auto":  # words with a ==mark== keep it and get no auto mark
+            plan = md.auto_plan([{**run, "text": words or ""} if words is not None and not _MARKED.search(words)
+                                 else {**run, "text": "", "code": True} for run, words in runs], prefs=self.prefs)
         out = []
-        for run, words in runs:
+        for index, (run, words) in enumerate(runs):
             if "image" in run:
                 piece = self.picture(run["image"]["src"], run["image"]["alt"])
             elif words is None:
@@ -284,6 +300,10 @@ class _Draw:
                 continue
             elif run["code"]:
                 piece = _escape(words)
+            elif span := md.kw_span(run, zone, self.prefs, _escape):
+                piece = span
+            elif index in plan:
+                piece = md.painted(words, plan[index], _escape)
             else:
                 parts = _MARKED.split(words)  # [text, marked, text, marked, ...]
                 piece = "".join(f"<mark>{_escape(part)}</mark>" if n % 2 else _escape(part)
@@ -296,7 +316,7 @@ class _Draw:
             out.append(piece)
         return "".join(out)
 
-    def items(self, block: dict) -> str:
+    def items(self, block: dict, zone: str = md.PROSE) -> str:
         out, open_tags = [], []
         for item in block["items"]:
             tag = "ol" if item["ordered"] else "ul"
@@ -312,12 +332,12 @@ class _Draw:
                 open_tags.append(tag)
                 out.append(f"<{tag}{start}>")
             box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
-            out.append(f"<li>{box}{self.inline(item['text'])}")
+            out.append(f"<li>{box}{self.zoned(zone, item['text'])}")
         while open_tags:
             out.append(f"</li></{open_tags.pop()}>")
         return "".join(out)
 
-    def table(self, block: dict) -> str:
+    def table(self, block: dict, zone: str = md.PROSE) -> str:
         self.counts["tables"] += 1
         classes = []
         for column, align in enumerate(block["align"]):
@@ -328,43 +348,46 @@ class _Draw:
                     align = "right"
             classes.append({"right": ' class="r"', "center": ' class="c"'}.get(align, ""))
 
-        def row(tag: str, cells: list[str]) -> str:
-            return "<tr>" + "".join(f"<{tag}{classes[n]}>{self.inline(c)}</{tag}>" for n, c in enumerate(cells)) + "</tr>"
+        cell = md.PLAIN if zone == md.PLAIN else md.MODEL
 
-        return ('<div class="scroll"><table><thead>' + row("th", block["head"]) + "</thead><tbody>"
-                + "".join(row("td", cells) for cells in block["rows"]) + "</tbody></table></div>")
+        def row(tag: str, cells: list[str], where: str) -> str:
+            return "<tr>" + "".join(f"<{tag}{classes[n]}>{self.zoned(where, c)}</{tag}>"
+                                    for n, c in enumerate(cells)) + "</tr>"
 
-    def quote(self, block: dict) -> str:
+        return ('<div class="scroll"><table><thead>' + row("th", block["head"], md.PLAIN) + "</thead><tbody>"
+                + "".join(row("td", cells, cell) for cells in block["rows"]) + "</tbody></table></div>")
+
+    def quote(self, block: dict, zone: str = md.PROSE) -> str:
         inner = block["blocks"]
         first = inner[0] if inner and inner[0]["type"] == "paragraph" else None
         line, _, rest = first["text"].partition("\n") if first else ("", "", "")
         found = _CALLOUT.fullmatch(line)
         if not found:
-            return f"<blockquote>{self.blocks(inner)}</blockquote>"
+            return f"<blockquote>{self.blocks(inner, md.MODEL)}</blockquote>"
         kind, title = found[1].lower(), self.masked(md.plain(found[2].strip()))
         head = f"{CALLOUTS[kind]} · {title}" if title else CALLOUTS[kind]
         body = ([{"type": "paragraph", "text": rest}] if rest else []) + inner[1:]
-        return f'<div class="callout {kind}"><p class="head">{_escape(head)}</p>{self.blocks(body)}</div>'
+        return f'<div class="callout {kind}"><p class="head">{_escape(head)}</p>{self.blocks(body, zone)}</div>'
 
-    def blocks(self, found: list[dict]) -> str:
+    def blocks(self, found: list[dict], zone: str = md.PROSE) -> str:
         out = []
         for block in found:
             kind = block["type"]
             if kind == "heading":
-                out.append(f"<h{block['level']}>{self.inline(block['text'])}</h{block['level']}>")
+                out.append(f"<h{block['level']}>{self.zoned(md.PLAIN, block['text'])}</h{block['level']}>")
             elif kind == "paragraph":
-                out.append(f"<p>{self.inline(block['text'])}</p>")
+                out.append(f"<p>{self.zoned(zone, block['text'])}</p>")
             elif kind == "list":
-                out.append(self.items(block))
+                out.append(self.items(block, zone))
             elif kind == "table":
-                out.append(self.table(block))
+                out.append(self.table(block, zone))
             elif kind == "code":  # every fence, html and slides too, is shown as its text
                 text = self.masked(block["text"])
                 extra = "\n" if text.startswith("\n") else ""  # a parser drops the first one after <pre>
                 out.append(f"<pre><code>{extra}{codecolor.render(block.get('lang', ''), text)}</code></pre>"
                            + (f'<p class="codenote">{html.escape(codecolor.note(text))}</p>' if codecolor.note(text) else ""))
             elif kind == "quote":
-                out.append(self.quote(block))
+                out.append(self.quote(block, zone))
             elif kind == "rule":
                 out.append("<hr>")
             else:
@@ -480,17 +503,19 @@ def _key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
-def build(project: Project, rel: str, today: dt.date | None = None, evidence: bool = False) -> Built:
+def build(project: Project, rel: str, today: dt.date | None = None, evidence: bool = False,
+          keywords_mode: str = "auto") -> Built:
     """The file of the saved page `rel` (a path of the listing; `wiki.NotFound` otherwise). The 근거
-    section (source file names and quotes) goes only when `evidence` asks for it."""
+    section (source file names and quotes) goes only when `evidence` asks for it. `keywords_mode`
+    ("off" | "model" | "auto", keywords.MODES): which keyword marks the file draws, as the screen does."""
     with wiki.lock(project):  # no save and no erase while the page and its pictures are read
         page = wiki.find(project, rel)
         if page.big:
             raise ShareError(TOO_BIG_PAGE, 413, "too_large")
-        draw = _Draw(project, page.rel, _retired(project))
+        draw = _Draw(project, page.rel, _retired(project), {"mode": keywords_mode})
         written = _body(page)
         body = redact(written, keep_lines=True)[0]
-        title = redact(page.title)[0]
+        title = redact(keywords.strip(page.title))[0]
         if redact(md.plain(title))[0] != md.plain(title):  # a title from a heading, its secret split by marks
             title = redact(md.plain(title))[0]
         lines, typed = body.split("\n"), written.split("\n")

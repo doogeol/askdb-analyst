@@ -10,7 +10,7 @@ import datetime as dt
 import json
 import re
 
-from . import agent, cite, wiki, wiki_ai, wiki_build, wiki_fs
+from . import agent, cite, keywords, wiki, wiki_ai, wiki_build, wiki_fs
 from .config import Project
 from .ingest import redact
 
@@ -74,7 +74,7 @@ def folder_of(text: str) -> str | None:
 
 def title_of(text: str) -> str:
     """The title as a page may have it, "" when there is none."""
-    title = "".join(" " if c in wiki_build.BAD_NAME else c for c in wiki.clean(text))
+    title = "".join(" " if c in wiki_build.BAD_NAME else c for c in wiki.clean(keywords.strip(text)))
     title = RRN.sub(HIDDEN, redact(" ".join(title.split()))[0])
     try:
         return wiki_fs.title_of(title)

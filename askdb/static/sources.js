@@ -8,6 +8,8 @@ import { repointDialog } from "./data.js";
 import { OUTLOOK, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
 import * as jobs from "./jobs.js";
+import { attach as attachFold } from "./treefold.js";
+import { statusLine as semanticLine } from "./semanticstatus.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
   files: { word: "파일", glyph: "doc" } };
@@ -17,7 +19,12 @@ const STATES = { pending: ["대기", "warn"], ready: ["준비됨", "good"], fail
 const AFTER_ADDING = "동기화하면 질문과 파일 보기에 나타납니다.";
 const STALE = "다른 곳에서 분류가 바뀌어 새로 불러왔습니다. 다시 시도하세요.";
 const LISTED = 200;  // files of a bundle shown before "더 보기"
-const EVERY = [["off", "끔"], ["1h", "1시간마다"], ["6h", "6시간마다"], ["24h", "매일"]];
+const EVERY = [["off", "끔"], ["1h", "1시간마다"], ["2h", "2시간마다"], ["3h", "3시간마다"], ["4h", "4시간마다"], ["6h", "6시간마다"],
+  ["8h", "8시간마다"], ["12h", "12시간마다"], ["24h", "매일 (시각 지정)"], ["weekdays", "평일만 매일 (시각 지정)"],
+  ["weekly", "매주 (요일과 시각)"], ["custom", "직접 입력 (시간 단위)"]];
+const FIXED = new Set(["24h", "weekdays", "weekly"]);  // run at a time of day; the others count from the last run
+const DAYS = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"];  // 0 is Monday, as the server counts
+const MAX_HOURS = 168;
 // A run of the automatic sync: the word, its glyph and the glyph's tone.
 const RUNS = { ok: ["성공", "tick", "good"], failed: ["실패", "warn", "crit"], yielded: ["미룸", "queue", ""], cancelled: ["중지", "stop", ""] };
 const RECENT = 5;  // runs shown before "전체 보기"
@@ -43,7 +50,7 @@ let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, auto
 let autoOpen = false, line, lineFor = "", reading = "";  // reading: the source the running sync is on
 let cats = null, catsError = null, catsLoading = null;
 let selected = "all", query = "", focused = null;  // "all", "none" (미분류) or a category id
-const folded = new Set();  // categories closed in the tree
+let fold = null;  // treefold.js: the categories closed in the tree
 const bundles = new Map();  // name -> {stamp, data, error}
 const opened = new Map();  // bundle name -> how many of its files are shown, while its list is open
 
@@ -65,11 +72,23 @@ export function init(given) {
   search = searchField.input;
   tree = h("div", { class: "cat-tree", role: "tree", "aria-label": "분류", onkeydown: onTreeKey, onclick: onTreeClick,
     oncontextmenu: onTreeMenu, ondragover: onDragOver, ondragleave: onDragLeave, ondrop: onDrop });
+  fold = attachFold(tree, {
+    key: "sources", project: () => app.state.id, prefs: { get: app.pref, set: app.setPref },
+    nodes: () => {
+      if (!cats || cats.error) return null;
+      const parents = new Set(nodes().map((c) => c.parent));
+      return nodes().map((c) => ({ id: c.id, parent: c.parent || null, folder: parents.has(c.id) }));
+    },
+    rowSelector: ".cat-row", getId: (row) => row.dataset.id, getLevel: (row) => Number(row.getAttribute("aria-level")),
+    isFolder: (row) => row.hasAttribute("aria-expanded"), chevron: ".cat-chev", label: ".cat-name",
+    active: () => (nodeOf(selected) ? selected : null), typeahead: true, rowToggles: () => false,
+    onChange: () => { paintTree(); },
+  });
   treeSelect = h("select", { "aria-label": "분류", "data-key": "cat-select", onchange: () => { selected = treeSelect.value; paintSources(); } });
   selectMore = iconButton("more", "고른 분류 메뉴", (e) => openMenu(e.currentTarget, categoryItems(selected)), { cls: "cat-selmore" });
   selectMore.setAttribute("data-key", "cat-selmore");
   newTop = btn("분류", () => createDialog(null), { kind: "quiet small cat-new", glyph: "plus", attrs: { "data-key": "cat-new" } });
-  side = h("div", { class: "src-side" }, searchField, tree,
+  side = h("div", { class: "src-side" }, searchField, fold.bar(), tree,
     h("div", { class: "cat-narrow field" }, treeSelect, selectMore), newTop);
   layout = h("div", { class: "src-layout" }, side, h("div", { class: "src-main" }, damaged, list, left));
   app.pane("sources", side, layout, { view: "sources", rail: false });
@@ -78,7 +97,7 @@ export function init(given) {
       h("div", { class: "pagehead-text" }, h("h1", null, "자료"),
         h("p", { class: "help" }, "분석할 폴더, 저장소, 웹사이트, 파일을 등록하고 동기화합니다.")),
       actions),
-    guide, line, card, autoNotesBox, autoBox, layout);
+    guide, line, semanticLine(app), card, autoNotesBox, autoBox, layout);
   root.append(h("div", { class: "scroll", tabindex: "-1", role: "region", "aria-label": "자료 등록 내용" }, column));
 }
 
@@ -108,7 +127,7 @@ export function reset() {
   filter = query = "";
   selected = "all";
   focused = null;
-  folded.clear();
+  fold?.reset();
   bundles.clear();
   opened.clear();
   repo.reset();
@@ -383,13 +402,22 @@ function paintLine() {
 const statusLine = (glyph, tone, title, text) => h("div", { class: "syncline-text" }, icon(glyph, tone),
   h("b", { class: "title" }, title), text && h("span", { class: "small muted" }, text));
 
+// "1시간마다", "매일 09:00", "매주 월요일 09:00 · 07:00–22:00": what the schedule is.
+function autoWords(data) {
+  const base = data.every === "custom" ? `${data.hours}시간마다`
+    : data.every === "weekly" ? `매주 ${DAYS[data.day] || ""} ${data.at || ""}`
+      : data.every === "weekdays" ? `평일 매일 ${data.at || ""}`
+        : data.every === "24h" ? `매일 ${data.at || ""}`
+          : EVERY.find(([value]) => value === data.every)?.[1] || data.every;
+  return `${base.trim()}${data.window ? ` · ${data.window.from}–${data.window.to}` : ""}`;
+}
+
 // "자동 동기화 1시간마다", "자동 동기화 끔": what the automatic sync is set to.
 function autoLabel() {
   const data = auto || app.state.status?.auto;
   if (!data) return "자동 동기화";
   if (data.every === "off") return "자동 동기화 끔";
-  const every = EVERY.find(([value]) => value === data.every)?.[1] || data.every;
-  return `자동 동기화 ${data.every === "24h" && data.at ? `${every} ${data.at}` : every}${data.paused ? " · 멈춤" : ""}`;
+  return `자동 동기화 ${auto ? autoWords(data) : (EVERY.find(([value]) => value === data.every)?.[1] || data.every)}${data.paused ? " · 멈춤" : ""}`;
 }
 
 function autoToggle() {
@@ -495,10 +523,11 @@ function loadAuto() {
   });
 }
 
-async function saveAuto(every, at, paused) {
+// `more` holds what the form sets besides the interval; the pause switch sends none and the server keeps them.
+async function saveAuto(every, at, paused, more = {}) {
   const base = app.base();
   try {
-    const data = await app.api(`${base}/autosync`, "PUT", { every, at: every === "24h" ? at : null, paused });
+    const data = await app.api(`${base}/autosync`, "PUT", { every, at: FIXED.has(every) ? at : null, paused, ...more });
     if (base !== app.base()) return;
     auto = data;
     autoDraft = autoError = null;
@@ -512,7 +541,7 @@ async function saveAuto(every, at, paused) {
 // Rebuilt only when what it shows changed: a poll must not take the focus out of the time field.
 function paintAuto() {
   if (!app.FEATURES.auto || !app.state.project) return;
-  const stamp = JSON.stringify([auto, autoError?.message, autoDraft?.every, autoAll, syncing(), autoOpen]);
+  const stamp = JSON.stringify([auto, autoError?.message, autoDraft?.every, autoDraft?.limit, autoAll, syncing(), autoOpen]);
   if (stamp === autoPainted) return;
   autoPainted = stamp;
   paintLine();
@@ -546,33 +575,83 @@ function autoNotes() {
   ];
 }
 
+// What the form shows: the saved settings with the person's unsaved choices over them.
+function autoValues() {
+  const draft = autoDraft || {};
+  const saved = auto.window;
+  return {
+    every: draft.every ?? auto.every, at: draft.at ?? auto.at ?? "09:00", day: draft.day ?? auto.day ?? 0,
+    hours: draft.hours ?? auto.hours ?? 3, limit: draft.limit ?? Boolean(saved), from: draft.since ?? saved?.from ?? "07:00",
+    to: draft.until ?? saved?.to ?? "22:00", catchUp: draft.catchUp ?? auto.catch_up,
+  };
+}
+
+// The request body for what the form shows: only what the chosen interval uses.
+function autoBody(v) {
+  const interval = !FIXED.has(v.every);
+  return { day: v.every === "weekly" ? Number(v.day) : null, hours: v.every === "custom" ? Number(v.hours) : null,
+    window: interval && v.limit ? { from: v.from, to: v.to } : null, catch_up: v.catchUp };
+}
+
+function autoValid(v) {
+  if (v.every === "off") return true;
+  if (FIXED.has(v.every) && !v.at) return false;
+  if (v.every === "custom" && !(Number.isInteger(Number(v.hours)) && Number(v.hours) >= 1 && Number(v.hours) <= MAX_HOURS)) return false;
+  return !(!FIXED.has(v.every) && v.limit && (!v.from || !v.to || v.from === v.to));
+}
+
 function autoForm() {
-  const every = autoDraft?.every ?? auto.every;
-  const at = autoDraft?.at ?? auto.at ?? "09:00";
-  const unchanged = () => !auto.damaged && (autoDraft?.every ?? auto.every) === auto.every
-    && (every !== "24h" || (autoDraft?.at ?? at) === auto.at);
-  const save = btn("저장", (e) => busy(e.currentTarget, () => saveAuto(every, autoDraft?.at ?? at, false)),
+  const v = autoValues();
+  const interval = v.every !== "off" && !FIXED.has(v.every);
+  const draft = (change, repaint) => { autoDraft = { ...autoDraft, ...change }; repaint ? paintAuto() : check(); };
+  const unchanged = () => {
+    const now = autoValues(), body = autoBody(now), kept = autoBody({ ...now, every: auto.every, day: auto.day ?? 0, hours: auto.hours ?? 3,
+      limit: Boolean(auto.window), from: auto.window?.from ?? "07:00", to: auto.window?.to ?? "22:00", catchUp: auto.catch_up });
+    return !auto.damaged && now.every === auto.every && JSON.stringify(body) === JSON.stringify(kept)
+      && (!FIXED.has(now.every) || now.at === auto.at);
+  };
+  const save = btn("저장", (e) => busy(e.currentTarget, () => saveAuto(autoValues().every, autoValues().at, false, autoBody(autoValues()))),
     { attrs: { "data-key": "auto-save" } });
-  const check = () => { save.disabled = unchanged() || (every === "24h" && !(autoDraft?.at ?? at)); };
-  const select = h("select", { "data-key": "auto-every", onchange: (e) => { autoDraft = { ...autoDraft, every: e.target.value }; paintAuto(); } },
-    EVERY.map(([value, label]) => h("option", { value, selected: value === every }, label)));
-  const time = h("input", { type: "time", class: "input", value: at, "data-key": "auto-at",
-    oninput: (e) => { autoDraft = { ...autoDraft, at: e.target.value }; check(); } });
+  const check = () => { save.disabled = unchanged() || !autoValid(autoValues()); };
+  const select = h("select", { "data-key": "auto-every", onchange: (e) => draft({ every: e.target.value }, true) },
+    EVERY.map(([value, label]) => h("option", { value, selected: value === v.every }, label)));
+  const day = h("select", { "data-key": "auto-day", onchange: (e) => draft({ day: Number(e.target.value) }) },
+    DAYS.map((label, index) => h("option", { value: String(index), selected: index === Number(v.day) }, label)));
+  const time = (key, value, name, label) => h("input", { type: "time", class: "input", value, "data-key": key, "aria-label": label,
+    oninput: (e) => draft({ [name]: e.target.value }) });
+  const hours = h("input", { type: "number", class: "input", min: "1", max: String(MAX_HOURS), step: "1", value: String(v.hours),
+    "data-key": "auto-hours", oninput: (e) => draft({ hours: e.target.value }) });
   check();
+  const last = auto.history[auto.history.length - 1];
   const next = auto.every === "off" ? "꺼져 있습니다."
     : auto.paused ? "멈춰 있습니다."
       : auto.running ? "지금 자동 동기화 중입니다."
-        : auto.next && new Date(auto.next) > new Date() ? `다음 실행: ${when(auto.next)}`
-          : "다음 실행: 작업이 없을 때 곧 시작합니다.";
+        : auto.next && new Date(auto.next) > new Date() ? `다음 동기화: ${when(auto.next)}`
+          : "다음 동기화: 작업이 없을 때 곧 시작합니다.";
+  const line = auto.every === "off" ? next
+    : [autoWords(auto), last && `마지막 ${when(last.ended_at)} ${(RUNS[last.result] || [last.result])[0]}`,
+      auto.running || auto.paused || !auto.next || new Date(auto.next) <= new Date() ? next.replace(/^다음 동기화: /, "다음 ") : `다음 ${when(auto.next)}`]
+      .filter(Boolean).join(" · ");
   // The switch pauses what is set; the saved schedule stays. It is only there while a schedule is on.
   const pause = auto.every !== "off" && !auto.damaged && switchControl({ label: "일시 중지", checked: auto.paused, key: "auto-pause",
     onchange: (value) => saveAuto(auto.every, auto.at, value) });
+  const limit = interval && switchControl({ label: "실행 시간대 제한", checked: v.limit, key: "auto-limit",
+    onchange: (value) => { draft({ limit: value }, true); } });
+  const catchUp = v.every !== "off" && switchControl({ label: "꺼져 있던 동안 놓친 동기화는 시작할 때 한 번 실행", checked: v.catchUp, key: "auto-catchup",
+    onchange: (value) => { draft({ catchUp: value }); } });
   return h("div", { class: "card pad stack autocard" },
     h("h2", { class: "section-title" }, "자동 동기화"),
-    h("div", { class: "row autoform" }, field("auto-every", "주기", select), every === "24h" && field("auto-at", "시각", time), save),
-    h("p", { class: "small num", role: "status" }, next),
+    h("div", { class: "row autoform" }, field("auto-every", "주기", select),
+      v.every === "weekly" && field("auto-day", "요일", day),
+      FIXED.has(v.every) && field("auto-at", "시각", time("auto-at", v.at, "at", "시각")),
+      v.every === "custom" && field("auto-hours", "시간 (1–168)", hours), save),
+    limit,
+    interval && v.limit && h("div", { class: "row autoform" }, field("auto-since", "부터", time("auto-since", v.from, "since", "시작 시각")),
+      field("auto-until", "까지", time("auto-until", v.to, "until", "끝 시각"))),
+    catchUp,
+    h("p", { class: "small num", role: "status", "data-key": "auto-status" }, line),
     pause,
-    h("p", { class: "help" }, "askdb가 켜져 있을 때만 동작합니다. 놓친 시각은 질문이 5분 동안 없을 때 실행합니다. 질문이 들어오면 자동 동기화는 중지하고 나중에 다시 합니다."));
+    h("p", { class: "help" }, "askdb가 켜져 있을 때만 실행됩니다. 컴퓨터에 따로 등록하지 않으며, 꺼져 있던 동안의 시각은 켠 뒤 질문이 5분 동안 없을 때 실행합니다. 질문이 들어오면 자동 동기화는 중지하고 나중에 다시 합니다. 시각은 이 컴퓨터의 시계를 따릅니다."));
 }
 
 // Time · result · what it read or why not: one row per run.
@@ -694,7 +773,7 @@ function nameDialog(title, value, ok, submit) {
 function createDialog(parent) {
   nameDialog(parent ? `‘${nodeOf(parent).name}’의 하위 분류` : "새 분류", "", "만들기", async (name) => {
     const { category } = await createCategory(name, parent);
-    folded.delete(parent);
+    if (parent) fold.open(parent, { quiet: true });
     paintSources();
     // The new row takes the focus, after the dialog has handed it back to its opener.
     document.getElementById("dlg").addEventListener("close", () => focusRow(category.id), { once: true });
@@ -790,6 +869,7 @@ function categoryItems(id) {
   return [
     { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => { keep(id); renameDialog(id); } },
     { label: "하위 분류", icon: "folder-plus", disabled: depthOf(node) >= DEPTH, onSelect: () => { keep(id); createDialog(id); } },
+    ...(childrenOf(id).length ? fold.menuItems(id) : []),
     { label: "이동…", icon: "move", onSelect: () => { keep(id); moveDialog(id); } },
     "sep",
     { label: "삭제", icon: "trash", hint: "Delete", danger: true, onSelect: () => { keep(id); removeCategory(id); } },
@@ -804,10 +884,13 @@ const keep = (id) => { if (app.state.mode !== "app") focusRow(id); };
 
 function treeRow(id, name, level, { parent = false, menu = false } = {}) {
   const count = countOf(id);
-  return h("div", { class: `cat-row cat-d${level}`, role: "treeitem", tabindex: "-1", "data-id": id, "data-key": `cat-${id}`,
-    "aria-level": String(level), "aria-selected": String(selected === id), "aria-expanded": parent ? String(!folded.has(id)) : null,
-    "aria-label": `${name}, 자료 ${count}개` },
+  // 자료 분류 (source), 미분류 (unfiled) and 전체: the kind is in the icon, the weight and the label, not only the colour.
+  const kind = id === "none" ? "unfiled" : "source";
+  return h("div", { class: `cat-row cat-d${level}`, role: "treeitem", tabindex: "-1", "data-id": id, "data-key": `cat-${id}`, "data-kind": kind,
+    "aria-level": String(level), "aria-selected": String(selected === id), "aria-expanded": parent ? String(fold.isOpen(id)) : null,
+    "aria-label": `${kind === "unfiled" ? "정리 안 된 자료" : id === "all" ? "자료 전체" : `자료 분류 ${name}`}, 자료 ${count}개` },
   h("span", { class: "cat-chev" }, parent && icon("chev")),
+  icon(kind === "unfiled" ? "inbox" : "src", "cat-kind kind-ico"),
   h("span", { class: "cat-name", title: name }, name),
   h("span", { class: "cat-n" }, num(count)),
   menu ? h("button", { type: "button", class: "cat-more", tabindex: "-1", "aria-label": `${name} 메뉴`, "data-key": `catmore-${id}` }, icon("more"))
@@ -815,12 +898,13 @@ function treeRow(id, name, level, { parent = false, menu = false } = {}) {
 }
 
 function paintTree() {
+  fold.sync();
   const found = [treeRow("all", "전체", 1)];
   const walk = (parent, level) => {
     for (const node of childrenOf(parent)) {
       const parentRow = childrenOf(node.id).length > 0;
       found.push(treeRow(node.id, node.name, level, { parent: parentRow, menu: true }));
-      if (!folded.has(node.id)) walk(node.id, level + 1);
+      if (fold.isOpen(node.id)) walk(node.id, level + 1);
     }
   };
   walk(null, 1);
@@ -828,6 +912,7 @@ function paintTree() {
   fill(tree, found);
   const stop = rowOf(focused) || rowOf(selected) || rows()[0];
   stop?.setAttribute("tabindex", "0");
+  fold.refresh();
 
   const option = (value, label, level) => h("option", { value, selected: value === selected },
     `${"　".repeat(level - 1)}${label} (${countOf(value)})`);
@@ -844,8 +929,7 @@ function choose(id) {
 }
 
 function setFolded(id, value) {
-  folded[value ? "add" : "delete"](id);
-  paintTree();
+  fold.set(id, !value);
   focusRow(id);
 }
 
@@ -859,7 +943,7 @@ function onTreeClick(e) {
   }
   focused = id;
   if (e.target.closest(".cat-chev") && row.hasAttribute("aria-expanded")) {
-    setFolded(id, !folded.has(id));
+    fold.toggle(id);
     return;
   }
   choose(id);

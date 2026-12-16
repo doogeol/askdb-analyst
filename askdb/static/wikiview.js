@@ -318,11 +318,12 @@ export function createPreview({ render, onLine }) {
 }
 
 // An excerpt as plain words: link syntax is cut to its label (`[[a|b]]` → b, `[[a]]` → a, `[x](y.md)` → x, an image to
-// its alt), and the markers that open a line (heading, quote, list, task) are dropped. `from`/`to` (UTF-16 offsets of
-// a part to keep marked, optional) are carried to the cleaned text. Input is capped and the patterns are bounded.
+// its alt), keyword markers (`{{k:…}}`, keywords.js) to their words, and the markers that open a line (heading, quote,
+// list, task) are dropped. `from`/`to` (UTF-16 offsets of a part to keep marked, optional) are carried to the cleaned text. Input is capped and the patterns are bounded.
 const EXCERPT_MAX = 800;
 const LEAD = /^[ \t]*(?:(?:#{1,6}|>|[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?){1,4}/;
 const SYNTAX = /!?\[\[([^\]\n|]{1,200})(?:\|([^\]\n]{0,200}))?\]\]|!?\[([^\]\n]{0,200})\]\(([^)\s]{1,300})\)/g;
+const KEYWORD = /\{\{[a-z]:[^{}\n`]{0,196}\}\}/g;   // the closed marks of keywords.js markAt: the two markers go
 
 export function plainExcerpt(value, from = -1, to = -1) {
   const text = String(value ?? "").slice(0, EXCERPT_MAX);
@@ -333,8 +334,16 @@ export function plainExcerpt(value, from = -1, to = -1) {
   SYNTAX.lastIndex = begin;
   for (let found = SYNTAX.exec(text); found; found = SYNTAX.exec(text)) {
     const label = found[1] !== undefined ? (found[2] !== undefined && found[2].trim() ? found[2] : found[1].replace(/\\$/, "").replace(/#.*$/, "")) : found[3];
-    cuts.push([found.index, found.index + found[0].length, label.trim()]);
+    cuts.push([found.index, found.index + found[0].length, label.trim().replace(KEYWORD, (whole) => whole.slice(4, -2))]);
   }
+  const linked = cuts.length;
+  KEYWORD.lastIndex = begin;
+  for (let found = KEYWORD.exec(text); found; found = KEYWORD.exec(text)) {
+    const a = found.index, b = a + found[0].length;
+    if (cuts.slice(0, linked).some(([x, y]) => a < y && b > x)) continue;   // inside a link: its label is what shows
+    cuts.push([a, a + 4, ""], [b - 2, b, ""]);
+  }
+  cuts.sort((x, y) => x[0] - y[0]);
   let out = "", at = 0;
   const map = [];   // [originalStart, originalEnd, newStart, newEnd]
   for (const [a, b, label] of cuts) {

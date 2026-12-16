@@ -38,10 +38,17 @@ def sync(project):
 @pytest.fixture
 def fake(monkeypatch):
     monkeypatch.setenv(vectors.ENV, "fake")
+    monkeypatch.setattr(vectors, "AUTO_THREAD", False)  # the tests call pump() with their own clock
+    monkeypatch.setattr(vectors, "on_battery", lambda: False)
     yield
     vectors.stop_all()
     vectors._jobs.clear()
     vectors._held.clear()
+    vectors._due.clear()
+    vectors._known.clear()
+    vectors._usage.clear()
+    vectors._warnings.clear()
+    vectors._coverage_cache.clear()
 
 
 @pytest.fixture
@@ -240,33 +247,28 @@ def test_the_worker_process_answers_with_the_fake_model(project):
     assert vectors.status(project)["state"] == "done"
 
 
-def test_onnx_runs_stay_within_512_tokens_and_the_run_budget(monkeypatch):
-    """The tokenizer truncates to e5's 512 tokens; the batches are cut by padded tokens."""
+def test_onnx_runs_stay_within_512_tokens_and_the_run_budget(monkeypatch, tmp_path):
+    """The tokenizer truncates to e5's 512 tokens; the CPU's batches are cut by padded tokens."""
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers import models, pre_tokenizers, processors
+
+    from fakeort import FakeOrt
 
     vocab = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "passage:": 4, "query:": 5, "가": 6}
     tok = tokenizers.Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     tok.post_processor = processors.TemplateProcessing(single="<s> $A </s>", special_tokens=[("<s>", 0), ("</s>", 2)])
     tok.enable_truncation(vectors.MAX_TOKENS)
-    runs = []
-
-    class Session:
-        def run(self, _, feed):
-            ids = feed["input_ids"]
-            runs.append(ids.shape)
-            return [np.ones((*ids.shape, vectors.DIM), dtype=np.float32)]
-
-    embedder = vectors.OnnxEmbedder.__new__(vectors.OnnxEmbedder)
-    embedder.id, embedder.dim, embedder.floor, embedder.spread = vectors.MODEL_ID, vectors.DIM, vectors.FLOOR, vectors.SPREAD
-    embedder.tokenizer, embedder.pad, embedder.session = tok, 1, Session()
-    embedder.inputs = {"input_ids", "attention_mask", "token_type_ids"}
+    monkeypatch.setattr(vectors, "load_tokenizer", lambda folder: tok)
+    ort = FakeOrt()
+    embedder = vectors.OnnxEmbedder(tmp_path, mode="cpu", ort=ort)
+    ort.runs.clear()
     texts = ["가 " * 3000, "가", "가 " * 600] + ["가 가"] * 20
     lengths = [len(ids) for ids in embedder.tokens(texts, "passage")]
     assert max(lengths) == vectors.MAX_TOKENS and lengths[1] < 10
     out = embedder.embed(texts)
     assert out.shape == (len(texts), vectors.DIM) and np.allclose(np.linalg.norm(out, axis=1), 1)
+    runs = [shape for _, shape in ort.runs]
     assert all(width <= vectors.MAX_TOKENS and rows * width <= vectors.TOKENS_PER_RUN for rows, width in runs)
     assert sum(rows for rows, _ in runs) == len(texts)
 
@@ -302,7 +304,8 @@ def test_settings_page_routes(project, monkeypatch):
         client.cookies.set("askdb_8765", "tok")
         path = "/api/projects/t/semantic"
         shown = client.get(path).json()
-        assert shown["model"] == {"name": vectors.LABEL, "licence": "MIT", "present": True}
+        assert shown["model"] == {"name": vectors.LABEL, "licence": "MIT", "present": True, "id": "fake-hash-256",
+                                  "dim": 256, "version": vectors.REVISION[:7]}
         assert shown["state"] == "idle" and shown["enabled"] is True and shown["words"] == "대기"
         assert client.post(path + "/start", json={}, headers=post).status_code == 200
         vectors.wait_idle(project)

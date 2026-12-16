@@ -549,8 +549,9 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection"}  # numbered evidence is on by default (0.7b)
+                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval"}  # numbered evidence is on by default (0.7b)
     assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
+    assert entry["retrieval"]["keyword_runs"] == 1  # how the documents were found (의미 검색 or keywords alone)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
     assert isinstance(entry["seconds"], float) and sql in entry["digest"]
     assert isinstance(entry["sources"], list)  # filled by the docs search

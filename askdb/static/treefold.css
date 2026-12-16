@@ -1,0 +1,37 @@
+/* Fold and unfold (treefold.js): the chevron button, the control bar, the dots of a closed folder and the
+   120 ms of the rows that come and go. Nothing here sets a size by script. */
+.tf-sprite{position:absolute;width:0;height:0;overflow:hidden}
+.tf-chev{appearance:none;flex:none;display:grid;place-items:center;width:24px;height:24px;margin:-4px;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:inherit;cursor:pointer}
+.tf-chev:hover{background:var(--bg-press)}
+.tf-chev:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.tf-chev .icon{width:14px;height:14px;pointer-events:none}
+.tf-bar{flex:0 1 auto;min-width:0;overflow:hidden;display:flex;align-items:center;gap:2px;padding:0 var(--sp-2)}
+.tf-bar[hidden]{display:none}
+.wk-tools>.tf-bar{flex:1 1 0}
+.tf-bar .tf-act:disabled,.tf-bar .tf-over:disabled{opacity:.4}
+.tf-bar .tf-over{display:none}
+.tf-bar.tf-narrow .tf-act{display:none}
+.tf-bar.tf-narrow .tf-over{display:inline-flex}
+.tf-dots{flex:none;display:inline-flex;align-items:center;gap:3px;margin:0 2px}
+.tf-dot{width:7px;height:7px;border-radius:50%;box-sizing:border-box}
+.tf-dot.is-here{border:2px solid var(--accent);background:transparent}
+.tf-dot.is-attn{background:var(--accent)}
+@keyframes tf-in{from{max-height:0;opacity:0;overflow:hidden}to{max-height:48px;opacity:1;overflow:hidden}}
+@keyframes tf-out{from{max-height:48px;opacity:1;overflow:hidden}to{max-height:0;opacity:0;overflow:hidden}}
+@keyframes tf-flash{from{background:var(--accent-soft)}to{background:transparent}}
+.tf-in{animation:tf-in 120ms var(--ease,ease-out) both}
+.tf-out{animation:tf-out 120ms var(--ease,ease-in) both;pointer-events:none}
+.tf-flash{animation:tf-flash 1.2s ease-out}
+@media (pointer:coarse){
+  .tf-chev{width:40px;height:40px;margin:-12px}
+  .tf-bar .tf-act,.tf-bar .tf-over{min-width:40px;min-height:40px}
+}
+@media (prefers-reduced-motion:reduce){.tf-in,.tf-out,.tf-flash{animation:none}}
+@media (forced-colors:active){
+  .tf-chev:focus-visible{outline:2px solid Highlight}
+  .tf-dot.is-here{border-color:Highlight}
+  .tf-dot.is-attn{background:Highlight}
+}
+.tf-bar .btn:focus-visible{outline-offset:-2px}
+/* A long tree: rows out of sight are not laid out (the row height is fixed, so the scroll bar is right). */
+.tf-big>:is(.ex-row,.wk-trow,.cat-row){content-visibility:auto;contain-intrinsic-size:auto var(--row,32px)}

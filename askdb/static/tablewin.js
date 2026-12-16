@@ -1,9 +1,10 @@
 // One table of a wiki page in a window of its own, opened from the link under it (wiki.js). The address is
-// `/?table#project=…&page=…&n=…` (and `t` the theme, `z` the zoom, `u` when text was not saved at the click): a reload
+// `/?table#project=…&page=…&n=…` (and `t` the theme, `k` the keyword colours, `z` the zoom, `u` when text was not saved at the click): a reload
 // reads the same again, and nothing of it is sent to the server but the page's path. The window reads the saved page,
 // secrets masked, once; it writes nothing and starts no timer, sync or autosave.
 import { h } from "./ui.js";
 import * as markdown from "./markdown.js";
+import * as keywords from "./keywords.js";
 import { hooks, linkKey } from "./wikiview.js";
 import { createZoom } from "./wikizoom.js";
 import { LINK_MARK, tablesOf, withoutFront } from "./wikitext.js";
@@ -19,6 +20,12 @@ const scroll = $("tw-scroll"), sheet = $("tw-sheet"), title = $("tw-title"), not
 
 const theme = given.get("t");
 if (theme === "light" || theme === "dark") root.setAttribute("data-theme", theme);
+// 중요 키워드 색 강조 as the opening window had it (wiki.js keywordsWord): "mode-strength-kinds-cells"; normalize() keeps
+// only what it knows, so an edited address can only pick one of the choices.
+const [kwMode, kwStrength, kwKinds = "nwdt", kwCells] = String(given.get("k") || "").split("-");
+keywords.setPrefs({ mode: kwMode, strength: kwStrength, cells: kwCells === "1",
+  kinds: Object.fromEntries(keywords.TOGGLED.map((kind) => [kind, kwKinds.includes(kind)])) });
+keywords.applyRoot(root);
 root.setAttribute("data-mode", matchMedia("(min-width: 1024px)").matches ? "desktop" : "app");
 
 const keep = (name, value) => {

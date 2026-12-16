@@ -11,9 +11,9 @@ from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
           "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css",
-          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css",
+          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css",
           "table.html", "tablewin.css",
-          "launcher.html", "launcher.css"}  # the desktop app's 연결 선택
+          "launcher.html", "launcher.css", "treekinds.css"}  # the desktop app's 연결 선택
 SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
@@ -23,7 +23,7 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
            "connections.js",
-           "picker.js", "paths.js"}  # the native selection window and the paths written the way their computer writes them
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -101,7 +101,10 @@ def test_only_the_app_opens_windows_and_stores():
             assert 'export const KEYS = ["askdb.mode", "askdb.theme", "askdb.ui"];' in text
             assert set(re.findall(r"localStorage\.\w+\(([^,)]*)", text)) == {"key"}
             continue
-        if name != "app.js":
+        if name == "layout.js":  # 본문 너비 before the first paint: it reads the UI prefs once and writes nothing
+            assert "window.open" not in text and text.count("localStorage") == 1
+            assert "localStorage.getItem(UI_KEY)" in text and f'const UI_KEY = "{KEYS["UI_KEY"]}";' in text
+        elif name != "app.js":
             assert "window.open" not in text and "localStorage" not in text, name
     app = scripts["app.js"]
     used = re.findall(r"localStorage\.\w+\(([^,)]*)", app)
@@ -281,7 +284,7 @@ def test_a_changed_cell_keeps_its_escapes():
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "cell.js"
         path.write_text(script, encoding="utf-8")
-        out = subprocess.run([str(JSC), str(path)], capture_output=True, text=True, timeout=30, check=True).stdout
+        out = subprocess.run([str(JSC), str(path)], capture_output=True, text=True, encoding="utf-8", timeout=30, check=True).stdout
     assert [json.loads(line) for line in out.splitlines()] == list(cases.values())
 
 
@@ -869,6 +872,16 @@ def test_a_sync_says_what_it_skipped_read_and_could_not_read():
     assert "`읽지 못함 ${num(" in sources and "개(다시 시도하지 않음, 파일이 바뀌면 다시 시도)`" in sources
     assert "`다음 동기화에 다시 시도 ${num(" in sources and "`읽은 양 ${upload.bytes(" in sources
     assert "s.reading && `읽음 ${num(" in jobs
+
+
+def test_the_density_radios_change_the_density():
+    """설정 › 화면 › 밀도 was drawn with an empty handler: choosing 촘촘하게 did nothing (0.8.6)."""
+    text = static_files()["settings.js"]
+    row = text[text.index('segment("density"'):]
+    row = row[:row.index("),\n")]
+    assert "app.chooseDensity(value)" in row and "() => {}" not in row
+    app = static_files()["app.js"]
+    assert "function chooseDensity(value)" in app and 'setPref("density"' in app
 
 
 def test_every_module_of_the_page_parses():

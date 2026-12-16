@@ -13,13 +13,21 @@ import json
 import re
 import time
 import traceback
+import zlib
 from functools import partial
 from pathlib import Path
 
 from . import backup, osdep, repo_watch, reports
 from .ingest import redact
 
-EVERY = {"off": None, "1h": dt.timedelta(hours=1), "6h": dt.timedelta(hours=6), "24h": dt.timedelta(days=1)}
+# Interval schedules count from the end of the last run; the others come due at a wall-clock time.
+# "24h" is the old name of "daily at `at`" and stays so that settings written by 0.8 read unchanged.
+INTERVALS = {"1h": 1, "2h": 2, "3h": 3, "4h": 4, "6h": 6, "8h": 8, "12h": 12}
+FIXED = {"24h": dt.timedelta(days=1), "weekdays": dt.timedelta(days=1), "weekly": dt.timedelta(days=7)}
+EVERY = {"off": None, **{key: dt.timedelta(hours=hours) for key, hours in INTERVALS.items()}, **FIXED, "custom": None}
+EVERY_WORDS = "off, 1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h, weekdays, weekly, custom"
+MAX_HOURS = 168
+JITTER = 15  # seconds at most, fixed per project: several projects due together do not start together
 AT = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 HISTORY, PAUSE_AFTER, MAX_BYTES, MAX_REASON = 30, 3, 1_000_000, 500
 ASK_QUIET = 300  # seconds without a question before an automatic sync may start
@@ -49,8 +57,28 @@ def file_of(project) -> Path:
 
 
 def default() -> dict:
-    return {"version": 1, "every": "off", "at": None, "paused": False, "fails": 0, "yields": 0,
-            "next": None, "history": []}
+    """Version 1 files lack `day`, `hours`, `window` and `catch_up`; they read as these values."""
+    return {"version": 2, "every": "off", "at": None, "day": None, "hours": None, "window": None,
+            "catch_up": True, "paused": False, "fails": 0, "yields": 0, "next": None, "history": []}
+
+
+def _time(value) -> bool:
+    return isinstance(value, str) and AT.fullmatch(value) is not None
+
+
+def _window(value) -> bool:
+    return value is None or (isinstance(value, dict) and set(value) == {"from", "to"}
+                             and _time(value["from"]) and _time(value["to"]) and value["from"] != value["to"])
+
+
+def _int(value, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
+def _shape(every, at, day, hours) -> bool:
+    """Whether what an `every` needs is there; surplus fields of an older or hand-written file are ignored."""
+    return ((every not in FIXED or at is not None) and (every != "weekly" or day is not None)
+            and (every != "custom" or hours is not None))
 
 
 def _local_time(value) -> bool:
@@ -66,9 +94,12 @@ def _checked(data) -> dict | None:
         return None
     data = {**default(), **data}
     every, at = data["every"], data["at"]
-    good = (data["version"] == 1 and isinstance(every, str) and every in EVERY
-            and (at is None or isinstance(at, str) and AT.fullmatch(at) is not None)
-            and (every != "24h" or at is not None)
+    good = (data["version"] in (1, 2) and isinstance(every, str) and every in EVERY
+            and (at is None or _time(at))
+            and (data["day"] is None or _int(data["day"], 0, 6))
+            and (data["hours"] is None or _int(data["hours"], 1, MAX_HOURS))
+            and _window(data["window"]) and _shape(every, at, data["day"], data["hours"])
+            and isinstance(data["catch_up"], bool)
             and isinstance(data["paused"], bool)
             and all(type(data[key]) is int and data[key] >= 0 for key in ("fails", "yields"))
             and (data["next"] is None or _local_time(data["next"]))
@@ -76,6 +107,7 @@ def _checked(data) -> dict | None:
     if not good:
         return None
     data["history"] = [run for run in data["history"] if isinstance(run, dict)][-HISTORY:]
+    data["version"] = 2  # a version 1 file is a subset of this shape: nothing is lost on the next write
     return data
 
 
@@ -104,15 +136,58 @@ def write(project, data: dict) -> None:
     osdep.replace(temporary, path)
 
 
-def next_run(every: str, at: str | None, moment: dt.datetime) -> str | None:
-    """When a schedule next comes due: after the interval, or for 24h at the next HH:MM."""
+def _clock(at: str) -> tuple[int, int]:
+    hour, minute = map(int, at.split(":"))
+    return hour, minute
+
+
+def inside(window: dict | None, moment: dt.datetime) -> bool:
+    """Whether a moment is in the allowed hours; a window may pass midnight (22:00 to 06:00)."""
+    if window is None:
+        return True
+    now_, start, end = moment.strftime("%H:%M"), window["from"], window["to"]
+    return start <= now_ < end if start < end else now_ >= start or now_ < end
+
+
+def opens(window: dict, moment: dt.datetime) -> dt.datetime:
+    """The first moment at or after `moment` that is in the window."""
+    if inside(window, moment):
+        return moment
+    hour, minute = _clock(window["from"])
+    found = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return found if found > moment else found + dt.timedelta(days=1)
+
+
+def gap(every: str, hours: int | None) -> dt.timedelta:
+    """The time between two runs."""
+    return dt.timedelta(hours=hours) if every == "custom" else EVERY[every]
+
+
+def next_run(every: str, at: str | None, moment: dt.datetime, *, day: int | None = None,
+             hours: int | None = None, window: dict | None = None) -> str | None:
+    """When a schedule next comes due. Everything is wall-clock arithmetic on naive local times, so
+    a change of summer time moves nothing: "09:00" stays 09:00 and "every 3 hours" is 3 hours of the
+    clock on the wall. `day` counts from Monday = 0."""
     if every == "off":
         return None
-    if every != "24h":
-        return stamp(moment + EVERY[every])
-    hour, minute = map(int, at.split(":"))
-    found = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return stamp(found if found > moment else found + dt.timedelta(days=1))
+    if every in FIXED:
+        hour, minute = _clock(at)
+        found = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if found <= moment:
+            found += dt.timedelta(days=1)
+        if every == "weekdays":
+            while found.weekday() >= 5:
+                found += dt.timedelta(days=1)
+        elif every == "weekly":
+            found += dt.timedelta(days=(day - found.weekday()) % 7)
+        return stamp(found)
+    found = moment + gap(every, hours)
+    return stamp(found if window is None else opens(window, found))
+
+
+def schedule_of(data: dict) -> dict:
+    """The keyword arguments of `next_run` that a settings dict holds."""
+    return {"day": data["day"], "hours": data["hours"], "window": data["window"]}
 
 
 def _synced_since_yield(project, data: dict) -> bool:
@@ -141,28 +216,57 @@ def summary(project) -> dict:
         return {}
 
 
-def change(project, every: str, at: str | None, paused: bool) -> None:
-    """Save what the person chose. ValueError names what is wrong."""
+def jitter(project) -> dt.timedelta:
+    """A few seconds, the same every time for one project."""
+    return dt.timedelta(seconds=zlib.crc32(str(project.root).encode("utf-8")) % (JITTER + 1))
+
+
+KEEP = object()
+
+
+def change(project, every: str, at: str | None, paused: bool, *, day=KEEP, hours=KEEP, window=KEEP, catch_up=KEEP) -> None:
+    """Save what the person chose; a field that is not given keeps its saved value (older callers
+    send none). ValueError names what is wrong."""
     if not (isinstance(every, str) and every in EVERY):
-        raise ValueError("every: off, 1h, 6h, 24h 중 하나여야 합니다.")
-    if at is not None and not (isinstance(at, str) and AT.fullmatch(at)):
+        raise ValueError(f"every: {EVERY_WORDS} 중 하나여야 합니다.")
+    if at is not None and not _time(at):
         raise ValueError("at: HH:MM 형식의 시각이어야 합니다.")
-    if every == "24h" and at is None:
-        raise ValueError("매일 동기화할 시각을 고르세요.")
-    at = at if every == "24h" else None
+    if every in FIXED and at is None:
+        raise ValueError("동기화할 시각을 고르세요.")
     data, damaged = read(project)
+    day = data["day"] if day is KEEP else day
+    hours = data["hours"] if hours is KEEP else hours
+    window = data["window"] if window is KEEP else window
+    catch_up = data["catch_up"] if catch_up is KEEP else catch_up
+    if day is not None and not _int(day, 0, 6):
+        raise ValueError("day: 0(월요일)부터 6(일요일) 사이의 정수여야 합니다.")
+    if every == "weekly" and day is None:
+        raise ValueError("동기화할 요일을 고르세요.")
+    if hours is not None and not _int(hours, 1, MAX_HOURS):
+        raise ValueError(f"hours: 1부터 {MAX_HOURS} 사이의 정수여야 합니다.")
+    if every == "custom" and hours is None:
+        raise ValueError(f"몇 시간마다 동기화할지 1부터 {MAX_HOURS} 사이의 수로 입력하세요.")
+    if not _window(window):
+        raise ValueError("window: 시작과 끝이 서로 다른 HH:MM 시각 두 개여야 합니다.")
+    if not isinstance(catch_up, bool):
+        raise ValueError("catch_up: true 또는 false 여야 합니다.")
+    interval = every in INTERVALS or every == "custom"
+    at = at if every in FIXED else None
+    day = day if every == "weekly" else None
+    hours = hours if every == "custom" else None
+    window = window if interval else None
     if damaged:  # kept beside the new one, never silently lost
         with contextlib.suppress(FileNotFoundError):
             osdep.replace(file_of(project), file_of(project).with_name("autosync.json.bad"))
-    moved = (every, at) != (data["every"], data["at"])
+    moved = (every, at, day, hours, window) != tuple(data[key] for key in ("every", "at", "day", "hours", "window"))
     resumed = data["paused"] and not paused
     if moved or resumed:
         data["yields"] = 0
     if not paused:
         data["fails"] = 0
     if moved or resumed or data["next"] is None:
-        data["next"] = next_run(every, at, now())
-    data.update(every=every, at=at, paused=paused)
+        data["next"] = next_run(every, at, now(), day=day, hours=hours, window=window)
+    data.update(every=every, at=at, day=day, hours=hours, window=window, catch_up=catch_up, paused=paused)
     write(project, data)
 
 
@@ -176,7 +280,7 @@ def record(project, result: str, reason: str, started_at: str, stats: dict | Non
     moment = now()
     run = {"started_at": started_at, "ended_at": stamp(moment), "result": result, "reason": reason, "stats": stats}
     data["history"] = [*data["history"], run][-HISTORY:]
-    data["next"] = next_run(data["every"], data["at"], moment)
+    data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
     if result == "ok":
         data["fails"] = data["yields"] = 0
     elif result == "failed":
@@ -249,13 +353,25 @@ def _due(project, hub, moment: dt.datetime) -> str | None:
     if damaged or data["every"] == "off" or data["paused"]:
         return None
     if data["next"] is None:  # written by hand without one
-        data["next"] = next_run(data["every"], data["at"], moment)
+        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
         write(project, data)
-    if dt.datetime.fromisoformat(data["next"]) > moment or not _quiet(hub):
+    due = dt.datetime.fromisoformat(data["next"])
+    if due + jitter(project) > moment or not _quiet(hub):
         return None
     if hub.eval.get("running") or hub.wiki.get("running") or time.monotonic() < hub.auto.get("hold", 0):
         return None
-    return data["next"] if project.load()["sources"] else None
+    if not project.load()["sources"]:
+        return None
+    if moment - due > gap(data["every"], data["hours"]) and not data["catch_up"]:
+        # The PC was off for longer than a whole period: this run is let go, the next one is the next.
+        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
+        write(project, data)
+        return None
+    if not inside(data["window"], moment):  # overdue, but outside the allowed hours: when they open
+        data["next"] = stamp(opens(data["window"], moment))
+        write(project, data)
+        return None
+    return data["next"]
 
 
 async def tick(ctx) -> None:

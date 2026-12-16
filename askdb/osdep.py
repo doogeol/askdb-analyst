@@ -1017,3 +1017,92 @@ def unlock(handle) -> None:
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def physical_cores() -> int:
+    """The processor's physical cores where that can be told cheaply (macOS, Linux), else half of the
+    logical ones (Windows: most PCs run two threads a core). At least 1."""
+    logical = os.cpu_count() or 1
+    with contextlib.suppress(Exception):
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, timeout=3).stdout
+            return max(1, int(out.strip()))
+        if sys.platform.startswith("linux"):
+            cores = set(re.findall(r"physical id\s*:\s*(\d+)[\s\S]*?core id\s*:\s*(\d+)",
+                                   Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")))
+            if cores:
+                return len(cores)
+    return max(1, logical // 2 if logical >= 4 else logical)
+
+
+def peak_rss_mb() -> float | None:
+    """The most memory (resident set) this process has held, in MB; None where it cannot be told."""
+    with contextlib.suppress(Exception):
+        if WINDOWS:
+            return _windows_memory()[1]
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(peak / (1024 * 1024 if sys.platform == "darwin" else 1024), 1)  # bytes on macOS, KB elsewhere
+    return None
+
+
+def rss_mb() -> float | None:
+    """The memory (resident set) this process holds now, in MB; None where it cannot be told."""
+    with contextlib.suppress(Exception):
+        if WINDOWS:
+            return _windows_memory()[0]
+        statm = Path("/proc/self/statm")
+        if statm.is_file():
+            return round(int(statm.read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576, 1)
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())], capture_output=True, text=True, timeout=3).stdout
+        return round(int(out.strip()) / 1024, 1)
+    return None
+
+
+def _windows_memory() -> tuple[float, float]:
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    counters = Counters()
+    counters.cb = ctypes.sizeof(Counters)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE  # the pseudo handle -1: not cut to a 32-bit int on x64
+    try:  # kernel32 has it as K32GetProcessMemoryInfo since Windows 7; psapi.dll keeps the old name
+        info = kernel32.K32GetProcessMemoryInfo
+    except AttributeError:
+        info = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+    info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    info.restype = wintypes.BOOL
+    if not info(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        raise OSError(ctypes.get_last_error(), "GetProcessMemoryInfo")
+    return round(counters.WorkingSetSize / 1048576, 1), round(counters.PeakWorkingSetSize / 1048576, 1)
+
+
+def on_battery() -> bool:
+    """Whether the PC runs on its battery now (자동 업데이트 of 의미 검색 waits then). Raises when it cannot tell."""
+    if WINDOWS:
+        import ctypes
+
+        class Power(ctypes.Structure):
+            _fields_ = [("ACLineStatus", ctypes.c_byte), ("BatteryFlag", ctypes.c_byte),
+                        ("BatteryLifePercent", ctypes.c_byte), ("SystemStatusFlag", ctypes.c_byte),
+                        ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+        power = Power()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(power)):
+            return False
+        return power.ACLineStatus == 0
+    if sys.platform == "darwin":
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=3).stdout
+        return "'Battery Power'" in out
+    supplies = Path("/sys/class/power_supply")
+    mains = [p for p in supplies.glob("*") if (p / "type").is_file() and (p / "type").read_text().strip() == "Mains"]
+    return bool(mains) and all((p / "online").read_text().strip() == "0" for p in mains if (p / "online").is_file())

@@ -137,7 +137,8 @@ const tabOf = (cid) => tabs().find((tab) => tab.dataset.cid === cid);
 
 function makeTab(cid) {
   return h("button", { type: "button", class: "tb", role: "tab", id: `tab-${cid}`, "aria-controls": "v-ask", tabindex: "-1",
-    "data-cid": cid, "data-key": `tab-${cid}` },
+    "data-cid": cid, "data-kind": "chat", "data-key": `tab-${cid}` },
+  icon("chat", "tb-kind kind-ico"),
   h("span", { class: "tb-glyph", "aria-hidden": "true" }),
   h("span", { class: "tb-title" }),
   h("span", { class: "tb-text" }),
@@ -166,8 +167,8 @@ function paintTab(tab, found, active) {
   paintGlyph(tab.querySelector(".tb-glyph"), found.state);
   set(tab.querySelector(".tb-title"), found.title);
   set(tab.querySelector(".tb-text"), text);
-  attribute("aria-label", label);
-  attribute("title", folderLine(tab.dataset.cid, label));
+  attribute("aria-label", `대화 ${label}`);  // the kind is said, not only coloured (treekinds.css)
+  attribute("title", folderLine(tab.dataset.cid, `대화 · ${label}`));
   attribute("aria-selected", String(active));
   attribute("data-state", found.state);
   tab.querySelector(".tb-stop").hidden = found.state !== "answering" && found.state !== "queued";
@@ -469,11 +470,11 @@ function paintSheet(states) {
   fill(sheet.box, rows.map(([cid, found, [text, label]]) => {
     const mark = h("span", { class: "tb-glyph", "aria-hidden": "true" });
     paintGlyph(mark, found.state);
-    return h("div", { class: cid === activeCid() ? "tb-row active" : "tb-row", "data-state": found.state },
-      h("button", { type: "button", class: "tb-pick", "data-key": `sheet-${cid}`, "aria-label": label,
+    return h("div", { class: cid === activeCid() ? "tb-row active" : "tb-row", "data-state": found.state, "data-kind": "chat" },
+      h("button", { type: "button", class: "tb-pick", "data-key": `sheet-${cid}`, "aria-label": `대화 ${label}`,
         "aria-current": cid === activeCid() ? "true" : null,
         onclick: () => { sheet?.close(); activate(cid); } },
-      mark, h("span", { class: "tb-title" }, found.title), h("span", { class: "tb-text" }, text)),
+      icon("chat", "tb-kind kind-ico"), mark, h("span", { class: "tb-title" }, found.title), h("span", { class: "tb-text" }, text)),
       found.state === "answering" || found.state === "queued"
         ? h("button", { type: "button", class: "btn small tb-row-stop", "data-key": `sheet-stop-${cid}`,
           "aria-label": `${found.title} 답변 중지`, onclick: () => stopChat(cid) }, icon("stop"), "중지")

@@ -468,7 +468,7 @@ def test_project_locked_by_another_process_refuses(world):
     code = ("import sys\nfrom pathlib import Path\nfrom askdb import model\nfrom askdb.config import Project\n"
             "with model.locked(Project(Path(sys.argv[1]))):\n    print('ready', flush=True)\n    sys.stdin.readline()\n")
     proc = subprocess.Popen([sys.executable, "-c", code, str(world.src / "베타")], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, text=True, cwd=ROOT)
+                            stdout=subprocess.PIPE, text=True, encoding="utf-8", cwd=ROOT)
     try:
         assert proc.stdout.readline().strip() == "ready"
         with pytest.raises(move.MoveError) as caught:

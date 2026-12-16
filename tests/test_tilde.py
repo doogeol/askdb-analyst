@@ -28,7 +28,7 @@ def test_the_page_renderer_keeps_ranges(tmp_path):
 const {{ parse }} = await import({json.dumps(str(web.STATIC / "markdown.js"))});
 print(JSON.stringify({json.dumps([*RANGES, "~~옛~~ 2~5"], ensure_ascii=False)}.map((t) => parse(t))));
 """, encoding="utf-8")
-    found = subprocess.run([str(JSC), "-m", str(script)], capture_output=True, text=True, check=True).stdout
+    found = subprocess.run([str(JSC), "-m", str(script)], capture_output=True, text=True, encoding="utf-8", check=True).stdout
     *kept, struck = [json.dumps(nodes, ensure_ascii=False) for nodes in json.loads(found)]
     for text, nodes in zip(RANGES, kept):
         assert '"del"' not in nodes and "".join(re.findall(r'"text": "([^"]*)"', nodes)) == text

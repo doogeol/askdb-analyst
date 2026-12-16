@@ -31,7 +31,7 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import osdep
+from . import keywords, md, osdep
 from .config import Project
 from .db import LOCKED
 from .ingest import Loader, redact
@@ -290,7 +290,7 @@ class Page:
         given = self.meta.get("title")
         if not isinstance(given, (str, int)):
             heading = re.search(r"(?m)^#[ \t]+([^\n]{1,200})", self.before + (self.block or ""))
-            given = heading[1] if heading else "목차" if self.folder == "index" else self.name
+            given = keywords.strip(heading[1]) if heading else "목차" if self.folder == "index" else self.name
         return nfc(" ".join(CONTROL.sub("", str(given)).split()))[:200] or self.name
 
     @property
@@ -693,7 +693,8 @@ def load(con, project: Project, first_chunk_id: int, held: dict | None = None) -
                 if before != sha(raw):
                     if before is not None:
                         drop(page.rel)
-                    loader.store_document(SOURCE, page.rel, ".md", raw, text + attached)
+                    # the words alone: a keyword marker {{k:…}} is never searched or embedded
+                    loader.store_document(SOURCE, page.rel, ".md", raw, md.unmarked(text) + attached)
                 con.execute("INSERT INTO agents.wiki_pages VALUES (?,?,?,?,?,?,?)", [
                     page.rel, redact(page.title)[0], page.kind,
                     "reviewed" if page.status == "reviewed" else "draft", page.origin,

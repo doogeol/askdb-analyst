@@ -175,7 +175,7 @@ class Server:
                     pass
 
     def command(self, *args) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-m", "askdb", "remote", *args], capture_output=True, text=True,
+        return subprocess.run([sys.executable, "-m", "askdb", "remote", *args], capture_output=True, text=True, encoding="utf-8",
                               env=self.env, timeout=60)
 
     def daemon_pid(self) -> int:
@@ -369,7 +369,7 @@ def test_set_data_writes_the_setting_the_screen_writes(server):
     env = {k: v for k, v in server.env.items() if k != "ASKDB_DATA_DIR"}
     chosen = server.home / "chosen"
     done = subprocess.run([sys.executable, "-m", "askdb", "remote", "set-data", str(chosen)], env=env,
-                          capture_output=True, text=True, timeout=60, input="y\n")
+                          capture_output=True, text=True, encoding="utf-8", timeout=60, input="y\n")
     assert done.returncode == 0, done.stderr + done.stdout
     saved = json.loads((server.home / "cfg" / "location.json").read_text())
     assert Path(saved["workspace"]).name == "chosen"

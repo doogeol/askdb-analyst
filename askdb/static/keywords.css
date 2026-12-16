@@ -1,0 +1,53 @@
+/* 중요 키워드 색 강조 (keywords.js, askdb/keywords.py). Each kind = a colour + a cue that is not colour, so the
+   kinds stay apart for colour-blind readers, in grayscale print and in forced colours:
+     k 핵심어  weight 600            n 수치  dotted underline, even digits
+     w 경고    small bar at its left + 600 d 결론  solid underline + 600
+     t 이름    monospace face
+   The palette is five custom properties with fallbacks, so the design tokens (look.css) can replace them.
+   Contrast (tests/test_keywords_palette.py): at least 4.5:1 on every surface, light and dark, all strengths. */
+:root{
+--kw-key:var(--look-kw-key,#1946C5);--kw-num:var(--look-kw-num,#0E684D);--kw-warn:var(--look-kw-warn,#A72016);
+--kw-decision:var(--look-kw-decision,#6926D1);--kw-name:var(--look-kw-name,#7A4A12);
+--kw-ink:var(--ink,#1E1C18);--kw-mix:100%;--kw-weight:600;--kw-line:1px}
+@media screen{:root[data-theme=dark]{
+--kw-key:var(--look-kw-key-dark,#93B4FF);--kw-num:var(--look-kw-num-dark,#5CD6AE);--kw-warn:var(--look-kw-warn-dark,#FF9B8F);
+--kw-decision:var(--look-kw-decision-dark,#C8A8FF);--kw-name:var(--look-kw-name-dark,#E2C27A)}}
+@media screen and (prefers-color-scheme:dark){:root:not([data-theme]){
+--kw-key:var(--look-kw-key-dark,#93B4FF);--kw-num:var(--look-kw-num-dark,#5CD6AE);--kw-warn:var(--look-kw-warn-dark,#FF9B8F);
+--kw-decision:var(--look-kw-decision-dark,#C8A8FF);--kw-name:var(--look-kw-name-dark,#E2C27A)}}
+/* 강조 강도: 낮음 mixes the colour 70% with the text colour, 높음 makes the cues heavier; the colours never get lighter */
+:root[data-kw-strength=low]{--kw-mix:70%;--kw-weight:500}
+:root[data-kw-strength=high]{--kw-weight:700;--kw-line:2px}
+
+.kw{--kw-c:var(--kw-key);color:color-mix(in srgb,var(--kw-c) var(--kw-mix),var(--kw-ink));-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.kw-k{--kw-c:var(--kw-key);font-weight:var(--kw-weight)}
+.kw-n{--kw-c:var(--kw-num);font-variant-numeric:tabular-nums;text-decoration:underline dotted var(--kw-line);text-underline-offset:.2em;text-decoration-color:currentColor}
+/* the bar is the span's own left edge, so it never wraps away from the word (an inline-block before it would) */
+.kw-w{--kw-c:var(--kw-warn);font-weight:var(--kw-weight);border-left:.2em solid currentColor;padding-left:.2em}
+.kw-d{--kw-c:var(--kw-decision);font-weight:var(--kw-weight);text-decoration:underline solid var(--kw-line);text-underline-offset:.2em;text-decoration-color:currentColor}
+.kw-t{--kw-c:var(--kw-name);font-family:var(--mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:.92em}
+/* inside bold or a link the cue stays, the colour follows the run */
+:is(strong,b) .kw{font-weight:700}
+.md-link .kw,a .kw{color:inherit}
+:root[data-kw=off] .kw{color:inherit;font:inherit;text-decoration:none;border:0;padding:0}
+
+/* 찾기 and search snippets keep their own look: a background mark, never a keyword colour */
+mark .kw,.kw mark{color:inherit}
+
+/* forced colours: system colours only; the cues carry the kinds */
+@media (forced-colors:active){
+.kw{color:CanvasText;forced-color-adjust:auto}
+.kw-w{border-left-color:CanvasText}
+.kw-n,.kw-d{text-decoration-color:CanvasText}}
+
+/* print: the light palette on white with every cue, so a grayscale print still tells the kinds apart */
+@media print{
+.kw{--kw-mix:100%;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.kw-k{color:#1946C5}.kw-n{color:#0E684D}.kw-w{color:#A72016}.kw-d{color:#6926D1}.kw-t{color:#7A4A12}}
+
+/* 설정 › 화면: the preview sample */
+.kw-sample{margin:var(--sp-2,8px) 0 0;padding:var(--sp-3,12px);border:1px solid var(--line,#E3DFD5);border-radius:var(--r-2,6px);background:var(--bg-raised,#FFFFFF);color:var(--ink,#1E1C18);font:var(--f-body,inherit)}
+.kw-kinds{display:flex;flex-wrap:wrap;gap:var(--sp-2,8px) var(--sp-4,16px)}
+
+/* 위키 편집 도구의 'A▾ 중요 표시': the letter in the colour of a key term */
+.wk-toolbar [data-key="wk-tool keyword"]{color:var(--kw-key);font-weight:700}

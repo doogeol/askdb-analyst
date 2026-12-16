@@ -29,7 +29,7 @@ PEM_BODY = "".join(chr(65 + i % 26) for i in range(64))
 def fixture_git(args, cwd):
     """Building a test repository writes; askdb itself may not (see sources.git)."""
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args], cwd=cwd,
-                          check=True, capture_output=True, text=True).stdout.strip()
+                          check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
 
 def write(root: Path, files: dict):

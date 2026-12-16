@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime as dt
 import json
 import os
@@ -126,6 +127,7 @@ class Answer:
     wiki_skipped: int = 0  # proposals left out: the wrong shape, too long for a page, or too many
     web: list[dict] = field(default_factory=list)  # live pages read: source, url, at, title, state, reason
     budget: dict | None = None  # the question met its budget of turns or tool calls: {"hit", "turns", "tools", "text"}
+    retrieval: dict = field(default_factory=dict)  # how the documents were found (agent.retrieval_of)
 
 
 @dataclass
@@ -191,30 +193,103 @@ def citing(settings: dict) -> bool:
 PICTURE_MARK = re.compile(r"\n?\(그림 id: ([0-9a-f]{64})\)\s*$")
 
 
-def find_snippets(project: Project, question: str, only: list[str] | None = None) -> list[dict]:
-    """Search the documents for the question, so that finding them is not left to the model:
-    [{"n", "source", "path", "lines", "content"}], n counting from 1; a spec chunk brings its whole
-    section and adds "section", "page", "kind", "spec" (specsearch). [] when there is nothing to
-    search or the search fails. Chunks were redacted when they were stored. `only` limits it
-    to those sources. Blocks: call it off the event loop."""
-    asked = question[:2000].replace("\0", " ")
-    if only is not None and not only:
-        return []
+class Found(list):
+    """The snippets of `find_snippets`, and how they were found (`retrieval`)."""
+    retrieval: dict = {}
+
+
+def ranked(project: Project, asked: str, only: list[str] | None, limit: int = vectors.CANDIDATES, count: bool = True):
+    """(by words, by meaning, why): the two rankings of a search. A word hit carries "bm25", a meaning hit
+    "score" (cosine); `why` says why the search by meaning did not run (vectors.WHY), else None."""
     within = f" WHERE source IN ({', '.join(map(lit, only))})" if only else ""
     try:
-        by_words = run_query(project.warehouse,
-                             "SELECT source, path, start_line, content, end_line FROM docs.search('"
-                             + asked.replace("'", "''") + f"'){within} LIMIT {vectors.CANDIDATES}",
-                             max_rows=vectors.CANDIDATES)["rows"]
+        rows = run_query(project.warehouse,
+                         "SELECT source, path, start_line, content, end_line, score FROM docs.search('"
+                         + asked.replace("'", "''") + f"'){within} LIMIT {int(limit)}", max_rows=int(limit))["rows"]
     except Exception:  # no warehouse, no docs schema: the question goes on without
-        by_words = []
+        rows = []
+    by_words = [{"source": s, "path": p, "start_line": n, "content": c, "end_line": e, "bm25": b}
+                for s, p, n, c, e, b in ((list(row) + [None, None])[:6] for row in rows)]
     # 의미 검색: chunks close in meaning, fused with the ranking by words. [] without the model.
-    by_meaning = vectors.similar(project, asked, only)
+    by_meaning, why = vectors.search(project, asked, only, limit, count=count)
+    return by_words, by_meaning, why
+
+
+COMPARE_TOP = 5
+EXCERPT_CHARS = 160
+
+
+def compare(project: Project, query: str, top: int = COMPARE_TOP) -> dict:
+    """설정 › 의미 검색 › 검색해 보기: the best `top` chunks by words, by meaning and together, side by side
+    with their scores. Not counted in the session's counters. Blocks."""
+    asked = query[:500].replace("\0", " ").strip()
+    if not asked:
+        return {"keyword": [], "meaning": [], "combined": [], "why": None, "why_text": None}
+    by_words, by_meaning, why = ranked(project, asked, None, count=False)
+
+    def row(item: dict, score, found: str | None = None) -> dict:
+        text = " ".join(clean(str(item.get("content") or "")).split())
+        return {"source": item["source"], "path": item["path"], "start_line": item["start_line"],
+                "score": None if score is None else round(float(score), 3), "excerpt": text[:EXCERPT_CHARS],
+                **({"found": found} if found else {})}
+
+    word_scores = {(i["source"], i["path"], i["start_line"]): i.get("bm25") for i in by_words}
+    meaning_scores = {(i["source"], i["path"], i["start_line"]): i.get("score") for i in by_meaning}
+    fused = vectors.fuse(by_words, by_meaning, top)
+    return {"keyword": [row(i, i.get("bm25")) for i in by_words[:top]],
+            "meaning": [row(i, i.get("score")) for i in by_meaning[:top]],
+            "combined": [{**row(i, None, i["by"]), "scores": _scores(i, word_scores, meaning_scores)} for i in fused],
+            "why": why, "why_text": vectors.WHY_ANSWER.get(why) if why else None}
+
+
+def _scores(item: dict, words: dict, meaning: dict) -> dict:
+    key = (item["source"], item["path"], item["start_line"])
+    out = {}
+    if words.get(key) is not None:
+        out["words"] = round(float(words[key]), 3)
+    if meaning.get(key) is not None:
+        out["meaning"] = round(float(meaning[key]), 3)
+    return out
+
+
+def retrieval_of(why: str | None, snippets: list[dict], project: Project | None = None) -> dict:
+    """How one search found its snippets, in the words of the 근거 panel."""
+    new = sum(1 for item in snippets if item.get("found") == "meaning")
+    out = {"meaning_runs": 0 if why else 1, "keyword_runs": 1, "meaning_new": new,
+           "by_meaning": sum(1 for item in snippets if item.get("found") in ("meaning", "both")),
+           "by_words": sum(1 for item in snippets if item.get("found") in ("words", "both")),
+           "why": why, "why_text": vectors.WHY_ANSWER.get(why) if why else None, "partial": False}
+    if not why and project is not None:
+        with contextlib.suppress(Exception):
+            out["partial"] = vectors.partial(project)
+    out["line"] = (f"이 답에서 의미 검색 {out['meaning_runs']}회, 키워드 검색 {out['keyword_runs']}회, "
+                   f"의미 검색이 찾은 새 조각 {new}개")
+    return out
+
+
+def find_snippets(project: Project, question: str, only: list[str] | None = None) -> list[dict]:
+    """Search the documents for the question, so that finding them is not left to the model:
+    [{"n", "source", "path", "lines", "content", "found", "scores"}], n counting from 1; "found" is
+    "words", "meaning" or "both", "scores" the BM25 and cosine of the chunk. A spec chunk brings its whole
+    section and adds "section", "page", "kind", "spec" (specsearch). [] when there is nothing to
+    search or the search fails. Chunks were redacted when they were stored. `only` limits it
+    to those sources. The list is a `Found`: its `retrieval` says how the search went. Blocks: call it
+    off the event loop."""
+    asked = question[:2000].replace("\0", " ")
+    if only is not None and not only:
+        return Found()
+    by_words, by_meaning, why = ranked(project, asked, only)
     if not by_words and not by_meaning:
-        return []
-    found = vectors.fuse([{"source": s, "path": p, "start_line": n, "content": c, "end_line": e}
-                          for s, p, n, c, e in ((row + [None])[:5] for row in by_words)],
-                         [{**item, "content": clean(item["content"])} for item in by_meaning], SNIPPETS)
+        empty = Found()
+        empty.retrieval = retrieval_of(why, [], project)
+        return empty
+    word_scores = {(i["source"], i["path"], i["start_line"]): i.get("bm25") for i in by_words}
+    meaning_scores = {(i["source"], i["path"], i["start_line"]): i.get("score") for i in by_meaning}
+    found = vectors.fuse([{k: v for k, v in item.items() if k != "bm25"} for item in by_words],
+                         [{**{k: v for k, v in item.items() if k != "score"}, "content": clean(item["content"])}
+                          for item in by_meaning], SNIPPETS)
+    for item in found:
+        item["scores"] = _scores(item, word_scores, meaning_scores)
     # Whole words, and for Korean the pairs of letters that docs.tokenize makes.
     words = set(re.findall(r"[a-z0-9]{2,}", asked.lower()))
     words |= {run[i:i + 2] for run in re.findall(r"[가-힣]{2,}", asked) for i in range(len(run) - 1)}
@@ -237,7 +312,8 @@ def find_snippets(project: Project, question: str, only: list[str] | None = None
             head = text.split("\n", 1)[0]
             snippets.append({"n": len(snippets) + 1, "source": source, "path": path, "lines": "0-0", "content": text,
                              "kind": "image", "image": mark[1], "spec": head.strip("[]")[:200],
-                             **({"by": "meaning"} if item["by"] == "meaning" else {})})
+                             **({"by": "meaning"} if item["by"] == "meaning" else {}),
+                             "found": item["by"], "scores": item["scores"]})
             continue
         info = spec.get((source, path, start))
         if info:  # a spec chunk: its whole section, once (specsearch)
@@ -264,15 +340,19 @@ def find_snippets(project: Project, question: str, only: list[str] | None = None
             snippets.append({"n": len(snippets) + 1, "source": source, "path": path, "lines": f"{first}-{last}",
                              "content": text, "section": f"{info['number'] or ''} {info['title'] or ''}".strip(),
                              "page": info["page"], "kind": info["kind"], "spec": specsearch.label(info),
-                             **({"by": "meaning"} if item["by"] == "meaning" else {})})
+                             **({"by": "meaning"} if item["by"] == "meaning" else {}),
+                             "found": item["by"], "scores": item["scores"]})
             continue
         skipped, text = window(content, words, min(SNIPPET_CHARS, left))
         first = start + skipped
         left -= len(text)
         snippets.append({"n": len(snippets) + 1, "source": item["source"], "path": item["path"],
                          "lines": f"{first}-{first + text.count(chr(10))}", "content": text,
-                         **({"by": "meaning"} if item["by"] == "meaning" else {})})
-    return snippets
+                         **({"by": "meaning"} if item["by"] == "meaning" else {}),
+                         "found": item["by"], "scores": item["scores"]})
+    out = Found(snippets)
+    out.retrieval = retrieval_of(why, snippets, project)
+    return out
 
 
 CITE_SENTENCE = ("조각을 근거로 쓴 문장 끝에는 그 조각의 n 을 [1] 처럼 붙이고, "
@@ -309,10 +389,13 @@ def search_docs(project: Project, question: str, only: list[str] | None = None) 
 
 
 def prepare(project: Project, question: str, extra: Extra | None, cite: bool) -> tuple[str, list[dict], list[dict]]:
-    """(context for the prompt with the notes, sources, evidence) of one question. Blocks."""
+    """(context for the prompt with the notes, sources, evidence) of one question. Blocks. The sources
+    are a `Found`: its `retrieval` says how the search went (the 근거 panel shows it)."""
     found = find_snippets(project, question, extra.only if extra else None)
     context = with_notes(snippet_block(found, cite, len(found) + 1), extra)
-    return context, [source_of(item) for item in found], found if cite else []
+    sources = Found(source_of(item) for item in found)
+    sources.retrieval = getattr(found, "retrieval", {})
+    return context, sources, found if cite else []
 
 
 def check_report(project: Project, args: dict) -> tuple[dict | None, dict | None]:
@@ -493,7 +576,7 @@ async def run_loop(project: Project, question: str, client, session, history: li
              for t in (await session.list_tools()).tools] + [REPORT_TOOL]
     with timing.span("docs", "docs_search"):
         context, sources, evidence = await asyncio.to_thread(prepare, project, question, extra, cite)
-    answer = Answer(sources=sources, evidence=evidence, cite=cite)
+    answer = Answer(sources=sources, evidence=evidence, cite=cite, retrieval=getattr(sources, "retrieval", {}))
     start = len(history)
     if images:  # the pictures, and the line that says what they are
         text = "\n\n".join(part for part in (context, picture_note(images), f"질문: {question}") if part)

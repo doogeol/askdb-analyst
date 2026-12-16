@@ -18,7 +18,7 @@ import re
 import secrets
 import time
 
-from . import agent, backends, chats, diagram, diffs, scoped, textmode, wiki, wiki_build, wiki_fs
+from . import agent, backends, chats, diagram, diffs, keywords, scoped, textmode, wiki, wiki_build, wiki_fs
 from .config import Project
 from .ingest import SECRET_PATTERNS, redact
 
@@ -857,7 +857,7 @@ async def propose(project: Project, choice, given: dict, on_stage=None, store=No
         if not now.strip():
             raise error(422, "empty", EMPTY)
         text = now.rstrip("\n") + "\n"
-        title = said["title"] or " ".join(ask.split())[:40]
+        title = keywords.strip(said["title"]) or " ".join(ask.split())[:40]  # a title never keeps a marker
         title = " ".join("".join(" " if c in wiki_build.BAD_NAME else c for c in title).split()) or "새 문서"
         same = await asyncio.to_thread(wiki.pages, project)
         other = next((p for (_, key), p in wiki.identities(same).items() if key == wiki.title_key(title)), None)

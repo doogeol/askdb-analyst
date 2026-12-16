@@ -1085,7 +1085,7 @@ export function scopeList(categories, sourceNames, scope, { onchange } = {}) {
   const row = (value, name, depth = 0) => {
     const box = h("input", { type: "checkbox", value, checked: chosen.has(value) });
     boxes.push(box);
-    return h("label", { class: `check scope-d${Math.min(depth, 2)}` }, box, h("span", null, name));
+    return h("label", { class: `check scope-d${Math.min(depth, 2)}`, title: name }, box, h("span", null, name));
   };
   const rows = (parent, depth) => categories.filter((c) => (c.parent ?? null) === parent)
     .flatMap((c) => [row(c.id, c.name, depth), ...rows(c.id, depth + 1)]);

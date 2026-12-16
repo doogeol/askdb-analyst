@@ -18,7 +18,7 @@ from urllib.parse import quote
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import chat_share, chats, netaddr, share, wiki, wiki_share
+from . import chat_share, chats, keyword_note, netaddr, share, wiki, wiki_share
 from .config import Project
 
 KEPT, SECONDS = 2, 600  # builds of one project, and how long each stays
@@ -286,7 +286,7 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         path, evidence = ctx.string(data, "path", 400), ctx.boolean(data, "evidence", False)
         try:
-            built = await ctx.blocking(wiki_share.build, project, path, None, evidence)
+            built = await ctx.blocking(wiki_share.build, project, path, None, evidence, keyword_note.mode_of(data))
         except wiki.WikiError as exc:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         kept, bid = builds(hub), "b" + secrets.token_hex(5)
@@ -303,7 +303,8 @@ def routes(ctx) -> list:
         store._node(cid, "chat")
         data = await ctx.body(request)
         rows = data.get("rows", 50)
-        built = await done(chat_share.build, project, cid, ctx.boolean(data, "sql", True), rows)
+        built = await done(chat_share.build, project, cid, ctx.boolean(data, "sql", True), rows, None,
+                           keyword_note.mode_of(data))
         kept, bid = builds(hub), "b" + secrets.token_hex(5)
         kept[bid] = (time.monotonic() + SECONDS, built, share.CHAT + cid)
         while len(kept) > KEPT:

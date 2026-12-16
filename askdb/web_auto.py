@@ -28,7 +28,8 @@ def routes(ctx) -> list:
         paused = ctx.boolean(data, "paused", False)
         async with hub.edit:
             try:  # no await: a run that ends meanwhile cannot be overwritten
-                autosync.change(project, data["every"], data.get("at"), paused)
+                extra = {key: data[key] for key in ("day", "hours", "window", "catch_up") if key in data}
+                autosync.change(project, data["every"], data.get("at"), paused, **extra)
             except ValueError as exc:
                 raise ctx.ApiError(400, str(exc)) from None
             return shown(project, hub)

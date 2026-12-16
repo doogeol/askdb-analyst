@@ -31,7 +31,7 @@ def run_js(tmp_path, body: str) -> list:
     code = (STATIC / "code.js").read_text(encoding="utf-8").replace("\nexport ", "\n").removeprefix("export ")
     path = tmp_path / "t.js"
     path.write_text(code + "\n" + body, encoding="utf-8")
-    out = subprocess.run([str(JSC), str(path)], capture_output=True, text=True, timeout=60, check=True).stdout
+    out = subprocess.run([str(JSC), str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout
     return [json.loads(line) for line in out.splitlines()]
 
 

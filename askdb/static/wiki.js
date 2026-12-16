@@ -5,6 +5,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyText, 
   iconButton, openDialog, openMenu, searchBox, seconds, skeleton, toast, viewhead, floatingOpen, mark } from "./ui.js";
 import * as markdown from "./markdown.js";
 import * as files from "./files.js";
+import * as width from "./width.js";
 import { createTree, chipOf, objectParticle, folderName, folderLabel, SYSTEM } from "./wikitree.js";
 import { saveAsTemplate } from "./wikitemplates.js";
 import { dueChip, isDue, openDue } from "./wikidue.js";
@@ -500,7 +501,7 @@ function paintHeadActions() {
   } else if (shown) {
     button = btn("위키 만들기", build, { kind: "small", glyph: "book", attrs: { "data-key": "wk-build" } });
   }
-  fill(head.querySelector(".actions"), button);
+  fill(head.querySelector(".actions"), button, width.infoButton(), width.button());  // width.js
 }
 
 export function paint() {
@@ -694,8 +695,9 @@ const relOf = (rest) => (rest.join("/") === "index/index" || rest.join("/") === 
 
 // With a search term or a filter the tree gives way to this flat list (design 4.2).
 function row(p, where = false) {
-  return h("button", { type: "button", class: "wk-row", "data-key": `wk-p ${p.path}`, title: p.title,
+  return h("button", { type: "button", class: "wk-row", "data-kind": "note", "data-key": `wk-p ${p.path}`, title: p.title,
     "aria-current": page?.path === p.path ? "true" : null, onclick: () => go(p.path) },
+  icon(p.html ? "code" : "doc", "kind-ico"), h("span", { class: "tk-word" }, "위키 노트 "),
   h("span", { class: "wk-name" }, p.title, where && p.folder && h("span", { class: "wk-where" }, folderLabel(p.folder))),
   p.status !== "rejected" && chipOf(p));  // the group says it
 }
@@ -782,8 +784,9 @@ function hitRows(heading) {
   const query = term.trim();
   if (found.q !== query) return [];
   const needle = query.startsWith("#") ? query.slice(1) : query;
-  const row = (r) => h("button", { type: "button", class: "wk-row wk-hit", "data-key": `wk-hit ${r.where} ${r.path} ${r.line ?? ""}`,
+  const row = (r) => h("button", { type: "button", class: "wk-row wk-hit", "data-kind": "note", "data-key": `wk-hit ${r.where} ${r.path} ${r.line ?? ""}`,
     "aria-current": page?.path === r.path ? "true" : null, onclick: () => go(r.path) },
+  icon("doc", "kind-ico"), h("span", { class: "tk-word" }, "위키 노트 "),
   h("span", { class: "wk-name" }, r.title,
     r.where === "body" && entryOf(r.path)?.folder && h("span", { class: "wk-where" }, folderLabel(entryOf(r.path).folder)),
     r.excerpt && h("span", { class: "wk-where wk-excerpt" }, markedText(plainExcerpt(r.excerpt).text, needle))));
@@ -1104,11 +1107,21 @@ const linkTables = (root, path, lines = null) => tableLinks(root, {
   },
 });
 
+// The keyword choice in a few letters for the table window's address ("" for the default): mode-strength-kinds-cells,
+// e.g. "model-high-nw-0". tablewin.js reads it back.
+function keywordsWord(prefs) {
+  const kinds = Object.keys(prefs.kinds).filter((kind) => prefs.kinds[kind]).join("");
+  const word = `${prefs.mode}-${prefs.strength}-${kinds}-${prefs.cells ? 1 : 0}`;
+  return word === "auto-normal-nwdt-0" ? "" : word;
+}
+
 // Project, page and number stay after the `#`: nothing of them is in a request, and a reload reads the same.
 function tableAddress(path, n, unsaved_ = false) {
   const given = new URLSearchParams({ project: app.state.id, page: path, n: String(n) });
   const theme = app.choices().theme;
   if (theme !== "auto") given.set("t", theme);
+  const marks = keywordsWord(app.keywords());   // 중요 키워드 색 강조: the window cannot read the choice itself
+  if (marks) given.set("k", marks);
   if (unsaved_) given.set("u", "1");
   return `/?table#${given}`;
 }
@@ -1440,7 +1453,8 @@ function paintPage() {
 // 위키 / 폴더 / …: each folder is a button that shows it in the tree.
 function crumbs(folder) {
   const parts = folder ? folder.split("/") : [];
-  const item = (label, onclick, key) => h("li", null, h("button", { type: "button", class: "wk-crumb", onclick, "data-key": key }, label));
+  const item = (label, onclick, key) => h("li", null, h("button", { type: "button", class: "wk-crumb", "data-kind": "folder",
+    "aria-label": `폴더 ${label}`, onclick, "data-key": key }, icon("folder", "kind-ico s14"), h("span", { class: "tk-name" }, label)));
   return h("nav", { class: "wk-crumbs", "aria-label": "위치" }, h("ol", null,
     item("위키", toList, "wk-crumb-root"),
     parts.map((_, i) => {

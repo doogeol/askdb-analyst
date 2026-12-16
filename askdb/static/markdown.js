@@ -24,6 +24,9 @@
 //       null for every other fence.
 //   Inline: {type:"text", text} {type:"code", text} {type:"strong"|"em"|"del", children}
 //           {type:"link", href, children} {type:"image", alt} {type:"br"}
+//           {type:"kw", kind, text}   a model mark `{{k:…}}` (keywords.js markAt: kinds k n w d t, at most 12 a block,
+//                                     60 characters, never in a code span; a broken one loses its markers)
+//   options.partial === true: the text is still arriving; an unfinished marker at its end is held back.
 //           wiki only: {type:"mark", children} {type:"wikilink", target, heading, label} {type:"tag", name}
 //
 // render(blocks, ctx) -> Node[]    renderText(text, ctx) -> Node[]  (parse + render; never blank)
@@ -58,10 +61,13 @@
 //     tag(node) -> Node | null                   optional (wiki): a #tag. Absent or null: the text as typed
 //     block(block, node) -> void                 optional: called for every block with the node drawn for it
 //     item(item, li) -> void                     optional: called for every list item with its <li>
+//     keywords: false                            optional: no keyword marks at all (their words stay as plain text);
+//                                                otherwise the marks follow the 설정 › 화면 choice (keywords.js)
 //   Quoted `html`, `slides` and `show` fences go to codeBlock.
 
 import { h } from "./ui.js";
 import { sniff } from "./code.js";
+import * as kw from "./keywords.js";
 
 const LIMIT = 200000;       // characters
 const MAX_NEST = 16;        // emphasis inside emphasis
@@ -82,7 +88,7 @@ const ITEM = /^([ \t]*)([-*+]|\d{1,9}\.)(?=[ \t]|$)/;
 
 // --- inline -------------------------------------------------------------------------------------
 
-const PLAIN = /[^\\`*_~[\]!<\nhH]+/y;
+const PLAIN = /[^\\`*_~[\]!<\nhH{}]+/y;
 const ANGLE = /<((?:https?:\/\/|mailto:)[^\s<>]*)>/iy;
 const BARE = /https?:\/\/[^\s<>`[\]]+/iy;
 const ASCII_PUNCT = /[!-/:-@[-`{-~]/;
@@ -205,6 +211,7 @@ function parseInline(src) {
   // keeps in `inner` the depth of what follows it, so a closer never has to walk the content.
   let stack = [], count = { "*": 0, _: 0, "~": 0 };
   let deepest = 0;  // the deepest nesting made since that bracket opened
+  let marks = 0, orphans = 0;  // model marks made here; stray `}}` still to drop after a nested `{{`
 
   const ticks = new Map();  // length of a backtick run -> where such runs start
   for (const match of src.matchAll(/`+/g)) {
@@ -351,6 +358,27 @@ function parseInline(src) {
         }
       } else delimiter(c, i, length);
       i = end;
+    } else if (c === "{") {
+      const found = kw.markAt(src, i);
+      if (!found) {
+        out.push(text(c));
+        i++;
+      } else {
+        if (found.nested) orphans++;
+        if (found.kind && marks < kw.MAX_MARKS) {
+          marks++;
+          out.push({ type: "kw", kind: found.kind, text: found.text });
+        } else if (found.text) out.push(text(found.text));
+        i = found.end;
+      }
+    } else if (c === "}") {
+      if (orphans > 0 && src[i + 1] === "}") {
+        orphans--;
+        i += 2;
+      } else {
+        out.push(text(c));
+        i++;
+      }
     } else if (WIKI && c === "[" && src[i + 1] === "[" && wikilink(i)) {
       i = WIKILINK.lastIndex;
     } else if (c === "[" || (c === "!" && src[i + 1] === "[")) {
@@ -657,10 +685,10 @@ function parseBlocks(lines, depth, seen, base = 0) {
   return blocks;
 }
 
-const asIs = (source) => [{ type: "paragraph", pre: true, inline: [text(source)], line: 1 }];
+const asIs = (source) => [{ type: "paragraph", pre: true, inline: [text(kw.strip(source))], line: 1 }];
 
 export function parse(source, options) {
-  const value = String(source ?? "");
+  const value = options?.partial === true ? kw.settled(source) : String(source ?? "");
   if (value.length > LIMIT) return asIs(value);
   WIKI = options?.wiki === true;
   try {
@@ -705,10 +733,48 @@ function citeNodes(value, ctx) {
 // A wikilink as it was typed.
 const wikiText = (node) => `[[${node.target}${node.heading ? `#${node.heading}` : ""}${node.label ? `|${node.label}` : ""}]]`;
 
-function inlineNodes(nodes, ctx) {
+// Where a run of inline nodes stands decides which keyword marks it may carry (keywords.js):
+//   "prose"  model marks and auto marks (paragraphs, list items, callouts)
+//   "model"  model marks only (quoted evidence, table cells unless 표 셀에도 is on)
+//   "plain"  none: the markers go and the words stay (headings, table heads, links)
+// The auto marks of one block are chosen together, so its caps hold for the whole paragraph.
+function autoPlan(nodes) {
+  const all = [];
+  const walk = (list) => {
+    for (const node of list) {
+      if (node.type === "text") {
+        for (const one of kw.candidates(node.text)) all.push({ ...one, node });
+      } else if (node.children && node.type !== "link") walk(node.children);
+    }
+  };
+  walk(nodes);
+  if (!all.length) return null;
+  const plan = new Map();
+  for (const one of kw.choose(all, kw.wordCount(plainText(nodes)))) {
+    if (!plan.has(one.node)) plan.set(one.node, []);
+    plan.get(one.node).push(one);
+  }
+  return plan;
+}
+
+function textNodes(value, ctx) {
+  return ctx.cite ? citeNodes(value, ctx) : value;
+}
+
+function zoned(nodes, ctx, zone) {
+  return inlineNodes(nodes, ctx, zone, zone === "prose" && kw.autoOn() && ctx.keywords !== false ? autoPlan(nodes) : null);
+}
+
+function inlineNodes(nodes, ctx, zone = "plain", plan = null) {
   return nodes.flatMap((node) => {
     switch (node.type) {
-      case "text": return ctx.cite ? citeNodes(node.text, ctx) : node.text;
+      case "text": {
+        const ranges = plan?.get(node);
+        if (!ranges) return textNodes(node.text, ctx);
+        return kw.paint(node.text, ranges).flatMap((piece) => typeof piece === "string" ? textNodes(piece, ctx) : piece);
+      }
+      case "kw": return zone !== "plain" && ctx.keywords !== false && kw.modelOn() && kw.kindOn(node.kind)
+        ? kw.span(node.kind, node.text) : node.text;
       case "br": return h("br");
       case "wikilink": return ctx.wikilink?.(node) || wikiText(node);
       case "tag": return ctx.tag?.(node) || `#${node.name}`;
@@ -722,9 +788,9 @@ function inlineNodes(nodes, ctx) {
         // No href: nothing navigates without the confirmation behind openExternal.
         return h("a", { class: "md-link", role: "link", tabindex: "0", title: node.href, onclick: open,
           onkeydown: (event) => { if (event.key === "Enter" && !event.isComposing) open(event); } },
-          inlineNodes(node.children, ctx));
+          inlineNodes(node.children, ctx, "plain"));
       }
-      default: return h(node.type, null, inlineNodes(node.children, ctx));  // strong, em, del
+      default: return h(node.type, null, inlineNodes(node.children, ctx, zone, plan));  // strong, em, del
     }
   });
 }
@@ -735,45 +801,47 @@ function sole(nodes) {
   return held.length === 1 && held[0].type === "image" ? held[0] : null;
 }
 
-function listNode(block, ctx) {
+function listNode(block, ctx, zone) {
   return h(block.ordered ? "ol" : "ul", { start: block.ordered && block.start !== 1 ? String(block.start) : null },
     block.items.map((item) => {
       const task = item.checked !== null;
       const li = h("li", { class: task ? "md-task" : null },
         task && h("input", { type: "checkbox", disabled: true, checked: item.checked,
           "aria-label": item.checked ? "완료" : "미완료" }),
-        inlineNodes(item.inline, ctx),
-        item.children.map((child) => listNode(child, ctx)));
+        zoned(item.inline, ctx, zone),
+        item.children.map((child) => listNode(child, ctx, zone)));
       ctx.item?.(item, li);
       return li;
     }));
 }
 
-function blockNodes(blocks, ctx, seen, top) {
+function blockNodes(blocks, ctx, seen, top, zone = "prose") {
   return blocks.map((block) => {
-    const node = drawBlock(block, ctx, seen, top);
+    const node = drawBlock(block, ctx, seen, top, zone);
     ctx.block?.(block, node);
     return node;
   });
 }
 
-function drawBlock(block, ctx, seen, top) {
+function drawBlock(block, ctx, seen, top, zone) {
   switch (block.type) {
-    case "heading": return h(`h${block.level}`, null, inlineNodes(block.inline, ctx));
+    case "heading": return h(`h${block.level}`, null, inlineNodes(block.inline, ctx, "plain"));
     case "paragraph": {
       const only = ctx.embed && sole(block.inline);
-      return (only && ctx.embed(only)) || h("p", { class: block.pre ? "md-pre" : null }, inlineNodes(block.inline, ctx));
+      return (only && ctx.embed(only)) || h("p", { class: block.pre ? "md-pre" : null },
+        block.pre ? inlineNodes(block.inline, ctx, "plain") : zoned(block.inline, ctx, zone));
     }
-    case "list": return listNode(block, ctx);
-    case "quote": return h("blockquote", null, blockNodes(block.blocks, ctx, seen, false));
+    case "list": return listNode(block, ctx, zone);
+    case "quote": return h("blockquote", null, blockNodes(block.blocks, ctx, seen, false, "model"));
     case "callout": {
-      const inner = blockNodes(block.blocks, ctx, seen, false);
+      const inner = blockNodes(block.blocks, ctx, seen, false, zone);
       return ctx.callout ? ctx.callout(block, inner) : h("blockquote", null, inner);
     }
     case "rule": return h("hr");
     case "table": {
-      const row = (cellsOf) => cellsOf.map((cell) => inlineNodes(cell, ctx));
-      return ctx.table(numericAlign(block), row(block.head), block.rows.map(row));
+      const row = (cellsOf, where) => cellsOf.map((cell) => zoned(cell, ctx, where));
+      const body = zone === "prose" && kw.cellsOn() ? "prose" : zone === "plain" ? "plain" : "model";
+      return ctx.table(numericAlign(block), row(block.head, "plain"), block.rows.map((cells) => row(cells, body)));
     }
     default: {
       if (top && block.lang === "html" && block.index !== null) return ctx.htmlPreview(block.text, block.index);
@@ -802,6 +870,6 @@ export function renderText(source, ctx) {
     return render(parse(source), ctx);
   } catch (error) {
     console.error(error);
-    return [h("p", { class: "md-pre" }, String(source ?? ""))];
+    return [h("p", { class: "md-pre" }, kw.strip(source))];
   }
 }

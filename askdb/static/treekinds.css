@@ -1,0 +1,53 @@
+/* Each kind of row in a sidebar tree (folder, note, chat, dashboard, source, unfiled, pinned, archived) has its own look.
+   The kind is told by more than colour: a shape (icon), a weight and, for unfiled, italics. The hues are tokens below;
+   every name colour is at least 4.5:1 on the sidebar, hover, press and selected backgrounds (tests/test_treekinds.py).
+   Rows carry data-kind; the switch in 설정 > 화면 sets data-kinds on the root. */
+:root{
+--tk-folder:#7A4A00;--tk-note:#1F4F94;--tk-chat:#1E1C18;--tk-dash:#6A3D9A;--tk-src:#0B5F63;--tk-unfiled:#5C574D;--tk-pinned:#8A2F5C;--tk-archived:#625D52;--tk-dot:#2A6B2E}
+@media screen{:root[data-theme=dark]{
+--tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#ECE9E2;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#A8A397;--tk-pinned:#F0A3C4;--tk-archived:#A39E91;--tk-dot:#84CC86}}
+@media screen and (prefers-color-scheme:dark){:root:not([data-theme]){
+--tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#ECE9E2;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#A8A397;--tk-pinned:#F0A3C4;--tk-archived:#A39E91;--tk-dot:#84CC86}}
+
+[data-kind=folder]{--kind-ink:var(--tk-folder);--kind-w:600}
+[data-kind=note]{--kind-ink:var(--tk-note);--kind-w:400}
+[data-kind=chat]{--kind-ink:var(--tk-chat);--kind-w:400}
+[data-kind=dashboard]{--kind-ink:var(--tk-dash);--kind-w:500}
+[data-kind=source]{--kind-ink:var(--tk-src);--kind-w:500}
+[data-kind=unfiled]{--kind-ink:var(--tk-unfiled);--kind-w:400;--kind-style:italic}
+[data-kind=pinned]{--kind-ink:var(--tk-pinned);--kind-w:500}
+[data-kind=archived]{--kind-ink:var(--tk-archived);--kind-w:400;--kind-style:italic}
+[data-kind]{--kind-icon:var(--kind-ink)}
+/* 이름 색 구분 끄기: one colour for every name; the shapes, weights and italics stay. */
+:root[data-kinds=off] [data-kind]{--kind-ink:var(--ink);--kind-icon:var(--ink2)}
+
+/* Names. Hover, press and selected keep the kind colour (the backgrounds are in the contrast test). */
+[data-kind] :is(.ex-title,.wk-tname,.cat-name,.wk-pickname,.ex-pickname,.wk-name,.ex-hittitle,.tk-name),
+.wk-crumb[data-kind]{color:var(--kind-ink);font-weight:var(--kind-w,400);font-style:var(--kind-style,normal)}
+[data-kind][aria-selected=true] :is(.ex-title,.wk-tname,.cat-name){color:var(--kind-ink);font-weight:max(var(--kind-w,400),600)}
+[data-kind] .kind-ico{color:var(--kind-icon)}
+[data-kind][aria-selected=true] .kind-ico,[data-kind][aria-current] .kind-ico{color:var(--kind-icon)}
+.kind-ico{flex:none;width:16px;height:16px}
+.cat-row>.cat-kind{margin-right:var(--sp-1)}
+.tb>.tb-kind{width:14px;height:14px}
+/* The kind's word is for screen readers (and the tooltip); the icon is hidden from them. */
+.wk-crumb[data-kind]{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.wk-crumb .kind-ico.s14{width:14px;height:14px}
+.tk-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tk-word{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+/* A chat that is open or has a new answer: a green dot, besides the underline and the 새 답 word. */
+.ex-row[data-kind=chat]:is(.is-open,.is-new) .ex-title::before,
+.ex-row[data-kind=pinned]:is(.is-open,.is-new) .ex-title::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--tk-dot);vertical-align:middle}
+/* Chat rows keep the second line (count, state) quiet. */
+.ex-row[data-kind=chat] .ex-state{color:var(--ink2)}
+
+/* 아이콘 크게 (설정 > 화면). */
+:root[data-kind-icons=bold] .kind-ico{width:20px;height:20px;stroke-width:2.25}
+:root[data-kind-icons=bold] .tb>.tb-kind{width:16px;height:16px}
+
+@media (forced-colors:active){
+  [data-kind] :is(.ex-title,.wk-tname,.cat-name,.wk-pickname,.ex-pickname,.wk-name,.ex-hittitle,.tk-name),.wk-crumb[data-kind]{color:CanvasText}
+  [data-kind] .kind-ico{color:CanvasText}
+  .ex-row[data-kind]:is(.is-open,.is-new) .ex-title::before{forced-color-adjust:none;background:CanvasText}
+}
