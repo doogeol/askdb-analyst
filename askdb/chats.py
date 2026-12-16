@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import functools
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -55,6 +57,9 @@ SEEN = "\n(이 질문에는 사진 {n}장이 함께 있었습니다. 사진은 �
 TITLES = {"chat": "새 대화", "folder": "새 폴더"}
 FULL = "대화가 너무 길어졌습니다. 새 대화를 시작하세요."
 STOPPED = "중지했습니다."  # the error of an answer the user stopped: the same text as `web.STOPPED`
+INTERRUPTED = "askdb가 꺼지거나 다시 시작되어 이 답이 중단됐습니다. 다시 물어보세요."
+RUNNING = "running"  # chats/running/<chat>.json: a question being answered, so a restart can say it ended
+ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히
 _KEEP = object()  # "this argument was not given": `parent=None` means the root
 
 
@@ -66,9 +71,29 @@ class ChatError(Exception):
         self.status, self.message, self.code = status, message, code
 
 
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_of(folder: Path) -> threading.RLock:
+    """One lock per conversations folder, shared by every ChatStore on it (runs finish on worker threads
+    and on the event loop at once; a read-modify-write of the index or a timings file must not interleave)."""
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(str(folder), threading.RLock())
+
+
+def _locked(method):
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class ChatStore:
     def __init__(self, project: Project):
         self.dir = project.chats
+        self._lock = _lock_of(self.dir)
         self.index = self.dir / "index.json"
         self.timings = self.dir / "timings.json"
         self.trash = self.dir / "trash"
@@ -108,7 +133,7 @@ class ChatStore:
         return _view(node)
 
     def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
-               effort=_KEEP) -> dict:
+               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP) -> dict:
         """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
         moves only with new entries. `model` and `effort` of None (or "") go back to the default;
         a new model drops the level unless one is given with it."""
@@ -156,6 +181,28 @@ class ChatStore:
                     raise ChatError(400, f"{what} 형식이 잘못되었습니다.")
             if model is not _KEEP and effort is _KEEP and (model or None) != node.get("model"):
                 changed.pop("effort", None)  # levels belong to a model
+        if answer_mode is not _KEEP:
+            if node["type"] != "chat":
+                raise ChatError(400, "답 방식은 대화에만 정할 수 있습니다.")
+            if answer_mode in (None, ""):
+                changed.pop("answer_mode", None)
+            elif answer_mode in ANSWER_MODES:
+                changed["answer_mode"] = answer_mode
+            else:
+                raise ChatError(400, "답 방식은 fast, normal, detailed 중 하나입니다.")
+        if connection is not _KEEP:  # several AI connections: the one this conversation asks (None: the default)
+            if node["type"] != "chat":
+                raise ChatError(400, "연결은 대화에만 정할 수 있습니다.")
+            if connection in (None, ""):
+                changed.pop("connection", None)
+            elif isinstance(connection, str) and CONNECTION_ID.fullmatch(connection):
+                if connection != node.get("connection"):
+                    for key in ("model", "effort"):  # a model belongs to its connection
+                        if key not in (("model",) if model is not _KEEP else ()) + (("effort",) if effort is not _KEEP else ()):
+                            changed.pop(key, None)
+                changed["connection"] = connection
+            else:
+                raise ChatError(400, "연결 형식이 잘못되었습니다.")
         if changed != node:
             if node["type"] == "folder":
                 changed["updated_at"] = _now()
@@ -437,6 +484,43 @@ class ChatStore:
         self._commit({**self._nodes, cid: changed})
         return _view(changed)
 
+    def mark_running(self, cid: str, aid: str, question: str) -> None:
+        """A question of `cid` is being answered: what a restart needs to say it was cut off."""
+        folder = self.dir / RUNNING
+        with contextlib.suppress(OSError):
+            _folder(self.dir)
+            _folder(folder)
+            (folder / f"{cid}.json").write_text(json.dumps({"id": aid, "question": question[:4000], "at": _now()},
+                                                           ensure_ascii=False), encoding="utf-8", newline="\n")
+
+    def clear_running(self, cid: str) -> None:
+        with contextlib.suppress(OSError):
+            (self.dir / RUNNING / f"{cid}.json").unlink()
+
+    def recover_running(self) -> list[str]:
+        """Questions that were being answered when askdb last stopped (no answer came, no one pressed 중지):
+        each gets an entry that says it was interrupted. Called once, when the app first opens the store."""
+        folder, done = self.dir / RUNNING, []
+        if not folder.is_dir():
+            return done
+        for path in sorted(folder.glob("*.json")):
+            cid = path.stem
+            try:
+                left = json.loads(path.read_text(encoding="utf-8"))
+                if ID.fullmatch(cid) and cid in self._nodes and self._nodes[cid]["type"] == "chat":
+                    self.append(cid, {"id": str(left.get("id") or "")[:16], "question": str(left.get("question") or ""),
+                                      "at": _now(), "text": "", "assumptions": [], "clarification": None,
+                                      "sql": None, "result": None, "chart": None, "queries": [],
+                                      "tokens": {"in": 0, "out": 0}, "artifact": None, "error": INTERRUPTED,
+                                      "backend": "", "model": "", "effort": None, "seconds": 0.0, "digest": None,
+                                      "sources": [], "interrupted": True, "started_at": left.get("at")})
+                    done.append(cid)
+            except (OSError, ValueError, ChatError):
+                pass
+            with contextlib.suppress(OSError):
+                path.unlink()
+        return done
+
     def name_from_question(self, cid: str, question: str) -> dict:
         """When the first question is asked: an untitled, empty conversation takes its name."""
         node = self._node(cid, "chat")
@@ -656,6 +740,11 @@ class ChatStore:
                 _write(listing, "".join(line + "\n" for line in kept))
 
 
+for _name in ("create", "update", "mark_seen", "delete", "bulk", "delete_many", "restore", "organize",
+              "name_from_question", "append", "record_time"):  # the writers: one at a time
+    setattr(ChatStore, _name, _locked(getattr(ChatStore, _name)))
+
+
 def _parse_index(data: bytes) -> tuple[int, dict[str, dict]]:
     """`rev` and the nodes; ValueError and friends when this is not a whole, sound index."""
     index = json.loads(data.decode("utf-8"))
@@ -684,6 +773,9 @@ def _parse_index(data: bytes) -> tuple[int, dict[str, dict]]:
 def _seen(node: dict) -> int:
     seen = node.get("seen")
     return seen if type(seen) is int else node["count"]
+
+
+CONNECTION_ID = re.compile(r"[a-z_]{1,40}")
 
 
 def _view(node: dict) -> dict:

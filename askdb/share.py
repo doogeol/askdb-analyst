@@ -27,11 +27,11 @@ from pathlib import Path
 import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from . import backends, netaddr, osdep, share_server, wiki, wiki_fs
+from . import backends, netaddr, osdep, ports, share_server, wiki, wiki_fs
 from .config import Project
 from .ingest import redact
 
-PORT = 8780
+PORT = ports.SHARE  # a wish: a busy one is passed over (`Listener.start`)
 CHOICES = {"1h": 3600, "8h": 8 * 3600, "1d": 86400, "3d": 3 * 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 DEFAULT_EXPIRY = "7d"
 MAX_SECONDS, MIN_SECONDS = 365 * 86400, 60  # a chosen date: at most a year ahead, at least a minute
@@ -547,7 +547,8 @@ class Listener:
         self.app = app
         self.server = self.task = None
         self.address: str | None = None
-        self.port: int | None = None
+        self.port: int | None = None  # the port it holds, which may not be the one asked for
+        self.wanted: int | None = None  # the port asked for
 
     @property
     def running(self) -> bool:
@@ -556,22 +557,16 @@ class Listener:
     async def start(self, address: str, port: int) -> None:
         if kind_of(address) is None:  # never 0.0.0.0, never a public address
             raise ShareError(BAD_ADDRESS)
-        sock = socket.socket(socket.AF_INET)
-        try:
-            osdep.claim_port(sock)
-            if not osdep.WINDOWS:  # a link just closed must be able to open again on the same port
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((address, port))
-            sock.listen(64)
+        try:  # a busy port is passed over: the next free one, else one the system picks (`ports.bind`)
+            sock = ports.bind(address, port, reuse=True)  # reuse: a link just closed opens again on its port
         except OSError:
-            sock.close()
-            raise ShareError(f"{address} 의 {port}번 포트를 열 수 없습니다. 다른 프로그램이 쓰고 있거나 주소가 바뀌었습니다. "
-                             "설정 > 공유에서 포트나 주소를 확인하세요.", code="port") from None
+            raise ShareError(f"{address} 주소로 열 수 없습니다. 주소가 바뀌었을 수 있습니다. "
+                             "설정 > 공유에서 주소를 확인하세요.", code="port") from None
         config = uvicorn.Config(self.app, http=_Protocol, ws="none", lifespan="off", access_log=False,
                                 log_config=None, server_header=False, date_header=True, proxy_headers=False,
                                 limit_concurrency=32, timeout_keep_alive=5, timeout_graceful_shutdown=1,
                                 h11_max_incomplete_event_size=8192)
-        self.server, self.address, self.port = _Server(config), address, port
+        self.server, self.address, self.port, self.wanted = _Server(config), address, sock.getsockname()[1], port
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]))
         while not self.server.started and not self.task.done():
             await asyncio.sleep(0.01)
@@ -702,7 +697,7 @@ class Sharing:
                 await self.listener.stop()
                 return
             address, port = self.bind_address(conf), conf["port"]
-            if self.listener.running and (self.listener.address, self.listener.port) == (address, port):
+            if self.listener.running and (self.listener.address, self.listener.wanted) == (address, port):
                 return
             await self.listener.stop()
             try:

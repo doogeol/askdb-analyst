@@ -11,6 +11,16 @@
 .dl-outside ul{display:flex;flex-direction:column;gap:var(--sp-2);list-style:none;padding:0;font:var(--f-ui);color:var(--ink2);overflow-wrap:anywhere}
 .dl-outside li .mono{color:var(--ink)}
 
+/* The account folder and the settings backup (account.js). */
+.acct-table{width:100%;border-collapse:collapse;font:var(--f-ui)}
+.acct-table th,.acct-table td{padding:var(--sp-2);border-bottom:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.acct-table tbody th{white-space:nowrap}
+.acct-table thead th{color:var(--ink2);font-weight:var(--w-med)}
+.acct-table td:last-child{white-space:nowrap;color:var(--ink2)}
+.acct-files,.acct-archives{display:flex;flex-direction:column;gap:var(--sp-2);list-style:none;padding:0;font:var(--f-ui);overflow-wrap:anywhere}
+.acct-archives li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2)}
+@media (max-width:640px){.acct-table td:last-child{white-space:normal}}
+
 .dl-field{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .dl-inline{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
 .dl-inline>input{flex:1 1 auto}
@@ -153,3 +163,20 @@
 .dl-opt[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}
 .dl-problem{font-weight:700}
 }
+
+/* picker.js: the note while a selection window is open, askdb's own browser where none can open, a path in a list. */
+.pick-field{min-width:0}
+.pick-result:empty{display:none}
+.pick-result{display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-ui);overflow-wrap:anywhere}
+.pick-wait{display:flex;flex-direction:column;gap:var(--sp-2);margin-top:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-subtle);font:var(--f-ui)}
+.pick-wait-text{display:flex;align-items:center;gap:var(--sp-2)}
+.pick-wait-note:empty{display:none}
+.pick-wait-float{position:fixed;right:var(--sp-4);bottom:var(--sp-7);z-index:40;max-width:min(420px,calc(100% - 32px));box-shadow:var(--e-3);background:var(--bg-raised)}
+dialog.pick-dlg{width:min(620px,calc(100% - 32px));max-height:min(86vh,760px);padding:0;border:1px solid var(--line);border-radius:var(--r-4);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3)}
+dialog.pick-dlg[open]{display:flex;flex-direction:column}
+.pick-dlg-head{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-5) var(--sp-4) var(--sp-2) var(--sp-6)}
+.pick-dlg-head h2{flex:1;min-width:0;font:var(--f-h3)}
+.pick-dlg-body{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-2) var(--sp-6) var(--sp-4);overflow:auto;min-height:0}
+.pick-dlg-foot{display:flex;justify-content:flex-end;gap:var(--sp-2);padding:0 var(--sp-6) var(--sp-5)}
+.path-line{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);min-width:0;max-width:100%}
+.path-text{min-width:0;color:var(--ink);font:var(--f-code);overflow-wrap:anywhere}

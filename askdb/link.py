@@ -10,12 +10,12 @@ import socket
 import subprocess
 import threading
 
-from . import control, osdep
+from . import control, osdep, ports
 
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,252}")  # what a person types after `ssh`
 ASKDB_PATH = re.compile(r"[A-Za-z0-9_./~][A-Za-z0-9_./~-]{0,199}")  # no spaces: the server's shell reads it
 DEFAULT_ASKDB = ".local/bin/askdb"  # from the home folder: a command over ssh does not read the profile
-FIRST_PORT, PORT_TRIES = 18765, 20
+FIRST_PORT, PORT_TRIES = ports.DESKTOP_FIRST, ports.SCAN
 HELLO_SECONDS = 40  # ssh's own connect (15 s at most) and the daemon's start (20 s)
 RETRY_SECONDS = (1, 2, 5, 10, 30)  # then every 30 s
 FORBIDDEN_HOST = "github.com 은 서버 연결 대상이 아닙니다."

@@ -637,7 +637,7 @@ def test_mcp_without_trace_is_one_tool(project):
     tools = tools_of(build_server(project))
     assert list(tools) == ["run_sql"]
     schema = tools["run_sql"].input_schema
-    assert list(schema["properties"]) == ["sql", "max_rows"] and schema["required"] == ["sql"]
+    assert list(schema["properties"]) == ["sql", "max_rows", "more"] and schema["required"] == ["sql"]
     assert schema["properties"]["max_rows"]["default"] == 200
 
 
@@ -661,17 +661,19 @@ def test_mcp_trace_records_queries_and_reports(project, tmp_path):
         return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
 
     call("run_sql", {"sql": "SELECT '가' AS n"})
-    assert lines() == [{"t": "query", "sql": "SELECT '가' AS n"}]
+    assert [{k: v for k, v in e.items() if k not in ("w", "ms")} for e in lines()] == [
+        {"t": "query", "sql": "SELECT '가' AS n"},
+        {"t": "took", "tool": "run_sql", "n": 1, "error": False}]
     for args in ({"answer": "a", "sql": "SELECT nope"},
                  {"answer": "a", "sql": "SELECT 1 AS v",
                   "chart": {"type": "bar", "title": "t", "x": "missing", "y": ["v"]}}):
         with pytest.raises(ToolError, match="report 실패"):
             call("report", args)
-    assert len(lines()) == 1
+    assert [e["t"] for e in lines()] == ["query", "took", "took", "took"]  # the failed reports are timed, not reported
     call("report", {"answer": "답", "sql": "SELECT 'k' AS k, 1 AS v",
                     "chart": {"type": "bar", "title": "t", "x": "k", "y": ["v"]}})
-    assert [e["t"] for e in lines()] == ["query", "report"]
-    assert lines()[1]["args"]["answer"] == "답" and "clarification" not in lines()[1]["args"]
+    assert [e["t"] for e in lines()] == ["query", "took", "took", "took", "report", "took"]
+    assert lines()[4]["args"]["answer"] == "답" and "clarification" not in lines()[4]["args"]
 
 
 def test_mcp_trace_file_must_exist(project, tmp_path):

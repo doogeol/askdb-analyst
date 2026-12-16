@@ -17,7 +17,7 @@ from pathlib import Path
 
 from starlette.routing import Route
 
-from . import backup, location
+from . import backup, location, prefsbackup
 
 TOKEN = re.compile(r"[0-9a-f]{16}")
 PLACES = 8  # scanned folders remembered, for this run
@@ -195,14 +195,25 @@ def routes(ctx) -> list:
     @ctx.api
     async def make_backup(request):
         _, project, hub = ctx.open_project(request)
-        with_reports = ctx.boolean(await ctx.body(request), "with_reports", False)
+        data = await ctx.body(request)
+        with_reports = ctx.boolean(data, "with_reports", False)
+        with_settings = ctx.boolean(data, "with_settings", False)  # 설정 포함: a settings backup beside it
         # No await from here to the thread.
         if hub.sync["running"]:
             raise ctx.ApiError(409, "동기화 중에는 백업할 수 없습니다.", "busy")
         if hub.backup.get("running"):
             raise ctx.ApiError(409, "백업이 이미 진행 중입니다.", "busy")
         backup.begin(hub, project, "manual", with_reports)
-        return {}, 202
+        if not with_settings:
+            return {}, 202
+        # A file of its own (never inside the project's zip), in the same folder; never the API keys.
+        places = backup.place(ctx.workspace)
+        folder = places.main if places.custom and places.readable and places.main.is_dir() else places.spool
+        try:
+            made = await ctx.blocking(prefsbackup.create, folder)
+        except (prefsbackup.ArchiveError, OSError) as exc:
+            return {"settings_error": f"설정 백업을 만들지 못했습니다: {exc}"}, 202
+        return {"settings_file": made.name}, 202
 
     @ctx.api
     async def show_backup(request):

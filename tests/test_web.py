@@ -24,7 +24,7 @@ import yaml
 from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, chats, cli, osdep, review, slides, sources, web, xlsx
+from askdb import agent, backends, chats, cli, osdep, review, runq, slides, sources, web, xlsx
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -455,6 +455,7 @@ class Gate:
 def gate(monkeypatch):
     gate = Gate()
     monkeypatch.setattr(backends, "ask_cli", gate.ask_cli)
+    monkeypatch.setattr(runq, "STAGGER", 0)  # starts are spread 0.1 s apart; these tests read phases at once
     monkeypatch.setattr(backends, "current", lambda: (
         {}, backends.Choice("opencode", "corp/llm-a", "settings"), {"ready": True, "reason": None}))
     yield gate
@@ -473,7 +474,7 @@ def copied(synced, tmp_path):
 def test_the_tree(synced):
     first = synced.get(CHATS).json()
     assert set(first) == {"rev", "nodes", "running", "busy", "max_asks"}
-    assert (first["running"], first["busy"], first["max_asks"]) == ([], None, 3)
+    assert (first["running"], first["busy"], first["max_asks"]) == ([], None, 20)  # 설정 › 대화 › 동시에 실행할 수
     assert synced.get(f"{CHATS}?rev={first['rev']}").json()["nodes"] is None
     folder = post(synced, CHATS, {"type": "folder", "parent": None, "title": "분기 보고"}).json()["node"]
     assert (folder["type"], folder["title"], folder["parent"]) == ("folder", "분기 보고", None)
@@ -548,7 +549,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources", "evidence", "cite", "effort", "basis"}  # numbered evidence is on by default (0.7b)
+                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection"}  # numbered evidence is on by default (0.7b)
+    assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
     assert isinstance(entry["seconds"], float) and sql in entry["digest"]
     assert isinstance(entry["sources"], list)  # filled by the docs search
@@ -561,7 +563,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert ask(synced, cid, "느린 질문").status_code == 202
     running = until(lambda: (r := show(synced, cid)["running"])["queries"] and len(script) == 1 and r)
     assert set(running) == {"chat", "id", "question", "phase", "turn", "phases", "queries", "queued_at",
-                            "started_at", "ahead", "limit", "estimate", "web"}
+                            "started_at", "ahead", "limit", "estimate", "web", "last_activity", "answer_mode", "connection", "connection_label", "position"}
+    assert (running["connection"], running["connection_label"], running["position"]) == ("claude_api", "Claude API", 0)
     assert (running["chat"], running["phase"], running["ahead"], running["limit"], running["turn"]) == (
         cid, "query", 0, None, 0)
     assert [name for name, _ in running["phases"]] == ["starting", "model", "query"] and running["started_at"]
@@ -627,7 +630,8 @@ def test_conversations_survive_a_restart(copied, gate):
         assert [m["content"] for m in gate.histories["이어서"]][::2] == ["남는 질문"]
 
 
-def test_three_answer_at_once_and_the_rest_wait(synced, gate):
+def test_three_answer_at_once_and_the_rest_wait(synced, gate, monkeypatch):
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "3")  # the default is 20 (설정 › 대화 › 동시에 실행할 수)
     cids = [new_chat(synced) for _ in range(5)]
     for number, cid in enumerate(cids):
         assert ask(synced, cid, f"질문 {number}").status_code == 202
@@ -672,6 +676,7 @@ def test_the_queue_has_an_end(copied, gate, monkeypatch):
     other = "/api/projects/other/chats"
     with client(copied) as c:
         assert c.get(CHATS).json()["max_asks"] == 1
+        monkeypatch.setattr(web, "QUEUE", 5)  # a bound on memory: questions over it are refused, never dropped
         for number in range(6):  # 1 + 5, over both projects
             base = other if number % 2 else CHATS
             assert ask(c, new_chat(c, base), str(number), base).status_code == 202
@@ -680,7 +685,7 @@ def test_the_queue_has_an_end(copied, gate, monkeypatch):
         assert reply.json()["error"] == web.QUEUE_FULL and gate.started == ["0"]
 
 
-@pytest.mark.parametrize("value, expected", [(None, 3), ("x", 3), ("0", 1), ("-4", 1), ("5", 5), ("99", 8)])
+@pytest.mark.parametrize("value, expected", [(None, 20), ("x", 20), ("0", 1), ("-4", 1), ("5", 5), ("99", 20)])
 def test_how_many_are_answered_at_once(monkeypatch, value, expected):
     monkeypatch.delenv("ASKDB_MAX_ASKS", raising=False)
     if value is not None:
@@ -1059,7 +1064,8 @@ def test_serve_opens_a_ticket_and_prints_the_token(tmp_path, monkeypatch, capsys
     printed = capsys.readouterr().out
     token = re.search(r"\?token=([\w-]+)", printed)[1]
     assert window == expected and re.fullmatch(r"http://127\.0\.0\.1:\d+/\?ticket=[\w-]{32,}", url)
-    assert token not in url and "ticket" not in printed
+    # the ticket itself is never printed (the folders printed at start may hold the test's name)
+    assert token not in url and url.split("ticket=")[1] not in printed and "?ticket" not in printed
     web.serve(tmp_path, 0, False)
     assert len(shown) == 1
 
@@ -1134,7 +1140,8 @@ def test_settings_api(synced, fake_cli):
     shown = synced.get("/api/settings").json()
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "proof_skip": True, "proof_override": {}}
+                                 "followups": True, "proof_skip": True, "proof_override": {},
+                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
     opencode, api, direct, *own_apps = shown["backends"]
     assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
@@ -1159,7 +1166,8 @@ def test_settings_api(synced, fake_cli):
     kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "proof_skip": True, "proof_override": {}}
+                                 "followups": True, "proof_skip": True, "proof_override": {},
+                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 

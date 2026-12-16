@@ -160,7 +160,7 @@ function outcome(job) {
   const s = job.stats || {};
   const parts = s.unchanged ? [job.text]
     : [s.tables !== undefined && `표 ${num(s.tables)}`, s.docs !== undefined && `문서 ${num(s.docs)}`,
-      s.skipped !== undefined && `건너뜀 ${num(s.skipped)}`, job.text];
+      s.skipped !== undefined && `건너뜀 ${num(s.skipped)}`, s.reading && `읽음 ${num(s.reading.read || 0)}`, job.text];
   return [...parts, took(job)].filter(Boolean).join(" · ") || "끝났습니다";
 }
 

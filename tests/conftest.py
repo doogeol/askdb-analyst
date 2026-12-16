@@ -59,8 +59,27 @@ def long_temp_paths_are_fine(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def test_folders_are_on_a_fixed_disk(monkeypatch, tmp_path_factory):
+    """The tests' own temporary folders count as a fixed disk, wherever TMPDIR is (an external SSD under
+    /Volumes would otherwise be "removable" and every location test would need its warning accepted).
+    Every other path keeps the real answer; tests of the warnings set `volume_kind` themselves."""
+    base = tmp_path_factory.getbasetemp().resolve()
+    real = osdep.volume_kind
+
+    def kind(path):
+        try:
+            inside = Path(path).resolve().is_relative_to(base)
+        except (OSError, RuntimeError, ValueError):
+            inside = False
+        return "fixed" if inside else real(path)
+    monkeypatch.setattr(osdep, "volume_kind", kind)
+
+
+@pytest.fixture(autouse=True)
 def isolated_ai(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
+    # The default place of the projects is `<ASKDB_HOME>/projects`: the test's own folder, never the account's.
+    monkeypatch.setenv("ASKDB_HOME", str(tmp_path))
     for name in ("ASKDB_BACKEND", "ASKDB_OPENCODE_BIN", "ASKDB_CLI_TIMEOUT", "OPENCODE_CONFIG",
                  "FAKE_MODE", "FAKE_LOG", "FAKE_CATALOG", "FAKE_GRAND"):
         monkeypatch.delenv(name, raising=False)

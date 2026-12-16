@@ -8,7 +8,11 @@ profiles, metadata and the search index are made anew. Reused, each only with pr
   this program are the same, and what the old warehouse holds is still what was read then;
 - how many values of one column are found in another, when both columns hold the same values.
 
-A file whose stat (`_stamp`) is the one it had when it was read is not read again.
+A file whose stat (`_stamp`: size, mtime, change time) is the one it had when it was read is not
+opened again, whatever its kind; one whose stat moved is hashed, and parsed only when its bytes
+changed. A file that is never hashed (pictures, archives, files over a limit, SQLite with its
+journal) is keyed by its stat alone. The key of a result holds the version of the file's own reader
+(readers.py), so a new reader re-reads only its own kind.
 """
 from __future__ import annotations
 
@@ -29,16 +33,37 @@ DOCUMENT_COLUMNS = "source, path, ext, bytes, lines, sha256, has_private_key"
 
 
 STATE, STAMPS = "build-state.json", "file-stamps.json"  # in `project.local`
+STAMPS_FORMAT = 2
+SIDECARS = ("-wal", "-journal")  # SQLite keeps rows not yet in the file itself here
 # A file written this shortly before it was read may be written again without its times moving
 # (coarse clocks of some file systems and shares): its stat is not remembered.
 RACY_NS = 3_000_000_000
 
 
-def _stamp(path: Path, info) -> list | None:
-    """What moves when a file is written or replaced; the change time cannot be set back by a
-    program. None: the file system keeps none, and the file is read every time."""
-    changed = osdep.change_time_ns(path, info)
-    return None if changed is None else [info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev]
+def _stamp(path: Path, info, base: list | None = None) -> list:
+    """What moves when a file is written or replaced: size, mtime and the change time, which a
+    program cannot set back (None where the file system keeps none, FAT and exFAT: there size and
+    mtime decide). Not the file ID or the device: a network drive mounted again gives new ones to
+    files that did not change. A SQLite file carries the stats of its journal files. `base`: the
+    first three, already asked for (`isolate.stamp`; the change time costs a call on Windows)."""
+    stamp = list(base) if base else [info.st_size, info.st_mtime_ns, osdep.change_time_ns(path, info)]
+    if path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+        for end in SIDECARS:
+            side = path.with_name(path.name + end)
+            try:
+                found = side.stat()
+            except OSError:
+                stamp.append(None)
+                continue
+            stamp.append([found.st_size, found.st_mtime_ns, osdep.change_time_ns(side, found)])
+    return stamp
+
+
+def _settled(stamp: list, began: int) -> bool:
+    """Written long enough before `began` that a later write moves its stat (coarse clocks of some
+    file systems and shares). A journal counts as the file."""
+    times = [stamp[1], stamp[2] or 0] + [t for side in stamp[3:] if side for t in (side[1], side[2] or 0)]
+    return max(times) < began - RACY_NS
 
 
 def warehouse_stamp(path: Path) -> list | None:
@@ -151,7 +176,7 @@ class Cache:
         self.pristine = bool(previous and self.state.get("program") == program() and self.state.get("models") is False
                              and self.state.get("warehouse") == warehouse_stamp(previous))
         stamps = _read_json(project.local / STAMPS) if previous else {}
-        self.old_stamps = stamps.get("files", {}) if stamps.get("program") == program() else {}
+        self.old_stamps = stamps.get("files", {}) if stamps.get("format") == STAMPS_FORMAT else {}
         self.stamps: dict[str, list] = {}
         self.expected = 0  # files of the sources that are to be read or listed
         self.inert: list[tuple] = []  # files that are never opened: (source, path, bytes)
@@ -188,20 +213,21 @@ class Cache:
     # --- files ----------------------------------------------------------------------------------
 
     def _key(self, loader, source: str, rel: str, ambiguous: set[str], content: str) -> str:
-        from . import extract, ingest, mail
+        """`content`: the SHA-256 of the bytes, or "stat:" and the stat of a file never hashed."""
+        from . import extract, ingest, mail, readers
         from .ingest import data_stem
 
         return hashlib.sha256(json.dumps(
-            [program(), _limits(ingest, extract, mail), content, loader.options[source],
+            [readers.version(rel), _limits(ingest, extract, mail), content, loader.options[source],
              data_stem(rel) in ambiguous],
             sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
-    def take(self, loader, source: str, rel: str, ambiguous: set[str], path: Path, before) -> bool:
+    def take(self, loader, source: str, rel: str, ambiguous: set[str], path: Path, before, base=None) -> bool:
         """Without reading the file: its stat is the one it had when it was last read."""
         place = json.dumps([source, rel], ensure_ascii=False)
         known = self.old_stamps.get(place)
         found = self.entries.get((source, rel))
-        if not known or not found or known[0] != _stamp(path, before):
+        if not known or not found or known[0] != _stamp(path, before, base):
             return False
         if found[0] != self._key(loader, source, rel, ambiguous, known[1]) or not self._replay(
                 loader, source, rel, found[1]):
@@ -212,36 +238,36 @@ class Cache:
         return True
 
     def file(self, loader, source: str, path: Path, rel: str, ambiguous: set[str], raw: bytes | None,
-             content: str | None, before, began: int) -> None:
-        """`loader.file`, or what it did the last time. `raw`, `content` (the SHA-256), `before`
-        (the stat) and `began` (the time the read began) come from the guarded read of
-        `ingest.load_entries`; nothing is read here. No `content`: the file was not read that way
-        and is never taken over."""
-        from . import extract, ingest
-        from .ingest import DATA_EXT, MEDIA_EXT, OFFICE_EXT, PROBED, SQLITE_EXT
+             content: str | None, before, began: int, base=None) -> bool:
+        """`loader.file`, or what it did the last time (True: taken over, the file was not parsed).
+        `raw`, `content` (the SHA-256), `before` (the stat) and `began` (the time the read began)
+        come from the guarded read of `ingest.load_entries`; nothing is read here. No `content`: the
+        file is keyed by its stat (`_stamp`), unless that was written too recently to prove anything."""
+        from . import mail
+        from .ingest import MEDIA_EXT, SQLITE_EXT
 
         ext = path.suffix.lower()
-        # SQLite: rows may sit in a journal beside the file.
-        if content is None or ext in SQLITE_EXT:
+        stamp = _stamp(path, before, base)
+        settled = _settled(stamp, began)
+        if ext in SQLITE_EXT:  # rows may sit in a journal beside the file: the stats of all decide
+            content = None
+        if content is None and settled and ext not in mail.ARCHIVES:
+            content = "stat:" + json.dumps(stamp)
+        if content is None:
             loader.file(source, path, rel, ambiguous, raw)
-            # What is never opened is listed by its name and size alone.
-            if content is None and (ext in MEDIA_EXT or ext not in DATA_EXT | OFFICE_EXT | extract.FORMATS
-                                    or ext not in SQLITE_EXT and before.st_size > max(PROBED, ingest.MAX_DATA,
-                                                                                     ingest.MAX_OFFICE)):
-                # An Outlook data file is in its store (mailbox.py), which says when it changed.
-                token = loader.mailbox_tokens.get((source, rel), "")
-                self.inert.append((source, rel, before.st_size, *([token] if token != "" else [])))
-            return
-        stamp = _stamp(path, before)
-        # stamp[2] is the change time; one that moved while the file was read is recent, too.
-        if stamp and max(before.st_mtime_ns, stamp[2]) < began - RACY_NS:
+            # Listed by its name and size alone; an Outlook data file is in its store (mailbox.py),
+            # which says when it changed.
+            token = loader.mailbox_tokens.get((source, rel), "")
+            self.inert.append((source, rel, before.st_size, *([token] if token != "" else [])))
+            return False
+        if settled:
             self.stamps[json.dumps([source, rel], ensure_ascii=False)] = [stamp, content]
         key = self._key(loader, source, rel, ambiguous, content)
         found = self.entries.get((source, rel))
         if found and found[0] == key and self._replay(loader, source, rel, found[1]):
             self.made[source, rel] = found
             self.reused += 1
-            return
+            return True
         tables, skipped, chunk = len(loader.tables), len(loader.skipped), loader.chunk_id
         asked: list[tuple] = []
         mails = len(loader.mails)
@@ -263,7 +289,7 @@ class Cache:
         # A failure may pass; a file written meanwhile may not be what was read.
         if ((before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
                 or any(str(n["reason"]).startswith(PASSING) for n in notes)):
-            return
+            return False
         made = loader.tables[tables:]
         if loader.batch:
             document = loader.document
@@ -279,8 +305,9 @@ class Cache:
                  "tables": [{**t, "signature": table_signature(self.con, "raw", t["table"]),
                              "name": given.index(t["table"]) if t["table"] in given else None} for t in made]}
         if any(t["name"] is None for t in entry["tables"]):
-            return
+            return False
         self.made[source, rel] = key, entry
+        return False
 
     def _replay(self, loader, source: str, rel: str, entry: dict) -> bool:
         held = self.chunks.get((source, rel))
@@ -359,7 +386,7 @@ class Cache:
         _write_json(self.project.local / STATE, {
             "program": program(), "warehouse": warehouse_stamp(self.project.warehouse),
             "models": bool(self.models), "fingerprint": fingerprint, "stats": stats})
-        _write_json(self.project.local / STAMPS, {"program": program(), "files": self.stamps})
+        _write_json(self.project.local / STAMPS, {"format": STAMPS_FORMAT, "files": self.stamps})
 
     def loaded(self) -> None:
         """After every source, before anything else writes: copy the reused chunks in one statement,

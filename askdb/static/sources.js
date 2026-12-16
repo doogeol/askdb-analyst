@@ -5,6 +5,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, 
 import * as upload from "./upload.js";
 import { sourceDialog } from "./imgread.js";
 import { repointDialog } from "./data.js";
+import { OUTLOOK, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
 import * as jobs from "./jobs.js";
 
@@ -410,6 +411,7 @@ function restingCard() {
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
   const stats = justSynced && sync.result;
   const why = stats && breakdown(stats.skipped_by_reason);
+  const files = stats && (readingLine(stats) || filesLine(stats));
   const next = stats && h("div", { class: "row" },
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
       `계산식 ${num(stats.metrics)}`].map((t) => h("span", { class: "chip" }, t)),
@@ -419,7 +421,7 @@ function restingCard() {
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
-    filesLine(stats) && h("p", { class: "small num", "data-key": "sync-files" }, filesLine(stats)),
+    files && h("p", { class: "small num", "data-key": "sync-files" }, files),
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
 
@@ -1072,6 +1074,8 @@ function sourceCard(source) {
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
     bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },
     source.type === "folder" && !isMailbox(source) && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },
+    source.type === "folder" && !isRemote() && { label: isMailbox(source) ? "파일 위치 보기" : "폴더 열기", icon: "folder-open",
+      onSelect: () => reveal(targetOf(source), isMailbox(source)) },
     "sep",
     { label: "제거", icon: "trash", danger: true, disabled: syncing(), hint: syncing() ? "동기화 중" : null, onSelect: () => remove(source) },
   ]), { cls: "small src-more" });
@@ -1091,6 +1095,7 @@ function sourceCard(source) {
     h("p", { class: "src-name" }, h("span", { class: "name" }, name), h("span", { class: "kind" }, kind.word)),
     bundle ? h("p", { class: "small muted num" }, source.files === undefined ? "폴더를 읽을 수 없습니다"
       : `파일 ${num(source.files)}개 · ${upload.bytes(source.bytes)}`)
+      : source.type === "folder" ? h("p", { class: "src-target" }, pathText(targetOf(source), { max: 72, key: `src-path-${source.name}` }))
       : h("p", { class: "mono src-target", lang: "en", translate: "no" }, targetOf(source)),
     h("div", { class: "meta" },
       source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
@@ -1123,7 +1128,7 @@ const liveOn = (source) => source.type === "site" && source.live === true && !!s
 const consentLines = (priv) => [
   h("p", null, h("strong", null, "실시간으로 읽기를 켭니다.")),
   h("ul", null,
-    h("li", null, "질문에 답하는 동안 이 사이트의 페이지를 이 컴퓨터에서 바로 읽습니다. 사이트의 접속 기록에 이 컴퓨터(또는 회사 프록시)의 주소와 읽은 시각이 남습니다."),
+    h("li", null, "질문에 답하는 동안 이 사이트의 페이지를 이 컴퓨터에서 바로 읽습니다. 사이트의 접속 기록에 이 컴퓨터(또는 프록시)의 주소와 읽은 시각이 남습니다."),
     h("li", null, priv ? h("strong", null, "내부 사이트입니다. ") : null,
       priv ? h("strong", null, "읽은 글은 답을 만들기 위해 연결된 AI 서비스로 보내집니다. 내부 사이트라면 내부 글이 바깥으로 나갈 수 있습니다.")
         : "읽은 글은 답을 만들기 위해 연결된 AI 서비스로 보내집니다. 내부 사이트라면 내부 글이 바깥으로 나갈 수 있습니다."),
@@ -1326,6 +1331,22 @@ function filesLine(stats) {
     + (left > 0 ? ` · ${num(left)}개 건너뜀${kinds.length ? `: ${kinds.join(", ")}` : ""}` : "");
 }
 
+// What this sync opened and what it left alone (stats.reading, askdb/model.py); null for older results.
+// "변경 없음 3,950개 건너뜀 · 새로/바뀐 42개 읽음 · 읽지 못함 8개(다시 시도하지 않음, 파일이 바뀌면 다시 시도) · 읽은 양 1.2MB"
+function readingLine(stats) {
+  const r = stats?.reading;
+  if (!r || typeof r !== "object") return null;
+  const n = (key) => Number(r[key]) || 0;
+  const parts = [
+    n("unchanged") + n("same_content") > 0 && `변경 없음 ${num(n("unchanged") + n("same_content"))}개 건너뜀`,
+    n("read") > 0 && `새로/바뀐 ${num(n("read"))}개 읽음`,
+    n("unreadable") > 0 && `읽지 못함 ${num(n("unreadable"))}개(다시 시도하지 않음, 파일이 바뀌면 다시 시도)`,
+    n("failed_retried") > 0 && `다음 동기화에 다시 시도 ${num(n("failed_retried"))}개`,
+    n("bytes_read") > 0 && `읽은 양 ${upload.bytes(n("bytes_read"))}`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(" · ") : null;
+}
+
 // 다시 시도: the files remembered as unreadable are opened again, by a sync started now.
 async function retrySkipped(target, what) {
   try {
@@ -1383,7 +1404,7 @@ function leftOut(review) {
     review.problems.map((p) => callout("crit", h("p", { class: "message" }, p))),
     rows.length > 0 && h("details", { open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
       summary(`제외된 파일 ${count}개${why ? ` · ${why}` : ""}`, { "data-key": "skipped" }),
-      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF, 한글(.hwp), Outlook 메일(.msg)은 읽는 구성 요소가 설치되어 있어야 가져옵니다. Outlook 데이터 파일(.pst/.ost)은 폴더와 함께 읽지 않고, 자료 추가 › 폴더에 파일 경로를 적어 따로 등록하면 바뀐 메일만 읽습니다."),
+      h("p", { class: "help" }, "소스 코드와 설정 파일(.py .vue .java .xml 등)도 읽습니다. 비밀값 파일(.env, 키), 바이너리, 지원하지 않는 형식(이미지 등)은 건너뛰며, 크기 제한을 넘는 파일도 건너뜁니다. PDF, 한글(.hwp), Outlook 메일(.msg)은 읽는 구성 요소가 설치되어 있어야 가져옵니다. Outlook 데이터 파일(.pst/.ost)은 폴더와 함께 읽지 않고, 자료 추가 › 폴더에서 [파일 선택…]으로 골라 따로 등록하면 바뀐 메일만 읽습니다."),
       h("p", { class: "help" }, "보안(DRM)·암호화 문서, 여는 데 응답이 없는 파일, 다른 프로그램이 잠근 파일은 건너뛰고 동기화를 계속합니다. 바뀌지 않은 보안 문서는 다음 동기화 때 다시 열지 않습니다. ‘다시 시도’를 누르면 다시 열어 봅니다."),
       h("div", { class: "row skipfilters" },
         names.length > 1 && h("div", { class: "field skipfilter" }, h("label", { for: "skip-source" }, "자료"),
@@ -1414,7 +1435,8 @@ const checkbox = () => h("input", { type: "checkbox", checked: true });
 export function openAdd() {
   if (!app.state.project || document.getElementById("dlg").open) return;
   const base = app.base();
-  const folder = text({ placeholder: "/Users/이름/Documents/매출" });
+  const folder = text({ placeholder: osInfo().kind === "windows" ? "C:\\Users\\이름\\Documents\\매출" : "/Users/이름/Documents/매출",
+    "data-key": "add-folder" });
   const repo = text({ placeholder: "owner/repo 또는 https://github.com/owner/repo" });
   const address = text({ placeholder: "https://docs.example.com/guide/", inputmode: "url" });
   const scope = h("select", null, h("option", { value: "tree" }, "하위 페이지까지"), h("option", { value: "page" }, "이 페이지만"));
@@ -1483,9 +1505,10 @@ export function openAdd() {
   folder.addEventListener("change", () => { checkMailbox(); });
   folder.addEventListener("blur", () => { checkMailbox(); });
   const panels = {
-    folder: h("div", { class: "stack", "data-type-panel": "folder" }, field("add-folder", "폴더 또는 Outlook 데이터 파일 경로", folder,
-      "Finder에서 폴더를 고르고 ⌥⌘C(경로 이름 복사), Windows에서는 Shift+우클릭 > 경로로 복사 후 붙여 넣으세요. ~/ 로 시작해도 됩니다. "
-      + "Outlook 메일은 .pst/.ost 파일의 경로를 적습니다(복사하지 않고 그 자리에서 읽음)."), mailboxNote),
+    folder: h("div", { class: "stack", "data-type-panel": "folder" }, pathField({ input: folder, key: "add-folder", kind: "either",
+      label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, title: "읽을 폴더 선택",
+      help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. Outlook 메일은 .pst/.ost 파일을 고릅니다(복사하지 않고 그 자리에서 읽음)." }).node,
+    mailboxNote),
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
       field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
@@ -1648,8 +1671,18 @@ export function openAdd() {
     footer: [btn("취소", () => dialog.close()), add],
     onSubmit: () => submit().catch((error) => app.fail(error)),
   });
-  // Files dropped on the dialog choose the type 파일.
+  // Files dropped on the dialog choose the type 파일. Best effort: where the desktop app's webview names the dropped
+  // folder's or file's real path (droppedPath; browsers never do), it fills the 폴더 box instead of uploading.
   upload.dropZone(dialog.form, (transfer) => {
+    const path = droppedPath(transfer);
+    if (path) {
+      step("folder");
+      folder.value = path;
+      folder.dispatchEvent(new Event("input"));
+      folder.dispatchEvent(new Event("change"));
+      folder.focus();
+      return;
+    }
     step("files");
     pick.drop(transfer);
   });

@@ -408,7 +408,7 @@ def request(section: dict, key: str | None, method: str, suffix: str, payload: d
     except UnicodeEncodeError:
         raise DirectError("API 키에 HTTP 헤더로 보낼 수 없는 문자가 있습니다.") from None
     except (TimeoutError, socket.timeout):
-        raise DirectError(f"{host} 에서 {TIMEOUT}초 안에 응답이 없습니다. 회사 프록시·방화벽 설정을 확인하세요.") from None
+        raise DirectError(f"{host} 에서 {TIMEOUT}초 안에 응답이 없습니다. 프록시·방화벽 설정을 확인하세요.") from None
     except urllib.error.URLError as exc:
         raise DirectError(explain_transport(exc.reason, host)) from None
     except OSError as exc:
@@ -421,9 +421,9 @@ def request(section: dict, key: str | None, method: str, suffix: str, payload: d
 
 def explain_transport(reason, host: str) -> str:
     if isinstance(reason, (TimeoutError, socket.timeout)):
-        return f"{host} 에서 {TIMEOUT}초 안에 응답이 없습니다. 회사 프록시·방화벽 설정을 확인하세요."
+        return f"{host} 에서 {TIMEOUT}초 안에 응답이 없습니다. 프록시·방화벽 설정을 확인하세요."
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return f"{host} 의 인증서를 확인하지 못했습니다. 회사 인증서라면 CA 파일(.pem)을 지정하세요."
+        return f"{host} 의 인증서를 확인하지 못했습니다. 조직 인증서라면 CA 파일(.pem)을 지정하세요."
     if isinstance(reason, ssl.SSLError):
         return f"{host} 와 보안 연결(TLS)을 맺지 못했습니다. https 주소와 포트가 맞는지 확인하세요."
     if isinstance(reason, socket.gaierror):

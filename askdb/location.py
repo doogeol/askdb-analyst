@@ -19,7 +19,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import backends, osdep
+from . import osdep
 
 MARKER = ".askdb-workspace.json"
 TOMBSTONE = ".askdb-moved.json"
@@ -67,6 +67,7 @@ def size(count: int) -> str:
 # --- the file ---------------------------------------------------------------------------------
 
 def path() -> Path:
+    from . import backends  # heavy: not for `askdb mcp`
     return backends.settings_path().parent / "location.json"
 
 
@@ -77,6 +78,7 @@ def defaults() -> dict:
 
 def _raw() -> tuple[dict | None, bool]:
     """(parsed object, damaged). A missing file is an empty object; a damaged one is None."""
+    from . import backends  # heavy: not for `askdb mcp`
     try:
         data = json.loads(backends.read_text(path()))
     except FileNotFoundError:
@@ -90,6 +92,7 @@ def read() -> tuple[dict, str | None]:
     """(settings, error). A bad field means its default; a damaged file means all defaults. The
     file is never rewritten here. A relative `workspace` is kept as it is: `resolve` calls it
     unusable, which is more honest than quietly using the default."""
+    from . import backends  # heavy: not for `askdb mcp`
     out, (raw, damaged) = defaults(), _raw()
     broken = f"저장 위치 설정 파일을 읽을 수 없어 기본 위치를 씁니다: {backends.tilde(str(path()))}"
     if damaged or raw is None:
@@ -144,6 +147,7 @@ def read() -> tuple[dict, str | None]:
 
 def _write(data: dict) -> None:
     """Like `backends.save_settings`: folder 0700, file 0600, temp file then replace."""
+    from . import backends  # heavy: not for `askdb mcp`
     file = path()
     try:
         file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -227,8 +231,11 @@ class Place:
                 "default": "기본 위치"}[self.origin]
 
 
-def default_workspace(frozen: bool) -> Path:
-    return ((osdep.data_home() if frozen else Path.cwd()) / "projects").resolve()
+def default_workspace(frozen: bool = True) -> Path:
+    """The one default place, the same for the packaged app and a run from source (`frozen` is kept
+    for the callers): never the current folder or the program's folder. Before 0.8.5 a run from source
+    (and `askdb web` of the packaged app before 0.7.0) used `./projects`: `legacy` offers to copy it."""
+    return (osdep.data_home() / "projects").resolve()
 
 
 def _read_json(file: Path) -> dict | None:
@@ -316,6 +323,7 @@ def system_roots() -> list[Path]:
 
 
 def _config_roots() -> tuple[Path, Path | None]:
+    from . import backends  # heavy: not for `askdb mcp`
     config = backends.settings_path().parent.resolve()
     program = osdep.program_dir()
     return config, program
@@ -741,7 +749,7 @@ def check(path: str, purpose: str, current: Path | None, create: bool = False, n
     if not exists:
         problem("missing", "폴더가 없습니다.")
         if not os.path.isdir(real.parent):
-            problem("no_parent", f"상위 폴더가 없습니다: {real.parent}")
+            problem("no_parent", f"상위 폴더가 없습니다: {osdep.display_path(real.parent)}")
     for code, words in _cheap(real, purpose != "scan"):
         problem(code, words)
     for folder in (real, *real.parents):
@@ -838,7 +846,7 @@ def check(path: str, purpose: str, current: Path | None, create: bool = False, n
         if result and result["no_modes"]:
             warn("no_modes", "이 디스크는 파일 권한을 지원하지 않습니다. 디스크를 가진 사람은 누구나 읽을 수 있습니다.")
     if _links(typed):
-        warn("link", f"바로 가기(링크)를 거친 경로입니다. 실제 위치로 저장합니다: {real}")
+        warn("link", f"바로 가기(링크)를 거친 경로입니다. 실제 위치로 저장합니다: {osdep.display_path(real)}")
     return finish()
 
 

@@ -790,7 +790,9 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
                 and fingerprint == cache.state.get("fingerprint")
                 and not (strict and cache.state["stats"]["problems"])):
             kept = {**cache.state["stats"], "reused_files": cache.reused, "unchanged": True,
-                    "note": "바뀐 것이 없어 데이터는 그대로 두었습니다."}
+                    "note": "바뀐 것이 없어 데이터는 그대로 두었습니다.", "reading": dict(loader.reading_counts),
+                    "files_total": loader.files_total, "files_read": loader.files_read,
+                    "unread_by_reason": dict(loader.unread.most_common())}
             con.close()
             remove_building(building)
             return _keep(project, pull, progress, loader, cache, fingerprint, kept, began)
@@ -817,7 +819,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
                      skipped_by_reason=reason_counts((item["reason"], 1) for item in loader.skipped),
                      files_total=loader.files_total, files_read=loader.files_read,
                      unread_by_reason=dict(loader.unread.most_common()),
-                     reused_files=cache.reused)
+                     reused_files=cache.reused, reading=dict(loader.reading_counts))
         cache.save()
         if strict and stats["problems"]:
             raise SystemExit(strict_message(stats["problems"]))

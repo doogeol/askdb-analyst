@@ -65,6 +65,18 @@ def test_outcomes_say_what_happened():
     assert web_jobs.test_outcome({"all": [{"state": "ok"}, {"state": "fail"}]})["text"] == "통과 1 · 실패 1"
 
 
+
+def test_counts_keep_the_reading_ints_and_drop_the_rest():
+    reading = {"listed": 10, "unchanged": 6, "same_content": 1, "read": 2, "unreadable": 1, "bytes_read": 1234,
+               "flag": True, "note": "x", "ratio": 0.5, "nested": {"a": 1}, 3: 4}
+    out = web_jobs.counts({"tables": 1, "reading": reading})
+    assert out["reading"] == {"listed": 10, "unchanged": 6, "same_content": 1, "read": 2, "unreadable": 1,
+                              "bytes_read": 1234}
+    same = web_jobs.sync_outcome({"result": {"unchanged": True, "note": "n", "reading": {"listed": 3, "unchanged": 3}}})
+    assert same["stats"]["reading"] == {"listed": 3, "unchanged": 3} and same["stats"]["unchanged"]
+    assert "reading" not in web_jobs.counts({"tables": 1}) and "reading" not in web_jobs.counts({"reading": "junk"})
+
+
 SLOW = """
 import json, sys, time
 def say(event):

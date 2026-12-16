@@ -63,6 +63,7 @@ def same_as_full(project):
     full = model.sync(project, full=True)
     assert full.pop("reused_files") == 0
     reused = incremental.pop("reused_files")
+    assert incremental.pop("reading")["listed"] == full.pop("reading")["listed"]
     if incremental.pop("unchanged", False):
         incremental.pop("note")
     assert incremental == full
@@ -139,7 +140,9 @@ def test_a_damaged_or_older_warehouse_is_not_used(shop, monkeypatch):
     project, data = shop
     write(random.Random(0), data / "a.csv")
     model.sync(project)
-    monkeypatch.setattr(reuse, "program", lambda: "newer")
+    from askdb import readers
+
+    monkeypatch.setattr(readers, "version", lambda name: "newer")  # a new reader for every kind (CORE)
     assert model.sync(project)["reused_files"] == 0
     project.warehouse.write_bytes(b"not a database")
     assert model.sync(project)["reused_files"] == 0
@@ -315,7 +318,7 @@ def test_nothing_changed_keeps_the_warehouse_and_reads_nothing(shop, monkeypatch
     was = contents(project)
     opened = opened_by(monkeypatch)
     again = model.sync(project)
-    assert again["unchanged"] and again["reused_files"] == 3 and not opened
+    assert again["unchanged"] and again["reused_files"] == 4 and not opened  # the picture too
     assert project.warehouse.stat().st_ino == before.st_ino
     assert {k: again[k] for k in ("tables", "docs", "joins", "skipped")} == {
         k: first[k] for k in ("tables", "docs", "joins", "skipped")}

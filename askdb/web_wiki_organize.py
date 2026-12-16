@@ -13,7 +13,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, wiki, wiki_ai, wiki_build, wiki_fs
+from . import agent, apps, backends, connections, wiki, wiki_ai, wiki_build, wiki_fs
 from .web_chats_tree import MAX_NAME, RULES, parse_json
 from .web_wiki_tree import gated
 
@@ -137,7 +137,7 @@ def routes(ctx) -> list:
     async def propose(request):
         _, project, hub = ctx.open_project(request)
         await ctx.body(request)
-        settings, choice, ai = await ctx.blocking(backends.current)
+        settings, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 AI에게 시킬 수 없습니다.", "busy")
         if not ai["ready"]:

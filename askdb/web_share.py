@@ -57,6 +57,7 @@ def routes(ctx) -> list:
         notes = netaddr.host_warnings(conf["host"], local) if conf["host"] else []
         return {"allowed": why is None, "why": why, "enabled": conf["enabled"] and why is None,
                 "running": sharing.listener.running, "address": conf["address"], "port": conf["port"],
+                "listening_port": sharing.listener.port if sharing.listener.running else None,
                 "host": conf["host"], "host_notes": notes, "shown_host": sharing.host(),
                 "default_expiry": conf["default_expiry"], "allow_unlimited": conf["allow_unlimited"],
                 "clock_unsure": sharing.clock.unsure, "problem": sharing.problem}
@@ -251,7 +252,7 @@ def routes(ctx) -> list:
 
     def probe() -> dict:
         conf = share.settings()
-        host, port = sharing.host(), conf["port"]
+        host, port = sharing.host(), sharing.listener.port or conf["port"]
         if not sharing.listener.running or not host:
             return {"ok": False, "message": "지금 열려 있는 링크가 없어 시험할 수 없습니다. 링크를 하나 만든 뒤 다시 하세요."}
         try:
@@ -266,7 +267,7 @@ def routes(ctx) -> list:
             return {"ok": False, "message": f"{host}:{port} 에 이 PC에서도 연결되지 않습니다. 입력한 주소가 이 PC로 오는 주소가 아니거나, "
                     f"공유가 열린 주소({sharing.listener.address})와 다릅니다."}
         return {"ok": True, "message": f"이 PC에서 {host}:{port} 로 연결되었습니다. 다른 PC에서 열리는지는 확인하지 못했습니다. "
-                "방화벽, 같은 네트워크·VPN 여부, 회사 네트워크의 차단은 그 PC에서 직접 열어 봐야 압니다."}
+                "방화벽, 같은 네트워크·VPN 여부, 사용 중인 네트워크의 차단은 그 PC에서 직접 열어 봐야 압니다."}
 
     @ctx.api
     async def selftest(request):

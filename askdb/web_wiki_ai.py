@@ -14,7 +14,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, chats, web_cats, wiki, wiki_ai
+from . import agent, apps, backends, chats, connections, web_cats, wiki, wiki_ai
 
 STOPPED = "중지했습니다."
 KEYS = ("running", "id", "stage", "started_at", "result", "error", "code", "mode", "path", "title", "ask", "folder", "gone", "refs", "chats", "scope")
@@ -110,7 +110,7 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence", "refs", "chats")
                  if name in data}
-        settings, choice, ai = await ctx.blocking(backends.current)
+        settings, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
         choice, ai = await picked(choice, ai, settings, data)
         given.update(await ctx.blocking(narrowed, project, data))
         try:

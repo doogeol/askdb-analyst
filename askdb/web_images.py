@@ -20,7 +20,7 @@ import os
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import backends, direct, imgcheck, imgjob, imgread, live, osdep, scoped
+from . import backends, connections, direct, imgcheck, imgjob, imgread, live, osdep, scoped
 from .config import Project
 from .db import run_query
 
@@ -51,7 +51,7 @@ def endpoint_of(settings: dict, choice) -> str:
 
 
 def endpoint_now() -> str:
-    settings, choice, _ = backends.current()
+    settings, choice, _ = connections.current_for("image")  # 용도별 연결 › 그림 읽기
     return endpoint_of(settings, choice)
 
 
@@ -71,7 +71,7 @@ def picture_call(project: Project, choice):
 
 async def support() -> dict:
     """{"ok", "reason", "connection", "model", "destination", "choice"}: may pictures go to the chosen connection."""
-    settings, choice, status = await asyncio.to_thread(backends.current)
+    settings, choice, status = await asyncio.to_thread(connections.current_for, "image")  # 용도별 연결 › 그림 읽기
     cat = await backends.catalog() if choice.backend == "opencode" else None
     found = backends.image_support(settings, choice, cat)
     label, _ = backends.labels(choice, settings)

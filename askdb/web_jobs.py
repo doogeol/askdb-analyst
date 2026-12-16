@@ -93,7 +93,8 @@ def sync_outcome(state: dict) -> dict:
 
 
 def counts(stats: dict) -> dict:
-    """The numbers of a sync's result that a person reads: tables, documents, skipped, files left as they were."""
+    """The numbers of a sync's result that a person reads: tables, documents, skipped, files left as they were,
+    and what the sync opened (reading: ints only)."""
     out = {}
     for key in ("tables", "docs", "skipped", "reused_files"):
         value = stats.get(key)
@@ -101,6 +102,10 @@ def counts(stats: dict) -> dict:
             value = len(value)
         if isinstance(value, int) and not isinstance(value, bool):
             out[key] = value
+    reading = stats.get("reading")
+    if isinstance(reading, dict):
+        out["reading"] = {key: value for key, value in reading.items()
+                          if isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool)}
     if stats.get("unchanged"):
         out["unchanged"] = True
     return out

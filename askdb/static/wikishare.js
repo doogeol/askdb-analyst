@@ -43,7 +43,7 @@ export const WARNINGS = [
   "이 링크는 암호화되지 않습니다(HTTP). 같은 네트워크의 통신을 볼 수 있는 사람은 내용도 볼 수 있습니다. Tailscale 주소는 Tailscale이 암호화합니다.",
   "이 PC가 켜져 있고 askdb가 열려 있는 동안만 열립니다. 절전, 종료, 네트워크 변경 시 링크는 열리지 않습니다.",
   "링크를 아는 사람은 로그인 없이 누구나 봅니다. 링크를 보낸 메신저·메일에도 주소가 남습니다.",
-  "다른 PC에서 열리지 않으면 Windows 방화벽이나 회사 네트워크가 막고 있는 것입니다. 허용은 관리자 권한이 필요할 수 있습니다."];
+  "다른 PC에서 열리지 않으면 Windows 방화벽이나 사용 중인 네트워크가 막고 있는 것입니다. 허용은 관리자 권한이 필요할 수 있습니다."];
 
 const pad = (value) => String(value).padStart(2, "0");
 const inputStamp = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
@@ -178,7 +178,7 @@ export function openChatShare(app, cid) {
       sql.onchange = limit.onchange = again;
       return h("div", { class: "stack" },
         h("label", { class: "check" }, sql, "SQL 넣기"), h("label", { class: "row" }, "결과 표", limit),
-        callout("warn", h("p", null, "결과 표와 SQL에는 회사 데이터(고객·금액·내부 이름 등)가 그대로 들어 있을 수 있습니다. 미리보기에서 확인한 뒤 보내세요.")),
+        callout("warn", h("p", null, "결과 표와 SQL에는 내부 데이터(고객·금액·내부 이름 등)가 그대로 들어 있을 수 있습니다. 미리보기에서 확인한 뒤 보내세요.")),
         h("p", { class: "help" }, "다른 형식: ",
           h("a", { href: app.exportUrl(cid), download: "", "data-key": "chat-share-md" }, "Markdown(.md)"),
           app.hasExcel() && [" · ", h("a", { href: app.excelUrl(cid), download: "", "data-key": "chat-share-xlsx" }, "엑셀(.xlsx)")]));

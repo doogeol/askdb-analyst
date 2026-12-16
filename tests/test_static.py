@@ -10,7 +10,7 @@ from askdb import web
 from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
-          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css",
+          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css",
           "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css"}  # the desktop app's 연결 선택
@@ -19,8 +19,11 @@ SCRIPTS = {"app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
            "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
-           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "searchsettings.js", "basis.js",
-           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js"}
+           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "remote.js", "searchsettings.js", "basis.js",
+           "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
+           "account.js", "uiprefs.js",
+           "connections.js",
+           "picker.js", "paths.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -93,6 +96,11 @@ def test_a_running_app_is_heard_as_words_only():
 def test_only_the_app_opens_windows_and_stores():
     scripts = {name: text for name, text in static_files().items() if name.endswith(".js")}
     for name, text in scripts.items():
+        if name == "uiprefs.js":  # the cache of ui.json: the same three items, by one name
+            assert "window.open" not in text
+            assert 'export const KEYS = ["askdb.mode", "askdb.theme", "askdb.ui"];' in text
+            assert set(re.findall(r"localStorage\.\w+\(([^,)]*)", text)) == {"key"}
+            continue
         if name != "app.js":
             assert "window.open" not in text and "localStorage" not in text, name
     app = scripts["app.js"]
@@ -851,3 +859,35 @@ def test_the_wiki_tree_picks_drags_and_proposes_like_the_conversation_tree():
         assert needle in tree, needle
     assert 'app.state.mode === "desktop" && !row.pinned' not in tree
     assert "wiki.js" and "tree.bar" in static_files()["wiki.js"]
+
+
+def test_a_sync_says_what_it_skipped_read_and_could_not_read():
+    read = static_files()
+    sources, jobs = read["sources.js"], read["jobs.js"]
+    assert "function readingLine(stats)" in sources and "readingLine(stats) || filesLine(stats)" in sources
+    assert "`변경 없음 ${num(" in sources and "개 건너뜀`" in sources and "`새로/바뀐 ${num(" in sources
+    assert "`읽지 못함 ${num(" in sources and "개(다시 시도하지 않음, 파일이 바뀌면 다시 시도)`" in sources
+    assert "`다음 동기화에 다시 시도 ${num(" in sources and "`읽은 양 ${upload.bytes(" in sources
+    assert "s.reading && `읽음 ${num(" in jobs
+
+
+def test_every_module_of_the_page_parses():
+    """A syntax error in one module stops the whole page (0.8.5's accesssettings.js had a stray ')')."""
+    import shutil
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
+    node = shutil.which("node")
+    if not jsc.is_file() and not node:
+        pytest.skip("no JavaScript engine here")
+    folder = Path(web.__file__).parent / "static"
+    bad = []
+    for path in sorted(folder.glob("*.js")):
+        if jsc.is_file():
+            done = subprocess.run([str(jsc), "-e", f"checkModuleSyntax(readFile({json.dumps(str(path))}))"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
+        else:
+            done = subprocess.run([node, "--check", "--input-type=module"], input=path.read_text(encoding="utf-8"),
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
+        if done.returncode != 0:
+            bad.append(f"{path.name}: {(done.stdout + done.stderr).strip()[:200]}")
+    assert not bad, bad

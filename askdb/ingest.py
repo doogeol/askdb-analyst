@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, extract, imgstore, imgtools, isolate, mail, osdep, sources, specstore
+from . import config, extract, imgstore, imgtools, isolate, mail, osdep, readers, reuse, sources, specstore
 from .config import Project, slug
 from .extract import office_lines
 
@@ -171,6 +171,15 @@ WATCH_EVERY = 0.5
 # A file that yields nothing for this long is given up: a security (DRM) program or a scanner can
 # hold a read for ever. After MAX_STALLS of them the sync stops, and the old warehouse stays.
 READ_STALL, MAX_STALLS = 60.0, 10
+# Counters of one sync (`Loader.reading_counts`, shown on the 동기화 screen):
+#   listed: files found; excluded: left out by a rule, never opened; unchanged: the same stat as when
+#   they were read, not opened; same_content: opened to hash after their stat moved, the same bytes,
+#   not parsed again; read: new or changed, parsed; failed_retried: parsed and failed in a way that is
+#   tried again next time (held by another program, ...); unreadable: could not be read and is not
+#   tried again until the file or its reader changes (or 다시 시도); unreadable_known: of those, the
+#   ones not opened this time; bytes_read: what was read from the files.
+READING_KEYS = ("listed", "excluded", "unchanged", "same_content", "read", "failed_retried", "unreadable",
+                "unreadable_known", "bytes_read")
 PROBED = 50_000_000  # larger files are data that DuckDB reads once, by itself
 STALLED = isolate.HUNG_READ
 TOO_MANY_STALLS = ("파일 {count}개의 읽기가 멈춰 동기화를 중지했습니다 (마지막: {name}). "
@@ -305,7 +314,8 @@ def reading(path: Path, rel: str) -> tuple[bool, bool]:
     ext, size = path.suffix.lower(), path.stat().st_size
     text = (ext in TEXT_EXT or path.name in {"Dockerfile", "Makefile"}
             or not ext and plain_name(rel)) and size <= MAX_TEXT
-    other = (ext in DATA_EXT | OFFICE_EXT | extract.FORMATS and size <= PROBED
+    # SQLite is keyed by the stats of the file and its journal (reuse._stamp), not by its bytes.
+    other = (ext in DATA_EXT - SQLITE_EXT | OFFICE_EXT | extract.FORMATS and size <= PROBED
              or ext in mail.FORMATS and size <= mail.MAX_BYTES)
     return text or other, text
 
@@ -496,6 +506,8 @@ class Loader:
         self.produced = 0  # documents, tables and media made: whether a file was read
         self.files_total = self.files_read = 0
         self.unread: Counter = Counter()  # kinds of reasons of the files that were not read
+        # What this sync did with each listed file (READING_KEYS), and the bytes it read from them.
+        self.reading_counts: Counter = Counter({key: 0 for key in READING_KEYS})
         self.mailbox_dir: Path | None = None  # where the stores of Outlook data files are (mailbox.py)
         self.mailbox_keys: set[str] = set()  # the stores this build read
         self.mailbox_tokens: dict[tuple[str, str], object] = {}  # what changes whenever a store does
@@ -1138,8 +1150,10 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
             if ledgered:  # taken before reading, so a change made meanwhile shows next time
                 loader.ledger.append((name, rel, *signature(path)))
             loader.files_total += 1
+            loader.reading_counts["listed"] += 1
             made, noted = loader.produced, len(loader.skipped)
             if reason:
+                loader.reading_counts["excluded"] += 1
                 loader.skipped.append({"source": name, "path": rel, "reason": reason})
             else:
                 if path.suffix.lower() in mail.ARCHIVES:  # it tells its own progress, a folder at a time
@@ -1162,55 +1176,80 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
 
 
 def load_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[str]) -> None:
-    risky, noted, made, stamp = path.suffix.lower() in isolate.RISKY, len(loader.skipped), loader.produced, None
+    """Read one file, unless it is known to be unreadable and is still the same file for the same
+    reader (isolate.Memory). A read that fails in a way that would fail again is remembered so."""
+    noted, made, stamp, lasting = len(loader.skipped), loader.produced, None, True
+    counts = loader.reading_counts
+    reader = readers.version(rel)
     try:
         before = path.stat()  # before the read, so a write made from here on is noticed
-        if risky and loader.memory:
+        if loader.memory and path.suffix.lower() not in mail.ARCHIVES:
             stamp = isolate.stamp(path, before)
-            known = loader.memory.known(name, rel, stamp)
+            known = loader.memory.known(name, rel, stamp, reader)
             if known:  # the same file that could not be read last time: not opened again, told the same
-                loader.skipped.append({"source": name, "path": rel, "reason": known})
+                loader.skipped += [{"source": name, "path": rel, "reason": reason} for reason in known]
+                counts["unreadable"] += 1
+                counts["unreadable_known"] += 1
                 return
-        read_entry(loader, name, path, rel, ambiguous, risky, before)
+        read_entry(loader, name, path, rel, ambiguous, path.suffix.lower() in isolate.RISKY, before, stamp)
     except Stalled:
         loader.skipped.append({"source": name, "path": rel, "reason": STALLED.format(seconds=READ_STALL)})
         loader.stalls += 1
         if loader.stalls >= MAX_STALLS:
             raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
     except Exception as exc:  # one bad file must not stop the sync
+        # A file that could not be opened (permission, a share gone away) may open next time as it is.
+        lasting = not isinstance(exc, OSError)
         loader.skipped.append({"source": name, "path": rel,
                                "reason": osdep.describe(exc, path)[:250]})
-    # A file the reuse cache holds (it was read whole and its verdict kept) needs no memory here.
-    if (risky and loader.memory and stamp is not None and loader.produced == made
-            and not (loader.cache and (name, rel) in loader.cache.made)):
-        failed = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
-        if failed and isolate.sticky(failed[0]):
-            loader.memory.remember(name, rel, stamp, failed[0])
+    if loader.produced != made or (loader.cache and (name, rel) in loader.cache.made):
+        return  # read (its verdict, notes included, is kept by the reuse cache)
+    notes = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
+    if not notes:
+        return  # read and empty
+    sticky = next((reason for reason in notes if isolate.sticky(reason)), None)
+    if loader.memory and stamp is not None and sticky and lasting:
+        loader.memory.remember(name, rel, stamp, sticky, notes, reader)
+        counts["unreadable"] += 1
+        if loader.cache:
+            loader.cache.expected -= 1  # the same next time, without a read: the build may be kept
+    elif any(str(reason).startswith(reuse.PASSING) for reason in notes):
+        counts["failed_retried"] += 1
 
 
-def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[str], risky: bool, before) -> None:
+def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[str], risky: bool, before,
+               stamp: list | None = None) -> None:
+    """`stamp`: `isolate.stamp` of `before`, when load_entry asked for it already."""
+    counts = loader.reading_counts
     if loader.cache:
         loader.cache.expected += 1
+        # Without opening the file: its stat is the one it had when it was read (any kind of file).
+        if loader.cache.take(loader, name, rel, ambiguous, path, before, stamp):
+            counts["unchanged"] += 1
+            return
     opened, keep = reading(path, rel)
-    if opened and loader.cache and loader.cache.take(loader, name, rel, ambiguous, path, before):
-        return
     began = time.time_ns()
     if risky:
+        counts["bytes_read"] += before.st_size
         checked = loader.reading.check(path, path.suffix.lower(), bool(opened and loader.cache))
         if checked.reason:
             loader.skipped.append({"source": name, "path": rel, "reason": checked.reason})
-            if loader.cache and loader.memory and isolate.sticky(checked.reason):
-                loader.cache.expected -= 1  # remembered below, so the same next time without a read
             return
         raw, content, loader.checked = None, checked.sha, path
     else:
         digest = hashlib.sha256() if opened and loader.cache else None
+        if opened:
+            counts["bytes_read"] += before.st_size
         raw = read_within(path, READ_STALL, keep, digest) if opened else None
         content = digest.hexdigest() if digest else None
-    if loader.cache:
-        loader.cache.file(loader, name, path, rel, ambiguous, raw, content, before, began)
-    else:
+    counts["read"] += 1  # also when the reader raises
+    if not opened and not risky and readers.kind(rel) != "other":  # the reader opens it itself
+        counts["bytes_read"] += before.st_size
+    if not loader.cache:
         loader.file(name, path, rel, ambiguous, raw)
+    elif loader.cache.file(loader, name, path, rel, ambiguous, raw, content, before, began, stamp):
+        counts["read"] -= 1  # the same bytes as last time: what they became is taken over
+        counts["same_content"] += 1
 
 
 def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,

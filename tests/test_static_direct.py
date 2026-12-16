@@ -12,7 +12,7 @@ def test_the_form_has_every_field_and_the_warning():
     settings = text("settings.js")
     for words in ("https://llm.example.com/v1", "키를 보낼 헤더", "모델 ID (한 줄에 하나)",
                   "목록 불러오기", "기본 모델", "CA 파일 경로", "내부망 http 허용", "추론 강도 단계 보내기 (서버가 지원할 때만)",
-                  "http는 키와 질문이 암호화되지 않은 채 전송됩니다. 회사 내부망에서만 쓰세요.",
+                  "http는 키와 질문이 암호화되지 않은 채 전송됩니다. 내부망에서만 쓰세요.",
                   "주소가 바뀌어 API 키를 다시 입력해야 합니다", "바꾸기", "지우기", "저장됨"):
         assert words in settings, words
     assert "직접 연결" in settings and "외부 전송" in settings
@@ -42,7 +42,7 @@ def test_the_requests_follow_the_contract():
 def test_consent_comes_first_and_the_test_waits_for_it():
     settings = text("settings.js")
     assert "데이터 전송 동의" in settings and "동의하고 사용" in settings
-    assert "회사 규정상 보내도 되는 곳인지 확인하세요." in settings
+    assert "조직 규정상 보내도 되는 곳인지 확인하세요." in settings
     assert "먼저 데이터 전송 동의가 필요합니다." in settings and "consent?.host === d.host" in settings
     assert '["D1", "주소 연결"], ["D2", "인증"], ["D3", "모델 확인"]' in settings
     assert "confirmDialog" in settings and "API 키 지우기" in settings
@@ -64,3 +64,11 @@ def test_a_saved_setting_makes_the_picker_read_the_catalog_again():
     settings, models = text("settings.js"), text("models.js")
     assert "export function stale()" in models and "loadedAt = 0" in models
     assert settings.count("models.stale();") == settings.count("await app.loadStatus();\n")
+
+
+def test_no_company_word_in_visible_static_text():
+    """The word 회사 is not shown anywhere in the screens (the allow-list is empty)."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent / "askdb" / "static"
+    hits = [p.name for pat in ("*.js", "*.html") for p in root.glob(pat) if "회사" in p.read_text(encoding="utf-8")]
+    assert hits == []

@@ -250,7 +250,8 @@ def test_old_runs_are_dropped(project):
     assert len(ids) == 100 and ids[0] == "r20260101-000102" and ids[-1] == "r20260101-000003"
 
 
-def test_a_run_takes_one_slot_like_a_question(workspace, gate):
+def test_a_run_takes_one_slot_like_a_question(workspace, gate, monkeypatch):
+    monkeypatch.setenv("ASKDB_MAX_ASKS", "3")  # the default is 20
     with client(workspace) as c:
         put(c, [case(1), case(2)])
         chats = [new_chat(c) for _ in range(3)]

@@ -177,7 +177,7 @@ class Proxy:
 
 
 NO_NTLM = "NTLM·Kerberos(Negotiate) 프록시 인증은 지원하지 않습니다"
-PROXY_HINT = " (바깥 접속에 프록시가 필요한 회사라면 설정 › 네트워크에 적거나 HTTPS_PROXY 를 설정하세요)"
+PROXY_HINT = " (바깥 접속에 프록시가 필요한 조직이라면 설정 › 네트워크에 적거나 HTTPS_PROXY 를 설정하세요)"
 
 
 def _loopback(host: str) -> bool:

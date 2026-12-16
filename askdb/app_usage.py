@@ -31,7 +31,7 @@ FEATURES = {
 }
 TEXT_VERSION = 1  # of CONSENT below; raising it switches every wider use off until agreed again
 CONSENT = ("이 기능을 켜면 askdb가 사람이 화면에서 누르지 않아도 본인 계정으로 요청을 보냅니다. 요청마다 본인 요금제의 사용 "
-           "한도가 차감되고, 회사의 약관과 규정이 그대로 적용됩니다. 아래 한도를 넘거나 앱이 사용 한도·요청 제한을 알리면 "
+           "한도가 차감되고, 서비스 약관과 규정이 그대로 적용됩니다. 아래 한도를 넘거나 앱이 사용 한도·요청 제한을 알리면 "
            "askdb는 즉시 멈추고 다시 시도하지 않습니다. 요청은 한 번에 하나씩만 보냅니다.")
 DEFAULT_CAPS = {"hour": 20, "day": 100}
 MAX_CAP = 1000
@@ -60,8 +60,9 @@ def queued(app: str, waiting: bool, done: bool = False) -> None:
 
 
 def folder() -> Path:
-    given = os.environ.get("ASKDB_CONFIG_DIR")
-    return Path(given).expanduser() if given else osdep.config_home()
+    from . import account
+
+    return account.folder()
 
 
 def _read(name: str) -> dict:
@@ -260,26 +261,46 @@ class Refused(RuntimeError):
     """A run that may not start (its message is for the person)."""
 
 
+_turns: dict[str, int] = {}  # app -> runs of this process that hold a turn now
+
+
+def _lock_path(app: str, number: int) -> Path:
+    return folder() / (f"app-{app}.lock" if number == 0 else f"app-{app}.lock.{number}")
+
+
 @contextlib.asynccontextmanager
-async def turn(app: str, purpose: str, on_wait=None, poll: float = 0.25):
+async def turn(app: str, purpose: str, on_wait=None, poll: float = 0.25, parallel: int = 1):
     """Wait for the account's turn (another askdb process may hold it), then check the switches, caps
-    and back-off once more and count the run. `on_wait()` is called once if it has to wait."""
-    path = folder() / f"app-{app}.lock"
+    and back-off once more and count the run. `on_wait()` is called once if it has to wait.
+    `parallel` (default 1: one run at a time) lets up to that many runs of the account go at once, in this
+    process and in every other askdb of this PC: each of them holds one of the files app-{app}.lock,
+    app-{app}.lock.1, ... ."""
+    parallel = max(1, int(parallel))
+    path = _lock_path(app, 0)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = open(path, "a+b")
+    handle = None
     told = False
     _waiting[app] = _waiting.get(app, 0) + 1
     try:
-        while not _try_lock(handle):
-            if not told and on_wait:
-                on_wait()
-            told = True
-            await asyncio.sleep(poll)
+        while handle is None:
+            for number in range(parallel):
+                trying = open(_lock_path(app, number), "a+b")
+                if _try_lock(trying):
+                    handle = trying
+                    break
+                trying.close()
+            if handle is None:
+                if not told and on_wait:
+                    on_wait()
+                told = True
+                await asyncio.sleep(poll)
     except BaseException:
-        handle.close()
+        if handle is not None:
+            handle.close()
         raise
     finally:
         _waiting[app] -= 1
+    _turns[app] = _turns.get(app, 0) + 1
     try:
         if reason := refusal(app, purpose):
             raise Refused(reason)
@@ -291,6 +312,9 @@ async def turn(app: str, purpose: str, on_wait=None, poll: float = 0.25):
         _running[app] = purpose
         yield
     finally:
-        _running.pop(app, None)
+        _turns[app] -= 1
+        if _turns[app] <= 0:
+            _turns.pop(app, None)
+            _running.pop(app, None)
         _unlock(handle)
         handle.close()

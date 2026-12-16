@@ -334,14 +334,31 @@ def test_the_app_under_a_control_is_refused(project):
     assert app.state.sharing.refused == share.NOT_HERE
 
 
-def test_a_port_in_use_is_said_and_leaves_no_link(project):
+def test_a_port_in_use_is_passed_over_and_the_link_says_the_real_one(project):
     write(project, REL, "본문")
     with socket.socket() as taken, client(project) as c:
         taken.bind((HERE, 0))
         taken.listen()
         port = switch_on(c, taken.getsockname()[1])
         made, _ = make(c)
-        assert made.status_code == 409 and str(port) in made.json()["error"]
+        assert made.status_code == 201, made.text
+        real = c.app.state.sharing.listener.port
+        assert real != port and f":{real}/s/" in made.json()["url"]
+        state = c.get("/api/share").json()
+        assert state["port"] == port and state["listening_port"] == real
+        assert taken.getsockname()[1] == port  # the other program keeps its port
+
+
+def test_an_address_that_cannot_be_bound_is_said_and_leaves_no_link(project, monkeypatch):
+    write(project, REL, "본문")
+    with client(project) as c:
+        switch_on(c)
+
+        def gone(*args, **kwargs):
+            raise OSError(49, "Can't assign requested address")
+        monkeypatch.setattr(share.ports, "bind", gone)
+        made, _ = make(c)
+        assert made.status_code == 409 and "주소" in made.json()["error"]
         assert share.rows(project) == [] and list((project.local / "shares").iterdir()) == []
 
 

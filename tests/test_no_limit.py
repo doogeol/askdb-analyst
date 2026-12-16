@@ -85,7 +85,10 @@ def test_a_step_that_ended_at_the_length_limit_is_seen():
         return cli_opencode.parse_event(json.dumps({"type": kind, "part": part}))
 
     assert event("step_finish", reason="length") == event("step-finish", finish="max_tokens") == {"cut": True}
-    assert event("step_finish", reason="stop") is None and event("step_start") is None
+    assert event("step_start") is None
+    # An ordinary end of a step: counted for the 시간 내역 and the budget of turns, with its tokens when given.
+    assert event("step_finish", reason="stop") == {"step": {}}
+    assert event("step_finish", reason="stop", tokens={"input": 12, "output": 3}) == {"step": {"in": 12, "out": 3}}
 
 
 def test_a_broken_stream_is_said_in_words():

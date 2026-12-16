@@ -197,6 +197,11 @@ def parse_event(line: str) -> dict | None:
     if "finish" in str(event.get("type", "")).lower() and isinstance(part, dict) \
             and str(part.get("reason") or part.get("finish") or "").lower() in ("length", "max_tokens", "max-tokens"):
         return {"cut": True}
+    if str(event.get("type", "")).lower() in ("step_finish", "step-finish") and isinstance(part, dict):
+        tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+        count = {key: tokens.get(name) for key, name in (("in", "input"), ("out", "output"))
+                 if isinstance(tokens.get(name), int)}
+        return {"step": count}  # one model step ended (its tokens, when given): for the 시간 내역 and the budget
     if event.get("type") == "text" and isinstance(event.get("part"), dict):
         text = event["part"].get("text")
         return {"text": text} if isinstance(text, str) else None

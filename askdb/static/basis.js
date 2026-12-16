@@ -1,7 +1,8 @@
 // The 근거 panel of an answer (design-ask-dashboard §A1): how old the data was, the tables the answer
 // read, the documents it was given, and, with 고급 기능 표시, its SQL. One panel, filled when first opened.
-import { h, fill, btn, summary, num } from "./ui.js";
+import { h, fill, btn, summary, num, seconds } from "./ui.js";
 import { claimsSection } from "./spectrust.js";
+import { answeredBy, switchedFrom } from "./connections.js";
 
 export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " ");
 
@@ -10,8 +11,8 @@ export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " "
 export const livePages = (entry, all = false) => (Array.isArray(entry.basis?.live) ? entry.basis.live : [])
   .filter((line) => all || line.state === "ok").length;
 
-export const has = (entry, parts) => !!(entry.basis?.live?.length || entry.basis || parts.documents.length
-  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.trust
+export const has = (entry, parts) => !!(entry.connection || entry.basis?.live?.length || entry.basis || parts.documents.length
+  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
   || (entry.sql && !entry.error));
 
 function tableRow(table) {
@@ -49,6 +50,38 @@ function liveRow(line) {
 const live = (entry) => Array.isArray(entry.basis?.live) && entry.basis.live.length > 0
   && h("ul", { class: "basis-tables" }, entry.basis.live.map(liveRow));
 
+// One step of the time: "모델 1회차 3.2초 (입력 1,200 · 출력 300 토큰)". Names it does not know are shown as they are.
+const secs = (ms) => (ms < 10_000 ? `${(Math.max(0, ms) / 1000).toFixed(1)}초` : seconds(ms / 1000));
+const STEP_KIND = { start: "시작", docs: "문서", model: "모델", tool: "도구", post: "후처리", hook: "후처리",
+  persist: "저장", wait: "대기" };
+const STEP_NAME = { cli_start: "AI 프로그램 시작", mcp_ready: "조회 도구 연결", schema_digest: "데이터 구조 준비",
+  docs_search: "문서 검색", closing: "AI 프로그램의 마무리 글 (기다리지 않음)", report_check: "답의 SQL 다시 실행",
+  hooks: "후처리 전체 (나란히)", queued: "차례 기다림", cite: "후처리: 근거 번호", svg: "후처리: 그림",
+  basis: "후처리: 근거 표", wiki_chat: "후처리: 위키 제안", trust_hook: "후처리: 근거 검증", shows: "후처리: 보여 주기" };
+function stepText(step) {
+  const time = secs(Number(step.ms) || 0);
+  const turn = /^model_turn_(\d+)$/.exec(step.name || "");
+  if (step.kind === "model" && turn) {
+    const t = step.tokens;
+    return `모델 ${turn[1]}회차 ${time}${t ? ` (입력 ${num(t.in || 0)} · 출력 ${num(t.out || 0)} 토큰)` : ""}`;
+  }
+  const kind = STEP_KIND[step.kind] || step.kind || "";
+  const label = STEP_NAME[step.name] || (step.name && step.name !== step.kind ? `${kind} ${step.name}` : kind);
+  const tail = [typeof step.n === "number" && `${num(step.n)}문`,
+    step.tokens && `입력 ${num(step.tokens.in || 0)} · 출력 ${num(step.tokens.out || 0)} 토큰`].filter(Boolean).join(" · ");
+  return `${label} ${time}${tail ? ` (${tail})` : ""}`;
+}
+
+// The time line of an answer, opened to its steps. Absent for answers made before it was recorded.
+function timing(entry) {
+  const found = entry.timing;
+  if (!found?.line) return null;
+  const steps = Array.isArray(found.steps) ? found.steps : [];
+  if (!steps.length) return h("p", { class: "basis-note" }, found.line);
+  return h("details", { class: "basis-timing" }, summary(found.line, { "data-key": `${entry.id}-timing` }),
+    h("ul", null, steps.map((step) => h("li", null, stepText(step)))));
+}
+
 function section(key, title, ...content) {
   const found = content.flat().filter(Boolean);
   return found.length > 0 && h("section", { class: "basis-sec", "aria-labelledby": key },
@@ -60,9 +93,11 @@ export function fillPanel(panel, entry, parts) {
   const queries = parts.sql ? entry.queries || [] : [];
   const sql = parts.sql && entry.sql;
   fill(panel,
+    entry.connection && h("p", { class: "basis-conn" }, [answeredBy(entry), switchedFrom(entry)].filter(Boolean).join("\n")),
     entry.basis?.synced_at && h("p", { class: "basis-time" },
       `${entry.basis.live?.length ? "모아 둔 자료 기준" : "자료 기준"} ${timeText(entry.basis.synced_at)}`),
     section(`basis-l-${entry.id}`, "실시간", live(entry)),
+    section(`basis-m-${entry.id}`, "시간", timing(entry)),
     section(`basis-t-${entry.id}`, "표", tables(entry)),
     section(`basis-d-${entry.id}`, "문서", parts.documents),
     section(`basis-s-${entry.id}`, "SQL",

@@ -173,7 +173,8 @@ def test_the_report_tools_take_the_argument(synced_project, tmp_path):
         await server.call_tool("report", {"answer": "a", "wiki_notes": [NOTE, {"folder": "가"}]})
 
     asyncio.run(call())
-    event = json.loads(trace.read_text(encoding="utf-8").splitlines()[-1])
+    event = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+             if json.loads(line).get("t") == "report"][-1]
     assert event["args"]["wiki_notes"] == [NOTE, {"folder": "가"}]
 
 

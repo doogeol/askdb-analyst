@@ -54,9 +54,27 @@ def test_default_is_data_home_projects_when_frozen(monkeypatch, tmp_path):
     assert place.how == "기본 위치" and place.usable and not place.pinned and not place.path.exists()
 
 
-def test_default_is_cwd_projects_from_source(tmp_path):
-    place = location.resolve(None, False)
-    assert place.path == (tmp_path / "projects").resolve() and place.origin == "default"
+def test_default_is_the_same_from_source_and_any_folder_or_program_folder(monkeypatch, tmp_path):
+    """Since 0.8.5 the default does not follow the current folder, the program's folder or its version."""
+    monkeypatch.setenv("ASKDB_HOME", str(tmp_path / "home-data"))
+    seen = set()
+    for where in ("a", "b/c"):
+        (tmp_path / where).mkdir(parents=True)
+        monkeypatch.chdir(tmp_path / where)
+        for frozen in (False, True):
+            for program in (tmp_path / "askdb-0.8.3" / "askdb", tmp_path / "askdb-0.8.4" / "askdb", None):
+                monkeypatch.setattr(osdep, "program_dir", lambda program=program: program)
+                seen.add(location.resolve(None, frozen).path)
+    assert seen == {(tmp_path / "home-data" / "projects").resolve()}
+
+
+def test_default_without_askdb_home_is_the_system_data_folder(monkeypatch, tmp_path):
+    monkeypatch.delenv("ASKDB_HOME")
+    monkeypatch.setattr(osdep, "WINDOWS", True)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    assert location.default_workspace(False) == (tmp_path / "local" / "askdb" / "projects").resolve()
+    monkeypatch.setenv("ASKDB_HOME", "relative/folder")  # not a whole path: ignored
+    assert location.default_workspace(False) == (tmp_path / "local" / "askdb" / "projects").resolve()
 
 
 def test_cli_argument_wins_over_env_saved_default(monkeypatch, tmp_path):

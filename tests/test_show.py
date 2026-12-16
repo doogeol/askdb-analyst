@@ -11,7 +11,7 @@ import duckdb
 import pytest
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, diffs, md, show, sources, web, web_show
+from askdb import agent, backends, diffs, md, schema_digest, show, sources, web, web_show
 from askdb.config import Project
 from askdb.model import sync
 from test_diffs import commit, fixture_git, logged, repository, write  # noqa: F401 (logged is a fixture)
@@ -518,9 +518,19 @@ def test_a_plain_question_sends_the_0_7_0_bytes(fake_cli, scope_project, tmp_pat
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     with client(tmp_path / "ws") as c:
+        monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # without the data's map: the 0.7.0 bytes
         entry, prompt = asked(c, fake_cli, {"question": QUESTION})
-    assert entry["error"] is None and "shows" not in entry
-    assert prompt == fresh(golden)
+        assert entry["error"] is None and "shows" not in entry
+        assert prompt == fresh(golden)
+        monkeypatch.delenv("ASKDB_SCHEMA_NOTE")  # with it (the default since the speed work): that note alone is added
+        _, prompt = asked(c, fake_cli, {"question": QUESTION})
+        assert prompt == with_map(fresh(golden), scope_project)
+
+
+def with_map(golden: str, project) -> str:
+    """The golden with the data's map (schema_digest) before the question, its sync day as `asked` shows it."""
+    note = re.sub(r"마지막 sync \d{4}-\d\d-\d\d", "마지막 sync DATE", schema_digest.note(project))
+    return golden.replace("\n\n질문:", f"\n\n{note}\n\n질문:", 1)
 
 
 @pytest.mark.parametrize("mode, golden", MODES)
@@ -530,6 +540,7 @@ def test_a_gated_question_differs_by_the_note_alone(fake_cli, scope_project, tmp
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     question = f"{QUESTION} diff 해줘"
+    monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # the 0.7.0 bytes; the map's own test is the one above
     with client(tmp_path / "ws") as c:
         entry, prompt = asked(c, fake_cli, {"question": question})
         assert entry["error"] is None

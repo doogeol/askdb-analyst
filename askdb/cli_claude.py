@@ -57,7 +57,7 @@ INSTALL = {"windows": "irm https://claude.ai/install.ps1 | iex",
            "unix": "curl -fsSL https://claude.ai/install.sh | bash"}
 PRIVACY_URL = "claude.ai/settings/data-privacy-controls"
 TRAINING = ("개인 요금제에서는 본인 계정의 설정이 정합니다. 켜져 있으면 전송된 내용이 모델 학습에 쓰일 수 있고 "
-            f"더 오래 보관됩니다. 회사 데이터를 묻기 전에 확인하세요. 설정 위치: claude.ai › 설정 › 개인정보 ({PRIVACY_URL})")
+            f"더 오래 보관됩니다. 내부 데이터를 묻기 전에 확인하세요. 설정 위치: claude.ai › 설정 › 개인정보 ({PRIVACY_URL})")
 REDUCED = "askdb의 실행에서는 사용 통계·오류 보고 전송을 끕니다. 본인의 학습 사용 설정은 바꾸지 않습니다."
 
 
@@ -271,10 +271,10 @@ def inherited(name: str) -> bool:
 # --- settings an administrator put on this PC ---------------------------------------------------
 
 MANAGED_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh")
-MANAGED_ROUTE = ("회사 관리 설정({path})이 이 앱에 API 키나 다른 연결 경로({what})를 지정합니다. 이 연결은 본인이 로그인한 "
-                 "계정으로만 쓰므로 사용할 수 없습니다. 회사 IT 담당자에게 확인하세요.")
-MANAGED_UNREAD = ("회사 관리 설정 파일({path})을 읽을 수 없어 안전한지 확인하지 못했습니다. 이 연결은 쓸 수 없습니다. "
-                  "회사 IT 담당자에게 확인하세요.")
+MANAGED_ROUTE = ("관리자 설정({path})이 이 앱에 API 키나 다른 연결 경로({what})를 지정합니다. 이 연결은 본인이 로그인한 "
+                 "계정으로만 쓰므로 사용할 수 없습니다. IT 담당자에게 확인하세요.")
+MANAGED_UNREAD = ("관리자 설정 파일({path})을 읽을 수 없어 안전한지 확인하지 못했습니다. 이 연결은 쓸 수 없습니다. "
+                  "IT 담당자에게 확인하세요.")
 
 
 def managed_files() -> list[Path]:

@@ -56,7 +56,7 @@ LOGIN_HINT = "터미널에서 codex login 을 실행해 로그인하세요."
 INSTALL = {"windows": "https://learn.chatgpt.com/docs/cli 의 Windows 설치 안내를 따르세요.",
            "unix": "curl -fsSL https://chatgpt.com/codex/install.sh | sh"}
 TRAINING = ("개인 계정에서는 본인 계정의 데이터 제어 설정이 정합니다. 켜져 있으면 전송된 내용이 모델 개선에 쓰일 수 "
-            "있습니다. 회사 데이터를 묻기 전에 ChatGPT › 설정 › 데이터 제어에서 확인하세요 (chatgpt.com).")
+            "있습니다. 내부 데이터를 묻기 전에 ChatGPT › 설정 › 데이터 제어에서 확인하세요 (chatgpt.com).")
 REDUCED = "본인의 학습 사용 설정은 바꾸지 않습니다."
 
 

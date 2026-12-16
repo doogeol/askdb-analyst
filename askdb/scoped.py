@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +37,16 @@ BY_SOURCE = ("docs.files", "docs.chunks", "docs.chunk_keys", "docs.media", "agen
 # Tables without a source column whose rows belong to the rows of another: (table, key, owner). A picture
 # (docs.images, docs.image_facts) is anyone's that uses it, so it stays while one kept use does.
 BY_OWNER = (("docs.images", "image_sha", "docs.image_uses"), ("docs.image_facts", "image_sha", "docs.image_uses"))
+
+
+_building: dict[str, threading.Lock] = {}
+_building_guard = threading.Lock()
+
+
+def _build_lock(name: str) -> threading.Lock:
+    """One lock per copy: runs narrowing to the same sources at once build it once, the others take it."""
+    with _building_guard:
+        return _building.setdefault(name, threading.Lock())
 
 
 def mcp_args() -> list[str]:
@@ -65,17 +76,18 @@ def narrowed(project: Project, only: list[str]) -> Project:
         with contextlib.suppress(OSError):
             if old != target and time.time() - old.stat().st_mtime > KEPT_FOR:
                 old.unlink()
-    if target.is_file():
-        os.utime(target)
-    else:
-        making = folder / f"{name}.{uuid.uuid4().hex[:8]}.building"
-        try:
-            shutil.copyfile(project.warehouse, making)
-            _strip(making, set(only))
-            os.replace(making, target)
-        finally:
-            making.unlink(missing_ok=True)
-            making.with_name(making.name + ".wal").unlink(missing_ok=True)
+    with _build_lock(str(target)):
+        if target.is_file():
+            os.utime(target)
+        else:
+            making = folder / f"{name}.{uuid.uuid4().hex[:8]}.building"
+            try:
+                shutil.copyfile(project.warehouse, making)
+                _strip(making, set(only))
+                os.replace(making, target)
+            finally:
+                making.unlink(missing_ok=True)
+                making.with_name(making.name + ".wal").unlink(missing_ok=True)
     scoped = copy.copy(project)
     scoped.warehouse = target
     return scoped
@@ -87,16 +99,17 @@ def no_data(project: Project) -> Path:
     folder = project.root / "scoped"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / "no-data.duckdb"
-    if target.is_file():
-        os.utime(target)
-        return target
-    making = folder / f"no-data.{uuid.uuid4().hex[:8]}.building"
-    try:
-        duckdb.connect(str(making)).close()
-        os.replace(making, target)
-    finally:
-        making.unlink(missing_ok=True)
-        making.with_name(making.name + ".wal").unlink(missing_ok=True)
+    with _build_lock(str(target)):
+        if target.is_file():
+            os.utime(target)
+            return target
+        making = folder / f"no-data.{uuid.uuid4().hex[:8]}.building"
+        try:
+            duckdb.connect(str(making)).close()
+            os.replace(making, target)
+        finally:
+            making.unlink(missing_ok=True)
+            making.with_name(making.name + ".wal").unlink(missing_ok=True)
     return target
 
 

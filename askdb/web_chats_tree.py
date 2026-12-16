@@ -13,7 +13,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, chats, share, wiki, wiki_ai, wiki_build
+from . import agent, apps, backends, chats, connections, share, wiki, wiki_ai, wiki_build
 
 MAX_NAME = 40
 MAX_REPLY = 60_000
@@ -128,7 +128,7 @@ def routes(ctx) -> list:
         await ctx.body(request)
         if not store.tree()[1]:
             raise ctx.ApiError(409, "정리할 대화가 없습니다.", "empty")
-        settings, choice, ai = await ctx.blocking(backends.current)
+        settings, choice, ai = await ctx.blocking(connections.current_for, "summary")  # 용도별 연결
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 AI에게 시킬 수 없습니다.", "busy")
         if not ai["ready"]:

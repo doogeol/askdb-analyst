@@ -11,7 +11,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-from . import backends, direct, evals, location, osdep, sources
+from . import apps, backends, connections, direct, evals, location, mcp_args, osdep, sources
 from .config import Project
 from .db import QueryError, run_query
 
@@ -139,6 +139,23 @@ def minutes(text: str) -> int:
     return value
 
 
+def request_of(args) -> dict | None:
+    """`--connection NAME [--model M] [--effort E]` as the request of `connections.resolve`; exit 2 when it names nothing."""
+    name = getattr(args, "connection", None)
+    if not name:
+        if args.model or args.effort:
+            sys.exit("--model 과 --effort 는 --connection 과 함께 씁니다.")
+        return None
+    id = connections.find(backends.load_settings()[0], name)
+    if id is None:
+        print(f"알 수 없는 연결입니다: {name}. askdb connections 로 목록을 보세요.", file=sys.stderr)
+        sys.exit(2)
+    if (args.model or args.effort) and (id == "claude_api" or id in apps.ADAPTERS):
+        print("이 연결은 설정의 모델과 추론 강도만 씁니다.", file=sys.stderr)
+        sys.exit(2)
+    return {"connection": id, "model": args.model or None, "effort": args.effort or None}
+
+
 def settings_command(backend: str | None, model: str | None) -> None:
     try:
         changes = {}
@@ -153,6 +170,8 @@ def settings_command(backend: str | None, model: str | None) -> None:
         if changes:
             backends.update_settings(changes)
         print(backends.describe_settings())
+        if len(on := connections.enabled_ids(backends.load_settings()[0])) > 1:  # one connection: the output is what it was
+            print("켜진 연결: " + ", ".join(on))
     except (ValueError, backends.BackendError) as exc:
         sys.exit(str(exc))
 
@@ -434,6 +453,140 @@ def data_command(args) -> None:
         data_set(args.folder, args.default, args.yes, args.backup_folder, args.backup_default, args.keep)
 
 
+def account_show(as_json: bool) -> None:
+    """`askdb account show`: the account folder, what each file holds, the projects' place."""
+    from . import account
+
+    place = location.resolve(None, osdep.frozen())
+    found = account.report(place.path if place.usable else None)
+    if as_json:
+        print(json.dumps(found, ensure_ascii=False, indent=2))
+        return
+    print(f"설정 폴더: {found['folder']}" + (" (환경 변수 ASKDB_CONFIG_DIR)" if found["origin"] == "env" else ""))
+    print("쓰기: " + ("됩니다" if found["writable"] else f"안 됩니다 ({found['write_error']})"))
+    for item in found["files"] + found["logs"]:
+        print(f"  {item['name']:<16} {'있음' if item['exists'] else '없음':<3} {item['holds']}")
+    for item in found["warnings"]:
+        print(f"- {item['text']}")
+    print(f"프로젝트 저장 위치: {place.path} ({place.how})\n프로젝트의 설정(project.yaml 등)은 각 프로젝트 폴더에 있습니다.")
+
+
+def _passphrase(confirm: bool) -> str:
+    import getpass
+
+    first = getpass.getpass("비밀 저장소 암호 (8자 이상, 화면에 보이지 않음): ")
+    if confirm and getpass.getpass("한 번 더: ") != first:
+        sys.exit("두 암호가 다릅니다.")
+    return first
+
+
+def account_backup(folder: str | None, with_vault: bool) -> None:
+    from . import backup, prefsbackup
+
+    if folder:
+        target = Path(os.path.abspath(os.path.expanduser(folder)))
+        report = location.check(str(target), "backup", None)
+        if report["problems"]:
+            sys.exit(f"안 됩니다: {report['problems'][0]['text']}")
+    else:
+        place = location.resolve(None, osdep.frozen())
+        if not place.usable:
+            sys.exit("저장 위치를 열 수 없어 백업 폴더를 정할 수 없습니다. --folder 로 지정하세요.")
+        places = backup.place(place.path)
+        target = places.main if places.custom and places.readable and places.main.is_dir() else places.spool
+    secret = _passphrase(True) if with_vault else None
+    try:
+        made = prefsbackup.create(target, with_vault, secret)
+    except (prefsbackup.ArchiveError, OSError) as exc:
+        sys.exit(f"설정 백업을 만들지 못했습니다: {exc}")
+    print(f"설정 백업을 만들었습니다: {made}")
+    print("API 키(비밀 저장소)는 " + ("암호로 잠가 넣었습니다." if with_vault else "넣지 않았습니다. 넣으려면 --with-vault 를 쓰세요."))
+
+
+def account_restore(file: str, apply_location: bool, with_vault: bool, yes: bool) -> None:
+    from . import prefsbackup
+
+    path = Path(os.path.abspath(os.path.expanduser(file)))
+    try:
+        shown = prefsbackup.preview(path, apply_location)
+    except prefsbackup.ArchiveError as exc:
+        sys.exit(str(exc))
+    print(f"설정 백업: {path.name} (askdb {shown['app_version']}, {shown['created_at']}, "
+          f"{'이 PC에서 만든 것' if shown['same_pc'] else '다른 PC에서 만든 것'})")
+    for item in shown["changes"]:
+        keys = item["added"] + item["changed"] + item["removed"]
+        word = {"new": "새로 만듦", "same": "바뀌는 것 없음", "changed": f"바뀜: {', '.join(keys[:12])}"}[item["state"]]
+        print(f"  {item['name']}: {word}")
+    for words in shown["cleared"]:
+        print(f"  다시 동의 필요: {words}")
+    for item in shown["paths_cleared"]:
+        print(f"  이 PC에 없는 프로그램 경로라 비웁니다: {item['connection']} {item['path']}")
+    where = shown["location"]
+    if where:
+        print(f"  저장 위치: 백업 {where['archive'] or '기본 위치'} / 지금 {where['here'] or '기본 위치'} -> "
+              + ("백업의 것으로 바꿉니다 (다시 시작하면 적용)" if apply_location else "지금 것을 그대로 둡니다 (바꾸려면 --apply-location)"))
+    secret = None
+    if shown["has_vault"]:
+        if with_vault:
+            secret = _passphrase(False)
+        else:
+            print("  비밀 저장소(API 키)는 복원하지 않습니다. 복원하려면 --with-vault 를 쓰세요.")
+    if not yes and (not sys.stdin.isatty() or input("이대로 복원할까요? [y/N] ").strip().lower() != "y"):
+        sys.exit("복원하지 않았습니다. 확인했다면 --yes 를 붙여 다시 실행하세요.")
+    try:
+        done = prefsbackup.restore(path, apply_location, secret)
+    except prefsbackup.ArchiveError as exc:
+        sys.exit(str(exc))
+    print(f"복원했습니다. 이전 설정의 사본: {done['safety']}")
+
+
+def account_legacy(args) -> None:
+    from . import legacy
+
+    place = location.resolve(None, osdep.frozen())
+    current = place.path if place.usable else None
+    found = legacy.scan(current, place.pinned)
+    if not (args.import_projects or args.import_settings or args.dismiss):
+        if not found["offer"]:
+            print("이전 위치에서 찾은 설정이나 프로젝트가 없습니다.")
+        for item in found["projects"]:
+            print(f"프로젝트 {item['count']}개 ({item['modified'] or '?'}): {item['path']}  {', '.join(item['projects'][:10])}")
+        for item in found["settings"]:
+            print(f"설정 ({item['modified'] or '?'}): {item['path']}  {', '.join(f['name'] for f in item['files'])}")
+        return
+    try:
+        if args.dismiss:
+            for kind in ("projects", "settings"):
+                with contextlib.suppress(legacy.LegacyError):
+                    legacy.dismiss(legacy.find(kind, args.dismiss, current, place.pinned)["path"])
+                    print("다시 묻지 않습니다.")
+                    return
+            sys.exit("찾은 이전 위치가 아닙니다.")
+        if args.import_settings:
+            item = legacy.find("settings", args.import_settings, current, place.pinned)
+            result = legacy.import_settings(Path(item["path"]), args.replace)
+            print(f"가져온 설정 파일: {', '.join(result['copied']) or '없음'}")
+            for kept in result["kept"]:
+                print(f"  그대로 둔 것: {kept['name']} ({kept['why']})")
+            return
+        if current is None:
+            sys.exit("저장 위치를 열 수 없어 프로젝트를 가져올 수 없습니다.")
+        item = legacy.find("projects", args.import_projects, current, place.pinned)
+        try:
+            handle = location.hold(current)
+        except location.Held:
+            sys.exit("askdb가 실행 중입니다. 화면의 설정 › 저장 위치에서 가져오거나, 끄고 다시 실행하세요.")
+        try:
+            result = legacy.import_projects(Path(item["path"]), current)
+        finally:
+            location.release(handle)
+        print(f"가져온 프로젝트: {', '.join(result['copied']) or '없음'}")
+        for skipped in result["skipped"]:
+            print(f"  건너뜀: {skipped['name']} ({skipped['why']})")
+    except legacy.LegacyError as exc:
+        sys.exit(str(exc))
+
+
 def export_command(project: Project, args) -> None:
     """`askdb export <프로젝트> <폴더>`: a project bundle in `folder` (design §7.1). The folder passes
     `location.check` with the purpose "export" here and once more inside `backup.create`."""
@@ -532,12 +685,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("query")
     p = command("ask", "한 번 질문")
     p.add_argument("question")
-    command("chat", "대화형 질문")
+    chat = command("chat", "대화형 질문")
+    for each in (p, chat):
+        each.add_argument("--connection", metavar="NAME", help="이 질문에 쓸 AI 연결 (id 또는 설정에서 붙인 이름). 쓸 수 없으면 바꾸지 않고 멈춥니다")
+        each.add_argument("--model", help="--connection 의 모델 ID")
+        each.add_argument("--effort", help="--connection 의 추론 강도")
+    sub.add_parser("connections", help="AI 연결 목록: 상태, 기본, 동시 처리 수")
     p = command("mcp", "MCP 서버(stdio) 실행")
-    p.add_argument("--trace", metavar="FILE", help=argparse.SUPPRESS)
-    p.add_argument("--hello", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--warehouse", metavar="FILE", help=argparse.SUPPRESS)
-    p.add_argument("--live", nargs="*", metavar="NAME", default=None, help=argparse.SUPPRESS)
+    mcp_args.add_arguments(p)
     p = command("eval", "평가 셋 실행")
     p.add_argument("--gold-only", action="store_true", help="모델 호출 없이 정답 SQL만 확인")
     p.add_argument("--repeat", type=int, default=1)
@@ -556,7 +711,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("web", help="웹 화면 실행 (이 컴퓨터에서만 접속)")
     p.add_argument("workspace", nargs="?", default=None,
                    help="프로젝트들의 상위 폴더 (없으면 설정에서 고른 위치, 그것도 없으면 기본 위치)")
-    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--port", type=int, default=None,
+                   help="먼저 써 볼 포트 (없으면 이 저장 위치가 지난번에 쓴 포트, 처음이면 기본값). 쓰고 있으면 다음 빈 포트")
     p.add_argument("--no-open", action="store_true", help="브라우저를 열지 않음")
     p.add_argument("--window", choices=["app", "browser"], default="browser",
                    help="여는 방식: app 은 Edge·Chrome 의 전용 창 (ASKDB_WINDOW 가 있으면 그 값)")
@@ -613,6 +769,23 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("file", help=".pst 또는 .ost 파일")
     p.add_argument("--names", action="store_true", help="폴더 이름도 출력")
     p.add_argument("--limit", type=int, default=200_000, help="머리글을 읽을 최대 메일 수 (기본 200000)")
+    p = sub.add_parser("account", help="설정 폴더(이 계정의 설정) 보기, 설정 백업·복원, 이전 위치 가져오기")
+    actions = p.add_subparsers(dest="action", required=True)
+    p = actions.add_parser("show", help="설정 폴더, 파일마다 담긴 것, 쓸 수 있는지")
+    p.add_argument("--json", action="store_true", help="JSON 으로 출력")
+    p = actions.add_parser("backup", help="설정 백업 만들기 (API 키는 넣지 않음)")
+    p.add_argument("--folder", help="만들 폴더 (기본: 백업 폴더)")
+    p.add_argument("--with-vault", action="store_true", help="비밀 저장소(API 키)를 암호로 잠가 넣기")
+    p = actions.add_parser("restore", help="설정 백업 복원 (바뀌는 것을 먼저 보여 줌)")
+    p.add_argument("file", help="askdb-settings-….zip")
+    p.add_argument("--apply-location", action="store_true", help="백업의 저장 위치 설정도 적용")
+    p.add_argument("--with-vault", action="store_true", help="비밀 저장소도 복원 (암호를 물음)")
+    p.add_argument("--yes", action="store_true", help="묻지 않고 복원")
+    p = actions.add_parser("legacy", help="이전 버전이 다른 곳에 남긴 설정·프로젝트 찾기와 복사")
+    p.add_argument("--import-projects", metavar="폴더", help="그 폴더의 프로젝트를 복사 (같은 이름은 건너뜀)")
+    p.add_argument("--import-settings", metavar="폴더", help="그 폴더의 설정 파일을 복사 (있는 것은 그대로)")
+    p.add_argument("--replace", action="store_true", help="--import-settings: 여기 것이 더 오래됐으면 바꾸기 (사본을 남김)")
+    p.add_argument("--dismiss", metavar="폴더", help="그 위치를 다시 묻지 않기")
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
@@ -640,8 +813,21 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "settings":
         settings_command(args.backend, args.model)
         return
+    if args.command == "connections":
+        print(connections.describe(backends.load_settings()[0]))
+        return
     if args.command == "data":
         data_command(args)
+        return
+    if args.command == "account":
+        if args.action == "show":
+            account_show(args.json)
+        elif args.action == "backup":
+            account_backup(args.folder, args.with_vault)
+        elif args.action == "restore":
+            account_restore(args.file, args.apply_location, args.with_vault, args.yes)
+        else:
+            account_legacy(args)
         return
     if args.command == "remote":
         if args.action == "set-data":  # the same setting the screen's 저장 위치 writes
@@ -721,18 +907,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "repo":
         repo_command(project, args)
     elif args.command == "mcp":
-        from .mcp_server import serve
+        from .mcp_server import run as mcp_run
 
-        os.environ.pop(direct.ENV_KEY, None)  # OpenCode hands its environment on; nothing started here gets the key
-
-        trace = Path(args.trace).resolve() if args.trace else None
-        if trace is not None and not trace.is_file():
-            sys.exit("trace 파일이 없습니다")
-        if args.warehouse:  # a narrowed question: only the copy made for it
-            project.warehouse = Path(args.warehouse).resolve()
-            if not project.warehouse.is_file():
-                sys.exit("warehouse 파일이 없습니다")
-        serve(project, trace, bool(args.hello), args.live)
+        mcp_run(project, args)
     elif args.command == "eval":
         ok = evals.print_gold(project) if args.gold_only else evals.run(project, args.repeat)
         sys.exit(0 if ok else 1)
@@ -753,9 +930,10 @@ def main(argv: list[str] | None = None) -> None:
                 from . import apps
 
                 questions = [args.question] if args.command == "ask" else prompt_lines()
+                request = request_of(args)
                 # An app connection answers here only when the person switched "terminal" on (app_usage).
                 with apps.purpose("terminal"):
                     asyncio.run(analyst(project, questions,
-                                        lambda _, a: print(render_text(a)), verbose=True))
+                                        lambda _, a: print(render_text(a)), verbose=True, request=request))
         except QueryError as exc:
             sys.exit(str(exc))

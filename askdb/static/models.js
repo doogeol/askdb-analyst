@@ -4,6 +4,7 @@
 // The catalog (GET /api/models) is read once per page and again when the question view is entered;
 // nothing here ever waits for it before a question is sent.
 import { h, icon, fill, btn, callout, busy, toast, searchBox } from "./ui.js";
+import * as connections from "./connections.js";
 
 // The labels of the levels OpenCode may report; anything else is shown as itself (M9).
 export const EFFORTS = { minimal: "최소", low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대" };
@@ -24,6 +25,7 @@ export let bar = null;  // the control row and the notice under it; ask.js adds 
 export let row = null;
 let app, hooks, modelButton, plainModel, effortButton, notice;
 let catalog = null, loadedAt = 0, loading = null, loadError = null, turn = 0;
+let catalogFor = null, connectionsAt = 0;  // with several connections on: whose catalog `catalog` is
 let open = null;  // { kind, box, button, off, search, field, list, status, foot, problem, options, active, sheet }
 let trial = null;  // the connection test asked for from here: { model, running, steps, error }
 let polling = null;
@@ -55,6 +57,8 @@ export function init(given, given_hooks) {
   row = h("div", { class: "mp-row" }, modelButton, plainModel, effortButton);
   notice = h("div", { class: "mp-notice", "aria-live": "polite" });
   bar = h("div", { class: "composer-bar", hidden: true }, row, notice);
+  // A connection was turned on or off, or a list came in: the chips and an open list say it.
+  connections.watch(() => { if (!bar) return; paint(!bar.hidden); render(); });
 }
 
 export function reset() {
@@ -69,18 +73,28 @@ export function reset() {
 }
 
 // A setting or proof changed (settings.js): the next visit to the question view reads the catalog again.
-export function stale() { loadedAt = 0; }
+export function stale() { loadedAt = 0; connectionsAt = 0; }
+
+// Only with more than one connection turned on does the picker name connections; with one it is as it always was.
+const multi = () => connections.multi();
+const currentId = () => hooks.choice().connection || connections.defaultCard()?.connection || null;
+const currentCard = () => connections.byId(currentId());
 
 export const isOpen = () => !!open;
 
 // The API connection takes neither a model nor a level here: nothing is shown.
-const hidden = () => app.state.status?.ai?.backend === "claude_api" || catalog?.backend === "claude_api"
-  || !!app.state.status?.ai?.app || !!catalog?.app;
+const hidden = () => !multi() && (app.state.status?.ai?.backend === "claude_api" || catalog?.backend === "claude_api"
+  || !!app.state.status?.ai?.app || !!catalog?.app);
 
 // The direct connection shows the level control only when the chosen (or default) model has levels;
 // without any it has no level concept at all, so the chip is not shown (OpenCode keeps it, disabled).
 const noLevelsHere = () => {
-  if ((catalog?.backend ?? app.state.status?.ai?.backend) !== "direct") return false;
+  if (multi()) {  // an app or the API connection has no level of its own to choose here
+    const card = currentCard();
+    if (card?.app || card?.kind === "claude_api") return true;
+    if (card?.kind !== "direct") return false;
+  }
+  if (!multi() && (catalog?.backend ?? app.state.status?.ai?.backend) !== "direct") return false;
   if (!catalog?.supported) return true;
   const id = hooks.choice().model ?? catalog.default?.resolved;
   const found = id && modelOf(id);
@@ -92,7 +106,9 @@ const noLevelsHere = () => {
 function load(refresh = false) {
   if (loading && !refresh) return loading;
   const mine = ++turn;
-  const work = app.api(`/api/models${refresh ? "?refresh=1" : ""}`).then((data) => {
+  const where = multi() && currentId() ? `/api/connections/${currentId()}/models` : "/api/models";
+  catalogFor = multi() ? currentId() : null;
+  const work = app.api(`${where}${refresh ? "?refresh=1" : ""}`).then((data) => {
     if (mine !== turn) return;
     catalog = data;
     loadedAt = Date.now();
@@ -113,7 +129,8 @@ function load(refresh = false) {
 // Quietly, when the question view is entered: a changed setting or proof shows up.
 export function warm() {
   if (!app.state.status || hidden()) return;
-  if (!catalog || Date.now() - loadedAt > STALE) load();
+  if (Date.now() - connectionsAt > STALE) { connectionsAt = Date.now(); connections.load(app); }
+  if (!catalog || (multi() && catalogFor !== currentId()) || Date.now() - loadedAt > STALE) load();
 }
 
 const modelOf = (id) => catalog?.models.find((m) => m.id === id) ?? null;
@@ -142,6 +159,13 @@ function levels() {
 
 const modelText = () => {
   const { model } = hooks.choice();
+  if (multi()) {  // "연결 · 모델"
+    const card = currentCard();
+    const name = card?.name || card?.label || "연결";
+    if (card?.app || card?.kind === "claude_api") return name;
+    const resolved = catalog?.default?.resolved;
+    return `${name} · ${model || (resolved ? `기본 · ${resolved}` : "기본 모델")}`;
+  }
   if (model) return model;
   const resolved = catalog?.default.resolved;
   return resolved ? `기본 · ${resolved}` : "기본 모델";
@@ -181,7 +205,8 @@ export function paint(visible = true) {
   const { effort, model } = hooks.choice();
   const gone = unavailable();
   const text = gone ? `${model} · 사용할 수 없음` : modelText();
-  const unsupported = !!catalog && !catalog.supported;
+  const unsupported = !!catalog && !catalog.supported && !multi();
+  if (multi() && catalogFor !== currentId() && !loading && !hidden()) load();  // the chat moved to another connection
   const set = (button, value, tip, label, disabled) => {
     const span = slot(button);
     if (span.textContent !== value) span.textContent = value;
@@ -190,7 +215,7 @@ export function paint(visible = true) {
     if (disabled) button.setAttribute("aria-disabled", "true");
     else button.removeAttribute("aria-disabled");
   };
-  const single = !!catalog?.supported && catalog.models.length === 1 && (!model || model === catalog.models[0].id);
+  const single = !multi() && !!catalog?.supported && catalog.models.length === 1 && (!model || model === catalog.models[0].id);
   modelButton.hidden = single;
   plainModel.hidden = !single;
   set(modelButton, text, gone ? "이 모델은 지금 쓸 수 없습니다. 다른 모델을 고르세요" : `모델: ${text}`,
@@ -356,11 +381,11 @@ function onKey(e) {
 }
 
 // `menu`: a row of the level menu (menuitemradio), else an option of the model list.
-function option({ key, selected, title, main, tags, sub, aside, onpick, pick, menu = false }) {
+function option({ key, selected, title, main, tags, sub, aside, onpick, pick, menu = false, disabled = false }) {
   const kind = menu ? { role: "menuitemradio", "aria-checked": String(selected) }
     : { role: "option", "aria-selected": String(selected) };
   const el = h("div", { class: "pop-opt mp-opt", id: `${open.id}-o${open.options.length + 1}`, ...kind, "data-key": key,
-    "data-pick": pick ?? "", "data-label": main, title: title || null, onclick: onpick,
+    "data-pick": pick ?? "", "data-label": main, title: title || null, onclick: onpick, "aria-disabled": disabled ? "true" : null,
     onpointermove: () => { const n = open?.options.indexOf(el); if (n >= 0 && n !== open.active) setActive(n, false); } },
   h("span", { class: "pop-tick", "aria-hidden": "true" }, selected && icon("tick")),
   h("span", { class: "pop-main" },
@@ -394,6 +419,7 @@ function waiting() {
 }
 
 function renderModels() {
+  if (multi()) { renderGrouped(); return; }
   const { list, foot, search, field } = open;
   const models = catalog?.models ?? [];
   field.hidden = open.holder.hidden = models.length <= SEARCH_FROM;
@@ -446,6 +472,11 @@ function renderModels() {
     else if (catalog.error) fill(open.status, h("p", { class: models.length ? "mp-hint" : "mp-error" }, catalog.error));
     fill(list, rows.length ? rows : h("p", { class: "pop-status" }, query ? "찾는 모델이 없습니다." : "모델이 없습니다."));
   }
+  modelFoot();
+}
+
+function modelFoot() {
+  const { foot } = open;
   if (!foot.childElementCount) {
     const again = btn("목록 새로 고침", (e) => busy(e.currentTarget, () => load(true)),
       { kind: "quiet small", glyph: "sync", attrs: { "data-key": "models-refresh" } });
@@ -453,6 +484,68 @@ function renderModels() {
       h("p", { class: "mp-note mp-next", hidden: true }, "다음 질문부터 적용됩니다."), again);
   }
   foot.querySelector(".mp-next").hidden = !hooks.answering?.();
+}
+
+// Several connections on: one listbox, a group per connection (heading = its name and its level in words).
+// A connection that cannot be used shows one row with the reason: focusable, not selectable.
+function renderGrouped() {
+  const { list } = open;
+  open.holder.hidden = open.field.hidden = true;
+  open.status.classList.remove("error");
+  const { model } = hooks.choice();
+  const now = currentId();
+  const groups = connections.enabled().map((card) => {
+    const id = card.connection;
+    const gid = `${open.id}-g-${id}`;
+    const name = card.name || card.label;
+    const rows = [];
+    const here = id === now;
+    const pickHere = (next) => () => pickIn(id, next);
+    if (card.level !== "ok") {
+      const why = [card.reason, card.fix].filter(Boolean).join(" ") || card.level_chip;
+      rows.push(option({ key: `opt-${id}-off`, selected: false, pick: "", main: `${name} · 지금 쓸 수 없음`, sub: why, title: why, disabled: true,
+        onpick: () => { open.problem = why; render(); } }));
+    } else {
+      const found = connections.catalogOf(id);
+      const cat = found?.cat;
+      if (!found) connections.loadCatalog(id, false, app);
+      if (!cat) {
+        rows.push(found?.error ? h("p", { class: "mp-conn-note" }, `모델 목록을 가져오지 못했습니다: ${found.error.message}`)
+          : h("p", { class: "mp-conn-note" }, "모델 목록을 불러오는 중"));
+        if (found?.error) rows.push(option({ key: `opt-${id}-default`, selected: here && !model, pick: "", main: "기본 모델", onpick: pickHere(null) }));
+      } else if (card.app || cat.app || card.kind === "claude_api" || cat.supported === false) {
+        rows.push(option({ key: `opt-${id}-default`, selected: here, pick: "", main: "앱 설정에 따름",
+          sub: cat.reason || "이 연결은 모델을 자체 설정으로 정합니다", onpick: pickHere(null) }));
+      } else {
+        const resolved = cat.default?.resolved;
+        rows.push(option({ key: `opt-${id}-default`, selected: here && !model, pick: "", main: "기본 모델",
+          sub: resolved ? `지금은 ${resolved}` : null, onpick: pickHere(null) }));
+        const sorted = (cat.models || []).map((m, i) => [m, i]).sort((a, b) => ORDER(a[0]) - ORDER(b[0]) || a[1] - b[1]).map(([m]) => m);
+        for (const m of sorted) {
+          const why = m.failed ? `연결 테스트 실패 · ${m.failed}` : null;
+          rows.push(option({ key: `opt-${id}-${m.id}`, selected: here && model === m.id, pick: m.id, main: m.id, title: why || m.id, disabled: !!m.failed,
+            sub: why || (m.name && m.name !== m.id ? m.name : null),
+            tags: m.proven ? h("span", { class: "chip good" }, "확인됨") : m.failed ? h("span", { class: "chip crit" }, "확인 실패") : null,
+            aside: m.variants?.length > 0 && [icon("gauge", "s14"), "추론"],
+            onpick: m.failed ? () => { open.problem = why; render(); } : pickHere(m.id) }));
+        }
+      }
+    }
+    return h("div", { class: "mp-group", role: "group", "aria-labelledby": gid },
+      h("div", { class: "mp-ghead", id: gid }, name, connections.levelChip(card)), rows);
+  });
+  fill(list, groups.length ? groups : h("p", { class: "pop-status" }, "켜 둔 연결이 없습니다."));
+  modelFoot();
+}
+
+async function pickIn(id, model) {
+  if (trial && !trial.running && !trial.chosen) trial = null;
+  if (currentId() === id && (hooks.choice().model ?? null) === model) {
+    closePop(true);
+    return;
+  }
+  const change = { connection: id, model, effort: null };
+  await choose(change);
 }
 
 function renderEffort() {

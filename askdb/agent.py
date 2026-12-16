@@ -125,6 +125,7 @@ class Answer:
     wiki_notes: list[dict] = field(default_factory=list)  # proposed documents, as the model wrote them
     wiki_skipped: int = 0  # proposals left out: the wrong shape, too long for a page, or too many
     web: list[dict] = field(default_factory=list)  # live pages read: source, url, at, title, state, reason
+    budget: dict | None = None  # the question met its budget of turns or tool calls: {"hit", "turns", "tools", "text"}
 
 
 @dataclass
@@ -466,14 +467,32 @@ def web_event(args: dict, content: str, error: bool) -> dict:
             "reason": " ".join(str(content).split())[:200] or "읽지 못했습니다"}
 
 
+BUDGET_TOOL = ("이 질문의 도구 호출 한도({n}회)에 닿았다. 더 조회하지 말고 지금까지의 결과로 "
+               "지금 report 를 호출하라.")
+
+
+def budget_of(mode: str | None) -> tuple[int, int]:
+    """(model turns, tool calls) of one question in this answer mode (`backends.budget_of`)."""
+    from .backends import budget_of as of
+
+    return of(mode)
+
+
 async def run_loop(project: Project, question: str, client, session, history: list,
                    on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False,
-                   images: list | None = None) -> Answer:
+                   images: list | None = None, mode: str | None = None, on_report=None) -> Answer:
     """One question. `session` is an MCP ClientSession; `history` is extended in place.
-    `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`)."""
+    `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`). `mode` (fast,
+    normal, detailed) sets the reasoning effort and the budget; `on_report(text)` hears the answer's words
+    as soon as the model submits them, before the table and chart are made."""
+    from . import timing
+
+    max_turns, max_tools = budget_of(mode)
+    effort = "low" if mode == "fast" else "high"
     tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
              for t in (await session.list_tools()).tools] + [REPORT_TOOL]
-    context, sources, evidence = await asyncio.to_thread(prepare, project, question, extra, cite)
+    with timing.span("docs", "docs_search"):
+        context, sources, evidence = await asyncio.to_thread(prepare, project, question, extra, cite)
     answer = Answer(sources=sources, evidence=evidence, cite=cite)
     start = len(history)
     if images:  # the pictures, and the line that says what they are
@@ -481,11 +500,17 @@ async def run_loop(project: Project, question: str, client, session, history: li
     else:
         text = f"{context}\n\n질문: {question}" if context else question
     history.append({"role": "user", "content": picture_content(text, images)})
-    for _ in range(MAX_TURNS):
+    used_tools = 0
+    for _ in range(max_turns):
+        began = asyncio.get_running_loop().time()
         response = await create(client, model=model, max_tokens=MAX_OUTPUT, system=SYSTEM, tools=tools,
-                                messages=history, output_config={"effort": "high"},
+                                messages=history, output_config={"effort": effort},
                                 cache_control={"type": "ephemeral"})
         usage = response.usage
+        if (timeline := timing.current()) is not None:
+            timeline.model_turn((asyncio.get_running_loop().time() - began) * 1000,
+                                usage.input_tokens + (usage.cache_read_input_tokens or 0)
+                                + (usage.cache_creation_input_tokens or 0), usage.output_tokens)
         answer.input_tokens += (usage.input_tokens + (usage.cache_read_input_tokens or 0)
                                 + (usage.cache_creation_input_tokens or 0))
         answer.output_tokens += usage.output_tokens
@@ -509,32 +534,52 @@ async def run_loop(project: Project, question: str, client, session, history: li
             return answer
         results, done = [], False
         for call in calls:
+            began = asyncio.get_running_loop().time()
             if response.stop_reason == "max_tokens":
                 content, error = "도구 입력이 잘렸습니다. 더 짧게 다시 호출하세요.", True
             elif call.name == "report":
+                if on_report:
+                    on_report(str(call.input.get("answer", "")))
                 problem = await asyncio.to_thread(finish, project, question, call.input, answer)
                 done = done or problem is None
                 content, error = problem or "전달했습니다.", problem is not None
+            elif used_tools >= max_tools:  # the question's budget: the model is told to report now
+                content, error = BUDGET_TOOL.format(n=max_tools), True
+                answer.budget = answer.budget or {"hit": "tools", "turns": max_turns, "tools": max_tools}
             elif call.name == "read_web":
+                used_tools += 1
                 reply = await session.call_tool(call.name, call.input)
                 content = "".join(c.text for c in reply.content if c.type == "text")
                 error = bool(reply.is_error)
                 answer.web.append(web_event(call.input, content, error))
             else:
-                sql = str(call.input.get("sql", ""))
-                answer.queries.append(sql)
-                if on_query:
-                    on_query(sql)
+                used_tools += 1
+                more = call.input.get("more") if isinstance(call.input.get("more"), list) else []
+                # mcp_server.MAX_BATCH: a longer batch is refused there and runs nothing, so nothing is listed
+                batch = [] if len(more) > 4 else [str(call.input.get("sql", "")), *map(str, more)]
+                for sql in batch:  # a batch: every statement
+                    answer.queries.append(sql)
+                    if on_query:
+                        on_query(sql)
                 reply = await session.call_tool(call.name, call.input)
                 content = "".join(c.text for c in reply.content if c.type == "text")
                 error = bool(reply.is_error)
+            timing.add("tool", call.name, (asyncio.get_running_loop().time() - began) * 1000)
             results.append({"type": "tool_result", "tool_use_id": call.id,
                             "content": content, "is_error": error})
         history.append({"role": "user", "content": results})
         if done:
+            if answer.budget:
+                answer.budget["text"] = BUDGET_NOTE.format(turns=max_turns, tools=max_tools)
             return answer
-    answer.text = f"{MAX_TURNS}번의 탐색 안에 답을 완성하지 못했습니다."
+    answer.text = BUDGET_STOP.format(turns=max_turns, tools=max_tools)
+    answer.budget = {"hit": "turns", "turns": max_turns, "tools": max_tools, "text": answer.text}
     return answer
+
+
+BUDGET_STOP = ("질문 하나에 정한 한도(모델 {turns}회, 도구 {tools}회)에 닿아 멈췄습니다. 질문을 좁히거나 "
+               "'자세히' 답 방식으로 다시 물어보세요.")
+BUDGET_NOTE = "질문 하나에 정한 한도(모델 {turns}회, 도구 {tools}회)에 닿아, 그때까지 조회한 결과로 답했습니다."
 
 
 def describe_error(exc: Exception) -> str:
@@ -579,12 +624,12 @@ async def mcp_session(project: Project):
 
 async def ask_once(project: Project, question: str, client, session, history: list,
                    on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False,
-                   images: list | None = None) -> Answer:
+                   images: list | None = None, mode: str | None = None, on_report=None) -> Answer:
     """One question on top of `history`, which only keeps a digest of each exchange."""
     mark = len(history)
     try:
         answer = await run_loop(project, question, client, session, history, on_query, model, extra=extra,
-                                 cite=cite, images=images)
+                                 cite=cite, images=images, mode=mode, on_report=on_report)
     except BaseException:  # a cancelled question must not leave a dangling tool_use behind
         del history[mark:]
         raise
@@ -608,21 +653,28 @@ def credentials_ready() -> bool:
 
 
 async def analyst(project: Project, questions, on_answer, verbose: bool = False,
-                  keep_history: bool = True) -> None:
-    """Answer each question from `questions` with the configured backend."""
-    from . import backends
+                  keep_history: bool = True, request: dict | None = None) -> None:
+    """Answer each question from `questions` with the configured backend, or with the connection named in
+    `request` ({connection, model, effort}); an unavailable one ends with exit code 2 and is never replaced."""
+    from . import backends, connections
 
     def trace(sql: str) -> None:
         print(f"  ↳ {' '.join(sql.split())[:160]}", file=sys.stderr)
 
-    _, choice, status = backends.current()
+    settings, file_error = backends.load_settings()
+    found = connections.resolve(settings, project, request=request, file_error=file_error)
+    choice = found.choice
     from . import app_usage, apps
 
-    if choice.backend in apps.ADAPTERS:  # said once here, before any question (also asked before every run)
+    if choice and choice.backend in apps.ADAPTERS:  # said once here, before any question (also asked before every run)
         if reason := app_usage.refusal(choice.backend, apps.current_purpose()):
             sys.exit(reason)
-    if not status["ready"]:
-        sys.exit(status["reason"])
+    if not found.ok:
+        text = connections.refusal_text(found.refusal)
+        print(text, file=sys.stderr)
+        stop = SystemExit(text)
+        stop.code = 2  # the exit status; the message stays what a caller reads
+        raise stop
     label, model_label = backends.labels(choice)
 
     async def answer_all(ask) -> None:

@@ -493,36 +493,47 @@ def stamp(path: Path, info: os.stat_result) -> list:
 
 
 class Memory:
-    """Files that could not be read, by source and path, with the stamp they had: one that is still
-    the same is not opened again (a protected file would cost its time-out on every sync).
-    `forget` (다시 시도) and any change to the file bring it back."""
+    """Files that could not be read, by source and path, with the stamp they had and the version of
+    their reader (readers.py): one that is still the same is not opened again (a protected file
+    would cost its time-out on every sync). `forget` (다시 시도), any change to the file and a new
+    version of its reader bring it back. Every note of the failed read is kept, so a sync that
+    does not open the file tells the same as the one that did."""
 
     def __init__(self, file: Path):
         self.file = file
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
-            self.files = dict(data.get("files", {})) if data.get("version") == 1 else {}
+            files = dict(data.get("files", {})) if data.get("version") in (1, 2) else {}
         except (OSError, ValueError, AttributeError):
-            self.files = {}
+            files = {}
+        # version 1: [stamp, reason]; its reader version is taken as today's at the next meeting
+        self.files = {k: v if len(v) == 4 else [v[0], v[1], [v[1]], None]
+                      for k, v in files.items() if isinstance(v, list) and len(v) in (2, 4)}
         self.seen: set[str] = set()
 
     @staticmethod
     def key(source: str, rel: str) -> str:
         return json.dumps([source, rel], ensure_ascii=False)
 
-    def known(self, source: str, rel: str, now: list) -> str | None:
+    def known(self, source: str, rel: str, now: list, reader: str | None = None) -> list[str] | None:
+        """The notes of the failed read, while the file and its reader are what they were."""
         key = self.key(source, rel)
         found = self.files.get(key)
-        if not found or found[0] != now:
+        if not found or found[0] != now or (reader is not None and found[3] not in (None, reader)):
             return None
         self.seen.add(key)
-        return found[1]
+        if found[3] is None and reader is not None:
+            found[3] = reader
+            self.save()
+        return list(found[2]) or [found[1]]
 
-    def remember(self, source: str, rel: str, now: list, reason: str) -> None:
+    def remember(self, source: str, rel: str, now: list, reason: str, notes: list[str] | None = None,
+                 reader: str | None = None) -> None:
         key = self.key(source, rel)
         self.seen.add(key)
-        if self.files.get(key) != [now, reason]:
-            self.files[key] = [now, reason]
+        entry = [now, reason, list(notes or [reason]), reader]
+        if self.files.get(key) != entry:
+            self.files[key] = entry
             self.save()  # at once: a sync stopped later must not open it again
 
     def keep_seen(self, source: str) -> None:
@@ -534,9 +545,9 @@ class Memory:
             self.save()
 
     def forget(self, source: str | None = None, path: str | None = None, kind: str | None = None) -> int:
-        gone = [k for k, (_, reason) in self.files.items()
+        gone = [k for k, entry in self.files.items()
                 if (source is None or json.loads(k)[0] == source) and (path is None or json.loads(k)[1] == path)
-                and (kind is None or kind_of(reason) == kind)]
+                and (kind is None or kind_of(entry[1]) == kind)]
         for key in gone:
             del self.files[key]
         if gone:
@@ -547,7 +558,7 @@ class Memory:
         try:
             self.file.parent.mkdir(parents=True, exist_ok=True)
             part = self.file.with_name(self.file.name + ".part")
-            part.write_text(json.dumps({"version": 1, "files": self.files}, ensure_ascii=False), encoding="utf-8",
+            part.write_text(json.dumps({"version": 2, "files": self.files}, ensure_ascii=False), encoding="utf-8",
                             newline="\n")
             os.replace(part, self.file)
         except OSError:  # not remembered: the file is only tried again next time

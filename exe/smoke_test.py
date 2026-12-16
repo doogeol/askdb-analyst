@@ -718,17 +718,15 @@ def double_click(askdb, work):
     finally:
         server.close()
 
-    step("no arguments: a second askdb on the same data is refused and stays on screen until Enter")
+    step("no arguments: a second askdb on the same data opens the running one's window and ends (0.8.5)")
     first = Server(askdb, env=env)
     try:
         open_page(first.wait_for(ADDRESS))
         second = Server(askdb, env=env)
         try:
-            second.wait_for("Enter 키를 누르면")
-            time.sleep(1)
-            check(second.proc.poll() is None, "closed without waiting")
-            second.send("\n")
-            check(second.proc.wait(60) == 1, f"exit {second.proc.returncode}")
+            second.wait_for("이미 실행 중인 askdb")
+            check(second.proc.wait(60) == 0, f"exit {second.proc.returncode}")
+            check(first.proc.poll() is None, "the first askdb stopped")
         finally:
             second.close()
     finally:

@@ -677,7 +677,7 @@ def told(exc: backends.BackendError, size: int) -> backends.BackendError:
             f"참고 노트를 줄이거나 고칠 블록만 골라 다시 시키세요.\n{said}")
     if TIMED.search(said) and "ASKDB_CLI_TIMEOUT" not in said:
         return backends.BackendError(
-            "모델 서버, OpenCode 또는 회사 프록시의 시간 제한으로 끊겼습니다. askdb 는 시간 제한을 두지 않습니다. "
+            "모델 서버, OpenCode 또는 프록시의 시간 제한으로 끊겼습니다. askdb 는 시간 제한을 두지 않습니다. "
             "OpenCode 설정의 provider settings 에서 headerTimeout·chunkTimeout 을 false 로 하거나, 범위를 줄여 "
             f"다시 시키세요.\n{said}")
     return backends.BackendError(f"{said}\n다시 시키거나 다른 모델을 고르세요.")

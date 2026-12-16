@@ -244,6 +244,7 @@ def test_the_prompt_names_three_tools_and_web_text_as_data():
 
 def run_answer(monkeypatch, project, live_ok, extra=None):
     got = {}
+    monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # the live note alone (the data's map: test_fast_answers)
 
     async def fake(project, question, history, choice, on_query=None, on_phase=None, **more):
         got.update(more, allowed=live.ALLOWED.get())
@@ -283,6 +284,7 @@ def test_no_live_source_adds_nothing(project, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(backends, "ask_cli", fake)
     monkeypatch.setattr(live, "allowed", lambda p, only: [], raising=False)
+    monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")
     asyncio.run(web.answer(project, "q", [], backends.Choice("opencode", None, "x", None), lambda s: None,
                            lambda *a: None, live_ok=True))
     assert got["allowed"] == [] and "extra" not in got  # the tool is there (D2), nothing is said about it

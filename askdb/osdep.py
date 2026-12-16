@@ -362,18 +362,117 @@ def webview2_version() -> str | None:
     return None
 
 
+def reveal_argv(path, kind: str | None = None, select: bool = True) -> list[str]:
+    """What shows `path` in the file manager: with `select`, its folder with it selected; else the
+    folder `path` itself. An argument list, never a shell string."""
+    kind = kind or os_kind()
+    text = str(path)
+    if kind == "windows":
+        import ntpath
+
+        explorer = ntpath.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe")
+        shown = display_path(text, "windows")
+        return [explorer, "/select,", shown] if select else [explorer, shown]
+    if kind == "mac":
+        return ["/usr/bin/open", "-R", text] if select else ["/usr/bin/open", text]
+    return ["xdg-open", (os.path.dirname(text) or "/") if select else text]
+
+
 def reveal(path: str) -> None:
     """Show a file the person has saved in the file manager."""
-    if WINDOWS:
-        explorer = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "explorer.exe")
-        command = [explorer, "/select,", os.path.normpath(path)]
-    elif macos():
-        command = ["/usr/bin/open", "-R", path]
-    else:
-        command = ["xdg-open", os.path.dirname(path)]
     with contextlib.suppress(OSError):
-        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         **detached_options())
+        subprocess.Popen(reveal_argv(path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **detached_options())
+
+
+# --- paths as the person's system writes them (the pickers, design: native file dialog) -------------
+#
+# Pure: `kind` names the system ("windows", "mac", "linux"), so that every rule can be tried on any
+# machine. tests/display_path_cases.json fixes `display_path`; static/app.js mirrors it.
+
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))}
+_WIN_DRIVE = re.compile(r"[A-Za-z]:")
+
+
+def os_kind() -> str:
+    return "windows" if WINDOWS else "mac" if macos() else "linux"
+
+
+def display_path(path, kind: str | None = None, home=None, tilde: bool = False) -> str:
+    """`path` as this kind of system shows it: Windows backslashes without the `\\\\?\\` prefix, no
+    doubled or trailing separator (but a root keeps its own), and on macOS/Linux `~` for the home
+    folder when `tilde` and `home` are given. Case and Unicode form are kept."""
+    if path is None:
+        return ""
+    kind = kind or os_kind()
+    text = str(path)
+    if not text:
+        return ""
+    if kind == "windows":
+        text = text.replace("/", "\\")
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            text = "\\\\" + text[8:]
+        elif text.startswith("\\\\?\\"):
+            text = text[4:]
+        unc = text.startswith("\\\\")
+        text = ("\\\\" if unc else "") + re.sub(r"\\+", r"\\", text[2:] if unc else text)
+        if _WIN_DRIVE.fullmatch(text) or _WIN_DRIVE.fullmatch(text.rstrip("\\")):
+            return text[:2] + "\\"
+        trimmed = text.rstrip("\\")
+        return trimmed if trimmed and trimmed != "\\" else text[:2] if unc else "\\"
+    text = re.sub(r"/+", "/", text)
+    text = text.rstrip("/") or ("/" if text.startswith("/") else text)
+    if tilde and home:
+        base = re.sub(r"/+", "/", str(home)).rstrip("/")
+        if base and (text == base or text.startswith(base + "/")):
+            return "~" + text[len(base):]
+    return text
+
+
+def clean_typed(text, kind: str | None = None) -> str:
+    """A typed or pasted path in its canonical form: spaces and one pair of quotes around it gone, `~`
+    expanded (macOS/Linux), NFC, then `display_path`."""
+    import unicodedata
+
+    kind = kind or os_kind()
+    value = str(text or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    if kind != "windows" and (value == "~" or value.startswith("~/")):
+        value = str(Path.home()) + value[1:]
+    return display_path(unicodedata.normalize("NFC", value), kind)
+
+
+def path_key(path, kind: str | None = None) -> str:
+    """What two spellings of one path share: NFC, and on Windows also case folded."""
+    import unicodedata
+
+    kind = kind or os_kind()
+    key = unicodedata.normalize("NFC", display_path(path, kind))
+    return key.casefold() if kind == "windows" else key
+
+
+def windows_name_problem(name: str) -> str | None:
+    """Why Windows cannot have a file or folder of this name: "reserved" (CON, NUL.txt, COM1 …) or
+    "trailing" (ends with a dot or a space); None when it can."""
+    if name in ("", ".", ".."):
+        return None
+    if name.split(".")[0].rstrip(" ").upper() in WINDOWS_RESERVED:
+        return "reserved"
+    if name.endswith((".", " ")):
+        return "trailing"
+    return None
+
+
+def windows_name_problems(path) -> list[tuple[str, str]]:
+    """(code, name) for each part of a Windows path that Windows refuses; the drive or share is not a name."""
+    text = display_path(path, "windows")
+    parts = text.split("\\")
+    if text.startswith("\\\\"):
+        parts = parts[4:]  # "", "", server, share
+    elif _WIN_DRIVE.match(text):
+        parts = parts[1:]
+    return [(code, part) for part in parts if (code := windows_name_problem(part))]
 
 
 # --- starting at sign-in (the desktop app; off unless the person turns it on) -------------------
@@ -466,15 +565,32 @@ def ask_box(text: str, title: str = "askdb", question: bool = True) -> bool:
 # --- files and the console --------------------------------------------------------------------
 
 def config_home() -> Path:
-    """The folder askdb keeps its per-user settings in."""
+    """The folder askdb keeps its per-user settings in (the account folder: settings, vault, ui.json).
+    Fixed per account: never the current folder, the program's folder or its version. macOS keeps
+    `~/.config/askdb`, the place every release so far has used: `data_home` (the projects) is
+    `~/Library/Application Support/askdb`, and the settings must not be a folder above the projects."""
     if WINDOWS:
         base = os.environ.get("APPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Roaming") / "askdb"
+    if not macos():
+        base = os.environ.get("XDG_CONFIG_HOME", "")
+        if os.path.isabs(base):
+            return Path(base) / "askdb"
     return Path.home() / ".config" / "askdb"
 
 
+def legacy_config_homes() -> list[Path]:
+    """Settings folders an earlier askdb used by default that `config_home` no longer names."""
+    plain = Path.home() / ".config" / "askdb"
+    return [] if WINDOWS or plain == config_home() else [plain]
+
+
 def data_home() -> Path:
-    """Where the packaged app keeps the user's projects."""
+    """Where askdb keeps the user's projects by default (`<this>/projects`), whatever folder it was
+    started in: `ASKDB_HOME` when it is a whole path, else the system's per-user data folder."""
+    given = os.environ.get("ASKDB_HOME", "").strip()
+    if given and os.path.isabs(os.path.expanduser(given)):
+        return Path(os.path.expanduser(given))
     if WINDOWS:
         base = os.environ.get("LOCALAPPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "askdb"

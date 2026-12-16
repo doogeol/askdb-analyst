@@ -225,6 +225,11 @@
 .steps-time{margin:0;white-space:pre-line;color:var(--ink2);font-variant-numeric:tabular-nums}
 .steps-over{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;color:var(--warn);font-weight:700}
 .steps-over .icon{margin-top:3px}
+.steps-beat{margin:0;color:var(--ink3);font-variant-numeric:tabular-nums}
+.steps-draft{display:flex;flex-direction:column;gap:var(--sp-1);padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.steps-draft-label{margin:0;color:var(--ink3);font:var(--f-cap)}
+.basis-timing summary{font-variant-numeric:tabular-nums}
+.basis-timing ul{margin:var(--sp-1) 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px;color:var(--ink2);font:var(--f-meta);font-variant-numeric:tabular-nums}
 .steps-card progress{height:4px;max-width:var(--read)}
 .steps-card progress.over::-webkit-progress-value{background:var(--warn)}
 .steps-card progress.over::-moz-progress-bar{background:var(--warn)}
@@ -311,9 +316,9 @@
 .composer .btn.cbtn{border-color:var(--line-btn);flex:none;min-width:0}
 .composer .btn.cbtn:hover:not(:is(:disabled,[aria-disabled=true])){border-color:var(--line-strong)}
 .cb-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.scope-pick{max-width:200px}
-.scope-pick.narrowed{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
-.scope-pick.narrowed:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent)}
+.scope-pick,.mode-pick{max-width:200px}
+.scope-pick.narrowed,.mode-pick.narrowed{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.scope-pick.narrowed:hover:not(:disabled),.mode-pick.narrowed:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent)}
 .composer .btn.iconbtn.small{border-color:transparent}
 .composer .send-stop{padding:0 var(--sp-3) 0 10px}
 .composer .btn.primary.iconbtn{border-radius:var(--r-2)}
@@ -336,8 +341,8 @@
   .composer .send-stop{width:var(--ctl);padding:0}
 }
 @container composer (max-width:439px){
-  .scope-pick .cb-val,.mp-effort .mp-val,.scope-pick .chev,.mp-effort .chev,.mp-model .chev{display:none}
-  .scope-pick,.mp-effort{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
+  .scope-pick .cb-val,.mode-pick .cb-val,.mode-pick .chev,.mp-effort .mp-val,.scope-pick .chev,.mp-effort .chev,.mp-model .chev{display:none}
+  .scope-pick,.mode-pick,.mp-effort{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
   .scope-pick.narrowed{padding-inline:var(--sp-2)}
   .mp-model{max-width:112px}
   .composer .btn.cbtn.mp-model{flex:0 1 auto}  /* the one that gives way: two attach buttons and 보내기 must fit */

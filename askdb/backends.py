@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import dataclasses
 import datetime as dt
 import errno
@@ -22,6 +23,7 @@ import subprocess
 import tempfile
 import textwrap
 import threading
+import contextvars
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -30,8 +32,8 @@ from pathlib import Path
 import anthropic
 import duckdb
 
-from . import scoped
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, direct, extract, netconf, osdep, shellfind, textmode, vault, winshim
+from . import scoped, timing
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, direct, extract, netconf, osdep, shellfind, textmode, vault, winshim
 from .osdep import terminate  # web.py uses it too
 
 BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-process API loop
@@ -85,15 +87,42 @@ def tilde(path: str) -> str:
 # --- settings ---------------------------------------------------------------------------------
 
 def settings_path() -> Path:
-    given = os.environ.get("ASKDB_CONFIG_DIR")
-    return (Path(given).expanduser() if given else osdep.config_home()) / "settings.json"
+    from . import account  # the account folder: ASKDB_CONFIG_DIR, else the fixed per-user one
+
+    return account.folder() / "settings.json"
 
 
 def defaults() -> dict:
-    return {"version": 1, "backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
+    return {"version": 2, "backend": None, "connections": {}, "features": connections.check_features({}), "runs": connections.check_runs(None),
+            "legacy_connection": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
             "proofs": [], "cite": True, "followups": True, "semantic": True, "wiki": {"me": ""}, "image_models": {},
-            "proof_skip": True, "proof_override": {}}
+            "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
+            "answer_limit": None}
+
+
+ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히 (chats.ANSWER_MODES)
+LIMIT_CHOICES = range(1, 24 * 60 + 1)  # minutes of 설정 › 답변 › 시간 제한; None (the default): none
+
+
+def check_answer_mode(value) -> str:
+    if value in ANSWER_MODES:
+        return value
+    raise ValueError("답 방식은 fast, normal, detailed 중 하나여야 합니다.")
+
+
+def check_answer_cache(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError("같은 질문 다시 보기 설정은 켜짐/꺼짐(true/false)이어야 합니다.")
+
+
+def check_answer_limit(value) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value in LIMIT_CHOICES:
+        return value
+    raise ValueError("시간 제한은 없음(null) 또는 1~1440분이어야 합니다.")
 
 
 def check_proof_skip(value) -> bool:
@@ -212,6 +241,10 @@ def validate(data: dict) -> dict:
     out["image_models"] = check_image_models(data.get("image_models", {}))
     out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))
     out["proof_override"] = check_overrides(data.get("proof_override", {}))
+    out["answer_mode"] = check_answer_mode(data.get("answer_mode", "normal"))
+    out["answer_cache"] = check_answer_cache(data.get("answer_cache", False))
+    out["answer_limit"] = check_answer_limit(data.get("answer_limit"))
+    connections.finish(data, out)
     return out
 
 
@@ -267,11 +300,35 @@ def load_settings() -> tuple[dict, str | None]:
         out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))  # before 0.8.3: none, i.e. on
     with contextlib.suppress(ValueError):
         out["proof_override"] = check_overrides(data.get("proof_override", {}))
+    for name, check in (("answer_mode", check_answer_mode), ("answer_cache", check_answer_cache),
+                        ("answer_limit", check_answer_limit)):
+        if name in data:
+            with contextlib.suppress(ValueError):
+                out[name] = check(data[name])
+    connections.finish(data, out, strict=False)
     return out, None
 
 
+settings_lock = threading.RLock()  # load-modify-save of settings.json from worker threads (proofs of finishing runs)
+
+
+def with_settings_lock(function):
+    """A load-modify-save of settings.json as one step: a proof written by a finishing run in between stays."""
+    @functools.wraps(function)
+    def locked(*args, **kwargs):
+        with settings_lock:
+            return function(*args, **kwargs)
+    return locked
+
+
 def save_settings(data: dict) -> None:
+    with settings_lock:
+        _save_settings(data)
+
+
+def _save_settings(data: dict) -> None:
     path = settings_path()
+    connections.backup_v1(path)
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temp = path.with_name(path.name + ".tmp")
@@ -309,6 +366,11 @@ def memo_of(settings: dict, name: str, version: str | None, model: str | None) -
 def update_settings(changes: dict) -> None:
     """Save `backend`, the models, `cite` and the fields of `direct` given in `changes`; everything else keeps
     its value (the direct connection's consent and key have functions of their own)."""
+    with settings_lock:  # a proof written by a finishing run in between would be lost
+        _update_settings(changes)
+
+
+def _update_settings(changes: dict) -> None:
     settings, _ = load_settings()
     merged = dict(settings)
     if "backend" in changes:
@@ -325,7 +387,8 @@ def update_settings(changes: dict) -> None:
             elif name == direct.NAME:
                 merged[name] = direct.update(settings[name], changes[name])
             elif "model" in changes[name]:
-                merged[name] = {"model": changes[name]["model"]}
+                merged[name] = {**settings[name], "model": changes[name]["model"]}  # claude_api keeps its consent
+    merged.update(connections.merge(settings, merged["backend"], changes))
     if "cite" in changes:
         merged["cite"] = changes["cite"]
     if "followups" in changes:
@@ -336,9 +399,13 @@ def update_settings(changes: dict) -> None:
         merged["wiki"] = changes["wiki"]
     if "proof_skip" in changes:
         merged["proof_skip"] = changes["proof_skip"]
+    for name in ("answer_mode", "answer_cache", "answer_limit"):
+        if name in changes:
+            merged[name] = changes[name]
     save_settings(validate(merged))
 
 
+@with_settings_lock
 def set_override(name, on) -> None:
     """'그래도 사용': an app connection whose background check failed is used all the same (or no longer)."""
     if name not in apps.ADAPTERS or not isinstance(on, bool):
@@ -353,6 +420,7 @@ def set_override(name, on) -> None:
     save_settings(validate(settings))
 
 
+@with_settings_lock
 def grant_direct_consent(host) -> None:
     """The user agrees that data goes to `host`, which must be the address as saved now."""
     settings, file_error = load_settings()
@@ -365,6 +433,7 @@ def grant_direct_consent(host) -> None:
     save_settings(validate(settings))
 
 
+@with_settings_lock
 def grant_app_consent(name: str, login: str, boxes: dict) -> None:
     """The person agrees: their own account, the company allows it, the training setting was looked at.
     `login` is the kind of sign-in they were shown, which must still be the one in place."""
@@ -416,9 +485,13 @@ def set_app_bin(name: str, value) -> None:
             program = path
         if not is_the_cli(adapter, program):
             raise ValueError(NOT_THE_CLI.format(label=LABELS[name]))
-    settings[name]["bin"] = path
-    settings[name]["found"] = None  # named by the person, not found by askdb
-    save_settings(validate(settings))
+    with settings_lock:  # read again after the program ran: what finished meanwhile stays
+        settings, file_error = load_settings()
+        if file_error:
+            raise BackendError(file_error)
+        settings[name]["bin"] = path
+        settings[name]["found"] = None  # named by the person, not found by askdb
+        save_settings(validate(settings))
     forget()
 
 
@@ -427,6 +500,7 @@ def env_consent_of(adapter) -> dict | None:
     return load_settings()[0][adapter.NAME].get("env") if adapter.NAME in apps.ADAPTERS else None
 
 
+@with_settings_lock
 def set_env_consent(name: str, names, origins, revoke: bool = False) -> None:
     """The person agrees to run the app with the environment as it is now: the names and origins they were
     shown must still be the ones in place. Or the agreement is withdrawn."""
@@ -449,6 +523,7 @@ def set_env_consent(name: str, names, origins, revoke: bool = False) -> None:
     forget()
 
 
+@with_settings_lock
 def revoke_app_consent(name: str) -> None:
     settings, file_error = load_settings()
     if file_error:
@@ -631,15 +706,16 @@ def discover_now(adapter) -> dict:
     view = {"methods": report.methods, "found": report.found, "summary": report.summary,
             "at": dt.datetime.now().isoformat(timespec="seconds")}
     if report.found:
-        settings, file_error = load_settings()
-        if file_error:
-            view["summary"] += f" 하지만 설정을 저장하지 못했습니다: {file_error}"
-            return view
-        old = settings[adapter.NAME].get("bin")
-        settings[adapter.NAME]["bin"] = report.found["path"]
-        settings[adapter.NAME]["found"] = {"method": report.found["method"], "at": view["at"],
-                                           **({"replaced": old} if old and old != report.found["path"] else {})}
-        save_settings(validate(settings))
+        with settings_lock:
+            settings, file_error = load_settings()
+            if file_error:
+                view["summary"] += f" 하지만 설정을 저장하지 못했습니다: {file_error}"
+                return view
+            old = settings[adapter.NAME].get("bin")
+            settings[adapter.NAME]["bin"] = report.found["path"]
+            settings[adapter.NAME]["found"] = {"method": report.found["method"], "at": view["at"],
+                                               **({"replaced": old} if old and old != report.found["path"] else {})}
+            save_settings(validate(settings))
         forget()
     return view
 
@@ -942,6 +1018,10 @@ class Choice:
     model: str | None
     source: str | None  # "saved", "env" or "auto"
     variant: str | None = None  # reasoning effort of this conversation; None: the model's own default
+    connection: str | None = field(default=None, compare=False)  # the id of the connection: the backend's name
+
+    def __post_init__(self):
+        self.connection = self.connection or self.backend
 
 
 def run_model(choice: Choice, resolved_default: str | None = None) -> str | None:
@@ -963,7 +1043,7 @@ def choose(settings: dict) -> Choice:
     """Saved setting, then ASKDB_BACKEND, then OpenCode if installed. Never the API by itself."""
     backend, source = settings["backend"], "saved"
     if backend is None:
-        backend, source = os.environ.get("ASKDB_BACKEND"), "env"
+        backend, source = os.environ.get("ASKDB_CONNECTION") or os.environ.get("ASKDB_BACKEND"), "env"
         if backend in apps.ADAPTERS:  # an app connection is only ever a saved choice
             backend = None
     if backend not in BACKENDS:
@@ -1175,6 +1255,7 @@ def status_of(settings: dict, choice: Choice, file_error: str | None = None) -> 
             **({"app": True} if choice.backend in apps.ADAPTERS else {})}
 
 
+@with_settings_lock
 def adopt_passing(backend: str, model: str | None) -> dict | None:
     """After a passing test of `backend` and `model`: when the saved choice cannot be used now, the tested
     one becomes the default of new conversations. A usable choice is never replaced. What was saved, or None."""
@@ -1195,6 +1276,7 @@ def adopt_passing(backend: str, model: str | None) -> dict | None:
     return {"backend": backend, "model": chosen.model, "label": label, "model_label": model_label}
 
 
+@with_settings_lock
 def use_tested(backend, model) -> None:
     """The person picked a connection and model that passed its test (the one-click switch)."""
     if backend not in BACKENDS:
@@ -1293,7 +1375,9 @@ async def overview(refresh: bool = False) -> dict:
                or apps.unavailable() is None and settings[name] != apps.defaults()]
     return {"settings": {"backend": settings["backend"], **{name: settings[name] for name in offered},
                          "cite": settings["cite"], "followups": settings["followups"],
-                         "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"]},
+                         "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"],
+                         "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
+                         "answer_limit": settings["answer_limit"]},
             "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}
@@ -1584,9 +1668,9 @@ def direct_catalog(settings: dict) -> dict:
             "opencode_default": direct.default_model(section)}
 
 
-def catalog_state(settings: dict) -> tuple[Choice, dict | None, dict | None]:
-    """(choice, detection, an answer when there is no catalog to be had)."""
-    choice = choose(settings)
+def catalog_state(settings: dict, choice: Choice | None = None) -> tuple[Choice, dict | None, dict | None]:
+    """(choice, detection, an answer when there is no catalog to be had); `choice`: another connection's."""
+    choice = choice or choose(settings)
     if choice.backend is None:
         return choice, None, empty_catalog(None, NOT_FOUND.format(
             label=LABELS[cli_opencode.NAME], name=cli_opencode.NAME, variable=variable_of(cli_opencode)))
@@ -1601,10 +1685,10 @@ def catalog_state(settings: dict) -> tuple[Choice, dict | None, dict | None]:
     return choice, det, None
 
 
-def cached_catalog(settings: dict | None = None) -> dict | None:
+def cached_catalog(settings: dict | None = None, choice: Choice | None = None) -> dict | None:
     """The catalog as last read, or None when it was never read (nothing is started here)."""
     settings = settings or load_settings()[0]
-    choice, det, early = catalog_state(settings)
+    choice, det, early = catalog_state(settings, choice)
     if early is not None:
         return early
     raw = direct_catalog(settings) if choice.backend == direct.NAME else _catalogs.get(det["path"])
@@ -1637,14 +1721,14 @@ async def fetch_catalog(adapter, exe: str) -> dict:
             "variants_known": False, "error": IDS_ONLY, "fetched_at": now, "opencode_default": None}
 
 
-async def catalog(refresh: bool = False) -> dict:
+async def catalog(refresh: bool = False, choice: Choice | None = None) -> dict:
     """Models the picker offers, with their levels and whether each passed the connection test.
 
     {"supported", "reason", "backend", "models": [{"id", "name", "tools", "variants" (list or None when
     unknown), "proven", "text_mode"}], "variants_known", "default": {"id" (the setting), "resolved",
     "proven"}, "error", "fetched_at"}. Read once per executable; `refresh` reads again."""
     settings, _ = load_settings()
-    choice, det, early = await asyncio.to_thread(catalog_state, settings)
+    choice, det, early = await asyncio.to_thread(catalog_state, settings, choice)  # `choice`: another connection's
     if early is not None:
         return early
     if choice.backend == direct.NAME:
@@ -1747,6 +1831,7 @@ def image_support(settings: dict, choice: Choice, cat: dict | None) -> dict:
             "reason": None if declared else NO_IMAGES_UNMARKED.format(model=model)}
 
 
+@with_settings_lock
 def mark_image_model(model, on: bool) -> None:
     """The person says a model of the current connection reads pictures (or takes it back)."""
     settings, file_error = load_settings()
@@ -1788,6 +1873,11 @@ class Run:
     final: str = ""  # the closing text of an app's run
     done: bool = False  # an app's run said it ended well
     web: list[dict] = field(default_factory=list)  # live pages read (design-live-web §7): no text of them
+    events: list[dict] = field(default_factory=list)  # the trace's timing lines (`took`, `listed`)
+    steps: list[dict] = field(default_factory=list)  # tokens of each model step, when the program prints them
+    budget: str | None = None  # "tools" or "turns": the run met the question's budget (MAX_TURNS, MAX_TOOL_CALLS)
+    started_w: float = 0.0  # wall times of the process
+    ended_w: float = 0.0
 
 
 LIVE_NOTE = "[실시간 웹]"  # how `live.note` begins
@@ -1864,9 +1954,13 @@ def live_args() -> list[str]:
 
 
 def mcp_command(project_root: Path, trace: Path, hello: bool = False) -> list[str]:
-    """The one place the tool server's command is made (design-live-web §7)."""
+    """The one place the tool server's command is made (design-live-web §7). A question with a tool budget
+    other than the tool server's default says so (`--budget`)."""
+    budget = BUDGET.get()
+    tools = budget[1] if budget and budget[1] != MAX_TOOL_CALLS else None
     return [*osdep.self_command(), "mcp", str(project_root), "--trace", str(trace),
-            *(["--hello"] if hello else []), *scoped.mcp_args(), *live_args()]
+            *(["--hello"] if hello else []), *scoped.mcp_args(), *live_args(),
+            *(["--budget", str(tools)] if tools else [])]
 
 
 def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[str],
@@ -1887,6 +1981,13 @@ SERVER_GONE_WAIT = 5  # seconds a run is given to end by itself after its server
 # program that stays alive would keep the error from ever being shown.
 ERROR_QUIET = 60
 SERVER_GONE = "OpenCode 서버가 답하는 중에 종료됐습니다."
+REPORT_GRACE = 0.5  # seconds a run may go on after its report (was 5): the rest is a closing message
+MAX_TURNS = 12  # model steps of one question (설정의 답 방식 '빠른 답': FAST_TURNS)
+MAX_TOOL_CALLS = 20  # calls of askdb's tools (the tool server's own budget, mcp_server.MAX_TOOL_CALLS)
+FAST_TURNS, FAST_TOOLS = 6, 8
+TOOL_SLACK = 5  # calls the tool server refuses before askdb ends the run itself
+BUDGET: contextvars.ContextVar = contextvars.ContextVar("askdb_budget", default=None)  # (turns, tools) of a question
+BUDGET_STOP, BUDGET_NOTE = agent.BUDGET_STOP, agent.BUDGET_NOTE
 
 
 @dataclass
@@ -1938,35 +2039,62 @@ async def open_server(adapter, exe: Path, run_dir: Path, project_root: Path, ser
     """Start the server and wait for askdb's tools. The caller always runs `close_server`.
     The user's own tool servers are only known once listed, so a first start that shows
     some is repeated with them switched off."""
+    if fresh or str(exe) not in _servers:
+        # The connection test, and the first start of this program: one after another, so a run beside it never
+        # drops the list between two starts and the user's own tool servers are found once, not by every run.
+        async with start_lock():
+            if fresh:
+                _servers.pop(str(exe), None)
+            await _open_server(adapter, exe, run_dir, project_root, server, via)
+            _servers.setdefault(str(exe), [])
+        return
+    await stagger_start()  # many questions at once: servers start in parallel, 0.1 s apart
+    await _open_server(adapter, exe, run_dir, project_root, server, via)
+
+
+START_GAP = 0.1  # seconds between two server starts
+_last_start: dict = {}  # event loop -> monotonic time of the last start
+
+
+async def stagger_start() -> None:
+    loop = asyncio.get_running_loop()
     async with start_lock():
-        if fresh:  # inside the lock: a test beside this one must not drop the list between the two starts
-            _servers.pop(str(exe), None)
-        for _ in range(2):
-            written = _servers.get(str(exe), [])
-            write_layer(adapter, run_dir, project_root, written, via)
-            server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
-                          adapter.SERVER_PASSWORD: secrets.token_urlsafe(24), **(via.env if via else {})}
-            server.url = server.detail = ""
+        wait = _last_start.get(loop, 0.0) + START_GAP - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_start[loop] = loop.time()
+
+
+async def _open_server(adapter, exe: Path, run_dir: Path, project_root: Path, server: Server,
+                       via: direct.DirectRun | None = None) -> None:
+    for _ in range(2):
+        written = _servers.get(str(exe), [])
+        write_layer(adapter, run_dir, project_root, written, via)
+        server.env = {**osdep.bypass_proxy({**os.environ, **adapter.layer_env(run_dir)}),
+                      adapter.SERVER_PASSWORD: secrets.token_urlsafe(24), **(via.env if via else {})}
+        server.url = server.detail = ""
+        with timing.span("start", "cli_start"):
             await start_server(adapter, exe, run_dir, server)
-            if not server.url:
-                return
-            loop = asyncio.get_running_loop()
-            end = loop.time() + MCP_WAIT
-            while True:
-                _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
-                                            cwd=run_dir / "work", env=server.env)
-                listed = adapter.parse_mcp_list(out)
-                settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
-                if settled or loop.time() >= end:
-                    break
-                await asyncio.sleep(0.3)
-            others = [name for name, connected in listed.items() if name != "askdb" and connected]
-            server.ready = listed.get("askdb") is True and not others
-            server.detail = last_lines(out + ("" if server.ready else "\n" + err), 12)
-            if not others or set(others) <= set(written):
-                return
-            _servers[str(exe)] = sorted({*_servers.get(str(exe), []), *others})
-            await close_server(server)
+        if not server.url:
+            return
+        loop = asyncio.get_running_loop()
+        end, listing = loop.time() + MCP_WAIT, loop.time()
+        while True:
+            _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
+                                        cwd=run_dir / "work", env=server.env)
+            listed = adapter.parse_mcp_list(out)
+            settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
+            if settled or loop.time() >= end:
+                break
+            await asyncio.sleep(0.3)
+        timing.add("start", "mcp_ready", (loop.time() - listing) * 1000)
+        others = [name for name, connected in listed.items() if name != "askdb" and connected]
+        server.ready = listed.get("askdb") is True and not others
+        server.detail = last_lines(out + ("" if server.ready else "\n" + err), 12)
+        if not others or set(others) <= set(written):
+            return
+        _servers[str(exe)] = sorted({*_servers.get(str(exe), []), *others})
+        await close_server(server)
 
 
 async def close_server(server: Server) -> None:
@@ -1994,7 +2122,12 @@ TEST_LIMIT = 1800  # seconds a run of the connection test may take: a slow compa
 
 def time_limit() -> float | None:
     """No AI task has a time limit: it runs until it answers, its process or connection ends, or a person
-    presses 중지. `ASKDB_CLI_TIMEOUT` (seconds), for who sets it, is the one exception."""
+    presses 중지. The exceptions are only what a person set: 설정 › 답변 › 시간 제한 (minutes, default 없음),
+    else `ASKDB_CLI_TIMEOUT` (seconds)."""
+    with contextlib.suppress(Exception):
+        minutes = load_settings()[0].get("answer_limit")
+        if minutes:
+            return float(minutes) * 60
     try:
         seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT") or 0)
     except ValueError:
@@ -2015,6 +2148,10 @@ class Session:
         self.last: Run | None = None
         self.on_query = None
         self.on_web = None  # told the address of each live page the model reads
+        self.on_report = None  # told the answer's words as soon as the report is in the trace
+        self.on_activity = None  # told of every sign of life of a run (an output line, a trace line)
+        self.max_turns: int | None = None  # model steps a run may take (counted only when the program prints them)
+        self.max_tools: int | None = None  # tool calls past which askdb ends a run that ignores the refusals
 
     async def open(self) -> None:
         """What all runs of this session share."""
@@ -2104,6 +2241,14 @@ class Session:
                     self.on_web(item["url"])
             elif event.get("t") == "listed":
                 run.listed = True
+                run.events.append(event)
+            elif event.get("t") == "took":
+                run.events.append(event)
+            elif event.get("t") == "budget":
+                run.budget = run.budget or "tools"
+            if event.get("t") == "report" and self.on_report and run.report is event.get("args"):
+                with contextlib.suppress(Exception):
+                    self.on_report(str(run.report.get("answer", "")))
         return seen
 
     def check_files(self, run: Run) -> None:
@@ -2125,6 +2270,8 @@ class Session:
         def active() -> None:
             nonlocal last
             last = loop.time()
+            if self.on_activity:
+                self.on_activity()
 
         on_line = self.reader(run, wake)
         try:
@@ -2134,6 +2281,7 @@ class Session:
                 run.timed_out = True
             else:
                 argv, env, fed = self.command(prompt)
+                run.started_w = time.time()
                 proc = await spawn(argv, self.run_dir / "work", env, fed is not None)
                 drains = [asyncio.create_task(drain(proc.stdout, out, on_line, active)),
                           asyncio.create_task(drain(proc.stderr, err, None, active))]
@@ -2150,8 +2298,15 @@ class Session:
                     now = loop.time()
                     if run.report is not None:
                         reported = reported or now
-                        if proc.returncode is not None or now - reported >= 5:
+                        # What follows a report is the program's closing message, which askdb does not use.
+                        if proc.returncode is not None or now - reported >= REPORT_GRACE:
                             break
+                    elif self.max_turns and len(run.steps) > self.max_turns:
+                        run.budget = "turns"
+                        break
+                    elif run.tool_events > (self.max_tools or MAX_TOOL_CALLS) + TOOL_SLACK:  # past the refusals
+                        run.budget = "tools"
+                        break
                     elif proc.returncode is not None:
                         break
                     elif gone := self.lost():  # a run without its server answers never
@@ -2170,6 +2325,7 @@ class Session:
                         await asyncio.wait_for(wake.wait(), 0.3)
         finally:
             await stop(proc, drains)
+            run.ended_w = time.time()
         self.read_trace(run)  # lines written just before the process ended
         if proc is not None:
             run.code, run.stdout, run.stderr = proc.returncode, out.text(), err.text()
@@ -2234,6 +2390,9 @@ class CliSession(Session):
                 run.cut = True
             elif "model" in event:
                 run.model_seen = event["model"][:200]
+            elif "step" in event:
+                run.steps.append(event["step"])
+                wake.set()
             elif "error" in event and run.error is None:
                 run.error, run.failed = event["error"], True
 
@@ -2245,10 +2404,13 @@ NO_TOOLS_SERVER = "askdb의 조회 도구가 연결되지 않았습니다."
 _app_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> {name: asyncio.Lock}
 
 
-def app_lock(name: str) -> asyncio.Lock:
-    """One run at a time per app connection (design §12.2: ordinary use by one person)."""
+def app_lock(name: str, parallel: int = 1) -> asyncio.Lock | asyncio.Semaphore:
+    """One run at a time per app connection (design §12.2: ordinary use by one person); with `parallel` N > 1
+    up to N at once (a semaphore per (name, N)). Both have locked(), acquire() and release()."""
     locks = _app_locks.setdefault(asyncio.get_running_loop(), {})
-    return locks.setdefault(name, asyncio.Lock())
+    if parallel <= 1:
+        return locks.setdefault(name, asyncio.Lock())
+    return locks.setdefault((name, parallel), asyncio.Semaphore(parallel))
 
 
 class OneShotSession(Session):
@@ -2262,6 +2424,7 @@ class OneShotSession(Session):
         self.missing = False
         self.on_wait = None  # told when the run has to wait for another one of the same account
         self.on_turn = None  # told when, after waiting, its turn has come
+        self.parallel = 1  # runs of this account at once (the connection's limit); 1 = one at a time
 
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
         mcp = mcp_command(self.project_root, self.run_dir / "trace.jsonl", hello=True)
@@ -2330,7 +2493,9 @@ class OneShotSession(Session):
         askdb of this PC), is counted, and a limit the app reports stops the wider uses for a while."""
         name, wait = self.adapter.NAME, self.on_wait
         purpose = apps.current_purpose() or "test"  # nothing else reaches a run without `ready_app`
-        lock = app_lock(name)
+        if purpose not in ("click", "test"):  # wider use: its consent promises one request at a time
+            self.parallel = 1
+        lock = app_lock(name, self.parallel)
         told = lock.locked()
         if told and wait:
             wait()
@@ -2342,7 +2507,8 @@ class OneShotSession(Session):
         try:
             try:
                 waited = []
-                async with app_usage.turn(name, purpose, None if told else lambda: (waited.append(1), wait and wait())):
+                async with app_usage.turn(name, purpose, None if told else lambda: (waited.append(1), wait and wait()),
+                                          parallel=self.parallel):
                     if (told or waited) and self.on_turn:
                         self.on_turn()
                     self.missing = False
@@ -2370,8 +2536,11 @@ def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> 
     catalog = run_catalog(adapter, det)
     if catalog is None and hasattr(adapter, "catalog_args"):
         raise BackendError(NO_RUN_CATALOG)
-    return OneShotSession(adapter, Path(det["path"]), choice.model, project_root, prepare,
-                          choice.variant, features_of(adapter, det), catalog)
+    session = OneShotSession(adapter, Path(det["path"]), choice.model, project_root, prepare,
+                             choice.variant, features_of(adapter, det), catalog)
+    with contextlib.suppress(Exception):  # the person's '동시에' of this connection (설정 › AI 연결); 1 by default
+        session.parallel = max(1, int(connections.limit_of(load_settings()[0], choice.backend)))
+    return session
 
 
 def app_failure(adapter, run: Run) -> BackendError:
@@ -2440,10 +2609,17 @@ async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, pro
         limit = timeout or time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
         run = await session.run(prompt, on_query, deadline, idle, keep)
+    if (timeline := timing.current()) is not None and run.started_w:
+        timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
     return run  # after the exit, which looks at the folder once more
 
 
 def record_proof(key: str, ok: bool, failed: list[str], **app) -> None:
+    with settings_lock:  # read, add, write as one step: two proofs at once must both stay
+        _record_proof(key, ok, failed, **app)
+
+
+def _record_proof(key: str, ok: bool, failed: list[str], **app) -> None:
     settings, file_error = load_settings()  # re-read: only `proofs` changes
     if file_error:
         raise BackendError(f"연결 테스트 결과를 저장하지 못했습니다. {file_error} "
@@ -2599,12 +2775,35 @@ async def complete_app(choice: Choice, prompt: str, project_root: Path) -> str:
     return run.final.strip()
 
 
+def budget_of(mode: str | None) -> tuple[int, int]:
+    """(model turns, tool calls) one question may take in this answer mode."""
+    if mode == "fast":
+        return FAST_TURNS, FAST_TOOLS
+    if mode == "detailed":
+        return agent.MAX_TURNS, MAX_TOOL_CALLS + 10
+    return MAX_TURNS, MAX_TOOL_CALLS
+
+
 async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
                   on_phase=None, *, extra: agent.Extra | None = None, cite: bool = False,
-                  followups: bool = False, images: list | None = None, on_web=None) -> agent.Answer:
+                  followups: bool = False, images: list | None = None, on_web=None, mode: str | None = None,
+                  on_report=None, on_activity=None) -> agent.Answer:
     """One question through a CLI backend. `history` holds (question, digest) string pairs.
     `cite` numbers the snippets (the caller decides: `agent.citing(settings)`; this reads no setting for it).
-    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing"."""
+    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing". `mode` (fast, normal,
+    detailed) sets the question's budget; `on_report(text)` hears the answer's words as soon as they come."""
+    turns_most, tools_most = budget_of(mode)
+    token = BUDGET.set((turns_most, tools_most))
+    try:
+        return await _ask_cli(project, question, history, choice, on_query, on_phase, extra=extra, cite=cite,
+                              followups=followups, images=images, on_web=on_web, budget=(turns_most, tools_most),
+                              on_report=on_report, on_activity=on_activity)
+    finally:
+        BUDGET.reset(token)
+
+
+async def _ask_cli(project, question: str, history: list, choice: Choice, on_query, on_phase, *, extra, cite,
+                   followups, images, on_web, budget, on_report, on_activity) -> agent.Answer:
     app = choice.backend in apps.ADAPTERS
     if app:
         if on_phase:
@@ -2633,7 +2832,8 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     text_mode = text_marker(key).is_file()
     if text_mode:  # a model that cannot call tools cannot read a page: it is not asked to (design-live-web D8)
         extra = without_live_note(extra)
-    context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
+    with timing.span("docs", "docs_search"):
+        context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
     if images:  # the line that says what the pictures are stands last, before the question
         context = "\n\n".join(part for part in (context, agent.picture_note(images)) if part)
     prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
@@ -2659,6 +2859,8 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                 CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
             session.pictures = list(images or [])
             session.on_web = on_web
+            session.on_report, session.on_activity = on_report, on_activity
+            session.max_turns, session.max_tools = budget
             if app:  # another run of the same account goes first: the question shows it waits
                 session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model"))
         limit = time_limit()
@@ -2667,7 +2869,11 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
         async def one_run(prompt: str, watch=None) -> Run:
             with explained(label):
                 run = await session.run(prompt, watch, deadline)
+            if (timeline := timing.current()) is not None and run.started_w:
+                timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
             check_violation(run, label, key)
+            if run.report is None and run.budget:
+                raise BackendError(BUDGET_STOP.format(turns=budget[0], tools=budget[1]))
             if run.report is None and run.timed_out:
                 raise BackendError(f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
             if app and run.report is None:
@@ -2703,8 +2909,12 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
     run = Run(report=report, queries=queries, model_seen=seen)
     answer = agent.Answer(queries=run.queries, sources=sources, evidence=evidence, cite=cite,
                           web=web_lines(web))
+    if last.budget:
+        answer.budget = {"hit": last.budget, "turns": budget[0], "tools": budget[1],
+                         "text": BUDGET_NOTE.format(turns=budget[0], tools=budget[1])}
     phase("finishing")
-    problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
+    with timing.span("post", "report_check"):
+        problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
     if problem and text_mode:  # a bad chart or SQL: keep the words
         run.report = {key: run.report[key] for key in ("answer", "wiki_notes") if key in run.report}
         run.report.setdefault("answer", "")
@@ -2768,6 +2978,8 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
     result = {"ok": False, "key": None, "at": dt.datetime.now().isoformat(timespec="seconds"), "steps": steps,
               "run": {"code": None, "stdout": "", "stderr": "", "extra_files": [], "model_seen": None}}
     clock, begun = asyncio.get_running_loop().time, {}
+    timeline = timing.Timeline()  # the 시간 내역 of the test run, for askdb doctor
+    timing.CURRENT.set(timeline)  # this task's own context
 
     def mark(index: int, state: str, detail: str = "", hint: str = "") -> bool:
         if state == "run":
@@ -2782,6 +2994,7 @@ async def prove(choice: Choice, on_step=None, model_run: bool = True) -> dict:
         for index, step in enumerate(steps):
             if step["state"] in ("wait", "run"):
                 mark(index, "skip")
+        result["timing"] = timeline.summary()
         return result
 
     def conclude() -> dict:
@@ -2963,7 +3176,7 @@ async def prove_app(choice: Choice, on_step=None, model_run: bool = True) -> dic
     if company:
         result["env"] = {"names": company["names"], "origins": company["origins"]}
     mark(0, "ok", f"버전 {det['version']} · {apps.LOGIN_WORDS[login_of(adapter, det)]}"
-         + (f" · 회사 환경 {', '.join(company['names'])} → {', '.join(company['origins'])}" if company else ""))
+         + (f" · 이 PC 환경 {', '.join(company['names'])} → {', '.join(company['origins'])}" if company else ""))
     if not model_run:
         return finish_up()
     exe, key = Path(det["path"]), app_key(adapter, det, choice.model)
@@ -3127,7 +3340,7 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
 
 # --- doctor -----------------------------------------------------------------------------------
 
-DOCTOR_WARNING = "붙여 넣기 전에 내용을 확인하세요. 비밀값과 주소는 가렸지만 회사 정보가 남아 있을 수 있습니다."
+DOCTOR_WARNING = "붙여 넣기 전에 내용을 확인하세요. 비밀값과 주소는 가렸지만 내부 정보가 남아 있을 수 있습니다."
 HINT_BATCH = ("참고: 실행 파일이 .cmd/.bat 입니다. 연결 테스트가 실패하면 opencode.cmd 대신 opencode.exe 의 경로를 "
               "ASKDB_OPENCODE_BIN 에 지정하세요 (where opencode 로 위치 확인).")
 OWN_SERVER = ("참고: 사용자의 설정에 이미 askdb 서버가 등록돼 있습니다. 실행할 때는 같은 이름에 askdb의 설정을 "
@@ -3202,6 +3415,7 @@ async def report(proof: dict) -> str:
         lines += [textwrap.indent(text, "  ") for text in (step["detail"], step["hint"]) if text]
     if proof.get("error"):
         lines.append(proof["error"])
+    lines += timing_lines(proof.get("timing"))
     run = proof["run"]
     lines += ["", "## 테스트 실행", f"종료 코드: {run['code']}", f"작업 폴더의 파일: {run['extra_files']}",
               f"확인된 모델: {run['model_seen']}", "--- stdout", run["stdout"], "--- stderr", run["stderr"]]
@@ -3227,6 +3441,7 @@ def app_report(proof: dict) -> str:
         lines += [textwrap.indent(text, "  ") for text in (step["detail"], step["hint"]) if text]
     if proof.get("error"):
         lines.append(proof["error"])
+    lines += timing_lines(proof.get("timing"))
     run = proof["run"]
     lines += ["", "## 테스트 실행", f"종료 코드: {run['code']}", f"작업 폴더의 파일: {run['extra_files']}",
               f"확인된 모델: {run['model_seen']}", "--- 이벤트", run["stdout"], "--- stderr", run["stderr"]]
@@ -3247,3 +3462,35 @@ def doctor(run_model: bool = True) -> tuple[str, bool]:
         return await report(proof), ok
 
     return asyncio.run(run())
+
+
+def fast_choice(choice: Choice, cat: dict | None = None) -> Choice:
+    """The connection of a '빠른 답' question: the lowest reasoning level where the connection has one that askdb
+    can name (an app's `low`, an OpenCode model's `low` variant in the catalog); otherwise the choice as it is.
+    The Claude API loop lowers its own effort (`agent.run_loop`)."""
+    if choice.backend in apps.ADAPTERS:
+        return dataclasses.replace(choice, variant="low") if "low" in apps.ADAPTERS[choice.backend].EFFORTS else choice
+    if choice.backend == cli_opencode.NAME and cat and cat.get("supported"):
+        if check_choice(choice.model, "low", cat) is None:
+            return dataclasses.replace(choice, variant="low")
+    return choice
+
+
+STEP_WORDS = {"cli_start": "AI 프로그램 시작", "mcp_ready": "조회 도구 연결", "docs_search": "문서 검색",
+              "schema_digest": "데이터 구조 준비", "closing": "AI 프로그램의 마무리 글 (기다리지 않음)",
+              "report_check": "답의 SQL 다시 실행", "hooks": "후처리 전체 (나란히)", "queued": "차례 기다림"}
+
+
+def timing_lines(summary: dict | None) -> list[str]:
+    """The 시간 내역 of a run for the doctor text: the line, then one line per step."""
+    if not summary or not summary.get("steps"):
+        return []
+    out = ["", "## 시간 내역", summary["line"]]
+    for step in summary["steps"]:
+        name = step["name"]
+        word = (f"모델 {name.rsplit('_', 1)[1]}회차" if name.startswith("model_turn_")
+                else STEP_WORDS.get(name) or (f"도구 {name}" if step["kind"] == "tool" else name))
+        tokens = step.get("tokens") or {}
+        said = f" (입력 {tokens.get('in')} · 출력 {tokens.get('out')} 토큰)" if tokens else ""
+        out.append(f"- {word}: {step['ms'] / 1000:.1f}초{said}")
+    return out

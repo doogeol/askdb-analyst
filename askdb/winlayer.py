@@ -11,6 +11,7 @@ import html
 import importlib
 import json
 import os
+import re
 import threading
 import traceback
 import webbrowser
@@ -26,6 +27,7 @@ NO_TOOLKIT = '데스크톱 앱에는 pywebview 가 필요합니다. pip install 
 NO_RUNTIME = "askdb 창을 띄우려면 Microsoft Edge WebView2 런타임이 필요합니다."
 SHIM = Path(__file__).parent / "shim.js"
 ANSWER_SECONDS = 2.0  # how long a page has to say whether it holds unsaved text
+_PATTERN = re.compile(r"\*\.[A-Za-z0-9]{1,10}|\*")  # a filter pattern a page may give (pick.PATTERN)
 
 _windows: dict[str, "Win"] = {}
 _menu: list = []
@@ -225,6 +227,38 @@ class Win:
 
     def confirm(self, message: str) -> bool:
         return not self.closed and bool(self.window.create_confirmation_dialog("askdb", message))
+
+    def pick(self, kind: str, title: str = "", initial: str = "", filters=(), name: str = "") -> list[str]:
+        """The system's file or folder dialog over this window; the chosen paths, [] when cancelled.
+
+        Blocking is fine here: pywebview runs a page's call (`window._functions`, see `_message`) on a
+        thread of its own (webview/util.py `js_bridge_call`), never the toolkit's. On macOS pywebview
+        moves the panel to the main thread itself (cocoa: `AppHelper.callAfter` and a semaphore with no
+        time limit). On Windows its OpenFileDialog/SaveFileDialog would be shown from that calling
+        thread, which is not the form's (STA) thread: it is moved there with `Invoke`. pywebview 6.2
+        takes no title (`title` is not shown), and a filter's name may hold only letters, digits and
+        spaces. **Unverified on Windows.**"""
+        if self.closed:
+            return []
+        webview = _toolkit()
+        dialog = {"folder": webview.FileDialog.FOLDER, "save": webview.FileDialog.SAVE}.get(kind, webview.FileDialog.OPEN)
+        types = []
+        for item in filters or ():
+            if not isinstance(item, dict):
+                continue
+            label = " ".join(re.sub(r"[^\w ]", " ", str(item.get("name") or "")).split()) or "Files"
+            patterns = [p for p in item.get("patterns") or () if isinstance(p, str) and _PATTERN.fullmatch(p)]
+            if patterns:
+                types.append(f"{label} ({';'.join('*.*' if p == '*' else p for p in patterns)})")
+
+        def show(*_):
+            return self.window.create_file_dialog(dialog, directory=initial if os.path.isdir(initial or "") else "",
+                                                  allow_multiple=kind == "files", save_filename=name or "",
+                                                  file_types=tuple(types) if kind != "folder" else ())
+        found = _windows_invoke(self, show) if osdep.WINDOWS and _native(self) else show()
+        if not found:
+            return []
+        return [found] if isinstance(found, str) else [str(path) for path in found]
 
     # --- the window ---------------------------------------------------------------------------
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import datetime as dt
 import hmac
 import json
@@ -36,15 +37,15 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import live, scoped, specfacts, spectrust
-from . import (__version__, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
+from . import connections, lanaccess, live, ports, runq, schema_digest, scoped, specfacts, spectrust, timing, web_connections
+from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
                 location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, website, wiki, wiki_assets, xlsx)
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
-from . import (web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material,
+from . import (web_account, web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material,
                web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai,
                web_wiki_tree, web_wiki_organize, web_share, web_saved, web_board, web_reports, reports,
                web_wiki_more, web_spectrust, web_htmlapp,
-               web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs, web_images)
+               web_corrections, web_wiki_chat, wiki_chat, web_vectors, vectors, web_jobs, web_images, web_access, web_pick)
 from .config import Project
 from .backends import terminate
 from .db import QueryError, run_query
@@ -54,7 +55,14 @@ PROJECT_ID = re.compile(r"[A-Za-z0-9가-힣_-]{1,64}")
 # Names Windows reserves for devices: a project folder must be able to move between machines.
 RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
 MAX_BODY, MAX_ROWS, KEEP_EVENTS, KEEP_PHASES = 65536, 500, 50, 40
-MAX_ASKS, MOST_ASKS, QUEUE = 3, 8, 5  # answered at once by default and at most; how many more may wait
+DRAFT_CHARS = 60_000  # of the answer shown while the program finishes it
+REUSE_FOR = 600  # seconds an answer may be shown again for the same question (설정 › 같은 질문 다시 보기)
+REUSED = "이전 답 다시 보기: {at}에 같은 질문에 한 답입니다. 그 뒤로 자료는 바뀌지 않았습니다. 새로 답을 받으려면 질문을 조금 바꾸거나 이 설정을 끄세요."
+FAST_NOTE = ("[빠른 답] 사용자가 빠른 답을 골랐다. 조회는 꼭 필요한 만큼만, 정찰과 최종 쿼리는 run_sql 의 more 로 "
+             "한 번에 묶어 하고, answer 는 결론과 핵심 숫자 위주로 짧게 쓴다.")
+# Model runs at once by default and at most (설정 › 대화 › '동시에 실행할 수'); how many more may wait, a bound on
+# memory, not on time: a waiting question waits until it has room or is stopped.
+MAX_ASKS, MOST_ASKS, QUEUE = connections.MAX_ASKS, connections.MOST_ASKS, 200
 MAX_HTML = 300_000  # characters of one ```html block
 DIFF_ID = re.compile(r"d[0-9a-f]{10}")
 MAX_ATTACHMENTS = 10
@@ -173,8 +181,22 @@ class Ask:
     pictures: list = field(default_factory=list)  # `chat_images.Picture`s, sent with this question only
     reading: bool = False  # past the swap gate: it may read the warehouse, and a sync's swap waits for it
     read: list = field(default_factory=list)  # addresses of the live pages read so far, for the progress line
+    mode: str = "normal"  # 답 방식: fast, normal, detailed
+    last_activity: str = field(default_factory=stamp)  # the last sign of life: a phase, a query, a line of output
+    draft: str | None = None  # the answer's words as soon as the model submitted them, before the table and hooks
+
+    def alive(self) -> None:
+        self.last_activity = stamp()
+
+    def heard_report(self, text: str) -> None:
+        self.draft = text[:DRAFT_CHARS]
+        self.alive()
+    connection: str | None = None  # the AI connection it runs on (several may be on at once)
+    ticket: object | None = None  # its place in `runq.RunQueue`
+    switched_from: dict | None = None  # '자동 전환': the connection it was asked on and why it moved
 
     def enter(self, name: str, turn: int = 0) -> None:
+        self.last_activity = stamp()
         if name == "starting" == self.phase:  # said here and again by `ask_cli`
             return
         self.phase = name
@@ -238,7 +260,7 @@ def maintenance_refusal(state: dict, method: str, path: str) -> tuple[int, str, 
     and while the app restarts on another one. By path prefix only, before any routing."""
     if not path.startswith("/api/") or (method in ("GET", "HEAD") and path == "/api/status"):
         return None
-    if state.get("setup") and not (path == "/api/data" or path.startswith("/api/data/")):
+    if state.get("setup") and not (path in ("/api/data", "/api/pick") or path.startswith(("/api/data/", "/api/pick/"))):
         return 503, "no_workspace", NO_WORKSPACE
     if state.get("moving") and not (
             (method in ("GET", "HEAD") and path == "/api/data")
@@ -252,21 +274,30 @@ def maintenance_refusal(state: dict, method: str, path: str) -> tuple[int, str, 
 class Guard:
     """Runs before everything, static files included."""
 
-    def __init__(self, app, port: int, token: str, state: dict | None = None, control=None):
+    def __init__(self, app, port: int, token: str, state: dict | None = None, control=None, lan=None):
         self.app, self.cookie, self.token = app, cookie_name(port, control), token
         self.port, self.control = port, control
         self.state = state if state is not None else {}  # setup, moving, closing, uploads (see create_app)
+        self.lan = lan if lan is not None else lanaccess.Gate()  # access from other PCs (off by default)
 
     @property
     def hosts(self) -> set[str]:
         """Behind a Unix socket there is no port of its own: the local ports of the tunnels, which the
-        caller names with `front`, are what a browser may write into Host and Origin."""
+        caller names with `front`, are what a browser may write into Host and Origin. With access from
+        other PCs on, this PC's real `ip:port` too (literal addresses only: DNS rebinding stays shut)."""
         ports = self.control.front if self.control is not None and self.control.socket_path else (self.port,)
-        return {f"{name}:{port}" for port in list(ports) for name in ("127.0.0.1", "localhost")}
+        local = {f"{name}:{port}" for port in list(ports) for name in ("127.0.0.1", "localhost")}
+        return local | self.lan.hosts if self.lan.on else local
 
     @property
     def origins(self) -> set[str]:
         return {f"http://{host}" for host in self.hosts}
+
+    def from_elsewhere(self, scope) -> bool:
+        """The request did not come from this PC itself (a Unix socket's tunnel counts as this PC)."""
+        if self.control is not None and self.control.socket_path:
+            return False
+        return not lanaccess.arrived_locally(scope)
 
     def refusal(self, scope) -> tuple[int, str, str] | None:
         request, method, path = Request(scope), scope["method"], scope["path"]
@@ -276,6 +307,16 @@ class Guard:
             return 405, "method_not_allowed", "허용되지 않는 메서드입니다."
         if headers.get("host") not in self.hosts:
             return 400, "bad_host", "허용되지 않은 Host 입니다."
+        elsewhere = self.from_elsewhere(scope)
+        if elsewhere:
+            if not self.lan.on or not self.lan.arrived_on_mine(scope):  # 0.0.0.0: never on a public/169.254 address
+                return 403, "not_local", "이 PC에서만 열 수 있습니다."
+            if path == ports.HELLO_PATH:
+                return 403, "not_local", "이 PC에서만 열 수 있습니다."
+            if path not in REMOTE_OPEN and not self.signed_in(request):
+                return 401, "no_access", "접속 키가 필요합니다. askdb를 켠 PC의 설정 › 공유에 보이는 주소로 여세요."
+            if not reading and path in FROM_HERE_ONLY:
+                return 403, "from_here_only", "이 설정은 askdb를 켠 PC에서만 바꿀 수 있습니다."
         if origin is not None and origin not in self.origins:
             return 403, "bad_origin", "허용되지 않은 Origin 입니다."
         # Typed in the address bar: the start page, and the trust report page (static, its data comes from /api).
@@ -294,12 +335,18 @@ class Guard:
             length = headers.get("content-length", "")
             if "transfer-encoding" in headers or not length.isdigit() or int(length) > most:
                 return 413, "too_large", "요청이 너무 큽니다."
+        if path == REMOTE_ENTER and not (elsewhere or self.lan.on):
+            return 404, "not_found", "없는 주소입니다."
         if path.startswith("/api/") and not self.signed_in(request):
             return 401, "no_session", "세션이 없습니다. 터미널에 표시된 주소로 다시 여세요."
         return maintenance_refusal(self.state, method, path)
 
     def signed_in(self, request: Request) -> bool:
-        return hmac.compare_digest(request.cookies.get(self.cookie, "").encode(), self.token.encode())
+        """This PC: the local session. Another PC: only the session `/remote/enter` gave it (lanaccess.Gate)."""
+        given = request.cookies.get(self.cookie, "")
+        if self.from_elsewhere(request.scope):
+            return self.lan.signed_in(given)
+        return hmac.compare_digest(given.encode(), self.token.encode())
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -333,6 +380,8 @@ class Guard:
         refused = self.refusal(scope)
         if refused:
             status, code, message = refused
+            if code == "no_access" and scope["method"] == "GET" and scope["path"] == "/":
+                return await RedirectResponse(REMOTE_PAGE, 303)(scope, receive, send_with_headers)
             return await JSONResponse({"error": message, "code": code}, status)(scope, receive, send_with_headers)
         if scope["method"] == "POST" and UPLOAD.fullmatch(scope["path"]):  # counted for `activity()`
             self.state["uploads"] = self.state.get("uploads", 0) + 1
@@ -423,7 +472,7 @@ def folder_target(target: str) -> str:
     if path.is_file() and path.suffix.lower() in (".pst", ".ost"):
         return str(path)
     if not path.is_dir():
-        raise ApiError(400, f"폴더가 없습니다: {path}")
+        raise ApiError(400, f"폴더가 없습니다: {osdep.display_path(path)}")
     # `same` also catches another spelling of the same folder on a case-insensitive disk.
     chain = [path, *path.parents]
     home = Path.home().resolve()
@@ -432,7 +481,7 @@ def folder_target(target: str) -> str:
             or any(osdep.same(part, root) for part in chain for root in blocked)
             # a folder that contains a blocked root would ingest it
             or any(osdep.same(path, above) for root in blocked for above in root.parents)):
-        raise ApiError(400, f"자료로 쓸 수 없는 폴더입니다: {path}")
+        raise ApiError(400, f"자료로 쓸 수 없는 폴더입니다: {osdep.display_path(path)}")
     return str(path)
 
 
@@ -596,8 +645,17 @@ def make_entry(ask: Ask, answer: agent.Answer | None, error: str | None, choice:
             "artifact": answer.artifact, "error": error,
             "backend": answer.backend or label, "model": answer.model or model_label, "effort": choice.variant,
             "seconds": seconds, "digest": digest,
+            **({"connection": conn} if (conn := connection_of(choice, ask.switched_from)) else {}),
             "sources": list(getattr(answer, "sources", None) or []),
             **({"followups": answer.followups} if answer.followups and not error else {}), **ask.entry}
+
+
+def connection_of(choice: backends.Choice, switched_from: dict | None = None) -> dict:
+    """entry["connection"]: which connection answered (근거 shows it); {} when it cannot be said."""
+    try:
+        return connections.entry_connection(web_connections.settings_now(), choice, switched_from)
+    except Exception:  # the answer is stored all the same
+        return {}
 
 
 def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | None, error: str | None,
@@ -619,7 +677,8 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
 async def answer(project: Project, question: str, history: list, choice: backends.Choice, on_query, enter,
                  extra=None, cite: bool = False, followups: bool = False,
                  images: list | None = None, live_ok: bool = False,
-                 on_web=None) -> tuple[agent.Answer | None, str | None]:
+                 on_web=None, mode: str | None = None, on_report=None, on_activity=None,
+                 digest: bool = True) -> tuple[agent.Answer | None, str | None]:
     """(answer, error text) of one question, through whichever AI connection `choice` names: what a
     chat question and an evaluation case have in common. The caller holds a slot of `slots`.
 
@@ -649,11 +708,31 @@ async def answer(project: Project, question: str, history: list, choice: backend
         scoped.FILE.set(project.warehouse)
     else:
         scoped.FILE.set(None)
+    # The data's map goes with the question (of the warehouse it reads, a narrowed one included), so the model
+    # does not spend its first turn reading `agents.root`; '빠른 답' adds how to keep it short.
+    added = []
+    if digest and os.environ.get("ASKDB_SCHEMA_NOTE", "1").strip() != "0":  # 0: the prompt of 0.8.4 and before
+        with timing.span("docs", "schema_digest"):
+            added.append(await blocking(schema_digest.note, project))
+    if mode == "fast":
+        added.append(FAST_NOTE)
+    if any(added):
+        from .agent import Extra
+
+        # Before the other notes: what a hook says about this question stays the last words before it.
+        extra = Extra(only=extra.only if extra else None, notes=[*filter(None, added), *(extra.notes if extra else [])])
+        more["extra"] = extra
+    if mode:
+        more["mode"] = mode
+    if on_report:
+        more["on_report"] = on_report
     if choice.backend != "claude_api":  # the CLI starts the MCP server itself
         if followups:  # only a model without tools has to be told in words
             more["followups"] = True
         if on_web:
             more["on_web"] = on_web
+        if on_activity:
+            more["on_activity"] = on_activity
         return await backends.ask_cli(project, question, history, choice, on_query, enter, **more), None
 
     def queried(sql: str) -> None:
@@ -667,27 +746,53 @@ async def answer(project: Project, question: str, history: list, choice: backend
             # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
             try:
                 enter("model")
-                found = await agent.ask_once(project, question, client, session, history,
-                                             on_query=queried, model=choice.model, **more)
+                limit = backends.time_limit()  # 설정 › 답변 › 시간 제한, when a person set one
+                async with asyncio.timeout(limit):
+                    found = await agent.ask_once(project, question, client, session, history,
+                                                 on_query=queried, model=choice.model, **more)
                 enter("finishing")
+            except TimeoutError:
+                error = f"설정한 시간 제한({max(1, round(limit / 60))}분) 안에 답을 받지 못해 중지했습니다."
             except (Exception, SystemExit) as exc:
                 error = agent.describe_error(exc)
     except (Exception, SystemExit) as exc:
         if found is None:
             raise
         error = agent.describe_error(exc)  # closing the session failed: the answer is kept
+    finally:
+        with contextlib.suppress(Exception):  # its connection pool: up to twenty questions at once
+            await client.close()
     return found, error
 
 
 async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
-                  slots: asyncio.Semaphore, hooks: list = ()) -> None:
+                  slots, hooks: list = ()) -> None:
     """`hooks` is `ctx.answer_hooks`: each `hook(project, hub, ask, found) -> dict` runs in a worker
-    thread once there is an answer, inside the slot, and what it returns is added to the entry."""
-    found, error, digest, clock = None, None, None, None
+    thread once there is an answer, inside the slot, and what it returns is added to the entry.
+    `slots` is the server's `runq.RunQueue` (an `asyncio.Semaphore` is still taken: one place, no connection's).
+    With '자동 전환' on, a start that fails (nothing came back, no query ran) or a rate limit goes on to the next
+    connection that is on, agreed to and usable; the entry says which one answered and why it moved."""
+    found, error, digest, clock, asked = None, None, None, None, False
+    timeline = timing.Timeline()
+    timing.CURRENT.set(timeline)  # this task's own: the steps of this question only
+    with contextlib.suppress(Exception):
+        hub.store.mark_running(ask.chat, ask.id, ask.question)
+    queue = slots if isinstance(slots, runq.RunQueue) else None
     try:
-        if slots.locked():
-            ask.enter("queued")
-        async with slots:
+        if queue is not None:
+            ask.connection = ask.connection or choice.backend
+            ask.ticket = ask.ticket or queue.ticket(ask.connection, ask.chat)
+            if not queue.room(ask.connection) or queue.waiting:
+                ask.enter("queued")
+            place = queue.take(ask.connection, ask.chat, ask.ticket)
+        else:
+            if slots.locked():
+                ask.enter("queued")
+            place = slots
+        waited = time.monotonic()
+        async with place:
+            if time.monotonic() - waited > 0.05:
+                timeline.add("wait", "queued", (time.monotonic() - waited) * 1000)
             while hub.sync.get("swapping"):  # a sync is swapping its new warehouse in: the answer reads the new one
                 await asyncio.sleep(0.1)
             ask.reading = True  # no await since the check: the swap gate sees it
@@ -705,25 +810,68 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             settings = (await blocking(backends.load_settings))[0]
             suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
             held = specfacts.gated(ask.entry)
+            reuse_key = reuse_of(project, ask, choice, settings)
+            reused = hub_reuse(hub).get(reuse_key) if reuse_key else None
+            if reused and time.monotonic() - reused["when"] > REUSE_FOR:
+                reused = None
+            if ask.mode != "normal":
+                ask.entry["answer_mode"] = ask.mode
             if held is not None:  # a spec question with no ground: answered without the model (specfacts.gate)
                 found = agent.Answer(backend=choice.backend or "", model=choice.model or "", **held)
+            elif reused is not None:  # the same question on the same data a moment ago (opt-in): shown again
+                found = copy.deepcopy(reused["answer"])
+                ask.entry.update(copy.deepcopy(reused["fields"]))
+                ask.entry["reused"] = {"from": reused["id"], "at": reused["at"],
+                                       "text": REUSED.format(at=reused["at"][11:16])}
+                history += [{"role": "user", "content": ask.question}, {"role": "assistant", "content": agent.digest(found)}]
             else:
-                with apps.clicked():  # a question a person just sent
-                    found, error = await answer(project, ask.question, history, choice, ask.queries.append,
-                                                ask.enter, extra=ask.extra, cite=agent.citing(settings),
-                                                followups=suggest, images=ask.pictures, live_ok=True,
-                                                on_web=ask.read.append)
+                tried, asked = [choice.backend], True
+                while True:
+                    if ask.mode == "fast":
+                        choice = backends.fast_choice(choice, await blocking(backends.cached_catalog, settings))
+                    if queue is not None and choice.backend != "claude_api":
+                        await queue.stagger()  # program starts are spread out: twenty at once would land together
+                    started = time.monotonic()
+                    try:
+                        with apps.clicked():  # a question a person just sent
+                            found, error = await answer(project, ask.question, history, choice, ask.queries.append,
+                                                        ask.enter, extra=ask.extra, cite=agent.citing(settings),
+                                                        followups=suggest, images=ask.pictures, live_ok=True,
+                                                        on_web=ask.read.append, mode=ask.mode,
+                                                        on_report=ask.heard_report, on_activity=ask.alive)
+                    except asyncio.CancelledError:
+                        raise
+                    except (Exception, SystemExit) as exc:
+                        if ask.cancelled:
+                            raise
+                        found, error = None, agent.describe_error(exc)
+                    if not web_connections.failed_start(found, error, ask.queries) or len(history) > before:
+                        break
+                    other = await blocking(web_connections.next_connection, settings, project, tried, error)
+                    if other is None:
+                        break
+                    web_connections.note(choice, found, error, time.monotonic() - started, False)
+                    ask.switched_from = {"id": tried[0], "label": connections.display_name(settings, tried[0]),
+                                         "reason": (error or "")[:300]}
+                    tried.append(other.backend)
+                    ask.connection, choice, error = other.backend, other, None
+                    if queue is not None:  # its place on the new connection, within that one's limit
+                        if not queue.room(other.backend):
+                            ask.enter("queued")
+                        await queue.switch(ask.ticket, other.backend)
+                    ask.enter("starting")
             if found is not None and not suggest:
                 found.followups = []
-            if found is not None:
-                for hook in hooks:
-                    try:
-                        added = await blocking(hook, project, hub, ask, found)
-                    except Exception:  # an answer is never lost to a hook
-                        traceback.print_exc()
-                        continue
-                    if isinstance(added, dict):
-                        ask.entry.update(added)
+            if found is not None and reused is None:
+                ask.alive()
+                await run_hooks(project, hub, ask, found, hooks, timeline)
+                if found.budget:
+                    ask.entry["budget"] = found.budget
+                if reuse_key and error is None and not found.clarification:
+                    hub_reuse(hub)[reuse_key] = {"answer": copy.deepcopy(found), "when": time.monotonic(),
+                                                 "id": ask.id, "at": dt.datetime.now().isoformat(timespec="seconds"),
+                                                 "fields": {k: v for k, v in ask.entry.items()
+                                                            if k not in ("answer_mode", "budget", "timing")}}
             # A refused exchange is not added to the history, and is not told to later questions.
             if found is not None and len(history) > before:
                 digest = agent.digest(found)
@@ -734,6 +882,10 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
         error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
         ask.reading = False
+        if asked:  # the marks a real use leaves on its connection (a stop is not one)
+            web_connections.note(choice, found, error, time.monotonic() - clock, error == STOPPED)
+            if queue is not None:  # a success ends that connection's back-off: its waiting runs go now
+                queue.poke()
         if found is None and error and error != STOPPED:  # no answer: what askdb can show itself
             for hook in (h for h in hooks if getattr(h, "without_answer", False)):
                 try:
@@ -741,7 +893,63 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                 except Exception:
                     traceback.print_exc()
         seconds = 0.0 if clock is None else round(time.monotonic() - clock, 1)  # waiting not counted
+        with contextlib.suppress(Exception):
+            ask.entry["timing"] = timeline.summary()
         record(hub, ask, choice, found, error, seconds, None if error else digest)
+        with contextlib.suppress(Exception):
+            hub.store.clear_running(ask.chat)
+
+
+OPTIONAL_HOOKS = ("trust_hook",)  # checks '빠른 답' skips: the answer stands without them
+
+
+async def run_hooks(project: Project, hub: Hub, ask: Ask, found, hooks, timeline) -> None:
+    """The answer hooks, side by side in worker threads (each reads the answer; only `wiki_chat.hook` changes
+    it, in fields no other hook reads), their additions taken in their own order. An answer is never lost to
+    a hook. '빠른 답' skips the optional checks."""
+    chosen = [hook for hook in hooks if not (ask.mode == "fast" and getattr(hook, "__name__", "") in OPTIONAL_HOOKS)]
+
+    async def one(hook):
+        began = time.monotonic()
+        try:
+            return await blocking(hook, project, hub, ask, found)
+        except Exception:
+            traceback.print_exc()
+            return None
+        finally:
+            name = getattr(hook, "__module__", "").rsplit(".", 1)[-1] if getattr(hook, "__name__", "") == "hook" \
+                else getattr(hook, "__name__", "hook")
+            timeline.add("hook", name, (time.monotonic() - began) * 1000)
+
+    began = time.monotonic()
+    results = await asyncio.gather(*(one(hook) for hook in chosen))
+    timeline.add("post", "hooks", (time.monotonic() - began) * 1000)  # side by side: the wall time
+    for added in results:
+        if isinstance(added, dict):
+            ask.entry.update(added)
+
+
+def hub_reuse(hub: Hub) -> dict:
+    """The answers that may be shown again, by `reuse_of` key (kept in the hub, gone with the app)."""
+    kept = hub.__dict__.setdefault("_reuse", OrderedDict())
+    while len(kept) > 50:
+        kept.popitem(last=False)
+    return kept
+
+
+def reuse_of(project: Project, ask: Ask, choice: backends.Choice, settings: dict) -> tuple | None:
+    """What makes two questions the same for 같은 질문 다시 보기: the words, the warehouse version, the
+    connection and model, the answer mode and what was added to the question. None when the setting is off
+    or the question carries pictures, files or other notes that may differ."""
+    if not settings.get("answer_cache") or ask.pictures or ask.attachments:
+        return None
+    version = schema_digest.version(project)
+    if version is None:
+        return None
+    notes = tuple(ask.extra.notes) if ask.extra is not None else ()
+    only = tuple(ask.extra.only or ()) if ask.extra is not None else ()
+    return (" ".join(ask.question.split()).casefold(), version, choice.backend, choice.model, choice.variant,
+            ask.mode, notes, only)
 
 
 def trust_hook(project: Project, hub: Hub, ask, found) -> dict:
@@ -813,14 +1021,41 @@ class Context:
         self.__dict__.update(shared)
 
 
+REMOTE_PAGE, REMOTE_ENTER = "/remote", "/remote/enter"
+REMOTE_HTML = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
+               '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,">'
+               '<title>askdb 접속</title><link rel="stylesheet" href="/static/app.css"><body class="solo">'
+               '<main class="card solo-card"><h1>askdb 접속</h1>'
+               '<p id="remote-status" aria-live="polite">접속 키를 확인하는 중입니다…</p>'
+               '<form id="remote-form" hidden><label class="stack">접속 키'
+               '<input id="remote-key" type="password" autocomplete="off" spellcheck="false" required></label>'
+               '<p class="help">askdb를 켠 PC의 설정 › 공유 › 다른 PC에서 열기에 보이는 주소를 그대로 열거나, 그 주소의 # 뒤 글자를 적으세요.</p>'
+               '<button class="btn primary" type="submit">열기</button></form>'
+               '<script type="module" src="/static/remote.js"></script></main></body></html>')
+# What another PC may ask for before it has the session cookie: the page that takes the access key.
+REMOTE_OPEN = {REMOTE_PAGE, REMOTE_ENTER, "/static/remote.js", "/static/app.css"}
+# Changes another PC may not make even when signed in: what runs a program on this PC (program paths), where
+# its data may be sent (consents, keys, proxy, share), and what reads or opens this PC's own files
+# (settings restore and import, a project restore from a folder, the file manager). Made from this PC only.
+FROM_HERE_ONLY = frozenset({
+    "/api/settings/app/bin", "/api/settings/app/env", "/api/settings/app/consent", "/api/settings/app/wider",
+    "/api/settings/direct/consent", "/api/settings/direct/secret", "/api/settings/override", "/api/settings/proxy",
+    "/api/settings-backups", "/api/settings-backups/restore", "/api/data/legacy/import", "/api/data/account/open",
+    "/api/backups/restore", "/api/share", "/api/share/start"})
+
+
 def cookie_name(port: int, control=None) -> str:
     return f"askdb_{control.instance}" if control is not None and control.socket_path else f"askdb_{port}"
 
 
-def create_app(workspace: Path | location.Place, port: int, token: str, control=None) -> Starlette:
+def create_app(workspace: Path | location.Place, port: int, token: str, control=None, lan=None,
+               launch: str | None = None) -> Starlette:
     """`workspace` is a resolved `location.Place`; a plain `Path` stands for one given on the
     command line that is usable. A place that is not usable starts the app in setup mode: only
-    `GET /api/status` and `/api/data*` answer, and nothing runs (design §2.3)."""
+    `GET /api/status` and `/api/data*` answer, and nothing runs (design §2.3).
+
+    `lan`: a `lanaccess.Gate` when this run also listens on this PC's real address; `launch`: the
+    secret of the runtime file (`ports`), with which a second start of askdb asks for a ticket."""
     # Windows takes these from the registry; with `.js` as text/plain and `nosniff` the page stays blank.
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
@@ -838,8 +1073,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     scheduler_task: list = []  # the running scheduler, so that a restart can stop it at once
     hubs: dict[str, Hub] = {}
     cookie = cookie_name(port, control)
-    limit = max_asks()
-    slots = asyncio.Semaphore(limit)  # one for the whole server, whatever the project
+    limit = max_asks()  # what the environment says; the live number is `web_connections.total()`
+    # One queue for the whole server, whatever the project: places over all and per connection (runq.py).
+    slots = runq.RunQueue(web_connections.total, web_connections.limit, web_connections.backoff)
     arrived = [0]  # questions accepted so far
     tickets: dict[str, float] = {}  # unused one-time sign-ins -> when they expire
     # The one connection test, shared by all projects.
@@ -942,6 +1178,34 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         response.set_cookie(cookie, token, path="/", httponly=True, samesite="strict")
         return response
 
+    gate = lan if lan is not None else lanaccess.Gate()
+
+    async def launch_hello(request: Request):
+        """A second start of askdb on this PC, with the runtime file's secret: who this is and a ticket."""
+        given = request.headers.get(ports.HELLO_HEADER, "")
+        if not launch or not lanaccess.arrived_locally(request.scope) or not hmac.compare_digest(given.encode(), launch.encode()):
+            return JSONResponse({"error": "없는 주소입니다.", "code": "not_found"}, 404)
+        return JSONResponse({"askdb": True, "pid": os.getpid(), "port": port, "ticket": new_ticket()})
+
+    async def remote_page(request: Request):
+        return HTMLResponse(REMOTE_HTML)
+
+    async def remote_enter(request: Request):
+        client = request.client.host if request.client else ""
+        if gate.throttled(client):
+            return JSONResponse({"error": "잘못된 키가 너무 많았습니다. 1분 뒤에 다시 하세요.", "code": "throttled"}, 429)
+        try:
+            data = json.loads(await request.body() or b"{}")
+        except (ValueError, RecursionError):
+            data = None
+        given = data.get("key") if isinstance(data, dict) else None
+        if not gate.check(client, given):
+            return JSONResponse({"error": "접속 키가 맞지 않습니다. askdb를 켠 PC의 설정 › 공유에서 주소를 다시 받으세요.",
+                                 "code": "bad_key"}, 403)
+        response = JSONResponse({"ok": True})
+        response.set_cookie(cookie, gate.session, path="/", httponly=True, samesite="strict")
+        return response
+
     async def index(request: Request):
         ticket = request.query_params.get("ticket")
         if ticket is not None and request.method == "GET":
@@ -953,7 +1217,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             if not hmac.compare_digest(given.encode(), token.encode()):
                 return HTMLResponse(NO_SESSION_PAGE, 403)
             return sign_in()
-        if hmac.compare_digest(request.cookies.get(cookie, "").encode(), token.encode()):
+        given = request.cookies.get(cookie, "")
+        if hmac.compare_digest(given.encode(), token.encode()) or (
+                not lanaccess.arrived_locally(request.scope) and gate.signed_in(given)):
             # `/?table`: one wiki table in a window of its own (table.html); what it shows stays in the address's `#`
             return FileResponse(STATIC / ("table.html" if "table" in request.query_params else "index.html"))
         return HTMLResponse(NO_SESSION_PAGE)
@@ -991,7 +1257,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         listed_projects = [] if maintenance["setup"] else [summary(p) for p in project_folders()]
         return {"workspace": str(workspace), "projects": listed_projects, "ai": ai,
                 "version": __version__, "formats": extract.available(), "xlsx": xlsx.available(),
-                "data": data_status(),
+                "data": data_status(), "os": {"kind": osdep.os_kind(), "sep": os.sep, "home": str(Path.home())},
                 **({"remote": control.remote} if control is not None and control.remote else {})}
 
     def activity() -> list[dict]:
@@ -1187,6 +1453,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         name, project, hub = open_project(request)
         if hub.store is None:  # no await: one store per project
             hub.store = chats.ChatStore(project)
+            with contextlib.suppress(Exception):  # questions cut off when the app last stopped say so
+                hub.store.recover_running()
         return name, project, hub, hub.store
 
     def path_id(request: Request) -> str:
@@ -1205,9 +1473,18 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ahead = 0 if ask.started_at else sum(
             other.started_at is None and other.order < ask.order
             for hub in hubs.values() for other in hub.asks.values())
-        return {"chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
+        position = slots.position(ask.ticket) if ask.ticket is not None else (0 if ask.started_at else ahead + 1)
+        waits = connections.backoff_until(ask.connection) if ask.connection and not ask.started_at else None
+        return {"connection": ask.connection, "position": position,
+                "connection_label": connections.display_name(web_connections.settings_now(), ask.connection)
+                if ask.connection in backends.BACKENDS else None,
+                **({"backoff_until": dt.datetime.fromtimestamp(waits).isoformat(timespec="seconds")} if waits else {}),
+                **({"switched_from": ask.switched_from} if ask.switched_from else {}),
+                "chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
                 "phases": ask.phases, "queries": ask.queries, "web": ask.read[-5:], "queued_at": ask.queued_at,
                 "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
+                "last_activity": ask.last_activity, "answer_mode": ask.mode,
+                **({"draft": ask.draft} if ask.draft else {}),
                 **{key: ask.entry[key] for key in ("attachments", "images") if ask.entry.get(key)}}
 
     def timing_key(choice: backends.Choice) -> str:
@@ -1228,7 +1505,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         _, _, hub, store = open_store(request)
         rev, nodes = store.tree()
         return {"rev": rev, "nodes": None if request.query_params.get("rev") == str(rev) else nodes,
-                "running": [running_item(ask) for ask in hub.asks.values()], "busy": hub.busy, "max_asks": limit}
+                "running": [running_item(ask) for ask in hub.asks.values()], "busy": hub.busy,
+                "max_asks": web_connections.total()}
 
     @api
     async def create_chat(request):
@@ -1248,6 +1526,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         model, effort = model or None, effort or None
         if model is None and effort is None:
             return  # back to the default
+        connection = data["connection"] if "connection" in data else node.get("connection")
+        if connection and connection != (await blocking(backends.current))[1].backend:
+            return  # another connection's model: its spelling is checked by the store, its use when asked
         cat = await backends.catalog()
         problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
         if problem:
@@ -1262,7 +1543,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         _, _, _, store = open_store(request)
         node_id = path_id(request)
         data = await body(request)
-        keys = ("title", "parent", "pinned", "scope", "model", "effort")
+        keys = ("title", "parent", "pinned", "scope", "model", "effort", "answer_mode", "connection")
+        if data.get("connection") is not None and data["connection"] not in backends.BACKENDS:
+            raise ApiError(400, "없는 연결입니다.", "bad_choice")
         if "model" in data or "effort" in data:
             await check_picked(chat_node(store, node_id), data)
         node = store.update(node_id, **{key: data[key] for key in keys if key in data})
@@ -1285,9 +1568,12 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     async def show_chat(request):
         _, project, hub, store = open_store(request)
         cid = path_id(request)
-        _, choice, _ = await blocking(backends.current)
+        settings, choice, _ = await blocking(backends.current)
         # No await from here on: the entries and the running item belong to one moment.
         node, ask = chat_node(store, cid), hub.asks.get(cid)
+        if node.get("connection") in backends.BACKENDS and node["connection"] != choice.backend:
+            choice = connections.choice_for(settings, node["connection"], node.get("model"), node.get("effort"))
+            node = {k: v for k, v in node.items() if k not in ("model", "effort")}
         entries = wiki_chat.shown(project, store, cid, store.entries(cid))
         return {"node": node, "entries": entries, "running": running_item(ask) if ask else None,
                 "estimate": store.estimate(timing_key(effective(choice, node))) if choice.backend else None,
@@ -1347,14 +1633,38 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if cid in hub.asks:
             raise ApiError(409, "이 대화는 답변 중입니다.", "busy")
-        if test["running"]:
-            raise ApiError(409, "연결 테스트 중에는 질문할 수 없습니다.", "busy")
-        if sum(len(other.asks) for other in hubs.values()) >= limit + QUEUE:
+        if sum(len(other.asks) for other in hubs.values()) >= web_connections.total() + QUEUE:
             raise ApiError(409, QUEUE_FULL, "queue_full")
         if not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
-        picked = effective(choice, node)
-        if picked is not choice:
+        # Several AI connections (web_connections): this question's own, else the chat's, else 용도별 연결 › 대화,
+        # else the default. Another connection than the default is checked, never replaced, unless the person
+        # turned '자동 전환' on.
+        try:
+            web_connections.check_wanted(data)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        want, switched = web_connections.wanted(node, data), None
+        if want is None and (data.get("model") or data.get("effort")):  # this question only, on the chat's connection
+            node = {**node, "model": data.get("model") or None, "effort": data.get("effort") or None}
+        if want is None and not (node.get("model") or node.get("effort")):
+            want = connections.purpose_pick(settings, "chat")
+        if want is not None and want["connection"] == choice.backend:
+            node = {**node, "model": want["model"], "effort": want["effort"]}
+            want = None
+        if want is not None:
+            try:
+                choice, ai = web_connections.pick(settings, project, want)
+            except connections.ConnectionUnavailable as exc:
+                raise ApiError(409, exc.refusal["reason"] or "이 연결을 지금 쓸 수 없습니다.", "connection_unavailable",
+                               refusal=exc.refusal) from None
+            switched = ai.pop("switched_from", None)
+            picked = choice
+        else:
+            picked = effective(choice, node)
+        if test["running"] and test.get("connection") in (None, picked.backend):  # a test holds its connection only
+            raise ApiError(409, "연결 테스트 중에는 질문할 수 없습니다.", "busy")
+        if want is None and picked is not choice:
             problem = backends.check_choice(node.get("model"), node.get("effort"), cat)
             if problem:
                 raise ApiError(409, problem, "bad_choice")
@@ -1372,7 +1682,13 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             support = backends.image_support(settings, choice, cat)
             if not support["ok"]:
                 raise ApiError(409, support["reason"], "no_images")
+        mode = data.get("mode")
+        if mode is not None and mode not in chats.ANSWER_MODES:
+            raise ApiError(400, "mode 는 fast, normal, detailed 중 하나입니다.")
         extra, fields = ask_extra(project, hub, node, data)  # may refuse: before anything is written
+        if mode is not None and mode != node.get("answer_mode"):  # remembered for the conversation
+            node = store.update(cid, answer_mode=mode)
+        mode = node.get("answer_mode") or settings.get("answer_mode") or "normal"
         if pictures:
             fields["images"] = chat_images.save(store, cid, pictures)
         store.name_from_question(cid, question)
@@ -1382,7 +1698,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                    None if choice.backend == "claude_api" or not backends.time_limit()
                    else max(1, round(backends.time_limit())),
                    extra=extra, entry=fields, pictures=pictures,
-                   attachments=list(dict.fromkeys(attached or [])))
+                   attachments=list(dict.fromkeys(attached or [])), mode=mode, connection=choice.backend,
+                   switched_from=switched)
         hub.asks[cid] = item
         item.task = asyncio.create_task(run_ask(project, hub, item, choice, slots, answer_hooks))
         # A task cancelled before it first ran never entered its `try`.
@@ -1802,6 +2119,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if model:  # this model only: the saved default stays as it is
             choice = backends.Choice(choice.backend, model, choice.source)
         test.update(running=True, steps=[], result=None, report=None, error=None, model=model, all=None, saved=None,
+                    connection=choice.backend,
                     started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_test(choice))
         test["task"].add_done_callback(test_ended)
@@ -1822,6 +2140,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         no_ask_and_no_test()  # no await from here to the task
         items = [{"id": m["id"], "state": "wait", "step": "", "reason": ""} for m in cat["models"]]
         test.update(running=True, steps=[], result=None, report=None, error=None, model=None, all=items, saved=None,
+                    connection=choice.backend,
                     started_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
         test["task"] = asyncio.create_task(run_all(choice, items, at_once))
         test["task"].add_done_callback(test_ended)
@@ -1906,6 +2225,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     base = "/api/projects/{id}"
     routes = [Route("/", index), Mount("/static", StaticFiles(directory=STATIC)),
+              Route(ports.HELLO_PATH, launch_hello), Route(REMOTE_PAGE, remote_page),
+              Route(REMOTE_ENTER, remote_enter, methods=["POST"]),
               Route("/api/status", status), Route("/api/notices", notices)]
     routes += [Route(path, handler, methods=[method]) for method, path, handler in (
         ("GET", "/api/settings", show_settings), ("PUT", "/api/settings", put_settings),
@@ -1957,30 +2278,24 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     for module in (web_chats, web_chats_tree, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
                     web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, web_show, web_media, web_data, web_repo, web_share, web_saved,
                     web_corrections, web_wiki_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
-                    web_spectrust, web_htmlapp, web_images):
+                    web_spectrust, web_htmlapp, web_images, web_account, web_access, web_pick, web_connections):
         routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
-                    middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control)])
+                    middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control,
+                                                lan=gate)])
     app.state.hubs, app.state.new_ticket, app.state.place, app.state.ctx = hubs, new_ticket, place, ctx
     app.state.activity = activity
     for name, value in app_state.items():
         setattr(app.state, name, value)
     app.state.restart = None  # set by `serve`: ends this app so that the next one starts
+    app.state.lan, app.state.port = gate, port
     return app
 
 
-def listen(port: int) -> socket.socket:
-    for candidate in range(port, port + 11):
-        sock = socket.socket(socket.AF_INET)
-        try:
-            osdep.claim_port(sock)
-            sock.bind(("127.0.0.1", candidate))
-        except (OSError, OverflowError):
-            sock.close()
-            continue
-        sock.listen(128)
-        return sock
-    raise SystemExit(f"포트 {port}~{port + 10} 이 모두 사용 중입니다. --port 로 지정하세요.")
+def listen(port: int | None) -> socket.socket:
+    """127.0.0.1 on `port` if free, else the next free one, else one the system picks: a busy port
+    never stops askdb, and askdb never touches whoever holds it (`ports.bind`)."""
+    return ports.bind("127.0.0.1", port)
 
 
 def listen_unix(path: str) -> socket.socket:
@@ -2055,10 +2370,46 @@ SETUP_TEXT = {"missing": "폴더가 없습니다. 디스크가 연결되어 있�
               "lost": "옮긴 위치를 찾을 수 없습니다."}
 
 
-def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, window: str = "browser",
+def reopen_running(place, open_browser: bool, window: str) -> bool:
+    """Another askdb of this account already serves `place`: open its address (checked with the
+    runtime file's secret) instead of failing. False when none answers (the stale file is gone)."""
+    found = ports.running(place.path)
+    if found is None:
+        return False
+    print(f"이 저장 위치는 이미 실행 중인 askdb가 쓰고 있습니다: {found['url']}\n그 창을 엽니다.", flush=True)
+    if open_browser:
+        open_ui(found["open"], window)
+    return True
+
+
+def lan_socket(port: int, control):
+    """(socket or None, Gate) for access from other PCs: never for the desktop app's child or the remote
+    daemon, and only when the person turned it on (`lanaccess`)."""
+    if control is not None:
+        return None, lanaccess.Gate()
+    try:
+        return lanaccess.open_socket(lanaccess.settings(), port)
+    except Exception as exc:  # reading the adapters must never stop the local start
+        return None, lanaccess.Gate(problem=f"다른 PC에서 열기를 준비하지 못했습니다: {exc}")
+
+
+def tell_lan(gate) -> None:
+    if gate.problem:
+        print(gate.problem, flush=True)
+    if gate.on:
+        for url in gate.urls:
+            print(f"다른 PC에서: {url}remote#{gate.key}", flush=True)
+        print("  접속 키가 들어 있는 주소입니다. 믿을 수 있는 사람에게만 보내세요.", flush=True)
+        print("  " + lanaccess.FIREWALL.format(port=gate.port), flush=True)
+
+
+def serve(workspace: Path | None, port: int | None = None, open_browser: bool = True, window: str = "browser",
           control=None) -> None:
     """Resolve the place, hold its lock, and serve; a request may ask for a fresh app on another
     place (design §4.6): then the same socket, port and token serve the next one.
+
+    `port` is a wish (`ports.preferred`): a busy one is passed over. When another askdb of this
+    account already serves the place, its address is opened instead (`reopen_running`).
 
     With `control` (the desktop app's child or the remote daemon, design-desktop-app §2) nothing is
     printed that signs anyone in: the caller gets one-use tickets instead."""
@@ -2079,21 +2430,24 @@ def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, w
         try:
             held = location.hold(place.path)
         except location.Held as exc:
+            if control is None and reopen_running(place, open_browser, window):
+                return
             raise refuse("held", exc.message) from None
         except OSError as exc:
             place = location.Place(place.path, place.origin, "unusable", None,
                                    {"problem": f"이 폴더에 쓸 수 없습니다 ({exc.strerror or type(exc).__name__})."})
-    token = secrets.token_urlsafe(32)
+    token, launch = secrets.token_urlsafe(32), ports.new_secret()
+    wanted = ports.preferred(place.path if place.usable else None, port)
     if control is not None and control.socket_path:
         sock, port = listen_unix(control.socket_path), 0
     else:
-        sock = listen(port)
+        sock = listen(wanted)
         port = sock.getsockname()[1]
     if control is not None:
         control.port, control.data = port, str(place.path)
         control.start()
     address = f"http://127.0.0.1:{port}/"
-    first = True
+    first, written, extra, gate = True, None, None, lanaccess.Gate()
     try:
         while True:
             if held is not None:  # the port, now that it is known
@@ -2102,14 +2456,34 @@ def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, w
                     held.write(b"\n" + json.dumps({"pid": os.getpid(), "port": port}).encode("utf-8"))
                     held.truncate()
                     held.flush()
-            app = create_app(place, port, token, control)
+            if extra is not None:  # a restart reads the switch again
+                extra.close()
+            extra, gate = lan_socket(port, control) if port else (None, lanaccess.Gate())
+            if held is not None and port:
+                if written is not None and written != place.path:
+                    ports.remove_runtime(written, os.getpid())
+                with contextlib.suppress(OSError):
+                    ports.write_runtime(place.path, port, launch, [address, *gate.urls])
+                    written = place.path
+            app = create_app(place, port, token, control, lan=gate, launch=launch)
+            if first:  # where everything is, once: paths only (design: settings in one account folder)
+                for line in account.startup_lines(None):
+                    print(line, flush=True)
+                trouble = account.probe()
+                if trouble is not None:  # loud, with the fix; never a temporary folder instead
+                    print(f"!! {account.unwritable(account.folder(), OSError(0, trouble))}", file=sys.stderr, flush=True)
             if place.origin != "cli" or not first:  # a folder typed on the command line is known already
                 print(f"프로젝트 저장 위치: {place.path} ({place.how})", flush=True)
             if first and control is None:
+                if port != wanted:
+                    print(f"포트 {wanted}번은 다른 프로그램이 쓰고 있어 {port}번으로 열었습니다.", flush=True)
                 print(f"askdb 웹: {address}?token={token}\n종료: Ctrl+C", flush=True)
+                tell_lan(gate)
                 if open_browser:
                     open_ui(f"{address}?ticket={app.state.new_ticket()}", window)
                 first = False
+            elif control is None:
+                tell_lan(gate)
             # No `reload` or `workers`: with them uvicorn's loop on Windows cannot start child processes.
             config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
             server = uvicorn.Server(config)
@@ -2124,7 +2498,7 @@ def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, w
                 if control.stopping:
                     break
             with contextlib.suppress(KeyboardInterrupt):  # uvicorn re-raises Ctrl+C after shutting down
-                server.run(sockets=[sock.dup()])  # uvicorn closes the socket it is given
+                server.run(sockets=[sock.dup(), *([extra.dup()] if extra is not None else [])])  # uvicorn closes the sockets it is given
             if not again or control is not None and control.stopping:
                 break
             if held is not None:
@@ -2140,6 +2514,10 @@ def serve(workspace: Path | None, port: int = 8765, open_browser: bool = True, w
                     place = location.Place(place.path, place.origin, "unusable", place.id,
                                            {"problem": f"이 폴더에 쓸 수 없습니다 ({exc.strerror or type(exc).__name__})."})
     finally:
+        if written is not None:
+            ports.remove_runtime(written, os.getpid())
         if held is not None:
             location.release(held)
+        if extra is not None:
+            extra.close()
         sock.close()

@@ -2,6 +2,7 @@
 // 설정 card and the dialog that points askdb at another folder. A path is only ever in a request body,
 // never in a URL. Everything from the server reaches the page as text.
 import { h, icon, fill, btn, busy, callout, copyButton, openDialog, skeleton, bytes, num, toast } from "./ui.js";
+import { cleanTyped, displayText, pickButtons, pickPath, revealButton } from "./picker.js";
 
 const STATUS = "/api/status";
 const DATA = "/api/data";
@@ -109,9 +110,11 @@ const errorNode = (error) => (error.code === "busy"
   ? callout("warn", h("ul", null, (error.data?.activity || []).map((item) => h("li", null, item.text))), { head: BUSY })
   : callout("crit", h("p", { class: "message" }, error.message)));
 
+// A folder askdb uses, written the way its computer writes it, with 복사 and 폴더 열기.
 export const pathLine = (path, key) => h("div", { class: "dl-path" },
-  h("span", { class: "mono dl-path-text", lang: "en", translate: "no" }, path),
-  copyButton(path, null, key));
+  h("span", { class: "mono dl-path-text", lang: "en", translate: "no" }, displayText(path)),
+  copyButton(displayText(path), null, key),
+  revealButton(path, { key: `${key}-open` }));
 
 // --- the folder field and its result -----------------------------------------------------------
 
@@ -129,10 +132,27 @@ export function folderField({ value = "", readonly = false, purpose = "use", lab
   const alerts = h("div", { class: "dl-problems", role: "alert" });
   const again = btn("확인", () => check(true), { kind: "small", attrs: { "data-key": `${id}-check` } });
   const panel = h("div", { class: "dl-panel", hidden: true });
-  const find = readonly ? null : btn("폴더 찾기…", () => browse(), { kind: "small", attrs: { "data-key": `${id}-find`, "aria-expanded": "false" } });
+  // 폴더 선택… opens the computer's own selection window (picker.js); askdb's browser under the field (폴더 찾기…)
+  // only where that window cannot open, and then its button stays to open it again.
+  let why = "";
+  const choose = readonly ? null : btn("폴더 선택…", () => native(), { kind: "small", glyph: "folder-open", attrs: { "data-key": `${id}-pick` } });
+  const find = readonly ? null : btn("폴더 찾기…", () => browse(), { kind: "small quiet", attrs: { "data-key": `${id}-find`, "aria-expanded": "false", hidden: true } });
   const node = h("div", { class: "dl-field" },
-    h("div", { class: "field" }, h("label", { for: id }, label), h("div", { class: "dl-inline" }, input, again, find)),
+    h("div", { class: "field" }, h("label", { for: id }, label), h("div", { class: "dl-inline" }, input, again, choose, find)),
     panel, status, alerts);
+
+  async function native() {
+    const got = await pickPath({ kind: "folder", title: label, initial: text(), anchor: choose, onFallback: (line) => {
+      why = line;
+      find.hidden = false;
+      if (panel.hidden) browse();
+      return null;
+    } });
+    if (!got?.length) return;
+    input.value = got[0];
+    input.dispatchEvent(new Event("input"));  // what was checked no longer holds
+    check(true);
+  }
 
   // 폴더 찾기…: the browser opens under the field (one dialog at a time exists, so it is not a dialog of its own).
   function closeBrowser() {
@@ -145,8 +165,8 @@ export function folderField({ value = "", readonly = false, purpose = "use", lab
     if (!panel.hidden) return closeBrowser();
     panel.hidden = false;
     find.setAttribute("aria-expanded", "true");
-    fill(panel, folderBrowser({ start: text(), close: closeBrowser, pick: (path) => {
-      input.value = path;
+    fill(panel, why && h("p", { class: "help" }, why), folderBrowser({ start: text(), close: closeBrowser, pick: (path) => {
+      input.value = displayText(path);
       input.dispatchEvent(new Event("input"));  // what was checked no longer holds
       closeBrowser();
       check(true);
@@ -230,7 +250,11 @@ export function folderField({ value = "", readonly = false, purpose = "use", lab
     paint();
     onChange();
   });
-  input.addEventListener("blur", () => { if (text() && checked !== text()) check(); });
+  input.addEventListener("blur", () => {
+    const tidy = cleanTyped(input.value);  // a pasted path: no quotes, written the way the computer writes it
+    if (!readonly && tidy !== text()) { input.value = tidy; input.dispatchEvent(new Event("input")); }
+    if (text() && checked !== text()) check();
+  });
   input.addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
     e.preventDefault();
@@ -1050,10 +1074,13 @@ export function repointDialog(base, { done = () => {} } = {}) {
       const state = h("span", { class: "dl-new-state", "aria-live": "polite" });
       fields.set(row.name, input);
       marks.set(row.name, state);
-      cell = h("div", { class: "dl-new" }, input, state);
+      const choose = pickButtons({ kind: "folder", key: `${id}-${n}`, title: `${row.name} 새 경로`, initial: () => input.value.trim() || row.path,
+        onPick: (path) => { input.value = path; verify(row.name); } });
+      cell = h("div", { class: "dl-new" }, input, choose, state);
     }
     return h("tr", null, h("th", { scope: "row" }, row.name),
-      labelled("등록된 경로", h("span", { class: "mono dl-path-text", lang: "en", translate: "no" }, pieces(row.path))),
+      labelled("등록된 경로", h("span", { class: "mono dl-path-text", lang: "en", translate: "no", title: displayText(row.path) },
+        pieces(displayText(row.path)))),
       labelled("상태", row.exists ? "있음" : "폴더 없음"), labelled("새 경로", cell));
   }
 
@@ -1065,6 +1092,8 @@ export function repointDialog(base, { done = () => {} } = {}) {
     fill(loaded,
       h("div", { class: "field" }, h("label", { for: `${id}-old` }, "앞부분 한꺼번에 바꾸기"),
         h("div", { class: "dl-inline dl-prefix" }, old, h("span", { class: "dl-arrow", "aria-hidden": "true" }, "→"), now,
+          pickButtons({ kind: "folder", key: `${id}-new`, title: "새 앞부분", initial: () => now.value.trim(),
+            onPick: (path) => { now.value = path; } }),
           btn("적용", applyPrefix, { kind: "small", attrs: { "data-key": `${id}-apply` } })),
         h("p", { class: "help" }, PREFIX_HELP)),
       h("div", { class: "dl-map-wrap" }, h("table", { class: "dl-map" },

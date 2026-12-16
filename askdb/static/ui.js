@@ -548,6 +548,9 @@ export function dataTable(result, { label, first, key, footer = true, card = tru
 const root = () => document.documentElement;
 const inAppMode = () => root().getAttribute("data-mode") === "app";
 
+// The app object for modules that app.js does not set up itself (picker.js reads the status through it).
+export const currentApp = () => app;
+
 export function setApp(given) {
   app = given;
   document.getElementById("tip")?.setAttribute("role", "tooltip");

@@ -152,7 +152,10 @@ def test_pictures_reach_the_api_once_and_are_kept_with_the_chat(api, workspace):
         cid = new_chat(c)
         assert ask(c, cid, "글만").status_code == 202
         answered(c, cid)
-        assert api[-1]["messages"][0] == {"role": "user", "content": "글만"}  # text alone: as it always was
+        sent = api[-1]["messages"][0]
+        # Text alone: the words, after the data's map a chat question carries (schema_digest).
+        assert sent["role"] == "user" and sent["content"].startswith("[데이터 구조]")
+        assert sent["content"].endswith("\n\n질문: 글만")
 
         two = png(shade=200)
         assert ask(c, cid, "이 화면 뭐야?", [b64(SHOT), b64(two)]).status_code == 202
@@ -160,7 +163,8 @@ def test_pictures_reach_the_api_once_and_are_kept_with_the_chat(api, workspace):
         content = api[-1]["messages"][-1]["content"]
         assert [block["type"] for block in content] == ["image", "image", "text"]
         assert content[0]["source"] == {"type": "base64", "media_type": "image/png", "data": b64(SHOT)}
-        assert content[2]["text"] == agent.picture_note([1, 2]) + "\n\n질문: 이 화면 뭐야?"
+        assert content[2]["text"].startswith("[데이터 구조]")  # the data's map comes first (schema_digest)
+        assert content[2]["text"].endswith("\n\n" + agent.picture_note([1, 2]) + "\n\n질문: 이 화면 뭐야?")
         names = [image["name"] for image in entry["images"]]
         assert entry["images"][0] == {"name": names[0], "type": "image/png", "width": 8, "height": 8,
                                       "bytes": len(SHOT)}
@@ -180,7 +184,7 @@ def test_pictures_reach_the_api_once_and_are_kept_with_the_chat(api, workspace):
         answered(c, cid)
         sent = api[-1]["messages"]
         assert sent[2]["content"] == "이 화면 뭐야?" + chats.SEEN.format(n=2)
-        assert sent[-2]["role"] == "assistant" and sent[-1]["content"] == "그럼 지난달은?"
+        assert sent[-2]["role"] == "assistant" and sent[-1]["content"].endswith("\n\n질문: 그럼 지난달은?")
         assert all(isinstance(m["content"], str) for m in sent[:-1])
 
         exported = c.get(f"{CHATS}/{cid}/export.md").text

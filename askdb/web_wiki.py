@@ -17,7 +17,7 @@ import duckdb
 from anyio import to_thread
 from starlette.routing import Route
 
-from . import (agent, autosync, backends, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs, wiki_history, wiki_links,
+from . import (agent, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs, wiki_history, wiki_links,
                wiki_notes, wiki_ocr, wiki_text)
 from .ingest import redact
 
@@ -218,7 +218,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "sources: 자료를 하나 이상 고르세요.")
         if minutes is not None and (type(minutes) is not int or not 5 <= minutes <= 600):
             raise ctx.ApiError(400, "minutes: 5에서 600 사이의 정수여야 합니다.")
-        _, choice, ai = await ctx.blocking(backends.current)
+        _, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
         plan, scope = await ctx.blocking(planned, project)
         await autosync.yield_to_person(hub)  # an automatic sync gives way
         await past_index(hub)

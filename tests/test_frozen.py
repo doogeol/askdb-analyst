@@ -75,6 +75,7 @@ def test_the_bundle_holds_every_data_folder():
 
 
 def test_the_users_projects_folder(monkeypatch, tmp_path):
+    monkeypatch.delenv("ASKDB_HOME")
     monkeypatch.setattr(osdep, "WINDOWS", True)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert osdep.data_home() == tmp_path / "askdb"

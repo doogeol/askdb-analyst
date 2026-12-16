@@ -83,7 +83,11 @@ def save(data: dict) -> None:
             vault.drop(netconf.REF)
     except vault.VaultError:
         raise ValueError("프록시 비밀번호를 저장하지 못했습니다.") from None
-    backends.save_settings({**settings, "proxy": section})
+    with backends.settings_lock:  # read again: a proof written meanwhile stays
+        fresh, error = backends.load_settings()
+        if error:
+            raise ValueError(error)
+        backends.save_settings({**fresh, "proxy": section})
 
 
 def _get(url: str) -> str:
@@ -127,7 +131,7 @@ def check(data: dict) -> dict:
     except website.Unresolvable as exc:
         message = f"DNS에서 이름을 찾지 못했습니다. {exc}"
     except ssl.SSLCertVerificationError as exc:
-        message = f"인증서를 확인하지 못했습니다 ({exc.verify_message}). 회사가 HTTPS를 검사한다면 회사 인증서가 이 PC에 설치돼 있어야 합니다."
+        message = f"인증서를 확인하지 못했습니다 ({exc.verify_message}). 네트워크가 HTTPS를 검사한다면 조직 인증서가 이 PC에 설치돼 있어야 합니다."
     except (TimeoutError, socket.timeout):
         message = "시간 안에 응답이 없습니다."
     except (OSError, website.http.client.HTTPException) as exc:

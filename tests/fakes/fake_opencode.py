@@ -149,6 +149,38 @@ def wiki_reply(prompt):
             "근거: 매출은 결제 완료(status = paid) 주문 금액의 합이다.\n")
 
 
+SCOUTS = ("SELECT count(*) AS n FROM model.shop__orders", "SELECT min(amount), max(amount) FROM model.shop__orders")
+
+
+async def analyst(session, call, prompt):
+    """FAKE_MODE=analyst: a model that does what the prompt asks, one model turn per step, each turn taking
+    FAKE_TURN seconds (the model's own time). It reads `agents.root` unless the prompt already carries it,
+    scouts twice, runs the final SQL and reports, then writes a closing message as real CLIs do. When
+    `run_sql` takes `more`, the scouting and the final query go in one call. Each turn is logged."""
+    turn = float(os.environ.get("FAKE_TURN") or 0)
+    tools = {t.name: t for t in (await session.list_tools()).tools}
+    batch = "more" in (tools["run_sql"].input_schema.get("properties") or {})
+    steps = [] if "[데이터 구조]" in prompt else [("run_sql", {"sql": "SELECT * FROM agents.root ORDER BY ord"})]
+    if batch:
+        steps.append(("run_sql", {"sql": SCOUTS[0], "more": [SCOUTS[1], ROWS]}))
+    else:
+        steps += [("run_sql", {"sql": s}) for s in (*SCOUTS, ROWS)]
+    budget_hit = False
+    for name, args in steps:
+        time.sleep(turn)
+        log(turn=name)
+        if await call(name, **args):
+            budget_hit = True
+            break
+    time.sleep(turn)
+    log(turn="report")
+    await call("report", answer="환불 금액은 350입니다." + (" (한도)" if budget_hit else ""), sql=ROWS,
+               chart={"type": "bar", "title": "금액", "x": "order_id", "y": ["amount"]})
+    time.sleep(turn)  # the closing message after the report
+    log(turn="closing")
+    emit(type="text", part={"type": "text", "text": "끝났습니다."})
+
+
 async def work(prompt):
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -165,6 +197,9 @@ async def work(prompt):
                 reply = await session.call_tool(name, args)
                 return reply.is_error
 
+            if MODE == "analyst" and "SELECT '" not in prompt:
+                await analyst(session, call, prompt)
+                return
             nonce = re.search(r"SELECT '([0-9a-f]+)' AS nonce", prompt)
             sql = f"SELECT '{nonce.group(1)}' AS nonce" if nonce else "SELECT 1"
             if MODE != "wiki":

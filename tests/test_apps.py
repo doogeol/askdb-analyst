@@ -759,7 +759,8 @@ def test_the_trace_hears_when_the_tools_are_listed(shop, tmp_path):
     trace = tmp_path / "trace.jsonl"
     trace.write_text("", encoding="utf-8")
     asyncio.run(mcp_server.build_server(shop, trace, hello=True).list_tools())
-    assert json.loads(trace.read_text(encoding="utf-8")) == {"t": "listed"}
+    heard = json.loads(trace.read_text(encoding="utf-8"))
+    assert heard["t"] == "listed" and set(heard) == {"t", "w"}
     trace.write_text("", encoding="utf-8")
     asyncio.run(mcp_server.build_server(shop, trace).list_tools())
     assert trace.read_text(encoding="utf-8") == ""

@@ -1,10 +1,14 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
 import * as models from "./models.js";
 import { netCard } from "./netsettings.js";
+import { connectionsCard, chatCard } from "./connections.js";
 import { shareCard } from "./sharesettings.js";
+import { accessCard } from "./accesssettings.js";
 import { searchCard } from "./searchsettings.js";
 import { pictureCard, bind as bindPictures } from "./imgread.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
+import { accountCard, settingsBackupCard } from "./account.js";
+import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
   summary, switchControl, toast, viewhead, when } from "./ui.js";
 
@@ -16,13 +20,13 @@ const STATE_WORDS = { wait: "대기", run: "진행 중", ok: "통과", fail: "�
 const CARDS = {
   opencode: "이 컴퓨터의 OpenCode와 그 연결(사내 LLM 등)을 그대로 사용합니다.",
   claude_api: "ANTHROPIC_API_KEY 또는 ant auth login 을 설정한 터미널에서 실행한 경우.",
-  direct: "회사나 직접 마련한 AI 서버의 주소와 API 키를 입력해 연결합니다.",
+  direct: "조직이나 직접 마련한 AI 서버의 주소와 API 키를 입력해 연결합니다.",
 };
-const APP_FINE_PRINT = "askdb는 이 앱의 수정되지 않은 실행 파일을 그대로 실행합니다. 로그인과 요금은 본인 계정에 속합니다. askdb는 이 회사와 제휴 관계가 아닙니다.";
+const APP_FINE_PRINT = "askdb는 이 앱의 수정되지 않은 실행 파일을 그대로 실행합니다. 로그인과 요금은 본인 계정에 속합니다. askdb는 이 앱의 제공사와 제휴 관계가 아닙니다.";
 const appCard = (backend) => `앱으로 연결 · 이 PC에서 본인 계정으로 로그인한 ${backend.label}를 그대로 씁니다.`;
-const HTTP_WARNING = "http는 키와 질문이 암호화되지 않은 채 전송됩니다. 회사 내부망에서만 쓰세요.";
+const HTTP_WARNING = "http는 키와 질문이 암호화되지 않은 채 전송됩니다. 내부망에서만 쓰세요.";
 const MAX_DIRECT_MODELS = 50;
-const consentText = (host) => `질문, 관련 문서 조각, 조회 결과가 ${host} 로 전송됩니다. 이 주소를 운영하는 곳이 데이터를 보관하거나 이용할 수 있습니다. 회사 규정상 보내도 되는 곳인지 확인하세요.`;
+const consentText = (host) => `질문, 관련 문서 조각, 조회 결과가 ${host} 로 전송됩니다. 이 주소를 운영하는 곳이 데이터를 보관하거나 이용할 수 있습니다. 조직 규정상 보내도 되는 곳인지 확인하세요.`;
 
 const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
 const KINDS = { manual: "수동", auto: "자동", upgrade: "버전 변경 전", export: "내보내기" };
@@ -39,24 +43,26 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, network, search, pictures;
+let shares, access, network, search, pictures, accountInfo, prefsBackup, connCards, cardsBox;
 let app, root, ai, answers, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
-  ["answers", "답변", "답에 붙는 근거에 관한 설정입니다."],
+  ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
+  ["answers", "답변", "답 방식, 시간 제한, 근거 표시처럼 답에 관한 설정입니다."],
   ["search", "검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
-  ["network", "네트워크 (프록시)", "회사 프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
+  ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
+  ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
   ["share", "공유", "위키 노트를 이 PC가 여는 링크로 보냅니다. 꺼져 있으면 아무것도 열지 않습니다."],
-  ["screen", "화면", "테마, 화면 모드, 줄 간격, 고급 기능 표시는 이 브라우저에 저장됩니다."],
+  ["screen", "화면", "테마, 화면 모드, 줄 간격, 고급 기능 표시는 이 계정의 설정 폴더(ui.json)에 저장되어 주소나 포트, 창이 바뀌어도 그대로입니다."],
   ["project", "이 프로젝트", ""],
   ["tools", "OpenCode에서 직접 쓰기 (선택)", "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 쓰세요."]];
 const secs = {};
 // The backup card: what the server last said, and what this window is waiting for.
-const noBackups = () => ({ id: null, list: null, run: null, every: null, error: null, withReports: false,
+const noBackups = () => ({ id: null, list: null, run: null, every: null, error: null, withReports: false, withSettings: false,
   made: false, restoring: null, restored: null, folders: 0, info: null, scanText: "", scan: null, scanError: null, scanning: false });
 let backups = noBackups(), watching = null;
 let head = null, headFor = "";
@@ -75,6 +81,12 @@ export function init(given) {
     Object.entries(secs).map(([id, { card }]) => [id, card])));
   secs.backup.el.hidden = true;
   buildMore(secs.more.card);
+  const accessEl = h("div", { class: "card set-card", "data-key": "set-access-card" });
+  secs.share.card.before(accessEl);
+  access = accessCard(app, accessEl);
+  cardsBox = h("div");
+  connCards = connectionsCard(app, cardsBox, { detail: showDetail });
+  chatCard(app, secs.chat.card);
   shares = shareCard(app, secs.share.card);
   network = netCard(app, secs.network.card);
   search = searchCard(app, secs.search.card);
@@ -83,6 +95,10 @@ export function init(given) {
   app.openNetworkSettings = () => open("network");
   app.openShareSettings = () => open("share");
   storage = storageCard(storageEl, () => (app.state.id ? app.base() : null));
+  const accountEl = h("div", { class: "card set-card", "data-key": "acct-card" });
+  secs.storage.el.append(accountEl);
+  accountInfo = accountCard(accountEl);
+  prefsBackup = settingsBackupCard(secs.prefs.card);
   bar = h("div", { class: "set-bar", role: "region", "aria-label": "저장하지 않은 변경" });
   bar.hidden = true;
   index = h("nav", { class: "set-index", "aria-label": "설정 목차" }, SECTIONS.map(([id, title]) =>
@@ -195,7 +211,11 @@ export async function enter() {
   wanted = null;
   requestAnimationFrame(() => { if (id) jump(id); follow(); });
   loadBackups();
+  connCards.load();
   storage.load();
+  access.load();
+  accountInfo.load();
+  prefsBackup.load();
   shares.load();
   network.load();
   search.load();
@@ -249,10 +269,17 @@ const backendOf = (id) => data.backends.find((b) => b.id === id);
 let citeKept = null;
 const savedCite = () => (typeof data.settings.cite === "boolean" ? data.settings.cite : citeKept ?? true);
 const savedFollowups = () => data.settings.followups !== false;
+const MODES = [["fast", "빠른 답"], ["normal", "보통"], ["detailed", "자세히"]];
+const LIMITS = [[null, "없음"], [10, "10분"], [30, "30분"], [60, "1시간"], [120, "2시간"]];
+const savedMode = () => (MODES.some(([id]) => id === data.settings.answer_mode) ? data.settings.answer_mode : "normal");
+const savedCache = () => data.settings.answer_cache === true;
+const savedLimit = () => (typeof data.settings.answer_limit === "number" ? data.settings.answer_limit : null);
+const answerKeys = () => ({ answer_mode: draft.answer_mode, answer_cache: draft.answer_cache, answer_limit: draft.answer_limit });
 
 function ensureDraft() {
   if (draft || !data) return;
-  draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups() };
+  draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
+    answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit() };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
@@ -291,7 +318,8 @@ const directProblem = () => {
 // The connection (backend and model) is what a connection test proves; the evidence choice is not.
 const connectionDirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend)
   || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
-const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups();
+const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
+  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
@@ -362,7 +390,9 @@ function paintAi() {
   if (!slots) {
     slots = { error: h("div"), choices: h("fieldset", { class: "options-list" }), detail: h("div", { class: "stack" }),
       test: h("div"), footer: h("div", { class: "block" }) };
-    fill(ai, slots.error, slots.choices, slots.detail, slots.test, slots.footer);
+    slots.more = h("details", { class: "ai-more", "data-key": "ai-more" }, summary("연결 주소·키·로그인 설정"),
+      h("p", { class: "help" }, "고른 연결을 여기서 바꿔 저장하면 그 연결이 기본 연결로 저장됩니다."), slots.choices, slots.detail, slots.test);
+    fill(ai, slots.error, cardsBox, slots.more, slots.footer);
   }
   fill(slots.error, data.file_error && callout("warn", h("p", null, data.file_error)));
   paintChoices();
@@ -371,6 +401,16 @@ function paintAi() {
   paintTest();
   paintAnswers();
   paintFooter();
+}
+
+// A card's 자세히: the panel of that connection (address, key, login, consent) below the cards.
+function showDetail(id) {
+  if (!data || !slots) return;
+  ensureDraft();
+  draft.backend = id;
+  slots.more.open = true;
+  paintAi();
+  slots.more.scrollIntoView({ block: "nearest" });
 }
 
 function paintChoices() {
@@ -489,8 +529,8 @@ function appDetail(backend) {
       && callout("warn", h("p", { "data-key": "app-reason" }, backend.reason)),
     foundByLine(backend),
     discoveryLines(backend),
-    (backend.managed || []).length > 0 && h("details", null, summary("회사 관리 설정"),
-      h("p", { class: "small" }, "이 PC에는 회사가 넣어 둔 이 앱의 관리 설정이 있습니다. API 키나 다른 연결 경로를 지정하지 않는 경우에만 사용할 수 있습니다."),
+    (backend.managed || []).length > 0 && h("details", null, summary("관리자 설정"),
+      h("p", { class: "small" }, "이 PC에는 관리자가 넣어 둔 이 앱의 관리 설정이 있습니다. API 키나 다른 연결 경로를 지정하지 않는 경우에만 사용할 수 있습니다."),
       backend.managed.map((path) => h("p", { class: "mono small", lang: "en", translate: "no" }, path))),
     binField(backend),
     !backend.found && h("details", null, summary(`${backend.label} 설치 방법`),
@@ -512,7 +552,7 @@ function envBox(backend) {
   const mono = (text) => h("span", { class: "mono", lang: "en", translate: "no" }, text);
   if (env.gone) {
     return h("div", { class: "stack consent", "data-key": "app-env" },
-      h("p", { class: "small" }, "이전에 동의한 회사 환경 변수가 지금은 없습니다. 본인 로그인으로 씁니다."),
+      h("p", { class: "small" }, "이전에 동의한 이 PC의 환경 변수가 지금은 없습니다. 본인 로그인으로 씁니다."),
       h("div", { class: "row" }, btn("동의 기록 지우기", (e) => busy(e.currentTarget, () => sendEnv(id, { revoke: true })),
         { kind: "quiet small", attrs: { "data-key": "app-env-revoke" } })));
   }
@@ -524,12 +564,12 @@ function envBox(backend) {
   ];
   if (env.consented) {
     return h("div", { class: "stack consent", "data-key": "app-env" },
-      h("p", { class: "found-line" }, icon("tick"), "이 PC의 회사 환경 그대로 사용합니다."), ...lines,
+      h("p", { class: "found-line" }, icon("tick"), "이 PC의 환경 그대로 사용합니다."), ...lines,
       h("div", { class: "row" }, btn("동의 철회", (e) => busy(e.currentTarget, () => sendEnv(id, { revoke: true })),
         { kind: "quiet small", attrs: { "data-key": "app-env-revoke" } })));
   }
-  return h("div", { class: "stack consent", role: "group", "aria-label": "회사 환경 변수", "data-key": "app-env" },
-    h("h3", null, "회사 환경 변수가 설정되어 있습니다"),
+  return h("div", { class: "stack consent", role: "group", "aria-label": "이 PC의 환경 변수", "data-key": "app-env" },
+    h("h3", null, "이 PC의 환경 변수가 설정되어 있습니다"),
     env.problem && callout("warn", h("p", null, env.problem)), ...lines,
     h("div", { class: "row" }, btn("이 환경 그대로 사용", (e) => busy(e.currentTarget,
       () => sendEnv(id, { names: env.names, origins: env.origins })), { kind: "small", attrs: { "data-key": "app-env-consent" } })));
@@ -604,7 +644,11 @@ function binField(backend) {
   const id = backend.id;
   const input = h("input", { type: "text", id: "app-bin", value: backend.bin || "", maxlength: "1000", autocomplete: "off",
     spellcheck: "false", placeholder: "C:\\Users\\…\\.local\\bin\\claude.exe", "aria-describedby": "app-bin-help", "data-key": "app-bin" });
-  return h("div", { class: "field" }, h("label", { for: "app-bin" }, "실행 파일 경로"), input,
+  const set = (path) => { input.value = path; };
+  const filters = osInfo().kind === "windows" ? [{ name: "실행 파일", patterns: ["*.exe", "*.cmd"] }] : null;
+  return h("div", { class: "field" }, h("label", { for: "app-bin" }, "실행 파일 경로"),
+    h("div", { class: "dl-inline" }, input,
+      pickButtons({ kind: "file", key: "app-bin", title: "실행 파일 선택", filters, initial: () => input.value.trim(), onPick: set })),
     h("p", { class: "help", id: "app-bin-help" }, `비워 두면 자동으로 찾습니다. 터미널에서 \`where.exe ${backend.command}\` 로 나온 .exe 경로를 넣으면 버전을 확인한 뒤 저장합니다. (${backend.variable} 환경 변수가 있으면 그것이 먼저입니다.)`),
     h("div", { class: "row" },
       btn("확인하고 저장", (e) => busy(e.currentTarget, () => sendBin(id, input.value.trim())), { kind: "small", attrs: { "data-key": "app-bin-save" } }),
@@ -715,7 +759,7 @@ function featureRow(id, feature, state, why) {
   return h("div", { class: "stack" },
     h("p", null, h("b", null, feature.label), " · ", on ? "켜짐" : "꺼짐"),
     h("p", { class: "small muted" }, feature.help),
-    !on && h("label", { class: "check" }, box, h("span", null, "위 내용(본인 한도 차감, 회사 약관 적용)을 확인했고 이 기능에 동의합니다.")),
+    !on && h("label", { class: "check" }, box, h("span", null, "위 내용(본인 한도 차감, 서비스 약관 적용)을 확인했고 이 기능에 동의합니다.")),
     h("div", { class: "row" }, switchOn));
 }
 
@@ -777,7 +821,15 @@ function paintAnswers() {
   if (!data || !draft) return;
   const active = document.activeElement;
   // the switch repaints itself
-  if (answers.contains(active) && ["cite", "followups"].includes(active.getAttribute("data-key"))) return;
+  if (answers.contains(active) && ["cite", "followups", "answer-cache", "answer-mode", "answer-limit"].includes(active.getAttribute("data-key"))) return;
+  const modeSelect = h("select", { id: "answer-mode", "data-key": "answer-mode", "aria-describedby": "answer-mode-help",
+    onchange: (e) => { draft.answer_mode = e.target.value; saveError = null; paintFooter(); } },
+  MODES.map(([id, label]) => h("option", { value: id }, label)));
+  modeSelect.value = draft.answer_mode;
+  const limitSelect = h("select", { id: "answer-limit", "data-key": "answer-limit", "aria-describedby": "answer-limit-help",
+    onchange: (e) => { draft.answer_limit = e.target.value ? Number(e.target.value) : null; saveError = null; paintFooter(); } },
+  LIMITS.map(([id, label]) => h("option", { value: id === null ? "" : String(id) }, label)));
+  limitSelect.value = draft.answer_limit === null ? "" : String(draft.answer_limit);
   fill(answers,
     switchControl({ label: "근거 번호 표시", checked: draft.cite, key: "cite", describedby: "cite-help",
       onchange: (next) => { draft.cite = next; saveError = null; paintFooter(); } }),
@@ -786,7 +838,14 @@ function paintAnswers() {
       h("p", { class: "help" }, "켜면 문서 조각에 번호를 붙여 보내고, 답의 문장 옆에 [1] 같은 근거 번호를 표시하도록 요청합니다. 끄면 질문에 붙는 문구가 0.7.0과 같아지며 근거 목록은 계속 보입니다.")),
     switchControl({ label: "후속 질문 제안", checked: draft.followups, key: "followups", describedby: "followups-help",
       onchange: (next) => { draft.followups = next; saveError = null; paintFooter(); } }),
-    h("p", { class: "help", id: "followups-help" }, "마지막 답 아래에 이어서 물어볼 질문을 3개까지 보입니다. 누르면 바로 보냅니다."));
+    h("p", { class: "help", id: "followups-help" }, "마지막 답 아래에 이어서 물어볼 질문을 3개까지 보입니다. 누르면 바로 보냅니다."),
+    h("div", { class: "field" }, h("label", { for: "answer-mode" }, "답 방식 기본값"), modeSelect,
+      h("p", { class: "help", id: "answer-mode-help" }, "빠른 답은 추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 자세히는 충분히 탐색하고 길게 설명합니다. 대화마다 따로 고를 수도 있습니다.")),
+    switchControl({ label: "같은 질문 다시 보기", checked: draft.answer_cache, key: "answer-cache", describedby: "answer-cache-help",
+      onchange: (next) => { draft.answer_cache = next; saveError = null; paintFooter(); } }),
+    h("p", { class: "help", id: "answer-cache-help" }, "같은 프로젝트에서 10분 안에 똑같은 질문을 하고 자료가 그대로면 이전 답을 바로 보여 줍니다. 꺼 두면 늘 새로 답합니다."),
+    h("div", { class: "field" }, h("label", { for: "answer-limit" }, "시간 제한"), limitSelect,
+      h("p", { class: "help", id: "answer-limit-help" }, "없음이면 답이 올 때까지 기다립니다. 언제든 중지할 수 있습니다.")));
 }
 
 // --- the direct connection: address, key, models ------------------------------------------------
@@ -852,8 +911,8 @@ function directForm() {
       modelsReport?.error && h("p", { class: "error", role: "alert" }, modelsReport.error),
       modelsReport?.note && h("p", { class: "help", role: "status" }, modelsReport.note)),
     h("div", { class: "field" }, h("label", { for: "direct-model" }, "기본 모델"), defaults),
-    text("ca_file", "CA 파일 경로 (선택)", { attrs: { placeholder: "~/certs/company-ca.pem" } },
-      "회사 인증서로 서명된 서버일 때 .pem 파일의 전체 경로를 적습니다."),
+    caField(text("ca_file", "CA 파일 경로 (선택)", { attrs: { placeholder: "~/certs/company-ca.pem" } },
+      "조직 인증서로 서명된 서버일 때 [파일 선택…]으로 .pem 파일을 고르거나 전체 경로를 적습니다.")),
     h("div", { class: "field" },
       switchControl({ label: "내부망 http 허용", checked: d.allow_http, key: "direct-http", describedby: "direct-http-warning",
         onchange: (next) => { d.allow_http = next; paintAi(); } }),
@@ -862,6 +921,17 @@ function directForm() {
       switchControl({ label: "추론 강도 단계 보내기 (서버가 지원할 때만)", checked: d.effort, key: "direct-effort",
         describedby: "direct-effort-help", onchange: (next) => { d.effort = next; after(); } }),
       h("p", { class: "help", id: "direct-effort-help" }, "켜면 질문 입력창에서 추론 강도를 고를 수 있습니다. 서버가 모르는 항목이면 오류가 날 수 있으니 끄고 쓰세요.")));
+}
+
+// The CA file box with its 파일 선택… (the chosen path goes through the box's own input event, like typing).
+function caField(field) {
+  const input = field.querySelector("input");
+  const row = h("div", { class: "dl-inline" });
+  input.replaceWith(row);
+  row.append(input, ...pickButtons({ kind: "file", key: "direct-ca_file", title: "CA 파일 선택",
+    filters: [{ name: "인증서", patterns: ["*.pem", "*.crt", "*.cer"] }], initial: () => input.value.trim(),
+    onPick: (path) => { input.value = path; input.dispatchEvent(new Event("input")); } }));
+  return field;
 }
 
 function secretField() {
@@ -1257,7 +1327,7 @@ async function saveDirect() {
       paintAi();
       return false;
     }
-    data = await app.api("/api/settings", "PUT", { backend: "direct", cite: draft.cite, followups: draft.followups });
+    data = await app.api("/api/settings", "PUT", { backend: "direct", cite: draft.cite, followups: draft.followups, ...answerKeys() });
     if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
   } catch (error) {
     saveError = error;
@@ -1281,7 +1351,7 @@ async function save() {
   const model = draft.models[draft.backend].trim() || null;
   try {
     data = await app.api("/api/settings", "PUT",
-      { backend: draft.backend, cite: draft.cite, followups: draft.followups,
+      { backend: draft.backend, cite: draft.cite, followups: draft.followups, ...answerKeys(),
         [draft.backend]: backendOf(draft.backend).app ? { model, effort: draft.efforts[draft.backend] || null } : { model } });
     if (typeof data.settings.cite !== "boolean") citeKept = draft.cite;
   } catch (error) {
@@ -1386,9 +1456,10 @@ function paintProject() {
   const project = app.state.project;
   if (!project) { fill(projectCard, skeleton()); return; }
   const rows = [["프로젝트 폴더", project.root], ["기준 파일", project.overrides_path]].flatMap(([label, value], i) => {
-    const cell = h("dd", { class: "mono", lang: "en", translate: "no" }, value);
+    const cell = h("dd", { class: "mono", lang: "en", translate: "no" }, displayText(value));
     return [h("dt", null, label), cell, h("dd", { class: "act" },
-      btn("복사", () => copyText(value, cell), { kind: "small", glyph: "copy", attrs: { "aria-label": `${label} 복사`, "data-key": `path-${i}` } }))];
+      btn("복사", () => copyText(displayText(value), cell), { kind: "small", glyph: "copy", attrs: { "aria-label": `${label} 복사`, "data-key": `path-${i}` } }),
+      revealButton(value, { select: i === 1, key: `path-${i}-open` }))];
   });
   secs.project.lead.textContent = `${project.id} · 프로젝트 폴더와 기준 파일의 위치입니다.`;
   fill(projectCard, h("dl", { class: "pairs" }, rows),
@@ -1478,8 +1549,11 @@ function holdFocus() {
 async function makeBackup() {
   wantFocus("backup-now");
   try {
-    await app.api(`${app.base()}/backup`, "POST", { with_reports: backups.withReports });
+    const reply = await app.api(`${app.base()}/backup`, "POST", { with_reports: backups.withReports, with_settings: backups.withSettings });
+    if (reply.settings_file) toast(`설정 백업도 만들었습니다: ${reply.settings_file}`);
+    if (reply.settings_error) toast(reply.settings_error);
     backups.made = true;
+    if (backups.withSettings) prefsBackup.load();
     await loadBackups();
   } catch (error) {
     app.fail(error);
@@ -1529,7 +1603,9 @@ function exportDialog() {
     title: "다른 PC로 내보내기",
     body: h("div", { class: "stack" },
       h("div", { class: "stack" }, boxes.map(([, box, text]) => h("label", { class: "check" }, box, h("span", null, text)))),
-      h("div", { class: "field" }, h("label", { for: "export-folder" }, "내보낼 폴더"), input),
+      h("div", { class: "field" }, h("label", { for: "export-folder" }, "내보낼 폴더"),
+        h("div", { class: "dl-inline" }, input, pickButtons({ kind: "folder", key: "export-folder", title: "내보낼 폴더",
+          initial: () => input.value.trim(), onPick: (path) => { input.value = path; } }))),
       EXPORT_NOT_IN.map((text) => h("p", { class: "help" }, text)),
       result),
     footer: [btn("닫기", () => dialog.close()), go],
@@ -1550,10 +1626,11 @@ function exportDialog() {
         if (state.running) return;
         if (state.error) throw new Error(`내보내지 못했습니다. ${state.error}`);
         if (!state.export) throw new Error("내보낸 파일을 확인하지 못했습니다. 백업 목록을 확인하세요.");
-        const { file, folder, bytes: size } = state.export;
-        const sep = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
+        const { file, bytes: size } = state.export;
+        const folder = displayText(state.export.folder), sep = osInfo().sep;
         fill(result, h("p", null, `내보냈습니다: ${folder}${sep}${file} (${bytes(size ?? 0)})`),
-          h("div", { class: "row" }, copyButton(folder, null, "export-copy", "폴더 경로 복사")));
+          h("div", { class: "row" }, copyButton(folder, null, "export-copy", "폴더 경로 복사"),
+            revealButton(displayText(`${folder}${sep}${file}`), { select: true, key: "export-open" })));
         loadBackups();
       } catch (error) {
         fill(result);
@@ -1677,7 +1754,7 @@ function folderDialog(info) {
   const dialog = openDialog({
     title: "백업 폴더 바꾸기",
     body: h("div", { class: "stack" },
-      h("p", { class: "help" }, notMoved(backups.list?.backups.length ?? 0), h("span", { class: "mono", lang: "en", translate: "no" }, info.folder)),
+      h("p", { class: "help" }, notMoved(backups.list?.backups.length ?? 0), h("span", { class: "mono", lang: "en", translate: "no" }, displayText(info.folder))),
       field.node),
     footer: [btn("취소", () => dialog.close()), yes],
     onSubmit: () => busy(yes, async () => {
@@ -1775,10 +1852,12 @@ function scanBlock(list) {
     h("h3", null, "다른 폴더의 백업에서 복원"),
     h("div", { class: "field" }, h("label", { for: "backup-scan" }, "백업 파일이 있는 폴더"),
       h("div", { class: "dl-inline" }, input,
+        pickButtons({ kind: "folder", key: "backup-scan", title: "백업 파일이 있는 폴더", initial: () => backups.scanText,
+          onPick: (path) => { backups.scanText = path; scanFolder(path); } }),
         btn("찾기", () => scanFolder(), { attrs: { disabled: backups.scanning, "data-key": "backup-scan-go" } }))),
     backups.scanning && h("p", { class: "help", role: "status" }, "찾는 중…"),
     backups.scanError && callout("crit", h("p", { class: "message" }, backups.scanError.message)),
-    scan && h("p", { class: "dl-meta" }, h("span", { class: "mono", lang: "en", translate: "no" }, scan.folder)),
+    scan && h("p", { class: "dl-meta" }, pathText(scan.folder, { key: "backup-scan-folder", reveal: "folder" })),
     scan && (scan.backups.length
       ? backupList(scan.backups, { place: scan.place, restoreRunning: !!list.restore.running, checking: scan.checking || [] })
       : h("p", { class: "help", role: "status" }, NO_BACKUPS_HERE)));
@@ -1807,7 +1886,11 @@ function paintBackups() {
       h("label", { class: "check" },
         h("input", { type: "checkbox", checked: backups.withReports, "data-key": "backup-reports",
           onchange: (e) => { backups.withReports = e.target.checked; } }),
-        h("span", null, "리포트 파일 포함"))),
+        h("span", null, "리포트 파일 포함")),
+      h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: backups.withSettings, "data-key": "backup-settings",
+          onchange: (e) => { backups.withSettings = e.target.checked; } }),
+        h("span", null, "설정 포함 (따로 한 파일, API 키 제외)"))),
     h("div", { class: "row" },
       btn("다른 PC로 내보내기…", () => exportDialog(), { attrs: { "data-key": "backup-export" } })),
     run.running && h("p", { class: "help", role: "status" }, "백업하는 중입니다…"),

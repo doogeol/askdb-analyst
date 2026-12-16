@@ -16,6 +16,9 @@ import * as evals from "./evals.js";
 import * as storage from "./data.js";
 import * as dash from "./board.js";
 import * as jobs from "./jobs.js";
+import * as uiprefs from "./uiprefs.js";
+import * as account from "./account.js";
+import * as picker from "./picker.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
@@ -126,8 +129,21 @@ function setPref(name, value) {
   try {
     localStorage.setItem(UI_KEY, JSON.stringify(remembered));
   } catch {
-    // Storage is unavailable or full: the choice lasts until the page is closed.
+    // Storage is unavailable or full: the server's copy (ui.json) still keeps it.
   }
+  uiprefs.changed(allPrefs);
+}
+
+// Everything the page keeps, as the server stores it (ui.json in the account folder; askdb/account.py).
+const allPrefs = () => ({ [MODE_KEY]: mode, [THEME_KEY]: theme, [UI_KEY]: readPrefs() });
+
+// The server's preferences, read once at start, become the page's: the browser's cache was written
+// by `uiprefs.sync`, and `remembered` holds them where the browser keeps nothing.
+function takePrefs(prefs) {
+  if (!isMap(prefs)) return;
+  remembered = isMap(prefs[UI_KEY]) ? prefs[UI_KEY] : {};
+  mode = prefs[MODE_KEY] === "app" || prefs[MODE_KEY] === "desktop" ? prefs[MODE_KEY] : null;
+  theme = prefs[THEME_KEY] === "light" || prefs[THEME_KEY] === "dark" ? prefs[THEME_KEY] : null;
 }
 
 function shrink(all) {
@@ -210,7 +226,7 @@ async function api(path, method = "GET", body, { keepalive = false } = {}) {
   }
   if (!response.ok) {
     throw Object.assign(new Error(reply.error || `HTTP ${response.status}`),
-      { status: response.status, code: reply.code, snippet: reply.snippet });
+      { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal });
   }
   return reply;
 }
@@ -738,6 +754,16 @@ function tabKey(e) {
 // --- banner -------------------------------------------------------------------------------------
 
 let failure = null;
+let legacy = null;  // settings or projects an earlier askdb left elsewhere (/api/data/legacy), offered until chosen
+
+async function lookForLegacy() {
+  try {
+    legacy = await api("/api/data/legacy");
+  } catch {
+    legacy = null;
+  }
+  paintBanner();
+}
 
 // An error with no better place: shown above the current view until dismissed or the view changes.
 function fail(error) {
@@ -762,6 +788,7 @@ function paintBanner() {
     }),
     newer && callout("warn", h("p", { class: "message" }, "이 프로젝트는 더 새 askdb로 만들었습니다. 이 버전에서 쓰면 "
       + `새 기능의 정보가 빠질 수 있습니다. 백업은 ${newer.folder}에 있습니다.`)),
+    legacy?.offer && state.view !== "settings" && account.legacyCallout(legacy, (next) => { legacy = next; paintBanner(); }),
     stale && callout("warn", h("p", null, "바뀐 자료나 기준이 아직 반영되지 않았습니다."), {
       action: btn("지금 동기화", (e) => busy(e.currentTarget, async () => { go("sources"); await sources.start(); })
         .catch(fail), { kind: "small", attrs: { "data-key": "banner-sync" } }),
@@ -1548,10 +1575,12 @@ function restoreBlock() {
     return h("div", { class: "field" },
       h("label", { for: "welcome-scan" }, "다른 폴더의 백업에서 복원"),
       h("div", { class: "dl-inline" }, input,
+        picker.pickButtons({ kind: "folder", key: "welcome-scan", title: "백업 파일이 있는 폴더", initial: () => scanText,
+          onPick: (path) => { scanText = path; lookIn(path); } }),
         btn("찾기", () => lookIn(scanText), { attrs: { disabled: scanning, "data-key": "welcome-scan-go" } })),
       scanning && h("p", { class: "help", role: "status" }, "찾는 중…"),
       scanError && callout("crit", h("p", { class: "message" }, scanError.message)),
-      scan && h("p", { class: "mono", lang: "en", translate: "no" }, scan.folder),
+      scan && h("p", null, picker.pathText(scan.folder, { key: "welcome-scan-folder", reveal: "folder" })),
       scan && (scan.backups.length
         ? h("ul", { class: "restorelist", "aria-label": "찾은 백업 목록", "data-scroll": "restore-scan" },
           scan.backups.map((item) => row(item, scan.place)))
@@ -1563,14 +1592,15 @@ function restoreBlock() {
       fill(content, error ? [errorCallout(error, "백업 목록을 불러오지 못했습니다."), again("다시 보기")] : skeleton());
       return;
     }
-    const folder = h("span", { class: "mono", lang: "en", translate: "no" }, list.folder);
+    const folder = h("span", { class: "mono", lang: "en", translate: "no" }, picker.displayText(list.folder));
     if (!autoOpened && list.backups.length) { block.open = true; autoOpened = true; }
     fill(content,
       h("p", { class: "help" }, "백업 zip 파일을 아래 폴더에 두면 여기에서 새 프로젝트로 복원할 수 있습니다. "
         + "파일 이름은 만든 그대로 두세요."),
       h("div", { class: "folderline" }, folder,
-        btn("복사", () => copyText(list.folder, folder), { kind: "small", glyph: "copy",
-          attrs: { "aria-label": "백업 폴더 복사", "data-key": "welcome-folder" } })),
+        btn("복사", () => copyText(picker.displayText(list.folder), folder), { kind: "small", glyph: "copy",
+          attrs: { "aria-label": "백업 폴더 복사", "data-key": "welcome-folder" } }),
+        picker.revealButton(list.folder, { key: "welcome-folder-open" })),
       list.restore.running && h("p", { class: "help", role: "status" }, `${list.restore.name} 으로 복원하는 중입니다…`),
       list.restore.error && callout("crit", h("p", { class: "message" }, `복원하지 못했습니다. ${list.restore.error}`)),
       error && errorCallout(error),
@@ -1739,8 +1769,9 @@ function chooseMode(value) {
     if (mode) localStorage.setItem(MODE_KEY, mode);
     else localStorage.removeItem(MODE_KEY);
   } catch {
-    // Storage is unavailable: the choice lasts until the page is closed.
+    // Storage is unavailable: the server's copy (ui.json) still keeps it.
   }
+  uiprefs.changed(allPrefs);
   reshape();
   applyMode();  // the radios, also when the shape did not change
   render();
@@ -1754,6 +1785,7 @@ function chooseTheme(value) {
   } catch {
     // As above.
   }
+  uiprefs.changed(allPrefs);
   applyTheme();
 }
 
@@ -1773,6 +1805,8 @@ export const app = {
   FEATURES, tabs: tabApi, isUnseen, markSeen, askNew, setBadge, wikiChanged: () => wiki.reloadList(),
   announceJob: (project) => channel?.postMessage({ project, job: true }),
   hashOf: (view, arg = null, id = state.id) => hashOf(id, view, arg),
+  // A filesystem path written the way the server's computer writes it (status.os; picker.js, paths.js).
+  displayPath: (path, { tilde = false } = {}) => picker.displayText(path, { tilde }),
 };
 
 function wire() {
@@ -1841,7 +1875,8 @@ function wire() {
 
 async function start() {
   setApp(app);
-  const gate = await storage.fetchStatus().catch(() => null);
+  const [gate, prefs] = await Promise.all([storage.fetchStatus().catch(() => null), uiprefs.sync()]);
+  takePrefs(prefs);
   if (gate?.data?.setup) {  // no usable workspace: nothing else of the page works
     state.status = gate;
     storage.setupScreen(gate);
@@ -1855,6 +1890,7 @@ async function start() {
   buildSlots();
   for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
   jobs.init(app);  // the 작업 chip of every page
+  account.init(app);  // the offer of an earlier askdb's places, the account folder, the settings backup
   resetProject();
   advancedDrawn = advanced();
   stowAdvanced();
@@ -1868,6 +1904,7 @@ async function start() {
   } catch (error) {
     fail(error);
   }
+  lookForLegacy();
 }
 
 start();

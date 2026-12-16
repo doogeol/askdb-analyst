@@ -464,7 +464,7 @@ def test_register_through_the_api_with_size_and_estimate(tmp_path):
 
 def test_the_screen_registers_and_shows_a_data_file():
     js = (Path(mail.__file__).parent / "static" / "sources.js").read_text(encoding="utf-8")
-    assert "/sources/mailbox-check" in js and "폴더 또는 Outlook 데이터 파일 경로" in js
+    assert "/sources/mailbox-check" in js and "폴더 또는 Outlook 데이터 파일" in js and "[파일 선택…]" in js
     assert 'now.unit === "folder"' in js and "건 새로" in js  # 폴더 n/m · 메일 x건 새로
     for word in ("폴더 ", "메일 ", "새로 ", "삭제 ", "마지막 동기화 "):
         assert f"`{word}$" in js, word

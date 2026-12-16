@@ -24,6 +24,7 @@ import * as upload from "./upload.js";
 import * as pictures from "./pictures.js";
 import * as evals from "./evals.js";
 import * as models from "./models.js";
+import * as connections from "./connections.js";
 
 // A code block scrolls and takes the keyboard focus: it is a named region (the name says what is in it).
 const codeBlock = (text, options = {}) => {
@@ -65,7 +66,7 @@ const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준�
 let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
-let scopeButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
+let onceButton, scopeButton, modeButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
 let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
 let pending = null, ticking = null;
@@ -110,6 +111,11 @@ export function init(given) {
     "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") scopeDialog().catch(app.fail); } },
   icon("src"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "범위: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
+  // The answer mode chip: 빠른 답 / 보통 / 자세히, remembered per conversation (a menu like the other chips).
+  modeButton = h("button", { type: "button", class: "btn quiet small cbtn mode-pick", "data-key": "answer-mode",
+    "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") modeMenu(e.currentTarget); } },
+  icon("gauge"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "답: "), h("span", { class: "cb-val" })),
+  icon("chev-down", "chev"));
   input = h("textarea", { id: "question", rows: "1", maxlength: "4000", "aria-label": "질문", enterkeyhint: "send",
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
@@ -153,8 +159,16 @@ export function init(given) {
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
   composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
-  models.row.prepend(clip, photo, scopeButton);
-  models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), send);
+  models.row.prepend(clip, photo, scopeButton, modeButton);
+  onceButton = btn(null, () => {
+    if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
+    openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
+      const once = await connections.chooseOnce(app, { current: choiceOf().connection });
+      if (once) submit(undefined, once);
+    } }]);
+  }, { kind: "quiet iconbtn small", glyph: "swap", menu: true, attrs: { "data-key": "once-menu", hidden: true,
+    "aria-label": "이 질문만 다른 연결로…", "data-tip": "이 질문만 다른 연결로…" } });
+  models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), onceButton, send);
   root.append(head, thread, composer);
   dropTarget();
   // Also with the focus elsewhere on this view: a screenshot is pasted "into the chat".
@@ -507,17 +521,17 @@ function paintScope() {
 // What the tab holds for a conversation not yet made, or one whose choice was not stored yet.
 const chosenInTab = (cid) => {
   const tab = peek(cid);
-  return tab && ("model" in tab || "effort" in tab) ? tab : null;
+  return tab && ("model" in tab || "effort" in tab || "connection" in tab) ? tab : null;
 };
 
 const chosenModel = () => choiceOf().model || "";
 
 function choiceOf() {
   const { cid, deleted } = app.state;
-  if (!cid || deleted) return { model: null, effort: null };
+  if (!cid || deleted) return { connection: null, model: null, effort: null };
   const tab = chosenInTab(cid);
   const from = tab || (isReal(cid) ? node() : null);
-  return { model: from?.model ?? null, effort: from?.effort ?? null };
+  return { connection: from?.connection ?? null, model: from?.model ?? null, effort: from?.effort ?? null };
 }
 
 // A conversation not yet made keeps the choice in its tab; the question stores it first (see submit).
@@ -526,15 +540,70 @@ async function chooseModel(change) {
   const { cid } = app.state;
   const tab = chosenInTab(cid) || (cid === "new" ? app.tabs.cache(cid) : null);
   if (tab) {
+    if ("connection" in change) tab.connection = change.connection;
     if ("model" in change) {
       tab.model = change.model;
       tab.effort = null;  // a new model drops the level (the server does the same)
     }
     if ("effort" in change) tab.effort = change.effort;
-    if (cid === "new" && !tab.model && !tab.effort) { delete tab.model; delete tab.effort; }
+    if (cid === "new" && !tab.model && !tab.effort && !tab.connection) { delete tab.model; delete tab.effort; delete tab.connection; }
     return;
   }
   await app.mutateChats(() => app.api(url(cid), "PATCH", change));
+}
+
+// --- the answer mode of a conversation -------------------------------------------------------------
+
+const MODES = [
+  ["fast", "빠른 답", "추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
+  ["normal", "보통", "기본값"],
+  ["detailed", "자세히", "지금까지처럼 충분히 탐색하고 길게 설명합니다."],
+];
+const modeName = (id) => MODES.find(([key]) => key === id)?.[1];
+
+// null: the conversation follows the default of the settings. A conversation not yet made keeps it in its tab.
+function modeOf(cid) {
+  const tab = peek(cid);
+  if (tab && "mode" in tab) return tab.mode;
+  return (isReal(cid) ? node() : null)?.answer_mode ?? null;
+}
+
+function paintMode() {
+  const { cid, deleted } = app.state;
+  if (!cid || deleted) return false;
+  const mode = modeOf(cid);
+  const text = modeName(mode) || "기본";
+  const span = modeButton.querySelector(".cb-val");
+  if (span.textContent !== text) span.textContent = text;
+  modeButton.classList.toggle("narrowed", mode === "fast" || mode === "detailed");
+  const why = runningItem() ? "답변 중에는 바꿀 수 없습니다" : "";
+  if (why) modeButton.setAttribute("aria-disabled", "true");
+  else modeButton.removeAttribute("aria-disabled");
+  const label = `답 방식: ${modeName(mode) || "설정의 기본값"}`;
+  modeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  modeButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
+  return true;
+}
+
+async function chooseMode(mode) {
+  const { cid } = app.state;
+  if (cid === "new") {
+    const tab = app.tabs.cache(cid);
+    if (mode === null) delete tab.mode; else tab.mode = mode;
+    paint();
+    return;
+  }
+  await patch(cid, { answer_mode: mode });
+}
+
+function modeMenu(anchor) {
+  const now = modeOf(app.state.cid);
+  openMenu(anchor, [
+    ...MODES.map(([id, label, sub]) => ({ label, sub, radio: true, checked: now === id, key: `mode-${id}`,
+      onSelect: () => chooseMode(id) })),
+    "sep",
+    { label: "설정의 기본값 따르기", radio: true, checked: now === null, key: "mode-default", onSelect: () => chooseMode(null) },
+  ]);
 }
 
 async function scopeDialog() {
@@ -1174,15 +1243,19 @@ function turnFacts(entry, before) {
   const stopped = entry.error === STOPPED;
   const changed = !!before?.model && !!entry.model && (before.model !== entry.model || before.effort !== entry.effort);
   // Each fact is one unbroken piece (the stylesheet puts the dot after it): the line may wrap between facts, never inside one.
-  const who = [entry.backend, h("span", { class: changed ? "fact-changed" : null }, [entry.model, effortFact(entry)].filter(Boolean)
-    .flatMap((part, i) => (i ? [" · ", part] : [part])))].filter((part) => part && (typeof part === "string" || part.textContent))
+  const said = connections.answeredBy(entry);  // 답한 연결: <label> · <model>; an old entry has none
+  const who = [said ? h("span", { class: "fact-conn" }, said) : entry.backend,
+    h("span", { class: changed ? "fact-changed" : null }, [said ? null : entry.model, effortFact(entry)].filter(Boolean)
+      .flatMap((part, i) => (i ? [" · ", part] : [part])))].filter((part) => part && (typeof part === "string" || part.textContent))
     .flatMap((part, i) => (i ? [" · ", part] : [part]));
   const note = entry.sync_note;
   const pages = basisView.livePages(entry);
+  const tag = entry.answer_mode === "fast" ? "빠른 답" : entry.answer_mode === "detailed" ? "자세히" : null;
   const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
-    : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [],
+    : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
   [`쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
-    [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))], who];
+    [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))],
+    [connections.switchedFrom(entry)], who];
   return parts.filter((part) => part.length && part[0]).map((part) => h("span", { class: "fact" }, part));
 }
 
@@ -1195,6 +1268,15 @@ function redrawOffer(entry) {
     glyph: "diagram", action: btn("다이어그램으로 다시 그리기", () => submit(REDRAW),
       { kind: "small", attrs: { "data-key": `${entry.id}-redraw` } }),
   });
+}
+
+// Why the answer is short or old: the program stopped at its step limit, or an earlier answer is shown again.
+function answerNotes(entry) {
+  const again = entry.reused;
+  const notes = [];
+  if (again?.text) notes.push(callout("info", h("p", { class: "message" }, `${again.text}${again.at ? ` (${app.when(again.at)})` : ""}`)));
+  if (entry.budget?.text) notes.push(callout("warn", h("p", { class: "message" }, entry.budget.text)));
+  return notes;
 }
 
 function entryNode(cid, entry, turn, before) {
@@ -1217,6 +1299,7 @@ function entryNode(cid, entry, turn, before) {
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))),
     entry.text && h("div", { class: "md" }, renderText(entry.text, context(cid, entry))),
     redrawOffer(entry),
+    answerNotes(entry),
     wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
     app.FEATURES.show && showView.rest(cid, entry),
     entry.clarification && callout("info", h("p", { class: "message" }, entry.clarification), {
@@ -1407,6 +1490,7 @@ function workingPending(item) {
   const details = app.advanced() && h("details", null, summary("실행한 쿼리 보기"), queries);
   const box = h("div", { class: "steps-queries", hidden: true }, count, details);
   const time = h("p", { class: "steps-time" });
+  const conn = h("p", { class: "steps-conn", hidden: true });
   const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
     h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
   const waited = h("span", null);
@@ -1414,14 +1498,17 @@ function workingPending(item) {
   const bar = h("progress", { max: "100", value: "0", "aria-label": "예상 시간 대비 진행", hidden: true });
   const live = h("p", { class: "sr", "aria-live": "polite" });
   const elapsed = h("span", { class: "steps-clock" });
+  const beat = h("p", { class: "steps-beat" });
+  const draftText = h("div", { class: "md" });
+  const draft = h("div", { class: "steps-draft", hidden: true }, h("p", { class: "steps-draft-label" }, "답을 정리하는 중"), draftText);
   fill(pendingBox, pendingEntry(item,
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
         h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
-      list, box, bar, time, over, quiet,
+      list, box, bar, time, conn, beat, over, quiet, draft,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
-  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, over, quiet, waited, bar, live,
-    elapsed };
+  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
+    elapsed, beat, draft, draftText, shownDraft: "" };
 }
 
 function paintPending() {
@@ -1443,6 +1530,14 @@ function paintPending() {
     pending.box.hidden = !queries.length;
     pending.count.textContent = `조회 ${num(queries.length)}개 실행`;
     fill(pending.queries, app.advanced() && queries.map((q, i) => codeBlock(q, { lang: "sql", key: `${item.id}-live-${i}` })));
+  }
+  if (!pending.queued) {
+    const text = typeof item.draft === "string" ? item.draft : "";
+    if (pending.shownDraft !== text) {
+      pending.shownDraft = text;
+      pending.draft.hidden = !text;
+      fill(pending.draftText, text && renderText(text, context(app.state.cid, { id: item.id })));
+    }
   }
   tickPending();
   if (root.hidden) return;
@@ -1478,13 +1573,18 @@ function tickPending() {
   if (!pending) return;
   const { item, live } = pending;
   if (pending.queued) {
-    const text = `대기 중${item.ahead > 0 ? ` · 앞에 ${num(item.ahead)}개` : ""}`;
+    const since = item.queued_at ? Math.max(0, (Date.now() - Date.parse(item.queued_at)) / 1000) : null;
+    const where = item.position > 0 ? connections.queueText(item) : `대기 중${item.ahead > 0 ? ` · 앞에 ${num(item.ahead)}개` : ""}`;
+    const text = `${where}${since !== null ? ` · 대기 ${clock(since)}` : ""}`;
     if (pending.wait.textContent !== text) pending.wait.textContent = text;
     if (live.textContent !== text) live.textContent = text;
     return;
   }
   const { list, time, bar, over: overLine, elapsed: clockNode } = pending;
   const now = Date.now();
+  const where = connections.queueText(item);  // 시작 중 · the connection it goes to
+  if (pending.conn.textContent !== where) pending.conn.textContent = where;
+  pending.conn.hidden = !where;
   fill(list, phaseRows(item, now));
   const started = item.started_at ? Date.parse(item.started_at) : null;
   const elapsed = started ? Math.max(0, (now - started) / 1000) : 0;
@@ -1498,6 +1598,9 @@ function tickPending() {
   }
   time.textContent = lines.join("\n");
   clockNode.textContent = started ? clock(elapsed) : "";
+  const last = item.last_activity ? Date.parse(item.last_activity) : null;
+  pending.beat.hidden = !last;
+  if (last) pending.beat.textContent = `마지막 활동 ${seconds(Math.max(0, Math.floor((now - last) / 1000)))} 전`;
   overLine.hidden = !over;
   // Nothing ends a question by itself: after a long quiet step, say what it waits for and how to stop.
   const since = item.phases?.length ? (now - Date.parse(item.phases[item.phases.length - 1][1])) / 1000 : 0;
@@ -1739,7 +1842,10 @@ function paintComposer() {
     fill(why,
       reason === "gone" && callout("warn", h("p", null, "이 대화는 다른 창에서 삭제됐습니다."),
         { action: btn("새 대화", () => app.newChat(), { kind: "small", attrs: { "data-key": "gone-new" } }) }),
-      composerError && callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" }),
+      composerError && (composerError.code === "connection_unavailable" && composerError.refusal
+        ? connections.refusalNotice(composerError, { settings: () => app.go("settings"),
+          again: (once) => { composerError = null; submit(undefined, once); } })
+        : callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" })),
       waiting && waitNote(running, project.warehouse.exists),
       !waiting && reason !== "gone" && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
@@ -1760,6 +1866,8 @@ function paintComposer() {
   clip.hidden = !app.FEATURES.attach;
   photo.hidden = reason === "gone";
   scopeButton.hidden = !paintScope();
+  modeButton.hidden = scopeButton.hidden || !paintMode();
+  onceButton.hidden = !connections.multi() || answering || reason === "gone";
   if (!answering && escArmed) disarmEsc();
   input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists));
   const held = holding();
@@ -2264,7 +2372,7 @@ function dropTarget() {
 }
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
-async function submit(given) {
+async function submit(given, once = null) {
   const own = given === undefined;
   const question = (own ? input.value : given).trim();
   const { state } = app;
@@ -2279,6 +2387,8 @@ async function submit(given) {
   if (shown.length) body.images = shown.map((i) => i.data);
   if (attached) body.diff = attached.id;
   if (paths.length) body.attachments = paths;
+  if (from === "new" && tab.mode) body.mode = tab.mode;  // chosen before the conversation existed
+  if (once) Object.assign(body, once);  // 이 질문만 다른 연결로: {connection, model}, for this one question
   let cid = from, failed = null;
   working.add(from);
   composerError = null;
@@ -2301,13 +2411,14 @@ async function submit(given) {
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
       if (tab.scope === scope) delete tab.scope;
     }
-    const picked = chosenInTab(cid) === tab ? { model: tab.model, effort: tab.effort } : null;
+    const picked = chosenInTab(cid) === tab ? { connection: tab.connection, model: tab.model, effort: tab.effort } : null;
     if (picked) {  // chosen before the conversation existed (or refused earlier): stored before the question goes
       const change = Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined));
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));
-      if (tab.model === picked.model && tab.effort === picked.effort) { delete tab.model; delete tab.effort; }
+      if (tab.model === picked.model && tab.effort === picked.effort && tab.connection === picked.connection) { delete tab.model; delete tab.effort; delete tab.connection; }
     }
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
+    if (body.mode && tab.mode === body.mode) delete tab.mode;  // the conversation holds it from now on
     if (paths.length) tab.sent = { id: made.id, paths };  // the running item does not say them
   } catch (error) {
     failed = error;
@@ -2324,6 +2435,7 @@ async function submit(given) {
     if (paths.length && pending?.id === tab.sent?.id) endPending();  // drawn again with its files
   } else if (state.cid === cid || state.cid === from) {
     composerError = failed;
+    whyKey = "";  // the refusal of a connection is drawn again with its buttons
     if (failed.code === "no_images") support = { key: null, value: null };  // ask again what it takes
     await app.loadStatus().catch(() => {});
   } else {

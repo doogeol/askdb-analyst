@@ -22,6 +22,11 @@ if __name__ == "__main__":
     else:
         if len(sys.argv) == 1:  # double-click
             from askdb.desktop import main
+        elif sys.argv[1:2] == ["mcp"]:  # one per question: without the rest of the command line's imports
+            from askdb.mcp_server import main as mcp_main
+
+            mcp_main(sys.argv[2:])
+            sys.exit(0)
         else:
             from askdb.cli import main
         main()

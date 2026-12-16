@@ -38,11 +38,11 @@ LOGGED_OUT = "앱의 로그인이 풀렸습니다. 터미널에서 다시 로그
 NO_CONSENT = "설정 › AI 연결에서 데이터 전송에 동의해야 사용할 수 있습니다."
 POLICY_FILE = "external-apps-off.txt"  # beside the packaged program: its presence switches the feature off
 BOXES = (("own", "이 계정은 내 계정이며 다른 사람과 함께 쓰지 않습니다."),
-         ("company", "회사 데이터를 이 계정으로 보내도 되는지 확인했습니다."),
+         ("company", "내부 데이터를 이 계정으로 보내도 되는지 확인했습니다."),
          ("training", "학습 사용 설정을 확인했습니다."))
 LOGIN_WORDS = {"plan": "개인 요금제 계정", "org": "조직 계정", "api_key": "API 키 로그인", "cloud": "클라우드 계정",
                "none": "로그인 안 됨", "unknown": "로그인 종류를 알 수 없음"}
-PERSONAL_WARNING = "개인 요금제 계정입니다. 회사 데이터 전송이 허용되는지 확인하세요."
+PERSONAL_WARNING = "개인 요금제 계정입니다. 내부 데이터 전송이 허용되는지 확인하세요."
 
 _server = False  # set once by a process that serves people who are not at this PC
 # What the work in this context is for: "click" (a person just asked, on the screen), or one of the wider
@@ -166,7 +166,7 @@ def env_state(adapter) -> dict | None:
     credentials = [name for name in names if CREDENTIAL.fullmatch(name)]
     warnings = []
     if credentials:
-        warnings.append("이 키/토큰으로 요금이 부과되고 회사 정책이 적용됩니다.")
+        warnings.append("이 키/토큰으로 요금이 부과되고 조직 정책이 적용됩니다.")
     for origin in origins:
         if origin.startswith("http://") and not loopback(origin):
             warnings.append(f"{origin} 는 암호화되지 않은 주소(http)입니다. 전송 내용이 네트워크에서 보일 수 있습니다.")
@@ -310,7 +310,7 @@ def consented(adapter, section: dict, login: str) -> bool:
 
 def consent_text(adapter, login: str) -> dict:
     """The box of design §12.3, for this vendor and kind of sign-in."""
-    training = ("조직 계정의 정책이 정합니다. 회사 데이터를 묻기 전에 확인하세요." if login == "org"
+    training = ("조직 계정의 정책이 정합니다. 내부 데이터를 묻기 전에 확인하세요." if login == "org"
                 else adapter.TRAINING)
     paragraphs = [
         ["전송되는 것", "질문, 이 대화의 이전 질문과 답 요약, 관련 문서 조각, 표·열 이름, 그리고 모델이 실행한 "

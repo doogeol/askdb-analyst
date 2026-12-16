@@ -1,0 +1,44 @@
+/* The cards of 설정 › AI 연결 (connections.js), the number of 설정 › 대화, the grouped model list of the composer and the
+   running line. Tokens from app.css; the level is a word in a chip, colour is only the second signal. */
+.cx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:var(--sp-3);margin-bottom:var(--sp-5)}
+.cx-card{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-3) var(--sp-4);background:var(--bg-raised);border:1px solid var(--line-btn);border-radius:var(--r-3)}
+.cx-card.is-default{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.cx-card.is-off{background:var(--bg-sunken)}
+.cx-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2)}
+.cx-head h3{flex:1 1 auto;min-width:0;font:var(--f-title);overflow-wrap:anywhere}
+.cx-why{font:var(--f-meta);color:var(--ink);overflow-wrap:anywhere}
+.cx-why.error b{color:var(--crit)}
+.cx-why.check b{color:var(--warn)}
+.cx-dest{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.cx-models-box summary{display:flex;align-items:center;gap:var(--sp-1);cursor:pointer;font:var(--f-meta);color:var(--ink2)}
+.cx-models{list-style:none;margin:var(--sp-1) 0 0;padding:0;display:flex;flex-direction:column;gap:2px;max-height:200px;overflow:auto;font:var(--f-meta)}
+.cx-models li{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2)}
+.cx-model-id{font-family:var(--mono);overflow-wrap:anywhere}
+.cx-limit{display:flex;align-items:center;gap:var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.cx-limit select{min-height:var(--ctl-sm)}
+.cx-foot{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);margin-top:auto;padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.cx-rest{gap:var(--sp-5)}
+.cx-rest h3{font:var(--f-title)}
+.cx-rest h4{font:var(--f-ui);font-weight:700;margin-top:var(--sp-2)}
+.cx-auto{display:flex;align-items:flex-start;gap:var(--sp-2);font:var(--f-ui)}
+.cx-auto input{flex:none;width:16px;height:16px;margin:3px 0 0;accent-color:var(--accent-fill)}
+.cx-order{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border-block:1px solid var(--line)}
+.cx-order li{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-1) 0}
+.cx-order li+li{border-top:1px solid var(--line)}
+.cx-order-name{flex:1;min-width:0;overflow-wrap:anywhere}
+.cx-number{width:96px}
+.cx-purpose select{min-width:200px}
+.ai-more{margin-top:var(--sp-4)}
+:root[data-mode=app] .cx-purpose select{width:100%}
+
+/* the composer's list grouped by connection: the heading names the connection and says its level in words */
+.mp-group{padding:var(--sp-1) 0}
+.mp-group+.mp-group{border-top:1px solid var(--line)}
+.mp-ghead{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3) var(--sp-1);font:var(--f-cap);font-weight:700;color:var(--ink2)}
+.mp-opt[aria-disabled=true]{opacity:.7;cursor:default}
+.mp-conn-note{padding:0 var(--sp-3) var(--sp-1);font:var(--f-meta);color:var(--ink2)}
+
+/* the running line and the answer's attribution */
+.steps-conn{font:var(--f-meta);color:var(--ink2)}
+.fact-conn{overflow-wrap:anywhere}
+.basis-conn{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}

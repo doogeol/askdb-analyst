@@ -165,7 +165,7 @@ def test_the_screens():
     static = web.STATIC
     dialog = (static / "wikishare.js").read_text(encoding="utf-8")
     assert "export function openChatShare" in dialog and "대화 공유" in dialog and "SQL 넣기" in dialog
-    assert "app.exportUrl(cid)" in dialog and "app.excelUrl(cid)" in dialog and "회사 데이터" in dialog
+    assert "app.exportUrl(cid)" in dialog and "app.excelUrl(cid)" in dialog and "내부 데이터" in dialog
     for name, needle in (("ask.js", "openChatShare(app, cid)"), ("explorer.js", "openChatShare(app, id)")):
         assert needle in (static / name).read_text(encoding="utf-8"), name
     assert 'link.kind === "chat"' in (static / "sharesettings.js").read_text(encoding="utf-8")
