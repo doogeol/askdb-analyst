@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import ext_registry as registry
+from . import waits
 from .ext_text import clean_text, redact, redact_value, size_of, strip_hidden
 
 RUN: contextvars.ContextVar = contextvars.ContextVar("askdb_ext_run", default=None)
@@ -40,7 +41,7 @@ EXPOSED = re.compile(r"ext__[a-z][a-z0-9]{1,9}__[a-z0-9_]{1,27}")
 MAX_ARGS = 32 * 1024  # bytes of one call's arguments
 MAX_RESULT = 60_000  # bytes of one result given to the model (like the built-in tools)
 MAX_PICK = 30
-CALL_TIMEOUT = 120  # seconds for one call, counted from the person's 허용
+CALL_TIMEOUT = None  # a test's value; else 설정 › 답변 › 시간 제한 '외부 도구(MCP) 호출', counted from the 허용 (default none)
 POLL = 0.25
 START, END = "<<<EXT_DATA", "EXT_DATA>>>"
 
@@ -450,13 +451,13 @@ class Proxy:
                 connect = self.locks.setdefault(server["id"], asyncio.Lock())
                 async with connect:
                     client, launch = await self.client(server, tool)
+                limit = CALL_TIMEOUT if CALL_TIMEOUT is not None else waits.get("ext_call")
                 try:
-                    async with asyncio.timeout(CALL_TIMEOUT):
+                    async with asyncio.timeout(limit):
                         raw = await client.call_tool(tool["tool"], sent)
                 except TimeoutError:
                     record["outcome"] = "timeout"
-                    reason = f"외부 도구가 {CALL_TIMEOUT}초 안에 답하지 않아 호출을 중단했습니다."
-                    raise Refused(reason + " 이 도구 없이 답하세요.") from None
+                    raise Refused(waits.message("ext_call", limit) + " 이 도구 없이 답하세요.") from None
             text, failed = render(raw if isinstance(raw, dict) else {})
             text = redact(text, launch.secrets)
             text, cut = cap(text)

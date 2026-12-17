@@ -7,7 +7,7 @@ import re
 
 import pytest
 
-from askdb import research, research_live
+from askdb import research, research_live, subwork
 from askdb import research_plan as rp
 from askdb import research_report as rr
 from askdb.config import Project
@@ -373,6 +373,7 @@ def test_the_report_marks_invented_sources_and_never_lists_them(project):
 
 @pytest.mark.parametrize("where", ["plan", "sub", "review", "outline", "section", "summary", "posting"])
 def test_a_crash_at_each_phase_resumes_without_redoing_work(project, where):
+    subwork.save_settings({"workers": 3})  # three sub-questions at once, as this test counts them
     store = new(project)
     if where == "sub":
         crash = lambda purpose, fake: purpose == "research" and fake.count("research") == 3
@@ -543,8 +544,11 @@ def test_a_prompt_injection_in_a_source_changes_neither_the_plan_nor_the_tool_ca
 
 
 def test_settings_are_checked_and_concurrency_never_exceeds_the_global_limit(monkeypatch):
-    assert research.load_settings()["concurrency"] == 3 and research.load_settings()["max_calls"] == 150
-    assert research.load_settings()["web_pages"] == 200 and research.load_settings()["web_requests"] == 400
+    assert research.load_settings()["concurrency"] == 3 and research.load_settings()["max_calls"] is None
+    assert research.load_settings()["web_pages"] is None and research.load_settings()["web_requests"] is None
+    research.save_settings({"max_calls": None, "web_pages": 50})
+    assert research.load_settings()["max_calls"] is None and research.load_settings()["web_pages"] == 50
+    research.save_settings({"web_pages": None})
     with pytest.raises(ValueError):
         research.save_settings({"max_calls": 5})
     research.save_settings({"concurrency": 8})
@@ -585,3 +589,16 @@ def test_snippets_in_the_ledger_are_redacted(project):
                       "snippet": f"설정\n{secret}\n끝"}, "q1")
     kept = store.ledger().sources[sid]["snippets"][0]
     assert "hunter2hunter2" not in kept and "설정" in kept
+
+
+def test_a_settings_file_from_before_the_doubled_limits_takes_the_new_defaults():
+    """0.8.10: a file written by 0.8.9 holds the old defaults (saving writes every value); those are not a choice."""
+    path = research.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"concurrency": 3, "max_calls": 150, "max_rounds": 2, "web_pages": 200,
+                                "web_requests": 90, "used": True}), encoding="utf-8")
+    got = research.load_settings()
+    assert (got["max_calls"], got["web_pages"], got["web_requests"], got["used"]) == (None, None, 90, True)
+    research.save_settings({"max_calls": 150})  # chosen in 0.8.10: kept
+    assert json.loads(path.read_text(encoding="utf-8"))["limits"] == research.LIMITS_VERSION
+    assert research.load_settings()["max_calls"] == 150 and research.load_settings()["web_pages"] is None

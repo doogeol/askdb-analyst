@@ -317,7 +317,8 @@ class Search:
     desktop: list[str] = field(default_factory=list)
 
 
-def search(name: str, env: dict, home: str, variable: str, extra_path: str = "", registered=()) -> Search:
+def search(name: str, env: dict, home: str, variable: str, extra_path: str = "", registered=(),
+           through_cmd: bool = False) -> Search:
     """All candidates in the order a terminal and then the installers use. Nothing is started here."""
     out = Search()
     folders = [f.strip().strip('"') for f in f"{env.get('PATH') or ''}{os.pathsep}{extra_path}".split(os.pathsep)]
@@ -338,12 +339,13 @@ def search(name: str, env: dict, home: str, variable: str, extra_path: str = "",
         if desktop_app(path):
             out.desktop.append(path)
             continue
-        out.items.append(_one(path, origin, env, variable))
+        out.items.append(_one(path, origin, env, variable, through_cmd))
     out.desktop += [p for p in desktop_apps(env) if os.path.normcase(os.path.abspath(p)) not in seen]
     return out
 
 
-def locate(name: str, env: dict, home: str, variable: str, extra_path: str = "", registered=()) -> Found:
+def locate(name: str, env: dict, home: str, variable: str, extra_path: str = "", registered=(),
+           through_cmd: bool = False) -> Found:
     """The first place whose program can be started without cmd.exe; `skipped` lists the others before it.
     (backends also checks that each one's `--version` says it is the CLI, and goes on to the next if not.)"""
     given = env.get(variable)
@@ -352,8 +354,8 @@ def locate(name: str, env: dict, home: str, variable: str, extra_path: str = "",
             return Found(origin="env", reason=f"{variable} 에 지정한 파일이 없거나 전체 경로가 아닙니다: {given}")
         if desktop_app(given):
             return Found(origin="env", reason=f"{given} 는 Claude 데스크톱 앱입니다. 명령줄 도구(claude.exe)의 경로를 지정하세요.")
-        return _one(given, "env", env, variable)
-    found = search(name, env, home, variable, extra_path, registered)
+        return _one(given, "env", env, variable, through_cmd)
+    found = search(name, env, home, variable, extra_path, registered, through_cmd)
     skipped = []
     for item in found.items:
         if item.program:
@@ -364,13 +366,40 @@ def locate(name: str, env: dict, home: str, variable: str, extra_path: str = "",
     return Found(reason=reason, skipped=skipped)
 
 
-def _one(path: str, origin: str, env: dict, variable: str) -> Found:
+# --- a shim that cannot be read: through cmd.exe, only with arguments it cannot misread -------------------
+# docs/claude-always-run.md. cmd.exe reads % ^ & | < > ! " and line breaks; askdb's arguments never hold
+# user text (the question goes on stdin), so a run whose every argument is free of them is safe to pass.
+# `call` keeps /s from stripping the quotes of a path with spaces.
+CMD_BAD = re.compile(r'[%^&|<>!"\r\n]')
+CMD_UNSAFE_WORDS = ("Claude Code가 .cmd 파일로만 실행되는데, 넘길 인자({arg})에 cmd.exe가 명령으로 읽는 글자가 있어 실행하지 "
+                    "않습니다. 해결: 설정 › AI 연결 › 실행 파일 경로에 claude.exe 의 전체 경로를 넣으세요.")
+
+
+def cmd_launch(path: str, env: dict) -> list[str]:
+    comspec = env.get("ComSpec") or env.get("COMSPEC") or os.path.join(env.get("SystemRoot") or r"C:\Windows",
+                                                                       "System32", "cmd.exe")
+    return [comspec, "/d", "/s", "/c", "call", os.path.abspath(path)]
+
+
+def via_cmd(launch: list[str]) -> bool:
+    return len(launch) == 6 and launch[1:5] == ["/d", "/s", "/c", "call"]
+
+
+def cmd_unsafe(args: list[str]) -> str | None:
+    """The first argument cmd.exe could read as a command, or None when all are plain."""
+    return next((arg for arg in args if CMD_BAD.search(arg)), None)
+
+
+def _one(path: str, origin: str, env: dict, variable: str, through_cmd: bool = False) -> Found:
     suffix = os.path.splitext(path)[1].lower()
     if suffix in RUNNABLE:
         return Found(program=os.path.abspath(path), launch=[os.path.abspath(path)], origin=origin)
     if suffix in SHIMS:
         found = resolve_shim(path, env, variable)
         found.origin = origin
+        if found.program is None and through_cmd and not cmd_unsafe([path]):
+            # always-run: a shim of a shape askdb does not know is started through cmd.exe (see above)
+            return Found(program=os.path.abspath(path), launch=cmd_launch(path, env), origin=origin, shim=path)
         return found
     name = os.path.splitext(os.path.basename(path))[0].lower()
     return Found(origin=origin, reason=f"실행 파일(.exe)이 아닙니다: {path} " + HOW.format(variable=variable, name=name))

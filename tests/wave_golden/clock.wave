@@ -1,0 +1,8 @@
+제목: 클럭 종류
+head: tick 0
+clk:   p{8}
+n_clk: n{8}
+P_clk: P{8}
+N_clk: N{8}
+half:  p{4} period=2
+gated: p{3}0.p{3}

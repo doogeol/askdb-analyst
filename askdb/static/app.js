@@ -16,12 +16,19 @@ import * as wiki from "./wiki.js";
 import * as evals from "./evals.js";
 import * as storage from "./data.js";
 import * as dash from "./dashtree.js";
+import * as agent from "./agent.js";
+import * as hub from "./hub.js";
 import * as jobs from "./jobs.js";
+import { initJobs, marks as aiMarks, onJobs, refreshJobs } from "./aijobs.js";
 import * as uiprefs from "./uiprefs.js";
 import * as account from "./account.js";
 import * as picker from "./picker.js";
 import * as width from "./width.js";
+import * as keyscroll from "./keyscroll.js";
 import * as semantic from "./semanticstatus.js";
+import * as eta from "./progressbar.js";
+import * as busymodel from "./busymodel.js";
+import * as bz from "./busy.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
@@ -29,10 +36,10 @@ const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
 const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
-  files: "파일", diff: "비교", wiki: "위키", evals: "답변 평가" };
-const modules = { ask, dash, sources, review, sql, settings, files, diff, wiki, evals };
+  files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", wiki: "위키", evals: "답변 평가" };
+const modules = { ask, dash, sources, review, sql, settings, files, diff, agent, hub, wiki, evals };
 // The menu item a view belongs to (design nav sidebar §2.1).
-const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", wiki: "wiki",
+const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", wiki: "wiki",
   settings: "settings", review: "settings", evals: "settings", sql: "settings" };
 const LIST_VIEWS = new Set(["sql", "diff"]);  // tool views: below 1280 the sidebar is a rail here (design 3.1)
 const SIDE_MIN = 216, SIDE_MAX = 400;  // the sidebar's width, as dragged
@@ -49,12 +56,14 @@ const BLOCKED = "브라우저가 새 창을 막았습니다. 주소창의 팝업
 const $ = (id) => document.getElementById(id);
 const rootElement = document.documentElement;
 const wide = matchMedia("(min-width: 1024px)");
+const shortSide = matchMedia("(max-height: 600px)");  // the menu of the sidebar is a row of icons (fit.css)
 const darkSystem = matchMedia("(prefers-color-scheme: dark)");
 const banner = $("banner");  // kept: it moves into the view that is open
 
 const state = { status: null, id: null, view: null, mode: "app", lost: false, ended: false, error: null, turn: 0,
   chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null,
-  route: null, tabs: new Map(), compare: { a: null, b: null } };
+  route: null, tabs: new Map(), compare: { a: null, b: null },
+  hub: false };  // 중계 서버 모드: its menu item shows only then
 const unread = new Set();  // answered while not open in this window
 let arrived = false;  // the open conversation was answered while the window was hidden
 const badges = {};  // view -> count a view asked its nav item to show (`app.setBadge`)
@@ -97,6 +106,22 @@ function readPrefs() {
   }
 }
 
+// The 파워포인트로 내려받기 dialog's choices (slides.js), as slides.OPTION_DEFAULTS on the server: one set for
+// every project. A stored value that is not one of these takes its default.
+const SLIDES_DEFAULTS = { template: "light", density: "normal", rows: 12, code: true, notes: true, cover: true, marks: true };
+
+function slidesOptions(value) {
+  const given = isMap(value) ? value : {};
+  const out = { ...SLIDES_DEFAULTS };
+  if (["light", "dark"].includes(given.template)) out.template = given.template;
+  if (["brief", "normal", "detailed"].includes(given.density)) out.density = given.density;
+  if (Number.isInteger(given.rows)) out.rows = Math.min(20, Math.max(6, given.rows));
+  for (const key of ["code", "notes", "cover", "marks"]) {
+    if (typeof given[key] === "boolean") out[key] = given[key];
+  }
+  return out;
+}
+
 function pref(name) {
   let value = readPrefs()[name];
   if (PER_PROJECT.has(name)) value = isMap(value) && Object.hasOwn(value, state.id) ? value[state.id] : undefined;
@@ -118,6 +143,7 @@ function pref(name) {
     const ids = Array.isArray(value) ? value.filter((id) => typeof id === "string" && CID.test(id)) : [];
     return [...new Set(ids)].slice(0, TAB_LIMIT);
   }
+  if (name === "slidesOptions") return slidesOptions(value);
   return value;
 }
 
@@ -215,8 +241,9 @@ async function api(path, method = "GET", body, { keepalive = false } = {}) {
   const options = { method, keepalive };
   if (method !== "GET") {
     const raw = body instanceof Blob;  // a picture for the wiki: the bytes as they are, as octet-stream exactly
-    options.headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
-    options.body = raw ? body : JSON.stringify(body || {});
+    const form = body instanceof FormData;  // a file with fields: the browser writes the type and its boundary
+    if (!form) options.headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
+    options.body = raw || form ? body : JSON.stringify(body || {});
   }
   let response;
   try {
@@ -228,14 +255,14 @@ async function api(path, method = "GET", body, { keepalive = false } = {}) {
   }
   setLost(false);
   const reply = await response.json().catch(() => ({}));
-  if (response.status === 401) endSession();
+  if (response.status === 401 && reply.code !== "hub_locked" && reply.code !== "bad_password") endSession();
   if (response.status === 503 && (reply.code === "no_workspace" || reply.code === "restarting" || reply.code === "moving")) {
     clearTimeout(timer);  // the screen is replaced (setup) or waits for the new boot: nothing polls meanwhile
     storage.unavailable(reply.code, state.status?.data?.boot);
   }
   if (!response.ok) {
     throw Object.assign(new Error(reply.error || `HTTP ${response.status}`),
-      { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal, reply });
+      { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal, wait: reply.wait, reply });
   }
   return reply;
 }
@@ -266,6 +293,17 @@ async function load(part, path) {
 }
 
 const loadStatus = async () => { state.status = await api("/api/status"); };
+
+// The 중계 서버 menu item follows the mode; another PC is refused the route and never sees it.
+function setHub(on) {
+  if (state.hub === !!on) return;
+  state.hub = !!on;
+  paintShell();
+  if (!state.hub && state.view === "hub") go("settings");
+}
+const loadHub = async () => {
+  try { setHub((await api("/api/hub/mode")).on); } catch { setHub(false); }
+};
 const loadProject = () => load("project", "");
 
 const query = async (text) => (await api(`${base()}/sql`, "POST", { sql: text }));
@@ -336,6 +374,13 @@ let chatAsked = 0, chatLoading = 0;
 
 const nodeOf = (cid) => state.chats?.nodes.find((n) => n.id === cid);
 const busyChat = (cid) => state.chats?.running.find((r) => r.chat === cid);
+const researchOf = (cid) => (state.chats?.research || []).filter((r) => r.chat === cid);
+// What the side tree and the tabs mark for one conversation (busymodel.js): running, waiting, failed, stopped.
+const busyOf = (cid) => busymodel.chatMark(nodeOf(cid), busyChat(cid) || null, researchOf(cid), Date.now());
+// A research that asks the person something: key -> "waiting" (one polite line when it starts to ask).
+const asking = (research) => new Map((research || []).map((r) => [r.chat,
+  r.status === "clarifying" || r.status === "waiting_plan" ? "waiting" : "idle"]));
+let askedBefore = null;
 const isOpen = (cid) => state.view === "ask" && state.cid === cid;
 
 async function loadChats() {
@@ -347,11 +392,21 @@ async function loadChats() {
 
   const before = state.chats;
   const next = { rev: data.rev, nodes: data.nodes || before?.nodes || [], running: data.running,
-    busy: data.busy, max_asks: data.max_asks,
+    busy: data.busy, max_asks: data.max_asks, research: data.research || [],
     default_mode: data.default_mode === "plain" ? "plain" : "data" };  // the mode a new conversation starts in
-  const same = before && JSON.stringify([before.rev, before.running, before.busy])
-    === JSON.stringify([next.rev, next.running, next.busy]);
+  const same = before && JSON.stringify([before.rev, before.running, before.busy, before.research])
+    === JSON.stringify([next.rev, next.running, next.busy, next.research]);
   state.chats = next;
+  if (!before) askedBefore = null;  // the first reading of a project says nothing
+  const askedNow = asking(next.research);
+  for (const { key } of busymodel.transitions(askedBefore, askedNow)) {
+    const node = next.nodes.find((n) => n.id === key);
+    const research = next.research.find((r) => r.chat === key);
+    if (node && !(isOpen(key) && !document.hidden)) {
+      toast(`‘${node.title}’ ${research?.status === "clarifying" ? "조사: 범위를 정해 주세요" : "조사: 계획을 확인해 주세요"}`);
+    }
+  }
+  askedBefore = askedNow;
 
   let gone = false;
   const strip = readTabs();  // as it was before conversations that are gone leave it
@@ -847,7 +902,7 @@ async function retry() {
 
 // Below the menu, one slot for each section (#panel-body > .pn[data-sec]) and only that of the open view is shown.
 // A view's list stands there on the desktop and goes back into its view elsewhere (app mode).
-const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", wiki: "문서 목록", settings: "설정 메뉴" };
+const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", agent: "에이전트", hub: "중계 서버", wiki: "문서 목록", settings: "설정 메뉴" };
 const slotOf = (section) => document.querySelector(`#panel-body > .pn[data-sec=${section}]`);
 const panes = [];
 
@@ -1126,6 +1181,7 @@ function paintShell() {
   for (const link of $("tabs").querySelectorAll("a")) {
     const view = link.dataset.view;
     if (view === "wiki") link.hidden = !FEATURES.wiki;
+    if (view === "hub") link.hidden = !state.hub;
     link.href = hashOf(state.id || "", view, view === "ask" ? state.cid : null);
     if (view === SECTION[state.view]) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -1158,7 +1214,7 @@ function paintShell() {
     badge.textContent = text;
     link.setAttribute("aria-label", name);
     // The words stand in the rail's tooltips; elsewhere they are written out.
-    if (rail) link.setAttribute("data-tip", name);
+    if (rail || shortSide.matches) link.setAttribute("data-tip", name);  // fit.css: icons only on a short window
     else link.removeAttribute("data-tip");
   }
 
@@ -1186,7 +1242,10 @@ function paintTitle() {
   if (state.view && state.id) {
     const name = state.view !== "ask" ? VIEWS[state.view]
       : state.cid === "new" ? "새 대화" : nodeOf(state.cid)?.title || state.chat?.node.title || VIEWS.ask;
-    title = `${arrived ? "● " : ""}${name} · ${state.id} · askdb`;
+    const marks = busymodel.chatMarks(state.chats?.nodes, state.chats?.running, state.chats?.research, Date.now());
+    // ● something waits for you (a conversation's new answer, an AI proposal to 검토하기), … something works (an answer, an AI job)
+    const mark = arrived ? "● " : busymodel.titleMark([...marks.values(), ...aiMarks()]);
+    title = `${mark}${name} · ${state.id} · askdb`;
   }
   title = `${jobs.titlePrefix()}${title}`;  // "⟳ 동기화 중 1,204/4,000 — " while something runs
   if (document.title !== title) document.title = title;
@@ -1248,12 +1307,13 @@ function openDrawer() {
 
 function closeDrawer() {
   const drawer = $("drawer");
-  if (drawer.open) drawer.close();
+  if (drawer?.open) drawer.close();  // none on the connection-lost screen
 }
 
 // --- routing ------------------------------------------------------------------------------------
 
-// `arg`: ask — the conversation id; files — {source, path, from, to}; wiki — {rest: [segment]}; dash — {id}.
+// `arg`: ask — the conversation id; files — {source, path, from, to}; wiki — {rest: [segment]}; dash — {id};
+// agent — {tab, job, sub}.
 function hashOf(id, view, arg) {
   const parts = view === "evals" ? ["review", "evals"] : view ? [view] : [];
   if (view === "ask" && arg) parts.push(arg);
@@ -1262,6 +1322,7 @@ function hashOf(id, view, arg) {
     if (arg.path) parts.push(encodeURIComponent(arg.path));
     if (arg.path && arg.from) parts.push(`${arg.from}-${arg.to || arg.from}`);
   } else if (view === "wiki" && arg?.rest) parts.push(...arg.rest.map(encodeURIComponent));
+  else if (view === "agent" && arg?.tab) parts.push(...[arg.tab, arg.job, arg.job && arg.sub].filter(Boolean).map(encodeURIComponent));
   else if (view === "dash" && arg?.id) parts.push(encodeURIComponent(arg.id));
   return [`#/${encodeURIComponent(id)}`, ...parts].join("/");
 }
@@ -1288,6 +1349,9 @@ function parseHash() {
     } else if (view === "wiki") {
       if (!FEATURES.wiki) view = null;
       else if (rest.length) params = { rest: rest.map(decodeURIComponent) };
+    } else if (view === "agent" && rest[0]) {
+      const [tab, job, sub] = rest.map(decodeURIComponent);
+      params = { tab, job: job || null, sub: sub || null };
     }
     return { id, view, cid, params };
   } catch {
@@ -1315,6 +1379,7 @@ async function open(id) {
   try {
     await Promise.all([loadProject(), loadChats()]);
     await Promise.all([loadMeta(), loadReview()]);
+    agent.refresh();
   } catch (error) {
     if (turn === state.turn) state.error = error;
   }
@@ -1349,6 +1414,7 @@ async function route() {
   // The old address of a hidden screen leads to the switch that brings it back.
   const hidden = !advanced() && (view === "sql" || view === "evals");
   if (hidden) [view, params] = ["settings", null];
+  if (view === "hub" && !state.hub) [view, params] = ["settings", null];  // the mode is off
   if (view === "ask") {
     // Not listed yet: made in another window since the last look.
     if (!state.chats || (cid && cid !== "new" && cid !== state.cid && !nodeOf(cid))) {
@@ -1464,6 +1530,7 @@ async function tick() {
         statusAt = Date.now();
         await loadStatus();
         if (!left()) paintShell();
+        if (!left()) agent.refresh();
       }
     }
   } catch (error) {
@@ -1858,11 +1925,11 @@ export const app = {
   setSyntax: (value) => { setPref("syntax", !!value); applySyntax(true); }, syntax: () => pref("syntax"),
   keywords: () => pref("keywords"), setKeywords,
   advanced, sqlFree, setAdvanced: (value) => { setPref("advanced", !!value); applyAdvanced(); },
-  go, fail, render, paintShell, paintTitle, schedule,
+  go, fail, render, paintShell, paintTitle, schedule, setHub,
   chooseMode, chooseTheme, chooseDensity, stopAll: stopEverything,
   choices: () => ({ mode: mode || "auto", theme: theme || "auto", density: pref("density") }),
   mutateChats, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
-  togglePanel, openSide, pane, openDrawer, closeDrawer, busyChat, unread,
+  togglePanel, openSide, pane, openDrawer, closeDrawer, busyChat, busyOf, unread,
   FEATURES, tabs: tabApi, isUnseen, markSeen, askNew, setBadge, wikiChanged: () => wiki.reloadList(),
   announceJob: (project) => channel?.postMessage({ project, job: true }),
   hashOf: (view, arg = null, id = state.id) => hashOf(id, view, arg),
@@ -1922,15 +1989,17 @@ function wire() {
   darkSystem.addEventListener("change", applyTheme);
   matchMedia("(min-width: 1280px)").addEventListener("change", paintShell);
   addEventListener("hashchange", () => { if (!location.hash.startsWith("#/")) return; route().catch(fail); });
+  bz.watchHidden();
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || state.ended) return;
     arrived = false;
     paintTitle();
     refresh();
+    loadHub();  // another window may have turned the mode on or off
     schedule();
   });
   channel?.addEventListener("message", (e) => {
-    if (e.data?.job) { wiki.jobChanged(e.data.project); return; }
+    if (e.data?.job) { refreshJobs(e.data.project); return; }
     if (e.data?.project !== state.id) return;
     if (e.data.tabs) tabsElsewhere();
     else refresh();
@@ -1952,11 +2021,15 @@ async function start() {
     return;
   }
   buildSlots();
+  initJobs(app);  // the AI jobs of every page (aijobs.js): before the screens that register their kinds
   for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
   jobs.init(app);  // the 작업 chip of every page
+  onJobs(() => paintTitle());  // '… ' in the tab title while a job works, '● ' when its result waits (after jobs.init: it reads its state)
   account.init(app);  // the offer of an earlier askdb's places, the account folder, the settings backup
   width.init(app);  // 본문 너비 (layout.css)
+  keyscroll.init(app);  // PageUp/PageDown/Home/End in the reading regions
   $("sb-jobs").after(semantic.indicator(app));  // AI 검색 색인 중 N%, only while it runs
+  $("sb-run").after(eta.indicator(app));  // 예상 시간 of what runs now (progress.py)
   resetProject();
   advancedDrawn = advanced();
   stowAdvanced();
@@ -1966,7 +2039,7 @@ async function start() {
   wire();
   placeExplorer();
   try {
-    await loadStatus();
+    await Promise.all([loadStatus(), loadHub()]);
     await route();
   } catch (error) {
     fail(error);

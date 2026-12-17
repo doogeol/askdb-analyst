@@ -148,5 +148,6 @@ def test_every_row_builder_sets_the_kind_and_says_it_in_its_label():
 def test_page_links_the_stylesheet_after_the_others():
     html = text("index.html")
     sheets = re.findall(r'href="/static/([\w.]+\.css)"', html)
-    # after every sheet of the views; only the page-wide ones (layout.css: 본문 너비, keywords.css) come later
-    assert sheets[sheets.index("treekinds.css") + 1:] == ["layout.css", "keywords.css"]
+    # after every sheet of the views; only the page-wide ones (layoutqa.css, always right before layout.css; layout.css:
+    # 본문 너비; keywords.css) come later
+    assert sheets[sheets.index("treekinds.css") + 1:] == ["layoutqa.css", "layout.css", "keywords.css"]

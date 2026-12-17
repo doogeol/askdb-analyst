@@ -3,6 +3,7 @@
 // paint() is called whenever the shell is repainted, and every second while a tab is answering.
 import { h, icon, fill, openDialog, openMenu, seconds } from "./ui.js";
 import { renameDialog, stopChat } from "./ask.js";
+import * as bz from "./busy.js";
 
 const WORD = { queued: "대기", answering: "답변 중", done: "새 답", failed: "실패", stopped: "중지됨" };
 const STRONGEST = ["failed", "done", "stopped", "answering", "queued"];
@@ -71,8 +72,8 @@ function words({ state, title, ahead, elapsed, estimate }) {
 
 // Shape differs for every state, so colour is never the only sign.
 function glyph(state) {
-  if (state === "answering") return h("span", { class: "spin" });
-  if (state === "done") return h("span", { class: "tb-dot" });
+  if (state === "answering") return bz.glyph({ state: "running" });  // busy.js: the same ring as in the trees
+  if (state === "done") return bz.glyph({ state: "waiting" });
   if (state === "stopped") return icon("stop", "tb-sq");
   return icon(GLYPH[state] || "ring");
 }
@@ -160,14 +161,19 @@ function folderLine(cid, label) {
   return path.length ? `${label}\n폴더: ${path.join(" › ")}` : label;
 }
 
+// A conversation about a note (note chat) wears the note's icon and says so.
+const isNote = (cid) => !!app.state.chats?.nodes?.find((n) => n.id === cid)?.note;
+
 function paintTab(tab, found, active) {
   const [text, label] = words(found);
+  const noted = isNote(tab.dataset.cid);
+  tab.querySelector(".tb-kind use")?.setAttribute("href", `#i-${noted ? "doc" : "chat"}`);
   const set = (element, value) => { if (element.textContent !== value) element.textContent = value; };
   const attribute = (name, value) => { if (tab.getAttribute(name) !== value) tab.setAttribute(name, value); };
   paintGlyph(tab.querySelector(".tb-glyph"), found.state);
   set(tab.querySelector(".tb-title"), found.title);
   set(tab.querySelector(".tb-text"), text);
-  attribute("aria-label", `대화 ${label}`);  // the kind is said, not only coloured (treekinds.css)
+  attribute("aria-label", noted ? `노트 대화 ${label}` : `대화 ${label}`);  // the kind is said, not only coloured (treekinds.css)
   attribute("title", folderLine(tab.dataset.cid, `대화 · ${label}`));
   attribute("aria-selected", String(active));
   attribute("data-state", found.state);
@@ -471,10 +477,10 @@ function paintSheet(states) {
     const mark = h("span", { class: "tb-glyph", "aria-hidden": "true" });
     paintGlyph(mark, found.state);
     return h("div", { class: cid === activeCid() ? "tb-row active" : "tb-row", "data-state": found.state, "data-kind": "chat" },
-      h("button", { type: "button", class: "tb-pick", "data-key": `sheet-${cid}`, "aria-label": `대화 ${label}`,
+      h("button", { type: "button", class: "tb-pick", "data-key": `sheet-${cid}`, "aria-label": isNote(cid) ? `노트 대화 ${label}` : `대화 ${label}`,
         "aria-current": cid === activeCid() ? "true" : null,
         onclick: () => { sheet?.close(); activate(cid); } },
-      icon("chat", "tb-kind kind-ico"), mark, h("span", { class: "tb-title" }, found.title), h("span", { class: "tb-text" }, text)),
+      icon(isNote(cid) ? "doc" : "chat", "tb-kind kind-ico"), mark, h("span", { class: "tb-title" }, found.title), h("span", { class: "tb-text" }, text)),
       found.state === "answering" || found.state === "queued"
         ? h("button", { type: "button", class: "btn small tb-row-stop", "data-key": `sheet-stop-${cid}`,
           "aria-label": `${found.title} 답변 중지`, onclick: () => stopChat(cid) }, icon("stop"), "중지")

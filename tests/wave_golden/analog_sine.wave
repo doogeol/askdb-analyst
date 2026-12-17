@@ -1,0 +1,8 @@
+제목: 1 kHz 사인과 기준 구형파
+x: 시간 s
+y: V
+range: 0..5m
+trace vout: sin freq=1k amp=1.5 noise=0.1 seed=7
+trace ref: square freq=1k amp=1 duty=0.5
+measure: min max rms freq
+cursor: 1m 2m

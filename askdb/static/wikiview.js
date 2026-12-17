@@ -468,7 +468,7 @@ const calm = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "au
 // config: {render(text) -> Node, onLine(line)}. `schedule(text)` draws 150 ms after the last change (400 ms
 // over 20 000 characters), never during a pointer drag; `mark(line)` marks the block holding the caret.
 export function createPreview({ render, onLine }) {
-  const el = h("div", { class: "wk-preview wk-prose", role: "region", "aria-label": "미리보기", tabindex: "0", "data-scroll": "wk-preview" });
+  const el = h("div", { class: "wk-preview wk-prose", role: "region", "aria-label": "미리보기", tabindex: "0", "data-keyscroll": "", "data-scroll": "wk-preview" });
   let timer = 0, held = null, line = 0, movedAt = 0;
 
   function paint(text) {

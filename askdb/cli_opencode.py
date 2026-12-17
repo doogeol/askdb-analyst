@@ -185,14 +185,37 @@ def env_note() -> str:
     return "OPENCODE_CONFIG: " + ("설정됨(유지)" if os.environ.get("OPENCODE_CONFIG") else "없음")
 
 
-def run_args(model: str | None, prompt: str | None, url: str, files: tuple = ()) -> list[str]:
+def keep_capable_from_help(text: str) -> bool:
+    """Whether `run --help` offers a way to continue a session. 미검증: no OpenCode that has it was run."""
+    return bool(re.search(r"(?<![\w-])--(session|continue)(?![\w-])", text))
+
+
+def run_args(model: str | None, prompt: str | None, url: str, files: tuple = (), session: str | None = None,
+             cont: bool = False) -> list[str]:
     """`prompt` None: it is sent on stdin instead (always so for a .cmd on Windows). `files` are the
-    pictures of the question: `--file` attaches each to the message (checked with 2.3.2)."""
-    return ["run", "--server", url, "--format", "json", *(["--model", model] if model else []),
+    pictures of the question: `--file` attaches each to the message (checked with 2.3.2).
+    `session` continues that session (`--session`), else `cont` the last one (`--continue`); both 미검증."""
+    keep = ["--session", session] if session else ["--continue"] if cont else []
+    return ["run", "--server", url, "--format", "json", *keep, *(["--model", model] if model else []),
             *(part for path in files for part in ("--file", str(path))), *([] if prompt is None else [prompt])]
 
 
 def parse_event(line: str) -> dict | None:
+    """What `_event` says of one output line, and {"session": id} when the line names its session
+    (`sessionID`, at the top or in `part`; 미검증 with a real program)."""
+    found = _event(line)
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return found
+    if not isinstance(event, dict):
+        return found
+    part = event.get("part")
+    session = event.get("sessionID") or (part.get("sessionID") if isinstance(part, dict) else None)
+    return {**(found or {}), "session": session} if isinstance(session, str) and session else found
+
+
+def _event(line: str) -> dict | None:
     """{"tool": name}, {"model": id}, {"text": ...}, {"cut": True} (a step ended at the model's length
     limit) or {"error": message} from one output line, else None."""
     try:

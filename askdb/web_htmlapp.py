@@ -5,7 +5,7 @@ from __future__ import annotations
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import htmlapp, wiki, wiki_fs, web_wiki_tree
+from . import htmlapp, wiki, wiki_chat, wiki_fs, web_wiki_tree
 
 NOT_FOUND = "HTML 블록이 없습니다."
 TOO_LARGE = "HTML 앱이 너무 커서(512KB 초과) 실행하지 않습니다. 코드를 내려받아 쓰세요."
@@ -52,6 +52,8 @@ def routes(ctx) -> list:
     @ctx.api
     async def to_wiki(request):
         _, project, hub, entry, page = await read(request)
+        store, cid = ctx.open_store(request)[3], ctx.path_id(request)
+        peers = wiki_chat.from_peer(await ctx.blocking(store.entries, cid), entry.get("id"), project)  # §8.2
         body = htmlapp.wiki_body(page)
         try:
             wiki.check_size(body + " " * 2000, "앱 문서")  # with room for the title and the front matter
@@ -67,7 +69,7 @@ def routes(ctx) -> list:
             for number in range(1, 10):
                 title = named if number == 1 else f"{named} {number}"
                 try:
-                    path = wiki_fs.new_page(project, "", title, body)
+                    path = wiki_fs.new_page(project, "", title, body, {"from_peer": peers} if peers else None)
                 except wiki.WikiError as exc:
                     if getattr(exc, "code", "") == "exists":
                         continue

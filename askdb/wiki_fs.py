@@ -262,15 +262,35 @@ def follow(project: Project, old: str, new: str | None, folder: bool) -> None:
         wiki.write_json(wiki.pending_path(project), kept)
     paths = pins(project)
     moved = [target for rel in paths if (target := mapped(rel)) is not None]
-    from . import share, wiki_due, wiki_notes   # they build on this module
+    from . import note_chat, share, wiki_due, wiki_notes   # they build on this module
     share.follow(project, mapped)  # first: a deleted note stops being served
     wiki_due.follow(project, mapped)
     wiki_notes.follow(project, mapped)
+    with contextlib.suppress(Exception):   # a chat problem never costs the wiki operation
+        note_chat.follow(project, mapped)
     if new is not None:
         wiki_history.follow(project, old, new, folder)
         wiki_assets.page_moved(project, old, new, folder)
     if moved != paths:
         save_pins(project, moved)
+    sessions_follow(project, mapped)
+
+
+def sessions_follow(project: Project, mapped) -> None:
+    """대화 세션 유지: a note's kept session goes with its new path, and is deleted with the note."""
+    from . import keepsession
+
+    with contextlib.suppress(OSError, ValueError):  # never costs the move or the deletion
+        for entry in list(keepsession.load(project).values()):
+            rel = entry.get("unit_id")
+            if entry.get("kind") != "wiki" or not isinstance(rel, str):
+                continue
+            target = mapped(rel)
+            if target is None:
+                keepsession.drop_unit(project, "wiki", rel)
+            elif target != rel:
+                root = str(project.root)
+                keepsession.rekey(project, keepsession.Unit(root, "wiki", rel), keepsession.Unit(root, "wiki", target))
 
 
 # --- creating ---------------------------------------------------------------------------------
@@ -331,6 +351,8 @@ def create(project: Project, parent: Path, rel: str, base: str, data: bytes) -> 
         try:
             with writing(), open(parent / name, "xb") as handle:
                 handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())   # on the disk before it is said to be made
         except FileExistsError:
             taken.add(name.casefold())
             continue
@@ -844,9 +866,11 @@ def delete(project: Project, path: str, type: str, sha=None) -> str:
                 osdep.rmtree(item, ignore_errors=True)
                 raise
         drop_drafts(project, rel, folder=type == "folder")
-        from . import wiki_notes   # it builds on this module
+        from . import note_chat, wiki_notes   # they build on this module
         with contextlib.suppress(OSError):
             wiki_notes.to_trash(project, item, rel)
+        with contextlib.suppress(Exception):
+            note_chat.to_trash(project, item, rel)
         follow(project, rel, None, folder=type == "folder")
         return identifier
 
@@ -1053,9 +1077,11 @@ def restore(project: Project, identifier) -> str:
         fits(project, new_rel)
         with writing():
             osdep.replace(held[0], into / candidate)
-            from . import wiki_notes   # it builds on this module
+            from . import note_chat, wiki_notes   # they build on this module
             with contextlib.suppress(OSError):
                 wiki_notes.from_trash(project, folder, wiki.nfc(rel), new_rel)
+            with contextlib.suppress(Exception):
+                note_chat.from_trash(project, folder, wiki.nfc(rel), new_rel)
             osdep.rmtree(folder, ignore_errors=True)
         return new_rel
 
@@ -1130,7 +1156,47 @@ def make_folders(project: Project, folder: str) -> str:
         return rel
 
 
-def new_page(project: Project, folder: str, title, body: str) -> str:
+def new_ai_page(project: Project, folder, title, body: str, job: str, *, status: str = "draft",
+                extra: dict | None = None, fallback: str | None = None, planned_depth: int | None = None) -> str:
+    """A note the model wrote, saved the moment it was written (no 확정 first: a new note waits for nobody). In the
+    folder asked for while it is there (else `노트/`), under a title no other page has (a taken one gets " (2)",
+    " (3)"…: two jobs with the same title both keep theirs), created exclusively and flushed to the disk. Marked
+    `ai_created` (the job's id), so that the person finds it, reviews it and can undo it from the trash."""
+    try:
+        base = title_of(title)
+    except wiki.WikiError:
+        base = "AI 초안"
+    with wiki.lock(project):
+        if count(project) >= wiki.MAX_PAGES:
+            raise error(409, "full", TEXT["full"])
+        taken = {wiki.title_key(page.title) for page in wiki.pages(project)}
+        title, number = base, 1
+        while wiki.title_key(title) in taken:
+            number += 1
+            title = f"{base[:MAX_TITLE - 8].rstrip()} ({number})"
+        text = f"# {title}\n\n{body.strip(chr(10))}\n"
+        meta = {"title": title, "status": status if status in wiki.STATUSES else "draft",
+                "updated": dt.date.today().isoformat()}
+        meta.update({"ai_created": job} if extra is None else extra)
+        try:
+            parent, rel = parent_for(project, folder if isinstance(folder, str) else "", note=True)
+        except wiki.WikiError:   # the folder was renamed or removed meanwhile: `fallback` (made), else 노트/
+            try:
+                if not fallback:
+                    raise
+                parent, rel, _ = reach(project, fallback)
+            except wiki.WikiError:   # never a lost note
+                parent, rel = parent_for(project, "", note=True)
+        if planned_depth is not None and planned_depth != rel.count("/") + 1:
+            # pictures are linked relative to the note's folder (`../assets/`): the folder it is really in
+            text = text.replace("](" + "../" * planned_depth + "assets/", "](" + "../" * (rel.count("/") + 1) + "assets/")
+        if rel.split("/")[0] in wiki.KINDS:
+            meta["kind"] = wiki.KINDS[rel.split("/")[0]]
+        data = (wiki.dump_front(meta) + text).encode("utf-8", "replace")
+        return create(project, parent, rel, wiki.file_name(title), data)
+
+
+def new_page(project: Project, folder: str, title, body: str, mark: dict | None = None) -> str:
     """A new 초안 with the text `body`; "" is `노트/`. A title another page has is refused (links go
     by title), and everything is checked before a folder is made."""
     title = title_of(title)
@@ -1144,7 +1210,7 @@ def new_page(project: Project, folder: str, title, body: str) -> str:
             raise error(409, "full", TEXT["full"])
         text = f"# {title}\n\n{body.strip(chr(10))}\n"
         wiki.check_size(text)
-        meta = {"title": title, "status": "draft", "updated": dt.date.today().isoformat()}
+        meta = {"title": title, "status": "draft", "updated": dt.date.today().isoformat(), **(mark or {})}
         data = (wiki.dump_front(meta) + text).encode("utf-8", "replace")
         if folder:
             parent, rel, _ = reach(project, folder)

@@ -860,8 +860,8 @@ def test_the_api_flow_never_returns_the_key(workspace, llm, fake_cli, project, m
         assert c.put("/api/settings/direct", json={}).status_code == 403  # the guard covers the new routes
         assert c.post("/api/settings/direct/models").status_code == 403
     assert KEY not in everything(replies)
-    for file in backends.settings_path().parent.glob("*"):
-        if file.name != "vault.json":
+    for file in backends.settings_path().parent.rglob("*"):   # sessions/ (kept sessions) is a folder
+        if file.is_file() and file.name != "vault.json":
             assert KEY not in file.read_text(encoding="utf-8", errors="replace"), file
     with open(backends.settings_path(), encoding="utf-8") as handle:
         assert KEY not in handle.read()

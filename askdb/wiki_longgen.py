@@ -23,7 +23,7 @@ import secrets
 from . import backends, wiki, wiki_build, wiki_fs, wiki_limits
 from .ingest import redact
 
-MAX_CONTINUE = 8  # continuations of one cut reply
+MAX_CONTINUE = 16  # continuations of one cut reply
 TAIL = 3000  # characters of the cut reply's end sent with a continuation
 MIN_OVERLAP = 20  # a repeated piece shorter than this counts only when it starts at a line's start
 SCOPE_PART = 60_000  # characters of the page one call changes; a longer scope goes part by part

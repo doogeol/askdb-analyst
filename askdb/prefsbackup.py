@@ -14,7 +14,8 @@ Restoring (`preview`, then `restore`):
 - on the PC that made it (`machine()`), everything comes back as it was;
 - on another PC the consents are cleared, so the person agrees again there: the consent of each app
   connection, its environment consent, the direct connection's consent, the wider-use switches, the
-  connection tests and the "use anyway" marks. The share address (this PC's own) is cleared too;
+  connection tests and the "use anyway" marks. The share address (this PC's own) is cleared too, the
+  PC-to-PC switch and consent are cleared, and the paired PCs are dropped (the identity key is not here);
 - a program path (Claude Code and the others) that is not a file on this PC is cleared, on any PC;
 - the storage location (`location.json`) is applied only when the person says so (`apply_location`):
   the paths are shown first. Otherwise this PC's own stays;
@@ -49,7 +50,8 @@ TOTAL_MAX = 16 * 1024 * 1024
 MIN_PASSPHRASE = 8
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 AAD = b"askdb-settings-vault/1"
-LEFT_OUT = ["app-usage.json (사용 횟수 기록)", "share-log.jsonl, app.log (기록)", "migration.json"]
+LEFT_OUT = ["app-usage.json (사용 횟수 기록)", "share-log.jsonl, app.log, peer-audit.jsonl (기록)", "migration.json",
+            "peer/ (이 PC의 연결용 키와 초대)"]
 
 
 class ArchiveError(RuntimeError):
@@ -311,6 +313,14 @@ def plan(manifest: dict, files: dict[str, bytes], apply_location: bool) -> tuple
             if value.get("address") or value.get("enabled"):
                 value["address"], value["enabled"] = None, False
                 notes["cleared"].append("공유: 이 PC의 주소 (다른 PC의 것이라 끕니다)")
+        elif name == "peer.json" and not same:
+            if value.get("consent") or value.get("on") or value.get("address"):
+                value["consent"], value["on"], value["address"] = None, False, None
+                notes["cleared"].append("다른 PC와 연결: 동의와 주소 (이 PC에서 다시 켜야 합니다)")
+        elif name == "peers.json" and not same:
+            if value.get("peers"):
+                value["peers"] = []
+                notes["cleared"].append("다른 PC와 연결: 짝지은 PC (키가 이 PC에 없어 다시 짝지어야 합니다)")
         elif name == "location.json":
             here = _json(_current(name)) or {}
             notes["location"] = {"archive": value.get("workspace"), "here": here.get("workspace"),

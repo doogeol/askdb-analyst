@@ -136,7 +136,8 @@ def test_a_pptx_run_of_a_mark_has_its_colour_and_is_bold():
     for words, kind in (("12.5%", "n"), ("주의", "w")):
         assert str(by_text[words].font.color.rgb) == keywords.COLOURS[kind] and by_text[words].font.bold
     assert not any("{{" in run.text for run in runs)
-    assert by_text["머리"].font.bold and str(by_text["머리"].font.color.rgb) != keywords.COLOURS["k"]  # a title: its own colour
+    title = next(run for run in runs if "머리" in run.text)   # a title: its words alone, in its own colour (slide_plan)
+    assert title.text == "제목 머리" and str(title.font.color.rgb) != keywords.COLOURS["k"]
 
 
 # ---- plain text and source ---------------------------------------------------------------------

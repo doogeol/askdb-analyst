@@ -5,6 +5,7 @@
 import { h, btn, icon, dataTable, codeBlock, openDialog, busy } from "./ui.js";
 import { renderText } from "./markdown.js";
 import { diagramNode } from "./wikidiagram.js";
+import { checkIn } from "./tableqa.js";
 import * as relpics from "./relpics.js";
 import * as keywords from "./keywords.js";
 
@@ -52,10 +53,12 @@ function drawChart(box) {
 
 const simpleTable = (align, columns, rows) => {
   const side = (i) => (align[i] === "right" ? "n" : "wrap");
-  return h("div", { class: "card tablecard" },
+  const card = h("div", { class: "card tablecard" },
     h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "표" }, h("table", null,
       h("thead", null, h("tr", null, columns.map((cell, i) => h("th", { scope: "col", class: side(i) }, cell)))),
       h("tbody", null, rows.map((cells) => h("tr", null, cells.map((cell, i) => h("td", { class: side(i) }, cell))))))));
+  checkIn(card);   // the layout gate (tableqa.js)
+  return card;
 };
 
 // What a block shows first instead of its code; the code is one press away (코드 보기), never the default view.
@@ -88,7 +91,9 @@ export function markdown(env, text, { code = false } = {}) {
     table: simpleTable,
     openExternal: (url) => app.openExternal(url),
   };
-  return h("div", { class: "md" }, renderText(text, ctx));
+  const md = h("div", { class: "md" }, renderText(text, ctx));
+  checkIn(md);   // arrows at a line start (tableqa.js)
+  return md;
 }
 
 const area = (id, rows, max, value = "") => {
@@ -345,26 +350,32 @@ register("wiki", {
 
 // --- diagram: the in-app renderer, with its source one press away ---------------------------------------------
 
+const langOf = (card) => (card?.lang === "mermaid" || card?.lang === "wave" ? card.lang : "diagram");
+
 register("diagram", {
   label: "다이어그램", glyph: "diagram", titled: true,
   body(card, { app }) {
-    const code = codeBlock(card.source, { lang: card.lang === "mermaid" ? "mermaid" : "diagram", key: `dc-${card.id}-source` });
+    const code = codeBlock(card.source, { lang: langOf(card), key: `dc-${card.id}-source` });
     code.hidden = true;
     const toggle = btn("원본 보기", () => {
       code.hidden = !code.hidden;
       toggle.setAttribute("aria-expanded", String(!code.hidden));
       toggle.textContent = code.hidden ? "원본 보기" : "원본 닫기";
     }, { kind: "quiet small", attrs: { "aria-expanded": "false", "data-key": `dc-source-${card.id}` } });
-    return h("div", { class: "dc-diagram" }, diagramNode(app, card.source, false, card.lang === "mermaid" ? "mermaid" : "diagram"),
+    return h("div", { class: "dc-diagram" }, diagramNode(app, card.source, false, langOf(card)),
       h("div", { class: "dc-diagram-foot" }, toggle), code);
   },
   edit(card) {
     const title = line("dc-diagram-title", 80, card?.title || "", "예: 데이터 흐름");
     const source = area("dc-diagram-source", 12, 20000, card?.source || "");
     source.classList.add("mono");
+    const kind = h("select", { class: "input", id: "dc-diagram-lang" },
+      [["diagram", "상자 다이어그램"], ["mermaid", "mermaid"], ["wave", "파형 (wave)"]].map(([value, label]) => h("option", { value }, label)));
+    kind.value = langOf(card);
     return ask({ title: card ? "다이어그램 고치기" : "다이어그램 카드", wide: true, ok: card ? "바꾸기" : "넣기", focus: source,
-      fields: [labelled(title, "이름"), labelled(source, "원본", "위키의 다이어그램과 같은 글입니다(상자 다이어그램 또는 mermaid).")],
-      read: () => (source.value.trim() ? { op: "diagram", title: title.value.trim(), source: source.value } : "원본을 적어 주세요.") });
+      fields: [labelled(title, "이름"), labelled(kind, "종류"),
+        labelled(source, "원본", "위키의 다이어그램과 같은 글입니다(상자 다이어그램, mermaid 또는 파형).")],
+      read: () => (source.value.trim() ? { op: "diagram", title: title.value.trim(), source: source.value, lang: kind.value } : "원본을 적어 주세요.") });
   },
 });
 

@@ -7,9 +7,11 @@ import { extCard } from "./extensions.js";
 import { shareCard } from "./sharesettings.js";
 import { accessCard } from "./accesssettings.js";
 import { searchCard } from "./searchsettings.js";
+import { hubCard } from "./hub.js";
 import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
 import { wikiCard } from "./wikisettings.js";
 import { liveCard } from "./livesettings.js";
+import { subworkCard } from "./subworksettings.js";
 import { WORDS, levelOr } from "./visuals.js";
 import { settingsSection as koguardCard } from "./koguard.js";
 import { settingsCard as organizeCard } from "./autoorg.js";
@@ -18,7 +20,7 @@ import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
 import * as keywords from "./keywords.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
-  summary, switchControl, toast, viewhead, when, windowChip, windowSource, UNKNOWN_WINDOW } from "./ui.js";
+  num, summary, switchControl, toast, viewhead, when, windowChip, windowSource, UNKNOWN_WINDOW } from "./ui.js";
 
 const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,200}$/;
 const CUSTOM = "(custom)";  // not a valid model ID, so it cannot collide with one
@@ -51,8 +53,8 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, access, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
-let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index;
+let shares, access, relay, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
+let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index, sessions;
 // The sections, in the order of the page and of the index beside it.
 const SECTIONS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
@@ -64,6 +66,7 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["conversation", "긴 대화", "긴 대화와 긴 답을 다루는 방법입니다."],
   ["talk", "시각화", "질문 창의 답에 표·차트·다이어그램을 함께 넣을지 정합니다."],
   ["organize", "정리", "새 대화, 노트, 자료를 알맞은 폴더로 옮기는 자동 정리의 설정입니다."],
+  ["agent", "에이전트", "큰 일을 여러 일꾼이 나눠 하는 방식(병렬 일꾼 수, 깊이)과 대화·노트 창 하나의 보조 일꾼 수입니다."],
   ["pictures", "그림 읽기", "문서 속 그림을 AI 모델이 읽어 뜻을 저장합니다. 동의해야 켜집니다."],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["live", "실시간 웹", "질문할 때 웹사이트를 지금 읽는 양의 상한입니다."],
@@ -71,7 +74,8 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
-  ["share", "공유", "위키 노트를 이 PC가 여는 링크로 보냅니다. 꺼져 있으면 아무것도 열지 않습니다."],
+  ["share", "접속 및 공유", "askdb를 다른 PC에서 여는 주소와, 노트·대화·대시보드를 이 PC가 여는 링크로 보내는 방식(개인 IP · 테일스케일 · 일반 오픈 공유)입니다. 꺼져 있으면 아무것도 열지 않습니다."],
+  ["hub", "중계 서버 모드", "같은 네트워크의 다른 PC들이 공유를 맡겨 두는 곳을 이 PC에 엽니다. 꺼져 있으면 아무것도 하지 않습니다."],
   ["screen", "화면", "테마, 화면 모드, 줄 간격, 이름 색 구분, 키워드 색, 고급 기능 표시는 이 계정의 설정 폴더(ui.json)에 저장되어 주소나 포트, 창이 바뀌어도 그대로입니다."],
   ["project", "이 프로젝트", ""],
   ["tools", "OpenCode에서 직접 쓰기 (선택)", "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 쓰세요."]];
@@ -103,12 +107,16 @@ export function init(given) {
   connCards = connectionsCard(app, cardsBox, { detail: showDetail });
   chatCard(app, secs.chat.card);
   shares = shareCard(app, secs.share.card);
+  relay = hubCard(app, secs.hub.card);
   network = netCard(app, secs.network.card);
   liveCard(app, secs.live.card);
+  subworkCard(app, secs.agent.card);
   ext = extCard(app, secs.ext.card);
   search = searchCard(app, secs.search.card);
   wikiSize = wikiCard(app, secs.wiki.card);
   secs.answers.el.append(koguardCard(app));  // 언어 점검: its own card, saved at once
+  sessions = h("div", { class: "card set-card", "data-key": "session-card" });
+  secs.answers.el.append(sessions);  // 대화 세션 유지: its own card, saved at once
   organize = organizeCard(app, secs.organize.card);
   app.openOrganizeSettings = () => open("organize");
   bindPictures(app);
@@ -228,7 +236,7 @@ export function reset() {
 
 export const testing = () => !!test?.running;
 
-export function leave() { unmark(); }
+export function leave() { unmark(); clearTimeout(sessionTimer); }
 
 export async function enter() {
   const id = wanted;
@@ -241,11 +249,13 @@ export async function enter() {
   accountInfo.load();
   prefsBackup.load();
   shares.load();
+  relay.load();
   network.load();
   ext.load();
   search.load();
   catalog.load();
   wikiSize.load();
+  loadSessions();
   organize.load();
   pictures.load();
   try {
@@ -297,12 +307,56 @@ const backendOf = (id) => data.backends.find((b) => b.id === id);
 let citeKept = null;
 const savedCite = () => (typeof data.settings.cite === "boolean" ? data.settings.cite : citeKept ?? true);
 const savedFollowups = () => data.settings.followups !== false;
-const MODES = [["fast", "빠른 답"], ["normal", "보통"], ["detailed", "자세히"]];
-const LIMITS = [[null, "없음"], [10, "10분"], [30, "30분"], [60, "1시간"], [120, "2시간"]];
-const savedMode = () => (MODES.some(([id]) => id === data.settings.answer_mode) ? data.settings.answer_mode : "normal");
+const MODES = [["auto", "자동"], ["light", "가벼운"], ["normal", "보통"], ["deep", "깊은"]];
+// 설정 › 답변 › 시간 제한 (settings.time_limits, seconds; null: 제한 없음): one row per wait (waits.ITEMS).
+const UNITS = [["s", "초", 1], ["m", "분", 60], ["h", "시간", 3600]];
+const limitItems = () => data?.time_limit_items?.items || [];
+const limitFixed = () => data?.time_limit_items?.fixed || [];
+// Rows whose numbers are the sub-workers' own settings (waits.LINKED; 설정 › 에이전트 shows the same): typed here,
+// saved by the row's own 저장 through PUT /api/subwork/settings (not with the bar of unsaved changes).
+const limitLinked = () => data?.time_limit_items?.linked || [];
+const linkedTyped = {};  // field key -> what was typed and is not saved yet
+const linkedText = (field) => (field.key in linkedTyped ? linkedTyped[field.key] : String(field.value));
+const linkedProblem = (field) => {
+  const typed = linkedText(field).trim();
+  if (field.choices) return field.choices.some(([id]) => id === typed) ? "" : `${field.label}: 고를 수 없는 값입니다.`;
+  if (!/^\d+$/.test(typed) || Number(typed) < field.least || Number(typed) > field.most) {
+    return `${field.label}: ${num(field.least)}부터 ${num(field.most)}까지의 정수입니다.`;
+  }
+  return "";
+};
+const linkedChanges = (row) => Object.fromEntries(row.fields.filter((f) => f.key in linkedTyped && linkedText(f).trim() !== String(f.value))
+  .map((f) => [f.key, f.choices ? linkedText(f).trim() : Number(linkedText(f).trim())]));
+const limitForm = (seconds, count = false) => {
+  if (count) return seconds === null || seconds === undefined ? { none: true, amount: "", unit: "n" } : { none: false, amount: String(seconds), unit: "n" };
+  if (seconds === null || seconds === undefined) return { none: true, amount: "", unit: "m" };
+  const [id, , size] = [...UNITS].reverse().find(([, , n]) => seconds % n === 0) || UNITS[0];
+  return { none: false, amount: String(seconds / size), unit: id };
+};
+const isCount = (item) => item.unit === "count";
+const savedLimits = () => Object.fromEntries(limitItems().map((item) => [item.id, limitForm(data.settings.time_limits?.[item.id] ?? null, isCount(item))]));
+const limitSeconds = (form) => {
+  if (form.none) return null;
+  const typed = String(form.amount).trim();
+  if (!/^\d+$/.test(typed)) return NaN;
+  return Number(typed) * (form.unit === "n" ? 1 : UNITS.find(([id]) => id === form.unit)?.[2] || 1);
+};
+const limitsBody = (forms) => Object.fromEntries(limitItems().map((item) => [item.id, limitSeconds(forms[item.id] || { none: true })]));
+const limitsDirty = () => !!draft?.time_limits && JSON.stringify(limitsBody(draft.time_limits)) !== JSON.stringify(limitsBody(savedLimits()));
+const plainSeconds = (n) => (n % 86400 === 0 ? `${n / 86400}일` : n % 3600 === 0 ? `${n / 3600}시간` : n % 60 === 0 ? `${n / 60}분` : `${n}초`);
+const limitProblem = (item, form) => {
+  const n = limitSeconds(form);
+  if (n === null) return "";
+  if (!Number.isSafeInteger(n)) return `${item.label}: 숫자(정수)로 적거나 '제한 없음'을 고르세요.`;
+  const said = (x) => (isCount(item) ? `${x.toLocaleString("ko-KR")}회` : plainSeconds(x));
+  if (n < item.least || n > item.most) return `${item.label}: ${said(item.least)}부터 ${said(item.most)}까지입니다.`;
+  return "";
+};
+const limitsProblem = () => (draft?.time_limits ? limitItems().map((item) => limitProblem(item, draft.time_limits[item.id] || { none: true })).find(Boolean) || "" : "");
+const savedMode = () => (MODES.some(([id]) => id === data.settings.answer_mode) ? data.settings.answer_mode : "auto");
 const savedCache = () => data.settings.answer_cache === true;
-const savedLimit = () => (typeof data.settings.answer_limit === "number" ? data.settings.answer_limit : null);
-const answerKeys = () => ({ answer_mode: draft.answer_mode, answer_cache: draft.answer_cache, answer_limit: draft.answer_limit });
+const answerKeys = () => ({ answer_mode: draft.answer_mode, answer_cache: draft.answer_cache,
+  ...(limitItems().length ? { time_limits: limitsBody(draft.time_limits) } : {}) });
 // 설정 › 대화 › 길이 제한 (settings.length): 0 is 제한 없음. Typed as text, compared as numbers.
 const LENGTH_MAX = { answer_chars: 50_000_000, history_turns: 100_000 };
 const savedLength = () => {
@@ -345,7 +399,7 @@ const savedChatMode = () => (data.settings.chat_mode === "plain" ? "plain" : "da
 function ensureDraft() {
   if (draft || !data) return;
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
-    answer_mode: savedMode(), answer_cache: savedCache(), answer_limit: savedLimit(),
+    answer_mode: savedMode(), answer_cache: savedCache(), time_limits: savedLimits(),
     length: savedLength(), windows: {},
     visuals: savedVisuals(), chat_mode: savedChatMode() };
   for (const backend of data.backends) {
@@ -387,7 +441,7 @@ const directProblem = () => {
 const connectionDirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend)
   || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
-  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || draft.answer_limit !== savedLimit()
+  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || limitsDirty()
   || lengthDirty() || windowsDirty()
   || draft.visuals !== savedVisuals() || draft.chat_mode !== savedChatMode();
 const modelError = () => {
@@ -932,15 +986,13 @@ function paintAnswers() {
   if (!data || !draft) return;
   const active = document.activeElement;
   // the switch repaints itself
-  if (answers.contains(active) && ["cite", "followups", "answer-cache", "answer-mode", "answer-limit", "chat-mode-data", "chat-mode-plain"].includes(active.getAttribute("data-key"))) return;
+  if (answers.contains(active) && ["cite", "followups", "answer-cache", "answer-mode", "chat-mode-data", "chat-mode-plain"].includes(active.getAttribute("data-key"))) return;
+  if (answers.contains(active) && active.getAttribute("data-key")?.startsWith("limit-")) return;  // being typed or chosen
   const modeSelect = h("select", { id: "answer-mode", "data-key": "answer-mode", "aria-describedby": "answer-mode-help",
     onchange: (e) => { draft.answer_mode = e.target.value; saveError = null; paintFooter(); } },
   MODES.map(([id, label]) => h("option", { value: id }, label)));
   modeSelect.value = draft.answer_mode;
-  const limitSelect = h("select", { id: "answer-limit", "data-key": "answer-limit", "aria-describedby": "answer-limit-help",
-    onchange: (e) => { draft.answer_limit = e.target.value ? Number(e.target.value) : null; saveError = null; paintFooter(); } },
-  LIMITS.map(([id, label]) => h("option", { value: id === null ? "" : String(id) }, label)));
-  limitSelect.value = draft.answer_limit === null ? "" : String(draft.answer_limit);
+  const limits = limitsTable();
   fill(answers,
     switchControl({ label: "근거 번호 표시", checked: draft.cite, key: "cite", describedby: "cite-help",
       onchange: (next) => { draft.cite = next; saveError = null; paintFooter(); } }),
@@ -951,16 +1003,95 @@ function paintAnswers() {
       onchange: (next) => { draft.followups = next; saveError = null; paintFooter(); } }),
     h("p", { class: "help", id: "followups-help" }, "마지막 답 아래에 이어서 물어볼 질문을 3개까지 보입니다. 누르면 바로 보냅니다."),
     h("div", { class: "field" }, h("label", { for: "answer-mode" }, "답 방식 기본값"), modeSelect,
-      h("p", { class: "help", id: "answer-mode-help" }, "빠른 답은 추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 자세히는 충분히 탐색하고 길게 설명합니다. 대화마다 따로 고를 수도 있습니다.")),
+      h("p", { class: "help", id: "answer-mode-help" }, "자동은 질문을 보고 방식을 고릅니다. 가벼운은 검사 일부를 건너뛰어 빨리 답하고, 깊은은 보조가 나눠 조사해 모델을 더 여러 번 부릅니다. 대화마다 따로 고를 수도 있습니다.")),
     switchControl({ label: "같은 질문 다시 보기", checked: draft.answer_cache, key: "answer-cache", describedby: "answer-cache-help",
       onchange: (next) => { draft.answer_cache = next; saveError = null; paintFooter(); } }),
     h("p", { class: "help", id: "answer-cache-help" }, "같은 프로젝트에서 10분 안에 똑같은 질문을 하고 자료가 그대로면 이전 답을 바로 보여 줍니다. 꺼 두면 늘 새로 답합니다."),
-    h("div", { class: "field" }, h("label", { for: "answer-limit" }, "시간 제한"), limitSelect,
-      h("p", { class: "help", id: "answer-limit-help" }, "없음이면 답이 올 때까지 기다립니다. 언제든 중지할 수 있습니다.")),
+    limits,
     h("h3", { class: "set-group" }, "새 대화"),
     segment("chat-mode", "기본 모드", [["data", "자료 질문"], ["plain", "일반 대화"]], draft.chat_mode,
       (value) => { draft.chat_mode = value; saveError = null; paintFooter(); },
       "새 대화를 어떤 방식으로 시작할지 정합니다. 등록한 자료가 하나도 없으면 일반 대화로 시작합니다."));
+}
+
+// 설정 › 답변 › 시간 제한: a row per wait, each 제한 없음 or a number with its unit, and what happens when it is reached.
+function limitsTable() {
+  const problem = h("p", { class: "error", id: "limits-error", role: "alert" }, limitsProblem());
+  problem.hidden = !problem.textContent;
+  const changed = () => { saveError = null; problem.textContent = limitsProblem(); problem.hidden = !problem.textContent; paintFooter(); };
+  const setAll = (forms) => { document.activeElement?.blur?.(); draft.time_limits = forms; paintAnswers(); paintFooter(); };
+  const rows = limitItems().map((item) => {
+    const form = draft.time_limits[item.id] || (draft.time_limits[item.id] = limitForm(item.default, isCount(item)));
+    const id = `limit-${item.id}`;
+    const none = h("input", { type: "checkbox", id: `${id}-none`, "data-key": `${id}-none`, checked: form.none,
+      onchange: (e) => { form.none = e.target.checked; if (!form.none && !form.amount) { Object.assign(form, limitForm(item.default ?? (isCount(item) ? 50 : Math.max(item.least, 600)), isCount(item))); form.none = false; } paintAnswers(); changed(); } });
+    const amount = h("input", { type: "text", inputmode: "numeric", id: `${id}-amount`, "data-key": `${id}-amount`, value: form.amount,
+      disabled: form.none, "aria-label": `${item.label} 값`, size: 6,
+      oninput: (e) => { form.amount = e.target.value; changed(); } });
+    const unit = isCount(item) ? h("span", null, "회") : h("select", { id: `${id}-unit`, "data-key": `${id}-unit`, disabled: form.none, "aria-label": `${item.label} 단위`,
+      onchange: (e) => { form.unit = e.target.value; changed(); } }, UNITS.map(([u, word]) => h("option", { value: u }, word)));
+    if (!isCount(item)) unit.value = form.unit;
+    return h("tr", null, h("th", { scope: "row" }, item.label),
+      h("td", null, h("label", { class: "check" }, none, "제한 없음"), " ", amount, " ", unit),
+      h("td", { class: "help" }, `닿으면: ${item.reached}`));
+  });
+  const linked = limitLinked().map((row) => linkedRow(row));
+  const fixed = limitFixed().map((item) => h("tr", { class: "fixed" }, h("th", { scope: "row" }, item.label),
+    h("td", null, `${item.value} · 변경 불가`), h("td", { class: "help" }, item.why)));
+  return h("div", { class: "field" },
+    h("h3", { class: "set-group", id: "limits-title" }, "시간 제한과 한도"),
+    h("p", { class: "help" }, "모델과 도구의 응답은 기본으로 끝까지 기다리고, 질문 하나의 모델 차례와 도구 호출 수도 기본으로 제한이 없습니다. "
+      + "제한이 없으면 헷갈린 모델이 오래 돌며 비용이 늘 수 있으니, 상태 표시줄의 횟수를 보고 필요하면 중지를 누르세요. 같은 조회가 반복되면 알려 줍니다."),
+    h("div", { class: "actions" },
+      btn("모두 제한 없음", () => setAll(Object.fromEntries(limitItems().map((i) => [i.id, limitForm(null, isCount(i))])))),
+      btn("기본값으로", () => setAll(Object.fromEntries(limitItems().map((i) => [i.id, limitForm(i.default, isCount(i))]))))),
+    h("table", { class: "limits", "aria-labelledby": "limits-title" },
+      h("thead", null, h("tr", null, h("th", { scope: "col" }, "항목"), h("th", { scope: "col" }, "제한"), h("th", { scope: "col" }, "닿으면"))),
+      h("tbody", null, ...rows, ...linked, ...fixed)),
+    problem);
+}
+
+// One row of limitLinked: its fields (a count or a choice) and a 저장 of its own.
+function linkedRow(row) {
+  const note = h("p", { class: "error", role: "alert", id: `limit-${row.id}-error` });
+  let failed = "";  // what the last save said
+  const save = btn("저장", async (event) => {
+    const changes = linkedChanges(row);
+    if (!Object.keys(changes).length) return;
+    await busy(event.currentTarget, async () => {
+      try {
+        const saved = await app.api("/api/subwork/settings", "PUT", changes);
+        for (const field of row.fields) field.value = saved[field.key];  // every row that shows these values
+        for (const other of limitLinked()) for (const field of other.fields) if (field.key in saved) field.value = saved[field.key];
+        for (const field of row.fields) delete linkedTyped[field.key];
+        failed = "";
+        toast("저장했습니다.");
+      } catch (error) {
+        failed = error.message;
+      }
+    });
+    refresh();
+  }, { kind: "small", attrs: { "data-key": `limit-${row.id}-save` } });
+  const refresh = () => {
+    const problem = row.fields.map(linkedProblem).find(Boolean) || "";
+    save.disabled = !!problem || !Object.keys(linkedChanges(row)).length;
+    note.textContent = problem || failed;
+    note.hidden = !note.textContent;
+  };
+  const controls = row.fields.map((field) => {
+    const id = `limit-${row.id}-${field.key}`;
+    const control = field.choices
+      ? h("select", { id, "data-key": id, "aria-label": `${row.label} ${field.label}`,
+        onchange: (e) => { linkedTyped[field.key] = e.target.value; refresh(); } },
+      field.choices.map(([value, word]) => h("option", { value, selected: linkedText(field) === value }, word)))
+      : h("input", { type: "text", inputmode: "numeric", id, "data-key": id, size: 5, value: linkedText(field),
+        "aria-label": `${row.label} ${field.label}`, oninput: (e) => { linkedTyped[field.key] = e.target.value; refresh(); } });
+    return h("span", { class: "linked-field" }, h("label", { for: id }, `${field.label} `), control, field.unit ? ` ${field.unit}` : "");
+  });
+  refresh();
+  return h("tr", { class: "linked" }, h("th", { scope: "row" }, row.label),
+    h("td", null, ...controls.flatMap((control, i) => (i ? [" · ", control] : [control])), " ", save, note),
+    h("td", { class: "help" }, `닿으면: ${row.reached}. 설정 › 에이전트와 같은 값입니다`));
 }
 
 // 설정 › 대화 › 길이 제한: saved with the connection choice, like the citation switch (one bar of unsaved changes).
@@ -1474,7 +1605,7 @@ function paintBar() {
           saveError = error;
         }
       }).then(paintAi), { kind: "primary", attrs: {
-        "data-key": "save", disabled: !changed || testing() || !!modelError() || !!lengthProblem() || !!windowProblem() } })));
+        "data-key": "save", disabled: !changed || testing() || !!modelError() || !!lengthProblem() || !!windowProblem() || !!limitsProblem() } })));
   if (wasHidden) keepClear();
 }
 
@@ -1631,6 +1762,9 @@ function buildScreen() {
     describedby: "advanced-help", onchange: (next) => app.setAdvanced(next) });
   syntaxSwitch = switchControl({ label: "코드 문법 색", checked: app.syntax(), key: "syntax",
     describedby: "syntax-help", onchange: (next) => app.setSyntax(next) });
+  // 창 전환 시 맨 아래로 (scrollbottom.js): on unless switched off; read by ask.js each time a conversation is shown.
+  const bottomSwitch = switchControl({ label: "창 전환 시 맨 아래로", checked: app.pref("scrollBottom") !== false,
+    key: "scroll-bottom", describedby: "scroll-bottom-help", onchange: (next) => app.setPref("scrollBottom", !!next) });
   limits = h("div", { class: "notes" });
   limits.hidden = true;
   versionLine = h("p", { class: "help num" });
@@ -1650,6 +1784,9 @@ function buildScreen() {
     segment("kindIcons", "아이콘 크기/굵기", [["normal", "보통"], ["bold", "크고 굵게"]], app.pref("kindIcons"),
       (value) => app.setKindIcons(value), "목록 앞의 종류 아이콘을 키우고 선을 굵게 합니다."),
     keywordRow(),
+    h("div", { class: "set-row set-advanced" }, bottomSwitch,
+      h("p", { class: "help", id: "scroll-bottom-help" },
+        "다른 대화나 화면에 갔다가 돌아오면 대화의 맨 아래(가장 최근 내용)를 보여 줍니다. 끄면 보던 자리로 돌아갑니다. 답이나 딥리서치가 진행 중일 때 맨 아래에 있으면 새 내용을 따라 내려갑니다.")),
     h("div", { class: "set-row set-advanced" }, syntaxSwitch,
       h("p", { class: "help", id: "syntax-help" },
         "코드, SQL, 파일 미리보기에 문법 색을 입힙니다. 끄면 모두 한 가지 색으로 보이며, 복사되는 글자는 같습니다.")),
@@ -2147,4 +2284,74 @@ function paintBackups() {
       : h("p", { class: "help" }, "아직 백업이 없습니다."),
     scanBlock(list));
   holdFocus();
+}
+
+// --- 대화 세션 유지 (askdb/keepsession.py): saved at once, apart from the connection's draft ----------
+
+const IDLE = [[10, "10분"], [30, "30분"], [60, "1시간"], [180, "3시간"], [0, "안 함"]];
+let kept = null, sessionTimer = null, sessionError = "";
+
+async function loadSessions() {
+  clearTimeout(sessionTimer);
+  try {
+    kept = await app.api("/api/settings/sessions");
+  } catch (error) {
+    if (!kept) fill(sessions, errorCallout(error, loadSessions));
+    return;
+  }
+  paintSessions();
+  // the live line: looked at again while this screen is open and a server is kept
+  if (kept.pool.count && app.state.view === "settings") sessionTimer = setTimeout(loadSessions, 5000);
+}
+
+async function sessionChange(work) {
+  sessionError = "";
+  try {
+    await work();
+  } catch (error) {
+    sessionError = error.message;
+  }
+  await loadSessions();
+}
+
+const saveSession = (change) => sessionChange(() => app.api("/api/settings", "PUT", { keep_session: change }));
+
+function paintSessions() {
+  if (!kept) return;
+  if (sessions.contains(document.activeElement) && ["INPUT", "SELECT"].includes(document.activeElement.tagName)) return;
+  const set = kept.setting;
+  const number = (name, label, min, max) => h("div", { class: "field" }, h("label", { for: `session-${name}` }, label),
+    h("input", { type: "number", class: "input", id: `session-${name}`, "data-key": `session-${name}`, min: String(min),
+      max: String(max), step: "1", inputmode: "numeric", value: String(set[name]),
+      onchange: (e) => { e.target.blur(); saveSession({ [name]: Number(e.target.value) }); } }));
+  const idle = h("select", { id: "session-idle", "data-key": "session-idle",
+    onchange: (e) => { e.target.blur(); saveSession({ idle_min: Number(e.target.value) }); } },
+  IDLE.map(([value, word]) => h("option", { value: String(value) }, word)));
+  idle.value = String(set.idle_min);
+  fill(sessions,
+    switchControl({ label: "대화 세션 유지", checked: set.on, key: "keep-session", describedby: "keep-session-help",
+      onchange: (next) => saveSession({ on: next }) }),
+    h("p", { class: "help", id: "keep-session-help" },
+      `대화 하나, 노트 하나, 깊이 조사 하나마다 AI 프로그램의 대화를 이어 씁니다. 다음 질문에는 새 내용만 보내 더 빠릅니다. 대화 기록은 AI 프로그램이 자기 폴더(~/.claude, ~/.codex, OpenCode 데이터 폴더)에 저장하며 업무 자료가 들어 있습니다. askdb는 이 기록을 백업·내보내기·공유에 넣지 않고, 대화를 지우면 함께 지우며, ${num(set.days)}일 뒤 지웁니다.`),
+    sessionError && h("p", { class: "error", role: "alert" }, sessionError),
+    h("div", { class: "row" }, h("p", { class: "grow num", "data-key": "session-count" }, `저장된 세션 ${num(kept.count)}개`),
+      btn("지우기", async (e) => {
+        const button = e.currentTarget;
+        if (!await confirmDialog({ title: "저장된 세션 지우기", ok: "지우기", danger: true,
+          text: "AI 프로그램 폴더의 대화 기록을 지웁니다. 다음 질문은 새 세션으로 시작합니다." })) return;
+        await busy(button, () => sessionChange(async () => {
+          const done = (await app.api("/api/settings/sessions/clear", "POST")).cleared;
+          toast(done.missing ? `지웠습니다. 기록 파일을 찾지 못한 세션이 ${num(done.missing)}개 있습니다.` : "저장된 세션을 지웠습니다");
+        }));
+      }, { kind: "small", attrs: { "data-key": "session-clear", disabled: !kept.count } })),
+    number("servers", "켜 둘 세션 서버 수", 1, 20),
+    h("div", { class: "field" }, h("label", { for: "session-idle" }, "놀면 종료"), idle),
+    number("memory_mb", "메모리 한도 (MB)", 512, 65536),
+    h("div", { class: "row" }, h("p", { class: "grow num", "data-key": "session-live" },
+      `켜 둔 세션 ${num(kept.pool.count)}개 · 약 ${num(kept.pool.mb)} MB`),
+      btn("모두 종료", (e) => busy(e.currentTarget, () => sessionChange(
+        () => app.api("/api/settings/sessions/stop", "POST"))), { kind: "small",
+        attrs: { "data-key": "session-stop", disabled: !kept.pool.count } })),
+    h("p", { class: "help" }, "세션 서버가 꺼져도 잃는 것은 없습니다. 다음 질문은 지금까지의 대화를 담아 새 세션으로 시작합니다."),
+    h("p", { class: "help" }, "서버 설정은 세션마다 프로그램을 켜 두는 OpenCode에만 해당합니다. Claude Code와 Codex는 켜 두는 프로그램이 없습니다."));
 }

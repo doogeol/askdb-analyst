@@ -17,7 +17,7 @@ import duckdb
 from anyio import to_thread
 from starlette.routing import Route
 
-from . import (agent, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs,
+from . import (agent, aijobs, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs,
                wiki_history, wiki_limits, wiki_links, wiki_notes, wiki_ocr, wiki_text)
 from .ingest import redact
 
@@ -30,7 +30,7 @@ INDEX_QUIET, INDEX_MOST, INDEX_AGAIN, INDEX_TRIES = 20.0, 120.0, 30.0, 3
 
 def answering(hub) -> bool:
     """Whether the build's next call must wait."""
-    return (bool(hub.asks) or bool(hub.assist.get("running"))
+    return (bool(hub.asks) or bool(aijobs.running(hub))
             or bool(hub.eval.get("running")) and hub.eval.get("phase") not in (None, "queued"))
 
 

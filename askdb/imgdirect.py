@@ -96,7 +96,7 @@ def _text_of(content) -> str:
 class Client:
     """A blocking, thread-safe client of one model on the direct connection."""
 
-    def __init__(self, section: dict, model: str, key=_UNSET, timeout: float = 300.0, pool: int = 4):
+    def __init__(self, section: dict, model: str, key=_UNSET, timeout: float | None = None, pool: int = 4):
         try:
             base_url = direct.check_base_url(section.get("base_url"), bool(section.get("allow_http")))
         except ValueError as exc:
@@ -112,7 +112,7 @@ class Client:
         if key is not None and (any(ch in key for ch in "\r\n\0") or not key.isascii()):
             raise BackendError("API 키에 HTTP 헤더로 보낼 수 없는 문자가 있습니다.")
         self._key = key or None
-        self.model, self.timeout, self.pool = model, float(timeout), max(int(pool), 1)
+        self.model, self.timeout, self.pool = model, float(timeout) if timeout else None, max(int(pool), 1)  # None: no limit
         parts = urllib.parse.urlsplit(base_url)
         self.scheme, self.hostname = parts.scheme, parts.hostname or ""
         self.port = parts.port or (443 if self.scheme == "https" else 80)
@@ -234,7 +234,7 @@ class Client:
         return text.replace(self._key, "***") if self._key else text
 
     def _seconds(self) -> str:
-        return f"{self.timeout:g}"
+        return f"{self.timeout:g}" if self.timeout else "제한 없이"
 
     def complete(self, prompt: str, pictures: list, *, max_tokens: int = 1200, temperature: float = 0.0) -> str:
         if self._closed:
@@ -246,7 +246,9 @@ class Client:
         except BackendError:
             raise
         except (TimeoutError, socket.timeout):
-            raise BackendError(f"모델이 {self._seconds()}초 안에 답하지 않았습니다") from None
+            from . import waits
+
+            raise BackendError(f"모델이 {self._seconds()}초 안에 답하지 않았습니다. " + waits.message("picture", self.timeout)) from None
         except UnicodeEncodeError:
             raise BackendError("API 키에 HTTP 헤더로 보낼 수 없는 문자가 있습니다.") from None
         except OSError as exc:

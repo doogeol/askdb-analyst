@@ -309,8 +309,13 @@ def run_config(section: dict) -> DirectRun:
     if not section["models"]:
         raise DirectError(NO_MODELS)
     key = stored_key(section)
-    # No time limit on an AI task: OpenCode's own are 5 minutes for the first byte and 15 between chunks.
-    settings = {"baseURL": section["base_url"], "headerTimeout": False, "chunkTimeout": False}
+    # No time limit on an AI task unless the person set one (설정 › 답변 › 시간 제한 '직접 연결: …', milliseconds
+    # here): OpenCode's own are 5 minutes for the first byte and 15 between chunks.
+    from . import waits
+
+    first, chunk = waits.get("direct_first"), waits.get("direct_chunk")
+    settings = {"baseURL": section["base_url"], "headerTimeout": int(first * 1000) if first else False,
+                "chunkTimeout": int(chunk * 1000) if chunk else False}
     if key:
         if section["header"]:
             settings["headers"] = {section["header"]: "{env:" + ENV_KEY + "}"}

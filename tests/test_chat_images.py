@@ -342,3 +342,58 @@ def test_a_stored_picture_is_the_bytes_that_were_sent(workspace):
     store = chats.ChatStore(Project(workspace / "shop"))
     [kept] = chat_images.save(store, cid, chat_images.decode([b64(SHOT)]))
     assert b"\n" in SHOT and chat_images.read(store, cid, kept["name"]) == (SHOT, "image/png")
+
+
+def test_the_slides_of_an_answer_carry_its_pictures(api, workspace):
+    import io
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    with client(workspace) as c:
+        cid = new_chat(c)
+        wide = png(32, 8, shade=90)
+        assert ask(c, cid, "이 화면 뭐야?", [b64(SHOT), b64(wide)]).status_code == 202
+        entry = answered(c, cid)
+        url = f"{CHATS}/{cid}/entries/{entry['id']}"
+        deck = c.get(url + "/deck").json()
+        refs = [b["ref"] for s in deck["slides"] for b in s["blocks"] if b["type"] == "image"]
+        assert refs == [{"chat": image["name"]} for image in entry["images"]]
+        reply = c.get(url + "/deck.pptx")
+        assert reply.status_code == 200
+        prs = Presentation(io.BytesIO(reply.content))
+        found = [s for slide in prs.slides for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert [s.image.blob for s in found] == [SHOT, wide]
+        assert abs(found[1].width / found[1].height - 4) < .01   # its shape kept
+        # a picture that is gone is said on its slide, and the file is still made
+        (Project(workspace / "shop").chats / "images" / cid / entry["images"][0]["name"]).unlink()
+        prs = Presentation(io.BytesIO(c.get(url + "/deck.pptx").content))
+        words = [s.text_frame.text for slide in prs.slides for s in slide.shapes if s.has_text_frame]
+        assert "사진을 읽지 못해 넣지 못했습니다: 질문과 함께 보낸 사진 1" in words
+
+
+def test_the_slides_take_a_picture_read_by_its_checked_name_only(workspace):
+    import hashlib
+    import io
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from askdb import imgjob
+
+    project = Project(workspace / "shop")
+    kept, forged = png(16, 8, shade=50), png(8, 8, shade=60)
+    sha, other = hashlib.sha256(kept).hexdigest(), "0" * 64
+    folder = imgjob.folder(project)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{sha}.png").write_bytes(kept)
+    (folder / f"{other}.png").write_bytes(forged)   # a file whose name is not its hash is not read
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None)["id"]
+    store.append(cid, {"id": "e1", "question": "구조는?", "text": "답", "evidence": [
+        {"n": 1, "kind": "image", "image": sha, "source": "shop", "path": "a.pptx"},
+        {"n": 2, "kind": "image", "image": other, "source": "shop", "path": "b.pptx"},
+        {"n": 3, "kind": "image", "image": "../../x", "source": "shop", "path": "c.pptx"}]})
+    with client(workspace) as c:
+        prs = Presentation(io.BytesIO(c.get(f"{CHATS}/{cid}/entries/e1/deck.pptx").content))
+        found = [s for slide in prs.slides for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert [s.image.blob for s in found] == [kept]
+        words = [s.text_frame.text for slide in prs.slides for s in slide.shapes if s.has_text_frame]
+        assert "사진을 읽지 못해 넣지 못했습니다: 근거 [2] b.pptx" in words

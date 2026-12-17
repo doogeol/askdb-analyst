@@ -157,6 +157,7 @@ def test_no_drawing_when_the_question_time_is_used_up(spa, fake, tmp_path, monke
     r = live.Reader(register(tmp_path / "p", spa), ["앱"])
     clock = [1000.0]
     monkeypatch.setattr(live.time, "monotonic", lambda: clock[0])
+    r.seconds = 60  # a time budget the source set (none by default since 0.8.10)
     r.started = clock[0] - r.seconds + 1  # one second left
     with pytest.raises(live.Refused) as caught:
         r.read(spa.url("/docs/"))
@@ -245,8 +246,8 @@ def test_windows_looks_for_edge_in_program_files_before_chrome(monkeypatch):
     assert found[0].replace("/", "\\").endswith(r"Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
 
 
-def test_the_page_limit_is_twenty_seconds():
-    assert webrender.PAGE_TIME == 20.0
+def test_the_page_limit_is_forty_seconds():
+    assert webrender.PAGE_TIME == 40.0
 
 
 # --- a real browser, when this PC has one -------------------------------------------------------

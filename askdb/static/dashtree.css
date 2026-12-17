@@ -65,3 +65,8 @@
 :root[data-mode=app] .dt-trow .wk-more{opacity:1}
 @media (prefers-reduced-motion:reduce){.dt-trow,.dt-tpl{transition:none}}
 @media (forced-colors:active){.dt-tpl:has(input:checked){outline:2px solid Highlight}}
+/* 'AI 작업 2개' above the tree (busymodel.jobsMark): one line, the mark first, 검토하기 when a proposal waits. */
+.dt-ai-line{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:var(--ctl-sm);padding:var(--sp-1) var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2);font:inherit;text-align:start;cursor:pointer}
+.dt-ai-line:hover{background:var(--bg-sunken);color:var(--ink)}
+.dt-ai-word{min-width:0;overflow-wrap:anywhere}
+.dt-ai-go{margin-inline-start:auto;color:var(--accent);font-weight:var(--w-med)}

@@ -413,16 +413,22 @@ def test_slides_draw_the_diagram_as_shapes():
     text = "## 구조\n\n" + diagram.EXAMPLE_STRUCTURE + "\n\n```mermaid\ngantt\ntitle x\n```"
     deck = slides.from_entry({"question": "질문", "text": text}, "p")
     blocks = [b for s in deck["slides"] for b in s.get("blocks", []) if b["type"] == "diagram"]
-    assert len(blocks) == 2 and all(svg.safe(b["svg"]) for b in blocks)
-    assert "주문 API" in words(blocks[0]["svg"]) and "그리지 못했습니다" in blocks[1]["svg"]
-    assert all(0 < b["h"] <= slides.BODY_H for b in blocks)
+    assert len(blocks) == 1 and svg.safe(blocks[0]["svg"]) and "주문 API" in words(blocks[0]["svg"])
+    failed = [(b, s) for s in deck["slides"] for b in s.get("blocks", []) if b.get("failed")]
+    assert len(failed) == 1 and "그리지 못했습니다" in failed[0][0]["text"] and "gantt" in failed[0][1]["notes"]
     from pptx import Presentation
     prs = Presentation(io.BytesIO(slides.to_pptx(deck, "p")))
-    said = " ".join(shape.text_frame.text for s in prs.slides for shape in s.shapes if shape.has_text_frame)
+
+    def all_shapes(shapes):
+        for shape in shapes:
+            yield shape
+            if shape.shape_type == 6:
+                yield from all_shapes(shape.shapes)
+    said = " ".join(sh.text_frame.text for s in prs.slides for sh in all_shapes(s.shapes) if sh.has_text_frame)
     for word in ("주문 API", "결제 모듈", "주문 요청", "그리지 못했습니다"):
         assert word in said, word
     xml = "".join(s._element.xml for s in prs.slides)
-    assert xml.count("<a:tailEnd") >= 4 and "custGeom" not in xml   # arrows with heads, no hand-made shapes
+    assert xml.count("<a:tailEnd") >= 4 and xml.count("<a:stCxn") >= 4   # arrows with heads, glued to the boxes
     for s in prs.slides:
         for shape in s.shapes:
             assert 0 <= shape.left and shape.left + shape.width <= prs.slide_width + 1

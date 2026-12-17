@@ -7,13 +7,14 @@ what could not be done is reported by name. The proposal reads TITLES AND PATHS 
 a body, and writes nothing; applying it is a separate request the person presses."""
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, connections, koguard, wiki, wiki_ai, wiki_build, wiki_fs, wiki_longgen
+from . import agent, aijobs, apps, backends, connections, koguard, wiki, wiki_ai, wiki_build, wiki_fs, wiki_longgen
 from .web_chats_tree import MAX_NAME, RULES, parse_json
 from .web_wiki_tree import gated
 
@@ -28,7 +29,8 @@ def digest(project) -> list[dict]:
     for page in wiki.pages(project):
         if page.kind != "note" or page.rel == "index.md" or wiki_fs.system(page.rel.split("/")[0]):
             continue
-        found.append({"id": page.rel, "title": page.title, "parent": page.folder or None, "mtime": page.mtime})
+        found.append({"id": page.rel, "title": page.title, "parent": page.folder or None, "mtime": page.mtime,
+                      "sha": wiki.sha(page.raw)})
     found.sort(key=lambda n: (-n["mtime"], n["id"]))
     return found[:MAX_NOTES]
 
@@ -72,7 +74,8 @@ def read_reply(reply: str, notes: list[dict], folders: list[str]) -> dict:
                 continue
             used.add(path)
             if existing is None or sent[path]["parent"] != existing:
-                picked.append({"id": path, "title": sent[path]["title"], "first": sent[path]["parent"] or ""})
+                picked.append({"id": path, "title": sent[path]["title"], "first": sent[path]["parent"] or "",
+                               "sha": sent[path]["sha"]})
         if picked:
             groups.append({"name": existing or name, "existing": existing, "chats": picked})
     return {"folders": groups, "total": len(notes), "dropped": dropped, "moves": sum(len(g["chats"]) for g in groups)}
@@ -135,66 +138,119 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def propose(request):
+        """The model's folders for the notes. With {"background": true} it is a job of `aijobs` (the dialog closes at
+        once; the proposal waits for its review); one organising of the wiki at a time."""
         _, project, hub = ctx.open_project(request)
-        await ctx.body(request)
+        data = await ctx.body(request)
         settings, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 AI에게 시킬 수 없습니다.", "busy")
         if not ai["ready"]:
             raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
-        text, notes, folders = await ctx.blocking(prompt_of, project)
+        text, notes, folders = await ctx.blocking(prompt_of, project)  # the snapshot: only these notes are proposed
         if not notes:
             raise ctx.ApiError(409, "정리할 노트가 없습니다.", "empty")
-        try:
-            async with ctx.slots:
-                with apps.clicked():  # "AI로 정리하기" is a press of a button
-                    async def call(prompt: str) -> str:
-                        with wiki_build.empty_project() as root:
-                            return await backends.complete(choice, prompt, root, max_tokens=agent.MAX_OUTPUT, loose=True)
 
-                    # a long answer that reached the output window is continued and stitched, never used in part
-                    reply, _ = await wiki_longgen.generate(call, text)
-                    reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
-        except backends.Cut:
-            raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
-        except backends.BackendError as exc:
-            raise ctx.ApiError(502, str(exc), "ai") from None
-        except wiki.WikiError:
-            raise
-        except Exception as exc:
-            traceback.print_exc()
-            raise ctx.ApiError(502, agent.describe_error(exc), "ai") from None
-        try:
-            return await ctx.blocking(read_reply, reply, notes, folders)
-        except wiki.WikiError as exc:
-            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
+        async def work(say=lambda *a, **k: None):
+            try:
+                if ctx.slots.locked():
+                    say("queued")
+                async with ctx.slots:
+                    say("model")
+                    with apps.clicked():  # "AI로 정리하기" is a press of a button
+                        async def call(prompt: str) -> str:
+                            with wiki_build.empty_project() as root:
+                                return await backends.complete(choice, prompt, root, max_tokens=agent.MAX_OUTPUT, loose=True)
+
+                        # a long answer that reached the output window is continued and stitched, never used in part
+                        reply, _ = await wiki_longgen.generate(call, text)
+                        reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
+            except backends.Cut:
+                raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
+            except backends.BackendError as exc:
+                raise ctx.ApiError(502, str(exc), "ai") from None
+            except wiki.WikiError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                traceback.print_exc()
+                raise ctx.ApiError(502, agent.describe_error(exc), "ai") from None
+            try:
+                return await ctx.blocking(read_reply, reply, notes, folders)
+            except wiki.WikiError as exc:
+                raise ctx.ApiError(exc.status, str(exc), exc.code) from None
+
+        if data.get("background") is True:
+            there = aijobs.same_target(hub, "organize:wiki")
+            if there is not None and there["running"]:
+                raise ctx.ApiError(409, "이미 AI가 위키 정리를 제안하는 중입니다. 끝나거나 중지한 뒤에 시키세요.", "busy",
+                                   job=there["id"])
+            if there is not None:
+                aijobs.forget(hub, there["id"])  # a new proposal replaces the one that waited
+            state = aijobs.start(ctx, hub, "organize", work, title="위키 노트 정리", target="organize:wiki")
+            return {"id": state["id"]}, 202
+        return await work()
 
     @ctx.api
     async def apply(request):
+        """The proposal the person ticked. Each note is checked again just before it moves: one that was changed,
+        moved, opened or given unsaved text since the proposal was made is skipped and reported, never forced; a new
+        folder whose name is taken meanwhile is not made twice (its notes are skipped)."""
         _, project, hub = ctx.open_project(request)
         plan = (await ctx.body(request)).get("folders")
+
+        def entry(value):  # a path (an older window), or {id, sha, first} of the proposal
+            return value if isinstance(value, str) or (isinstance(value, dict) and isinstance(value.get("id"), str)
+                                                       and all(isinstance(value.get(k), (str, type(None)))
+                                                               for k in ("sha", "first"))) else None
+
         if not (isinstance(plan, list) and 1 <= len(plan) <= MAX_GROUPS and all(
                 isinstance(g, dict) and isinstance(g.get("chats"), list) and len(g["chats"]) <= MAX_ITEMS
-                and all(isinstance(p, str) for p in g["chats"]) for g in plan)):
+                and all(entry(p) is not None for p in g["chats"]) for g in plan)):
             raise ctx.ApiError(400, "제안의 형식이 잘못되었습니다.")
+        open_items, open_folders = aijobs.held(hub, "wiki")
 
         def run():
             created, moved, failed = [], [], []
+
+            def skip(path, why):
+                failed.append({"path": path, "error": why, "code": "skipped"})
+
             for group in plan:
                 target = group.get("existing")
+                items = [p if isinstance(p, dict) else {"id": p} for p in group["chats"]]
                 if target is None:
                     try:
-                        target = wiki_fs.new_folder(project, None, group.get("name"))
+                        name = wiki_fs.folder_name(group.get("name") or "")
+                        if name.casefold() in wiki_fs.names_in(project.wiki):
+                            for item in items:
+                                skip(item["id"], f"‘{name}’ 폴더가 그 사이에 생겨 만들지 않았습니다")
+                            continue
+                        target = wiki_fs.new_folder(project, None, name)
                     except (wiki.WikiError, OSError) as exc:  # this group only: what moved before stays reported
-                        failed += [failure({"path": path}, exc) for path in group["chats"]]
+                        failed += [failure({"path": item["id"]}, exc) for item in items]
                         continue
                     created.append(target)
-                for path in group["chats"]:
+                for item in items:
+                    path = wiki.nfc(item["id"])
+                    if path in open_items:
+                        skip(path, "열려 있는 노트라 옮기지 않았습니다")
+                        continue
+                    if wiki_fs.draft_info(project, path) is not None:
+                        skip(path, "저장하지 않은 글이 있어 옮기지 않았습니다")
+                        continue
+                    if "first" in item and item["first"] is not None and wiki_fs.parts(path)[0] != item["first"]:
+                        skip(path, "그 사이에 옮겨져 건너뛰었습니다")
+                        continue
                     try:
-                        done = wiki_fs.move(project, path, "page", target, None, True, False)
+                        done = wiki_fs.move(project, path, "page", target, item.get("sha"), True, False)
                         moved.append({"from": path, "path": done["path"], "folder": wiki_fs.parts(path)[0]})
                     except (wiki.WikiError, OSError) as exc:
-                        failed.append(failure({"path": path}, exc))
+                        if getattr(exc, "code", None) == "stale":
+                            skip(path, "그 사이에 고쳐져 건너뛰었습니다")
+                        else:
+                            failed.append(failure({"path": path}, exc))
             return created, moved, failed
 
         created, moved, failed = await gated(ctx, hub, project, True, run)

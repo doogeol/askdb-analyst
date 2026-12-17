@@ -22,7 +22,7 @@ PER_PAGE, DAYS, GAP = 20, 30, 600
 # Bytes of all versions together; the newest version of each page is kept even past it, so that a long note
 # (no cap but wiki_limits.CEILING) always has its last version.
 TOTAL = 300_000_000
-WHY = ("edit", "session", "overwrite", "ai", "restore", "mine", "picture", "request")
+WHY = ("edit", "session", "overwrite", "ai", "restore", "mine", "picture", "request", "job", "peer")
 NAME = re.compile(r"(\d{8}T\d{12})-[0-9a-f]{8}\.json")
 STAMP = "%Y%m%dT%H%M%S%f"
 
@@ -171,6 +171,15 @@ def read(project: Project, rel: str, identifier: str) -> dict:
                 return {"id": identifier, "at": data["at"], "why": data["why"],
                         "text": redact(body_of(data), keep_lines=True)[0]}
     raise wiki.NotFound("이전 버전을 찾을 수 없습니다.")
+
+
+def find_sha(project: Project, rel: str, sha: str) -> str | None:
+    """The whole text of the kept version of `rel` with this sha, the newest one."""
+    for file in reversed(versions(folder_of(project, rel))):
+        data = read_version(file)
+        if data and data["rel"] == rel and data["sha"] == sha and not data.get("body"):
+            return data["text"]
+    return None
 
 
 def plain(data: dict) -> str:

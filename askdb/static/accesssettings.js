@@ -1,12 +1,15 @@
 // 설정 > 공유 > 접속 주소: the address this askdb answers on now, and opening it from another PC.
-import { h, fill, btn, callout, errorCallout, openDialog, confirmDialog, switchControl, skeleton, toast, codeBlock } from "./ui.js";
+import { h, fill, btn, callout, errorCallout, openDialog, confirmDialog, switchControl, skeleton, toast } from "./ui.js";
+import { addressLine } from "./qrcode.js";
+import { firewallNote, selfTest, keepFresh } from "./sharemode.js";
 
 const FROM_HERE_ONLY = "이 설정은 askdb를 켠 PC에서만 바꿀 수 있습니다.";
 const UNTESTED = "업무 PC의 방화벽·보안 정책에서 실제로 열리는지는 아직 확인하지 못했습니다.";
-const RULE = "New-NetFirewallRule";
+const HTTP_NOTE = "이 주소는 암호화되지 않은 HTTP입니다";
+const LOOPBACK_ONLY = "이 PC 안(127.0.0.1)에서만 열려 있습니다. '다른 PC에서 접속 허용'을 켜야 합니다";
 
 export function accessCard(app, card) {
-  let now = null, failed = null, restarting = false;
+  let now = null, failed = null, restarting = false, watching = false;
 
   async function send(path, method, body, done) {
     try {
@@ -21,9 +24,14 @@ export function accessCard(app, card) {
     paint();
   }
 
-  async function load() {
-    try { now = await app.api("/api/access"); failed = null; } catch (error) { failed = error; }
+  // `quiet`: a refresh nobody asked for (the window came back, a minute passed).
+  async function load(quiet = false) {
+    try { now = await app.api("/api/access"); failed = null; } catch (error) { if (!quiet || !now) failed = error; }
     paint();
+    if (!watching) {  // the address may change while this window is open (Wi-Fi, VPN): look again when it is used and every minute
+      watching = true;
+      keepFresh(() => load(true), { alive: () => card.isConnected, shown: () => card.offsetParent !== null });
+    }
   }
 
   function consent() {
@@ -57,17 +65,8 @@ export function accessCard(app, card) {
     location.reload();
   }
 
-  function copy(url) {
-    navigator.clipboard.writeText(url).then(() => toast("주소를 복사했습니다"),
-      (error) => toast(error.message || String(error), { ms: 8000 }));
-  }
-
   function firewallBlock() {
-    const text = now.firewall || "";
-    const at = text.indexOf(RULE);
-    return h("div", { class: "stack" },
-      at > 0 ? [h("p", { class: "help" }, text.slice(0, at).trim()), codeBlock(text.slice(at), { key: "set-access-firewall" })]
-        : h("p", { class: "help" }, text),
+    return h("div", { class: "stack" }, firewallNote(now.firewall_lines || now.firewall, "set-access-firewall"),
       h("p", { class: "help" }, UNTESTED));
   }
 
@@ -85,8 +84,9 @@ export function accessCard(app, card) {
     const notHere = !now.from_here && callout("info", h("p", { "data-key": "set-access-not-here" }, FROM_HERE_ONLY));
     if (!now.enabled) {
       fill(card, here, notHere, onoff,
+        h("p", { class: "help", "data-key": "set-access-loopback" }, `${LOOPBACK_ONLY}.`),
         h("p", { class: "help" }, "켜면 같은 네트워크의 다른 PC가 접속 키가 든 주소로 이 PC의 askdb를 열 수 있습니다."),
-        now.pending && pendingBlock(off));
+        now.pending && pendingBlock(off), selfTest(app, "/api/access/selftest", "set-access-test"));
       return;
     }
     const choices = now.choices || [];
@@ -109,10 +109,9 @@ export function accessCard(app, card) {
       h("h3", null, "다른 PC에서 여는 주소"),
       now.open_urls?.length ? h("p", { class: "help" }, "이 주소에는 접속 키가 들어 있습니다. 믿을 수 있는 사람에게만 보내세요.")
         : h("p", { class: "help" }, "접속 키가 든 주소는 askdb를 켠 PC에서만 볼 수 있습니다."),
-      urls.length ? h("ul", { class: "stack" }, urls.map((url) => h("li", { class: "row" },
-        h("code", null, url),
-        btn("복사", () => copy(url), { kind: "quiet small", glyph: "copy", attrs: { "data-key": "set-access-copy", "aria-label": `${url} 복사` } }))))
+      urls.length ? h("ul", { class: "stack" }, urls.map((url) => h("li", null, addressLine(app, url, "set-access"))))
         : h("p", { class: "help" }, "열린 주소가 없습니다."),
+      h("p", { class: "help", "data-key": "set-access-http" }, `${HTTP_NOTE}. 같은 사내망·VPN처럼 믿을 수 있는 네트워크에서만 쓰세요.`),
       h("div", { class: "row" }, btn("새 접속 키 만들기", async () => {
         if (await confirmDialog({ title: "새 접속 키 만들기", ok: "새로 만들기",
           text: "이미 보낸 주소로는 새로 접속할 수 없고, 이미 접속한 다른 PC도 바로 끊깁니다(이 PC의 창은 그대로)." })) {
@@ -122,7 +121,7 @@ export function accessCard(app, card) {
     fill(card, here, notHere, onoff, h("div", { class: "block stack" },
       now.problem && callout("warn", h("p", null, now.problem)),
       now.pending && pendingBlock(off),
-      radios, running, firewallBlock()));
+      radios, running, firewallBlock(), selfTest(app, "/api/access/selftest", "set-access-test")));
   }
 
   function pendingBlock(off) {

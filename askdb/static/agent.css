@@ -1,0 +1,72 @@
+/* 에이전트: 확인할 것, 예약 작업 (list, form, job page). Tokens only; components are app.css and views.css. */
+.ag-attention{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border:1px solid var(--line);border-radius:var(--r-2);background:var(--warn-soft)}
+.ag-attention[hidden]{display:none}
+.ag-attention .section-title{margin:0}
+.ag-attention-list{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.ag-attention-item{justify-content:flex-start;width:100%;text-align:left;white-space:normal}
+.ag-body,.ag-jobs,.ag-page{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.ag-jobs[hidden]{display:none}
+.ag-note{margin:0;font:var(--f-meta);color:var(--ink2)}
+.ag-note[hidden]{display:none}
+.ag-live{margin:0;min-height:20px;font:var(--f-meta);color:var(--ink2)}
+.ag-list{display:flex;flex-direction:column;gap:var(--sp-3);margin:0;padding:0;list-style:none}
+.ag-row,.ag-run,.ag-proposal{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.ag-rowhead{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
+.ag-name{min-height:var(--ctl-sm);padding:0;border:0;background:transparent;color:var(--ink);font:var(--f-title);text-align:left;overflow-wrap:anywhere;cursor:pointer}
+.ag-name:hover{text-decoration:underline}
+.ag-title{margin:0;font:var(--f-h2);overflow-wrap:anywhere}
+.ag-status{display:flex;flex-direction:column;min-height:20px}
+.ag-status p,.ag-run p,.ag-proposal p{margin:0;overflow-wrap:anywhere}
+.ag-reason{color:var(--crit)}
+.ag-workers{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.ag-worker-list{margin:0;padding-left:var(--sp-4)}
+.ag-actions{flex-wrap:wrap;align-items:center}
+.ag-back{align-self:flex-start}
+.ag-cap .field .row .input{width:8em;flex:none}
+.ag-group{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;margin:0;padding:0;border:0}
+.ag-group>legend{padding:0;margin-bottom:var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.ag-checks{display:flex;flex-direction:column;gap:var(--sp-1);max-height:12rem;overflow:auto}
+.ag-inline{flex-wrap:wrap;align-items:flex-end}
+.ag-instruction{width:100%;min-height:8em;padding:var(--sp-2) var(--sp-3);resize:vertical}
+.ag-count{text-align:right}
+.ag-starts{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
+.btn.ag-start{justify-content:flex-start;text-align:left;white-space:normal}
+.ag-summary{margin:0;font:var(--f-meta);color:var(--ink2)}
+.ag-skipped{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.ag-skipped .grow{min-width:0;overflow-wrap:anywhere}
+.ag-pagepath{color:var(--ink3)}
+.ag-diff{min-width:0;max-height:60vh;overflow:auto}
+
+/* 내 구독 관리, 나의 작업 공유하기 */
+.ag-card{min-width:0}
+.ag-card h3,.ag-card h2{margin:0}
+.ag-pending,.ag-share,.ag-person{min-width:0;padding-top:var(--sp-3);border-top:1px solid var(--line)}
+.ag-pending p,.ag-share p,.ag-person p{margin:0;overflow-wrap:anywhere}
+.ag-digits{margin:0;font:700 40px/48px var(--font);letter-spacing:0.2em;user-select:all}
+.ag-grant>.grow{min-width:8em;overflow-wrap:anywhere}
+.ag-grant select.input{width:9em;flex:none}
+.ag-code{min-width:0;margin:0;overflow-wrap:anywhere;word-break:break-all}
+.ag-codebox,.ag-firewall{align-items:flex-start;flex-wrap:nowrap}
+.ag-port .input{width:8em}
+.ag-sample{max-height:16rem;overflow:auto;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ag-items{max-height:12rem;overflow:auto;margin:0;overflow-wrap:anywhere}
+.ag-raw summary{cursor:pointer;min-height:var(--row);overflow-wrap:anywhere}
+.ag-raw li{min-width:0;overflow-wrap:anywhere}
+.ag-audit{display:flex;flex-direction:column;gap:var(--sp-1);max-height:20rem;overflow:auto;margin:0;padding:0;list-style:none}
+.ag-audit .grow{min-width:0;overflow-wrap:anywhere}
+.ag-tree{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding-left:var(--sp-4);list-style:none}
+.ag-tree summary{cursor:pointer;overflow-wrap:anywhere}
+.ag-mdview{min-width:0;overflow-wrap:anywhere}
+
+/* 제안, 편집, 받은 제안 */
+.ag-write{width:100%;min-height:16em;padding:var(--sp-2) var(--sp-3);resize:vertical}
+.ag-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:var(--sp-3)}
+.ag-two>div{min-width:0}
+.ag-two h3{margin:0}
+
+/* 위키 트리의 구독 */
+.ag-bound{margin-top:var(--sp-3);padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.ag-bound[hidden]{display:none}
+.ag-bound h3{margin:0}
+.ag-bound summary{cursor:pointer;min-height:var(--row);overflow-wrap:anywhere}
+.ag-bound ul{margin:0;padding:0 0 0 var(--sp-4);list-style:none}

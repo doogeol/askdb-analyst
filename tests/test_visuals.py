@@ -148,7 +148,7 @@ def test_with_always_the_note_is_the_only_addition(fake_cli, scope_project, tmp_
     monkeypatch.setenv("ASKDB_CITE", "0")
     monkeypatch.setenv("ASKDB_SCHEMA_NOTE", "0")  # the data's map (0.8.5) has its own test in test_show
     koguard.save_settings({"language": "any"})  # and the language rule (제한 없음)
-    backends.update_settings({"followups": False})  # the default level: 항상
+    backends.update_settings({"followups": False, "answer_mode": "normal"})  # the default level: 항상; 자동 would pick 가벼운
     fake_cli.mode(mode)
     assert asyncio.run(backends.prove(CHOICE))["ok"]
     with client(tmp_path / "ws") as c:

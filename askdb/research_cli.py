@@ -78,7 +78,7 @@ def run(project: Project, args) -> int:
     def changed(_rid: str) -> None:
         state = store.state()
         line = f"[{research.PHASE_WORDS.get(state['phase'], state['phase'])}] {state.get('last_activity') or ''}" \
-               f" · 모델 호출 {state.get('calls', 0)}/{state.get('max_calls')}"
+               f" · 모델 호출 {state.get('calls', 0)}/{state.get('max_calls') or '제한 없음'}"
         if line != last[0]:
             last[0] = line
             say(line)

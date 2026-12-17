@@ -26,13 +26,19 @@ class ChatsAdapter(TreeAdapter):
     tree = "chats"
     titles = True
 
-    def __init__(self, store, busy_ids=()):
+    def __init__(self, store, busy_ids=(), holding=None):
+        """`holding() -> (items, folders)`: what the person's windows have open now (`aijobs.held`), read at each look."""
         from . import chats
         self.store, self.busy_ids, self.chats = store, set(busy_ids), chats
+        self.holding = holding or (lambda: (set(), set()))
+
+    @property
+    def held_folders(self) -> frozenset:
+        return frozenset(self.holding()[1])
         self.max_depth = min(3, chats.MAX_DEPTH)
 
     def list_items(self) -> list[Item]:
-        out = []
+        out, busy = [], self.busy_ids | set(self.holding()[0])
         for node in self.store.tree()[1]:
             if node["type"] != "chat":
                 continue
@@ -44,7 +50,7 @@ class ChatsAdapter(TreeAdapter):
             except Exception:  # an unreadable conversation is organised by its title
                 first = ""
             out.append(Item(id=node["id"], title=node["title"], parent=node["parent"], text=first[:800],
-                            updated=node.get("updated_at", ""), busy=node["id"] in self.busy_ids,
+                            updated=node.get("updated_at", ""), busy=node["id"] in busy,
                             untitled=not node.get("titled", False) and node.get("count", 0) > 0
                             or _untitled(node["title"])))
         return out
@@ -89,17 +95,25 @@ class WikiAdapter(TreeAdapter):
     tree = "wiki"
     titles = True
 
-    def __init__(self, project):
+    def __init__(self, project, holding=None):
+        """`holding() -> (items, folders)`: notes a window has open (the editor, a tab) and the folder the new-note
+        dialog chose, read at each look (`aijobs.held`). Neither is moved or renamed."""
         from . import wiki, wiki_fs
         self.project, self.wiki, self.fs = project, wiki, wiki_fs
+        self.holding = holding or (lambda: (set(), set()))
         self.inbox = wiki_fs.DEFAULT_FOLDER
         self.max_depth = wiki.MAX_DEPTH
+
+    @property
+    def held_folders(self) -> frozenset:
+        return frozenset(self.wiki.nfc(f) for f in self.holding()[1])
 
     def list_items(self) -> list[Item]:
         wiki, fs = self.wiki, self.fs
         pages = [p for p in wiki.pages(self.project)
                  if p.kind == "note" and p.rel != "index.md" and not fs.system(p.rel.split("/")[0])]
         names: dict[str, int] = {}
+        held = {wiki.nfc(h) for h in self.holding()[0]}
         for page in pages:
             names[page.rel.rsplit("/", 1)[-1]] = names.get(page.rel.rsplit("/", 1)[-1], 0) + 1
         out = []
@@ -116,7 +130,7 @@ class WikiAdapter(TreeAdapter):
                 kind=page.kind, updated=str(meta.get("updated", "")),
                 readonly=bool(meta.get("built_from")) or bool(page.big) or meta.get("status") == "archived",
                 sensitive=bool(meta.get("sensitive") or meta.get("private")),
-                busy=fs.draft_info(self.project, page.rel) is not None,
+                busy=page.rel in held or fs.draft_info(self.project, page.rel) is not None,
                 untitled=_untitled(title) or (not meta.get("title") and _untitled(page.name)),
                 etag=wiki.sha(page.raw)))
         return out

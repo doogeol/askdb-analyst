@@ -1,0 +1,464 @@
+// Layout quality gate, tables and text (docs/design-layout-qa.md §5, §6). One line adopts it anywhere a table or a
+// paragraph of arrows is put in the page:
+//
+//     import { checkIn } from "./tableqa.js";
+//     checkIn(root);        // after the nodes are in the document; returns at once
+//
+// The check runs when the browser is idle, in slices of a few ms: it reads what the tables look like (visible rows,
+// the first 30 and a sample of the rest, never every row of a 1,000-row table), repairs by class in a fixed order, reads
+// again, and says what it did in one quiet line (qaNote). Nothing here is created at import: the module loads in a
+// bare JavaScript engine for the tests.
+import { TABLE_RULES, TABLE_HARD, TABLE_WEIGHTS, summarize, say } from "./layoutqa.js";
+
+const ARROWS = "→⇒↔←▶▷➜➔⟶";
+const ARROW = new RegExp(`[${ARROWS}]`);
+const ARROW_BOUND = new RegExp(`(\\S{0,6}\\s*[${ARROWS}])`, "g");
+const NUMBER = /^[-+]?[\d,.]*\d[\d,.]*%?$/;
+const SLICE_MS = 8;
+const SAMPLE = 90;
+
+function el(tag, attrs, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  node.append(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false && k !== ""));
+  return node;
+}
+
+// --- the quiet state (§6) ---------------------------------------------------------------------------------------
+
+const notes = new WeakMap();   // host -> [note, list]
+let listSeq = 0;
+
+export function wordOf(record) {
+  const what = record.what === "table" ? "표 검수 통과" : "레이아웃 검사 통과";
+  if (record.state === "fixed") return `자동으로 고친 항목 ${record.fixed.length}개`;
+  if (record.state === "fallback") return "자동 배치로 다시 그렸습니다";
+  if (record.state === "unfixed") return `고치지 못한 항목 ${Math.max(1, record.left.length)}개`;
+  return what;
+}
+
+// `host`: the card or figure; `opts.after`: the child of host the note goes after (default: the end);
+// `opts.extra`: nodes put beside 자세히 (the table's 카드로 보기). Calling again replaces the earlier note.
+export function qaNote(host, record, opts = {}) {
+  if (!host || !record) return null;
+  for (const old of notes.get(host) || []) old.remove();
+  const word = wordOf(record);
+  const quiet = record.state === "pass";
+  const compact = !!host.closest?.(".dc-diagram");
+  const has = record.fixed.length || record.left.length;
+  const glyph = quiet || record.state === "fixed" ? "✓" : "△";
+  const id = `lql${++listSeq}`;
+  const list = el("ul", { class: "lq-list", id, hidden: true },
+    record.fixed.map((f) => el("li", { class: "lq-item" }, f.text)),
+    record.left.map((f) => el("li", { class: "lq-item lq-left" }, el("span", { class: "lq-tag" }, "남음 "), f.text)));
+  const button = !quiet && has ? el("button", { type: "button", class: "btn quiet small", "aria-expanded": "false", "aria-controls": id,
+    onclick: () => {
+      list.hidden = !list.hidden;
+      button.setAttribute("aria-expanded", String(!list.hidden));
+    } }, "자세히") : null;
+  const note = el("p", { class: `lq-note lq-${record.state}${compact ? " lq-compact" : ""}`, role: "status",
+    title: compact ? word : null },
+  el("span", { class: "lq-glyph", "aria-hidden": "true" }, glyph),
+  el("span", { class: "lq-word" }, word), button, ...(opts.extra || []));
+  const nodes = [note, list];
+  if (opts.after && opts.after.parentNode === host) opts.after.after(...nodes); else host.append(...nodes);
+  notes.set(host, nodes);
+  note.record = record;
+  return note;
+}
+
+// --- reading a table (§5.2) -------------------------------------------------------------------------------------
+
+const rowsOf = (table) => [...table.tBodies].flatMap((body) => [...body.rows]);
+
+// The rows read: the visible ones, the first 30 and every k-th: at most about SAMPLE however long the table is.
+export function sampleRows(rows, wrap, tableHeight = 0) {
+  const n = rows.length;
+  if (n <= SAMPLE) return rows;
+  const pick = new Set();
+  for (let i = 0; i < 30; i += 1) pick.add(i);
+  const step = Math.ceil(n / 30);
+  for (let i = 0; i < n; i += step) pick.add(i);
+  const each = (tableHeight || wrap.scrollHeight || n * 30) / n || 30;
+  const from = Math.max(0, Math.floor((wrap.scrollTop || 0) / each) - 1);
+  const to = Math.min(n, Math.ceil(((wrap.scrollTop || 0) + (wrap.clientHeight || 400)) / each) + 1);
+  for (let i = from; i < Math.min(to, from + 30); i += 1) pick.add(i);
+  return [...pick].sort((a, b) => a - b).map((i) => rows[i]);
+}
+
+// Arrow glyphs that are the first thing on a line of `node` (T5). Reads only.
+export function arrowStarts(node) {
+  let n = 0;
+  const walker = document.createTreeWalker(node, 4);   // SHOW_TEXT
+  const range = document.createRange();
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    const s = text.textContent;
+    if (!ARROW.test(s)) continue;
+    for (let i = 1; i < s.length; i += 1) {
+      if (!ARROW.test(s[i])) continue;
+      range.setStart(text, i); range.setEnd(text, i + 1);
+      const a = range.getClientRects()[0];
+      range.setStart(text, i - 1); range.setEnd(text, i);
+      const b = range.getClientRects()[0];
+      if (a && b && a.top - b.top > 4) n += 1;
+    }
+  }
+  return n;
+}
+
+// -> {items: [{rule, hard, n, where}], counts, hard, score, cols}. Reads only.
+export function inspectTable(table, wrap) {
+  const counts = {}, where = {};
+  const add = (rule, at) => { counts[rule] = (counts[rule] || 0) + 1; (where[rule] = where[rule] || []).push(at); };
+  const cards = !!table.closest(".tq-cards");   // each cell is a line "header: value" there
+  const rows = rowsOf(table);
+  const picked = sampleRows(rows, wrap, table.offsetHeight);
+  const head = table.tHead && table.tHead.rows[0] ? [...table.tHead.rows[0].cells] : [];
+  const width = wrap.clientWidth;
+  if (wrap.scrollWidth > width + 1) add("t_hscroll", "table");
+  const columns = [];   // per column: widest body cell, texts
+  const body = [];
+  for (const tr of picked) {
+    [...tr.cells].forEach((cell, c) => {
+      const info = columns[c] || (columns[c] = { widest: 0, texts: [], numeric: 0, filled: 0 });
+      const text = cell.textContent.trim();
+      body.push([cell, c, text]);
+      info.widest = Math.max(info.widest, cell.scrollWidth);
+      info.texts.push(text.length);
+      if (text) { info.filled += 1; if (NUMBER.test(text)) info.numeric += 1; }
+    });
+  }
+  const first = picked[0] ? [...picked[0].cells] : [];
+  for (const [cell, c, text] of body) {
+    if (cell.classList.contains("tq-clip")) continue;
+    if (cell.scrollWidth > cell.clientWidth + 1) add("t_cell_overflow", [c, text.slice(0, 20)]);
+    const r = cell.getBoundingClientRect();
+    if (cell.firstElementChild) {
+      for (const child of cell.querySelectorAll("*")) {
+        const q = child.getBoundingClientRect();
+        if (q.width && (q.right > r.right + 1 || q.left < r.left - 1)) { add("t_child_out", [c, text.slice(0, 20)]); break; }
+      }
+      for (const code of cell.querySelectorAll("code")) {
+        const pieces = code.getClientRects().length, len = code.textContent.length;
+        if (pieces > 1 && len / pieces < 12) { add("t_code_chopped", [c, code.textContent.slice(0, 20)]); break; }
+      }
+    }
+    const style = getComputedStyle(cell);
+    if (!cards && /\S{25,}/.test(text) && r.width > 0.45 * width && style.overflowWrap !== "anywhere") add("t_token_wide", [c, text.slice(0, 20)]);
+    const col = columns[c];
+    if (!cards && NUMBER.test(text) && col.numeric === col.filled && !/^(right|end)$/.test(style.textAlign)) add("t_num_align", [c, text]);
+    if (ARROW.test(text) && arrowStarts(cell)) add("x_arrow_start", [c, text.slice(0, 20)]);
+  }
+  head.forEach((th, c) => {
+    const col = columns[c];
+    if (col && col.widest && th.scrollWidth > 1.6 * col.widest && wrap.scrollWidth > width + 1) add("t_head_forces", [c, th.textContent.slice(0, 20)]);
+    if (first[c] && !cards) {
+      const a = th.getBoundingClientRect(), b = first[c].getBoundingClientRect();
+      if (Math.abs(a.left - b.left) > 1 || Math.abs(a.right - b.right) > 1) add("t_head_x", c);
+    }
+  });
+  if (first[0] && parseFloat(getComputedStyle(first[0]).fontSize) < 11) add("t_small", "table");
+  const items = TABLE_RULES.filter((rule) => counts[rule]).map((rule) => ({ rule, hard: TABLE_HARD.has(rule), n: counts[rule], where: where[rule].slice(0, 6) }));
+  const hard = items.reduce((sum, i) => sum + (i.hard ? i.n : 0), 0);
+  const score = 1000 * hard + items.reduce((sum, i) => sum + (i.hard ? 0 : (TABLE_WEIGHTS[i.rule] || 0) * i.n), 0);
+  return { items, counts, hard, score, columns, rows: rows.length };
+}
+
+// --- repairs (§5.3): classes only, in a fixed order -------------------------------------------------------------
+
+const LONG_CODE = 16;
+
+// T2: a long code token may break only after `_ . / -`, and only where the piece before is at least 12 characters.
+export function softBreaks(code) {
+  const text = code.textContent;
+  if (text.length <= LONG_CODE || code.querySelector("wbr") || code.childElementCount) return false;
+  const parts = [];
+  let from = 0;
+  for (let i = 0; i < text.length - 1; i += 1) {
+    if ("_./-".includes(text[i]) && i + 1 - from >= 12 && text.length - (i + 1) >= 4) { parts.push(text.slice(from, i + 1)); from = i + 1; }
+  }
+  if (!parts.length) return false;
+  parts.push(text.slice(from));
+  code.replaceChildren(...parts.flatMap((p, k) => (k ? [document.createElement("wbr"), p] : [p])));
+  return true;
+}
+
+// T5: the arrow and the end of the word before it are kept together; the characters are unchanged.
+export function bindArrows(root) {
+  let bound = 0;
+  const walker = document.createTreeWalker(root, 4);
+  const todo = [];
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    if (!ARROW.test(text.textContent)) continue;
+    if (text.parentElement && text.parentElement.closest("code,pre,.tq-nb,script,style,textarea")) continue;
+    todo.push(text);
+  }
+  for (const text of todo) {
+    const s = text.textContent;
+    const parts = [];
+    let last = 0;
+    s.replace(ARROW_BOUND, (found, _g, at) => {
+      if (at > last) parts.push(s.slice(last, at));
+      parts.push(el("span", { class: "tq-nb" }, found));
+      last = at + found.length;
+      bound += 1;
+      return found;
+    });
+    if (!parts.length) continue;
+    if (last < s.length) parts.push(s.slice(last));
+    text.replaceWith(...parts);
+  }
+  return bound;
+}
+
+const floorOf = (texts) => {
+  const sorted = texts.filter((n) => n > 0).sort((a, b) => a - b);
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  return median <= 6 ? "s" : median <= 14 ? "m" : "l";
+};
+
+// Round one: what the found rules call for, in the order of §5.3 1-5. -> changes [{rule, n}] that are not rules.
+export function repairTable(table, wrap, found) {
+  const c = found.counts;
+  const changes = [];
+  if (c.t_token_wide || c.t_cell_overflow || c.t_child_out) table.classList.add("tq-any");
+  if (c.t_code_chopped || table.querySelector("td code")) {
+    table.classList.add("tq-code");
+    for (const code of table.querySelectorAll("td code")) softBreaks(code);
+  }
+  if (c.t_head_forces || (c.t_hscroll && found.columns.length > 1)) table.classList.add("tq-headwrap");
+  if (table.classList.contains("tq-any") || table.classList.contains("tq-headwrap")) {
+    const heads = table.tHead && table.tHead.rows[0] ? [...table.tHead.rows[0].cells] : [];
+    heads.forEach((th, i) => {
+      const col = found.columns[i];
+      if (col && !th.classList.contains("n")) th.classList.add(`tq-min-${floorOf(col.texts)}`);
+    });
+  }
+  if (c.t_num_align) {
+    found.columns.forEach((col, i) => {
+      if (col && col.filled && col.numeric === col.filled) for (const cell of table.querySelectorAll(`tr > :nth-child(${i + 1})`)) cell.classList.add("n");
+    });
+  }
+  if (c.x_arrow_start || [...table.querySelectorAll("td,th")].slice(0, 600).some((cell) => ARROW.test(cell.textContent))) bindArrows(table);
+  return changes;
+}
+
+let hintSeq = 0;
+export function scrollOn(wrap) {
+  wrap.classList.add("lq-scroll");
+  const card = wrap.parentNode;
+  let hint = card.querySelector(":scope > .lq-hint");
+  if (!hint) {
+    hint = el("p", { class: "lq-hint", id: `lqh${++hintSeq}` }, "옆으로 밀어 더 보기");
+    wrap.after(hint);
+  }
+  wrap.setAttribute("aria-describedby", hint.id);
+  const edge = () => wrap.classList.toggle("lq-end", wrap.scrollLeft + wrap.clientWidth >= wrap.scrollWidth - 1);
+  if (!wrap.qaScroll) { wrap.qaScroll = true; wrap.addEventListener("scroll", edge, { passive: true }); }
+  edge();
+}
+export function scrollOff(wrap) {
+  wrap.classList.remove("lq-scroll", "lq-end");
+  wrap.removeAttribute("aria-describedby");
+  wrap.parentNode.querySelector(":scope > .lq-hint")?.remove();
+}
+
+function cardsOn(card, table) {
+  const heads = table.tHead && table.tHead.rows[0] ? [...table.tHead.rows[0].cells].map((th) => th.textContent.trim()) : [];
+  for (const tr of rowsOf(table)) [...tr.cells].forEach((td, i) => { if (!td.hasAttribute("data-th")) td.setAttribute("data-th", heads[i] || ""); });
+  card.classList.add("tq-cards");
+}
+
+// Round two: what is still wrong after the classes: scroll hint, cards on a narrow screen, a clipped cell (§5.3 6-8).
+export function repairMore(card, table, wrap, found) {
+  const changes = [];
+  const c = found.counts;
+  if (c.t_hscroll) {
+    scrollOn(wrap);
+    const columns = found.columns.length;
+    if (card.dataset.tqView !== "table" && wrap.clientWidth < 480 && (columns >= 5 || wrap.scrollWidth > 2 * wrap.clientWidth)) {
+      scrollOff(wrap);
+      cardsOn(card, table);
+      changes.push({ rule: "cards", n: 1 });
+    }
+  }
+  if (c.t_cell_overflow || c.t_child_out) {
+    let n = 0;
+    for (const tr of sampleRows(rowsOf(table), wrap, table.offsetHeight)) for (const td of tr.cells) {
+      if (td.scrollWidth > td.clientWidth + 1 || td.classList.contains("tq-clip")) {
+        td.classList.add("tq-clip");
+        td.setAttribute("title", td.textContent.trim());
+        td.setAttribute("tabindex", "0");
+        n += 1;
+      }
+    }
+    if (n) changes.push({ rule: "clip", n });
+  }
+  return changes;
+}
+
+function openClips(table) {
+  if (table.qaClip) return;
+  table.qaClip = true;
+  const toggle = (event) => {
+    const cell = event.target.closest && event.target.closest(".tq-clip");
+    if (!cell || !table.contains(cell)) return;
+    if (event.type === "keydown" && event.key !== "Enter") return;
+    cell.classList.toggle("tq-open");
+    cell.setAttribute("aria-expanded", String(cell.classList.contains("tq-open")));
+  };
+  table.addEventListener("click", toggle);
+  table.addEventListener("keydown", toggle);
+}
+
+function reset(card, table, wrap) {
+  table.classList.remove("tq-any", "tq-code", "tq-headwrap");
+  for (const th of table.querySelectorAll("th[class*=tq-min-]")) th.classList.remove("tq-min-s", "tq-min-m", "tq-min-l");
+  for (const cell of table.querySelectorAll(".tq-clip")) cell.classList.remove("tq-clip", "tq-open");
+  scrollOff(wrap);
+  if (card.dataset.tqView !== "cards") card.classList.remove("tq-cards");
+}
+
+// The whole check of one table card: inspect, repair, inspect, repair what is left, inspect, say. Several cards go
+// through the same phase together so that the page is measured once per phase, not once per table.
+function checkCards(cards, note = true) {
+  const jobs = [];
+  for (const card of cards) {
+    const wrap = card.querySelector(":scope > .tablewrap, .tablewrap");
+    const table = wrap && wrap.querySelector("table");
+    if (!table || !wrap.clientWidth) continue;   // not shown now: the resize watch tries again when it is
+    jobs.push({ card, wrap, table, changes: [] });
+  }
+  for (const j of jobs) reset(j.card, j.table, j.wrap);
+  for (const j of jobs) j.before = inspectTable(j.table, j.wrap);
+  for (const j of jobs) if (j.before.items.length || j.table.querySelector("td code")) j.changes.push(...repairTable(j.table, j.wrap, j.before));
+  for (const j of jobs) j.mid = inspectTable(j.table, j.wrap);
+  for (const j of jobs) if (j.mid.items.length) j.changes.push(...repairMore(j.card, j.table, j.wrap, j.mid));
+  for (const j of jobs) j.after = inspectTable(j.table, j.wrap);
+  for (const j of jobs) finish(j, note);
+  return jobs.map((j) => j.record);
+}
+
+function finish(j, note) {
+  const { card, wrap, table, before, after, changes } = j;
+  const cards = changes.some((c) => c.rule === "cards");
+  const scrolled = wrap.classList.contains("lq-scroll");
+  const was = { ...before, counts: { ...before.counts }, items: before.items.slice() };
+  const now = { ...after, counts: { ...after.counts }, items: after.items.slice() };
+  const drop = (rule) => { delete was.counts[rule]; was.items = was.items.filter((i) => i.rule !== rule); };
+  if (cards) drop("t_hscroll");
+  if (scrolled) {   // a table that scrolls with a hint is the repair, not what is left
+    now.items = now.items.filter((i) => i.rule !== "t_hscroll");
+    delete now.counts.t_hscroll;
+    now.score = now.items.reduce((sum, i) => sum + (i.hard ? 1000 : TABLE_WEIGHTS[i.rule] || 0) * i.n, 0);
+    now.hard = now.items.reduce((sum, i) => sum + (i.hard ? i.n : 0), 0);
+  }
+  if (before.counts.t_hscroll && !cards) {
+    changes.push({ rule: "t_hscroll", n: 1, text: scrolled ? say("scroll", 1, true) : "줄 바꿈으로 옆으로 밀지 않아도 보이게 했습니다" });
+  }
+  const record = summarize(was, now, changes, { what: "table" });
+  if (record.state === "pass" && record.fixed.length) record.state = "fixed";
+  if (record.state === "unfixed" && !now.hard && now.score <= 4 * 24 && record.left.length === 0) record.state = record.fixed.length ? "fixed" : "pass";
+  if (j.table.querySelector(".tq-clip")) openClips(table);
+  j.record = record;
+  card.qa = record;
+  wrap.dataset.qa = String(Math.round(wrap.clientWidth));
+  watch(card, wrap);
+  if (!note) return;
+  const extra = [];
+  if (card.classList.contains("tq-cards") || card.dataset.tqView) {
+    const toggle = el("button", { type: "button", class: "btn quiet small", onclick: () => {
+      const toCards = !card.classList.contains("tq-cards");
+      card.classList.toggle("tq-cards", toCards);
+      card.dataset.tqView = toCards ? "cards" : "table";
+      if (toCards) { cardsOn(card, table); scrollOff(wrap); } else if (wrap.scrollWidth > wrap.clientWidth + 1) scrollOn(wrap);
+      toggle.textContent = toCards ? "표로 보기" : "카드로 보기";
+    } }, card.classList.contains("tq-cards") ? "표로 보기" : "카드로 보기");
+    extra.push(toggle);
+  }
+  qaNote(card, record, { after: card.querySelector(".lq-hint") || wrap, extra });
+}
+
+// A wrap that changes width is read again, after the resizing has paused (§5.1).
+function watch(card, wrap) {
+  if (wrap.qaWatch || typeof ResizeObserver !== "function") return;
+  let timer = 0;
+  wrap.qaWatch = new ResizeObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!wrap.isConnected) { wrap.qaWatch.disconnect(); return; }
+      const now = Math.round(wrap.clientWidth);
+      if (now && Math.abs(now - Number(wrap.dataset.qa || 0)) > 4) checkCards([card], true);
+    }, 150);
+  });
+  wrap.qaWatch.observe(wrap);
+}
+
+export function checkTable(card, opts = {}) {
+  return checkCards([card], opts.note !== false)[0] || null;
+}
+
+// --- the entry point (§5.1) ---------------------------------------------------------------------------------------
+
+const queue = [];
+let scheduled = false;
+
+const cardsIn = (root) => {
+  const found = root.matches && root.matches(".tablecard") ? [root] : [];
+  return found.concat(root.querySelectorAll ? [...root.querySelectorAll(".tablecard")] : []);
+};
+
+const arrowNodes = (root) => {
+  if (!root.querySelectorAll) return [];
+  const list = root.matches && root.matches("p,li,td,th") ? [root] : [];
+  for (const node of root.querySelectorAll("p,li,td,th")) {
+    if (!ARROW.test(node.textContent) || node.querySelector(".tq-nb")) continue;
+    if (node.closest("td,th") && node.closest("td,th") !== node) continue;
+    list.push(node);
+  }
+  return list;
+};
+
+function work(item, budget = Infinity) {
+  const t0 = typeof performance !== "undefined" ? performance.now() : 0;
+  const spent = () => (typeof performance !== "undefined" ? performance.now() - t0 : 0);
+  if (!item.cards) { item.cards = cardsIn(item.root).filter((card) => !card.querySelector(".tablewrap[data-qa]")); item.arrows = arrowNodes(item.root); }
+  while (item.arrows.length && spent() < budget) bindArrows(item.arrows.shift());
+  while (item.cards.length && spent() < budget) checkCards(item.cards.splice(0, 3), item.note);
+  return !item.arrows.length && !item.cards.length;
+}
+
+function slice() {
+  scheduled = false;
+  const t0 = performance.now();
+  while (queue.length && performance.now() - t0 < SLICE_MS) {
+    const item = queue[0];
+    if (!item.root.isConnected) {
+      queue.shift();
+      if (item.tries < 20) { item.tries += 1; setTimeout(() => { queue.push(item); wake(); }, 100); }
+      continue;
+    }
+    if (work(item, SLICE_MS - (performance.now() - t0))) queue.shift();
+  }
+  if (queue.length) wake();
+}
+
+function wake() {
+  if (scheduled) return;
+  scheduled = true;
+  if (typeof requestIdleCallback === "function") requestIdleCallback(slice, { timeout: 500 });
+  else setTimeout(slice, 60);
+}
+
+// `now`: run here, all of it (tests, print). `note`: false leaves the repair without the line.
+export function checkIn(root, { now = false, note = true } = {}) {
+  if (!root) return;
+  const item = { root, note, tries: 0 };
+  if (now) { work(item); return; }
+  queue.push(item);
+  wake();
+}

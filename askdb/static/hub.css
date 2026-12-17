@@ -1,0 +1,17 @@
+/* 중계 서버: the lock and the sections of the view. Tokens only; components are app.css and views.css. */
+.hub-part,.hub-card{min-width:0}
+.hub-part:empty{display:none}
+.hub-card h2,.hub-lock h2{margin:0}
+.hub-card p,.hub-lock p{margin:0;overflow-wrap:anywhere}
+.hub-lock{width:100%;max-width:420px;margin-inline:auto}
+.hub-note{align-items:flex-start}
+.hub-inline{align-items:flex-end}
+.hub-port .input{width:8em}
+.hub-codebox{align-items:flex-start;flex-wrap:nowrap}
+.hub-code{min-width:0;overflow-wrap:anywhere;word-break:break-all;user-select:all}
+.hub-list{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.hub-person,.hub-row{min-width:0;padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.hub-row>.grow{min-width:10em;overflow-wrap:anywhere}
+.hub-digits{margin:0;font:700 40px/48px var(--font);letter-spacing:0.2em;user-select:all}
+.hub-log{max-height:20rem;overflow:auto}
+.hub-fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(14em,1fr));gap:var(--sp-3)}

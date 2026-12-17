@@ -1,0 +1,2 @@
+This file only makes the folder pptx/oxml exist in the built app: python-pptx opens
+pptx/oxml/../templates/notesMaster.xml, and the path cannot be resolved through a folder that is not there.

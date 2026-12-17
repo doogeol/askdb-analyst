@@ -198,7 +198,7 @@ def _table(result: dict) -> str:
     return out
 
 
-def _pictures(project: Project, store, cid: str, entry: dict) -> list[str]:
+def _pictures(project: Project, store, cid: str, entry: dict, depth: int = 1) -> list[str]:
     """The pictures sent with the question, put into the wiki's pictures: their Markdown lines."""
     lines = []
     for item in entry.get("images") or []:
@@ -209,18 +209,19 @@ def _pictures(project: Project, store, cid: str, entry: dict) -> list[str]:
         except (chats.ChatError, wiki.WikiError):
             lines.append("(질문과 함께 보낸 사진 1장을 넣지 못했습니다.)")
             continue
-        lines.append(f"![질문과 함께 보낸 사진](../assets/{made['name']})")  # a new note is in `노트/`
+        lines.append(f"![질문과 함께 보낸 사진]({'../' * depth}assets/{made['name']})")  # a new note is `depth` folders down
     return lines
 
 
-def answer_body(project: Project, store, cid: str, entry: dict, pictures: bool = True) -> str:
-    """The Markdown of one answer as a note body (see the module). `pictures`: copy them in (a write)."""
+def answer_body(project: Project, store, cid: str, entry: dict, pictures: bool = True, depth: int = 1) -> str:
+    """The Markdown of one answer as a note body (see the module). `pictures`: copy them in (a write), linked
+    from a note `depth` folders below `wiki/` (1: `노트/`)."""
     parts = []
     question = " ".join(htmlapp.masked(str(entry.get("question") or "")).split())
     if question:
         parts.append(f"**질문:** {question}")
     if pictures and isinstance(entry.get("images"), list) and entry["images"]:
-        parts.append("\n\n".join(_pictures(project, store, cid, entry)))
+        parts.append("\n\n".join(_pictures(project, store, cid, entry, depth)))
     if entry.get("text"):
         parts.append(htmlapp.masked(str(entry["text"])).strip("\n"))
     result = entry.get("result")
@@ -258,12 +259,12 @@ def title_base(entry: dict, fallback: str = "대화의 답") -> str:
     return "".join(" " if c in '\\/:*?"<>|#[]' or ord(c) < 32 else c for c in base).strip() or fallback
 
 
-def new_note(project: Project, base: str, body: str) -> dict:
+def new_note(project: Project, base: str, body: str, peers: list[str] | None = None) -> dict:
     """A new 초안 in `노트/` titled `base` (with a number when the title is taken)."""
     for number in range(1, 10):
         title = base if number == 1 else f"{base} {number}"
         try:
-            path = wiki_fs.new_page(project, "", title, body)
+            path = wiki_fs.new_page(project, "", title, body, {"from_peer": peers} if peers else None)
         except wiki.WikiError as exc:
             if getattr(exc, "code", "") == "exists":
                 continue
@@ -272,9 +273,10 @@ def new_note(project: Project, base: str, body: str) -> dict:
     raise _error(409, "exists", TEXT["titles"])
 
 
-def send_answer(project: Project, store, cid: str, entry: dict) -> dict:
-    """The answer as a new note (pictures copied in): {path, title}."""
+def send_answer(project: Project, store, cid: str, entry: dict, peers: list[str] | None = None) -> dict:
+    """The answer as a new note (pictures copied in): {path, title}. `peers` = wiki_chat.from_peer(entries, eid,
+    project): the new note keeps the mark of another PC's content (§8.2)."""
     check_size(answer_body(project, store, cid, entry, pictures=False))
     body = answer_body(project, store, cid, entry)
     check_size(body)
-    return new_note(project, title_base(entry), body)
+    return new_note(project, title_base(entry), body, peers)

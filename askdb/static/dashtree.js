@@ -6,7 +6,10 @@
 import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, num, searchBox, callout, when,
   emptyState, skeleton, errorCallout } from "./ui.js";
 import * as board from "./board.js";
-import { newDashboard, aiDashboard, folderOptions, onChange } from "./dashnew.js";
+import { newDashboard, aiDashboard, folderOptions, onChange, registerDashAi } from "./dashnew.js";
+import { jobList, onJobs, openJob, stateOf } from "./aijobs.js";
+import * as busymodel from "./busymodel.js";
+import * as bz from "./busy.js";
 
 const TYPE = "application/x-askdb-dash";
 const HOVER = 800;  // ms over a closed folder while dragging
@@ -16,6 +19,10 @@ const EMPTY_NAME = "이름에 쓸 수 없는 글자가 있거나 비어 있습�
 const LEAVE = "저장하지 않은 변경이 있습니다. 이 대시보드를 떠날까요?";
 const names = new Intl.Collator("ko");
 const DASH_ID = /^b[0-9a-f]{10}$/;
+
+// The AI dashboards of this project that work or wait for 검토하기 (aijobs.js, kind "dash"), for the marks of the tree.
+const dashJobs = () => jobList(app?.state.id, "dash").map((job) => ({ id: job.id, state: stateOf(job), since: job.started_at || null,
+  folder: job.folder || "", job }));
 
 const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const within = (path, folder) => path === folder || path.startsWith(`${folder}/`);
@@ -49,6 +56,7 @@ const say = (failure) => toast(failure?.message || String(failure), { ms: 6000 }
 export function init(given) {
   app = given;
   board.init?.(app);
+  registerDashAi(context());   // a proposal that arrives in another menu, or after a reload, opens here
   root = document.getElementById("v-dash");
   search = searchBox({ label: "대시보드 찾기", placeholder: "검색", key: "dt-search", attrs: { maxlength: "100" },
     oninput: (value) => { query = value.trim(); ask(); } });
@@ -83,6 +91,7 @@ export function init(given) {
   root.dataset.dash = "none";
   app.pane("dash", side, home);
   onChange(() => reload());
+  onJobs(() => paintAll());  // an AI dashboard started, finished or seen: the marks follow
   addEventListener("keydown", onUndoKey);
 }
 
@@ -243,6 +252,7 @@ function rowEl(row) {
   h("span", { class: "wk-tchev", "aria-hidden": "true" }, folder && icon("chev")),
   icon(trash ? "trash" : folder ? (row.open ? "folder-open" : "folder") : "dash", "wk-tglyph"),
   h("span", { class: "wk-tname" }, title),
+  folder && jobsGlyph(row.path),
   damaged && h("span", { class: "chip warn", "aria-hidden": "true" }, "손상됨"),
   (folder || (trash && row.count > 0)) && h("span", { class: "wk-tcount", "aria-hidden": "true" }, num(row.count)),
   !trash && h("button", { type: "button", class: "wk-more", tabindex: "-1", "aria-haspopup": "menu",
@@ -251,11 +261,31 @@ function rowEl(row) {
   return node;
 }
 
+// The mark of a folder: the AI dashboards being made in it or below it, or waiting there (busymodel.folderMark).
+function jobsGlyph(path) {
+  const mark = busymodel.folderMark(busymodel.jobCounts(dashJobs().filter((j) => j.folder === path || j.folder.startsWith(`${path}/`))));
+  if (mark.state === "idle") return null;
+  const glyph = bz.glyph(mark);
+  glyph.title = `AI 대시보드: ${mark.tip}`;
+  return glyph;
+}
+
+// 'AI 작업 2개' above the tree while a dashboard is being made or its proposal waits: opens the first that waits.
+function jobsLine() {
+  const jobs = dashJobs();
+  const mark = busymodel.jobsMark(jobs, Date.now());
+  if (mark.state === "idle") return null;
+  const first = jobs.find((j) => j.state === "ready") || jobs[0];
+  return h("button", { type: "button", class: "dt-ai-line quiet", "data-key": "dt-ai-jobs", title: mark.tip,
+    "aria-label": `${mark.tip}. ${mark.state === "waiting" ? "검토하기" : "보기"}`, onclick: () => openJob(first.job) },
+  bz.glyph(mark), h("span", { class: "dt-ai-word" }, mark.word), mark.state === "waiting" && h("span", { class: "dt-ai-go" }, "검토하기"));
+}
+
 function paintAll() {
   if (!app || !side) return;
   const key = JSON.stringify([!!data, error?.message, current, [...expanded], found?.hits?.length ?? null, query,
     app.state.mode, data?.dashboards.map((d) => [d.path, d.title, d.cards, d.damaged]), data?.folders.map((f) => f.path),
-    data?.trash]);
+    data?.trash, dashJobs().map((j) => [j.id, j.state, j.folder])]);
   if (drag) { later = true; return; }
   paintLanding();
   if (key === drawn && !wanted) return;
@@ -275,7 +305,7 @@ function paintSide() {
     fill(tree);
     return;
   }
-  fill(hint, data.notice && callout("warn", data.notice),
+  fill(hint, data.notice && callout("warn", data.notice), jobsLine(),
     !data.dashboards.length && !data.folders.length && h("p", { class: "help dt-none" },
       "대시보드가 없습니다. 답의 차트나 표를 고정하거나 새로 만드세요."));
   if (query) { paintResults(); return; }

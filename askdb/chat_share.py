@@ -20,7 +20,7 @@ import math
 from html.parser import HTMLParser
 
 from . import chats  # noqa: I001 - first: chat_images and agent import each other
-from . import chat_images, diagram_svg, faithful, htmlapp, keywords, md, relpics, wiki, wiki_share
+from . import chat_images, diagram_svg, faithful, htmlapp, keywords, layout_qa, md, relpics, wiki, wiki_share
 from .config import Project
 from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
@@ -143,15 +143,21 @@ def _table(tally: _Tally, result: dict, limit: int) -> str:
     tally.tables += 1
     tally.rows += len(shown)
     tally.cut += len(rows) - len(shown)
-    head = "".join(f"<th>{_escape(tally.text(c))}</th>" for c in columns)
+    names = [tally.text(c) for c in columns]
+    grid = [[_cell(tally, row[n] if n < len(row) else None, secret[n]) for n in range(len(columns))] for row in shown]
+    found = layout_qa.table_scan(names, [[text for text, _ in cells] for cells in grid])
+    wordy = {n: ' class="any"' for n in found["tokens"]}
+    head = "".join(f"<th{wordy.get(n, '')}>{_escape(c)}</th>" for n, c in enumerate(names))
     body = []
-    for row in shown:
+    for cells_ in grid:
         cells = []
-        for n in range(len(columns)):
-            text, number = _cell(tally, row[n] if n < len(row) else None, secret[n])
-            cells.append(f'<td class="r">{_escape(text)}</td>' if number else f"<td>{_escape(text)}</td>")
+        for n, (text, number) in enumerate(cells_):
+            text = layout_qa.bind_arrows(text)
+            cells.append(f'<td class="r">{_escape(text)}</td>' if number else f"<td{wordy.get(n, '')}>{_escape(text)}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
-    out = f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
+    wide = " wide" if found["wide"] else ""
+    out = (f'<div class="scroll{wide}"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody>'
+           "</table></div>")
     more = len(rows) - len(shown)
     if more > 0 or result.get("truncated"):
         out += f'<p class="meta">… 외 {more}행{" 이상" if result.get("truncated") else ""}은 이 파일에 없습니다.</p>' \
@@ -255,6 +261,10 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
     entries = store.entries(cid)
     if not entries:
         raise ShareError("공유할 내용이 없는 대화입니다.", 409, "empty")
+    from . import wiki_ai  # late: wiki_ai imports half the package
+    marks = wiki_ai.peer_marks(project)
+    if any(wiki_ai.tainted(entry, marks) is not None for entry in entries):  # design agent §8.2: own mark or a cited marked note
+        raise ShareError("다른 PC에서 구독한 내용을 담은 대화라 공유 링크를 만들 수 없습니다.")
     numbered = list(enumerate(entries, 1))
     if turns is not None:
         numbered = [(n, e) for n, e in numbered if turns[0] <= n <= turns[1]]
@@ -262,6 +272,8 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
             raise ShareError("그 답을 찾을 수 없습니다.", 404, "not_found")
     tally = _Tally()
     view = faithful.View(apps=bool(apps), shots=shots, mask=tally.text)
+    if today:
+        view.today = today  # a schedule's 오늘 line is the export's date
     draw = _ChatDraw(project, view, {"mode": keywords_mode})  # keyword marks as the screen draws them
     title = tally.text(keywords.strip(node["title"]))
     budget = relpics.Budget()  # thumbnails as data addresses, capped per picture, per answer and per file
@@ -293,6 +305,8 @@ def build(project: Project, cid: str, sql: bool = True, rows: int = 50,
               "masks": tally.masks, "secret_columns": tally.columns, "photos": tally.photos,
               "photos_in": counts["pictures"], "diagrams": tally.diagrams,
               "diagrams_failed": draw.counts["diagrams_failed"] + counts["diagrams_failed"],
+              "diagrams_fixed": draw.counts.get("diagrams_fixed", 0) + counts["diagrams_fixed"],
+              "diagrams_unfixed": draw.counts.get("diagrams_unfixed", 0) + counts["diagrams_unfixed"],
               "svgs": counts["svgs"], "kpis": counts["kpis"], "apps": counts["apps"],
               "apps_running": counts["apps_running"], "apps_shot": counts["apps_shot"],
               "apps_boxed": counts["apps_boxed"], "apps_data": counts["apps_data"],

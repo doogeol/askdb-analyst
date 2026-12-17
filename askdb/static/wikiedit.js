@@ -9,6 +9,8 @@ import { docNotice, linkKey } from "./wikiview.js";
 import { folderLabel, SYSTEM } from "./wikitree.js";
 import { htmlToMarkdown, isProse, indented, INDENT } from "./wikimd.js";
 import { KIND_WORDS, MAX_MARK_TEXT, strip as unmarked } from "./keywords.js";
+import { dayNumber, dayOf } from "./schedule.js";
+import { todayLocal } from "./scheduleview.js";
 
 // ================================================================================================
 // Core: apply(op), history, IME. Nothing below this section writes to the textarea except through it.
@@ -310,6 +312,14 @@ const DIAGRAMS = {
   flow: "flowchart TD\n  A[시작] --> B{확인?}\n  B -- 예 --> C[처리]\n  B -- 아니오 --> A",
   sequence: "sequenceDiagram\n  participant 요청자\n  participant 담당자\n  요청자->>담당자: 요청\n  담당자-->>요청자: 답변",
   boxes: "제목: 구조\n[화면] #파랑\nweb: 웹 화면\n[서버] #초록\napi: API | 요청 처리\ndb: DB\nweb -> api: 요청\napi -> db",
+};
+// Schedule blocks (scheduleview.js): the start of a ```kanban or ```timeline; `today` is the editor's one clock read for them.
+const SCHEDULES = {
+  kanban: () => "제목: 새 칸반 보드\n## 할 일\n- 새 카드\n## 진행 중\n## 완료",
+  timeline: (today) => {
+    const day = dayNumber(today);
+    return `제목: 새 타임라인\n단위: 주\n## 1단계\n- 작업 1 ${dayOf(day)}~${dayOf(day + 6)}\n- ◆ 마일스톤 ${dayOf(day + 13)}`;
+  },
 };
 const DIAGRAM_HELP = `\`\`\`diagram   (구조도: 상자와 화살표)
   제목: 그림 제목
@@ -641,12 +651,22 @@ export function createEditor(opts) {
     change(at, "", `${head}${sample}\n\`\`\`${post}`, [at + head.length, at + head.length + sample.length]);
   }
 
+  function schedule(kind) {
+    const v = box.value, [s] = here();
+    const at = lineEnd(v, s), sample = SCHEDULES[kind](opts.today?.() ?? todayLocal());
+    const pre = blankLine(v.slice(lineStart(v, s), at)) ? "" : "\n\n", post = at < v.length ? "\n" : "";
+    const head = `${pre}\`\`\`${kind}\n`;
+    change(at, "", `${head}${sample}\n\`\`\`${post}`, [at + head.length, at + head.length + sample.length]);
+  }
+
   function diagramMenu(anchor) {
     const add = (kind) => () => { diagram(kind); box.focus({ preventScroll: true }); };
     openMenu(anchor, [
       { label: "순서도", key: "wk-diagram-flow", onSelect: add("flow") },
       { label: "시퀀스", key: "wk-diagram-seq", onSelect: add("sequence") },
       { label: "구조도", key: "wk-diagram-boxes", onSelect: add("boxes") },
+      { label: "칸반 보드", key: "wk-diagram-kanban", onSelect: () => { schedule("kanban"); box.focus({ preventScroll: true }); } },
+      { label: "타임라인", key: "wk-diagram-timeline", onSelect: () => { schedule("timeline"); box.focus({ preventScroll: true }); } },
       "sep",
       { label: "지원하는 문법", icon: "help", key: "wk-diagram-help", onSelect: diagramHelp },
     ]);
@@ -917,6 +937,7 @@ export function createEditor(opts) {
     ["링크", "link url", inPlace(webLink)], ["위키 링크", "wiki [[", inPlace(link)],
     ["구분선", "hr rule", inPlace(() => putBlock("---"))], ["코드 블록", "code", inPlace(codeBlock)], ["콜아웃", "callout note", inPlace(callout)],
     ["순서도", "flow diagram 다이어그램", inPlace(() => diagram("flow"))], ["순서 다이어그램", "sequence 다이어그램", inPlace(() => diagram("sequence"))],
+    ["칸반 보드", "kanban board 보드 일정", inPlace(() => schedule("kanban"))], ["타임라인", "timeline roadmap gantt 일정 로드맵", inPlace(() => schedule("timeline"))],
     ["날짜", "date today", inPlace(() => opts.date?.())],
   ];
   let slashed = false;   // "/" was typed: a line that merely starts with one opens nothing
@@ -1532,7 +1553,7 @@ export function createEditor(opts) {
     bold: () => wrap("**"), italic: () => wrap("*"), strike: () => wrap("~~"), mark: () => wrap("=="), code: () => wrap("`"),
     keyword: markKeyword, unkeyword: clearKeywords,
     marked: (mark) => on(mark), heading: setHeading, list: setList, quote: setQuote,
-    link: link, weblink: webLink, image: () => picker.click(), codeblock: codeBlock, diagram: (kind) => diagram(kind),
+    link: link, weblink: webLink, image: () => picker.click(), codeblock: codeBlock, diagram: (kind) => diagram(kind), schedule: (kind) => schedule(kind),
     rule: () => putBlock("---"), callout, date: () => opts.date?.(), put: putBlock,
     table: pickTable,
     indent: () => indent(false), outdent: () => indent(true),

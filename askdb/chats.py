@@ -21,7 +21,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import agent, keywords, md, osdep, relpics
+from . import agent, keepsession, keywords, md, modepick, osdep, relpics
 from .config import Project
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
@@ -63,7 +63,7 @@ FULL = "대화가 너무 길어졌습니다. 새 대화를 시작하세요."
 STOPPED = "중지했습니다."  # the error of an answer the user stopped: the same text as `web.STOPPED`
 INTERRUPTED = "askdb가 꺼지거나 다시 시작되어 이 답이 중단됐습니다. 다시 물어보세요."
 RUNNING = "running"  # chats/running/<chat>.json: a question being answered, so a restart can say it ended
-ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히
+ANSWER_MODES = modepick.MODES  # 자동 / 가벼운 / 보통 / 깊은 (older values are read as these)
 _KEEP = object()  # "this argument was not given": `parent=None` means the root
 
 
@@ -97,6 +97,7 @@ def _locked(method):
 class ChatStore:
     def __init__(self, project: Project):
         self.dir = project.chats
+        self.project_root = project.root
         self._lock = _lock_of(self.dir)
         self.index = self.dir / "index.json"
         self.timings = self.dir / "timings.json"
@@ -115,9 +116,11 @@ class ChatStore:
                          key=lambda n: (n["title"].casefold(), n["id"]))
         return rev, [_view(n) for n in [*folders, *_newest(nodes)]]
 
-    def create(self, type: str, parent: str | None, title: str | None = None, mode: str | None = None) -> dict:
+    def create(self, type: str, parent: str | None, title: str | None = None, mode: str | None = None,
+               note: dict | None = None, note_scope: dict | None = None) -> dict:
         """`mode` of a conversation: "data" (자료 질문) or "plain" (일반 대화); None leaves it unset, which
-        reads as "data" (every conversation made before 일반 대화 existed)."""
+        reads as "data" (every conversation made before 일반 대화 existed). `note` (노트 대화, note_chat): the
+        wiki note the conversation is about, `note_scope`: the notes and folders it may use."""
         if type not in TITLES:
             raise ChatError(400, "종류는 chat 또는 folder 입니다.")
         nodes = self._nodes
@@ -139,12 +142,18 @@ class ChatStore:
                 if mode not in MODES:
                     raise ChatError(400, "대화 방식은 data 또는 plain 입니다.")
                 node["mode"] = mode
+            if note is not None:
+                node["note"] = _check_note(note)
+            if note_scope is not None:
+                node["note_scope"] = _check_note_scope(note_scope)
+        elif note is not None or note_scope is not None:
+            raise ChatError(400, "노트와 범위는 대화에만 정할 수 있습니다.")
         self._commit({**nodes, node_id: node})
         return _view(node)
 
     def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
                effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP, mode=_KEEP,
-               search=_KEEP) -> dict:
+               search=_KEEP, note=_KEEP, note_scope=_KEEP) -> dict:
         """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
         moves only with new entries. `model` and `effort` of None (or "") go back to the default;
         a new model drops the level unless one is given with it. `visuals` (시각화: off, auto,
@@ -197,6 +206,16 @@ class ChatStore:
                 raise ChatError(400, "자료 찾아보기는 대화에만, 켜짐/꺼짐으로 정할 수 있습니다.")
             if search != bool(node.get("search")):
                 changed["search"] = search
+        if note is not _KEEP or note_scope is not _KEEP:  # 노트 대화 (note_chat): None takes it away
+            if node["type"] != "chat":
+                raise ChatError(400, "노트와 범위는 대화에만 정할 수 있습니다.")
+            for key, value, check in (("note", note, _check_note), ("note_scope", note_scope, _check_note_scope)):
+                if value is _KEEP:
+                    continue
+                if value is None:
+                    changed.pop(key, None)
+                else:
+                    changed[key] = check(value)
         if model is not _KEEP or effort is not _KEEP:
             if node["type"] != "chat":
                 raise ChatError(400, "모델은 대화에만 정할 수 있습니다.")
@@ -217,10 +236,10 @@ class ChatStore:
                 raise ChatError(400, "답 방식은 대화에만 정할 수 있습니다.")
             if answer_mode in (None, ""):
                 changed.pop("answer_mode", None)
-            elif answer_mode in ANSWER_MODES:
-                changed["answer_mode"] = answer_mode
+            elif modepick.normalize(answer_mode, None):
+                changed["answer_mode"] = modepick.normalize(answer_mode)
             else:
-                raise ChatError(400, "답 방식은 fast, normal, detailed 중 하나입니다.")
+                raise ChatError(400, "답 방식은 auto, light, normal, deep 중 하나입니다.")
         if connection is not _KEEP:  # several AI connections: the one this conversation asks (None: the default)
             if node["type"] != "chat":
                 raise ChatError(400, "연결은 대화에만 정할 수 있습니다.")
@@ -246,6 +265,20 @@ class ChatStore:
                 changed["updated_at"] = _now()
             self._commit({**self._nodes, id: changed})
         return _view(changed)
+
+    def by_note(self, rel: str, under: bool = False) -> list[dict]:
+        """The conversations about the note `rel` (with `under`: about it or any note below the folder `rel`),
+        newest first. One that was cut loose from its note (`note.gone`) is not about it any more."""
+        rel = unicodedata.normalize("NFC", rel)
+        found = []
+        for node in _newest(self._nodes):
+            note = node.get("note")
+            if not isinstance(note, dict) or note.get("gone") or not isinstance(note.get("path"), str):
+                continue
+            path = note["path"]
+            if path == rel or (under and path.startswith(rel + "/")):
+                found.append(_view(node))
+        return found
 
     def mark_seen(self, cid: str, count: int) -> dict:
         """The first `count` entries have been looked at. The mark never goes back."""
@@ -295,7 +328,16 @@ class ChatStore:
                     with contextlib.suppress(OSError):
                         osdep.replace(target, path)
                 raise
+        self._drop_sessions(removed)
         return removed
+
+    def _drop_sessions(self, removed: list[str]) -> None:
+        """대화 세션 유지: a deleted conversation's session and transcript go (a restored one starts fresh)."""
+        with contextlib.suppress(OSError, ValueError):  # never costs the deletion
+            kept = keepsession.load(self.project_root)
+            for nid in removed:
+                if any(keepsession.unit_key("chat", nid, role) in kept for role in keepsession.ROLES):
+                    keepsession.drop_unit(self.project_root, "chat", nid)
 
     # --- several at once -----------------------------------------------------------------------
 
@@ -503,6 +545,32 @@ class ChatStore:
     def entries(self, cid: str) -> list[dict]:
         self._node(cid, "chat")
         return self._read(cid)
+
+    def update_entry(self, cid: str, eid: str, fields: dict) -> bool:
+        """One entry of a chat with `fields` added, the file replaced whole (atomic, flushed). Lines that do not
+        read are kept as they are. Gives whether the entry was found. The caller does not await between reading
+        the chat and this call (an answer appended meanwhile would be lost)."""
+        self._node(cid, "chat")
+        path, found = self._path(cid), False
+        with self._writing():
+            data = path.read_bytes()
+            out = []
+            for raw in data.split(b"\n"):
+                if not raw:
+                    continue
+                try:
+                    entry = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    out.append(raw.decode("utf-8", "replace"))
+                    continue
+                if isinstance(entry, dict) and entry.get("id") == eid:
+                    found = True
+                    out.append(_line({**entry, **fields}))
+                else:
+                    out.append(raw.decode("utf-8"))
+            if found:
+                _write(path, "\n".join(out) + "\n")
+        return found
 
     def append(self, cid: str, entry: dict) -> dict:
         """Add one exchange, on disk before this returns. Gives back the conversation's node."""
@@ -826,6 +894,25 @@ def _parse_index(data: bytes) -> tuple[int, dict[str, dict]]:
     return index["rev"], nodes
 
 
+def _check_note(note) -> dict:
+    """The `note` of a node: {"path", "title"?, "gone"?} (note_chat.check_node_note); a refusal is a 400."""
+    from . import note_chat
+
+    try:
+        return note_chat.check_node_note(note)
+    except ValueError as exc:
+        raise ChatError(400, str(exc)) from None
+
+
+def _check_note_scope(scope) -> dict:
+    from . import note_chat
+
+    try:
+        return note_chat.check_scope(scope)
+    except ValueError as exc:
+        raise ChatError(400, str(exc)) from None
+
+
 def _seen(node: dict) -> int:
     seen = node.get("seen")
     return seen if type(seen) is int else node["count"]
@@ -840,6 +927,8 @@ def _view(node: dict) -> dict:
     only when chosen: their absence means the project's default."""
     if node["type"] != "chat":
         return dict(node)
+    if (mode := modepick.normalize(node.get("answer_mode"), None)):
+        node = {**node, "answer_mode": mode}
     return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or []),
             "mode": node.get("mode") if node.get("mode") in MODES else "data", "search": node.get("search") is True,
             "switches": [list(m) for m in node.get("switches") or []]}

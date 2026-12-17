@@ -26,9 +26,7 @@
 .tb[data-state=done] .tb-title{font-weight:700;color:var(--ink)}
 .tb-glyph{display:inline-grid;place-items:center;flex:none;width:14px;height:14px;color:var(--ink3)}
 .tb-glyph .icon{width:14px;height:14px;stroke-width:2}
-.tb-glyph .spin{width:12px;height:12px}
 .tb-glyph .icon.tb-sq{width:10px;height:10px;fill:currentColor;stroke:none;color:var(--ink2)}
-.tb-dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
 [data-state=answering] .tb-glyph,.tb-glyph[data-state=answering]{color:var(--accent)}
 [data-state=queued] .tb-glyph,.tb-glyph[data-state=queued]{color:var(--info)}
 [data-state=failed] .tb-glyph,.tb-glyph[data-state=failed]{color:var(--crit)}
@@ -54,7 +52,7 @@
 .tb-before{box-shadow:inset 2px 0 0 var(--accent)}
 .tb-after{box-shadow:inset -2px 0 0 var(--accent)}
 .tb-stop-all{color:var(--crit)}
-@media (forced-colors:active){.tb-dot{forced-color-adjust:none;background:CanvasText}.tb[aria-selected=true]::before{background:Highlight}.tb-glyph .icon.tb-sq{color:CanvasText}}
+@media (forced-colors:active){.tb[aria-selected=true]::before{background:Highlight}.tb-glyph .icon.tb-sq{color:CanvasText}}
 
 /* --- app mode: `▣ n` and the tab sheet (design 8) ------------------------------------------------- */
 :root[data-mode=app] .viewhead .tb-count{gap:var(--sp-1);padding:0 var(--sp-2);min-width:var(--ctl)}

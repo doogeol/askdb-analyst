@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from starlette.routing import Route
 
-from . import autosync, imgjob, repo_watch, vault
+from . import aijobs, autosync, imgjob, repo_watch, vault
 from .config import Project
 from .ingest import redact
 
@@ -29,12 +29,13 @@ STALL = 45  # seconds without progress before the page asks whether it still run
 WORDS = {"sync": "동기화", "full": "전체 동기화", "quick": "첨부 파일 읽기", "auto": "자동 동기화",
          "publish": "저장소 반영", "wiki": "위키 만들기", "assist": "위키 AI", "eval": "평가",
          "test": "연결 테스트", "test_all": "모든 모델 테스트", "repo": "저장소 받기", "upload": "파일 올리기",
-         "imgread": "그림 읽기"}
+         "imgread": "그림 읽기", "sched": "예약 작업", "pull": "구독 가져오기"}
 STAGES = {"pull": "자료 가져오는 중", "crawl": "사이트 수집하는 중", "load": "파일 읽는 중",
           "model": "분석용 데이터 만드는 중", "swap": "마무리하는 중", "done": "마무리하는 중",
           "swap_wait": "답변이 끝나기를 기다리는 중", "swapped": "마무리하는 중",
           "read": "문서 읽는 중", "write": "쓰는 중", "check": "확인하는 중", "files": "파일 정리 중",
-          "index": "색인 만드는 중", "search": "근거 찾는 중", "model_ai": "AI가 쓰는 중", "queued": "차례 기다리는 중"}
+          "index": "색인 만드는 중", "plan": "계획하는 중", "manifest": "목록 확인 중", "fetch": "가져오는 중", "waiting": "차례 기다리는 중", "search": "근거 찾는 중", "model_ai": "AI가 쓰는 중", "queued": "차례 기다리는 중",
+          "save": "새 노트 저장하는 중"}
 
 
 def now() -> dt.datetime:
@@ -129,13 +130,18 @@ def wiki_outcome(state: dict) -> dict:
     return {"result": "done", "text": ""}
 
 
+ASSIST_WORDS = {"wiki": "위키 AI", "dash": "대시보드 AI", "organize": "AI 정리"}
+ASSIST_VIEWS = {"wiki": "wiki", "dash": "dash", "organize": None}
+
+
 def assist_job(name: str, state: dict) -> dict:
-    stage = state.get("stage")
-    return {"kind": "assist", "project": name, "word": WORDS["assist"], "started_at": aware(state.get("started_at")),
+    stage, kind = state.get("stage"), state.get("kind", "wiki")
+    return {"kind": "assist", "project": name, "word": ASSIST_WORDS.get(kind, WORDS["assist"]),
+            "started_at": aware(state.get("started_at")),
             "stage": STAGES.get("model_ai" if stage == "model" else stage, "AI가 쓰는 중"), "done": None, "total": None,
             "item": str(state.get("title") or state.get("path") or "")[:100],
-            "cancel": f"/api/projects/{quote(name, safe='')}/wiki/ai/cancel", "cancel_body": {"id": state.get("id")},
-            "view": "wiki"}
+            "cancel": f"/api/projects/{quote(name, safe='')}/ai/jobs/{state.get('id')}/cancel", "cancel_body": {},
+            "view": ASSIST_VIEWS.get(kind) or ("wiki" if state.get("target") == "organize:wiki" else "ask")}
 
 
 def assist_outcome(state: dict) -> dict:
@@ -143,7 +149,7 @@ def assist_outcome(state: dict) -> dict:
         return {"result": "cancelled", "text": "중지했습니다."}
     if state.get("error"):
         return {"result": "failed", "text": short(state["error"])}
-    return {"result": "done", "text": "제안을 만들었습니다. 위키에서 확인하세요." if state.get("result") else ""}
+    return {"result": "done", "text": "제안을 만들었습니다. 검토한 뒤에만 적용됩니다." if state.get("result") else ""}
 
 
 def eval_job(name: str, state: dict) -> dict:
@@ -204,6 +210,46 @@ def imgread_outcome(job: dict) -> dict:
     if job.get("state") == "failed":
         return {"result": "failed", "text": short(job.get("error"))}
     return {"result": "done", "text": f"{job.get('done', 0)}장 읽음 · 실패 {job.get('failed', 0)}장"}
+
+
+def sched_job(entry) -> dict:
+    """A scheduled job that waits or runs (`ctx.sched`, web_sched)."""
+    numbers = entry.total > 0
+    return {"kind": "sched", "project": entry.name, "word": WORDS["sched"], "started_at": aware(entry.started),
+            "stage": STAGES.get(entry.step, "시작하는 중"), "done": entry.done if numbers else None,
+            "total": entry.total if numbers else None, "item": entry.title[:100],
+            "cancel": f"/api/projects/{quote(entry.name, safe='')}/sched/{entry.jid}/stop", "view": "agent"}
+
+
+def sched_outcome(ctx, entry) -> dict:
+    from . import sched
+
+    project = Project(ctx.workspace / entry.name)
+    record = next((r for r in sched.runs(project, entry.jid) if r["id"] == entry.rid), None)
+    if record is None:
+        return {"result": "cancelled", "text": "실행하지 않았습니다."}
+    result = {"stopped": "cancelled", "failed": "failed"}.get(record["result"], "done")
+    return {"result": result, "text": record["word"]}
+
+
+def pull_job(entry) -> dict:
+    """A pull of a subscription (`ctx.peer_sync`, web_peersubs)."""
+    numbers = entry.total > 0
+    return {"kind": "pull", "project": entry.name, "word": WORDS["pull"], "started_at": aware(entry.started),
+            "stage": STAGES.get(entry.step, "시작하는 중"), "done": entry.done if numbers else None,
+            "total": entry.total if numbers else None, "item": entry.title[:100],
+            "cancel": f"/api/projects/{quote(entry.name, safe='')}/peer/subs/{entry.sid}/stop", "view": "agent"}
+
+
+def pull_outcome(ctx, entry) -> dict:
+    from . import peer_copy
+
+    sub = peer_copy.find(Project(ctx.workspace / entry.name), entry.sid)
+    if entry.stop or sub is None:
+        return {"result": "cancelled", "text": "중지했습니다."}
+    if sub.get("state") != "ok":
+        return {"result": "failed", "text": ctx.peer_sync.word(sub, False)}
+    return {"result": "done", "text": ctx.peer_sync.word(sub, False)}
 
 
 # --- the registry ------------------------------------------------------------------------------------
@@ -285,10 +331,10 @@ def routes(ctx) -> list:
                 state = hub.wiki
                 found.append({**wiki_job(name, state), "key": f"wiki:{name}:{state.get('started_at')}",
                               "fp": fingerprint(state.get("event")), "end": lambda state=state: wiki_outcome(state)})
-            if hub.assist.get("running"):
-                state = hub.assist
+            for state in aijobs.running(hub):
                 found.append({**assist_job(name, state), "key": f"assist:{name}:{state.get('id')}",
-                              "fp": fingerprint(state.get("stage")), "end": lambda state=state: assist_outcome(state)})
+                              "fp": fingerprint(state.get("stage"), state.get("progress")),
+                              "end": lambda state=state: assist_outcome(state)})
             if hub.eval.get("running"):
                 state = hub.eval
                 found.append({**eval_job(name, state), "key": f"eval:{name}:{state.get('id')}",
@@ -309,6 +355,13 @@ def routes(ctx) -> list:
                 found.append({**repo_job(name, job), "key": f"repo:{name}:{job.get('started_at')}",
                               "fp": fingerprint(len(job.get("events") or []), (job.get("events") or [None])[-1]),
                               "end": lambda: {"result": "done", "text": ""}})
+        for entry in (ctx.sched.listing() if hasattr(ctx, "sched") else []):
+            found.append({**sched_job(entry), "key": f"sched:{entry.name}:{entry.rid}",
+                          "fp": fingerprint(entry.step, entry.done, entry.executing),
+                          "end": lambda e=entry: sched_outcome(ctx, e)})
+        for entry in (ctx.peer_sync.listing() if hasattr(ctx, "peer_sync") else []):
+            found.append({**pull_job(entry), "key": f"pull:{entry.name}:{entry.sid}:{entry.started}",
+                          "fp": fingerprint(entry.step, entry.done), "end": lambda e=entry: pull_outcome(ctx, e)})
         test = ctx.test
         if test.get("running"):
             if not test.get("started_at"):

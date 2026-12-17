@@ -12,6 +12,7 @@ and the reference palette of the dataviz method; no code of either is used.
 """
 from __future__ import annotations
 
+import math
 import json
 import re
 import unicodedata
@@ -175,7 +176,9 @@ def char_em(c: str, mono: bool = False, bold: bool = False) -> float:
 
 def width(text: str, size: float, mono: bool = False, bold: bool = False, track: float = 0) -> float:
     """A conservative width in px of `text` at `size` px."""
-    return sum(char_em(c, mono, bold) + (track if char_em(c, mono, bold) else 0) for c in str(text)) * size
+    # math.fsum: the same exactly-rounded sum on every Python (the builtin sum() of 3.12 adds with compensation, 3.11 does
+    # not, so a width could land either side of a whole number and `int(width)` differed by one pixel).
+    return round(math.fsum(char_em(c, mono, bold) + (track if char_em(c, mono, bold) else 0) for c in str(text)) * size, 9)
 
 
 def style_width(text: str, style: str) -> float:

@@ -176,9 +176,9 @@ def routes(ctx) -> list:
         settings = (await ctx.blocking(backends.load_settings))[0]
         found = await ctx.blocking(webrender.find, True)
         render = {"available": found is not None, "browser": found.label if found else None,
-                  "message": None if found else webrender.NO_BROWSER, "page_seconds": int(webrender.PAGE_TIME)}
+                  "message": None if found else webrender.NO_BROWSER, "page_seconds": int(webrender.page_time())}
         return {"ceiling": settings["live_ceiling"], "highest": backends.LIVE_CEILING, "lowest": backends.LIVE_FLOOR,
-                "defaults": {"pages": 20, "requests": 40, "seconds": 120, "mb": 20}, "web_chars": 120_000,
+                "defaults": {"pages": None, "requests": None, "seconds": None, "mb": 20}, "web_chars": 120_000,
                 "render": render}
 
     @ctx.api

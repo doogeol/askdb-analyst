@@ -1,7 +1,9 @@
 // "노트 공유" (design wiki share §1.3, §2.7): one note as an HTML file that opens without askdb, or as a link that
 // this PC serves. The server builds the file; the frame below shows those very bytes, the button downloads them and
 // a link holds a copy of them. No HTML is made or read here.
-import { h, fill, btn, icon, openDialog, copyButton, callout, toast, num, bytes, skeleton } from "./ui.js";
+import { h, fill, btn, icon, openDialog, callout, toast, num, bytes, skeleton, copyText } from "./ui.js";
+import { addressLine } from "./qrcode.js";
+import { modeBlock, firewallNote, selfTest, keepFresh, HTTP_NOTE } from "./sharemode.js";
 
 const DONE = "파일을 내려받았습니다. 받은 사람은 askdb 없이 열 수 있습니다.";
 const EVIDENCE = "근거(출처 파일 이름·인용)";
@@ -39,11 +41,12 @@ function rows(report) {
     row("주의", care.filter(Boolean).map((line) => h("p", null, line))));
 }
 
-export const EXPIRIES = [["1h", "1시간"], ["8h", "8시간"], ["1d", "1일"], ["3d", "3일"], ["7d", "7일"], ["30d", "30일"]];
+// The five ends the screens offer: these three, 직접 정함 and 끄기 전까지 (8h, 3d, 30d still work for older links).
+export const EXPIRIES = [["1h", "1시간"], ["1d", "1일"], ["7d", "7일"]];
 // The four sentences of design §2.4, said where a link is made and before the switch goes on.
 export const WARNINGS = [
   "이 링크는 암호화되지 않습니다(HTTP). 같은 네트워크의 통신을 볼 수 있는 사람은 내용도 볼 수 있습니다. Tailscale 주소는 Tailscale이 암호화합니다.",
-  "이 PC가 켜져 있고 askdb가 열려 있는 동안만 열립니다. 절전, 종료, 네트워크 변경 시 링크는 열리지 않습니다.",
+  "이 PC가 켜져 있고 askdb가 열려 있는 동안만 열립니다. 절전, 종료, 네트워크 변경 시 링크는 열리지 않고, askdb를 다시 켜면 모든 링크가 멈춰 있습니다.",
   "링크를 아는 사람은 로그인 없이 누구나 봅니다. 링크를 보낸 메신저·메일에도 주소가 남습니다.",
   "다른 PC에서 열리지 않으면 Windows 방화벽이나 사용 중인 네트워크가 막고 있는 것입니다. 허용은 관리자 권한이 필요할 수 있습니다."];
 
@@ -82,18 +85,19 @@ export function expiryPicker() {
       if (!at.value) at.value = inputStamp(new Date(now.getTime() + 7 * 86400000));
     }
     note.textContent = select.value === "custom" ? `내 PC의 시간대(${zoneName() || "지역 시간"}) 기준입니다. 지금부터 365일 안에서 고릅니다.`
-      : select.value === "unlimited" ? "기한이 없어 끄기 전에는 계속 열립니다(이 PC가 켜져 있고 askdb가 열려 있는 동안). 링크를 받은 사람이 오래 볼 수 있으니 꼭 필요할 때만 쓰세요." : "";
+      : select.value === "unlimited" ? "기한이 없어 끄기 전에는 계속 열립니다. 그래도 askdb를 닫으면 링크는 멈추고, 다시 켜야 열립니다. 링크를 받은 사람이 오래 볼 수 있으니 꼭 필요할 때만 쓰세요." : "";
   }
   select.addEventListener("change", sync);
   return {
     el,
     update(shares) {
-      const unlimited = Boolean(shares?.allow_unlimited), key = `${unlimited}`;
+      const unlimited = Boolean(shares?.allow_unlimited), key = `${unlimited} ${shares?.mode}`;  // a new mode brings its own default
       if (shown !== key) {
         const keep = select.value;
-        fill(select, [...EXPIRIES, ["custom", "날짜 직접 정하기…"], ...(unlimited ? [["unlimited", "무기한"]] : [])]
+        fill(select, [...EXPIRIES, ["custom", "직접 정함"], ...(unlimited ? [["unlimited", "끄기 전까지"]] : [])]
           .map(([value, label]) => h("option", { value }, label)));
-        select.value = keep && [...select.options].some((option) => option.value === keep) ? keep : (shares?.default_expiry || "7d");
+        const fallback = [...select.options].some((option) => option.value === shares?.default_expiry) ? shares.default_expiry : "7d";
+        select.value = keep && shown !== null && [...select.options].some((option) => option.value === keep) && shown.split(" ")[1] === String(shares?.mode) ? keep : fallback;
         shown = key;
       }
       if (![...select.options].some((option) => option.value === select.value)) select.value = "7d";
@@ -141,10 +145,47 @@ export function timeBlock(app, link, books, apply) {
     form);
 }
 
-// A link made with an address the PC no longer uses cannot be opened by those who got it; the one-click fix makes a new link on the current one.
-export function addressWarning(link, remake) {
-  return link.host_changed && callout("warn", h("p", null, `주소가 바뀌었습니다. 이 링크는 예전 주소(${link.host})로 만들어져 받은 사람이 열 수 없습니다.`),
-    h("div", { class: "row" }, btn("새 주소로 다시 만들기", remake, { kind: "small", attrs: { "data-key": "wk-share-remake" } })));
+// A link made with an address the PC no longer uses cannot be opened by those who got it. While this run still knows the
+// link's key, "새 주소 복사" gives the new address (the old key works there); else the link is made anew (다시 만들기).
+// `readdress()` returns the new address (or throws); `remake()` rotates the key; `done()` redraws.
+export function addressWarning(link, { readdress, remake, done }) {
+  if (!link.host_changed) return null;
+  const fallback = h("div", { class: "stack" });
+  const copy = btn("새 주소 복사", async () => {
+    try {
+      const address = await readdress();
+      await copyText(address, null, "새 주소를 복사했습니다");
+      await done?.();
+    } catch (error) {
+      if (error.code === "no_token") {
+        fill(fallback, h("p", { class: "help" }, error.message),
+          btn("새 주소로 다시 만들기", remake, { kind: "small", attrs: { "data-key": "wk-share-remake" } }));
+      } else toast(error.message || String(error), { ms: 6000 });
+    }
+  }, { kind: "small primary", attrs: { "data-key": "wk-share-readdress" } });
+  return callout("warn", [h("p", null, `주소가 바뀌었습니다. 이 링크는 예전 주소(${link.host})로 만들어져 받은 사람이 열 수 없습니다.`),
+    h("div", { class: "row" }, copy), fallback]);
+}
+
+// The access code of one link: set, changed or removed later. The code is not kept (only a salted hash), so it is never shown again.
+export function accessCode(app, link, books, apply) {
+  if (link.expired) return null;
+  const input = h("input", { type: "text", class: "input", minlength: 4, maxlength: 64, autocomplete: "off", spellcheck: false,
+    "aria-label": "새 접근 코드(4~64자)", placeholder: "4~64자 (일반 오픈 공유는 8자 이상)", "data-key": "wk-share-code-input" });
+  const form = h("div", { class: "row", hidden: true }, input,
+    btn("적용", () => {
+      if (input.value.length < 4 || input.value.length > 64) { toast("접근 코드는 4~64자로 적어 주세요.", { ms: 5000 }); return; }
+      apply(() => app.api(`${books}/${link.id}/code`, "PUT", { code: input.value }), "접근 코드를 바꿨습니다.");
+    }, { kind: "small primary", attrs: { "data-key": "wk-share-code-go" } }),
+    btn("닫기", () => { form.hidden = true; }, { kind: "small" }));
+  return h("div", { class: "stack" },
+    h("p", { class: "help", "data-key": "wk-share-coded" }, link.coded ? "접근 코드가 걸려 있습니다. 코드는 저장하지 않아 다시 볼 수 없습니다. 잊었으면 새로 정하세요."
+      : "접근 코드가 없습니다. 링크를 아는 사람은 누구나 엽니다."),
+    h("div", { class: "row" },
+      btn(link.coded ? "코드 바꾸기" : "코드 걸기", () => { form.hidden = !form.hidden; if (!form.hidden) input.focus(); }, { kind: "small", attrs: { "data-key": "wk-share-code" } }),
+      link.coded && btn("코드 없애기", () => apply(() => app.api(`${books}/${link.id}/code`, "PUT", { code: null }), "접근 코드를 없앴습니다."),
+        { kind: "small", attrs: { "data-key": "wk-share-code-off" } })),
+    form);
 }
 
 // The chip of a shared note in its header. Asked once in a while, not at every redraw.
@@ -228,7 +269,34 @@ export function openChatShare(app, cid) {
   openShare(app, chat.path, "file", chat);
 }
 
-export function openShare(app, path, first = "file", chat = null) {
+// A dashboard is shared by the same dialog: its page (the HTML export) is the snapshot a link holds.
+export function openDashShare(app, id, name) {
+  const apps = h("input", { type: "checkbox", checked: true, "data-key": "dash-share-apps" });
+  const dash = {
+    title: "대시보드 공유", path: `dash:${id}`, noun: "대시보드", url: `${app.base()}/dash/b/${encodeURIComponent(id)}/share/build`,
+    body: () => ({ apps: apps.checked }),
+    options: (again) => {
+      apps.onchange = again;
+      return h("div", { class: "stack" }, h("label", { class: "check" }, apps, "앱을 동작하는 상태로 포함"), h("p", { class: "help" }, APPS_RUN),
+        callout("warn", h("p", null, "표와 카드에는 내부 데이터(고객·금액·내부 이름 등)가 그대로 들어 있을 수 있습니다. 미리보기에서 확인한 뒤 보내세요.")));
+    },
+    rows: (report) => {
+      const row = (label, value) => [h("dt", null, label), h("dd", null, value)];
+      const said = (list) => list.filter(Boolean).join(" · ") || "없음";
+      return h("dl", { class: "wk-share-report" },
+        row("들어가는 것", said([`${name || "대시보드"} 카드 ${num(report.cards)}개`, some(report.tables, (n) => `표 ${n}개`),
+          some(report.pictures, (n) => `그림 ${n}개`), some(report.apps_running, (n) => `실행되는 앱 ${n}개`)])),
+        row("빠지는 것", said(["카드를 만든 질문·근거", !report.apps_on && some(report.apps_boxed, (n) => `앱 ${n}개는 실행하지 않고 코드만`)])),
+        row("주의", [report.large && h("p", null, "파일이 10 MB를 넘어 메일 첨부 한도를 넘을 수 있습니다."), h("p", null, ALWAYS)]));
+    },
+    stale: "대시보드가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.",
+  };
+  openShare(app, dash.path, "file", dash);
+}
+
+// `source`: null for a wiki note; for a conversation or a dashboard {title, path, noun, url, body(), options(again), rows(report), stale}.
+export function openShare(app, path, first = "file", source = null) {
+  const chat = source;
   const base = app.base();
   const books = `${base}/wiki/shares`;
   const preview = h("div", { class: "wk-share", "aria-live": "polite" }, skeleton());
@@ -237,13 +305,14 @@ export function openShare(app, path, first = "file", chat = null) {
     icon("down"), "파일 내려받기");
   const create = h("button", { type: "button", class: "btn primary", disabled: true, hidden: true, "data-key": "wk-share-make" },
     "링크 만들기");
-  let tab = first, made = null, turn = 0, shares = null;
+  let tab = first, made = null, turn = 0, shares = null, gone = false, version = null;
   const tabs = [["file", "파일로 내보내기"], ["link", "링크로 공유"]].map(([id, label]) => h("button",
     { type: "button", class: "btn small", "data-key": `wk-share-tab-${id}`, onclick: () => show(id) }, label));
   const dialog = openDialog({ title: chat ? chat.title : "노트 공유", wide: true, cls: "wk-share-dlg",
     body: h("div", { class: "wk-share" }, h("div", { class: "row", role: "group", "aria-label": "공유 방법" }, tabs), preview, panel),
     footer: [btn("취소", () => dialog.close(), { attrs: { "data-key": "wk-share-close" } }), download, create],
     onClose: () => {  // the links may have changed: the header says so at once
+      gone = true;
       asked = null;
       const chip = document.querySelector(".wk-share-chip");
       if (chip && !chat && base === app.base()) fillChip(app, path, chip);
@@ -256,6 +325,8 @@ export function openShare(app, path, first = "file", chat = null) {
   evidence.addEventListener("change", () => make());
   const extra = chat?.options(() => make());
   const expiry = expiryPicker();
+  const code = h("input", { type: "text", class: "input", minlength: 4, maxlength: 64, autocomplete: "off", spellcheck: false,
+    placeholder: "접근 코드(선택, 4~64자 · 일반 오픈 공유는 8자 이상)", "aria-label": "접근 코드(선택, 4~64자)", "data-key": "wk-share-new-code" });
 
   async function make() {
     const mine = ++turn;
@@ -294,13 +365,18 @@ export function openShare(app, path, first = "file", chat = null) {
     if (id === "link") load();
   }
 
-  async function load() {
+  // `quiet`: a refresh nobody asked for (the window came back, a minute passed): a failure is not shown.
+  async function load(quiet = false) {
     try {
-      shares = await app.api(`${books}?path=${encodeURIComponent(path)}`);
+      const found = await app.api(`${books}?path=${encodeURIComponent(path)}`);
+      if (version !== null && found.addr_version !== version) toast("공유 주소가 바뀌었습니다. 링크 주소를 확인하세요.", { ms: 6000 });
+      version = found.addr_version;
+      shares = found;
       dialog.setError(null);
-    } catch (error) { dialog.setError(error); }
-    paint();
+    } catch (error) { if (!quiet) dialog.setError(error); }
+    if (!gone) paint();
   }
+  keepFresh(() => load(true), { alive: () => !gone, shown: () => tab === "link" });
 
   // One change to the links, then the list as it now is. A preview lives ten minutes: an older one is made again.
   async function change(call, done) {
@@ -312,7 +388,10 @@ export function openShare(app, path, first = "file", chat = null) {
       if (error.code === "not_found") {  // the preview's ten minutes are over, or the link is gone
         toast(error.message, { ms: 6000 });
         await make();
-      } else dialog.setError(error);
+      } else {
+        dialog.setError(error);
+        toast(error.message, { ms: 6000 });  // the callout may be above the fold of a long dialog
+      }
     }
     await load();
   }
@@ -329,7 +408,6 @@ export function openShare(app, path, first = "file", chat = null) {
 
   function row(link) {
     const act = (label, key, run, kind = "small") => btn(label, run, { kind, attrs: { "data-key": key } });
-    const url = link.url && h("code", { class: "wk-share-url" }, link.url);
     const reopen = () => {
       let chosen;
       try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
@@ -344,13 +422,15 @@ export function openShare(app, path, first = "file", chat = null) {
         act("다시 열기(새 기한)", "wk-share-reopen", reopen));
     }
     return h("li", { class: "wk-share-link" },
-      url ? h("div", { class: "row" }, url, copyButton(() => link.url, () => url),
-        h("a", { class: "btn small", href: link.url, target: "_blank", rel: "noopener noreferrer", "data-key": "wk-share-open-here" }, "이 주소로 열어 보기"))
+      link.url ? [addressLine(app, link.url, "wk-share"),
+        h("a", { class: "btn small", href: link.url, target: "_blank", rel: "noopener noreferrer", "data-key": "wk-share-open-here" }, "이 주소로 열어 보기")]
         : h("p", { class: "help" }, link.running ? "주소는 저장하지 않아 다시 보여 줄 수 없습니다. 필요하면 새 링크로 바꾸세요."
           : "멈춤 · 지금은 열리지 않습니다."),
-      addressWarning(link, () => change(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 주소로 링크를 만들었습니다.")),
+      addressWarning(link, { readdress: () => app.api(`${books}/${link.id}/readdress`, "POST", {}).then((got) => got.url),
+        remake: () => change(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 주소로 링크를 만들었습니다."), done: load }),
       h("p", { class: "help" }, `${link.running ? "열림" : "멈춤"} · 열린 횟수 ${num(link.opens)}`),
       timeBlock(app, link, books, change),
+      accessCode(app, link, books, change),
       link.stale && callout("warn", h("p", null, chat ? chat.stale : "노트가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.")),
       h("div", { class: "row" },
         !link.running && act("다시 켜기", "wk-share-resume", () => change(() => app.api(`${books}/${link.id}/resume`, "POST", {}))),
@@ -372,13 +452,21 @@ export function openShare(app, path, first = "file", chat = null) {
       return;
     }
     expiry.update(shares);
+    const open = shares.mode === "open";
     fill(panel,
       shares.problem && callout("warn", h("p", null, shares.problem)),
       shares.clock_unsure && btn("시계 확인(지금 시각이 맞습니다)", () => change(() => app.api("/api/share/clock", "POST", {})), { kind: "small" }),
-      h("p", { "data-key": "wk-share-host" }, "공유 주소: ", h("strong", null, shares.shown_host ? `${shares.shown_host}:${shares.port}` : "없음"),
-        shares.host ? " (직접 입력)" : "", " · 설정 > 공유에서 바꿉니다."),
+      modeBlock(app, shares, { reload: load, paint, key: "wk-mode" }),
+      h("p", { "data-key": "wk-share-host" }, "공유 주소: ", h("strong", null, shares.shown_host ? `${shares.shown_host}:${shares.listening_port || shares.port}` : "없음"),
+        shares.host && shares.mode !== "tailscale" ? " (직접 입력)" : "", " · 설정 > 접속 및 공유에서 바꿉니다."),
       h("div", { class: "stack" }, h("span", null, "기한"), expiry.el),
+      h("div", { class: "stack" }, h("span", null, "접근 코드(선택)"), code,
+        h("p", { class: "help" }, open ? "일반 오픈 공유에서는 접근 코드를 함께 쓰기를 권합니다. 코드를 모르면 링크가 있어도 열리지 않습니다."
+          : "코드를 걸면 링크를 연 사람이 코드를 입력해야 봅니다. 코드는 저장하지 않고, 만든 뒤에는 다시 볼 수 없습니다.")),
       callout("warn", WARNINGS.map((line) => h("p", null, line))),
+      shares.mode !== "tailscale" && h("p", { class: "help", "data-key": "wk-share-http" }, `${HTTP_NOTE}.`),
+      firewallNote(shares.firewall, "wk-share-firewall"),
+      selfTest(app, "/api/share/selftest", "wk-share-selftest"),
       shares.links.length > 0 && h("ul", { class: "wk-share-links" }, shares.links.map(row)));
   }
 
@@ -386,8 +474,12 @@ export function openShare(app, path, first = "file", chat = null) {
     if (!made) return;
     let chosen;
     try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
+    const least = shares?.mode === "open" ? 8 : 4;  // 일반 오픈 공유: at least 8 (share.OPEN_CODE_MIN)
+    if (code.value && (code.value.length < least || code.value.length > 64)) { toast(`접근 코드는 ${least}~64자로 적어 주세요.`, { ms: 5000 }); return; }
+    if (shares?.mode === "open" && !shares.open_confirmed) { toast("일반 오픈 공유는 위의 확인을 먼저 해 주세요.", { ms: 6000 }); return; }
     create.disabled = true;
-    await change(() => app.api(books, "POST", { build: made.build, ...chosen }), "링크를 만들었습니다.");
+    await change(() => app.api(books, "POST", { build: made.build, ...chosen, ...(code.value ? { code: code.value } : {}) }), "링크를 만들었습니다.");
+    code.value = "";
     create.disabled = !made;
   });
 

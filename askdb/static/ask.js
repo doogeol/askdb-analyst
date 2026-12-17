@@ -1,6 +1,8 @@
 // 질문: one thread of question/answer blocks, each answer carrying its own evidence, the answer in
 // the making with its expected time, and a composer that is never re-created (design §5, §8).
 import { diagramNode } from "./wikidiagram.js";
+import { checkIn } from "./tableqa.js";
+import { scheduleNode, todayLocal } from "./scheduleview.js";
 import { openChatShare } from "./wikishare.js";
 import { ASKED, textArt } from "./boxdiagram.js";
 import * as visuals from "./visuals.js";
@@ -10,7 +12,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialo
 import { renderInto, renderText } from "./markdown.js";
 import * as keywords from "./keywords.js";
 import { fitFrame, fitId, routeMessage } from "./appfit.js";
-import { deckViewer } from "./slides.js";
+import { deckViewer, exportDeck } from "./slides.js";
 import { syncInfo, itemLine, itemNode, start as startSync, openAdd } from "./sources.js";
 import { appButton } from "./tabs.js";
 import * as width from "./width.js";
@@ -19,6 +21,7 @@ import * as showView from "./show.js";
 import * as citeView from "./cite.js";
 import * as basisView from "./basis.js";
 import * as followups from "./followups.js";
+import * as scrollbottom from "./scrollbottom.js";
 import * as saved from "./saved.js";
 import * as wikinotes from "./wikinotes.js";
 import * as correct from "./correct.js";
@@ -32,8 +35,12 @@ import * as models from "./models.js";
 import * as connections from "./connections.js";
 import * as relpics from "./relpics.js"; // relpics
 import * as koguard from "./koguard.js";
+import * as wikisend from "./wikisend.js";
 import * as research from "./research.js";  // research.js: 딥리서치
 import * as ext from "./extensions.js";
+import * as fit from "./fit.js";  // fit.js: the control row stays inside the box (design-responsive)
+import * as noteref from "./noteref.js";  // note chat: [§3] citations
+import * as notescope from "./notescope.js";  // note chat: 위키 범위
 
 // A code block scrolls and takes the keyboard focus: it is a named region (the name says what is in it).
 const codeBlock = (text, options = {}) => {
@@ -84,10 +91,11 @@ let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, w
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
-let kindButton, pickButton, plainLine, plainText, searchBox;  // 일반 대화: the mode chip, @자료, the notice and its switch
+let kindButton, pickButton, plainLine, plainText, searchBox, wikiButton, wikiLine;  // 일반 대화: the mode chip, @자료, the notice and its switch
 const markers = new Map();  // "index:mode" -> the line drawn before that entry (node.switches)
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
-let stuck = true, lastTop = 0;  // the thread stays at its last line until the reader goes up (hold)
+let tail;  // scrollbottom.js: the thread lands at its last line and follows it until the reader goes up
+const FRESH = "맨 아래로 (새 내용)";
 let pending = null, ticking = null;
 const shown = new Map();   // entry id -> its element
 const working = new Set();  // conversations whose send or stop request is on its way
@@ -106,6 +114,7 @@ const unread = { paths: new Set(), timer: null, looking: false, asked: false, ro
 
 export function init(given) {
   app = given;
+  wikisend.init(given);
   root = document.getElementById("v-ask");
   head = h("header", { class: "viewhead" });
   emptyBox = h("div");
@@ -116,14 +125,13 @@ export function init(given) {
   jumpText = h("span");
   jump = h("div", { class: "jump", role: "status", hidden: true },
     btn(jumpText, toLatest, { kind: "small", glyph: "chev-down", attrs: { "data-key": "new-answer" } }));
-  thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용" }, emptyBox, items, pendingBox, followBox, jump);
+  thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용", tabindex: "0", "data-keyscroll": "" }, emptyBox, items, pendingBox, followBox, jump);
+  // 창 전환 시 맨 아래로 (설정 › 화면, on unless switched off): off, a conversation seen before goes back to its place.
+  tail = scrollbottom.create(thread, { enabled: () => app.pref("scrollBottom") !== false, visible: () => !root.hidden,
+    onHold: (on) => { thread.classList.toggle("stuck", on); if (on) jump.hidden = true; }, mark: markPlace, goTo: goToPlace });
   thread.addEventListener("scroll", scrolled, { passive: true });
   // What is opened by a press (근거, a long question, a table) stays where it is read: nothing moves under it.
-  thread.addEventListener("click", (e) => { if (e.target.closest("button, summary")) hold(false); }, true);
-  // Late content (a chart, a picture, a font, a turn laid out when it comes into view) and a box resized by the
-  // composer or a phone keyboard: a thread that was at its last line stays there.
-  const pin = new ResizeObserver(() => { if (stuck && !root.hidden) toBottom(); });
-  for (const box of [thread, emptyBox, items, pendingBox, followBox]) pin.observe(box);
+  thread.addEventListener("click", (e) => { if (e.target.closest("button, summary")) tail.release(); }, true);
   new MutationObserver((list) => { for (const { addedNodes } of list) addedNodes.forEach(watchWide); })
     .observe(thread, { childList: true, subtree: true });
   why = h("div", { class: "composer-why" });
@@ -133,7 +141,7 @@ export function init(given) {
     "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") scopeDialog().catch(app.fail); } },
   icon("src"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "범위: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
-  // The answer mode chip: 빠른 답 / 보통 / 자세히, remembered per conversation (a menu like the other chips).
+  // The answer mode chip: 자동 / 가벼운 / 보통 / 깊은, remembered per conversation (a menu like the other chips).
   modeButton = h("button", { type: "button", class: "btn quiet small cbtn mode-pick", "data-key": "answer-mode",
     "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") modeMenu(e.currentTarget); } },
   icon("gauge"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "답: "), h("span", { class: "cb-val" })),
@@ -150,11 +158,17 @@ export function init(given) {
   pickButton = h("button", { type: "button", class: "btn quiet small cbtn pick-src", "data-key": "picks", hidden: true,
     "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") picksDialog().catch(app.fail); } },
   h("span", { class: "cb-text" }, "@자료"));
+  // 일반 대화 only: the notes and folders of the wiki this conversation may read (note chat, notescope.js).
+  wikiButton = h("button", { type: "button", class: "btn quiet small cbtn wiki-scope", "data-key": "wiki-scope", hidden: true,
+    "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") wikiScopeDialog(); } },
+  h("span", { class: "cb-text" }, "위키 범위"));
+  wikiLine = h("p", { class: "composer-wikiscope help", hidden: true });
   plainText = h("span", { class: "cp-text", role: "status" });
   searchBox = h("input", { type: "checkbox", "data-key": "plain-search", onchange: () => chooseSearch(searchBox.checked) });
   plainLine = h("div", { class: "composer-plain", hidden: true }, icon("info", "s14"), plainText,
     h("label", { class: "check cp-search" }, searchBox, h("span", null, "필요하면 자료도 찾아보기")));
   input = h("textarea", { id: "question", rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
+    "data-keyscroll-empty": "",  // empty: PageUp/PageDown/Home/End scroll the conversation (keyscroll.js)
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
@@ -206,8 +220,22 @@ export function init(given) {
   extPending = ext.pendingWatcher(app, () => app.state.cid, () => !!runningItem());
   composer.prepend(extPending.node);
   composer.insertBefore(plainLine, chips);  // above the box: what this conversation sends
+  plainLine.after(wikiLine);
   models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);
-  scopeButton.after(research.init(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } }));  // research.js: switch and cards
+  pickButton.after(wikiButton);
+  scopeButton.after(research.init(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } }));  // research.js: switch (and 알아서 다하기 beside it) and cards
+  // Late content (a chart, a picture, a font, a turn laid out when it comes into view, a deep research card that grows)
+  // and a box resized by the composer or a phone keyboard: a thread that was at its last line stays there.
+  const boxes = [...thread.children].filter((box) => box !== jump);  // the research cards' box is one of them
+  const pin = new ResizeObserver(() => tail.grew());
+  for (const box of [thread, ...boxes]) pin.observe(box);
+  // What is being written (the answer in the making, a research card) changed below a reader who went up: the pill.
+  const cards = pendingBox.nextElementSibling;
+  const fresh = new ResizeObserver(() => {
+    if (!root.hidden && !tail.held() && !tail.nearBottom() && (pending || !cards.hidden)) offerJump(FRESH);
+  });
+  fresh.observe(pendingBox);
+  fresh.observe(cards);
   onceButton = btn(null, () => {
     if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
     openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
@@ -217,12 +245,19 @@ export function init(given) {
   }, { kind: "quiet iconbtn small", glyph: "swap", menu: true, attrs: { "data-key": "once-menu", hidden: true,
     "aria-label": "이 질문만 다른 연결로…", "data-tip": "이 질문만 다른 연결로…" } });
   models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), onceButton, send);
+  // Narrow boxes: the row wraps inside the box, then folds its least used chips behind 더보기 (fit.css).
+  const more = h("button", { type: "button", class: "btn quiet small cbtn", "data-key": "composer-more" },
+    icon("more"), h("span", { class: "cb-text cb-lbl" }, "더보기"));
+  fit.actionRow(models.row, { primary: "[data-key=attach],[data-key=photo],[data-key=send]",
+    secondary: ".kind-pick,.scope-pick,.mode-pick,.pick-src,.mp-model", more, closeOn: send });
   root.append(head, thread, composer);
   dropTarget();
   // Also with the focus elsewhere on this view: a screenshot is pasted "into the chat".
   document.addEventListener("paste", paste);
   new ResizeObserver(grow).observe(input);
   document.addEventListener("visibilitychange", seen);
+  // Back from another window of the computer: what came meanwhile is caught up with (a held thread only).
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !root.hidden) tail.grew(); });
   document.addEventListener("keydown", escape);
   correct.init(app, { changed: markCorrected });
   addEventListener("beforeprint", () => openForPrint());
@@ -281,7 +316,7 @@ export function enter() {
   // `askdb doctor` in a terminal may have changed this since the page loaded.
   if (app.state.status && !app.state.status.ai.ready) app.loadStatus().then(paint, () => {});
   drawCharts();
-  stick();
+  land();
   toScrollTarget();
   grow();
   loadCategories();
@@ -331,26 +366,42 @@ function seen() {
 
 // --- scrolling ----------------------------------------------------------------------------------
 
-const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+const nearBottom = () => tail.nearBottom();
 const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-function toBottom() {
-  thread.scrollTop = thread.scrollHeight;
-  lastTop = thread.scrollTop;  // our own move is not the reader going up
-}
-
-// While held, the browser's scroll anchoring is off (chat.css): it would move the thread as turns are laid out
-// and pass for the reader going up.
-function hold(on) {
-  stuck = on;
-  thread.classList.toggle("stuck", on);
-}
-
-// Opening or coming back to a conversation, and sending: the last line, and follow from there.
+// Sending: the last line, and follow from there.
 function stick() {
-  hold(true);
+  tail.stick();
   jump.hidden = true;
-  toBottom();
+}
+
+// Coming back to a conversation (a tab, a view, a reload): the last line, unless a link to one answer waits.
+function land() {
+  tail.land({ key: shownCid, pending: !!app.state.scrollTo });
+  if (tail.held()) jump.hidden = true;
+}
+
+// Leaving the view: its place is kept (창 전환 시 맨 아래로 off goes back to it).
+export function leave() {
+  tail.leave(shownCid);
+}
+
+// A kept place is the first turn at the top and how far into it: turns drawn anew are not as tall as they were.
+function markPlace() {
+  const top = thread.getBoundingClientRect().top;
+  for (const [id, element] of shown) {
+    const box = element.getBoundingClientRect();
+    if (box.bottom > top) return { id, offset: top - box.top };
+  }
+  return null;
+}
+
+function goToPlace(place) {
+  const element = shown.get(place.id);
+  if (!element?.isConnected) return false;
+  const off = element.getBoundingClientRect().top - thread.getBoundingClientRect().top + place.offset;
+  if (Math.abs(off) > 1) thread.scrollTop += off;
+  return true;
 }
 
 function offerJump(text) {
@@ -358,21 +409,18 @@ function offerJump(text) {
   jump.hidden = false;
 }
 
-// Going up lets go of the last line; coming back near it takes hold again.
+// The pill goes away at the last line; going up while an answer is made offers it.
 function scrolled() {
-  const top = thread.scrollTop;
-  if (top < lastTop && thread.scrollHeight - top - thread.clientHeight > 1) hold(false);
-  else if (top > lastTop && nearBottom()) hold(true);
-  lastTop = top;
   if (nearBottom()) jump.hidden = true;
-  else if (!stuck && pending && jump.hidden) offerJump("맨 아래로");
+  else if (!tail.held() && pending && jump.hidden) offerJump("맨 아래로");
 }
 
-// The pill: to the last line, smoothly.
+// The pill: to the last line, smoothly unless motion is reduced; it follows from there.
 function toLatest() {
-  hold(true);
   jump.hidden = true;
-  thread.scrollTo({ top: thread.scrollHeight, behavior: calm() ? "auto" : "smooth" });
+  if (calm()) { stick(); return; }
+  thread.addEventListener("scrollend", () => { if (nearBottom()) stick(); }, { once: true });
+  thread.scrollTo({ top: thread.scrollHeight, behavior: "smooth" });
 }
 
 // A search hit: bring its exchange to the top, once. Deferred, so that the `enter()` which follows
@@ -384,11 +432,11 @@ function scrollToEntry() {
   if (!id || root.hidden) return;
   const target = shown.get(id);
   if (!target) {
-    if (current()) app.state.scrollTo = null;  // not in this conversation
+    if (current()) { app.state.scrollTo = null; land(); }  // not in this conversation: the last line after all
     return;
   }
   app.state.scrollTo = null;
-  hold(false);  // a link to one answer goes there and stays
+  tail.release();  // a link to one answer goes there and stays
   target.scrollIntoView({ block: "start" });
   target.classList.add("found");
   setTimeout(() => target.classList.remove("found"), 2000);
@@ -439,11 +487,11 @@ function clearThread() {
   widths.disconnect();
   composerError = null;
   whyKey = sendKind = "";
-  hold(true);
   jump.hidden = true;
 }
 
 function switchTo(cid) {
+  if (shownCid && !root.hidden) tail.leave(shownCid);
   clearThread();
   fill(emptyBox);
   shownCid = cid;
@@ -664,12 +712,55 @@ async function chooseModel(change) {
 
 // --- the answer mode of a conversation -------------------------------------------------------------
 
-const MODES = [
-  ["fast", "빠른 답", "추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
-  ["normal", "보통", "기본값"],
-  ["detailed", "자세히", "지금까지처럼 충분히 탐색하고 길게 설명합니다."],
+export const MODES = [
+  ["auto", "자동", "질문을 보고 가볍게, 보통, 깊게 가운데 고릅니다."],
+  ["light", "가벼운", "추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
+  ["normal", "보통", "한 번에 조사해 답합니다. 두 갈래 질문이면 보조가 하나 돕습니다."],
+  ["deep", "깊은", "보조가 나눠 조사한 뒤 하나로 답합니다. 모델을 여러 번 불러 오래 걸립니다."],
 ];
 const modeName = (id) => MODES.find(([key]) => key === id)?.[1];
+
+// --- 알아서 다하기 (전체 위임): no questions, no plan to confirm; 자료 질문 only ----------------------------------
+
+const AUTO_HELP = "전체 위임: 질문과 계획 확인 없이 끝까지 진행합니다. 가정은 보고서에 적힙니다";
+const autoChats = new Map();   // cid -> on, as the server last said (a conversation not yet made keeps it in its tab)
+const autoAsked = new Set();   // cids whose setting was asked for
+
+const autoOnce = (cid) => peek(cid)?.autoOnce === true;
+function autoChat(cid) {
+  if (cid === "new") return peek(cid)?.autoChat === true;
+  if (isReal(cid) && !autoAsked.has(cid)) {
+    autoAsked.add(cid);
+    const project = app.state.id;
+    app.api(`${app.base(project)}/autopilot/chats?chat=${encodeURIComponent(cid)}`).then((data) => {
+      autoChats.set(cid, data.on === true);
+      if (app.state.id === project && app.state.cid === cid) paintMode();
+    }, () => autoAsked.delete(cid));
+  }
+  return autoChats.get(cid) === true;
+}
+const autoNow = (cid) => !plainNow() && (autoOnce(cid) || autoChat(cid));
+
+async function chooseAutoChat(on) {
+  const { cid } = app.state, project = app.state.id;
+  if (cid === "new") {
+    app.tabs.cache(cid).autoChat = on;
+    paintMode();
+    return;
+  }
+  const was = autoChats.get(cid) === true;
+  autoChats.set(cid, on);
+  paintMode();
+  try {
+    const data = await app.api(`${app.base(project)}/autopilot/chats`, "PUT", { chat: cid, on });
+    autoChats.set(cid, data.on === true);
+  } catch (error) {
+    autoChats.set(cid, was);
+    throw error;
+  } finally {
+    paintMode();
+  }
+}
 
 // null: the conversation follows the default of the settings. A conversation not yet made keeps it in its tab.
 function modeOf(cid) {
@@ -682,14 +773,15 @@ function paintMode() {
   const { cid, deleted } = app.state;
   if (!cid || deleted) return false;
   const mode = modeOf(cid);
-  const text = modeName(mode) || "기본";
+  const delegated = autoNow(cid);
+  const text = (modeName(mode) || "기본") + (delegated ? " · 알아서" : "");
   const span = modeButton.querySelector(".cb-val");
   if (span.textContent !== text) span.textContent = text;
-  modeButton.classList.toggle("narrowed", mode === "fast" || mode === "detailed");
+  modeButton.classList.toggle("narrowed", mode === "light" || mode === "deep" || delegated);
   const why = runningItem() ? "답변 중에는 바꿀 수 없습니다" : "";
   if (why) modeButton.setAttribute("aria-disabled", "true");
   else modeButton.removeAttribute("aria-disabled");
-  const label = `답 방식: ${modeName(mode) || "설정의 기본값"}`;
+  const label = `답 방식: ${modeName(mode) || "설정의 기본값"}${delegated ? " · 알아서 다하기" : ""}`;
   modeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
   modeButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
   return true;
@@ -841,6 +933,13 @@ function modeMenu(anchor) {
       onSelect: () => chooseMode(id) })),
     "sep",
     { label: "설정의 기본값 따르기", radio: true, checked: now === null, key: "mode-default", onSelect: () => chooseMode(null) },
+    ...(plainNow() ? [] : [
+      "sep",
+      { label: "이번 질문만 알아서 다하기", sub: AUTO_HELP, check: true, checked: autoOnce(app.state.cid), key: "auto-once",
+        onSelect: () => { const tab = app.tabs.cache(app.state.cid); tab.autoOnce = !tab.autoOnce; paintMode(); } },
+      { label: "이 대화에서 계속 알아서 다하기", check: true, checked: autoChat(app.state.cid), key: "auto-chat",
+        onSelect: () => chooseAutoChat(!autoChat(app.state.cid)).catch(app.fail) },
+    ]),
   ]);
 }
 
@@ -849,6 +948,7 @@ function paintPlain(reason) {
   const plain = reason !== "gone" && !app.state.deleted && plainNow();
   plainLine.hidden = !plain;
   pickButton.hidden = !plain;
+  paintWikiScope(plain);
   if (!plain) return;
   const picks = picksOf(), search = searchOf();
   const text = picks.length ? `이번 메시지는 고른 자료 ${num(picks.length)}개를 찾아봅니다` : search ? PLAIN_SEARCH : PLAIN_NOTICE;
@@ -886,6 +986,49 @@ function paintSwitches(chat) {
     else if (line.parentNode !== items || line.nextSibling) items.append(line);
   }
   for (const [key, line] of markers) if (!wanted.has(key)) { line.remove(); markers.delete(key); }
+}
+
+// --- 위키 범위: the wiki notes a 일반 대화 may read (design note chat §3.3) -----------------------------------------
+
+const wikiScopeOf = (cid) => peek(cid)?.noteScope ?? (isReal(cid) ? node()?.note_scope : null) ?? null;
+let wikiSummary = { key: "", value: null };
+
+function paintWikiScope(plain) {
+  const { cid } = app.state;
+  const scope = plain && cid ? wikiScopeOf(cid) : null;
+  const label = "위키 범위";
+  wikiButton.hidden = !plain || !cid;
+  wikiButton.classList.toggle("narrowed", !!scope);
+  const why = runningItem() ? "답변 중에는 범위를 바꿀 수 없습니다" : "";
+  if (why) wikiButton.setAttribute("aria-disabled", "true"); else wikiButton.removeAttribute("aria-disabled");
+  wikiButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  wikiButton.setAttribute("data-tip", why ? `${label} · ${why}` : "이 대화가 읽을 위키 노트와 폴더");
+  wikiLine.hidden = !scope;
+  if (!scope) { fill(wikiLine); return; }
+  const key = JSON.stringify([cid, scope]);
+  if (wikiSummary.key !== key) {
+    wikiSummary = { key, value: null };
+    notescope.summaryOf(app, scope, node()?.note?.path).then((value) => {
+      if (wikiSummary.key !== key) return;
+      wikiSummary.value = value;
+      paintWikiScope(plainNow());
+    }, () => {});
+  }
+  fill(wikiLine, "위키 범위: ", notescope.summaryLine(wikiSummary.value, { key: "ask-ns" }));
+}
+
+function wikiScopeDialog() {
+  const { cid } = app.state;
+  notescope.open({ app, cid: isReal(cid) ? cid : null, anchor: (isReal(cid) ? node()?.note?.path : null) || null, scope: wikiScopeOf(cid),
+    onApply: async (scope) => {
+      if (!isReal(cid)) app.tabs.cache(cid).noteScope = scope;
+      else {
+        await notescope.save(app, cid, scope);
+        await app.loadChats();
+        await app.loadChat();
+      }
+      paint();
+    } });
 }
 
 async function scopeDialog() {
@@ -1027,7 +1170,7 @@ function paintEntries(chat) {
   const added = entries.filter((e) => !shown.has(e.id));
   if (!added.length) { paintSwitches(chat); markCorrected(); return; }
   const first = !shown.size;
-  const follow = first || stuck || nearBottom();
+  const follow = first || tail.held() || nearBottom();
   for (const entry of added) {
     const at = entries.indexOf(entry);
     const element = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
@@ -1039,7 +1182,8 @@ function paintEntries(chat) {
   if (pending && ids.has(pending.id)) endPending();
   drawCharts();  // now, so that scrolling counts their height
   if (root.hidden) return;
-  if (follow) stick();
+  if (first) land();  // a conversation drawn anew: as on coming back to it
+  else if (follow) stick();
   else offerJump("새 답");  // arrived below the reader: never moved under them
 }
 
@@ -1241,6 +1385,7 @@ function context(cid, entry, pins = NO_PINS) {
       return pins.mark(diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, n) }),
         { kind: "diagram", text: code });
     },
+    schedule: (code, lang) => scheduleNode(code, lang, { today: todayLocal(), mode: "read" }),
     // Only a block the server found safe is drawn; any other stays a code block.
     svgPreview: (code, index) => (entry.svgs || []).includes(index)
       ? pins.mark(previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" }),
@@ -1270,11 +1415,13 @@ function markdownTable(align, headCells, rows, key) {
     return td;
   })));
   // In an answer a table has no card (design §4.5): rules only, the caption above when there is one.
-  return h("div", { class: "tablecard" },
+  const card = h("div", { class: "tablecard" },
     h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "표", "data-scroll": key },
       h("table", null,
         h("thead", null, h("tr", null, headCells.map((cell, i) => h("th", { class: cls(i), scope: "col" }, cell)))),
         h("tbody", null, body))));
+  checkIn(card);   // the layout gate (tableqa.js): reads it when idle, repairs by class, says what it did
+  return card;
 }
 
 // The page a model wrote: framed with every sandbox restriction, from its own strict route.
@@ -1582,6 +1729,9 @@ function effortFact(entry) {
   return models.hasLevels(entry.model) ? "추론 자동" : null;
 }
 
+// The mode an answer ran in, when it was not 보통 (older entries say fast and detailed).
+const TAGS = { light: "가벼운", deep: "깊은", fast: "가벼운", detailed: "깊은" };
+
 // The footer facts of a turn (13 --ink3, tabular): what it cost and what answered. Model and effort are on every
 // answer, and stand out (700) when they are not those of the turn before.
 function turnFacts(entry, before) {
@@ -1596,7 +1746,13 @@ function turnFacts(entry, before) {
     .flatMap((part, i) => (i ? [" · ", part] : [part]));
   const note = entry.sync_note;
   const pages = basisView.livePages(entry);
-  const tag = entry.answer_mode === "fast" ? "빠른 답" : entry.answer_mode === "detailed" ? "자세히" : null;
+  const info = entry.mode_info;
+  // 자동 says what it chose, with one press to fix the mode (shown under the latest answer only: chat.css).
+  const tag = info?.asked === "auto"
+    ? h("span", { class: "fact-mode" }, basisView.autoLabel(info), h("span", { class: "mode-change" }, " · ",
+      h("button", { type: "button", class: "mode-change-btn", "data-key": `${entry.id}-mode`, "aria-haspopup": "menu",
+        onclick: (e) => { if (!runningItem()) modeMenu(e.currentTarget); } }, "바꾸기")))
+    : TAGS[entry.answer_mode] || null;
   const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
     : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
   [!(entry.mode === "plain" && !entry.lookup) && `쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
@@ -1641,7 +1797,7 @@ function compactedNote(entry, said = null) {
   const toFirst = () => {
     const first = items.querySelector(".entry");
     if (!first) return;
-    hold(false);
+    tail.release();
     first.scrollIntoView({ block: "start" });
     const target = first.querySelector(".q-title") || first;
     if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
@@ -1682,14 +1838,14 @@ function summaryEntry(entry) {
 // asked again), and the source behind a button. Never the code as the picture.
 function diagramFailed(entry, source, lang, why, n) {
   const lines = visuals.asText(source);
-  const code = codeBlock(source, { lang: lang === "diagram" ? "diagram" : "mermaid" });
+  const code = codeBlock(source, { lang: lang === "diagram" || lang === "wave" ? lang : "mermaid" });
   code.hidden = true;
   const toggle = btn("원본 보기", () => {
     code.hidden = !code.hidden;
     toggle.setAttribute("aria-expanded", String(!code.hidden));
   }, { kind: "quiet small", attrs: { "aria-expanded": "false", "data-key": `${entry.id}-vis-src-${n}` } });
   return h("div", { class: "vis-fail", role: "note" },
-    h("p", { class: "vis-fail-head" }, icon("warn", "s16"), h("span", null, "다이어그램을 그리지 못했습니다 (형식 오류)")),
+    h("p", { class: "vis-fail-head" }, icon("warn", "s16"), h("span", null, lang === "wave" ? "파형을 그리지 못했습니다 (형식 오류)" : "다이어그램을 그리지 못했습니다 (형식 오류)")),
     why && h("p", { class: "help" }, String(why).slice(0, 200)),
     lines.length > 0 && h("ul", { class: "vis-fail-lines" }, lines.map((line) => h("li", null, line))),
     h("div", { class: "row" },
@@ -1718,6 +1874,23 @@ function autoChartNode(entry, result) {
   return box;
 }
 
+// One exchange as the 대화 screen draws it, for the note sidebar (notechat.js).
+export const entryView = (cid, entry, turn) => entryNode(cid, entry, turn, null);
+
+// 알아서 다하기: a chip, and what it did, decided and left open, folded. The answer says the same in its own words.
+function autopilotNote(entry) {
+  const log = entry.autopilot;
+  if (!log || typeof log !== "object") return null;
+  const list = (value) => (Array.isArray(value) ? value : []);
+  const steps = list(log.steps), decisions = list(log.decisions), open = list(log.open);
+  const items = (texts) => texts.map((text) => h("li", null, text));
+  return h("div", { class: "ap-log" }, h("span", { class: "chip accent" }, "알아서 다하기"),
+    (steps.length > 0 || decisions.length > 0 || open.length > 0) && h("details", null, summary("단계 기록"),
+      steps.length > 0 && h("ol", null, items(steps)),
+      decisions.length > 0 && h("ul", null, items(decisions)),
+      open.length > 0 && [h("p", { class: "rs-hint" }, "확인할 것"), h("ul", null, items(open))]));
+}
+
 function entryNode(cid, entry, turn, before) {
   if (entry.kind === "summary") return summaryEntry(entry);
   const result = entry.result;
@@ -1744,10 +1917,13 @@ function entryNode(cid, entry, turn, before) {
     : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
     : answerText(cid, entry, pins));
   relpics.inline(md, app, cid, entry, entryUrl); // relpics
+  if (entry.note?.refs) noteref.decorate(md, entry, (ref) => app.noteRef?.(ref));  // [§3]: the passage of a note
+  if (md) checkIn(md);   // the arrows of the text (tableqa.js); its tables are checked as they are drawn
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
     single && pins.mark(h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))), { kind: "number" }),
     compactedNote(entry),
+    autopilotNote(entry),
     koguard.reasoningSection(entry),
     md,
     redrawOffer(entry),
@@ -1795,6 +1971,7 @@ function entryNode(cid, entry, turn, before) {
         { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
       pins.answerButton(() => board.pin(cid, entry)),
       pins.foot(),
+      !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
   return research.decorate(cid, entry, h("section", { class: "entry" },  // research.js: a report's outline and sources
@@ -1833,23 +2010,18 @@ function exportButton(entry, entryUrl, cid, turn) {
     app.hasExcel() && { label: "엑셀 (.xlsx)", icon: "down",
       onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/answer.xlsx`), "askdb.xlsx") },
     (entry.text || entry.result) && { label: "파워포인트 (.pptx)", icon: "slides",
-      onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "askdb.pptx") },
+      onSelect: () => exportDeck(app, app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "askdb.pptx") },
     { label: "PDF로 저장", icon: "down", onSelect: () => savePdf(entry, cid, turn) },
     { label: "PDF로 저장 (인쇄 창)", icon: "print", onSelect: () => printPdf(entry) },
-    (entry.text || entry.result) && { label: "위키에 보내기", icon: "book", onSelect: () => sendToWiki(entryUrl) },
+    ...((entry.text || entry.result) ? wikisend.menuItems(entry, wikiUrl(entry, entryUrl), app.state.id) : []),
   ].filter(Boolean)), { kind: "quiet small", glyph: "export", menu: true, attrs: { "data-key": `${entry.id}-export`,
     "aria-label": "이 답 내보내기", "data-tip": "내보내기" } });
   return button;
 }
 
-// 위키에 보내기: the whole answer as a new note (charts, tables, diagrams, pictures and apps as blocks the wiki draws).
-async function sendToWiki(entryUrl) {
-  try {
-    const made = await app.api(`${entryUrl}/wiki-note`, "POST", {});
-    toast(`위키에 ‘${made.title}’ 문서를 만들었습니다`);
-  } catch (error) {
-    toast(error.message || "위키에 보내지 못했습니다");
-  }
+// 위키에 보내기 saves at once (wikisend.js); a deep research report goes through its own route.
+function wikiUrl(entry, entryUrl) {
+  return entry.research ? `${app.base()}/research/${encodeURIComponent(entry.research)}/wiki` : `${entryUrl}/wiki-note`;
 }
 
 // The server's PDF of this answer: drawn as the share file is, with each web app as a picture of its first
@@ -1998,6 +2170,8 @@ function workingPending(item) {
   const conn = h("p", { class: "steps-conn", hidden: true });
   // Live web (design-live-web §14.4): "웹에서 찾는 중 · 12쪽 읽음 · 검색 3번 · example.co.kr". 중지 stops it too.
   const web = h("p", { class: "steps-web", hidden: true, "data-key": "pending-web" });
+  // 답 방식 보통 / 깊은: what the helpers are doing ("보조 2/3 · 조사 중").
+  const crew = h("p", { class: "steps-web", hidden: true, "data-key": "pending-crew" });
   const over = h("p", { class: "steps-over", hidden: true }, icon("warn", "s14"),
     h("span", null, "평소보다 오래 걸리고 있습니다. 계속 기다리거나 중지할 수 있습니다."));
   const waited = h("span", null);
@@ -2011,11 +2185,11 @@ function workingPending(item) {
   fill(pendingBox, pendingEntry(item,
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
-        h("b", null, "답을 만들고 있습니다"), elapsed, stopButton),
-      list, box, web, bar, time, conn, beat, over, quiet, draft,
+        h("b", null, "답을 만들고 있습니다"), item.autopilot && h("span", { class: "chip accent" }, "알아서 진행 중"), elapsed, stopButton),
+      list, crew, box, web, bar, time, conn, beat, over, quiet, draft,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
   return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
-    elapsed, beat, draft, draftText, shownDraft: "", web };
+    elapsed, beat, draft, draftText, shownDraft: "", web, crew };
 }
 
 export function webProgress(web) {
@@ -2027,7 +2201,7 @@ export function webProgress(web) {
 function paintPending() {
   const item = runningItem();
   if (!item) { endPending(); return; }
-  const follow = stuck || nearBottom();
+  const follow = tail.held() || nearBottom();
   let made = false;
   const queued = item.phase === "queued";
   if (!pending || pending.id !== item.id || pending.queued !== queued) {
@@ -2037,6 +2211,11 @@ function paintPending() {
     ticking = setInterval(tickPending, 1000);
   }
   pending.item = item;
+  if (!pending.queued && pending.crew) {
+    const text = typeof item.crew?.line === "string" ? item.crew.line : "";
+    pending.crew.hidden = !text;
+    if (pending.crew.textContent !== text) pending.crew.textContent = text;
+  }
   if (!pending.queued && pending.web) {
     const web = item.web && typeof item.web === "object" ? item.web : null;
     const text = web ? webProgress(web) : "";
@@ -2135,7 +2314,7 @@ function tickPending() {
   // Read out only when the step changes, not every second.
   const label = PHASES.find(([name]) => name === item.phase)?.[1] || "";
   const queries = (item.queries || []).length;
-  const said = `답변 작성 중: ${label}${queries ? `, 조회 ${queries}개` : ""}${over ? ", 평소보다 오래 걸림" : ""}`;
+  const said = `답변 작성 중: ${label}${item.crew?.line ? `, ${item.crew.line}` : ""}${queries ? `, 조회 ${queries}개` : ""}${over ? ", 평소보다 오래 걸림" : ""}`;
   if (live.textContent !== said) live.textContent = said;
 }
 
@@ -3048,7 +3227,10 @@ function dropTarget() {
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
 async function submit(given, once = null) {
-  if (given === undefined && !once && research.on() && !plainNow()) return research.start();  // research.js: the switch is on
+  if (given === undefined && !once && research.on() && !plainNow()) {  // research.js: the switch is on
+    if (input.value.trim()) stick();  // the card of the investigation is followed as an answer is
+    return research.start();
+  }
   const own = given === undefined;
   const question = (own ? input.value : given).trim();
   const { state } = app;
@@ -3068,6 +3250,8 @@ async function submit(given, once = null) {
   if (attached) body.diff = attached.id;
   if (paths.length) body.attachments = paths;
   if (from === "new" && tab.mode) body.mode = tab.mode;  // chosen before the conversation existed
+  const delegated = kind !== "plain" && (tab.autoOnce === true || tab.autoChat === true || autoChats.get(from) === true);
+  if (delegated) body.autopilot = true;  // 알아서 다하기: this question, or the whole conversation
   if (once) Object.assign(body, once);  // 이 질문만 다른 연결로: {connection, model}, for this one question
   Object.assign(body, extButton.body(from));  // ext_tools, skills picked for this chat (extensions.js)
   let cid = from, failed = null;
@@ -3088,6 +3272,11 @@ async function submit(given, once = null) {
         working.delete(from);
         app.chatCreated(cid);
       }
+    }
+    if (tab.noteScope) {  // 위키 범위, chosen before the conversation existed
+      const wiki = tab.noteScope;
+      await notescope.save(app, cid, wiki);
+      if (tab.noteScope === wiki) delete tab.noteScope;
     }
     if (tab.scope) {  // chosen before the conversation existed: stored before the question goes
       const scope = tab.scope;
@@ -3113,6 +3302,13 @@ async function submit(given, once = null) {
     }
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
     if (body.mode && tab.mode === body.mode) delete tab.mode;  // the conversation holds it from now on
+    delete tab.autoOnce;  // 이번 질문만: used up
+    if (from === "new" && tab.autoChat) {  // 이 대화에서 계속: the conversation holds it from now on
+      autoChats.set(cid, true);
+      autoAsked.add(cid);
+      delete tab.autoChat;
+      app.api(`${app.base(project)}/autopilot/chats`, "PUT", { chat: cid, on: true }).catch(app.fail);
+    }
     if (paths.length) tab.sent = { id: made.id, paths };  // the running item does not say them
     if (body.ext_tools) extPending.watch(true);  // a picked tool may ask before it runs; the watcher stops itself
   } catch (error) {

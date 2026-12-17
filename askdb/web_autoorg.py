@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import time
 import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, autoorg, backends, plainchat, wiki, wiki_build
+from . import agent, aijobs, apps, autoorg, backends, plainchat, wiki, wiki_build
 from .autoorg import OrganiseError
 from .autoorg_adapters import ChatsAdapter, DashboardAdapter, SourcesAdapter, WikiAdapter, dashboard_backend
 
@@ -57,14 +58,16 @@ class Runtime:
 
 
 def adapter_for(ctx, project, hub, tree: str, loop=None):
+    def holding():  # what the person's windows have open now, read at each look of the run
+        return aijobs.held(hub, tree)
     if tree == "chats":
         if hub.store is None:
             from . import chats
             hub.store = chats.ChatStore(project)
-        adapter = ChatsAdapter(hub.store, set(hub.asks))
+        adapter = ChatsAdapter(hub.store, set(hub.asks), holding)
         return OnLoop(adapter, loop) if loop is not None else adapter
     if tree == "wiki":
-        return WikiAdapter(project)
+        return WikiAdapter(project, holding)
     if tree == "sources":
         return SourcesAdapter(project)
     if tree == "dashboards":
@@ -80,6 +83,10 @@ class OnLoop(autoorg.TreeAdapter):
         self.inner, self.loop = inner, loop
         self.tree, self.max_depth, self.inbox = inner.tree, inner.max_depth, inner.inbox
         self.titles, self.available = inner.titles, inner.available
+
+    @property
+    def held_folders(self):
+        return self.inner.held_folders
 
     def _on_loop(self, name, *args):
         async def call():
@@ -186,21 +193,36 @@ def routes(ctx) -> list:
             return asyncio.run_coroutine_threadsafe(complete(prompt), loop).result()
         return ask, ai.get("label") or ai.get("model") or getattr(choice, "backend", None) or "AI"
 
-    async def gate(hub, tree: str, project, function, *args):
-        """The apply, under the tree's own gate."""
-        if tree == "wiki":
-            if hub.wiki.get("running"):
-                raise OrganiseError(409, "위키를 만드는 중에는 정리하지 않습니다.", "busy")
-            async with hub.edit:
-                if hub.busy == "sync":
-                    raise OrganiseError(409, "동기화 중에는 정리하지 않습니다.", "busy")
-                result = await ctx.blocking(function, *args)
+    def edit_gate(hub, loop):
+        """The person's own lock (`hub.edit`), taken from the worker thread around ONE operation of a batch: a change
+        the person makes meanwhile waits at most for that operation, and never lands between a check and its change."""
+        @contextlib.contextmanager
+        def gate():
+            asyncio.run_coroutine_threadsafe(hub.edit.acquire(), loop).result()
+            try:
+                yield
+            finally:
+                loop.call_soon_threadsafe(hub.edit.release)
+        return gate
+
+    async def gate(hub, tree: str, project, function, *args, stepwise: bool = False):
+        """The apply, under the tree's own gate: the whole call, or (`stepwise`, a function that takes `gate=`) each
+        of its operations."""
+        if tree == "wiki" and hub.wiki.get("running"):
+            raise OrganiseError(409, "위키를 만드는 중에는 정리하지 않습니다.", "busy")
+        if tree == "wiki" and hub.busy == "sync":
+            raise OrganiseError(409, "동기화 중에는 정리하지 않습니다.", "busy")
+        if tree in ("wiki", "sources", "dashboards"):
+            if stepwise:
+                result = await ctx.blocking(functools.partial(function, *args, gate=edit_gate(hub, asyncio.get_running_loop())))
+            else:
+                async with hub.edit:
+                    result = await ctx.blocking(function, *args)
+            if tree == "wiki":
                 with contextlib.suppress(Exception):
-                    await ctx.blocking(wiki.index, project)
-                return result
-        if tree == "sources":
-            async with hub.edit:
-                return await ctx.blocking(function, *args)
+                    async with hub.edit:
+                        await ctx.blocking(wiki.index, project)
+            return result
         return await ctx.blocking(function, *args)
 
     async def run_tree(project, hub, tree: str, *, trigger: str, clicked: bool, review_only: bool = False,
@@ -239,7 +261,8 @@ def routes(ctx) -> list:
             if tree == "chats":  # the chat store changes on the loop: no thread for the apply
                 out = autoorg.commit(adapter.inner, store, result, state, now, review_only)
             else:
-                out = await gate(hub, tree, project, autoorg.commit, adapter, store, result, state, now, review_only)
+                out = await gate(hub, tree, project, autoorg.commit, adapter, store, result, state, now, review_only,
+                                 stepwise=True)
             return out
         finally:
             status.update(running=False, phase=None, cancel=False)
@@ -489,7 +512,7 @@ def routes(ctx) -> list:
                 raise refused(exc) from None
         adapter = adapter_for(ctx, project, hub, tree)
         try:
-            return await gate(hub, tree, project, autoorg.apply_proposal, adapter, store, pid, ops)
+            return await gate(hub, tree, project, autoorg.apply_proposal, adapter, store, pid, ops, stepwise=True)
         except OrganiseError as exc:
             raise refused(exc) from None
 

@@ -25,7 +25,7 @@ LIMIT_DEFAULT, LIMIT_MOST = None, 20  # None: as many as the global number allow
 APP_LIMIT = 1  # an app's consent text promises one request at a time; the person may raise it
 MAX_ASKS, MOST_ASKS = 20, 20  # model runs at the same time over every connection: default and most
 CONSENT_TEXT = 1  # the version of the claude_api transfer text
-FEATURES = ("wiki_ai", "wiki_build", "evals", "reports", "chat", "image", "summary")
+FEATURES = ("wiki_ai", "wiki_build", "evals", "reports", "chat", "image", "summary", "sched")
 # 설정 › AI 연결 › 용도별 연결: the screen's names of the purposes and the feature each one sets
 PURPOSES = {"chat": "chat", "wiki": "wiki_ai", "image": "image", "summary": "summary", "judge": "judge"}
 PURPOSE_LABELS = {"chat": "대화", "wiki": "위키", "image": "그림 읽기", "summary": "요약", "judge": "판정"}

@@ -3,6 +3,9 @@
 It reads the arguments askdb gave, starts the MCP server named in the `--mcp-config` file, talks to it
 and prints events shaped as the vendor documents them. No real program was ever asked anything.
 FAKE_LOGIN is the sign-in `auth status` reports: "plan" (default), "org", "api_key", "cloud", "none".
+With `--session-id`/`--resume` it keeps <home>/projects/<escaped cwd>/<id>.jsonl, home being CLAUDE_CONFIG_DIR
+or FAKE_HOME. FAKE_MODE=resume-fails, resume-no-init, resume-extra-tool act only on a `--resume` run;
+no-resume-help leaves the two flags out of `--help`.
 """
 import asyncio
 import hashlib
@@ -21,6 +24,43 @@ FLAGS = ("--print --output-format --verbose --restricted --strict-mcp-config --m
 TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
          "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap"]
 ACCOUNT = "person@corp.example"
+PERMISSION = "dontAsk"  # what the run was given with --permission-mode (main sets it)
+
+
+def calls_so_far():
+    path = os.environ.get("FAKE_LOG")
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as file:
+        return [json.loads(line) for line in file if line.strip()]
+
+
+KEPT_ID = None  # the session of a run that keeps one
+RESUMED = False
+
+
+def session_file(ident):
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("FAKE_HOME")
+    if not home:
+        return None
+    return os.path.join(home, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd())), ident + ".jsonl")
+
+
+def keep(argv, prompt):
+    """Take the session flags: a new session makes its file, a resumed one must have it."""
+    global KEPT_ID, RESUMED
+    flag = next((f for f in ("--session-id", "--resume") if f in argv), None)
+    if flag is None:
+        return
+    KEPT_ID, RESUMED = argv[argv.index(flag) + 1], flag == "--resume"
+    path = session_file(KEPT_ID)
+    if RESUMED and (MODE == "resume-fails" or path is None or not os.path.isfile(path)):
+        print(f"No conversation found with session ID: {KEPT_ID}", file=sys.stderr)
+        sys.exit(1)
+    if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(json.dumps({"session": KEPT_ID, "chars": len(prompt)}) + "\n")
 
 
 def log(**entry):
@@ -30,10 +70,14 @@ def log(**entry):
 
 
 def emit(**event):
+    if MODE == "new-events":  # a newer build: fields askdb has never seen on every event
+        event["zz_future"] = {"nested": [1, {"deep": None}], "flag": True}
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
 def say(*content, **extra):
+    if MODE == "new-events":  # a block type askdb does not know
+        content = ({"type": "thinking", "thinking": "..."}, *content, {"type": "future_block", "x": 1})
     emit(type="assistant", message={"role": "assistant", "content": list(content), **extra})
 
 
@@ -57,8 +101,12 @@ def init(tools, servers, model):
     # 2.1.345 lists its built-in plugins in every run (seen with the real program, signed out)
     builtin = [{"name": n, "path": "builtin", "source": f"{n}@builtin"} for n in ("cc-plugin-agents-md", "cc-plugin-privacy")]
     event = {"type": "system", "subtype": "init", "model": model or "claude-fake-1", "tools": tools,
-             "mcp_servers": servers, "plugins": builtin, "permissionMode": "dontAsk", "cwd": os.getcwd(),
+             "mcp_servers": servers, "plugins": builtin, "permissionMode": PERMISSION, "cwd": os.getcwd(),
              "apiKeySource": "none"}
+    if KEPT_ID:
+        event["session_id"] = KEPT_ID
+    if RESUMED and MODE == "resume-extra-tool":
+        event["tools"] = tools + ["Bash"]
     if MODE == "api-key-source":
         event["apiKeySource"] = "ANTHROPIC_API_KEY"
     if MODE == "fake-builtin":
@@ -73,7 +121,7 @@ def init(tools, servers, model):
         event["permissionMode"] = "bypassPermissions"
     if MODE == "no-tools-field":
         del event["tools"]
-    if MODE != "no-init":
+    if MODE != "no-init" and not (RESUMED and MODE == "resume-no-init"):
         emit(**event)
 
 
@@ -88,7 +136,7 @@ async def work(prompt, config, model):
             await session.initialize()
             names = [f"mcp__askdb__{tool.name}" for tool in (await session.list_tools()).tools]
             init(names + ["EndConversation"], [{"name": "askdb", "status": "connected"}], model)
-            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+            if prompt.startswith("[일반 대화]") or (RESUMED and "--plain" in entry["args"]):  # a question of 일반 대화: the server must list nothing
                 log(plain_tools=names)
                 if MODE == "plain-tool":  # tries askdb's tool anyway
                     say({"type": "tool_use", "id": "t", "name": "mcp__askdb__run_sql", "input": {"sql": "SELECT 1"}})
@@ -133,7 +181,25 @@ async def work(prompt, config, model):
             result(answer)
 
 
+def rejected(argv):
+    """FAKE_REJECT="--a,--b": a build that does not know those flags (commander's words).
+    FAKE_REJECT_VALUE="dontAsk": a build that does not take that permission mode."""
+    for flag in filter(None, os.environ.get("FAKE_REJECT", "").split(",")):
+        if flag in argv:
+            return f"error: unknown option '{flag}'"
+    value = os.environ.get("FAKE_REJECT_VALUE")
+    if value and "--permission-mode" in argv and argv[argv.index("--permission-mode") + 1] == value:
+        return (f"error: option '--permission-mode <mode>' argument '{value}' is invalid. "
+                "Allowed choices are acceptEdits, bypassPermissions, default, plan.")
+    return None
+
+
+def output_format(argv):
+    return argv[argv.index("--output-format") + 1] if "--output-format" in argv else "text"
+
+
 def main(argv):
+    global PERMISSION
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     running = argv[:1] == ["-p"]
@@ -142,17 +208,52 @@ def main(argv):
         files=sorted(os.listdir(".")) if running else [],
         passed={n: hashlib.sha256(os.environ[n].encode()).hexdigest() for n in os.environ if n.startswith(("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "CLAUDE_CODE_USE_"))},
         env={name: os.environ[name] for name in os.environ if name.startswith(("CLAUDE_CODE_DISABLE", "DISABLE_"))})
-    if argv == ["--version"]:
+    if running and "--permission-mode" in argv:
+        PERMISSION = argv[argv.index("--permission-mode") + 1]
+    if running and (why := rejected(argv)):
+        print(why, file=sys.stderr)
+        sys.exit(1)
+    if running and (os.environ.get("FAKE_REJECT") or os.environ.get("FAKE_REJECT_VALUE")):
+        log(reached=True, argv=argv)  # the arguments of a run the program did not refuse
+    if argv == ["--version"] and MODE == "weird-version":
+        print("weird")
+    elif argv == ["--help"] and MODE == "help-fails":
+        print("error: help is broken", file=sys.stderr)
+        sys.exit(1)
+    elif argv == ["auth", "status"] and MODE == "no-auth-cmd":
+        print("error: unknown command 'auth'", file=sys.stderr)
+        sys.exit(1)
+    elif argv == ["--version"]:
         print("2.0.1 (Claude Code)" if MODE == "old" else os.environ.get("FAKE_VERSION", "2.1.345") + " (Claude Code)")
     elif argv == ["--help"]:
         print("Usage: claude [options]\n" + "\n".join(
-            f"  {flag} <x>  text" for flag in FLAGS.split() if flag != "--model" and not (MODE == "old-help" and flag == "--restricted"))
+            f"  {flag} <x>  text" for flag in FLAGS.split() + ([] if MODE == "no-resume-help" else ["--session-id", "--resume"])
+            if flag != "--model" and not (MODE == "old-help" and flag == "--restricted"))
             + "\n  --model <model>   Model for the current session. Use an\n      alias for the latest model (e.g.\n"
               "      'fable', 'opus', or 'sonnet') or a\n      model's full name.\n  -n, --name <name>  x")
     elif argv == ["auth", "status"]:
         status()
     elif not running:
         sys.exit(2)
+    elif keep(argv, prompt):
+        pass  # never: `keep` only records, or ends the program
+    elif MODE == "network":
+        say({"type": "text", "text": "API Error: Unable to connect"}, error="unknown")
+        result("getaddrinfo ENOTFOUND api.anthropic.com", ok=False)
+        print("Error: getaddrinfo ENOTFOUND api.anthropic.com", file=sys.stderr)
+        sys.exit(1)
+    elif MODE == "fail-once" and sum(1 for c in calls_so_far() if c.get("prompt") is not None) <= 1:
+        sys.exit(1)  # no output, no reason
+    elif MODE == "fail-always":
+        sys.exit(1)
+    elif MODE == "stream-broken" and output_format(argv) == "stream-json":
+        print("Segmentation of the stream\nnot json at all", flush=True)
+        sys.exit(1)
+    elif MODE == "stream-broken" and output_format(argv) == "json" and not os.environ.get("FAKE_JSON_BROKEN"):
+        text = "일반 답입니다." if prompt.startswith("[일반 대화]") else "확인했습니다."
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text}, ensure_ascii=False))
+    elif MODE == "stream-broken":
+        print("일반 답입니다." if prompt.startswith("[일반 대화]") else "확인했습니다.")
     elif MODE == "signed-out":
         say({"type": "text", "text": "Invalid API key · Please run /login"}, error="authentication_failed")
         result("Invalid API key · Please run /login", ok=False)
@@ -188,7 +289,16 @@ def main(argv):
             config = json.load(file)
         model = argv[argv.index("--model") + 1] if "--model" in argv else None
         time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
+        if MODE == "new-events":
+            emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "resetsAt": 1})
+            emit(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}})
+        if MODE == "noisy-stderr":
+            print("[debug] loading plugins\n(node:1234) [DEP0040] DeprecationWarning: punycode is deprecated\n"
+                  "    at Object.<anonymous> (/x/y.js:1:2)", file=sys.stderr, flush=True)
+            print("starting up...\n[telemetry off]", flush=True)
         asyncio.run(work(prompt, config, model))
+        if MODE == "nonzero-valid":
+            sys.exit(1)
 
 
 main(sys.argv[1:])

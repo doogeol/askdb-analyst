@@ -4,7 +4,18 @@
 /* --- the switch ---------------------------------------------------------------------------------- */
 .composer .btn.rs-toggle[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
 .composer .btn.rs-toggle[aria-pressed=true]:hover{background:var(--accent-soft);border-color:var(--accent)}
-@media (max-width:599px){.rs-toggle{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}}
+@container composer (max-width:599px){.rs-toggle{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}}
+.composer .btn.rs-auto-toggle[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.composer .btn.rs-auto-toggle[hidden]{display:none}
+@container composer (max-width:599px){.rs-auto-toggle{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}}
+
+/* --- 알아서 다하기: what the AI decided itself (research card, answer entry, wiki job) ---------------- */
+.rs-auto{flex:none;margin-top:2px}
+.rs-auto-box{display:flex;flex-direction:column;gap:var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.rs-decisions,.rs-open ul,.ap-log ul,.ap-log ol{margin:var(--sp-1) 0 0;padding-left:var(--sp-5);display:flex;flex-direction:column;gap:var(--sp-1);overflow-wrap:anywhere}
+.ap-log{font:var(--f-meta);color:var(--ink2)}
+.ap-log .rs-hint{margin-top:var(--sp-2)}
+.ap-chip{margin-inline-start:var(--sp-2)}
 
 /* --- the cards ----------------------------------------------------------------------------------- */
 .rs-box{display:flex;flex-direction:column;gap:var(--sp-4);padding-top:var(--sp-6)}
@@ -20,6 +31,8 @@
 .rs-steps .stepper{flex-wrap:wrap}
 .rs-facts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-4);margin:0;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 .rs-facts .spin{color:var(--accent)}
+/* A long card read from its end still shows what it is doing: the status line stays at the top of the thread. */
+.rs-card>.rs-facts:not(.rs-beat-line){position:sticky;top:0;z-index:var(--z-sticky);background:var(--bg-raised);padding-block:var(--sp-1);margin-block:calc(-1 * var(--sp-1))}
 .rs-phase{color:var(--ink);font-weight:var(--w-med)}
 .rs-beat-line{color:var(--ink3)}
 .rs-hint{margin:0;font:var(--f-ui);color:var(--ink2)}
@@ -63,13 +76,18 @@
 /* --- the report entry ------------------------------------------------------------------------------ */
 .rs-slot{order:-1}
 .rs-chip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);margin:0 0 var(--sp-3);font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
-.rs-outline{position:sticky;top:0;z-index:var(--z-sticky);margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);
+/* the 목차 is a block of the report: it scrolls with it and never covers the text (not sticky, no box of its own) */
+.rs-outline{position:static;margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);
   background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--r-2);font:var(--f-meta)}
 .rs-outline summary{display:flex;align-items:center;gap:var(--sp-1);cursor:pointer;color:var(--ink2);font:var(--f-cap);list-style:none}
 .rs-outline summary::-webkit-details-marker{display:none}
 .rs-outline summary .chev{width:14px;height:14px;rotate:-90deg;transition:rotate var(--t-2) var(--ease)}
 .rs-outline details[open] summary .chev{rotate:0deg}
-.rs-outline ol{display:flex;flex-direction:column;max-height:40vh;overflow:auto;margin:var(--sp-1) 0 0;padding:0;list-style:none}
+.rs-outline ol{display:flex;flex-direction:column;margin:var(--sp-1) 0 0;padding:0;list-style:none}
+.rs-outline button:focus-visible{outline-offset:-2px}
+.rs-outline~.answer :is(h2,h3){scroll-margin-top:var(--sp-4)}
+.rs-outline~.answer :is(h2,h3):focus{outline:none}
+.rs-outline~.answer :is(h2,h3):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .rs-outline li.sub{padding-left:var(--sp-4)}
 .rs-outline button{width:100%;padding:2px var(--sp-1);border:0;border-radius:var(--r-1);background:none;color:var(--ink);font:var(--f-meta);text-align:left;cursor:pointer}
 .rs-outline button:hover{background:var(--bg-sunken)}
@@ -79,4 +97,8 @@
 
 @media (prefers-reduced-motion:reduce){.rs-card details>summary .chev,.rs-outline summary .chev{transition:none}}
 @media (forced-colors:active){.rs-card{border-left-color:Highlight}.rs-cite{border:1px solid LinkText}.rs-table tr.rs-hit td{outline:2px solid Highlight}}
-@media print{.rs-outline{position:static}.rs-report-acts,.rs-box{display:none}}
+@media print{.rs-report-acts,.rs-box{display:none}}
+.rs-crew{display:flex;flex-direction:column;gap:var(--sp-1)}
+.rs-crew-items{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none;max-height:9rem;overflow:auto}
+.rs-crew-items li{display:flex;gap:var(--sp-3);justify-content:space-between;font:var(--f-meta);color:var(--ink2)}
+.rs-crew-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

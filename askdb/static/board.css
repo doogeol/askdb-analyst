@@ -1,4 +1,5 @@
-/* 대시보드 (design-dashboard-tree §4): a 12-column grid. Sizes are the classes w3..w12 and h1..h6: no inline style. */
+/* 대시보드 (design-dashboard-tree §4, design-dash-grid §5): a 12-column grid of 40 px rows. A card's place is four custom
+   properties (--gx --gy --gw --gh) that the page sets through the CSSOM: no inline style, no size classes. */
 .board-column.column{max-width:1280px;gap:var(--sp-3);container-type:inline-size}
 .board-note{margin:0;font:var(--f-meta);color:var(--ink2)}
 .board-note:empty{display:none}
@@ -7,22 +8,16 @@
 .dc-empty p{margin:0}
 .dc-empty .row{justify-content:center}
 .dc-print-title{display:none}
-.dc-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:96px;grid-auto-flow:row;gap:var(--sp-4)}
+.dc-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:40px;gap:var(--sp-4);--dc-free:1}
 .dc-grid>.board-empty,.dc-grid>.callout,.dc-grid>.row,.dc-grid>.stack{grid-column:1/-1;grid-row:auto}
-.dc-card.w3{grid-column:span 3}.dc-card.w4{grid-column:span 4}.dc-card.w6{grid-column:span 6}.dc-card.w8{grid-column:span 8}.dc-card.w12{grid-column:span 12}
-.dc-card.h1{grid-row:span 1}.dc-card.h2{grid-row:span 2}.dc-card.h3{grid-row:span 3}.dc-card.h4{grid-row:span 4}.dc-card.h5{grid-row:span 5}.dc-card.h6{grid-row:span 6}
-@container (max-width:759px){
-  .dc-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
-  .dc-card.w3{grid-column:span 3}.dc-card.w4,.dc-card.w6,.dc-card.w8,.dc-card.w12{grid-column:span 6}
-}
-@container (max-width:559px){
-  .dc-grid{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto}
-  .dc-card:is(.w3,.w4,.w6,.w8,.w12){grid-column:auto}
-  .dc-card:is(.h1,.h2,.h3,.h4,.h5,.h6){grid-row:auto}
+.dc-card.g{grid-column:var(--gx)/span var(--gw);grid-row:var(--gy)/span var(--gh)}
+@container (max-width:699px){
+  .dc-grid{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto;--dc-free:0}
+  .dc-card.g{grid-column:auto;grid-row:auto}
   .dc-card .dc-body{overflow:visible}
   .dc-card .tablewrap{max-height:320px}
   .dc-card.t-app .dc-body{min-height:420px}
-  .dc-handle,.dc-sizer{display:none}
+  .dc-handle,.dc-rz,.dc-ghost{display:none}
 }
 .dc-card{position:relative;display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;min-height:0;padding:var(--sp-3) var(--sp-4) var(--sp-3)}
 .dc-card>header{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:28px}
@@ -35,10 +30,11 @@
 .dc-number{display:flex;flex-direction:column;margin:0;padding:var(--sp-2) 0}
 .dc-number strong{font:700 36px/44px var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .dc-number span{font:var(--f-meta);color:var(--ink2)}
-.dc-card.h1{gap:var(--sp-1);padding-top:var(--sp-2);padding-bottom:var(--sp-2)}
-.dc-card.h1 .dc-number{padding:0}
-.dc-card.h1 .dc-number strong{font:700 24px/28px var(--font)}
-.dc-card.h1 .dc-link{min-height:0}
+.dc-card.short{gap:var(--sp-1);padding-top:var(--sp-2);padding-bottom:var(--sp-2)}
+.dc-card.short .dc-number{padding:0}
+.dc-card.short .dc-number strong{font:700 24px/28px var(--font)}
+.dc-card.short .dc-link{min-height:0}
+.dc-card.measuring .dc-body{flex:none;height:auto;overflow:visible}
 .dc-image{display:block;max-width:100%;max-height:100%;margin:0 auto;object-fit:contain}
 .dc-link{display:flex;align-items:center;gap:var(--sp-2);min-height:44px;color:var(--accent-ink);text-decoration:none;font:var(--w-med) 15px/22px var(--font)}
 .dc-link:hover .dc-link-title{text-decoration:underline}
@@ -66,15 +62,37 @@
 .editing .dc-card{outline:1px dashed var(--line-btn);outline-offset:0}
 .dc-handle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:var(--ctl-sm,32px);height:var(--ctl-sm,32px);margin:-2px 0 -2px -6px;padding:0;border:1px solid transparent;border-radius:var(--r-2);background:transparent;color:var(--ink2);cursor:grab;touch-action:none}
 .dc-handle:hover{background:var(--bg-sunken);color:var(--ink)}
-.dc-handle[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-edge);color:var(--accent-ink)}
-.dc-sizer{position:absolute;right:2px;bottom:2px;width:18px;height:18px;cursor:nwse-resize;touch-action:none;border-right:3px solid var(--ink3);border-bottom:3px solid var(--ink3);border-bottom-right-radius:4px;opacity:.7}
-.dc-size-note{position:absolute;right:26px;bottom:4px;font:var(--f-cap);color:var(--ink3)}
-.dc-card.dragging{opacity:.5}
-.dc-card.sizing{outline:2px solid var(--accent)}
-.dc-card.drop-before{box-shadow:-10px 0 0 -8px var(--accent),-2px 0 0 0 var(--accent)}
-.dc-card.drop-after{box-shadow:10px 0 0 -8px var(--accent),2px 0 0 0 var(--accent)}
+.dc-handle:focus-visible{background:var(--accent-soft);border-color:var(--accent-edge);color:var(--accent-ink)}
+.dc-size-note{display:none;position:absolute;right:var(--sp-3);bottom:var(--sp-1);padding:0 var(--sp-1);border-radius:var(--r-1,3px);background:var(--bg-raised);font:var(--f-cap);color:var(--ink2);pointer-events:none}
+.dc-card.sizing .dc-size-note{display:block}
+/* the eight places to take a card by: edges 8 px, corners 14 px (20 and 28 on a touch screen) */
+.dc-rz{position:absolute;z-index:3;touch-action:none;border-radius:3px}
+.dc-rz:hover{background:var(--accent-soft)}
+.rz-n,.rz-s{left:14px;right:14px;height:8px;cursor:ns-resize}
+.rz-e,.rz-w{top:14px;bottom:14px;width:8px;cursor:ew-resize}
+.rz-n{top:-4px}.rz-s{bottom:-4px}.rz-e{right:-4px}.rz-w{left:-4px}
+.rz-ne,.rz-nw,.rz-se,.rz-sw{width:14px;height:14px}
+.rz-ne{top:-5px;right:-5px;cursor:nesw-resize}.rz-sw{bottom:-5px;left:-5px;cursor:nesw-resize}
+.rz-nw{top:-5px;left:-5px;cursor:nwse-resize}.rz-se{bottom:-5px;right:-5px;cursor:nwse-resize}
+.rz-se::after{content:"";position:absolute;right:4px;bottom:4px;width:7px;height:7px;border-right:2px solid var(--ink3);border-bottom:2px solid var(--ink3);opacity:.7}
+@media (pointer:coarse){
+  .rz-n,.rz-s{left:28px;right:28px;height:20px}
+  .rz-e,.rz-w{top:28px;bottom:28px;width:20px}
+  .rz-n{top:-10px}.rz-s{bottom:-10px}.rz-e{right:-10px}.rz-w{left:-10px}
+  .rz-ne,.rz-nw,.rz-se,.rz-sw{width:28px;height:28px}
+  .rz-ne{top:-10px;right:-10px}.rz-sw{bottom:-10px;left:-10px}.rz-nw{top:-10px;left:-10px}.rz-se{bottom:-10px;right:-10px}
+}
+/* a card taken by its head follows the pointer (--dx --dy, px); the ghost is the place it would land in */
+.dc-card.dragging{z-index:6;pointer-events:none;transform:translate(var(--dx,0px),var(--dy,0px));box-shadow:var(--e-3);opacity:.9}
+.dc-card.sizing{z-index:5;outline:2px solid var(--accent)}
+.dc-ghost{z-index:0;border:2px dashed var(--accent);border-radius:var(--r-3,8px);background:var(--accent-soft);opacity:.7;pointer-events:none}
+.dc-ghost.g{grid-column:var(--gx)/span var(--gw);grid-row:var(--gy)/span var(--gh)}
+.dc-grid.moving{user-select:none;-webkit-user-select:none}
+.editing .dc-card>header{cursor:grab}
+.dc-grid.moving .dc-card>header{cursor:grabbing}
 .dc-card.fresh{outline-style:solid;outline-color:var(--accent-edge)}
-:root[data-mode=app] .dc-handle,:root[data-mode=app] .dc-card .dc-sizer{display:none}
+:root[data-mode=app] .dc-handle,:root[data-mode=app] .dc-rz{display:none}
+:root[data-mode=app] .dc-grid{--dc-free:0}  /* the phone shell: no free placement (the menu still sizes), whatever the width */
 .dc-foot{position:sticky;bottom:0;z-index:2;flex:none;padding:var(--sp-2) var(--page-x);border-top:1px solid var(--line);background:var(--bg-raised)}
 .dc-foot[hidden]{display:none}
 .dc-foot-bar{display:flex;align-items:center;gap:var(--sp-3)}
@@ -104,7 +122,7 @@
   .dc-print-title{display:block;margin:0 0 var(--sp-2);font:700 20px/28px var(--font)}
   .dc-grid{display:block}
   .dc-card{break-inside:avoid;margin-bottom:12px;height:auto;outline:0}
-  .dc-card>header .btn,.dc-card>header .dc-handle,.dc-sizer,.dc-size-note,.dc-toolbar,.dc-foot{display:none!important}
+  .dc-card>header .btn,.dc-card>header .dc-handle,.dc-rz,.dc-ghost,.dc-size-note,.dc-toolbar,.dc-foot{display:none!important}
   .dc-card.untitled>header{display:none}
   .dc-body{overflow:visible}
   .viewhead{display:none}

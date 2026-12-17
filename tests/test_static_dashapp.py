@@ -59,6 +59,16 @@ def test_frames_of_the_card_are_the_shared_run_frame_or_dead():
     assert ask.index("export function runFrame") < ask.index('addEventListener("message"')
 
 
+def test_the_frame_reports_its_size_for_fit_to_content():
+    source = text("dashapp.js")
+    assert 'import { fitId, fitReader } from "./appfit.js"' in source
+    assert "&fit=${fit}`" in source and "fitId()" in source and "fit: fitReader(fit)" in source
+    assert "export const fitHeight = (cardId)" in source and "fitHeights.set(entry.card.card.id, reading.height)" in source
+    # a report is believed only from a registered frame's own window, from an opaque origin, before the other messages are looked at
+    assert source.index('e.origin === "null"') < source.index("accept(frames, e)") and "e.source !== frame.contentWindow" in source
+    assert "appcards.fitHeight(card.id)" in text("board.js")
+
+
 def test_nothing_runs_before_an_agreement_or_while_editing():
     source = text("dashapp.js")
     assert "이 앱은 대화에서 만들어진 코드입니다. 이 PC에서 격리된 상태로 실행합니다." in source

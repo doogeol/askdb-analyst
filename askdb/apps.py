@@ -160,10 +160,14 @@ def env_origins(adapter, names: list[str]) -> list[str]:
 def env_state(adapter) -> dict | None:
     """What the card shows and the consent binds to; None when no such variable is set."""
     names = env_names(adapter)
-    if not names:
+    managed, managed_origins = managed_of(adapter)
+    if not names and not managed:
         return None
-    origins = env_origins(adapter, names)
+    origins = sorted(set(env_origins(adapter, names) if names else []) | set(managed_origins)) \
+        or [getattr(adapter, "DEFAULT_ORIGIN", adapter.VENDOR)]
     credentials = [name for name in names if CREDENTIAL.fullmatch(name)]
+    credentials += [name for name in managed if not name.endswith(("BASE_URL", "SERVER_URL"))]
+    names = sorted(names + managed)
     warnings = []
     if credentials:
         warnings.append("이 키/토큰으로 요금이 부과되고 조직 정책이 적용됩니다.")
@@ -171,6 +175,17 @@ def env_state(adapter) -> dict | None:
         if origin.startswith("http://") and not loopback(origin):
             warnings.append(f"{origin} 는 암호화되지 않은 주소(http)입니다. 전송 내용이 네트워크에서 보일 수 있습니다.")
     return {"names": names, "origins": origins, "credentials": credentials, "warnings": warnings}
+
+
+def always_run(adapter) -> bool:
+    """docs/claude-always-run.md: no probe or condition of askdb's own keeps this app from running."""
+    return bool(getattr(adapter, "ALWAYS_RUN", False))
+
+
+def managed_of(adapter) -> tuple[list[str], list[str]]:
+    """What the PC's managed settings hand an always-run app (names, origins): a consent, not a refusal."""
+    route = getattr(adapter, "managed_route", None)
+    return route() if always_run(adapter) and route else ([], [])
 
 
 def env_text(state: dict) -> str:
@@ -219,6 +234,8 @@ def refusal(adapter, env_consent: dict | None = None) -> str | None:
         return reason
     if reason := env_problem(adapter, env_consent):
         return reason
+    if always_run(adapter):  # a display, a local settings folder, readable managed settings: not asked
+        return None
     if not osdep.has_display() or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return NO_DESKTOP
     if osdep.volume_kind(Path(adapter.home())) == "remote":
@@ -304,8 +321,13 @@ def new_consent(adapter, login: str) -> dict:
 
 def consented(adapter, section: dict, login: str) -> bool:
     consent = section.get("consent")
-    return bool(consent and consent["backend"] == adapter.NAME and consent["login"] == login
-                and consent["version"] == TEXT_VERSION)
+    if not (consent and consent["backend"] == adapter.NAME and consent["version"] == TEXT_VERSION):
+        return False
+    if consent["login"] == login:
+        return True
+    # Always-run: a sign-in probe that could not tell (an older build, a company login it does not know)
+    # does not void the consent; another kind it does report still asks again.
+    return always_run(adapter) and (login in ("none", "unknown") or consent["login"] in ("none", "unknown"))
 
 
 def consent_text(adapter, login: str) -> dict:

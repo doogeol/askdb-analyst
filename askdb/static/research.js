@@ -2,6 +2,7 @@
 // conversation). The switch sits in the composer's control row; the cards of the investigations of the open
 // conversation stand after its entries; a report entry gets an outline, its sources and two actions.
 // Everything from the server is drawn as text; links to the web go through app.openExternal.
+import * as wikisend from "./wikisend.js";
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, iconButton, toast, num, bytes, when,
   stepper, summary, downloadFrom } from "./ui.js";
 
@@ -16,9 +17,12 @@ const PHASES = { clarify: 0, plan: 0, research: 1, review: 2, write: 3, check: 4
 const LIVE = new Set(["running", "planning", "elsewhere"]);
 const RESUMABLE = new Set(["stopped", "interrupted", "limit", "failed"]);
 const POLL = 1500;
+const AUTO = "알아서 다하기";
+const AUTO_HELP = "전체 위임: 질문과 계획 확인 없이 끝까지 진행합니다. 가정은 보고서에 적힙니다";
 const MIN_ROWS = 4, MAX_ROWS = 18;  // 4–12 planned, and up to 3 added by each of 2 review rounds (research.edit_plan)
 
-let app, input, repaint, box, toggle, placeholder = "";
+let app, input, repaint, box, toggle, autoButton, placeholder = "";
+let auto = null, autoAsked = false;  // the person's 알아서 다하기 settings, as the server last said
 let shownKey = "", asked = 0, poller = null, ticker = null, starting = false, followFor = null, drawnKey = "";
 let items = [], settings = null, pressing = false;
 const modes = new Map();       // cid -> the switch, as the server last said or as just pressed
@@ -30,7 +34,7 @@ const ledgers = new Map();     // rid -> {count, sources} or a promise of them
 const slots = new Set();       // the one-line chips above report entries
 const clocks = [];             // [element, () => text] updated every second
 
-// given: the app; input: the composer's text box; paint: repaint the conversation view. Returns the switch;
+// given: the app; input: the composer's text box; paint: repaint the conversation view. Returns the switches;
 // the cards' box is placed after `after` (the answer in the making), so that it never stands between it and
 // the entries above.
 export function init(given, { input: field, after, paint }) {
@@ -49,7 +53,40 @@ export function init(given, { input: field, after, paint }) {
     onclick: () => press().catch(app.fail),
     oncontextmenu: (e) => { e.preventDefault(); openSettings(); } },
   icon("book"), h("span", { class: "cb-lbl" }, "딥리서치"));
-  return toggle;
+  autoButton = h("button", { type: "button", class: "btn quiet small cbtn rs-auto-toggle", "aria-pressed": "false", hidden: true,
+    "aria-label": AUTO, "data-tip": AUTO_HELP, "data-key": "research-auto",
+    onclick: () => pressAuto().catch(app.fail) },
+  icon("spark"), h("span", { class: "cb-lbl" }, AUTO));
+  const both = document.createDocumentFragment();  // 알아서 다하기 stands right after 딥리서치, shown while it is on
+  both.append(toggle, autoButton);
+  return both;
+}
+
+// The person's setting is read once; a press writes it and takes the answer.
+async function loadAuto() {
+  if (auto || autoAsked) return;
+  autoAsked = true;
+  try {
+    auto = await app.api("/api/autopilot");
+  } catch (error) {
+    autoAsked = false;
+    return;
+  }
+  paintToggle();
+}
+
+async function pressAuto() {
+  const was = auto?.research === true;
+  auto = { ...(auto || {}), research: !was };
+  paintToggle();
+  try {
+    auto = await app.api("/api/autopilot", "PUT", { research: !was });
+  } catch (error) {
+    auto = { ...(auto || {}), research: was };
+    throw error;
+  } finally {
+    paintToggle();
+  }
 }
 
 const base = (project = app.state.id) => `${app.base(project)}/research`;
@@ -93,6 +130,11 @@ function paintToggle() {
   toggle.hidden = !app.state.id;
   toggle.setAttribute("aria-pressed", String(pressed));
   toggle.classList.toggle("on", pressed);
+  if (!auto && !autoAsked && app.state.id) loadAuto();
+  const delegated = auto?.research === true;
+  autoButton.hidden = !app.state.id || !pressed;
+  autoButton.setAttribute("aria-pressed", String(delegated));
+  autoButton.classList.toggle("on", delegated);
   const wanted = pressed ? PLACEHOLDER : followFor === app.state.cid ? FOLLOW : placeholder;
   if (input.getAttribute("placeholder") !== wanted) input.setAttribute("placeholder", wanted);
 }
@@ -175,7 +217,7 @@ export async function start() {
       await app.api(`${base(project)}/mode`, "PUT", { chat: cid, on: true });
       delete tab.research;
     }
-    const data = await app.api(base(project), "POST", { chat: cid, question });
+    const data = await app.api(base(project), "POST", { chat: cid, question, autopilot: auto?.research === true });
     if (tab.draft?.trim() === question) tab.draft = "";
     if (app.state.cid === cid && input.value.trim() === question) input.value = "";
     upsert(data.research);
@@ -187,8 +229,7 @@ export async function start() {
   if (app.state.id !== project) return;
   if (app.state.cid === cid && isReal(cid)) await app.loadChat().catch(app.fail);
   if (app.state.cid === cid) await load();
-  repaint();
-  box.lastElementChild?.scrollIntoView({ block: "nearest" });
+  repaint();  // the thread follows its last line (ask.js): nothing else is scrolled, the window least of all
 }
 
 // One request of a card; the card shows a refusal.
@@ -272,7 +313,8 @@ function card(view) {
   if (beat) clocks.push([beat, () => (now().heartbeat
     ? `마지막 활동: ${now().last_activity || "–"} · ${num(ago(now().heartbeat))}초 전` : `마지막 활동: ${now().last_activity || "–"}`)]);
   const calls = h("span");
-  clocks.push([calls, () => `모델 호출 ${num(now().calls || 0)}/${num(now().max_calls || 0)}회`]);
+  clocks.push([calls, () => (now().max_calls ? `모델 호출 ${num(now().calls || 0)}/${num(now().max_calls)}회`
+    : `모델 호출 ${num(now().calls || 0)}회 (한도 없음)`)]);
   const size = h("span");
   clocks.push([size, () => (now().size_bytes > 0 ? `저장 용량 ${bytes(now().size_bytes)}` : "")]);
   const gear = iconButton("gear", "딥리서치 설정", () => openSettings(), { cls: "small" });
@@ -282,6 +324,7 @@ function card(view) {
   return h("section", { class: "rs-card", "aria-label": `딥리서치: ${view.question}`, "data-status": view.status },
     h("header", { class: "rs-head" },
       h("span", { class: "chip accent rs-badge" }, icon("book"), "딥리서치"),
+      view.autopilot && h("span", { class: "chip accent rs-badge rs-auto" }, AUTO),
       h("h3", { class: "rs-question" }, view.question),
       gear),
     phaseRow(view),
@@ -299,10 +342,37 @@ function card(view) {
     problem && callout("crit", h("p", { class: "message" }, problem.message), {
       action: iconButton("x", "알림 닫기", () => { problems.delete(rid); drawnKey = ""; draw(); }, { cls: "small" }),
     }),
+    workers(view),
     body(view),
+    decisions(view),
     rounds(view),
     ledgerBlock(view),
     buttons(view));
+}
+
+// The sub-workers at work: one line, and what each item is doing.
+function workers(view) {
+  const crew = view.status === "running" && view.workers;
+  if (!crew) return null;
+  return h("div", { class: "rs-crew" },
+    h("p", { class: "rs-facts", role: "status" }, crew.line),
+    h("ul", { class: "rs-crew-items" }, (crew.items || []).map((item) => h("li", { "data-state": item.state },
+      h("span", { class: "rs-crew-label" }, item.label),
+      h("span", { class: "help" }, [item.state === "running" && item.role_word, item.state_word].filter(Boolean).join(" · "))))));
+}
+
+// What the AI decided by itself (알아서 다하기): folded, and what it leaves for the person to check.
+function decisions(view) {
+  const made = view.decisions || [], open = view.open_questions || [];
+  if (!made.length && !open.length) return null;
+  const key = `auto-${view.id}`;
+  return h("div", { class: "rs-auto-box" },
+    made.length > 0 && h("details", { open: opened.has(key), ontoggle: (e) => {
+      if (e.currentTarget.open) opened.add(key); else opened.delete(key);
+    } }, summary(`자동으로 정한 것 (${num(made.length)})`),
+    h("ul", { class: "rs-decisions" }, made.map((d) => h("li", null, d.text)))),
+    open.length > 0 && h("div", { class: "rs-open" }, h("p", { class: "rs-hint" }, "확인할 것"),
+      h("ul", null, open.map((q) => h("li", null, q)))));
 }
 
 function phaseRow(view) {
@@ -357,10 +427,11 @@ function planView(view) {
 
 function planEditor(view) {
   const rows = drafts.get(view.id);
+  const most = view.max_rows || MAX_ROWS;
   const redraw = () => { drawnKey = ""; draw(); };
   const message = h("p", { class: "error", role: "alert" });
   const save = btn("저장", async (e) => {
-    const bad = planProblem(rows);
+    const bad = planProblem(rows, most);
     if (bad) { message.textContent = bad; return; }
     const questions = rows.map((r) => ({ ...(r.id ? { id: r.id } : {}), text: r.text.trim(), scopes: r.scopes, expect: r.expect.trim() }));
     const data = await act(e.currentTarget, view.id, "/plan", "PUT", { questions });
@@ -369,13 +440,13 @@ function planEditor(view) {
   const cancel = btn("취소", () => { drafts.delete(view.id); redraw(); },
     { kind: "small", attrs: { "data-key": `rs-${view.id}-cancel` } });
   const add = btn("하위 질문 추가", () => {
-    if (rows.length >= MAX_ROWS) { message.textContent = `하위 질문은 ${MAX_ROWS}개까지입니다.`; return; }
+    if (rows.length >= most) { message.textContent = `하위 질문은 ${most}개까지입니다.`; return; }
     rows.push({ text: "", scopes: ["docs"], expect: "" });
     redraw();
     box.querySelector(`[data-key="rs-${CSS.escape(view.id)}-t${rows.length - 1}"]`)?.focus();
   }, { kind: "quiet small", glyph: "plus", attrs: { "data-key": `rs-${view.id}-add` } });
   return h("div", { class: "rs-plan editing" },
-    h("p", { class: "rs-hint" }, `하위 질문을 ${MIN_ROWS}–${MAX_ROWS}개로 정하세요. 질문마다 찾아볼 곳을 하나 이상 고릅니다.`),
+    h("p", { class: "rs-hint" }, `하위 질문을 ${MIN_ROWS}–${most}개로 정하세요. 질문마다 찾아볼 곳을 하나 이상 고릅니다.`),
     h("ol", { class: "rs-qs" }, rows.map((row, i) => {
       const key = `rs-${view.id}-${i}`;
       return h("li", { class: "rs-q rs-edit" },
@@ -405,8 +476,8 @@ function planEditor(view) {
     h("div", { class: "row" }, add, h("span", { class: "grow" }), cancel, save));
 }
 
-function planProblem(rows) {
-  if (rows.length < MIN_ROWS || rows.length > MAX_ROWS) return `하위 질문은 ${MIN_ROWS}–${MAX_ROWS}개여야 합니다.`;
+function planProblem(rows, most = MAX_ROWS) {
+  if (rows.length < MIN_ROWS || rows.length > most) return `하위 질문은 ${MIN_ROWS}–${most}개여야 합니다.`;
   const empty = rows.findIndex((r) => !r.text.trim());
   if (empty >= 0) return `하위 질문 ${empty + 1}이 비어 있습니다.`;
   const none = rows.findIndex((r) => !r.scopes.length);
@@ -577,33 +648,47 @@ export function decorate(cid, entry, section) {
   if (md) {
     citations(md, rid);
     const heads = [...md.querySelectorAll("h2, h3")];
-    if (heads.length > 1) {
-      answer.before(h("nav", { class: "rs-outline", "aria-label": "목차" },
-        h("details", { open: !matchMedia("(max-width: 699px)").matches }, summary("목차"),  // closed on a phone: it stays on top
-          h("ol", null, heads.map((head) => h("li", { class: head.tagName === "H3" ? "sub" : null },
-            h("button", { type: "button", onclick: () => head.scrollIntoView({ block: "start", behavior: "smooth" }) },
-              head.textContent)))))));
-    }
+    if (heads.length > 1) answer.before(outline(heads, entry.id));
   }
   const project = app.state.id;
-  const wiki = btn("위키로 보내기", (e) => busy(e.currentTarget, async () => {
-    try {
-      const data = await app.api(`${rurl(rid, project)}/wiki`, "POST");
-      const note = data.note || {};
-      toast(`위키 문서 제안을 만들었습니다: ${[note.folder, note.title].filter(Boolean).join("/")}`);
-      if (app.state.cid === cid) await app.loadChat();
-    } catch (error) {
-      app.fail(error);
-    }
-  }), { kind: "small", glyph: "book", attrs: { "data-key": `${entry.id}-rs-wiki` } });
+  // Saves the report as a wiki note at once (wikisend.js); the button turns into 열기 only after the server replied.
+  wikisend.init(app);
+  const wikiUrl = `${rurl(rid, project)}/wiki`;
+  const wiki = wikisend.button(entry, wikiUrl, { idle: "위키로 보내기", key: `${entry.id}-rs-wiki` });
+  const wikiAgain = wikisend.button(entry, wikiUrl, { again: true, kind: "quiet small", key: `${entry.id}-rs-wiki-again` });
   const follow = btn("후속 질문", () => followUp(cid).catch(app.fail),
     { kind: "small", glyph: "ask", attrs: { "data-key": `${entry.id}-rs-follow` } });
   const sources = btn("출처", () => openSources(rid), { kind: "small", glyph: "doc",
     attrs: { "aria-haspopup": "dialog", "data-key": `${entry.id}-rs-sources` } });
   const report = btn("보고서 내려받기 (.md)", () => downloadFrom(`${rurl(rid, project)}/report.md`, "report.md"),
     { kind: "quiet small", glyph: "down", attrs: { "data-key": `${entry.id}-rs-md` } });
-  (answer || section.lastElementChild).after(h("div", { class: "row rs-report-acts" }, sources, wiki, follow, report));
+  (answer || section.lastElementChild).after(h("div", { class: "row rs-report-acts" }, sources, wiki, wikiAgain, follow, report));
   return section;
+}
+
+// The report's 목차: a block at the top of the report that scrolls with it, never over the text (bug 0.8.9: it was
+// sticky at the top of the conversation and covered what was read). Open on a roomy screen, closed on a phone or a
+// short window; once the person opens or closes one, that is remembered for the next reports.
+export function outlineOpen(kept, roomy) {
+  return typeof kept === "boolean" ? kept : !!roomy;
+}
+
+function outline(heads, key) {
+  const roomy = matchMedia("(min-width: 700px) and (min-height: 700px)").matches;
+  const box = h("details", { open: outlineOpen(app.pref("rsOutline"), roomy) },
+    summary(`목차 (${heads.length})`, { "data-key": `${key}-rs-toc` }));
+  let asked = false;
+  box.firstChild.addEventListener("click", () => { asked = true; });  // also Enter and Space on the summary
+  box.addEventListener("toggle", () => { if (asked) app.setPref("rsOutline", box.open); asked = false; });
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const go = (head) => {
+    if (!head.hasAttribute("tabindex")) head.setAttribute("tabindex", "-1");
+    head.scrollIntoView({ block: "start", behavior: still ? "auto" : "smooth" });
+    head.focus({ preventScroll: true });  // the keys go on from the heading (PageDown reads on)
+  };
+  box.append(h("ol", null, heads.map((head) => h("li", { class: head.tagName === "H3" ? "sub" : null },
+    h("button", { type: "button", onclick: () => go(head) }, head.textContent)))));
+  return h("nav", { class: "rs-outline", "aria-label": "목차" }, box);
 }
 
 // [S12] in the report's text: a button that opens the sources at that row. Text nodes only, never markup.
@@ -672,32 +757,53 @@ async function openSettings() {
     return;
   }
   settings = current;
+  try {
+    auto = await app.api("/api/autopilot");
+  } catch (error) {
+    auto = auto || { research: false, wiki: false };
+  }
+  const project = app.state.id;
+  const sendUrl = `${app.base(project)}/wiki/send-settings`;
+  const sending = await app.api(sendUrl).catch(() => null);  // the wiki save after a report (wikisend.js)
   const most = Math.max(1, current.max_concurrency || 1);
   const pages = current.max_web_pages || 2000, asks = current.max_web_requests || 4000;
   const field = (label, name, min, max, help) => {
     const id = `rs-set-${name}`;
     return h("div", { class: "field" }, h("label", { for: id }, label),
       h("input", { type: "number", id, name, min: String(min), max: String(max), step: "1", inputmode: "numeric",
-        value: String(current[name] ?? min), "data-key": id }),
+        value: NULLABLE.has(name) && current[name] === null ? "" : String(current[name] ?? min), "data-key": id,
+        ...(NULLABLE.has(name) ? { placeholder: "제한 없음" } : {}) }),
       help && h("p", { class: "help" }, help));
   };
   const confirm = h("input", { type: "checkbox", name: "confirm_plan", checked: current.confirm_plan !== false });
+  const delegate = h("input", { type: "checkbox", name: "autopilot", "aria-describedby": "rs-set-auto-help", checked: auto?.research === true });
+  const autoSave = h("input", { type: "checkbox", name: "auto_research", checked: !!sending?.auto_research });
+  const autoFolder = h("input", { type: "text", id: "rs-set-auto-folder", name: "auto_folder", autocomplete: "off",
+    placeholder: sending?.folders?.research || "노트/딥리서치", value: sending?.auto_folder || "", "data-key": "rs-set-auto-folder" });
   const ok = h("button", { type: "submit", class: "btn primary" }, "저장");
-  const LIMITS = { concurrency: [1, most], max_calls: [10, 2000], max_rounds: [0, 5], web_pages: [0, pages], web_requests: [0, asks] };
+  const NULLABLE = new Set(["max_calls", "web_pages", "web_requests"]);  // empty: 제한 없음 (0.8.10 default)
+  const LIMITS = { concurrency: [1, most], max_calls: [10, 4000], max_rounds: [0, 5], web_pages: [0, pages], web_requests: [0, asks] };
   const dialog = openDialog({
     title: "딥리서치 설정",
     body: h("div", { class: "stack" },
       h("label", { class: "check" }, confirm, "계획 확인 후 시작"),
+      h("div", { class: "field" }, h("label", { class: "check" }, delegate, "알아서 다하기 (전체 위임)"),
+        h("p", { class: "help", id: "rs-set-auto-help" }, AUTO_HELP)),
+      sending && h("label", { class: "check" }, autoSave, "딥리서치가 끝나면 위키에 자동 저장"),
+      sending && h("div", { class: "field" }, h("label", { for: "rs-set-auto-folder" }, "자동 저장 폴더"), autoFolder,
+        h("p", { class: "help" }, "비워 두면 기본 폴더에 저장합니다")),
       field("동시에 조사할 수", "concurrency", 1, most, `1–${num(most)}`),
-      field("모델 호출 한도", "max_calls", 10, 2000, "한 조사에서 이만큼 부르면 멈춥니다 (10–2,000)"),
+      field("모델 호출 한도", "max_calls", 10, 4000, "비우면 제한 없음(기본). 정하면 한 조사에서 이만큼 부르면 멈춥니다 (10–4,000). "
+        + "제한이 없으면 조사가 길어질수록 모델 호출과 비용이 늘어납니다. 진행 카드의 호출 수를 보고 언제든 중지할 수 있습니다."),
       field("점검 횟수", "max_rounds", 0, 5, "0–5"),
-      field("실시간 웹 쪽수 한도", "web_pages", 0, pages, `조사 전체에서 (0–${num(pages)})`),
-      field("실시간 웹 요청 한도", "web_requests", 0, asks, `조사 전체에서 (0–${num(asks)})`)),
+      field("실시간 웹 쪽수 한도", "web_pages", 0, pages, `비우면 제한 없음 · 조사 전체에서 (0–${num(pages)})`),
+      field("실시간 웹 요청 한도", "web_requests", 0, asks, `비우면 제한 없음 · 조사 전체에서 (0–${num(asks)})`)),
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
       const next = { ...current, confirm_plan: confirm.checked };
       for (const [name, [min, max]] of Object.entries(LIMITS)) {
         const element = dialog.form.querySelector(`input[name="${name}"]`);
+        if (NULLABLE.has(name) && element.value.trim() === "") { element.removeAttribute("aria-invalid"); next[name] = null; continue; }
         const value = Number(element.value);
         if (!Number.isInteger(value) || value < min || value > max) {
           element.setAttribute("aria-invalid", "true");
@@ -710,6 +816,11 @@ async function openSettings() {
       }
       try {
         settings = await app.api("/api/research/settings", "PUT", next);
+        if (delegate.checked !== (auto?.research === true)) auto = await app.api("/api/autopilot", "PUT", { research: delegate.checked });
+        paintToggle();
+        if (sending) {
+          await app.api(sendUrl, "PUT", { auto_research: autoSave.checked, auto_folder: autoFolder.value.trim() || null });
+        }
         dialog.close();
         toast("딥리서치 설정을 저장했습니다");
       } catch (error) {

@@ -729,7 +729,10 @@ def test_real_fake_programs_run_together_and_leave_nothing_behind(synced, world,
     monkeypatch.setenv("FAKE_GRAND", "1")
     monkeypatch.setenv("FAKE_DELAY", "0.3")
     monkeypatch.setattr(runq, "STAGGER", 0.1)
-    use = post(synced, "/api/settings", {"backend": "opencode", "opencode": {"model": None}}, method="PUT")
+    # 대화 세션 유지 off: a kept server (on by default, and a grandchild of it) stays up between questions by design;
+    # this test is about a run that ends with its question (test_keepsession_run.py has the kept ones)
+    use = post(synced, "/api/settings", {"backend": "opencode", "opencode": {"model": None}, "keep_session": {"on": False}},
+               method="PUT")
     assert use.status_code == 200, use.text
     temp = tmp_path / "own-temp"  # a folder of this test only: other runs on this machine make askdb-run-* too
     temp.mkdir()

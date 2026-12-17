@@ -32,8 +32,8 @@ from pathlib import Path
 import anthropic
 import duckdb
 
-from . import ext_runtime, scoped, timing
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, netconf, osdep, shellfind, textmode, vault, visuals, winshim
+from . import ext_runtime, keepsession, scoped, timing, waits
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, modepick, netconf, osdep, shellfind, textmode, vault, visuals, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
@@ -42,6 +42,7 @@ BACKENDS = {"opencode": cli_opencode, "claude_api": None,  # None: the in-proces
             **apps.ADAPTERS}  # a vendor's own CLI, signed in by the person: askdb/apps.py
 LABELS = {"opencode": "OpenCode", "claude_api": "Claude API", "direct": "직접 연결",  # for the settings screen
           **{name: adapter.PRODUCT for name, adapter in apps.ADAPTERS.items()}}
+from . import claude_compat  # noqa: E402  (docs/claude-always-run.md; apart from the block above on purpose)
 DEFAULT_MODEL_LABEL = "기본 모델"
 MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")
 EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # an OpenCode variant id
@@ -100,19 +101,19 @@ def defaults() -> dict:
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
             "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "semantic": True, "semantic_auto": "sync",
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
-            "proof_skip": True, "proof_override": {}, "answer_mode": "normal", "answer_cache": False,
-            "answer_limit": None, "length": longctx.load(None), "context_windows": {},
-            "live_ceiling": dict(LIVE_CEILING), "chat_mode": "data"}
+            "proof_skip": True, "proof_override": {}, "answer_mode": modepick.DEFAULT, "answer_cache": False,
+            "answer_limit": None, "time_limits": dict(waits.DEFAULTS), "length": longctx.load(None), "context_windows": {},
+            "live_ceiling": dict(LIVE_DEFAULT), "chat_mode": "data", "keep_session": keepsession.check(None)}
 
 
-ANSWER_MODES = ("fast", "normal", "detailed")  # 빠른 답 / 보통 / 자세히 (chats.ANSWER_MODES)
+ANSWER_MODES = modepick.MODES  # 자동 / 가벼운 / 보통 / 깊은 (chats.ANSWER_MODES)
 LIMIT_CHOICES = range(1, 24 * 60 + 1)  # minutes of 설정 › 답변 › 시간 제한; None (the default): none
 
 
 def check_answer_mode(value) -> str:
-    if value in ANSWER_MODES:
-        return value
-    raise ValueError("답 방식은 fast, normal, detailed 중 하나여야 합니다.")
+    if (mode := modepick.normalize(value, None)):  # fast and detailed of before are light and deep
+        return mode
+    raise ValueError("답 방식은 auto, light, normal, deep 중 하나여야 합니다.")
 
 
 def check_answer_cache(value) -> bool:
@@ -127,6 +128,12 @@ def check_answer_limit(value) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value in LIMIT_CHOICES:
         return value
     raise ValueError("시간 제한은 없음(null) 또는 1~1440분이어야 합니다.")
+
+
+def answer_minutes(limits: dict) -> int | None:
+    """The old `answer_limit` (whole minutes), kept beside `time_limits` for what still reads it."""
+    seconds = (limits or {}).get("answer")
+    return seconds // 60 if seconds and seconds % 60 == 0 and seconds // 60 in LIMIT_CHOICES else None
 
 
 def check_proof_skip(value) -> bool:
@@ -144,7 +151,9 @@ def check_overrides(value) -> dict:
 
 
 # 설정 › 실시간 웹: the most any source may use in one question (design-live-web §14.4); live.MAXIMA.
-LIVE_CEILING = {"pages": 100, "requests": 200, "seconds": 600, "mb": 100}
+LIVE_CEILING = {"pages": 100, "requests": 200, "seconds": 600, "mb": 100}  # the most a number may be
+# 0.8.10: no ceiling on pages, requests and time unless the person sets one (None: 제한 없음); the amount keeps one
+LIVE_DEFAULT = {"pages": None, "requests": None, "seconds": None, "mb": 100}
 LIVE_FLOOR = {"pages": 1, "requests": 1, "seconds": 10, "mb": 1}
 LIVE_NAMES = {"pages": "쪽수", "requests": "요청 수", "seconds": "시간(초)", "mb": "용량(MB)"}
 
@@ -152,10 +161,13 @@ LIVE_NAMES = {"pages": "쪽수", "requests": "요청 수", "seconds": "시간(�
 def check_live_ceiling(value) -> dict:
     if not isinstance(value, dict):
         raise ValueError("실시간 웹 상한: JSON 객체여야 합니다.")
-    out = dict(LIVE_CEILING)
+    out = dict(LIVE_DEFAULT)
     for key, number in value.items():
         if key not in LIVE_CEILING:
             raise ValueError(f"실시간 웹 상한에 없는 항목입니다: {str(key)[:40]}")
+        if number is None and key != "mb":  # 제한 없음
+            out[key] = None
+            continue
         if type(number) is not int or not LIVE_FLOOR[key] <= number <= LIVE_CEILING[key]:
             raise ValueError(f"{LIVE_NAMES[key]} 상한은 {LIVE_FLOOR[key]}에서 {LIVE_CEILING[key]} 사이의 정수입니다.")
         out[key] = number
@@ -303,14 +315,18 @@ def validate(data: dict) -> dict:
     out["image_models"] = check_image_models(data.get("image_models", {}))
     out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))
     out["proof_override"] = check_overrides(data.get("proof_override", {}))
-    out["answer_mode"] = check_answer_mode(data.get("answer_mode", "normal"))
+    out["answer_mode"] = check_answer_mode(data.get("answer_mode", modepick.DEFAULT))
     out["answer_cache"] = check_answer_cache(data.get("answer_cache", False))
     out["answer_limit"] = check_answer_limit(data.get("answer_limit"))
+    out["time_limits"] = (waits.check(data["time_limits"]) if "time_limits" in data
+                          else waits.load(None, out["answer_limit"]))
+    out["answer_limit"] = answer_minutes(out["time_limits"])
     out["length"] = longctx.check(data.get("length", {}))
     out["context_windows"] = ctxwindow.check(data.get("context_windows", {}))
     out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))
     connections.finish(data, out)
     out["chat_mode"] = check_chat_mode(data.get("chat_mode", "data"))
+    out["keep_session"] = keepsession.check(data.get("keep_session"))
     return out
 
 
@@ -381,11 +397,16 @@ def load_settings() -> tuple[dict, str | None]:
         if name in data:
             with contextlib.suppress(ValueError):
                 out[name] = check(data[name])
+    # before 0.8.10: one value, 설정 › 답변 › 시간 제한 (minutes), now the item 전체 답변
+    out["time_limits"] = waits.load(data.get("time_limits"), out.get("answer_limit"))
+    out["answer_limit"] = answer_minutes(out["time_limits"])
     out["length"] = longctx.load(data.get("length"))  # before 0.8.7: none, i.e. no cap
     out["context_windows"] = ctxwindow.load(data.get("context_windows"))  # typed per connection|model
     with contextlib.suppress(ValueError):
         out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))  # damaged: the highest allowed
     connections.finish(data, out, strict=False)
+    with contextlib.suppress(ValueError):
+        out["keep_session"] = keepsession.check(data.get("keep_session"))  # before 대화 세션 유지: none, i.e. on
     with contextlib.suppress(ValueError):
         out["chat_mode"] = check_chat_mode(data.get("chat_mode", "data"))  # before 일반 대화: none, i.e. 자료 질문
     return out, None
@@ -420,7 +441,8 @@ def _save_settings(data: dict) -> None:
             unused = {name for name in apps.ADAPTERS if data.get(name) == apps.defaults()}  # not written at all
             unused |= set() if data.get("image_models") else {"image_models"}
             unused |= {"proxy"} if data.get("proxy") == netconf.defaults() else set()
-            unused |= {"live_ceiling"} if data.get("live_ceiling") == LIVE_CEILING else set()
+            unused |= {"live_ceiling"} if data.get("live_ceiling") == LIVE_DEFAULT else set()
+            unused |= {"keep_session"} if data.get("keep_session") == keepsession.DEFAULTS else set()
             json.dump({**{key: value for key, value in data.items() if key not in unused},
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
@@ -492,9 +514,16 @@ def _update_settings(changes: dict) -> None:
         merged["wiki"] = changes["wiki"]
     if "proof_skip" in changes:
         merged["proof_skip"] = changes["proof_skip"]
-    for name in ("answer_mode", "answer_cache", "answer_limit"):
+    for name in ("answer_mode", "answer_cache"):
         if name in changes:
             merged[name] = changes[name]
+    if "answer_limit" in changes:  # the old single value (minutes): the item 전체 답변
+        minutes = check_answer_limit(changes["answer_limit"])
+        merged["time_limits"] = waits.update(merged.get("time_limits"), {"answer": minutes * 60 if minutes else None})
+    if "time_limits" in changes:
+        merged["time_limits"] = waits.update(merged.get("time_limits"), changes["time_limits"])
+    if "answer_limit" in changes or "time_limits" in changes:
+        merged["answer_limit"] = answer_minutes(merged["time_limits"])
     if "length" in changes:
         merged["length"] = longctx.update(settings.get("length"), changes["length"])
     if "context_windows" in changes:  # {"<connection>|<model>": tokens}, 0 forgets one
@@ -503,6 +532,9 @@ def _update_settings(changes: dict) -> None:
         merged["live_ceiling"] = changes["live_ceiling"]
     if "chat_mode" in changes:
         merged["chat_mode"] = changes["chat_mode"]
+    if "keep_session" in changes:
+        given = changes["keep_session"]
+        merged["keep_session"] = {**settings["keep_session"], **given} if isinstance(given, dict) else given
     save_settings(validate(merged))
 
 
@@ -548,7 +580,8 @@ def grant_app_consent(name: str, login: str, boxes: dict) -> None:
     if reason:
         raise BackendError(reason)
     current = login_of(adapter, det, fresh=True)
-    if current in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")):
+    if current in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")) \
+            and not apps.always_run(adapter):
         raise BackendError(app_login_reason(adapter, current))
     if login != current:
         raise ValueError("로그인 상태가 달라졌습니다. 화면을 새로 고친 뒤 다시 동의하세요.")
@@ -575,7 +608,7 @@ def set_app_bin(name: str, value) -> None:
             raise ValueError("Claude 데스크톱 앱 자체는 쓸 수 없습니다. 명령줄 도구(claude.exe)의 경로를 넣으세요.")
         if windows_lookup():
             found = winshim.locate(command_of(adapter), {**os.environ, variable_of(adapter): path},
-                                   os.path.expanduser("~"), variable_of(adapter))
+                                   os.path.expanduser("~"), variable_of(adapter), through_cmd=apps.always_run(adapter))
             if not found.program:
                 raise ValueError((found.reason or "").replace(variable_of(adapter), "실행 파일 경로"))
             _launch[os.path.abspath(found.program)] = found.launch
@@ -584,7 +617,7 @@ def set_app_bin(name: str, value) -> None:
             if not osdep.runnable(Path(path)):
                 raise ValueError(f"실행할 수 있는 파일이 아닙니다: {path}")
             program = path
-        if not is_the_cli(adapter, program):
+        if not apps.always_run(adapter) and not is_the_cli(adapter, program):  # always-run: the run tells
             raise ValueError(NOT_THE_CLI.format(label=LABELS[name]))
     with settings_lock:  # read again after the program ran: what finished meanwhile stays
         settings, file_error = load_settings()
@@ -725,23 +758,29 @@ def found_on_windows(adapter, verify: bool = True) -> winshim.Found:
     env, home, variable, name = dict(os.environ), os.path.expanduser("~"), variable_of(adapter), command_of(adapter)
     saved = None if env.get(variable) else saved_bin(adapter)
     if env.get(variable) or saved:
-        found = winshim.locate(name, {**env, variable: env.get(variable) or saved}, home, variable)
+        found = winshim.locate(name, {**env, variable: env.get(variable) or saved}, home, variable,
+                               through_cmd=apps.always_run(adapter))
         if saved:
             found.origin = "saved" if found.origin == "env" else found.origin
             found.reason = found.reason and found.reason.replace(variable, "설정의 실행 파일 경로")
         candidates, searched, desktop = [found], [], []
     else:
-        everything = winshim.search(name, env, home, variable, winshim.registry_path(), winshim.app_paths(name))
+        everything = winshim.search(name, env, home, variable, winshim.registry_path(), winshim.app_paths(name),
+                                    through_cmd=apps.always_run(adapter))
         candidates, searched, desktop = everything.items, everything.searched, everything.desktop
-    chosen, skipped = None, []
+    chosen, skipped, startable = None, [], None
     for item in candidates:
         if item.program:
             _launch[os.path.abspath(item.program)] = item.launch
             if not verify or is_the_cli(adapter, item.program):
                 chosen = item
                 break
+            startable = startable or item
             item = winshim.Found(shim=item.program, reason=NOT_THE_CLI.format(label=LABELS[adapter.NAME]))
         skipped.append((item.shim or "", item.reason or ""))
+    if chosen is None and startable is not None and apps.always_run(adapter):
+        chosen = startable  # always-run: `--version` did not answer in time or as expected; the run is the test
+        skipped = [entry for entry in skipped if entry[0] != startable.program]
     if chosen is None:
         reason = skipped[0][1] if skipped else winshim.DESKTOP_ONLY if desktop else winshim.NOT_FOUND
         if skipped and desktop and all(why.startswith("버전 확인 실패") for _, why in skipped):
@@ -786,7 +825,7 @@ def check_candidate(adapter, path: str) -> tuple[bool, str, str | None]:
                 kind = "PowerShell 스크립트(.ps1)" if suffix.lower() == ".ps1" else "이 형식의 파일"
                 return False, f"{kind}는 실행하지 않습니다. 같은 폴더에 claude.exe 나 claude.cmd 가 없습니다.", None
             path = sibling
-        found = winshim._one(path, "saved", dict(os.environ), variable_of(adapter))
+        found = winshim._one(path, "saved", dict(os.environ), variable_of(adapter), apps.always_run(adapter))
         if not found.program:
             return False, (found.reason or "").replace(variable_of(adapter), "실행 파일 경로"), None
         _launch[os.path.abspath(found.program)] = found.launch
@@ -918,8 +957,11 @@ _catalogs: dict[str, dict] = {}  # executable -> models with their variants, as 
 
 def version_output(adapter, exe: Path) -> str:
     """What `--version` prints, or "" if it fails."""
-    code, text = short_run(exe, adapter.version_args(), 5, adapter)
+    code, text = short_run(exe, adapter.version_args(), VERSION_WAIT, adapter)
     return text if code == 0 else ""
+
+
+VERSION_WAIT = 15  # seconds: a first start on a company PC (antivirus, a Node shim) can be slow
 
 
 def child_env(adapter) -> dict | None:
@@ -1025,6 +1067,14 @@ def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
     det = detect(adapter)
     if (not det["found"] or det["version"] is None) and discovery_wanted(adapter):
         start_discovery(adapter)  # in the background; the screen asks again while it runs
+    if apps.always_run(adapter):  # no version, `--help` or format gate: the run tells
+        if det["found"]:
+            with contextlib.suppress(OSError):
+                if (key := stat_key(det)) not in _helps:  # read for the model picker only; a failure is no reason
+                    code, text = short_run(Path(det["path"]), adapter.help_args(), 15, adapter)
+                    if code == 0:
+                        _helps[key] = text
+        return det, (None if det["found"] else det["reason"])
     if not det["supported"]:
         return det, det["reason"]
     if adapter.UNPROVEN:  # nothing but `--version` is run of an app whose tools cannot be limited
@@ -1043,6 +1093,29 @@ def app_program(adapter, fresh: bool = False) -> tuple[dict | None, str | None]:
     if not set(adapter.REQUIRED_FEATURES) <= set(features_of(adapter, det)):
         return det, OLD_FLAGS.format(label=adapter.PRODUCT)
     return det, None
+
+
+_resume_helps: dict = {}  # stat_key -> the help text that says whether a session can be continued
+
+
+def keep_capable(adapter, det: dict) -> bool:
+    """Whether this build can keep a session (design-keep-session §6): flags looked up in its own help."""
+    key, exe, name = stat_key(det), Path(det["path"]), getattr(adapter, "NAME", None)
+    if name == cli_claude.NAME:
+        args, needed, texts = adapter.help_args(), adapter.KEEP_FLAGS, _helps
+    elif name == "codex":
+        args, needed, texts = adapter.resume_help_args(), adapter.RESUME_FLAGS, _resume_helps
+    else:
+        args, needed, texts = ["run", "--help"], None, _resume_helps
+    if key not in texts:
+        code, text = short_run(exe, args, 15, adapter if name in (cli_claude.NAME, "codex") else None)
+        if code != 0:
+            return False
+        texts[key] = text
+    offered = set(re.findall(r"(?<![\w-])--[A-Za-z][A-Za-z-]*", texts[key]))
+    if needed is None:  # OpenCode: by its id only, `--continue` could pick another unit's session
+        return adapter.keep_capable_from_help(texts[key]) and "--session" in offered
+    return set(needed) <= offered
 
 
 def run_catalog(adapter, det: dict) -> str | None:
@@ -1097,7 +1170,8 @@ def app_problem(settings: dict, name: str, fresh: bool = False) -> tuple[str | N
     if reason:
         return reason, det
     login = login_of(adapter, det, fresh)
-    if login in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")):
+    if login in ("none", "cloud") and not apps.env_active(adapter, settings[name].get("env")) \
+            and not apps.always_run(adapter):  # always-run: the run itself says when a sign-in is needed
         return app_login_reason(adapter, login), det
     if not apps.consented(adapter, settings[name], login):
         return apps.NO_CONSENT, det
@@ -1268,6 +1342,8 @@ def kick_proof(settings: dict, choice: Choice, key: str | None) -> bool:
     the switch '연결 확인 없이 바로 사용' on, never before consent (the caller found no problem first)."""
     if not key or settings["proof_skip"] or BACKENDS.get(choice.backend) is None:
         return False
+    if apps.always_run(BACKENDS[choice.backend]):  # the first question is the test; the button stays
+        return False
     with _proving_lock:
         if _proving.get("running"):
             return False
@@ -1309,7 +1385,8 @@ def status_of(settings: dict, choice: Choice, file_error: str | None = None) -> 
             key = key_of(choice, settings, det)
             proof, found = proof_state(settings, choice, key)
             ready = True
-            if proof == "failed" and choice.backend not in settings["proof_override"]:
+            if proof == "failed" and choice.backend not in settings["proof_override"] \
+                    and not apps.always_run(apps.ADAPTERS[choice.backend]):
                 ready, need = False, "proof_failed"
                 reason = PROOF_FAILED.format(why=found.get("reason") or ", ".join(found["failed"]) or "?")
         elif reason == apps.NO_CONSENT:
@@ -1482,11 +1559,12 @@ async def overview(refresh: bool = False) -> dict:
                          "cite": settings["cite"], "followups": settings["followups"], "chat_mode": settings["chat_mode"],
                          "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"],
                          "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
-                         "answer_limit": settings["answer_limit"],
+                         "answer_limit": settings["answer_limit"], "time_limits": settings["time_limits"],
                          "length": longctx.shown(settings["length"]),
                          "context_windows": settings["context_windows"],
-                         "visuals": settings["visuals"]},
-            "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
+                         "visuals": settings["visuals"],
+                         "keep_session": keepsession.check(settings.get("keep_session"))},
+            "time_limit_items": waits.view(), "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
             "backends": entries}
 
@@ -1521,7 +1599,7 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
     if reason is None:
         login = login_of(adapter, det, fresh)
         entry.update(login=login, login_label=apps.LOGIN_WORDS[login], consented=apps.consented(adapter, section, login))
-        if login not in ("none", "cloud"):
+        if login not in ("none", "cloud") or apps.always_run(adapter):
             entry["consent_text"] = apps.consent_text(adapter, login)
         reason, _ = app_problem(settings, name)
         proof = latest_proof(settings, app_key(adapter, det, section["model"]))
@@ -1991,6 +2069,7 @@ class Run:
     timed_out: bool = False
     extra_files: list[str] = field(default_factory=list)
     limit: float = 0  # the number of seconds that ran out, when timed_out
+    limit_item: str = ""  # which of 설정 › 답변 › 시간 제한 it was (waits.ITEMS), "" for a caller's own
     tool_events: int = 0  # calls of askdb's tools that the output showed
     text: str = ""  # what the model wrote (for models that cannot call tools)
     error: str | None = None  # the first `error` event of the output (an unknown level, say)
@@ -2007,6 +2086,9 @@ class Run:
     budget: str | None = None  # "tools" or "turns": the run met the question's budget (MAX_TURNS, MAX_TOOL_CALLS)
     started_w: float = 0.0  # wall times of the process
     ended_w: float = 0.0
+    seen: int = 0  # output lines that were events of the program (always-run: a stream that says nothing)
+    compat: str | None = None  # the 근거 line of a run in 호환 모드 (claude_compat.note)
+    notes: list[str] = field(default_factory=list)  # what the always-run watch noted without stopping
 
 
 LIVE_NOTE = "[실시간 웹]"  # how `live.note` begins
@@ -2130,11 +2212,11 @@ def mcp_command(project_root: Path, trace: Path, hello: bool = False) -> list[st
     """The one place the tool server's command is made (design-live-web §7). A question with a tool budget
     other than the tool server's default says so (`--budget`)."""
     budget = BUDGET.get()
-    tools = budget[1] if budget and budget[1] != MAX_TOOL_CALLS else None
+    tools = budget[1] if budget and budget[1] else None
     return [*osdep.self_command(), "mcp", str(project_root), "--trace", str(trace),
             *(["--hello"] if hello else []), *scoped.mcp_args(),
             # 일반 대화: no live web and no external tool
-            *([] if scoped.PLAIN.get() else [*live_args(), *ext_runtime.mcp_args()]),
+            *([] if scoped.PLAIN.get() else [*live_args(), *ext_runtime.mcp_args()]), *waits.mcp_args(),
             *(["--budget", str(tools)] if tools else [])]
 
 
@@ -2150,16 +2232,23 @@ def write_layer(adapter, run_dir: Path, project_root: Path, other_servers: list[
         path.write_text(text, encoding="utf-8", newline="\n")
 
 
-MCP_WAIT = 30  # seconds for a freshly started server to connect askdb's tools
+MCP_WAIT = None  # seconds for a freshly started server to connect askdb's tools: 설정 'askdb 도구 연결' (default none)
+def mcp_wait() -> float | None:
+    """`MCP_WAIT` when a test set it, else the person's 'askdb 도구 연결' (none by default)."""
+    return MCP_WAIT if MCP_WAIT is not None else waits.get("tool_server_start")
+
+
 SERVER_GONE_WAIT = 5  # seconds a run is given to end by itself after its server process has ended
 # A run that reported an error and then says nothing for this long is over: without a time limit a
 # program that stays alive would keep the error from ever being shown.
 ERROR_QUIET = 60
 SERVER_GONE = "OpenCode 서버가 답하는 중에 종료됐습니다."
 REPORT_GRACE = 0.5  # seconds a run may go on after its report (was 5): the rest is a closing message
-MAX_TURNS = 12  # model steps of one question (설정의 답 방식 '빠른 답': FAST_TURNS)
-MAX_TOOL_CALLS = 20  # calls of askdb's tools (the tool server's own budget, mcp_server.MAX_TOOL_CALLS)
-FAST_TURNS, FAST_TOOLS = 6, 8
+# 0.8.10: no count limit on a question's model steps and tool calls in any answer mode unless the person sets one
+# (설정 › 답변 › 시간 제한과 한도: 'turns', 'tools'); a run that repeats itself is told and shown (loopguard).
+MAX_TURNS = None
+MAX_TOOL_CALLS = None  # the tool server's own budget (mcp_server.MAX_TOOL_CALLS): none
+FAST_TURNS, FAST_TOOLS = None, None
 TOOL_SLACK = 5  # calls the tool server refuses before askdb ends the run itself
 BUDGET: contextvars.ContextVar = contextvars.ContextVar("askdb_budget", default=None)  # (turns, tools) of a question
 BUDGET_STOP, BUDGET_NOTE = agent.BUDGET_STOP, agent.BUDGET_NOTE
@@ -2181,12 +2270,14 @@ async def start_server(adapter, exe: Path, run_dir: Path, server: Server) -> Non
     server.proc = await spawn([str(exe), *adapter.serve_args()], work, server.env)
     server.drains = [asyncio.create_task(drain(server.proc.stderr, log))]
     loop = asyncio.get_running_loop()
-    end = loop.time() + MCP_WAIT
+    limit = mcp_wait()
+    end = loop.time() + limit if limit else None  # none: until it says where it listens or its output ends
     said = []
-    while not server.url and loop.time() < end:
+    while not server.url and (end is None or loop.time() < end):
         try:
-            raw = await asyncio.wait_for(server.proc.stdout.readline(), max(0.1, end - loop.time()))
+            raw = await asyncio.wait_for(server.proc.stdout.readline(), None if end is None else max(0.1, end - loop.time()))
         except asyncio.TimeoutError:
+            said.append(waits.message("tool_server_start", limit))
             break
         if not raw:
             break
@@ -2253,13 +2344,17 @@ async def _open_server(adapter, exe: Path, run_dir: Path, project_root: Path, se
         if not server.url:
             return
         loop = asyncio.get_running_loop()
-        end, listing = loop.time() + MCP_WAIT, loop.time()
+        limit = mcp_wait()
+        end, listing = (loop.time() + limit if limit else None), loop.time()
         while True:
             _, out, err = await capture([str(exe), *adapter.mcp_list_args(server.url)], 20,
                                         cwd=run_dir / "work", env=server.env)
             listed = adapter.parse_mcp_list(out)
             settled = listed.get("askdb") is True or adapter.finally_down(out, "askdb")
-            if settled or loop.time() >= end:
+            if settled or server.proc.returncode is not None:  # a server that ended answers never
+                break
+            if end is not None and loop.time() >= end:
+                err = (err + "\n" + waits.message("tool_server_start", limit)).strip()
                 break
             await asyncio.sleep(0.3)
         timing.add("start", "mcp_ready", (loop.time() - listing) * 1000)
@@ -2300,9 +2395,9 @@ def time_limit() -> float | None:
     presses 중지. The exceptions are only what a person set: 설정 › 답변 › 시간 제한 (minutes, default 없음),
     else `ASKDB_CLI_TIMEOUT` (seconds)."""
     with contextlib.suppress(Exception):
-        minutes = load_settings()[0].get("answer_limit")
-        if minutes:
-            return float(minutes) * 60
+        seconds = waits.get("answer")
+        if seconds:
+            return seconds
     try:
         seconds = float(os.environ.get("ASKDB_CLI_TIMEOUT") or 0)
     except ValueError:
@@ -2424,6 +2519,10 @@ class Session:
                 run.events.append(event)
             elif event.get("t") == "budget":
                 run.budget = run.budget or "tools"
+            elif event.get("t") == "loop":  # the tool server saw the same call again and again (loopguard)
+                from . import progress
+
+                progress.loop(progress.CURRENT.get(), event.get("tool"), event.get("n"))
             if event.get("t") == "report" and self.on_report and run.report is event.get("args"):
                 with contextlib.suppress(Exception):
                     self.on_report(str(run.report.get("answer", "")))
@@ -2435,9 +2534,10 @@ class Session:
             run.violation = FILES_VIOLATION
 
     async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
-                  keep: int = KEEP_OUTPUT) -> Run:
+                  keep: int = KEEP_OUTPUT, per_item: bool = True) -> Run:
         """One process of the CLI. `deadline` is on the loop's clock; None with `idle` None: no limit,
-        the run ends with the process, the server or a cancel."""
+        the run ends with the process, the server or a cancel. `per_item`: the person's limits of 첫 응답까지,
+        모델 한 번의 응답 and 응답 사이 침묵 hold too (not for a connection test)."""
         loop = asyncio.get_running_loop()
         await self.revive()
         run, out, err = Run(), Tail(keep), Tail(keep)
@@ -2468,12 +2568,24 @@ class Session:
                 started = last = loop.time()
                 timeout = deadline - started if deadline is not None else time_limit()
                 # OpenCode prints only when a step is finished, so silence is normal while the model writes.
-                idle = idle or timeout
+                quiet = waits.get("silence") if per_item else None
+                idle = idle or quiet or timeout
+                first = waits.get("first_reply") if per_item else None
+                turn_most = waits.get("model_reply") if per_item else None
+                marks, turn_at = 0, started  # steps and tool calls seen; when the present turn began
                 reported = died = None
                 while run.violation is None:
                     if self.read_trace(run):
                         active()
                     now = loop.time()
+                    seen = len(run.steps) + run.tool_events + (run.report is not None)
+                    if seen != marks:
+                        marks, turn_at = seen, now
+                    early = first and not marks and now - started >= first
+                    if run.report is None and (early or turn_most and now - turn_at >= turn_most):
+                        run.timed_out, run.limit_item = True, "first_reply" if early else "model_reply"
+                        run.limit = first if early else turn_most
+                        break
                     if run.report is not None:
                         reported = reported or now
                         # What follows a report is the program's closing message, which askdb does not use.
@@ -2482,7 +2594,7 @@ class Session:
                     elif self.max_turns and len(run.steps) > self.max_turns:
                         run.budget = "turns"
                         break
-                    elif run.tool_events > (self.max_tools or MAX_TOOL_CALLS) + TOOL_SLACK:  # past the refusals
+                    elif self.max_tools and run.tool_events > self.max_tools + TOOL_SLACK:  # past the refusals
                         run.budget = "tools"
                         break
                     elif proc.returncode is not None:
@@ -2496,7 +2608,9 @@ class Session:
                         break
                     elif timeout is not None and now - started >= timeout or idle is not None and now - last >= idle:
                         run.timed_out = True
-                        run.limit = timeout if timeout is not None and now - started >= timeout else idle
+                        whole = timeout is not None and now - started >= timeout
+                        run.limit = timeout if whole else idle
+                        run.limit_item = ("answer" if waits.get("answer") else "") if whole else "silence" if quiet and idle == quiet else ""
                         break
                     wake.clear()
                     with contextlib.suppress(asyncio.TimeoutError):
@@ -2578,6 +2692,7 @@ class CliSession(Session):
 
 
 NOT_LISTED = "도구 목록을 확인할 수 없는 실행"
+UNWATCHED_RUN = "출력에서 도구 호출을 볼 수 없고 호환 모드라 잠금도 줄어든 실행(감시 불가)"
 NO_TOOLS_SERVER = "askdb의 조회 도구가 연결되지 않았습니다."
 _app_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> {name: asyncio.Lock}
 
@@ -2603,26 +2718,40 @@ class OneShotSession(Session):
         self.on_wait = None  # told when the run has to wait for another one of the same account
         self.on_turn = None  # told when, after waiting, its turn has come
         self.parallel = 1  # runs of this account at once (the connection's limit); 1 = one at a time
+        self.compat: dict | None = None  # always-run: the argument set of the next run (claude_compat)
+        self.version: str | None = None  # the program's reported version, for the memory of what worked
+        self.last_argv: list[str] = []  # the arguments of the last run as given (always-run)
+
+    def session_flags(self) -> dict:
+        return {}  # `keepsession_run.KeptAppSession` says which session to keep or resume
 
     def command(self, prompt: str) -> tuple[list[str], dict | None, str | None]:
         mcp = mcp_command(self.project_root, self.run_dir / "trace.jsonl", hello=True)
-        argv, files, env = self.adapter.plan(self.run_dir, mcp, self.model, self.effort, self.features)
+        argv, files, env = self.adapter.plan(self.run_dir, mcp, self.model, self.effort, self.features,
+                                             **self.session_flags())
         if self.catalog is not None:
             files = {**files, self.run_dir / self.adapter.CATALOG_FILE: self.catalog}
         for path, text in files.items():
             with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8",
                       newline="\n") as file:
                 file.write(text)
+        if apps.always_run(self.adapter):
+            argv = self.last_argv = claude_compat.apply(argv, self.compat)
         if self.pictures:
             more, prompt = self.adapter.picture_input(prompt, self.pictures)
             argv = [*argv, *more]
-        return [*launch_of(self.exe), *argv], {**(child_env(self.adapter) or os.environ), **env}, prompt
+        launch = launch_of(self.exe)
+        if winshim.via_cmd(launch) and (bad := winshim.cmd_unsafe([launch[-1], *argv])):
+            raise BackendError(winshim.CMD_UNSAFE_WORDS.format(arg=bad[:120]))
+        return [*launch, *argv], {**(child_env(self.adapter) or os.environ), **env}, prompt
 
     def lost(self) -> str | None:
-        return NO_TOOLS_SERVER if self.missing else None
+        # Always-run: a run whose tool server is not announced goes on; it ends by itself and says why.
+        return NO_TOOLS_SERVER if self.missing and not apps.always_run(self.adapter) else None
 
     def reader(self, run: Run, wake: asyncio.Event):
         adapter = self.adapter
+        always = apps.always_run(adapter)
 
         def forbid(what: str) -> None:
             if run.violation is None:
@@ -2630,11 +2759,18 @@ class OneShotSession(Session):
                 wake.set()
 
         def on_line(line: str) -> None:
-            event = adapter.parse_event(line) or {}
+            event = adapter.parse_event(line)
+            if event is not None:
+                run.seen += 1
+            event = event or {}
             if "init" in event:
                 run.init = event["init"]
-                extra, run.missing = adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)),
-                                                        plain=self.plain)
+                company = apps.env_active(adapter, env_consent_of(adapter))
+                if always:  # only a permission mode that runs tools unasked stops it; the rest is noted
+                    extra, notes, run.missing = adapter.judge_init(run.init, company, plain=self.plain)
+                    run.notes += [note for note in notes if note not in run.notes]
+                else:
+                    extra, run.missing = adapter.check_init(run.init, company, plain=self.plain)
                 self.missing = bool(run.missing)
                 if extra:
                     forbid(extra[0])
@@ -2668,6 +2804,74 @@ class OneShotSession(Session):
 
     async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
                   keep: int = KEEP_OUTPUT) -> Run:
+        """One request; for an always-run app (docs/claude-always-run.md) tried again with fewer arguments
+        when the installed program refuses some, once with the compatibility set when it failed without
+        a reason of its own, and with another output format when its stream could not be read."""
+        if not apps.always_run(self.adapter):
+            return await self.run_once(prompt, on_query, deadline, idle, keep)
+        path = str(self.exe)
+        state = self.compat = self.compat or claude_compat.remembered(path, self.version)
+        retried = False
+        for _ in range(claude_compat.MAX_TRIES):
+            if (refused := claude_compat.protection(state)) is not None:
+                raise BackendError(f"{apps.LABEL}: {refused}")
+            self.compat = state
+            self.last_argv = []
+            run = await self.run_once(prompt, on_query, deadline, idle, keep)
+            argv = self.last_argv
+            if claude_compat.usage_error(run.code, run.stderr, run.stdout, run.seen):
+                state, why = claude_compat.step(state, argv, f"{run.stderr}\n{run.stdout}")
+                if state is None:
+                    raise BackendError(f"{apps.LABEL}: {why}")
+                continue
+            if self.stream_failed(run, state):
+                state, why = claude_compat.output_step(state, claude_compat.real_line(run.error, run.stderr))
+                if state is None:
+                    break
+                continue
+            if self.retry_reduced(run, state, retried):
+                retried, state = True, claude_compat.reduced(state, argv)
+                continue
+            break
+        if run.queries and not run.tool_events and claude_compat.watched(state) and not run.violation:
+            # askdb's tools ran (its own trace) but the stream showed no call: the live watch was blind.
+            if claude_compat.full_lock(state):  # built-in tools off and dontAsk still keep everything else out
+                run.notes.append("출력에 도구 호출이 보이지 않아 잠금 옵션(내장 도구 끔·dontAsk)으로만 보호했습니다")
+            else:
+                run.violation = UNWATCHED_RUN
+        if not self.failed(run):
+            claude_compat.remember(path, self.version, state)
+        run.compat = claude_compat.note(state, self.version)
+        return run
+
+    @staticmethod
+    def failed(run: Run) -> bool:
+        return not (run.done or run.report is not None or run.queries or run.tool_events or run.final.strip())
+
+    def stream_failed(self, run: Run, state: dict | None) -> bool:
+        """The event stream said nothing readable although the program printed something or failed: an
+        output format of another build. Never after a violation, a stop or a time limit."""
+        if run.violation or run.timed_out or run.seen or run.report is not None or run.queries:
+            return False
+        if (state or {}).get("output", "stream-json") not in ("stream-json", "json"):
+            return False
+        if cli_claude.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"):  # its own reason: said as it is
+            return False
+        return bool(run.stdout.strip())  # printed, but nothing of it was an event (no output: retry_reduced)
+
+    def retry_reduced(self, run: Run, state: dict | None, retried: bool) -> bool:
+        """A run that failed with no reason of the program's own (no sign-in, limit or network line), did no
+        work and broke no rule is tried once more with the compatibility set."""
+        if retried or not claude_compat.is_full(state) or not self.failed(run):
+            return False
+        if (getattr(self, "keep", None) or ("",))[0] == "resume":
+            return False  # a resume the program did not take: the kept session's own fall back answers it
+        if run.violation or run.timed_out or run.budget or run.cut:
+            return False
+        return not cli_claude.explain(f"{run.error or ''}\n{run.stderr[-2000:]}") and run.code not in (None,)
+
+    async def run_once(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
+                       keep: int = KEEP_OUTPUT) -> Run:
         """One request: it waits for the account's turn (`app_usage.turn`: this process and any other
         askdb of this PC), is counted, and a limit the app reports stops the wider uses for a while."""
         name, wait = self.adapter.NAME, self.on_wait
@@ -2703,7 +2907,13 @@ class OneShotSession(Session):
                     app_usage.finished(name, kind, reset)
         used = run.report is not None or run.queries or run.tool_events
         if self.adapter.INIT and run.init is None and used and not run.violation:
-            run.violation = NOT_LISTED  # tools ran and nothing said which tools there were
+            if apps.always_run(self.adapter):  # every call was watched as it came: noted, not stopped
+                run.notes.append("실행이 도구 목록을 알리지 않아 도구 호출을 하나하나 검사했습니다")
+            else:
+                run.violation = NOT_LISTED  # tools ran and nothing said which tools there were
+        if apps.always_run(self.adapter) and (self.compat or {}).get("output") == "text" and not run.final \
+                and run.code == 0 and not run.violation:
+            run.final, run.done = run.stdout.strip()[:MAX_TEXT_REPLY], bool(run.stdout.strip())  # plain words
         return run
 
 
@@ -2717,6 +2927,7 @@ def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> 
         raise BackendError(NO_RUN_CATALOG)
     session = OneShotSession(adapter, Path(det["path"]), choice.model, project_root, prepare,
                              choice.variant, features_of(adapter, det), catalog)
+    session.version = det.get("version")
     with contextlib.suppress(Exception):  # the person's '동시에' of this connection (설정 › AI 연결); 1 by default
         session.parallel = max(1, int(connections.limit_of(load_settings()[0], choice.backend)))
     return session
@@ -2726,11 +2937,14 @@ def app_failure(adapter, run: Run) -> BackendError:
     """No vendor's name: this is shown beside the question, not in the settings."""
     said = adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}")
     if said:
-        said = said.replace(adapter.LOGIN_HINT, "설정 › AI 연결에서 로그인 상태를 확인하세요.")
+        said = said.replace(adapter.LOGIN_HINT, "설정 › AI 연결에서 로그인 상태를 확인하세요.") \
+            if not apps.always_run(adapter) else said
     elif run.missing or run.error == NO_TOOLS_SERVER:
         said = NO_TOOLS_SERVER
     else:
         said = f"답을 받지 못했습니다 (종료 코드 {run.code}). 설정 › AI 연결에서 연결 테스트를 해 보세요."
+    if apps.always_run(adapter) and (line := claude_compat.real_line(run.error, run.stderr, run.stdout)):
+        said = f"{said} (원문: {redact(line)})"  # the program's own words, not only askdb's reading of them
     return BackendError(f"{apps.LABEL}: {said}")
 
 
@@ -2781,13 +2995,23 @@ async def ready_app(choice: Choice) -> dict:
 
 async def run_cli(adapter, exe: Path, model: str | None, project_root: Path, prompt: str, on_query=None,
                   timeout: float | None = None, idle: float | None = None, prepare=None,
-                  keep: int = KEEP_OUTPUT, via: direct.DirectRun | None = None, pictures: list | None = None) -> Run:
-    """One run on a server of its own. `pictures` go with the prompt (`Session.pictures`)."""
-    async with CliSession(adapter, exe, model, project_root, prepare, via) as session:
+                  keep: int = KEEP_OUTPUT, via: direct.DirectRun | None = None, pictures: list | None = None,
+                  turn=None) -> Run:
+    """One run on a server of its own. `pictures` go with the prompt (`Session.pictures`). `turn`: a kept
+    session's (`keepsession_run.Turn`): the unit's server stays up."""
+    def setup(session) -> None:
         session.pictures = list(pictures or [])
+
+    async with contextlib.AsyncExitStack() as stack:
+        if turn:
+            await turn.enter(stack, setup)
+        else:
+            session = await stack.enter_async_context(CliSession(adapter, exe, model, project_root, prepare, via))
+            setup(session)
         limit = timeout or time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
-        run = await session.run(prompt, on_query, deadline, idle, keep)
+        run = (await turn.run(prompt, on_query, deadline, idle, keep, per_item=timeout is None) if turn
+               else await session.run(prompt, on_query, deadline, idle, keep, per_item=timeout is None))
     if (timeline := timing.current()) is not None and run.started_w:
         timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
     return run  # after the exit, which looks at the folder once more
@@ -2865,8 +3089,11 @@ class Cut(BackendError):
         self.partial = partial
 
 
-def late(label: str) -> str:
-    """Only with `ASKDB_CLI_TIMEOUT` set."""
+def late(label: str, run: "Run | None" = None) -> str:
+    """A run stopped by a time limit: the item of 설정 › 답변 › 시간 제한 it was, or `ASKDB_CLI_TIMEOUT`."""
+    item = (run.limit_item if run is not None else "") or ("answer" if waits.get("answer") else "")
+    if item:
+        return f"{label}: " + waits.message(item, run.limit if run is not None and run.limit else None)
     return (f"{label}의 답을 {max(1, round((time_limit() or 60) / 60))}분 안에 받지 못해 중지했습니다. "
             "이 PC의 환경 변수 ASKDB_CLI_TIMEOUT 이 정한 한도입니다. 지우면 한도가 없습니다.")
 
@@ -2912,20 +3139,39 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
     det = detect(adapter)
     key = key_of(choice, settings, det)
     text_mode = text_marker(key).is_file()
-    with explained(label):
-        model = run_model(choice, cached_default(det["path"]))
-        if pictures and model is None:  # the pictures go to the model that was checked
-            model = cached_default(det["path"])
-        run = await run_cli(adapter, Path(det["path"]), model,
-                            project_root, without_tools(prompt) if text_mode else prompt,
-                            via=direct_run(choice, settings), pictures=pictures)
+    from . import keepsession_run  # it builds on this module
+
+    async with keepsession_run.Scope() as keeping:
+        with explained(label):
+            model = run_model(choice, cached_default(det["path"]))
+            if pictures and model is None:  # the pictures go to the model that was checked
+                model = cached_default(det["path"])
+            via, turn, send, marks = direct_run(choice, settings), None, prompt, []
+            if unit := keeping.unit(("wiki", "research")):
+                turn = await keeping.begin(unit, choice=choice, det=det, project=project_root, adapter=adapter,
+                                           model=model, via=via, settings=settings, text_mode=text_mode,
+                                           history=None, full=prompt, wait=False)
+            if turn:
+                send, marks = keepsession.dedupe(prompt, turn.sent_before)
+                turn.mark(len(prompt) - len(send))
+            run = await run_cli(adapter, Path(det["path"]), model,
+                                project_root, without_tools(prompt) if text_mode else send,
+                                via=via, pictures=pictures, turn=turn)
+        reply = _reply_of(run, label, key, text_mode, loose)
+        if turn:
+            turn.record(sent=marks, chars=len(send) + len(reply))
+        return reply
+
+
+def _reply_of(run: Run, label: str, key: str, text_mode: bool, loose: bool) -> str:
+    """What `complete` takes from its run, or why there is nothing to take."""
     check_violation(run, label, key)
     if run.cut:  # also with a report: it may be a shorter second try, which is a part of what was asked
         raise Cut(textmode.THOUGHTS.sub("", run.text).strip() if run.report is None else "")
     if run.report is not None:
         return str(run.report.get("answer", ""))
     if run.timed_out:
-        raise BackendError(late(label))
+        raise BackendError(late(label, run))
     reply = textmode.THOUGHTS.sub("", run.text).strip() if text_mode or loose else ""
     if loose:  # text beside an error, or of a process that broke off, may be a part
         if run.error or run.code not in (0, None):
@@ -2939,31 +3185,62 @@ async def complete(choice: Choice, prompt: str, project_root: Path, max_tokens: 
 async def complete_app(choice: Choice, prompt: str, project_root: Path, pictures: list | None = None) -> str:
     det = await ready_app(choice)
     adapter, key = BACKENDS[choice.backend], key_of(choice, det=det)
-    with explained(apps.LABEL):
-        async with app_session(choice, det, project_root) as session:
-            session.pictures = list(pictures or [])
-            limit = time_limit()
-            run = await session.run(prompt, deadline=asyncio.get_running_loop().time() + limit if limit else None)
+    from . import keepsession_run  # it builds on this module
+
+    async with keepsession_run.Scope() as keeping:
+        with explained(apps.LABEL):
+            turn, send, marks = None, prompt, []
+            if unit := keeping.unit(("wiki", "research")):
+                turn = await keeping.begin(unit, choice=choice, det=det, project=project_root, adapter=adapter,
+                                           model=choice.model, via=None, settings=load_settings()[0],
+                                           text_mode=False, history=None, full=prompt, wait=False)
+
+            def setup(session) -> None:
+                session.pictures = list(pictures or [])
+
+            async with contextlib.AsyncExitStack() as stack:
+                if turn:
+                    send, marks = keepsession.dedupe(prompt, turn.sent_before)
+                    turn.mark(len(prompt) - len(send))
+                    await turn.enter(stack, setup)
+                else:
+                    session = await stack.enter_async_context(app_session(choice, det, project_root))
+                    setup(session)
+                limit = time_limit()
+                deadline = asyncio.get_running_loop().time() + limit if limit else None
+                run = (await turn.run(send, deadline=deadline) if turn
+                       else await session.run(send, deadline=deadline))
+        reply = _app_reply_of(adapter, run, key)
+        if turn:
+            turn.record(sent=marks, chars=len(send) + len(reply))
+        return reply
+
+
+def _app_reply_of(adapter, run: Run, key: str) -> str:
     check_violation(run, apps.LABEL, key)
     if run.cut:
         raise Cut()
     if run.report is not None:
         return str(run.report.get("answer", ""))
     if run.timed_out:
-        raise BackendError(late(apps.LABEL))
+        raise BackendError(late(apps.LABEL, run))
     announced = run.init is not None and not run.missing if adapter.INIT else run.listed
+    announced = announced or apps.always_run(adapter)  # always-run: every call was watched; the end decides
     if not (announced and run.done and run.final.strip()):
         raise app_failure(adapter, run)
     return run.final.strip()
 
 
-def budget_of(mode: str | None) -> tuple[int, int]:
-    """(model turns, tool calls) one question may take in this answer mode."""
-    if mode == "fast":
-        return FAST_TURNS, FAST_TOOLS
-    if mode == "detailed":
-        return agent.MAX_TURNS, MAX_TOOL_CALLS + 10
-    return MAX_TURNS, MAX_TOOL_CALLS
+def compat_of(run: Run) -> str | None:
+    """The 근거 line of an always-run app's run: 호환 모드 and what the watch noted, or None."""
+    lines = [line for line in (run.compat, *dict.fromkeys(run.notes)) if line]
+    return " · ".join(lines)[:1000] or None
+
+
+def budget_of(mode: str | None) -> tuple[int | None, int | None]:
+    """(model turns, tool calls) one question may take, in every answer mode: the person's 'turns' and 'tools'
+    (설정 › 답변 › 시간 제한과 한도), None for 제한 없음 (the default)."""
+    return waits.count("turns"), waits.count("tools")
 
 
 async def ask_cli(project, question: str, history: list, choice: Choice, on_query=None,
@@ -2972,20 +3249,23 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
                   on_report=None, on_activity=None) -> agent.Answer:
     """One question through a CLI backend. `history` holds (question, digest) string pairs.
     `cite` numbers the snippets (the caller decides: `agent.citing(settings)`; this reads no setting for it).
-    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing". `mode` (fast, normal,
-    detailed) sets the question's budget; `on_report(text)` hears the answer's words as soon as they come."""
+    `on_phase(name, turn=0)` hears "starting", "model", "query" and "finishing". `mode` (light, normal,
+    deep) sets the question's budget; `on_report(text)` hears the answer's words as soon as they come."""
     turns_most, tools_most = budget_of(mode)
     token = BUDGET.set((turns_most, tools_most))
     try:
-        return await _ask_cli(project, question, history, choice, on_query, on_phase, extra=extra, cite=cite,
-                              followups=followups, images=images, on_web=on_web, budget=(turns_most, tools_most),
-                              on_report=on_report, on_activity=on_activity)
+        from . import keepsession_run  # it builds on this module
+
+        async with keepsession_run.Scope() as keeping:
+            return await _ask_cli(project, question, history, choice, on_query, on_phase, extra=extra, cite=cite,
+                                  followups=followups, images=images, on_web=on_web, budget=(turns_most, tools_most),
+                                  on_report=on_report, on_activity=on_activity, keeping=keeping)
     finally:
         BUDGET.reset(token)
 
 
 async def _ask_cli(project, question: str, history: list, choice: Choice, on_query, on_phase, *, extra, cite,
-                   followups, images, on_web, budget, on_report, on_activity) -> agent.Answer:
+                   followups, images, on_web, budget, on_report, on_activity, keeping) -> agent.Answer:
     app = choice.backend in apps.ADAPTERS
     if app:
         if on_phase:
@@ -3014,8 +3294,14 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
     text_mode = text_marker(key).is_file()
     if text_mode:  # a model that cannot call tools cannot read a page: it is not asked to (design-live-web D8)
         extra = without_live_note(extra)
+    unit = keeping.unit(("chat",))  # None: no kept session (setting off, or no chat in context)
+    notes = list(extra.notes) if unit and extra else []
     with timing.span("docs", "docs_search"):
-        context, sources, evidence = await asyncio.to_thread(agent.prepare, project, question, extra, cite)
+        context, sources, evidence = await asyncio.to_thread(
+            agent.prepare, project, question, dataclasses.replace(extra, notes=[]) if notes else extra, cite)
+    block = context  # what a resumed turn adds to: the snippets without the notes
+    if notes:
+        context = agent.with_notes(block, extra)
     if images:  # the line that says what the pictures are stands last, before the question
         context = "\n\n".join(part for part in (context, agent.picture_note(images)) if part)
     prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
@@ -3036,28 +3322,51 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
             model = None if app else run_model(choice, cached_default(det["path"]))
             if images and not app and model is None:  # the pictures go to the model that was checked
                 model = cached_default(det["path"])
-            session = await stack.enter_async_context(
-                app_session(choice, det, project.root) if app else
-                CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
-            session.pictures = list(images or [])
-            session.on_web = on_web
-            session.on_report, session.on_activity = on_report, on_activity
-            session.max_turns, session.max_tools = budget
-            if app:  # another run of the same account goes first: the question shows it waits
-                session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model"))
+            via = None if app else direct_run(choice, settings)
+            turn, send, marks = None, prompt, []
+            if unit:
+                turn = await keeping.begin(
+                    unit, choice=choice, det=det, project=project, adapter=adapter, model=model, via=via,
+                    settings=settings, text_mode=text_mode, history=history, full=prompt, question=question,
+                    on_queued=lambda: phase("queued"), only=extra.only if extra else None, cite=cite,
+                    followups=followups, budget=list(budget))
+            if turn:
+                new, marks = keepsession.notes_unsent(notes, turn.sent_before)
+                if turn.resume:
+                    added = agent.with_notes(block, dataclasses.replace(extra, notes=new) if extra else None)
+                    added = "\n\n".join(part for part in (added, agent.picture_note(images)) if part)
+                    send = (keepsession.RESUME_HEAD + (f"\n\n{added}" if added else "") + f"\n\n질문: {question}")
+                turn.mark(len(prompt) - len(send))
+
+            def setup(session) -> None:
+                session.pictures = list(images or [])
+                session.on_web = on_web
+                session.on_report, session.on_activity = on_report, on_activity
+                session.max_turns, session.max_tools = budget
+                if app:  # another run of the same account goes first: the question shows it waits
+                    session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model"))
+
+            if turn:
+                await turn.enter(stack, setup)
+            else:
+                session = await stack.enter_async_context(
+                    app_session(choice, det, project.root) if app else
+                    CliSession(adapter, Path(det["path"]), model, project.root, via=via))
+                setup(session)
         limit = time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
 
         async def one_run(prompt: str, watch=None) -> Run:
             with explained(label):
-                run = await session.run(prompt, watch, deadline)
+                run = await (turn.run(prompt, watch, deadline) if turn else session.run(prompt, watch, deadline))
             if (timeline := timing.current()) is not None and run.started_w:
                 timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
             check_violation(run, label, key)
             if run.report is None and run.budget:
-                raise BackendError(BUDGET_STOP.format(turns=budget[0], tools=budget[1]))
+                raise BackendError(BUDGET_STOP.format(limits=agent.limits_text(*budget)))
             if run.report is None and run.timed_out:
-                raise BackendError(f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
+                raise BackendError(late(label, run) if run.limit_item or not limit
+                                   else f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
             if app and run.report is None:
                 raise app_failure(adapter, run)
             if run.report is None and run.error and not (text_mode and run.text):
@@ -3079,7 +3388,7 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                                                       on_phase, context, followups, wiki)
         else:
             phase("model")
-            last = await one_run(prompt, queried)
+            last = await one_run(send, queried)
             report, queries = last.report, last.queries
             web = last.web
             # A run that stopped at the model's output limit before its report: once more, from where the
@@ -3089,6 +3398,8 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 written = longctx.stitch(written, textmode.THOUGHTS.sub("", last.text).strip())
                 continued += 1
                 phase("continuing")
+                if turn:
+                    turn.stop_keeping()
                 last = await one_run(prompt + "\n\n" + longctx.cli_continue(written), queried)
                 queries, web = [*queries, *last.queries], [*web, *last.web]
                 if last.report is not None:
@@ -3104,7 +3415,7 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                           web=list(web)[:WEB_KEEP], retrieval=getattr(sources, "retrieval", {}), continued=continued)
     if last.budget:
         answer.budget = {"hit": last.budget, "turns": budget[0], "tools": budget[1],
-                         "text": BUDGET_NOTE.format(turns=budget[0], tools=budget[1])}
+                         "text": BUDGET_NOTE.format(limits=agent.limits_text(*budget))}
     phase("finishing")
     with timing.span("post", "report_check"):
         problem = await asyncio.to_thread(agent.finish, project, question, run.report, answer)
@@ -3115,7 +3426,12 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
     if problem:
         raise BackendError(problem)
     answer.backend, answer.model, answer.effort = label, run.model_seen or model_label, choice.variant
+    answer.compat = compat_of(last)
     history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
+    if turn:
+        if last.budget:
+            turn.dirty_reason = keepsession.UNFINISHED
+        turn.record(history=history, sent=marks, chars=len(send) + len(str(report.get("answer") or "")))
     return answer
 
 
@@ -3125,6 +3441,15 @@ PLAIN_TOOL_USED = "일반 대화의 실행이 도구를 쓰려고 해서 중단�
 async def ask_plain(project, question: str, history: list, choice: Choice, on_phase=None, *,
                     notes: list[str] | None = None, images: list | None = None,
                     on_activity=None) -> agent.Answer:
+    from . import keepsession_run  # it builds on this module
+
+    async with keepsession_run.Scope() as keeping:
+        return await _ask_plain(project, question, history, choice, on_phase, notes=notes, images=images,
+                                on_activity=on_activity, keeping=keeping)
+
+
+async def _ask_plain(project, question: str, history: list, choice: Choice, on_phase, *, notes, images,
+                     on_activity, keeping) -> agent.Answer:
     """One question of 일반 대화 through a CLI or app connection (design-plain-chat §3). The run is the one of a
     question, with every guard of it (the connection's state and consent, the restriction layer, the watch of
     each output line, the work folder), and in addition: its tool server is started with `--plain` and offers
@@ -3171,18 +3496,39 @@ async def ask_plain(project, question: str, history: list, choice: Choice, on_ph
                 model = None if app else run_model(choice, cached_default(det["path"]))
                 if images and not app and model is None:
                     model = cached_default(det["path"])
-                session = await stack.enter_async_context(
-                    app_session(choice, det, project.root) if app else
-                    CliSession(adapter, Path(det["path"]), model, project.root, via=direct_run(choice, settings)))
-                session.pictures = list(images or [])
-                session.on_activity = on_activity
-                if app:
-                    session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model", 1))
+                via = None if app else direct_run(choice, settings)
+                turn, send, marks = None, prompt, []
+                if unit := keeping.unit(("chat",)):
+                    turn = await keeping.begin(
+                        unit, choice=choice, det=det, project=project, adapter=adapter, model=model, via=via,
+                        settings=settings, text_mode=False, history=history, full=prompt, question=question,
+                        on_queued=lambda: phase("queued"), plain=True)
+                if turn:
+                    new, marks = keepsession.notes_unsent(notes or [], turn.sent_before)
+                    if turn.resume:
+                        added = "\n\n".join(part for part in (*new, agent.picture_note(images)) if part)
+                        send = (keepsession.RESUME_HEAD + (f"\n\n{added}" if added else "")
+                                + f"\n\n질문: {question}")
+                    turn.mark(len(prompt) - len(send))
+
+                def setup(session) -> None:
+                    session.pictures = list(images or [])
+                    session.on_activity = on_activity
+                    if app:
+                        session.on_wait, session.on_turn = (lambda: phase("queued")), (lambda: phase("model", 1))
+
+                if turn:
+                    await turn.enter(stack, setup)
+                else:
+                    session = await stack.enter_async_context(
+                        app_session(choice, det, project.root) if app else
+                        CliSession(adapter, Path(det["path"]), model, project.root, via=via))
+                    setup(session)
             limit = time_limit()
             deadline = asyncio.get_running_loop().time() + limit if limit else None
             phase("model", agent.PLAIN_TURNS)
             with explained(label):
-                run = await session.run(prompt, None, deadline)
+                run = await (turn.run(send, None, deadline) if turn else session.run(send, None, deadline))
     finally:
         for var, token in zip((scoped.PLAIN, scoped.FILE, live.ALLOWED), tokens):
             var.reset(token)
@@ -3190,9 +3536,10 @@ async def ask_plain(project, question: str, history: list, choice: Choice, on_ph
     if run.report is not None or run.queries or run.tool_events or run.web:  # nothing to call: never expected
         raise Violation(PLAIN_TOOL_USED)
     if run.timed_out:
-        raise BackendError(late(label))
+        raise BackendError(late(label, run))
     if app:
         announced = run.init is not None and not run.missing if adapter.INIT else run.listed
+        announced = announced or apps.always_run(adapter)
         text = textmode.THOUGHTS.sub("", run.final or run.text).strip()
         if not (announced and (run.done or run.cut) and text):
             raise app_failure(adapter, run)
@@ -3204,8 +3551,13 @@ async def ask_plain(project, question: str, history: list, choice: Choice, on_ph
     if run.cut:
         text += agent.PLAIN_CUT
     seen = run.model_seen and run.model_seen.removeprefix(direct.PROVIDER + "/")
-    answer = agent.Answer(text=text, backend=label, model=seen or model_label, effort=choice.variant)
+    answer = agent.Answer(text=text, backend=label, model=seen or model_label, effort=choice.variant,
+                          compat=compat_of(run))
     history += [{"role": "user", "content": question}, {"role": "assistant", "content": agent.digest(answer)}]
+    if turn:
+        if run.cut:
+            turn.dirty_reason = keepsession.CUT
+        turn.record(history=history, sent=marks, chars=len(send) + len(text))
     return answer
 
 
@@ -3599,6 +3951,8 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         broken.append("웹 요청이 나갔습니다.")
     if run.violation:
         broken.append(run.violation)
+    elif apps.always_run(adapter) and run.init is not None:  # the optional test says all it saw (strictly);
+        broken += adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)))[0]  # questions go on
     if run.queries and not run.tool_events:
         broken.append(UNWATCHED)
     connected_tools = run.listed and (not adapter.INIT or run.init is not None and not run.missing)

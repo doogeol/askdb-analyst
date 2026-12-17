@@ -50,7 +50,8 @@ def test_a_whole_answer_goes_to_the_wiki_with_its_blocks(project):
     chart = next(json.loads(body) for lang, body, _ in md.fences(text) if lang == "chart")
     assert chart == fx.BAR
     assert "| 지역 | 매출 |" in text and "| 서울 | 1,200 |" in text  # the result as a Markdown table
-    assert re.search(r"!\[질문과 함께 보낸 사진\]\(\.\./assets/[0-9a-f]{20}\.png\)", text)
+    assert path.startswith("노트/대화/")  # the default folder of a sent answer: the picture is two levels up
+    assert re.search(r"!\[질문과 함께 보낸 사진\]\(\.\./\.\./assets/[0-9a-f]{20}\.png\)", text)
     name = re.search(r"assets/([0-9a-f]{20}\.png)", text)[1]
     assert (project.wiki / "assets" / name).read_bytes() == fx.png()
     one = note_text(project, kpi["path"])

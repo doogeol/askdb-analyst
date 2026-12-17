@@ -101,6 +101,14 @@ class Control:
             return {"error": "unavailable", "message": "askdb가 응답하지 않습니다."}
 
 
+def local_child(control) -> bool:
+    """Whether this server is this PC's own: `askdb web` (no control), or the desktop app's child
+    (`Stdio`) on a loopback TCP port, which behaves like `askdb web`. Not the daemon that serves another
+    PC (`remote`) nor a tunnel's Unix socket (`socket_path`): a link or an address made there would name
+    the server's PC, not the one the person sits at."""
+    return control is None or not (getattr(control, "remote", None) or getattr(control, "socket_path", None))
+
+
 def encode(message: dict) -> str:
     return json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n"
 

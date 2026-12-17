@@ -21,7 +21,7 @@ import re
 MODES = ("none", "custom")
 DEFAULTS = {"mode": "none", "answer_chars": 0, "history_turns": 0}
 MAX_ANSWER_CHARS, MAX_HISTORY_TURNS, MAX_WINDOW = 50_000_000, 100_000, 100_000_000
-MAX_CONTINUATIONS = 3  # automatic "이어서 쓰기" of one answer
+MAX_CONTINUATIONS = 6  # automatic "이어서 쓰기" of one answer
 KEEP_RECENT = 4  # exchanges kept word for word when the older ones are summarised
 FIT = 0.85  # share of a known window that the conversation and the question may fill before summarising
 PART_CHARS = 150_000  # older exchanges are summarised in parts of at most this many characters (window unknown)

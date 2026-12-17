@@ -698,7 +698,7 @@ class _Marks:
         return "".join(out)
 
     def blocks(self, found: list[dict], zone: str = PROSE) -> str:
-        from . import diagram_svg  # it imports diagram, which needs nothing of this module
+        from . import diagram_svg, schedule_svg  # they import diagram and schedule, which need nothing of this module
 
         out = []
         for block in found:
@@ -706,6 +706,9 @@ class _Marks:
             if kind == "code" and block.get("lang") in diagram_svg.LANGS:
                 self.drawn += 1
                 out.append(diagram_svg.figure_html(block["lang"], block["text"], self.drawn)[0])
+                continue
+            if kind == "code" and block.get("lang") in schedule_svg.LANGS:  # no clock here: no 오늘 line
+                out.append(schedule_svg.figure_html(block["lang"], block["text"], None)[0])
                 continue
             if kind == "heading":
                 out.append(f"<h{block['level']}>{self.inline(block['text'], PLAIN)}</h{block['level']}>")

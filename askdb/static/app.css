@@ -243,7 +243,7 @@ details[open]>summary>.icon.chev{rotate:0deg}
 /* --- table (4.5): no card in an answer, a .card wrapper elsewhere --------------------------- */
 .tablecap{font:700 13px/20px var(--font);color:var(--ink);padding-bottom:var(--sp-2)}
 .tablewrap{overflow:auto;max-height:420px;scrollbar-gutter:stable}
-.tablewrap:focus-visible{outline-offset:-2px}
+.tablewrap:focus-visible,[data-keyscroll]:focus-visible{outline-offset:-2px}
 .tablecard.card{overflow:hidden}
 .tablecard table{border-collapse:separate;border-spacing:0;width:100%;font:var(--f-ui);font-variant-numeric:tabular-nums}
 .tablecard th{position:sticky;top:0;z-index:var(--z-sticky);height:var(--cell);background:var(--bg);color:var(--ink2);font:var(--f-cap);text-align:left;white-space:nowrap;padding:0 var(--sp-3);border-bottom:1px solid var(--line-btn)}
@@ -451,7 +451,7 @@ body.solo,[data-mode] body.solo{display:grid;grid-template-columns:minmax(0,1fr)
 .solo-card p{color:var(--ink2)}
 
 /* Reduced motion (2.8): no transition, no enter animation, no pulse, no slide; only the two spinners keep turning (the cue of work). */
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.spin{animation:spin .8s linear infinite!important}.ex-spin{animation:ex-spin .8s linear infinite!important}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.spin{animation:spin .8s linear infinite!important}}
 /* Forced colours (9.2): fills collapse, so every state drawn by a fill gets a shape. Rules of the other sheets sit beside theirs;
    these are the shared ones. No information lives in box-shadow. */
 @media (forced-colors:active){

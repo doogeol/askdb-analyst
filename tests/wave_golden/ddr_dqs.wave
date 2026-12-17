@@ -1,0 +1,11 @@
+제목: DDR 읽기 버스트 (DQS 와 DQ)
+tick: 2ns
+head: tick 0
+config: hscale 2
+[DDR]
+CK:  p{12}
+DQS: z.0.p{4}0z..
+DQ:  z{9}34563456z{7} period=0.5 | D0 D1 D2 D3 D4 D5 D6 D7
+DQw: z{9}78937893z{7} period=0.5 phase=-0.25 | W0 W1 W2 W3 W4 W5 W6 W7
+[/]
+span: 2-4 @DQS 프리앰블

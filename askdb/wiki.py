@@ -873,7 +873,10 @@ def detail(project: Project, folder: str, name: str | None = None) -> dict:
     return {**summary(page, pending, wiki_due.options(project)["review_days"]), "sha": sha(page.raw),
             "text": redact(page.raw.decode("utf-8", "replace"), keep_lines=True)[0],
             "sources": [{key: item[key] for key in ("source", "path", "lines")} for item in page.sources],
-            "proposed": pending[page.rel].get("block") if stale else None}
+            "proposed": pending[page.rel].get("block") if stale else None,
+            # 위키에 보내기 (wiki_send): the conversation the note was made from, for the head's way back
+            "from_chat": page.meta["from_chat"] if isinstance(page.meta.get("from_chat"), str)
+            and re.fullmatch(r"c[0-9a-f]{10}", page.meta["from_chat"]) else None}
 
 
 def word_list(values, most: int, size: int, tags: bool = False) -> list[str]:

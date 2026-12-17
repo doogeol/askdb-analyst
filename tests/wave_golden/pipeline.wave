@@ -1,0 +1,15 @@
+제목: 5단 파이프라인
+head: tick 1
+clk: p{9}
+[단계]
+IF:  3456xxxxx | I1 I2 I3 I4
+ID:  x3456xxxx | I1 I2 I3 I4
+EX:  xx3456xxx | I1 I2 I3 I4
+MEM: xxx3456xx | I1 I2 I3 I4
+WB:  xxxx3456x | I1 I2 I3 I4
+[/]
+---
+[제어]
+stall: 0...1.0..
+flush: 0.....1.0
+[/]

@@ -1,0 +1,17 @@
+// WaveDrom 튜토리얼 모양(느슨한 JSON)
+{ signal: [
+  { name: 'clk',         wave: 'p.....|...' },
+  { name: 'Data',        wave: 'x.345x|=.x', data: ['head', 'body', 'tail', 'data'] },
+  { name: 'Request',     wave: '0.1..0|1.0', node: '..a..b' },
+  {},
+  { name: 'Acknowledge', wave: '1.....|01.' },
+  ['버스',
+    { name: 'addr', wave: 'x=.=x.....', data: 'A0 A1' },
+    { name: 'we',   wave: '0.1.0.....' },
+  ],
+  ],
+  edge: ['a~>b 응답'],
+  head: { text: 'WaveDrom 형식', tick: 0 },
+  foot: { text: '느슨한 JSON 도 읽습니다', tock: 0 },
+  config: { hscale: 1 },
+}

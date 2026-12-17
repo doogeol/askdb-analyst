@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-from . import codecolor, diagram_svg, faithful, keywords, md, wiki, wiki_assets, wiki_limits, wiki_links
+from . import codecolor, diagram_svg, faithful, keywords, layout_qa, md, wiki, wiki_assets, wiki_limits, wiki_links
 from .config import Project
 from .ingest import redact
 
@@ -47,7 +47,7 @@ UNEXPECTED = "예상하지 못한 내용이 있어 공유 파일을 만들지 �
 TAGS = frozenset("h1 h2 h3 h4 h5 h6 p br strong em del code pre blockquote ul ol li hr table thead tbody tr th td "
                  "div span mark a img".split()) | diagram_svg.SVG_TAGS | diagram_svg.HTML_TAGS  # and a drawn diagram
 ATTRIBUTES = {"a": {"href", "rel"}, "img": {"src", "alt", "width"}, "ol": {"start"}}  # and `class`, anywhere
-CLASSES = frozenset({"meta", "foot", "scroll", "head", "left", "gone", "r", "c",
+CLASSES = frozenset({"meta", "foot", "scroll", "scroll wide", "any", "head", "left", "gone", "r", "c",
                      *(f"t-{c}" for c in "kscnftav"), "codenote",
                      *(f"callout {kind}" for kind in CALLOUTS),
                      *(f"kw kw-{kind}" for kind in keywords.KINDS)})
@@ -98,7 +98,9 @@ blockquote>:last-child,.callout>:last-child{margin-bottom:0}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;min-width:100%}
 th,td{border:1px solid var(--line);padding:.35rem .6rem;text-align:left;vertical-align:top;min-width:4.5em;overflow-wrap:break-word}
-th{background:var(--sub)}
+th{background:var(--sub);white-space:normal;word-break:keep-all}
+.any{overflow-wrap:anywhere;min-width:12ch}
+.wide::after{content:"옆으로 밀어 더 보기";display:block;position:sticky;left:0;font-size:.85rem;color:var(--soft)}
 .r{text-align:right}
 .c{text-align:center}
 mark{background:var(--mark);color:inherit}
@@ -106,7 +108,7 @@ hr{border:0;border-top:1px solid var(--line);margin:1.5em 0}
 .meta,.foot,.gone,.left{color:var(--soft);font-size:.9rem}
 .meta{margin-top:-.4em}
 .foot{border-top:1px solid var(--line);padding-top:.8rem;margin-top:2.5rem}
-@media print{body{max-width:none;padding:0}.scroll,pre{overflow:visible}pre code{white-space:pre-wrap;overflow-wrap:anywhere}tr,img{break-inside:avoid}}
+@media print{body{max-width:none;padding:0}.wide::after{display:none}.scroll,pre{overflow:visible}pre code{white-space:pre-wrap;overflow-wrap:anywhere}tr,img{break-inside:avoid}}
 """ + codecolor.CSS + keywords.CSS + diagram_svg.page_css() + "\n"
 
 
@@ -213,7 +215,7 @@ class _Draw:
         self.sizes: list[tuple[int, str, str]] = []  # (bytes, name, alt)
         self.embedded = 0  # characters of picture data written, every appearance counted
         self.counts = dict.fromkeys(("masks", "tables", "page_links", "documents", "outside", "retired",
-                                     "missing", "exif", "diagrams", "diagrams_failed"), 0)
+                                     "missing", "exif", "diagrams", "diagrams_failed", "diagrams_fixed", "diagrams_unfixed"), 0)
 
     def masked(self, text: str) -> str:
         """The text once more through `redact`, now that the Markdown marks are gone: a secret
@@ -353,12 +355,18 @@ class _Draw:
             classes.append({"right": ' class="r"', "center": ' class="c"'}.get(align, ""))
 
         cell = md.PLAIN if zone == md.PLAIN else md.MODEL
+        found = layout_qa.table_scan([md.plain(c) for c in block["head"]],
+                                     [[md.plain(c) for c in cells] for cells in block["rows"]])
+        for column in found["tokens"]:   # a long address or code in a column: it may break anywhere
+            if column < len(classes) and not classes[column]:
+                classes[column] = ' class="any"'
 
         def row(tag: str, cells: list[str], where: str) -> str:
-            return "<tr>" + "".join(f"<{tag}{classes[n]}>{self.zoned(where, c)}</{tag}>"
+            return "<tr>" + "".join(f"<{tag}{classes[n]}>{layout_qa.bind_arrows(self.zoned(where, c))}</{tag}>"
                                     for n, c in enumerate(cells)) + "</tr>"
 
-        return ('<div class="scroll"><table><thead>' + row("th", block["head"], md.PLAIN) + "</thead><tbody>"
+        wide = " wide" if found["wide"] else ""
+        return (f'<div class="scroll{wide}"><table><thead>' + row("th", block["head"], md.PLAIN) + "</thead><tbody>"
                 + "".join(row("td", cells, cell) for cells in block["rows"]) + "</tbody></table></div>")
 
     def quote(self, block: dict, zone: str = md.PROSE) -> str:
@@ -396,9 +404,10 @@ class _Draw:
                     drawn := self.view.fence(block.get("lang", ""), self.masked(block["text"]))) is not None:
                 out.append(drawn)  # a web app, a chart, a diagram, an SVG or a KPI, as the chat shows it
             elif kind == "code" and block.get("lang") in diagram_svg.LANGS:  # drawn, its source under it
-                figure, drawn = diagram_svg.figure_html(
+                figure, drawn, qa = diagram_svg.figure_parts(
                     block["lang"], self.masked(block["text"]), self.counts["diagrams"] + self.counts["diagrams_failed"] + 1)
                 self.counts["diagrams" if drawn else "diagrams_failed"] += 1
+                diagram_svg.tally_qa(self.counts, qa)
                 out.append(figure)
             elif kind == "code":  # every other fence, html and slides too, is shown as its text
                 text = self.masked(block["text"])
@@ -485,6 +494,10 @@ def check(body: str) -> None:
     parser.close()
 
 
+FROM_PEER = ("다른 PC에서 구독한 내용을 담은 문서라 공유 링크를 만들 수 없습니다. 문서 앞부분의 from_peer 표시를 "
+             "지우면 만들 수 있습니다.")
+
+
 # --- the file -------------------------------------------------------------------------------------
 
 def _retired(project: Project) -> set[str]:
@@ -561,10 +574,14 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
     chat's sandbox (`apps`; never with rows) or, for a PDF, as the picture `shots` holds for it.
     `keywords_mode` ("off" | "model" | "auto", keywords.MODES): which keyword marks the file draws, as the screen does."""
     view = faithful.View(apps=bool(apps), shots=shots)
+    if today:
+        view.today = today  # a schedule's 오늘 line is the export's date
     with wiki.lock(project):  # no save and no erase while the page and its pictures are read
         page = wiki.find(project, rel)
         if page.big:
             raise ShareError(TOO_BIG_PAGE, 413, "too_large")
+        if page.meta.get("from_peer"):  # another PC's content does not flow on (design agent §8.2)
+            raise ShareError(FROM_PEER)
         draw = _Draw(project, page.rel, _retired(project), {"mode": keywords_mode}, view)
         written = _body(page)
         body = redact(written, keep_lines=True)[0]
@@ -608,6 +625,8 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
               "evidence_in": bool(cut) and evidence, "title": title,
               "diagrams": draw.counts["diagrams"] + counts["diagrams"],
               "diagrams_failed": draw.counts["diagrams_failed"] + counts["diagrams_failed"],
+              "diagrams_fixed": draw.counts["diagrams_fixed"] + counts["diagrams_fixed"],
+              "diagrams_unfixed": draw.counts["diagrams_unfixed"] + counts["diagrams_unfixed"],
               "charts": counts["charts"], "svgs": counts["svgs"], "svgs_failed": counts["svgs_failed"],
               "kpis": counts["kpis"], "apps": counts["apps"], "apps_running": counts["apps_running"],
               "apps_shot": counts["apps_shot"], "apps_boxed": counts["apps_boxed"], "apps_on": bool(apps),

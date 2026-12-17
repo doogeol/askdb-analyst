@@ -83,22 +83,15 @@ def test_no_background_check_before_consent(claude):  # noqa: F811
     assert not backends._proving.get("running") and claude.runs() == []
 
 
-def test_a_failing_app_check_stops_use_until_overridden(claude, tmp_path):  # noqa: F811
+def test_a_failing_app_check_only_warns(claude, tmp_path):  # noqa: F811
     backends.update_settings({"backend": claude.name, "proof_skip": False})
     claude.consent()
     claude.mode("extra-tool")
     restart()
-    until_checked()
+    assert not backends._proving.get("running") and claude.runs() == []  # always-run: no background test
+    assert not claude.prove()["ok"]  # the test button is strict and says what it saw
     ai = restart()[2]
-    assert not ai["ready"] and ai["need"] == "proof_failed" and ai["proof"] == "failed"
-    assert ai["reason"].startswith("연결 확인에 실패했습니다: P") and "사용을 멈췄습니다" in ai["reason"]
-    with client(tmp_path) as c:
-        shown = send(c, "/api/settings/override", {"backend": claude.name, "on": True}).json()
-        assert shown["settings"]["proof_override"].keys() == {claude.name}
-        ai = c.get("/api/status").json()["ai"]
-        assert ai["ready"] and ai["overridden"] and ai["warning"]
-        send(c, "/api/settings/override", {"backend": claude.name, "on": False})
-        assert c.get("/api/status").json()["ai"]["need"] == "proof_failed"
+    assert ai["ready"] and ai["proof"] == "failed" and ai["warning"].startswith("연결 확인에 실패했습니다")
 
 
 def test_a_failing_opencode_check_only_warns(fake_cli):
@@ -244,7 +237,7 @@ def test_app_login_and_found_are_told_apart(claude, monkeypatch):  # noqa: F811
     assert claude.prove()["ok"]
     monkeypatch.setenv("FAKE_LOGIN", "none")
     ai = restart()[2]
-    assert ai["need"] == "login" and ai["reason"] == apps.LOGGED_OUT
+    assert ai["ready"] and ai["need"] is None  # always-run: the sign-in probe tells, the run decides
     monkeypatch.delenv("FAKE_LOGIN")
     claude.path.unlink()
     ai = restart()[2]

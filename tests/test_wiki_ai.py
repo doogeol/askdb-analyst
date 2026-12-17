@@ -468,15 +468,26 @@ def test_stopping_a_proposal_stops_the_process(fake_cli, monkeypatch, project):
         assert post(c, AI, request).status_code == 202
         pids = until(fake_cli.pids)
         assert post(c, AI + "/cancel").json() == {"cancelled": True}
-        done = c.get(AI).json()
+        done = shown(c)
         assert done["running"] is False and done["code"] == "stopped" and done["error"] == "중지했습니다."
     assert all(gone(pid) for pid in pids)
 
 
 # --- the routes --------------------------------------------------------------------------------
 
+EMPTY = {"running": False, "id": None, "stage": None, "started_at": None, "result": None, "error": None, "code": None,
+         "mode": None, "path": None, "title": None, "ask": None, "folder": None, "refs": None, "chats": None,
+         "scope": None, "progress": None}
+
+
+def shown(c):
+    """The newest wiki job as a window sees it (GET …/wiki/ai lists them all), with the forgotten ids."""
+    data = c.get(AI).json()
+    return {**(data["jobs"][-1] if data["jobs"] else EMPTY), "gone": data["gone"]}
+
+
 def finished(c):
-    return until(lambda: (d := c.get(AI).json())["running"] is False and d)
+    return until(lambda: (d := shown(c))["running"] is False and d)
 
 
 def test_web_job(project, model, monkeypatch):
@@ -485,10 +496,7 @@ def test_web_job(project, model, monkeypatch):
     wiki.write_index(project)
     model.hold = True
     with client(project.root.parent) as c:
-        assert c.get(AI).json() == {"running": False, "id": None, "stage": None, "started_at": None,
-                                    "result": None, "error": None, "code": None, "mode": None, "path": None,
-                                    "title": None, "ask": None, "folder": None, "gone": None,
-                                       "refs": None, "chats": None, "scope": None, "progress": None}
+        assert c.get(AI).json() == {"jobs": [], "gone": []}
         for bad in ({**request, "mode": "x"}, {**request, "ask": ""}, {**request, "ask": "가" * 2001},
                     {**request, "path": "index.md"}, {**request, "to": 10_000}):
             assert post(c, AI, bad).status_code == 400, bad
@@ -497,27 +505,27 @@ def test_web_job(project, model, monkeypatch):
             limited.setattr(wiki_limits, "limit", lambda: 1000)
             over = post(c, AI, {**request, "base": "가" * 200_000})
             assert over.status_code == 413 and over.json()["code"] == "too_large"
-        assert c.get(AI).json()["id"] is None
+        assert shown(c)["id"] is None
         started = post(c, AI, request)
         assert started.status_code == 202
         until(lambda: model.calls)
-        shown = c.get(AI).json()
-        assert shown["running"] and shown["stage"] == "model" and shown["id"] == started.json()["id"]
+        seen = shown(c)
+        assert seen["running"] and seen["stage"] == "model" and seen["id"] == started.json()["id"]
         busy = post(c, AI, request)
         assert busy.status_code == 409 and busy.json()["code"] == "busy"
         hub = c.app.state.hubs["shop"]
         assert hub.busy is None
         changed = c.put("/api/settings", json={"backend": "opencode"}, headers={"Origin": "http://127.0.0.1:8765"})
-        assert changed.status_code == 409 and changed.json()["error"] == "AI가 위키를 쓰는 중에는 바꿀 수 없습니다."
+        assert changed.status_code == 409 and changed.json()["error"] == "AI 작업이 끝나거나 중지한 뒤에 바꿀 수 있습니다."
         model.hold = False
         done = finished(c)
         assert done["result"]["summary"] == "고쳤습니다." and done["error"] is None
-        assert post(c, AI + "/cancel").json() == {"cancelled": False} and c.get(AI).json()["result"] is None
+        assert post(c, AI + "/cancel", {"id": done["id"]}).json() == {"cancelled": False} and shown(c)["result"] is None
         model.hold = True
         post(c, AI, request)
         until(lambda: len(model.calls) == 2)
         assert post(c, AI + "/cancel").json() == {"cancelled": True}
-        assert c.get(AI).json()["code"] == "stopped"
+        assert shown(c)["code"] == "stopped"
         model.hold = False
         model.reply = "불가: 안 됨"
         post(c, AI, request)
@@ -532,7 +540,7 @@ def test_a_build_waits_for_the_ai_and_shutdown_stops_it(project, model):
     from askdb import web_wiki
     hub = web.Hub()
     assert not web_wiki.answering(hub)
-    hub.assist = {"running": True}
+    hub.ai_jobs = {"x": {"id": "x", "kind": "wiki", "running": True}}
     assert web_wiki.answering(hub)
     rel = note(project)
     model.hold = True
@@ -540,7 +548,7 @@ def test_a_build_waits_for_the_ai_and_shutdown_stops_it(project, model):
         post(c, AI, requests(project, rel)[0])
         until(lambda: model.calls)
         hub = c.app.state.hubs["shop"]
-    assert hub.assist["running"] is False
+    assert not any(s["running"] for s in hub.ai_jobs.values())
 
 
 def test_a_waiting_job_is_queued(project, model, monkeypatch):
@@ -560,7 +568,7 @@ def test_a_waiting_job_is_queued(project, model, monkeypatch):
         cid = post(c, "/api/projects/shop/chats", {"type": "chat", "parent": None}).json()["node"]["id"]
         assert post(c, f"/api/projects/shop/chats/{cid}/ask", {"question": "?"}).status_code == 202
         assert post(c, AI, requests(project, rel)[0]).status_code == 202
-        until(lambda: c.get(AI).json()["stage"] == "queued")
+        until(lambda: shown(c)["stage"] == "queued")
         assert not model.calls
         release.append(1)
         until(lambda: model.calls)
@@ -593,17 +601,16 @@ def test_the_way_a_person_takes(project, model):
 
 
 def test_a_new_page_the_way_a_person_takes(project, model):
+    """A new note is saved by the server the moment it is written (it used to wait in memory for 적용 and a draft:
+    lost on a restart, a replaced job, a closed window, or a rename that dropped the draft)."""
     model.reply = "제목: 환불 정리\n===\n환불 본문"
     with client(project.root.parent) as c:
         post(c, AI, {"mode": "new", "ask": "환불", "evidence": False})
         made = finished(c)["result"]
-        assert not (project.wiki / "노트").exists()
-        rel = post(c, API + "/tree/note", {"folder": "", "title": made["title"]}).json()["path"]
-        sha = c.get(f"{API}/pages/{rel}").json()["sha"]
-        body = f"# {made['title']}\n\n{made['text']}"
-        assert post(c, f"{API}/pages/{rel}", {"action": "save", "sha": sha, "text": body, "ai": True}).status_code == 200
+        rel = made["saved"]["path"]
         saved = c.get(f"{API}/pages/{rel}").json()
-        assert saved["status"] == "draft" and saved["origin"] == "human" and "환불 본문" in saved["text"]
+        assert saved["status"] == "draft" and "환불 본문" in saved["text"] and saved["title"] == made["title"]
+        assert c.get(f"{API}/drafts/{rel}").status_code == 404   # the text is the page's, not a draft's
 
 
 def test_the_job_is_found_again_and_is_not_lost_by_accident(project, model):
@@ -613,22 +620,22 @@ def test_the_job_is_found_again_and_is_not_lost_by_accident(project, model):
     model.hold = True
     with client(project.root.parent) as c:
         first = post(c, AI, request).json()["id"]
-        shown = c.get(AI).json()   # a reloaded page, a second window: what runs and for which note
-        assert (shown["id"], shown["mode"], shown["path"], shown["title"], shown["ask"]) == (first, "edit", rel, "메모",
+        seen = shown(c)   # a reloaded page, a second window: what runs and for which note
+        assert (seen["id"], seen["mode"], seen["path"], seen["title"], seen["ask"]) == (first, "edit", rel, "메모",
                                                                                             request["ask"])
         busy = post(c, AI, request)
         assert busy.status_code == 409 and busy.json()["code"] == "busy" and "'메모' 문서" in busy.json()["error"]
         model.hold = False
         finished(c)
         kept = post(c, AI, request)   # a proposal nobody looked at is not dropped by asking again
-        assert kept.status_code == 409 and kept.json()["code"] == "waiting" and c.get(AI).json()["result"]
+        assert kept.status_code == 409 and kept.json()["code"] == "waiting" and shown(c)["result"]
         second = post(c, AI, {**request, "replace": True}).json()["id"]
-        assert finished(c)["gone"] == [first]
+        assert finished(c)["gone"] == [first] and len(c.get(AI).json()["jobs"]) == 1
         # a window that still holds the old job does not discard the new one
         assert post(c, AI + "/cancel", {"id": first}).json() == {"cancelled": False}
-        assert c.get(AI).json()["id"] == second and c.get(AI).json()["result"]
+        assert shown(c)["id"] == second and shown(c)["result"]
         post(c, AI + "/cancel", {"id": second})
-        after = c.get(AI).json()
+        after = shown(c)
         assert after["id"] is None and after["result"] is None and after["gone"] == [first, second]
 
 
@@ -647,12 +654,12 @@ def test_the_job_goes_with_a_renamed_or_moved_note(project, model):
         renamed = post(c, API + "/tree/rename", {"type": "page", "path": rel, "title": "새 이름", "sha": sha(rel)})
         assert renamed.status_code == 200, renamed.text
         now = renamed.json()["path"]
-        assert now != rel and (c.get(AI).json()["path"], c.get(AI).json()["title"]) == (now, "새 이름")
+        assert now != rel and (shown(c)["path"], shown(c)["title"]) == (now, "새 이름")
         folder = c.post(API + "/tree/folder", json={"parent": "", "name": "묶음"}, headers=origin).json()["path"]
         moved = post(c, API + "/tree/move", {"type": "page", "path": now, "to": folder, "sha": sha(now)}).json()["path"]
-        assert c.get(AI).json()["path"] == moved
+        assert shown(c)["path"] == moved
         other = post(c, API + "/tree/rename", {"type": "folder", "path": folder, "name": "다른 묶음"}).json()["path"]
-        assert c.get(AI).json()["path"] == other + moved[len(folder):]
+        assert shown(c)["path"] == other + moved[len(folder):]
         model.hold = False
         done = finished(c)
         assert done["result"] and done["path"].startswith(other + "/")
@@ -757,8 +764,8 @@ def test_the_chat_list_route(project, model):
         assert [x["id"] for x in found["chats"]] == [cid] and "limit" not in found and found["most"] == wiki_ai.MAX_REF_NOTES
         reply = post(c, AI, {"mode": "new", "ask": "대화 요약", "evidence": False, "chats": [cid]})
         assert reply.status_code == 202
-        until(lambda: not c.get(AI).json()["running"])
-        assert c.get(AI).json()["chats"] == [cid] and "질문 1:" in model.calls[-1].prompt
+        until(lambda: not shown(c)["running"])
+        assert shown(c)["chats"] == [cid] and "질문 1:" in model.calls[-1].prompt
         assert post(c, AI, {"mode": "new", "ask": "x", "chats": ["c0123456789"], "replace": True}).status_code == 400
 
 
@@ -798,7 +805,7 @@ def test_the_model_of_one_request(project, model, monkeypatch):
         assert post(c, AI, {**asked, "model": "no/such"}).json()["code"] == "bad_choice"
         monkeypatch.setattr(backends, "status_of", lambda *args: READY)
         assert post(c, AI, asked).status_code == 202
-        until(lambda: not c.get(AI).json()["running"])
+        until(lambda: not shown(c)["running"])
         assert used == [("a/b", "high")]
 
 
@@ -871,3 +878,36 @@ def test_text_from_a_model_with_tools_is_read(fake_cli, monkeypatch, tmp_path, m
     prompt = "askdb 위키 작업(고치기)\n" + wiki_build.TOOL_LINE
     reply = asyncio.run(backends.complete(CHOICE, prompt, root, loose=True))
     assert ("| 환불 |" in reply) if mode == "wiki" else reply == ""
+
+
+def peer_note(project, title="요약"):
+    """A note that holds another PC's content, as a digest job or a chat answer makes one."""
+    return wiki_fs.new_page(project, "", title, NOTE_BODY, {"from_peer": ["0123456789abcdef"]})
+
+
+def test_another_pcs_content_is_not_material_for_the_wiki_ai(project, model):
+    """§8.2: the editor saves a proposal as the person's own text, so marked material is refused up front."""
+    plain, marked = note(project, title="메모"), peer_note(project)
+    file = project.wiki / marked
+    message = refused(project, {"mode": "new", "ask": "하나로", "refs": [marked], "evidence": False}, "from_peer")
+    assert "다른 PC에서 구독한 내용" in message and not model.calls
+    store = chats.ChatStore(project)
+    for title, more in (("구독 답", {"from_peer": ["0123456789abcdef"]}),
+                        ("요약을 읽은 답", {"sources": [{"source": "wiki", "path": marked}]})):
+        cid = store.create("chat", None, title)["id"]
+        store.append(cid, {"id": "e1", "question": "q", "text": "a", **more})
+        assert title in refused(project, {"mode": "new", "ask": "대화 요약", "chats": [cid]}, "from_peer")
+    assert propose(project, {"mode": "new", "ask": "하나로", "refs": [plain], "evidence": False})
+    # an edit of the marked note itself is allowed, and its save keeps the mark
+    text = held_text(project, marked)
+    wiki.save_page(project, marked, wiki.sha(file.read_bytes()), text + "\n더한 줄\n")
+    assert wiki.split_front(file.read_text(encoding="utf-8"))[0]["from_peer"] == ["0123456789abcdef"]
+
+
+def test_the_evidence_search_leaves_marked_notes_out(project, monkeypatch):
+    marked = peer_note(project)
+    project.warehouse.parent.mkdir(parents=True, exist_ok=True)
+    project.warehouse.touch()
+    hits = [{"source": "wiki", "path": marked, "content": "x"}, {"source": "manuals", "path": "a.txt", "content": "y"}]
+    monkeypatch.setattr(agent, "find_snippets", lambda *args: [dict(h) for h in hits])
+    assert [(s["source"], s["n"]) for s in wiki_ai.search(project, "q", None)] == [("manuals", 1)]

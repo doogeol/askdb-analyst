@@ -13,7 +13,7 @@ local/dash-proposals/<p>.json            AI proposals, swept after 24 h
 boards/dashboard.v1.json                 the old single board, kept after migration, never read again
 ```
 
-A dashboard file: `{"version":2,"id":"b<10 hex>","title","created","note","cards":[…]}`, `indent=1`, `ensure_ascii=False`, one trailing newline. Card ids `d<10 hex>`. `w` in 3,4,6,8,12; `h` 1..6. Limits: 200 dashboards, 24 cards, 6 app cards, file 256 KB, title 120, text card 20,000. `sha` = sha-256 hex of the file bytes.
+A dashboard file: `{"version":2,"id":"b<10 hex>","title","created","note","cards":[…]}`, `indent=1`, `ensure_ascii=False`, one trailing newline. Card ids `d<10 hex>`. `w` in 3,4,6,8,12; `h` 1..6 (derived on every write for the previous app; the truth is `layout`, below). Limits: 200 dashboards, 24 cards, 6 app cards, file 256 KB, title 120, text card 20,000. `sha` = sha-256 hex of the file bytes.
 
 Card types: `query` (`title view sql chart? column? from question saved`), `text` (`text`), `link` (`title url`), `image` (`asset alt`), `wiki` (`path`), `app` (`title current data versions`), `slot` (`want hint`), `diagram` (`title source lang`; added by P2: the drawing's source text, <= 12,000 chars, `lang` `diagram`|`mermaid`, default 12x4 (P3), drawn by the in-app renderer, never SQL; op `diagram` `id?, title?, source, lang?, w?, h?`). An unknown `type` is kept untouched and shown by the page as "이 버전에서 볼 수 없는 카드입니다". **No response of this API holds a card's `sql`, and no request can carry one** (D4).
 
@@ -43,14 +43,15 @@ A dashboard operation carries the `sha` the person saw; a mismatch is 409 `chang
 `{id,path,folder,title,note,created,sha,max:24,warehouse:bool,synced_at,busy:false,draft:bool,cards:[card]}`.
 A query card: `{id,type:"query",title,view,w,h,from,question,state:"pending"|"ok"|"error",result?,chart?,number?,ran_at?,synced_at?,message?}`. Other types are as stored (`text`, `url`, `asset`, `path`, `alt`, `want`, `hint`; an app without source: `{id,type,title,w,h,current,data,versions}`).
 
-`PATCH /dash/b/{id}` `{sha, ops:[…]}` -> `{sha, dashboard: page shape}`; all or nothing; 409 `changed` with `server`.
+`PATCH /dash/b/{id}` `{sha, ops:[…]}` -> `{sha, dashboard: page shape, made:[{op, id}]}` (`made`: for each op index of the request, the card ids that op made); all or nothing; 409 `changed` with `server`.
 
 | op | fields |
 |---|---|
 | `title` | `title` |
 | `note` | `note` (<= 2000) |
 | `order` | `order:[all card ids]` |
-| `size` | `id, w, h` |
+| `size` | `id, w, h` (legacy size: `w` 3,4,6,8,12, `h` 1..6; kept for old drafts and old clients) |
+| `layout` | `items:{<every card id>:[x,y,w,h]}, compact?` (see Layout) |
 | `remove` | `id` |
 | `card` | `id, title` (rename a card) |
 | `text` | `id?` (edit) else new: `text, w?, h?` |
@@ -68,6 +69,21 @@ A query card: `{id,type:"query",title,view,w,h,from,question,state:"pending"|"ok
 `PUT /dash/b/{id}/draft` `{sha, ops}` -> `{saved_at}`; `GET` -> `{sha, ops, saved_at, stale}` or 404; `DELETE` -> `{}`.
 `GET /dash/b/{id}/export.html|xlsx|pptx` -> the file (computed first). No SQL, path or address in it; an app card is its title and a note.
 `POST /dash/assets` raw bytes, `Content-Type` image/png|jpeg|gif|webp or text/html -> 201 `{asset}`; `GET /dash/assets/{asset}` serves a picture.
+
+## Layout (dash-grid, design `docs/design-dash-grid.md`)
+
+The file version stays `2`; the layout has its own `layout.version = 1`. A dashboard file also holds
+`"layout": {"version":1,"cols":12,"compact":bool,"order":[ids],"items":{"<card id>":[x,y,w,h]}}`: 12 columns, row 40 px, gap 16 px, `h` rows are `56h - 16` px tall. `items` is the truth (integers, 0-based `x`, `y`); `order` is written (reading order: sorted by `(y, x, id)`) and never read; `doc.cards` is stored in reading order and each card's legacy `w`, `h` are derived (`w`: 2,3 -> 3; 4 -> 4; 5,6 -> 6; 7,8,9 -> 8; 10,11,12 -> 12; `h` = `min(6, max(1, (h+1)//2))`) so the previous release shows a sane flow. Hard limits for every kind: `2 <= w <= 12`, `2 <= h <= 24`, `x >= 0`, `x + w <= 12`, `y >= 0`, `y + h <= 1000`. A card with no rect takes `(w, 2h)` of its legacy size (else 6x6) at the first free cell.
+
+Every write (and `apply`, and a read, in memory only) runs `settle` (`askdb/dash_layout.py`, twin `static/dashlayout.js`): no block (a legacy file) becomes the CSS Grid flow of the legacy sizes with `compact:false` (a file is not rewritten by a read); rects of removed cards are dropped; a card the previous app resized, reordered or added is reconciled; overlaps are swept down. A block that is not usable (not an object, `version` not 1, `cols` not 12) is treated as absent and overwritten by the next write; it never makes a file damaged.
+
+Op `layout`: `items` must hold exactly the ids of the cards at that point of the op list (409 `changed` otherwise); each value 4 integers inside the hard limits (400 `bad_request`), no two overlapping (400), `compact` a boolean when given (else the document's present value). The rects are stored as sent. Drafts keep the op opaque (it may name `tmp` ids). The `order` and `size` ops still work; their effect is read back as a layout.
+
+Page shape adds `layout: {cols:12, row:40, gap:16, compact, items:{id:[x,y,w,h]}}` (cards in reading order, `w`, `h` legacy).
+
+Export (HTML, PDF): `<div class="dg">` with `<section class="dg-N">` (`N` = index in the exported list, 0..23) placed by one rule each in the page's own `<style>`: `.dg-N{grid-column:X/span W;grid-row:Y/span H}`; under 700 px and in print the sections stack. PPTX and XLSX follow the card order. Reports keep the old stack.
+
+App frame: `GET {a}/run?v=&data=1&fit=<16..64 alphanumerics>` adds the measuring script for that frame id; any other `fit` is ignored.
 
 ## Objects of an answer (P3b: pin each table, chart, number, diagram, code block, picture, app)
 

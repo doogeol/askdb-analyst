@@ -215,7 +215,13 @@ def spread(picture) -> tuple[float, float]:
     return max(xs) - min(xs), max(ys) - min(ys)
 
 
+def first_layout(lang, source, **kw):
+    """The layout as it is first made (layout_qa may turn a drawing wider than its view: that is another test)."""
+    return dsvg.to_svg(dsvg.scene_of(lang, source), "light")[0]
+
+
 def test_a_six_step_chain_runs_across_and_a_wide_tree_runs_down():
+    drawn = first_layout   # noqa: F811
     chain = "a -> b -> c -> d -> e -> f"
     assert dsvg.spec_direction(dsvg.parse_spec(chain)) == "LR"
     wide, tall = spread(drawn("diagram", chain))

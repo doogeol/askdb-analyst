@@ -29,7 +29,7 @@ def test_the_tree_is_wired_into_the_sidebar_slot_and_the_route():
 def test_the_tree_uses_only_the_dash_routes_of_the_contract():
     tree, new = text("dashtree.js"), text("dashnew.js")
     used = set(re.findall(r'api\(\s*[`"]([^`"?$]*)', tree + new)) | set(re.findall(r"dash\(app, [`\"]([^`\"$]*)", new))
-    allowed = {"", "/move", "/rename", "/duplicate", "/delete", "/folders", "/trash", "/new", "/search", "/ai/propose", "/ai/create"}
+    allowed = {"", "/move", "/rename", "/duplicate", "/delete", "/folders", "/trash", "/new", "/search", "/ai/propose", "/ai/jobs", "/ai/create"}
     for route in used:
         assert route in allowed or route.startswith(("/trash/", "/b/")), route
     assert "/board\"" not in tree + new and "/board`" not in tree + new and "/board/" not in tree + new  # the old single board is gone (410)

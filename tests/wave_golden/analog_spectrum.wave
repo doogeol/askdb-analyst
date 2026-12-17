@@ -1,0 +1,4 @@
+제목: 구형파의 스펙트럼
+style: spectrum
+range: 0..16m
+trace 구형: square freq=1k amp=1

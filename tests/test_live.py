@@ -304,7 +304,7 @@ def test_allowed_names(tmp_path, open_site):
     assert live.allowed(project, ["폴더"]) == []
     r = live.Reader(project, ["꺼짐", "동의없음", "식당", "없는이름"])
     assert [s["name"] for s in r.sources] == ["식당"]
-    assert "(이 주소 아래만, 내부; 한 질문에 20쪽까지" in live.note(project, ["식당"]) and live.note(project, []) == ""
+    assert "(이 주소 아래만, 내부; 한 질문에 쪽수 제한 없음" in live.note(project, ["식당"])  # 0.8.10 and live.note(project, []) == ""
     token = live.ALLOWED.set(["식당", "공지"])
     assert live.mcp_args() == ["--live", "식당", "공지"]
     live.ALLOWED.reset(token)

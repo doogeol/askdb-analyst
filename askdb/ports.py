@@ -29,6 +29,8 @@ from . import osdep
 
 WEB = 8765            # `askdb web` and the desktop app's own server
 SHARE = 8780          # the link-sharing listener (설정 › 공유)
+PEER = 8790           # the PC-to-PC listener (에이전트 › 내 작업 공유)
+HUB = 8791            # the optional hub (중계 서버, `askdb hub serve`)
 DESKTOP_FIRST = 18765  # local ends of the desktop app's ssh forwards
 SCAN = 20             # ports tried after the preferred one before asking the system
 HELLO_PATH = "/_askdb/hello"

@@ -2,6 +2,7 @@
 import asyncio
 import io
 import json
+import re
 import zipfile
 
 import duckdb
@@ -272,3 +273,61 @@ def test_the_proposal_needs_a_model_and_a_readable_reply(project, monkeypatch, m
         monkeypatch.setattr(backends, "current", lambda: ({}, CHOICE, {**READY, "ready": False, "reason": "연결 안 됨"}))
         assert post(c, DASH + "/ai/propose", {"ask": "x"}).json()["code"] == "ai_not_ready"
         assert not (project.root / "dashboards").exists()
+
+
+def patch(c, bid, sha, ops):
+    return post(c, f"{DASH}/b/{bid}", {"sha": sha, "ops": ops}, method="PATCH")
+
+
+def test_patch_answers_made_and_a_new_card_is_placed_in_two_steps(project):
+    with client(project.root.parent) as c:
+        a = new(c)
+        first = patch(c, a["id"], a["sha"], [{"op": "note", "note": "n"}, {"op": "text", "text": "하나", "w": 6, "h": 2},
+                                              {"op": "text", "text": "둘", "w": 6, "h": 2}])
+        assert first.status_code == 200
+        got = first.json()
+        assert [m["op"] for m in got["made"]] == [1, 2] and {m["id"] for m in got["made"]} == {x["id"] for x in got["dashboard"]["cards"]}
+        grid = got["dashboard"]["layout"]
+        assert grid["cols"] == 12 and grid["row"] == 40 and grid["gap"] == 16 and grid["compact"] is True
+        assert [grid["items"][x["id"]] for x in got["dashboard"]["cards"]] == [[0, 0, 6, 4], [6, 0, 6, 4]]
+        # one request cannot place a card it makes: the ids are not known before
+        one, two = [m["id"] for m in got["made"]]
+        refused = patch(c, a["id"], got["sha"], [{"op": "text", "text": "셋"}, {"op": "layout", "items": grid["items"]}])
+        assert refused.status_code == 409 and refused.json()["code"] == "changed"
+        # step one makes the card, step two places it with the id the first answered
+        made = patch(c, a["id"], got["sha"], [{"op": "text", "text": "셋", "w": 12, "h": 1}]).json()
+        new_id = made["made"][0]["id"]
+        items = {**made["dashboard"]["layout"]["items"], new_id: [0, 8, 6, 2], one: [0, 0, 6, 4], two: [6, 0, 6, 4]}
+        placed = patch(c, a["id"], made["sha"], [{"op": "layout", "items": items, "compact": False}])
+        assert placed.status_code == 200 and placed.json()["made"] == []
+        shown = show(c, a["id"])
+        assert shown["layout"]["items"] == {one: [0, 0, 6, 4], two: [6, 0, 6, 4], new_id: [0, 8, 6, 2]}
+        assert shown["layout"]["compact"] is False and [x["id"] for x in shown["cards"]] == [one, two, new_id]
+        bad = patch(c, a["id"], shown["sha"], [{"op": "layout", "items": {**items, one: [0, 0, 6, 1]}}])
+        assert bad.status_code == 400 and bad.json()["code"] == "bad_request"
+        assert show(c, a["id"])["sha"] == shown["sha"]
+
+
+def test_a_draft_may_hold_a_layout_op_with_temporary_ids(project):
+    with client(project.root.parent) as c:
+        a = new(c)
+        ops = [{"op": "text", "text": "새", "tmp": "t1"}, {"op": "layout", "items": {"t1": [0, 0, 6, 2]}, "compact": True}]
+        assert post(c, f"{DASH}/b/{a['id']}/draft", {"sha": a["sha"], "ops": ops}, method="PUT").status_code == 200
+        assert c.get(f"{DASH}/b/{a['id']}/draft").json()["ops"] == ops
+
+
+def test_the_exported_page_places_each_section_and_leaves_a_slot_empty(project):
+    with client(project.root.parent) as c:
+        a = new(c, template="weekly")
+        page = show(c, a["id"])
+        html = c.get(f"{DASH}/b/{a['id']}/export.html")
+        assert html.status_code == 200
+        text = html.text
+        shown = [x for x in page["cards"] if x["type"] != "slot"]
+        sections = re.findall(r'<section class="(dg-\d+)">', text)
+        assert sections == [f"dg-{n}" for n in range(len(shown))] and len(shown) < len(page["cards"])
+        for number, card in enumerate(shown):
+            x, y, w, h = page["layout"]["items"][card["id"]]
+            assert f".dg-{number}{{grid-column:{x + 1}/span {w};grid-row:{y + 1}/span {h}}}" in text
+        assert text.count('<div class="dg">') == 1 and " style=" not in text.split("<body>")[1]
+        assert "@media (max-width:699px)" in text and "@media print" in text

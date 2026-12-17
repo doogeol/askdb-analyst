@@ -560,8 +560,9 @@ def roundtrip_plan(env, store):
 
 def test_a_batch_of_every_kind_is_undone_exactly_on_every_real_tree(env, tmp_path):
     store = Store(tmp_path / "ao")
-    observe(env.adapter, store, T0)
+    # the items are there before the first look: a note the person makes in a folder later is theirs (aijobs)
     p, _ = roundtrip_plan(env, store)
+    observe(env.adapter, store, T0)
     observe(env.adapter, store, T0 + 1)
     before = snap(env.adapter)
     info = apply(env.adapter, store, p, now=T0 + 2)

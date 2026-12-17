@@ -21,14 +21,14 @@ import threading
 import time
 from pathlib import Path
 
-from . import boards, chats, dash_templates, dashboard, osdep, relpics, wiki, wiki_assets, wiki_fs
+from . import boards, chats, dash_layout, dash_templates, dashboard, osdep, relpics, wiki, wiki_assets, wiki_fs
 from .config import Project
 
 FOLDER, EXT, ASSETS, TRASH = "dashboards", ".dash.json", "assets", ".trash"
 VERSION = 2
 MAX_DASH, MAX_FOLDERS, MAX_CARDS, MAX_APPS, MAX_FILE = 200, 200, 24, 6, 256 * 1024
 MAX_TITLE, MAX_TEXT, MAX_NOTE, MAX_DEPTH, MAX_OPS, MAX_DRAFT = 120, 20_000, 2000, 3, 200, 400_000
-MAX_DIAGRAM, DIAGRAM_LANGS = 12_000, ("diagram", "mermaid")
+MAX_DIAGRAM, DIAGRAM_LANGS = 12_000, ("diagram", "mermaid", "wave")
 WIDTHS = (3, 4, 6, 8, 12)
 DASH_ID = re.compile(r"b[0-9a-f]{10}")
 CARD_ID = re.compile(r"d[0-9a-f]{10}")
@@ -341,7 +341,30 @@ def checked(entry: dict, sha, strict: bool = False) -> None:
         raise Changed(entry["id"])
 
 
+def _cards_of(doc: dict) -> list[dict]:
+    return [{"id": c["id"], "w": c.get("w"), "h": c.get("h")} for c in doc["cards"]]
+
+
+def _store(doc: dict, view: dict) -> None:
+    """The settled layout into the document: the block, the cards in reading order, and for the previous
+    app each card's legacy size (an unknown type without a valid pair keeps what it has)."""
+    by_id = {c["id"]: c for c in doc["cards"]}
+    doc["cards"] = [by_id[i] for i in view["order"]]
+    for cid, (w, h) in view["legacy"].items():
+        card = by_id[cid]
+        if dash_layout.legacy_pair(card):
+            card.update(w=w, h=h)
+    doc["layout"] = {"version": 1, "cols": dash_layout.COLS, "compact": view["compact"], "order": view["order"],
+                     "items": view["items"]}
+
+
+def settle_doc(doc: dict) -> None:
+    """In place and idempotent: the `layout` block is made whole whatever the file held (design-dash-grid §2.8)."""
+    _store(doc, dash_layout.settle(_cards_of(doc), doc.get("layout")))
+
+
 def write_entry(file: Path, doc: dict) -> str:
+    settle_doc(doc)
     data = dump(doc)
     if len(data) > MAX_FILE:
         raise error(400, "too_long", "대시보드가 너무 큽니다(256KB). 카드를 줄이세요.")
@@ -352,7 +375,7 @@ def write_entry(file: Path, doc: dict) -> str:
 
 def new_doc(title: str, cards: list[dict]) -> dict:
     return {"version": VERSION, "id": f"b{secrets.token_hex(5)}", "title": title, "created": now(), "note": "",
-            "cards": cards}
+            "cards": cards, "layout": {"version": 1, "cols": 12, "compact": True, "order": [], "items": {}}}
 
 
 def unique_stem(folder: Path, stem: str) -> str:
@@ -419,6 +442,12 @@ def duplicate(project: Project, ident) -> dict:
         for card in doc["cards"]:  # an app's bound cards are the copies (agreements stay with the old ids)
             if card.get("type") == "app" and isinstance(card.get("data"), list):
                 card["data"] = [renamed[i] for i in card["data"] if i in renamed]
+        layout = doc.get("layout")
+        if isinstance(layout, dict):  # the rects follow their cards
+            if isinstance(layout.get("items"), dict):
+                layout["items"] = {renamed.get(k, k): v for k, v in layout["items"].items()}
+            if isinstance(layout.get("order"), list):
+                layout["order"] = [renamed.get(i, i) for i in layout["order"]]
         parent = entry["_file"].parent
         stem = unique_stem(parent, stem_of(doc["title"]))
         rel = f"{entry['folder']}/{stem}{EXT}" if entry["folder"] else stem + EXT
@@ -827,12 +856,15 @@ def card_view(project: Project, card: dict) -> dict:
 def page(project: Project, entry: dict) -> dict:
     if entry["damaged"]:
         raise error(409, "damaged", "이 대시보드 파일을 읽을 수 없습니다.")
-    doc = entry["_doc"]
+    doc = {**entry["_doc"], "cards": [dict(c) for c in entry["_doc"]["cards"]]}
+    settle_doc(doc)  # in memory only: the file is not rewritten by a read
     return {"id": doc["id"], "path": entry["path"], "folder": entry["folder"], "title": doc["title"],
             "note": doc.get("note", ""), "created": doc["created"], "sha": entry["sha"], "max": MAX_CARDS,
             "warehouse": dashboard.warehouse_key(project) is not None,
             "synced_at": _data_time(project), "busy": False, "draft": has_draft(project, doc["id"]),
-            "cards": [card_view(project, c) for c in doc["cards"]]}
+            "cards": [card_view(project, c) for c in doc["cards"]],
+            "layout": {"cols": 12, "row": dash_layout.ROW, "gap": dash_layout.GAP, "compact": doc["layout"]["compact"],
+                       "items": doc["layout"]["items"]}}
 
 
 def _data_time(project: Project):
@@ -907,6 +939,24 @@ def _op_size(ctx, doc, op):
     card.update(w=w, h=h)
 
 
+def _op_layout(ctx, doc, op):
+    items, flag = op.get("items"), op.get("compact")
+    if not (isinstance(items, dict) and sorted(items) == sorted(c["id"] for c in doc["cards"])):
+        raise error(409, "changed", "카드 목록이 바뀌었습니다. 새로 고친 뒤 다시 하세요.")
+    for rect in items.values():
+        if not (isinstance(rect, list) and len(rect) == 4 and all(type(n) is int for n in rect)
+                and dash_layout.valid({"": rect})):
+            raise bad("카드의 자리나 크기가 올바르지 않습니다.")
+    if flag is not None and type(flag) is not bool:
+        raise bad("compact: 참이나 거짓이어야 합니다.")
+    if not dash_layout.valid(items):
+        raise bad("카드가 서로 겹칩니다.")
+    if flag is None:
+        flag = dash_layout.settle(_cards_of(doc), doc.get("layout"))["compact"]
+    block = {"version": 1, "cols": dash_layout.COLS, "compact": flag, "items": items}
+    _store(doc, dash_layout.settle(_cards_of(doc), block, trust=True))
+
+
 def _op_remove(ctx, doc, op):
     card = _card(doc, op.get("id"))
     doc["cards"].remove(card)
@@ -959,7 +1009,7 @@ def _op_diagram(ctx, doc, op):
     if not (_text(source, MAX_DIAGRAM) and source.strip()):
         raise bad(f"그림 원문이 필요합니다(최대 {MAX_DIAGRAM:,}자).")
     if lang not in DIAGRAM_LANGS:
-        raise bad("lang 은 diagram 또는 mermaid 입니다.")
+        raise bad("lang 은 diagram, mermaid 또는 wave 입니다.")
     _put(doc, op, "diagram", title=title, source=source.replace("\r\n", "\n"), lang=lang)
 
 
@@ -997,7 +1047,7 @@ def _op_fill(ctx, doc, op):
     doc["cards"][at] = {"id": slot["id"], **card}
 
 
-OPS.update({"title": _op_title, "note": _op_note, "order": _op_order, "size": _op_size, "remove": _op_remove,
+OPS.update({"title": _op_title, "note": _op_note, "order": _op_order, "size": _op_size, "layout": _op_layout, "remove": _op_remove,
             "card": _op_card, "text": _op_text, "link": _op_link, "image": _op_image, "wiki": _op_wiki,
             "slot": _op_slot, "fill": _op_fill, "diagram": _op_diagram})
 
@@ -1006,18 +1056,21 @@ def apply(project: Project, doc: dict, ops: list) -> dict:
     """The document after `ops`, or an error and nothing changed. `ctx["removed"]` lists dropped cards."""
     if not (isinstance(ops, list) and 0 < len(ops) <= MAX_OPS):
         raise bad("ops: 1~200개의 변경이 필요합니다.")
-    work, ctx = copy.deepcopy(doc), {"project": project, "removed": []}
-    for op in ops:
+    work, ctx, made = copy.deepcopy(doc), {"project": project, "removed": []}, []
+    for number, op in enumerate(ops):
         name = op.get("op") if isinstance(op, dict) else None
         function = OPS.get(name) if isinstance(name, str) else None
         if function is None:
             raise bad(f"알 수 없는 변경입니다: {str(name)[:40]}")
+        before = {c["id"] for c in work["cards"]}
         function(ctx, work, op)
+        made += [{"op": number, "id": c["id"]} for c in work["cards"] if c["id"] not in before]
+    settle_doc(work)
     try:
         check_doc(work)
     except ValueError:
         raise bad("이 변경으로는 대시보드가 한도를 넘거나 올바르지 않습니다.") from None
-    work["_removed"] = ctx["removed"]
+    work["_removed"], work["_made"] = ctx["removed"], made
     return work
 
 
@@ -1028,12 +1081,12 @@ def patch(project: Project, ident, sha, ops, strict: bool = True) -> dict:
         if entry["damaged"]:
             raise error(409, "damaged", "이 대시보드 파일을 읽을 수 없습니다.")
         work = apply(project, entry["_doc"], ops)
-        removed = work.pop("_removed")
+        removed, made = work.pop("_removed"), work.pop("_made")
         new = write_entry(entry["_file"], work)
         for cid in removed:
             dashboard.cache_path(project, cid).unlink(missing_ok=True)
         draft_file(project, work["id"]).unlink(missing_ok=True)
-        entry.update(_doc=work, _raw=dump(work), sha=new, title=work["title"], cards=len(work["cards"]))
+        entry.update(_doc=work, _raw=dump(work), sha=new, title=work["title"], cards=len(work["cards"]), _made=made)
         return entry
 
 
@@ -1140,10 +1193,42 @@ def search(project: Project, query) -> list[dict]:
 
 # --- exports ---------------------------------------------------------------------------------------------
 
+FROM_PEER = ("다른 PC에서 구독한 내용을 담은 카드({title})가 있어 내보내거나 공유 링크를 만들 수 없습니다. "
+             "그 카드를 빼고 다시 시도하세요.")
+
+
+def peer_check(project: Project, shown: list[dict]) -> None:
+    """Refuse (409 from_peer) a page with a wiki card of a marked note or an app pinned from an answer that rests
+    on another PC's text: such content never leaves as the person's own (§8.2)."""
+    from . import wiki_ai  # late: wiki_ai imports half the package
+    marks = wiki_ai.peer_marks(project)
+    store = None
+    for card in shown:
+        kind, title = card.get("type", "query"), str(card.get("title") or "")[:40]
+        hit = kind == "wiki" and str(card.get("path") or "") in marks
+        origin = card.get("from") if isinstance(card.get("from"), dict) else {}
+        cid = origin.get("chat")
+        if not hit and kind == "app" and isinstance(cid, str) and chats.ID.fullmatch(cid):
+            try:
+                store = store or chats.ChatStore(project)
+                entries = store.entries(cid)
+            except (OSError, ValueError, chats.ChatError):
+                continue
+            for entry in entries:
+                if wiki_ai.tainted(entry, marks) is not None:
+                    hit = True
+                    break
+                if entry.get("id") == origin.get("entry"):
+                    break
+        if hit:
+            raise error(409, "from_peer", FROM_PEER.format(title=title))
+
+
 def export_cards(project: Project, shown: list[dict]) -> list[dict]:
     """Page cards made ready for a file: pictures as data, wiki pages as their Markdown, a diagram as its
     source and language, an app as its source (never its linked rows). Slots are left out; a link keeps its
     title only. Nothing of SQL or an address; a wiki card's path stays only to find its pictures."""
+    peer_check(project, shown)
     out, budget = [], relpics.Budget()
     for card in shown:
         kind = card.get("type", "query")
@@ -1177,7 +1262,7 @@ def export_cards(project: Project, shown: list[dict]) -> list[dict]:
             card.pop("from", None)
         elif kind == "diagram":  # drawn in the page (its source and language kept)
             card["source"] = str(card.get("source") or "")
-            card["lang"] = card.get("lang") if card.get("lang") in ("diagram", "mermaid") else "diagram"
+            card["lang"] = card.get("lang") if card.get("lang") in DIAGRAM_LANGS else "diagram"
         elif kind == "app":
             file = asset_file(project, card.get("current"))
             card["source"] = file.read_text(encoding="utf-8", errors="replace") if file else ""

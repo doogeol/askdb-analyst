@@ -8,6 +8,11 @@ has room or it is stopped, and a stopped run leaves the queue at once. It is als
 older callers use (`async with slots`, `acquire`, `release`, `locked`): those take one global place and no
 connection's.
 
+Priority (병렬 일꾼, askdb/subwork.py): a ticket has a priority, 0 for a person's question (the default) and
+`BACKGROUND` for a call of a sub-worker or a scheduled job. A person's waiting question goes before every waiting
+background call, and a background call never takes the last free place while there is more than one place, so a
+question that arrives finds room or waits for at most the runs already going.
+
 Everything here runs on the event loop; nothing is awaited between a check and the change it decides."""
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ import itertools
 import time
 from dataclasses import dataclass, field
 
+BACKGROUND = 1  # the priority of a sub-worker's or a scheduled job's call
 STAGGER = 0.1  # seconds between two starts of a program (a CLI child): twenty at once would land together
 
 
@@ -28,6 +34,7 @@ class Ticket:
     future: asyncio.Future | None = None
     granted: bool = False
     waiting_since: float = field(default_factory=time.monotonic)
+    priority: int = 0  # 0: a person's question; BACKGROUND: a sub-worker's or a job's call
 
 
 class RunQueue:
@@ -47,9 +54,12 @@ class RunQueue:
     def held(self) -> int:
         return sum(self.running.values())
 
-    def room(self, connection) -> bool:
-        if self.held() >= max(1, self.total()):
+    def room(self, connection, priority: int = 0) -> bool:
+        total = max(1, self.total())
+        if self.held() >= total:
             return False
+        if priority > 0 and total > 1 and self.held() >= total - 1:
+            return False  # the last free place is kept for a person's question
         if connection is None:
             return True
         if self.running.get(connection, 0) >= max(1, self.limit(connection)):
@@ -64,7 +74,7 @@ class RunQueue:
         own_full = ticket.connection is not None and (
             self.running.get(ticket.connection, 0) >= max(1, self.limit(ticket.connection))
             or self.backoff(ticket.connection))
-        ahead = [t for t in self.waiting if t.order < ticket.order
+        ahead = [t for t in self.waiting if (t.priority, t.order) < (ticket.priority, ticket.order)
                  and (not own_full or t.connection == ticket.connection)]
         return len(ahead) + 1
 
@@ -73,13 +83,13 @@ class RunQueue:
                 "waiting": sum(1 for t in self.waiting if t.connection == connection)}
 
     # --- taking and giving back a place --------------------------------------------------------------
-    def ticket(self, connection, chat=None) -> Ticket:
-        return Ticket(connection, chat, next(self._order))
+    def ticket(self, connection, chat=None, priority: int = 0) -> Ticket:
+        return Ticket(connection, chat, next(self._order), priority=priority)
 
     async def wait(self, ticket: Ticket) -> None:
         """Until `ticket` has a place. A cancel while waiting leaves the queue; a cancel that comes in the same
         moment as the place gives the place back."""
-        if not self.waiting and self.room(ticket.connection):
+        if not self.waiting and self.room(ticket.connection, ticket.priority):
             self._take(ticket)
             return
         ticket.future = asyncio.get_running_loop().create_future()
@@ -111,8 +121,8 @@ class RunQueue:
         self._grant()
 
     @contextlib.asynccontextmanager
-    async def take(self, connection, chat=None, ticket: Ticket | None = None):
-        ticket = ticket or self.ticket(connection, chat)
+    async def take(self, connection, chat=None, ticket: Ticket | None = None, priority: int = 0):
+        ticket = ticket or self.ticket(connection, chat, priority)
         await self.wait(ticket)
         try:
             yield ticket
@@ -147,9 +157,9 @@ class RunQueue:
         self.running[ticket.connection] = self.running.get(ticket.connection, 0) + 1
 
     def _grant(self) -> None:
-        """Give every free place to the oldest waiting run that can use it."""
+        """Give every free place to the oldest waiting run that can use it, a person's question first."""
         soonest = None
-        for ticket in list(self.waiting):
+        for ticket in sorted(self.waiting, key=lambda t: (t.priority, t.order)):
             if self.held() >= max(1, self.total()):
                 break
             if ticket.future is not None and ticket.future.done():  # cancelled: its `wait` removes it
@@ -157,7 +167,7 @@ class RunQueue:
             if ticket.connection is not None and (until := self.backoff(ticket.connection)):
                 soonest = until if soonest is None else min(soonest, until)
                 continue
-            if self.room(ticket.connection):
+            if self.room(ticket.connection, ticket.priority):
                 self.waiting.remove(ticket)
                 self._take(ticket)
                 ticket.future.set_result(None)
@@ -190,8 +200,8 @@ class RunQueue:
     def locked(self) -> bool:
         return bool(self.waiting) or not self.room(None)
 
-    async def acquire(self) -> bool:
-        ticket = self.ticket(None)
+    async def acquire(self, priority: int = 0) -> bool:
+        ticket = self.ticket(None, priority=priority)
         await self.wait(ticket)
         self._plain.append(ticket)
         return True

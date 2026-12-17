@@ -84,9 +84,10 @@ def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
     report = c.get(f"{API}/research/{rid}/report.md")
     assert report.status_code == 200 and report.text.startswith("# ") and "attachment" in report.headers["content-disposition"]
     wiki = send(c, "POST", f"{API}/research/{rid}/wiki")
-    assert wiki.status_code == 200 and wiki.json()["note"]["folder"] == "딥리서치", wiki.text
+    assert wiki.status_code == 200 and wiki.json()["folder"] == "노트/딥리서치" and not wiki.json()["already"], wiki.text
+    assert (project.wiki / wiki.json()["path"]).is_file()  # made at once: no proposal to confirm
     entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
-    assert entry["wiki_notes"][0]["title"] and entry["research"] == rid
+    assert entry["wiki_sent"]["path"] == wiki.json()["path"] and not entry.get("wiki_notes") and entry["research"] == rid
     # one sub-question again: a new report entry
     assert send(c, "POST", f"{API}/research/{rid}/questions/q2/redo").status_code == 200
     shown = until(c, rid, {"done", "failed"})
@@ -94,6 +95,21 @@ def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
     assert send(c, "DELETE", f"{API}/research/{rid}").json() == {}
     assert c.get(f"{API}/research/{rid}").status_code == 404
     assert c.get(f"{API}/research", params={"chat": cid}).json()["items"] == []
+
+
+def test_a_finished_research_saves_itself_to_the_wiki_when_set(c, fake, project):
+    from askdb import wiki, wiki_send
+    research.save_settings({"used": True})  # plans start at once
+    assert send(c, "PUT", f"{API}/wiki/send-settings", {"auto_research": True}).json()["auto_research"] is True
+    cid = new_chat(c)
+    rid = send(c, "POST", f"{API}/research", {"chat": cid, "question": "환불 정책과 매출의 관계는?"}).json()["research"]["id"]
+    assert until(c, rid, {"done", "failed"})["status"] == "done"
+    entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
+    page = wiki.find(project, entry["wiki_sent"]["path"])
+    assert page.status == "reviewed" and page.meta["from_research"] == rid and page.rel.startswith("노트/딥리서치/")
+    again = send(c, "POST", f"{API}/research/{rid}/wiki").json()
+    assert again["already"] is True and again["path"] == page.rel  # pressing the button now opens it
+    assert wiki_send.settings(project)["auto_research"] is True
 
 
 def test_stop_continue_settings_and_refusals(c, fake, project):
@@ -112,7 +128,7 @@ def test_stop_continue_settings_and_refusals(c, fake, project):
     assert until(c, rid, {"done", "failed"})["status"] == "done"
     assert send(c, "POST", f"{API}/research/{rid}/continue").json()["code"] == "stale"
     settings = c.get("/api/research/settings").json()
-    assert settings["max_calls"] == 150 and settings["web_pages"] == 200 and settings["max_concurrency"] >= 1
+    assert settings["max_calls"] is None and settings["web_pages"] is None and settings["max_concurrency"] >= 1
     assert send(c, "PUT", "/api/research/settings", {"max_calls": 5}).status_code == 400
     assert send(c, "PUT", "/api/research/settings", {"max_calls": 60}).json()["max_calls"] == 60
     assert send(c, "POST", f"{API}/research", {"chat": "c0000000000", "question": "x"}).status_code == 404

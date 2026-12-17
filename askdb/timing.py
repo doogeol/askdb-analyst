@@ -22,6 +22,7 @@ class Timeline:
         self.totals = {kind: 0 for kind in KINDS}
         self.counts = {"model": 0, "tool": 0}
         self._lock = threading.Lock()
+        self.session: dict | None = None  # 대화 세션 유지: {"state", "reason", "turn", "saved"}
 
     def add(self, kind: str, name: str, ms: float, **more) -> None:
         ms = max(0, int(round(ms)))
@@ -53,6 +54,8 @@ class Timeline:
         out = {"total_ms": total, "model_ms": totals["model"], "tool_ms": totals["tool"], "post_ms": post,
                "start_ms": totals["start"] + totals["docs"], "wait_ms": totals["wait"],
                "model_turns": counts["model"], "tool_calls": counts["tool"], "steps": steps}
+        if self.session:
+            out["session"] = dict(self.session)
         out["line"] = line(out)
         return out
 
@@ -68,12 +71,25 @@ def line(summary: dict) -> str:
     if summary.get("start_ms"):
         parts.append(f"준비 {seconds(summary['start_ms'])}")
     parts.append(f"후처리 {seconds(summary['post_ms'])}")
+    said = ""
+    if session := summary.get("session"):
+        from .keepsession import session_words
+
+        words = session_words(**session)
+        said = f" · {words}" if words else ""
     return (f"시간 내역: 모델 {summary['model_turns']}회 · 도구 {summary['tool_calls']}회 · "
-            f"총 {seconds(summary['total_ms'])}초 ({', '.join(parts)})")
+            f"총 {seconds(summary['total_ms'])}초 ({', '.join(parts)}){said}")
 
 
 def current() -> Timeline | None:
     return CURRENT.get()
+
+
+def mark_session(state: str, reason: str | None = None, turn: int | None = None, saved: int | None = None) -> None:
+    """What the question's run did with its kept session ("resume" or "start" with its reason)."""
+    timeline = CURRENT.get()
+    if timeline is not None:
+        timeline.session = {"state": state, "reason": reason, "turn": turn, "saved": saved}
 
 
 def add(kind: str, name: str, ms: float, **more) -> None:

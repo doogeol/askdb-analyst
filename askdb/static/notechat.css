@@ -1,0 +1,172 @@
+/* The note sidebar (notechat.js), the scope picker's own rules (notescope.js) and the passage highlight.
+   Tokens only. Sizes of the pane are custom properties written by notechat.js (--nc-w); nothing here is a window width:
+   the pane follows the width of the note's own container (.wk-main), through data-nc on it. */
+
+/* --- the pane: docked, wide, over -------------------------------------------------------------------------------- */
+.nc{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-subtle);border-left:1px solid var(--line);color:var(--ink)}
+.nc[hidden]{display:none}
+.wk-main[data-nc=docked]>.nc,.wk-main[data-nc=wide]>.nc{flex:none;width:var(--nc-w,380px)}
+.wk-main[data-nc][data-nc-only]>.wk-page{display:none}
+.wk-main[data-nc=wide][data-nc-only]>.nc{flex:1;width:auto;border-left:0}
+.wk-main[data-nc=over]>.nc{position:absolute;top:0;right:0;bottom:0;z-index:var(--z-panel);width:min(420px,100%);box-shadow:var(--e-3)}
+.wk-main[data-nc=over][data-nc-wide]>.nc{width:100%}
+.nc-scrim{display:none;position:absolute;inset:0;z-index:var(--z-split);background:var(--scrim)}
+.wk-main[data-nc=over]>.nc-scrim{display:block}
+:root[data-mode=app] .wk-main[data-nc=over]>.nc{top:auto;left:0;width:auto;height:85dvh;max-height:100%;border-left:0;border-top:1px solid var(--line);border-radius:var(--r-4) var(--r-4) 0 0}
+/* the pane has its own head: the sheet bar of the info pane is not needed here */
+.nc-panel>.wk-info{display:block;position:static;flex:1;width:auto;min-height:0;max-height:none;border:0;box-shadow:none;background:transparent}
+.nc-panel>.wk-info .wk-ihead-bar{display:none}
+.nc-panel{display:flex;flex-direction:column;flex:1;min-height:0}
+.nc-panel[hidden]{display:none}
+
+/* the edge: drag, arrows, double click */
+.nc-grip{position:absolute;left:-4px;top:0;bottom:0;z-index:var(--z-sticky);width:8px;cursor:col-resize;touch-action:none}
+.nc-grip::after{content:"";position:absolute;left:3px;top:0;bottom:0;width:2px;background:transparent;transition:background var(--t-1)}
+.nc-grip:hover::after,.nc-grip:focus-visible::after,:root[data-resizing] .nc-grip::after{background:var(--accent)}
+.nc-grip:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.wk-main[data-nc=over] .nc-grip,.wk-main[data-nc=wide] .nc-grip{display:none}
+:root[data-resizing] .wk-main>.nc,:root[data-resizing] .wk-main>.wk-page{transition:none}
+
+/* head: tabs, conversation buttons, 확장, 접기 */
+.nc-head{flex:none;display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-1) var(--sp-2);border-bottom:1px solid var(--line);min-height:var(--head)}
+.nc-head .grow{flex:1}
+.nc-tabs{display:flex;gap:var(--sp-1)}
+.nc-tab{min-height:var(--ctl-sm);padding:0 var(--sp-3);border:0;border-radius:var(--r-2);background:transparent;color:var(--ink2);font:var(--f-ui);cursor:pointer}
+.nc-tab:hover{background:var(--bg-sunken)}
+.nc-tab[aria-selected=true]{background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}
+.nc-tab[aria-disabled=true]{color:var(--ink3);cursor:default}
+.nc-tab:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.nc-headchat{display:flex;gap:var(--sp-1)}
+.nc-headchat[hidden]{display:none}
+.nc-expand[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
+.wk-main[data-nc=over]:not([data-nc-wide]) .nc-expand{display:none}
+.nc-opener{min-height:var(--ctl-sm)}
+.nc-ctx{flex:none;margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink2);border-bottom:1px solid var(--line)}
+.nc-ctx[hidden]{display:none}
+
+/* the thread */
+.nc-thread{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-4);scrollbar-gutter:stable}
+.nc-thread:focus-visible{outline-offset:-2px}
+.nc-turn{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.nc-thread{--col:100%;--gutter:0px;--bleed:0px}
+.nc-turn .entry{min-width:0;padding-top:0}
+.nc-turn .entry>*{width:100%;margin-inline:0}
+.nc-turn .q-title{font:var(--f-title)}
+.nc-turn .answer{gap:var(--sp-3);font:var(--f-body)}
+.nc-turn .evidence{margin-top:var(--sp-3)}
+.nc-turn .evidence-row{flex-direction:column;align-items:flex-start}
+.nc-turn .evidence-acts{flex-wrap:wrap;margin:0}
+.nc-turn .md,.nc-turn .answer{min-width:0;overflow-wrap:anywhere}
+.nc-turn table{max-width:100%}
+.nc-sent{display:inline-flex;align-items:center;gap:var(--sp-1);align-self:flex-start;max-width:100%;min-height:var(--ctl-sm);padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2);font:var(--f-meta);text-align:left;cursor:pointer}
+.nc-sent:hover{background:var(--bg-sunken)}
+.nc-sent .icon{flex:none;width:14px;height:14px}
+.nc-sent span{min-width:0;overflow-wrap:anywhere}
+.nc-sent.gone{cursor:default;padding:var(--sp-1) var(--sp-2)}
+.nc-acts{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.nc-acts .btn[aria-disabled=true]{opacity:.55;cursor:not-allowed}
+.nc-scope-div{display:flex;align-items:center;gap:var(--sp-2);color:var(--ink3);font:var(--f-meta)}
+.nc-scope-div::before,.nc-scope-div::after{content:"";flex:1;border-top:1px solid var(--line)}
+.nc-scope-div span{max-width:80%;text-align:center;overflow-wrap:anywhere}
+.nc-followups{min-width:0}
+.nc-empty{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-4) var(--sp-1)}
+.nc-empty p{margin:0}
+.nc-empty-title{font:var(--f-title)}
+.nc-starters{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-top:var(--sp-2)}
+.nc-starter{min-height:var(--ctl-sm);padding:0 var(--sp-3);border-color:var(--line-btn);background:var(--bg-raised);color:var(--ink);font:var(--f-ui);cursor:pointer}
+.nc-starter:hover{background:var(--bg-sunken)}
+.nc-starter:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+
+/* the question being answered */
+.nc-pending{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-raised)}
+.nc-q{margin:0;font-weight:var(--w-med);overflow-wrap:anywhere}
+.nc-wait{margin:0;color:var(--ink2);font:var(--f-meta)}
+.nc-phases{display:flex;flex-direction:column;gap:2px;margin:0;padding:0;list-style:none;font:var(--f-meta);color:var(--ink2)}
+.nc-phases li{display:flex;align-items:center;gap:var(--sp-2)}
+.nc-phases .done{color:var(--good)}
+.nc-phases .spin{width:12px;height:12px}
+.nc-est{margin:0}
+.nc-draft{margin:0;max-height:10rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:var(--f-meta);color:var(--ink2)}
+.nc-pending .row{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+
+/* the composer */
+.nc-composer{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border-top:1px solid var(--line);background:var(--bg-subtle)}
+.nc-refuse[hidden]{display:none}
+.nc-scope{display:flex;flex-direction:column;gap:var(--sp-1)}
+.nc-scoperow{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.nc-preset{max-width:100%}
+.nc-presettext{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nc-scope [aria-disabled=true]{opacity:.55;cursor:not-allowed}
+.nc-sum,.composer-wikiscope{margin:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.ns-part{white-space:normal}
+.ns-lead{color:var(--warn);font-weight:var(--w-med)}
+.ns-warn{color:var(--warn)}
+.ns-link{padding:0;border:0;background:transparent;color:var(--accent);font:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.ns-link:hover{color:var(--accent-ink)}
+.ns-link:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:2px}
+.nc-selchip{display:flex;align-items:center;gap:var(--sp-1);align-self:flex-start;max-width:100%;padding:2px var(--sp-1) 2px var(--sp-2);border:1px solid var(--accent-edge);border-radius:var(--r-1);background:var(--accent-soft);color:var(--accent-ink);font:var(--f-meta)}
+.nc-selchip[hidden]{display:none}
+.nc-selx{display:inline-flex;align-items:center;justify-content:center;width:var(--ctl-sm);height:var(--ctl-sm);padding:0;border:0;border-radius:var(--r-1);background:transparent;color:inherit;cursor:pointer}
+.nc-selx:hover{background:var(--bg-press)}
+.nc-input{display:block;width:100%;box-sizing:border-box;min-height:calc(3 * 1.5em + var(--sp-3));max-height:12rem;resize:none;padding:var(--sp-2) var(--sp-3);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);color:var(--ink);font:var(--f-ui)}
+.nc-input:focus-visible{outline:2px solid var(--focus);outline-offset:-1px}
+.nc-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1)}
+.nc-row .grow{flex:1}
+.nc-pick[aria-disabled=true]{opacity:.55;cursor:not-allowed}
+.nc-mode,.nc-model{max-width:100%}
+.nc-model .nc-modeltext{min-width:0;max-width:9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nc-send[aria-disabled=true]{opacity:.55;cursor:not-allowed}
+.nc-note{margin:0;font:var(--f-meta);color:var(--ink3)}
+
+/* a citation in an answer, and the passage it leads to */
+.nc-ref{display:inline-flex;align-items:center;min-width:1.6em;min-height:1.4em;margin:0 1px;padding:0 var(--sp-1);border:1px solid var(--accent-edge);border-radius:var(--r-1);background:var(--accent-soft);color:var(--accent-ink);font:var(--f-cap);cursor:pointer;vertical-align:baseline}
+.nc-ref:hover{background:var(--bg-press)}
+.nc-ref:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+:root[data-mode=app] .nc-ref{min-width:44px;min-height:32px;justify-content:center}
+.nc-hit{animation:nc-hit 2.4s var(--ease) 1}
+@keyframes nc-hit{from{background:var(--accent-soft);box-shadow:0 0 0 4px var(--accent-soft)}to{background:transparent;box-shadow:0 0 0 4px transparent}}
+@media (prefers-reduced-motion:reduce){
+  .nc-hit{animation:nc-hit-still 2.4s steps(1,end) 1;outline:2px solid var(--accent);outline-offset:2px}
+  @keyframes nc-hit-still{from,to{outline:2px solid var(--accent);outline-offset:2px}}
+}
+
+/* what was sent */
+.nc-srcgroup{margin-bottom:var(--sp-4)}
+.nc-srcgroup h3{margin:0 0 var(--sp-2);font:var(--f-title)}
+.nc-srclist,.nc-notices{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.nc-notices{padding-left:var(--sp-4);list-style:disc}
+.nc-src-name{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.nc-src-meta{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);color:var(--ink2);font:var(--f-meta);overflow-wrap:anywhere}
+.nc-pre{max-height:40vh;margin:var(--sp-2) 0 0;padding:var(--sp-3);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-code);font:var(--f-code)}
+.nc-block summary{cursor:pointer;min-height:var(--ctl-sm)}
+
+/* the scope picker (the rows are the 질문 범위 dialog's own: label.check.scope-dN) */
+#dlg.scope-dlg .scope-list .check.ns-row{position:relative;flex-wrap:wrap;padding-inline-start:calc(var(--sp-1) + var(--ns-lvl,0) * var(--sp-4))}
+#dlg.scope-dlg .scope-list .ns-row .ns-chev{display:inline-flex;flex:none;align-items:center;justify-content:center;width:var(--ctl-sm);height:var(--ctl-sm)}
+#dlg.scope-dlg .scope-list .ns-row .ns-name{flex:1 1 8em}
+.ns-row[data-kind=folder] .ns-name{color:var(--kind-ink);font-weight:var(--kind-w,600)}
+.ns-row[data-kind=note] .ns-name{color:var(--kind-ink);font-weight:var(--kind-w,400)}
+.ns-sub{flex:none;margin-left:auto}
+.ns-covered{opacity:.7}
+.ns-covered input{cursor:not-allowed}
+.ns-data,.ns-linked{display:flex;flex-direction:column;gap:var(--sp-1)}
+.ns-data[hidden],.ns-linked[hidden],.ns-datalist[hidden]{display:none}
+.ns-n{color:var(--ink2)}
+.ns-empty{margin:var(--sp-2) 0}
+#dlg.scope-dlg .scope-list .ns-data .ns-datalist{display:flex;flex-direction:column}
+
+/* forced colours: borders and a real focus ring */
+@media (forced-colors:active){
+  .nc,.nc-composer,.nc-head,.nc-input,.nc-pending,.nc-selchip,.nc-ref{border-color:CanvasText}
+  .nc-tab[aria-selected=true]{outline:2px solid Highlight}
+  .nc-grip::after{background:CanvasText}
+}
+@media print{.nc,.nc-scrim{display:none!important}}
+/* The busy mark of the conversation (busymodel.js) on the 대화 tab and the note bar's button: no room while it is idle. */
+.nc-tab>.bz[data-bz=idle],.nc-opener>.bz[data-bz=idle]{display:none}
+.nc-tab>.bz,.nc-opener>.bz{margin-inline-start:var(--sp-1)}
+/* 맨 아래로 (scrollbottom.js): the pill over the composer while the thread is read above its last line and an answer is being written. */
+.nc-jump{flex:none;height:0;position:relative;z-index:var(--z-sticky)}
+.nc-jump[hidden]{display:none}
+.nc-jump .btn{position:absolute;left:50%;bottom:var(--sp-2);translate:-50% 0;border-radius:999px;box-shadow:var(--e-2)}
+.nc-thread.stuck{overflow-anchor:none}

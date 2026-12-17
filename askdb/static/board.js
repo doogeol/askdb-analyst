@@ -1,5 +1,6 @@
-// 대시보드 (design-dashboard-tree §4): the page of one dashboard. A 12-column grid of cards (dashcards.js draws what is in
-// them, dashgrid.js moves and sizes them), an edit mode that keeps its changes as a list and a draft, and a refresh that
+// 대시보드 (design-dashboard-tree §4, docs/design-dash-grid.md): the page of one dashboard. A 12-column grid of cards placed
+// freely (dashcards.js draws what is in them, dashlayout.js is the layout engine, dashgrid.js moves and sizes them by
+// pointer and keys), an edit mode that keeps its changes as a list and a draft, and a refresh that
 // only asks for what is out of date. The server keeps and runs the SQL; none of it comes to this page.
 //
 // For the shell (app.js): init(app) reset() enter() leave() paint(), and
@@ -9,10 +10,12 @@
 import { h, fill, btn, icon, openMenu, openDialog, confirmDialog, iconButton, toast, busy, viewhead, errorCallout, skeleton,
   downloadFrom, codeBlock } from "./ui.js";
 import * as reports from "./reports.js";
+import { openDashShare } from "./wikishare.js";
 import * as keywords from "./keywords.js";
 import * as cards from "./dashcards.js";
 import * as appcards from "./dashapp.js";
 import * as grid from "./dashgrid.js";
+import * as lay from "./dashlayout.js";
 import * as pick from "./dashpick.js";
 import * as objects from "./dashobj.js";
 import * as basis from "./basis.js";
@@ -29,6 +32,8 @@ let app, root, column, noteLine, toolbar, gridEl, foot, say, head = null, headKe
 let id = null, data = null, error = null, turn = 0, timer = null, seen = null;
 let computing = new Set(), editing = false, ops = [], draftTimer = null, draftAt = null, conflict = null, saving = false;
 let drawn = new Map();  // card id -> {key, element}
+let past = [], future = [], lastStep = null, dragger = null, memo = null;  // undo and redo: snapshots of `ops`
+let toolbarParts = null;
 
 const url = (rest = "") => `${app.base()}/dash/b/${id}${rest}`;
 const short = (iso) => String(iso || "").slice(5, 16).replace("T", " ");
@@ -45,16 +50,32 @@ export function init(given) {
   foot = h("div", { class: "dc-foot", hidden: true });
   column = h("div", { class: "column board-column" }, h("p", { class: "dc-print-title" }), noteLine, toolbar, gridEl);
   root.append(h("div", { class: "scroll pg", tabindex: "-1", role: "region", "aria-label": "대시보드 내용" }, column), foot, say);
-  grid.attach(gridEl, {
-    wide: () => !matchMedia("(max-width: 599px)").matches && editing,
+  dragger = grid.attach(gridEl, {
+    free: () => editing && isFree(),
     cardOf: (el) => el?.dataset.card || null,
-    order: () => shown().map((c) => c.id),
-    cards: () => Object.fromEntries(shown().map((c) => [c.id, c])),
+    layout: () => { const now = view(); return { items: now.items, compact: now.compact }; },
+    kindOf: (cid) => grid.kindOf(shown().find((c) => c.id === cid) || {}),
+    nameOf: (cid) => nameOfId(cid),
+    preview: (items, skip) => placeCards(items, skip),
+    commit: (items, words, opts = {}) => setLayout(items, words, opts.step || null),
+    cancel: () => placeCards(view().items),
     say: announce,
-    move: (cid, to) => reorder(cid, to),
-    restore: (order, cid, size) => { setOrder(order); resize(cid, size.w, size.h); },
-    resize: (cid, w, h, live) => (live ? previewSize(cid, w, h) : resize(cid, w, h)),
   });
+  document.addEventListener("keydown", undoKeys);
+}
+
+// The CSS decides whether cards are free (wide) or in one column (under 700 px): one source.
+const isFree = () => getComputedStyle(gridEl).getPropertyValue("--dc-free").trim() === "1";
+
+// Undo and redo (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y) anywhere in edit mode but in a field or an open dialog.
+function undoKeys(e) {
+  if (!editing || !id || app.state.view !== "dash" || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const key = String(e.key).toLowerCase();
+  const wantUndo = key === "z" && !e.shiftKey, wantRedo = (key === "z" && e.shiftKey) || (key === "y" && e.ctrlKey && !e.shiftKey);
+  if (!wantUndo && !wantRedo) return;
+  if (e.target?.closest?.("input, textarea, select, [contenteditable], dialog") || document.querySelector("dialog[open]")) return;
+  e.preventDefault();
+  if (wantUndo) undo(); else redo();
 }
 
 export function reset() {
@@ -69,6 +90,8 @@ export function reset() {
   drawn = new Map();
   cards.forgetPages();
   headKey = "";
+  past = [];
+  future = [];
   head?.remove();
   head = null;
   if (gridEl) fill(gridEl);
@@ -95,6 +118,8 @@ export function open(next) {
   data = error = seen = null;
   editing = saving = false;
   ops = [];
+  past = [];
+  future = [];
   conflict = null;
   computing = new Set();
   drawn = new Map();
@@ -110,6 +135,8 @@ export function close() {
   id = data = null;
   editing = false;
   ops = [];
+  past = [];
+  future = [];
 }
 
 export const dirty = () => editing && ops.length > 0;
@@ -189,7 +216,17 @@ async function retry(cid) {
 
 // --- the cards as shown ---------------------------------------------------------------------------------------------
 
-const shown = () => (data ? (editing ? grid.simulate(data.cards, ops) : data.cards) : []);
+// The layout the page shows: the server's own in view mode, the list's in edit mode (cached while neither changes).
+const NONE = [];
+function view() {
+  if (!data) return { cards: [], items: {}, compact: true };
+  const list = editing ? ops : NONE;
+  if (memo && memo.data === data && memo.ops === list) return memo.value;
+  memo = { data, ops: list, value: grid.layoutOf(data, list) };
+  return memo.value;
+}
+const shown = () => view().cards;
+const nameOfId = (cid) => { const card = shown().find((c) => c.id === cid); return card ? keywords.strip(cards.nameOf(card)) : ""; };
 const titleNow = () => ops.findLast?.((o) => o.op === "title")?.title || data?.title || "";
 
 const env = () => ({ app, page: data, editing, computing: (cid) => computing.has(cid), retry, fill: fillSlot, commit: change, reload: load });
@@ -212,6 +249,7 @@ function pageMenu() {
     { label: "전체 새로 고침", icon: "sync", disabled: !data?.warehouse, onSelect: () => load(true) },
     "sep",
     ...exportMenuItems().map((item) => ({ ...item, disabled: busyNow || !data.cards.length })),
+    { label: "링크로 공유…", icon: "link", disabled: busyNow || !data.cards.length, onSelect: () => openDashShare(app, id, titleNow() || data.title) },
     { label: "예약 보고서", icon: "clock", disabled: busyNow, onSelect: () => reports.open(app, data.cards) },
     "sep",
     { label: "이름 바꾸기", icon: "edit", onSelect: () => head?.editTitle() },
@@ -235,7 +273,7 @@ function paintHead() {
   const edit = btn("편집", () => startEdit(), { glyph: "edit", attrs: { "data-key": "db-edit" } });
   edit.hidden = editing;
   const next = viewhead({ title: titleNow(), actions: [refresh, edit], menu: pageMenu,
-    titleEdit: (value) => (editing ? (ops = grid.record(ops.filter((o) => o.op !== "title"), { op: "title", title: value }), changed())
+    titleEdit: (value) => (editing ? commitOps(grid.record(ops.filter((o) => o.op !== "title"), { op: "title", title: value }))
       : change([{ op: "title", title: value }])) });
   const focused = head?.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
   if (head) head.replaceWith(next);
@@ -286,7 +324,8 @@ export function paint() {
   column.classList.toggle("editing", editing);
   paintToolbar();
   paintFoot();
-  const list = shown();
+  if (dragger?.busy()) return;
+  const now = view(), list = now.cards;
   if (!list.length) {
     drawn = new Map();
     fill(gridEl, emptyState());
@@ -294,7 +333,10 @@ export function paint() {
   }
   const next = new Map();
   const nodes = list.map((card) => {
-    const key = JSON.stringify([card, editing, computing.has(card.id), data.synced_at]);
+    const rest = { ...card };  // the key holds nothing of the place: a move sets four properties on the kept element
+    delete rest.w;
+    delete rest.h;
+    const key = JSON.stringify([rest, editing, computing.has(card.id), data.synced_at]);
     const held = drawn.get(card.id);
     const found = held?.key === key ? held : { key, element: cardNode(card) };
     next.set(card.id, found);
@@ -306,6 +348,18 @@ export function paint() {
     gridEl.replaceChildren(...nodes);
     if (focused) gridEl.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   }
+  placeCards(now.items);
+}
+
+// Every card takes its rect (a move re-sets four properties; nothing is drawn again). `skip`: a card the drag places itself.
+function placeCards(items, skip = null) {
+  for (const el of gridEl.querySelectorAll(":scope > .dc-card")) {
+    const cid = el.dataset.card, rect = items[cid];
+    if (!rect || cid === skip) continue;
+    grid.place(el, rect);
+    const note = el.querySelector(".dc-size-note");
+    if (note) note.textContent = grid.sizeWords(rect);
+  }
 }
 
 function emptyState() {
@@ -316,12 +370,33 @@ function emptyState() {
       btn("대화로 가기", () => app.go("ask"), { kind: "quiet", glyph: "chat", attrs: { "data-key": "dc-empty-chat" } })));
 }
 
+const HINT = "카드 머리를 끌어 옮기고, 가장자리나 모서리를 끌어 크기를 바꿉니다. 손잡이에서 화살표로 옮기고 Shift+화살표로 크기를 바꿉니다.";
+
 function paintToolbar() {
   toolbar.hidden = !editing;
   if (!editing) return;
-  if (toolbar.firstChild) return;
-  toolbar.append(btn("카드 추가", (e) => addMenu(e.currentTarget), { glyph: "plus", menu: true, attrs: { "data-key": "dc-add" } }),
-    h("span", { class: "dc-hint" }, "카드의 손잡이를 끌거나, 선택해 Space·화살표로 옮깁니다. 크기는 Shift+화살표."));
+  if (!toolbarParts) {
+    const add = btn("카드 추가", (e) => addMenu(e.currentTarget), { glyph: "plus", menu: true, attrs: { "data-key": "dc-add" } });
+    const undoButton = iconButton("undo", "실행 취소", () => undo());
+    const redoButton = iconButton("redo", "다시 실행", () => redo());
+    undoButton.setAttribute("data-key", "dc-undo");
+    redoButton.setAttribute("data-key", "dc-redo");
+    const fitAll = btn("내용에 맞추기", () => fitToContent(null), { glyph: "full", attrs: { "data-key": "dc-fit" } });
+    const arrange = btn("자동 배치", (e) => openMenu(e.currentTarget, [
+      { label: "순서대로", icon: "queue", onSelect: () => arrangeAll("order") },
+      { label: "종류별로", icon: "dash", onSelect: () => arrangeAll("kind") },
+    ]), { glyph: "queue", menu: true, attrs: { "data-key": "dc-arrange" } });
+    const auto = btn("자동 정렬: 켜기", () => toggleCompact(), { glyph: "up", attrs: { "data-key": "dc-compact", "aria-pressed": "true" } });
+    toolbarParts = { undoButton, redoButton, fitAll, auto };
+    toolbar.append(add, undoButton, redoButton, fitAll, arrange, auto, h("span", { class: "dc-hint" }, HINT));
+  }
+  const { undoButton, redoButton, fitAll, auto } = toolbarParts;
+  undoButton.disabled = !past.length;
+  redoButton.disabled = !future.length;
+  fitAll.disabled = !isFree() || !view().cards.length;
+  const on = view().compact;
+  auto.setAttribute("aria-pressed", String(on));
+  auto.lastChild.textContent = on ? "자동 정렬: 켜기" : "자동 정렬: 끄기";
 }
 
 function paintFoot() {
@@ -363,6 +438,8 @@ function timesOf(card) {
   return card.as_of && !own ? `${short(card.as_of)} 기준` : null;
 }
 
+const RESIZE = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+
 function cardNode(card) {
   const spec = cards.specOf(card.type);
   const titled = !!spec.titled;
@@ -372,23 +449,21 @@ function cardNode(card) {
   more.setAttribute("aria-haspopup", "menu");
   more.setAttribute("data-key", `dc-menu-${card.id}`);
   const handle = editing && h("button", { type: "button", class: "dc-handle", "aria-roledescription": "옮길 수 있는 카드",
-    "aria-label": `${name} 옮기기`, "aria-pressed": "false", "data-key": `dc-handle-${card.id}`,
-    title: "끌어서 옮기기 (또는 Space 후 화살표)" }, icon("move"));
+    "aria-label": `${name} 옮기기`, "data-key": `dc-handle-${card.id}`,
+    title: "끌어서 옮기기 (또는 화살표, 크기는 Shift+화살표)" }, icon("move"));
   const times = timesOf(card);
   const body = h("div", { class: "dc-body" }, spec.body(card, env()));
   const typeClass = `t-${cards.known(card.type) ? card.type : "unknown"}`;
-  return h("article", { class: `card dc-card ${typeClass} w${card.w} h${card.h}${titled ? "" : " untitled"}${card.fresh ? " fresh" : ""}`,
+  return h("article", { class: `card dc-card g ${typeClass}${titled ? "" : " untitled"}${card.fresh ? " fresh" : ""}`,
     "aria-labelledby": titleId, "data-card": card.id },
   h("header", null, handle, h("h2", { id: titleId, title: keywords.strip(card.question || "") || null }, name), chipFor(card), more),
   body, times && h("p", { class: "dc-times" }, times),
-  editing && h("span", { class: "dc-sizer", "aria-hidden": "true", title: "끌어서 크기 바꾸기" }),
-  editing && h("span", { class: "dc-size-note" }, grid.sizeWords(card)));
+  editing && RESIZE.map((where) => h("span", { class: `dc-rz rz-${where}`, "aria-hidden": "true" })),
+  editing && h("span", { class: "dc-size-note" }));
 }
 
 function cardMenu(card) {
   const spec = cards.specOf(card.type);
-  const list = shown();
-  const at = list.findIndex((c) => c.id === card.id);
   const query = card.type === "query" && card.from;
   const out = [];
   if (query && !card.fresh) {
@@ -407,12 +482,14 @@ function cardMenu(card) {
     if (spec.titled) out.push({ label: "이름 바꾸기", icon: "edit", onSelect: () => renameCard(card) });
     if (spec.edit) out.push({ label: spec.editLabel || "내용 고치기", icon: "edit", onSelect: () => editCard(card) });
     if (spec.menu) out.push(...spec.menu(card, env()));
-    out.push({ label: "앞으로", icon: "left", disabled: at <= 0, onSelect: () => reorder(card.id, at - 1, true) },
-      { label: "뒤로", icon: "right", disabled: at >= list.length - 1, onSelect: () => reorder(card.id, at + 1, true) },
-      { label: "넓게", icon: "expand-right", disabled: card.w === 12, onSelect: () => resize(card.id, grid.stepWidth(card.w, 1), card.h, true) },
-      { label: "좁게", icon: "sidebar", disabled: card.w === 3, onSelect: () => resize(card.id, grid.stepWidth(card.w, -1), card.h, true) },
-      { label: "높게", icon: "up", disabled: card.h >= grid.MAX_ROWS, onSelect: () => resize(card.id, card.w, card.h + 1, true) },
-      { label: "낮게", icon: "down", disabled: card.h <= 1, onSelect: () => resize(card.id, card.w, card.h - 1, true) },
+    const kind = lay.KINDS[grid.kindOf(card)] || lay.KINDS.other;
+    const rect = view().items[card.id] || [0, 0, kind.w, kind.h];
+    const is = (w, h) => rect[2] === w && rect[3] === h;
+    out.push({ label: "크기: 작게", icon: "collapse", disabled: is(...kind.small), onSelect: () => preset(card, kind.small[0], kind.small[1]) },
+      { label: "크기: 보통", icon: "width", disabled: is(kind.w, kind.h), onSelect: () => preset(card, kind.w, kind.h) },
+      { label: "크기: 크게", icon: "expand-right", disabled: is(...kind.large), onSelect: () => preset(card, kind.large[0], kind.large[1]) },
+      { label: "크기: 전체 폭", icon: "full", disabled: rect[2] === 12, onSelect: () => preset(card, 12, rect[3]) },
+      { label: "내용에 맞추기", icon: "down", disabled: !isFree(), onSelect: () => fitToContent(card) },
       "sep", { label: "카드 삭제", icon: "trash", danger: true, onSelect: () => dropCard(card) });
   } else {
     if (spec.menu && !card.fresh) out.push(...spec.menu(card, env()));
@@ -493,7 +570,7 @@ function announceChange() {
 }
 
 async function dropCard(card) {
-  if (editing) { ops = grid.record(ops, { op: "remove", id: card.id }); changed(); announce(`‘${cards.nameOf(card)}’ 카드를 뺐습니다. 저장하면 지워집니다.`); return; }
+  if (editing) { commitOps(grid.record(ops, { op: "remove", id: card.id })); announce(`‘${cards.nameOf(card)}’ 카드를 뺐습니다. 저장하면 지워집니다.`); return; }
   const sure = await confirmDialog({ title: "카드 삭제", ok: "삭제", danger: true,
     text: `‘${cards.nameOf(card)}’ 카드를 뗄까요? 대화와 답은 지워지지 않습니다.` });
   if (sure) await change([{ op: "remove", id: card.id }]);
@@ -606,7 +683,7 @@ async function putDraft() {
   if (!editing || !id || !data) return;
   if (!hasWork()) { app.api(url("/draft"), "DELETE").catch(() => {}); draftAt = null; return; }
   try {
-    const saved = await app.api(url("/draft"), "PUT", { sha: data.sha, ops: grid.withOrder(data.cards, ops) });
+    const saved = await app.api(url("/draft"), "PUT", { sha: data.sha, ops });
     draftAt = String(saved.saved_at || "").slice(11, 16);
     paintFoot();
   } catch {
@@ -619,7 +696,7 @@ function flushDraft() {
   if (!draftTimer || !editing || !id || !data) return;
   clearTimeout(draftTimer);
   draftTimer = null;
-  app.api(url("/draft"), "PUT", { sha: data.sha, ops: grid.withOrder(data.cards, ops) }, { keepalive: true }).catch(() => {});
+  app.api(url("/draft"), "PUT", { sha: data.sha, ops }, { keepalive: true }).catch(() => {});
 }
 
 async function startEdit() {
@@ -637,6 +714,7 @@ async function startEdit() {
     }
   }
   editing = true;
+  forgetHistory();
   ops = resume || [];
   conflict = null;
   draftAt = resume ? "" : null;
@@ -662,6 +740,7 @@ function askDraft(words, at) {
 
 async function leaveEdit() {
   editing = false;
+  forgetHistory();
   ops = [];
   conflict = null;
   draftAt = null;
@@ -695,13 +774,14 @@ async function reapply() {
     const found = await app.api(url());
     data = found;
     conflict = null;
+    forgetHistory();
     drawn = new Map();
     paint();
     announce("서버의 파일을 불러왔습니다. 내 변경은 그대로입니다. 저장을 다시 누르세요.");
   } catch (failure) { fail(failure); }
 }
 
-// One save is up to two requests: the changes, then the order (a card made now has no id until the first is answered).
+// One save is up to two requests: the changes, then the layout (a card made now has no id until the first is answered).
 async function saveEdit({ stay = false } = {}) {
   if (saving) return false;
   if (!hasWork()) { if (!stay) { await app.api(url("/draft"), "DELETE").catch(() => {}); await leaveEdit(); } return true; }
@@ -709,14 +789,14 @@ async function saveEdit({ stay = false } = {}) {
   clearTimeout(draftTimer);
   paintFoot();
   try {
-    const todo = grid.plan(data.cards, ops);
+    const todo = grid.plan(data, ops);
     let done = await app.api(url(), "PATCH", { sha: data.sha, ops: todo.first });
-    const second = todo.then(done.dashboard.cards.map((c) => c.id));
+    const second = todo.then(done.made);
     if (second) {
       try {
         done = await app.api(url(), "PATCH", { sha: done.sha, ops: [second] });
       } catch (failure) {
-        toast("변경은 저장했지만 카드 순서는 바꾸지 못했습니다. 다시 옮겨 보세요.");
+        toast("변경은 저장했지만 배치는 저장하지 못했습니다. 다시 배치해 보세요.");
       }
     }
     data = done.dashboard;
@@ -724,6 +804,7 @@ async function saveEdit({ stay = false } = {}) {
     announceChange();
     await app.api(url("/draft"), "DELETE").catch(() => {});
     ops = [];
+    forgetHistory();
     draftAt = null;
     if (stay) { headKey = ""; drawn = new Map(); paint(); } else { await leaveEdit(); toast("저장했습니다"); }
     if (data.cards.some((c) => c.state === "pending")) load();
@@ -746,31 +827,158 @@ async function afterSaving(work) {
   await work();
 }
 
-function reorder(cid, to, speak = false) {
-  const order = shown().map((c) => c.id);
-  setOrder(grid.moved(order, cid, to));
-  gridEl.querySelector(`[data-key="dc-handle-${CSS.escape(cid)}"]`)?.focus({ preventScroll: true });
-  if (speak) announce(`${to + 1}번째로 옮겼습니다 · 전체 ${order.length}개`);
-}
+// --- one change, undo and redo -------------------------------------------------------------------------------------------
 
-function setOrder(order) {
-  ops = [...ops.filter((o) => o.op !== "order"), { op: "order", order }];
+// Every change of the list goes through here: the list before it is one undo step. `step`: the key of a run of keyboard
+// steps on one card, which together are one entry.
+function commitOps(next, step = null) {
+  if (!(step && step === lastStep)) {
+    past.push(ops);
+    if (past.length > 100) past.shift();
+  }
+  future = [];
+  lastStep = step;
+  ops = next;
   changed();
 }
 
-function resize(cid, w, h, speak = false) {
-  ops = grid.record(ops, { op: "size", id: cid, w, h });
+function undo() {
+  if (!past.length) { announce("되돌릴 것이 없습니다"); return; }
+  future.push(ops);
+  ops = past.pop();
+  lastStep = null;
   changed();
-  gridEl.querySelector(`[data-key="dc-handle-${CSS.escape(cid)}"]`)?.focus({ preventScroll: true });
-  if (speak) announce(`너비 ${w}칸 · 높이 ${h}줄`);
+  announce("실행 취소했습니다");
 }
 
-// While the corner is dragged only the classes move; nothing is listed until it is let go.
-function previewSize(cid, w, h) {
-  const element = gridEl.querySelector(`[data-card="${CSS.escape(cid)}"]`);
-  if (!element) return;
-  element.className = element.className.replace(/\bw\d+\b/, `w${w}`).replace(/\bh\d+\b/, `h${h}`);
-  element.querySelector(".dc-size-note").textContent = grid.sizeWords({ w, h });
+function redo() {
+  if (!future.length) { announce("다시 실행할 것이 없습니다"); return; }
+  past.push(ops);
+  ops = future.pop();
+  lastStep = null;
+  changed();
+  announce("다시 실행했습니다");
+}
+
+const forgetHistory = () => { past = []; future = []; lastStep = null; };
+
+// The layout of the list with `items` (and the flag `compacting`, else the present one): one `layout` op.
+function setLayout(items, words, step = null, compacting = view().compact) {
+  commitOps(grid.record(ops, { op: "layout", items, compact: compacting }), step);
+  if (words) announce(words);
+}
+
+// 크기: a preset sets w and h (a wide card keeps its place inside the 12 columns), then the others make room.
+function preset(card, w, hh) {
+  const now = view(), rect = now.items[card.id];
+  if (!rect) return;
+  const work = { ...now.items, [card.id]: [Math.min(rect[0], 12 - w), rect[1], w, hh] };
+  let out = lay.sweep(work, card.id, true);
+  if (now.compact) out = lay.compact(out);
+  setLayout(out, grid.sizeWords([0, 0, w, hh]));
+}
+
+function toggleCompact() {
+  const now = view(), on = !now.compact;
+  setLayout(on ? lay.compact(now.items) : now.items, on ? "자동 정렬을 켰습니다. 빈 줄을 위로 채웁니다." : "자동 정렬을 껐습니다. 카드를 빈 곳에 둘 수 있습니다.", null, on);
+}
+
+// 자동 배치: 순서대로 keeps the reading order and every size; 종류별로 gathers small cards first, then drawings, then
+// wide ones, in the same order inside each group.
+function arrangeAll(mode) {
+  const now = view(), order = lay.readingOrder(now.items), by = new Map(now.cards.map((c) => [c.id, c]));
+  const kindOf = (cid) => lay.KINDS[grid.kindOf(by.get(cid))] || lay.KINDS.other;
+  const sizes = {};
+  let sorted = order;
+  if (mode === "kind") {
+    sorted = order.map((cid, at) => [cid, at]).sort((a, b) => kindOf(a[0]).rank - kindOf(b[0]).rank || a[1] - b[1]).map((pair) => pair[0]);
+    for (const cid of order) {
+      const k = kindOf(cid), hh = now.items[cid][3];
+      sizes[cid] = k.rank === 0 ? [k.w, hh] : k.rank === 1 ? [6, hh] : [12, hh];
+    }
+  } else for (const cid of order) sizes[cid] = [now.items[cid][2], now.items[cid][3]];
+  setLayout(lay.autoArrange(now.items, sorted, sizes, now.compact), mode === "kind" ? "종류별로 다시 배치했습니다" : "순서대로 다시 배치했습니다");
+}
+
+// --- 내용에 맞추기 -------------------------------------------------------------------------------------------------------------
+
+const FIT_CAP = 16;
+const TABLE_ROWS = 12;
+
+// The height in rows a card wants at its present width, or null when it cannot be measured.
+// `natural`: the body's natural px height of a card measured in a pass of its own (number, link, text, wiki, diagram...).
+function wantedRows(card, el, natural) {
+  const k = lay.KINDS[grid.kindOf(card)] || lay.KINDS.other, kind = grid.kindOf(card);
+  const cap = Math.min(k.maxH, FIT_CAP);
+  const rows = (px) => Math.max(2, Math.min(cap, lay.fitRows(px)));
+  const body = el.querySelector(":scope > .dc-body");
+  if (!body) return null;
+  const chrome = el.offsetHeight - body.clientHeight;
+  if (kind === "table") {
+    const table = body.querySelector("table");
+    if (!table) return natural.has(card.id) ? rows(chrome + natural.get(card.id)) : null;
+    const wrap = body.querySelector(".tablewrap"), box = wrap?.closest(".tablecard");
+    const extra = wrap && box ? Math.max(0, box.offsetHeight - wrap.clientHeight) : 0;
+    const first = table.tBodies[0]?.rows[0];
+    const count = table.tBodies[0]?.rows.length || 0;
+    return rows(chrome + extra + (table.tHead?.offsetHeight || 0) + Math.min(count, TABLE_ROWS) * (first?.offsetHeight || 32));
+  }
+  // A chart: its aspect at this width, or what it really takes with its legend and buttons when that is more.
+  if (kind === "chart") return rows(chrome + Math.max(natural.get(card.id) || 0, Math.max(180, Math.min(420, Math.round(body.clientWidth * 0.45)))));
+  if (kind === "image") {
+    const img = body.querySelector("img");
+    if (!img || !img.naturalWidth) return null;
+    return rows(chrome + Math.round(body.clientWidth * img.naturalHeight / img.naturalWidth));
+  }
+  if (kind === "svg") return null;
+  if (kind === "app") {
+    const frame = body.querySelector(".dap-stage > iframe"), wanted = appcards.fitHeight(card.id);
+    if (!frame || !wanted) return null;
+    return rows(chrome + Math.max(0, body.clientHeight - frame.clientHeight) + wanted);
+  }
+  return natural.has(card.id) ? rows(chrome + natural.get(card.id)) : null;
+}
+
+// One card (`only`) or all: only the height changes, at the present width. One layout op.
+function fitToContent(only) {
+  if (!isFree()) return;
+  const now = view(), targets = only ? now.cards.filter((c) => c.id === only.id) : now.cards;
+  const elements = new Map();
+  for (const card of targets) {
+    const el = gridEl.querySelector(`:scope > [data-card="${CSS.escape(card.id)}"]`);
+    if (el) elements.set(card.id, el);
+  }
+  // Natural heights: the class `measuring` on every card that needs it, all read, all taken off (one reflow).
+  const natural = new Map(), measured = [];
+  for (const card of targets) {
+    const kind = grid.kindOf(card), el = elements.get(card.id);
+    if (!el || ["image", "svg", "app"].includes(kind)) continue;
+    if (kind === "table" && el.querySelector("table")) continue;
+    measured.push([card.id, el]);
+  }
+  for (const [, el] of measured) el.classList.add("measuring");
+  for (const [cid, el] of measured) natural.set(cid, el.querySelector(":scope > .dc-body").offsetHeight);
+  for (const [, el] of measured) el.classList.remove("measuring");
+  const next = {};
+  for (const cid of Object.keys(now.items)) next[cid] = now.items[cid].slice();
+  let count = 0, last = 0;
+  for (const card of targets) {
+    const el = elements.get(card.id), rect = next[card.id];
+    if (!el || !rect) continue;
+    const hh = wantedRows(card, el, natural);
+    if (hh === null || hh === rect[3]) continue;
+    rect[3] = hh;
+    count += 1;
+    last = hh;
+  }
+  if (!count) { announce(only && !elements.size ? "이 카드는 내용에 맞출 수 없습니다." : "이미 내용에 맞습니다"); return; }
+  let out;
+  if (only) out = lay.resizeFrom(now.items, only.id, "s", 0, last - now.items[only.id][3], { minW: 2, maxW: 12, minH: 2, maxH: 24 }, now.compact);
+  else {
+    out = lay.sweep(next, null, false);
+    if (now.compact) out = lay.compact(out);
+  }
+  setLayout(out, only ? `내용에 맞췄습니다 · 높이 ${last}줄` : `카드 ${count}장을 내용에 맞췄습니다`);
 }
 
 async function renameCard(card) {
@@ -782,8 +990,7 @@ async function renameCard(card) {
       const title = field.value.trim();
       if (!title) { field.focus(); return; }
       dialog.close();
-      ops = grid.record(ops, { op: "card", id: card.id, title });
-      changed();
+      commitOps(grid.record(ops, { op: "card", id: card.id, title }));
     },
   });
   field.focus();
@@ -793,8 +1000,7 @@ async function renameCard(card) {
 async function editCard(card) {
   const fields = await cards.specOf(card.type).edit(card, env());
   if (!fields) return;
-  ops = grid.record(ops, { ...fields, id: card.id });
-  changed();
+  commitOps(grid.record(ops, { ...fields, id: card.id }));
 }
 
 function addMenu(anchor) {
@@ -803,9 +1009,8 @@ function addMenu(anchor) {
     const fields = await cards.specOf(type).edit(null, env());
     if (!fields) return;
     const tmp = grid.tmpId();
-    ops = [...ops, { ...fields, tmp }];
-    changed();
-    announce(`${cards.labelOf(type)} 카드를 끝에 넣었습니다. 저장하면 만들어집니다.`);
+    commitOps([...ops, { ...fields, tmp }]);
+    announce(`${cards.labelOf(type)} 카드를 빈 자리에 넣었습니다. 저장하면 만들어집니다.`);
     gridEl.querySelector(`[data-key="dc-handle-${CSS.escape(tmp)}"]`)?.focus({ preventScroll: true });
   };
   openMenu(anchor, [

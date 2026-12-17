@@ -120,7 +120,8 @@ def test_claude_arguments(tmp_path):
     assert argv == [
         "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
         "--mcp-config", str(tmp_path / "mcp.json"), "--tools", "", "--disallowedTools", "Bash", "Edit", "Write",
-        "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "--allowedTools", "mcp__askdb__run_sql",
+        "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "Glob", "Grep", "LS", "MultiEdit", "Task",
+        "TodoWrite", "BashOutput", "KillShell", "NotebookRead", "--allowedTools", "mcp__askdb__run_sql",
         "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many", "mcp__askdb__find_pages",
         "mcp__askdb__site_search", "mcp__askdb__sitemap", "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]
@@ -171,7 +172,7 @@ def test_codex_arguments(tmp_path):
         "mcp_servers.askdb.args": '["-m", "askdb"]', "mcp_servers.askdb.required": "true",
         "mcp_servers.askdb.enabled_tools": '["run_sql", "report", "read_web", "read_many", "find_pages", "site_search", "sitemap"]',
         "mcp_servers.askdb.default_tools_approval_mode": '"approve"',
-        "mcp_servers.askdb.startup_timeout_sec": "30", "mcp_servers.askdb.tool_timeout_sec": "600",
+        "mcp_servers.askdb.startup_timeout_sec": "31536000", "mcp_servers.askdb.tool_timeout_sec": "31536000",
         "model_reasoning_effort": '"low"', "model_catalog_json": json.dumps(str(tmp_path / "models.json"))}
     assert argv[-1] == "-" and argv[argv.index("--model") + 1] == "gpt-x"
     assert not any("dangerously" in a or "approve-for-me" in a for a in argv)
@@ -221,7 +222,8 @@ REAL_CODEX = [
 def test_codex_lines_of_a_real_run_are_read():
     call = {"tools": ["mcp__askdb__run_sql"]}
     assert [cli_codex.parse_event(line) for line in REAL_CODEX] == [
-        None, None, {"text": "확인하겠습니다.", "last": "확인하겠습니다."}, call, call,
+        {"session": "00000000-0000-0000-0000-000000000000"}, None,
+        {"text": "확인하겠습니다.", "last": "확인하겠습니다."}, call, call,
         {"done": {"ok": True, "text": None}}]
     listed = ("agent_message_board                      under development  false\n"
               "apply_patch_freeform                     removed            false\n"
@@ -415,9 +417,7 @@ def test_consent_is_void_when_the_sign_in_or_the_text_changes(app, shop, monkeyp
     assert backends.load_settings()[0][app.name]["consent"] is None
 
 
-@pytest.mark.parametrize("which,login,reason", [("claude", "none", "로그인되어 있지 않습니다"),
-                                                 ("claude", "cloud", "클라우드 계정"),
-                                                 ("codex", "none", "로그인되어 있지 않습니다")])
+@pytest.mark.parametrize("which,login,reason", [("codex", "none", "로그인되어 있지 않습니다")])
 def test_signed_out_or_cloud_refuses(request, monkeypatch, which, login, reason):
     app = request.getfixturevalue(which)
     monkeypatch.setenv("FAKE_LOGIN", login)
@@ -425,6 +425,16 @@ def test_signed_out_or_cloud_refuses(request, monkeypatch, which, login, reason)
         app.consent()
     result = app.prove(model_run=False)
     assert states(result)[0] == "fail" and reason in result["steps"][0]["hint"] and app.runs() == []
+
+
+@pytest.mark.parametrize("login", ["none", "cloud"])
+def test_claude_sign_in_probe_never_refuses(claude, shop, monkeypatch, login):
+    """docs/claude-always-run.md: what `auth status` says is shown, not a condition; the run tells."""
+    monkeypatch.setenv("FAKE_LOGIN", login)
+    backends.update_settings({"backend": claude.name})
+    claude.consent(login)
+    assert states(claude.prove(model_run=False))[0] == "ok" and backends.current()[2]["ready"]
+    assert claude.ask(shop).text
 
 
 def test_no_account_name_is_kept_or_shown(app):
@@ -461,7 +471,7 @@ def test_complete_takes_the_report_or_the_closing_text(app, shop):
         assert asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root)) == "확인했습니다."
         app.mode("final-only")
         assert asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root)) == "요약입니다."
-        app.mode("extra-tool" if app.adapter is cli_claude else "uses-shell")
+        app.mode("uses-bash" if app.adapter is cli_claude else "uses-shell")
         with pytest.raises(backends.Violation):
             asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root))
 
@@ -505,6 +515,10 @@ def test_codex_failures_are_told_without_a_vendor_name(codex, shop, mode, said):
     assert not any(v in str(caught.value) for v in VENDORS)
 
 
+# Always-run (docs/claude-always-run.md): what the locks keep from running anyway is noted, not refused.
+NOTED = ["extra-tool", "extra-server", "plugin", "no-tools-field", "no-init", "silent-events"]
+
+
 @pytest.mark.parametrize("mode", BROKEN + FAILED)
 def test_a_run_that_cannot_be_proven_refuses(claude, shop, mode):
     claude.mode(mode)
@@ -512,8 +526,13 @@ def test_a_run_that_cannot_be_proven_refuses(claude, shop, mode):
     result = claude.prove()
     assert not result["ok"], result
     failed = backends.load_settings()[0]["proofs"][-1]["failed"]
-    assert ("P4" in failed) == (mode in BROKEN), (mode, result)
+    assert ("P4" in failed) == (mode in BROKEN and mode != "no-init"), (mode, result)
     backends.update_settings({"backend": claude.name})
+    assert backends.current()[2]["ready"]  # a failed (optional) test does not stop the connection
+    if mode in NOTED:
+        answer = claude.ask(shop)
+        assert answer.text and answer.compat, mode
+        return
     with pytest.raises(backends.BackendError):
         claude.ask(shop)
 
@@ -522,11 +541,14 @@ def test_a_run_that_cannot_be_proven_refuses(claude, shop, mode):
 def test_a_violation_during_a_question_withdraws_the_proof(claude, shop, mode):
     claude.ready()
     claude.mode(mode)
+    if mode in NOTED:  # always-run: seen, noted in the 근거, not a violation (docs/claude-always-run.md)
+        assert claude.ask(shop).compat
+        return
     began = time.monotonic()
     with pytest.raises(backends.Violation, match="^앱이 "):
         claude.ask(shop)
     assert time.monotonic() - began < 60
-    assert not backends.current()[2]["ready"]
+    assert backends.current()[2]["ready"]  # the next question is watched the same way; no test needed first
     assert backends.load_settings()[0]["proofs"][-1]["failed"] == ["P4"]
 
 
@@ -602,10 +624,13 @@ def test_an_updated_program_is_used_at_once_and_checked_in_the_background(app, s
     assert app.ask(shop).text and app.ask(shop, model="other").text and tests() == before  # no test run first
     backends.update_settings({"proof_skip": False})
     backends.forget()
-    assert backends.current()[2]["proof"] == "checking"
+    assert backends.current()[2]["proof"] == ("none" if app.adapter is cli_claude else "checking")
     end = time.monotonic() + 60
     while backends._proving.get("running") and time.monotonic() < end:
         time.sleep(0.1)
+    if app.adapter is cli_claude:  # always-run: the first question is the test; no background check
+        assert backends.current()[2]["proof"] != "checking" and tests() == before
+        return
     assert tests() == before + 1 and backends.current()[2]["proof"] == "ok"
     # a background check that fails stops the app connection
     monkeypatch.setenv("FAKE_VERSION", "9.9.10")
@@ -686,6 +711,10 @@ def test_places_where_apps_are_refused(app, shop, monkeypatch, tmp_path, how):
         monkeypatch.setattr(osdep, "volume_kind", lambda path: "remote")
     reason = {"server": "서버판", "locked": "꺼져", "no-desktop": "본인 PC", "ssh": "본인 PC",
               "network-home": "네트워크"}[how]
+    if app.adapter is cli_claude and how in ("no-desktop", "ssh", "network-home"):  # always-run: not asked
+        backends.forget()
+        assert apps.refusal(app.adapter) is None and app.ask(shop).text
+        return
     refused_everywhere(app, shop, reason)
     assert reason in backends.current()[2]["reason"]
     listed = [b["id"] for b in asyncio.run(backends.overview())["backends"]]
@@ -724,16 +753,21 @@ def test_only_work_a_person_clicked(app, shop, monkeypatch):
 
 # --- finding the program ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("mode,reason", [("old", "2.1.259 이상"), ("old-help", "옵션이 없습니다")])
-def test_an_old_program_is_refused(claude, mode, reason):
+@pytest.mark.parametrize("mode", ["old", "old-help"])
+def test_an_old_program_is_not_refused(claude, mode):
+    """docs/claude-always-run.md: no version or `--help` gate; the run itself tells."""
     claude.mode(mode)
     result = claude.prove(model_run=False)
-    assert states(result)[0] == "fail" and reason in result["steps"][0]["hint"] and claude.runs() == []
+    assert states(result)[0] == "ok" and claude.runs() == []
 
 
 def test_a_batch_launcher_is_refused(app, monkeypatch):
     monkeypatch.setattr(osdep, "is_batch", lambda path: True)
-    assert ".cmd/.bat" in backends.app_program(app.adapter)[1]
+    reason = backends.app_program(app.adapter)[1]
+    if app.adapter is cli_claude:  # always-run: a .cmd runs through cmd.exe with checked arguments (winshim)
+        assert reason is None
+    else:
+        assert ".cmd/.bat" in reason
 
 
 # --- settings ---------------------------------------------------------------------------------

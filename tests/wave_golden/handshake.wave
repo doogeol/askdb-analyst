@@ -1,0 +1,8 @@
+제목: valid/ready 핸드셰이크
+tick: 10ns
+clk:   p{8}
+valid: 0.1..0.. node=..a
+ready: 0..1.0.. node=...b
+data:  x.=..x.. | 0xA5
+edge: a~>b 준비될 때까지 유지
+marker: 4 전송

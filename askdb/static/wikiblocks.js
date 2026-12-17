@@ -57,7 +57,7 @@ export function createBlocks({ ed, render, onTask }) {
   const add = btn("블록 추가", () => ed.core.later(addAtEnd), { kind: "quiet wk-block-add", glyph: "plus",
     attrs: { "data-key": "wk-block-add" } });
   const el = h("div", { class: "wk-stage wk-prose", role: "region", "aria-label": "문서 편집", "aria-describedby": help.id,
-    "data-scroll": "wk-stage" }, help, add);
+    tabindex: "0", "data-keyscroll": "", "data-scroll": "wk-stage" }, help, add);  // keyscroll.js: the keys scroll it
   let md = null, none = null;    // the drawn page; the words of an empty one
   // The open window: {kind: "block"|"new"|"cell", line (its first line), lines (of the document when opened), …}
   let mine = null;
@@ -420,6 +420,19 @@ export function createBlocks({ ed, render, onTask }) {
     });
   }
 
+  // A change made from inside a drawn block (a schedule view): the open window is closed first, as for a ticked box.
+  function scripted(line, run) {
+    ed.core.later(() => {
+      const was = closeNow();
+      if (line > was.line) line += was.delta;
+      const v = ed.value(), at = lineEnd(v, offsetOfLine(v, line));
+      ed.box.setSelectionRange(at, at);   // an undo comes back to this line
+      run(line);
+      draw();
+      focusBlock(nearest(line), { focusVisible: false });
+    });
+  }
+
   // --- keys ----------------------------------------------------------------------------------------------
 
   // The block next to the open one that can be typed in as a whole (tables and rules are stepped over).
@@ -694,7 +707,7 @@ export function createBlocks({ ed, render, onTask }) {
   function pick(e, link) {
     const field = ed.field(), target = e.detail && pressed && el.contains(pressed) ? pressed : e.target;
     if (field.contains(e.target) || field.contains(target)) return;   // the open editor's own
-    if (!link && target.closest("button, input, select, textarea, label")) return;   // a box, a button
+    if (!link && target.closest("button, input, select, textarea, label, .sc-view")) return;   // a box, a button
     if (String(getSelection())) return;   // words are being picked up
     const node = topBlock(target);
     if (!node) {
@@ -950,6 +963,7 @@ export function createBlocks({ ed, render, onTask }) {
       return { from: offsetOfLine(v, lineOf(node)), to: lineEnd(v, offsetOfLine(v, endOf(node))) };
     },
     task,
+    scripted,
     // The block of a source line (the outline, a link to a heading), in sight and in turn.
     toLine(line) {
       ed.core.later(() => {

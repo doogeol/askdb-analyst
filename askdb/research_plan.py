@@ -13,6 +13,7 @@ import re
 
 SCOPES = {"docs": "내 자료", "wiki": "위키", "web": "실시간 웹", "sql": "데이터베이스"}
 MIN_QUESTIONS, MAX_QUESTIONS = 4, 12
+DEEP_QUESTIONS = 24  # the most sub-questions of a '깊게' plan
 MAX_CLARIFY = 3
 MAX_TEXT, MAX_EXPECT, MAX_ANSWER = 300, 200, 500  # characters of a sub-question, its evidence, a clarify answer
 MAX_FOLLOWUPS = 3  # sub-questions one review round may add

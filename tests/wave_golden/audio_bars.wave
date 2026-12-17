@@ -1,0 +1,5 @@
+제목: 소리 세기(막대)
+style: bars
+x: 시간 s
+range: 0..1
+trace 소리: decay tau=0.3 freq=8 amp=1 noise=0.05 seed=3

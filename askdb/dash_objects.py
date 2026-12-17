@@ -240,7 +240,7 @@ def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
         if not isinstance(wanted, str) or not wanted.strip() or len(wanted) > 200_000:
             raise dash_fs.bad("text: 블록의 글이 필요합니다.")
         found = next((b for b in codes(text) if b["text"] == wanted
-                      and (kind == "code" or b["lang"] in ("diagram", "mermaid"))), None)
+                      and (kind == "code" or b["lang"] in dash_fs.DIAGRAM_LANGS)), None)
         if found is None:
             raise missing()
         key = f"{kind}:{fnv(found['text'])}"

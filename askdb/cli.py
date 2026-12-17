@@ -11,7 +11,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-from . import apps, backends, connections, direct, evals, location, mcp_args, osdep, sources
+from . import apps, backends, connections, direct, evals, hub_cli, location, mcp_args, osdep, sources
 from .config import Project
 from .db import QueryError, run_query
 
@@ -798,6 +798,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--import-settings", metavar="폴더", help="그 폴더의 설정 파일을 복사 (있는 것은 그대로)")
     p.add_argument("--replace", action="store_true", help="--import-settings: 여기 것이 더 오래됐으면 바꾸기 (사본을 남김)")
     p.add_argument("--dismiss", metavar="폴더", help="그 위치를 다시 묻지 않기")
+    hub_cli.add_parser(sub)
     p = sub.add_parser("settings", help="AI 연결 설정 보기·바꾸기")
     p.add_argument("--backend", choices=[*backends.BACKENDS, "none"])
     p.add_argument("--model", help='모델 ID ("" 이면 기본 모델)')
@@ -827,6 +828,9 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(mailbox.diagnose(Path(args.file).expanduser(), args.names, max(1, args.limit)))
     if args.command == "settings":
         settings_command(args.backend, args.model)
+        return
+    if args.command == "hub":
+        hub_cli.command(args)
         return
     if args.command == "connections":
         print(connections.describe(backends.load_settings()[0]))

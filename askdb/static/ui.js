@@ -1,6 +1,7 @@
 // Shared building blocks. Everything from the server reaches the page as text nodes or
 // attributes, never as markup.
 import { isColouring, tokens } from "./code.js";
+import { checkIn } from "./tableqa.js";
 
 let app = null;
 
@@ -365,7 +366,7 @@ export function openDialog({ title, body, footer, onSubmit, onClose, wide = fals
   const opener = document.activeElement;
   const openerKey = opener?.getAttribute?.("data-key");
   const problem = h("div", { class: "dlg-error" });
-  const content = h("div", { class: "dlg-body" }, body);
+  const content = h("div", { class: "dlg-body", tabindex: "0", role: "region", "aria-labelledby": "dlg-title", "data-keyscroll": "" }, body);
   const form = h("form", { novalidate: true },
     h("header", null, h("h2", { id: "dlg-title" }, title),
       btn(null, () => { if (!guard || guard()) dialog.close(); }, { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
@@ -578,6 +579,7 @@ export function dataTable(result, { label, first, key, footer = true, card = tru
           more && btn(short ? `전체 ${num(result.rows.length)}행 보기` : "접기",
             () => { all = !all; paint(); }, { kind: "quiet small", attrs: { "data-key": `${key}-all` } }),
           actions)));
+    checkIn(box);   // the layout gate (tableqa.js)
   };
   paint();
   // Paper has every row: shows all of them and gives back how to fold them again.

@@ -1,8 +1,8 @@
 """Web server: 딥리서치 routes. `ctx` is built by `web.create_app`.
 
 A research runs as one task per research id, held in `hub.research["tasks"]`. Each sub-question holds
-one of the app's answer slots (`ctx.slots`) while it runs, waits for a sync that is swapping its
-warehouse in, and is counted in `hub.research["reading"]` so that a swap waits for it in turn.
+a place of the run queue (`ctx.slots`) for the research's connection at background priority while it runs
+(so does a worker's writing call), waits for a sync that is swapping its warehouse in, and is counted in `hub.research["reading"]` so that a swap waits for it in turn.
 """
 from __future__ import annotations
 
@@ -10,15 +10,30 @@ import asyncio
 import contextlib
 import datetime as dt
 import json
+import time
 import traceback
 import uuid
 
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, apps, backends, chats, research
+from . import agent, apps, autopilot, backends, chats, research, runq, web_wiki_chat, wiki, wiki_send
 from . import research_plan as rp
 from .research import ResearchError
+
+_SEEN: dict = {}  # state.json path -> (mtime_ns, the few fields the side tree needs): a file is read again only when it changed
+_MARK_FIELDS = ("chat", "status", "owner", "heartbeat", "started_at")
+_MARKED = ("running", "planning", "elsewhere", "clarifying", "waiting_plan")  # live, or waiting for the person
+
+
+def _read_state(path) -> dict:
+    """The fields of one research's state.json that its mark needs ({} when it cannot be read)."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {name: state.get(name) for name in _MARK_FIELDS} if isinstance(state, dict) else {}
+
 
 MAX_RUNNING = 3  # researches running at once over all projects (each also holds answer slots)
 MAX_QUESTION = 4000
@@ -61,27 +76,44 @@ def routes(ctx) -> list:
             raise ctx.ApiError(409, "다른 곳(명령줄)에서 진행 중인 조사입니다.", "busy")
         return shown
 
+    def place():
+        """A ticket of the research's connection, behind a person's questions."""
+        return ctx.slots.ticket(research.connection("research").backend, priority=runq.BACKGROUND)
+
     class Gate:
-        """What one sub-question holds while it runs: an answer slot, and the swap gate."""
+        """What one sub-question holds while it runs: a place of the run queue, and the swap gate."""
 
         def __init__(self, hub):
             self.hub = hub
+            self.held: list[runq.Ticket] = []  # alike: whichever is given back
 
         async def __aenter__(self):
-            await ctx.slots.acquire()
+            ticket = place()
+            await ctx.slots.wait(ticket)
             try:
                 while self.hub.sync.get("swapping"):
                     await asyncio.sleep(0.1)
             except BaseException:
-                ctx.slots.release()
+                ctx.slots.give_back(ticket)
                 raise
             state_of(self.hub)["reading"] += 1  # no await since the check: the swap gate sees it
+            self.held.append(ticket)
             return self
 
         async def __aexit__(self, *exc):
             state_of(self.hub)["reading"] -= 1
-            ctx.slots.release()
+            ctx.slots.give_back(self.held.pop())
             return False
+
+    @contextlib.asynccontextmanager
+    async def writing():
+        """The place of a worker's writing or checking call (it reads no warehouse)."""
+        ticket = place()
+        await ctx.slots.wait(ticket)
+        try:
+            yield
+        finally:
+            ctx.slots.give_back(ticket)
 
     def chat_extra(project, node: dict):
         """The chat's scope, as a question of the chat has it (web_cats.scope_hook)."""
@@ -123,15 +155,37 @@ def routes(ctx) -> list:
             except Exception:
                 traceback.print_exc()
                 return None
+            auto_send(project, hub, store, state, cid, entry, report)
             return eid
         return on_done
+
+    def auto_send(project, hub, store, state, cid, entry, report) -> None:
+        """딥리서치가 끝나면 위키에 자동 저장 (off unless set; a delegated run may ask for it with `wiki_auto`): the
+        same note as 위키에 보내기 makes. A failure is kept on the entry, which offers to try again."""
+        try:
+            conf = wiki_send.settings(project)
+            if not (conf["auto_research"] or state.get("wiki_auto") is True):
+                return
+            result = wiki_send.save(project, hub.store, cid, entry, folder=conf["auto_folder"], report=report,
+                                    sources=store.ledger().listed(), project_id=project.root.name)
+            hub.wiki_saved = time.monotonic()
+            hub.store.update_entry(cid, entry["id"], {"wiki_sent": wiki_send.remembered(result)})
+        except Exception as exc:  # the report is in the chat whatever happens here
+            if not isinstance(exc, wiki.WikiError):
+                traceback.print_exc()
+            with contextlib.suppress(Exception):
+                hub.store.update_entry(cid, entry["id"], {"wiki_sent_error": str(exc) or "위키에 저장하지 못했습니다."})
+            return
+        with contextlib.suppress(Exception):   # search and answers find it; a busy warehouse catches up later
+            wiki.index(project)
 
     def launch(name: str, project, hub, rid: str, extra, **options) -> None:
         tasks = state_of(hub)["tasks"]
 
         async def go():
             with apps.clicked():  # started by a person's press, as a question is
-                engine = research.Engine(project, rid, gate=Gate(hub), extra=extra, on_done=posted(project, hub),
+                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra,
+                                         on_done=posted(project, hub),
                                          owner=f"app:{id(ctx)}", **options)
                 await engine.run()
 
@@ -212,8 +266,10 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(409, "이 대화에서 진행 중인 조사가 있습니다.", "busy")
         can_start(project, hub, node)
         extra = chat_extra(project, node)
+        # 알아서 다하기: as the request says, else the person's setting (off unless turned on)
+        auto = data["autopilot"] if type(data.get("autopilot")) is bool else autopilot.load()["research"]
         try:
-            made = research.new_store(project, node["id"], question, scope=node.get("scope"))
+            made = research.new_store(project, node["id"], question, scope=node.get("scope"), autopilot=auto)
         except ResearchError as exc:
             raise refused(exc) from None
         store.name_from_question(node["id"], question)
@@ -327,30 +383,33 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def to_wiki(request):
-        """The report offered as a wiki note under its chat entry; the person still confirms it there."""
-        _, project, hub, store = ctx.open_store(request)
+        """위키에 보내기 of the report: a confirmed note made now (wiki_send), the same as the entry's own send.
+        A report that is not in its chat (a deleted chat) is sent from the research folder."""
+        name, project, hub, store = ctx.open_store(request)
+        data = await ctx.body(request) if await request.body() else {}
         rid = request.path_params["rid"]
         made = owned(project, rid)
         state = made.state()
-        text = made.report()
-        if text is None or not state.get("entry") or not state.get("chat"):
-            raise ctx.ApiError(409, "보고서가 대화에 올라간 뒤 보낼 수 있습니다.", "stale")
-        from . import wiki_chat
+        text, sources = await ctx.blocking(web_wiki_chat.research_parts, project, rid)
+        if text is None:
+            raise ctx.ApiError(409, "조사가 끝나 보고서가 나온 뒤 위키에 보낼 수 있습니다.", "not_ready")
+        entry = None
+        if state.get("chat") and state.get("entry"):
+            with contextlib.suppress(chats.ChatError):
+                entry = next((e for e in await ctx.blocking(store.entries, state["chat"])
+                              if e.get("id") == state["entry"]), None)
+        if entry is not None:
+            return await web_wiki_chat.send_now(ctx, name, project, hub, store, state["chat"], entry, data,
+                                                report=text, sources=sources)
+        alone = {"id": f"r{rid}", "question": state.get("question") or "", "research": rid,
+                 "wiki_sent": state.get("wiki_sent")}
 
-        title = rp.one_line(text.split("\n", 1)[0].lstrip("# "), 120) or "딥리서치 보고서"
-        notes, _ = await ctx.blocking(wiki_chat.prepare, project, state["question"],
-                                      [{"folder": "딥리서치", "title": title, "body": text}])
-        if not notes:
-            raise ctx.ApiError(409, "보고서가 위키 문서로 쓰기에 너무 깁니다. 내려받아 나눠서 옮기세요.", "too_long")
-        try:
-            entries = store.entries(state["chat"])
-        except chats.ChatError as exc:
-            raise ctx.ApiError(exc.status, exc.message, exc.code) from None
-        if not any(e.get("id") == state["entry"] for e in entries):
-            raise ctx.ApiError(404, "보고서 답변을 찾을 수 없습니다.", "not_found")
-        # No await between reading and writing the chat: an answer appended meanwhile is not lost.
-        _rewrite(store, state["chat"], state["entry"], {"wiki_notes": notes})
-        return {"ok": True, "note": {"folder": notes[0]["folder"], "title": notes[0]["title"]}}
+        def remember(kept):
+            fresh = made.state()
+            fresh["wiki_sent"] = kept
+            made.save_state(fresh)
+        return await web_wiki_chat.send_now(ctx, name, project, hub, store, state.get("chat") or "", alone, data,
+                                            report=text, sources=sources, remember=remember)
 
     @ctx.api
     async def put_mode(request):
@@ -397,6 +456,38 @@ def routes(ctx) -> list:
                 for name, hub in ctx.hubs.items()
                 if any(not task.done() for task in state_of(hub)["tasks"].values())]
 
+    def marks(project, hub) -> list[dict]:
+        """The researches of this project that are running or wait for the person, for the side tree: [{chat,
+        status, started_at}]. Stat only on the hot path (the /chats feed asks every second while work goes on);
+        a file is read again when its time changed, the status is worked out again each time (heartbeats go stale)."""
+        found, seen = [], set()
+        base = research.folder(project)
+        try:
+            names = [p for p in base.iterdir() if research.ID.fullmatch(p.name)] if base.is_dir() else []
+        except OSError:
+            return []
+        for folder in names:
+            path = folder / "state.json"
+            seen.add(path)
+            try:
+                stamp = path.stat().st_mtime_ns
+            except OSError:
+                _SEEN.pop(path, None)
+                continue
+            cached = _SEEN.get(path)
+            if cached is None or cached[0] != stamp:
+                cached = _SEEN[path] = (stamp, _read_state(path))
+            state = cached[1]
+            if not state.get("chat") or not state.get("status"):
+                continue
+            status = research.status_of(state, running(hub, folder.name))
+            if status in _MARKED:
+                found.append({"chat": state["chat"], "status": status, "started_at": state.get("started_at")})
+        for path in [p for p in _SEEN if p.parent.parent == base and p not in seen]:
+            del _SEEN[path]
+        return found
+
+    ctx.research_marks = marks
     ctx.shutdown_hooks.append(stopping)
     ctx.activity_hooks.append(activity)
     base = ctx.base + "/research"
@@ -413,20 +504,3 @@ def routes(ctx) -> list:
             Route(one + "/ledger", ledger, methods=["GET"]), Route(one + "/report.md", report, methods=["GET"]),
             Route(one + "/wiki", to_wiki, methods=["POST"])]
 
-
-def _rewrite(store: chats.ChatStore, cid: str, eid: str, fields: dict) -> None:
-    """One entry of a chat with `fields` added, the file written whole (the store has no such call yet)."""
-    path = store._path(cid)
-    with store._writing():
-        lines = path.read_text(encoding="utf-8").splitlines()
-        out = []
-        for line in lines:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                out.append(line)
-                continue
-            if isinstance(entry, dict) and entry.get("id") == eid:
-                line = chats._line({**entry, **fields})
-            out.append(line)
-        research._write(path, "\n".join(out) + "\n")

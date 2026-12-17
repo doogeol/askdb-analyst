@@ -3,7 +3,7 @@
 > 내 PC의 자료를 한곳에 모아, 한국어 질문에 SQL로 직접 계산한 표·차트와 근거로 답하는 개인용 AI 분석 도구입니다.
 
 [![최신 릴리즈](https://img.shields.io/github/v/release/doogeol/askdb-analyst?label=release)](https://github.com/doogeol/askdb-analyst/releases/latest)
-![버전](https://img.shields.io/badge/version-0.8.9-blue)
+![버전](https://img.shields.io/badge/version-0.8.10-blue)
 [![라이선스: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![지원 운영체제: Windows, macOS, Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
 [![시험](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml/badge.svg)](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml)
@@ -114,7 +114,18 @@ flowchart LR
 | 사이드바 정리 | 대화·위키 여러 개 선택, 끌어 놓기, 정렬, **AI로 정리하기** | 사용 가능 |
 | 데스크톱 앱 | Windows·macOS 전용 창, 내 리눅스 계정의 askdb에 ssh로 연결 | 이 PC 사용 가능, 서버 연결 베타 |
 | 저장 위치·백업 | 위치 바꾸기와 옮기기, 자동 백업, 다른 PC로 내보내기 | 사용 가능 |
+| 에이전트 메뉴 | 예약 작업(위키 정리·질문·구독 요약·백과사전), 다른 PC와 공유·구독, 중계 서버(공유와 중계는 기본 꺼짐) | 베타 |
+| 답 방식 | 질문·노트마다 자동(기본)·가벼운·보통·깊은. 깊은은 보조 일꾼 최대 3명이 나눠 조사하고 점검한 뒤 답 하나를 씁니다 ([설명](docs/release-notes-0.8.10.md#답-방식과-보조-일꾼)) | 베타 |
+| 병렬 일꾼 | 지식 정리 작업, 딥리서치, 긴 노트 쓰기를 여러 일꾼이 나눠 동시에 합니다. 호출이 늘고 조직의 요청 한도에 더 빨리 닿을 수 있습니다 | 베타 |
 | 프로그램 이름 변경 | 이름을 damoa로 바꿀 계획입니다(약속이 아닙니다) | 예정 |
+
+### 다른 PC와 공유
+
+`에이전트 › 나의 작업 공유하기`에서 노트·보고서를 묶어 같은 네트워크의 다른 PC에 보여 줄 수 있습니다. 기본은 꺼져 있습니다. 초대 코드를 보내고, 확인 숫자를 비교한 뒤 직접 승인해야 연결됩니다. 구독으로 가져간 사본은 되돌릴 수 없습니다. 실제 PC 두 대로는 확인하지 않았습니다. 자세한 것은 [에이전트 메뉴 릴리즈 설명](docs/release-notes-0.8.10.md#에이전트-메뉴)을 보세요.
+
+### 중계 서버(선택)
+
+PC가 서로 꺼져 있어도 주고받으려면 한 PC를 중계 서버로 씁니다(설정의 `중계 서버 모드` 또는 `askdb hub serve`). 내용은 받는 PC만 열 수 있고, 운영자는 누가 누구와 얼마나 주고받는지만 봅니다. 서비스와 방화벽은 관리자가 직접 설정합니다. [에이전트 메뉴 릴리즈 설명](docs/release-notes-0.8.10.md#에이전트-메뉴)와 [중계 서버 운영 안내](docs/hub-operations.md)를 보세요.
 
 버전마다 들어온 기능은 [CHANGELOG](CHANGELOG.md)와 [안내 목차](docs/guide/README.md#기능과-도착-버전)에 있습니다.
 
@@ -127,6 +138,7 @@ flowchart LR
 | 0.8.7 | 그림·글·읽기 | 문서 속 그림과 표, 답 아래 관련 그림, 긴 대화·긴 답, 위키 노트 크기 한도 없음, JavaScript로 그리는 페이지와 실시간 웹 도구, Outlook 파일 ([설명](docs/release-notes-0.8.7.md)) |
 | 0.8.8 | 대시보드와 내보내기 | 대시보드 트리, 답의 개체마다 대시보드에 고정, 대시보드 안의 웹 앱, 그림 모양 한 벌, 시각화, 공유 파일이 화면과 같게 ([설명](docs/release-notes-0.8.8.md)) |
 | 0.8.9 | 도구와 문서 | 일반 대화, 답의 한국어 점검, 깊이 조사, 자동 정리, 외부 도구(MCP)와 스킬([설명](docs/external-tools.md)), 안내 문서 정리 ([설명](docs/release-notes-0.8.9.md)) |
+| 0.8.10 | 한도·일꾼·위키·에이전트 | 기본 제한 없음과 예상 시간, 대화 세션 유지, 답 방식과 보조 일꾼, 알아서 다하기, 노트 대화, 칸반·타임라인, 대시보드 자유 배치, 파형 그림, 다듬은 파워포인트, 공유 방식 선택(개인 IP·테일스케일·일반 오픈 공유), 에이전트 메뉴, 위키에 보내기와 AI 작업의 백그라운드 실행. 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.md)) |
 
 자세한 설명: [0.8.5 이후 더해진 내용](docs/changes-since-0.8.4.md)
 
@@ -180,6 +192,7 @@ flowchart LR
 - API 키는 설정 폴더의 `vault.json`(본인만 읽기)에만 두고, 프로젝트·백업·로그에 넣지 않습니다.
 - 대화(`chats/`), 올린 파일, 백업은 암호화하지 않습니다. 저장 위치의 권한과 디스크 암호화를 확인하세요.
 - 의미 검색과 글자 인식은 이 PC 안에서 계산합니다.
+- 다른 PC와의 공유는 기본 꺼짐입니다. 승인한 PC에 허락한 묶음만 가린 상태로 나가고, 받은 글은 지시가 아니라 자료로만 다룹니다([에이전트 메뉴](docs/release-notes-0.8.10.md#에이전트-메뉴)). `공유 켜기`나 중계 서버를 켤 때만 다른 PC용 포트가 따로 열립니다.
 
 보안 검토용 상세(위협 모델, 데이터 흐름 표, 제3자 구성 요소): [보안과 개인정보](docs/wiki/보안과-개인정보.md)
 
@@ -226,7 +239,7 @@ flowchart LR
 |---|---|
 | [사용 안내](docs/guide/README.md) | 시작하기부터 명령줄까지 주제별 안내 14편 |
 | [위키 원고](docs/wiki/Home.md) | GitHub 위키에 올릴 설명서(역할별 안내, 참고, 문제 해결) |
-| [CHANGELOG](CHANGELOG.md) · [릴리즈 노트](docs/release-notes-0.8.9.md) | 버전별 변경 |
+| [CHANGELOG](CHANGELOG.md) · [릴리즈 노트](docs/release-notes-0.8.10.md) | 버전별 변경 |
 | [개발자 안내](docs/guide/개발자-안내.md) · [STYLE](docs/STYLE.md) · [RELEASING](docs/RELEASING.md) | 구조, 시험, 문서 규칙, 릴리즈 절차 |
 
 ## 라이선스
@@ -241,5 +254,5 @@ askdb is a personal AI data analyst that runs on your own PC. Point it at folder
 - What leaves the PC: your question, related document chunks and query results go to the AI connection you selected (OpenCode, a server with a compatible chat API, an API, or a command-line AI app you are logged in to). Picture reading and share links are off by default.
 - Secrets: key files are skipped, secret patterns in text are masked (pattern-based, not perfect), API keys live only in a per-user `vault.json`.
 - Downloads: Windows x64, macOS (Apple Silicon) and Linux x64 builds on the releases page; or install from source with Python 3.11+.
-- Status: 0.8.9. Only version 0.6.0 has been checked on the owner's real work PC; later features are covered by automated tests and synthetic data.
+- Status: 0.8.10. Only version 0.6.0 has been checked on the owner's real work PC; later features are covered by automated tests and synthetic data.
 - Docs are in Korean: start with [docs/guide](docs/guide/README.md). License: Apache-2.0.

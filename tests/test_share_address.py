@@ -210,7 +210,7 @@ def test_the_self_test_says_what_it_proves(project):
         port = switch_on(c)
         make(c)
         got = c.post("/api/share/selftest", json={}).json()
-        assert got["ok"] and "다른 PC에서 열리는지는 확인하지 못했습니다" in got["message"]
+        assert got["ok"] and "다른 PC에서 열리는지는 그 PC에서 직접 열어 봐야 압니다" in got["message"]
         c.put("/api/share", json={"host": "nope.invalid"})
         got = c.post("/api/share/selftest", json={}).json()
         assert not got["ok"] and "nope.invalid" in got["message"]
@@ -397,13 +397,14 @@ STATIC = __import__("pathlib").Path(__file__).resolve().parent.parent / "askdb" 
 
 def test_the_screens_have_the_new_words_and_no_inner_html():
     settings, dialog = (STATIC / "sharesettings.js").read_text("utf-8"), (STATIC / "wikishare.js").read_text("utf-8")
+    mode = (STATIC / "sharemode.js").read_text("utf-8")
     for sentence in ("내 개인 IP / 주소 (직접 입력)", "이 PC의 주소에서 고르기", "예: 10.12.34.56 또는 pc-name.company.local",
                      "접속 시험", "이 주소로 열어 보기", "무기한 링크 허용", "새 링크의 기본 기한", "기한이 지난 링크", "공유 주소: "):
         assert sentence in settings, sentence
     for sentence in ("주소가 바뀌었습니다", "새 주소로 다시 만들기", "다시 열기(새 기한)", "1일 연장", "1일 줄이기", "날짜로 바꾸기",
-                     "이 주소로 열어 보기", "(직접 입력)", "무기한", "날짜 직접 정하기…", "곧 끝납니다", "시간대"):
+                     "이 주소로 열어 보기", "(직접 입력)", "무기한", "직접 정함", "곧 끝납니다", "시간대"):
         assert sentence in dialog, sentence
-    for text in (settings, dialog):
+    for text in (settings, dialog, mode):
         assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|window\.open", text)
     assert 'rel: "noopener noreferrer"' in settings and 'rel: "noopener noreferrer"' in dialog
     assert 'value: "unlimited"' not in dialog, "unlimited is offered only from the server's switch"

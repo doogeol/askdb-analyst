@@ -15,6 +15,7 @@ import codecs
 import contextvars
 import datetime as dt
 import json
+import math
 import re
 import secrets
 import threading
@@ -33,13 +34,17 @@ ALLOWED: contextvars.ContextVar = contextvars.ContextVar("askdb_live", default=N
 MAX_SOURCES = 20
 # Budgets of one question, per site (design §14.4). A source may set its own (project.yaml `live_pages` ...)
 # between MINIMA and MAXIMA; 설정 › 실시간 웹 sets a ceiling for every source.
-DEFAULTS = {"pages": 20, "requests": 40, "seconds": 120, "mb": 20}
+# 0.8.10: pages, requests and time have no limit unless the source or 설정 › 실시간 웹 sets one (math.inf here, said
+# as 제한 없음); the amount received keeps one (memory), and so does the web text given to the model (MAX_CONTEXT).
+INF = math.inf
+DEFAULTS = {"pages": INF, "requests": INF, "seconds": INF, "mb": 20}
+UNSET = {"pages": INF, "requests": INF, "seconds": INF, "mb": 100}  # the ceiling when the settings say nothing
 MINIMA = {"pages": 1, "requests": 1, "seconds": 10, "mb": 1}
 MAXIMA = {"pages": 100, "requests": 200, "seconds": 600, "mb": 100}
 KEYS = {"pages": "live_pages", "requests": "live_requests", "seconds": "live_seconds", "mb": "live_mb"}
 MAX_CONTEXT = 120_000  # characters of web text one answer may give the model, all tools together
-MAX_SEARCHES = 10  # site searches of one question
-MAX_MANY, CONCURRENCY = 10, 4  # pages of one read_many; requests in flight at once
+MAX_SEARCHES = None  # site searches of one question: none (was 10); the model is told when it repeats itself
+MAX_MANY, CONCURRENCY = None, 4  # pages of one read_many (none; was 10); requests in flight at once
 REQUEST_TIME = 10  # seconds
 CACHE_TIME, CACHE_PAGES = 60, 30
 SITEMAP_TIME = 600  # seconds a sitemap is kept in this process
@@ -113,7 +118,12 @@ def ceiling() -> dict:
         given = backends.load_settings()[0].get("live_ceiling") or {}
     except Exception:
         given = {}
-    return {key: _number(given.get(key), MAXIMA[key], key) for key in DEFAULTS}
+    return {key: _number(given.get(key), UNSET[key], key) for key in DEFAULTS}
+
+
+def said(n) -> str:
+    """A budget as words: 제한 없음 for none."""
+    return "제한 없음" if n == INF else f"{n:,}"
 
 
 def _number(value, default: int, key: str) -> int:
@@ -123,7 +133,7 @@ def _number(value, default: int, key: str) -> int:
 def budget_of(source: dict, limit: dict | None = None) -> dict:
     """{"pages", "requests", "seconds", "mb"} of one source: its own numbers, else the defaults, never above
     the ceiling."""
-    limit = limit or MAXIMA
+    limit = limit or UNSET
     return {key: min(_number(source.get(KEYS[key]), DEFAULTS[key], key), limit[key]) for key in DEFAULTS}
 
 
@@ -167,8 +177,9 @@ def note(project: Project, names: list[str]) -> str:
     for s in chosen:
         budget = budget_of(s, limit)
         tools = "find_pages, sitemap" + (", site_search" if s.get("search") else "")
+        pages = f"한 질문에 {budget['pages']}쪽까지" if budget["pages"] != INF else "한 질문에 쪽수 제한 없음"
         lines.append(f"- {s['name']}: {s['url']}  (이 주소 아래만{', 내부' if s.get('network') == 'private' else ''}; "
-                     f"한 질문에 {budget['pages']}쪽까지; 쓸 수 있는 찾기: {tools})")
+                     f"{pages}; 쓸 수 있는 찾기: {tools})")
     return ("[실시간 웹] 사용자가 아래 사이트를 지금 읽어도 된다고 허락했다. 자주 바뀌는 내용(오늘 메뉴·공지·환율·상태)이나\n"
             "모아 둔 자료에 없는 페이지를 물으면 run_sql 로 모아 둔 자료를 보기 전에 지금 페이지를 읽어라.\n"
             + "\n".join(lines) + "\n"
@@ -304,7 +315,7 @@ class _Live(website._Crawl):
                 raise website.Failed(f"이 질문에서 읽을 수 있는 양({site.budget['mb']}MB)을 다 썼습니다", stop=True)
             slot = max(now, self.last + self.delay)
             if slot >= end:
-                raise website.Failed(f"실시간 읽기 시간({r.seconds}초)을 다 썼습니다", stop=True)
+                raise website.Failed(f"실시간 읽기 시간({said(r.seconds)}초)을 다 썼습니다", stop=True)
             self.last = slot
             site.requests += 1
         wait = slot - time.monotonic()
@@ -376,8 +387,9 @@ class Reader:
         searches = sum(s.searches for s in self.sites.values())
         left = max(self.seconds - (time.monotonic() - self.started), 0) if self.started else self.seconds
         return {"pages": self.pages, "searches": searches, "web_chars": self.context,
-                "web_chars_left": max(MAX_CONTEXT - self.context, 0), "seconds_left": int(left),
-                "pages_left": {s.name: max(s.budget["pages"] - s.pages, 0) for s in self.sites.values()}}
+                "web_chars_left": max(MAX_CONTEXT - self.context, 0), "seconds_left": None if left == INF else int(left),
+                "pages_left": {s.name: None if s.budget["pages"] == INF else max(s.budget["pages"] - s.pages, 0)
+                               for s in self.sites.values()}}
 
     def _event(self, kind: str, source: str, url: str, state: str = "ok", **more) -> dict:
         event = {"t": "web", "kind": kind, "source": source[:200], "url": url[:500], "at": _now(),
@@ -583,9 +595,9 @@ class Reader:
         _, end = site.job.slot()
         left = end - time.monotonic()
         if left < 2:
-            raise website.Failed(f"실시간 읽기 시간({self.seconds}초)을 다 썼습니다", stop=True)
+            raise website.Failed(f"실시간 읽기 시간({said(self.seconds)}초)을 다 썼습니다", stop=True)
         with self.lock:
-            room = max(site.budget["requests"] - site.requests + 1, 1)  # the slot above is the page itself
+            room = int(max(min(site.budget["requests"] - site.requests + 1, webrender.MAX_REQUESTS), 1))  # the slot above is the page itself
         meter = {"requests": room, "used": 0, "bytes": 0}
         token = webrender.METER.set(meter)
         drawn = None
@@ -720,7 +732,7 @@ class Reader:
         if not isinstance(urls, list) or not urls:
             raise self._fail("urls 에 주소를 1개 이상 넣으세요")
         query = _line(query, 200)
-        wanted = list(dict.fromkeys(str(u) for u in urls))[:MAX_MANY]
+        wanted = list(dict.fromkeys(str(u) for u in urls))[:MAX_MANY]  # MAX_MANY None: all of them
         items: list[dict] = []
         todo: list[tuple[int, _Site, str]] = []
         for n, raw in enumerate(wanted):
@@ -861,7 +873,7 @@ class Reader:
         except ValueError as exc:
             raise self._fail(f"검색하지 않았습니다: {exc}", "", site.name, kind="search") from None
         with self.lock:
-            if sum(s.searches for s in self.sites.values()) >= MAX_SEARCHES:
+            if MAX_SEARCHES is not None and sum(s.searches for s in self.sites.values()) >= MAX_SEARCHES:
                 raise self._fail(f"이 질문에서 할 수 있는 검색({MAX_SEARCHES}번)을 다 했습니다", url, site.name, kind="search")
             site.searches += 1
         if not site.job.in_scope(url):

@@ -5,7 +5,7 @@ import datetime as dt
 
 from starlette.routing import Route
 
-from . import backends, diagram, wiki_due, wiki_links, wiki_notes, wiki_templates
+from . import backends, diagram, layout_qa, wave_data, wave_svg, wiki_due, wiki_links, wiki_notes, wiki_templates
 from .web_wiki_tree import gated, refusing
 
 
@@ -100,22 +100,45 @@ def routes(ctx) -> list:
 
     # --- diagrams (§6) -------------------------------------------------------------------------
 
+    def wave_reply(source, theme, data):
+        reply = wave_svg.app_reply(source, theme, data)
+        if reply.get("frozen") is None and "from" in source:   # 자료 고정본 복사: the fence with its data written in
+            text, count = wave_svg.freeze(source, data)
+            reply["frozen"] = text if count else None
+        return reply
+
+    def wave_guarded(fn, *args):
+        try:
+            return fn(*args)
+        except diagram.DiagramError as exc:
+            text = exc.message if exc.code == "unsupported" else f"{exc.line}번째 줄: {exc.message}"
+            raise ctx.ApiError(422, text, "diagram") from None
+
     @ctx.api
     async def draw(request):
-        ctx.open_project(request)
+        _, project, _ = ctx.open_project(request)
         data = await ctx.body(request)
+        if ctx.string(data, "lang", 10, optional=True) == "wave":  # ```wave: server-drawn, with a data resolver
+            return await ctx.blocking(wave_guarded, wave_reply,
+                                      ctx.string(data, "source", wave_svg.MAX_SOURCE),
+                                      ctx.string(data, "theme", 10, optional=True) or "light",
+                                      wave_data.resolver(project))
         source, theme = ctx.string(data, "source", diagram.MAX_SOURCE), ctx.string(data, "theme", 10, optional=True)
+        asked = data.get("view")   # the width it will be shown in; snapped to the nearest of the checked widths
+        view = 680
+        if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0:
+            view = min(layout_qa.VIEWS, key=lambda v: (abs(v - asked), v))
 
         def render():
             try:
-                return diagram.render(source, theme or "light")
+                return diagram.render(source, theme or "light", view)
             except diagram.DiagramError as exc:
                 # "unsupported" says it for the whole block, so no line
                 text = exc.message if exc.code == "unsupported" else f"{exc.line}번째 줄: {exc.message}"
                 raise ctx.ApiError(422, text, "diagram") from None
 
         found = await ctx.blocking(render)
-        return {"svg": found.svg, "width": found.width, "height": found.height}
+        return {"svg": found.svg, "width": found.width, "height": found.height, "qa": found.qa}
 
     # --- comments (§5) -------------------------------------------------------------------------
 

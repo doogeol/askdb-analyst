@@ -2,16 +2,17 @@
 // indicator, and the review of the proposal. The model only proposes: this file sends the request, shows what came
 // back and hands it to the hooks of `wiki.js`. It calls no page, draft or tree route and touches no editor. The
 // proposal is data: it becomes text nodes only.
-import { h, btn, callout, copyText, fill, icon, iconButton, num, openDialog, openMenu, scopeList, switchControl, toast } from "./ui.js";
+import { h, btn, callout, copyText, fill, num, openDialog, scopeList, summary, switchControl, toast } from "./ui.js";
+import { added, discardJob, jobById, jobList, onJobs, refreshJobs, registerKind, stateOf } from "./aijobs.js";
 import { effortLabel } from "./models.js";
 import { view as diffView } from "./diff.js";
 
-const POLL = 1500;
-// What a running job says it is doing (the server's `stage`), and how far a long one is (`progress`: {sources, section,
-// rest} as [done, of], each only while it applies): a long note is read in chunks, written section by section and a
-// reply cut at the model's length is continued.
-const STAGES = { queued: "AI 차례 대기", search: "AI 자료 찾는 중", sources: "AI 자료 읽는 중", outline: "AI 개요 쓰는 중",
-  retry: "AI 다시 시도 중", rest: "AI 이어 받는 중" };
+// The answer mode of a request: 자동 decides by the request; 가벼운 is one call, 보통 writes several sections at once
+// and checks them against each other, 깊은 also checks each section once.
+const MODES = [["auto", "자동"], ["light", "가벼운"], ["normal", "보통"], ["deep", "깊은"]];
+let nextMode = "";   // chosen with '바꾸기' on a finished request: the next request starts with it
+const AUTO = "알아서 다하기";
+const AUTO_HELP = "새 문서는 확인 없이 바로 만듭니다. 기존 문서 고치기는 제안으로 남아 검토를 기다립니다";
 const PROMISE = "AI는 제안만 합니다. 적용을 눌러도 저장하기 전에는 문서가 바뀌지 않습니다.";
 const COMPARED = "askdb가 계산한 비교입니다. 모델이 쓴 diff가 아닙니다.";
 const EMPTY_NAME = "이름을 입력하세요.";
@@ -21,7 +22,6 @@ const EXAMPLES = {
 };
 
 
-const LOST_JOB = "앱이 다시 시작되어 AI 작업의 결과가 없습니다. 다시 시키세요.";
 const SENT = "AI에게 시켰습니다. 기다리는 동안 다른 일을 해도 됩니다.";
 const GONE = "이미 처리했거나 없는 AI 제안입니다.";
 const STALE = "시킨 뒤에 글이 바뀌어 적용할 수 없습니다. 제안을 복사하거나 다시 시키세요.";
@@ -31,199 +31,72 @@ const CHAT_WORD = /대화|채팅|chat/i;   // a request about a conversation: it
 const MERGE = "고른 참고 노트를 정리해 문서 하나를 새로 만들어 줘.";
 let carry = null;  // {project, refs, chats, scope} of the request that is asked again
 
-// --- the jobs: one for a project, kept by the server; here is what it last said -----------------------------
+// --- the jobs: several at once, kept by the server (aijobs.js); one per page --------------------------------
 
-let app = null, hooks = null, box = null, poller = null, ticker = null, drawn = "", swept = false, marked = "";
-const jobs = new Map();   // project id -> {project, id, running, ..., lost}
-const asked = new Map();  // project id -> how many times it was asked about: an older answer is dropped
+let app = null, hooks = null, marked = "";
+const drafts = new Map();   // "project|mode|path" -> the request typed in a dialog that was closed without sending
 
 const jobUrl = (project, tail = "") => `${app.base(project)}/wiki/ai${tail}`;
-const nameOf = (job) => job.title || "새 노트 초안";
-const reasonOf = (job) => (job.error || "이유를 알 수 없습니다.").split("\n")[0];
-const stateOf = (job) => (job.lost ? "lost" : job.running ? "running" : job.result ? "ready" : "failed");
-const bump = (project) => { asked.set(project, (asked.get(project) || 0) + 1); return asked.get(project); };
-
-// Which job this browser is waiting for, per project: after a restart of askdb the server no longer knows it.
-const known = () => ({ ...(app.pref("aiJobs") || {}) });
-function remember(project, id) {
-  const all = known();
-  if ((all[project] || null) === (id || null)) return;
-  if (id) all[project] = id;
-  else delete all[project];
-  app.setPref("aiJobs", all);
-}
+const nameOf = (job) => job.title || (job.ask ? `새 노트 · ${job.ask.slice(0, 24)}${job.ask.length > 24 ? "…" : ""}` : "새 노트 초안");
+const draftKey = (project, mode, path) => `${project}|${mode}|${path || ""}`;
 
 export function initAssist(given, host) {
   app = given;
   hooks = host;
-  box = h("div", { id: "aijob", role: "region", "aria-label": "AI 작업", hidden: true });
-  document.body.append(box);
-  const back = () => { if (!document.hidden) for (const project of new Set([...jobs.keys(), app.state.id])) refresh(project); };
-  document.addEventListener("visibilitychange", back);
-  addEventListener("focus", back);
-  new MutationObserver(() => { place(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-mode"] });
+  registerKind("wiki", { name: nameOf, open: (job) => openJob(job),
+    // a new note is saved by the server the moment it is written: the list shows it at once, in every window
+    seen: (job) => { if (job.result?.saved) hooks.savedNote(job.project, job.result.saved.path); },
+    arrived: (job) => {
+      const saved = job.result?.saved;
+      if (!saved) return false;
+      toast(`새 노트를 저장했습니다: ${saved.title}`, { ms: 12000, action: { label: "열기", onclick: () => openJob(job) } });
+      return true;
+    } });
+  onJobs(() => {
+    const marks = JSON.stringify(jobList(app.state.id, "wiki").map((j) => [j.path, stateOf(j)]));
+    if (marks !== marked) { marked = marks; hooks.changed(); }
+  });
 }
 
-// A project was opened (or the page was loaded): its job, if it has one, is found again.
+// A project was opened (or the page was loaded): its jobs, if it has any, are found again.
 export function syncAssist(project) {
-  if (!project) return;
-  if (!swept && app.state.status?.projects) {
-    swept = true;
-    for (const other of app.state.status.projects) if (other.id !== project) refresh(other.id);
-  }
-  paint();
-  refresh(project);
+  if (project) refreshJobs(project);
 }
 
-export async function refresh(project) {
-  if (!project || app.state.ended) return;
-  const mine = bump(project);
-  let now;
-  try {
-    now = await app.api(jobUrl(project));
-  } catch (error) {
-    if (error.status === 404 && asked.get(project) === mine) { jobs.delete(project); paint(); }
-    schedule();
-    return;
-  }
-  if (asked.get(project) !== mine) return;
-  const before = jobs.get(project);
-  if (!now.id) {
-    const expected = before?.id || known()[project];
-    remember(project, null);
-    if (before?.lost) { /* said already, and kept until it is closed */ }
-    else if (expected && !(now.gone || []).includes(expected)) {
-      jobs.set(project, { project, id: expected, lost: true, title: before?.title || "" });
-      toast(LOST_JOB, { ms: 8000 });
-    } else jobs.delete(project);
-  } else if (now.code === "stopped") {
-    jobs.delete(project);
-    remember(project, null);
-  } else {
-    const job = { ...now, project };
-    jobs.set(project, job);
-    remember(project, now.id);
-    if (before?.running && before.id === now.id && !now.running) arrived(job);
-  }
-  paint();
-  schedule();
-}
+export const refresh = (project) => refreshJobs(project);
 
-function arrived(job) {
-  const ready = !!job.result;
-  toast(ready ? `AI 제안 도착: ${nameOf(job)}` : `AI 답을 받지 못했습니다: ${nameOf(job)} — ${reasonOf(job)}`,
-    { ms: ready ? 8000 : 20000, action: { label: "보기", onclick: () => openJob(job.project) } });
-}
+const jobAt = (path) => jobList(app?.state.id, "wiki").find((j) => j.path && j.path === path) || null;
 
-function schedule() {
-  clearTimeout(poller);
-  const running = [...jobs.values()].filter((job) => job.running);
-  if (running.length && !app.state.ended) poller = setTimeout(() => running.forEach((job) => refresh(job.project)), POLL);
-}
-
-async function discard(project, id) {
-  bump(project);
-  if (jobs.get(project)?.id === id) jobs.delete(project);
-  remember(project, null);
-  paint();
-  try {
-    await app.api(jobUrl(project, "/cancel"), "POST", { id });
-  } catch (error) {
-    toast(error.message);
-  }
-  app.announceJob(project);
-  refresh(project);
-}
-
-async function stopJob(job) {
-  await discard(job.project, job.id);
-  toast("AI를 중지했습니다.");
-}
-
-// What the tree and the page bar mark: "running", "ready" or "".
+// What the tree and the page bar mark: "running", "ready", "failed" or "".
 export function assistAt(path) {
-  const job = jobs.get(app?.state.id);
-  if (!job || !job.path || job.path !== path) return "";
-  return job.running ? "running" : job.result ? "ready" : "failed";
+  const job = jobAt(path);
+  return job ? stateOf(job) : "";
 }
 
-// --- the indicator ------------------------------------------------------------------------------------------
-
-function place() {
-  if (!box) return;
-  const foot = app.state.mode === "app" ? null : document.getElementById("statusbar");
-  if (foot) { if (box.parentNode !== foot) foot.insertBefore(box, foot.querySelector(".sb-tail")); }
-  else if (box.parentNode !== document.body) document.body.append(box);
+// The page's own job (its proposal, or why it failed).
+export function openJobAt(path) {
+  const job = jobAt(path);
+  if (job) openJob(job);
 }
 
-const clock = (since) => {
-  const seconds = Math.max(0, Math.round((Date.now() - (Date.parse(since) || Date.now())) / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-};
-
-function progressOf(job) {
-  const { sources, section, rest } = job.progress || {};
-  const of = (pair) => `${num(pair[0])}/${num(pair[1])}`;
-  return [sources && `자료 읽는 중 ${of(sources)}`, section && `${of(section)} ${job.mode === "edit" ? "부분" : "섹션"}`,
-    rest && `이어 쓰는 중 ${of(rest)}`].filter(Boolean).join(" · ");
+// The jobs of this project as the sidebar marks need them: [{path, state, since}], the note of a job being the page it
+// works on or, for a new note, the page that was saved the moment it was written (until the person has seen it).
+export function assistJobs() {
+  return jobList(app?.state.id, "wiki").map((job) => ({ path: job.path || job.result?.saved?.path || "", state: stateOf(job),
+    since: job.started_at || null })).filter((job) => job.path);
 }
 
-function wordOf(job) {
-  const state = stateOf(job);
-  if (state === "running") {
-    const more = progressOf(job);
-    return more ? `AI ${more}` : STAGES[job.stage] || "AI 작성 중";
-  }
-  return state === "ready" ? "AI 제안 도착" : state === "lost" ? "AI 작업이 사라짐" : "AI 답을 받지 못함";
-}
-
-function rowOf(job) {
-  const state = stateOf(job), here = job.project === app.state.id;
-  const project = !here && app.state.status?.projects.find((p) => p.id === job.project);
-  const title = [nameOf(job), project && (project.name || project.id)].filter(Boolean).join(" · ");
-  const seconds = state === "running" && h("span", { class: "aj-time", "data-since": job.started_at, "aria-hidden": "true" });
-  const main = h("button", { type: "button", class: "aj-main", "data-key": `aj-open-${job.project}`,
-    "aria-label": `${wordOf(job)}: ${title}`,
-    "data-tip": `${wordOf(job)}: ${title}${state === "failed" ? ` — ${reasonOf(job)}` : ""}`,
-    onclick: (e) => {
-      // the narrow rail shows the glyph only: what can be done is in a menu
-      if (document.documentElement.hasAttribute("data-rail") && state === "running") {
-        openMenu(e.currentTarget, [{ label: `${title} 열기`, icon: "doc", onSelect: () => openJob(job.project) },
-          { label: "AI 중지", icon: "stop", onSelect: () => stopJob(job) }]);
-      } else openJob(job.project);
-    } },
-  state === "running" ? h("span", { class: "spin", "aria-hidden": "true" }) : icon(state === "ready" ? "spark" : "warn", "s16"),
-  h("span", { class: "aj-text" }, h("span", { class: "aj-word" }, wordOf(job), seconds), h("span", { class: "aj-title" }, title)));
-  let side = null;
-  if (state === "running") {
-    side = iconButton("stop", "AI 중지", () => stopJob(job), { cls: "small aj-side" });
-    side.setAttribute("data-key", `aj-stop-${job.project}`);
-  } else if (state !== "ready") {
-    side = iconButton("x", "지우기", () => discard(job.project, job.id), { cls: "small aj-side" });
-    side.setAttribute("data-key", `aj-drop-${job.project}`);
-  }
-  return h("div", { class: "aj-row", "data-state": state }, main, side);
-}
-
-function tick() {
-  for (const node of box.querySelectorAll(".aj-time")) node.textContent = ` · ${clock(node.dataset.since)}`;
-}
-
-function paint() {
-  if (!box) return;
-  const list = [...jobs.values()];
-  const sig = JSON.stringify([app.state.id, list.map((j) => [j.project, j.id, stateOf(j), wordOf(j), nameOf(j)])]);
-  if (sig !== drawn) {
-    drawn = sig;
-    fill(box, list.map(rowOf));
-    box.hidden = !list.length;
-  }
-  place();
-  tick();
-  clearInterval(ticker);
-  if (list.some((j) => j.running)) ticker = setInterval(tick, 1000);
-  const marks = JSON.stringify(list.filter((j) => j.project === app.state.id).map((j) => [j.path, stateOf(j)]));
-  if (marks !== marked) { marked = marks; hooks.changed(); }
+// '자동 → 깊게 · 바꾸기': what was chosen for the request, and another way for the next one.
+function pickLine(job) {
+  if (!job.pick) return null;
+  const line = h("p", { class: "help wa-pick-line", title: job.pick.reason }, `답 방식: ${job.pick.label} · `);
+  const choose = () => MODES.map(([value, word]) => btn(word, () => {
+    nextMode = value;
+    toast(`다음 요청은 '${word}' 방식으로 시킵니다`);
+  }, { kind: "quiet small", attrs: { "data-key": `wa-mode-next-${value}` } }));
+  const change = btn("바꾸기", () => { change.replaceWith(...choose()); }, { kind: "quiet small", attrs: { "data-key": "wa-mode-change" } });
+  line.append(change);
+  return line;
 }
 
 // The project of the job is opened first: its notes and its pages are what the review is drawn from.
@@ -235,29 +108,39 @@ async function reach(project) {
   return app.state.id === project;
 }
 
-export async function openJob(project) {
-  if (!(await reach(project))) return;
-  await refresh(project);
-  const job = jobs.get(project);
-  if (!job) { toast(GONE); return; }
-  const state = stateOf(job);
-  if (state === "ready") review(job);
-  else if (state === "failed") failure(job);
-  else if (state === "lost") toast(LOST_JOB, { ms: 8000 });
-  else if (job.path) hooks.open(job.path);
-  else app.go("wiki", project);
+export async function openJob(job) {
+  if (!(await reach(job.project))) return;
+  if (app.state.view !== "wiki") {   // the review is the wiki's: its page (or the wiki) is shown first
+    if (job.path) hooks.open(job.path);
+    else app.go("wiki", job.project);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await refreshJobs(job.project);
+  const now = jobById(job.id);
+  if (!now) { toast(GONE); return; }
+  const state = stateOf(now);
+  if (state === "ready" && now.result?.made) { madeNote(now); return; }  // 알아서 다하기: what it decided is read first
+  if (state === "ready" && now.result?.saved) {   // already saved: opening it is seeing it
+    hooks.open(now.result.saved.path);
+    discardJob(now);
+    return;
+  }
+  if (state === "ready") review(now);
+  else if (state === "failed") failure(now);
+  else if (now.path) hooks.open(now.path);
+  else toast(`AI가 '${nameOf(now)}'을(를) 쓰는 중입니다. 끝나면 알려 드립니다.`);
 }
 
 function failure(job) {
   const dialog = openDialog({ title: "AI에게 시키기",
     body: callout("warn", h("p", { class: "message" }, job.error || "답을 받지 못했습니다.")),
-    footer: [btn("지우기", () => { dialog.close(); discard(job.project, job.id); }, { attrs: { "data-key": "wa-drop" } }),
+    footer: [btn("지우기", () => { dialog.close(); discardJob(job); }, { attrs: { "data-key": "wa-drop" } }),
       job.code === "ai_not_ready" && btn("설정 열기", () => { dialog.close(); app.go("settings"); }),
       btn("다시 시키기", () => { dialog.close(); retry(job); }, { kind: "primary", attrs: { "data-key": "wa-again" } })] });
 }
 
 async function retry(job) {
-  await discard(job.project, job.id);
+  await discardJob(job);
   carry = { project: job.project, refs: job.refs || [], chats: job.chats || [], scope: job.scope || [] };
   if (app.state.id === job.project) await hooks.again(job);
 }
@@ -271,9 +154,11 @@ export async function openAssist(opts) {
   const project = app.state.id, turn = app.state.turn;
   const scopes = (opts.scopes || []).map((s) => ({ ...s, chars: s.to - s.from }));
   let chosen = scopes[0]?.key || "";          // the part, when there is one: it is offered first
-  let ask = opts.ask || "", folder = opts.folder ?? "";
+  // what was typed in a dialog closed without sending comes back (a draft of the request)
+  const keyOfDraft = draftKey(project, mode, opts.path);
+  let ask = opts.ask || drafts.get(keyOfDraft) || "", folder = opts.folder ?? "";
   let evidence = mode === "new" && !!app.state.project?.warehouse.exists;
-  let state = "opening", replace = false, closed = false;
+  let state = "opening", replace = false, closed = false, delivered = false, delegate = false;
   // the model, the sources and the reference notes of this request; nothing chosen is sent as nothing
   const again = carry?.project === project ? carry : null;
   carry = null;
@@ -281,12 +166,19 @@ export async function openAssist(opts) {
   let scope = again?.scope || [];
   const refs = new Set(again?.refs || []);
   const chatIds = new Set(again?.chats || []);
+  let answerMode = nextMode || "auto";
+  nextMode = "";
   const stored = app.pref("aiModel") || {};
   let model = stored.model || "", effort = stored.effort || "";
 
   const holder = h("div", { class: "wa" });
   const dialog = openDialog({ title: "AI에게 시키기", wide: true, body: [holder], footer: [h("span")],
-    onSubmit: () => { if (state === "ask") start(); }, onClose: () => { closed = true; } });
+    onSubmit: () => { if (state === "ask") start(); },
+    onClose: () => {
+      closed = true;
+      if (!delivered && ask.trim()) drafts.set(keyOfDraft, ask);   // closable at any time: the request is kept
+      else if (delivered) drafts.delete(keyOfDraft);
+    } });
   const footer = dialog.form.querySelector("footer");
   const here = () => !closed && turn === app.state.turn;
 
@@ -343,6 +235,13 @@ export async function openAssist(opts) {
     paint();
     return h("div", { class: "row wa-model" }, h("div", { class: "field" }, h("label", { for: "wa-model" }, "모델"), select),
       h("div", { class: "field" }, h("label", { for: "wa-effort" }, "추론 강도"), levels));
+  }
+
+  function modeField() {
+    return h("fieldset", { class: "wa-scope" }, h("legend", null, "답 방식"),
+      h("div", { class: "seg" }, MODES.map(([value, word]) => h("label", null,
+        h("input", { type: "radio", name: "wa-mode", value, checked: value === answerMode, "data-key": `wa-mode-${value}`,
+          onchange: () => { answerMode = value; } }), h("span", null, word)))));
   }
 
   function scopeField(check) {
@@ -509,8 +408,15 @@ export async function openAssist(opts) {
     const warehouse = !!app.state.project?.warehouse.exists;
     const toggle = switchControl({ label: "자료에서 찾아 근거로 쓰기", key: "wa-evidence", checked: evidence, disabled: !warehouse,
       onchange: (next) => { evidence = next; check(); } });
-    show("ask", [h("div", { class: "field" }, h("label", { for: "wa-ask" }, "무엇을 할까요?"), box), range, where,
-      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sources, referred?.node, talking?.node, models, sent,
+    const autopilot = h("div", { class: "field" }, h("label", { class: "check" },
+      h("input", { type: "checkbox", checked: delegate, "aria-describedby": "wa-auto-help", "data-key": "wa-autopilot",
+        onchange: (e) => {
+          delegate = e.currentTarget.checked;
+          app.api("/api/autopilot", "PUT", { wiki: delegate }).catch(() => {});
+        } }), AUTO), h("p", { class: "help", id: "wa-auto-help" }, AUTO_HELP));
+    show("ask", [h("div", { class: "field" }, h("label", { for: "wa-ask" }, "무엇을 할까요?"), box), range, where, autopilot,
+      toggle, !warehouse && h("p", { class: "help" }, "먼저 동기화하세요."), sources, referred?.node, talking?.node, modeField(),
+      models, sent,
       code === "ai_not_ready" && h("div", { class: "row" }, settings())], [close, go]);
     if (problem) dialog.setError(new Error(problem));
     if (referred) referred.paint();
@@ -519,20 +425,35 @@ export async function openAssist(opts) {
     box.focus({ preventScroll: true });
   }
 
-  // One job for a project: what runs, or waits for its review, is said before another is asked for.
+  // One job for a page: what runs, or waits for its review, on this same page is said before another is asked for.
+  // New notes and other pages are never held back.
   function taken(job) {
     const name = `'${nameOf(job)}' ${job.mode === "new" ? "초안" : "문서"}`;
     if (job.running) {
-      show("taken", callout("info", h("p", { class: "message" },
-        `AI가 지금 ${name} 작업을 하는 중입니다. 프로젝트마다 한 번에 하나만 시킬 수 있습니다.`)),
+      show("taken", [callout("info", h("p", { class: "message" },
+        `AI가 지금 ${name} 작업을 하는 중입니다. 한 문서에는 한 번에 하나만 시킬 수 있습니다. `
+        + "다른 문서나 새 노트는 지금 시킬 수 있고, 기다리는 동안 다른 일을 해도 됩니다.")), workerList(job)],
       [shutButton(), btn("중지", async () => { await stopJob(job); if (here()) asking(); },
         { glyph: "stop", attrs: { "data-key": "wa-stop" } })]);
     } else {
       show("taken", callout("info", h("p", { class: "message" },
         `${name}의 AI 제안이 아직 있습니다. 먼저 적용하거나 버리세요.`)),
       [shutButton(), btn("버리고 새로 시키기", () => { replace = true; asking(); }, { attrs: { "data-key": "wa-replace" } }),
-        btn("제안 보기", () => { dialog.close(); openJob(project); }, { kind: "primary", attrs: { "data-key": "wa-see" } })]);
+        btn("제안 보기", () => { dialog.close(); openJob(job); }, { kind: "primary", attrs: { "data-key": "wa-see" } })]);
     }
+  }
+
+  function workerList(job) {
+    const crew = job.progress?.workers;
+    if (!crew) return null;
+    return h("div", null, h("p", { class: "help", role: "status" }, crew.line),
+      h("ul", { class: "wa-notices" }, (crew.items || []).map((item) => h("li", null,
+        [item.label, item.state === "running" && item.role_word, item.state_word].filter(Boolean).join(" · ")))));
+  }
+
+  async function stopJob(job) {
+    await discardJob(job);
+    toast("AI를 중지했습니다.");
   }
 
   async function start() {
@@ -541,37 +462,32 @@ export async function openAssist(opts) {
     if (mode === "edit" && !part) return;
     const wanted = request();
     if (!talked().length && !skipChat && CHAT_WORD.test(wanted) && talks?.chats?.length) { chatOffer(); return; }
-    const given = { mode, ask: wanted, evidence, ...(replace ? { replace: true } : {}),
+    const given = { mode, ask: wanted, evidence, autopilot: delegate, answer_mode: answerMode, ...(replace ? { replace: true } : {}),
       ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(evidence && scope.length ? { scope } : {}),
       ...(picks().length ? { refs: picks().map((n) => n.path) } : {}),
       ...(talked().length ? { chats: talked().map((c) => c.id) } : {}),
       ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: part.from, to: part.to } : { folder }) };
     show("sending", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
       h("span", { role: "status" }, "보내는 중")), [shutButton()]);
-    bump(project);
     let reply;
     try {
       reply = await app.api(jobUrl(project), "POST", given);
     } catch (error) {
-      if (!here()) { toast(error.message, { ms: 8000 }); return; }
+      if (!here()) { drafts.set(keyOfDraft, ask); toast(error.message, { ms: 8000 }); return; }
       if (error.code === "busy" || error.code === "waiting") {
-        await refresh(project);
-        const job = jobs.get(project);
+        await refreshJobs(project);
+        const job = (opts.path && jobAt(opts.path)) || null;
         if (here() && job && (job.running || job.result)) { taken(job); return; }
       }
       if (here()) asking(error.message, error.code);
       return;
     }
     // Closing the dialog now cancels nothing: the job is the indicator's.
-    bump(project);
-    jobs.set(project, { project, id: reply.id, running: true, stage: evidence ? "search" : "model", mode,
+    delivered = true;
+    drafts.delete(keyOfDraft);
+    added(project, { id: reply.id, kind: "wiki", autopilot: delegate, stage: evidence ? "search" : "model", mode,
       path: mode === "edit" ? opts.path : null, title: mode === "edit" ? opts.title : "", ask: wanted, folder,
-      refs: given.refs || [], chats: given.chats || [], scope: given.scope || [],
-      started_at: new Date().toISOString() });
-    remember(project, reply.id);
-    paint();
-    schedule();
-    app.announceJob(project);
+      refs: given.refs || [], chats: given.chats || [], scope: given.scope || [], target: mode === "edit" ? `wiki:${opts.path}` : null });
     dialog.close();
     toast(SENT);
   }
@@ -579,10 +495,13 @@ export async function openAssist(opts) {
   show("opening", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
     h("span", { role: "status" }, "연결을 확인하는 중")), [shutButton("취소")]);
   const quiet = (url) => app.api(url).catch(() => null);
-  [, , catalog, cats, listed, talks] = await Promise.all([refresh(project), app.loadStatus().catch(() => {}),
-    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes")), quiet(jobUrl(project, "/chats"))]);
+  let pilot;
+  [, , catalog, cats, listed, talks, pilot] = await Promise.all([refreshJobs(project), app.loadStatus().catch(() => {}),
+    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes")), quiet(jobUrl(project, "/chats")),
+    quiet("/api/autopilot")]);
+  delegate = pilot?.wiki === true;
   if (!here()) return;
-  const job = jobs.get(project);
+  const job = mode === "edit" ? jobAt(opts.path) : null;
   if (job && (job.running || job.result)) taken(job);
   else asking();
 }
@@ -603,7 +522,18 @@ function fitted(result, now) {
   return { ...result, base: now, text: made.join("\n") };
 }
 
+// 알아서 다하기 made the note already: it is said so, and opened from here; its steps are folded.
+function madeNote(job) {
+  const made = job.result.made, log = Array.isArray(job.result.log) ? job.result.log : [];
+  const dialog = openDialog({ title: "AI 작업 결과", wide: true, onClose: () => discardJob(job),
+    body: [h("div", { class: "wa" }, callout("good", h("p", { class: "message" }, `새 문서를 만들었습니다: ${made.title || made.path}`)),
+      log.length > 0 && h("details", { class: "ap-log" }, summary("단계 기록"), h("ol", null, log.map((line) => h("li", null, line)))))],
+    footer: [btn("닫기", () => dialog.close(), { attrs: { "data-key": "wa-close" } }),
+      btn("열기", () => { dialog.close(); hooks.open(made.path); }, { kind: "primary", attrs: { "data-key": "wa-open-made" } })] });
+}
+
 async function review(job) {
+  if (job.result?.made) { madeNote(job); return; }
   const { project } = job, turn = app.state.turn;
   let result = job.result, problem = "", folders = null, title = result.title, folder = job.folder || "";
   const mode = result.mode;
@@ -628,7 +558,7 @@ async function review(job) {
     body: [holder], footer: [h("span")] });
   const footer = dialog.form.querySelector("footer");
   const show = (body, buttons) => { fill(holder, body); fill(footer, buttons); };
-  const drop = () => { dialog.close(); discard(project, job.id); };
+  const drop = () => { dialog.close(); discardJob(job); };
 
   function preview() {
     const node = h("div", { class: "wa-preview wk-prose", tabindex: "0", role: "region", "aria-label": "AI 제안 미리보기",
@@ -676,8 +606,9 @@ async function review(job) {
     const more = btn("다시 시키기", again, { attrs: { "data-key": "wa-again" } });
     const head = h("p", { class: "wa-head" }, h("span", null, result.summary || "요약 없음"),
       !result.unchanged && result.patch && h("span", { class: "wa-count mono" }, `+${num(result.patch.added)} −${num(result.patch.deleted)}`));
+    const way = pickLine(job);
     if (result.unchanged) {
-      show([head, callout("info", h("p", { class: "message" }, "바꿀 것이 없다고 답했습니다."))],
+      show([head, way, callout("info", h("p", { class: "message" }, "바꿀 것이 없다고 답했습니다."))],
         [btn("닫기", drop, { attrs: { "data-key": "wa-close" } }), more]);
       more.focus({ preventScroll: true });
       return;
@@ -709,7 +640,7 @@ async function review(job) {
       if (mode === "new" && !title.trim()) { dialog.setError(new Error(EMPTY_NAME)); return; }
       apply.disabled = true;
       dialog.setError(null);
-      const done = () => { dialog.close(); discard(project, job.id); };
+      const done = () => { dialog.close(); discardJob(job); };
       try {
         if (mode === "new") await hooks.create(result, { title, folder, close: done });
         else await hooks.apply(result, job.path, { close: done });
@@ -719,7 +650,7 @@ async function review(job) {
       }
     }, { kind: "primary", attrs: { "data-key": "wa-apply" } });
     if (problem) apply.disabled = true;
-    show([problem && callout("warn", h("p", { class: "message", role: "alert" }, problem)), head, notices, where, name,
+    show([problem && callout("warn", h("p", { class: "message", role: "alert" }, problem)), head, way, notices, where, name,
       tabs, shown, h("p", { class: "help" }, sentLine()),
       mode === "edit" && h("p", { class: "help" }, "적용 전 글은 '이전 버전'에 남습니다.")], [dropIt, more, copy, apply]);
     // not on 적용: an Enter pressed for something else must not apply
@@ -728,3 +659,7 @@ async function review(job) {
 
   proposal();
 }
+
+// The next dialog of `openAssist` for this project starts with these references ticked (a note conversation's
+// 이 답으로 노트 고치기 제안 ticks the conversation under 참고 대화).
+export const carryOver = (project, given) => { carry = { project, refs: [], scope: [], chats: [], ...given }; };

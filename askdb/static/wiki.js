@@ -11,22 +11,28 @@ import { saveAsTemplate } from "./wikitemplates.js";
 import { dueChip, isDue, openDue } from "./wikidue.js";
 import { openGraph } from "./wikigraph.js";
 import { diagramNode } from "./wikidiagram.js";
+import { checkIn } from "./tableqa.js";
+import { scheduleNode, todayLocal } from "./scheduleview.js";
+import { openSchedule } from "./wikischedule.js";
 import { createComments } from "./wikicomments.js";
 import { openRequests, requestFromFile } from "./wikirequests.js";
 import { openReadText } from "./wikireadtext.js";
-import { createEditor } from "./wikiedit.js";
+import { createEditor, lineEnd, offsetOfLine } from "./wikiedit.js";
 import { createBlocks } from "./wikiblocks.js";
 import { createImages } from "./wikiimage.js";
 import { createComfort } from "./wikimenu.js";
 import { view as diffView } from "./diff.js";
 import { createFind } from "./wikifind.js";
-import { assistAt, initAssist, openAssist, openJob, refresh, syncAssist } from "./wikiai.js";
+import { assistAt, assistJobs, initAssist, openAssist, openJobAt, refresh, syncAssist } from "./wikiai.js";
+import { hold as holdItems } from "./aijobs.js";
 import { openShare, shareChip } from "./wikishare.js";
 import { hooks as faithfulHooks, exportPdf } from "./wikiapps.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
 import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks as viewHooks, imagePath, infoButton, linkKey, onGrown,
   outlineOf, partsOf, plainExcerpt, reach, resolvePage, scrollToHeading, shiftLines, textOutline } from "./wikiview.js";
+import * as notechat from "./notechat.js";
 import { LINK_MARK, dropTitle, evidenceRange, marked, memoAt, readable, tableLinks, unlink, withoutFront } from "./wikitext.js";
+import { keyRows as scrollRows } from "./keyscroll.js";
 
 const POLL = 1500;
 const GROUPS = [["terms", "용어"], ["rules", "규칙"], ["topics", "주제"], ["sources", "자료 개요"]];
@@ -87,9 +93,26 @@ const KEEPALIVE_MAX = 60000;   // bytes of a request the browser still sends whe
 const keepable = (record, text) => text.length <= KEEPALIVE_MAX && new Blob([JSON.stringify(record)]).size <= KEEPALIVE_MAX;
 const MOVE_WAIT = 1000;        // how long another page waits for a save in flight
 
+// What the note sidebar (notechat.js) may ask of this screen.
+const chatHost = {
+  visible: () => visible && app.wikiFront?.() !== false,
+  page: () => (page ? { path: page.path, title: page.data?.title || entryOf(page.path)?.title || "", kind: page.data?.kind,
+    editable: !!page.data && canEdit(page.data), ready: !!page.data } : null),
+  edit: () => (page ? edits.get(page.path) || null : null),          // {ed, view, blocks, preview} or null
+  unsaved: () => { const edit = page && edits.get(page.path); return !!edit && (pending(edit) || !!edit.hold); },
+  scroll: () => col.querySelector(".wk-scroll"),
+  text: () => (page?.data ? (edits.get(page.path) ? edits.get(page.path).ed.value() : withoutFront(page.data.text)) : null),
+  open: (path, heading) => openLink(path, heading),
+  apply: (result, path) => applyJob(result, path, { close() {} }),   // the reviewed, undoable insert
+  askAI: (ask) => askAI(ask),
+  relayout: () => layout(),
+  listing: () => data,                                               // the folders and pages the scope picker draws
+};
+
 export function init(given) {
   app = given;
   initAssist(app, { textNow, apply: applyJob, create: createJob, again: askAgain, folders: jobFolders, open: (path) => go(path),
+    savedNote,
     render: (rel, value) => renderText(rel ? unmarked(value) : value, new Map(), { rel, proposal: true }) || h("div", { class: "md" }),
     changed: () => {
       if (!visible || !data) return;
@@ -123,6 +146,7 @@ export function init(given) {
   list = h("div", { class: "wk-list", "data-scroll": "wk-list" });
   tree = createTree({
     aiAt: (path) => assistAt(path),
+    aiJobs: () => assistJobs(),
     app,
     data: () => data,
     reload: () => load(),
@@ -152,7 +176,9 @@ export function init(given) {
   requestButton.hidden = true;
   side = h("aside", { class: "wk-side", "aria-label": "문서 목록" },
     search, filterSeg, adds, tree.bar, h("div", { class: "wk-sidetools" }, dueButton,
-      btn("링크 그래프", () => showGraph(null), { kind: "quiet small", attrs: { "data-key": "wk-graph" } }), requestButton), card, list);
+      btn("일정 모아보기", showSchedule, { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-schedule" } }),
+      btn("링크 그래프", () => showGraph(null), { kind: "quiet small", attrs: { "data-key": "wk-graph" } }),
+      btn("위키에 질문", () => notechat.openWiki(), { kind: "quiet small", attrs: { "data-key": "wk-ask" } }), requestButton), card, list);
   col = h("div", { class: "wk-page" });
   info = createInfo({ setProps, go: (path) => go(path), close: () => closeInfo(true), history: () => openHistory(),
     check: () => setProps({}, "check"), graph: () => showGraph(page?.path) });
@@ -160,6 +186,7 @@ export function init(given) {
   info.el.append(comments.el);
   const scrim = h("div", { class: "wk-scrim", "aria-hidden": "true", onclick: () => closeInfo(true) });
   main = h("section", { class: "wk-main", "aria-label": "문서", "data-info": "closed" }, col, scrim, info.el);
+  notechat.mount({ app, main, col, info: info.el, host: chatHost });   // the sidebar: 대화 and 정보
   grid = h("div", { class: "wk" }, side, main);
   side.hidden = true;  // until there is a list
   app.pane("wiki", side, grid);  // on the desktop the list is in the sidebar
@@ -383,6 +410,7 @@ export function reset() {
   }
   edits.clear();
   infoOpen = false;
+  notechat.reset();
   tree.reset();
   headFor = "";  // the heading is rebuilt for the new project; the banner may sit beside it
   side.hidden = true;
@@ -422,6 +450,8 @@ const needsLook = (p) => p.kind !== "index" && p.kind !== "note" && p.status !==
   && (p.stale || (p.status === "draft" && p.origin !== "human"));
 
 const showDue = () => openDue(app, { open: (path) => go(path), changed: afterCheck }).catch((error) => toast(error.message || String(error)));
+
+const showSchedule = () => openSchedule(app, { open: (path) => go(path), today: todayLocal() }).catch((error) => toast(error.message || String(error)));
 
 const showGraph = (path) => openGraph(app, { path: path && path !== "index.md" ? path : null, open: (to) => go(to) });
 
@@ -712,6 +742,15 @@ const argOf = (path) => ({ rest: path === "index.md" ? ["index", "index"] : path
 // Leaving a page with typed text asks first (design 6.4); the same dialog guards the other ways out (onHash).
 const go = (path) => guarded(() => app.go("wiki", app.state.id, argOf(path)), path);
 const toList = () => guarded(() => app.go("wiki"));
+// The history of a page asked for from another view (에이전트 › 다른 PC가 고친 문서): opened once the page is read.
+let historyWanted = "";
+
+export function openHistoryOf(path) {
+  historyWanted = path.endsWith(".md") ? path : `${path}.md`;
+  if (page?.path === historyWanted) page.key = null;  // the same page is read again
+  app.go("wiki", app.state.id, argOf(historyWanted));
+}
+
 // The page a route names: `index/index` is index.md; an old address without `.md` still opens.
 const relOf = (rest) => (rest.join("/") === "index/index" || rest.join("/") === "index" ? "index.md"
   : rest.join("/").endsWith(".md") ? rest.join("/") : `${rest.join("/")}.md`);
@@ -729,7 +768,7 @@ function paintList() {
   if (!data) return;
   const wanted = term.trim().normalize("NFC").toLocaleLowerCase();
   if (!wanted && only === "all") {
-    if (list.firstChild !== tree.el || list.childElementCount !== 1) fill(list, tree.el);
+    if (list.firstChild !== tree.el || list.childElementCount !== 2) fill(list, tree.el, tree.bound);
     tree.paint();
     return;
   }
@@ -909,9 +948,11 @@ const KEYS_EDIT = [["지금 저장", "S"], ["굵게", "B"], ["기울임", "I"], 
   ["본문", "Alt+0"], ["실행 취소", "Z"], ["다시 실행", "Shift+Z"]].map(([what, key]) => [what, `${MOD_WORD}+${key}`]);
 const KEYS_NOTEPAD = MOD_WORD === "Cmd"
   ? [["찾기", "Cmd+F"], ["다음 / 이전 찾기", "Cmd+G / Cmd+Shift+G, F3"], ["바꾸기", "Cmd+Option+F"], ["줄 이동", "Ctrl+G"],
+    ["노트 대화 열기 / 입력으로 가기", "Option+Shift+C"], ["대화 넓게 보기", "Option+Shift+E"],
     ["새 노트", "Option+Shift+N"], ["검색으로 가기", "Cmd+O"], ["복사본 만들기", "Cmd+Shift+S"], ["인쇄", "Cmd+P"],
     ["날짜와 시간", "F5 (글 상자), Option+Shift+D"], ["자동 줄 바꿈", "Option+Z"], ["확대 / 축소 / 100%", "Cmd + +, −, 0 · Cmd+휠"]]
   : [["찾기", "Ctrl+F"], ["다음 / 이전 찾기", "F3 / Shift+F3"], ["바꾸기", "Ctrl+H"], ["줄 이동", "Ctrl+G"],
+    ["노트 대화 열기 / 입력으로 가기", "Alt+Shift+C"], ["대화 넓게 보기", "Alt+Shift+E"],
     ["새 노트", "Alt+Shift+N"], ["검색으로 가기", "Ctrl+O"], ["복사본 만들기", "Ctrl+Shift+S"], ["인쇄", "Ctrl+P"],
     ["날짜와 시간", "F5 (글 상자), Alt+Shift+D"], ["자동 줄 바꿈", "Alt+Z"], ["확대 / 축소 / 100%", "Ctrl + +, −, 0 · Ctrl+휠"]];
 const KEYS_NOTES = [
@@ -938,7 +979,8 @@ function openKeys() {
     h("tbody", null, rows.map(([what, key]) => h("tr", null, h("th", { scope: "row" }, what), h("td", null, h("kbd", null, key))))));
   const dialog = openDialog({ title: "단축키",
     body: [table("편집", KEYS_EDIT), table("찾기·보기", KEYS_NOTEPAD), KEYS_NOTES.map((line) => h("p", { class: "help" }, line)),
-      table("블록 편집", KEYS_BLOCK), table("글 쓸 때", KEYS_OTHER), table("목록", KEYS_TREE)],
+      table("블록 편집", KEYS_BLOCK), table("글 쓸 때", KEYS_OTHER), table("목록", KEYS_TREE),
+      table("읽기·넘기기 (대화, 위키, 보고서, 대화 상자)", scrollRows(MOD_WORD === "Cmd"))],
     footer: [btn("닫기", () => dialog.close(), { kind: "primary", attrs: { "data-key": "wk-keys-close" } })] });
 }
 
@@ -1049,6 +1091,7 @@ async function loadPage(focus, quiet = false) {
     Object.assign(wanted, { data: found, error: null });
     if (edit && !old && !edit.dead) reconcile(edit, found);
     paintPage();
+    if (historyWanted === wanted.path) { historyWanted = ""; openHistory(); }
     if (proposedNote === wanted.path) {
       proposedNote = "";
       if (found.draft && !edits.has(wanted.path)) resume(null).then(() => {
@@ -1106,10 +1149,12 @@ function pageLink({ label, path }) {
 
 const simpleTable = (align, columns, rows) => {
   const side = (i) => (align[i] === "right" ? "n" : "wrap");
-  return h("div", { class: "card tablecard" },
+  const card = h("div", { class: "card tablecard" },
     h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "표" }, h("table", null,
       h("thead", null, h("tr", null, columns.map((cell, i) => h("th", { scope: "col", class: side(i) }, cell)))),
       h("tbody", null, rows.map((cells) => h("tr", null, cells.map((cell, i) => h("td", { class: side(i) }, cell))))))));
+  checkIn(card);   // the layout gate (tableqa.js)
+  return card;
 };
 
 // The "표만 새 창에서 보기" links (wikitext.tableLinks). Text still on its way is saved first: the tab is then opened by
@@ -1173,6 +1218,9 @@ function renderText(text, refs = new Map(), extra = {}) {
       plain: (code, { lang }) => codeBlock(code, { lang }) }),
     deck: (code) => codeBlock(code),
     diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang),
+    schedule: (code, lang, block) => scheduleNode(code, lang, { today: todayLocal(), line: block.line, mode: extra.live ? "edit" : "read",
+      open: (target) => { const to = data?.names?.[linkKey(target)]; if (to) openLink(to); else toast("없는 문서입니다"); },
+      ...(extra.live && extra.onSchedule ? { edit: extra.onSchedule.edit, undo: extra.onSchedule.undo, source: () => extra.onSchedule.source(block.line) } : {}) }),
     table: simpleTable,
     fileRef: (value) => {
       const found = value.startsWith(LINK_MARK) && links[Number(value.slice(LINK_MARK.length))];
@@ -1188,6 +1236,7 @@ function renderText(text, refs = new Map(), extra = {}) {
   // a page that is nothing but one document reads as that web page
   if (node.children.length === 1 && node.firstElementChild.classList.contains("wk-html")) node.firstElementChild.classList.add("solo");
   pills(node, refs);
+  checkIn(node);   // arrows at a line start (tableqa.js)
   return node;
 }
 
@@ -1347,6 +1396,8 @@ function headOf(found, entry, view, editable) {
     chipOf({ ...found, stale: false }), found.stale && found.status !== "rejected" && chipOf(found),
     editable && !entry?.snoozed && dueChip(found, { check: () => setProps({}, "check"),
       change: () => showCycle(), later: snoozeDue }),
+    found.from_chat ? h("button", { type: "button", class: "chip edge", "data-key": "wk-fromchat",
+      title: "이 노트를 만든 대화를 엽니다", onclick: () => app.go("ask", app.state.id, found.from_chat) }, "대화에서 만든 노트") : null,
     data?.requests?.[page.path] ? h("button", { type: "button", class: "chip edge wk-duechip", "data-key": "wk-reqchip",
       onclick: () => showRequests(page.path) }, `변경 요청 ${num(data.requests[page.path])}`) : null);
   return h("div", { class: compact ? "wk-head compact" : "wk-head" }, back, crumbs(found.folder ?? entry?.folder ?? ""), title,
@@ -1356,7 +1407,7 @@ function headOf(found, entry, view, editable) {
 
 // 주기 바꾸기: the pane is opened at the cycle field.
 function showCycle() {
-  if (!docked) col.querySelector('[data-key="wk-info-open"]')?.click();
+  if (!notechat.shown("info")) notechat.toggle("info");
   info.el.querySelector('[data-key="wk-prop-cycle"]')?.focus();
 }
 
@@ -1385,7 +1436,15 @@ function emptyFolder() {
   return folder && !data?.pages.some((p) => p.folder === folder || p.folder.startsWith(`${folder}/`)) ? folder : null;
 }
 
+// What this window has open is never moved or renamed by organising (aijobs.hold): the page shown, and every
+// page with an editor kept open (unsaved text, a parked tab).
+function holdOpen() {
+  const items = [page?.path, ...allEdits().filter((e) => e.project === app.state.id && !e.dead).map((e) => e.path)];
+  holdItems("wiki-open", app.state.id, "wiki", { items: [...new Set(items.filter(Boolean))] });
+}
+
 function paintPage() {
+  holdOpen();
   if (!page) {
     const folder = tree.selected();
     const empty = emptyFolder();
@@ -1482,7 +1541,7 @@ function paintPage() {
   if (edit) edit.nodes.notes = h("div", { class: "wk-notes" });
   const finding = finder.el.contains(document.activeElement) ? document.activeElement : null;
   fill(col, headBox, bar, finder.el,
-    h("div", { class: "wk-scroll wk-prose", tabindex: "0", role: "region", "aria-label": "위키 페이지 내용", "data-scroll": `wk-read ${page.path}`, "data-key": "wk-read" },
+    h("div", { class: "wk-scroll wk-prose", tabindex: "0", role: "region", "aria-label": "위키 페이지 내용", "data-keyscroll": "", "data-scroll": `wk-read ${page.path}`, "data-key": "wk-read" },
       edit?.nodes.notes,
       draftNotice(found),
       note, changed,
@@ -1827,11 +1886,11 @@ function barOf(found, edit, view, editable) {
     // One row `‹ 목록 · save state`, then the mode and 정보 · ⋯.
     const back = btn("목록", toList, { kind: "quiet small only-app", glyph: "left", attrs: { "data-key": "wk-back" } });
     return [h("div", { class: "wk-bar wk-top" }, back, state, h("span", { class: "grow" })),
-      h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), assist, infoButton(toggleInfo), more)];
+      h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), assist, notechat.opener(), infoButton(toggleInfo), more)];
   }
   const parts = [modes];
   parts.push(state, h("span", { class: "grow" }), shareChip(app, page.path, () => sharePage("link")));
-  parts.push(assist, infoButton(toggleInfo), more);
+  parts.push(assist, notechat.opener(), infoButton(toggleInfo), more);
   return h("div", { class: "wk-bar" }, parts);
 }
 
@@ -2103,6 +2162,42 @@ function changed(edit, value) {
   }
 }
 
+// The schedule blocks (scheduleview.js) change the note through the editor's one history: `edit(line, make)` finds the fence
+// that opens at document line `line` in the text as it is now, lets `make(body)` give {at, del, ins} over its body, and
+// applies that as one change (one undo, the draft and the leave guard as for typing). In the block view an open text
+// window is closed first (blocks.scripted).
+function scheduleTools(edit) {
+  const lost = () => toast("글이 바뀌어 다시 그렸습니다.");
+  return {
+    edit(line, make) {
+      let ok = false;
+      const run = (at) => {
+        const v = edit.ed.value(), from = offsetOfLine(v, at);
+        const open = /^(`{3,}|~{3,})[ \t]*(?:kanban|timeline)[ \t]*$/i.exec(v.slice(from, lineEnd(v, from)));
+        if (!open) { lost(); return; }
+        const start = lineEnd(v, from) + 1;
+        let end = v.length;
+        for (let i = start; i <= v.length;) {
+          const stop = lineEnd(v, i), close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(v.slice(i, stop));
+          if (close && close[1][0] === open[1][0] && close[1].length >= open[1].length) { end = Math.max(start, i - 1); break; }
+          if (stop >= v.length) { if (v.endsWith("\n")) end = Math.max(start, v.length - 1); break; }
+          i = stop + 1;
+        }
+        const body = start > v.length ? "" : v.slice(start, end);
+        const change = make(body);
+        if (!change) return;
+        const a = start + change.at;
+        ok = edit.ed.core.applyDoc({ at: a, del: change.del, ins: change.ins, before: [a, a], after: [a, a] });
+        if (!ok) lost();
+      };
+      edit.ed.core.later(() => (edit.view === "block" ? edit.blocks.scripted(line, run) : run(line)));
+      return ok;
+    },
+    undo: (redo) => { if (edit.view === "block") edit.blocks.history(redo); else edit.ed.core.later(() => (redo ? edit.ed.core.redo() : edit.ed.core.undo())); },
+    source: (line) => { if (edit.view === "block") edit.blocks.open(line); else edit.ed.gotoLine(line); },
+  };
+}
+
 // The leading h1 that repeats the title is not drawn, as in 읽기; its lines stay (blank) so that line numbers hold.
 // Only the head of the text is looked at: a long one is not split into lines for it.
 function blankTitle(value, title) {
@@ -2118,7 +2213,8 @@ function renderEditing(edit, value, growing = false) {
   value = blankTitle(value, (page?.path === edit.path && page.data?.title) || edit.title);
   const node = renderText(value, new Map(), { rel: edit.path, live: true, outline, grow: growing,
     reuse: growing ? edit.preview?.el.querySelector(".wk-grow") : null,
-    onTask: (line) => (edit.view === "block" ? edit.blocks.task(line) : edit.ed.toggleTask(line)) }) || h("div", { class: "md" });
+    onTask: (line) => (edit.view === "block" ? edit.blocks.task(line) : edit.ed.toggleTask(line)),
+    onSchedule: scheduleTools(edit) }) || h("div", { class: "md" });
   edit.outline = outline;
   paintOutline(edit);
   return node;
@@ -2173,6 +2269,7 @@ function paintInfo() {
   info.paintProps({ page: found, editable: canEdit(found), aliases: found.aliases || [], tags: found.tags || [],
     sources: Array.isArray(found.sources) ? found.sources.length : found.sources,
     owners: [...new Set((data?.pages || []).map((p) => p.owner).filter(Boolean))].sort() });
+  notechat.pageChanged();
 }
 
 // 속성 are saved at once; the sha the page now has comes back with the reply.
@@ -2202,19 +2299,20 @@ async function setProps(changes, action = "props") {
 
 // Docked when the pane has room (1000 px; 1160 beside the preview), else opened over the right edge.
 function layout() {
-  const width = main.clientWidth;
+  notechat.pageChanged();   // the sidebar follows the page (it may also change how much room the note has)
+  const width = main.clientWidth - notechat.taken();
   if (!width) return;
   const desktop = app.state.mode === "desktop";
   const edit = page ? edits.get(page.path) : null;
   const split = edit?.view === "split" || paired(edit);
   canSplit = desktop && width >= 880;
-  docked = !!page?.data && desktop && width >= (split ? 1160 : 1000);
+  docked = false;   // 정보 lives in the note sidebar (notechat.js)
   if (docked || !page?.data) infoOpen = false;
   main.setAttribute("data-info", !page?.data ? "closed" : docked ? "docked" : infoOpen ? "open" : "closed");
   const opener = col.querySelector("[data-key=wk-info-open]");
   if (opener) {
     opener.hidden = docked;
-    opener.setAttribute("aria-expanded", String(infoOpen));
+    opener.setAttribute("aria-expanded", String(notechat.shown("info")));
   }
   const radio = col.querySelector("input[name=wk-mode][value=split]");
   if (radio) {
@@ -2236,10 +2334,7 @@ function layout() {
 }
 
 function toggleInfo() {
-  if (infoOpen) { closeInfo(true); return; }
-  infoOpen = true;
-  layout();
-  info.el.focus({ preventScroll: true });
+  notechat.toggle("info");
 }
 
 function closeInfo(focus) {
@@ -2640,7 +2735,8 @@ async function takeLatest(edit) {
 // --- earlier versions (design wiki autosave §7) -----------------------------------------------------------------
 
 const WHY = { edit: "고치기 전", session: "확정이던 글", ai: "AI 적용 전", overwrite: "덮어쓰기 전", restore: "되돌리기 전",
-  mine: "내 글", picture: "그림 바꾸기 전", request: "변경 요청 반영 전" };
+  mine: "내 글", picture: "그림 바꾸기 전", request: "변경 요청 반영 전",
+  job: "예약 작업이 쓰기 전", peer: "다른 PC가 고치기 전" };
 const historyUrl = (project, path) => `${app.base(project)}/wiki/history/${path.split("/").map(encodeURIComponent).join("/")}`;
 
 async function openHistory() {
@@ -2732,7 +2828,7 @@ function pageScope(text, title) {
 }
 
 async function askAI(ask = "") {
-  if (page?.data && ["ready", "failed"].includes(assistAt(page.path))) { openJob(app.state.id); return; }
+  if (page?.data && ["ready", "failed"].includes(assistAt(page.path))) { openJobAt(page.path); return; }
   const wanted = page, turn = app.state.turn, found = page?.data;
   if (!found || !canEdit(found)) return;
   const gone = () => turn !== app.state.turn || page !== wanted || !wanted.data;
@@ -2902,6 +2998,16 @@ function assistNew(given = {}) {
     ask: given.ask || (given.title ? `"${given.title}" 문서를 만들어 줘.` : "") });
 }
 
+// A new note the model wrote is on the disk already (the server saved it): the list shows it now. If the list cannot
+// be read just now, that is said with a way to try again; the note itself is safe either way.
+async function savedNote(project, path) {
+  if (project !== app.state.id) return;
+  await load(true);
+  if (project !== app.state.id || data?.pages?.some((p) => p.path === path)) return;
+  toast("새 노트는 저장되어 있지만 목록을 새로 고치지 못했습니다.", { ms: 12000,
+    action: { label: "다시 불러오기", onclick: () => savedNote(project, path) } });
+}
+
 async function createJob(result, how) {
   const turn = app.state.turn;
   const made = await app.api(`${app.base()}/wiki/tree/note`, "POST", { folder: how.folder, title: how.title.trim() });
@@ -2910,7 +3016,7 @@ async function createJob(result, how) {
   await app.api(`${app.base()}/wiki/drafts/${made.path.split("/").map(encodeURIComponent).join("/")}`, "PUT",
     { sha: found.sha, text: `# ${found.title}\n\n${result.text}`, hold: "ai" });
   if (turn !== app.state.turn) return;
-  how.close();
+  how.close(made.path);
   proposedNote = made.path;
   await load();
   go(made.path);

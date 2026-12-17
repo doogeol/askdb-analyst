@@ -27,6 +27,7 @@ from . import osdep
 FEATURES = {
     "wiki_build": ("위키 자동 만들기", "문서를 읽어 위키 쪽을 만드는 일괄 작업입니다. 문서 조각마다 한 번씩, 여러 번 요청합니다."),
     "evals": ("여러 문항 평가", "평가 문항 여러 개를 차례로 묻습니다. 문항마다 한 번 이상 요청합니다."),
+    "sched": ("예약 작업", "에이전트의 예약 작업이 정한 시각에 요청을 보냅니다. 작업마다 여러 번 요청할 수 있습니다."),
     "terminal": ("터미널 askdb ask", "터미널의 askdb ask 와 질문 입력 모드에서 이 연결을 씁니다. 화면에서 누르지 않은 실행입니다."),
 }
 TEXT_VERSION = 1  # of CONSENT below; raising it switches every wider use off until agreed again

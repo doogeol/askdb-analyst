@@ -24,7 +24,7 @@ import yaml
 from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, chats, cli, osdep, review, runq, slides, sources, web, xlsx
+from askdb import agent, backends, chats, cli, keepsession, osdep, review, runq, slides, sources, web, xlsx
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -473,7 +473,7 @@ def copied(synced, tmp_path):
 
 def test_the_tree(synced):
     first = synced.get(CHATS).json()
-    assert set(first) == {"rev", "nodes", "running", "busy", "max_asks", "default_mode"}
+    assert set(first) == {"rev", "nodes", "running", "busy", "max_asks", "default_mode", "research"}
     assert (first["running"], first["busy"], first["max_asks"]) == ([], None, 20)  # 설정 › 대화 › 동시에 실행할 수
     assert synced.get(f"{CHATS}?rev={first['rev']}").json()["nodes"] is None
     folder = post(synced, CHATS, {"type": "folder", "parent": None, "title": "분기 보고"}).json()["node"]
@@ -551,7 +551,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     # sync_note: only when the data was not the newest (an earlier test here leaves changes unsynced)
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
-                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context", "visuals"}  # numbered evidence is on by default (0.7b)
+                          "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context", "visuals",
+                          "mode_info"}  # numbered evidence is on by default (0.7b)
     assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
     assert entry["retrieval"]["keyword_runs"] == 1  # how the documents were found (의미 검색 or keywords alone)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
@@ -1144,9 +1145,11 @@ def test_settings_api(synced, fake_cli):
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
+                                 "answer_mode": "auto", "answer_cache": False, "answer_limit": None,
+                                 "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
-                                 "context_windows": {}, "chat_mode": "data"}
+                                 "context_windows": {}, "chat_mode": "data",
+                                 "keep_session": keepsession.DEFAULTS}
     assert shown["choice"] == {"backend": "opencode", "source": "auto"} and shown["file_error"] is None
     opencode, api, direct, *own_apps = shown["backends"]
     assert [(entry["id"], entry["app"], entry["found"]) for entry in own_apps] == [
@@ -1172,9 +1175,11 @@ def test_settings_api(synced, fake_cli):
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "normal", "answer_cache": False, "answer_limit": None,
+                                 "answer_mode": "auto", "answer_cache": False, "answer_limit": None,
+                                 "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
-                                 "context_windows": {}, "chat_mode": "data"}
+                                 "context_windows": {}, "chat_mode": "data",
+                                 "keep_session": keepsession.DEFAULTS}
     assert synced.put("/api/settings", json={}).status_code == 403  # the guard covers PUT too
 
 
@@ -1420,7 +1425,9 @@ def test_a_question_runs_with_the_conversations_model_and_level(synced, fake_cli
     entry = question(synced, "다시", other)
     assert fake_cli.runs()[-1]["argv"][-2:] == ["--model", "corp/llm-a#high"] and entry["effort"] == "high"
     assert show(synced, other)["estimate"] is None or show(synced, other)["estimate"]["n"] >= 1
-    plain = question(synced, "그냥")
+    unset = new_chat(synced)
+    assert patch(synced, unset, {"answer_mode": "normal"}).status_code == 200  # 자동 would pick 가벼운 and lower the level
+    plain = question(synced, "그냥", unset)
     assert "--model" not in fake_cli.runs()[-1]["argv"] and plain["effort"] is None and plain["model"] == "기본 모델"
 
 
@@ -1567,6 +1574,6 @@ def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
             strings = ElementTree.fromstring(z.read("xl/sharedStrings.xml"))
         assert ("SQL" in [e.text for e in strings.iter() if e.tag.endswith("}t")]) is has, address
     titles = lambda query: [s["title"] for s in synced.get(f"{base}/deck?block=auto{query}").json()["slides"]]
-    assert "근거 SQL" in titles("") and "근거 SQL" not in titles("&sql=0")
+    assert "부록: 근거 SQL" in titles("") and "부록: 근거 SQL" not in titles("&sql=0")
     cut = synced.get(f"{base}/deck.pptx?block=auto&sql=0")
     assert len(Presentation(io.BytesIO(cut.content)).slides) == len(titles("&sql=0"))

@@ -166,3 +166,18 @@ def test_ctrl_c_ends_a_double_click_start_quietly(double_click):
 
     double_click(serve)
     assert double_click.entered == []
+
+
+def test_the_build_makes_the_folder_python_pptx_reaches_its_templates_through():
+    """A speaker note makes python-pptx open <pptx/oxml>/../templates/notesMaster.xml. In the built app pptx/oxml is a
+    package inside the archive, not a folder, so the path fails (FileNotFoundError, HTTP 500 on deck.pptx in 0.8.10's
+    first build) unless a data file puts the folder there."""
+    import pptx.oxml
+
+    source = Path(pptx.oxml.__file__).read_text(encoding="utf-8")
+    assert '"..", "templates"' in source   # the way the library reads them; if it changes this test can go
+    root = Path(__file__).resolve().parent.parent
+    spec = (root / "exe" / "askdb.spec").read_text(encoding="utf-8")
+    assert '(str(ROOT / "exe" / "pptx-oxml-folder.txt"), "pptx/oxml")' in spec
+    assert (root / "exe" / "pptx-oxml-folder.txt").is_file()
+    assert (Path(pptx.__file__).parent / "templates" / "notesMaster.xml").is_file()

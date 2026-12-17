@@ -98,7 +98,7 @@ def test_ai_making_a_note_cut_twice_is_stitched(project, model):
 
 
 def test_a_reply_that_never_ends_is_refused_whole(project, model):
-    turns = iter(range(100))
+    turns = iter(range(1000))
     script(model, lambda prompt: backends.Cut(
         ("요약: x\n===\n" if "[끊긴 답의 끝]" not in prompt else "") + "".join(f"{next(turns)}번째 새 줄입니다.\n" for _ in range(9))))
     message = refused(project, {"mode": "new", "ask": "길게", "evidence": False}, "cut")
@@ -169,6 +169,8 @@ def test_a_long_new_note_is_written_section_by_section(project, model):
             return "\n".join(f"### {tag}\n- 고른 사실" for tag in tags(prompt))
         if "새 문서의 개요" in prompt:
             return "제목: 긴 규칙 문서\n요약: 규칙을 모았습니다.\n===\n" + "\n".join(f"- {h}" for h in heads)
+        if "일관성 점검" in prompt:   # 자동 picks 보통 here: the sections are checked against each other
+            return '{"problems": []}'
         number = int(re.search(r"\[이번 섹션\] (\d)/3", prompt)[1])
         if number == 2 and "[끊긴 답의 끝]" not in prompt:
             return backends.Cut("===\n## 규칙\n" + "규칙 문장입니다." * 10 + "\n둘째 줄이 여기서")
@@ -188,7 +190,8 @@ def test_a_long_new_note_is_written_section_by_section(project, model):
     assert all("[개요] <<<" in p and "1. 배경\n2. 규칙\n3. 예외" in p and "### 자료0" in p for p in sections)
     progress = [p for name, p in seen if name == "section"]
     assert [p["section"] for p in progress] == [[1, 3], [2, 3], [3, 3]]
-    assert ("rest", {"section": [2, 3], "rest": [1, wiki_longgen.MAX_CONTINUE]}) in seen
+    plain = [(name, {k: v for k, v in (p or {}).items() if k != "workers"}) for name, p in seen]   # several at once
+    assert ("rest", {"section": [2, 3], "rest": [1, wiki_longgen.MAX_CONTINUE]}) in plain
     assert any(name == "sources" and p["sources"][1] >= 1 for name, p in seen)
 
 
@@ -206,10 +209,11 @@ def test_section_progress_is_shown_by_the_route(project, model):
     script(model, answer)
     with client(project.root.parent) as c:
         assert post(c, AI, {"mode": "new", "ask": "정리", "evidence": False, "refs": paths}).status_code == 202
-        shown = until(lambda: (d := c.get(AI).json())["progress"] and d["progress"].get("section") == [3, 3] and d)
+        job = lambda: c.get(AI).json()["jobs"][-1]  # noqa: E731  (the newest wiki job)
+        shown = until(lambda: (d := job())["progress"] and d["progress"].get("section") == [3, 3] and d)
         assert shown["stage"] == "section" and shown["running"]
         model.hold = False
-        done = until(lambda: (d := c.get(AI).json())["running"] is False and d)
+        done = until(lambda: (d := job())["running"] is False and d)
         assert done["result"]["sent"]["sections"] == 3 and done["result"]["text"].count("## ") == 3
 
 

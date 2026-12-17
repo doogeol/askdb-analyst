@@ -1,0 +1,95 @@
+/* Fit (docs/design-responsive.md): controls stay inside their box at every width. The shared pieces live here:
+   tokens, the action row (.arow, made by fit.js actionRow), and the utilities the screens adopt. Container queries,
+   not viewport media queries: a panel or a dock makes a box narrower than the window. Tokens only (app.css), so
+   light and dark follow. Loaded after the view sheets, before treekinds.css, layout.css and keywords.css. */
+
+:root{--fit-edge:8px;--fit-touch:40px;--vh-full:100vh}
+@supports (height:100dvh){:root{--vh-full:100dvh}}
+
+/* --- the action row ---------------------------------------------------------------------------------------------
+   Children carry data-pri: 1 never folds (attach, 보내기, 더보기), 2 folds on the narrowest boxes, 3 folds first.
+   Wrapping is the guarantee: a control that does not fit goes to the next line inside the box. The breakpoints only
+   choose how dense the row is. A child in a non-default state (narrowed, plain, gone, pressed, open) never folds.
+   더보기 opens the folded controls as full-width lines inside the same box, in DOM order (the focus order). */
+.arow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);min-width:0}
+.arow>*{min-width:0;max-width:100%}
+.arow>:is(.arow-fill,.mp-fill){flex:1 1 0}
+.arow>.arow-more{display:none}
+.arow>.arow-more>.cb-text{white-space:nowrap}
+@media (pointer:coarse){.arow.arow>:is(button,.btn){min-width:var(--fit-touch);min-height:var(--fit-touch)}}
+
+/* FOLD: the same body three times (tests/test_static_fit.py keeps them equal): a narrow box, a narrow box in app
+   mode (touch-sized chips), and a short window (a phone on its side, a small window at 200%). */
+@container (max-width:359px){
+  .arow:not([data-open])>[data-pri="3"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  .arow:has(>[data-pri="3"]:not([hidden]))>.arow-more{display:inline-flex}
+  .arow[data-open]>:is([data-pri="2"],[data-pri="3"]):not(.arow-more){flex:1 1 100%;max-width:none;justify-content:flex-start;padding-inline:var(--sp-3)}
+  .arow[data-open]>[data-pri] :is(.cb-lbl,.cb-val,.mp-lbl,.mp-val){display:inline}
+  .arow[data-open]>[data-pri]>.chev{display:block;margin-left:auto}
+  .arow[data-open]>.iconbtn:is([data-pri="2"],[data-pri="3"])[data-tip]::after{content:attr(data-tip)}
+}
+@container (max-width:479px){
+  :root[data-mode=app] .arow:not([data-open])>[data-pri="3"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  :root[data-mode=app] .arow:has(>[data-pri="3"]:not([hidden]))>.arow-more{display:inline-flex}
+  :root[data-mode=app] .arow[data-open]>:is([data-pri="2"],[data-pri="3"]):not(.arow-more){flex:1 1 100%;max-width:none;justify-content:flex-start;padding-inline:var(--sp-3)}
+  :root[data-mode=app] .arow[data-open]>[data-pri] :is(.cb-lbl,.cb-val,.mp-lbl,.mp-val){display:inline}
+  :root[data-mode=app] .arow[data-open]>[data-pri]>.chev{display:block;margin-left:auto}
+  :root[data-mode=app] .arow[data-open]>.iconbtn:is([data-pri="2"],[data-pri="3"])[data-tip]::after{content:attr(data-tip)}
+}
+@media (max-height:480px){@container (max-width:719px){
+  .arow:not([data-open])>[data-pri="3"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  .arow:has(>[data-pri="3"]:not([hidden]))>.arow-more{display:inline-flex}
+  .arow[data-open]>:is([data-pri="2"],[data-pri="3"]):not(.arow-more){flex:1 1 100%;max-width:none;justify-content:flex-start;padding-inline:var(--sp-3)}
+  .arow[data-open]>[data-pri] :is(.cb-lbl,.cb-val,.mp-lbl,.mp-val){display:inline}
+  .arow[data-open]>[data-pri]>.chev{display:block;margin-left:auto}
+  .arow[data-open]>.iconbtn:is([data-pri="2"],[data-pri="3"])[data-tip]::after{content:attr(data-tip)}
+}}
+/* The narrowest boxes: the secondary controls fold too; the closed row is attach, 더보기 and 보내기 on one line. */
+@container (max-width:339px){
+  .arow:not([data-open])>[data-pri="2"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  .arow:has(>[data-pri="2"]:not([hidden]))>.arow-more{display:inline-flex}
+}
+@container (max-width:399px){
+  :root[data-mode=app] .arow:not([data-open])>[data-pri="2"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  :root[data-mode=app] .arow:has(>[data-pri="2"]:not([hidden]))>.arow-more{display:inline-flex}
+}
+/* A browser without :has() shows 더보기 whenever a fold may apply. */
+@supports not selector(:has(*)){@container (max-width:479px){.arow>.arow-more{display:inline-flex}}}
+.arow[data-open]>.arow-more{background:var(--bg-sunken);color:var(--ink)}
+.arow-more[aria-expanded=true]>.icon{transform:rotate(90deg)}
+@media (prefers-reduced-motion:no-preference){.arow-more>.icon{transition:transform var(--t-1) var(--ease)}}
+
+/* The composer's own parts of the pattern: the lines under the box wrap instead of losing their end, and the count
+   badge of 외부 도구·스킬 sits in its line when the row is open. */
+.composer .cn-text,.composer .cu-text{white-space:normal;overflow-wrap:anywhere}
+.arow[data-open]>.ext-pick>.ext-count{position:static;margin-left:auto}
+/* A short window keeps room for the thread: the textarea grows to at most a third of the height, then scrolls. */
+@media (max-height:600px){.composer textarea{max-height:min(calc(8 * 28px),max(56px,30vh));max-height:min(calc(8 * 28px),max(56px,30dvh))}}
+/* A short window with a tall notice over the box (no AI connection, a stopped model): the notice scrolls in a quarter
+   of the height so the box stays in sight; if that is still too tall the composer scrolls as one, so its box, 보내기
+   and the line under it stay reachable and the thread keeps at least 80 px. */
+/* The open row, and a short window: the composer gives way to the thread (at least 80 px) and scrolls as one. */
+.view:has(>.composer .arow[data-open])>.thread{min-height:80px}
+.view>.composer:has(.arow[data-open]){flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
+@media (max-height:600px){
+  .view>.thread{min-height:80px}
+  .composer>.composer-why:not(:empty){max-height:max(72px,25vh);max-height:max(72px,25dvh);overflow-y:auto;overscroll-behavior:contain}
+  .view>.composer{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
+}
+@media (forced-colors:active){.arow[data-open]>.arow-more{border:1px solid Highlight}}
+
+/* --- the app-wide audit (docs/layout-audit.md): one rule per finding, each checked by tests/browser ------------- */
+/* A menu row's second line said less than it has: it wraps (the menu is capped at the window and scrolls). */
+#menu .menu-sub{white-space:normal;overflow-wrap:anywhere}
+/* The 근거 row of an answer pulled itself 2 px past the window on a phone: never further out than the gutter. */
+.thread .evidence-acts{margin-left:max(-14px,calc(-1 * var(--gutter)))}
+/* A short desktop window (420 px, or 200 % zoom): the five menu entries go to one row of icons (the names stay for
+   screen readers and in the tooltips, app.js) so the list of conversations, notes or sources keeps its room. */
+@media (max-height:600px){
+  :root[data-mode=desktop]:not([data-rail]) #tabs{flex-direction:row;gap:2px;padding-bottom:var(--sp-1)}
+  :root[data-mode=desktop]:not([data-rail]) #tabs a{flex:1 1 0;justify-content:center;min-width:0;padding:0}
+  :root[data-mode=desktop]:not([data-rail]) #tabs .label{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  :root[data-mode=desktop]:not([data-rail]) #tabs .nb{position:absolute;top:2px;right:2px;margin:0}
+  /* the fold bar of a tree never shrinks to nothing above its list */
+  .tf-bar{min-height:min-content}
+}

@@ -24,6 +24,9 @@ for package in ("mcp", "anthropic", "duckdb", "opentelemetry-api", "python-pptx"
     datas += copy_metadata(package, recursive=True)
 # python-pptx starts every deck from its own template file.
 datas += collect_data_files("pptx")
+# ... and reads some of them as <pptx/oxml>/../templates/x.xml (the notes master): the operating system resolves ".."
+# only through a folder that exists, and pptx/oxml is a package inside the archive, not a folder. A file puts it there.
+datas += [(str(ROOT / "exe" / "pptx-oxml-folder.txt"), "pptx/oxml")]
 
 # What is imported by name, from compiled code, or only when a file of that kind appears.
 hiddenimports = ["_duckdb", "olefile", "anyio._backends._asyncio", *submodules("askdb"),
@@ -31,6 +34,8 @@ hiddenimports = ["_duckdb", "olefile", "anyio._backends._asyncio", *submodules("
                  *submodules("mcp", "mcp.cli"), *submodules("mcp_types"),
                  *submodules("anthropic", "anthropic.lib.bedrock", "anthropic.lib.vertex", "anthropic.lib.aws"),
                  *submodules("uvicorn"), *submodules("starlette"), *submodules("openpyxl"),
+                 # PC-to-PC (askdb/peer*.py imports these inside functions).
+                 *submodules("cryptography"),
                  *submodules("pypdf"),
                  # Decks: charts embed a workbook (xlsxwriter); lxml loads _elementpath from C.
                  *submodules("pptx"), *submodules("xlsxwriter"), "lxml._elementpath"]
@@ -54,6 +59,7 @@ LIBPFF = Path(importlib.util.find_spec("pypff").origin).parent / f"libpff_python
 datas += [(str(LIBPFF / "licenses" / name), "licenses/libpff-python") for name in ("COPYING", "COPYING.LESSER")]
 datas += [(str(ROOT / "askdb" / "NOTICE-libpff.txt"), "licenses/libpff-python"), (str(ROOT / "askdb" / "NOTICE-libpff.txt"), "askdb")]
 datas += [(str(ROOT / "askdb" / "NOTICE-diagram-design.txt"), "askdb")]   # the look of the diagrams (MIT)
+datas += [(str(ROOT / "askdb" / "koguard_hanja.txt"), "askdb")]   # koguard reads it next to its module (the hanja readings)
 
 if sys.platform == "win32":  # zoneinfo finds its zones in the tzdata package
     datas += collect_data_files("tzdata")

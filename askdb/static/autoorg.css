@@ -5,6 +5,7 @@
 .ao-line .icon{width:16px;height:16px}
 .ao-text{flex:1;min-width:0;overflow-wrap:anywhere}
 .ao-phase{color:var(--ink3)}
+.ao-note{margin:0;padding:0 var(--sp-2) var(--sp-1);color:var(--ink3);font:var(--f-meta)}
 .ao-count{margin-inline-start:var(--sp-2);color:var(--ink2);font-variant-numeric:tabular-nums}
 .ao-run{background:var(--accent-soft);color:var(--accent-ink)}
 .ao-pending{background:var(--info-soft);color:var(--info)}

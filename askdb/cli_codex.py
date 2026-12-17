@@ -20,7 +20,7 @@ import os
 import re
 from pathlib import Path
 
-from . import ext_runtime
+from . import ext_runtime, waits
 
 NAME = "codex"  # the settings key
 COMMAND = "codex"
@@ -47,6 +47,11 @@ BANNED_PATTERN = re.compile(r"(OPENAI|CODEX)_\w*(API_KEY|ACCESS_TOKEN|AUTH_TOKEN
                             r"SERVER_URL)\w*")
 REQUIRED_FLAGS = ("--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
                   "--strict-config", "--sandbox", "--cd", "--disable", "--config", "--model")
+# What `exec resume` must offer for a session to be kept (design-keep-session §6.2). It has no `--sandbox`
+# and no `--cd`: the sandbox is set by `--config sandbox_mode`, the folder by the process's own cwd.
+RESUME_FLAGS = ("--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--strict-config",
+                "--disable", "--config", "--model")
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 # Switched off when this build lists them; without the first two there is no lock to speak of.
 REQUIRED_FEATURES = ("shell_tool", "unified_exec")
 OFF = (*REQUIRED_FEATURES, "view_image", "apps", "plugins", "hooks", "multi_agent", "image_generation",
@@ -75,6 +80,10 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
 
 def help_args() -> list[str]:
     return ["exec", "--help"]
+
+
+def resume_help_args() -> list[str]:
+    return ["exec", "resume", "--help"]
 
 
 def features_args() -> list[str]:
@@ -217,17 +226,28 @@ def home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
+def session_files(home: Path, cwd: Path, session_id: str) -> list[Path]:
+    """The rollout files of the session under `home`/sessions: `rollout-<time>-<id>.jsonl`, or the `.zst`
+    Codex makes of an old one. Only the exact id counts; `cwd` is not part of the name."""
+    if not SESSION_ID.fullmatch(session_id or ""):
+        return []
+    ends = (f"-{session_id}.jsonl", f"-{session_id}.jsonl.zst")
+    return sorted(Path(root) / name for root, _, names in os.walk(Path(home) / "sessions") for name in names
+                  if name.startswith("rollout-") and name.endswith(ends))
+
+
 def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str | None,
-         features: tuple = ()) -> tuple[list[str], dict[Path, str], dict[str, str]]:
+         features: tuple = (), session: tuple[str, str] | None = None) -> tuple[list[str], dict[Path, str], dict[str, str]]:
     """(arguments, files to write first, environment to add) of one run. A `-c` value is read as TOML,
-    which JSON strings and arrays are; the command line holds paths and settings, never user text."""
+    which JSON strings and arrays are; the command line holds paths and settings, never user text.
+    `session`: ("start", _) keeps the session (Codex names it itself: `thread.started`); ("resume", id)
+    continues it, and the caller must start the process in `run_dir`/work."""
     def setting(key: str, value) -> list[str]:
         return ["--config", f"{key}={json.dumps(value, ensure_ascii=False)}"]
 
     server = "mcp_servers.askdb."
-    argv = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
-            "--strict-config", "--sandbox", "read-only", "--cd", str(run_dir / "work"),
-            *(part for name in OFF if name in features for part in ("--disable", name)),
+    # every switch and setting of a run: a resumed one gets exactly these again
+    locks = [*(part for name in OFF if name in features for part in ("--disable", name)),
             *setting("web_search", "disabled"), *setting("approval_policy", "never"),
             *setting("project_doc_max_bytes", 0), *setting("skills.bundled.enabled", False),
             # the person's own skills are otherwise listed to the model; sub-agent tools are offered without this
@@ -239,10 +259,19 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
                      else ["run_sql", "report", *WEB, *ext_runtime.tool_names()]),
             *setting(server + "default_tools_approval_mode", "approve"),
             *setting("model_catalog_json", str(run_dir / CATALOG_FILE)),
-            *setting(server + "startup_timeout_sec", 30), *setting(server + "tool_timeout_sec", 600),
+            # 설정 › 답변 › 시간 제한: 'askdb 도구 연결' and 'Codex 도구 호출'; 제한 없음 is the most askdb sends
+            *setting(server + "startup_timeout_sec", int(waits.get("tool_server_start") or waits.CODEX_MOST)),
+            *setting(server + "tool_timeout_sec", int(waits.get("codex_tool") or waits.CODEX_MOST)),
             *(["--model", model] if model else []),
             *(setting("model_reasoning_effort", effort) if effort else []), "-"]
-    return argv, {}, {}
+    checks = ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--strict-config"]
+    how, ident = session or ("oneshot", "")
+    if how == "resume":
+        head = ["exec", "resume", ident, "--json", *checks, "--config", 'sandbox_mode="read-only"']
+    else:
+        head = ["exec", "--json", *([] if how == "start" else ["--ephemeral"]), *checks,
+                "--sandbox", "read-only", "--cd", str(run_dir / "work")]
+    return [*head, *locks], {}, {}
 
 
 def parse_event(line: str) -> dict | None:
@@ -254,6 +283,8 @@ def parse_event(line: str) -> dict | None:
     if not isinstance(event, dict):
         return None
     kind = str(event.get("type"))
+    if kind == "thread.started" and isinstance(event.get("thread_id"), str):
+        return {"session": event["thread_id"]}
     if kind.startswith("item."):
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         what = str(item.get("type") or item.get("item_type"))

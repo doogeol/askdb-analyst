@@ -24,9 +24,10 @@ def test_no_old_cap_is_promised():
     text = static_files()["wikiai.js"]
     for gone in ("listed.limit", "talks.limit", "talks.each", "자까지 보내", "chat.cut", "chat_cut", "60,000"):
         assert gone not in text, gone
-    for words in ("자료 읽는 중", "섹션", "이어 쓰는 중", "개 사용", "sent.material", "sent.sections", "sent.continued",
-                  "잘림 없이 나눠 읽고"):
+    for words in ("섹션", "개 사용", "sent.material", "sent.sections", "sent.continued", "잘림 없이 나눠 읽고"):
         assert words in text, words
+    for words in ("자료 읽는 중", "이어 쓰는 중"):   # the indicator of every AI job (aijobs.js)
+        assert words in static_files()["aijobs.js"], words
 
 
 def function_text(text: str, name: str) -> str:
@@ -35,14 +36,15 @@ def function_text(text: str, name: str) -> str:
 
 
 def test_the_indicator_says_how_far_a_long_job_is():
-    text = static_files()["wikiai.js"]
+    text = static_files()["aijobs.js"]
     if not JSC.exists():
         pytest.skip("no JavaScript engine here; the source checks above still ran")
     stages = re.search(r"const STAGES = \{.*?\};", text, re.S)[0]
     script = "\n".join([
         "const num = (n) => n.toLocaleString('en-US');",
         "const stateOf = (job) => (job.lost ? 'lost' : job.running ? 'running' : job.result ? 'ready' : 'failed');",
-        stages, function_text(text, "progressOf"), function_text(text, "wordOf"),
+        "const kinds = new Map();",
+        stages, function_text(text, "progressOf"), function_text(text, "wordOf").replace("export ", ""),
         *(f"print(JSON.stringify(wordOf({json.dumps(job)})));" for job in (
             {"running": True, "stage": "model", "mode": "new"},
             {"running": True, "stage": "section", "mode": "new", "progress": {"section": [3, 8]}},

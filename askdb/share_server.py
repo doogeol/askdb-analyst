@@ -7,10 +7,14 @@ one opens and until when; `share.py` fills that table and takes the answers' not
 A file is read a piece at a time and closed after each piece, so that a revoke (which deletes the
 file) also works while a download is running, on Windows too.
 """
+import asyncio
 import hashlib
+import hmac
 import os
 import re
+import secrets
 import time
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass
 
@@ -20,6 +24,24 @@ GONE = "링크가 없거나 기간이 끝났습니다.\n".encode("utf-8")
 EXPIRED = "기한이 지난 링크입니다.\n".encode("utf-8")
 BUSY = "요청이 너무 많습니다. 잠시 뒤 다시 여세요.\n".encode("utf-8")
 NO_METHOD = "열기만 할 수 있습니다.\n".encode("utf-8")
+WRONG_HOST = "이 주소로는 열 수 없습니다.\n".encode("utf-8")
+BAD_FORM = "보낸 내용을 읽을 수 없습니다.\n".encode("utf-8")
+CODE_MIN, CODE_MAX, FORM_MAX = 4, 64, 512  # an access code's length; bytes of the posted form
+OPEN_CODE_MIN = 8  # on 일반 오픈 공유 anyone on the internet may guess: a longer code
+LINK_MISSES = 30  # wrong codes for one link (of any address) after which its form stays shut until the next run
+
+# The page of a link with an access code: no style, no script; the one thing it can do is post the form to itself.
+# `sandbox allow-forms` (no scripts, no origin) and `form-action 'self'` keep it that way.
+FORM_POLICY = (b"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; sandbox allow-forms")
+FORM_HEAD = ('<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+             '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">'
+             '<title>접근 코드</title></head><body><h1>이 링크에는 접근 코드가 필요합니다</h1>')
+FORM_BODY = ('<form method="post" autocomplete="off"><p><label>접근 코드 <input type="password" name="code" '
+             f'maxlength="{CODE_MAX}" autocomplete="off" required></label></p>'  # no autofocus: a sandboxed page without scripts may not take focus
+             '<p><button type="submit">열기</button></p></form></body></html>')
+FORM = (FORM_HEAD + FORM_BODY).encode("utf-8")
+FORM_WRONG = (FORM_HEAD + '<p role="alert">코드가 맞지 않습니다</p>' + FORM_BODY).encode("utf-8")
+COOKIE = "sc"
 
 PER_CLIENT, PER_ALL, WINDOW = 60, 600, 60.0  # answers a minute
 MISSES, MISS_WINDOW, BLOCK = 20, 600.0, 600.0
@@ -90,20 +112,63 @@ def token_sha(token: str) -> str:
     return hashlib.sha256(token.encode("ascii", "replace")).hexdigest()
 
 
+# --- the access code of a link: only a salted hash is kept ----------------------------------------------
+
+def _derive(code: str, salt: bytes, alg: str) -> bytes:
+    data = code.encode("utf-8")
+    if alg == "scrypt":
+        return hashlib.scrypt(data, salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return hashlib.pbkdf2_hmac("sha256", data, salt, 200_000, 32)
+
+
+def code_ok(code, open_mode: bool = False) -> bool:
+    return isinstance(code, str) and (OPEN_CODE_MIN if open_mode else CODE_MIN) <= len(code) <= CODE_MAX
+
+
+def make_code(code: str) -> tuple[str, str]:
+    """(salt, hash) as the book keeps them: hex, the hash tagged with how it was made. The code is never kept."""
+    alg = "scrypt" if hasattr(hashlib, "scrypt") else "pbkdf2"
+    salt = secrets.token_bytes(16)
+    return salt.hex(), f"{alg}:{_derive(code, salt, alg).hex()}"
+
+
+def check_code(stored, given) -> bool:
+    """Whether `given` is the code behind `stored` (salt, hash); the same time whatever is wrong with it."""
+    try:
+        salt, tagged = bytes.fromhex(stored[0]), stored[1]
+        alg, _, digest = tagged.partition(":")
+        if alg not in ("scrypt", "pbkdf2") or not code_ok(given):
+            return False
+        return hmac.compare_digest(_derive(given, salt, alg).hex(), digest)
+    except (ValueError, TypeError, AttributeError, IndexError, OSError):
+        return False
+
+
 @dataclass(frozen=True)
 class Entry:
     id: str
     path: str  # the snapshot; never anything a request named
     expires: float  # wall clock
     policy: str | None = None  # the page's own policy (`policy_ok`), else the safe one
+    code: tuple[str, str] | None = None  # (salt, hash) of the access code, when the link has one
+
+
+def host_key(host: str) -> str:
+    """How a Host is written in `Table.hosts`: lower case, an IPv6 literal in brackets, with its port."""
+    return host.strip().lower()
 
 
 class Table:
-    """token hash -> Entry."""
+    """token hash -> Entry. `hosts`: the `host:port` forms (lower case, IPv6 in brackets) a request may name
+    in its Host header; None checks nothing (a table built by a test), an empty set refuses every request."""
 
     def __init__(self):
         self._entries: dict[str, Entry] = {}
         self._ended: frozenset = frozenset()  # hashes of links whose time is over (listed for a while)
+        self.hosts: frozenset[str] | None = None
+
+    def set_hosts(self, hosts) -> None:
+        self.hosts = None if hosts is None else frozenset(host_key(host) for host in hosts)
 
     def set(self, entries: dict[str, Entry], ended=()) -> None:
         self._entries, self._ended = dict(entries), frozenset(ended)
@@ -183,6 +248,30 @@ class App:
     def __init__(self, table: Table, note=None, limiter: Limiter | None = None, clock=time.time):
         self.table, self.note, self.clock = table, note or (lambda event: None), clock
         self.limiter = limiter or Limiter()
+        self.secret = secrets.token_bytes(32)  # signs the cookie of a link with a code: new with every run
+        self.wrong: dict[str, int] = {}  # (link, its code) -> wrong codes so far, whatever the address: kept for the run
+        self.guessing = asyncio.Semaphore(2)  # hashing a guess is slow on purpose: never more than two at once
+
+    @staticmethod
+    def _host(scope) -> str | None:
+        for name, value in scope.get("headers") or ():
+            if name == b"host":
+                return value.decode("latin-1")
+        return None
+
+    def _cookie(self, token: str, entry: Entry) -> str:
+        return hmac.new(self.secret, (token_sha(token) + entry.code[1]).encode("ascii", "replace"), "sha256").hexdigest()
+
+    def _has_cookie(self, scope, token: str, entry: Entry) -> bool:
+        want = self._cookie(token, entry)
+        for name, value in scope.get("headers") or ():
+            if name != b"cookie":
+                continue
+            for part in value.decode("latin-1").split(";"):
+                key, _, given = part.strip().partition("=")
+                if key == COOKIE and hmac.compare_digest(given.encode("latin-1", "replace"), want.encode()):
+                    return True
+        return False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -193,13 +282,23 @@ class App:
         method = scope["method"]
         if not self.limiter.allow(client):
             return await self._say(send, method, client, 429, BUSY, [(b"retry-after", b"600")])
-        if method not in ("GET", "HEAD"):
-            self.limiter.miss(client)
-            return await self._say(send, method, client, 405, NO_METHOD, [(b"allow", b"GET, HEAD")])
+        hosts = self.table.hosts  # DNS rebinding: a page of another name that points here must not read this
+        if hosts is not None:
+            host = self._host(scope)
+            if host is None or host_key(host) not in hosts:
+                self.limiter.miss(client)
+                return await self._say(send, method, client, 421, WRONG_HOST)
         found = PATH.fullmatch(scope.get("raw_path") or b"")
         entry = None
         if found and not scope.get("query_string"):
             entry = self.table.find(found[1].decode("ascii"), self.clock())
+        if method == "POST" and entry is not None and entry.code is not None:
+            return await self._enter(scope, receive, send, client, found[1].decode("ascii"), entry)
+        if method not in ("GET", "HEAD"):
+            self.limiter.miss(client)
+            return await self._say(send, method, client, 405, NO_METHOD, [(b"allow", b"GET, HEAD")])
+        if entry is not None and entry.code is not None and not self._has_cookie(scope, found[1].decode("ascii"), entry):
+            return await self._form(send, method, client, entry, 200, FORM)
         first = None
         if entry is not None:
             try:
@@ -234,6 +333,53 @@ class App:
                 await send({"type": "http.response.body", "body": b""})
         finally:
             self.note({"id": entry.id, "address": client, "status": 200, "bytes": sent, "method": method})
+
+    async def _form(self, send, method: str, client: str, entry: Entry, status: int, page: bytes, extra: list = []):
+        await send({"type": "http.response.start", "status": status, "headers": [
+            (b"content-type", b"text/html; charset=utf-8"), (b"content-length", str(len(page)).encode()),
+            (b"content-security-policy", FORM_POLICY), *extra, *SAFE[1:]]})
+        await send({"type": "http.response.body", "body": b"" if method == "HEAD" else page})
+        self.note({"id": entry.id, "address": client, "status": status, "bytes": len(page), "form": True})
+
+    async def _enter(self, scope, receive, send, client: str, token: str, entry: Entry):
+        """The posted form of a link with a code: a right code sets the cookie and goes back to the same address."""
+        kind = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"content-type"), "")
+        length = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"content-length"), "")
+        if kind.split(";")[0].strip().lower() != "application/x-www-form-urlencoded" or not length.isdigit() \
+                or int(length) > FORM_MAX or any(k == b"transfer-encoding" for k, _ in scope["headers"]):
+            self.limiter.miss(client)
+            return await self._say(send, "POST", client, 400, BAD_FORM)
+        body, more = b"", True
+        while more and len(body) <= FORM_MAX:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+        if more or len(body) > FORM_MAX:
+            self.limiter.miss(client)
+            return await self._say(send, "POST", client, 400, BAD_FORM)
+        try:
+            given = urllib.parse.parse_qs(body.decode("utf-8"), strict_parsing=False, max_num_fields=4).get("code", [""])[0]
+        except (UnicodeDecodeError, ValueError):
+            given = ""
+        lock = token_sha(token) + entry.code[1]  # a new code for the link is a new count
+        if self.wrong.get(lock, 0) >= LINK_MISSES:
+            self.limiter.miss(client)
+            return await self._say(send, "POST", client, 429, BUSY, [(b"retry-after", b"600")])
+        async with self.guessing:
+            right = await asyncio.get_running_loop().run_in_executor(None, check_code, entry.code, given)
+        if not right:
+            self.wrong[lock] = self.wrong.get(lock, 0) + 1
+            self.limiter.miss(client)
+            return await self._form(send, "POST", client, entry, 403, FORM_WRONG)
+        # Lax, not Strict: the form page is sandboxed (no origin), so its post is a cross-site navigation and a
+        # Strict cookie would not come back with the redirect. The cookie opens one read-only snapshot only.
+        cookie = f"{COOKIE}={self._cookie(token, entry)}; HttpOnly; SameSite=Lax; Path=/s/{token}".encode("ascii")
+        await send({"type": "http.response.start", "status": 303, "headers": [
+            (b"location", f"/s/{token}".encode("ascii")), (b"set-cookie", cookie), (b"content-length", b"0"), *SAFE]})
+        await send({"type": "http.response.body", "body": b""})
+        self.note({"id": entry.id, "address": client, "status": 303, "bytes": 0, "form": True})
 
     async def _say(self, send, method: str, client: str, status: int, words: bytes, extra: list = []):
         await send({"type": "http.response.start", "status": status, "headers": [

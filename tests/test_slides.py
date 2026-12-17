@@ -149,12 +149,14 @@ def test_deck_from_a_block():
     deck = slides.from_block(block, entry())
     first, points, chart, table, code = deck["slides"]
     assert deck["source"] == "block" and deck["title"] == "분기 보고"
+    notes = first.pop("notes")
+    assert notes.startswith("질문: 월별 매출은?") and "SELECT month" in notes and "부가세 포함" in notes
     assert first == {"title": "분기 보고", "kind": "title", "subtitle": "매출 요약", "blocks": []}
     assert points["blocks"] == [{"type": "bullets", "items": [{"text": "**상승**", "level": 0},
                                                             {"text": "11월", "level": 1}]}]
-    assert chart["blocks"] == [{"type": "chart", "spec": CHART}]
-    assert table["title"] == "표" and table["blocks"][0]["rows"] == RESULT["rows"]
-    assert code["blocks"][0] == {"type": "code", "lang": "diff", "text": "---\n+x"}
+    assert chart["kind"] == "chart" and chart["blocks"] == [{"type": "chart", "spec": CHART, "note": ""}]
+    assert table["kind"] == "table" and table["title"] == "표" and table["blocks"][0]["rows"] == RESULT["rows"]
+    assert code["blocks"][0] == {"type": "code", "lang": "diff", "text": "---\n+x", "more": 0}
 
 
 def test_missing_chart_and_table():
@@ -164,43 +166,49 @@ def test_missing_chart_and_table():
 
 def test_continuation_slides():
     deck = slides.from_block("## 목록\n" + "\n".join(f"- {i}" for i in range(17)), entry())
-    assert [s["title"] for s in deck["slides"]] == ["목록", "목록 (계속)", "목록 (계속)"]
-    assert [len(s["blocks"][0]["items"]) for s in deck["slides"]] == [7, 7, 3]
+    assert [s["title"] for s in deck["slides"]] == ["목록", "목록 (계속)"]
+    assert deck["slides"][0]["kind"] == "two_column"   # a long list of short items: two columns, not three slides
+    counts = [len(s["blocks"][0]["items"]) for s in deck["slides"]]
+    assert sum(counts) == 17 and counts[0] > slides.MAX_BULLETS
 
-    wide = {"columns": [f"c{i}" for i in range(10)], "rows": [list(range(10))] * 100, "truncated": False}
+    wide = {"columns": [f"c{i}" for i in range(10)], "rows": [list(range(10))] * 30, "truncated": False}
     deck = slides.from_block("## 표\n{{table}}", entry(result=wide))
     found = blocks_of(deck, "table")
-    assert [len(t["rows"]) for t in found] == [12, 12, 12] and len(found[0]["columns"]) == 8
-    assert "전체 100행 중 36행" in found[-1]["note"] and "10개 중 8개" in found[-1]["note"]
+    assert [len(t["rows"]) for t in found] == [12, 12, 6] and len(found[0]["columns"]) == 10
+    assert "전체 30행" in found[-1]["note"] and "(계속)" in deck["slides"][1]["title"]
 
     deck = slides.from_block("## 코드\n```py\n" + "x\n" * 30 + "```", entry())
-    assert blocks_of(deck, "code")[0]["text"].split("\n") == ["x"] * 18 + ["…"]
+    code = blocks_of(deck, "code")[0]
+    assert code["text"].split("\n") == ["x"] * 20 and code["more"] == 10
 
 
 def test_long_text_does_not_overflow_one_slide():
-    deck = slides.from_entry(entry(text="\n\n".join("긴 문장입니다. " * 60 for _ in range(7))), "p")
-    summary = [s for s in deck["slides"] if s["title"].startswith("요약")]
-    assert len(summary) >= 3
-    for slide in summary:
-        assert sum(slides._height(b, 20) for b in slide["blocks"]) <= slides.BODY_H
+    deck = slides.from_entry(entry(text="## 본문\n" + "\n\n".join("긴 문장입니다. " * 60 for _ in range(7))), "p")
+    body = [s for s in deck["slides"] if s["title"].startswith("본문")]
+    assert len(body) >= 3
+    for slide in body:
+        assert sum(slides.text_height(b) for b in slide["blocks"]) <= slides.slide_theme.BODY_H
 
 
-def test_forty_slide_cap():
-    deck = slides.from_block("\n---\n".join(f"## {i}\n- x" for i in range(80)), entry())
-    assert len(deck["slides"]) == 40 and deck["slides"][-1]["title"] == "이하 생략"
+def test_sixty_slide_cap():
+    deck = slides.from_block("\n---\n".join(f"## {i}\n- x" for i in range(120)), entry())
+    assert len(deck["slides"]) == 60 and deck["slides"][-1]["title"] == "이하 생략"
     deck = slides.from_entry(entry(text="\n".join(f"- {i}" for i in range(2000))), "p")
-    assert len(deck["slides"]) == 40
-    assert len(opened(deck).slides) == 40
+    assert len(deck["slides"]) == 60
+    assert len(opened(deck).slides) == 60
 
 
 def test_auto_deck():
     text = "머리말\n\n## 첫째\n문단 " + "가" * 400 + "\n\n```html\n<p>x</p>\n```\n```slides\n# s\n```\n## 둘째\n- a"
     deck = slides.from_entry(entry(text=text), "sample")
     assert deck["source"] == "auto"
-    assert [s["title"] for s in deck["slides"]] == ["월별 매출은?", "요약", "첫째", "둘째", "차트", "표", "가정", "근거 SQL"]
-    assert deck["slides"][0]["subtitle"] == "2026-12-11 · sample"
-    paragraph = deck["slides"][2]["blocks"][0]["items"][0]
-    assert len(paragraph["text"]) == 300 and paragraph["level"] == 0
+    titles = [s["title"] for s in deck["slides"]]
+    assert titles[0] == "월별 매출은?" and "첫째" in titles and "둘째" in titles and "월 매출" in titles
+    assert titles[-2:] == ["가정과 한계", "부록: 근거 SQL"] and "조회 결과" in titles
+    assert deck["slides"][0]["subtitle"] == "답변 2026-12-11 · sample"
+    first = next(s for s in deck["slides"] if s["title"] == "첫째")
+    assert first["blocks"][0]["type"] == "para" and len(first["blocks"][0]["text"]) == 400
+    assert blocks_of(deck, "app")   # the html page: a card, never its code
     assert [b["lang"] for b in blocks_of(deck, "code")] == ["sql"]
     bare = slides.from_entry(entry(text="", chart=None, result=None, sql=None, assumptions=[]), "p")
     assert [s["kind"] for s in bare["slides"]] == ["title"]
@@ -234,7 +242,7 @@ def test_pptx_opens_with_native_chart_and_table():
     assert chart.chart_type == XL_CHART_TYPE.COLUMN_CLUSTERED
     assert list(chart.plots[0].categories) == CHART["x"]
     assert list(chart.plots[0].series[0].values) == [80000, None, 155000]
-    assert chart.plots[0].series[0].format.fill.fore_color.rgb == (0x25, 0x7D, 0xE0)
+    assert chart.plots[0].series[0].format.fill.fore_color.rgb == (0x25, 0x7D, 0xE0)  # look.json series slot 1
     assert not chart.has_legend and chart.plots[0].has_data_labels
     [table] = tables(prs)
     assert [[table.cell(r, c).text for c in range(2)] for r in range(4)] == [
@@ -247,7 +255,7 @@ def test_line_chart_legend_and_formula_text():
     data = slides.to_pptx(slides.from_block("## 선\n{{chart}}", entry(chart=spec)), "p")
     [chart] = charts(Presentation(io.BytesIO(data)))
     assert chart.chart_type == XL_CHART_TYPE.LINE_MARKERS
-    assert chart.has_legend and not chart.has_title and not chart.plots[0].has_data_labels
+    assert chart.has_legend and not chart.has_title and chart.plots[0].has_data_labels  # few points: labelled
     assert [list(s.values) for s in chart.plots[0].series] == [[1.5, 2.0], [None, 3.0]]
     book = chart.part.chart_workbook.xlsx_part.blob
     with zipfile.ZipFile(io.BytesIO(book)) as z:
@@ -258,26 +266,27 @@ def test_pptx_fonts_and_korean_text():
     text = "## 한글 제목\n- **굵은** 글과 `코드`\n\n| 지역 |\n|---|\n| 서울 |"
     prs = opened(slides.from_entry(entry(question="질문\x00\x0b입니다", text=text), "프로젝트"), "프로젝트")
     all_text = "\n".join(t for s in prs.slides for t in texts(s))
-    for expected in ("한글 제목", "굵은 글과 코드", "2026-12-11 · 프로젝트", "askdb · 프로젝트"):
+    for expected in ("한글 제목", "굵은 글과 코드", "답변 2026-12-11 · 프로젝트", "askdb · 프로젝트"):
         assert expected in all_text
     assert any(t.cell(1, 0).text == "서울" for t in tables(prs))
     runs = [r for slide in prs.slides for r in slide.element.iter(qn("a:rPr"))]
     assert runs
     for run in runs:
         assert run.find(qn("a:ea")).get("typeface") == "맑은 고딕"
-        assert run.find(qn("a:latin")).get("typeface") in ("맑은 고딕", "Consolas")
+        assert run.find(qn("a:latin")).get("typeface") in ("Malgun Gothic", "Consolas")
+        assert run.find(qn("a:cs")) is not None
     [chart] = charts(prs)
     assert [e.get("typeface") for e in chart._chartSpace.iter(qn("a:ea"))].count("맑은 고딕") >= 1
 
 
-def test_two_visuals_share_a_slide_and_stay_inside_it():
+def test_each_visual_has_its_own_slide_inside_it():
     deck = slides.from_block("## 둘\n{{chart}}\n{{table}}", entry())
-    assert len(deck["slides"]) == 1
+    assert [s["kind"] for s in deck["slides"]] == ["chart", "table"]
     prs = opened(deck)
-    visual = [s for s in prs.slides[0].shapes if s.has_chart or s.has_table]
-    assert len(visual) == 2 and visual[0].top + visual[0].height <= visual[1].top
-    for shape in prs.slides[0].shapes:
-        assert shape.left + shape.width <= prs.slide_width and shape.top + shape.height <= prs.slide_height
+    for slide in prs.slides:
+        assert sum(1 for s in slide.shapes if s.has_chart or s.has_table) == 1
+        for shape in slide.shapes:
+            assert shape.left + shape.width <= prs.slide_width and shape.top + shape.height <= prs.slide_height
 
 
 @pytest.mark.parametrize("count", [1, 7, 8, 12, 13])
@@ -286,7 +295,7 @@ def test_chart_with_a_table_of_any_length(count):
     deck = slides.from_block("## 둘\n{{chart}}\n{{table}}", entry(result=result))
     found = blocks_of(deck, "table")
     assert sum(len(t["rows"]) for t in found) == count
-    assert len(deck["slides"]) == (1 if count <= 7 else 2 if count <= 12 else 3)
+    assert len(deck["slides"]) == 1 + -(-count // 12)   # the chart, then the table's pages of 12 rows
 
 
 def test_saved_report_renders_markdown(tmp_path):

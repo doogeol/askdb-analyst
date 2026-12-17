@@ -31,7 +31,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import imgread, imgtriage, osdep
+from . import imgread, imgtriage, osdep, progress
 from .config import Project
 from .db import run_query
 
@@ -48,7 +48,17 @@ SIDES = (768, 1024)  # the longer side a picture is sent at (큰 그림 줄이�
 SLOW_SECONDS = 20  # an average per picture above this shows the 느림 감지 hint
 TRIAGE_PIXELS = 20_000  # pixels sampled for the statistics of one picture (a 160 x 120 grid is enough)
 TRIAGE_BUDGET = 1.5  # seconds of pixel statistics one `plan` may spend (the rest next time)
-PICTURE_SECONDS = 300
+PICTURE_SECONDS = None  # a test's value; else 설정 › 답변 › 시간 제한 '그림 한 장 읽기' (default none)
+
+
+SKIPPED = "건너뜀 (상태 표시줄의 건너뛰기)"
+SILENT_PICTURE = 300  # seconds of one picture after which the progress says it does not end (no limit set)
+
+
+def picture_seconds() -> float | None:
+    from . import waits
+
+    return PICTURE_SECONDS if PICTURE_SECONDS is not None else waits.get("picture")
 RUN_SECONDS = 4 * 3600
 CONSENT_TEXT = ("그림을 읽으면 이 프로젝트 문서의 그림(그림 파일, PDF·HTML·Office 문서 속 그림)이 한 장씩 또는 작은 "
                 "그림 몇 장씩 묶여 지금 고른 AI 연결 «{connection}» 으로 전송됩니다. {destination} 그림 속 비밀번호·개인정보는 가릴 수 "
@@ -573,7 +583,9 @@ def log_tail(project: Project, lines: int = 30) -> list[str]:
 def classify(exc: BaseException) -> tuple[str, str]:
     """(kind, words) of a failure of the transport: timeout | no_images | connection | error."""
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-        return "timeout", f"모델이 {PICTURE_SECONDS // 60}분 안에 답하지 않았습니다"
+        from . import waits
+
+        return "timeout", waits.message("picture", picture_seconds() or 0)
     text = " ".join(str(exc).split())[:300]
     if REJECTS.search(text):
         return "no_images", f"{NO_IMAGES}: {text}"
@@ -753,8 +765,9 @@ async def _read_many(project: Project, batch: list, call, model: str, second_cal
         for _, use, got in ready:
             context, rows = await asyncio.to_thread(context_of, project, use)
             pictures.append((got["sent"], context, rows))
+        limit = picture_seconds()
         l2s = await asyncio.wait_for(imgread.read_many(guarded(call), pictures, model=model, kind=kind,
-                                                       second_call=second), PICTURE_SECONDS * len(ready))
+                                                       second_call=second), limit * len(ready) if limit else None)
     except asyncio.CancelledError:
         raise
     except _Skip:
@@ -827,6 +840,10 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
         return
     job["total"] = len(queue)
     job["triage"] = planned["counts"]["triage"]
+    inflight: set = set()  # the readings under way (건너뛰기 cancels them)
+    rid = progress.start("pictures", progress.key_of("pictures", getattr(call, "connection", None), model), "그림 읽기",
+                         units=len(queue) or None, stop=asyncio.current_task().cancel,
+                         skip=lambda: [t.cancel() for t in list(inflight)])
     parallel = max(1, min(data["parallel"], getattr(call, "parallel_most", PARALLEL_MOST)))
     batch_most = max(1, getattr(call, "batch_most", BATCH)) if data["batch"] else 1
     job["parallel"], job["batch_most"] = parallel, batch_most
@@ -888,6 +905,7 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
             elif outcome == "read" and data["reuse"]:
                 await asyncio.to_thread(shared_put, use["sha"], model, got["l2"])
         job["done"] += 1
+        progress.event(rid, "running", done=job["done"], units=job["total"] or None)
         if outcome == "read":
             job["read"] += 1
             job["streak"], last[0], last[1] = 0, None, []
@@ -915,6 +933,7 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
             job["done"] += 1
             job["read"] += 1
             job["reused"] += 1
+            progress.event(rid, "running", done=job["done"], units=job["total"] or None)
             finished(use, found, "reused")
             log(project, f"reused {use['sha'][:12]}")
             return True
@@ -949,9 +968,17 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
             job["item"] = _label(batch[0])
             job["current"][token] = (", ".join(_label(u) for u in batch), time.monotonic())
             begun = time.monotonic()
+            reading = asyncio.ensure_future(_read_many(project, batch, call, model, second_call, data, endpoint))
+            inflight.add(reading)
             try:
-                results = await _read_many(project, batch, call, model, second_call, data, endpoint)
+                results = await reading
+            except asyncio.CancelledError:
+                # 건너뛰기 from the status bar cancels only the reading; a stop of the job cancels this worker
+                if not reading.cancelled() or asyncio.current_task().cancelling():
+                    raise
+                results = [{"outcome": "skip", "why": SKIPPED} for _ in batch]
             finally:
+                inflight.discard(reading)
                 job["current"].pop(token, None)
             called = [r for r in results if r["outcome"] in ("read", "answer")]
             if called:
@@ -971,6 +998,7 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
                 job["waiting_until"] = time.monotonic() + wait
                 job.update(last_error=f"요청 한도: {wait:g}초 기다린 뒤 다시 보냅니다", last_error_at=_now())
                 job["limited"] = (job.get("limited") or 0) + 1
+                progress.note(rid, "backoff", wait)
                 log(project, f"limited: wait {wait:g} s, {len(limited)} pictures back to the queue")
                 pending[:0] = limited
             for use, got in zip(batch, results):
@@ -1004,6 +1032,7 @@ async def run(project: Project, call, model: str, second_call=None, on_done=None
         job.update(state="failed", kind="error", error=f"{type(exc).__name__}: {exc}"[:300])
         log(project, f"stop: {type(exc).__name__}")
     finally:
+        progress.finish(rid, ok=final == "done" and not only)
         job["ended_at"] = _now()
         job["item"] = ""
         job["current"] = {}
@@ -1186,11 +1215,11 @@ def describe(job: dict, support: dict, data: dict, current: bool, counts: dict) 
                       "기다린 뒤 같은 그림을 다시 보냅니다.")
         elif total == 0 and not done:
             reason = "읽을 그림을 고르는 중입니다."
-        elif waited > PICTURE_SECONDS + 60:
+        elif waited > (picture_seconds() or SILENT_PICTURE) + 60:
             reason = (f"지금 그림이 {_minutes(waited)}째 끝나지 않습니다. 멈춘 뒤 ‘그림 1장 읽어 보기’로 "
                       "연결을 확인하세요.")
         elif done == 0:
-            reason = (f"첫 그림의 답을 {_minutes(waited)}째 기다리는 중입니다 (한 장에 최대 {PICTURE_SECONDS // 60}분, "
+            reason = (f"첫 그림의 답을 {_minutes(waited)}째 기다리는 중입니다 ({'한 장에 최대 ' + _minutes(picture_seconds()) if picture_seconds() else '시간 제한 없음'}, "
                       f"동시에 {job.get('parallel') or CONCURRENCY}건).")
         else:
             eta = f" · 남은 시간 약 {_minutes(job['eta_seconds'])}" if job.get("eta_seconds") is not None else ""

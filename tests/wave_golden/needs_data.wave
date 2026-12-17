@@ -1,0 +1,4 @@
+제목: 센서 값
+x: 시간 s
+y: V
+from: table sensors.adc t=ts v=a,b

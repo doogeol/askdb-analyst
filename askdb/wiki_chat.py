@@ -218,7 +218,22 @@ def shown(project: Project, store, cid: str, entries: list[dict]) -> list[dict]:
     return out
 
 
-def make(project: Project, store, cid: str, eid: str, note: dict, title: str | None, folder: str | None) -> dict:
+def from_peer(entries: list[dict], eid: str, project: Project | None = None) -> list[str]:
+    """The other PCs whose subscribed copies fed the answer `eid` or an earlier one of its conversation
+    (§8.2): a page made of it keeps the mark. With `project`, an answer that cites a marked note counts too."""
+    found: set[str] = set()
+    marks = wiki_ai.peer_marks(project) if project is not None else {}
+    for entry in entries:
+        got = wiki_ai.tainted(entry, marks)
+        if got:
+            found.update(got)
+        if entry.get("id") == eid:
+            break
+    return sorted(found)
+
+
+def make(project: Project, store, cid: str, eid: str, note: dict, title: str | None, folder: str | None,
+         peers: list[str] | None = None) -> dict:
     """Make one stored note (or folder) on a person's click. `title` and `folder` are what they typed
     in the card (None: as proposed); the body is only ever the stored one. Made before and still
     there: returned as made, nothing written."""
@@ -234,7 +249,7 @@ def make(project: Project, store, cid: str, eid: str, note: dict, title: str | N
             title = note["title"] if title is None else title
             today = dt.date.today().isoformat()
             body = f"{note['body'].rstrip()}\n\n{MARKER.format(day=today)}"
-            path = wiki_fs.new_page(project, folder, title, body)
+            path = wiki_fs.new_page(project, folder, title, body, {"from_peer": peers} if peers else None)
             item = {"path": path, "title": wiki_fs.title_of(title), "folder": False}
         remember(store, cid, eid, note["n"], item)
         return item

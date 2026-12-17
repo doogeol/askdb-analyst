@@ -1,48 +1,102 @@
 """One deck model for the web viewer and the .pptx file, so the preview is what downloads.
 
-Deck  = {"title": str, "source": "block"|"auto", "slides": [Slide]}            at most MAX_SLIDES
-Slide = {"title": str, "kind": "title"|"content", "subtitle"?: str, "blocks": [Block]}
-Block = bullets{items:[{text, level 0-2}]} | para{text} | code{lang, text}
-      | table{columns, rows, note} | chart{spec} | note{text}
-      | diagram{lang, text, svg, width, height, h}   a ```diagram / ```mermaid fence, drawn (diagram_svg):
-        the viewer shows `svg` (light), the .pptx draws the same scene as native shapes, `h` in inches
+Deck  = {"title": str, "source": "block"|"auto", "date": "YYYY-MM-DD", "project": str, "template": str,
+         "slides": [Slide]}                                                   at most MAX_SLIDES slides
+Slide = {"title": str, "kind": KIND, "subtitle"?: str, "blocks": [Block], "notes"?: str}
+KIND  = "title" (the cover) | "summary" (한눈에 보기) | "section" | "content" | "two_column" | "table" | "chart"
+        | "diagram" | "kpi" | "quote" | "image" | "appendix"     (askdb/slide_theme.LAYOUTS names the layouts)
+Block = bullets{items:[{text, level 0-2}]} | para{text} | note{text} | callout{kind, title, text}
+      | code{lang, text, more}                     a monospace panel; `more` lines went to the appendix
+      | table{columns, rows, note, numeric}       one page of a table (rows per slide: the 표 최대 행 option)
+      | chart{spec, note}                          a native chart (chart.chart_spec's dict)
+      | diagram{lang, text, svg, width, height, piece?, caption}
+                                                   a ```diagram / ```mermaid fence laid out by diagram_svg; the
+                                                   viewer shows `svg`, the .pptx draws the scene as native shapes;
+                                                   `piece` {spec}: one part of a drawing too big for one slide
+      | kpi{items:[{label, value, unit, delta}]}  tiles of a ```kpi fence
+      | image{ref: {chat: name} | {read: sha, source}, alt, width, height} | image{svg, alt}
+      | app{title, text}                           a web app the answer made: a card, never its HTML
+Texts keep inline Markdown and keyword marks ({{k:…}}): the writers draw them (slide_plan); table cells and
+code are literal. A slide's notes (the speaker notes) hold the full explanation, the whole table, the chart's
+numbers, a diagram's source, where the data came from and how the slides were made.
 
-Titles, bullets and paragraphs keep inline Markdown; code and table cells are literal.
+Options (OPTION_DEFAULTS, the export dialog): template, density (brief: summary and drawings; detailed: every
+text, section slides, full code), rows per table slide, code, notes, cover, marks. Everything from outside is
+cleaned and cut, and the work is bounded: MAX_SLIDES slides, MAX_CELLS table cells, MAX_PICTURES pictures.
 """
 from __future__ import annotations
 
-import datetime as dt
 import io
+import json
 import math
 import re
 import unicodedata
 
-from . import chart as chart_spec_layer, cite, diagram_svg, keywords, look, md
+from . import chart as chart_spec_layer, cite, diagram_svg, keywords, layout_qa, md, slide_measure, slide_theme
 
-MAX_SLIDES = 40
+MAX_SLIDES = 60
 MAX_BULLETS = 7
-MAX_TABLE_ROWS = 12
-MAX_TABLE_COLUMNS = 8
-MAX_TABLE_SLIDES = 3
-MAX_CODE_LINES = 18
+MAX_TABLE_ROWS = 12          # of one slide, by default (option rows)
+MAX_TABLE_PAGES = 4          # a longer table: its first page, a summary line and the whole in the notes
+MAX_COLUMN_PAGES = 3         # a table too wide: its columns on at most this many slides
+MAX_CELLS = 6000             # table cells shown in one deck; the rest are in the notes
+MAX_CODE_LINES = 20
+MAX_APPENDIX_CODE_SLIDES = 5
 MAX_CATEGORIES = 50
-
-# Inches. The body box of a content slide, and what the height estimates are made of.
-BODY_X, BODY_Y, BODY_W, BODY_H = .6, 1.7, 12.13, 5.1
-GAP, ROW_H, NOTE_H, CHART_MIN_H, CHART_MAX_H = .15, .3, .35, 2.4, 5.0
+MAX_PICTURES = 12
+MAX_PICTURE_BYTES = 20_000_000
+MAX_PICTURE_PIXELS = 40_000_000
+MAX_PICTURE_SIDE = 2400      # a bigger picture is made smaller before it goes in the file
+MAX_DIAGRAM_PIECES = 6
+MAX_NOTES = 20000            # characters of one slide's notes
+MAX_NOTE_ROWS = 2000
+MAX_KPI = 8
 MORE = " (계속)"
+SUMMARY_TITLE = "한눈에 보기"
 
-FONT, MONO = "맑은 고딕", "Consolas"
-INK, INK2, MUTED, ACCENT, PAPER2, LINE = "14171C", "4A5160", "667085", "1D4ED8", "F5F6F8", "E2E5EA"
-# A chart takes the light look (look.json), as the viewer's paper does: series slots, grid, text inks.
-_LIGHT = look.colours("light")
-SERIES = tuple(c.lstrip("#").upper() for c in look.series("light"))
-CHART_INK, CHART_MUTED, CHART_GRID, CHART_OTHER = (_LIGHT[k].lstrip("#").upper() for k in ("ink", "muted", "grid", "gray"))
-CHART_LINE_PT = look.get("chart", "line")  # 2 pt lines, as the 2 px of the screen
 PPTX_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+# The light look's chart colours (look.json), as the writer takes them: series slots, grid, muted text, 기타.
+SERIES = tuple(slide_theme.series("light"))
+CHART_GRID, CHART_MUTED, CHART_OTHER = (slide_theme.palette("light")[k] for k in ("grid", "muted", "axis"))
+
+# The export dialog's choices (static/slides.js remembers them; the route reads them from the query string).
+#   template  밝은 / 어두운 테마        density  간단 / 보통 / 자세히 (how many slides)
+#   rows      표 최대 행 (per slide)     code     코드 포함        notes  노트 포함
+#   cover     제목 슬라이드 포함         marks    키워드 색 포함 ({{k:..}} marks as coloured runs, else plain)
+OPTION_DEFAULTS = {"template": "light", "density": "normal", "rows": 12, "code": True, "notes": True,
+                   "cover": True, "marks": True}
+TEMPLATES, DENSITIES = ("light", "dark"), ("brief", "normal", "detailed")
+ROWS_RANGE = (6, 20)
+
+
+def options(given=None) -> dict:
+    """The export options, every one checked: unknown or bad values take the default. `given` may be a dict
+    or a query string mapping ("0"/"1", "false"/"true" for the switches)."""
+    given = given or {}
+    out = dict(OPTION_DEFAULTS)
+    if given.get("template") in TEMPLATES:
+        out["template"] = given["template"]
+    if given.get("density") in DENSITIES:
+        out["density"] = given["density"]
+    rows = given.get("rows")
+    if isinstance(rows, str) and rows.isascii() and rows.isdigit() and len(rows) <= 3:
+        rows = int(rows)
+    if type(rows) is int:
+        out["rows"] = min(max(rows, ROWS_RANGE[0]), ROWS_RANGE[1])
+    for key in ("code", "notes", "cover", "marks"):
+        value = given.get(key)
+        if value in (True, "1", "true", "on"):
+            out[key] = True
+        elif value in (False, "0", "false", "off"):
+            out[key] = False
+    return out
+
 
 _BAD_XML = re.compile("[\x00-\x08\x0b-\x1f\ud800-\udfff￾￿]")
 _NUMERIC = re.compile(r"[+-]?[0-9][0-9,]*(\.[0-9]+)?%?")
+_CHAT_PICTURE = re.compile(r"(?:^|/)images/([0-9a-f]{20}\.(?:png|jpg|webp))$")
+_CALLOUT = re.compile(r"\[!(note|info|tip|warn|warning|caution|important)\][ \t]*(.*)", re.IGNORECASE | re.DOTALL)
+_SENTENCE = re.compile(r"(?<=[.!?。])\s+|(?<=다\.)|(?<=요\.)|\n+")
 
 
 def _clean(value) -> str:
@@ -50,6 +104,7 @@ def _clean(value) -> str:
 
 
 def _cut(text: str, limit: int) -> str:
+    text = str(text)
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
@@ -67,21 +122,39 @@ def _cut_width(text: str, limit: int) -> str:
     return text
 
 
-def _line_count(text: str, size: float, width: float) -> int:
-    per_line = max(width * 72, size)  # points; half an em per width unit, a little generous
-    return sum(max(1, math.ceil(_width(line) * size * .52 / per_line)) for line in text.split("\n"))
+# ---- keyword marks ({{k:..}}) ----------------------------------------------------------------------------
+
+MARK_KINDS = keywords.KINDS
 
 
-def _text_height(text: str, size: float, width: float = BODY_W, after: float = 6) -> float:
-    return (_line_count(md.plain(text), size, width) * size * 1.2 + after) / 72
+def mark_parts(text: str) -> list[dict]:
+    """[{text} | {kind, text}] of a text with keyword marks `{{x:words}}`: keywords.split, the one rule of the app
+    (an unknown letter or a broken marker keeps its words, at most keywords.MAX_MARKS marks a line)."""
+    text = str(text or "")
+    if "{{" not in text:
+        return [{"text": text}] if text else []
+    return [p for p in keywords.split(text)[0] if p["text"]]
 
+
+def strip_marks(text) -> str:
+    """The words alone, every keyword mark taken out (titles, table cells, notes, code)."""
+    return "".join(part["text"] for part in mark_parts(text)) if "{{" in str(text or "") else str(text or "")
+
+
+# ---- tables -------------------------------------------------------------------------------------------------
 
 def _cell(value) -> str:
     if value is None:
         return ""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
         return f"{value:,}"
-    return str(value)
+    if isinstance(value, float):  # as the page shows it (ui.js `num`): at most 10 decimals, no trailing zeros
+        if not math.isfinite(value):
+            return str(value)
+        return f"{value:,.10f}".rstrip("0").rstrip(".")
+    return strip_marks(str(value))
 
 
 def _numeric_columns(columns: list, rows: list) -> list[bool]:
@@ -94,192 +167,940 @@ def _numeric_columns(columns: list, rows: list) -> list[bool]:
     return flags
 
 
-def _column_widths(columns: list, rows: list) -> list[float]:
-    weights = []
-    for i, name in enumerate(columns):
-        longest = max([_width(str(name)[:80])] + [_width(_cell(r[i])[:80]) for r in rows[:36] if i < len(r)])
-        weights.append(min(max(longest, 6), 40) + 2)
-    total = sum(weights) or 1
-    return [BODY_W * w / total for w in weights]
+def _tsv(columns: list, rows: list, limit: int = MAX_NOTES) -> str:
+    """A table as tab-separated lines for the notes, cut at `limit` characters with the rows left said."""
+    def line(values) -> str:
+        return "\t".join(" ".join(_cell(v).split()) for v in values)
+
+    out, used = [line(columns)], 0
+    for i, row in enumerate(rows[:MAX_NOTE_ROWS]):
+        text = line(row)
+        used += len(text) + 1
+        if used > limit - 200:
+            out.append(f"… 이하 {len(rows) - i:,}행은 askdb 에서 내려받으세요(CSV·Excel).")
+            return "\n".join(out)
+        out.append(text)
+    if len(rows) > MAX_NOTE_ROWS:
+        out.append(f"… 이하 {len(rows) - MAX_NOTE_ROWS:,}행은 askdb 에서 내려받으세요(CSV·Excel).")
+    return "\n".join(out)
 
 
-def _row_height(cells: list, widths: list[float]) -> float:
-    lines = max([_line_count(_cell(v), 12, w - .16) for v, w in zip(cells, widths)] or [1])
-    return max(ROW_H, lines * .2 + .1)
+def _number(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    if isinstance(value, str) and _NUMERIC.fullmatch(value.strip()) and not value.strip().endswith("%"):
+        try:
+            return float(value.replace(",", ""))
+        except ValueError:
+            return None
+    return None
 
 
-def _table_height(block: dict, widths: list[float]) -> float:
-    height = _row_height(block["columns"], widths) + sum(_row_height(r, widths) for r in block["rows"])
-    return height + (NOTE_H if block.get("note") else 0)
+def _totals(columns: list, rows: list) -> str:
+    """A one-line summary of a long table's number columns: 합계 and 평균."""
+    numeric = _numeric_columns(columns, rows)
+    parts = []
+    for i, (name, flag) in enumerate(zip(columns, numeric)):
+        if not flag or "비율" in str(name) or "%" in str(name):
+            continue
+        values = [n for n in (_number(r[i]) for r in rows if i < len(r)) if n is not None]
+        if values:
+            total = sum(values)
+            parts.append(f"{strip_marks(name)} 합계 {_cell(round(total, 2))}, 평균 {_cell(round(total / len(values), 2))}")
+    return " · ".join(parts[:4])
 
 
-def _code_height(text: str) -> float:
-    return (text.count("\n") + 1) * .2 + .2
+def table_pages(columns: list, rows: list, note: str, per_page: int, budget: "_Budget | None" = None) -> list[dict]:
+    """A table as table blocks, one a slide: at most `per_page` rows each, the header repeated; a table of more
+    than MAX_TABLE_PAGES pages shows its first page and a summary line (the whole is in the notes and in askdb as
+    CSV); columns that do not fit one slide at the smallest size go to continuation slides with the first column
+    repeated. Each block carries its own `notes` and `page`."""
+    budget = budget or _Budget()
+    every_columns = [_cut(strip_marks(str(c)), 200) for c in columns]
+    total = len(rows)
+    if not columns:
+        return [{"type": "note", "text": "넣을 표가 없습니다."}]
+    if not rows:
+        return [{"type": "table", "columns": [_cut(c, 80) for c in every_columns], "rows": [],
+                 "note": " · ".join(x for x in (note, "조회 결과가 없습니다(0행).") if x), "numeric": [False] * len(columns)}]
+    clean_rows = [[v if v is None or isinstance(v, (int, float)) else _cut(_cell(v), 120) for v in list(r)[:len(columns)]]
+                  + [None] * max(0, len(columns) - len(r)) for r in rows[:MAX_NOTE_ROWS]]
+    groups = column_groups(every_columns, clean_rows)
+    long = total > per_page * MAX_TABLE_PAGES
+    shown_rows = clean_rows[:per_page] if long else clean_rows[:per_page * MAX_TABLE_PAGES]
+    most = max(budget.cells // max(len(columns), 1), 0)
+    if most < len(shown_rows):
+        shown_rows = shown_rows[:most]
+    if not shown_rows:
+        return [{"type": "note", "text": f"표가 많아 이 표({total:,}행)는 슬라이드 노트에만 넣었습니다.",
+                 "notes": "표 전체(탭으로 나눔):\n" + _tsv(every_columns, rows)}]
+    budget.cells -= len(shown_rows) * len(columns)
+    pages = [shown_rows[i:i + per_page] for i in range(0, len(shown_rows), per_page)]
+    out = []
+    whole_notes = "표 전체(탭으로 나눔):\n" + _tsv(every_columns, rows)
+    for g, group in enumerate(groups):
+        for p, chunk in enumerate(pages):
+            words = []
+            if len(pages) > 1 or len(groups) > 1:
+                where = [f"{p * per_page + 1}–{p * per_page + len(chunk)}행"]
+                if len(groups) > 1:
+                    where.append(f"열 {g + 1}/{len(groups)}")
+                words.append(" · ".join(where))
+            if long:
+                words.append(f"전체 {total:,}행 중 {len(shown_rows):,}행 표시 · CSV로 전체 내려받기(askdb 답변의 표)")
+            elif len(pages) > 1 and p == len(pages) - 1:
+                words.append(f"전체 {total:,}행")
+            if note and p == len(pages) - 1:
+                words.append(note)
+            cols = [every_columns[i] for i in group]
+            block = {"type": "table", "columns": [_cut(c, 80) for c in cols],
+                     "rows": [[row[i] for i in group] for row in chunk], "note": " · ".join(words),
+                     "numeric": [flag for i, flag in enumerate(_numeric_columns(every_columns, clean_rows)) if i in group],
+                     "page": [g * len(pages) + p + 1, len(pages) * len(groups)]}
+            if long and g == 0 and p == 0:
+                summary = _totals(every_columns, rows)
+                if summary:
+                    block["summary"] = summary
+            if g == 0 and p == 0:
+                block["notes"] = whole_notes
+            out.append(block)
+    return out
 
 
-# ---- fitting ---------------------------------------------------------------------------------
+def column_groups(columns: list, rows: list) -> list[list[int]]:
+    """Which columns go on which slide: all on one when they fit the body at the table's smallest size, else the
+    first column repeated with as many of the rest as fit (at most MAX_COLUMN_PAGES slides; beyond, the last
+    slide names what it left out)."""
+    widths = [min_column_width(c, [r[i] for r in rows[:40]]) for i, c in enumerate(columns)]
+    room = slide_theme.CONTENT_W
+    if sum(widths) <= room:
+        return [list(range(len(columns)))]
+    groups, current, used = [], [0], widths[0]
+    for i in range(1, len(columns)):
+        if used + widths[i] > room and len(current) > 1:
+            groups.append(current)
+            current, used = [0], widths[0]
+        current.append(i)
+        used += widths[i]
+    groups.append(current)
+    return groups[:MAX_COLUMN_PAGES]
 
-class _Pages:
-    """Fills one titled section into as many slides as it needs."""
 
-    def __init__(self, title: str):
-        self.title, self.slides = title, []
-        self._reset()
+def min_column_width(name: str, values: list) -> float:
+    """Inches a column needs at the table's smallest size: its longest word (a date or a code never breaks) or a
+    short header, whichever is wider, with the cell insets; never more than 3.2 in."""
+    size = slide_theme.SIZE["table_min"]
+    texts = [str(name)] + [_cell(v) for v in values]
+    word = max(slide_measure.width(w, size) for t in texts for w in (t.split() or [""]))
+    head = min(slide_measure.width(str(name), size, bold=True), 90)
+    return min(max(word, head, 36) / 72 + 0.2, 3.2)
 
-    def _reset(self):
-        self.blocks, self.used, self.bullets, self.visuals, self.group = [], 0.0, 0, 0, None
 
-    def flush(self):
-        if self.blocks:
-            self.slides.append({"title": self.title + (MORE if self.slides else ""),
-                                "kind": "content", "blocks": self.blocks})
-            self._reset()
+# ---- diagrams -----------------------------------------------------------------------------------------------
 
-    def room(self) -> float:
-        return BODY_H - self.used - (GAP if self.blocks else 0)
+def diagram_scene(block: dict):
+    """The scene of a diagram block: a piece's own spec, else the fence's source; DiagramError when neither draws."""
+    piece = block.get("piece")
+    if piece and piece.get("spec"):
+        return diagram_svg.box_scene(piece["spec"])
+    if piece and piece.get("sequence"):
+        return diagram_svg.sequence_scene(diagram.lines_of(piece["sequence"])[1:], "")
+    return diagram_svg.scene_of(block.get("lang", "diagram"), block.get("text", ""))
 
-    def put(self, block: dict, height: float):
-        self.used += height + (GAP if self.blocks else 0)
-        self.blocks.append(block)
-        self.group = None
+
+from . import diagram  # noqa: E402  (diagram_svg imports it too; kept here for diagram_scene's sequence pieces)
+
+CANVAS_W, CANVAS_H = slide_theme.CANVAS[2], slide_theme.CANVAS[3]
+DIAGRAM_MAX_SCALE = 1.5 / 96       # inches per px: never more than 1.5 times the screen's size
+LEGEND_H = 0.0
+
+
+def diagram_fit(scene) -> float:
+    """Inches per px at which a scene fills the diagram canvas (its title and legend inside)."""
+    left, top, right, bottom = diagram_svg.bounds(scene)
+    width = right - left + 2 * diagram_svg.PAD
+    height = bottom - top + 2 * diagram_svg.PAD
+    return min(CANVAS_W / max(width, 1), CANVAS_H / max(height, 1), DIAGRAM_MAX_SCALE)
+
+
+def smallest_text_px(scene) -> float:
+    """The smallest text of the boxes (names, notes, fields); edge labels, eyebrows and the key are set at the
+    10 pt minimum by the writer whatever the scale, inside boxes that are measured for them."""
+    sizes = [diagram_svg.LOOKS[item[4]]["size"] for item in scene.items
+             if item[0] == "text" and item[4] in ("name", "sub", "mono", "fail")]
+    return min(sizes) if sizes else 12
+
+
+LIFT_FLOOR = 7.7   # points: box text fitted this small is lifted to 10 pt by the writer (boxes have the room)
+
+
+def readable(scene) -> bool:
+    """Whether the scene, fitted to the canvas, keeps its box text readable: at least LIFT_FLOOR points, which
+    the writer lifts to the 10 pt diagram minimum (a box is padded 16 px a side and tall enough for one more
+    line, so the lift fits; the geometry checks measure it)."""
+    return diagram_fit(scene) * 72 * smallest_text_px(scene) >= LIFT_FLOOR - 1e-6
+
+
+def _flip_direction(text: str) -> str | None:
+    """The same Mermaid flowchart or state diagram running the other way (LR <-> TB), or None."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        words = line.split()
+        if not words or line.strip().startswith("%%"):
+            continue
+        if words[0] in ("flowchart", "graph"):
+            way = words[1] if len(words) > 1 else None
+            lines[i] = f"{words[0]} {'TB' if way == 'LR' else 'LR'}"
+            return "\n".join(lines)
+        if words[0] in ("stateDiagram", "stateDiagram-v2") and len(words) == 1:
+            said = [j for j, l in enumerate(lines) if l.strip().lower().startswith("direction ")]
+            if said:
+                way = lines[said[0]].split()[1].upper()
+                lines[said[0]] = f"direction {'TB' if way in ('LR', 'RL') else 'LR'}"
+            else:
+                lines.insert(i + 1, "direction LR")
+            return "\n".join(lines)
+        return None
+    return None
+
+
+def _graph_of(scene) -> dict | None:
+    model = scene.model
+    if not model.get("nodes"):
+        return None
+    return model
+
+
+def _role_of(shape: str) -> str:
+    return diagram_svg.SHAPE_ROLE.get(shape, "process")
+
+
+def _piece_spec(title: str, nodes: list[tuple], edges: list[tuple], groups: list[dict] | None = None) -> dict:
+    """A box-diagram spec (diagram_svg.parse_spec's shape) for an overview or a detail part."""
+    groups = groups or []
+    spec = {"title": title, "groups": [{"name": g["name"], "colour": g.get("colour"), "index": i} for i, g in enumerate(groups)],
+            "nodes": [], "edges": []}
+    for key, label, role, group, colour in nodes:
+        spec["nodes"].append({"id": key, "label": _cut(label or key, 80), "note": "", "colour": colour, "group": group,
+                              "line": 0, "role": role})
+    for a, b, label, style in edges:
+        spec["edges"].append({"from": a, "to": b, "both": False, "label": _cut(label, 80), "style": style})
+    return spec
+
+
+def _safe_id(i: int) -> str:
+    return f"n{i}"
+
+
+def split_graph(scene, title: str, most: int = 8) -> list[dict]:
+    """Pieces of a graph too big for one slide: an overview (one box a group, or a stage of the flow) and a detail
+    for each part, its arrows to other parts drawn to dashed 'external' boxes. [{spec, caption}]"""
+    model = scene.model
+    nodes = model["nodes"]
+    keys = list(nodes)
+    ids = {k: _safe_id(i) for i, k in enumerate(keys)}
+    edges = model["edges"]
+    groups = [g for g in model.get("groups", []) if g.get("name")]
+    part_of: dict[str, int] = {}
+    names: list[str] = []
+    if len(groups) >= 2:
+        for gi, g in enumerate(groups):
+            names.append(g["name"])
+            for k in g.get("ids") or []:
+                if k in nodes and k not in part_of:
+                    part_of[k] = gi
+        rest = [k for k in keys if k not in part_of]
+        if rest:
+            names.append("기타")
+            for k in rest:
+                part_of[k] = len(names) - 1
+    else:   # stages: cut the reading order (rank by position) into parts of at most 8 boxes
+        across = (max(n["x"] for n in nodes.values()) - min(n["x"] for n in nodes.values())
+                  > max(n["y"] for n in nodes.values()) - min(n["y"] for n in nodes.values()))
+        order = sorted(keys, key=lambda k: ((nodes[k]["x"], nodes[k]["y"]) if across else (nodes[k]["y"], nodes[k]["x"])))
+        size = max(3, min(most, math.ceil(len(order) / max(2, math.ceil(len(order) / most)))))
+        for i, k in enumerate(order):
+            part_of[k] = i // size
+        names = [f"{i + 1}단계" for i in range(max(part_of.values()) + 1)]
+    count = len(names)
+    label = {k: (nodes[k]["label"] or {"start": "시작", "end": "끝"}.get(nodes[k]["shape"], k)) for k in keys}
+    pieces = []
+    # the overview
+    o_nodes, o_edges, seen = [], [], {}
+    for i, name in enumerate(names):
+        members = [label[k] for k in keys if part_of.get(k) == i]
+        o_nodes.append((f"p{i}", f"{name} ({len(members)})" if len(groups) >= 2 else
+                        f"{name}: {members[0]} … {members[-1]}" if len(members) > 1 else f"{name}: {members[0]}",
+                        "process", None, None))
+    for e in edges:
+        a, b = part_of.get(e["a"]), part_of.get(e["b"])
+        if a is None or b is None or a == b:
+            continue
+        seen[(a, b)] = seen.get((a, b), 0) + 1
+    for (a, b), n in seen.items():
+        o_edges.append((f"p{a}", f"p{b}", f"화살표 {n}개" if n > 1 else "", "solid"))
+    pieces.append({"spec": _piece_spec(f"{title} · 개요" if title else "개요", o_nodes, o_edges),
+                   "caption": f"개요: {count}부분으로 나눠 다음 장부터 자세히 보여 줍니다."})
+    for i, name in enumerate(names):
+        inside = [k for k in keys if part_of.get(k) == i]
+        if not inside:
+            continue
+        d_nodes = [(ids[k], label[k], _role_of(nodes[k]["shape"]) if nodes[k]["shape"] not in ("start", "end", "state", "entity", "pill")
+                    else "actor" if nodes[k]["shape"] in ("start", "end", "pill") else "process", None,
+                    "accent" if str(nodes[k].get("look", "")).endswith("-acc") else None) for k in inside]
+        d_edges, outside = [], {}
+        for e in edges:
+            a_in, b_in = e["a"] in inside, e["b"] in inside
+            if not (a_in or b_in):
+                continue
+            style = diagram_svg.STYLE_OF_LINE.get(e["look"], "solid")
+            a, b = ids.get(e["a"]), ids.get(e["b"])
+            if not a_in:
+                outside.setdefault(e["a"], f"x{len(outside)}")
+                a = outside[e["a"]]
+            if not b_in:
+                outside.setdefault(e["b"], f"x{len(outside)}")
+                b = outside[e["b"]]
+            d_edges.append((a, b, e.get("label") or "", style))
+        for k, ident in outside.items():
+            d_nodes.append((ident, f"{names[part_of[k]]}: {label[k]}", "external", None, None))
+        pieces.append({"spec": _piece_spec(f"{title} · {name}" if title else name, d_nodes, d_edges),
+                       "caption": f"{i + 1}/{count} {name}" + (" · 점선 상자는 다른 부분입니다." if outside else "")})
+    return pieces
+
+
+def split_sequence(text: str) -> list[dict]:
+    """A sequence diagram too tall for one slide: its messages cut at top-level steps (never inside a frame),
+    each part with every participant. A part goes on where the one before stopped: its autonumber goes on from
+    the next number, and a bar still open at the cut is opened again at its top. [{sequence, caption}]"""
+    lines = diagram.lines_of(text)
+    head, body = lines[0], lines[1:]
+    declared = [t for _, t in body if t.split(" ", 1)[0] in ("participant", "actor")]
+    steps, depth, current, boxed = [], 0, [], False
+    for _, t in body:
+        first = t.split(" ", 1)[0].lower()
+        if first in ("participant", "actor"):
+            continue
+        if first == "box" and depth == 0:   # a box only groups participants: nothing of it is drawn
+            boxed = True
+            continue
+        if boxed and t == "end":
+            boxed = False
+            continue
+        current.append(t)
+        if first in diagram.FRAMES:
+            depth += 1
+        elif t == "end":
+            depth -= 1
+        if depth == 0 and len(current) >= 1:
+            steps.append(current)
+            current = []
+    if current:
+        steps.append(current)
+    size = max(3, math.ceil(len(steps) / max(2, math.ceil(len(steps) / 10))))
+    parts = [steps[i:i + size] for i in range(0, len(steps), size)]
+    number, step = None, 1   # the autonumber state where a part begins
+    active: dict[str, int] = {}   # open activation bars by participant (as written)
+    out = []
+    for i, part in enumerate(parts):
+        carry = []
+        if i and number is not None:
+            carry.append(f"autonumber {number} {step}")
+        if i:
+            carry += [f"activate {key}" for key, n in active.items() for _ in range(min(n, 8))]
+        source = "\n".join([head[1], *declared, *carry, *(t for step_ in part for t in step_)])
+        out.append({"sequence": source, "caption": f"{i + 1}/{len(parts)} 부분"})
+        for t in (t for step_ in part for t in step_):
+            first, _, rest = t.partition(" ")
+            low, rest = first.lower(), rest.strip()
+            if low == "autonumber":
+                words = rest.split()
+                if words[:1] == ["off"]:
+                    number = None
+                else:
+                    numbers = [int(w) for w in words[:2] if w.isdigit() and len(w) <= 6]
+                    number, step = (numbers[0] if numbers else 1), (numbers[1] if len(numbers) > 1 else 1)
+            elif low in ("activate", "deactivate"):
+                active[rest] = max(0, active.get(rest, 0) + (1 if low == "activate" else -1))
+            elif diagram.note_of(t) is None and (message := diagram.shorthand_of(t)):
+                if number is not None:
+                    number += step
+                if message[4] == "+":
+                    active[message[2]] = active.get(message[2], 0) + 1
+                elif message[4] == "-":
+                    active[message[0]] = max(0, active.get(message[0], 0) - 1)
+        if number is not None and number > 999_999:
+            number = None
+    return out
+
+
+def _best_scene(spec: dict):
+    """(direction, scene) of a part, laid out the way that fits the canvas larger."""
+    tried = []
+    for way in ("TB", "LR"):
+        made = diagram_svg.box_scene({**spec, "direction": way})
+        tried.append((diagram_fit(made), way, made))
+    if not spec["groups"]:   # rows that wrap: the box diagram's band, which breaks a long row at 880 px
+        wrapped = {**spec, "groups": [{"name": "", "colour": None, "index": 0}],
+                   "nodes": [{**n, "group": 0} for n in spec["nodes"]]}
+        made = diagram_svg.box_scene(wrapped)
+        tried.append((diagram_fit(made), "wrap", made))
+    _, way, made = max(tried, key=lambda t: t[0])
+    return way, made
+
+
+def diagram_blocks(lang: str, text: str, title: str = "") -> list[dict]:
+    """A ```diagram / ```mermaid fence as diagram blocks, one a slide: the drawing as written when it stays
+    readable on the canvas, else turned (LR <-> TB) when that reads better, else an overview and its parts.
+    A fence that cannot be drawn is a note that says why, with its source in the notes (never code on a slide)."""
+    text = str(text)
+    source_note = f"다이어그램 원본({lang}):\n{_cut(text, MAX_NOTES - 40)}"
+    try:
+        scene, qa = diagram_svg.checked_scene(lang, text, 1100)   # the layout gate's pick (flipped, wrapped, or clean)
+    except diagram_svg.DiagramError as exc:
+        return [{"type": "note", "text": f"다이어그램을 그리지 못했습니다. {_cut(diagram_svg.why(exc), 200)} (원본은 슬라이드 노트에)",
+                 "notes": source_note, "failed": True}]
+    if lang == "wave":   # a waveform is a picture on the slide (its own renderer's SVG), source in the notes
+        svg, width, height = diagram_svg.to_svg(scene, "light")
+        return [{"type": "image", "svg": svg, "alt": _cut(scene.desc, 200), "notes": f"{source_note}\n\n설명: {_cut(scene.desc, 2000)}"}]
+    chosen_text = text
+    if qa.get("state") in ("fallback", "unfixed"):   # the gate could not make it clean: said in the notes
+        source_note += "\n\n" + layout_qa.headline(qa)
+    if not readable(scene) and scene.kind in ("flow", "state"):
+        flipped = _flip_direction(text)
+        if flipped:
+            try:
+                other = diagram_svg.scene_of(lang, flipped)
+                if diagram_fit(other) > diagram_fit(scene):
+                    scene, chosen_text = other, flipped
+            except diagram_svg.DiagramError:
+                pass
+    desc = scene.desc
+    if readable(scene):
+        svg, width, height = diagram_svg.to_svg(scene, "light")
+        return [{"type": "diagram", "lang": lang, "text": chosen_text, "svg": svg, "width": width, "height": height,
+                 "caption": "", "alt": _cut(desc, 1000), "notes": f"{source_note}\n\n설명: {_cut(desc, 2000)}"}]
+    pieces = []
+    if scene.kind == "sequence":
+        for piece in split_sequence(chosen_text)[:MAX_DIAGRAM_PIECES]:
+            pieces.append(({"sequence": piece["sequence"]}, piece["caption"]))
+    elif _graph_of(scene):
+        found = []
+        for most in (8, 6, 4, 3):   # smaller parts until every part reads at the diagram minimum
+            found = split_graph(scene, scene.title or title, most)
+            if all(readable(_best_scene(piece["spec"])[1]) for piece in found):
+                break
+        if len(found) > MAX_DIAGRAM_PIECES + 1:
+            found = found[:MAX_DIAGRAM_PIECES + 1]
+            found[-1]["caption"] += " · 이하 생략: 원본은 슬라이드 노트에"
+        for piece in found:
+            pieces.append(({"spec": piece["spec"]}, piece["caption"]))
+    out = []
+    for i, (piece, caption) in enumerate(pieces):
+        block = {"type": "diagram", "lang": lang, "text": chosen_text, "piece": piece, "caption": caption,
+                 "alt": _cut(f"{caption} — {desc}", 1000)}
+        try:
+            if "spec" in piece:   # a part reads best the way that fits the canvas larger
+                way, part = _best_scene(piece["spec"])
+                if way == "wrap":
+                    piece["spec"]["groups"] = [{"name": "", "colour": None, "index": 0}]
+                    piece["spec"]["nodes"] = [{**n, "group": 0} for n in piece["spec"]["nodes"]]
+                else:
+                    piece["spec"]["direction"] = way
+            else:
+                part = diagram_scene(block)
+        except diagram_svg.DiagramError:
+            continue
+        block["svg"], block["width"], block["height"] = diagram_svg.to_svg(part, "light")
+        if i == 0:
+            block["notes"] = f"{source_note}\n\n설명: {_cut(desc, 2000)}\n\n그림이 커서 {len(pieces)}장으로 나눴습니다."
+        out.append(block)
+    if not out:   # nothing to cut by: the whole at the smallest scale, said under it
+        svg, width, height = diagram_svg.to_svg(scene, "light")
+        out = [{"type": "diagram", "lang": lang, "text": chosen_text, "svg": svg, "width": width, "height": height,
+                "caption": "그림이 커서 글씨가 작습니다. 원본은 슬라이드 노트에 있습니다.", "alt": _cut(desc, 1000),
+                "notes": f"{source_note}\n\n설명: {_cut(desc, 2000)}"}]
+    return out
+
+
+# ---- pictures -------------------------------------------------------------------------------------------------
+
+def _picture_bytes(data) -> tuple[bytes, str, int, int] | None:
+    """(bytes, extension, width, height) a presentation takes: PNG or JPEG as they came, anything else
+    readable (WebP, GIF, BMP) and anything too big made a PNG or JPEG. None for what cannot be read."""
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MAX_PICTURE_BYTES:
+        return None
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as probe:
+            kind, (width, height) = probe.format, probe.size
+            if width < 1 or height < 1 or width * height > MAX_PICTURE_PIXELS:
+                return None
+            probe.verify()
+        if kind in ("PNG", "JPEG") and max(width, height) <= MAX_PICTURE_SIDE:
+            return bytes(data), "png" if kind == "PNG" else "jpg", width, height
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            image.thumbnail((MAX_PICTURE_SIDE, MAX_PICTURE_SIDE))
+            out = io.BytesIO()
+            if kind == "JPEG":
+                image.convert("RGB").save(out, "JPEG", quality=88)
+                return out.getvalue(), "jpg", image.width, image.height
+            image = image.convert("RGBA") if image.mode in ("P", "LA", "PA", "RGBA") else image.convert("RGB")
+            image.save(out, "PNG", optimize=True)
+            return out.getvalue(), "png", image.width, image.height
+    except Exception:  # anything a broken or hostile file makes PIL raise: the picture is left out, visibly
+        return None
+
+
+def _entry_pictures(entry: dict) -> tuple[list[dict], list[dict]]:
+    """(the pictures sent with the question, the pictures the answer's evidence read and its related pictures)."""
+    sent, read = [], []
+    for item in entry.get("images") or []:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and _CHAT_PICTURE.search("images/" + item["name"]):
+            sent.append({"type": "image", "ref": {"chat": item["name"]}, "alt": f"질문과 함께 보낸 사진 {len(sent) + 1}",
+                         "width": item.get("width") if isinstance(item.get("width"), int) else None,
+                         "height": item.get("height") if isinstance(item.get("height"), int) else None})
+    for item in entry.get("evidence") or []:
+        if isinstance(item, dict) and item.get("kind") == "image" and isinstance(item.get("image"), str) \
+                and re.fullmatch(r"[0-9a-f]{64}", item["image"]) and isinstance(item.get("source"), str):
+            place = " ".join(str(item.get("path") or "").split())
+            read.append({"type": "image", "ref": {"read": item["image"], "source": item["source"][:200]},
+                         "alt": _cut(f"근거 [{item.get('n')}] {place}".strip(), 200), "width": None, "height": None})
+    # 관련 그림 (relpics, entry["related"]): {"kind": "image", "sha", "doc": {source, path, name}, "alt", "caption",
+    # "w", "h", "sensitive", "thumb"}; the original from the picture store, else the thumbnail kept with the
+    # conversation. A picture of a source marked sensitive is never put on a slide (the page shows a placeholder).
+    seen = {r["ref"]["read"] for r in read}
+    for item in entry.get("related") or []:
+        if not isinstance(item, dict) or item.get("kind") != "image" or item.get("sensitive") is not False:
+            continue
+        sha, doc = item.get("sha"), item.get("doc") if isinstance(item.get("doc"), dict) else {}
+        if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)) or sha in seen \
+                or not isinstance(doc.get("source"), str):
+            continue
+        seen.add(sha)
+        ref = {"read": sha, "source": doc["source"][:200], "related": True}
+        if isinstance(item.get("id"), str) and re.fullmatch(r"[0-9a-f]{8,64}", item["id"]):
+            ref["rid"] = item["id"]
+        if isinstance(item.get("thumb"), str) and item["thumb"] in (f"{sha}.png", f"{sha}.jpg"):
+            ref["thumb"] = item["thumb"]
+        words = " ".join(str(item.get("caption") or item.get("alt") or "").split()) or "관련 그림"
+        read.append({"type": "image", "ref": ref, "alt": _cut(words, 200),
+                     "width": item.get("w") if isinstance(item.get("w"), int) else None,
+                     "height": item.get("h") if isinstance(item.get("h"), int) else None})
+    return sent[:MAX_PICTURES], read[:MAX_PICTURES]
+
+
+# ---- fences of an answer ------------------------------------------------------------------------------------
+
+def _kpi_items(text: str) -> list[dict] | None:
+    """The tiles of a ```kpi fence: one {"label","value",...} or a list of them (the faithful-export form)."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("items") if isinstance(data.get("items"), list) else [data]
+    if not isinstance(data, list):
+        return None
+    out = []
+    for item in data[:MAX_KPI]:
+        if not isinstance(item, dict) or "label" not in item:
+            return None
+        value = item.get("value")
+        out.append({"label": _cut(strip_marks(str(item.get("label") or "")), 60),
+                    "value": value if isinstance(value, (int, float)) and not isinstance(value, bool) else _cut(str(value if value is not None else "–"), 40),
+                    "unit": _cut(str(item.get("unit") or ""), 12), "delta": _cut(str(item.get("delta") or ""), 24)})
+    return out or None
+
+
+def _chart_of_fence(text: str) -> dict | None:
+    """A ```chart fence: a drawable spec ({type, title, x, series}) or None."""
+    try:
+        spec = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(spec, dict) or not isinstance(spec.get("x"), list) or not isinstance(spec.get("series"), list):
+        return None
+    series = [s for s in spec["series"] if isinstance(s, dict) and isinstance(s.get("values"), list)]
+    if not series or not spec["x"]:
+        return None
+    out = {"type": spec.get("type") if spec.get("type") in (*chart_spec_layer.KINDS, "pie", "hbar") else "bar",
+           "title": _cut(str(spec.get("title") or ""), 120), "x": [_cut(str(v), 80) for v in spec["x"][:500]],
+           "series": [{"name": _cut(str(s.get("name") or ""), 80), "values": list(s["values"][:500])} for s in series[:8]]}
+    for key in ("xname", "x_title"):
+        if spec.get(key):
+            out["xname"] = _cut(str(spec[key]), 40)
+    if isinstance(spec.get("xv"), list):
+        out["xv"] = spec["xv"][:500]
+    return out
+
+
+def _app_card(page: str) -> dict:
+    """A web app as a card: its <title> and the first words a reader sees, never its HTML."""
+    found = re.search(r"<title[^>]*>([^<]{1,200})</title", page, re.IGNORECASE)
+    title = " ".join(found[1].split()) if found else "AI가 만든 앱"
+    meta = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']{1,300})', page, re.IGNORECASE)
+    if meta:
+        text = meta[1]
+    else:
+        body = re.sub(r"(?is)<(script|style|head)\b.*?</\1\s*>", " ", page)
+        text = " ".join(re.sub(r"<[^>]+>", " ", body).split())
+    out = {"type": "app", "title": _cut(title, 80), "text": _cut(" ".join(text.split()), 220)}
+    from . import htmlapp
+
+    if len(page.encode("utf-8", "replace")) <= htmlapp.MAX_APP:   # for a picture of its first screen (app_pages)
+        out["page"] = page
+    return out
+
+
+def app_pages(deck: dict) -> list[str]:
+    """The pages of the web apps of a deck, for appshot.shots (a picture of each first screen, as a PDF has)."""
+    return list(dict.fromkeys(b["page"] for s in deck.get("slides") or [] for b in s.get("blocks") or []
+                              if b.get("type") == "app" and isinstance(b.get("page"), str)))
+
+
+def _svg_title(text: str) -> str:
+    found = re.search(r"<title[^>]*>([^<]{1,200})</title", text, re.IGNORECASE)
+    if found:
+        return " ".join(found[1].split())
+    words = re.findall(r"<text[^>]*>([^<]{1,80})</text", text, re.IGNORECASE)
+    return " · ".join(" ".join(w.split()) for w in words[:4])
+
+
+# ---- Markdown to blocks ---------------------------------------------------------------------------------------
+
+def _paragraph(text: str, limit: int, bulleted: bool, known: dict) -> list[dict]:
+    """A paragraph as deck blocks; a picture in it is an image block when it is one of the entry's own
+    pictures, and a note otherwise (nothing is fetched from an address)."""
+    if "![" not in text:
+        if bulleted:
+            return [{"type": "bullets", "items": [{"text": _cut(text, limit), "level": 0}]}]
+        return [{"type": "para", "text": _cut(text, limit)}]
+    out, words = [], []
+    for run in md.inline(text, images=True):
+        image = run.get("image")
+        if not image:
+            words.append(run["text"])
+            continue
+        alt = _cut(" ".join(str(image.get("alt") or "").split()) or "그림", 120)
+        found = _CHAT_PICTURE.search(str(image.get("src") or "").split("?")[0])
+        if found and found[1] in known:
+            out.append({"type": "image", "ref": {"chat": found[1]}, "alt": alt, "width": known[found[1]][0],
+                        "height": known[found[1]][1]})
+        else:
+            out.append({"type": "note", "text": f"그림 '{alt}'은 바깥 주소에 있어 넣지 않았습니다."})
+    rest = " ".join("".join(words).split())
+    if rest:
+        out.insert(0, {"type": "bullets", "items": [{"text": _cut(rest, limit), "level": 0}]} if bulleted
+                   else {"type": "para", "text": _cut(rest, limit)})
+    return out
+
+
+def _callout(block: dict) -> dict | None:
+    """`> [!warn] 제목` + text (the wiki's callout) as a callout block."""
+    inner = block.get("blocks") or []
+    if not inner or inner[0]["type"] != "paragraph":
+        return None
+    found = _CALLOUT.match(inner[0]["text"])
+    if not found:
+        return None
+    kind = {"warning": "warn", "caution": "warn", "important": "warn", "info": "note"}.get(found[1].lower(), found[1].lower())
+    title, _, first = found[2].partition("\n")
+    rest = [first] if first.strip() else []
+    for b in inner[1:]:
+        if b["type"] == "paragraph":
+            rest.append(b["text"])
+        elif b["type"] == "list":
+            rest += [f"• {i['text']}" for i in b["items"]]
+    return {"type": "callout", "kind": kind, "title": _cut(title.strip(), 80), "text": _cut("\n".join(rest).strip(), 500)}
+
+
+def _convert(block: dict, limit: int, bulleted: bool, known: dict | None = None) -> list[dict]:
+    """A Markdown block as deck blocks. `bulleted`: paragraphs become level-0 bullets (auto deck).
+    `known`: the entry's own pictures, name -> (width, height)."""
+    kind = block["type"]
+    if kind in ("paragraph", "heading"):
+        if not block["text"]:
+            return []
+        if kind == "heading":
+            text = f"**{block['text']}**"
+            if bulleted:
+                return [{"type": "bullets", "items": [{"text": _cut(text, limit), "level": 0}]}]
+            return [{"type": "para", "text": _cut(text, limit)}]
+        return _paragraph(block["text"], limit, bulleted, known or {})
+    if kind == "list":
+        items = []
+        for number, item in enumerate(block["items"], 1):
+            box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
+            lead = f"{number}. " if item.get("ordered") and item["level"] == 0 and not box else ""
+            items.append({"text": _cut(lead + box + md.plain(item["text"]) if "![" in item["text"] else lead + box + item["text"],
+                                       limit), "level": min(item["level"], 2)})
+        return [{"type": "bullets", "items": items, **({"ordered": True} if block.get("ordered") else {})}]
+    if kind == "code":
+        lang = (block.get("lang") or "").lower()
+        if lang in diagram_svg.LANGS:
+            return [{"type": "diagram_source", "lang": lang, "text": block["text"]}]
+        if lang == "kpi":
+            items = _kpi_items(block["text"])
+            return [{"type": "kpi", "items": items}] if items else [
+                {"type": "note", "text": "KPI 블록을 읽지 못했습니다(원본은 노트에).", "notes": f"KPI 원본:\n{_cut(block['text'], 4000)}"}]
+        if lang == "chart":
+            spec = _chart_of_fence(block["text"])
+            return [{"type": "chart", "spec": spec}] if spec else [
+                {"type": "note", "text": "차트 블록을 읽지 못했습니다(원본은 노트에).", "notes": f"차트 원본:\n{_cut(block['text'], 4000)}"}]
+        if lang == "svg":   # the same allow-list as every other outlet (faithful.clean_svg), then a picture
+            from . import faithful
+
+            drawn, _ = faithful.clean_svg(block["text"], "d1-")
+            if drawn is None or re.fullmatch(r"<svg[^>]*>\s*</svg>", drawn):   # refused, or nothing left to draw
+                return [{"type": "note", "text": "SVG 그림을 그리지 못했습니다(원본은 노트에).",
+                         "notes": f"SVG 원본:\n{_cut(block['text'], 4000)}"}]
+            return [{"type": "image", "svg": drawn, "alt": _cut(f"SVG 그림: {_svg_title(block['text'])}".rstrip(": "), 200)}]
+        if lang in ("html", "htm") or block["text"].lstrip()[:15].lower().startswith(("<!doctype html", "<html")):
+            return [_app_card(block["text"])]
+        if lang in ("slides", "show"):
+            return []
+        return [{"type": "code", "lang": lang, "text": block["text"]}]
+    if kind == "table":
+        return [{"type": "table", "columns": [md.plain(strip_marks(c)) for c in block["head"]],
+                 "rows": [[md.plain(strip_marks(c)) for c in row] for row in block["rows"]], "note": ""}]
+    if kind == "quote":
+        found = _callout(block)
+        if found:
+            return [found]
+        inner = [b for b in block["blocks"] if b["type"] == "paragraph"]
+        if len(inner) == len(block["blocks"]) == 1 and len(inner[0]["text"]) <= 200:
+            return [{"type": "quote", "text": _cut(inner[0]["text"], 200)}]
+        return [b for inner_block in block["blocks"] for b in _convert(inner_block, limit, bulleted, known)]
+    return []
+
+
+def _known(entry: dict) -> dict:
+    return {item["name"]: (item.get("width"), item.get("height")) for item in entry.get("images") or []
+            if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+# ---- fitting blocks onto slides ---------------------------------------------------------------------------------
+
+class _Budget:
+    """What one deck may still spend: table cells on slides, pictures."""
+
+    def __init__(self):
+        self.cells, self.pictures = MAX_CELLS, MAX_PICTURES
+
+
+TEXT_KINDS = {"bullets", "para", "note", "callout", "code"}
+VISUAL_KIND = {"table": "table", "chart": "chart", "diagram": "diagram", "kpi": "kpi", "image": "image",
+               "app": "content", "quote": "quote"}
+
+
+def text_height(block: dict, size: float = slide_theme.SIZE["body"], width: float = slide_theme.CONTENT_W) -> float:
+    """Inches a text block takes on a content slide at body `size` (bullets: level 1+ two points smaller)."""
+    kind = block["type"]
+    if kind == "bullets":
+        total = 0.0
+        for item in block["items"]:
+            level = item.get("level", 0)
+            s = size if level == 0 else max(size - 2, slide_theme.SIZE["body_min"] - 2)
+            indent = 0.3 + 0.35 * level
+            n = slide_measure.lines_of(md.plain(strip_marks(item["text"])), width - indent, s)
+            total += slide_measure.height_in(n, s, after_pt=6)
+        return total
+    if kind == "para":
+        n = slide_measure.lines_of(md.plain(strip_marks(block["text"])), width, size)
+        return slide_measure.height_in(n, size, after_pt=8)
+    if kind == "note":
+        s = slide_theme.SIZE["small"]
+        n = slide_measure.lines_of(md.plain(strip_marks(block["text"])), width, s)
+        return slide_measure.height_in(n, s, after_pt=6)
+    if kind == "callout":
+        s = slide_theme.SIZE["sub"]
+        n = slide_measure.lines_of(md.plain(strip_marks(block.get("text", ""))), width - 0.55, s)
+        head = slide_measure.height_in(1, s) if block.get("title") else 0
+        return head + slide_measure.height_in(n, s) + 0.3
+    if kind == "code":
+        lines = block["text"].count("\n") + 1
+        return slide_measure.height_in(lines, slide_theme.SIZE["code_min"], 1.15) + 0.3
+    return 0.6
+
+
+def _code_block(block: dict, keep: int = MAX_CODE_LINES) -> dict:
+    lines = str(block.get("text", "")).expandtabs(4).rstrip("\n").split("\n")
+    more = max(0, len(lines) - keep)
+    if more:
+        lines = lines[:keep]
+    return {"type": "code", "lang": block.get("lang", ""), "text": "\n".join(_cut_width(l, 110) for l in lines),
+            "more": more}
+
+
+class _Fitter:
+    """Turns a section's blocks into slides: text flows onto content slides (two columns for a long list of
+    short items), every drawing gets its own slide of the right layout, a note right after a drawing is its
+    caption. Speaker notes gather each block's own and the section's full text."""
+
+    def __init__(self, title: str, opts: dict, budget: _Budget, appendix: list):
+        self.title, self.opts, self.budget, self.appendix = _cut(title, 80), opts, budget, appendix
+        self.slides: list[dict] = []
+        self.blocks: list[dict] = []
+        self.used = 0.0
+        self.bullets = 0
+
+    def _flush(self):
+        if not self.blocks:
+            return
+        notes = [b.pop("notes") for b in self.blocks if "notes" in b]
+        kind = "content"
+        items = [i for b in self.blocks if b["type"] == "bullets" for i in b["items"]]
+        if (len(self.blocks) == 1 and self.blocks[0]["type"] == "bullets" and len(items) > MAX_BULLETS
+                and all(slide_measure.width(md.plain(i["text"]), 16) < 5.4 * 72 for i in items)):
+            kind = "two_column"
+        slide = {"title": self._title(), "kind": kind, "blocks": self.blocks}
+        if notes:
+            slide["notes"] = "\n\n".join(n for n in notes if n)
+        self.slides.append(slide)
+        self.blocks, self.used, self.bullets = [], 0.0, 0
+
+    def _title(self) -> str:
+        return self.title + (MORE if any(s["title"].startswith(self.title) for s in self.slides) else "")
+
+    def _alone(self, kind: str, blocks: list[dict], title: str | None = None):
+        lead = None
+        if (self.blocks and kind in ("diagram", "chart", "table", "kpi", "image") and len(self.blocks) <= 2
+                and all(b["type"] in ("para", "bullets") and not b.get("notes") for b in self.blocks)
+                and self.used <= 0.75):   # a sentence or two that introduces the drawing: said above it
+            lead = " ".join(md.plain(strip_marks(b["text"])) if b["type"] == "para" else
+                            " ".join(md.plain(strip_marks(i["text"])) for i in b["items"]) for b in self.blocks)
+            self.blocks, self.used, self.bullets = [], 0.0, 0
+        self._flush()
+        notes = [b.pop("notes") for b in blocks if "notes" in b]
+        slide = {"title": title or self._title(), "kind": kind, "blocks": blocks}
+        if lead:
+            slide["lead"] = _cut(lead, 220)
+        if notes:
+            slide["notes"] = "\n\n".join(n for n in notes if n)
+        self.slides.append(slide)
 
     def add(self, block: dict):
         kind = block["type"]
-        if kind == "bullets":
-            self.add_bullets(block["items"])
-        elif kind == "table":
-            self.add_table(block["columns"], block["rows"], block.get("note", ""))
-        elif kind == "chart":
-            self.add_chart(block["spec"])
-        elif kind == "diagram":
-            self.add_diagram(block)
-        else:
-            if kind == "code":
-                block = _code_block(block)
-                height = _code_height(block["text"])
-            else:
-                block = {**block, "text": _cut(block["text"], 600)}
-                size = 14 if kind == "note" else 18
-                height = _text_height(block["text"], size, after=8)
-            if height > self.room():
-                self.flush()
-            self.put(block, height)
-
-    def add_bullets(self, items: list[dict]):
-        group = object()
-        for item in items:
-            height = _text_height(item["text"], 20)
-            if self.bullets >= MAX_BULLETS or (height > self.room() and self.blocks):
-                self.flush()
-            if self.group is group:
-                self.blocks[-1]["items"].append(item)
-                self.used += height
-            else:
-                self.put({"type": "bullets", "items": [item]}, height)
-                self.group = group
-            self.bullets += 1
-
-    def add_table(self, columns: list, rows: list, note: str = ""):
-        notes = [note] if note else []
-        if len(columns) > MAX_TABLE_COLUMNS:
-            notes.append(f"열 {len(columns)}개 중 {MAX_TABLE_COLUMNS}개만 표시")
-        columns = [_cut(str(c), 80) for c in columns[:MAX_TABLE_COLUMNS]]
-        if not columns:
-            self.add({"type": "note", "text": "넣을 표가 없습니다."})
+        if kind == "diagram_source":
+            made = diagram_blocks(block["lang"], block["text"], self.title)
+            if self.opts["density"] == "brief" and len(made) > 2:   # 간단: the overview only
+                made = made[:1]
+                made[0]["caption"] = (made[0].get("caption") or "") + " 자세한 부분 그림은 '자세히'로 내려받으세요."
+            for found in made:
+                if found["type"] == "note":
+                    self.add(found)
+                elif found["type"] == "image":   # a waveform: the picture of its own renderer
+                    self._alone("image", [found])
+                else:
+                    self._alone("diagram", [found], f"{self.title} ({found['caption'].split(' ')[0]})"
+                                if found.get("piece") and self.slides and self.slides[-1]["kind"] == "diagram" else None)
             return
-        total = len(rows)
-        rows = [[v if v is None or isinstance(v, (int, float)) else _cut(str(v), 80) for v in list(r)[:len(columns)]]
-                for r in rows[:MAX_TABLE_ROWS * MAX_TABLE_SLIDES]]
-        widths = _column_widths(columns, rows)
-        head = _row_height(columns, widths)
-        shown, parts = 0, 0
-        while parts < MAX_TABLE_SLIDES:
-            if self.visuals >= 2:
-                self.flush()
-            # A table is never started in the space left over unless a whole slide's share of it fits.
-            share = rows[shown:shown + MAX_TABLE_ROWS]
-            height = head + sum(_row_height(r, widths) for r in share)
-            reserve = NOTE_H if notes or shown + len(share) < total else 0
-            if height + reserve > self.room() and self.blocks:
-                self.flush()
-            count = len(share)
-            if height + reserve > self.room():  # tall rows: fewer of them, with room for the note
-                height, count = head, 0
-                for row in share:
-                    step = _row_height(row, widths)
-                    if count and height + step > self.room() - NOTE_H:
-                        break
-                    height, count = height + step, count + 1
-            chunk = rows[shown:shown + count]
-            shown, parts = shown + count, parts + 1
-            last = shown >= len(rows) or parts == MAX_TABLE_SLIDES
-            if last and shown < total:
-                notes.append(f"전체 {total:,}행 중 {shown}행")
-            text = " · ".join(notes) if last else ""
-            self.put({"type": "table", "columns": columns, "rows": chunk, "note": text},
-                     height + (NOTE_H if text else 0))
-            self.visuals += 1
-            if last:
-                break
-            self.flush()
-
-    def add_chart(self, spec: dict):
-        categories = spec.get("x") or []
-        series = spec.get("series") or []
-        if not categories or not series:
-            self.add({"type": "note", "text": "넣을 차트가 없습니다."})
+        if kind == "note" and not block.get("failed") and self.slides and not self.blocks and self.slides[-1]["kind"] in ("table", "chart", "image", "diagram") \
+                and not any(b.get("note") or b.get("caption") for b in self.slides[-1]["blocks"][-1:]):
+            last = self.slides[-1]["blocks"][-1]
+            last["note" if last["type"] in ("table", "chart") else "caption"] = _cut(block["text"], 200)
+            if block.get("notes"):
+                self.slides[-1]["notes"] = "\n\n".join(x for x in (self.slides[-1].get("notes"), block["notes"]) if x)
             return
-        if len(categories) > MAX_CATEGORIES:
+        if kind == "table":
+            pages = table_pages(block["columns"], block["rows"], block.get("note", ""), self.opts["rows"], self.budget)
+            if self.opts["density"] == "brief" and len(pages) > 1 and pages[0]["type"] == "table":   # 간단: one page
+                rest = sum(len(p.get("rows", [])) for p in pages[1:])
+                pages = pages[:1]
+                pages[0]["note"] = " · ".join(x for x in (pages[0]["note"], f"나머지 {rest:,}행은 노트와 askdb에") if x)
+            for page in pages:
+                if page["type"] == "note":
+                    self.add(page)
+                else:
+                    self._alone("table", [page])
+            return
+        if kind == "chart":
+            spec = block.get("spec") or {}
+            categories, series = spec.get("x") or [], spec.get("series") or []
+            if not categories or not series:
+                self.add({"type": "note", "text": "넣을 차트가 없습니다."})
+                return
             values = [s.get("values") or [] for s in series]
-            rows = [[label, *(v[i] if i < len(v) else None for v in values)]
-                    for i, label in enumerate(categories)]
-            self.add_table(["항목", *(str(s.get("name", "")) for s in series)], rows)
+            columns = [spec.get("xname") or "항목", *(str(s.get("name", "")) for s in series)]
+            rows = [[label, *(v[i] if i < len(v) else None for v in values)] for i, label in enumerate(categories)]
+            if len(categories) > MAX_CATEGORIES:   # too many to read as a chart: its numbers as a table
+                self.add({"type": "table", "columns": columns, "rows": rows,
+                          "note": f"항목이 {len(categories)}개라 차트 대신 표로 넣었습니다."})
+                return
+            self._alone("chart", [{"type": "chart", "spec": spec, "note": block.get("note", ""),
+                                   "notes": "차트의 값(탭으로 나눔):\n" + _tsv(columns, rows)}],
+                        _cut(strip_marks(spec.get("title") or ""), 80) or None)
             return
-        if self.visuals >= 2 or CHART_MIN_H > self.room():
-            self.flush()
-        self.put({"type": "chart", "spec": spec}, CHART_MIN_H)
-        self.visuals += 1
+        if kind == "kpi":
+            self._alone("kpi", [block])
+            return
+        if kind == "image":
+            if self.budget.pictures <= 0:
+                self.add({"type": "note", "text": f"사진이 {MAX_PICTURES}장을 넘어 '{_cut(block.get('alt', ''), 60)}'은 넣지 않았습니다."})
+                return
+            self.budget.pictures -= 1
+            last = self.slides[-1] if self.slides and not self.blocks else None
+            if last and last["kind"] == "image" and len(last["blocks"]) < 4 and "svg" not in block \
+                    and all("svg" not in b for b in last["blocks"]):
+                last["blocks"].append(block)   # a gallery: up to four pictures on one slide
+                return
+            self._alone("image", [block])
+            return
+        if kind == "quote":
+            self._alone("quote", [block])
+            return
+        if kind == "app":
+            self._alone("content", [block])
+            return
+        if kind == "code":
+            if not self.opts["code"]:
+                note = {"type": "note", "text": f"코드 {block['text'].count(chr(10)) + 1}줄은 넣지 않았습니다(코드 포함 꺼짐, 원본은 노트에).",
+                        "notes": f"코드({block.get('lang') or '텍스트'}):\n{_cut(block['text'], MAX_NOTES - 40)}"}
+                self.add(note)
+                return
+            full = block["text"]
+            block = _code_block(block, MAX_CODE_LINES if self.opts["density"] != "brief" else 12)
+            if block["more"]:
+                block["notes"] = f"코드 전체:\n{_cut(full, MAX_NOTES - 10)}"
+                self.appendix.append({"type": "code", "lang": block["lang"], "text": full, "title": self.title})
+        height = text_height(block)
+        room = slide_theme.BODY_H - self.used - (0.12 if self.blocks else 0)
+        too_many = kind == "bullets" and self.bullets + len(block["items"]) > MAX_BULLETS * 2
+        if kind == "bullets" and len(block["items"]) > 1 and (height > room or too_many
+                                                              or len(block["items"]) > MAX_BULLETS * 2):
+            for item in block["items"]:   # a list that does not fit: item by item
+                self.add({"type": "bullets", "items": [item]})
+            return
+        if self.blocks and (height > room or too_many):
+            if kind == "bullets" and height > room and len(block["items"]) > 1:   # split a list item by item
+                for item in block["items"]:
+                    self.add({"type": "bullets", "items": [item]})
+                return
+            self._flush()
+        if self.blocks and self.blocks[-1]["type"] == "bullets" and kind == "bullets" and not block.get("notes"):
+            self.blocks[-1]["items"] += block["items"]
+        else:
+            self.blocks.append(block)
+        self.used += height + (0.12 if len(self.blocks) > 1 else 0)
+        if kind == "bullets":
+            self.bullets += len(block["items"])
+
+    def done(self) -> list[dict]:
+        self._flush()
+        return self.slides
 
 
-    def add_diagram(self, block: dict):
-        """A drawing, as large as fits a slide's body (never more than 1.25 times its own size)."""
-        drawn = _diagram_block(block)
-        if self.visuals >= 2 or (drawn["h"] > self.room() and self.blocks):
-            self.flush()
-        self.put(drawn, drawn["h"])
-        self.visuals += 1
-
-
-def _scene(block: dict):
-    try:
-        return diagram_svg.scene_of(block.get("lang", "diagram"), block.get("text", ""))
-    except diagram_svg.DiagramError as exc:
-        return diagram_svg.fail_scene(exc)
-
-
-def _diagram_block(block: dict) -> dict:
-    scene = _scene(block)
-    svg, width, height = diagram_svg.to_svg(scene, "light")
-    scale = min(BODY_W * 96 / width, BODY_H * 96 / height, 1.25)
-    return {"type": "diagram", "lang": block.get("lang", "diagram"), "text": block.get("text", ""), "svg": svg,
-            "width": width, "height": height, "h": round(height * scale / 96, 3)}
-
-
-def _code_block(block: dict) -> dict:
-    lines = str(block.get("text", "")).expandtabs(4).split("\n")
-    if len(lines) > MAX_CODE_LINES:
-        lines = [*lines[:MAX_CODE_LINES], "…"]
-    return {"type": "code", "lang": block.get("lang", ""), "text": "\n".join(_cut_width(l, 120) for l in lines)}
-
-
-def _fit(title: str, found: list[dict]) -> list[dict]:
-    pages = _Pages(_cut(title, 60))
+def _fit(title: str, found: list[dict], budget: _Budget | None = None, opts: dict | None = None,
+         appendix: list | None = None) -> list[dict]:
+    fitter = _Fitter(title, opts or options(), budget or _Budget(), appendix if appendix is not None else [])
     for block in found:
-        pages.add(block)
-        if len(pages.slides) > MAX_SLIDES:
+        fitter.add(block)
+        if len(fitter.slides) > MAX_SLIDES:
             break
-    pages.flush()
-    return pages.slides
+    return fitter.done()
 
 
 def _capped(slides: list[dict]) -> list[dict]:
@@ -289,48 +1110,243 @@ def _capped(slides: list[dict]) -> list[dict]:
     return [*slides[:MAX_SLIDES - 1], {"title": "이하 생략", "kind": "content", "blocks": [note]}]
 
 
-# ---- builders --------------------------------------------------------------------------------
+# ---- summary, notes, appendix ---------------------------------------------------------------------------------
 
-def _convert(block: dict, limit: int, bulleted: bool) -> list[dict]:
-    """A Markdown block as deck blocks. `bulleted`: paragraphs become level-0 bullets (auto deck)."""
-    kind = block["type"]
-    if kind in ("paragraph", "heading"):
-        text = block["text"] if kind == "paragraph" else f"**{block['text']}**"
-        if not block["text"]:
-            return []
-        if bulleted:
-            return [{"type": "bullets", "items": [{"text": _cut(text, limit), "level": 0}]}]
-        return [{"type": "para", "text": _cut(text, limit)}]
-    if kind == "list":
-        items = []
-        for item in block["items"]:
-            box = "" if item["checked"] is None else "☑ " if item["checked"] else "☐ "
-            items.append({"text": _cut(box + item["text"], limit), "level": min(item["level"], 2)})
-        return [{"type": "bullets", "items": items}]
-    if kind == "code" and block["lang"] in diagram_svg.LANGS:
-        return [{"type": "diagram", "lang": block["lang"], "text": block["text"]}]
-    if kind == "code":
-        return [{"type": "code", "lang": block["lang"], "text": block["text"]}]
-    if kind == "table":
-        return [{"type": "table", "columns": [md.plain(c) for c in block["head"]],
-                 "rows": [[md.plain(c) for c in row] for row in block["rows"]], "note": ""}]
-    if kind == "quote":
-        return [b for inner in block["blocks"] for b in _convert(inner, limit, bulleted)]
-    return []
+def _sentences(text: str) -> list[str]:
+    plain = " ".join(md.plain(strip_marks(text)).split())
+    out = []
+    for piece in re.split(r"(?<=[.!?。])\s+", plain):
+        piece = piece.strip()
+        if len(piece) >= 6:
+            out.append(piece)
+    return out
 
 
-def _entry_visual(name: str, entry: dict) -> dict:
-    if name == "chart" and entry.get("chart"):
-        return {"type": "chart", "spec": entry["chart"]}
-    if name == "table" and entry.get("result") and entry["result"].get("columns"):
-        result = entry["result"]
+def summary_items(sections: list[tuple[str, list[dict]]]) -> list[dict]:
+    """3-5 bullets for 한눈에 보기: the first section's points (its list items, else its sentences), then each
+    heading's first sentence, every bullet one line-ish (90 characters)."""
+    items: list[str] = []
+    first = sections[0][1] if sections else []
+    for block in first:
+        if block["type"] == "bullets":
+            items += [md.plain(strip_marks(i["text"])) for i in block["items"] if i.get("level", 0) == 0]
+        elif block["type"] == "para":
+            items += _sentences(block["text"])
+        if len(items) >= 5:
+            break
+    for title, blocks in sections[1:]:
+        if len(items) >= 5:
+            break
+        for block in blocks:
+            if block["type"] in ("para", "bullets"):
+                text = block["text"] if block["type"] == "para" else block["items"][0]["text"]
+                said = _sentences(text)
+                if said:
+                    items.append(f"{md.plain(strip_marks(title))}: {said[0]}")
+                break
+    seen, out = set(), []
+    for text in items:
+        text = _cut(text, 90)
+        if text not in seen:
+            seen.add(text)
+            out.append({"text": text, "level": 0})
+    return out[:5] if len(out) >= 2 else []
+
+
+def _source_rows(entry: dict) -> list[list[str]]:
+    rows = []
+    for item in (entry.get("evidence") or [])[:60]:
+        if not isinstance(item, dict):
+            continue
+        n = f"[S{item.get('n')}]" if item.get("n") is not None else ""
+        if item.get("kind") == "sql":
+            rows.append([n, "조회 결과", "데이터베이스(SQL)", ""])
+        else:
+            kind = {"image": "그림", "doc": "문서"}.get(item.get("kind"), "문서")
+            place = " ".join(str(item.get("path") or "").split())
+            at = str(item.get("lines") or "")
+            rows.append([n, kind, _cut(" ".join(str(item.get("source") or "").split()), 60),
+                         _cut(place + (f":{at}" if at and at != "0-0" else ""), 80)])
+    return rows
+
+
+def _sources_note(entry: dict, with_sql: bool = True) -> str:
+    """Where the answer came from: the question, its evidence, the assumptions and the SQL."""
+    parts = [f"질문: {_cut(' '.join(str(entry.get('question') or '').split()), 2000)}"]
+    lines = []
+    for item in (entry.get("evidence") or [])[:60]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") == "sql":
+            lines.append(f"[{item.get('n')}] 조회 결과")
+        else:
+            place = "/".join(" ".join(str(item.get(k) or "").split()) for k in ("source", "path") if item.get(k))
+            at = str(item.get("lines") or "")
+            lines.append(f"[{item.get('n')}] {place}{':' + at if at and at != '0-0' else ''}")
+    if lines:
+        parts.append("근거:\n" + "\n".join(lines))
+    if entry.get("assumptions"):
+        parts.append("가정:\n" + "\n".join(f"- {_cut(strip_marks(str(a)), 500)}" for a in entry["assumptions"][:30]))
+    if with_sql and entry.get("sql"):
+        parts.append("근거 SQL:\n" + _cut(str(entry["sql"]).strip(), 8000))
+    return _cut("\n\n".join(parts), MAX_NOTES)
+
+
+def _generated(date: str) -> str:
+    return (f"이 슬라이드는 askdb가 {date or '오늘'} 답변에서 자동으로 만들었습니다. 숫자와 인용은 원본 답변과 근거를 "
+            "확인한 뒤 발표하세요.")
+
+
+def _data_line(entry: dict) -> str:
+    rows = _source_rows(entry)
+    docs = [r[2] for r in rows if r[1] == "문서" and r[2]]
+    parts = []
+    if entry.get("sql") or any(r[1] == "조회 결과" for r in rows):
+        parts.append("데이터: 데이터베이스 조회(SQL은 부록)")
+    if docs:
+        parts.append("문서: " + ", ".join(dict.fromkeys(docs[:4])))
+    return " · ".join(parts)
+
+
+def _finish_notes(slides: list[dict], entry: dict, date: str, opts: dict) -> None:
+    """Every slide's speaker notes end with where the data came from and how the slides were made; off when the
+    노트 포함 option is off."""
+    if not opts["notes"]:
+        for slide in slides:
+            slide.pop("notes", None)
+        return
+    tail = "\n\n".join(x for x in (_data_line(entry), _generated(date)) if x)
+    for slide in slides:
+        body = slide.get("notes") or ""
+        slide["notes"] = _clean(_cut(strip_marks("\n\n".join(x for x in (body, tail) if x)), MAX_NOTES))
+
+
+def _appendix(entry: dict, code: list[dict], opts: dict, with_sql: bool = True) -> list[dict]:
+    """부록: the sources ([S#]) as a table, the SQL and the long code as monospace panels (20 lines a slide)."""
+    out = []
+    rows = _source_rows(entry)
+    if rows:
+        out.append({"title": "부록: 출처", "kind": "appendix",
+                    "blocks": [{"type": "table", "columns": ["번호", "종류", "출처", "위치"], "rows": rows[:24],
+                                "note": f"근거 {len(rows)}개" + (" · 나머지는 노트에" if len(rows) > 24 else ""),
+                                "numeric": [False] * 4}],
+                    "notes": "근거 전체:\n" + "\n".join(" ".join(c for c in r if c) for r in rows)})
+    texts = []
+    if with_sql and entry.get("sql") and opts["code"]:
+        texts.append(("부록: 근거 SQL", "sql", str(entry["sql"]).strip()))
+    if opts["code"]:
+        for item in code:
+            texts.append((f"부록: 코드 · {item['title']}", item["lang"], item["text"]))
+    for title, lang, text in texts:
+        lines = text.expandtabs(4).split("\n")
+        chunks = [lines[i:i + MAX_CODE_LINES] for i in range(0, len(lines), MAX_CODE_LINES)][:MAX_APPENDIX_CODE_SLIDES]
+        for i, chunk in enumerate(chunks):
+            block = {"type": "code", "lang": lang, "text": "\n".join(_cut_width(l, 110) for l in chunk), "more": 0}
+            slide = {"title": _cut(title, 70) + (MORE if i else ""), "kind": "appendix", "blocks": [block]}
+            if i == 0:
+                slide["notes"] = f"{title} 전체:\n{_cut(text, MAX_NOTES - 40)}"
+            out.append(slide)
+        if len(lines) > MAX_CODE_LINES * MAX_APPENDIX_CODE_SLIDES:
+            out[-1]["blocks"].append({"type": "note", "text": "나머지 줄은 슬라이드 노트에 있습니다."})
+    return out
+
+
+# ---- builders -------------------------------------------------------------------------------------------------
+
+def _sections(text: str, known: dict) -> list[tuple[str, list[dict]]]:
+    sections: list[tuple[str, list[dict]]] = [("요약", [])]
+    for block in md.blocks(cite.strip(text)):   # no [n] on a slide
+        if block["type"] == "heading" and block["level"] <= 2 and block["text"]:
+            sections.append((strip_marks(md.plain(block["text"])), []))
+        elif block["type"] != "rule":
+            sections[-1][1].extend(_convert(block, 400, False, known))
+    return [(t, b) for t, b in sections if b]
+
+
+def _brief(blocks: list[dict]) -> list[dict]:
+    """간단: a section keeps its drawings and its first points (at most five bullets), no notes or code."""
+    out, said = [], 0
+    for block in blocks:
+        if block["type"] in ("para", "bullets"):
+            if said >= 5:
+                continue
+            items = ([{"text": s, "level": 0} for s in _sentences(block["text"])[:2]] if block["type"] == "para"
+                     else [i for i in block["items"] if i.get("level", 0) == 0])
+            items = items[:5 - said]
+            if items:
+                out.append({"type": "bullets", "items": [{"text": _cut(i["text"], 160), "level": 0} for i in items]})
+                said += len(items)
+        elif block["type"] in ("note", "code"):
+            continue
+        else:
+            out.append(block)
+    return out
+
+
+def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql: bool = True) -> dict:
+    """The automatic deck of any answer: cover, 한눈에 보기, the text by heading with each drawing on its own
+    slide, the question's pictures, chart, table, related pictures, assumptions, appendix (sources, SQL, code)."""
+    opts = options(opts)
+    question = _cut(" ".join(strip_marks(str(entry.get("question") or "")).split()), 120)
+    date = str(entry.get("at") or "")[:10]
+    budget, known, code = _Budget(), _known(entry), []
+    sections = _sections(str(entry.get("text") or ""), known)
+    slides: list[dict] = []
+    full_text = md.plain(strip_marks(cite.strip(str(entry.get("text") or ""))))
+    if opts["cover"]:
+        slides.append({"title": question or "askdb 답변", "kind": "title",
+                       "subtitle": " · ".join(p for p in (f"답변 {date}" if date else "", str(project_id)) if p),
+                       "blocks": [], "notes": _sources_note(entry, with_sql)})
+    summary = summary_items(sections)
+    if summary:
+        slides.append({"title": SUMMARY_TITLE, "kind": "summary", "blocks": [{"type": "bullets", "items": summary}],
+                       "notes": "답변 전체:\n" + _cut(full_text, MAX_NOTES - 100)})
+    sent, read = _entry_pictures(entry)
+    if sent:
+        slides += _fit("질문과 함께 보낸 사진", sent, budget, opts, code)
+    detailed, brief = opts["density"] == "detailed", opts["density"] == "brief"
+    for index, (title, found) in enumerate(sections):
+        said = sum(len(_sentences(b["text"])) if b["type"] == "para" else len(b["items"]) for b in found
+                   if b["type"] in ("para", "bullets"))
+        if index == 0 and summary and all(b["type"] in ("para", "bullets") for b in found) and said <= len(summary) \
+                and not detailed:
+            continue   # the opening words are the summary already
+        if brief:
+            found = _brief(found)
+        if not found:
+            continue
+        made = _fit(title, found, budget, opts, code)
+        section_text = _cut("\n".join(md.plain(strip_marks(b.get("text", ""))) if b["type"] != "bullets" else
+                                      "\n".join("• " + md.plain(strip_marks(i["text"])) for i in b["items"])
+                                      for b in found if b["type"] in TEXT_KINDS | {"quote"}), MAX_NOTES - 2000)
+        for slide in made:
+            if slide["kind"] in ("content", "two_column") and section_text:
+                slide["notes"] = "\n\n".join(x for x in (section_text, slide.get("notes")) if x)
+        if detailed and len(made) >= 2:
+            slides.append({"title": title, "kind": "section", "subtitle": f"{len(made)}장", "blocks": []})
+        slides += made
+        if len(slides) > MAX_SLIDES:
+            break
+    if entry.get("chart"):
+        slides += _fit("차트", [{"type": "chart", "spec": entry["chart"]}], budget, opts, code)
+    result = entry.get("result") or {}
+    if result.get("columns"):
         note = "행이 많아 일부만 조회한 결과입니다." if result.get("truncated") else ""
-        return {"type": "table", "columns": result["columns"], "rows": result.get("rows") or [], "note": note}
-    return {"type": "note", "text": "넣을 차트가 없습니다." if name == "chart" else "넣을 표가 없습니다."}
+        slides += _fit("조회 결과", [{"type": "table", "columns": result["columns"], "rows": result.get("rows") or [],
+                                   "note": note}], budget, opts, code)
+    if read:
+        slides += _fit("관련 그림", read, budget, opts, code)
+    if entry.get("assumptions") and not brief:
+        items = [{"text": _cut(strip_marks(str(a)), 300), "level": 0} for a in entry["assumptions"]]
+        slides += _fit("가정과 한계", [{"type": "bullets", "items": items}], budget, opts, code)
+    slides += _appendix(entry, code if not brief else [], opts, with_sql)
+    _finish_notes(slides, entry, date, opts)
+    return {"title": md.plain(question) or "askdb 답변", "source": "auto", "date": date, "project": str(project_id),
+            "template": opts["template"], "slides": _capped(slides)}
 
 
 def _parts(text: str) -> list[list[tuple[str, str]]]:
-    """Split a slides block at "---" lines into [("md", text) | ("chart"|"table", "")] per slide."""
+    """Split a slides block at "---" lines into [("md", text) | ("chart"|"table"|"pictures", "")] per slide."""
     lines = md._lines(text)
     inside = set()
     for _lang, _body, start in md.fences(text):
@@ -349,7 +1365,7 @@ def _parts(text: str) -> list[list[tuple[str, str]]]:
             if part:
                 parts.append(part)
             part = []
-        elif mark is not None and mark.strip() in ("{{chart}}", "{{table}}"):
+        elif mark is not None and mark.strip() in ("{{chart}}", "{{table}}", "{{pictures}}"):
             close_markdown()
             part.append((mark.strip()[2:-2], ""))
         else:
@@ -388,9 +1404,25 @@ def _take_title(items: list[tuple]) -> tuple[str, bool]:
     return "", False
 
 
-def from_block(text: str, entry: dict) -> dict:
-    """The deck written in a ```slides block; {{chart}} and {{table}} come from the entry."""
+def _entry_visual(name: str, entry: dict) -> list[dict]:
+    if name == "chart" and entry.get("chart"):
+        return [{"type": "chart", "spec": entry["chart"]}]
+    if name == "table" and entry.get("result") and entry["result"].get("columns"):
+        result = entry["result"]
+        note = "행이 많아 일부만 조회한 결과입니다." if result.get("truncated") else ""
+        return [{"type": "table", "columns": result["columns"], "rows": result.get("rows") or [], "note": note}]
+    if name == "pictures":
+        sent, read = _entry_pictures(entry)
+        return [*sent, *read] or [{"type": "note", "text": "넣을 사진이 없습니다."}]
+    return [{"type": "note", "text": "넣을 차트가 없습니다." if name == "chart" else "넣을 표가 없습니다."}]
+
+
+def from_block(text: str, entry: dict, opts: dict | None = None, with_sql: bool = True) -> dict:
+    """The deck written in a ```slides block; {{chart}}, {{table}} and {{pictures}} come from the entry."""
+    opts = options(opts)
     slides: list[dict] = []
+    budget, known, code = _Budget(), _known(entry), []
+    date = str(entry.get("at") or "")[:10]
     for index, part in enumerate(_parts(text)):
         items = []
         for kind, body in part:
@@ -398,602 +1430,71 @@ def from_block(text: str, entry: dict) -> dict:
         if not items:
             continue
         title, headed = _take_title(items)
+        title = strip_marks(title)
         if index == 0 and headed and len(items) <= 1 and all(
                 k == "md" and b["type"] == "paragraph" for k, b in items):
-            slide = {"title": _cut(title, 120), "kind": "title", "blocks": []}
-            if items:
-                slide["subtitle"] = _cut(items[0][1]["text"], 200)
-            slides.append(slide)
+            if opts["cover"]:
+                slide = {"title": _cut(title, 120), "kind": "title", "blocks": []}
+                if items:
+                    slide["subtitle"] = _cut(strip_marks(items[0][1]["text"]), 200)
+                slides.append(slide)
             continue
         found = []
         for kind, block in items:
-            found += _convert(block, 600, False) if kind == "md" else [_entry_visual(kind, entry)]
+            found += _convert(block, 600, False, known) if kind == "md" else _entry_visual(kind, entry)
         if not title:
             first = found[0] if found else {}
-            title = {"chart": "차트", "table": "표", "code": "코드"}.get(first.get("type"), "")
-        slides += _fit(title, found) or [{"title": _cut(title, 60), "kind": "content", "blocks": []}]
+            title = {"chart": "차트", "table": "표", "code": "코드", "image": "사진", "kpi": "핵심 지표",
+                     "diagram_source": "다이어그램"}.get(first.get("type"), "")
+        slides += _fit(title, found, budget, opts, code) or [{"title": _cut(title, 60), "kind": "content", "blocks": []}]
         if len(slides) > MAX_SLIDES:
             break
-    question = _cut(str(entry.get("question") or ""), 120)
+    question = _cut(strip_marks(str(entry.get("question") or "")), 120)
     if not slides:
         slides = [{"title": question, "kind": "title", "blocks": []}]
-    return {"title": md.plain(slides[0]["title"] or question), "source": "block", "slides": _capped(slides)}
+    if entry and slides[0]["kind"] == "title":
+        slides[0]["notes"] = _cut("\n\n".join(n for n in (_sources_note(entry, with_sql), slides[0].get("notes")) if n), MAX_NOTES)
+    slides += _appendix(entry, code, opts, with_sql) if entry.get("evidence") or code else []
+    _finish_notes(slides, entry, date, opts)
+    return {"title": md.plain(slides[0]["title"] or question), "source": "block", "date": date,
+            "project": "", "template": opts["template"], "slides": _capped(slides)}
 
 
-def from_entry(entry: dict, project_id: str) -> dict:
-    """The automatic deck of any answer: title, the text by heading, chart, table, assumptions, SQL."""
-    question = _cut(" ".join(str(entry.get("question") or "").split()), 120)
-    date = str(entry.get("at") or "")[:10]
-    slides = [{"title": question, "kind": "title",
-               "subtitle": " · ".join(p for p in (date, str(project_id)) if p), "blocks": []}]
-    sections: list[tuple[str, list]] = [("요약", [])]
-    for block in md.blocks(cite.strip(str(entry.get("text") or ""))):  # no [n] on a slide
-        if block["type"] == "heading" and block["level"] <= 2 and block["text"]:
-            sections.append((block["text"], []))
-        elif not (block["type"] == "code" and block["lang"] in ("html", "slides", "show")):
-            sections[-1][1].extend(_convert(block, 300, True))
-    for title, found in sections:
-        slides += _fit(title, found)
-        if len(slides) > MAX_SLIDES:
-            break
-    if entry.get("chart"):
-        slides += _fit("차트", [_entry_visual("chart", entry)])
-    if (entry.get("result") or {}).get("columns"):
-        slides += _fit("표", [_entry_visual("table", entry)])
-    if entry.get("assumptions"):
-        items = [{"text": _cut(str(a), 300), "level": 0} for a in entry["assumptions"]]
-        slides += _fit("가정", [{"type": "bullets", "items": items}])
-    if entry.get("sql"):
-        slides += _fit("근거 SQL", [{"type": "code", "lang": "sql", "text": str(entry["sql"]).strip()}])
-    return {"title": md.plain(question), "source": "auto", "slides": _capped(slides)}
-
-
-def deck(entry: dict, project_id: str, block: str | int = "auto") -> dict:
-    """"auto", or the n-th (0-based) ```slides fence of the answer. LookupError when there is none."""
+def deck(entry: dict, project_id: str, block: str | int = "auto", options: dict | None = None) -> dict:  # noqa: A002
+    """"auto", or the n-th (0-based) ```slides fence of the answer. LookupError when there is none.
+    `options`: the export dialog's choices (see `options()`); an entry without SQL (sql=0) has none on slides."""
+    opts = globals()["options"](options)
+    with_sql = bool(entry.get("sql"))
     if block == "auto":
-        return from_entry(entry, project_id)
+        return from_entry(entry, project_id, opts, with_sql)
     if isinstance(block, str) and block.isascii() and block.isdigit() and len(block) <= 6:
         block = int(block)
     found = [body for lang, body, _ in md.fences(str(entry.get("text") or "")) if lang == "slides"]
     if type(block) is not int or not 0 <= block < len(found):
         raise LookupError(f"슬라이드 블록이 없습니다: {block}")
-    return from_block(cite.strip(found[block]), entry)
+    made = from_block(cite.strip(found[block]), entry, opts, with_sql)
+    made["project"] = str(project_id)
+    return made
 
 
-# ---- .pptx -----------------------------------------------------------------------------------
+# ---- .pptx ----------------------------------------------------------------------------------------------------
 
-def to_pptx(deck: dict, project_id: str) -> bytes:
-    """The deck as a 13.333 x 7.5 in presentation with native tables and charts."""
-    from pptx import Presentation  # heavy: only when a file is asked for
-    from pptx.util import Emu
+def to_pptx(deck: dict, project_id: str, pictures=None, options: dict | None = None,  # noqa: A002
+            shots: dict | None = None) -> bytes:
+    """The deck as a 13.333 x 7.5 in presentation: a master with real layouts, native tables, charts, KPI tiles,
+    diagram shapes with glued connectors, pictures, speaker notes. `pictures(ref) -> bytes | None` reads a
+    picture an image block names; without it, or when it gives nothing readable, the slide says so. `shots`:
+    page -> PNG of a web app's first screen (appshot.shots of app_pages), as faithful's PDF uses them."""
+    from . import pptx_deck, slide_plan   # heavy: only when a file is asked for
 
-    prs = Presentation()
-    prs.slide_width, prs.slide_height = Emu(12192000), Emu(6858000)
-    blank = prs.slide_layouts[6]
-    for number, model in enumerate(deck["slides"][:MAX_SLIDES], 1):
-        shapes = prs.slides.add_slide(blank).shapes
-        if model.get("kind") == "title":
-            _title_slide(shapes, model)
-        else:
-            _content_slide(shapes, model, str(project_id), number)
-    props = prs.core_properties
-    props.title = _clean(deck.get("title", ""))[:255]
-    props.author = props.last_modified_by = "askdb"
-    props.created = props.modified = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
-    out = io.BytesIO()
-    prs.save(out)
-    return out.getvalue()
+    opts = globals()["options"](options or {"template": deck.get("template")})
+    plan = slide_plan.plan(deck, str(project_id), opts, pictures, shots)
+    return pptx_deck.write(plan)
 
 
-def _font(font, size=None, color=None, bold=None, italic=None, name=FONT):
-    """Latin and East Asian typeface both: without a:ea each machine picks its own Korean font."""
-    from pptx.dml.color import RGBColor
-    from pptx.oxml.ns import qn
-    from pptx.util import Pt
+def plan_of(deck: dict, project_id: str, pictures=None, options: dict | None = None) -> dict:  # noqa: A002
+    """The layout model of a deck (slide_plan): what the preview and the checks read."""
+    from . import slide_plan
 
-    if size is not None:
-        font.size = Pt(size)
-    if color is not None:
-        font.color.rgb = RGBColor.from_string(color)
-    if bold is not None:
-        font.bold = bold
-    if italic is not None:
-        font.italic = italic
-    font.name = name
-    latin = font._rPr.find(qn("a:latin"))
-    ea = font._rPr.find(qn("a:ea"))
-    if ea is None:
-        ea = latin.makeelement(qn("a:ea"), {})
-        latin.addnext(ea)
-    ea.set("typeface", FONT)
-
-
-def _runs(paragraph, text: str, size: float, color: str = INK, bold: bool = False, markdown: bool = True,
-          marks: bool = True):
-    """`marks`: a model mark `{{k:…}}` is a run in its kind's colour (keywords.COLOURS), bold; titles pass
-    False and keep the words in their own colour, as headings do on the screen."""
-    runs = md.inline(text) if markdown else [{"text": text, "bold": False, "italic": False,
-                                              "code": False, "strike": False}]
-    for item in runs:
-        kind = item.get("kw") if marks else None
-        for i, piece in enumerate(_clean(item["text"]).split("\n")):
-            if i:
-                paragraph.add_line_break()
-            if not piece:
-                continue
-            run = paragraph.add_run()
-            run.text = piece
-            _font(run.font, size, keywords.COLOURS[kind] if kind else color, bold or item["bold"] or bool(kind),
-                  item["italic"], MONO if item["code"] else FONT)
-            if item["strike"]:
-                run.font._rPr.set("strike", "sngStrike")
-
-
-def _frame(shape, margins: float = 0):
-    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
-    from pptx.util import Inches
-
-    frame = shape.text_frame
-    frame.word_wrap = True
-    frame.auto_size = MSO_AUTO_SIZE.NONE
-    frame.vertical_anchor = MSO_ANCHOR.TOP
-    frame.margin_left = frame.margin_right = Inches(margins)
-    frame.margin_top = frame.margin_bottom = Inches(margins)
-    return frame
-
-
-def _textbox(shapes, x, y, w, h):
-    from pptx.util import Inches
-
-    return _frame(shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h)))
-
-
-def _rectangle(shapes, x, y, w, h, color: str):
-    from pptx.dml.color import RGBColor
-    from pptx.enum.shapes import MSO_SHAPE
-    from pptx.util import Inches
-
-    shape = shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
-    shape.fill.solid()
-    shape.fill.fore_color.rgb = RGBColor.from_string(color)
-    shape.line.fill.background()
-    shape.shadow.inherit = False
-    return shape
-
-
-def _title_slide(shapes, model: dict):
-    title = model.get("title", "")
-    height = max(.8, _line_count(md.plain(title), 40, BODY_W) * 40 * 1.2 / 72 + .1)
-    _rectangle(shapes, BODY_X, 2.35, 1.2, .05, ACCENT)
-    _runs(_textbox(shapes, BODY_X, 2.6, BODY_W, height).paragraphs[0], title, 40, bold=True, marks=False)
-    if model.get("subtitle"):
-        top = min(2.6 + height + .2, 6.3)
-        _runs(_textbox(shapes, BODY_X, top, BODY_W, 7.2 - top).paragraphs[0], model["subtitle"], 18, MUTED)
-
-
-def _content_slide(shapes, model: dict, project_id: str, number: int):
-    from pptx.enum.text import PP_ALIGN
-
-    _runs(_textbox(shapes, BODY_X, .45, BODY_W, .9).paragraphs[0], model.get("title", ""), 28, bold=True,
-          marks=False)
-    _rectangle(shapes, BODY_X, 1.42, 1.2, .05, ACCENT)
-    _body(shapes, model.get("blocks") or [])
-    _runs(_textbox(shapes, BODY_X, 7.0, 8, .3).paragraphs[0], f"askdb · {_cut(project_id, 60)}", 10, MUTED,
-          markdown=False)
-    page = _textbox(shapes, BODY_X + BODY_W - 1, 7.0, 1, .3).paragraphs[0]
-    page.alignment = PP_ALIGN.RIGHT
-    _runs(page, str(number), 10, MUTED)
-
-
-def _height(block: dict, bullet_size: int) -> float:
-    kind = block["type"]
-    if kind == "bullets":
-        return sum(_text_height(i["text"], bullet_size) for i in block["items"])
-    if kind == "code":
-        return _code_height(block["text"])
-    if kind == "table":
-        return _table_height(block, _column_widths(block["columns"], block["rows"]))
-    if kind == "diagram":
-        return block["h"]
-    return _text_height(block["text"], 14 if kind == "note" else 18, after=8)
-
-
-def _body(shapes, found: list[dict]):
-    count = sum(len(b["items"]) for b in found if b["type"] == "bullets")
-    size = 20 if count <= 6 else 18
-    charts = sum(b["type"] == "chart" for b in found)
-    fixed = sum(_height(b, size) for b in found if b["type"] != "chart") + GAP * max(len(found) - 1, 0)
-    chart_h = min(CHART_MAX_H, max(2.0, (BODY_H - fixed) / charts)) if charts else 0
-    half = (BODY_H - GAP) / 2
-    halves = (len(found) == 2 and all(b["type"] in ("chart", "table") for b in found)
-              and all(b["type"] == "chart" or _height(b, size) <= half + .01 for b in found))
-    y = BODY_Y
-    for i, block in enumerate(found):
-        kind = block["type"]
-        height = chart_h if kind == "chart" else _height(block, size)
-        if halves:
-            y, height = BODY_Y + i * (half + GAP), half
-        if kind == "bullets":
-            _bullets(_textbox(shapes, BODY_X, y, BODY_W, height), block["items"], size)
-        elif kind in ("para", "note"):
-            frame = _textbox(shapes, BODY_X, y, BODY_W, height)
-            _runs(frame.paragraphs[0], block["text"], 14 if kind == "note" else 18,
-                  MUTED if kind == "note" else INK)
-        elif kind == "code":
-            _code(shapes, y, height, block["text"])
-        elif kind == "table":
-            _table(shapes, y, block)
-        elif kind == "diagram":
-            _diagram(shapes, y, height, block)
-        else:
-            _chart(shapes, y, height, block["spec"])
-        y += height + GAP
-
-
-def _bullets(frame, items: list[dict], size: int):
-    from pptx.oxml.ns import qn
-    from pptx.util import Inches, Pt
-
-    for i, item in enumerate(items):
-        paragraph = frame.add_paragraph() if i else frame.paragraphs[0]
-        level = item.get("level", 0)
-        paragraph.level = level
-        paragraph.space_after = Pt(6)
-        properties = paragraph._p.get_or_add_pPr()
-        properties.set("marL", str(int(Inches(.25 + .35 * level))))
-        properties.set("indent", str(-int(Inches(.25))))
-        bullet = properties.makeelement(qn("a:buChar"), {"char": "•" if level == 0 else "–"})
-        properties.append(bullet)
-        _runs(paragraph, item["text"], size if level == 0 else 16, INK if level == 0 else INK2)
-
-
-def _code(shapes, y: float, height: float, text: str):
-    frame = _frame(_rectangle(shapes, BODY_X, y, BODY_W, height, PAPER2), .1)
-    for i, line in enumerate(text.split("\n")):
-        paragraph = frame.add_paragraph() if i else frame.paragraphs[0]
-        paragraph.alignment = 1  # left: shapes centre their text by default
-        run = paragraph.add_run()
-        run.text = _clean(line) or " "
-        _font(run.font, 12, INK, name=MONO)
-
-
-def _border(cell_properties, sides: tuple):
-    """Hairlines. They go before the fill: the schema fixes the order inside a:tcPr."""
-    from pptx.oxml.ns import qn
-
-    for position, side in enumerate(("a:lnL", "a:lnR", "a:lnT", "a:lnB")):
-        line = cell_properties.makeelement(qn(side), {"w": "9525"})
-        if side[4:] in sides:
-            fill = line.makeelement(qn("a:solidFill"), {})
-            fill.append(fill.makeelement(qn("a:srgbClr"), {"val": LINE}))
-        else:
-            fill = line.makeelement(qn("a:noFill"), {})
-        line.append(fill)
-        cell_properties.insert(position, line)
-
-
-def _table(shapes, y: float, block: dict):
-    from pptx.dml.color import RGBColor
-    from pptx.enum.text import PP_ALIGN
-    from pptx.oxml.ns import qn
-    from pptx.util import Inches
-
-    columns, rows = block["columns"], block["rows"]
-    widths = _column_widths(columns, rows)
-    grid = [columns, *rows]
-    heights = [_row_height(r, widths) for r in grid]
-    frame = shapes.add_table(len(grid), len(columns), Inches(BODY_X), Inches(y), Inches(BODY_W),
-                             Inches(sum(heights)))
-    table = frame.table
-    table.first_row, table.horz_banding = True, False
-    table._tbl.tblPr.find(qn("a:tableStyleId")).text = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"  # no style
-    for column, width in zip(table.columns, widths):
-        column.width = Inches(width)
-    right = _numeric_columns(columns, rows)
-    for r, values in enumerate(grid):
-        table.rows[r].height = Inches(heights[r])
-        for c in range(len(columns)):
-            cell = table.cell(r, c)
-            cell.margin_left = cell.margin_right = Inches(.08)
-            cell.margin_top = cell.margin_bottom = Inches(.04)
-            paragraph = cell.text_frame.paragraphs[0]
-            if right[c]:
-                paragraph.alignment = PP_ALIGN.RIGHT
-            value = values[c] if c < len(values) else None
-            _runs(paragraph, _cell(value), 12, bold=r == 0, markdown=False)
-            if r == 0:
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = RGBColor.from_string(PAPER2)
-            else:
-                cell.fill.background()
-            _border(cell._tc.get_or_add_tcPr(), ("T", "B"))
-    if block.get("note"):
-        note = _textbox(shapes, BODY_X, y + sum(heights) + .08, BODY_W, NOTE_H - .08)
-        _runs(note.paragraphs[0], block["note"], 11, MUTED, markdown=False)
-
-
-def _workbook_text(value) -> str:
-    """The chart's embedded workbook would turn "=…" into a formula and an address into a link."""
-    text = _clean(value)
-    if text.startswith(("=", "{=", "http://", "https://", "ftp://", "mailto:", "internal:", "external:")):
-        return "​" + text
-    return text
-
-
-def _finite(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
-
-
-def _alpha(series, value: float) -> None:
-    """A wash: the solid fill of `series` at `value` opacity (python-pptx has no word for it)."""
-    from pptx.oxml.ns import qn
-
-    solid = series._element.spPr.find(qn("a:solidFill"))
-    colour = solid.find(qn("a:srgbClr")) if solid is not None else None
-    if colour is not None:
-        colour.append(colour.makeelement(qn("a:alpha"), {"val": str(int(value * 100000))}))
-
-
-def _chart(shapes, y: float, height: float, spec: dict):
-    """A native chart of the spec, in the look of the screen: the same kinds (bar, line, area, stacked,
-    scatter, donut), series slots, grid and text inks; 2 pt lines; a legend from two series on."""
-    from pptx.chart.data import CategoryChartData, XyChartData
-    from pptx.dml.color import RGBColor
-    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_MARKER_STYLE
-    from pptx.oxml.ns import qn
-    from pptx.util import Inches, Pt
-
-    kind = spec.get("type") if spec.get("type") in chart_spec_layer.KINDS else "bar"
-    if kind == "stacked" and len(spec["series"]) < 2:
-        kind = "bar"
-    if kind == "donut" and len(spec["series"]) != 1:
-        kind = "bar"
-    labels = [_workbook_text(v) for v in spec["x"]]
-    values = []
-    for series in spec["series"][:len(SERIES)]:
-        got = [_finite(v) for v in series.get("values", [])[:len(labels)]]
-        values.append(got + [None] * (len(labels) - len(got)))
-    other = False
-    if kind == "donut":
-        labels, folded, count = chart_spec_layer.fold(labels, [max(0, v or 0) for v in values[0]])
-        values = [folded]
-        other = bool(count or spec.get("folded"))
-    whole = all(v is None or float(v).is_integer() for got in values for v in got)
-    # "#,##0.##" prints whole numbers as "5."
-    number_format = "#,##0" if whole else "#,##0.##"
-    stacked_area = kind == "area" and len(values) > 1 and all(v is None or v >= 0 for got in values for v in got)
-    if kind == "scatter":
-        xs = spec.get("xv") or [_finite(_number_of(v)) for v in spec["x"]]
-        data = XyChartData(number_format=number_format)
-        for series, got in zip(spec["series"], values):
-            xy = data.add_series(_workbook_text(series.get("name", "")))
-            for xv, yv in zip(xs, got):
-                if _finite(xv) is not None and yv is not None:
-                    xy.add_data_point(xv, yv)
-        chart_type = XL_CHART_TYPE.XY_SCATTER
-    else:
-        data = CategoryChartData(number_format=number_format)
-        data.categories = labels
-        for series, got in zip(spec["series"], values):
-            data.add_series(_workbook_text(series.get("name", "")), got)
-        chart_type = {"bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS,
-                      "area": XL_CHART_TYPE.AREA_STACKED if stacked_area else XL_CHART_TYPE.AREA,
-                      "stacked": XL_CHART_TYPE.COLUMN_STACKED, "donut": XL_CHART_TYPE.DOUGHNUT}[kind]
-    chart = shapes.add_chart(chart_type, Inches(BODY_X), Inches(y), Inches(BODY_W), Inches(height), data).chart
-    _font(chart.font, 12, CHART_MUTED)
-    plot = chart.plots[0]
-    plot.vary_by_categories = kind == "donut"
-    if kind == "donut":
-        series = plot.series[0]
-        for i in range(len(labels)):
-            point = series.points[i]
-            point.format.fill.solid()
-            point.format.fill.fore_color.rgb = RGBColor.from_string(
-                CHART_OTHER if other and i == len(labels) - 1 else SERIES[i % len(SERIES)])
-            point.format.line.color.rgb = RGBColor.from_string("FFFFFF")  # the 2 px surface gap
-            point.format.line.width = Pt(1.5)
-        hole = plot._element.find(qn("c:holeSize"))
-        if hole is None:
-            hole = plot._element.makeelement(qn("c:holeSize"), {})
-            plot._element.append(hole)
-        hole.set("val", "60")
-        plot.has_data_labels = True
-        labels_ = plot.data_labels
-        labels_.show_percentage, labels_.show_value, labels_.show_category_name = True, False, False
-        labels_.number_format, labels_.number_format_is_linked = "0%", False
-        chart.has_legend = True
-        chart.legend.position = XL_LEGEND_POSITION.RIGHT
-        chart.legend.include_in_layout = False
-    else:
-        for i, series in enumerate(plot.series):
-            color = RGBColor.from_string(SERIES[i])
-            if kind in ("line", "scatter"):
-                if kind == "line":
-                    series.smooth = False
-                    series.format.line.color.rgb = color
-                    series.format.line.width = Pt(CHART_LINE_PT)
-                else:
-                    series.format.line.fill.background()  # points only
-                series.marker.style = XL_MARKER_STYLE.CIRCLE
-                series.marker.size = 7
-                series.marker.format.fill.solid()
-                series.marker.format.fill.fore_color.rgb = color
-                series.marker.format.line.color.rgb = RGBColor.from_string("FFFFFF")
-            elif kind == "area":
-                series.format.fill.solid()
-                series.format.fill.fore_color.rgb = color
-                _alpha(series, .35)
-                series.format.line.color.rgb = color
-                series.format.line.width = Pt(CHART_LINE_PT)
-            else:
-                series.format.fill.solid()
-                series.format.fill.fore_color.rgb = color
-                if kind == "stacked":  # the surface gap between segments
-                    series.format.line.color.rgb = RGBColor.from_string("FFFFFF")
-                    series.format.line.width = Pt(1.5)
-        if kind in ("bar", "stacked"):
-            plot.gap_width = 80
-            if kind == "stacked":
-                plot.overlap = 100
-        axis = chart.value_axis
-        axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked = number_format, False
-        axis.major_gridlines.format.line.color.rgb = RGBColor.from_string(CHART_GRID)
-        axis.format.line.fill.background()  # one baseline, no axis rule beside the ticks
-        if len(values) > 1:
-            chart.has_legend = True
-            chart.legend.position = XL_LEGEND_POSITION.BOTTOM
-            chart.legend.include_in_layout = False
-        else:
-            chart.has_legend = False
-            if kind in ("bar", "line") and len(labels) <= 12:
-                plot.has_data_labels = True
-                plot.data_labels.number_format = number_format
-                plot.data_labels.number_format_is_linked = False
-    title = _clean(spec.get("title", ""))
-    chart.has_title = bool(title)  # False also stops a lone series' name becoming the title
-    if title:
-        paragraph = chart.chart_title.text_frame.paragraphs[0]
-        _runs(paragraph, _cut(title, 80), 14, CHART_INK, bold=True, markdown=False)
-
-
-def _number_of(text):
-    try:
-        return float(str(text).replace(",", ""))
-    except ValueError:
-        return None
-
-
-def _diagram(shapes, y: float, height: float, block: dict):
-    """The drawing as native shapes (boxes, lines, words that stay editable), in the light colours, centred
-    in the body box. The same scene as the SVG the viewer shows."""
-    from pptx.dml.color import RGBColor
-    from pptx.enum.dml import MSO_LINE
-    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
-    from pptx.oxml.ns import qn
-    from pptx.util import Emu, Pt
-
-    scene = _scene(block)
-    left, top, right, bottom = diagram_svg.bounds(scene)
-    pad = diagram_svg.PAD
-    head = 40 if scene.title else 0
-    left, top = left - pad, top - pad - head
-    width, tall = right + pad - left, bottom + pad - top
-    scale = min(BODY_W * 96 / width, height * 96 / tall, 1.25) / 96   # inches per px
-    emu = 914400 * scale
-    x0 = BODY_X + (BODY_W - width * scale) / 2
-    colours = diagram_svg.TOKENS["light"]
-
-    def at(x, y_):
-        return Emu(int((x0 + (x - left) * scale) * 914400)), Emu(int((y + (y_ - top) * scale) * 914400))
-
-    def colour(role):
-        return RGBColor.from_string(colours[role].lstrip("#"))
-
-    def dash(look: dict):
-        return MSO_LINE.ROUND_DOT if look["dash"] == diagram_svg.LOOKS["ln-dot"]["dash"] else MSO_LINE.DASH
-
-    def paint(shape, look: dict, closed: bool = True):
-        shape.shadow.inherit = False
-        if closed and look.get("fill") not in (None, "none"):
-            shape.fill.solid()
-            shape.fill.fore_color.rgb = colour(look["fill"])
-        else:
-            shape.fill.background()
-        if look.get("stroke"):
-            shape.line.color.rgb = colour(look["stroke"])
-            shape.line.width = Pt(max(.5, look["sw"] * .75 * scale * 96))
-            if look.get("dash"):
-                shape.line.dash_style = dash(look)
-        else:
-            shape.line.fill.background()
-
-    def segment(x1, y1, x2, y2, look, start_head=False, end_head=False):
-        line = shapes.add_connector(MSO_CONNECTOR.STRAIGHT, *at(x1, y1), *at(x2, y2))
-        line.line.color.rgb = colour(look["stroke"])
-        line.line.width = Pt(max(.5, look["sw"] * .75 * scale * 96))
-        if look.get("dash"):
-            line.line.dash_style = dash(look)
-        ln = line.line._get_or_add_ln()   # the ends go last: the schema fixes the order inside a:ln
-        for wanted, tag in ((start_head, "a:headEnd"), (end_head, "a:tailEnd")):
-            if wanted:
-                ln.append(ln.makeelement(qn(tag), {"type": "triangle", "w": "lg", "len": "lg"}))
-
-    if scene.title:
-        _diagram_text(shapes, scene.title, left + pad, top + pad + 18, "title", "start", at, scale)
-    items = scene.items
-    used = set()
-    for index, item in enumerate(items):
-        kind = item[0]
-        if index in used:
-            continue
-        if kind == "rect":
-            _, x, y_, w, h, rx, name = item
-            shape = shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE if rx else MSO_SHAPE.RECTANGLE, *at(x, y_),
-                                     Emu(int(w * emu)), Emu(int(h * emu)))
-            if rx:
-                shape.adjustments[0] = min(.5, rx / max(min(w, h), 1))
-            paint(shape, diagram_svg.LOOKS[name])
-        elif kind == "shape":   # a cylinder (data) or a note with a folded corner: the preset shapes
-            _, form, x, y_, w, h, name = item
-            shape = shapes.add_shape(MSO_SHAPE.CAN if form == "can" else MSO_SHAPE.FOLDED_CORNER, *at(x, y_),
-                                     Emu(int(w * emu)), Emu(int(h * emu)))
-            paint(shape, diagram_svg.LOOKS[name])
-        elif kind == "circle":
-            _, cx, cy, r, name = item
-            shape = shapes.add_shape(MSO_SHAPE.OVAL, *at(cx - r, cy - r), Emu(int(2 * r * emu)), Emu(int(2 * r * emu)))
-            paint(shape, diagram_svg.LOOKS[name])
-        elif kind == "poly" and not item[2].startswith("hd"):   # a decision: the preset diamond
-            xs, ys = [p_[0] for p_ in item[1]], [p_[1] for p_ in item[1]]
-            shape = shapes.add_shape(MSO_SHAPE.DIAMOND, *at(min(xs), min(ys)), Emu(int((max(xs) - min(xs)) * emu)),
-                                     Emu(int((max(ys) - min(ys)) * emu)))
-            paint(shape, diagram_svg.LOOKS[item[2]])
-        elif kind == "path":
-            points = list(item[1])
-            ends = {"start": False, "end": False}
-            for later in range(index + 1, min(index + 3, len(items))):   # its heads, drawn just after it
-                follow = items[later]
-                if follow[0] != "poly" or not follow[2].startswith("hd"):
-                    break
-                tip = follow[1][0]
-                near_end = math.dist(tip, points[-1]) <= math.dist(tip, points[0])
-                if near_end:
-                    points[-1] = tip
-                else:
-                    points[0] = tip
-                ends["end" if near_end else "start"] = True
-                used.add(later)
-            look = diagram_svg.LOOKS[item[2]]
-            pairs = list(zip(points, points[1:]))
-            for n, ((x1, y1), (x2, y2)) in enumerate(pairs):
-                segment(x1, y1, x2, y2, look, ends["start"] and n == 0, ends["end"] and n == len(pairs) - 1)
-        elif kind == "line":
-            _, x1, y1, x2, y2, name = item
-            segment(x1, y1, x2, y2, diagram_svg.LOOKS[name])
-        elif kind == "text":
-            _, x, y_, words, name, anchor = item
-            _diagram_text(shapes, words, x, y_, name, anchor, at, scale)
-
-
-def _diagram_text(shapes, words: str, x: float, y: float, name: str, anchor: str, at, scale: float):
-    from pptx.dml.color import RGBColor
-    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-    from pptx.util import Emu
-
-    look = diagram_svg.LOOKS[name]
-    size = look["size"]
-    wide = diagram_svg.measure(words, size, look["font"] == "mono", look.get("weight", 400), look.get("track", 0)) + 8
-    left = x - wide / 2 if anchor == "middle" else x - wide + 4 if anchor == "end" else x - 4
-    (ex, ey), (ew, eh) = at(left, y - size * 1.05), (int(wide * 914400 * scale), int(size * 1.5 * 914400 * scale))
-    box = shapes.add_textbox(ex, ey, Emu(ew), Emu(eh))
-    frame = box.text_frame
-    frame.word_wrap = False
-    frame.vertical_anchor = MSO_ANCHOR.TOP
-    frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
-    paragraph = frame.paragraphs[0]
-    paragraph.alignment = {"middle": PP_ALIGN.CENTER, "end": PP_ALIGN.RIGHT}.get(anchor, PP_ALIGN.LEFT)
-    run = paragraph.add_run()
-    run.text = _clean(words)
-    colour = diagram_svg.TOKENS["light"][look["fill"]].lstrip("#")
-    _font(run.font, max(5.0, size * .75 * scale * 96), colour, look.get("weight", 400) >= 600,
-          name=MONO if look["font"] == "mono" else FONT)
-    run.font.color.rgb = RGBColor.from_string(colour)
+    opts = globals()["options"](options or {"template": deck.get("template")})
+    return slide_plan.plan(deck, str(project_id), opts, pictures)

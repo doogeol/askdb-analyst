@@ -14,7 +14,8 @@ import asyncio
 from . import live
 from .config import Project
 
-PAGES, REQUESTS = 200, 400  # defaults of the research-wide ceilings (설정: web_pages, web_requests)
+PAGES, REQUESTS = None, None  # the research-wide ceilings (설정: web_pages, web_requests): none by default (0.8.10)
+UNBOUNDED = 10 ** 9  # what "none" counts as where a number is needed (a sub-question's share)
 AROUND = 120  # characters kept on each side of a quote found on a page: a snippet, never the page
 
 
@@ -26,8 +27,9 @@ def allowed(project: Project, only: list[str] | None = None) -> list[str]:
 def free(web: dict, held: list[int] | None = None) -> tuple[int, int]:
     """(pages, requests) nobody has read or holds. `held` is what running sub-questions have reserved."""
     pages, requests = held or (0, 0)
-    return (max(web.get("max_pages", PAGES) - web.get("pages", 0) - pages, 0),
-            max(web.get("max_requests", REQUESTS) - web.get("requests", 0) - requests, 0))
+    most_pages, most_requests = (UNBOUNDED if v is None else v for v in (web.get("max_pages"), web.get("max_requests")))
+    return (max(most_pages - web.get("pages", 0) - pages, 0),
+            max(most_requests - web.get("requests", 0) - requests, 0))
 
 
 def left(web: dict, held: list[int] | None = None) -> bool:

@@ -27,13 +27,13 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator
 from urllib.parse import urljoin, urlsplit
 
-from . import __version__, osdep
+from . import __version__, osdep, waits
 from .ext_text import clean_text, redact
 
 PROTOCOL = "2025-06-18"
 MAX_MESSAGE = 4 * 1024 * 1024
 MAX_TOOLS = 500
-SETUP_TIMEOUT = 30.0
+SETUP_TIMEOUT = None  # a test's value; else 설정 › 답변 › 시간 제한 '외부 도구(MCP) 시작' (default none)
 ESSENTIAL_ENV = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL",
                  "LC_CTYPE", "TZ")
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "cmd.exe", "powershell",
@@ -43,6 +43,10 @@ MAX_ARGS, MAX_ARG = 100, 4000
 MAX_JUNK = 1024 * 1024        # non-JSON bytes a stdio server may print to stdout (logs) in all
 STDERR_KEEP = 16 * 1024
 CONNECT_TIMEOUT = 20.0
+
+
+def setup_timeout() -> float | None:
+    return SETUP_TIMEOUT if SETUP_TIMEOUT is not None else waits.get("ext_start")
 GRACE, TERM_WAIT = 0.5, 2.0   # seconds after closing stdin, after SIGTERM
 _BATCH_UNSAFE = re.compile(r'[&|<>^%"!()\r\n]')  # cmd.exe would read these in a .bat/.cmd's arguments
 TOO_BIG = f"외부 도구가 너무 큰 응답을 보냈습니다 ({MAX_MESSAGE // (1024 * 1024)} MB 초과). 연결을 끊었습니다."
@@ -196,7 +200,7 @@ class Client:
         tools: list[dict] = []
         cursor, seen = None, set()
         while len(tools) < MAX_TOOLS:
-            result = await self._request("tools/list", {"cursor": cursor} if cursor else {}, SETUP_TIMEOUT)
+            result = await self._request("tools/list", {"cursor": cursor} if cursor else {}, setup_timeout())
             page = result.get("tools") if isinstance(result, dict) else None
             if not isinstance(page, list):
                 raise McpError("외부 도구가 도구 목록을 알 수 없는 형식으로 보냈습니다.")
@@ -268,7 +272,7 @@ class Client:
         try:
             return await (asyncio.wait_for(exchange(), timeout) if timeout else exchange())
         except asyncio.TimeoutError:
-            raise McpError(f"외부 도구가 {int(timeout)}초 안에 응답하지 않았습니다 ({method}).") from None
+            raise McpError(f"{waits.message('ext_start', timeout)} ({method})") from None
         finally:
             self._pending.pop(ident, None)
             if future.done() and not future.cancelled():
@@ -331,7 +335,7 @@ class Client:
     async def _initialize(self) -> None:
         result = await self._request("initialize", {
             "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo": {"name": "askdb", "version": __version__}}, SETUP_TIMEOUT)
+            "clientInfo": {"name": "askdb", "version": __version__}}, setup_timeout())
         if not isinstance(result, dict):
             raise McpError("외부 도구가 MCP 서버처럼 응답하지 않았습니다.")
         protocol = result.get("protocolVersion")
@@ -756,7 +760,7 @@ class _HttpClient(Client):
 
     def _open_stream(self) -> asyncio.Future:
         """GET the event stream and read it on a daemon thread until it ends."""
-        conn = self._connection(SETUP_TIMEOUT)
+        conn = self._connection(setup_timeout())
         try:
             conn.request("GET", self._path, headers=self._headers("text/event-stream"))
             response = conn.getresponse()
@@ -821,7 +825,7 @@ class _HttpClient(Client):
         return f"{host}:{self._port}"
 
     def _post_sse(self, message: dict) -> None:
-        conn = self._connection(SETUP_TIMEOUT)
+        conn = self._connection(setup_timeout())
         try:
             body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             conn.request("POST", self._endpoint, body=body,
@@ -846,7 +850,7 @@ class _HttpClient(Client):
             if self._mode == "sse":
                 await asyncio.to_thread(self._post_sse, message)
             else:
-                await asyncio.to_thread(self._post_streamable, message, SETUP_TIMEOUT if setup else None)
+                await asyncio.to_thread(self._post_streamable, message, setup_timeout() if setup else None)
         except _Status as status:
             if self._mode == "auto":
                 raise
@@ -873,7 +877,7 @@ class _HttpClient(Client):
         except McpError as exc:
             raise self._error(str(exc)) from None
         try:
-            await asyncio.wait_for(endpoint, SETUP_TIMEOUT)
+            await asyncio.wait_for(endpoint, setup_timeout())
         except asyncio.TimeoutError:
             raise McpError("외부 도구 서버가 SSE 주소(endpoint)를 보내지 않았습니다.") from None
         except McpError as exc:

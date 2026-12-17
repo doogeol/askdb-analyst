@@ -128,6 +128,7 @@ class TreeAdapter:
     tree = ""
     max_depth = MAX_DEPTH
     inbox: str | None = None  # a real folder that counts as unfiled (the wiki's 노트)
+    held_folders: frozenset = frozenset()  # folders a window has open (the new-note dialog's): never renamed or moved
     available = True
     titles = False  # `set_title` is supported
 
@@ -525,10 +526,12 @@ class View:
     items: dict[str, Item]
     folders: dict[str, Folder]
     inbox: str | None = None
+    held: frozenset = frozenset()
 
     @classmethod
     def read(cls, adapter: TreeAdapter) -> "View":
-        return cls({i.id: i for i in adapter.list_items()}, {f.id: f for f in adapter.list_folders()}, adapter.inbox)
+        return cls({i.id: i for i in adapter.list_items()}, {f.id: f for f in adapter.list_folders()}, adapter.inbox,
+                   frozenset(adapter.held_folders))
 
     def unfiled(self, item: Item) -> bool:
         return item.parent is None or item.parent == self.inbox or item.parent not in self.folders
@@ -572,6 +575,15 @@ class View:
 
     def busy_below(self, fid: str) -> bool:
         return any(i.busy for i in self.under(fid))
+
+    def held_below(self, fid: str) -> bool:
+        """A folder a window has open is this one or below it: renaming or moving this one would move it."""
+        return any(h == fid or fid in self.above(h) for h in self.held if h in self.folders)
+
+
+def mark_of(item: Item) -> str:
+    """What changes when the item is changed: its content's hash, else its time of change."""
+    return str(item.etag or item.updated or "")
 
 
 def owner(state: dict, fid: str | None) -> str:
@@ -655,6 +667,8 @@ def observe(adapter: TreeAdapter, store: Store, now: float | None = None, state:
         if item.key not in known:
             if not first and item.key not in seen:
                 out["new"].append(item.id)
+                if place is not None:  # made in a folder the person chose: it stays there
+                    state["user_placed"][item.key] = stamp(now)
             known[item.key] = place
             seen.add(item.key)
             continue
@@ -724,6 +738,8 @@ class Plan:
     notes: list[str] = field(default_factory=list)
     model: str | None = None
     id: str = field(default_factory=lambda: "p" + secrets.token_hex(5))
+    # key -> `mark_of` of every item when the plan was made: what is new or changed after it is left out of its apply
+    snapshot: dict | None = None
 
     def add(self, op: dict) -> dict:
         op["op"] = f"o{len(self.ops) + 1}"
@@ -1085,6 +1101,7 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
     state = store.state(adapter.tree) if state is None else state
     view = View.read(adapter)
     result = Plan(adapter.tree, "bootstrap" if bootstrap else trigger, mode)
+    result.snapshot = {i.key: mark_of(i) for i in view.items.values()}
     step = progress or (lambda done, total, phase: None)
     stop = cancelled or (lambda: False)
     if bootstrap:
@@ -1646,9 +1663,12 @@ class Batch:
 
 
 def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, *, now: float | None = None,
-          state: dict | None = None, progress=None, cancelled=None) -> dict:
+          state: dict | None = None, progress=None, cancelled=None, gate=None) -> dict:
     """Carry out a plan (or a stored proposal) as one batch. Each item is checked again just before it moves: one
-    the person moved, changed or opened meanwhile is skipped and reported, not forced."""
+    the person moved, changed or opened meanwhile is skipped and reported, not forced. What was made or changed
+    after the plan (its `snapshot`) is left out: it is never moved, and no folder that holds it is renamed, moved,
+    merged or removed. `gate()` is entered around each operation, the lock the person's own changes take too: the
+    person waits at most one operation, and nothing they do lands between a check and its change."""
     now = _now() if now is None else now
     own = state is None
     state = store.state(adapter.tree) if own else state
@@ -1659,7 +1679,9 @@ def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, 
             "proposal": result.id if isinstance(result, Plan) else result.get("id"),
             "notes": list(result.notes if isinstance(result, Plan) else result.get("notes") or [])[:10]}
     chosen = _selected(ops, op_ids)
-    view = View.read(adapter)
+    snapshot = result.snapshot if isinstance(result, Plan) else result.get("snapshot")
+    snapshot = dict(snapshot) if isinstance(snapshot, dict) else None
+    gate = gate or contextlib.nullcontext
     batch = Batch(adapter, store, state, info, now)
     refs: dict[str, str] = {}
     step = progress or (lambda done, total, phase: None)
@@ -1686,7 +1708,13 @@ def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, 
         if item is None:
             skip(op, item_id, "없어졌거나 이름이 바뀜")
             return False
-        live = View(current, {f.id: f for f in adapter.list_folders()}, adapter.inbox)
+        if snapshot is not None and item.key not in snapshot:
+            skip(op, item.id, "정리를 시작한 뒤에 만든 항목")
+            return False
+        if snapshot is not None and snapshot[item.key] != mark_of(item):
+            skip(op, item.id, "정리를 시작한 뒤에 고쳐짐")
+            return False
+        live = View(current, {f.id: f for f in adapter.list_folders()}, adapter.inbox, frozenset(adapter.held_folders))
         if item.parent != op.get("from", item.parent) and not (live.unfiled(item) and op.get("from") in (None, adapter.inbox)):
             skip(op, item.id, "그 사이에 옮겨짐")
             return False
@@ -1717,25 +1745,33 @@ def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, 
             cell[to] = cell.get(to, 0.0) + 0.25
         return True
 
-    for n, op in enumerate(chosen, 1):
-        if stop():
-            batch.info["skipped"].append({"id": "", "title": "", "why": "중지함"})
-            break
-        step(n - 1, total, "옮기는 중")
+    def marks() -> dict:
+        return {i.key: mark_of(i) for i in adapter.list_items()} if snapshot is not None else {}
+
+    def settle(before: dict):
+        """What this operation itself changed (a move rewrites the links of other pages) is not the person's change:
+        it runs inside the gate, where no change of the person's can land. What changed before it still counts."""
+        for key, mark in marks().items():
+            if key in snapshot and before.get(key) != mark:
+                snapshot[key] = mark
+
+    def one(op):
         kind = op["kind"]
+        before = marks()
         try:
             if kind == "move":
                 to = resolve(op["to"])
                 if isinstance(to, str) and to.startswith("@"):
                     skip(op, op["item"], "새 폴더를 만들지 않아 건너뜀")
-                    continue
+                    return
                 move_item(op, op["item"], to, op["reason"], op.get("by", "rules"))
             elif kind == "title":
                 current = {i.id: i for i in adapter.list_items()}
                 item = current.get(op["item"])
-                if item is None or item.title != op["before"] or item.busy or item.readonly:
+                if item is None or item.title != op["before"] or item.busy or item.readonly or (
+                        snapshot is not None and snapshot.get(item.key) != mark_of(item)):
                     skip(op, op["item"], "제목이 그 사이에 바뀜")
-                    continue
+                    return
                 new_id = batch.step({"a": "title", "item": item.id, "key": item.key, "before": item.title,
                                      "after": op["after"]}, lambda: adapter.set_title(item.id, op["after"], item.etag))
                 batch.info["ops"].append({"kind": "title", "text": f"제목 ‘{op['after']}’", "reason": op["reason"],
@@ -1747,15 +1783,24 @@ def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, 
                                  lambda: adapter.create_folder(op["name"], parent))
                 refs[op["ref"]] = fid
                 mark_ai(fid, _name_of(adapter, fid, op["name"]), parent)
-                view = View.read(adapter)
                 batch.info["created"] += 1
                 batch.info["ops"].append({"kind": kind, "text": f"새 폴더 ‘{op['name']}’", "reason": op["reason"],
                                           "state": "done", "id": fid})
             else:
-                _apply_struct(adapter, batch, state, op, refs, move_item, now)
-                view = View.read(adapter)
+                _apply_struct(adapter, batch, state, op, refs, move_item, now, snapshot)
         except Exception as exc:
             fail(op, op.get("item") or op.get("folder") or op.get("ref") or "", exc)
+        finally:
+            if snapshot is not None:
+                settle(before)
+
+    for n, op in enumerate(chosen, 1):
+        if stop():
+            batch.info["skipped"].append({"id": "", "title": "", "why": "중지함"})
+            break
+        step(n - 1, total, "옮기는 중")
+        with gate():
+            one(op)
     step(total, total, "끝")
     info = batch.finish()
     if own:
@@ -1763,18 +1808,30 @@ def apply(adapter: TreeAdapter, store: Store, result: Plan | dict, op_ids=None, 
     return info
 
 
-def _apply_struct(adapter, batch: Batch, state: dict, op: dict, refs: dict, move_item, now: float) -> None:
+def _apply_struct(adapter, batch: Batch, state: dict, op: dict, refs: dict, move_item, now: float,
+                  snapshot: dict | None = None) -> None:
     view = View.read(adapter)
     kind = op["kind"]
     folder = op.get("folder") or op.get("source")
     if folder not in view.folders:
         batch.info["skipped"].append({"id": folder, "title": folder, "why": "폴더가 없어짐"})
         return
+    if kind in ("rename_folder", "merge_folders", "move_folder", "delete_empty_folder"):
+        # what the person made or changed since the plan, or has open, keeps the folder they chose: not this time
+        inside = view.under(folder) + view.direct(folder)
+        if snapshot is not None and any(i.key not in snapshot or snapshot[i.key] != mark_of(i) for i in inside):
+            batch.info["skipped"].append({"id": folder, "title": view.folders[folder].name,
+                                          "why": "정리를 시작한 뒤에 만들거나 고친 항목이 있음"})
+            return
+        if view.held_below(folder) or (kind == "merge_folders" and view.held_below(refs.get(op["target"], op["target"]))):
+            batch.info["skipped"].append({"id": folder, "title": view.folders[folder].name,
+                                          "why": "새 노트를 만드는 중인 폴더"})
+            return
     if kind in ("rename_folder", "merge_folders", "move_folder", "delete_empty_folder") and owner(state, folder) != "ai" \
             and not op.get("approved"):
         batch.info["skipped"].append({"id": folder, "title": view.folders[folder].name, "why": "직접 만든 폴더"})
         return
-    if view.busy_below(folder):  # unsaved text or an open draft somewhere below: not now
+    if view.busy_below(folder) or any(i.busy for i in view.direct(folder)):  # unsaved text, an open draft: not now
         batch.info["skipped"].append({"id": folder, "title": view.folders[folder].name,
                                       "why": "아래에 저장하지 않은 글이 있음"})
         return
@@ -2086,7 +2143,8 @@ def summary(batch: dict) -> dict:
 
 def store_proposal(store: Store, result: Plan, view: View) -> dict:
     shown = proposal_view(result, view)
-    store.save_proposal(result.tree, {**shown, "created_at": stamp(_now()), "ops": result.ops})
+    store.save_proposal(result.tree, {**shown, "created_at": stamp(_now()), "ops": result.ops,
+                                      "snapshot": result.snapshot})
     return shown
 
 
@@ -2100,7 +2158,7 @@ def prepare(adapter: TreeAdapter, store: Store, state: dict, now: float, **given
 
 
 def commit(adapter: TreeAdapter, store: Store, result: Plan, state: dict, now: float,
-           review_only: bool = False) -> dict:
+           review_only: bool = False, gate=None) -> dict:
     """Apply (자동) or store a proposal (제안만). Operations on the person's own folders are always left for
     review. Gives {"batch": summary} and/or {"proposal": view}, or {"nothing": True}."""
     if not result.ops:
@@ -2112,10 +2170,11 @@ def commit(adapter: TreeAdapter, store: Store, result: Plan, state: dict, now: f
         out = {}
         if auto_ops:
             done = apply(adapter, store, Plan(result.tree, result.trigger, "auto", auto_ops, result.notes,
-                                              result.model, result.id), now=now, state=state)
+                                              result.model, result.id, result.snapshot), now=now, state=state,
+                         gate=gate)
             out["batch"] = summary(done)
         if review:
-            rest = Plan(result.tree, result.trigger, "suggest", review, [], result.model)
+            rest = Plan(result.tree, result.trigger, "suggest", review, [], result.model, snapshot=result.snapshot)
             for n, op in enumerate(rest.ops, 1):
                 op["op"] = f"o{n}"
             out["proposal"] = store_proposal(store, rest, View.read(adapter))
@@ -2134,7 +2193,8 @@ def run(adapter: TreeAdapter, store: Store, *, now: float | None = None, review_
         return commit(adapter, store, result, state, now, review_only)
 
 
-def apply_proposal(adapter: TreeAdapter, store: Store, proposal_id: str, op_ids=None, now: float | None = None) -> dict:
+def apply_proposal(adapter: TreeAdapter, store: Store, proposal_id: str, op_ids=None, now: float | None = None,
+                   gate=None) -> dict:
     with tree_lock(store.dir, adapter.tree):
         stored = store.proposal(adapter.tree)
         if not stored or stored.get("id") != proposal_id:
@@ -2145,7 +2205,7 @@ def apply_proposal(adapter: TreeAdapter, store: Store, proposal_id: str, op_ids=
             op["approved"] = True
         state = store.state(adapter.tree)
         observe(adapter, store, now, state)
-        done = apply(adapter, store, stored, op_ids, now=now, state=state)
+        done = apply(adapter, store, stored, op_ids, now=now, state=state, gate=gate)
         store.save_state(adapter.tree, state)
         store.save_proposal(adapter.tree, None)
         out = summary(done)

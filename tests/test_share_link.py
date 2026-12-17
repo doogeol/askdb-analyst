@@ -81,7 +81,7 @@ def raw(port: int, request: bytes) -> bytes:
 
 
 def get(port: int, path: str, method: str = "GET", extra: str = "") -> tuple[int, dict, bytes]:
-    answer = raw(port, f"{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n".encode())
+    answer = raw(port, f"{method} {path} HTTP/1.1\r\nHost: {HERE}:{port}\r\nConnection: close\r\n{extra}\r\n".encode())
     head, _, body = answer.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     headers = dict(line.lower().split(": ", 1) for line in lines[1:])
@@ -385,7 +385,7 @@ def test_slow_and_large_requests(project, monkeypatch):
         monkeypatch.setattr(share, "HEADER_SECONDS", 30)
         idle = [socket.create_connection((HERE, port)) for _ in range(4)]
         time.sleep(0.2)
-        assert raw(port, f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()) == b"", "over the cap: closed"
+        assert raw(port, f"GET {path} HTTP/1.1\r\nHost: {HERE}:{port}\r\n\r\n".encode()) == b"", "over the cap: closed"
         for sock in idle:
             sock.close()
         time.sleep(0.2)
@@ -454,7 +454,7 @@ def test_a_kept_alive_connection_gets_no_more_time_than_a_new_one(project, monke
         port = switch_on(c)
         path = path_of(make(c)[0].json()["url"])
         with socket.create_connection((HERE, port), timeout=5) as sock:
-            sock.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {HERE}:{port}\r\n\r\n".encode())
             assert sock.recv(65536).startswith(b"HTTP/1.1 200")
             started = time.monotonic()
             with contextlib.suppress(OSError):

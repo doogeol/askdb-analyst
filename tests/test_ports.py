@@ -226,6 +226,26 @@ def test_host_allow_list_takes_the_real_ip_port_and_nothing_else(tmp_path):
         assert c.post("/api/projects", json={"name": "x"}, headers={"Origin": LAN}).status_code == 201
 
 
+REBINDING = ["evil.example", f"evil.example:{PORT}", f"127.0.0.1.nip.io:{PORT}", f"localhost.evil.example:{PORT}", "attacker.com",
+             f"{LAN_IP}:{PORT + 1}", f"127.0.0.1:{PORT + 1}", LAN_IP, f"[::1]:{PORT}", f"[fe80::1%25eth0]:{PORT}", f"[fe80::1%eth0]:{PORT}",
+             f"0.0.0.0:{PORT}", f"{LAN_IP}:{PORT}@evil.example", f"evil.example:{PORT}, {LAN_IP}:{PORT}", f" {LAN_IP}:{PORT}", ""]
+
+
+def test_the_main_app_takes_only_127_0_0_1_localhost_and_its_real_address_as_a_host(tmp_path):
+    app = web.create_app(tmp_path / "ws", PORT, TOKEN, lan=gate())
+    with TestClient(app, base_url=LAN) as c:
+        assert c.post("/remote/enter", json={"key": "k" * 32}, headers={"Origin": LAN}).status_code == 200
+        for host in (f"{LAN_IP}:{PORT}", f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+            assert c.get("/api/status", headers={"Host": host}).status_code != 400, host
+        for host in REBINDING:
+            assert c.get("/api/status", headers={"Host": host}).status_code == 400, host
+    with TestClient(web.create_app(tmp_path / "ws", PORT, TOKEN), base_url=HERE) as c:  # access from other PCs off
+        c.cookies.set(f"askdb_{PORT}", TOKEN)
+        assert c.get("/api/status").status_code == 200
+        for host in (f"{LAN_IP}:{PORT}", *REBINDING):
+            assert c.get("/api/status", headers={"Host": host}).status_code == 400, host
+
+
 def test_csp_and_cors_follow_the_chosen_port(tmp_path):
     for port in (8123, 9456):
         here = f"http://127.0.0.1:{port}"
@@ -304,11 +324,13 @@ def test_the_access_settings_api(tmp_path, monkeypatch):
         assert lanaccess.settings()["key"] != saved["key"]
 
 
-def test_the_desktop_app_and_remote_daemon_never_listen_elsewhere(tmp_path):
+def test_the_remote_daemon_and_a_tunnel_never_listen_elsewhere(tmp_path):
     from askdb import control
 
     sock, closed = web.lan_socket(PORT, control.Control(remote="server"))
     assert sock is None and not closed.on
+    sock, closed = web.lan_socket(PORT, control.Control(socket_path="/tmp/askdb-x.sock"))
+    assert sock is None and not closed.on, "a tunnel's Unix socket is not this PC's own server either (the desktop child on a loopback port is: tests/test_share_modes.py)"
 
 
 # --- no port number is written anywhere else -----------------------------------------------------------

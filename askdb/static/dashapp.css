@@ -5,7 +5,7 @@
 .dap-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
 .dap-chip{flex:none}
 .dap-stage{flex:1;display:flex;flex-direction:column;min-height:120px}
-.dc-card.t-app.h1 .dc-body,.dc-card.t-app.h2 .dc-body{overflow:auto}
+.dc-card.t-app.low .dc-body{overflow:auto}
 /* The page inside is the document's own: white in both themes. */
 .dap-stage>iframe{display:block;flex:1;width:100%;height:100%;min-height:0;border:1px solid var(--line);border-radius:var(--r-2);background:#fff;color-scheme:light}
 .dap-idle{display:flex;flex-direction:column;gap:var(--sp-1);min-height:0;overflow:auto}

@@ -1,0 +1,279 @@
+"""Web server: the scheduled jobs of the 에이전트 menu (contract docs/agent-contract.md, Phase 1). `ctx` is built by
+`web.create_app`; `ctx.sched` is the engine the 작업 panel reads."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import functools
+
+from starlette.routing import Route
+
+from . import (apps, backends, connections, peer_copy, sched, sched_model, sched_run, sched_when, sched_wiki,
+               subwork, wiki)
+
+SUMMARY = ("id", "job", "run", "page", "title", "op", "why", "created")
+
+
+def routes(ctx) -> list:
+    engine = sched_run.Engine(ctx)
+    ctx.sched = engine
+    clock: list = []
+
+    async def started() -> None:
+        engine.recover()
+        clock.append(asyncio.create_task(engine.clock()))
+
+    async def stopping() -> None:
+        for task in clock:
+            task.cancel()
+        await engine.shutdown()
+
+    ctx.attention_hooks = []  # fn() -> more 확인할 것 items, appended by the later `web_*` modules
+    ctx.project_attention_hooks = []  # fn(project) -> more of the open project's
+    ctx.startup_hooks.append(started)
+    ctx.shutdown_hooks.append(stopping)
+    ctx.activity_hooks.append(lambda: [{"kind": "sched", "project": e.name, "text": f"예약 작업 실행 중: {e.title}"}
+                                       for e in engine.listing() if e.executing])
+
+    def api(handler):
+        @functools.wraps(handler)
+        async def refused(request):
+            try:
+                return await handler(request)
+            except sched.SchedError as exc:
+                raise ctx.ApiError(exc.status, exc.message, exc.code) from None
+            except wiki.WikiError as exc:
+                raise ctx.ApiError(getattr(exc, "status", 400), str(exc), getattr(exc, "code", "bad_request")) from None
+        return ctx.api(refused)
+
+    def found(request):
+        """(name, project, hub, job) of a route with `{jid}`."""
+        name, project, hub = ctx.open_project(request)
+        return name, project, hub, sched.get(project, request.path_params["jid"])
+
+    def view(name, project, job) -> dict:
+        return engine.view(name, project, job)
+
+    def schedule_from_now(project, job) -> None:
+        due = sched_when.next_due(job["when"], sched_when.now()) if job["when"]["every"] != "off" else None
+        sched.update_state(project, job["id"], next_due=due and sched_when.stamp(due), catching=False)
+
+    def kinds() -> list[dict]:
+        ready = [{"id": key, "label": kind.label, "ready": True, "reason": None} for key, kind in sched.KINDS.items()]
+        return ready + [{"id": key, "label": label, "ready": False, "reason": "다음 버전에서 쓸 수 있습니다."}
+                        for key, label in sched.NOT_YET.items() if key not in sched.KINDS]
+
+    @api
+    async def listing(request):
+        name, project, _ = ctx.open_project(request)
+        return {"jobs": [view(name, project, job) for job in sched.jobs(project)[:sched.PAGE]], "note": sched_run.NOTE,
+                "kinds": kinds(), "defaults": {"budget": sched.BUDGET, "target_wiki": sched.TARGET_WIKI,
+                                               "target_chat": sched.TARGET_CHAT},
+                "limits": {"instruction": sched.INSTRUCTION_MOST}}
+
+    def subscriptions(project) -> list[dict]:
+        try:
+            return peer_copy.options(project)
+        except peer_copy.SubError:
+            return []
+
+    def connection_rows(project) -> list[dict]:
+        settings, _ = backends.load_settings()
+        out = []
+        for id_ in connections.enabled_ids(settings):
+            state = connections.status(settings, id_, project=project)
+            ready, reason = state["ready"], state["reason"]
+            if state["app"]:
+                try:
+                    sched_model.check_app(id_)
+                except (sched_model.Refused, sched_model.Limited) as exc:
+                    ready, reason = False, str(exc)
+            out.append({"id": id_, "name": state["name"], "ready": ready, "app": state["app"], "reason": reason})
+        return out
+
+    @api
+    async def options(request):
+        _, project, _ = ctx.open_project(request)
+        names = [s["name"] for s in project.load().get("sources", [])
+                 if isinstance(s, dict) and s.get("name") not in (None, wiki.SOURCE)]
+        return {"sources": [{"name": n, "label": n} for n in names], "wiki_folders": sched_wiki.folders(project),
+                "connections": await ctx.blocking(connection_rows, project), "subs": subscriptions(project)}
+
+    @api
+    async def create(request):
+        name, project, _ = ctx.open_project(request)
+        data = await ctx.body(request)
+        job = sched.add(project, data)
+        schedule_from_now(project, job)
+        return {"job": view(name, project, job)}, 201
+
+    @api
+    async def show(request):
+        name, project, _, job = found(request)
+        return {"job": view(name, project, job),
+                "runs": sched.runs(project, job["id"])[:sched.RUNS_KEPT],
+                "proposals": [summary(project, p) for p in sched.proposals(project, job["id"])[:sched.PAGE]]}
+
+    def summary(project, item) -> dict:
+        return {**{key: item[key] for key in SUMMARY}, "stale": sched_wiki.stale(project, item)}
+
+    @api
+    async def change(request):
+        name, project, _, job = found(request)
+        data = await ctx.body(request)
+        old, new = sched.change(project, job["id"], data)
+        if data.get("enabled") is True:  # also ends 멈춤
+            sched.update_state(project, new["id"], paused=None, blocked=None, fails=0)
+        elif data:
+            sched.update_state(project, new["id"], blocked=None)
+        if old["when"] != new["when"] or data.get("enabled") is True:
+            schedule_from_now(project, new)
+        return {"job": view(name, project, new)}
+
+    @api
+    async def remove(request):
+        name, project, _, job = found(request)
+        await engine.stop(name, job["id"])
+        sched.remove(project, job["id"])
+        return {"ok": True}
+
+    @api
+    async def run_now(request):
+        name, project, _, job = found(request)
+        if (name, job["id"]) in engine.entries:
+            raise ctx.ApiError(409, "이미 실행 중입니다.", "running")
+        try:
+            sched_model.resolve(project, job)
+        except sched_model.Refused as exc:
+            raise ctx.ApiError(409, str(exc), "connection_unavailable") from None
+        except sched_model.Limited as exc:
+            raise ctx.ApiError(409, str(exc), "limit") from None
+        return {"run": engine.start(name, job["id"], "manual")}, 202
+
+    @api
+    async def stop(request):
+        name, _, _, job = found(request)
+        await engine.stop(name, job["id"])
+        return {"ok": True}
+
+    @api
+    async def reclaim(request):
+        _, project, hub, job = found(request)
+        data = await ctx.body(request)
+        async with hub.edit:
+            sched_wiki.reclaim(project, job, data.get("page"))
+        return {"ok": True}
+
+    @api
+    async def show_proposal(request):
+        _, project, _, job = found(request)
+        item = sched.proposal(project, job["id"], request.path_params["pid"])
+        return {**summary(project, item), "before": item["before"], "after": item["after"],
+                "base_sha": item["base_sha"]}
+
+    async def applied(project, hub, job, pid, text=None) -> str:
+        async with hub.edit:
+            return sched_wiki.apply_proposal(project, job, pid, text)
+
+    async def reindex(project, hub) -> None:
+        if catch_up := getattr(ctx, "catch_up_wiki", None):
+            with contextlib.suppress(Exception):
+                await catch_up(project, hub)
+
+    @api
+    async def apply(request):
+        _, project, hub, job = found(request)
+        data = await ctx.body(request)
+        page = await applied(project, hub, job, request.path_params["pid"], data.get("text"))
+        await reindex(project, hub)
+        return {"ok": True, "page": page}
+
+    @api
+    async def discard(request):
+        _, project, _, job = found(request)
+        sched.drop_proposal(project, job["id"], request.path_params["pid"])
+        return {"ok": True}
+
+    @api
+    async def apply_all(request):
+        _, project, hub, job = found(request)
+        done, failed = 0, []
+        for item in sched.proposals(project, job["id"]):
+            try:
+                await applied(project, hub, job, item["id"])
+                done += 1
+            except (sched.SchedError, wiki.WikiError) as exc:
+                failed.append({"id": item["id"], "page": item["page"], "reason": str(exc)})
+        if done:
+            await reindex(project, hub)
+        return {"applied": done, "failed": failed}
+
+    @api
+    async def undo(request):
+        name, project, hub, job = found(request)
+        record = sched.run_of(project, job["id"], request.path_params["rid"])
+        if (name, job["id"]) in engine.entries:
+            raise ctx.ApiError(409, "실행 중에는 되돌릴 수 없습니다.", "running")
+        if record.get("undone") or not record.get("can_undo"):
+            raise ctx.ApiError(409, "되돌릴 것이 없습니다.", "nothing_to_undo")
+        async with hub.edit:
+            result = sched.KINDS[job["kind"]].undo(project, job, record["id"])
+        sched.save_run(project, {**record, "undone": True, "can_undo": False})
+        if result["restored"]:
+            await reindex(project, hub)
+        return result
+
+    @api
+    async def show_settings(request):
+        return sched.settings()
+
+    @api
+    async def put_settings(request):
+        return sched.save_settings(await ctx.body(request))
+
+    @api
+    async def show_subwork(request):
+        return subwork.settings_view()
+
+    @api
+    async def put_subwork(request):
+        try:
+            subwork.save_settings(await ctx.body(request))
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc), "bad_request") from None
+        return subwork.settings_view()
+
+    def item(kind: str, text: str, ref: str) -> dict:
+        return {"kind": kind, "text": text, "tab": "jobs", "ref": ref}
+
+    @api
+    async def attention(request):
+        _, project, _ = ctx.open_project(request)
+        items = [found for hook in ctx.attention_hooks for found in hook()]
+        items += [found for hook in ctx.project_attention_hooks for found in hook(project)]
+        count = len(items)
+        for job in sched.jobs(project):
+            state, jid = sched.state_of(project, job["id"]), job["id"]
+            if waiting := len(sched.proposals(project, jid)):
+                items.append(item("proposals", f"'{job['name']}' 제안 {waiting}개", jid))
+                count += waiting
+            last = state["last_run"]
+            if job["enabled"] and (state["paused"] or state["blocked"]):
+                items.append(item("paused", f"'{job['name']}' 멈춤: {state['paused'] or state['blocked']}", jid))
+                count += 1
+            elif last and last["result"] == "failed":
+                items.append(item("failed", f"'{job['name']}' 마지막 실행이 실패했습니다.", jid))
+                count += 1
+        return {"count": count, "items": items[:sched.PAGE]}
+
+    base, one = ctx.base + "/sched", ctx.base + "/sched/{jid}"
+    return [Route(path, handler, methods=[method]) for method, path, handler in (
+        ("GET", base, listing), ("POST", base, create), ("GET", base + "/options", options),
+        ("GET", one, show), ("PATCH", one, change), ("DELETE", one, remove),
+        ("POST", one + "/run", run_now), ("POST", one + "/stop", stop), ("POST", one + "/reclaim", reclaim),
+        ("POST", one + "/proposals/apply-all", apply_all),
+        ("GET", one + "/proposals/{pid}", show_proposal), ("POST", one + "/proposals/{pid}/apply", apply),
+        ("POST", one + "/proposals/{pid}/discard", discard), ("POST", one + "/runs/{rid}/undo", undo),
+        ("GET", ctx.base + "/agent/attention", attention),
+        ("GET", "/api/sched/settings", show_settings), ("PUT", "/api/sched/settings", put_settings),
+        ("GET", "/api/subwork/settings", show_subwork), ("PUT", "/api/subwork/settings", put_subwork))]

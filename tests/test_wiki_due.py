@@ -13,6 +13,13 @@ API = "/api/projects/shop/wiki"
 TODAY = dt.date.today()
 
 
+@pytest.fixture(autouse=True)
+def today_now():
+    """The date of each test's own start: a run that crosses midnight (a CI runner in UTC) keeps them equal."""
+    global TODAY
+    TODAY = dt.date.today()
+
+
 @pytest.fixture
 def project(tmp_path):
     project = Project(tmp_path / "ws" / "shop")

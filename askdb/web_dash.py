@@ -8,11 +8,13 @@ answer (or a reviewed proposal) on the server.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from pathlib import Path
 
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, autosync, backends, boardfiles, boards, dash_ai, dash_fs, dash_objects, dashboard, slides, wiki, xlsx
+from . import agent, aijobs, apps, autosync, backends, boardfiles, boards, chat_share, dash_ai, dash_fs, dash_objects, dashboard, share, slides, web_share, wiki, wiki_share, xlsx
 
 KINDS = ("dashboard", "folder")
 MOVED = "대시보드를 새 화면으로 옮겼습니다."
@@ -75,6 +77,13 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "sha: 문자열이어야 합니다.")
         return kind, found if isinstance(found, str) else None, path if isinstance(path, str) else None, sha
 
+    async def end_links(project) -> None:
+        """A dashboard that went to the trash loses its links (a snapshot of it is a copy that must not outlive it)."""
+        def alive() -> set:
+            return {e["id"] for e in dash_fs.scan(project)[1] if e["id"]}
+        if await ctx.blocking(lambda: share.drop_dashboards(project, alive())) and (sharing := ctx.app_state.get("sharing")):
+            await sharing.apply()
+
     async def shown(project, hub, found: str, busy: bool = False) -> dict:
         entry = await read(dash_fs.find, project, found)
         return {**await read(dash_fs.page, project, entry), "busy": busy}
@@ -135,7 +144,9 @@ def routes(ctx) -> list:
         kind, found, path, sha = target(data)
         if ctx.boolean(data, "dry", False):
             return await read(dash_fs.delete, project, kind, found, path, sha, True, False)
-        return await gated(hub, dash_fs.delete, project, kind, found, path, sha, False, True)
+        done = await gated(hub, dash_fs.delete, project, kind, found, path, sha, False, True)
+        await end_links(project)
+        return done
 
     @ctx.api
     async def trash(request):
@@ -184,7 +195,7 @@ def routes(ctx) -> list:
             if op.get("op") == "fill":
                 op["_entry"] = await answer(request, op)
         entry = await gated(hub, dash_fs.patch, project, ident(request), sha, ops)
-        return {"sha": entry["sha"], "dashboard": await read(dash_fs.page, project, entry)}
+        return {"sha": entry["sha"], "dashboard": await read(dash_fs.page, project, entry), "made": entry["_made"]}
 
     async def answer(request, data: dict):
         """The stored answer a request names (its SQL is read from here, never from the request)."""
@@ -321,6 +332,7 @@ def routes(ctx) -> list:
         done = await bring_up_to_date(project, hub, found, False, None)
         page = await shown(project, hub, found)
         cards = await read(dash_fs.export_cards, project, page["cards"])
+        items = page["layout"]["items"]
         if not cards:
             raise ctx.ApiError(404, "내보낼 카드가 없습니다.", "not_found")
         if not done and any(c.get("state") == "pending" for c in cards):
@@ -333,10 +345,10 @@ def routes(ctx) -> list:
         else:  # the page: apps run isolated in HTML (?apps=0: left out), a picture of each in a PDF
             try:
                 if kind == "pdf":
-                    content, media = await ctx.blocking(boardfiles.to_pdf, cards, title, (), project), "application/pdf"
+                    content, media = await ctx.blocking(boardfiles.to_pdf, cards, title, (), project, items), "application/pdf"
                 else:
                     apps = request.query_params.get("apps") != "0"
-                    content = (await ctx.blocking(boardfiles.to_html, cards, title, (), project, apps)).encode("utf-8", "replace")
+                    content = (await ctx.blocking(boardfiles.to_html, cards, title, (), project, apps, items)).encode("utf-8", "replace")
                     media = "text/html; charset=utf-8"
             except boardfiles.appshot.NoBrowser:
                 raise ctx.ApiError(409, boardfiles.NO_BROWSER, "no_browser") from None
@@ -345,6 +357,36 @@ def routes(ctx) -> list:
             except boardfiles.wiki_share.ShareError as exc:
                 raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         return ctx.attachment(content, media, f"{boardfiles.safe_name(title)} {boardfiles.now_text()}.{kind}")
+
+    @ctx.api
+    async def share_build(request):
+        """The page of one dashboard as a link's snapshot: the HTML export, kept ten minutes (preview = file = link).
+        Apps run in their isolated frames unless `apps` is false; the response policy is the page's own (`view.header_policy`)."""
+        project, hub, _ = await opened(request)
+        data = await ctx.body(request)
+        found, apps = ident(request), ctx.boolean(data, "apps", True)
+        done = await bring_up_to_date(project, hub, found, False, None)
+        page = await shown(project, hub, found)
+        cards = await read(dash_fs.export_cards, project, page["cards"])
+        if not cards:
+            raise ctx.ApiError(404, "공유할 카드가 없습니다.", "not_found")
+        if not done and any(c.get("state") == "pending" for c in cards):
+            raise ctx.ApiError(409, "동기화나 복원이 끝난 뒤 다시 공유하세요.", "busy")
+        title = page["title"]
+        try:
+            text, view = await ctx.blocking(boardfiles.page, cards, title, (), project, apps)
+        except wiki_share.ShareError as exc:
+            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
+        content = text.encode("utf-8", "replace")
+        if len(content) > chat_share.MAX_FILE:
+            raise ctx.ApiError(413, "대시보드가 너무 커서 공유 파일을 만들 수 없습니다. 카드를 줄이거나 앱을 빼 보세요.", "too_large")
+        counts = view.counts
+        report = {"title": title, "cards": len(cards), "tables": counts["tables"], "pictures": counts["pictures"],
+                  "apps": counts["apps"], "apps_running": counts["apps_running"], "apps_boxed": counts["apps_boxed"],
+                  "apps_on": apps, "bytes": len(content), "large": len(content) > chat_share.LARGE_FILE,
+                  "policy": view.header_policy()}
+        built = wiki_share.Built(content, f"{boardfiles.safe_name(title)}.html", report, page["sha"] or "")
+        return {"build": web_share.keep(hub, built, share.DASH + found), "name": built.name, "report": report}
 
     # --- pictures and app pages ---
 
@@ -385,6 +427,40 @@ def routes(ctx) -> list:
             raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
 
     @ctx.api
+    async def propose_job(request):
+        """The same proposal as a job of `aijobs` (kind "dash"): the dialog closes at once and the proposal waits for
+        its review; several may run at once."""
+        project, hub, _ = await opened(request)
+        data = await ctx.body(request)
+        ask, folder = ctx.string(data, "ask", 2000), ctx.string(data, "folder", 400, optional=True)
+        settings, choice, ai = await ctx.blocking(backends.current)
+        if ctx.testing():
+            raise ctx.ApiError(409, "연결 테스트 중에는 AI에게 시킬 수 없습니다.", "busy")
+        if not ai["ready"]:
+            raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
+        if not dash_ai.clean_text(ask, dash_ai.MAX_ASK):
+            raise ctx.ApiError(400, "무엇을 위한 대시보드인지 적어 주세요.", "bad_request")
+
+        async def work(say):
+            if ctx.slots.locked():
+                say("queued")
+            try:
+                async with ctx.slots:
+                    say("model")
+                    with apps.clicked():  # "AI에게 시키기" is a press of a button
+                        made = await dash_ai.propose(project, choice, ask, folder or "")
+                # on the disk already (dash_ai.store): it comes back after a restart until the person has seen it
+                say.state["stored"] = str(dash_ai.folder(project) / f"{made['proposal']}.json")
+                return made
+            except backends.BackendError as exc:
+                raise ctx.ApiError(502, agent.describe_error(exc), "ai") from None
+            except (wiki.WikiError, boards.BoardError) as exc:
+                raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
+
+        state = aijobs.start(ctx, hub, "dash", work, title=dash_ai.clean_text(ask, 40), ask=ask, folder=folder or "")
+        return {"id": state["id"]}, 202
+
+    @ctx.api
     async def create(request):
         project, hub, _ = await opened(request)
         data = await ctx.body(request)
@@ -400,7 +476,14 @@ def routes(ctx) -> list:
             folder = data.get("folder") if isinstance(data.get("folder"), str) else made.get("folder", "")
             return dash_fs.create(project, folder, title, cards=cards)
 
-        return await gated(hub, build), 201
+        made = await gated(hub, build)
+        # made: the proposal is used, and its job (here or come back after a restart) goes with it
+        stored = str(dash_ai.folder(project) / f"{proposal}.json")
+        for state in [s for s in hub.ai_jobs.values() if s.get("stored") == stored]:
+            aijobs.forget(hub, state["id"])
+        with contextlib.suppress(OSError):
+            Path(stored).unlink()
+        return made, 201
 
     base = ctx.base + "/dash"
     return [
@@ -413,8 +496,9 @@ def routes(ctx) -> list:
         Route(base + "/trash/{tid}", purge_one, methods=["DELETE"]),
         Route(base + "/search", search, methods=["GET"]), Route(base + "/pinned", pinned, methods=["GET"]),
         Route(base + "/assets", upload, methods=["POST"]), Route(base + "/assets/{name}", asset, methods=["GET"]),
-        Route(base + "/ai/propose", propose, methods=["POST"]), Route(base + "/ai/create", create, methods=["POST"]),
+        Route(base + "/ai/propose", propose, methods=["POST"]), Route(base + "/ai/jobs", propose_job, methods=["POST"]), Route(base + "/ai/create", create, methods=["POST"]),
         Route(base + "/b/{bid}/export.{kind}", ctx.api(export), methods=["GET"]),
+        Route(base + "/b/{bid}/share/build", share_build, methods=["POST"]),
         Route(base + "/b/{bid}", show, methods=["GET"]), Route(base + "/b/{bid}", change, methods=["PATCH"]),
         Route(base + "/b/{bid}/cards", pin, methods=["POST"]),
         Route(base + "/b/{bid}/cards/{cid}/move", move_card, methods=["POST"]),

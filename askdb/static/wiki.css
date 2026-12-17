@@ -319,3 +319,29 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wk-fig-bar{display:flex;justify-content:flex-end;margin-top:var(--sp-1)}
 .wk-kpi{display:inline-block;margin:var(--sp-2) 0;padding:var(--sp-3) var(--sp-4);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
 @media print{.wk-app .preview-bar .btn,.wk-fig-bar,.wk-app .preview-code{display:none}}
+
+/* address lines, QR codes and the share modes (설정 › 접속 및 공유 and the share dialogs) */
+.wk-addr{min-width:0;max-width:100%}
+.wk-addr .row{flex-wrap:wrap;align-items:center}
+.qr-box{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start}
+.qr-svg{display:block;width:min(15rem,100%);height:auto;background:#fff;border:1px solid var(--line);border-radius:var(--r-2);shape-rendering:crispEdges}
+.qr-dark{fill:#000}
+.wk-modes fieldset{border:0;margin:0;padding:0;min-width:0}
+.wk-mode-row{align-items:flex-start}
+.wk-tail-facts{list-style:none;margin:0;padding:0}
+.wk-tail-facts code{overflow-wrap:anywhere}
+/* Waveforms (```wave, design-wave §9): the server's picture as an <img>, a transparent layer over it that reads it.
+   Every position is a custom property set by wavediagram.js; the colours are the app's own tokens. */
+.wk-diagram.wv{align-items:stretch}
+.wk-diagram.wv>:not(.wk-diagram-view):not(.md-code):not(pre):not(.codebox){align-self:flex-start}
+.wv-view{position:relative}
+.wv-view img{max-width:none}
+.wv-more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent)}
+.wv-stage{position:relative;width:var(--wv-w);height:var(--wv-h)}
+.wv-layer{position:absolute;inset:0;cursor:crosshair;touch-action:pan-x}
+.wv-cur{position:absolute;left:var(--wv-x);top:var(--wv-y0);height:calc(var(--wv-y1) - var(--wv-y0));width:1px;background:var(--focus,currentColor);pointer-events:none}
+.wv-cur.wv-hover{opacity:.55}
+.wv-cur.wv-b{background:none;border-left:1px dashed var(--focus,currentColor)}
+.wv-read{margin:0;min-height:1.4em;font:var(--f-meta);font-variant-numeric:tabular-nums;color:var(--ink2)}
+.wv-notes{margin:0;padding-left:var(--sp-4)}
+@media print{.wv-layer,.wv-read,.wv-tools,.wv-notes{display:none}.wv-more{-webkit-mask-image:none;mask-image:none}}

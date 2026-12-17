@@ -116,3 +116,25 @@
 .cite-how{display:flex;align-items:flex-start;gap:var(--sp-1);margin:0;font:var(--f-meta);color:var(--ink3)}
 .cite-how .icon{flex:none;margin-top:3px}
 .cite-how p{margin:0}
+/* 예상 시간 (progressbar.js, 0.8.10) */
+#statusbar .eta-wrap{display:contents}
+#statusbar #sb-eta.warn{border-color:var(--warn,#b26b00);color:var(--warn,#b26b00)}
+.eta-live{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.eta-panel{position:fixed;left:var(--sp-3);bottom:calc(var(--sp-8) + var(--sp-3));z-index:40;width:min(420px,calc(100vw - 2*var(--sp-3)));
+  max-height:60vh;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:var(--r-2,8px);padding:var(--sp-3);box-shadow:0 6px 24px rgb(0 0 0/.18)}
+.eta-panel[hidden]{display:none}
+.eta-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--sp-2)}
+.eta-list{list-style:none;margin:0;padding:0;display:grid;gap:var(--sp-3)}
+.eta-row .eta-text{font-variant-numeric:tabular-nums}
+.eta-row .warn{color:var(--warn,#b26b00)}
+table.limits{width:100%;border-collapse:collapse;font-size:13px}
+table.limits th,table.limits td{text-align:left;vertical-align:top;padding:6px 8px;border-bottom:1px solid var(--line)}
+table.limits td input[type=text]{width:6em;min-width:0;display:inline-block;vertical-align:middle}
+table.limits td select{width:auto;min-width:0;display:inline-block;vertical-align:middle}
+table.limits td .check{display:inline-flex;align-items:center;gap:4px;margin-right:6px;white-space:nowrap}
+table.limits td.help{color:var(--ink3)}
+@media (max-width:720px){table.limits thead{display:none}
+  table.limits tr{display:grid;grid-template-columns:1fr;padding:6px 0;border-bottom:1px solid var(--line)}
+  table.limits th,table.limits td{border:0;padding:2px 0}}
+table.limits tr.fixed{color:var(--ink3)}
+@media print{.eta-panel,#statusbar #sb-eta{display:none!important}}

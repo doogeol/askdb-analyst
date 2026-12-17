@@ -1,0 +1,8 @@
+제목: SPI 모드 0, 1바이트 전송
+[SPI]
+CS_n: 10.........1
+SCLK: 0.p{8}0.
+MOSI: x.========x. phase=0.5 | b7, b6, b5, b4, b3, b2, b1, b0
+MISO: z.========z. phase=0.5 | r7, r6, r5, r4, r3, r2, r1, r0
+[/]
+head: tick 0

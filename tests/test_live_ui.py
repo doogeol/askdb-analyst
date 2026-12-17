@@ -203,11 +203,11 @@ def test_search_check_refuses_odd_words_and_addresses(app, open_site):
 
 def test_the_ceiling_in_settings(app):
     shown = app.get("/api/settings/live").json()
-    assert shown["ceiling"] == {"pages": 100, "requests": 200, "seconds": 600, "mb": 100}
-    assert shown["defaults"] == {"pages": 20, "requests": 40, "seconds": 120, "mb": 20}
+    assert shown["ceiling"] == {"pages": None, "requests": None, "seconds": None, "mb": 100}  # 0.8.10: 제한 없음
+    assert shown["defaults"] == {"pages": None, "requests": None, "seconds": None, "mb": 20}
     put = app.request("PUT", "/api/settings/live", json={"ceiling": {"pages": 30, "seconds": 200}},
                       headers={"Origin": "http://127.0.0.1:8765"})
-    assert put.status_code == 200 and put.json()["ceiling"] == {"pages": 30, "requests": 200, "seconds": 200, "mb": 100}
+    assert put.status_code == 200 and put.json()["ceiling"] == {"pages": 30, "requests": None, "seconds": 200, "mb": 100}
     bad = app.request("PUT", "/api/settings/live", json={"ceiling": {"pages": 0}}, headers={"Origin": "http://127.0.0.1:8765"})
     assert bad.status_code == 400
     from askdb import live
@@ -220,7 +220,7 @@ def test_settings_say_whether_js_pages_can_be_read(app, monkeypatch):
 
     monkeypatch.setattr(webrender, "find", lambda fresh=False: None)
     render = app.get("/api/settings/live").json()["render"]
-    assert render["available"] is False and render["page_seconds"] == 20
+    assert render["available"] is False and render["page_seconds"] == 40
     assert "이 PC에서 Edge나 Chrome을 찾지 못해 자바스크립트로 그려진 페이지는 읽을 수 없습니다" in render["message"]
     monkeypatch.setattr(webrender, "find", lambda fresh=False: webrender.Browser("C:/x/msedge.exe", "Microsoft Edge", "140.0"))
     render = app.get("/api/settings/live").json()["render"]

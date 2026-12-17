@@ -3,10 +3,12 @@
 // position, a rename that is being typed, a drag or a running spinner.
 import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
 import { openChatShare } from "./wikishare.js";
-import { openOrganize } from "./explorerai.js";
+import { openOrganize, registerOrganize } from "./explorerai.js";
 import { attach as attachFold } from "./treefold.js";
 import * as keywords from "./keywords.js";
 import * as ao from "./autoorg.js";
+import * as bz from "./busy.js";
+import * as busymodel from "./busymodel.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -24,6 +26,8 @@ const SORTS = [["recent", "최근 순"], ["name", "이름 순"], ["manual", "수
 
 const ui = {
   project: null,
+  busy: new Map(),  // folder id -> {running, waiting, failed} below it, for this drawing
+  marks: new Map(),  // conversation id -> its mark (busymodel.js), for this drawing
   sort: {},  // folder id ("" for the top) -> "name" | "manual"; "recent" is not written
   sel: new Set(),  // ids picked for a bulk action
   anchor: null,  // where a shift-click or shift-arrow range starts
@@ -50,6 +54,7 @@ const ui = {
 
 export function init(given) {
   app = given;
+  registerOrganize(app);   // a proposal that arrives later (or after a reload) opens with it
 }
 
 export function mount(parent) {
@@ -586,11 +591,11 @@ function makeRow(key) {
     kind,
     h("span", { class: "ex-title" }),
     h("span", { class: "ex-count", "aria-hidden": "true", hidden: true }),
-    h("span", { class: "ex-state", "aria-hidden": "true", hidden: true }),
+    h("span", { class: "ex-state", "aria-hidden": "true", hidden: true }, bz.glyph(null), h("span", { class: "ex-word" })),
     h("button", { type: "button", class: "ex-more", tabindex: "-1" }, icon("more")));
   // The parts are looked up once: a long tree draws thousands of rows.
   row.parts = { use: row.querySelector(".ex-kind use"), label: row.querySelector(".ex-title"), counter: row.querySelector(".ex-count"),
-    state: row.querySelector(".ex-state"), more: row.querySelector(".ex-more") };
+    state: row.querySelector(".ex-state"), bz: row.querySelector(".bz"), word: row.querySelector(".ex-word"), more: row.querySelector(".ex-more") };
   rows.set(key, row);
   return row;
 }
@@ -605,25 +610,27 @@ function updateRow(m, key, node, level, position, size) {
   const count = folder ? chatsUnder(m, node.id) : 0;
   const isPicked = ui.sel.has(node.id);
   const name = title(node);
-  const running = folder ? null : app.busyChat(node.id);
+  const mark = folder ? busymodel.folderMark(ui.busy.get(node.id)) : ui.marks.get(node.id) || app.busyOf(node.id);
   const unread = !folder && app.isUnseen(node);  // the server's rule, as on the tabs
   const failed = unread && node.last === "error";
   const stopped = unread && node.last === "stopped";
   const current = !folder && node.id === app.state.cid;
   const selected = ui.sel.size ? isPicked : current;
   const editing = ui.renaming?.key === key ? ui.renaming : null;
-  const queued = running?.phase === "queued";
   // Glyph and word, never a colour alone (design 2.4); the short word is shown, the longer one is the name.
-  const [shape, word, status] = running ? (queued ? ["queue", "대기", "대기 중"] : ["spin", "답변 중", "답변 중"])
-    : failed ? ["fail", "실패", "실패"] : stopped ? ["stop", "중지됨", "중지됨"]
-      : unread ? ["dot", "새 답", "새 답변"] : ["", "", null];
+  // A folder shows the glyph of what is under it (its tip says how many); busy.js draws it.
+  const shape = mark.state === "idle" ? "" : mark.state;
+  const word = folder ? "" : mark.word;
+  const status = !shape ? null : folder ? mark.tip : ({ 대기: "대기 중", "새 답": "새 답변" })[mark.word] || mark.word;
 
   set(row, "aria-level", String(level));
   set(row, "aria-posinset", String(position));
   set(row, "aria-setsize", String(size));
   set(row, "aria-expanded", folder ? String(open_) : null);
+  set(row, "aria-busy", !folder && mark.state === "running" ? "true" : null);
   set(row, "aria-selected", String(selected));
-  const kindWord = folder ? "폴더" : pinnedRow ? "고정됨 대화" : "대화";  // the kind is said, never only coloured (treekinds.css)
+  let kindWord = folder ? "폴더" : pinnedRow ? "고정됨 대화" : "대화";  // the kind is said, never only coloured (treekinds.css)
+  if (node.note && kindWord === "대화") kindWord = "노트 대화";
   set(row, "data-kind", folder ? "folder" : pinnedRow ? "pinned" : "chat");
   set(row, "aria-label", [`${kindWord} ${name}`, folder && `대화 ${count}개`, status].filter(Boolean).join(", "));
   set(row, "draggable", fine && !editing ? "true" : null);  // not on a touch screen: it scrolls and long-presses
@@ -634,7 +641,7 @@ function updateRow(m, key, node, level, position, size) {
   row.classList.toggle("is-picked", isPicked);
   row.classList.toggle("is-open", current);
   row.classList.toggle("is-cut", ui.clip.has(node.id));
-  set(row.parts.use, "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : pinnedRow ? "pin" : "chat"}`);
+  set(row.parts.use, "href", `#i-${folder ? (open_ ? "folder-open" : "folder") : pinnedRow ? "pin" : node.note ? "doc" : "chat"}`);
 
   const label = row.parts.label;
   const marked = ui.show && ui.show.hit.has(node.id) ? ui.query : "";
@@ -656,14 +663,11 @@ function updateRow(m, key, node, level, position, size) {
   if (row.children.length > 6) for (const input of row.querySelectorAll(".ex-rename")) if (input !== editing?.input) input.remove();
 
   const state = row.parts.state;
-  if (state.dataset.shape !== shape) {
-    state.dataset.shape = shape;
-    const glyph = { spin: () => h("span", { class: "ex-spin" }), dot: () => h("span", { class: "ex-dot" }),
-      fail: () => icon("warn", "ex-fail"), queue: () => icon("queue", "ex-queue"), stop: () => icon("stop", "ex-sq") }[shape];
-    fill(state, glyph && h("span", { class: "ex-glyph" }, glyph()), glyph && h("span", { class: "ex-word" }, word));
-    state.hidden = !shape;
-  }
-  set(state, "title", status);
+  bz.setGlyph(row.parts.bz, mark);
+  if (state.dataset.shape !== shape) { state.dataset.shape = shape; state.hidden = !shape; }
+  if (row.parts.word.textContent !== word) row.parts.word.textContent = word;
+  set(state, "title", shape ? mark.tip : null);
+  set(row.parts.bz, "title", shape ? mark.tip : null);
   set(row.parts.more, "aria-label", `${name} 메뉴`);
   return row;
 }
@@ -710,6 +714,12 @@ function hole(folder, level) {
 
 function paintTree(m) {
   fine = FINE.matches;
+  // What is working, waiting or failed under each folder: counted once for the whole drawing.
+  // One pass over the feed (a long tree has thousands of rows: no lookup per row).
+  const parentOf = new Map(m.nodes.map((n) => [n.id, n.parent ?? null]));
+  const feed = app.state.chats || {};
+  ui.marks = busymodel.chatMarks(m.nodes, feed.running, feed.research, Date.now());
+  ui.busy = busymodel.aggregate(parentOf, ui.marks);
   const kept = (n) => !ui.show || ui.show.show.has(n.id);
   const pinned = m.nodes.filter((n) => n.type === "chat" && n.pinned && kept(n)).sort(newest);
   const pins = pinned.map((n, i) => updateRow(m, `p-${n.id}`, n, 1, i + 1, pinned.length));
@@ -1186,6 +1196,7 @@ function build() {
   }).observe(parts.trees, { subtree: true, attributeFilter: ["aria-expanded"] });
 
   parts.trees.addEventListener("keydown", onTreeKey);
+  bz.liveTips(parts.trees, (row) => (row.dataset.kind === "folder" ? null : app.busyOf(row.dataset.id).tip));
   parts.trees.addEventListener("click", onClick);
   parts.trees.addEventListener("focusin", (e) => {
     const row = e.target.closest(".ex-row");

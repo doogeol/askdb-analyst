@@ -2,6 +2,7 @@
 // (describe, review, then write) and the dialog that pins an object of an answer onto a dashboard.
 // The server keeps and runs every SQL; the review dialog only shows what the model proposed.
 import { h, fill, btn, busy, openDialog, toast, num, codeBlock, callout } from "./ui.js";
+import { added, discardJob, jobById, refreshJobs, registerKind, stateOf } from "./aijobs.js";
 
 const EMPTY = "이름을 적어 주세요.";
 const TEMPLATE_WORDS = {
@@ -78,73 +79,128 @@ export function newDashboard(ctx, { folder = "", title = "" } = {}) {
 }
 
 // --- AI에게 시키기 -------------------------------------------------------------------------------
+// The request is sent and the dialog closes at once: the proposal is made in the background (a job of aijobs.js,
+// several at once), and a toast says when it is there. Nothing is made until 만들기 in its review. What was typed in a
+// dialog closed without sending is kept as a draft and comes back when it is opened again.
+
+const SENT = "AI에게 시켰습니다. 기다리는 동안 다른 일을 해도 됩니다. 제안이 오면 알려 드립니다.";
+const drafts = new Map();   // project -> { ask, folder } of a dialog closed without sending
+let host = null;            // the dashboard screen's context, for a proposal that arrives in another menu
+
+export function registerDashAi(ctx) {
+  host = ctx;
+  registerKind("dash", { name: (job) => job.title || "새 대시보드", word: () => "AI 대시보드 쓰는 중", open: (job) => openJob(job) });
+}
 
 export function aiDashboard(ctx, { folder = "", ask = "" } = {}) {
   const { app } = ctx;
   const data = ctx.data();
+  const project = app.state.id;
+  const kept = drafts.get(project);
   const area = uid("ask"), where = uid("where");
   const text = h("textarea", { id: area, rows: "5", maxlength: "2000", autocomplete: "off", autofocus: true,
-    placeholder: "예) 지역별 월 매출 추이와 상위 거래처 표를 한 화면에 보고 싶습니다.", "data-key": "dn-ask" }, ask);
-  const select = h("select", { id: where, "data-key": "dn-ai-where" }, folderOptions(data, folder));
+    placeholder: "예) 지역별 월 매출 추이와 상위 거래처 표를 한 화면에 보고 싶습니다.", "data-key": "dn-ask" }, ask || kept?.ask || "");
+  const select = h("select", { id: where, "data-key": "dn-ai-where" }, folderOptions(data, folder || kept?.folder || ""));
   const go = h("button", { type: "submit", class: "btn primary", "data-key": "dn-propose" }, "제안 받기");
-  let stage = "ask";
-  let proposal = null;
+  let sent = false;
   const dialog = openDialog({
     title: "AI에게 시키기",
-    body: [h("p", { class: "help" }, "무엇을 보려는 대시보드인지 적으세요. 제안을 확인한 뒤에만 만듭니다."),
+    body: [h("p", { class: "help" }, "무엇을 보려는 대시보드인지 적으세요. 제안을 확인한 뒤에만 만듭니다. 기다리는 동안 다른 일을 해도 됩니다."),
       field("원하는 것", text, area), field("위치", select, where)],
     footer: [btn("취소", () => dialog.close()), go],
+    onClose: () => {
+      if (!sent && text.value.trim()) drafts.set(project, { ask: text.value, folder: select.value });
+    },
     onSubmit: () => {
-      if (stage === "ask") propose(); else create();
+      const wanted = text.value.trim();
+      if (!wanted) { dialog.setError(new Error("원하는 것을 적어 주세요.")); text.focus(); return; }
+      busy(go, async () => {
+        dialog.setError(null);
+        const reply = await app.api(dash(app, "/ai/jobs"), "POST", { ask: wanted, folder: select.value });
+        sent = true;
+        drafts.delete(project);
+        added(project, { id: reply.id, kind: "dash", title: wanted.slice(0, 40), ask: wanted, folder: select.value });
+        dialog.close();
+        toast(SENT);
+      }).catch((error) => dialog.setError(error));
     },
   });
-  const foot = dialog.form.querySelector("footer");
-  const heading = dialog.form.querySelector("h2");
+  return dialog;
+}
 
-  function propose() {
-    if (!text.value.trim()) { dialog.setError(new Error("원하는 것을 적어 주세요.")); text.focus(); return; }
-    busy(go, async () => {
-      dialog.setError(null);
-      proposal = await app.api(dash(app, "/ai/propose"), "POST", { ask: text.value.trim(), folder: select.value });
-      review(select.value);
-    }).catch((error) => dialog.setError(error));
+async function openJob(job) {
+  const ctx = host;
+  if (!ctx) { toast("대시보드 화면을 열 수 없습니다."); return; }
+  const { app } = ctx;
+  if (app.state.id !== job.project || app.state.view !== "dash") {
+    app.go("dash", job.project);
+    for (let n = 0; n < 200 && !(app.state.id === job.project && app.state.project); n++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
+  await refreshJobs(job.project);
+  const now = jobById(job.id);
+  if (!now) { toast("이미 처리했거나 없는 AI 제안입니다."); return; }
+  const state = stateOf(now);
+  if (state === "running") { toast("AI가 대시보드를 제안하는 중입니다. 끝나면 알려 드립니다."); return; }
+  if (state === "failed") {
+    const dialog = openDialog({ title: "AI에게 시키기",
+      body: callout("warn", h("p", { class: "message" }, now.error || "제안을 받지 못했습니다.")),
+      footer: [btn("지우기", () => { dialog.close(); discardJob(now); }),
+        btn("다시 시키기", () => { dialog.close(); discardJob(now); aiDashboard(ctx, { folder: now.folder || "", ask: now.ask || "" }); },
+          { kind: "primary" })] });
+    return;
+  }
+  if (!ctx.data()) await ctx.reload();
+  review(ctx, now);
+}
 
-  function review(target) {
-    stage = "review";
-    heading.textContent = "제안 확인";
-    const titleId = uid("name");
-    const name = h("input", { type: "text", id: titleId, maxlength: "120", autocomplete: "off", value: proposal.title || "",
-      "data-key": "dn-name" });
-    const rows = (proposal.cards || []).map((card) => {
-      const box = h("input", { type: "checkbox", checked: true, "aria-label": `${card.title || KIND_WORD[card.kind] || "카드"} 넣기`,
-        "data-key": `dn-keep ${card.index}` });
-      const cardTitle = card.kind === "query" ? h("input", { type: "text", maxlength: "80", autocomplete: "off",
-        value: card.title || "", "aria-label": "카드 이름", "data-key": `dn-ct ${card.index}` }) : null;
-      const row = h("li", { class: "dt-prop" },
-        h("div", { class: "dt-prophead" }, box,
-          h("span", { class: "chip" }, KIND_WORD[card.kind] || "카드"),
-          card.view && h("span", { class: "chip" }, VIEW_WORD[card.view] || card.view),
-          card.kind === "slot" && h("span", { class: "chip" }, VIEW_WORD[card.want] || card.want || "")),
-        cardTitle,
-        card.kind === "text" && h("p", { class: "dt-proptext" }, card.text || ""),
-        card.kind === "slot" && h("p", { class: "help" }, card.hint || ""),
-        card.why && h("p", { class: "help" }, card.why),
-        card.sql && h("details", { class: "dt-sql" }, h("summary", null, "SQL 보기"), codeBlock(card.sql, { lang: "sql" })));
-      return { card, box, cardTitle, row };
-    });
-    const dropped = proposal.dropped || [];
-    fill(dialog.body, field("대시보드 이름", name, titleId),
+// The proposal of a finished job: nothing has run yet. 만들기 makes the dashboard in the folder chosen here (the one
+// asked for, when it is still there: a folder renamed or removed meanwhile is not made again under its old name).
+function review(ctx, job) {
+  const { app } = ctx;
+  const proposal = job.result;
+  const data = ctx.data();
+  const still = (data?.folders || []).some((f) => f.path === job.folder);
+  const titleId = uid("name"), whereId = uid("where");
+  const name = h("input", { type: "text", id: titleId, maxlength: "120", autocomplete: "off", value: proposal.title || "",
+    "data-key": "dn-name" });
+  const select = h("select", { id: whereId, "data-key": "dn-ai-where" }, folderOptions(data, still ? job.folder : ""));
+  const rows = (proposal.cards || []).map((card) => {
+    const box = h("input", { type: "checkbox", checked: true, "aria-label": `${card.title || KIND_WORD[card.kind] || "카드"} 넣기`,
+      "data-key": `dn-keep ${card.index}` });
+    const cardTitle = card.kind === "query" ? h("input", { type: "text", maxlength: "80", autocomplete: "off",
+      value: card.title || "", "aria-label": "카드 이름", "data-key": `dn-ct ${card.index}` }) : null;
+    const row = h("li", { class: "dt-prop" },
+      h("div", { class: "dt-prophead" }, box,
+        h("span", { class: "chip" }, KIND_WORD[card.kind] || "카드"),
+        card.view && h("span", { class: "chip" }, VIEW_WORD[card.view] || card.view),
+        card.kind === "slot" && h("span", { class: "chip" }, VIEW_WORD[card.want] || card.want || "")),
+      cardTitle,
+      card.kind === "text" && h("p", { class: "dt-proptext" }, card.text || ""),
+      card.kind === "slot" && h("p", { class: "help" }, card.hint || ""),
+      card.why && h("p", { class: "help" }, card.why),
+      card.sql && h("details", { class: "dt-sql" }, h("summary", null, "SQL 보기"), codeBlock(card.sql, { lang: "sql" })));
+    return { card, box, cardTitle, row };
+  });
+  const dropped = proposal.dropped || [];
+  const make = h("button", { type: "submit", class: "btn primary", "data-key": "dn-create" }, "만들기");
+  const dialog = openDialog({
+    title: "제안 확인",
+    wide: true,
+    body: [h("p", { class: "help" }, `요청: ${job.ask || ""}`), field("대시보드 이름", name, titleId), field("위치", select, whereId),
+      job.folder && !still && h("p", { class: "help", role: "status" }, `요청한 폴더 ‘${job.folder}’가 그 사이 없어져 맨 위로 골라 두었습니다.`),
       h("ul", { class: "dt-props", "aria-label": "제안한 카드" }, rows.map((r) => r.row)),
       !rows.length && h("p", { class: "help" }, "넣을 수 있는 카드가 없습니다."),
       dropped.length > 0 && callout("warn", h("ul", null, dropped.map((line) => h("li", null, String(line)))),
         { head: "빼 둔 것" }),
-      h("p", { class: "help" }, "아직 아무것도 실행되지 않았습니다. 만들면 고른 카드가 읽기 전용으로 조회됩니다."));
-    const make = h("button", { type: "submit", class: "btn primary", "data-key": "dn-create" }, "만들기");
-    fill(foot, btn("다시 쓰기", () => back(), { attrs: { "data-key": "dn-back" } }),
-      btn("취소", () => dialog.close()), make);
-    go.disabled = false;
-    create = () => {
+      h("p", { class: "help" }, "아직 아무것도 실행되지 않았습니다. 만들면 고른 카드가 읽기 전용으로 조회됩니다.")],
+    // 닫기 keeps the proposal (the indicator opens it again); 버리기 throws it away
+    footer: [btn("버리기", () => { dialog.close(); discardJob(job); }, { attrs: { "data-key": "dn-drop" } }),
+      btn("다시 쓰기", () => { dialog.close(); discardJob(job); aiDashboard(ctx, { folder: select.value, ask: job.ask || "" }); },
+        { attrs: { "data-key": "dn-back" } }),
+      btn("닫기", () => dialog.close()), make],
+    onSubmit: () => {
       const kept = rows.filter((r) => r.box.checked);
       if (!name.value.trim()) { dialog.setError(new Error(EMPTY)); name.focus(); return; }
       busy(make, async () => {
@@ -152,28 +208,17 @@ export function aiDashboard(ctx, { folder = "", ask = "" } = {}) {
         const titles = {};
         for (const r of kept) if (r.cardTitle?.value.trim()) titles[r.card.index] = r.cardTitle.value.trim();
         const made = await app.api(dash(app, "/ai/create"), "POST", { proposal: proposal.proposal,
-          keep: kept.map((r) => r.card.index), titles, title: name.value.trim(), folder: target });
+          keep: kept.map((r) => r.card.index), titles, title: name.value.trim(), folder: select.value });
         dialog.close();
+        discardJob(job);
         await ctx.reload();
         ctx.open(made.id);
         toast("대시보드를 만들었습니다");
         changed();
       }).catch((error) => dialog.setError(error));
-    };
-    (rows[0]?.box || name).focus();
-  }
-
-  function back() {
-    stage = "ask";
-    heading.textContent = "AI에게 시키기";
-    fill(dialog.body, h("p", { class: "help" }, "무엇을 보려는 대시보드인지 적으세요. 제안을 확인한 뒤에만 만듭니다."),
-      field("원하는 것", text, area), field("위치", select, where));
-    fill(foot, btn("취소", () => dialog.close()), go);
-    text.focus();
-  }
-
-  let create = () => {};
-  return dialog;
+    },
+  });
+  (rows[0]?.box || name).focus();
 }
 
 // --- 대시보드에 고정 (from an answer) -------------------------------------------------------------
@@ -268,7 +313,7 @@ async function put(app, id, what, title, view) {
     await app.api(dash(app, `/b/${id}/cards`), "POST", { chat: what.cid, entry: what.entry.id, view, title });
     return (await app.api(dash(app, `/b/${id}`))).cards.length;
   }
-  const op = what.kind === "diagram" ? { op: "diagram", source: what.source, lang: what.lang === "mermaid" ? "mermaid" : "diagram",
+  const op = what.kind === "diagram" ? { op: "diagram", source: what.source, lang: what.lang === "mermaid" || what.lang === "wave" ? what.lang : "diagram",
     ...(title ? { title } : {}) } : { op: "text", text: what.text };
   // The sha the page saw: asked just now; a change made at the same moment elsewhere is asked for once more.
   for (let attempt = 0; ; attempt += 1) {

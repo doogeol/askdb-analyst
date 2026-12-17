@@ -30,6 +30,7 @@ class Drawn:
     svg: str
     width: int
     height: int
+    qa: dict = field(default_factory=dict)   # the layout_qa record of the picture (design section 1)
 
 
 # --- text ---------------------------------------------------------------------------------------
@@ -277,8 +278,178 @@ def layers_of(nodes: dict, edges: list) -> list[tuple[str, str, int]]:
     return down
 
 
-def arrange(nodes: dict, down: list):
-    """Order the layers (with stand-ins for long edges) and give every one a place across."""
+def rewrap(nodes: dict, most: int) -> None:
+    """A layer with more than `most` boxes is split into rows of `most`: the later chunks go to new layers
+    inserted below it, and every later layer moves down by what was inserted (edges keep pointing downward, long
+    ones get their stand-ins in `arrange`)."""
+    by_layer: dict[int, list] = {}
+    for key, node in nodes.items():
+        by_layer.setdefault(node.layer, []).append(key)
+    shift = 0
+    for layer in sorted(by_layer):
+        keys = by_layer[layer]
+        chunks = [keys[i:i + most] for i in range(0, len(keys), most)]
+        for c, chunk in enumerate(chunks):
+            for key in chunk:
+                nodes[key].layer = layer + shift + c
+        shift += len(chunks) - 1
+
+
+def _inversions(pairs: list) -> int:
+    """Crossings between two layers: pairs (position above, position below) of every edge between them."""
+    pairs = sorted(pairs)
+    tree: dict[int, int] = {}
+    size = max((p[1] for p in pairs), default=0) + 2
+    tree = [0] * (size + 1)
+    seen = 0
+    total = 0
+    for _, low in pairs:
+        i, below = low + 1, 0
+        while i > 0:
+            below += tree[i]
+            i -= i & -i
+        total += seen - below
+        i = low + 1
+        while i <= size:
+            tree[i] += 1
+            i += i & -i
+        seen += 1
+    return total
+
+
+def _crossings(layers: list, up: dict) -> int:
+    total = 0
+    for i in range(1, len(layers)):
+        place = {key: at for at, key in enumerate(layers[i - 1])}
+        pairs = [(place[o], at) for at, key in enumerate(layers[i]) for o in up[key] if o in place]
+        total += _inversions(pairs)
+    return total
+
+
+def _pair_cross(u: str, v: str, place_up: dict, place_down: dict, up: dict, below: dict) -> int:
+    """Crossings between the edges of u and of v (u left of v) towards the layers above and below."""
+    total = 0
+    for near, place in ((up, place_up), (below, place_down)):
+        a = [place[o] for o in near[u] if o in place]
+        b = [place[o] for o in near[v] if o in place]
+        total += sum(1 for x in a for y in b if x > y)
+    return total
+
+
+def _order_layers(layers: list, every: dict, up: dict, below: dict, plan) -> None:
+    """Barycentre (then median) sweeps that keep the best order seen, boxes with no neighbour keep their
+    slot, then adjacent swaps while they remove crossings."""
+    best = [list(layer) for layer in layers]
+    best_cross = _crossings(layers, up)
+    for sweep in range(plan.sweeps):
+        if not best_cross:
+            break
+        downward = sweep % 2 == 0
+        near = up if downward else below
+        use_median = plan.median and sweep >= 4
+        for i in range(1, len(layers)) if downward else range(len(layers) - 2, -1, -1):
+            beside = layers[i - 1 if downward else i + 1]
+            place = {key: at for at, key in enumerate(beside)}
+            mean = {}
+            for at, key in enumerate(layers[i]):
+                found = sorted(place[other] for other in near[key] if other in place)
+                if not found:
+                    mean[key] = None
+                elif use_median:
+                    mid = len(found) // 2
+                    mean[key] = found[mid] if len(found) % 2 else (found[mid - 1] + found[mid]) / 2
+                else:
+                    mean[key] = sum(found) / len(found)
+            if any(every[k].group is not None for k in layers[i]):   # groups stay together (as in the plain sweep)
+                filled = {k: (mean[k] if mean[k] is not None else at) for at, k in enumerate(layers[i])}
+                grouped: dict = {}
+                for key in layers[i]:
+                    grouped.setdefault(every[key].group, []).append(filled[key])
+                layers[i].sort(key=lambda k: (sum(grouped[every[k].group]) / len(grouped[every[k].group])
+                                              if every[k].group is not None else filled[k],
+                                              -1 if every[k].group is None else every[k].group, filled[k]))
+            else:
+                slots = [at for at, k in enumerate(layers[i]) if mean[k] is not None]
+                moved = sorted((k for k in layers[i] if mean[k] is not None),
+                               key=lambda k: (mean[k], layers[i].index(k)))
+                for at, k in zip(slots, moved):
+                    layers[i][at] = k
+        cross = _crossings(layers, up)
+        if cross < best_cross:
+            best, best_cross = [list(layer) for layer in layers], cross
+    layers[:] = best
+    # transpose: swap neighbours while that removes crossings
+    for _ in range(24):
+        gained = False
+        for i, layer in enumerate(layers):
+            if any(every[k].group is not None for k in layer):
+                continue
+            place_up = {k: at for at, k in enumerate(layers[i - 1])} if i else {}
+            place_down = {k: at for at, k in enumerate(layers[i + 1])} if i + 1 < len(layers) else {}
+            for at in range(len(layer) - 1):
+                u, v = layer[at], layer[at + 1]
+                if _pair_cross(v, u, place_up, place_down, up, below) < _pair_cross(u, v, place_up, place_down, up, below):
+                    layer[at], layer[at + 1] = v, u
+                    gained = True
+        if not gained:
+            break
+
+
+def _resolve(wanted: list, gaps: list, weight: list) -> list:
+    """Positions nearest to `wanted` (least squares) that keep every neighbour at least its gap apart (pool
+    adjacent violators on the positions minus the gaps' running sum)."""
+    offset = [0.0]
+    for g in gaps:
+        offset.append(offset[-1] + g)
+    blocks: list = []   # [sum of weight*target, weight, count]
+    for k, want in enumerate(wanted):
+        blocks.append([weight[k] * (want - offset[k]), weight[k], 1])
+        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+            top = blocks.pop()
+            blocks[-1][0] += top[0]
+            blocks[-1][1] += top[1]
+            blocks[-1][2] += top[2]
+    out: list = []
+    for total, w, count in blocks:
+        out += [total / w] * count
+    return [y + o for y, o in zip(out, offset)]
+
+
+def _centre(every: dict, layers: list, up: dict, below: dict) -> None:
+    """x of every box: packed left to right, then two rounds of pulling each layer towards its neighbours
+    above (down pass) and below (up pass); a parent ends centred over its children."""
+    def gap(a: str, b: str) -> float:
+        return every[a].w / 2 + every[b].w / 2 + 32 + getattr(every[a], "pad_r", 0) + getattr(every[b], "pad_l", 0)
+
+    for layer in layers:
+        x = 0.0
+        for at, key in enumerate(layer):
+            if at:
+                x += gap(layer[at - 1], key)
+            every[key].x = x
+    weight = {key: (3.0 if node.shape == "dummy" else 1.0) for key, node in every.items()}
+
+    def pull(i: int, near: dict) -> None:
+        layer = layers[i]
+        wanted, strength = [], []
+        for key in layer:
+            found = [every[o].x for o in near[key]]
+            wanted.append(sum(found) / len(found) if found else every[key].x)
+            strength.append(weight[key] * (1.0 if found else 0.1))   # a box with nothing to follow gives way
+        placed = _resolve(wanted, [gap(a, b) for a, b in zip(layer, layer[1:])], strength)
+        for key, x in zip(layer, placed):
+            every[key].x = x
+
+    for _ in range(2):
+        for i in range(1, len(layers)):
+            pull(i, up)
+        for i in range(len(layers) - 2, -1, -1):
+            pull(i, below)
+
+
+def arrange(nodes: dict, down: list, plan=None):
+    """Order the layers (with stand-ins for long edges) and give every one a place across. `plan`
+    (layout_qa.Plan) asks for more sweeps, medians, centred parents; None or the default plan is the original."""
     every = dict(nodes)
     chains: dict[int, list[str]] = {}
     up: dict[str, list] = {key: [] for key in every}
@@ -303,7 +474,10 @@ def arrange(nodes: dict, down: list):
     layers: list[list[str]] = [[] for _ in range(max(node.layer for node in every.values()) + 1)]
     for key, node in every.items():
         layers[node.layer].append(key)
-    for sweep in range(4):
+    better = plan is not None and (plan.sweeps != 4 or plan.median or plan.centre)
+    if better:
+        _order_layers(layers, every, up, below, plan)
+    for sweep in range(0 if better else 4):
         downward = sweep % 2 == 0
         near = up if downward else below
         for i in range(1, len(layers)) if downward else range(len(layers) - 2, -1, -1):
@@ -319,6 +493,9 @@ def arrange(nodes: dict, down: list):
             layers[i].sort(key=lambda k: (sum(grouped[every[k].group]) / len(grouped[every[k].group])
                                           if every[k].group is not None else mean[k],
                                           -1 if every[k].group is None else every[k].group, mean[k]))
+    if plan is not None and plan.centre:
+        _centre(every, layers, up, below)
+        return every, layers, chains
     for i, layer in enumerate(layers):
         wanted = []
         for key in layer:
@@ -480,14 +657,14 @@ def lines_of(source: str) -> list[tuple[int, str]]:
     return lines
 
 
-def render(source: str, theme: str = "light") -> Drawn:
+def render(source: str, theme: str = "light", view: int = 680) -> Drawn:
     """The drawing of `source` for the app (an <img> of the theme's colours on the app's paper), or
-    DiagramError with the line and why in Korean."""
+    DiagramError with the line and why in Korean. `view`: the width it will be shown in (layout_qa.VIEWS)."""
     from . import diagram_svg   # it reads with the functions above
 
     theme = theme if theme in ("light", "dark") else "light"
-    picture = diagram_svg.render("mermaid", source, theme, diagram_svg.APP_PAPER[theme])
-    return Drawn(picture.svg, picture.width, picture.height)
+    picture = diagram_svg.render("mermaid", source, theme, diagram_svg.APP_PAPER[theme], view=view)
+    return Drawn(picture.svg, picture.width, picture.height, picture.qa)
 
 
 # --- a diagram asked for in a conversation ------------------------------------------------------

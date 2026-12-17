@@ -49,19 +49,12 @@
 .ex .ex-rename[aria-invalid=true]{border-color:var(--crit);outline-color:var(--crit)}
 /* State: a glyph and a word (2.4); the colour only reinforces. */
 .ex-state{flex:none;display:flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
-.ex-glyph{display:grid;place-items:center;width:14px;height:14px}
-.ex-glyph .icon{width:14px;height:14px;stroke-width:2}
 .ex-word{white-space:nowrap}
-.ex-spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--accent);border-right-color:transparent;animation:ex-spin .8s linear infinite}
-@keyframes ex-spin{to{rotate:360deg}}
-.ex-dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
-.ex-state .ex-fail{color:var(--crit)}
-.ex-state .ex-queue{color:var(--info)}
-.ex-state .ex-sq{width:10px;height:10px;fill:currentColor;color:var(--ink2)}
-.ex-state[data-shape=dot] .ex-word{color:var(--accent-ink);font-weight:700}
-.ex-state[data-shape=fail] .ex-word{color:var(--crit)}
-.ex-state[data-shape=queue] .ex-word{color:var(--info)}
-.ex-state[data-shape=spin] .ex-word{color:var(--accent-ink)}
+.ex-word:empty{display:none}
+.ex-state[data-shape=waiting] .ex-word{color:var(--accent-ink);font-weight:700}
+.ex-state[data-shape=failed] .ex-word{color:var(--crit)}
+.ex-state[data-shape=queued] .ex-word{color:var(--info)}
+.ex-state[data-shape=running] .ex-word{color:var(--accent-ink)}
 .ex-row[aria-selected=true] .ex-state .ex-word{color:inherit}
 /* The ⋯ button keeps its room, so nothing moves under the pointer. */
 .ex .ex-more{flex:none;display:flex;align-items:center;justify-content:center;width:var(--ctl-sm);height:var(--ctl-sm);min-height:0;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink2);cursor:pointer;opacity:0;transition:opacity var(--t-1) var(--ease)}
@@ -157,4 +150,4 @@ input.org-name[aria-invalid=true]{border-color:var(--crit)}
 :root[data-mode=app] .org-to{max-width:100%;width:100%}
 
 @media (prefers-reduced-motion:reduce){.ex-chev .icon{transition:none}}
-@media (forced-colors:active){.ex-row.is-picked{outline:2px solid Highlight;outline-offset:-2px}.ex-row.ex-drop-before,.ex-row.ex-drop-after{outline:2px solid Highlight;outline-offset:-2px}.ex-dot{forced-color-adjust:none;background:CanvasText}.ex-state .ex-sq{color:CanvasText}.ex-row[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}}
+@media (forced-colors:active){.ex-row.is-picked{outline:2px solid Highlight;outline-offset:-2px}.ex-row.ex-drop-before,.ex-row.ex-drop-after{outline:2px solid Highlight;outline-offset:-2px}.ex-row[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}}

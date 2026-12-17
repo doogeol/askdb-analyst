@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import anthropic
 import pytest
 
-from askdb import agent, backends, chats, textmode, web, wiki, wiki_chat, wiki_fs, wiki_limits
+from askdb import agent, backends, chats, peer_copy, peer_shares, textmode, web, wiki, wiki_chat, wiki_fs, wiki_limits
 from askdb.config import Project
 from conftest import Streams
 from test_web import (CHATS, answered, ask, client, copied, gate, new_chat, post, question, scripted, show,  # noqa: F401
@@ -372,3 +372,17 @@ def test_a_wiki_call_that_hit_the_length_limit_is_refused(monkeypatch, tmp_path,
     monkeypatch.setattr(backends, "key_of", lambda *args: "k")
     with pytest.raises(backends.BackendError, match=backends.CUT):
         asyncio.run(backends.complete(backends.Choice("opencode", None, "saved"), "a\nb", tmp_path))
+
+
+def test_a_note_from_an_answer_that_used_a_subscription_keeps_the_mark(copied, gate, monkeypatch):
+    """§8.2: subscribed excerpts in the question (내 검색에 포함) do not flow on into a share through the chat."""
+    project = Project(copied / "shop")
+    hit = {"sub": "s0", "peer": "f" * 16, "from": "옆자리 PC › 제품", "title": "모델", "text": "내용"}
+    monkeypatch.setattr(peer_copy, "search", lambda project, question: [hit])
+    with client(copied) as c:
+        cid, _, url = propose(c, monkeypatch, [NOTE])
+        assert post(c, url, {"items": [{"n": 1}]}).json()["made"][0]["path"] == "업무_규칙/환불_처리.md"
+    text = (project.wiki / "업무_규칙" / "환불_처리.md").read_text(encoding="utf-8")
+    assert wiki.split_front(text)[0]["from_peer"] == ["f" * 16]
+    assert peer_shares.note_bytes(project, "업무_규칙/환불_처리.md", False) is None
+    assert wiki_chat.from_peer([{"id": "a", "from_peer": ["x"]}, {"id": "b"}, {"id": "c", "from_peer": ["y"]}], "b") == ["x"]

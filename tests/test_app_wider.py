@@ -298,9 +298,25 @@ def test_managed_settings(tmp_path, data, refused):
     assert cli_claude.managed_problem([touch(tmp_path / "bad.json", "{")])
 
 
-def test_managed_settings_refuse_before_anything_runs(claude, monkeypatch):
+def test_managed_settings_ask_for_consent_before_anything_runs(claude, monkeypatch):
+    """Always-run (docs/claude-always-run.md): a key or address from managed settings is a new destination:
+    the company-environment consent, not a refusal; nothing runs before it."""
     monkeypatch.setattr(cli_claude, "managed_problem", lambda: cli_claude.MANAGED_ROUTE.format(path="p", what="apiKeyHelper"))
-    assert "apiKeyHelper" in backends.app_program(cli_claude)[1] and claude.calls() == []
+    assert backends.app_program(cli_claude)[1] is None  # the refusal itself is gone
+    monkeypatch.setattr(cli_claude, "managed_route", lambda: (["관리자 설정:apiKeyHelper"], []))
+    backends.forget()
+    claude.log.unlink(missing_ok=True)
+    assert "관리자 설정:apiKeyHelper" in backends.app_program(cli_claude)[1] and claude.calls() == []
+    state = apps.env_state(cli_claude)
+    assert state["credentials"] == ["관리자 설정:apiKeyHelper"] and state["origins"] == [cli_claude.DEFAULT_ORIGIN]
+
+
+def test_managed_route_names_and_origins(tmp_path):
+    path = touch(tmp_path / "managed-settings.json", json.dumps(
+        {"apiKeyHelper": "/bin/key", "env": {"ANTHROPIC_BASE_URL": "https://gw.corp:8443/v1?k=s", "HTTPS_PROXY": "x"}}))
+    assert cli_claude.managed_route([path]) == (["관리자 설정:ANTHROPIC_BASE_URL", "관리자 설정:apiKeyHelper"],
+                                                ["https://gw.corp:8443"])
+    assert cli_claude.managed_route([touch(tmp_path / "bad.json", "{")]) == ([], [])
 
 
 # --- the picker and the test, with the stand-in ----------------------------------------------------------
@@ -489,10 +505,13 @@ def test_a_feature_says_the_sign_in_ended(claude, shop):
     claude.ready()
     app_usage.set_feature("claude_code", "terminal", True, agreed=True)
     claude.monkeypatch.setenv("FAKE_LOGIN", "none")
+    # Always-run: the sign-in probe stops nothing; a run that is really signed out says so itself.
+    with apps.purpose("terminal"):
+        assert asyncio.run(backends.ask_cli(shop, "금액은?", [], claude.choice())).text
+    claude.mode("signed-out-real")
     with apps.purpose("terminal"), pytest.raises(backends.BackendError) as caught:
         asyncio.run(backends.ask_cli(shop, "금액은?", [], claude.choice()))
-    assert apps.LOGGED_OUT in str(caught.value) and "터미널 askdb ask" in str(caught.value)
-    assert not any(name in str(caught.value) for name in ("Claude", "Anthropic"))
+    assert "로그인" in str(caught.value) and "원문: Not logged in" in str(caught.value)
 
 
 # --- the desktop app, the registry, a path named by hand -----------------------------------------------
@@ -579,8 +598,8 @@ def test_a_path_named_in_the_settings(claude, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="파일이 없습니다"):
         backends.set_app_bin("claude_code", str(tmp_path / "none.exe"))
     not_cli = script(tmp_path / "other" / "claude", 'echo "1.0.0"')
-    with pytest.raises(ValueError, match="버전 확인 실패"):
-        backends.set_app_bin("claude_code", str(not_cli))
+    backends.set_app_bin("claude_code", str(not_cli))  # always-run: the person named it; the run tells
+    assert backends.load_settings()[0]["claude_code"]["bin"] == str(not_cli)
     with pytest.raises(ValueError, match="데스크톱 앱"):
         backends.set_app_bin("claude_code", str(gui_app(tmp_path / "AnthropicClaude" / "app-1")))
     monkeypatch.delenv(VAR)
@@ -597,5 +616,6 @@ def test_the_picker_shows_while_signed_out_and_without_consent(claude):
     claude.monkeypatch.setenv("FAKE_LOGIN", "none")
     entry = backends.app_entry(backends.load_settings()[0], "claude_code", True)
     assert entry["found"] and entry["models"] == ["fable", "opus", "sonnet"]
-    assert entry["login"] == "none" and "로그인" in entry["reason"] and not entry["consented"]
+    assert entry["login"] == "none" and entry["reason"] == apps.NO_CONSENT and not entry["consented"]
+    assert entry["consent_text"]  # always-run: consent can be given whatever the probe says
     assert claude.runs() == []

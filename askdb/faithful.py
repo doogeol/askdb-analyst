@@ -34,6 +34,7 @@ still start a navigation of its own frame, and a browser may resolve a name befo
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import html
 import json
@@ -42,7 +43,7 @@ import re
 import secrets
 from html.parser import HTMLParser
 
-from . import codecolor, diagram_svg, htmlapp, look, md
+from . import codecolor, diagram_svg, htmlapp, layout_qa, look, md, schedule_svg
 
 MAX_PICTURE = 5_000_000  # bytes of one embedded picture
 MAX_POINTS = 500  # of one chart series
@@ -202,7 +203,10 @@ def _chart_table(labels: list[str], series: list[dict]) -> str:
     rows = "".join("<tr><th>" + _e(x) + "</th>" + "".join(f'<td class="r">{_e(number_text(s["values"][n]))}</td>'
                                                             for s in series) + "</tr>"
                    for n, x in enumerate(labels[:200]))
-    return f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
+    wide = layout_qa.table_scan(["", *(str(s["name"]) for s in series)],
+                                [[x, *(number_text(s["values"][n]) for s in series)] for n, x in enumerate(labels[:200])])
+    return (f'<div class="scroll{" wide" if wide["wide"] else ""}"><table><thead><tr>{head}</tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
 
 
 def _axes(kind: str, labels: list[str], series: list[dict], spec: dict, label: str) -> str:
@@ -484,10 +488,12 @@ class View:
         self.apps, self.shots, self.mask = apps, shots, mask
         self.nonce = secrets.token_urlsafe(18)
         self.handlers: set[str] = set()
-        self.counts = dict.fromkeys(("tables", "charts", "diagrams", "diagrams_failed", "svgs", "svgs_failed",
+        self.counts = dict.fromkeys(("tables", "charts", "diagrams", "diagrams_failed", "diagrams_fixed", "diagrams_unfixed",
+                                     "svgs", "svgs_failed",
                                      "pictures", "kpis", "code", "apps", "apps_running", "apps_shot", "apps_boxed",
-                                     "apps_data"), 0)
+                                     "apps_data", "schedules", "schedules_table"), 0)
         self._svgs = 0
+        self.today = dt.date.today()  # the export's date: a schedule's 오늘 line is this day's (the one clock read)
 
     # policy ---------------------------------------------------------------------------------------------
 
@@ -533,22 +539,37 @@ class View:
         rows = [r for r in (rows or []) if isinstance(r, (list, tuple))]
         shown = rows[:limit]
         self.counts["tables"] += 1
-        head = "".join(f'<th scope="col">{_e(c)}</th>' for c in columns)
-        body = []
+        grid = []   # what each cell says, once masked: the text the static checker reads
         for row in shown:
             cells = []
             for n in range(len(columns)):
                 value = row[n] if n < len(row) else None
                 if n < len(secret) and secret[n] and value is not None:
-                    cells.append(f"<td>{_e(hidden)}</td>")
+                    cells.append(hidden)
                 elif _num(value):
-                    cells.append(f'<td class="r">{_e(number_text(value))}</td>')
+                    cells.append(number_text(value))
                 else:
-                    text = "" if value is None else " ".join(str(value).split())[:300]
-                    cells.append(f"<td>{_e(self.mask(text))}</td>")
+                    cells.append("" if value is None else self.mask(" ".join(str(value).split())[:300]))
+            grid.append(cells)
+        found = layout_qa.table_scan(columns, grid)
+        wordy = {n: ' class="any"' for n in found["tokens"]}
+        head = "".join(f'<th scope="col"{wordy.get(n, "")}>{_e(c)}</th>' for n, c in enumerate(columns))
+        body = []
+        for row, texts in zip(shown, grid):
+            cells = []
+            for n in range(len(columns)):
+                value = row[n] if n < len(row) else None
+                text = layout_qa.bind_arrows(texts[n])
+                if n < len(secret) and secret[n] and value is not None:
+                    cells.append(f"<td>{_e(text)}</td>")
+                elif _num(value):
+                    cells.append(f'<td class="r">{_e(text)}</td>')
+                else:
+                    cells.append(f"<td{wordy.get(n, '')}>{_e(text)}</td>")
             body.append("<tr>" + "".join(cells) + "</tr>")
         keep = " fx-keep" if len(shown) <= 25 else ""
-        out = (f'<div class="scroll fx-table{keep}"><table><thead><tr>{head}</tr></thead>'
+        wide = " wide" if found["wide"] else ""
+        out = (f'<div class="scroll fx-table{keep}{wide}"><table><thead><tr>{head}</tr></thead>'
                f'<tbody>{"".join(body)}</tbody></table></div>')
         more = len(rows) - len(shown)
         if more > 0:
@@ -565,8 +586,14 @@ class View:
 
     def diagram(self, lang: str, source: str) -> str:
         number = self.counts["diagrams"] + self.counts["diagrams_failed"] + 1
-        figure, drawn = diagram_svg.figure_html(lang, self.mask(source), number)
+        figure, drawn, qa = diagram_svg.figure_parts(lang, self.mask(source), number)
         self.counts["diagrams" if drawn else "diagrams_failed"] += 1
+        diagram_svg.tally_qa(self.counts, qa)
+        return figure
+
+    def schedule(self, lang: str, source: str) -> str:
+        figure, drawn = schedule_svg.figure_html(lang, self.mask(source), self.today)
+        self.counts["schedules" if drawn else "schedules_table"] += 1
         return figure
 
     def svg(self, source: str) -> str:
@@ -649,6 +676,8 @@ class View:
             return None
         if lang in diagram_svg.LANGS:
             return self.diagram(lang, text)
+        if lang in schedule_svg.LANGS:
+            return self.schedule(lang, text)
         if htmlapp.is_page(lang, text):
             return self.app(text, data=apps_data)
         if lang == "svg" and (svg_ok is None or svg_ok()):
@@ -680,13 +709,15 @@ def _page_title(page: str) -> str:
 TAGS = frozenset({"figure", "figcaption", "details", "summary", "iframe", "svg", "g", "rect", "circle", "path", "line",
                   "text", "title", "desc", "defs", "ellipse", "polyline", "polygon", "tspan", "lineargradient",
                   "radialgradient", "stop", "clippath", "mask", "pattern", "marker", "symbol", "use", "img"})
-CLASSES = frozenset({"fx-chart", "fx-chart-title", "fx-chart-box", "fx-chart-svg", "fx-legend", "fx-key", "fx-more",
+CLASSES = frozenset({"any", "scroll wide", "scroll fx-table wide", "scroll fx-table fx-keep wide",
+                     "fx-chart", "fx-chart-title", "fx-chart-box", "fx-chart-svg", "fx-legend", "fx-key", "fx-more",
                      "fx-code", "fx-box", "fx-svg", "fx-user-svg", "fx-pic", "fx-kpi", "fx-kpi-label", "fx-app",
                      "fx-app fx-shot", "fx-app-bar", "fx-app-name", "fx-app-note", "fx-app-say", "fx-app-data",
                      "fx-frame", "scroll fx-table", "scroll fx-table fx-keep", "fc-grid", "fc-tick", "fc-axis",
                      "fc-total", "fc-value",
                      *(f"fx-sw fc-s{n}" for n in range(1, SERIES + 1)),
                      *(f"fc-{k} fc-s{n}" for k in ("bar", "dot", "line", "area", "slice", "ring") for n in range(1, SERIES + 1))})
+CLASSES |= schedule_svg.CLASSES  # a drawn 칸반 보드 / 타임라인 (the checkers take their classes from here)
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 _PATH = re.compile(r"[MLAZ0-9 .\-]+")
 
@@ -767,11 +798,13 @@ def css(title: str = "", date: str = "") -> str:
 .fx-frame{display:block;width:100%;height:360px;border:0;background:#fff}
 .fx-app>.fx-code{margin:0;padding:.3rem .8rem .5rem;border-top:1px solid var(--line)}
 .fx-shot img{display:block;width:100%;height:auto}.fx-shot figcaption{padding:.3rem .8rem;font-size:.85rem;color:var(--soft)}
-.fx-table th[scope]{white-space:nowrap}
+.fx-table th[scope]{white-space:normal;word-break:keep-all}
+.any{overflow-wrap:anywhere;min-width:12ch}
+.wide::after{content:"옆으로 밀어 더 보기";display:block;position:sticky;left:0;font-size:.85rem;color:var(--soft)}
 @media print{
   .fx-chart,.fx-svg,.fx-pic,.fx-kpi,.fx-app,.fx-box,.fx-keep,.dg-fig,.callout,pre{break-inside:avoid}
   thead{display:table-header-group}tr{break-inside:avoid}
   .fx-more,.fx-code,.dg-src,.dg-tools{display:none}
-  .fx-frame{display:none}
+  .fx-frame{display:none}.wide::after{display:none}
 }
-""" + margins)
+""" + schedule_svg.page_css() + margins)

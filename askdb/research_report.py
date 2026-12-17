@@ -96,6 +96,32 @@ SUMMARY = """askdb 딥리서치의 요약 단계입니다. 아래 [본문]을 �
 {close}
 """ + TOOL_LINE
 
+SECTION_CHECK = """askdb 딥리서치의 절 점검 단계입니다. 보고서의 한 절 "{title}" 을 쓴 [글]이 [근거]와 맞는지 봅니다.
+
+규칙
+- problems: [S#] 인용이 [근거]의 내용과 맞지 않는 곳, 서로 어긋나는 주장, 이 절에서 다룰 것 중 빠진 것. 한 줄씩 쓴다.
+- more: 빠진 것을 채우려면 자료를 더 조사해야 할 때만, 무엇을 조사할지 한 문장씩 많아야 2개.
+- 고칠 것이 없으면 둘 다 빈 목록.
+- {guard}
+- 답은 JSON 하나로만 쓴다: {{"problems": ["..."], "more": ["..."]}}
+
+[이 절에서 다룰 것]
+{focus}
+
+[글]
+{open}
+{draft}
+{close}
+
+[근거]
+{open}
+{evidence}
+{close}
+""" + TOOL_LINE
+
+REVISE = ("\n[점검에서 나온 문제] 먼저 쓴 글에서 아래 문제가 나왔습니다. 문제를 고쳐 이 절 전체를 다시 쓰세요. "
+          "근거에 없는 내용은 쓰지 않습니다.\n{open}\n{problems}\n{close}\n")
+
 CONTINUE = ("\n[끊긴 글] 앞의 답이 길이 한도에서 끊겼습니다. 아래는 끊긴 글의 마지막 부분입니다.\n"
             "처음부터 다시 쓰지 말고, 마지막 문장부터 이어서 끝까지 쓰세요.\n{tail}\n")
 
@@ -208,6 +234,23 @@ def section_prompt(question: str, section: dict, findings: dict[str, dict], sour
     else:
         evidence = fit(evidence_lines(chosen, 60), left)
     return fill(SECTION, findings=text, evidence=evidence, **base)
+
+
+def review_prompt(section: dict, draft: str, findings: dict[str, dict], sources: dict[str, dict], budget: int) -> str:
+    """The prompt that checks one written section against the evidence, within `budget`."""
+    mine = relevant(section, findings)
+    ids = list(dict.fromkeys([sid for m in CITATION.finditer(draft) for sid in re.findall(r"S\d+", m[1])]
+                             + [sid for f in mine.values() for item in f.get("findings") or []
+                                for sid in item.get("sources") or []]))
+    base = dict(title=section["title"], focus=section["focus"])
+    text = guard(draft)[:room(SECTION_CHECK, budget, draft="", evidence="", **base) // 2]
+    left = room(SECTION_CHECK, budget, draft=text, evidence="", **base)
+    return fill(SECTION_CHECK, draft=text, evidence=fit(evidence_lines([sources[s] for s in ids if s in sources], 300),
+                                                        left), **base)
+
+
+def revise_block(problems: list[str]) -> str:
+    return fill(REVISE, problems="\n".join(f"- {guard(p)}" for p in problems))
 
 
 # --- confidence -------------------------------------------------------------------------------

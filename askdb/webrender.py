@@ -41,7 +41,23 @@ from urllib.parse import urlsplit, urlunsplit
 from . import __version__, osdep, website
 
 ENV = "ASKDB_BROWSER_BIN"
-PAGE_TIME = 20.0  # seconds: the hard limit of one page, browser start included
+PAGE_TIME = 40.0  # seconds: the limit of one page, browser start included, by default (설정 '웹 페이지 하나 읽기')
+
+
+def late_page() -> str:
+    from . import waits
+
+    return "시간 초과: 페이지의 스크립트가 제한 시간 안에 끝나지 않습니다. " + waits.message("web_page", page_time())
+
+
+def page_time() -> float:
+    """The person's '웹 페이지 하나 읽기' (제한 없음: a week); `PAGE_TIME` while it is the default."""
+    from . import waits
+
+    value = waits.get("web_page")
+    if value == waits.DEFAULTS["web_page"]:
+        return PAGE_TIME
+    return float(value or waits.MOST)
 START_TIME = 10.0  # seconds for the browser to answer at all
 DUMP_GRACE = 2.0  # seconds a `--dump-dom` browser has to close its output once the whole DOM came
 WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 5000, 1000, 20000  # ms the page may take to settle after loading
@@ -1046,7 +1062,8 @@ def render(url: str, network: str, hosts=(), wait_ms: int = WAIT_DEFAULT, *, fra
     browser = browser or find()
     if browser is None:
         raise RenderError(NO_BROWSER)
-    limit = PAGE_TIME if seconds is None else max(min(float(seconds), PAGE_TIME), 1.0)
+    most = page_time()
+    limit = most if seconds is None else max(min(float(seconds), most), 1.0)
     wait_ms = min(max(int(wait_ms), WAIT_MIN), WAIT_MAX, int(limit * 1000))
     deadline = time.monotonic() + limit
     the_plan = plan(url, network, hosts)
@@ -1107,7 +1124,7 @@ def _cdp(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: flo
         try:
             result = session.open(url, wait_ms)
         except TimeoutError:
-            raise RenderError("시간 초과: 페이지의 스크립트가 제한 시간 안에 끝나지 않습니다") from None
+            raise RenderError(late_page()) from None
         except Gone:
             raise RenderError(f"{browser.label} 이 도중에 끝났습니다") from None
         with contextlib.suppress(Exception):
@@ -1147,7 +1164,7 @@ def _dump(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: fl
                 break
             done.wait(min(0.1, max(deadline - time.monotonic(), 0.0)))
         if not (done.is_set() or whole.is_set()):
-            raise RenderError("시간 초과: 페이지의 스크립트가 제한 시간 안에 끝나지 않습니다")
+            raise RenderError(late_page())
         why = "" if out.strip() else run.why()
     finally:
         run.close()

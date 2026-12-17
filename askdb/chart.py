@@ -9,7 +9,7 @@ import uuid
 from importlib import resources
 from pathlib import Path
 
-from . import codecolor, diagram_svg, keywords, look, md, visuals
+from . import codecolor, diagram_svg, keywords, look, md, schedule_svg, visuals
 from .config import Project
 
 # The report page. Its colours are look.css's (look.page_css: the reader's system on screen, light on
@@ -163,7 +163,7 @@ def write_report(project: Project, question: str, answer) -> Path:
         "__TABLE__": table_html(answer.result),
         "__SQL__": codecolor.render("sql", answer.sql),
         "__CODECSS__": codecolor.CSS + keywords.CSS,  # the answer's keyword marks, light and print colours
-        "__DIAGRAMCSS__": diagram_svg.page_css(),
+        "__DIAGRAMCSS__": diagram_svg.page_css() + schedule_svg.page_css(),
         "__SPEC__": spec_json,
         **assets(),
     }

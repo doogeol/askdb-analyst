@@ -2,47 +2,86 @@
 // them; the person reviews it here (renames folders, unticks or moves conversations) and nothing moves until
 // 적용 is pressed. The model reads titles and first questions only (the server builds that, at most 200).
 import { h, icon, btn, busy, toast, openDialog } from "./ui.js";
+import { added, discardJob, jobById, refreshJobs, registerKind, stateOf } from "./aijobs.js";
 
 const MAX_NAME = 40;
 
-// `how` replaces what is different for another kind of item (the wiki's notes): { noun, intro, propose(),
-// apply(plan), undo(done), count(done) }. The default is the conversations of the explorer.
-export function openOrganize(app, how = {}) {
-  const base = app.base();
-  how = {
+const SENT = "AI에게 정리 제안을 시켰습니다. 기다리는 동안 다른 일을 해도 됩니다. 정리 중에 새로 만든 항목은 이번 정리에서 제외됩니다.";
+const hows = new Map();   // target ("organize:chats", "organize:wiki") -> how its proposal is reviewed and applied
+
+const defaults = (app) => {
+  return {
     noun: "대화",
+    target: "organize:chats",
+    view: "ask",
     intro: "연결된 모델에 대화의 제목과 첫 질문만 보냅니다(최근 200개까지). 답변과 결과 데이터는 보내지 않습니다.",
-    propose: () => app.api(`${base}/chats/organize`, "POST", {}),
-    apply: (plan) => app.mutateChats(() => app.api(`${base}/chats/organize/apply`, "POST", { folders: plan })),
-    undo: (done) => undo(app, base, done),
+    start: () => app.api(`${app.base()}/chats/organize`, "POST", { background: true }),
+    apply: (plan) => app.mutateChats(() => app.api(`${app.base()}/chats/organize/apply`, "POST", { folders: plan })),
+    undo: (done) => undo(app, app.base(), done),
     count: (done) => Object.keys(done.moved).length,
-    ...how,
   };
+};
+
+// A screen says how the proposals of its tree are reviewed: a proposal that arrives after a reload or in another
+// menu is opened with it. The jobs themselves are aijobs.js's (kind "organize").
+export function registerOrganize(app, how = {}) {
+  const full = { ...defaults(app), ...how };
+  hows.set(full.target, full);
+  registerKind("organize", { name: (job) => job.title || "AI 정리", open: (job) => openProposal(app, job) });
+  return full;
+}
+
+async function openProposal(app, job) {
+  const how = hows.get(job.target);
+  if (!how) { toast("이 정리 제안은 이 화면에서 열 수 없습니다."); return; }
+  if (app.state.id !== job.project) {
+    app.go(how.view, job.project);
+    for (let n = 0; n < 200 && app.state.id !== job.project; n++) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await refreshJobs(job.project);
+  const now = jobById(job.id);
+  if (!now) { toast("이미 처리했거나 없는 정리 제안입니다."); return; }
+  const state = stateOf(now);
+  if (state === "running") { toast("AI가 정리를 제안하는 중입니다. 끝나면 알려 드립니다."); return; }
+  if (state === "failed") {
+    const dialog = openDialog({ title: "AI로 정리하기",
+      body: h("p", { class: "message", role: "alert" }, now.error || "제안을 받지 못했습니다."),
+      footer: [btn("지우기", () => { dialog.close(); discardJob(now); }), btn("닫기", () => dialog.close(), { kind: "primary" })] });
+    return;
+  }
+  review(app, how, now.result, now);
+}
+
+// `how` replaces what is different for another kind of item (the wiki's notes): { noun, intro, target, view, start(),
+// apply(plan), undo(done), count(done), entry?(item) }. The default is the conversations of the explorer. 제안 받기 sends the
+// request and closes at once: the proposal is made in the background (aijobs.js), and nothing moves until 적용.
+export function openOrganize(app, how = {}) {
+  how = registerOrganize(app, how);
   const project = app.state.id;
-  let closed = false;
   const ask = h("button", { type: "submit", class: "btn primary" }, "제안 받기");
   const dialog = openDialog({
     title: "AI로 정리하기",
     body: [
       h("p", null, how.intro),
-      h("p", null, `모델은 폴더와 옮길 ${how.noun}를 제안만 합니다. 다음 화면에서 고친 뒤 ‘적용’을 눌러야 ${how.noun}가 옮겨지고, 적용한 직후에는 되돌릴 수 있습니다.`),
+      h("p", null, `모델은 폴더와 옮길 ${how.noun}를 제안만 합니다. 제안이 오면 알려 드리고, 고친 뒤 ‘적용’을 눌러야 ${how.noun}가 옮겨집니다. 적용한 직후에는 되돌릴 수 있습니다.`),
+      h("p", { class: "help" }, `기다리는 동안 다른 일을 해도 됩니다. 제안을 받은 뒤에 만들거나 열어 둔 ${how.noun}는 옮기지 않습니다.`),
     ],
     footer: [btn("취소", () => dialog.close()), ask],
-    onClose: () => { closed = true; },
     onSubmit: () => {
-      busy(ask, () => how.propose()).then((proposal) => {
-        if (closed || project !== app.state.id) return;
-        review(app, how, proposal);
+      busy(ask, () => how.start()).then((reply) => {
+        added(project, { id: reply.id, kind: "organize", target: how.target, title: how.noun === "노트" ? "위키 노트 정리" : "대화 정리" });
+        dialog.close();
+        toast(SENT, { ms: 6000 });
       }, dialog.setError);
     },
   });
 }
 
-function review(app, how, proposal) {
+function review(app, how, proposal, job = null) {
   if (!proposal.folders.length) {
     const dialog = openDialog({ title: "AI로 정리하기",
       body: h("p", null, `모델이 옮길 만한 묶음을 찾지 못했습니다. ${how.noun}가 더 쌓인 뒤 다시 해 보세요.`),
-      footer: [btn("닫기", () => dialog.close(), { kind: "primary" })] });
+      footer: [btn("닫기", () => { dialog.close(); if (job) discardJob(job); }, { kind: "primary" })] });
     return;
   }
   const groups = proposal.folders.map((g) => ({ existing: g.existing, name: g.name, input: null }));
@@ -103,11 +142,12 @@ function review(app, how, proposal) {
     wide: true,
     body: [h("p", { class: "org-lead" }, `아래는 제안일 뿐 아직 아무것도 옮기지 않았습니다. 폴더 이름을 고치고, 옮기지 않을 ${how.noun}는 체크를 끄고, 다른 폴더로 보낼 ${how.noun}는 오른쪽에서 고르세요.`),
       note, list],
-    footer: [btn("취소", () => dialog.close()), ok],
+    // 닫기 keeps the proposal (the indicator opens it again); 버리기 throws it away
+    footer: [job && btn("버리기", () => { dialog.close(); discardJob(job); }), btn("닫기", () => dialog.close()), ok],
     onSubmit: () => {
       const plan = [];
       for (const [at, group] of groups.entries()) {
-        const chats = items.filter((i) => i.on && i.group === at).map((i) => i.id);
+        const chats = items.filter((i) => i.on && i.group === at).map((i) => (how.entry ? how.entry(i) : i.id));
         if (!chats.length) continue;
         const name = group.existing ? group.name : group.input.value.trim();
         if (!group.existing && (!name || [...name].length > MAX_NAME)) {
@@ -120,6 +160,7 @@ function review(app, how, proposal) {
       }
       busy(ok, () => how.apply(plan)).then((done) => {
         dialog.close();
+        if (job) discardJob(job);
         toast(`${how.noun} ${how.count(done)}개를 정리했습니다.`, { ms: 9000, action: { label: "되돌리기", onclick: () => how.undo(done) } });
       }, dialog.setError);
     },

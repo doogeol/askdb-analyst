@@ -137,7 +137,7 @@ def test_the_budget_refuses_after_n_calls_but_report_still_works(project, trace)
 
 
 def test_the_default_limit_and_the_web_tool_counts(project, trace):
-    assert MAX_TOOL_CALLS == 20
+    assert MAX_TOOL_CALLS is None  # 0.8.10: none unless --budget
     server = build_server(project, trace, live=[], budget=1)
     assert "read_web" in {t.name for t in asyncio.run(server.list_tools())}
     call(server, "run_sql", {"sql": "SELECT 1"})

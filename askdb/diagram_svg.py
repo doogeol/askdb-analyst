@@ -20,18 +20,21 @@ raw text as the picture.
 from __future__ import annotations
 
 import base64
+import copy
+import functools
 import html
 import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
 
-from . import diagram, look as lk, svg as svgcheck
+from . import diagram, layout_qa as lq, look as lk, svg as svgcheck, wave_base
 from .diagram import DiagramError
+from .layout_qa import P0, Plan
 
-LANGS = frozenset({"diagram", "mermaid"})
+LANGS = frozenset({"diagram", "mermaid", "wave"})
 KINDS = {"flow": "흐름도", "box": "구조도", "sequence": "시퀀스 다이어그램", "state": "상태 다이어그램",
-         "er": "관계도", "timeline": "타임라인"}
+         "er": "관계도", "timeline": "타임라인", "wave": "파형"}
 
 # --- the spec of static/boxdiagram.js ------------------------------------------------------------------
 
@@ -199,7 +202,10 @@ def parse_spec(source: str) -> dict:
 
 def spec_direction(spec: dict, layers: list[dict] | None = None) -> str:
     """boxdiagram.js directionOf: "LR" for a long, narrow flow without groups (more than four layers, none
-    wider than two boxes), "TB" otherwise."""
+    wider than two boxes), "TB" otherwise. A spec made by a program may say its own (slides' parts of a big
+    drawing: "direction")."""
+    if spec.get("direction") in ("LR", "TB"):
+        return spec["direction"]
     if spec["groups"]:
         return "TB"
     layers = spec_layers(spec) if layers is None else layers
@@ -316,7 +322,7 @@ LOOKS: dict[str, dict] = {
     "leg": _type("legend", "soft"),
     "fail": {**_type("sub", "soft"), "size": _TEXT["name"]["size"]},
 }
-CLASSES = frozenset({"dg-svg", "dg-n", "dg-e", "dg-key", *(f"dg-{name}" for name in LOOKS)})
+CLASSES = frozenset({"dg-svg", "dg-n", "dg-e", "dg-key", *(f"dg-{name}" for name in LOOKS)}) | wave_base.CLASSES
 FAMILIES = {"sans": SANS, "mono": MONO, "serif": SERIF}
 
 
@@ -362,13 +368,15 @@ PAGE_CSS = (".dg-fig{margin:0 0 1em}.dg-scroll{overflow-x:auto;padding:.2em 0}"
             ".dg-src pre{margin:.4em 0 0}.dg-tools{margin:.2em 0 0;font-size:.85rem}"
             ".dg-fail{border:1px dashed var(--line,#b4b9c4);border-radius:6px;padding:.6rem .8rem;margin:0 0 1em}"
             ".dg-fail p{margin:0 0 .4em}"
+            ".dg-qa{margin:.3em 0 0;font-size:.85rem;color:var(--soft,var(--ink2,#5a6580))}"
+            ".dg-src ul{margin:.3em 0 0;padding-left:1.2em;font-size:.85rem}"
             "@media print{.dg-tools,.dg-fig .dg-src{display:none}.dg-scroll{overflow:visible}.dg-fig svg{max-width:100%}"
             ".dg-fig,.dg-fail{break-inside:avoid}}")
 
 
 def page_css() -> str:
     """What a page with diagrams in it adds to its style sheet."""
-    return css("auto", page=True) + PAGE_CSS
+    return css("auto", page=True) + wave_base.rules() + PAGE_CSS
 
 
 # --- text ---------------------------------------------------------------------------------------------
@@ -434,13 +442,20 @@ class Scene:
     ("path", points, look) (an open polyline, corners rounded) · ("line", x1, y1, x2, y2, look) ·
     ("text", x, y, words, look, anchor) · ("shape", "can"|"fold", x, y, w, h, look) (a cylinder, a note with a
     folded corner) · ("tip", words) (the full words of a shortened box: a <title> in its group) ·
-    ("g", "n"|"e"|"key") · ("/g",)"""
+    ("g", "n"|"e"|"key") · ("/g",)
+
+    `model`: the same drawing by meaning, for a writer that draws native shapes (slides.py): "nodes" {key:
+    {shape, x, y, w, h (top-left box), look, name_lines, note_lines, fields, label, role}}, "edges" [{a, b,
+    points, look, end, start, label}], "groups" [{name, x, y, w, h, look}], "labels" [{edge, x, y, w, h, rows,
+    look}], "legend" [(what, name, words)]; sequences: layout_sequence's geometry under "sequence"."""
     kind: str
     title: str = ""
     desc: str = ""
     items: list = field(default_factory=list)
     nodes: int = 0
     edges: int = 0
+    model: dict = field(default_factory=dict)
+    qa: lq.Model | None = None   # what was drawn, for layout_qa.check (never reaches to_svg)
 
     def rect(self, x, y, w, h, look, rx=0.0):
         self.items.append(("rect", x, y, w, h, rx, look))
@@ -486,6 +501,8 @@ class Scene:
 
 
 def bounds(scene: Scene) -> tuple[float, float, float, float]:
+    if hasattr(scene, "bounds"):
+        return scene.bounds()
     xs, ys = [], []
     for item in scene.items:
         kind = item[0]
@@ -516,6 +533,19 @@ def bounds(scene: Scene) -> tuple[float, float, float, float]:
     if not xs:
         return 0.0, 0.0, 1.0, 1.0
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def text_rect(item: tuple) -> tuple:
+    """(x0, y0, x1, y1, size_px, words) of a ("text", ...) item, measured as `bounds` does."""
+    _, x, y, words, look, anchor = item
+    w = _look_width(words, look)
+    left = x - w / 2 if anchor == "middle" else x - w if anchor == "end" else x
+    size = LOOKS[look]["size"]
+    return (left, y - size, left + w, y + size * .35, size, words)
+
+
+def _texts_since(scene: Scene, start: int) -> list:
+    return [text_rect(item) for item in scene.items[start:] if item[0] == "text"]
 
 
 def _rounded(points: list, radius: float = 8) -> str:
@@ -549,16 +579,23 @@ def _shape_svg(name: str, x: float, y: float, w: float, h: float, look: str) -> 
     return f'<polygon class="dg-{look}" points="{page}"/><polygon class="dg-{look}" points="{flap}"/>'
 
 
-def to_svg(scene: Scene, theme: str = "auto", paper: str | None = None, page: bool = False) -> tuple[str, int, int]:
-    """(svg, width, height). `page`: the classes only, for a page that holds `page_css()`; otherwise
-    the rules travel inside the picture (its own <style>) with a paper background."""
+def _extent(scene: Scene) -> tuple[float, float, int, int]:
+    """(left, top, width, height) of the picture: the bounds of what is drawn, a title row, and the padding."""
     left, top, right, bottom = bounds(scene)
     head = 0
     if scene.title:
         head = 40
         right = max(right, left + _look_width(scene.title, "title"))
     left, top = left - PAD, top - PAD - head
-    width, height = math.ceil(right + PAD - left), math.ceil(bottom + PAD - top)
+    return left, top, math.ceil(right + PAD - left), math.ceil(bottom + PAD - top)
+
+
+def to_svg(scene: Scene, theme: str = "auto", paper: str | None = None, page: bool = False) -> tuple[str, int, int]:
+    """(svg, width, height). `page`: the classes only, for a page that holds `page_css()`; otherwise
+    the rules travel inside the picture (its own <style>) with a paper background."""
+    if hasattr(scene, "svg"):
+        return scene.svg(theme, paper, page)
+    left, top, width, height = _extent(scene)
     esc = diagram.esc
     name = scene.title or KINDS.get(scene.kind, "다이어그램")
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" class="dg-svg" width="{width}" height="{height}" '
@@ -623,7 +660,8 @@ def _back(point: tuple, toward: tuple, by: float) -> tuple:
 
 
 def connector(scene: Scene, points: list, look: str = "ln", end: str = "head", start: str = "none") -> None:
-    """A routed line; the stroke stops under each head so it never pokes through the tip."""
+    """A routed line; the stroke stops under each head so it never pokes through the tip. Returns the
+    polygons of the end head and the start head (None where there is none), for the layout record."""
     heads = {"ln": "hd", "ln-dash": "hd", "ln-dot": "hd", "ln-thick": "hd-thick", "ln-acc": "hd-acc"}
     drawn = list(points)
     if end == "head":
@@ -631,8 +669,10 @@ def connector(scene: Scene, points: list, look: str = "ln", end: str = "head", s
     if start == "head":
         drawn[0] = _back(points[0], points[1], 6)
     scene.path(drawn, look)
+    made = [None, None]
     if end == "head":
         head(scene, points[-1], points[-2], heads.get(look, "hd"))
+        made[0] = scene.items[-1][1]
     elif end == "open":   # an open head (Mermaid's async `-)`): two strokes, no fill
         tip, came = points[-1], points[-2]
         dx, dy = tip[0] - came[0], tip[1] - came[1]
@@ -648,6 +688,8 @@ def connector(scene: Scene, points: list, look: str = "ln", end: str = "head", s
         scene.line(x - 4, y + 4, x + 4, y - 4, "x")
     if start == "head":
         head(scene, points[0], points[1], heads.get(look, "hd"))
+        made[1] = scene.items[-1][1]
+    return made
 
 
 def _simplify(points: list) -> list:
@@ -673,6 +715,8 @@ class Labels:
         self.placed: list = []
         self.routes = routes or {}
         self.own = None
+        self.found: list = []   # {edge, x, y, w, h, rows, look} of each placed label, for the model
+        self.relabel = False   # plan.relabel: every segment, both sides, slid along it, then rings around it
 
     def _free(self, r) -> bool:
         for b in self.boxes:
@@ -697,6 +741,8 @@ class Labels:
         segments = list(zip(points, points[1:]))
         middle = (len(segments) - 1) / 2
         order = sorted(range(len(segments)), key=lambda i: (i if near_start else abs(i - middle), i))
+        if self.relabel:
+            return self._place_free(scene, segments, order, rows, look, step, w, h)
         tried = []
         for i in order:
             (ax, ay), (bx, by) = segments[i]
@@ -719,8 +765,52 @@ class Labels:
                     return self._put(scene, r, rows, look, step)
         self._put(scene, (x, y, x + w, y + h), rows, look, step)
 
+    def _place_free(self, scene, segments, order, rows, look, step, w, h):
+        """Every segment of the line, both sides, slid along it; then rings around the longest one. Never on a box."""
+        def slides(lo: float, hi: float, size: float) -> list:
+            centre = (lo + hi) / 2 - size / 2
+            if hi - lo < size:
+                return [centre]
+            room = (hi - lo - size) / 2
+            out = [centre]
+            for k in range(1, int(room // 8) + 1):
+                out += [centre - 8 * k, centre + 8 * k]
+            return out
+
+        for need_room in (True, False):
+            for i in order:
+                (ax, ay), (bx, by) = segments[i]
+                length = math.hypot(bx - ax, by - ay)
+                if abs(ay - by) < .5:
+                    if need_room and length < w + 12:
+                        continue
+                    for x in slides(min(ax, bx), max(ax, bx), w):
+                        for y in (ay - 6 - h, ay + 6):
+                            if self._free((x, y, x + w, y + h)):
+                                return self._put(scene, (x, y, x + w, y + h), rows, look, step)
+                elif abs(ax - bx) < .5:
+                    if need_room and length < h + 12:
+                        continue
+                    for y in slides(min(ay, by), max(ay, by), h):
+                        for x in (ax + 6, ax - 6 - w):
+                            if self._free((x, y, x + w, y + h)):
+                                return self._put(scene, (x, y, x + w, y + h), rows, look, step)
+        (ax, ay), (bx, by) = max(segments, key=lambda s: math.hypot(s[1][0] - s[0][0], s[1][1] - s[0][1]))
+        cx, cy = (ax + bx) / 2, (ay + by) / 2
+        for d in range(8, 160, 8):
+            for ox, oy in ((0, -d), (0, d), (-d, 0), (d, 0), (-d, -d), (d, -d), (-d, d), (d, d)):
+                r = (cx + ox - w / 2, cy + oy - h / 2, cx + ox + w / 2, cy + oy + h / 2)
+                if self._free(r):
+                    return self._put(scene, r, rows, look, step)
+        r = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+        self._put(scene, r, rows, look, step)
+
     def _put(self, scene, r, rows, look, step):
         self.placed.append(r)
+        self.found.append({"edge": self.own, "x": r[0], "y": r[1], "w": r[2] - r[0], "h": r[3] - r[1],
+                           "rows": list(rows), "look": look})
+        if scene.qa is not None:
+            scene.qa.tags.append(lq.Tag(-1 if self.own is None else self.own, tuple(r)))
         scene.rect(r[0], r[1], r[2] - r[0], r[3] - r[1], "mask", 2)
         scene.lines((r[0] + r[2]) / 2, r[1] + 1, rows, look, step)
 
@@ -778,7 +868,12 @@ def fit(node) -> None:
 def draw_node(scene: Scene, node) -> None:
     x, y, w, h = node.x - node.w / 2, node.y - node.h / 2, node.w, node.h
     look_ = getattr(node, "look", "box")
+    first = len(scene.items)
     scene.open("n")
+    if scene.qa is not None:
+        scene.qa.boxes.append(lq.Box(node.id, node.shape, node.x, node.y, node.w, node.h,
+                                        bool(getattr(node, "turned", False)), CAP if node.shape == "can" else 0,
+                                        getattr(node, "group", None), getattr(node, "layer", None)))
     scene.tip(getattr(node, "tip", ""))
     middle = node.y
     if node.shape == "start":
@@ -802,6 +897,8 @@ def draw_node(scene: Scene, node) -> None:
         for i, row in enumerate(node.fields):
             scene.text(x + 12, y + 30 + 16 + i * 16, row, "mono", "start")
         scene.close()
+        if scene.qa is not None:
+            scene.qa.boxes[-1].texts = _texts_since(scene, first)
         return
     else:
         rx = (min(h / 2, 20) if node.shape == "round" else min(w, h) / 2 if node.shape == "pill"
@@ -816,6 +913,8 @@ def draw_node(scene: Scene, node) -> None:
         scene.lines(node.x, top, node.name_lines, "name", NAME_STEP)
         scene.lines(node.x, top + len(node.name_lines) * NAME_STEP + 4, node.note_lines, "sub", NOTE_STEP)
     scene.close()
+    if scene.qa is not None:
+        scene.qa.boxes[-1].texts = _texts_since(scene, first)
 
 
 def _port_y(node, x: float, below: bool) -> float:
@@ -850,7 +949,9 @@ def _port_x(node, y: float, right: bool) -> float:
     return node.x + reach if right else node.x - reach
 
 
-def _spread(node, count: int) -> list[float]:
+def _spread(node, count: int, half: bool = False) -> list[float]:
+    """The x of `count` attach points across a box's side. `half`: a half step to the right, so the points of the
+    side that lines arrive on do not stand under those of the box above (plan.track > 8, two or more)."""
     if node.shape in ROUND_SHAPES:
         usable, left = node.w * .7, node.x - node.w * .35
     else:
@@ -858,21 +959,312 @@ def _spread(node, count: int) -> list[float]:
         usable, left = node.w - 2 * margin, node.x - node.w / 2 + margin
     if node.shape in ("start", "end"):
         return [node.x] * count
-    return [left + usable * (k + 1) / (count + 1) for k in range(count)]
+    shift = usable / (count + 1) / 2 if half and count > 1 else 0
+    return [left + usable * (k + 1) / (count + 1) + shift for k in range(count)]
 
 
-def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool) -> None:
+def _lq_box(node) -> lq.Box:
+    return lq.Box(node.id, node.shape, node.x, node.y, node.w, node.h, cap=CAP if node.shape == "can" else 0)
+
+
+def _loop_route(node, k: int, sideways: bool, first: int = 0) -> list:
+    """The k-th arrow of a box to itself: loops take the free sides in turn (right, left; across drawings:
+    top, bottom), each further one on a side nested outside the one before, its two ends on the real border."""
+    side, ring = (k + first) % 2, k // 2
+    half = min(10 + 4 * ring, node.h / 2 - 3 if not sideways else node.w / 2 - 3)
+    out = 24 + 12 * ring
+    box = _lq_box(node)
+    sign = 1 if side == 0 else -1
+    if sideways:
+        sign = -1 if side == 0 else 1    # top first
+        edge = node.y + sign * node.h / 2
+        ends = [node.y + sign * lq.reach_v(box, dx) for dx in (-half, half)]
+        return [(node.x - half, ends[0]), (node.x - half, edge + sign * out), (node.x + half, edge + sign * out),
+                (node.x + half, ends[1])]
+    edge = node.x + sign * node.w / 2
+    ends = [node.x + sign * lq.reach_h(box, dy) for dy in (-half, half)]
+    return [(ends[0], node.y - half), (edge + sign * out, node.y - half), (edge + sign * out, node.y + half),
+            (ends[1], node.y + half)]
+
+
+def _loop_pads(nodes: dict, edges: list, sideways: bool) -> None:
+    """Room beside a box for its loops, so a neighbour never stands in them (arrange reads pad_l, pad_r)."""
+    count: dict = {}
+    for edge in edges:
+        if edge.a == edge.b:
+            count[edge.a] = count.get(edge.a, 0) + 1
+    for key, n in count.items():
+        node = nodes[key]
+        for side, mine in ((0, "pad_r" if not sideways else "pad_l"), (1, "pad_l" if not sideways else "pad_r")):
+            rings = len(range(side, n, 2))
+            if rings:
+                setattr(node, mine, max(0, 24 + 12 * (rings - 1) - 16))
+
+
+def _order_tracks(runs: list) -> list:
+    """The runs of one gap from the top track down, so that runs that need not cross do not. A run is
+    (key, lo, hi, tops, bottoms): its span, and the x of the legs that hang from above the gap and rise from below
+    it. Run A above B crosses where a leg of A below its track stands inside B's span, and where a leg of B above
+    its track stands inside A's span. Exact for up to 9 runs, otherwise neighbours are swapped while that helps."""
+    n = len(runs)
+
+    def cost(a: int, b: int) -> int:   # a above b
+        _, alo, ahi, atops, abottoms = runs[a]
+        _, blo, bhi, btops, bbottoms = runs[b]
+        return (sum(1 for x in abottoms if blo + .5 < x < bhi - .5) + sum(1 for x in btops if alo + .5 < x < ahi - .5)
+                + sum(1 for x in abottoms for y in btops if abs(x - y) < 10))   # one line over the other's leg
+
+    if n <= 9:
+        full = 1 << n
+        best = [None] * full
+        pick = [0] * full
+        best[0] = 0
+        for mask in range(full):
+            if best[mask] is None:
+                continue
+            for j in range(n):
+                if mask & (1 << j):
+                    continue
+                total = best[mask] + sum(cost(i, j) for i in range(n) if mask & (1 << i))
+                nxt = mask | (1 << j)
+                if best[nxt] is None or total < best[nxt]:
+                    best[nxt], pick[nxt] = total, j
+        order, mask = [], full - 1
+        while mask:
+            order.append(pick[mask])
+            mask ^= 1 << pick[mask]
+        order.reverse()
+    else:
+        table = [[cost(a, b) if a != b else 0 for b in range(n)] for a in range(n)]
+
+        def total(order: list) -> int:
+            return sum(table[a][b] for at, a in enumerate(order) for b in order[at + 1:])
+
+        starts = [sorted(range(n), key=key) for key in (
+            lambda i: (runs[i][1], runs[i][2]), lambda i: (-runs[i][2], -runs[i][1]),
+            lambda i: (runs[i][3][0] if runs[i][3] else runs[i][1], i),
+            lambda i: (-(runs[i][3][0] if runs[i][3] else runs[i][1]), i))]
+        order, best_total = starts[0], None
+        for start in starts:
+            current = list(start)
+            for _ in range(8):   # move each run to its cheapest place until nothing improves
+                moved = False
+                for item in list(current):
+                    rest = [x for x in current if x != item]
+                    before = [0]
+                    for x in rest:
+                        before.append(before[-1] + table[x][item])
+                    after = [0]
+                    for x in reversed(rest):
+                        after.append(after[-1] + table[item][x])
+                    after.reverse()
+                    spots = [before[p] + after[p] for p in range(len(rest) + 1)]
+                    here = current.index(item)
+                    best_spot = min(range(len(spots)), key=lambda p: (spots[p], abs(p - here)))
+                    if spots[best_spot] < spots[here] and best_spot != here:
+                        rest.insert(best_spot, item)
+                        current, moved = rest, True
+                if not moved:
+                    break
+            cost_now = total(current)
+            if best_total is None or cost_now < best_total:
+                order, best_total = current, cost_now
+    return [runs[i][0] for i in order]
+
+
+def _even(nodes: dict) -> None:
+    """Boxes of a layer that are rectangles take the layer's greatest size across it (laid-out height)."""
+    tall: dict = {}
+    plain = ("box", "round", "sub", "ext", "state", "fold")
+    for node in nodes.values():
+        if node.shape in plain:
+            tall[node.layer] = max(tall.get(node.layer, 0), node.h)
+    for node in nodes.values():
+        if node.shape in plain:
+            node.h = tall[node.layer]
+
+
+LADDER_PORT = 12
+
+
+def ladder(scene: Scene, nodes: dict, edges: list, groups: list, plan: Plan) -> None:
+    """The fallback layout, clean by construction for any graph: the boxes in one column in topological order
+    (the members of a group together, the group's frame around them); an arrow to the next box goes straight down the
+    centre line; every other arrow leaves and enters by the side, forward ones in a corridor on the right and
+    backward ones in a corridor on the left, each in its own lane 12px beyond the one before, the shorter
+    ones nearest the boxes; the ports of a side are 12px apart; a box's arrows to itself sit between the box and
+    the first lane; a label stands beside its own lane. Tall, but no line can cross a box or lie on another."""
+    qa = scene.qa
+    for node in nodes.values():
+        node.turned = False
+    diagram.layers_of(nodes, edges)
+    first = sorted(range(len(nodes)), key=lambda i: (nodes[list(nodes)[i]].layer, i))
+    keys = list(nodes)
+    seq: list = []
+    for i in first:
+        key = keys[i]
+        if key in seq:
+            continue
+        group = nodes[key].group
+        seq += [key] if group is None else [k for j in first for k in [keys[j]]
+                                            if nodes[k].group == group and k not in seq]
+    at = {key: i for i, key in enumerate(seq)}
+    for key in seq:
+        nodes[key].layer = at[key]
+        nodes[key].x = 0.0
+    # which arrow goes where
+    where: dict = {}   # edge index -> "loop" | "centre" | "right" | "left"
+    taken: set = set()
+    for i, edge in enumerate(edges):
+        a, b = at[edge.a], at[edge.b]
+        if a == b:
+            where[i] = "loop"
+        elif abs(a - b) == 1 and (min(a, b)) not in taken:
+            taken.add(min(a, b))
+            where[i] = "centre"
+        else:
+            where[i] = "right" if a < b else "left"
+    side_edges: dict = {}   # (key, side) -> [edge index]
+    for i, edge in enumerate(edges):
+        if where[i] in ("right", "left"):
+            for key in (edge.a, edge.b):
+                side_edges.setdefault((key, where[i]), []).append(i)
+    loops: dict = {}
+    for i, edge in enumerate(edges):
+        if where[i] == "loop":
+            loops[edge.a] = loops.get(edge.a, 0) + 1
+    cards = any(getattr(e, "cards", None) for e in edges)
+    for (key, _), found in side_edges.items():   # room for the ports
+        nodes[key].h = up4(max(nodes[key].h, LADDER_PORT * (len(found) + 1) + 8))
+        if nodes[key].shape == "circle":
+            nodes[key].w = nodes[key].h = max(nodes[key].w, nodes[key].h)
+    # down the column
+    heights: dict = {}
+    for i, edge in enumerate(edges):
+        if where[i] == "centre" and edge.label:
+            look = label_look(edge.label)
+            rows = wrap(edge.label, look, 160)
+            heights[min(at[edge.a], at[edge.b])] = len(rows) * (16 if look == "lbl-k" else 14) + 20
+    y = 0.0
+    previous = None
+    for index, key in enumerate(seq):
+        node = nodes[key]
+        if previous is not None:
+            gap = max(40, heights.get(index - 1, 0), 56 if cards else 0)
+            if node.group != previous.group:
+                gap += (40 if node.group is not None else 0) + (24 if previous.group is not None else 0)
+            y += gap
+        node.y = y + node.h / 2
+        y += node.h
+        previous = node
+    box_of = {key: _lq_box(nodes[key]) for key in seq}
+    # attach points on the sides: 12px apart, in the order of where the other end is
+    port: dict = {}
+    for (key, side), found in side_edges.items():
+        node = nodes[key]
+        ordered = sorted(found, key=lambda i: (at[edges[i].b if edges[i].a == key else edges[i].a], i))
+        for k, i in enumerate(ordered):
+            dy = (k - (len(ordered) - 1) / 2) * LADDER_PORT
+            reach = lq.reach_h(box_of[key], dy) or node.w / 2
+            port[(i, key)] = (node.x + (reach if side == "right" else -reach), node.y + dy)
+    # lanes: the shorter the span, the nearer the boxes
+    wide = max(n.w for n in nodes.values())
+    framed = 16 if groups else 0
+    spare = (24 + 12 * ((max(loops.values()) + 1) // 2 - 1) if loops else 0)
+    lane_x: dict = {}
+    for side, sign in (("right", 1), ("left", -1)):
+        mine = [i for i in range(len(edges)) if where[i] == side]
+        mine.sort(key=lambda i: (abs(port[(i, edges[i].a)][1] - port[(i, edges[i].b)][1]), i))
+        x = wide / 2 + framed + spare + 24
+        for i in mine:
+            lane_x[i] = sign * x
+            roomy = 0
+            if edges[i].label:
+                look = label_look(edges[i].label)
+                roomy = up4(max(_look_width(t, look) for t in wrap(edges[i].label, look, 160)) + 8) + 12
+            x += max(LADDER_PORT, roomy)
+    routes: dict = {}
+    seen_loops: dict = {}
+    for i, edge in enumerate(edges):
+        a, b = nodes[edge.a], nodes[edge.b]
+        if where[i] == "loop":
+            k = seen_loops.get(edge.a, 0)
+            seen_loops[edge.a] = k + 1
+            first = 0 if len(side_edges.get((edge.a, "right"), ())) <= len(side_edges.get((edge.a, "left"), ())) else 1
+            routes[i] = _simplify(_loop_route(a, k, False, first))   # on the side with the fewer lines
+        elif where[i] == "centre":
+            down = at[edge.a] < at[edge.b]
+            routes[i] = [(0.0, a.y + (1 if down else -1) * lq.reach_v(box_of[edge.a], 0)),
+                         (0.0, b.y - (1 if down else -1) * lq.reach_v(box_of[edge.b], 0))]
+        else:
+            start, end, lane = port[(i, edge.a)], port[(i, edge.b)], lane_x[i]
+            routes[i] = _simplify([start, (lane, start[1]), (lane, end[1]), end])
+    # frames, arrows, boxes, words
+    heads = []
+    for index, (name, tone) in enumerate(groups):
+        members = [n for n in nodes.values() if n.group == index]
+        if not members:
+            continue
+        top_ = min(n.y - n.h / 2 for n in members) - 16 - 24
+        bottom = max(n.y + n.h / 2 for n in members) + 16
+        half = max(n.w for n in members) / 2 + 16
+        look = label_look(name).replace("lbl", "eye")
+        half = max(half, _look_width(name, look) / 2 + 12)
+        scene.rect(-half, top_, 2 * half, bottom - top_, f"grp-{tone}" if tone else "grp", 8)
+        scene.text(-half + 12, top_ + 17, name, look, "start")
+        heads.append((-half + 8, top_ + 4, -half + 16 + _look_width(name, look), top_ + 22))
+        if qa is not None:
+            qa.frames.append((-half, top_, half, bottom))
+    for i, edge in enumerate(edges):
+        scene.open("e")
+        made = connector(scene, routes[i], edge.look, edge.end, edge.start)
+        scene.close()
+        if qa is not None:
+            qa.routes.append(lq.Route(i, edge.a, edge.b, list(routes[i]), edge.end, edge.start, False, *made))
+    for node in nodes.values():
+        draw_node(scene, node)
+    if qa is not None:
+        qa.tags.extend(lq.Tag(-1, h, "group") for h in heads)
+    labels = Labels([(n.x - n.w / 2, n.y - n.h / 2, n.x + n.w / 2, n.y + n.h / 2) for n in nodes.values()] + heads,
+                    routes)
+    labels.relabel = True
+    for i, edge in enumerate(edges):
+        cards_ = getattr(edge, "cards", None)
+        if cards_:
+            points = routes[i]
+            labels.own = i
+            for words, (p, q), end in zip(cards_, ((points[0], points[1]), (points[-1], points[-2])), (edge.a, edge.b)):
+                if words:
+                    _card(scene, labels, p, q, words, i, end, True)
+    for i, edge in enumerate(edges):
+        if edge.label:
+            labels.place(scene, routes[i], edge.label, own=i)
+
+
+def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool, plan: Plan = P0) -> None:
     """Rank by the arrows (cycles broken), order the ranks (diagram.arrange: stand-ins for long arrows,
     barycentre sweeps), give every arrow its own attach point and its own track in each gap, route it
     at right angles, then draw groups, arrows, boxes and labels in that order.
 
-    `edges`: diagram.Edge with extra attributes look, end, start, cards (ER) set by the caller."""
+    `edges`: diagram.Edge with extra attributes look, end, start, cards (ER) set by the caller. `plan`
+    (layout_qa.Plan): P0 is the layout as it always was; the others repair what layout_qa.check finds."""
+    qa = scene.qa
+    if qa is not None:
+        qa.sideways = sideways and not plan.ladder
+    if plan.ladder:
+        return ladder(scene, nodes, edges, groups, plan)
     for node in nodes.values():
         node.turned = sideways
         if sideways:
             node.w, node.h = node.h, node.w
     down = diagram.layers_of(nodes, edges)
-    spacing = 24 if any(getattr(e, "cards", None) for e in edges) else 14
+    if plan.wrap:
+        diagram.rewrap(nodes, plan.wrap)
+    if plan.even:
+        _even(nodes)
+    if plan.loops:
+        _loop_pads(nodes, edges, sideways)
+    spacing = 24 if any(getattr(e, "cards", None) for e in edges) else 24 if plan.track > 8 else 14
     leaving: dict[str, int] = {}
     entering: dict[str, int] = {}
     for a, b, _ in down:
@@ -885,7 +1277,7 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
             node.w = up4(max(node.w, need))
             if node.shape == "circle":
                 node.h = node.w
-    every, layers, chains = diagram.arrange(nodes, down)
+    every, layers, chains = diagram.arrange(nodes, down, plan)
     # attach points across each box, in the order of where the other end goes
     bottoms: dict[str, list] = {}
     tops: dict[str, list] = {}
@@ -900,7 +1292,7 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
     for found, where in ((bottoms, leave), (tops, arrive)):
         for key, wanted in found.items():
             wanted.sort()
-            for x, (_, i) in zip(_spread(nodes[key], len(wanted)), wanted):
+            for x, (_, i) in zip(_spread(nodes[key], len(wanted), plan.track > 8 and where is arrive), wanted):
                 where[i] = x
     # the horizontal runs in each gap, each on its own track
     runs: dict[int, list] = {}
@@ -927,6 +1319,7 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
             return _SPACE["rank"] + extra
         return (max(56, words[gap] + 44) if sideways else 72) + extra
 
+    step = plan.track
     top = 0.0
     spans = []
     for index, layer in enumerate(layers):
@@ -935,13 +1328,18 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
             every[key].y = top + tall / 2
         spans.append((top, top + tall))
         bent = sum(1 for run in runs.get(index, []) if run[3])
-        top += tall + max(base(index), 28 + 8 * bent)
+        top += tall + max(base(index), 28 + step * bent)
     track: dict[tuple, float] = {}
     for gap, found in runs.items():
         middle = (spans[gap][1] + spans[gap + 1][0]) / 2 if gap + 1 < len(spans) else spans[gap][1] + 24
         bent = sorted(run for run in found if run[3])
+        if plan.untangle and len(bent) > 1:
+            by_key = {(r[1], r[2]): r for r in bent}
+            bent = [by_key[key] for key in _order_tracks(
+                [((r[1], r[2]), r[0], max(xs_of[r[1]][r[2]], xs_of[r[1]][r[2] + 1]), [xs_of[r[1]][r[2]]],
+                  [xs_of[r[1]][r[2] + 1]]) for r in bent])]
         for j, (_, i, k, _) in enumerate(bent):
-            track[(i, k)] = middle + (j - (len(bent) - 1) / 2) * 8
+            track[(i, k)] = middle + (j - (len(bent) - 1) / 2) * step
         for _, i, k, turned in found:
             if not turned:
                 track[(i, k)] = middle
@@ -963,10 +1361,15 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
         for node in every.values():
             node.x, node.y, node.w, node.h = node.y, node.x, node.h, node.w
         routes = {i: [(y, x) for x, y in points] for i, points in routes.items()}
+    seen_loops: dict[str, int] = {}
     for i, edge in enumerate(edges):   # a box's arrow to itself: a small loop on its free side
         if edge.a == edge.b:
             node = nodes[edge.a]
-            if sideways:
+            if plan.loops:
+                k = seen_loops.get(edge.a, 0)
+                seen_loops[edge.a] = k + 1
+                routes[i] = _loop_route(node, k, sideways)
+            elif sideways:
                 x0, y0 = node.x, node.y - node.h / 2
                 routes[i] = [(x0 - 10, y0), (x0 - 10, y0 - 24), (x0 + 10, y0 - 24), (x0 + 10, y0)]
             else:
@@ -976,6 +1379,7 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
         routes[i] = _simplify(routes[i])
     # groups
     heads = []
+    drawn_groups = []
     for index, (name, tone) in enumerate(groups):
         members = [n for n in nodes.values() if n.group == index]
         if not members:
@@ -988,37 +1392,82 @@ def layered(scene: Scene, nodes: dict, edges: list, groups: list, sideways: bool
         x1 = max(x1, x0 + _look_width(name, look) + 24)
         scene.rect(x0, y0, x1 - x0, y1 - y0, f"grp-{tone}" if tone else "grp", 8)
         scene.text(x0 + 12, y0 + 17, name, look, "start")
+        drawn_groups.append({"name": name, "x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0,
+                             "look": f"grp-{tone}" if tone else "grp", "eye": look,
+                             "ids": [k for k, n in nodes.items() if n.group == index]})
         heads.append((x0 + 8, y0 + 4, x0 + 16 + _look_width(name, look), y0 + 22))
+        if qa is not None:
+            qa.frames.append((x0, y0, x1, y1))
     # arrows, then boxes, then the words on the arrows
     for i, edge in enumerate(edges):
         scene.open("e")
-        connector(scene, routes[i], edge.look, edge.end, edge.start)
+        made = connector(scene, routes[i], edge.look, edge.end, edge.start)
         scene.close()
+        if qa is not None:
+            qa.routes.append(lq.Route(i, edge.a, edge.b, list(routes[i]), edge.end, edge.start, False, *made))
     for node in nodes.values():
         draw_node(scene, node)
     boxes = [(n.x - n.w / 2, n.y - n.h / 2, n.x + n.w / 2, n.y + n.h / 2) for n in nodes.values()] + heads
     labels = Labels(boxes, routes)
+    labels.relabel = plan.relabel
+    if qa is not None:
+        qa.tags.extend(lq.Tag(-1, h, "group") for h in heads)
     for i, edge in enumerate(edges):
         cards = getattr(edge, "cards", None)
         if cards:
             points = routes[i]
-            for words, (p, q) in zip(cards, ((points[0], points[1]), (points[-1], points[-2]))):
+            labels.own = i
+            for words, (p, q), end in zip(cards, ((points[0], points[1]), (points[-1], points[-2])), (edge.a, edge.b)):
                 if words:
-                    _card(scene, labels, p, q, words)
+                    _card(scene, labels, p, q, words, i, end, plan.cards)
     for i, edge in enumerate(edges):
         if edge.label:
             labels.place(scene, routes[i], edge.label, near_start=nodes[edge.a].shape == "diamond", own=i)
+    _record(scene, nodes, edges, routes, drawn_groups, labels)
 
 
-def _card(scene: Scene, labels: Labels, p: tuple, q: tuple, words: str) -> None:
-    """A cardinality ("1", "0..*") just off the box, beside the line."""
+def _record(scene: Scene, nodes: dict, edges: list, routes: dict, groups: list, labels: Labels) -> None:
+    """The model of a laid-out graph (see Scene): what slides.py draws as native shapes and glued connectors."""
+    scene.model["nodes"] = {
+        key: {"shape": n.shape, "x": n.x - n.w / 2, "y": n.y - n.h / 2, "w": n.w, "h": n.h,
+              "look": getattr(n, "look", "box"), "name_lines": list(getattr(n, "name_lines", [])),
+              "note_lines": list(getattr(n, "note_lines", [])), "fields": list(getattr(n, "fields", None) or []),
+              "label": _plain(n.label), "role": SHAPE_ROLE.get(n.shape, "process"), "group": getattr(n, "group", None)}
+        for key, n in nodes.items()}
+    scene.model["edges"] = [{"a": e.a, "b": e.b, "points": [tuple(p) for p in routes[i]], "look": e.look, "end": e.end,
+                             "start": e.start, "label": e.label, "cards": getattr(e, "cards", None)}
+                            for i, e in enumerate(edges)]
+    scene.model["groups"] = groups
+    scene.model["labels"] = labels.found
+
+
+def _card(scene: Scene, labels: Labels, p: tuple, q: tuple, words: str, edge: int = -1, box: str | None = None,
+          off: bool = False) -> None:
+    """A cardinality ("1", "0..*") just off the box, beside the line. `off`: 10px along the line from the
+    border and 8px beside it (never on the border or on a neighbour), else 12px along and 6px beside."""
     w, h = up4(_look_width(words, "lbl") + 6), 14
-    x, y = _back(p, q, 12)
-    if abs(p[1] - q[1]) < .5:   # horizontal line: above it
+    if off:
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        horizontal = abs(dy) < .5
+        tries = []
+        for along in (10, 20, 30, 40):
+            if horizontal:
+                x = p[0] + along if dx > 0 else p[0] - along - w
+                tries += [(x, p[1] - 8 - h), (x, p[1] + 8)]
+            else:
+                y = p[1] + along if dy > 0 else p[1] - along - h
+                tries += [(p[0] + 8, y), (p[0] - 8 - w, y)]
+        r = next(((x, y) for x, y in tries if labels._free((x, y, x + w, y + h))), tries[0])
+    elif abs(p[1] - q[1]) < .5:   # horizontal line: above it
+        x, y = _back(p, q, 12)
         r = (x - w / 2, y - 6 - h)
     else:
+        x, y = _back(p, q, 12)
         r = (x + 6, y - h / 2)
     labels.placed.append((r[0], r[1], r[0] + w, r[1] + h))
+    labels.found.append({"edge": None, "x": r[0], "y": r[1], "w": w, "h": h, "rows": [words], "look": "lbl"})
+    if scene.qa is not None:
+        scene.qa.tags.append(lq.Tag(edge, (r[0], r[1], r[0] + w, r[1] + h), "card", box))
     scene.rect(r[0], r[1], w, h, "mask", 2)
     scene.text(r[0] + w / 2, r[1] + 10.5, words, "lbl")
 
@@ -1062,6 +1511,7 @@ def legend(scene: Scene, roles: list, styles: list) -> None:
     roles = [r for r in ROLE_INFO if r in set(roles)] if len(set(roles)) > 1 else []
     styles = [s for s in EDGE_INFO if s in set(styles)] if len(set(styles)) > 1 else []
     entries = [("role", r, ROLE_INFO[r]["label"]) for r in roles] + [("line", s, EDGE_INFO[s]["label"]) for s in styles]
+    scene.model["legend"] = entries
     if not entries:
         return
     left, _, right, bottom = bounds(scene)
@@ -1106,8 +1556,9 @@ def _tone_look(prefix: str, colour: str | None) -> str:
     return f"{prefix}-{colour}" if colour else prefix
 
 
-def box_scene(spec: dict) -> Scene:
+def box_scene(spec: dict, plan: Plan = P0) -> Scene:
     scene = Scene("box", spec["title"])
+    scene.qa = lq.Model("box")
     nodes = {}
     for item in spec["nodes"]:
         node = diagram.Node(item["id"], item["label"], ROLE_SHAPE.get(item.get("role") or "process", "box"))
@@ -1121,10 +1572,10 @@ def box_scene(spec: dict) -> Scene:
     if not spec["groups"]:
         for node in nodes.values():
             node.group = None
-        across = spec_direction(spec) == "LR"
-        layered(scene, nodes, edges, [], across)
+        across = (spec_direction(spec) == "LR") != plan.flip
+        layered(scene, nodes, edges, [], across, plan)
     else:
-        banded(scene, spec, nodes, edges)
+        banded(scene, spec, nodes, edges, plan)
     scene.desc = _desc(nodes, edges, "box", spec["title"], across)
     legend(scene, [item.get("role") or "process" for item in spec["nodes"]],
            [e.get("style") or "solid" for e in spec["edges"]])
@@ -1134,9 +1585,11 @@ def box_scene(spec: dict) -> Scene:
 ROW_MAX, NODE_GAP = 880, _SPACE["node"]
 
 
-def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
+def banded(scene: Scene, spec: dict, nodes: dict, edges: list, choice: Plan = P0, grow: float = 0) -> None:
     """Groups as bands top to bottom (the in-app view's layers); a band too wide wraps into rows.
     Arrows to the next row go straight down; across rows or upwards they take a corridor at the side."""
+    if choice.ladder:
+        return ladder(scene, nodes, edges, [(g["name"], g["colour"]) for g in spec["groups"]], choice)
     labelled = any(e.label for e in edges)
     said = {}
     for e in edges:   # neighbours joined by a labelled arrow stand far enough apart for its words
@@ -1144,8 +1597,11 @@ def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
             said[frozenset((e.a, e.b))] = max(said.get(frozenset((e.a, e.b)), 0),
                                               min(_look_width(e.label, label_look(e.label)), 160) + 24)
 
+    if choice.loops:
+        _loop_pads(nodes, edges, False)
+
     def gap(a: str, b: str) -> float:
-        return up4(max(NODE_GAP, said.get(frozenset((a, b)), 0)))
+        return up4(max(NODE_GAP, said.get(frozenset((a, b)), 0))) + getattr(nodes[a], "pad_r", 0) + getattr(nodes[b], "pad_l", 0)
 
     rows: list[dict] = []
     bands = []
@@ -1169,6 +1625,8 @@ def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
 
     span = max([row_width(r) for b in bands for r in b["rows"]] + [_look_width(b["name"], "eye-k") + 24 for b in bands])
     gap_in, gap_out = (64 if labelled else 48), (56 if labelled else 40)
+    if choice.track > 8:   # room for runs 12 apart
+        gap_in, gap_out = gap_in + 16 + grow, gap_out + 16 + grow
     y = 0.0
     rects = []
     for b_index, band in enumerate(bands):
@@ -1180,6 +1638,7 @@ def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
             for n_index, key in enumerate(row):
                 node = nodes[key]
                 node.x, node.y, node.row = x + node.w / 2, y + tall / 2, len(rows)
+                node.layer = node.row
                 x += node.w + (gap(key, row[n_index + 1]) if n_index + 1 < len(row) else 0)
             rows.append({"top": y, "bottom": y + tall, "band": b_index, "ids": row})
             y += tall + (gap_in if r_index < len(band["rows"]) - 1 else 0)
@@ -1250,18 +1709,42 @@ def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
         plan["xs"] = xs
         for k, gap in enumerate(plan["gaps"]):
             runs.setdefault(gap, []).append((min(xs[k], xs[k + 1]), i, k))
+    if choice.track > 8 and grow < 240:   # a gap with more runs than it has room for: start again with wider gaps
+        short = max(((len(found) + 1) * choice.track - (region(g)[1] - region(g)[0]) for g, found in runs.items()),
+                    default=0)
+        if short > 0:
+            return banded(scene, spec, nodes, edges, choice, grow + up4(short))
     track = {}
     for gap, found in runs.items():
         low, high = region(gap)
         found.sort()
-        step = min(8, (high - low) / (len(found) + 1))
+        if choice.untangle and len(found) > 1:
+            by_key = {(i, k): run for run in found for _, i, k in [run]}
+
+            def legs(i: int, k: int) -> tuple:
+                xs, going_down = plans[i]["xs"], plans[i]["out"] == "bottom"
+                a_x, b_x = xs[k], xs[k + 1]
+                if plans[i]["in"] == "bottom" and plans[i]["out"] == "bottom":   # a U: both legs hang from above
+                    return [a_x, b_x], []
+                return ([a_x], [b_x]) if going_down else ([b_x], [a_x])
+
+            found = [by_key[key] for key in _order_tracks(
+                [((i, k), min(plans[i]["xs"][k], plans[i]["xs"][k + 1]), max(plans[i]["xs"][k], plans[i]["xs"][k + 1]),
+                  *legs(i, k)) for _, i, k in found])]
+        step = min(choice.track, (high - low) / (len(found) + 1))
         middle = (low + high) / 2
         for j, (_, i, k) in enumerate(found):
             track[(i, k)] = middle + (j - (len(found) - 1) / 2) * step
     routes = {}
+    seen_loops: dict[str, int] = {}
     for i, edge in enumerate(edges):
         if edge.a == edge.b:
             node = nodes[edge.a]
+            if choice.loops:
+                k = seen_loops.get(edge.a, 0)
+                seen_loops[edge.a] = k + 1
+                routes[i] = _simplify(_loop_route(node, k, False))
+                continue
             x0, y0 = node.x + node.w / 2, node.y
             routes[i] = [(x0, y0 - 10), (x0 + 24, y0 - 10), (x0 + 24, y0 + 10), (x0, y0 + 10)]
             continue
@@ -1278,23 +1761,36 @@ def banded(scene: Scene, spec: dict, nodes: dict, edges: list) -> None:
             points.append(end)
         routes[i] = _simplify(points)
     heads = []
+    drawn_groups = []
+    qa = scene.qa
     for band, (x, y0, w, h) in zip(bands, rects):
         scene.rect(x, y0, w, h, _tone_look("grp", band["colour"]), 8)
+        look = label_look(band["name"]).replace("lbl", "eye") if band["name"] else "eye"
+        drawn_groups.append({"name": band["name"], "x": x, "y": y0, "w": w, "h": h,
+                             "look": _tone_look("grp", band["colour"]), "eye": look, "band": True,
+                             "ids": [k for row in band["rows"] for k in row]})
+        if qa is not None:
+            qa.frames.append((x, y0, x + w, y0 + h))
         if band["name"]:
-            look = label_look(band["name"]).replace("lbl", "eye")
             scene.text(x + 12, y0 + 20, band["name"], look, "start")
             heads.append((x + 8, y0 + 6, x + 16 + _look_width(band["name"], look), y0 + 26))
     for i, edge in enumerate(edges):
         scene.open("e")
-        connector(scene, routes[i], edge.look, edge.end, edge.start)
+        made = connector(scene, routes[i], edge.look, edge.end, edge.start)
         scene.close()
+        if qa is not None:
+            qa.routes.append(lq.Route(i, edge.a, edge.b, list(routes[i]), edge.end, edge.start, False, *made))
     for node in nodes.values():
         draw_node(scene, node)
+    if qa is not None:
+        qa.tags.extend(lq.Tag(-1, h, "group") for h in heads)
     labels = Labels([(n.x - n.w / 2, n.y - n.h / 2, n.x + n.w / 2, n.y + n.h / 2) for n in nodes.values()] + heads,
                     routes)
+    labels.relabel = choice.relabel
     for i, edge in enumerate(edges):
         if edge.label:
             labels.place(scene, routes[i], edge.label, own=i)
+    _record(scene, nodes, edges, routes, drawn_groups, labels)
 
 
 # --- Mermaid ------------------------------------------------------------------------------------------
@@ -1313,7 +1809,7 @@ def _focal(lines: list) -> set[str]:
     return out
 
 
-def flow_scene(lines: list, sideways: bool | None, title: str) -> Scene:
+def flow_scene(lines: list, sideways: bool | None, title: str, plan: Plan = P0) -> Scene:
     """A Mermaid flowchart. `sideways` None: no direction was written, so a long narrow flow runs across."""
     nodes, read, groups = diagram.read_flow(lines)
     focal = _focal(lines)
@@ -1326,8 +1822,9 @@ def flow_scene(lines: list, sideways: bool | None, title: str) -> Scene:
     if sideways is None:
         sideways = not groups and _long_and_narrow(nodes, [(e.a, e.b) for e in edges])
     scene = Scene("flow", title)
-    layered(scene, nodes, edges, [(name, None) for name in groups], sideways)
-    scene.desc = _desc(nodes, edges, "flow", title, sideways)
+    scene.qa = lq.Model("flow")
+    layered(scene, nodes, edges, [(name, None) for name in groups], sideways != plan.flip, plan)
+    scene.desc = _desc(nodes, edges, "flow", title, sideways != plan.flip)
     legend(scene, [SHAPE_ROLE[n.shape] for n in nodes.values() if n.shape in SHAPE_ROLE],
            [STYLE_OF_LINE[e.look] for e in edges])
     return scene
@@ -1347,10 +1844,30 @@ def _sequence_desc(who: dict, keys: list, said: list, title: str, bars: int, num
     return out + ". 순서대로: " + "; ".join(said[:60]) + "."
 
 
-def sequence_scene(lines: list, title: str) -> Scene:
+def sequence_spec(lines: list, title: str = "") -> dict:
+    """What a sequence diagram says, before any geometry: {"title", "who" {key: label}, "items"
+    (diagram.read_sequence: messages with their +/- activation sign, activate/deactivate, autonumber, actor, notes,
+    frames), "actors" (keys drawn as rounded people)}."""
     who, items = diagram.read_sequence(lines)
+    return {"title": title, "who": who, "items": items,
+            "actors": sorted({item[1] for item in items if item[0] == "actor"})}
+
+
+def _frame_tab(operator: str) -> float:
+    return up4(_look_width(operator, "eye") + 16 + max(0, len(operator) - 5) * 2)
+
+
+def layout_sequence(spec: dict) -> dict:
+    """The geometry of a sequence diagram (px, the SVG's space): participants and their lifelines, messages (with
+    open/cross/two-way heads and autonumber tags), notes, frames, dividers and nested activation bars. One algorithm
+    for the SVG (sequence_scene paints it) and the .pptx (slide_plan draws it as native shapes).
+
+    Keys: title, keys, who, heads, cut, actors, xs, box, tall, left, right, bottom, frames [(x, y, w, h, name, text)],
+    body [("message", i) | ("note", x, y, w, h, rows) | ("divider", y, text)], messages [{a, b, points, look, end,
+    start, y, words, tag}], bars [{key, depth, x, y, w, h}], said (the messages in words), numbered."""
+    who, items = spec["who"], spec["items"]
     keys = list(who)
-    actors = {item[1] for item in items if item[0] == "actor"}
+    actors = set(spec.get("actors") or ())
     fitted = {key: lk.fit_label(who[key], 150, LINES, "name") for key in keys}
     heads = {key: rows for key, (rows, _) in fitted.items()}
     box = up4(max([96] + [max(_look_width(t, "name") for t in heads[k]) + 32 for k in keys]))
@@ -1368,13 +1885,12 @@ def sequence_scene(lines: list, title: str) -> Scene:
     step = up4(step)
     xs = {key: column[key] * step for key in keys}
     left, right = -box / 2 - 16, (len(keys) - 1) * step + box / 2 + 16
-    scene = Scene("sequence", title)
-    said = []
+    said, messages = [], []
     frames, body, stack, bars = [], [], [], []
     active: dict[str, list[float]] = {key: [] for key in keys}   # the open bars of each, by where they began
     number, count = None, 1   # autonumber: the next number (None: off) and the step
     mark = None   # the y of the last message, where a following activate/deactivate takes effect
-    last = None   # (where in body, from, to) of that message
+    last = None   # (index in messages, from, to) of that message
 
     def edge(key: str, toward: float) -> float:
         """Where a message meets `key`: its lifeline, or the side of its innermost bar."""
@@ -1408,8 +1924,7 @@ def sequence_scene(lines: list, title: str) -> Scene:
             rows = wrap(text, look, 220) if text else []
             y += len(rows) * lstep + 10
             core = arrow.lstrip("<")
-            dashed = core.startswith("--")
-            line = "ln-dash" if dashed else "ln"
+            line = "ln-dash" if core.startswith("--") else "ln"
             end = ("cross" if core.endswith("x") else "open" if core.endswith(")")
                    else "head" if core.endswith(">>") else "none")
             start = "head" if arrow.startswith("<<") else "none"
@@ -1417,19 +1932,17 @@ def sequence_scene(lines: list, title: str) -> Scene:
                 begin(b, y)
             x1 = edge(a, xs[b] if a != b else xs[a] + 1)
             x2 = edge(b, xs[a]) if a != b else x1
-            body.append(("open",))
-            last = (len(body), a, b)
             if a == b:
                 points = [(x1, y), (x1 + 36, y), (x1 + 36, y + 20), (x1, y + 20)]
-                body.append(("connector", points, line, end, start))
-                body.append(("rows", x1 + 8, y - 6 - len(rows) * lstep, rows, look, lstep, "start"))
+                words = ("rows", x1 + 8, y - 6 - len(rows) * lstep, rows, look, lstep, "start")
                 right = max(right, x1 + 12 + max((_look_width(t, look) for t in rows), default=0), x1 + 52)
             else:
-                body.append(("connector", [(x1, y), (x2, y)], line, end, start))
-                body.append(("rows", (xs[a] + xs[b]) / 2, y - 6 - len(rows) * lstep, rows, look, lstep, "middle"))
-            if tag:
-                body.append(("badge", x1, y, tag))
-            body.append(("close",))
+                points = [(x1, y), (x2, y)]
+                words = ("rows", (xs[a] + xs[b]) / 2, y - 6 - len(rows) * lstep, rows, look, lstep, "middle")
+            messages.append({"a": a, "b": b, "points": points, "look": line, "end": end, "start": start, "y": y,
+                             "words": words, "tag": tag})
+            body.append(("message", len(messages) - 1))
+            last = (len(messages) - 1, a, b)
             if sign == "-":
                 finish(a, y)
             if sign == "+" and b == a:
@@ -1441,7 +1954,7 @@ def sequence_scene(lines: list, title: str) -> Scene:
             near = mark is not None and item[1] in last[1:]
             begin(item[1], mark if near else y)
             if near and last[2] == item[1] != last[1]:   # the message just sent ends at the bar
-                points = body[last[0]][1]
+                points = messages[last[0]]["points"]
                 points[-1] = (edge(item[1], points[0][0]), points[-1][1])
         elif kind == "deactivate":
             finish(item[1], mark if mark is not None and item[1] in last[1:] else y)
@@ -1454,10 +1967,10 @@ def sequence_scene(lines: list, title: str) -> Scene:
             rows = wrap(text, "sub", 200)
             w = up4(max(_look_width(t, "sub") for t in rows) + 24)
             h = up4(len(rows) * NOTE_STEP + 14)
-            first, last = sorted(xs[k] for k in (names[0], names[-1]))
+            first, last_x = sorted(xs[k] for k in (names[0], names[-1]))
             if where == "over":
-                w = max(w, last - first + 48)
-                x = (first + last) / 2 - w / 2
+                w = max(w, last_x - first + 48)
+                x = (first + last_x) / 2 - w / 2
             else:
                 x = first - w - 12 if where == "left of" else first + 12
             y += 4
@@ -1486,51 +1999,79 @@ def sequence_scene(lines: list, title: str) -> Scene:
     for key in keys:   # what was never closed ends at the bottom
         while active[key]:
             finish(key, bottom)
-    scene.desc = _sequence_desc(who, keys, said, title, len(bars), numbered_any)
-    for x, top, w, h, name, text in frames:   # zones first
+    bars.sort(key=lambda bar: (bar[1], bar[2], column[bar[0]]))
+    return {"title": spec.get("title", ""), "keys": keys, "who": who, "heads": heads,
+            "cut": {key: fitted[key][1] for key in keys}, "actors": sorted(actors), "xs": xs, "box": box,
+            "tall": tall, "left": left, "right": right, "bottom": bottom, "frames": frames, "body": body,
+            "messages": messages, "said": said, "numbered": numbered_any,
+            "bars": [{"key": k, "depth": d, "x": xs[k] + d * NEST - BAR / 2, "y": top, "w": BAR, "h": low - top}
+                     for k, d, top, low in bars]}
+
+
+def sequence_scene(lines: list, title: str) -> Scene:
+    spec = sequence_spec(lines, title)
+    lay = layout_sequence(spec)
+    who, keys, xs, box, tall = lay["who"], lay["keys"], lay["xs"], lay["box"], lay["tall"]
+    left, right, bottom = lay["left"], lay["right"], lay["bottom"]
+    actors = set(lay["actors"])
+    scene = Scene("sequence", title)
+    scene.qa = lq.Model("sequence")
+    scene.model["sequence"] = lay
+    scene.desc = _sequence_desc(who, keys, lay["said"], title, len(lay["bars"]), lay["numbered"])
+    for x, top, w, h, name, text in lay["frames"]:   # zones first
         scene.rect(x, top, w, h, "frame", 4)
         if not name:   # `rect`: a plain zone
             continue
         operator = SEQ_KIND.get(name, name.upper())
-        tab = up4(_look_width(operator, "eye") + 16 + max(0, len(operator) - 5) * 2)
+        tab = _frame_tab(operator)
         scene.rect(x, top, tab, 18, "tab", 2)
         scene.text(x + tab / 2, top + 12.5, operator, "eye")
         scene.text(x + tab + 8, top + 13, f"{name} [{text}]" if text else name, "lbl-k", "start")
     for key in keys:
         scene.line(xs[key], tall, xs[key], bottom, "life")
-    for key, depth, top, low in sorted(bars, key=lambda bar: (bar[1], bar[2], column[bar[0]])):
-        scene.rect(xs[key] + depth * NEST - BAR / 2, top, BAR, low - top, "box", 1)
+    for bar in lay["bars"]:
+        scene.rect(bar["x"], bar["y"], bar["w"], bar["h"], "box", 1)
+    qa = scene.qa
     for key in keys:
+        first = len(scene.items)
         scene.open("n")
-        scene.tip(_plain(who[key]) if fitted[key][1] else "")
+        scene.tip(_plain(who[key]) if lay["cut"][key] else "")
         scene.rect(xs[key] - box / 2, 0, box, tall, "box", tall / 2 if key in actors else _R["node"])
-        scene.lines(xs[key], tall / 2 - len(heads[key]) * NAME_STEP / 2, heads[key], "name", NAME_STEP)
+        scene.lines(xs[key], tall / 2 - len(lay["heads"][key]) * NAME_STEP / 2, lay["heads"][key], "name", NAME_STEP)
         scene.close()
-    for entry in body:
+        qa.boxes.append(lq.Box(key, "pill" if key in actors else "box", xs[key], tall / 2, box, tall,
+                               texts=_texts_since(scene, first)))
+    sent = -1
+    for entry in lay["body"]:
         what = entry[0]
-        if what == "open":
+        if what == "message":
+            message = lay["messages"][entry[1]]
             scene.open("e")
-        elif what == "close":
-            scene.close()
-        elif what == "connector":
-            connector(scene, entry[1], entry[2], entry[3], entry[4])
-        elif what == "rows":
-            _, x, top, rows, look, lstep, anchor = entry
+            sent += 1
+            made = connector(scene, message["points"], message["look"], message["end"], message["start"])
+            qa.routes.append(lq.Route(sent, message["a"], message["b"], list(message["points"]), message["end"],
+                                      message["start"], True, *made))
+            _, x, top, rows, look, lstep, anchor = message["words"]
             if rows:
                 w = max(_look_width(t, look) for t in rows) + 8
                 mx = x - w / 2 if anchor == "middle" else x - 4
                 scene.rect(mx, top, w, len(rows) * lstep + 2, "mask", 2)
                 scene.lines(x, top + 1, rows, look, lstep, anchor)
-        elif what == "badge":   # autonumber: the number in a ring where the message leaves
-            _, x, at, tag = entry
-            r = max(8, up4(_look_width(tag, "lbl") + 6) / 2)
-            scene.circle(x, at, r, "mask")
-            scene.circle(x, at, r, "ring")
-            scene.text(x, at + 3.5, tag, "lbl")
+                qa.tags.append(lq.Tag(sent, (mx, top, mx + w, top + len(rows) * lstep + 2)))
+            if message["tag"]:   # autonumber: the number in a ring where the message leaves
+                at_x, at_y = message["points"][0]
+                r = max(8, up4(_look_width(message["tag"], "lbl") + 6) / 2)
+                scene.circle(at_x, at_y, r, "mask")
+                scene.circle(at_x, at_y, r, "ring")
+                scene.text(at_x, at_y + 3.5, message["tag"], "lbl")
+            scene.close()
         elif what == "note":
             _, x, top, w, h, rows = entry
+            first = len(scene.items)
             scene.rect(x, top, w, h, "note", 4)
             scene.lines(x + w / 2, top + 7, rows, "sub", NOTE_STEP)
+            qa.boxes.append(lq.Box(f"note{len(qa.boxes)}", "note", x + w / 2, top + h / 2, w, h,
+                                      texts=_texts_since(scene, first)))
         elif what == "divider":
             _, at, text = entry
             scene.line(left + 12, at, right - 12, at, "div")
@@ -1549,7 +2090,7 @@ _SPECIAL = re.compile(rf"state\s+({_STATE_ID})\s+<<(choice|fork|join)>>")
 _DESCRIBE = re.compile(rf"({_STATE_ID})\s*:\s*(.+)")
 
 
-def state_scene(lines: list, title: str) -> Scene:
+def state_scene(lines: list, title: str, plan: Plan = P0) -> Scene:
     nodes: dict[str, diagram.Node] = {}
     edges = []
     groups: list[tuple[str, str | None]] = []
@@ -1632,8 +2173,9 @@ def state_scene(lines: list, title: str) -> Scene:
         node_.look = "box-acc" if node_.id in focal else "box"
         fit(node_)
     scene = Scene("state", title)
-    layered(scene, nodes, edges, groups, sideways)
-    scene.desc = _desc(nodes, edges, "state", title, sideways)
+    scene.qa = lq.Model("state")
+    layered(scene, nodes, edges, groups, sideways != plan.flip, plan)
+    scene.desc = _desc(nodes, edges, "state", title, sideways != plan.flip)
     return scene
 
 
@@ -1647,7 +2189,7 @@ CARDS = {"||": "1", "|o": "0..1", "o|": "0..1", "}|": "1..*", "|{": "1..*", "}o"
 MAX_FIELDS = 12
 
 
-def er_scene(lines: list, title: str) -> Scene:
+def er_scene(lines: list, title: str, plan: Plan = P0) -> Scene:
     entities: dict[str, list[str]] = {}
     edges = []
     inside = None
@@ -1697,8 +2239,9 @@ def er_scene(lines: list, title: str) -> Scene:
         fit(node)
         nodes[name] = node
     scene = Scene("er", title)
-    layered(scene, nodes, edges, [], True)
-    scene.desc = _desc(nodes, edges, "er", title, True)
+    scene.qa = lq.Model("er")
+    layered(scene, nodes, edges, [], not plan.flip, plan)
+    scene.desc = _desc(nodes, edges, "er", title, not plan.flip)
     return scene
 
 
@@ -1740,6 +2283,7 @@ def timeline_scene(lines: list, title: str) -> Scene:
     if not periods:
         raise DiagramError(1, "그릴 것이 없습니다.")
     scene = Scene("timeline", title or heading)
+    scene.qa = lq.Model("timeline")
     scene.desc = f"{KINDS['timeline']}: " + "; ".join(f"{p['name']}: {', '.join(p['events'])}" for p in periods)[:500]
     cells = []
     for period in periods:
@@ -1770,6 +2314,7 @@ def timeline_scene(lines: list, title: str) -> Scene:
                     scene.text(x0, 12, name, look, "start")
                 start = i
     for (w, rows), period, cx in zip(cells, periods, centres):
+        first = len(scene.items)
         scene.open("n")
         height = sum(len(r) * NOTE_STEP + 8 for r in rows)
         top = base - 16 - height
@@ -1783,16 +2328,29 @@ def timeline_scene(lines: list, title: str) -> Scene:
         look = "mono" if _latin(period["name"]) else "name"
         scene.text(cx, base + 22, period["name"], look)
         scene.close()
+        scene.qa.boxes.append(lq.Box(period["name"], "box", cx, (top + base + 30) / 2, w, base + 30 - top,
+                                        texts=_texts_since(scene, first)))
     return scene
 
 
 # --- the door -------------------------------------------------------------------------------------------
 
-def scene_of(lang: str, source: str) -> Scene:
-    """The scene of a ```diagram or ```mermaid fence, or DiagramError (line, Korean reason, code)."""
+def scene_of(lang: str, source: str, plan: Plan = P0) -> Scene:
+    """The scene of a ```diagram or ```mermaid fence, or DiagramError (line, Korean reason, code). `plan`
+    (layout_qa.Plan): P0 is the layout as it always was; `checked_scene` tries the others."""
+    scene = _scene_of(lang, source, plan)
+    if getattr(scene, "qa", None) is not None:
+        scene.qa.size = _extent(scene)[2:]
+    return scene
+
+
+def _scene_of(lang: str, source: str, plan: Plan) -> Scene:
     source = str(source or "")
+    if lang == "wave":
+        from . import wave_svg
+        return wave_svg.scene(source)
     if lang == "diagram" and not is_mermaid(source):
-        return box_scene(parse_spec(source))
+        return box_scene(parse_spec(source), plan)
     if len(source) > diagram.MAX_SOURCE:
         raise DiagramError(1, f"다이어그램 코드는 {diagram.MAX_SOURCE}자까지입니다.", "too_big")
     lines = diagram.lines_of(source)
@@ -1807,15 +2365,15 @@ def scene_of(lang: str, source: str) -> Scene:
             raise DiagramError(number, "방향은 TD, TB, LR 중 하나입니다.")
         if not rest:
             raise DiagramError(number, "그릴 것이 없습니다.")
-        return flow_scene(rest, None if way is None else way == "LR", title)
+        return flow_scene(rest, None if way is None else way == "LR", title, plan)
     if not rest and kind in ("sequenceDiagram", "stateDiagram", "stateDiagram-v2", "erDiagram", "timeline"):
         raise DiagramError(number, "그릴 것이 없습니다.")
     if kind == "sequenceDiagram" and len(words) == 1:
         return sequence_scene(rest, title)
     if kind in ("stateDiagram", "stateDiagram-v2") and len(words) == 1:
-        return state_scene(rest, title)
+        return state_scene(rest, title, plan)
     if kind == "erDiagram" and len(words) == 1:
-        return er_scene(rest, title)
+        return er_scene(rest, title, plan)
     if kind == "timeline" and len(words) == 1:
         return timeline_scene(rest, title)
     if kind.lower() in diagram.OTHER_KINDS:
@@ -1829,15 +2387,112 @@ class Picture:
     width: int
     height: int
     scene: Scene
+    qa: dict = field(default_factory=dict)   # the layout_qa record (design section 1) of what is shown
 
 
-def render(lang: str, source: str, theme: str = "auto", paper: str | None = None, page: bool = False) -> Picture:
+BIG = 150   # boxes and arrows above which only P0, P2 and F are tried (a size rule, never a clock)
+
+
+def _widest(scene: Scene) -> float:
+    return max((b.w for b in scene.qa.boxes), default=100.0) if scene.qa else 100.0
+
+
+def _flip_words(first: Scene, kept: Scene) -> list[str]:
+    out = []
+    if first.qa.sideways != kept.qa.sideways:
+        out.append("flip_lr" if kept.qa.sideways else "flip_tb")
+    return out
+
+
+@functools.lru_cache(maxsize=64)
+def _checked(lang: str, source: str, view: int):
+    first = scene_of(lang, source, P0)
+    if lang == "wave":   # a waveform is drawn as written: the layout gate has nothing to repair in it
+        return first, {}
+    qa = first.qa
+    report = lq.check(qa, view)
+    what = "diagram"
+    if lq.acceptable(report):
+        return first, lq.pass_record(what, "P0", report, view)
+    if first.kind in lq.FLAT_KINDS:   # checked, with no other layout to try: what is found is listed
+        natural = report.min_text_px < 11   # too wide for the view: shown at its own size, so not a defect
+        if natural:
+            report = lq.check(qa, view, True)
+        record = lq.record(what, "pass", "", report, None, [], view, natural)
+        record["state"] = "pass" if lq.acceptable(report) else "unfixed"
+        return first, record
+    plans = lq.candidates(_widest(first), view)
+    best = (report.hard, lq.rank(report), 0)
+    kept = (first, report, plans[0])
+    big = first.nodes + first.edges > BIG
+    good = False
+    reports = {"P0": report}
+
+    def consider(index: int, plan: Plan) -> bool:
+        nonlocal best, kept
+        scene = scene_of(lang, source, plan)
+        rep = lq.check(scene.qa, view)
+        reports[plan.name] = rep
+        if (rep.hard, lq.rank(rep), index) < best:
+            best, kept = (rep.hard, lq.rank(rep), index), (scene, rep, plan)
+        return lq.acceptable(rep)
+
+    for index in ((2,) if big else (1, 2)):
+        if consider(index, plans[index]):
+            good = True
+            break
+    if not good and not big:
+        last = reports[plans[2].name]
+        if last.count("aspect") or last.count("small_text"):
+            for index in (3, 4, 5):
+                if consider(index, plans[index]):
+                    good = True
+                    break
+    if not good and best[0] > 0:
+        before = kept[1].hard
+        scene = scene_of(lang, source, plans[6])
+        rep = lq.check(scene.qa, view)
+        if rep.hard < before:
+            best, kept = (rep.hard, lq.rank(rep), 6), (scene, rep, plans[6])
+    scene, rep, plan = kept
+    natural = rep.min_text_px < 11
+    if natural:
+        rep = lq.check(scene.qa, view, True)
+    changes = _flip_words(first, scene)
+    if plan.wrap:
+        changes.append("wrap")
+    if plan.ladder:
+        changes.append("ladder")
+    record = lq.record(what, "fixed", plan.name, rep, report, changes, view, natural)
+    if plan.ladder:
+        state = "fallback" if rep.hard == 0 else "unfixed"
+    elif rep.hard or rep.score > 4 * lq.OK:
+        state = "unfixed"
+    else:
+        state = "fixed" if record["fixed"] else "pass"
+    record["state"] = state
+    return scene, record
+
+
+def checked_scene(lang: str, source: str, view: int = 680) -> tuple[Scene, dict]:
+    """The scene to show and its layout_qa record (design section 3): the first layout when it passes the checks,
+    otherwise the best of a fixed ladder of other layouts (`layout_qa.candidates`), or the plain ladder drawing.
+    Cached; read-only for callers. DiagramError as `scene_of`."""
+    scene, record = _checked(str(lang), str(source or ""), int(view))
+    return scene, copy.deepcopy(record)
+
+
+checked_scene.cache_clear = _checked.cache_clear
+
+
+def render(lang: str, source: str, theme: str = "auto", paper: str | None = None, page: bool = False,
+           view: int = 680) -> Picture:
     """The drawing, or DiagramError. A drawing that `svg.safe` would refuse is refused too."""
-    scene = scene_of(lang, source)
+    scene, qa = checked_scene(lang, source, view)
     out, width, height = to_svg(scene, theme, paper, page)
     if not svgcheck.safe(out):   # fails closed
         raise DiagramError(1, "이 다이어그램은 너무 커서 그리지 못합니다.", "too_big")
-    return Picture(out, width, height, scene)
+    return Picture(out, width, height, scene, qa)
 
 
 def why(error: DiagramError) -> str:
@@ -1859,18 +2514,45 @@ def fail_scene(error: DiagramError) -> Scene:
 MAX_DOWNLOAD = 300_000
 
 
-def figure_html(lang: str, source: str, number: int = 1, download: bool = True) -> tuple[str, bool]:
-    """(HTML, drawn) for a page: the picture (classes only: the page holds `page_css()`), the source
-    under it in a <details>, and the picture to take away as an .svg file. When it cannot be drawn:
-    a short box that says why, with the source open under it."""
+def _qa_html(qa: dict) -> str:
+    """Under a picture that was repaired: the one quiet line, and what it is made of in a closed <details>.
+    A picture that passed adds nothing to a file."""
+    if not qa or qa.get("state") not in ("fixed", "fallback", "unfixed"):
+        return ""
+    lines = [item["text"] for key in ("fixed", "left") for item in qa.get(key, ())]
+    out = f'<p class="dg-qa">{html.escape(lq.headline(qa))}</p>'
+    if lines:
+        out += ('<details class="dg-src"><summary>자세히</summary><ul>'
+                + "".join(f"<li>{html.escape(line)}</li>" for line in lines) + "</ul></details>")
+    return out
+
+
+def tally_qa(counts: dict, qa: dict | None) -> None:
+    """Count what the gate did to a picture in a page's report (`diagrams_fixed`, `diagrams_unfixed`)."""
+    state = (qa or {}).get("state")
+    if state in ("fixed", "fallback"):
+        counts["diagrams_fixed"] = counts.get("diagrams_fixed", 0) + 1
+    elif state == "unfixed":
+        counts["diagrams_unfixed"] = counts.get("diagrams_unfixed", 0) + 1
+
+
+def figure_parts(lang: str, source: str, number: int = 1, download: bool = True) -> tuple[str, bool, dict]:
+    """(HTML, drawn, qa) for a page: the picture (classes only: the page holds `page_css()`), its quiet layout
+    line when it was repaired, the source under it in a <details>, and the picture to take away as an .svg
+    file (the checked picture). When it cannot be drawn: a short box that says why, with the source open
+    under it, and qa {}."""
+    if lang == "wave":
+        from . import wave_svg
+        html_, drawn = wave_svg.figure_html(source, number, download)
+        return html_, drawn, {}
     code = html.escape(str(source or ""))
     try:
         picture = render(lang, source, page=True)
     except DiagramError as exc:
         return (f'<div class="dg-fail" role="note"><p><strong>다이어그램을 그리지 못했습니다.</strong> '
                 f"{html.escape(why(exc))}</p><details class=\"dg-src\" open><summary>다이어그램 원본</summary>"
-                f"<pre><code>{code}</code></pre></details></div>"), False
-    wide = " dg-wide" if picture.width > 1100 else ""
+                f"<pre><code>{code}</code></pre></details></div>"), False, {}
+    wide = " dg-wide" if picture.width > 1100 or picture.qa.get("natural") else ""
     tools = ""
     if download:
         alone = to_svg(picture.scene, "auto")[0]
@@ -1878,9 +2560,14 @@ def figure_html(lang: str, source: str, number: int = 1, download: bool = True) 
             data = base64.b64encode(alone.encode("utf-8")).decode("ascii")
             tools = (f'<p class="dg-tools"><a class="dg-dl" download="diagram-{int(number)}.svg" '
                      f'href="data:image/svg+xml;base64,{data}">SVG로 내려받기</a></p>')
-    return (f'<figure class="dg-fig{wide}"><div class="dg-scroll">{picture.svg}</div>'
+    return (f'<figure class="dg-fig{wide}"><div class="dg-scroll">{picture.svg}</div>{_qa_html(picture.qa)}'
             f'<details class="dg-src"><summary>다이어그램 원본 보기</summary><pre><code>{code}</code></pre></details>'
-            f"{tools}</figure>"), True
+            f"{tools}</figure>"), True, picture.qa
+
+
+def figure_html(lang: str, source: str, number: int = 1, download: bool = True) -> tuple[str, bool]:
+    """(HTML, drawn) of `figure_parts`."""
+    return figure_parts(lang, source, number, download)[:2]
 
 
 # --- what a share page may hold of it (wiki_share and chat_share check every tag) ----------------------
@@ -1889,8 +2576,8 @@ _NUM = re.compile(r"-?\d+(?:\.\d+)?")
 _POINTS = re.compile(r"(?:-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?)(?: -?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?)*")
 _D = re.compile(r"[MLQAZ0-9 .\-]+")
 _BOX = re.compile(r"-?\d+(?:\.\d+)? -?\d+(?:\.\d+)? \d+ \d+")
-_DATA = re.compile(r"data:image/svg\+xml;base64,[A-Za-z0-9+/]*={0,2}")
-_FILE = re.compile(r"diagram-\d{1,4}\.svg")
+_DATA = re.compile(r"data:(?:image/svg\+xml|application/json);base64,[A-Za-z0-9+/]*={0,2}")
+_FILE = re.compile(r"(?:diagram|wave)-\d{1,4}\.svg|wave-\d{1,4}\.json")
 SVG_TAGS = frozenset({"svg", "g", "rect", "circle", "polygon", "path", "line", "text", "title", "desc"})
 HTML_TAGS = frozenset({"figure", "details", "summary"})
 _ATTRS = {
@@ -1899,7 +2586,7 @@ _ATTRS = {
     "polygon": {"class", "points"}, "path": {"class", "d"}, "line": {"class", "x1", "y1", "x2", "y2"},
     "text": {"class", "x", "y", "text-anchor"}, "title": set(), "desc": set(),
 }
-PAGE_CLASSES = frozenset({"dg-fig", "dg-fig dg-wide", "dg-scroll", "dg-src", "dg-tools", "dg-dl", "dg-fail"})
+PAGE_CLASSES = frozenset({"dg-fig", "dg-fig dg-wide", "dg-scroll", "dg-src", "dg-tools", "dg-dl", "dg-fail", "dg-qa"})
 
 
 def attribute_ok(tag: str, name: str, value: str) -> bool | None:

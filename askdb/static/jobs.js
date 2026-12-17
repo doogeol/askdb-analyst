@@ -37,7 +37,7 @@ export function init(given) {
 // --- reading ----------------------------------------------------------------------------------------
 
 const running = () => data?.running || [];
-const lost = () => failed || !!app.state.lost;
+const lost = () => failed || !!app?.state?.lost;  // also before init(): the title may be painted by a page's AI jobs first
 const serverNow = () => Date.now() + skew;
 const ago = (iso) => (iso ? Math.max(0, Math.round((serverNow() - Date.parse(iso)) / 1000)) : null);
 

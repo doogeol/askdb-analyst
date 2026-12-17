@@ -1,0 +1,700 @@
+// 예약 작업 (design-agent §2.1, §4; docs/agent-contract.md "Phase 1"): the list, the 새 예약 작업 dialog and a job's
+// page (실행 기록, 제안, 설정). Everything the server says is put on the page as text.
+import { h, icon, fill, btn, busy, callout, confirmDialog, emptyState, errorCallout, num, openDialog, skeleton,
+  switchControl, when } from "./ui.js";
+import { view as diffView } from "./diff.js";
+
+const POLL_MS = 5000;  // only while a job runs and the view is on screen
+const WATCH_MS = 15000;  // after 지금 실행: look on, the server may not say "running" at once
+const PAGES_SHOWN = 8;
+const EVERY = [["off", "직접 실행할 때만"], ["1h", "1시간마다"], ["2h", "2시간마다"], ["3h", "3시간마다"], ["4h", "4시간마다"],
+  ["6h", "6시간마다"], ["8h", "8시간마다"], ["12h", "12시간마다"], ["24h", "매일 (시각 지정)"], ["weekdays", "평일만 매일 (시각 지정)"],
+  ["weekly", "매주 (요일과 시각)"], ["custom", "직접 입력 (시간 단위)"]];
+const FIXED = new Set(["24h", "weekdays", "weekly"]);  // run at a time of day; the others count from the last run
+const DAYS = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"];  // 0 is Monday, as the server counts
+const MAX_HOURS = 168;
+const MODES = [["suggest", "제안만"], ["auto", "자동 적용(되돌릴 수 있음)"]];
+const TONES = { running: "info", proposals: "warn", paused: "warn", failed: "crit" };
+const RESULT_TONES = { ok: "good", nothing: "", partial: "warn", failed: "crit", stopped: "", limit: "warn", interrupted: "warn" };
+const TRIGGERS = { schedule: "예약", catch_up: "놓친 실행", manual: "직접" };
+const SUBS_NOTE = "구독 내용을 AI로 보내려면 구독에서 따로 동의해야 합니다";
+const STARTS = {
+  encyclopedia: ["고른 자료를 바탕으로 주제별 백과사전 문서를 만들어 줘. 문서마다 개요와 주요 사실을 적고 근거를 표시해 줘.",
+    "제품과 기능마다 문서를 하나씩 만들어 줘. 같은 내용은 한 곳에만 적고 서로 연결해 줘.",
+    "지난번 이후 바뀐 자료만 살펴서 관련 문서를 고쳐 줘. 근거가 없는 내용은 적지 마."],
+  ask: ["지난 실행 이후 바뀐 자료를 요약하고, 확인이 필요한 점을 알려 줘.",
+    "이번 주에 눈에 띄는 변화와 그 근거를 표로 정리해 줘.",
+    "자료에서 서로 어긋나는 내용이 있는지 찾아서 알려 줘."],
+  digest: ["지난 실행 뒤 바뀐 구독 내용을 짧게 요약해 줘.",
+    "바뀐 내용 가운데 내가 확인해야 할 것만 골라 알려 줘."],
+};
+
+let app = null, box = null, hooks = null;
+let list = null, listError = null;  // GET /sched
+let options = null;  // GET /sched/options, read when a form is opened
+let cap = null;  // GET /api/sched/settings
+let jobId = null, jobTab = "runs";
+let detail = null, detailError = null;  // GET /sched/{jid}
+let form = null;  // the 설정 form of the job page, kept while it is typed in
+let open = new Map();  // proposal id -> {shown, full, node, error}
+let undone = new Map();  // run id -> what 되돌리기 did
+let applied = null;  // what 모두 적용 did
+let runningNames = new Map();  // job id -> name, of the jobs seen running
+let timer = null, watchUntil = 0, seq = 0;
+let note = null, pageBox = null, live = null, said = "";
+
+export function init(given, container, given_hooks) {
+  app = given;
+  box = container;
+  hooks = given_hooks;
+  live = h("p", { class: "ag-live", role: "status", "aria-live": "polite" });
+  pageBox = h("div", { class: "ag-page" });
+  note = h("p", { class: "ag-note", hidden: true });
+  box.append(note, live, pageBox);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && app.state.view === "agent" && (list || detail)) load();
+  });
+}
+
+export function reset() {
+  leave();
+  seq += 1;
+  list = listError = options = cap = detail = detailError = form = null;
+  jobId = null;
+  jobTab = "runs";
+  open = new Map();
+  undone = new Map();
+  applied = null;
+  runningNames = new Map();
+  said = "";
+  if (pageBox) { fill(pageBox); fill(live); note.hidden = true; }
+}
+
+export function enter(job, sub) {
+  if (job !== jobId) {
+    detail = detailError = form = applied = null;
+    open = new Map();
+    undone = new Map();
+  }
+  jobId = job;
+  jobTab = ["runs", "proposals", "settings"].includes(sub) ? sub : "runs";
+  paint();
+  load();
+}
+
+export function leave() {
+  clearTimeout(timer);
+  timer = null;
+}
+
+const api = (path, method, body) => app.api(`${app.base()}${path}`, method, body);
+const jobPath = (id) => `/sched/${encodeURIComponent(id)}`;
+const say = (text) => { said = text; live.textContent = text; };
+const kindLabel = (id) => list?.kinds.find((k) => k.id === id)?.label || id;
+const goList = () => app.go("agent", app.state.id, { tab: "jobs" });
+const goJob = (id, sub) => app.go("agent", app.state.id, { tab: "jobs", job: id, sub: sub || "runs" });
+
+// --- loading and polling -----------------------------------------------------------------------
+
+async function load() {
+  if (!app.state.id) return;
+  const turn = ++seq, base = app.base(), wanted = jobId;
+  clearTimeout(timer);
+  try {
+    const [found, settings, job] = await Promise.all([api("/sched"), app.api("/api/sched/settings").catch(() => null),
+      wanted ? api(jobPath(wanted)).catch((error) => error) : null]);
+    if (turn !== seq || base !== app.base()) return;
+    list = found;
+    listError = null;
+    if (settings) cap = settings;
+    if (wanted) {
+      if (job instanceof Error) detailError = job;
+      else {
+        detail = job;
+        detailError = null;
+      }
+    }
+  } catch (error) {
+    if (turn !== seq || base !== app.base()) return;
+    listError = error;
+  }
+  announceRuns();
+  paint();
+  again();
+}
+
+const isRunning = (job) => !!job.status.running || job.status.state === "running";
+const views = () => [...(list?.jobs || []), ...(detail ? [detail.job] : [])];
+
+// Says once that a run ended; the screen's own words for the result.
+function announceRuns() {
+  const now = new Map(views().filter(isRunning).map((job) => [job.id, job.name]));
+  for (const job of views()) {
+    if (runningNames.has(job.id) && !now.has(job.id)) {
+      say(`${job.name}: ${job.status.last_run?.word || "실행이 끝났습니다"}`);
+      runningNames.delete(job.id);
+      hooks.changed();
+    }
+  }
+  runningNames = now;
+}
+
+function again() {
+  clearTimeout(timer);
+  if (app.state.view !== "agent" || document.hidden) return;
+  if (views().some(isRunning) || Date.now() < watchUntil) timer = setTimeout(load, POLL_MS);
+}
+
+// --- painting ----------------------------------------------------------------------------------
+
+export function paint() {
+  if (!pageBox) return;
+  note.textContent = !jobId && list?.note ? list.note : "";
+  note.hidden = !note.textContent;
+  if (live.textContent !== said) live.textContent = said;
+  if (listError && !list) {
+    fill(pageBox, errorCallout(listError, "예약 작업을 불러오지 못했습니다."),
+      btn("다시 보기", load, { kind: "small", attrs: { "data-key": "job-reload" } }));
+  } else if (!list) {
+    fill(pageBox, skeleton());
+  } else if (jobId) {
+    paintJob();
+  } else {
+    paintList();
+  }
+}
+
+function paintList() {
+  const add = btn("새 예약 작업", (e) => openNew(e.currentTarget), { kind: "primary", glyph: "plus", attrs: { "data-key": "job-new" } });
+  fill(pageBox,
+    listError && errorCallout(listError),
+    list.jobs.length === 0
+      ? emptyState({ glyph: "clock", title: "아직 예약 작업이 없습니다", actions: add })
+      : [h("div", { class: "row ag-toolbar" }, add), h("ul", { class: "ag-list", "aria-label": "예약 작업 목록" }, list.jobs.map(jobRow))],
+    cap && capForm());
+}
+
+const stateChip = (status) => h("span", { class: `chip ${TONES[status.state] || ""}`.trim() }, status.word);
+
+// 병렬 일꾼: the crew's line ('일꾼 3/4 · 작성 중 · 끝 5/12') and what each worker is doing (askdb/subwork.py).
+function workerList(crew) {
+  const busy = (crew.items || []).filter((item) => item.state === "running" || item.state === "failed");
+  return h("div", { class: "ag-workers", "data-key": "ag-workers" },
+    h("p", { class: "small num", role: "status" }, crew.line),
+    busy.length > 0 && h("ul", { class: "small muted ag-worker-list" },
+      busy.slice(0, 8).map((item) => h("li", null,
+        `${item.label} · ${item.state === "running" ? (item.role_word || "진행") + " 중" : item.state_word}`))));
+}
+
+function statusLine(job) {
+  const { status } = job;
+  const running = status.running;
+  return h("div", { class: "ag-status" },
+    h("p", { class: "small num" }, status.line),
+    running && h("p", { class: "small muted num" }, running.total ? `${num(running.done)}/${num(running.total)} 단계` : "실행 중"),
+    running?.workers && workerList(running.workers),
+    !running && status.estimate && h("p", { class: "small muted", "data-key": "ag-estimate" }, status.estimate),
+    status.reason && h("p", { class: "small ag-reason" }, status.reason));
+}
+
+function runButtons(job, prefix) {
+  const running = isRunning(job);
+  return [
+    btn("지금 실행", (e) => busy(e.currentTarget, () => runNow(job)).catch(app.fail), { kind: "small", glyph: "spark",
+      attrs: { "data-key": `${prefix}-run`, disabled: running, "aria-label": `${job.name} 지금 실행` } }),
+    btn("중지", (e) => busy(e.currentTarget, () => stop(job)).catch(app.fail), { kind: "small", glyph: "stop",
+      attrs: { "data-key": `${prefix}-stop`, disabled: !running, "aria-label": `${job.name} 중지` } }),
+  ];
+}
+
+const enabledSwitch = (job, prefix, describedby) => switchControl({ label: "켬/끔", checked: job.enabled,
+  key: `${prefix}-on`, describedby, onchange: async (value) => {
+    await api(jobPath(job.id), "PATCH", { enabled: value });
+    hooks.changed();
+    await load();
+  } });
+
+function jobRow(job) {
+  const nameId = `ag-name-${job.id}`;
+  return h("li", { class: "card pad ag-row" },
+    h("div", { class: "ag-rowhead" },
+      h("button", { type: "button", class: "ag-name", id: nameId, "data-key": `job-${job.id}-open`, onclick: () => goJob(job.id) }, job.name),
+      h("span", { class: "chip" }, kindLabel(job.kind)), stateChip(job.status)),
+    statusLine(job),
+    h("div", { class: "row ag-actions" }, enabledSwitch(job, `job-${job.id}`, nameId), runButtons(job, `job-${job.id}`)));
+}
+
+async function runNow(job) {
+  await api(`${jobPath(job.id)}/run`, "POST");
+  watchUntil = Date.now() + WATCH_MS;
+  runningNames.set(job.id, job.name);
+  say(`${job.name} 실행을 시작했습니다.`);
+  await load();
+}
+
+async function stop(job) {
+  await api(`${jobPath(job.id)}/stop`, "POST");
+  say(`${job.name} 중지를 요청했습니다.`);
+  await load();
+}
+
+// The PC-wide cap of model calls a day, over all scheduled jobs.
+function capForm() {
+  const input = h("input", { type: "number", class: "input", id: "ag-cap", min: "1", max: "5000", step: "1",
+    value: String(cap.calls_day_all), "data-key": "ag-cap" });
+  const save = h("button", { type: "submit", class: "btn small", "data-key": "ag-cap-save" }, "저장");
+  return h("form", { class: "card pad stack ag-cap", novalidate: true, onsubmit: (e) => {
+    e.preventDefault();
+    busy(save, async () => {
+      cap = await app.api("/api/sched/settings", "PUT", { calls_day_all: Number(input.value) });
+      say("하루 최대 모델 호출을 저장했습니다.");
+      paint();
+    }).catch(app.fail);
+  } },
+  h("h2", { class: "section-title" }, "이 컴퓨터의 설정"),
+  h("div", { class: "field" }, h("label", { for: "ag-cap" }, "하루 최대 모델 호출 (모든 예약 작업)"),
+    h("div", { class: "row" }, input, save)));
+}
+
+// --- the form (새 예약 작업 and 설정), design §2.1 items 1-8 -------------------------------------
+
+function blank(defaults) {
+  return { name: "", kind: list.kinds.find((k) => k.ready)?.id || "", instruction: "", sources: [], wiki: [], subs: [], folder: "",
+    chat: defaults.target_chat, same_chat: false, every: "24h", at: "07:00", day: 0, hours: 3, limit: false,
+    since: "07:00", until: "22:00", catch_up: true, mode: "suggest", connection: "", budget: { ...defaults.budget } };
+}
+
+function fromJob(job) {
+  const when_ = job.when, window_ = when_.window;
+  return { ...blank(list.defaults), name: job.name, kind: job.kind, instruction: job.instruction,
+    sources: [...job.inputs.sources], wiki: [...job.inputs.wiki], subs: [...job.inputs.subs], folder: job.target.wiki_folder || "",
+    chat: job.target.chat_folder || list.defaults.target_chat, same_chat: !!job.same_chat, every: when_.every,
+    at: when_.at || "07:00", day: when_.day ?? 0, hours: when_.hours ?? 3, limit: !!window_, since: window_?.from || "07:00",
+    until: window_?.to || "22:00", catch_up: when_.catch_up, mode: job.mode, connection: job.connection || "",
+    budget: { ...job.budget } };
+}
+
+const isChat = (kind) => kind === "ask";
+const isDigest = (kind) => kind === "digest";  // reads subscriptions and nothing else (§9.4)
+const folderDefault = (v) => `${list.defaults.target_wiki}/${v.name.trim() || "<이름>"}`;
+
+// The `when` of the contract: only what the chosen interval uses.
+export function whenOf(v) {
+  return { every: v.every, at: FIXED.has(v.every) ? v.at : null, day: v.every === "weekly" ? Number(v.day) : null,
+    hours: v.every === "custom" ? Number(v.hours) : null,
+    window: v.every !== "off" && !FIXED.has(v.every) && v.limit ? { from: v.since, to: v.until } : null,
+    catch_up: v.catch_up };
+}
+
+function bodyOf(v, creating) {
+  const body = { name: v.name.trim(), instruction: v.instruction,
+    inputs: isDigest(v.kind) ? { sources: [], wiki: [], subs: v.subs } : { sources: v.sources, wiki: v.wiki, subs: [] },
+    target: isChat(v.kind) ? { wiki_folder: null, chat_folder: v.chat.trim() || list.defaults.target_chat }
+      : { wiki_folder: v.folder.trim() || `${list.defaults.target_wiki}/${v.name.trim()}`, chat_folder: null },
+    when: whenOf(v), mode: v.mode, connection: v.connection || null, same_chat: v.same_chat,
+    budget: { ...v.budget } };
+  return creating ? { ...body, kind: v.kind, enabled: true, model: null, keep: 30 } : body;
+}
+
+export const particle = (word) => {
+  const code = word.charCodeAt(word.length - 1) - 0xac00;
+  if (code < 0 || code > 11171) return "(으)로";
+  return code % 28 === 0 || code % 28 === 8 ? "로" : "으로";
+};
+
+export const field = (id, label, control, help) => h("div", { class: "field" }, h("label", { for: id }, label), control,
+  help && h("p", { class: "help" }, help));
+export const group = (legend, ...children) => h("fieldset", { class: "ag-group" }, h("legend", null, legend), ...children);
+
+export function check(key, label, checked, onchange, { disabled = false } = {}) {
+  return h("label", { class: "check" }, h("input", { type: "checkbox", checked, disabled, "data-key": key,
+    onchange: (e) => onchange(e.target.checked) }), h("span", null, label));
+}
+
+const toggle = (values, value, on) => (on ? [...values.filter((v) => v !== value), value] : values.filter((v) => v !== value));
+
+// The 언제 control, used by the job form and by 구독 (agentsubs.js). `v` holds every, at, day, hours, limit,
+// since, until, catch_up and is changed in place; whenOf(v) is the body.
+export function scheduleControl(v, p) {
+  const schedule = h("div", { class: "stack" });
+  const time = (key, name, label) => h("input", { type: "time", class: "input", id: `${p}-${key}`, value: v[name],
+    "data-key": `${p}-${key}`, "aria-label": label, oninput: (e) => { v[name] = e.target.value; } });
+
+  const paintSchedule = () => {
+    const interval = v.every !== "off" && !FIXED.has(v.every);
+    const every = h("select", { class: "input", id: `${p}-every`, "data-key": `${p}-every`,
+      onchange: (e) => { v.every = e.target.value; paintSchedule(); } },
+    EVERY.map(([value, label]) => h("option", { value, selected: value === v.every }, label)));
+    const day = h("select", { class: "input", id: `${p}-day`, "data-key": `${p}-day`, onchange: (e) => { v.day = Number(e.target.value); } },
+      DAYS.map((label, i) => h("option", { value: String(i), selected: i === Number(v.day) }, label)));
+    const hours = h("input", { type: "number", class: "input", id: `${p}-hours`, min: "1", max: String(MAX_HOURS), step: "1",
+      value: String(v.hours), "data-key": `${p}-hours`, oninput: (e) => { v.hours = e.target.value; } });
+    fill(schedule,
+      h("div", { class: "row ag-inline" }, field(`${p}-every`, "주기", every),
+        v.every === "weekly" && field(`${p}-day`, "요일", day),
+        FIXED.has(v.every) && field(`${p}-at`, "시각", time("at", "at", "시각")),
+        v.every === "custom" && field(`${p}-hours`, "시간 (1–168)", hours)),
+      interval && check(`${p}-limit`, "실행 시간대 제한", v.limit, (on) => { v.limit = on; paintSchedule(); }),
+      interval && v.limit && h("div", { class: "row ag-inline" }, field(`${p}-since`, "부터", time("since", "since", "시작 시각")),
+        field(`${p}-until`, "까지", time("until", "until", "끝 시각"))),
+      v.every !== "off" && check(`${p}-catch`, "꺼져 있던 동안 놓친 실행은 시작할 때 한 번 실행", v.catch_up, (on) => { v.catch_up = on; }));
+  };
+
+  paintSchedule();
+  return schedule;
+}
+
+// `p`: the prefix of the ids (two forms never share one). Returns {node, values()}.
+function jobFields(v, p, creating) {
+  const target = h("div", { class: "stack" }), schedule = scheduleControl(v, p);
+  const warning = h("div", { class: "stack" }), summary = h("p", { class: "ag-summary", role: "status" });
+  const limits = list.limits || { instruction: 4000 };
+
+  const paintSummary = () => {
+    const found = options.connections.find((c) => c.id === v.connection);
+    summary.textContent = found ? `자료 조각과 지시가 ${found.name}${particle(found.name)} 전송됩니다.`
+      : "자료 조각과 지시가 설정에서 정한 AI 연결로 전송됩니다.";
+    fill(warning, found && found.reason && callout(found.ready ? "warn" : "crit", h("p", { class: "message" }, found.reason)));
+  };
+
+  const paintTarget = () => {
+    if (isChat(v.kind)) {
+      fill(target,
+        field(`${p}-chat`, "대화 폴더", h("input", { type: "text", class: "input", id: `${p}-chat`, value: v.chat, maxlength: "80",
+          "data-key": `${p}-chat`, oninput: (e) => { v.chat = e.target.value; } })),
+        check(`${p}-same`, "한 대화에 이어서 쓰기", v.same_chat, (on) => { v.same_chat = on; }));
+    } else {
+      const input = h("input", { type: "text", class: "input", id: `${p}-folder`, value: v.folder, maxlength: "200",
+        placeholder: folderDefault(v), "data-key": `${p}-folder`, oninput: (e) => { v.folder = e.target.value; } });
+      fill(target, field(`${p}-folder`, "위키 폴더 (이 작업이 관리합니다)", input, "비워 두면 백과/<작업 이름>에 씁니다."));
+    }
+  };
+
+  const kinds = group("무엇을", list.kinds.map((kind) => h("label", { class: "check" },
+    h("input", { type: "radio", name: `${p}-kind`, value: kind.id, checked: kind.id === v.kind, disabled: !kind.ready || !creating,
+      "data-key": `${p}-kind-${kind.id}`, onchange: () => { v.kind = kind.id; paintStarts(); paintTarget(); paintRead(); } }),
+    h("span", null, kind.label, !kind.ready && kind.reason && h("span", { class: "help" }, ` · ${kind.reason}`)))),
+  field(`${p}-name`, "작업 이름", h("input", { type: "text", class: "input", id: `${p}-name`, value: v.name, maxlength: "80",
+    autocomplete: "off", "data-key": `${p}-name`, oninput: (e) => {
+      v.name = e.target.value;
+      const folder = target.querySelector(`#${p}-folder`);
+      if (folder) folder.placeholder = folderDefault(v);
+    } })));
+
+  const counter = h("p", { class: "help num ag-count" });
+  const count = () => { counter.textContent = `${num(v.instruction.length)} / ${num(limits.instruction)}자`; };
+  const text = h("textarea", { class: "input ag-instruction", id: `${p}-text`, rows: "6", maxlength: String(limits.instruction),
+    "data-key": `${p}-text`, oninput: (e) => { v.instruction = e.target.value; count(); } }, v.instruction);
+  count();
+  const starts = h("div", { class: "ag-starts", role: "group", "aria-label": "시작 문장" });
+  const paintStarts = () => fill(starts, (STARTS[v.kind] || STARTS.encyclopedia).map((start, i) => btn(start, () => {
+    text.value = v.instruction = (v.instruction.trim() ? `${v.instruction.trimEnd()}\n${start}` : start).slice(0, limits.instruction);
+    count();
+    text.focus();
+  }, { kind: "quiet small ag-start", attrs: { "data-key": `${p}-start-${i}` } })));
+
+  const readBox = h("div", { class: "stack" });
+  const paintRead = () => fill(readBox, ...(isDigest(v.kind) ? [
+    options.subs.length > 0 ? h("div", { class: "ag-checks", role: "group", "aria-label": "구독" },
+      h("p", { class: "help" }, SUBS_NOTE),
+      options.subs.map((sub, i) => check(`${p}-sub-${i}`, sub.name, v.subs.includes(sub.id),
+        (on) => { v.subs = toggle(v.subs, sub.id, on); }, { disabled: !sub.ai_ok && !v.subs.includes(sub.id) })))
+      : h("p", { class: "help" }, "읽을 구독이 아직 없습니다. 내 구독에서 추가하세요."),
+  ] : [
+    options.sources.length > 0 && h("div", { class: "ag-checks", role: "group", "aria-label": "자료" },
+      options.sources.map((source) => check(`${p}-src-${source.name}`, source.label || source.name, v.sources.includes(source.name),
+        (on) => { v.sources = toggle(v.sources, source.name, on); }))),
+    options.wiki_folders.length > 0 && h("div", { class: "ag-checks", role: "group", "aria-label": "위키 폴더" },
+      h("p", { class: "help" }, "위키 폴더"), options.wiki_folders.map((folder) => check(`${p}-wiki-${folder}`, folder,
+        v.wiki.includes(folder), (on) => { v.wiki = toggle(v.wiki, folder, on); }))),
+    !options.sources.length && !options.wiki_folders.length && h("p", { class: "help" }, "읽을 자료가 아직 없습니다."),
+  ]));
+  const read = group("읽을 자료", readBox);
+
+  const mode = group("적용 방식", MODES.map(([value, label]) => h("label", { class: "check" },
+    h("input", { type: "radio", name: `${p}-mode`, value, checked: value === v.mode, "data-key": `${p}-mode-${value}`,
+      onchange: () => { v.mode = value; } }), h("span", null, label))),
+  h("p", { class: "help" }, "대화를 만드는 작업에는 적용되지 않습니다."));
+
+  const number = (key, name, label) => field(`${p}-${key}`, label, h("input", { type: "number", class: "input", id: `${p}-${key}`,
+    min: "1", step: "1", value: String(v.budget[name] ?? ""), "data-key": `${p}-${key}`,
+    oninput: (e) => { v.budget[name] = Number(e.target.value); } }));
+  const limit = group("한도", h("div", { class: "row ag-inline" }, number("calls-run", "calls_run", "한 번에 모델 호출 (회)"),
+    number("calls-day", "calls_day", "하루 모델 호출 (회)"), number("pages-run", "pages_run", "한 번에 바꿀 문서 (개)")));
+
+  const select = h("select", { class: "input", id: `${p}-conn`, "data-key": `${p}-conn`,
+    onchange: (e) => { v.connection = e.target.value; paintSummary(); } },
+  h("option", { value: "", selected: !v.connection }, "설정에서 정한 연결"),
+  options.connections.map((c) => h("option", { value: c.id, selected: c.id === v.connection,
+    disabled: !c.ready && c.id !== v.connection }, c.ready ? c.name : `${c.name} (사용할 수 없음)`)));
+
+  paintStarts();
+  paintTarget();
+  paintRead();
+  paintSummary();
+  return h("div", { class: "stack ag-form" },
+    kinds,
+    h("div", { class: "field" }, h("label", { for: `${p}-text` }, "지시"), text, counter, starts),
+    read,
+    group("쓸 곳", target),
+    group("언제", schedule),
+    mode,
+    limit,
+    field(`${p}-conn`, "AI 연결", select), warning,
+    summary);
+}
+
+async function openNew(button) {
+  try {
+    await busy(button, async () => { options = await api("/sched/options"); });
+  } catch (error) {
+    app.fail(error);
+    return;
+  }
+  // The dialog opens once the button is live again, so that closing it puts the focus back there.
+  button.focus();
+  const v = blank(list.defaults);
+  const save = h("button", { type: "submit", class: "btn primary", "data-key": "job-save" }, "저장");
+  const dialog = openDialog({
+    title: "새 예약 작업", wide: true, body: jobFields(v, "ag-new", true),
+    footer: [btn("취소", () => dialog.close()), save],
+    onSubmit: () => busy(save, async () => {
+      const reply = await api("/sched", "POST", bodyOf(v, true));
+      dialog.close();
+      say(`${reply.job.name} 작업을 만들었습니다.`);
+      await load();
+    }).catch((error) => dialog.setError(error)),
+  });
+}
+
+// --- a job's page ------------------------------------------------------------------------------
+
+function paintJob() {
+  const back = btn("예약 작업 목록", goList, { kind: "quiet small ag-back", glyph: "left", attrs: { "data-key": "job-back" } });
+  if (detailError && !detail) {
+    fill(pageBox, back, errorCallout(detailError, "작업을 불러오지 못했습니다."));
+    return;
+  }
+  if (!detail || detail.job.id !== jobId) {
+    fill(pageBox, back, skeleton());
+    return;
+  }
+  const { job, proposals } = detail;
+  const nameId = `ag-title-${job.id}`;
+  const tabs = [["runs", "실행 기록"], ["proposals", `제안 ${proposals.length ? num(proposals.length) : ""}`.trim()], ["settings", "설정"]];
+  fill(pageBox,
+    back,
+    detailError && errorCallout(detailError),
+    h("div", { class: "ag-rowhead" }, h("h2", { class: "ag-title", id: nameId }, job.name),
+      h("span", { class: "chip" }, kindLabel(job.kind)), stateChip(job.status)),
+    statusLine(job),
+    h("div", { class: "row ag-actions" }, enabledSwitch(job, "jobpage", nameId), runButtons(job, "jobpage")),
+    h("nav", { class: "seg fit", "aria-label": "작업 화면" }, tabs.map(([id, label]) => h("a",
+      { href: app.hashOf("agent", { tab: "jobs", job: job.id, sub: id }), "aria-current": id === jobTab ? "page" : null,
+        "data-key": `jobtab-${id}` }, label))),
+    jobTab === "runs" ? runList() : jobTab === "proposals" ? proposalList() : settingsTab());
+}
+
+const pageLink = (page) => h("a", { href: app.hashOf("wiki", { rest: page.split("/") }) }, page);
+
+function pageNames(word, pages) {
+  if (!pages.length) return null;
+  const shown = pages.slice(0, PAGES_SHOWN);
+  return h("p", { class: "small ag-pages" }, `${word}: `, shown.map((page, i) => [i ? ", " : "", pageLink(page)]),
+    pages.length > shown.length && ` 외 ${num(pages.length - shown.length)}개`);
+}
+
+function runList() {
+  const { job, runs } = detail;
+  if (!runs.length) return h("p", { class: "help" }, "아직 실행한 적이 없습니다.");
+  return h("ul", { class: "ag-list", "aria-label": "실행 기록" }, runs.map((run) => {
+    const pages = run.pages, result = undone.get(run.id);
+    return h("li", { class: "card pad stack ag-run" },
+      h("div", { class: "ag-rowhead" },
+        h("b", { class: "num" }, when(run.started)),
+        h("span", { class: "chip" }, TRIGGERS[run.trigger] || run.trigger),
+        h("span", { class: `chip ${RESULT_TONES[run.result] || ""}`.trim() }, run.word),
+        run.undone && h("span", { class: "chip" }, "되돌림")),
+      h("p", { class: "small muted num" }, [`모델 호출 ${num(run.calls)}회`, `새 문서 ${num(pages.created.length)}개`,
+        `바꾼 문서 ${num(pages.updated.length)}개`, `제안 ${num(pages.proposed.length)}개`].join(" · ")),
+      run.error && h("p", { class: "small ag-reason" }, run.error),
+      pageNames("새 문서", pages.created), pageNames("바꾼 문서", pages.updated), pageNames("제안", pages.proposed),
+      pages.skipped.length > 0 && h("ul", { class: "ag-skipped" }, pages.skipped.map((skip, i) => h("li", { class: "row" },
+        h("span", { class: "small grow" }, `${skip.page}: ${skip.reason}`),
+        btn("다시 맡기기", (e) => busy(e.currentTarget, () => reclaim(job, skip.page)).catch(app.fail),
+          { kind: "quiet small", attrs: { "data-key": `reclaim-${run.id}-${i}`, "aria-label": `${skip.page} 다시 맡기기` } })))),
+      result && h("div", { class: "small ag-undo" },
+        h("p", null, result.restored.length ? `되돌린 문서: ${result.restored.join(", ")}` : "되돌린 문서가 없습니다."),
+        result.skipped.map((skip) => h("p", null, `${skip.page}: ${skip.reason}`))),
+      run.can_undo && h("div", { class: "row" }, btn("되돌리기", (e) => undo(job, run, e.currentTarget),
+        { kind: "small", glyph: "history", attrs: { "data-key": `undo-${run.id}` } })));
+  }));
+}
+
+async function reclaim(job, page) {
+  await api(`${jobPath(job.id)}/reclaim`, "POST", { page });
+  say(`${page} 문서를 다시 맡겼습니다.`);
+  await load();
+}
+
+async function undo(job, run, button) {
+  if (!(await confirmDialog({ title: "되돌리기", text: "이 실행이 바꾼 문서를 되돌릴까요? 그 뒤에 고친 문서는 그대로 둡니다.",
+    ok: "되돌리기" }))) return;
+  await busy(button, async () => {
+    const result = await api(`${jobPath(job.id)}/runs/${encodeURIComponent(run.id)}/undo`, "POST");
+    undone.set(run.id, result);
+    say(`되돌린 문서 ${num(result.restored.length)}개, 그대로 둔 문서 ${num(result.skipped.length)}개`);
+    hooks.changed();
+    await load();
+  }).catch(app.fail);
+}
+
+// --- 제안 ---------------------------------------------------------------------------------------
+
+const proposalPath = (jid, pid) => `${jobPath(jid)}/proposals/${encodeURIComponent(pid)}`;
+
+function proposalList() {
+  const { job, proposals } = detail;
+  const all = proposals.length > 1 && h("div", { class: "row" }, btn("모두 적용", (e) => applyAll(job, e.currentTarget),
+    { kind: "small", attrs: { "data-key": "apply-all" } }));
+  const summary = applied && h("div", { class: "stack" },
+    h("p", { class: "small" }, `적용 ${num(applied.applied)}개`),
+    applied.failed.map((f) => h("p", { class: "small ag-reason" }, `${f.page}: ${f.reason}`)));
+  if (!proposals.length) return h("div", { class: "stack" }, summary, h("p", { class: "help" }, "확인할 제안이 없습니다."));
+  return h("div", { class: "stack" }, summary, all, h("ul", { class: "ag-list", "aria-label": "제안 목록" }, proposals.map((p) => {
+    const state = open.get(p.id);
+    return h("li", { class: "card pad stack ag-proposal" },
+      h("div", { class: "ag-rowhead" }, h("b", null, p.title || p.page),
+        h("span", { class: "chip" }, p.op === "create" ? "새 문서" : "수정"), p.stale && h("span", { class: "chip warn" }, "오래됨")),
+      h("p", { class: "small muted ag-pagepath" }, p.page),
+      p.why && h("p", { class: "small" }, p.why),
+      state?.error && callout("warn", h("p", { class: "message" }, state.error)),
+      h("div", { class: "row ag-actions" },
+        btn(state?.shown ? "차이 닫기" : "차이 보기", (e) => busy(e.currentTarget, () => showDiff(job, p.id)).catch(app.fail),
+          { kind: "quiet small", glyph: "diff", attrs: { "data-key": `diff-${p.id}`, "aria-expanded": String(!!state?.shown) } }),
+        btn("적용", (e) => busy(e.currentTarget, () => apply(job, p)).catch(app.fail),
+          { kind: "small primary", attrs: { "data-key": `apply-${p.id}`, "aria-label": `${p.title || p.page} 적용` } }),
+        btn("버리기", (e) => busy(e.currentTarget, () => discard(job, p)).catch(app.fail),
+          { kind: "small", attrs: { "data-key": `discard-${p.id}`, "aria-label": `${p.title || p.page} 버리기` } })),
+      state?.shown && h("div", { class: "ag-diff" }, state.node || skeleton()));
+  })));
+}
+
+// The wiki's own comparison of two texts, drawn by diff.js.
+export async function drawDiff(full) {
+  if (full.before === full.after) return h("p", { class: "help" }, "달라진 곳이 없습니다.");
+  const reply = await api("/wiki/diff", "POST",
+    { a: { text: full.before, name: "지금 글" }, b: { text: full.after, name: "제안" } });
+  if (!reply.patch?.text) return h("p", { class: "help" }, "달라진 곳이 없습니다.");
+  const node = diffView(reply.patch.text, { mode: "unified" });
+  return reply.patch.truncated
+    ? h("div", { class: "stack" }, h("p", { class: "help" }, "차이가 매우 길어 앞부분만 보여 줍니다."), node) : node;
+}
+
+// Reads the proposal again and draws it. `shown`: open even if it was closed.
+async function refreshDiff(job, pid) {
+  const full = await api(proposalPath(job.id, pid));
+  const state = open.get(pid) || {};
+  open.set(pid, { ...state, shown: true, node: await drawDiff(full) });
+}
+
+async function showDiff(job, pid) {
+  const state = open.get(pid);
+  if (state?.shown) {
+    open.set(pid, { ...state, shown: false });
+  } else if (state?.node) {
+    open.set(pid, { ...state, shown: true });
+  } else {
+    await refreshDiff(job, pid);
+  }
+  paint();
+}
+
+async function apply(job, p) {
+  try {
+    await api(`${proposalPath(job.id, p.id)}/apply`, "POST");
+  } catch (error) {
+    if (error.code !== "changed") throw error;
+    open.set(p.id, { error: error.message, shown: true });
+    await refreshDiff(job, p.id);
+    say(error.message);
+    await load();
+    return;
+  }
+  open.delete(p.id);
+  say(`${p.page} 문서에 적용했습니다.`);
+  hooks.changed();
+  app.wikiChanged();
+  await load();
+}
+
+async function discard(job, p) {
+  await api(`${proposalPath(job.id, p.id)}/discard`, "POST");
+  open.delete(p.id);
+  say(`${p.page} 제안을 버렸습니다.`);
+  hooks.changed();
+  await load();
+}
+
+async function applyAll(job, button) {
+  if (!(await confirmDialog({ title: "모두 적용", text: `제안 ${num(detail.proposals.length)}개를 모두 적용할까요?`, ok: "모두 적용" }))) return;
+  await busy(button, async () => {
+    applied = await api(`${jobPath(job.id)}/proposals/apply-all`, "POST");
+    open = new Map();
+    say(`적용 ${num(applied.applied)}개, 실패 ${num(applied.failed.length)}개`);
+    hooks.changed();
+    app.wikiChanged();
+    await load();
+  }).catch(app.fail);
+}
+
+// --- 설정 ---------------------------------------------------------------------------------------
+
+function settingsTab() {
+  const { job } = detail;
+  if (!form || form.id !== job.id) {
+    form = { id: job.id, node: h("div", { class: "stack" }, skeleton()) };
+    buildSettings(job, form);
+  }
+  return form.node;
+}
+
+async function buildSettings(job, target) {
+  try {
+    options = await api("/sched/options");
+  } catch (error) {
+    fill(target.node, errorCallout(error));
+    return;
+  }
+  if (form !== target) return;
+  const v = fromJob(job);
+  const problem = h("div");
+  const save = h("button", { type: "submit", class: "btn primary", "data-key": "settings-save" }, "저장");
+  const remove = btn("삭제", () => removeJob(job), { kind: "danger small", glyph: "trash", attrs: { "data-key": "settings-delete" } });
+  fill(target.node, h("form", { class: "stack", novalidate: true, onsubmit: (e) => {
+    e.preventDefault();
+    busy(save, async () => {
+      fill(problem);
+      await api(jobPath(job.id), "PATCH", bodyOf(v, false));
+      form = null;
+      say("설정을 저장했습니다.");
+      hooks.changed();
+      await load();
+    }).catch((error) => fill(problem, errorCallout(error)));
+  } }, jobFields(v, "ag-edit", false), problem, h("div", { class: "row ag-actions" }, save, remove)));
+}
+
+async function removeJob(job) {
+  if (!(await confirmDialog({ title: "예약 작업 삭제", text: `‘${job.name}’ 작업을 삭제할까요? 만든 문서는 남습니다. 제안과 실행 기록은 지워집니다.`,
+    ok: "삭제", danger: true }))) return;
+  try {
+    await api(jobPath(job.id), "DELETE");
+  } catch (error) {
+    app.fail(error);
+    return;
+  }
+  form = detail = null;
+  say(`${job.name} 작업을 삭제했습니다.`);
+  hooks.changed();
+  goList();
+}

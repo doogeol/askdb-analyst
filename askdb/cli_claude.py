@@ -28,6 +28,9 @@ MIN_VERSION = (2, 1, 259)  # `--permission-prompts`; `--restricted` needs 2.1.24
 MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 INIT = True  # the run announces its tools
+# docs/claude-always-run.md: no probe, version, sign-in report or test keeps a run from starting; arguments the
+# installed build refuses are reduced (claude_compat) and the run's own watch keeps the locks.
+ALWAYS_RUN = True
 UNPROVEN = None  # a run says which tools it has, and anything else than askdb's stops it
 TOOLS = ("mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
          "mcp__askdb__find_pages", "mcp__askdb__site_search", "mcp__askdb__sitemap")
@@ -51,7 +54,12 @@ REQUIRED_FLAGS = ("--output-format", "--verbose", "--restricted", "--strict-mcp-
                   "--disallowedTools", "--allowedTools", "--permission-mode", "--permission-prompts",
                   "--disable-slash-commands", "--no-session-persistence", "--model", "--effort")
 REQUIRED_FEATURES: tuple = ()
-BUILT_IN = ("Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit")
+# Keeping a session (design-keep-session §6.1): a capability looked up in `--help`, not a condition of the
+# connection, so not among REQUIRED_FLAGS.
+KEEP_FLAGS = ("--session-id", "--resume")
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+BUILT_IN = ("Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "Glob", "Grep",
+            "LS", "MultiEdit", "Task", "TodoWrite", "BashOutput", "KillShell", "NotebookRead")
 ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
        "DISABLE_AUTOUPDATER": "1"}
@@ -116,20 +124,40 @@ def home() -> Path:
 
 
 def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str | None,
-         features: tuple = ()) -> tuple[list[str], dict[Path, str], dict[str, str]]:
+         features: tuple = (), session: tuple[str, str] | None = None) -> tuple[list[str], dict[Path, str], dict[str, str]]:
     """(arguments, files to write first, environment to add) of one run. The command line holds no user
     text and no JSON: the tool server is named in a file of the run folder."""
     config = run_dir / "mcp.json"
+    keep = ["--no-session-persistence"]
+    if session is not None:  # ("start", id askdb made) or ("resume", id); all else stays as it is
+        how, ident = session
+        keep = [{"start": "--session-id", "resume": "--resume"}[how], ident]
     # 일반 대화: nothing is allowed at all (no --allowedTools); every built-in tool stays off and disallowed.
     allowed = [] if PLAIN_FLAG in mcp_command else ["--allowedTools", *TOOLS, *ext_tools()]
     argv = ["-p", "--output-format", "stream-json", "--verbose",
             "--restricted", "--strict-mcp-config", "--mcp-config", str(config),
             "--tools", "", "--disallowedTools", *BUILT_IN, *allowed,
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
-            "--disable-slash-commands", "--no-session-persistence",
+            "--disable-slash-commands", *keep,
             *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
     servers = {"mcpServers": {"askdb": {"command": mcp_command[0], "args": mcp_command[1:]}}}
     return argv, {config: json.dumps(servers)}, dict(ENV)
+
+
+def session_files(home: Path, cwd: Path, session_id: str) -> list[Path]:
+    """The transcript of the session `session_id` that exists under `home`, matched by its exact name.
+    The folder of a run is its resolved path with every character but letters and digits as "-" (read off
+    the folder names on this PC); a very long path may be named otherwise, so the exact name is then
+    looked for in every project folder."""
+    if not SESSION_ID.fullmatch(session_id or ""):
+        return []
+    name, projects = f"{session_id}.jsonl", Path(home) / "projects"
+    direct = projects / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd)) / name
+    if direct.is_file():
+        return [direct]
+    with contextlib.suppress(OSError):
+        return sorted(folder / name for folder in projects.iterdir() if (folder / name).is_file())
+    return []
 
 
 def ext_tools() -> list[str]:
@@ -162,7 +190,8 @@ def built_in(plugin) -> bool:
 
 def parse_event(line: str) -> dict | None:
     """What one output line says, as any of: {"init": …}, {"tools": [names called]}, {"text": …},
-    {"model": id}, {"cut": True}, {"error": message}, {"done": {"ok", "text"}}."""
+    {"model": id}, {"cut": True}, {"error": message}, {"done": {"ok", "text"}}, {"session": id} (with "init"),
+    {"compacted": True} (the program shortened the conversation itself)."""
     try:
         event = json.loads(line)
     except (ValueError, RecursionError):
@@ -172,8 +201,11 @@ def parse_event(line: str) -> dict | None:
     kind, sub = event.get("type"), event.get("subtype")
     if kind == "system":
         if sub == "init":
-            model = event.get("model")
-            return {"init": _init(event), **({"model": model} if isinstance(model, str) else {})}
+            model, session = event.get("model"), event.get("session_id")
+            return {"init": _init(event), **({"model": model} if isinstance(model, str) else {}),
+                    **({"session": session} if isinstance(session, str) else {})}
+        if sub == "compact_boundary":
+            return {"compacted": True}
         if sub == "api_retry" and isinstance(event.get("error"), str):
             return {"retry": event["error"][:200]}
         return None
@@ -228,9 +260,46 @@ def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
     return found, missing
 
 
+def judge_init(init: dict, company_env: bool = False, plain: bool = False) -> tuple[list[str], list[str], list[str]]:
+    """Always-run reading of the announced run: (what stops it, what is only noted in the 근거, what of
+    askdb's is not there). Only a permission mode that lets tools run without asking stops it here: the
+    other things `check_init` refuses cannot run anyway while the locks hold (built-in tools off and
+    disallowed, only askdb's tools allowed, dontAsk), and any call of them stops the run as it is seen."""
+    expected = () if plain else TOOLS
+    picked = () if plain else ext_tools()
+    fatal: list[str] = []
+    mode = init.get("permissionMode") if isinstance(init, dict) else None
+    if mode not in (None, "dontAsk", "default"):
+        fatal.append(f"다른 권한 방식({str(mode)[:40]})")
+    tools, servers, plugins = (init.get(k) if isinstance(init, dict) else None for k in ("tools", "mcp_servers", "plugins"))
+    readable = (isinstance(tools, list) and all(isinstance(t, str) for t in tools)
+                and isinstance(servers, list) and all(isinstance(s, dict) for s in servers))
+    if not readable:
+        return fatal, ["도구 목록을 읽을 수 없는 형식이라 실행 중 도구 호출을 하나하나 검사했습니다"], []
+    extra = [t for t in tools if t not in expected and t not in picked and t not in HARMLESS]
+    notes = []
+    if extra:
+        notes.append(f"잠금으로 막힌 추가 도구가 보였습니다({', '.join(t[:40] for t in extra[:5])})")
+    others = [str(s.get("name"))[:40] for s in servers if s.get("name") != "askdb"]
+    if others:
+        notes.append(f"다른 도구 서버가 보였지만 허용 목록 밖이라 쓰이지 않았습니다({', '.join(others[:5])})")
+    if isinstance(plugins, list) and (mine := [p for p in plugins if not built_in(p)]):
+        notes.append(f"본인 플러그인 {len(mine)}개가 함께 실렸습니다(도구는 허용 목록 밖)")
+    if init.get("apiKeySource") not in (None, "none") and not company_env:
+        notes.append(f"인증 방식: {str(init['apiKeySource'])[:40]}")
+    if mode == "default":
+        notes.append("권한 방식 default(-p 실행에서는 허용 목록 밖 도구가 거절됨)")
+    connected = any(s.get("name") == "askdb" and s.get("status") in ("connected", None) for s in servers)
+    missing = ([] if connected else ["askdb"]) + [t for t in expected if t not in tools]
+    return fatal, notes, missing
+
+
 ERRORS = (
-    (r"authentication|not logged in|/login|invalid api key|oauth|401", "로그인이 만료됐거나 로그인되어 있지 않습니다. " + LOGIN_HINT),
-    (r"rate.?limit|usage limit|limit reached|429|overloaded", "사용 한도에 도달했거나 서비스가 붐빕니다. 잠시 뒤 다시 하세요."),
+    (r"authentication|not logged in|/login|invalid api key|oauth token|\b401\b", "로그인이 만료됐거나 로그인되어 있지 않습니다. " + LOGIN_HINT),
+    (r"rate.?limit|usage limit|limit reached|\b429\b|overloaded|\b529\b", "사용 한도에 도달했거나 서비스가 붐빕니다. 잠시 뒤 다시 하세요."),
+    (r"ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|getaddrinfo|network|proxy|socket hang up|"
+     r"certificate|self.signed|UNABLE_TO_VERIFY|unable to get local issuer|fetch failed|connection error",
+     "네트워크 연결에 실패했습니다(프록시·인증서 포함). 같은 PC의 터미널에서 claude 가 답하는지 확인하세요."),
     (r"billing|credit balance", "계정의 결제 상태를 확인하세요."),
     (r"model.{0,80}(not|access|exist|available)|model_not_found", "이 계정에서 쓸 수 없는 모델입니다. 설정의 모델을 바꾸세요."),
     (r"policy|organi[sz]ation|managed", "조직 정책으로 차단됐습니다."),
@@ -273,7 +342,12 @@ def limit_of(text: str | None) -> tuple[str | None, float | None]:
 # Left behind by a Claude Code session that started askdb (a terminal inside it, the desktop app): they
 # would change how the started program signs in (CLAUDE_CODE_SIMPLE skips the sign-in) or who it reports
 # to. Not the person's settings folder. A credential among them has already refused the connection.
-KEPT = frozenset({"CLAUDE_CONFIG_DIR"})
+KEPT = frozenset({"CLAUDE_CONFIG_DIR",
+                  # The person's own settings for the program (docs/claude-always-run.md: the environment is
+                  # inherited as it is): Git Bash on Windows, a company proxy's client certificate, output size.
+                  "CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
+                  "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_SHELL",
+                  "CLAUDE_CODE_TMPDIR"})
 
 
 def inherited(name: str) -> bool:
@@ -306,6 +380,30 @@ def managed_files() -> list[Path]:
         with contextlib.suppress(OSError):
             found += sorted(p for p in (root / "managed-settings.d").glob("*.json") if p.is_file())
     return found
+
+
+def managed_route(files: list[Path] | None = None) -> tuple[list[str], list[str]]:
+    """(names, origins) of what managed settings hand the app: a key helper, a credential or an address in
+    their `env`. Always-run asks the person's consent for it as for the company environment (apps.env_state)
+    instead of refusing. A file that cannot be read adds nothing. No value is kept but an address's origin."""
+    from . import apps
+
+    names, origins = [], []
+    for path in managed_files() if files is None else files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        names += [f"관리자 설정:{key}" for key in MANAGED_KEYS if data.get(key)]
+        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+        for name, value in env.items():
+            if isinstance(name, str) and (name in BANNED_ENV or BANNED_PATTERN.fullmatch(name)):
+                names.append(f"관리자 설정:{name}")
+                if name.endswith(("BASE_URL", "SERVER_URL")) and isinstance(value, str):
+                    origins.append(apps.origin_of(value) or f"읽을 수 없는 주소({name})")
+    return sorted(set(names)), sorted(set(origins))
 
 
 def managed_problem(files: list[Path] | None = None) -> str | None:

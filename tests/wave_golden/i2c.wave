@@ -1,0 +1,8 @@
+제목: I²C 한 바이트 쓰기
+head: tick 0
+[I²C]
+SCL: 1.0ppppppppp01.
+SDA: 10.========0..1 | b7, b6, b5, b4, b3, b2, b1, b0
+[/]
+ACK: z.........0.z.. node=...........a
+note: 9번째 클럭에서 받는 쪽이 SDA 를 낮춰 응답(ACK)합니다.

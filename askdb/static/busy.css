@@ -1,0 +1,28 @@
+/* The mark of work in a row (busy.js): a turning ring while it runs, a soft dot while it waits for the person.
+   Only transform and opacity move. Shapes differ, so the colour is never the only sign. */
+.bz{display:inline-grid;place-items:center;flex:none;width:12px;height:12px;box-sizing:border-box;color:var(--ink2)}
+.bz[data-bz=idle]{visibility:hidden}
+.bz>*{grid-area:1/1}
+.bz-ring{width:12px;height:12px;box-sizing:border-box;border-radius:50%;border:2px solid var(--accent);border-right-color:transparent;animation:bz-turn .8s linear infinite}
+.bz-dots{display:none;gap:1px;align-items:center}
+.bz-dots i{display:block;width:3px;height:3px;border-radius:50%;background:var(--accent)}
+.bz-pulse{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:bz-soft 1.6s ease-in-out 3}
+.bz .bz-icon{width:12px;height:12px;stroke-width:2.2}
+.bz[data-bz=failed]{color:var(--crit)}
+.bz[data-bz=queued]{color:var(--info)}
+.bz-sq{width:8px;height:8px;background:var(--ink2)}
+@keyframes bz-turn{to{transform:rotate(360deg)}}
+@keyframes bz-soft{0%,100%{opacity:1}50%{opacity:.35}}
+:root[data-hidden] .bz *{animation-play-state:paused}
+@media (prefers-reduced-motion:reduce){
+  .bz-ring{display:none;animation:none}
+  .bz-dots{display:flex}
+  .bz-pulse{animation:none}
+}
+@media (forced-colors:active){
+  .bz{forced-color-adjust:none;color:CanvasText}
+  .bz-ring{border-color:Highlight;border-right-color:transparent}
+  .bz-dots i,.bz-pulse{background:Highlight}
+  .bz-sq{background:CanvasText}
+  .bz[data-bz=failed],.bz[data-bz=queued]{color:CanvasText}
+}

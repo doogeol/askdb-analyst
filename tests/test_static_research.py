@@ -53,7 +53,7 @@ def test_every_address_is_one_of_the_routes():
     assert "const base = (project = app.state.id) => `${app.base(project)}/research`;" in js
     assert "const rurl = (rid, project) => `${base(project)}/${encodeURIComponent(rid)}`;" in js
     absolute = set(re.findall(r"[\"'`](/api/[^\"'`]*)[\"'`]", js))
-    assert absolute == {"/api/research/settings"}
+    assert absolute == {"/api/research/settings", "/api/autopilot"}  # 알아서 다하기 (web_autopilot.py)
     # what follows a base: fixed words, or the path given to `act`
     after_base = set(re.findall(r"\$\{base\(\w*\)\}([^`]*)`", js))
     assert after_base <= {"", "/mode", "?chat=${encodeURIComponent(cid)}", "/${encodeURIComponent(rid)}"}, after_base
@@ -90,8 +90,9 @@ def test_ask_js_hooks_are_few_and_marked():
     assert len(re.findall(r"\bresearch\.(?!js)", ask)) <= 8
     assert ask.count("// research.js:") == 5
     submit = ask[ask.index("async function submit(given, once = null) {"):]
-    first = submit.split("\n")[1]
-    assert first.strip().startswith("if (given === undefined && !once && research.on() && !plainNow()) return research.start();")
+    first = "\n".join(submit.split("\n")[1:4])  # the answer stays at its last line as the card is followed (scrollbottom)
+    assert first.strip().startswith("if (given === undefined && !once && research.on() && !plainNow())")
+    assert "return research.start();" in first
     assert "scopeButton.after(research.init(app, { input, after: pendingBox," in ask
     assert "return research.decorate(cid, entry, h(\"section\", { class: \"entry\" }," in ask
 
@@ -106,6 +107,8 @@ def test_the_switch_and_the_polling():
 
 def test_the_stylesheet():
     css = text("research.css")
-    for selector in (".rs-toggle[aria-pressed=true]", ".rs-card", ".rs-outline", "position:sticky", ".rs-cite", ".rs-hit"):
+    for selector in (".rs-toggle[aria-pressed=true]", ".rs-card", ".rs-outline", ".rs-cite", ".rs-hit"):
         assert selector in css, selector
+    # the 목차 scrolls with the report and never covers its text (bug 0.8.9: it was sticky at the top of the thread)
+    assert ".rs-outline{position:static;" in css and "z-index" not in css[css.index(".rs-outline{"):css.index(".rs-outline summary")]
     assert "var(--" in css

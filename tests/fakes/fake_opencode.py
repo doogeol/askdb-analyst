@@ -4,6 +4,10 @@ FAKE_DELAY is the number of seconds a `run` waits before it answers.
 FAKE_CATALOG answers `api --standalone GET /api/model[/default]`: "variants", "novariants", "404", or a JSON
 text of its own; unset, `api` fails as an OpenCode without it would. FAKE_GRAND logs a grandchild
 (`sleep`) that `serve` and `run` start, for the tests that look for what a stop leaves behind.
+A `run` names a session (`sessionID` in its events) when it got `--session`/`--continue` or FAKE_SESSIONS is
+set; sessions are remembered under FAKE_HOME/opencode. FAKE_MODE=resume-fails, resume-no-init (no `sessionID`),
+resume-extra-tool act only on a continued run; no-resume-help leaves the two flags out of `run --help`.
+FAKE_PIDS names a file that gets "<role> <pid>" of every `serve` and `run`.
 It reads the layer askdb wrote, starts the MCP server named there and talks to it,
 the way askdb expects the real program to.
 """
@@ -15,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 MODE = os.environ.get("FAKE_MODE", "ok")
 NOISE = "https://llm.corp.example/v1 10.1.2.3 sk-abc123def456ghi789jkl012mno"
@@ -38,7 +43,41 @@ def log(**entry):
             msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+SESSION = None  # the session of this run, named in its events
+RESUMED = False
+
+
+def note_pid(role):
+    if os.environ.get("FAKE_PIDS"):
+        with open(os.environ["FAKE_PIDS"], "a", encoding="utf-8") as file:
+            file.write(f"{role} {os.getpid()}\n")
+
+
+def keep(asked, cont):
+    """Take or make the session of a `run`; a continued one must be known when FAKE_HOME is set."""
+    global SESSION, RESUMED
+    RESUMED = bool(asked or cont)
+    if not (RESUMED or os.environ.get("FAKE_SESSIONS")):
+        return
+    folder = os.path.join(os.environ["FAKE_HOME"], "opencode") if os.environ.get("FAKE_HOME") else None
+    known = sorted(os.listdir(folder), key=lambda n: os.path.getmtime(os.path.join(folder, n))) \
+        if folder and os.path.isdir(folder) else []
+    ident = asked or (known[-1] if cont and known else None)
+    if RESUMED and (MODE == "resume-fails" or (folder and ident not in known)):
+        emit(type="error", error={"type": "session.not-found", "message": f"Session not found: {ident}"})
+        sys.exit(1)
+    ident = ident or "ses_" + uuid.uuid4().hex
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, ident), "a", encoding="utf-8") as file:
+            file.write("turn\n")
+    if not (RESUMED and MODE == "resume-no-init"):
+        SESSION = ident
+
+
 def emit(**event):
+    if SESSION:
+        event["sessionID"] = SESSION
     print(json.dumps(event), flush=True)
 
 
@@ -190,7 +229,7 @@ async def work(prompt):
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+            if prompt.startswith("[일반 대화]") or (RESUMED and "--plain" in command):  # a question of 일반 대화: the server must list nothing
                 names = [tool.name for tool in (await session.list_tools()).tools]
                 log(plain_tools=names, permissions=layer()["permissions"])
                 if MODE == "plain-tool":
@@ -250,6 +289,13 @@ def main(argv):
         stream.reconfigure(encoding="utf-8")
     prompt, files, pictures = None, [], []
     given = list(argv)
+    asked, cont = None, False
+    if argv[0] == "run" and argv[-1] != "--help":
+        if "--session" in argv:
+            at = argv.index("--session")
+            asked, argv = argv[at + 1], argv[:at] + argv[at + 2:]
+        if "--continue" in argv:
+            cont, argv = True, [a for a in argv if a != "--continue"]
     while "--file" in argv:  # the pictures of a question: what they are is logged, not their bytes
         at = argv.index("--file")
         with open(argv[at + 1], "rb") as file:
@@ -270,11 +316,14 @@ def main(argv):
     elif argv[-1] == "--help":
         print("usage: opencode " + " ".join(argv[:-1]))
         print("  --model   provider/model")
+        if argv[0] == "run" and MODE != "no-resume-help":
+            print("  --session   session id to continue\n  --continue  continue the last session")
     elif argv in (["models", "--standalone"], ["models"]):
         print("corp/llm-a\ncorp/llm-b")
     elif argv[:3] == ["api", "--standalone", "GET"]:
         api(argv[3])
     elif argv[0] == "serve":
+        note_pid("serve")
         grandchild("serve")
         print("server listening on http://127.0.0.1:1", flush=True)
         time.sleep(300)
@@ -290,6 +339,11 @@ def main(argv):
         else:
             mcp_list()
     elif argv[0] == "run":
+        note_pid("run")
+        keep(asked, cont)
+        if RESUMED and MODE == "resume-extra-tool":
+            emit(type="tool_use", part={"tool": "bash"})
+            time.sleep(300)
         if "--model" in argv:
             model, _, variant = argv[argv.index("--model") + 1].partition("#")
             provider = direct_provider()

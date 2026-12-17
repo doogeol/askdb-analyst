@@ -125,7 +125,7 @@ def test_a_call_that_does_not_answer_is_ended(project, monkeypatch):
 
     async def go():
         async with served(project, expose(sid)) as (srv, _):
-            with pytest.raises(ToolError, match="1초 안에 답하지 않아"):
+            with pytest.raises(ToolError, match="외부 도구\(MCP\) 호출. 시간 제한\(1초\)"):
                 await asyncio.wait_for(srv.call_tool(expose(sid), {"text": "x"}), 20)
     asyncio.run(go())
     assert json.loads(audit_text().splitlines()[-1])["outcome"] == "timeout"

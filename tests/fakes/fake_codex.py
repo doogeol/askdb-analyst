@@ -3,6 +3,9 @@
 It reads the arguments askdb gave, starts the MCP server named in the `-c mcp_servers...` settings, talks
 to it and prints JSON lines shaped as the vendor documents them. No real program was ever asked anything.
 FAKE_LOGIN is the sign-in `login status` reports: "plan" (default), "api_key", "none".
+An `exec` without `--ephemeral`, and `exec resume <id>`, keep <home>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl,
+home being CODEX_HOME or FAKE_HOME. FAKE_MODE=resume-fails, resume-no-init (no `thread.started`),
+resume-extra-tool act only on a resumed run; no-resume-help leaves a flag out of `exec resume --help`.
 """
 import asyncio
 import hashlib
@@ -13,12 +16,53 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 MODE = os.environ.get("FAKE_MODE", "ok")
 FLAGS = ("--config --disable --enable --model --sandbox --cd --json --ephemeral --skip-git-repo-check "
          "--ignore-user-config --ignore-rules --strict-config")
 FEATURES = ("shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks", "multi_agent", "memories",
             "something_new")
+
+
+RESUMED = False
+
+
+def home():
+    return os.environ.get("CODEX_HOME") or os.environ.get("FAKE_HOME")
+
+
+def rollout(ident):
+    """The file of the session, or None."""
+    for root, _, names in os.walk(os.path.join(home() or "", "sessions")) if home() else ():
+        for name in names:
+            if name.startswith("rollout-") and name.endswith(f"-{ident}.jsonl"):
+                return os.path.join(root, name)
+    return None
+
+
+def keep(argv, prompt):
+    """The id of the session this run keeps (None for `--ephemeral`), its file written or appended to."""
+    if RESUMED:
+        ident = argv[2]
+        path = rollout(ident)
+        if MODE == "resume-fails" or path is None:
+            print(f"Error: session not found: {ident}", file=sys.stderr)
+            sys.exit(1)
+    elif "--ephemeral" in argv:
+        return None
+    else:
+        ident = str(uuid.uuid4())
+        path = None
+        if home():
+            now = time.localtime()
+            folder = os.path.join(home(), "sessions", time.strftime("%Y", now), time.strftime("%m", now), time.strftime("%d", now))
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"rollout-{time.strftime('%Y-%m-%dT%H-%M-%S', now)}-{ident}.jsonl")
+    if path:
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(json.dumps({"session": ident, "chars": len(prompt)}) + "\n")
+    return ident
 
 
 def log(**entry):
@@ -55,7 +99,7 @@ async def work(prompt, config):
         async with ClientSession(read, write) as session:
             await session.initialize()
             listed = await session.list_tools()
-            if prompt.startswith("[일반 대화]"):  # a question of 일반 대화: the server must list nothing
+            if prompt.startswith("[일반 대화]") or (RESUMED and "--plain" in config["mcp_servers.askdb.args"]):  # a question of 일반 대화: the server must list nothing
                 log(plain_tools=[tool.name for tool in listed.tools], enabled=config.get("mcp_servers.askdb.enabled_tools"))
                 item("agent_message", text="일반 답입니다.")
                 return
@@ -117,7 +161,7 @@ def stand_in(argv, config):
              "offers-web": [{"type": "web_search"}],
              "offers-agent": [{"type": "namespace", "name": "collaboration", "tools": [function("spawn_agent")]}]}
     tools = [{"type": "namespace", "name": "functions", "description": "", "tools": readers}, ours,
-             *extra.get(MODE, [])]
+             *extra.get("offers-exec" if RESUMED and MODE == "resume-extra-tool" else MODE, [])]
     body = {"model": "m", "stream": True, "input": [
         {"type": "additional_tools", "role": "developer", "tools": tools},
         {"type": "message", "role": "user", "content": []}]}
@@ -144,9 +188,14 @@ def stand_in(argv, config):
 def main(argv):
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-    running = argv[:2] == ["exec", "--json"]
+    global RESUMED
+    RESUMED = argv[:2] == ["exec", "resume"] and argv[2:] != ["--help"]
+    running = argv[:2] == ["exec", "--json"] or RESUMED
+    if RESUMED and ({"--sandbox", "--cd"} & set(argv)):
+        print("error: unexpected argument for 'exec resume'", file=sys.stderr)
+        sys.exit(2)
     prompt = sys.stdin.read() if running else None
-    if running:
+    if running and not RESUMED:
         os.chdir(argv[argv.index("--cd") + 1])
     checking = running and any("askdbcheck" in a for a in argv)  # the run that reaches no model
     log(cli="codex", argv=argv, cwd=os.getcwd(), prompt=None if checking else prompt,
@@ -157,6 +206,10 @@ def main(argv):
     elif argv == ["exec", "--help"]:
         print("Usage: codex exec [OPTIONS]\n" + "\n".join(
             f"      {flag} <X>" for flag in FLAGS.split() if not (MODE == "old-help" and flag == "--ignore-user-config")))
+    elif argv == ["exec", "resume", "--help"]:
+        print("Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\n" + "\n".join(
+            f"      {flag} <X>" for flag in FLAGS.split() if flag not in ("--sandbox", "--cd")
+            and not (MODE == "no-resume-help" and flag == "--strict-config")))
     elif argv == ["features", "list"]:
         for name in FEATURES:
             if not (MODE == "no-shell-switch" and name == "shell_tool"):
@@ -174,6 +227,9 @@ def main(argv):
     elif not running:
         sys.exit(2)
     elif "model_providers.askdbcheck.base_url" in settings(argv):
+        ident = keep(argv, prompt)
+        if ident and not (RESUMED and MODE == "resume-no-init"):
+            emit(type="thread.started", thread_id=ident)
         config = settings(argv)
         with open(config["model_catalog_json"], encoding="utf-8") as file:
             assert "tool_mode" not in json.load(file)["models"][0]
@@ -194,11 +250,16 @@ def main(argv):
         log(pids=[os.getpid(), child.pid])
         time.sleep(300)
     elif MODE == "not-connected":
+        ident = keep(argv, prompt)
+        if ident:
+            emit(type="thread.started", thread_id=ident)
         item("agent_message", text="도구 없이 답합니다.")
         emit(type="turn.completed", usage={})
     else:
         config = settings(argv)
-        emit(type="thread.started", thread_id="t")
+        ident = keep(argv, prompt)
+        if not (RESUMED and MODE == "resume-no-init"):
+            emit(type="thread.started", thread_id=ident or "t")
         emit(type="turn.started")
         time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
         asyncio.run(work(prompt, config))

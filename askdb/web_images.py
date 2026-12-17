@@ -99,7 +99,7 @@ def direct_call(choice):
             section = settings["direct"]
             client = holder["client"] = await asyncio.to_thread(
                 imgdirect.Client, section, choice.model or direct.default_model(section) or "",
-                timeout=imgjob.PICTURE_SECONDS, pool=imgjob.PARALLEL_MOST)
+                timeout=imgjob.picture_seconds(), pool=imgjob.PARALLEL_MOST)
         return await client.acomplete(backends.without_tools(prompt), pictures,
                                       max_tokens=min(MAX_ANSWER_TOKENS * len(pictures), 4000))
 

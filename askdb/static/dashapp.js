@@ -11,6 +11,7 @@ import { h, btn, icon, fill, openDialog, confirmDialog, codeBlock, toast, busy, 
 import { register } from "./dashcards.js";
 import { runFrame, APP_DATA_WARN } from "./ask.js";
 import * as diffView from "./diff.js";
+import { fitId, fitReader } from "./appfit.js";
 import { accept, byWord, warningLines, unifiedDiff, frameId, utf8Bytes } from "./dashappmsg.js";
 
 const MAX = 512 * 1024;  // htmlapp.MAX_APP
@@ -34,7 +35,11 @@ const keyOf = (env, card) => `${env.page.id}|${card.id}|${card.current}|${(card.
 const infos = new Map();  // keyOf -> info, for the page's life
 const held = new Set();  // card ids the person stopped: not started again by sight until 실행
 const live = new Map();  // card body element -> its controller
-const frames = new Map();  // running frame -> {card: controller, fid, active}
+const frames = new Map();  // running frame -> {card: controller, fid, active, fit: reader of its size messages}
+const fitHeights = new Map();  // card id -> the height (px) its page last reported it wants
+
+// 내용에 맞추기 (docs/design-dash-grid.md 5.7): the height the page of this card reported, or null before it has.
+export const fitHeight = (cardId) => fitHeights.get(cardId) ?? null;
 let watching = null, sight = null;
 
 async function infoOf(ctl, { fresh = false } = {}) {
@@ -50,6 +55,15 @@ const agreed = (ctl) => {
 };
 
 addEventListener("message", (e) => {
+  // A size report of a running frame (its own window, an opaque origin, its own id) is kept for 내용에 맞추기 and is nothing else.
+  if (e.source && e.origin === "null") {
+    for (const [frame, entry] of frames) {
+      if (e.source !== frame.contentWindow) continue;
+      const reading = entry.fit?.(e.data);
+      if (reading) fitHeights.set(entry.card.card.id, reading.height);
+      break;
+    }
+  }
   const got = accept(frames, e);
   if (!got) return;
   const ctl = got.card;
@@ -214,12 +228,13 @@ function run(ctl) {
   ctl.beat = Date.now();
   ctl.state = "run";
   ctl.clearLog();
-  const frame = runFrame(ctl.a, `?v=${encodeURIComponent(card.current)}${data ? "&data=1" : ""}`, {
+  const fit = fitId();
+  const frame = runFrame(ctl.a, `?v=${encodeURIComponent(card.current)}${data ? "&data=1" : ""}&fit=${fit}`, {
     title: `웹 앱: ${card.title}`,
     // A second load is the page navigating (refused by askdb's frame-src, or a reload the guard refuses): the frame goes.
     onload: () => { if (ctl.fid === fid && ++ctl.loads > 1) halt(ctl, "앱이 다른 페이지로 이동하려 해서 멈췄습니다."); },
   });
-  frames.set(frame, { card: ctl, fid, active: () => ctl.fid });
+  frames.set(frame, { card: ctl, fid, active: () => ctl.fid, fit: fitReader(fit) });
   ctl.frame = frame;
   fill(ctl.stage, frame);
   ctl.draw();

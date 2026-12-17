@@ -50,7 +50,8 @@ def clean(value):
 
 
 def run_query(warehouse: Path, sql: str, max_rows: int = 200,
-              timeout: float = TIMEOUT_SECONDS, max_bytes: int | None = None) -> dict:
+              timeout: float | None = TIMEOUT_SECONDS, max_bytes: int | None = None, late: str | None = None) -> dict:
+    """`timeout` None: no limit (설정 '도구 호출' 제한 없음); a 중지 still ends the run that asked."""
     if not Path(warehouse).exists():
         raise QueryError("웨어하우스가 없습니다. 먼저 `askdb sync` 를 실행하세요.")
     max_rows = max(1, min(int(max_rows), MAX_ROWS))
@@ -63,7 +64,7 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
         except duckdb.IOException:  # on Windows: a sync is swapping the file right now
             time.sleep(0.2)
             con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
-        timer = threading.Timer(timeout, con.interrupt)
+        timer = threading.Timer(timeout, con.interrupt) if timeout else None
         try:
             try:
                 con.execute("SET lock_configuration=true")
@@ -73,15 +74,17 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
                                            "current_setting('enable_external_access')").fetchone()
             if not locked or external:
                 raise QueryError("SQL 샌드박스를 잠글 수 없습니다.")
-            timer.start()
+            if timer is not None:
+                timer.start()
             cursor = con.execute(statements[0])
             columns = [d[0] for d in cursor.description]
             rows = cursor.fetchmany(max_rows + 1)
         finally:
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             con.close()
     except duckdb.InterruptException:
-        raise QueryError(f"{timeout}초 제한을 넘었습니다. 범위를 좁혀 다시 시도하세요.") from None
+        raise QueryError(late or f"{timeout}초 제한을 넘었습니다. 범위를 좁혀 다시 시도하세요.") from None
     except duckdb.Error as exc:
         raise QueryError(str(exc)[:1500]) from None
     result = {"columns": columns,

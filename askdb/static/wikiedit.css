@@ -403,8 +403,7 @@
 :root[data-rail] #statusbar .aj-main{justify-content:center;width:var(--sp-8);height:var(--sp-8);min-height:0;padding:0}
 :root[data-mode=app] #aijob{order:1;flex:none;padding:2px var(--sp-2);border-top:1px solid var(--line);background:var(--bg-subtle)}
 :root[data-mode=app] #aijob .aj-main{min-height:44px}
-.wk-aichip,.wk-aispin{flex:none}
-.wk-aispin{width:10px;height:10px;border-width:1.5px}
+.wk-aichip{flex:none}
 .wk-ai-ready{color:var(--accent);background:var(--accent-soft)}
 /* on a phone the row of the page holds four: the modes, AI, 정보 and ⋯ */
 :root[data-mode=app] .wk-bar:has([data-key=wk-ai]){gap:var(--sp-1)}

@@ -6,9 +6,12 @@ import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, n
 import { docNotice } from "./wikiview.js";
 import { templateField, manageTemplates } from "./wikitemplates.js";
 import { isDue } from "./wikidue.js";
-import { openOrganize } from "./explorerai.js";
+import { openOrganize, registerOrganize } from "./explorerai.js";
+import { hold, release } from "./aijobs.js";
 import { attach as attachFold } from "./treefold.js";
 import * as ao from "./autoorg.js";
+import * as bz from "./busy.js";
+import * as busymodel from "./busymodel.js";
 
 // A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
 const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
@@ -22,6 +25,8 @@ const TOO_DEEP = "폴더는 세 단계까지 만들 수 있습니다.";
 const EMPTY_NAME = "이름에 쓸 수 없는 글자가 있거나 비어 있습니다.";
 const HTML_NOTE = "HTML 문서가 들어 있는 노트";
 const MAX_HTML_FILES = 10;
+const BOUND_MS = 60000;  // GET {base}/peer/bound is asked no more often than this
+const BOUND_WORDS = { 1: "보기", 2: "구독", 3: "제안", 4: "편집" };
 
 // 을 after a final consonant, 를 after a vowel; both when the last letter does not say.
 export function objectParticle(word) {
@@ -215,6 +220,26 @@ export function createTree(host) {
     : { type: "folder", path: row.path, title: folderName(row.path), count: m.count.get(row.path) || 0,
       system: m.system.has(row.path) });
 
+  // --- 구독 (design-agent §2.4) ----------------------------------------------------------------
+
+  // What other PCs share, read-only and titles only, under the tree; hidden while there is nothing.
+  const bound = h("section", { class: "ag-bound", "aria-label": "구독", hidden: true });
+  let boundFor = "", boundAt = 0;
+  function paintBound() {
+    const id = app.state.id;
+    if (id !== boundFor) { boundFor = id; boundAt = 0; bound.hidden = true; fill(bound); }
+    if (Date.now() - boundAt < BOUND_MS) return;
+    boundAt = Date.now();
+    app.api(`${app.base()}/peer/bound`).then(({ subs }) => {
+      if (app.state.id !== id) return;
+      bound.hidden = !subs.length;
+      fill(bound, h("h3", { class: "wk-tcap" }, "구독"), subs.map((sub) => h("details", { open: true },
+        h("summary", { "data-key": `wk-sub ${sub.id}` }, h("span", null, sub.name), " ", h("span", { class: "chip" }, BOUND_WORDS[sub.level])),
+        h("ul", null, sub.items.map((item) => h("li", null, btn(item.title, () => import("./agentsubs.js").then((m) => m.openItem(sub, item)),
+          { kind: "quiet small ag-start", attrs: { "data-key": `wk-bound ${sub.id} ${item.id}` } })))))));
+    }, () => { bound.hidden = true; });  // no such route here, or a remote screen: no section
+  }
+
   // --- drawing --------------------------------------------------------------------------------
 
   function rowsOf(m) {
@@ -246,10 +271,17 @@ export function createTree(host) {
     const stuck = row.type === "page" && !!host.stuckAt?.(row.p.path);
     const late = row.type === "page" && !row.p.snoozed && isDue(row.p);
     const ai = row.type === "page" ? host.aiAt?.(row.p.path) : "";
+    const aiJobs = host.aiJobs?.() || [];  // every AI job of this project that has a note: running, saved or waiting for 검토하기
+    // The mark of the AI jobs: on their note (state, time of its job), and on every folder above them as a count (busy.js).
+    const aiMark = row.type === "page" ? busymodel.wikiMark(aiJobs.find((j) => j.path === row.p.path)?.state || ai,
+      aiJobs.find((j) => j.path === row.p.path)?.since, Date.now())
+      : folder ? busymodel.folderMark(busymodel.jobCounts(aiJobs.filter((j) => j.path.startsWith(`${row.path}/`)))) : null;
+    const aiGlyph = aiMark && aiMark.state !== "idle" ? bz.glyph(aiMark) : null;
+    if (aiGlyph) aiGlyph.title = aiMark.tip;
     const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : ai === "failed" ? "AI 답을 받지 못함" : "";
     // The kind is said first (never only coloured); the name follows with the words that are seen (treekinds.css).
     const kind = trash ? "archived" : folder ? "folder" : row.pinned ? "pinned" : "note";
-    const label = folder ? `폴더 ${title}, 문서 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
+    const label = folder ? `폴더 ${title}, 문서 ${num(row.count)}개` + (aiGlyph ? `, ${aiMark.tip}` : "") : trash ? `휴지통 ${num(row.count)}개`
       : [row.pinned ? "고정됨 위키 노트" : "위키 노트", title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");
     const draggable = FINE.matches && !row.pinned
       && ((row.type === "page" && row.p.kind !== "index") || (folder && !row.system));
@@ -265,8 +297,7 @@ export function createTree(host) {
     late && h("span", { class: "wk-duedot", "aria-hidden": "true" }),
     // the proposal's mark takes the status chip's place, so that the title is still read
     ai === "ready" ? h("span", { class: "chip info wk-aichip", "aria-hidden": "true" }, aiWord) : chip,
-    ai === "running" && h("span", { class: "spin wk-aispin", "aria-hidden": "true", title: aiWord }),
-    ai === "failed" && h("span", { "aria-hidden": "true", title: aiWord }, icon("warn", "s16")),
+    aiGlyph,
     (folder || (trash && row.count > 0)) && " ",
     (folder || (trash && row.count > 0)) && h("span", { class: "wk-tcount", "aria-hidden": "true" }, num(row.count)),
     !trash && h("button", { type: "button", class: "wk-more", tabindex: "-1", "aria-haspopup": "menu",
@@ -282,6 +313,7 @@ export function createTree(host) {
     if (!host.data()) return;
     if (drag && !springing) { later = true; return; }
     later = false;
+    paintBound();
     openSet();
     fold.sync();
     const m = model();
@@ -784,8 +816,13 @@ export function createTree(host) {
       if (turn === app.state.turn) host.assistNew(chosen);
     }, { kind: "quiet wa-newai", glyph: "spark", attrs: { "data-key": "wt-ai" } });
     const template = templateField(app, input, where, { manage: () => manageTemplates(app).catch(say) });
+    // the folder chosen here is kept as it is while the dialog is open: organising does not rename or move it
+    const project = app.state.id;
+    const holdFolder = () => hold("wiki-new", project, "wiki", { folders: where.value ? [where.value] : [] });
+    where.addEventListener("change", holdFolder);
+    holdFolder();
     const dialog = openDialog({
-      onClose: shut.onClose,
+      onClose: (...args) => { release("wiki-new"); return shut.onClose(...args); },
       title: "새 노트",
       body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), ...template.nodes],
       footer: [draft, btn("취소", () => dialog.close()), submit],
@@ -1395,15 +1432,18 @@ export function createTree(host) {
     for (const b of pickBar.querySelectorAll("button.btn:not(.iconbtn)")) b.disabled = !sel.size;
   }
 
-  // "AI로 정리하기": the model sees titles and folder paths only (the server builds that); the review dialog is explorer's.
-  function organize() {
-    const turn = app.state.turn;
-    openOrganize(app, {
+  function organizeHow() {
+    return {
       noun: "노트",
+      target: "organize:wiki",
+      view: "wiki",
       intro: "연결된 모델에 노트의 제목과 폴더 경로만 보냅니다(최근 200개까지). 노트 본문은 보내지 않습니다.",
-      propose: () => api("/organize", "POST", {}),
+      start: () => api("/organize", "POST", { background: true }),
+      // what the proposal saw of each note: the server moves it only if it is still so (not changed, moved or open)
+      entry: (item) => ({ id: item.id, sha: item.sha ?? null, first: item.first ?? null }),
       apply: async (plan) => {
-        const items = plan.flatMap((g) => g.chats.map((path) => ({ path, type: "page" })));
+        const turn = app.state.turn;
+        const items = plan.flatMap((g) => g.chats.map((c) => ({ path: c.id || c, type: "page" })));
         if (!(await flushAll(items))) throw new Error("저장하지 못한 글이 있어 옮기지 않았습니다.");
         const done = await api("/organize/apply", "POST", { folders: plan });
         await afterMany(turn, done.moved.map((m) => ({ from: m.from, path: m.path, type: "page" })));
@@ -1412,6 +1452,7 @@ export function createTree(host) {
       },
       count: (done) => done.moved.length,
       undo: async (done) => {
+        const turn = app.state.turn;
         try {
           const back = new Map();
           for (const mv of done.moved) back.set(mv.folder, [...(back.get(mv.folder) || []), { path: mv.path, type: "page" }]);
@@ -1422,8 +1463,15 @@ export function createTree(host) {
           toast("정리하기 전으로 되돌렸습니다.");
         } catch (error) { say(error); }
       },
-    });
+    };
   }
+
+  // "AI로 정리하기": the model sees titles and folder paths only (the server builds that); the review dialog is explorer's.
+  function organize() {
+    openOrganize(app, organizeHow());
+  }
+  registerOrganize(app, organizeHow());   // a proposal that arrives later (or after a reload) opens with it
+
 
   // --- wiring -------------------------------------------------------------------------------------
 
@@ -1435,6 +1483,11 @@ export function createTree(host) {
   el.addEventListener("keydown", onKey);
   el.addEventListener("keydown", onUndoKey);
   el.addEventListener("click", onClick);
+  bz.liveTips(el, (node) => {  // the elapsed time in the tip is current when it is read
+    const row = rowOf.get(node);
+    const job = row?.type === "page" ? (host.aiJobs?.() || []).find((j) => j.path === row.p.path) : null;
+    return row?.type === "page" ? busymodel.wikiMark(job?.state || host.aiAt?.(row.p.path), job?.since, Date.now()).tip : null;
+  });
   el.addEventListener("contextmenu", onContext);
   el.addEventListener("focusin", (e) => {
     const node = e.target.closest?.(".wk-trow");
@@ -1458,12 +1511,12 @@ export function createTree(host) {
   el.addEventListener("dragend", onDragEnd);
 
   return {
-    el, bar, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
+    el, bound, bar, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
     // The title dialog of a page that is open in the editor.
     renamePage: (p) => rename({ type: "page", p }),
     selected: () => selected,
     clearFolder: () => { selected = null; },
-    reset: () => { selected = null; rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); },
+    reset: () => { selected = null; rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
     // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
     follow: (path) => { selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
   };

@@ -1,26 +1,42 @@
-// 대시보드의 칸 배치 (design-dashboard-tree §4.2): the list of changes made in edit mode, and how a card is moved
-// and resized (pointer, keyboard, menu). A change is an op of the PATCH route; the page keeps the list, shows
-// the cards as `simulate(server cards, list)`, and saves the list in one request. Nothing here touches the DOM
-// except `attach`, which only reads positions and calls back.
-
-export const WIDTHS = [3, 4, 6, 8, 12];
-export const MAX_ROWS = 6;
-export const DEFAULTS = { text: [12, 1], link: [3, 1], image: [6, 3], wiki: [6, 4], diagram: [12, 4], slot: [3, 1] };
+// 대시보드의 칸 배치 (docs/design-dash-grid.md §5): the list of changes made in edit mode, the layout it means, and how a
+// card is moved and resized (pointer, keyboard). A change is an op of the PATCH route; the page keeps the list, shows
+// the cards as `layoutOf(page, list)` and saves the list in one or two requests. Nothing here touches the DOM except
+// `place` (a card's four position properties) and `attach` (the drag and the keys), which call back for the rest.
+import { KINDS, COLS, ROW, GAP, moveTo, resizeFrom, nudge, settle, sameItems } from "./dashlayout.js";
 
 const KEEP_OUT = new Set(["op", "id", "tmp"]);
 const FIELD_OPS = new Set(["text", "link", "image", "wiki", "diagram"]);
 
 export const sizeOf = (card) => ({ w: card.w, h: card.h });
-export const clampH = (h) => Math.max(1, Math.min(MAX_ROWS, h));
+export const sizeWords = (rect) => {
+  const w = Array.isArray(rect) ? rect[2] : rect.w, h = Array.isArray(rect) ? rect[3] : rect.h;
+  return `너비 ${w}칸 · 높이 ${h}줄`;
+};
 
-// One step along the widths: -1 narrower, +1 wider; the same width at either end.
-export function stepWidth(w, step) {
-  const at = WIDTHS.indexOf(w);
-  const from = at < 0 ? WIDTHS.findIndex((x) => x >= w) : at;
-  return WIDTHS[Math.max(0, Math.min(WIDTHS.length - 1, (from < 0 ? WIDTHS.length - 1 : from) + step))];
+// The kind of a card, for its sizes (dashlayout.KINDS): a result by its view, a slot by what it wants.
+export function kindOf(card) {
+  if (card.type === "query" || card.type === "snap") return KINDS[card.view] ? card.view : "table";
+  if (card.type === "slot") return KINDS[card.want] ? card.want : "other";
+  return KINDS[card.type] ? card.type : "other";
 }
 
-export const nearestWidth = (value) => WIDTHS.reduce((best, x) => (Math.abs(x - value) < Math.abs(best - value) ? x : best), WIDTHS[0]);
+// The drag handles' floor and cap for a card of `kind` now `rect`: widened to the hard limits and to its present size.
+export function limitsFor(kind, rect) {
+  const k = KINDS[kind] || KINDS.other;
+  return { minW: Math.max(2, Math.min(k.minW, rect[2])), maxW: Math.min(12, Math.max(k.maxW, rect[2])),
+    minH: Math.max(2, Math.min(k.minH, rect[3])), maxH: Math.min(24, Math.max(k.maxH, rect[3])) };
+}
+
+// A card's place on the grid: four custom properties the stylesheet reads (never a style attribute), and two size classes.
+export function place(el, rect) {
+  const [x, y, w, h] = rect;
+  el.style.setProperty("--gx", String(x + 1));
+  el.style.setProperty("--gy", String(y + 1));
+  el.style.setProperty("--gw", String(w));
+  el.style.setProperty("--gh", String(h));
+  el.classList.toggle("short", h <= 2);
+  el.classList.toggle("low", h <= 4);
+}
 
 // --- the list ----------------------------------------------------------------------------------------------
 
@@ -30,9 +46,17 @@ export const tmpId = () => `n${Date.now().toString(36)}${(counter += 1)}`;
 export const isTmp = (id) => typeof id === "string" && /^n[0-9a-z]+$/.test(id);
 
 // `ops` with `op` added, folded into what is already there: a second size of one card replaces the first, a change to
-// a card that is not made yet goes into its making, a card made and removed leaves nothing.
+// a card that is not made yet goes into its making, a card made and removed leaves nothing. A `layout` op is at most
+// one and always last: a new one replaces it.
 export function record(ops, op) {
-  const out = ops.slice();
+  if (op.op === "layout") return [...ops.filter((o) => o.op !== "layout"), op];
+  const layout = ops.find((o) => o.op === "layout");
+  const out = recordOne(ops.filter((o) => o.op !== "layout"), op);
+  return layout ? [...out, layout] : out;
+}
+
+function recordOne(list, op) {
+  const out = list.slice();
   const made = op.id !== undefined && isTmp(op.id) ? out.findIndex((o) => o.tmp === op.id) : -1;
   if (op.op === "remove") {
     if (made >= 0) return out.filter((o) => o.tmp !== op.id && o.id !== op.id);
@@ -53,13 +77,15 @@ export function record(ops, op) {
 }
 
 const newCard = (op) => {
-  const [w, h] = DEFAULTS[op.op] || [6, 3];
+  const k = KINDS[op.op] || KINDS.other;
   const { op: kind, tmp, ...fields } = op;
-  return { id: tmp, type: kind, w, h, ...fields, fresh: true };
+  return { id: tmp, type: kind, w: k.w, h: k.h / 2, ...fields, fresh: true };
 };
 
 // The cards as they will be once `ops` are saved (the server's own cards stay as they are). `title` and `note`
-// ops are not about cards. An `order` op names the order; a card it does not name keeps its place at the end.
+// ops are not about cards. An `order` op of an old draft names the order; a card it does not name keeps its place at the
+// end. A `size` op of an old draft changes the card's legacy size (layoutOf turns it into a layout). `layout` ops are
+// not about cards.
 export function simulate(cards, ops) {
   let work = cards.map((c) => ({ ...c }));
   let order = null;
@@ -97,166 +123,235 @@ export function simulate(cards, ops) {
   return work;
 }
 
-export const natural = (cards, ops) => simulate(cards, ops.filter((o) => o.op !== "order")).map((c) => c.id);
-
-// The ops with the order made explicit, for the draft: new cards keep their `tmp` ids in it.
-export function withOrder(cards, ops) {
-  const base = ops.filter((o) => o.op !== "order");
-  const shown = simulate(cards, ops).map((c) => c.id);
-  return shown.join() === natural(cards, base).join() ? base : [...base, { op: "order", order: shown }];
+// The layout `ops` mean for `page` (the server's answer): {cards, items, compact}. With a `layout` op its items are the
+// truth (trusted); without one the page's own are settled as the server will, so that what is shown is what is saved.
+export function layoutOf(page, ops) {
+  const cards0 = simulate(page.cards, ops.filter((o) => o.op !== "layout"));
+  const op = ops.find((o) => o.op === "layout");
+  const block = op ? { version: 1, cols: 12, compact: op.compact, items: op.items }
+    : page.layout ? { version: 1, cols: 12, compact: page.layout.compact, items: page.layout.items } : null;
+  const got = settle(cards0.map((c) => ({ id: c.id, w: c.w, h: c.h })), block, !!op);
+  const by = new Map(cards0.map((c) => [c.id, c]));
+  return { cards: got.order.map((id) => by.get(id)), items: got.items, compact: got.compact };
 }
 
-// What the server is sent, in two steps (a new card has no id until the first is answered):
-//   first: every op but the order, with the `tmp` taken off;  then(ids): the `order` op, or null when it is already so.
-export function plan(cards, ops) {
-  const base = ops.filter((o) => o.op !== "order");
-  const wanted = simulate(cards, ops).map((c) => c.id);
-  const made = base.filter((o) => o.tmp).map((o) => o.tmp);
-  const first = base.map(({ tmp, ...rest }) => rest);
+// What the server is sent: {first, then(made)}. `first`: the ops with `tmp` taken off (and the layout when no card is
+// made now); `then(made)`: the layout op of a list that makes cards, its tmp ids replaced by the ids the server answered
+// (`made`: [{op, id}] of the first request), or null when there is nothing more to send.
+export function plan(page, ops) {
+  // A draft of the previous release holds `order` and `size` ops: they become the layout they mean (the server still takes
+  // them, but an order that names a card made now has no id yet).
+  const older = ops.some((o) => o.op === "order" || o.op === "size");
+  let list = ops;
+  if (older && !ops.some((o) => o.op === "layout")) {
+    const L = layoutOf(page, ops);
+    list = [...ops.filter((o) => o.op !== "order" && o.op !== "size"), { op: "layout", items: L.items, compact: L.compact }];
+  } else if (older) list = ops.filter((o) => o.op !== "order" && o.op !== "size");
+  const content = list.filter((o) => o.op !== "layout");
+  const first = content.map(({ tmp, ...rest }) => rest);
+  if (!list.some((o) => o.op === "layout")) return { first, then: () => null };
+  const L = layoutOf(page, list);
+  const tmps = [];
+  content.forEach((o, index) => { if (o.tmp) tmps.push([o.tmp, index]); });
+  if (!tmps.length) return { first: [...first, { op: "layout", items: L.items, compact: L.compact }], then: () => null };
   return {
     first,
-    then(after) {
-      const fresh = after.slice(after.length - made.length);
-      const real = new Map(made.map((t, i) => [t, fresh[i]]));
-      const order = wanted.map((id) => real.get(id) ?? id);
-      return order.join() === after.join() ? null : { op: "order", order };
+    then(made) {
+      const real = new Map(tmps.map(([tmp, index]) => [tmp, (made || []).find((m) => m.op === index)?.id]));
+      const items = {};
+      for (const cid of Object.keys(L.items)) items[real.get(cid) ?? cid] = L.items[cid];
+      return { op: "layout", items, compact: L.compact };
     },
   };
 }
 
-// --- moving ------------------------------------------------------------------------------------------------
-
-export function moved(order, id, to) {
-  const from = order.indexOf(id);
-  if (from < 0) return order;
-  const out = order.filter((x) => x !== id);
-  out.splice(Math.max(0, Math.min(out.length, to)), 0, id);
-  return out;
-}
-
-export const sizeWords = (card) => `너비 ${card.w}칸 · 높이 ${card.h}줄`;
-
 // --- the pointer and the keyboard --------------------------------------------------------------------------------
 
-const GAP = 16, ROW = 96;
+const EDGE = { ArrowLeft: "맨 왼쪽입니다", ArrowRight: "맨 오른쪽입니다", ArrowUp: "맨 위입니다", ArrowDown: "더 내릴 수 없습니다" };
+const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+const THRESHOLD = 4, NEAR = 48, SCROLL = 12;
+const sameRect = (a, b) => a.every((v, i) => v === b[i]);
 
-// hooks: cardOf(element) -> id | null · order() -> ids · cards() -> {id: {w, h}} · move(id, index) · resize(id, w, h) ·
-// say(text) · live: the wide layout is on (no drag on a phone)
-export function attach(grid, hooks) {
-  let drag = null;
-  const clear = () => {
-    for (const el of grid.querySelectorAll(".drop-before,.drop-after,.dragging,.sizing")) el.classList.remove("drop-before", "drop-after", "dragging", "sizing");
+// hooks: free() the wide layout is on and editing · cardOf(el) -> id · layout() -> {items, compact} · kindOf(id) ·
+// nameOf(id) · preview(items, id) the other cards take their rects (not the card `id`: attach places that one) ·
+// commit(items, words, {step}) records one change and announces `words` · cancel() · say(text)
+// Returns {busy()}: a drag is going on.
+export function attach(gridEl, hooks) {
+  let drag = null, ghost = null, raf = 0, token = 0, focusItems = null;
+  const scroller = () => gridEl.closest(".scroll") || document.scrollingElement;
+
+  const cellSize = () => ({ x: (gridEl.clientWidth - (COLS - 1) * GAP) / COLS + GAP, y: ROW + GAP });
+
+  const clean = () => {
+    if (!drag) return;
+    const { el } = drag;
+    el.classList.remove("dragging", "sizing");
+    el.style.removeProperty("--dx");
+    el.style.removeProperty("--dy");
+    gridEl.classList.remove("moving");
+    ghost?.remove();
+    ghost = null;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    try { gridEl.releasePointerCapture?.(drag.pointer); } catch { /* already gone */ }
   };
 
-  const targetAt = (x, y, id) => {
-    const found = document.elementsFromPoint(x, y).map((el) => el.closest?.(".dc-card")).find((el) => el && el.parentNode === grid);
-    if (!found || hooks.cardOf(found) === id) return null;
-    const rect = found.getBoundingClientRect(), wide = rect.width > grid.clientWidth * 0.8;
-    return { id: hooks.cardOf(found), el: found, before: wide ? y < rect.top + rect.height / 2 : x < rect.left + rect.width / 2 };
-  };
-
-  grid.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || !hooks.wide()) return;
-    const handle = e.target.closest?.(".dc-handle"), sizer = e.target.closest?.(".dc-sizer");
-    const el = (handle || sizer)?.closest(".dc-card");
-    if (!el) return;
-    e.preventDefault();
-    const id = hooks.cardOf(el);
-    drag = { kind: handle ? "move" : "size", id, el, pointer: e.pointerId, hit: null, w: hooks.cards()[id].w, h: hooks.cards()[id].h,
-      from: hooks.order().indexOf(id) };
-    (handle || sizer).setPointerCapture?.(e.pointerId);
-    el.classList.add(handle ? "dragging" : "sizing");
-  });
-
-  grid.addEventListener("pointermove", (e) => {
-    if (!drag || e.pointerId !== drag.pointer) return;
+  const update = () => {
+    const sc = scroller(), cell = cellSize();
+    const ox = drag.lastX - drag.startX, oy = drag.lastY - drag.startY + (sc.scrollTop - drag.scroll0);
+    const dx = Math.round(ox / cell.x), dy = Math.round(oy / cell.y);
     if (drag.kind === "move") {
-      for (const el of grid.querySelectorAll(".drop-before,.drop-after")) el.classList.remove("drop-before", "drop-after");
-      drag.hit = targetAt(e.clientX, e.clientY, drag.id);
-      drag.hit?.el.classList.add(drag.hit.before ? "drop-before" : "drop-after");
-      return;
+      drag.el.style.setProperty("--dx", `${Math.round(ox)}px`);
+      drag.el.style.setProperty("--dy", `${Math.round(oy)}px`);
     }
-    const rect = drag.el.getBoundingClientRect(), whole = grid.getBoundingClientRect();
-    const column = (whole.width - 11 * GAP) / 12;
-    const w = nearestWidth((e.clientX - rect.left + GAP) / (column + GAP));
-    const h = clampH(Math.round((e.clientY - rect.top + GAP) / (ROW + GAP)));
-    if (w !== drag.w || h !== drag.h) {
-      drag.w = w;
-      drag.h = h;
-      hooks.resize(drag.id, w, h, true);  // live: not yet a change of the list
+    if (drag.seen && dx === drag.dx && dy === drag.dy) return;
+    drag.seen = true;
+    drag.dx = dx;
+    drag.dy = dy;
+    const [x0, y0] = drag.r0;
+    drag.last = drag.kind === "move" ? moveTo(drag.start, drag.id, x0 + dx, y0 + dy, drag.compact)
+      : resizeFrom(drag.start, drag.id, drag.handle, dx, dy, drag.limits, drag.compact);
+    hooks.preview(drag.last, drag.id);
+    const mine = drag.last[drag.id];
+    if (drag.kind === "move") {
+      if (!ghost) { ghost = document.createElement("div"); ghost.className = "dc-ghost g"; ghost.setAttribute("aria-hidden", "true"); }
+      if (!ghost.isConnected) gridEl.append(ghost);
+      place(ghost, mine);
+    } else {
+      place(drag.el, mine);
+      const note = drag.el.querySelector(".dc-size-note");
+      if (note) note.textContent = sizeWords(mine);
     }
+  };
+
+  const tick = () => {
+    raf = 0;
+    if (!drag || !drag.active) return;
+    const sc = scroller();
+    const box = sc === document.scrollingElement ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
+    let by = 0;
+    if (drag.lastY < box.top + NEAR) by = -SCROLL;
+    else if (drag.lastY > box.bottom - NEAR) by = SCROLL;
+    if (!by) return;
+    const before = sc.scrollTop;
+    sc.scrollTop += by;
+    if (sc.scrollTop !== before) update();
+    raf = requestAnimationFrame(tick);
+  };
+
+  const begin = () => {
+    drag.active = true;
+    drag.el.classList.add(drag.kind === "move" ? "dragging" : "sizing");
+    gridEl.classList.add("moving");
+  };
+
+  const finish = (cancelled) => {
+    const d = drag;
+    if (!d) return;
+    clean();
+    drag = null;
+    token += 1;
+    if (!d.active) return;
+    if (cancelled || sameItems(d.last, d.start)) { hooks.cancel(); return; }
+    const rect = d.last[d.id];
+    hooks.commit(d.last, d.kind === "move" ? `‘${hooks.nameOf(d.id)}’ 카드를 ${rect[0] + 1}열 ${rect[1] + 1}행으로 옮겼습니다` : sizeWords(rect), {});
+    d.handleEl?.focus?.({ preventScroll: true });
+  };
+
+  gridEl.addEventListener("pointerdown", (e) => {
+    if (drag || e.button !== 0 || !hooks.free()) return;
+    const card = e.target.closest?.(".dc-card");
+    if (!card || card.parentNode !== gridEl) return;
+    const zone = e.target.closest(".dc-rz"), handleEl = e.target.closest(".dc-handle");
+    let kind = null, which = null;
+    if (zone && zone.parentNode === card) {
+      kind = "size";
+      which = [...zone.classList].find((c) => c.startsWith("rz-"))?.slice(3) || null;
+      if (!which) return;
+    } else if (handleEl) kind = "move";
+    else if (e.pointerType !== "touch") {
+      const head = e.target.closest("header");
+      if (head && head.parentNode === card && !e.target.closest("button, a, input, select, textarea")) kind = "move";
+    }
+    if (!kind) return;
+    const id = hooks.cardOf(card);
+    const { items, compact } = hooks.layout();
+    if (!id || !items[id]) return;
+    e.preventDefault();
+    const r0 = items[id];
+    const sc = scroller();
+    drag = { kind, id, el: card, handle: which, handleEl: handleEl || null, pointer: e.pointerId, startX: e.clientX, startY: e.clientY,
+      lastX: e.clientX, lastY: e.clientY, scroll0: sc.scrollTop, start: items, compact, r0, last: items, dx: 0, dy: 0, seen: false,
+      active: false, limits: limitsFor(hooks.kindOf(id), r0) };
+    try { gridEl.setPointerCapture?.(e.pointerId); } catch { /* the pointer is gone */ }
+    if (kind === "size") begin();
   });
 
-  const end = (e, cancelled) => {
+  gridEl.addEventListener("pointermove", (e) => {
     if (!drag || e.pointerId !== drag.pointer) return;
-    const { kind, id, hit, w, h } = drag;
-    drag = null;
-    clear();
-    if (cancelled) { if (kind === "size") hooks.resize(id, ...Object.values(sizeOf(hooks.cards()[id])), false); return; }
-    if (kind === "size") { hooks.resize(id, w, h, false); return; }
-    if (!hit) return;
-    const order = hooks.order().filter((x) => x !== id);
-    const at = order.indexOf(hit.id) + (hit.before ? 0 : 1);
-    hooks.move(id, at, true);
-  };
-  grid.addEventListener("pointerup", (e) => end(e, false));
-  grid.addEventListener("pointercancel", (e) => end(e, true));
+    drag.lastX = e.clientX;
+    drag.lastY = e.clientY;
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < THRESHOLD) return;
+      begin();
+    }
+    update();
+    if (!raf) raf = requestAnimationFrame(tick);
+  });
+  gridEl.addEventListener("pointerup", (e) => { if (drag && e.pointerId === drag.pointer) finish(false); });
+  gridEl.addEventListener("pointercancel", (e) => { if (drag && e.pointerId === drag.pointer) finish(true); });
+  document.addEventListener("keydown", (e) => {
+    if (drag && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(true); }
+  }, true);
 
-  // The keyboard: the handle is a button. Space or Enter picks the card up, the arrows move it, Shift+arrows size it,
-  // Space drops it, Esc puts it back.
-  let held = null;  // {id, order, size}
-  grid.addEventListener("keydown", (e) => {
+  // The keyboard: focus on a handle; the arrows move one cell, Shift+arrows size. No pick-up step.
+  // A handle that is drawn again keeps its focus (the page puts it back), so only a move of the focus elsewhere ends the
+  // run of steps that is one undo entry, and the layout Esc goes back to is the one when the handle first took focus.
+  let focusId = null;
+  gridEl.addEventListener("focusin", (e) => {
     const handle = e.target.closest?.(".dc-handle");
     if (!handle) return;
     const id = hooks.cardOf(handle.closest(".dc-card"));
-    const order = hooks.order(), at = order.indexOf(id), card = hooks.cards()[id];
-    const picked = held?.id === id;
-    const key = e.key;
-    if (key === " " || key === "Enter") {
-      e.preventDefault();
-      if (picked) {
-        held = null;
-        handle.setAttribute("aria-pressed", "false");
-        hooks.say(`${at + 1}번째에 놓았습니다 · 전체 ${order.length}개`);
-      } else {
-        held = { id, order: order.slice(), size: sizeOf(card) };
-        handle.setAttribute("aria-pressed", "true");
-        hooks.say(`카드를 집었습니다. ${at + 1}번째 · 전체 ${order.length}개. 화살표로 옮기고 Space로 놓으세요. Shift와 화살표는 크기입니다.`);
-      }
-      return;
-    }
-    if (key === "Escape" && picked) {
+    if (id === focusId && focusItems) return;
+    focusId = id;
+    focusItems = hooks.layout().items;
+    token += 1;
+  });
+  gridEl.addEventListener("focusout", (e) => {
+    if (!e.target.closest?.(".dc-handle") || !e.relatedTarget) return;
+    focusId = null;
+    focusItems = null;
+    token += 1;
+  });
+  gridEl.addEventListener("pointerdown", () => { token += 1; }, true);
+  gridEl.addEventListener("keydown", (e) => {
+    const handle = e.target.closest?.(".dc-handle");
+    if (!handle || drag || e.ctrlKey || e.metaKey || e.altKey) return;
+    const id = hooks.cardOf(handle.closest(".dc-card"));
+    if (!id) return;
+    const { items, compact } = hooks.layout();
+    if (!items[id]) return;
+    if (e.key === "Escape") {
+      if (!focusItems || sameItems(items, focusItems)) return;
       e.preventDefault();
       e.stopPropagation();
-      hooks.restore(held.order, id, held.size);
-      held = null;
-      handle.setAttribute("aria-pressed", "false");
-      hooks.say("원래 자리와 크기로 되돌렸습니다.");
+      hooks.commit(focusItems, "원래 자리와 크기로 되돌렸습니다.", { step: `${id}:${token}` });
       return;
     }
-    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[key];
-    if (!arrows) return;
-    if (e.shiftKey) {
-      e.preventDefault();
-      const w = arrows[0] ? stepWidth(card.w, arrows[0]) : card.w, h = arrows[1] ? clampH(card.h + arrows[1]) : card.h;
-      if (w === card.w && h === card.h) { hooks.say(`더 ${arrows[0] ? (arrows[0] < 0 ? "좁게" : "넓게") : (arrows[1] < 0 ? "낮게" : "높게")} 할 수 없습니다 · ${sizeWords(card)}`); return; }
-      hooks.resize(id, w, h, false);
-      hooks.say(arrows[0] ? `너비 ${w}칸` : `높이 ${h}줄`);
-      return;
-    }
-    if (!picked) return;
+    const dir = KEYS[e.key];
+    if (!dir) return;
     e.preventDefault();
-    const step = arrows[0] + arrows[1];
-    const to = at + step;
-    if (to < 0 || to >= order.length) { hooks.say(step < 0 ? "맨 앞입니다" : "맨 뒤입니다"); return; }
-    hooks.move(id, to, false);
-    hooks.say(`${to + 1}번째로 옮겼습니다 · 전체 ${order.length}개`);
-  });
-  grid.addEventListener("focusout", (e) => {
-    if (held && e.target.closest?.(".dc-handle") && !grid.contains(e.relatedTarget)) {
-      held = null;
-      e.target.setAttribute("aria-pressed", "false");
+    const r0 = items[id], step = { step: `${id}:${token}` };
+    if (e.shiftKey) {
+      const next = resizeFrom(items, id, "se", dir[0], dir[1], limitsFor(hooks.kindOf(id), r0), compact);
+      if (sameRect(next[id], r0)) { hooks.say(`더 ${dir[0] + dir[1] < 0 ? "줄일" : "늘릴"} 수 없습니다 · ${sizeWords(r0)}`); return; }
+      hooks.commit(next, sizeWords(next[id]), step);
+      return;
     }
+    const next = nudge(items, id, dir[0], dir[1], compact);
+    if (!next) { hooks.say(EDGE[e.key]); return; }
+    const rect = next[id];
+    hooks.commit(next, `‘${hooks.nameOf(id)}’ 카드를 ${rect[0] + 1}열 ${rect[1] + 1}행으로 옮겼습니다`, step);
   });
-  return { drop: () => { held = null; } };
+  return { busy: () => !!drag?.active };
 }

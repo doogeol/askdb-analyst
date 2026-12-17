@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from . import scoped
 from . import cite as marks
-from . import longctx, osdep, specsearch, vectors
+from . import longctx, modepick, osdep, specsearch, vectors
 from .chat_images import NOTE as PICTURE_NOTE
 from .chart import chart_spec, write_report
 from .config import Project
@@ -25,7 +25,7 @@ from .md import fences
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
 MODEL = os.environ.get("ASKDB_MODEL", "claude-opus-5-5")
-MAX_TURNS = 20
+MAX_TURNS = None  # 0.8.10: no limit (설정 'turns' when a person sets one; backends.budget_of)
 MAX_OUTPUT = 64_000  # output tokens of one reply: what every current model takes, streamed
 # The API's answer to a `max_tokens` above the model's own limit ("max_tokens: 64000 > 32000, which is ...").
 MAX_TOKENS_REFUSED = re.compile(r"max_tokens:\s*\d+\s*>\s*(\d+)")
@@ -156,6 +156,7 @@ class Answer:
     retrieval: dict = field(default_factory=dict)  # how the documents were found (agent.retrieval_of)
     continued: int = 0  # times the reply went on after the model's output limit (longctx)
     sent: tuple[int, int] | None = None  # (estimated, measured) input tokens of the first request (ctxwindow)
+    compat: str | None = None  # an always-run app's 호환 모드 and watch notes, for the 근거 (claude_compat)
 
 
 @dataclass
@@ -560,13 +561,43 @@ async def create(client, **request):
     request.setdefault("timeout", anthropic.Timeout(None, connect=60.0))
     try:
         async with client.beta.messages.stream(**request) as stream:
-            return await stream.get_final_message()
+            return await watched(stream)
     except anthropic.BadRequestError as exc:
         most = MAX_TOKENS_REFUSED.search(str(exc))
         if not most or not 0 < int(most[1]) < request.get("max_tokens", 0):
             raise
     async with client.beta.messages.stream(**{**request, "max_tokens": int(most[1])}) as stream:
+        return await watched(stream)
+
+
+async def watched(stream):
+    """The reply under the person's limits (설정 › 답변 › 시간 제한): 첫 응답까지 and 응답 사이 침묵 between the
+    stream's events, 모델 한 번의 응답 for the whole reply. None set: the reply as it comes."""
+    from . import waits
+
+    first, quiet, whole = waits.get("first_reply"), waits.get("silence"), waits.get("model_reply")
+    if not (first or quiet or whole):
         return await stream.get_final_message()
+
+    async def read():
+        events, n = stream.__aiter__(), 0
+        while True:
+            key, limit = ("first_reply", first) if n == 0 else ("silence", quiet)
+            try:
+                await (asyncio.wait_for(events.__anext__(), limit) if limit else events.__anext__())
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                raise waits.Reached(key, limit) from None
+            n += 1
+        return await stream.get_final_message()
+
+    if not whole:
+        return await read()
+    try:
+        return await asyncio.wait_for(read(), whole)
+    except asyncio.TimeoutError:
+        raise waits.Reached("model_reply", whole) from None
 
 
 def web_events(name: str, args: dict, content: str, error: bool) -> list[dict]:
@@ -619,13 +650,13 @@ async def run_loop(project: Project, question: str, client, session, history: li
                    on_query=None, model: str = MODEL, *, extra: Extra | None = None, cite: bool = False,
                    images: list | None = None, mode: str | None = None, on_report=None, on_web=None) -> Answer:
     """One question. `session` is an MCP ClientSession; `history` is extended in place.
-    `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`). `mode` (fast,
-    normal, detailed) sets the reasoning effort and the budget; `on_report(text)` hears the answer's words
+    `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`). `mode` (light,
+    normal, deep) sets the reasoning effort and the budget; `on_report(text)` hears the answer's words
     as soon as the model submits them, before the table and chart are made."""
     from . import timing
 
     max_turns, max_tools = budget_of(mode)
-    effort = "low" if mode == "fast" else "high"
+    effort = "low" if modepick.normalize(mode, None) == "light" else "high"
     tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
              for t in (await session.list_tools()).tools] + [REPORT_TOOL]
     with timing.span("docs", "docs_search"):
@@ -640,8 +671,13 @@ async def run_loop(project: Project, question: str, client, session, history: li
     pieces, written = [], ""  # parts cut at the output limit: report inputs, plain text (longctx)
     guess = longctx.estimate_tokens(SYSTEM + json.dumps(tools, ensure_ascii=False, default=str)
                                     + longctx.history_text(history))
-    used_tools = 0
-    for _ in range(max_turns):
+    used_tools, turn = 0, 0
+    from . import loopguard, progress
+
+    run_id = progress.CURRENT.get()
+    while max_turns is None or turn < max_turns:  # 0.8.10: no limit unless the person set one
+        turn += 1
+        progress.event(run_id, turn=turn, tools=used_tools)
         began = asyncio.get_running_loop().time()
         response = await create(client, model=model, max_tokens=MAX_OUTPUT, system=SYSTEM, tools=tools,
                                 messages=history, output_config={"effort": effort},
@@ -699,7 +735,7 @@ async def run_loop(project: Project, question: str, client, session, history: li
                 problem = await asyncio.to_thread(finish, project, question, args, answer)
                 done = done or problem is None
                 content, error = problem or "전달했습니다.", problem is not None
-            elif used_tools >= max_tools:  # the question's budget: the model is told to report now
+            elif max_tools is not None and used_tools >= max_tools:  # the person's budget: told to report now
                 content, error = BUDGET_TOOL.format(n=max_tools), True
                 answer.budget = answer.budget or {"hit": "tools", "turns": max_turns, "tools": max_tools}
             elif call.name in WEB_TOOLS:
@@ -729,21 +765,28 @@ async def run_loop(project: Project, question: str, client, session, history: li
                 content = "".join(c.text for c in reply.content if c.type == "text")
                 error = bool(reply.is_error)
             timing.add("tool", call.name, (asyncio.get_running_loop().time() - began) * 1000)
+            if loopguard.MARK in str(content):  # the tool server saw the same call again and again
+                progress.loop(run_id, call.name)
             results.append({"type": "tool_result", "tool_use_id": call.id,
                             "content": content, "is_error": error})
         history.append({"role": "user", "content": results})
         if done:
             if answer.budget:
-                answer.budget["text"] = BUDGET_NOTE.format(turns=max_turns, tools=max_tools)
+                answer.budget["text"] = BUDGET_NOTE.format(limits=limits_text(max_turns, max_tools))
             return answer
-    answer.text = BUDGET_STOP.format(turns=max_turns, tools=max_tools)
+    answer.text = BUDGET_STOP.format(limits=limits_text(max_turns, max_tools))
     answer.budget = {"hit": "turns", "turns": max_turns, "tools": max_tools, "text": answer.text}
     return answer
 
 
-BUDGET_STOP = ("질문 하나에 정한 한도(모델 {turns}회, 도구 {tools}회)에 닿아 멈췄습니다. 질문을 좁히거나 "
-               "'자세히' 답 방식으로 다시 물어보세요.")
-BUDGET_NOTE = "질문 하나에 정한 한도(모델 {turns}회, 도구 {tools}회)에 닿아, 그때까지 조회한 결과로 답했습니다."
+BUDGET_STOP = ("질문 하나에 정한 한도({limits})에 닿아 멈췄습니다. 질문을 좁히거나 설정 › 답변 › 시간 제한과 한도에서 "
+               "'제한 없음'으로 바꿔 다시 물어보세요.")
+BUDGET_NOTE = "질문 하나에 정한 한도({limits})에 닿아, 그때까지 조회한 결과로 답했습니다."
+
+
+def limits_text(turns: int | None, tools: int | None) -> str:
+    """'모델 24회, 도구 40회' of the limits a person set (none: 제한 없음)."""
+    return ", ".join(part for part in (turns and f"모델 {turns}회", tools and f"도구 {tools}회") if part) or "제한 없음"
 
 
 def describe_error(exc: Exception) -> str:
@@ -780,8 +823,10 @@ async def mcp_session(project: Project):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
     from . import ext_runtime
 
+    from . import waits
+
     command, *args = [*osdep.self_command(), "mcp", str(project.root), *scoped.mcp_args(), *live.mcp_args(),
-                      *ext_runtime.mcp_args()]
+                      *ext_runtime.mcp_args(), *waits.mcp_args()]
     server = StdioServerParameters(command=command, args=args, env=env)
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:

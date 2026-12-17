@@ -34,7 +34,8 @@ FIREWALL = ("Windows 방화벽이 처음 한 번 'askdb(또는 python)의 네트
             "직접 열려면 관리자 PowerShell에서: "
             "New-NetFirewallRule -DisplayName \"askdb {port}\" -Direction Inbound -Protocol TCP "
             "-LocalPort {port} -Profile Domain,Private -Action Allow")
-PLAIN_HTTP = ("주소는 암호화되지 않은 http입니다. 같은 사내망·VPN·Tailscale처럼 믿을 수 있는 네트워크에서만 켜세요.")
+FIREWALL_GUI = "Windows 보안 › 방화벽 및 네트워크 보호 › 방화벽에서 앱 허용 › askdb(또는 python) 개인 네트워크 체크"
+PLAIN_HTTP = ("이 주소는 암호화되지 않은 HTTP입니다. 같은 사내망·VPN·Tailscale처럼 믿을 수 있는 네트워크에서만 켜세요.")
 
 
 def path():
@@ -204,7 +205,7 @@ def open_socket(conf: dict, port: int, found: list[dict] | None = None):
     try:
         sock = ports.bind(bind_to, port)
     except OSError:
-        return None, Gate(problem=f"{chosen} 주소로 열 수 없습니다. 주소가 바뀌었을 수 있습니다. 설정 › 공유에서 다시 고르세요.")
+        return None, Gate(problem=f"{chosen} 주소로 열 수 없습니다. 주소가 바뀌었을 수 있습니다. 설정 › 접속 및 공유에서 다시 고르세요.")
     real = sock.getsockname()[1]
     names = shown_addresses(chosen, found)
     host = typed_host()

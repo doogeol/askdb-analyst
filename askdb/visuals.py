@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import re
 
+from . import modepick
+
 LEVELS = ("off", "auto", "always")
 WORDS = {"off": "끔", "auto": "자동", "always": "항상"}
 DEFAULT = "always"
@@ -82,7 +84,7 @@ def mode_of(node: dict | None, settings: dict | None) -> str:
     node = node or {}
     if node.get("mode") == "plain" and not node.get("search"):
         return "plain"
-    if (node.get("answer_mode") or (settings or {}).get("answer_mode")) == "fast":
+    if modepick.normalize(node.get("answer_mode") or (settings or {}).get("answer_mode"), None) == "light":
         return "fast"
     return "data"
 
@@ -183,6 +185,7 @@ def repair_chart(chart) -> dict | None:
 # --- diagram fences --------------------------------------------------------------------------------------------
 
 FENCE = re.compile(r"^(?P<open>`{3,})[ \t]*(?P<lang>[\w-]*)[^\n]*\n(?P<body>.*?)^(?P=open)[ \t]*$", re.MULTILINE | re.DOTALL)
+WAVE_ALIASES = frozenset({"wavedrom", "timing", "waveform"})  # renamed to ```wave
 FENCE_ALIASES = {"sequence": "sequenceDiagram", "sequencediagram": "sequenceDiagram", "seq": "sequenceDiagram",
                  "flowchart": "flowchart TD", "flow": "flowchart TD", "graph": "flowchart TD",
                  "state": "stateDiagram-v2", "statediagram": "stateDiagram-v2", "statediagram-v2": "stateDiagram-v2"}
@@ -215,6 +218,9 @@ def repair_fences(text: str) -> tuple[str, int]:
     def one(found: re.Match) -> str:
         nonlocal fixed
         lang, body = found["lang"].lower(), found["body"]
+        if lang in WAVE_ALIASES:
+            fixed += 1
+            return f"{found['open']}wave\n" + body + found["open"]
         if lang in FENCE_ALIASES:
             head = None if HEADS.match(body) else FENCE_ALIASES[lang]
         elif lang == "mermaid":
@@ -240,11 +246,18 @@ def check_fences(text: str) -> list[dict]:
     failed, n = [], 0
     for found in FENCE.finditer(text or ""):
         lang = found["lang"].lower()
-        if lang not in ("diagram", "mermaid"):
+        if lang not in ("diagram", "mermaid", "wave"):
             continue
         if n >= MAX_FENCES:
             break
         try:
+            if lang == "wave":
+                from . import wave_svg
+                why = wave_svg.problem(found["body"].rstrip("\n"))
+                if why:
+                    failed.append({"n": n, "lang": lang, "why": why[:200]})
+                n += 1
+                continue
             diagram_svg.scene_of(lang, found["body"].rstrip("\n"))
         except DiagramError as exc:
             failed.append({"n": n, "lang": lang, "why": diagram_svg.why(exc)[:200]})
@@ -254,12 +267,41 @@ def check_fences(text: str) -> list[dict]:
     return failed
 
 
+def freeze_fences(text: str, found=None, ask=None, project=None) -> tuple[str, int]:
+    """(text, how many ```wave fences were frozen): each `from:` of a wave fence is replaced by its data (an
+    envelope or an exact CSV, wave_svg.freeze), so what is stored, shared and exported needs no data access."""
+    if "```wave" not in text:
+        return text, 0
+    from . import scoped, wave_data, wave_svg
+
+    only = getattr(getattr(ask, "extra", None), "only", None)
+    if only is not None and project is not None:  # a question limited to some sources reads the copy that holds only those
+        try:
+            project = scoped.narrowed(project, only)
+        except Exception:  # no copy, no table: `from: table` is then not resolved
+            project = None
+    data = wave_data.resolver(project, getattr(found, "result", None), tables=not getattr(ask, "plain", False))
+    count = 0
+
+    def one(m: re.Match) -> str:
+        nonlocal count
+        if m["lang"].lower() != "wave":
+            return m[0]
+        body, n = wave_svg.freeze(m["body"], data)
+        count += n
+        return m[0] if not n else f"{m['open']}wave\n{body.rstrip(chr(10))}\n{m['open']}"
+
+    return FENCE.sub(one, text), count
+
+
 def answer_hook(project, hub, ask, found) -> dict:
     """`ctx.answer_hooks`: the fences mended in the answer's text, and what still cannot be drawn."""
     text = getattr(found, "text", "") or ""
     if "```" not in text:
         return {}
     text, fixed = repair_fences(text)
+    text, frozen = freeze_fences(text, found, ask, project)
+    fixed += frozen
     if fixed:
         found.text = text
     failed = check_fences(text)

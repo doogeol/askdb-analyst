@@ -1,0 +1,22 @@
+제목: 화살표 · 구간 · 표시선
+tick: 10ns
+head: tick 0
+clk: p{12}
+A: 0.1.....0... node=.a...b...c..
+B: 0...1.....0. node=...d...e....
+C: 0.1.......0. node=..f...g...h.
+D: 0....1...0.. node=....i...j...
+edge: a->d 직선
+edge: b~>e 곡선
+edge: c-~>h 수평 곡선
+edge: d~->g 곡선 수평
+edge: e-|>j 꺾임
+edge: f|->i 꺾임 2
+edge: g-|->j 가운데 꺾임
+edge: a<->f 양쪽
+edge: d+e 치수
+span: 2-5 셋업
+span: 6-9 @D 홀드
+span: a-b @A
+marker: 4 샘플
+marker: 7.5

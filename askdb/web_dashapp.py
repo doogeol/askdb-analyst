@@ -12,7 +12,7 @@ import re
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, autosync, backends, dash_apps, dash_fs, dashboard, htmlapp, wiki, wiki_ai, wiki_build
+from . import agent, autosync, backends, dash_apps, dash_fs, dashboard, htmlapp, wiki, wiki_ai, wiki_build, wiki_chat
 
 RUN = re.compile(r"/api/projects/[^/]+/dash/b/b[0-9a-f]{10}/cards/d[0-9a-f]{10}/app/run")
 PREVIEW = re.compile(r"/api/projects/[^/]+/dash/(?:b/b[0-9a-f]{10}/cards/d[0-9a-f]{10}/app(?:/ai/[0-9a-f]{16})?"
@@ -117,6 +117,8 @@ def routes(ctx) -> list:
         page = htmlapp.source(str(entry.get("text") or ""), number)
         if page is None:
             raise ctx.ApiError(404, "HTML 블록이 없습니다.", "not_found")
+        if wiki_chat.from_peer(await ctx.blocking(store.entries, chat), eid, project):  # §8.2
+            raise ctx.ApiError(422, "다른 PC에서 구독한 내용을 담은 답이라 대시보드에 고정할 수 없습니다.", "from_peer")
         card, found = await gated(hub, dash_apps.pin_chat, project, bid, sha, page, chat, eid, number, title)
         return {"id": card["id"], "title": card["title"], "sha": found["sha"]}, 201
 
@@ -157,7 +159,7 @@ def routes(ctx) -> list:
         data = None
         if request.query_params.get("data") == "1" and dash_apps.consent_of(project, card)["data"]:
             data = await ctx.blocking(dash_apps.snapshot, project, entry["_doc"], card)
-        return Response(htmlapp.run_page(text, data), media_type="text/html")
+        return Response(htmlapp.run_page(text, data, request.query_params.get("fit")), media_type="text/html")
 
     @ctx.api
     async def consent(request):

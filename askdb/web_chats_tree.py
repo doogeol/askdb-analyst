@@ -6,6 +6,7 @@ The proposal is only a reply: it reads the titles and first questions of at most
 checks every name again."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -13,7 +14,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, apps, backends, chats, connections, koguard, share, wiki, wiki_ai, wiki_build
+from . import agent, aijobs, apps, backends, chats, connections, koguard, share, wiki, wiki_ai, wiki_build
 
 MAX_NAME = 40
 MAX_REPLY = 60_000
@@ -124,8 +125,9 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def propose(request):
+        """The model's folders for the conversations; {"background": true}: a job of `aijobs` (see web_wiki_organize)."""
         _, project, hub, store = ctx.open_store(request)
-        await ctx.body(request)
+        data = await ctx.body(request)
         if not store.tree()[1]:
             raise ctx.ApiError(409, "정리할 대화가 없습니다.", "empty")
         settings, choice, ai = await ctx.blocking(connections.current_for, "summary")  # 용도별 연결
@@ -136,24 +138,40 @@ def routes(ctx) -> list:
         text, digest = await ctx.blocking(prompt_of, store)
         if not digest:
             raise ctx.ApiError(409, "정리할 대화가 없습니다.", "empty")
-        try:
-            async with ctx.slots:
-                with apps.clicked():  # "AI로 정리하기" is a press of a button
-                    with wiki_build.empty_project() as root:
-                        reply = await backends.complete(choice, text, root, max_tokens=agent.MAX_OUTPUT, loose=True)
-                        reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
-        except backends.Cut:
-            raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
-        except backends.BackendError as exc:
-            raise ctx.ApiError(502, str(exc), "ai") from None
-        except (wiki.WikiError, chats.ChatError):
-            raise
-        except Exception as exc:
-            traceback.print_exc()
-            raise ctx.ApiError(502, agent.describe_error(exc), "ai") from None
-        if len(reply) > MAX_REPLY:
-            raise ctx.ApiError(422, "모델의 답이 너무 깁니다. 다시 시도하세요.", "too_long")
-        return await ctx.blocking(read_reply, reply, store, digest)
+
+        async def work(say=lambda *a, **k: None):
+            try:
+                if ctx.slots.locked():
+                    say("queued")
+                async with ctx.slots:
+                    say("model")
+                    with apps.clicked():  # "AI로 정리하기" is a press of a button
+                        with wiki_build.empty_project() as root:
+                            reply = await backends.complete(choice, text, root, max_tokens=agent.MAX_OUTPUT, loose=True)
+                            reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
+            except backends.Cut:
+                raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None
+            except backends.BackendError as exc:
+                raise ctx.ApiError(502, str(exc), "ai") from None
+            except (wiki.WikiError, chats.ChatError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                traceback.print_exc()
+                raise ctx.ApiError(502, agent.describe_error(exc), "ai") from None
+            if len(reply) > MAX_REPLY:
+                raise ctx.ApiError(422, "모델의 답이 너무 깁니다. 다시 시도하세요.", "too_long")
+            return await ctx.blocking(read_reply, reply, store, digest)
+
+        if data.get("background") is True:
+            there = aijobs.same_target(hub, "organize:chats")
+            if there is not None and there["running"]:
+                raise ctx.ApiError(409, "이미 AI가 대화 정리를 제안하는 중입니다. 끝나거나 중지한 뒤에 시키세요.", "busy",
+                                   job=there["id"])
+            if there is not None:
+                aijobs.forget(hub, there["id"])
+            state = aijobs.start(ctx, hub, "organize", work, title="대화 정리", target="organize:chats")
+            return {"id": state["id"]}, 202
+        return await work()
 
     @ctx.api
     async def organize(request):

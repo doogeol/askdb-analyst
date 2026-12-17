@@ -1,0 +1,9 @@
+제목: 클럭과 아날로그 출력
+tick: 10ns
+head: tick 0
+clk: p{8}
+valid: 0.1...0.
+x: 시간 s
+y: V
+trace vout: sin freq=50M amp=1
+measure: min max freq

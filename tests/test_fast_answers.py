@@ -146,9 +146,14 @@ class Session:
         return NS(content=[NS(type="text", text="{}")], is_error=False)
 
 
+def test_no_count_limit_by_default_in_any_mode():
+    assert all(backends.budget_of(mode) == (None, None) for mode in (None, "fast", "normal", "detailed"))
+
+
 @pytest.mark.parametrize("mode, turns_most, tools_most, effort", [
-    (None, 12, 20, "high"), ("fast", 6, 8, "low")])
-def test_the_api_loop_stops_at_its_budget(shop, mode, turns_most, tools_most, effort):
+    (None, 24, 40, "high"), ("fast", 12, 16, "low")])
+def test_the_api_loop_stops_at_a_budget_the_person_set(shop, monkeypatch, mode, turns_most, tools_most, effort):
+    monkeypatch.setattr(backends.waits, "OVERRIDE", {"turns": turns_most, "tools": tools_most})
     client, session = LoopingClient(), Session()
     timeline = timing.Timeline()
 
@@ -164,12 +169,19 @@ def test_the_api_loop_stops_at_its_budget(shop, mode, turns_most, tools_most, ef
 
 
 def test_the_cli_budget_goes_to_the_tool_server(monkeypatch):
+    monkeypatch.setattr(backends.waits, "OVERRIDE", {"tools": 16})
     token = backends.BUDGET.set(backends.budget_of("fast"))
     try:
         command = backends.mcp_command(shop_root := __import__("pathlib").Path("/p"), shop_root / "t")
     finally:
         backends.BUDGET.reset(token)
-    assert command[-2:] == ["--budget", str(backends.FAST_TOOLS)]
+    assert command[-2:] == ["--budget", "16"]
+    monkeypatch.setattr(backends.waits, "OVERRIDE", {})
+    token = backends.BUDGET.set(backends.budget_of("fast"))  # 제한 없음: the tool server is given none
+    try:
+        assert "--budget" not in backends.mcp_command(__import__("pathlib").Path("/p"), __import__("pathlib").Path("/t"))
+    finally:
+        backends.BUDGET.reset(token)
     assert "--budget" not in backends.mcp_command(__import__("pathlib").Path("/p"), __import__("pathlib").Path("/t"))
 
 
@@ -184,7 +196,7 @@ def test_a_cli_run_past_its_turns_is_stopped_with_a_message(analyst, shop, monke
         asyncio.run(backends.ask_cli(shop, QUESTION, [], chosen()))
 
 
-# --- '빠른 답' ------------------------------------------------------------------------------------
+# --- 가벼운 (the old 빠른 답) ------------------------------------------------------------------------------------
 
 def test_fast_mode_skips_the_optional_hooks(shop):
     called = []
@@ -197,12 +209,12 @@ def test_fast_mode_skips_the_optional_hooks(shop):
         called.append("cite")
         return {"evidence": []}
 
-    for mode, expected in (("fast", ["cite"]), ("normal", ["trust", "cite"])):
+    for mode, expected in (("light", ["cite"]), ("normal", ["trust", "cite"])):
         called.clear()
         ask = NS(mode=mode, entry={})
         asyncio.run(web.run_hooks(shop, None, ask, agent.Answer(), [trust_hook, hook], timing.Timeline()))
         assert sorted(called) == sorted(expected)
-        assert ("trust" in ask.entry) == (mode != "fast")
+        assert ("trust" in ask.entry) == (mode != "light")
 
 
 def test_fast_mode_lowers_the_effort_where_it_can():
@@ -223,7 +235,7 @@ def test_the_answer_mode_is_kept_per_chat_and_checked(tmp_path):
 
     store = chats.ChatStore(Project(tmp_path / "p"))
     cid = store.create("chat", None)["id"]
-    assert store.update(cid, answer_mode="fast")["answer_mode"] == "fast"
+    assert store.update(cid, answer_mode="fast")["answer_mode"] == "light"  # an old value is read as the new one
     assert "answer_mode" not in store.update(cid, answer_mode=None)
     with pytest.raises(chats.ChatError):
         store.update(cid, answer_mode="slow")
@@ -232,7 +244,7 @@ def test_the_answer_mode_is_kept_per_chat_and_checked(tmp_path):
 def test_settings_take_the_answer_mode_cache_and_limit():
     backends.update_settings({"answer_mode": "fast", "answer_cache": True, "answer_limit": 30})
     settings = backends.load_settings()[0]
-    assert (settings["answer_mode"], settings["answer_cache"], settings["answer_limit"]) == ("fast", True, 30)
+    assert (settings["answer_mode"], settings["answer_cache"], settings["answer_limit"]) == ("light", True, 30)
     for bad in ({"answer_mode": "x"}, {"answer_cache": 1}, {"answer_limit": 0}, {"answer_limit": True}):
         with pytest.raises(ValueError):
             backends.update_settings(bad)

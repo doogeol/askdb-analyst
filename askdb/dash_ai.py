@@ -165,7 +165,7 @@ async def propose(project: Project, choice, ask: str, folder_rel: str = "") -> d
     token = secrets.token_hex(8)
     await asyncio.to_thread(store, project, token, {"version": 1, "title": title, "cards": cards,
                                                      "folder": folder_rel if isinstance(folder_rel, str) else "",
-                                                     "created": chats._now()})
+                                                     "created": chats._now(), "ask": ask, "dropped": dropped})
     return {"proposal": token, "title": title, "cards": cards, "dropped": dropped}
 
 

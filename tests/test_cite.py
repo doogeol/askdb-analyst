@@ -277,6 +277,9 @@ def test_export_and_deck(tmp_path):
     out = store.export_markdown(chat)
     assert out.count("**근거**") == 1 and "- [1] `shop/notes.md:1-3`" in out and "- [2] 조회 결과" in out
     deck = slides.deck(item, "p")
+    notes = [s.pop("notes", "") for s in deck["slides"]]   # the speaker notes list the evidence, [n] and all
+    assert "[1] shop/notes.md:1-3" in notes[0] and "[2] 조회 결과" in notes[0]
     shown = json.dumps(deck, ensure_ascii=False)
-    assert "[1]" not in shown.replace("a[1]", "") and "[2]" not in shown
+    assert "[1]" not in shown.replace("a[1]", "") and "[2]" not in shown   # the appendix names them [S1], [S2]
+    assert "[S1]" in shown
     assert "환불은 뺍니다." in shown and "wiki/x" not in shown and "show" not in shown.replace("shows", "")

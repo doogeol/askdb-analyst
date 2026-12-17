@@ -1,0 +1,68 @@
+/* Layout quality gate (docs/design-layout-qa.md §5, §6): classes that layoutqa.js / tableqa.js / wikidiagram.js put on
+   tables and drawings, and the one quiet line that says what they did. Existing tokens only. */
+
+/* --- the quiet state --- */
+.lq-note{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--sp-1);margin:var(--sp-1) 0 0;font:var(--f-meta);color:var(--ink3)}
+.lq-note .btn{min-height:0;height:auto;padding:0 var(--sp-1)}
+.lq-glyph{flex:none}
+.lq-fixed{color:var(--ink2)}
+.lq-fallback,.lq-unfixed{color:var(--warn)}
+.lq-list{margin:var(--sp-1) 0 0;padding-left:var(--sp-5);font:var(--f-meta);color:var(--ink2)}
+.lq-list[hidden]{display:none}
+.lq-left .lq-tag{font-weight:700;color:var(--warn)}
+.lq-compact{margin:0}
+.lq-compact .lq-word{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.wk-diagram>.lq-note,.wk-diagram>.lq-list{align-self:stretch}
+.tablecard.card>:is(.lq-note,.lq-hint,.lq-list){padding-inline:var(--sp-3)}
+.tablecard.card>:is(.lq-note,.lq-list):last-child,.tablecard.card>.lq-hint:last-child{padding-bottom:var(--sp-1)}
+
+/* --- a wide table or drawing: the edge fades while there is more, and a line says so --- */
+.lq-scroll:not(.lq-end){-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+.lq-hint{margin:2px 0 0;font:var(--f-meta);color:var(--ink3)}
+.lq-natural{max-width:none!important}
+
+/* --- tables, repaired in this order (§5.3) --- */
+.tablecard table.tq-any td{overflow-wrap:anywhere;white-space:normal;min-width:12ch!important}
+.tablecard table.tq-any td.n,.tablecard table.tq-any td.c{white-space:nowrap;min-width:0!important}
+.tablecard table.tq-code code,.tablecard table.tq-code .md-code{overflow-wrap:normal;word-break:keep-all}
+.tablecard table.tq-code td:has(code){min-width:min(16ch,60vw)}
+.tablecard table.tq-headwrap th{white-space:normal;word-break:keep-all;vertical-align:bottom;height:auto;padding-block:var(--sp-1)}
+.tablewrap:has(>table.tq-any),.tablewrap:has(>table.tq-headwrap){max-height:min(75vh,720px)}
+.tablecard th.tq-min-s{min-width:6ch}
+.tablecard th.tq-min-m{min-width:10ch}
+.tablecard th.tq-min-l{min-width:16ch}
+.tablecard td.n,.tablecard th.n{white-space:nowrap}
+.tq-nb{white-space:nowrap}
+.tablecard td.tq-clip{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.tablecard td.tq-clip.tq-open{overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere}
+.tablecard td.tq-clip:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+
+/* a narrow screen: each row a block, each cell a line "header: value" */
+.tablecard.tq-cards .tablewrap{max-height:min(70vh,640px)}
+.tablecard.tq-cards table{display:block;width:100%}
+.tablecard.tq-cards thead{display:block;position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%)}
+.tablecard.tq-cards tbody{display:block}
+.tablecard.tq-cards tr{display:block;padding:var(--sp-2) 0;border-top:1px solid var(--line)}
+.tablecard.card.tq-cards tr{padding-inline:var(--sp-3)}
+.tablecard.tq-cards tbody tr:first-child{border-top:0}
+.tablecard.tq-cards td{display:block;height:auto;max-width:none;min-width:0!important;padding:2px 0!important;border:0;white-space:normal!important;overflow-wrap:anywhere;text-align:left}
+.tablecard.tq-cards td::before{content:attr(data-th) ": ";color:var(--ink3);font:var(--f-cap)}
+.tablecard.tq-cards :is(code,.md-code){overflow-wrap:anywhere;word-break:normal}
+
+/* --- the box drawing: room above and beside for the detours (custom properties set by wikidiagram.js) --- */
+.bx-stage{padding-top:var(--bx-top,var(--sp-1));padding-right:var(--bx-side,var(--sp-1))}
+.bx-node.bx-wide{min-width:11em}
+@media (max-width:600px){.bx-row{row-gap:var(--sp-6)}}   /* a wrapped layer leaves room between its rows for the lines */
+
+@media print{
+  .tablecard th[class*=tq-min-]{min-width:0}
+  .tablecard table.tq-any td{min-width:0!important}
+  .lq-scroll{-webkit-mask-image:none;mask-image:none}
+  .lq-hint,.lq-list,.lq-note.lq-pass,.lq-note.lq-fixed{display:none}
+  .tablecard.tq-cards table{display:table}
+  .tablecard.tq-cards thead{display:table-header-group;position:static;width:auto;height:auto;margin:0;overflow:visible;clip-path:none}
+  .tablecard.tq-cards tbody{display:table-row-group}
+  .tablecard.tq-cards tr{display:table-row;padding:0}
+  .tablecard.tq-cards td{display:table-cell;padding:var(--sp-1) var(--sp-2);border-top:1px solid var(--line-btn)}
+  .tablecard.tq-cards td::before{content:none}
+}

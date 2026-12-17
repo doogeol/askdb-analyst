@@ -120,6 +120,10 @@
 .evidence .fact{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .evidence .fact:not(:last-child)::after{content:"·";margin-left:var(--sp-1)}
 .fact-changed{color:var(--ink2);font-weight:700}
+/* 자동 → 깊게 · 바꾸기: the override is offered under the latest answer only; its focus ring is not clipped. */
+.evidence .fact:has(.mode-change-btn){overflow:visible}
+.mode-change-btn{padding:0;border:0;background:none;font:inherit;color:var(--accent-ink);text-decoration:underline;cursor:pointer}
+.entry:not(:last-of-type) .mode-change{display:none}
 .evidence-acts{display:flex;align-items:center;gap:var(--sp-1);max-width:100%;margin-left:-10px}
 .evidence-acts .btn-lbl{white-space:nowrap}
 @container evidence (min-width:560px){
@@ -188,12 +192,12 @@
 
 /* The paper is white in both themes, as the file is. Its drawings take the light look: the stage also
    carries the class lk-light (look.css), so charts read the light --lk-* values there. */
-.paper{color-scheme:light;--bg:#FFFFFF;--bg-subtle:#F5F6F8;--bg-sunken:#ECEEF2;--ink:#14171C;--ink2:#4A5160;--ink3:#667085;--line:#E2E5EA;--accent:#1D4ED8;background:var(--bg);color:var(--ink);font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",var(--font);text-align:left;word-break:keep-all;overflow-wrap:anywhere}
+.paper{color-scheme:light;--bg:#FFFFFF;--bg-subtle:#F5F6F8;--bg-sunken:#ECEEF2;--ink:#14171C;--ink2:#4A5160;--ink3:#667085;--line:#E2E5EA;--accent:#1D4ED8;--good:#0F6B4F;--crit:#B42318;--warn:#855000;background:var(--bg);color:var(--ink);font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",var(--font);text-align:left;word-break:keep-all;overflow-wrap:anywhere}
 .paper .md-code{font-size:inherit;line-height:inherit;background:none;padding:0}
 
 /* Geometry of slides.py: 13.333in is 100cqw, so 1in is 7.5cqw. */
 .slide{position:absolute;inset:0}
-.slide p,.slide ul,.slide pre{margin:0}
+.slide p,.slide ul,.slide pre,.slide blockquote,.slide figure{margin:0}
 .slide>.slide-title{position:absolute;left:4.5cqw;top:3.375cqw;width:91cqw;max-height:6.9cqw;overflow:hidden;font-size:3.3cqw;line-height:1.2;font-weight:700}
 .slide>.slide-rule{position:absolute;left:4.5cqw;top:10.65cqw;width:9cqw;height:.375cqw;background:var(--accent)}
 .slide-cover>.slide-rule{top:17.625cqw}
@@ -210,21 +214,61 @@
 .dense .slide-bullets{font-size:2cqw}
 .slide-para{font-size:2cqw;line-height:1.25}
 .slide-note{font-size:1.45cqw;line-height:1.3;color:var(--ink3)}
-.slide-body>.slide-code{padding:.75cqw;background:var(--bg-subtle);font-family:var(--mono);font-size:1.5cqw;line-height:1.28;white-space:pre-wrap;word-break:normal}
+.slide-codebox{display:flex;flex-direction:column;gap:.4cqw}
+.slide-code{padding:.75cqw;background:var(--bg-subtle);font-family:var(--mono);font-size:1.5cqw;line-height:1.28;white-space:pre-wrap;word-break:normal}
 .slide-table{display:flex;flex-direction:column;gap:.6cqw}
 .slide-table table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:1.25cqw;line-height:1.2;font-variant-numeric:tabular-nums}
 .slide-table th,.slide-table td{position:static;max-width:none;min-width:0;padding:.4cqw .6cqw;border:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--ink);font-size:inherit;text-align:left;vertical-align:top;white-space:normal;overflow-wrap:anywhere}
-.slide-table th{background:var(--bg-subtle);font-weight:700}
+.slide-table th{background:var(--accent);color:#FFFFFF;font-weight:700;vertical-align:middle}
+.slide-table tbody tr:nth-child(even) td{background:var(--bg-subtle)}
+.slide-table tbody tr:nth-child(odd) td{background:#FFFFFF}
+.slide-body>.slide-image{display:flex;flex-direction:column;align-items:center;gap:.4cqw;margin:0;min-height:0}
+.slide-image>img{flex:1 1 0;min-height:0;max-width:100%;object-fit:contain}
+.slide-image>figcaption{flex:none;font-size:1.5cqw;line-height:1.3;color:var(--ink3);text-align:center}
+.slide-missing{flex:1 1 0;display:grid;place-items:center;width:60%;border:1px dashed var(--ink3);background:var(--bg-subtle);color:var(--ink2);font-size:1.75cqw;text-align:center;padding:1cqw}
 .slide-table th.n,.slide-table td.n{text-align:right}
 .slide-body>.slide-chart{flex:1 1 0;min-height:0;max-height:37.5cqw}
-.slide-body>.slide-diagram{flex:1 1 0;min-height:0;margin:0;display:flex;justify-content:center;align-items:flex-start}
-.slide-diagram>img{max-width:100%;max-height:38cqw;width:auto;height:auto;object-fit:contain}
+.slide-body>.slide-diagram{flex:1 1 0;min-height:0;margin:0;display:flex;flex-direction:column;align-items:center;gap:.4cqw}
+.slide-diagram>img{flex:1 1 0;min-height:0;max-width:100%;max-height:38cqw;width:auto;height:auto;object-fit:contain}
 .slide-body.halves>*{flex:1 1 0;min-height:0;overflow:hidden}
-.slide-chart>.chart{display:flex;flex-direction:column;height:100%}
+.slide-body>.slide-chart{display:flex;flex-direction:column;gap:.4cqw}
+.slide-chart>.chart{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
 .slide-chart .chart-title{flex:none;text-align:center;font-size:1.46cqw;line-height:1.3;margin-bottom:.4cqw}
 .slide-chart .legend{flex:none;justify-content:center;order:2;margin:.4cqw 0 0;gap:.4cqw 1.5cqw;font-size:1.25cqw;line-height:1.3}
 .slide-chart .ch-sw{width:1.2cqw;height:1cqw}
 .slide-chart .ch-svg{flex:1 1 0;min-height:0;width:100%}
+/* The new kinds and blocks (slides.py docstring), drawn as slide_plan draws them in the file */
+.slide-diagram>figcaption{flex:none;font-size:1.4cqw;line-height:1.3;color:var(--ink3);text-align:center}
+.slide-lead{font-size:1.75cqw;line-height:1.3;color:var(--ink2)}
+.roomy .slide-bullets li{margin-bottom:1.4cqw}
+.small .slide-bullets,.small .slide-para{font-size:1.7cqw}
+.small .slide-table table{font-size:1.1cqw}
+.slide-cols{display:grid;grid-template-columns:1fr 1fr;gap:3cqw}
+.slide-section>.slide-rule{top:20.25cqw}
+.slide-section>.slide-title{position:static;margin:0;padding:22.5cqw 4.5cqw 0;width:auto;max-height:none;font-size:4.5cqw}
+.slide-section>.slide-subtitle{margin:1.2cqw 4.5cqw 0;font-size:2cqw;color:var(--ink3)}
+.slide-quote{display:flex;flex-direction:column;justify-content:center;gap:2cqw;padding:0 9cqw 6cqw}
+.slide-quote-text{border-left:.6cqw solid var(--accent);padding-left:2.25cqw;font-size:3cqw;line-height:1.35}
+.slide-body>.slide-quote-text{font-size:2.4cqw}
+.slide-quote-source{padding-left:2.85cqw;font-size:1.5cqw;color:var(--ink3)}
+.slide-kpi-wrap{display:flex;flex-direction:column;gap:1cqw;padding-top:2cqw}
+.slide-kpi{display:grid;grid-template-columns:repeat(var(--per-row),minmax(0,1fr));gap:2.25cqw}
+.kpi-tile{display:flex;flex-direction:column;justify-content:center;gap:.5cqw;min-height:15.75cqw;padding:1.9cqw;border-radius:.9cqw;background:var(--bg-subtle);overflow:hidden}
+.two-rows .kpi-tile{min-height:13.9cqw}
+.kpi-label{font-size:1.45cqw;color:var(--ink3)}
+.kpi-value{font-size:4cqw;line-height:1.1;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.two-rows .kpi-value{font-size:3.2cqw}
+.kpi-delta{font-size:1.45cqw;font-weight:700}
+.kpi-delta.good{color:var(--good)}
+.kpi-delta.bad{color:var(--crit)}
+.slide-callout{display:flex;flex-direction:column;gap:.4cqw;padding:1.1cqw 1.1cqw 1.1cqw 2.25cqw;border-left:.55cqw solid var(--accent);background:var(--bg-subtle);font-size:1.75cqw;line-height:1.3}
+.slide-callout.warn{border-left-color:var(--warn)}
+.slide-callout.tip{border-left-color:var(--good)}
+.slide-callout-title{font-weight:700}
+.slide-app{display:flex;flex-direction:column;gap:.6cqw;width:62%;padding:2cqw;border:1px solid var(--line);border-radius:.9cqw;background:var(--bg-subtle)}
+.slide-app-kind{font-size:1.45cqw;font-weight:700;color:var(--accent)}
+.slide-app-title{font-size:2.5cqw;font-weight:700;line-height:1.2}
+.slide-app-text{font-size:1.75cqw;line-height:1.3;color:var(--ink2)}
 .slide>.slide-foot{position:absolute;left:4.5cqw;top:52.5cqw;width:91cqw;display:flex;justify-content:space-between;gap:2cqw;font-size:1.04cqw;line-height:1.3;color:var(--ink3)}
 
 /* --- the answer in the making (§5.8): no card, a 2 px accent bar at the left -------------------------- */
@@ -593,3 +637,8 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 @media print{.kg-reasoning{display:none}}
 .composer.plain-chat .rs-toggle{display:none}
 .composer.plain-talk .ext-pick{display:none}
+/* 파워포인트로 내려받기 (slides.js exportDeck): the choices of a group on one line, wrapping on a phone */
+#dlg.deck-export .deck-opt-row{display:flex;flex-wrap:wrap;gap:0 var(--sp-5)}
+#dlg.deck-export .deck-opt .help{margin-top:var(--sp-1)}
+#dlg.deck-export .deck-rows{width:7em}
+#dlg.deck-export .deck-switches{display:flex;flex-direction:column}

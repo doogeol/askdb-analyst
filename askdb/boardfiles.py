@@ -92,6 +92,10 @@ def to_xlsx(cards: list[dict], title: str, notes: list[str] = ()) -> bytes:
 
 
 def _blocks(card: dict) -> list[dict]:
+    kind = card.get("type")
+    if kind in ("diagram", "svg") and str(card.get("source") or "").strip():   # drawn on the slide, never as code
+        lang = "svg" if kind == "svg" else card.get("lang") if card.get("lang") in diagram_svg.LANGS else "diagram"
+        return slides._convert({"type": "code", "lang": lang, "text": str(card["source"])}, 400, False)
     if not is_query(card):
         return [{"type": "note", "text": _other(card)}]
     if card.get("state") != "ok":
@@ -132,14 +136,23 @@ PAGE_STYLE = """
 body{max-width:60rem}
 section{margin:0 0 2rem}
 section>h2{margin-top:0}
+.dg{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:minmax(40px,auto);gap:16px;margin:0 0 2rem}
+.dg>section{margin:0;min-width:0;overflow:visible}
+@media (max-width:699px){.dg{display:block}.dg>section{margin:0 0 2rem;overflow:visible}}
+@media print{.dg{display:block}.dg>section{margin:0 0 2rem;overflow:visible;break-inside:avoid}}
 """
+GRID_CLASS = re.compile(r"dg-(?:[0-9]|1[0-9]|2[0-3])")
 
 
 class _Allowed(wiki_share._Allowed):
-    """The share checker, and the cards' own <section> (no attribute)."""
+    """The share checker, the cards' own <section> (no attribute, or its grid class `dg-N`) and the grid's
+    `<div class="dg">` (nothing else new)."""
 
     def start(self, tag, attrs):
-        if tag == "section" and not attrs:
+        if tag == "section" and (not attrs or len(attrs) == 1 and attrs[0][0] == "class"
+                                 and GRID_CLASS.fullmatch(attrs[0][1] or "")):
+            return
+        if tag == "div" and attrs == [("class", "dg")]:
             return
         super().start(tag, attrs)
 
@@ -265,8 +278,9 @@ def _query_html(view, card: dict) -> str:
 
 
 def page(cards: list[dict], title: str, notes: list[str] = (), project=None, apps: bool = True,
-         shots: dict | None = None, today: str | None = None) -> tuple[str, faithful.View]:
-    """(the page, its view). `apps`: web apps run in their frames; `shots`: page -> PNG, for a PDF (no script)."""
+         shots: dict | None = None, today: str | None = None, layout: dict | None = None) -> tuple[str, faithful.View]:
+    """(the page, its view). `apps`: web apps run in their frames; `shots`: page -> PNG, for a PDF (no script).
+    `layout`: card id -> [x, y, w, h] of the dashboard's grid; without it the cards stack."""
     view = faithful.View(apps=apps, shots=shots)
     retired: set = set()
     if project is not None and any(card.get("type") == "wiki" for card in cards):
@@ -274,12 +288,21 @@ def page(cards: list[dict], title: str, notes: list[str] = (), project=None, app
             retired = wiki_share._retired(project)
         except wiki_share.ShareError:
             retired = set()
-    body = []
-    for card in cards:
+    body, rules = [], []
+    for number, card in enumerate(cards):
         inner = _query_html(view, card) if is_query(card) else _other_html(project, view, card, retired)
         head = "" if card.get("type") in UNTITLED else f"<h2>{html.escape(name_of(card))}</h2>"
-        body.append(f"<section>{head}{inner}</section>")
+        rect = layout.get(card.get("id")) if layout is not None else None
+        if rect is None:
+            body.append(f"<section>{head}{inner}</section>")
+            continue
+        x, y, w, h = (int(n) for n in rect)
+        rules.append(f".dg-{number}{{grid-column:{x + 1}/span {w};grid-row:{y + 1}/span {h}}}")
+        body.append(f'<section class="dg-{number}">{head}{inner}</section>')
+    if layout is not None:
+        body = ['<div class="dg">', *body, "</div>"]
     day = today or dt.date.today().isoformat()
+    wide = "body{max-width:80rem}\n" + "\n".join(rules) + "\n" if layout is not None else ""
     lines = "".join(f"<p><strong>{html.escape(line)}</strong></p>" for line in notes)
     banner = APP_BANNER if view.counts["apps_running"] else ""
     inner = (f"<h1>{html.escape(title)}</h1><p class=\"meta\">{html.escape(heading(cards))}</p>{lines}{banner}"
@@ -290,14 +313,15 @@ def page(cards: list[dict], title: str, notes: list[str] = (), project=None, app
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             '<meta name="referrer" content="no-referrer">\n<meta name="robots" content="noindex">\n'
             f"<title>{html.escape(title)}</title>\n"
-            f"<style>{wiki_share.STYLE}{faithful.css(title, day)}{PAGE_STYLE}</style>\n</head>\n<body>\n"
+            f"<style>{wiki_share.STYLE}{faithful.css(title, day)}{PAGE_STYLE}{wide}</style>\n</head>\n<body>\n"
             f"{inner}\n{view.script()}</body>\n</html>\n")
     return text, view
 
 
-def to_html(cards: list[dict], title: str, notes: list[str] = (), project=None, apps: bool = True) -> str:
+def to_html(cards: list[dict], title: str, notes: list[str] = (), project=None, apps: bool = True,
+            layout: dict | None = None) -> str:
     """One page that asks for nothing from outside; its apps run isolated (`faithful.View.policies`)."""
-    return page(cards, title, notes, project, apps)[0]
+    return page(cards, title, notes, project, apps, layout=layout)[0]
 
 
 class _Asked(dict):
@@ -312,14 +336,14 @@ class _Asked(dict):
         return default
 
 
-def to_pdf(cards: list[dict], title: str, notes: list[str] = (), project=None) -> bytes:
+def to_pdf(cards: list[dict], title: str, notes: list[str] = (), project=None, layout: dict | None = None) -> bytes:
     """The same page printed by the browser of this PC, each app as a picture of its first screen.
     Raises `appshot.NoBrowser` (no Edge/Chrome) or `appshot.RenderError`."""
     asked = _Asked()
-    page(cards, title, notes, project, shots=asked)
+    page(cards, title, notes, project, shots=asked, layout=layout)
     wanted = list(dict.fromkeys(asked.asked))
     shots = appshot.shots(wanted) if wanted else {}
-    text, _ = page(cards, title, notes, project, shots=shots or {})
+    text, _ = page(cards, title, notes, project, shots=shots or {}, layout=layout)
     return appshot.print_pdf(text.encode("utf-8", "replace"), title)
 
 

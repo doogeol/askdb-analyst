@@ -18,10 +18,23 @@ export const PLAIN_NONE = "일반 대화 — 자료 없이 답함";
 export const PLAIN_LOOKUP = "일반 대화 — 자료를 찾아보고 답함";
 const plainOnly = (entry) => entry.mode === "plain" && !entry.lookup;
 
-export const has = (entry, parts) => !!(entry.mode === "plain" || entry.connection || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
+// 답 방식 of an answer (entry.mode_info): "자동 → 깊게" under the answer, "자동(깊게)" in the panel.
+const RAN = { light: "가볍게", normal: "보통", deep: "깊게" };
+const FIXED = { light: "가벼운", normal: "보통", deep: "깊은" };
+export const autoLabel = (info) => `자동 → ${RAN[info?.mode] || "보통"}`;
+
+export function modeLine(info) {
+  if (!info || !FIXED[info.mode]) return "";
+  const n = (key) => (Number.isFinite(info[key]) ? info[key] : 0);
+  return [`모드: ${info.asked === "auto" ? `자동(${RAN[info.mode]})` : FIXED[info.mode]}`,
+    n("helpers") > 0 && `보조 ${num(n("helpers"))}`, n("failed") > 0 && `보조 ${num(n("failed"))}개 실패`,
+    n("calls") > 0 && `모델 호출 ${num(n("calls"))}회`, seconds(Math.round(n("seconds")))].filter(Boolean).join(" · ");
+}
+
+export const has = (entry, parts) => !!(entry.mode_info?.helpers > 0 || entry.mode === "plain" || entry.connection || entry.compat || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
   || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
   || (entry.sql && !entry.error) || !!entry.koguard?.notice
-  || entry.ext_calls?.length || entry.skills_applied?.length);
+  || entry.ext_calls?.length || entry.skills_applied?.length || entry.peer_used?.length);
 
 function tableRow(table) {
   const name = `${table.schema}.${table.table}`;
@@ -103,9 +116,20 @@ function timing(entry) {
   const found = entry.timing;
   if (!found?.line) return null;
   const steps = Array.isArray(found.steps) ? found.steps : [];
-  if (!steps.length) return h("p", { class: "basis-note" }, found.line);
-  return h("details", { class: "basis-timing" }, summary(found.line, { "data-key": `${entry.id}-timing` }),
-    h("ul", null, steps.map((step) => h("li", null, stepText(step)))));
+  // 예상 vs 실제 (0.8.10, progress.py) and why the estimate changed on the way
+  const expected = found.expected?.line ? h("p", { class: "basis-note" }, found.expected.line) : null;
+  const changes = (found.expected?.changes || []).map((c) => h("li", null, `${c.at}초에 예상 ${c.from}초 → ${c.to}초: ${c.reason}`));
+  if (!steps.length && !changes.length && !found.session) return [h("p", { class: "basis-note" }, found.line), expected];
+  return h("details", { class: "basis-timing" }, summary(found.line, { "data-key": `${entry.id}-timing` }), expected,
+    h("ul", null, steps.map((step) => h("li", null, stepText(step))), changes,
+      found.session && h("li", { "data-key": `${entry.id}-session` }, sessionText(found.session))));
+}
+
+// 대화 세션 유지: whether this question went on in the chat's kept session.
+function sessionText({ state, reason, turn, saved }) {
+  if (state !== "resume") return `세션: 새 세션${reason ? ` (${reason})` : ""}`;
+  const more = [turn && `${num(turn)}번째`, saved > 0 && `보낸 글 −${num(saved)}자`].filter(Boolean).join(", ");
+  return `세션: 이어서${more ? ` (${more})` : ""}`;
 }
 
 function section(key, title, ...content) {
@@ -125,6 +149,15 @@ function visualLine(entry) {
   return h("p", { class: "how-tokens" }, `시각화 안내: ${VISUAL_WORDS[entry.visuals]}${more.length ? ` · ${more.join(" · ")}` : ""}`);
 }
 
+// The subscribed pages (other PCs' shares) whose excerpts went with the question: names only, and why the answer
+// cannot be shared on (askdb/peer_copy.py, `from_peer`).
+function peerLines(entry) {
+  const used = Array.isArray(entry.peer_used) ? entry.peer_used : [];
+  if (!used.length) return null;
+  return [h("p", { class: "how-tokens" }, "다른 PC에서 구독한 글을 읽고 답했습니다. 이 답은 공유 링크나 다른 PC 공유로 내보낼 수 없습니다."),
+    h("ul", null, used.map((one) => h("li", null, `${one.from} › ${one.title}`)))];
+}
+
 // parts: {documents: [nodes], sql: bool, code(text, key), open(sql), tokens: string|null}
 export function fillPanel(panel, entry, parts) {
   const queries = parts.sql ? entry.queries || [] : [];
@@ -132,6 +165,9 @@ export function fillPanel(panel, entry, parts) {
   fill(panel,
     entry.connection && h("p", { class: "basis-conn" }, [answeredBy(entry), switchedFrom(entry)].filter(Boolean).join("\n")),
     entry.mode === "plain" && h("p", { class: "basis-mode" }, plainOnly(entry) ? PLAIN_NONE : PLAIN_LOOKUP),
+    // docs/claude-always-run.md: a run in 호환 모드 (arguments the installed program refused, left out)
+    typeof entry.compat === "string" && entry.compat && h("p", { class: "basis-compat" }, entry.compat),
+    modeLine(entry.mode_info) && h("p", { class: "basis-mode", "data-key": `answer-mode-${entry.id}` }, modeLine(entry.mode_info)),
     entry.basis?.synced_at && h("p", { class: "basis-time" },
       `${entry.basis.live?.length ? "모아 둔 자료 기준" : "자료 기준"} ${timeText(entry.basis.synced_at)}`),
     section(`basis-l-${entry.id}`, "실시간", live(entry)),
@@ -146,6 +182,7 @@ export function fillPanel(panel, entry, parts) {
         summary(`중간 조회 ${num(queries.length)}개`, { "data-key": `${entry.id}-queries` }),
         queries.map((q, i) => parts.code(q, `${entry.id}-q${i}`)))),
     section(`basis-k-${entry.id}`, "언어 점검", koguardNotice(entry)),  // what koguard.py changed, and the original
+    section(`basis-p-${entry.id}`, "구독한 자료", peerLines(entry)),
     claimsSection(entry),  // 주장: per-sentence marks of the checks (spectrust.js)
     visualLine(entry),
     parts.tokens && h("p", { class: "how-tokens" }, parts.tokens),

@@ -350,3 +350,17 @@ def test_a_reply_without_a_page_is_refused(project, monkeypatch):
         card = add_app(c, bid)
         got = post(c, app_url(bid, card) + "/ai", {"ask": "고쳐"})
         assert got.status_code == 422 and got.json()["code"] == "reply"
+
+
+def test_the_run_route_adds_the_fit_script_only_for_an_id_askdb_makes(project):
+    with client(project.root.parent) as c:
+        bid = new(c)
+        card = add_app(c, bid)
+        url, v = app_url(bid, card), card["current"]
+        assert post(c, url + "/consent", {"v": v}).status_code == 200
+        plain = c.get(f"{url}/run?v={v}", headers=FRAME).text
+        fit = "Ab3dEf6hIj9lMn2p"
+        framed = c.get(f"{url}/run?v={v}&fit={fit}", headers=FRAME).text
+        assert htmlapp.fit_script(fit) in framed and json.dumps(fit) in framed and fit not in plain
+        for bad in ("short", "x" * 65, "has space has space", "<script>" + "a" * 16, ""):
+            assert c.get(f"{url}/run", headers=FRAME, params={"v": v, "fit": bad}).text == plain

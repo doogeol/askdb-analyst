@@ -10,21 +10,22 @@ from askdb import web
 from test_web import client
 
 PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
-          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css", "research.css", "autoorg.css",
-          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "relpics.css",
+          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "notechat.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css", "research.css", "autoorg.css",
+          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "layoutqa.css", "relpics.css", "agent.css", "hub.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css", "treekinds.css", "dashtree.css",  # the desktop app's 연결 선택
-          "look.css", "look.json", "chart.css", "dashapp.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
+          "look.css", "look.json", "chart.css", "dashapp.css", "fit.css", "busy.css", "schedule.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
 SCRIPTS = {"look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
-           "wikiai.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
-           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "remote.js", "searchsettings.js", "wikisettings.js", "basis.js",
+           "wikiai.js", "aijobs.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wavediagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
+           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "qrcode.js", "sharemode.js", "remote.js", "searchsettings.js", "wikisettings.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
-           "connections.js",
-           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "autoorg.js", "extensions.js"}  # the native selection window and the paths written the way their computer writes them
+           "connections.js", "subworksettings.js", "agent.js", "agentjobs.js", "agentsubs.js", "agentshare.js", "agenthub.js", "agentinbox.js", "hub.js",
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashlayout.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "autoorg.js", "extensions.js", "progressbar.js", "fit.js", "busymodel.js", "busy.js", "scrollbottom.js", "notechat.js", "noteref.js", "notescope.js", "layoutqa.js", "tableqa.js",
+           "schedule.js", "scheduleview.js", "scheduletimeline.js", "schedulecard.js", "wikischedule.js", "wikisend.js", "keyscroll.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -133,7 +134,7 @@ WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikime
 
 
 @pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
-                                  "cite.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js", "visuals.js"])
+                                  "cite.js", "notechat.js", "noteref.js", "notescope.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wavediagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js", "visuals.js"])
 def test_the_viewers_open_no_window_and_store_nothing(name):
     text = static_files()[name]  # they show file and diff text, which is data from outside
     assert "window.open" not in text and "localStorage" not in text
@@ -528,9 +529,12 @@ def test_the_ai_dialog_can_refer_to_chats():
 def test_the_ai_job_runs_in_the_background():
     text = static_files()["wikiai.js"]
     ask = text[text.index("export async function openAssist("):].split("\n}\n", 1)[0]
-    assert "onClose: () => { closed = true; }" in ask and "discard(" not in ask   # closing the dialog cancels nothing
-    for words in ("AI 제안 도착", "AI 작성 중", "프로젝트마다 한 번에 하나만", "앱이 다시 시작되어"):
-        assert words in text, words
+    # closing the dialog cancels nothing, and what was typed is kept as a draft of the request
+    assert "closed = true;" in ask and "drafts.set(keyOfDraft, ask)" in ask and "discard(" not in ask
+    assert "프로젝트마다 한 번에 하나만" not in text and "한 문서에는 한 번에 하나만" in text
+    jobs = static_files()["aijobs.js"]
+    for words in ("AI 제안 도착", "AI 작성 중", "앱이 다시 시작되어", "검토하기", "진행 중"):
+        assert words in jobs, words
 
 
 def test_the_ai_words_are_in_place():
@@ -641,12 +645,12 @@ def test_the_html_document_card():
     assert "application/octet-stream" in read["app.js"]
 
 
-def test_the_menu_is_five_rows_and_the_first_is_called_conversation():
+def test_the_menu_rows_and_the_first_is_called_conversation():
     read = static_files()
     page, app, sources = read["index.html"], read["app.js"], read["sources.js"]
     menu = re.search(r'<nav id="tabs".*?</nav>', page, re.S).group(0)
-    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "sources", "wiki", "settings"]
-    assert re.findall(r'<span class="label">([^<]*)</span>', menu) == ["대화", "대시보드", "자료", "위키", "설정"]
+    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "sources", "agent", "hub", "wiki", "settings"]
+    assert re.findall(r'<span class="label">([^<]*)</span>', menu) == ["대화", "대시보드", "자료", "에이전트", "중계 서버", "위키", "설정"]
     assert 'ask: "대화"' in app and "대화, 답변 중" in app and "질문, 답변 중" not in app
     assert "설정, 기준 확인 필요" in app and 'go("sql"' not in sources
     assert "a[data-view=sql]" not in read["shell.css"]
@@ -658,7 +662,7 @@ def test_views_without_a_menu_row_keep_their_addresses():
     app = static_files()["app.js"]
     section = re.search(r"const SECTION = \{(.*?)\};", app, re.S).group(1)
     marked = dict(re.findall(r'(\w+): "(\w+)"', section))
-    assert marked == {"ask": "ask", "dash": "dash", "sources": "sources", "files": "sources", "diff": "sources", "wiki": "wiki",
+    assert marked == {"ask": "ask", "dash": "dash", "sources": "sources", "files": "sources", "diff": "sources", "agent": "agent", "hub": "hub", "wiki": "wiki",
                       "settings": "settings", "review": "settings", "evals": "settings", "sql": "settings"}
     views = re.search(r"const VIEWS = \{(.*?)\};", app, re.S).group(1)
     assert set(re.findall(r"(\w+):", views)) == set(marked)
@@ -668,7 +672,7 @@ def test_views_without_a_menu_row_keep_their_addresses():
 def test_the_sidebar_has_one_slot_for_each_menu_row():
     read = static_files()
     page, app = read["index.html"], read["app.js"]
-    assert re.findall(r'<div class="pn" data-sec="(\w+)"', page) == ["ask", "dash", "sources", "wiki", "settings"]
+    assert re.findall(r'<div class="pn" data-sec="(\w+)"', page) == ["ask", "dash", "sources", "agent", "hub", "wiki", "settings"]
     # Tab goes project, menu, panel, foot, main
     order = [page.index(mark) for mark in ('id="projbtn"', 'id="tabs"', 'id="panel"', 'id="statusbar"', 'id="main"')]
     assert order == sorted(order)
@@ -807,12 +811,12 @@ def test_a_dialog_ignores_the_close_of_the_one_it_replaced():
 def test_a_conversation_opens_at_its_last_line():
     static = static_files()
     ask = static["ask.js"]
-    # opening, coming back and sending all go to the last line: no place is remembered per tab
-    assert re.search(r"export function enter\(\) \{.{0,300}?\n  stick\(\);\n  toScrollTarget\(\);", ask, re.S)
+    # opening and coming back land at the last line (scrollbottom.js; test_scrollbottom_static.py), sending sticks
+    assert re.search(r"export function enter\(\) \{.{0,300}?\n  land\(\);\n  toScrollTarget\(\);", ask, re.S)
     assert "stick();  // whoever asks" in ask and "cache.scroll" not in ask and "showLatest" not in ask
     # late content is followed only while the reader has not gone up, and a link to one answer stays on it
-    assert "if (stuck && !root.hidden) toBottom();" in ask and "for (const box of [thread, emptyBox, items" in ask
-    assert re.search(r"hold\(false\);[^\n]*\n  target\.scrollIntoView", ask)
+    assert "const pin = new ResizeObserver(() => tail.grew());" in ask and "for (const box of [thread, ...boxes])" in ask
+    assert re.search(r"tail\.release\(\);[^\n]*\n  target\.scrollIntoView", ask)
     assert '"맨 아래로"' in ask and ".thread.stuck{overflow-anchor:none}" in static["chat.css"]
 
 
@@ -921,3 +925,15 @@ def test_every_module_of_the_page_parses():
         if done.returncode != 0:
             bad.append(f"{path.name}: {(done.stdout + done.stderr).strip()[:200]}")
     assert not bad, bad
+
+
+def test_the_layout_gate_is_adopted_by_one_line_where_tables_are_built():
+    read = static_files()
+    for name in ("ask.js", "ui.js", "wiki.js", "dashcards.js"):
+        assert 'import { checkIn } from "./tableqa.js";' in read[name], name
+        assert "checkIn(" in read[name], name
+    assert 'href="/static/layoutqa.css"' in read["index.html"]
+    # the repairs are classes and custom properties: nothing sets a style but a --property
+    for name in ("layoutqa.js", "tableqa.js", "wikidiagram.js"):
+        for found in re.finditer(r"\.style\b[^\n]{0,24}", read[name]):
+            assert found.group(0).startswith('.style.setProperty("--'), (name, found.group(0))

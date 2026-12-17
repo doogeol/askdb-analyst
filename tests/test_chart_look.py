@@ -222,7 +222,10 @@ def test_pptx_native_kind(kind, y, x, native, legend):
     block = {"id": "e1", "question": "q", "text": "", "assumptions": [], "sql": "", "result": RESULT, "chart": got}
     data = slides.to_pptx(slides.from_block("## 차트\n{{chart}}", block), "p")
     [made] = [s.chart for slide in Presentation(io.BytesIO(data)).slides for s in slide.shapes if s.has_chart]
-    assert made.chart_type == native and made.has_legend == legend
+    # a donut names its slices on the ring (category and %), so it needs no legend: a legend from two series on
+    assert made.chart_type == native and made.has_legend == (legend and kind != "donut")
+    if kind == "donut":
+        assert made.plots[0].data_labels.show_category_name
     first = made.plots[0].series[0]
     if kind == "donut":
         assert list(made.plots[0].categories) == got["x"] and len(got["x"]) == 6

@@ -121,7 +121,9 @@ function paintSlot(tree) {
       h("span", { class: "spin", "aria-hidden": "true" }),
       h("span", { class: "ao-text", role: "status", "aria-live": "off" }, text, status.phase && h("span", { class: "ao-phase" }, ` · ${status.phase}`),
         status.waiting && h("span", { class: "ao-phase" }, ` · ${status.waiting}`)),
-      btn("중지", () => cancel(tree), { kind: "quiet small", attrs: { "data-key": `ao-stop-${tree}`, "aria-label": "정리 중지" } })));
+      btn("중지", () => cancel(tree), { kind: "quiet small", attrs: { "data-key": `ao-stop-${tree}`, "aria-label": "정리 중지" } })),
+    // what the person makes, opens or changes meanwhile is never pulled into this run (autoorg.apply's snapshot)
+    h("p", { class: "ao-note", "data-key": `ao-note-${tree}` }, "정리 중 · 새로 만든 항목은 이번 정리에서 제외됩니다"));
   } else if (pending) {
     parts.push(h("div", { class: "ao-line ao-pending" }, icon("spark"),
       h("span", { class: "ao-text" }, `정리 제안 ${num(pending.count)}개가 있습니다`),

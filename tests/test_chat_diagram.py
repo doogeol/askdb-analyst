@@ -37,7 +37,7 @@ def test_an_answer_draws_its_mermaid_and_diagram_blocks():
     assert "return pins.mark(diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, n) })," in text
     assert '{ kind: "diagram", text: code });' in text  # each drawing keeps its own dashboard pin (dashobj.js)
     assert "diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang)," in (STATIC / "wiki.js").read_text(encoding="utf-8")
-    assert '(block.lang === "mermaid" || block.lang === "diagram") && ctx.diagram' in (STATIC / "markdown.js").read_text(encoding="utf-8")
+    assert '(block.lang === "mermaid" || block.lang === "diagram" || block.lang === "wave") && ctx.diagram' in (STATIC / "markdown.js").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("line", ["A{{육각}} --> B", "A>깃발] --> B", "A & B --> C", "C --> D & E", "A --x B", "A --o B",
@@ -198,7 +198,10 @@ def test_the_box_diagram_is_drawn_with_elements_and_classes_only():
     view, spec = (STATIC / "wikidiagram.js").read_text(encoding="utf-8"), (STATIC / "boxdiagram.js").read_text(encoding="utf-8")
     assert not re.search(r"^import ", spec, re.M) and "document" not in spec  # a bare engine runs it
     for text in (view, spec):
-        assert not re.search(r"\.style\b|setProperty|innerHTML|https?://(?!www\.w3\.org/2000/svg)", text)
+        assert not re.search(r"innerHTML|https?://(?!www\.w3\.org/2000/svg)", text)
+    assert not re.search(r"\.style\b|setProperty", spec)
+    for found in re.finditer(r"\.style\b[^\n]{0,24}", view):   # the room for detours: a custom property, nothing else
+        assert found.group(0).startswith('.style.setProperty("--'), found.group(0)
     assert 'tabindex: "0", role: "group", "aria-label": said' in view and '"aria-hidden": "true"' in view
     assert "그림 대신 코드를 보여 드립니다" in view   # an unreadable spec shows its source, never nothing
     css = (STATIC / "wiki.css").read_text(encoding="utf-8")

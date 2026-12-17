@@ -1,0 +1,226 @@
+"""The engine: budgets, stop, failures, catch-up, recovery, model gate, the ask kind."""
+import asyncio
+import datetime as dt
+import time
+
+import pytest
+
+from askdb import (app_usage, apps, backends, connections, sched, sched_model, sched_run, sched_when, sched_wiki,
+                   wiki)
+from schedfix import CHOICE, FOLDER, change_doc, definition, engine, fake, page, project, run  # noqa: F401
+
+
+def two_pages(fake):
+    fake.ops = [{"op": "create", "page": "하나", "title": "하나", "from": ["d1"]},
+                {"op": "create", "page": "둘", "title": "둘", "from": ["d2"]}]
+
+
+def test_the_run_budget_stops_and_the_rest_follows_next_time(project, fake, engine):
+    two_pages(fake)
+    job = sched.add(project, definition(budget={"calls_run": 2}))
+    record = run(engine, job)
+    assert record["result"] == "limit" and record["word"] == "한도에 닿아 멈춤" and record["calls"] == 2
+    assert record["pages"]["created"] == [f"{FOLDER}/하나"]
+    cursor = sched.state_of(project, job["id"])["cursor"]["shop"]
+    assert set(cursor) == {"glossary.md"}
+    fake.ops = [{"op": "create", "page": "둘", "title": "둘", "from": ["d1"]}]
+    assert run(engine, job)["pages"]["created"] == [f"{FOLDER}/둘"]
+    assert set(sched.state_of(project, job["id"])["cursor"]["shop"]) == {"glossary.md", "guide.md"}
+
+
+def test_day_and_pc_budgets(project, fake, engine):
+    job = sched.add(project, definition(budget={"calls_day": 1}))
+    assert run(engine, job)["result"] == "limit"
+    sched.save_settings({"calls_day_all": 1})
+    other = sched.add(project, definition(name="다른"))
+    record = run(engine, other)
+    assert record["result"] == "limit" and record["calls"] == 0
+
+
+def test_pages_budget(project, fake, engine):
+    two_pages(fake)
+    job = sched.add(project, definition(budget={"pages_run": 1}))
+    record = run(engine, job)
+    assert record["result"] == "limit" and len(record["pages"]["created"]) == 1
+    assert set(sched.state_of(project, job["id"])["cursor"].get("shop", {})) <= {"glossary.md"}
+
+
+def test_three_failures_pause_and_enable_clears(project, fake, engine):
+    fake.fail = backends.BackendError("모델 오류")
+    job = sched.add(project, definition())
+    for n in range(3):
+        assert run(engine, job)["result"] == "failed"
+    state = sched.state_of(project, job["id"])
+    assert state["fails"] == 3 and "3번" in state["paused"]
+    view = engine.view("shop", project, job)["status"]
+    assert view["state"] == "paused" and view["word"] == "멈춤" and view["reason"]
+    sched.update_state(project, job["id"], paused=None, fails=0)
+    fake.fail = None
+    assert run(engine, job)["result"] == "ok" and sched.state_of(project, job["id"])["fails"] == 0
+
+
+def test_a_limit_ends_the_run_without_a_retry(project, fake, engine):
+    fake.fail = sched_model.Limited("429")
+    job = sched.add(project, definition())
+    record = run(engine, job)
+    assert record["result"] == "limit" and len(fake.calls) == 1 and sched.state_of(project, job["id"])["fails"] == 0
+
+
+def test_stop_cancels_the_running_call(project, fake, engine, monkeypatch):
+    started = []
+
+    async def slow(*args, **kwargs):
+        started.append(1)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(sched_model, "run_model", slow)
+    job = sched.add(project, definition())
+
+    async def go():
+        rid = engine.start("shop", job["id"], "manual")
+        with pytest.raises(sched.SchedError) as raised:
+            engine.start("shop", job["id"], "manual")
+        assert raised.value.code == "running"
+        while not started:
+            await asyncio.sleep(0.01)
+        status = engine.view("shop", project, job)["status"]
+        assert status["state"] == "running" and status["running"]["run"] == rid
+        await engine.stop("shop", job["id"])
+        return rid
+
+    rid = asyncio.run(go())
+    assert sched.run_of(project, job["id"], rid)["result"] == "stopped" and not engine.entries
+
+
+def test_a_run_waits_for_a_sync_and_for_questions(project, fake, engine):
+    job = sched.add(project, definition())
+    hub = engine.ctx.hub
+    hub.sync["running"] = True
+
+    async def go():
+        engine.start("shop", job["id"], "manual")
+        await asyncio.sleep(0.05)
+        assert engine.view("shop", project, job)["status"]["state"] == "waiting" and not fake.calls
+        hub.sync["running"] = False
+        await engine.entries["shop", job["id"]].task
+
+    asyncio.run(go())
+    assert fake.calls
+    hub.last_ask = time.monotonic()
+    entry = sched_run.Entry("shop", job["id"], "r" + "0" * 12, "schedule", "x")
+    assert not engine.may_go(entry, hub)
+    entry.trigger = "manual"
+    assert engine.may_go(entry, hub)
+
+
+def test_at_most_one_per_project_and_two_overall(engine):
+    one = sched_run.Entry("shop", "j1", "r1", "manual", "x", executing=True)
+    engine.entries["shop", "j1"] = one
+    assert not engine.may_go(sched_run.Entry("shop", "j2", "r2", "manual", "x"), engine.ctx.hub)
+    engine.entries["other", "j3"] = sched_run.Entry("other", "j3", "r3", "manual", "x", executing=True)
+    assert not engine.may_go(sched_run.Entry("third", "j4", "r4", "manual", "x"), engine.ctx.hub)
+
+
+def test_catch_up_once_after_start(project, fake, engine, monkeypatch):
+    now = [dt.datetime(2026, 12, 16, 12, 0)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    when = {"every": "24h", "at": "07:00"}
+    jobs = [sched.add(project, definition(name=f"작업{n}", when=when)) for n in range(2)]
+    for job in jobs:
+        sched.update_state(project, job["id"], next_due="2026-12-10T07:00:00")
+    engine.recover()
+    due = [sched.state_of(project, j["id"])["next_due"] for j in jobs]
+    assert due == ["2026-12-16T12:02:00", "2026-12-16T12:02:15"]
+    started = []
+    monkeypatch.setattr(engine, "start", lambda name, jid, trigger: started.append((jid, trigger)))
+    engine.pass_once()
+    assert started == []
+    now[0] += dt.timedelta(minutes=3)
+    engine.pass_once()
+    assert started == [(jobs[0]["id"], "catch_up"), (jobs[1]["id"], "catch_up")]
+
+
+def test_after_a_run_the_next_slot_is_set(project, fake, engine):
+    job = sched.add(project, definition(when={"every": "1h"}))
+    sched.update_state(project, job["id"], next_due="2020-01-01T00:00:00", catching=True)
+    run(engine, job, "catch_up")
+    state = sched.state_of(project, job["id"])
+    assert state["next_due"] > sched_when.stamp(sched_when.now()) and state["catching"] is False
+
+
+def test_recovery_on_start(project, fake, engine):
+    job = sched.add(project, definition())
+    rid = "r" + "2" * 12
+    sched_wiki.write(project, rid, f"{FOLDER}/x.md", "# x\n", None)
+    text = sched.journal_path(project, rid).read_text(encoding="utf-8").splitlines()[0]
+    sched.journal_path(project, rid).write_text(text + "\n", encoding="utf-8")
+    sched.update_state(project, job["id"], running={"id": rid, "started": "2026-12-16T07:00:00", "trigger": "schedule"})
+    engine.recover()
+    record = sched.run_of(project, job["id"], rid)
+    assert record["result"] == "interrupted" and record["word"] == "중단됨"
+    assert not (project.wiki / FOLDER / "x.md").exists()
+    assert sched.state_of(project, job["id"])["running"] is None
+
+
+def test_a_cut_run_is_due_again_even_without_catch_up(project, fake, engine):
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00", "catch_up": False}))
+    sched.update_state(project, job["id"], running={"id": "r" + "3" * 12, "started": "x", "trigger": "schedule"})
+    engine.recover()
+    state = sched.state_of(project, job["id"])
+    assert state["catching"] and state["next_due"] < sched_when.stamp(sched_when.now() + dt.timedelta(minutes=3))
+
+
+def test_refused_connection_leaves_no_run(project, fake, engine, monkeypatch):
+    def refused(project, job):
+        raise sched_model.Refused(apps.UNATTENDED)
+
+    monkeypatch.setattr(sched_model, "resolve", refused)
+    job = sched.add(project, definition())
+
+    async def go():
+        engine.start("shop", job["id"], "schedule")
+        engine.ctx.hub.last_ask = float("-inf")
+        await engine.entries["shop", job["id"]].task
+
+    asyncio.run(go())
+    assert not sched.runs(project, job["id"])
+    status = engine.view("shop", project, job)["status"]
+    assert status["reason"] == apps.UNATTENDED and status["word"] == "멈춤"
+
+
+def test_an_app_connection_needs_the_wider_switch(monkeypatch):
+    app = next(iter(apps.ADAPTERS))
+    with pytest.raises(sched_model.Refused) as raised:
+        sched_model.check_app(app)
+    assert str(raised.value) == apps.UNATTENDED
+    app_usage.set_feature(app, "sched", True, agreed=True)
+    sched_model.check_app(app)
+    app_usage.set_caps(app, 1, 1)
+    app_usage.record(app, "sched")
+    with pytest.raises(sched_model.Limited):
+        sched_model.check_app(app)
+    assert "sched" not in connections.UNATTENDED and "sched" in connections.FEATURES
+
+
+def test_run_model_takes_one_ticket_and_marks_the_purpose(monkeypatch, engine, project):
+    seen = []
+
+    async def complete(choice, prompt, root, *args, **kwargs):
+        seen.append((apps.current_purpose(), engine.ctx.slots.held(), (root / "warehouse.duckdb").is_file()))
+        return "ok"
+
+    monkeypatch.setattr(backends, "complete", complete)
+
+    async def go():
+        return await sched_model.run_model(engine.ctx, {}, "plan", "p", project=project, choice=CHOICE)
+
+    assert asyncio.run(go()) == "ok"
+    assert seen == [("sched", 1, True)] and engine.ctx.slots.held() == 0
+
+    async def limited(*args, **kwargs):
+        raise backends.BackendError("429 rate limit")
+
+    monkeypatch.setattr(backends, "complete", limited)
+    with pytest.raises(sched_model.Limited):
+        asyncio.run(go())
+    assert engine.ctx.slots.held() == 0

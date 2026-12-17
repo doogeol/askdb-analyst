@@ -1,4 +1,6 @@
 """Related-picture gallery cards in the dashboard tree: migration, checking, pinning and export."""
+import os
+import time
 import base64
 import copy
 import json
@@ -100,6 +102,8 @@ def test_pin_after_the_tree_exists_lands_in_a_dashboard_file(tmp_path):
         assert first.json()["dashboard_title"] == "대시보드"
         assert not (project.root / "boards" / "dashboard.json").exists()
         other = dash_fs.create(project, "", "둘째")
+        later = time.time() + 5  # a Windows file clock may give both files the same tick: 'changed last' is made plain
+        os.utime(dash_fs.root(project) / other["path"], (later, later))
         assert post(api, url, {}).json()["dashboard"] == other["id"]  # the one changed last
         named = post(api, url, {"dashboard": first.json()["dashboard"]}).json()
         assert named["dashboard"] == first.json()["dashboard"]

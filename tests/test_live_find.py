@@ -378,14 +378,17 @@ def test_the_web_text_of_one_answer_is_capped(open_site, tmp_path, monkeypatch):
 
 
 def test_budgets_per_source_and_the_ceiling(tmp_path, monkeypatch):
-    assert live.budget_of({}) == live.DEFAULTS == {"pages": 20, "requests": 40, "seconds": 120, "mb": 20}
+    inf = live.INF  # 0.8.10: no limit on pages, requests and time unless a source or the settings set one
+    assert live.budget_of({}) == live.DEFAULTS == {"pages": inf, "requests": inf, "seconds": inf, "mb": 20}
     assert live.budget_of({"live_pages": 100, "live_requests": 500, "live_seconds": 5, "live_mb": True}) == {
-        "pages": 100, "requests": 40, "seconds": 120, "mb": 20}
+        "pages": 100, "requests": inf, "seconds": inf, "mb": 20}
     assert live.budget_of({"live_pages": 80}, {"pages": 30, "requests": 200, "seconds": 600, "mb": 100})["pages"] == 30
     from askdb import backends
 
     backends.update_settings({"live_ceiling": {"pages": 10}})
-    assert live.ceiling()["pages"] == 10 and live.ceiling()["requests"] == 200
+    assert live.ceiling()["pages"] == 10 and live.ceiling()["requests"] == inf
+    backends.update_settings({"live_ceiling": {"pages": None}})
+    assert live.ceiling()["pages"] == inf and live.said(live.ceiling()["pages"]) == "제한 없음"
     with pytest.raises(ValueError):
         backends.update_settings({"live_ceiling": {"pages": 101}})
 
@@ -419,7 +422,8 @@ def test_the_search_address_rules(open_site, tmp_path):
             live.check_template(source, bad)
 
 
-def test_site_search_refuses_before_any_request(big, tmp_path):
+def test_site_search_refuses_before_any_request(big, tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "MAX_SEARCHES", 10)  # none by default (0.8.10); a cap still holds when there is one
     project = register(tmp_path / "p", big, search=big.url("/docs/search?q={q}"))
     r = live.Reader(project, ["부품"])
     for bad in ("dGhpcyBpcyBzZWNyZXQgZGF0YQ==", "x" * 90, "a=1&b=2"):

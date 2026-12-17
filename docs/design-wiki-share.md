@@ -281,11 +281,28 @@ The server edition (S3) is dropped by the owner. S2 follows §2 with these diffe
 - A revoke deletes the snapshot first; the listener reads the file in pieces and holds no handle, so no
   delete hook is needed in the routes (`wiki_fs.follow` calls `share.follow`).
 - The listener caps open connections at 64, cuts one that sends no whole request in 10 s, and any after 10 min.
-- The desktop app and the remote daemon (anything started with a `Control`) refuse.
+- Where it is refused: only a server that is not this PC's own (`control.local_child` is false: the daemon for another
+  PC, `control.remote`, or a tunnel's Unix socket, `control.socket_path`). `askdb web` and the desktop app's own child
+  (`--control-stdio`, a loopback TCP port) are this PC's server and share like `askdb web`; the same rule gates
+  `다른 PC에서 열기` (`web.lan_socket`, `web_access`). (0.8.9 refused every `Control`, which shut the app out.)
 - Not built: the link icon in the tree. Not done: the manual network matrix (step 10); hiding part of a
   picture does not reach a snapshot already made (the note is marked changed; 갱신 or 끄기).
 - A picture erased for good (the edited picture's original, `wiki_assets.reap`) ends every link whose
   snapshot embeds it. A kept-alive connection has the same 10 s for each next request as a new one.
+
+### 5b. Modes, codes, QR (share-ip2)
+
+- `share.json` `mode`: `personal` (default; one adapter of this PC), `tailscale` (only the Tailscale IPv4, found by the
+  read-only `tailnet.status`; never installed, started or configured by askdb), `open` (0.0.0.0, only after the person
+  confirmed in this run: `Sharing.open_confirmed`, memory only, `POST /api/share/open-confirm`, this PC only).
+- A link may carry an access code: a salted scrypt (or PBKDF2) hash in its row, a form page and a per-run signed cookie in
+  `share_server` (still stdlib only). The code is never kept or logged.
+- `Table.hosts`: the listener answers only a Host it was given (bound address, typed host, Tailscale address and name,
+  in open mode every address of this PC); else 421 (DNS rebinding).
+- A link whose address changed keeps its key: `address_auto` follows the PC's recommended address, a Tailscale address is
+  followed, `POST .../readdress` rewrites the row's host (needs the key of this run).
+- QR codes are made by `askdb/qr.py` (byte mode, level M, versions 1-10) and drawn by `static/qrcode.js`.
+- Dashboards: `dash:<id>` paths, built from the HTML export page; the links end when the dashboard goes to the trash.
 
 ## 6. S3: company server edition (outline only)
 

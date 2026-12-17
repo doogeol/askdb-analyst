@@ -12,14 +12,11 @@ jobs:
   test:
     strategy:
       fail-fast: false
-      # Windows runners are several times slower, so their tests run in two halves (by test file).
+      # The suite runs in two halves (by test file) on every OS: one runner would pass the hour (0.8.10: ~8,000 tests).
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.12"]
         shard: [0, 1]
-        exclude:
-          - {os: ubuntu-latest, shard: 1}
-          - {os: macos-latest, shard: 1}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60  # about 18 minutes on a fast Mac; a Windows half is about 25
     steps:
@@ -31,8 +28,5 @@ jobs:
       - run: python -m pip install --only-binary libpff-python -e ".[dev,mail]"
       # 의미 검색's tests use a fake embedder (numpy) and a tiny tokenizer; never the model.
       - run: python -m pip install --no-deps "tokenizers==0.23.3" "numpy>=2,<3"
-      - if: runner.os != 'Windows'
-        run: python -m pytest -q
-      - if: runner.os == 'Windows'
-        shell: bash
+      - shell: bash
         run: python -m pytest -q -rfE --tb=short --durations=15 $(ls tests/test_*.py | awk 'NR % 2 == ${{ matrix.shard }}')
