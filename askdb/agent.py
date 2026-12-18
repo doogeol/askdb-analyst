@@ -69,6 +69,8 @@ SYSTEM = """당신은 데이터 분석가입니다.
 WEB_TOOLS = ("read_web", "read_many", "find_pages", "site_search", "sitemap")  # live reading (design-live-web §14)
 SYSTEM_CLI = SYSTEM + ("\n\n이 실행에서 쓸 수 있는 도구는 askdb의 `run_sql`, `report`와 실시간 웹 도구(`read_web`, `read_many`, "
                        "`find_pages`, `site_search`, `sitemap`)뿐이다. 그 밖의 파일·셸·웹 도구는 쓰지 마라.")
+# Claude Code only (0.8.10.3): a work PC's plugins may offer tools of the same name (run_sql) beside askdb's.
+OWN_TOOLS_ONLY = "\n도구는 이름이 mcp__askdb__ 로 시작하는 것만 쓰세요. 다른 이름의 도구(같은 이름의 run_sql 포함)는 쓰지 마세요."
 
 # 일반 대화 (plain chat, design-plain-chat): a conversation that is not about the registered data. Its own
 # prompt, never a change to SYSTEM or FORMAT above: the model has no tool and no project data, and answers in

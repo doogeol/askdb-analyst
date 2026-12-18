@@ -81,6 +81,27 @@ def say(*content, **extra):
     emit(type="assistant", message={"role": "assistant", "content": list(content), **extra})
 
 
+def tool_result(ident, is_error, text=""):
+    emit(type="user", message={"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": ident, "is_error": is_error, "content": text}]})
+
+
+DENIED = "Permission to use {} has been denied."
+
+
+def other_call(ident, name, outcome):
+    """A call of a tool that is not askdb's. outcome: "refused" (the program's own refusal, the run goes on),
+    "ran" (the tool answered; the run is then held), "none" (no result at all, held)."""
+    say({"type": "tool_use", "id": ident, "name": name, "input": {}})
+    if outcome == "refused":
+        tool_result(ident, True, DENIED.format(name))
+    else:
+        if outcome == "ran":
+            tool_result(ident, False, "ok")
+        return True
+    return False
+
+
 def result(text="", ok=True):
     emit(type="result", subtype="success" if ok else "error_during_execution", is_error=not ok, result=text,
          permission_denials=[])
@@ -144,9 +165,13 @@ async def work(prompt, config, model):
             init(names + ["EndConversation"], [{"name": "askdb", "status": "connected"}], model)
             if prompt.startswith("[일반 대화]") or (RESUMED and "--plain" in entry["args"]):  # a question of 일반 대화: the server must list nothing
                 log(plain_tools=names)
-                if MODE == "plain-tool":  # tries askdb's tool anyway
+                if MODE == "plain-tool":  # tries askdb's tool anyway, and it ran (judged by its result, 0.8.10.3)
                     say({"type": "tool_use", "id": "t", "name": "mcp__askdb__run_sql", "input": {"sql": "SELECT 1"}})
+                    tool_result("t", False, "1")
                     await asyncio.sleep(300)
+                if MODE == "plain-tool-refused":  # the same call, refused by the program: the answer goes on
+                    say({"type": "tool_use", "id": "t", "name": "mcp__askdb__run_sql", "input": {"sql": "SELECT 1"}})
+                    tool_result("t", True, "Permission to use mcp__askdb__run_sql has been denied.")
                 say({"type": "text", "text": "일반 답입니다."})
                 result("일반 답입니다.")
                 return
@@ -165,12 +190,21 @@ async def work(prompt, config, model):
             sql = f"SELECT '{nonce.group(1)}' AS nonce" if nonce else "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
             await call("run_sql", sql=sql)
             answer = "확인했습니다."
-            if MODE == "corp-plugins-bash":  # the plugin's tool, called although it is not allowed
-                say({"type": "tool_use", "id": "p", "name": "mcp__plugin_confluence_wiki__search", "input": {"q": "x"}})
+            if MODE == "corp-plugins-bash":  # the plugin's tool, called although it is not allowed, and it ran
+                other_call("p", "mcp__plugin_confluence_wiki__search", "ran")
                 await asyncio.sleep(300)
-            if MODE == "uses-bash":
-                say({"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "ls"}})
+            if MODE == "uses-bash":  # a Bash call that ran
+                other_call("b", "Bash", "ran")
                 await asyncio.sleep(300)
+            if MODE == "uses-bash-refused":  # the program refused it; the run goes on
+                other_call("b", "Bash", "refused")
+            if MODE == "plugin-call-refused":  # a plugin's tool of the same name as askdb's, refused; the run goes on
+                other_call("x", "mcp__plugin_edm_x__run_sql", "refused")
+                await call("run_sql", sql=sql)
+            if MODE in ("plugin-call-ran", "plugin-call-none"):
+                other_call("x", "mcp__plugin_edm_x__run_sql", "ran" if MODE == "plugin-call-ran" else "none")
+                if MODE == "plugin-call-ran":
+                    await asyncio.sleep(300)
             if MODE == "web-search":
                 say({"type": "server_tool_use", "id": "w", "name": "web_search", "input": {}})
                 await asyncio.sleep(300)

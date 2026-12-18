@@ -226,6 +226,9 @@ def test_a_claude_plain_run_that_calls_a_tool_is_stopped(shop, tmp_path, monkeyp
     claude.mode("plain-tool")
     with apps.clicked(), pytest.raises(backends.Violation):
         asyncio.run(backends.ask_plain(shop, "안녕?", [], claude.choice()))
+    claude.mode("plain-tool-refused")  # 0.8.10.3: a call the program refused does not stop the answer
+    with apps.clicked():
+        assert asyncio.run(backends.ask_plain(shop, "안녕?", [], claude.choice())).text
 
 
 # --- the conversation store ---------------------------------------------------------------------------

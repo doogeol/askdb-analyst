@@ -72,7 +72,10 @@ def test_a_users_plugin_is_ignored_and_a_call_of_its_tool_stops_the_run(claude, 
     claude.mode("uses-bash")
     with pytest.raises(backends.BackendError) as caught:
         claude.ask(shop)
-    assert "Bash" in str(caught.value)
+    assert "Bash" in str(caught.value) and "연결 테스트를 다시" not in str(caught.value)
+    claude.mode("uses-bash-refused")  # the program refused the call: the run goes on, nothing is said
+    answer = claude.ask(shop)
+    assert answer.text and "Bash" not in (answer.compat or "")
 
 
 def test_hook_events_are_read():

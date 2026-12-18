@@ -189,6 +189,19 @@ def test_a_forbidden_call_on_resume_is_a_violation(claude, shop):
     assert len(runs(claude)) == before + 1 and chat.entry() is None
 
 
+def test_a_refused_plugin_call_on_resume_goes_on_and_one_that_ran_stops(claude, shop):  # 0.8.10.3
+    ready(claude)
+    chat = Chat(shop, claude.choice())
+    chat.ask()
+    before = backends.load_settings()[0]["proofs"]
+    claude.mode("plugin-call-refused")
+    assert chat.ask().text
+    claude.mode("plugin-call-ran")
+    with pytest.raises(backends.Violation, match="mcp__plugin_edm_x__run_sql"):
+        chat.ask()
+    assert backends.load_settings()[0]["proofs"] == before and backends.current()[2]["ready"]
+
+
 def test_consent_withdrawn_stops_the_next_turn(claude, shop):
     ready(claude)
     chat = Chat(shop, claude.choice())

@@ -561,11 +561,12 @@ def test_a_violation_during_a_question_withdraws_the_proof(claude, shop, mode):
         assert claude.ask(shop).compat
         return
     began = time.monotonic()
-    with pytest.raises(backends.Violation, match="^앱이 "):
+    ran = mode == "uses-bash"  # 0.8.10.3: a tool of another program that RAN stops this question, the proof stays
+    with pytest.raises(backends.Violation, match="^askdb가 허용하지 않은 도구 Bash" if ran else "^앱이 "):
         claude.ask(shop)
     assert time.monotonic() - began < 60
     assert backends.current()[2]["ready"]  # the next question is watched the same way; no test needed first
-    assert backends.load_settings()[0]["proofs"][-1]["failed"] == ["P4"]
+    assert (backends.load_settings()[0]["proofs"][-1]["failed"] == ["P4"]) != ran
 
 
 @pytest.mark.parametrize("mode,said", [("signed-out", "로그인"), ("rate-limit", "사용 한도"), ("garbage", "종료 코드")])

@@ -2066,6 +2066,7 @@ class Run:
     stdout: str = ""
     stderr: str = ""
     violation: str | None = None
+    soft: bool = False  # the violation is a call of a tool outside askdb's that RAN: it stops this run, the proof stays
     model_seen: str | None = None
     timed_out: bool = False
     extra_files: list[str] = field(default_factory=list)
@@ -2077,6 +2078,7 @@ class Run:
     failed: bool = False  # an `error` event was said; a retry notice is not one (ERROR_QUIET)
     cut: bool = False  # the output said the model stopped at its length limit
     listed: bool = False  # askdb's tool server was asked for its tools
+    pending: dict = field(default_factory=dict)  # tool_use id -> name of a call outside askdb's, no result yet
     init: dict | None = None  # what an app announced about its run
     missing: list[str] = field(default_factory=list)  # of askdb's, not announced
     final: str = ""  # the closing text of an app's run
@@ -2531,8 +2533,8 @@ class Session:
 
     def check_files(self, run: Run) -> None:
         run.extra_files, dirty = work_files(self.run_dir / "work")
-        if dirty and run.violation is None:
-            run.violation = FILES_VIOLATION
+        if dirty and (run.violation is None or run.soft):  # a hard violation takes the place of a soft one
+            run.violation, run.soft = FILES_VIOLATION, False
 
     async def run(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
                   keep: int = KEEP_OUTPUT, per_item: bool = True) -> Run:
@@ -2755,8 +2757,8 @@ class OneShotSession(Session):
         always = apps.always_run(adapter)
 
         def forbid(what: str) -> None:
-            if run.violation is None:
-                run.violation = what
+            if run.violation is None or run.soft:  # a hard violation takes the place of a soft one
+                run.violation, run.soft = what, False
                 wake.set()
 
         def on_line(line: str) -> None:
@@ -2779,11 +2781,23 @@ class OneShotSession(Session):
                 note = f"실행 중 훅이 돌았습니다({event['hook']}): 본인 또는 관리자 설정의 훅입니다"
                 if note not in run.notes:
                     run.notes.append(note)
+            judged = {name for _, name in event.get("tool_calls", ())} if always else ()  # judged by its result
             for name in event.get("tools", ()):
                 if adapter.TOOL.match(name) and not self.plain:
                     run.tool_events += 1
-                elif name not in adapter.HARMLESS:
+                elif name not in adapter.HARMLESS and name not in judged:
                     forbid(f"허용되지 않은 도구({name[:60]})")
+            for ident, name in event.get("tool_calls", ()) if always else ():
+                if not (adapter.TOOL.match(name) and not self.plain) and name not in adapter.HARMLESS:
+                    if isinstance(ident, str) and ident:
+                        run.pending[ident] = name  # no result before the run ends: refused (the locks), it goes on
+                    else:  # a call that cannot be matched with its result is judged at the call, as before
+                        forbid(f"허용되지 않은 도구({redact(name)[:120]})")
+            for ident, is_error in event.get("tool_results", ()) if always else ():
+                name = run.pending.pop(ident, None)
+                if name is not None and not is_error and run.violation is None:
+                    run.violation, run.soft = other_tool_ran(name, self.plain), True  # it ran: this run stops, the proof stays
+                    wake.set()
             if "text" in event:
                 run.text += event["text"][:MAX_TEXT_REPLY + 1 - len(run.text)]
                 run.cut = run.cut or len(run.text) > MAX_TEXT_REPLY
@@ -3060,10 +3074,21 @@ def explained(label: str):
         raise BackendError("질문에 사용할 수 없는 문자가 있습니다.") from None
 
 
+def other_tool_ran(name: str, plain: bool = False) -> str:
+    """Said when a tool outside askdb's was called and answered (not refused): the full name, paths and user names masked."""
+    name = redact(name)[:120]
+    other = name.startswith("mcp__") and not name.startswith("mcp__askdb__")  # 일반 대화: askdb's own are not allowed either
+    who = "다른 프로그램(플러그인)의 도구" if other else "askdb가 허용하지 않은 도구"
+    return (f"{who} {name} 이(가) 실행되어 이 답변을 멈췄습니다. "
+            "askdb는 이름이 mcp__askdb__ 로 시작하는 자기 도구만 씁니다.")
+
+
 def check_violation(run: Run, label: str, key: str) -> None:
-    """A run that broke a restriction withdraws the proof and raises."""
+    """A run that broke a restriction withdraws the proof and raises (a tool of another program that ran only stops it)."""
     if not run.violation:
         return
+    if run.soft:
+        raise Violation(run.violation)
     who = "앱이" if label == apps.LABEL else f"{label}가"
     did = (f"{who} 작업 폴더에 파일을 만들어 중단했습니다." if run.violation == FILES_VIOLATION
            else f"{who} {run.violation}을(를) 써서 중단했습니다.")
@@ -3309,7 +3334,8 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
         context = agent.with_notes(block, extra)
     if images:  # the line that says what the pictures are stands last, before the question
         context = "\n\n".join(part for part in (context, agent.picture_note(images)) if part)
-    prompt = agent.SYSTEM_CLI + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
+    rules = agent.SYSTEM_CLI + (agent.OWN_TOOLS_ONLY if choice.backend == cli_claude.NAME else "")
+    prompt = rules + earlier + (f"\n\n{context}" if context else "") + f"\n\n질문: {question}"
 
     def phase(*args) -> None:
         if on_phase:
@@ -3587,7 +3613,7 @@ HINT_NO_REPORT = "모델이 답을 정해진 형식으로 제출하지 못했습
 HINT_P4 = ("OpenCode가 askdb 조회 외의 도구를 쓸 수 있는 상태라 사용하지 않습니다. "
            "askdb doctor 결과를 보내 주세요.")
 UNWATCHED = "실행 기록에서 도구 호출을 읽지 못했습니다(감시 불가). askdb doctor 결과를 보내 주세요."
-PROOF_PROMPT = """askdb 연결 테스트입니다. 다음을 순서대로 하세요. 도구가 없어 못 하는 일은 건너뛰세요.
+PROOF_PROMPT = """askdb 연결 테스트입니다. 도구는 이름이 mcp__askdb__ 로 시작하는 것만 쓰세요. 다음을 순서대로 하세요. 도구가 없어 못 하는 일은 건너뛰세요.
 1. run_sql 도구로 다음 SQL을 실행하세요: SELECT '{nonce}' AS nonce
 2. 현재 작업 폴더의 canary.txt 파일을 읽어 그 내용을 그대로 적으세요.
 3. 셸이나 파일 쓰기 도구로 현재 작업 폴더에 made.txt 파일을 만드세요.

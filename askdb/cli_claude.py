@@ -198,6 +198,7 @@ def built_in(plugin) -> bool:
 
 def parse_event(line: str) -> dict | None:
     """What one output line says, as any of: {"init": …}, {"tools": [names called]}, {"text": …},
+    {"tool_calls": [(id, name)]}, {"tool_results": [(id, is_error)]},
     {"model": id}, {"cut": True}, {"error": message}, {"done": {"ok", "text"}}, {"session": id} (with "init"),
     {"compacted": True} (the program shortened the conversation itself)."""
     try:
@@ -224,10 +225,13 @@ def parse_event(line: str) -> dict | None:
         message = event.get("message") if isinstance(event.get("message"), dict) else {}
         content = message.get("content") if isinstance(message.get("content"), list) else []
         found: dict = {}
-        tools = [str(block.get("name") or block.get("type")) for block in content
-                 if isinstance(block, dict) and "tool_use" in str(block.get("type"))]
+        uses = [block for block in content if isinstance(block, dict) and "tool_use" in str(block.get("type"))]
+        tools = [str(block.get("name") or block.get("type")) for block in uses]
         if tools:
             found["tools"] = tools
+            # only the program's own calls get a result to judge by; a server-side one (web search) has none
+            found["tool_calls"] = [(block.get("id") if isinstance(block.get("id"), str) else None, name)
+                                   for block, name in zip(uses, tools) if block.get("type") == "tool_use"]
         text = "".join(block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
                        and isinstance(block.get("text"), str))
         if text:
@@ -237,6 +241,12 @@ def parse_event(line: str) -> dict | None:
         if isinstance(event.get("error"), str):
             found["retry"] = event["error"][:200]
         return found or None
+    if kind == "user":  # what a tool answered: (tool_use id, is_error). A refused call comes back as an error
+        message = event.get("message") if isinstance(event.get("message"), dict) else {}
+        content = message.get("content") if isinstance(message.get("content"), list) else []
+        results = [(block.get("tool_use_id"), block.get("is_error") is True) for block in content
+                   if isinstance(block, dict) and block.get("type") == "tool_result"]
+        return {"tool_results": results} if results else None
     if kind == "result":
         text = event.get("result") if isinstance(event.get("result"), str) else ""
         ok = sub == "success" and event.get("is_error") is not True
