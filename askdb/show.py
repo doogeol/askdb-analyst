@@ -7,6 +7,7 @@ written to; no address is ever requested.
 from __future__ import annotations
 
 import re
+import sys
 import time
 import traceback
 import unicodedata
@@ -485,6 +486,8 @@ def guess(project: Project, question: str, attachments: list) -> list[str]:
             lines = [f"diff: {ATTACHMENTS}/{attachments[0]} -> {ATTACHMENTS}/{attachments[1]}"]
         else:
             pair = guess_files(project, "files", words)
+            if len(pair) != 2:  # said in the server's output: which names were looked for and what was found
+                print(f"show: diff guess found {len(pair)} file(s) for {len(words)} name(s)", file=sys.stderr, flush=True)
             if len(pair) == 2:
                 lines = [f"diff: {a[0]}/{a[1]} -> {b[0]}/{b[1]}" for a, b in [pair]]
             else:

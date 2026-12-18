@@ -1,4 +1,4 @@
-"""0.8.10.4: the model of Claude Code is chosen from a list (fable, opus, sonnet, haiku and any other alias the
+"""0.8.10.5: the model of Claude Code is chosen from a list (fable, opus, sonnet, haiku and any other alias the
 program names), or typed in as a full ID; it goes to the program as `--model`, is kept as the default and per
 conversation, and never needs a connection test first. Nothing here asks a real model: tests/fakes stand in."""
 import json
@@ -217,7 +217,7 @@ def test_the_picker_script_offers_the_list_and_a_typed_id():
 
 
 def test_a_model_from_another_route_is_checked_before_the_arguments():
-    """0.8.10.4 review: a request or a chat node naming the app connection with a model goes through choice_for."""
+    """0.8.10.5 review: a request or a chat node naming the app connection with a model goes through choice_for."""
     from askdb import connections
     settings = backends.load_settings()[0]
     good = connections.choice_for(settings, cli_claude.NAME, "opus")

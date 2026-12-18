@@ -2998,7 +2998,7 @@ def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> 
 
 
 def with_model(adapter, said: str | None, model: str | None) -> str | None:
-    """A refused model is named, and the other models are suggested (0.8.10.4); the program's own words stay."""
+    """A refused model is named, and the other models are suggested (0.8.10.5); the program's own words stay."""
     if said and said == getattr(adapter, "MODEL_SAID", None):
         return f"{said} (모델: {model or '계정의 기본 모델'}) 다른 모델(sonnet 등)을 골라 보세요."
     return said

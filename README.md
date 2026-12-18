@@ -3,7 +3,7 @@
 > 내 PC의 자료를 한곳에 모아, 한국어 질문에 SQL로 직접 계산한 표·차트와 근거로 답하는 개인용 AI 분석 도구입니다.
 
 [![최신 릴리즈](https://img.shields.io/github/v/release/doogeol/askdb-analyst?label=release)](https://github.com/doogeol/askdb-analyst/releases/latest)
-![버전](https://img.shields.io/badge/version-0.8.10.4-blue)
+![버전](https://img.shields.io/badge/version-0.8.10.5-blue)
 [![라이선스: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![지원 운영체제: Windows, macOS, Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
 [![시험](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml/badge.svg)](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml)
@@ -138,7 +138,7 @@ PC가 서로 꺼져 있어도 주고받으려면 한 PC를 중계 서버로 씁�
 | 0.8.7 | 그림·글·읽기 | 문서 속 그림과 표, 답 아래 관련 그림, 긴 대화·긴 답, 위키 노트 크기 한도 없음, JavaScript로 그리는 페이지와 실시간 웹 도구, Outlook 파일 ([설명](docs/release-notes-0.8.7.md)) |
 | 0.8.8 | 대시보드와 내보내기 | 대시보드 트리, 답의 개체마다 대시보드에 고정, 대시보드 안의 웹 앱, 그림 모양 한 벌, 시각화, 공유 파일이 화면과 같게 ([설명](docs/release-notes-0.8.8.md)) |
 | 0.8.9 | 도구와 문서 | 일반 대화, 답의 한국어 점검, 깊이 조사, 자동 정리, 외부 도구(MCP)와 스킬([설명](docs/external-tools.md)), 안내 문서 정리 ([설명](docs/release-notes-0.8.9.md)) |
-| 0.8.10.4 | 앱 연결 모델 | 앱 연결의 모델을 목록(네 별칭)과 직접 입력으로 고르고, 대화마다 바꿀 수 있습니다. 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.4.md)) |
+| 0.8.10.5 | 앱 연결 모델·재시도 | 앱 연결의 모델을 목록(네 별칭)과 직접 입력으로 고르고 대화마다 바꿀 수 있으며, 일시적 오류는 자동으로 다시 시도합니다(0.8.10.4는 건너뜀). 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.5.md)) |
 | 0.8.10.3 | 앱 연결 도구 판정 | 플러그인 도구 호출 때문에 질문이 멈추던 문제를 고쳤습니다. 거절된 호출은 넘어가고 실제로 실행된 경우만 멈춥니다. 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.3.md)) |
 | 0.8.10.2 | 앱 연결 테스트 | 연결 테스트의 제한 확인이 플러그인 때문에 실패하던 문제를 고쳤습니다. 플러그인은 보지 않습니다. 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.2.md)) |
 | 0.8.10.1 | 앱 연결 로그인 | 앱 연결 실행에서 `--restricted`를 빼서 본인 설정에 있는 로그인으로도 실행됩니다. 업무 PC에서는 확인하지 못했습니다 ([설명](docs/release-notes-0.8.10.1.md)) |

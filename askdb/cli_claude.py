@@ -335,7 +335,7 @@ def explain(error: str | None) -> str | None:
 
 # --- what the settings screen offers and what a run's end says ------------------------------------
 
-# What the model list always offers, in this order (0.8.10.4); `--help` may name more, which follow them.
+# What the model list always offers, in this order (0.8.10.5); `--help` may name more, which follow them.
 ALIASES = ("fable", "opus", "sonnet", "haiku")
 # A model ID typed in: lower-case letters, digits, "." and "-" (a full name as `claude-sonnet-4-5-20250929`), 2 to 80
 # characters, never starting with "-" (it would be read as an argument); no space or shell character.

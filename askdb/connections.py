@@ -346,7 +346,7 @@ def choice_for(settings: dict, id: str, model=None, effort=None, source: str = "
     """The Choice of connection `id`: its own default model, replaced by `model`/`effort` where the connection takes them."""
     back = _b()
     base = back.choose({**settings, "backend": id})
-    if id in apps.ADAPTERS and model and hasattr(apps.ADAPTERS[id], "aliases"):  # a model of the list or typed in (0.8.10.4)
+    if id in apps.ADAPTERS and model and hasattr(apps.ADAPTERS[id], "aliases"):  # a model of the list or typed in (0.8.10.5)
         try:  # the same spelling check as everywhere else: the model goes into the program's arguments
             model = back.check_model(model, id)
         except ValueError:

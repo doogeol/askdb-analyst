@@ -7,6 +7,7 @@ The Python that runs this needs askdb's dependencies: it plays OpenCode (tests/f
 writes an .xlsx. No request leaves the machine.
 """
 import argparse
+import contextlib
 import glob
 import http.cookiejar
 import io
@@ -41,9 +42,21 @@ def step(name):
     print(f"--- {name}", flush=True)
 
 
+SERVERS = []  # the running servers: what they printed is shown when a check fails
+
+
 def check(condition, detail=""):
     if not condition:
-        raise SystemExit(f"SMOKE TEST FAILED\n{detail}")
+        tails = []
+        for server in SERVERS:
+            with contextlib.suppress(Exception):
+                while True:
+                    line = server.lines.get_nowait()
+                    if line is None:
+                        break
+                    server.seen.append(line)
+            tails.append("--- server output (last 80 lines)\n" + "\n".join(server.seen[-80:]))
+        raise SystemExit(f"SMOKE TEST FAILED\n{detail}\n" + "\n".join(tails))
 
 
 class Askdb:
@@ -65,6 +78,7 @@ class Server:
         self.proc = subprocess.Popen([*askdb.command, *args], cwd=askdb.cwd, env=env or askdb.env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.lines, self.seen = queue.Queue(), []
+        SERVERS.append(self)
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):

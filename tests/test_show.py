@@ -613,7 +613,7 @@ def test_the_source_of_show_never_fetches():
 
 
 def test_a_busy_warehouse_is_asked_again_for_a_named_file(monkeypatch):
-    """0.8.10.4: the Linux build's smoke test once found no file while the index job held the warehouse."""
+    """0.8.10.5: the Linux build's smoke test once found no file while the index job held the warehouse."""
     from askdb import show
     from askdb.db import QueryError
     calls = []

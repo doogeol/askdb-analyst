@@ -261,7 +261,7 @@ def test_aliases_from_the_help_of_2_1_345():
             "                                        'fable', 'opus', or 'sonnet') or a\n"
             "                                        model's full name.\n"
             "  -n, --name <name>                     Set a display name\n")
-    assert cli_claude.aliases(text) == ["fable", "opus", "sonnet", "haiku"]  # the four are always there (0.8.10.4)
+    assert cli_claude.aliases(text) == ["fable", "opus", "sonnet", "haiku"]  # the four are always there (0.8.10.5)
     assert cli_claude.aliases("nothing") == list(cli_claude.ALIASES)
 
 

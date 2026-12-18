@@ -364,7 +364,7 @@ def test_one_budget_per_question_and_a_failed_try_takes_back_only_its_own_querie
 
 
 def test_a_timeout_is_said_as_a_timeout_and_the_headline_is_not_the_limit_one():
-    """0.8.10.4 browser check: the last error named a missing tool server and the card said '요청이 많아' (the word
+    """0.8.10.5 browser check: the last error named a missing tool server and the card said '요청이 많아' (the word
     한도 of the setting's place)."""
     from pathlib import Path
     from askdb import cli_claude
