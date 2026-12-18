@@ -76,6 +76,15 @@ def test_folders_are_on_a_fixed_disk(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_automatic_retries(monkeypatch):
+    """A failing run fails at once in every test that is not about the automatic retry (askdb/retry.py, default 20
+    with waits of 2 to 30 seconds); test_retry.py sets a count itself."""
+    from askdb import retry
+
+    monkeypatch.setattr(retry, "DEFAULT", 0)
+
+
+@pytest.fixture(autouse=True)
 def isolated_ai(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
     # The default place of the projects is `<ASKDB_HOME>/projects`: the test's own folder, never the account's.

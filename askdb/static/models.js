@@ -84,8 +84,11 @@ const currentCard = () => connections.byId(currentId());
 export const isOpen = () => !!open;
 
 // The API connection takes neither a model nor a level here: nothing is shown.
+// An app connection with a model list (its aliases and a typed-in ID) shows the model chip
+// and no level chip; an app without one shows nothing.
+const appList = () => !!app.state.status?.ai?.model_list || !!(catalog?.app && catalog.supported);
 const hidden = () => !multi() && (app.state.status?.ai?.backend === "claude_api" || catalog?.backend === "claude_api"
-  || !!app.state.status?.ai?.app || !!catalog?.app);
+  || ((!!app.state.status?.ai?.app || !!catalog?.app) && !appList()));
 
 // The direct connection shows the level control only when the chosen (or default) model has levels;
 // without any it has no level concept at all, so the chip is not shown (OpenCode keeps it, disabled).
@@ -95,6 +98,7 @@ const noLevelsHere = () => {
     if (card?.app || card?.kind === "claude_api") return true;
     if (card?.kind !== "direct") return false;
   }
+  if (!multi() && appList()) return true;  // an app connection takes the model only; its level is the setting's
   if (!multi() && (catalog?.backend ?? app.state.status?.ai?.backend) !== "direct") return false;
   if (!catalog?.supported) return true;
   const id = hooks.choice().model ?? catalog.default?.resolved;
@@ -163,7 +167,7 @@ const modelText = () => {
   if (multi()) {  // "연결 · 모델"
     const card = currentCard();
     const name = card?.name || card?.label || "연결";
-    if (card?.app || card?.kind === "claude_api") return name;
+    if (card?.kind === "claude_api" || (card?.app && !(catalog?.app && catalog.supported && catalogFor === currentId()))) return name;
     const resolved = catalog?.default?.resolved;
     return `${name} · ${model || (resolved ? `기본 · ${resolved}` : "기본 모델")}`;
   }
@@ -182,6 +186,7 @@ export function hasLevels(id) {
 // Not claimed while the list is missing or came from a failed read.
 export const unavailable = () => {
   const { model } = hooks.choice();
+  if (catalog?.app) return false;  // an app takes any ID of the right spelling: the program says if the account has no such model
   return !!model && !!catalog?.supported && !catalog.error && catalog.models.length > 0 && !modelOf(model);
 };
 
@@ -445,7 +450,7 @@ function renderModels() {
     if (!query) {
       const resolved = catalog.default.resolved;
       rows.push(option({ key: "opt-default", selected: !model, pick: "", main: "프로젝트 기본값",
-        sub: resolved ? `지금은 ${resolved}` : "기본 모델을 알 수 없습니다",
+        sub: resolved ? `지금은 ${resolved}` : catalog.app ? "계정의 기본 모델 (모델을 지정하지 않음)" : "기본 모델을 알 수 없습니다",
         tags: resolved && (catalog.default.proven ? h("span", { class: "chip good" }, "확인됨")
           : checking() && h("span", { class: "chip" }, "연결 확인 중…")),
         title: resolved ? `프로젝트 기본값: ${resolved}` : "프로젝트 기본값", onpick: () => pick(null) }));
@@ -487,6 +492,26 @@ function modelFoot() {
       h("p", { class: "mp-note mp-next", hidden: true }, "다음 질문부터 적용됩니다."), again);
   }
   foot.querySelector(".mp-next").hidden = !hooks.answering?.();
+  ownId(foot);
+}
+
+// An app connection with a model list also takes a full model ID typed in (its spelling is checked by the server).
+function ownId(foot) {
+  const here = foot.querySelector(".mp-own");
+  if (!(catalog?.app && catalog.supported)) { here?.remove(); return; }
+  if (here) return;
+  const input = h("input", { type: "text", class: "input", id: `${open.id}-own`, maxlength: "80", autocomplete: "off", spellcheck: "false",
+    placeholder: "claude-…", "aria-label": "모델 ID 직접 입력", "data-key": "model-own" });
+  const use = () => {
+    const id = input.value.trim();
+    if (id) pick(id);
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); use(); }
+    else if (e.key !== "Escape" && e.key !== "Tab") e.stopPropagation();  // letters typed here are not the list's type-ahead
+  });
+  foot.prepend(h("div", { class: "mp-own row" }, input,
+    btn("이 ID 쓰기", use, { kind: "small", attrs: { "data-key": "model-own-use" } })));
 }
 
 // Several connections on: one listbox, a group per connection (heading = its name and its level in words).
@@ -516,7 +541,7 @@ function renderGrouped() {
         rows.push(found?.error ? h("p", { class: "mp-conn-note" }, `모델 목록을 가져오지 못했습니다: ${found.error.message}`)
           : h("p", { class: "mp-conn-note" }, "모델 목록을 불러오는 중"));
         if (found?.error) rows.push(option({ key: `opt-${id}-default`, selected: here && !model, pick: "", main: "기본 모델", onpick: pickHere(null) }));
-      } else if (card.app || cat.app || card.kind === "claude_api" || cat.supported === false) {
+      } else if ((card.app && !(cat.app && cat.supported)) || card.kind === "claude_api" || cat.supported === false) {
         rows.push(option({ key: `opt-${id}-default`, selected: here, pick: "", main: "앱 설정에 따름",
           sub: cat.reason || "이 연결은 모델을 자체 설정으로 정합니다", onpick: pickHere(null) }));
       } else {

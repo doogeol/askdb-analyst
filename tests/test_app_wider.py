@@ -261,7 +261,7 @@ def test_aliases_from_the_help_of_2_1_345():
             "                                        'fable', 'opus', or 'sonnet') or a\n"
             "                                        model's full name.\n"
             "  -n, --name <name>                     Set a display name\n")
-    assert cli_claude.aliases(text) == ["fable", "opus", "sonnet"]
+    assert cli_claude.aliases(text) == ["fable", "opus", "sonnet", "haiku"]  # the four are always there (0.8.10.4)
     assert cli_claude.aliases("nothing") == list(cli_claude.ALIASES)
 
 
@@ -319,7 +319,7 @@ def test_managed_route_names_and_origins(tmp_path):
 
 def test_the_picker_offers_the_aliases_and_the_default(claude):
     entry = backends.app_entry(backends.load_settings()[0], "claude_code", True)
-    assert entry["models"] == ["fable", "opus", "sonnet"] and entry["model_proofs"] == {}
+    assert entry["models"] == ["fable", "opus", "sonnet", "haiku"] and entry["model_proofs"] == {}
     claude.ready("sonnet")
     assert any(c["argv"][-2:] == ["--model", "sonnet"] or "sonnet" in c["argv"] for c in claude.runs())
     entry = backends.app_entry(backends.load_settings()[0], "claude_code", False)
@@ -610,7 +610,7 @@ def test_the_picker_shows_while_signed_out_and_without_consent(claude):
     """Regression: the program is found, not signed in, nothing agreed, never tested: the list is there."""
     claude.monkeypatch.setenv("FAKE_LOGIN", "none")
     entry = backends.app_entry(backends.load_settings()[0], "claude_code", True)
-    assert entry["found"] and entry["models"] == ["fable", "opus", "sonnet"]
+    assert entry["found"] and entry["models"] == ["fable", "opus", "sonnet", "haiku"]
     assert entry["login"] == "none" and entry["reason"] == apps.NO_CONSENT and not entry["consented"]
     assert entry["consent_text"]  # always-run: consent can be given whatever the probe says
     assert claude.runs() == []

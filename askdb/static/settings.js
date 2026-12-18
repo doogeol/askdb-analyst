@@ -355,7 +355,12 @@ const limitProblem = (item, form) => {
 const limitsProblem = () => (draft?.time_limits ? limitItems().map((item) => limitProblem(item, draft.time_limits[item.id] || { none: true })).find(Boolean) || "" : "");
 const savedMode = () => (MODES.some(([id]) => id === data.settings.answer_mode) ? data.settings.answer_mode : "auto");
 const savedCache = () => data.settings.answer_cache === true;
+// 설정 › 답변 › 자동 재시도 횟수 (settings.answer_retries, 0 to 50, 0 = off): typed as text, compared as a number.
+const savedRetries = () => String(Number.isInteger(data.settings.answer_retries) ? data.settings.answer_retries : 20);
+const retriesProblem = () => (draft && /^\d{1,2}$/.test(String(draft.answer_retries).trim()) && Number(draft.answer_retries) <= 50 ? ""
+  : "자동 재시도 횟수는 0부터 50까지의 정수여야 합니다 (0은 재시도 안 함).");
 const answerKeys = () => ({ answer_mode: draft.answer_mode, answer_cache: draft.answer_cache,
+  ...(retriesProblem() ? {} : { answer_retries: Number(draft.answer_retries) }),
   ...(limitItems().length ? { time_limits: limitsBody(draft.time_limits) } : {}) });
 // 설정 › 대화 › 길이 제한 (settings.length): 0 is 제한 없음. Typed as text, compared as numbers.
 const LENGTH_MAX = { answer_chars: 50_000_000, history_turns: 100_000 };
@@ -399,7 +404,7 @@ const savedChatMode = () => (data.settings.chat_mode === "plain" ? "plain" : "da
 function ensureDraft() {
   if (draft || !data) return;
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
-    answer_mode: savedMode(), answer_cache: savedCache(), time_limits: savedLimits(),
+    answer_mode: savedMode(), answer_cache: savedCache(), answer_retries: savedRetries(), time_limits: savedLimits(),
     length: savedLength(), windows: {},
     visuals: savedVisuals(), chat_mode: savedChatMode() };
   for (const backend of data.backends) {
@@ -441,12 +446,14 @@ const directProblem = () => {
 const connectionDirty = () => draft.backend !== savedBackend() || draft.models[draft.backend].trim() !== savedModel(draft.backend)
   || directDirty() || (draft.efforts[draft.backend] || "") !== savedEffort(draft.backend);
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
-  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || limitsDirty()
+  || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || String(draft.answer_retries).trim() !== savedRetries() || limitsDirty()
   || lengthDirty() || windowsDirty()
   || draft.visuals !== savedVisuals() || draft.chat_mode !== savedChatMode();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
+  const strict = backendOf(draft.backend)?.model_pattern;  // Claude Code: lower-case, 2 to 80 characters
+  if (strict) return model && !new RegExp(`^(?:${strict})$`).test(model) ? backendOf(draft.backend).model_format : "";
   return model && !MODEL_ID.test(model) ? "모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다." : "";
 };
 
@@ -878,7 +885,7 @@ function appModelField(backend) {
     } });
   return [
     h("div", { class: "field" }, h("label", { for: "model" }, "모델"), select,
-      h("p", { class: "help", id: "model-help" }, "모델은 연결 테스트 전에도 고를 수 있습니다. 고른 모델은 --model 로 앱에 전달되고, 바꾸면 그 모델로 연결 테스트를 다시 해야 질문할 수 있습니다.")),
+      h("p", { class: "help", id: "model-help" }, "모델은 연결 테스트 전에도 고를 수 있습니다. 고른 모델은 --model 로 앱에 전달됩니다. 연결 테스트는 고른 모델로 실행되며, 해 보지 않았거나 모델을 바꾼 뒤에도 질문할 수 있습니다. 이 계정에서 쓸 수 없는 모델이면 질문할 때 알려 드립니다.")),
     custom && h("div", { class: "field" }, h("label", { for: "model-id" }, "모델 ID"), input, problem),
     !(backend.found && backend.supported) && h("p", { class: "small muted", "data-key": "model-note" },
       "앱을 아직 쓸 수 없어도 모델은 미리 고를 수 있습니다. 목록의 별칭은 앱을 찾으면 앱이 알려 주는 것으로 바뀝니다."),
@@ -1038,8 +1045,17 @@ function limitsTable() {
   const linked = limitLinked().map((row) => linkedRow(row));
   const fixed = limitFixed().map((item) => h("tr", { class: "fixed" }, h("th", { scope: "row" }, item.label),
     h("td", null, `${item.value} · 변경 불가`), h("td", { class: "help" }, item.why)));
+  const retryError = h("p", { class: "error", id: "retries-error", role: "alert" }, retriesProblem());
+  retryError.hidden = !retryError.textContent;
+  const retries = h("input", { type: "text", inputmode: "numeric", id: "answer-retries", "data-key": "answer-retries", size: 3,
+    value: String(draft.answer_retries), "aria-describedby": "answer-retries-help",
+    oninput: (e) => { draft.answer_retries = e.target.value; saveError = null; retryError.textContent = retriesProblem(); retryError.hidden = !retryError.textContent; paintFooter(); } });
   return h("div", { class: "field" },
     h("h3", { class: "set-group", id: "limits-title" }, "시간 제한과 한도"),
+    h("div", { class: "field" }, h("label", { for: "answer-retries" }, "자동 재시도 횟수 "), retries, " 회",
+      h("p", { class: "help", id: "answer-retries-help" }, "'Request timed out' 같은 일시적인 오류(시간 초과, 연결 끊김, 서버 5xx·과부하, 빈 응답)로 답변이 끝나면 2초에서 30초까지 늘려 가며 같은 질문을 다시 보냅니다. "
+        + "로그인·한도(429)·사용 제한 위반·중지, 이미 외부 도구로 쓰기가 일어난 질문은 다시 보내지 않습니다. 0은 재시도 안 함(0~50). 재시도에 쓰는 시간은 아래 '전체 답변' 제한까지, 제한이 없으면 30분까지입니다."),
+      retryError),
     h("p", { class: "help" }, "모델과 도구의 응답은 기본으로 끝까지 기다리고, 질문 하나의 모델 차례와 도구 호출 수도 기본으로 제한이 없습니다. "
       + "제한이 없으면 헷갈린 모델이 오래 돌며 비용이 늘 수 있으니, 상태 표시줄의 횟수를 보고 필요하면 중지를 누르세요. 같은 조회가 반복되면 알려 줍니다."),
     h("div", { class: "actions" },
@@ -1605,7 +1621,7 @@ function paintBar() {
           saveError = error;
         }
       }).then(paintAi), { kind: "primary", attrs: {
-        "data-key": "save", disabled: !changed || testing() || !!modelError() || !!lengthProblem() || !!windowProblem() || !!limitsProblem() } })));
+        "data-key": "save", disabled: !changed || testing() || !!modelError() || !!lengthProblem() || !!windowProblem() || !!limitsProblem() || !!retriesProblem() } })));
   if (wasHidden) keepClear();
 }
 

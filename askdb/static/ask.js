@@ -1326,6 +1326,7 @@ function questionBlock(question, id, details) {
 }
 
 function headline(error) {
+  if (error.includes("자동 재시도") || error.includes("시간 초과")) return { head: "AI 서비스가 답하지 않았습니다", next: "잠시 뒤 다시 질문하세요. 되풀이되면 아래 내용을 확인하세요." };
   if (error.includes("인증")) return { head: "AI 연결을 확인하세요", settings: true, next: "AI 연결 정보를 확인한 뒤 다시 질문하세요." };
   if (error.includes("연결 테스트")) return { head: "답을 만들지 못했습니다", settings: true, next: "설정에서 연결을 확인한 뒤 다시 질문하세요." };
   if (error.includes("한도")) return { head: "요청이 많아 잠시 쉬어야 합니다", next: "잠시 뒤에 다시 질문하세요." };
@@ -2212,7 +2213,8 @@ function paintPending() {
   }
   pending.item = item;
   if (!pending.queued && pending.crew) {
-    const text = typeof item.crew?.line === "string" ? item.crew.line : "";
+    const retrying = typeof item.retry?.text === "string" ? item.retry.text : "";  // 재시도 3/20 (Request timed out)
+    const text = retrying || (typeof item.crew?.line === "string" ? item.crew.line : "");
     pending.crew.hidden = !text;
     if (pending.crew.textContent !== text) pending.crew.textContent = text;
   }

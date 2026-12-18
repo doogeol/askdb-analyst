@@ -610,3 +610,20 @@ def test_the_source_of_show_never_fetches():
     for name in ("show.py", "web_show.py"):
         text = (Path(show.__file__).parent / name).read_text(encoding="utf-8")
         assert not re.search(r"fetch|clone|reset", text), name
+
+
+def test_a_busy_warehouse_is_asked_again_for_a_named_file(monkeypatch):
+    """0.8.10.4: the Linux build's smoke test once found no file while the index job held the warehouse."""
+    from askdb import show
+    from askdb.db import QueryError
+    calls = []
+
+    def rows(project, sql, most=2):
+        calls.append(sql)
+        if len(calls) < 3:
+            raise QueryError("IO Error: Could not set lock on file: Conflicting lock is held")
+        return [["shop", "a.py"]]
+
+    monkeypatch.setattr(show, "rows", rows)
+    monkeypatch.setattr(show.time, "sleep", lambda s: None)
+    assert show.named_once(None, "files", "a.py") == ("shop", "a.py") and len(calls) == 3

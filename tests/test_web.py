@@ -24,7 +24,7 @@ import yaml
 from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, chats, cli, keepsession, osdep, review, runq, slides, sources, web, xlsx
+from askdb import agent, backends, chats, cli, keepsession, osdep, retry, review, runq, slides, sources, web, xlsx
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -1145,7 +1145,7 @@ def test_settings_api(synced, fake_cli):
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "auto", "answer_cache": False, "answer_limit": None,
+                                 "answer_mode": "auto", "answer_cache": False, "answer_retries": retry.DEFAULT, "answer_limit": None,
                                  "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
                                  "context_windows": {}, "chat_mode": "data",
@@ -1175,7 +1175,7 @@ def test_settings_api(synced, fake_cli):
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
                                  "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
-                                 "answer_mode": "auto", "answer_cache": False, "answer_limit": None,
+                                 "answer_mode": "auto", "answer_cache": False, "answer_retries": retry.DEFAULT, "answer_limit": None,
                                  "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
                                  "context_windows": {}, "chat_mode": "data",

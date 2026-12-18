@@ -314,14 +314,17 @@ def judge_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
     return fatal, notes, missing
 
 
+MODEL_SAID = "이 계정에서 쓸 수 없는 모델입니다. 설정의 모델을 바꾸세요."
 ERRORS = (
     (r"authentication|not logged in|/login|invalid api key|oauth token|\b401\b", "로그인이 만료됐거나 로그인되어 있지 않습니다. " + LOGIN_HINT),
     (r"rate.?limit|usage limit|limit reached|\b429\b|overloaded|\b529\b", "사용 한도에 도달했거나 서비스가 붐빕니다. 잠시 뒤 다시 하세요."),
+    (r"request timed out|timed out", "AI 서비스가 제때 답하지 않았습니다(시간 초과). 잠시 뒤 다시 하세요. 되풀이되면 프록시나 "
+                                     "네트워크를 확인하세요."),
     (r"ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|getaddrinfo|network|proxy|socket hang up|"
      r"certificate|self.signed|UNABLE_TO_VERIFY|unable to get local issuer|fetch failed|connection error",
      "네트워크 연결에 실패했습니다(프록시·인증서 포함). 같은 PC의 터미널에서 claude 가 답하는지 확인하세요."),
     (r"billing|credit balance", "계정의 결제 상태를 확인하세요."),
-    (r"model.{0,80}(not|access|exist|available)|model_not_found", "이 계정에서 쓸 수 없는 모델입니다. 설정의 모델을 바꾸세요."),
+    (r"model.{0,80}(not|access|exist|available)|model_not_found", MODEL_SAID),
     (r"policy|organi[sz]ation|managed", "조직 정책으로 차단됐습니다."),
 )
 
@@ -332,15 +335,22 @@ def explain(error: str | None) -> str | None:
 
 # --- what the settings screen offers and what a run's end says ------------------------------------
 
-ALIASES = ("opus", "sonnet", "haiku")  # when `--help` names none
+# What the model list always offers, in this order (0.8.10.4); `--help` may name more, which follow them.
+ALIASES = ("fable", "opus", "sonnet", "haiku")
+# A model ID typed in: lower-case letters, digits, "." and "-" (a full name as `claude-sonnet-4-5-20250929`), 2 to 80
+# characters, never starting with "-" (it would be read as an argument); no space or shell character.
+MODEL_FORMAT = re.compile(r"[a-z0-9][a-z0-9.\-]{1,79}")
+MODEL_RULE = "모델 ID는 영문 소문자·숫자와 . - 로 2~80자이며 - 로 시작할 수 없습니다. 공백과 특수문자는 쓸 수 없습니다."
+LIST_RE = re.compile(r"--model <\w+>(.{0,600}?)(?:\n\s*-|\Z)", re.DOTALL)
 
 
 def aliases(help_text: str) -> list[str]:
-    """The model aliases `--help` names (2.1.345: "Use an alias for the latest model (e.g. 'fable',
-    'opus', or 'sonnet') or a model's full name"), else the long-standing three."""
-    match = re.search(r"--model <\w+>(.{0,600}?)(?:\n\s*-|\Z)", help_text, re.DOTALL)
+    """The model aliases of the list: always fable, opus, sonnet and haiku in this order, then any other alias
+    `--help` names (2.1.345: "Use an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a
+    model's full name"), each once. Which of them the account may use is told by the program on a run."""
+    match = LIST_RE.search(help_text or "")
     named = re.findall(r"'([a-z][a-z0-9.-]{1,30})'", match.group(1)) if match else []
-    return list(dict.fromkeys(named or ALIASES))
+    return list(dict.fromkeys([*ALIASES, *named]))
 
 
 LIMIT = re.compile(r"usage limit|limit reached|hit your (?:usage )?limit|rate.?limit|\b429\b|out of (?:extra )?usage|"

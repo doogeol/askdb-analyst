@@ -43,6 +43,7 @@
 .mp-next{color:var(--ink2);font:var(--f-meta)}
 .mp-pop .pop-foot{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
 .mp-pop .pop-foot .btn{margin-left:calc(-1 * var(--sp-2))}
+.mp-own{display:flex;gap:var(--sp-1);align-items:center;align-self:stretch}.mp-own .input{flex:1;min-width:0}.mp-pop .pop-foot .mp-own .btn{margin-left:0}
 :root[data-mode=app] .steps-esc{display:none}
 @media (forced-colors:active){.mp-opt[aria-selected=true],.mp-opt[aria-checked=true]{outline:1px solid Highlight}}
 

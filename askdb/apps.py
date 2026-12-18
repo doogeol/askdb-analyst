@@ -270,9 +270,15 @@ def check_bin(value) -> str | None:
     raise ValueError("실행 파일 경로는 전체 경로(예: C:\\Users\\…\\claude.exe)여야 합니다.")
 
 
-def check_model(value) -> str | None:
+def check_model(value, adapter=None) -> str | None:
+    """`adapter.MODEL_FORMAT` (Claude Code: lower-case, 2 to 80 characters) is stricter than the general spelling."""
     if value is None or value == "":
         return None
+    strict = getattr(adapter, "MODEL_FORMAT", None)
+    if strict is not None:
+        if isinstance(value, str) and strict.fullmatch(value):
+            return value
+        raise ValueError(adapter.MODEL_RULE)
     if isinstance(value, str) and MODEL_ID.fullmatch(value):
         return value
     raise ValueError("모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지이며 - 로 시작할 수 없습니다.")
@@ -294,7 +300,7 @@ def check_consent(value) -> dict | None:
 
 
 def check_section(adapter, data: dict) -> dict:
-    return {"model": check_model(data.get("model")), "effort": check_effort(adapter, data.get("effort")),
+    return {"model": check_model(data.get("model"), adapter), "effort": check_effort(adapter, data.get("effort")),
             "consent": check_consent(data.get("consent")), "bin": check_bin(data.get("bin")),
             "env": check_env_consent(data.get("env")), "found": check_found(data.get("found"))}
 
@@ -303,7 +309,7 @@ def load_section(adapter, data) -> dict:
     """Like `check_section`, but a damaged field means its default."""
     out, data = defaults(), data if isinstance(data, dict) else {}
     with contextlib.suppress(ValueError):
-        out["model"] = check_model(data.get("model"))
+        out["model"] = check_model(data.get("model"), adapter)
     with contextlib.suppress(ValueError):
         out["effort"] = check_effort(adapter, data.get("effort"))
     out["consent"] = check_consent(data.get("consent"))

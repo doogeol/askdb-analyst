@@ -97,6 +97,7 @@ class Scope:
     tools: list = field(default_factory=list)
     calls: list = field(default_factory=list)
     offset: int = 0
+    wrote: bool = False  # any call, however many are listed, that was not refused and is not known to be read-only (retry.py)
 
 
 PENDING: dict[str, dict] = {}  # id -> a call waiting for 허용/거부
@@ -138,6 +139,8 @@ def read_events(scope: Scope) -> None:
         if not isinstance(event, dict):
             continue
         kind = event.get("t")
+        if kind == "call" and not scope.wrote and event.get("outcome") != "refused" and not read_only(event):
+            scope.wrote = True  # counted without the cap of the list below
         if kind == "call" and len(scope.calls) < 50:
             scope.calls.append({key: event.get(key) for key in ("server", "tool", "args", "result_bytes", "outcome",
                                                                 "by", "at", "reason", "redacted")})
@@ -153,6 +156,15 @@ def read_events(scope: Scope) -> None:
             with contextlib.suppress(Exception):  # a screen note only: never stops the answer
                 info = type("Info", (), event.get("identity") or {})
                 registry.note_drift(event["server"], info if event.get("identity") else None, event.get("tools"))
+
+
+def read_only(call: dict) -> bool:
+    """Whether the registry marks the tool of this call read-only (what cannot be told is not)."""
+    try:
+        return any(t["read_only"] and (t["server_name"], t["tool"]) == (call.get("server"), call.get("tool"))
+                   for t in registry.usable_tools())
+    except Exception:
+        return False
 
 
 def answer_file(folder: Path, aid: str, allow: bool, by: str) -> None:
@@ -418,9 +430,9 @@ class Proxy:
         started = time.monotonic()
         tool = self.tools.get(expose)
         record = {"server": tool["server_name"] if tool else "?", "tool": tool["tool"] if tool else expose[:60],
-                  "arg_bytes": size_of(arguments), "result_bytes": 0, "outcome": "refused", "mode": None, "by": None,
+                  "arg_bytes": size_of(arguments), "result_bytes": 0, "outcome": "unknown", "mode": None, "by": None,
                   "redacted": False}
-        preview, reason = "", None
+        preview, reason, sent_out = "", None, False  # outcome "unknown" until it is known: a call cut mid-flight stays so
         try:
             if tool is None:
                 raise Refused("이 질문에서 쓸 수 없는 도구입니다.")
@@ -453,6 +465,7 @@ class Proxy:
                     client, launch = await self.client(server, tool)
                 limit = CALL_TIMEOUT if CALL_TIMEOUT is not None else waits.get("ext_call")
                 try:
+                    sent_out = True
                     async with asyncio.timeout(limit):
                         raw = await client.call_tool(tool["tool"], sent)
                 except TimeoutError:
@@ -466,6 +479,8 @@ class Proxy:
             return wrap(tool["server_name"], tool["tool"], text, cut), failed
         except Refused as exc:
             reason = str(exc)
+            if not sent_out and record["outcome"] == "unknown":
+                record["outcome"] = "refused"  # stopped before the tool was asked
             raise
         except Exception as exc:  # ext_mcp.McpError and the rest: the message is already redacted or generic
             from . import ext_mcp

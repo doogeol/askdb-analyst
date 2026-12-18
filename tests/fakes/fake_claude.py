@@ -269,17 +269,32 @@ def main(argv):
     elif argv == ["--version"]:
         print("2.0.1 (Claude Code)" if MODE == "old" else os.environ.get("FAKE_VERSION", "2.1.345") + " (Claude Code)")
     elif argv == ["--help"]:
+        # FAKE_ALIASES: the aliases `--help` quotes, comma-separated ("" names none); default the 2.1.345 text.
+        named = os.environ.get("FAKE_ALIASES")
+        quoted = "(e.g. 'fable', 'opus', or 'sonnet')" if named is None else (
+            "(e.g. " + ", ".join(f"'{a}'" for a in named.split(",") if a) + ")" if named else "")
         print("Usage: claude [options]\n" + "\n".join(
             f"  {flag} <x>  text" for flag in FLAGS.split() + ([] if MODE == "no-resume-help" else ["--session-id", "--resume"])
             if flag != "--model" and not (MODE == "old-help" and flag == "--disable-slash-commands"))
-            + "\n  --model <model>   Model for the current session. Use an\n      alias for the latest model (e.g.\n"
-              "      'fable', 'opus', or 'sonnet') or a\n      model's full name.\n  -n, --name <name>  x")
+            + "\n  --model <model>   Model for the current session. Use an\n      alias for the latest model "
+              f"{quoted} or a\n      model's full name.\n  -n, --name <name>  x")
     elif argv == ["auth", "status"]:
         status()
     elif not running:
         sys.exit(2)
     elif keep(argv, prompt):
         pass  # never: `keep` only records, or ends the program
+    elif MODE == "flaky" and sum(1 for c in calls_so_far() if c.get("prompt") is not None) <= int(os.environ.get("FAKE_FAILS", "1")):
+        # a transient failure (FAKE_ERROR, default "Request timed out") for the first FAKE_FAILS runs, then it answers
+        words = os.environ.get("FAKE_ERROR", "API Error: Request timed out.")
+        init(["mcp__askdb__run_sql", "mcp__askdb__report"], [{"name": "askdb", "status": "connected"}], None)
+        say({"type": "text", "text": "partial words of a try"})  # a draft the next try replaces
+        say({"type": "text", "text": words}, error="unknown")
+        result(words, ok=False)
+        print(f"Error: {words}", file=sys.stderr)
+        sys.exit(1)
+    elif MODE == "empty":  # the server said nothing at all, and exited cleanly
+        sys.exit(0)
     elif MODE == "network":
         say({"type": "text", "text": "API Error: Unable to connect"}, error="unknown")
         result("getaddrinfo ENOTFOUND api.anthropic.com", ok=False)
@@ -309,6 +324,12 @@ def main(argv):
     elif MODE == "rate-limit":
         emit(type="system", subtype="api_retry", error="rate_limit")
         result("Claude AI usage limit reached", ok=False)
+        sys.exit(1)
+    elif MODE == "model-not-found":  # a model the account does not have (the vendor's wording, as 2.1.345 words it)
+        model = argv[argv.index("--model") + 1] if "--model" in argv else "default"
+        say({"type": "text", "text": f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it."},
+            error="model_not_found")
+        result(f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.", ok=False)
         sys.exit(1)
     elif MODE == "signed-out-real":  # what 2.1.345 printed signed out (seen on a Mac, nothing sent)
         init([], [{"name": "askdb", "status": "connected"}], None)

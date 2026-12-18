@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import dataclasses
 import datetime as dt
 import hashlib
 import hmac
@@ -43,7 +44,7 @@ from . import connections, ctxwindow, deepchat, ext_runtime, imgjob, keyword_not
 from . import keepsession, keepsession_run
 from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chart, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
                 location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, visuals, website, wiki, wiki_assets, xlsx)
-from . import progress, waits, wiki_limits
+from . import progress, retry, waits, wiki_limits
 from . import wave_svg  # ```wave 파형
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_account, web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material, web_outlook,
@@ -243,10 +244,20 @@ class Ask:
     draft: str | None = None  # the answer's words as soon as the model submitted them, before the table and hooks
 
     progress: str | None = None  # its run in `progress` (예상 시간 in the status bar)
+    retry: dict | None = None  # the automatic retry in progress (retry.py): {"n", "of", "why", "wait", "text"}
 
     def alive(self) -> None:
         self.last_activity = stamp()
         progress.beat(self.progress)
+
+    def retrying(self, info: dict) -> None:
+        """A transient error is being tried again: the words of the status line, and what the failed try showed
+        (its draft) is dropped, so the new try's output replaces it."""
+        text = f"재시도 {info['n']}/{info['of']} ({' '.join(str(info['why']).split())[:100]})"
+        self.retry = {**info, "why": str(info["why"])[:160], "text": text}
+        self.draft = None  # the queries of the failed try are taken back by `retry.UNDO`, only those of that call
+        self.alive()
+        progress.note(self.progress, text)
 
     def heard_report(self, text: str) -> None:
         self.draft = text[:DRAFT_CHARS]
@@ -768,6 +779,12 @@ async def answer(*args, session=None, **kwargs) -> tuple[agent.Answer | None, st
         return await answered(*args, **kwargs)
 
 
+def api_ended(exc: BaseException, text: str, used: int, reason: str) -> BaseException:
+    """The Claude API connection gave up retrying: its last error, with the count of the tries."""
+    return backends.BackendError(backends.redact(f"{agent.describe_error(exc)}\n{reason} (총 {used}회 재시도, "
+                                                 f"{retry.WHERE}에서 바꿉니다). (원문: {text})"))
+
+
 async def answered(project: Project, question: str, history: list, choice: backends.Choice, on_query, enter,
                    extra=None, cite: bool = False, followups: bool = False,
                    images: list | None = None, live_ok: bool = False,
@@ -791,8 +808,14 @@ async def answered(project: Project, question: str, history: list, choice: backe
             return await backends.ask_plain(project, question, history, choice, enter, notes=notes,
                                             images=images, on_activity=on_activity), None
         try:
-            found = await agent.plain_once(question, anthropic.AsyncAnthropic(), history, choice.model,
-                                           notes=notes, images=images, on_phase=enter)
+            client = anthropic.AsyncAnthropic()
+            tries = retry.Budget.begin(None, backends.time_limit())
+
+            async def plain_try():
+                return await agent.plain_once(question, client, history, choice.model,
+                                              notes=notes, images=images, on_phase=enter)
+
+            found = await retry.attempts(tries, plain_try, retry.api_why, api_ended)
             enter("finishing")
         except (Exception, SystemExit) as exc:
             return None, agent.describe_error(exc)
@@ -859,9 +882,14 @@ async def answered(project: Project, question: str, history: list, choice: backe
             try:
                 enter("model")
                 limit = backends.time_limit()  # 설정 › 답변 › 시간 제한, when a person set one
+                tries = retry.Budget.begin(None, limit)  # a lost connection, a timeout or a 5xx is tried again (retry.py)
+
+                async def once():
+                    return await agent.ask_once(project, question, client, session, history,
+                                                on_query=queried, model=choice.model, on_web=on_web, **more)
+
                 async with asyncio.timeout(limit):
-                    found = await agent.ask_once(project, question, client, session, history,
-                                                 on_query=queried, model=choice.model, on_web=on_web, **more)
+                    found = await retry.attempts(tries, once, retry.api_why, api_ended)
                 enter("finishing")
             except TimeoutError:
                 error = waits.message("answer", limit) if waits.get("answer") else \
@@ -1021,6 +1049,9 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             before = len(history)
             ask.entry["context"] = await blocking(context_entry, settings, choice.backend, model, history, ask.question)
             longctx.PHASE.set(ask.enter)
+            retry.NOTE.set(ask.retrying)
+            retry.UNDO.set((lambda: len(ask.queries), lambda size: ask.queries.__delitem__(slice(size, None))))
+            retry.SHARED.set([])  # one retry budget for the whole question, helpers included
             suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
             held = None if ask.plain else specfacts.gated(ask.entry)
             reuse_key = reuse_of(project, ask, choice, settings)
@@ -1875,6 +1906,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 "phases": ask.phases, "queries": ask.queries, "web": ask.browsing(), "queued_at": ask.queued_at,
                 "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
                 "last_activity": ask.last_activity, "answer_mode": ask.mode,
+                **({"retry": {key: ask.retry[key] for key in ("n", "of", "why", "wait", "text")}} if ask.retry else {}),
                 **({"autopilot": True} if ask.entry.get("autopilot") else {}),
                 **({"draft": ask.draft} if ask.draft else {}),
                 **({"crew": ask.crew} if ask.crew else {}),
@@ -1886,7 +1918,14 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     def effective(choice: backends.Choice, node: dict) -> backends.Choice:
         """What a question of this conversation runs with: its own model and level over the project's
-        default. The API connection takes neither."""
+        default. The API connection takes neither; an app connection with a model list (Claude Code) takes the
+        model only, its level stays the settings'."""
+        if choice.backend in apps.ADAPTERS and hasattr(apps.ADAPTERS[choice.backend], "aliases") and node.get("model"):
+            try:
+                model = backends.check_model(node["model"], choice.backend)
+            except ValueError:
+                return choice  # a spelling the connection does not take: its own default
+            return dataclasses.replace(choice, model=model)
         if (backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS  # settings only
                 or not (node.get("model") or node.get("effort"))):
             return choice
@@ -1940,8 +1979,15 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if model is None and effort is None:
             return  # back to the default
         connection = data["connection"] if "connection" in data else node.get("connection")
-        if connection and connection != (await blocking(backends.current))[1].backend:
+        here = (await blocking(backends.current))[1].backend
+        if connection and connection != here:
             return  # another connection's model: its spelling is checked by the store, its use when asked
+        if here in apps.ADAPTERS and hasattr(apps.ADAPTERS[here], "aliases"):  # a listed alias or a typed-in ID: spelling only
+            try:
+                backends.check_model(model, here)
+            except ValueError as exc:
+                raise ApiError(400, str(exc), "bad_choice") from None
+            return
         cat = await backends.catalog()
         problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
         if problem:
@@ -2129,7 +2175,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             picked = effective(choice, node)
         if test["running"] and test.get("connection") in (None, picked.backend):  # a test holds its connection only
             raise ApiError(409, "연결 테스트 중에는 질문할 수 없습니다.", "busy")
-        if want is None and picked is not choice:
+        if want is None and picked is not choice and picked.backend not in apps.ADAPTERS:
             problem = backends.check_choice(node.get("model"), node.get("effort"), cat)
             if problem:
                 raise ApiError(409, problem, "bad_choice")
@@ -2490,6 +2536,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             now = backends.load_settings()[0]
             if "answer_limit" in data:
                 return True
+            if "answer_retries" in data:  # how many times a question is paid for again: this PC's own
+                try:
+                    return retry.check(data["answer_retries"]) != now.get("answer_retries")
+                except ValueError:
+                    return True
             if "time_limits" in data and waits.update(now.get("time_limits"), data["time_limits"]) != now.get("time_limits"):
                 return True
             if "live_ceiling" in data and backends.check_live_ceiling(data["live_ceiling"]) != now.get("live_ceiling"):
@@ -2753,6 +2804,12 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         model = data.get("model") or None
         if model is None:
             return None
+        here = (await blocking(backends.current))[1].backend
+        if here in apps.ADAPTERS and hasattr(apps.ADAPTERS[here], "aliases"):  # an alias or a typed-in ID: spelling only
+            try:
+                return backends.check_model(model, here)
+            except ValueError as exc:
+                raise ApiError(400, str(exc), "bad_choice") from None
         cat = await backends.catalog()
         problem = backends.check_choice(model, None, cat, to_test=True) if cat["supported"] else cat["reason"]
         if problem:

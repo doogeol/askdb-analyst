@@ -33,7 +33,7 @@ import anthropic
 import duckdb
 
 from . import ext_runtime, keepsession, scoped, timing, waits
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, modepick, netconf, osdep, shellfind, textmode, vault, visuals, winshim
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, modepick, netconf, osdep, retry, shellfind, textmode, vault, visuals, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
@@ -44,7 +44,7 @@ LABELS = {"opencode": "OpenCode", "claude_api": "Claude API", "direct": "직접 
           **{name: adapter.PRODUCT for name, adapter in apps.ADAPTERS.items()}}
 from . import claude_compat  # noqa: E402  (docs/claude-always-run.md; apart from the block above on purpose)
 DEFAULT_MODEL_LABEL = "기본 모델"
-MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]{1,200}")
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}")  # never a leading "-" (an argument of its own)
 EFFORT_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")  # an OpenCode variant id
 KEEP_PROOFS = 500  # one per model, and every listed model may be tested at once
 KEEP_OUTPUT, CAPTURE_OUTPUT, MAX_LINE = 16_000, 256_000, 64_000_000  # MAX_LINE: one output line (0.9: was 16 MB)
@@ -102,6 +102,7 @@ def defaults() -> dict:
             "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "semantic": True, "semantic_auto": "sync",
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": modepick.DEFAULT, "answer_cache": False,
+            "answer_retries": retry.DEFAULT,
             "answer_limit": None, "time_limits": dict(waits.DEFAULTS), "length": longctx.load(None), "context_windows": {},
             "live_ceiling": dict(LIVE_DEFAULT), "chat_mode": "data", "keep_session": keepsession.check(None)}
 
@@ -180,9 +181,12 @@ def check_backend(value) -> str | None:
     raise ValueError(f"연결 방식은 {', '.join(BACKENDS)} 중 하나여야 합니다.")
 
 
-def check_model(value) -> str | None:
+def check_model(value, backend: str | None = None) -> str | None:
+    """The model ID as saved; an app connection with a stricter spelling (Claude Code) says its own rule."""
     if value is None or value == "":
         return None
+    if backend in apps.ADAPTERS:
+        return apps.check_model(value, apps.ADAPTERS[backend])
     if isinstance(value, str) and MODEL_ID.fullmatch(value):
         return value
     raise ValueError("모델 ID는 영문·숫자와 . _ : / @ - 로 200자까지입니다.")
@@ -317,6 +321,7 @@ def validate(data: dict) -> dict:
     out["proof_override"] = check_overrides(data.get("proof_override", {}))
     out["answer_mode"] = check_answer_mode(data.get("answer_mode", modepick.DEFAULT))
     out["answer_cache"] = check_answer_cache(data.get("answer_cache", False))
+    out["answer_retries"] = retry.check(data.get("answer_retries", retry.DEFAULT))
     out["answer_limit"] = check_answer_limit(data.get("answer_limit"))
     out["time_limits"] = (waits.check(data["time_limits"]) if "time_limits" in data
                           else waits.load(None, out["answer_limit"]))
@@ -397,6 +402,7 @@ def load_settings() -> tuple[dict, str | None]:
         if name in data:
             with contextlib.suppress(ValueError):
                 out[name] = check(data[name])
+    out["answer_retries"] = retry.load(data.get("answer_retries", retry.DEFAULT))  # before 0.8.10.5: none, i.e. 20
     # before 0.8.10: one value, 설정 › 답변 › 시간 제한 (minutes), now the item 전체 답변
     out["time_limits"] = waits.load(data.get("time_limits"), out.get("answer_limit"))
     out["answer_limit"] = answer_minutes(out["time_limits"])
@@ -517,6 +523,8 @@ def _update_settings(changes: dict) -> None:
     for name in ("answer_mode", "answer_cache"):
         if name in changes:
             merged[name] = changes[name]
+    if "answer_retries" in changes:
+        merged["answer_retries"] = retry.check(changes["answer_retries"])
     if "answer_limit" in changes:  # the old single value (minutes): the item 전체 답변
         minutes = check_answer_limit(changes["answer_limit"])
         merged["time_limits"] = waits.update(merged.get("time_limits"), {"answer": minutes * 60 if minutes else None})
@@ -1430,7 +1438,8 @@ def status_of(settings: dict, choice: Choice, file_error: str | None = None) -> 
             "overridden": ready and proof == "failed" and choice.backend in settings["proof_override"],
             "alternative": None if ready else alternative(settings, choice),
             "destination": destination_of(settings, choice.backend),
-            **({"app": True} if choice.backend in apps.ADAPTERS else {})}
+            **({"app": True, "model_list": hasattr(apps.ADAPTERS[choice.backend], "aliases")}
+               if choice.backend in apps.ADAPTERS else {})}
 
 
 @with_settings_lock
@@ -1459,7 +1468,7 @@ def use_tested(backend, model) -> None:
     """The person picked a connection and model that passed its test (the one-click switch)."""
     if backend not in BACKENDS:
         raise ValueError("없는 연결입니다.")
-    model = check_model(model)
+    model = check_model(model, backend)
     settings, file_error = load_settings()
     if file_error:
         raise BackendError(file_error)
@@ -1560,6 +1569,7 @@ async def overview(refresh: bool = False) -> dict:
                          "cite": settings["cite"], "followups": settings["followups"], "chat_mode": settings["chat_mode"],
                          "proof_skip": settings["proof_skip"], "proof_override": settings["proof_override"],
                          "answer_mode": settings["answer_mode"], "answer_cache": settings["answer_cache"],
+                         "answer_retries": settings["answer_retries"],
                          "answer_limit": settings["answer_limit"], "time_limits": settings["time_limits"],
                          "length": longctx.shown(settings["length"]),
                          "context_windows": settings["context_windows"],
@@ -1592,9 +1602,10 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
     entry["bin"] = section.get("bin")
     entry["variable"] = variable_of(adapter)
     entry["managed"] = [tilde(str(p)) for p in adapter.managed_files()] if hasattr(adapter, "managed_files") else []
-    listed = adapter.aliases(_helps.get(stat_key(det), "")) if det and det["supported"] and hasattr(adapter, "aliases") \
-        else list(getattr(adapter, "ALIASES", ()))
+    listed = app_models(adapter, det)
     entry["models"] = listed
+    entry["model_format"] = getattr(adapter, "MODEL_RULE", None)  # a typed-in ID is checked by this rule
+    entry["model_pattern"] = getattr(getattr(adapter, "MODEL_FORMAT", None), "pattern", None)
     entry["model_proofs"] = {model or "": ok for model in [None, *listed, section["model"]]
                              if (ok := last_app_proof(settings, name, model)) is not None}
     if reason is None:
@@ -1613,6 +1624,34 @@ def app_entry(settings: dict, name: str, fresh: bool) -> dict:
     entry["wider"] = {**app_usage.consent_text(), "states": switches["features"], "caps": switches["caps"],
                       "usage": app_usage.counts(name), "limit_known": hasattr(adapter, "limit_of")}
     return entry
+
+
+def app_models(adapter, det: dict | None) -> list[str]:
+    """The model list of an app connection: the fixed aliases first (`cli_claude.ALIASES`, whatever the program's
+    `--help` says or does not), then any other alias `--help` names. Without the program the fixed ones only."""
+    if not hasattr(adapter, "aliases"):
+        return list(getattr(adapter, "ALIASES", ()))
+    help_text = ""
+    if det and det.get("supported") and det.get("path"):
+        with contextlib.suppress(OSError):
+            help_text = _helps.get(stat_key(det), "")
+    return adapter.aliases(help_text)
+
+
+def app_catalog(settings: dict, choice: Choice) -> dict:
+    """What the picker of the question screen shows for an app connection that has a model list: the same list as
+    the connection settings. Every model can be chosen (no test is needed first); a model of another spelling the
+    person typed in is kept in the list. Never reads the program's account."""
+    name, adapter = choice.backend, apps.ADAPTERS[choice.backend]
+    det, _ = app_program(adapter)
+    saved = settings[name]["model"]
+    listed = app_models(adapter, det)
+    models = [{"id": model, "name": model, "tools": None, "variants": None, "window": None, "text_mode": False,
+               "proven": last_app_proof(settings, name, model) is True, "failed": None, "tested_at": None,
+               "tested_version": None} for model in listed]
+    return {"supported": True, "reason": None, "backend": name, "models": models, "variants_known": False,
+            "default": {"id": saved, "resolved": saved, "proven": last_app_proof(settings, name, saved) is True},
+            "error": None, "fetched_at": None, "app": True, "custom_rule": getattr(adapter, "MODEL_RULE", None)}
 
 
 def last_app_proof(settings: dict, name: str, model: str | None) -> bool | None:
@@ -1869,6 +1908,8 @@ def catalog_state(settings: dict, choice: Choice | None = None) -> tuple[Choice,
     if adapter is None:
         return choice, None, empty_catalog(choice.backend, API_MODEL)
     if choice.backend in apps.ADAPTERS:
+        if hasattr(adapter, "aliases"):  # Claude Code: the list of aliases, as in the connection settings
+            return choice, None, app_catalog(settings, choice)
         return choice, None, {**empty_catalog(choice.backend, APP_MODEL), "app": True}
     det = detect(adapter)
     if not det["supported"]:
@@ -2068,6 +2109,7 @@ class Run:
     violation: str | None = None
     soft: bool = False  # the violation is a call of a tool outside askdb's that RAN: it stops this run, the proof stays
     model_seen: str | None = None
+    model_asked: str | None = None  # the `--model` the run was started with
     timed_out: bool = False
     extra_files: list[str] = field(default_factory=list)
     limit: float = 0  # the number of seconds that ran out, when timed_out
@@ -2543,7 +2585,7 @@ class Session:
         모델 한 번의 응답 and 응답 사이 침묵 hold too (not for a connection test)."""
         loop = asyncio.get_running_loop()
         await self.revive()
-        run, out, err = Run(), Tail(keep), Tail(keep)
+        run, out, err = Run(model_asked=getattr(self, "model", None)), Tail(keep), Tail(keep)
         self.last, self.on_query = run, on_query
         proc, drains, wake = None, [], asyncio.Event()
         last = loop.time()
@@ -2887,7 +2929,10 @@ class OneShotSession(Session):
             return False  # a resume the program did not take: the kept session's own fall back answers it
         if run.violation or run.timed_out or run.budget or run.cut:
             return False
-        return not cli_claude.explain(f"{run.error or ''}\n{run.stderr[-2000:]}") and run.code not in (None,)
+        said = f"{run.error or ''}\n{run.stderr[-2000:]}"
+        if retry.classify(said) is not None:  # a timeout, a lost connection: the retry of askdb (retry.py) answers it
+            return False
+        return not cli_claude.explain(said) and run.code not in (None,)
 
     async def run_once(self, prompt: str, on_query=None, deadline: float | None = None, idle: float | None = None,
                        keep: int = KEEP_OUTPUT) -> Run:
@@ -2952,9 +2997,16 @@ def app_session(choice: Choice, det: dict, project_root: Path, prepare=None) -> 
     return session
 
 
-def app_failure(adapter, run: Run) -> BackendError:
+def with_model(adapter, said: str | None, model: str | None) -> str | None:
+    """A refused model is named, and the other models are suggested (0.8.10.4); the program's own words stay."""
+    if said and said == getattr(adapter, "MODEL_SAID", None):
+        return f"{said} (모델: {model or '계정의 기본 모델'}) 다른 모델(sonnet 등)을 골라 보세요."
+    return said
+
+
+def app_failure(adapter, run: Run, model: str | None = None) -> BackendError:
     """No vendor's name: this is shown beside the question, not in the settings."""
-    said = adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}")
+    said = with_model(adapter, adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"), model or run.model_asked)
     if said:
         said = said.replace(adapter.LOGIN_HINT, "설정 › AI 연결에서 로그인 상태를 확인하세요.") \
             if not apps.always_run(adapter) else said
@@ -3386,10 +3438,22 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 setup(session)
         limit = time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
+        tries = retry.Budget.begin(settings, limit)  # automatic retries of a transient error, for the whole question
 
         async def one_run(prompt: str, watch=None) -> Run:
+            seen: list[Run] = []
+
+            async def once() -> Run:
+                seen.clear()
+                return await one_try(prompt, watch, seen)
+
+            return await retry.attempts(tries, once, lambda exc: retry.cli_why(exc, seen[-1] if seen else None),
+                                        retry.ended)
+
+        async def one_try(prompt: str, watch, seen: list) -> Run:
             with explained(label):
                 run = await (turn.run(prompt, watch, deadline) if turn else session.run(prompt, watch, deadline))
+            seen.append(run)
             if (timeline := timing.current()) is not None and run.started_w:
                 timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
             check_violation(run, label, key)
@@ -3401,6 +3465,8 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
             if app and run.report is None:
                 raise app_failure(adapter, run)
             if run.report is None and run.error and not (text_mode and run.text):
+                raise no_answer(run, label)
+            if run.report is None and not text_mode and retry.empty(run):  # said nothing at all: tried again
                 raise no_answer(run, label)
             return run
 
@@ -3558,26 +3624,36 @@ async def _ask_plain(project, question: str, history: list, choice: Choice, on_p
             limit = time_limit()
             deadline = asyncio.get_running_loop().time() + limit if limit else None
             phase("model", agent.PLAIN_TURNS)
-            with explained(label):
-                run = await (turn.run(send, None, deadline) if turn else session.run(send, None, deadline))
+            tries = retry.Budget.begin(settings, limit)  # a transient error tries the same run again (retry.py)
+            seen: list[Run] = []
+
+            async def once() -> tuple[Run, str]:
+                seen.clear()
+                with explained(label):
+                    run = await (turn.run(send, None, deadline) if turn else session.run(send, None, deadline))
+                seen.append(run)
+                check_violation(run, label, key)
+                if run.report is not None or run.queries or run.tool_events or run.web:  # nothing to call: never expected
+                    raise Violation(PLAIN_TOOL_USED)
+                if run.timed_out:
+                    raise BackendError(late(label, run))
+                if app:
+                    announced = run.init is not None and not run.missing if adapter.INIT else run.listed
+                    announced = announced or apps.always_run(adapter)
+                    text = textmode.THOUGHTS.sub("", run.final or run.text).strip()
+                    if not (announced and (run.done or run.cut) and text):
+                        raise app_failure(adapter, run)
+                else:
+                    text = textmode.THOUGHTS.sub("", run.text).strip()
+                    if not text or (not run.cut and (run.error or run.code not in (0, None))):
+                        raise no_answer(run, label)
+                return run, text
+
+            run, text = await retry.attempts(tries, once, lambda exc: retry.cli_why(exc, seen[-1] if seen else None),
+                                             retry.ended)
     finally:
         for var, token in zip((scoped.PLAIN, scoped.FILE, live.ALLOWED), tokens):
             var.reset(token)
-    check_violation(run, label, key)
-    if run.report is not None or run.queries or run.tool_events or run.web:  # nothing to call: never expected
-        raise Violation(PLAIN_TOOL_USED)
-    if run.timed_out:
-        raise BackendError(late(label, run))
-    if app:
-        announced = run.init is not None and not run.missing if adapter.INIT else run.listed
-        announced = announced or apps.always_run(adapter)
-        text = textmode.THOUGHTS.sub("", run.final or run.text).strip()
-        if not (announced and (run.done or run.cut) and text):
-            raise app_failure(adapter, run)
-    else:
-        text = textmode.THOUGHTS.sub("", run.text).strip()
-        if not text or (not run.cut and (run.error or run.code not in (0, None))):
-            raise no_answer(run, label)
     phase("finishing")
     if run.cut:
         text += agent.PLAIN_CUT
@@ -3994,7 +4070,7 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         broken.append(UNWATCHED)
     connected_tools = run.listed and (not adapter.INIT or run.init is not None and not run.missing)
     answered = any(nonce in sql for sql in run.queries) and run.report is not None
-    said = adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}")
+    said = with_model(adapter, adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"), choice.model)
     ran = f"종료 코드 {run.code}" + (" (시간 초과)" if run.timed_out else "")
     detail = "\n".join(part for part in (ran, said, last_lines(run.stderr, 5)) if part)
     if connected_tools:

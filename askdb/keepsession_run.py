@@ -26,7 +26,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import __version__, agent, apps, backends, ctxwindow, ext_runtime, keepsession, live, osdep, scoped, timing
+from . import __version__, agent, apps, backends, ctxwindow, ext_runtime, keepsession, live, osdep, retry, scoped, timing
 from .config import Project
 
 REJECT = "이어가기를 거절함"  # run.violation of a resumed run stopped before anything of it is used
@@ -801,6 +801,8 @@ class Turn:
         """§6.4: the resume did not take. A forbidden tool CALLED or a file in work/ is no rejection."""
         if run.forbidden_call or any(not name.endswith(" (dot)") for name in run.extra_files):
             return False
+        if not run.violation and retry.classify(f"{run.error or ''}\n{run.stderr[-2000:]}") == "retry":
+            return False  # a timeout or a lost connection is no refusal of the resume: the same turn is tried again (retry.py)
         if run.violation == REJECT or run.init_rejected:
             return True
         if run.violation is not None or run.timed_out:  # NOT_LISTED too: tools ran and nothing said which

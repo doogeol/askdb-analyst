@@ -431,9 +431,16 @@ def named_once(project: Project, table: str, token: str) -> tuple[str, str] | No
     name that only one file has."""
     path, whole = lit(token), f"source || '/' || path = {lit(token)}"
     for where in (whole, f"path = {path} OR ends_with(path, {lit('/' + token)})"):
-        try:
-            found = rows(project, f"SELECT source, path FROM docs.{table} WHERE {where} LIMIT 2", 2)
-        except QueryError:
+        found = None
+        for wait in (0.0, 0.3, 1.0, 2.0):  # a warehouse busy for a moment (an index job writing) is asked again
+            time.sleep(wait)
+            try:
+                found = rows(project, f"SELECT source, path FROM docs.{table} WHERE {where} LIMIT 2", 2)
+                break
+            except QueryError as exc:
+                if "lock" not in str(exc).lower() and "conflicting" not in str(exc).lower():
+                    return None
+        if found is None:
             return None
         if found:
             return tuple(found[0]) if len(found) == 1 else None

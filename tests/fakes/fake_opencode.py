@@ -387,6 +387,12 @@ def main(argv):
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
             log(pids=[os.getpid(), child.pid])
             time.sleep(300)
+        elif MODE == "flaky" and "질문:" in prompt and sum(
+                1 for line in open(os.environ["FAKE_LOG"], encoding="utf-8")
+                if '"prompt": "' in line and "질문:" in json.loads(line)["prompt"]) <= int(os.environ.get("FAKE_FAILS", "1")):
+            # a transient failure (FAKE_ERROR) for the first FAKE_FAILS question runs, then it answers
+            emit(type="error", error={"type": "provider.api", "message": os.environ.get("FAKE_ERROR", "Request timed out")})
+            sys.exit(1)
         elif MODE == "error-hang":  # says what went wrong and does not end
             emit(type="error", error={"type": "provider.api", "message": "upstream 504"})
             time.sleep(300)
