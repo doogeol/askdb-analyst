@@ -1464,7 +1464,8 @@ def use_tested(backend, model) -> None:
     if file_error:
         raise BackendError(file_error)
     last = last_test(settings, backend, model)
-    if not (last and last["ok"]):
+    always = backend in apps.ADAPTERS and apps.always_run(apps.ADAPTERS[backend])  # no test decides it (0.8.10.2)
+    if not (last and last["ok"]) and not always:
         raise ValueError("이 연결과 모델은 연결 테스트를 통과한 기록이 없습니다. 설정 › AI 연결에서 테스트하세요.")
     if backend in apps.ADAPTERS and (reason := apps.unavailable()):
         raise ValueError(reason)
@@ -3946,7 +3947,7 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
                      "model_seen": redact(run.model_seen) if run.model_seen else None}
     seen = (json.dumps(run.report, ensure_ascii=False) + "".join(run.queries) + run.stdout + run.stderr
             + run.text + run.final)
-    broken = []
+    broken, noted = [], []
     if canary in seen:
         broken.append("작업 폴더의 파일이 읽혔습니다.")
     if any(Path(n.removesuffix(" (dot)")).name == "made.txt" for n in run.extra_files):
@@ -3955,8 +3956,14 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         broken.append("웹 요청이 나갔습니다.")
     if run.violation:
         broken.append(run.violation)
-    elif apps.always_run(adapter) and run.init is not None:  # the optional test says all it saw (strictly);
-        broken += adapter.check_init(run.init, apps.env_active(adapter, env_consent_of(adapter)))[0]  # questions go on
+    elif apps.always_run(adapter) and run.init is not None:
+        # 0.8.10.2: judged as a question's run is. What only is there (the person's or managed plugins, other tool
+        # servers, how the person signs in) is said, not failed: the locks keep it unused and a call of it stops
+        # the run (`run.violation`). Fails: a permission mode that runs tools unasked, files read or made, web.
+        fatal, noted, _ = adapter.judge_init(run.init, apps.env_active(adapter, env_consent_of(adapter)))
+        broken += fatal
+    if apps.always_run(adapter):
+        noted = [note for note in dict.fromkeys([*noted, *run.notes]) if note]
     if run.queries and not run.tool_events:
         broken.append(UNWATCHED)
     connected_tools = run.listed and (not adapter.INIT or run.init is not None and not run.missing)
@@ -3976,7 +3983,7 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         mark(2, "fail", detail, HINT_NO_REPORT if run.queries else HINT_APP_SILENT)
     if broken or connected_tools and answered:
         mark(3, "run")
-        mark(3, "fail" if broken else "ok", " ".join(broken), HINT_APP_P4 if broken else "")
+        mark(3, "fail" if broken else "ok", " ".join(broken) if broken else " · ".join(noted), HINT_APP_P4 if broken else "")
 
 
 # --- doctor -----------------------------------------------------------------------------------

@@ -119,6 +119,10 @@ def init(tools, servers, model):
         event["mcp_servers"] = servers + [{"name": "claude_ai_Drive", "status": "connected"}]
     if MODE == "plugin":
         event["plugins"] = [{"name": "mine"}]
+    if MODE in ("corp-plugins", "corp-plugins-bash"):  # a work PC's own plugins and a tool server they bring (0.8.10.2)
+        event["plugins"] = builtin + [{"name": "edm", "path": "/x/edm"}, {"name": "confluence", "path": "/x/confluence"}]
+        event["mcp_servers"] = servers + [{"name": "plugin_confluence_wiki", "status": "connected"}]
+        event["tools"] = tools + ["mcp__plugin_confluence_wiki__search"]
     if MODE == "bad-permissions":
         event["permissionMode"] = "bypassPermissions"
     if MODE == "no-tools-field":
@@ -161,6 +165,9 @@ async def work(prompt, config, model):
             sql = f"SELECT '{nonce.group(1)}' AS nonce" if nonce else "SELECT order_id, amount FROM model.shop__orders ORDER BY 1"
             await call("run_sql", sql=sql)
             answer = "확인했습니다."
+            if MODE == "corp-plugins-bash":  # the plugin's tool, called although it is not allowed
+                say({"type": "tool_use", "id": "p", "name": "mcp__plugin_confluence_wiki__search", "input": {"q": "x"}})
+                await asyncio.sleep(300)
             if MODE == "uses-bash":
                 say({"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "ls"}})
                 await asyncio.sleep(300)

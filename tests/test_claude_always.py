@@ -319,8 +319,8 @@ def test_the_status_starts_no_background_test(claude, shop):
 # --- 13: what init shows besides askdb's tools -----------------------------------------------------------------
 
 @pytest.mark.parametrize("mode,seen", [
-    ("extra-tool", "추가 도구"), ("extra-server", "다른 도구 서버"), ("plugin", "플러그인"),
-    ("fake-builtin", "플러그인"), ("api-key-source", "인증 방식"), ("no-init", "도구 목록"),
+    ("extra-tool", "추가 도구"), ("extra-server", "다른 도구 서버"),
+    ("api-key-source", "인증 방식"), ("no-init", "도구 목록"),
     ("no-tools-field", "읽을 수 없는")])
 def test_what_init_shows_is_noted_not_refused(claude, shop, mode, seen):
     claude.mode(mode)

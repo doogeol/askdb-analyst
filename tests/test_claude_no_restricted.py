@@ -65,10 +65,10 @@ def test_a_hook_is_never_turned_off_and_is_said_in_the_basis(claude, shop, mode)
     assert "--settings" not in given(claude)[-1]
 
 
-def test_a_users_plugin_is_said_and_a_call_of_its_tool_stops_the_run(claude, shop):
+def test_a_users_plugin_is_ignored_and_a_call_of_its_tool_stops_the_run(claude, shop):
     claude.mode("plugin")
     answer = claude.ask(shop)
-    assert answer.text and "플러그인" in answer.compat
+    assert answer.text and "플러그인" not in (answer.compat or "")
     claude.mode("uses-bash")
     with pytest.raises(backends.BackendError) as caught:
         claude.ask(shop)

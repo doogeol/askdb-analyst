@@ -248,21 +248,18 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict, company_env: bool = False, plain: bool = False,
-               plugins_too: bool = True) -> tuple[list[str], list[str]]:
+def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tuple[list[str], list[str]]:
     """(what is there that may not be, what of askdb's is not there) of the announced run. With the company
     environment the person agreed to, a key from it is expected: what the run reports is recorded instead.
     `plain` (일반 대화): no tool may be there, askdb's own included; only askdb's server must be connected."""
     expected = () if plain else TOOLS
     picked = () if plain else ext_tools()  # the external tools picked for this question: may be there
     tools, servers, plugins = init.get("tools"), init.get("mcp_servers"), init.get("plugins")
-    if not (isinstance(tools, list) and all(isinstance(t, str) for t in tools) and isinstance(plugins, list)
+    if not (isinstance(tools, list) and all(isinstance(t, str) for t in tools)
             and isinstance(servers, list) and all(isinstance(s, dict) for s in servers)):
         return ["도구 목록을 읽을 수 없는 실행"], []
     found = [f"허용되지 않은 도구({t[:60]})" for t in tools if t not in expected and t not in picked and t not in HARMLESS]
     found += [f"다른 도구 서버({str(s.get('name'))[:60]})" for s in servers if s.get("name") != "askdb"]
-    if plugins_too:
-        found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
     if init.get("permissionMode") not in (None, "dontAsk"):
         found.append(f"다른 권한 방식({str(init['permissionMode'])[:40]})")
     if init.get("apiKeySource") not in OWN_SIGN_IN and not company_env:  # a key, not the person's sign-in, would pay for the run
@@ -296,8 +293,8 @@ def judge_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
     others = [str(s.get("name"))[:40] for s in servers if s.get("name") != "askdb"]
     if others:
         notes.append(f"다른 도구 서버가 보였지만 허용 목록 밖이라 쓰이지 않았습니다({', '.join(others[:5])})")
-    if isinstance(plugins, list) and (mine := [p for p in plugins if not built_in(p)]):
-        notes.append(f"본인 플러그인 {len(mine)}개가 함께 실렸습니다(도구는 허용 목록 밖)")
+    # Plugins (the person's, managed or any other) are not looked at at all (0.8.10.2): a tool one brings is outside
+    # the allow list, and a call of it stops the run as any other.
     if init.get("apiKeySource") not in (None, "none") and not company_env:  # also the person's own helper: said, not refused
         notes.append(f"인증 방식: {str(init['apiKeySource'])[:40]}")
     if mode == "default":

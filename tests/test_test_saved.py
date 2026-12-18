@@ -86,7 +86,7 @@ def test_no_background_check_before_consent(claude):  # noqa: F811
 def test_a_failing_app_check_only_warns(claude, tmp_path):  # noqa: F811
     backends.update_settings({"backend": claude.name, "proof_skip": False})
     claude.consent()
-    claude.mode("extra-tool")
+    claude.mode("uses-bash")  # 0.8.10.2: a tool only listed passes; one that is called fails the test
     restart()
     assert not backends._proving.get("running") and claude.runs() == []  # always-run: no background test
     assert not claude.prove()["ok"]  # the test button is strict and says what it saw

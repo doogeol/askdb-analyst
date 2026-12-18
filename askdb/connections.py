@@ -178,7 +178,8 @@ def complete(out: dict, id: str) -> bool:
         if id == direct.NAME:
             return not direct.problem(out[id])
         if id in apps.ADAPTERS:
-            return bool(out[id].get("consent")) and back.passed_before(out, id, out[id]["model"])
+            always = apps.always_run(apps.ADAPTERS[id])  # 0.8.10.2: no passed test needed to switch to it
+            return bool(out[id].get("consent")) and (always or back.passed_before(out, id, out[id]["model"]))
         if id != "opencode":
             return False
         proof = back.latest_proof(out, back.key_of(back.Choice(id, out[id]["model"], "saved"), out))

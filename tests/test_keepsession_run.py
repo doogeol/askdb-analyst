@@ -366,3 +366,15 @@ def test_opencode_session_not_found_falls_back(opencode, shop, tmp_path):
 
     asyncio.run(two())
     assert chat.session["reason"].startswith("이어가기 실패") and chat.entry() is None
+
+
+def test_a_work_pcs_plugins_do_not_stop_a_session_from_going_on(claude, shop):
+    """0.8.10.2: the plugins of a work PC and the tool server they bring are in every new run too: the resumed run
+    is taken (only built-in tools, which a new run never has, or a mode that runs tools unasked are refused)."""
+    claude.mode("corp-plugins")
+    ready(claude)
+    chat = Chat(shop, claude.choice())
+    chat.ask()
+    before = len(runs(claude))
+    assert chat.ask().text
+    assert [flags(c["argv"]) for c in runs(claude)[before:]] == [["--resume"]]

@@ -357,11 +357,14 @@ def test_a_changed_origin_or_name_set_asks_again_and_withdrawing_works(claude, m
         backends.set_env_consent(cli_claude.NAME, ["ANTHROPIC_BASE_URL"], ["https://other.example"])
 
 
-def test_without_the_environment_a_key_in_the_run_is_still_refused(claude, shop):  # noqa: F811
+def test_without_the_environment_a_key_in_the_run_is_said(claude, shop):  # noqa: F811
+    """0.8.10.2: the test judges as a question's run does: a key the run reports (set in the person's own settings:
+    askdb's own environment never passes one on) is said in the 근거, not failed."""
     claude.mode("api-key-source")
     backends.update_settings({"backend": claude.name})
     claude.consent()
-    assert not claude.prove()["ok"]
+    result = claude.prove()
+    assert result["ok"] and "인증 방식: ANTHROPIC_API_KEY" in result["steps"][3]["detail"]
 
 
 def test_codex_equivalent(codex, monkeypatch, shop):  # noqa: F811

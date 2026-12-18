@@ -516,11 +516,13 @@ class _Kept:
                 run.init_rejected = True
             if resumed and "init" in event and before is None and run.violation is None \
                     and apps.always_run(adapter) and adapter.NAME == "claude_code":
-                # always-run only notes what an announced run has beyond askdb's: a resumed session that has
-                # more than a new one would is not taken (§6.4)
+                # always-run only notes what an announced run has beyond askdb's: a resumed session is judged as a
+                # new run is (0.8.10.2): what is only there (a work PC's plugins and the tool servers they bring) is
+                # in a new run too; what would stop a new run (a mode that runs tools unasked) is not taken (§6.4)
                 company = apps.env_active(adapter, backends.env_consent_of(adapter))
-                # the person's own plugins are there in a new run too (their settings load since 0.8.10.1)
-                if adapter.check_init(event["init"], company, plain=self.plain, plugins_too=False)[0]:
+                tools = event["init"].get("tools") if isinstance(event["init"], dict) else None
+                built_in = [t for t in tools if t in adapter.BUILT_IN] if isinstance(tools, list) else []
+                if adapter.judge_init(event["init"], company, plain=self.plain)[0] or built_in:  # tools off in a new run
                     run.init_rejected = True
                     reject()
 

@@ -241,9 +241,6 @@ def test_the_built_in_plugins_of_2_1_345_pass():
 
 
 @pytest.mark.parametrize("change,word", [
-    ({"plugins": [{"name": "mine", "path": "/x", "source": "mine@market"}]}, "플러그인(mine)"),
-    ({"plugins": [{"name": "mine", "path": "builtin", "source": "other@builtin"}]}, "플러그인"),
-    ({"plugins": ["x"]}, "플러그인"),
     ({"apiKeySource": "ANTHROPIC_API_KEY"}, "API 키로 실행됨"),
     ({"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "Bash"]}, "Bash"),
 ])
@@ -335,8 +332,7 @@ def test_the_picker_works_before_any_test_or_consent(claude):
 
 
 @pytest.mark.parametrize("mode,step,word", [
-    ("signed-out-real", 1, "로그인"), ("rate-limit", 1, "사용 한도"), ("plugin", 3, "플러그인"),
-    ("fake-builtin", 3, "플러그인"), ("api-key-source", 3, "API 키")])
+    ("signed-out-real", 1, "로그인"), ("rate-limit", 1, "사용 한도")])
 def test_each_failure_names_its_step_and_reason(claude, mode, step, word):
     backends.update_settings({"backend": "claude_code"})
     claude.consent()
@@ -623,3 +619,22 @@ def test_the_picker_shows_while_signed_out_and_without_consent(claude):
 def test_a_helper_in_the_persons_own_settings_is_their_sign_in():
     """0.8.10.1: the person's user settings load (no --restricted); a key their apiKeyHelper gives is their own."""
     assert not any("API 키" in found for found in check(apiKeySource="apiKeyHelper")[0])
+
+
+@pytest.mark.parametrize("change", [{"plugins": [{"name": "mine", "path": "/x", "source": "mine@market"}]},
+                                    {"plugins": [{"name": "mine", "path": "builtin", "source": "other@builtin"}]},
+                                    {"plugins": ["x"]}])
+def test_plugins_are_not_looked_at(change):
+    """0.8.10.2: any plugin (the person's, managed, any other) is ignored; a call of its tool stops the run."""
+    assert check(**change) == ([], [])
+
+
+@pytest.mark.parametrize("mode,said", [("plugin", None), ("fake-builtin", None), ("api-key-source", "인증 방식")])
+def test_the_restriction_step_passes_and_says_only_what_matters(claude, mode, said):
+    backends.update_settings({"backend": "claude_code"})
+    claude.consent()
+    claude.mode(mode)
+    result = claude.prove()
+    assert result["ok"] and states(result)[3] == "ok", result["steps"]
+    detail = result["steps"][3]["detail"]
+    assert "플러그인" not in detail and (said is None or said in detail)

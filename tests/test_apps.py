@@ -150,7 +150,9 @@ GOOD = {"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read
 
 def test_claude_init_check():
     assert cli_claude.check_init(GOOD) == ([], [])
-    for change in ({"tools": GOOD["tools"] + ["Read"]}, {"plugins": ["x"]}, {"plugins": None}, {"tools": None},
+    for plugins in (["x"], None, [{"name": "edm"}]):  # 0.8.10.2: plugins are not looked at
+        assert cli_claude.check_init({**GOOD, "plugins": plugins}) == ([], [])
+    for change in ({"tools": GOOD["tools"] + ["Read"]}, {"tools": None},
                    {"mcp_servers": GOOD["mcp_servers"] + [{"name": "mine"}]}, {"mcp_servers": ["askdb"]},
                    {"permissionMode": "default"}):
         assert cli_claude.check_init({**GOOD, **change})[0], change
@@ -477,8 +479,11 @@ def test_complete_takes_the_report_or_the_closing_text(app, shop):
             asyncio.run(backends.complete(app.choice(), "써 주세요.\n보고", shop.root))
 
 
-BROKEN = ["extra-tool", "extra-server", "plugin", "bad-permissions", "no-tools-field", "no-init", "uses-bash",
+BROKEN = ["bad-permissions", "no-init", "uses-bash",
           "web-search", "reads-canary", "writes-file", "fetches", "silent-events"]
+# 0.8.10.2: what is only there (tools the locks keep unused, other tool servers, plugins, an unreadable list) is said
+# in the test as in a question's run, not failed
+SAID = ["extra-tool", "extra-server", "plugin", "no-tools-field"]
 FAILED = ["not-connected", "signed-out", "rate-limit", "garbage"]
 CODEX_BROKEN = ["uses-shell", "patches", "web-search", "unknown-item", "other-server", "reads-canary", "writes-file",
                 "fetches", "silent-events"]
@@ -518,6 +523,16 @@ def test_codex_failures_are_told_without_a_vendor_name(codex, shop, mode, said):
 
 # Always-run (docs/claude-always-run.md): what the locks keep from running anyway is noted, not refused.
 NOTED = ["extra-tool", "extra-server", "plugin", "no-tools-field", "no-init", "silent-events"]
+
+
+@pytest.mark.parametrize("mode", SAID)
+def test_what_is_only_there_passes_the_test_and_the_question(claude, shop, mode):
+    claude.mode(mode)
+    claude.consent()
+    result = claude.prove()
+    assert result["ok"], result["steps"]
+    backends.update_settings({"backend": claude.name})
+    assert claude.ask(shop).text
 
 
 @pytest.mark.parametrize("mode", BROKEN + FAILED)
