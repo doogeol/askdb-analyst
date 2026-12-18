@@ -194,20 +194,20 @@ def test_readme_is_short_and_renders_on_github() -> None:
 def documented_versions() -> set[str]:
     found = {askdb.__version__}
     for p in (ROOT / "docs").glob("release-notes-*.md"):
-        m = re.match(r"release-notes-(\d+\.\d+\.\d+)\.md$", p.name)
+        m = re.match(r"release-notes-(\d+\.\d+\.\d+(?:\.\d+)?)\.md$", p.name)
         if m:
             found.add(m.group(1))
     changelog = ROOT / "CHANGELOG.md"
     if changelog.exists():
         # every version the changelog names (headings, and the line about the early tags without notes)
-        found |= set(re.findall(r"(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])", changelog.read_text(encoding="utf-8")))
+        found |= set(re.findall(r"(?<![\d.])(0\.\d+\.\d+\.\d+|\d+\.\d+\.\d+)(?![\d.])", changelog.read_text(encoding="utf-8")))
     return found
 
 
 def test_readme_versions_are_current_or_documented() -> None:
     known = documented_versions()
     text = README.read_text(encoding="utf-8")
-    seen = set(re.findall(r"(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])", text))
+    seen = set(re.findall(r"(?<![\d.])(0\.\d+\.\d+\.\d+|\d+\.\d+\.\d+)(?![\d.])", text))
     # versions of other programs written next to their names are not askdb versions
     seen = {v for v in seen if not re.search(rf"(OpenCode|Claude Code|Codex|Python|glibc|CLI)\s*{re.escape(v)}", text)}
     assert seen <= known, f"README names versions that are neither {askdb.__version__} nor documented: {sorted(seen - known)}"

@@ -43,11 +43,11 @@ KINDS = ["새 기능", "개선", "수정", "보안", "주의"]
 MARKER = "{{ASSET_TABLE}}"
 FORBIDDEN_WORDS = ["회사"]
 
-VERSION = r"\d+\.\d+\.\d+"
+VERSION = r"\d+\.\d+\.\d+(?:\.\d+)?"  # 0.8.10.1: a patch of a release
 HEADER_RE = re.compile(rf"^# askdb ({VERSION}) 릴리즈 노트$")
 META_RE = re.compile(rf"^({VERSION}) · (\d{{4}}-\d{{2}}-\d{{2}}) · (\S.*)$")
-T_HEADER_RE = re.compile(r"^# askdb (<버전>|\d+\.\d+\.\d+) 릴리즈 노트$")
-T_META_RE = re.compile(r"^(<버전>|\d+\.\d+\.\d+) · (<날짜>|\d{4}-\d{2}-\d{2}) · (\S.*)$")
+T_HEADER_RE = re.compile(r"^# askdb (<버전>|\d+\.\d+\.\d+(?:\.\d+)?) 릴리즈 노트$")
+T_META_RE = re.compile(r"^(<버전>|\d+\.\d+\.\d+(?:\.\d+)?) · (<날짜>|\d{4}-\d{2}-\d{2}) · (\S.*)$")
 SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 NUMBERED_RE = re.compile(r"^(\d+)\.\s+\S")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)

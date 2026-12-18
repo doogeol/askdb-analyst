@@ -13,7 +13,7 @@ from askdb import apps, backends, claude_compat, cli_claude, cli_codex, osdep, w
 from test_apps import install, shop, YES  # noqa: F401  (`shop` is a fixture)
 
 LOCKS = ("--mcp-config", "--allowedTools", "--disallowedTools", "--permission-mode")
-OLD_FLAGS = "--restricted,--permission-prompts,--effort"
+OLD_FLAGS = "--disable-slash-commands,--permission-prompts,--effort"
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +69,7 @@ def test_an_old_version_without_flags_just_answers(claude, shop, monkeypatch):
         assert flag in answer.compat
     attempts = given(claude)
     assert len(attempts) == 4  # one refusal for each flag, then the run
-    assert "--restricted" in attempts[0]
+    assert "--disable-slash-commands" in attempts[0]
     final = reached(claude)
     assert len(final) == 1
     assert not any(flag in final[0] for flag in OLD_FLAGS.split(","))
@@ -88,7 +88,7 @@ def test_the_set_that_worked_is_remembered_per_version(claude, shop, monkeypatch
     from askdb import account
     file = account.folder() / "claude-compat.json"
     assert file.exists() and file.is_relative_to(tmp_path / "cfg")
-    assert "--restricted" in json.loads(file.read_text(encoding="utf-8"))[claude_compat.key_of(
+    assert "--disable-slash-commands" in json.loads(file.read_text(encoding="utf-8"))[claude_compat.key_of(
         str(claude.path), "1.0.3")]["drop"]
     # a new process reads it from the file
     claude_compat.forget()
@@ -100,7 +100,7 @@ def test_the_set_that_worked_is_remembered_per_version(claude, shop, monkeypatch
     before = len(claude.runs())
     claude.ask(shop, effort="high")
     runs = given(claude)[before:]
-    assert "--restricted" in runs[0] and len(runs) == 4
+    assert "--disable-slash-commands" in runs[0] and len(runs) == 4
 
 
 def test_the_full_set_is_not_written_down(claude, shop, tmp_path):
@@ -422,7 +422,7 @@ def test_a_cmd_launch_with_a_dangerous_argument_does_not_start(claude, shop, mon
 
 # --- 16: claude_compat -------------------------------------------------------------------------------------------
 
-ARGV = ["-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
+ARGV = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
         "--mcp-config", "/x/mcp.json", "--tools", "", "--disallowedTools", "Bash", "Edit", "--allowedTools",
         "mcp__askdb__run_sql", "mcp__askdb__report", "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]
@@ -443,9 +443,9 @@ def test_apply_without_a_state_changes_nothing():
 
 def test_apply_drops_optional_flags_with_their_values_and_keeps_the_locks():
     state = claude_compat.fresh()
-    state["drop"] = ["--restricted", "--permission-prompts", "--effort", "--tools"]
+    state["drop"] = ["--disable-slash-commands", "--permission-prompts", "--effort", "--tools"]
     out = claude_compat.apply(ARGV, state)
-    for gone in ("--restricted", "--permission-prompts", "none", "--effort", "high", "--tools"):
+    for gone in ("--disable-slash-commands", "--permission-prompts", "none", "--effort", "high", "--tools"):
         assert gone not in out
     assert "opus" in out and out.count("") == 0
     for lock in LOCKS:
@@ -475,8 +475,8 @@ def test_apply_other_spelling_permission_and_output():
 
 
 @pytest.mark.parametrize("text,flag", [
-    ("error: unknown option '--restricted'", "--restricted"),
-    ("error: unknown option '--restricted'\n(Did you mean --resume?)", "--restricted"),
+    ("error: unknown option '--disable-slash-commands'", "--disable-slash-commands"),
+    ("error: unknown option '--disable-slash-commands'\n(Did you mean --resume?)", "--disable-slash-commands"),
     ("error: unexpected argument '--effort' found", "--effort"),
     ("error: unrecognized arguments: --permission-prompts none", "--permission-prompts"),
     ("Error: Unknown argument: disable-slash-commands\nUnknown argument: --disable-slash-commands", None),
@@ -530,9 +530,9 @@ def test_usage_error_needs_no_event_and_a_failure():
 
 def test_the_note_says_what_changed_and_none_for_the_full_set():
     assert claude_compat.note(claude_compat.fresh()) is None
-    state, _ = claude_compat.step(claude_compat.fresh(), ARGV, "error: unknown option '--restricted'")
+    state, _ = claude_compat.step(claude_compat.fresh(), ARGV, "error: unknown option '--disable-slash-commands'")
     note = claude_compat.note(state, "1.0.3")
-    assert "호환 모드" in note and "--restricted" in note and "1.0.3" in note
+    assert "호환 모드" in note and "--disable-slash-commands" in note and "1.0.3" in note
 
 
 def test_real_line_skips_noise_and_prefers_the_error_event():
@@ -549,7 +549,7 @@ def test_real_line_skips_noise_and_prefers_the_error_event():
 def test_the_memory_refuses_a_state_with_a_dropped_lock(tmp_path):
     from askdb import account
     good = claude_compat.fresh()
-    good["drop"] = ["--restricted"]
+    good["drop"] = ["--disable-slash-commands"]
     bad = claude_compat.fresh()
     bad["drop"] = ["--disallowedTools"]
     folder = account.folder()
@@ -557,14 +557,14 @@ def test_the_memory_refuses_a_state_with_a_dropped_lock(tmp_path):
     (folder / "claude-compat.json").write_text(json.dumps(
         {claude_compat.key_of("/a", "1"): good, claude_compat.key_of("/b", "1"): bad, "x": 5}), encoding="utf-8")
     claude_compat.forget()
-    assert claude_compat.remembered("/a", "1")["drop"] == ["--restricted"]
+    assert claude_compat.remembered("/a", "1")["drop"] == ["--disable-slash-commands"]
     assert claude_compat.remembered("/b", "1") is None
     (folder / "claude-compat.json").write_text("{not json", encoding="utf-8")
     claude_compat.forget()
     assert claude_compat.remembered("/a", "1") is None
     claude_compat.remember("/a", "1", good)  # a broken file is simply written over
     claude_compat.forget()
-    assert claude_compat.remembered("/a", "1")["drop"] == ["--restricted"]
+    assert claude_compat.remembered("/a", "1")["drop"] == ["--disable-slash-commands"]
     claude_compat.remember("/a", "1", None)
     claude_compat.forget()
     assert claude_compat.remembered("/a", "1") is None

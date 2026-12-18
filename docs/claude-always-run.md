@@ -54,12 +54,12 @@
 |---|---|
 | 알아보기 | 종료 코드가 0이 아니고 이벤트가 하나도 없으며 stderr/stdout에 "unknown option", "unexpected argument", "is invalid. Allowed choices", "Usage:" 등이 있으면 옵션 거절로 봄 (`claude_compat.usage_error`) |
 | 이름이 나온 옵션 | 그 옵션만 뺌. 값이 거절된 `--permission-mode dontAsk` 는 `default` 로 바꿈 |
-| 이름이 없는 거절 | 아래 순서로 하나씩 뺌: `--permission-prompts`, `--restricted`, `--disable-slash-commands`, `--effort`, `--no-session-persistence`, `--include-partial-messages`, `--verbose`, `--strict-mcp-config`, `--tools`, `--model` |
+| 이름이 없는 거절 | 아래 순서로 하나씩 뺌: `--permission-prompts`, `--disable-slash-commands`, `--effort`, `--no-session-persistence`, `--include-partial-messages`, `--verbose`, `--strict-mcp-config`, `--tools`, `--model` |
 | 잠금 | `--mcp-config`, `--allowedTools`, `--disallowedTools`, `--permission-mode` 는 빼지 않음. `--allowedTools`/`--disallowedTools` 가 거절되면 `--allowed-tools`/`--disallowed-tools` 로 다시. 그것도 거절되면 실행하지 않고 "잠금 없이는 실행하지 않습니다. 해결: 터미널에서 `claude update`" + 원문 |
 | 출력 형식 | 이벤트를 하나도 못 읽고 글만 나오면 `stream-json` → `json` → `text`. 실시간 감시가 없는 `json`·`text`는 `--tools ""`와 dontAsk가 둘 다 살아 있을 때만 (`claude_compat.protection`) |
 | 한 번 더 | 자기 이유(로그인·한도·네트워크) 없이 실패하고 아무 일도 안 한 실행은 호환 세트(선택 옵션 대부분 제외)로 한 번만 다시 |
 | 기억 | 성공한 조합을 `<설정 폴더>/claude-compat.json` 에 실행 파일 경로+버전별로 저장. 다음 질문은 바로 그 조합으로 시작. 버전이 바뀌면 전체 세트부터 다시 |
-| 보이는 곳 | 답의 근거 칸: `호환 모드: 이 Claude Code(1.0.3)가 받지 않는 옵션을 조정해 실행했습니다(--restricted, …). 읽기 전용 잠금…은 그대로입니다.` 감시가 기록한 내용(추가 도구가 보였음 등)도 같은 줄에 |
+| 보이는 곳 | 답의 근거 칸: `호환 모드: 이 Claude Code(1.0.3)가 받지 않는 옵션을 조정해 실행했습니다(--effort, …). 읽기 전용 잠금…은 그대로입니다.` 감시가 기록한 내용(추가 도구가 보였음 등)도 같은 줄에 |
 
 ## 그대로 지키는 안전 장치 (always-run에서도)
 
@@ -84,3 +84,8 @@
 
 - 흉내 낸 Claude Code(`tests/fakes/fake_claude.py`)로 확인: 옵션이 없는 옛 버전, 새 이벤트·필드, stderr 잡음, 0이 아닌 종료 코드와 정상 결과, 스트림 실패, 로그인 필요, 사용 한도, 네트워크 오류, 옵션 거절과 버전별 기억, 잠금 옵션 거절 시 실행 거부, 호환 모드에서도 금지 도구 호출 시 중단, 사전 확인이 실행을 막지 않음, 공백·한글이 있는 `.cmd` 경로(순수 함수 시험), 실제 브라우저에서 첫 질문이 바로 답함.
 - **진짜 Claude Code로 Windows에서 확인하지 않았습니다.** 특히 `cmd.exe /d /s /c call` 경로, 실제 오래된·새 버전의 거절 문구, 회사 프록시·인증서 환경, 관리자 설정 카드는 업무 PC에서 확인이 필요합니다.
+
+
+## 0.8.10.1: `--restricted` 없음
+
+`--restricted` 는 본인 설정 파일(사용자·프로젝트·로컬)을 무시하게 해서, 그 안에 있는 로그인(apiKeyHelper 등)이 빠져 업무 PC에서 '로그인되어 있지 않습니다'가 났습니다. 0.8.10.1부터 붙이지 않고, askdb 자신의 설정 층이나 읽을 설정 고르기도 넣지 않습니다(Claude Code를 있는 그대로 실행, 조직 보안 설정 우회 없음). 본인·관리자 설정의 훅과 플러그인은 그대로 돌며, 훅 이벤트가 보이면 근거 칸에 적습니다. 내장 도구 끔·금지 목록(새 이름 PowerShell 등 포함)·`--strict-mcp-config`·askdb 도구만 허용·dontAsk·슬래시 명령 끔·허용 밖 도구 호출 시 중지는 그대로입니다. 본인 설정의 apiKeyHelper 키는 본인 로그인으로 봅니다.

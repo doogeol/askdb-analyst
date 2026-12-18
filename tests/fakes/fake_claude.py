@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 MODE = os.environ.get("FAKE_MODE", "ok")
-FLAGS = ("--print --output-format --verbose --restricted --strict-mcp-config --mcp-config --tools --disallowedTools "
+FLAGS = ("--print --output-format --verbose --strict-mcp-config --mcp-config --tools --disallowedTools "
          "--allowedTools --permission-mode --permission-prompts --disable-slash-commands --no-session-persistence "
          "--model --effort")
 TOOLS = ["mcp__askdb__run_sql", "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many",
@@ -109,6 +109,8 @@ def init(tools, servers, model):
         event["tools"] = tools + ["Bash"]
     if MODE == "api-key-source":
         event["apiKeySource"] = "ANTHROPIC_API_KEY"
+    if MODE == "helper-login":  # a sign-in kept in the person's own settings (apiKeyHelper)
+        event["apiKeySource"] = "apiKeyHelper"
     if MODE == "fake-builtin":
         event["plugins"] = builtin + [{"name": "mine", "path": "builtin", "source": "mine@marketplace"}]
     if MODE == "extra-tool":
@@ -228,7 +230,7 @@ def main(argv):
     elif argv == ["--help"]:
         print("Usage: claude [options]\n" + "\n".join(
             f"  {flag} <x>  text" for flag in FLAGS.split() + ([] if MODE == "no-resume-help" else ["--session-id", "--resume"])
-            if flag != "--model" and not (MODE == "old-help" and flag == "--restricted"))
+            if flag != "--model" and not (MODE == "old-help" and flag == "--disable-slash-commands"))
             + "\n  --model <model>   Model for the current session. Use an\n      alias for the latest model (e.g.\n"
               "      'fable', 'opus', or 'sonnet') or a\n      model's full name.\n  -n, --name <name>  x")
     elif argv == ["auth", "status"]:
@@ -254,6 +256,11 @@ def main(argv):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text}, ensure_ascii=False))
     elif MODE == "stream-broken":
         print("일반 답입니다." if prompt.startswith("[일반 대화]") else "확인했습니다.")
+    elif MODE == "helper-login" and "--restricted" in argv:  # the work PC: --restricted ignores the user settings
+        init([], [{"name": "askdb", "status": "connected"}], None)
+        say({"type": "text", "text": "Invalid API key · Please run /login"}, error="authentication_failed")
+        emit(type="result", subtype="success", is_error=True, result="Invalid API key · Please run /login")
+        sys.exit(1)
     elif MODE == "signed-out":
         say({"type": "text", "text": "Invalid API key · Please run /login"}, error="authentication_failed")
         result("Invalid API key · Please run /login", ok=False)
@@ -289,6 +296,13 @@ def main(argv):
             config = json.load(file)
         model = argv[argv.index("--model") + 1] if "--model" in argv else None
         time.sleep(float(os.environ.get("FAKE_DELAY") or 0))
+        if MODE in ("user-hook", "managed-hook"):  # a SessionStart hook: the person's runs unless the layer turns hooks off
+            layer = {}
+            if "--settings" in argv:
+                with open(argv[argv.index("--settings") + 1], encoding="utf-8") as file:
+                    layer = json.load(file)
+            if MODE == "managed-hook" or not layer.get("disableAllHooks"):
+                emit(type="system", subtype="hook_response", hook_name="SessionStart:startup", output="", exit_code=0)
         if MODE == "new-events":
             emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "resetsAt": 1})
             emit(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}})

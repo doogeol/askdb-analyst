@@ -39,7 +39,7 @@ offer the existing 직접 연결 with a Gemini API key or a Vertex endpoint inst
 | MCP for one run | `--mcp-config <file-or-json>` + `--strict-mcp-config` ("Only use MCP servers from --mcp-config, ignoring all other MCP configurations") [help]. With `-p` it waits for the servers up to `MCP_TIMEOUT` (30 s) before the first turn (v2.1.221+) [doc]. Nothing is written to the user's files. |
 | No built-in tools | `--tools ""` = none [help]. "The flag doesn't affect MCP tools" [doc]. `EndConversation` may remain while MCP tools exist [doc] (harmless; whitelist it). `--disallowedTools` with a bare name "removes the matching tools from Claude's context" [doc] (belt and braces). |
 | Permissions | `--permission-mode dontAsk` denies every call that would prompt; `--permission-prompts none` (v2.1.259+) [doc]. `--allowedTools "mcp__askdb__run_sql" "mcp__askdb__report"` lets only those run without a prompt. |
-| Isolation, login kept | `--restricted` (v2.1.248+): removes command/code tools and WebFetch, "ignores user, project and local settings files (managed settings and --settings still apply)" [help]. `--safe-mode`: disables CLAUDE.md, skills, plugins, hooks, MCP servers, custom commands/agents; "Auth, model selection, built-in tools ... work normally" [help]. Whether `--safe-mode` also drops a server given by `--mcp-config` is **[unconfirmed]**. `--disable-slash-commands`, `--no-session-persistence` [help]. Env: `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` [doc]. |
+| Isolation, login kept | (0.8.10.1: not used: it drops a login kept in user settings, seen on a work PC) `--restricted` (v2.1.248+): removes command/code tools and WebFetch, "ignores user, project and local settings files (managed settings and --settings still apply)" [help]. `--safe-mode`: disables CLAUDE.md, skills, plugins, hooks, MCP servers, custom commands/agents; "Auth, model selection, built-in tools ... work normally" [help]. Whether `--safe-mode` also drops a server given by `--mcp-config` is **[unconfirmed]**. `--disable-slash-commands`, `--no-session-persistence` [help]. Env: `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` [doc]. |
 | Isolation, login lost | `--bare` is the cleanest, but "Anthropic auth is strictly ANTHROPIC_API_KEY or apiKeyHelper via --settings (OAuth and keychain are never read)" [help]. `CLAUDE_CONFIG_DIR` moves the credentials too [doc]. Neither can be the default. |
 | Not controllable by askdb | Managed (organisation) settings, managed hooks and mods always apply [doc]. claude.ai connectors may load with a claude.ai login [doc]; whether `--strict-mcp-config` removes them is **[unconfirmed]** (the init check catches it). |
 | Model / effort | `--model <alias or full name>`, `--effort low|medium|high|xhigh|max` [help]. No documented "list models" command for scripts **[unconfirmed]**: free text plus aliases. |
@@ -57,7 +57,7 @@ https://code.claude.com/docs/en/setup , https://code.claude.com/docs/en/env-vars
 ```
 claude -p
   --output-format stream-json --verbose
-  --restricted --strict-mcp-config --mcp-config <run>/mcp.json
+  --strict-mcp-config --mcp-config <run>/mcp.json   (0.8.10.1: no --restricted; no settings layer of askdb's: the program runs as it is)
   --tools "" --disallowedTools Bash Edit Write Read WebFetch WebSearch Agent Skill NotebookEdit
   --allowedTools mcp__askdb__run_sql mcp__askdb__report
   --permission-mode dontAsk --permission-prompts none
@@ -69,8 +69,8 @@ env += CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1,
 ```
 
 No JSON and no user text on the command line: the MCP config is a file (0600, in the 0700 run folder).
-Open points: whether `--restricted` and `--tools ""` combine without complaint; whether `--safe-mode` can be
-added; whether a user whose login is an `apiKeyHelper` in user settings loses it under `--restricted`.
+Open points: whether `--safe-mode` can be added. Settled (0.8.10.1): a login that is an `apiKeyHelper` in user settings is lost under
+`--restricted` (a work PC said signed in, the run said not logged in), so `--restricted` is not used.
 
 ### 1.3 Verification: better than OpenCode's
 
@@ -358,7 +358,7 @@ Rules:
   beside it (the npm packages ship a native binary); otherwise say: "실행 파일(.exe) 경로를
   ASKDB_CODEX_BIN 에 지정하세요." Reason: Codex needs TOML on the command line and cmd.exe would mangle it.
 - A CLI installed only inside WSL is not visible to askdb on Windows: stated in the help text, not worked around.
-- Version gate by tuple: Claude Code >= 2.1.259 (`--permission-prompts`; `--restricted` needs 2.1.248).
+- Version gate by tuple: Claude Code >= 2.1.259 (`--permission-prompts`).
   Codex: the lowest version on which the live checks passed.
 - Both CLIs update themselves often. The proof key changes with the binary, so the test must be repeated;
   see owner question 3.
@@ -376,7 +376,7 @@ Rules:
 | Risk | Control |
 |---|---|
 | Model uses shell, files or web | Tools removed by flags; Claude: tool list checked on every run; both: behaviour proof (canary, `made.txt`, local URL) and per-run watch; violation withdraws the proof |
-| The user's own MCP servers, plugins, hooks, memory files | `--strict-mcp-config` + `--restricted` (Claude); `--ignore-user-config`, `--ignore-rules`, feature switches (Codex); empty work folder outside any project |
+| The user's own MCP servers, plugins, hooks, memory files | `--strict-mcp-config`, `--tools ""`, env switches for memory files; hooks and plugins of the person's or managed settings are not turned off, a hook event is said in the basis (Claude; `--restricted` dropped in 0.8.10.1); `--ignore-user-config`, `--ignore-rules`, feature switches (Codex); empty work folder outside any project |
 | Organisation-managed settings add tools or servers | Cannot be switched off (and should not be); seen by the init check / watch; the test fails with a clear reason |
 | Secrets | askdb reads no credential file, stores no token, puts no secret on a command line; doctor output redacted as today |
 | User text on the command line | Prompt on stdin only; config in files |
@@ -437,8 +437,8 @@ shapes. `FAKE_MODE` picks the behaviour; `FAKE_LOG` records every call.
    exact MCP tool names; whether `EndConversation` appears.
 3. Claude: with a user who has CLAUDE.md, auto memory, hooks, plugins, user MCP servers and claude.ai
    connectors, that none of them is active in the run. Same with managed settings present, if obtainable.
-4. Claude: `--restricted` versus a login that lives in user settings (`apiKeyHelper`); whether `--safe-mode`
-   keeps `--mcp-config`.
+4. Claude: settled in 0.8.10.1: `--restricted` loses a login that lives in user settings (`apiKeyHelper`), so it is not used.
+   Open: whether `--safe-mode` keeps `--mcp-config`.
 5. Codex: which tools remain with the features off (try `codex debug prompt-input`); whether `apply_patch`
    exists and is refused; `--ignore-user-config` keeps the login; `-c mcp_servers...` parses on each OS;
    `project_doc_max_bytes=0`; JSONL field names.

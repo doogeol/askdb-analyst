@@ -118,10 +118,11 @@ def states(result):
 def test_claude_arguments(tmp_path):
     argv, files, env = cli_claude.plan(tmp_path, ["py", "-m", "askdb"], "opus", "high")
     assert argv == [
-        "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
+        "-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
         "--mcp-config", str(tmp_path / "mcp.json"), "--tools", "", "--disallowedTools", "Bash", "Edit", "Write",
         "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "Glob", "Grep", "LS", "MultiEdit", "Task",
-        "TodoWrite", "BashOutput", "KillShell", "NotebookRead", "--allowedTools", "mcp__askdb__run_sql",
+        "TodoWrite", "BashOutput", "KillShell", "NotebookRead", "PowerShell", "LSP", "Monitor", "ListMcpResourcesTool",
+        "ReadMcpResourceTool", "--allowedTools", "mcp__askdb__run_sql",
         "mcp__askdb__report", "mcp__askdb__read_web", "mcp__askdb__read_many", "mcp__askdb__find_pages",
         "mcp__askdb__site_search", "mcp__askdb__sitemap", "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--disable-slash-commands", "--no-session-persistence", "--model", "opus", "--effort", "high"]

@@ -245,7 +245,6 @@ def test_the_built_in_plugins_of_2_1_345_pass():
     ({"plugins": [{"name": "mine", "path": "builtin", "source": "other@builtin"}]}, "플러그인"),
     ({"plugins": ["x"]}, "플러그인"),
     ({"apiKeySource": "ANTHROPIC_API_KEY"}, "API 키로 실행됨"),
-    ({"apiKeySource": "apiKeyHelper"}, "API 키로 실행됨"),
     ({"tools": ["mcp__askdb__run_sql", "mcp__askdb__report", "Bash"]}, "Bash"),
 ])
 def test_what_is_still_refused(change, word):
@@ -619,3 +618,8 @@ def test_the_picker_shows_while_signed_out_and_without_consent(claude):
     assert entry["login"] == "none" and entry["reason"] == apps.NO_CONSENT and not entry["consented"]
     assert entry["consent_text"]  # always-run: consent can be given whatever the probe says
     assert claude.runs() == []
+
+
+def test_a_helper_in_the_persons_own_settings_is_their_sign_in():
+    """0.8.10.1: the person's user settings load (no --restricted); a key their apiKeyHelper gives is their own."""
+    assert not any("API 키" in found for found in check(apiKeySource="apiKeyHelper")[0])

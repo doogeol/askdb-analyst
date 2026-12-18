@@ -24,7 +24,7 @@ COMMAND = "claude"
 PRODUCT, VENDOR = "Claude Code", "Anthropic"
 DEFAULT_ORIGIN = "https://api.anthropic.com"
 VERSION_MARK = "Claude Code"  # `--version` says "2.1.345 (Claude Code)"; the desktop app does not
-MIN_VERSION = (2, 1, 259)  # `--permission-prompts`; `--restricted` needs 2.1.248
+MIN_VERSION = (2, 1, 259)  # `--permission-prompts`
 MIN_MAJOR = MIN_VERSION[0]
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 INIT = True  # the run announces its tools
@@ -50,7 +50,7 @@ BANNED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
 BANNED_PATTERN = re.compile(r"(ANTHROPIC|CLAUDE_CODE)_\w*(API_KEY|AUTH_TOKEN|ACCESS_TOKEN|IDENTITY_TOKEN|OAUTH_TOKEN|"
                             r"REFRESH_TOKEN|SECRET|BASE_URL|UNIX_SOCKET|CUSTOM_HEADERS|FILE_DESCRIPTOR|OAUTH_URL)\w*"
                             r"|CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY|ANTHROPIC_AWS|GATEWAY|MANTLE)\w*")
-REQUIRED_FLAGS = ("--output-format", "--verbose", "--restricted", "--strict-mcp-config", "--mcp-config", "--tools",
+REQUIRED_FLAGS = ("--output-format", "--verbose", "--strict-mcp-config", "--mcp-config", "--tools",
                   "--disallowedTools", "--allowedTools", "--permission-mode", "--permission-prompts",
                   "--disable-slash-commands", "--no-session-persistence", "--model", "--effort")
 REQUIRED_FEATURES: tuple = ()
@@ -59,10 +59,14 @@ REQUIRED_FEATURES: tuple = ()
 KEEP_FLAGS = ("--session-id", "--resume")
 SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 BUILT_IN = ("Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch", "Agent", "Skill", "NotebookEdit", "Glob", "Grep",
-            "LS", "MultiEdit", "Task", "TodoWrite", "BashOutput", "KillShell", "NotebookRead")
+            "LS", "MultiEdit", "Task", "TodoWrite", "BashOutput", "KillShell", "NotebookRead",
+            # 0.8.10.1: the person's allow rules load now; names of newer builds (Windows shell and others) are denied too
+            "PowerShell", "LSP", "Monitor", "ListMcpResourcesTool", "ReadMcpResourceTool")
 ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
        "DISABLE_AUTOUPDATER": "1"}
+# Where the run's key came from that is the person's own sign-in: their login, or a helper in their own settings.
+OWN_SIGN_IN = (None, "none", "apiKeyHelper", "/login managed key")
 LOGIN_HINT = "터미널에서 claude 를 실행해 로그인하세요."
 INSTALL = {"windows": "irm https://claude.ai/install.ps1 | iex",
            "unix": "curl -fsSL https://claude.ai/install.sh | bash"}
@@ -134,8 +138,12 @@ def plan(run_dir: Path, mcp_command: list[str], model: str | None, effort: str |
         keep = [{"start": "--session-id", "resume": "--resume"}[how], ident]
     # 일반 대화: nothing is allowed at all (no --allowedTools); every built-in tool stays off and disallowed.
     allowed = [] if PLAIN_FLAG in mcp_command else ["--allowedTools", *TOOLS, *ext_tools()]
+    # No `--restricted` (0.8.10.1): it makes the program ignore the person's own settings files, and a sign-in kept
+    # there (apiKeyHelper, a work login) then fails as "not logged in". The program runs as it is: their user and
+    # managed settings load as the program decides (hooks and plugins included, never turned off by askdb; a hook that
+    # runs is said in the 근거). The locks below and the watch of the run keep it to askdb's tools.
     argv = ["-p", "--output-format", "stream-json", "--verbose",
-            "--restricted", "--strict-mcp-config", "--mcp-config", str(config),
+            "--strict-mcp-config", "--mcp-config", str(config),
             "--tools", "", "--disallowedTools", *BUILT_IN, *allowed,
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--disable-slash-commands", *keep,
@@ -206,6 +214,9 @@ def parse_event(line: str) -> dict | None:
                     **({"session": session} if isinstance(session, str) else {})}
         if sub == "compact_boundary":
             return {"compacted": True}
+        if isinstance(sub, str) and sub.startswith("hook"):  # a hook of the person's or the managed settings ran
+            name = event.get("hook_name") or event.get("hook_event") or event.get("name") or sub
+            return {"hook": str(name)[:80]}
         if sub == "api_retry" and isinstance(event.get("error"), str):
             return {"retry": event["error"][:200]}
         return None
@@ -237,7 +248,8 @@ def parse_event(line: str) -> dict | None:
     return None
 
 
-def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tuple[list[str], list[str]]:
+def check_init(init: dict, company_env: bool = False, plain: bool = False,
+               plugins_too: bool = True) -> tuple[list[str], list[str]]:
     """(what is there that may not be, what of askdb's is not there) of the announced run. With the company
     environment the person agreed to, a key from it is expected: what the run reports is recorded instead.
     `plain` (일반 대화): no tool may be there, askdb's own included; only askdb's server must be connected."""
@@ -249,10 +261,11 @@ def check_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
         return ["도구 목록을 읽을 수 없는 실행"], []
     found = [f"허용되지 않은 도구({t[:60]})" for t in tools if t not in expected and t not in picked and t not in HARMLESS]
     found += [f"다른 도구 서버({str(s.get('name'))[:60]})" for s in servers if s.get("name") != "askdb"]
-    found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
+    if plugins_too:
+        found += [f"플러그인({str(p.get('name') if isinstance(p, dict) else p)[:60]})" for p in plugins if not built_in(p)]
     if init.get("permissionMode") not in (None, "dontAsk"):
         found.append(f"다른 권한 방식({str(init['permissionMode'])[:40]})")
-    if init.get("apiKeySource") not in (None, "none") and not company_env:  # a key, not the person's sign-in, would pay for the run
+    if init.get("apiKeySource") not in OWN_SIGN_IN and not company_env:  # a key, not the person's sign-in, would pay for the run
         found.append(f"API 키로 실행됨({str(init['apiKeySource'])[:40]})")
     connected = any(s.get("name") == "askdb" and s.get("status") == "connected" for s in servers)
     missing = [] if connected else ["askdb"]
@@ -285,7 +298,7 @@ def judge_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
         notes.append(f"다른 도구 서버가 보였지만 허용 목록 밖이라 쓰이지 않았습니다({', '.join(others[:5])})")
     if isinstance(plugins, list) and (mine := [p for p in plugins if not built_in(p)]):
         notes.append(f"본인 플러그인 {len(mine)}개가 함께 실렸습니다(도구는 허용 목록 밖)")
-    if init.get("apiKeySource") not in (None, "none") and not company_env:
+    if init.get("apiKeySource") not in (None, "none") and not company_env:  # also the person's own helper: said, not refused
         notes.append(f"인증 방식: {str(init['apiKeySource'])[:40]}")
     if mode == "default":
         notes.append("권한 방식 default(-p 실행에서는 허용 목록 밖 도구가 거절됨)")

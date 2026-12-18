@@ -2774,6 +2774,10 @@ class OneShotSession(Session):
                 self.missing = bool(run.missing)
                 if extra:
                     forbid(extra[0])
+            if "hook" in event:  # askdb never turns hooks off (the program runs as it is): one that ran is said
+                note = f"실행 중 훅이 돌았습니다({event['hook']}): 본인 또는 관리자 설정의 훅입니다"
+                if note not in run.notes:
+                    run.notes.append(note)
             for name in event.get("tools", ()):
                 if adapter.TOOL.match(name) and not self.plain:
                     run.tool_events += 1

@@ -519,7 +519,8 @@ class _Kept:
                 # always-run only notes what an announced run has beyond askdb's: a resumed session that has
                 # more than a new one would is not taken (§6.4)
                 company = apps.env_active(adapter, backends.env_consent_of(adapter))
-                if adapter.check_init(event["init"], company, plain=self.plain)[0]:
+                # the person's own plugins are there in a new run too (their settings load since 0.8.10.1)
+                if adapter.check_init(event["init"], company, plain=self.plain, plugins_too=False)[0]:
                     run.init_rejected = True
                     reject()
 

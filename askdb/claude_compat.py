@@ -24,7 +24,7 @@ import threading
 
 # Optional arguments, dropped one at a time in this order when a run is refused for its arguments and
 # the refusal does not name one of them. Each is a nicety or a second layer: the locks below stay.
-OPTIONAL = ("--permission-prompts", "--restricted", "--disable-slash-commands", "--effort",
+OPTIONAL = ("--permission-prompts", "--disable-slash-commands", "--effort",
             "--no-session-persistence", "--include-partial-messages", "--verbose", "--strict-mcp-config",
             "--tools", "--model")
 # Dropped only when the refusal names them: with `--tools ""` the built-in tools are off, with `--strict-mcp-config`
