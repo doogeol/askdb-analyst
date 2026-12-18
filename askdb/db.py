@@ -59,11 +59,22 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
         statements = duckdb.extract_statements(sql)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise QueryError("읽기 전용입니다: SELECT 문 하나만 실행할 수 있습니다.")
-        try:
-            con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
-        except duckdb.IOException:  # on Windows: a sync is swapping the file right now
-            time.sleep(0.2)
-            con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
+        con = None
+        for wait in (0.0, 0.1, 0.2, 0.4, 0.8, 1.5):
+            time.sleep(wait)
+            try:
+                con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)
+                break
+            except duckdb.IOException:  # on Windows: a sync is swapping the file right now
+                last = "io"
+            except duckdb.ConnectionException as exc:
+                # another connection of this process to the same file, opened with another configuration (an
+                # index job, a writer), is open for a moment: asked again (seen on the Linux build, 0.8.10.4)
+                if "different configuration" not in str(exc):
+                    raise
+                last = "config"
+        if con is None:
+            con = duckdb.connect(str(warehouse), read_only=True, config=LOCKED)  # the last try says why
         timer = threading.Timer(timeout, con.interrupt) if timeout else None
         try:
             try:
