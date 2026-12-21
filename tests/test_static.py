@@ -217,6 +217,8 @@ def test_the_wiki_editor_has_no_editable_markup():
         # (wikimd.js, which has no page to put anything into); it is never inserted
         looked = text.replace('isSheet(text, data.getData("text/html"))', "")
         looked = looked.replace('htmlToMarkdown(data.getData("text/html"), text)', "")
+        if name == "wikitable.js":
+            looked = looked.replace('mergedGrid(e.clipboardData.getData("text/html"), text)', "")
         if name == "wikimd.js":
             assert "document" not in text and "createElement" not in text
         assert 'getData("text/html")' not in looked and "getData('text/html')" not in looked, name

@@ -370,3 +370,22 @@ const at = (key, row, col, start = 0, end = start, more = {}) =>
     up, down = {"leave": "up", "caret": "end"}, {"leave": "down", "caret": "start"}
     assert found[4:8] == [up, down, up, down]
     assert found[8:] == [None] * 5
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_merged_spreadsheet_paste_keeps_column_positions_and_ordinary_blanks(tmp_path):
+    html = ('<html xmlns:x="urn:schemas-microsoft-com:office:excel"><table>'
+            '<tr><td rowspan=2>부서</td><td colspan="2">상반기</td><td rowspan="2">비고</td></tr>'
+            '<tr><td>1월</td><td>2월</td></tr><tr><td rowspan=2>기획</td><td>0</td><td>20</td><td></td></tr>'
+            '<tr><td>11</td><td>21</td><td>진행|중</td></tr><tr><td></td><td>12</td><td></td><td>완료</td></tr>'
+            '</table></html>')
+    plain = "부서\t상반기\t\t비고\r\n\t1월\t2월\t\r\n기획\t0\t20\t\r\n\t11\t21\t진행|중\r\n\t12\t\t완료\r\n"
+    found = run_script(tmp_path, {"wikimd.js": "htmlToMarkdown"}, f"""
+const html = {json.dumps(html)}, text = {json.dumps(plain)};
+const run = (s) => htmlToMarkdown(s, text);
+(globalThis.print || console.log)(JSON.stringify([run(html), run(html.replace('rowspan=2', 'rowspan=99999999')),
+  run(html.replace('11', '99')), run(html.replace('urn:schemas-microsoft-com:office:excel',''))]));
+""")
+    expected = ("| 부서 | 상반기 / 1월 | 상반기 / 2월 | 비고 |\n| --- | --- | --- | --- |\n"
+                "| 기획 | 0 | 20 |  |\n| 기획 | 11 | 21 | 진행\\|중 |\n|  | 12 |  | 완료 |")
+    assert found == [expected, None, None, expected]

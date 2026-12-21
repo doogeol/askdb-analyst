@@ -433,7 +433,8 @@ def office_text(path: Path) -> str | None:
     return "\n".join(parts)[:MAX_TEXT]
 
 
-def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_table: str | None) -> dict:
+def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_table: str | None,
+                last_row: int) -> dict:
     """A sheet of a workbook as a docs.tables entry: its header and its first rows (the whole sheet is the
     raw table)."""
     from . import tablex
@@ -449,7 +450,7 @@ def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_tabl
     except (OSError, ValueError):
         pass
     last = _column_name(max(len(columns), 1))
-    return {"origin": "sheet", "kind": "table", "locator": f"{title} · A1:{last}{count + 1}", "page": None,
+    return {"origin": "sheet", "kind": "table", "locator": f"{title} · A1:{last}{last_row}", "page": None,
             "caption": "", "heading": title, "header": columns, "rows": kept, "n_rows": count, "n_cols": len(columns),
             "truncated": count > len(kept), "raw_table": raw_table}
 
@@ -745,19 +746,39 @@ class Loader:
     def xlsx(self, source: str, path: Path, rel: str, stem: str) -> None:
         """Every sheet with a header row is a table. The workbook is read by the worker
         (isolate.xlsx_sheets), which leaves the rows of each sheet in a file of `tmp`."""
-        sheets = self.reading.parse("xlsx", path, path.stat().st_size, self.tmp, self.parse_base(source))
+        from . import doctables
+
+        size = path.stat().st_size
+        sheets = self.reading.parse("xlsx", path, size, self.tmp, self.parse_base(source))
         try:
-            found = []
-            for title, columns, rows, count in sheets:
+            found, visible = [], []
+            for title, columns, rows, count, last_row, shown, digest in sheets:
                 table = self.name(source, stem, title)
                 self.from_ndjson(table, source, f"{rel}#{title}", columns, Path(rows), count)
                 if self.doc_tables is not None:
+                    visible.append(shown)
                     found.append(sheet_table(title, columns, Path(rows), count,
-                                             table if any(t["table"] == table for t in self.tables) else None))
+                                             table if any(t["table"] == table for t in self.tables) else None, last_row))
             if self.doc_tables is not None:
                 self.doc_tables.add(source, rel, found)
+                # The searchable #tables chunks have no source lines. Wiki citations need a
+                # document with its own line numbers. Use the same redacted, bounded preview.
+                blocks, remaining = [], MAX_TEXT
+                for shown, preview in zip(visible, self.doc_tables.found[source, rel]):
+                    if not shown:
+                        continue
+                    for _, content in doctables.render(preview, Path(rel).name):
+                        remaining -= len(content) + 2
+                        if remaining < 0:
+                            blocks.append("(이후 표는 미리보기 한도를 초과했습니다.)")
+                            break
+                        blocks.append(content)
+                    if remaining < 0:
+                        break
+                if blocks:
+                    self.store_document(source, rel, ".xlsx", None, "\n\n".join(blocks), (size, digest))
         finally:
-            for _, _, rows, _ in sheets:
+            for _, _, rows, *_ in sheets:
                 Path(rows).unlink(missing_ok=True)
         self.embedded_pictures(source, path, rel)  # only after the workbook opened: never out of a locked one
 

@@ -32,7 +32,7 @@ from .config import Project
 from .db import LOCKED
 
 PROMPT_VERSION = "1"
-EXTENSIONS = (".md", ".txt", ".rst", ".adoc", ".html", ".docx", ".pptx", ".pdf", ".hwp", ".hwpx",
+EXTENSIONS = (".xlsx", ".md", ".txt", ".rst", ".adoc", ".html", ".docx", ".pptx", ".pdf", ".hwp", ".hwpx",
               # the pages of a repository's wiki (gitwiki.py)
               ".markdown", ".asciidoc", ".org", ".textile", ".mediawiki", ".wiki", ".creole")
 PART_CHARS, MAX_PARTS, MAX_PROMPT, MAX_TITLES = 4000, 20, 12_000, 150
