@@ -87,6 +87,8 @@ def test_bad_requests(tmp_path):
                     ).json()["code"] == "bad_filters"
         assert post(c, "/api/pick/check", {"path": 5}).json()["code"] == "bad_path"
         assert post(c, "/api/pick/check", {"path": str(tmp_path), "want": "x"}).json()["code"] == "bad_want"
+        assert post(c, "/api/pick/list", {"query": 1}).json()["code"] == "bad_query"
+        assert post(c, "/api/pick/list", {"offset": -1}).json()["code"] == "bad_offset"
 
 
 def test_one_at_a_time_and_cancel(tmp_path):

@@ -32,8 +32,9 @@ TITLES = {"folder": "폴더 선택", "file": "파일 선택", "files": "파일 �
 MAX_TITLE, MAX_INITIAL, MAX_NAME, MAX_FILTERS, MAX_FILTER_NAME, MAX_PATTERNS = 100, 1000, 255, 10, 60, 20
 PATTERN = re.compile(r"\*\.[A-Za-z0-9]{1,10}|\*")
 CHECK_SECONDS = 10.0  # a folder on a share that does not answer is "응답 없음", not a hang
-LIST_LIMIT = 500  # names of one folder offered by the fallback browser
-LIST_SCAN = 20_000  # entries of one folder looked at
+LIST_LIMIT = 500  # rows per page in the selection window
+LIST_SCAN_SECONDS = 3.0  # within the route's five-second budget, even on a large share
+MAX_LIST_QUERY = 160
 OUTLOOK = (".pst", ".ost")  # read by themselves: they may lie where no folder may be a source (web.folder_target)
 CANCELLED_WIN = -2147023673  # HRESULT_FROM_WIN32(ERROR_CANCELLED), as a signed int
 
@@ -733,71 +734,107 @@ def check_path(path, want: str = "either", purpose: str | None = None, project_s
 # --- the page's own browser, when no dialog can be shown ----------------------------------------
 
 def list_roots() -> list[dict]:
-    """Home and the drives (or / and the mounted disks), the parent of the default place, and the
-    places used before: what POST /api/data/browse offers."""
-    found = list(osdep.list_roots())
+    """User shortcuts, drives and recent storage paths. Check a drive when it is opened."""
+    home = Path.home()
+    found = [{"path": str(home), "label": "홈", "group": "quick"}]
+    for label, name, folder_id in (
+        ("바탕 화면", "Desktop", "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"),
+        ("문서", "Documents", "FDD39AD0-238F-46AF-ADB4-6C85480369C7"),
+        ("다운로드", "Downloads", "374DE290-123F-4565-9164-39C4925E467B"),
+    ):
+        redirected = osdep.known_folder(folder_id)
+        if redirected or (home / name).is_dir():
+            found.append({"path": str(redirected or home / name), "label": label, "group": "quick"})
+    if osdep.WINDOWS:
+        for variable, label in (("OneDrive", "OneDrive"), ("OneDriveCommercial", "OneDrive (회사)")):
+            path = os.environ.get(variable, "")
+            if os.path.isabs(path):
+                found.append({"path": path, "label": label, "group": "quick"})
+    found += [{**item, "group": "drive"} for item in osdep.list_roots() if item["path"] != str(home)]
     default = location.default_workspace(osdep.frozen()).parent
-    found.append({"path": str(default), "label": default.name or str(default)})
-    found += [{"path": text, "label": Path(text).name or text} for text in location.recent_existing()]
+    if default.is_dir():
+        found.append({"path": str(default), "label": default.name or str(default), "group": "quick"})
+    found += [{"path": text, "label": Path(text).name or text, "group": "recent"} for text in location.read()[0]["recent"]]
     seen, roots = set(), []
     for item in found:
-        key = os.path.normcase(item["path"])
-        if key not in seen and os.path.isdir(item["path"]):
+        key = osdep.path_key(item["path"])
+        if key not in seen:
             seen.add(key)
             roots.append({**item, "display": osdep.display_path(item["path"])})
     return roots
 
 
-def list_dir(path: str | None, files: bool = False, filters=None) -> dict:
-    """The folders (and with `files`, the files) of one folder, by the folder browser's rules: dot and
-    `$` names, Windows hidden/system entries and anything in a system or blocked folder are left out;
-    a link is listed and cannot be entered (a linked file is not listed). Files are kept to the
-    extensions of `filters`. PickError when the folder fails `check_path`."""
-    roots = list_roots()
-    if path is None:
-        return {"path": None, "display": None, "parent": None, "roots": roots, "dirs": [], "files": [],
-                "truncated": False}
+def outlook_cache_dir() -> Path | None:
+    """The Windows Outlook data directory, when it exists at the expected location."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    if not osdep.WINDOWS or not os.path.isabs(local):
+        return None
+    with contextlib.suppress(OSError, RuntimeError):
+        expected = Path(local).resolve() / "Microsoft" / "Outlook"
+        if (not any(_within(expected, root) for root in location.system_roots())
+                and expected.is_dir() and expected.resolve() == expected):
+            return expected
+    return None
+
+
+def list_dir(path: str | None, files: bool = False, filters=None, *,
+             query: str = "", offset: int = 0, show_hidden: bool = False) -> dict:
+    """Search the current folder, with one page of results. Protected directories are excluded.
+    Hidden ordinary folders can be shown explicitly. The path is validated before every listing."""
+    if not isinstance(query, str) or len(query) > MAX_LIST_QUERY or _control(query):
+        raise PickError(f"검색어는 {MAX_LIST_QUERY}자 이하로 입력하세요.", "bad_query")
+    if type(offset) is not int or offset < 0:
+        raise PickError("목록의 시작 위치가 올바르지 않습니다.", "bad_offset")
+    needle = unicodedata.normalize("NFC", query).strip().casefold()
     opts = options("files", None, filters)
     wanted = tuple("." + ext for ext in opts.extensions)
+    cache = outlook_cache_dir() if files and wanted and all(ext in OUTLOOK for ext in wanted) else None
+    if path is None:
+        roots = list_roots()
+        if cache is not None:
+            roots.append({"path": str(cache), "display": osdep.display_path(cache), "label": "Outlook 데이터", "group": "quick"})
+        return {"path": None, "display": None, "parent": None, "roots": roots, "dirs": [], "files": [],
+                "truncated": False, "total": 0, "next": None}
     report = check_path(path, "folder")
-    if report["problems"]:
-        raise PickError(report["problems"][0]["text"], "problems")
     folder = Path(report["path"])
-    barred = [*location.system_roots(), *osdep.blocked_roots()]
-    dirs: list[tuple[str, bool]] = []
-    found: list[tuple[str, int | None]] = []
-    scanned, truncated = 0, False
+    cache_only = cache is not None and folder == cache
+    # Only these data files can be registered separately from AppData. The picker lists their
+    # names in this one directory, with no navigation into AppData or its subfolders.
+    problems = [item for item in report["problems"] if not (cache_only and item["code"] == "system")]
+    if problems:
+        raise PickError(problems[0]["text"], "problems")
+    barred = [*location.system_roots(), *osdep.blocked_roots(), *own_roots()]
+    rows = []
+    deadline = time.monotonic() + LIST_SCAN_SECONDS
+    truncated = False
     with os.scandir(folder) as entries:
         for entry in entries:
-            scanned += 1
-            if scanned > LIST_SCAN:
+            if time.monotonic() >= deadline:
                 truncated = True
                 break
             name = unicodedata.normalize("NFC", entry.name)
-            if name.startswith((".", "$")):
+            if needle not in name.casefold() or (not show_hidden and name.startswith((".", "$"))):
                 continue
             try:
-                if osdep.hidden(entry):
+                attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) if osdep.WINDOWS else 0
+                if attrs & 0x4 or (not show_hidden and attrs & 0x2):  # Windows system / hidden attributes
                     continue
                 link = osdep.is_link(entry.path)
                 if entry.is_dir():
-                    if not link and any(_within(folder / entry.name, bar) for bar in barred):
+                    if cache_only or (not link and any(_within(folder / entry.name, bar) for bar in barred)):
                         continue
-                    dirs.append((name, not link))
+                    rows.append((True, name, not link))
                 elif files and not link and entry.is_file():
                     if wanted and not name.lower().endswith(wanted):
                         continue
-                    found.append((name, entry.stat().st_size))
+                    rows.append((False, name, entry.stat().st_size))
             except OSError:
                 continue
-    order = lambda item: (item[0].casefold(), item[0])  # noqa: E731
-    dirs.sort(key=order)
-    found.sort(key=order)
-    if len(dirs) + len(found) > LIST_LIMIT:
-        truncated = True
-        dirs = dirs[:LIST_LIMIT]
-        found = found[:max(0, LIST_LIMIT - len(dirs))]
-    parent = None if folder.parent == folder else str(folder.parent)
+    rows.sort(key=lambda row: (not row[0], row[1].casefold(), row[1]))
+    end = offset + LIST_LIMIT
+    page = rows[offset:end]
+    parent = None if cache_only or folder.parent == folder else str(folder.parent)
     return {"path": str(folder), "display": osdep.display_path(folder), "parent": parent,
-            "roots": roots, "dirs": [{"name": name, "enter": enter} for name, enter in dirs],
-            "files": [{"name": name, "size": size} for name, size in found], "truncated": truncated}
+            "dirs": [{"name": name, "enter": value} for is_dir, name, value in page if is_dir],
+            "files": [{"name": name, "size": value} for is_dir, name, value in page if not is_dir],
+            "total": len(rows), "next": end if end < len(rows) else None, "truncated": truncated}

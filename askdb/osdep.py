@@ -965,6 +965,30 @@ def hidden(entry) -> bool:
         return True  # what cannot be looked at is not offered
 
 
+def known_folder(folder_id: str) -> Path | None:
+    """The current user's Windows shell folder, including a redirected location."""
+    if not WINDOWS:
+        return None
+    import ctypes
+    import uuid
+
+    ole = ctypes.windll.ole32
+    result = ole.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+    if result not in (0, 1, -2147417850):  # RPC_E_CHANGED_MODE: the thread already has COM
+        return None
+    name = ctypes.c_void_p()
+    try:
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(folder_id).bytes_le)
+        # KF_FLAG_DONT_VERIFY lets the shortcut appear even when a redirected share is offline.
+        found = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0x4000, None, ctypes.byref(name))
+        return Path(ctypes.wstring_at(name)) if found == 0 and name.value else None
+    finally:
+        if name.value:
+            ole.CoTaskMemFree(name)
+        if result in (0, 1):
+            ole.CoUninitialize()
+
+
 def drives() -> list[str]:
     """Windows drive roots (`C:\\`): `os.listdrives` (3.12) or `GetLogicalDrives`."""
     if not WINDOWS:

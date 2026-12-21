@@ -1948,6 +1948,8 @@ export function openAdd() {
   const pick = upload.picker({ onError: (error) => dialog?.setError(error) });
   // A path to an Outlook data file: its size and the time of a first sync, before it is added.
   const mailboxNote = h("div", { "data-key": "add-mailbox", "aria-live": "polite" });
+  const isOutlookPath = () => /\.(pst|ost)$/i.test(cleanTyped(folder.value));
+  const addLabel = () => kind === "folder" && isOutlookPath() ? "파일 직접 읽기로 추가" : "추가";
   let mailboxAsked = "", mailboxPick = null;
   const checkMailbox = async () => {
     const value = folder.value.trim().replace(/^["']+|["']+$/g, "").trim();
@@ -1988,8 +1990,15 @@ export function openAdd() {
   const viaOutlook = btn("Outlook을 켠 채 동기화", () => step("outlook-live", cleanTyped(folder.value)), {
     kind: "small", glyph: "mail", attrs: { "data-key": "add-outlook-for-file", hidden: true },
   });
+  const mailboxMode = h("div", { class: "callout info", hidden: true }, icon("mail"),
+    h("div", { class: "body" }, h("p", { class: "head" }, "Outlook 데이터 파일 읽기"),
+      h("p", null, "Outlook에서 열고 있지 않은 파일이나 내보낸 PST 사본은 파일 직접 읽기로 추가하세요."),
+      osInfo().kind === "windows" && h("p", null, "클래식 Outlook에서 파일을 열어 둔 상태라면 아래 버튼을 누르세요."),
+      viaOutlook));
   const showOutlookChoice = () => {
-    viaOutlook.hidden = osInfo().kind !== "windows" || !/\.(pst|ost)$/i.test(cleanTyped(folder.value));
+    mailboxMode.hidden = !isOutlookPath();
+    viaOutlook.hidden = osInfo().kind !== "windows";
+    if (kind === "folder" && !add.hasAttribute("aria-busy")) add.textContent = addLabel();
   };
   folder.addEventListener("input", showOutlookChoice);
   folder.addEventListener("change", showOutlookChoice);
@@ -2018,7 +2027,7 @@ export function openAdd() {
     folder: h("div", { class: "stack", "data-type-panel": "folder" }, pathField({ input: folder, key: "add-folder", kind: "either",
       label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, inApp: true,
       help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. Outlook 메일은 .pst/.ost 파일을 고릅니다(복사하지 않고 그 자리에서 읽음)." }).node,
-    viaOutlook, mailboxNote),
+    mailboxMode, mailboxNote),
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
       field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
@@ -2100,6 +2109,7 @@ export function openAdd() {
   };
   const choose = (value) => {
     kind = value;
+    add.textContent = addLabel();
     for (const [key, panel] of Object.entries(panels)) panel.hidden = key !== kind;
     includeRow.hidden = kind === "site";
     filterBox.hidden = kind === "files" || kind === "outlook-live";
@@ -2177,7 +2187,7 @@ export function openAdd() {
         entry = (await app.api(`${base}/sources`, "POST", { ...body, category: cid })).source;
       });
     } catch (error) {
-      add.textContent = "추가";
+      add.textContent = addLabel();
       dialog.setError(error);
       if (error.code === "js_only") offerRender(error);
       return target()?.setAttribute("aria-invalid", "true");

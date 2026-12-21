@@ -111,8 +111,11 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         path = None if data.get("path") is None else text(data)
         files = ctx.boolean(data, "files", False)
+        hidden = ctx.boolean(data, "show_hidden", False)
         try:
-            return await asyncio.wait_for(ctx.blocking(pick.list_dir, path, files, data.get("filters")),
+            return await asyncio.wait_for(ctx.blocking(pick.list_dir, path, files, data.get("filters"),
+                                                       query=data.get("query", ""), offset=data.get("offset", 0),
+                                                       show_hidden=hidden),
                                           LIST_SECONDS)
         except asyncio.TimeoutError:
             raise ctx.ApiError(503, "응답 없음: 폴더를 읽는 데 너무 오래 걸립니다. 연결을 확인하세요.", "timeout") from None

@@ -329,6 +329,55 @@ def test_list_dir_folders_and_filtered_files(tmp_path):
         pick.list_dir(str(tmp_path / "none"))
 
 
+def test_picker_pages_and_searches_past_the_first_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(pick, "LIST_LIMIT", 2)
+    for name in ("Alpha", "Beta", "Gamma", ".Hidden"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "Important.pst").touch()
+    first = pick.list_dir(str(tmp_path), True)
+    assert first["total"] == 4 and first["next"] == 2
+    assert [row["name"] for row in first["dirs"]] == ["Alpha", "Beta"]
+    second = pick.list_dir(str(tmp_path), True, offset=first["next"])
+    assert [row["name"] for row in second["dirs"]] == ["Gamma"]
+    assert [row["name"] for row in second["files"]] == ["Important.pst"]
+    assert second["next"] is None
+    found = pick.list_dir(str(tmp_path), True, query="IMPOR")
+    assert [row["name"] for row in found["files"]] == ["Important.pst"] and found["total"] == 1
+    assert pick.list_dir(str(tmp_path), query="Hidden")["total"] == 0
+    assert [row["name"] for row in pick.list_dir(str(tmp_path), query="Hidden", show_hidden=True)["dirs"]] == [".Hidden"]
+
+
+def test_redirected_folders_and_unavailable_drives_are_shortcuts(tmp_path, monkeypatch):
+    unavailable = str(tmp_path / "Offline")
+    redirected = tmp_path / "Redirected Documents"
+    monkeypatch.setattr(pick.osdep, "list_roots", lambda: [{"label": "Offline", "path": unavailable}])
+    monkeypatch.setattr(pick.osdep, "known_folder", lambda ident:
+                        redirected if ident == "FDD39AD0-238F-46AF-ADB4-6C85480369C7" else None)
+    shortcuts = {row["path"]: row for row in pick.list_roots()}
+    assert shortcuts[unavailable]["group"] == "drive"
+    assert shortcuts[str(redirected)]["label"] == "문서"
+
+
+def test_outlook_shortcut_only_lists_mail_files_in_the_default_directory(tmp_path, monkeypatch):
+    cache = tmp_path / "AppData" / "Microsoft" / "Outlook"
+    cache.mkdir(parents=True)
+    (cache / "children").mkdir()
+    (cache / "mail.ost").touch()
+    (cache / "unrelated.txt").touch()
+    monkeypatch.setattr(pick, "outlook_cache_dir", lambda: cache.resolve())
+    monkeypatch.setattr(pick.osdep, "blocked_roots", lambda: [(tmp_path / "AppData").resolve()])
+    filters = [{"name": "Outlook", "patterns": ["*.pst", "*.ost"]}]
+    places = pick.list_dir(None, True, filters)["roots"]
+    assert any(row["label"] == "Outlook 데이터" for row in places)
+    found = pick.list_dir(str(cache), True, filters)
+    assert found["dirs"] == [] and found["parent"] is None
+    assert found["files"] == [{"name": "mail.ost", "size": 0}]
+    with pytest.raises(pick.PickError):
+        pick.list_dir(str(cache), True)
+    with pytest.raises(pick.PickError):
+        pick.list_dir(str(cache.parent), True, filters)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need rights on Windows")
 def test_list_dir_lists_a_link_that_cannot_be_entered(tmp_path):
     (tmp_path / "real").mkdir()

@@ -4,8 +4,9 @@
 // without a desktop, a remote server) the person chooses in askdb's own browser instead and is told why in one
 // line: it never fails silently. Typing a path stays possible: the field is an ordinary text box.
 // A path is only ever in a request body; everything from the server reaches the page as text.
-import { h, icon, fill, btn, callout, copyText, toast, currentApp } from "./ui.js";
+import { h, icon, fill, btn, callout, copyText, toast, currentApp, num } from "./ui.js";
 import { displayPath, guessKind, middleEllipsis } from "./paths.js";
+import { bytes } from "./upload.js";
 
 const PICK = "/api/pick";
 const PICK_CANCEL = "/api/pick/cancel";
@@ -25,6 +26,7 @@ const UNREACHABLE = "서버에 연결하지 못했습니다.";
 export const OUTLOOK = [{ name: "Outlook 데이터 파일", patterns: ["*.pst", "*.ost"] }];
 
 let seq = 0;
+const lastFolder = new Map();
 
 // --- the computer the paths belong to ------------------------------------------------------------
 
@@ -170,152 +172,326 @@ function crumbsOf(path) {
   const windows = path.includes("\\") && !path.startsWith("/");
   const sep = windows ? "\\" : "/";
   const unc = path.startsWith("\\\\");
+  const parts = path.split(sep).filter(Boolean);
   const out = [];
   let walked = windows ? (unc ? "\\\\" : "") : "/";
   if (!windows) out.push({ label: "/", path: "/" });
-  path.split(sep).filter(Boolean).forEach((part, index) => {
-    walked = index === 0 && windows ? (unc ? walked + part : `${part}\\`) : joined(walked, part);
+  if (unc) {
+    const share = parts.splice(0, 2).join(sep);
+    walked += share;
+    out.push({ label: walked, path: walked });
+  }
+  parts.forEach((part, index) => {
+    walked = index === 0 && windows && !unc ? `${part}\\` : joined(walked, part);
     out.push({ label: part, path: walked });
   });
   return out;
 }
 
-// A modal of its own over whatever is open (POST /api/pick/list). Folders enter; with a file kind the files the
-// filters let through are listed too. Resolves like pickPath.
+// The same app dialog works on a desktop or through a connection to another askdb server.
 export function browseDialog({ kind = "folder", title = "", filters = null, initial = "", name = "", line = "" } = {}) {
-  seq += 1;
-  const id = `pk-${seq}`;
+  const id = "pk-" + (++seq);
+  const start = initial || lastFolder.get(kind) || null;
   const wantFiles = kind === "file" || kind === "files";
-  let view = null, items = [], at = 0, error = null, loading = true, turn = 0;
+  const multiple = kind === "files";
   const picked = new Set();
+  const history = [];
+  let position = -1, view = null, roots = [], items = [], at = -1;
+  let loading = false, done = false, error = null, turn = 0, searchTimer;
+  let lastQuery = "";
+  const folderIcon = (row) => icon(row.group === "drive" ? "src" : row.dir ? "folder" : "doc", "s16");
+  const equal = (a, b) => osInfo().kind === "windows" ? a?.toLowerCase() === b?.toLowerCase() : a === b;
+
   return new Promise((resolve) => {
-    const dialog = h("dialog", { class: "pick-dlg", "aria-labelledby": `${id}-title` });
-    const crumbs = h("nav", { class: "dl-crumbs", "aria-label": "폴더 위치" });
-    const location = h("input", { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": "이동할 폴더",
-      "data-key": `${id}-location` });
-    const goTyped = () => go(cleanTyped(location.value) || null, false);
-    location.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.isComposing) return;
-      event.preventDefault();
-      goTyped();
-    });
-    const list = h("div", { class: "dl-list", role: "listbox", tabindex: "0", "aria-label": wantFiles ? "폴더와 파일" : "폴더",
-      "aria-multiselectable": kind === "files" ? "true" : null });
-    const notes = h("div", { class: "dl-b-notes", role: "status" });
-    const fileName = kind === "save" ? h("input", { type: "text", id: `${id}-name`, value: name, autocomplete: "off", spellcheck: "false",
-      "data-key": `${id}-name` }) : null;
-    const choose = btn(wantFiles ? "이 파일 선택" : kind === "save" ? "여기에 저장" : "이 폴더 선택", () => take(),
-      { kind: "primary", attrs: { "data-key": `${id}-pick` } });
-    let done = false;
-    const finish = (value) => {
+    const dialog = h("dialog", { class: "pick-dlg", "aria-labelledby": id + "-title" });
+    const list = h("div", { class: "pick-list", role: "listbox", tabindex: "0",
+      "aria-label": wantFiles ? "폴더와 파일" : "폴더 목록", "aria-multiselectable": multiple ? "true" : null });
+    const locations = h("nav", { class: "pick-places", "aria-label": "빠른 위치" });
+    const location = h("input", { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": "폴더 주소",
+      placeholder: "폴더 또는 공유 경로", "data-key": `${id}-location` });
+    const search = h("input", { type: "search", "aria-label": "현재 폴더에서 이름 검색", placeholder: "이름 검색",
+      autocomplete: "off", spellcheck: "false", maxlength: "160", "data-key": id + "-search" });
+    const hidden = h("input", { type: "checkbox", "aria-label": "숨김 항목 표시" });
+    const crumbs = h("nav", { class: "pick-crumbs", "aria-label": "현재 위치" });
+    const notes = h("div", { class: "pick-notes", role: "status" });
+    const selection = h("output", { class: "pick-selection", "aria-live": "polite" });
+    const fileName = kind === "save" ? h("input", { type: "text", id: id + "-name", value: name,
+      autocomplete: "off", spellcheck: "false", "data-key": `${id}-name` }) : null;
+
+    const navigate = (path) => load(path);
+    const back = navButton("뒤로", "left", () => step(-1));
+    const forward = navButton("앞으로", "right", () => step(1));
+    const up = navButton("상위 폴더", "up", () => navigate(view?.parent ?? null));
+    const refresh = navButton("새로 고침", "sync", () => reload());
+    const goTyped = () => navigate(cleanTyped(location.value) || null);
+    const more = btn("더 보기", () => load(view.path, { append: true, keepQuery: true }), { kind: "small" });
+    const choose = btn(wantFiles ? "열기" : kind === "save" ? "여기에 저장" : "폴더 선택", take, { kind: "primary",
+      attrs: { "data-key": id + "-pick" } });
+    const close = btn("취소", () => finish(null), { attrs: { "data-key": id + "-close" } });
+
+    function navButton(label, glyph, action) {
+      return btn(null, action, { kind: "quiet iconbtn", glyph, attrs: { "aria-label": label, title: label } });
+    }
+    function finish(value) {
       if (done) return;
       done = true;
+      turn += 1;
+      clearTimeout(searchTimer);
+      if (value && view?.path) lastFolder.set(kind, view.path);
       if (dialog.open) dialog.close();
       dialog.remove();
       resolve(value);
-    };
-
-    async function go(path, retry = true) {
+    }
+    function step(direction) {
+      const next = position + direction;
+      if (next >= 0 && next < history.length) load(history[next], { index: next });
+    }
+    function reload() {
+      if (view?.path != null) load(view.path, { keepQuery: true });
+    }
+    function rootRows() {
+      return roots.map((root) => ({ ...root, label: root.label || root.path, dir: true, enter: true, root: true }));
+    }
+    function pageRows(got) {
+      if (got.path == null) return rootRows();
+      return [
+        ...(got.dirs || []).map((dir) => ({ label: dir.name, path: joined(got.path, dir.name), dir: true, enter: dir.enter !== false })),
+        ...(got.files || []).map((file) => ({ label: file.name, path: joined(got.path, file.name), dir: false, size: file.size })),
+      ];
+    }
+    async function load(path, { index = null, append = false, keepQuery = false, initialLoad = false } = {}) {
       const mine = ++turn;
+      clearTimeout(searchTimer);
+      const query = keepQuery ? (append ? lastQuery : search.value.trim()) : "";
       loading = true;
       error = null;
-      paint();
+      paintState();
       try {
-        const got = await request(PICK_LIST, "POST", { path, files: wantFiles, filters: filters || undefined });
+        const got = await request(PICK_LIST, "POST", {
+          path, files: wantFiles, filters: filters || undefined, query,
+          offset: append ? view.next : 0, show_hidden: hidden.checked,
+        });
         if (mine !== turn) return;
         view = got;
-        location.value = got.display || got.path || "";
-        items = got.path == null
-          ? (got.roots || []).map((root) => ({ label: root.label || root.path, path: root.path, dir: true, enter: true, root: true }))
-          : [...(got.dirs || []).map((dir) => ({ label: dir.name, path: joined(got.path, dir.name), dir: true, enter: dir.enter !== false })),
-            ...(wantFiles ? (got.files || []).map((file) => ({ label: file.name, path: joined(got.path, file.name), dir: false })) : [])];
-        at = 0;
+        if (got.roots) roots = got.roots;
+        lastQuery = query;
+        if (!append) {
+          if (!keepQuery) search.value = "";
+          location.value = got.display || got.path || "";
+          if (index !== null) position = index;
+          else if (position < 0 || !equal(history[position], got.path)) {
+            history.splice(position + 1, history.length, got.path);
+            position = history.length - 1;
+          }
+          at = -1;
+          items = pageRows(got);
+        } else {
+          const seen = new Set(items.map((item) => item.path));
+          items = [...items, ...pageRows(got).filter((item) => !seen.has(item.path))];
+        }
+        paintRows(append);
+        paintNavigation();
       } catch (caught) {
         if (mine !== turn) return;
-        if (path !== null && retry && !view) return go(null, false);
+        if (initialLoad && path != null) return load(null);
         error = caught;
       }
       loading = false;
-      paint();
-      list.focus({ preventScroll: true });
+      paintState();
     }
-    const enter = (item) => {
-      if (!item) return;
-      if (item.dir) { if (item.enter) go(item.path); return; }
-      if (kind === "files") { if (picked.has(item.path)) picked.delete(item.path); else picked.add(item.path); paint(); return; }
-      finish([displayText(item.path)]);
-    };
+
+    function selectedPath() {
+      const item = items[at];
+      if (wantFiles) return item && !item.dir ? item.path : null;
+      if (kind === "save") return view?.path || null;
+      return item?.dir ? (item.enter ? item.path : null) : view?.path || null;
+    }
     function take() {
-      if (wantFiles) {
-        const files = kind === "files" ? [...picked] : items[at] && !items[at].dir ? [items[at].path] : [];
-        if (files.length) finish(files.map((path) => displayText(path)));
-        return;
-      }
-      if (view?.path == null) return;
-      if (kind === "save") {
-        const named = fileName.value.trim();
-        if (named) finish([displayText(joined(view.path, named))]);
-        return;
-      }
-      finish([displayText(view.path)]);
+      if (choose.disabled) return;
+      if (multiple) return finish([...picked].map((path) => displayText(path)));
+      const path = selectedPath();
+      if (!path) return;
+      if (kind === "save") return finish([displayText(joined(path, fileName.value.trim()))]);
+      finish([displayText(path)]);
     }
-    function paint() {
-      const here = view?.path;
-      fill(crumbs,
-        btn("위치 목록", () => go(null), { kind: "small quiet", attrs: { "data-key": `${id}-roots`, "aria-current": here == null ? "location" : null } }),
-        here != null && btn("상위 폴더", () => go(view.parent ?? null), { kind: "small quiet" }),
-        here != null && crumbsOf(here).map((part, index, all) => [h("span", { "aria-hidden": "true" }, "›"),
-          btn(part.label, () => go(part.path), { kind: "small quiet", attrs: { "data-key": `${id}-c-${index}`, lang: "en", translate: "no",
-            "aria-current": index === all.length - 1 ? "location" : null } })]));
-      list.setAttribute("aria-activedescendant", items[at] ? `${id}-o-${at}` : "");
-      list.setAttribute("aria-busy", loading ? "true" : "false");
-      fill(list, items.map((item, index) => h("div", { class: "dl-opt", role: "option", id: `${id}-o-${index}`,
-        "aria-selected": (kind === "files" && !item.dir ? picked.has(item.path) : index === at) ? "true" : "false",
+    function toggle(item) {
+      if (picked.has(item.path)) picked.delete(item.path);
+      else picked.add(item.path);
+    }
+    function enter(item) {
+      if (loading || !item) return;
+      if (item.dir) {
+        if (item.enter) navigate(item.path);
+      } else if (multiple) {
+        toggle(item);
+        paintSelection();
+      } else {
+        finish([displayText(item.path)]);
+      }
+    }
+    function setActive(index, scroll = false) {
+      at = index;
+      paintSelection();
+      if (scroll) list.children[at]?.scrollIntoView({ block: "nearest" });
+    }
+
+    function paintSelection() {
+      if (items[at]) list.setAttribute("aria-activedescendant", id + "-o-" + at);
+      else list.removeAttribute("aria-activedescendant");
+      Array.from(list.children).forEach((row, index) => {
+        const item = items[index];
+        row.setAttribute("aria-selected", String(multiple && !item.dir ? picked.has(item.path) : index === at));
+        row.classList.toggle("active", index === at);
+      });
+      const path = selectedPath();
+      const label = path ? displayText(path) : wantFiles ? "파일을 선택하세요" : "폴더를 선택하세요";
+      selection.textContent = multiple && picked.size ? picked.size + "개 파일 선택" : label;
+      selection.title = path || "";
+      choose.disabled = loading || !!error || (multiple ? !picked.size : !path || (fileName && !fileName.value.trim()));
+    }
+
+    function paintRows(keepScroll) {
+      const scrollTop = keepScroll ? list.scrollTop : 0;
+      fill(list, items.map((item, index) => h("div", {
+        class: "pick-row", role: "option", id: id + "-o-" + index,
         "aria-disabled": item.dir && !item.enter ? "true" : null,
-        onclick: () => { at = index; if (kind === "files" && !item.dir) enter(item); else paint(); }, ondblclick: () => enter(item) },
-      icon(item.dir ? "folder" : "doc", "s16"),
-      h("span", { class: "dl-opt-name", lang: "en", translate: "no" }, item.label),
-      item.root && item.label !== item.path && h("span", { class: "dl-opt-path mono", lang: "en", translate: "no" }, displayText(item.path)),
-      item.dir && !item.enter && h("span", { class: "dl-opt-note" }, "(링크, 열 수 없음)"))));
-      list.querySelector(`#${id}-o-${at}`)?.scrollIntoView({ block: "nearest" });
-      fill(notes,
-        loading && h("p", { class: "help" }, "불러오는 중…"),
-        !loading && !error && view && !items.length && h("p", { class: "help" }, wantFiles ? "고를 수 있는 폴더나 파일이 없습니다." : "하위 폴더가 없습니다."),
-        view?.truncated && h("p", { class: "help" }, "항목이 많아 앞부분만 보여 줍니다."),
-        kind === "files" && picked.size > 0 && h("p", { class: "help" }, `${picked.size}개 골랐습니다.`),
-        error && callout("crit", h("p", { class: "message" }, error.message)));
-      choose.disabled = wantFiles ? !(kind === "files" ? picked.size : items[at] && !items[at].dir) : view?.path == null;
+        onclick: () => {
+          if (loading) return;
+          if (multiple && !item.dir) toggle(item);
+          setActive(index);
+          list.focus({ preventScroll: true });
+        },
+        ondblclick: () => {
+          if (multiple && !item.dir) return;
+          enter(item);
+        },
+      },
+      h("span", { class: "pick-row-label", title: item.root ? displayText(item.path) : item.label },
+        folderIcon(item), h("span", { dir: "auto" }, item.label)),
+      h("span", { class: "pick-row-kind" }, item.root && item.group === "drive" ? "드라이브"
+        : item.dir && !item.enter ? "바로 가기" : item.dir ? "폴더" : "파일"),
+      h("span", { class: "pick-row-size", title: item.size == null ? null : num(item.size) + " B" },
+        item.size == null ? "" : bytes(item.size)))));
+      list.scrollTop = scrollTop;
+      paintSelection();
     }
-    list.addEventListener("keydown", (e) => {
-      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
-        e.preventDefault();
+
+    function paintNavigation() {
+      const groups = [["quick", "빠른 이동"], ["drive", "드라이브"], ["recent", "최근 저장 위치"]];
+      fill(locations,
+        btn("내 PC", () => navigate(null), { kind: "quiet small", glyph: "src",
+          attrs: { "aria-current": view?.path == null ? "location" : null } }),
+        groups.map(([key, label]) => {
+          const rows = roots.filter((root) => root.group === key);
+          return rows.length > 0 && h("section", { class: "pick-place-group", "aria-label": label }, h("b", null, label),
+            rows.map((root) => btn(root.label, () => navigate(root.path), { kind: "quiet small", glyph: key === "drive" ? "src" : "folder",
+              attrs: { "aria-current": equal(view?.path, root.path) ? "location" : null, title: root.display } })));
+        }),
+        osInfo().kind === "windows" && btn("공유 경로 입력", () => { location.focus(); location.select(); },
+          { kind: "quiet small", glyph: "globe", attrs: { title: "예: \\\\서버\\공유" } }));
+      const parts = view?.path ? crumbsOf(view.path) : [];
+      fill(crumbs, btn("내 PC", () => navigate(null), { kind: "quiet small" }),
+        parts.map((part, index) => [h("span", { "aria-hidden": "true" }, "›"),
+          btn(part.label, () => navigate(part.path), { kind: "quiet small",
+            attrs: { "aria-current": index === parts.length - 1 ? "location" : null, title: part.path } })]));
+      crumbs.scrollLeft = crumbs.scrollWidth;
+    }
+
+    function paintState() {
+      back.disabled = loading || position <= 0;
+      forward.disabled = loading || position >= history.length - 1;
+      up.disabled = loading || view?.path == null;
+      refresh.disabled = view?.path == null;
+      search.disabled = view?.path == null;
+      list.setAttribute("aria-busy", String(loading));
+      more.hidden = view?.next == null;
+      more.disabled = loading || !!error;
+      const message = loading ? "불러오는 중…" : error ? error.message
+        : !view ? "" : !items.length ? (lastQuery ? "검색 결과가 없습니다." : "표시할 항목이 없습니다.")
+        : view.path == null ? items.length + "개 위치" : items.length + " / " + (view.total ?? items.length) + "개 항목";
+      fill(notes, h("span", null, message), view?.truncated &&
+        h("span", { class: "pick-warn" }, "폴더 응답이 늦습니다. 이름을 검색하거나 새로 고침하세요."));
+      paintSelection();
+    }
+
+    location.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); goTyped(); }
+    });
+    search.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(reload, 240);
+    });
+    search.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); reload(); }
+    });
+    hidden.addEventListener("change", reload);
+    list.addEventListener("keydown", (event) => {
+      if (event.altKey) return;
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        event.preventDefault();
         if (!items.length) return;
-        at = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
-          : Math.max(0, Math.min(items.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)));
-        paint();
-      } else if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+          : Math.max(0, Math.min(items.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
+        setActive(next, true);
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
         enter(items[at]);
-      } else if (e.key === "Backspace") {
-        e.preventDefault();
-        if (view?.path != null) go(view.parent ?? null);
+      } else if (event.key === "Backspace" && view?.path != null) {
+        event.preventDefault();
+        navigate(view.parent);
       }
     });
-    fileName?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); take(); } });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.altKey && ["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        if (event.key === "ArrowUp" && view?.path != null) navigate(view.parent);
+        else if (event.key !== "ArrowUp") step(event.key === "ArrowLeft" ? -1 : 1);
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") {
+        event.preventDefault();
+        location.focus();
+        location.select();
+      }
+    });
+    fileName?.addEventListener("input", paintSelection);
+    fileName?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); take(); }
+    });
     dialog.addEventListener("close", () => finish(null));
-    dialog.append(h("div", { class: "pick-dlg-head" },
-      h("h2", { id: `${id}-title` }, title || (wantFiles ? "파일 선택" : kind === "save" ? "저장할 위치" : "폴더 선택")),
-      btn(null, () => finish(null), { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
-    h("div", { class: "pick-dlg-body" },
-      line && callout("info", h("p", null, line)),
-      h("div", { class: "dl-browser", role: "group", "aria-label": "askdb 안에서 고르기" }, crumbs, list, notes,
-        h("div", { class: "row" }, h("div", { class: "grow" }, location), btn("경로로 이동", goTyped, { kind: "small" })),
-        fileName && h("div", { class: "field" }, h("label", { for: `${id}-name` }, "파일 이름"), fileName))),
-    h("div", { class: "pick-dlg-foot" }, btn("취소", () => finish(null), { attrs: { "data-key": `${id}-close` } }), choose));
+
+    const address = h("div", { class: "pick-address" }, location, navButton("경로로 이동", "right", goTyped));
+    const toolbar = h("div", { class: "pick-toolbar" },
+      h("div", { class: "pick-arrows" }, back, forward, up, refresh), address,
+      h("div", { class: "pick-search" }, icon("search", "s16"), search));
+    const listing = h("div", { class: "pick-listing" },
+      h("div", { class: "pick-row pick-columns", "aria-hidden": "true" },
+        h("span", null, "이름"), h("span", null, "종류"), h("span", null, "크기")),
+      list, h("div", { class: "pick-list-status" }, notes, more));
+    dialog.append(...[
+      h("header", { class: "pick-dlg-head" },
+        h("h2", { id: id + "-title" }, title || (wantFiles ? "파일 선택" : kind === "save" ? "저장할 위치" : "폴더 선택")),
+        btn(null, () => finish(null), { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
+      line && h("div", { class: "pick-fallback" }, callout("info", h("p", null, line))),
+      toolbar,
+      h("div", { class: "pick-location-bar" }, crumbs,
+        h("label", { class: "pick-hidden" }, hidden, h("span", null, "숨김 항목"))),
+      h("div", { class: "pick-dlg-body" }, locations, listing),
+      fileName && h("div", { class: "pick-save-name" }, h("label", { for: id + "-name" }, "파일 이름"), fileName),
+      h("footer", { class: "pick-dlg-foot" }, h("div", { class: "pick-picked" }, selection,
+        wantFiles && filters?.length && h("span", null, filters.map((filter) => filter.patterns.join(", ")).join(" · "))),
+      close, choose)].filter(Boolean));
     document.body.append(dialog);
     dialog.showModal();
-    paint();
-    go(initial || null);
+    paintState();
+    paintNavigation();
+    if (start) {
+      request(PICK_LIST, "POST", { path: null, files: wantFiles, filters: filters || undefined }).then((got) => {
+        if (done) return;
+        roots = got.roots || [];
+        paintNavigation();
+      }).catch(() => {});
+    }
+    load(start, { initialLoad: true });
+    list.focus();
   });
 }
 
