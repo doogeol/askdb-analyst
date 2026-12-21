@@ -595,7 +595,7 @@ def test_deleted_mail_goes_after_a_check_of_the_ids(tmp_path):
     assert not any("메일 2" in p for p in subjects(tmp_path / "m"))
     outlook.calls.clear()
     sync(tmp_path / "m", outlook, clock=NOW + dt.timedelta(hours=30))  # a day later: checked again
-    assert len([c for c in outlook.calls if c["mode"] == "ids"]) == 3
+    assert [c["folder"] for c in outlook.calls if c["mode"] == "ids"] == [INBOX]  # no local mail in the other two
 
 
 def test_a_folder_no_longer_chosen_loses_its_mail(tmp_path):
@@ -803,3 +803,37 @@ def test_the_add_dialog_offers_it_as_experimental_with_consent():
     start = text.index("// --- Outlook 앱에서 읽기")
     part = text[start:text.index("// --- end Outlook 앱에서 읽기")]
     assert "h(" in part and "innerHTML" not in part and "회사" not in part
+
+
+def test_empty_folders_do_not_start_a_new_process_and_missing_counts_still_read(tmp_path):
+    outlook = Outlook()
+    outlook.add(INBOX, 0x200024, "received", 1)
+    outlook.counts[INBOX] = None  # Outlook did not supply the folder count
+    first = sync(tmp_path, outlook)
+    assert first["summary"]["mails"] == 1
+    assert [c["folder"] for c in outlook.items_calls()] == [INBOX]
+    outlook.items[INBOX].clear()
+    outlook.counts.clear()
+    second = sync(tmp_path, outlook)
+    assert second["summary"]["mails"] == 0 and second["summary"]["deleted"] == 1
+    outlook.add(INBOX, 0x200044, "restored from archive", 0)
+    assert sync(tmp_path, outlook)["summary"]["mails"] == 1
+
+
+def test_unchanged_live_source_keeps_generation_and_still_sees_edits(tmp_path):
+    outlook = Outlook()
+    outlook.add(INBOX, 0x200024, "original", 1)
+    first = sync(tmp_path, outlook)
+    assert sync(tmp_path, outlook)["token"] == first["token"]
+    outlook.add(INBOX, 0x200024, "changed", 2)
+    changed = sync(tmp_path, outlook)
+    assert changed["summary"]["modified"] == 1 and changed["token"] != first["token"]
+
+
+def test_small_messages_fit_in_one_default_roundtrip(tmp_path):
+    outlook = Outlook()
+    for i in range(508):
+        outlook.add(INBOX, 0x200024 + 32 * i, f"message {i}", i)
+    result = sync(tmp_path, outlook, limits=OL.Limits())
+    assert result["summary"]["mails"] == 508
+    assert len(outlook.items_calls()) == 1

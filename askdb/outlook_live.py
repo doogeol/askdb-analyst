@@ -116,7 +116,7 @@ MONTHS = 12  # default date window
 
 @dataclass(frozen=True)
 class Limits:
-    batch: int = 200  # items a call returns (whole seconds of changes: a second is never split below `hard`)
+    batch: int = 600  # items a call returns (whole seconds of changes: a second is never split below `hard`)
     scan: int = 5_000  # items a call looks at
     hard: int = 2_000  # items with one change time a call may return
     body: int = 20_000  # characters of one body
@@ -275,9 +275,9 @@ function Tree($folder, $parent, $depth, $store, $roles) {
   $id = Text $folder.EntryID
   $type = -1
   try { $type = [int]$folder.DefaultItemType } catch { }
-  $count = 0
+  $count = $null
   $unread = 0
-  try { $count = [int]$folder.Items.Count } catch { }
+  try { $count = $folder.Items.Count } catch { }
   try { $unread = [int]$folder.UnReadItemCount } catch { }
   $role = ''
   if ($roles.ContainsKey($id)) { $role = $roles[$id] }
@@ -387,6 +387,7 @@ $lastN = $markAt
 $atMark = 0
 $emitted = 0
 $scanned = 0
+$elapsed = $null
 $more = $false
 for ($k = 1; $k -le $total; $k++) {
   $item = $null
@@ -398,8 +399,10 @@ for ($k = 1; $k -le $total; $k++) {
     $atMark += 1
     if ($atMark -le $markAt) { continue }
   }
+  if ($null -eq $elapsed) { $elapsed = [Diagnostics.Stopwatch]::StartNew() }
   if ($t -gt $lastT) {
-    if ($emitted -ge $batch -or $scanned -ge $scanMost -or $state.bytes -ge $budget) { $more = $true; break }
+    if ($emitted -ge $batch -or $scanned -ge $scanMost -or $state.bytes -ge $budget -or
+        ($scanned -gt 0 -and $elapsed.Elapsed.TotalSeconds -ge 30)) { $more = $true; break }
     $lastT = $t
     $lastN = 0
   } elseif ($emitted -ge $hard -or $state.bytes -ge 2 * $budget) { $more = $true; break }
@@ -565,6 +568,7 @@ def parse(data: bytes, windows: bool = True) -> Output:
                                   "store": _hex(record.get("store")), "name": _string(record.get("name"), 1000),
                                   "type": record.get("type") if type(record.get("type")) is int else -1,
                                   "cls": _string(record.get("cls"), 200), "count": _number(record.get("count")),
+                                  "empty": type(record.get("count")) is int and record["count"] == 0,
                                   "unread": _number(record.get("unread")), "role": _string(record.get("role"), 20)})
         elif kind == "i":
             found.items.append(record)
@@ -1007,8 +1011,11 @@ class Run:
         """Read one batch and commit it with the folder's new watermark."""
         con = self.store.con
         rows, chunks, entries = [], [], []
-        for record in records:
-            item = message_of(record, self.pst_ids)
+        # Resolve the old signatures together, including messages that moved folders.
+        items = [message_of(record, self.pst_ids) for record in records]
+        ids = [item.id for item in items if item is not None]
+        previous = dict(con.execute(f"SELECT id, sig FROM items WHERE {mailbox.ids_sql()}", [ids]).fetchall()) if ids else {}
+        for record, item in zip(records, items):
             if item is None:
                 self.counts["corrupt"] += 1
                 continue
@@ -1019,16 +1026,15 @@ class Run:
                 continue
             if not mailbox.wanted(kind, self.kinds):
                 continue
-            old = con.execute("SELECT sig FROM items WHERE id = ?", [item.id]).fetchone()
             received = _number(record.get("rt"))
             if not received:
                 stamp = filetime_of(record.get("received")) or filetime_of(record.get("created"))
                 received = stamp + net_ticks(EPOCH) if stamp else 0
             entries.append((item.id, _hex(record.get("id")), folder_id, received))
             signature = hashed(f"{signature}:{self.config}")
-            if old and old[0] == signature:
+            if previous.get(item.id) == signature:
                 continue
-            self.counts["modified" if old else "new"] += 1
+            self.counts["modified" if item.id in previous else "new"] += 1
             row, pieces = self.row(item, folder_id, signature, identity, folder["path"])
             rows.append(row)
             chunks += pieces
@@ -1133,7 +1139,10 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
         job.forget(gone)
         con.execute("DELETE FROM live_marks WHERE NOT list_contains(?::BIGINT[], folder)", [keep])
 
-    store.commit(drop_others)
+    marks = {row[0]: row[1:] for row in con.execute("SELECT folder, mark, step, listed, checked FROM live_marks").fetchall()}
+    populated = {row[0] for row in con.execute("SELECT DISTINCT folder_id FROM items").fetchall()}
+    if (populated | marks.keys()).difference(keep):
+        store.commit(drop_others)
     since = since_of(entry, dt.datetime.fromtimestamp(clock(), dt.timezone.utc))
     total = sum(f["count"] for f in folders)
     reason = None
@@ -1142,9 +1151,13 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
             folder_id = ids[folder["id"]]
             if check:
                 check()
-            was = con.execute("SELECT mark, step, listed, checked FROM live_marks WHERE folder = ?",
-                              [folder_id]).fetchone()
-            mark, at, listed, checked = was or (0, 0, None, 0.0)
+            # A failed Items.Count is not evidence of emptiness. Previously imported mail
+            # still needs an ID check, even when the last message was just removed.
+            if folder.get("empty") and folder_id not in populated:
+                if folder_id in marks:  # forget old cursors, including those from earlier versions
+                    store.commit(lambda: con.execute("DELETE FROM live_marks WHERE folder = ?", [folder_id]))
+                continue
+            mark, at, listed, checked = marks.get(folder_id, (0, 0, None, 0.0))
             while True:
                 done = con.execute("SELECT count(*) FROM items").fetchone()[0]
                 job.tell(number, len(folders), done, total, folder["path"])
@@ -1154,7 +1167,8 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
                     raise Unavailable((NO_FOLDER if found.error == "folder" else NO_SORT).format(folder["path"]))
                 end = found.end
                 new_mark, new_at = _number(end.get("mark")), _number(end.get("at"))
-                job.batch(found.items, folder, folder_id, new_mark, new_at, folder["count"])
+                if found.items or (new_mark, new_at, folder["count"]) != (mark, at, listed):
+                    job.batch(found.items, folder, folder_id, new_mark, new_at, folder["count"])
                 if end.get("how") == "all" and (mark or since):
                     job.notes.append(SLOW.format(folder["path"]))
                 if end.get("long"):
@@ -1171,8 +1185,8 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
                     check()
                 sleep(limits.pause)
             moment = clock()
-            if checked and ((listed is not None and folder["count"] < listed)
-                            or moment - checked >= limits.recheck_hours * 3600):
+            if folder.get("empty") or (checked and ((listed is not None and folder["count"] < listed)
+                                                     or moment - checked >= limits.recheck_hours * 3600)):
                 deletions(job, run, limits, folder, folder_id, moment, file_path=entry.get("outlook_file"))
             elif not checked:  # the first full read: the next check of deletions a day later
                 store.commit(lambda: job.mark(folder, folder_id, checked=moment))
@@ -1188,7 +1202,8 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
     notes = list(dict.fromkeys([*notes, *job.notes]))
     stamp = dt.datetime.fromtimestamp(clock()).isoformat(timespec="seconds")
     mails, size = con.execute("SELECT count(*) FILTER (WHERE NOT failed), coalesce(sum(bytes), 0) FROM items").fetchone()
-    store.commit(lambda: store.set(complete=reason is None, notes=notes))
+    if store.meta.get("complete") != (reason is None) or store.meta.get("notes") != notes:
+        store.commit(lambda: store.set(complete=reason is None, notes=notes))
     summary.update(folders=len(folders), candidate_items=total, mails=mails, bytes=int(size), generation=store.meta.get("generation"),
                    **{k: job.counts[k] for k in ("new", "modified", "deleted", "corrupt")})
     if reason:
@@ -1215,7 +1230,11 @@ def deletions(job: Run, run, limits: Limits, folder: dict, folder_id: int, momen
     def work() -> None:
         job.counts["deleted"] += len(gone)
         job.forget(gone)
-        job.mark(folder, folder_id, checked=moment, listed=folder["count"])
+        if not present and folder.get("empty"):
+            # Restored messages can predate the previous cursor.
+            con.execute("DELETE FROM live_marks WHERE folder = ?", [folder_id])
+        else:
+            job.mark(folder, folder_id, checked=moment, listed=folder["count"])
 
     job.store.commit(work)
 

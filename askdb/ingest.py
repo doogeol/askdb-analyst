@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import contextvars
 import datetime as dt
 import decimal
 import fnmatch
@@ -24,6 +25,8 @@ import threading
 import time
 import traceback
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import duckdb
@@ -563,6 +566,7 @@ class Loader:
         self.reading_counts: Counter = Counter({key: 0 for key in READING_KEYS})
         self.frozen: set[str] = set()  # sources outside the scope of this sync: their mail is read from the store
         self.preread: dict = {}
+        self.text_reads: dict = {}  # bounded reads of new text from this source only
         self.outlook_notes: list[str] = []
         self.mailbox_dir: Path | None = None  # where the stores of Outlook data files are (mailbox.py)
         self.mailbox_keys: set[str] = set()  # the stores this build read
@@ -1025,7 +1029,10 @@ class Loader:
         kinds = options.get("outlook_items") or mailbox.DEFAULT_KINDS
         frozen = self.frozen_result(source, rel) if source in self.frozen else None
         # mail_scope: folders and period picked for a big file; mail_copy: an explicit snapshot (small files only)
-        result = frozen or self.preread.pop((source, rel), None) or mailbox.sync(
+        ready = frozen or self.preread.pop((source, rel), None)
+        if isinstance(ready, Exception):
+            raise ready
+        result = ready or mailbox.sync(
                               self.mailbox_dir, source, rel, path, kinds, self.report,
                               scope=options.get("mail_scope"), copy=options.get("mail_copy") is True)
         self.mailbox_keys.add(mailbox.key_of(source, rel))
@@ -1039,7 +1046,7 @@ class Loader:
         if summary.get("state") in ("locked", "denied", "refused", "failed"):
             self.mailbox_failures[source] = summary.get("reason") or "메일을 읽지 못했습니다."
 
-    def outlook_live(self, source: str, entry: dict) -> None:
+    def outlook_live(self, source: str, entry: dict, ready=None) -> None:
         """Mail read through the running classic Outlook (outlook_live.py): the same store as a data
         file, copied in the same way. Without consent or off Windows nothing is run and nothing kept."""
         from . import mailbox, outlook_live
@@ -1049,7 +1056,9 @@ class Loader:
             self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
             return
         try:
-            result = (self.frozen_result(source, rel) if source in self.frozen else None) or outlook_live.sync(
+            if isinstance(ready, Exception):
+                raise ready
+            result = ready or (self.frozen_result(source, rel) if source in self.frozen else None) or outlook_live.sync(
                 self.mailbox_dir, source, entry, self.report, read_attachment=outlook_live.reader_of(self.reading, self.tmp))
         except outlook_live.Refused as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
@@ -1394,7 +1403,15 @@ def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[s
         if opened:
             counts["bytes_read"] += before.st_size
         lfs_check = before.st_size <= 1024 and loader.options.get(name, {}).get("type") == "github"
-        raw = read_within(path, READ_STALL, keep or lfs_check, digest) if opened or lfs_check else None
+        ready = loader.text_reads.pop(rel, None)
+        if ready and keep and stamp is not None and ready[0] == stamp:
+            began, raw = ready[1:]
+            if isinstance(raw, Exception):
+                raise raw
+            if digest:
+                digest.update(raw)
+        else:
+            raw = read_within(path, READ_STALL, keep or lfs_check, digest) if opened or lfs_check else None
         if lfs_check and raw and raw.startswith(isolate.LFS_POINTER):
             loader.skipped.append({"source": name, "path": rel, "reason": isolate.LFS_REASON})
             return
@@ -1551,112 +1568,240 @@ def outside(project: Project, configured: list[dict], scope: dict | None) -> set
     return left
 
 
+@dataclass
+class SourceRead:
+    """A worker owns its source's mail store or checkout, never the shared warehouse."""
+    source: dict
+    position: int
+    seconds: float = 0.0
+    text_reads: dict = field(default_factory=dict)
+    root: Path | None = None
+    entries: list | None = None
+    analytic: bool = False
+    pulling: bool = False
+    mail: dict | Exception | None = None
+    errors: list = field(default_factory=list)
+    failure: Exception | None = None
+
+    def report(self, path, reason):
+        self.errors.append({"source": self.source["name"], "path": path, "reason": reason})
+
+    def read_text(self, cache, memory):
+        """Overlap new text reads. Respect exclusions and the cache, and bound buffered data.
+        The writer rechecks the stamp before using these bytes. Other formats use the usual
+        isolated reader and the shared image and table ledgers on the warehouse thread.
+        """
+        if self.source["type"] not in ("folder", "files") or self.source.get("file") or not memory:
+            return
+        name = self.source["name"]
+        budget = 8 << 20
+        for path, rel, reason in self.entries:
+            if reason or path.suffix.lower() not in TEXT_EXT or path.suffix.lower() in isolate.RISKY:
+                continue
+            if (cache and (name, rel) in cache.entries) or memory.key(name, rel) in memory.files:
+                continue
+            try:
+                info = path.stat()
+                if info.st_size > MAX_TEXT:
+                    continue
+                if info.st_size > budget or len(self.text_reads) >= 512:
+                    break
+                stamp = isolate.stamp(path, info)
+            except OSError:
+                continue  # normal per-file handling
+            began = time.time_ns()
+            try:
+                raw = read_within(path, READ_STALL, True)
+            except Exception as exc:  # the writer handles errors per file, as in load_entry
+                self.text_reads[rel] = (stamp, began, exc)
+                break  # let the usual error counter and stall limit decide whether to continue
+            self.text_reads[rel] = (stamp, began, raw)
+            budget -= len(raw)
+
+    def prepare(self, project, pull, frozen, mailbox_dir, existing, tmp, progress):
+        from . import mailbox, outlook_live, repo_publish
+
+        source = self.source
+        name = source["name"]
+        if source["type"] == "outlook-live":
+            if name not in frozen and mailbox_dir is not None:
+                # No attachment parser or IPC pipe is shared with another source.
+                with contextlib.closing(isolate.Reader(READ_STALL)) as reader:
+                    try:
+                        self.mail = outlook_live.sync(mailbox_dir, name, source, progress,
+                                                      read_attachment=outlook_live.reader_of(reader, tmp))
+                    except outlook_live.Refused as exc:
+                        self.mail = exc
+            return
+        if source["type"] == "github":
+            try:
+                self.analytic = config.analytics(source) is not None
+            except ValueError as exc:
+                self.report("(저장소 분석)", f"분석 설정 오류: {exc}"[:250])
+                self.failure = exc
+                return
+        resolve = repo_publish.resolve if self.analytic else sources.resolve
+        self.pulling = pull and not (name in frozen and cached(project, source))
+        try:
+            self.root = resolve(project, source, self.pulling, progress, self.report)
+        except Exception as exc:
+            if getattr(exc.__context__, "refused", False) or not (self.pulling and cached(project, source)):
+                raise
+            try:
+                self.root = resolve(project, source, False, progress, self.report)
+            except Exception:
+                raise exc from None
+            self.report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
+        if source["type"] == "github":
+            return  # list the tree while holding its lock on the warehouse thread
+        self.entries = source_entries(project, source, self.root, self.report)
+        rel = source.get("file")
+        if (rel and mailbox_dir is not None and name not in frozen and (name, rel) not in existing
+                and Path(rel).name == rel and Path(rel).suffix.lower() in mail.ARCHIVES):
+            try:
+                self.mail = mailbox.sync(mailbox_dir, name, rel, self.root / rel,
+                                         source.get("outlook_items") or mailbox.DEFAULT_KINDS, progress,
+                                         scope=source.get("mail_scope"), copy=source.get("mail_copy") is True)
+            except Exception as exc:
+                self.mail = exc  # let the usual per-file handler record this once
+
+
+def source_groups(configured):
+    """Bound memory and preserve order. Never update two aliases of a cache simultaneously."""
+    from . import keepsession_run
+
+    size = 1 if len(configured) < 2 or os.environ.get("ASKDB_SYNC_WORKERS") == "1" or keepsession_run.low_memory() else 2
+    start = 0
+    while start < len(configured):
+        group = configured[start:start + size]
+        if len(group) == 2:
+            a, b = group
+            if (a["name"] == b["name"] or
+                    a["type"] == b["type"] and a["type"] in ("site", "github")
+                    and str(a.get("dir", "")).casefold() == str(b.get("dir", "")).casefold()):
+                group = group[:1]
+        yield start, group
+        start += len(group)
+
+
+def read_group(project, loader, group, start, total, pull, progress, pool):
+    reads = [SourceRead(s, start + i) for i, s in enumerate(group, 1)]
+    existing = loader.preread.keys()
+    lock = threading.Lock()
+    active = [s["name"] for s in group]
+
+    def emit(event):
+        with lock:
+            progress({**event, "parallel": active.copy()} if len(active) > 1 else event)
+
+    if progress:
+        for work in reads:
+            emit({"stage": "pull", "source": work.source["name"], "i": work.position, "n": total})
+
+    def prepare(work):
+        began = time.monotonic()
+        try:
+            work.prepare(project, pull, loader.frozen, loader.mailbox_dir, existing, loader.tmp,
+                         emit if progress else None)
+            if len(reads) > 1 and work.entries:
+                work.read_text(loader.cache, loader.memory)
+        except Exception as exc:
+            work.failure = exc
+            work.report("(소스 전체)", f"소스 실패: {exc}"[:250])
+        finally:
+            work.seconds = time.monotonic() - began
+            with lock:
+                active.remove(work.source["name"])
+
+    if len(reads) == 1:
+        prepare(reads[0])
+    else:
+        pending = pool.submit(contextvars.copy_context().run, prepare, reads[1])
+        prepare(reads[0])
+        pending.result()
+    return reads
+
+
 def load_configured(project: Project, loader: Loader, configured: list[dict], pull: bool, progress,
                     scope: dict | None = None) -> None:
-    from . import github_sync  # here: it reaches website, which imports this module
-
     errors = []
     from . import outlook_close
 
     loader.frozen = outside(project, configured, SCOPE if scope is None else scope)
     outlook_close.batch(loader, project, configured, outlook_close.MODE, progress)
-    for position, source in enumerate(configured, 1):
-        name = source["name"]
-        before = (time.monotonic(), loader.files_read, loader.reading_counts["bytes_read"], len(loader.skipped))
-        loader.options[name] = source
-        if progress:
-            progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
-
-        def report(path: str, reason: str) -> None:
-            loader.skipped.append({"source": name, "path": path, "reason": reason})
-
-        if source["type"] == "outlook-live":  # no folder to walk: read through Outlook (outlook_live.py)
-            loader.report = progress
-            try:
-                loader.outlook_live(name, source)
-            except Exception as exc:  # one source that fails must not stop the sync
-                loader.failed_sources.append(name)
-                errors.append(f"{name}: {exc}")
-                report("(소스 전체)", f"소스 실패: {exc}"[:250])
-            statlog.source(project, loader, name, before)
-            continue
-        analytic = False
-        if source["type"] == "github":
-            try:
-                analytic = config.analytics(source) is not None
-            except ValueError as exc:
-                loader.failed_sources.append(name)
-                errors.append(f"{name}: {exc}")
-                loader.skipped.append({"source": name, "path": "(저장소 분석)",
-                                       "reason": f"분석 설정 오류: {exc}"[:250]})
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="askdb-source") as pool:
+        for start, group in source_groups(configured):
+            reads = read_group(project, loader, group, start, len(configured), pull, progress, pool)
+            for work in reads:  # one writer assigns chunk IDs, table names and cache entries in order
+                name = work.source["name"]
+                before = (time.monotonic() - work.seconds, loader.files_read,
+                          loader.reading_counts["bytes_read"], len(loader.skipped))
+                loader.options[name] = work.source
+                loader.skipped.extend(work.errors)
+                if work.failure is not None:
+                    loader.failed_sources.append(name)
+                    errors.append(f"{name}: {work.failure}")
+                elif work.source["type"] == "outlook-live":
+                    loader.report = progress
+                    try:
+                        loader.outlook_live(name, work.source, work.mail)
+                    except Exception as exc:
+                        loader.failed_sources.append(name)
+                        errors.append(f"{name}: {exc}")
+                        loader.skipped.append({"source": name, "path": "(소스 전체)", "reason": f"소스 실패: {exc}"[:250]})
+                else:
+                    if work.mail is not None:
+                        loader.preread[name, work.source["file"]] = work.mail
+                    loader.text_reads = work.text_reads
+                    load_prepared(project, loader, work, configured, progress)
+                    loader.text_reads.clear()
                 statlog.source(project, loader, name, before)
-                continue
-        if analytic:  # the repository job and the snapshot of repo_publish (imported here: it needs this module)
-            from . import repo_publish
-
-            def resolve(pulling: bool) -> Path:
-                return repo_publish.resolve(project, source, pulling, progress, report)
-        else:
-            def resolve(pulling: bool) -> Path:
-                return sources.resolve(project, source, pulling, progress, report)
-
-        wiki_root = None
-        keep = name in loader.frozen and cached(project, source)  # outside the scope: the copy it has
-        pull_here = pull and not keep
-        try:
-            try:
-                root = resolve(pull_here)
-            except Exception as exc:
-                # An address the crawler may not contact is not an outage: that source fails.
-                if getattr(exc.__context__, "refused", False) or not (pull_here and cached(project, source)):
-                    raise
-                try:
-                    root = resolve(False)
-                except Exception:
-                    raise exc from None
-                report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
-        except Exception as exc:  # one unreachable source must not stop the sync
-            loader.failed_sources.append(name)
-            errors.append(f"{name}: {exc}")
-            loader.skipped.append({"source": name, "path": "(소스 전체)",
-                                   "reason": f"소스 실패: {exc}"[:250]})
-            statlog.source(project, loader, name, before)
-            continue
-        if source["type"] == "github":  # its wiki, an addition that never fails the repository
-            wiki_root = gitwiki.sync(project, source, pull_here, progress and (
-                lambda event: progress({**event, "i": position, "n": len(configured)})))
-        guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
-        with guard as held:
-            if not held:
-                report("(저장소 분석)", "작업 폴더를 쓰는 중이라 지금 상태 그대로 읽었습니다")
-            if analytic:  # the head of the tree that is read next, for repo_publish.load
-                if getattr(loader, "repo_heads", None) is None:
-                    loader.repo_heads = {}
-                loader.repo_heads[name] = repo_publish.clone_head(project, source)
-            if source["type"] == "github":
-                record_revision(loader, source, root)
-            entries = source_entries(project, source, root, report)
-            if wiki_root is not None:
-                entries += gitwiki.entries(project, source, wiki_root, report)
-            entries += github_sync.ingest_entries(project, source, pull_here, progress, report)
-            load_entries(loader, name, entries, ambiguous_stems(entries), progress)
-            loader.flush()
-        mails = [row for owner, row in loader.mails if owner == name]
-        if mails:
-            loader.from_rows(loader.name(name, "mails"), name, "(메일 목록)",
-                             list(mails[0]), (list(r.values()) for r in mails), limited=False)
-        history = []
-        if not (analytic and repo_publish.has_snapshot(project, source)):
-            try:
-                history = sources.commits(root)
-            except sources.GitMissing as exc:
-                report(".git (commit log)", str(exc))
-        if history:
-            if loader.cache:
-                loader.cache.history.update(json.dumps([name, history], default=str).encode())
-            loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
-                             list(history[0]), (list(r.values()) for r in history),
-                             limited=False)
-        statlog.source(project, loader, name, before)
     if len(loader.failed_sources) == len(configured):
         raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))
+
+
+def load_prepared(project, loader, work, configured, progress):
+    from . import github_sync, repo_publish
+
+    source, position = work.source, work.position
+    name, root, pull_here, analytic = source["name"], work.root, work.pulling, work.analytic
+
+    def report(path: str, reason: str) -> None:
+        loader.skipped.append({"source": name, "path": path, "reason": reason})
+
+    wiki_root = None
+    if source["type"] == "github":  # its wiki, an addition that never fails the repository
+        wiki_root = gitwiki.sync(project, source, pull_here, progress and (
+            lambda event: progress({**event, "i": position, "n": len(configured)})))
+    guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
+    with guard as held:
+        if not held:
+            report("(저장소 분석)", "작업 폴더를 쓰는 중이라 지금 상태 그대로 읽었습니다")
+        if analytic:  # the head of the tree that is read next, for repo_publish.load
+            if getattr(loader, "repo_heads", None) is None:
+                loader.repo_heads = {}
+            loader.repo_heads[name] = repo_publish.clone_head(project, source)
+        if source["type"] == "github":
+            record_revision(loader, source, root)
+        entries = work.entries if work.entries is not None else source_entries(project, source, root, report)
+        if wiki_root is not None:
+            entries += gitwiki.entries(project, source, wiki_root, report)
+        entries += github_sync.ingest_entries(project, source, pull_here, progress, report)
+        load_entries(loader, name, entries, ambiguous_stems(entries), progress)
+        loader.flush()
+    mails = [row for owner, row in loader.mails if owner == name]
+    if mails:
+        loader.from_rows(loader.name(name, "mails"), name, "(메일 목록)",
+                         list(mails[0]), (list(r.values()) for r in mails), limited=False)
+    history = []
+    if not (analytic and repo_publish.has_snapshot(project, source)):
+        try:
+            history = sources.commits(root)
+        except sources.GitMissing as exc:
+            report(".git (commit log)", str(exc))
+    if history:
+        if loader.cache:
+            loader.cache.history.update(json.dumps([name, history], default=str).encode())
+        loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
+                         list(history[0]), (list(r.values()) for r in history),
+                         limited=False)

@@ -378,6 +378,9 @@ def serve(conn, memory: int = MEMORY_LIMIT) -> None:
 
 # --- the side of the sync ----------------------------------------------------------------------
 
+_SPAWN_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def plain_main():
     """While the worker is started: it must not import this program's main module, which a
@@ -435,7 +438,7 @@ class Reader:
             context = multiprocessing.get_context("spawn")
             mine, theirs = context.Pipe()
             proc = context.Process(target=serve, args=(theirs,), name="askdb-reader", daemon=True)
-            with plain_main():
+            with _SPAWN_LOCK, plain_main():  # __main__ is process-wide even for separate readers
                 proc.start()
             theirs.close()
             self.proc, self.conn = proc, mine

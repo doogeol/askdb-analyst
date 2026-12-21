@@ -277,6 +277,11 @@ export function syncInfo() {
     label = "메일 읽는 중";
     detail = `${now.source} · 폴더 ${num(now.done)}/${num(now.total)} · 메일 ${num(now.new || 0)}건 새로`;
   }
+  if (now?.parallel?.length > 1) {
+    label = `자료 ${num(now.parallel.length)}개 동시 동기화 중`;
+    detail = now.parallel.join(" · ") + (now.unit === "folder" ? ` · ${now.source} 새 메일 ${num(now.new || 0)}통` : "");
+    percent = null;
+  }
   // A quick sync reads only the files added to the bundles. When it has to build everything
   // after all, its load events name other sources too, and the ordinary words stay.
   const added = project.sources.some((s) => s.type === "files" && s.name === now?.source);
