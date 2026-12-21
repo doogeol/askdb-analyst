@@ -76,8 +76,8 @@ def next_due(when: dict, moment: dt.datetime) -> dt.datetime | None:
 
 
 def overdue_long(when: dict, due: dt.datetime, moment: dt.datetime) -> bool:
-    """Whether a whole period passed since the slot: the PC was off or asleep."""
-    return when["every"] != "off" and moment - due > autosync.gap(when["every"], when["hours"])
+    """Allow normal polling jitter (30 seconds) but notice a same-day sleep across a fixed slot."""
+    return when["every"] != "off" and moment - due > dt.timedelta(seconds=90)
 
 
 def at_start(when: dict, due: dt.datetime | None, started: dt.datetime, number: int) -> tuple[dt.datetime | None, bool]:
@@ -87,7 +87,8 @@ def at_start(when: dict, due: dt.datetime | None, started: dt.datetime, number: 
         return due, False
     if not when["catch_up"]:
         return next_due(when, started), False
-    return started + CATCH_UP_AFTER + CATCH_UP_APART * number, True
+    moment = started + CATCH_UP_AFTER + CATCH_UP_APART * number
+    return autosync.opens(when["window"], moment) if when["window"] else moment, True
 
 
 def decide(when: dict, due: dt.datetime | None, moment: dt.datetime, catching: bool) -> tuple[str, dt.datetime | None]:

@@ -20,7 +20,8 @@ import shutil
 import traceback
 from pathlib import Path
 
-from . import boardfiles, boards, chats, dashboard, osdep
+from . import statlog
+from . import boardfiles, boards, chats, dashboard, osdep, projname
 from .boards import BoardError
 from .config import Project
 
@@ -332,7 +333,7 @@ def build(project: Project, item: dict, due: dt.datetime | None) -> dict:
             elif kind == "xlsx":
                 content = boardfiles.to_xlsx(shown, item["title"], notes)
             else:
-                content = boardfiles.to_pptx(shown, item["title"], project.root.name, notes)
+                content = boardfiles.to_pptx(shown, item["title"], projname.title_of(project.root), notes)
             _write(path / f"report.{kind}", content)
             run["files"].append(f"report.{kind}")
         run["result"] = "partial" if failed else "ok"
@@ -361,6 +362,7 @@ def record(project: Project, rid: str, run: dict) -> None:
         if isinstance(old, dict) and STAMP.fullmatch(str(old.get("stamp"))) and old.get("files"):
             shutil.rmtree(folder_of(project, rid) / old["stamp"], ignore_errors=True)
     found["history"] = history[-HISTORY:]
+    statlog.report(project, run)
     if run["due"]:
         found["unseen"] = min(found["unseen"] + 1, HISTORY)
         found["next"] = _iso(next_due(item, max(now(), dt.datetime.fromisoformat(run["due"]))))

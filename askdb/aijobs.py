@@ -34,6 +34,8 @@ from pathlib import Path
 
 from starlette.routing import Route
 
+from . import statlog
+
 STOPPED = "중지했습니다."
 KEEP = 30  # finished jobs kept per project (the oldest finished go first); running ones are always kept
 GONE = 40  # forgotten ids remembered per project
@@ -41,7 +43,7 @@ HOLD_FOR = 45.0  # seconds a report of open items counts; windows report every 1
 MAX_HELD = 200  # items or folders one report may hold, per tree
 TREES = ("wiki", "chats", "dashboards", "sources")
 PUBLIC = ("id", "kind", "running", "stage", "progress", "started_at", "ended_at", "result", "error", "code", "title",
-          "ask", "target", "mode", "path", "folder", "refs", "chats", "scope", "pick", "autopilot")
+          "ask", "target", "mode", "path", "folder", "refs", "chats", "scope", "pick", "autopilot", "type")
 
 
 def now_iso() -> str:
@@ -92,6 +94,9 @@ def start(ctx, hub, kind: str, work, *, title: str = "", target: str | None = No
              "started_at": now_iso(), "ended_at": None, "result": None, "error": None, "code": None,
              "title": title, "target": target, "task": None, "cancelled": False, **meta}
     hub.ai_jobs[state["id"]] = state
+    project = getattr(hub, "stats_project", None)
+    if project:
+        statlog.emit(project, "job.start", a="job", name=target)
     _trim(hub)
 
     def say(stage, progress=None):
@@ -114,6 +119,10 @@ def start(ctx, hub, kind: str, work, *, title: str = "", target: str | None = No
             state.update(error=str(exc) if code else agent.describe_error(exc), code=code or "ai")
         finally:
             state.update(running=False, ended_at=now_iso())
+            if project:
+                statlog.emit(project, "job.done", a="job", name=target,
+                             r=statlog.outcome(state["error"], state["code"] == "stopped"),
+                             d=max(0, statlog.epoch(state["ended_at"]) - statlog.epoch(state["started_at"])) * 1000)
 
     task = state["task"] = asyncio.create_task(run())
     # A task cancelled before it first ran never entered its `try`.
@@ -177,13 +186,23 @@ def write_note(project, record: dict) -> dict:
     if isinstance(path, str) and (project.wiki / path).is_file():
         return {"path": path, "title": record.get("saved_title") or record.get("title") or ""}
     sent = record.get("sent") if isinstance(record.get("sent"), dict) else None  # 위키에 보내기 (wiki_send)
+    if sent is None and not record.get("language_checked"):
+        record = _checked_record(record)
     rel = wiki_fs.new_ai_page(project, record.get("folder") or "", record.get("title") or "AI 초안",
                               record["text"], record["id"], **({} if sent is None else {
                                   "status": "reviewed", "extra": sent.get("meta") or {},
-                                  "fallback": sent.get("fallback") or None, "planned_depth": sent.get("depth")}))
+                                  "fallback": sent.get("fallback") or None, "planned_depth": sent.get("depth")}),
+                              type="mdx" if record.get("type") == "mdx" else "md")
     title = wiki.find(project, rel).title
     journal_put(project, {**{k: v for k, v in record.items() if k != "_path"}, "path": rel, "saved_title": title})
     return {"path": rel, "title": title}
+
+
+def _checked_record(record):
+    from . import document_language
+    language = document_language.Guard(record.get("ask"))
+    return {**record, "text": language.marked(record["text"]), "title": language.clean(record.get("title")),
+            "summary": language.clean(record.get("summary")), "language_checked": True}
 
 
 async def save_note(ctx, project, hub, state: dict, result: dict, folder: str) -> dict:
@@ -191,7 +210,9 @@ async def save_note(ctx, project, hub, state: dict, result: dict, folder: str) -
     update loses nothing: the page is on the disk and the next index finds it."""
     record = {"version": 1, "id": state["id"], "title": result.get("title") or "", "text": result.get("text") or "",
               "folder": folder or "", "ask": state.get("ask") or "", "summary": result.get("summary") or "",
-              "at": now_iso(), "path": None}
+              "at": now_iso(), "path": None, "type": "mdx" if state.get("type") == "mdx" else "md"}
+    record = await ctx.blocking(_checked_record, record)
+    result.update({key: record[key] for key in ("title", "text", "summary")})
     state["journal"] = str(await ctx.blocking(journal_put, project, record))
     async with hub.edit:
         saved = await ctx.blocking(write_note, project, record)
@@ -227,7 +248,7 @@ def restore(ctx, project, hub) -> int:
             "started_at": record.get("at"), "ended_at": record.get("at"), "error": None, "code": None,
             "title": "", "target": None, "task": None, "cancelled": False, "mode": "new", "path": None,
             "ask": record.get("ask") or "", "folder": record.get("folder") or "", "refs": [], "chats": [], "scope": None,
-            "journal": record["_path"],
+            "type": "mdx" if record.get("type") == "mdx" else "md", "journal": record["_path"],
             "result": {"mode": "new", "title": saved["title"], "text": record["text"], "summary": record.get("summary"),
                        "saved": saved, "recovered": late}}
     from . import dash_ai

@@ -513,6 +513,21 @@ def _retired(project: Project) -> set[str]:
 
 
 def _body(page: wiki.Page) -> str:
+    return _read(page)[0]
+
+
+def _read(page: wiki.Page) -> tuple[str, list]:
+    """(the text a reader takes from the page, the notes of lowering). An `.mdx` page is lowered to wiki
+    Markdown (`mdx.lower`): the file, the PDF and the slides draw that text, never the JSX."""
+    text = _saved(page)
+    if page.rel.endswith(".mdx"):
+        from . import mdx
+        done = mdx.lower(mdx.parse(text))
+        return done["markdown"], done["notes"]
+    return text, []
+
+
+def _saved(page: wiki.Page) -> str:
     """The saved body without the marker lines, as `wiki.held_body` normalizes it."""
     text = page.before + (page.block or "") + page.after
     text = wiki.CONTROL.sub("", text.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n"))
@@ -583,7 +598,7 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
         if page.meta.get("from_peer"):  # another PC's content does not flow on (design agent §8.2)
             raise ShareError(FROM_PEER)
         draw = _Draw(project, page.rel, _retired(project), {"mode": keywords_mode}, view)
-        written = _body(page)
+        written, mdx_notes = _read(page)
         body = redact(written, keep_lines=True)[0]
         title = redact(keywords.strip(page.title))[0]
         if redact(md.plain(title))[0] != md.plain(title):  # a title from a heading, its secret split by marks
@@ -632,4 +647,7 @@ def build(project: Project, rel: str, today: dt.date | None = None, evidence: bo
               "apps_shot": counts["apps_shot"], "apps_boxed": counts["apps_boxed"], "apps_on": bool(apps),
               "policy": view.header_policy(),
               "bytes": len(data), "large": len(data) > LARGE_FILE, "sha256": hashlib.sha256(data).hexdigest()}
+    if page.rel.endswith(".mdx"):   # how many things of the note were shown as text or left out, by code
+        report["mdx_notes"] = {code: sum(1 for note in mdx_notes if note["code"] == code)
+                               for code in dict.fromkeys(note["code"] for note in mdx_notes)}
     return Built(data, wiki.file_name(title) + ".html", report, source_sha)

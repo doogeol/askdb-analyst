@@ -13,6 +13,8 @@
 .dt-side>.search{flex:none}
 .dt-adds{flex:none;display:flex;gap:var(--sp-1)}
 .dt-adds>.btn{flex:1 1 0;min-width:0;gap:var(--sp-1);padding-inline:var(--sp-1)}
+.dt-adds>.btn.iconbtn{flex:none;padding-inline:2px}  /* 여러 개 선택, 목록 새로 고치기: icons; the words keep the room */
+.dt-side>.wk-pickbar{margin-block:var(--sp-1)}
 .dt-hint:empty{display:none}
 .dt-none{margin:0;padding:0 var(--sp-1)}
 .dt-tree[hidden],.dt-results[hidden]{display:none}
@@ -35,8 +37,14 @@
 :root[data-mode=app] #v-dash[data-dash=open]>.dt-home,:root[data-mode=app] .dt-landing{display:none}
 .dt-landing[hidden]{display:none}
 /* with no dashboard open the page of one is not shown */
-#v-dash[data-dash=none]>:not(.dt-home,.dt-back,.dt-landing){display:none}
-#v-dash[data-dash=open]>.dt-landing{display:none}
+#v-dash[data-dash=none]>:not(.dt-home,.dt-back,.dt-landing,.dt-heading){display:none}
+#v-dash[data-dash=open]>.dt-landing,#v-dash[data-dash=open]>.dt-heading{display:none}
+.dt-heading{border-bottom:1px solid var(--line)}
+.dt-landing>.empty{margin-block:auto;padding-block:var(--sp-6)}
+.dt-landing>.empty .row{justify-content:center}
+.dt-side .dt-adds>:first-child{flex-grow:1.5;background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.dt-side .dt-adds>:first-child:hover{background:var(--accent-fill);color:var(--on-accent)}
+.dt-home .dt-side{overflow:auto}
 
 /* the dialogs */
 .dt-tpls{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;border:0;min-width:0}

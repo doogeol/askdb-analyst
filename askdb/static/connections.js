@@ -194,7 +194,7 @@ function cardView(card, hooks, rerender) {
     : asked.ok && h("p", { class: "help" }, "방금 확인했습니다. 문제가 없습니다.")),
   !why && card.checked_at && h("p", { class: "help" }, `마지막 확인 ${card.checked_at.slice(0, 16).replace("T", " ")}`),
   h("p", { class: "cx-dest" }, card.destination),
-  card.model_label && h("p", { class: "help" }, `기본 모델 ${card.model_label}`),
+  card.model_label && h("p", { class: "help" }, card.model_label === "기본 모델" ? "연결의 기본 모델 사용" : `기본 모델 · ${card.model_label}`),
   details,
   h("p", { class: "help cx-usage" }, usageLine(card)),
   h("div", { class: "cx-limit" }, h("label", { for: `cx-limit-${id}` }, "동시에"), limits),

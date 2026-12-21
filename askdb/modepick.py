@@ -32,7 +32,8 @@ GREETING = re.compile(r"^(안녕|고마워|감사|ㅎㅎ|ㅋㅋ|좋아|네|응|�
 SPLIT = re.compile(r"(?:그리고|또한|또|아울러|및|와\s|과\s|하고\s|,|;|\?|\n|\d+[.)]\s)")
 ASKS = re.compile(r"[?？]|(?:해\s?줘|해\s?주세요|알려\s?줘|알려\s?주세요|보여\s?줘|정리해|비교해|분석해|찾아\s?줘|"
                   r"설명해|만들어|써\s?줘|어때|인가요|일까|할까)")
-VERSUS = re.compile(r"((?:[^\s,]+\s){0,2}?[^\s,]+?)(?:와|과|랑|하고|\s+vs\.?|\s+대)\s+((?:[^\s,]+\s){0,2}?[^\s,]+?)(?:의)?\s*(?:비교|차이|중)", re.I)
+# Try each word once. A pasted long document must not be scanned from every character.
+VERSUS = re.compile(r"(?<![^\s,])((?:[^\s,]{1,128}\s){0,2}?[^\s,]{1,128}?)(?:와|과|랑|하고|\s+vs\.?|\s+대)\s+((?:[^\s,]{1,128}\s){0,2}?[^\s,]{1,128}?)(?:의)?\s*(?:비교|차이|중)", re.I)
 
 
 @dataclass

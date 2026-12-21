@@ -131,13 +131,15 @@ export const linkKey = (text) => String(text).normalize("NFC").replace(/[\s\x1c-
 export function resolvePage(rel, href, known) {
   let target = String(href);
   try { target = decodeURIComponent(target); } catch { return null; }
-  if (!target || target.length > 300 || SCHEME.test(target) || !/\.md$/i.test(target)) return null;
+  if (!target || target.length > 300 || SCHEME.test(target) || !/\.mdx?$/i.test(target)) return null;
   const parts = String(rel).split("/").slice(0, -1);
   for (const part of target.split("/")) {
     if (part === "..") { if (!parts.length) return null; parts.pop(); } else if (part !== "." && part !== "") parts.push(part);
   }
   const path = parts.join("/").normalize("NFC");
-  return known.has(path) ? path : null;
+  if (known.has(path)) return path;
+  const other = path.endsWith(".mdx") ? path.slice(0, -1) : `${path}x`;   // `x.md` written, `x.mdx` there (or the reverse)
+  return known.has(other) ? other : null;
 }
 
 // What a heading says, for matching `[[page#heading]]`.

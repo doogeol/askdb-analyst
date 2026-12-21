@@ -182,7 +182,7 @@ def routes(ctx) -> list:
         _, project, hub, store = ctx.open_store(request)
         data = await ctx.body(request)
         given = {name: data[name] for name in ("mode", "ask", "path", "base", "from", "to", "evidence", "refs", "chats",
-                                          "answer_mode")
+                                          "answer_mode", "type")
                  if name in data}
         settings, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
         choice, ai = await picked(choice, ai, settings, data)
@@ -215,7 +215,7 @@ def routes(ctx) -> list:
             mode=asked["mode"], path=asked["path"], ask=asked["ask"],
             folder=data.get("folder") if isinstance(data.get("folder"), str) else "",
             refs=[r["path"] for r in asked["refs"]], chats=[c["id"] for c in asked["chats"]],
-            scope=data.get("scope") if "only" in given else None,
+            scope=data.get("scope") if "only" in given else None, type=asked["type"],
             autopilot=data.get("autopilot") is True)  # 알아서 다하기: the note is saved by the job, as always; the log says what was decided
         state["stage"] = "search" if given.get("evidence") else "model"
         return {"id": state["id"]}, 202

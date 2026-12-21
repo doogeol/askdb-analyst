@@ -90,7 +90,8 @@
 .nc-pending .row{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
 
 /* the composer */
-.nc-composer{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border-top:1px solid var(--line);background:var(--bg-subtle)}
+.nc-composer{flex:none;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border-top:1px solid var(--line);background:var(--bg-subtle);max-height:calc(100% - 80px);overflow-y:auto;overscroll-behavior:contain}
+.nc-composer>*{flex-shrink:0}
 .nc-refuse[hidden]{display:none}
 .nc-scope{display:flex;flex-direction:column;gap:var(--sp-1)}
 .nc-scoperow{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
@@ -117,6 +118,14 @@
 .nc-model .nc-modeltext{min-width:0;max-width:9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nc-send[aria-disabled=true]{opacity:.55;cursor:not-allowed}
 .nc-note{margin:0;font:var(--f-meta);color:var(--ink3)}
+:root[data-mode=app] .nc-input{font-size:1rem}
+@media (max-height:680px){
+  .nc-composer{gap:var(--sp-1);padding:var(--sp-1) var(--sp-3) var(--sp-2)}
+  .nc-composer .nc-input{min-height:var(--ctl);height:calc(2.8em + var(--sp-3));padding-block:var(--sp-1)}
+  .nc-thread{padding-block:var(--sp-2);gap:var(--sp-2)}
+  .nc-empty{padding-block:0;gap:var(--sp-1)}
+  .nc-empty .nc-starters{margin-top:0;gap:var(--sp-1)}
+}
 
 /* a citation in an answer, and the passage it leads to */
 .nc-ref{display:inline-flex;align-items:center;min-width:1.6em;min-height:1.4em;margin:0 1px;padding:0 var(--sp-1);border:1px solid var(--accent-edge);border-radius:var(--r-1);background:var(--accent-soft);color:var(--accent-ink);font:var(--f-cap);cursor:pointer;vertical-align:baseline}

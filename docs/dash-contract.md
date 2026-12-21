@@ -30,6 +30,7 @@ Migration (automatic, first `/dash` request, also repaired by running again): `b
 | `POST /dash/move` | `{type, id\|path, to:"folder path or ''", sha?, dry?}` | `{path,id?,sha?}` |
 | `POST /dash/duplicate` | `{id}` | 201 `{id,path,sha}` (new card ids) |
 | `POST /dash/delete` | `{type, id\|path, sha?, dry?}` | `{trash:"<trash id>"}`; dry: `{dashboards:n, cards:n}` |
+| `POST /dash/delete-many` | `{items:[{type, id\|path, sha?}]}` (1~500; 안에 든 것은 폴더와 함께) | `{removed:[{type, id?, path, trash}], failed:[{type, id?, path?, error, code}]}` (항목마다; 없는 것은 `not_found`) |
 | `GET /dash/trash` | | `{items:[{id,type,title,rel,deleted_at,dashboards}], unused:[{asset,bytes}]}` |
 | `POST /dash/trash/{id}/restore` | | `{path,id?}` (taken name: " (복원)") |
 | `DELETE /dash/trash` / `DELETE /dash/trash/{id}` | | `{}`; id is a trash id or an unused asset name; the first empties items and unused assets |

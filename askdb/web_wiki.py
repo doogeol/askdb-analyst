@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import hashlib
+import json
 import time
 import traceback
 from functools import partial
@@ -176,12 +178,26 @@ def routes(ctx) -> list:
                 "limits": {"pages": wiki.MAX_PAGES, "edit": wiki_limits.limit(), "ceiling": wiki_limits.CEILING,
                            "image": IMAGE, "images": IMAGES, "depth": wiki.MAX_DEPTH}}
 
+    def refreshed(project, wanted, revision):
+        # Compare the complete representation, including status, pins and external changes.
+        # No project data is kept across requests. The build state is always sent separately.
+        found = listing(project, wanted)
+        if revision is None:
+            return found
+        payload = json.dumps(found, ensure_ascii=False, separators=(",", ":")).encode()
+        current = hashlib.sha256(payload).hexdigest()
+        if revision == current:
+            return {"revision": current, "unchanged": True}
+        return {**found, "revision": current}
+
     @ctx.api
     async def show(request):
         _, project, hub = ctx.open_project(request)
         state = dict(hub.wiki)  # one moment, before anything is awaited
         running = bool(state.get("running"))
-        found = await ctx.blocking(listing, project, not running)
+        # Building the estimate reads every document chunk. Only the build dialog needs it.
+        wanted = not running and request.query_params.get("plan") != "0"
+        found = await ctx.blocking(refreshed, project, wanted, request.query_params.get("revision"))
         if running:  # what was planned at the start: not counted again at every poll
             found.update(plan=state["plan"], scope=state["scope"])
         build = {"running": running, **{key: state.get(key) for key in ("started_at", "event", "result", "error")}}

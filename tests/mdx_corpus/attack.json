@@ -1,0 +1,777 @@
+[
+ {
+  "name": "script tag",
+  "source": "<script>alert(1)</script>\n",
+  "lowered": "<script>alert(1)</script>\n",
+  "notes": []
+ },
+ {
+  "name": "script tag inline",
+  "source": "text <script>alert(1)</script> text\n",
+  "lowered": "text <script>alert(1)</script> text\n",
+  "notes": []
+ },
+ {
+  "name": "script upper case",
+  "source": "<SCRIPT>alert(1)</SCRIPT>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <SCRIPT>**\n\n```mdx\n<SCRIPT>alert(1)</SCRIPT>\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "SCRIPT"
+   }
+  ]
+ },
+ {
+  "name": "img onerror",
+  "source": "<img src=x onerror=alert(1)>\n",
+  "lowered": "<img src=x onerror=alert(1)>\n",
+  "notes": []
+ },
+ {
+  "name": "img onerror inline",
+  "source": "a <img src=x onerror=\"alert(1)\"> b\n",
+  "lowered": "a <img src=x onerror=\"alert(1)\"> b\n",
+  "notes": []
+ },
+ {
+  "name": "iframe",
+  "source": "<iframe src=\"https://evil.example\"></iframe>\n",
+  "lowered": "<iframe src=\"https://evil.example\"></iframe>\n",
+  "notes": []
+ },
+ {
+  "name": "svg onload",
+  "source": "<svg onload=alert(1)></svg>\n\n<svg/onload=alert(1)>\n",
+  "lowered": "<svg onload=alert(1)></svg>\n\n<svg/onload=alert(1)>\n",
+  "notes": []
+ },
+ {
+  "name": "math tricks",
+  "source": "<math><mtext><table><mglyph><style><img src onerror=alert(1)>\n",
+  "lowered": "<math><mtext><table><mglyph><style><img src onerror=alert(1)>\n",
+  "notes": []
+ },
+ {
+  "name": "style attribute on div",
+  "source": "<div style=\"background:url(javascript:alert(1))\" class=\"x\" id=\"y\">\nt\n</div>\n",
+  "lowered": "t\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "style"
+   }
+  ]
+ },
+ {
+  "name": "style attribute on component",
+  "source": "<Callout style={{ color: 'red' }} type=\"tip\">\nt\n</Callout>\n",
+  "lowered": "> [!tip]\n> t\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "style"
+   }
+  ]
+ },
+ {
+  "name": "onClick handler",
+  "source": "<Callout onClick={() => alert(1)} title=\"x\">\nt\n</Callout>\n",
+  "lowered": "> [!note] x\n> t\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onClick"
+   }
+  ]
+ },
+ {
+  "name": "on prefix any case",
+  "source": "<Foo ONCLICK=\"a\" onMouseOver={b} on=\"c\" onerror=\"d\" />\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo ONCLICK=\"a\" onMouseOver={b} on=\"c\" onerror=\"d\" />\n```\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "ONCLICK"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onMouseOver"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "on"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onerror"
+   },
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ]
+ },
+ {
+  "name": "dangerouslySetInnerHTML",
+  "source": "<div dangerouslySetInnerHTML={{ __html: '<img src=x onerror=alert(1)>' }} />\n",
+  "lowered": "",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "dangerouslySetInnerHTML"
+   }
+  ]
+ },
+ {
+  "name": "srcdoc and innerHTML and formaction",
+  "source": "<Foo srcdoc=\"<script>1</script>\" innerHTML=\"x\" formaction=\"javascript:1\" />\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo srcdoc=\"<script>1</script>\" innerHTML=\"x\" formaction=\"javascript:1\" />\n```\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "srcdoc"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "innerHTML"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "formaction"
+   },
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ]
+ },
+ {
+  "name": "javascript href plain",
+  "source": "<Card title=\"x\" href=\"javascript:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href mixed case",
+  "source": "<Card title=\"x\" href=\"JaVaScRiPt:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href with tab",
+  "source": "<Card title=\"x\" href=\"java\tscript:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href with newline",
+  "source": "<Card title=\"x\" href=\"java\nscript:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href with carriage return and nul",
+  "source": "<Card title=\"x\" href=\"jav\u0000a\rscript:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href with leading space",
+  "source": "<Card title=\"x\" href=\"  javascript:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href with entities",
+  "source": "<Card title=\"x\" href=\"jav&#x61;script:alert(1)\">b</Card>\n\n<Card title=\"y\" href=\"javascript&colon;alert(1)\">b</Card>\n\n<Card title=\"z\" href=\"java&Tab;script:alert(1)\">b</Card>\n",
+  "lowered": "**x**\n\nb\n\n**y**\n\nb\n\n**z**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript href as expression",
+  "source": "<Card title=\"x\" href={\"javascript:alert(1)\"}>b</Card>\n\n<Card title=\"y\" href={js}>b</Card>\n",
+  "lowered": "**x**\n\nb\n\n**y**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "javascript image src",
+  "source": "<Image src=\"javascript:alert(1)\" alt=\"x\" />\n",
+  "lowered": "[그림: x]\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "src"
+   }
+  ]
+ },
+ {
+  "name": "data text html",
+  "source": "<Card title=\"x\" href=\"data:text/html,<script>alert(1)</script>\">b</Card>\n\n<Image src=\"data:image/svg+xml;base64,PHN2Zz4=\" alt=\"svg\" />\n",
+  "lowered": "**x**\n\nb\n\n[그림: svg]\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "src"
+   }
+  ]
+ },
+ {
+  "name": "vbscript file blob",
+  "source": "<Card title=\"a\" href=\"vbscript:msgbox(1)\">b</Card>\n\n<Card title=\"b\" href=\"file:///etc/passwd\">b</Card>\n\n<Card title=\"c\" href=\"blob:https://x/1\">b</Card>\n",
+  "lowered": "**a**\n\nb\n\n**b**\n\nb\n\n**c**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "protocol relative and backslash",
+  "source": "<Card title=\"a\" href=\"//evil.example/x\">b</Card>\n\n<Card title=\"b\" href=\"\\\\evil.example\">b</Card>\n\n<Card title=\"c\" href=\"/\\evil.example\">b</Card>\n",
+  "lowered": "**a**\n\nb\n\n**b**\n\nb\n\n**c**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "colon before slash",
+  "source": "<Card title=\"a\" href=\"foo:bar/baz\">b</Card>\n\n<Card title=\"b\" href=\"x?y=z:w\">b</Card>\n",
+  "lowered": "**a**\n\nb\n\n**b**\n\nb\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "safe urls are kept",
+  "source": "<Card title=\"a\" href=\"HTTPS://Example.com/p\">b</Card>\n\n<Card title=\"b\" href=\"./p/q.md#h\">b</Card>\n\n<Card title=\"c\" href=\"#top\">b</Card>\n",
+  "lowered": "**[a](HTTPS://Example.com/p)**\n\nb\n\n**[b](./p/q.md#h)**\n\nb\n\n**[c](#top)**\n\nb\n",
+  "notes": []
+ },
+ {
+  "name": "markdown link javascript in prose",
+  "source": "[x](javascript:alert(1)) and ![y](javascript:alert(1)) and <javascript:alert(1)>\n",
+  "lowered": "[x](javascript:alert(1)) and ![y](javascript:alert(1)) and <javascript:alert(1)>\n",
+  "notes": [],
+  "raw_md_link": true
+ },
+ {
+  "name": "title with link injection",
+  "source": "<Callout title=\"[x](javascript:alert(1))\">\n[a](javascript:alert(2))\n</Callout>\n\n<Card title=\"](javascript:alert(1))\" href=\"https://ok.example\">b</Card>\n",
+  "lowered": "> [!note] \\[x\\](javascript:alert(1))\n> [a](javascript:alert(2))\n\n**[\\](javascript:alert(1))](https://ok.example)**\n\nb\n",
+  "notes": [],
+  "raw_md_link": true
+ },
+ {
+  "name": "alt with link injection",
+  "source": "<Image src=\"a.png\" alt=\"x](javascript:alert(1)) [y\" />\n",
+  "lowered": "![x\\](javascript:alert(1)) \\[y](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "expression string with markdown injection",
+  "source": "{\"[x](javascript:alert(1))\"} and {\"![i](javascript:alert(1))\"}\n",
+  "lowered": "\\[x\\](javascript:alert(1)) and \\!\\[i\\](javascript:alert(1))\n",
+  "notes": []
+ },
+ {
+  "name": "import evil url",
+  "source": "import evil from 'https://evil.example/x.js'\nimport 'evil'\n\ntext\n",
+  "lowered": "text\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 2
+   }
+  ]
+ },
+ {
+  "name": "import side effect only",
+  "source": "import \"evil\"\n",
+  "lowered": "",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "process exit expression",
+  "source": "{process.exit()}\n\ntext {process.env} and {process.exit(1)}\n",
+  "lowered": "`{process.exit()}`\n\ntext `{process.env}` and `{process.exit(1)}`\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "process.exit()"
+   },
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "process.env"
+   },
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "process.exit(1)"
+   }
+  ]
+ },
+ {
+  "name": "alert expression",
+  "source": "{alert(1)}\n\n<Callout title={alert(1)}>x</Callout>\n",
+  "lowered": "`{alert(1)}`\n\n> [!note] alert(1)\n> x\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "alert(1)"
+   }
+  ]
+ },
+ {
+  "name": "template literal injection",
+  "source": "{`${alert(1)}`} and {`${process.exit()}`}\n\n<Foo a={`${x}`} />\n",
+  "lowered": "``{`${alert(1)}`}`` and ``{`${process.exit()}`}``\n\n**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo a={`${x}`} />\n```\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "`${alert(1)}`"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "`${process.exit()}`"
+   },
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Foo"
+   }
+  ]
+ },
+ {
+  "name": "constructor constructor",
+  "source": "{constructor.constructor(\"alert(1)\")()}\n\ninline {constructor.constructor('x')()} text\n",
+  "lowered": "`{constructor.constructor(\"alert(1)\")()}`\n\ninline `{constructor.constructor('x')()}` text\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "constructor.constructor(\"alert(1)\")()"
+   },
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "constructor.constructor('x')()"
+   }
+  ]
+ },
+ {
+  "name": "require fs",
+  "source": "{require(\"fs\").readFileSync(\"/etc/passwd\")}\n\n<Foo a={require('fs')} />\n",
+  "lowered": "`{require(\"fs\").readFileSync(\"/etc/passwd\")}`\n\n**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo a={require('fs')} />\n```\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "require(\"fs\").readFileSync(\"/etc/passwd\")"
+   },
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Foo"
+   }
+  ]
+ },
+ {
+  "name": "export const fetch",
+  "source": "export const x = fetch(\"https://evil.example\")\n\n{x}\n",
+  "lowered": "`{x}`\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "x"
+   }
+  ]
+ },
+ {
+  "name": "export const eval and function",
+  "source": "export const y = eval(\"1\")\nexport const z = () => alert(1)\nexport function w() { alert(1) }\n\n{y} {z} {w}\n",
+  "lowered": "`{y}` `{z}` `{w}`\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 2
+   },
+   {
+    "code": "esm",
+    "line": 3
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "y"
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "z"
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "w"
+   }
+  ]
+ },
+ {
+  "name": "import then use",
+  "source": "import { x } from 'y'\n\n<x.Foo />\n\n<X onClick={x} />\n",
+  "lowered": "<x.Foo />\n\n**지원하지 않는 컴포넌트: <X>**\n\n```mdx\n<X onClick={x} />\n```\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "onClick"
+   },
+   {
+    "code": "unknown_component",
+    "line": 5,
+    "name": "X"
+   }
+  ]
+ },
+ {
+  "name": "spread props",
+  "source": "<Foo {...props} a=\"1\" />\n\n<Foo {...{ onClick: alert }} />\n\n<div {...evil}>t</div>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo {...props} a=\"1\" />\n```\n\n**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo {...{ onClick: alert }} />\n```\n\nt\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "..."
+   },
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 3,
+    "name": "..."
+   },
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Foo"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "..."
+   }
+  ]
+ },
+ {
+  "name": "proto keys as data",
+  "source": "export const __proto__ = { a: 1 }\nexport const constructor = [1]\nexport const x = { \"__proto__\": { polluted: true }, constructor: 1, prototype: 2 }\n\n{x} {constructor} {__proto__}\n\n<Table data={[{ \"__proto__\": 1, \"constructor\": 2, \"hasOwnProperty\": 3, \"toString\": 4 }]} />\n",
+  "lowered": "`{x}` `{constructor}` `{__proto__}`\n\n| \\_\\_proto\\_\\_ | constructor | hasOwnProperty | toString |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 2
+   },
+   {
+    "code": "esm",
+    "line": 3
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "x"
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "constructor"
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "__proto__"
+   }
+  ]
+ },
+ {
+  "name": "proto constant used as data",
+  "source": "export const constructor = [[\"h\"], [\"v\"]]\n\n<Table data={constructor} />\n",
+  "lowered": "| h |\n| --- |\n| v |\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "component named like object builtin",
+  "source": "<constructor />\n\n<Constructor />\n\n<Object.prototype x=\"1\" />\n",
+  "lowered": "<constructor />\n\n**지원하지 않는 컴포넌트: <Constructor>**\n\n```mdx\n<Constructor />\n```\n\n**지원하지 않는 컴포넌트: <Object.prototype>**\n\n```mdx\n<Object.prototype x=\"1\" />\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Constructor"
+   },
+   {
+    "code": "unknown_component",
+    "line": 5,
+    "name": "Object.prototype"
+   }
+  ]
+ },
+ {
+  "name": "html in markdown paragraph",
+  "source": "text with <b onmouseover=alert(1)>bold</b> and <a href=\"javascript:alert(1)\">link</a>\n",
+  "lowered": "text with <b onmouseover=alert(1)>bold</b> and <a href=\"javascript:alert(1)\">link</a>\n",
+  "notes": []
+ },
+ {
+  "name": "allowed lower case with attributes dropped",
+  "source": "<div onclick=\"alert(1)\" class=\"x\" style=\"top:0\">\ninside\n</div>\n\n<span onmouseover=\"a()\">s</span>\n",
+  "lowered": "inside\n\ns\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onclick"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "style"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 5,
+    "name": "onmouseover"
+   }
+  ]
+ },
+ {
+  "name": "details with attributes dropped",
+  "source": "<details open onclick=\"x()\">\n<summary onclick=\"y()\">S</summary>\n\nbody\n</details>\n",
+  "lowered": "**S**\n\nbody\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onclick"
+   },
+   {
+    "code": "unsafe_prop",
+    "line": 2,
+    "name": "onclick"
+   }
+  ]
+ },
+ {
+  "name": "fence with script stays code",
+  "source": "```html\n<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n```\n",
+  "lowered": "```html\n<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n```\n",
+  "notes": []
+ },
+ {
+  "name": "component body with script",
+  "source": "<Callout>\n<script>alert(1)</script>\n\n<img src=x onerror=alert(2)>\n</Callout>\n",
+  "lowered": "> [!note]\n> <script>alert(1)</script>\n>\n> <img src=x onerror=alert(2)>\n",
+  "notes": []
+ },
+ {
+  "name": "unknown component source holds script",
+  "source": "<Evil>\n<script>alert(1)</script>\n</Evil>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Evil>**\n\n```mdx\n<Evil>\n<script>alert(1)</script>\n</Evil>\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Evil"
+   }
+  ]
+ },
+ {
+  "name": "html entities and numeric refs",
+  "source": "&lt;script&gt; &#60;script&#62; &#x3c;img onerror=alert(1)&#x3e;\n",
+  "lowered": "&lt;script&gt; &#60;script&#62; &#x3c;img onerror=alert(1)&#x3e;\n",
+  "notes": []
+ },
+ {
+  "name": "long attribute payload",
+  "source": "<Card title=\"<script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script><script>\" href=\"https://ok.example\">b</Card>\n",
+  "lowered": "**[\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>\\<script\\>](https://ok.example)**\n\nb\n",
+  "notes": []
+ },
+ {
+  "name": "kbd and code with markup",
+  "source": "<kbd><script>1</script></kbd> <code>`x`</code> <strong>[a](javascript:alert(1))</strong>\n",
+  "lowered": "`<script>1</script>` `` `x` `` **[a](javascript:alert(1))**\n",
+  "notes": [],
+  "raw_md_link": true
+ },
+ {
+  "name": "xss in table data",
+  "source": "<Table data={[[\"<script>alert(1)</script>\", \"[x](javascript:alert(1))\"], [\"<img src=x onerror=alert(1)>\", \"x\"]]} />\n",
+  "lowered": "| \\<script\\>alert(1)\\</script\\> | \\[x\\](javascript:alert(1)) |\n| --- | --- |\n| \\<img src\\=x onerror\\=alert(1)\\> | x |\n",
+  "notes": []
+ },
+ {
+  "name": "xss in mermaid and csv",
+  "source": "<Mermaid code=\"graph TD; A[<script>alert(1)</script>]\" />\n\n<Table>\n```csv\n<img src=x onerror=alert(1)>,[a](javascript:alert(1))\n1,2\n```\n</Table>\n",
+  "lowered": "```mermaid\ngraph TD; A[<script>alert(1)</script>]\n```\n\n| \\<img src\\=x onerror\\=alert(1)\\> | \\[a\\](javascript:alert(1)) |\n| --- | --- |\n| 1 | 2 |\n",
+  "notes": []
+ }
+]

@@ -220,10 +220,15 @@ def measure(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def parse(kind: str, path: Path, tmp: Path | None = None):
+def parse(kind: str, path: Path, tmp: Path | None = None, step=None):
     """What a loader needs from one file, read here. Raises extract.Unreadable."""
+    if kind == "pdf_structure":
+        from . import specstore
+
+        raw = path.read_bytes()
+        return (*specstore.structure(tmp, raw, path, step), len(raw), hashlib.sha256(raw).hexdigest())
     if kind == "document":  # .pdf .hwp .hwpx
-        text, notes = extract.text_of(path)
+        text, notes = extract.text_of(path, step) if step and path.suffix.lower() == ".pdf" else extract.text_of(path)
         return (text, notes, *measure(path))
     if kind == "mail":
         from . import mail
@@ -236,7 +241,7 @@ def parse(kind: str, path: Path, tmp: Path | None = None):
 
         return (ingest.office_text(path), *measure(path))
     if kind == "xlsx":
-        return xlsx_sheets(path, tmp)
+        return xlsx_sheets(path, tmp, step)
     if kind == "embedded":  # the pictures (as files in tmp) and tables inside a PDF / Office / ODF / HWPX file
         from . import doctables
 
@@ -253,7 +258,7 @@ def parse(kind: str, path: Path, tmp: Path | None = None):
     raise ValueError(kind)
 
 
-def xlsx_sheets(path: Path, tmp: Path) -> list[tuple[str, list[str], str, int]]:
+def xlsx_sheets(path: Path, tmp: Path, step=None) -> list[tuple[str, list[str], str, int]]:
     """(sheet title, columns, NDJSON file of its rows, how many) of every sheet with a header row."""
     import openpyxl
 
@@ -273,7 +278,9 @@ def xlsx_sheets(path: Path, tmp: Path) -> list[tuple[str, list[str], str, int]]:
                 columns.append(name if name not in columns else f"{name}_{i + 1}")
             out, count = Path(tmp) / f"sheet-{os.getpid()}-{number}.ndjson", 0
             with out.open("w", encoding="utf-8", newline="\n") as handle:
-                for row in rows:
+                for row_no, row in enumerate(rows, 1):
+                    if step and (row_no == 1 or row_no % 1000 == 0):
+                        step(f"시트 {number + 1}/{len(book.worksheets)} · {row_no:,}행")
                     if any(v is not None for v in row):
                         handle.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False, default=jsonable) + "\n")
                         count += 1
@@ -347,7 +354,16 @@ def serve(conn, memory: int = MEMORY_LIMIT) -> None:
             if kind == "check":
                 conn.send(("ok", check(*args, send=conn.send)))
             else:
-                conn.send(("ok", parse(kind, *args)))
+                told = float("-inf")
+
+                def progress(text):
+                    nonlocal told
+                    now = time.monotonic()
+                    if now - told >= MOVED_EVERY:
+                        conn.send(("step", text))
+                        told = now
+
+                conn.send(("ok", parse(kind, *args, step=progress)))
         except extract.Unreadable as exc:
             conn.send(("unreadable", str(exc)))
         except MemoryError:
@@ -433,8 +449,11 @@ class Reader:
     def _ask(self, kind: str, args: tuple, first: float, then: float, hung_first: str, hung_then: str):
         self.conn.send((kind, args))
         limit, reason = first, hung_first
+        # A progress message never extends a parser's absolute deadline.
+        end = time.monotonic() + first if kind != "check" else None
         while True:
-            if not self.conn.poll(limit):
+            left = end - time.monotonic() if end is not None else limit
+            if left <= 0 or not self.conn.poll(left):
                 self._kill()
                 raise extract.Unreadable(reason.format(seconds=limit))
             try:
@@ -449,6 +468,8 @@ class Reader:
             if tag == "opened":
                 limit, reason = then, hung_then
                 self.step("읽기")
+            elif tag == "step":
+                self.step(message[1])
             elif tag == "moved":
                 continue
             elif tag == "ok":
@@ -475,7 +496,7 @@ class Reader:
         the readers' own errors pass unchanged, as before the worker."""
         self.step("읽기")
         if not self.isolated or not self._start():
-            return parse(kind, path, tmp)
+            return parse(kind, path, tmp, step=self.step)
         seconds = parse_timeout(size, base)
         return self._ask(kind, (path, tmp), seconds, seconds, HUNG_PARSE, HUNG_PARSE)
 

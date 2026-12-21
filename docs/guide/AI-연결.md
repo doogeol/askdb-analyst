@@ -2,7 +2,7 @@
 
 > 요약: 질문에 답하는 모델과 askdb를 잇는 다섯 가지 방법(OpenCode, 직접 연결, Claude API, Claude Code, Codex)과, 각각 무엇을 어디로 보내는지, 어떻게 확인하는지 설명합니다.
 
-마지막 확인 버전: 0.8.10.7
+마지막 확인 버전: 0.8.11
 
 ## 연결 방식 한눈에 보기
 
@@ -17,7 +17,7 @@
 
 - 화면: **설정 › AI 연결**. 명령줄: `askdb settings --backend opencode|direct|claude_api|claude_code|codex|none`.
 - 한 연결이 실패하면 오류를 보여 줍니다. 자동 전환(기본 꺼짐)을 켠 경우만 다른 연결로 넘어갑니다([여러 연결](#여러-연결과-동시-실행-085)).
-- askdb 자체는 무료 오픈소스(Apache-2.0)입니다. 연결한 AI 서비스의 사용료는 따로이며 askdb가 정하지 않습니다.
+- askdb 자체는 MITNC-1.0 조건에 따라 무료로 사용할 수 있습니다. 연결한 AI 서비스의 사용료는 따로이며 askdb가 정하지 않습니다.
 - Claude API를 쓰던 경우: 이제 `ANTHROPIC_API_KEY`가 있어도 자동으로 선택되지 않습니다. `askdb settings --backend claude_api`를 한 번 실행하세요(또는 환경 변수 `ASKDB_BACKEND=claude_api`).
 
 <img src="../images/10-settings-ai.png" width="760" alt="설정의 AI 연결: 연결 방식 목록, 찾은 프로그램, 모델 선택, 연결 테스트 단추">

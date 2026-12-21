@@ -1,9 +1,6 @@
-"""The system's file dialog (askdb/pick.py) with a fake runner: nothing is shown, nothing is started.
-A real macOS dialog is opened only with ASKDB_REAL_DIALOG=1 (the last test)."""
-import asyncio
-import base64
+"""askdb's own file browser and the rules for a picked or typed path (askdb/pick.py): a fake server file system
+under tmp_path. Nothing opens a system dialog; there is none."""
 import os
-import sys
 import threading
 import unicodedata
 from pathlib import Path
@@ -12,227 +9,19 @@ import pytest
 
 from askdb import backends, osdep, pick
 
-EVIL = ['"; Remove-Item C:\\ -Recurse; "', "$(calc)", "`whoami`", "'; do shell script \"rm -rf ~\" --"]
+def test_there_is_no_system_dialog_left():
+    for gone in ("Picker", "run", "chain", "build", "plan", "OSASCRIPT", "POWERSHELL_SCRIPT", "diagnosis", "options"):
+        assert not hasattr(pick, gone), gone
 
 
-def opts(kind="folder", **given):
-    return pick.options(kind, given.get("title"), given.get("filters"), given.get("initial"), given.get("name"))
-
-
-class Runner:
-    """Records each call; answers from `replies` in turn: (code, stdout, stderr) or an exception."""
-
-    def __init__(self, *replies):
-        self.replies, self.calls = list(replies), []
-
-    def __call__(self, argv, env, timeout=None, handle=None):
-        self.calls.append((argv, env))
-        reply = self.replies.pop(0)
-        if isinstance(reply, BaseException):
-            raise reply
-        return reply
-
-
-# --- input -------------------------------------------------------------------------------------
-
-def test_options_defaults_and_refusals(tmp_path):
-    assert opts("folder").title == "폴더 선택"
-    assert opts("files").title == "파일 선택"
-    assert opts("save").title == "저장할 위치 선택"
-    for bad in [dict(kind="dir"), dict(title="a\nb"), dict(title="x" * 101), dict(initial=5),
-                dict(name="a/b"), dict(name="..\\x"), dict(filters=[{"name": "x", "patterns": ["*.p st"]}]),
-                dict(filters=[{"name": "x", "patterns": ["rm -rf"]}]), dict(filters=[{"name": "x"}] * 11),
-                dict(filters="*.pst"), dict(filters=[{"name": "x" * 61, "patterns": ["*.pst"]}])]:
-        kind = bad.pop("kind", "file")
+def test_filters_become_extensions_and_bad_ones_are_refused():
+    assert pick.extensions(None) == [] and pick.extensions([]) == []
+    assert pick.extensions([{"name": "Outlook", "patterns": ["*.PST", "*.ost", "*.pst"]}]) == ["pst", "ost"]
+    assert pick.extensions([{"name": "x", "patterns": ["*.pst"]}, {"name": "모두", "patterns": ["*"]}]) == []
+    for bad in ("x", [{"name": "x", "patterns": ["*.ex e"]}], [{"name": "x", "patterns": []}], [5], [{"name": "x"}]):
         with pytest.raises(pick.PickError):
-            opts(kind, **bad)
-    assert opts("folder", initial=str(tmp_path)).initial == osdep.display_path(tmp_path)
-    assert opts("folder", initial=str(tmp_path / "none")).initial == ""
-    assert opts("folder", initial="relative/dir").initial == ""
-    assert opts("folder", initial=f'  "{tmp_path}/"  ').initial == osdep.display_path(tmp_path)
-    found = opts("file", filters=[{"name": "Outlook | (데이터)", "patterns": ["*.pst", "*.ost"]}])
-    assert found.filters == [{"name": "Outlook 데이터", "patterns": ["*.pst", "*.ost"]}]
-    assert found.extensions == ["pst", "ost"]
-    assert opts("file", filters=[{"name": "모두", "patterns": ["*"]}]).extensions == []
-    assert opts("folder", filters=[{"name": "x", "patterns": ["*.pst"]}]).filters == []
+            pick.extensions(bad)
 
-
-def test_winforms_filter_has_no_injected_bar():
-    found = opts("file", filters=[{"name": "백업|*.exe", "patterns": ["*.zip"]}, {"name": "모두", "patterns": ["*"]}])
-    assert pick.winforms_filter(found) == "백업 *.exe (*.zip)|*.zip|모두 (*.*)|*.*"
-
-
-# --- the plan ----------------------------------------------------------------------------------
-
-def test_plan_per_system():
-    none, every = (lambda name: None), (lambda name: f"/usr/bin/{name}")
-    assert pick.plan("folder", None, "windows", none) == ["powershell"]
-    assert pick.plan("folder", None, "mac", none) == ["osascript"]
-    assert pick.plan("folder", None, "linux", every) == ["zenity", "kdialog"]
-    assert pick.plan("folder", None, "linux", lambda name: name == "kdialog" or None) == ["kdialog"]
-    assert pick.plan("folder", None, "linux", none) == []
-
-
-def test_linux_falls_from_zenity_to_kdialog_then_to_the_page():
-    handle, every = pick.Handle(), (lambda name: name)
-    runner = Runner((5, b"", b"Gtk-WARNING: cannot open display"), (0, "/home/kim/자료\n".encode(), b""))
-    found = pick.chain(opts(), handle, runner, "linux", every)
-    assert [argv[0] for argv, _ in runner.calls] == ["zenity", "kdialog"]
-    assert found == {"status": "picked", "paths": ["/home/kim/자료"], "display": ["/home/kim/자료"]}
-    runner = Runner(FileNotFoundError(), (3, b"", b"kdialog: no display"))
-    found = pick.chain(opts(), handle, runner, "linux", every)
-    assert found["status"] == "fallback" and found["reason"] == "failed"
-    assert "zenity: FileNotFoundError" in found["detail"] and "kdialog: no display" in found["detail"]
-    assert pick.chain(opts(), handle, Runner(), "linux", lambda name: None)["reason"] == "no_dialog"
-
-
-def test_zenity_cancel_stops_the_chain():
-    runner = Runner((1, b"", b""))
-    assert pick.chain(opts(), pick.Handle(), runner, "linux", lambda name: name) == {"status": "cancelled"}
-    assert len(runner.calls) == 1
-
-
-# --- the commands ------------------------------------------------------------------------------
-
-def test_powershell_script_never_holds_a_value(tmp_path):
-    scripts = set()
-    for value in EVIL:
-        for kind in pick.KINDS:
-            call = pick.build("powershell", opts(kind, title=value, name=value.replace("\\", "")[:50].replace("/", "")))
-            assert call.argv[0].lower().endswith("powershell.exe")
-            for flag in ("-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand"):
-                assert flag in call.argv
-            assert call.argv[call.argv.index("-WindowStyle") + 1] == "Hidden"
-            assert call.argv[call.argv.index("-ExecutionPolicy") + 1] == "Bypass"
-            script = call.argv[-1]
-            scripts.add(script)
-            assert value not in " ".join(call.argv)
-            assert call.env["ASKDB_PICK_TITLE"] == value and call.env["ASKDB_PICK_KIND"] == kind
-    assert len(scripts) == 1
-    text = base64.b64decode(scripts.pop()).decode("utf-16-le")
-    assert text == pick.POWERSHELL_SCRIPT
-    assert "$env:ASKDB_PICK_TITLE" in text and "TopMost = $true" in text
-
-
-def test_powershell_initial_is_only_in_the_environment(tmp_path):
-    folder = tmp_path / "$(calc)"
-    folder.mkdir()
-    call = pick.build("powershell", opts("save", initial=str(folder), name="보고서.xlsx",
-                                         filters=[{"name": "엑셀", "patterns": ["*.xlsx"]}]))
-    assert call.env["ASKDB_PICK_INITIAL"] == osdep.display_path(folder)
-    assert call.env["ASKDB_PICK_FILTER"] == "엑셀 (*.xlsx)|*.xlsx"
-    assert call.env["ASKDB_PICK_NAME"] == "보고서.xlsx"
-    assert str(folder) not in " ".join(call.argv)
-
-
-def test_osascript_values_only_after_the_script(tmp_path):
-    call = pick.build("osascript", opts("files", title=EVIL[3], initial=str(tmp_path),
-                                        filters=[{"name": "Outlook", "patterns": ["*.pst", "*.ost"]}]))
-    assert call.argv[:3] == ["/usr/bin/osascript", "-e", pick.OSASCRIPT]
-    assert call.argv[3:] == ["files", EVIL[3], osdep.display_path(tmp_path), "", "pst", "ost"]
-    assert EVIL[3] not in pick.OSASCRIPT and "on run argv" in pick.OSASCRIPT and "activate" in pick.OSASCRIPT
-
-
-def test_zenity_and_kdialog_argument_lists(tmp_path):
-    call = pick.build("zenity", opts("files", title="고르기", initial=str(tmp_path),
-                                     filters=[{"name": "Outlook", "patterns": ["*.pst"]}]), home="/home/kim")
-    start = osdep.display_path(tmp_path)
-    assert call.argv == ["zenity", "--file-selection", "--title=고르기", "--multiple", "--separator=\n",
-                         f"--filename={start}/", "--file-filter=Outlook | *.pst"]
-    call = pick.build("zenity", opts("save", name="a.xlsx"), home="/home/kim")
-    assert call.argv == ["zenity", "--file-selection", "--title=저장할 위치 선택", "--save", "--confirm-overwrite",
-                         "--filename=/home/kim/a.xlsx"]
-    call = pick.build("zenity", opts("folder"), home="/home/kim")
-    assert "--directory" in call.argv and call.cancel_codes == (1,)
-    call = pick.build("kdialog", opts("files", filters=[{"name": "x", "patterns": ["*.pst", "*.ost"]}]), home="/home/kim")
-    assert call.argv == ["kdialog", "--title", "파일 선택", "--getopenfilename", "/home/kim", "*.pst *.ost",
-                         "--multiple", "--separate-output"]
-    assert pick.build("kdialog", opts("folder"), home="/h").argv == ["kdialog", "--title", "폴더 선택",
-                                                                    "--getexistingdirectory", "/h"]
-
-
-# --- output ------------------------------------------------------------------------------------
-
-def test_decodes_korean_paths_from_cp949_and_utf8(monkeypatch):
-    monkeypatch.setattr(pick.shellfind, "code_pages", lambda windows: ["cp949"])
-    call = pick.build("powershell", opts("files"))
-    path = "C:\\Users\\이름\\문서\\자료.pst"
-    for raw in ((f"OK\t{path}\r\n").encode("cp949"), (f"OK\t{path}\r\n").encode("utf-8")):
-        assert pick.parse(call, 0, raw, b"") == ("picked", [path])
-    assert pick.parse(call, 0, b"CANCEL\r\n", b"") == ("cancelled", "")
-    assert pick.parse(call, 2, b"", "형식 오류".encode("cp949"))[0] == "failed"
-
-
-def test_osascript_output_becomes_nfc():
-    call = pick.build("osascript", opts("folder"))
-    nfd = unicodedata.normalize("NFD", "/Users/kim/한글 폴더/")
-    outcome, paths = pick.parse(call, 0, f"OK\t{nfd}\n".encode(), b"")
-    assert outcome == "picked" and paths == [unicodedata.normalize("NFC", nfd)]
-    assert pick.result_of(paths, "mac")["paths"] == ["/Users/kim/한글 폴더"]
-    assert pick.parse(call, 0, b"CANCEL\n", b"") == ("cancelled", "")
-    assert pick.parse(call, 1, b"", b"execution error: Not authorized (-1743)")[0] == "failed"
-
-
-# --- the picker --------------------------------------------------------------------------------
-
-class Blocking:
-    """A dialog that stays open until it is cancelled."""
-
-    def __init__(self):
-        self.started, self.calls = threading.Event(), 0
-
-    def __call__(self, argv, env, timeout=None, handle=None):
-        self.calls += 1
-        self.started.set()
-        while not handle.cancelled:
-            threading.Event().wait(0.01)
-        return None, b"", b""
-
-
-def test_one_dialog_at_a_time_and_cancel():
-    runner = Blocking()
-    picker = pick.Picker(runner, "mac")
-
-    async def scenario():
-        first = asyncio.create_task(picker.start("folder"))
-        await asyncio.to_thread(runner.started.wait, 5)
-        assert picker.state()["open"] and picker.state()["kind"] == "folder"
-        with pytest.raises(pick.Busy):
-            await picker.start("file")
-        assert picker.cancel() is True
-        return await asyncio.wait_for(first, 5)
-
-    assert asyncio.run(scenario()) == {"status": "cancelled"}
-    assert picker.state() == {"open": False, "kind": None, "since": None}
-    assert picker.cancel() is False
-    assert runner.calls == 1
-
-
-def test_run_kills_the_process_on_cancel():
-    handle = pick.Handle()
-    box = []
-    thread = threading.Thread(target=lambda: box.append(pick.run([sys.executable, "-c", "import time; time.sleep(30)"],
-                                                                 {}, None, handle)))
-    thread.start()
-    for _ in range(500):
-        if handle.process is not None:
-            break
-        threading.Event().wait(0.01)
-    handle.cancel()
-    thread.join(10)
-    assert not thread.is_alive() and box[0][0] is None
-    assert pick.run(["x"], {}, None, handle) == (None, b"", b"")  # a cancelled handle starts nothing
-
-
-def test_run_passes_values_in_the_environment():
-    # The child writes UTF-8 bytes itself: a piped stdout on Windows is cp1252 and cannot hold 제목.
-    code, out, _ = pick.run([sys.executable, "-c",
-                             "import os, sys; sys.stdout.buffer.write(os.environ['ASKDB_PICK_TITLE'].encode('utf-8'))"],
-                            {"ASKDB_PICK_TITLE": "제목 $(calc)"})
-    assert code == 0 and out.decode().strip() == "제목 $(calc)"
-
-
-# --- check_path --------------------------------------------------------------------------------
 
 def codes(report, key="problems"):
     return [item["code"] for item in report[key]]
@@ -387,23 +176,3 @@ def test_list_dir_lists_a_link_that_cannot_be_entered(tmp_path):
     found = pick.list_dir(str(tmp_path), True)
     assert {"name": "link", "enter": False} in found["dirs"]
     assert [f["name"] for f in found["files"]] == ["f.pst"]
-
-
-# --- a real dialog (opt-in) --------------------------------------------------------------------
-
-@pytest.mark.skipif(sys.platform != "darwin" or os.environ.get("ASKDB_REAL_DIALOG") != "1",
-                    reason="opens a real macOS dialog: ASKDB_REAL_DIALOG=1")
-def test_real_macos_dialog_can_be_cancelled_by_the_picker():
-    picker = pick.Picker()
-
-    async def scenario():
-        task = asyncio.create_task(picker.start("folder", "askdb 시험: 곧 닫힙니다"))
-        for _ in range(100):
-            await asyncio.sleep(0.05)
-            if picker.state()["open"]:
-                break
-        await asyncio.sleep(1.5)
-        assert picker.cancel()
-        return await asyncio.wait_for(task, 10)
-
-    assert asyncio.run(scenario()) == {"status": "cancelled"}

@@ -86,7 +86,7 @@ def test_plain_entries_say_so_in_their_meta_and_their_basis():
     assert 'mode === "plain"' in meta and '"일반 대화"' in meta
     assert "mode: entry.mode, lookup: entry.lookup" in ask
     assert "일반 대화 — 자료 없이 답함" in basis and "일반 대화 — 자료를 찾아보고 답함" in basis
-    assert re.search(r'export const has = \(entry, parts\) => !!\(entry\.mode_info\?\.helpers > 0 \|\| entry\.mode === "plain"', basis)
+    assert re.search(r'export const has = \(entry, parts\) => !!\(entry\.assumptions\?\.length \|\| entry\.clarification \|\| entry\.mode_info\?\.helpers > 0 \|\| entry\.mode === "plain"', basis)
 
 
 def test_the_head_shows_the_mode():

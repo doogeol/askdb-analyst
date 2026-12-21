@@ -9,7 +9,7 @@
 //
 // Exports: hooks(app, {rel, mode}) -> the markdown.js ctx entries (htmlPreview, svgPreview, codeBlock wrapper);
 //          exportPdf(app, rel, fallback)  the note as a PDF from the server, or `fallback()` (print) without a browser.
-import { h, btn, icon, fill, openDialog, codeBlock, toast, busy } from "./ui.js";
+import { h, btn, icon, fill, openDialog, codeBlock, toast, busy, num } from "./ui.js";
 import { runFrame } from "./ask.js";
 import { fitFrame, fitId, routeMessage } from "./appfit.js";
 
@@ -182,7 +182,7 @@ function chartBlock(code, key) {
   return h("div", { class: "wk-chart" }, h("div", { class: "figure" }, box), h("div", { class: "wk-fig-bar" }, toggle), source);
 }
 
-const valueText = (v) => (v === null || v === undefined ? "–" : typeof v === "number" ? v.toLocaleString("ko-KR") : String(v));
+const valueText = (v) => (v === null || v === undefined ? "–" : typeof v === "number" ? num(v) : String(v));
 
 function kpiBlock(code) {
   const spec = jsonOf(code);

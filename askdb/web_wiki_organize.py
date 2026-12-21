@@ -20,6 +20,7 @@ from .web_wiki_tree import gated
 
 MAX_NOTES = 200
 MAX_ITEMS = 200
+MAX_DELETE = 500  # a delete goes to the trash, so it can be taken back
 MAX_GROUPS = 30
 
 
@@ -82,12 +83,12 @@ def read_reply(reply: str, notes: list[dict], folders: list[str]) -> dict:
 
 
 def routes(ctx) -> list:
-    def items_of(data: dict) -> list[dict]:
+    def items_of(data: dict, limit: int = MAX_ITEMS) -> list[dict]:
         items = data.get("items")
-        if not (isinstance(items, list) and 1 <= len(items) <= MAX_ITEMS and all(
+        if not (isinstance(items, list) and 1 <= len(items) <= limit and all(
                 isinstance(i, dict) and isinstance(i.get("path"), str) and i.get("type") in ("page", "folder")
                 for i in items)):
-            raise ctx.ApiError(400, f"items: 경로와 종류가 있는 항목 1~{MAX_ITEMS}개여야 합니다.")
+            raise ctx.ApiError(400, f"items: 경로와 종류가 있는 항목 1~{limit}개여야 합니다.")
         paths = [wiki.nfc(i["path"]) for i in items]
         # What sits in a chosen folder goes with it.
         return [i for i, p in zip(items, paths) if not any(
@@ -121,20 +122,21 @@ def routes(ctx) -> list:
     @ctx.api
     async def delete_many(request):
         _, project, hub = ctx.open_project(request)
-        items = items_of(await ctx.body(request))
+        items = items_of(await ctx.body(request), MAX_DELETE)
 
         def run():
-            ids, failed = [], []
+            ids, failed, removed = [], [], []
             for item in items:
                 try:
                     ids.append(wiki_fs.delete(project, item["path"], item["type"],
                                               item.get("sha") if item["type"] == "page" else None))
+                    removed.append(item["path"])
                 except (wiki.WikiError, OSError) as exc:
                     failed.append(failure(item, exc))
-            return ids, failed
+            return ids, failed, removed
 
-        ids, failed = await gated(ctx, hub, project, True, run)
-        return {"ids": ids, "failed": failed}
+        ids, failed, removed = await gated(ctx, hub, project, True, run)
+        return {"ids": ids, "removed": removed, "failed": failed}
 
     @ctx.api
     async def propose(request):
@@ -163,7 +165,7 @@ def routes(ctx) -> list:
                                 return await backends.complete(choice, prompt, root, max_tokens=agent.MAX_OUTPUT, loose=True)
 
                         # a long answer that reached the output window is continued and stitched, never used in part
-                        reply, _ = await wiki_longgen.generate(call, text)
+                        reply, _ = await wiki_longgen.generate(call, text, check=False)
                         reply = koguard.guard_text(reply, evidence=(text,))[0]  # 언어 점검: folder names
             except backends.Cut:
                 raise ctx.ApiError(422, "모델의 답이 중간에 끊겼습니다. 다시 시도하세요.", "cut") from None

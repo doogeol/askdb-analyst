@@ -330,7 +330,7 @@ export function view(patch, { mode = "unified", lang = "", key = "", chunk = CHU
     }
     lists.forEach((list, i) => list.append(parts[i]));
     more.hidden = drawn >= rows.length;
-    if (!more.hidden) more.textContent = `더 보기 (${(rows.length - drawn).toLocaleString("ko-KR")}줄 남음)`;
+    if (!more.hidden) more.textContent = `더 보기 (${num(rows.length - drawn)}줄 남음)`;
     if (key && drawn > chunk) shownRows.set(key, drawn);
   }
   draw(Math.max(chunk, shownRows.get(key) || 0));
@@ -702,6 +702,7 @@ function fileButton(f, current, onclick) {
 // --- the 비교 view -----------------------------------------------------------------------------
 
 let repoBox = null;
+let presets, presetHome;
 let app, root, introBox, formBox, resultBox, headFor = "", asked = 0, turn = 0;
 let sides, context, gitSource, taken, result, error, pending, shown;
 const gitData = new Map();  // source -> {loading, error, refs, commits, remote, branches, stamp}
@@ -724,6 +725,9 @@ function clear() {
 export function init(given) {
   app = given;
   root = document.getElementById("v-diff");
+  presets = h("div", { class: "dv-presets", role: "group", "aria-label": "비교 방식" });
+  presetHome = h("div", { class: "dv-preset-home" }, presets);
+  app.pane("sources", presets, presetHome, { view: "diff", rail: false });
   clear();
   const reshape = () => {
     for (const node of document.querySelectorAll(".diffblock")) node.repaint?.();
@@ -854,8 +858,25 @@ function contextSelect(key) {
     } }, CONTEXTS.map(([value, label]) => h("option", { value, selected: value === context }, label))));
 }
 
+// Switch both columns together without discarding either draft or starting a comparison.
+function drawPresets() {
+  const pair = (a, b, label, glyph) => btn(label, () => {
+    sides[0].kind = a;
+    sides[1].kind = b;
+    drawForm();
+    const field = a === "text" ? "text" : a === "git" ? "source" : "pick";
+    formBox.querySelector(`[data-key=dv-${field}-0]`)?.focus();
+  }, { kind: "quiet", glyph, attrs: { "data-key": `dv-pair-${a}-${b}`,
+    "aria-pressed": String(sides[0].kind === a && sides[1].kind === b) } });
+  fill(presets, h("p", { class: "pn-cap", "aria-hidden": "true" }, "비교 방식"),
+    pair("file", "file", "파일 두 개", "folder"), pair("text", "text", "글 두 개", "edit"),
+    pair("file", "text", "파일과 글", "doc"),
+    gitSources().length > 0 && pair("git", "git", "Git 버전", "git"));
+}
+
 function drawForm() {
   if (!formBox) return;
+  drawPresets();
   fill(formBox, h("form", { class: "dv-form", novalidate: true, onsubmit: (e) => { e.preventDefault(); compare(); } },
     sideFields(0),
     btn(null, swap, { kind: "iconbtn dv-swap", glyph: "swap",
@@ -1156,7 +1177,7 @@ function drawResult() {
   fill(introBox, intro());
   if (!result) {
     fill(resultBox, pending ? skeleton() : error ? errorCallout(error) : emptyState({ glyph: "diff",
-      title: "두 쪽을 고르고 비교하세요", text: "비교를 누르면 바뀐 파일과 줄이 여기에 표시됩니다." }));
+      title: "두 쪽을 고르고 비교하세요", text: "비교를 누르면 바뀐 파일과 줄이 여기에 표시됩니다.", extra: presetHome }));
     return;
   }
   if (!result.files.length) {

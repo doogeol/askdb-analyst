@@ -2,10 +2,11 @@
 // made or changed (edit)`. board.js draws the frame (title, state, menu); this file draws what is inside.
 // A type this version does not know gets the placeholder, and the file keeps the card as it was. Everything
 // from the server reaches the page as text nodes or attributes; none of the SQL is ever here.
-import { h, btn, icon, dataTable, codeBlock, openDialog, busy } from "./ui.js";
+import { h, btn, icon, dataTable, codeBlock, openDialog, busy, num as safeNum } from "./ui.js";
 import { renderText } from "./markdown.js";
 import { diagramNode } from "./wikidiagram.js";
 import { checkIn } from "./tableqa.js";
+import { mindmapNode } from "./mindmap.js";
 import * as relpics from "./relpics.js";
 import * as keywords from "./keywords.js";
 
@@ -34,17 +35,33 @@ export const nameOf = (card) => (specOf(card.type).titled ? card.title : null) |
 // --- helpers --------------------------------------------------------------------------------------------
 
 const widths = new ResizeObserver((entries) => {
-  for (const { target } of entries) drawChart(target);
+  for (const { target } of entries) {
+    const box = specs.has(target) ? target : target.querySelector(":scope > .figure > .chart");
+    if (box) drawChart(box);
+  }
 });
 const specs = new WeakMap();
 
 function drawChart(box) {
   const width = Math.round(box.clientWidth);
-  if (!width || box.dataset.width === String(width)) return;
+  if (!width) return;
+  const spec = specs.get(box);
+  const body = box.closest(".dc-card.t-query > .dc-body");
+  // Grid rows have a fixed height. Leave space for the table toggle, caption and legend.
+  // Stacked cards on a phone grow with their content, so keep the plot's natural aspect.
+  if (body && !box.dataset.width) widths.observe(body);
+  const fixed = body && getComputedStyle(body).overflowY === "auto";
+  const extra = 36 + (spec.title ? 28 : 0) + (spec.series?.length > 1 ? 26 : 0);
+  const maxHeight = fixed ? Math.max(160, body.clientHeight - extra) : undefined;
+  if (box.dataset.width === String(width) && box.dataset.room === String(maxHeight || 0)) return;
+  const focus = box.contains(document.activeElement)
+    ? (document.activeElement.matches(".ch-tablebtn") ? ".ch-tablebtn" : ".ch-svg") : null;
   box.dataset.width = String(width);
+  box.dataset.room = String(maxHeight || 0);
   box.textContent = "";
   try {
-    window.drawChart(box, document.getElementById("tip"), specs.get(box));
+    window.drawChart(box, document.getElementById("tip"), spec, { maxHeight });
+    if (focus) box.querySelector(focus)?.focus({ preventScroll: true });
   } catch (failure) {
     console.error(failure);
     box.textContent = "차트를 그릴 수 없습니다.";
@@ -88,6 +105,7 @@ export function markdown(env, text, { code = false } = {}) {
       src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(source)}` }), source, "svg")),
     deck: (source) => codeBlock(source),
     diagram: (code, lang) => diagramNode(app, code, false, lang),
+    mindmap: (code) => mindmapNode(app, code, {}),
     table: simpleTable,
     openExternal: (url) => app.openExternal(url),
   };
@@ -136,7 +154,7 @@ function ask({ title, fields, read, ok = "확인", wide = false, focus }) {
 // --- query: a pinned answer or a saved question, re-run by the server from its stored SQL --------------------
 
 const shortTime = (iso) => String(iso || "").slice(5, 16).replace("T", " ");
-const num = (n) => Number(n).toLocaleString("ko-KR");
+const num = (n) => safeNum(Number(n));
 
 // A number card of a kept table: one row with a number in it, the column name as its label.
 function numberOf(data) {
@@ -151,7 +169,7 @@ function resultView(card, data, { view, chart, number }, key) {
   if (view === "number" && figure) {
     const value = figure.value;
     return h("p", { class: "dc-number" },
-      h("strong", null, typeof value === "number" ? value.toLocaleString("ko-KR") : String(value ?? "-")),
+      h("strong", null, typeof value === "number" ? safeNum(value) : String(value ?? "-")),
       h("span", null, figure.label));
   }
   if (view === "chart" && chart) {
@@ -201,7 +219,7 @@ function queryBody(card, env) {
   if (card.view === "number") {
     const value = card.number.value;
     return h("p", { class: "dc-number" },
-      h("strong", null, typeof value === "number" ? value.toLocaleString("ko-KR") : String(value ?? "-")),
+      h("strong", null, typeof value === "number" ? safeNum(value) : String(value ?? "-")),
       h("span", null, keywords.decorate(card.number.label ?? "")));  // a label in words: marks like an answer's
   }
   if (card.view === "chart" && card.chart) {
@@ -350,7 +368,7 @@ register("wiki", {
 
 // --- diagram: the in-app renderer, with its source one press away ---------------------------------------------
 
-const langOf = (card) => (card?.lang === "mermaid" || card?.lang === "wave" ? card.lang : "diagram");
+const langOf = (card) => (card?.lang === "mermaid" || card?.lang === "wave" || card?.lang === "mindmap" ? card.lang : "diagram");
 
 register("diagram", {
   label: "다이어그램", glyph: "diagram", titled: true,
@@ -362,7 +380,7 @@ register("diagram", {
       toggle.setAttribute("aria-expanded", String(!code.hidden));
       toggle.textContent = code.hidden ? "원본 보기" : "원본 닫기";
     }, { kind: "quiet small", attrs: { "aria-expanded": "false", "data-key": `dc-source-${card.id}` } });
-    return h("div", { class: "dc-diagram" }, diagramNode(app, card.source, false, langOf(card)),
+    return h("div", { class: "dc-diagram" }, langOf(card) === "mindmap" ? mindmapNode(app, card.source, {}) : diagramNode(app, card.source, false, langOf(card)),
       h("div", { class: "dc-diagram-foot" }, toggle), code);
   },
   edit(card) {
@@ -370,7 +388,7 @@ register("diagram", {
     const source = area("dc-diagram-source", 12, 20000, card?.source || "");
     source.classList.add("mono");
     const kind = h("select", { class: "input", id: "dc-diagram-lang" },
-      [["diagram", "상자 다이어그램"], ["mermaid", "mermaid"], ["wave", "파형 (wave)"]].map(([value, label]) => h("option", { value }, label)));
+      [["diagram", "상자 다이어그램"], ["mermaid", "mermaid"], ["wave", "파형 (wave)"], ["mindmap", "마인드맵"]].map(([value, label]) => h("option", { value }, label)));
     kind.value = langOf(card);
     return ask({ title: card ? "다이어그램 고치기" : "다이어그램 카드", wide: true, ok: card ? "바꾸기" : "넣기", focus: source,
       fields: [labelled(title, "이름"), labelled(kind, "종류"),
@@ -391,10 +409,16 @@ register("app", {
 // --- slot: a place held for an answer -------------------------------------------------------------------------
 
 const WANT = { number: "숫자", chart: "차트", table: "표", app: "웹 앱" };
+const SLOT_ICON = { number: "gauge", chart: "trend", table: "table", app: "window" };
 
 register("slot", {
   label: "빈 칸", glyph: "plus",
-  body: (card, env) => h("div", { class: "dc-slot" },
-    h("p", { class: "dc-wait" }, `${WANT[card.want] || "카드"} 자리${card.hint ? ` · ${card.hint}` : ""}`),
-    card.want !== "app" && btn("채우기", () => env.fill(card), { kind: "small", glyph: "plus", attrs: { "data-key": `dc-fill-${card.id}` } })),
+  body: (card, env) => {
+    const name = WANT[card.want] || "카드";
+    const fillable = card.want !== "app";
+    return h(fillable ? "button" : "div", { class: "dc-slot", title: card.hint || null,
+      ...(fillable ? { type: "button", "data-key": `dc-fill-${card.id}`, onclick: () => env.fill(card) } : {}) },
+    h("span", { class: "dc-slot-label" }, icon(SLOT_ICON[card.want] || "plus"), fillable ? `${name} 채우기` : `${name} 자리`),
+    card.hint && h("span", { class: "help" }, card.hint));
+  },
 });

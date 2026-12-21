@@ -850,3 +850,12 @@ def test_the_card_confirms_open_mode_while_sharing_is_off_and_then_turns_it_on(p
         assert on.status_code == 200, on.text
         c.put("/api/share", json={"enabled": False})
         assert c.get("/api/share").json()["open_confirmed"] is False, "turning sharing off takes the confirmation back"
+
+
+def test_link_dialog_knows_when_personal_address_disappears(project, pc):
+    share.save_settings({"enabled": True, "address": LAN, "address_auto": False})
+    with client(project) as c:
+        assert c.get(BOOKS).json()["personal_ready"]
+        pc["table"] = [item(LAN2)]
+        assert c.get(BOOKS).json()["personal_ready"] is False
+        assert not pc["bound"]

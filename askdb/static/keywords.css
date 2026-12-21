@@ -22,14 +22,13 @@
 .kw{--kw-c:var(--kw-key);color:color-mix(in srgb,var(--kw-c) var(--kw-mix),var(--kw-ink));-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .kw-k{--kw-c:var(--kw-key);font-weight:var(--kw-weight)}
 .kw-n{--kw-c:var(--kw-num);font-variant-numeric:tabular-nums;text-decoration:underline dotted var(--kw-line);text-underline-offset:.2em;text-decoration-color:currentColor}
-/* the bar is the span's own left edge, so it never wraps away from the word (an inline-block before it would) */
-.kw-w{--kw-c:var(--kw-warn);font-weight:var(--kw-weight);border-left:.2em solid currentColor;padding-left:.2em}
+.kw-w{--kw-c:var(--kw-warn);font-weight:var(--kw-weight);background-color:rgba(232,117,41,.13)}
 .kw-d{--kw-c:var(--kw-decision);font-weight:var(--kw-weight);text-decoration:underline solid var(--kw-line);text-underline-offset:.2em;text-decoration-color:currentColor}
 .kw-t{--kw-c:var(--kw-name);font-family:var(--mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:.92em}
 /* inside bold or a link the cue stays, the colour follows the run */
 :is(strong,b) .kw{font-weight:700}
 .md-link .kw,a .kw{color:inherit}
-:root[data-kw=off] .kw{color:inherit;font:inherit;text-decoration:none;border:0;padding:0}
+:root[data-kw=off] .kw{color:inherit;font:inherit;text-decoration:none;background:transparent;border:0;padding:0}
 
 /* 찾기 and search snippets keep their own look: a background mark, never a keyword colour */
 mark .kw,.kw mark{color:inherit}
@@ -37,7 +36,7 @@ mark .kw,.kw mark{color:inherit}
 /* forced colours: system colours only; the cues carry the kinds */
 @media (forced-colors:active){
 .kw{color:CanvasText;forced-color-adjust:auto}
-.kw-w{border-left-color:CanvasText}
+.kw-w{text-decoration:underline double}
 .kw-n,.kw-d{text-decoration-color:CanvasText}}
 
 /* print: the light palette on white with every cue, so a grayscale print still tells the kinds apart */

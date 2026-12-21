@@ -430,7 +430,7 @@ def _mentions(project) -> bytes | None:
             folders[:] = [f for f in folders if not osdep.is_link(os.path.join(here, f))]
             for file in names:
                 path = os.path.join(here, file)
-                if file.lower().endswith(".md") and not osdep.is_link(path):
+                if file.lower().endswith((".md", ".mdx")) and not osdep.is_link(path):
                     seen += 1
                     if seen > MAX_TRASH_FILES:
                         return None
@@ -591,7 +591,7 @@ def _references(project) -> list[tuple[str, str, bytes | None]]:
         folders[:] = sorted(f for f in folders if not osdep.is_link(os.path.join(here, f)))
         for file in sorted(names):
             path = os.path.join(here, file)
-            if not file.lower().endswith(".md") or osdep.is_link(path):
+            if not file.lower().endswith((".md", ".mdx")) or osdep.is_link(path):
                 continue
             rel = Path(path).relative_to(project.wiki).as_posix()
             kind = "trash" if rel.startswith(".trash/") else "page"

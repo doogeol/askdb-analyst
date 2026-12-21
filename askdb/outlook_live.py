@@ -75,7 +75,9 @@ NO_CONSENT = "Outlook 앱에서 읽기는 동의한 경우에만 씁니다. 자�
 NOT_WINDOWS = "Outlook 앱에서 읽기는 Windows의 클래식 Outlook에서만 됩니다"
 KEPT = " 이전에 읽은 메일은 그대로 둡니다"
 NOT_RUNNING = "Outlook이 실행 중이 아닙니다. 클래식 Outlook을 켠 뒤 다시 동기화하세요."
-NEW_OUTLOOK = "새 Outlook은 지원하지 않습니다. 클래식 Outlook을 켠 뒤 다시 동기화하세요."
+NEW_OUTLOOK = ("새 Outlook(olk.exe)에는 메일을 읽는 데 필요한 COM 연결이 없습니다. "
+               "조직에서 허용하면 시작 메뉴에서 클래식 Outlook을 열고 다시 동기화하세요. "
+               "또는 필요한 메일만 .eml이나 .msg로 별도 폴더에 저장한 뒤 자료 추가 › 폴더에서 등록하세요.")
 FILE_NOT_OPEN = "선택한 Outlook 데이터 파일이 열려 있지 않습니다. 클래식 Outlook에 그 파일을 연 뒤 다시 동기화하세요."
 NO_MAIL_FOLDERS = "선택한 Outlook 데이터 파일에서 읽을 메일 폴더를 찾지 못했습니다. 폴더 설정을 확인하세요."
 NO_COM = ("Outlook에 연결하지 못했습니다. Outlook 보안 확인 창에서 거부했거나, Outlook과 askdb의 실행 권한"

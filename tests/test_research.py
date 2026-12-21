@@ -544,7 +544,7 @@ def test_a_prompt_injection_in_a_source_changes_neither_the_plan_nor_the_tool_ca
 
 
 def test_settings_are_checked_and_concurrency_never_exceeds_the_global_limit(monkeypatch):
-    assert research.load_settings()["concurrency"] == 3 and research.load_settings()["max_calls"] is None
+    assert research.load_settings()["concurrency"] == 8 and research.load_settings()["max_calls"] is None
     assert research.load_settings()["web_pages"] is None and research.load_settings()["web_requests"] is None
     research.save_settings({"max_calls": None, "web_pages": 50})
     assert research.load_settings()["max_calls"] is None and research.load_settings()["web_pages"] == 50

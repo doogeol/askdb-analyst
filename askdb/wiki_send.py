@@ -193,6 +193,11 @@ def build(project: Project, store, cid: str, entry: dict, *, report: str | None 
     are copied in now (a write), linked from a note `depth` folders below `wiki/`."""
     kind = "research" if report is not None or entry.get("research") else "answer"
     text = report if report is not None else str(entry.get("text") or "")
+    from . import document_language
+    # Export is local. Keep sources and quoted snippets verbatim, and never ask a model just to save.
+    evidence = tuple(s.get("title") for s in (sources or entry.get("sources") or []) if isinstance(s, dict))
+    language = document_language.Guard(entry.get("question"), evidence, project=project, chat=cid)
+    text = language.marked(text)
     title = _title(entry, text if kind == "research" else None)
     if kind == "research":
         text = _no_title(text)

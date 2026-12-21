@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -67,7 +68,14 @@ MIN_UNFILED = 10  # unfiled items before the daily tidy runs
 TIDY_EVERY = 86_400  # seconds between periodic tidies
 LOG_KEEP, LOG_BYTES = 200, 2 * 1024 * 1024
 NEG_KEEP, SAMPLE_KEEP = 300, 20
-ASSIGN, SIMILAR, AGREE = 0.7, 0.78, 0.6  # confidence to file; neighbour similarity and agreement
+ASSIGN, SIMILAR, AGREE = 0.7, 0.83, 0.6  # confidence to file; neighbour similarity (e5: vectors.FLOOR) and agreement
+VEC_MARGIN = 0.04  # a neighbour by embedding must beat the item's median similarity to all filed items by this
+MIN_VOTES = 2  # agreeing neighbours before similarity alone files an item
+ONE_FOLDER = 0.8  # share of a mixed run (MIX_ITEMS items, MIX_KINDS kinds) that may land in one folder
+MIX_ITEMS, MIX_KINDS = 5, 3
+CATCH_ALL = {"기타", "미분류", "other", "others"}  # norm() of names that hold whatever fits nowhere else
+MIN_GROUP_NEW = 3  # items a new folder needs (organizer.MIN_GROUP)
+SURE_RULE = 0.9  # a rule this sure (a source's kind) is never held back by the one-folder guard
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}
 UNTITLED = {"", "untitled", "제목 없음", "제목없음", "새 노트", "새 문서", "새 대화", "noname"}
 STOP = {"그리고", "대한", "관련", "하기", "있는", "없는", "어떻게", "무엇", "알려줘", "알려", "주세요", "해줘", "보여줘", "정리",
@@ -109,6 +117,7 @@ class Item:
     busy: bool = False  # being answered, unsaved text or an open draft: not moved now
     untitled: bool = False  # it may be given a title
     etag: str | None = None
+    facet: str = ""  # what kind of thing it is for the tree (a source's class: git, site, docs ...); "" unknown
 
     def __post_init__(self):
         self.key = self.key or self.id
@@ -131,6 +140,7 @@ class TreeAdapter:
     held_folders: frozenset = frozenset()  # folders a window has open (the new-note dialog's): never renamed or moved
     available = True
     titles = False  # `set_title` is supported
+    taxonomy = False  # `preclassify` knows the tree's kinds: '구조부터 만들기' is filing by them
 
     def list_items(self) -> list[Item]:
         raise NotImplementedError
@@ -160,6 +170,20 @@ class TreeAdapter:
 
     def set_title(self, item_id: str, title: str, etag: str | None = None) -> str:
         raise OrganiseError(400, "이 목록은 제목을 바꾸지 않습니다.", "unsupported")
+
+    # What the tree knows of its items without a model (optional) ----------------------------------------
+    def preclassify(self, items: list[Item], view: "View", state: dict) -> dict[str, dict]:
+        """item id -> {"to": folder id or "new:<name>", "confidence", "reason", "by"?} for what the tree's own rules
+        can tell (a source's kind). The engine files those of at least ASSIGN without a model."""
+        return {}
+
+    def prompt_tail(self) -> str:
+        """Lines added to the model's prompt (the tree's taxonomy)."""
+        return ""
+
+    def refuse(self, item: Item, folder: str, view: "View", state: dict) -> str | None:
+        """Why the model's pick of `folder` (an id or "new:<name>") for `item` is not used; None when it may be."""
+        return None
 
     # Derived helpers ----------------------------------------------------------------------------------
     def rename(self, folder_id: str, name: str) -> str:  # the name the brief gives the interface
@@ -323,7 +347,7 @@ def default_settings() -> dict:
 
 
 def new_state() -> dict:
-    return {"known": {}, "folders": {}, "user_placed": {}, "locked": {}, "ai_placed": {}, "negatives": [],
+    return {"known": {}, "folders": {}, "user_placed": {}, "locked": {}, "ai_placed": {}, "negatives": [], "pins": [],
             "weights": {}, "merge_streak": {}, "samples": [], "seen": [], "last_tidy": 0.0,
             "last_user_change": 0.0, "observed": False}
 
@@ -413,6 +437,19 @@ class Store:
 
     def save_proposal(self, tree: str, proposal: dict | None) -> None:
         path = self.dir / f"{tree}.proposal.json"
+        if proposal is None:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            return
+        _write_json(path, proposal)
+
+    # the kept structure proposal of `organizer` (폴더 구조 다시 짜기)
+    def structure(self, tree: str) -> dict | None:
+        data = _read_json(self.dir / f"{tree}.structure.json", {})
+        return data or None
+
+    def save_structure(self, tree: str, proposal: dict | None) -> None:
+        path = self.dir / f"{tree}.structure.json"
         if proposal is None:
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
@@ -740,6 +777,7 @@ class Plan:
     id: str = field(default_factory=lambda: "p" + secrets.token_hex(5))
     # key -> `mark_of` of every item when the plan was made: what is new or changed after it is left out of its apply
     snapshot: dict | None = None
+    guard: dict | None = None  # why the moves were held back ({"kind": "one_folder", "folder", "share"})
 
     def add(self, op: dict) -> dict:
         op["op"] = f"o{len(self.ops) + 1}"
@@ -841,11 +879,15 @@ class Scorer:
                 score, reason, by = found[fid]
                 found[fid] = (score + 0.15 * weight, reason, by)
 
-        # Similarity: the nearest filed neighbours.
+        # Similarity: the nearest filed neighbours. Only neighbours of the same kind vote when both kinds are known
+        # (a website is never 'like' a git repository because their short names embed alike), and a vote needs
+        # two agreeing neighbours: one filed item used to pull every unfiled one into its folder.
         filed = [o for o in self.view.items.values()
-                 if o.id != item.id and not self.view.unfiled(o) and o.parent in self.leaf]
+                 if o.id != item.id and not self.view.unfiled(o) and o.parent in self.leaf
+                 and not (item.facet and o.facet and item.facet != o.facet)]
         if filed:
-            near = sorted(((self.similarity(item.id, o.id), o) for o in filed), key=lambda x: -x[0])[:5]
+            scored = [(self.similarity(item.id, o.id), o) for o in filed]
+            near = sorted(scored, key=lambda x: -x[0])[:5]
             near = [(s, o) for s, o in near if s >= (0.55 if self.vectors else 0.3)]
             if near:
                 votes: dict[str, list[float]] = {}
@@ -854,7 +896,11 @@ class Scorer:
                 fid, sims = max(votes.items(), key=lambda kv: (len(kv[1]), sum(kv[1])))
                 agree, top = len(sims) / len(near), max(sims)
                 limit = SIMILAR if self.vectors else 0.5
-                if top >= limit and agree >= AGREE and len(sims) >= min(3, len(filed)):
+                if self.vectors:  # e5 puts unrelated short texts at 0.75-0.85: beat what the item scores elsewhere
+                    elsewhere = sorted(s for s, o in scored if o.parent != fid)
+                    if len(elsewhere) >= 2:
+                        limit = max(limit, elsewhere[len(elsewhere) // 2] + VEC_MARGIN)
+                if top >= limit and agree >= AGREE and len(sims) >= max(MIN_VOTES, min(3, len(filed))):
                     offer(fid, min(0.95, 0.5 + 0.5 * agree * top), f"비슷한 항목 {len(sims)}개가 이 폴더에 있음", "similar")
                 else:
                     offer(fid, 0.4 * agree * top + 0.1, f"비슷한 항목 {len(sims)}개가 이 폴더에 있음", "similar")
@@ -1057,8 +1103,10 @@ def read_reply(reply: str, items: list[Item], view: View, state: dict, new_names
                 out.append(result)
                 continue
             key = norm(name)
-            existing = by_path.get(key) or next(
-                (ids[0] for leaf, ids in by_leaf.items() if len(ids) == 1 and near_duplicate(leaf, key)), None)
+            # '기타' (and other catch-alls) is that folder only by its own name: never merged into a look-alike
+            existing = by_path.get(key) or (None if key in CATCH_ALL else next(
+                (ids[0] for leaf, ids in by_leaf.items() if len(ids) == 1 and leaf not in CATCH_ALL
+                 and near_duplicate(leaf, key)), None))
             if existing:  # a 'new' folder that already exists is that folder
                 result["folder"] = existing
             else:
@@ -1104,8 +1152,10 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
     result.snapshot = {i.key: mark_of(i) for i in view.items.values()}
     step = progress or (lambda done, total, phase: None)
     stop = cancelled or (lambda: False)
-    if bootstrap:
-        _bootstrap(result, view, state, ask, model_label, embed, step)
+    if bootstrap and adapter.taxonomy:  # a tree with its own kinds builds its structure from them
+        scope = "unfiled"
+    elif bootstrap:  # a structure of up to three levels from the unfiled items (organizer)
+        _structured(adapter, result, view, state, ask, model_label, embed, step, review=False)
         _cap(result, view)
         return result
     chosen = candidates_for(view, state, scope, ids, folder)
@@ -1113,9 +1163,23 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
     step(0, total, "규칙으로 고르는 중")
     scorer = Scorer(view, state, embed)
     ambiguous: list[Item] = []
+    # The tree's own rules first (a source's kind: a git repository, a website, a mailbox ...): what they are
+    # sure of is filed without a model, into the person's matching folder or a new one of the tree's taxonomy.
+    sure = adapter.preclassify(chosen, view, state) if chosen else {}
     for n, item in enumerate(chosen, 1):
         if stop():
             raise OrganiseError(409, "정리를 멈췄습니다.", "cancelled")
+        pre = sure.get(item.id)
+        if pre is not None and pre.get("confidence", 0.0) >= ASSIGN and pre.get("to"):
+            target, reason, by, confidence = scorer.decide(item)
+            if target is not None and confidence > pre["confidence"] and not adapter.refuse(item, target, view, state):
+                pre = {"to": target, "reason": reason, "by": by, "confidence": confidence}  # the person's own folder
+            if pre["to"] != item.parent:
+                result.add({"kind": "move", "item": item.id, "key": item.key, "title": item.title, "from": item.parent,
+                            "to": pre["to"], "reason": short(pre["reason"]), "by": pre.get("by", "rules"),
+                            "sure": pre["confidence"] >= SURE_RULE, "single": True})
+            step(n, total, "규칙으로 고르는 중")
+            continue
         target, reason, by, confidence = scorer.decide(item)
         if target is not None and target != item.parent:
             result.add({"kind": "move", "item": item.id, "key": item.key, "title": item.title, "from": item.parent,
@@ -1127,6 +1191,7 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
     asked = [i for i in ambiguous] + ([i for i in chosen if want_titles and i.untitled and i not in ambiguous]
                                       if ask else [])
     new_names: dict[str, str] = {}
+    refused = 0
     if ask and asked:
         result.model = model_label or "AI"
         done = total - len(asked)
@@ -1136,7 +1201,8 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
             batch = asked[start:start + BATCH]
             step(done, total, "AI에게 묻는 중")
             try:
-                reply = ask(prompt_for(batch, view, want_titles, state=state, structure=structure and start == 0))
+                reply = ask(prompt_for(batch, view, want_titles, adapter.prompt_tail(), state=state,
+                                       structure=structure and start == 0))
             except OrganiseError:
                 raise
             except Exception as exc:  # the rules' work stands; what the model would have done stays undone
@@ -1158,15 +1224,90 @@ def plan(adapter: TreeAdapter, store: Store, *, trigger: str = "manual", scope: 
                                 "after": row["title"], "reason": "제목이 없어 붙임"})
                 if item not in ambiguous or row["folder"] is None or row["folder"] == item.parent:
                     continue
+                why_not = adapter.refuse(item, row["folder"], view, state)
+                if why_not:  # a website into 'Git 저장소': the model's pick against what the item is
+                    refused += 1
+                    continue
                 result.add({"kind": "move", "item": item.id, "key": item.key, "title": item.title,
                             "from": item.parent, "to": row["folder"], "reason": row["reason"], "by": "model"})
             done += len(batch)
+        if refused:
+            result.notes.append(f"AI 답 중 {refused}건은 항목의 종류와 맞지 않아 쓰지 않았습니다.")
+    one_folder(result, chosen, view)
     _new_folders(result, view, trigger)
+    if structure and trigger == "periodic" and not adapter.taxonomy:
+        # What the rules could not file may form new folders: proposed for review, never applied by itself.
+        moved = {o["item"] for o in result.moves}
+        left = [i for i in chosen if i.id not in moved and view.unfiled(i)]
+        if len(left) >= 2 * MIN_GROUP_NEW:
+            _structured(adapter, result, view, state, None, None, embed, step, review=True, only={i.id for i in left})
     if structure:
         health(result, view, state, now, embed, ask)
     _cap(result, view)
     step(total, total, "끝")
     return result
+
+
+def _structured(adapter, result: Plan, view: View, state: dict, ask, model_label, embed, step, review: bool,
+                only: set | None = None) -> None:
+    """The organizer's multi-level proposal for the unfiled items, as operations of this plan. `review`: kept for
+    the person (the automatic runs). `only`: the items it may move."""
+    from . import organizer
+
+    items = [i for i in view.items.values() if view.unfiled(i) and movable(i, state, view) is None]
+    step(0, len(items), "묶는 중")
+    if len(items) < 2:
+        result.notes.append("묶을 항목이 부족합니다.")
+        return
+    found = organizer.propose(adapter, view, state, ask=ask, model_label=model_label, embed=embed)
+    ops = organizer.to_plan(found, view, {}).ops
+    if only is not None:
+        ops = [o for o in ops if o["kind"] != "move" or o["item"] in only]
+        needed = {o["to"] for o in ops if o["kind"] == "move"}
+        while True:
+            keep = needed | {o.get("parent") for o in ops if o["kind"] == "create_folder" and o["ref"] in needed}
+            if keep == needed:
+                break
+            needed = keep
+        ops = [o for o in ops if o["kind"] in ("move", "create_folder") and (o["kind"] == "move" or o["ref"] in needed)]
+    for op in ops:
+        if op["kind"] == "rename_folder":
+            continue
+        op = {k: v for k, v in op.items() if k != "op"}
+        if review:
+            op["review"] = True
+        result.add(op)
+    if ask is not None and found.model:
+        result.model = found.model
+    result.notes += [n for n in found.notes if n not in result.notes]
+    step(len(items), len(items), "끝")
+
+
+def one_folder(result: Plan, chosen: list[Item], view: View) -> None:
+    """The guard against 'everything in one folder': in a run over a mixed set (at least MIX_ITEMS items of at least
+    MIX_KINDS kinds), when more than ONE_FOLDER of them would end in one folder, the moves into it that were not sure
+    by rule are held back and the plan says so (`guard`), instead of being applied."""
+    kinds = {i.facet or i.kind for i in chosen if i.facet or i.kind}
+    if len(chosen) < MIX_ITEMS or len(kinds) < MIX_KINDS:
+        return
+    moved = {o["item"]: o["to"] for o in result.moves}
+    landing = Counter(str(moved.get(i.id, i.parent if not view.unfiled(i) else None)) for i in chosen)
+    landing.pop("None", None)
+    if not landing:
+        return
+    folder, count = landing.most_common(1)[0]
+    if count / len(chosen) <= ONE_FOLDER:
+        return
+    held = [o for o in result.moves if str(o["to"]) == folder and not o.get("sure")]
+    if not held:
+        return
+    for op in held:
+        result.ops.remove(op)
+    name = view.folders[folder].name if folder in view.folders else folder.removeprefix("new:")
+    share = round(100 * count / len(chosen))
+    result.guard = {"kind": "one_folder", "folder": name, "share": share, "held": len(held)}
+    result.notes.append(f"AI가 한 분류로만 묶었습니다: 종류가 다른 항목 {len(chosen)}개 중 {share}%가 ‘{short(name, 20)}’ 로 "
+                        f"가려고 해서 {len(held)}건은 옮기지 않았습니다. 다시 시도하거나 직접 고르세요.")
 
 
 def _new_folders(result: Plan, view: View, trigger: str) -> None:
@@ -1178,7 +1319,7 @@ def _new_folders(result: Plan, view: View, trigger: str) -> None:
             wanted.setdefault(op["to"][4:], []).append(op)
     single = len({o["item"] for o in result.moves}) <= 1 and trigger in ("first_answer", "note_saved", "after_sync")
     for name, ops in wanted.items():
-        if len(ops) < 2 and not single:
+        if len(ops) < 2 and not single and not all(o.get("single") for o in ops):
             for op in ops:
                 result.ops.remove(op)
             result.notes.append(f"‘{name}’ 폴더는 들어갈 항목이 하나뿐이라 만들지 않았습니다.")
@@ -1216,6 +1357,12 @@ def _cap(result: Plan, view: View) -> None:
                 continue
             moved += count
     needed = {o["to"] for o in result.moves if isinstance(o["to"], str) and o["to"].startswith("@")}
+    parents = {o["ref"]: o.get("parent") for o in result.ops if o["kind"] == "create_folder"}
+    for ref in list(needed):  # a new folder that only holds new folders is needed too (organizer's levels)
+        up = parents.get(ref)
+        while isinstance(up, str) and up.startswith("@") and up not in needed:
+            needed.add(up)
+            up = parents.get(up)
     made = {o["ref"] for o in result.ops if o["kind"] == "create_folder"} | _split_refs(result)
     for op in list(result.ops):  # a move whose new folder was dropped goes too, and a folder nothing goes into
         if op["kind"] == "move" and op["to"] in needed - made:
@@ -1338,7 +1485,11 @@ def _bootstrap(result: Plan, view: View, state: dict, ask, model_label, embed, s
         result.notes.append("묶을 항목이 부족합니다.")
         return
     scorer = Scorer(view, state, embed)
-    threshold = 0.6 if scorer.vectors else 0.2
+    threshold = 0.2
+    if scorer.vectors:  # e5 scores unrelated short texts at 0.75-0.85: a fixed 0.6 joined everything into one group
+        sample = items[:120]
+        pairs = sorted(scorer.similarity(a.id, b.id) for n, a in enumerate(sample) for b in sample[n + 1:])
+        threshold = max(0.6, (pairs[len(pairs) // 2] if pairs else 0.0) + VEC_MARGIN)
     groups = [g for g in _cluster(items, scorer.similarity, threshold, MAX_TOP) if len(g) >= 2][:MAX_TOP]
     if ask:
         result.model = model_label or "AI"
@@ -1563,14 +1714,14 @@ def proposal_view(result: Plan, view: View) -> dict:
                   "review": bool(o.get("review"))}
                  for o in result.ops if o["kind"] in STRUCT and o["kind"] != "create_folder"]
     structure += [{"op": o["op"], "kind": "create_folder", "text": f"새 폴더 ‘{o['name']}’", "reason": o["reason"],
-                   "review": False} for o in result.ops if o["kind"] == "create_folder"]
+                   "review": False, "path": target(o["ref"])["path"]} for o in result.ops if o["kind"] == "create_folder"]
     titles = [{"op": o["op"], "id": o["item"], "before": o["before"], "after": o["after"], "reason": o["reason"]}
               for o in result.ops if o["kind"] == "title"]
     before = sorted(view.path(f.id).replace(" / ", "/") for f in view.folders.values() if not f.system)
     return {"id": result.id, "tree": result.tree, "trigger": result.trigger, "mode": result.mode,
             "model": result.model, "groups": list(groups.values()), "structure": structure, "titles": titles,
             "preview": {"before": before, "after": sorted(_after(result, view))}, "count": len(result.ops),
-            "notes": result.notes}
+            "notes": result.notes, "guard": result.guard}
 
 
 def _op_text(op: dict, view: View) -> str:
@@ -2075,6 +2226,28 @@ def set_locked(store: Store, tree: str, keys: list[str], locked: bool, now: floa
     return keys
 
 
+def set_pin(adapter: TreeAdapter, store: Store, item_id: str, by: str, folder: str | None = None) -> dict:
+    """'이 자료는 항상 이 분류로': a rule the tree's `preclassify` applies first. Gives the rule."""
+    pin = getattr(adapter, "pin_rule", None)
+    if pin is None:
+        raise OrganiseError(400, "이 목록은 규칙을 만들지 않습니다.", "unsupported")
+    with tree_lock(store.dir, adapter.tree):
+        state = store.state(adapter.tree)
+        rule = pin(state, item_id, by, folder)
+        store.save_state(adapter.tree, state)
+    return rule
+
+
+def drop_pin(store: Store, tree: str, by: str, value: str) -> bool:
+    with tree_lock(store.dir, tree):
+        state = store.state(tree)
+        pins = state.get("pins") or []
+        kept = [p for p in pins if not (p.get("by") == by and p.get("value") == value)]
+        state["pins"] = kept
+        store.save_state(tree, state)
+    return len(kept) != len(pins)
+
+
 def set_folder(store: Store, tree: str, fid: str, excluded_: bool | None = None, managed: bool | None = None) -> dict:
     state = store.state(tree)
     data = state["folders"].setdefault(fid, {"owner": "user"})
@@ -2099,7 +2272,9 @@ def marks(adapter: TreeAdapter, store: Store) -> dict:
         if ai or locked:
             items[item.id] = {"locked": locked, "ai": {k: ai[k] for k in ("reason", "at", "batch") if k in ai}
                               if ai and ai.get("folder") == (item.parent if not view.unfiled(item) else None) else None}
-    return {"folders": folders, "items": items, "inbox": sum(view.unfiled(i) for i in view.items.values())}
+    pins = [{k: p.get(k) for k in ("by", "value", "folder", "label")} for p in state.get("pins") or []
+            if p.get("folder") in view.folders]
+    return {"folders": folders, "items": items, "inbox": sum(view.unfiled(i) for i in view.items.values()), "pins": pins}
 
 
 def why(adapter: TreeAdapter, store: Store, item_id: str) -> dict | None:
@@ -2161,6 +2336,9 @@ def commit(adapter: TreeAdapter, store: Store, result: Plan, state: dict, now: f
            review_only: bool = False, gate=None) -> dict:
     """Apply (자동) or store a proposal (제안만). Operations on the person's own folders are always left for
     review. Gives {"batch": summary} and/or {"proposal": view}, or {"nothing": True}."""
+    if result.guard:  # moves held back: the person sees why, and nothing is applied by itself
+        store.save_state(adapter.tree, state)
+        return {"proposal": store_proposal(store, result, View.read(adapter))}
     if not result.ops:
         store.save_state(adapter.tree, state)
         return {"nothing": True, "notes": result.notes}

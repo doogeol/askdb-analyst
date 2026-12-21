@@ -20,6 +20,8 @@
 
 /* --- 대화 ------------------------------------------------------------------------------------------------------- */
 :root[data-width] :is(.thread,.composer){--gutter:var(--wl-gut)}
+/* The size query measures the usable box even when the user limits the reading width. */
+:root[data-width] .composer{align-self:center;width:min(100%,var(--read) + 2 * var(--gutter))}
 :root[data-width][data-view=ask] #banner{--gutter:var(--wl-gut)}
 /* the answer's pictures, video and app frames never pass the column */
 :root[data-width] :is(.answer,.md) :is(img,video,iframe){max-width:100%}

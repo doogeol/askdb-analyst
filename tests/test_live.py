@@ -342,4 +342,5 @@ def test_tool_exposure_and_trace(open_site, tmp_path):
     assert [x["state"] for x in web] == ["failed", "ok", "failed"]
     assert web[1]["title"] == "큰 페이지" and web[1]["url"].endswith("/menu/")
     assert "나나나" not in trace.read_text(encoding="utf-8") and trace.stat().st_size < 3000
-    assert set(web[1]) == {"t", "kind", "source", "url", "at", "title", "state", "reason", "cached", "chars"}
+    assert set(web[1]) - {"ms"} == {"t", "kind", "source", "url", "at", "title", "state", "reason", "cached", "chars"}
+    assert type(web[1]["ms"]) is int  # how long the read took (the 성능 panel), no text

@@ -201,3 +201,30 @@ def test_a_charset_that_decodes_in_square_time_is_not_used(tmp_path):
     row, text, _ = mail.read(path)
     assert time.monotonic() - began < 10
     assert row["subject"] == "x" and text.startswith("제목: x")
+
+
+@pytest.mark.parametrize("name, make", [("a.eml", eml_file), ("b.msg", msg_file)])
+def test_a_folder_of_saved_mails_becomes_searchable_documents(tmp_path, name, make):
+    """The new-Outlook route: mails saved as .eml/.msg into a folder are read as documents (subject, sender,
+    date and body in the text, one row in the mail list)."""
+    if name.endswith(".msg"):
+        pytest.importorskip("olefile")
+    folder = tmp_path / "mails"
+    folder.mkdir()
+    make(folder / name)
+    con = duckdb.connect()
+    con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
+    con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
+                "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
+    con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, "
+                "start_line BIGINT, end_line BIGINT, content VARCHAR)")
+    loader = ingest.Loader(con, tmp_path)
+    loader.file("s", folder / name, name, set())
+    body = con.execute("SELECT string_agg(content, '') FROM docs.chunks WHERE path = ?", [name]).fetchone()[0]
+    assert body, "the mail produced no searchable text"
+    subject = "분기 보고" if name.endswith(".msg") else "회의록 공유"
+    text = "본문입니다" if name.endswith(".msg") else "평문 본문"
+    assert subject in body and text in body and "kim@example.com" in body
+    row = loader.mails[0][1]
+    assert row["subject"] == subject and "kim@example.com" in row["sender"] and row["date"]
+    assert not [s for s in loader.skipped if s["path"] == name]  # a redacted line (path:8) is not a skipped file

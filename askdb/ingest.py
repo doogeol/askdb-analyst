@@ -28,7 +28,9 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, doctables, extract, imgstore, imgtools, isolate, mail, osdep, readers, reuse, sources, specstore
+from . import statlog
+from . import (config, doctables, extract, gitwiki, imgstore, imgtools, isolate, mail, osdep, readers, reuse, sources,
+               specstore)
 from .config import Project, slug
 from .extract import office_lines
 
@@ -73,7 +75,10 @@ TEXT_EXT = {".md", ".txt", ".rst", ".adoc", ".log", ".py", ".js", ".ts", ".tsx",
             ".jsp", ".asp", ".aspx", ".cshtml", ".ps1", ".bat", ".cmd", ".proto", ".graphql", ".dart",
             ".m", ".mm", ".r", ".pl", ".pm", ".lua", ".tf", ".scss", ".less", ".cc", ".hpp", ".cxx",
             ".hh", ".mjs", ".cjs", ".sbt", ".clj", ".ex", ".exs", ".erl", ".vb", ".pas", ".f90",
-            ".asm", ".mk", ".cmake", ".json5"}
+            ".asm", ".mk", ".cmake", ".json5",
+            # wiki pages (a repository's wiki, gitwiki.py), read as their plain text
+            ".markdown", ".mdown", ".mkd", ".asciidoc", ".org", ".textile", ".mediawiki", ".wiki", ".creole",
+            ".rdoc", ".pod"}
 # A local web page is read like a collected one (website.extract): its text and its tables, not
 # its markup. One with template syntax is a template: it stays code, like .jsp, .vue and .cshtml.
 HTML_EXT = {".html", ".htm"}
@@ -230,6 +235,9 @@ class Watch:
         """What is being done to the current file: "열기" (opening, first bytes), "읽기"."""
         with self.lock:
             self.doing = doing
+            if self.name and self.progress and "/" in doing and time.monotonic() - self.named_at >= REPORT_EVERY:
+                self.named_at = time.monotonic()
+                self.progress({"stage": "item", "name": shown_name(self.name.rsplit("/", 1)[-1]), **self._current()})
 
     def _current(self) -> dict:
         """The file being read, from the root of its source, and since when (ISO time): a sync
@@ -878,12 +886,18 @@ class Loader:
         """A PDF or Hancom file: stored as a document, or listed with the reason it cannot be. A PDF
         whose structure is found is stored by its sections (specstore); any other the old way."""
         if path.suffix.lower() == ".pdf":
-            raw = path.read_bytes()
-            parsed, notes = specstore.structure(self.specs, raw, path)
+            # Chat attachments also isolate the first (structural) PDF pass, which precedes plain text.
+            if source == "attachments" and self.options.get(source, {}).get("type") == "files":
+                parsed, notes, size, sha = self.reading.parse("pdf_structure", path, path.stat().st_size,
+                                                              self.specs, self.parse_base(source))
+                raw, measured = None, (size, sha)
+            else:
+                raw, measured = path.read_bytes(), None
+                parsed, notes = specstore.structure(self.specs, raw, path)
             self.skipped += [{"source": source, "path": rel, "reason": note} for note in notes]
             if parsed:
                 self.skipped += [{"source": source, "path": rel, "reason": note} for note in parsed.notes]
-                self.store_document(source, rel, ".pdf", raw, "\n".join(parsed.lines), parsed=parsed)
+                self.store_document(source, rel, ".pdf", raw, "\n".join(parsed.lines), measured, parsed=parsed)
                 self.embedded_pictures(source, path, rel, len(parsed.pages))
                 return
         try:
@@ -1449,6 +1463,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
     errors = []
     for position, source in enumerate(configured, 1):
         name = source["name"]
+        before = (time.monotonic(), loader.files_read, loader.reading_counts["bytes_read"], len(loader.skipped))
         loader.options[name] = source
         if progress:
             progress({"stage": "pull", "source": name, "i": position, "n": len(configured)})
@@ -1464,6 +1479,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                 loader.failed_sources.append(name)
                 errors.append(f"{name}: {exc}")
                 report("(소스 전체)", f"소스 실패: {exc}"[:250])
+            statlog.source(project, loader, name, before)
             continue
         analytic = False
         if source["type"] == "github":
@@ -1474,6 +1490,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                 errors.append(f"{name}: {exc}")
                 loader.skipped.append({"source": name, "path": "(저장소 분석)",
                                        "reason": f"분석 설정 오류: {exc}"[:250]})
+                statlog.source(project, loader, name, before)
                 continue
         if analytic:  # the repository job and the snapshot of repo_publish (imported here: it needs this module)
             from . import repo_publish
@@ -1484,6 +1501,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
             def resolve(pulling: bool) -> Path:
                 return sources.resolve(project, source, pulling, progress, report)
 
+        wiki_root = None
         try:
             try:
                 root = resolve(pull)
@@ -1501,7 +1519,11 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
             errors.append(f"{name}: {exc}")
             loader.skipped.append({"source": name, "path": "(소스 전체)",
                                    "reason": f"소스 실패: {exc}"[:250]})
+            statlog.source(project, loader, name, before)
             continue
+        if source["type"] == "github":  # its wiki, an addition that never fails the repository
+            wiki_root = gitwiki.sync(project, source, pull, progress and (
+                lambda event: progress({**event, "i": position, "n": len(configured)})))
         guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
         with guard as held:
             if not held:
@@ -1511,6 +1533,8 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                     loader.repo_heads = {}
                 loader.repo_heads[name] = repo_publish.clone_head(project, source)
             entries = source_entries(project, source, root, report)
+            if wiki_root is not None:
+                entries += gitwiki.entries(project, source, wiki_root, report)
             load_entries(loader, name, entries, ambiguous_stems(entries), progress)
             loader.flush()
         mails = [row for owner, row in loader.mails if owner == name]
@@ -1529,5 +1553,6 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
             loader.from_rows(loader.name(name, "git_commits"), name, ".git (commit log)",
                              list(history[0]), (list(r.values()) for r in history),
                              limited=False)
+        statlog.source(project, loader, name, before)
     if len(loader.failed_sources) == len(configured):
         raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))

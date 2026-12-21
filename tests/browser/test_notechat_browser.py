@@ -14,9 +14,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 import note_server  # noqa: E402
 
 NOTE_URL = "#/p/wiki/" + "/".join(quote(part) for part in note_server.NOTE.split("/"))
+TEXT_START = "Meta+ArrowUp" if sys.platform == "darwin" else "Control+Home"
+TEXT_END = "Meta+ArrowDown" if sys.platform == "darwin" else "Control+End"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture  # ui.json, note edits and the last open tab are persisted by the server
 def server(tmp_path_factory):
     from askdb.config import Project
     root = tmp_path_factory.mktemp("ws")
@@ -49,9 +51,15 @@ def open_note(browser, server, size=(1440, 900), tab=None):
     page.on("pageerror", lambda e: page.errors.append(str(e)))
     page.goto(server["url"] + NOTE_URL)
     page.wait_for_selector(".wk-scroll [data-line]", timeout=15000)
-    if tab:
-        page.evaluate("(tab) => document.querySelector(`[data-key=nc-tab-${tab}]`)?.click()", tab)
+    if tab == "chat":
+        show_chat(page)
     return page
+
+
+def show_chat(page):
+    if not page.locator(".nc-input").is_visible():
+        page.click("[data-key=nc-open]")
+    page.wait_for_selector("aside.nc:not([hidden]) .nc-input")
 
 
 def state(page):
@@ -73,11 +81,18 @@ def test_layout_states_and_keys(browser, server, size, expected):
     page.wait_for_selector("aside.nc:not([hidden])")
     now = state(page)
     assert now["nc"] == expected and not now["horiz"]
+    assert page.evaluate("document.activeElement.className") == "nc-input"
+    page.keyboard.press("Alt+Shift+KeyC")
+    assert page.locator(".wk-scroll").evaluate("el => el === document.activeElement")
+    assert state(page)["nc"] == ("closed" if expected == "over" else expected)
     page.keyboard.press("Alt+Shift+KeyC")
     assert page.evaluate("document.activeElement.className") == "nc-input"
     if expected == "over":
         page.keyboard.press("Escape")
         assert state(page)["nc"] == "closed"
+        assert page.locator(".wk-scroll").evaluate("el => el === document.activeElement")
+        page.click("[data-key=nc-open]")
+        page.keyboard.press("Escape")
         assert page.evaluate("document.activeElement.getAttribute('data-key')") == "nc-open"
     no_csp_errors(page)
     page.close()
@@ -100,8 +115,11 @@ def test_the_note_does_not_jump_and_the_drag_clamps_and_survives_reload(browser,
     page.mouse.down()
     page.mouse.move(grip["x"] - 2000, y, steps=5)
     page.mouse.up()
-    assert 700 <= state(page)["w"] <= 721  # the most it may take
-    page.mouse.move(grip["x"] - 2000 + 4, y)
+    # Keep 420px for the note even when the navigation and tree are both visible.
+    main_width = page.locator(".wk-main").evaluate("el => el.clientWidth")
+    assert state(page)["w"] == min(720, main_width - 420)
+    grip = page.locator("[data-key=nc-grip]").bounding_box()
+    page.mouse.move(grip["x"] + 4, y)
     page.mouse.down()
     page.mouse.move(2000, y, steps=5)
     page.mouse.up()
@@ -112,17 +130,34 @@ def test_the_note_does_not_jump_and_the_drag_clamps_and_survives_reload(browser,
     page.close()
 
 
+def test_an_open_desktop_dock_does_not_cover_a_note_on_a_phone(browser, server):
+    page = open_note(browser, server, tab="chat")
+    page.reload()
+    page.wait_for_selector("aside.nc:not([hidden]) .nc-input")
+    page.set_viewport_size({"width": 360, "height": 500})
+    page.reload()
+    page.wait_for_selector(".wk-scroll [data-line]")
+    assert state(page)["nc"] == "closed"
+    show_chat(page)
+    assert state(page)["nc"] == "over"
+    page.keyboard.press("Escape")
+    assert state(page)["nc"] == "closed"
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_selector(".wk-main[data-nc=docked] .nc-input")
+    page.close()
+
+
 def test_typing_in_the_note_and_in_the_composer_is_not_disturbed(browser, server):
     page = open_note(browser, server)
-    page.click("[data-key=wk-edit], [data-key=wk-mode-edit], label:has-text('편집')")
+    page.click("label:has-text('마크다운')")  # 편집 opens the block editor
     box = page.locator("textarea.wk-text").first
     box.click()
-    box.press("Control+End")
+    box.press(TEXT_END)
     box.type("\n\n첫 줄 타이핑")
-    page.click("[data-key=nc-open]") if page.locator("aside.nc[hidden]").count() else None
+    show_chat(page)
     page.fill(".nc-input", "질문 초안")
     box.click()
-    box.press("Control+End")
+    box.press(TEXT_END)
     box.type(" 계속")
     assert box.input_value().endswith("첫 줄 타이핑 계속")
     assert page.input_value(".nc-input") == "질문 초안"
@@ -154,19 +189,20 @@ def test_a_citation_of_another_note_opens_it(browser, server):
 
 def test_unsaved_text_is_shown_and_selection_makes_a_chip(browser, server):
     page = open_note(browser, server, tab="chat")
-    page.click("label:has-text('편집')")
+    page.click("label:has-text('마크다운')")
     box = page.locator("textarea.wk-text").first
     box.click()
-    box.press("Control+End")
+    box.press(TEXT_END)
     box.type("\n\n저장전에쓴문장")
     page.click(".nc-sum .ns-link")
     page.wait_for_selector("#dlg[open] .nc-srclist")
     assert "저장 안 된 글" in page.inner_text("#dlg")
     page.click("[data-key=nc-dlg-close]")
     box.click()
-    box.press("Control+Home")
+    box.press(TEXT_START)
     box.press("Shift+ArrowDown")
     box.press("Shift+ArrowDown")
+    assert box.evaluate("el => el.selectionStart === 0 && el.selectionEnd > 0")
     page.click("[data-key=nc-pick]")
     assert "선택한 부분 ·" in page.inner_text(".nc-selchip")
     page.close()

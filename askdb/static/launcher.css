@@ -3,11 +3,28 @@ body.solo{display:flex;flex-direction:column;align-items:center;justify-content:
 body.solo>svg{display:none}
 .launcher{flex:none;width:100%;max-width:640px;display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
 .launcher>header{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3)}
-.launcher h1{font:var(--f-h1)}
-.launcher h2{font:var(--f-h3)}
+.launcher h1{display:flex;align-items:center;gap:var(--sp-2);font:var(--f-h2);letter-spacing:-.04em}
+.launcher h1 .icon{width:32px;height:32px;color:var(--accent-fill);--mark-ink:var(--on-accent)}
+.launch-intro{padding-top:var(--sp-3)}
+.launch-intro h2{font:var(--f-h1);letter-spacing:-.03em}
+.launch-intro .help{margin:var(--sp-1) 0 0;color:var(--ink2);font:var(--f-body)}
+.launch-list{max-height:max(176px,calc(100dvh - 295px));overflow:auto;box-shadow:var(--e-1)}
+.launch-list>.btn{width:100%;min-height:var(--ctl-lg);border-radius:0;border-top:1px solid var(--line);color:var(--accent-ink)}
 .conn{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);flex-wrap:wrap}
+.conn[data-picked]{background:var(--accent-soft)}
 .conn+.conn{border-top:1px solid var(--line)}
-.conn>.check{flex:1;min-width:200px}
-.conn-name{display:flex;flex-direction:column;min-width:0}
+.conn>.check{flex:1;min-width:0;gap:var(--sp-3);align-items:center;min-height:var(--ctl-lg)}
+.conn-name{display:flex;flex-direction:column;min-width:0;overflow-wrap:anywhere}
+.conn-name>span:first-child{font:var(--f-title)}
+.conn-name .help{margin:0;white-space:normal;overflow-wrap:anywhere}
+.conn>.btn:not(.iconbtn){background:var(--bg-raised)}
+.conn .iconbtn{flex:none}
 .conn>.callout{flex-basis:100%}
 .launch-foot{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap}
+.launch-foot .primary{min-height:var(--ctl-lg);min-width:144px}
+@media (max-width:465px){
+  body.solo{padding:var(--sp-4)}
+  .launch-foot .primary{width:100%}
+  .conn{padding-inline:var(--sp-3);gap:var(--sp-2)}
+  .launch-intro{padding-top:0}
+}

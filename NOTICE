@@ -1,6 +1,11 @@
 askdb
 Copyright 2026 doogeol
 
+Starting with 0.8.11, askdb is distributed under the MIT + NO CLAUDE
+License (MITNC-1.0). See LICENSE for the full terms, including Section 2.
+License template: https://github.com/the-shop/mitnc
+Earlier releases retain the terms under which they were distributed.
+
 This product includes third-party components that keep their own licences; see the notices shown in the app
 (설정 > 화면 > 오픈 소스 라이선스) and askdb/NOTICE-libpff.txt.
 

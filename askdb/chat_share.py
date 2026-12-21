@@ -20,7 +20,7 @@ import math
 from html.parser import HTMLParser
 
 from . import chats  # noqa: I001 - first: chat_images and agent import each other
-from . import chat_images, diagram_svg, faithful, htmlapp, keywords, layout_qa, md, relpics, wiki, wiki_share
+from . import chat_images, diagram_svg, faithful, htmlapp, keywords, layout_qa, md, relpics, visual_plan, wiki, wiki_share
 from .config import Project
 from .htmlapp import HIDDEN, RRN  # resident numbers, as wiki_chat and the chat apps hide them
 from .ingest import redact, sensitive_column
@@ -227,6 +227,9 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int, 
                 parts.append(_table(tally, result, limit))
         else:
             tally.hidden += 1
+    extra = visual_plan.export_markdown(entry, mask=tally.text)  # the figures the app drew for this answer
+    if extra and limit > 0:
+        parts.append(draw.blocks(md.blocks(extra)))
     if sql and entry.get("sql"):
         tally.sql += 1
         parts.append(f'<p class="who">SQL</p><pre><code>{html.escape(tally.text(str(entry["sql"]).strip()))}</code></pre>')

@@ -17,6 +17,7 @@ from starlette.routing import Route
 from . import agent, aijobs, apps, autosync, backends, boardfiles, boards, chat_share, dash_ai, dash_fs, dash_objects, dashboard, share, slides, web_share, wiki, wiki_share, xlsx
 
 KINDS = ("dashboard", "folder")
+MAX_DELETE = 500  # a delete goes to the trash, so it can be taken back
 MOVED = "대시보드를 새 화면으로 옮겼습니다."
 
 
@@ -147,6 +148,44 @@ def routes(ctx) -> list:
         done = await gated(hub, dash_fs.delete, project, kind, found, path, sha, False, True)
         await end_links(project)
         return done
+
+    def delete_each(project, items: list) -> tuple[list, list]:
+        """`dash_fs.delete` for each item, one failing never stops the rest: (removed, failed). An item
+        inside a chosen folder goes with it. Without a sha nothing is compared (the single route insists)."""
+        with dash_fs.lock(project):
+            paths = {e["id"]: e["path"] for e in dash_fs.scan(project)[1] if e["id"]}
+            folders = [wiki.nfc(i["path"]) for i in items if i["kind"] == "folder" and i["path"]]
+            removed, failed = [], []
+            for item in items:
+                kind, found, path, sha = item["kind"], item["id"], item["path"], item["sha"]
+                where = wiki.nfc(path) if path else paths.get(found)
+                if where and any(where != f and where.startswith(f + "/") for f in folders):
+                    continue
+                try:
+                    done = dash_fs.delete(project, kind, found, path, sha)
+                    removed.append({"type": kind, **({"id": found} if found else {}),
+                                    "path": where or "", "trash": done["trash"]})
+                except (wiki.WikiError, boards.BoardError, OSError) as exc:
+                    failed.append({"type": kind, **({"id": found} if found else {}),
+                                   **({"path": path} if path else {}),
+                                   "error": getattr(exc, "message", None) or str(exc),
+                                   "code": getattr(exc, "code", "failed")})
+        return removed, failed
+
+    @ctx.api
+    async def delete_many(request):
+        project, hub, _ = await opened(request)
+        listed = (await ctx.body(request)).get("items")
+        if not (isinstance(listed, list) and 1 <= len(listed) <= MAX_DELETE and all(isinstance(i, dict) for i in listed)):
+            raise ctx.ApiError(400, f"items: 항목 1~{MAX_DELETE}개여야 합니다.")
+        items = []
+        for entry in listed:
+            kind, found, path, sha = target(entry)
+            items.append({"kind": kind, "id": found, "path": path, "sha": sha})
+        removed, failed = await gated(hub, delete_each, project, items)
+        if removed:
+            await end_links(project)
+        return {"removed": removed, "failed": failed}
 
     @ctx.api
     async def trash(request):
@@ -490,7 +529,8 @@ def routes(ctx) -> list:
         Route(base, tree, methods=["GET"]), Route(base + "/new", new, methods=["POST"]),
         Route(base + "/folders", new_folder, methods=["POST"]), Route(base + "/rename", rename, methods=["POST"]),
         Route(base + "/move", move, methods=["POST"]), Route(base + "/duplicate", duplicate, methods=["POST"]),
-        Route(base + "/delete", delete, methods=["POST"]), Route(base + "/trash", trash, methods=["GET"]),
+        Route(base + "/delete", delete, methods=["POST"]),
+        Route(base + "/delete-many", delete_many, methods=["POST"]), Route(base + "/trash", trash, methods=["GET"]),
         Route(base + "/trash", purge_all, methods=["DELETE"]),
         Route(base + "/trash/{tid}/restore", restore, methods=["POST"]),
         Route(base + "/trash/{tid}", purge_one, methods=["DELETE"]),
