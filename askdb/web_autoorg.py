@@ -210,8 +210,6 @@ def routes(ctx) -> list:
         of its operations."""
         if tree == "wiki" and hub.wiki.get("running"):
             raise OrganiseError(409, "위키를 만드는 중에는 정리하지 않습니다.", "busy")
-        if tree == "wiki" and hub.busy == "sync":
-            raise OrganiseError(409, "동기화 중에는 정리하지 않습니다.", "busy")
         if tree in ("wiki", "sources", "dashboards"):
             if stepwise:
                 result = await ctx.blocking(functools.partial(function, *args, gate=edit_gate(hub, asyncio.get_running_loop())))

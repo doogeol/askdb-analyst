@@ -71,7 +71,8 @@ def test_picture_reading_goes_through_the_consent():
     assert 'import { consentDialog } from "./imgread.js";' in text
     part = text[text.index("async function readPicture("):text.index("function openDocument(")]
     assert "status.support?.ok" in part and "status.support?.reason" in part
-    assert part.index("consentDialog(") < part.index('"PUT"') < part.index("/again") < part.index("/reading/start")
+    assert part.index("consentDialog(") < part.index('"PUT"') < part.index("/again") < part.index("/reading/now")
+    assert "shas: [item.sha]" in part
     assert "agree: true, connection: status.support.connection" in part
 
 

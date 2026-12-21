@@ -105,7 +105,8 @@ def test_the_two_kinds_count_together(project, monkeypatch):
     put(project, "노트/b.mdx", "b\n")
     put(project, "노트/c.md", "c\n")
     put(project, "노트/d.mdx", "d\n")
-    assert len(wiki.pages(project)) == 3 and wiki_fs.count(project) == 3
+    # A creation limit never hides existing documents.
+    assert len(wiki.pages(project)) == 4 and wiki_fs.count(project) == 4
     refused("full", wiki_fs.new_note, project, "", "넷째", type="mdx")
 
 

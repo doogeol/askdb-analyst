@@ -1,0 +1,35 @@
+/* 위키 만들기 한계 (wikilimits.js). Tokens only (app.css), so light and dark follow; no fixed colours. */
+dialog#dlg.wl-dialog{width:min(980px,calc(100% - 32px))}
+.wl-body{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.wl-mine{margin:0;padding-left:var(--sp-5);display:flex;flex-direction:column;gap:var(--sp-1)}
+.wl-checkbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)}
+.wl-checked:empty{display:none}
+.wl-group{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wl-group>h3{margin:0;font:var(--f-title);color:var(--ink)}
+.wl-scroll{overflow:auto;max-width:100%;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised);scrollbar-gutter:stable}
+.wl-scroll:focus-visible{outline-offset:-2px}
+.wl-table{border-collapse:separate;border-spacing:0;width:100%;min-width:760px;font:var(--f-meta);color:var(--ink)}
+.wl-table th,.wl-table td{padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);vertical-align:top;text-align:left;overflow-wrap:anywhere}
+.wl-table thead th{position:sticky;top:0;z-index:var(--z-sticky);background:var(--bg-subtle);color:var(--ink2);font:var(--f-cap);border-top:0;white-space:nowrap}
+.wl-table tbody tr:first-child>*{border-top:0}
+.wl-what{font-weight:var(--w-med);width:20%}
+.wl-value{font-variant-numeric:tabular-nums;white-space:normal;width:14%}
+.wl-basis{white-space:nowrap}
+.wl-check{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
+.wl-lead{margin:0;font:var(--f-ui);color:var(--ink)}
+.wl-counts{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-4)}
+.wl-count{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.wl-number{font:var(--f-title);font-variant-numeric:tabular-nums;color:var(--ink)}
+.wl-more>summary{cursor:pointer;min-height:var(--ctl-sm);display:flex;align-items:center;gap:var(--sp-2);color:var(--ink2);font:var(--f-ui)}
+.wl-docs{list-style:none;margin:var(--sp-2) 0 0;padding:0;display:flex;flex-direction:column;max-height:min(360px,50vh);overflow:auto;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.wl-doc{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);min-width:0}
+.wl-doc:first-child{border-top:0}
+.wl-doc-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
+.wl-path{font:var(--f-code);overflow-wrap:anywhere;min-width:0}
+.wl-reasons,.wl-meta{margin:0;font:var(--f-meta);color:var(--ink2)}
+.wl-actions{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center}
+.wl-done{color:var(--good);font:var(--f-meta)}
+@media (max-width:640px){
+  dialog#dlg.wl-dialog{width:calc(100% - 16px)}
+  .wl-table{min-width:640px}
+}

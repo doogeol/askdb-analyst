@@ -172,8 +172,7 @@ def routes(ctx) -> list:
         await autosync.yield_to_person(hub)  # an automatic sync gives way
         await web_wiki.past_index(hub)
         # No await from here to the task: two requests cannot both pass the checks.
-        if hub.busy == "sync":
-            raise ctx.ApiError(409, "동기화 중에는 평가할 수 없습니다.", "busy")
+        ctx.refuse_sync(hub, "동기화가 끝나면 시작할 수 있습니다.")
         if hub.edit.locked():
             raise ctx.ApiError(409, "다른 작업이 실행 중입니다.", "busy")
         if hub.eval.get("running"):

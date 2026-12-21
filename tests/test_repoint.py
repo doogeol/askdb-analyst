@@ -123,7 +123,7 @@ def test_prefix_only_fills_missing(tmp_path):
     assert p.config_path.read_bytes() == before  # the box saves nothing
 
 
-def test_repoint_refused_during_sync(tmp_path):
+def test_repoint_is_allowed_during_sync(tmp_path):
     new = tmp_path / "data"
     new.mkdir()
     p = project_of(tmp_path, {"contracts": f"{DOCS}\\contracts"})
@@ -132,11 +132,10 @@ def test_repoint_refused_during_sync(tmp_path):
         c.get("/api/projects/shop")
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        reply = put(c, [{"name": "contracts", "path": str(new)}])
-        assert (reply.status_code, reply.json()["code"]) == (409, "busy")
-        assert p.config_path.read_bytes() == before
+        reply = put(c, [{"name": "contracts", "path": str(new)}])  # kept for the next sync (design-work-during-sync §5)
+        assert reply.status_code == 200 and reply.json()["applies"] == "next_sync"
+        assert p.config_path.read_bytes() != before
         hub.sync["running"] = False
-        assert put(c, [{"name": "contracts", "path": str(new)}]).status_code == 200
 
 
 def test_repoint_keeps_other_source_fields(tmp_path, monkeypatch):

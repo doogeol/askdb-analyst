@@ -72,9 +72,11 @@ def routes(ctx) -> list:
         data = await ctx.body(request)
         options = {key: data[key] for key in ("folders", "months", "since", "all_dates", "attachments") if key in data}
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             entry = await ctx.blocking(sources.set_outlook_live, project, name, options)
         return {"source": entry}
 
-    return [Route(ctx.base + "/sources/outlook-live/folders", outlook_folders, methods=["POST"]),
+    from . import web_mail
+
+    return [*web_mail.routes(ctx), Route(ctx.base + "/sources/outlook-live/folders", outlook_folders, methods=["POST"]),
             Route(ctx.base + "/sources/{name}/outlook-live", outlook_settings, methods=["POST"])]

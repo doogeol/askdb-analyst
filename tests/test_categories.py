@@ -227,7 +227,7 @@ def test_the_routes(project):
         low, sha = made["category"]["id"], made["sha"]
 
         filed = send(c, "PUT", "/sources/api/category", {"category": low, "sha": sha})
-        assert filed.status_code == 200 and set(filed.json()) == {"sha"}
+        assert filed.status_code == 200 and set(filed.json()) == {"sha", "applies"}  # a sync runs: the next reads it
         sha = filed.json()["sha"]
         failed(send(c, "PUT", "/sources/none/category", {"category": low, "sha": sha}), 404, "not_found")
         failed(send(c, "PUT", "/sources/api/category", {"sha": sha}), 400, "bad_request")
@@ -245,7 +245,7 @@ def test_the_routes(project):
         failed(send(c, "PATCH", "/categories/k00000000", {"name": "n", "sha": sha}), 404, "not_found")
 
         gone = send(c, "DELETE", f"/categories/{low}", {"sha": sha})
-        assert gone.status_code == 200 and set(gone.json()) == {"sha"}
+        assert gone.status_code == 200 and set(gone.json()) == {"sha", "applies"}
         assert c.get(f"{API}/categories").json()["sources"] == {}
         hub.sync["running"] = False
         hub.asks.clear()

@@ -566,7 +566,9 @@ class ChatStore:
 
     def entries(self, cid: str) -> list[dict]:
         self._node(cid, "chat")
-        return self._read(cid)
+        from . import asset_visibility
+
+        return asset_visibility.visible(self.project_root, cid, self._read(cid))
 
     def update_entry(self, cid: str, eid: str, fields: dict) -> bool:
         """One entry of a chat with `fields` added, the file replaced whole (atomic, flushed). Lines that do not
@@ -803,7 +805,7 @@ class ChatStore:
 
     def export_markdown(self, cid: str, sql: bool = True) -> str:
         node = self._node(cid, "chat")
-        return markdown_of(node["title"], self._read(cid), sql, node.get("switches"))
+        return markdown_of(node["title"], self.entries(cid), sql, node.get("switches"))
 
     # --- expected time -------------------------------------------------------------------------
 

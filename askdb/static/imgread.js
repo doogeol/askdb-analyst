@@ -4,7 +4,8 @@
 import { h, fill, btn, bytes, callout, confirmDialog, dataTable, errorCallout, searchBox, switchControl, skeleton, toast, num, openDialog } from "./ui.js";
 import { shownName } from "./upload.js";
 
-const WHAT = "문서 속 그림(그림 파일, PDF·HTML·Office 문서의 그림)을 그림을 읽는 AI 모델이 한 장씩 보고 종류·설명·구조를 저장합니다. "
+const WHAT = "기본은 꺼짐입니다. 켜도 모델을 학습시키지 않습니다. 꺼도 그림 목록과 캡션은 저장합니다. "
+  + "문서 속 그림(그림 파일, PDF·HTML·Office 문서의 그림)을 그림을 읽는 AI 모델이 한 장씩 보고 종류·설명·구조를 저장합니다. "
   + "저장한 내용은 검색과 답의 근거에 쓰이고, 답에는 그림이 작은 그림과 함께 '모델이 읽음 · 미검증'으로 표시됩니다.";
 const POLL_MS = 3000;
 const CLASS = { photo: "사진", screenshot: "화면", block: "블록도", flow: "순서도", timing: "타이밍도", schematic: "회로도",
@@ -20,7 +21,7 @@ function estimateLines(est) {
   return h("ul", { class: "help img-est" },
     h("li", null, `대상 그림 ${num(est.pictures)}장 (장식·중복·이미 읽은 그림 제외)`),
     h("li", null, `예상 사용량: 입력 ${range(est.tokens_in)} 토큰, 출력 ${range(est.tokens_out)} 토큰 (추정)`),
-    h("li", null, `예상 시간: ${range(est.minutes)}분 (두 장씩, 낮은 우선순위)`));
+    h("li", null, `예상 시간: ${range(est.minutes)}분. 비용은 연결 요금제와 실제 사용량에 따라 달라집니다.`));
 }
 
 // The one consent: what is sent where, with the numbers. Resolves true when the person agrees.
@@ -86,6 +87,35 @@ function goConnection() {
   document.getElementById("set-ai-h")?.focus({ preventScroll: true });
 }
 
+async function exclusionHistory(app) {
+  const url = `/api/projects/${encodeURIComponent(app.state.id)}/asset-exclusions`;
+  const box = h("div", { class: "stack" }, skeleton());
+  const dialog = openDialog({ title: "그림 · 표 제외 기록", body: box,
+    footer: btn("닫기", () => dialog.close(), { attrs: { "data-key": "img-excluded-close" } }) });
+  const what = (item) => `${item.kind === "image" ? "그림" : "표"} ${item.id}`;
+  const info = (item) => [what(item), item.scope === "source" ? "자료 전체" : "이 출력", item.hidden ? "제외" : "복원",
+    item.at, item.actor].join(" · ");
+  async function restore(item) {
+    if (!await confirmDialog({ title: `${what(item)} 복원`, ok: "복원",
+      text: "저장된 답변에 다시 표시합니다. 자료 검색에는 다음 전체 동기화 후 반영됩니다." })) return;
+    try {
+      await app.api(url, "POST", { token: item.token, confirm: true });
+      await draw();
+    } catch (error) { toast(error.message || String(error)); }
+  }
+  async function draw() {
+    try {
+      const data = await app.api(url);
+      fill(box, h("p", null, `자료에서 제외한 항목 ${num(data.items.length)}개`),
+        data.items.map((item) => h("div", { class: "row" }, h("span", { class: "help" }, info(item)),
+          btn("복원", () => restore(item), { kind: "small", attrs: { "data-key": `img-restore-${item.id}`, "aria-label": `${what(item)} 복원` } }))),
+        h("details", null, h("summary", null, "최근 변경 100건까지 보기"),
+          h("ul", null, data.history.map((event) => h("li", null, info(event))))));
+    } catch (error) { fill(box, errorCallout(error, "제외 기록을 읽지 못했습니다.")); }
+  }
+  await draw();
+}
+
 export function pictureCard(app, card) {
   let now = null, failed = null, timer = null;
 
@@ -112,7 +142,7 @@ export function pictureCard(app, card) {
   }
 
   async function agree() {
-    const got = await turnOn(app, now, { all: true }, "이 프로젝트의 모든 문서에서 그림을 읽습니다.", now.estimate_all)
+    const got = await turnOn(app, now, { all: true }, "그림 읽기를 끈 자료를 제외하고 이 프로젝트의 모든 문서에서 그림을 읽습니다.", now.estimate_all)
       .catch((e) => { toast(e.message, { ms: 8000 }); return null; });
     if (!got) return false;
     await send("/reading/start", "POST", {}, "그림 읽기를 시작했습니다. ‘작업’에서 진행을 볼 수 있습니다.");
@@ -239,8 +269,12 @@ export function pictureCard(app, card) {
     const tryButton = s.ok && now.consent_current && !running && trial.state !== "running"
       && btn("그림 1장 읽어 보기", () => send("/reading/try", "POST", {}), { kind: "small quiet", attrs: { "data-key": "img-try" } });
     const tried = h("div", { class: "stack" }, tryButton, trialBlock(trial));
+    const history = btn("그림 · 표 제외 기록", () => exclusionHistory(app), { kind: "quiet small", attrs: { "data-key": "img-excluded" } });
+    const revoke = (consent.all || consent.sources.length || consent.docs.length)
+      ? btn("모든 동의 철회", () => send("/reading", "PUT", { all: false, on: false }, "그림 읽기를 껐습니다. 읽은 것은 남습니다."),
+        { attrs: { "data-key": "img-revoke" } }) : null;
     if (!s.ok) {
-      fill(card, status, h("p", { class: "help" }, WHAT),
+      fill(card, status, history, revoke, h("p", { class: "help" }, WHAT),
         h("p", { class: "help" }, `그림 ${num(c.pictures)}장은 목록과 그림 속 글자(이 PC의 글자 인식)로만 검색됩니다.`));
       return;
     }
@@ -260,14 +294,16 @@ export function pictureCard(app, card) {
         onchange: (e) => send("/reading", "PUT", { per_doc: Number(e.target.value), on: false }) }), "장");
     const speed = now.speed || { kinds: [], second: consent.second };
     const slow = running && slowBlock(now.view?.slow, speed, now.limits.parallel_most || 20);
-    fill(card, status, slow, recentStrip(app.state.id, job.recent), tried, all, h("p", { class: "help" }, WHAT),
+    fill(card, status, slow, recentStrip(app.state.id, job.recent), tried, all,
+      consent.excluded_sources?.length > 0 && h("p", { class: "help" }, `프로젝트 설정과 관계없이 그림 읽기 끔 · ${consent.excluded_sources.join(", ")}`),
+      (!consent.all || stale) && revoke, h("p", { class: "help" }, WHAT),
       h("p", { class: "help", "data-key": "img-dest" }, `보내는 곳: ${s.connection}`),
       h("p", { "data-key": "img-counts" }, `그림 ${num(c.pictures)}장 · 읽음 ${num(c.read + c.agreed + c.conflict)} (기계 대조 통과 ${num(c.agreed)}, `
         + `원문과 다름 ${num(c.conflict)}) · 실패 ${num(c.failed)} · 읽지 않기 ${num(c.held)} · 남음 ${num(c.pending)}`
         + (c.over_cap ? ` · 한도 넘음 ${num(c.over_cap)}` : "")),
       c.unsynced > 0 && h("p", { class: "help" }, `읽은 그림 ${num(c.unsynced)}장은 다음 동기화 뒤 검색에 들어갑니다.`),
       !running && any && c.pending > 0 && estimateLines(now.estimate),
-      kindsBlock(speed, now.view), speedBlock(speed, now.limits), cap,
+      kindsBlock(speed, now.view), speedBlock(speed, now.limits), cap, history,
       h("p", { class: "help" }, "자료별로 켜려면 자료 화면에서 자료 메뉴의 ‘그림 읽기…’를 고르세요. 모델이 읽은 내용은 '미검증' 또는 '기계 대조 통과'로만 표시합니다."));
   }
 
@@ -278,15 +314,16 @@ export function pictureCard(app, card) {
 
 export async function sourceDialog(app, sourceName) {
   let status;
-  try { status = await app.api(`${base(app.state.id)}/reading`); } catch (error) { toast(error.message, { ms: 8000 }); return; }
-  const on = status.consent.all || status.consent.sources.includes(sourceName);
+  try { status = await app.api(`${base(app.state.id)}/reading?source=${encodeURIComponent(sourceName)}`); } catch (error) { toast(error.message, { ms: 8000 }); return; }
+  const on = !status.consent.excluded_sources?.includes(sourceName)
+    && (status.consent.all || status.consent.sources.includes(sourceName));
   const s = status.support;
   const body = h("div", { class: "stack" }, h("p", { class: "help" }, WHAT),
     !s.ok ? callout("info", [h("p", null, "그림을 읽는 모델이 연결되어 있지 않습니다."), s.reason && h("p", { class: "help" }, s.reason)])
       : h("p", null, on ? `이 자료의 그림을 읽도록 동의되어 있습니다 (보내는 곳: ${status.consent.connection}).` : "이 자료의 그림은 아직 읽지 않습니다."));
   const dialog = openDialog({ title: `그림 읽기 · ${sourceName}`, body,
     footer: [btn("닫기", () => dialog.close(), { attrs: { "data-key": "img-source-close" } }),
-      s.ok && !status.consent.all && btn(on ? "이 자료 끄기" : "이 자료 켜기…", async () => {
+      (s.ok || on) && btn(on ? "이 자료 끄기" : "이 자료 켜기…", async () => {
         dialog.close();
         try {
           if (on) {
@@ -294,7 +331,7 @@ export async function sourceDialog(app, sourceName) {
             toast("이 자료의 그림 읽기를 껐습니다.");
             return;
           }
-          const got = await turnOn(app, status, { source: sourceName }, `자료 «${sourceName}» 의 그림을 읽습니다.`, status.estimate_all);
+          const got = await turnOn(app, status, { source: sourceName }, `자료 «${sourceName}» 의 그림을 읽습니다.`, status.estimate_source || status.estimate_all);
           if (got) {
             await app.api(`${base()}/reading/start`, "POST", {});
             toast("그림 읽기를 시작했습니다. ‘작업’에서 진행을 볼 수 있습니다.");

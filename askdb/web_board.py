@@ -36,13 +36,12 @@ def routes(ctx) -> list:
         return hub.board_lock
 
     async def bring_up_to_date(project, hub, force: bool = False) -> bool:
-        """Compute what is out of date. False while a sync or a restore is running: the page asks
-        again, rather than reading a warehouse that is about to be replaced."""
-        if hub.sync["running"] or hub.backup.get("running"):
+        """Compute what is out of date. False while a restore runs, or when a sync swaps its new warehouse in
+        meanwhile: the page asks again. During a sync the cards read the warehouse of before."""
+        if hub.backup.get("running"):
             return False
-        async with lock(hub):
-            await guarded(dashboard.refresh, project, force)
-        return True
+        async with ctx.reading(hub), lock(hub):
+            return await guarded(dashboard.refresh, project, force, lambda: bool(hub.sync.get("swapping")))
 
     @ctx.api
     async def show(request):

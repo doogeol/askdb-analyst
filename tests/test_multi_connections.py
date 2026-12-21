@@ -588,7 +588,8 @@ def cards(c):
 def test_the_shape_of_get_connections(synced, world):
     got = synced.get("/api/connections").json()
     assert set(got) == {"connections", "default", "max_runs", "max_runs_most", "max_runs_env", "auto_switch", "order",
-                        "purposes", "purpose_labels", "runs"}
+                        "purposes", "purpose_labels", "runs", "model_order", "switch_reasons"}
+    assert got["model_order"] is None and "timeout" in got["switch_reasons"]
     assert got["default"] == "opencode" and got["max_runs"] == 20 == got["max_runs_most"]
     assert got["max_runs_env"] is False and got["auto_switch"] is False
     assert set(got["purposes"]) == {"chat", "wiki", "image", "summary", "judge"} and all(
@@ -757,3 +758,77 @@ def test_real_fake_programs_run_together_and_leave_nothing_behind(synced, world,
 
 
 _real_ask_cli = backends.ask_cli
+
+
+@pytest.mark.parametrize("reason", ["model_not_found", "Request timed out", "권한이 없습니다", "빈 응답"])
+def test_model_order_switches_within_a_connection_and_remembers_a_cooldown(synced, world, reason):
+    steps = [{"connection": "opencode"}, {"connection": "opencode", "model": "corp/model-b"}]
+    reply = post(synced, "/api/connections", {"auto_switch": True, "model_order": steps}, method="PUT")
+    assert reply.status_code == 200, reply.text
+    called = []
+
+    async def failure(question, choice):
+        called.append(choice.model)
+        if choice.model != "corp/model-b":
+            raise backends.BackendError(reason)
+    world.script["opencode"] = failure
+    cid = chat_on(synced)
+    asked(synced, cid)
+    entry = last_entry(synced, cid)
+    assert entry["error"] is None and called == [None, "corp/model-b"]
+    assert entry["connection"]["switched_from"]["steps"][0]["reason"] == reason
+    assert entry["connection"]["requested_model"] == "corp/model-b"
+    assert synced.get("/api/connections").json()["model_order"][0]["remaining"] > 0
+    asked(synced, cid, "다음 질문")
+    assert last_entry(synced, cid)["error"] is None
+    assert called == [None, "corp/model-b", "corp/model-b"]
+
+
+@pytest.mark.parametrize("reason", ["로그인이 풀렸습니다", "429 rate limit"])
+def test_account_failure_skips_other_models_of_same_connection(synced, world, reason):
+    steps = [{"connection": "opencode"}, {"connection": "opencode", "model": "corp/model-b"},
+             {"connection": "codex", "enabled": False}, {"connection": "claude_code", "model": "sonnet"}]
+    reply = post(synced, "/api/connections", {"auto_switch": True, "model_order": steps}, method="PUT")
+    assert reply.status_code == 200, reply.text
+    world.script["opencode"] = fails(reason)
+    cid = chat_on(synced)
+    asked(synced, cid)
+    entry = last_entry(synced, cid)
+    assert entry["error"] is None and [i[0] for i in world.started] == ["opencode", "claude_code"]
+    assert entry["connection"]["requested_model"] == "sonnet"
+
+
+def test_model_order_honors_reasons_and_does_not_broaden_a_broken_list(synced, world):
+    steps = [{"connection": "opencode", "when": ["missing"]}, {"connection": "opencode", "model": "corp/model-b"}]
+    reply = post(synced, "/api/connections", {"auto_switch": True, "model_order": steps}, method="PUT")
+    assert reply.status_code == 200
+    world.script["opencode"] = fails("권한이 없습니다")
+    cid = chat_on(synced)
+    asked(synced, cid)
+    assert last_entry(synced, cid)["error"]
+    assert len(world.started) == 1
+    for invalid in (steps + steps, [{"connection": "unknown"}], [{"connection": "opencode", "model": "--bad command"}],
+                    [{"connection": "opencode", "enabled": 1}]):
+        assert post(synced, "/api/connections", {"model_order": invalid}, method="PUT").status_code == 400
+
+
+def test_model_fallback_is_opt_in_for_unattended_runs_and_cooldown_expires(world, monkeypatch):
+    from askdb import model_switch
+
+    settings_ = settings()
+    settings_["runs"] = connections.check_runs({"auto_switch": True, "model_order": [
+        {"connection": "opencode", "model": "corp/a"},
+        {"connection": "opencode", "model": "corp/b"},
+        {"connection": "opencode", "model": "corp/c", "unattended": True}]})
+    first = connections.choice_for(settings_, "opencode", "corp/a")
+    chosen = model_switch.choose(settings_, None, [first], "model_not_found", unattended=True)
+    assert chosen.model == "corp/c" and model_switch.remaining(first) > 0
+    monkeypatch.setattr(model_switch, "time", type("Clock", (), {"monotonic": lambda: time.monotonic() + 700}))
+    assert model_switch.remaining(first) == 0
+
+
+def test_model_fallback_respects_connection_allow_list(synced, world, monkeypatch):
+    monkeypatch.setenv("ASKDB_CONNECTIONS", "opencode")
+    reply = post(synced, "/api/connections", {"model_order": [{"connection": "claude_code", "model": "sonnet"}]},
+                 method="PUT")
+    assert reply.status_code == 400

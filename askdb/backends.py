@@ -95,12 +95,18 @@ def settings_path() -> Path:
     return account.folder() / "settings.json"
 
 
+def check_mail_close(value):
+    from . import outlook_close
+
+    return outlook_close.checked(value)
+
+
 def defaults() -> dict:
     return {"version": 2, "backend": None, "connections": {}, "features": connections.check_features({}), "runs": connections.check_runs(None),
             "legacy_connection": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
             "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "visual_types": visual_plan.default_types(), "visual_max": visual_plan.DEFAULT_MAX, "semantic": True, "semantic_auto": "sync",
-            "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
+            "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "autosync_concurrency": 2, "outlook_close": check_mail_close({}), "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": modepick.DEFAULT, "answer_cache": False,
             "answer_retries": retry.DEFAULT,
             "answer_limit": None, "time_limits": dict(waits.DEFAULTS), "length": longctx.load(None), "context_windows": {},
@@ -254,6 +260,13 @@ def check_semantic_memory(value) -> int:
     return embed_device.check_memory(value)
 
 
+def check_autosync_concurrency(value) -> int:
+    """설정 › 동기화: how many projects an automatic pass may sync at once (1-4)."""
+    if type(value) is int and 1 <= value <= 4:
+        return value
+    raise ValueError("동시에 동기화할 프로젝트 수는 1에서 4 사이의 정수입니다.")
+
+
 def check_followups(value) -> bool:
     if isinstance(value, bool):
         return value
@@ -340,6 +353,8 @@ def validate(data: dict) -> dict:
     out["semantic_device"] = check_semantic_device(data.get("semantic_device", "auto"))
     out["semantic_threads"] = check_semantic_threads(data.get("semantic_threads", 0))
     out["semantic_memory_mb"] = check_semantic_memory(data.get("semantic_memory_mb", 2048))
+    out["autosync_concurrency"] = check_autosync_concurrency(data.get("autosync_concurrency", 2))
+    out["outlook_close"] = check_mail_close(data.get("outlook_close", {}))
     out["wiki"] = check_wiki(data.get("wiki", {}))
     out["image_models"] = check_image_models(data.get("image_models", {}))
     out["proof_skip"] = check_proof_skip(data.get("proof_skip", True))
@@ -421,6 +436,10 @@ def load_settings() -> tuple[dict, str | None]:
         out["semantic_threads"] = check_semantic_threads(data.get("semantic_threads", 0))
     with contextlib.suppress(ValueError):
         out["semantic_memory_mb"] = check_semantic_memory(data.get("semantic_memory_mb", 2048))
+    with contextlib.suppress(ValueError):
+        out["autosync_concurrency"] = check_autosync_concurrency(data.get("autosync_concurrency", 2))  # damaged: 2
+    with contextlib.suppress(ValueError):
+        out["outlook_close"] = check_mail_close(data.get("outlook_close", {}))
     with contextlib.suppress(ValueError):
         out["wiki"] = check_wiki(data.get("wiki", {}))
     with contextlib.suppress(ValueError):
@@ -557,6 +576,10 @@ def _update_settings(changes: dict) -> None:
         merged["semantic_threads"] = changes["semantic_threads"]
     if "semantic_memory_mb" in changes:
         merged["semantic_memory_mb"] = changes["semantic_memory_mb"]
+    if "outlook_close" in changes:
+        merged["outlook_close"] = changes["outlook_close"]
+    if "autosync_concurrency" in changes:
+        merged["autosync_concurrency"] = changes["autosync_concurrency"]
     if "wiki" in changes:
         merged["wiki"] = changes["wiki"]
     if "proof_skip" in changes:

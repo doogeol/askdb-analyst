@@ -28,8 +28,8 @@ def hub(c):
     return c.app.state.hubs["shop"]
 
 
-@pytest.mark.parametrize("job, message", [("eval", "평가 중입니다. 평가를 중지한 뒤 동기화하세요."),
-                                          ("wiki", "위키 만들기를 중지한 뒤 동기화하세요.")])
+@pytest.mark.parametrize("job, message", [("eval", "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요."),
+                                          ("wiki", "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요.")])
 def test_sync_is_refused_while_an_evaluation_or_a_wiki_build_runs(server, job, message):
     getattr(hub(server), job)["running"] = True
     for data in ({}, {"quick": True}):

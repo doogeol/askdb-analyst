@@ -431,9 +431,12 @@ class Store:
         except (OSError, ValueError):
             return
         for place in reused:
+            # The document is the unit of replay. Its first picture must not hide subsequent ones.
+            if place in self.seen:
+                continue
             for use in ledger.get("\0".join(place), []) if isinstance(ledger, dict) else []:
                 sha = use.get("sha") if isinstance(use, dict) else None
-                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) or place in self.seen:
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
                     continue
                 if sha not in self.images and not self._known_file(sha) and not self._known_catalog(sha):
                     continue

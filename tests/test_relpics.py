@@ -460,3 +460,71 @@ def test_a_strip_takes_under_150_ms_on_100k_pictures(tmp_path):
         times.append(found["ms"])
     assert found["items"] and len(found["items"]) <= relpics.MAX_ITEMS
     assert statistics.median(times) < 150, times
+
+
+@pytest.mark.parametrize("kind", ["image", "table"])
+def test_asset_visibility_export_resync_and_undo(workspace, kind):
+    project = project_of(workspace)
+    evidence = [{"n": 1, "source": "docs", "path": "board-guide.docx", "content": "표 1 전원 레일 전압\nVDD_CORE"}]
+    question = "부팅 순서도 그림" if kind == "image" else "전원 레일 전압은?"
+    item = next(i for i in pick(project, question, "", evidence)["items"] if i["kind"] == kind)
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None, "assembly")["id"]
+    rid = item["id"]
+    for eid in ["answer1", "answer2"]:
+        store.append(cid, {"id": eid, "question": "자료", "text": "end" + ("{{img:" + rid + "}}" if kind == "image" else ""),
+                           "related": [item]})
+
+    def in_catalog():
+        with duckdb.connect(str(project.warehouse), read_only=True) as con:
+            if kind == "image":
+                return bool(con.execute("SELECT * FROM docs.images WHERE image_sha=?", [item["sha"]]).fetchall())
+            return bool(con.execute("SELECT * FROM docs.tables WHERE source='docs' AND path='board-guide.docx' "
+                                    "AND table_id=?", [item["table"]]).fetchall())
+
+    assert in_catalog()
+    with client(workspace) as c:
+        base = f"{CHATS}/{cid}/entries/answer1/related"
+        url = f"{base}/{rid}/visibility"
+        impact = c.get(url).json()
+        assert impact["answers"] == 2 and impact["uses"] >= 1
+        assert post(c, url, {"scope": "source", "hidden": True}).status_code == 400
+
+        def change(scope, hidden):
+            updated = post(c, url, {"scope": scope, "hidden": hidden, "confirm": True})
+            assert updated.status_code == 200, updated.text
+            return show(c, cid)["entries"]
+
+        first, second = change("output", True)
+        assert not first["related"] and second["related"] and first["text"] == "end"
+        assert first["related_hidden"][0]["scope"] == "output" and in_catalog()
+        assert post(c, base + "/wiki", {"ids": [rid]}).status_code == 404
+        assert change("output", False)[0]["related"] == [item]
+        assert all(not e["related"] for e in change("source", True))
+        assert not in_catalog()
+        model.sync(project, pull=False)
+        assert not in_catalog()
+        assert not chats.ChatStore(project).entries(cid)[1]["related"]
+        assert item["caption"] not in chat_share.build(project, cid).data.decode()
+        assert item["caption"] not in c.get(f"{CHATS}/{cid}/markdown").json()["text"]
+        assert c.get(f"{base}/{rid}/" + ("thumb" if kind == "image" else "table")).status_code == 404
+        history = c.get(BASE + "/asset-exclusions").json()
+        assert len(history["items"]) == 1 and history["items"][0]["id"] == rid
+        assert all(e["actor"] and e["at"] for e in history["history"])
+        if kind == "image":
+            assert all(e["related"] for e in change("source", False))
+        else:
+            assert post(c, BASE + "/asset-exclusions", {"token": history["items"][0]["token"],
+                                                         "confirm": True}).status_code == 200
+            assert all(e["related"] for e in show(c, cid)["entries"])
+        assert not c.get(BASE + "/asset-exclusions").json()["items"]
+        model.sync(project, pull=False)
+        assert in_catalog()
+        assert post(c, base + "/wiki", {"ids": [rid]}).status_code == 200
+
+
+def test_sensitive_table_is_not_written_into_shared_or_wiki_output():
+    item = {"id": "t0000000000", "kind": "table", "header": ["column"], "rows": [["private cell"]],
+            "caption": "private title", "sensitive": True, "doc": {"source": "docs", "name": "a.docx"}}
+    for exported in (relpics.render_static([item]), relpics.wiki_body({"related": [item]}, {}, depth=1)):
+        assert "private" not in exported and "민감 자료" in exported

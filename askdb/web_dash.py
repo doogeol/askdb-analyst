@@ -14,7 +14,7 @@ from pathlib import Path
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, aijobs, apps, autosync, backends, boardfiles, boards, chat_share, dash_ai, dash_fs, dash_objects, dashboard, share, slides, web_share, wiki, wiki_share, xlsx
+from . import agent, aijobs, apps, backends, boardfiles, boards, chat_share, dash_ai, dash_fs, dash_objects, dashboard, share, slides, web_share, wiki, wiki_share, xlsx
 
 KINDS = ("dashboard", "folder")
 MAX_DELETE = 500  # a delete goes to the trash, so it can be taken back
@@ -39,9 +39,8 @@ def routes(ctx) -> list:
             raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
 
     async def gated(hub, function, *args):
-        await autosync.yield_to_person(hub)
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             return await ctx.blocking(refused, function, *args)
 
     async def read(function, *args):
@@ -162,6 +161,8 @@ def routes(ctx) -> list:
                 if where and any(where != f and where.startswith(f + "/") for f in folders):
                     continue
                 try:
+                    # No sha is compared here on purpose (strict is off): the page goes to the trash, which keeps
+                    # the text, so a delete of a page changed meanwhile can be taken back with 되돌리기.
                     done = dash_fs.delete(project, kind, found, path, sha)
                     removed.append({"type": kind, **({"id": found} if found else {}),
                                     "path": where or "", "trash": done["trash"]})
@@ -322,16 +323,18 @@ def routes(ctx) -> list:
         return {"sha": source["sha"], "to_sha": target["sha"], "to": target["id"]}
 
     async def bring_up_to_date(project, hub, found: str, force: bool, only) -> bool:
-        """False while a sync or a restore runs: the page asks again, no card reads a warehouse about to change."""
-        if hub.sync["running"] or hub.backup.get("running"):
+        """False while a restore runs, or when a sync swaps its new warehouse in meanwhile (the rest of the cards
+        waits, the page asks again). A sync that only builds changes nothing: the cards read the warehouse of
+        before, inside `reading`."""
+        if hub.backup.get("running"):
             return False
         entry = await read(dash_fs.find, project, found)
         cards = await read(dash_fs.query_cards, entry, only)
         if only is not None and not cards:
             raise ctx.ApiError(404, "카드를 찾을 수 없습니다.", "not_found")
-        async with lock(hub):
-            await ctx.blocking(dashboard.refresh_cards, project, cards, force)
-        return True
+        async with ctx.reading(hub), lock(hub):
+            return await ctx.blocking(dashboard.refresh_cards, project, cards, force,
+                                      lambda: bool(hub.sync.get("swapping")))
 
     @ctx.api
     async def refresh(request):

@@ -558,9 +558,9 @@ def test_sync_reports_progress(tmp_path, monkeypatch):
     events = []
     sync(p, progress=events.append)
     events = [e for e in events if e["stage"] != "item"]  # names: test_sync_item.py
-    assert [e["stage"] for e in events] == ["pull", "load", "load", "load", "model", "swap"]
-    assert events[0] == {"stage": "pull", "source": "s", "i": 1, "n": 1}
-    assert [e["done"] for e in events[1:4]] == [0, 25, 30] and events[3]["total"] == 30
+    assert [e["stage"] for e in events] == ["pinned", "pull", "load", "load", "load", "model", "swap"]
+    assert events[1] == {"stage": "pull", "source": "s", "i": 1, "n": 1}
+    assert [e["done"] for e in events[2:5]] == [0, 25, 30] and events[4]["total"] == 30
 
 
 def test_only_one_sync_at_a_time(tmp_path):

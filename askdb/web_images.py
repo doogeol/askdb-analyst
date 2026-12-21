@@ -135,18 +135,25 @@ def routes(ctx) -> list:
     def sources_of(project: Project) -> set[str]:
         return {s["name"] for s in project.load().get("sources", []) if isinstance(s, dict) and "name" in s}
 
-    async def status(project: Project) -> dict:
+    async def status(project: Project, source=None) -> dict:
         can = await support()
         data = imgjob.consent(project)
         planned = await ctx.blocking(imgjob.plan, project, data)
         every = await ctx.blocking(imgjob.plan, project, data, True) if not data["all"] else planned
+        estimate_source = None
+        if source is not None:
+            if source not in sources_of(project):
+                raise ctx.ApiError(400, "없는 자료입니다.")
+            scope = dict(data, all=False, sources=[source], excluded_sources=[], docs=[])
+            scoped = await ctx.blocking(imgjob.plan, project, scope)
+            estimate_source = imgread.estimate(scoped["counts"]["pending"], data["parallel"])
         current = can["connection"]
         fresh = bool(data["connection"]) and data["connection"] == current and data["endpoint"] == can.get("endpoint")
         job = imgjob.state(project)
         return {"support": {k: v for k, v in can.items() if k not in ("choice", "endpoint")},
                 "view": imgjob.describe(job, can, data, fresh, planned["counts"]), "trial": imgjob.trial(project),
                 "consent": {k: v for k, v in data.items() if k != "endpoint"},
-                "consent_current": fresh,
+                "consent_current": fresh, "estimate_source": estimate_source,
                 "text": imgjob.CONSENT_TEXT.format(connection=current or "(연결 없음)", destination=can["destination"] or ""),
                 "counts": planned["counts"], "estimate": imgread.estimate(planned["counts"]["pending"], data["parallel"]),
                 "estimate_all": imgread.estimate(every["counts"]["pending"], data["parallel"]), "job": job,
@@ -195,9 +202,10 @@ def routes(ctx) -> list:
                                lambda: synced_later(name, project, hub), endpoint_now)
 
     @ctx.api
+    @ctx.reads
     async def show(request):
         _, project, _ = ctx.open_project(request)
-        return await status(project)
+        return await status(project, request.query_params.get("source"))
 
     @ctx.api
     async def put(request):
@@ -206,6 +214,8 @@ def routes(ctx) -> list:
         on = data.get("on", True)
         if not isinstance(on, bool):
             raise ctx.ApiError(400, "on 은 true/false 여야 합니다.")
+        if sum(k in data for k in ("all", "source", "doc")) > 1 or ("all" in data and "on" in data and data["all"] != on):
+            raise ctx.ApiError(400, "그림 읽기 범위를 한 가지 골라 주세요.")
         can = await support()
         turning_on = on and any(k in data for k in ("all", "source", "doc")) and (data.get("all") is not False)
         if turning_on:
@@ -214,11 +224,13 @@ def routes(ctx) -> list:
             if data.get("agree") is not True or data.get("connection") != can["connection"]:
                 raise ctx.ApiError(400, "보낼 곳을 확인하고 동의해야 켤 수 있습니다.", "consent")
         source, doc = data.get("source"), data.get("doc")
-        if source is not None and source not in sources_of(project):
+        if "source" in data and (not isinstance(source, str) or source not in sources_of(project)):
             raise ctx.ApiError(400, "없는 자료입니다.")
-        if doc is not None and not (isinstance(doc, list) and len(doc) == 2 and all(isinstance(x, str) for x in doc)
+        if "doc" in data and not (isinstance(doc, list) and len(doc) == 2 and all(isinstance(x, str) for x in doc)
                                     and doc[0] in sources_of(project)):
             raise ctx.ApiError(400, "문서를 잘못 골랐습니다.")
+        if doc and on and doc[0] in imgjob.consent(project)["excluded_sources"]:
+            raise ctx.ApiError(409, "이 자료의 그림 읽기가 꺼져 있습니다. 자료 메뉴에서 먼저 켜세요.")
         if "all" in data and not isinstance(data["all"], bool):
             raise ctx.ApiError(400, "all 은 true/false 여야 합니다.")
         # The agreement is stamped with the connection only when something is turned on with 동의 checked.
@@ -325,6 +337,7 @@ def routes(ctx) -> list:
         return {**dict(zip(keys, rows[0])), "uses": [dict(zip(("source", "path", "page", "label", "caption"), u)) for u in uses]}
 
     @ctx.api
+    @ctx.reads
     async def info(request):
         _, project, _ = ctx.open_project(request)
         sha = sha_of(request)
@@ -365,6 +378,7 @@ def routes(ctx) -> list:
         return data, TYPES[row["format"]]
 
     @ctx.api
+    @ctx.reads
     async def file(request):
         _, project, _ = ctx.open_project(request)
         data, media_type = await ctx.blocking(picture_bytes, project, sha_of(request), request)

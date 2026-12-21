@@ -335,7 +335,7 @@ def test_a_run_is_refused(workspace, project, gate, monkeypatch):
         put(c, [case(1)])
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        refused("busy")
+        assert refused("sync") == "동기화가 끝나면 시작할 수 있습니다."
         hub.sync["running"] = False
         hub.wiki["running"] = True
         assert "위키" in refused("busy")
@@ -346,7 +346,7 @@ def test_a_run_is_refused(workspace, project, gate, monkeypatch):
         assert evals.run_ids(project) == []
         assert post(c, f"{EVALS}/runs").status_code == 202
         assert refused("busy") == "이미 평가 중입니다."
-        assert post(c, f"{API}/sync").json()["error"].startswith("평가 중입니다.")
+        assert post(c, f"{API}/sync").json()["error"].startswith("평가가 끝나면 동기화할 수 있습니다.")
         gate.opened = True
         finished(c)
         monkeypatch.setattr(backends, "current", lambda: (

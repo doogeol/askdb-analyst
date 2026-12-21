@@ -184,7 +184,8 @@ def _hook(project):
     from askdb import web_material
 
     hooks = []
-    web_material.routes(SimpleNamespace(extra_hooks=hooks, ApiError=web.ApiError, api=lambda f: f, base=""))
+    web_material.routes(SimpleNamespace(extra_hooks=hooks, ApiError=web.ApiError, api=lambda f: f, reads=lambda f: f,
+                                        queue_runners={}, base=""))
     [hook] = hooks
     assert hook(project, None, {}, {}) == ([], None, {}) == hook(project, None, {}, {"attachments": None})
     return lambda data: hook(project, None, {}, data)
@@ -273,10 +274,10 @@ def test_while_a_sync_or_an_answer_runs(tmp_path, monkeypatch):
         c.get(API)  # the hub exists
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        try:  # the bundle cannot be made while a sync runs
+        try:  # the bundle is made while a sync runs: the next sync reads it
             reply = attach(c, "a.md", MEMO)
-            assert (reply.status_code, reply.json()["code"]) == (409, "busy")
-            assert not [s for s in c.project.load()["sources"] if s["name"] == "attachments"]
+            assert (reply.status_code, reply.json()["applies"]) == (201, "next_sync")
+            assert [s for s in c.project.load()["sources"] if s["name"] == "attachments"]
         finally:
             hub.sync["running"] = False
         hub.asks["x"] = object()  # an answer being made does not matter

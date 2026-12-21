@@ -2,7 +2,7 @@
 // running line and the answer need to say about a connection. The server's shape is GET /api/connections
 // (docs of the multi-llm contract); the page never decides whether a connection works, it shows what the server says:
 // a word (사용 가능 / 확인 필요 / 오류 / 꺼짐), the reason and the fix as text. A connection test is optional.
-import { h, icon, fill, btn, busy, callout, openDialog, openMenu, switchControl, toast, num } from "./ui.js";
+import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, openMenu, switchControl, toast, num } from "./ui.js";
 
 const TONE = { ok: "good", check: "warn", error: "crit", off: "" };
 const FOLLOW = "따라감";
@@ -234,6 +234,114 @@ function purposeRows(rerender) {
   });
 }
 
+// A missing model list follows the connection order. Once a list is saved, only its enabled rows qualify.
+function modelOrder(rerender) {
+  const rows = data.model_order, reasons = data.switch_reasons || {};
+  const clean = (step) => ({ connection: step.connection, model: step.model || null,
+    enabled: step.enabled, unattended: step.unattended, when: step.when });
+  const steps = (rows || []).map(clean);
+  const button = (label, key, fn, off = false) => btn(label, fn, { kind: "small quiet",
+    attrs: { "data-key": `cx-step-${key}`, disabled: off || null } });
+  const save = async (next) => {
+    try {
+      await put({ model_order: next, project: app.state.id || null });
+      return true;
+    } catch (error) {
+      toast(error.message || String(error));
+      rerender();
+      return false;
+    }
+  };
+  function move(from, to) {
+    if (from === to || from == null || to < 0 || to >= steps.length) return;
+    const next = [...steps];
+    next.splice(to, 0, ...next.splice(from, 1));
+    return save(next);
+  }
+  function edit(index) {
+    const prior = steps[index];
+    const choices = enabled().filter((c) => c.state !== "blocked");
+    if (!choices.length) { toast("사용 가능한 연결을 먼저 켜세요."); return; }
+    const model = h("input", { class: "input", type: "text", maxlength: "200", list: "cx-step-models",
+      placeholder: "비우면 연결의 기본 모델", "aria-label": "모델 ID", "data-key": "cx-step-model" });
+    const options = h("datalist", { id: "cx-step-models" });
+    const allow = h("input", { type: "checkbox", checked: prior?.unattended, "data-key": "cx-step-auto" });
+    const connection = h("select", { "data-key": "cx-step-connection", "aria-label": "연결", onchange: update },
+      choices.map((c) => h("option", { value: c.connection, selected: c.connection === prior?.connection }, c.name || c.label)));
+    const list = button("모델 목록 불러오기", "catalog", async () => {
+      const id = connection.value;
+      const cat = await loadCatalog(id, true);
+      if (id !== connection.value) return;
+      const models = (cat?.models || []).filter((m) => !m.failed);
+      fill(options, models.map((m) => h("option", { value: m.id }, m.name || m.id)));
+      if (models.length) model.focus();
+      else toast(cat?.reason || "모델 목록을 읽지 못했습니다. 모델 ID를 직접 입력해도 됩니다.");
+    });
+    function update() {
+      const id = connection.value;
+      allow.disabled = !!byId(id)?.app;
+      if (allow.disabled) allow.checked = false;
+      model.disabled = list.disabled = id === "claude_api" || (byId(id)?.app && id !== "claude_code");
+      model.value = id === prior?.connection ? prior.model || "" : "";
+      fill(options);
+    }
+    update();
+    const boxes = Object.entries(reasons).map(([id, word]) => [id, word,
+      h("input", { type: "checkbox", checked: !prior || prior.when.includes(id), "data-key": `cx-step-if-${id}` })]);
+    const dialog = openDialog({ title: prior ? "전환 조건 수정" : "전환할 모델 추가",
+      body: h("div", { class: "stack" },
+        h("label", { class: "stack" }, "연결", connection),
+        h("label", { class: "stack" }, "모델 ID", model), options, list,
+        h("fieldset", { class: "stack" }, h("legend", null, "이 모델에서 다음 칸으로 넘어가는 조건"),
+          boxes.map(([, word, box]) => h("label", { class: "row" }, box, word))),
+        h("label", { class: "row" }, allow, "이 모델을 무인 작업의 전환 대상으로 허용"),
+        h("p", { class: "help" }, "로그인 실패와 계정 한도는 같은 연결의 다른 모델도 건너뜁니다. 동의하지 않은 연결에는 보내지 않습니다.")),
+      footer: [button("취소", "cancel", () => dialog.close()), h("button", { type: "submit", class: "btn primary",
+        "data-key": "cx-step-save" }, "저장")],
+      onSubmit: async () => {
+        const next = [...steps];
+        next[index] = { connection: connection.value, model: model.value.trim() || null,
+          enabled: prior?.enabled ?? true, unattended: allow.checked, when: boxes.filter(([, , box]) => box.checked).map(([id]) => id) };
+        if (await save(next)) dialog.close();
+      } });
+  }
+  const fromTests = async () => {
+    try {
+      const result = await app.api(`/api/projects/${encodeURIComponent(app.state.id)}/model-fallbacks`);
+      if (!result.steps.length) { toast("사용할 연결에서 먼저 ‘확인하기’를 실행하세요."); return; }
+      const labels = result.steps.map((s) => [byId(s.connection)?.name || s.connection, s.model].filter(Boolean).join(" · "));
+      if (await confirmDialog({ title: "테스트를 통과한 모델로 순서 바꾸기", text: labels.join(" → "), ok: "순서 바꾸기" })) {
+        await save(result.steps);
+      }
+    } catch (error) { toast(error.message || String(error)); }
+  };
+  let dragging = null;
+  return h("div", { class: "stack" }, h("h4", null, "모델별 전환 순서"),
+    h("p", { class: "help" }, rows == null ? "모델을 추가하면 아래 목록에 있는 모델로만 전환합니다."
+      : "질문에서 고른 모델을 먼저 사용합니다. 실패한 모델은 10분간 쉬고, 다음 칸부터 확인합니다. 끌거나 위아래 버튼으로 순서를 바꾸세요."),
+    rows != null && !rows.length && h("p", { class: "help" }, "전환할 모델이 없습니다."),
+    h("ol", { class: "cx-steps", "aria-label": "모델별 전환 순서" }, (rows || []).map((row, i) => {
+      const name = [byId(row.connection)?.name || row.connection, row.model || "기본 모델"].join(" · ");
+      return h("li", { draggable: "true", ondragstart: (e) => { dragging = i; e.dataTransfer.setData("text/plain", String(i)); },
+        ondragover: (e) => { if (dragging != null) e.preventDefault(); }, ondragend: () => { dragging = null; },
+        ondrop: (e) => { e.preventDefault(); move(dragging, i); dragging = null; } },
+        h("div", { class: "stack" }, h("strong", null, name),
+          h("span", { class: "help" }, row.remaining ? `쉬는 중 · ${num(row.remaining)}초 남음` : row.reason || "지금 사용 가능")),
+        h("div", { class: "row" },
+          switchControl({ label: row.enabled ? "켜짐" : "꺼짐", checked: row.enabled, key: `cx-step-on-${i}`,
+            onchange: (next) => save(steps.map((s, j) => j === i ? { ...s, enabled: next } : s)) }),
+          button("수정", `edit-${i}`, () => edit(i)), button("위로", `up-${i}`, () => move(i, i - 1), !i),
+          button("아래로", `down-${i}`, () => move(i, i + 1), i === steps.length - 1),
+          button("빼기", `remove-${i}`, () => save(steps.filter((_, j) => j !== i)))));
+    })),
+    h("div", { class: "row" }, button("모델 추가", "add", () => edit(steps.length)),
+      button("테스트 통과 모델로 채우기", "passing", fromTests, !app.state.id),
+      rows != null && button("상태 새로고침", "reload", () => load(app)),
+      rows != null && button("연결 순서로 돌아가기", "reset", async () => {
+        if (await confirmDialog({ title: "모델별 전환 순서 지우기", text: "모델별 조건을 지우고 켜 둔 연결의 순서에 따라 전환합니다.", ok: "연결 순서 사용" })) await save(null);
+      })));
+}
+
 function orderList(rerender) {
   const ids = (data.order || []).filter((id) => byId(id));
   const move = async (i, by) => {
@@ -257,13 +365,73 @@ function orderList(rerender) {
   }));
 }
 
+// Optional registrations for running askdb from an external app. The server always selects the CLI and paths.
+function registrations(given, labels) {
+  const el = h("section", { class: "stack", "aria-label": "외부 앱의 askdb 등록" });
+  const busyChecks = new Map();
+  const command = (parts) => parts?.map((s) => /\s/.test(s) ? JSON.stringify(s) : s).join(" ") || "등록 없음";
+  async function render(startup = false) {
+    const id = given.state.id;
+    if (!id) { fill(el); return; }
+    const base = `/api/projects/${encodeURIComponent(id)}/mcp-registration/`;
+    if (busyChecks.has(base)) return busyChecks.get(base);
+    async function read(name) {
+      const endpoint = base + name;
+      const label = labels[name];
+      const card = h("article", { class: "stack" });
+      try {
+        const info = await given.api(endpoint);
+        if (given.state.id !== id) return null;
+        if (startup && ["moved", "gone", "failed"].includes(info.state)) {
+          toast("외부 앱의 askdb 등록을 확인하세요. 설정 › AI 연결에서 경로를 확인할 수 있습니다.", { ms: 8000 });
+        }
+        const act = async (action) => {
+          const target = action === "undo" ? info.before : info.expected;
+          const text = [`사용자 범위의 askdb 항목만 바꿉니다. 이 앱에서 선택한 프로젝트 자료를 조회할 수 있게 됩니다.`,
+            `현재 등록 · ${command(info.old)}`, `변경 후 · ${command(target)}`].join("\n");
+          if (!await confirmDialog({ title: `${label} · askdb 등록 변경`, text, ok: "확인하고 변경" })) return;
+          if (given.state.id !== id) return;
+          try {
+            await given.api(endpoint, "POST", { revision: info.revision, action, agree: true });
+            toast("등록 상태를 갱신했습니다.");
+          } catch (error) { toast(error.message || String(error), { ms: 8000 }); }
+          await render();
+        };
+        fill(card, h("strong", null, label), h("p", null, info.message),
+          info.old && h("p", { class: "help" }, "현재 등록 · ", h("code", null, command(info.old))),
+          h("p", { class: "help" }, "이 프로젝트 · ", h("code", null, command(info.expected))),
+          h("div", { class: "row" },
+            info.can_repair && btn(info.old ? "등록 갱신…" : "등록…", () => act("repair"),
+              { kind: "small", attrs: { "data-key": `cx-register-${name}` } }),
+            info.can_undo && btn("이전 등록으로 되돌리기…", () => act("undo"),
+              { kind: "small quiet", attrs: { "data-key": `cx-undo-${name}` } })));
+      } catch (error) {
+        if (error.status === 403) return null;
+        fill(card, h("p", null, label + " · 등록 정보를 읽지 못했습니다."));
+      }
+      return card;
+    }
+    const checking = Promise.all(Object.keys(labels).map(read)).then((cards) => {
+      if (given.state.id !== id) return;
+      const found = cards.filter(Boolean);
+      fill(el, found.length ? [h("h3", null, "외부 앱의 askdb 등록"),
+        h("p", { class: "help" }, "외부 앱에서 이 프로젝트를 조회하는 MCP 등록입니다. askdb 안에서만 질문하면 등록할 필요가 없습니다."),
+        ...found, btn("등록 다시 확인", () => render(), { kind: "small", attrs: { "data-key": "cx-refresh-registration" } })] : []);
+    }).finally(() => busyChecks.delete(base));
+    busyChecks.set(base, checking);
+    return checking;
+  }
+  return { el, render };
+}
+
 // The cards of the settings page. hooks: { detail(id) } opens the panel of that connection's address, key or login.
 export function connectionsCard(given, el, hooks) {
   app = given;
   const grid = h("div", { class: "cx-grid" });
   const rest = h("div", { class: "stack cx-rest" });
   const lead = h("div");
-  fill(el, lead, grid, rest);
+  const registration = registrations(given, hooks.registrationLabels);
+  fill(el, lead, grid, rest, registration.el);
   const paint = () => {
     if (!data) {
       fill(lead, loadError ? [callout("crit", h("p", null, `연결 목록을 불러오지 못했습니다. ${loadError.message}`),
@@ -295,15 +463,15 @@ export function connectionsCard(given, el, hooks) {
         purposeRows(paint)),
       h("section", { class: "stack", "aria-labelledby": "cx-auto-h" },
         h("h3", { id: "cx-auto-h" }, "자동 전환"),
-        h("label", { class: "cx-auto", for: "cx-auto" }, auto, h("span", null, "연결이 안 될 때 다른 연결로 자동 전환")),
+        h("label", { class: "cx-auto", for: "cx-auto" }, auto, h("span", null, "연결이 안 될 때 다른 모델이나 연결로 자동 전환")),
         h("p", { class: "help", id: "cx-auto-help" }, AUTO_SAYS),
-        h("h4", null, "순서"),
-        h("p", { class: "help" }, ORDER_SAYS),
-        orderList(paint)));
+        data.model_order == null && [h("h4", null, "순서"),
+          h("p", { class: "help" }, ORDER_SAYS), orderList(paint)],
+        modelOrder(paint)));
   };
   painters.add(paint);
   paint();
-  return { load: () => load(app), paint };
+  return { load: () => { registration.render(); return load(app); }, paint, checkRegistration: () => registration.render(true) };
 }
 
 // 설정 › 대화: how many questions run at the same time.
@@ -358,6 +526,11 @@ export function answeredBy(entry) {
 export function switchedFrom(entry) {
   const from = entry?.connection?.switched_from;
   if (!from) return null;
+  if (from.steps?.length) {
+    const trail = from.steps.map((s) => [s.label || s.id, s.model].filter(Boolean).join(" · ") + (s.reason ? ` (${s.reason})` : ""));
+    trail.push([shownName(entry.connection), entry.connection.requested_model || entry.model].filter(Boolean).join(" · "));
+    return `자동 전환: ${trail.join(" → ")}`;
+  }
   return `자동 전환: ${from.label || from.id} → ${shownName(entry.connection)}${from.reason ? ` (${from.reason})` : ""}`;
 }
 

@@ -231,10 +231,10 @@ def places(con, evidence: list[dict]) -> list[dict]:
 
 
 USE_COLUMNS = ("source", "path", "sha", "use_id", "page", "section", "label", "caption", "origin", "chunk_id",
-               "width", "height", "format", "decoration", "thumb", "file", "class", "text")
+               "width", "height", "format", "decoration", "thumb", "file", "class", "text", "status")
 USE_SELECT = ("u.source, u.path, u.image_sha, u.use_id, u.page, u.section_id, u.label, u.caption, u.origin, u.chunk_id, "
               "i.width, i.height, i.format, coalesce(i.decoration, false) OR coalesce(i.class, '') = 'decoration', "
-              "i.thumb, i.file, i.class, left(coalesce(i.description, '') || ' ' || coalesce(i.ocr_text, ''), 400)")
+              "i.thumb, i.file, i.class, left(coalesce(i.description, '') || ' ' || coalesce(i.ocr_text, ''), 400), i.status")
 
 
 def _uses(rows) -> list[dict]:
@@ -483,13 +483,22 @@ def select(project, question: str, answer_text: str, evidence: list[dict], only:
             items.append({"id": short(use["sha"]), "kind": "image", "sha": use["sha"], "hash": use["sha"], "doc": doc,
                           "locator": locator, "caption": caption, "alt": _alt(doc, locator, caption),
                           "score": round(float(tier), 3), "why": why, "w": use.get("width"), "h": use.get("height"),
-                          "format": use.get("format"), "class": use.get("class"),
+                          "format": use.get("format"), "class": use.get("class"), "status": use.get("status"),
                           "sensitive": use["source"] in hidden,
                           "original": bool(use.get("file")) and keep == "originals" and use.get("format") in SHOWN_TYPES,
                           "has_thumb": bool(use.get("thumb")), "inline": use["sha"][:SHORT] in out["valid"].values()})
         # (d) tables of the same places
         if docs and _has(con, "docs.tables"):
             items += _tables(con, where, docs, only, hidden)
+        if items and _has(con, "docs.source_revisions"):
+            from . import gitwiki
+
+            revisions = {s: {"repo": repo, "branch": branch, "commit": sha}
+                         for s, repo, branch, sha in con.execute("SELECT * FROM docs.source_revisions").fetchall()}
+            for item in items:
+                doc = item["doc"]
+                if not doc["path"].startswith(gitwiki.PREFIX):
+                    doc.update(revisions.get(doc["source"], {}))
         out["items"] = items
     except Exception:
         import traceback
@@ -499,6 +508,12 @@ def select(project, question: str, answer_text: str, evidence: list[dict], only:
         con.close()
         out["ms"] = round((time.perf_counter() - clock) * 1000, 1)
     return out
+
+
+def preview(header, cells) -> tuple[list, list, str]:
+    head = [" ".join(str(c or "").split())[:CELL] for c in list(header or [])[:TABLE_COLS]]
+    body = [[" ".join(str(c or "").split())[:CELL] for c in list(r[0] or [])[:TABLE_COLS]] for r in cells]
+    return head, body, hashlib.sha256(json.dumps([head, body], ensure_ascii=False).encode()).hexdigest()[:16]
 
 
 def _tables(con, where: list[dict], docs: list[tuple], only, hidden: set[str]) -> list[dict]:
@@ -530,13 +545,12 @@ def _tables(con, where: list[dict], docs: list[tuple], only, hidden: set[str]) -
     for score, source, path, number, kind, locator, page, caption, heading, header, n_rows, truncated in ranked[:MAX_TABLES]:
         cells = con.execute("SELECT cells FROM docs.table_rows WHERE source = ? AND path = ? AND table_id = ? "
                             f"ORDER BY row_no LIMIT {TABLE_ROWS}", [source, path, number]).fetchall()
-        head = [" ".join(str(c or "").split())[:CELL] for c in header[:TABLE_COLS]]
-        body = [[" ".join(str(c or "").split())[:CELL] for c in list(r[0] or [])[:TABLE_COLS]] for r in cells]
+        head, body, fingerprint = preview(header, cells)
         doc = _doc(source, path)
         key = hashlib.sha1(f"{source}\0{path}\0{number}".encode("utf-8", "replace")).hexdigest()[:SHORT]
         title = " ".join(str(caption or heading or "").split())[:CAPTION]
         out.append({"id": f"t{key}", "kind": "table", "table": number, "doc": doc,
-                    "hash": hashlib.sha256(json.dumps([head, body], ensure_ascii=False).encode()).hexdigest()[:16],
+                    "hash": fingerprint,
                     "locator": {"page": page, "unit": "쪽" if page is not None else None, "label": str(locator or "")[:120]},
                     "caption": title, "alt": title or f"문서 {doc['name']}의 표", "score": round(score, 3),
                     "why": "evidence", "header": head, "rows": body, "n_rows": n_rows, "truncated": bool(truncated),
@@ -796,6 +810,8 @@ def line_of(item: dict) -> str:
     """문서명 · 쪽 · 이유: the caption line of an item."""
     doc = item.get("doc") or {}
     parts = [str(doc.get("name") or ""), _where(item), WHY.get(item.get("why"), "")]
+    if doc.get("commit"):
+        parts.extend([doc.get("repo"), doc.get("branch"), doc["commit"][:12], doc["path"]])
     return " · ".join(p for p in parts if p)
 
 
@@ -886,6 +902,9 @@ def render_static(related, data: dict | None = None) -> str:
     cells = []
     for item in items[:SHOWN_PICTURES]:
         cap = f'<p class="rp-cap">{esc(item.get("caption") or "")}' + (" · " if item.get("caption") else "") + f"{esc(line_of(item))}</p>"
+        if item.get("kind") == "table" and item.get("sensitive"):
+            cells.append('<div class="rp-item"><span class="rp-hidden">민감 자료 · 표를 넣지 않았습니다</span></div>')
+            continue
         if item.get("kind") == "table":
             head = "".join(f"<th>{esc(str(c))}</th>" for c in item.get("header") or [])
             body = "".join("<tr>" + "".join(f"<td>{esc(str(c))}</td>" for c in row) + "</tr>" for row in item.get("rows") or [])
@@ -912,6 +931,9 @@ def wiki_body(entry: dict, names: dict[str, str], depth: int) -> str:
     parts = [f"> 질문: {question}" if question else "", "## 관련 그림 · 표", ""]
     for item in stored(entry):
         caption = " ".join(str(item.get("caption") or item.get("alt") or "").split()).replace("]", "\\]").replace("|", "\\|")
+        if item.get("kind") == "table" and item.get("sensitive"):
+            parts += ["민감 자료 · 표를 넣지 않았습니다", ""]
+            continue
         if item.get("kind") == "table":
             head = item.get("header") or []
             if not head:

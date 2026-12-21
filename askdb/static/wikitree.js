@@ -2,6 +2,7 @@
 // delete, trash. It draws what GET /wiki says and asks the server for every change; the paths it sends are
 // the ones the listing gave, never built by hand. Names and titles are data: text nodes only.
 // wiki.js hands in what it owns (`host`): the app, the data, a reload, the open page, and three callbacks.
+import { activity } from "./statsnav.js";
 import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, num, when } from "./ui.js";
 import { docNotice } from "./wikiview.js";
 import { templateField, manageTemplates } from "./wikitemplates.js";
@@ -103,6 +104,36 @@ const field = (label, input, id) => h("div", { class: "field" }, h("label", { fo
 
 export function createTree(host) {
   const app = host.app;
+  const pager = h("nav", { class: "wk-turn", hidden: true, "aria-label": "문서 목록 페이지" });
+  let start = 0, group = "", seek = "";
+  function windowOf(items, key) {
+    if (key !== group) { group = key; start = 0; }
+    const size = host.data().limits?.pages || 2000;
+    const count = items.length;
+    if (seek && key === "tree") {
+      const at = items.findIndex((r) => r.id === seek);
+      if (at !== -1) start = Math.floor(at / size) * size;
+      seek = "";
+    }
+    const last = Math.max(0, Math.ceil(count / size) - 1);
+    start = Math.min(start, last * size);
+    pager.hidden = !last;
+    if (!last) return items;
+    const step = (by) => {
+      start += by * size;
+      if (key === "tree") { rowFocus = ""; wanted = null; paint(); }
+      else host.repaintList();
+      pager.closest(".wk-side")?.querySelector(".wk-list")?.scrollTo(0, 0);
+      pager.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+    };
+    const turn = (label, by, disabled) => btn(label, () => step(by), { kind: "small quiet",
+      attrs: { "data-key": by < 0 ? "wk-prev" : "wk-next", disabled: disabled || null } });
+    fill(pager, turn("이전", -1, start === 0),
+      h("span", { role: "status", title: `전체 ${num(count)}개` }, `${num(start / size + 1)} / ${num(last + 1)}`),
+      turn("다음", 1, start === last * size));
+    return items.slice(start, start + size);
+  }
+
   const el = h("div", { class: "wk-tree", role: "tree", "aria-multiselectable": "true", "aria-label": "문서 트리" });
   let loadedFor = null;           // the project whose 정렬 was read
   let rowOf = new Map();          // row element -> its row
@@ -184,7 +215,8 @@ export function createTree(host) {
     for (const p of data.pages) {
       byPath.set(p.path, p);
       if (!p.folder) continue;
-      pages.set(p.folder, [...(pages.get(p.folder) || []), p]);
+      if (!pages.has(p.folder)) pages.set(p.folder, []);
+      pages.get(p.folder).push(p);
       for (let at = p.folder; at; at = dirOf(at)) count.set(at, (count.get(at) || 0) + 1);
     }
     for (const list of pages.values()) list.sort((a, b) => (sortMode === "recent" && b.changed !== a.changed ? b.changed - a.changed : ko(a.title, b.title)));
@@ -252,17 +284,35 @@ export function createTree(host) {
     if (index) out.push({ type: "page", id: `p:${index.path}`, p: index, level: 1 });
     const pinned = (data.pinned || []).map((path) => m.byPath.get(path)).filter(Boolean);
     pinned.forEach((p) => out.push({ type: "page", id: `pin:${p.path}`, p, level: 1, pinned: true }));
+    const flat = [];
     const walk = (path, level) => {
       const isOpen = fold.isOpen(path);
       out.push({ type: "folder", id: `f:${path}`, path, level, system: m.system.has(path), open: isOpen,
         count: m.count.get(path) || 0 });
       if (!isOpen) return;
       for (const kid of m.kids.get(path) || []) walk(kid, level + 1);
-      for (const p of m.pages.get(path) || []) out.push({ type: "page", id: `p:${p.path}`, p, level: level + 1 });
+      for (const p of m.pages.get(path) || []) {
+        const row = { type: "page", id: `p:${p.path}`, p, level: level + 1 };
+        flat.push(row);
+        out.push(row);
+      }
     };
     for (const top of m.tops) walk(top, 1);
     out.push({ type: "trash", id: "trash", level: 1, count: data.trash?.count || 0 });
-    return out;
+    const shown = windowOf(flat, "tree");
+    if (shown === flat) return out;
+    const keep = new Set(shown);
+    // Keep the parents of every visible note. Collapsed and empty folders remain reachable.
+    const branches = new Set();
+    for (const row of shown) {
+      for (let folder = row.p.folder; folder; folder = dirOf(folder)) branches.add(folder);
+    }
+    for (const row of out) {
+      if (row.type !== "folder" || (row.open && row.count)) continue;
+      for (let folder = row.path; folder; folder = dirOf(folder)) branches.add(folder);
+    }
+    return out.filter((r) => r.type === "folder" ? branches.has(r.path)
+      : !r.p || r.pinned || r.p.kind === "index" || keep.has(r));
   }
 
   function rowEl(row, current) {
@@ -368,7 +418,14 @@ export function createTree(host) {
 
   // One folder opened or closed: only its rows come or go (the rest of a long tree is left as it is).
   function patch(change) {
-    if (!change || drag || !host.data()) { paint(!!drag); return; }
+    if (!change || drag || !host.data() || host.data().pages.length > (host.data().limits?.pages || 2000)) {
+      if (change?.id && fold.isOpen(change.id)) {
+        const first = host.data()?.pages.find((p) => p.folder === change.id);
+        if (first) seek = `p:${first.path}`;
+      }
+      paint(!!drag);
+      return;
+    }
     const all = [...el.querySelectorAll(".wk-trow")];
     const node = all.find((n) => { const r = rowOf.get(n); return r?.type === "folder" && !r.pinned && r.path === change.id; });
     if (!node) { paint(); return; }
@@ -411,6 +468,7 @@ export function createTree(host) {
     fold.reveal(page ? `p:${path}` : path, { quiet: true, flash: false });
     if (select) selected = path;
     else if (page) selected = null;
+    if (page) seek = `p:${path}`;
     if (focus) wanted = { id: page ? `p:${path}` : `f:${path}`, at: Date.now() };
     paint();
     if (select) host.changed?.();
@@ -552,6 +610,7 @@ export function createTree(host) {
         !p.built && p.kind !== "index" && { label: typeOf(p.path) === "mdx" ? "마크다운으로 바꾸기" : "MDX로 바꾸기", icon: "edit",
           onSelect: () => convertDialog(item) },
         { label: pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => pin(p, !pinned) },
+        { label: "이 노트의 활동", icon: "history", onSelect: () => activity(app, "wiki", p.path) },
         ...ao.itemItems("wiki", [p.path]),
         { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => host.mindmap({ type: "notes", paths: [p.path] }, { what: `노트 '${p.title}'`, title: p.title }) },
         "sep",
@@ -578,6 +637,9 @@ export function createTree(host) {
         "sep",
         { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
+    }
+    if (row.type === "folder" && sel.size <= 1) {
+      items.splice(1, 0, { label: "이 폴더의 활동", icon: "history", onSelect: () => activity(app, "wiki", row.path) });
     }
     openMenu(anchor, items, { at });
   }
@@ -1639,14 +1701,14 @@ export function createTree(host) {
   el.addEventListener("dragend", onDragEnd);
 
   return {
-    el, bound, bar, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
+    el, bound, bar, pager, windowOf, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
     // The title dialog of a page that is open in the editor.
     renamePage: (p) => rename({ type: "page", p }),
     convertPage: (p) => convertDialog({ type: "page", path: p.path, title: p.title, built: !!p.built, p }),
     selected: () => selected,
     clearFolder: () => { selected = null; },
-    reset: () => { selected = null; sel.clear(); selecting = false; paintBar(); rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
+    reset: () => { start = 0; group = seek = ""; pager.hidden = true; selected = null; sel.clear(); selecting = false; paintBar(); rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
     // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
-    follow: (path) => { selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
+    follow: (path) => { seek = `p:${path}`; selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
   };
 }

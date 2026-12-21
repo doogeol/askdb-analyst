@@ -333,6 +333,10 @@ def test_routes_guard_the_pictures_and_ask_for_consent(tmp_path, monkeypatch):
         assert c.request("PUT", base + "/reading", json={"all": True, "agree": True, "connection": mine["connection"]},
                          headers=POST).status_code == 409  # no picture-reading model: stays off
         mine["ok"] = True
+        for mixed in ({"source": "docs", "all": False}, {"on": False, "all": True}):
+            assert c.request("PUT", base + "/reading", json=mixed, headers=POST).status_code == 400
+        assert not c.get(base + "/reading").json()["consent"]["all"]
+        assert c.get(base + "/reading?source=docs").json()["estimate_source"]["pictures"] >= 1
         assert c.request("PUT", base + "/reading", json={"all": True}, headers=POST).status_code == 400  # no consent
         assert c.request("PUT", base + "/reading", json={"all": True, "agree": True, "connection": "elsewhere"},
                          headers=POST).status_code == 400  # agreed to another destination
@@ -347,5 +351,24 @@ def test_routes_guard_the_pictures_and_ask_for_consent(tmp_path, monkeypatch):
             assert got["consent"]["connection"] == "OpenCode · corp/llm" and not got["consent_current"]
         mine["connection"], mine["endpoint"] = "OpenCode · corp/llm", '["opencode", "corp/llm", "", "/new/opencode"]'
         assert not c.get(base + "/reading").json()["consent_current"]  # the same name, another program
+        narrow = c.request("PUT", base + "/reading", json={"source": "other", "agree": True,
+                           "connection": mine["connection"]}, headers=POST).json()["consent"]
+        assert narrow["sources"] == ["other"] and not narrow["all"]
         assert c.get(base + f"/{sha}?source=docs").json()["grade"] == "읽지 않음"
         assert c.get(base + f"/{sha}/file?source=docs", headers={"Sec-Fetch-Site": "cross-site"}).status_code in (403, 400)
+
+
+def test_source_opt_out_overrides_the_project_and_disables_queued_transmission(synced):
+    assert not imgjob.plan(synced)["queue"]
+    agreed = imgjob.agree(synced, "fake", all_docs=True)
+    before = imgjob.plan(synced)["queue"]
+    docs = next(item for item in before if item["source"] == "docs")
+    imgjob.agree(synced, "fake", doc=("docs", docs["path"]))
+    off = imgjob.agree(synced, "fake", source="docs", on=False)
+    assert off["all"] and not imgjob.allowed(off, "docs", docs["path"])
+    assert imgjob.allowed(off, "other", "shot.png")
+    assert all(i["source"] != "docs" for i in imgjob.plan(synced)["queue"])
+    assert imgjob.why_not(synced, docs, agreed) == ("skip", "not_agreed")
+    assert imgjob.allowed(imgjob.agree(synced, "fake", source="docs"), "docs", docs["path"])
+    disabled = imgjob.agree(synced, "fake", all_docs=False, on=False)
+    assert not disabled["docs"] and not disabled["sources"] and not imgjob.plan(synced)["queue"]

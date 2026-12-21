@@ -494,16 +494,18 @@ def test_files_source_with_a_category_and_while_busy(tmp_path):
 
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        try:  # an upload only stores; deleting and removing wait
+        try:  # an upload only stores; deleting and removing are written down for the end of the sync
             assert send(c, "a.py", b"x").status_code == 201
-            assert post(c, URL, {"path": "a.py"}, "DELETE").status_code == 409
-            assert post(c, url + "/docs", method="DELETE").status_code == 409
+            waiting = [post(c, URL, {"path": "a.py"}, "DELETE"), post(c, url + "/docs", method="DELETE")]
+            assert [w.status_code for w in waiting] == [202, 202]
+            for w in waiting:  # not wanted after all
+                assert post(c, f"/api/projects/shop/after-sync/{w.json()['queued']['id']}", method="DELETE").status_code == 200
         finally:
             hub.sync["running"] = False
         hub.asks["c"] = object()
-        try:
+        try:  # an answer being made does not matter any more
             assert send(c, "b.py", b"x").status_code == 201
-            assert post(c, URL, {"path": "a.py"}, "DELETE").status_code == 409
+            assert post(c, URL, {"path": "a.py"}, "DELETE").status_code == 200
         finally:
             hub.asks.clear()
         assert post(c, url + "/docs", method="DELETE").status_code == 200

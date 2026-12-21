@@ -38,7 +38,7 @@ TEXT = {
     "page": "문서를 찾을 수 없습니다.",
     "dir": "폴더를 찾을 수 없습니다.",
     "exists": "같은 이름의 문서(폴더)가 이미 있습니다.",
-    "full": "문서가 2,000개여서 더 만들 수 없습니다.",
+    "full": "위키 문서 수 한도에 도달해 더 만들 수 없습니다.",
     "folders": "폴더가 200개여서 더 만들 수 없습니다.",
     "locked": "다른 프로그램이 파일을 쓰고 있어 바꾸지 못했습니다. 잠시 뒤 다시 하세요.",
     "target": "폴더를 자기 안으로 옮길 수 없습니다.",
@@ -390,7 +390,7 @@ def new_note(project: Project, folder, title, html: str | None = None, template:
     with wiki.lock(project):
         if html is not None:
             wiki_assets.opened_doc(project, html)   # it must be there
-        if count(project) >= wiki.MAX_PAGES:
+        if wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         parent, rel = parent_for(project, folder, note=True)
         if type not in ("md", "mdx"):
@@ -449,7 +449,7 @@ def duplicate(project: Project, path: str) -> str:
             raise error(400, "system", TEXT["index"])
         if page.big:
             raise wiki.WikiError("문서가 너무 커서 여기서는 바꿀 수 없습니다. 편집기에서 고치세요.")
-        if count(project) >= wiki.MAX_PAGES:
+        if wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         suffix = " (사본)"
         title = f"{page.title[:MAX_TITLE - len(suffix)]}{suffix}"
@@ -1088,7 +1088,7 @@ def restore(project: Project, identifier) -> str:
         if parents and (parents[0].casefold() in HIDDEN or parents[0] in wiki.KINDS and
                         (kind == "folder" or len(parents) > 1)):
             raise error(400, "reserved", TEXT["reserved"])
-        if kind == "page" and count(project) >= wiki.MAX_PAGES:
+        if kind == "page" and wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         if kind == "folder":
             if len(parents) + survey(held[0])[2] > wiki.MAX_DEPTH:
@@ -1217,7 +1217,7 @@ def new_ai_page(project: Project, folder, title, body: str, job: str, *, status:
     except wiki.WikiError:
         base = "AI 초안"
     with wiki.lock(project):
-        if count(project) >= wiki.MAX_PAGES:
+        if wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         taken = {wiki.title_key(page.title) for page in wiki.pages(project)}
         title, number = base, 1
@@ -1261,7 +1261,7 @@ def new_page(project: Project, folder: str, title, body: str, mark: dict | None 
             exc = error(409, "exists", "같은 제목의 문서가 이미 있습니다.")
             exc.path = same.rel
             raise exc
-        if count(project) >= wiki.MAX_PAGES:
+        if wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         text = f"# {title}\n\n{body.strip(chr(10))}\n"
         wiki.check_size(text)

@@ -481,3 +481,13 @@ def test_graph_neighbourhood_ghosts_and_caps(tmp_path, monkeypatch):
     assert cut["cut"] and ids(cut) == ["a", "e"]
     with pytest.raises(wiki.NotFound):
         links.graph(project, "../x.md")
+
+
+def test_graph_analysis_extends_beyond_drawing(tmp_path, monkeypatch):
+    project = _linked(tmp_path)
+    monkeypatch.setattr(links, "MAX_NODES", 2)
+    data = links.graph(project, missing=True, detail=True)
+    assert data["cut"] and len(data["nodes"]) == 2
+    assert len(data["network"]["nodes"]) == 6 and not data["network"]["cut"]
+    assert data["missing_count"] == 1
+    assert ("노트/a.md", "노트/b.md", 2) in data["network"]["edges"]

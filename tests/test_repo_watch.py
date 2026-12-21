@@ -589,8 +589,14 @@ def test_a_publish_waits_for_a_quiet_moment(tmp_path, monkeypatch):
         other = web.Hub()
         other.sync = web.new_sync_state(running=True, auto=True)
         ctx.hubs["elsewhere"] = other
+        from askdb import sync_queue
+        monkeypatch.setattr(sync_queue, "cap", lambda: 1)
         await repo_watch.tick(ctx, found)
-        assert not hub.sync["running"]  # an automatic sync of another project
+        assert not hub.sync["running"]  # the only slot is busy
+        monkeypatch.setattr(sync_queue, "cap", lambda: 2)
+        assert repo_watch.quiet(ctx, hub)  # the spare slot is available
+        other.sync["kind"] = "publish"
+        assert not repo_watch.quiet(ctx, hub)  # still at most one simultaneous publish
         other.sync["running"] = False
         await repo_watch.tick(ctx, found)
         assert hub.sync["running"]

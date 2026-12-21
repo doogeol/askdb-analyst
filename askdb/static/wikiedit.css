@@ -594,3 +594,6 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 .wk-conv-notes{margin:0;padding-left:var(--sp-4);color:var(--ink2)}
 @media (forced-colors:active){.wk-tok-tag,.wk-tok-attr,.wk-tok-string,.wk-tok-expr,.wk-tok-comment,.wk-tok-esm,.wk-tok-fence{color:CanvasText}.wk-mdx-tab[aria-selected=true]{border-color:Highlight}}
 @media print{.wk-mdx-notes,.wk-mdx-tablist{display:none}.wk-mdx-panel[hidden]{display:block}.wk-mdx-details:not([open])>*:not(summary){display:block}}
+
+.wk-turn:not([hidden]){display:flex;align-items:center;justify-content:space-between;flex:none;gap:var(--sp-1);padding:var(--sp-1) 0;border-block:1px solid var(--line);font:var(--f-meta);font-variant-numeric:tabular-nums}
+.wk-turn .btn{min-height:32px}

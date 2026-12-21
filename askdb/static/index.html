@@ -22,6 +22,8 @@
 <link rel="stylesheet" href="/static/diff.css">
 <link rel="stylesheet" href="/static/evals.css">
 <link rel="stylesheet" href="/static/wiki.css">
+<link rel="stylesheet" href="/static/wikilimits.css">
+<link rel="stylesheet" href="/static/wikiguide.css">
 <link rel="stylesheet" href="/static/wikiedit.css">
 <link rel="stylesheet" href="/static/notechat.css">
 <link rel="stylesheet" href="/static/schedule.css">
@@ -32,14 +34,17 @@
 <link rel="stylesheet" href="/static/connections.css">
 <link rel="stylesheet" href="/static/data.css">
 <link rel="stylesheet" href="/static/repo.css">
+<link rel="stylesheet" href="/static/github.css">
 <link rel="stylesheet" href="/static/board.css">
 <link rel="stylesheet" href="/static/relpics.css">
 <link rel="stylesheet" href="/static/mindmap.css">
 <link rel="stylesheet" href="/static/dashtree.css">
 <link rel="stylesheet" href="/static/dashapp.css">
 <link rel="stylesheet" href="/static/jobs.css">
+<link rel="stylesheet" href="/static/syncwork.css">
 <link rel="stylesheet" href="/static/agent.css">
 <link rel="stylesheet" href="/static/hub.css">
+<link rel="stylesheet" href="/static/stats.css">
 <link rel="stylesheet" href="/static/autoorg.css">
 <link rel="stylesheet" href="/static/fit.css">
 <link rel="stylesheet" href="/static/busy.css">
@@ -177,6 +182,7 @@
     <a data-view="sources" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-src"/></svg><span class="label">자료</span> <span class="nb" hidden></span></a>
     <a data-view="agent" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-agent"/></svg><span class="label">에이전트</span> <span class="nb" hidden></span></a>
     <a data-view="hub" href="#/" hidden><svg class="icon" aria-hidden="true"><use href="#i-hub"/></svg><span class="label">중계 서버</span> <span class="nb" hidden></span></a>
+    <a data-view="stats" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-bars"/></svg><span class="label">통계</span> <span class="nb" hidden></span></a>
     <a data-view="settings" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span class="label">설정</span> <span class="nb" hidden></span></a>
   </nav>
 </div>
@@ -187,6 +193,7 @@
   <div class="pn" data-sec="sources" hidden></div>
   <div class="pn" data-sec="agent" hidden></div>
   <div class="pn" data-sec="hub" hidden></div>
+  <div class="pn" data-sec="stats" hidden></div>
   <div class="pn" data-sec="settings" hidden></div>
 </div></aside>
 <div id="split" role="separator" aria-orientation="vertical" aria-label="사이드바 너비" tabindex="0" hidden></div>
@@ -196,6 +203,7 @@
     <button id="sb-sync" type="button" data-key="sb-sync"><svg class="icon s16" aria-hidden="true"><use href="#i-sync"/></svg><span class="text"></span></button>
   </div>
   <button id="sb-repo" type="button" data-key="sb-repo" hidden><svg class="icon s16" aria-hidden="true"><use href="#i-git"/></svg><span class="text"></span></button>
+  <button id="sb-after" type="button" aria-haspopup="dialog" data-key="sb-after" hidden><svg class="icon s16" aria-hidden="true"><use href="#i-clock"/></svg><span class="text"></span></button>
   <button id="sb-jobs" type="button" aria-haspopup="dialog" data-key="sb-jobs"><svg class="icon s16" aria-hidden="true"><use href="#i-clock"/></svg><span class="text">백그라운드 작업</span></button>
   <button id="sb-run" type="button" aria-haspopup="menu" data-key="sb-run" hidden><span class="spin" aria-hidden="true"></span><span class="text"></span><span class="sb-n count accent" aria-hidden="true"></span><svg class="icon s12 sb-sq" aria-hidden="true"><use href="#i-stop"/></svg></button>
   <div class="sb-tail">
@@ -217,6 +225,7 @@
   <section id="v-files" class="view" hidden></section>
   <section id="v-diff" class="view" hidden></section>
   <section id="v-agent" class="view" hidden></section>
+  <section id="v-stats" class="view" hidden></section>
   <section id="v-hub" class="view" hidden></section>
   <section id="v-wiki" class="view" hidden></section>
   <section id="v-evals" class="view" hidden></section>
@@ -232,6 +241,7 @@
   <div class="drawer-foot">
     <button id="dr-ai" type="button"><span class="dot" aria-hidden="true"></span><span class="text">AI 확인 중</span></button>
     <button id="dr-sync" type="button"><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg><span class="text"></span></button>
+    <button id="dr-after" type="button" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="text"></span></button>
     <button id="dr-jobs" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="text">백그라운드 작업</span></button>
   </div>
 </dialog>

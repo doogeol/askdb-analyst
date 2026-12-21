@@ -123,12 +123,12 @@ class Node:
         return future.result()
 
     async def _edit(self, name: str, function):
-        from . import autosync, peer_wire, web_wiki
+        from . import peer_wire, web_wiki
 
         _, project, hub = self.ctx.open_named(name)
-        await autosync.yield_to_person(hub)  # an automatic sync gives way
         async with hub.edit:
-            if hub.busy == "sync" or hub.wiki.get("running") or self.ctx.maintenance.get("moving"):
+            self.ctx.edit_ok(hub)
+            if hub.wiki.get("running") or self.ctx.maintenance.get("moving"):
                 raise peer_wire.Refused("busy", 409)
             result = await self.ctx.blocking(function)
             hub.wiki_saved = time.monotonic()

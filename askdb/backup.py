@@ -887,6 +887,11 @@ def _run(hub, project: Project, kind: str, with_reports: bool, options=None, tar
     else:
         hub.backup.update(running=False, file=path.name, spooled=spooled,
                           export={"file": path.name, "folder": str(path.parent), "bytes": size} if kind == "export" else None)
+    finally:  # the project is quiet again: a sync that waited for the backup may start at once
+        with contextlib.suppress(Exception):
+            from . import sync_queue
+
+            sync_queue.wake_all()
 
 
 def begin(hub, project: Project, kind: str, with_reports: bool = False, options=None, target=None) -> None:

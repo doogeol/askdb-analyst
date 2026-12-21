@@ -288,7 +288,7 @@ def sync(project, state, backfill=False):
 def scheduled(project, run, backfill=False):
     with contextlib.suppress(Exception):
         emit(project, "sched.done", a="auto" if run["trigger"] != "manual" else "me", t=epoch(run.get("ended")),
-             identity=run["id"], bf=backfill, r="error" if run["result"] == "failed" else run["result"],
+             identity=run["id"], name=run.get("job"), bf=backfill, r="error" if run["result"] == "failed" else run["result"],
              d=max(0, epoch(run.get("ended")) - epoch(run.get("started"))) * 1000,
              n={"calls": run["calls"], **{k: len(v) for k, v in run["pages"].items()}})
 

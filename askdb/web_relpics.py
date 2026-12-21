@@ -19,7 +19,7 @@ import secrets
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import autosync, boards, chats, dash_fs, dashboard, imgjob, osdep, relpics, wiki, wiki_fs, web_wiki_tree
+from . import boards, chats, dash_fs, dashboard, imgjob, osdep, relpics, wiki, wiki_fs, web_wiki_tree
 from .db import run_query
 
 MAX_ORIGINAL = 20_000_000
@@ -32,13 +32,13 @@ def routes(ctx) -> list:
     ctx.extra_hooks.append(relpics.extra_hook)
     ctx.answer_hooks.append(relpics.hook)
 
-    async def read(request):
+    async def read(request, raw=False):
         """(project, hub, store, cid, entry) of a `.../related/...` route."""
         _, project, hub, store = ctx.open_store(request)
         cid = ctx.path_id(request)
         ctx.chat_node(store, cid)
         eid = request.path_params["eid"]
-        entry = next((e for e in await ctx.blocking(store.entries, cid) if e.get("id") == eid), None)
+        entry = next((e for e in await ctx.blocking(store._read if raw else store.entries, cid) if e.get("id") == eid), None)
         if entry is None:
             raise ctx.ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
         return project, hub, store, cid, entry
@@ -95,6 +95,7 @@ def routes(ctx) -> list:
         return data, relpics.SHOWN_TYPES[kind]
 
     @ctx.api
+    @ctx.reads
     async def original(request):
         project, _, _, _, found = await item(request, "image")
         data, kind = await ctx.blocking(original_bytes, project, found)
@@ -126,6 +127,7 @@ def routes(ctx) -> list:
                 "note": None if live else "문서가 바뀌어 저장해 둔 앞부분만 보여 줍니다."}
 
     @ctx.api
+    @ctx.reads
     async def table(request):
         project, _, _, _, found = await item(request, "table")
         return await ctx.blocking(table_rows, project, found)
@@ -204,9 +206,8 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
 
         if dash_fs.moved(project):  # the old board is no longer shown: the card goes into a dashboard file
-            await autosync.yield_to_person(hub)
             async with hub.edit:
-                ctx.idle_for_edit(hub)
+                ctx.edit_ok(hub)
                 card, board = await ctx.blocking(add_to_tree)
             return {"id": card["id"], "title": card["title"], "dashboard": board["id"],
                     "dashboard_title": board["title"]}, 201
@@ -229,8 +230,52 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(exc.status, exc.message, exc.code) from None
         return {"id": card["id"], "title": card["title"]}, 201
 
+    @ctx.api
+    async def visibility(request):
+        from . import asset_visibility, model
+
+        project, hub, store, cid, entry = await read(request, raw=True)
+        target = relpics.item_of(entry, request.path_params["rid"])
+        if not target:
+            raise ctx.ApiError(404, "그림이나 표를 찾을 수 없습니다.", "not_found")
+        if request.method in ("GET", "HEAD"):
+            return await ctx.blocking(asset_visibility.impact, project, store, target)
+        data = await ctx.body(request)
+        scope, hidden = data.get("scope"), data.get("hidden")
+        if scope not in ("output", "source") or type(hidden) is not bool or data.get("confirm") is not True:
+            raise ctx.ApiError(400, "대상과 적용 범위를 확인하세요.")
+        async with hub.edit:
+            try:
+                return await ctx.blocking(asset_visibility.change, project, cid, entry["id"], target, scope, hidden)
+            except model.Busy as exc:
+                raise ctx.ApiError(409, str(exc), "busy") from None
+            except OSError:
+                raise ctx.ApiError(409, "제외 기록을 저장하지 못했습니다. 저장 공간과 쓰기 권한을 확인하세요.") from None
+
+    @ctx.api
+    async def exclusions(request):
+        from . import asset_visibility, model
+
+        _, project, hub = ctx.open_project(request)
+        if request.method in ("GET", "HEAD"):
+            return await ctx.blocking(asset_visibility.catalog, project.root)
+        data = await ctx.body(request)
+        token = data.get("token")
+        if not isinstance(token, str) or data.get("confirm") is not True:
+            raise ctx.ApiError(400, "복원할 항목을 확인하세요.")
+        async with hub.edit:
+            record = asset_visibility.load(project.root)["hidden"].get(token)
+            if not record or record["scope"] != "source":
+                raise ctx.ApiError(404, "제외한 항목을 찾을 수 없습니다.", "not_found")
+            try:
+                return await ctx.blocking(asset_visibility.change, project, None, None, record, "source", False)
+            except model.Busy as exc:
+                raise ctx.ApiError(409, str(exc), "busy") from None
+
     path = ctx.base + "/chats/{cid}/entries/{eid}/related"
-    return [Route(path + "/{rid}/thumb", thumb, methods=["GET"]),
+    return [Route(ctx.base + "/asset-exclusions", exclusions, methods=["GET", "POST"]),
+            Route(path + "/{rid}/visibility", visibility, methods=["GET", "POST"]),
+            Route(path + "/{rid}/thumb", thumb, methods=["GET"]),
             Route(path + "/{rid}/original", original, methods=["GET"]),
             Route(path + "/{rid}/table", table, methods=["GET"]),
             Route(path + "/wiki", to_wiki, methods=["POST"]),

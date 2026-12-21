@@ -17,7 +17,6 @@ import contextlib
 import datetime as dt
 import difflib
 import hashlib
-import itertools
 import json
 import os
 import re
@@ -55,11 +54,15 @@ START = (MARK + " 이 표시 사이는 askdb가 다시 씁니다. 여기를 고�
          "덮어쓰지 않습니다. -->")
 END = "<!-- askdb:auto:end -->"
 MEMO = "## 메모\n(사람이 쓰는 곳. askdb는 표시 밖을 건드리지 않습니다.)\n"
-MAX_PAGES, MAX_FRONT = 2000, 8192
+PAGE_SIZE, MAX_FRONT = 2000, 8192
+MAX_PAGES: int | None = None  # optional creation policy; existing pages must always stay discoverable
+HEAD_BUDGET = 64 * 1024 * 1024
 # No artificial cap on a note (wiki_limits): only the safety ceiling, and a limit the person may set.
 # MAX_PAGE / MAX_EDIT stay as names for callers outside the wiki (agent.py compares a proposal with it).
 MAX_PAGE = MAX_EDIT = wiki_limits.CEILING
-ORDER = ("title", "kind", "status", "aliases", "updated", "owner", "review_days", "checked", "body", "built_from", "auto_sha", "sources")
+ORDER = ("title", "kind", "status", "aliases", "updated", "owner", "review_days", "checked", "body", "built_from", "auto_sha", "sources",
+         "guide", "guide_version", "guide_hash", "outline_item", "form", "guide_check", "guide_flags")  # the last seven: guided pages only
+GUIDED = ("guide", "guide_hash", "outline_item", "form", "guide_check", "guide_flags")  # a change in one of these is worth a rewrite
 DEVICES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))}
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
 # Bounded repeats only: nothing here backtracks over a long text.
@@ -464,22 +467,32 @@ def _walk(root: Path):
 
 
 def _listing(root: Path) -> list[tuple[str, Path]]:
-    """(rel, path) of `index.md` and every page, the first MAX_PAGES: the four kind folders as ever
+    """(rel, path) of `index.md` and every page, in stable order: the four kind folders as ever
     (flat), then people's folders by name. Links of any kind are left out. Nothing is read."""
     if not real_folder(root, root.parent):
         return []
-    return list(itertools.islice(_walk(root), MAX_PAGES))
+    return list(_walk(root))
 
 
 def pages(project: Project, full: bool = False) -> list[Page]:
     """`index.md`, the four kind folders and people's folders. Links of any kind are left out.
     Only the first `wiki_limits.LIST_HEAD` bytes of a long page are read (`partial`) unless `full`:
     a listing never holds every body of a large wiki at once."""
-    out = []
+    return list(iter_pages(project, full, bounded=True))
+
+
+def iter_pages(project: Project, full: bool = False, *, bounded: bool = False):
+    """Read one page at a time. Materialized lists keep just a prefix after their shared text budget.
+    The full front matter still fits. A partial page remains read-only until reloaded by whole()."""
+    remaining = HEAD_BUDGET
     for rel, path in _listing(project.wiki):
         with contextlib.suppress(OSError):
-            out.append(read_page(rel, path, None if full else wiki_limits.LIST_HEAD))
-    return out
+            size = wiki_limits.LIST_HEAD
+            if bounded:
+                size = min(size, max(2 * MAX_FRONT, remaining))
+            page = read_page(rel, path, None if full else size)
+            remaining -= len(page.raw)
+            yield page
 
 
 def identities(existing: list[Page]) -> dict[tuple, Page]:
@@ -570,13 +583,17 @@ def target_of(origin_rel: str, rel: str) -> str:
 
 
 def write_pages(project: Project, specs: list[dict], complete: bool, unread: set,
-                today: str | None = None) -> dict:
+                today: str | None = None, guide: str | None = None, finalize=None) -> dict:
     """Apply the table of wiki §4.3. A spec is {kind, title, key, body, sources, tentative,
     block(link) -> str}; `link((kind, title_key))` gives a markdown link or None. `complete`: every
     part in scope was read, so a page no note leads to really lost its source. `unread` holds
-    (source, path) of documents with parts not read: their pages are not rewritten."""
-    from . import wiki_confirm   # it builds on this module
+    (source, path) of documents with parts not read: their pages are not rewritten.
+    A guided spec also holds `meta` (the guide keys of its front matter); `guide` is the id of the guide this build
+    follows: only pages written under it (or, without a guide, pages with none) may be taken for orphans.
+    `finalize(meta)` is the last word on the front matter of a page written now."""
     today = today or dt.date.today().isoformat()
+    final = finalize or (lambda meta: meta)
+    from . import wiki_confirm   # it builds on this module
     auto = wiki_confirm.auto_on()
     counts = {"new": 0, "updated": 0, "unchanged": 0, "waiting": 0, "removed": 0}
     with lock(project):
@@ -591,7 +608,8 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
             if page is not None and page.rel in matched or any(identity == other for other, *_ in planned):
                 continue
             if page is None:
-                if total >= MAX_PAGES:
+                if MAX_PAGES is not None and total >= MAX_PAGES:
+                    counts["over_max"] = counts.get("over_max", 0) + 1  # told, only when it happens
                     continue
                 folder, base = FOLDERS[spec["kind"]], file_name(spec["title"])
                 name, number = base, 2
@@ -616,12 +634,17 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
                 found = links.get(wanted)
                 return f"[{label(found[0])}]({target_of(origin, found[1])})" if found else None
 
+            if page is not None and page.partial:
+                page = whole(page)
             block = spec["block"](link)
             # A new page is confirmed at once when the person chose so (wiki_confirm); a page that exists keeps its status.
             meta = {"title": spec["title"], "kind": spec["kind"], "status": "reviewed" if auto else "draft",
                     "aliases": [], "updated": today, "body": spec["body"], "built_from": spec["key"],
                     "auto_sha": block_sha(block), "sources": spec["sources"]}
+            extra = spec.get("meta") or {}
+            meta.update(extra)
             if page is None:
+                meta = final(meta)
                 safe_target(project, spec["kind"], stem(rel))
                 write_file(project.wiki / rel, wiki_confirm.stamped(new_page_text(meta, block)))
                 statlog.emit(project, "wiki.new", name=rel, a="auto")
@@ -634,18 +657,26 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
                 counts["unchanged"] += 1
             elif page.owned and (page.status == "draft" or auto and wiki_confirm.as_written(page)):
                 pending.pop(rel, None)
-                if block_sha(block) == block_sha(page.block):
+                if block_sha(block) == block_sha(page.block) and not (
+                        extra and any(page.meta.get(key) != extra.get(key) for key in GUIDED)):
                     counts["unchanged"] += 1
                     continue
                 meta.pop("aliases")
                 meta["status"] = page.status
-                write_file(page.path, wiki_confirm.stamped(rewrite(page, {**page.meta, **meta}, block), page))
+                merged = {**page.meta, **meta}
+                if extra and "outline_item" not in extra:  # no longer a page of the outline
+                    merged.pop("outline_item", None)
+                write_file(page.path, wiki_confirm.stamped(rewrite(page, final(merged), block), page))
                 statlog.emit(project, "wiki.save", name=rel, a="auto")
                 counts["updated"] += 1
             elif (not page.big and page.meta.get("built_from") != spec["key"]
                   and (page.block is None or block_sha(block) != block_sha(page.block))):  # something to offer
                 pending[rel] = {"key": spec["key"], "block": block, "sources": spec["sources"],
                                 "body": spec["body"]}
+                if extra:  # what `accept` puts into the front matter, and why the page waits
+                    pending[rel]["meta"] = extra
+                    if page.meta.get("guide_hash") != extra.get("guide_hash"):
+                        pending[rel]["reason"] = "guide"
                 counts["waiting"] += 1
             else:
                 pending.pop(rel, None)
@@ -653,6 +684,8 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
 
         for page in existing:
             if page.rel in matched or page.kind == "index" or not page.meta.get("built_from"):
+                continue
+            if page.kind != "source" and (page.meta.get("guide") or None) != guide:  # another guide's page
                 continue
             if page.status == "rejected" or not complete or {(s["source"], s["path"])
                                                            for s in page.sources} & unread:
@@ -685,7 +718,8 @@ def write_index(project: Project) -> bool:
             if group:
                 lines += ["", f"## {heading}"]
             for page in group:
-                word = ("원본 바뀜" if is_stale(page, pending) else
+                word = (("가이드 바뀜" if pending[page.rel].get("reason") == "guide" else "원본 바뀜")
+                        if is_stale(page, pending) else
                         "작성 중" if page.kind == "note" and page.status == "draft" else
                         "직접 쓴 문서" if page.status == "draft" and page.origin == "human" else
                         STATUS_WORDS[page.status])
@@ -706,7 +740,7 @@ def write_index(project: Project) -> bool:
 
 def listed(project: Project):
     """The pages that go into the warehouse, one at a time: a long page is read whole only for its turn."""
-    for page in pages(project):
+    for page in iter_pages(project):
         if page.status != "rejected":
             page = whole(page)
             if not page.big:
@@ -1226,6 +1260,7 @@ def act(project: Project, folder: str, name: str | None, action: str, given: str
                 block = str(item.get("block") or "")
                 meta.update(status="draft", auto_sha=block_sha(block), updated=dt.date.today().isoformat(),
                             body=item.get("body"), sources=item.get("sources") or [])
+                meta.update(item.get("meta") or {})  # a guided draft brings its guide keys
         elif action == "edit":
             if not isinstance(text, str) or not text.strip():
                 raise WikiError("text: 빈 문서는 저장할 수 없습니다.")

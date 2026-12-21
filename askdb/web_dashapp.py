@@ -12,7 +12,7 @@ import re
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, autosync, backends, dash_apps, dash_fs, dashboard, htmlapp, wiki, wiki_ai, wiki_build, wiki_chat
+from . import agent, backends, dash_apps, dash_fs, dashboard, htmlapp, wiki, wiki_ai, wiki_build, wiki_chat
 
 RUN = re.compile(r"/api/projects/[^/]+/dash/b/b[0-9a-f]{10}/cards/d[0-9a-f]{10}/app/run")
 PREVIEW = re.compile(r"/api/projects/[^/]+/dash/(?:b/b[0-9a-f]{10}/cards/d[0-9a-f]{10}/app(?:/ai/[0-9a-f]{16})?"
@@ -46,9 +46,8 @@ def routes(ctx) -> list:
             raise ctx.ApiError(exc.status, getattr(exc, "message", None) or str(exc), exc.code) from None
 
     async def gated(hub, function, *args):
-        await autosync.yield_to_person(hub)
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             return await ctx.blocking(refused, function, *args)
 
     async def read(function, *args):
