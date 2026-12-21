@@ -28,6 +28,14 @@ function FixtureStore($kind, $id, $file) {
   $other = FixtureMail 'CC03' '2026-11-12' 'Other folder' 'excludedfixtureterm'
   $inbox = [pscustomobject]@{ EntryID='BB01'; Name='Project'; Store=$store; DefaultItemType=0
     UnReadItemCount=0; Items=(FixtureCollection @($wanted,$old)); Folders=(FixtureCollection @()) }
+  if ($env:ASKDB_FIXTURE_OLD_MAIL -eq '508' -and $id -eq 'AAAA') {
+    $messages = foreach ($index in 1..508) {
+      $message = FixtureMail ('AB{0:X4}' -f $index) '2022-01-01' "보관 메일 $index" "archivedfixtureterm $index"
+      $message.LastModificationTime = $message.LastModificationTime.AddSeconds($index)
+      $message
+    }
+    $inbox.Items = FixtureCollection $messages
+  }
   $unused = [pscustomobject]@{ EntryID='BB02'; Name='Unused'; Store=$store; DefaultItemType=0
     UnReadItemCount=0; Items=(FixtureCollection @($other)); Folders=(FixtureCollection @()) }
   $root = [pscustomobject]@{ EntryID='AA01'; Name='Archive root'; Store=$store; DefaultItemType=0

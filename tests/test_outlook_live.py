@@ -512,7 +512,8 @@ def test_the_date_window(tmp_path):
     assert all_dates["summary"]["mails"] == 2
 
 
-def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, monkeypatch):
+@pytest.fixture
+def powershell_archive(tmp_path, monkeypatch):
     executable = os.environ.get("ASKDB_TEST_POWERSHELL") or (OL.powershell() if sys.platform == "win32" else shutil.which("pwsh"))
     if not executable or not Path(executable).is_file():
         pytest.skip("PowerShell is needed to exercise the production script with fixture objects")
@@ -532,6 +533,11 @@ def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, monkeypatch):
 
     monkeypatch.setattr(OL, "run_process", run)
     monkeypatch.setattr(OL, "on_windows", lambda: True)
+    return data_file
+
+
+def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, powershell_archive):
+    data_file = powershell_archive
     listing = OL.list_folders(file_path=str(data_file))
     assert [s["id"] for s in listing["stores"]] == ["AAAA"]
     assert {f["id"] for f in listing["folders"]} == {"AA01", "BB01", "BB02"}
@@ -544,6 +550,31 @@ def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, monkeypatch):
         assert run_query(project.warehouse, f"SELECT count(*) FROM docs.search('{term}')", 10)["rows"] == [[count]]
     summary = M.summary_of(M.store_paths(project.root / M.STORE_DIR, configured["name"], "Outlook/archive.pst")[1])
     assert summary["state"] == "synced" and summary["mails"] == 1
+
+
+def test_older_outlook_mail_can_be_recovered_after_zero_results(tmp_path, monkeypatch, powershell_archive):
+    from askdb import mail_view
+
+    monkeypatch.setenv("ASKDB_FIXTURE_OLD_MAIL", "508")
+    project = project_at(tmp_path)
+    source = sources.add_outlook_live(project, consent=True, file_path=str(powershell_archive),
+                                      options={"folders": ["BB01"], "since": "2026-01-01"})["name"]
+    receipt = M.store_paths(project.root / M.STORE_DIR, source, "Outlook/archive.pst")[1]
+    build_warehouse(project, pull=False, strict=False, progress=None)
+    first = M.summary_of(receipt)
+    assert first["candidate_items"] == 508 and first["mails"] == 0
+    assert "기간" in first["reason"] and mail_view.inspect(project, source, 1)["indexed"] == 0
+
+    sources.set_outlook_live(project, source, {"all_dates": True})
+    for expected_new in (508, 0):
+        build_warehouse(project, pull=False, strict=False, progress=None)
+        result = M.summary_of(receipt)
+        assert result["candidate_items"] == result["mails"] == 508
+        assert result["new"] == expected_new
+        page = mail_view.inspect(project, source, 11)
+        assert page["indexed"] == page["searchable"] == 508
+        assert len(page["items"]) == 8 and page["after"] is None
+        assert run_query(project.warehouse, "SELECT count(*) FROM docs.search('archivedfixtureterm')", 1)["rows"] == [[508]]
 
 
 def test_deleted_mail_goes_after_a_check_of_the_ids(tmp_path):
