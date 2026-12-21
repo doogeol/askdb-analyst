@@ -345,10 +345,11 @@ def test_pictures_as_the_screen_reads_them(project):
     stem, ext = name.split(".")
     body = (f"![a]({'../assets/' + name} \"제목\")\n\n![b](<../assets/{name}>)\n\n![c](../assets/{stem}\\.{ext})\n\n"
             f"[![d](../assets/{name})](https://example.com/)\n\n| 그림 |\n|---|\n| ![e\\|120](../assets/{name}) |\n\n"
-            f"![너비|5000](../assets/{name})\n")
+            f"![원본|5000](../assets/{name})\n\n![너비|12001](../assets/{name})\n")
     made = built(project, body)
     found = safe(made.data)
-    assert len(found.srcs) == 6 and made.report["pictures"] == 1 and made.report["picture_bytes"] == len(gif())
+    assert len(found.srcs) == 7 and made.report["pictures"] == 1 and made.report["picture_bytes"] == len(gif())
+    assert 'alt="원본" width="5000"' in made.data.decode()
     assert 'alt="e" width="120"' in made.data.decode() and 'alt="너비">' in made.data.decode()
     assert found.hrefs == ["https://example.com/"]
 

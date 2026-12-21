@@ -1965,7 +1965,7 @@ def _image(node, ctx):
     if "width" in props:
         w = props["width"]
         w = w["$n"] if _is_n(w) else w
-        if isinstance(w, str) and w != "" and all(_digit(c) for c in w) and len(w) <= 5 and 40 <= int(w) <= 1200:
+        if isinstance(w, str) and w != "" and all(_digit(c) for c in w) and len(w) <= 5 and 40 <= int(w) <= 12_000:
             width = "|" + str(int(w))
     return "![" + alt + width + "](" + src + ")"
 

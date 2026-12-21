@@ -386,3 +386,49 @@ def test_a_warehouse_already_behind_the_config_stays_so(tmp_path):
     sources.add_bundle_in_step(project, "docs")
     put(project, "intro.md", "환불 안내 문서\n".encode())
     assert sync(project, quick=True)["quick"] is False
+
+
+def test_sync_detail_distinguishes_read_reused_excluded_and_untouched(project):
+    from askdb import sync_detail
+
+    report = sync_detail.page(project)
+    assert report["counts"] == {"ready": 4}
+    assert sync_detail.page(project, source="docs")["matched"] == 2
+    assert "환불 규정" not in json.dumps(report, ensure_ascii=False)
+    sync(project)
+    assert sync_detail.page(project, state="reused")["matched"] == 4
+    put(project, "추가.md", "본문을 목록에 저장하지 마세요".encode())
+    assert sync(project, quick=True)["quick"]
+    latest = sync_detail.page(project)
+    assert latest["mode"] == "quick" and latest["matched"] == 1 and latest["rows"][0]["path"] == "추가.md"
+    assert "본문을" not in str(latest)
+    sync(project, only=["base"])
+    latest = sync_detail.page(project)
+    assert latest["retained"] == ["docs"] and latest["matched"] == 2
+    assert sync_detail.page(project, source="docs")["matched"] == 0
+
+
+def test_sync_detail_matches_paths_failures_and_paging(tmp_path):
+    from askdb import sync_detail
+
+    data = tmp_path / "files"
+    data.mkdir()
+    for i in range(55):
+        (data / f"doc{i:02}.txt").write_text("sensitive text never included")
+    (data / "manual.md").write_text("out of scope")
+    (data / "skip.txt").write_text("excluded file")
+    (data / "bad.xlsx").write_bytes(b"not a spreadsheet")
+    p = Project(tmp_path / "p")
+    p.init()
+    p.save({"sources": [{"name": "sample", "type": "folder", "path": str(data),
+                         "include": ["*.xlsx", "*.txt"], "exclude": ["skip.txt"]}]})
+    assert not sync_detail.page(p)["available"]
+    sync(p)
+    report = sync_detail.page(p)
+    assert report["counts"] == {"ready": 55, "excluded": 2, "failed": 1}
+    assert len(report["rows"]) == 50 and len(sync_detail.page(p, offset=50)["rows"]) == 8
+    assert sync_detail.page(p, query="MANUAL")["rows"][0]["state"] == "excluded"
+    assert sync_detail.page(p, state="failed")["rows"][0]["reason"]
+    assert "sensitive text" not in str(report)
+    (p.local / sync_detail.FILE).write_bytes(b"broken")
+    assert not sync_detail.page(p)["available"]
