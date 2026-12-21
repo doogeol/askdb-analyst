@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import datetime as dt
 import hashlib
 import json
@@ -37,9 +38,11 @@ from pathlib import Path
 from . import autopilot as ap
 from . import keepsession
 from . import live as livemod
+from . import perf
+from . import timing
 from . import research_live as weblive
 from . import research_plan as rp
-from . import progress, waits
+from . import progress, document_language, waits
 from . import research_report as rr
 from . import subwork
 from .config import Project
@@ -62,14 +65,24 @@ SETTINGS_FILE = "research.json"
 # 0.8.10: no ceiling on model calls and web reads unless the person sets one (None: 제한 없음); the running count
 # of calls is shown, with a warning on cost.
 NULLABLE = ("max_calls", "web_pages", "web_requests")
-DEFAULTS = {"confirm_plan": None, "concurrency": 3, "max_calls": None, "max_rounds": 2,
+DEFAULTS = {"confirm_plan": None, "concurrency": 8, "max_calls": None, "max_rounds": 2,
             "web_pages": weblive.PAGES, "web_requests": weblive.REQUESTS, "used": False,
-            "concurrency_set": False}  # True once a person saved the number of workers of a research
-RANGES = {"concurrency": (1, 8), "max_calls": (10, 4000), "max_rounds": (0, 5),
-          "web_pages": (0, 2000), "web_requests": (0, 4000)}
+            "concurrency_set": False,  # True once a person saved the number of workers of a research
+            "watch_seconds": 120}  # a running sub-question with no sign of life for this long is shown as '응답 없음'
+OLD_CONCURRENCY = 3  # the default before: a stored 3 without `concurrency_set` was never chosen, so it reads as 8
+CONCURRENCY_MOST = 20  # = connections.MOST_ASKS, the most the app runs at once; the screen's max is global_limit()
+RANGES = {"concurrency": (1, CONCURRENCY_MOST), "max_calls": (10, 4000), "max_rounds": (0, 5),
+          "web_pages": (0, 2000), "web_requests": (0, 4000), "watch_seconds": (30, 3600)}
 # 0.8.10 doubled the defaults. A settings file written before then holds every value, the defaults too (saving
 # writes them all), so a value equal to an old default is read as "not chosen" and takes the new one.
 LIMITS_VERSION, OLD_DEFAULTS = 2, {"max_calls": 150, "web_pages": 200, "web_requests": 400}
+CANCEL = "askdb:research-control"  # the message of a cancel that skips or retries one sub-question (not a stop)
+WRITE_NOW_GRACE = 90  # seconds the running sub-questions get to answer with what they read, after '바로 쓰기'
+WRITE_NOW_FILE = "write-now"  # in the research folder: the tool servers of its sub-questions read no more pages
+SAVE_EVERY = 1.0  # seconds between two saves for the screen while sub-questions tell what they do
+SUB_PAGES = (10, 16)  # pages one sub-question may read (보통, 깊게); the research-wide ceiling stays as set
+SLOW_WORDS = "느린 사이트"  # the reason a live read gives when it skips a slow host (live.SLOW)
+RETRY_ON = "ConnectionError", "BackendError", "OSError", "TimeoutError", "RuntimeError"  # error words of a dead connection
 PER_SUB, PER_TEXT = 3.0, 1.0  # minutes a sub-question and a writing call take, for the estimate
 
 STATUS_WORDS = {"clarifying": "범위 확인", "planning": "계획 세우는 중", "waiting_plan": "계획 확인",
@@ -127,7 +140,10 @@ def load_settings() -> dict:
         if given.get("confirm_plan") in (True, False, None):
             out["confirm_plan"] = given.get("confirm_plan")
         out["used"] = given.get("used") is True
-        out["concurrency_set"] = given.get("concurrency_set") is True or out["concurrency"] != DEFAULTS["concurrency"]
+        chosen = given.get("concurrency_set") is True
+        if not chosen and out["concurrency"] == OLD_CONCURRENCY:  # the old default, written by any save: not a choice
+            out["concurrency"] = DEFAULTS["concurrency"]
+        out["concurrency_set"] = chosen or out["concurrency"] != DEFAULTS["concurrency"]
     return out
 
 
@@ -163,15 +179,75 @@ def confirm_first(settings: dict) -> bool:
 
 
 def global_limit() -> int:
-    """The app's own limit on answers at once (`ASKDB_MAX_ASKS`)."""
+    """The most model runs the app takes at once: 설정 › 대화 '동시에 실행할 수' (the run queue's own total), never
+    above `ASKDB_MAX_ASKS`."""
     from .web import max_asks
 
-    return max_asks()
+    try:
+        from . import web_connections
+
+        return max(1, min(web_connections.total(), max_asks()))
+    except Exception:
+        return max_asks()
+
+
+LINKS = {"research": "딥리서치 설정 › 동시에 조사할 수", "chat": "설정 › 대화 › 동시에 실행할 수",
+         "connection": "설정 › 연결 › 동시에 처리할 수"}
+
+
+def explain(wanted: int, running: int, inflight: int, waiting_items: int, total: int,
+            connection: int | None = None, others: int = 0, free: int | None = None, queued: int | None = None) -> dict:
+    """Why fewer sub-questions run than the person set, in words: '8개로 설정 · 지금 3개 진행 (연결 한도 3)'.
+    `running`: workers started, `inflight`: those holding a run-queue place (asking the model), `waiting_items`:
+    items not started yet, `total`: places of the app, `connection`: places of the research's connection,
+    `others`: places held by other runs, `free`: places free now, `queued`: workers known to wait for a place (None:
+    those started and not asking). `link` names the setting that limits it."""
+    reasons, link = [], None
+    if total < wanted:
+        reasons.append(f"전체 한도 {total}")
+        link = "chat"
+    if connection is not None and connection < wanted:
+        reasons.append(f"연결 한도 {connection}")
+        link = link or "connection"
+    if (queued if queued is not None else running - inflight) > 0:
+        if free == 1 and total > 1:
+            reasons.append("마지막 한 자리는 사람 질문용")
+        reasons.append(f"대기열: 다른 실행 {others}개" if others else "대기열")
+    if inflight < wanted and running < wanted and not waiting_items and not reasons:
+        reasons.append(f"남은 일 {running}개")
+    line = f"{wanted}개로 설정 · 지금 {inflight}개 진행"
+    if inflight < wanted and reasons:
+        line += f" ({' / '.join(reasons)})"
+    return {"wanted": wanted, "running": running, "inflight": inflight, "reasons": reasons, "line": line,
+            "link": link, "link_text": LINKS.get(link or "")}
 
 
 def wanted_workers(settings: dict) -> int:
-    """The research's own number when a person saved one, else the number of 설정 › 에이전트."""
-    return settings["concurrency"] if settings.get("concurrency_set") else subwork.workers()
+    """The research's own number when a person saved one; else the number of 설정 › 에이전트 when a person saved
+    that; else the default (8)."""
+    if settings.get("concurrency_set"):
+        return settings["concurrency"]
+    return subwork.workers() if _agent_workers_chosen() else DEFAULTS["concurrency"]
+
+
+def _agent_workers_chosen() -> bool:
+    try:
+        given = json.loads(subwork.settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(given, dict) and type(given.get("workers")) is int and given["workers"] != subwork.DEFAULTS["workers"]
+
+
+def settings_stamp() -> tuple:
+    """When the research and agent settings files last changed: a running research that sees another stamp takes
+    the number of workers they say from then on ('지금부터 N개씩')."""
+    out = []
+    for path in (settings_path(), subwork.settings_path()):
+        try:
+            out.append(path.stat().st_mtime_ns)
+        except OSError:
+            out.append(0)
+    return tuple(out)
 
 
 def concurrency(settings: dict | None = None) -> int:
@@ -181,7 +257,7 @@ def concurrency(settings: dict | None = None) -> int:
 
 def settings_view() -> dict:
     s = load_settings()
-    return {**{k: s[k] for k in ("max_calls", "max_rounds", "web_pages", "web_requests")},
+    return {**{k: s[k] for k in ("max_calls", "max_rounds", "web_pages", "web_requests", "watch_seconds")},
             "concurrency": wanted_workers(s), "confirm_plan": confirm_first(s), "max_concurrency": global_limit(),
             "max_web_pages": RANGES["web_pages"][1], "max_web_requests": RANGES["web_requests"][1]}
 
@@ -217,6 +293,20 @@ def connection(purpose: str):
     return choice
 
 
+# What one sub-question's run tells its research while it runs: `(kind, info)` with kind "step" (a timeline step:
+# kind, name, ms, more), "web" (a 근거 line), "sql", "phase", "alive". Durations and addresses only, never text.
+EVENTS: contextvars.ContextVar = contextvars.ContextVar("askdb_research_events", default=None)
+
+
+def _tell(what: str, /, **info) -> None:
+    listener = EVENTS.get()
+    if listener is not None:
+        try:
+            listener(what, info)
+        except Exception:  # what the screen is told never breaks the run
+            pass
+
+
 class Models:
     """How a research asks a model. Tests give their own object with the same `run`."""
 
@@ -241,10 +331,24 @@ class Models:
 
         queries: list = []
         holder = gate if gate is not None else _nothing()
-        async with holder:
-            with keepsession.without():  # each sub-question is a one-shot session of its own
-                found, error = await web.answer(project, prompt, [], choice, queries.append, lambda *a, **k: None,
-                                                extra=extra, cite=True, live_ok=live)
+        timeline = timing.Timeline()  # this sub-question's 시간 내역, told step by step to the research's meter
+        timeline.listener = lambda kind, name, ms, more: _tell("step", kind=kind, name=name, ms=ms, more=more)
+        token = timing.CURRENT.set(timeline)
+
+        def queried(sql: str) -> None:
+            queries.append(sql)
+            _tell("sql")
+
+        try:
+            async with holder:
+                with keepsession.without():  # each sub-question is a one-shot session of its own
+                    found, error = await web.answer(project, prompt, [], choice, queried,
+                                                    lambda phase, *a, **k: _tell("phase", phase=phase),
+                                                    extra=extra, cite=True, live_ok=live,
+                                                    on_web=lambda item: _tell("web", item=item),
+                                                    on_activity=lambda: _tell("alive"))
+        finally:
+            timing.CURRENT.reset(token)
         if found is None:
             return Reply(error=error or "답을 받지 못했습니다.", queries=queries, backend=label, model=model_label)
         return Reply(text=found.text or "", evidence=list(found.evidence or []), web=list(found.web or []),
@@ -260,6 +364,38 @@ class _nothing:
 
     async def __aexit__(self, *exc):
         return False
+
+
+class _Counted:
+    """The gate or slot a worker holds, counted ('지금 N개 진행') and timed: the wait for it is 대기열 time."""
+
+    def __init__(self, engine, holder, sub: str | None = None):
+        self.engine, self.holder, self.sub = engine, holder, sub
+        self.held = None
+
+    async def __aenter__(self):
+        meter = self.engine.meter
+        waited = None if isinstance(self.holder, _nothing) else meter.begin("queue", sub=self.sub)
+        try:
+            await self.holder.__aenter__()
+        finally:
+            if waited is not None:
+                meter.end(waited)
+        self.engine.inflight += 1
+        info = self.engine.subs.get(self.sub) if self.sub else None
+        if info is not None:
+            info.update(queued=False, last=time.monotonic(), what="모델 응답 기다리는 중")
+            self.held = info["hold"] = meter.hold("model", sub=self.sub)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.engine.inflight -= 1
+        if self.held is not None:
+            self.engine.meter.end(self.held)
+            info = self.engine.subs.get(self.sub)
+            if info is not None:
+                info["hold"] = None
+        return await self.holder.__aexit__(*exc)
 
 
 MODELS = Models()
@@ -586,7 +722,7 @@ class Engine:
     def __init__(self, project: Project, rid: str, *, models=None, settings: dict | None = None, gate=None,
                  extra=None, on_done=None, on_change=None, live_names: list[str] | None = None, reader=None,
                  owner: str = "", skip_clarify: bool = False, approve: bool = False, scopes: list | None = None,
-                 slot=None):
+                 slot=None, capacity=None):
         self.project, self.store = project, Store(project, rid).must_exist()
         self.models = models or MODELS
         self.settings = settings or load_settings()
@@ -594,24 +730,87 @@ class Engine:
         self.live_names = live_names
         self.reader, self.owner = reader, owner or f"pid{os.getpid()}"
         self.slot = slot
+        self.capacity = capacity  # () -> {"total", "connection", "others", "free"} of the run queue (the app's)
+        self.inflight = 0  # workers holding their place (gate or slot): asking a model now
         self.skip_clarify, self.approve = skip_clarify, approve
         self.scopes = scopes or self.store.state().get("scope_limit") or None  # `askdb research --scope`
         self.state = self.store.state()
+        self.language = document_language.Guard(self.state.get("question"), project=project, chat=self.state.get("chat"))
         self.autopilot = self.state.get("autopilot") is True
         self.prompts: list[tuple[str, int]] = []  # (purpose, characters) of every prompt sent, for tests
         self.held = [0, 0]  # pages and requests reserved by the sub-questions that are running
         self.clock = time.monotonic()
         self.progress: str | None = None  # its run in `progress` (예상 시간 in the status bar)
+        self.stamp = settings_stamp()  # a later change of the settings is taken by `wanted`
+        self.meter = perf.Meter(slots=self.state.get("concurrency") or 1)  # 성능: durations and counts only
+        self.subs: dict[str, dict] = {}  # running sub-questions: started, last sign of life, what, hold
+        self.tasks: dict[str, asyncio.Task] = {}  # the task of each running sub-question (skip, retry)
+        self.control: dict[str, str] = {}  # qid -> "skip" | "retry", asked by the person
+        self.retried: set[str] = set()  # sub-questions retried once after a failure of their connection
+        self.write_now = bool(self.state.get("write_now"))  # '지금까지 모은 것으로 바로 쓰기'
+        self.cut_timer = None
+        self.sub_times: list[float] = []  # seconds of the sub-questions that finished in this run
+        self.text_times: list[float] = []  # seconds of the writing calls
+        self.saved_at = 0.0
+        self.previous = None  # the last finished research's 성능, for '지난 실행 대비'
+        live = self.state.get("live") or {}
+        self.live = {"pages": live.get("pages", 0), "tried": live.get("tried", 0), "slow": live.get("slow", 0),
+                     "last": live.get("last")}
 
     # -- bookkeeping
 
     def save(self, **changes) -> None:
         self.state.update(changes)
         self.state["heartbeat"] = now()
+        self.state["live"] = dict(self.live)
+        if time.monotonic() - self.saved_at >= SAVE_EVERY or "status" in changes or "phase" in changes:
+            self.state["perf"] = self.perf_summary(running=True)
+            self.state["eta"] = self.eta()
+        self.saved_at = time.monotonic()
         self.store.save_state(self.state)
         progress.beat(self.progress)
         if self.on_change:
             self.on_change(self.store.id)
+
+    def perf_summary(self, running: bool) -> dict:
+        self.meter.slots = self.limit()
+        cap = {}
+        with contextlib.suppress(Exception):
+            cap = (self.capacity() if self.capacity else None) or {}
+        hints = {}
+        parallel = (self.state.get("workers") or {}).get("parallel") or {}
+        if parallel.get("reasons"):
+            hints = {"queue_reason": " / ".join(parallel["reasons"]), "queue_link": parallel.get("link")}
+        elif cap.get("connection"):
+            hints = {"queue_reason": f"연결 한도 {cap['connection']}", "queue_link": "connection"}
+        slow = self.state.get("slow_hosts") or []
+        if slow:
+            hints["slow_host"] = ", ".join(slow[:3])
+        return self.meter.summary(running=running, previous=self.previous, hints=hints)
+
+    def eta(self) -> dict | None:
+        """Seconds left, from what this run measured: the sub-questions' median time over the free places, the
+        rounds and the writing at the writing calls' median. None before the first sub-question ended."""
+        if not self.sub_times:
+            return None
+        median = sorted(self.sub_times)[len(self.sub_times) // 2]
+        text = sorted(self.text_times)[len(self.text_times) // 2] if self.text_times else PER_TEXT * 60
+        plan = self.store.plan()["questions"]
+        pending = sum(1 for q in plan if q["status"] == "pending")
+        running = [time.monotonic() - info["started"] for info in self.subs.values()]
+        workers = self.limit()
+        left = 0.0
+        if self.state["phase"] in ("research", "review"):
+            left += math.ceil(pending / workers) * median if pending else 0
+            if running:
+                left += max(0.0, median - sum(running) / len(running))
+            rounds = 0 if self.write_now else max(0, self.state.get("max_rounds", 0) - self.state.get("round", 0))
+            left += rounds * (text + median)
+        if self.state["phase"] in ("research", "review", "write"):
+            total = (self.state.get("writing") or [0, min(max(len(plan), rr.MIN_SECTIONS), rr.MAX_SECTIONS)])[1]
+            done = (self.state.get("writing") or [0, 0])[0]
+            left += (math.ceil(max(0, total - done) / workers) + 2) * text
+        return {"seconds": round(left), "at": now()}
 
     def activity(self, text: str) -> None:
         self.save(last_activity=text)
@@ -634,7 +833,7 @@ class Engine:
         progress.event(self.progress, turn=self.state["calls"])  # the live count in the status bar
 
     def window(self) -> int:
-        return rr.window_chars() - RESERVE
+        return rr.window_chars() - RESERVE - len(self.language.rule) - 2
 
     def note_reply(self, reply: Reply) -> None:
         tokens = self.state.get("tokens") or [0, 0]
@@ -672,6 +871,7 @@ class Engine:
         return more if len(more) <= rr.window_chars() else prompt
 
     async def _text(self, purpose: str, prompt: str) -> str:
+        prompt = document_language.told(prompt, self.language.rule)
         if len(prompt) > rr.window_chars():
             raise ResearchError("내부 오류: 프롬프트가 창 크기를 넘었습니다.")
         self.call()
@@ -693,11 +893,38 @@ class Engine:
             text = joined(text, reply.text)
         return text
 
+    async def _checked(self, text: str, evidence=()) -> str:
+        """Check generated prose only. The ledger, citations, quotes and machine-readable protocol stay intact."""
+        language = self.language
+        if evidence:
+            language = document_language.Guard(self.state["question"], evidence, project=self.project, chat=self.state.get("chat"))
+
+        async def rewrite(request):
+            if self.state.get("max_calls") is not None and self.state["calls"] >= self.state["max_calls"]:
+                return None
+            try:
+                return await self._text("research-section", request + "\n" + rp.TOOL_LINE)
+            except ResearchError as exc:
+                if exc.code != "model":
+                    raise
+                return None
+
+        return await language.checked(text, rewrite)
+
     async def _written(self, purpose: str, prompt: str) -> Reply:
         slot = getattr(self, "slot", None)
         holder = slot() if slot is not None and subwork.inside() else _nothing()
-        async with holder:
-            return await self._write_run(purpose, prompt)
+        async with self.counted(holder) if subwork.inside() else holder:
+            began = time.monotonic()
+            token = self.meter.begin("model", purpose)
+            reply = None
+            try:
+                reply = await self._write_run(purpose, prompt)
+                return reply
+            finally:
+                tokens = getattr(reply, "tokens", None) or (0, 0)
+                self.meter.end(token, tokens_in=tokens[0] or None, tokens_out=tokens[1] or None)
+                self.text_times.append(time.monotonic() - began)
 
     def available(self) -> list[str]:
         """Scopes this research can use: the documents, wiki and tables always; the live web only with a site
@@ -714,6 +941,7 @@ class Engine:
         self.save(status="planning" if self.state["phase"] in ("clarify", "plan") else "running",
                   owner=self.owner, error=None, stop_reason=None,
                   started_at=self.state.get("started_at") or now())
+        self.previous = previous_perf(self.project, self.store.id)
         beat = asyncio.create_task(self._beat())
         questions = self.store.plan()["questions"]
         self.progress = progress.start(
@@ -734,9 +962,14 @@ class Engine:
             self._stopped("failed", None, f"{type(exc).__name__}: {exc}")
         finally:
             beat.cancel()
+            if self.cut_timer is not None:
+                self.cut_timer.cancel()
+            self.meter.finish()
+            self.state["perf"] = self.perf_summary(running=False)
             self.state.pop("workers", None)
             # only a research that ran from its plan to the end is a sample of how long one takes
             progress.finish(self.progress, ok=self.state.get("status") == "done" and not self.state.get("seconds"))
+            self.state.pop("watch", None)
             self.state["seconds"] = round(self.state.get("seconds", 0.0) + time.monotonic() - self.clock, 1)
             self.clock = time.monotonic()
             self.save(owner=None)
@@ -754,7 +987,88 @@ class Engine:
     async def _beat(self) -> None:
         while True:
             await asyncio.sleep(HEARTBEAT)
+            self.state["watch"] = self.watch()
             self.save()
+
+    def watch(self) -> list[dict]:
+        """The running sub-questions with no sign of life (a model turn, a tool, a page, a query, a line of the
+        program's output) for `watch_seconds`, with what probably holds them. Nothing is stopped for it."""
+        limit = self.settings.get("watch_seconds") or DEFAULTS["watch_seconds"]
+        texts = {q["id"]: q["text"] for q in self.store.plan()["questions"]}
+        out = []
+        for qid, info in list(self.subs.items()):
+            idle = time.monotonic() - info["last"]
+            if idle < limit:
+                continue
+            if info["queued"]:
+                parallel = (self.state.get("workers") or {}).get("parallel") or {}
+                reason = "대기열 자리를 기다림" + (f" ({' / '.join(parallel['reasons'])})" if parallel.get("reasons") else "")
+            elif info.get("cat") == "db":
+                reason = "DB 조회가 끝나지 않음"
+            elif info.get("cat") == "web_read":
+                reason = f"사이트가 답하지 않음 ({info.get('host') or '웹'})"
+            else:
+                reason = "모델 연결이 답하지 않음 (요청 한도에 걸렸거나 연결이 끊겼을 수 있음)"
+            minutes = int(idle // 60)
+            out.append({"qid": qid, "label": texts.get(qid, "")[:60], "idle_seconds": int(idle), "reason": reason,
+                        "last": info.get("what") or "",
+                        "line": f"응답 없음 {minutes}분째 · 원인 추정: {reason}" if minutes else
+                                f"응답 없음 {int(idle)}초째 · 원인 추정: {reason}"})
+        return out
+
+    # -- what the person may do while it runs
+
+    def skip(self, qid: str) -> bool:
+        """이 하위 질문 건너뛰기: its run is cancelled and it is marked skipped (the others go on)."""
+        return self._control(qid, "skip")
+
+    def retry(self, qid: str) -> bool:
+        """다시 시도: its run is cancelled and it is asked again at once."""
+        return self._control(qid, "retry")
+
+    def _control(self, qid: str, why: str) -> bool:
+        task = self.tasks.get(qid)
+        if task is None or task.done():
+            return False
+        self.control[qid] = why
+        task.cancel(CANCEL)
+        return True
+
+    def write_now_please(self) -> None:
+        """지금까지 모은 것으로 바로 쓰기: no sub-question or review round starts any more; the running ones are told
+        (through their tool servers) to answer with what they read, and after WRITE_NOW_GRACE seconds the ones still
+        running are skipped. Nothing found so far is dropped; the report is written from it."""
+        if self.write_now:
+            return
+        self.write_now = True
+        with contextlib.suppress(OSError):
+            (self.store.dir / WRITE_NOW_FILE).write_text(now(), encoding="utf-8", newline="\n")
+        self.save(write_now=True, last_activity="지금까지 모은 근거로 보고서를 쓰러 갑니다")
+        with contextlib.suppress(RuntimeError):
+            self.cut_timer = asyncio.get_running_loop().call_later(WRITE_NOW_GRACE, self._cut_running)
+
+    def _cut_running(self) -> None:
+        for qid in list(self.tasks):
+            if self.store.plan() and self.state["phase"] in ("research", "review"):
+                self.skip(qid)
+
+    def diagnostic(self) -> dict:
+        """'지금 상태 보내기': states, ages, places and errors, without any question, page or answer text."""
+        plan = self.store.plan()["questions"]
+        mono = time.monotonic()
+        return {"askdb": "research-diagnostic", "at": now(), "phase": self.state.get("phase"),
+                "status": self.state.get("status"), "depth": self.state.get("depth"),
+                "calls": self.state.get("calls"), "max_calls": self.state.get("max_calls"),
+                "wanted": self.wanted(), "limit": self.limit(), "inflight": self.inflight,
+                "parallel": ((self.state.get("workers") or {}).get("parallel") or {}).get("line"),
+                "questions": [{"id": q["id"], "status": q["status"], "origin": q.get("origin"), "round": q.get("round"),
+                               "sources": q.get("sources"), "error": (q.get("error") or "")[:120]} for q in plan],
+                "running": [{"id": qid, "age_s": round(mono - info["started"]), "idle_s": round(mono - info["last"]),
+                             "queued": info["queued"], "doing": info.get("cat")} for qid, info in self.subs.items()],
+                "watch": [{k: w[k] for k in ("qid", "idle_seconds", "reason")} for w in self.watch()],
+                "web": {k: self.state["web"].get(k) for k in ("pages", "requests", "max_pages", "max_requests")},
+                "live": dict(self.live), "write_now": self.write_now,
+                "perf": {k: v for k, v in self.perf_summary(running=True).items() if k in ("wall_ms", "busy_ms", "line")}}
 
     async def _drive(self) -> None:
         while True:
@@ -843,8 +1157,19 @@ class Engine:
     def deep(self) -> bool:
         return self.state.get("depth") == "deep"
 
+    def wanted(self) -> int:
+        """The run's number of sub-questions at once; a setting saved while it runs counts from the next start."""
+        stamp = settings_stamp()
+        if stamp != self.stamp:
+            self.stamp = stamp
+            with contextlib.suppress(Exception):
+                number = wanted_workers(load_settings())
+                if number != self.state.get("concurrency"):
+                    self.state["concurrency"] = number
+        return max(1, int(self.state["concurrency"]))
+
     def limit(self) -> int:
-        wanted = self.state["concurrency"]
+        wanted = self.wanted()
         try:
             return max(1, min(wanted, global_limit()))
         except Exception:
@@ -863,6 +1188,9 @@ class Engine:
         texts = {q["id"]: q["text"] for q in plan["questions"]}
 
         async def one(item: subwork.Item, crew: subwork.Crew) -> None:
+            if self.write_now:  # '바로 쓰기': what has not started is not investigated (the report says so)
+                self._set_question(item.key, status="skipped")
+                return
             crew.role("investigate")
             await self._sub(item.key)
 
@@ -888,7 +1216,7 @@ class Engine:
                     crew.stopping = True  # a dying process: nothing new starts
                 raise
 
-        crew = subwork.Crew(workers=self.limit(), on_change=lambda: self.save(workers=crew.view()))
+        crew = subwork.Crew(workers=self.limit, on_change=lambda: self.save(workers=self._crew_view(crew)))
         try:
             outcome = await crew.run(items, one)
         finally:
@@ -899,6 +1227,23 @@ class Engine:
         if outcome.limit:
             raise CeilingReached()
         return {item.key: errors[item.key] for item in items if item.key in errors}
+
+    def _crew_view(self, crew: subwork.Crew) -> dict:
+        shown = crew.view()
+        try:
+            cap = (self.capacity() if self.capacity else None) or {}
+        except Exception:
+            cap = {}
+        waiting = sum(1 for item in shown["items"] if item["state"] == "waiting")
+        shown["parallel"] = explain(self.wanted(), shown["running"], min(self.inflight, shown["running"]), waiting,
+                                    cap.get("total") or global_limit(), cap.get("connection"), cap.get("others", 0),
+                                    cap.get("free"), sum(1 for info in self.subs.values() if info["queued"])
+                                    if self.subs else None)
+        return shown
+
+    def counted(self, holder, sub: str | None = None):
+        """`holder` (the gate or a slot) that counts the workers inside it, for '지금 N개 진행', and times the wait."""
+        return _Counted(self, holder if holder is not None else _nothing(), sub)
 
     def _set_question(self, qid: str, **changes) -> dict:
         plan = self.store.plan()
@@ -912,7 +1257,92 @@ class Engine:
         raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
 
     async def _sub(self, qid: str) -> None:
+        """One sub-question, as the person steers it: '건너뛰기' marks it skipped, '다시 시도' asks it again, and a
+        failure of its connection (not an answer the model gave) is retried once by itself."""
+        task = asyncio.current_task()
+        while True:
+            self.tasks[qid] = task
+            try:
+                await self._sub_once(qid)
+            except asyncio.CancelledError:
+                why = self.control.pop(qid, None)
+                if why is None or task is None or task.cancelling() > 1:
+                    raise  # a stop of the whole research
+                task.uncancel()
+                if why == "skip":
+                    self._set_question(qid, status="skipped", error=None)
+                    self.save(last_activity="하위 질문 하나를 건너뛰었습니다")
+                    return
+                self._set_question(qid, status="pending", error=None)
+                continue
+            finally:
+                self.tasks.pop(qid, None)
+            q = next((x for x in self.store.plan()["questions"] if x["id"] == qid), None)
+            if (q is not None and q["status"] == "failed" and qid not in self.retried and not self.write_now
+                    and str(q.get("error") or "").startswith(RETRY_ON)):
+                self.retried.add(qid)  # the connection failed, not the question: once more
+                self._set_question(qid, status="pending", error=None)
+                continue
+            return
+
+    def _event(self, qid: str, kind: str, info: dict) -> None:
+        """A sign of life of a running sub-question (see EVENTS): the watchdog's clock, the '지금:' line, the meter."""
+        sub = self.subs.get(qid)
+        if sub is None:
+            return
+        sub["last"] = time.monotonic()
+        hold = sub.get("hold")
+        if kind == "step":
+            perf.from_timeline_step(self.meter, info.get("kind", ""), info.get("name", ""), info.get("ms", 0), qid,
+                                    info.get("more") or {})
+            if info.get("kind") == "model":
+                sub.update(cat="tool", what="도구 실행 중")
+            else:
+                sub.update(cat="model", what="모델 응답 기다리는 중")
+                if hold is not None:
+                    self.meter.doing(hold, "model")
+        elif kind == "web":
+            item = info.get("item") or {}
+            host = perf.host_of(item.get("url") or "")
+            if item.get("kind", "page") == "page" and not item.get("cached"):
+                self.live["tried"] += 1
+                if item.get("state") == "ok":
+                    self.live["pages"] += 1
+                elif SLOW_WORDS in str(item.get("reason") or ""):
+                    self.live["slow"] += 1
+            sub.update(cat="model", host=host, what=f"페이지 읽음 ({host})" if host else "웹 검색")
+            self.live["last"] = [now(), sub["what"]]
+        elif kind == "sql":
+            sub.update(cat="db", what="DB 조회")
+            self.live["last"] = [now(), "DB 조회"]
+            if hold is not None:
+                self.meter.doing(hold, "db")
+        elif kind == "phase":
+            phase = info.get("phase")
+            if phase in ("model", "query") and hold is not None:
+                self.meter.doing(hold, "db" if phase == "query" else "model")
+        if time.monotonic() - self.saved_at >= SAVE_EVERY:
+            self.save()
+
+    async def _sub_once(self, qid: str) -> None:
+        started = time.monotonic()
+        self.subs[qid] = {"started": started, "last": started, "what": "대기열 자리 기다림", "cat": "queue",
+                          "queued": True, "hold": None}
+        self.meter.sub_started()
+        listening = EVENTS.set(lambda kind, info: self._event(qid, kind, info))
+        try:
+            await self._sub_body(qid)
+        finally:
+            EVENTS.reset(listening)
+            self.meter.sub_ended()
+            self.subs.pop(qid, None)
+        q = next((x for x in self.store.plan()["questions"] if x["id"] == qid), None)
+        if q is not None and q["status"] == "done":
+            self.sub_times.append(time.monotonic() - started)
+
+    async def _sub_body(self, qid: str) -> None:
         q = self._set_question(qid, status="running", error=None)
+        self.meter.sub_label(qid, q["text"][:40])
         done = sum(1 for x in self.store.plan()["questions"] if x["status"] == "done")
         self.activity(f"조사 중: {q['text'][:60]}")
         web = self.state["web"]
@@ -933,10 +1363,14 @@ class Engine:
             # 설정 › 답변 › 시간 제한 '딥리서치 하위 질문 하나' (default none): this one fails, the others go on
             reply = await waits.guard("research_sub", self.models.run(
                 "research", project=self.project, prompt=prompt, tools=True,
-                scopes=q["scopes"], live=live, extra=self.sub_extra(q), gate=self.gate))
-            if self.autopilot and self._asked(reply):  # asked once more, inside the same reservation
+                scopes=q["scopes"], live=live, extra=self.sub_extra(q), gate=self.counted(self.gate, qid)))
+            if reply.clarification or (self.autopilot and self._asked(reply)):  # asked once more, inside the same reservation
                 reply = await self._again(q, prompt, live, web, reply)
-                if self._asked(reply):
+                if not self.autopilot and reply.clarification:
+                    reply.clarification = None
+                    if ap.asks_person(reply.text) or not reply.text.strip():
+                        reply.text = "선택한 자료 범위에서 이 항목을 확인하지 못했습니다."
+                elif self.autopilot and self._asked(reply):
                     self.noted("open_questions", reply.clarification or ap.question_of(reply.text))
                     self.decided("open", q["text"][:60])
                     if not reply.text.strip():
@@ -960,11 +1394,25 @@ class Engine:
         weblive.charge(web, reply.web)
         for line in reply.assumptions if self.autopilot else []:
             self.noted("assumptions", line)
+        for event in reply.web:  # the drawing inside a page read is 브라우저 그리기, not 웹 읽기
+            drawn = event.get("render_ms")
+            if type(drawn) is int and drawn > 0:
+                self.meter.move("web_read", "render", drawn, event.get("url") or "", qid,
+                                host=perf.host_of(event.get("url") or ""))
+            if SLOW_WORDS in str(event.get("reason") or ""):
+                host = perf.host_of(event.get("url") or "")
+                slow = self.state.setdefault("slow_hosts", [])
+                if host and host not in slow and len(slow) < 20:
+                    slow.append(host)
         if reply.error and not reply.text:
             self._set_question(qid, status="failed", error=rp.one_line(reply.error, 300))
             return
         text, claims = rp.parse_findings(reply.text)
         items, refs = evidence_of(reply)
+        titles = tuple(item.get("title") for item in items if isinstance(item, dict))
+        text = await self._checked(text, titles)
+        for claim in claims:
+            claim["claim"] = await self._checked(claim["claim"], titles)
         ledger = self.store.ledger()
         ids = [ledger.add(item, qid) for item in items]
         findings = []
@@ -1008,7 +1456,9 @@ class Engine:
         """One sub-question's part of what is left of the web budget: an equal part for each that has
         not had one yet, rounded up."""
         waiting = sum(1 for x in self.store.plan()["questions"] if x["status"] == "pending" and "web" in x["scopes"])
-        return tuple(-(-n // (waiting + 1)) for n in weblive.free(web, self.held))
+        pages, requests = (-(-n // (waiting + 1)) for n in weblive.free(web, self.held))
+        most = SUB_PAGES[1] if self.deep() else SUB_PAGES[0]  # one question's evidence budget: it answers, not wanders
+        return min(pages, most), min(requests, most * 2)
 
     def sub_extra(self, q: dict, more: str | None = None):
         """The chat's scope and notes for one sub-question, and the research note last; a wiki-only
@@ -1017,9 +1467,11 @@ class Engine:
 
         only = getattr(self.extra, "only", None)
         notes = list(getattr(self.extra, "notes", None) or [])
+        if self.language.rule and self.language.rule not in notes:
+            notes.append(self.language.rule)
         if q["scopes"] == ["wiki"]:
             only = ["wiki"] if only is None or "wiki" in only else only
-        mode = [ap.NOTE, *([more] if more else [])] if self.autopilot else []
+        mode = [ap.NOTE, *([more] if more else [])] if self.autopilot else ([ap.DIRECT] if more else [])
         return Extra(only=only, notes=[*notes, *mode, rp.sub_note(self.state["question"], q)])  # the research note stays last
 
     async def _again(self, q: dict, prompt: str, live: bool, web: dict, reply: Reply) -> Reply:
@@ -1029,7 +1481,8 @@ class Engine:
             self.call()
         except CeilingReached:
             return reply
-        self.decided("retry", q["text"][:60])
+        if self.autopilot:
+            self.decided("retry", q["text"][:60])
         again = await self.models.run("research", project=self.project, prompt=prompt, tools=True,
                                       scopes=q["scopes"], live=live, extra=self.sub_extra(q, ap.RETRY), gate=self.gate)
         kept, dropped = (again, reply) if (again.text or again.clarification) else (reply, again)
@@ -1050,13 +1503,17 @@ class Engine:
         return out
 
     async def _review(self) -> None:
+        if self.write_now:  # '바로 쓰기': no review round, no follow-up
+            await self._research()  # (marks what did not start as skipped)
+            self.save(review_done=True)
+            return
         if self.state["review_done"]:
             await self._research()  # a sub-question asked again after the review
             return
         rounds = self.store.rounds()
         while True:
             await self._research()  # the follow-ups of the last round, also after a stop
-            if len(rounds) >= self.state["max_rounds"] or (rounds and not rounds[-1]["added"]):
+            if len(rounds) >= self.state["max_rounds"] or (rounds and not rounds[-1]["added"]) or self.write_now:
                 break
             number = len(rounds) + 1
             self.activity(f"점검 {number}/{self.state['max_rounds']}: 모순과 빈 곳을 찾는 중")
@@ -1070,8 +1527,36 @@ class Engine:
             half = max(0, (budget - fixed) // 2)
             findings = rr.fit([rp.guard(line) for line in rr.finding_lines(self.findings())], half)
             ledger = rr.fit(rr.ledger_lines(self.store.ledger().listed()), budget - fixed - len(findings))
-            reply = await self.text("research-review", rr.fill(rp.REVIEW, findings=findings, ledger=ledger, **base))
+            ahead = None
+            if number == self.state["max_rounds"] and not self.store.report():
+                # The last round: the outline is asked at the same time (from the same findings). Kept when the review
+                # adds no follow-up (the findings stay as they were); dropped, unused, when it adds some.
+                findings_now = self.findings()
+                ahead = asyncio.create_task(self._outline(findings_now))
+            try:
+                reply = await self.text("research-review", rr.fill(rp.REVIEW, findings=findings, ledger=ledger, **base))
+            except BaseException:
+                if ahead is not None:
+                    ahead.cancel()
+                    await asyncio.gather(ahead, return_exceptions=True)
+                raise
             found = rp.parse_review(reply, available, [q["text"] for q in plan["questions"]])
+            if ahead is not None:
+                if found["followups"]:
+                    ahead.cancel()
+                    await asyncio.gather(ahead, return_exceptions=True)
+                else:
+                    outline_ahead = await asyncio.gather(ahead, return_exceptions=True)
+                    if isinstance(outline_ahead[0], dict):
+                        self.store.sections.mkdir(parents=True, exist_ok=True)
+                        _write(self.store.sections / "outline.json",
+                               json.dumps(outline_ahead[0], ensure_ascii=False, indent=1))
+                        plan_now = self.store.plan()
+                        for q in plan_now["questions"]:
+                            q.pop("section", None)
+                        self.store.save_plan(plan_now)
+                    elif isinstance(outline_ahead[0], CeilingReached):
+                        raise outline_ahead[0]
             plan = self.store.plan()
             most = rp.DEEP_QUESTIONS if self.deep() else rp.MAX_QUESTIONS
             room = most + self.state["max_rounds"] * rp.MAX_FOLLOWUPS - len(plan["questions"])
@@ -1088,6 +1573,26 @@ class Engine:
             self.save(round=number)
         self.save(review_done=True)
 
+    async def _outline(self, findings: dict) -> dict:
+        """The report's outline from the findings (condensed by the model while they do not fit one prompt)."""
+        question = self.state["question"]
+        lines = [rp.guard(line) for line in rr.finding_lines(findings)]
+        lines = await self._condense(lines, rr.room(rr.OUTLINE, self.window(), findings="", question=question,
+                                                    least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
+        self.activity("목차를 정하는 중")
+        reply = await self.text("research-outline", rr.fill(rr.OUTLINE, findings="\n".join(lines), question=question,
+                                                            least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
+        outline = rr.parse_outline(reply, list(findings))
+        if len(outline["sections"]) < 1:
+            plan = {q["id"]: q for q in self.store.plan()["questions"]}
+            outline["sections"] = [{"title": plan[qid]["text"][:80], "questions": [qid], "focus": plan[qid]["text"]}
+                                   for qid in findings][:rr.MAX_SECTIONS] or [
+                {"title": "조사 결과", "questions": [], "focus": question}]
+        outline["title"] = self.language.clean(outline.get("title", ""))
+        for section in outline["sections"]:
+            section["title"] = self.language.clean(section["title"])
+        return outline
+
     async def _write(self) -> None:
         sections_dir = self.store.sections
         sections_dir.mkdir(parents=True, exist_ok=True)
@@ -1095,19 +1600,7 @@ class Engine:
         question = self.state["question"]
         outline = _read_json(sections_dir / "outline.json", None)
         if outline is None:
-            lines = [rp.guard(line) for line in rr.finding_lines(findings)]
-            budget = self.window()
-            lines = await self._condense(lines, rr.room(rr.OUTLINE, budget, findings="", question=question,
-                                                        least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
-            self.activity("목차를 정하는 중")
-            reply = await self.text("research-outline", rr.fill(rr.OUTLINE, findings="\n".join(lines), question=question,
-                                                                least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
-            outline = rr.parse_outline(reply, list(findings))
-            if len(outline["sections"]) < 1:
-                plan = {q["id"]: q for q in self.store.plan()["questions"]}
-                outline["sections"] = [{"title": plan[qid]["text"][:80], "questions": [qid], "focus": plan[qid]["text"]}
-                                       for qid in findings][:rr.MAX_SECTIONS] or [
-                    {"title": "조사 결과", "questions": [], "focus": question}]
+            outline = await self._outline(findings)
             _write(sections_dir / "outline.json", json.dumps(outline, ensure_ascii=False, indent=1))
             plan = self.store.plan()  # a new outline numbers its sections anew
             for q in plan["questions"]:
@@ -1125,6 +1618,7 @@ class Engine:
             per = max(400, budget // max(1, len(bodies)) - 1)
             body = "\n".join(text[:per] for text in bodies)[:budget]
             summary = await self.text("research-summary", rr.fill(rr.SUMMARY, body=rp.guard(body), question=question))
+            summary = await self._checked(summary)
             _write(summary_path, summary.strip() + "\n")
 
     async def _sections(self, sections: list[dict]) -> None:
@@ -1135,7 +1629,8 @@ class Engine:
         todo = [(n, s) for n, s in enumerate(sections, 1) if not (directory / f"{n:02d}.md").is_file()]
         if not todo:
             return
-        await self._research()  # what a section's check added and a stop left unasked
+        if not self.write_now:
+            await self._research()  # what a section's check added and a stop left unasked
         question, done = self.state["question"], total - len(todo)
 
         async def one(item: subwork.Item, crew: subwork.Crew) -> None:
@@ -1146,7 +1641,7 @@ class Engine:
 
             async def investigate(_item, asks, evidence):
                 if asks is not None:
-                    if added:  # asked once already
+                    if added or self.write_now:  # asked once already, or '바로 쓰기'
                         return evidence
                     added.extend(self._add_questions(n, section, asks))
                     for qid in list(added):
@@ -1159,7 +1654,8 @@ class Engine:
                 part, findings, sources = evidence
                 block = rr.revise_block(problems) if problems else ""
                 prompt = rr.section_prompt(question, part, findings, sources, self.window() - len(block))
-                return await self.text("research-section", before_last(prompt, block) if block else prompt)
+                draft = await self.text("research-section", before_last(prompt, block) if block else prompt)
+                return await self._checked(draft, tuple(source.get("title") for source in sources.values()))
 
             async def review(_item, draft, evidence):
                 part, findings, sources = evidence
@@ -1219,30 +1715,42 @@ class Engine:
         self.activity("근거를 맞춰 보는 중")
         store, sections_dir = self.store, self.store.sections
         outline = _read_json(sections_dir / "outline.json", {"title": "", "sections": []})
-        findings = self.findings()
-        ledger = store.ledger()
-        rounds = store.rounds()
-        contradictions = [line for r in rounds for line in r.get("contradictions") or []]
-        key = rr.key_findings(findings, ledger.sources, contradictions)
-        bodies = [(s["title"], (sections_dir / f"{n:02d}.md").read_text(encoding="utf-8"))
-                  for n, s in enumerate(outline["sections"], 1) if (sections_dir / f"{n:02d}.md").is_file()]
-        summary = (sections_dir / "summary.md").read_text(encoding="utf-8") if (sections_dir / "summary.md").is_file() else ""
         plan = store.plan()
+        ledger = store.ledger()
+        # The report numbers its sources in plan order (S1..Sn the same on every rerun of the same findings), not in
+        # the order the sub-questions happened to finish; the ledger keeps its own ids (see `display_ids`).
+        mapping = display_ids(ledger.sources, plan["questions"])
+        shown = lambda text: renumbered(text, mapping)
+        sources = {mapping[k]: {**v, "id": mapping[k]} for k, v in ledger.sources.items()}
+        findings = {qid: {**f, "findings": [{**i, "sources": [mapping.get(x, x) for x in i.get("sources") or []]}
+                                            for i in f.get("findings") or []]}
+                    for qid, f in self.findings().items()}
+        rounds = [{**r, "contradictions": [shown(c) for c in r.get("contradictions") or []]} for r in store.rounds()]
+        contradictions = [line for r in rounds for line in r.get("contradictions") or []]
+        key = rr.key_findings(findings, sources, contradictions)
+        bodies = [(s["title"], shown((sections_dir / f"{n:02d}.md").read_text(encoding="utf-8")))
+                  for n, s in enumerate(outline["sections"], 1) if (sections_dir / f"{n:02d}.md").is_file()]
+        summary = shown((sections_dir / "summary.md").read_text(encoding="utf-8")) if (sections_dir / "summary.md").is_file() else ""
         used = set()
         draft_text = summary + "".join(body for _, body in bodies)
         used |= {sid for m in rr.CITATION.finditer(draft_text) for sid in re.findall(r"S\d+", m[1])}
         used |= {sid for item in key for sid in item.get("sources") or []}
         used |= {sid for f in findings.values() for item in f.get("findings") or [] for sid in item.get("sources") or []}
-        listed = [s for s in ledger.listed() if s["id"] in used]
+        listed = [s for s in sorted(sources.values(), key=lambda s: int(s["id"][1:])) if s["id"] in used]
         kinds: dict[str, int] = {}
         for s in listed:
             kinds[s["kind"]] = kinds.get(s["kind"], 0) + 1
         gaps = list(dict.fromkeys(line for r in rounds for line in r.get("gaps") or []))
         failed = [q["text"][:80] for q in plan["questions"] if q["status"] == "failed"]
+        skipped = [q["text"][:80] for q in plan["questions"] if q["status"] == "skipped"]
+        (store.dir / WRITE_NOW_FILE).unlink(missing_ok=True)
+        shutil.rmtree(store.dir / "pages", ignore_errors=True)  # the pages its sub-questions shared: not kept
+        (store.dir / "slow.json").unlink(missing_ok=True)
         draft = rr.assemble(outline.get("title") or "", self.state["question"], summary, rr.findings_table(key), bodies,
-                            rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed],
+                            rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed]
+                            + [f"(조사하지 않음) {t}" for t in skipped],
                             rr.sources_table(listed), rr.stamp_now())
-        checked, counts = rr.verify(draft, ledger.sources)
+        checked, counts = rr.verify(draft, sources)
         method = rr.methods({"questions": len(plan["questions"]), "rounds": len(rounds), "sources": len(listed),
                              "kinds": kinds, "calls": self.state["calls"], "failed": failed,
                              "skipped_web": self.state["web"].get("skipped"), "unverified": counts["unverified"],
@@ -1250,12 +1758,18 @@ class Engine:
         report = checked.replace("{methods}", method, 1)
         if self.autopilot:
             report = report.rstrip("\n") + "\n\n" + self.closing(plan, listed, rounds, failed) + "\n"
+        # A resumed run may include prose from an older version. Preserve the ledger's own spelling.
+        guard = document_language.Guard(self.state["question"], tuple(s.get("title") for s in listed),
+                                        project=self.project, chat=self.state.get("chat"))
+        report = await asyncio.to_thread(guard.marked, report)
         _write(store.dir / "report.md", report)
         _write(store.dir / "check.json", json.dumps(counts, ensure_ascii=False, indent=1))
         self.state["check"] = counts
         entry = None
         self.state["seconds"] = round(self.state.get("seconds", 0.0) + time.monotonic() - self.clock, 1)
         self.clock = time.monotonic()  # the time the report took, as its entry says it
+        self.meter.finish()
+        self.state["perf"] = self.perf_summary(running=False)  # the entry's 시간 내역
         if self.on_done is not None and not self.state.get("entry"):
             entry = self.on_done(store, self.state, report)
         self.save(phase="done", status="done", entry=self.state.get("entry") or entry, last_activity="보고서를 마쳤습니다")
@@ -1271,6 +1785,59 @@ class Engine:
         decisions = [d["text"] for d in self.state.get("decisions") or []]
         return (ap.summary(done, list(self.state.get("assumptions") or []), open_)
                 + ("\n\n### 자동으로 정한 것\n" + "\n".join(f"- {line}" for line in decisions) if decisions else ""))
+
+
+def display_ids(sources: dict[str, dict], questions: list[dict]) -> dict[str, str]:
+    """{ledger id: report id}: sources numbered by the first sub-question (in plan order) that found them, then by
+    kind and address, so that the same findings always give the same S1..Sn whichever sub-question ended first."""
+    order = {q["id"]: n for n, q in enumerate(questions)}
+    ranked = sorted(sources.values(), key=lambda s: (min((order.get(q, 10 ** 6) for q in s.get("questions") or []),
+                                                         default=10 ** 6), str(s.get("key") or ""), int(s["id"][1:])))
+    return {s["id"]: f"S{n}" for n, s in enumerate(ranked, 1)}
+
+
+def renumbered(text: str, mapping: dict[str, str]) -> str:
+    """Every [S#] of `text` with the report's ids (an id the mapping does not know stays, and is marked by verify)."""
+    return rr.CITATION.sub(lambda m: "[" + re.sub(r"S\d+", lambda x: mapping.get(x[0], x[0]), m[1]) + "]", str(text))
+
+
+def previous_perf(project: Project, rid: str) -> dict | None:
+    """The 성능 of the last research of the project that finished (not `rid`): '지난 실행 대비 -35%'."""
+    best = None
+    for other in reversed(list_ids(project)):
+        if other == rid:
+            continue
+        state = Store(project, other).state()
+        if state.get("status") == "done" and isinstance(state.get("perf"), dict):
+            best = {"wall_ms": state["perf"].get("wall_ms")}
+            break
+    return best
+
+
+def live_line(state: dict, plan: list, view_running: bool) -> dict | None:
+    """'하위 질문 3/8 · 페이지 읽는 중 7/18 · 느린 사이트 건너뜀 2', the ETA and the last activity, while it runs."""
+    if not view_running:
+        return None
+    live = state.get("live") or {}
+    done = sum(1 for q in plan if q["status"] in ("done", "failed", "skipped"))
+    parts = [f"하위 질문 {done}/{len(plan)}"] if state.get("phase") in ("research", "review") else []
+    if live.get("tried"):
+        parts.append(f"페이지 {live.get('pages', 0)}/{live['tried']} 읽음")
+    if live.get("slow"):
+        parts.append(f"느린 사이트 건너뜀 {live['slow']}")
+    if state.get("write_now") and state.get("phase") in ("research", "review"):
+        parts.append("지금까지 모은 것으로 쓰러 가는 중")
+    eta, text = state.get("eta"), ""
+    if isinstance(eta, dict) and isinstance(eta.get("seconds"), int):
+        left = eta["seconds"] - (_seconds_since(eta.get("at")) or 0)
+        text = f"약 {max(1, math.ceil(left / 60))}분 남음" if left > 0 else "곧 끝남"
+    last = ""
+    if live.get("last"):
+        ago = _seconds_since(live["last"][0])
+        if ago is not None:
+            last = (f"{int(ago // 60)}분 전: " if ago >= 60 else f"{int(ago)}초 전: ") + str(live["last"][1])
+    return {"line": " · ".join(parts), "doing": state.get("last_activity") or "",
+            "eta_seconds": int(left) if text and left > 0 else None, "eta_text": text, "last": last}
 
 
 def first_chart(project: Project, rid: str) -> dict:
@@ -1436,6 +2003,10 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
             "max_calls": state.get("max_calls"), "estimate": state.get("estimate"),
             "depth": state.get("depth", "normal"), "max_rows": plan_rows(state),
             "workers": state.get("workers") if status == "running" else None,
+            "parallel": (state.get("workers") or {}).get("parallel") if status == "running" else None,
+            "live": live_line(state, questions, status == "running"),
+            "watch": state.get("watch") or [] if status == "running" else [],
+            "perf": state.get("perf"), "write_now": bool(state.get("write_now")),
             "clarify": {k: state["clarify"].get(k) for k in ("questions", "answers", "skipped")},
             "plan": {"approved": plan["approved"],
                      "questions": [{k: q.get(k) for k in ("id", "text", "scopes", "expect", "origin", "round", "status",
@@ -1451,6 +2022,11 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
 
 
 def ledger_view(project: Project, rid: str) -> list[dict]:
-    return [{k: s.get(k) for k in ("id", "title", "kind", "locator", "url", "path", "at", "questions")}
-            | {"snippet": rp.one_line((s.get("snippets") or [""])[0], 300)}
-            for s in Store(project, rid).must_exist().ledger().listed()]
+    """The sources with the ids the report uses (`display_ids`), in that order."""
+    store = Store(project, rid).must_exist()
+    ledger = store.ledger()
+    mapping = display_ids(ledger.sources, store.plan()["questions"])
+    out = [{k: s.get(k) for k in ("title", "kind", "locator", "url", "path", "at", "questions")}
+           | {"id": mapping[s["id"]], "snippet": rp.one_line((s.get("snippets") or [""])[0], 300)}
+           for s in ledger.sources.values()]
+    return sorted(out, key=lambda s: int(s["id"][1:]))

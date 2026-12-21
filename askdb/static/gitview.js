@@ -2,13 +2,13 @@
 //   logCard(app, item, key)   commits, each opening to its real diff
 //   codeCard(app, item, key)  a committed file, 500 lines at a time
 //   browser(app, names)       the 비교 view's "Git 기록 · 파일": source, version, file
-import { h, btn, callout, errorCallout, skeleton, copyText, fill, lineBlock } from "./ui.js";
+import { h, btn, callout, errorCallout, skeleton, copyText, fill, lineBlock, num as safeNum } from "./ui.js";
 import { langOf } from "./code.js";
 import * as diffView from "./diff.js";
 
 const url = (app, source, what, query) =>
   `${app.base()}/sources/${encodeURIComponent(source)}/git/${what}?${new URLSearchParams(query)}`;
-const num = (n) => Number(n).toLocaleString("ko-KR");
+const num = (n) => safeNum(Number(n));
 
 export function logCard(app, item, key) {
   const box = h("div", { class: "card show-card git-log" });

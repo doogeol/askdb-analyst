@@ -44,7 +44,7 @@ export function fnv(text) {
 // code:<fnv> diagram:<fnv>.
 export function objectKey(obj) {
   switch (obj.kind) {
-    case "mdtable": case "svg": case "html": case "image": return `${obj.kind}:${obj.n}`;
+    case "mdtable": case "svg": case "html": case "image": case "figure": return `${obj.kind}:${obj.n}`;
     case "code": case "diagram": return `${obj.kind}:${fnv(obj.text)}`;
     default: return obj.kind;
   }
@@ -57,10 +57,10 @@ import { viewsOf, pinnable } from "./dashpick.js";
 const LABEL = {
   table: "표를 대시보드에 고정", mdtable: "표를 대시보드에 고정", chart: "차트를 대시보드에 고정", number: "숫자를 대시보드에 고정",
   diagram: "다이어그램을 대시보드에 고정", code: "코드를 대시보드에 고정", svg: "그림을 대시보드에 고정", image: "그림을 대시보드에 고정",
-  html: "웹 앱을 대시보드에 고정", answer: "답 전체를 대시보드에 고정",
+  html: "웹 앱을 대시보드에 고정", answer: "답 전체를 대시보드에 고정", figure: "그림을 대시보드에 고정",
 };
 const NOUN = { table: "표", mdtable: "표", chart: "차트", number: "숫자", diagram: "다이어그램", code: "코드", svg: "그림", image: "그림",
-  html: "웹 앱", answer: "답 전체" };
+  html: "웹 앱", answer: "답 전체", figure: "그림" };
 const SQL_KINDS = ["table", "chart", "number"];
 const MAX_OBJECTS = 24;
 const FRESH = 20000;  // ms a list of pins is trusted

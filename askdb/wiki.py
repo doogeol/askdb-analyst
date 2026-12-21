@@ -2,7 +2,8 @@
 
 The model never writes a file. Its words arrive here as data, are cleaned and redacted, and askdb
 writes the pages itself, under names it builds. A page askdb may rewrite is one marked block that
-is byte for byte what askdb wrote last, in a page that is still `draft`; everything else is a
+is byte for byte what askdb wrote last, in a page that is still `draft` (or, with 바로 확정 on, a confirmed
+page whose whole body is still what askdb wrote: `wiki_confirm.as_written`); everything else is a
 person's. The wiki is not committed (`wiki/.gitignore` = `*`, design v07 D11).
 
 Where design v07 / the reviewer differ from the older design: the scope chosen for a build is kept
@@ -31,7 +32,8 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import keywords, md, osdep, wiki_limits
+from . import keywords, md, mindmap, osdep, wiki_limits
+from . import statlog
 from .config import Project
 from .db import LOCKED
 from .ingest import Loader, redact
@@ -172,6 +174,38 @@ def folder_for(project: Project, kind: str) -> Path:
     return parent
 
 
+PAGE_EXTS = (".md", ".mdx")   # a page is a file with one of these; `.mdx` is never run (docs/design-mdx.md D1)
+
+
+def page_ext(name: str) -> str | None:
+    """".md" or ".mdx" for the name of a page file (not hidden), else None."""
+    if name.startswith("."):
+        return None
+    return next((ext for ext in PAGE_EXTS if name.endswith(ext) and len(name) > len(ext)), None)
+
+
+def stem(rel: str) -> str:
+    """The file name of `rel` without its page extension."""
+    last = rel.rsplit("/", 1)[-1]
+    ext = page_ext(last)
+    return last[:-len(ext)] if ext else last
+
+
+def page_type(rel: str) -> str:
+    return "mdx" if rel.endswith(".mdx") else "md"
+
+
+def reading_body(page) -> tuple[str, list]:
+    """(the Markdown a reader takes from the page, the notes of lowering): the held body of an `.md`,
+    the lowered one of an `.mdx` (the server never draws JSX, it lowers it: design D5)."""
+    held = held_body(page)
+    if page_type(page.rel) != "mdx":
+        return held, []
+    from . import mdx
+    done = mdx.lower(mdx.parse(held))
+    return done["markdown"], done["notes"]
+
+
 def safe_target(project: Project, kind: str, name: str) -> Path:
     """Where a page may be written: the folder comes from the kind, `name` from `file_name`."""
     if name != "index" and (name != file_name(name) or Path(name).name != name):
@@ -267,7 +301,7 @@ class Page:
 
     @property
     def name(self) -> str:
-        return self.rel.rsplit("/", 1)[-1][:-3]
+        return stem(self.rel)
 
     @property
     def kind(self) -> str:
@@ -398,7 +432,8 @@ def whole(page: Page) -> Page:
 
 def _pages_in(folder: Path, prefix: str) -> list[tuple[str, Path]]:
     return [(f"{prefix}{nfc(p.name)}", p) for p in sorted(folder.iterdir())
-            if p.name.endswith(".md") and not p.name.startswith(".") and real_file(p)]
+            if page_ext(p.name) and not (page_ext(p.name) == ".mdx" and prefix[:-1] in FOLDERS.values())
+            and real_file(p)]
 
 
 def _people(folder: Path, prefix: str, level: int):
@@ -540,12 +575,14 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
     block(link) -> str}; `link((kind, title_key))` gives a markdown link or None. `complete`: every
     part in scope was read, so a page no note leads to really lost its source. `unread` holds
     (source, path) of documents with parts not read: their pages are not rewritten."""
+    from . import wiki_confirm   # it builds on this module
     today = today or dt.date.today().isoformat()
+    auto = wiki_confirm.auto_on()
     counts = {"new": 0, "updated": 0, "unchanged": 0, "waiting": 0, "removed": 0}
     with lock(project):
         existing = pages(project)
         known, pending = identities(existing), load_pending(project)
-        taken = {folder: {nfc(p.name).casefold() for p in existing if p.folder == folder}
+        taken = {folder: {stem(p.rel).casefold() for p in existing if p.folder == folder}
                  for folder in FOLDERS.values()}
         total, matched, planned = len(existing), set(), []
         for spec in specs:
@@ -558,7 +595,8 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
                     continue
                 folder, base = FOLDERS[spec["kind"]], file_name(spec["title"])
                 name, number = base, 2
-                while name.casefold() in taken[folder] or os.path.lexists(project.wiki / folder / f"{name}.md"):
+                while name.casefold() in taken[folder] or any(
+                        os.path.lexists(project.wiki / folder / f"{name}{ext}") for ext in PAGE_EXTS):
                     name, number = f"{base}-{number}", number + 1
                 taken[folder].add(name.casefold())
                 total += 1
@@ -579,12 +617,14 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
                 return f"[{label(found[0])}]({target_of(origin, found[1])})" if found else None
 
             block = spec["block"](link)
-            meta = {"title": spec["title"], "kind": spec["kind"], "status": "draft", "aliases": [],
-                    "updated": today, "body": spec["body"], "built_from": spec["key"],
+            # A new page is confirmed at once when the person chose so (wiki_confirm); a page that exists keeps its status.
+            meta = {"title": spec["title"], "kind": spec["kind"], "status": "reviewed" if auto else "draft",
+                    "aliases": [], "updated": today, "body": spec["body"], "built_from": spec["key"],
                     "auto_sha": block_sha(block), "sources": spec["sources"]}
             if page is None:
-                safe_target(project, spec["kind"], rel.rsplit("/", 1)[-1][:-3])
-                write_file(project.wiki / rel, new_page_text(meta, block))
+                safe_target(project, spec["kind"], stem(rel))
+                write_file(project.wiki / rel, wiki_confirm.stamped(new_page_text(meta, block)))
+                statlog.emit(project, "wiki.new", name=rel, a="auto")
                 counts["new"] += 1
                 continue
             if page.status == "rejected":
@@ -592,13 +632,15 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
             held = {(item["source"], item["path"]) for item in page.sources}
             if spec["tentative"] or (page.kind != "source" and held & unread):  # not read far enough
                 counts["unchanged"] += 1
-            elif page.owned and page.status == "draft":
+            elif page.owned and (page.status == "draft" or auto and wiki_confirm.as_written(page)):
                 pending.pop(rel, None)
                 if block_sha(block) == block_sha(page.block):
                     counts["unchanged"] += 1
                     continue
                 meta.pop("aliases")
-                write_file(page.path, rewrite(page, {**page.meta, **meta}, block))
+                meta["status"] = page.status
+                write_file(page.path, wiki_confirm.stamped(rewrite(page, {**page.meta, **meta}, block), page))
+                statlog.emit(project, "wiki.save", name=rel, a="auto")
                 counts["updated"] += 1
             elif (not page.big and page.meta.get("built_from") != spec["key"]
                   and (page.block is None or block_sha(block) != block_sha(page.block))):  # something to offer
@@ -711,13 +753,16 @@ def load(con, project: Project, first_chunk_id: int, held: dict | None = None) -
                 count += 1
                 after = "" if page.after.replace("\r\n", "\n").strip() == MEMO.strip() else page.after
                 text = page.before + (page.block or "") + after
+                if page_type(page.rel) == "mdx":   # the words of the page, not its tags (design Q1)
+                    from . import mdx
+                    text = mdx.to_md(text)["markdown"]
                 raw, attached = indexed(project, page)
                 before = held.pop(page.rel, None)
                 if before != sha(raw):
                     if before is not None:
                         drop(page.rel)
                     # the words alone: a keyword marker {{k:…}} is never searched or embedded
-                    loader.store_document(SOURCE, page.rel, ".md", raw, md.unmarked(text) + attached)
+                    loader.store_document(SOURCE, page.rel, ".md", raw, mindmap.unindexed(md.unmarked(text)) + attached)
                 con.execute("INSERT INTO agents.wiki_pages VALUES (?,?,?,?,?,?,?)", [
                     page.rel, redact(page.title)[0], page.kind,
                     "reviewed" if page.status == "reviewed" else "draft", page.origin,
@@ -836,15 +881,17 @@ def find(project: Project, folder: str, name: str | None = None) -> Page:
     never joined into a path."""
     if name is None:
         rel = nfc(folder)
-        rel = rel if rel.endswith(".md") else rel + ".md"
         rel = "index.md" if rel in ("index.md", "index/index.md") else rel
     else:
-        name = nfc(name).removesuffix(".md")  # the screen sends the file name, the CLI may not
-        rel = "index.md" if (folder, name) == ("index", "index") else f"{folder}/{name}.md"
-    for found, path in _listing(project.wiki):
-        if found == rel:
-            with contextlib.suppress(OSError):
-                return read_page(rel, path)
+        name = nfc(name)  # the screen sends the file name, the CLI may not
+        rel = "index.md" if (folder, name) == ("index", "index") else f"{folder}/{name}"
+    wanted = [rel] if page_ext(rel.rsplit("/", 1)[-1]) else [rel + ext for ext in PAGE_EXTS]
+    wanted = ["index.md" if want == "index/index.md" else want for want in wanted]
+    for want in wanted:   # an address without an extension means `.md`, then `.mdx`
+        for found, path in _listing(project.wiki):
+            if found == want:
+                with contextlib.suppress(OSError):
+                    return read_page(want, path)
     raise NotFound("문서를 찾을 수 없습니다.")
 
 
@@ -857,13 +904,16 @@ def summary(page: Page, pending: dict, cycle: int = 0) -> dict:
     due = wiki_due.due(page, cycle)
     return {"owner": redact(page.owner)[0], "review_days": page.review_days, "checked": page.checked,
             "due": due.isoformat() if due else None,
-            "path": page.rel, "title": page.title, "kind": page.kind, "status": page.status,
+            "path": page.rel, "type": page_type(page.rel), "title": page.title, "kind": page.kind, "status": page.status,
             "origin": page.origin, "stale": is_stale(page, pending),
             "body": page.meta.get("body") if page.meta.get("body") in ("composed", "listed") else None,
             "updated": page.updated, "sources": len(page.sources),
             "folder": "" if page.rel == "index.md" else page.folder, "aliases": page.aliases,
             "tags": page.tags, "built": bool(page.meta.get("built_from")), "changed": float(page.mtime),
-            "html": bool(HTML_EMBED.search(page.raw)), "bytes": page.size or len(page.raw)}
+            # written by a model (wiki_confirm.is_ai_draft): what 초안 모두 확정 counts
+            "ai": page.owned or page.meta.get("origin") == "ai" or bool(page.meta.get("ai_created")),
+            "html": bool(HTML_EMBED.search(page.raw)), "mindmap": mindmap.has_map(page.raw),
+            "bytes": page.size or len(page.raw)}
 
 
 def detail(project: Project, folder: str, name: str | None = None) -> dict:
@@ -1136,6 +1186,7 @@ def save_page(project: Project, folder: str, given: str | None, text, *, name: s
         write_file(page.path, written)
         with contextlib.suppress(OSError):
             wiki_assets.page_saved(project, page.rel, page.raw, written.encode("utf-8", "replace"))
+        statlog.emit(project, "wiki.save", name=page.rel, a="job" if ai else "me", w=why)
         after = parse_page(page.rel, page.path, written.encode("utf-8", "replace"))
         listed = (not page.meta or (page.title, page.kind, page.status, page.origin)
                   != (after.title, after.kind, after.status, after.origin))
@@ -1200,4 +1251,6 @@ def act(project: Project, folder: str, name: str | None, action: str, given: str
             pending.pop(page.rel, None)
             write_json(pending_path(project), pending)
         write_index(project)
+        kind = "wiki.check" if action == "check" else "wiki.save" if action in ("props", "edit") else "wiki.status"
+        statlog.emit(project, kind, name=page.rel, w=action)
         return sha(written)

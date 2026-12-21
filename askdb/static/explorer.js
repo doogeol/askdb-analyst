@@ -9,6 +9,9 @@ import * as keywords from "./keywords.js";
 import * as ao from "./autoorg.js";
 import * as bz from "./busy.js";
 import * as busymodel from "./busymodel.js";
+import { createFrom as createMindmap } from "./mindmapjobs.js";
+import { createSelection, macToggle, topmost } from "./selection.js";
+import { chunks, tally } from "./treestore.js";
 
 const TYPE = "application/x-askdb-node";
 const MAX_DEPTH = 6;  // folders inside folders
@@ -21,7 +24,6 @@ let app = null;
 let el = null;  // the one explorer element and its parts
 let fold = null;  // treefold.js: what is closed, the chevrons, the bar and the fold keys of the tree
 const rows = new Map();  // "p-<id>" (pinned) and "t-<id>" (tree) -> row element
-const holes = new Map();  // folder id -> the "empty" line of an open folder without anything in it
 const SORTS = [["recent", "최근 순"], ["name", "이름 순"], ["manual", "수동"]];
 
 const ui = {
@@ -29,8 +31,7 @@ const ui = {
   busy: new Map(),  // folder id -> {running, waiting, failed} below it, for this drawing
   marks: new Map(),  // conversation id -> its mark (busymodel.js), for this drawing
   sort: {},  // folder id ("" for the top) -> "name" | "manual"; "recent" is not written
-  sel: new Set(),  // ids picked for a bulk action
-  anchor: null,  // where a shift-click or shift-arrow range starts
+  sel: createSelection(),  // ids picked for a bulk action, and the anchor a shift-click or shift-arrow range starts from
   selecting: false,  // taps pick instead of open (the phone's 선택, and after a long press)
   clip: new Set(),  // ids cut with Ctrl+X, waiting for Ctrl+V
   show: null,  // while the search box has text: { show, hit } ids of the rows that stay
@@ -77,7 +78,8 @@ const newest = (a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.upd
 const byName = (a, b) => names.compare(a.title, b.title) || (a.id < b.id ? -1 : 1);
 
 function model() {
-  const nodes = app.state.chats?.nodes || [];
+  // What is being deleted here is out at once (app.js puts it back if the delete fails).
+  const nodes = (app.state.chats?.nodes || []).filter((n) => !app.hidden?.(n.id));
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const kids = new Map();
   for (const node of nodes) {
@@ -309,36 +311,66 @@ function exportChat(id) {
   link.remove();
 }
 
+const MAX_DELETE = 500;  // ids in one request (web_chats_tree.bulk_delete)
+
+// One confirmation with the counts and what will not be deleted (a conversation that is answering, or a folder
+// that holds one); then one action on the server per 500, whose per-item results are told.
 async function remove(ids) {
   const m = model();
-  ids = ids.filter((id) => m.byId.has(id));
+  const above = (id) => (m.byId.has(m.byId.get(id)?.parent) ? m.byId.get(id).parent : null);
+  ids = topmost(ids.filter((id) => m.byId.has(id)), above);  // what is in a chosen folder goes with it
   if (!ids.length) return;
   const base = app.base();
-  const all = new Set(ids.flatMap((id) => subtree(m, id)));
+  const busyIn = (id) => subtree(m, id).some((x) => m.byId.get(x)?.type === "chat" && app.busyChat(x));
+  const blocked = ids.filter(busyIn);
+  const going = ids.filter((id) => !blocked.includes(id));
+  if (!going.length) {
+    toast(blocked.length > 1 ? "답변 중인 대화가 있어 삭제하지 않았습니다." : "답변 중인 대화는 삭제할 수 없습니다. 먼저 중지하세요.");
+    return;
+  }
+  const all = new Set(going.flatMap((id) => subtree(m, id)));
   const folders = [...all].filter((id) => m.byId.get(id).type === "folder").length;
   const chats = all.size - folders;
-  const node = m.byId.get(ids[0]);
+  const node = m.byId.get(going[0]);
   const folder = node.type === "folder";
+  const listed = (list) => list.slice(0, 3).map((id) => `‘${title(m.byId.get(id))}’`).join(", ") + (list.length > 3 ? ` 외 ${list.length - 3}개` : "");
+  const held = blocked.length ? ` 답변 중인 대화가 있는 ${listed(blocked)}는 지우지 않습니다.` : "";
   const hint = " 지운 직후에는 ‘복구’ 단추로 되살릴 수 있습니다.";
   const yes = await confirmDialog({
-    title: ids.length > 1 ? "선택한 항목 삭제" : folder ? "폴더 삭제" : "대화 삭제",
-    text: ids.length > 1 ? `선택한 ${ids.length}개를 삭제할까요? 대화 ${chats}개${folders ? `와 폴더 ${folders}개` : ""}가 지워집니다.${hint}`
-      : folder ? `‘${title(node)}’ 폴더와 안의 대화 ${chatsUnder(m, ids[0])}개를 삭제할까요?${hint}`
-        : `‘${title(node)}’ 대화를 삭제할까요? 질문 ${node.count || 0}개가 지워집니다.${hint}`,
+    title: going.length > 1 ? "선택한 항목 삭제" : folder ? "폴더 삭제" : "대화 삭제",
+    text: going.length > 1 ? `선택한 ${going.length}개를 삭제할까요? 대화 ${chats}개${folders ? `와 폴더 ${folders}개` : ""}가 지워집니다.${held}${hint}`
+      : folder ? `‘${title(node)}’ 폴더와 안의 대화 ${chatsUnder(m, going[0])}개를 삭제할까요?${held}${hint}`
+        : `‘${title(node)}’ 대화를 삭제할까요? 질문 ${node.count || 0}개가 지워집니다.${held}${hint}`,
     ok: "삭제", danger: true,
   });
   if (!yes) return;
   // The row that gets the keyboard afterwards.
   const shown = visibleRows();
-  const at = shown.findIndex((row) => row.dataset.id === ids[0]);
+  const at = shown.findIndex((row) => row.dataset.id === going[0]);
   const stays = (row) => !all.has(row.dataset.id);
   const next = at < 0 ? null : shown.slice(at + 1).find(stays) || shown.slice(0, at).reverse().find(stays);
-  const result = await attempt(() => change("/bulk-delete", "POST", { ids }, base));
-  if (!result) return;
-  ui.sel = new Set([...ui.sel].filter((id) => !all.has(id)));
+  const result = { removed: [], failed: [] };
+  let failure = null;
+  try {
+    await app.mutateChats(async () => {
+      for (const part of chunks(going, MAX_DELETE)) {
+        const done = await app.api(`${base}/chats/bulk-delete`, "POST", { ids: part });
+        result.removed.push(...(done.removed || []));
+        result.failed.push(...(done.failed || []));
+      }
+    }, { removing: [...all] });
+  } catch (error) {
+    failure = error;
+  }
+  ui.sel.prune((id) => model().byId.has(id));
   paint();
   if (next?.isConnected) next.focus();
-  toast(`${result.removed.length}개를 삭제했습니다.`, { ms: 9000, action: { label: "복구", onclick: () => attempt(() => change("/restore", "POST", { ids: result.removed }, base)) } });
+  if (failure && !result.removed.length) { toast(failure.message || String(failure)); return; }
+  const count = tally(result, going.length);
+  const said = failure ? `일부만 삭제했습니다. ${failure.message || failure}`
+    : `${count.done ? `${count.done}개를 삭제했습니다.` : ""}${count.failed ? ` ${count.failed}개는 지우지 못했습니다: ${count.reasons[0]}` : ""}`.trim();
+  const removed = result.removed;
+  toast(said, removed.length ? { ms: 9000, action: { label: "복구", onclick: () => attempt(() => change("/restore", "POST", { ids: removed }, base)) } } : { ms: 7000 });
 }
 
 function moveDialog(ids) {
@@ -413,7 +445,7 @@ function nodeItems(m, node, key) {
     { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => cut([id]) },
     manual && { label: "위로 옮기기", icon: "up", hint: "Alt+↑", onSelect: () => nudge([id], -1) },
     manual && { label: "아래로 옮기기", icon: "down", hint: "Alt+↓", onSelect: () => nudge([id], 1) },
-    { label: "여러 개 선택", icon: "list-check", onSelect: () => { ui.selecting = true; select([id], id); } },
+    { label: "여러 개 선택", icon: "list-check", onSelect: () => { ui.selecting = true; ui.sel.set([id], id); paint(); } },
   ];
   const erase = { label: "삭제", icon: "trash", hint: "Del", danger: true, onSelect: () => remove([id]) };
   if (node.type === "folder") {
@@ -435,6 +467,7 @@ function nodeItems(m, node, key) {
     move, ...common,
     ...ao.itemItems("chats", [id]),
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, id) },
+    { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => createMindmap(app, { type: "chat", cid: id }, { what: `대화 '${title(node)}'`, title: title(node) }) },
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },
     app.hasExcel() && { label: "엑셀로 내보내기", icon: "export", onSelect: () => downloadFrom(app.excelUrl(id), "askdb.xlsx") },
     "sep", erase,
@@ -496,8 +529,8 @@ function visibleSet(m) {
 function paintBar(m) {
   const n = ui.sel.size;
   el.bar.hidden = !n && !ui.selecting;
-  el.barCount.textContent = n ? `${n}개 선택` : "고를 항목을 누르세요";
-  const chats = [...ui.sel].map((id) => m.byId.get(id)).filter((x) => x?.type === "chat");
+  el.barCount.textContent = n ? `${n}개 선택됨` : "고를 항목을 누르세요";
+  const chats = ui.sel.list().map((id) => m.byId.get(id)).filter((x) => x?.type === "chat");
   const all = chats.length > 0 && chats.every((x) => x.pinned);
   for (const button of el.bar.querySelectorAll("[data-bulk]")) button.disabled = !n;
   el.barPin.disabled = !chats.length;
@@ -632,9 +665,9 @@ function updateRow(m, key, node, level, position, size) {
   let kindWord = folder ? "폴더" : pinnedRow ? "고정됨 대화" : "대화";  // the kind is said, never only coloured (treekinds.css)
   if (node.note && kindWord === "대화") kindWord = "노트 대화";
   set(row, "data-kind", folder ? "folder" : pinnedRow ? "pinned" : "chat");
-  set(row, "aria-label", [`${kindWord} ${name}`, folder && `대화 ${count}개`, status].filter(Boolean).join(", "));
+  const rowName = `${kindWord} ${name}`;
+  set(row, "aria-label", [folder ? `${rowName} ${count}개 대화` : rowName, status].filter(Boolean).join(", "));
   set(row, "draggable", fine && !editing ? "true" : null);  // not on a touch screen: it scrolls and long-presses
-  row.style.paddingInlineStart = `${4 + (level - 1) * 16}px`;
   row.style.setProperty("--ex-depth", String(level - 1));
   row.classList.toggle("is-folder", folder);
   row.classList.toggle("is-new", unread && !failed && !stopped);
@@ -652,7 +685,19 @@ function updateRow(m, key, node, level, position, size) {
     else label.replaceChildren(...mark(name.slice(0, at), name.slice(at, at + marked.length), name.slice(at + marked.length)));
   }
   set(label, "title", name);
+  // Keep the empty folder's action inside its tree item. The folder itself is still a drop target.
   const counter = row.parts.counter;
+  if (folder && !row.parts.start) {
+    row.parts.start = iconButton("plus", "이 폴더에 새 대화", (e) => {
+      e.stopPropagation();
+      app.newChat(node.id);
+    }, { cls: "small ex-hole" });
+    counter.after(row.parts.start);
+  }
+  if (row.parts.start) {
+    row.parts.start.hidden = !folder || !open_ || !!ui.show || !!m.children(node.id).length || !!editing || ui.selecting;
+    set(row.parts.start, "aria-label", `${name} 폴더에 새 대화`);
+  }
   counter.hidden = !folder;
   if (folder && counter.textContent !== String(count)) counter.textContent = String(count);
   label.hidden = !!editing;
@@ -699,19 +744,6 @@ function rove(box, tree) {
   for (const row of list) set(row, "tabindex", row === stop ? "0" : "-1");
 }
 
-// The line of an open folder with nothing in it: a place to drop, and a way to start.
-function hole(folder, level) {
-  let line = holes.get(folder);
-  if (!line) {
-    line = h("div", { class: "ex-hole", role: "none", "data-folder": folder },
-      h("span", null, "비어 있음"),
-      h("button", { type: "button", class: "ex-holebtn", tabindex: "-1", onclick: () => app.newChat(folder) }, "새 대화"));
-    holes.set(folder, line);
-  }
-  line.style.paddingInlineStart = `${4 + level * 16 + 20}px`;
-  return line;
-}
-
 function paintTree(m) {
   fine = FINE.matches;
   // What is working, waiting or failed under each folder: counted once for the whole drawing.
@@ -724,17 +756,12 @@ function paintTree(m) {
   const pinned = m.nodes.filter((n) => n.type === "chat" && n.pinned && kept(n)).sort(newest);
   const pins = pinned.map((n, i) => updateRow(m, `p-${n.id}`, n, 1, i + 1, pinned.length));
   const tree = [];
-  const used = new Set();
   const walk = (parent, level) => {
     const list = m.children(parent).filter(kept);
     list.forEach((node, i) => {
       tree.push(updateRow(m, `t-${node.id}`, node, level, i + 1, list.length));
       if (node.type !== "folder" || !isOpen(node.id)) return;
       walk(node.id, level + 1);
-      if (!ui.show && !m.children(node.id).length) {
-        used.add(node.id);
-        tree.push(hole(node.id, level));
-      }
     });
   };
   walk(null, 1);
@@ -746,7 +773,6 @@ function paintTree(m) {
   rove(el.tree, "t");
   const shown = new Set([...pins, ...tree]);
   for (const [key, row] of rows) if (!shown.has(row)) rows.delete(key);
-  for (const id of [...holes.keys()]) if (!used.has(id)) holes.delete(id);
   el.nomatch.hidden = !ui.show || tree.length > 0 || pins.length > 0;
 }
 
@@ -760,10 +786,9 @@ function newProject() {
   const sorts = app.state.id ? app.pref("sort") : {};
   ui.sort = Object.fromEntries(Object.entries(sorts).filter(([, mode]) => mode === "name" || mode === "manual"));
   Object.assign(ui, { renaming: null, revealed: null, drag: null, dragIds: [], focus: { p: null, t: null }, searchOpen: false,
-    sel: new Set(), anchor: null, selecting: false, clip: new Set(), show: null });
+    sel: createSelection(), selecting: false, clip: new Set(), show: null });
   ui.titles.clear();
   rows.clear();
-  holes.clear();
   el.pins.replaceChildren();
   el.tree.replaceChildren();
 }
@@ -837,32 +862,31 @@ export function paint() {
 
 // --- selection ----------------------------------------------------------------------------------
 
-const picked = () => [...ui.sel].filter((id) => model().byId.has(id));
+const picked = () => ui.sel.list().filter((id) => model().byId.has(id));
 const targetsOf = (id) => (ui.sel.has(id) ? picked() : [id]);
-
-function select(ids, anchor = ui.anchor) {
-  ui.sel = new Set(ids);
-  ui.anchor = anchor;
-  paint();
-}
+// The rows of the box `row` is in (the 고정 list or the tree), as shown: a range never takes what is not seen.
+const orderOf = (row) => [...row.parentNode.children].filter((r) => r.classList.contains("ex-row")).map((r) => r.dataset.id);
 
 function endSelecting() {
   ui.selecting = false;
-  select([], null);
+  ui.sel.clear();
+  paint();
 }
 
-function toggleSel(id) {
-  const next = new Set(ui.sel);
-  if (!next.delete(id)) next.add(id);
-  select(next, id);
+// Ctrl/Cmd+click: the first one keeps the row that was open or focused (the anchor) when it is in the same box.
+// Without an anchor yet (nothing clicked since the page opened), the open conversation is where it starts.
+const startOf = () => ui.sel.anchor ?? app.state.cid ?? null;
+
+function toggleSel(row) {
+  const base = !ui.sel.size && orderOf(row).includes(startOf()) ? startOf() : null;
+  ui.sel.toggle(row.dataset.id, base);
+  paint();
 }
 
-function range(row) {
-  const list = [...row.parentNode.children].filter((r) => r.classList.contains("ex-row"));
-  const from = list.findIndex((r) => r.dataset.id === ui.anchor);
-  const to = list.indexOf(row);
-  if (from < 0) select([row.dataset.id], row.dataset.id);
-  else select(list.slice(Math.min(from, to), Math.max(from, to) + 1).map((r) => r.dataset.id));
+function range(row, add = false) {
+  if (ui.sel.anchor === null && !ui.sel.size) ui.sel.place(startOf());
+  ui.sel.range(row.dataset.id, orderOf(row), { add });
+  paint();
 }
 
 async function pinPicked() {
@@ -885,12 +909,13 @@ function onTreeKey(e) {
   const id = row.dataset.id;
   const folder = row.classList.contains("is-folder");
   const expanded = row.getAttribute("aria-expanded") === "true";
-  const go = (target) => target?.focus();
+  // A move of the keyboard: with nothing chosen, the row it reaches is where a Shift range starts.
+  const go = (target) => { if (target && !ui.sel.size) ui.sel.place(target.dataset.id); target?.focus(); };
   const up = e.key === "ArrowUp", down = e.key === "ArrowDown";
 
   if (e.altKey && !mod && (up || down)) nudge(targetsOf(id), up ? -1 : 1);
   else if (e.altKey) return;
-  else if (mod && e.code === "KeyA") select(list.filter((r) => r.parentNode === row.parentNode).map((r) => r.dataset.id), id);
+  else if (mod && e.code === "KeyA") { ui.sel.all(orderOf(row)); paint(); }
   else if (mod && e.code === "KeyX") cut(targetsOf(id));
   else if (mod && e.code === "KeyV") {
     if (!ui.clip.size) return;
@@ -904,9 +929,9 @@ function onTreeKey(e) {
   else if (e.shiftKey && (up || down)) {
     const to = list[i + (up ? -1 : 1)];
     if (!to) return go(null);
-    if (!ui.sel.size || !ui.anchor) ui.anchor = id;
+    if (!ui.sel.size || !ui.sel.anchor) ui.sel.place(id);
+    range(to);  // before the focus moves: a focus with nothing chosen would move the anchor
     to.focus();
-    range(to);
   } else if (down) go(list[i + 1]);
   else if (up) go(list[i - 1]);
   else if (e.key === "Home") go(list[0]);
@@ -921,7 +946,7 @@ function onTreeKey(e) {
       go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
     }
   } else if (e.key === "Enter" || e.key === " ") {
-    if (ui.selecting) toggleSel(id);
+    if (ui.selecting) toggleSel(row);
     else if (folder) setExpanded(id, !expanded);
     else app.openChat(id);
   } else if (e.key === "Escape" && (ui.sel.size || ui.clip.size || ui.selecting)) {
@@ -942,9 +967,9 @@ function onClick(e) {
   if (more) { rowMenu(row, more); return; }
   row.focus({ preventScroll: true });  // Safari does not focus on click by itself
   const id = row.dataset.id;
-  if (e.shiftKey) { range(row); return; }
-  if (e.ctrlKey || e.metaKey || (ui.selecting && !e.target.closest(".ex-chev"))) { toggleSel(id); return; }
-  if (ui.sel.size && !ui.selecting) select([], null);
+  if (e.shiftKey) { range(row, e.ctrlKey || e.metaKey); return; }
+  if (e.ctrlKey || e.metaKey || (ui.selecting && !e.target.closest(".ex-chev"))) { toggleSel(row); return; }
+  if (!ui.selecting) { ui.sel.place(id); paint(); }  // a later Shift+click starts here
   if (row.classList.contains("is-folder")) fold.toggle(id);
   else app.openChat(id);
 }
@@ -954,6 +979,7 @@ function onContextMenu(e) {
   if (ui.touch) { e.preventDefault(); return; }  // a long press is ours (below)
   const row = e.target.closest(".ex-row");
   e.preventDefault();
+  if (row && macToggle(e)) { row.focus({ preventScroll: true }); toggleSel(row); return; }  // a Mac's Ctrl+click
   // A menu key (not a pointer) gives no position: open at the row.
   const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : undefined;
   if (row) {
@@ -998,8 +1024,6 @@ function dropPlace(e) {
   const m = model();
   const dragged = ui.dragIds.map((id) => m.byId.get(id)).filter(Boolean);
   const folders = dragged.filter((n) => n.type === "folder").length;
-  const hole = under.closest(".ex-hole");
-  if (hole) return { parent: hole.dataset.folder, mark: [hole, "ex-drop"] };
   const row = under.closest(".ex-row");
   if (!row) return { parent: null, mark: [el.tree, "ex-drop"] };
   const node = m.byId.get(row.dataset.id);
@@ -1106,16 +1130,13 @@ function build() {
   ]));
   parts.tools.setAttribute("aria-haspopup", "menu");
   parts.search = action("search", "대화 검색", () => toggleSearch());
+  // The tree read again by hand (a change elsewhere that this window has not heard of).
+  parts.reload = action("sync", "목록 새로 고치기", () => app.loadChats().then(() => paint(), (error) => toast(error.message || String(error))));
   parts.search.setAttribute("aria-expanded", "false");
   const head = h("div", { class: "ex-head" },
-    h("h2", { class: "ex-cap" }, "대화"),
-    h("div", { class: "ex-acts" },
-      parts.search,
-      action("edit", "새 대화", () => app.newChat(null)),
-      action("folder-plus", "새 폴더", () => newFolder(null)),
-      parts.ai,
-      parts.select,
-      parts.tools));
+    h("h2", { class: "sr" }, "대화"),
+    btn("새 대화", () => app.newChat(null), { glyph: "plus", kind: "ex-new", attrs: { "data-key": "ex-new" } }),
+    action("folder-plus", "새 폴더", () => newFolder(null)), parts.search, parts.reload);
 
   parts.input = h("input", { type: "text", class: "ex-input", name: "ex-search", placeholder: "대화 검색", "aria-label": "대화 검색",
     maxlength: "100", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
@@ -1176,8 +1197,8 @@ function build() {
     legacyOpen: () => app.pref("expanded"), typeahead: true, rowToggles: () => true, onChange: () => paint(),
   });
   parts.results = h("div", { class: "ex-results", hidden: true });
-  parts.empty = h("div", { class: "ex-empty", hidden: true }, h("p", null, "아직 대화가 없습니다"),
-    btn("새 대화", () => app.newChat(null), { kind: "primary small", glyph: "plus", attrs: { "data-key": "ex-first" } }));
+  parts.empty = h("div", { class: "ex-empty", hidden: true }, icon("chat"),
+    h("p", null, "질문을 보내면 이곳에 대화가 저장됩니다."));
   parts.loading = h("div", { class: "ex-loading", hidden: true });
   parts.status = h("p", { class: "sr", role: "status" });
   parts.scroll = h("div", { class: "ex-scroll", tabindex: "-1" }, parts.loading, parts.trees, parts.results, parts.empty);
@@ -1185,7 +1206,10 @@ function build() {
     empty: () => !model().nodes.some((n) => n.type === "folder"), legacy: { label: "AI로 정리하기 (직접 고르기)", run: () => openOrganize(app) } });
   ao.decorate("chats", parts.trees, (root) => [...root.querySelectorAll(".ex-row[data-id]")].map((row) => ({
     row, id: row.dataset.id, kind: row.classList.contains("is-folder") ? "folder" : "item", at: row.querySelector(".ex-count") })));
-  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" }, head, fold.bar(), org.slot, parts.searchBox, parts.bar, parts.scroll, parts.status);
+  const controls = h("div", { class: "ex-controls" },
+    fold.bar(), h("div", { class: "ex-acts" }, parts.ai, parts.select, parts.tools));
+  parts.root = h("section", { class: "ex", "aria-label": "대화 탐색기" },
+    head, parts.searchBox, controls, org.slot, parts.bar, parts.scroll, parts.status);
 
   // `ui.closeMenu` clears aria-expanded on its anchor, which may be a folder row: put it back.
   new MutationObserver((records) => {

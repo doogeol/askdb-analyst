@@ -220,7 +220,25 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wg-table{width:100%;border-collapse:collapse}
 .wg-table th,.wg-table td{text-align:left;padding:var(--sp-1) var(--sp-3);border-bottom:1px solid var(--line)}
 .wg-table tr.is-match td{background:var(--accent-soft)}
-.wk-sidetools{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.wk-sidetools{display:grid;flex:none;grid-template-columns:repeat(auto-fit,minmax(min(115px,100%),1fr));gap:2px;
+  padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.wk-sidetools .btn{min-width:0;justify-content:flex-start;padding-inline:var(--sp-2);white-space:normal;text-align:left}
+.wk-page:has(>.empty){overflow-y:auto}
+.wk-page>.empty{flex:none}
+.wk-page>.empty .row{justify-content:center}
+.wk-recent{flex:none;width:min(500px,100%);margin:0 auto var(--sp-6);padding:0 var(--sp-4)}
+.wk-recent h3{font:var(--f-meta);font-weight:var(--w-med);color:var(--ink2);padding:var(--sp-2);border-bottom:1px solid var(--line)}
+.wk-recent .wk-row{gap:var(--sp-3);min-height:var(--ctl-lg);padding-block:var(--sp-2)}
+.wk-recent .wk-name{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.wk-side:not(.dt-side){gap:var(--sp-2);overflow:auto}
+.wk-side .wk-list{flex:1 0 8rem}
+.wk-side .wk-adds>.btn{padding-inline:var(--sp-1);min-width:0;gap:var(--sp-1)}
+.wk-side .wk-adds>.btn:first-child{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-edge)}
+.wk-side .wk-adds>.btn:first-child:hover{background:var(--accent-fill);color:var(--on-accent)}
+@media(max-height:570px){
+  .wk-side:not(.dt-side)>.wk-list{flex:none;overflow:visible}
+  .wk-side .wk-sidetools{margin-top:auto}
+}
 .wk-graphbtn{align-self:flex-start}
 
 /* Diagrams (design wiki more §6). */
@@ -345,3 +363,44 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wv-read{margin:0;min-height:1.4em;font:var(--f-meta);font-variant-numeric:tabular-nums;color:var(--ink2)}
 .wv-notes{margin:0;padding-left:var(--sp-4)}
 @media print{.wv-layer,.wv-read,.wv-tools,.wv-notes{display:none}.wv-more{-webkit-mask-image:none;mask-image:none}}
+
+/* --- 초안 한꺼번에 확정 (wikiconfirm.js): the sidebar box and the dialog ------------------------------------------ */
+.wcf-box{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--accent-edge);border-radius:var(--r-2);background:var(--accent-soft)}
+.wcf-box[hidden]{display:none}
+.wcf-box p{margin:0;min-width:0;overflow-wrap:anywhere}
+.wcf-run{display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-meta)}
+.wcf-run progress{width:100%}
+.wcf-banner,.wcf-last{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wcf-acts{display:flex;flex-wrap:wrap;gap:var(--sp-1);min-width:0}
+.wcf-acts .btn{max-width:100%;white-space:normal;text-align:start}
+.wcf-skipped{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.wcf-skipped li{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-2)}
+.wcf-dlg .dlg-body{container-type:inline-size}
+.wcf{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.wcf-scope{margin:0;padding:0;border:0;min-width:0}
+.wcf-scope legend{padding:0;margin-bottom:var(--sp-1);font:var(--f-cap);color:var(--ink2)}
+.wcf-scope .seg{flex-wrap:wrap}
+.wcf-scope .seg label{flex:1 1 auto}
+.wcf-pickbox select{width:100%}
+.wcf-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
+.wcf-tools .search{flex:1 1 200px;min-width:0}
+.wcf-sortlabel{display:flex;align-items:center;gap:var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.wcf-count{margin:0;font:var(--f-ui);font-weight:var(--w-med)}
+.wcf-preview{margin:0;overflow-wrap:anywhere}
+.wcf-all{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) 0;border-bottom:1px solid var(--line);font:var(--f-meta)}
+.wcf-list{list-style:none;margin:0;padding:0}
+.wcf-item{display:flex;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-2) 0;border-bottom:1px solid var(--line);min-width:0}
+.wcf-item input{margin-top:var(--sp-1);flex:none}
+.wcf-text{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-3);min-width:0;flex:1}
+.wcf-title{font:var(--f-ui);font-weight:var(--w-med);overflow-wrap:anywhere;min-width:0}
+.wcf-meta{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere;min-width:0}
+@container (max-width:359px){
+  .wcf-tools{flex-direction:column;align-items:stretch}
+  .wcf-tools .search{flex:none}
+  .wcf-sortlabel{flex-direction:column;align-items:stretch}
+  .wcf-scope .seg label{flex:1 1 40%}
+  .wcf-text{flex-direction:column;align-items:flex-start;gap:0}
+  .wcf-title{flex:none;width:100%}
+}
+
+.wk-side .wk-adds>.btn.iconbtn{flex:0 0 var(--ctl)}

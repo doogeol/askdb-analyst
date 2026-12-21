@@ -4,12 +4,14 @@
 // `close()` and `dirty()`. Behaviour follows the wiki tree (wikitree.js) and its rows and dialogs are drawn with
 // the same classes; nothing of wikitree.js or explorer.js is changed.
 import { h, icon, fill, btn, busy, openDialog, confirmDialog, openMenu, toast, num, searchBox, callout, when,
-  emptyState, skeleton, errorCallout } from "./ui.js";
+  emptyState, skeleton, errorCallout, viewhead } from "./ui.js";
 import * as board from "./board.js";
 import { newDashboard, aiDashboard, folderOptions, onChange, registerDashAi } from "./dashnew.js";
 import { jobList, onJobs, openJob, stateOf } from "./aijobs.js";
 import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
+import { createSelection, macToggle, topmost } from "./selection.js";
+import { createListing, withoutPaths, within as inside } from "./treestore.js";
 
 const TYPE = "application/x-askdb-dash";
 const HOVER = 800;  // ms over a closed folder while dragging
@@ -47,6 +49,11 @@ const expanded = new Set();
 let query = "", found = null, timer = null, searched = 0;
 let drag = null, hover = null, refused = "", later = false;
 let drawn = "";
+const sel = createSelection();  // keys ("d:<path>", "f:<path>") of the rows chosen for a bulk action
+let selecting = false;          // taps pick instead of open (the 여러 개 선택 button, a phone)
+const listing = createListing();  // a listing asked for before a change of the tree never wins (treestore.js)
+let pickBar = null, pickCount = null, selectButton = null;
+const MAX_DELETE = 500;         // items in one request (web_dash.delete_many)
 
 const api = (rest = "", method = "GET", body) => app.api(`${app.base()}/dash${rest}`, method, body);
 const say = (failure) => toast(failure?.message || String(failure), { ms: 6000 });
@@ -65,16 +72,28 @@ export function init(given) {
     const first = results.querySelector(".dt-hit");
     if (first) { e.preventDefault(); first.click(); }
   });
+  selectButton = h("button", { type: "button", class: "btn quiet small iconbtn", "aria-label": "여러 개 선택", "data-tip": "여러 개 선택",
+    "aria-pressed": "false", "data-key": "dt-select", onclick: () => { selecting = !selecting; if (!selecting) sel.clear(); repaint(); } }, icon("list-check"));
   newButton = btn("대시보드", () => start(), { kind: "small", glyph: "plus", attrs: { "data-key": "dt-new", "aria-label": "새 대시보드" } });
   const adds = h("div", { class: "dt-adds" }, newButton,
     btn("폴더", () => newFolder({}), { kind: "small", glyph: "folder-plus", attrs: { "data-key": "dt-new-folder", "aria-label": "새 폴더" } }),
     btn("AI", () => aiDashboard(context(), { folder: folderNow() }), { kind: "small", glyph: "spark",
-      attrs: { "data-key": "dt-ai", "aria-label": "AI에게 시키기", title: "AI에게 시키기" } }));
+      attrs: { "data-key": "dt-ai", "aria-label": "AI 대시보드 만들기", title: "AI에게 시키기" } }),
+    selectButton,
+    // The listing read again by hand (a change elsewhere that this window has not heard of).
+    h("button", { type: "button", class: "btn quiet small iconbtn", "aria-label": "목록 새로 고치기", "data-tip": "목록 새로 고치기",
+      "data-key": "dt-reload", onclick: () => reload() }, icon("sync")));
   hint = h("div", { class: "dt-hint" });
   said = h("p", { class: "sr", role: "status" });
-  tree = h("div", { class: "wk-tree dt-tree", role: "tree", "aria-label": "대시보드 트리" });
+  tree = h("div", { class: "wk-tree dt-tree", role: "tree", "aria-multiselectable": "true", "aria-label": "대시보드 트리" });
+  pickCount = h("span", { class: "wk-pickcount", role: "status" });
+  pickBar = h("div", { class: "wk-pickbar", role: "toolbar", "aria-label": "선택한 항목", hidden: true }, pickCount,
+    btn("이동…", () => moveManyDialog(picked()), { kind: "quiet small", glyph: "move", attrs: { "data-key": "dt-pick-move" } }),
+    btn("삭제", () => removeMany(picked()), { kind: "quiet small", glyph: "trash", attrs: { "data-key": "dt-pick-delete" } }),
+    h("button", { type: "button", class: "btn quiet small iconbtn", "aria-label": "선택 끝내기", "data-tip": "선택 끝내기 (Esc)",
+      "data-key": "dt-pick-end", onclick: () => endPick() }, icon("x")));
   results = h("div", { class: "dt-results", role: "list", "aria-label": "찾은 대시보드", hidden: true });
-  side = h("aside", { class: "wk-side dt-side", "aria-label": "대시보드 목록" }, search, adds, hint, tree, results, said);
+  side = h("aside", { class: "wk-side dt-side", "aria-label": "대시보드 목록" }, search, adds, hint, pickBar, tree, results, said);
   side.hidden = true;  // until there is a list
   tree.addEventListener("click", onClick);
   tree.addEventListener("keydown", onKey);
@@ -87,7 +106,9 @@ export function init(given) {
   back = h("div", { class: "dt-back" },
     btn("대시보드 목록", () => app.go("dash"), { kind: "quiet small", glyph: "left", attrs: { "data-key": "dt-back" } }));
   landing = h("div", { class: "scroll pg dt-landing", tabindex: "-1", role: "region", "aria-label": "대시보드" });
-  root.prepend(back, home, landing);
+  const heading = viewhead({ title: "대시보드" });
+  heading.classList.add("dt-heading");
+  root.prepend(heading, back, home, landing);
   root.dataset.dash = "none";
   app.pane("dash", side, home);
   onChange(() => reload());
@@ -104,6 +125,8 @@ export function reset() {
   query = "";
   search.input.value = "";
   expanded.clear();
+  sel.clear();
+  selecting = false;
   rowFocus = "";
   drawn = "";
   clearTimeout(timer);
@@ -178,7 +201,9 @@ function show(id) {
 const dirty = () => !!(opened && board.dirty?.());
 
 async function load() {
+  const ticket = listing.ask();
   const found = await api();
+  if (!listing.accept(ticket)) return data;  // asked before a change ended: it may still hold what the change took
   data = found;
   error = null;
   return found;
@@ -196,6 +221,8 @@ async function reload() {
     app.go("dash");
     return;
   }
+  if (data) sel.prune((key) => !!rowByKey(key));
+  drawn = "";
   paintAll();
 }
 
@@ -240,11 +267,12 @@ function rowEl(row) {
   const folder = row.type === "folder", trash = row.type === "trash";
   const title = folder ? nameOf(row.path) : trash ? "휴지통" : row.d.title;
   const damaged = row.type === "dash" && row.d.damaged;
-  const selected = row.type === "dash" && !!row.d.id && row.d.id === current;
+  const picked_ = selectable(row) && sel.has(row.id);
+  const selected = sel.size ? picked_ : row.type === "dash" && !!row.d.id && row.d.id === current;
   const label = folder ? `${title}, 대시보드 ${num(row.count)}개` : trash ? `휴지통 ${num(row.count)}개`
     : [title, damaged ? "손상됨" : `카드 ${num(row.d.cards)}장`].join(", ");
   const draggable = app.state.mode === "desktop" && !trash && !damaged;
-  const node = h("div", { class: `wk-trow dt-trow${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}`, role: "treeitem",
+  const node = h("div", { class: `wk-trow dt-trow${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${picked_ ? " is-picked" : ""}`, role: "treeitem",
     tabindex: "-1", "data-key": trash ? "dt-trash" : folder ? `dt-f ${row.path}` : `dt-d ${row.d.path}`, "data-row": row.id,
     "data-depth": String(row.level - 1), "aria-level": String(row.level),
     "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(selected), "aria-label": label,
@@ -285,7 +313,7 @@ function paintAll() {
   if (!app || !side) return;
   const key = JSON.stringify([!!data, error?.message, current, [...expanded], found?.hits?.length ?? null, query,
     app.state.mode, data?.dashboards.map((d) => [d.path, d.title, d.cards, d.damaged]), data?.folders.map((f) => f.path),
-    data?.trash, dashJobs().map((j) => [j.id, j.state, j.folder])]);
+    data?.trash, dashJobs().map((j) => [j.id, j.state, j.folder]), sel.list(), selecting]);
   if (drag) { later = true; return; }
   paintLanding();
   if (key === drawn && !wanted) return;
@@ -295,6 +323,10 @@ function paintAll() {
 
 function paintSide() {
   const has = !!data;
+  pickBar.hidden = !sel.size && !selecting;
+  pickCount.textContent = sel.size ? `${num(sel.size)}개 선택됨` : "고를 항목을 누르세요";
+  for (const b of pickBar.querySelectorAll("button.btn:not(.iconbtn)")) b.disabled = !sel.size;
+  selectButton.setAttribute("aria-pressed", String(selecting));
   side.hidden = !has && !error;
   newButton.disabled = !has;
   results.hidden = !query;
@@ -341,9 +373,10 @@ function paintLanding() {
   if (!data) { fill(landing, h("div", { class: "column" }, skeleton())); return; }
   const empty = !data.dashboards.length;
   fill(landing, emptyState({ glyph: "dash",
-    title: empty ? "대시보드가 없습니다" : "대시보드를 고르세요",
-    text: empty ? "답의 차트나 표를 고정하거나 새로 만드세요." : "왼쪽 목록에서 열거나 새로 만들 수 있습니다.",
-    actions: [btn("새 대시보드", () => start(), { kind: "primary", glyph: "plus", attrs: { "data-key": "dt-land-new" } }),
+    title: empty ? "첫 대시보드를 만들어 보세요" : "대시보드를 고르세요",
+    text: empty ? "대화에서 자주 보는 표와 차트를 고정해 한눈에 비교할 수 있습니다." : "목록에서 열거나 새로 만들 수 있습니다.",
+    actions: [btn("목록 열기", () => app.openSide(), { glyph: "sidebar", kind: "only-rail", attrs: { "data-key": "dt-open-list" } }),
+      btn("새 대시보드", () => start(), { kind: "primary", glyph: "plus", attrs: { "data-key": "dt-land-new" } }),
       btn("AI에게 시키기", () => aiDashboard(context(), { folder: folderNow() }), { glyph: "spark", attrs: { "data-key": "dt-land-ai" } })] }));
 }
 
@@ -424,12 +457,30 @@ function rove(node) {
 function onKey(e) {
   if (e.isComposing || e.keyCode === 229) return;
   const node = e.target.closest?.(".dt-trow");
-  if (!node || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (!node || e.altKey) return;
   if (e.target.matches(".wk-more") && (e.key === "Enter" || e.key === " ")) return;
   const row = rowOf.get(node);
   if (!row) return;
   const list = rows(), i = list.indexOf(node);
-  const go = (target) => target?.focus();
+  if (e.ctrlKey || e.metaKey) {
+    if (e.code !== "KeyA" || e.shiftKey) return;
+    sel.all(order());
+    repaint();
+    e.preventDefault();
+    return;
+  }
+  if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    const to = list[i + (e.key === "ArrowUp" ? -1 : 1)];
+    if (!to || !selectable(row) || !selectable(rowOf.get(to))) return;
+    if (!sel.size || !sel.anchor) sel.place(row.id);
+    rowFocus = to.dataset.row;
+    sel.range(rowOf.get(to).id, order());
+    repaint();
+    e.preventDefault();
+    return;
+  }
+  // A move of the keyboard: with nothing chosen, the row it reaches is where a Shift range starts.
+  const go = (target) => { const r = target && rowOf.get(target); if (selectable(r) && !sel.size) sel.place(r.id); target?.focus(); };
   const level = Number(node.getAttribute("aria-level"));
   const folder = row.type === "folder";
   const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
@@ -443,9 +494,11 @@ function onKey(e) {
   } else if (e.key === "ArrowLeft") {
     if (folder && row.open) toggle(row.path, false);
     else go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
-  } else if (e.key === "Enter" || e.key === " ") activate(row);
+  } else if (e.key === "Escape" && (sel.size || selecting)) endPick();
+  else if ((e.key === "Enter" || e.key === " ") && selecting && selectable(row)) togglePick(row);
+  else if (e.key === "Enter" || e.key === " ") activate(row);
   else if (e.key === "F2") rename(row);
-  else if (e.key === "Delete") remove(row);
+  else if (e.key === "Delete") { if (sel.size > 1 && sel.has(row.id)) removeMany(picked()); else remove(row); }
   else if (menuKey) menu(node);
   else return;
   e.preventDefault();
@@ -458,6 +511,13 @@ function onClick(e) {
   if (e.target.closest(".wk-more")) { menu(node); return; }
   node.focus({ preventScroll: true });
   rove(node);
+  if (selectable(row) && e.shiftKey) { if (sel.anchor === null && !sel.size) sel.place(startOf()); sel.range(row.id, order(), { add: e.ctrlKey || e.metaKey }); repaint(); return; }
+  if (selectable(row) && (e.ctrlKey || e.metaKey || (selecting && !e.target.closest(".wk-tchev")))) { togglePick(row); return; }
+  if (!selecting) {   // a plain click: nothing stays chosen, and a later Shift+click starts here
+    const had = sel.size > 0;
+    if (selectable(row)) sel.place(row.id); else sel.clear();
+    if (had) repaint();
+  }
   activate(row);
 }
 
@@ -465,6 +525,7 @@ function onContext(e) {
   const node = e.target.closest?.(".dt-trow");
   if (!node || !rowOf.get(node)) return;
   e.preventDefault();
+  if (macToggle(e) && selectable(rowOf.get(node))) { node.focus({ preventScroll: true }); rove(node); togglePick(rowOf.get(node)); return; }  // a Mac's Ctrl+click
   if (app.state.mode === "app") return;
   node.focus({ preventScroll: true });
   rove(node);
@@ -499,7 +560,14 @@ function menu(node, at) {
   const item = itemOf(row);
   const anchor = node.querySelector(".wk-more") || node;
   let items;
-  if (row.type === "dash" && row.d.damaged) {
+  if (sel.size > 1 && sel.has(row.id)) {
+    const many = picked();
+    items = [
+      { label: `${num(many.length)}개 옮기기…`, icon: "move", onSelect: () => moveManyDialog(many) },
+      "sep", { label: "선택 끝내기", icon: "x", onSelect: () => endPick() },
+      "sep", { label: `${num(many.length)}개 삭제`, icon: "trash", danger: true, hint: "Delete", onSelect: () => removeMany(many) },
+    ];
+  } else if (row.type === "dash" && row.d.damaged) {
     items = [{ label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) }];
   } else if (row.type === "dash") {
     items = [
@@ -507,6 +575,7 @@ function menu(node, at) {
       { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
       { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
       { label: "복제", icon: "copy", onSelect: () => duplicate(item) },
+      { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
       "sep",
       { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
     ];
@@ -516,6 +585,7 @@ function menu(node, at) {
       segments(row.path).length < LEVELS && { label: "새 폴더", icon: "folder-plus", onSelect: () => newFolder({ parent: row.path }) },
       { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
       { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
+      { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
       "sep",
       { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
     ];
@@ -565,6 +635,7 @@ function onDragStart(e) {
   const row = node && rowOf.get(node);
   if (!row || app.state.mode !== "desktop" || row.type === "trash") { e.preventDefault(); return; }
   drag = itemOf(row);
+  drag.many = sel.size > 1 && sel.has(row.id) ? picked() : null;   // the whole selection goes with the row
   refused = "";
   e.dataTransfer.setData(TYPE, row.id);
   e.dataTransfer.effectAllowed = "move";
@@ -593,7 +664,8 @@ function onDrop(e) {
   const over = dropOf(e), item = drag;
   const result = over ? verdict(item, over.to, model()) : { ok: false };
   endDrag();
-  if (over && result.ok) moveTo(item, over.to);
+  if (over && item.many) moveMany(item.many, over.to);
+  else if (over && result.ok) moveTo(item, over.to);
 }
 
 function onDragEnd(e) {
@@ -609,6 +681,7 @@ const touches = (item) => !!current && (item.type === "dashboard" ? item.id === 
 async function mutate(work) {
   try {
     const done = await work();
+    app.treeChanged?.("dash");   // other windows read the tree again
     return done ?? true;
   } catch (failure) {
     say(failure);
@@ -737,10 +810,153 @@ function remove(row) {
 
 const rowNode = (id) => rows().find((node) => node.dataset.row === id) || null;
 
-async function restore(id) {
+// --- several at once (selection.js, as the wiki tree and the conversations) ---------------------------------------------
+
+const selectable = (row) => !!row && (row.type === "folder" || row.type === "dash");
+// The keys of the rows that can be chosen, as shown (a closed folder's rows are not there).
+const order = () => rows().map((node) => rowOf.get(node)).filter(selectable).map((row) => row.id);
+const rowByKey = (key) => (key.startsWith("d:") ? data.dashboards.find((d) => d.path === key.slice(2)) : model().known.has(key.slice(2)));
+
+// The chosen items as the listing has them now; nothing inside a chosen folder (it goes with the folder).
+function picked() {
+  if (!data) return [];
+  const m = model();
+  const keys = topmost(sel.list(), (key) => { const up = dirOf(key.slice(2)); return up ? `f:${up}` : null; });
+  return keys.flatMap((key) => {
+    const path = key.slice(2);
+    if (key.startsWith("d:")) {
+      const d = data.dashboards.find((x) => x.path === path);
+      return d ? [itemOf({ type: "dash", d })] : [];
+    }
+    return m.known.has(path) ? [itemOf({ type: "folder", path, count: m.count.get(path) || 0 })] : [];
+  });
+}
+
+// The tree is drawn anew (every row is a new element): the keyboard stays on its row.
+function repaint() {
+  const had = side.contains(document.activeElement) || document.activeElement === document.body;
+  const at = rowFocus;   // fill() puts the keyboard back on the old row's new element first; it goes on to this one
+  wanted = null;   // the person moved on: a row an opened dashboard asked for does not take the keyboard back
+  drawn = "";
+  paintAll();
+  if (had) rowNode(at)?.focus({ preventScroll: true });
+}
+
+// Ctrl/Cmd+click: the first one keeps the row that was open or focused (the anchor).
+// Without an anchor yet (nothing clicked since the page opened), the open dashboard is where it starts.
+const startOf = () => sel.anchor ?? (byId(current) ? `d:${byId(current).path}` : null);
+
+function togglePick(row) {
+  const base = !sel.size && order().includes(startOf()) ? startOf() : null;
+  sel.toggle(row.id, base);
+  repaint();
+}
+
+function endPick() {
+  selecting = false;
+  sel.clear();
+  repaint();
+}
+
+// The listing without `gone` (paths) at once; gives back the undo (treestore.js).
+function hide(gone) {
+  const before = { dashboards: data.dashboards, folders: data.folders };
+  data = { ...data, dashboards: withoutPaths(data.dashboards, gone), folders: withoutPaths(data.folders, gone) };
+  drawn = "";
+  paintAll();
+  return () => { data = { ...data, ...before }; drawn = ""; paintAll(); };
+}
+
+// One confirmation with the counts and what is not deleted (the open dashboard with unsaved changes), one request per
+// 500 that says how each item went, the tree updated at once and read again afterwards, other windows told, undo.
+function removeMany(list) {
+  const items = [], blockers = [];
+  for (const item of list) (touches(item) && dirty() ? blockers : items).push(item);
+  if (!items.length) {
+    if (blockers.length) toast(`‘${blockers[0].title}’ 삭제하지 않았습니다: 저장하지 않은 변경이 있습니다. 먼저 저장하거나 버리세요.`, { ms: 7000 });
+    return;
+  }
+  const folders = items.filter((i) => i.type === "folder");
+  const boards = items.length - folders.length + folders.reduce((n, i) => n + (i.count || 0), 0);
+  (async () => {
+    const held = blockers.length ? ` 저장하지 않은 변경이 있는 ‘${blockers[0].title}’${blockers.length > 1 ? ` 외 ${num(blockers.length - 1)}개` : ""}는 옮기지 않습니다.` : "";
+    const text = `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 대시보드 ${num(boards)}개${folders.length ? `(폴더 ${num(folders.length)}개 안의 것 포함)` : ""}가 옮겨집니다. 휴지통에서 되살릴 수 있습니다.${held}`;
+    if (!(await confirmDialog({ title: "선택한 항목 삭제", text, ok: "휴지통으로 옮기기", danger: true }))) return;
+    const gone = items.map((i) => i.path);
+    const done = { removed: [], failed: [] };
+    let failure = null;
+    try {
+      await listing.change({ optimistic: () => hide(gone), run: async () => {
+        for (let at = 0; at < items.length; at += MAX_DELETE) {
+          const got = await api("/delete-many", "POST", { items: items.slice(at, at + MAX_DELETE).map(target) });
+          done.removed.push(...got.removed);
+          done.failed.push(...got.failed);
+        }
+      } });
+    } catch (caught) {
+      failure = caught;
+    }
+    for (const folder of folders) if (done.removed.some((r) => r.type === "folder" && r.path === folder.path)) expanded.delete(folder.path);
+    sel.prune((key) => !done.removed.some((r) => r.path && inside(key.slice(2), r.path)));
+    await reload();   // also after a failure: what the server did is shown; the open dashboard, if gone, closes
+    app.treeChanged?.("dash");
+    const missed = done.failed.filter((f) => f.code !== "not_found");
+    if (failure) say(failure);
+    else if (missed.length) toast(`${num(missed.length)}개는 옮기지 못했습니다: ${missed[0].error}`, { ms: 7000 });
+    const trash = done.removed.map((r) => r.trash).filter(Boolean);
+    if (trash.length) {
+      undoToast(`${num(trash.length)}개를 휴지통으로 옮겼습니다`, async () => {
+        for (const id of trash) if (!(await restore(id, { quiet: true }))) break;
+        toast("되살렸습니다");
+      });
+    }
+  })();
+}
+
+async function moveMany(list, to) {
+  const m = model();
+  const items = list.filter((item) => verdict(item, to, m).ok && !(touches(item) && dirty()));
+  if (!items.length) { toast("그 위치로는 옮길 수 없습니다."); return; }
+  const failed = [];
+  for (const item of items) {
+    try {
+      await api("/move", "POST", { ...target(item), to, ...(item.sha ? { sha: item.sha } : {}) });
+    } catch (failure) {
+      failed.push(failure);
+    }
+  }
+  if (to) expanded.add(to);
+  sel.clear();
+  await reload();
+  app.treeChanged?.("dash");
+  if (current && items.some(touches)) board.open?.(current);
+  const where = to ? `‘${nameOf(to)}’` : "맨 위";
+  toast(failed.length ? `${num(items.length - failed.length)}개를 ${where}로 옮겼습니다. ${num(failed.length)}개는 옮기지 못했습니다: ${failed[0].message}`
+    : `${num(items.length)}개를 ${where}로 옮겼습니다`, { ms: failed.length ? 7000 : 4000 });
+}
+
+function moveManyDialog(items) {
+  if (!items.length) return;
+  const m = model();
+  const choices = [{ path: "", depth: 0 }, ...[...m.known].sort((a, b) => a.localeCompare(b, "ko")).map((path) => ({ path, depth: segments(path).length }))]
+    .filter((c) => items.some((item) => verdict(item, c.path, m).ok));
+  if (!choices.length) { toast("옮길 수 있는 폴더가 없습니다."); return; }
+  const select = h("select", { class: "input", "aria-label": "옮길 폴더", "data-key": "dt-many-to" },
+    choices.map((c) => h("option", { value: c.path }, `${"　".repeat(c.depth)}${c.path ? nameOf(c.path) : "맨 위"}`)));
+  const ok = h("button", { type: "submit", class: "btn primary", "data-key": "dt-ok" }, "옮기기");
+  const dialog = openDialog({
+    title: "옮기기",
+    body: [h("p", null, `선택한 ${num(items.length)}개를 옮길 곳을 고르세요.`), select],
+    footer: [btn("취소", () => dialog.close()), ok],
+    onSubmit: () => { dialog.close(); moveMany(items, select.value); },
+  });
+}
+
+async function restore(id, { quiet = false } = {}) {
   const done = await mutate(() => api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {}));
   if (!done) return null;
   await reload();
+  if (quiet) return done;
   toast(done.id ? "되살렸습니다" : "폴더를 되살렸습니다", done.id ? { action: { label: "열기", onclick: () => openById(done.id) } } : {});
   return done;
 }

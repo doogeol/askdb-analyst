@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import time
+import traceback
 
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import autosync, backends, diffs, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_text
+from . import autosync, backends, diffs, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_mdx, wiki_text
 
 BUILDING = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
 KINDS = ("page", "folder")
@@ -38,9 +39,15 @@ async def gated(ctx, hub, project, build: bool, function, *args):
     async with hub.edit:
         ctx.idle_for_edit(hub)
         result = await ctx.blocking(refusing(ctx), function, *args)
-        # Busy: a command-line sync holds the warehouse; it reads the pages itself.
-        with contextlib.suppress(model.Busy):
+        # Busy: a command-line sync holds the warehouse; it reads the pages itself. Any other failure of the search
+        # index is told in the log only: the change is made, and a reply that said it failed would leave the tree
+        # showing what is gone (the next change or sync indexes again).
+        try:
             await ctx.blocking(wiki.index, project)
+        except model.Busy:
+            pass
+        except Exception:  # noqa: BLE001 - the change itself succeeded
+            traceback.print_exc()
     return result
 
 
@@ -65,8 +72,23 @@ def routes(ctx) -> list:
         html = ctx.string(data, "html", 40, optional=True) or None
         template = ctx.string(data, "template", 20, optional=True) or None
         owner = backends.load_settings()[0]["wiki"]["me"]
-        made = await gated(ctx, hub, project, False, wiki_fs.new_note, project, folder, title, html, template, owner)
+        type = ctx.string(data, "type", 3, optional=True) or "md"
+        made = await gated(ctx, hub, project, False, wiki_fs.new_note, project, folder, title, html, template, owner,
+                           type)
         return {"path": made}, 201
+
+    @ctx.api
+    async def convert(request):
+        """`md` <-> `mdx`: the only way a page's type changes (design mdx D4). `dry` writes nothing."""
+        _, project, hub = ctx.open_project(request)
+        data = await ctx.body(request)
+        path, to, sha = ctx.string(data, "path", 400), ctx.string(data, "to", 3), ctx.string(data, "sha", 64)
+        links, dry = ctx.boolean(data, "links", True), ctx.boolean(data, "dry", False)
+        if dry:
+            return await ctx.blocking(refused, wiki_mdx.convert, project, path, to, sha, links, True)
+        done = await gated(ctx, hub, project, True, wiki_mdx.convert, project, path, to, sha, links, False)
+        web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"])
+        return done
 
     @ctx.api
     async def new_folder(request):
@@ -313,7 +335,7 @@ def routes(ctx) -> list:
     base = ctx.base + "/wiki"
     return [Route(path, handler, methods=[method]) for method, path, handler in (
         ("POST", base + "/tree/note", new_note), ("POST", base + "/tree/folder", new_folder),
-        ("POST", base + "/tree/rename", rename), ("POST", base + "/tree/move", move),
+        ("POST", base + "/tree/rename", rename), ("POST", base + "/tree/convert", convert), ("POST", base + "/tree/move", move),
         ("POST", base + "/tree/duplicate", duplicate), ("POST", base + "/tree/delete", delete),
         ("POST", base + "/pin", pin), ("GET", base + "/trash", show_trash),
         ("POST", base + "/trash/purge", purge_all), ("POST", base + "/trash/unused", sweep),

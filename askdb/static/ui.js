@@ -175,6 +175,17 @@ export function toast(message, options = {}) {
   arm();
 }
 
+// A failure text of webrender ends in this phrase (askdb/webrender.py); `withDiagnosis` puts a button behind it
+// that opens 설정 › 실시간 웹 and runs the browser diagnosis (app.openBrowserCheck, set by settings.js).
+export const DIAGNOSIS = "설정 › 실시간 웹 › 브라우저 진단";
+export function withDiagnosis(text) {
+  const whole = String(text ?? ""), at = whole.indexOf(DIAGNOSIS);
+  if (at < 0) return whole;
+  const end = at + DIAGNOSIS.length;
+  return [whole.slice(0, end), btn("진단 실행", () => app?.openBrowserCheck?.(),
+    { kind: "quiet small", attrs: { "data-key": "run-browser-check" } }), whole.slice(end)];
+}
+
 export async function copyText(text, source, done = "복사했습니다") {
   try {
     await navigator.clipboard.writeText(text);
@@ -378,7 +389,10 @@ export function openDialog({ title, body, footer, onSubmit, onClose, wide = fals
   // The rule above the footer shows only while the body scrolls.
   const rule = form.querySelector("footer");
   const watch = rule && typeof ResizeObserver === "function"
-    ? new ResizeObserver(() => rule.classList.toggle("rule", content.scrollHeight > content.clientHeight + 1)) : null;
+    ? new ResizeObserver(() => requestAnimationFrame(() => {
+      // The footer's border and padding resize the observed body. Write outside the observer delivery.
+      if (content.isConnected) rule.classList.toggle("rule", content.scrollHeight > content.clientHeight + 1);
+    })) : null;
   watch?.observe(content);
   const held = (e) => { if (guard && !guard()) e.preventDefault(); };
   dialog.addEventListener("cancel", held);
@@ -425,7 +439,15 @@ export function confirmDialog({ title, text, ok, danger }) {
 
 // --- formatting ---------------------------------------------------------------------------------
 
-export const num = (value) => value.toLocaleString("ko-KR", { maximumFractionDigits: 10 });
+// A count or a size as people read it ("1,234"). It never throws: a value the server left out (undefined, null), NaN,
+// Infinity or text that is not a number shows "—" (a missing count once broke the whole 자료 list and every dialog
+// that repainted it). Every number on screen goes through here: tests/test_static_numfmt.py refuses a raw toLocaleString.
+export function num(value, digits = 10) {
+  const n = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (typeof n === "bigint") return n.toLocaleString("ko-KR");
+  const most = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 10;
+  return typeof n === "number" && Number.isFinite(n) ? n.toLocaleString("ko-KR", { maximumFractionDigits: most }) : "—";
+}
 
 // 12,345 -> "1.2만", 980 -> "980", 1,000,000 -> "100만", 1,048,576 -> "104.9만", 250,000,000 -> "2.5억".
 export function koreanCount(value) {

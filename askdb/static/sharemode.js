@@ -11,8 +11,6 @@ const MODES = [
   ["tailscale", "테일스케일 모드", "이 PC의 Tailscale 주소로만 엽니다. 내 tailnet에 로그인된 기기만 열 수 있고, 사무실 네트워크는 열지 않습니다."],
   ["open", "일반 오픈 공유", "링크를 알고 이 PC에 닿을 수 있는 누구나 열 수 있습니다. 모든 어댑터로 열고, 켤 때마다 확인합니다."],
 ];
-const ASK = { confirming: false };  // the confirmation of 일반 오픈 공유 is asked in the card or dialog itself (one dialog at a time)
-
 function line(label, value) {
   return h("li", null, h("span", { class: "help" }, `${label} `), value || h("span", { class: "help" }, "알 수 없음"));
 }
@@ -39,41 +37,45 @@ function tailscaleBlock(app, now, { send, reload }) {
 
 // The mode selector with one line for each, and what belongs to the chosen one. `now`: GET /api/share (or the dialog's list).
 // `reload()` fetches again and redraws; `paint()` only redraws.
-export function modeBlock(app, now, { reload, paint, key = "wk-mode" }) {
+export function modeBlock(app, now, { reload, paint, key = "wk-mode", state, pending = () => {} }) {
   async function send(body, done) {
+    pending(true);
     try { await app.api("/api/share", "PUT", body); if (done) toast(done); } catch (error) {
-      if (error.code === "open_confirm") { ASK.confirming = true; paint(); return; }
+      if (error.code === "open_confirm") { state.confirming = true; pending(false); paint(); return; }
       toast(error.message || String(error), { ms: 8000 });
     }
     await reload();
+    pending(false);
   }
   async function confirmOpen() {
+    pending(true);
     try {
       await app.api("/api/share/open-confirm", "POST", { consent: true });
-      ASK.confirming = false;
+      state.confirming = false;
       await app.api("/api/share", "PUT", { mode: "open" });
     } catch (error) { toast(error.message || String(error), { ms: 8000 }); }
     await reload();
+    pending(false);
   }
   const choose = (id) => {
-    if (id === now.mode) { ASK.confirming = false; return; }
-    if (id === "open" && !now.open_confirmed) { ASK.confirming = true; paint(); return; }
-    ASK.confirming = false;
+    if (id === now.mode) { state.confirming = false; paint(); return; }
+    if (id === "open" && !now.open_confirmed) { state.confirming = true; paint(); return; }
+    state.confirming = false;
     send({ mode: id });
   };
   const warning = now.open_warning || OPEN_WARNING;
-  const waiting = ASK.confirming || (now.mode === "open" && !now.open_confirmed);
+  const waiting = state.confirming || (now.mode === "open" && !now.open_confirmed);
   const sleep = h("input", { type: "checkbox", checked: now.stop_on_sleep !== false, "data-key": `${key}-sleep`,
     onchange: () => send({ stop_on_sleep: sleep.checked }) });
   return h("div", { class: "stack wk-modes", "data-key": key },
     h("fieldset", { class: "stack" }, h("legend", null, "공유 방식"),
       MODES.map(([id, label, help]) => h("label", { class: "check wk-mode-row" },
-        h("input", { type: "radio", name: `${key}-radio`, value: id, checked: now.mode === id && !ASK.confirming, "data-key": `${key}-${id}`, onchange: () => choose(id) }),
+        h("input", { type: "radio", name: `${key}-radio`, value: id, checked: (state.confirming ? "open" : now.mode) === id, "data-key": `${key}-${id}`, onchange: () => choose(id) }),
         h("span", null, h("strong", null, label), h("span", { class: "help" }, ` — ${help}`))))),
     waiting && callout("warn", [h("p", { "data-key": `${key}-open-warning` }, warning),
       h("p", null, "링크를 아는 사람이 다른 곳에 전달할 수도 있습니다. 접근 코드를 함께 쓰는 것을 권합니다."),
       h("div", { class: "row" }, btn("이해했습니다, 이번 실행에서 열기", confirmOpen, { kind: "small primary", attrs: { "data-key": `${key}-open-confirm` } }),
-        btn("취소", () => { ASK.confirming = false; paint(); }, { kind: "small" }))]),
+        state.confirming && btn("취소", () => { state.confirming = false; paint(); }, { kind: "small" }))]),
     now.mode === "personal" && h("p", { class: "help", "data-key": `${key}-http` }, `${HTTP_NOTE}. 같은 사내망·VPN처럼 믿을 수 있는 네트워크에서만 쓰세요.`),
     now.mode === "tailscale" && tailscaleBlock(app, now, { send, reload }),
     now.mode === "open" && !waiting && callout("warn", [h("p", { "data-key": `${key}-open-state` }, warning),

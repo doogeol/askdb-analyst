@@ -3,9 +3,13 @@
 import { diagramNode } from "./wikidiagram.js";
 import { checkIn } from "./tableqa.js";
 import { scheduleNode, todayLocal } from "./scheduleview.js";
+import { mindmapNode } from "./mindmap.js";
+import { createFrom as createMindmap } from "./mindmapjobs.js";
 import { openChatShare } from "./wikishare.js";
 import { ASKED, textArt } from "./boxdiagram.js";
 import * as visuals from "./visuals.js";
+import * as vplan from "./visualplan.js";
+import * as perfline from "./perfline.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
   when, floatingOpen, summary, openPopover, scopeList, koreanCount } from "./ui.js";
@@ -74,15 +78,14 @@ const PHASES = [["queued", "대기"], ["starting", "준비"], ["compacting", "�
 // a name without an extension is left to the server, which reads it.
 const EXTENSIONS = ("adoc asm asp aspx bat c cc cfg cjs clj cmake cmd conf cpp cs cshtml css csv cxx dart docx eml erl ex exs "
   + "f90 go gradle graphql groovy h hh hpp htm html hwp hwpx ini java js json json5 jsonl jsp jsx kt kts less log lua m md "
-  + "mjs mk mm msg ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
+  + "asciidoc creole markdown mdown mediawiki mkd org pod rdoc textile wiki mjs mk mm msg ndjson parquet pas pdf php pl pm pptx properties proto ps1 py r rb rs rst sbt scala scss sh sql svelte "
   + "swift tf toml ts tsv tsx txt vb vue xlsx xml yaml yml"
   + " png jpg jpeg gif webp bmp mp4 m4v webm"  // photos and videos (design 0.7b §2.1)
   + " svg tif tiff emf wmf emz wmz").split(" ");  // pictures that are read, not shown (그림 읽기)
 const MAX_ATTACHED = 10, MAX_BYTES = 50_000_000;
-const UNREAD = ["uploading", "reading", "stalled"];  // a question waits for these
+const UNREAD = ["uploading", "reading"];  // a question waits for these
 const READING = "파일을 읽는 중입니다";
 const QUIET = 180;  // seconds in one step before the person is told what is being waited for
-const STALLED = "읽지 못한 첨부 파일이 있습니다. 다시 읽거나 첨부에서 빼세요.";
 const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장되어 다음 질문에도 쓰입니다. 원본 파일은 AI로 보내지 않습니다.";
 const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
   refused: "올리지 못함" };
@@ -108,16 +111,16 @@ let photo, photoPicker, shots, shotKey = "", dropHead, dropSub;  // pictures to 
 let support = { key: null, value: null };  // whether they may be sent: /image-support for `key`
 let shotLine, shotMoved = "";  // what is being done to the pictures, or where one was moved to
 let shotQueue = Promise.resolve();  // pictures are read and shrunk one at a time: twenty at once would fill the memory
-let queue = Promise.resolve(), sending = 0;  // attached files are sent one by one
-// Stored files that may not be in the warehouse yet, and the sync asked for to read them.
-const unread = { paths: new Set(), timer: null, looking: false, asked: false, rounds: 0, after: 0 };
+let queue = Promise.resolve();  // attached files are sent one by one
+const freshBatch = () => ({ timer: null, poll: null, sync: null, after: 0, active: new Set() });
+let unread = freshBatch();
 
 export function init(given) {
   app = given;
   wikisend.init(given);
   root = document.getElementById("v-ask");
   head = h("header", { class: "viewhead" });
-  emptyBox = h("div");
+  emptyBox = h("div", { class: "ask-start" });
   items = h("div", { class: "entries" });
   pendingBox = h("div");
   followBox = h("div");
@@ -153,7 +156,7 @@ export function init(given) {
   icon("chev-down", "chev"));
   // The mode of the conversation (자료 질문 / 일반 대화): a chip of the control row that opens a two-row menu.
   kindButton = h("button", { type: "button", class: "btn quiet small cbtn kind-pick", "data-key": "mode",
-    "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") kindMenu(); } });
+    "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") kindMenu(e.currentTarget); } });
   // 일반 대화 only: sources for the next message only (the same picker as the scope dialog).
   pickButton = h("button", { type: "button", class: "btn quiet small cbtn pick-src", "data-key": "picks", hidden: true,
     "aria-haspopup": "dialog", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") picksDialog().catch(app.fail); } },
@@ -236,6 +239,11 @@ export function init(given) {
   });
   fresh.observe(pendingBox);
   fresh.observe(cards);
+  new ResizeObserver(() => {
+    if (!root.clientWidth || app.state.view !== "ask" || !head.isConnected) return;
+    paintHead();
+    if (items.querySelector(".figure>.chart")) resizeCharts();
+  }).observe(root);
   onceButton = btn(null, () => {
     if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
     openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
@@ -248,8 +256,8 @@ export function init(given) {
   // Narrow boxes: the row wraps inside the box, then folds its least used chips behind 더보기 (fit.css).
   const more = h("button", { type: "button", class: "btn quiet small cbtn", "data-key": "composer-more" },
     icon("more"), h("span", { class: "cb-text cb-lbl" }, "더보기"));
-  fit.actionRow(models.row, { primary: "[data-key=attach],[data-key=photo],[data-key=send]",
-    secondary: ".kind-pick,.scope-pick,.mode-pick,.pick-src,.mp-model", more, closeOn: send });
+  fit.actionRow(models.row, { primary: "[data-key=attach],[data-key=photo],[data-key=scope],[data-key=send]",
+    secondary: ".kind-pick,.mode-pick,.pick-src,.mp-model", more, closeOn: send });
   root.append(head, thread, composer);
   dropTarget();
   // Also with the focus elsewhere on this view: a screenshot is pasted "into the chat".
@@ -267,18 +275,34 @@ export function init(given) {
 // Paper has the 근거 of every answer it shows, opened or not; the screen goes back to what it was.
 let unfolded = [], restore = [];
 function openForPrint() {
-  restore = [...items.querySelectorAll(".tablecard")].map((box) => box.unfold?.()).filter(Boolean);
   for (const panel of items.querySelectorAll(".how[hidden]")) {
     if (!panel.childElementCount) builders.get(panel)?.();
     panel.hidden = false;
     unfolded.push(panel);
   }
+  restore = [...items.querySelectorAll(".tablecard")].map((box) => box.unfold?.()).filter(Boolean);
+  drawCharts();
 }
 function closeAfterPrint() {
   for (const panel of unfolded) panel.hidden = true;
   for (const fold of restore) fold();
   unfolded = [];
   restore = [];
+}
+
+// 이 주제로 질문하기 (mindmapjobs.js): the question is written in the composer, not sent. extra.mindmap goes with that one
+// question ({path, n, node}); extra.here: in the open conversation (a map inside an answer), else in a new one.
+export function prefill(question, extra = {}) {
+  if (extra.here && app.state.view === "ask" && isReal(app.state.cid)) {
+    app.tabs.cache(app.state.cid).draft = question;
+    input.value = question;
+    input.focus();
+    return;
+  }
+  const tab = app.tabs.cache("new");
+  tab.draft = question;
+  if (extra.mindmap) tab.mindmap = extra.mindmap; else delete tab.mindmap;
+  app.newChat(null);
 }
 
 export function reset() {
@@ -293,9 +317,10 @@ export function reset() {
   headKey = chipKey = trayKey = shotKey = "";
   support = { key: null, value: null };
   clearTimeout(unread.timer);
-  unread.timer = null;
-  unread.paths.clear();
-  unread.asked = false;
+  unread.poll?.abort();
+  for (const item of unread.active) finishAttachment(item, "stalled");
+  unread = freshBatch();
+  queue = Promise.resolve();
   fill(tray);
   tray.hidden = true;
   fill(shots);
@@ -377,6 +402,13 @@ function stick() {
 
 // Coming back to a conversation (a tab, a view, a reload): the last line, unless a link to one answer waits.
 function land() {
+  // A short window should start with the welcome text, even when the last example is below the fold.
+  if (emptyBox.querySelector(".empty") && !app.state.scrollTo && pendingBox.nextElementSibling.hidden) {
+    tail.release();
+    thread.scrollTop = 0;
+    jump.hidden = true;
+    return;
+  }
   tail.land({ key: shownCid, pending: !!app.state.scrollTo });
   if (tail.held()) jump.hidden = true;
 }
@@ -529,24 +561,27 @@ function paintHead() {
   const crumbs = [app.state.id, ...folders(found ? found.parent : cid === "new" ? newParent : null)].filter(Boolean);
   const answering = !!runningItem();
   const talk = cid && !deleted ? kindOf() : null;  // 자료 질문 / 일반 대화
+  const appMode = mode === "app";
+  const compact = appMode || root.clientWidth < 760;
+  const modeVisible = !appMode || (talk === "plain" && root.clientWidth >= 420);
   // 고급 기능 표시 is in the key: the 내보내기 link's address carries it (`sql=0`).
-  const key = JSON.stringify([mode, cid, title, crumbs, found?.pinned, !!found, answering, app.hasExcel(), app.advanced(), talk]);
+  const key = JSON.stringify([mode, compact, modeVisible, cid, title, crumbs, found?.pinned, !!found, answering, app.hasExcel(), app.advanced(), talk]);
   if (key === headKey) return;
   headKey = key;
 
-  const appMode = mode === "app";
   const newButton = appMode && btn(null, () => app.newChat(found?.parent ?? null),
     { kind: "quiet iconbtn", glyph: "edit", attrs: { "aria-label": "새 대화", "data-tip": "새 대화", "data-key": "new-chat" } });
   const exportName = "Markdown으로 내보내기", excelName = "엑셀로 내보내기";
   const actions = [];
-  // The mode of the conversation, always in sight: prominent for 일반 대화, quiet for 자료 질문 (not on a phone).
-  if (talk && (talk === "plain" || !appMode)) {
-    actions.push(h("span", { class: `chip mode-chip${talk === "plain" ? " plain" : ""}`, "data-key": "mode-chip",
+  // On a small phone the plain-mode control stays in the composer, leaving room for the title.
+  if (talk && modeVisible) {
+    actions.push(h("button", { type: "button", "aria-haspopup": "menu", disabled: answering,
+      onclick: (e) => kindMenu(e.currentTarget), class: `chip mode-chip${talk === "plain" ? " plain" : ""}`, "data-key": "mode-chip",
       title: talk === "plain" ? "일반 대화: 등록한 자료 없이 답합니다" : "자료 질문: 등록한 자료에서 찾아 답합니다" },
-    icon(KIND_GLYPHS[talk], "s14"), KINDS[talk]));
+    icon(KIND_GLYPHS[talk], "s14"), KINDS[talk], icon("chev-down", "s14")));
   }
   if (appMode) actions.push(newButton, cid && appButton());
-  if (!appMode && found) {
+  if (!compact && found) {
     actions.push(
       btn("새 창", () => app.openWindow(cid), { kind: "quiet small", glyph: "window", attrs: { "data-key": "open-window" } }),
       btn("공유…", () => openChatShare(app, cid), { kind: "quiet small", glyph: "export", attrs: { "data-key": "chat-share" } }),
@@ -557,14 +592,15 @@ function paintHead() {
   }
   actions.push(width.button());  // 본문 너비 (width.js)
   const menu = found && [
-    appMode && { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(cid) },
+    compact && { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(cid) },
     { label: "이름 바꾸기", icon: "edit", onSelect: () => renameDialog(found) },
     { label: found.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => patch(found.id, { pinned: !found.pinned }) },
     { label: "이동…", icon: "move", onSelect: () => moveDialog(found) },
     { label: "답변 언어…", icon: "globe", onSelect: () => koguard.chatLanguagePicker(app.state.id, cid, app) },
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, cid) },
-    appMode && { label: exportName, icon: "export", onSelect: () => download(app.exportUrl(cid)) },
-    appMode && app.hasExcel() && { label: excelName, icon: "export",
+    { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => createMindmap(app, { type: "chat", cid }, { what: `대화 '${title}'`, title }) },
+    compact && { label: exportName, icon: "export", onSelect: () => download(app.exportUrl(cid)) },
+    compact && app.hasExcel() && { label: excelName, icon: "export",
       onSelect: () => downloadFrom(app.excelUrl(cid), "askdb.xlsx") },
     "sep",
     { label: "삭제", icon: "trash", danger: true, disabled: answering, onSelect: () => remove(found) },
@@ -651,14 +687,14 @@ function paintVisuals() {
   return true;
 }
 
-const VISUAL_SUB = { always: "표·차트·다이어그램을 늘 함께", auto: "도움이 될 때만 AI가 넣음", off: "요청할 때만" };
+const VISUAL_SUB = { auto: "내용에 맞는 그림을 앱이 고릅니다", always: "가능한 그림을 넉넉히", less: "가장 중요한 그림 하나", off: "그림을 만들지 않습니다" };
 function visualMenu(button) {
   const { cid } = app.state;
   const own = ownVisuals(cid);
   const item = (value, label, sub) => ({ label, sub, radio: true, checked: own === value, key: `visuals-${value ?? "saved"}`,
     onSelect: () => chooseVisuals(cid, value).catch(app.fail) });
   openMenu(button, [item(null, `설정 따름 (${visuals.WORDS[savedVisuals()]})`, "설정 › 대화의 값"), "sep",
-    ...["always", "auto", "off"].map((value) => item(value, visuals.WORDS[value], VISUAL_SUB[value]))]);
+    ...["auto", "always", "less", "off"].map((value) => item(value, visuals.WORDS[value], VISUAL_SUB[value]))]);
 }
 
 // Remembered by the conversation (PATCH visuals); one not yet made keeps it in its tab until the question goes.
@@ -714,9 +750,9 @@ async function chooseModel(change) {
 
 export const MODES = [
   ["auto", "자동", "질문을 보고 가볍게, 보통, 깊게 가운데 고릅니다."],
-  ["light", "가벼운", "추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
+  ["light", "가벼운", "빠르게: 추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
   ["normal", "보통", "한 번에 조사해 답합니다. 두 갈래 질문이면 보조가 하나 돕습니다."],
-  ["deep", "깊은", "보조가 나눠 조사한 뒤 하나로 답합니다. 모델을 여러 번 불러 오래 걸립니다."],
+  ["deep", "깊은", "꼼꼼하게(느림): 보조가 나눠 조사한 뒤 하나로 답합니다. 모델을 여러 번 불러 오래 걸립니다."],
 ];
 const modeName = (id) => MODES.find(([key]) => key === id)?.[1];
 
@@ -782,7 +818,8 @@ function paintMode() {
   if (why) modeButton.setAttribute("aria-disabled", "true");
   else modeButton.removeAttribute("aria-disabled");
   const label = `답 방식: ${modeName(mode) || "설정의 기본값"}${delegated ? " · 알아서 다하기" : ""}`;
-  modeButton.setAttribute("aria-label", why ? `${label} (${why})` : label);
+  modeButton.setAttribute("aria-label", `답: ${text}${why ? ` (${why})` : ""}`);
+  modeButton.setAttribute("aria-description", label);
   modeButton.setAttribute("data-tip", why ? `${label} · ${why}` : label);
   return true;
 }
@@ -811,7 +848,7 @@ const picksOf = () => peek(app.state.cid)?.picks || [];
 // Whether the next message of a plain conversation looks the data up (the switch, or @ picks).
 const looksUp = () => plainNow() && (searchOf() || picksOf().length > 0);
 
-function kindMenu() {
+function kindMenu(kindButton) {
   const now = kindOf();
   openMenu(kindButton, ["data", "plain"].map((mode) => ({
     label: KINDS[mode], icon: KIND_GLYPHS[mode], radio: true, checked: now === mode, key: `mode-${mode}`,
@@ -1166,7 +1203,15 @@ function paintEntries(chat) {
   const entries = chat.entries;
   const ids = new Set(entries.map((e) => e.id));
   for (const [id, element] of shown) if (!ids.has(id)) { element.remove(); shown.delete(id); }
-  for (const entry of entries) if (shown.has(entry.id)) wikinotes.update(shown.get(entry.id), entry);
+  for (const [at, entry] of entries.entries()) {
+    const old = shown.get(entry.id);
+    if (!old) continue;
+    if ((old.dataset.revision || "") !== (entry.edit_revision || "") || (old.dataset.assets || "") !== (entry.asset_revision || "")) {
+      const fresh = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
+      old.replaceWith(fresh);
+      shown.set(entry.id, fresh);
+    } else wikinotes.update(old, entry);
+  }
   const added = entries.filter((e) => !shown.has(e.id));
   if (!added.length) { paintSwitches(chat); markCorrected(); return; }
   const first = !shown.size;
@@ -1374,6 +1419,24 @@ function errorBlock(entry, cid) {
 // A turn drawn without pins (a summary): every object is left as it is.
 const NO_PINS = { mark: (node) => node };
 
+// What visualplan.js draws with: the chart and diagram drawers of this page, the pin, the request of the route, and
+// what to refresh when a plan arrives (the 근거 panel, if it was opened). Answers without a plan keep 차트로 보기.
+function visualCtx(cid, entry, pins, legacy) {
+  const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
+  return {
+    chart: (spec) => chartCard(spec, false),
+    diagram: (code, lang, n) => (lang === "mindmap" ? mindmapNode(app, code, { chat: { cid, eid: entry.id } })
+      : diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, `vp${n}`) })),
+    pin: (node, n) => pins.mark(node, { kind: "figure", n }, ".vp-acts"),
+    post: (target, want) => app.api(`${entryUrl}/visuals`, "POST", { target, want }),
+    changed: () => {
+      const panel = document.getElementById(`how-${entry.id}`);
+      if (panel?.childElementCount) builders.get(panel)?.();
+    },
+    legacy,
+  };
+}
+
 function context(cid, entry, pins = NO_PINS) {
   let blocks = 0, refs = 0, tables = 0, drawings = 0;
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
@@ -1387,6 +1450,7 @@ function context(cid, entry, pins = NO_PINS) {
         { kind: "diagram", text: code });
     },
     schedule: (code, lang) => scheduleNode(code, lang, { today: todayLocal(), mode: "read" }),
+    mindmap: (code) => mindmapNode(app, code, { chat: { cid, eid: entry.id } }),
     // Only a block the server found safe is drawn; any other stays a code block.
     svgPreview: (code, index) => (entry.svgs || []).includes(index)
       ? pins.mark(previewCard(`${entryUrl}/svg/${index}`, code, `${entry.id}-svg-${index}`, { lang: "svg", title: "SVG 그림" }),
@@ -1396,8 +1460,11 @@ function context(cid, entry, pins = NO_PINS) {
       app, code, source: `${entryUrl}/deck?block=${index}`, file: `${entryUrl}/deck.pptx?block=${index}`,
     }),
     // The n of a Markdown table is its place among the tables of this text, counted here (the server counts the same way).
-    table: (align, headCells, rows) => pins.mark(markdownTable(align, headCells, rows, `${entry.id}-md-${blocks++}`),
-      { kind: "mdtable", n: tables++ }),
+    table: (align, headCells, rows) => {
+      const n = tables++, node = markdownTable(align, headCells, rows, `${entry.id}-md-${blocks++}`);
+      if (pins !== NO_PINS && !entry.error) node.append(vplan.quickActions(entry, { from: "md_table", n }, visualCtx(cid, entry, pins)));
+      return pins.mark(node, { kind: "mdtable", n });
+    },
     openExternal: app.openExternal,
     fileRef: app.FEATURES.panel ? (text) => fileRef(text, entry, `${entry.id}-ref-${refs++}`) : undefined,
     diff: typeof diffView.block === "function" ? (text) => diffView.block(text) : undefined,
@@ -1781,6 +1848,7 @@ function answerNotes(entry) {
   const notes = [];
   if (again?.text) notes.push(callout("info", h("p", { class: "message" }, `${again.text}${again.at ? ` (${app.when(again.at)})` : ""}`)));
   if (entry.budget?.text) notes.push(callout("warn", h("p", { class: "message" }, entry.budget.text)));
+  if (entry.mindmap_check?.failed?.length) notes.push(callout("warn", h("p", { class: "message" }, "마인드맵을 그리지 못했습니다. 코드는 그대로 둡니다.")));
   return notes;
 }
 
@@ -1892,6 +1960,81 @@ function autopilotNote(entry) {
       open.length > 0 && [h("p", { class: "rs-hint" }, "확인할 것"), h("ul", null, items(open))]));
 }
 
+function editAnswer(cid, entry, url) {
+  const field = h("textarea", { class: "input answer-source", rows: "12", "aria-label": "답변 본문", spellcheck: "false" });
+  field.value = entry.text;
+  const preview = h("div", { class: "md answer-preview", hidden: true });
+  const history = h("input", { type: "checkbox", checked: entry.use_for_history !== false });
+  const submit = h("button", { class: "btn primary", type: "submit" }, "저장");
+  const cancel = btn("취소", () => { if (guard()) dialog.close(); });
+  const discard = btn("변경 버리기", () => dialog.close(), { kind: "danger", attrs: { hidden: true } });
+  const review = btn("미리보기", () => {
+    if (preview.hidden) {
+      fill(preview, renderText(field.value, summaryContext(entry)));
+      field.hidden = true;
+      preview.hidden = false;
+      review.textContent = "편집";
+    } else {
+      preview.hidden = true;
+      field.hidden = false;
+      review.textContent = "미리보기";
+      field.focus();
+    }
+  });
+  const dirty = () => field.value !== entry.text || history.checked !== (entry.use_for_history !== false);
+  function guard() {
+    if (submit.disabled) return false;
+    if (!dirty()) return true;
+    discard.hidden = false;
+    dialog.setError(new Error("저장하지 않은 수정 내용이 있습니다. 버리면 이전 답변이 유지됩니다."));
+    return false;
+  }
+  const leaving = (event) => { if (dirty()) { event.preventDefault(); event.returnValue = ""; } };
+  async function save() {
+    if (submit.disabled) return;
+    if (!dirty()) { dialog.close(); return; }
+    if (!field.value.trim()) { dialog.setError(new Error("답변 본문을 입력하세요.")); return; }
+    submit.disabled = discard.disabled = field.disabled = history.disabled = true;
+    try {
+      await app.api(url + "/edit", "POST", { text: field.value, revision: entry.edit_revision || "", use_for_history: history.checked });
+    } catch (error) {
+      dialog.setError(error);
+      submit.disabled = discard.disabled = field.disabled = history.disabled = false;
+      return;
+    }
+    dialog.close();
+    toast("답변을 저장했습니다.");
+    if (app.state.cid === cid) app.loadChat().catch(app.fail);
+  }
+  const revisions = [...(entry.edit_history || [])].reverse();
+  if (entry.original_text) revisions.unshift({ text: entry.original_text, at: "원문" });
+  const versions = revisions.map((version) => h("details", null, summary(version.at === "원문" ? "원문 보기" : when(version.at)),
+    h("pre", { class: "answer-original" }, version.text), btn(version.at === "원문" ? "원문으로 되돌리기" : "이 버전 불러오기", () => {
+      if (submit.disabled) return;
+      if (field.hidden) review.click();
+      field.value = version.text;
+      field.focus();
+      checkRefs();
+    }, { kind: "small" })));
+  const warning = h("p", { class: "help", role: "status" });
+  function checkRefs() {
+    const missing = [...field.value.matchAll(/근거\s*(표|그림)\s*(\d+)/g)].some(([, kind, n]) =>
+      Number(n) !== 1 || !(kind === "표" ? entry.result : entry.chart));
+    warning.textContent = missing ? "연결된 근거에 없는 표 또는 그림 번호가 있습니다." : "";
+    warning.hidden = !missing;
+  }
+  field.addEventListener("input", checkRefs);
+  field.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) { e.preventDefault(); save(); }
+  });
+  const dialog = openDialog({ title: "답변 수정", wide: true, guard,
+    body: [h("p", { class: "help" }, "본문만 바뀝니다. 원문과 근거는 보존됩니다. Ctrl 또는 ⌘ + Enter로 저장할 수 있습니다."),
+      field, preview, warning, h("label", { class: "check" }, history, "이후 질문에 수정한 답변 사용"), versions],
+    footer: [review, discard, cancel, submit], onSubmit: save, onClose: () => removeEventListener("beforeunload", leaving) });
+  addEventListener("beforeunload", leaving);
+  checkRefs();
+}
+
 function entryNode(cid, entry, turn, before) {
   if (entry.kind === "summary") return summaryEntry(entry);
   const result = entry.result;
@@ -1910,10 +2053,11 @@ function entryNode(cid, entry, turn, before) {
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   const pins = objects.scope(cid, entry);
   const tableBox = result && !single ? pins.button({ kind: "table" }) : null;
+  const vctx = visualCtx(cid, entry, pins, () => (result && !single ? autoChartNode(entry, result) : null));
   // A long answer is drawn in steps (answerText); one with pictures in its words is drawn whole, so that every
   // {{img:…}} is there for relpics.inline.
   // 언어 점검: an answer with stray runs left is drawn whole, so that every one gets its mark.
-  const stray = entry.koguard?.left > 0 && entry.koguard.left_scripts;
+  const stray = !entry.edited_at && entry.koguard?.left > 0 && entry.koguard.left_scripts;
   const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins))), stray)
     : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
     : answerText(cid, entry, pins));
@@ -1923,6 +2067,8 @@ function entryNode(cid, entry, turn, before) {
   const answer = h("article", { class: "answer", "aria-label": `답변: ${entry.question}` },
     single && pins.mark(h("div", { class: "stat" }, h("span", { class: "label" }, result.columns[0]),
       h("span", { class: "value" }, result.rows[0][0] === null ? "–" : cellText(result.rows[0][0]))), { kind: "number" }),
+    entry.edited_at && btn("수정됨 · 원문 보기", () => editAnswer(cid, entry, entryUrl),
+      { kind: "quiet small edit-stamp", attrs: { "data-key": `${entry.id}-original` } }),
     compactedNote(entry),
     autopilotNote(entry),
     koguard.reasoningSection(entry),
@@ -1931,27 +2077,40 @@ function entryNode(cid, entry, turn, before) {
     answerNotes(entry),
     wikinotes.box(entry, { app, cid, table: markdownTable, code: (text, lang, key) => codeBlock(text, { lang, key }) }),
     app.FEATURES.show && showView.rest(cid, entry),
-    entry.clarification && callout("info", h("p", { class: "message" }, keywords.decorate(entry.clarification)), {
-      head: "확인이 필요해요", glyph: "ask", action: btn("답하기", () => input.focus(), { kind: "small" }),
-    }),
-    entry.assumptions?.length > 0 && callout("warn", h("ul", null, entry.assumptions.map((a) => h("li", null, keywords.decorate(a)))),
-      { head: "이렇게 가정했어요" }),
     entry.error && errorBlock(entry, cid),
-    // The result table follows right below; a chart without one offers its own 표로 보기.
-    entry.chart && pins.mark(chartCard(entry.chart, !(result && !single)), { kind: "chart" }),
-    // The caption above and the copy buttons in the foot are the table's own (ui.js); an answer shows no card.
-    result && !single && pins.own(dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
-      card: false, caption: "표 1. 조회 결과",
-      actions: [tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null), tableBox] }), tableBox),
     relpics.strip(app, cid, entry, entryUrl), // relpics
-    result && !single && autoChartNode(entry, result));
+    vplan.figuresNode(entry, vctx));
+  const figure = entry.chart && pins.mark(chartCard(entry.chart, !(result && !single)), { kind: "chart" });
+  const sourceTable = result && !single && pins.own(dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
+      card: false, caption: "표 1. 조회 결과",
+      actions: [tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null), tableBox,
+        vplan.quickActions(entry, { from: "sql", n: 0 }, vctx)] }), tableBox);
+  const outputs = [figure && ["그림 1", figure], sourceTable && ["표 1", sourceTable]].filter(Boolean);
+  if (outputs.length) {
+    const refs = h("div", { class: "row answer-refs", "aria-label": "조회 근거" });
+    for (const [label, target] of outputs) {
+      target.tabIndex = -1;
+      refs.append(btn("근거 " + label, () => {
+        how.dispatchEvent(new Event("basis-open"));
+        requestAnimationFrame(() => {
+          drawCharts();
+          target.focus({ preventScroll: true });
+          target.scrollIntoView({ block: "nearest" });
+        });
+      }, { kind: "small", glyph: "doc", attrs: { "aria-controls": how.id } }));
+    }
+    answer.append(refs);
+  }
   pins.attach(answer);
   // Made now, in the same call as the answer text: cite.js hands the numbers of that text to it.
   const cited = app.FEATURES.cite && citeView.section(entry, { sql: app.advanced() });
 
   const documents = [cited || sourcesRow(entry), resultFiles(entry)].filter(Boolean);
-  const explain = basisView.has(entry, basisParts(entry, documents));
-  const buildHow = () => basisView.fillPanel(how, entry, basisParts(entry, documents));
+  const explain = !!outputs.length || basisView.has(entry, basisParts(entry, documents));
+  const buildHow = () => {
+    basisView.fillPanel(how, entry, basisParts(entry, documents));
+    if (outputs.length) how.prepend(h("div", { class: "basis-outputs" }, outputs.map(([, target]) => target)));
+  };
   builders.set(how, buildHow);
   // A number in the text opens the panel to show its item (cite.js).
   how.addEventListener("basis-open", () => {
@@ -1966,16 +2125,19 @@ function entryNode(cid, entry, turn, before) {
       (entry.text || result) && panelButton("슬라이드로", "slides", deck, () => fill(deck, deckViewer({
         app, source: app.sqlFree(`${entryUrl}/deck?block=auto`), file: app.sqlFree(`${entryUrl}/deck.pptx?block=auto`),
       })), `${entry.id}-slides`),
+      !entry.error && (entry.text || result) && vplan.footButton(entry, vctx),
       !entry.error && (entry.text || result) && btn(h("span", { class: "btn-lbl" }, "정정"), () => correct.open(cid, entry, turn),
         { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-fix`, "aria-label": "정정", "data-tip": "정정" } }),
-      entry.text && btn(h("span", { class: "btn-lbl" }, "답 복사"), () => copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다"),
-        { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답 복사", "data-tip": "답 복사" } }),
+      entry.text && !entry.error && btn(h("span", { class: "btn-lbl" }, "수정"), () => editAnswer(cid, entry, entryUrl),
+        { kind: "quiet small", glyph: "edit", attrs: { "data-key": `${entry.id}-edit`, "aria-label": "답변 수정", "data-tip": "답변 수정" } }),
+      entry.text && btn(h("span", { class: "btn-lbl" }, "답변 복사"), () => copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다"),
+        { kind: "quiet small", glyph: "copy", attrs: { "data-key": `${entry.id}-answer-copy`, "aria-label": "답변 복사", "data-tip": "답변 복사" } }),
       pins.answerButton(() => board.pin(cid, entry)),
       pins.foot(),
       !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
-  return research.decorate(cid, entry, h("section", { class: "entry" },  // research.js: a report's outline and sources
+  return research.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
       attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
 }
@@ -2008,6 +2170,7 @@ function printTurn(entry) {
 // print window, where "PDF로 저장" makes the PDF.
 function exportButton(entry, entryUrl, cid, turn) {
   const button = btn(h("span", { class: "btn-lbl" }, "내보내기"), () => openMenu(button, [
+    { label: "근거 포함 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "turn") },
     app.hasExcel() && { label: "엑셀 (.xlsx)", icon: "down",
       onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/answer.xlsx`), "askdb.xlsx") },
     (entry.text || entry.result) && { label: "파워포인트 (.pptx)", icon: "slides",
@@ -2022,7 +2185,7 @@ function exportButton(entry, entryUrl, cid, turn) {
 
 // 위키에 보내기 saves at once (wikisend.js); a deep research report goes through its own route.
 function wikiUrl(entry, entryUrl) {
-  return entry.research ? `${app.base()}/research/${encodeURIComponent(entry.research)}/wiki` : `${entryUrl}/wiki-note`;
+  return entry.research && !entry.edited_at ? `${app.base()}/research/${encodeURIComponent(entry.research)}/wiki` : `${entryUrl}/wiki-note`;
 }
 
 // The server's PDF of this answer: drawn as the share file is, with each web app as a picture of its first
@@ -2073,6 +2236,8 @@ function turnMenuButton(cid, entry, turn) {
     { label: "Markdown 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "turn") },
     { label: "여기까지 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "upto") },
     { label: "대화 전체 복사", icon: "copy", onSelect: () => copyMarkdown(cid, turn, "all") },
+    entry.text && { label: "이 답으로 마인드맵 만들기", icon: "mindmap",
+      onSelect: () => createMindmap(app, { type: "answer", cid, eid: entry.id }, { what: "이 답", title: String(entry.question || "").slice(0, 40) }) },
     app.FEATURES.evals && app.advanced() && "sep",
     app.FEATURES.evals && app.advanced() && { label: "평가 문항으로 추가", icon: "check",
       onSelect: () => evals.addCaseFrom({ question: entry.question, sql: entry.sql || "" }).catch(app.fail) },
@@ -2094,24 +2259,36 @@ function basisParts(entry, documents) {
 
 // --- charts -------------------------------------------------------------------------------------
 
-// Drawn at the width they have, and again when it changes.
+// A short answer has about 528px of other content (navigation, question, text, actions
+// and composer). Keep axis text full-sized by laying out a shorter plot on laptops.
+// Use the view height, not the composer, so typing never makes the chart jump.
 let resizing = null;
-const widths = new ResizeObserver((entries) => {
-  const waiting = entries.map((e) => e.target).filter((box) => {
-    if (!box.childElementCount) { draw(box); return false; }
-    return Math.round(box.clientWidth) !== box.drawnAt;
-  });
-  if (!waiting.length) return;
+function resizeCharts() {
   clearTimeout(resizing);
-  resizing = setTimeout(() => waiting.forEach(draw), 150);
+  resizing = setTimeout(drawCharts, 150);
+}
+const widths = new ResizeObserver((entries) => {
+  for (const { target: box } of entries) {
+    if (!box.childElementCount) draw(box);
+    else if (box.clientWidth !== box.drawnAt) resizeCharts();
+  }
 });
 
 function draw(box) {
-  const width = Math.round(box.clientWidth);
-  if (!width || width === box.drawnAt) return;
+  const width = box.clientWidth;
+  if (!width) return;
+  const reserve = width < 560 ? 584 : 528;  // on phones, actions and text wrap onto extra lines
+  const framed = width >= 560 && box.closest(".basis-outputs");
+  const maxHeight = framed ? Math.min(340, Math.max(180, root.clientHeight - 552))
+    : Math.min(340, Math.max(216, root.clientHeight - reserve));
+  if (width === box.drawnAt && maxHeight === box.drawnHeight) return;
+  const focus = box.contains(document.activeElement)
+    ? (document.activeElement.matches(".ch-tablebtn") ? ".ch-tablebtn" : ".ch-svg") : null;
   box.drawnAt = width;
+  box.drawnHeight = maxHeight;
   box.replaceChildren();
-  window.drawChart(box, document.getElementById("tip"), box.spec, { table: box.table });
+  window.drawChart(box, document.getElementById("tip"), box.spec, { table: box.table, maxHeight });
+  if (focus) box.querySelector(focus)?.focus({ preventScroll: true });
 }
 
 const drawCharts = () => items.querySelectorAll(".figure>.chart").forEach(draw);
@@ -2120,7 +2297,7 @@ const drawCharts = () => items.querySelectorAll(".figure>.chart").forEach(draw);
 function chartCard(spec, table) {
   const box = h("figure", { class: "chart" });
   box.table = table;
-  box.spec = spec.title ? { ...spec, title: `그림 1. ${spec.title}` } : spec;
+  box.spec = { ...spec, title: `그림 1. ${spec.title || "조회 결과"}` };
   widths.observe(box);
   return h("div", { class: "figure" }, box);
 }
@@ -2183,11 +2360,17 @@ function workingPending(item) {
   const beat = h("p", { class: "steps-beat" });
   const draftText = h("div", { class: "md" });
   const draft = h("div", { class: "steps-draft", hidden: true }, h("p", { class: "steps-draft-label" }, "답을 정리하는 중"), draftText);
+  // 성능 (perfline.js): '지금: 모델 응답 기다리는 중 · 18초', and the split when opened. Reads the newest running
+  // item that the status poll already brings (no poll of its own).
+  const perf = h("div", { class: "steps-perf", "data-key": "pending-perf" });
+  const answerId = item.id;
+  perfline.mount(perf, () => { const now = runningItem(); return now && now.id === answerId ? now.perf || null : null; },
+    { key: `ask-${answerId}` });
   fill(pendingBox, pendingEntry(item,
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
         h("b", null, "답을 만들고 있습니다"), item.autopilot && h("span", { class: "chip accent" }, "알아서 진행 중"), elapsed, stopButton),
-      list, crew, box, web, bar, time, conn, beat, over, quiet, draft,
+      list, crew, box, web, perf, bar, time, conn, beat, over, quiet, draft,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
   return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
     elapsed, beat, draft, draftText, shownDraft: "", web, crew };
@@ -2322,12 +2505,12 @@ function tickPending() {
 
 // --- empty states -------------------------------------------------------------------------------
 
-// One phrasing per kind of question, so that the rows do not read as the same sentence four times.
+// The example identifies the source, and previews the full, editable request on hover or focus.
 const TABLE_ASKS = [
-  (name) => `${name}에서 가장 큰 항목 5개를 보여줘`,
-  (name) => `${name}의 월별 추이를 보여줘`,
-  (name) => `${name}에서 비어 있는 값이 많은 열을 알려줘`,
-  (name) => `${name}의 행 수와 열 구성을 알려줘`,
+  ["bars", "상위 5개 비교", (name) => `${name}에서 가장 큰 항목 5개를 표로 비교해 줘`],
+  ["trend", "월별 추이 살펴보기", (name) => `${name}에 날짜가 있다면 월별 추이를 그래프로 보여 줘`],
+  ["search", "누락된 값 찾기", (name) => `${name}에서 비어 있는 값이 많은 열과 그 비율을 알려 줘`],
+  ["table", "표 구조 파악하기", (name) => `${name}의 행 수와 각 열의 의미를 알려 줘`],
 ];
 
 const REPO_TABLE = /^model\.git_(?!_)/;  // model.git_commits, … (a source named "git" gives model.git__x)
@@ -2335,17 +2518,32 @@ const REPO_TABLE = /^model\.git_(?!_)/;  // model.git_commits, … (a source nam
 function suggestions() {
   const { review, meta } = app.state;
   const found = (review?.metrics || []).filter((m) => m.file_status === "reviewed" && m.description)
-    .slice(0, 3).map((m) => `${m.description} 알려줘`);
+    .slice(0, 3).map((m) => ({ glyph: "gauge", title: m.description, source: "검토한 지표", text: `${m.description} 알려줘` }));
   let asked = 0;
   const repo = meta.tables.some((t) => t.table_name === "model.git_commits");
   for (const table of meta.tables) {
     if (found.length >= 4) break;
-    // The repository tables have their own group of starters; their descriptions make poor questions.
-    if (REPO_TABLE.test(table.table_name) || (repo && /__git_commits(_\d+)?$/.test(table.table_name))) continue;
-    if (table.description) found.push(TABLE_ASKS[asked++ % TABLE_ASKS.length](table.description));
+    if (!table.description || REPO_TABLE.test(table.table_name) || (repo && /__git_commits(_\d+)?$/.test(table.table_name))) continue;
+    const [glyph, title, prompt] = TABLE_ASKS[asked++];
+    const name = table.description.replace(/^(.+?) 의 /, "$1의 ");
+    found.push({ glyph, title, source: table.description.replace(/^(.+?) 의 /, "$1 / "), text: prompt(name) });
   }
-  if (found.length < 4 && meta.counts?.docs > 0) found.push("문서에서 중요한 내용을 찾아 요약해줘");
-  return found.length ? found : ["어떤 데이터가 있는지 알려줘"];
+  if (found.length < 4 && meta.counts?.docs > 0) {
+    found.push({ glyph: "doc", title: "핵심 내용 요약하기", source: "등록한 문서", text: "문서에서 중요한 내용을 찾아 요약해줘" });
+  }
+  return found.length ? found : [{ glyph: "src", title: "자료 둘러보기", source: app.state.id, text: "어떤 데이터가 있는지 알려줘" }];
+}
+
+// An example is an edit, never a submission. Keep an unfinished question (and its attachments) intact.
+function example({ glyph, title, source, text }, key) {
+  return h("button", { type: "button", "data-key": key, "data-tip": text, "aria-description": text, onclick: () => {
+    const draft = input.value;
+    if (draft.trimEnd().endsWith(text)) { input.focus(); return; }
+    if (draft.length + text.length + 1 > input.maxLength) { toast("입력할 수 있는 글자 수를 초과합니다."); return; }
+    reuse(draft.trim() ? `${draft}\n${text}` : text);
+  } }, h("span", { class: "suggest-icon" }, icon(glyph)),
+  h("span", { class: "suggest-copy" }, h("strong", null, title), source && h("span", null, source)),
+  icon("right", "s16"));
 }
 
 // 저장소 분석 starters (design repo-analytics 6.4): only when the repository tables are there; the ones about issues and
@@ -2367,8 +2565,7 @@ function repoSuggestions() {
 function repoGroup(texts) {
   return h("div", { class: "suggest", role: "group", "aria-labelledby": "suggest-repo-label" },
     h("p", { class: "suggest-label", id: "suggest-repo-label" }, "저장소 분석"),
-    texts.map((text, i) => h("button", { type: "button", "data-key": `suggest-repo-${i}`, onclick: () => reuse(text) },
-      h("span", null, text), icon("right"))));
+    texts.map((text, i) => example({ glyph: "git", title: text, text }, `suggest-repo-${i}`)));
 }
 
 // What a conversation is while it loads, in the heights of what comes: the question (34), its facts (20), three lines of
@@ -2391,8 +2588,9 @@ function paintEmpty() {
   const goSources = () => app.go("sources");
   if (plainNow()) {  // 일반 대화 needs no data: neither the sources nor a sync hold it
     fill(emptyBox, emptyState({ glyph: "chat", title: "무엇이든 물어보세요",
-      text: "일반 대화는 등록한 자료 없이 답합니다. 자료에서 찾아 답하게 하려면 아래에서 자료 질문으로 바꾸세요.",
-      actions: !project.sources.length && btn("자료 추가", () => { goSources(); openAdd(); },
+      text: project.sources.length ? "파일이나 표를 분석하려면 자료 질문으로 전환하세요." : "파일이나 표를 분석하려면 자료를 추가하세요.",
+      actions: project.sources.length ? btn("자료 질문으로 전환", () => chooseKind("data"),
+        { kind: "quiet", glyph: "table", attrs: { "data-key": "ask-use-data" } }) : btn("자료 추가", () => { goSources(); openAdd(); },
         { kind: "quiet", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
     return;
   }
@@ -2412,13 +2610,11 @@ function paintEmpty() {
       actions: btn("동기화", (e) => busy(e.currentTarget, async () => { goSources(); await startSync(); }),
         { kind: "primary", glyph: "sync", attrs: { "data-key": "ask-sync" } }) }));
   } else {
-    const line = [app.state.id, meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
+    const line = [app.projectName(), meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
       `${app.when(project.warehouse.synced_at)} 동기화`].filter(Boolean).join(" · ");
-    // Up to four suggestions as left-aligned rows with an arrow (design §5.10), not centred pills.
-    fill(emptyBox, emptyState({ glyph: "ask", title: "무엇이 궁금하세요?", text: line,
-      extra: status?.ai.ready && withRepo(h("div", { class: "suggest" }, suggestions().map((text, i) =>
-        h("button", { type: "button", "data-key": `suggest-${i}`, onclick: () => reuse(text) },
-          h("span", null, text), icon("right")))), repoSuggestions()) }));
+    fill(emptyBox, emptyState({ glyph: "askdb", title: "무엇이 궁금하세요?", text: line,
+      extra: status?.ai.ready && withRepo(h("div", { class: "suggest", role: "group", "aria-label": "예시 질문" },
+        suggestions().map((idea, i) => example(idea, `suggest-${i}`))), repoSuggestions()) }));
   }
 }
 
@@ -2643,6 +2839,7 @@ let shrink = { cid: null, busy: null, error: "" };  // 새 대화로 이어가�
 
 function gaugeBox() {
   const text = h("span", { class: "cu-text" });
+  const short = h("span", { class: "cu-short", "aria-hidden": "true" });
   const bar = h("progress", { class: "cu-bar", max: "100", value: "0" });
   const parts = h("ul", { class: "cu-parts" });
   const method = h("p", { class: "cu-method" });
@@ -2655,8 +2852,8 @@ function gaugeBox() {
   const error = h("p", { class: "error cu-error", role: "alert" });
   const slow = h("div", { class: "cu-slow" }, h("p", { class: "cu-slow-text" }, icon("warn", "s14"), h("span", null, SLOW)),
     h("div", { class: "row" }, again, compact), busyLine, error);
-  gauge = { text, bar, parts, method, noteLine, more, again, compact, busyLine, error, slow };
-  return h("div", { class: "composer-usage", hidden: true }, h("p", { class: "cu-line" }, text, bar), more, slow);
+  gauge = { text, short, bar, parts, method, noteLine, more, again, compact, busyLine, error, slow };
+  return h("div", { class: "composer-usage", hidden: true }, h("p", { class: "cu-line" }, text, short, bar), more, slow);
 }
 
 async function shorten(kind) {
@@ -2692,6 +2889,9 @@ function paintUsage(context) {
     context.compacting && "곧 앞부분을 요약합니다"].filter(Boolean).join(" · ");
   if (g.text.textContent !== line) g.text.textContent = line;
   g.text.title = [line, context.note].filter(Boolean).join("\n");
+  const brief = [used, known && percent !== null && `${num(percent)}%`, context.compacting && "곧 앞부분을 요약합니다"].filter(Boolean).join(" · ");
+  if (g.short.textContent !== brief) g.short.textContent = brief;
+  g.short.title = g.text.title;
   g.bar.hidden = !known || percent === null;
   g.bar.value = Math.max(0, Math.min(100, percent ?? 0));
   for (const name of ["ok", "warn", "high"]) g.bar.classList.toggle(`cu-${name}`, step === name);
@@ -2725,7 +2925,7 @@ function expected() {
   const { cid, status } = app.state;
   const chat = current();
   if (!status?.ai.ready) return "";
-  const line = (estimate) => `예상 답변 시간: ${estimate?.n ? estimateText(estimate) : "아직 기록이 없습니다"}`;
+  const line = (estimate) => estimate?.n ? `예상 답변 시간: ${estimateText(estimate)}` : "";
   if (chat) return line(chat.estimate);
   return cid === "new" && estimates.has(modelName()) ? line(estimates.get(modelName())) : "";
 }
@@ -2739,9 +2939,7 @@ const canAttach = () => app.FEATURES.attach && !!app.state.project && !!app.stat
 // Why a question must wait for the tray of this tab; "" when it need not.
 function holding() {
   if (!app.FEATURES.attach) return "";
-  const states = trayOf(app.state.cid).map((i) => i.state);
-  if (states.some((state) => state === "uploading" || state === "reading")) return READING;
-  return states.some((state) => UNREAD.includes(state)) ? STALLED : "";
+  return trayOf(app.state.cid).some((item) => UNREAD.includes(item.state)) ? READING : "";
 }
 
 // One quiet line over the box while the data is not the newest: questions are answered all the same, from the
@@ -2765,38 +2963,47 @@ function waitingFor() {
   if (states.includes("uploading")) return "첨부 파일을 올리는 중입니다.";
   if (project?.busy === "sync") {
     const info = syncInfo();
-    return [info.label, info.detail, project.sync.item].filter(Boolean).join(" · ");
+    return [info.label, info.detail, project.sync.item, project.sync.current?.step].filter(Boolean).join(" · ");
   }
-  if (states.includes("stalled")) return STALLED;
   return chats?.busy === "ask" ? "다른 답변이 끝나면 첨부 파일을 읽습니다." : "첨부 파일 읽기를 기다립니다.";
 }
 
 function waitNote(running, built) {
   waitLine = h("p", { class: "message" }, waitingFor());
   const actions = h("div", { class: "row" },
-    built && btn(running ? "읽기 중지하고 첨부 없이 보내기" : "첨부 없이 보내기", (e) => busy(e.currentTarget, sendWithout),
+    built && btn("읽는 파일 빼고 보내기", (e) => busy(e.currentTarget, sendWithout),
       { kind: "small", attrs: { "data-key": "att-without" } }),
-    running && btn("읽기 중지", (e) => busy(e.currentTarget, stopReading), { kind: "quiet small", attrs: { "data-key": "att-stop" } }),
     running && btn("진행 상황 보기", () => app.go("sources"), { kind: "quiet small" }));
   return callout("info", [waitLine, !built && h("p", null, "첫 동기화가 끝나야 질문할 수 있습니다.")],
     { head: "질문이 기다리는 중입니다", action: actions });
 }
 
-// Ends the sync that is running; the data of before stays. Files it had not read are marked so.
-async function stopReading() {
-  const base = app.base();
-  stall("읽기를 중지했습니다");
-  unread.asked = false;
-  await app.api(`${base}/sync/cancel`, "POST");
-  for (let i = 0; i < 100 && base === app.base() && app.state.project.busy === "sync"; i += 1) {
-    await new Promise((done) => setTimeout(done, 200));
-    await app.loadProject();
-  }
-  if (base === app.base()) await app.loadChats();  // the list says "busy" too, and would still hold the question
-  app.render();
+// Each deadline runs independently of polling. A dead connection or a sync that never
+// reports completion must not keep this tab's question waiting.
+function finishAttachment(item, state, notes = []) {
+  unread.active.delete(item);
+  clearTimeout(item.deadline);
+  item.abort?.abort();
+  Object.assign(item, { state, notes, abort: null, deadline: null });
 }
 
-// Takes what is not read out of the tray and sends the question with the rest.
+function stopIfUnused() {
+  if (everyItem().some((item) => item.state === "reading")) return;
+  clearTimeout(unread.timer);
+  unread.timer = null;
+  unread.poll?.abort();
+  const id = unread.sync;
+  unread.sync = null;
+  if (id) attachmentRequest(`${app.base()}/sync/cancel`, "POST", { sync_id: id }).catch(() => {});
+}
+
+function cancelAttachment(item, reason = "첨부를 취소했습니다.") {
+  finishAttachment(item, "stalled", [reason]);
+  stopIfUnused();
+  repaint();
+}
+
+// Only the current tray changes. Never cancel a sync that someone else started.
 async function sendWithout() {
   if (!input.value.trim()) { toast("질문을 입력하세요"); input.focus(); return; }
   const tab = peek(app.state.cid);
@@ -2804,38 +3011,33 @@ async function sendWithout() {
   leaving = true;
   try {
     const left = tab.tray.filter((i) => UNREAD.includes(i.state));
+    for (const item of left) finishAttachment(item, "stalled");
     tab.tray = tab.tray.filter((i) => !left.includes(i));
-    for (const item of left) forgetUnread(item.path);
-    if (app.state.project.busy === "sync") await stopReading();
+    stopIfUnused();
+    paintComposer();
+    await submit();
   } finally {
     leaving = false;
+    repaint();
   }
-  paintComposer();
-  await submit();
-}
-
-// A file nobody holds in a tray any more is not read for its own sake.
-function forgetUnread(path) {
-  if (path && !everyItem().some((i) => i.path === path && i.state === "reading")) unread.paths.delete(path);
 }
 
 function repaint() {
   if (app.state.view === "ask" && !root.hidden) paintComposer();
 }
 
-// The refusals that need no request, in the server's words.
 function refusal(file) {
   const name = file.name || "";
+  if (!file.size) return "빈 파일(0바이트)은 읽을 수 없습니다.";
   if (/\.zip$/i.test(name)) return "zip 은 자료 추가에서 올리세요";
   const dot = name.lastIndexOf(".");
   if (dot > 0 && !EXTENSIONS.includes(name.slice(dot + 1).toLowerCase())) return "지원하지 않는 형식";
   return file.size > MAX_BYTES ? "파일이 너무 큽니다" : "";
 }
 
-// Files from the picker, a drop or a paste: into the tray of the open tab, then to the server.
 function attach(found) {
   if (!canAttach() || !found.length) return;
-  const tab = app.tabs.cache(app.state.cid), base = app.base();
+  const tab = app.tabs.cache(app.state.cid);
   for (const file of found) {
     if (tab.tray.filter((i) => i.state !== "refused").length >= MAX_ATTACHED) {
       toast(`첨부는 ${MAX_ATTACHED}개까지입니다.`);
@@ -2845,129 +3047,200 @@ function attach(found) {
     const item = { key: ++keys, name: file.name || "파일", path: null, state: reason ? "refused" : "uploading",
       notes: reason ? [reason] : [] };
     tab.tray = [...tab.tray, item];
-    if (reason) continue;
-    sending += 1;
-    queue = queue.then(() => store(base, tab, item, file)).catch(app.fail).finally(() => {
-      sending -= 1;
-      repaint();
-      watch();
-    });
+    if (!reason) {
+      item.file = file;
+      enqueue(tab, item);
+    }
   }
   repaint();
 }
 
-async function store(base, tab, item, file) {
-  // Not sent once it was taken out of the tray or another project was opened.
-  while (base === app.base() && tab.tray.includes(item)) {
-    try {
-      const data = await upload.attach(base, file);
-      const stored = data.stored?.[0];
-      if (!tab.tray.includes(item)) return;  // taken out while it was being sent
-      if (!stored) {
-        Object.assign(item, { state: "refused", notes: [data.refused?.[0]?.reason || "올리지 못했습니다"] });
-      } else if (base === app.base()) {
+function enqueue(tab, item) {
+  const base = app.base(), turn = app.state.turn, controller = new AbortController();
+  unread.active.add(item);
+  Object.assign(item, { state: "uploading", notes: [], abort: controller });
+  item.deadline = setTimeout(() => cancelAttachment(item, "2분 안에 올리지 못했습니다. 연결을 확인한 뒤 다시 시도하세요."), 120000);
+  const active = () => turn === app.state.turn && tab.tray.includes(item) && !controller.signal.aborted;
+  queue = queue.then(async () => {
+    while (active()) {
+      try {
+        const data = await upload.attach(base, item.file, controller.signal);
+        if (!active()) return;
+        const stored = data.stored?.[0];
+        if (!stored) {
+          finishAttachment(item, "refused", [data.refused?.[0]?.reason || "올리지 못했습니다"]);
+          delete item.file;
+          return;
+        }
+        for (const other of tab.tray) {
+          if (other !== item && other.path === stored.path) finishAttachment(other, "refused");
+        }
         tab.tray = tab.tray.filter((other) => other === item || other.path !== stored.path);
-        Object.assign(item, { path: stored.path, name: stored.path, state: "reading", replaced: !!stored.replaced });
-        unread.paths.add(stored.path);
-        unread.rounds = 0;
-      }
-      return;
-    } catch (error) {
-      if (error.code !== "busy") {
-        Object.assign(item, { state: "refused", notes: [error.message] });
-        if (error.status === 401) app.loadStatus().catch(() => {});  // shows that the session ended
+        Object.assign(item, { path: stored.path, name: stored.path, replaced: !!stored.replaced });
+        delete item.file;
+        readAgain(item);
         return;
+      } catch (error) {
+        if (!active()) return;
+        if (error.code !== "busy") {
+          finishAttachment(item, "stalled", [error.message]);
+          if (error.status === 401) app.loadStatus().catch(() => {});
+          return;
+        }
+        await new Promise((done) => setTimeout(done, 3000));
       }
-      // The first attachment makes the bundle, which has to wait for a running sync.
-      await new Promise((done) => setTimeout(done, 3000));
     }
-  }
-}
-
-// Looks once a second while a stored file is not yet read.
-function watch() {
-  if (unread.timer || unread.looking || !unread.paths.size) return;
-  unread.timer = setTimeout(async () => {
-    unread.timer = null;
-    unread.looking = true;
-    try {
-      await settle();
-    } catch (error) {
-      if (error.status === 404) stall("첨부 자료가 지워졌습니다");
-      else unread.after = Date.now() + 5000;  // a lost connection has its own banner
-    }
-    unread.looking = false;
-    repaint();
-    watch();
-  }, 1000);
-}
-
-// Reads the states of what was attached, and asks for the quick sync that is still needed.
-async function settle() {
-  const { project } = app.state, base = app.base();
-  if (sending || !project || Date.now() < unread.after) return;
-  // A running sync is waited for; an automatic one is replaced by ours.
-  if (project.busy === "sync" && !project.sync.auto) return;
-  const data = await app.api(`${base}/sources/${upload.ATTACHMENTS}/files`);
-  if (base !== app.base()) return;
-  const listed = new Map(data.files.map((file) => [file.path, file]));
-  for (const path of [...unread.paths]) {
-    const file = listed.get(path);
-    if (file?.state === "pending") continue;
-    unread.paths.delete(path);
-    for (const item of everyItem()) {
-      if (item.path !== path || item.state === "refused") continue;
-      if (!file) Object.assign(item, { state: "refused", notes: ["자료에서 지워진 파일입니다"] });
-      else Object.assign(item, { state: file.state, document: file.document, tables: file.tables.length,
-        notes: [...file.notes, ...(item.replaced ? ["같은 이름의 파일을 덮어썼습니다"] : [])] });
-    }
-  }
-  if (!unread.paths.size) { unread.asked = false; return; }
-  if (unread.asked) {  // the sync asked for here has ended, and files are still not read
-    unread.asked = false;
-    const { error, cancelled } = app.state.project.sync;
-    if (error) return stall("동기화하지 못했습니다. 자료에서 확인하세요");
-    if (cancelled) return stall("동기화를 중지했습니다");
-    unread.rounds += 1;  // added after that sync began: once more
-    if (unread.rounds > 2) return stall("읽지 못했습니다. 자료에서 확인하세요");
-  }
-  if (app.state.chats?.busy === "ask") return;  // no sync while an answer is being made
-  try {
-    // Without a warehouse there is nothing to append to: the first full sync.
-    await app.api(`${base}/sync`, "POST", project.warehouse.exists ? { quick: true } : { pull: true });
-  } catch (error) {
-    if (error.code !== "busy") return stall(error.message);
-    unread.after = Date.now() + 5000;
-    return;
-  }
-  unread.asked = true;
-  app.state.justSynced = false;
-  await app.loadProject();
-  app.render();
-  app.schedule();
-}
-
-function stall(reason) {
-  for (const item of everyItem()) {
-    if (item.state === "reading" && unread.paths.has(item.path)) Object.assign(item, { state: "stalled", notes: [reason] });
-  }
-  unread.paths.clear();
+  }).catch(app.fail).finally(() => { repaint(); watch(); });
 }
 
 function readAgain(item) {
-  Object.assign(item, { state: "reading", notes: [] });
-  unread.paths.add(item.path);
-  unread.rounds = 0;
+  if (!item.path) {
+    enqueue(peek(app.state.cid), item);
+    repaint();
+    return;
+  }
+  const retry = item.state === "failed" || item.retry;
+  finishAttachment(item, "reading");
+  unread.active.add(item);
+  Object.assign(item, { retry, rounds: 0, mark: null, started: Date.now() });
+  item.deadline = setTimeout(() => cancelAttachment(item, "5분 동안 읽기 진행을 확인하지 못했습니다. 다시 읽거나 파일을 나눠 주세요."), 300000);
   unread.after = 0;
   repaint();
   watch();
 }
 
+// Cancel both fetch and response-body reads. The timer also releases a stalled transport.
+async function attachmentRequest(url, method = "GET", body, controller = new AbortController()) {
+  const { signal } = controller;
+  let stop;
+  const aborted = new Promise((_, reject) => {
+    stop = () => reject(new Error("서버 응답이 늦습니다."));
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    return await Promise.race([app.api(url, method, body, { signal }), aborted]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+function watch() {
+  if (unread.timer || unread.poll || !everyItem().some((item) => item.state === "reading")) return;
+  const batch = unread;
+  batch.timer = setTimeout(async () => {
+    batch.timer = null;
+    const controller = new AbortController();
+    batch.poll = controller;
+    try {
+      await settle(batch, controller);
+    } catch (error) {
+      if (batch !== unread) return;
+      if (error.status === 404) stall("첨부 자료가 지워졌습니다");
+      else if (!controller.signal.aborted) batch.after = Date.now() + 5000;
+    } finally {
+      batch.poll = null;
+      if (batch === unread) { repaint(); watch(); }
+    }
+  }, 1000);
+}
+
+function stall(reason) {
+  for (const item of everyItem()) {
+    if (item.state === "reading") finishAttachment(item, "stalled", [reason]);
+  }
+  stopIfUnused();
+}
+
+async function settle(batch, controller) {
+  const { project } = app.state, base = app.base();
+  const stale = () => batch !== unread || controller.signal.aborted;
+  const reading = everyItem().filter((i) => i.state === "reading");
+  if (!reading.length || !project || Date.now() < batch.after) return;
+  if (project.busy === "sync" && !project.sync.auto) {
+    // Count new work, never repeated heartbeats. A large file can make progress for up to 15 minutes.
+    const step = project.sync.current;
+    if (step?.source === upload.ATTACHMENTS && step.step) {
+      for (const item of reading) {
+        const mark = [step.path, step.step].join("|");
+        if (item.mark === mark) continue;
+        item.mark = mark;
+        clearTimeout(item.deadline);
+        item.deadline = setTimeout(() => cancelAttachment(item, "첨부 읽기 제한 시간을 넘겼습니다. 파일을 나눠서 다시 시도하세요."),
+          Math.min(300000, Math.max(0, item.started + 900000 - Date.now())));
+      }
+    }
+    return;
+  }
+  if (everyItem().some((i) => i.state === "uploading")) return;
+  const data = await attachmentRequest(`${base}/sources/${upload.ATTACHMENTS}/files`, "GET", undefined, controller);
+  if (stale()) return;
+  const listed = new Map(data.files.map((file) => [file.path, file]));
+  const pending = [];
+  for (const item of reading) {
+    if (item.state !== "reading") continue;
+    const file = listed.get(item.path);
+    if (!file) finishAttachment(item, "refused", ["자료에서 지워진 파일입니다"]);
+    else if (file.state === "pending" || (file.state === "failed" && item.retry)) pending.push(item);
+    else if (!["ready", "failed"].includes(file.state)) finishAttachment(item, "stalled", ["읽기 상태를 확인하지 못했습니다."]);
+    else {
+      const notes = [...(file.notes || [])];
+      if (file.state === "failed" && !notes.length) notes.push("읽을 수 있는 내용이 없습니다.");
+      if (item.replaced) notes.push("같은 이름의 파일을 덮어썼습니다");
+      finishAttachment(item, file.state, notes);
+      Object.assign(item, { document: file.document, tables: file.tables?.length || 0 });
+    }
+  }
+  const last = batch.sync;
+  batch.sync = null;
+  if (!pending.length) return;
+  if (last && last === project.sync.sync_id && (project.sync.error || project.sync.cancelled)) {
+    return stall(project.sync.error ? "동기화하지 못했습니다. 자료에서 오류를 확인하세요." : "동기화를 중지했습니다.");
+  }
+  if (app.state.chats?.busy === "ask") return;
+  if (pending.some((item) => item.rounds >= 3)) return stall("읽기를 완료하지 못했습니다. 자료에서 오류를 확인하세요.");
+  const retry = pending.filter((item) => item.retry);
+  try {
+    // A failed parse is cached. Reopen only those paths, then rebuild the attachment source.
+    for (const item of retry) {
+      await attachmentRequest(`${base}/skipped/retry`, "POST", { source: upload.ATTACHMENTS, path: item.path }, controller);
+      if (stale()) return;
+    }
+    const mode = retry.length ? { sources: [upload.ATTACHMENTS], pull: false } : { quick: true };
+    // Let the start reply deliver its id even if the last file was cancelled while starting.
+    const run = await attachmentRequest(`${base}/sync`, "POST", { ...mode, attachment: true });
+    if (stale()) {
+      if (run.sync_id && batch === unread) {
+        attachmentRequest(`${base}/sync/cancel`, "POST", { sync_id: run.sync_id }).catch(() => {});
+      }
+      return;
+    }
+    batch.sync = run.sync_id;
+    for (const item of pending) {
+      if (item.state !== "reading") continue;
+      item.retry = false;
+      item.rounds += 1;
+    }
+  } catch (error) {
+    if (stale()) return;
+    if (error.code !== "busy") return stall(error.message);
+    batch.after = Date.now() + 5000;
+    return;
+  }
+  app.state.justSynced = false;
+  app.loadProject().then(() => {
+    if (batch === unread) { app.render(); app.schedule(); }
+  }).catch(() => {});
+  batch.after = Date.now() + 2000;
+}
+
 function takeOut(item) {
   const tab = peek(app.state.cid);
   if (!tab) return;
+  finishAttachment(item, "refused");
   tab.tray = tab.tray.filter((other) => other !== item);
-  forgetUnread(item.path);
+  stopIfUnused();
   paintComposer();
   input.focus();
 }
@@ -2984,7 +3257,9 @@ function trayChip(item) {
   return h("span", { class: `chip ${tone}`.trim(), title: item.name },
     moving && h("span", { class: "spin", "aria-hidden": "true" }),
     h("span", { translate: "no" }, short(item.name)), h("span", null, `· ${chipState(item)}`),
-    item.state === "stalled" && btn("다시 읽기", () => readAgain(item), { kind: "quiet small", attrs: { "data-key": `att-again-${item.key}` } }),
+    moving && btn("취소", () => cancelAttachment(item), { kind: "quiet small", attrs: {
+      "aria-label": `${item.name} 첨부 취소`, "data-key": `att-cancel-${item.key}` } }),
+    (item.state === "stalled" || item.state === "failed") && btn(item.path ? "다시 읽기" : "다시 올리기", () => readAgain(item), { kind: "quiet small", attrs: { "data-key": `att-again-${item.key}` } }),
     btn(null, () => takeOut(item), { kind: "quiet iconbtn small", glyph: "x",
       attrs: { "aria-label": `첨부에서 빼기: ${item.name}`, title: "첨부에서 빼기", "data-key": `att-x-${item.key}` } }));
 }
@@ -3245,6 +3520,7 @@ async function submit(given, once = null) {
   const shown = own ? (tab.shots || []).filter((i) => i.state === "ready") : [];
   // 중요 키워드 색 강조: off | model | auto; with off the model is not asked to mark words at all.
   const body = { question, keywords: app.keywords().mode };
+  if (tab.mindmap) { body.mindmap = tab.mindmap; delete tab.mindmap; }  // 이 주제로 질문하기: for this one question
   const kind = kindOf();  // of the conversation as it is shown: a new one is made in it
   const picks = kind === "plain" ? (tab.picks || []) : [];  // @ picks: this message only, 일반 대화 only
   if (picks.length) body.picks = picks;
@@ -3324,7 +3600,7 @@ async function submit(given, once = null) {
     if (attached && tab.diff === attached) delete tab.diff;
     if (picks.length && tab.picks === picks) delete tab.picks;  // the next message starts without them
     // The tray is emptied of what went with the question; files added meanwhile stay.
-    if (app.FEATURES.attach) tab.tray = tab.tray.filter((i) => !carried.includes(i) && i.state !== "refused");
+    if (app.FEATURES.attach) tab.tray = tab.tray.filter((i) => !carried.includes(i) && i.state !== "refused" && i.state !== "stalled");
     tab.shots = (tab.shots || []).filter((i) => !shown.includes(i) && i.state !== "refused");
     if (paths.length && pending?.id === tab.sent?.id) endPending();  // drawn again with its files
   } else if (state.cid === cid || state.cid === from) {

@@ -189,7 +189,7 @@ def shown(project: Project, rel: str, scanned: dict) -> list[tuple[str, str, int
 def attached(project: Project, page: wiki.Page) -> str:
     """What the warehouse gets after the page's own text, each part marked as attached words."""
     out, total = [], 0
-    scanned = wiki_links.scan(page.raw.decode("utf-8", "replace"))
+    scanned = wiki_links.scan_page(page.rel, page.raw.decode("utf-8", "replace"))
     for name, alt, _, record in shown(project, page.rel, scanned):
         text = record["text"][:min(PER_ASSET, PER_PAGE - total)]
         if not text:

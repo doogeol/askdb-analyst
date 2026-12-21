@@ -12,6 +12,10 @@ import { attach as attachFold } from "./treefold.js";
 import * as ao from "./autoorg.js";
 import * as bz from "./busy.js";
 import * as busymodel from "./busymodel.js";
+import { isPage, stemOf, typeOf } from "./wikipath.js";
+import { noteText } from "./mdxview.js";
+import { createSelection, macToggle, topmost } from "./selection.js";
+import { withoutPaths } from "./treestore.js";
 
 // A fine pointer (mouse, pen) can drag; a touch screen scrolls and long-presses. Read when needed, never at load.
 const FINE = { get matches() { return window.matchMedia("(pointer: fine)").matches; } };
@@ -99,7 +103,7 @@ const field = (label, input, id) => h("div", { class: "field" }, h("label", { fo
 
 export function createTree(host) {
   const app = host.app;
-  const el = h("div", { class: "wk-tree", role: "tree", "aria-label": "문서 트리" });
+  const el = h("div", { class: "wk-tree", role: "tree", "aria-multiselectable": "true", "aria-label": "문서 트리" });
   let loadedFor = null;           // the project whose 정렬 was read
   let rowOf = new Map();          // row element -> its row
   let selected = null;            // a folder chosen in the tree or the breadcrumb
@@ -281,22 +285,26 @@ export function createTree(host) {
     const aiWord = ai === "ready" ? "AI 제안 도착" : ai === "running" ? "AI 작성 중" : ai === "failed" ? "AI 답을 받지 못함" : "";
     // The kind is said first (never only coloured); the name follows with the words that are seen (treekinds.css).
     const kind = trash ? "archived" : folder ? "folder" : row.pinned ? "pinned" : "note";
+    const mdx = row.type === "page" && typeOf(row.p.path) === "mdx";
     const label = folder ? `폴더 ${title}, 문서 ${num(row.count)}개` + (aiGlyph ? `, ${aiMark.tip}` : "") : trash ? `휴지통 ${num(row.count)}개`
-      : [row.pinned ? "고정됨 위키 노트" : "위키 노트", title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");
+      : [row.pinned ? (mdx ? "고정됨 MDX 노트" : "고정됨 위키 노트") : mdx ? "MDX 노트" : row.p?.mindmap ? "마인드맵 노트" : "위키 노트", title, word, aiWord, late && "점검 필요", stuck && "저장하지 못한 글"].filter(Boolean).join(" ");
     const draggable = FINE.matches && !row.pinned
       && ((row.type === "page" && row.p.kind !== "index") || (folder && !row.system));
     const key = trash ? "wk-trash" : row.pinned ? `wk-pin ${row.p.path}` : folder ? `wk-f ${row.path}` : `wk-p ${row.p.path}`;
     const node = h("div", { class: `wk-trow${isPicked ? " is-picked" : ""}${clip.some((c) => c.path === (folder ? row.path : row.p?.path)) ? " is-cut" : ""}${folder ? " is-folder" : ""}${trash ? " is-trash" : ""}${row.system ? " is-system" : ""}`, role: "treeitem",
       "data-kind": kind, tabindex: "-1", "data-key": key, "data-row": row.id, "aria-level": String(row.level),
-      "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(isSelected), "aria-label": label,
-      title: !folder && !trash && row.p.html ? `${title} · ${HTML_NOTE}` : title, draggable: draggable ? "true" : null },
+      "aria-expanded": folder ? String(row.open) : null, "aria-selected": String(isSelected),
+      "aria-label": folder ? `폴더 ${title} ${num(row.count)}` : label,
+      "aria-description": folder ? label : null,
+      title: folder ? label : !trash && row.p.html ? `${title} · ${HTML_NOTE}` : title, draggable: draggable ? "true" : null },
     h("span", { class: "wk-tchev", "aria-hidden": "true" }, folder && icon("chev")),
-    icon(trash ? "trash" : folder ? (row.system ? "book" : row.open ? "folder-open" : "folder") : row.pinned ? "pin" : row.p.html ? "code" : "doc", "wk-tglyph kind-ico"),
+    icon(trash ? "trash" : folder ? (row.system ? "book" : row.open ? "folder-open" : "folder") : row.pinned ? "pin" : row.p.mindmap ? "mindmap" : row.p.html ? "code" : "doc", "wk-tglyph kind-ico"),
     h("span", { class: "wk-tname" }, title),
+    mdx && h("span", { class: "wk-mdxbadge", "aria-hidden": "true" }, "MDX"),
     stuck && h("span", { class: "wk-dot", "aria-hidden": "true" }),
     late && h("span", { class: "wk-duedot", "aria-hidden": "true" }),
     // the proposal's mark takes the status chip's place, so that the title is still read
-    ai === "ready" ? h("span", { class: "chip info wk-aichip", "aria-hidden": "true" }, aiWord) : chip,
+    !folder && " ", ai === "ready" ? h("span", { class: "chip info wk-aichip", "aria-hidden": "true" }, aiWord) : chip,
     aiGlyph,
     (folder || (trash && row.count > 0)) && " ",
     (folder || (trash && row.count > 0)) && h("span", { class: "wk-tcount", "aria-hidden": "true" }, num(row.count)),
@@ -435,7 +443,7 @@ export function createTree(host) {
       if (!here || e.shiftKey || !["KeyX", "KeyV", "KeyA"].includes(e.code)) return;
       if (e.code === "KeyX" && selectable(here)) { clip = sel.size && sel.has(keyOf(here)) ? picked() : [itemOf(here)]; paint(); toast(`${num(clip.length)}개를 잘라냈습니다. 놓을 폴더에서 Ctrl+V 를 누르세요.`); }
       else if (e.code === "KeyV") pasteInto(here);
-      else if (e.code === "KeyA") pick(rows().map((n) => rowOf.get(n)).filter((r) => r && selectable(r) && r.type === here.type && dirOf(r.type === "folder" ? r.path : r.p.path) === dirOf(here.type === "folder" ? here.path : here.p.path)));
+      else if (e.code === "KeyA") { sel.all(order()); repaint(); }
       e.preventDefault();
       return;
     }
@@ -443,16 +451,17 @@ export function createTree(host) {
     const row = rowOf.get(node);
     if (!row) return;
     const list = rows(), i = list.indexOf(node);
-    const go = (target) => target?.focus();
+    // A move of the keyboard: with nothing chosen, the row it reaches is where a Shift range starts.
+    const go = (target) => { const r = target && rowOf.get(target); if (r && selectable(r) && !sel.size) sel.place(keyOf(r)); target?.focus(); };
     const level = Number(node.getAttribute("aria-level"));
     const folder = row.type === "folder";
     const menuKey = e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
     if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && selectable(row)) {
       const to = list[i + (e.key === "ArrowUp" ? -1 : 1)];
       if (!to || !rowOf.get(to) || !selectable(rowOf.get(to))) return;
-      if (!sel.size) { anchor = keyOf(row); sel.set(anchor, itemOf(row)); }
-      to.focus();
-      rangeTo(to);
+      if (!sel.size || !sel.anchor) sel.place(keyOf(row));
+      rowFocus = to.dataset.row;
+      rangeTo(to);   // drawn anew: the keyboard goes to the new element of the same row
     } else if (e.key === "Escape" && (sel.size || selecting || clip.length)) { clip = []; endPick(); }
     else if (e.key === "ArrowDown") go(list[i + 1]);
     else if (e.key === "ArrowUp") go(list[i - 1]);
@@ -464,9 +473,10 @@ export function createTree(host) {
     } else if (e.key === "ArrowLeft") {
       if (folder && row.open) toggle(row.path, false);
       else go(list.slice(0, i).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
-    } else if (e.key === "Enter" || e.key === " ") activate(row);
+    } else if ((e.key === "Enter" || e.key === " ") && !(selecting && selectable(row))) activate(row);
     else if (e.key === "F2") rename(row);
     else if (e.key === "Delete") { if (sel.size > 1 && sel.has(keyOf(row))) deleteMany(picked()); else remove(row); }
+    else if ((e.key === "Enter" || e.key === " ") && selecting && selectable(row)) togglePick(row);
     else if (menuKey) menu(node);
     else if (e.key.length === 1) {
       // type-ahead: letters typed within 700 ms make one prefix
@@ -497,9 +507,13 @@ export function createTree(host) {
     node.focus({ preventScroll: true });  // Safari does not focus on click by itself
     rove(node);
     if (swallow) { swallow = false; return; }
-    if (selectable(row) && e.shiftKey) { rangeTo(node); return; }
+    if (selectable(row) && e.shiftKey) { rangeTo(node, e.ctrlKey || e.metaKey); return; }
     if (selectable(row) && (e.ctrlKey || e.metaKey || (selecting && !e.target.closest(".wk-tchev")))) { togglePick(row); return; }
-    if (sel.size && !selecting) { sel.clear(); paintBar(); }
+    if (!selecting) {   // a plain click: nothing stays chosen, and a later Shift+click starts here
+      const had = sel.size > 0;
+      if (selectable(row)) sel.place(keyOf(row)); else sel.clear();
+      if (had) repaint();
+    }
     activate(row);
   }
 
@@ -507,6 +521,7 @@ export function createTree(host) {
     const node = e.target.closest?.(".wk-trow");
     if (!node || !rowOf.get(node)) return;
     if (press || FINE.matches === false) { e.preventDefault(); return; }  // a long press is ours (below)
+    if (macToggle(e) && selectable(rowOf.get(node))) { e.preventDefault(); node.focus({ preventScroll: true }); togglePick(rowOf.get(node)); return; }
     e.preventDefault();
     node.focus({ preventScroll: true });
     rove(node);
@@ -534,8 +549,11 @@ export function createTree(host) {
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
         { label: "복사본 만들기", icon: "copy", onSelect: () => duplicate(item) },
+        !p.built && p.kind !== "index" && { label: typeOf(p.path) === "mdx" ? "마크다운으로 바꾸기" : "MDX로 바꾸기", icon: "edit",
+          onSelect: () => convertDialog(item) },
         { label: pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => pin(p, !pinned) },
         ...ao.itemItems("wiki", [p.path]),
+        { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => host.mindmap({ type: "notes", paths: [p.path] }, { what: `노트 '${p.title}'`, title: p.title }) },
         "sep",
         p.built ? (p.status === "rejected"
           ? { label: "되살리기", icon: "history", onSelect: () => host.restore(p) }
@@ -556,6 +574,7 @@ export function createTree(host) {
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },
         clip.length > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => pasteInto(row) },
         ...ao.folderItems("wiki", row.path, folderName(row.path)),
+        { label: "이 폴더로 마인드맵 만들기", icon: "mindmap", onSelect: () => host.mindmap({ type: "folder", path: row.path }, { what: `폴더 '${folderName(row.path)}'의 노트`, title: folderName(row.path) }) },
         "sep",
         { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
@@ -696,6 +715,7 @@ export function createTree(host) {
     else if (from && to && now && within(now, from)) host.open(to + now.slice(from.length));
     if (focus) reveal(focus, { page, select: folder && !page, own: false, focus: true });
     else paint();
+    app.treeChanged?.("wiki");   // other windows read the tree again
   }
 
   function rekey(from, to) {
@@ -811,7 +831,7 @@ export function createTree(host) {
     const turn = app.state.turn, shut = shutting();
     // The model writes the first text of a new page: the same choices, asked in its own dialog.
     const draft = btn("AI에게 초안 시키기", async () => {
-      const chosen = { options, folder: where.value, title: input.value.trim() };
+      const chosen = { options, folder: where.value, title: input.value.trim(), type: chosenFormat() };
       await shut.close(dialog);   // the next dialog opens only after this one has said it is closed
       if (turn === app.state.turn) host.assistNew(chosen);
     }, { kind: "quiet wa-newai", glyph: "spark", attrs: { "data-key": "wt-ai" } });
@@ -821,16 +841,27 @@ export function createTree(host) {
     const holdFolder = () => hold("wiki-new", project, "wiki", { folders: where.value ? [where.value] : [] });
     where.addEventListener("change", holdFolder);
     holdFolder();
+    // 형식: 마크다운 or MDX (design mdx §6.2); MDX is not offered in the folders askdb builds (D3)
+    const formats = ["md", "mdx"].map((value) => h("label", null,
+      h("input", { type: "radio", name: "wt-format", value, checked: value === "md", "data-key": `wt-format-${value}` }),
+      h("span", null, value === "md" ? "마크다운" : "MDX")));
+    const format = h("div", { class: "field", "data-key": "wt-format" }, h("label", { id: "wt-format-label" }, "형식"),
+      h("div", { class: "seg", role: "radiogroup", "aria-labelledby": "wt-format-label" }, formats));
+    const chosenFormat = () => (format.querySelector("input:checked")?.value === "mdx" && !SYSTEM[where.value] ? "mdx" : "md");
+    const showFormat = () => { format.hidden = !!SYSTEM[where.value]; };
+    where.addEventListener("change", showFormat);
+    showFormat();
     const dialog = openDialog({
       onClose: (...args) => { release("wiki-new"); return shut.onClose(...args); },
       title: "새 노트",
-      body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), ...template.nodes],
+      body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), format, ...template.nodes],
       footer: [draft, btn("취소", () => dialog.close()), submit],
       onSubmit: () => {
         if (!input.value.trim()) { dialog.setError(new Error(EMPTY_NAME)); input.focus(); return; }
         busy(submit, async () => {
           dialog.setError(null);
-          const made = await api("/tree/note", "POST", { folder: where.value, title: input.value, template: template.value() });
+          const made = await api("/tree/note", "POST", { folder: where.value, title: input.value, template: template.value(),
+            type: chosenFormat() });
           if (turn !== app.state.turn) return;
           await shut.close(dialog);
           await settle(turn, { focus: made.path, page: true });
@@ -952,6 +983,55 @@ export function createTree(host) {
     input.select();
   }
 
+  // 형식 바꾸기 (docs/design-mdx.md §6.6): `.md` <-> `.mdx`. The server is asked what would change first (dry), and the
+  // person sees it: the symbols that get a `\`, the notes of the lowering, the links of other pages that are fixed.
+  async function convertDialog(item) {
+    if (item.type !== "page" || item.built) return;
+    const from = item.path, to = typeOf(from) === "mdx" ? "md" : "mdx", turn = app.state.turn;
+    // as a rename: typed text is written first, or nothing is changed
+    if (host.flushUnder && !(await host.flushUnder(from))) { toast("저장하지 못한 글이 있어 형식을 바꾸지 않았습니다."); return; }
+    let plan;
+    try {
+      plan = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(from), dry: true, links: true });
+    } catch (error) { say(error); return; }
+    if (turn !== app.state.turn) return;
+    const words = to === "mdx"
+      ? [plan.escaped > 0 ? `기호 ${num(plan.escaped)}곳 앞에 \\ 를 붙입니다. 마크다운으로 쓴 글이 그대로 보입니다.` : "붙일 기호가 없습니다. 글은 그대로입니다.",
+        "MDX 노트는 원문으로 편집합니다. 파일 이름은 .mdx 로 바뀝니다."]
+      : ["MDX 컴포넌트는 일반 마크다운으로 바뀌며 되돌리려면 이전 버전에서 복원합니다.",
+        "파일 이름은 .md 로 바뀝니다."];
+    const notes = (plan.notes || []).slice(0, 30).map((note) => h("li", null, noteText(note)));
+    const linked = plan.changed?.length || 0;
+    const box = h("input", { type: "checkbox", checked: true, id: "wt-conv-links", "data-key": "wt-conv-links" });
+    const preview = typeof plan.text === "string"
+      ? h("details", { class: "wk-conv-text" }, h("summary", null, "바뀔 글 보기"),
+        h("pre", { class: "wk-mdx-source" }, h("code", null, plan.text.length > 6000 ? `${plan.text.slice(0, 6000)}\n…` : plan.text)))
+      : null;
+    const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, to === "mdx" ? "MDX로 바꾸기" : "마크다운으로 바꾸기");
+    const shut = shutting();
+    const dialog = openDialog({
+      onClose: shut.onClose,
+      title: to === "mdx" ? "MDX로 바꾸기" : "마크다운으로 바꾸기",
+      body: [h("p", null, `'${item.title}'`), ...words.map((word) => h("p", { class: "help" }, word)),
+        notes.length > 0 && h("div", { class: "field" }, h("p", { class: "help" }, `알림 ${num(plan.notes.length)}건`), h("ul", { class: "wk-conv-notes" }, notes)),
+        linked > 0 && h("label", { class: "check" }, box, ` 다른 문서 ${num(linked)}개의 링크도 함께 고칩니다`),
+        preview],
+      footer: [btn("취소", () => dialog.close()), submit],
+      onSubmit: () => {
+        busy(submit, async () => {
+          dialog.setError(null);
+          host.leaving?.(from);
+          const done = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(from), links: linked > 0 ? box.checked : true });
+          if (turn !== app.state.turn) return;
+          if (done.failed?.length) toast(`링크 ${num(done.failed.length)}곳을 고치지 못했습니다`, { ms: 6000 });
+          await shut.close(dialog);
+          await settle(turn, { from, to: done.path, focus: done.path, page: true });
+          toast(to === "mdx" ? "MDX 노트로 바꿨습니다" : "마크다운 노트로 바꿨습니다");
+        }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
+      },
+    });
+  }
+
   function moveDialog(item) {
     const m = model();
     const list = folderList(m, { people: false });
@@ -1022,51 +1102,114 @@ export function createTree(host) {
   }
 
   function deleteDialog(item, nextId) {
-    const folder = item.type === "folder";
+    deleteItems([item], nextId);
+  }
+
+  // The listing without `gone` (paths of pages and folders) at once; gives back the undo (treestore.js).
+  function hide(gone) {
+    const data = host.data(), before = { pages: data.pages, folders: data.folders, pinned: data.pinned };
+    data.pages = withoutPaths(data.pages, gone);
+    data.folders = withoutPaths(data.folders || [], gone);
+    data.pinned = (data.pinned || []).filter((path) => !gone.some((g) => within(path, g)));
+    paint();
+    return () => { Object.assign(host.data(), before); paint(); };
+  }
+
+  const MAX_DELETE = 500;   // items in one request (web_wiki_organize.delete_many)
+
+  // One delete of one item or many: one confirmation with the counts and what is not deleted (an AI-built page, a page
+  // with text that is not saved), one request per 500 that says how each item went, the tree updated at once and read
+  // again afterwards (also after a failure: what the server did is shown), other windows told, undo from the trash.
+  function deleteItems(list, nextId = "") {
+    const blockers = [], items = [];
+    for (const item of list) {
+      if (item.type === "page" && item.built) blockers.push({ item, why: "AI가 만든 문서는 ‘사용 안 함’으로 내립니다" });
+      else if (host.dirtyUnder?.(item.path)) blockers.push({ item, why: "저장하지 않은 글이 있습니다" });
+      else items.push(item);
+    }
+    if (!items.length) {
+      const [first] = blockers;
+      if (first) toast(`'${first.item.title}' 삭제하지 않았습니다: ${first.why}. 먼저 저장하거나 버리세요.`, { ms: 7000 });
+      return;
+    }
+    const one = items.length === 1 ? items[0] : null;
+    const folders = items.filter((i) => i.type === "folder");
+    const inside = folders.reduce((n, i) => n + (i.count || 0), 0);
     const submit = h("button", { type: "submit", class: "btn danger", "data-key": "wt-ok" }, "삭제");
     const turn = app.state.turn, shut = shutting();
-    const unsaved = !!host.dirtyUnder?.(item.path);
     const shared = h("p", { hidden: true }, "공유 링크도 함께 꺼집니다. 되살려도 링크는 돌아오지 않습니다.");
     app.api(`${app.base()}/wiki/shares`).then((found) => {
-      shared.hidden = !found.links.some((link) => link.path === item.path || folder && link.path.startsWith(`${item.path}/`));
+      shared.hidden = !found.links.some((link) => items.some((i) => link.path === i.path || (i.type === "folder" && link.path.startsWith(`${i.path}/`))));
     }).catch(() => {});
+    const held = blockers.length > 0 && [h("p", null, `삭제하지 않는 항목 ${num(blockers.length)}개`),
+      h("ul", { class: "wk-linklist" }, blockers.slice(0, 5).map((b) => h("li", null, h("span", { class: "wk-ltitle" }, b.item.title), h("span", { class: "wk-ln" }, b.why))),
+        blockers.length > 5 && h("li", null, `외 ${num(blockers.length - 5)}개`))];
     const dialog = openDialog({
       onClose: shut.onClose,
-      title: "삭제",
-      body: [h("p", null, `'${item.title}'${objectParticle(item.title)} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
-        folder && item.count > 0 && h("p", null, `'${item.title}' 안의 문서 ${num(item.count)}개도 함께 옮깁니다.`),
-        shared,
-        unsaved && h("p", { class: "help" }, "저장하지 않은 변경은 함께 사라집니다.")],
+      title: one ? "삭제" : "선택한 항목 삭제",
+      body: [h("p", null, one ? `'${one.title}'${objectParticle(one.title)} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`
+        : `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
+      inside > 0 && h("p", null, one ? `'${one.title}' 안의 문서 ${num(inside)}개도 함께 옮깁니다.` : `폴더 ${num(folders.length)}개 안의 문서 ${num(inside)}개도 함께 옮깁니다.`),
+      shared, held],
       footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }), submit],
       onSubmit: () => {
         busy(submit, async () => {
           dialog.setError(null);
-          host.leaving?.(item.path);
-          const body = { path: item.path, type: item.type };
-          if (!folder) body.sha = await pageSha(item.path);
-          const done = await api("/tree/delete", "POST", body);
+          const gone = items.map((i) => i.path);
+          const now = host.current();
+          host.leaving?.(gone.find((g) => now && within(now, g)) || "");   // the open page is not saved or read meanwhile
+          const done = { ids: [], removed: [], failed: [] };
+          try {
+            await host.listing.change({ optimistic: () => hide(gone), run: async () => {
+              for (let at = 0; at < items.length; at += MAX_DELETE) {
+                const part = items.slice(at, at + MAX_DELETE).map((i) => {
+                  const sha = i.type === "page" ? host.heldSha?.(i.path) : null;  // the sha the person saw, for an open page
+                  return { path: i.path, type: i.type, ...(sha ? { sha } : {}) };
+                });
+                const got = await api("/tree/delete-many", "POST", { items: part });
+                done.ids.push(...got.ids);
+                done.removed.push(...(got.removed || []));
+                done.failed.push(...got.failed);
+              }
+            } });
+          } catch (error) {
+            host.leaving?.("");
+            await host.reload();   // what the server did before it failed is shown
+            paint();
+            app.treeChanged?.("wiki");
+            throw error;
+          }
+          host.leaving?.("");
           if (turn !== app.state.turn) return;
           await shut.close(dialog);
-          host.dropUnder?.(item.path);
-          if (selected && within(selected, item.path)) selected = null;
+          const removed = done.removed.length ? done.removed : gone.filter((g) => !done.failed.some((f) => f.path === g));
+          for (const path of removed) host.dropUnder?.(path);
+          if (selected && removed.some((g) => within(selected, g))) selected = null;
+          sel.prune((key) => !removed.some((g) => within(key.slice(2), g)));
+          paintBar();
           if (nextId) wanted = { id: nextId, at: Date.now() };
-          await settle(turn, { gone: item.path });
-          undoToast("휴지통으로 옮겼습니다", () => undoDelete(done.id));
-        }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
+          await afterMany(turn, [], removed);
+          said(done.failed.filter((f) => f.code !== "not_found"));
+          if (done.ids.length) {
+            undoToast(removed.length === 1 && one ? "휴지통으로 옮겼습니다" : `${num(removed.length)}개를 휴지통으로 옮겼습니다`, async () => {
+              try {
+                const back = [];
+                for (const id of done.ids) back.push(await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {}));
+                const turnBack = app.state.turn, [done] = back;   // `done` of the one restored item
+                if (back.length === 1 && done.path) {   // one item: shown again where it is, a .md or .mdx page or a folder
+                  await settle(turnBack, { focus: done.path, page: isPage(done.path), folder: !isPage(done.path) });
+                } else {
+                  await host.reload();
+                  paint();
+                }
+                app.treeChanged?.("wiki");
+                toast("되살렸습니다");
+              } catch (error) { say(error); }
+            });
+          }
+        }).catch((error) => dialog.setError(error));
       },
     });
-  }
-
-  async function undoDelete(id) {
-    const turn = app.state.turn;
-    try {
-      const done = await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {});
-      if (turn !== app.state.turn) return;
-      await settle(turn, { focus: done.path, page: done.path.endsWith(".md"), folder: !done.path.endsWith(".md") });
-      toast("되살렸습니다");
-    } catch (error) {
-      if (turn === app.state.turn) say(error);
-    }
   }
 
   // --- the trash ---------------------------------------------------------------------------------
@@ -1103,7 +1246,7 @@ export function createTree(host) {
           .filter(Boolean).join(" · ");
         const restore = btn("되살리기", (e) => act(e.currentTarget, async () => {
           const done = await api(`/trash/${encodeURIComponent(item.id)}/restore`, "POST", {});
-          toast(done.path && done.path !== item.path ? `되살렸습니다 · ${folderLabel(done.path.replace(/\.md$/, ""))}` : "되살렸습니다");
+          toast(done.path && done.path !== item.path ? `되살렸습니다 · ${folderLabel(stemOf(done.path))}` : "되살렸습니다");
         }, () => openTrash(`wk-t ${items[items.indexOf(item) + 1]?.id || items[items.indexOf(item) - 1]?.id || ""}`)),
         { kind: "small", attrs: { "data-key": `wk-t ${item.id}`, "aria-label": `${item.title} 되살리기` } });
         const purge = btn("완전히 지우기", async (e) => {
@@ -1184,53 +1327,60 @@ export function createTree(host) {
   const selectable = (row) => (row.type === "page" && row.p.kind !== "index" && !row.pinned)
     || (row.type === "folder" && !row.system);
   const keyOf = (row) => (row.type === "folder" ? `f:${row.path}` : `p:${row.p.path}`);
-  const sel = new Map();   // key -> item (re-read from the listing before it is used)
-  let selecting = false, anchor = "", clip = [];
+  const sel = createSelection();   // keys of the chosen rows (selection.js); items are read from the listing when used
+  let selecting = false, clip = [];
   let sortMode = "name";
+  // The keys of the rows that can be chosen, as shown (a closed folder's rows are not there).
+  const order = () => rows().map((n) => rowOf.get(n)).filter((r) => r && selectable(r)).map(keyOf);
 
-  // The chosen items as the listing has them now (one that is gone is dropped).
+  // The chosen items as the listing has them now (one that is gone is dropped); nothing inside a chosen folder.
   function picked() {
     const m = model(), out = [];
-    for (const [key, old] of sel) {
-      if (old.type === "page") {
-        const p = m.byPath.get(old.path);
+    const keys = topmost(sel.list(), (key) => { const up = dirOf(key.slice(2)); return up ? `f:${up}` : null; });
+    for (const key of keys) {
+      const path = key.slice(2);
+      if (key.startsWith("p:")) {
+        const p = m.byPath.get(path);
         if (p) out.push({ type: "page", path: p.path, title: p.title, built: !!p.built, p });
-      } else if (m.known.has(old.path)) {
-        out.push({ type: "folder", path: old.path, title: folderName(old.path), count: m.count.get(old.path) || 0, system: false });
+      } else if (m.known.has(path) && !m.system.has(path)) {
+        out.push({ type: "folder", path, title: folderName(path), count: m.count.get(path) || 0, system: false });
       }
     }
     return out;
   }
 
-  function pick(next) {
-    sel.clear();
-    for (const row of next) sel.set(keyOf(row), itemOf(row));
-    paintBar();
-    paint();
-  }
+  // Ctrl/Cmd+click: the first one keeps the row that was open or focused (the anchor).
+  // Without an anchor yet (nothing clicked since the page opened), the open page is where it starts.
+  const startOf = () => sel.anchor ?? (host.current() ? `p:${host.current()}` : null);
 
   function togglePick(row) {
-    const key = keyOf(row);
-    if (sel.has(key)) sel.delete(key); else sel.set(key, itemOf(row));
-    anchor = key;
-    paintBar();
-    paint();
+    const base = !sel.size && order().includes(startOf()) ? startOf() : null;
+    sel.toggle(keyOf(row), base);
+    repaint();
   }
 
-  function rangeTo(node) {
-    const list = rows().filter((n) => rowOf.get(n) && selectable(rowOf.get(n)));
-    const from = list.findIndex((n) => keyOf(rowOf.get(n)) === anchor), to = list.indexOf(node);
-    if (to < 0) return;
-    if (from < 0) { anchor = keyOf(rowOf.get(node)); pick([rowOf.get(node)]); return; }
-    pick(list.slice(Math.min(from, to), Math.max(from, to) + 1).map((n) => rowOf.get(n)));
+  // The tree is drawn anew (every row is a new element): the keyboard stays on its row.
+  function repaint() {
+    const had = el.contains(document.activeElement) || document.activeElement === document.body;
+    const at = rowFocus;   // fill() puts the keyboard back on the old row's new element first; it goes on to this one
+    wanted = null;   // the person moved on: a row an opened page asked for does not take the keyboard back
+    paintBar();
+    paint();
+    if (had) rowNode(at)?.focus({ preventScroll: true });
+  }
+
+  function rangeTo(node, add = false) {
+    const row = rowOf.get(node);
+    if (!row || !selectable(row)) return;
+    if (sel.anchor === null && !sel.size) sel.place(startOf());
+    sel.range(keyOf(row), order(), { add });
+    repaint();
   }
 
   function endPick() {
     selecting = false;
     sel.clear();
-    anchor = "";
-    paintBar();
-    paint();
+    repaint();
   }
 
   function setSortMode(mode) {
@@ -1256,6 +1406,7 @@ export function createTree(host) {
     if (hit) host.open(hit.path + now.slice(hit.from.length));
     else if (now && gone.some((g) => within(now, g))) host.closed();
     paint();
+    app.treeChanged?.("wiki");   // other windows read the tree again
   }
 
   const itemsBody = async (items) => Promise.all(items.map(async (i) => ({ path: i.path, type: i.type,
@@ -1308,42 +1459,7 @@ export function createTree(host) {
   }
 
   function deleteMany(items) {
-    items = items.filter((i) => !(i.type === "page" && i.built));
-    if (!items.length) return;
-    const turn = app.state.turn, total = items.reduce((n, i) => n + (i.type === "folder" ? i.count : 0), 0);
-    const submit = h("button", { type: "submit", class: "btn danger", "data-key": "wt-ok" }, "삭제");
-    const unsaved = items.some((i) => host.dirtyUnder?.(i.path));
-    const dialog = openDialog({
-      title: "선택한 항목 삭제",
-      body: [h("p", null, `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
-        total > 0 && h("p", null, `폴더 안의 문서 ${num(total)}개도 함께 옮깁니다.`),
-        unsaved && h("p", { class: "help" }, "저장하지 않은 변경은 함께 사라집니다.")],
-      footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }), submit],
-      onSubmit: () => {
-        busy(submit, async () => {
-          dialog.setError(null);
-          const done = await api("/tree/delete-many", "POST", { items: await itemsBody(items) });
-          if (turn !== app.state.turn) return;
-          dialog.close();
-          const gone = items.filter((i) => !done.failed.some((f) => f.path === i.path)).map((i) => i.path);
-          for (const path of gone) host.dropUnder?.(path);
-          sel.clear();
-          paintBar();
-          await afterMany(turn, [], gone);
-          said(done.failed);
-          if (done.ids.length) {
-            undoToast("휴지통으로 옮겼습니다", async () => {
-              try {
-                for (const id of done.ids) await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {});
-                await host.reload();
-                paint();
-                toast("되살렸습니다");
-              } catch (error) { say(error); }
-            });
-          }
-        }).catch((error) => dialog.setError(error));
-      },
-    });
+    deleteItems(items, "");
   }
 
   async function pinMany(items) {
@@ -1390,9 +1506,17 @@ export function createTree(host) {
       { label: `${num(items.length)}개 옮기기…`, icon: "move", onSelect: () => moveManyDialog(items) },
       { label: "잘라내기", icon: "move", hint: "Ctrl+X", onSelect: () => { clip = items; toast(`${num(items.length)}개를 잘라냈습니다. 놓을 폴더에서 Ctrl+V 를 누르세요.`); } },
       items.some((i) => i.type === "page") && { label: "고정 / 고정 해제", icon: "pin", onSelect: () => pinMany(items) },
+      { label: "고른 노트로 마인드맵 만들기", icon: "mindmap", onSelect: () => mindmapOf(items) },
       "sep", { label: "선택 끝내기", icon: "x", onSelect: () => endPick() },
       "sep", { label: `${num(items.length)}개 삭제`, icon: "trash", danger: true, hint: "Delete", onSelect: () => deleteMany(items) },
     ];
+  }
+
+  // 고른 노트로 마인드맵 만들기: the picked notes, and the notes below the picked folders
+  function mindmapOf(items) {
+    const pages = host.data().pages || [];
+    const paths = [...new Set(items.flatMap((i) => (i.type === "page" ? [i.path] : pages.filter((p) => p.path.startsWith(`${i.path}/`) && p.kind !== "index").map((p) => p.path))))].slice(0, 200);
+    if (paths.length) host.mindmap({ type: "notes", paths }, { what: `노트 ${num(paths.length)}개` });
   }
 
   function pasteInto(row) {
@@ -1413,6 +1537,8 @@ export function createTree(host) {
     btn("삭제", () => deleteMany(picked()), { kind: "quiet small", glyph: "trash" }),
     tool("x", "선택 끝내기", () => endPick()));
   const selectButton = tool("list-check", "여러 개 선택", () => { selecting = !selecting; if (!selecting) sel.clear(); paintBar(); paint(); });
+  // The listing read again by hand (a change elsewhere that this window has not heard of).
+  const reloadButton = tool("sync", "목록 새로 고치기", async () => { await host.reload(); paint(); });
   selectButton.setAttribute("aria-pressed", "false");
   const sortButton = tool("list", "정렬", () => openMenu(sortButton, [
     { label: "이름 순", radio: true, checked: sortMode === "name", onSelect: () => setSortMode("name") },
@@ -1423,10 +1549,12 @@ export function createTree(host) {
   const org = ao.attach(app, "wiki", { button: organizeButton, selected: () => picked().filter((i) => i.type === "page").map((i) => i.path),
     refresh: async () => { await host.reload(); paint(); }, empty: () => ![...model().known].some((f) => !model().system.has(f)),
     legacy: { label: "AI로 정리하기 (직접 고르기)", run: () => organize() } });
-  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, fold.bar(), selectButton, organizeButton, sortButton), org.slot, pickBar);
+  const mindmapButton = tool("mindmap", "위키 전체로 마인드맵 만들기", () => host.mindmap({ type: "wiki" },
+    { what: `위키 전체 (노트 ${num((host.data()?.pages || []).filter((p) => p.kind !== "index").length)}개)`, title: "" }));
+  const bar = h("div", { class: "wk-tbar" }, h("div", { class: "wk-tools" }, fold.bar(), selectButton, organizeButton, mindmapButton, sortButton, reloadButton), org.slot, pickBar);
 
   function paintBar() {
-    count.textContent = sel.size ? `${num(sel.size)}개 선택` : "고를 항목을 누르세요";
+    count.textContent = sel.size ? `${num(sel.size)}개 선택됨` : "고를 항목을 누르세요";
     pickBar.hidden = !sel.size && !selecting;
     selectButton.setAttribute("aria-pressed", String(selecting));
     for (const b of pickBar.querySelectorAll("button.btn:not(.iconbtn)")) b.disabled = !sel.size;
@@ -1514,9 +1642,10 @@ export function createTree(host) {
     el, bound, bar, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
     // The title dialog of a page that is open in the editor.
     renamePage: (p) => rename({ type: "page", p }),
+    convertPage: (p) => convertDialog({ type: "page", path: p.path, title: p.title, built: !!p.built, p }),
     selected: () => selected,
     clearFolder: () => { selected = null; },
-    reset: () => { selected = null; rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
+    reset: () => { selected = null; sel.clear(); selecting = false; paintBar(); rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
     // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
     follow: (path) => { selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
   };

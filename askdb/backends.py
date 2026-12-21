@@ -33,7 +33,7 @@ import anthropic
 import duckdb
 
 from . import ext_runtime, keepsession, scoped, timing, waits
-from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, modepick, netconf, osdep, retry, shellfind, textmode, vault, visuals, winshim
+from . import __version__, agent, app_usage, apps, cli_claude, cli_opencode, connections, ctxwindow, direct, extract, longctx, modepick, netconf, osdep, retry, shellfind, textmode, vault, visual_plan, visuals, winshim
 from . import chat_images  # after `agent`: chats, which it needs, imports agent
 from .osdep import terminate  # web.py uses it too
 
@@ -99,12 +99,13 @@ def defaults() -> dict:
     return {"version": 2, "backend": None, "connections": {}, "features": connections.check_features({}), "runs": connections.check_runs(None),
             "legacy_connection": None, "opencode": {"model": None}, "claude_api": {"model": None},
             "direct": direct.defaults(), "proxy": netconf.defaults(), **{name: apps.defaults() for name in apps.ADAPTERS},
-            "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "semantic": True, "semantic_auto": "sync",
+            "proofs": [], "cite": True, "followups": True, "visuals": visuals.DEFAULT, "visual_types": visual_plan.default_types(), "visual_max": visual_plan.DEFAULT_MAX, "semantic": True, "semantic_auto": "sync",
             "semantic_device": "auto", "semantic_threads": 0, "semantic_memory_mb": 2048, "wiki": {"me": ""}, "image_models": {},
             "proof_skip": True, "proof_override": {}, "answer_mode": modepick.DEFAULT, "answer_cache": False,
             "answer_retries": retry.DEFAULT,
             "answer_limit": None, "time_limits": dict(waits.DEFAULTS), "length": longctx.load(None), "context_windows": {},
-            "live_ceiling": dict(LIVE_DEFAULT), "chat_mode": "data", "keep_session": keepsession.check(None)}
+            "live_ceiling": dict(LIVE_DEFAULT), "chat_mode": "data", "keep_session": keepsession.check(None),
+            "browser_start_seconds": None, "render_browser": None}
 
 
 ANSWER_MODES = modepick.MODES  # 자동 / 가벼운 / 보통 / 깊은 (chats.ANSWER_MODES)
@@ -173,6 +174,28 @@ def check_live_ceiling(value) -> dict:
             raise ValueError(f"{LIVE_NAMES[key]} 상한은 {LIVE_FLOOR[key]}에서 {LIVE_CEILING[key]} 사이의 정수입니다.")
         out[key] = number
     return out
+
+
+# 설정 › 실시간 웹 › 브라우저: how long Edge/Chrome may take to start (None: webrender's own default), and which one.
+# The bounds live here so that this module need not import webrender (webrender.START_MIN/MAX match them).
+BROWSER_START_MIN, BROWSER_START_MAX = 5, 120
+RENDER_BROWSERS = ("edge", "chrome")
+
+
+def check_browser_start(value) -> int | None:
+    if value is None or value == "":
+        return None
+    if type(value) is int and BROWSER_START_MIN <= value <= BROWSER_START_MAX:
+        return value
+    raise ValueError(f"브라우저 시작 대기 시간은 {BROWSER_START_MIN}~{BROWSER_START_MAX}초이거나 기본값(null)이어야 합니다.")
+
+
+def check_render_browser(value) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and value in RENDER_BROWSERS:
+        return value
+    raise ValueError("사용할 브라우저는 edge, chrome 이거나 자동(null)이어야 합니다.")
 
 
 def check_backend(value) -> str | None:
@@ -310,6 +333,8 @@ def validate(data: dict) -> dict:
     out["cite"] = check_cite(data.get("cite", True))
     out["followups"] = check_followups(data.get("followups", True))
     out["visuals"] = visuals.check_level(data.get("visuals", visuals.DEFAULT))
+    out["visual_types"] = visual_plan.check_types(data.get("visual_types"))
+    out["visual_max"] = visual_plan.check_max(data.get("visual_max", visual_plan.DEFAULT_MAX))
     out["semantic"] = check_semantic(data.get("semantic", True))
     out["semantic_auto"] = check_semantic_auto(data.get("semantic_auto", "sync"))
     out["semantic_device"] = check_semantic_device(data.get("semantic_device", "auto"))
@@ -329,6 +354,8 @@ def validate(data: dict) -> dict:
     out["length"] = longctx.check(data.get("length", {}))
     out["context_windows"] = ctxwindow.check(data.get("context_windows", {}))
     out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))
+    out["browser_start_seconds"] = check_browser_start(data.get("browser_start_seconds"))
+    out["render_browser"] = check_render_browser(data.get("render_browser"))
     connections.finish(data, out)
     out["chat_mode"] = check_chat_mode(data.get("chat_mode", "data"))
     out["keep_session"] = keepsession.check(data.get("keep_session"))
@@ -379,6 +406,11 @@ def load_settings() -> tuple[dict, str | None]:
         out["followups"] = check_followups(data.get("followups", True))
     with contextlib.suppress(ValueError):
         out["visuals"] = visuals.check_level(data.get("visuals", visuals.DEFAULT))  # older files: 항상
+    out["visual_types"], out["visual_max"] = visual_plan.default_types(), visual_plan.DEFAULT_MAX  # older files: all on, 4
+    with contextlib.suppress(ValueError):
+        out["visual_types"] = visual_plan.check_types(data.get("visual_types"))
+    with contextlib.suppress(ValueError):
+        out["visual_max"] = visual_plan.check_max(data.get("visual_max", visual_plan.DEFAULT_MAX))
     with contextlib.suppress(ValueError):
         out["semantic"] = check_semantic(data.get("semantic", True))  # files before 0.8.1 have none: on
     with contextlib.suppress(ValueError):
@@ -410,6 +442,10 @@ def load_settings() -> tuple[dict, str | None]:
     out["context_windows"] = ctxwindow.load(data.get("context_windows"))  # typed per connection|model
     with contextlib.suppress(ValueError):
         out["live_ceiling"] = check_live_ceiling(data.get("live_ceiling", {}))  # damaged: the highest allowed
+    for name, check in (("browser_start_seconds", check_browser_start), ("render_browser", check_render_browser)):
+        if name in data:
+            with contextlib.suppress(ValueError):
+                out[name] = check(data[name])  # damaged: the default
     connections.finish(data, out, strict=False)
     with contextlib.suppress(ValueError):
         out["keep_session"] = keepsession.check(data.get("keep_session"))  # before 대화 세션 유지: none, i.e. on
@@ -449,6 +485,7 @@ def _save_settings(data: dict) -> None:
             unused |= {"proxy"} if data.get("proxy") == netconf.defaults() else set()
             unused |= {"live_ceiling"} if data.get("live_ceiling") == LIVE_DEFAULT else set()
             unused |= {"keep_session"} if data.get("keep_session") == keepsession.DEFAULTS else set()
+            unused |= {name for name in ("browser_start_seconds", "render_browser") if data.get(name) is None}
             json.dump({**{key: value for key, value in data.items() if key not in unused},
                        "proofs": data["proofs"][-KEEP_PROOFS:]}, file, ensure_ascii=False, indent=2)
         osdep.replace(temp, path)
@@ -506,6 +543,10 @@ def _update_settings(changes: dict) -> None:
         merged["followups"] = changes["followups"]
     if "visuals" in changes:
         merged["visuals"] = changes["visuals"]
+    if "visual_types" in changes:
+        merged["visual_types"] = changes["visual_types"]
+    if "visual_max" in changes:
+        merged["visual_max"] = changes["visual_max"]
     if "semantic" in changes:
         merged["semantic"] = changes["semantic"]
     if "semantic_auto" in changes:
@@ -538,6 +579,9 @@ def _update_settings(changes: dict) -> None:
         merged["context_windows"] = ctxwindow.update(settings.get("context_windows"), changes["context_windows"])
     if "live_ceiling" in changes:
         merged["live_ceiling"] = changes["live_ceiling"]
+    for name in ("browser_start_seconds", "render_browser"):
+        if name in changes:
+            merged[name] = changes[name]
     if "chat_mode" in changes:
         merged["chat_mode"] = changes["chat_mode"]
     if "keep_session" in changes:
@@ -1573,7 +1617,8 @@ async def overview(refresh: bool = False) -> dict:
                          "answer_limit": settings["answer_limit"], "time_limits": settings["time_limits"],
                          "length": longctx.shown(settings["length"]),
                          "context_windows": settings["context_windows"],
-                         "visuals": settings["visuals"],
+                         "visuals": settings["visuals"], "visual_types": settings["visual_types"],
+                         "visual_max": settings["visual_max"],
                          "keep_session": keepsession.check(settings.get("keep_session"))},
             "time_limit_items": waits.view(), "proof_protects": PROOF_PROTECTS, "status": status_of(settings, choice, file_error),
             "choice": {"backend": choice.backend, "source": choice.source}, "file_error": file_error,
@@ -2165,6 +2210,9 @@ def web_event(event: dict) -> dict:
         item["chars"] = chars
     if event.get("rendered") is True and item["state"] == "ok":  # drawn in the PC's Edge/Chrome (webrender)
         item["rendered"] = True
+    for key in ("ms", "render_ms"):  # how long the read and its drawing took (the 성능 panel), never a text
+        if number(key):
+            item[key] = number(key)
     if title := text("title", WEB_TITLE):
         item["title"] = title
     if item["state"] == "failed":

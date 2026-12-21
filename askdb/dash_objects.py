@@ -13,14 +13,14 @@ import copy
 import json
 import re
 
-from . import basis, boards, chats, dash_apps, dash_fs, dashboard, htmlapp, md, svg
+from . import basis, boards, chats, dash_apps, dash_fs, dashboard, htmlapp, md, svg, visual_plan
 from .config import Project
 from .ingest import sensitive_column
 
 MAX_ROWS, MAX_CELL, MAX_BYTES, MAX_SVG, MAX_OBJECTS = 200, 300, 40_000, 60_000, 24
-KINDS = ("answer", "table", "chart", "number", "mdtable", "code", "diagram", "svg", "html", "image")
+KINDS = ("answer", "table", "chart", "number", "mdtable", "code", "diagram", "svg", "html", "image", "figure")
 WORDS = {"answer": "답", "table": "표", "chart": "차트", "number": "숫자", "mdtable": "표", "code": "코드",
-         "diagram": "다이어그램", "svg": "SVG 그림", "html": "웹 앱", "image": "그림"}
+         "diagram": "다이어그램", "svg": "SVG 그림", "html": "웹 앱", "image": "그림", "figure": "그림"}
 MISSING = "답에서 이 항목을 찾을 수 없습니다."
 NEEDS_KEEP = ("이 차트는 SQL로 다시 그릴 수 없습니다. '지금 결과도 카드에 저장'을 켜면 지금 모양 그대로 "
               "고정합니다(다시 실행은 안 됩니다).")
@@ -185,6 +185,47 @@ def _common(project: Project, entry: dict, chat: str, key: str) -> dict:
             "question": word(entry.get("question") or "")[: boards.MAX_QUESTION], **_times(project, entry)}
 
 
+def _figure_card(project: Project, entry: dict, chat: str, title, number: int, keep: bool) -> dict:
+    """A figure the app drew for an answer (visual_plan): a snapshot or a diagram card, never re-run from SQL."""
+    fig = visual_plan.figure(entry, number)
+    if fig is None:
+        raise missing()
+    key = f"figure:{number}"
+    name = title if isinstance(title, str) else None
+    if fig["kind"] == "diagram":
+        return {"type": "diagram", "title": _title(name, fig.get("caption"), entry.get("question"), "다이어그램"),
+                **_size("diagram"), "source": _fit_text(word(fig["text"])), "lang": fig["lang"],
+                **_common(project, entry, chat, key)}
+    if fig["kind"] == "chart":
+        if fig["source"].get("from") == "sql" and not keep:
+            raise dash_fs.error(409, "needs_keep", NEEDS_KEEP)
+        if fig["source"].get("from") == "sql" and visual_plan.result_is_secret(entry):
+            raise dash_fs.error(409, "secret", "가려야 하는 열이 있어 차트를 저장할 수 없습니다. 표로 고정하세요.")
+        spec = fig["spec"]
+        names = [str(spec.get("xname") or "x")] + [str(s["name"]) for s in spec["series"]]
+        rows = []
+        for i, label in enumerate(spec["x"]):
+            xv = spec.get("xv")
+            first = xv[i] if xv else label
+            rows.append([first] + [s["values"][i] if i < len(s["values"]) else None for s in spec["series"]])
+        kept = snapshot(names, rows)
+        kept.pop("secret")
+        chart = {"type": spec["type"], "title": str(spec.get("title") or ""), "x": names[0], "y": names[1:]}
+        return {"type": "snap", "title": _title(name, fig.get("caption"), entry.get("question"), "차트"), **_size("chart"),
+                "view": "chart", **kept, "chart": chart, **_common(project, entry, chat, key)}
+    if fig["kind"] == "kpi":
+        columns = [t["label"] for t in fig["tiles"]]
+        rows = [[t["value"] for t in fig["tiles"]]]
+    else:
+        columns, rows = fig["table"]["columns"], fig["table"]["rows"]
+    if fig["source"].get("from") == "sql" and visual_plan.result_is_secret(entry):
+        raise dash_fs.error(409, "secret", "가려야 하는 열이 있어 표를 저장할 수 없습니다.")
+    kept = snapshot(columns, rows)
+    kept.pop("secret")
+    return {"type": "snap", "title": _title(name, fig.get("caption"), entry.get("question"), "표"), **_size("table"),
+            "view": "table", **kept, **_common(project, entry, chat, key)}
+
+
 def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
     """The card (without id) of one object of a stored answer; 404 when the answer has no such object."""
     if not isinstance(obj, dict) or obj.get("kind") not in KINDS:
@@ -192,7 +233,7 @@ def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
     kind, title = obj["kind"], obj.get("title") if isinstance(obj.get("title"), str) else None
     text = str(entry.get("text") or "")
     number = obj.get("n")
-    if kind in ("mdtable", "svg", "html", "image") and not (type(number) is int and 0 <= number < 10_000):
+    if kind in ("mdtable", "svg", "html", "image", "figure") and not (type(number) is int and 0 <= number < 10_000):
         raise dash_fs.bad("n: 0 이상의 번호가 필요합니다.")
 
     if kind in ("table", "chart", "number"):
@@ -234,6 +275,9 @@ def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
         kept.pop("secret")
         return {"type": "snap", "title": _named(title, "mdtable", entry), **_size("table"), "view": "table",
                 **kept, **_common(project, entry, chat, f"mdtable:{number}")}
+
+    if kind == "figure":
+        return _figure_card(project, entry, chat, title, number, keep)
 
     if kind in ("code", "diagram"):
         wanted = obj.get("text")

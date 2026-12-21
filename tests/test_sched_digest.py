@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from askdb import chat_share, chats, peer, peer_copy, sched, sched_model, sched_run, sched_wiki, wiki, wiki_share
+from askdb import statlog, chat_share, chats, peer, peer_copy, sched, sched_model, sched_run, sched_wiki, wiki, wiki_share
 from askdb.config import Project
 from schedfix import CHOICE, Ctx
 
@@ -96,7 +96,18 @@ def run(project, job):
 def snapshot(project):
     """Every file outside the job's own book and the wiki's index."""
     names = {p: p.relative_to(project.root).as_posix() for p in project.root.rglob("*") if p.is_file()}   # '/' on every OS
-    return {n: p.read_bytes() for p, n in names.items()
+    # Only the fixed local event files may change, never the shared text or its instructions.
+    for path, name in names.items():
+        if not name.startswith("local/stats/"):
+            continue
+        assert name in ("local/stats/.gitignore", "local/stats/salt") or (
+            path.parent == statlog.folder(project) and statlog.MONTH.fullmatch(path.name))
+        if statlog.MONTH.fullmatch(path.name):
+            for line in path.read_text().splitlines():
+                event = json.loads(line)
+                assert event["k"] in ("sched.done", "wiki.new", "wiki.save", "chat.new")
+                assert "다른 폴더" not in line and "요약" not in line and "ignore" not in line
+    return {n: p.read_bytes() for p, n in names.items() if not n.startswith("local/stats/")
             if not n.startswith(("local/sched", "local/wiki", "wiki/index.md", "wiki/.gitignore"))}
 
 

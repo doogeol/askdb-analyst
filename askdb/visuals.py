@@ -17,8 +17,8 @@ import re
 
 from . import modepick
 
-LEVELS = ("off", "auto", "always")
-WORDS = {"off": "끔", "auto": "자동", "always": "항상"}
+LEVELS = ("off", "less", "auto", "always")
+WORDS = {"off": "끄기", "less": "적게", "auto": "자동", "always": "많이"}
 DEFAULT = "always"
 
 # --- the notes (Korean, as CHART_RULE and diagram.RULE are) ----------------------------------------------
@@ -67,7 +67,7 @@ VISUAL_AUTO = """[시각화: 자동] 표·차트·다이어그램이 이해를 �
 def check_level(value) -> str:
     if isinstance(value, str) and value in LEVELS:
         return value
-    raise ValueError("시각화 기본 포함은 off, auto, always 중 하나여야 합니다.")
+    raise ValueError("시각화 기본 포함은 off, less, auto, always 중 하나여야 합니다.")
 
 
 def level_of(node: dict | None, settings: dict | None) -> str:
@@ -90,6 +90,11 @@ def mode_of(node: dict | None, settings: dict | None) -> str:
 
 
 def note_for(level: str, mode: str = "data") -> str | None:
+    from . import visual_hints
+
+    found = visual_hints.note(level, mode)
+    if found:
+        return found
     if level == "off":
         return None
     if level == "auto":

@@ -105,7 +105,7 @@ def test_a_run_waits_for_a_sync_and_for_questions(project, fake, engine):
         await engine.entries["shop", job["id"]].task
 
     asyncio.run(go())
-    assert fake.calls
+    assert fake.calls and "동기화" in sched.runs(project, job["id"])[0]["delay"]
     hub.last_ask = time.monotonic()
     entry = sched_run.Entry("shop", job["id"], "r" + "0" * 12, "schedule", "x")
     assert not engine.may_go(entry, hub)
@@ -170,7 +170,7 @@ def test_a_cut_run_is_due_again_even_without_catch_up(project, fake, engine):
     assert state["catching"] and state["next_due"] < sched_when.stamp(sched_when.now() + dt.timedelta(minutes=3))
 
 
-def test_refused_connection_leaves_no_run(project, fake, engine, monkeypatch):
+def test_refused_connection_leaves_a_reason_without_a_model_call(project, fake, engine, monkeypatch):
     def refused(project, job):
         raise sched_model.Refused(apps.UNATTENDED)
 
@@ -183,9 +183,11 @@ def test_refused_connection_leaves_no_run(project, fake, engine, monkeypatch):
         await engine.entries["shop", job["id"]].task
 
     asyncio.run(go())
-    assert not sched.runs(project, job["id"])
+    [record] = sched.runs(project, job["id"])
+    assert record["result"] == "blocked" and record["error"] == apps.UNATTENDED
+    assert record["calls"] == 0 and not fake.calls
     status = engine.view("shop", project, job)["status"]
-    assert status["reason"] == apps.UNATTENDED and status["word"] == "멈춤"
+    assert status["reason"] == apps.UNATTENDED and status["word"] == "연결 불가"
 
 
 def test_an_app_connection_needs_the_wider_switch(monkeypatch):
@@ -224,3 +226,23 @@ def test_run_model_takes_one_ticket_and_marks_the_purpose(monkeypatch, engine, p
     with pytest.raises(sched_model.Limited):
         asyncio.run(go())
     assert engine.ctx.slots.held() == 0
+
+
+def test_skipped_slot_has_a_record_and_future_due(project, engine, monkeypatch):
+    now = dt.datetime(2026, 12, 16, 7, 15)
+    monkeypatch.setattr(sched_when, "now", lambda: now)
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00", "catch_up": False}))
+    for passes, reason in ((engine.recover, "꺼져"), (engine.pass_once, "지연")):
+        sched.update_state(project, job["id"], next_due="2026-12-16T07:00:00")
+        passes()
+        record = sched.runs(project, job["id"])[0]
+        assert record["result"] == "missed" and reason in record["error"]
+        assert sched.state_of(project, job["id"])["next_due"] == "2026-12-17T07:00:00"
+
+
+def test_manual_trial_does_not_postpone_a_scheduled_run(project, engine, fake, monkeypatch):
+    monkeypatch.setattr(sched_when, "now", lambda: dt.datetime(2026, 12, 16, 7, 15))
+    job = sched.add(project, definition(when={"every": "1h"}))
+    sched.update_state(project, job["id"], next_due="2026-12-16T07:30:00")
+    run(engine, job)
+    assert sched.state_of(project, job["id"])["next_due"] == "2026-12-16T07:30:00"

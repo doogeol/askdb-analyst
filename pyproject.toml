@@ -1,10 +1,12 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "askdb"
-version = "0.8.10.7"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "NOTICE", "askdb/NOTICE-*.txt"]
+version = "0.8.11"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",

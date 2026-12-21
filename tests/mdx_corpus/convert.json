@@ -1,0 +1,366 @@
+[
+ {
+  "name": "convert plain markdown",
+  "source": "# Title\n\nJust text with **bold** and a [link](https://example.com).\n",
+  "lowered": "# Title\n\nJust text with **bold** and a [link](https://example.com).\n",
+  "notes": [],
+  "escaped": [
+   "# Title\n\nJust text with **bold** and a [link](https://example.com).\n",
+   0
+  ],
+  "unescaped": "# Title\n\nJust text with **bold** and a [link](https://example.com).\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert html block",
+  "source": "<div align=\"center\">\n  <img src=\"a.png\">\n</div>\n\ntext\n",
+  "lowered": "<img src=\"a.png\">\n\ntext\n",
+  "notes": [],
+  "escaped": [
+   "\\<div align=\"center\">\n  <img src=\"a.png\">\n\\</div>\n\ntext\n",
+   2
+  ],
+  "unescaped": "<div align=\"center\">\n  <img src=\"a.png\">\n</div>\n\ntext\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert details html",
+  "source": "<details>\n<summary>More</summary>\n\nhidden\n\n</details>\n",
+  "lowered": "**More**\n\nhidden\n",
+  "notes": [],
+  "escaped": [
+   "\\<details>\n\\<summary>More\\</summary>\n\nhidden\n\n\\</details>\n",
+   4
+  ],
+  "unescaped": "<details>\n<summary>More</summary>\n\nhidden\n\n</details>\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert component like tags",
+  "source": "Use <Foo bar=\"1\">x</Foo> and <Foo/> and <> and </>.\n",
+  "lowered": "Use `<Foo>` x `</Foo>` and `<Foo/>` and  and .\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   },
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ],
+  "escaped": [
+   "Use \\<Foo bar=\"1\">x\\</Foo> and \\<Foo/> and \\<> and \\</>.\n",
+   5
+  ],
+  "unescaped": "Use <Foo bar=\"1\">x</Foo> and <Foo/> and <> and </>.\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert generic types",
+  "source": "Use List<Int> and Array<String> and a < b and x<y>z.\n",
+  "lowered": "Use List<Int> and Array<String> and a < b and x<y>z.\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 1,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 1,
+  "escaped": [
+   "Use List\\<Int> and Array\\<String> and a < b and x<y>z.\n",
+   2
+  ],
+  "unescaped": "Use List<Int> and Array<String> and a < b and x<y>z.\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert braces",
+  "source": "Say {x} and {a: 1} and {{k:word}} and a lone { brace and } another.\n",
+  "lowered": "Say `{x}` and `{a: 1}` and {{k:word}} and a lone `{brace and}` another.\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "x"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "a: 1"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "brace and"
+   }
+  ],
+  "escaped": [
+   "Say \\{x\\} and \\{a: 1\\} and {{k:word}} and a lone \\{ brace and \\} another.\n",
+   6
+  ],
+  "unescaped": "Say {x} and {a: 1} and {{k:word}} and a lone { brace and } another.\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert nested braces",
+  "source": "{ { x } }\n\n{ { x }\n",
+  "lowered": "`{{ x }}`\n\n{ `{x}`\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "{ x }"
+   },
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "x"
+   }
+  ],
+  "escaped": [
+   "\\{ \\{ x \\} \\}\n\n{ \\{ x \\}\n",
+   6
+  ],
+  "unescaped": "{ { x } }\n\n{ { x }\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert js comment",
+  "source": "a {/* note */} b\n\n{/*\nmulti\n*/}\n\n{/* open\n",
+  "lowered": "a {/* note */} b\n\n{/*\nmulti\n*/}\n\n{/* open\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 7,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 7,
+  "escaped": [
+   "a \\{/* note */\\} b\n\n\\{/*\nmulti\n*/\\}\n\n\\{/* open\n",
+   5
+  ],
+  "unescaped": "a {/* note */} b\n\n{/*\nmulti\n*/}\n\n{/* open\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert html comment",
+  "source": "<!-- keep me -->\n\ntext <!-- inline --> more\n\n<!-- open\n",
+  "lowered": "<!-- keep me -->\n\ntext <!-- inline --> more\n\n<!-- open\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 5,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 5,
+  "escaped": [
+   "\\<!-- keep me -->\n\ntext \\<!-- inline --> more\n\n\\<!-- open\n",
+   3
+  ],
+  "unescaped": "<!-- keep me -->\n\ntext <!-- inline --> more\n\n<!-- open\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert fences untouched",
+  "source": "```jsx\n<Foo>{x}</Foo>\n```\n\n~~~\n<b>\n~~~\n",
+  "lowered": "```jsx\n<Foo>{x}</Foo>\n```\n\n~~~\n<b>\n~~~\n",
+  "notes": [],
+  "escaped": [
+   "```jsx\n<Foo>{x}</Foo>\n```\n\n~~~\n<b>\n~~~\n",
+   0
+  ],
+  "unescaped": "```jsx\n<Foo>{x}</Foo>\n```\n\n~~~\n<b>\n~~~\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert code spans untouched",
+  "source": "Use `<Foo>` and `{x}` and ``a ` <b>`` then <Foo>.\n",
+  "lowered": "Use `<Foo>` and `{x}` and ``a ` <b>`` then <Foo>.\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 1,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 1,
+  "escaped": [
+   "Use `<Foo>` and `{x}` and ``a ` <b>`` then \\<Foo>.\n",
+   1
+  ],
+  "unescaped": "Use `<Foo>` and `{x}` and ``a ` <b>`` then <Foo>.\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert autolinks untouched",
+  "source": "<https://example.com> and <mailto:a@b.co> and <http://x.y/z>\n",
+  "lowered": "<https://example.com> and <mailto:a@b.co> and <http://x.y/z>\n",
+  "notes": [],
+  "escaped": [
+   "<https://example.com> and <mailto:a@b.co> and <http://x.y/z>\n",
+   0
+  ],
+  "unescaped": "<https://example.com> and <mailto:a@b.co> and <http://x.y/z>\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert already escaped",
+  "source": "A \\<Foo> and \\{x} and \\\\<Bar>\n",
+  "lowered": "A \\<Foo> and \\{x} and \\\\<Bar>\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 1,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 1,
+  "escaped": [
+   "A \\<Foo> and \\{x} and \\\\\\<Bar>\n",
+   1
+  ],
+  "unescaped": "A <Foo> and {x} and \\\\<Bar>\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert table cells",
+  "source": "| a | b |\n| - | - |\n| <br> | {x} |\n",
+  "lowered": "| a | b |\n| - | - |\n|   | `{x}` |\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "x"
+   }
+  ],
+  "escaped": [
+   "| a | b |\n| - | - |\n| \\<br> | \\{x\\} |\n",
+   3
+  ],
+  "unescaped": "| a | b |\n| - | - |\n| <br> | {x} |\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert wikilinks tags callouts",
+  "source": "[[Page|label]] #tag\n\n> [!note] T\n> <b>x</b> {y}\n",
+  "lowered": "[[Page|label]] #tag\n\n> [!note] T\n> <b>x</b> `{y}`\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 4,
+    "detail": "y"
+   }
+  ],
+  "escaped": [
+   "[[Page|label]] #tag\n\n> [!note] T\n> <b>x</b> \\{y\\}\n",
+   2
+  ],
+  "unescaped": "[[Page|label]] #tag\n\n> [!note] T\n> <b>x</b> {y}\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert list with html",
+  "source": "- <kbd>Ctrl</kbd> + C\n- {braces}\n  - nested <br>\n",
+  "lowered": "- `Ctrl` + C\n- `{braces}`\n  - nested\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 2,
+    "detail": "braces"
+   }
+  ],
+  "escaped": [
+   "- \\<kbd>Ctrl\\</kbd> + C\n- \\{braces\\}\n  - nested \\<br>\n",
+   5
+  ],
+  "unescaped": "- <kbd>Ctrl</kbd> + C\n- {braces}\n  - nested <br>\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert korean and emoji",
+  "source": "한글 <Foo> 😀 {x} ＜Foo＞\n",
+  "lowered": "한글 <Foo> 😀 {x} ＜Foo＞\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 1,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 1,
+  "escaped": [
+   "한글 \\<Foo> 😀 \\{x\\} ＜Foo＞\n",
+   3
+  ],
+  "unescaped": "한글 <Foo> 😀 {x} ＜Foo＞\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert esm looking line",
+  "source": "import x from 'y'\n\ntext\n",
+  "lowered": "text\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ],
+  "escaped": [
+   "import x from 'y'\n\ntext\n",
+   0
+  ],
+  "unescaped": "text\n",
+  "roundtrip_error": false,
+  "why": "no escape exists for a line that reads as ESM: the dialog lists it from the notes"
+ },
+ {
+  "name": "convert crlf",
+  "source": "a <Foo>\r\nb {x}\r\n",
+  "lowered": "a <Foo>\nb {x}\n",
+  "notes": [
+   {
+    "code": "parse_error",
+    "line": 1,
+    "detail": "unclosed"
+   }
+  ],
+  "error": "unclosed",
+  "error_line": 1,
+  "escaped": [
+   "a \\<Foo>\r\nb \\{x\\}\r\n",
+   3
+  ],
+  "unescaped": "a <Foo>\nb {x}\n",
+  "roundtrip_error": false
+ },
+ {
+  "name": "convert footnote and table",
+  "source": "text[^1] <b>\n\n[^1]: note {x}\n",
+  "lowered": "text[^1] <b>\n\n[^1]: note `{x}`\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 3,
+    "detail": "x"
+   }
+  ],
+  "escaped": [
+   "text[^1] <b>\n\n[^1]: note \\{x\\}\n",
+   2
+  ],
+  "unescaped": "text[^1] <b>\n\n[^1]: note {x}\n",
+  "roundtrip_error": false
+ }
+]

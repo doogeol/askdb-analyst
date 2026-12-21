@@ -331,3 +331,27 @@ def test_the_exported_page_places_each_section_and_leaves_a_slot_empty(project):
             assert f".dg-{number}{{grid-column:{x + 1}/span {w};grid-row:{y + 1}/span {h}}}" in text
         assert text.count('<div class="dg">') == 1 and " style=" not in text.split("<body>")[1]
         assert "@media (max-width:699px)" in text and "@media print" in text
+
+
+def test_delete_many_runs_every_delete_once_and_reports_each(project):
+    with client(project.root.parent) as c:
+        a, b = new(c, "하나", "영업"), new(c, "둘", "영업/북부")
+        d, e = new(c, "셋"), new(c, "넷")
+        items = [{"type": "folder", "path": "영업"}, {"type": "dashboard", "id": b["id"]},  # inside the folder
+                 {"type": "dashboard", "id": d["id"]},  # no sha: nothing compared
+                 {"type": "dashboard", "id": "b0000000000"}, {"type": "folder", "path": "없는"},
+                 {"type": "dashboard", "id": e["id"], "sha": "0" * 64}]
+        done = post(c, DASH + "/delete-many", {"items": items})
+        assert done.status_code == 200, done.text
+        got = done.json()
+        assert [(r["type"], r["path"]) for r in got["removed"]] == [("folder", "영업"), ("dashboard", d["path"])]
+        assert all(r["trash"] for r in got["removed"]) and got["removed"][1]["id"] == d["id"]
+        failed = {(f["type"], f.get("id") or f.get("path")): f["code"] for f in got["failed"]}
+        assert failed == {("dashboard", "b0000000000"): "not_found", ("folder", "없는"): "not_found",
+                          ("dashboard", e["id"]): "changed"}
+        assert [x["id"] for x in c.get(DASH).json()["dashboards"]] == [e["id"]]
+        back = post(c, f"{DASH}/trash/{got['removed'][0]['trash']}/restore")
+        assert back.status_code == 200
+        assert {x["id"] for x in c.get(DASH).json()["dashboards"]} == {a["id"], b["id"], e["id"]}
+        assert post(c, DASH + "/delete-many", {"items": []}).status_code == 400
+        assert post(c, DASH + "/delete-many", {"items": [{"type": "dashboard", "id": "x"}] * 501}).status_code == 400

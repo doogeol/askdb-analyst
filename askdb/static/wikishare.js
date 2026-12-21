@@ -1,6 +1,7 @@
 // "노트 공유" (design wiki share §1.3, §2.7): one note as an HTML file that opens without askdb, or as a link that
 // this PC serves. The server builds the file; the frame below shows those very bytes, the button downloads them and
 // a link holds a copy of them. No HTML is made or read here.
+import { NOTE_WORDS } from "./mdx.js";
 import { h, fill, btn, icon, openDialog, callout, toast, num, bytes, skeleton, copyText } from "./ui.js";
 import { addressLine } from "./qrcode.js";
 import { modeBlock, firewallNote, selfTest, keepFresh, HTTP_NOTE } from "./sharemode.js";
@@ -9,6 +10,9 @@ const DONE = "파일을 내려받았습니다. 받은 사람은 askdb 없이 열
 const EVIDENCE = "근거(출처 파일 이름·인용)";
 const ALWAYS = "알려진 형태의 비밀번호·키만 자동으로 가립니다. 보내기 전에 미리보기를 확인하세요.";
 
+// A count by code: the words without their per-note parts (a name, a line, the source of an expression).
+const noteWord = (code) => String(NOTE_WORDS?.[code] ?? code).replace(/[ :]*[<{(]?%(?:name|line|detail)%(?:번째 줄)?[>})]?/g, "").trim();
+const mdxNote = ([code, count]) => `MDX: ${noteWord(code)} ${num(count)}건`;
 const some = (count, words) => (count > 0 ? words(num(count)) : null);
 
 // What the report says, as the rows of the dialog.
@@ -22,7 +26,8 @@ function rows(report) {
     some(report.masks, (n) => `가린 비밀 ${n}곳`),
     some(report.diagrams_failed, (n) => `그리지 못한 다이어그램 ${n}개는 원본 글로`),
     some(report.wiki_links, (n) => `위키 링크 ${n}개는 글자로`),
-    some(report.page_links, (n) => `문서 링크 ${n}개는 글자로`)];
+    some(report.page_links, (n) => `문서 링크 ${n}개는 글자로`),
+    ...Object.entries(report.mdx_notes || {}).filter(([, count]) => count > 0).map(mdxNote)];
   const left = [
     report.evidence && !report.evidence_in ? EVIDENCE : null,
     some(report.documents, (n) => `첨부 HTML 문서 ${n}개`),
@@ -132,8 +137,8 @@ export function timeBlock(app, link, books, apply) {
     btn("닫기", () => { form.hidden = true; }, { kind: "small" }));
   return h("div", { class: "stack" }, h("p", null, label),
     h("div", { class: "row" },
-      btn("1일 연장", () => set({ delta: 86400 }, "기한을 하루 늘렸습니다."), { kind: "small", attrs: { "data-key": "wk-share-extend" } }),
-      !link.unlimited && btn("1일 줄이기", () => set({ delta: -86400 }, "기한을 하루 줄였습니다."),
+      !link.unlimited && link.left <= 364 * 86400 && btn("1일 연장", () => set({ delta: 86400 }, "기한을 하루 늘렸습니다."), { kind: "small", attrs: { "data-key": "wk-share-extend" } }),
+      !link.unlimited && link.left > 86460 && btn("1일 줄이기", () => set({ delta: -86400 }, "기한을 하루 줄였습니다."),
         { kind: "small", attrs: { "data-key": "wk-share-shorten" } }),
       btn("날짜로 바꾸기", () => {
         const now = new Date();
@@ -168,13 +173,14 @@ export function addressWarning(link, { readdress, remake, done }) {
 }
 
 // The access code of one link: set, changed or removed later. The code is not kept (only a salted hash), so it is never shown again.
-export function accessCode(app, link, books, apply) {
+export function accessCode(app, link, books, apply, mode) {
+  const least = mode === "open" ? 8 : 4;
   if (link.expired) return null;
-  const input = h("input", { type: "text", class: "input", minlength: 4, maxlength: 64, autocomplete: "off", spellcheck: false,
-    "aria-label": "새 접근 코드(4~64자)", placeholder: "4~64자 (일반 오픈 공유는 8자 이상)", "data-key": "wk-share-code-input" });
+  const input = h("input", { type: "text", class: "input", minlength: least, maxlength: 64, autocomplete: "off", spellcheck: false,
+    "aria-label": `새 접근 코드(${least}~64자)`, placeholder: `${least}~64자`, "data-key": "wk-share-code-input" });
   const form = h("div", { class: "row", hidden: true }, input,
     btn("적용", () => {
-      if (input.value.length < 4 || input.value.length > 64) { toast("접근 코드는 4~64자로 적어 주세요.", { ms: 5000 }); return; }
+      if ([...input.value].length < least || input.value.length > 64) { toast(`접근 코드는 ${least}~64자로 적어 주세요.`, { ms: 5000 }); return; }
       apply(() => app.api(`${books}/${link.id}/code`, "PUT", { code: input.value }), "접근 코드를 바꿨습니다.");
     }, { kind: "small primary", attrs: { "data-key": "wk-share-code-go" } }),
     btn("닫기", () => { form.hidden = true; }, { kind: "small" }));
@@ -306,13 +312,17 @@ export function openShare(app, path, first = "file", source = null) {
   const create = h("button", { type: "button", class: "btn primary", disabled: true, hidden: true, "data-key": "wk-share-make" },
     "링크 만들기");
   let tab = first, made = null, turn = 0, shares = null, gone = false, version = null;
+  let completed = null, request = 0, writing = false, switching = false, failed = false, loadError = null;
+  const modeState = {};
+  const close = btn("닫기", () => dialog.close(), { attrs: { "data-key": "wk-share-close" } });
   const tabs = [["file", "파일로 내보내기"], ["link", "링크로 공유"]].map(([id, label]) => h("button",
     { type: "button", class: "btn small", "data-key": `wk-share-tab-${id}`, onclick: () => show(id) }, label));
   const dialog = openDialog({ title: chat ? chat.title : "노트 공유", wide: true, cls: "wk-share-dlg",
-    body: h("div", { class: "wk-share" }, h("div", { class: "row", role: "group", "aria-label": "공유 방법" }, tabs), preview, panel),
-    footer: [btn("취소", () => dialog.close(), { attrs: { "data-key": "wk-share-close" } }), download, create],
+    body: h("div", { class: "wk-share" }, h("div", { class: "row", role: "group", "aria-label": "공유 방법" }, tabs), panel, preview),
+    footer: [close, download, create],
     onClose: () => {  // the links may have changed: the header says so at once
       gone = true;
+      stopWatching();
       asked = null;
       const chip = document.querySelector(".wk-share-chip");
       if (chip && !chat && base === app.base()) fillChip(app, path, chip);
@@ -332,19 +342,18 @@ export function openShare(app, path, first = "file", source = null) {
     const mine = ++turn;
     download.disabled = create.disabled = true;
     made = null;
+    if (shares) paint();
     let got;
     try {
       got = await app.api(chat ? chat.url : `${base}/wiki/share/build`, "POST",
         chat ? chat.body() : { path, evidence: evidence.checked });
     } catch (error) {
-      if (mine !== turn) return;
-      fill(preview);
-      dialog.setError(error);
+      if (gone || mine !== turn) return;
+      fill(preview, callout("warn", error.message), btn("미리보기 다시 시도", make));
       return;
     }
-    if (mine !== turn) return;
+    if (gone || mine !== turn) return;
     made = got;
-    dialog.setError(null);
     const frame = h("iframe", { class: "wk-share-view", sandbox: "", src: address(),
       title: "미리보기 (실제로 나가는 파일)", referrerpolicy: "no-referrer" });
     const focused = document.activeElement === evidence;  // a newer answer redraws the box under the keyboard
@@ -353,47 +362,86 @@ export function openShare(app, path, first = "file", source = null) {
       chat ? extra : made.report.evidence ? evidenceRow : null, chat ? chat.rows(made.report) : rows(made.report),
       h("p", { class: "wk-share-file" }, "파일 ", h("strong", null, made.name), ` · ${bytes(made.report.bytes)}`));
     if (focused) evidence.focus();
-    download.disabled = create.disabled = false;
+    download.disabled = false;
+    paint();
   }
 
   function show(id) {
     tab = id;
+    dialog.setError(null);
     tabs.forEach((button, at) => button.setAttribute("aria-pressed", String(["file", "link"][at] === id)));
     download.hidden = id !== "file";
     panel.hidden = id !== "link";
+    dialog.body.scrollTop = 0;
     paint();
     if (id === "link") load();
   }
 
-  // `quiet`: a refresh nobody asked for (the window came back, a minute passed): a failure is not shown.
   async function load(quiet = false) {
+    if (gone || (quiet && (writing || switching))) return;
+    const mine = ++request;
     try {
       const found = await app.api(`${books}?path=${encodeURIComponent(path)}`);
+      if (gone || mine !== request) return;
       if (version !== null && found.addr_version !== version) toast("공유 주소가 바뀌었습니다. 링크 주소를 확인하세요.", { ms: 6000 });
       version = found.addr_version;
       shares = found;
-      dialog.setError(null);
-    } catch (error) { if (!quiet) dialog.setError(error); }
-    if (!gone) paint();
+      loadError = null;
+      if (completed) {
+        const current = found.links.find((link) => link.id === completed.id);
+        completed = current?.running && current.url ? current : null;
+      }
+    } catch (error) {
+      if (gone || mine !== request) return;
+      loadError = error;
+    }
+    paint();
   }
-  keepFresh(() => load(true), { alive: () => !gone, shown: () => tab === "link" });
+  const stopWatching = keepFresh(() => load(true), { alive: () => !gone, shown: () => tab === "link" });
 
-  // One change to the links, then the list as it now is. A preview lives ten minutes: an older one is made again.
+  function blocked() {
+    if (modeState.confirming || (shares.mode === "open" && !shares.open_confirmed)) return "일반 오픈 공유는 먼저 확인이 필요합니다.";
+    if (shares.mode === "open" && shares.remote) return "일반 오픈 공유 링크는 askdb를 실행한 PC에서 관리하세요.";
+    if (shares.clock_unsure) return "먼저 이 PC의 시각을 확인하세요.";
+    if (shares.personal_ready === false || !shares.shown_host) return "공유할 주소가 없습니다. 네트워크 연결과 공유 설정을 확인하세요.";
+    return "";
+  }
+
+  function controls() {
+    const link = tab === "link";
+    const done = link && !!completed;
+    preview.hidden = done || (link && !shares?.enabled);
+    create.hidden = !link || done || !shares?.enabled || !shares.allowed || !!loadError;
+    create.disabled = !made || writing || switching || create.hidden || !!blocked();
+    create.textContent = writing ? "링크 만드는 중…" : switching ? "설정 저장 중…" : failed ? "다시 시도" : "링크 만들기";
+    create.setAttribute("aria-busy", String(writing || switching));
+    tabs.forEach((button) => { button.disabled = writing || switching; });
+    panel.inert = writing || switching;
+    preview.inert = writing;
+  }
+
   async function change(call, done) {
+    dialog.setError(null);
     try {
       await call();
       if (done) toast(done);
-      dialog.setError(null);
     } catch (error) {
-      if (error.code === "not_found") {  // the preview's ten minutes are over, or the link is gone
-        toast(error.message, { ms: 6000 });
-        await make();
-      } else {
-        dialog.setError(error);
-        toast(error.message, { ms: 6000 });  // the callout may be above the fold of a long dialog
-      }
+      dialog.setError(error);
+      if (error.code === "not_found") await make();
     }
     await load();
+  }
+
+  function revoke(link) {
+    return btn("링크 끄기", (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      return change(async () => {
+        await app.api(`${books}/${link.id}`, "DELETE");
+        if (completed?.id === link.id) completed = null;
+        shares.links = shares.links.filter((held) => held.id !== link.id);
+      }, "링크를 껐습니다.").finally(() => { button.disabled = false; });
+    }, { kind: "small danger", attrs: { "data-key": "wk-share-revoke" } });
   }
 
   // Asked on the button itself: a confirm dialog would take the one dialog element from this one.
@@ -407,7 +455,8 @@ export function openShare(app, path, first = "file", source = null) {
   }
 
   function row(link) {
-    const act = (label, key, run, kind = "small") => btn(label, run, { kind, attrs: { "data-key": key } });
+    const act = (label, key, run) => btn(label, run, { kind: "small", attrs: { "data-key": key,
+      disabled: !!blocked() || (!made && ["wk-share-refresh", "wk-share-reopen"].includes(key)) } });
     const reopen = () => {
       let chosen;
       try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
@@ -418,7 +467,7 @@ export function openShare(app, path, first = "file", source = null) {
       return h("li", { class: "wk-share-link" },
         h("p", { class: "help" }, "기한이 지난 링크입니다. 지금은 열리지 않고, 일주일 동안 이 목록에 남습니다."),
         timeBlock(app, link, books, change),
-        h("p", { class: "help" }, "위 '기한'에서 새 기한을 고르고 다시 열면, 위의 미리보기 내용으로 전에 보낸 주소가 다시 열립니다."),
+        h("p", { class: "help" }, "위 '기한'에서 새 기한을 고르고 다시 열면, 아래 미리보기 내용으로 전에 보낸 주소가 다시 열립니다."),
         act("다시 열기(새 기한)", "wk-share-reopen", reopen));
     }
     return h("li", { class: "wk-share-link" },
@@ -426,61 +475,100 @@ export function openShare(app, path, first = "file", source = null) {
         h("a", { class: "btn small", href: link.url, target: "_blank", rel: "noopener noreferrer", "data-key": "wk-share-open-here" }, "이 주소로 열어 보기")]
         : h("p", { class: "help" }, link.running ? "주소는 저장하지 않아 다시 보여 줄 수 없습니다. 필요하면 새 링크로 바꾸세요."
           : "멈춤 · 지금은 열리지 않습니다."),
-      addressWarning(link, { readdress: () => app.api(`${books}/${link.id}/readdress`, "POST", {}).then((got) => got.url),
+      !blocked() && addressWarning(link, { readdress: () => app.api(`${books}/${link.id}/readdress`, "POST", {}).then((got) => got.url),
         remake: () => change(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 주소로 링크를 만들었습니다."), done: load }),
       h("p", { class: "help" }, `${link.running ? "열림" : "멈춤"} · 열린 횟수 ${num(link.opens)}`),
-      timeBlock(app, link, books, change),
-      accessCode(app, link, books, change),
+      !blocked() && timeBlock(app, link, books, change),
+      !blocked() && accessCode(app, link, books, change, shares.mode),
       link.stale && callout("warn", h("p", null, chat ? chat.stale : "노트가 공유한 뒤 바뀌었습니다. 링크는 공유한 때의 내용을 보여 줍니다.")),
       h("div", { class: "row" },
         !link.running && act("다시 켜기", "wk-share-resume", () => change(() => app.api(`${books}/${link.id}/resume`, "POST", {}))),
         link.stale && act("공유본 갱신", "wk-share-refresh", () => change(
-          () => app.api(`${books}/${link.id}/refresh`, "POST", { build: made?.build || "" }), "공유본을 위의 미리보기로 바꿨습니다.")),
-        twice("새 링크로 바꾸기", "한 번 더 누르면 지금 링크가 끊깁니다", "wk-share-rotate",
+          () => app.api(`${books}/${link.id}/refresh`, "POST", { build: made?.build || "" }), "공유본을 아래 미리보기로 바꿨습니다.")),
+        !blocked() && twice("새 링크로 바꾸기", "한 번 더 누르면 지금 링크가 끊깁니다", "wk-share-rotate",
           () => change(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 링크를 만들었습니다.")),
-        act("공유 끄기", "wk-share-revoke", () => change(() => app.api(`${books}/${link.id}`, "DELETE"), "링크를 껐습니다."), "small danger")));
+        revoke(link)));
   }
 
   function paint() {
-    create.hidden = tab !== "link" || !shares?.enabled;
+    controls();
     if (tab !== "link") return;
+    const retry = loadError && [callout("warn", loadError.message || String(loadError)), btn("목록 다시 불러오기", () => load())];
+    if (completed) {
+      fill(panel, h("h3", { role: "status", "data-key": "wk-share-done" }, "링크를 만들었습니다."),
+        addressLine(app, completed.url, "wk-share"),
+        h("p", null, completed.unlimited ? "기한 없음" : completed.expires ? `만료 ${localStamp(completed.expires)} (${zoneName()})` : "기한 확인 중…",
+          completed.coded ? " · 접근 코드는 링크와 따로 전달하세요." : ""),
+        retry,
+        h("div", { class: "row" }, revoke(completed),
+          btn("새 링크 만들기", () => { completed = null; paint(); dialog.body.scrollTop = 0; },
+            { kind: "small", attrs: { "data-key": "wk-share-new" } })));
+      return;
+    }
+    if (loadError) { fill(panel, retry); return; }
     if (!shares) { fill(panel, skeleton()); return; }
     if (!shares.allowed) { fill(panel, callout("info", h("p", null, shares.why))); return; }
     if (!shares.enabled) {
       fill(panel, h("p", null, "링크 공유가 꺼져 있습니다."), h("div", { class: "row" },
-        btn("설정에서 켜기", () => { dialog.close(); app.openShareSettings(); }, { attrs: { "data-key": "wk-share-settings" } })));
+        shares.remote ? "askdb를 실행한 PC의 설정에서 켜세요." : btn("설정에서 켜기", () => { dialog.close(); app.openShareSettings(); }, { attrs: { "data-key": "wk-share-settings" } })));
       return;
     }
     expiry.update(shares);
     const open = shares.mode === "open";
+    code.minLength = open ? 8 : 4;
+    code.placeholder = `${code.minLength}~64자`;
+    code.setAttribute("aria-label", `접근 코드(선택, ${code.placeholder})`);
     fill(panel,
+      shares.links.length > 0 && btn(`만든 링크 ${shares.links.length}개 보기`, () =>
+        panel.querySelector(".wk-share-links")?.scrollIntoView({ block: "start" }), { kind: "small" }),
       shares.problem && callout("warn", h("p", null, shares.problem)),
-      shares.clock_unsure && btn("시계 확인(지금 시각이 맞습니다)", () => change(() => app.api("/api/share/clock", "POST", {})), { kind: "small" }),
-      modeBlock(app, shares, { reload: load, paint, key: "wk-mode" }),
+      shares.clock_unsure && !shares.remote && btn("시계 확인(지금 시각이 맞습니다)", () => change(() => app.api("/api/share/clock", "POST", {})), { kind: "small" }),
+      !shares.remote && modeBlock(app, shares, { reload: load, paint, key: "wk-mode", state: modeState,
+        pending: (value) => { switching = value; controls(); } }),
+      shares.remote && h("p", { class: "help" }, "공유 방식은 askdb를 실행한 PC에서 변경할 수 있습니다."),
+      blocked() && callout("warn", blocked()),
       h("p", { "data-key": "wk-share-host" }, "공유 주소: ", h("strong", null, shares.shown_host ? `${shares.shown_host}:${shares.listening_port || shares.port}` : "없음"),
         shares.host && shares.mode !== "tailscale" ? " (직접 입력)" : "", " · 설정 > 접속 및 공유에서 바꿉니다."),
       h("div", { class: "stack" }, h("span", null, "기한"), expiry.el),
       h("div", { class: "stack" }, h("span", null, "접근 코드(선택)"), code,
         h("p", { class: "help" }, open ? "일반 오픈 공유에서는 접근 코드를 함께 쓰기를 권합니다. 코드를 모르면 링크가 있어도 열리지 않습니다."
           : "코드를 걸면 링크를 연 사람이 코드를 입력해야 봅니다. 코드는 저장하지 않고, 만든 뒤에는 다시 볼 수 없습니다.")),
-      callout("warn", WARNINGS.map((line) => h("p", null, line))),
+      callout("warn", [h("p", null, "링크에는 아래 미리보기 내용이 담깁니다. 보내기 전에 민감한 정보가 없는지 확인하세요."),
+        h("p", null, WARNINGS[1]), h("p", null, "접근 코드가 없으면 링크를 아는 누구나 볼 수 있습니다. 주소는 메일이나 메신저에도 남습니다.")]),
       shares.mode !== "tailscale" && h("p", { class: "help", "data-key": "wk-share-http" }, `${HTTP_NOTE}.`),
-      firewallNote(shares.firewall, "wk-share-firewall"),
-      selfTest(app, "/api/share/selftest", "wk-share-selftest"),
+      shares.mode !== "tailscale" && h("details", null, h("summary", null, "방화벽 안내"), firewallNote(shares.firewall, "wk-share-firewall")),
+      shares.running && !blocked() && selfTest(app, "/api/share/selftest", "wk-share-selftest"),
       shares.links.length > 0 && h("ul", { class: "wk-share-links" }, shares.links.map(row)));
   }
 
   create.addEventListener("click", async () => {
-    if (!made) return;
-    let chosen;
-    try { chosen = expiry.value(); } catch (error) { toast(error.message, { ms: 5000 }); return; }
-    const least = shares?.mode === "open" ? 8 : 4;  // 일반 오픈 공유: at least 8 (share.OPEN_CODE_MIN)
-    if (code.value && (code.value.length < least || code.value.length > 64)) { toast(`접근 코드는 ${least}~64자로 적어 주세요.`, { ms: 5000 }); return; }
-    if (shares?.mode === "open" && !shares.open_confirmed) { toast("일반 오픈 공유는 위의 확인을 먼저 해 주세요.", { ms: 6000 }); return; }
-    create.disabled = true;
-    await change(() => app.api(books, "POST", { build: made.build, ...chosen, ...(code.value ? { code: code.value } : {}) }), "링크를 만들었습니다.");
-    code.value = "";
-    create.disabled = !made;
+    if (create.disabled || !made || blocked()) return;
+    dialog.setError(null);
+    try {
+      const chosen = expiry.value();
+      if (code.value && ([...code.value].length < code.minLength || code.value.length > 64)) {
+        throw new Error(`접근 코드는 ${code.minLength}~64자로 적어 주세요.`);
+      }
+      writing = true;
+      request += 1;  // discard any list read before this change
+      controls();
+      const link = await app.api(books, "POST", { build: made.build, ...chosen, ...(code.value ? { code: code.value } : {}) });
+      if (gone) { toast("링크를 만들었습니다. 공유 창에서 확인하세요."); return; }
+      completed = { ...link, coded: !!code.value };
+      failed = false;
+      code.value = "";
+      paint();
+      dialog.body.scrollTop = 0;
+    } catch (error) {
+      if (gone) { toast(error.message); return; }
+      failed = true;
+      dialog.setError(error);
+      if (error.code === "not_found") await make();
+    } finally {
+      writing = false;
+      controls();
+    }
+    await load();
   });
 
   download.addEventListener("click", async () => {

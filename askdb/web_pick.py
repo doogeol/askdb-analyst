@@ -1,10 +1,4 @@
-"""Web server: the system's file and folder dialog, the check of a picked or typed path, the page's
-own browser for when no dialog can be shown, and showing a path in the file manager (askdb/pick.py).
-`ctx` is built by `web.create_app`. A path is only ever in a request body, never in a URL.
-
-The dialog opens on the PC the server runs on. That is the person's own PC only when the server is
-reached over loopback TCP: a server for another PC (`control.remote`) or one reached through an SSH
-tunnel (`control.socket_path`) answers "fallback", and the page lists that machine's folders itself."""
+"""File listings, path validation and local reveal. Paths are passed only in request bodies."""
 from __future__ import annotations
 
 import asyncio
@@ -29,11 +23,8 @@ def popen(argv: list[str]) -> None:
 def routes(ctx) -> list:
     from starlette.routing import Route
 
-    picker = getattr(ctx, "picker", None) or pick.Picker()
-    ctx.picker = picker  # tests reach it through app.state.ctx
-
     def elsewhere() -> bool:
-        """Whether the dialog would open on another machine than the person's."""
+        """Whether reveal would open on another machine than the person's."""
         control = ctx.control
         return control is not None and bool(control.remote or control.socket_path)
 
@@ -47,30 +38,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(403, NOT_LOCAL, "not_local")
 
     def refused(exc: pick.PickError):
-        return ctx.ApiError(409 if exc.code == "busy" else 400, str(exc), exc.code)
-
-    @ctx.api
-    async def start_pick(request):
-        local_only(request)
-        data = await ctx.body(request)
-        if elsewhere():
-            return {"status": "fallback", "reason": "remote"}
-        try:
-            return await picker.start(data.get("kind"), data.get("title"), data.get("filters"),
-                                      data.get("initial"), data.get("name"))
-        except pick.PickError as exc:
-            raise refused(exc) from None
-
-    @ctx.api
-    async def cancel_pick(request):
-        local_only(request)
-        await ctx.body(request)
-        return {"cancelled": picker.cancel()}
-
-    @ctx.api
-    async def show_pick(request):
-        local_only(request)
-        return picker.state()
+        return ctx.ApiError(400, str(exc), exc.code)
 
     def sources_of(name) -> list[str]:
         """The paths of a project's folder sources (a registered Outlook file counts as its file)."""
@@ -143,8 +111,6 @@ def routes(ctx) -> list:
                                "failed") from None
         return {"revealed": True, "path": report["path"], "display": report["display"]}
 
-    return [Route("/api/pick", start_pick, methods=["POST"]), Route("/api/pick", show_pick, methods=["GET"]),
-            Route("/api/pick/cancel", cancel_pick, methods=["POST"]),
-            Route("/api/pick/check", check_pick, methods=["POST"]),
+    return [Route("/api/pick/check", check_pick, methods=["POST"]),
             Route("/api/pick/list", list_pick, methods=["POST"]),
             Route("/api/pick/reveal", reveal_pick, methods=["POST"])]

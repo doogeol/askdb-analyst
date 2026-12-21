@@ -17,7 +17,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
-from . import diffs, files, osdep, sources, uploads
+from . import diffs, files, gitwiki, osdep, sources, uploads
 from .config import Project
 from .db import QueryError
 from .ingest import MEDIA_EXT, lit
@@ -91,6 +91,9 @@ def routes(ctx) -> list:
             raise refuse(404, MISSING, "not_found")
         own = None  # as in ingest: our own outputs are never shown
         root = sources.local_root(project, entry)
+        inside = gitwiki.split(project, entry, path)  # a page or picture of the repository's wiki
+        if inside is not None:
+            root, segments = inside[0], inside[1].split("/")
         if root is None:
             raise refuse(404, MISSING, "not_found")
         if entry.get("type") == "folder" and project.root.is_relative_to(root.resolve()):

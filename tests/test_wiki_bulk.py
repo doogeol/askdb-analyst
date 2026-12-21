@@ -74,3 +74,40 @@ def test_the_proposal_reads_titles_and_paths_never_bodies_and_nothing_moves_unti
         assert done["created"] == ["영업"] and done["moved"][0]["path"] == "영업/분기_매출.md" and done["failed"] == []
         model.reply = "말로만"
         assert post(c, API + "/organize").json()["code"] == "unreadable"
+
+
+def test_bulk_delete_without_a_sha_checks_nothing_and_a_gone_path_only_fails_itself(project):
+    with client(project.root.parent) as c:
+        a, b, d = note(c, "", "하나"), note(c, "", "둘"), note(c, "", "셋")
+        done = post(c, API + "/tree/delete-many", {"items": [
+            {"path": a, "type": "page"}, {"path": "없는.md", "type": "page"},
+            {"path": b, "type": "page", "sha": "1" * 64}, {"path": d, "type": "page"}]})
+        assert done.status_code == 200, done.text
+        got = done.json()
+        assert got["removed"] == [a, d] and len(got["ids"]) == 2
+        codes = {f["path"]: f["code"] for f in got["failed"]}
+        assert codes["없는.md"] == "not_found" and b in codes
+        assert post(c, f"{API}/trash/{got['ids'][0]}/restore").json()["path"] == a
+        assert post(c, API + "/tree/delete-many", {"items": [{"path": a, "type": "page"}] * 501}).status_code == 400
+
+
+def test_a_delete_that_was_made_is_not_reported_as_failed_when_the_search_index_fails(project, monkeypatch):
+    """The owner's stale tree: the folder went to the trash, then the warehouse refused the index refresh and the reply
+    was a 500, so the window kept showing the folder. The change is what the reply says."""
+    from askdb import wiki
+
+    with client(project.root.parent) as c:
+        post(c, API + "/tree/folder", {"parent": "", "name": "지울것"})
+        note(c, "지울것", "안의 노트")
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("Catalog Error: Schema with name agents does not exist!")
+
+        monkeypatch.setattr(wiki, "index", broken)
+        done = post(c, API + "/tree/delete", {"path": "지울것", "type": "folder"})
+        assert done.status_code == 200, done.text
+        many = post(c, API + "/tree/delete-many", {"items": [{"path": note(c, "", "또 하나"), "type": "page"}]})
+        assert many.status_code == 200 and many.json()["failed"] == []
+        listed = c.get(API).json()
+        assert not any(p["path"].startswith("지울것/") for p in listed["pages"])
+        assert "지울것" not in {f["path"] for f in listed.get("folders", [])}

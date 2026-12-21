@@ -1,0 +1,288 @@
+"""딥리서치 that does not move: the watchdog, '건너뛰기', '다시 시도', '바로 쓰기', a connection that dies, a queue that
+never grants, stop and resume, the diagnostic, and the 성능 meter (perf.py) with a fake clock. Fake models only."""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from askdb import perf, research
+from test_research import Fake, default_sub, new
+
+
+@pytest.fixture
+def project(tmp_path):
+    from askdb.config import Project
+
+    project = Project(tmp_path / "ws" / "shop")
+    project.init()
+    project.warehouse.touch()
+    return project
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(research, "global_limit", lambda: 8)
+    monkeypatch.setattr(research, "HEARTBEAT", 0.05)
+    monkeypatch.setattr(research, "SAVE_EVERY", 0.0)
+
+
+class Stuck(Fake):
+    """Sub-questions whose prompt is in `stuck` never return (until let go); `before` is told first."""
+
+    def __init__(self, stuck=(), before=None, fail=None, **kw):
+        super().__init__(**kw)
+        self.stuck, self.before, self.fail = set(stuck), before, fail or {}
+        self.release = None
+        self.tries: dict[str, int] = {}
+
+    async def run(self, purpose, **kw):
+        if kw.get("tools"):
+            prompt = kw["prompt"]
+            self.tries[prompt] = self.tries.get(prompt, 0) + 1
+            if self.before:
+                self.before(prompt)
+            if self.fail.get(prompt, 0) >= self.tries[prompt]:
+                raise ConnectionError("연결이 끊겼습니다")
+            if prompt in self.stuck and self.tries[prompt] == 1:
+                self.release = self.release or asyncio.Event()
+                async with kw["gate"]:
+                    await self.release.wait()
+        return await super().run(purpose, **kw)
+
+
+async def until(check, steps=400):
+    for _ in range(steps):
+        await asyncio.sleep(0.01)
+        if check():
+            return True
+    return False
+
+
+def engine_for(project, store, fake, **kw):
+    engine = research.Engine(project, store.id, models=fake, live_names=[], **kw)
+    engine.settings["watch_seconds"] = 0.2
+    return engine
+
+
+def qid_of(store, text):
+    return next(q["id"] for q in store.plan()["questions"] if q["text"] == text)
+
+
+def test_a_hung_model_is_shown_and_skipping_it_lets_the_rest_finish(project):
+    store = new(project, max_rounds=0)
+    fake = Stuck(stuck={"멈춘 질문"}, plan=["멈춘 질문", "보통 질문 하나", "보통 질문 둘"])
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: any(w["qid"] == qid_of(store, "멈춘 질문") for w in store.state().get("watch") or []))
+        seen = store.state()["watch"][0]
+        assert "원인 추정: 모델 연결이 답하지 않음" in seen["line"] and seen["label"] == "멈춘 질문"
+        assert "응답 없음" in research.view(project, store.id, running=True)["watch"][0]["line"]
+        assert engine.skip(seen["qid"])
+        return await task
+
+    state = asyncio.run(scenario())
+    assert state["status"] == "done", state
+    statuses = {q["text"]: q["status"] for q in store.plan()["questions"]}
+    assert statuses["멈춘 질문"] == "skipped" and statuses["보통 질문 하나"] == "done"
+    assert "(조사하지 않음) 멈춘 질문" in store.report()
+    assert "watch" not in store.state()
+
+
+def test_retry_asks_again_and_a_dead_connection_is_retried_once(project):
+    store = new(project, max_rounds=0)
+    fake = Stuck(stuck={"다시 할 질문"}, fail={"끊긴 질문": 1, "계속 끊김": 9},
+                 plan=["다시 할 질문", "끊긴 질문", "계속 끊김", "보통 질문"])
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: qid_of(store, "다시 할 질문") in engine.tasks and fake.release is not None)
+        assert engine.retry(qid_of(store, "다시 할 질문"))
+        state = await task
+        assert engine.inflight == 0  # every place was given back
+        return state
+
+    state = asyncio.run(scenario())
+    statuses = {q["text"]: q["status"] for q in store.plan()["questions"]}
+    assert state["status"] == "done" and statuses == {"다시 할 질문": "done", "끊긴 질문": "done", "계속 끊김": "failed",
+                                                      "보통 질문": "done"}
+    assert fake.tries["다시 할 질문"] == 2 and fake.tries["끊긴 질문"] == 2 and fake.tries["계속 끊김"] == 2
+
+
+class Never:
+    """A run-queue place that is never granted."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def test_a_queue_that_never_grants_is_named(project):
+    store = new(project, max_rounds=0)
+    fake = Fake(plan=["자리 없는 질문", "둘째 질문"])
+
+    async def scenario():
+        engine = engine_for(project, store, fake, gate=Never())
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: len(store.state().get("watch") or []) == 2)
+        assert all("대기열 자리를 기다림" in w["reason"] for w in store.state()["watch"])
+        text = json.dumps(engine.diagnostic(), ensure_ascii=False)
+        assert "자리 없는 질문" not in text and '"queued": true' in text  # numbers and states, never a question
+        for w in store.state()["watch"]:
+            engine.skip(w["qid"])
+        return await task
+
+    state = asyncio.run(scenario())
+    assert state["status"] == "done" and {q["status"] for q in store.plan()["questions"]} == {"skipped"}
+
+
+def test_a_blocked_query_is_named(project):
+    store = new(project, max_rounds=0)
+    fake = Stuck(stuck={"느린 조회"}, before=lambda prompt: research._tell("sql"), plan=["느린 조회", "둘째"])
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: any("DB 조회가 끝나지 않음" in w["reason"] for w in store.state().get("watch") or []))
+        fake.release.set()
+        return await task
+
+    assert asyncio.run(scenario())["status"] == "done"
+
+
+def test_write_now_keeps_the_evidence_and_skips_the_rest(project, monkeypatch):
+    monkeypatch.setattr(research, "WRITE_NOW_GRACE", 0.2)
+    store = new(project, max_rounds=2, concurrency=2)
+    fake = Stuck(stuck={"긴 질문 1"}, plan=["빠른 질문", "긴 질문 1", "남은 질문 1", "남은 질문 2"], delay=0.05)
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: any(q["status"] == "done" for q in store.plan()["questions"]))
+        engine.write_now_please()
+        assert (store.dir / research.WRITE_NOW_FILE).is_file()  # the tool servers read no more pages
+        return await task
+
+    state = asyncio.run(scenario())
+    statuses = {q["text"]: q["status"] for q in store.plan()["questions"]}
+    assert state["status"] == "done" and statuses["빠른 질문"] == "done" and statuses["긴 질문 1"] == "skipped"
+    assert fake.count("research-review") == 0 and store.report() and store.ledger().sources
+    assert not (store.dir / research.WRITE_NOW_FILE).exists()
+    assert state["write_now"] is True
+
+
+def test_stop_and_resume_keep_the_ledger(project):
+    store = new(project, max_rounds=0, concurrency=1)
+    fake = Fake(plan=[f"질문 {i}" for i in range(4)], delay=0.05)
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        assert await until(lambda: sum(q["status"] == "done" for q in store.plan()["questions"]) >= 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    kept = dict(store.ledger().sources)
+    assert store.state()["status"] == "stopped" and kept
+    again = Fake(plan=[f"질문 {i}" for i in range(4)])
+    state = asyncio.run(engine_for(project, store, again).run())
+    assert state["status"] == "done" and set(kept) <= set(store.ledger().sources)
+    assert again.count("research") <= 2  # only what was not done
+
+
+def test_the_view_has_live_perf_and_eta(project):
+    store = new(project, max_rounds=0, concurrency=2)
+    seen = []
+    fake = Fake(plan=[f"질문 {i}" for i in range(6)], delay=0.05)
+    engine = engine_for(project, store, fake)
+    engine.on_change = lambda rid: seen.append(research.view(project, rid, running=True))
+    state = asyncio.run(engine.run())
+    assert state["status"] == "done"
+    lines = [v["live"]["line"] for v in seen if v.get("live")]
+    assert any(line.startswith("하위 질문 ") for line in lines)
+    assert any(v["live"]["eta_text"] for v in seen if v.get("live"))
+    final = research.view(project, store.id)["perf"]
+    assert sum(c["share"] for c in final["cats"]) == 100 and final["wall_ms"] > 0
+    assert {c["key"] for c in final["cats"]} >= {"model"}
+
+
+# --- the meter ----------------------------------------------------------------------------------
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_parallel_time_is_summed_not_double_counted_and_shares_add_up():
+    clock = Clock()
+    meter = perf.Meter(clock=clock, slots=2)
+    clock.t += 1  # 1 s before anything: idle
+    a = meter.begin("model", "plan")
+    b = meter.begin("db", "run_sql", sub="q1")
+    clock.t += 2
+    meter.end(b, rows=5)
+    clock.t += 1
+    meter.end(a, tokens_in=38000, tokens_out=400)
+    clock.t += 1  # idle again
+    meter.finish()
+    out = meter.summary()
+    by = {c["key"]: c for c in out["cats"]}
+    assert out["wall_ms"] == 5000 and out["busy_ms"] == 5000  # model 3 s + db 2 s (overlapping) = 5 s summed
+    assert by["model"]["total_ms"] == 3000 and by["db"]["total_ms"] == 2000 and by["idle"]["total_ms"] == 2000
+    assert sum(c["share"] for c in out["cats"]) == 100
+    assert by["model"]["slowest"] == "모델 응답 3.0초 · 입력 38k tokens"
+    assert out["tokens"]["in"] == 38000 and out["tokens"]["per_s"] == round(400 / 3, 1)
+    assert out["subs"] == [{"qid": "q1", "label": "", "total_ms": 2000, "split": {"db": 2000}, "slowest": "DB 조회(SQL)"}]
+
+
+def test_held_runs_keep_idle_away_and_say_what_they_do():
+    clock = Clock()
+    meter = perf.Meter(clock=clock)
+    held = meter.hold("model", sub="q1")
+    clock.t += 3
+    meter.add("model", 2000, sub="q1", tokens_in=10)
+    meter.add("web_read", 1000, "read_web", sub="q1")
+    meter.move("web_read", "render", 600, "https://seller.example/a", sub="q1", host="seller.example")
+    meter.doing(held, "db")
+    clock.t += 2
+    assert meter.now_line() == "지금: DB 조회 중 · 2.0초"
+    meter.end(held)
+    meter.finish()
+    out = meter.summary()
+    by = {c["key"]: c for c in out["cats"]}
+    assert "idle" not in by and by["web_read"]["total_ms"] == 400 and by["render"]["total_ms"] == 600
+    assert by["render"]["slowest"] == "seller.example 그리기 0.6초"
+
+
+def test_diagnosis_lines_and_compare():
+    summary = {"cats": [{"key": "model", "share": 71, "avg_ms": 1, "max_ms": 1},
+                        {"key": "queue", "share": 25, "avg_ms": 1, "max_ms": 1},
+                        {"key": "db", "share": 4, "avg_ms": 4000, "max_ms": 12000}], "wall_ms": 650}
+    lines = perf.diagnose(summary, {"queue_reason": "연결 한도 3", "queue_link": "connection"})
+    texts = [d["text"] for d in lines]
+    assert texts[0].startswith("모델 응답이 시간의 71%를 차지합니다 →") and lines[0]["setting"] == "research"
+    assert "대기열에서 25% 기다렸습니다 → 연결 한도 3" in texts and lines[1]["setting"] == "connection"
+    assert any(t.startswith("DB 조회가 느립니다(가장 느린 12초)") for t in texts)
+    assert perf.compare(summary, {"wall_ms": 1000})["text"] == "지난 실행 대비 -35%"
+    assert perf.line_of({"model": 71, "web_read": 10, "render": 8, "db": 2, "queue": 9}) == "모델 71% · 웹 18% · 대기 9% · DB 2%"
+
+
+def test_timeline_steps_map_to_categories():
+    clock = Clock()
+    meter = perf.Meter(clock=clock)
+    for kind, name in (("model", "model_turn_1"), ("tool", "run_sql"), ("tool", "read_web"), ("tool", "site_search"),
+                       ("docs", "docs_search"), ("start", "mcp_ready"), ("wait", "queue"), ("model", "closing")):
+        perf.from_timeline_step(meter, kind, name, 1000, "q1", {"tokens": {"in": 5, "out": 1}} if kind == "model" else {})
+    by = {c["key"]: c["count"] for c in meter.summary()["cats"] if c["key"] != "idle"}
+    assert by == {"model": 1, "db": 1, "web_read": 1, "web_search": 1, "rag": 1, "app": 1, "queue": 1}

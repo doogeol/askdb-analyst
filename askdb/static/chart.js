@@ -65,7 +65,8 @@ function drawChart(root, tip, spec, opts) {
   const donutR = donutList ? Math.min(W / 2 - 24, 96) : 0;
   const H = kind === "donut" ? (donutList ? Math.round(2 * donutR + 36 + 20 * n)
     : W < 520 ? Math.round(W / 1.15) : Math.min(340, Math.max(260, Math.round(W / C.aspect))))
-    : (W < 520 ? Math.round(W / C.aspectNarrow) : Math.min(340, Math.round(W / C.aspect)));
+    : Math.min(options.maxHeight ?? Infinity,
+        W < 520 ? Math.round(W / C.aspectNarrow) : Math.min(340, Math.round(W / C.aspect)));
   const fresh = !root.dataset.chDrawn;
   root.dataset.chDrawn = "1";
   root.classList.add("ch-root");

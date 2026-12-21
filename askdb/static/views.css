@@ -5,7 +5,7 @@
 :root{--pane-x:var(--sp-4)}  /* the inner padding of a list pane, and the left padding of the bar above it (tool views) */
 .scroll.pg{padding:var(--sp-5) var(--sp-7) var(--sp-9);scrollbar-gutter:stable}
 /* 설정 has no bar on a desktop: its title block starts where the title of the other page views starts */
-:root[data-mode=desktop] #v-settings>.scroll.pg{padding-top:calc(var(--head) + var(--sp-5))}
+:root[data-mode=desktop] #v-settings>.scroll.pg{padding-top:var(--sp-5)}
 .pg>.column{margin-inline:auto;gap:var(--sp-6)}
 .pg-top{display:flex;flex-direction:column;gap:var(--sp-4)}
 .pg-body{display:flex;flex-direction:column;gap:var(--sp-7);min-width:0}
@@ -17,8 +17,8 @@
 .seg.fit{width:max-content;max-width:100%}
 .seg.fit>a{min-width:96px}
 /* The title block says what the 48 px bar said before: on a desktop the bar of these views is not drawn. */
-:root[data-mode=desktop] #v-settings>.viewhead{display:none}
-:root[data-mode=app] #v-settings .pagehead h1{display:none}
+#v-settings>.viewhead{border-bottom:1px solid var(--line)}
+#v-settings .pagehead{display:none}
 :root[data-mode=app] .scroll.pg{padding:var(--sp-4) var(--sp-6) var(--sp-8)}
 @media (max-width:599px){
 :root[data-mode=app] .pagehead .actions{width:100%}
@@ -125,7 +125,7 @@
 .set-index{display:none}
 .set-main{display:flex;flex-direction:column;gap:var(--sp-8);min-width:0}
 .set-sec{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0;scroll-margin-top:var(--sp-4)}
-.set-sec>h2{font:var(--f-h3)}
+.set-sec>h2{font:var(--f-h3);align-self:flex-start;border-radius:var(--r-1)}
 .set-sec>h2:focus:not(:focus-visible){outline:none}
 .set-sec>.help:empty{display:none}
 .set-sec>.help{text-wrap:balance}
@@ -139,6 +139,18 @@
 .set-card .stack{gap:var(--sp-4)}
 .set-card .notes{display:flex;flex-direction:column;gap:var(--sp-1)}
 .set-card select{max-width:320px}
+/* 설정 › 실시간 웹 › 브라우저 진단: one line per step, the mark is a text glyph with its word as label */
+.bcheck-fields{align-items:flex-start}
+.bcheck-fields .field{flex:0 1 300px}
+.bcheck-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.bcheck-step{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:var(--sp-2);align-items:start}
+.bcheck-mark{font:700 14px/20px var(--font);text-align:center;color:var(--ink2)}
+.bcheck-step[data-ok=true] .bcheck-mark{color:var(--good)}
+.bcheck-step[data-ok=false] .bcheck-mark{color:var(--crit)}
+.bcheck-text{display:flex;flex-direction:column;min-width:0}
+.bcheck-title{font:var(--f-ui)}
+.bcheck-detail{overflow-wrap:anywhere}
+.bcheck-sec{white-space:nowrap}
 .set-card details>summary{color:var(--ink2);font:var(--f-meta)}
 .set-card details>:not(summary){margin-top:var(--sp-1)}
 .found{display:flex;flex-direction:column;gap:var(--sp-1)}
@@ -156,16 +168,38 @@
 @container (min-width:936px){
 .set-layout{display:grid;grid-template-columns:200px minmax(0,720px);column-gap:var(--sp-4);justify-content:space-between;max-width:960px;margin-inline:auto}
 .set-index{display:flex;flex-direction:column;gap:var(--sp-1);position:sticky;top:0;align-self:start}
+.set-layout>.set-index{max-height:calc(100dvh - var(--head) - 2 * var(--sp-6));overflow:auto;overscroll-behavior:contain;padding:var(--sp-1)}
+.set-layout>.set-index .set-link{flex:none;white-space:normal}
 }
 .set-link{display:flex;align-items:center;min-height:var(--row);padding:var(--sp-1) var(--sp-3);white-space:nowrap;border:0;border-radius:var(--r-2);background:transparent;color:var(--ink2);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease)}
 .set-link:hover{background:var(--bg-sunken);color:var(--ink)}
 /* the index while it stands in the sidebar: under 기준, without the page's own hub */
 .set-layout.pn-away{grid-template-columns:minmax(0,720px);justify-content:center}
 .pn .set-index{display:flex;flex-direction:column;gap:0;position:static;padding:6px var(--sp-2)}
-.pn .set-link{min-height:var(--nav);padding-left:calc(var(--sp-2) + 18px + var(--sp-2));white-space:normal}
+.set-link{gap:var(--sp-2)}
+.pn .set-link{min-height:var(--nav);padding-left:var(--sp-3);white-space:normal}
+.set-link .icon{width:16px;height:16px;color:var(--ink3)}
+.set-link[aria-current] .icon{color:inherit}
+.pn .set-link:is([data-key=set-go-chat],[data-key=set-go-network],[data-key=set-go-storage],[data-key=set-go-project]){margin-top:var(--sp-2)}
+.set-link[hidden]{display:none}
 .pn [data-key=set-go-more]{display:none}
 .set-link:active{background:var(--bg-press)}
 .set-link[aria-current]{background:var(--bg-sunken);color:var(--ink);font-weight:var(--w-med)}
+#set-more .set-card{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,188px),1fr));padding:0;gap:var(--sp-3);border:none;background:transparent;box-shadow:none}
+.set-tool{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;align-content:start;gap:var(--sp-2);padding:var(--sp-4);
+  border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-raised);color:var(--ink);font:var(--f-title);text-align:left;cursor:pointer}
+.set-tool>.icon:first-child{width:18px;height:18px;color:var(--accent)}
+.set-tool .chev{width:16px;height:16px;color:var(--ink3)}
+.set-tool .help{grid-row:2;grid-column:1/-1;text-wrap:pretty}
+.set-tool:hover{background:var(--accent-soft);border-color:var(--accent-edge)}
+.set-tool:active{background:var(--bg-press)}
+@container (max-width:620px){
+  #set-more .set-card{grid-template-columns:1fr;gap:var(--sp-2)}
+  .set-tool{gap:var(--sp-1) var(--sp-3);padding:var(--sp-3)}
+  .set-tool .icon{grid-row:1/3}
+  .set-tool .chev{grid-column:3}
+  .set-tool .help{grid-column:2}
+}
 .set-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:var(--sp-2) var(--sp-5)}
 .set-row+.set-row{padding-top:var(--sp-4);border-top:1px solid var(--line)}
 .set-label{display:flex;flex-direction:column;min-width:0}
@@ -286,3 +320,28 @@
 .ext-pick>.ext-count{position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;padding:0 4px;font-size:10px;line-height:16px}
 .ext-pending:empty{display:none}
 .ext-ask{border-color:var(--warn)}
+
+/* One settings group at a time. Reuse the same controls in both the panel and the narrow layout. */
+.set-sec.outside-group,.set-links[hidden],.set-group[hidden],.set-small-nav{display:none}
+.set-filter{display:flex;flex-direction:column;gap:var(--sp-2);position:sticky;top:0;z-index:2;padding:var(--sp-2) 0;background:var(--bg-subtle)}
+.set-filter .input{width:100%;min-width:0}
+.set-nav-group{flex:none}
+.set-group{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);border:0;width:100%;min-height:40px;
+  font:var(--f-ui);font-weight:var(--w-med);padding:var(--sp-2) var(--sp-3);color:var(--ink);background:transparent;border-radius:var(--r-2)}
+.set-group:hover{background:var(--bg-sunken)}
+.set-group>.icon{width:15px;height:15px;color:var(--ink3)}
+.set-group[aria-expanded=true]>.icon{rotate:90deg}
+.set-group[aria-expanded=true]{color:var(--accent-ink)}
+.set-links{margin:0 0 var(--sp-2) var(--sp-3);padding-left:var(--sp-1);border-left:1px dotted var(--ink3)}
+.set-links .set-link{width:100%;overflow-wrap:anywhere;white-space:normal}
+.pn .set-links .set-link[data-key]{margin:0}
+.set-index input[type=search]{font:var(--f-ui)}
+@container (max-width:935px){
+  .set-layout>.set-index{display:block;position:sticky;top:0;z-index:3}
+  .set-layout>.set-index .set-filter{flex-direction:row;background:var(--bg);flex-wrap:wrap}
+  .set-layout>.set-index .set-filter>*{flex:1 1 128px}
+  .set-layout>.set-index .set-small-nav{display:block}
+  .set-layout>.set-index .set-nav-group{display:none}
+  .set-layout:not(.pn-away) .set-sec{scroll-margin-top:108px}
+}
+#v-settings .pagehead[data-searching]{display:flex}

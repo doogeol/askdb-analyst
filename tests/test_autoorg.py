@@ -1376,11 +1376,12 @@ def test_bootstrap_uses_model_names_and_falls_back_to_keywords_for_bad_ones(stor
 def test_bootstrap_makes_at_most_12_top_level_folders(store):
     a = MemoryAdapter()
     for t in range(15):
-        for c in "가나":
+        for c in "가나다":  # a new folder needs three items (organizer.MIN_GROUP)
             a.add_item(f"topic{chr(97 + t)}x extra{chr(97 + t)}y {c}")
     result = plan(a, store, bootstrap=True, now=T0)
     creates = [o for o in result.ops if o["kind"] == "create_folder"]
-    assert 1 <= len(creates) <= autoorg.MAX_TOP
+    assert 1 <= len(creates) <= autoorg.MAX_TOP and all(o["parent"] is None for o in creates)
+    assert "기타" in {o["name"] for o in creates}  # what does not fit in twelve shares one folder
     assert len({norm(o["name"]) for o in creates}) == len(creates)
 
 

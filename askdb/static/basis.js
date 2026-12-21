@@ -1,10 +1,14 @@
 // The 근거 panel of an answer (design-ask-dashboard §A1): how old the data was, the tables the answer
 // read, the documents it was given, and, with 고급 기능 표시, its SQL. One panel, filled when first opened.
-import { h, fill, btn, summary, num, seconds } from "./ui.js";
+import { h, fill, btn, summary, num, seconds, withDiagnosis } from "./ui.js";
+import * as keywords from "./keywords.js";
+import { block as perfBlock } from "./perfline.js";
 import { claimsSection } from "./spectrust.js";
 import { answeredBy, switchedFrom } from "./connections.js";
 import { noticeLine as koguardNotice } from "./koguard.js";
 import { basisSections } from "./extensions.js";
+import { basisLines as visualPlanLines, hasPlan } from "./visualplan.js";
+import { WORDS as VISUAL_WORDS } from "./visuals.js";
 
 export const timeText = (iso) => String(iso || "").slice(0, 16).replace("T", " ");
 
@@ -31,7 +35,7 @@ export function modeLine(info) {
     n("calls") > 0 && `모델 호출 ${num(n("calls"))}회`, seconds(Math.round(n("seconds")))].filter(Boolean).join(" · ");
 }
 
-export const has = (entry, parts) => !!(entry.mode_info?.helpers > 0 || entry.mode === "plain" || entry.connection || entry.compat || entry.basis?.live?.length || entry.basis || entry.visuals || parts.documents.length
+export const has = (entry, parts) => !!(entry.assumptions?.length || entry.clarification || entry.mode_info?.helpers > 0 || entry.mode === "plain" || entry.connection || entry.compat || entry.basis?.live?.length || entry.basis || entry.visuals || hasPlan(entry) || parts.documents.length
   || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
   || (entry.sql && !entry.error) || !!entry.koguard?.notice
   || entry.ext_calls?.length || entry.skills_applied?.length || entry.peer_used?.length);
@@ -68,8 +72,10 @@ function liveRow(line) {
   const kind = KINDS[line.kind];
   const what = kind ? [kind, line.query ? `'${line.query}'` : "", !failed && `${num(line.count || 0)}건`] : [];
   return h("li", { class: "basis-table basis-live", "data-state": failed ? "failed" : "ok", "data-kind": line.kind || "page" },
-    h("span", { class: "basis-meta" }, (failed ? [...what, "읽지 못함", line.reason, line.url]
-      : kind ? [...what, clock, line.url] : ["실시간", clock, line.url]).filter(Boolean).join(" · ")),
+    failed
+      ? h("span", { class: "basis-meta" }, [...what, "읽지 못함"].filter(Boolean).join(" · "),
+        line.reason && [" · ", withDiagnosis(line.reason)], line.url && ` · ${line.url}`)
+      : h("span", { class: "basis-meta" }, (kind ? [...what, clock, line.url] : ["실시간", clock, line.url]).filter(Boolean).join(" · ")),
     !failed && line.title && h("span", { class: "basis-desc" }, line.title),
     !failed && line.rendered === true && h("span", { class: "basis-desc", "data-key": "live-rendered" }, DRAWN));
 }
@@ -119,10 +125,14 @@ function timing(entry) {
   // 예상 vs 실제 (0.8.10, progress.py) and why the estimate changed on the way
   const expected = found.expected?.line ? h("p", { class: "basis-note" }, found.expected.line) : null;
   const changes = (found.expected?.changes || []).map((c) => h("li", null, `${c.at}초에 예상 ${c.from}초 → ${c.to}초: ${c.reason}`));
-  if (!steps.length && !changes.length && !found.session) return [h("p", { class: "basis-note" }, found.line), expected];
-  return h("details", { class: "basis-timing" }, summary(found.line, { "data-key": `${entry.id}-timing` }), expected,
-    h("ul", null, steps.map((step) => h("li", null, stepText(step))), changes,
-      found.session && h("li", { "data-key": `${entry.id}-session` }, sessionText(found.session))));
+  const rows = [steps.map((step) => h("li", null, stepText(step))), changes,
+    found.session && h("li", { "data-key": `${entry.id}-session` }, sessionText(found.session))];
+  const steplist = (steps.length || changes.length || found.session)
+    && h("details", { class: "basis-timing" }, summary("단계별 시간", { "data-key": `${entry.id}-timing` }), h("ul", null, rows));
+  // 시간 내역 with its numbers (perfline.js) when the answer was timed that way; else the old line.
+  if (found.perf?.cats?.length) return h("div", { class: "basis-perf" }, perfBlock(found.perf, { label: "시간 내역" }), expected, steplist);
+  if (!steplist) return [h("p", { class: "basis-note" }, found.line), expected];
+  return h("details", { class: "basis-timing" }, summary(found.line, { "data-key": `${entry.id}-timing` }), expected, h("ul", null, rows));
 }
 
 // 대화 세션 유지: whether this question went on in the chat's kept session.
@@ -140,7 +150,6 @@ function section(key, title, ...content) {
 
 // Which 시각화 note went with the question (askdb/visuals.py), and what of the drawings could not be drawn: how a
 // person tells whether a model follows the note.
-const VISUAL_WORDS = { off: "끔", auto: "자동", always: "항상" };
 function visualLine(entry) {
   if (!VISUAL_WORDS[entry.visuals]) return null;
   const check = entry.visual_check || {};
@@ -170,6 +179,9 @@ export function fillPanel(panel, entry, parts) {
     modeLine(entry.mode_info) && h("p", { class: "basis-mode", "data-key": `answer-mode-${entry.id}` }, modeLine(entry.mode_info)),
     entry.basis?.synced_at && h("p", { class: "basis-time" },
       `${entry.basis.live?.length ? "모아 둔 자료 기준" : "자료 기준"} ${timeText(entry.basis.synced_at)}`),
+    section(`basis-assumptions-${entry.id}`, "가정", entry.assumptions?.length > 0 &&
+      h("ul", null, entry.assumptions.map((a) => h("li", null, keywords.decorate(a))))),
+    entry.clarification && section(`basis-history-${entry.id}`, "이전 답변 기록", h("p", null, keywords.decorate(entry.clarification))),
     section(`basis-l-${entry.id}`, "실시간", live(entry)),
     section(`basis-m-${entry.id}`, "시간", timing(entry)),
     !plainOnly(entry) && section(`basis-t-${entry.id}`, "표", tables(entry)),
@@ -185,6 +197,7 @@ export function fillPanel(panel, entry, parts) {
     section(`basis-p-${entry.id}`, "구독한 자료", peerLines(entry)),
     claimsSection(entry),  // 주장: per-sentence marks of the checks (spectrust.js)
     visualLine(entry),
+    visualPlanLines(entry),  // 왜 이 그림이 만들어졌나 (visualplan.js)
     parts.tokens && h("p", { class: "how-tokens" }, parts.tokens),
     // a path on this computer: not part of a page that is printed or saved as PDF to be handed on
     entry.artifact && h("div", { class: "basis-file" }, h("p", { class: "how-tokens" }, "리포트 파일"),

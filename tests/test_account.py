@@ -521,6 +521,7 @@ def test_static_ui_wires_the_account_pieces():
     assert "이전 위치에서 ${wordsOf(data)} 찾았습니다: " in page and "그대로 쓰기" in page and "가져오기…" in page
     assert "비밀 저장소 포함" in page and "settings.before-restore" in page and "설정 폴더 열기" in page
     settings = read["settings.js"]
-    assert "설정 백업과 복원" in settings and "설정 포함" in settings and "ui.json" in settings
+    assert "설정 백업과 복원" in settings and "설정 포함" in settings and "settingsBackupCard(secs.prefs.card)" in settings
+    assert "ui.json" in read["uiprefs.js"]
     for text in (page, read["uiprefs.js"]):
         assert "innerHTML" not in text and "insertAdjacentHTML" not in text

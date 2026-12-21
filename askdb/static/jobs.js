@@ -134,7 +134,7 @@ function tellUnseen() {
 }
 
 function say(job, later = false) {
-  const head = `${job.word}${job.project ? ` · ${job.project}` : ""}`;
+  const head = `${job.word}${job.project ? ` · ${app.projectName(job.project)}` : ""}`;
   const at = later ? ` · ${clockOf(job.ended_at)}에 끝남` : "";
   if (job.result === "failed") {
     toast(`${head} 실패${at} · ${job.text || "이유를 알 수 없습니다"}`, { ms: 15000, action: { label: "진단 정보 복사", onclick: () => diagnose(job) } });
@@ -272,7 +272,7 @@ function jobCard(job) {
   const goTo = job.view && job.project === app.state.id && btn("열기", () => { closePanel(); app.go(job.view); }, { kind: "quiet small" });
   return h("article", { class: `card pad stack jobcard${late ? " late" : ""}` },
     h("div", { class: "row jobhead" }, lost() ? icon("warn", "crit") : h("span", { class: "spin", "aria-hidden": "true" }),
-      h("b", { class: "grow" }, `${job.word}${job.project ? ` · ${job.project}` : ""}`),
+      h("b", { class: "grow" }, `${job.word}${job.project ? ` · ${app.projectName(job.project)}` : ""}`),
       h("span", { class: "small muted num" }, job.started_at ? `${when(job.started_at)} 시작 · ${elapsed(job.started_at)}째` : "")),
     h("p", { class: "small num" }, [job.stage, n, job.source].filter(Boolean).join(" · ")),
     bar,
@@ -292,7 +292,7 @@ function endedRow(job) {
   const [word, glyph, tone] = RESULTS[job.result] || RESULTS.done;
   return h("li", null,
     h("span", { class: `chip ${tone}` }, icon(glyph), word),
-    h("span", { class: "grow" }, h("b", null, `${job.word}${job.project ? ` · ${job.project}` : ""}`),
+    h("span", { class: "grow" }, h("b", null, `${job.word}${job.project ? ` · ${app.projectName(job.project)}` : ""}`),
       h("span", { class: "small muted num" }, ` · ${when(job.ended_at)}`),
       h("span", { class: "small num jobwhy" }, job.result === "done" ? outcome(job) : [job.text, took(job)].filter(Boolean).join(" · "))),
     job.result === "failed" && btn("진단 정보 복사", () => diagnose(job), { kind: "quiet small" }));
@@ -332,7 +332,7 @@ async function cancel(job) {
 function diagnose(job) {
   const lines = ["askdb 작업 진단",
     `버전: ${app.state.status?.version || "?"}`,
-    `작업: ${job.word} (${job.kind})${job.project ? ` · 프로젝트 ${job.project}` : ""}`,
+    `작업: ${job.word} (${job.kind})${job.project ? ` · 프로젝트 ${app.projectName(job.project)}` : ""}`,
     `시작: ${job.started_at || "?"}`, job.ended_at ? `끝: ${job.ended_at} · ${job.result}` : `경과: ${elapsed(job.started_at)}`,
     `단계: ${job.stage || "?"}`, job.total ? `진행: ${job.done}/${job.total}` : "", job.item ? `마지막 항목: ${job.item}` : "",
     job.beat_at ? `마지막 신호: ${job.beat_at} (${ago(job.beat_at)}초 전)` : "",

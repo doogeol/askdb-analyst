@@ -1,4 +1,18 @@
 /* 에이전트: 확인할 것, 예약 작업 (list, form, job page). Tokens only; components are app.css and views.css. */
+.ag-switch.pn-away{display:none}
+.ag-nav{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3) var(--sp-2);min-width:0;overflow:auto}
+.ag-nav a{display:flex;align-items:center;gap:var(--sp-2);min-width:0;min-height:var(--ctl);border-radius:var(--r-2);
+  padding:var(--sp-1) var(--sp-3);font:var(--f-ui);color:var(--ink2);text-decoration:none;outline-offset:-2px}
+.ag-nav a:hover{background:var(--bg-sunken);color:var(--ink)}
+.ag-nav a[aria-current]{background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}
+.ag-switch{container-type:inline-size}
+.ag-switch .ag-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;
+  background:var(--bg-subtle);padding:var(--sp-1);border-radius:var(--r-3)}
+@container (max-width:532px){.ag-switch .ag-nav{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ag-switch .ag-nav a{justify-content:center;min-height:var(--ctl-lg);padding-inline:var(--sp-1);font-size:13px;text-align:center}
+.ag-switch .ag-nav a .icon{display:none}
+#v-agent>.viewhead{border-bottom:1px solid var(--line)}
+@media(forced-colors:active){.ag-nav a[aria-current]{outline:2px solid Highlight}}
 .ag-attention{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border:1px solid var(--line);border-radius:var(--r-2);background:var(--warn-soft)}
 .ag-attention[hidden]{display:none}
 .ag-attention .section-title{margin:0}
@@ -6,6 +20,13 @@
 .ag-attention-item{justify-content:flex-start;width:100%;text-align:left;white-space:normal}
 .ag-body,.ag-jobs,.ag-page{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
 .ag-jobs[hidden]{display:none}
+@media (max-height:560px){
+  #v-agent .pg{padding-block:var(--sp-2)}
+  #v-agent .column,.ag-jobs,.ag-body{gap:var(--sp-2)}
+  .ag-jobs .empty{gap:var(--sp-2);margin-block:var(--sp-2)}
+  .ag-jobs .empty .badge-icon{display:none}
+  .ag-jobs .empty h2{font:var(--f-h3)}
+}
 .ag-note{margin:0;font:var(--f-meta);color:var(--ink2)}
 .ag-note[hidden]{display:none}
 .ag-live{margin:0;min-height:20px;font:var(--f-meta);color:var(--ink2)}

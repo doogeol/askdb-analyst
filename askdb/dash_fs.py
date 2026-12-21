@@ -22,13 +22,14 @@ import time
 from pathlib import Path
 
 from . import boards, chats, dash_layout, dash_templates, dashboard, osdep, relpics, wiki, wiki_assets, wiki_fs
+from . import statlog
 from .config import Project
 
 FOLDER, EXT, ASSETS, TRASH = "dashboards", ".dash.json", "assets", ".trash"
 VERSION = 2
 MAX_DASH, MAX_FOLDERS, MAX_CARDS, MAX_APPS, MAX_FILE = 200, 200, 24, 6, 256 * 1024
 MAX_TITLE, MAX_TEXT, MAX_NOTE, MAX_DEPTH, MAX_OPS, MAX_DRAFT = 120, 20_000, 2000, 3, 200, 400_000
-MAX_DIAGRAM, DIAGRAM_LANGS = 12_000, ("diagram", "mermaid", "wave")
+MAX_DIAGRAM, DIAGRAM_LANGS = 12_000, ("diagram", "mermaid", "wave", "mindmap")
 WIDTHS = (3, 4, 6, 8, 12)
 DASH_ID = re.compile(r"b[0-9a-f]{10}")
 CARD_ID = re.compile(r"d[0-9a-f]{10}")
@@ -408,6 +409,7 @@ def create(project: Project, folder, title, template=None, cards: list[dict] | N
         doc = new_doc(title, cards)
         check_doc(doc)
         sha = write_entry(parent / (stem + EXT), doc)
+        statlog.emit(project, "dash.new", o=doc["id"], n={"cards": len(cards)})
         return {"id": doc["id"], "path": f"{rel}/{stem}{EXT}" if rel else stem + EXT, "sha": sha}
 
 
@@ -1009,7 +1011,7 @@ def _op_diagram(ctx, doc, op):
     if not (_text(source, MAX_DIAGRAM) and source.strip()):
         raise bad(f"그림 원문이 필요합니다(최대 {MAX_DIAGRAM:,}자).")
     if lang not in DIAGRAM_LANGS:
-        raise bad("lang 은 diagram, mermaid 또는 wave 입니다.")
+        raise bad("lang 은 diagram, mermaid, wave 또는 mindmap 입니다.")
     _put(doc, op, "diagram", title=title, source=source.replace("\r\n", "\n"), lang=lang)
 
 
@@ -1083,6 +1085,7 @@ def patch(project: Project, ident, sha, ops, strict: bool = True) -> dict:
         work = apply(project, entry["_doc"], ops)
         removed, made = work.pop("_removed"), work.pop("_made")
         new = write_entry(entry["_file"], work)
+        statlog.emit(project, "dash.save", o=ident, n={"cards": len(work["cards"])})
         for cid in removed:
             dashboard.cache_path(project, cid).unlink(missing_ok=True)
         draft_file(project, work["id"]).unlink(missing_ok=True)
@@ -1304,6 +1307,9 @@ def _wiki_text(project: Project, path) -> str:
         return "문서를 찾을 수 없습니다."
     if text.startswith("---"):
         text = text.split("\n---", 1)[-1].lstrip("-\n")
+    if wiki.page_type(file.name) == "mdx":   # the card shows the lowered text, never JSX (design-mdx D5)
+        from . import mdx
+        text = mdx.to_md(text)["markdown"]
     return text[:4000]
 
 

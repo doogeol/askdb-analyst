@@ -119,7 +119,8 @@ def test_the_sidebar_never_writes_a_note_itself():
 def test_the_request_sends_the_note_text_selection_and_stays_under_the_caps():
     source = text("notechat.js")
     assert "body.text = text" in source and "edit.ed.value()" in source and "body.selection = " in source
-    assert "MAX_TEXT = 400000" in source and "편집 중인 글이 너무 길어 저장된 글로 질문합니다." in source
+    assert "MAX_TEXT = 400000" not in source and "저장된 글로 질문합니다." not in source
+    assert all(word in source for word in ("전체 교정", "교정 초안 검토", "이어서 하기", "자 중", "예상 호출"))
     assert "MAX_QUESTION = 4000" in source
     for path in ("/note-chats", "/note-chats/preview", "/cancel", "/entries/"):
         assert path in source, path

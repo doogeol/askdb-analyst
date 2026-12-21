@@ -21,7 +21,9 @@ export function init(given) {
   app = given;
   root = document.getElementById("v-agent");
   strip = h("section", { class: "ag-attention", "aria-labelledby": "ag-attention-title", hidden: true });
-  nav = h("nav", { class: "seg fit", "aria-label": "에이전트 화면" });
+  nav = h("nav", { class: "ag-nav", "aria-label": "에이전트 화면" });
+  const home = h("div", { class: "ag-switch" }, nav);
+  app.pane("agent", nav, home, { rail: false });
   jobsBox = h("div", { class: "ag-jobs" });
   subsBox = h("div", { class: "ag-jobs", hidden: true });
   shareBox = h("div", { class: "ag-jobs", hidden: true });
@@ -29,7 +31,7 @@ export function init(given) {
   body = h("div", { class: "ag-body" }, jobsBox, subsBox, shareBox, hubBox);
   root.append(viewhead({ title: "에이전트" }),
     h("div", { class: "scroll pg", tabindex: "-1", role: "region", "aria-label": "에이전트 내용" },
-      h("div", { class: "column" }, strip, nav, body)));
+      h("div", { class: "column" }, strip, home, body)));
   const hooks = { changed: () => refresh() };
   jobsTab.init(app, jobsBox, hooks);
   subsTab.init(app, subsBox, hooks);
@@ -87,8 +89,12 @@ function paintNav(tab) {
   const key = `${app.state.id} ${tab}`;
   if (painted === key) return;
   painted = key;
+  const glyph = { jobs: "clock", subs: "inbox", share: "export", hub: "hub" };
+  const title = root.querySelector(".viewhead h1");
+  title.textContent = TABS.find(([id]) => id === tab)[1];
+  title.title = title.textContent;
   fill(nav, TABS.map(([id, label]) => h("a", { href: app.hashOf("agent", { tab: id }),
-    "aria-current": id === tab ? "page" : null, "data-key": `ag-tab-${id}` }, label)));
+    "aria-current": id === tab ? "page" : null, "data-key": `ag-tab-${id}` }, icon(glyph[id]), label)));
 }
 
 // Asked when a project opens, on the status poll of the app and when the view is entered. The nav badge says the count.
