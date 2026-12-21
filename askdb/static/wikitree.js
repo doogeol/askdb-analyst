@@ -603,6 +603,7 @@ export function createTree(host) {
       const p = row.p, pinned = (host.data().pinned || []).includes(p.path);
       items = [
         { label: "열기", icon: "doc", onSelect: () => activate(row) },
+        app.canSplit?.() && { label: "대화 옆에 열기", icon: "window", onSelect: () => app.beside("n:" + p.path) },
         { label: "이름 바꾸기", icon: "edit", hint: "F2", onSelect: () => rename(row) },
         { label: "옮기기…", icon: "move", onSelect: () => moveDialog(item) },
         { label: "여러 개 선택", icon: "list-check", onSelect: () => { selecting = true; togglePick(row); } },

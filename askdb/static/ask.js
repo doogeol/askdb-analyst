@@ -1,5 +1,6 @@
 // 질문: one thread of question/answer blocks, each answer carrying its own evidence, the answer in
 // the making with its expected time, and a composer that is never re-created (design §5, §8).
+import * as formats from "./writing.js";
 import { diagramNode } from "./wikidiagram.js";
 import { checkIn } from "./tableqa.js";
 import { scheduleNode, todayLocal } from "./scheduleview.js";
@@ -92,10 +93,32 @@ const NOTICE = "첨부한 파일은 이 프로젝트의 자료(첨부)로 저장
 const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준비됨", failed: "읽지 못함", stalled: "읽지 못함",
   refused: "올리지 못함" };
 
-let app, root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
+// Shared by every question view on purpose: `working` (the tab bar of one group stops a chat through it),
+// `estimates` (a cache) and the counter that makes ids and item keys.
+const working = new Set();  // conversations whose send or stop request is on its way
+const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
+let serial = 0;
+const made = [];  // every question view made by create()
+// A running app could still send what it holds out through a name lookup the browser makes for a link
+// (docs/release-notes-0.8.2.md 알려진 한계): the rows go in only after a warning and a second yes.
+export const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
+export const REDRAW = "방금 답에서 글자로 그린 그림을 다이어그램(```diagram 블록)으로 다시 그려줘. 선 문자로 그리지 마.";
+
+// One question view in `host` (the section of the one view, or a group's body). `app` is the app object, or the
+// dock's facade of one group. Returns the instance: { paint, enter, reset, advanced, renameDialog, runFrame,
+// webProgress, aiFix, stopChat, stopAll, root, front }.
+export const MODES = [
+  ["auto", "자동", "질문을 보고 가볍게, 보통, 깊게 가운데 고릅니다."],
+  ["light", "가벼운", "빠르게: 추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
+  ["normal", "보통", "한 번에 조사해 답합니다. 두 갈래 질문이면 보조가 하나 돕습니다."],
+  ["deep", "깊은", "꼼꼼하게(느림): 보조가 나눠 조사한 뒤 하나로 답합니다. 모델을 여러 번 불러 오래 걸립니다."],
+];
+
+export function create(app, host) {
+let root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
-let onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
+let formatButton, onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
 let kindButton, pickButton, plainLine, plainText, searchBox, wikiButton, wikiLine;  // 일반 대화: the mode chip, @자료, the notice and its switch
 const markers = new Map();  // "index:mode" -> the line drawn before that entry (node.switches)
 let jump, jumpText, escArmed = null;  // the pill to the last line; the timer of the first Esc
@@ -103,10 +126,9 @@ let tail;  // scrollbottom.js: the thread lands at its last line and follows it 
 const FRESH = "맨 아래로 (새 내용)";
 let pending = null, ticking = null;
 const shown = new Map();   // entry id -> its element
-const working = new Set();  // conversations whose send or stop request is on its way
-const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
 
-let clip, picker, tray, drop, trayKey = "", noticed = false, keys = 0;
+let modelBar, savedList, deep;  // the model bar, the saved questions and the 딥리서치 cards of this view
+let clip, picker, tray, drop, trayKey = "", noticed = false;
 let waitLine = null, leaving = false;  // what a held question waits for; "send without" is under way
 let extButton, extPending;  // 외부 도구·스킬 picker and the '물어보고 실행' cards (extensions.js)
 let photo, photoPicker, shots, shotKey = "", dropHead, dropSub;  // pictures to show the AI (pictures.js)
@@ -117,10 +139,8 @@ let queue = Promise.resolve();  // attached files are sent one by one
 const freshBatch = () => ({ timer: null, poll: null, sync: null, after: 0, active: new Set() });
 let unread = freshBatch();
 
-export function init(given) {
-  app = given;
-  wikisend.init(given);
-  root = document.getElementById("v-ask");
+function init() {
+  root = host;
   head = h("header", { class: "viewhead" });
   emptyBox = h("div", { class: "ask-start" });
   items = h("div", { class: "entries" });
@@ -172,7 +192,7 @@ export function init(given) {
   searchBox = h("input", { type: "checkbox", "data-key": "plain-search", onchange: () => chooseSearch(searchBox.checked) });
   plainLine = h("div", { class: "composer-plain", hidden: true }, icon("info", "s14"), plainText,
     h("label", { class: "check cp-search" }, searchBox, h("span", null, "필요하면 자료도 찾아보기")));
-  input = h("textarea", { id: "question", rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
+  input = h("textarea", { id: made.length === 0 ? "question" : `question-${made.length + 1}`, rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
     "data-keyscroll-empty": "",  // empty: PageUp/PageDown/Home/End scroll the conversation (keyscroll.js)
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
@@ -207,28 +227,32 @@ export function init(given) {
   noteInfo = h("button", { type: "button", class: "cn-info", "aria-label": "전송 방식과 입력 방법 자세히 보기",
     "data-tip": "전송 방식과 입력 방법", "data-key": "note-info", hidden: true, onclick: () => openNoteInfo() }, icon("info", "s16"));
   note = h("div", { class: "composer-note" }, noteText, noteInfo);
-  models.init(app, {
+  modelBar = models.create(app, {
     choice: choiceOf,
     choose: chooseModel,
     answering: () => !!runningItem(),
     repaint: () => { if (app.state.view === "ask") paint(); },
   });
-  composer = h("div", { class: "composer" }, why, chips, tray, shots, form, models.bar, hint, note);
+  composer = h("div", { class: "composer" }, why, chips, tray, shots, form, modelBar.bar, hint, note);
   // How much of the model's window this conversation fills, as the next question would send it (show_chat's `context`).
   usage = gaugeBox();
   composer.append(usage);
   // One box, one tab order (textarea, attach, scope, model, effort, send): the controls live in the row of
   // models.js, which the stylesheet draws inside the box (chat.css: .composer is a grid).
-  composer.prepend(saved.init(app, { why: () => sendWhy(true) }));
+  savedList = saved.create(app, { why: () => sendWhy(true) });
+  composer.prepend(savedList.box);
   // 외부 도구·스킬: picks are kept per chat in memory; the cards of a waiting call sit above the box.
   extButton = ext.composerButton(app, () => app.state.cid, () => kindOf() === "plain");
   extPending = ext.pendingWatcher(app, () => app.state.cid, () => !!runningItem());
   composer.prepend(extPending.node);
   composer.insertBefore(plainLine, chips);  // above the box: what this conversation sends
   plainLine.after(wikiLine);
-  models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);
+  modelBar.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);
+  formatButton = formats.button(app, () => ({ chat: app.state.cid || "new" }), "writing-open");
+  modeButton.after(formatButton);
   pickButton.after(wikiButton);
-  scopeButton.after(research.init(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } }));  // research.js: switch (and 알아서 다하기 beside it) and cards
+  deep = research.create(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } });
+  scopeButton.after(deep.toggle);  // research.js: switch and cards
   // Late content (a chart, a picture, a font, a turn laid out when it comes into view, a deep research card that grows)
   // and a box resized by the composer or a phone keyboard: a thread that was at its last line stays there.
   const boxes = [...thread.children].filter((box) => box !== jump);  // the research cards' box is one of them
@@ -254,11 +278,11 @@ export function init(given) {
     } }]);
   }, { kind: "quiet iconbtn small", glyph: "swap", menu: true, attrs: { "data-key": "once-menu", hidden: true,
     "aria-label": "이 질문만 다른 연결로…", "data-tip": "이 질문만 다른 연결로…" } });
-  models.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), onceButton, send);
+  modelBar.row.append(h("span", { class: "mp-fill", "aria-hidden": "true" }), onceButton, send);
   // Narrow boxes: the row wraps inside the box, then folds its least used chips behind 더보기 (fit.css).
   const more = h("button", { type: "button", class: "btn quiet small cbtn", "data-key": "composer-more" },
     icon("more"), h("span", { class: "cb-text cb-lbl" }, "더보기"));
-  fit.actionRow(models.row, { primary: "[data-key=attach],[data-key=photo],[data-key=scope],[data-key=send]",
+  fit.actionRow(modelBar.row, { primary: "[data-key=attach],[data-key=photo],[data-key=scope],[data-key=send]",
     secondary: ".kind-pick,.mode-pick,.pick-src,.mp-model", more, closeOn: send });
   root.append(head, thread, composer);
   dropTarget();
@@ -294,7 +318,7 @@ function closeAfterPrint() {
 
 // 이 주제로 질문하기 (mindmapjobs.js): the question is written in the composer, not sent. extra.mindmap goes with that one
 // question ({path, n, node}); extra.here: in the open conversation (a map inside an answer), else in a new one.
-export function prefill(question, extra = {}) {
+function prefill(question, extra = {}) {
   if (extra.here && app.state.view === "ask" && isReal(app.state.cid)) {
     app.tabs.cache(app.state.cid).draft = question;
     input.value = question;
@@ -307,13 +331,11 @@ export function prefill(question, extra = {}) {
   app.newChat(null);
 }
 
-export function reset() {
+function reset() {
   clearThread();
-  working.clear();
-  estimates.clear();
   categories = [];
   sourceNames = [];
-  models.reset();
+  modelBar.reset();
   shownCid = null;
   input.value = "";
   headKey = chipKey = trayKey = shotKey = "";
@@ -333,13 +355,13 @@ export function reset() {
 }
 
 // 고급 기능 표시 moved: the turns drawn so far are dropped and drawn again when the thread is next painted.
-export function advanced() {
+function advanced() {
   for (const element of shown.values()) element.remove();
   shown.clear();
   endPending();
 }
 
-export function enter() {
+function enter() {
   // `askdb doctor` in a terminal may have changed this since the page loaded.
   if (app.state.status && !app.state.status.ai.ready) app.loadStatus().then(paint, () => {});
   drawCharts();
@@ -347,9 +369,9 @@ export function enter() {
   toScrollTarget();
   grow();
   loadCategories();
-  saved.load();
+  savedList.load();
   correct.load();
-  models.warm();
+  modelBar.warm();
 }
 
 // --- state --------------------------------------------------------------------------------------
@@ -416,7 +438,7 @@ function land() {
 }
 
 // Leaving the view: its place is kept (창 전환 시 맨 아래로 off goes back to it).
-export function leave() {
+function leave() {
   tail.leave(shownCid);
 }
 
@@ -484,7 +506,7 @@ function grow() {
 
 // --- paint --------------------------------------------------------------------------------------
 
-export function paint() {
+function paint() {
   const { project, cid } = app.state;
   if (cid !== shownCid) switchTo(cid);
   const chat = current();
@@ -492,11 +514,11 @@ export function paint() {
   paintHead();
   if (chat) paintEntries(chat);
   paintPending();
-  research.paint();  // research.js: the cards of this conversation and the switch
+  deep.paint();  // research.js: the cards of this conversation and the switch
   paintEmpty();
   paintComposer();
   paintFollowups(chat);
-  saved.paint();
+  savedList.paint();
   extButton.paint();
   // A running question may wait for 허용 (also after a reload, when this window no longer knows the picks).
   if (runningItem() && !extPending.watching()) extPending.watch(true);
@@ -750,12 +772,7 @@ async function chooseModel(change) {
 
 // --- the answer mode of a conversation -------------------------------------------------------------
 
-export const MODES = [
-  ["auto", "자동", "질문을 보고 가볍게, 보통, 깊게 가운데 고릅니다."],
-  ["light", "가벼운", "빠르게: 추론을 낮추고 검사 일부를 건너뛰어 빨리 답합니다. 설명이 짧습니다."],
-  ["normal", "보통", "한 번에 조사해 답합니다. 두 갈래 질문이면 보조가 하나 돕습니다."],
-  ["deep", "깊은", "꼼꼼하게(느림): 보조가 나눠 조사한 뒤 하나로 답합니다. 모델을 여러 번 불러 오래 걸립니다."],
-];
+
 const modeName = (id) => MODES.find(([key]) => key === id)?.[1];
 
 // --- 알아서 다하기 (전체 위임): no questions, no plan to confirm; 자료 질문 only ----------------------------------
@@ -1130,7 +1147,7 @@ async function patch(id, change) {
   paint();
 }
 
-export function renameDialog(chat) {
+function renameDialog(chat) {
   const field = h("input", { type: "text", class: "input", maxlength: "80", value: chat.title,
     "aria-label": "대화 이름", autocomplete: "off" });
   const ok = h("button", { type: "submit", class: "btn primary" }, "바꾸기");
@@ -1355,7 +1372,7 @@ function questionBlock(question, id, details) {
   const more = iconButton("more", "질문 메뉴", () => openMenu(more, [
     { label: "다시 질문", icon: "ask", onSelect: again },
     { label: "복사", icon: "copy", onSelect: () => copyText(question, text) },
-    { label: "질문 저장", icon: "star", onSelect: () => saved.save(question) },
+    { label: "질문 저장", icon: "star", onSelect: () => savedList.save(question) },
   ]), { tip: "질문 메뉴", cls: "q-more" });
   more.setAttribute("aria-haspopup", "menu");
   more.setAttribute("data-key", `${id}-qmenu`);
@@ -1364,7 +1381,7 @@ function questionBlock(question, id, details) {
       h("div", { class: "q-acts" },
         btn("다시 질문", again, { kind: "quiet small", attrs: { "data-key": `${id}-again` } }),
         btn("복사", () => copyText(question, text), { kind: "quiet small", attrs: { "data-key": `${id}-qcopy` } }),
-        btn("저장", () => saved.save(question), { kind: "quiet small", glyph: "star",
+        btn("저장", () => savedList.save(question), { kind: "quiet small", glyph: "star",
           attrs: { "data-key": `${id}-qsave`, "aria-label": "질문 저장" } })),
       more),
     fold, ...pictures.tableViews(parts.tables),
@@ -1528,13 +1545,10 @@ const APP_SILENT = 6000;  // ms without a beat from a visible running app before
 const appRunning = new Map();  // card key -> { data }: what runs, for this page's life only
 const appFrames = new Map();  // running iframe -> its card's handler
 const appDataOk = new Set();  // card keys whose rows the person agreed to give the app, for this page's life only
-// A running app could still send what it holds out through a name lookup the browser makes for a link
-// (docs/release-notes-0.8.2.md 알려진 한계): the rows go in only after a warning and a second yes.
-export const APP_DATA_WARN = "이 앱이 표의 내용을 볼 수 있습니다. 앱이 악의적이면 인터넷 이름 조회를 통해 내용이 밖으로 나갈 수 있습니다. 신뢰하는 앱에만 켜세요.";
 
 // The one frame that runs a page (the chat's app card and the dashboard's, dashapp.js): scripts and forms only, from a
 // `/run` route, without a referrer.
-export function runFrame(src, query, { title, onload } = {}) {
+function runFrame(src, query, { title, onload } = {}) {
   return h("iframe", { sandbox: "allow-scripts allow-forms", src: `${src}/run${query}`, title, referrerpolicy: "no-referrer", onload });
 }
 
@@ -1835,7 +1849,6 @@ function turnFacts(entry, before) {
 
 // A diagram was asked for and the answer typed it in characters (─│┌, +---+): one press asks again for a drawing.
 // Not done by itself: a second run costs the person's model time, and a typed tree may be what they wanted.
-export const REDRAW = "방금 답에서 글자로 그린 그림을 다이어그램(```diagram 블록)으로 다시 그려줘. 선 문자로 그리지 마.";
 function redrawOffer(entry) {
   if (!entry.text || entry.error || !ASKED.test(entry.question || "") || !textArt(entry.text)) return null;
   return callout("info", h("p", { class: "message" }, "글자로 그린 그림이 있습니다. 상자와 화살표로 다시 그리게 할 수 있습니다."), {
@@ -1946,7 +1959,7 @@ function autoChartNode(entry, result) {
 }
 
 // One exchange as the 대화 screen draws it, for the note sidebar (notechat.js).
-export const entryView = (cid, entry, turn) => entryNode(cid, entry, turn, null);
+const entryView = (cid, entry, turn) => entryNode(cid, entry, turn, null);
 
 // 알아서 다하기: a chip, and what it did, decided and left open, folded. The answer says the same in its own words.
 function autopilotNote(entry) {
@@ -2060,9 +2073,10 @@ function entryNode(cid, entry, turn, before) {
   // {{img:…}} is there for relpics.inline.
   // 언어 점검: an answer with stray runs left is drawn whole, so that every one gets its mark.
   const stray = !entry.edited_at && entry.koguard?.left > 0 && entry.koguard.left_scripts;
-  const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins))), stray)
-    : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(entry.text, context(cid, entry, pins)))
-    : answerText(cid, entry, pins));
+  const displayed = entry.report_layout && !entry.edited_at ? { ...entry, text: research.displayText(entry) } : entry;  // research.js: report labels
+  const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins))), stray)
+    : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins)))
+    : answerText(cid, displayed, pins));
   relpics.inline(md, app, cid, entry, entryUrl); // relpics
   if (entry.note?.refs) noteref.decorate(md, entry, (ref) => app.noteRef?.(ref));  // [§3]: the passage of a note
   if (md) checkIn(md);   // the arrows of the text (tableqa.js); its tables are checked as they are drawn
@@ -2072,6 +2086,7 @@ function entryNode(cid, entry, turn, before) {
     entry.edited_at && btn("수정됨 · 원문 보기", () => editAnswer(cid, entry, entryUrl),
       { kind: "quiet small edit-stamp", attrs: { "data-key": `${entry.id}-original` } }),
     compactedNote(entry),
+    formats.label(entry, entryUrl),
     autopilotNote(entry),
     koguard.reasoningSection(entry),
     md,
@@ -2147,7 +2162,7 @@ function entryNode(cid, entry, turn, before) {
       !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
-  return research.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
+  return deep.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
       attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
 }
@@ -2386,7 +2401,7 @@ function workingPending(item) {
     elapsed, beat, draft, draftText, shownDraft: "", web, crew };
 }
 
-export function webProgress(web) {
+function webProgress(web) {
   const pages = Number.isFinite(web.pages) ? web.pages : 0, searches = Number.isFinite(web.searches) ? web.searches : 0;
   return ["웹에서 찾는 중", `${num(pages)}쪽 읽음`, searches > 0 && `검색 ${num(searches)}번`,
     typeof web.host === "string" && web.host].filter(Boolean).join(" · ");
@@ -2572,9 +2587,10 @@ function repoSuggestions() {
 }
 
 // One group of starters under its own small heading.
+const repoLabel = `suggest-repo-label-${++serial}`;
 function repoGroup(texts) {
-  return h("div", { class: "suggest", role: "group", "aria-labelledby": "suggest-repo-label" },
-    h("p", { class: "suggest-label", id: "suggest-repo-label" }, "저장소 분석"),
+  return h("div", { class: "suggest", role: "group", "aria-labelledby": repoLabel },
+    h("p", { class: "suggest-label", id: repoLabel }, "저장소 분석"),
     texts.map((text, i) => example({ glyph: "git", title: text, text }, `suggest-repo-${i}`)));
 }
 
@@ -2638,7 +2654,7 @@ function blocked() {
   if (!project || !status || !cid || (!project.warehouse.exists && !(plainNow() && !picksOf().length))) return "wait";
   // A running sync builds a new file: questions read the last one meanwhile (the server swaps it in after them).
   if (!status.ai.ready) return "ai";
-  return models.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
+  return modelBar.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
 
 // What exactly is missing for questions (status.ai.need), and the one button that fixes it or opens the place
@@ -2652,7 +2668,7 @@ const NEEDS = {
 const NEED_BUTTONS = { choose: "연결 고르기", consent: "동의하러 가기", env: "환경 변수 확인하기", test: "연결 테스트하러 가기",
   not_found: "설치·경로 확인하기", lost: "다시 찾아보기", login: "로그인 확인하기" };
 
-export function aiFix(ai) {
+function aiFix(ai) {
   const head = NEEDS[ai?.need] || "AI 연결을 확인하세요";
   const alt = ai?.alternative;
   if (alt) {
@@ -2791,6 +2807,7 @@ function paintComposer() {
   scopeButton.hidden = !paintScope() || plain;  // 일반 대화 has no scope: @자료 picks for one message instead
   kindButton.hidden = !paintKind();
   modeButton.hidden = !paintMode();
+  formats.paint(app, formatButton);
   onceButton.hidden = !connections.multi() || answering || reason === "gone";
   visualButton.hidden = !paintVisuals() || (plain && !looksUp());  // no chart note goes with a talk without data
   paintPlain(reason);
@@ -2810,7 +2827,7 @@ function paintComposer() {
   paintNote(reason);
   paintUsage(reason === "gone" ? null : chat?.context);
   paintSend();
-  models.paint(reason !== "gone");
+  modelBar.paint(reason !== "gone");
   grow();
 }
 
@@ -3058,7 +3075,7 @@ function attach(found) {
       break;
     }
     const reason = refusal(file);
-    const item = { key: ++keys, name: file.name || "파일", path: null, state: reason ? "refused" : "uploading",
+    const item = { key: ++serial, name: file.name || "파일", path: null, state: reason ? "refused" : "uploading",
       notes: reason ? [reason] : [] };
     tab.tray = [...tab.tray, item];
     if (!reason) {
@@ -3311,6 +3328,7 @@ function takeFiles(found) {
 }
 
 function paste(e) {
+  if (app.front?.() === false) return;  // another group's view is in front
   if (app.state.view !== "ask" || root.hidden || e.defaultPrevented || document.querySelector("dialog[open]")) return;
   const inBox = e.target === input;
   if (!inBox && e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
@@ -3337,7 +3355,7 @@ function attachPictures(found) {
   for (const file of found) {
     const list = (tab.shots || []).filter((i) => i.state !== "refused");
     if (list.length >= pictures.MAX_PICTURES) { left += 1; continue; }
-    const item = { key: ++keys, state: "reading", url: null };
+    const item = { key: ++serial, state: "reading", url: null };
     tab.shots = [...list, item];
     shotQueue = shotQueue.then(() => readShot(tab, item, file));
   }
@@ -3460,7 +3478,7 @@ async function reattach(cid, images) {
       if (!response.ok) throw new Error("저장한 사진을 읽지 못했습니다.");
       const blob = await response.blob();
       const data = await pictures.dataUrl(blob);
-      found.push({ key: ++keys, state: "ready", url: data, data: data.slice(data.indexOf(",") + 1),
+      found.push({ key: ++serial, state: "ready", url: data, data: data.slice(data.indexOf(",") + 1),
         width: image.width, height: image.height, bytes: blob.size, source: blob });
     }
     // Added to what is there: a picture just pasted is not thrown away, and the same one is not put in twice.
@@ -3518,9 +3536,9 @@ function dropTarget() {
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
 async function submit(given, once = null) {
-  if (given === undefined && !once && research.on() && !plainNow()) {  // research.js: the switch is on
+  if (given === undefined && !once && deep.on() && !plainNow()) {  // research.js: the switch is on
     if (input.value.trim()) stick();  // the card of the investigation is followed as an answer is
-    return research.start();
+    return deep.start();
   }
   const own = given === undefined;
   const question = (own ? input.value : given).trim();
@@ -3592,7 +3610,9 @@ async function submit(given, once = null) {
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));
       if (tab.model === picked.model && tab.effort === picked.effort && tab.connection === picked.connection) { delete tab.model; delete tab.effort; delete tab.connection; }
     }
+    const consume = await formats.apply(app, project, from, cid, body);
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
+    consume();
     if (body.mode && tab.mode === body.mode) delete tab.mode;  // the conversation holds it from now on
     delete tab.autoOnce;  // 이번 질문만: used up
     if (from === "new" && tab.autoChat) {  // 이 대화에서 계속: the conversation holds it from now on
@@ -3635,6 +3655,7 @@ async function submit(given, once = null) {
 function escape(e) {
   if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat
     || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (app.front?.() === false) return;  // another group is in front: its Esc is not ours
   if (app.state.ended || app.state.view !== "ask" || root.hidden) return;
   if (document.querySelector("dialog[open]") || !document.getElementById("menu").hidden || models.isOpen() || floatingOpen()
     || document.querySelector(".tb-dragged")) return;
@@ -3657,7 +3678,7 @@ function escape(e) {
 }
 
 // Stops the question of one conversation, whichever tab is in front. True when the server stopped it.
-export async function stopChat(cid) {
+async function stopChat(cid) {
   if (!isReal(cid) || working.has(cid)) return false;
   working.add(cid);
   if (cid === app.state.cid) paintSend();
@@ -3675,7 +3696,7 @@ export async function stopChat(cid) {
 }
 
 // Every question of the project, the queued ones too.
-export async function stopAll() {
+async function stopAll() {
   const project = app.state.id;
   try {
     const done = await app.mutateChats(() => app.api(`${app.base(project)}/chats/cancel-all`, "POST"));
@@ -3708,3 +3729,33 @@ async function stop(button) {
   }
   paint();
 }
+
+init();
+const instance = { paint, enter, leave, entryView, prefill, reset, advanced, renameDialog, runFrame, webProgress, aiFix, stopChat, stopAll, root,
+  front: () => app.front?.() !== false };
+made.push(instance);
+return instance;
+}
+
+// What the rest of the app calls: the view in front (the first, while no group says it is in front); a project
+// change and the 고급 기능 switch reach every view.
+const any = () => made.find((view) => view.front()) || made[0];
+export function init(given) { wikisend.init(given); return create(given, document.getElementById("v-ask")); }
+export function paint() { return any().paint(); }
+export function enter() { return any().enter(); }
+export function reset() {  // a project change: every view, and what they share
+  made.forEach((view) => view.reset());
+  working.clear();
+  estimates.clear();
+}
+export function advanced() { made.forEach((view) => view.advanced()); }
+export function renameDialog(...args) { return any().renameDialog(...args); }
+export function runFrame(...args) { return any().runFrame(...args); }
+export function webProgress(...args) { return any().webProgress(...args); }
+export function aiFix(...args) { return any().aiFix(...args); }
+export function stopChat(...args) { return any().stopChat(...args); }
+export function stopAll(...args) { return any().stopAll(...args); }
+
+export function leave() { return any().leave(); }
+export function prefill(...args) { return any().prefill(...args); }
+export function entryView(...args) { return any().entryView(...args); }

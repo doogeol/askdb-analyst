@@ -1,6 +1,7 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
 import { statsCard } from "./statssettings.js";
 import { performanceCard } from "./performance.js";
+import * as formats from "./writing.js";
 import * as models from "./models.js";
 import * as width from "./width.js";
 import { netCard } from "./netsettings.js";
@@ -236,6 +237,7 @@ export function init(given) {
   search = searchCard(app, secs.search.card);
   wikiSize = wikiCard(app, secs.wiki.card);
   secs.wiki.el.append(autoConfirmCard(app));
+  secs.answers.el.append(formats.card(app));
   secs.answers.el.append(koguardCard(app));  // 언어 점검: its own card, saved at once
   sessions = h("div", { class: "card set-card", "data-key": "session-card" });
   secs.answers.el.append(sessions);  // 대화 세션 유지: its own card, saved at once

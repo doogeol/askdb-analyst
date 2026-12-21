@@ -1,0 +1,74 @@
+/* The dock (dock.js, docs/design-dock.md §2). Two presentations of one layout:
+   plain: the wrappers take no part in the layout, so the single panel is as it always was;
+   docked: the groups and seams are placed by --dk-x, --dk-y, --dk-w, --dk-h (permille of the root). */
+.dk-root,.dk-group,.dk-body{display:contents}
+.dk-group[hidden],.dk-seam[hidden],.dk-drop[hidden],.dk-chat[hidden],.dk-note[hidden]{display:none}
+.dk-chat,.dk-note{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+.dk-root[data-plain] .dk-seam,.dk-root[data-plain] .dk-drop[hidden]{display:none}
+#v-ask:has(.dk-root){position:relative}
+.dk-root[data-plain] .dk-drop:not([hidden]){position:absolute;z-index:3;display:grid;place-items:center;pointer-events:none;left:calc(var(--dk-x)*.1%);top:calc(var(--dk-y)*.1%);width:calc(var(--dk-w)*.1%);height:calc(var(--dk-h)*.1%);border:2px solid var(--accent);color:var(--accent-ink);background:color-mix(in srgb,var(--accent-soft) 70%,transparent)}
+.dk-stub{margin:var(--sp-6);color:var(--ink3);font:var(--f-meta);overflow-wrap:anywhere}
+
+/* --- docked ----------------------------------------------------------------------------------------- */
+.dk-root[data-docked]{display:block;position:relative;flex:1;min-height:0;min-width:0}
+.dk-root[data-docked] .dk-group:not([hidden]),.dk-root[data-docked] .dk-seam,.dk-root[data-docked] .dk-drop{position:absolute;left:calc(var(--dk-x) * 0.1%);top:calc(var(--dk-y) * 0.1%);width:calc(var(--dk-w) * 0.1%);height:calc(var(--dk-h) * 0.1%)}
+.dk-root[data-docked] .dk-group:not([hidden]){display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--bg);container:dkgroup / inline-size}
+.dk-root[data-docked] .dk-body{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;position:relative}
+.dk-root[data-docked] .dk-body:focus-visible{outline-offset:-2px}
+
+/* The front group has the accent on its active tab; the others' active tabs are neutral. */
+.dk-root[data-docked] .dk-group:not([data-front]) .tb[aria-selected=true]::before{background:var(--line-strong)}
+
+/* --- seams: 6px to take hold of, a 1px line ----------------------------------------------------------- */
+.dk-root[data-docked] .dk-seam{z-index:2;touch-action:none;outline-offset:-2px}
+.dk-root[data-docked] .dk-seam[aria-orientation=vertical]{width:6px;margin-left:-3px;cursor:col-resize}
+.dk-root[data-docked] .dk-seam[aria-orientation=horizontal]{height:6px;margin-top:-3px;cursor:row-resize}
+.dk-seam::after{content:"";position:absolute;background:var(--line)}
+.dk-seam[aria-orientation=vertical]::after{top:0;bottom:0;left:50%;width:1px}
+.dk-seam[aria-orientation=horizontal]::after{left:0;right:0;top:50%;height:1px}
+.dk-seam:hover::after,.dk-seam:focus-visible::after{background:var(--accent)}
+.dk-root[data-resizing=row],.dk-root[data-resizing=row] *{cursor:col-resize!important;user-select:none;-webkit-user-select:none}
+.dk-root[data-resizing=col],.dk-root[data-resizing=col] *{cursor:row-resize!important;user-select:none;-webkit-user-select:none}
+
+/* --- drop sign and the shield over frames while dragging ------------------------------------------------ */
+.dk-root[data-docked] .dk-drop{z-index:3;display:grid;place-items:center;pointer-events:none;box-sizing:border-box;border:2px solid var(--accent);border-radius:var(--r-2);background:color-mix(in srgb,var(--accent-soft) 70%,transparent);color:var(--accent-ink);font:var(--w-med) 14px/20px var(--font);text-align:center}
+.dk-root[data-docked] .dk-drop[hidden]{display:none}
+.dk-root[data-dragging] .dk-body::after,.dk-root[data-resizing] .dk-body::after{content:"";position:absolute;inset:0;z-index:1}
+
+/* --- the viewport rules of chat.css, cite.css and research.css, again for a narrow group --------------- */
+@container dkgroup (max-width:1023px){
+  .dk-root[data-docked] :is(.thread,.composer){--gutter:var(--sp-6)}
+}
+@container dkgroup (max-width:759px){
+  .dk-root[data-docked] .obj-pin-box .obj-pin{opacity:1}
+}
+@container dkgroup (max-width:600px){
+  .dk-root[data-docked] .wikinotes{padding:var(--sp-3)}
+  .dk-root[data-docked] :is(.wn-title,.wn-folder){flex-basis:100%}
+  .dk-root[data-docked] .wn-go{width:100%;justify-content:center}
+}
+@container dkgroup (max-width:599px){
+  .dk-root[data-docked] :is(.thread,.composer){--gutter:var(--sp-4)}
+  .dk-root[data-docked] .rs-toggle{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
+}
+@container dkgroup (max-width:560px){
+  .dk-root[data-docked] .cite-pic-row{flex-direction:column}
+  .dk-root[data-docked] .cite-pic{width:100%}
+}
+
+@media (forced-colors:active){
+  .dk-seam::after{background:CanvasText}
+  .dk-seam:focus-visible::after,.dk-seam:hover::after{background:Highlight}
+  .dk-root[data-docked] .dk-drop{border-color:Highlight;background:Canvas;color:CanvasText}
+}
+/* On paper only the front group, in the flow. */
+@media print{
+  .dk-root[data-docked],.dk-root[data-docked] .dk-group[data-front],.dk-root[data-docked] .dk-body{display:contents}
+  .dk-root[data-docked] .dk-group:not([data-front]),.dk-seam,.dk-root[data-docked] .dk-drop{display:none!important}
+}
+
+.dk-note-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);padding:var(--sp-2);border-bottom:1px solid var(--line)}
+.dk-note-tools strong{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dk-paper{flex:1;min-height:0;padding:clamp(12px,2vw,32px);overflow-wrap:anywhere}
+.dk-paper textarea.dk-edit{display:block;width:100%;min-height:90%;resize:vertical;line-height:1.7}
+.dk-root[data-docked] .dk-chat{position:relative;overflow:hidden}

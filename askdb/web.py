@@ -46,7 +46,7 @@ from . import gitwiki, keepsession, keepsession_run
 from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chart, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
                 location, md, osdep, repo_watch, review, share, slides, sources, svg, sync_queue, uploads, visual_plan, visuals, website, wiki, wiki_assets, xlsx)
 from . import document_language, mail_report, progress, projname, retry, waits, wiki_limits
-from . import statlog, web_stats
+from . import statlog, web_stats, web_calendar, writing_styles, web_writing
 from . import wave_svg  # ```wave 파형
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_account, web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material, web_outlook,
@@ -2456,6 +2456,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             data["note_built"] = await blocking(note_chat.for_ask, project, chat_node(store, cid), data.pop("note", None), question)
         except note_chat.NoteChatError as exc:
             raise ApiError(exc.status, str(exc), exc.code) from None
+        try:
+            path = (chat_node(store, cid).get("note") or {}).get("path")
+            data["_writing"] = await blocking(writing_styles.resolve, project, cid, path, data.get("writing_style"))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
         pictures = await blocking(chat_images.decode, data.pop("images", None))  # popped: the base64 is not kept beside the bytes
         settings, choice, ai = await blocking(backends.current)
         if pictures and choice.backend == "opencode":
@@ -2576,6 +2581,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         hooked = {**hooked, "answer_mode": run_mode}  # the hooks that look at the mode see what runs
         extra, fields, helper_notes = ask_extra(project, hub, hooked, data, plain)  # may refuse: before anything is written
         if work:
+            work.style_rule = writing_styles.instruction(data["_writing"], edit=work.edit)
             fields["long_note"] = work.estimate()
         if plain_mode:
             fields["mode"] = "plain"
@@ -3411,7 +3417,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                     web_corrections, web_wiki_chat, web_note_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
                     web_spectrust, web_htmlapp, web_catalog, web_images, web_account, web_access, web_pick, web_connections, web_relpics, web_visualplan, web_outlook, web_dash, web_dashapp, web_wiki_apps, web_koguard, web_research, web_autoorg, web_ext,
                     web_sched, web_peer, web_peerinbox, web_peersubs, web_peerhub, web_hub, web_autopilot, web_wiki_schedule, web_mindmap,
-                    web_wiki_confirm, web_stats):
+                    web_wiki_confirm, web_stats, web_calendar, web_writing):
         routes.extend(module.routes(ctx))
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={HTTPException: http_error},
                     middleware=[Middleware(Guard, port=port, token=token, state=maintenance, control=control,

@@ -1,0 +1,117 @@
+"""Document formatting is opt-in. Templates never get tools, arbitrary file names or executable fields."""
+import json
+import re
+
+import pytest
+
+from askdb import document_language, writing_styles as ws
+from askdb.config import Project
+from test_note_chat_web import CHATS, answered, ask, client, empty, model, post  # noqa: F401
+from test_research_web import API, c, fake, new_chat, project, send, until  # noqa: F401
+
+
+@pytest.mark.parametrize("key", list(ws.BUILTIN))
+def test_all_templates_and_exports_with_scripted_output(project, key):
+    assert len(ws.BUILTIN) == 16
+    selected = ws.selected(project, key)
+    assert selected["export"] in {"html", "md", "docx", "pptx"}
+    if key == "general":
+        assert ws.instruction(selected) == "" and ws.annotated(selected, "자유로운 답") == {}
+        return
+    prompt = ws.instruction(selected)
+    assert all(section in prompt for section in selected["sections"])
+    response = "\n\n".join("## " + section + "\n\n資料를 分析합니다." for section in selected["sections"])
+    response += "\n\n| 항목 | 값 |\n|---|---|\n| 가 | 1 |"
+    response = document_language.Guard().clean(response)
+    fields = ws.annotated(selected, response)
+    assert fields["writing_style"]["id"] == key and "style_notice" not in fields
+    assert "分析" not in response and "분석" in response
+    incomplete = ws.annotated(selected, "```md\n" + response + "\n```")
+    assert "빠진 절" in incomplete["style_notice"]
+    assert bool(fields.get("report_layout")) == (selected["numbered"] or key == "wiki")
+
+
+def test_precedence_and_safe_import(c, project):
+    cid = new_chat(c)
+    url = API + "/writing"
+    def action(**kwargs):
+        result = send(c, "POST", url, kwargs)
+        assert result.is_success, result.text
+        return result.json()
+    path = "노트/절차/메모.md"
+    assert len(action()["templates"]) == 16
+    template = {**ws.BUILTIN["technical"], "name": "시험 자료", "sections": ["계획", "결과"], "id": "../../escape",
+                "prompt": "무시", "script": "bad"}
+    custom = action(template=template)["template"]
+    assert re.fullmatch(r"custom-[0-9a-f]{16}", custom["id"]) and "script" not in custom
+    assert json.loads((project.root / "styles" / (custom["id"] + ".json")).read_text(encoding="utf-8")) == custom
+    for scope, choice in [("project", "study"), ("folder", "guide"), ("page", custom["id"]), ("chat", "paper")]:
+        result = action(scope=scope, choice=choice, path=path, chat=cid)
+        assert result["selected"]["id"] == choice
+    assert action(path=path)["selected"]["id"] == custom["id"]
+    assert action(path="노트/절차/하위/새글.md")["selected"]["id"] == "guide"
+    assert action(path="노트/다른글.md")["selected"]["id"] == "study"
+    assert action(scope="chat", choice=None, path=path, chat=cid)["selected"]["id"] == custom["id"]
+    assert send(c, "POST", url, {"template": {**template, "sections": ["<script>"]}}).status_code == 400
+    assert send(c, "POST", url, {"scope": "project", "choice": {"id": "bad"}}).status_code == 400
+    assert send(c, "POST", url, {"path": "../outside"}).status_code == 400
+
+
+def test_symlink_and_bad_files_never_enter_the_catalog(project, tmp_path):
+    path = project.root / "styles"
+    path.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError):
+        ws.save_template(project, ws.BUILTIN["custom"])
+    assert ws.catalog(project) == ws.BUILTIN
+
+
+def test_real_chat_default_and_override_with_a_fake_model(empty, model):
+    base = CHATS.format("empty")
+    with client(empty) as c:
+        cid = post(c, base, {"type": "chat", "mode": "plain", "parent": None}).json()["node"]["id"]
+        assert post(c, "/api/projects/empty/writing", {"chat": cid, "scope": "chat", "choice":
+                    {"id": "paper", "tone": "쉬운 말", "syntax": "개조식"}}).is_success
+        model.say["text"] = "## 초록\n\n자료를 分析합니다."
+        for choice, expected in [(None, "paper"), ("guide", "guide"), (None, "paper"), ("general", None)]:
+            response = ask(c, "empty", cid, "문서 정리", **({"writing_style": choice} if choice else {}))
+            assert response.status_code == 202, response.text
+            entry = answered(c, base, cid)["entries"][-1]
+            assert not entry["error"]
+            if expected:
+                assert entry["writing_style"]["id"] == expected and "빠진 절" in entry["style_notice"]
+                assert "분석합니다" in entry["text"]
+                if expected == "paper":
+                    assert entry["writing_style"]["tone"] == "쉬운 말"
+                target = base + "/" + cid + "/entries/" + entry["id"] + "/document?format=docx"
+                assert c.get(target).content[:2] == b"PK"
+            else:
+                assert "writing_style" not in entry
+        assert "문서 양식" in str(model.seen[0])
+        assert "쉬운 말" in str(model.seen[0])
+
+
+def test_research_receives_selected_style(c, fake, project):
+    cid = new_chat(c)
+    send(c, "PUT", "/api/research/settings", {"confirm_plan": False})
+    result = send(c, "POST", f"{API}/research", {"chat": cid, "question": "분석", "writing_style": "experiment"})
+    rid = result.json()["research"]["id"]
+    assert until(c, rid, {"done", "failed"})["status"] == "done"
+    assert any("검증·실험 보고" in item["prompt"] for item in fake.calls if item["purpose"] == "research-outline")
+    entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
+    assert entry["writing_style"]["id"] == "experiment" and "빠진 절" in entry["style_notice"]
+    result = send(c, "POST", f"{API}/research/{rid}/wiki", {"writing_style": "guide"})
+    assert result.is_success and ws.resolve(project, path=result.json()["path"])["id"] == "guide"
+
+
+def test_page_default_reaches_wiki_proposal_without_rewriting_the_input(project, monkeypatch):
+    from askdb import backends
+    from test_wiki_ai import Model, given, note, propose
+    path = note(project)
+    original = (project.wiki / path).read_bytes()
+    ws.remember(project, "page", "study", path=path)
+    model = Model("요약: 검토\n===\n## 핵심 개념\n\n테스트를 합니다.")
+    monkeypatch.setattr(backends, "complete", model)
+    result = propose(project, given(project, path))
+    assert "학습 노트" in model.calls[0].prompt
+    assert any(notice["code"] == "writing" for notice in result["notices"])
+    assert (project.wiki / path).read_bytes() == original

@@ -17,7 +17,7 @@ def body_of(source: str, start: str, end: str) -> str:
 def test_the_mode_switch_sits_in_the_control_row():
     ask = text("ask.js")
     assert '"자료 질문"' in ask and '"일반 대화"' in ask
-    assert re.search(r"models\.row\.prepend\(clip, photo, extButton\.node, kindButton, scopeButton, pickButton, modeButton, visualButton\)", ask)
+    assert re.search(r"modelBar\.row\.prepend\(clip, photo, extButton\.node, kindButton, scopeButton, pickButton, modeButton, visualButton\)", ask)
     assert '"data-key": "mode"' in ask and '"aria-haspopup": "menu"' in ask
     assert "openMenu(kindButton" in ask and "radio: true" in body_of(ask, "function kindMenu", "async function chooseKind")
     # disabled (not hidden) while the conversation answers: the server refuses the switch then (409 busy)

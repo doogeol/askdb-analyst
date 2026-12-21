@@ -42,7 +42,7 @@ from . import perf
 from . import timing
 from . import research_live as weblive
 from . import research_plan as rp
-from . import progress, document_language, waits
+from . import progress, document_language, waits, writing_styles
 from . import research_report as rr
 from . import subwork
 from .config import Project
@@ -65,7 +65,7 @@ SETTINGS_FILE = "research.json"
 # 0.8.10: no ceiling on model calls and web reads unless the person sets one (None: 제한 없음); the running count
 # of calls is shown, with a warning on cost.
 NULLABLE = ("max_calls", "web_pages", "web_requests")
-DEFAULTS = {"confirm_plan": None, "concurrency": 8, "max_calls": None, "max_rounds": 2,
+DEFAULTS = {"numbered": True, "confirm_plan": None, "concurrency": 8, "max_calls": None, "max_rounds": 2,
             "web_pages": weblive.PAGES, "web_requests": weblive.REQUESTS, "used": False,
             "concurrency_set": False,  # True once a person saved the number of workers of a research
             "watch_seconds": 120}  # a running sub-question with no sign of life for this long is shown as '응답 없음'
@@ -139,6 +139,7 @@ def load_settings() -> dict:
                 out[key] = None
         if given.get("confirm_plan") in (True, False, None):
             out["confirm_plan"] = given.get("confirm_plan")
+        out["numbered"] = given.get("numbered") is not False
         out["used"] = given.get("used") is True
         chosen = given.get("concurrency_set") is True
         if not chosen and out["concurrency"] == OLD_CONCURRENCY:  # the old default, written by any save: not a choice
@@ -161,6 +162,10 @@ def save_settings(changes: dict) -> dict:
             out[key] = value
             if key == "concurrency":
                 out["concurrency_set"] = True
+        elif key == "numbered":
+            if not isinstance(value, bool):
+                raise ValueError("제목 번호를 켜거나 끄세요.")
+            out[key] = value
         elif key == "confirm_plan":
             if value not in (True, False, None):
                 raise ValueError("confirm_plan: true, false 또는 null 이어야 합니다.")
@@ -258,7 +263,7 @@ def concurrency(settings: dict | None = None) -> int:
 def settings_view() -> dict:
     s = load_settings()
     return {**{k: s[k] for k in ("max_calls", "max_rounds", "web_pages", "web_requests", "watch_seconds")},
-            "concurrency": wanted_workers(s), "confirm_plan": confirm_first(s), "max_concurrency": global_limit(),
+            "numbered": s["numbered"], "concurrency": wanted_workers(s), "confirm_plan": confirm_first(s), "max_concurrency": global_limit(),
             "max_web_pages": RANGES["web_pages"][1], "max_web_requests": RANGES["web_requests"][1]}
 
 
@@ -509,6 +514,7 @@ def new_store(project: Project, chat: str | None, question: str, settings: dict 
     rounds = settings["max_rounds"]
     store.save_state({
         "id": store.id, "chat": chat, "question": question, "scope": list(scope or []),
+        "numbered": settings.get("numbered", True),
         "created_at": now(), "started_at": None, "phase": "clarify", "status": "planning",
         "heartbeat": None, "owner": None, "last_activity": "시작을 기다리는 중", "calls": 0,
         "max_calls": settings["max_calls"], "max_rounds": max(rounds, DEEP_ROUNDS) if deep and rounds else rounds,
@@ -736,6 +742,7 @@ class Engine:
         self.scopes = scopes or self.store.state().get("scope_limit") or None  # `askdb research --scope`
         self.state = self.store.state()
         self.language = document_language.Guard(self.state.get("question"), project=project, chat=self.state.get("chat"))
+        self.writing = writing_styles.instruction(self.state.get("writing_style"))
         self.autopilot = self.state.get("autopilot") is True
         self.prompts: list[tuple[str, int]] = []  # (purpose, characters) of every prompt sent, for tests
         self.held = [0, 0]  # pages and requests reserved by the sub-questions that are running
@@ -833,7 +840,7 @@ class Engine:
         progress.event(self.progress, turn=self.state["calls"])  # the live count in the status bar
 
     def window(self) -> int:
-        return rr.window_chars() - RESERVE - len(self.language.rule) - 2
+        return rr.window_chars() - RESERVE - len(self.language.rule) - len(self.writing) - (96 if self.writing else 4)
 
     def note_reply(self, reply: Reply) -> None:
         tokens = self.state.get("tokens") or [0, 0]
@@ -872,6 +879,9 @@ class Engine:
 
     async def _text(self, purpose: str, prompt: str) -> str:
         prompt = document_language.told(prompt, self.language.rule)
+        if self.writing and purpose in ("research-outline", "research-summary", "research-section") and "Rewrite the following" not in prompt:
+            note = self.writing + "\n이는 완성본의 구성입니다. 이 호출에서는 지정된 부분과 응답 형식만 지키세요."
+            prompt = document_language.told(prompt, note)
         if len(prompt) > rr.window_chars():
             raise ResearchError("내부 오류: 프롬프트가 창 크기를 넘었습니다.")
         self.call()
@@ -1749,7 +1759,8 @@ class Engine:
         draft = rr.assemble(outline.get("title") or "", self.state["question"], summary, rr.findings_table(key), bodies,
                             rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed]
                             + [f"(조사하지 않음) {t}" for t in skipped],
-                            rr.sources_table(listed), rr.stamp_now())
+                            rr.sources_table(listed), rr.stamp_now(), source_count=len(listed),
+                            scope=[rp.SCOPES[k] for k in self.available()])
         checked, counts = rr.verify(draft, sources)
         method = rr.methods({"questions": len(plan["questions"]), "rounds": len(rounds), "sources": len(listed),
                              "kinds": kinds, "calls": self.state["calls"], "failed": failed,

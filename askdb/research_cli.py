@@ -7,11 +7,10 @@ the plan are asked on the terminal; `--yes` skips the questions and starts the p
 from __future__ import annotations
 
 import asyncio
-import shutil
 import sys
 from pathlib import Path
 
-from . import research
+from . import report_layout, research
 from . import research_plan as rp
 from .config import Project
 
@@ -115,7 +114,9 @@ def run(project: Project, args) -> int:
     path = store.dir / "report.md"
     if args.out:
         target = Path(args.out).expanduser()
-        shutil.copyfile(path, target)
+        fmt = target.suffix.lstrip(".").lower()
+        target.write_bytes(report_layout.export(path.read_text(encoding="utf8"), state.get("numbered", True),
+                                               fmt if fmt in report_layout.MIME else "md"))
         path = target
     check = state.get("check") or {}
     say(f"완료: 근거 {len(store.ledger().sources)}개, 모델 호출 {state['calls']}회, "

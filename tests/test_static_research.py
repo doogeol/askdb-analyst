@@ -86,16 +86,17 @@ def test_citations_are_made_from_text_nodes():
 def test_ask_js_hooks_are_few_and_marked():
     ask = text("ask.js")
     assert 'import * as research from "./research.js";' in ask
-    calls = re.findall(r"\bresearch\.(\w+)\(", ask)
-    assert sorted(calls) == ["decorate", "init", "on", "paint", "start"], calls
+    assert re.findall(r"\bresearch\.(\w+)\(", ask) == ["create", "displayText"]  # one set of cards per question view (the instance is `deep`)
+    calls = re.findall(r"\bdeep\.(\w+)\(", ask)
+    assert sorted(calls) == ["decorate", "on", "paint", "start"], calls
     assert len(re.findall(r"\bresearch\.(?!js)", ask)) <= 8
-    assert ask.count("// research.js:") == 5
+    assert ask.count("// research.js:") == 6
     submit = ask[ask.index("async function submit(given, once = null) {"):]
     first = "\n".join(submit.split("\n")[1:4])  # the answer stays at its last line as the card is followed (scrollbottom)
-    assert first.strip().startswith("if (given === undefined && !once && research.on() && !plainNow())")
-    assert "return research.start();" in first
-    assert "scopeButton.after(research.init(app, { input, after: pendingBox," in ask
-    assert "return research.decorate(cid, entry, h(\"section\", { class: \"entry\", \"data-revision\": entry.edit_revision" in ask
+    assert first.strip().startswith("if (given === undefined && !once && deep.on() && !plainNow())")
+    assert "return deep.start();" in first
+    assert "deep = research.create(app, { input, after: pendingBox," in ask and "scopeButton.after(deep.toggle);" in ask
+    assert "return deep.decorate(cid, entry, h(\"section\", { class: \"entry\"," in ask
 
 
 def test_the_switch_and_the_polling():

@@ -5,6 +5,9 @@ import { setColouring } from "./code.js";
 import * as keywords from "./keywords.js";
 import * as explorer from "./explorer.js";
 import * as ask from "./ask.js";
+import * as dock from "./dock.js";
+import * as wikisend from "./wikisend.js";
+import { noteReader } from "./noteview.js";
 import * as sources from "./sources.js";
 import * as review from "./review.js";
 import * as sql from "./sql.js";
@@ -17,6 +20,8 @@ import * as evals from "./evals.js";
 import * as storage from "./data.js";
 import * as dash from "./dashtree.js";
 import * as agent from "./agent.js";
+import * as calendar from "./calendar.js";
+import { stickies } from "./stickies.js";
 import * as stats from "./stats.js";
 import * as hub from "./hub.js";
 import { folderOf, nameProblem, normalizeName, shownName } from "./projname.js";
@@ -40,12 +45,17 @@ const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
-const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
+const PER_PROJECT = new Set(["treefold", "dock", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
-  files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", stats: "통계", wiki: "위키", evals: "답변 평가" };
-const modules = { ask, dash, sources, review, sql, settings, files, diff, agent, hub, stats, wiki, evals };
+  files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", stats: "통계", calendar: "달력", stickies: "포스트잇", wiki: "위키", evals: "답변 평가" };
+const panels = {
+  init: initPanels,
+  reset() { dock.reset(); },
+  advanced: ask.advanced, enter: dock.enter, leave: dock.leave, paint: dock.paint,
+};
+const modules = { ask: panels, dash, sources, review, sql, settings, files, diff, agent, hub, stats, calendar, stickies, wiki, evals };
 // The menu item a view belongs to (design nav sidebar §2.1).
-const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", stats: "stats", wiki: "wiki",
+const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", stats: "stats", calendar: "calendar", stickies: "stickies", wiki: "wiki",
   settings: "settings", review: "settings", evals: "settings", sql: "settings" };
 const LIST_VIEWS = new Set(["sql", "diff"]);  // tool views: below 1280 the sidebar is a rail here (design 3.1)
 const SIDE_MIN = 216, SIDE_MAX = 400;  // the sidebar's width, as dragged
@@ -67,9 +77,15 @@ const darkSystem = matchMedia("(prefers-color-scheme: dark)");
 const banner = $("banner");  // kept: it moves into the view that is open
 
 const state = { status: null, id: null, view: null, mode: "app", lost: false, ended: false, error: null, turn: 0,
-  chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null,
-  route: null, tabs: new Map(), compare: { a: null, b: null },
-  hub: false };  // 중계 서버 모드: its menu item shows only then
+  chats: null, hub: false, route: null, tabs: new Map(), compare: { a: null, b: null } };
+// A slot holds what one shown conversation needs: `cid`, `chat`, `deleted`, `scrollTo`, `newParent` of `state` are the
+// front slot's (so a plain window has one slot and everything reads as before); `asked` and `loading` order its loads.
+const newSlot = () => ({ cid: null, chat: null, deleted: false, scrollTo: null, newParent: null, asked: 0, loading: 0 });
+let frontSlot = newSlot();
+for (const key of ["cid", "chat", "deleted", "scrollTo", "newParent"]) {
+  Object.defineProperty(state, key, { get: () => frontSlot[key], set: (value) => { frontSlot[key] = value; },
+    enumerable: true, configurable: true });
+}
 const unread = new Set();  // answered while not open in this window
 let arrived = false;  // the open conversation was answered while the window was hidden
 const badges = {};  // view -> count a view asked its nav item to show (`app.setBadge`)
@@ -392,7 +408,6 @@ function undecided() {
 
 const chatList = createListing();  // order of the tree requests: an older reply, or one from before a change, never wins
 const hiding = new Set();  // conversations and folders being deleted here: out of the tree until the server has said
-let chatAsked = 0, chatLoading = 0;
 
 const nodeOf = (cid) => state.chats?.nodes.find((n) => n.id === cid);
 const busyChat = (cid) => state.chats?.running.find((r) => r.chat === cid);
@@ -403,7 +418,7 @@ const busyOf = (cid) => busymodel.chatMark(nodeOf(cid), busyChat(cid) || null, r
 const asking = (research) => new Map((research || []).map((r) => [r.chat,
   r.status === "clarifying" || r.status === "waiting_plan" ? "waiting" : "idle"]));
 let askedBefore = null;
-const isOpen = (cid) => state.view === "ask" && state.cid === cid;
+const isOpen = (cid) => state.view === "ask" && app.slots().some((slot) => slot.cid === cid);
 
 async function loadChats() {
   if (!state.id) return;
@@ -429,7 +444,7 @@ async function loadChats() {
   }
   askedBefore = askedNow;
 
-  let gone = false;
+  let gone = [];  // the slots whose conversation left the tree
   const strip = readTabs();  // as it was before conversations that are gone leave it
   if (!before) writeTabs(strip.filter(listed));  // dropped at load
   if (before && !same) {
@@ -441,15 +456,15 @@ async function loadChats() {
       else if (document.hidden) arrived = true;
     }
     for (const id of unread) if (!ids.has(id)) unread.delete(id);
-    gone = counts.has(state.cid) && !ids.has(state.cid);
+    gone = app.slots().filter((slot) => counts.has(slot.cid) && !ids.has(slot.cid));
     const removed = [...counts.keys()].filter((id) => !ids.has(id));
     if (removed.length) {
       removed.forEach(forget);
       writeTabs(readTabs().filter((id) => !removed.includes(id)));
     }
   }
-  if (gone) lostChat(strip);
-  else await syncChat();
+  for (const slot of gone) lostChat(slot, strip);
+  for (const slot of app.slots()) if (!gone.includes(slot)) await syncChat(slot);
   if (turn !== state.turn) return;
 
   if (!same) {
@@ -465,76 +480,78 @@ async function loadChats() {
   schedule();
 }
 
-// Brings the open conversation up to date with what the tree says about it.
-async function syncChat() {
-  const cid = state.cid;
-  if (!cid || cid === "new" || state.deleted) return;
-  if (!state.chat) {
-    if (!chatLoading) await loadChat();
+// Brings the conversation of a slot (default: the front one) up to date with what the tree says about it.
+async function syncChat(slot = frontSlot) {
+  const cid = slot.cid;
+  if (!cid || cid === "new" || slot.deleted) return;
+  if (!slot.chat) {
+    if (!slot.loading) await loadChat(slot);
     return;
   }
-  const node = nodeOf(cid), running = busyChat(cid), held = state.chat.node;
-  if ((node && (node.updated_at !== held.updated_at || node.count !== held.count)) || !!state.chat.running !== !!running) {
-    await loadChat();
+  const node = nodeOf(cid), running = busyChat(cid), held = slot.chat.node;
+  if ((node && (node.updated_at !== held.updated_at || node.count !== held.count)) || !!slot.chat.running !== !!running) {
+    await loadChat(slot);
     return;
   }
-  if (node) state.chat.node = node;
-  if (running) state.chat.running = running;
+  if (node) slot.chat.node = node;
+  if (running) slot.chat.running = running;
 }
 
-async function loadChat() {
-  const turn = state.turn, cid = state.cid;
+async function loadChat(slot = frontSlot) {
+  const turn = state.turn, cid = slot.cid;
   if (!cid || cid === "new") {
-    state.chat = null;
-    paintAsk();
+    slot.chat = null;
+    paintAsk(slot);
     return;
   }
-  const order = ++chatAsked;
-  const stale = () => turn !== state.turn || cid !== state.cid || order !== chatAsked;
+  const order = ++slot.asked;
+  const stale = () => turn !== state.turn || cid !== slot.cid || order !== slot.asked;
   let data;
-  chatLoading += 1;
+  slot.loading += 1;
   try {
     data = await api(`${base()}/chats/${encodeURIComponent(cid)}`);
   } catch (error) {
     if (stale()) return;
     if (error.status !== 404) throw error;
     const listed = !!nodeOf(cid);
-    lostChat();
+    lostChat(slot);
     if (listed) loadChats().catch(() => {});  // the tree still lists it: it was deleted elsewhere, the tree follows
     return;
   } finally {
-    chatLoading -= 1;
+    slot.loading -= 1;
   }
   if (stale()) return;
-  state.chat = data;
-  state.deleted = false;
+  slot.chat = data;
+  slot.deleted = false;
   cacheOf(cid).chat = data;
-  paintAsk();
+  paintAsk(slot);
   paintShell();
   schedule();
 }
 
-// The open conversation no longer exists.
-function lostChat(strip = readTabs()) {
-  const cid = state.cid;
+// The conversation of a slot no longer exists.
+function lostChat(slot = frontSlot, strip = readTabs()) {
+  const cid = slot.cid;
   if (mutating) {  // removed from this window: move on without a word
     const next = neighbour(strip, cid, readTabs().filter((id) => id !== cid)) || pickChat(cid);
     if (state.view !== "ask") {
-      state.cid = state.chat = null;
+      slot.cid = slot.chat = null;
       return;
     }
-    history.replaceState(null, "", hashOf(state.id, "ask", next));
+    if (slot === frontSlot) history.replaceState(null, "", hashOf(state.id, "ask", next));
     writeTabs(readTabs().filter((id) => id !== cid));
     ensureTab(next);
-    selectChat(next);
-    render();
-    ask.enter?.();
-    loadChat().catch(fail);
+    selectChat(next, slot);
+    if (slot === frontSlot) {
+      render();
+      ask.enter?.();
+    }
+    loadChat(slot).catch(fail);
     return;
   }
-  state.deleted = true;
-  state.chat = null;
-  paintAsk();
+  slot.deleted = true;
+  slot.chat = null;
+  paintAsk(slot);
   paintShell();
 }
 
@@ -548,25 +565,25 @@ function pickChat(except) {
 
 // What this window last showed of a tab, while it still says what the tree says. A conversation
 // with newer entries is loaded afresh, so that the thread opens at the newest answer.
-function cached(cid) {
+function cached(cid, slot = frontSlot) {
   const chat = state.tabs.get(cid)?.chat, node = nodeOf(cid);
   if (!chat || !node || chat.node.count !== node.count || chat.node.updated_at !== node.updated_at) return null;
-  if (state.scrollTo && !chat.entries.some((entry) => entry.id === state.scrollTo)) return null;
+  if (slot.scrollTo && !chat.entries.some((entry) => entry.id === slot.scrollTo)) return null;
   return { ...chat, node, running: busyChat(cid) || null };
 }
 
-function selectChat(cid) {
-  state.cid = cid;
-  state.chat = cached(cid);
-  state.deleted = false;
+function selectChat(cid, slot = frontSlot) {
+  slot.cid = cid;
+  slot.chat = cached(cid, slot);
+  slot.deleted = false;
   arrived = false;
   if (cid === "new") {
-    state.newParent = state.tabs.get("new")?.parent ?? null;
+    slot.newParent = state.tabs.get("new")?.parent ?? null;
     return;
   }
-  state.newParent = null;
+  slot.newParent = null;
   unread.delete(cid);
-  setPref("last", cid);
+  if (slot === frontSlot) setPref("last", cid);
 }
 
 function openChat(cid, { entry } = {}) {
@@ -582,20 +599,21 @@ function newChat(parent = null) {
   go("ask", state.id, "new");
 }
 
-function chatCreated(cid) {
+function chatCreated(cid, slot = frontSlot) {
   const entry = state.tabs.get("new"), strip = readTabs();
   if (entry) {  // "새 대화" becomes the conversation's tab, where it stands
     state.tabs.delete("new");
     state.tabs.set(cid, entry);
   }
+  dock.replace("new", cid);
   if (strip.includes("new")) {
     used.set(cid, ++uses);
     writeTabs(strip.filter((id) => id !== cid).map((id) => (id === "new" ? cid : id)));
   } else {
     ensureTab(cid);
   }
-  history.replaceState(null, "", hashOf(state.id, "ask", cid));
-  selectChat(cid);
+  if (slot === frontSlot) history.replaceState(null, "", hashOf(state.id, "ask", cid));
+  selectChat(cid, slot);
   paintChats();
 }
 
@@ -715,6 +733,7 @@ function writeTabs(list) {
   held = list;
   if (before.join() === list.join()) return;
   setPref("tabs", list);
+  dock.syncTabs(list);
   channel?.postMessage({ project: state.id, tabs: true });
   paintShell();
 }
@@ -827,6 +846,7 @@ async function tabsElsewhere() {
   const before = held, now = readTabs(), turn = state.turn;
   if (before.join() === now.join()) return;
   held = now;
+  dock.syncTabs(now);
   for (const id of before) if (!now.includes(id)) forget(id);
   paintShell();
   const cid = state.cid;
@@ -939,7 +959,7 @@ async function retry() {
 
 // Below the menu, one slot for each section (#panel-body > .pn[data-sec]) and only that of the open view is shown.
 // A view's list stands there on the desktop and goes back into its view elsewhere (app mode).
-const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", agent: "에이전트", hub: "중계 서버", stats: "통계", wiki: "문서 목록", settings: "설정 메뉴" };
+const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", agent: "에이전트", hub: "중계 서버", stats: "통계", calendar: "달력", stickies: "포스트잇", wiki: "문서 목록", settings: "설정 메뉴" };
 const slotOf = (section) => document.querySelector(`#panel-body > .pn[data-sec=${section}]`);
 const panes = [];
 
@@ -1014,7 +1034,8 @@ function placeExplorer() {
   explorer.paint();
 }
 
-const paintAsk = () => { if (!state.ended && state.view === "ask" && state.id) ask.paint(); };
+// A slot may carry its own `paint` (the dock sets it); a plain window paints the one question view.
+const paintAsk = (slot = frontSlot) => { if (!state.ended && state.view === "ask" && state.id) (slot.paint || dock.paint)(); };
 
 function paintChats() {
   if (state.ended) return;
@@ -1527,13 +1548,28 @@ function enter(view, cid) {
   }
   closeMenu(false);
   state.view = view;
-  if (switching) selectChat(cid);
+  if (view === "ask" && cid) {
+    const target = state.scrollTo;
+    state.scrollTo = null;
+    dock.reveal(cid);
+    dock.enter();
+    state.scrollTo = target;
+    if (state.cid !== cid) selectChat(cid);
+  }
   else if (view === "ask" && state.cid) {
     unread.delete(state.cid);
     arrived = false;
   }
   render();
-  modules[view].enter?.();
+  if (view !== "ask") modules[view].enter?.();
+  else {
+    if (pendingSplit) {
+      const wanted = pendingSplit;
+      pendingSplit = null;
+      dock.command("beside", { tab: wanted });
+    }
+    if (state.scrollTo) ask.enter();
+  }
   if (changed) window.dispatchEvent(new Event("askdb-view"));
   explorer.paint();
   // A cached conversation is on screen already; it is refreshed all the same.
@@ -2003,11 +2039,80 @@ function chooseTheme(value) {
   applyTheme();
 }
 
+// The public app state follows focus. Delayed callbacks in a pane keep their own conversation.
+let pendingSplit = null;
+function beside(tab) {
+  if (state.view === "ask") return dock.command("beside", { tab });
+  pendingSplit = tab;
+  go("ask", state.id, state.cid || pickChat());
+}
+
+function initPanels(given) {
+  wikisend.init(given);
+  const contexts = new WeakMap();
+  function context(group) {
+    if (contexts.has(group)) return contexts.get(group);
+    const slot = newSlot();
+    const local = Object.create(state);
+    for (const k of ["cid", "chat", "deleted", "scrollTo", "newParent"]) {
+      Object.defineProperty(local, k, { get: () => slot[k], set: (v) => { slot[k] = v; } });
+    }
+    const api = Object.create(given);
+    Object.assign(api, { state: local, front: group.front,
+      chatCreated: (cid) => chatCreated(cid, slot), loadChat: () => loadChat(slot), syncChat: () => syncChat(slot),
+      tabs: { ...tabApi, list: group.tabs, close: group.close, move: group.reorder,
+        menu: group.menu, items: group.menuItems, active: group.active,
+        preview: dock.preview, endPreview: dock.endPreview,
+        drop: (tab, target) => dock.command("drop", { tab, ...target }),
+        open: (id) => { group.open(id); },
+        stateOf: (id) => id.startsWith("n:") ? { state: "idle", title: id.split("/").pop().replace(/\.mdx?$/, "") } : stateOf(id) },
+    });
+    const value = { api, slot };
+    contexts.set(group, value);
+    return value;
+  }
+  dock.init(given, {
+    bar(root, group) {
+      const { api } = context(group);
+      const id = group.element.id;
+      group.body.id = id + "-panel";
+      return tabs.create(api, { root, group: id, body: group.body });
+    },
+    chat(root, group) {
+      const { api, slot } = context(group);
+      const view = ask.create(api, root);
+      slot.paint = view.paint;
+      return { ...view, slot, reset() {
+        view.reset();
+        Object.assign(slot, newSlot(), { asked: slot.asked + 1 });
+      }, focus: () => root.querySelector("textarea")?.focus(),
+      select(cid) {
+        if (group.front()) frontSlot = slot;
+        if (slot.cid === cid) return;
+        selectChat(cid, slot);
+        if (state.chats && cid !== "new") loadChat(slot).catch(fail);
+      } };
+    },
+    note: (root, group) => noteReader(given, root, group),
+  });
+}
+
 // --- start --------------------------------------------------------------------------------------
 
 export const app = {
   state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
-  loadStatus, loadProject, loadChats, loadChat, loadMeta, loadReview, when,
+  loadStatus, loadProject, loadChats, loadChat, syncChat, selectChat, newSlot, loadMeta, loadReview, when,
+  slots: () => dock.slots().map((item) => item.slot),
+  beside, canSplit: dock.canSplit, writeTabs, showFront(tab) {
+    if (state.view !== "ask") return;
+    if (tab && !tab.startsWith("n:")) {
+      history.replaceState(null, "", hashOf(state.id, "ask", tab));
+      setPref("last", tab);
+    }
+    paintShell();
+    explorer.paint();
+  },
+  setFront: (slot) => { frontSlot = slot; },  // the slot `state.cid` and the rest read and write
   openSql: (text) => { if (advanced()) { sql.load(text); go("sql"); } },
   setKinds: (value) => { setPref("kinds", !!value); applyKinds(); }, kinds: () => pref("kinds"),
   setKindIcons: (value) => { setPref("kindIcons", value === "bold" ? "bold" : "normal"); applyKinds(); },
@@ -2153,7 +2258,7 @@ async function start() {
   }
   buildSlots();
   initJobs(app);  // the AI jobs of every page (aijobs.js): before the screens that register their kinds
-  for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
+  for (const module of [...Object.values(modules), explorer]) module.init(app);
   syncwork.init(app);  // the banner of the data views and the list of what waits for the sync to end
   jobs.init(app);  // the 작업 chip of every page
   onJobs(() => paintTitle());  // '… ' in the tab title while a job works, '● ' when its result waits (after jobs.init: it reads its state)

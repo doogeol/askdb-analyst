@@ -93,8 +93,8 @@
    of the height so the box stays in sight; if that is still too tall the composer scrolls as one, so its box, 보내기
    and the line under it stay reachable and the thread keeps at least 80 px. */
 /* Leave space to read even with a long draft, several attachments and the option list open. */
-.view>.thread{min-height:80px}
-.view>.composer{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
+.view>.thread,.dk-chat>.thread{min-height:80px}
+.view>.composer,.dk-chat>.composer{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
 
 @media (max-height:600px){
   .composer>.composer-why:not(:empty){max-height:max(72px,25vh);max-height:max(72px,25dvh);overflow-y:auto;overscroll-behavior:contain}

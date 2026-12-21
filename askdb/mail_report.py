@@ -34,7 +34,7 @@ UNKNOWN = "확인 필요"
 
 def wanted(data):
     question = str(data.get("question") or "")
-    return bool(data.get("writing_style") == "mail" or (MAIL.search(question) and ANALYSE.search(question)))
+    return bool((data.get("_writing") or {}).get("id") == "mail" or (MAIL.search(question) and ANALYSE.search(question)))
 
 
 def extra_hook(project, hub, node, data):

@@ -83,7 +83,7 @@ def test_the_shared_files_call_into_the_mind_map():
     assert "mindmapjobs.init(app" in wiki and 'label: "마인드맵 만들기"' in wiki and "host.mindmap" not in wiki and "mindmap: (origin, defaults)" in wiki
     assert "mindmap: (code) => mindmapNode(app, code, { chat: { cid, eid: entry.id } })," in ask
     assert "mindmap: (code) => mindmapNode(app, code," in dash
-    assert 'label: "마인드맵 만들기"' in ask and 'label: "이 답으로 마인드맵 만들기"' in ask and "export function prefill(question, extra = {})" in ask
+    assert 'label: "마인드맵 만들기"' in ask and 'label: "이 답으로 마인드맵 만들기"' in ask and "function prefill(question, extra = {})" in ask and "export function prefill(...args)" in ask
     assert ask.count("body.mindmap = tab.mindmap; delete tab.mindmap;") == 1 and ask.count("body.mindmap") == 1
     assert "mindmap_check" in ask
     for label in ("마인드맵 만들기", "고른 노트로 마인드맵 만들기", "이 폴더로 마인드맵 만들기", "위키 전체로 마인드맵 만들기"):

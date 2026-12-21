@@ -149,14 +149,19 @@ const headingKey = (text) => linkKey(String(text).replace(/\s+#+\s*$/, ""));
 export function scrollToHeading(root, text) {
   if (!root) return false;
   const want = headingKey(text);
-  for (const node of root.querySelectorAll("h1, h2, h3, h4")) {
-    if (headingKey(node.textContent) !== want) continue;
+  const heads = [...root.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+  const plainKey = (title) => headingKey(title.replace(/^(?:\d+\.|\d+(?:\.\d+)+)\s+/, ""));
+  const node = heads.find((head) => headingKey(head.textContent) === want)
+    || heads.find((head) => plainKey(head.textContent) === plainKey(text));
+  if (node) {
     node.scrollIntoView({ block: "start", behavior: calm() });
     return true;
   }
   // a long page drawn in parts: its outline knows the heading's line, which is then drawn
   for (const grown of growing(root)) {
-    const at = growers.get(grown).outline.find((item) => headingKey(item.text) === want);
+    const outline = growers.get(grown).outline;
+    const at = outline.find((item) => headingKey(item.text) === want)
+      || outline.find((item) => plainKey(item.text) === plainKey(text));
     if (!at) continue;
     growers.get(grown).reach(at.line, Infinity);
     const node = grown.querySelector(`[data-line="${at.line}"]`);

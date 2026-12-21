@@ -2,6 +2,7 @@
 // card of a running or finished build. Right: the page app.state.route names (`…/wiki/{folder}/{name}`),
 // with its 근거 lines opening the source panel. Page text is data: it becomes text nodes only.
 import { activity } from "./statsnav.js";
+import * as formats from "./writing.js";
 import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyText, emptyState, errorCallout, num,
   iconButton, openDialog, openMenu, searchBox, seconds, skeleton, toast, viewhead, floatingOpen, mark } from "./ui.js";
 import * as markdown from "./markdown.js";
@@ -1993,6 +1994,7 @@ function barOf(found, edit, view, editable) {
     { label: "찾기", icon: "search", hint: `${MOD_WORD}+F`, key: "wk-menu-find", onSelect: () => finder.open("find", findSeed()) },
     ...(editable ? [{ label: "바꾸기", icon: "edit", hint: MOD_WORD === "Cmd" ? "Cmd+Option+F" : "Ctrl+H", key: "wk-menu-replace",
       onSelect: openReplace }] : []),
+    { label: "문서 양식", icon: "doc", key: "wk-writing", onSelect: () => formats.open(app, { path: page.path }).catch(app.fail) },
     { label: "줄 이동", icon: "list-ol", hint: "Ctrl+G", key: "wk-menu-goto", onSelect: openGoto },
     ...(writing ? [{ label: "날짜와 시간", icon: "plus", hint: "F5", key: "wk-menu-date", onSelect: () => insertDate(edit) }] : []),
     ...(writing && source ? [{ label: "자동 줄 바꿈", check: true, checked: wrap, hint: "Alt+Z", key: "wk-menu-wrap", onSelect: toggleWrap }] : []),
@@ -2027,7 +2029,7 @@ function barOf(found, edit, view, editable) {
     return [h("div", { class: "wk-bar wk-top" }, back, h("span", { class: "wk-current" }, found.title), state, assist),
       h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), notechat.opener(), infoButton(toggleInfo), more)];
   }
-  const parts = [modes];
+  const parts = [modes, formats.button(app, () => ({ path: page.path }), "wk-writing-open")];
   parts.push(state, h("span", { class: "grow" }), shareChip(app, page.path, () => sharePage("link")));
   parts.push(assist, notechat.opener(), infoButton(toggleInfo), more);
   return h("div", { class: "wk-bar" }, parts);

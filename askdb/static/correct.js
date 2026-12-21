@@ -3,12 +3,13 @@
 import { h, btn, busy, openDialog, num } from "./ui.js";
 import { start as startSync } from "./sources.js";
 
-let app, redraw;
+let app;
+const redraws = new Set();  // one per question view: each redraws its marks when the list came in
 let items = [], project = null, loading = 0;
 
 export function init(given, { changed }) {
   app = given;
-  redraw = changed;
+  redraws.add(changed);
 }
 
 export async function load() {
@@ -23,7 +24,7 @@ export async function load() {
   if (turn !== loading || id !== app.state.id) return;
   items = found;
   project = id;
-  redraw();
+  for (const redraw of redraws) redraw();
 }
 
 const wikiHash = (path) => `#/${encodeURIComponent(app.state.id)}/wiki/${path.split("/").map(encodeURIComponent).join("/")}`;

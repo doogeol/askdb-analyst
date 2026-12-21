@@ -3,6 +3,7 @@
 // store; this file draws it beside the note, sends the question with the note's text and scope, and turns the
 // citations of an answer (`[§3]`) into a scroll to the passage. It owns no text of the note: every write goes
 // through the wiki screen's reviewed, undoable insert (`host.apply`).
+import * as formats from "./writing.js";
 import * as scrollbottom from "./scrollbottom.js";
 import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
@@ -801,10 +802,12 @@ async function send(given, resume = null) {
     await ensureConversation();
     if (ctx !== mine) return;
     const body = { question, keywords: app.keywords().mode };
+    const consume = await formats.apply(app, app.state.id, mine.cid, mine.cid, body, mine.path);
     if (resume) body.note_resume = resume;
     if (mine.mode !== undefined && mine.mode !== null) body.mode = mine.mode;
     if (mine.path) body.note = noteBody();
     await app.api(`${base()}/note-chats/${mine.cid}/ask`, "POST", body);
+    consume();
     if (ctx === mine) mine.sending = null;
     if (ctx === mine && given === undefined && input.value.trim() === question) input.value = "";
     if (ctx === mine) { mine.pinned = null; input.rows = 3; paintSend(); }
@@ -885,7 +888,8 @@ function buildChat() {
     onclick: () => { if (ctx?.chat?.running) stop(); else send(); } }, "보내기");
   note = h("p", { class: "help nc-note" }, "질문과 범위에 든 노트의 글이 연결된 AI 모델로 전송됩니다.");
   composer = h("div", { class: "nc-composer" }, refuse, scopeBar, selChip, input,
-    h("div", { class: "nc-row" }, pickButton, h("span", { class: "grow" }), modeButton, modelButton, sendButton), note);
+    h("div", { class: "nc-row" }, pickButton, formats.button(app, () => ({ chat: ctx?.cid || "new", path: ctx?.path }), "nc-writing"),
+      h("span", { class: "grow" }), modeButton, modelButton, sendButton), note);
 }
 
 function paintSend() {
@@ -967,6 +971,7 @@ const placeKey = () => `${ctx?.project || ""}\0${ctx?.path ?? ""}\0${ctx?.cid ||
 
 // Draws the thread: the stored exchanges, the divider where the scope changed, the question being answered.
 function paintChat() {
+  formats.paint(app, composer?.querySelector('[data-key="nc-writing"]'));
   if (!thread) return;
   paintScope();
   paintSelection();

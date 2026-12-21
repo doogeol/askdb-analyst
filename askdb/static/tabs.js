@@ -9,16 +9,18 @@ const WORD = { queued: "대기", answering: "답변 중", done: "새 답", faile
 const STRONGEST = ["failed", "done", "stopped", "answering", "queued"];
 const GLYPH = { queued: "queue", done: "tick", failed: "warn", stopped: "stop" };
 
-let app, root, list, prev, next, add, all, stopAllButton, live;
+const made = [];  // every strip made by create(): the module-level paint, reset and appButton go through them
+// One strip: `root` is its element, `group` goes into its tab ids (so two strips never share an id), `body` is
+// the element its tabs control (default: the one question view). `app` is the app object, or the dock's facade.
+export function create(app, { root, group = "g1", body = null } = {}) {
+let list, prev, next, add, all, stopAllButton, live;
 const spacer = h("span", { class: "tb-fill", "aria-hidden": "true" });  // pushes the list menu to the right edge
 let timer = null, drag = null, dragged = false, activeShown = null;
 let sheet = null;  // { box, key, close } while the app-mode sheet is open
 let button = null;  // the app-mode `▣ n` button, moved from heading to heading
 const known = new Map();  // cid -> the state last seen, for the live line
 
-export function init(given) {
-  app = given;
-  root = document.getElementById("tabstrip");
+function build() {
   const step = (name, glyph, direction) => h("button", { type: "button", class: "btn quiet iconbtn small tb-scroll",
     "aria-label": name, title: name, hidden: true,
     onclick: () => list.scrollBy({ left: direction * Math.max(120, list.clientWidth * 0.6) }) }, icon(glyph));
@@ -37,7 +39,7 @@ export function init(given) {
   wire();
 }
 
-export function reset() {
+function reset() {
   clearInterval(timer);
   timer = drag = activeShown = null;
   sheet?.close();
@@ -84,7 +86,7 @@ function paintGlyph(box, state) {
   fill(box, glyph(state));
 }
 
-const activeCid = () => app.state.cid;
+const activeCid = () => app.tabs.active?.() ?? app.state.cid;
 const showing = () => app.state.view === "ask";
 
 // One polite line when a tab that is not in front gets its answer or fails.
@@ -102,7 +104,7 @@ function announce(states) {
 
 // --- painting -----------------------------------------------------------------------------------
 
-export function paint() {
+function paint() {
   const cids = app.state.id ? app.tabs.list() : [];
   const states = new Map(cids.map((cid) => [cid, app.tabs.stateOf(cid)]));
   announce(states);
@@ -120,6 +122,7 @@ export function paint() {
     unlabelPanel();
   } else {
     if (list.parentNode !== root) root.replaceChildren(prev, list, next, add, spacer, stopAllButton, all, live);
+    if (app.tabs.menu && app.tabs.menu.parentNode !== root) root.append(app.tabs.menu);
     paintStrip(states);
   }
   if (!cids.length) unlabelPanel();
@@ -137,7 +140,7 @@ const tabs = () => [...list.children];
 const tabOf = (cid) => tabs().find((tab) => tab.dataset.cid === cid);
 
 function makeTab(cid) {
-  return h("button", { type: "button", class: "tb", role: "tab", id: `tab-${cid}`, "aria-controls": "v-ask", tabindex: "-1",
+  return h("button", { type: "button", class: "tb", role: "tab", id: `tab-${group}-${cid}`, "aria-controls": body?.id || "v-ask", tabindex: "-1",
     "data-cid": cid, "data-kind": "chat", "data-key": `tab-${cid}` },
   icon("chat", "tb-kind kind-ico"),
   h("span", { class: "tb-glyph", "aria-hidden": "true" }),
@@ -212,14 +215,14 @@ function paintStrip(states) {
 
 // The conversation under the strip is the tab's panel, named by the tab in front.
 function labelPanel() {
-  const panel = document.getElementById("v-ask"), front = tabOf(activeCid());
+  const panel = body || document.getElementById("v-ask"), front = tabOf(activeCid());
   panel.setAttribute("role", "tabpanel");
   if (front) panel.setAttribute("aria-labelledby", front.id);
   else panel.removeAttribute("aria-labelledby");
 }
 
 function unlabelPanel() {
-  const panel = document.getElementById("v-ask");
+  const panel = body || document.getElementById("v-ask");
   panel.removeAttribute("role");
   panel.removeAttribute("aria-labelledby");
 }
@@ -288,6 +291,7 @@ function tabMenu(tab, at) {
   openMenu(tab, [
     ["answering", "queued"].includes(app.tabs.stateOf(cid).state)
       && { label: "중지", icon: "stop", onSelect: () => stopChat(cid) },
+    ...(app.tabs.items?.(cid) || []),
     { label: "닫기", icon: "x", hint: "Del", onSelect: () => app.tabs.close(cid) },
     { label: "다른 탭 닫기", disabled: cids.length < 2, onSelect: () => closeAll(cids.filter((id) => id !== cid)) },
     { label: "오른쪽 탭 닫기", disabled: !right.length, onSelect: () => closeAll(right) },
@@ -370,7 +374,9 @@ function endDrag(drop) {
   unmark();
   dragged = true;  // the click that may follow is not an activation
   setTimeout(() => { dragged = false; }, 0);
-  if (drop && found.index !== null) app.tabs.move(found.cid, found.index);
+  app.tabs.endPreview?.();
+  if (drop && found.target) app.tabs.drop(found.cid, found.target);
+  else if (drop && found.index !== null) app.tabs.move(found.cid, found.index);
 }
 
 function wire() {
@@ -401,17 +407,25 @@ function wire() {
   list.addEventListener("pointerdown", (e) => {
     const tab = e.target.closest(".tb");
     if (!tab || e.button !== 0 || e.pointerType === "touch" || e.target.closest(".tb-close, .tb-stop")) return;
-    drag = { cid: tab.dataset.cid, id: e.pointerId, x: e.clientX, on: false, index: null };
+    drag = { cid: tab.dataset.cid, id: e.pointerId, x: e.clientX, y: e.clientY, on: false, index: null };
   });
   list.addEventListener("pointermove", (e) => {
     if (!drag || e.pointerId !== drag.id) return;
     if (!drag.on) {
-      if (Math.abs(e.clientX - drag.x) < 6) return;
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
       if (!(e.buttons & 1)) { drag = null; return; }  // released outside before it began
       drag.on = true;
       list.setPointerCapture(e.pointerId);
     }
     const box = list.getBoundingClientRect();
+    if (e.clientY < box.top || e.clientY >= box.bottom || e.clientX < box.left || e.clientX > box.right) {
+      drag.target = app.tabs.preview?.(e.clientX, e.clientY);
+      drag.index = null;
+      unmark();
+      return;
+    }
+    drag.target = null;
+    app.tabs.endPreview?.();
     if (e.clientX < box.left + 24) list.scrollLeft -= 16;
     else if (e.clientX > box.right - 24) list.scrollLeft += 16;
     aim(e.clientX);
@@ -436,7 +450,7 @@ function wire() {
 
 // --- app mode -----------------------------------------------------------------------------------
 
-export function appButton() {
+function appButton() {
   if (!button) {
     button = h("button", { type: "button", class: "btn tb-count", "data-key": "open-tabs",
       "aria-haspopup": "dialog", onclick: openSheet },
@@ -493,3 +507,17 @@ function paintSheet(states) {
     onclick: () => { sheet?.close(); app.newChat(null); } }, icon("plus"), "새 대화"));
   if (had && !sheet.box.contains(document.activeElement)) sheet.box.querySelector("button")?.focus();
 }
+
+build();
+const self = { paint, reset, appButton, root, group, front: () => app.front?.() !== false };
+made.push(self);
+return self;
+}
+
+// The strip of the one question view (app.js calls these); with several strips, paint and reset reach all of them
+// and the app-mode button is the one of the front strip.
+const any = () => made.find((strip) => strip.front()) || made[0];
+export function init(given) { return create(given, { root: document.getElementById("tabstrip") }); }
+export function paint() { made.forEach((strip) => strip.paint()); }
+export function reset() { made.forEach((strip) => strip.reset()); }
+export function appButton() { return any().appButton(); }

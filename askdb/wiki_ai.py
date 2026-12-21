@@ -21,6 +21,7 @@ import time
 
 from . import (agent, backends, chats, diagram, diffs, keywords, koguard, modepick, document_language, scoped, subwork, textmode, wave_svg, wiki,
                wiki_build, wiki_fs, wiki_limits, wiki_longgen, schedule)
+from . import writing_styles
 from .config import Project
 from .ingest import SECRET_PATTERNS, redact
 from .wiki_longgen import END, FENCE, STILL_CUT, before_last, open_fence  # noqa: F401  (names of this module too)
@@ -1283,7 +1284,16 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
                              note_chars=note_chars, window_helpers=subwork.window_most(work))
     if on_pick:
         on_pick(pick.view())
-    call = caller(choice, slot, budget)
+    try:
+        profile = await asyncio.to_thread(writing_styles.resolve, project, None, asked["path"], given.get("writing_style"))
+    except ValueError as exc:
+        raise error(400, "writing", str(exc)) from None
+    raw_call = caller(choice, slot, budget)
+    style_note = writing_styles.instruction(profile, edit=mode == "edit" and (start > 0 or end < len(base)))
+
+    async def call(prompt):
+        return await raw_call(document_language.told(prompt, style_note))
+
     light = pick.mode == "light"
     team = Team(stage, pool=1 if light else min(subwork.workers(work), subwork.window_most(work)),
                 deep=pick.mode == "deep", check=not light, budget=budget,
@@ -1379,6 +1389,8 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
         except diffs.DiffError:
             patch = None
 
+    if notice := writing_styles.check(profile, text):
+        notices.append({"code": "writing", "text": notice})
     settings, _ = backends.load_settings()
     return {"mode": mode, "path": path, "title": title, "summary": said["summary"], "base": base, "text": text,
             "now": now, "unchanged": unchanged, "patch": patch, "notices": notices,

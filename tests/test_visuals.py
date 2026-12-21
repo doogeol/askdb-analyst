@@ -348,7 +348,7 @@ def test_the_page_has_the_setting_the_chip_the_chart_and_the_note():
             ("ask.js", "settings.js", "basis.js", "wikidiagram.js", "visuals.js", "chat.css")}
     ask, settings = read["ask.js"], read["settings.js"]
     assert 'import * as visuals from "./visuals.js";' in ask
-    assert "models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);" in ask
+    assert "modelBar.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);" in ask
     assert '"PATCH", { visuals: value }' in ask and '"PATCH", { visuals: level }' in ask
     assert "다이어그램을 그리지 못했습니다 (형식 오류)" in ask and '"다시 그리기"' in ask
     assert "vplan.figuresNode(entry, vctx)" in ask and "autoChartNode(entry, result)" in ask and "visuals.AUTO_FOLD_ROWS" in ask

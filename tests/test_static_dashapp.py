@@ -55,8 +55,8 @@ def test_frames_of_the_card_are_the_shared_run_frame_or_dead():
     assert source.count('"iframe"') == len(frames)
     assert "crypto.getRandomValues" in source and "accept(frames, e)" in source
     ask = text("ask.js")
-    assert "export function runFrame(src, query" in ask and "runFrame(src, `?fit=${id}${data ? \"&data=1\" : \"\"}`" in ask
-    assert ask.index("export function runFrame") < ask.index('addEventListener("message"')
+    assert "function runFrame(src, query" in ask and "runFrame(src, `?fit=${id}${data ? \"&data=1\" : \"\"}`" in ask
+    assert ask.index("function runFrame(src, query") < ask.index('addEventListener("message"')
 
 
 def test_the_frame_reports_its_size_for_fit_to_content():

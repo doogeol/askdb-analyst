@@ -247,7 +247,7 @@ def test_the_outline_is_a_block_of_the_report():
         if re.search(r"\.rs-outline\s+ol\b", selector):
             assert "max-height" not in body and "overflow" not in body, selector
     assert not re.search(r"\.rs-outline[^{]*\{[^}]*position:\s*(sticky|fixed)", css)
-    assert "scroll-margin-top" in css and ":is(h2,h3)" in css
+    assert "scroll-margin-top" in css and ":is(h2,h3,h4,h5,h6,.rs-caption)" in css
     js = read("research.js")
     assert "max-width: 699px" not in js
     assert "export function outlineOpen" in js

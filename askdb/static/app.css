@@ -295,8 +295,8 @@ pre.code:not(.codebox .code){background:var(--bg-code);border:1px solid var(--li
 .lb-label{grid-column:1/-1;position:sticky;left:0;padding:0 var(--sp-3);background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent);color:var(--accent-ink);font:var(--f-cap);line-height:var(--lh-code);user-select:none;-webkit-user-select:none}
 
 /* the tab strip (tabs.js, tabs.css) takes no room while it is empty */
-#tabstrip{flex:none;min-width:0}
-#tabstrip:empty{display:none}
+.tabstrip{flex:none;min-width:0}
+.tabstrip:empty{display:none}
 
 /* charts: chart.css (chart.js), in the one look of look.css */
 
@@ -437,7 +437,7 @@ dialog::backdrop{background:var(--scrim)}
 :root[data-mode=desktop]:not([data-welcome]) #toasts{left:calc(var(--side-w) + (100% - var(--side-w)) / 2);max-width:calc(100% - var(--side-w) - 32px)}
 :root[data-mode=app] #toasts{bottom:calc(var(--sp-10) + var(--sp-4) + env(safe-area-inset-bottom))}
 :root[data-view=ask] #toasts{top:calc(var(--head) + var(--sp-2));bottom:auto}
-:root[data-view=ask]:has(#tabstrip.tb-strip) #toasts{top:calc(var(--tab) + var(--head) + var(--sp-2))}
+:root[data-view=ask]:has(.tabstrip.tb-strip) #toasts{top:calc(var(--tab) + var(--head) + var(--sp-2))}
 :root[data-mode=app][data-view=ask] #toasts{top:calc(var(--head) + var(--sp-2) + env(safe-area-inset-top));bottom:auto}
 .toast{display:flex;align-items:center;gap:var(--sp-3);pointer-events:auto;background:var(--toast);color:var(--toast-ink);border-radius:var(--r-3);padding:10px var(--sp-4);font:var(--f-ui);box-shadow:var(--e-2);animation:enter var(--t-2) var(--ease)}
 .toast .btn{min-height:var(--ctl-sm);padding:0 var(--sp-2);border-color:transparent;background:transparent;color:inherit;text-decoration:underline}
@@ -492,7 +492,7 @@ html body{--line-btn:var(--line-strong)}
 :root main .thread{--gutter:0px;--col:100%;--bleed:0px;--read:100%}
 :root,:root body{height:auto!important;overflow:visible!important;background:Canvas;color:CanvasText}
 :root body{display:block!important;word-break:keep-all}
-:root :is(.skip,#rail,#panel,#split,#statusbar,#drawer,#srcpanel,#menu,#toasts,#tip,dialog,#tabstrip,#banner,.composer,.attach-drop,.jump,.q-acts,.evidence-acts,.codehead .btn,.tablefoot-actions,.cite-acts,.dv-more,.dv-foot,.dv-mode,.show-actions,.viewhead .btn,.viewhead .actions,.thread .btn.small,.thread .iconbtn,.thread .btn.quiet,.steps-card,.deck-bar,.deck-skel,.preview>*){display:none!important}
+:root :is(.skip,#rail,#panel,#split,#statusbar,#drawer,#srcpanel,#menu,#toasts,#tip,dialog,.tabstrip,#banner,.composer,.attach-drop,.jump,.q-acts,.evidence-acts,.codehead .btn,.tablefoot-actions,.cite-acts,.dv-more,.dv-foot,.dv-mode,.show-actions,.viewhead .btn,.viewhead .actions,.thread .btn.small,.thread .iconbtn,.thread .btn.quiet,.steps-card,.deck-bar,.deck-skel,.preview>*){display:none!important}
 :root main,:root .view:not([hidden]),:root .thread,:root .entries,:root .entry{display:block!important;position:static!important;height:auto!important;max-height:none!important;overflow:visible!important;contain:none!important;container-type:normal!important}
 :root .entry{content-visibility:visible!important;padding-top:0}
 :root .entry>*{width:auto;margin-inline:0}

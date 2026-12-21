@@ -444,3 +444,6 @@ dialog#drawer[open]{display:flex;flex-direction:column;animation:drawer var(--t-
   #drawer-slot{flex:1 0 228px}
   .drawer-head{position:sticky;top:0;z-index:var(--z-sticky);background:var(--bg-subtle)}
 }
+
+/* The final badge stays inside the bar even at 320px with every workspace enabled. */
+:root[data-mode=app] #tabs a:last-child .nb{left:auto;right:2px}

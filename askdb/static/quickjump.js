@@ -2,7 +2,7 @@
 // Never read form values, prompts or connection details to build the index.
 import { h, fill, icon, openDialog } from "./ui.js";
 
-const GLYPHS = { ask: "chat", dash: "dash", sources: "src", agent: "agent", wiki: "book", settings: "gear",
+const GLYPHS = { ask: "chat", dash: "dash", calendar: "calendar", stickies: "stickies", sources: "src", agent: "agent", wiki: "book", settings: "gear",
   hub: "hub", stats: "bars", review: "check", sql: "code", files: "folder", diff: "diff", evals: "gauge" };
 const clean = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/g, "");
 

@@ -22,23 +22,35 @@ const LEVELS_UNKNOWN = "OpenCode가 단계 목록을 알려 주지 않아 고를
 const NO_DEFAULT = "기본 모델을 알 수 없어 추론 강도를 고를 수 없습니다. 모델을 고르세요.";
 const NO_EFFORT_TIP = "이 모델은 추론 강도를 고를 수 없습니다";
 
-export let bar = null;  // the control row and the notice under it; ask.js adds attach, scope and send to `row`
-export let row = null;
-let app, hooks, modelButton, plainModel, effortButton, notice;
+let popSeq = 0;  // shared, so that the ids of two open lists never meet
+const made = [];  // every picker made by create() (one per composer); each keeps its own catalog, so none waits on another
+// A setting or proof changed (settings.js): the next visit to the question view reads the catalog again.
+export function stale() { for (const one of made) one.stale(); }
+export const isOpen = () => made.some((one) => one.isOpen());  // a list is open in any composer
+export const hasLevels = (id) => made[0]?.hasLevels(id) ?? null;
+
+// A passing test made a connection and model the default of new conversations (there was no usable one).
+export function savedToast(given, saved) {
+  toast(`${saved.label} · ${saved.model_label}을(를) 기본으로 저장했습니다`,
+    { action: { label: "바꾸기", onclick: () => given.go("settings") } });
+}
+
+// One model bar for one composer: `bar` is the control row and the notice under it; ask.js adds attach, scope and
+// send to `row`. Returns { bar, row, paint, reset, warm, stale, isOpen, hasLevels, unavailable, closePop }.
+// hooks: { choice() -> {model, effort}, choose(change) (throws), repaint(), answering() }
+export function create(app, hooks) {
+let bar = null, row = null;
+let modelButton, plainModel, effortButton, notice;
 let catalog = null, loadedAt = 0, loading = null, loadError = null, turn = 0;
 let catalogFor = null, connectionsAt = 0;  // with several connections on: whose catalog `catalog` is
 let open = null;  // { kind, box, button, off, search, field, list, status, foot, problem, options, active, sheet }
 let trial = null;  // the connection test asked for from here: { model, running, steps, error }
 let polling = null;
-let popSeq = 0;
 
 // The controls of the composer's row (design §5.9): two chips with 1 px --line-btn edges, same height as the
 // scope chip next to them. The row keeps its shape whichever model is chosen: the level chip disables, it
 // does not leave.
-// hooks: { choice() -> {model, effort}, choose(change) (throws), repaint(), answering() }
-export function init(given, given_hooks) {
-  app = given;
-  hooks = given_hooks;
+function init() {
   const button = (kind, label) => h("button", { type: "button", class: `btn quiet small cbtn mp-btn mp-${kind}`, "data-key": `pick-${kind}`,
     "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": label,
     onclick: () => toggle(kind),
@@ -62,7 +74,7 @@ export function init(given, given_hooks) {
   connections.watch(() => { if (!bar) return; paint(!bar.hidden); render(); });
 }
 
-export function reset() {
+function reset() {
   closePop(false);
   clearTimeout(polling);
   polling = null;
@@ -73,15 +85,14 @@ export function reset() {
   turn += 1;
 }
 
-// A setting or proof changed (settings.js): the next visit to the question view reads the catalog again.
-export function stale() { loadedAt = 0; connectionsAt = 0; }
+function stale() { loadedAt = 0; connectionsAt = 0; }
 
 // Only with more than one connection turned on does the picker name connections; with one it is as it always was.
 const multi = () => connections.multi();
 const currentId = () => hooks.choice().connection || connections.defaultCard()?.connection || null;
 const currentCard = () => connections.byId(currentId());
 
-export const isOpen = () => !!open;
+const isOpen = () => !!open;
 
 // The API connection takes neither a model nor a level here: nothing is shown.
 // An app connection with a model list (its aliases and a typed-in ID) shows the model chip
@@ -132,7 +143,7 @@ function load(refresh = false) {
 }
 
 // Quietly, when the question view is entered: a changed setting or proof shows up.
-export function warm() {
+function warm() {
   if (!app.state.status || hidden()) return;
   if (Date.now() - connectionsAt > STALE) { connectionsAt = Date.now(); connections.load(app); }
   if (!catalog || (multi() && catalogFor !== currentId()) || Date.now() - loadedAt > STALE) load();
@@ -177,14 +188,14 @@ const modelText = () => {
 };
 
 // True when the model has reasoning levels; null when that is not known (no catalog yet, or a model not in it).
-export function hasLevels(id) {
+function hasLevels(id) {
   const found = id && catalog?.supported ? modelOf(id) : null;
   return found && found.variants != null ? found.variants.length > 0 : null;
 }
 
 // A chosen model the catalog no longer offers: the chip says so and a question waits for another choice.
 // Not claimed while the list is missing or came from a failed read.
-export const unavailable = () => {
+const unavailable = () => {
   const { model } = hooks.choice();
   if (catalog?.app) return false;  // an app takes any ID of the right spelling: the program says if the account has no such model
   return !!model && !!catalog?.supported && !catalog.error && catalog.models.length > 0 && !modelOf(model);
@@ -192,7 +203,7 @@ export const unavailable = () => {
 
 const slot = (button) => button.querySelector(".mp-val") || button.querySelector(".mp-text");
 
-export function paint(visible = true) {
+function paint(visible = true) {
   const off = !visible || !app.state.status;
   bar.hidden = off;
   if (off) {
@@ -298,7 +309,7 @@ function toggle(kind) {
 
 const focusTarget = (state) => (state.search && !state.field.hidden ? state.search : state.list);
 
-export function closePop(refocus) {
+function closePop(refocus) {
   const state = open;
   if (!state) return;
   open = null;
@@ -646,12 +657,6 @@ async function choose(change) {
   hooks.repaint();
 }
 
-// A passing test made a connection and model the default of new conversations (there was no usable one).
-export function savedToast(given, saved) {
-  toast(`${saved.label} · ${saved.model_label}을(를) 기본으로 저장했습니다`,
-    { action: { label: "바꾸기", onclick: () => given.go("settings") } });
-}
-
 // --- a model that never passed the connection test --------------------------------------------------
 
 function paintNotice() {
@@ -740,4 +745,10 @@ async function poll() {
   else if (ok) toast(`${mine.model} 연결을 확인했습니다`);
   paint();
   hooks.repaint();
+}
+
+init();
+const self = { bar, row, paint, reset, warm, stale, isOpen, hasLevels, unavailable, closePop };
+made.push(self);
+return self;
 }

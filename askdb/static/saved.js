@@ -2,21 +2,16 @@
 // a new conversation, through the same two requests as a typed one.
 import { h, fill, btn, icon, openMenu, openDialog, confirmDialog, iconButton, toast, busy, num, summary } from "./ui.js";
 
-let app, box, held;
+// One list for one composer. why(): why a question cannot be sent now ("" when it can).
+// Returns { box, load, paint, save }.
+export function create(app, { why: held }) {
 let items = [], project = null, loading = 0, running = false, open = false;
-
-// held(): why a question cannot be sent now ("" when it can).
-export function init(given, { why }) {
-  app = given;
-  held = why;
-  box = h("div", { class: "composer-saved", hidden: true });
-  return box;
-}
+const box = h("div", { class: "composer-saved", hidden: true });
 
 const url = (id = "") => `${app.base()}/saved${id && `/${id}`}`;
 
 // Read when the project changes and each time the view is entered (another window may have written).
-export async function load() {
+async function load() {
   const id = app.state.id, turn = ++loading;
   if (!id) return;
   project = id;  // at once: a repaint while this is on its way must not ask again
@@ -32,7 +27,7 @@ export async function load() {
   draw();
 }
 
-export function paint() {
+function paint() {
   if (app.state.id !== project) { items = []; open = false; draw(); load(); }
 }
 
@@ -61,7 +56,7 @@ function draw() {
   if (focused) box.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 
-export async function save(question) {
+async function save(question) {
   const id = app.state.id;
   try {
     const data = await app.api(url(), "POST", { question });
@@ -132,4 +127,7 @@ async function remove(item) {
     app.fail(error);
   }
   await load();
+}
+
+return { box, load, paint, save };
 }

@@ -1186,7 +1186,11 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
         parts.append(f"(사진 {len(entry['images'])}장 첨부 — 내보낸 파일에는 들어 있지 않습니다)")
     parts += ["### 답"]
     if entry.get("text"):
-        parts.append(md.unmarked(relpics.plain_markers(entry["text"], entry.get("related"))))  # a copy: no keyword markers
+        text = md.unmarked(relpics.plain_markers(entry["text"], entry.get("related")))  # a copy: no keyword markers
+        if layout := entry.get("report_layout"):
+            from . import report_layout
+            text = report_layout.markdown(text, layout.get("enabled", True), prefix="turn" + re.sub(r"[^a-zA-Z0-9_-]", "", str(entry.get("id") or "")) + "-")
+        parts.append(text)
     parts += relpics.markdown(entry)  # 관련 그림 · 표: names and places, no picture data
     if entry.get("assumptions"):
         parts += ["**가정**", "\n".join(f"- {a}" for a in entry["assumptions"])]

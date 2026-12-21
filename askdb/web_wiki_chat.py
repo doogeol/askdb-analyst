@@ -115,6 +115,14 @@ async def send_now(ctx, name: str, project, hub, store, cid: str, entry: dict, d
     folder = data.get("folder")
     if folder is not None and not (isinstance(folder, str) and len(folder) <= 400):
         raise ctx.ApiError(400, "folder: 폴더 이름을 적으세요.")
+    if "writing_style" in data:
+        from . import writing_styles
+        try:
+            chosen = writing_styles.selected(project, data["writing_style"])
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+        entry = {**entry, "writing_style": chosen,
+                 "report_layout": {"enabled": chosen["numbered"]} if entry.get("research") or chosen["numbered"] else None}
     again = data.get("again") is True
     refused = web_wiki_tree.refusing(ctx)
     async with hub.edit:
@@ -123,6 +131,13 @@ async def send_now(ctx, name: str, project, hub, store, cid: str, entry: dict, d
                                    sources=sources, project_id=name)))
     if result["already"]:
         return result
+    if model := entry.get("writing_style"):
+        from . import writing_styles
+        try:
+            async with hub.edit:
+                await ctx.blocking(writing_styles.remember, project, "page", model, None, result["path"])
+        except (ValueError, OSError):
+            result["style_notice"] = "노트는 저장했지만 양식 설정을 저장하지 못했습니다."
     hub.wiki_saved = time.monotonic()
     kept = wiki_send.remembered(result)
     try:   # no await between reading the chat and writing it

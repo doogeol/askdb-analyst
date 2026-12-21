@@ -360,8 +360,12 @@ def methods(info: dict) -> str:
 
 
 def assemble(title: str, question: str, summary: str, table: str, sections: list[tuple[str, str]],
-             rounds: list[dict], method: str, open_questions: list[str], source_table: str, stamp: str) -> str:
-    parts = [f"# {title or one_line(question, 120)}", f"> 딥리서치 보고서 · {stamp} · 질문: {one_line(question, 300)}",
+             rounds: list[dict], method: str, open_questions: list[str], source_table: str, stamp: str,
+             *, source_count=None, scope=()) -> str:
+    cover = f"> 딥리서치 보고서 · {stamp} · 질문: {one_line(question, 300)}"
+    if source_count is not None:
+        cover += f"\n> 조사 범위 · {', '.join(scope) or '선택한 자료'} · 출처 {source_count:,}개"
+    parts = [f"# {title or one_line(question, 120)}", cover,
              "## 한눈에 보기", summary.strip() or "요약을 만들지 못했습니다.", "## 주요 발견", table]
     for head, body in sections:
         parts += [f"## {head}", body.strip() or "이 절은 쓰지 못했습니다."]
@@ -369,6 +373,8 @@ def assemble(title: str, question: str, summary: str, table: str, sections: list
     if disputes:
         parts += ["## 어긋나는 근거", "\n".join(f"- {line}" for line in disputes)]
     parts += ["## 방법과 한계", method]
+    conclusion = next((line.lstrip("- *") for line in summary.splitlines() if line.strip()), "")
+    parts += ["## 결론", conclusion or "결론을 내리기에는 근거가 부족합니다."]
     parts += ["## 열린 질문", "\n".join(f"- {q}" for q in open_questions) or "- 남은 질문이 없습니다."]
     parts += ["## 출처 목록", source_table]
     return "\n\n".join(parts) + "\n"

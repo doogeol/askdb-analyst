@@ -2,6 +2,7 @@
 // conversation). The switch sits in the composer's control row; the cards of the investigations of the open
 // conversation stand after its entries; a report entry gets an outline, its sources and two actions.
 // Everything from the server is drawn as text; links to the web go through app.openExternal.
+import * as formats from "./writing.js";
 import * as wikisend from "./wikisend.js";
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, iconButton, toast, num, bytes, when,
   stepper, summary, downloadFrom, copyOrShow } from "./ui.js";
@@ -22,7 +23,27 @@ const AUTO = "알아서 다하기";
 const AUTO_HELP = "전체 위임: 질문과 계획 확인 없이 끝까지 진행합니다. 가정은 보고서에 적힙니다";
 const MIN_ROWS = 4, MAX_ROWS = 18;  // 4–12 planned, and up to 3 added by each of 2 review rounds (research.edit_plan)
 
-let app, input, repaint, box, toggle, autoButton, placeholder = "";
+// One set of cards and one switch for one question view. input: the composer's text box; after: the element the
+// cards' box is placed after; paint: repaint the conversation view. Returns { toggle, on, paint, start, decorate }.
+export function displayText(entry) {
+  const marks = entry.report_layout?.items;
+  if (!marks?.length || entry.original_text != null) return entry.text;
+  const lines = entry.text.split(/\r\n?|\n/);
+  for (const mark of marks) {
+    const line = lines[mark.line];
+    if (line == null) continue;
+    if (mark.kind === "section") lines[mark.line] = "#".repeat(mark.level) + " " + mark.label;
+    else lines[mark.line] = "**" + mark.label + "**\n\n" + line;
+  }
+  return lines.join("\n");
+}
+
+export function outlineOpen(kept, roomy) {
+  return typeof kept === "boolean" ? kept : !!roomy;
+}
+
+export function create(app, { input, after, paint: repaint }) {
+let box, toggle, autoButton, placeholder = "";
 let auto = null, autoAsked = false;  // the person's 알아서 다하기 settings, as the server last said
 let shownKey = "", asked = 0, poller = null, ticker = null, starting = false, followFor = null, drawnKey = "";
 let items = [], settings = null, pressing = false;
@@ -35,13 +56,9 @@ const ledgers = new Map();     // rid -> {count, sources} or a promise of them
 const slots = new Set();       // the one-line chips above report entries
 const clocks = [];             // [element, () => text] updated every second
 
-// given: the app; input: the composer's text box; paint: repaint the conversation view. Returns the switches;
-// the cards' box is placed after `after` (the answer in the making), so that it never stands between it and
+// The cards' box is placed after `after` (the answer in the making), so that it never stands between it and
 // the entries above.
-export function init(given, { input: field, after, paint }) {
-  app = given;
-  input = field;
-  repaint = paint;
+function init() {
   placeholder = input.getAttribute("placeholder") || "";
   // perfline.js: a diagnosis line with a setting asks for it to be opened.
   document.addEventListener("askdb:open-setting", (e) => openSetting(e.detail?.which));
@@ -97,7 +114,7 @@ const rurl = (rid, project) => `${base(project)}/${encodeURIComponent(rid)}`;
 const isReal = (cid) => !!cid && cid !== "new";
 
 // Whether the send button starts an investigation in the open conversation.
-export function on() {
+function on() {
   const { cid } = app.state;
   if (!cid || !app.state.id) return false;
   if (cid === "new") return app.tabs.cache("new").research === true;
@@ -144,7 +161,7 @@ function paintToggle() {
 
 // --- loading --------------------------------------------------------------------------------------
 
-export function paint() {
+function paint() {
   const { id, cid, view } = app.state;
   const key = `${id}|${cid}`;
   if (key !== shownKey) {
@@ -203,7 +220,7 @@ function upsert(view) {
 }
 
 // The send button with the switch on (ask.js submit): the typed question becomes an investigation.
-export async function start() {
+async function start() {
   const question = input.value.trim();
   if (!question || starting) return;
   const project = app.state.id, from = app.state.cid;
@@ -220,7 +237,10 @@ export async function start() {
       await app.api(`${base(project)}/mode`, "PUT", { chat: cid, on: true });
       delete tab.research;
     }
-    const data = await app.api(base(project), "POST", { chat: cid, question, autopilot: auto?.research === true });
+    const body = { chat: cid, question, autopilot: auto?.research === true };
+    const consume = await formats.apply(app, project, from, cid, body);
+    const data = await app.api(base(project), "POST", body);
+    consume();
     if (tab.draft?.trim() === question) tab.draft = "";
     if (app.state.cid === cid && input.value.trim() === question) input.value = "";
     upsert(data.research);
@@ -695,7 +715,7 @@ function sourceTable(sources, view, hit = null) {
   if (!sources.length) return h("p", { class: "help" }, "아직 모은 근거가 없습니다.");
   const names = new Map((view?.plan?.questions || []).map((q, i) => [q.id, `${i + 1}. ${q.text}`]));
   const rows = sources.map((s) => h("tr", { "data-source": s.id, class: s.id === hit ? "rs-hit" : null },
-    h("td", { class: "mono" }, s.id),
+    h("td", { class: "mono" }, s.id.replace(/^S(\d+)$/, "[$1]")),
     h("td", { class: "wrap", title: s.snippet || null }, s.title || "–"),
     h("td", { class: "wrap" }, s.locator || s.path || "",
       httpOnly(s.url) && h("button", { type: "button", class: "rs-link", title: s.url,
@@ -729,20 +749,43 @@ async function openSources(rid, hit = null) {
 
 // ask.js entryNode: an entry that is the report of an investigation gets its chip, an outline, its sources
 // behind the [S#] marks and its own actions. Returns the section.
-export function decorate(cid, entry, section) {
+
+
+function decorate(cid, entry, section) {
   const rid = entry?.research;
-  if (!rid) return section;
+  if (!rid && !entry.report_layout) return section;
   const answer = section.querySelector(":scope>.answer");
   const md = answer?.querySelector(":scope>.md");
   const slot = h("div", { class: "rs-slot", "data-research": rid });
-  slots.add(slot);
-  section.prepend(slot);
-  paintSlot(slot);
-  if (md) {
-    citations(md, rid);
-    const heads = [...md.querySelectorAll("h2, h3")];
-    if (heads.length > 1) answer.before(outline(heads, entry.id));
+  if (rid) {
+    slots.add(slot);
+    section.prepend(slot);
+    paintSlot(slot);
   }
+  if (md) {
+    const finish = () => {
+      if (rid) citations(md, rid);
+      const marks = entry.original_text == null ? entry.report_layout?.items || [] : [];
+      const heads = [...md.querySelectorAll(":scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")];
+      const captions = [...md.querySelectorAll(":scope > p")].filter((p) => /^(표|그림) \d+( · |$)/.test(p.textContent));
+      let head = 0, caption = 0;
+      for (const mark of marks) {
+        const node = mark.kind === "section" ? heads[head++] : captions[caption++];
+        if (!node) continue;
+        node.id = entry.id + "-" + mark.id;
+        if (mark.kind !== "section") node.classList.add("rs-caption");
+      }
+      if (heads.length || captions.length) answer.before(outline(heads, entry.id, captions));
+    };
+    // Very large reports arrive in blocks. Bind links once all their destination nodes exist.
+    if (md.hasAttribute("aria-busy")) {
+      const watcher = new MutationObserver(() => {
+        if (!md.hasAttribute("aria-busy")) { watcher.disconnect(); finish(); }
+      });
+      watcher.observe(md, { attributes: true, attributeFilter: ["aria-busy"] });
+    } else finish();
+  }
+  if (!rid) return section;
   const project = app.state.id;
   // Saves the report as a wiki note at once (wikisend.js); the button turns into 열기 only after the server replied.
   wikisend.init(app);
@@ -753,20 +796,20 @@ export function decorate(cid, entry, section) {
     { kind: "small", glyph: "ask", attrs: { "data-key": `${entry.id}-rs-follow` } });
   const sources = btn("출처", () => openSources(rid), { kind: "small", glyph: "doc",
     attrs: { "aria-haspopup": "dialog", "data-key": `${entry.id}-rs-sources` } });
-  const report = btn("보고서 내려받기 (.md)", () => downloadFrom(`${rurl(rid, project)}/report.md`, "report.md"),
-    { kind: "quiet small", glyph: "down", attrs: { "data-key": `${entry.id}-rs-md` } });
-  (answer || section.lastElementChild).after(h("div", { class: "row rs-report-acts" }, sources, wiki, wikiAgain, follow, report));
+  const url = `${rurl(rid, project)}/report.md`;
+  const files = ["md", "html", "docx"].map((format) => btn(format === "md" ? "보고서 내려받기 (.md)" : `.${format} 내려받기`,
+    () => downloadFrom(url + "?format=" + format, "report." + format), { kind: "quiet small", glyph: "down",
+      attrs: { "data-key": `${entry.id}-rs-${format}` } }));
+  (answer || section.lastElementChild).after(h("div", { class: "row rs-report-acts" }, sources, wiki, wikiAgain, follow, ...files));
   return section;
 }
 
 // The report's 목차: a block at the top of the report that scrolls with it, never over the text (bug 0.8.9: it was
 // sticky at the top of the conversation and covered what was read). Open on a roomy screen, closed on a phone or a
 // short window; once the person opens or closes one, that is remembered for the next reports.
-export function outlineOpen(kept, roomy) {
-  return typeof kept === "boolean" ? kept : !!roomy;
-}
 
-function outline(heads, key) {
+
+function outline(heads, key, captions = []) {
   const roomy = matchMedia("(min-width: 700px) and (min-height: 700px)").matches;
   const box = h("details", { open: outlineOpen(app.pref("rsOutline"), roomy) },
     summary(`목차 (${heads.length})`, { "data-key": `${key}-rs-toc` }));
@@ -779,27 +822,45 @@ function outline(heads, key) {
     head.scrollIntoView({ block: "start", behavior: still ? "auto" : "smooth" });
     head.focus({ preventScroll: true });  // the keys go on from the heading (PageDown reads on)
   };
-  box.append(h("ol", null, heads.map((head) => h("li", { class: head.tagName === "H3" ? "sub" : null },
-    h("button", { type: "button", onclick: () => go(head) }, head.textContent)))));
+  const list = (nodes) => h("ol", null, nodes.map((head) => h("li", { class: /^H[3-6]$/.test(head.tagName) ? "sub" : null },
+    h("button", { type: "button", onclick: () => go(head), "aria-controls": head.id || null }, head.textContent))));
+  box.append(list(heads));
+  for (const word of ["표", "그림"]) {
+    const items = captions.filter((cap) => cap.textContent.startsWith(word + " "));
+    if (items.length) box.append(h("strong", null, word + " 목차"), list(items));
+  }
+  box.addEventListener("keydown", (event) => {
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) || !event.target.matches("button")) return;
+    const buttons = [...box.querySelectorAll("button")];
+    const i = buttons.indexOf(event.target);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : i + (event.key === "ArrowUp" ? -1 : 1);
+    event.preventDefault();
+    buttons[Math.max(0, Math.min(buttons.length - 1, next))]?.focus();
+  });
   return h("nav", { class: "rs-outline", "aria-label": "목차" }, box);
 }
 
 // [S12] in the report's text: a button that opens the sources at that row. Text nodes only, never markup.
 function citations(md, rid) {
+  for (const cell of md.querySelectorAll("td:first-child")) {
+    if (/^S\d+$/.test(cell.textContent.trim())) cell.textContent = `[${cell.textContent.trim()}]`;
+  }
   const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT, {
-    acceptNode: (node) => (node.parentElement?.closest("pre, code, button, a") || !/\[S\d+\]/.test(node.data)
+    acceptNode: (node) => (node.parentElement?.closest("pre, code, button, a") || !/\[S\d+/.test(node.data)
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
   const found = [];
   while (walker.nextNode()) found.push(walker.currentNode);
   for (const node of found) {
     const parts = [];
+    node.data = node.data.replace(/\[S\d+(?:\s*,\s*S\d+)+\]/g, (group) =>
+      group.match(/S\d+/g).map((id) => `[${id}]`).join(""));
     let last = 0;
     for (const match of node.data.matchAll(/\[(S\d+)\]/g)) {
       if (match.index > last) parts.push(document.createTextNode(node.data.slice(last, match.index)));
       const id = match[1];
       parts.push(h("button", { type: "button", class: "rs-cite", "aria-label": `출처 ${id} 보기`,
-        onclick: () => openSources(rid, id) }, `[${id}]`));
+        onclick: () => openSources(rid, id) }, `[${id.slice(1)}]`));
       last = match.index + match[0].length;
     }
     if (last < node.data.length) parts.push(document.createTextNode(node.data.slice(last)));
@@ -868,6 +929,7 @@ async function openSettings() {
         ...(NULLABLE.has(name) ? { placeholder: "제한 없음" } : {}) }),
       help && h("p", { class: "help" }, help));
   };
+  const numbered = h("input", { type: "checkbox", name: "numbered", checked: current.numbered !== false });
   const confirm = h("input", { type: "checkbox", name: "confirm_plan", checked: current.confirm_plan !== false });
   const delegate = h("input", { type: "checkbox", name: "autopilot", "aria-describedby": "rs-set-auto-help", checked: auto?.research === true });
   const autoSave = h("input", { type: "checkbox", name: "auto_research", checked: !!sending?.auto_research });
@@ -880,6 +942,7 @@ async function openSettings() {
     title: "딥리서치 설정",
     body: h("div", { class: "stack" },
       h("label", { class: "check" }, confirm, "계획 확인 후 시작"),
+      h("label", { class: "check" }, numbered, "제목에 번호 붙이기"),
       h("div", { class: "field" }, h("label", { class: "check" }, delegate, "알아서 다하기 (전체 위임)"),
         h("p", { class: "help", id: "rs-set-auto-help" }, AUTO_HELP)),
       sending && h("label", { class: "check" }, autoSave, "딥리서치가 끝나면 위키에 자동 저장"),
@@ -894,7 +957,7 @@ async function openSettings() {
       field("실시간 웹 요청 한도", "web_requests", 0, asks, `비우면 제한 없음 · 조사 전체에서 (0–${num(asks)})`)),
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
-      const next = { ...current, confirm_plan: confirm.checked };
+      const next = { ...current, confirm_plan: confirm.checked, numbered: numbered.checked };
       for (const [name, [min, max]] of Object.entries(LIMITS)) {
         const element = dialog.form.querySelector(`input[name="${name}"]`);
         if (NULLABLE.has(name) && element.value.trim() === "") { element.removeAttribute("aria-invalid"); next[name] = null; continue; }
@@ -922,4 +985,8 @@ async function openSettings() {
       }
     }),
   });
+}
+
+const toggleButton = init();
+return { toggle: toggleButton, on, paint, start, decorate };
 }

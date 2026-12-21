@@ -463,6 +463,7 @@ function nodeItems(m, node, key) {
   }
   return [
     { label: "열기", icon: "chat", onSelect: () => app.openChat(id) },
+    app.canSplit?.() && { label: "옆에 열기", icon: "window", onSelect: () => app.beside(id) },
     { label: "새 창에서 열기", icon: "window", onSelect: () => app.openWindow(id) },
     "sep", rename,
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },

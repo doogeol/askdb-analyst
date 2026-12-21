@@ -32,7 +32,7 @@ def test_the_sheet_is_linked_once_before_the_page_wide_sheets():
 def test_the_composer_row_is_an_action_row():
     ask = read("ask.js")
     assert 'import * as fit from "./fit.js";' in ask
-    call = ask[ask.index("fit.actionRow(models.row"):]
+    call = ask[ask.index("fit.actionRow(modelBar.row"):]
     call = call[:call.index(");") + 2]
     for primary in ("[data-key=attach]", "[data-key=photo]", "[data-key=send]"):
         assert primary in call  # attach and 보내기 never fold

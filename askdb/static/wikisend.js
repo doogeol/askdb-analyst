@@ -38,6 +38,7 @@ export async function send(entry, url, options = {}) {
   inflight.add(entry.id);
   const body = {};
   if (options.folder) body.folder = options.folder;
+  if (options.template) body.writing_style = options.template;
   if (options.again) body.again = true;
   let made;
   try {
@@ -57,6 +58,7 @@ export async function send(entry, url, options = {}) {
     return made;
   }
   settled(entry, made);
+  if (made.style_notice) toast(made.style_notice);
   const cut = made.cut ? ` · 노트 크기 한도를 넘어 뒷부분 ${num(made.cut.left)}자는 넣지 않았습니다` : "";
   toast(`위키에 저장했습니다 · ${made.title}${cut}`, { action: open, ms: made.cut ? 12000 : 8000 });
   return made;
@@ -118,10 +120,14 @@ export function menuItems(entry, url, project) {
 async function chooseFolder(entry, url, project) {
   const base = app.base(project);
   const kind = entry.research ? "research" : "answer";
-  const [settings, wiki] = await Promise.all([
+  const [settings, wiki, writing] = await Promise.all([
     app.api(`${base}/wiki/send-settings`).catch(() => null),
     app.api(`${base}/wiki`).catch(() => null),
+    app.api(`${base}/writing`, "POST", {}).catch(() => null),
   ]);
+  const pick = h("select", { id: "ws-writing", "data-key": "ws-writing" },
+    h("option", { value: "" }, "답변 양식 유지"),
+    (writing?.templates || []).map((item) => h("option", { value: item.id }, item.name)));
   const remembered = settings?.folders?.[kind] || "";
   const paths = (wiki?.folders || []).filter((f) => !f.system).map((f) => f.path);
   for (const path of [remembered, settings?.folders?.answer, settings?.folders?.research]) {
@@ -133,11 +139,12 @@ async function chooseFolder(entry, url, project) {
   const dialog = openDialog({
     title: "위키에 보내기",
     body: h("div", { class: "field" }, h("label", { for: "ws-folder" }, "저장할 폴더"), select,
-      h("p", { class: "help" }, "고른 폴더를 다음에도 기억합니다.")),
+      h("label", { for: "ws-writing" }, "노트 양식"), pick,
+      h("p", { class: "help" }, "원문은 유지하고 제목 번호와 노트 기본 양식을 적용합니다.")),
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
       dialog.close();
-      await send(entry, url, { folder: select.value || undefined, again: stateOf(entry) === "saved" || undefined });
+      await send(entry, url, { template: pick.value || undefined, folder: select.value || undefined, again: stateOf(entry) === "saved" || undefined });
     }),
   });
 }

@@ -18,7 +18,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from . import agent, apps, autopilot, backends, chats, research, runq, web_wiki_chat, wiki, wiki_send
-from . import research_plan as rp
+from . import report_layout, research_plan as rp, writing_styles
 from .research import ResearchError
 
 _SEEN: dict = {}  # state.json path -> (mtime_ns, the few fields the side tree needs): a file is read again only when it changed
@@ -159,7 +159,10 @@ def routes(ctx) -> list:
                      "seconds": state.get("seconds", 0.0), "digest": research.digest(report), "sources": [],
                      **({"timing": {"line": f"시간 내역: {state['perf'].get('line') or ''}", "steps": [],
                                     "perf": state["perf"]}} if isinstance(state.get("perf"), dict) else {}),
-                     "research": store.id}
+                     "research": store.id, "report_layout": report_layout.view(report, state.get("numbered", True))}
+            if model := state.get("writing_style"):
+                entry.update(writing_styles.annotated(model, report))
+                entry["report_layout"] = report_layout.view(report, state.get("numbered", True))
             try:
                 hub.store.append(cid, entry)
             except chats.ChatError:  # a deleted or full chat: the report stays in the research folder
@@ -286,7 +289,12 @@ def routes(ctx) -> list:
         # 알아서 다하기: as the request says, else the person's setting (off unless turned on)
         auto = data["autopilot"] if type(data.get("autopilot")) is bool else autopilot.load()["research"]
         try:
+            model = writing_styles.resolve(project, node["id"], choice=data.get("writing_style"))
             made = research.new_store(project, node["id"], question, scope=node.get("scope"), autopilot=auto)
+            if writing_styles.instruction(model):
+                made.save_state({**made.state(), "writing_style": model})
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
         except ResearchError as exc:
             raise refused(exc) from None
         store.name_from_question(node["id"], question)
@@ -461,7 +469,12 @@ def routes(ctx) -> list:
         text = await ctx.blocking(store.report)
         if text is None:
             raise ctx.ApiError(404, "보고서가 아직 없습니다.", "not_found")
-        return ctx.attachment(text.encode("utf-8"), "text/markdown; charset=utf-8", f"딥리서치-{store.id}.md")
+        fmt = request.query_params.get("format", "md")
+        if fmt not in report_layout.MIME:
+            raise ctx.ApiError(400, "지원하지 않는 보고서 형식입니다.")
+        numbered = store.state().get("numbered", True)
+        payload = await ctx.blocking(report_layout.export, text, numbered, fmt)
+        return ctx.attachment(payload, report_layout.MIME[fmt], f"딥리서치-{store.id}.{fmt}")
 
     @ctx.api
     async def to_wiki(request):
@@ -484,7 +497,7 @@ def routes(ctx) -> list:
             return await web_wiki_chat.send_now(ctx, name, project, hub, store, state["chat"], entry, data,
                                                 report=text, sources=sources)
         alone = {"id": f"r{rid}", "question": state.get("question") or "", "research": rid,
-                 "wiki_sent": state.get("wiki_sent")}
+                 "wiki_sent": state.get("wiki_sent"), "report_layout": {"enabled": state.get("numbered", True)}}
 
         def remember(kept):
             fresh = made.state()
@@ -518,7 +531,7 @@ def routes(ctx) -> list:
     @ctx.api
     async def put_settings(request):
         data = await ctx.body(request)
-        changes = {k: data[k] for k in ("confirm_plan", "concurrency", "max_calls", "max_rounds", "web_pages",
+        changes = {k: data[k] for k in ("numbered", "confirm_plan", "concurrency", "max_calls", "max_rounds", "web_pages",
                                         "web_requests", "watch_seconds") if k in data}
         try:
             await ctx.blocking(research.save_settings, changes)

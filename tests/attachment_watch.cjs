@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const text = fs.readFileSync(process.argv[2], "utf8");
 const part = (a, b) => text.slice(text.indexOf(a), text.indexOf(b, text.indexOf(a)));
-const model = part("const EXTENSIONS =", "let app,") + part("let queue =", "export function init")
+const model = part("const EXTENSIONS =", "export const APP_DATA_WARN") + part("let queue =", "function init()")
   + part("const trayOf =", "function chipState(");
 
 async function exercise(problem) {

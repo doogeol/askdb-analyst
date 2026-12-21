@@ -150,6 +150,7 @@ def test_research_writing_calls_are_the_unit_and_sub_questions_are_not(shop, mon
 
     engine = research.Engine.__new__(research.Engine)
     engine.project, engine.store, engine.models, engine.prompts = shop, Store(), research.MODELS, []
+    engine.writing = None
     engine.language = research.document_language.Guard("질문", project=shop)
     engine.call = lambda: None
     engine.note_reply = lambda reply: None

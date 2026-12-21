@@ -158,7 +158,15 @@ function svgBlock(app, code, key) {
 const jsonOf = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
 // Drawn at its width by the chat's chart.js (window.drawChart), and again when that changes.
-const charts = new ResizeObserver((entries) => entries.forEach(({ target }) => drawAt(target)));
+// Drawing also changes the observed height. Commit once in the next frame, after layout delivery.
+const pendingCharts = new Set();
+const charts = new ResizeObserver((entries) => {
+  if (!pendingCharts.size) requestAnimationFrame(() => {
+    for (const box of pendingCharts) if (box.isConnected) drawAt(box);
+    pendingCharts.clear();
+  });
+  for (const { target } of entries) pendingCharts.add(target);
+});
 function drawAt(box) {
   const width = Math.round(box.clientWidth);
   if (!width || box.drawnAt === width) return;

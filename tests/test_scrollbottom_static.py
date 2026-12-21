@@ -258,7 +258,7 @@ def test_ask_lands_follows_and_offers_the_pill():
     assert 'const FRESH = "맨 아래로 (새 내용)";' in ask and "offerJump(FRESH)" in ask
     assert "tail.land({ key: shownCid, pending: !!app.state.scrollTo })" in ask
     assert "export function leave()" in ask and "tail.leave(shownCid)" in ask
-    enter = ask[ask.index("export function enter()"):]
+    enter = ask[ask.index("function enter()"):]
     enter = enter[:enter.index("\n}\n")]
     assert "land();" in enter and "stick();" not in enter
     # the research cards' box is watched too (it is not one of the boxes made in ask.js)
@@ -276,7 +276,7 @@ def test_ask_lands_follows_and_offers_the_pill():
 
 def test_research_no_longer_scrolls_the_window():
     research = static_files()["research.js"]
-    start = research[research.index("export async function start()"):]
+    start = research[research.index("async function start()"):]
     start = start[:start.index("\n}\n")]
     assert "scrollIntoView" not in start
     css = static_files()["research.css"]

@@ -621,7 +621,7 @@ function shape() {
 let watching = null;
 function reach() {
   const composer = held && app.state.mode === "desktop" && innerWidth < 1360
-    ? document.querySelector("#v-ask:not([hidden]) .composer") : null;
+    ? document.querySelector("#v-ask:not([hidden]) .dk-group[data-front] .composer, #v-ask:not([hidden]):not(:has(.dk-group)) .composer") : null;
   if (!composer) {
     panel.style.removeProperty("--sp-bottom");
     watching?.disconnect();

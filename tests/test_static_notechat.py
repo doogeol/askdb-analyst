@@ -142,7 +142,8 @@ def test_wiki_js_mounts_the_sidebar_once_and_leaves_room_for_it():
 
 def test_ask_js_draws_citations_and_offers_the_wiki_scope():
     ask = text("ask.js")
-    assert "export const entryView = (cid, entry, turn) => entryNode(cid, entry, turn, null);" in ask
+    assert "export function entryView(...args) { return any().entryView(...args); }" in ask
+    assert "const entryView = (cid, entry, turn) => entryNode(cid, entry, turn, null);" in ask
     assert "export const MODES = [" in ask
     assert "noteref.decorate(md, entry" in ask and 'import * as noteref from "./noteref.js";' in ask
     assert "위키 범위" in ask and "notescope.open(" in ask and 'import * as notescope from "./notescope.js";' in ask

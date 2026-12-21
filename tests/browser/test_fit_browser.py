@@ -200,6 +200,8 @@ def test_dark_and_light_fit_alike(page, server):
 SCREENS = {  # name -> (route, what is there once it is drawn)
     "대화": ("#/p/ask/{chat}", ".composer .mp-row [data-key=send]"),
     "대화 요소 모음": ("#/p/ask/{showcase}", ".composer .mp-row [data-key=send]"),
+    "달력": ("#/p/calendar", "#v-calendar .cal-grid"),
+    "포스트잇": ("#/p/stickies", "#v-stickies .sn-heading"),
     "위키 목록": ("#/p/wiki", "#v-wiki"),
     "위키 문서": ("#/p/wiki/%EC%9A%B4%EC%98%81/%EA%B0%9C%EC%9A%94.md", "#v-wiki table"),
     "대시보드": ("#/p/dash", "#v-dash"),

@@ -85,9 +85,9 @@
 .rs-outline details[open] summary .chev{rotate:0deg}
 .rs-outline ol{display:flex;flex-direction:column;margin:var(--sp-1) 0 0;padding:0;list-style:none}
 .rs-outline button:focus-visible{outline-offset:-2px}
-.rs-outline~.answer :is(h2,h3){scroll-margin-top:var(--sp-4)}
-.rs-outline~.answer :is(h2,h3):focus{outline:none}
-.rs-outline~.answer :is(h2,h3):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.rs-outline~.answer :is(h2,h3,h4,h5,h6,.rs-caption){scroll-margin-top:var(--sp-4)}
+.rs-outline~.answer :is(h2,h3,h4,h5,h6,.rs-caption):focus{outline:none}
+.rs-outline~.answer :is(h2,h3,h4,h5,h6,.rs-caption):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .rs-outline li.sub{padding-left:var(--sp-4)}
 .rs-outline button{width:100%;padding:2px var(--sp-1);border:0;border-radius:var(--r-1);background:none;color:var(--ink);font:var(--f-meta);text-align:left;cursor:pointer}
 .rs-outline button:hover{background:var(--bg-sunken)}
@@ -114,3 +114,9 @@
 .rs-watch-line{flex:2 1 16em;min-width:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
 .rs-watch-acts{flex-wrap:wrap}
 .rs-perf{min-width:0}
+.rs-caption{color:var(--ink2);font:var(--f-cap);scroll-margin-top:var(--sp-4)}
+
+.writing-pick{min-width:0;max-width:9rem;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.writing-used{flex-wrap:wrap;overflow-wrap:anywhere;margin-bottom:var(--sp-2)}
+.nc-composer .writing-pick{max-width:5rem}
+@media(max-width:700px){.writing-pick{max-width:5rem}.nc-composer .nc-row{flex-wrap:wrap}}

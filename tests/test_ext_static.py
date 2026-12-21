@@ -95,7 +95,7 @@ def test_the_composer_sends_the_picks_of_its_chat():
     send = ask[ask.index("async function submit("):ask.index("// Esc stops the question")]
     assert send.index("Object.assign(body, extButton.body(from))") < send.index("/chats/${cid}/ask`, \"POST\", body)")
     assert "extPending.watch(true)" in send
-    assert "models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton" in ask
+    assert "modelBar.row.prepend(clip, photo, extButton.node, kindButton, scopeButton" in ask
 
 
 def test_running_a_program_and_auto_calls_need_a_second_yes():

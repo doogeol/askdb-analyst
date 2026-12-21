@@ -199,6 +199,9 @@ def build(project: Project, store, cid: str, entry: dict, *, report: str | None 
     language = document_language.Guard(entry.get("question"), evidence, project=project, chat=cid)
     text = language.marked(text)
     title = _title(entry, text if kind == "research" else None)
+    if layout := entry.get("report_layout"):
+        from . import report_layout
+        text = report_layout.markdown(text, layout.get("enabled", True), "wiki")
     if kind == "research":
         text = _no_title(text)
         extra = sources_section(sources or [])
