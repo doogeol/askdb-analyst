@@ -76,6 +76,8 @@ NOT_WINDOWS = "Outlook 앱에서 읽기는 Windows의 클래식 Outlook에서만
 KEPT = " 이전에 읽은 메일은 그대로 둡니다"
 NOT_RUNNING = "Outlook이 실행 중이 아닙니다. 클래식 Outlook을 켠 뒤 다시 동기화하세요."
 NEW_OUTLOOK = "새 Outlook은 지원하지 않습니다. 클래식 Outlook을 켠 뒤 다시 동기화하세요."
+FILE_NOT_OPEN = "선택한 Outlook 데이터 파일이 열려 있지 않습니다. 클래식 Outlook에 그 파일을 연 뒤 다시 동기화하세요."
+NO_MAIL_FOLDERS = "선택한 Outlook 데이터 파일에서 읽을 메일 폴더를 찾지 못했습니다. 폴더 설정을 확인하세요."
 NO_COM = ("Outlook에 연결하지 못했습니다. Outlook 보안 확인 창에서 거부했거나, Outlook과 askdb의 실행 권한"
           "(관리자 권한 여부)이 다를 수 있습니다.")
 TIMEOUT = "Outlook이 {}초 동안 답하지 않아 멈췄습니다."
@@ -152,6 +154,7 @@ SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $mode = '__MODE__'
 $wantStore = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('__STORE__'))
+$wantFile = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('__FILE__'))
 $folderId = '__FOLDER__'
 $storeId = '__STOREID__'
 $markTicks = [long]__MARK__
@@ -298,19 +301,30 @@ try {
   exit 0
 }
 
+function MatchesFile($store) {
+  try {
+    $storePath = [string]$store.FilePath
+    if (-not $storePath) { return $false }
+    return [string]::Equals([IO.Path]::GetFullPath($storePath), $wantFile, [StringComparison]::OrdinalIgnoreCase)
+  } catch { return $false }
+}
+
 if ($mode -eq 'folders') {
   $stores = $mapi.Stores
   $storeCount = [int]$stores.Count
+  $matched = 0
   for ($s = 1; $s -le $storeCount; $s++) {
     $store = $null
     try { $store = $stores.Item($s) } catch { continue }
     $name = Text $store.DisplayName
     if ($wantStore -and $name -ne $wantStore) { continue }
+    if ($wantFile -and -not (MatchesFile $store)) { continue }
     $kind = -1
     try { $kind = [int]$store.ExchangeStoreType } catch { }
     if ($kind -eq 3) { continue }
     $root = $null
     try { $root = $store.GetRootFolder() } catch { continue }
+    $matched += 1
     $sid = Text $store.StoreID
     $roles = @{}
     foreach ($pair in @(__ROLES__)) {
@@ -319,12 +333,14 @@ if ($mode -eq 'folders') {
     Emit ([ordered]@{ t = 's'; id = $sid; name = $name; root = (Text $root.EntryID) })
     Tree $root '' 0 $sid $roles
   }
+  if ($wantFile -and $matched -ne 1) { Emit @{ t = 'e'; code = 'file_not_open' }; exit 0 }
   Emit ([ordered]@{ t = 'end'; folders = $state.folders; deep = $state.deep })
   exit 0
 }
 
 $folder = $null
 try { $folder = $mapi.GetFolderFromID($folderId, $storeId) } catch { Emit @{ t = 'e'; code = 'folder' }; exit 0 }
+if ($wantFile -and -not (MatchesFile $folder.Store)) { Emit @{ t = 'e'; code = 'file_not_open' }; exit 0 }
 
 if ($mode -eq 'ids') {
   $items = $folder.Items
@@ -394,7 +410,7 @@ Emit ([ordered]@{ t = 'end'; mark = $lastT; at = $lastN; more = $more; emitted =
 
 def script(mode: str, *, store_name: str | None = None, folder: str = "", store_id: str = "", mark: int = 0,
            at: int = 0, since: int = 0, data: bool = False, kinds=mailbox.DEFAULT_KINDS,
-           limits: Limits = Limits()) -> str:
+           limits: Limits = Limits(), file_path: str | None = None) -> str:
     """The script of one call with its values written in: -EncodedCommand takes no arguments. Ids
     must be hex; the store name goes in as base64, so no character of it can end a string."""
     if mode not in ("folders", "items", "ids"):
@@ -404,6 +420,7 @@ def script(mode: str, *, store_name: str | None = None, folder: str = "", store_
             raise ValueError("id")
     types = sorted({t for kind in (kinds or mailbox.DEFAULT_KINDS) for t in ITEM_TYPES.get(kind, ())}) or [0, 6]
     values = {"__MODE__": mode, "__STORE__": base64.b64encode((store_name or "").encode("utf-8")).decode("ascii"),
+              "__FILE__": base64.b64encode((file_path or "").encode("utf-8")).decode("ascii"),
               "__FOLDER__": folder, "__STOREID__": store_id, "__MARK__": int(mark), "__AT__": int(at),
               "__SINCE__": int(since), "__BATCH__": limits.batch, "__SCAN__": limits.scan, "__HARD__": limits.hard,
               "__BUDGET__": limits.budget, "__BODY__": limits.body, "__ATTACH__": limits.attachments,
@@ -567,6 +584,8 @@ def call(mode: str, run=None, limits: Limits = Limits(), data: bool = False, **v
         raise Unavailable(NOT_RUNNING)
     if found.error == "new_outlook":
         raise Unavailable(NEW_OUTLOOK)
+    if found.error == "file_not_open":
+        raise Unavailable(FILE_NOT_OPEN)
     if found.error in ("folder", "sort"):
         return found
     if found.error:
@@ -583,11 +602,13 @@ def kinds_of(entry: dict) -> tuple:
 
 
 def list_folders(store_name: str | None = None, run=None, limits: Limits = Limits(),
-                 kinds=mailbox.DEFAULT_KINDS) -> dict:
+                 kinds=mailbox.DEFAULT_KINDS, *, file_path: str | None = None) -> dict:
     """{"stores", "folders", "notes"}: every folder with its path, count, role (Outlook's default folder
     it is, if any), whether mail of `kinds` is in it ("mail"), whether it is below Deleted Items or
     Junk ("blocked"), and whether it is read by default ("default": Inbox and below, Sent Items)."""
-    found = call("folders", run, limits, store_name=store_name, kinds=kinds)
+    found = call("folders", run, limits, store_name=store_name, kinds=kinds, file_path=file_path)
+    if file_path and len(found.stores) != 1:
+        raise Unavailable(FILE_NOT_OPEN)
     by_id = {f["id"]: f for f in found.folders if f["id"]}
     roots = {s["root"]: s["name"] for s in found.stores}
     single = len(found.stores) == 1
@@ -606,7 +627,7 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
         path = "/".join(mailbox.clean_name(name, mailbox.MAX_NAME) for name in names) or "최상위"
         out.append({**record, "path": path, "top": not record["parent"], "mail": record["type"] in types,
                     "blocked": any(role in NEVER for role in roles),
-                    "default": (record["role"] == "sent" or "inbox" in roles) and record["type"] in types
+                    "default": (file_path is not None or record["role"] == "sent" or "inbox" in roles) and record["type"] in types
                     and not any(role in NEVER for role in roles)})
     notes = [CUT_FOLDERS.format(limits.folders, limits.depth)] if (found.end or {}).get("deep") else []
     return {"stores": found.stores, "folders": out, "notes": notes}
@@ -1019,7 +1040,7 @@ def sync(folder: Path, source: str, entry: dict, report=None, *, run=None, windo
         raise Refused(NOT_WINDOWS)
     clock = now or time.time
     kinds = kinds_of(entry)
-    rel = rel_of(entry.get("store"))
+    rel = source_rel(entry)
     store_path, summary_path = mailbox.store_paths(folder, source, rel)
     stamp = dt.datetime.fromtimestamp(clock()).isoformat(timespec="seconds")
     summary = {"file": rel, "path": rel, "state": "unchanged", "reason": None, "format": KIND,
@@ -1034,11 +1055,13 @@ def sync(folder: Path, source: str, entry: dict, report=None, *, run=None, windo
                 "summary": summary, "rel": rel}
 
     try:
-        listing = list_folders(entry.get("store"), run, limits, kinds)
+        listing = list_folders(entry.get("store"), run, limits, kinds, file_path=entry.get("outlook_file"))
     except Unavailable as exc:
         return kept(f"{exc}{KEPT}")
     folders, missing = chosen(listing, entry)
     notes = list(listing["notes"]) + ([MISSING.format(missing)] if missing else [])
+    if entry.get("outlook_file") and not folders:
+        return kept(f"{NO_MAIL_FOLDERS}{KEPT}", notes)
     try:
         store = open_store(store_path)
     except (OSError, duckdb.Error):
@@ -1087,7 +1110,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
                 done = con.execute("SELECT count(*) FROM items").fetchone()[0]
                 job.tell(number, len(folders), done, total, folder["path"])
                 found = call("items", run, limits, data, folder=folder["id"], store_id=folder["store"], mark=mark,
-                             at=at, since=since, kinds=kinds)
+                             at=at, since=since, kinds=kinds, file_path=entry.get("outlook_file"))
                 if found.error:
                     job.notes.append((NO_FOLDER if found.error == "folder" else NO_SORT).format(folder["path"]))
                     break
@@ -1112,7 +1135,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
             moment = clock()
             if checked and ((listed is not None and folder["count"] < listed)
                             or moment - checked >= limits.recheck_hours * 3600):
-                deletions(job, run, limits, folder, folder_id, moment)
+                deletions(job, run, limits, folder, folder_id, moment, file_path=entry.get("outlook_file"))
             elif not checked:  # the first full read: the next check of deletions a day later
                 store.commit(lambda: job.mark(folder, folder_id, checked=moment))
         job.tell(len(folders), len(folders), con.execute("SELECT count(*) FROM items").fetchone()[0], total, "", True)
@@ -1132,9 +1155,10 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
             "summary": summary, "rel": rel}
 
 
-def deletions(job: Run, run, limits: Limits, folder: dict, folder_id: int, moment: float) -> None:
+def deletions(job: Run, run, limits: Limits, folder: dict, folder_id: int, moment: float,
+              *, file_path: str | None = None) -> None:
     """List the folder's EntryIDs (no bodies) and remove what is no longer there."""
-    found = call("ids", run, limits, folder=folder["id"], store_id=folder["store"])
+    found = call("ids", run, limits, folder=folder["id"], store_id=folder["store"], file_path=file_path)
     if found.error or (found.end or {}).get("broken"):  # an incomplete list must not delete anything
         return
     present = set(found.ids)
@@ -1165,3 +1189,8 @@ def consented(entry: dict) -> bool:
 def rel_of(store: str | None) -> str:
     """Where the mail of a source is listed (and its store's key)."""
     return f"Outlook/{mailbox.clean_name(store, 60)}" if store else "Outlook/전체"
+
+
+def source_rel(entry: dict) -> str:
+    file_path = entry.get("outlook_file")
+    return rel_of(ntpath.basename(file_path) if file_path else entry.get("store"))

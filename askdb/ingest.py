@@ -1004,7 +1004,7 @@ class Loader:
         file, copied in the same way. Without consent or off Windows nothing is run and nothing kept."""
         from . import mailbox, outlook_live
 
-        rel = outlook_live.rel_of(entry.get("store"))
+        rel = outlook_live.source_rel(entry)
         if self.mailbox_dir is None:
             self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
             return

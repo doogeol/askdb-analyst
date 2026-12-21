@@ -5,7 +5,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, 
 import * as upload from "./upload.js";
 import { sourceDialog, openCatalog } from "./imgread.js";
 import { repointDialog } from "./data.js";
-import { OUTLOOK, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
+import { OUTLOOK, cleanTyped, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
 import * as jobs from "./jobs.js";
 import { attach as attachFold } from "./treefold.js";
@@ -1064,7 +1064,7 @@ function paintSources() {
   paintList();
 }
 
-const targetOf = (source) => (source.type === "outlook-live" ? `Outlook › ${source.store || "모든 저장소"}` : source.file ? `${source.path}${source.path.includes("\\") ? "\\" : "/"}${source.file}`
+const targetOf = (source) => (source.type === "outlook-live" ? `Outlook › ${source.outlook_file || source.store || "모든 저장소"}` : source.file ? `${source.path}${source.path.includes("\\") ? "\\" : "/"}${source.file}`
   : source.path || source.url || "");
 const isMailbox = (source) => source.type === "folder" && !!source.file;
 
@@ -1768,9 +1768,12 @@ const OUTLOOK_PERIODS = [[3, "최근 3개월"], [6, "최근 6개월"], [12, "최
 
 // The controls of the settings. `ask()`: the body of POST /sources/outlook-live/folders (asking runs
 // the read-only script once). `entry`: the source's settings when it exists. Returns { element, load, values }.
-function outlookOptions(ask, entry = {}) {
+function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) {
+  const scopeHelp = () => fromFile()
+    ? "고르지 않으면 이 파일에서 읽을 수 있는 모든 메일 폴더를 동기화합니다."
+    : "고르지 않으면 받은 편지함(하위 폴더 포함)과 보낸 편지함을 읽습니다.";
   const tree = h("div", { class: "stack", "data-key": "outlook-folders", "aria-live": "polite" },
-    h("p", { class: "help" }, "고르지 않으면 받은 편지함(하위 폴더 포함)과 보낸 편지함을 읽습니다."));
+    h("p", { class: "help" }, scopeHelp()));
   const period = h("select", { id: "outlook-period", "data-key": "outlook-period" },
     OUTLOOK_PERIODS.map(([months, words]) => h("option", { value: String(months) }, words)),
     h("option", { value: "since" }, "이 날짜부터"));
@@ -1784,11 +1787,19 @@ function outlookOptions(ask, entry = {}) {
   period.addEventListener("change", () => { since.hidden = period.value !== "since"; });
   const attach = h("input", { type: "checkbox", "data-key": "outlook-attachments" });
   attach.checked = entry.attachments === true;
-  let rows = null, touched = false;
+  let rows = null, touched = false, turn = 0;
+  const reset = () => {
+    turn += 1;
+    rows = null;
+    touched = false;
+    fill(tree, h("p", { class: "help" }, scopeHelp()));
+  };
   const load = async () => {
+    const mine = ++turn;
     fill(tree, h("p", { class: "help" }, "Outlook에서 폴더 목록을 받는 중입니다. Outlook 보안 확인 창이 뜨면 답하세요."));
     try {
       const found = await app.api(`${app.base()}/sources/outlook-live/folders`, "POST", ask());
+      if (mine !== turn) return;
       touched = false;
       rows = found.folders.filter((f) => !f.top).map((f) => {
         const box = h("input", { type: "checkbox", "data-key": "outlook-folder", "data-id": f.id, disabled: !f.mail || f.blocked });
@@ -1799,9 +1810,10 @@ function outlookOptions(ask, entry = {}) {
           h("span", { class: "muted num" }, `${num(f.count)}통`), f.blocked ? h("span", { class: "chip" }, "읽지 않음") : null) };
       });
       fill(tree, h("fieldset", { class: "mail-folders" }, h("legend", null, "읽을 폴더"), rows.map((row) => row.label)),
-        h("p", { class: "help" }, "처음에는 받은 편지함(하위 폴더 포함)과 보낸 편지함이 골라져 있습니다. 지운 편지함과 정크 메일은 읽지 않습니다."),
+        h("p", { class: "help" }, `${scopeHelp()} 지운 편지함과 정크 메일은 읽지 않습니다.`),
         (found.notes || []).map((note) => h("p", { class: "small muted" }, note)));
     } catch (error) {
+      if (mine !== turn) return;
       rows = null;
       fill(tree, callout("warn", h("p", { class: "message" }, error.message || String(error))));
     }
@@ -1824,10 +1836,11 @@ function outlookOptions(ask, entry = {}) {
       h("p", { class: "help" }, "받은 날짜가 이 기간 안인 메일만 읽습니다.")),
     h("label", { class: "check" }, attach, h("span", null, "첨부 내용도 읽기 (PDF·한글·Word·PowerPoint·텍스트, 한 개 10MB까지)")),
     h("p", { class: "help" }, "끄면 첨부는 이름과 크기만 적습니다. 켜면 첨부를 Outlook에서 받아 이 컴퓨터에서 글자만 뽑습니다."));
-  return { element, load, values };
+  return { element, load, values, reset };
 }
 
-const outlookWords = (source) => [Array.isArray(source.folders) ? `폴더 ${num(source.folders.length)}개` : "받은 편지함·보낸 편지함",
+const outlookWords = (source) => [Array.isArray(source.folders) ? `폴더 ${num(source.folders.length)}개`
+  : source.outlook_file ? "이 파일의 메일 폴더" : "받은 편지함·보낸 편지함",
   source.since ? `${source.since}부터` : `최근 ${num(source.months || 12)}개월`, source.attachments === true && "첨부 내용 포함"]
   .filter(Boolean).join(" · ");
 
@@ -1970,12 +1983,26 @@ export function openAdd() {
   folder.addEventListener("change", () => { checkMailbox(); });
   folder.addEventListener("blur", () => { checkMailbox(); });
   // Outlook 앱에서 읽기 (experimental): 추가 waits for the consent box.
+  let outlookFile = "";
+  const outlookFileLabel = h("p", { class: "help", hidden: true, "data-key": "add-outlook-file" });
+  const viaOutlook = btn("Outlook을 켠 채 동기화", () => step("outlook-live", cleanTyped(folder.value)), {
+    kind: "small", glyph: "mail", attrs: { "data-key": "add-outlook-for-file", hidden: true },
+  });
+  const showOutlookChoice = () => {
+    viaOutlook.hidden = osInfo().kind !== "windows" || !/\.(pst|ost)$/i.test(cleanTyped(folder.value));
+  };
+  folder.addEventListener("input", showOutlookChoice);
+  folder.addEventListener("change", showOutlookChoice);
   const outlookStore = text({ placeholder: "비워 두면 모든 저장소" });
+  const storeField = field("add-outlook-store", "Outlook 저장소 이름 (선택)", outlookStore,
+    "Outlook 왼쪽 폴더 목록 맨 위의 이름(메일 주소나 데이터 파일 이름)입니다.");
   const outlookSure = checkbox();
   outlookSure.checked = false;
   outlookSure.setAttribute("data-key", "add-outlook-consent");
   outlookSure.addEventListener("change", () => { gate(); outlookAsk.disabled = !outlookSure.checked; });
-  const outlook = outlookOptions(() => ({ consent: true, store: outlookStore.value.trim() }));
+  const outlookTarget = () => outlookFile ? { outlook_file: outlookFile } : { store: outlookStore.value.trim() };
+  const outlook = outlookOptions(() => ({ consent: true, ...outlookTarget() }), {}, () => !!outlookFile);
+  outlookStore.addEventListener("input", outlook.reset);
   const outlookAsk = btn("Outlook에서 폴더 불러오기", () => outlook.load(), { kind: "small", attrs: { "data-key": "add-outlook-folders" } });
   outlookAsk.disabled = true;
   const panels = {
@@ -1985,13 +2012,13 @@ export function openAdd() {
         h("p", null, "Outlook에 연결해 고른 폴더의 메일 본문과 보낸·받는 사람, 날짜, 첨부 이름을 읽습니다(첨부 내용은 켰을 때만). 아무것도 보내거나 지우거나 바꾸지 않고, 지운 편지함과 정크 메일은 읽지 않습니다."),
         h("p", null, "읽는 동안 Outlook 보안 확인 창이 뜰 수 있습니다. 허용해야 읽습니다. 처음에는 오래 걸리고, Outlook이 느려지지 않게 조금씩 나눠 읽습니다. 다음부터는 바뀐 메일만 읽습니다.")],
         { head: "Outlook 앱에서 읽기 (실험적)" }),
-      field("add-outlook-store", "Outlook 저장소 이름 (선택)", outlookStore, "Outlook 왼쪽 폴더 목록 맨 위의 이름(메일 주소나 데이터 파일 이름)입니다."),
+      storeField, outlookFileLabel,
       h("label", { class: "check" }, outlookSure, h("span", null, "위 내용을 확인했고 Outlook에서 메일을 읽는 데 동의합니다")),
       h("div", null, outlookAsk), outlook.element),
     folder: h("div", { class: "stack", "data-type-panel": "folder" }, pathField({ input: folder, key: "add-folder", kind: "either",
-      label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, title: "읽을 폴더 선택",
+      label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, inApp: true,
       help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. Outlook 메일은 .pst/.ost 파일을 고릅니다(복사하지 않고 그 자리에서 읽음)." }).node,
-    mailboxNote),
+    viaOutlook, mailboxNote),
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
       field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
@@ -2046,7 +2073,7 @@ export function openAdd() {
     h("b", { class: "kindname" }));
   const form = h("div", { class: "stack", hidden: true }, kindHead, panels.folder, panels.github, panels.site, panels.files,
     panels["outlook-live"], nameField, categoryRow, nameRow, filterBox);
-  const step = (value) => {
+  const step = (value, file = "") => {
     const picking = value === null;
     kindList.hidden = !picking;
     form.hidden = picking;
@@ -2055,6 +2082,15 @@ export function openAdd() {
     if (picking) {
       kindList.querySelector(`[data-key=add-kind-${kind}]`)?.focus();
       return;
+    }
+    if (value === "outlook-live") {
+      outlookFile = file;
+      storeField.hidden = !!file;
+      outlookFileLabel.hidden = !file;
+      outlookFileLabel.textContent = file ? `클래식 Outlook에서 이 파일을 연 상태로 두세요. 선택한 파일만 읽습니다. ${file}` : "";
+      outlookSure.checked = false;
+      outlookAsk.disabled = true;
+      outlook.reset();
     }
     choose(value);
     gate();
@@ -2089,7 +2125,7 @@ export function openAdd() {
     if (kind === "outlook-live") {
       if (!outlookSure.checked) return wrong(outlookSure, "Outlook 앱에서 읽기의 안내를 확인하고 동의하세요.");
       try {
-        Object.assign(body, { store: outlookStore.value.trim(), consent: true }, outlook.values());
+        Object.assign(body, outlookTarget(), { consent: true }, outlook.values());
       } catch (error) {
         return error.control ? wrong(error.control, error.message) : dialog.setError(error);
       }

@@ -352,11 +352,12 @@ OUTLOOK_LIVE = "outlook-live"
 
 
 def add_outlook_live(project: Project, store: str | None = None, name: str | None = None, consent: bool = False,
-                     windows: bool | None = None, options: dict | None = None) -> dict:
+                     windows: bool | None = None, options: dict | None = None, *, file_path: str | None = None) -> dict:
     """Register mail read through the running classic Outlook (outlook_live.py; experimental). Refused
     without `consent` (the time of it is recorded on the source) and off Windows. `store`: the
     display name of one Outlook store (data file or mailbox), or None for every store. `options`:
-    folders, months or since, attachments (outlook_live.settings)."""
+    folders, months or since, attachments (outlook_live.settings). A path selects one open PST or OST
+    by its file name and directory, regardless of its Outlook display name."""
     from . import outlook_live
 
     try:
@@ -371,15 +372,25 @@ def add_outlook_live(project: Project, store: str | None = None, name: str | Non
     config = project.load()
     if name is not None and slug(name) == "wiki":
         raise SystemExit("wiki 는 위키가 쓰는 이름입니다. 다른 이름을 지정하세요 (--name).")
-    if any(s.get("type") == OUTLOOK_LIVE and (s.get("store") or None) == store for s in config["sources"]):
+    def same_store(source: dict) -> bool:
+        existing = source.get("outlook_file")
+        if file_path:
+            return bool(existing) and osdep.path_key(existing, "windows") == osdep.path_key(file_path, "windows")
+        return not existing and (source.get("store") or None) == store
+
+    if any(s.get("type") == OUTLOOK_LIVE and same_store(s) for s in config["sources"]):
         raise SystemExit("같은 Outlook 저장소를 읽는 자료가 이미 있습니다.")
     used = {"wiki", *(s["name"] for s in config["sources"])}
-    base = slug(name or (f"outlook_{store}" if store else "outlook"))
+    label = Path(file_path).stem if file_path else store
+    base = slug(name or (f"outlook_{label}" if label else "outlook"))
     candidate, n = base, 2
     while candidate in used:
         candidate, n = f"{base}_{n}", n + 1
-    entry = outlook_live.apply({"name": candidate, "type": OUTLOOK_LIVE, **({"store": store} if store else {}),
-                                "consent": True, "consent_at": _now()}, values)
+    entry = outlook_live.apply({"name": candidate, "type": OUTLOOK_LIVE, "consent": True, "consent_at": _now()}, values)
+    if file_path:
+        entry["outlook_file"] = file_path
+    elif store:
+        entry["store"] = store
     config["sources"].append(entry)
     project.save(config)
     return entry

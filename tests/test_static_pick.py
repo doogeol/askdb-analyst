@@ -32,6 +32,7 @@ NOT_A_LOCAL_PATH = {
     ("agentjobs.js", "`${p}-chat`"): "the name of askdb's own chat folder a scheduled job writes into",
     ("agentjobs.js", "`${p}-folder`"): "the wiki folder a scheduled job writes into (the wiki's own tree)",
     ("picker.js", "`${id}-name`"): "the file name inside askdb's own browser (the folder is chosen above it)",
+    ("picker.js", "`${id}-location`"): "navigates inside the open picker, which already contains the selection controls",
     ("dashobj.js", 'id: "op-new-title"'): "the name of a new dashboard (its folder is a dashboard folder, not the disk's)",
     ("dashobj.js", 'id: "op-name"'): "a card's name",
     ("extensions.js", '"data-key": key, value'): "one argument, variable name or header name of an external tool server",

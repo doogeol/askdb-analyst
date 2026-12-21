@@ -318,6 +318,37 @@ def test_folder_listing_and_the_default_choice_by_outlook_roles():
     assert not by_name["일정"]["mail"]
 
 
+def test_a_path_bound_source_reads_only_its_open_archive(tmp_path):
+    outlook = Outlook()
+    path = r"C:\Users\name\Outlook\보관 파일.pst"
+    entry = {**ENTRY, "outlook_file": path}
+    outlook.add(NAMED_TRASH, 0x901, "보관 폴더 메일", 1)
+    calls = []
+
+    def read(argv, timeout, limit):
+        script = base64.b64decode(argv[7]).decode("utf-16-le")
+        encoded = base64.b64encode(path.encode()).decode()
+        assert f"FromBase64String('{encoded}')" in script
+        assert "$store.FilePath" in script
+        assert "OrdinalIgnoreCase" in script
+        assert "MatchesFile $folder.Store" in script
+        calls.append(Outlook.values(argv))
+        return outlook(argv, timeout, limit)
+
+    result = sync(tmp_path, read, entry)
+    assert result["summary"]["mails"] == 1
+    assert result["rel"] == "Outlook/보관 파일.pst"
+    assert NAMED_TRASH in {call["folder"] for call in calls}
+    assert not {DELETED, OLD_TRASH, JUNK, CALENDAR} & {call["folder"] for call in calls}
+
+    def closed(*_):
+        return b'{"t":"e","code":"file_not_open"}\n'
+
+    result = sync(tmp_path, closed, entry)
+    assert result["load"] and result["summary"]["mails"] == 1
+    assert OL.FILE_NOT_OPEN in result["summary"]["reason"]
+
+
 def test_chosen_folders_never_take_deleted_or_junk():
     listing = OL.list_folders(None, Outlook())
     picked, missing = OL.chosen(listing, {"folders": [INBOX, DELETED, OLD_TRASH, JUNK, NAMED_TRASH, "ABCD"]})
@@ -649,6 +680,30 @@ def test_the_api(tmp_path, monkeypatch):
         outlook.down = True
         closed = post(c, "/api/projects/p/sources/outlook-live/folders", {"name": entry["name"]})
         assert closed.status_code == 409 and "실행 중이 아닙니다" in closed.json()["error"]
+
+
+def test_archive_path_is_saved_and_used_by_the_outlook_api(tmp_path, monkeypatch):
+    from test_web import client, post
+
+    path = tmp_path / "보관.pst"
+    path.write_bytes(b"")
+    monkeypatch.setattr(OL, "on_windows", lambda: True)
+    outlook = Outlook()
+    monkeypatch.setattr(OL, "run_process", outlook)
+    with client(tmp_path / "ws") as c:
+        assert post(c, "/api/projects", {"name": "p"}).status_code == 201
+        sources_url = "/api/projects/p/sources"
+        request = {"type": "outlook-live", "consent": True, "outlook_file": str(path)}
+        invalid = post(c, sources_url, {**request, "outlook_file": str(tmp_path)})
+        assert invalid.status_code == 400
+        saved = post(c, sources_url, request)
+        assert saved.status_code == 201
+        entry = saved.json()["source"]
+        assert entry["outlook_file"] == str(path.resolve()) and "store" not in entry
+        listed = post(c, sources_url + "/outlook-live/folders", {"name": entry["name"]})
+        assert listed.status_code == 200
+        assert {f["id"] for f in listed.json()["folders"] if f["selected"]} == {INBOX, SENT, PROJECT_SUB, NAMED_TRASH}
+        assert post(c, sources_url, request).status_code == 400
 
 
 # --- the add dialog -------------------------------------------------------------------------------

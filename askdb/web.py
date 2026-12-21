@@ -1769,7 +1769,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 from . import mailbox, outlook_live
 
                 item["mailbox"] = mailbox.summary_of(mailbox.store_paths(
-                    project.root / mailbox.STORE_DIR, source["name"], outlook_live.rel_of(source.get("store")))[1])
+                    project.root / mailbox.STORE_DIR, source["name"], outlook_live.source_rel(source))[1])
             elif sources.git_root(project, source) is not None:
                 item["git"] = True
             listed.append(item)

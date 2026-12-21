@@ -223,7 +223,7 @@ def routes(ctx) -> list:
         return {"source": entry}, 201
 
     async def add_outlook_live(project, hub, data):
-        from . import outlook_live
+        from . import outlook_live, web_outlook
 
         name = ctx.string(data, "name", 64, optional=True).strip() or None
         store = ctx.string(data, "store", 200, optional=True).strip() or None
@@ -231,6 +231,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, outlook_live.NO_CONSENT, "agree")
         if not outlook_live.on_windows():
             raise ctx.ApiError(400, outlook_live.NOT_WINDOWS, "not_windows")
+        file_path = await ctx.blocking(web_outlook.file_target, ctx, data)
         cid = data.get("category")
         if not (cid is None or isinstance(cid, str)):
             raise ctx.ApiError(400, "category: 분류 id 또는 null 이어야 합니다.")
@@ -239,7 +240,7 @@ def routes(ctx) -> list:
             if cid is not None:
                 await ctx.blocking(category_of, project, cid)
             options = {key: data[key] for key in ("folders", "months", "since", "attachments") if key in data}
-            entry = await ctx.blocking(sources.add_outlook_live, project, store, name, True, None, options)
+            entry = await ctx.blocking(sources.add_outlook_live, project, store, name, True, None, options, file_path=file_path)
             await ctx.blocking(categories.assign, project, entry["name"], cid)
         return {"source": entry}, 201
 

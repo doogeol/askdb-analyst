@@ -191,6 +191,14 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
   return new Promise((resolve) => {
     const dialog = h("dialog", { class: "pick-dlg", "aria-labelledby": `${id}-title` });
     const crumbs = h("nav", { class: "dl-crumbs", "aria-label": "폴더 위치" });
+    const location = h("input", { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": "이동할 폴더",
+      "data-key": `${id}-location` });
+    const goTyped = () => go(cleanTyped(location.value) || null, false);
+    location.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      goTyped();
+    });
     const list = h("div", { class: "dl-list", role: "listbox", tabindex: "0", "aria-label": wantFiles ? "폴더와 파일" : "폴더",
       "aria-multiselectable": kind === "files" ? "true" : null });
     const notes = h("div", { class: "dl-b-notes", role: "status" });
@@ -216,6 +224,7 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
         const got = await request(PICK_LIST, "POST", { path, files: wantFiles, filters: filters || undefined });
         if (mine !== turn) return;
         view = got;
+        location.value = got.display || got.path || "";
         items = got.path == null
           ? (got.roots || []).map((root) => ({ label: root.label || root.path, path: root.path, dir: true, enter: true, root: true }))
           : [...(got.dirs || []).map((dir) => ({ label: dir.name, path: joined(got.path, dir.name), dir: true, enter: dir.enter !== false })),
@@ -254,6 +263,7 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
       const here = view?.path;
       fill(crumbs,
         btn("위치 목록", () => go(null), { kind: "small quiet", attrs: { "data-key": `${id}-roots`, "aria-current": here == null ? "location" : null } }),
+        here != null && btn("상위 폴더", () => go(view.parent ?? null), { kind: "small quiet" }),
         here != null && crumbsOf(here).map((part, index, all) => [h("span", { "aria-hidden": "true" }, "›"),
           btn(part.label, () => go(part.path), { kind: "small quiet", attrs: { "data-key": `${id}-c-${index}`, lang: "en", translate: "no",
             "aria-current": index === all.length - 1 ? "location" : null } })]));
@@ -299,6 +309,7 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
     h("div", { class: "pick-dlg-body" },
       line && callout("info", h("p", null, line)),
       h("div", { class: "dl-browser", role: "group", "aria-label": "askdb 안에서 고르기" }, crumbs, list, notes,
+        h("div", { class: "row" }, h("div", { class: "grow" }, location), btn("경로로 이동", goTyped, { kind: "small" })),
         fileName && h("div", { class: "field" }, h("label", { for: `${id}-name` }, "파일 이름"), fileName))),
     h("div", { class: "pick-dlg-foot" }, btn("취소", () => finish(null), { attrs: { "data-key": `${id}-close` } }), choose));
     document.body.append(dialog);
@@ -315,11 +326,16 @@ const PICK_LABEL = { folder: "폴더 선택…", file: "파일 선택…", files
 // The 선택… buttons for a path box: "either" gives both. `onPick(path)` gets the first chosen path (display form);
 // `initial()` names where the window opens. Each button's data-key is `${key}-pick` (`${key}-pick-file` for the
 // second of "either").
-export function pickButtons({ kind = "folder", key, title = "", filters = null, initial = () => "", onPick = () => {} } = {}) {
+export function pickButtons({ kind = "folder", key, title = "", filters = null, initial = () => "", onPick = () => {}, inApp = false } = {}) {
   const kinds = kind === "either" ? ["folder", "file"] : [kind];
   return kinds.map((each, index) => {
     const button = btn(PICK_LABEL[each], async () => {
-      const got = await pickPath({ kind: each, title, filters: each === "folder" ? null : filters, initial: initial(), anchor: button });
+      const path = initial();
+      const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+      const start = inApp && slash >= 0 && /\.(pst|ost)$/i.test(path) ? path.slice(0, slash + 1) : path;
+      const options = { kind: each, title: inApp ? PICK_LABEL[each].slice(0, -1) : title,
+        filters: each === "folder" ? null : filters, initial: start, anchor: button };
+      const got = await (inApp ? browseDialog(options) : pickPath(options));
       if (got?.length) onPick(each === "files" ? got : got[0], got);
     }, { kind: "small", glyph: each === "folder" ? "folder-open" : "doc",
       attrs: { "data-key": index ? `${key}-pick-file` : `${key}-pick` } });
@@ -338,7 +354,7 @@ export const cleanTyped = (text) => {
 // keystroke, each check touches the disk). `input` lets a screen keep the box it already has (its id becomes
 // `key`). kind: "folder" | "file" | "either"; `purpose`, `project` go with the check; `check: false` skips it.
 export function pathField({ kind = "folder", key, label = "", value = "", input = null, help = "", placeholder = "", filters = null,
-  purpose = null, project = null, title = "", check = true, onChange = () => {}, onEnter = null } = {}) {
+  purpose = null, project = null, title = "", check = true, onChange = () => {}, onEnter = null, inApp = false } = {}) {
   seq += 1;
   const id = key || `pf-${seq}`;
   const box = input || h("input", { type: "text", value, autocomplete: "off", spellcheck: "false", placeholder: placeholder || null, "data-key": id });
@@ -354,7 +370,7 @@ export function pathField({ kind = "folder", key, label = "", value = "", input 
     box.dispatchEvent(new Event("input", { bubbles: true }));
     box.dispatchEvent(new Event("change", { bubbles: true }));
   };
-  const buttons = pickButtons({ kind, key: id, title: title || label, filters, initial: () => box.value.trim(),
+  const buttons = pickButtons({ kind, key: id, title: title || label, filters, initial: () => cleanTyped(box.value), inApp,
     onPick: (path) => { set(path); verify(true); } });
 
   function paint() {
