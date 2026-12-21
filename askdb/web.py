@@ -1760,7 +1760,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     def described_sources(project: Project) -> list[dict]:
         """The sources of `project.yaml` with their category, a bundle's size, and whether git
         can compare in them."""
+        from . import mail_view
+
         cats = categories.load(project)
+        indexed = mail_view.overview(project)
         listed = []
         for source in project.load()["sources"]:
             item = {**source, "category": cats.sources.get(source["name"])}
@@ -1779,6 +1782,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                     project.root / mailbox.STORE_DIR, source["name"], outlook_live.source_rel(source))[1])
             elif sources.git_root(project, source) is not None:
                 item["git"] = True
+            name = source["name"]
+            if source.get("file") or source.get("type") == sources.OUTLOOK_LIVE or name in (indexed or {}):
+                item["mail_index"] = indexed.get(name, {"indexed": 0, "skipped": 0, "separate": 0}) if indexed is not None else None
             listed.append(item)
         return listed
 

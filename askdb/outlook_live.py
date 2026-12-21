@@ -1187,7 +1187,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
     stamp = dt.datetime.fromtimestamp(clock()).isoformat(timespec="seconds")
     mails, size = con.execute("SELECT count(*) FILTER (WHERE NOT failed), coalesce(sum(bytes), 0) FROM items").fetchone()
     store.commit(lambda: store.set(complete=reason is None, notes=notes))
-    summary.update(folders=len(folders), mails=mails, bytes=int(size), generation=store.meta.get("generation"),
+    summary.update(folders=len(folders), candidate_items=total, mails=mails, bytes=int(size), generation=store.meta.get("generation"),
                    **{k: job.counts[k] for k in ("new", "modified", "deleted", "corrupt")})
     if reason:
         return kept(reason, mailbox.notes_of(store))

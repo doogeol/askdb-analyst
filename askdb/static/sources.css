@@ -243,3 +243,7 @@ button.cat-more:hover{background:var(--bg-press)}
 .mail-folder.depth-3 { padding-left: 3rem; }
 .mail-folder.depth-4, .mail-folder.depth-5 { padding-left: 4rem; }
 .mail-detail summary { cursor: pointer; }
+.mail-import-status { align-items: center; margin-top: var(--sp-2); }
+.mail-import-list { margin: 0; padding: 0; list-style: none; }
+.mail-import-list li { border-top: 1px solid var(--line); }
+.mail-import-list .btn { justify-content: flex-start; min-width: 0; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }

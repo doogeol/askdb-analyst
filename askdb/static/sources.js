@@ -1093,6 +1093,78 @@ const targetOf = (source) => (source.type === "outlook-live" ? `Outlook › ${so
   : source.path || source.url || "");
 const isMailbox = (source) => source.type === "folder" && !!source.file;
 
+function registerSkippedArchive(source, relative) {
+  const parts = relative.split(/[\\/]/);
+  if (!source.path || !parts.every((part) => part && part !== "." && part !== ".." && !part.includes(":"))) return;
+  const sep = osInfo().sep;
+  const target = [source.path.replace(/[\\/]+$/, ""), ...parts].join(sep);
+  openAdd({ presetPath: target });
+}
+
+function mailImportLine(source) {
+  if (!Object.hasOwn(source, "mail_index")) return null;
+  const index = source.mail_index;
+  const indexed = index ? `검색 데이터 ${num(index.indexed)}통` : "검색 데이터 확인 필요";
+  return h("div", { class: "row mail-import-status", "data-key": `mail-index-${source.name}` },
+    h("strong", { class: "num" }, indexed),
+    index?.separate > 0 && h("span", { class: "chip warn" }, `별도로 추가할 PST·OST ${num(index.separate)}개`),
+    btn("적재 결과 보기", () => openMailImport(source), { kind: "small", attrs: { "data-key": `mail-import-${source.name}` } }));
+}
+
+function openMailImport(source) {
+  const base = app.base(), project = app.state.id;
+  const url = `${base}/sources/${encodeURIComponent(source.name)}/mail-import`;
+  const body = h("div", { class: "stack", "aria-live": "polite" });
+  const dialog = openDialog({ title: `${labelOf(source)} · 메일 적재 결과`, body, wide: true });
+  const store = source.mailbox;
+  const metadata = () => [
+    Number.isInteger(store?.mails) && h("p", { class: "small" }, `읽기 기록 ${num(store.mails)}통`),
+    Number.isInteger(store?.candidate_items) && h("p", { class: "small" },
+      `선택 폴더에 있는 Outlook 항목 ${num(store.candidate_items)}개 · 기간 적용 전`),
+    store?.checked_at && h("p", { class: "small muted" }, `마지막 시도 ${when(store.checked_at)}`),
+    store?.reason && callout("info", [h("p", null, store.reason), detailBox(store.detail, "mail-import-detail")]),
+    isMailbox(source) && h("p", { class: "small muted" }, `읽는 범위 ${scopeWords(source.mail_scope || store?.scope) || "파일 전체"}`),
+    source.type === "outlook-live" && h("p", { class: "small muted" }, `읽는 범위 ${outlookWords(source)}`),
+  ];
+
+  async function load(page = 1) {
+    fill(body, h("p", { class: "help" }, "적재 결과를 확인하는 중입니다."));
+    try {
+      const found = await app.api(`${url}?page=${page}`);
+      if (!body.isConnected) return;
+      const skipped = found.skipped || [];
+      fill(body, h("h3", null, `검색 데이터 ${num(found.indexed)}통`),
+        found.searchable !== found.indexed && h("p", { class: "small muted" },
+          `검색할 본문 조각이 있는 메일 ${num(found.searchable)}통`),
+        metadata(),
+        skipped.length > 0 && h("section", { class: "stack", "aria-label": "건너뛴 이유" },
+          h("h3", null, "건너뛴 이유"), skipped.map((item) => h("div", { class: "stack" },
+            h("p", { class: "small mono" }, item.path),
+            h("p", { class: "small" }, item.reason),
+            item.register && source.type === "folder" && !isRemote() &&
+              btn("Outlook 파일로 추가…", () => {
+                dialog.close();
+                registerSkippedArchive(source, item.path);
+              }, { kind: "small" })))),
+        found.items.length > 0 && h("section", { class: "stack", "aria-label": "가져온 메일" },
+          h("h3", null, "가져온 메일"),
+          h("ul", { class: "mail-import-list" }, found.items.map((item) => h("li", null,
+            btn(item.path.split("/").pop(), () => {
+              dialog.close();
+              app.go("files", project, { source: source.name, path: item.path });
+            }, { kind: "quiet small", glyph: "mail", attrs: { title: item.path, lang: "en", translate: "no" } }))))),
+        !found.indexed && !skipped.length && h("p", { class: "help" },
+          "현재 검색 데이터에 이 자료의 메일이 없습니다. 읽을 폴더와 기간, 마지막 동기화 결과를 확인하세요."),
+        (page > 1 || found.after) && h("div", { class: "row" },
+          page > 1 && btn("이전 메일", () => load(page - 1), { kind: "small" }),
+          found.after && btn("다음 메일", () => load(found.after), { kind: "small" })));
+    } catch (error) {
+      if (body.isConnected) fill(body, metadata(), errorCallout(error));
+    }
+  }
+  load();
+}
+
 // The counts of an Outlook data file's last sync (mailbox.py summary): 폴더, 메일, 새로, 삭제, when.
 function mailboxLine(source) {
   const box = source.mailbox;
@@ -1100,7 +1172,7 @@ function mailboxLine(source) {
     return h("p", { class: "small muted", "data-key": `mailbox-${source.name}` },
       "아직 동기화하지 않았습니다. 첫 동기화는 오래 걸리고, 다음부터는 바뀐 메일만 읽습니다.");
   }
-  const parts = [box.folders !== undefined && `폴더 ${num(box.folders)}`, box.mails !== undefined && `메일 ${num(box.mails)}`,
+  const parts = [box.folders !== undefined && `폴더 ${num(box.folders)}개`, box.mails !== undefined && `읽기 기록 ${num(box.mails)}통`,
     box.new !== undefined && `새로 ${num(box.new + (box.modified || 0))}`, box.deleted !== undefined && `삭제 ${num(box.deleted)}`,
     box.bytes !== undefined && upload.bytes(box.bytes), box.synced_at && `마지막 동기화 ${when(box.synced_at)}`].filter(Boolean);
   const warn = ["locked", "denied", "refused", "failed"].includes(box.state);
@@ -1276,6 +1348,7 @@ function sourceCard(source) {
       source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
       source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
     missing && callout("info", missing.map((text) => h("p", null, text))),
+    mailImportLine(source),
     isMailbox(source) && mailboxLine(source),
     docItemsLine(source),
     source.type === "outlook-live" && mailboxLine(source),
@@ -1913,7 +1986,7 @@ function editOutlook(source) {
 }
 // --- end Outlook 앱에서 읽기 ---
 
-export function openAdd() {
+export function openAdd({ presetPath = "" } = {}) {
   if (!app.state.project || document.getElementById("dlg").open) return;
   const base = app.base();
   const folder = text({ placeholder: osInfo().kind === "windows" ? "C:\\Users\\이름\\Documents\\매출" : "/Users/이름/Documents/매출",
@@ -2260,6 +2333,12 @@ export function openAdd() {
     footer: [btn("취소", () => dialog.close()), add],
     onSubmit: () => submit().catch((error) => app.fail(error)),
   });
+  if (presetPath) {
+    step("folder");
+    folder.value = presetPath;
+    folder.dispatchEvent(new Event("input", { bubbles: true }));
+    folder.dispatchEvent(new Event("change", { bubbles: true }));
+  }
   // Files dropped on the dialog choose the type 파일. Best effort: where the desktop app's webview names the dropped
   // folder's or file's real path (droppedPath; browsers never do), it fills the 폴더 box instead of uploading.
   upload.dropZone(dialog.form, (transfer) => {

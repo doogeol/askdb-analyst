@@ -429,6 +429,11 @@ def write_agents(con, project: Project, tables: list[dict], notes: list[str],
                    "WHERE table_name ILIKE '%키워드%'. run_sql 은 최대 1000행을 반환한다."),
         ("how_to", "문서·코드 검색: SELECT * FROM docs.search('검색어') LIMIT 5; "
                    "원문은 docs.chunks, 파일 목록은 docs.files."),
+        *([("how_to", "동기화되어 현재 질문 범위에서 읽을 수 있는 메일의 정확한 수는 "
+                      "SELECT source, count(*) AS mails FROM docs.files "
+                      "WHERE lower(ext) IN ('.pst','.ost','.eml','.msg') GROUP BY source 로 확인한다. "
+                      "메일이 없다면 agents.skipped의 자료별 적재 제외 이유도 확인한다.")]
+          if any(s.get("file") or s["type"] == sources.OUTLOOK_LIVE for s in project.load()["sources"]) else []),
         *([("how_to", "웹페이지 주소는 raw.<소스>__pages (url, path) 에 있고 path 로 docs.chunks 와 조인한다.")]
           if any(s["type"] == "site" for s in project.load()["sources"]) else []),
         *([("how_to", SPEC_HOW_TO)] if con.execute("SELECT count(*) FROM docs.sections").fetchone()[0] else []),

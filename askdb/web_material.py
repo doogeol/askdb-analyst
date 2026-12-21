@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
+from . import autosync, categories, files, mail_view, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -401,6 +401,20 @@ def routes(ctx) -> list:
         return await ctx.blocking(run)
 
     @ctx.api
+    async def mail_import(request):
+        _, project, _ = ctx.open_project(request)
+        name = request.path_params["name"]
+        if not any(source["name"] == name for source in project.load()["sources"]):
+            raise ctx.ApiError(404, "이 자료를 찾지 못했습니다.", "not_found")
+        page = request.query_params.get("page", "1")
+        if not (page.isascii() and page.isdecimal() and len(page) <= 7 and int(page) >= 1):
+            raise ctx.ApiError(400, "올바른 페이지를 입력하세요.")
+        try:
+            return await ctx.blocking(mail_view.inspect, project, name, int(page))
+        except QueryError:
+            raise ctx.ApiError(503, "현재 검색 데이터를 확인할 수 없습니다. 잠시 뒤 다시 확인하세요.", "mail_index_unavailable") from None
+
+    @ctx.api
     async def check_mailbox(request):
         """What registering an Outlook data file means: its size, the time of a first sync, and
         whether it can be read at all. Reads the header only."""
@@ -550,6 +564,7 @@ def routes(ctx) -> list:
             Route(ctx.base + "/sources/{name}/search-check", search_check, methods=["POST"]),
             Route(ctx.base + "/sources/render-status", render_status, methods=["GET"]),
             Route(ctx.base + "/sources/{name}/mail-scope", set_mail_scope, methods=["PUT"]),
+            Route(ctx.base + "/sources/{name}/mail-import", mail_import, methods=["GET"]),
             Route(bundle_files, upload_file, methods=["POST"]),
             Route(bundle_files, list_files, methods=["GET"]),
             Route(bundle_files, delete_file, methods=["DELETE"])]
