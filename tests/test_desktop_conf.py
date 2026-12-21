@@ -100,6 +100,9 @@ def test_the_launchers_server_hands_out_the_apps_own_files_and_nothing_else(tmp_
         status, headers, body = get("static/ui.js")
         assert status == 200 and headers["Content-Type"].startswith("text/javascript")
         assert body == (web.STATIC / "ui.js").read_bytes()
+        status, headers, body = get("static/askdb.svg")
+        assert status == 200 and headers["Content-Type"].startswith("image/svg+xml")
+        assert body == (web.STATIC / "askdb.svg").read_bytes()
         for path in ("static/../web.py", "static/%2e%2e/web.py", "api/status", "static/", "shim.js"):
             assert get(path)[0] == 404, path
         assert get("", host="example.com")[0] == 400

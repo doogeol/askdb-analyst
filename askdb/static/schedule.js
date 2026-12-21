@@ -1091,3 +1091,6 @@ export function geometry(m, unit, today = null) {
   return { unit, dayWidth: px, from: first, last, to: last + 1, width: r1((last - first + 1) * px),
     todayX: t !== null && first <= t && t <= last ? r1((t - first) * px + px / 2) : null, bars, rows, reason: null };
 }
+
+// For the MDX reader (mdx.js): its <Kanban> and <Timeline> are lowered to the fences this grammar reads.
+export { escape as escapeTitle, oneLine };

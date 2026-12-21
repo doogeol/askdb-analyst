@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import os
 import unicodedata
+from pathlib import Path
 
-from .autoorg import UNTITLED, Folder, Item, OrganiseError, TreeAdapter
+from .autoorg import UNTITLED, Folder, Item, OrganiseError, TreeAdapter, View
 
 
 def _untitled(title: str) -> bool:
@@ -178,28 +179,142 @@ class WikiAdapter(TreeAdapter):
 
 
 class SourcesAdapter(TreeAdapter):
+    """Sources by what they are: `srcclass` tells a git repository, a website, a mailbox, a folder of documents,
+    of tables, of code or of scans from the entry and the file names (never contents), and the person's own
+    categories are reused when their name means that kind ('git저장소' is 'Git 저장소'). Only what stays unsure
+    goes to the model, as one line of facts."""
     tree = "sources"
+    taxonomy = True
+    WALK_SECONDS = 6.0  # the walks of one run together; after it, sources are told by kind and name only
 
     def __init__(self, project):
         from . import categories
         self.project, self.cats = project, categories
         self.max_depth = categories.MAX_DEPTH
+        self.entries: dict[str, dict] = {}
 
     def list_items(self) -> list[Item]:
         cats = self.cats.load(self.project)
         if cats.error:  # a damaged file is left alone: nothing to organise
             return []
         out = []
+        self.entries = {}
         for source in self.project.load().get("sources") or []:
             name = str(source.get("name"))
             kind = str(source.get("type") or "")
+            self.entries[name] = source
             where = source.get("path") or source.get("dir") or source.get("url") or ""
             hint = os.path.basename(str(where).rstrip("/\\")) if where else ""
             sensitive = bool(source.get("sensitive") or source.get("masked") or source.get("mask")
-                             or kind in ("mail", "pst", "mailbox"))
+                             or kind in ("mail", "pst", "mailbox", "outlook-live") or source.get("file"))
+            # The kind alone tells some classes at once (no walk): the rest are known after `preclassify`.
+            facet = "git" if kind == "github" else "site" if kind == "site" else \
+                "talk" if kind == "outlook-live" or source.get("file") else ""
             out.append(Item(id=name, title=name, parent=cats.sources.get(name), text=f"{kind} {hint}".strip(),
-                            kind=kind, sensitive=sensitive, readonly=bool(source.get("archived"))))
+                            kind=kind, sensitive=sensitive, readonly=bool(source.get("archived")), facet=facet))
         return out
+
+    # --- the first pass without a model -------------------------------------------------------------------
+
+    def guesses(self, items: list[Item]) -> dict:
+        """item id -> (Facts, Guess), the walks bounded by WALK_SECONDS together."""
+        import time as _time
+
+        from . import srcclass
+
+        deadline, out = _time.monotonic() + self.WALK_SECONDS, {}
+        for item in items:
+            entry = self.entries.get(item.id) or {"name": item.id, "type": item.kind}
+            facts = srcclass.facts_of(self.project, entry, budget=min(srcclass.SOURCE_SECONDS,
+                                                                       max(0.0, deadline - _time.monotonic())))
+            out[item.id] = (facts, srcclass.classify(facts))
+        return out
+
+    def pin_of(self, state: dict, facts, guess) -> dict | None:
+        for rule in state.get("pins") or []:
+            value = rule.get("value")
+            if rule.get("by") == "host" and value and value in (facts.host, facts.remote):
+                return rule
+            if rule.get("by") == "class" and value and value == guess.cls:
+                return rule
+            if rule.get("by") == "path" and value:
+                where = str((self.entries.get(facts.name) or {}).get("path") or "")
+                if where and (where == value or where.startswith(value.rstrip("/\\") + os.sep)
+                              or where.startswith(value.rstrip("/\\") + "/")):
+                    return rule
+        return None
+
+    def preclassify(self, items, view, state):
+        from . import autoorg, srcclass
+
+        known = self.guesses(list(view.items.values()))
+        for item in view.items.values():  # every item's kind: the guard, the neighbours and the folders use it
+            facts, guess = known[item.id]
+            item.facet = guess.cls or item.facet
+            item.text = srcclass.facts_line(facts, guess)
+        folders = [(f.id, f.name, view.depth(f.id)) for f in view.folders.values()
+                   if not f.system and not autoorg.excluded(state, view, f.id)]
+        members: dict[str, set[str]] = {}
+        for item in view.items.values():
+            if not view.unfiled(item) and item.key not in state.get("ai_placed", {}):
+                members.setdefault(item.parent, set()).add(item.facet)
+        out = {}
+        for item in items:
+            facts, guess = known[item.id]
+            rule = self.pin_of(state, facts, guess)
+            if rule and rule.get("folder") in view.folders:
+                shown = {"host": f"호스트 {rule['value']}", "class": f"종류 {srcclass.CLASSES.get(rule['value'], '')}",
+                         "path": "경로"}.get(rule["by"], "")
+                out[item.id] = {"to": rule["folder"], "confidence": 0.99, "by": "rules",
+                                "reason": f"직접 정한 규칙 · {shown}"}
+                continue
+            if not guess.cls:
+                continue
+            to = srcclass.place(guess.cls, folders, members) or "new:" + guess.name
+            out[item.id] = {"to": to, "confidence": guess.confidence, "reason": guess.reason, "by": "rules"}
+        return out
+
+    def prompt_tail(self) -> str:
+        from . import srcclass
+
+        names = ", ".join(srcclass.CLASSES.values())
+        return ("[분류 안내] 이 목록은 자료(폴더, Git 저장소, 웹사이트, 메일, 올린 파일)의 분류입니다. 항목의 '종류', "
+                "'호스트', '파일' 과 '추정' 을 먼저 보고 고르세요. 웹사이트가 아닌 자료를 웹사이트 분류에, 저장소가 "
+                f"아닌 자료를 저장소 분류에 넣지 마세요. 새 분류가 필요하면 되도록 다음 이름 중 하나를 씁니다: {names}. "
+                "맞는 곳이 없으면 INBOX 로 둡니다.\n")
+
+    def refuse(self, item, folder, view, state):
+        from . import srcclass
+
+        if not item.facet:
+            return None
+        name = folder[4:] if folder.startswith("new:") else view.folders[folder].name if folder in view.folders else ""
+        meant = srcclass.classes_of_name(name)
+        if len(meant) == 1 and item.facet not in meant and "other" not in meant:
+            return f"‘{name}’ 은(는) {srcclass.CLASSES[next(iter(meant))]} 분류인데 이 자료는 {srcclass.CLASSES[item.facet]}"
+        return None
+
+    def pin_rule(self, state: dict, item_id: str, by: str, folder: str | None) -> dict:
+        """'이 자료는 항상 이 분류로': a rule by the source's host, kind or folder, kept in the tree's state."""
+        from . import srcclass
+
+        view = View.read(self)
+        item = view.items.get(item_id)
+        if item is None:
+            raise OrganiseError(404, "없는 자료입니다.", "not_found")
+        target = folder if folder is not None else (item.parent if not view.unfiled(item) else None)
+        if target not in view.folders:
+            raise OrganiseError(409, "먼저 분류에 넣은 뒤 규칙을 만드세요.", "unfiled")
+        facts, guess = self.guesses([item])[item.id]
+        value = {"host": facts.remote or facts.host, "class": guess.cls,
+                 "path": str(Path(str(self.entries.get(item.id, {}).get("path") or "")).parent)
+                 if self.entries.get(item.id, {}).get("path") else ""}.get(by)
+        if by not in ("host", "class", "path") or not value or value == ".":
+            raise OrganiseError(400, "이 자료에는 그런 규칙을 만들 수 없습니다.", "bad_request")
+        pins = [p for p in state.get("pins") or [] if not (p.get("by") == by and p.get("value") == value)]
+        rule = {"by": by, "value": value, "folder": target, "label": srcclass.CLASSES.get(value, value)}
+        state["pins"] = [*pins, rule][-50:]
+        return rule
 
     def list_folders(self) -> list[Folder]:
         cats = self.cats.load(self.project)

@@ -221,7 +221,7 @@ def test_guard_used_by_research_and_wiki(monkeypatch):
 
     from askdb import web_wiki_ai
 
-    assert 'waits.guard("research_sub"' in inspect.getsource(research.Engine._sub)
+    assert 'waits.guard("research_sub"' in inspect.getsource(research)
     assert 'waits.guard("wiki_gen"' in inspect.getsource(web_wiki_ai)
 
 

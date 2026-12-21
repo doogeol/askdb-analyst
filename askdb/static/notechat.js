@@ -17,9 +17,9 @@ import { linesBefore } from "./wikiedit.js";
 
 const MIN = 280, DEFAULT_CHAT = 380, DEFAULT_INFO = 280, MAX = 720, KEEP_NOTE = 420, STEP = 16;
 const DOCK_AT = 900, FIRST_OPEN = 1000, WIDE_ONLY = 1100;   // widths of the note's own container, never of the window
-const MAX_QUESTION = 4000, MAX_TEXT = 400000, SEL_WAIT = 150, HIT_MS = 2400, POLL = 1000;
+const MAX_QUESTION = 4000, SEL_WAIT = 150, HIT_MS = 2400, POLL = 1000;
 const STARTERS = [["요약", "이 노트를 핵심만 요약해줘."], ["핵심 용어", "이 노트의 핵심 용어를 뽑아 한 줄씩 설명해줘."],
-  ["빠진 내용은?", "이 노트에서 빠졌거나 보완하면 좋을 내용을 알려줘."]];
+  ["빠진 내용은?", "이 노트에서 빠졌거나 보완하면 좋을 내용을 알려줘."], ["전체 교정", "이 노트 전체를 교정해줘. 한자를 한글로 풀고 문장을 자연스럽게 다듬어줘."]];
 const PICKED_STARTERS = [["이 부분 설명", "선택한 부분을 쉽게 설명해줘."], ["이 부분 요약", "선택한 부분을 짧게 요약해줘."]];
 const PHASES = { queued: "대기", starting: "준비", compacting: "앞부분 대화를 요약하는 중", model: "모델 응답 대기",
   query: "조회 실행", continuing: "이어서 쓰는 중…", finishing: "표와 차트 만드는 중" };
@@ -67,15 +67,18 @@ function saveView() {
   if (!id) return;
   const all = app.pref("noteChat"), map = isMap(all) ? { ...all } : {};
   delete map[id];   // the project used now goes last
-  map[id] = { open: isOpen(), tab: view.tab, width: view.width, wide: view.wide };
+  map[id] = { open: view.open, tab: view.tab, width: view.width, wide: view.wide };
   app.setPref("noteChat", map);
 }
 
 // --- state of the pane ------------------------------------------------------------------------------------------
 
 const hasPage = () => !!host.page() || wikiMode;
+const overlay = () => app.state.mode === "app" || main.clientWidth < DOCK_AT;
 function isOpen() {
   if (!hasPage()) return false;
+  // A dock left open on a monitor must not obscure the note when opened on a phone.
+  if (overlay()) return !!view.overlay;
   return view.open ?? main.clientWidth >= FIRST_OPEN;
 }
 const maxWidth = (width) => Math.max(MIN, Math.min(MAX, width - KEEP_NOTE));
@@ -83,7 +86,7 @@ const defaultWidth = () => (view.tab === "chat" ? DEFAULT_CHAT : DEFAULT_INFO);
 
 function layoutMode() {
   if (!isOpen()) return "closed";
-  if (app.state.mode === "app" || main.clientWidth < DOCK_AT) return "over";
+  if (overlay()) return "over";
   return view.wide ? "wide" : "docked";
 }
 
@@ -101,10 +104,17 @@ export const shown = (tab) => lastMode !== "closed" && view.tab === tab && isOpe
 function apply() {
   if (!aside) return;
   loadView();
+  if (main.clientWidth && !overlay()) {
+    if (view.overlay) view.open = true;
+    view.overlay = false;
+  } else if (main.clientWidth && takenPx && aside.contains(document.activeElement)) {
+    view.overlay = true; // keep a draft in focus while resizing
+  }
   const state = layoutMode(), width = widthNow(state);
   aside.hidden = state === "closed";
+  col.inert = state === "over";
   main.setAttribute("data-nc", state);
-  main.toggleAttribute("data-nc-wide", view.wide);
+  main.toggleAttribute("data-nc-wide", view.wide && state !== "over");
   main.toggleAttribute("data-nc-only", state === "wide" && main.clientWidth < WIDE_ONLY);
   if (state === "docked" || state === "wide") main.style.setProperty("--nc-w", `${width}px`);
   const room = main.clientWidth;
@@ -164,8 +174,8 @@ export function toggle(tab) {
 
 function show(tab, { focus = false, pane = false } = {}) {
   if (tab === "info" && !host.page()) tab = "chat";
-  opened = document.activeElement;
-  change(() => { view.open = true; view.tab = tab; });
+  if (!aside.contains(document.activeElement)) opened = document.activeElement;
+  change(() => { if (overlay()) view.overlay = true; else view.open = true; view.tab = tab; });
   saveView();
   paintTabs();
   if (tab === "chat") {
@@ -178,7 +188,7 @@ function show(tab, { focus = false, pane = false } = {}) {
 
 function close(back) {
   const had = aside.contains(document.activeElement);
-  change(() => { view.open = false; });
+  change(() => { if (overlay()) view.overlay = false; else view.open = false; });
   saveView();
   if (back || had) {
     const target = opened?.isConnected && opened !== document.body && !aside.contains(opened) ? opened
@@ -189,6 +199,7 @@ function close(back) {
 }
 
 function setWide(on) {
+  if (overlay()) { if (!isOpen()) show("chat", { focus: true }); return; }
   change(() => { view.wide = on; if (on) { view.open = true; view.tab = "chat"; } });
   saveView();
   paintTabs();
@@ -377,6 +388,7 @@ function onKey(e) {
 }
 
 function backToNote() {
+  if (lastMode === "over") close(false);
   const box = host.edit()?.ed?.box;
   if (box?.isConnected) box.focus({ preventScroll: true });
   else host.scroll()?.focus({ preventScroll: true });
@@ -446,7 +458,7 @@ export function reset() {
   catalog = null;
   drawn.clear();
   lastChat.clear();
-  if (aside) { aside.hidden = true; main.setAttribute("data-nc", "closed"); takenPx = 0; lastMode = "closed"; paintChat(); }
+  if (aside) { aside.hidden = true; col.inert = false; main.setAttribute("data-nc", "closed"); takenPx = 0; lastMode = "closed"; paintChat(); }
 }
 
 function switchContext(path) {
@@ -462,9 +474,17 @@ function switchContext(path) {
   else ctx.dirty = true;
 }
 
+function landChat() {
+  if (thread.querySelector(".nc-empty")) {
+    tail.release();
+    thread.scrollTop = 0;
+    jump.hidden = true;
+  } else tail.land({ key: landedKey });
+}
+
 function refreshChat() {
   if (!ctx) return;
-  if (landedKey !== null) queueMicrotask(() => tail.land({ key: landedKey }));  // shown again: at its last line
+  if (landedKey !== null) queueMicrotask(landChat);
   if (ctx.dirty) { ctx.dirty = false; loadChats(); return; }
   if (ctx.cid) loadChat();
   loadCatalog();
@@ -742,8 +762,7 @@ function noteBody() {
   const edit = host.edit();
   if (edit) {
     const text = edit.ed.value();
-    if (text.length <= MAX_TEXT) body.text = text;
-    else ctx.refusal = { message: "편집 중인 글이 너무 길어 저장된 글로 질문합니다.", plain: true };
+    body.text = text;
   }
   if (ctx.pinned) body.selection = { text: ctx.pinned.text, from: ctx.pinned.from, to: ctx.pinned.to };
   return body;
@@ -769,7 +788,7 @@ async function ensureConversation() {
   }
 }
 
-async function send(given) {
+async function send(given, resume = null) {
   const question = (given ?? input.value).trim();
   if (!ctx || !question || ctx.sending || ctx.chat?.running) return;
   if (question.length > MAX_QUESTION) { ctx.refusal = { message: `질문은 ${num(MAX_QUESTION)}자까지 보낼 수 있습니다.` }; paintRefusal(); return; }
@@ -780,12 +799,14 @@ async function send(given) {
   tail.stick();  // a question just sent goes to the last line
   try {
     await ensureConversation();
+    if (ctx !== mine) return;
     const body = { question, keywords: app.keywords().mode };
+    if (resume) body.note_resume = resume;
     if (mine.mode !== undefined && mine.mode !== null) body.mode = mine.mode;
     if (mine.path) body.note = noteBody();
-    const made = await app.api(`${base()}/chats/${mine.cid}/ask`, "POST", body);
+    await app.api(`${base()}/note-chats/${mine.cid}/ask`, "POST", body);
     if (ctx === mine) mine.sending = null;
-    if (given === undefined && input.value.trim() === question) input.value = "";
+    if (ctx === mine && given === undefined && input.value.trim() === question) input.value = "";
     if (ctx === mine) { mine.pinned = null; input.rows = 3; paintSend(); }
     app.loadChats().catch(() => {});
     app.schedule();
@@ -870,6 +891,10 @@ function buildChat() {
 function paintSend() {
   if (!sendButton) return;
   const running = !!ctx?.chat?.running, sending = !!ctx?.sending && !running;
+  const warning = "질문과 범위에 든 노트의 글이 연결된 AI 모델로 전송됩니다.";
+  const chars = ctx?.path && !running ? (ctx.pinned?.text || host.text?.() || "").length : 0;
+  const estimate = (size) => `약 ${num(Math.ceil(chars / size))}회 · ${num(Math.ceil(chars / size / 2))}분`;
+  note.textContent = chars > 3200 ? `${warning} 교정 ${estimate(3200)}${chars > 60000 ? ` / 읽기 ${estimate(10000)}` : ""} (구간당 30초 기준)` : warning;
   sendButton.className = running ? "btn ink nc-send" : "btn primary nc-send";
   const label = running ? "중지" : sending ? "보내는 중" : "보내기";
   if (sendButton.textContent !== label) sendButton.textContent = label;
@@ -978,7 +1003,7 @@ function paintChat() {
   const key = placeKey(), top = thread.scrollTop, held = tail.held();
   if (landedKey !== key) tail.leave(landedKey);  // the place of the one that was shown is kept
   fill(thread, parts);
-  if (landedKey !== key) { landedKey = key; tail.land({ key }); }
+  if (landedKey !== key) { landedKey = key; landChat(); }
   else if (held) tail.grew();
   else thread.scrollTop = top;
   tickPending();
@@ -1002,7 +1027,7 @@ function emptyNode() {
     h("p", { class: "nc-empty-title" }, ctx.path ? "이 노트에 대해 물어보세요." : "이 위키에 대해 물어보세요."),
     h("p", { class: "help" }, line),
     h("div", { class: "nc-starters", role: "group", "aria-label": "질문 예시" },
-      (picked ? PICKED_STARTERS : STARTERS).map(([label, question], i) => h("button", { type: "button", class: "chip nc-starter",
+      (picked ? PICKED_STARTERS : ctx.path ? STARTERS : STARTERS.slice(0, 3)).map(([label, question], i) => h("button", { type: "button", class: "chip nc-starter",
         "data-key": `nc-starter-${i}`, onclick: () => { if (picked && !ctx.pinned) pinSelection(); send(question); } }, label))));
 }
 
@@ -1025,7 +1050,11 @@ function turnNode(entry, i, entries) {
     body = h("section", { class: "entry" }, h("p", { class: "nc-q" }, entry.question), h("p", null, entry.text || ""));
   }
   void entries;
-  const node = h("div", { class: "nc-turn", "data-eid": entry.id }, body, sentLine(entry), entry.text && !entry.error ? actions(entry) : null);
+  const work = entry.long_note;
+  const resume = work?.token && entry.error ? btn("이어서 하기", () => send(entry.question, work.token),
+    { kind: "small", attrs: { "data-key": `${entry.id}-resume` } }) : null;
+  const node = h("div", { class: "nc-turn", "data-eid": entry.id }, body, sentLine(entry),
+    resume, entry.text && !entry.error ? actions(entry) : null);
   drawn.set(entry.id, { sig, node });
   return node;
 }
@@ -1044,7 +1073,12 @@ function sentLine(entry) {
   const found = by("search");
   if (found.length) parts.push(`폴더에서 찾은 노트 ${num(new Set(found.map((s) => s.path)).size)}`);
   if (data.lookup) parts.push("등록한 자료");
-  if (sources.some((s) => s.cut) || data.notices?.length) parts.push("일부만 보냄");
+  const work = entry.long_note;
+  if (work?.chars) parts.push(`${num(work.chars)}자 중 ${num(work.sent)}자 처리 · ${num(work.done)}/${num(work.total)}구간`);
+  for (const s of sources.filter((s) => s.cut && s.role !== "search")) {
+    parts.push(`${num(s.chars)}자 중 ${num(s.sent)}자 전달`);
+  }
+  if (sources.some((s) => s.cut)) parts.push("일부만 보냄");
   if (!parts.length) parts.push("보낸 글 없음");
   const label = `보낸 자료: ${parts.join(" · ")}`;
   return h("button", { type: "button", class: "nc-sent", "data-key": `${entry.id}-sent`, title: data.scope?.label ? `범위: ${data.scope.label}` : null,
@@ -1058,10 +1092,36 @@ function actions(entry) {
   const why = !here ? "이 노트를 연 상태에서만 할 수 있습니다" : !editable ? "이 노트는 고칠 수 없습니다" : "";
   const act = (label, glyph, key, onclick, reason) => btn(label, (e) => { if (e.currentTarget.getAttribute("aria-disabled") === "true") return; onclick(e.currentTarget); },
     { kind: "quiet small", glyph, attrs: { "data-key": `${entry.id}-${key}`, "aria-disabled": reason ? "true" : null, "data-tip": reason || null } });
+  if (entry.long_note?.edit) {
+    return entry.long_note.draft ? h("div", { class: "nc-acts" },
+      act("교정 초안 검토", "doc", "nc-review", (button) => reviewDraft(entry, button), why)) : null;
+  }
   return h("div", { class: "nc-acts", role: "group", "aria-label": "이 답으로 하기" },
     ctx.path && act("노트에 추가", "plus", "nc-add", () => addToNote(entry), why),
     act("새 노트로 저장", "doc", "nc-new", (button) => saveAsNote(entry, button), ""),
     ctx.path && act("이 답으로 노트 고치기 제안", "spark", "nc-fix", () => proposeFix(), why));
+}
+
+async function reviewDraft(entry, button) {
+  const mine = ctx, path = mine.path, source = host.text?.();
+  await busy(button, async () => {
+    try {
+      const result = await app.api(`${base()}/note-chats/${mine.cid}/proposal`, "POST", { id: entry.id, path, base: source });
+      if (ctx !== mine || host.page()?.path !== path || host.text() !== source) throw new Error("노트가 바뀌었습니다. 다시 확인하세요.");
+      const dialog = openDialog({ title: "교정 초안 검토", wide: true, cls: "nc-dlg",
+        body: [h("p", { class: "help" }, "초안은 30일간 보관합니다. 편집기에 넣은 뒤 저장하거나 되돌릴 수 있습니다."),
+          h("pre", { class: "nc-pre", tabindex: "0", "aria-label": "교정한 글" }, result.text)],
+        footer: [btn("닫기", () => dialog.close(), { kind: "quiet", attrs: { "data-key": "nc-review-close" } }),
+          btn("편집기에 넣기", async () => {
+            if (ctx !== mine || host.page()?.path !== path) { dialog.close(); return; }
+            dialog.close();
+            try { await host.apply({ base: source, text: result.text }, path); }
+            catch (error) { toast(error.message || String(error), { ms: 6000 }); }
+          }, { kind: "primary", attrs: { "data-key": "nc-review-apply" } })] });
+    } catch (error) {
+      toast(error.message || String(error), { ms: 6000 });
+    }
+  });
 }
 
 async function addToNote(entry) {
@@ -1143,7 +1203,7 @@ function tickPending() {
   fill(phases, rows.map((row) => h("li", { class: row.done ? "done" : "active" },
     row.done ? icon("tick", "s14") : h("span", { class: "spin", "aria-hidden": "true" }), h("span", null, PHASES[row.name]))));
   const e = item.estimate;
-  est.textContent = e?.n >= 3 && e.median > 0 ? `보통 ${seconds(Math.round(e.median))}` : e?.n ? `지난번 ${seconds(Math.round(e.last))}` : "";
+  est.textContent = item.long_note ? "" : e?.n >= 3 && e.median > 0 ? `보통 ${seconds(Math.round(e.median))}` : e?.n ? `지난번 ${seconds(Math.round(e.last))}` : "";
   const text = typeof item.draft === "string" ? item.draft : "";
   draft.hidden = !text;
   if (draft.textContent !== text) draft.textContent = text;
@@ -1167,9 +1227,12 @@ function sourcesBody(data, { question = "", block = "" } = {}) {
   const sources = data.sources || [], refs = data.refs || [];
   const whole = sources.filter((s) => s.role !== "search"), found = sources.filter((s) => s.role === "search");
   const out = [];
+  const work = data.long_note;
+  if (work) out.push(h("p", { class: "help" },
+    `${work.edit ? "교정" : "읽기"} · ${num(work.chars)}자 · ${num(work.total)}구간 · 예상 호출 ${num(work.calls)}회 · 약 ${seconds(work.seconds)} (구간당 30초 기준)`));
   if (data.scope?.label) out.push(h("p", { class: "help" }, `범위: ${data.scope.label}`));
   if (data.selection) out.push(h("p", null, `선택한 부분 (${data.selection.lines}행)을 보냈습니다.`));
-  if (whole.length) out.push(h("section", { class: "nc-srcgroup" }, h("h3", null, "전체를 보냄"), h("ul", { class: "nc-srclist" }, whole.map((s) => sourceItem(s, refs, data.unsaved)))));
+  if (whole.length) out.push(h("section", { class: "nc-srcgroup" }, h("h3", null, "노트별 전달 범위"), h("ul", { class: "nc-srclist" }, whole.map((s) => sourceItem(s, refs, data.unsaved)))));
   if (found.length) out.push(h("section", { class: "nc-srcgroup" }, h("h3", null, "폴더에서 찾은 부분"), h("ul", { class: "nc-srclist" }, found.map((s) => sourceItem(s, refs, false)))));
   if (!sources.length) out.push(h("p", { class: "help" }, "보낸 노트 글이 없습니다."));
   if (!question.trim() && (data.scope?.folders > 0 || data.summary?.folders > 0) && block !== "") {
@@ -1178,7 +1241,7 @@ function sourcesBody(data, { question = "", block = "" } = {}) {
   if (data.notices?.length) out.push(h("section", { class: "nc-srcgroup" }, h("h3", null, "알림"), h("ul", { class: "nc-notices" }, data.notices.map((n) => h("li", null, n)))));
   if (data.lookup) out.push(h("p", { class: "help" }, "등록한 자료는 질문에 맞는 조각을 찾아서 보냅니다. 무엇을 찾았는지는 답의 근거에 나옵니다."));
   if (block) {
-    out.push(h("details", { class: "nc-block" }, summary("보낼 글 전체 보기"), h("pre", { class: "nc-pre", tabindex: "0", role: "region", "aria-label": "보낼 글" }, block)));
+    out.push(h("details", { class: "nc-block" }, summary(work ? "구간 처리 안내 보기" : "보낼 글 전체 보기"), h("pre", { class: "nc-pre", tabindex: "0", role: "region", "aria-label": "보낼 글" }, block)));
   }
   return out;
 }

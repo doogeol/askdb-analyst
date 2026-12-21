@@ -424,7 +424,7 @@ def test_routes_refuse(tmp_path):
             assert post(c, "/api/backups/restore", {"file": file, "name": "new"}).status_code == 404, file
             assert post(c, "/api/backups", {"file": file}, "DELETE").status_code == 404, file
         assert post(c, "/api/backups/restore", {"file": manual, "name": "shop"}).status_code == 409
-        assert post(c, "/api/backups/restore", {"file": manual, "name": "a b"}).status_code == 400
+        assert post(c, "/api/backups/restore", {"file": manual, "name": "a/b"}).status_code == 400  # spaces are allowed (test_project_names)
         assert post(c, "/api/backups", {"file": auto}, "DELETE").json()["code"] == "not_manual"
         assert (tmp_path / "_backups" / auto).exists()
         assert post(c, "/api/backups", {"file": manual}, "DELETE").json() == {"deleted": manual}
@@ -453,7 +453,9 @@ def test_the_backup_folder_name_is_not_a_project_name(tmp_path):
     from test_web import client, post
 
     with client(tmp_path) as c:
-        assert post(c, "/api/projects", {"name": "_Backups"}).json()["code"] == "bad_name"
+        made = post(c, "/api/projects", {"name": "_Backups"})  # a display name: its folder is another one
+        assert made.status_code == 201 and made.json() == {"id": "_Backups-2", "name": "_Backups"}
+        assert not (tmp_path / "_backups").exists() and (tmp_path / "_Backups-2" / "project.yaml").is_file()
 
 
 # --- the backup destination (design §6) ---------------------------------------------------------

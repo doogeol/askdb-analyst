@@ -15,7 +15,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from . import subwork
+from . import document_language, subwork
 
 PLAN_MOST = 3  # sub-questions of one question, so helpers too
 FINDING_CHARS = 6_000  # of one helper's findings in the note to the main run
@@ -85,10 +85,11 @@ def merge(found: list) -> str:
 
 
 async def gather(*, question: str, mode: str, split: list, unit: str, cap: int, ask_model, investigate, slot,
-                 on_progress=None) -> Gathered:
+                 on_progress=None, language=None) -> Gathered:
     """The helpers of one question. `ask_model(prompt) -> str` is a call without tools, `investigate(key, part)
     -> str` a read-only answering run, `slot(role)` what each call holds (the run-queue ticket), `unit` the
     chat whose window cap `cap` counts, `on_progress(dict)` hears what the screen says while it waits."""
+    language = language or document_language.Guard(question)
     budget = subwork.Budget(MOST_CALLS)
     out = Gathered(mode)
 
@@ -100,7 +101,7 @@ async def gather(*, question: str, mode: str, split: list, unit: str, cap: int, 
         budget.take()
         out.calls += 1
         async with slot(role):
-            return await ask_model(prompt)
+            return await ask_model(document_language.told(prompt, language.rule))
 
     if mode == "deep":
         tell("보조 계획 중")
@@ -124,7 +125,8 @@ async def gather(*, question: str, mode: str, split: list, unit: str, cap: int, 
             tell(f"보조 {done}/{total} · {word}", done, total, out.failed + view["failed"])
 
         async def work(item, crew_):
-            return await crew_.call("investigate", investigate, item.key, item.data)
+            text = await crew_.call("investigate", investigate, item.key, item.data)
+            return language.clean(text)
 
         crew = subwork.Crew(workers=min(len(items), cap), budget=budget, slot=slot, on_change=show,
                             window=unit, window_cap=cap)
@@ -162,5 +164,5 @@ async def gather(*, question: str, mode: str, split: list, unit: str, cap: int, 
         note.append(PROBLEMS_HEAD + "\n" + "\n".join(f"- {p}" for p in problems))
     if out.failed:
         note.append(SOME_FAILED.format(total=out.helpers, failed=out.failed))
-    out.notes = ["\n\n".join(note)]
+    out.notes = [language.marked("\n\n".join(note))]
     return out

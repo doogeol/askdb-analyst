@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>askdb</title>
 <meta name="description" content="askdb — 자료에 대해 우리말로 묻고 근거와 함께 답을 받습니다.">
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" href="/static/askdb.svg">
 <link rel="stylesheet" href="/static/look.css">
 <link rel="stylesheet" href="/static/chart.css">
 <link rel="stylesheet" href="/static/app.css">
@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="/static/views.css">
 <link rel="stylesheet" href="/static/chat.css">
 <link rel="stylesheet" href="/static/research.css">
+<link rel="stylesheet" href="/static/perf.css">
 <link rel="stylesheet" href="/static/explorer.css">
 <link rel="stylesheet" href="/static/treefold.css">
 <link rel="stylesheet" href="/static/tabs.css">
@@ -33,6 +34,7 @@
 <link rel="stylesheet" href="/static/repo.css">
 <link rel="stylesheet" href="/static/board.css">
 <link rel="stylesheet" href="/static/relpics.css">
+<link rel="stylesheet" href="/static/mindmap.css">
 <link rel="stylesheet" href="/static/dashtree.css">
 <link rel="stylesheet" href="/static/dashapp.css">
 <link rel="stylesheet" href="/static/jobs.css">
@@ -41,6 +43,7 @@
 <link rel="stylesheet" href="/static/autoorg.css">
 <link rel="stylesheet" href="/static/fit.css">
 <link rel="stylesheet" href="/static/busy.css">
+<link rel="stylesheet" href="/static/visualplan.css">
 <link rel="stylesheet" href="/static/treekinds.css">
 <link rel="stylesheet" href="/static/layoutqa.css">
 <link rel="stylesheet" href="/static/layout.css">
@@ -52,6 +55,12 @@
 </head>
 <body>
 <svg hidden>
+  <symbol id="i-askdb" viewBox="0 0 36 36">
+    <path d="M7 3.5h22A4.5 4.5 0 0 1 33.5 8v15a4.5 4.5 0 0 1-4.5 4.5H15L7 33v-5.5A4.5 4.5 0 0 1 2.5 23V8A4.5 4.5 0 0 1 7 3.5Z" fill="currentColor" stroke="none"/>
+    <path d="M11 20v-4m7 4V10m7 10v-7" stroke="var(--mark-ink,white)" stroke-width="3.5" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-trend" viewBox="0 0 24 24"><path d="m3.5 17 6-6 4 3.5L20 7M14.5 7H20v5.5"/></symbol>
+  <symbol id="i-bars" viewBox="0 0 24 24"><path d="M4 20h16M6 16v-5m6 5V4m6 12V8" stroke-width="2.4"/></symbol>
   <symbol id="i-agent" viewBox="0 0 24 24"><path d="M6 8.500h12a1.500 1.500 0 0 1 1.500 1.500v8a1.500 1.500 0 0 1-1.500 1.500H6A1.500 1.500 0 0 1 4.500 18v-8A1.500 1.500 0 0 1 6 8.500zM12 8.500v-4M9 13h.01M15 13h.01M9.500 16.500h5M2.500 12.500v3M21.500 12.500v3"/></symbol>
   <symbol id="i-hub" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.800"/><circle cx="5" cy="5.500" r="2"/><circle cx="19" cy="5.500" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.500 7l3.500 3M17.500 7L14 10M12 14.800V18"/></symbol>
   <symbol id="i-ask" viewBox="0 0 24 24"><path d="M4 5h16v11H10l-5 4v-4H4z"/></symbol>
@@ -137,7 +146,6 @@
   <symbol id="i-outdent" viewBox="0 0 24 24"><path d="M4 5h16M11 10h9M11 14h9M4 19h16M7.500 9L4 12l3.500 3"/></symbol>
   <symbol id="i-quote" viewBox="0 0 24 24"><path d="M10 7H6v5h3.500c0 2-1 3.500-3.500 4.500M19 7h-4v5h3.500c0 2-1 3.500-3.500 4.500"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.700 0l3-3a4 4 0 0 0-5.700-5.700l-1.200 1.200M14 10a4 4 0 0 0-5.700 0l-3 3a4 4 0 0 0 5.700 5.700l1.200-1.200"/></symbol>
-  <symbol id="i-image" viewBox="0 0 24 24"><path d="M4.500 5h15A1.500 1.500 0 0 1 21 6.500v11a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 17.500v-11A1.500 1.500 0 0 1 4.500 5zM3 16l5-5 4 4 3-3 6 5M9 9.500h.01"/></symbol>
   <symbol id="i-heading" viewBox="0 0 24 24"><path d="M6 5v14M18 5v14M6 12h12"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 5.500L4.500 10 9 14.500M4.500 10h10a5 5 0 0 1 0 10H11"/></symbol>
   <symbol id="i-redo" viewBox="0 0 24 24"><path d="M15 5.500l4.500 4.500-4.500 4.500M19.500 10h-10a5 5 0 0 0 0 10H13"/></symbol>
@@ -146,34 +154,39 @@
   <symbol id="i-backlink" viewBox="0 0 24 24"><path d="M9 5.500L4.500 10 9 14.500M4.500 10h9A5.500 5.500 0 0 1 19 15.500V19"/></symbol>
   <symbol id="i-codeblock" viewBox="0 0 24 24"><path d="M5.500 4.500h13a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM10 9.500L7.500 12l2.500 2.500M14 9.500l2.500 2.500-2.500 2.500"/></symbol>
   <symbol id="i-diagram" viewBox="0 0 24 24"><path d="M3 4h7v5H3zM14 15h7v5h-7zM6.5 9v8.5H14"/></symbol>
+  <symbol id="i-mindmap" viewBox="0 0 24 24"><path d="M4 12h.01M7 12h13M11 12c2 0 2-6 5-6h4M11 12c2 0 2 6 5 6h4"/></symbol>
 </svg>
 <a class="skip" href="#main">본문으로 건너뛰기</a>
 <div id="rail">
   <div class="sw">
     <button id="projbtn" type="button" aria-haspopup="menu" aria-label="프로젝트" data-key="projbtn">
-      <span class="pj-av" aria-hidden="true"></span>
-      <span class="pj-text"><span class="pj-line"><b class="pj-name"></b><span class="chip info pj-chip" hidden>개인</span></span><span class="pj-meta"></span></span>
+      <span class="pj-av" aria-hidden="true"><svg class="icon"><use href="#i-folder-open"/></svg><span class="pj-initials"></span></span>
+      <span class="pj-text"><span class="pj-line"><b class="pj-name"></b><span class="chip info pj-chip" hidden>개인</span></span> <span class="pj-meta"></span></span>
       <svg class="icon s14 pj-chev" aria-hidden="true"><use href="#i-chev-down"/></svg>
     </button>
     <button id="side-toggle" type="button" class="btn quiet iconbtn small" data-key="side-toggle" data-tip="사이드바 접기" aria-label="사이드바 접기"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
   </div>
   <nav id="tabs" aria-label="화면">
-    <a data-view="ask" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="label">대화</span><span class="nb" hidden></span></a>
-    <a data-view="dash" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-dash"/></svg><span class="label">대시보드</span><span class="nb" hidden></span></a>
-    <a data-view="sources" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-src"/></svg><span class="label">자료</span><span class="nb" hidden></span></a>
-    <a data-view="agent" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-agent"/></svg><span class="label">에이전트</span><span class="nb" hidden></span></a>
-    <a data-view="hub" href="#/" hidden><svg class="icon" aria-hidden="true"><use href="#i-hub"/></svg><span class="label">중계 서버</span><span class="nb" hidden></span></a>
-    <a data-view="wiki" href="#/" hidden><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span class="label">위키</span><span class="nb" hidden></span></a>
-    <a data-view="settings" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span class="label">설정</span><span class="nb" hidden></span></a>
+    <div class="nav-brand" aria-hidden="true"><svg class="icon"><use href="#i-askdb"/></svg>askdb</div>
+    <button id="quick" type="button" aria-haspopup="dialog" aria-label="빠른 이동" data-key="quick" aria-keyshortcuts="Control+k Meta+k">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>빠른 이동</span>
+    </button>
+    <a data-view="ask" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="label">대화</span> <span class="nb" hidden></span></a>
+    <a data-view="dash" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-dash"/></svg><span class="label">대시보드</span> <span class="nb" hidden></span></a>
+    <a data-view="wiki" href="#/" hidden><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span class="label">위키</span> <span class="nb" hidden></span></a>
+    <a data-view="sources" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-src"/></svg><span class="label">자료</span> <span class="nb" hidden></span></a>
+    <a data-view="agent" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-agent"/></svg><span class="label">에이전트</span> <span class="nb" hidden></span></a>
+    <a data-view="hub" href="#/" hidden><svg class="icon" aria-hidden="true"><use href="#i-hub"/></svg><span class="label">중계 서버</span> <span class="nb" hidden></span></a>
+    <a data-view="settings" href="#/"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span class="label">설정</span> <span class="nb" hidden></span></a>
   </nav>
 </div>
 <aside id="panel" aria-label="대화 목록" hidden><div id="panel-body">
   <div class="pn" data-sec="ask"></div>
   <div class="pn" data-sec="dash" hidden></div>
+  <div class="pn" data-sec="wiki" hidden></div>
   <div class="pn" data-sec="sources" hidden></div>
   <div class="pn" data-sec="agent" hidden></div>
   <div class="pn" data-sec="hub" hidden></div>
-  <div class="pn" data-sec="wiki" hidden></div>
   <div class="pn" data-sec="settings" hidden></div>
 </div></aside>
 <div id="split" role="separator" aria-orientation="vertical" aria-label="사이드바 너비" tabindex="0" hidden></div>
@@ -214,6 +227,7 @@
     <button id="new" type="button" class="btn iconbtn" aria-label="새 프로젝트"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
     <button id="drawer-close" type="button" class="btn quiet iconbtn" aria-label="닫기"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
   </div>
+  <button id="drawer-quick" type="button" class="btn" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>빠른 이동</button>
   <div id="drawer-slot"></div>
   <div class="drawer-foot">
     <button id="dr-ai" type="button"><span class="dot" aria-hidden="true"></span><span class="text">AI 확인 중</span></button>

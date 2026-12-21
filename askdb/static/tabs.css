@@ -24,6 +24,8 @@
 .tb-text{flex:none;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 .tb-text:empty{display:none}
 .tb[data-state=done] .tb-title{font-weight:700;color:var(--ink)}
+.tb[data-state=idle] .tb-glyph,.tb-row[data-state=idle] .tb-glyph{display:none}
+.tb[aria-selected=true] .tb-kind{color:var(--accent)}
 .tb-glyph{display:inline-grid;place-items:center;flex:none;width:14px;height:14px;color:var(--ink3)}
 .tb-glyph .icon{width:14px;height:14px;stroke-width:2}
 .tb-glyph .icon.tb-sq{width:10px;height:10px;fill:currentColor;stroke:none;color:var(--ink2)}

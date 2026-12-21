@@ -19,7 +19,7 @@ import re
 import secrets
 import time
 
-from . import (agent, backends, chats, diagram, diffs, keywords, koguard, modepick, scoped, subwork, textmode, wave_svg, wiki,
+from . import (agent, backends, chats, diagram, diffs, keywords, koguard, modepick, document_language, scoped, subwork, textmode, wave_svg, wiki,
                wiki_build, wiki_fs, wiki_limits, wiki_longgen, schedule)
 from .config import Project
 from .ingest import SECRET_PATTERNS, redact
@@ -58,6 +58,9 @@ CHAT_RULE = ("- [참고 대화]는 사용자가 고른 대화의 질문·답·SQ
              "요약하거나 정리할 때 거기 있는 내용만 씁니다.\n")
 DIGEST_RULE = ("- [참고 노트]와 [참고 대화]는 길어서 askdb가 나눠 읽고 요청에 쓸 내용만 줄여 적은 것입니다. "
                "`### ` 줄은 그 내용이 나온 노트나 대화입니다.\n")
+MDX_RULE = ("- 이 노트는 MDX 입니다. JSX 태그, `import`·`export` 줄, `{…}` 는 그대로 둡니다. 쓸 수 있는 컴포넌트는 "
+            "Callout, Tabs/Tab, Details, Steps/Step, Card, CardGrid, Table, Chart, Kanban, Timeline, Diagram, Mermaid, "
+            "Image 뿐이며 그 밖의 컴포넌트는 새로 넣지 않습니다. 새 노트는 요청이 있을 때만 MDX 로 씁니다.\n")
 NO_CHAT_RULE = ("- 요청이 대화(채팅) 내용을 필요로 하는데 [참고 대화]가 없으면 `불가: 참고에서 대화를 골라 다시 시키세요` 만 씁니다.\n")
 CHAT_HINT = "AI 시키기 창의 '참고 대화'에서 요약할 대화를 고르고 다시 시키세요."
 NO_CHAT = "참고 대화를 찾을 수 없습니다(지웠거나 이 프로젝트의 대화가 아닙니다). 다시 고르세요."
@@ -186,8 +189,11 @@ def check(project: Project, given: dict, store=None) -> dict:
     out = {"mode": mode, "ask": ask, "evidence": evidence, "path": None, "title": "", "base": "",
            "from": 0, "to": 0, "page": None, "only": given.get("only"), "labels": given.get("labels") or [],
            "refs": references(project, given.get("refs"), given.get("path") if mode == "edit" else None),
-           "chats": chat_refs(project, given.get("chats"), store)}
+           "chats": chat_refs(project, given.get("chats"), store), "type": "md"}
+    if given.get("type") not in (None, "md", "mdx"):
+        raise wiki.WikiError("type: md 또는 mdx 입니다.")
     if mode == "new":
+        out["type"] = given.get("type") or "md"
         return out
     path, base, start, end = (given.get(name) for name in ("path", "base", "from", "to"))
     if not isinstance(path, str) or len(path) > 500:
@@ -207,14 +213,19 @@ def check(project: Project, given: dict, store=None) -> dict:
     start, end = at_units(base, start), at_units(base, end)
     if start and base[start - 1] != "\n" or not (end in (0, len(base)) or "\n" in (base[end - 1], base[end])):
         raise wiki.WikiError("from, to: 범위는 줄 단위입니다.")
-    out.update(path=page.rel, title=page.title, base=base, page=page)
+    out.update(path=page.rel, title=page.title, base=base, page=page, type=wiki.page_type(page.rel))
     out.update({"from": start, "to": end})
     return out
 
 
 def reference_text(page: wiki.Page) -> str:
     """A note as it is given for reference: secrets masked, without front matter and askdb's lines."""
-    text = redact(page.raw.decode("utf-8", "replace").replace("\r\n", "\n"), keep_lines=True)[0]
+    text = page.raw.decode("utf-8", "replace").replace("\r\n", "\n")
+    if page.rel.endswith(".mdx"):   # a reference is read, not edited: the words, not the tags
+        from . import mdx
+        front, head, rest = wiki.split_front(text)
+        text = head + mdx.to_md(rest)["markdown"]
+    text = redact(text, keep_lines=True)[0]
     front, _, rest = wiki.split_front(text)
     lines = (rest if front else text).split("\n")
     text = "\n".join(line for line in lines if not (line.startswith(wiki.MARK) or line.rstrip() == wiki.END))
@@ -451,7 +462,7 @@ def one_line(text: str) -> str:
 
 def prompt_for(mode: str, title: str, ask: str, was: str, snippets: list, refs: list = (), talks: list = (),
                template: str | None = None, extra: str = "", digested: bool = False,
-               chats_chosen: bool | None = None) -> tuple[str, int]:
+               chats_chosen: bool | None = None, mdx: bool = False) -> tuple[str, int]:
     """(the prompt, how many snippets it holds). `ask` and `was` hold no secret. `template`: EDIT or NEW by
     `mode` unless given (OUTLINE, SECTION); `extra`: lines after the request (the part, the outline). Nothing
     is left out for length: what is too long for one call never comes here whole (`wiki_longgen`)."""
@@ -461,6 +472,7 @@ def prompt_for(mode: str, title: str, ask: str, was: str, snippets: list, refs: 
     rules += REF_RULE if refs else ""
     rules += CHAT_RULE if talks or chats_chosen else NO_CHAT_RULE
     rules += DIGEST_RULE if digested and (refs or talks) else ""
+    rules += MDX_RULE if mdx else ""
     template = template or (EDIT if mode == "edit" else NEW)
     text = template.format(title=one_line(title), diagram=diagram.WIKI_RULE + wave_svg.WIKI_RULE.rstrip("\n") + "\n" + schedule.wiki_rule(ask), rules=rules)
     text += f"[요청] <<<{fence}\n{ask}\n{fence}>>>\n"
@@ -840,7 +852,7 @@ async def ask_model(call, prompt: str, stage) -> tuple[str, list]:
     `wiki_longgen.MAX_CONTINUE` times and stitched. Never a part of a reply."""
     async def once(text: str) -> tuple[str, list]:
         whole, turns = await wiki_longgen.generate(
-            call, text, lambda turn: stage("rest", rest=(turn, wiki_longgen.MAX_CONTINUE)))
+            call, text, lambda turn: stage("rest", rest=(turn, wiki_longgen.MAX_CONTINUE)), check=False)
         stage("model", rest=None)
         return whole, ([{"code": "joined", "turns": turns, "text": JOINED.format(turns=turns)}] if turns else [])
 
@@ -1028,7 +1040,7 @@ async def checked(call, ask: str, what: str, write, body_of, role) -> object:
     fence = secrets.token_hex(6)
     prompt = (CHECK + f"[요청] <<<{fence}\n{ask}\n{fence}>>>\n[글 이름] {what}\n"
               f"[글] <<<{fence}\n{body[:wiki_longgen.SCOPE_PART]}\n{fence}>>>\n" + wiki_build.TOOL_LINE)
-    verdict = subwork.parse_review((await wiki_longgen.generate(call, prompt))[0])
+    verdict = subwork.parse_review((await wiki_longgen.generate(call, prompt, check=False))[0])
     problems = [*verdict.problems, *verdict.more]
     if not problems:
         return draft
@@ -1066,7 +1078,7 @@ async def consistent(call, team: Team, ask: str, pieces: list[tuple[str, str]], 
     fence = secrets.token_hex(6)
     prompt = (CONSISTENCY + f"[요청] <<<{fence}\n{ask}\n{fence}>>>\n[글] <<<{fence}\n{whole}\n{fence}>>>\n"
               + wiki_build.TOOL_LINE)
-    found = inconsistencies((await wiki_longgen.generate(call, prompt))[0], len(pieces))
+    found = inconsistencies((await wiki_longgen.generate(call, prompt, check=False))[0], len(pieces))
     if not found:
         return bodies, []
 
@@ -1082,7 +1094,7 @@ async def consistent(call, team: Team, ask: str, pieces: list[tuple[str, str]], 
 
 
 async def edit_in_parts(call, team: Team, title: str, ask: str, was: str, snippets: list, refs: list, talks: list,
-                        digested: bool, chats_chosen: bool) -> tuple[str, list, int]:
+                        digested: bool, chats_chosen: bool, mdx: bool = False) -> tuple[str, list, int]:
     """(one reply for the whole scope, notices, how many parts): a scope longer than one call changes is changed
     part by part (`wiki_longgen.split_parts`), each with the same request and material, and put together with the
     blank lines between the parts as they were. A part refused is the whole refused."""
@@ -1098,7 +1110,7 @@ async def edit_in_parts(call, team: Team, title: str, ask: str, was: str, snippe
         part = parts[number - 1]
         prompt, _ = prompt_for("edit", title, ask, part, snippets, refs, talks,
                                extra=PART_NOTE.format(k=number, n=len(parts)) + problem_note(problems),
-                               digested=digested, chats_chosen=chats_chosen)
+                               digested=digested, chats_chosen=chats_chosen, mdx=mdx)
         reply, more = await ask_model(call, prompt, stage)
         notices.extend(more)
         return parse(reply, "edit", part)
@@ -1181,14 +1193,14 @@ async def new_in_one(call, team: Team, ask: str, prompt_of) -> tuple[str, list]:
 
 
 async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list, talks: list, digested: bool,
-                          chats_chosen: bool) -> tuple[str, list, int]:
+                          chats_chosen: bool, mdx: bool = False) -> tuple[str, list, int]:
     """(one reply for the new note, notices, how many sections): an outline first, then each section by a call of
     its own with the outline, the request and the material, several at once, put together under `## ` headings in
     the order of the outline. An outline that cannot be read is one call for the whole note, continued as any."""
     stage = team.stage
     stage("outline", section=None, rest=None)
     prompt, _ = prompt_for("new", "", ask, "", snippets, refs, talks, template=OUTLINE, digested=digested,
-                           chats_chosen=chats_chosen)
+                           chats_chosen=chats_chosen, mdx=mdx)
     reply, notices = await ask_model(call, prompt, stage)
     said = parse(reply, "new")
     heads = [] if said["refused"] else outline_heads(said["body"])
@@ -1196,7 +1208,7 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
         if said["refused"]:
             return reply, notices, 0
         reply, more = await new_in_one(call, team, ask, lambda note: prompt_for(
-            "new", "", ask, "", snippets, refs, talks, extra=note, digested=digested, chats_chosen=chats_chosen)[0])
+            "new", "", ask, "", snippets, refs, talks, extra=note, digested=digested, chats_chosen=chats_chosen, mdx=mdx)[0])
         return reply, merged(notices + more), 0
     fence = secrets.token_hex(6)
     plan = "\n".join(f"{n}. {head}" for n, head in enumerate(heads, 1))
@@ -1205,7 +1217,7 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
         extra = (f"[개요] <<<{fence}\n제목: {said['title']}\n{plan}\n{fence}>>>\n"
                  f"[이번 섹션] {number}/{len(heads)}: {heads[number - 1]}\n") + problem_note(problems)
         prompt, _ = prompt_for("new", "", ask, "", snippets, refs, talks, template=SECTION, extra=extra,
-                               digested=digested, chats_chosen=chats_chosen)
+                               digested=digested, chats_chosen=chats_chosen, mdx=mdx)
         part, more = await ask_model(call, prompt, stage)
         notices.extend(more)
         return parse(part, "edit")
@@ -1257,6 +1269,10 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
     mode, base, start, end, page = (asked[name] for name in ("mode", "base", "from", "to", "page"))
     ask = redact(asked["ask"], keep_lines=True)[0]
     was, kept = guarded(base, start, end) if mode == "edit" else ("", [])
+    language = document_language.Guard(ask, correction=mode == "edit")
+    original_scope = was
+    if mode == "edit" and language.convert:
+        was = await asyncio.to_thread(language.clean, was)
     snippets = []
     if asked["evidence"]:
         stage("search")
@@ -1276,16 +1292,17 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
     refs, talks, material = await read_sources(call, ask, asked["title"], asked["refs"], asked["chats"], stage)
     digested, chosen = bool(material and material["digested"]), bool(asked["chats"])
     sections = 0
+    is_mdx = asked["type"] == "mdx"
     sent = (was, str(snippets), str(refs), str(talks))  # what the model was shown: its names are not strays
     if mode == "edit" and len(was) > wiki_longgen.SCOPE_PART:
         reply, asked_again, sections = await edit_in_parts(call, team, asked["title"], ask, was, snippets, refs, talks,
-                                                           digested, chosen)
+                                                           digested, chosen, is_mdx)
     elif mode == "new" and (digested or team.deep):
-        reply, asked_again, sections = await new_in_sections(call, team, ask, snippets, refs, talks, digested, chosen)
+        reply, asked_again, sections = await new_in_sections(call, team, ask, snippets, refs, talks, digested, chosen, is_mdx)
     else:
         def prompt_of(note: str) -> str:
             return prompt_for(mode, asked["title"], ask, was, snippets, refs, talks, extra=note, digested=digested,
-                              chats_chosen=chosen)[0]
+                              chats_chosen=chosen, mdx=is_mdx)[0]
 
         sent = (prompt_of(""),)
         reply, asked_again = await new_in_one(call, team, ask, prompt_of)
@@ -1293,7 +1310,23 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
     if said["refused"]:
         hint = f" {CHAT_HINT}" if not chosen and CHAT_WORD.search(f"{ask} {said['refused']}") else ""
         raise error(422, "refused", f"모델이 할 수 없다고 답했습니다: {said['refused']}{hint}")
-    now, notices = clean_body(said["body"], was, ask, kept)
+
+    async def rewrite(request):
+        if not budget.left:
+            return None
+        return await call(request + "\n" + wiki_build.TOOL_LINE)
+
+    if not language.convert:
+        language = document_language.Guard(ask, sent)
+    before_check = said["body"]
+    now = await language.checked(before_check, rewrite)
+    now, checked = koguard.guard_text(now, ask, sent)
+    if now != before_check and not checked:
+        checked = "언어 점검: 한자·일본어를 한글로 고쳤습니다."
+    if warning := language.notice(now):
+        checked = "언어 점검: " + warning
+    said["summary"] = language.clean(said["summary"])
+    now, notices = clean_body(now, was, ask, kept)
     notices = asked_again + material_notice(material) + notices
     # The text after the scope is not to become code: a fence the answer leaves open is closed, unless the scope
     # itself ended inside one (its closing line comes after the scope).
@@ -1301,10 +1334,9 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
         now = f"{now.rstrip(chr(10))}\n{fence}"
     if not now.strip():
         raise error(422, "empty", EMPTY)
-    now, checked = koguard.guard_text(now, ask, sent)  # 언어 점검: repaired before it is saved
     notices += [{"code": "koguard", "text": checked}] if checked else []
     if said.get("title"):
-        said["title"] = koguard.guard_text(said["title"], ask, sent)[0]
+        said["title"] = language.clean(koguard.guard_text(said["title"], ask, sent)[0])
 
     title, path, patch = asked["title"], asked["path"], None
     if mode == "new":
@@ -1324,7 +1356,7 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
             notices.append({"code": "uncited", "text": UNCITED})
         unchanged = False
     else:
-        sent_back, _ = clean_body(was, was, ask, kept)   # the scope, answered as it was sent
+        sent_back, _ = clean_body(original_scope, original_scope, ask, kept)   # the scope, answered as it was sent
         line_end = base[start:end].endswith("\n") or (start, end) == (0, len(base)) or start == end
         unchanged = now.strip("\n") == sent_back.strip("\n")
         now = "\n" * (len(was) - len(was.lstrip("\n"))) + now.strip("\n") + ("\n" if line_end else "")

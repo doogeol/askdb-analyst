@@ -2,6 +2,7 @@
 // the log with its undo, the marks (AI folder badge, lock, why) and the 설정 › 정리 card. The server side is
 // askdb/web_autoorg.py; every request here is `${app.base()}/autoorg…`. Nothing from the server reaches the page as markup.
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, openMenu, switchControl, toast, num, when, skeleton } from "./ui.js";
+import { openStructure } from "./orgtree.js";
 
 const UNDO_MS = 30000;  // how long "방금 N개를 정리했습니다 · 되돌리기" stays
 const FAST_MS = 1000, SLOW_MS = 20000;
@@ -124,6 +125,10 @@ function paintSlot(tree) {
       btn("중지", () => cancel(tree), { kind: "quiet small", attrs: { "data-key": `ao-stop-${tree}`, "aria-label": "정리 중지" } })),
     // what the person makes, opens or changes meanwhile is never pulled into this run (autoorg.apply's snapshot)
     h("p", { class: "ao-note", "data-key": `ao-note-${tree}` }, "정리 중 · 새로 만든 항목은 이번 정리에서 제외됩니다"));
+  } else if (pending?.guard) {
+    parts.push(h("div", { class: "ao-line ao-pending ao-guard" }, icon("warn"),
+      h("span", { class: "ao-text" }, "AI가 한 분류로만 묶었습니다"),
+      btn("검토하기", () => openReview(tree), { kind: "small", attrs: { "data-key": `ao-review-${tree}` } })));
   } else if (pending) {
     parts.push(h("div", { class: "ao-line ao-pending" }, icon("spark"),
       h("span", { class: "ao-text" }, `정리 제안 ${num(pending.count)}개가 있습니다`),
@@ -228,6 +233,9 @@ export function openRun(tree, preset = {}) {
 
 // --- the menu -------------------------------------------------------------------------------------
 
+// 폴더 구조 다시 짜기: the multi-level preview of orgtree.js; its apply ends in the same toast with 되돌리기.
+const openStructureOf = (tree) => openStructure(tree, { call, applied: (done) => applied(tree, done), names: NAMES });
+
 export function menu(tree, anchor) {
   const reg = regs.get(tree);
   if (!reg) return;
@@ -238,7 +246,8 @@ export function menu(tree, anchor) {
   const flat = inboxOf(tree) > 0 && (reg.opts.empty?.() || Object.keys(marks.get(tree)?.folders || {}).length === 0);
   const items = [
     { label: "지금 정리…", icon: "spark", sub: "범위를 고르고 시작합니다", onSelect: () => openRun(tree) },
-    flat && { label: "AI가 폴더 구조부터 만들기…", icon: "folder-plus", onSelect: () => openRun(tree, { bootstrap: true }) },
+    flat ? { label: "AI가 폴더 구조부터 만들기…", icon: "folder-plus", onSelect: () => openStructureOf(tree) }
+      : { label: "폴더 구조 다시 짜기…", icon: "folder-plus", sub: "여러 단계 폴더로 다시 나눕니다", onSelect: () => openStructureOf(tree) },
     pending && { label: `정리 제안 ${num(pending.count)}개 검토`, icon: "list-check", onSelect: () => openReview(tree) },
     "sep",
     ...MODES.map(([value, label]) => ({ label: `모드: ${label}`, radio: true, checked: (info?.mode || "suggest") === value,
@@ -246,6 +255,7 @@ export function menu(tree, anchor) {
     "sep",
     { label: "정리 기록", icon: "history", onSelect: () => openLog(tree) },
     { label: "정리 설정…", icon: "gear", onSelect: () => (app.openOrganizeSettings ? app.openOrganizeSettings() : app.go("settings")) },
+    ...(reg.opts.more?.() || []),
     reg.opts.legacy && "sep",
     reg.opts.legacy && { label: reg.opts.legacy.label, icon: "spark", onSelect: reg.opts.legacy.run },
   ];
@@ -303,6 +313,42 @@ async function lock(tree, ids, locked) {
 
 // --- marks: badge, lock, why ----------------------------------------------------------------------
 
+// Why the AI filed an item where it is ("Git 저장소 · .git 폴더 + 원격 주소"), or "" when it did not.
+export const whyOf = (tree, id) => marks.get(tree)?.items?.[id]?.ai?.reason || "";
+// The rules the person made ('이 자료는 항상 …로'): [{ by, value, folder, label }].
+export const pinsOf = (tree) => marks.get(tree)?.pins || [];
+
+// 항상 이 분류로: a rule by host, kind or folder that the next organising applies first.
+export function pinDialog(tree, id, { label, folder, folderName, options }) {
+  const rows = options.map(([value, text], n) => h("label", { class: "check ao-opt" },
+    h("input", { type: "radio", name: "ao-pin", value, checked: n === 0 }), h("span", null, text)));
+  const kept = pinsOf(tree).filter((p) => p.folder === folder);
+  const submit = h("button", { type: "submit", class: "btn primary" }, "규칙 만들기");
+  const dialog = openDialog({
+    title: `항상 ‘${folderName}’로`,
+    body: h("div", { class: "stack" },
+      h("p", null, `‘${label}’과(와) 같은 자료는 다음 정리부터 ‘${folderName}’에 넣습니다. 지금 있는 자료는 옮기지 않습니다.`),
+      h("fieldset", { class: "ao-scopes" }, h("legend", { class: "ao-legend" }, "무엇이 같으면"), rows),
+      kept.length > 0 && h("div", { class: "stack" }, h("p", { class: "help" }, "이 분류의 규칙"),
+        h("ul", { class: "ao-items" }, kept.map((p) => h("li", { class: "ao-item row" },
+          h("span", { class: "grow" }, `${{ host: "호스트", class: "종류", path: "폴더" }[p.by] || p.by} ${p.label || p.value}`),
+          btn("지우기", async (e) => {
+            try { await busy(e.currentTarget, () => call(`/${tree}/pin`, "POST", { by: p.by, value: p.value, remove: true })); await loadMarks(tree); dialog.close(); toast("규칙을 지웠습니다."); } catch (error) { dialog.setError(error); }
+          }, { kind: "small quiet" })))))),
+    footer: [btn("취소", () => dialog.close()), submit],
+    onSubmit: () => busy(submit, async () => {
+      const by = dialog.form.elements["ao-pin"]?.value;
+      if (!by) return;
+      try {
+        const { rule } = await call(`/${tree}/pin`, "POST", { id, by, folder });
+        await loadMarks(tree);
+        dialog.close();
+        toast(`규칙을 만들었습니다: ${rule.label || rule.value} → ‘${folderName}’`);
+      } catch (error) { dialog.setError(error); }
+    }),
+  });
+}
+
 export async function loadMarks(tree) {
   if (!app?.state?.id) return;
   const base = app.base();
@@ -313,6 +359,7 @@ export async function loadMarks(tree) {
   } catch (error) { return; }
   for (const d of decos.get(tree) || []) paintMarks(tree, d);
   paintSlot(tree);
+  regs.get(tree)?.opts.onMarks?.();
 }
 
 // Adds the marks to the rows of a tree. `resolve(root)` -> [{ row, kind: "folder"|"item"|"inbox", id, at? }] (at: the
@@ -411,13 +458,13 @@ export async function openReview(tree) {
           h("span", { class: "ao-itext" }, h("span", { class: "ao-ititle" }, i.title),
             h("span", { class: "help" }, `${i.from || "미분류"} → ${name}${i.reason ? ` · ${i.reason}` : ""}`)))))));
   });
-  const structureEl = structure.length && h("section", { class: "ao-group" }, h("h3", null, "구조 정리"),
+  const structureEl = structure.length > 0 && h("section", { class: "ao-group" }, h("h3", null, "구조 정리"),
     h("ul", { class: "ao-items" }, structure.map((s) => h("li", { class: "ao-item" },
       h("label", { class: "check" }, box(s.op, s.text),
         h("span", { class: "ao-itext" }, h("span", { class: "ao-ititle" }, s.text),
           h("span", { class: "help" }, `${KINDS[s.kind] || s.kind}${s.reason ? ` · ${s.reason}` : ""}`)))))),
     folderDiff(proposal.preview));
-  const titlesEl = titles.length && h("section", { class: "ao-group" }, h("h3", null, "제목"),
+  const titlesEl = titles.length > 0 && h("section", { class: "ao-group" }, h("h3", null, "제목"),
     h("ul", { class: "ao-items" }, titles.map((t) => h("li", { class: "ao-item" },
       h("label", { class: "check" }, box(t.op, `${t.before} 제목 바꾸기`),
         h("span", { class: "ao-itext" }, h("span", { class: "ao-ititle" }, `${t.before} → ${t.after}`),
@@ -430,7 +477,7 @@ export async function openReview(tree) {
   const newFolders = () => {
     const made = new Set();
     for (const g of groups) if (g.target.new && g.items.some((i) => ticked.has(i.op))) made.add(g.target.path || g.target.name);
-    for (const s of structure) if (s.kind === "create_folder" && ticked.has(s.op)) made.add(s.after || s.text);
+    for (const s of structure) if (s.kind === "create_folder" && ticked.has(s.op)) made.add(s.path || s.after || s.text);
     return made.size;
   };
   function sync() {
@@ -445,13 +492,21 @@ export async function openReview(tree) {
     }
     const every = ticked.size === all.size;
     applySome.disabled = ticked.size === 0 || every;
-    applyAll.disabled = false;
+    applyAll.disabled = all.size === 0;
     applyAll.className = `btn ${every ? "primary" : ""}`.trim();
     applySome.className = `btn ${!every && ticked.size ? "primary" : ""}`.trim();
   }
+  const guard = proposal.guard?.kind === "one_folder" && callout("warn",
+    h("p", null, `종류가 다른 항목의 ${num(proposal.guard.share)}%가 ‘${proposal.guard.folder}’ 한 곳으로 가려고 해서 `
+      + `${num(proposal.guard.held)}건은 옮기지 않았습니다. 종류가 분명한 항목만 아래에 남겼습니다.`), {
+      head: "AI가 한 분류로만 묶었습니다",
+      action: h("span", { class: "row" },
+        btn("다시 시도", () => { dialog.close(); openRun(tree); }, { kind: "small", attrs: { "data-key": `ao-guard-retry-${tree}` } }),
+        btn("직접 고르기", () => ignore(true), { kind: "small quiet", attrs: { "data-key": `ao-guard-hand-${tree}` } })) });
   const dialog = openDialog({
     title: `${NAMES[tree]} 정리 제안 · ${num(proposal.count ?? all.size)}개`, wide: true, cls: "ao-review",
     body: h("div", { class: "stack" },
+      guard,
       h("p", { class: "help" }, `${proposal.model ? `${proposal.model}이(가) 만든 제안입니다.` : "규칙만으로 만든 제안입니다."} 옮기기 전에는 아무것도 바뀌지 않습니다.`),
       ...groupEls, structureEl, titlesEl,
       (proposal.notes || []).length > 0 && callout("info", h("ul", { class: "ao-notes" }, proposal.notes.map((n) => h("li", null, n)))),
@@ -471,11 +526,11 @@ export async function openReview(tree) {
       applied(tree, done);
     } catch (error) { dialog.setError(error); }
   }
-  async function ignore() {
+  async function ignore(byHand = false) {
     try {
       await busy(dismiss, () => call(`/${tree}/proposal/dismiss`, "POST", { id: proposal.id }));
       dialog.close();
-      toast("이 제안을 무시했습니다.");
+      toast(byHand ? "제안을 접었습니다. 항목의 메뉴에서 분류를 직접 고르세요." : "이 제안을 무시했습니다.");
       look();
     } catch (error) { dialog.setError(error); }
   }
@@ -566,8 +621,7 @@ export function settingsCard(given, card) {
         h("span", null, label))));
     return h("div", { class: "set-row ao-trow", "data-tree": tree },
       h("div", { class: "set-label" }, h("span", { class: "label" }, info.label || NAMES[tree]),
-        h("p", { class: "help" }, off ? "대시보드 폴더가 생기면 쓸 수 있습니다"
-          : MODES.find(([v]) => v === info.mode)?.[2] || "")),
+        h("p", { class: "help" }, MODES.find(([v]) => v === info.mode)?.[2] || "")),
       h("div", { class: "ao-ctl" }, group,
         switchControl({ label: "자동 구조 관리", checked: info.structure !== false, disabled: off,
           onchange: (next) => save({ trees: { [tree]: { structure: next } } }) }),
@@ -590,7 +644,8 @@ export function settingsCard(given, card) {
     const ready = data.ai?.ready !== false;
     fill(card,
       h("p", { class: "help" }, "새 대화, 노트, 자료가 쌓이면 알맞은 폴더로 옮기거나 새 폴더를 제안합니다. 트리마다 따로 정합니다."),
-      Object.entries(data.trees || {}).map(([tree, info]) => treeRow(tree, info)),
+      // a tree without a folder backend (대시보드 until it has folders) is not offered
+      Object.entries(data.trees || {}).filter(([, info]) => info.available !== false).map(([tree, info]) => treeRow(tree, info)),
       h("div", { class: "set-row" },
         h("div", { class: "set-label" }, h("span", { class: "label" }, "정리 안 된 항목이 쌓이면"),
           h("p", { class: "help" }, "미분류가 이 개수 이상이면 하루 한 번 정리합니다. (5~500)")),

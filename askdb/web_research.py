@@ -44,6 +44,7 @@ def routes(ctx) -> list:
         if not isinstance(getattr(hub, "research", None), dict):
             hub.research = {}
         hub.research.setdefault("tasks", {})
+        hub.research.setdefault("engines", {})  # rid -> the Engine of a running research (skip, retry, 바로 쓰기)
         hub.research.setdefault("reading", 0)
         return hub.research
 
@@ -105,6 +106,15 @@ def routes(ctx) -> list:
             ctx.slots.give_back(self.held.pop())
             return False
 
+    def capacity() -> dict:
+        """The run queue as a research's '지금 N개 진행 (…)' explains it."""
+        connection = research.connection("research").backend
+        total, own = max(1, ctx.slots.total()), ctx.slots.limit(connection)
+        held = ctx.slots.held()
+        reading = sum(state_of(h)["reading"] for h in ctx.hubs.values())  # sub-questions of every research
+        return {"total": total, "connection": own if own < total else None, "others": max(0, held - reading),
+                "free": max(0, total - held)}
+
     @contextlib.asynccontextmanager
     async def writing():
         """The place of a worker's writing or checking call (it reads no warehouse)."""
@@ -147,6 +157,8 @@ def routes(ctx) -> list:
                      "tokens": {"in": tokens[0], "out": tokens[1]}, "artifact": None, "error": None,
                      "backend": state.get("backend") or "", "model": state.get("model") or "", "effort": None,
                      "seconds": state.get("seconds", 0.0), "digest": research.digest(report), "sources": [],
+                     **({"timing": {"line": f"시간 내역: {state['perf'].get('line') or ''}", "steps": [],
+                                    "perf": state["perf"]}} if isinstance(state.get("perf"), dict) else {}),
                      "research": store.id}
             try:
                 hub.store.append(cid, entry)
@@ -180,14 +192,19 @@ def routes(ctx) -> list:
             wiki.index(project)
 
     def launch(name: str, project, hub, rid: str, extra, **options) -> None:
-        tasks = state_of(hub)["tasks"]
+        tasks, engines = state_of(hub)["tasks"], state_of(hub)["engines"]
 
         async def go():
             with apps.clicked():  # started by a person's press, as a question is
-                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra,
+                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra, capacity=capacity,
                                          on_done=posted(project, hub),
                                          owner=f"app:{id(ctx)}", **options)
-                await engine.run()
+                engines[rid] = engine
+                try:
+                    await engine.run()
+                finally:
+                    if engines.get(rid) is engine:
+                        engines.pop(rid, None)
 
         task = asyncio.create_task(go())
         tasks[rid] = task
@@ -356,6 +373,71 @@ def routes(ctx) -> list:
                 await asyncio.wait_for(asyncio.shield(task), 10)
         return {"research": view(project, hub, rid)}
 
+    def engine_of(hub, rid: str):
+        engine = state_of(hub)["engines"].get(rid)
+        return engine if engine is not None and running(hub, rid) else None
+
+    @ctx.api
+    async def write_now(request):
+        """지금까지 모은 것으로 바로 쓰기: a running research stops investigating and writes; a stopped one goes on
+        to the writing from what it found."""
+        _, project, hub, store = ctx.open_store(request)
+        rid = request.path_params["rid"]
+        owned(project, rid)
+        engine = engine_of(hub, rid)
+        if engine is not None:
+            engine.write_now_please()
+            return {"research": view(project, hub, rid)}
+
+        def prepare(project, rid):
+            shown = research.view(project, rid, False)
+            if shown["status"] not in ("stopped", "interrupted", "limit", "failed"):
+                raise ResearchError("진행 중이거나 멈춘 조사에서만 바로 쓸 수 있습니다.", code="stale")
+            state = research.prepare_continue(project, rid)
+            state["write_now"] = True
+            research.Store(project, rid).save_state(state)
+            return state
+        return await run_again(request, prepare)
+
+    async def control(request, what: str) -> dict:
+        _, project, hub = ctx.open_project(request)
+        rid, qid = request.path_params["rid"], request.path_params["qid"]
+        owned(project, rid)
+        engine = engine_of(hub, rid)
+        if engine is None:
+            raise ctx.ApiError(409, "진행 중인 조사에서만 할 수 있습니다.", "stale")
+        if not (engine.skip(qid) if what == "skip" else engine.retry(qid)):
+            raise ctx.ApiError(409, "지금 조사 중인 하위 질문이 아닙니다.", "stale")
+        await asyncio.sleep(0)
+        return {"research": view(project, hub, rid)}
+
+    @ctx.api
+    async def skip_question(request):
+        return await control(request, "skip")
+
+    @ctx.api
+    async def retry_question(request):
+        return await control(request, "retry")
+
+    @ctx.api
+    async def diagnostic(request):
+        """지금 상태 보내기: numbers and states only (no question, page or answer text), to paste to the developer."""
+        _, project, hub = ctx.open_project(request)
+        rid = request.path_params["rid"]
+        store = owned(project, rid)
+        engine = engine_of(hub, rid)
+        if engine is not None:
+            found = engine.diagnostic()
+        else:
+            state, plan = store.state(), store.plan()["questions"]
+            found = {"askdb": "research-diagnostic", "at": research.now(), "phase": state.get("phase"),
+                     "status": research.view(project, rid, False)["status"], "calls": state.get("calls"),
+                     "questions": [{"id": q["id"], "status": q["status"], "sources": q.get("sources"),
+                                    "error": (q.get("error") or "")[:120]} for q in plan],
+                     "perf": {k: v for k, v in (state.get("perf") or {}).items() if k in ("wall_ms", "busy_ms", "line")}}
+        found["version"] = __import__("askdb").__version__
+        return {"text": json.dumps(found, ensure_ascii=False, indent=1), "data": found}
+
     @ctx.api
     async def remove(request):
         _, project, hub = ctx.open_project(request)
@@ -437,7 +519,7 @@ def routes(ctx) -> list:
     async def put_settings(request):
         data = await ctx.body(request)
         changes = {k: data[k] for k in ("confirm_plan", "concurrency", "max_calls", "max_rounds", "web_pages",
-                                        "web_requests") if k in data}
+                                        "web_requests", "watch_seconds") if k in data}
         try:
             await ctx.blocking(research.save_settings, changes)
         except ValueError as exc:
@@ -501,6 +583,10 @@ def routes(ctx) -> list:
             Route(one + "/approve", approve, methods=["POST"]), Route(one + "/stop", stop, methods=["POST"]),
             Route(one + "/continue", resume, methods=["POST"]),
             Route(one + "/questions/{qid}/redo", redo, methods=["POST"]),
+            Route(one + "/questions/{qid}/skip", skip_question, methods=["POST"]),
+            Route(one + "/questions/{qid}/retry", retry_question, methods=["POST"]),
+            Route(one + "/write-now", write_now, methods=["POST"]),
+            Route(one + "/diagnostic", diagnostic, methods=["POST"]),
             Route(one + "/ledger", ledger, methods=["GET"]), Route(one + "/report.md", report, methods=["GET"]),
             Route(one + "/wiki", to_wiki, methods=["POST"])]
 

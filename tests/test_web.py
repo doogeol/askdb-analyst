@@ -24,7 +24,7 @@ import yaml
 from pptx import Presentation
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, chats, cli, keepsession, osdep, retry, review, runq, slides, sources, web, xlsx
+from askdb import agent, backends, chats, cli, keepsession, osdep, retry, review, runq, slides, sources, visual_plan, web, xlsx
 from askdb.config import OVERRIDES_TEMPLATE, Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -272,8 +272,11 @@ def test_project_ids_and_folder_targets(tmp_path, monkeypatch):
         for name in ("..", "%2e%2e", "a%2Fb", "link", "empty", "missing"):
             assert c.get(f"/api/projects/{name}").status_code == 404, name
         assert c.get("/api/status").json()["projects"] == []
-        for name, status in [("..", 400), ("a/b", 400), ("link", 409), ("empty", 409), ("p", 201), ("p", 409)]:
+        for name, status in [("..", 400), ("a/b", 400), ("p", 201), ("p", 409)]:
             assert post(c, "/api/projects", {"name": name}).status_code == status, name
+        for name in ("link", "empty"):  # a taken folder name: the new project's folder is another one
+            assert post(c, "/api/projects", {"name": name}).json() == {"id": f"{name}-2", "name": name}
+        assert (ws / "link").is_symlink() and not any((ws / "empty").iterdir())
 
         sources_url, before = "/api/projects/p/sources", (ws / "p" / "project.yaml").read_text()
         containing = [p for p in ("/private", "/PRIVATE") if Path(p).is_dir()]  # macOS
@@ -552,7 +555,7 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert set(entry) - {"sync_note"} == {"id", "question", "at", "text", "assumptions", "clarification", "sql", "result", "chart",
                           "queries", "tokens", "artifact", "error", "backend", "model", "seconds", "digest",
                           "sources", "evidence", "cite", "effort", "basis", "timing", "connection", "retrieval", "context", "visuals",
-                          "mode_info"}  # numbered evidence is on by default (0.7b)
+                          "mode_info", "visual_plan"}  # numbered evidence is on by default (0.7b)
     assert entry["connection"]["id"] == "claude_api" and "host" not in entry["connection"]  # which connection answered
     assert entry["retrieval"]["keyword_runs"] == 1  # how the documents were found (의미 검색 or keywords alone)
     assert entry["cite"] is True and isinstance(entry["evidence"], list)
@@ -567,7 +570,9 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert ask(synced, cid, "느린 질문").status_code == 202
     running = until(lambda: (r := show(synced, cid)["running"])["queries"] and len(script) == 1 and r)
     assert set(running) == {"chat", "id", "question", "phase", "turn", "phases", "queries", "queued_at",
-                            "started_at", "ahead", "limit", "estimate", "web", "last_activity", "answer_mode", "connection", "connection_label", "position"}
+                            "started_at", "ahead", "limit", "estimate", "web", "last_activity", "answer_mode", "connection", "connection_label", "position",
+                            "perf"}  # 성능: durations and counts only
+    assert running["perf"]["now"]["line"].startswith("지금: ") and "SELECT" not in json.dumps(running["perf"])
     assert (running["connection"], running["connection_label"], running["position"]) == ("claude_api", "Claude API", 0)
     assert (running["chat"], running["phase"], running["ahead"], running["limit"], running["turn"]) == (
         cid, "query", 0, None, 0)
@@ -912,7 +917,7 @@ def test_excel_downloads_and_the_copy_route(synced, gate):
     everything = synced.get(f"{CHATS}/{cid}/markdown").json()
     assert everything == {"text": synced.get(f"{CHATS}/{cid}/export.md").text, "turns": 2}
     turn = synced.get(f"{CHATS}/{cid}/markdown?turn=2").json()
-    assert turn["turns"] == 1 and turn["text"].startswith("## 질문\n\n=또 물어봄\n") and "지역별" not in turn["text"]
+    assert turn["turns"] == 1 and turn["text"].startswith("## 질문\n\n=또 물어봄\n") and "지역별 매출 보여줘" not in turn["text"]  # (a figure's caption may say 지역별)
     upto = synced.get(f"{CHATS}/{cid}/markdown?turn=1&upto=1").json()
     assert upto["turns"] == 1 and upto["text"].startswith("# 지역별 매출 보여줘\n\n## 질문\n\n지역별 매출 보여줘\n")
     assert "=또 물어봄" not in upto["text"]
@@ -1144,7 +1149,7 @@ def test_settings_api(synced, fake_cli):
     shown = synced.get("/api/settings").json()
     assert shown["settings"] == {"backend": None, "opencode": {"model": None}, "claude_api": {"model": None},
                                  "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
+                                 "followups": True, "visuals": "always", "visual_types": visual_plan.default_types(), "visual_max": 4, "proof_skip": True, "proof_override": {},
                                  "answer_mode": "auto", "answer_cache": False, "answer_retries": retry.DEFAULT, "answer_limit": None,
                                  "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
@@ -1174,7 +1179,7 @@ def test_settings_api(synced, fake_cli):
     kept = post(synced, "/api/settings", {"claude_api": {"model": "m"}}, method="PUT").json()["settings"]
     assert kept == {"backend": "opencode", "opencode": {"model": "corp/llm-a"}, "claude_api": {"model": "m"},
                     "direct": backends.direct.defaults(), "cite": True,
-                                 "followups": True, "visuals": "always", "proof_skip": True, "proof_override": {},
+                                 "followups": True, "visuals": "always", "visual_types": visual_plan.default_types(), "visual_max": 4, "proof_skip": True, "proof_override": {},
                                  "answer_mode": "auto", "answer_cache": False, "answer_retries": retry.DEFAULT, "answer_limit": None,
                                  "time_limits": backends.waits.DEFAULTS,
                                  "length": {"mode": "none", "answer_chars": 0, "history_turns": 0},
@@ -1290,9 +1295,9 @@ def test_a_project_is_opened_only_by_the_name_the_disk_lists(tmp_path):
         assert post(c, "/api/projects", {"name": "shop"}).status_code == 201
         assert c.get("/api/projects/shop").status_code == 200
         assert c.get("/api/projects/SHOP").status_code == 404
-        for name in ("CON", "nul", "Com1", "LPT9"):
+        for name in ("CON", "nul", "Com1", "LPT9"):  # Windows device names: shown as typed, kept in another folder
             reply = post(c, "/api/projects", {"name": name})
-            assert (reply.status_code, reply.json()["error"]) == (400, "Windows에서 쓸 수 없는 이름입니다.")
+            assert (reply.status_code, reply.json()) == (201, {"id": f"{name}-2", "name": name})
         assert post(c, "/api/projects", {"name": "com10"}).status_code == 201
 
 

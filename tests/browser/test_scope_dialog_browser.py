@@ -74,6 +74,8 @@ def open_dialog(browser, url, size):
     page.wait_for_selector(".scope-pick", state="visible", timeout=15000)
     page.click(".scope-pick")
     page.wait_for_selector("#dlg[open] .scope-list")
+    # The bottom sheet starts 24px below its final position.
+    page.locator("#dlg").evaluate("d => Promise.allSettled(d.getAnimations().map(a => a.finished))")
     return page
 
 

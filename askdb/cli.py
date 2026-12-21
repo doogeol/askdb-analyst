@@ -8,7 +8,6 @@ import json
 import os
 import signal
 import sys
-import unicodedata
 from pathlib import Path
 
 from . import apps, backends, connections, direct, evals, hub_cli, location, mcp_args, osdep, sources
@@ -623,15 +622,21 @@ def import_command(args) -> None:
     place = location.resolve(Path(args.workspace) if args.workspace else None, osdep.frozen())
     if not place.usable:
         sys.exit(f"이 작업 공간을 쓸 수 없습니다 ({place.state}) {place.detail.get('problem') or place.detail.get('to') or ''}".rstrip())
-    name = unicodedata.normalize("NFC", args.name.strip())
+    from . import projname
+
     try:
         if not any(item["file"] == given.name for item, _ in backup.scan(folder)):
             sys.exit(f"이 폴더에서 askdb 백업 파일을 찾지 못했습니다: {given.name} (파일 이름은 만든 그대로 두세요)")
         place = location.prepare(place)
-        listed = backup.restore(place.path, given.name, name, folder)
+        # `--name` is the display name (spaces allowed); the folder gets an id made from it
+        titles = [projname.title_of(place.path / n) for n in location.projects(place.path)]
+        name, title = projname.resolve_new(args.name, place.path, titles)
+        listed = backup.restore(place.path, given.name, name, folder, title)
+    except projname.BadName as exc:
+        sys.exit(f"가져오지 못했습니다. {exc}")
     except (backup.BackupError, OSError) as exc:
         sys.exit(f"가져오지 못했습니다. {backup.describe(exc)}")
-    print(f"가져왔습니다: {name} ({backends.tilde(str(place.path / name))})")
+    print(f"가져왔습니다: {title} ({backends.tilde(str(place.path / name))})")
     if listed:
         print(f"폴더 자료 {listed}개를 이 PC의 폴더에 연결하세요. 화면의 자료에서 `자료 폴더 다시 연결`을 여세요.")
     else:
@@ -718,7 +723,7 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--max-calls", type=int, help="모델 호출 한도 (0 이면 캐시로 파일·색인만 다시 만듦)")
             p.add_argument("--source", action="append", help="이 자료만 읽기 (반복 가능)")
         if action == "set":
-            p.add_argument("path", help="wiki 아래의 경로, 예: terms/순매출.md")
+            p.add_argument("path", help="wiki 아래의 경로, 예: terms/순매출.md (MDX 노트는 .mdx)")
             p.add_argument("status", choices=["reviewed", "draft", "rejected"])
     p = sub.add_parser("web", help="웹 화면 실행 (이 컴퓨터에서만 접속)")
     p.add_argument("workspace", nargs="?", default=None,
@@ -772,7 +777,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reports", action="store_true", help="리포트 파일(artifacts)도 넣기")
     given = argparse.ArgumentParser(add_help=False)  # `import` takes its folder after `--name`: parsed apart, below
     given.add_argument("zip", help="askdb가 만든 zip 파일")
-    given.add_argument("--name", required=True, help="새 프로젝트 이름")
+    given.add_argument("--name", required=True, help="새 프로젝트 이름 (띄어쓰기 가능, 폴더 이름은 여기서 만들어짐)")
     given.add_argument("workspace", nargs="?", default=None, help="프로젝트들의 상위 폴더 (없으면 설정한 위치, 그것도 없으면 기본 위치)")
     sub.add_parser("import", parents=[given], help="내보낸 파일(zip)이나 백업을 새 프로젝트로 가져오기")
     p = sub.add_parser("doctor", help="AI 연결 진단 결과 출력 (붙여 넣어 보낼 수 있음)")

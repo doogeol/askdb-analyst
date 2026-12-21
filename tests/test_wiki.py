@@ -812,8 +812,10 @@ def test_web_build_and_questions(project, held, monkeypatch):
         assert {p["path"] for p in done["pages"]} >= {"index.md", "terms/순매출.md", "sources/shop.md"}
         assert done["pages"][1]["kind"] and set(done["pages"][1]) == {
             "path", "title", "kind", "status", "origin", "stale", "body", "updated", "sources",
-            "folder", "aliases", "tags", "built", "changed", "html", "bytes",  # the editor's (design §9)
-            "owner", "review_days", "checked", "due", "snoozed"}  # the review cycle (design wiki more §4)
+            "folder", "aliases", "tags", "built", "changed", "html", "mindmap", "bytes",  # the editor's (design §9, mindmap §10)
+            "owner", "review_days", "checked", "due", "snoozed",  # the review cycle (design wiki more §4)
+            "type",  # md | mdx (design mdx §9.4)
+            "ai"}  # written by a model: what 초안 모두 확정 counts (wiki_confirm)
         assert wiki.read_json(project.local / "wiki.json") == {"version": 1, "sources": ["shop"]}
         assert "wiki" not in project.config_path.read_text(encoding="utf-8")
 
@@ -1510,3 +1512,22 @@ def test_a_build_has_no_time_limit_of_its_own(project, scripted, monkeypatch):
     monkeypatch.setattr(wiki_build, "time", NS(monotonic=lambda: next(clock)))  # the build's clock only
     result = asyncio.run(wiki_build.build(project, CHOICE, {"max_calls": None}))
     assert result["stopped"] == "done"
+
+
+def test_repeat_list_checks_all_metadata_but_skips_unchanged_payload(project):
+    with client(project.root.parent) as c:
+        first = c.get(API + "?revision=")
+        assert first.headers["server-timing"].startswith("app;dur=")
+        cached = first.json()
+        assert c.get(API + "?plan=0").json()["plan"] is None
+        assert cached["plan"]["documents"] == 3
+        query = API + "?revision=" + cached["revision"]
+        again = c.get(query).json()
+        assert again["unchanged"] and "pages" not in again and again["build"] == cached["build"]
+        project.wiki.mkdir(exist_ok=True)
+        (project.wiki / "폴더").mkdir(exist_ok=True)
+        (project.wiki / "폴더" / "새 노트.md").write_text("# 추가한 글", encoding="utf-8")
+        changed = c.get(query).json()
+        assert changed["revision"] != cached["revision"]
+        assert any(row["path"] == "폴더/새 노트.md" for row in changed["pages"])
+        assert "revision" not in c.get(API).json()

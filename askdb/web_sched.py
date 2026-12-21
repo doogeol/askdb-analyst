@@ -67,6 +67,7 @@ def routes(ctx) -> list:
     async def listing(request):
         name, project, _ = ctx.open_project(request)
         return {"jobs": [view(name, project, job) for job in sched.jobs(project)[:sched.PAGE]], "note": sched_run.NOTE,
+                "local_time": sched_when.now().astimezone().isoformat(timespec="seconds"),
                 "kinds": kinds(), "defaults": {"budget": sched.BUDGET, "target_wiki": sched.TARGET_WIKI,
                                                "target_chat": sched.TARGET_CHAT},
                 "limits": {"instruction": sched.INSTRUCTION_MOST}}
@@ -111,7 +112,8 @@ def routes(ctx) -> list:
     async def show(request):
         name, project, _, job = found(request)
         return {"job": view(name, project, job),
-                "runs": sched.runs(project, job["id"])[:sched.RUNS_KEPT],
+                "runs": [{**run, "started": sched_when.aware(run["started"]), "ended": sched_when.aware(run["ended"])}
+                         for run in sched.runs(project, job["id"])[:sched.RUNS_KEPT]],
                 "proposals": [summary(project, p) for p in sched.proposals(project, job["id"])[:sched.PAGE]]}
 
     def summary(project, item) -> dict:
@@ -122,12 +124,16 @@ def routes(ctx) -> list:
         name, project, _, job = found(request)
         data = await ctx.body(request)
         old, new = sched.change(project, job["id"], data)
+        reschedule = old["when"] != new["when"] or old["enabled"] != new["enabled"]
+        entry = engine.entries.get((name, job["id"]))
         if data.get("enabled") is True:  # also ends 멈춤
             sched.update_state(project, new["id"], paused=None, blocked=None, fails=0)
         elif data:
             sched.update_state(project, new["id"], blocked=None)
-        if old["when"] != new["when"] or data.get("enabled") is True:
+        if reschedule or data.get("enabled") is True:
             schedule_from_now(project, new)
+        if reschedule and entry and not entry.executing and entry.trigger != "manual":
+            await engine.stop(name, job["id"])
         return {"job": view(name, project, new)}
 
     @api
@@ -145,8 +151,10 @@ def routes(ctx) -> list:
         try:
             sched_model.resolve(project, job)
         except sched_model.Refused as exc:
+            engine.record_attempt(project, job, "manual", "blocked", str(exc))
             raise ctx.ApiError(409, str(exc), "connection_unavailable") from None
         except sched_model.Limited as exc:
+            engine.record_attempt(project, job, "manual", "limit", str(exc))
             raise ctx.ApiError(409, str(exc), "limit") from None
         return {"run": engine.start(name, job["id"], "manual")}, 202
 
@@ -259,7 +267,8 @@ def routes(ctx) -> list:
                 count += waiting
             last = state["last_run"]
             if job["enabled"] and (state["paused"] or state["blocked"]):
-                items.append(item("paused", f"'{job['name']}' 멈춤: {state['paused'] or state['blocked']}", jid))
+                word = "멈춤" if state["paused"] else "연결 불가"
+                items.append(item("paused", f"'{job['name']}' {word}: {state['paused'] or state['blocked']}", jid))
                 count += 1
             elif last and last["result"] == "failed":
                 items.append(item("failed", f"'{job['name']}' 마지막 실행이 실패했습니다.", jid))

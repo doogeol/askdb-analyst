@@ -26,10 +26,10 @@ export function missingFormats(status) {
 
 // One file attached in a chat. The server makes the bundle on the first one. Resolves to
 // {stored, refused}; throws with `status` and `code` when the request itself is refused.
-export async function attach(base, file) {
+export async function attach(base, file, signal) {
   let response;
   try {
-    response = await fetch(`${base}/sources/${ATTACHMENTS}/files`, { method: "POST", body: file,
+    response = await fetch(`${base}/sources/${ATTACHMENTS}/files`, { method: "POST", body: file, signal,
       headers: { "Content-Type": "application/octet-stream", "X-Askdb-Path": encodeURIComponent(file.name || "파일"),
         "X-Askdb-Chat": "1" } });
   } catch {

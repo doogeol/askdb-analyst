@@ -8,6 +8,7 @@ import * as keywords from "./keywords.js";
 import { hooks, linkKey } from "./wikiview.js";
 import { createZoom } from "./wikizoom.js";
 import { LINK_MARK, tablesOf, withoutFront } from "./wikitext.js";
+import { isPage } from "./wikipath.js";
 
 const GONE = "이름이 바뀌었거나 지워졌을 수 있습니다. 위키에서 다시 여세요.";
 const UNSAVED = "저장되지 않은 글이 있어 저장된 내용을 보여 줍니다. 화면에서 고치던 표와 다를 수 있습니다.";
@@ -94,7 +95,7 @@ function cellHooks(project, base, rel, names, links) {
 async function show() {
   const project = given.get("project") || "", rel = given.get("page") || "", n = Number(given.get("n"));
   const parts = rel.split("/");
-  if (!project || project.startsWith(".") || !rel.endsWith(".md") || parts.some((p) => !p || p === "." || p === "..")
+  if (!project || project.startsWith(".") || !isPage(rel) || parts.some((p) => !p || p === "." || p === "..")
     || !Number.isInteger(n) || n < 1) { only("주소가 올바르지 않습니다. 위키에서 다시 여세요."); return; }
   const base = `/api/projects/${encodeURIComponent(project)}`;
   const found = await read(`${base}/wiki/pages/${(rel === "index.md" ? ["index", "index"] : parts).map(encodeURIComponent).join("/")}`);
@@ -103,7 +104,7 @@ async function show() {
   if (given.has("u")) { say(UNSAVED); keep("u", null); } else if (found.draft) say(DRAFT);
   // the listing is read only when a link may lead to another page
   const text = withoutFront(found.text);
-  const listing = text.includes("[[") || text.includes(".md)") ? await read(`${base}/wiki`).catch(() => ({})) : {};
+  const listing = text.includes("[[") || text.includes(".md)") || text.includes(".mdx)") ? await read(`${base}/wiki`).catch(() => ({})) : {};
   const tables = tablesOf(found.text, found.title, rel, new Set((listing.pages || []).map((p) => p.path)));
   const chosen = tables[n - 1];
   if (!chosen) {

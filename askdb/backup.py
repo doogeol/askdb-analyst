@@ -28,7 +28,7 @@ import zipfile
 from pathlib import Path
 from typing import NamedTuple
 
-from . import __version__, location, osdep, uploads
+from . import __version__, location, osdep, projname, uploads
 from .config import Project
 
 MANIFEST = "askdb-backup.json"
@@ -328,7 +328,9 @@ def create(project: Project, kind: str, with_reports: bool = False, options: set
     except (Exception, SystemExit):  # a damaged project.yaml is backed up as it is
         listed = []
     now = dt.datetime.now().replace(microsecond=0)
-    manifest = {"format": FORMAT, "askdb": __version__, "project": name, "created_at": now.isoformat(),
+    title = projname.title_of(project.root)
+    manifest = {"format": FORMAT, "askdb": __version__, "project": name, **({"title": title} if title != name else {}),
+                "created_at": now.isoformat(),
                 "kind": kind, "files": len(members), "bytes": sum(size for *_, size in members),
                 "sources": listed}
     if export is not None:
@@ -416,7 +418,12 @@ def _entry(stamp: str, project: str, kind: str, file: str, where: str, folder: P
             created = dt.datetime.strptime(stamp, STAMP).isoformat()
     except (OSError, ValueError):
         return None
-    return {"file": file, "project": project, "kind": kind, "created_at": created, "bytes": size,
+    title = manifest.get("title")
+    try:
+        title = projname.normalize(title) if isinstance(title, str) else project
+    except projname.BadName:
+        title = project
+    return {"file": file, "project": project, "name": title, "kind": kind, "created_at": created, "bytes": size,
             "askdb": version if isinstance(version, str) else None, "where": where, "checked": result_of(path)}
 
 
@@ -507,8 +514,8 @@ def check_name(workspace: Path, name: str) -> None:
     """`name` may become a project of the workspace."""
     from .web import PROJECT_ID, RESERVED  # web imports this module
 
-    if not (isinstance(name, str) and PROJECT_ID.fullmatch(name)):
-        raise BackupError("프로젝트 이름은 영문·숫자·한글·_·- 로 1~64자여야 합니다.", 400, "bad_name")
+    if not (isinstance(name, str) and PROJECT_ID.fullmatch(name)):  # the folder: projname.make_id makes one
+        raise BackupError("프로젝트 폴더 이름이 올바르지 않습니다.", 400, "bad_name")
     if name.lower() in RESERVED or name.lower() == FOLDER:
         raise BackupError("쓸 수 없는 이름입니다.", 400, "bad_name")
     if os.path.lexists(Path(workspace) / name):
@@ -588,9 +595,10 @@ def folder_sources(manifest: dict) -> int:
     return sum(isinstance(s, dict) and s.get("type") == "folder" for s in listed) if isinstance(listed, list) else 0
 
 
-def restore(workspace: Path, file: str, name: str, folder: Path | None = None) -> int:
-    """A new project `name` from the backup `file` (of `folder`, a scanned place, or of the places of the
-    workspace), or nothing at all. Returns the number of folder sources the backup lists."""
+def restore(workspace: Path, file: str, name: str, folder: Path | None = None, title: str | None = None) -> int:
+    """A new project `name` (its folder) from the backup `file` (of `folder`, a scanned place, or of the
+    places of the workspace), or nothing at all; `title` is its display name (default: `name`). Returns
+    the number of folder sources the backup lists."""
     workspace = Path(workspace)
     path = find(workspace, file, folder)
     check_name(workspace, name)
@@ -604,6 +612,7 @@ def restore(workspace: Path, file: str, name: str, folder: Path | None = None) -
         temp.mkdir()
         try:
             _extract(archive, members, temp)
+            _retitle(temp / "project.yaml", title or name, name)
             with _RESTORING:  # a rename would replace an empty folder of that name
                 check_name(workspace, name)
                 osdep.replace(temp, workspace / name)
@@ -611,6 +620,21 @@ def restore(workspace: Path, file: str, name: str, folder: Path | None = None) -
             osdep.rmtree(temp, ignore_errors=True)
             raise
         return folder_sources(_manifest(archive, archive.getinfo(MANIFEST)))
+
+
+def _retitle(path: Path, title: str, name: str) -> None:
+    """The restored `project.yaml` names the project as the person asked (the backup's own title goes)."""
+    import yaml
+
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return  # a damaged file is restored as it is, and the project shows its folder name
+    if not isinstance(config, dict):
+        return
+    changed = projname.write_title(config, title, name)
+    if changed != config:
+        path.write_text(yaml.safe_dump(changed, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n")
 
 
 # --- the version move ---------------------------------------------------------------------------

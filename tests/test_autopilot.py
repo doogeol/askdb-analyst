@@ -286,13 +286,15 @@ def test_a_chat_question_that_keeps_asking_ends_with_its_question_open(wiki_proj
         assert "어느 기간을 원하시나요?" in entry["text"].split("### 확인할 것")[1]
 
 
-def test_without_the_mode_a_chat_question_is_as_before(wiki_project, connected, monkeypatch):
+def test_even_without_autopilot_legacy_clarifications_get_one_retry(wiki_project, connected, monkeypatch):
     answers = Answers(asks=1)
     monkeypatch.setattr(web, "answer", answers)
     with client(wiki_project.root.parent) as c:
         cid = data_chat(c)
         entry = ask(c, cid)
-        assert len(answers.calls) == 1 and entry["clarification"] == "어느 기간을 원하시나요?" and "autopilot" not in entry
+        assert len(answers.calls) == 2 and entry["clarification"] is None and "autopilot" not in entry
+        assert ap.DIRECT in answers.calls[-1].notes
+        assert entry["text"] == "매출은 100입니다." and entry["assumptions"] == ["기간은 전체로 봤습니다"]
         assert all(ap.NOTE not in (getattr(e, "notes", None) or []) for e in answers.calls)
 
 
@@ -380,3 +382,14 @@ def test_an_edit_job_in_the_mode_stays_a_proposal(wiki_project, wiki_model):
         assert done["error"] is None and "made" not in done["result"]
         assert any("제안으로 남겼습니다" in x for x in done["result"]["log"])
         assert (wiki_project.wiki / rel).read_bytes() == before  # an existing page waits for the person
+
+
+def test_legacy_question_twice_without_auto_mode_is_not_returned_as_a_prompt(wiki_project, connected, monkeypatch):
+    answers = Answers(asks=5)
+    monkeypatch.setattr(web, "answer", answers)
+    with client(wiki_project.root.parent) as c:
+        entry = ask(c, data_chat(c))
+        assert len(answers.calls) == 2
+        assert entry["clarification"] is None and "어느 기간" not in entry["text"]
+        assert entry["assumptions"] and "autopilot" not in entry
+        assert "clarification" not in agent.REPORT_TOOL["input_schema"]["properties"]

@@ -175,8 +175,14 @@ def routes(ctx) -> list:
 
         settings = (await ctx.blocking(backends.load_settings))[0]
         found = await ctx.blocking(webrender.find, True)
+        installed = await ctx.blocking(webrender.installed)
         render = {"available": found is not None, "browser": found.label if found else None,
-                  "message": None if found else webrender.NO_BROWSER, "page_seconds": int(webrender.page_time())}
+                  "message": None if found else webrender.NO_BROWSER, "page_seconds": int(webrender.page_time()),
+                  "start_seconds": webrender.start_seconds(), "start_default": webrender.START_DEFAULT,
+                  "start_min": webrender.START_MIN, "start_max": webrender.START_MAX,
+                  "start_set": settings.get("browser_start_seconds"), "choice": settings.get("render_browser"),
+                  "installed": [{"choice": one.choice, "label": one.label} for one in installed if one.choice],
+                  "last_check": await ctx.blocking(webrender.last_check)}
         return {"ceiling": settings["live_ceiling"], "highest": backends.LIVE_CEILING, "lowest": backends.LIVE_FLOOR,
                 "defaults": {"pages": None, "requests": None, "seconds": None, "mb": 20}, "web_chars": 120_000,
                 "render": render}
@@ -184,14 +190,36 @@ def routes(ctx) -> list:
     @ctx.api
     async def put_live(request):
         data = await ctx.body(request)
+        names = {"ceiling": "live_ceiling", "start_seconds": "browser_start_seconds", "browser": "render_browser"}
+        changes = {name: data[key] for key, name in names.items() if key in data}  # only what was given changes
+        if not changes:
+            raise ctx.ApiError(400, "바꿀 항목(ceiling, start_seconds, browser)이 없습니다.")
         try:
-            backends.update_settings({"live_ceiling": data.get("ceiling")})  # no await before it is written
+            backends.update_settings(changes)  # no await before it is written
         except ValueError as exc:
             raise ctx.ApiError(400, str(exc)) from None
         return await show_live(request)
 
+    @ctx.api
+    async def run_browser_check(request):
+        """The self-test starts the browser of this PC (web.FROM_HERE_ONLY); a run already going answers 409."""
+        from . import webrender
+
+        try:
+            return await ctx.blocking(webrender.diagnose)
+        except webrender.Busy as exc:
+            raise ctx.ApiError(409, str(exc)) from None
+
+    @ctx.api
+    async def show_browser_check(request):
+        from . import webrender
+
+        return await ctx.blocking(webrender.last_check) or {"none": True}
+
     return [Route("/api/settings/proxy", show_proxy, methods=["GET"]),
             Route("/api/settings/live", show_live, methods=["GET"]),
             Route("/api/settings/live", put_live, methods=["PUT"]),
+            Route("/api/settings/live/browser-check", run_browser_check, methods=["POST"]),
+            Route("/api/settings/live/browser-check", show_browser_check, methods=["GET"]),
             Route("/api/settings/proxy", put_proxy, methods=["PUT"]),
             Route("/api/settings/proxy/check", check_proxy, methods=["POST"])]

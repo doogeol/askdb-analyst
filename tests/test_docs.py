@@ -211,7 +211,9 @@ def test_readme_versions_are_current_or_documented() -> None:
     # versions of other programs written next to their names are not askdb versions
     seen = {v for v in seen if not re.search(rf"(OpenCode|Claude Code|Codex|Python|glibc|CLI)\s*{re.escape(v)}", text)}
     assert seen <= known, f"README names versions that are neither {askdb.__version__} nor documented: {sorted(seen - known)}"
-    assert f"version-{askdb.__version__}-" in text or askdb.__version__ in text
+    assert "https://img.shields.io/github/v/release/doogeol/askdb-analyst" in text
+    assert "https://github.com/doogeol/askdb-analyst/releases/latest" in text
+    assert "img.shields.io/badge/version-" not in text
 
 
 # ---------- commands ----------

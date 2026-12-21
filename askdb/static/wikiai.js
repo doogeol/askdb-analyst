@@ -466,7 +466,8 @@ export async function openAssist(opts) {
       ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(evidence && scope.length ? { scope } : {}),
       ...(picks().length ? { refs: picks().map((n) => n.path) } : {}),
       ...(talked().length ? { chats: talked().map((c) => c.id) } : {}),
-      ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: part.from, to: part.to } : { folder }) };
+      ...(mode === "edit" ? { path: opts.path, base: opts.base(), from: part.from, to: part.to }
+        : { folder, ...(opts.type === "mdx" ? { type: "mdx" } : {}) }) };
     show("sending", h("p", { class: "wa-wait" }, h("span", { class: "spin", "aria-hidden": "true" }),
       h("span", { role: "status" }, "보내는 중")), [shutButton()]);
     let reply;
@@ -487,7 +488,7 @@ export async function openAssist(opts) {
     drafts.delete(keyOfDraft);
     added(project, { id: reply.id, kind: "wiki", autopilot: delegate, stage: evidence ? "search" : "model", mode,
       path: mode === "edit" ? opts.path : null, title: mode === "edit" ? opts.title : "", ask: wanted, folder,
-      refs: given.refs || [], chats: given.chats || [], scope: given.scope || [], target: mode === "edit" ? `wiki:${opts.path}` : null });
+      refs: given.refs || [], chats: given.chats || [], scope: given.scope || [], type: given.type || "md", target: mode === "edit" ? `wiki:${opts.path}` : null });
     dialog.close();
     toast(SENT);
   }
@@ -642,7 +643,7 @@ async function review(job) {
       dialog.setError(null);
       const done = () => { dialog.close(); discardJob(job); };
       try {
-        if (mode === "new") await hooks.create(result, { title, folder, close: done });
+        if (mode === "new") await hooks.create(result, { title, folder, type: job.type === "mdx" ? "mdx" : "md", close: done });
         else await hooks.apply(result, job.path, { close: done });
       } catch (error) {
         apply.disabled = false;

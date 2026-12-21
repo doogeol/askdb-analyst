@@ -1,0 +1,75 @@
+[
+ {
+  "name": "docusaurus page",
+  "source": "---\nid: intro\ntitle: Intro\n---\n\nimport Tabs from '@theme/Tabs';\nimport TabItem from '@theme/TabItem';\n\n# Getting started\n\nInstall the package.\n\n<Tabs groupId=\"os\">\n  <TabItem value=\"mac\" label=\"macOS\" default>\n\n  ```bash\n  brew install thing\n  ```\n\n  </TabItem>\n  <TabItem value=\"win\" label=\"Windows\">\n\n  Use the installer.\n\n  </TabItem>\n</Tabs>\n\n:::note\nDocusaurus admonition stays text.\n:::\n\n## Next\n\nSee [the guide](./guide.md).\n",
+  "lowered": "# Getting started\n\nInstall the package.\n\n**지원하지 않는 컴포넌트: <TabItem>**\n\n````mdx\n<TabItem value=\"mac\" label=\"macOS\" default>\n\n  ```bash\n  brew install thing\n  ```\n\n  </TabItem>\n````\n\n**지원하지 않는 컴포넌트: <TabItem>**\n\n```mdx\n<TabItem value=\"win\" label=\"Windows\">\n\n  Use the installer.\n\n  </TabItem>\n```\n\n:::note\nDocusaurus admonition stays text.\n:::\n\n## Next\n\nSee [the guide](./guide.md).\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 2
+   },
+   {
+    "code": "esm",
+    "line": 3
+   },
+   {
+    "code": "unknown_component",
+    "line": 10,
+    "name": "TabItem"
+   },
+   {
+    "code": "unknown_component",
+    "line": 17,
+    "name": "TabItem"
+   }
+  ]
+ },
+ {
+  "name": "nextra page",
+  "source": "import { Callout, Tabs, Tab } from 'nextra/components'\n\nexport const meta = { title: \"Nextra\" }\n\n# Nextra style\n\n<Callout type=\"warning\">\n  Be careful with **this**.\n</Callout>\n\n<Tabs items={['npm', 'yarn']}>\n  <Tab>`npm i foo`</Tab>\n  <Tab>`yarn add foo`</Tab>\n</Tabs>\n\n<Steps>\n\n### Step one\n\nDo the first thing.\n\n### Step two\n\nDo the second thing.\n\n</Steps>\n",
+  "lowered": "# Nextra style\n\n> [!warn]\n> Be careful with **this**.\n\n**탭 1**\n\n`npm i foo`\n\n**탭 2**\n\n`yarn add foo`\n\n### Step one\n\nDo the first thing.\n\n### Step two\n\nDo the second thing.\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 3
+   }
+  ]
+ },
+ {
+  "name": "starlight page",
+  "source": "import { Card, CardGrid, Aside } from '@astrojs/starlight/components';\n\n<Aside type=\"caution\" title=\"Heads up\">\n  This is unknown here.\n</Aside>\n\n<CardGrid>\n  <Card title=\"Fast\" href=\"/fast/\">Very fast.</Card>\n  <Card title=\"Safe\">Nothing runs.</Card>\n</CardGrid>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Aside>**\n\n```mdx\n<Aside type=\"caution\" title=\"Heads up\">\n  This is unknown here.\n</Aside>\n```\n\n**[Fast](/fast/)**\n\nVery fast.\n\n**Safe**\n\nNothing runs.\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Aside"
+   }
+  ]
+ },
+ {
+  "name": "mdx docs with exports and data",
+  "source": "export const rows = [\n  { name: \"alpha\", count: 1 },\n  { name: \"beta\", count: 22 },\n]\n\n# Report\n\n<Table data={rows} />\n\n<Chart type=\"bar\" title=\"Counts\" data={rows} />\n",
+  "lowered": "# Report\n\n| name | count |\n| --- | --- |\n| alpha | 1 |\n| beta | 22 |\n\n**Counts**\n\n| name | count |\n| --- | --- |\n| alpha | 1 |\n| beta | 22 |\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "readme style html in markdown escaped",
+  "source": "# Project\n\n<p align=\"center\">\n  <img src=\"logo.png\" width=\"100\">\n</p>\n\nRun \\<command> to start.\n",
+  "lowered": "# Project\n\n<p align=\"center\">\n  <img src=\"logo.png\" width=\"100\">\n</p>\n\nRun <command> to start.\n",
+  "notes": []
+ }
+]

@@ -90,10 +90,13 @@ def make_env(kind, tmp_path):
         project.init()
         project.save({"sources": []})
 
+        empty = tmp_path / "empty"  # a folder with no file: its kind is unknown, so the generic tests decide
+        empty.mkdir(exist_ok=True)
+
         def add(title, folder=None, text=""):
             config = project.load()
             config["sources"] = [*(config.get("sources") or []),
-                                 {"name": title, "type": "folder", "path": str(tmp_path / "shop")}]
+                                 {"name": title, "type": "folder", "path": str(empty)}]
             project.save(config)
             if folder:
                 categories.assign(project, title, folder)

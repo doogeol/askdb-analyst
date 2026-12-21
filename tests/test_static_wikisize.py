@@ -74,7 +74,7 @@ def test_long_notes_are_drawn_in_parts_with_more():
     assert "pageText(shown, found.title, found.sources || [], true)" in wiki   # 읽기 grows
     assert "renderEditing(edit, value, true)" in wiki                            # the preview grows
     # the block view needs every block: a text past what markdown.js reads at once opens as source
-    assert "const tooBigToDraw = (text) => text.length > WHOLE ||" in wiki
+    assert "const tooBigToDraw = (text, path = page?.path) => noBlocks(path) || text.length > WHOLE" in wiki   # and an `.mdx` note has no blocks
     assert 'if (view === "block" && tooBigToDraw(text ?? body)) view = "edit";' in wiki
     # tables of later parts get their window links, counted as tablesOf counts them
     assert "onGrown(root, () => tableLinks(root, options))" in wiki

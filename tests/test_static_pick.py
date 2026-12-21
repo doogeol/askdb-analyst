@@ -1,5 +1,4 @@
-"""무조건 다이얼로그 (the page side): picker.js opens the computer's own selection window, paths.js writes a path the
-way its computer writes it, and every box on the page that takes a filesystem path has a 선택… button."""
+"""The page uses only askdb’s server-side file browser."""
 import json
 import re
 import shutil
@@ -28,6 +27,8 @@ NOT_A_LOCAL_PATH = {
     ("data.js", "id, autocomplete: \"off\", spellcheck: \"false\", \"data-key\": id,\n    oninput"): "typing the folder's name to confirm a delete",
     ("data.js", "`${id}-old`"): "the old prefix of folders that are not on this PC any more (nothing there to choose)",
     ("settings.js", '("base_url"'): "the AI server's web address (its API path is a URL, not a file)",
+    ("settings.js", 'id: "rename-name"'): "a project's display name (its folder name is only shown)",
+    ("settings.js", 'id: "restore-name"'): "the new project's display name (its folder name is only shown)",
     ("sources.js", "...attrs })"): "the helper that makes the add dialog's boxes: its uses are checked one by one",
     ("agentjobs.js", "`${p}-chat`"): "the name of askdb's own chat folder a scheduled job writes into",
     ("agentjobs.js", "`${p}-folder`"): "the wiki folder a scheduled job writes into (the wiki's own tree)",
@@ -56,25 +57,12 @@ def test_the_new_scripts_are_served_and_checked():
     assert "import" not in read("paths.js")  # pure: the parity test loads it alone
 
 
-def test_pick_path_opens_the_window_at_once_and_is_never_silent():
+def test_paths_are_chosen_inside_the_app_only():
     text = read("picker.js")
-    assert 'const PICK = "/api/pick";' in text and 'const PICK_CANCEL = "/api/pick/cancel";' in text
-    assert 'request(PICK, "POST", body)' in text and 'request(PICK_CANCEL, "POST", {})' in text
-    assert 'export const WAITING = "선택 창이 열려 있습니다 (다른 창 뒤에 있으면 작업 표시줄을 확인하세요)";' in text
-    panel = text[text.index("function waitingPanel("):text.index("// What the server or the shell answered")]
-    assert 'role: "status"' in panel and "WAITING" in panel
-    assert 'btn("다시 띄우기"' in panel and 'btn("취소"' in panel
-    body = text[text.index("async function attempt("):text.index("function fallback(")]
-    # the desktop app's shell first, unless the server is remote; a refusal goes on to the server
-    assert 'shell.call("pick"' in body and "!isRemote()" in body
-    assert 'got.status === "fallback"' in body and "return fallback(" in body
-    assert 'first.error?.code === "busy"' in body  # a window already open is said, not swallowed
-    assert body.index("request(PICK_CANCEL") < body.index("continue;  // 다시 띄우기")
-    assert "이 PC에서 선택 창을 열 수 없어 askdb 안에서 고릅니다." in text
-    for reason in ("no_dialog", "remote", "failed"):
-        assert re.search(rf"\b{reason}: \"[^\"]+\"", text), reason
-    # askdb's own browser lists files through /api/pick/list
-    assert 'const PICK_LIST = "/api/pick/list";' in text and "request(PICK_LIST" in text
+    assert '"/api/pick"' not in text and "/api/pick/cancel" not in text
+    assert 'shell.call("pick"' not in text
+    assert "await browseDialog(" in text and "dialog.showModal()" in text
+    assert "request(PICK_LIST" in text and "show_hidden" in text
     # a path only ever in a request body
     assert not re.search(r"`/api/pick[^`]*\$\{", text) and not re.search(r"[\"']/api/pick[^\"']*[\"']\s*\+", text)
 
@@ -108,8 +96,8 @@ def test_the_add_dialog_and_the_folder_field_open_the_window():
     assert "filters: OUTLOOK" in sources and '"Outlook 데이터 파일"' in read("picker.js")
     assert "droppedPath(transfer)" in sources
     field = data[data.index("export function folderField("):data.index("// PUT /api/data, with the refusals")]
-    assert 'btn("폴더 선택…"' in field and "`${id}-pick`" in field and "pickPath({" in field
-    assert "onFallback:" in field and "`${id}-find`" in field  # askdb's browser only where no window opens
+    assert 'btn("폴더 선택…"' in field and "`${id}-pick`" in field and "browse()" in field
+    assert "onFallback:" not in field and "folderBrowser(" in field
 
 
 def enclosing(text, at):
@@ -158,7 +146,7 @@ def test_every_path_box_has_a_choose_button():
             continue
         function, region = enclosing(text, start)
         if (name, function) in WIRED_INSIDE:
-            assert "선택…" in region and ("pickPath(" in region or "pickButtons(" in region), (name, function)
+            assert "선택…" in region and ("folderBrowser(" in region or "pickButtons(" in region), (name, function)
             wired.append((name, function))
             continue
         key = re.search(r'"data-key": ((?:"[^"]*"|`[^`]*`))', call) or re.search(r'^\("(\w+)"', call)

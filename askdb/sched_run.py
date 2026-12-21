@@ -17,7 +17,7 @@ import time
 import traceback
 import uuid
 
-from . import apps, autosync, backends, chats, connections, share, sched, sched_model, sched_when, sched_wiki, subwork
+from . import apps, autosync, backends, chats, connections, document_language, share, sched, sched_model, sched_when, sched_wiki, subwork
 from .config import Project
 from .ingest import redact
 
@@ -28,9 +28,9 @@ PAUSE_AFTER = 3  # failed runs in a row
 MIN_FREE = 500_000_000  # bytes: a job stops before writing on a disk as full as this
 ERROR_MOST = 300
 WORDS = {"ok": "성공", "nothing": "바뀐 자료 없음", "partial": "일부 완료", "failed": "실패", "stopped": "중지됨",
-         "limit": "한도에 닿아 멈춤", "interrupted": "중단됨"}
+         "limit": "한도에 닿아 멈춤", "interrupted": "중단됨", "blocked": "연결 불가", "missed": "건너뜀"}
 CEILING = "한 번에 쓸 수 있는 한도에 닿아 멈췄습니다. 남은 일은 다음 실행에서 합니다."
-NOTE = "askdb가 켜져 있을 때만 실행됩니다. 꺼져 있던 동안 놓친 작업은 켠 뒤 한 번 실행합니다."
+NOTE = "askdb가 켜져 있을 때만 실행됩니다. 실행 시각은 askdb를 실행한 PC 기준입니다. 놓친 실행은 작업별 설정에 따라 한 번 보충하거나 건너뜁니다."
 
 
 _RESERVED: contextvars.ContextVar[bool] = contextvars.ContextVar("askdb_sched_reserved", default=False)
@@ -65,6 +65,8 @@ class Entry:
     total: int = 0
     started: str | None = None
     executing: bool = False
+    waiting_for: str | None = None
+    delayed: str | None = None
     stop: bool = False
     task: asyncio.Task | None = None
     crew: subwork.Crew | None = None  # the sub-workers of a parallel kind while its steps run
@@ -98,7 +100,10 @@ class Run:
             if self.entry.stop:
                 raise Stopped()
             if not self.hub.sync.get("running"):
+                self.entry.waiting_for = None
                 break
+            self.entry.waiting_for = "동기화가 끝나면 이어서 실행합니다."
+            self.entry.delayed = "동기화가 끝날 때까지 대기했습니다."
             await asyncio.sleep(WAIT_POLL)
         if shutil.disk_usage(self.project.root).free < MIN_FREE:
             raise sched.SchedError("디스크에 남은 공간이 거의 없어 멈췄습니다.", 409, "disk")
@@ -136,6 +141,7 @@ class Run:
     async def model(self, purpose: str, prompt: str) -> str:
         await self.checkpoint()
         self.count_call()
+        prompt = document_language.told(prompt)
         try:
             reply = await sched_model.run_model(self.ctx, self.job, purpose, prompt, project=self.project,
                                                 choice=self.choice)
@@ -159,11 +165,14 @@ class Engine:
 
     def may_go(self, entry: Entry, hub) -> bool:
         going = [e for e in self.entries.values() if e.executing]
-        if len(going) >= JOBS_AT_ONCE or any(e.name == entry.name for e in going):
-            return False
-        if hub.sync.get("running") or hub.backup.get("running") or self.ctx.maintenance.get("moving"):
-            return False
-        return entry.trigger == "manual" or time.monotonic() - hub.last_ask >= autosync.ASK_QUIET
+        entry.waiting_for = (
+            "동기화가 끝나면 실행합니다." if hub.sync.get("running") else
+            "백업이나 자료 이동이 끝나면 실행합니다." if hub.backup.get("running") or self.ctx.maintenance.get("moving") else
+            "다른 예약 작업이 끝나기를 기다리고 있습니다." if len(going) >= JOBS_AT_ONCE or any(e.name == entry.name for e in going) else
+            "최근 질문이 있어 잠시 뒤에 실행합니다." if entry.trigger != "manual" and time.monotonic() - hub.last_ask < autosync.ASK_QUIET else None)
+        if hub.sync.get("running"):
+            entry.delayed = "동기화가 끝날 때까지 대기했습니다."
+        return entry.waiting_for is None
 
     def start(self, name: str, jid: str, trigger: str) -> str:
         """The run id of a new run of the job; SchedError 409 "running" when it waits or runs already."""
@@ -173,6 +182,7 @@ class Engine:
         job = sched.get(project, jid)
         rid = sched.new_id("r", 12, {r["id"] for r in sched.runs(project, jid)})
         entry = self.entries[name, jid] = Entry(name, jid, rid, trigger, job["name"])
+        self.may_go(entry, hub)
         entry.task = asyncio.create_task(self.execute(entry, project, hub))
         entry.task.add_done_callback(lambda task: self.entries.pop((name, jid), None))
         return rid
@@ -207,7 +217,7 @@ class Engine:
                 try:
                     choice = sched_model.resolve(project, job)
                 except sched_model.Refused as exc:
-                    self.blocked(project, job, str(exc))
+                    self.record_attempt(project, job, entry.trigger, "blocked", str(exc), entry.rid)
                     return
                 run = Run(self, entry, project, hub, job, choice)
                 sched.update_state(project, entry.jid, blocked=None,
@@ -235,12 +245,22 @@ class Engine:
         except sched.SchedError:
             pass  # the job was deleted while it ran
 
-    def blocked(self, project, job: dict, reason: str) -> None:
-        """The connection cannot be used: no run, the job waits with the reason until the next slot."""
-        state = sched.state_of(project, job["id"])
-        due = sched_when.next_due(job["when"], sched_when.now())
-        sched.update_state(project, job["id"], blocked=short(reason), running=None, catching=False,
-                           next_due=due and sched_when.stamp(due) if job["when"]["every"] != "off" else state["next_due"])
+    def record_attempt(self, project, job: dict, trigger: str, result: str, reason: str, rid=None) -> None:
+        """A slot skipped or refused before a model call. Never count it as a crash or spend its budget."""
+        jid = job["id"]
+        rid = rid or sched.new_id("r", 12, {r["id"] for r in sched.runs(project, jid)})
+        now = sched_when.now()
+        stamp = sched_when.stamp(now)
+        sched.save_run(project, {"id": rid, "job": jid, "started": stamp, "ended": stamp, "trigger": trigger,
+                                 "result": result, "word": WORDS[result], "calls": 0, "tokens": None,
+                                 "pages": {"created": [], "updated": [], "proposed": [], "skipped": []},
+                                 "error": short(reason), "undone": False, "can_undo": False})
+        changes = {"last_run": {"id": rid, "at": stamp, "result": result},
+                   "blocked": short(reason) if result == "blocked" else None}
+        if trigger != "manual":
+            due = sched_when.next_due(job["when"], now)
+            changes.update(next_due=due and sched_when.stamp(due), catching=False)
+        sched.update_state(project, jid, **changes)
 
     async def go(self, run: Run) -> tuple[str, str | None]:
         kind = sched.KINDS[run.job["kind"]]
@@ -316,7 +336,7 @@ class Engine:
         record = {"id": entry.rid, "job": entry.jid, "started": entry.started or sched_when.stamp(sched_when.now()),
                   "ended": sched_when.stamp(sched_when.now()), "trigger": entry.trigger, "result": result,
                   "word": WORDS[result], "calls": run.calls if run else 0, "tokens": None, "pages": pages,
-                  "error": error, "undone": False,
+                  "error": error, "undone": False, "delay": entry.delayed,
                   "can_undo": any(sched.journal_read(project, entry.rid))}
         sched.save_run(project, record)
         fails, paused = state["fails"], state["paused"]
@@ -325,9 +345,13 @@ class Engine:
             if fails >= PAUSE_AFTER:
                 paused = f"{PAUSE_AFTER}번 연속 실패해 멈췄습니다. {error or ''}".strip()
         elif result in ("ok", "nothing", "partial"):
-            fails = 0
-        due = sched_when.next_due(job["when"], sched_when.now()) if job["when"]["every"] != "off" else None
-        sched.update_state(project, entry.jid, running=None, fails=fails, paused=paused, catching=False,
+            fails, paused = 0, None
+        # A test run or an edit during execution must not move a future scheduled slot.
+        now = sched_when.now()
+        due = sched_when.parse(state["next_due"])
+        if due is None or due <= now:
+            due = sched_when.next_due(job["when"], now)
+        sched.update_state(project, entry.jid, running=None, fails=fails, paused=paused, catching=False, blocked=None,
                            next_due=due and sched_when.stamp(due),
                            last_run={"id": entry.rid, "at": record["ended"], "result": result})
         if wrote:
@@ -363,7 +387,12 @@ class Engine:
                     if not job["enabled"] or state["paused"] or job["when"]["every"] == "off":
                         continue
                     when = {**job["when"], "catch_up": True} if cut else job["when"]  # a cut run is due again
-                    due, late = sched_when.at_start(when, sched_when.parse(state["next_due"]), started, catching)
+                    previous = sched_when.parse(state["next_due"])
+                    due, late = sched_when.at_start(when, previous, started, catching)
+                    if previous and previous < started and not late:
+                        self.record_attempt(project, job, "schedule", "missed",
+                                            f"{previous:%Y-%m-%d %H:%M}에 askdb가 꺼져 있었고 놓친 실행 보충이 꺼져 있습니다.")
+                        continue
                     catching += late
                     sched.update_state(project, job["id"], next_due=due and sched_when.stamp(due),
                                        catching=late or state["catching"])
@@ -395,6 +424,11 @@ class Engine:
                         continue
                     due = sched_when.parse(state["next_due"])
                     what, after = sched_when.decide(job["when"], due, moment, state["catching"])
+                    if (due and after != due and not job["when"]["catch_up"] and
+                            sched_when.overdue_long(job["when"], due, moment)):
+                        self.record_attempt(project, job, "schedule", "missed",
+                                            f"{due:%Y-%m-%d %H:%M}에 예약 확인이 지연됐습니다. 절전 또는 앱 상태를 확인하세요. 놓친 실행 보충이 꺼져 있습니다.")
+                        continue
                     if after != due:
                         sched.update_state(project, job["id"], next_due=after and sched_when.stamp(after))
                     if what == "run":
@@ -426,14 +460,20 @@ class Engine:
         kind = ("running" if entry and entry.executing else "waiting" if entry else "idle" if not job["enabled"]
                 else "paused" if reason else "failed" if last and last["result"] == "failed"
                 else "proposals" if waiting else "idle")
-        if reason is None and word == "실패":
+        if state["blocked"] and not state["paused"] and job["enabled"] and not entry:
+            word, kind = WORDS["blocked"], "blocked"
+        if entry:
+            reason = entry.waiting_for
+        elif not reason and last and last["result"] in ("failed", "limit", "missed", "partial"):
             reason = last["error"]
-        note = "꺼짐" if not job["enabled"] else "멈춰 있습니다" if reason and state["paused"] or state["blocked"] else ""
+        note = "꺼짐" if not job["enabled"] else "멈춰 있습니다" if state["paused"] else ""
         off = job["when"]["every"] == "off"
         due = sched_when.parse(state["next_due"])
         if not off and due is None and not note:
             due = sched_when.next_due(job["when"], moment)
         due = None if off or not job["enabled"] or state["paused"] else due
+        if entry and due and due <= moment:
+            due = None  # the current slot is already queued
         line = sched_when.line(job["when"], sched_when.parse(last["ended"]) if last else None,
                                last["word"] if last else "", due, moment, note)
         running = None
@@ -441,7 +481,7 @@ class Engine:
             running = {"run": entry.rid, "step": entry.step, "done": entry.done, "total": entry.total,
                        "workers": entry.crew.view() if entry.crew else None}
         return {**job, "status": {
-            "estimate": estimate_of(job),
+            "estimate": estimate_of(job), "catching": bool(due and state["catching"]),
             "state": kind, "word": word, "line": line, "reason": reason,
             "next_due": due and due.astimezone().isoformat(timespec="seconds"),
             "last_run": last and {"id": last["id"], "at": sched_when.aware(last["ended"]), "result": last["result"],
@@ -482,11 +522,13 @@ def chat_store(project, hub) -> chats.ChatStore:
 def chat_for(store: chats.ChatStore, job: dict, state: dict) -> str:
     """The conversation this run writes into: the job's one (`same_chat`) or a new one in its folder."""
     nodes = {n["id"]: n for n in store.tree()[1]}
+    wanted = job["target"]["chat_folder"]
     if job["same_chat"] and state["chats"]:
         node = nodes.get(state["chats"][-1])
-        if node and node["type"] == "chat" and node["count"] < chats.MAX_ENTRIES:
+        parent = nodes.get(node.get("parent")) if node else None
+        if (node and node["type"] == "chat" and node["count"] < chats.MAX_ENTRIES and parent
+                and parent["parent"] is None and parent["title"] == wanted):
             return node["id"]
-    wanted = job["target"]["chat_folder"]
     folder = next((n["id"] for n in nodes.values()
                    if n["type"] == "folder" and n["parent"] is None and n["title"] == wanted), None)
     folder = folder or store.create("folder", None, wanted)["id"]

@@ -50,7 +50,11 @@ function writeLocal(prefs) {
 
 async function send(method, body) {
   const options = { method, headers: { "Content-Type": "application/json" } };
-  if (body) options.body = JSON.stringify(body);
+  if (body) {
+    options.body = JSON.stringify(body);
+    // Keep small writes alive across reloads, including a write already in flight.
+    options.keepalive = new Blob([options.body]).size < 60 * 1024;
+  }
   const response = await fetch(URL, method === "GET" ? { method } : options);
   const reply = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(reply.error || `HTTP ${response.status}`), { status: response.status });
@@ -85,15 +89,24 @@ export async function sync() {
   return mine;
 }
 
+function flush() {
+  if (timer === null || !enabled) return;
+  clearTimeout(timer);
+  timer = null;
+  send("PUT", { prefs: latest() }).catch(() => {
+    // Kept in the cache; the next change sends them again.
+  });
+}
+
+// A hidden page can be frozen or replaced before a queued write runs. Only flush a pending
+// change so an idle window cannot overwrite a newer preference saved by another window.
+window.addEventListener("pagehide", flush);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
+
 // A preference changed: send them all a moment later (one request for a burst of changes).
 export function changed(now) {
   latest = now;
   if (!enabled) return;
   clearTimeout(timer);
-  timer = setTimeout(() => {
-    timer = null;
-    send("PUT", { prefs: latest() }).catch(() => {
-      // Kept in the cache; the next change sends them again.
-    });
-  }, 400);
+  timer = setTimeout(flush, 400);
 }

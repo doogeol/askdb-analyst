@@ -30,7 +30,13 @@ def resolve(project, job: dict):
     request = ({"connection": job["connection"], "model": job.get("model"), "effort": None}
                if job.get("connection") else None)
     try:
+        if job.get("model") and not request:
+            selected = connections.named_level(settings, project, PURPOSE, None, None)
+            backend = selected[1] if selected else backends.choose(settings).backend
+            request = {"connection": backend, "model": job["model"]}
         choice = connections.require(settings, project, PURPOSE, request=request, file_error=file_error)
+        if job.get("model") and choice.model != job["model"]:
+            raise Refused("선택한 연결에서 이 모델을 사용할 수 없습니다. 모델 이름을 확인하거나 비워 두세요.")
     except connections.ConnectionUnavailable as exc:
         raise Refused(connections.refusal_text(exc.refusal).split("\n")[0]) from None
     except backends.BackendError as exc:

@@ -174,7 +174,7 @@ def _scan_line(out: dict, number: int, offset: int, line: str) -> None:
             if sized:
                 alt, width = sized[1], int(sized[2])
             out["images"].append({**entry, "alt": alt, "width": width})
-        elif _path_of(src).lower().endswith(".md"):
+        elif _is_page(_path_of(src)):
             out["links"].append({**entry, "kind": "md", "label": found[2]})
     for found in TAG.finditer(line):
         if any(a <= found.start() < b for a, b in spans):
@@ -192,16 +192,66 @@ def _path_of(src: str) -> str:
 
 # --- names ------------------------------------------------------------------------------------
 
+def _is_page(path: str) -> bool:
+    """A path that names a page: it ends in `.md` or `.mdx` (design mdx D1)."""
+    return path.lower().endswith((".md", ".mdx"))
+
+
+def _noext(rel: str) -> str:
+    low = rel.lower()
+    return rel[:-4] if low.endswith(".mdx") else rel[:-3] if low.endswith(".md") else rel
+
+
 def _stem(rel: str) -> str:
-    return posixpath.basename(rel)[:-3] if rel.endswith(".md") else posixpath.basename(rel)
+    return posixpath.basename(_noext(rel)) if rel.endswith((".md", ".mdx")) else posixpath.basename(rel)
+
+
+def scan_page(rel: str, text: str) -> dict:
+    """`scan` of the page `rel`: an `.mdx` page is scanned through `mdx.mask`, which keeps every position and
+    line but blanks the JSX noise (tags, attribute syntax, imports, expression braces), so that the links
+    in it are found where they are written and rewritten in place. A pictures of `<Image src>` is listed too."""
+    if not rel.endswith(".mdx"):
+        return scan(text)
+    from . import mdx
+    text = str(text)[:MAX_TEXT]
+    _, head, body = wiki.split_front(text)
+    masked = mdx.mask(body)
+    found = scan(head + masked)
+    offset = len(head)
+    for tag in IMAGE_TAG.finditer(body):   # JSX syntax only: a `<Image` in code stays code (mask left it)
+        if masked[tag.start()] != "<" and (src := IMAGE_SRC.search(tag[0])):
+            start = offset + tag.start() + src.start(2)
+            if _relative(src[2]):
+                found["images"].append({
+                    "line": body.count("\n", 0, tag.start()) + 1, "start": offset + tag.start(),
+                    "end": offset + tag.end(), "src": src[2], "sstart": start, "send": start + len(src[2]),
+                    "alt": "", "width": None})
+    found["images"].sort(key=lambda item: item["start"])
+    return found
+
+
+IMAGE_TAG = re.compile(r"<Image\b[^<>]{0,2000}>")
+IMAGE_SRC = re.compile(r"""\bsrc=(["'])([^"'\n]{1,500})\1""")
 
 
 def _map(given) -> dict:
     return given[0] if isinstance(given, tuple) else given
 
 
+def _both(given) -> dict:
+    """{key of a path form: [rel, ...]} for pages that differ only in their extension (`names` keeps it)."""
+    return getattr(_map(given), "both", {})
+
+
 def _ambiguous(given) -> set:
     return set(given[1]) if isinstance(given, tuple) else set()
+
+
+class _Names(dict):
+    """The key -> rel map of `names`, and which keys two pages (`x.md`, `x.mdx`) claim as a path form."""
+    def __init__(self):
+        super().__init__()
+        self.both: dict[str, list[str]] = {}
 
 
 def names(pages) -> tuple[dict[str, str], list[str]]:
@@ -209,10 +259,12 @@ def names(pages) -> tuple[dict[str, str], list[str]]:
     rejected page left out: (1) the path form `folder/stem` of every page, (2) titles, (3) aliases,
     (4) file stems. `ambiguous` = keys that more than one page wanted in steps 2-4."""
     shown = sorted((p for p in pages if p.status != "rejected"), key=lambda p: p.rel)
-    found: dict[str, str] = {}
+    found: dict[str, str] = _Names()
     wanted: dict[str, set] = {}
     for page in shown:
-        found.setdefault(link_key(page.rel[:-3] if page.rel.endswith(".md") else page.rel), page.rel)
+        key = link_key(_noext(page.rel))
+        found.setdefault(key, page.rel)
+        found.both.setdefault(key, []).append(page.rel)
 
     def want(text, rel):
         key = link_key(text)
@@ -233,11 +285,11 @@ def names(pages) -> tuple[dict[str, str], list[str]]:
 def _by_name(target: str, given) -> str | None:
     """A wikilink target: with `/` a path form only, else a title, alias or stem."""
     found = _map(given)
-    key = link_key(target[:-3] if "/" in target and target.lower().endswith(".md") else target)
+    key = link_key(_noext(target) if "/" in target else target)
     rel = found.get(key)
     if rel is None:
         return None
-    if "/" in target and link_key(rel[:-3]) != key:  # a title that holds a slash is no path
+    if "/" in target and link_key(_noext(rel)) != key:  # a title that holds a slash is no path
         return None
     return rel
 
@@ -248,17 +300,22 @@ def _by_path(src: str, origin_rel: str, given) -> str | None:
     if not path or path.startswith("/") or "\\" in path or "\x00" in path:
         return None
     joined = nfc(posixpath.normpath(posixpath.join(posixpath.dirname(origin_rel), path)))
-    if joined == ".." or joined.startswith("../") or not joined.lower().endswith(".md"):
+    if joined == ".." or joined.startswith("../") or not _is_page(joined):
         return None
-    rel = _map(given).get(link_key(joined[:-3]))
-    return rel if rel is not None and link_key(rel[:-3]) == link_key(joined[:-3]) else None
+    rel = _map(given).get(link_key(_noext(joined)))
+    if rel is None or link_key(_noext(rel)) != link_key(_noext(joined)):
+        return None
+    if link_key(rel) != link_key(joined):   # `x.md` and `x.mdx` side by side: the one that was written
+        other = next((r for r in _both(given).get(link_key(_noext(joined)), ()) if link_key(r) == link_key(joined)), None)
+        return other or rel   # the other extension is tried when the written one is not there
+    return rel
 
 
 def resolve(target: str, origin_rel: str, names) -> str | None:
     """The `rel` a link points at, or None (broken). A target that ends in `.md` is a relative
     link and is read from the folder of `origin_rel`; any other is a wikilink target."""
     target = str(target).strip()
-    if _path_of(target).lower().endswith(".md"):
+    if _is_page(_path_of(target)):
         return _by_path(target, origin_rel, names)
     return _by_name(target, names)
 
@@ -297,7 +354,7 @@ def _plan(texts: dict[str, str], moved: dict[str, str], renamed: dict | None, na
 
     def new_name(link: dict, page: str) -> str | None:
         target, new_rel = link["target"], moved.get(page, page)
-        path_form = new_rel[:-3]
+        path_form = _noext(new_rel)
         if "/" in target:
             return path_form if new_rel != page else None
         key = link_key(target)
@@ -330,7 +387,8 @@ def _plan(texts: dict[str, str], moved: dict[str, str], renamed: dict | None, na
 
     done: dict[str, tuple[str, int]] = {}
     for rel, text in texts.items():
-        new_rel, found, edits = moved.get(nfc(rel), rel), scan(text), []
+        new_rel, found, edits = moved.get(nfc(rel), rel), None, []
+        found = scan_page(new_rel, text)
         for link in found["links"]:
             if link["kind"] == "wiki":
                 page = _by_name(link["target"], known) if link["target"] else None
@@ -456,8 +514,13 @@ def clear_cache(project=None) -> None:
             _cache.pop(str(project.root), None)
 
 
-def _body(page: wiki.Page) -> str:
-    return wiki.split_front(page.raw.decode("utf-8", "replace")[:MAX_TEXT])[2]
+def _body(page: wiki.Page, masked: bool = True) -> str:
+    """The body; of an `.mdx` page with its JSX noise blanked (`mdx.mask`), unless `masked` is False."""
+    body = wiki.split_front(page.raw.decode("utf-8", "replace")[:MAX_TEXT])[2]
+    if masked and page.rel.endswith(".mdx"):
+        from . import mdx
+        return mdx.mask(body)
+    return body
 
 
 def _entries(project) -> list[tuple[wiki.Page, _Entry]]:
@@ -475,7 +538,7 @@ def _entries(project) -> list[tuple[wiki.Page, _Entry]]:
         if entry is None or entry.key != key:
             page = wiki.whole(page)
             text = page.raw.decode("utf-8", "replace")
-            entry = cache[page.rel] = _Entry(key, scan(text), fold(_body(page)))
+            entry = cache[page.rel] = _Entry(key, scan_page(page.rel, text), fold(_body(page)))
         out.append((page, entry))
     for gone in set(cache) - {page.rel for page, _ in out}:
         del cache[gone]
@@ -586,7 +649,7 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
             at = folded.find(wanted)
             if at >= 0:
                 number = folded.count("\n", 0, at) + 1
-                body = nfc(_body(wiki.whole(page)))
+                body = nfc(_body(wiki.whole(page), False))
                 start = 0
                 for _ in range(number - 1):  # the one line, not a list of every line of a long page
                     after = body.find("\n", start)

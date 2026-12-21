@@ -23,7 +23,7 @@ import json
 import re
 
 from . import chats  # noqa: I001 - first: chat_images and agent import each other
-from . import chat_images, chat_share, htmlapp, wiki, wiki_assets, wiki_fs
+from . import chat_images, chat_share, htmlapp, visual_plan, wiki, wiki_assets, wiki_fs
 from .config import Project
 from .ingest import redact, sensitive_column
 
@@ -244,6 +244,7 @@ def answer_body(project: Project, store, cid: str, entry: dict, pictures: bool =
                                                   ensure_ascii=False, default=str)))
         else:
             parts.append(_table(result))
+    parts.append(visual_plan.export_markdown(entry, mask=htmlapp.masked))
     if not any(p.strip() for p in parts):
         raise _error(409, "empty", TEXT["empty"])
     return "\n\n".join(p for p in parts if p.strip()) + "\n"

@@ -12,6 +12,7 @@ const show = (error) => toast(error.message || String(error));
 
 async function refresh(next) {
   state = next || await call("state");
+  for (const id of picked) if (!state.connections.some((conn) => conn.id === id)) picked.delete(id);
   paint();
 }
 
@@ -19,7 +20,7 @@ function row(conn) {
   const box = h("input", { type: "checkbox", "data-key": `pick-${conn.id}`, checked: picked.has(conn.id),
     onchange: (e) => { picked[e.target.checked ? "add" : "delete"](conn.id); paint(); } });
   const open = btn("열기", (e) => busy(e.currentTarget, () => call("open_one", conn.id).catch(show)),
-    { kind: "small", attrs: { "data-key": `open-${conn.id}` } });
+    { kind: "small", attrs: { "data-key": `open-${conn.id}`, "aria-label": `${conn.label} 열기` } });
   const inBrowser = { label: "브라우저에서 열기", onSelect: () => call("browser", conn.id).catch(show) };
   const more = btn(null, (e) => openMenu(e.currentTarget, conn.kind !== "ssh" ? [inBrowser] : [
     { label: "연결 고치기", onSelect: () => edit(conn) },
@@ -34,7 +35,7 @@ function row(conn) {
     action: conn.error.code === "hostkey_unknown"
       ? btn("터미널 열기", () => call("terminal", conn.id).catch(show), { kind: "small" }) : null,
   });
-  return h("div", { class: "conn" },
+  return h("div", { class: "conn", "data-picked": picked.has(conn.id) ? "" : null },
     h("label", { class: "check" }, box, h("span", { class: "conn-name" },
       h("span", null, conn.label), h("span", { class: "help mono" }, conn.sub))),
     open, more, error);
@@ -45,14 +46,15 @@ function paint() {
   const remember = h("input", { type: "checkbox", checked: state.remember, "data-key": "remember",
     onchange: (e) => { state.remember = e.target.checked; } });
   fill(root,
-    h("header", null, h("h1", null, "askdb"),
+    h("header", null, h("h1", null, icon("askdb"), "askdb"),
       btn("설정", settings, { kind: "quiet small", glyph: "gear", attrs: { "data-key": "settings" } })),
-    h("h2", null, "무엇을 열까요?"),
-    h("div", { class: "card" }, all.map(row)),
-    h("div", null, btn("서버 연결 추가", () => edit(null), { glyph: "plus", attrs: { "data-key": "add" } })),
+    h("div", { class: "launch-intro" }, h("h2", null, "무엇을 열까요?"),
+      h("p", { class: "help" }, "한 곳만 열거나 여러 연결을 선택해 한꺼번에 열 수 있습니다.")),
+    h("div", { class: "card launch-list", "data-scroll": "connections" }, all.map(row),
+      btn("서버 연결 추가", () => edit(null), { kind: "quiet", glyph: "plus", attrs: { "data-key": "add" } })),
     h("div", { class: "launch-foot" },
       h("label", { class: "check" }, remember, h("span", null, "다음에도 선택한 것을 바로 열기")),
-      btn("선택한 것 열기", (e) => busy(e.currentTarget, () => call("open", [...picked], state.remember).catch(show)),
+      btn(picked.size ? `선택한 ${picked.size}곳 열기` : "선택한 연결 열기", (e) => busy(e.currentTarget, () => call("open", [...picked], state.remember).catch(show)),
         { kind: "primary", attrs: { "data-key": "open-picked", disabled: picked.size ? null : true } })));
 }
 

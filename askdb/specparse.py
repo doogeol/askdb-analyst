@@ -239,7 +239,7 @@ def _norm(text: str) -> str:
 
 # --- the parse -----------------------------------------------------------------------------------
 
-def parse_pdf(path: Path, check) -> Parsed | None:
+def parse_pdf(path: Path, check, step=None) -> Parsed | None:
     """The structure of a PDF, or None when none is found. Raises Unreadable like `extract` does
     (a locked file, the deadline of `check`)."""
     with extract.pdf_reader(path) as reader:
@@ -256,6 +256,8 @@ def parse_pdf(path: Path, check) -> Parsed | None:
         read = min(total, extract.MAX_PAGES)
         for index in range(read):
             check()
+            if step:
+                step(f"구조 분석 {index + 1}/{total}쪽")
             try:
                 lines, plain, height = _page_lines(reader.pages[index], index + 1, check)
             except extract.Unreadable:

@@ -1,0 +1,142 @@
+[
+ {
+  "name": "snippet Callout",
+  "source": "<Callout type=\"info\" title=\"제목\">\n  내용을 적습니다.\n</Callout>\n",
+  "lowered": "> [!info] 제목\n> 내용을 적습니다.\n",
+  "notes": [],
+  "tokens": [
+   [
+    0,
+    8,
+    "tag"
+   ],
+   [
+    9,
+    13,
+    "attr"
+   ],
+   [
+    14,
+    20,
+    "string"
+   ],
+   [
+    21,
+    26,
+    "attr"
+   ],
+   [
+    27,
+    31,
+    "string"
+   ],
+   [
+    31,
+    32,
+    "tag"
+   ],
+   [
+    45,
+    55,
+    "tag"
+   ]
+  ]
+ },
+ {
+  "name": "snippet Tabs",
+  "source": "<Tabs>\n  <Tab label=\"첫째\">\n    내용\n  </Tab>\n  <Tab label=\"둘째\">\n    내용\n  </Tab>\n</Tabs>\n",
+  "lowered": "**첫째**\n\n내용\n\n**둘째**\n\n내용\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Details",
+  "source": "<Details summary=\"자세히 보기\">\n  내용을 적습니다.\n</Details>\n",
+  "lowered": "**자세히 보기**\n\n내용을 적습니다.\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Steps",
+  "source": "<Steps>\n  <Step title=\"첫 단계\">\n    설명\n  </Step>\n  <Step title=\"둘째 단계\">\n    설명\n  </Step>\n</Steps>\n",
+  "lowered": "1. **첫 단계**\n\n   설명\n\n2. **둘째 단계**\n\n   설명\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Card",
+  "source": "<Card title=\"제목\" href=\"https://example.com\">\n  설명\n</Card>\n",
+  "lowered": "**[제목](https://example.com)**\n\n설명\n",
+  "notes": [],
+  "tokens": [
+   [
+    0,
+    5,
+    "tag"
+   ],
+   [
+    6,
+    11,
+    "attr"
+   ],
+   [
+    12,
+    16,
+    "string"
+   ],
+   [
+    17,
+    21,
+    "attr"
+   ],
+   [
+    22,
+    43,
+    "string"
+   ],
+   [
+    43,
+    44,
+    "tag"
+   ],
+   [
+    50,
+    57,
+    "tag"
+   ]
+  ]
+ },
+ {
+  "name": "snippet Table",
+  "source": "<Table>\n```csv\n이름,값\n가,1\n나,2\n```\n</Table>\n",
+  "lowered": "| 이름 | 값 |\n| --- | --- |\n| 가 | 1 |\n| 나 | 2 |\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Chart",
+  "source": "<Chart type=\"bar\" title=\"제목\">\n```csv\n월,매출\n1월,10\n2월,20\n```\n</Chart>\n",
+  "lowered": "**제목**\n\n| 월 | 매출 |\n| --- | --- |\n| 1월 | 10 |\n| 2월 | 20 |\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Timeline",
+  "source": "<Timeline data={[{ date: \"2026-01-01\", title: \"시작\" }, { date: \"2026-02-01\", title: \"다음\" }]} />\n",
+  "lowered": "```timeline\n- 시작 2026-01-01\n- 다음 2026-02-01\n```\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Kanban",
+  "source": "<Kanban data={[{ title: \"할 일\", items: [\"가\"] }, { title: \"진행 중\", items: [\"나\"] }, { title: \"완료\", items: [] }]} />\n",
+  "lowered": "```kanban\n## 할 일\n- 가\n## 진행 중\n- 나\n## 완료\n```\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Mermaid",
+  "source": "<Mermaid>\n```mermaid\ngraph TD\n  A --> B\n```\n</Mermaid>\n",
+  "lowered": "```mermaid\ngraph TD\n  A --> B\n```\n",
+  "notes": []
+ },
+ {
+  "name": "snippet Image",
+  "source": "<Image src=\"그림.png\" alt=\"설명\" width={400} />\n",
+  "lowered": "![설명|400](그림.png)\n",
+  "notes": []
+ }
+]

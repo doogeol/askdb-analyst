@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, mail_view, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
+from . import autosync, categories, files, gitwiki, mail_view, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -469,6 +469,35 @@ def routes(ctx) -> list:
         return await ctx.blocking(check)
 
     @ctx.api
+    async def set_wiki(request):
+        """The repository's wiki (gitwiki): `fetch` switches `위키도 받기`; `recheck` asks the server
+        now (위키 다시 확인) and brings the pages, which the next sync reads."""
+        _, project, hub = ctx.open_project(request)
+        name = request.path_params["name"]
+        data = await ctx.body(request)
+        if "fetch" not in data and not data.get("recheck"):
+            raise ctx.ApiError(400, "fetch: true 또는 false, 또는 recheck: true 여야 합니다.")
+        fetch = ctx.boolean(data, "fetch", True)
+
+        def apply() -> dict:
+            entry = next((s for s in project.load()["sources"] if s["name"] == name), None)
+            if entry is None:
+                raise ctx.ApiError(404, "없는 자료입니다.", "not_found")
+            if entry.get("type") != "github":
+                raise ctx.ApiError(400, "위키는 git 저장소 자료에만 있습니다.")
+            if "fetch" in data:
+                entry = gitwiki.set_fetch(project, name, fetch)
+            if data.get("recheck") and gitwiki.enabled(entry):
+                gitwiki.sync(project, entry, True, force=True)
+            return {**entry, "wiki_state": gitwiki.describe(project, entry)}
+
+        async with hub.edit:
+            ctx.idle_for_edit(hub)
+            async with locked(project, name):
+                entry = await ctx.blocking(apply)
+        return {"source": entry}
+
+    @ctx.api
     async def remove_source(request):
         _, project, hub = ctx.open_project(request)
         name = request.path_params["name"]
@@ -503,6 +532,8 @@ def routes(ctx) -> list:
         if chat:
             flat = rel.replace("\\", "/")
             reason = NO_ZIP if unpack or flat.lower().endswith(".zip") else NO_FOLDER if "/" in flat else None
+            if not reason and not length:
+                reason = "빈 파일(0바이트)은 읽을 수 없습니다."
             if reason:
                 return {"stored": [], "refused": [{"path": rel[:uploads.MAX_PATH], "reason": reason}]}, 201
         try:

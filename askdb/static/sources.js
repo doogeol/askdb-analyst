@@ -1,7 +1,7 @@
 // 자료: what to read, filed under categories, the sync that reads it, and what could not be read.
 import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, emptyState,
   errorCallout, iconButton, num, openDialog, openMenu, searchBox, skeleton, summary, switchControl, toast, viewhead,
-  when } from "./ui.js";
+  when, withDiagnosis } from "./ui.js";
 import * as upload from "./upload.js";
 import { sourceDialog, openCatalog } from "./imgread.js";
 import { repointDialog } from "./data.js";
@@ -12,6 +12,7 @@ import { attach as attachFold } from "./treefold.js";
 import { statusLine as semanticLine } from "./semanticstatus.js";
 import { detailBox, mailPicker, scopeWords } from "./mailpick.js";
 import * as ao from "./autoorg.js";
+import { wikiLine } from "./repowiki.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
   files: { word: "파일", glyph: "doc" }, "outlook-live": { word: "Outlook 앱 (실험적)", glyph: "mail" } };
@@ -92,9 +93,14 @@ export function init(given) {
   selectMore.setAttribute("data-key", "cat-selmore");
   newTop = btn("분류", () => createDialog(null), { kind: "quiet small cat-new", glyph: "plus", attrs: { "data-key": "cat-new" } });
   const orgButton = btn("정리", () => ao.menu("sources", orgButton), { kind: "quiet small cat-org", glyph: "spark", menu: true });
-  const org = ao.attach(app, "sources", { button: orgButton, selected: () => [], inbox: false, refresh: () => loadCategories(), empty: () => nodes().length === 0 });
+  const org = ao.attach(app, "sources", { button: orgButton, selected: () => [], inbox: false, refresh: () => loadCategories(), empty: () => nodes().length === 0,
+    onMarks: () => { if (app.state.view === "sources") paintList(); },
+    // AI가 넣은 자료만 다시 봅니다: 직접 넣은 자료는 그대로입니다 (autoorg.candidates_for "all").
+    more: () => [{ label: "이미 분류된 자료 다시 정리…", icon: "spark", sub: "AI가 넣은 자료만 다시 봅니다",
+      onSelect: () => ao.openRun("sources", { scope: "all" }) }] });
   side = h("div", { class: "src-side" }, searchField, fold.bar(), org.slot, tree,
-    h("div", { class: "cat-narrow field" }, treeSelect, selectMore), newTop, orgButton);
+    h("div", { class: "cat-narrow field" }, treeSelect, selectMore),
+    h("div", { class: "cat-controls" }, newTop, orgButton));
   ao.decorate("sources", tree, (box) => [...box.querySelectorAll(".cat-row[data-id]")].filter((row) => row.dataset.id !== "all").map((row) => ({
     row, id: row.dataset.id, kind: row.dataset.id === "none" ? "inbox" : "folder", at: row.dataset.id === "none" ? row.querySelector(".cat-more") : row.querySelector(".cat-n") })));
   ao.decorate("sources", list, (box) => [...box.querySelectorAll(".src[data-source] .src-name")].map((row) => ({
@@ -151,6 +157,7 @@ export function reset() {
 }
 
 export function enter() {
+  ao.load().catch(() => {});  // show pending proposals on entry, without waiting for the menu
   loadCategories();
   loadAuto();
 }
@@ -258,6 +265,7 @@ export function syncInfo() {
     done: ["마무리하는 중", 4, 100],
   };
   let [label, step, percent, detail] = table[now?.stage] || ["시작하는 중", 1, null, ""];
+  if (now?.stage === "pull" && now.wiki) label = "위키 받는 중";
   // An Outlook data file tells its folders (mailbox.py): 폴더 n/m · 메일 x건 새로.
   if (now?.stage === "load" && now.unit === "folder") {
     label = "메일 읽는 중";
@@ -721,7 +729,8 @@ function loadCategories() {
     if (base === app.base()) catsError = error;
   }).finally(() => {
     if (catsLoading?.done === done) catsLoading = null;
-    if (base === app.base()) paintSources();
+    // A list that cannot be drawn is not a failed change: the change is saved, and the dialog that made it closes.
+    if (base === app.base()) { try { paintSources(); } catch (error) { console.error(error); toast("자료 목록을 다시 그리지 못했습니다. 화면을 새로 고치세요."); } }
   });
   catsLoading = { base, done };
   return done;
@@ -925,11 +934,12 @@ function treeRow(id, name, level, { parent = false, menu = false } = {}) {
   const kind = id === "none" ? "unfiled" : "source";
   return h("div", { class: `cat-row cat-d${level}`, role: "treeitem", tabindex: "-1", "data-id": id, "data-key": `cat-${id}`, "data-kind": kind,
     "aria-level": String(level), "aria-selected": String(selected === id), "aria-expanded": parent ? String(fold.isOpen(id)) : null,
-    "aria-label": `${kind === "unfiled" ? "정리 안 된 자료" : id === "all" ? "자료 전체" : `자료 분류 ${name}`}, 자료 ${count}개` },
+    "aria-label": `${name} ${num(count)}`,
+    "aria-description": kind === "unfiled" ? "정리 안 된 자료" : id === "all" ? "자료 전체" : `자료 분류 ${name}` },
   h("span", { class: "cat-chev" }, parent && icon("chev")),
   icon(kind === "unfiled" ? "inbox" : "src", "cat-kind kind-ico"),
   h("span", { class: "cat-name", title: name }, name),
-  h("span", { class: "cat-n" }, num(count)),
+  " ", h("span", { class: "cat-n" }, num(count)),
   menu ? h("button", { type: "button", class: "cat-more", tabindex: "-1", "aria-label": `${name} 메뉴`, "data-key": `catmore-${id}` }, icon("more"))
     : h("span", { class: "cat-more" }));
 }
@@ -1217,16 +1227,28 @@ async function editMailScope(source) {
 const matches = (source, wanted) => [source.name, labelOf(source), targetOf(source), source.type, KINDS[source.type]?.word]
   .some((value) => String(value || "").toLocaleLowerCase().includes(wanted));
 
+const KIND_ROWS = [["folder", "폴더", "folder", "이 컴퓨터나 공유 폴더의 문서와 표, Outlook 메일 파일(.pst/.ost)을 읽습니다."],
+    ["github", "GitHub 저장소", "git", "저장소의 코드와 문서를 가져옵니다."],
+    ["site", "웹사이트", "globe", "주소 아래의 페이지를 수집합니다."],
+    ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."],
+    ["outlook-live", "Outlook 앱에서 읽기 (실험적)", "mail", "Windows에서 실행 중인 클래식 Outlook의 메일을 읽습니다."]];
+
+// Both the empty page and the dialog open the very same forms and checks.
+function sourceChoices(prefix, select, focus = false) {
+  return KIND_ROWS.map(([value, label, glyph, line], i) => h("button", { type: "button", class: "kindrow",
+    "data-key": `${prefix}-${value}`, autofocus: focus && i === 0, onclick: () => select(value) },
+  icon(glyph), h("span", { class: "grow" }, h("b", null, label), h("span", { class: "small muted" }, line)), icon("right")));
+}
+
 function paintList() {
   const project = app.state.project;
   if (!project) return;
   const sources = project.sources;
   if (!sources.length && !nodes().length) {
-    fill(list, emptyState({
-      glyph: "src", title: "분석할 자료를 추가하세요",
-      text: "폴더, GitHub 저장소, 웹사이트, 파일을 등록하면 그 안의 표와 문서를 읽습니다. 원본은 바꾸지 않습니다.",
-      actions: btn("자료 추가", () => openAdd(), { kind: "primary", glyph: "plus", attrs: { "data-key": "add-source-empty" } }),
-    }));
+    fill(list, h("section", { class: "src-start", "aria-label": "자료 종류" },
+      h("h2", null, "어떤 자료를 분석할까요?"),
+      h("p", { class: "help" }, "원본은 그대로 두고 표와 문서를 읽습니다. 자료는 나중에 더 추가할 수 있어요."),
+      h("div", { class: "src-choices" }, sourceChoices("start-kind", (type) => openAdd({ type })))));
     return;
   }
   const wanted = query.toLocaleLowerCase();
@@ -1311,6 +1333,9 @@ function sourceCard(source) {
     warehouse.exists && { label: "그림 읽기…", icon: "doc", onSelect: () => sourceDialog(app, source.name) },
     cats && !cats.error && { label: "분류 바꾸기…", icon: "tag", onSelect: () => categoryDialog(source) },
     cats && !cats.error && ao.itemItems("sources", [source.name])[0],
+    cats && !cats.error && nodeOf(categoryOf(source)) && { label: `항상 ‘${nodeOf(categoryOf(source)).name}’로…`, icon: "pin",
+      onSelect: () => ao.pinDialog("sources", source.name, { label: labelOf(source), folder: categoryOf(source),
+        folderName: nodeOf(categoryOf(source)).name, options: pinOptions(source) }) },
     bundle && { label: "파일 추가…", icon: "plus", onSelect: () => addFiles(source) },
     bundle && { label: "붙여넣기…", icon: "copy", onSelect: () => addFiles(source, true) },
     source.type === "folder" && !isMailbox(source) && { label: "자료 폴더 다시 연결…", icon: "src", onSelect: reconnect },
@@ -1351,6 +1376,7 @@ function sourceCard(source) {
     mailImportLine(source),
     isMailbox(source) && mailboxLine(source),
     docItemsLine(source),
+    whyLine(source),
     source.type === "outlook-live" && mailboxLine(source),
     source.type === "outlook-live" && outlookLine(source),
     folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
@@ -1360,11 +1386,26 @@ function sourceCard(source) {
   h("div", { class: "src-state" }, stateChip(source)),
   menu,
   bundle && bundleBody(source, listing, count("pending")),
+  source.type === "github" && wikiLine(app, source),
   source.type === "github" && repoSection(source),
   source.type === "site" && liveSection(source),
   source.type === "site" && renderSection(source));
   if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
   return element;
+}
+
+// The rules '항상 이 분류로' can make for a source: the server checks that the source has what the rule needs.
+function pinOptions(source) {
+  const host = (() => { try { return new URL(source.url).hostname; } catch { return ""; } })();
+  const parent = source.type === "folder" && source.path ? source.path.replace(/[\\/][^\\/]*[\\/]?$/, "") : "";
+  return [host && ["host", `같은 호스트 (${host})`], source.type === "folder" && source.git && ["host", "같은 원격 저장소 호스트"],
+    ["class", "같은 종류 (Git 저장소, 웹사이트, 문서 …)"], parent && ["path", `같은 폴더 아래 (${parent})`]].filter(Boolean);
+}
+
+// Why the AI filed this source here: one quiet line under the card.
+function whyLine(source) {
+  const why = ao.whyOf("sources", source.name);
+  return why ? h("p", { class: "small muted src-why", "data-key": `src-why-${source.name}` }, icon("spark"), ` 분류 이유: ${why}`) : null;
 }
 
 // --- 문서 속 그림과 표 (0.8.5) ------------------------------------------------------------------------
@@ -1462,7 +1503,7 @@ function liveSection(source) {
     try {
       await busy(check, async () => {
         const got = await app.api(`${base}/sources/${encodeURIComponent(source.name)}/live-check`, "POST", {});
-        fill(result, got.ok ? `읽음 · ${got.title || "제목 없음"} · ${num(got.chars)}자` : `읽지 못함 · ${got.reason}`);
+        fill(result, got.ok ? `읽음 · ${got.title || "제목 없음"} · ${num(got.chars)}자` : ["읽지 못함 · ", withDiagnosis(got.reason)]);
       });
     } catch (error) {
       fill(result, `읽지 못함 · ${error.message || error}`);
@@ -1806,7 +1847,7 @@ function skippedTable(found) {
         h("thead", null, h("tr", null, ["자료", "경로", "이유", ""].map((c) => h("th", { scope: "col" }, c)))),
         h("tbody", null, shown.map((r) => h("tr", null,
           h("td", null, r.source), h("td", { class: "wrap mono", lang: "en", translate: "no" }, r.path),
-          h("td", { class: "wrap" }, r.reason),
+          h("td", { class: "wrap" }, withDiagnosis(r.reason)),
           h("td", null, UNREAD[kindOf(r.reason)] && btn("다시 시도",
             (e) => retrySkipped(e.currentTarget, { source: r.source, path: r.path }),
             { kind: "quiet small", attrs: { "data-key": `skip-retry-${r.source}-${r.path}`, "aria-label": `${r.path} 다시 시도` } }))))))),
@@ -1986,7 +2027,7 @@ function editOutlook(source) {
 }
 // --- end Outlook 앱에서 읽기 ---
 
-export function openAdd({ presetPath = "" } = {}) {
+export function openAdd({ presetPath = "", type = "" } = {}) {
   if (!app.state.project || document.getElementById("dlg").open) return;
   const base = app.base();
   const folder = text({ placeholder: osInfo().kind === "windows" ? "C:\\Users\\이름\\Documents\\매출" : "/Users/이름/Documents/매출",
@@ -2129,6 +2170,9 @@ export function openAdd({ presetPath = "" } = {}) {
     "outlook-live": h("div", { class: "stack", "data-type-panel": "outlook-live", hidden: true },
       callout("warn", [
         h("p", null, "실험적 기능입니다. Windows에서 클래식 Outlook이 실행 중일 때만 읽습니다. 새 Outlook은 지원하지 않습니다."),
+        h("p", null, "새 Outlook에는 메일을 읽는 데 필요한 COM 연결이 없습니다. 조직에서 허용하면 시작 메뉴에서 Outlook (classic)을 열어 주세요."),
+        h("p", null, "새 Outlook을 계속 쓰려면 필요한 메일만 별도 폴더에 .eml 또는 .msg로 저장한 뒤 그 폴더를 추가하세요. 폴더 안의 다른 파일도 함께 읽습니다."),
+        btn("메일 폴더로 추가", () => step("folder"), { kind: "small", attrs: { "data-key": "add-outlook-as-folder" } }),
         h("p", null, "Outlook에 연결해 고른 폴더의 메일 본문과 보낸·받는 사람, 날짜, 첨부 이름을 읽습니다(첨부 내용은 켰을 때만). 아무것도 보내거나 지우거나 바꾸지 않고, 지운 편지함과 정크 메일은 읽지 않습니다."),
         h("p", null, "읽는 동안 Outlook 보안 확인 창이 뜰 수 있습니다. 허용해야 읽습니다. 처음에는 오래 걸리고, Outlook이 느려지지 않게 조금씩 나눠 읽습니다. 다음부터는 바뀐 메일만 읽습니다.")],
         { head: "Outlook 앱에서 읽기 (실험적)" }),
@@ -2136,11 +2180,12 @@ export function openAdd({ presetPath = "" } = {}) {
       h("label", { class: "check" }, outlookSure, h("span", null, "위 내용을 확인했고 Outlook에서 메일을 읽는 데 동의합니다")),
       h("div", null, outlookAsk), outlook.element),
     folder: h("div", { class: "stack", "data-type-panel": "folder" }, pathField({ input: folder, key: "add-folder", kind: "either",
-      label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id, inApp: true,
-      help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. Outlook 메일은 .pst/.ost 파일을 고릅니다(복사하지 않고 그 자리에서 읽음)." }).node,
+      label: "폴더 또는 Outlook 데이터 파일", filters: OUTLOOK, purpose: "source", project: app.state.id,
+      help: "[폴더 선택…]이나 [파일 선택…]으로 고르거나 경로를 직접 적습니다. 저장한 메일(.eml·.msg)은 폴더를, Outlook 데이터(.pst·.ost)는 파일을 선택하세요." }).node,
     mailboxMode, mailboxNote),
     github: h("div", { class: "stack", "data-type-panel": "github", hidden: true },
-      field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다."), verify("github")),
+      field("add-repo", "저장소", repo, "비공개 저장소는 이 컴퓨터의 git 로그인을 그대로 씁니다. "
+        + "git 저장소는 위키가 있으면 함께 받습니다(위키 주소를 붙여 넣어도 됩니다)."), verify("github")),
     site: h("div", { class: "stack", "data-type-panel": "site", hidden: true },
       field("add-url", "주소", address, "같은 사이트의 하위 페이지만 수집합니다. 로그인이 필요한 사이트는 지원하지 않습니다. "
         + ".html 로 끝나지 않는 주소(/guide/, .php, .aspx, #!/ 화면)도 됩니다."),
@@ -2179,15 +2224,8 @@ export function openAdd({ presetPath = "" } = {}) {
     field("add-exclude", "이 파일은 빼기", exclude, "쉼표로 구분합니다. * 는 아무 글자나 뜻합니다.")));
   let kind = "folder";
   // Two steps in one dialog: the kinds as a list of rows, then the form of the kind that was chosen.
-  const KIND_ROWS = [["folder", "폴더", "src", "이 컴퓨터나 공유 폴더의 문서와 표, Outlook 메일 파일(.pst/.ost)을 읽습니다."],
-    ["github", "GitHub 저장소", "git", "저장소의 코드와 문서를 가져옵니다."],
-    ["site", "웹사이트", "globe", "주소 아래의 페이지를 수집합니다."],
-    ["files", "파일 올리기", "doc", "파일이나 폴더를 끌어다 놓거나 골라 올립니다."],
-    ["outlook-live", "Outlook 앱에서 읽기 (실험적)", "mail", "Windows에서 실행 중인 클래식 Outlook의 메일을 읽습니다."]];
   const kindList = h("div", { class: "kindlist", role: "group", "aria-label": "자료 종류" },
-    KIND_ROWS.map(([value, label, glyph, line], i) => h("button", { type: "button", class: "kindrow", "data-key": `add-kind-${value}`,
-      autofocus: i === 0, onclick: () => step(value) },
-    icon(glyph), h("span", { class: "grow" }, h("b", null, label), h("span", { class: "small muted" }, line)), icon("chev"))));
+    sourceChoices("add-kind", (kind) => step(kind), true));
   const kindHead = h("div", { class: "kindhead" },
     btn("종류", () => step(null), { kind: "quiet small", glyph: "left", attrs: { "data-key": "add-back", "aria-label": "종류 다시 고르기" } }),
     h("b", { class: "kindname" }));
@@ -2216,7 +2254,7 @@ export function openAdd({ presetPath = "" } = {}) {
     gate();
     kindHead.querySelector(".kindname").textContent = KIND_ROWS.find(([key]) => key === value)[1];
     const first = form.querySelector(`[data-type-panel=${value}] input:not([type=hidden],[type=checkbox],[type=file]),[data-type-panel=${value}] .picker .btn`);
-    first?.focus();
+    (first || form.querySelector("[data-key=add-back]"))?.focus();
   };
   const choose = (value) => {
     kind = value;
@@ -2333,6 +2371,7 @@ export function openAdd({ presetPath = "" } = {}) {
     footer: [btn("취소", () => dialog.close()), add],
     onSubmit: () => submit().catch((error) => app.fail(error)),
   });
+  if (type && KIND_ROWS.some(([key]) => key === type)) step(type);
   if (presetPath) {
     step("folder");
     folder.value = presetPath;

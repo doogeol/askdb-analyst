@@ -113,10 +113,11 @@ def routes(ctx) -> list:
     @ctx.api
     async def bulk_delete(request):
         _, project, hub, store = ctx.open_store(request)
-        removed = store.delete_many(listed(await ctx.body(request)), set(hub.asks))
-        if await ctx.blocking(share.drop_chats, project, removed) and (sharing := ctx.app_state.get("sharing")):
+        removed, failed = store.delete_each(listed(await ctx.body(request)), set(hub.asks))
+        if removed and await ctx.blocking(share.drop_chats, project, removed) and (
+                sharing := ctx.app_state.get("sharing")):
             await sharing.apply()
-        return {"removed": removed, "rev": store.rev}
+        return {"removed": removed, "failed": failed, "rev": store.rev}
 
     @ctx.api
     async def restore(request):

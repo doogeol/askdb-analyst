@@ -423,7 +423,7 @@ def pdf_reader(path: Path):
         yield reader
 
 
-def pdf_text(path: Path, check) -> tuple[str, list[str]]:
+def pdf_text(path: Path, check, step=None) -> tuple[str, list[str]]:
     with pdf_reader(path) as reader:
         total = len(reader.pages)
         if not total:
@@ -434,6 +434,8 @@ def pdf_text(path: Path, check) -> tuple[str, list[str]]:
             check()
             if chars > MAX_CHARS:
                 break
+            if step:
+                step(f"본문 {number}/{total}쪽")
             read += 1
             try:  # the visitor lets the deadline stop a page with a huge number of operators
                 text = reader.pages[number - 1].extract_text(visitor_operand_before=check) or ""
@@ -466,7 +468,7 @@ def pdf_text(path: Path, check) -> tuple[str, list[str]]:
     return "\n".join(parts), notes
 
 
-def text_of(path: Path) -> tuple[str, list[str]]:
+def text_of(path: Path, step=None) -> tuple[str, list[str]]:
     """(text, notes) of a .pdf, .hwp or .hwpx file; raises Unreadable."""
     suffix = path.suffix.lower()
     if suffix in PACKAGES:
@@ -476,7 +478,7 @@ def text_of(path: Path) -> tuple[str, list[str]]:
         except ImportError:
             raise Unreadable(missing) from None
     reader = {".pdf": pdf_text, ".hwp": hwp_text, ".hwpx": hwpx_text}[suffix]
-    text, notes = reader(path, deadline())
+    text, notes = reader(path, deadline(), step) if step and suffix == ".pdf" else reader(path, deadline())
     # Pair up surrogates and replace lone ones: the database only takes valid Unicode.
     text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").replace("\0", "")
     if len(text) > MAX_CHARS:

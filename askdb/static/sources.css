@@ -4,6 +4,7 @@
 
 /* the 48 px bar of the three 자료 views holds the segment only; its title is the page's own block */
 .seghead .seg{flex:none}
+:root[data-mode=desktop]:not([data-rail]) .seghead{display:none}
 /* the track on the header surface keeps a hairline: --bg-sunken alone is too near the page in the dark theme */
 .viewhead .seg{background:var(--bg-sunken);box-shadow:inset 0 0 0 1px var(--line-btn)}
 .viewhead .seg :is(input:checked+span,>a[aria-current]:not([aria-current=false])){background:var(--bg-raised)}
@@ -247,3 +248,43 @@ button.cat-more:hover{background:var(--bg-press)}
 .mail-import-list { margin: 0; padding: 0; list-style: none; }
 .mail-import-list li { border-top: 1px solid var(--line); }
 .mail-import-list .btn { justify-content: flex-start; min-width: 0; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+
+/* A first source opens directly at its form. Keep type, location and the full explanation together. */
+.src-start{max-width:780px;margin:var(--sp-4) auto 0}
+.src-start h2{font:var(--f-h2);letter-spacing:-.02em}
+.src-start>.help{margin-block:var(--sp-1) var(--sp-4)}
+.src-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3)}
+.src-choices .kindrow{min-height:100px;padding:var(--sp-4);border:1px solid var(--line-btn);border-radius:var(--r-3);
+  background:var(--bg-raised);box-shadow:var(--e-1)}
+.src-choices .kindrow:last-child:nth-child(odd){grid-column:1/-1;min-height:76px}
+.kindrow .grow{min-width:0;gap:2px}
+.kindrow>.icon:first-child{flex:none;width:38px;height:38px;padding:9px;border-radius:10px;color:var(--accent-ink);background:var(--accent-soft)}
+.kindrow:hover,.src-choices .kindrow:is(:hover,:focus-visible){background:var(--bg-subtle);border-color:var(--accent)}
+.kindlist{border-top:0;gap:var(--sp-1)}
+.kindlist .kindrow{padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2)}
+.kindlist .kindrow:hover{border-color:var(--accent)}
+.cat-controls{display:flex;gap:var(--sp-2);flex-wrap:wrap;align-items:center}
+.cat-controls .btn{flex:1}
+.pn .cat-controls{padding-top:var(--sp-2);border-top:1px solid var(--line)}
+@container (max-width:639px){
+  .src-choices{grid-template-columns:1fr;gap:var(--sp-2)}
+  .src-start .src-choices .kindrow{min-height:72px;padding:var(--sp-3);gap:var(--sp-2)}
+}
+@container view (max-width:659px){
+  .src-page>.pagehead .pagehead-text p{display:none}
+  .src-page>.pagehead .pagehead-text{flex-basis:5em}
+  .src-page .src-side{gap:var(--sp-2)}
+  .src-start{margin-top:0}
+}
+@container view (max-width:659px){
+  :root[data-mode=app] .src-page .guide{grid-template-columns:repeat(3,minmax(0,1fr))}
+  :root[data-mode=app] .src-page .guide li{align-items:center;justify-content:center;gap:var(--sp-1);
+    padding:var(--sp-2) 2px;border:0}
+  :root[data-mode=app] .src-page .guide li+li{border-left:1px solid var(--line)}
+  :root[data-mode=app] .src-page .guide .line{display:none}
+  :root[data-mode=app] .src-page .guide .stepnum{width:20px;height:20px}
+  :root[data-mode=app] .src-page:has(.src-start) .pagehead .actions{width:auto}
+  :root[data-mode=app] .src-page .pagehead{align-items:center;gap:var(--sp-2)}
+  .src-start h2{font:var(--f-h3)}
+}
+:root[data-mode=app] .src-page:has(.src-start) .pagehead>.actions{flex:0 1 auto}

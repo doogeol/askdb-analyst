@@ -9,12 +9,12 @@ pytestmark = pytest.mark.browser
 sync_api = pytest.importorskip("playwright.sync_api")
 sys.path.insert(0, str(Path(__file__).parent))
 import note_server  # noqa: E402
-from test_notechat_browser import NOTE_URL  # noqa: E402
+from test_notechat_browser import NOTE_URL, show_chat  # noqa: E402
 
 SIZES = [(360, 500), (360, 700), (768, 700), (1024, 700), (1440, 500), (1920, 900)]
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def server(tmp_path_factory):
     from askdb.config import Project
     root = tmp_path_factory.mktemp("ws")
@@ -43,9 +43,10 @@ def picker(browser, server, size=(1440, 900)):
     page = browser.new_page(viewport={"width": size[0], "height": size[1]})
     page.goto(server["url"] + NOTE_URL)
     page.wait_for_selector(".wk-scroll [data-line]", timeout=15000)
-    page.evaluate("document.querySelector('[data-key=nc-tab-chat]').click()")
+    show_chat(page)
     page.click("[data-key=nc-scope]")
     page.wait_for_selector("#dlg[open] .scope-list .ns-row")
+    page.locator("#dlg").evaluate("d => Promise.allSettled(d.getAnimations().map(a => a.finished))")
     return page
 
 
@@ -88,7 +89,7 @@ def test_a_ticked_folder_covers_its_descendants_and_the_count_follows(browser, s
     assert page.locator(".ns-row.ns-covered").count() == 0
     page.wait_for_function("() => document.querySelector('.scope-count').textContent.includes('폴더')", timeout=5000)
     page.click("[data-key=ns-apply]")
-    page.wait_for_selector("#dlg:not([open])")
+    page.wait_for_selector("#dlg:not([open])", state="attached")
     page.wait_for_function("() => document.querySelector('.nc-sum').textContent.includes('폴더 1')", timeout=5000)
     page.reload()
     page.wait_for_function("() => document.querySelector('.nc-sum')?.textContent.includes('폴더 1')", timeout=10000)

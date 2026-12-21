@@ -268,3 +268,12 @@ def test_stopping_a_deep_question_stops_its_helpers(synced, monkeypatch, models)
     found = show(synced, cid)
     assert found["running"] is None and found["entries"][-1]["error"] == web.STOPPED
     assert subwork.WINDOWS.count(cid) == 0
+
+
+def test_comparison_split_stays_responsive_for_pasted_documents():
+    import time
+    from askdb import modepick
+    started = time.monotonic()
+    assert modepick.parts_of("장" * 100_000) == []
+    assert modepick.parts_of("장" * 100_000 + ", 첫 분기와 둘째 분기 비교") == ["첫 분기", "둘째 분기"]
+    assert time.monotonic() - started < 1.0

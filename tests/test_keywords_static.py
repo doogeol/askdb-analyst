@@ -125,7 +125,9 @@ def test_the_question_says_the_mode_and_a_copied_answer_is_plain_text():
     assert "const body = { question, keywords: app.keywords().mode };" in ask
     assert 'copyText(keywords.strip(relpics.plainText(entry)), null, "답변을 복사했습니다")' in ask
     assert "copyText(entry.text" not in ask
-    assert "keywords.decorate(entry.clarification)" in ask and "keywords.decorate(a)" in ask
+    basis = (Path(__file__).parents[1] / "askdb/static/basis.js").read_text(encoding="utf-8")
+    assert "keywords.decorate(entry.clarification)" in basis and "keywords.decorate(a)" in basis
+    assert "확인이 필요해요" not in ask
 
 
 def test_short_texts_outside_markdown_are_marked_and_names_and_tips_are_words_only():
@@ -164,7 +166,7 @@ def test_the_editor_has_a_menu_for_important_words_and_a_shortcut():
     assert "KeyK: () => markKeyword(\"k\")" in edit  # Ctrl/Cmd+Shift+K: 핵심어
     assert '"keyword", "link"' in edit  # also in a table cell
     assert 'btn(item.text || "",' in edit  # the menu button shows "A" and its arrow
-    assert '!["heading", "keyword", "image", "diagram", "table"].includes(item.key)' in edit  # 도구 더 보기 keeps the menu
+    assert '!["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)' in edit  # 도구 더 보기 keeps the menu
     assert "keyword: markKeyword, unkeyword: clearKeywords," in edit
 
 

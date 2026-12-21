@@ -678,6 +678,21 @@ def is_link(path) -> bool:
         return True  # what cannot be looked at is not walked
 
 
+def unsafe_destination(path) -> bool:
+    """Allow a new file or directory. Reject links, junctions and unreadable existing paths.
+
+    is_link deliberately treats lstat failures on Windows as unsafe for traversal.
+    A destination, unlike an entry found while walking, need not exist yet.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return is_link(path)
+
+
 def online_only(path) -> bool:
     """A cloud placeholder whose content opening it would download."""
     if not WINDOWS:

@@ -14,11 +14,13 @@ import json
 import re
 import secrets
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from . import account, backends, sched_when, wiki, wiki_fs
+from . import statlog
 from .config import Project
 
 VERSION = 1
@@ -174,7 +176,7 @@ def inputs_of(value, project: Project, kind: str = "", held: dict | None = None)
     if subs:
         raise SchedError("구독은 '구독 요약' 작업만 읽을 수 있습니다.")
     have = {s.get("name") for s in project.load().get("sources", []) if isinstance(s, dict)}
-    if unknown := [s for s in sources if s not in have or s == wiki.SOURCE]:
+    if not held and (unknown := [s for s in sources if s not in have or s == wiki.SOURCE]):
         raise SchedError(f"없는 자료입니다: {unknown[0]}")
     return {"sources": list(dict.fromkeys(sources)), "wiki": list(dict.fromkeys(wiki_folder(f) for f in folders)),
             "subs": []}
@@ -190,6 +192,8 @@ def check(project: Project, data: dict, old: dict | None = None) -> dict:
     given = {**({key: old.get(key) for key in EDITABLE} if old else {}), **data}
     name = _text(given.get("name"), "이름", NAME_MOST)
     kind = given.get("kind")
+    if not isinstance(kind, str):
+        raise SchedError("작업 종류를 확인하세요.")
     if kind not in KINDS:
         raise SchedError(f"{NOT_YET[kind]}은(는) 다음 버전에서 쓸 수 있습니다." if kind in NOT_YET
                          else "kind: 알 수 없는 작업 종류입니다.")
@@ -219,10 +223,12 @@ def check(project: Project, data: dict, old: dict | None = None) -> dict:
     if mode not in ("suggest", "auto"):
         raise SchedError("mode: suggest(제안만) 또는 auto(자동 적용)입니다.")
     connection, model = given.get("connection"), given.get("model") or None
-    if connection is not None and connection not in backends.BACKENDS:
+    if connection is not None and (not isinstance(connection, str) or connection not in backends.BACKENDS):
         raise SchedError("없는 AI 연결입니다.")
-    if model is not None and not (isinstance(model, str) and backends.MODEL_ID.fullmatch(model)):
-        raise SchedError("model: 모델 이름이 올바르지 않습니다.")
+    try:
+        model = backends.check_model(model, connection)
+    except ValueError as exc:
+        raise SchedError(str(exc)) from None
     budget = given.get("budget") or {}
     if not isinstance(budget, dict) or set(budget) - set(BUDGET):
         raise SchedError("budget: 한도의 형식이 잘못되었습니다.")
@@ -246,7 +252,7 @@ def change(project: Project, jid: str, data: dict) -> tuple[dict, dict]:
     """(the job as it was, as it is now)."""
     old = get(project, jid)
     new = {**old, **check(project, data, old)}
-    if (new["instruction"], new["inputs"]) != (old["instruction"], old["inputs"]):
+    if any(new[key] != old[key] for key in ("kind", "instruction", "inputs", "target")):
         new["text_version"] = old.get("text_version", 1) + 1
     save_jobs(project, [new if j["id"] == jid else j for j in jobs(project)])
     return old, new
@@ -319,7 +325,7 @@ def _records(where: Path, pattern: re.Pattern) -> list[dict]:
 def runs(project: Project, jid: str) -> list[dict]:
     """Newest first."""
     return sorted(_records(_folder_of(project, "runs", jid), RUN_ID),
-                  key=lambda r: (str(r.get("started")), r["id"]), reverse=True)
+                  key=lambda r: (str(r.get("started")), r.get("sequence", 0), r["id"]), reverse=True)
 
 
 def run_of(project: Project, jid: str, rid: str) -> dict:
@@ -332,7 +338,13 @@ def run_of(project: Project, jid: str, rid: str) -> dict:
 
 def save_run(project: Project, record: dict) -> None:
     where = _folder_of(project, "runs", record["job"])
-    _write(project, where / f"{record['id']}.json", record)
+    # A rejected attempt and a retry can start in the very same second. Undo keeps this original order.
+    record.setdefault("sequence", time.time_ns() // 1000)
+    path = where / f"{record['id']}.json"
+    new = not path.exists()
+    _write(project, path, record)
+    if new:
+        statlog.scheduled(project, record)
     for old in runs(project, record["job"])[RUNS_KEPT:]:
         (where / f"{old['id']}.json").unlink(missing_ok=True)
         journal_path(project, old["id"]).unlink(missing_ok=True)

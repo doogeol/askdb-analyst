@@ -1,0 +1,51 @@
+/* 성능 한 줄과 자세히 보기 (perfline.js). Tokens only (app.css); widths come from the custom property --w. */
+.pf-root{min-width:0;max-width:100%;font:var(--f-meta);color:var(--ink2)}
+.pf-root[hidden]{display:none}
+.pf-toggle{display:flex;align-items:center;gap:var(--sp-2);max-width:100%;min-height:var(--ctl-sm,28px);padding:2px var(--sp-1);margin:0;border:0;background:none;
+  color:inherit;font:inherit;text-align:start;cursor:pointer;border-radius:var(--r-1);font-variant-numeric:tabular-nums}
+.pf-toggle:hover{color:var(--ink)}
+.pf-caret{flex:none;width:0;height:0;border-inline-start:5px solid currentColor;border-block:4px solid transparent}
+.pf-root.open .pf-caret{border-inline-start-color:transparent;border-block-start:5px solid currentColor;border-inline-end:4px solid transparent;border-block-end:0}
+.pf-label{flex:none;font-weight:var(--w-med);color:var(--ink)}
+.pf-words{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pf-body{padding:var(--sp-2) var(--sp-1) var(--sp-1);min-width:0}
+.pf-body[hidden]{display:none}
+.pf-panel{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.pf-panel p{margin:0}
+.pf-wall,.pf-compare{color:var(--ink)}
+
+.pf-bar{display:flex;inline-size:100%;block-size:12px;overflow:hidden;border-radius:var(--r-1);background:var(--bg-sunken)}
+.pf-seg{flex:none;inline-size:var(--w,0%);min-inline-size:2px;block-size:100%;border-inline-end:1px solid var(--bg-raised)}
+.pf-legend{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);margin:0;padding:0;list-style:none}
+.pf-legend li{display:flex;align-items:center;gap:var(--sp-1);min-width:0}
+.pf-lg-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pf-lg-val{font-variant-numeric:tabular-nums;color:var(--ink)}
+.pf-dot{flex:none;display:inline-block;inline-size:10px;block-size:10px;margin-inline-end:var(--sp-1);border-radius:2px;vertical-align:baseline}
+.pf-legend .pf-dot{margin:0}
+.pf-c-model{background:var(--accent)}
+.pf-c-db{background:var(--info)}
+.pf-c-rag{background:var(--good)}
+.pf-c-web_search{background:var(--warn)}
+.pf-c-web_read{background:color-mix(in srgb,var(--warn) 55%,var(--bg-raised))}
+.pf-c-render{background:var(--ink3)}
+.pf-c-queue{background:var(--crit)}
+.pf-c-app{background:var(--ink2)}
+.pf-c-idle{background:var(--bg-press)}
+
+.pf-fold>summary{cursor:pointer;font-weight:var(--w-med);color:var(--ink);padding:var(--sp-1) 0}
+.pf-fold>:not(summary){margin-top:var(--sp-2)}
+.pf-table{max-height:280px}
+.pf-table table{width:100%;border-collapse:collapse}
+.pf-table :is(th,td){padding:var(--sp-1) var(--sp-2);text-align:start;border-bottom:1px solid var(--line);white-space:nowrap}
+.pf-table .num{text-align:end;font-variant-numeric:tabular-nums}
+.pf-table .pf-slow{max-inline-size:22em;overflow:hidden;text-overflow:ellipsis}
+.pf-name{font-weight:var(--w-med)}
+.pf-gauges,.pf-subs,.pf-top,.pf-diag{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-1)}
+.pf-subs li,.pf-top li,.pf-diag li{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);min-width:0}
+.pf-sub-name,.pf-top-why{flex:1 1 12em;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pf-sub-ms,.pf-top-ms{font-variant-numeric:tabular-nums;color:var(--ink)}
+.pf-badge{background:var(--warn-soft);color:var(--warn);max-inline-size:100%;overflow:hidden;text-overflow:ellipsis}
+.pf-diag-text{flex:1 1 16em;min-width:0;overflow-wrap:anywhere;color:var(--ink)}
+.pf-block{min-width:0}
+
+@media (prefers-reduced-motion:reduce){.pf-root *,.pf-root{transition:none!important;animation:none!important}}

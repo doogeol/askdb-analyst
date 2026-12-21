@@ -11,7 +11,7 @@ import threading
 
 from starlette.routing import Route
 
-from . import chats, note_chat, wiki, wiki_fs
+from . import chats, longnote, note_chat, wiki, wiki_fs
 
 LIMITS = {"note": note_chat.NOTE_CHARS, "other": note_chat.OTHER_CHARS, "whole": note_chat.MAX_WHOLE,
           "found": note_chat.FOUND, "selection": note_chat.SELECTION_CHARS, "per_note": note_chat.MAX_PER_NOTE,
@@ -205,15 +205,34 @@ def routes(ctx) -> list:
         return {"path": built.path, "title": built.title, "unsaved": built.unsaved, "scope": built.scope,
                 "lookup": built.lookup, "summary": built.summary, "sources": built.sources, "refs": built.refs,
                 "notices": built.notices, "selection": built.selection, "block": built.block,
-                "chars": len(built.block), **({"gone": True} if built.gone else {})}
+                "chars": len(built.block),
+                **({"long_note": built.work.estimate()} if built.work else {}), **({"gone": True} if built.gone else {})}
 
     @ctx.api
     async def preview(request):
         _, project, _, store = ctx.open_store(request)
         return await ctx.blocking(refused, previewed, project, store, await ctx.body(request))
 
+    def proposal_for(project, store, cid, data):
+        node = ctx.chat_node(store, cid)
+        entry = next((e for e in store.entries(cid) if e.get("id") == data.get("id")), None)
+        path = anchor_of(node)
+        if not path or not entry or entry.get("error") or (entry.get("note") or {}).get("path") != path:
+            raise ctx.ApiError(404, "이 노트의 교정 초안을 찾을 수 없습니다.")
+        source = data.get("base")
+        if not isinstance(source, str) or data.get("path") != path:
+            raise ctx.ApiError(409, longnote.STALE)
+        page_title(project, path)
+        return {"text": longnote.proposal(project, cid, entry, source)}
+
+    @ctx.api
+    async def proposal(request):
+        _, project, _, store = ctx.open_store(request)
+        return await ctx.blocking(refused, proposal_for, project, store, ctx.path_id(request), await ctx.body(request))
+
     base = ctx.base + "/note-chats"
     return [Route(base, show, methods=["GET"]), Route(base, create, methods=["POST"]),
             Route(base + "/scope/summary", count, methods=["POST"]),
             Route(base + "/preview", preview, methods=["POST"]),
+            Route(base + "/{cid}/proposal", proposal, methods=["POST"]),
             Route(base + "/{cid}/scope", put_scope, methods=["PUT"])]
