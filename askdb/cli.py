@@ -671,6 +671,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="--render 에서 페이지가 더 접속해도 되는 호스트 (반복 가능, *.example.com 형식 가능)")
     p = command("sync", "대상을 웨어하우스로 복제·정제")
     p.add_argument("--no-pull", action="store_true")
+    p.add_argument("--source", action="append", help="지정한 자료만 동기화 (자료 이름, 여러 번 지정 가능)")
     p.add_argument("--quick", action="store_true",
                    help="새로 올린 파일만 빠르게 읽기 (가능하지 않으면 전체 동기화, pull 없음)")
     p.add_argument("--full", action="store_true", help="전체 다시 만들기: 바뀌지 않은 파일도 처음부터 다시 읽기")
@@ -927,6 +928,7 @@ def main(argv: list[str] | None = None) -> None:
             with stoppable():
                 stats = sync(project, pull=not (args.no_pull or args.quick), strict=args.strict,
                              progress=emit if args.progress else None, keep_if_source_fails=args.keep_if_source_fails,
+                             **({"only": args.source} if args.source is not None else {}),
                              **({"quick": True} if args.quick else {}), **({"publish": True} if args.publish else {}), **({"full": True} if args.full else {}))
         except repo_sync.Stopped:
             sys.exit(repo_sync.STOPPED)

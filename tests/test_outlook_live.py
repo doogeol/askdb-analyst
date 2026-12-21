@@ -5,7 +5,9 @@ batch loop of `items` is re-done here in Python). Nothing here has talked to a r
 import base64
 import datetime as dt
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -349,6 +351,15 @@ def test_a_path_bound_source_reads_only_its_open_archive(tmp_path):
     assert OL.FILE_NOT_OPEN in result["summary"]["reason"]
 
 
+def test_an_archive_can_contain_mail_at_its_root(tmp_path):
+    outlook = Outlook()
+    outlook.add(ROOT, 0xEE01, "최상위에 들어 있는 메일", 1)
+    entry = {**ENTRY, "outlook_file": r"C:\archive.pst", "folders": [ROOT]}
+    result = sync(tmp_path, outlook, entry)
+    assert result["summary"]["mails"] == 1
+    assert [call["folder"] for call in outlook.items_calls()] == [ROOT]
+
+
 def test_chosen_folders_never_take_deleted_or_junk():
     listing = OL.list_folders(None, Outlook())
     picked, missing = OL.chosen(listing, {"folders": [INBOX, DELETED, OLD_TRASH, JUNK, NAMED_TRASH, "ABCD"]})
@@ -494,6 +505,45 @@ def test_the_date_window(tmp_path):
     outlook.calls.clear()
     wide = sync(tmp_path / "m", outlook, {**ENTRY, "since": "2025-01-01"})  # a wider window: read again
     assert outlook.items_calls()[0]["mark"] == 0 and wide["summary"]["mails"] == 2
+    narrow = sync(tmp_path / "m", outlook, {**ENTRY, "since": "2026-01-01"})
+    assert narrow["summary"]["mails"] == 1
+    assert all("오래된" not in subject for subject in subjects(tmp_path / "m"))
+    all_dates = sync(tmp_path / "m", outlook, {**ENTRY, "all_dates": True})
+    assert all_dates["summary"]["mails"] == 2
+
+
+def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, monkeypatch):
+    executable = os.environ.get("ASKDB_TEST_POWERSHELL") or (OL.powershell() if sys.platform == "win32" else shutil.which("pwsh"))
+    if not executable or not Path(executable).is_file():
+        pytest.skip("PowerShell is needed to exercise the production script with fixture objects")
+    data_file = tmp_path / "archive.pst"
+    data_file.touch()
+    monkeypatch.setenv("ASKDB_FIXTURE_COM_PATH", str(data_file))
+    monkeypatch.setenv("POWERSHELL_TELEMETRY_OPTOUT", "1")
+    stub = (Path(__file__).parent / "data" / "outlook-live-fixture.ps1").read_text(encoding="utf-8")
+    script = tmp_path / "fixture.ps1"
+    process = OL.run_process
+
+    def run(argv, timeout, limit):
+        contents = base64.b64decode(argv[-1]).decode("utf-16-le")
+        script.write_text(stub.rstrip() + "\n" + contents, encoding="utf-8-sig")
+        return process([executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                       timeout, limit)
+
+    monkeypatch.setattr(OL, "run_process", run)
+    monkeypatch.setattr(OL, "on_windows", lambda: True)
+    listing = OL.list_folders(file_path=str(data_file))
+    assert [s["id"] for s in listing["stores"]] == ["AAAA"]
+    assert {f["id"] for f in listing["folders"]} == {"AA01", "BB01", "BB02"}
+    project = project_at(tmp_path)
+    configured = sources.add_outlook_live(project, consent=True, file_path=str(data_file),
+                                         options={"folders": ["BB01"], "since": "2026-01-01"})
+    result = build_warehouse(project, pull=False, strict=False, progress=None)
+    assert result["docs"] == 1
+    for term, count in (("chosenfixtureterm", 1), ("oldfixtureterm", 0), ("excludedfixtureterm", 0)):
+        assert run_query(project.warehouse, f"SELECT count(*) FROM docs.search('{term}')", 10)["rows"] == [[count]]
+    summary = M.summary_of(M.store_paths(project.root / M.STORE_DIR, configured["name"], "Outlook/archive.pst")[1])
+    assert summary["state"] == "synced" and summary["mails"] == 1
 
 
 def test_deleted_mail_goes_after_a_check_of_the_ids(tmp_path):

@@ -1,5 +1,5 @@
 // Outlook 데이터 파일(.pst/.ost): 읽을 폴더와 기간 고르기 (mailbox.py scope_of), 사본 옵션, 자세히.
-import { h, num, summary } from "./ui.js";
+import { h, btn, num, summary } from "./ui.js";
 import * as upload from "./upload.js";
 
 const PERIODS = [[3, "최근 3개월"], [6, "최근 6개월"], [12, "최근 12개월"], [24, "최근 2년"], [36, "최근 3년"], [0, "전체 기간"]];
@@ -26,48 +26,46 @@ export function mailPicker(found, { scope = null, copy = false, key = "mail" } =
   const folders = found.folders || [];
   const chosen = start && Array.isArray(start.folders) ? start.folders : null;
   const under = (path, parent) => path === parent || path.startsWith(`${parent}/`);
-  let dirty = false;
+  let dirty = false, pickedFolders = false;
   const rows = folders.map((f) => {
     const box = h("input", { type: "checkbox", "data-key": `${key}-folder`, "data-path": f.path });
-    box.checked = chosen ? chosen.some((c) => under(f.path, c)) : !(start?.skip_trash && f.trash);
+    box.checked = chosen ? chosen.some((c) => start.exact ? f.path === c : under(f.path, c)) : !(start?.skip_trash && f.trash);
     const depth = Math.min(5, f.path.split("/").length - 1);
     const label = h("label", { class: `check mail-folder depth-${depth}` }, box,
       h("span", null, f.path.split("/").pop()), h("span", { class: "muted num" }, f.count === null ? "?" : `${num(f.count)}통`),
       f.trash ? h("span", { class: "chip" }, "제외 권장") : null);
     return { f, box, label };
   });
-  // A folder takes its subfolders along: checking it checks them, unchecking one unchecks the folders above.
   for (const row of rows) {
     row.box.addEventListener("change", () => {
       dirty = true;
-      for (const other of rows) {
-        if (row.box.checked && other !== row && under(other.f.path, row.f.path)) other.box.checked = true;
-        if (!row.box.checked && other !== row && under(row.f.path, other.f.path)) other.box.checked = false;
-      }
+      pickedFolders = true;
       paintEstimate();
     });
   }
   const period = h("select", { "data-key": `${key}-period` },
     ...PERIODS.map(([months, text]) => h("option", { value: String(months) }, text)),
-    start?.since ? h("option", { value: "since" }, `${start.since} 이후`) : null);
+    h("option", { value: "since" }, "이 날짜부터"));
+  const since = h("input", { type: "date", "aria-label": "읽기 시작일", "data-key": `${key}-since` });
+  since.value = start?.since || "";
   period.value = start?.months ? String(start.months) : start?.since ? "since" : "0";
   if (!period.value) period.value = "0";
-  period.addEventListener("change", () => { dirty = true; paintEstimate(); });
+  since.hidden = period.value !== "since";
+  period.addEventListener("change", () => { dirty = true; since.hidden = period.value !== "since"; paintEstimate(); });
+  since.addEventListener("change", () => { dirty = true; });
   const copyBox = h("input", { type: "checkbox", "data-key": `${key}-copy` });
   copyBox.checked = !!copy && !!found.copy_allowed;
   copyBox.addEventListener("change", () => { dirty = true; });
   const estimate = h("p", { class: "small num", "aria-live": "polite" });
 
-  function picked() {
-    return rows.filter((r) => r.box.checked && !rows.some((o) => o !== r && o.box.checked && under(r.f.path, o.f.path) && r.f.path !== o.f.path));
-  }
   function currentScope() {
     const months = period.value === "since" ? null : Number(period.value) || null;
-    const since = period.value === "since" ? start.since : null;
-    const all = rows.every((r) => r.box.checked);
-    const allButTrash = rows.every((r) => r.box.checked === !r.f.trash) && rows.some((r) => r.f.trash);
-    const list = all || allButTrash || found.more ? null : picked().map((r) => r.f.path);
-    return { folders: list, months, since, skip_trash: allButTrash };
+    const date = period.value === "since" ? since.value : null;
+    if (period.value === "since" && !date) throw new Error("읽기 시작일을 고르세요.");
+    const list = pickedFolders ? rows.filter((r) => r.box.checked).map((r) => r.f.path) : chosen;
+    if (list && !list.length) throw new Error("읽을 메일 폴더를 하나 이상 고르세요.");
+    return { folders: list, months, since: date, skip_trash: !pickedFolders && !!start?.skip_trash,
+      exact: pickedFolders || !!start?.exact };
   }
   function paintEstimate() {
     const total = found.total || 0;
@@ -80,9 +78,12 @@ export function mailPicker(found, { scope = null, copy = false, key = "mail" } =
   paintEstimate();
   const element = h("div", { class: "stack mail-pick", "data-key": `${key}-pick` },
     found.big_note ? h("p", null, h("strong", null, found.big_note)) : null,
-    rows.length ? h("fieldset", { class: "mail-folders" }, h("legend", null, "읽을 폴더"), ...rows.map((r) => r.label)) : null,
-    found.more ? h("p", { class: "small muted" }, "폴더가 많아 일부만 보입니다. 고르지 않으면 모든 폴더를 읽습니다.") : null,
-    h("label", { class: "field" }, h("span", null, "기간"), period),
+    rows.length ? h("fieldset", { class: "mail-folders" }, h("legend", null, "읽을 폴더"),
+      h("div", { class: "row" }, ...[[true, "표시된 폴더 모두 선택"], [false, "선택 해제"]].map(([checked, label]) =>
+        btn(label, () => { for (const row of rows) row.box.checked = checked; pickedFolders = dirty = true; paintEstimate(); },
+          { kind: "small" }))), ...rows.map((r) => r.label)) : null,
+    found.more ? h("p", { class: "small muted" }, "폴더 목록의 일부만 표시됩니다. 선택을 바꾸면 직접 체크한 폴더만 읽습니다.") : null,
+    h("label", { class: "field" }, h("span", null, "기간"), period), since,
     estimate,
     found.copy_allowed ? h("label", { class: "check" }, copyBox,
       h("span", null, `Outlook이 쓰는 중이면 사본(${upload.bytes(found.size)})을 만들어 읽기 (같은 크기의 빈 공간이 필요하고, 동기화가 끝나면 지웁니다)`)) : null);

@@ -69,7 +69,7 @@ import duckdb
 from . import ingest, mail, mailbox, osdep, shellfind
 
 KIND = "outlook-live"
-FORMAT = 1  # of what the store holds for this kind: another number reads everything again
+FORMAT = 2  # existing stores rebuild the watermark to backfill the received-time filter
 
 NO_CONSENT = "Outlook 앱에서 읽기는 동의한 경우에만 씁니다. 자료 추가에서 안내를 확인하고 동의하세요"
 NOT_WINDOWS = "Outlook 앱에서 읽기는 Windows의 클래식 Outlook에서만 됩니다"
@@ -84,6 +84,7 @@ TIMEOUT = "Outlook이 {}초 동안 답하지 않아 멈췄습니다."
 TOO_BIG = "Outlook에서 받은 내용이 한도({})를 넘어 멈췄습니다."
 UNFINISHED = "Outlook에서 읽기가 끝나지 않았습니다."
 NO_POWERSHELL = "PowerShell을 실행하지 못했습니다."
+RESTRICTED = "이 PC의 PowerShell 정책이 Outlook COM 연결을 제한합니다. IT 관리자에게 Outlook 접근 권한을 확인하세요."
 NO_FOLDER = "Outlook에서 폴더를 열지 못했습니다: {}"
 NO_SORT = "Outlook이 폴더를 정렬하지 못해 읽지 않았습니다: {}"
 STUCK = "같은 시각에 바뀐 메일이 너무 많아 폴더의 나머지를 이번에는 읽지 않았습니다: {}"
@@ -152,6 +153,10 @@ class Unavailable(Exception):
 # removes, relocates, writes or shows something, any cmdlet that changes state or runs other code.
 SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+  Write-Output '{"t":"e","code":"restricted"}'
+  exit 0
+}
 $mode = '__MODE__'
 $wantStore = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('__STORE__'))
 $wantFile = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('__FILE__'))
@@ -219,7 +224,7 @@ function Prop($thing, $tag) {
   try { return Text ($thing.PropertyAccessor.GetProperty($tag)) } catch { return '' }
 }
 
-function Record($item, $folder, $mt) {
+function Record($item, $folder, $mt, $when) {
   $body = ''
   $cut = $false
   try { $body = Text $item.Body } catch { }
@@ -253,7 +258,7 @@ function Record($item, $folder, $mt) {
   $size = 0
   try { $size = [long]$item.Size } catch { }
   return [ordered]@{
-    t = 'i'; f = $folder; id = (Text $item.EntryID); cls = (Text $item.MessageClass); mt = $mt
+    t = 'i'; f = $folder; id = (Text $item.EntryID); cls = (Text $item.MessageClass); mt = $mt; rt = $when
     subject = (Text $item.Subject); sender = (Text $item.SenderName); email = (Text $item.SenderEmailAddress)
     smtp = (Prop $item $smtpTag); to = (Text $item.To); cc = (Text $item.CC)
     sent = (Stamp $item.SentOn); received = (Stamp $item.ReceivedTime)
@@ -321,7 +326,8 @@ if ($mode -eq 'folders') {
     if ($wantFile -and -not (MatchesFile $store)) { continue }
     $kind = -1
     try { $kind = [int]$store.ExchangeStoreType } catch { }
-    if ($kind -eq 3) { continue }
+    # OlExchangeStoreType: 2 is an Exchange public folder; a normal PST is 3 (olNotExchange).
+    if ($kind -eq 2) { continue }
     $root = $null
     try { $root = $store.GetRootFolder() } catch { continue }
     $matched += 1
@@ -373,7 +379,7 @@ if ($parts.Count -gt 0) {
 if ($null -eq $sel) { $sel = $items; $how = 'all' }
 try { $sel.Sort('[LastModificationTime]', $false) } catch { Emit @{ t = 'e'; code = 'sort' }; exit 0 }
 $total = 0
-try { $total = [int]$sel.Count } catch { }
+try { $total = [int]$sel.Count } catch { Emit @{ t = 'e'; code = 'folder' }; exit 0 }
 $lastT = $markTicks
 $lastN = $markAt
 $atMark = 0
@@ -400,8 +406,8 @@ for ($k = 1; $k -le $total; $k++) {
   $when = [long]0
   try { $when = Ticks $item.ReceivedTime } catch { }
   if ($when -eq 0) { try { $when = Ticks $item.CreationTime } catch { } }
-  if ($sinceTicks -gt 0 -and $when -gt 0 -and $when -lt $sinceTicks) { continue }
-  try { Emit (Record $item $folderId $t); $emitted += 1 } catch { $state.broken += 1 }
+  if ($sinceTicks -gt 0 -and $when -lt $sinceTicks) { continue }
+  try { Emit (Record $item $folderId $t $when); $emitted += 1 } catch { $state.broken += 1 }
 }
 Emit ([ordered]@{ t = 'end'; mark = $lastT; at = $lastN; more = $more; emitted = $emitted; scanned = $scanned
   how = $how; long = $state.long; broken = $state.broken })
@@ -586,6 +592,8 @@ def call(mode: str, run=None, limits: Limits = Limits(), data: bool = False, **v
         raise Unavailable(NEW_OUTLOOK)
     if found.error == "file_not_open":
         raise Unavailable(FILE_NOT_OPEN)
+    if found.error == "restricted":
+        raise Unavailable(RESTRICTED)
     if found.error in ("folder", "sort"):
         return found
     if found.error:
@@ -609,6 +617,8 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
     found = call("folders", run, limits, store_name=store_name, kinds=kinds, file_path=file_path)
     if file_path and len(found.stores) != 1:
         raise Unavailable(FILE_NOT_OPEN)
+    if store_name and not found.stores:
+        raise Unavailable("지정한 저장소를 클래식 Outlook에서 찾지 못했습니다. 표시 이름을 확인하세요.")
     by_id = {f["id"]: f for f in found.folders if f["id"]}
     roots = {s["root"]: s["name"] for s in found.stores}
     single = len(found.stores) == 1
@@ -625,9 +635,14 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
         if single:
             names = names[1:]
         path = "/".join(mailbox.clean_name(name, mailbox.MAX_NAME) for name in names) or "최상위"
-        out.append({**record, "path": path, "top": not record["parent"], "mail": record["type"] in types,
+        top = not record["parent"]
+        contains_mail = record["type"] in types
+        if top:
+            # Imported archives can have real messages directly in the store root.
+            contains_mail = record["count"] > 0 and (contains_mail or 0 in types)
+        out.append({**record, "path": path, "top": top, "mail": contains_mail,
                     "blocked": any(role in NEVER for role in roles),
-                    "default": (file_path is not None or record["role"] == "sent" or "inbox" in roles) and record["type"] in types
+                    "default": (file_path is not None or record["role"] == "sent" or "inbox" in roles) and contains_mail
                     and not any(role in NEVER for role in roles)})
     notes = [CUT_FOLDERS.format(limits.folders, limits.depth)] if (found.end or {}).get("deep") else []
     return {"stores": found.stores, "folders": out, "notes": notes}
@@ -635,7 +650,7 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
 
 def chosen(listing: dict, entry: dict) -> tuple[list[dict], int]:
     """(the folders to read, how many chosen ones are not in Outlook any more)."""
-    folders = [f for f in listing["folders"] if f["mail"] and not f["blocked"] and not f["top"]]
+    folders = [f for f in listing["folders"] if f["mail"] and not f["blocked"]]
     wanted = entry.get("folders")
     if not isinstance(wanted, list):
         return [f for f in folders if f["default"]], 0
@@ -679,11 +694,22 @@ def settings(data: dict) -> dict:
         if not isinstance(data["attachments"], bool):
             raise ValueError(BAD_SETTING.format("attachments"))
         out["attachments"] = data["attachments"]
+    if "all_dates" in data:
+        if not isinstance(data["all_dates"], bool):
+            raise ValueError(BAD_SETTING.format("all_dates"))
+        if data["all_dates"]:
+            if out.get("months") is not None or out.get("since") is not None:
+                raise ValueError(BAD_SETTING.format("전체 기간과 시작일은 함께 쓸 수 없습니다"))
+            out.update(all_dates=True, since=None, months=None)
+        else:
+            out["all_dates"] = None
     return out
 
 
 def apply(entry: dict, values: dict) -> dict:
     """`entry` with `settings` applied (a None removes the key)."""
+    if values.get("months") is not None or values.get("since") is not None:
+        entry.pop("all_dates", None)
     for key, value in values.items():
         if value is None:
             entry.pop(key, None)
@@ -702,6 +728,8 @@ def net_ticks(when: dt.datetime) -> int:
 
 def since_of(entry: dict, now: dt.datetime) -> int:
     """The start of the date window as .NET ticks: `since` (local midnight) or `months` back (12)."""
+    if entry.get("all_dates") is True:
+        return 0
     if isinstance(entry.get("since"), str):
         try:
             day = dt.date.fromisoformat(entry["since"])
@@ -720,6 +748,8 @@ def since_of(entry: dict, now: dt.datetime) -> int:
 
 def window(entry: dict) -> list:
     """What a change of reads everything in the window again (a moving `months` window does not)."""
+    if entry.get("all_dates") is True:
+        return ["all"]
     if isinstance(entry.get("since"), str):
         return ["since", entry["since"]]
     return ["months", entry.get("months") if type(entry.get("months")) is int else MONTHS]
@@ -888,6 +918,7 @@ EXTRA = """
 CREATE TABLE IF NOT EXISTS live_marks (folder BIGINT, entry VARCHAR, mark BIGINT, step BIGINT, listed BIGINT,
   checked DOUBLE, path VARCHAR);
 CREATE TABLE IF NOT EXISTS live_entries (id BIGINT, entry VARCHAR, folder BIGINT);
+ALTER TABLE live_entries ADD COLUMN IF NOT EXISTS received_ticks BIGINT;
 """
 
 
@@ -909,9 +940,10 @@ def config_of(entry: dict, kinds, limits: Limits) -> str:
 class Run:
     """One sync of one source."""
 
-    def __init__(self, store, rel, kinds, report, label, read_attachment, data, limits, pst_ids):
+    def __init__(self, store, rel, kinds, report, label, read_attachment, data, limits, pst_ids, config):
         self.store, self.rel, self.kinds, self.report, self.label = store, rel, kinds, report, label
         self.read_attachment, self.data, self.limits, self.pst_ids = read_attachment, data, limits, pst_ids
+        self.config = config
         self.counts = {"new": 0, "modified": 0, "deleted": 0, "corrupt": 0}
         self.notes: list[str] = []
         self.reported = 0.0
@@ -986,7 +1018,12 @@ class Run:
             if not mailbox.wanted(kind, self.kinds):
                 continue
             old = con.execute("SELECT sig FROM items WHERE id = ?", [item.id]).fetchone()
-            entries.append((item.id, _hex(record.get("id")), folder_id))
+            received = _number(record.get("rt"))
+            if not received:
+                stamp = filetime_of(record.get("received")) or filetime_of(record.get("created"))
+                received = stamp + net_ticks(EPOCH) if stamp else 0
+            entries.append((item.id, _hex(record.get("id")), folder_id, received))
+            signature = hashed(f"{signature}:{self.config}")
             if old and old[0] == signature:
                 continue
             self.counts["modified" if old else "new"] += 1
@@ -1003,7 +1040,7 @@ class Run:
                 ingest.insert_rows(con, "chunks", mailbox.CHUNK_KINDS, chunks)
             if entries:
                 con.execute(f"DELETE FROM live_entries WHERE {mailbox.ids_sql()}", [[e[0] for e in entries]])
-                ingest.insert_rows(con, "live_entries", ("BIGINT", "VARCHAR", "BIGINT"), entries)
+                ingest.insert_rows(con, "live_entries", ("BIGINT", "VARCHAR", "BIGINT", "BIGINT"), entries)
             self.mark(folder, folder_id, mark=mark, at=at, listed=listed)
 
         self.store.commit(work)
@@ -1060,7 +1097,7 @@ def sync(folder: Path, source: str, entry: dict, report=None, *, run=None, windo
         return kept(f"{exc}{KEPT}")
     folders, missing = chosen(listing, entry)
     notes = list(listing["notes"]) + ([MISSING.format(missing)] if missing else [])
-    if entry.get("outlook_file") and not folders:
+    if not folders:
         return kept(f"{NO_MAIL_FOLDERS}{KEPT}", notes)
     try:
         store = open_store(store_path)
@@ -1083,7 +1120,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
         store.commit(lambda: (con.execute("DELETE FROM live_marks"), store.set(config=config)))
     if store.meta.get("pst_ids") is None:
         store.commit(lambda: store.set(pst_ids=len(listing["stores"]) == 1))
-    job = Run(store, rel, kinds, report, source, read_attachment, data, limits, bool(store.meta.get("pst_ids")))
+    job = Run(store, rel, kinds, report, source, read_attachment, data, limits, bool(store.meta.get("pst_ids")), config)
     ids = {f["id"]: ident(f["id"], job.pst_ids) for f in folders}
     keep = list(ids.values())
 
@@ -1112,8 +1149,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
                 found = call("items", run, limits, data, folder=folder["id"], store_id=folder["store"], mark=mark,
                              at=at, since=since, kinds=kinds, file_path=entry.get("outlook_file"))
                 if found.error:
-                    job.notes.append((NO_FOLDER if found.error == "folder" else NO_SORT).format(folder["path"]))
-                    break
+                    raise Unavailable((NO_FOLDER if found.error == "folder" else NO_SORT).format(folder["path"]))
                 end = found.end
                 new_mark, new_at = _number(end.get("mark")), _number(end.get("at"))
                 job.batch(found.items, folder, folder_id, new_mark, new_at, folder["count"])
@@ -1141,6 +1177,12 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
         job.tell(len(folders), len(folders), con.execute("SELECT count(*) FROM items").fetchone()[0], total, "", True)
     except Unavailable as exc:
         reason = f"{exc}{KEPT}"
+    if since and reason is None:
+        outside = [i for i, in con.execute(
+            "SELECT id FROM live_entries WHERE coalesce(received_ticks, 0) < ?", [since]).fetchall()]
+        if outside:
+            store.commit(lambda: job.forget(outside))
+            job.counts["deleted"] += len(outside)
     notes = list(dict.fromkeys([*notes, *job.notes]))
     stamp = dt.datetime.fromtimestamp(clock()).isoformat(timespec="seconds")
     mails, size = con.execute("SELECT count(*) FILTER (WHERE NOT failed), coalesce(sum(bytes), 0) FROM items").fetchone()
@@ -1149,6 +1191,8 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
                    **{k: job.counts[k] for k in ("new", "modified", "deleted", "corrupt")})
     if reason:
         return kept(reason, mailbox.notes_of(store))
+    if not mails and total:
+        notes.append("고른 기간에 읽을 메일이 없습니다. 폴더와 기간을 확인하세요.")
     summary.update(state="synced", reason=" · ".join(notes) or None, synced_at=stamp)
     mailbox.write_summary(summary_path, summary)
     return {"load": True, "notes": mailbox.notes_of(store), "token": store.meta.get("generation"),

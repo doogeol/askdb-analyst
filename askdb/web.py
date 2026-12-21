@@ -610,22 +610,27 @@ def newer_page(folder: Path, than: float) -> bool:
 
 
 def warehouse_state(project: Project) -> dict:
-    if not project.warehouse.is_file():
+    from . import reuse
+
+    stamp = reuse.warehouse_stamp(project.warehouse) if project.warehouse.is_file() else None
+    if stamp is None:
         return {"exists": False, "synced_at": None, "stale": False}
-    synced = project.warehouse.stat().st_mtime
+    synced = stamp[1] / 1_000_000_000
     stale = any(p.exists() and p.stat().st_mtime > synced for p in (project.config_path, project.overrides))
     stale = stale or newer_page(project.wiki, synced)
+    retained = reuse.retained_after_sync(project, stamp)
     return {"exists": True, "stale": stale,
-            "synced_at": dt.datetime.fromtimestamp(synced).isoformat(timespec="seconds")}
+            "synced_at": dt.datetime.fromtimestamp(synced).isoformat(timespec="seconds"),
+            **({"retained_sources": retained} if retained else {})}
 
 
 def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False,
-                 publish: bool = False, full: bool = False) -> list[str]:
+                 publish: bool = False, full: bool = False, only: list[str] | None = None) -> list[str]:
     if publish:  # only the new snapshots of repository analytics; no pull, no build
         return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
     return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
             *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else []),
-            *(["--full"] if full else []), "--swap-gate"]
+            *(["--full"] if full else []), *(f"--source={name}" for name in only or ()), "--swap-gate"]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
@@ -636,6 +641,8 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         kind = {key: True for key in ("auto", "quick", "full") if state.get(key)}
         if state.get("kind") == "publish":
             kind["publish"] = True
+        if state.get("selected_sources"):
+            kind["only"] = state["selected_sources"]
         proc = hub.proc = await asyncio.create_subprocess_exec(
             *sync_command(project.root, pull, **kind), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -1792,6 +1799,15 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         data = await body(request)
         pull, quick = boolean(data, "pull", True), boolean(data, "quick", False)
         full = boolean(data, "full", False)  # 전체 다시 만들기
+        only = data.get("sources")
+        if only is not None:
+            known = {source["name"] for source in project.load()["sources"]}
+            if (not isinstance(only, list) or not only or len(only) > len(known)
+                    or not all(isinstance(name, str) and name in known for name in only)
+                    or len(set(only)) != len(only)):
+                raise ApiError(400, "등록한 자료를 하나 이상 선택하세요.", "bad_sources")
+            if quick or full:
+                raise ApiError(400, "선택 동기화는 빠른 동기화나 전체 다시 만들기와 함께 쓸 수 없습니다.", "bad_sources")
         quick = quick and not full
         pull = pull and not quick
         await autosync.make_way(hub)  # a manual sync replaces a running automatic one
@@ -1809,6 +1825,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if not project.load()["sources"]:
             raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
         hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"),
+                                  **({"selected_sources": only} if only is not None else {}),
                                   **({"quick": True} if quick else {}), **({"full": True} if full else {}))
         hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
         return {}, 202

@@ -224,6 +224,8 @@ function paintActions() {
         h("span", null, "전체 다시 만들기 (바뀌지 않은 파일도 처음부터 읽기)")))),
     btn("자료 추가", () => openAdd(), { glyph: "plus", attrs: { "data-key": "add-source" } }),
     shownAuto && btn("자동 동기화 중 · 중지", (e) => busy(e.currentTarget, stop), { glyph: "stop", attrs: { "data-key": "auto-stop" } }),
+    sources.length > 1 && !syncing() && btn("선택 동기화…", chooseSyncSources,
+      { attrs: { "data-key": "sync-select" } }),
     sources.length > 0 && !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start),
       { kind: justSynced ? "" : "primary", glyph: "sync", attrs: { "data-key": "sync" } }),
   ]);
@@ -444,7 +446,8 @@ function restingCard() {
   const failed = sync.error && callout("crit", [
     h("p", null, warehouse.exists ? "이전 데이터는 그대로입니다." : "자료를 확인한 뒤 다시 시도하세요."),
     codeBlock(sync.error),
-  ], { head: "동기화하지 못했습니다.", action: btn("다시 시도", (e) => busy(e.currentTarget, start), { kind: "small", attrs: { "data-key": "sync-retry" } }) });
+  ], { head: "동기화하지 못했습니다.", action: btn("다시 시도", (e) => busy(e.currentTarget, () => start(sync.selected_sources)),
+    { kind: "small", attrs: { "data-key": "sync-retry" } }) });
   // An automatic sync that gave way is told in its history, not here.
   const cancelled = sync.cancelled && !automatic() && callout("info",
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
@@ -459,7 +462,11 @@ function restingCard() {
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
+    stats.selected_sources && h("p", { class: "small", "data-key": "sync-selected-result" },
+      `동기화한 자료 ${stats.selected_sources.join(", ")}`),
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
+    stats.mailbox_failures && callout("warn", Object.entries(stats.mailbox_failures)
+      .map(([name, reason]) => h("p", null, h("strong", null, name), " · ", reason))),
     files && h("p", { class: "small num", "data-key": "sync-files" }, files),
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
 }
@@ -467,15 +474,16 @@ function restingCard() {
 // The press is answered at once: the card says the request went out before the server answers, and every
 // answer is said (started, already running, refused), never nothing.
 let asking = false;
-export async function start() {
-  const word = fullBuild ? "전체 동기화" : "동기화";
+export async function start(only = null) {
+  const word = only ? "선택 동기화" : fullBuild ? "전체 동기화" : "동기화";
   const done = jobs.starting(word);
   asking = true;
   progress();
   try {
     app.state.justSynced = false;
-    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull, ...(fullBuild && { full: true }) });
-    fullBuild = false;  // once
+    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull,
+      ...(only ? { sources: only } : fullBuild ? { full: true } : {}) });
+    if (!only) fullBuild = false;  // once
     lastPull = runningCard = null;
     await app.loadProject();
     toast(`${word}를 시작했습니다. 서버에서 실행되므로 다른 메뉴로 가도 계속됩니다.`);
@@ -488,6 +496,23 @@ export async function start() {
   }
   app.render();
   app.schedule();
+}
+
+function chooseSyncSources() {
+  const { sources } = app.state.project;
+  const rows = sources.map((source) => ({ source, box: h("input", { type: "checkbox" }) }));
+  const go = btn("선택 동기화", () => {
+    const names = rows.filter(({ box }) => box.checked).map(({ source }) => source.name);
+    if (!names.length) return;
+    dialog.close();
+    start(names);
+  }, { kind: "primary", attrs: { "data-key": "sync-select-start", disabled: true } });
+  const update = () => { go.disabled = !rows.some(({ box }) => box.checked); };
+  for (const { box } of rows) box.addEventListener("change", update);
+  const dialog = openDialog({ title: "동기화할 자료 선택",
+    body: [h("p", { class: "help" }, "선택한 자료만 원본에서 읽습니다. 나머지는 마지막으로 동기화한 데이터를 사용합니다."),
+      ...rows.map(({ source, box }) => h("label", { class: "check" }, box, labelOf(source)))],
+    footer: [btn("취소", () => dialog.close()), go] });
 }
 
 // After files were added or deleted: read them in, without fetching anything remote. A quick sync
@@ -1081,6 +1106,7 @@ function mailboxLine(source) {
   const warn = ["locked", "denied", "refused", "failed"].includes(box.state);
   const scope = source.type === "folder" && (source.mail_scope || box.scope);
   return [h("p", { class: "small muted num", "data-key": `mailbox-${source.name}` }, parts.join(" · ")),
+    box.mails === 0 && !warn && h("p", { class: "small muted" }, "읽은 메일이 0통입니다. 읽을 폴더와 기간을 확인하세요."),
     box.reason && callout(warn ? "warn" : "info", [h("p", null, box.reason),
       detailBox(box.detail, `mailbox-detail-${source.name}`)]),
     isMailbox(source) && h("p", { class: "small muted" }, `읽는 범위: ${scopeWords(scope) || "파일 전체"} `,
@@ -1168,6 +1194,14 @@ function stateChip(source) {
   if (now?.source === source.name && ["pull", "crawl", "load"].includes(now.stage)) {
     return h("span", { class: "chip info", role: "status" }, CHIP_SPIN(), "받는 중");
   }
+  const excluded = sync.selected_sources ? !sync.selected_sources.includes(source.name)
+    : warehouse.retained_sources?.includes(source.name);
+  if (excluded) {
+    return h("span", { class: "chip" }, "이번 동기화 제외");
+  }
+  if (["locked", "denied", "refused", "failed"].includes(source.mailbox?.state)) {
+    return h("span", { class: "chip warn" }, icon("warn"), "메일 확인 필요");
+  }
   // The review names a source that could not be read ("소스 실패: name").
   if (source.type !== "files" && (app.state.review?.problems || []).some((problem) => problem.includes(source.name))) {
     return h("span", { class: "chip crit" }, icon("warn"), "동기화 실패");
@@ -1199,6 +1233,7 @@ function sourceCard(source) {
   const count = (state) => listing?.data?.files.filter((f) => f.state === state).length || 0;
   const { warehouse } = app.state.project;
   const menu = iconButton("more", `${name} 메뉴`, (e) => openMenu(e.currentTarget, [
+    { label: "이 자료만 동기화", icon: "sync", disabled: syncing(), onSelect: () => start([source.name]) },
     warehouse.exists && { label: "파일 보기", icon: "doc", onSelect: () => app.go("files", app.state.id, { source: source.name }) },
     warehouse.exists && { label: "그림과 표…", icon: "image", onSelect: () => openCatalog(app, { source: source.name }) },
     warehouse.exists && { label: "그림 읽기…", icon: "doc", onSelect: () => sourceDialog(app, source.name) },
@@ -1776,11 +1811,12 @@ function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) 
     h("p", { class: "help" }, scopeHelp()));
   const period = h("select", { id: "outlook-period", "data-key": "outlook-period" },
     OUTLOOK_PERIODS.map(([months, words]) => h("option", { value: String(months) }, words)),
-    h("option", { value: "since" }, "이 날짜부터"));
+    h("option", { value: "since" }, "이 날짜부터"),
+    h("option", { value: "all" }, "전체 기간"));
   if (entry.months && !OUTLOOK_PERIODS.some(([months]) => months === entry.months)) {
     period.append(h("option", { value: String(entry.months) }, `최근 ${num(entry.months)}개월`));
   }
-  period.value = entry.since ? "since" : String(entry.months || 12);
+  period.value = entry.all_dates ? "all" : entry.since ? "since" : String(entry.months || 12);
   const since = h("input", { type: "date", "data-key": "outlook-since", "aria-label": "이 날짜부터" });
   since.value = entry.since || "";
   since.hidden = period.value !== "since";
@@ -1801,7 +1837,7 @@ function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) 
       const found = await app.api(`${app.base()}/sources/outlook-live/folders`, "POST", ask());
       if (mine !== turn) return;
       touched = false;
-      rows = found.folders.filter((f) => !f.top).map((f) => {
+      rows = found.folders.filter((f) => !f.top || f.mail).map((f) => {
         const box = h("input", { type: "checkbox", "data-key": "outlook-folder", "data-id": f.id, disabled: !f.mail || f.blocked });
         box.checked = !!f.selected;
         box.addEventListener("change", () => { touched = true; });
@@ -1823,7 +1859,8 @@ function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) 
     if (period.value === "since") {
       if (!since.value) throw Object.assign(new Error("읽기 시작할 날짜를 고르세요."), { control: since });
       Object.assign(out, { since: since.value, months: null });
-    } else Object.assign(out, { months: Number(period.value), since: null });
+    } else if (period.value === "all") Object.assign(out, { all_dates: true });
+    else Object.assign(out, { months: Number(period.value), since: null });
     if (rows && touched) {
       const ids = rows.filter((row) => row.box.checked && !row.box.disabled).map((row) => row.f.id);
       if (!ids.length) throw Object.assign(new Error("읽을 폴더를 하나 이상 고르세요."), { control: tree });
@@ -1841,7 +1878,8 @@ function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) 
 
 const outlookWords = (source) => [Array.isArray(source.folders) ? `폴더 ${num(source.folders.length)}개`
   : source.outlook_file ? "이 파일의 메일 폴더" : "받은 편지함·보낸 편지함",
-  source.since ? `${source.since}부터` : `최근 ${num(source.months || 12)}개월`, source.attachments === true && "첨부 내용 포함"]
+  source.all_dates ? "전체 기간" : source.since ? `${source.since}부터` : `최근 ${num(source.months || 12)}개월`,
+  source.attachments === true && "첨부 내용 포함"]
   .filter(Boolean).join(" · ");
 
 function outlookLine(source) {
@@ -2157,7 +2195,13 @@ export function openAdd() {
       // A big data file always says what to read; a small one only when something was picked.
       if (kind === "folder" && mailboxPick && mailboxAsked === value && (mailboxNote.querySelector("[data-key=add-mail-pick]"))) {
         const big = !mailboxNote.querySelector("details.mail-more");
-        if (big || mailboxPick.dirty()) Object.assign(body, { mail_scope: mailboxPick.scope(), mail_copy: mailboxPick.copy() });
+        if (big || mailboxPick.dirty()) {
+          try {
+            Object.assign(body, { mail_scope: mailboxPick.scope(), mail_copy: mailboxPick.copy() });
+          } catch (error) {
+            return dialog.setError(error);
+          }
+        }
       }
       if (kind === "site") {
         body.proxy = useProxy.checked;

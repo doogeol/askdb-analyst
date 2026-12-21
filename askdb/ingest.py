@@ -530,6 +530,7 @@ class Loader:
         self.chunk_id = 0
         self.options: dict[str, dict] = {}  # source name -> its project.yaml entry
         self.failed_sources: list[str] = []
+        self.retained_sources: set[str] = set()
         self.stalls = 0  # files whose reading was given up
         self.cache = None  # reuse.Cache of a full build
         self.mails: list[tuple[str, dict]] = []  # (source, row of its mail list)
@@ -552,6 +553,7 @@ class Loader:
         self.mailbox_dir: Path | None = None  # where the stores of Outlook data files are (mailbox.py)
         self.mailbox_keys: set[str] = set()  # the stores this build read
         self.mailbox_tokens: dict[tuple[str, str], object] = {}  # what changes whenever a store does
+        self.mailbox_failures: dict[str, str] = {}
         self.report = None  # progress events of the file being read, from the thread that reads
         self.specs: Path | None = None  # where the parses of PDFs are kept (specstore)
         self.side: dict | None = None  # side-table rows of the last document (specstore)
@@ -996,8 +998,13 @@ class Loader:
         self.mailbox_keys.add(mailbox.key_of(source, rel))
         self.mailbox_tokens[source, rel] = result["token"]
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in result["notes"]]
+        self.mailbox_status(source, result["summary"])
         if result["load"]:
             mailbox.load(self.con, self, source, rel, mailbox.store_paths(self.mailbox_dir, source, rel)[0])
+
+    def mailbox_status(self, source: str, summary: dict) -> None:
+        if summary.get("state") in ("locked", "denied", "refused", "failed"):
+            self.mailbox_failures[source] = summary.get("reason") or "메일을 읽지 못했습니다."
 
     def outlook_live(self, source: str, entry: dict) -> None:
         """Mail read through the running classic Outlook (outlook_live.py): the same store as a data
@@ -1013,10 +1020,12 @@ class Loader:
                                        read_attachment=outlook_live.reader_of(self.reading, self.tmp))
         except outlook_live.Refused as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
+            self.mailbox_failures[source] = str(exc)
             return
         self.mailbox_keys.add(mailbox.key_of(source, rel))
         self.mailbox_tokens[source, rel] = result["token"]
         self.skipped += [{"source": source, "path": rel, "reason": note} for note in result["notes"]]
+        self.mailbox_status(source, result["summary"])
         if self.cache is not None:  # the store says when it changed, as for a data file
             self.cache.expected += 1
             self.cache.inert.append((source, rel, 0, result["token"] if result["token"] is not None else ""))
@@ -1362,7 +1371,7 @@ def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[s
 
 
 def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = True,
-                 progress=None, cache=None) -> Loader:
+                 progress=None, cache=None, only: set[str] | None = None) -> Loader:
     con.execute("CREATE SCHEMA raw; CREATE SCHEMA docs")
     con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
                 "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
@@ -1378,6 +1387,12 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
         loader = Loader(con, Path(tmp))
         loader.specs = project.root / "specs" / "parsed"
         loader.cache = cache
+        if only is not None:
+            loader.retained_sources = {source["name"] for source in configured} - only
+            for source in configured:
+                if source["name"] in loader.retained_sources:
+                    loader.options[source["name"]] = source
+            cache.keep_sources(loader, loader.retained_sources)
         from . import imgjob
 
         # A picture-reading job of the app (another process) says so in its agreement file: then nothing in the
@@ -1396,7 +1411,8 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
 
         mailbox.clear_copies(loader.mailbox_dir)
         with guarded(loader, project):
-            load_configured(project, loader, configured, pull, progress)
+            selected = configured if only is None else [source for source in configured if source["name"] in only]
+            load_configured(project, loader, selected, pull, progress)
             reused = set()
             if cache is not None:  # files this build did not read again keep the pictures and tables they had
                 reused = set(cache.replayed)
@@ -1413,7 +1429,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     from . import mailbox  # stores of data files no source reads any more: their mail goes
 
     mailbox.prune(loader.mailbox_dir, loader.mailbox_keys, {s["name"] for s in configured},
-                  set(loader.failed_sources))
+                  set(loader.failed_sources) | loader.retained_sources)
     return loader
 
 

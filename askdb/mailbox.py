@@ -116,7 +116,8 @@ def scope_of(raw) -> dict:
         since = dt.date.fromisoformat(since).isoformat() if isinstance(since, str) and not months else None
     except ValueError:
         since = None
-    return {"folders": folders, "months": months, "since": since, "skip_trash": raw.get("skip_trash") is True}
+    return {"folders": folders, "months": months, "since": since, "skip_trash": raw.get("skip_trash") is True,
+            **({"exact": True} if folders is not None and raw.get("exact") is True else {})}
 
 
 def scope_key(scope: dict | None) -> str:
@@ -154,6 +155,8 @@ def in_scope(path: str, scope: dict | None) -> bool:
         return False
     if scope["folders"] is None:
         return True
+    if scope.get("exact"):
+        return path in scope["folders"]
     return any(path == f or path.startswith(f + "/") for f in scope["folders"])
 
 

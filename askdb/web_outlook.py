@@ -60,7 +60,7 @@ def routes(ctx) -> list:
         picked = {str(v).upper() for v in chosen} if isinstance(chosen, list) else None
         for folder in found["folders"]:
             folder["selected"] = (folder["id"] in picked if picked is not None else folder["default"]) \
-                and folder["mail"] and not folder["blocked"] and not folder["top"]
+                and folder["mail"] and not folder["blocked"]
         return found
 
     @ctx.api
@@ -70,7 +70,7 @@ def routes(ctx) -> list:
         _, project, hub = ctx.open_project(request)
         name = request.path_params["name"]
         data = await ctx.body(request)
-        options = {key: data[key] for key in ("folders", "months", "since", "attachments") if key in data}
+        options = {key: data[key] for key in ("folders", "months", "since", "all_dates", "attachments") if key in data}
         async with hub.edit:
             ctx.idle_for_edit(hub)
             entry = await ctx.blocking(sources.set_outlook_live, project, name, options)

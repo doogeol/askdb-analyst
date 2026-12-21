@@ -620,6 +620,41 @@ def test_publish_leaves_the_documents_of_another_source_alone(tmp_path, shop):
     assert q(project, "SELECT count(*) FROM docs.files WHERE source = 'shop' AND path = 'src/f.py'") == [(0,)]
 
 
+def test_selected_sync_preserves_unselected_repository_and_folder_snapshots(tmp_path, shop, monkeypatch):
+    local = tmp_path / "notes"
+    local.mkdir()
+    (local / "note.md").write_text("previousfoldertext", encoding="utf-8")
+    project = make(tmp_path, shop)
+    notes = sources.add(project, str(local))["name"]
+    model.sync(project)
+    old_repository = doc_dump(project, "shop")
+    old_refs = q(project, "SELECT * FROM agents.repo_state")
+    old_paths = q(project, "SELECT branch, path, blob_sha FROM model.git_files ORDER BY ALL")
+    job(project, shop, {"README.md": "updatedrepophrase\n"}, "not yet published")
+    (local / "note.md").write_text("nextfoldertext", encoding="utf-8")
+
+    resolve = repo_publish.resolve
+    opened = []
+
+    def tracking(project, source, *args):
+        opened.append(source["name"])
+        return resolve(project, source, *args)
+
+    monkeypatch.setattr(repo_publish, "resolve", tracking)
+    result = model.sync(project, only=[notes])
+    assert result["selected_sources"] == [notes] and result["retained_sources"] == ["shop"]
+    assert opened == []
+    current = doc_dump(project, "shop")
+    assert current["files"] == old_repository["files"]
+    assert q(project, "SELECT * FROM agents.repo_state") == old_refs
+    assert q(project, "SELECT branch, path, blob_sha FROM model.git_files ORDER BY ALL") == old_paths
+    (local / "note.md").unlink()
+    model.sync(project, only=["shop"])
+    assert opened == ["shop"]
+    assert q(project, "SELECT count(*) FROM docs.search('nextfoldertext')") == [(1,)]
+    assert q(project, "SELECT count(*) FROM docs.search('updatedrepophrase')") == [(1,)]
+
+
 class Recorder:
     """A connection that remembers the SQL it was given."""
 

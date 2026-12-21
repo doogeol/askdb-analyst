@@ -239,7 +239,7 @@ def routes(ctx) -> list:
             ctx.idle_for_edit(hub)
             if cid is not None:
                 await ctx.blocking(category_of, project, cid)
-            options = {key: data[key] for key in ("folders", "months", "since", "attachments") if key in data}
+            options = {key: data[key] for key in ("folders", "months", "since", "all_dates", "attachments") if key in data}
             entry = await ctx.blocking(sources.add_outlook_live, project, store, name, True, None, options, file_path=file_path)
             await ctx.blocking(categories.assign, project, entry["name"], cid)
         return {"source": entry}, 201

@@ -74,6 +74,16 @@ def warehouse_stamp(path: Path) -> list | None:
     return [info.st_size, info.st_mtime_ns, info.st_ino]
 
 
+def retained_after_sync(project: Project, stamp: list | None) -> list[str]:
+    """The unchanged source snapshots in the most recent selected build."""
+    state = _read_json(project.local / STATE)
+    stats = state.get("stats")
+    if stamp is None or state.get("warehouse") != stamp or not isinstance(stats, dict):
+        return []
+    retained = stats.get("retained_sources")
+    return [source for source in retained if isinstance(source, str)] if isinstance(retained, list) else []
+
+
 def _read_json(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -195,6 +205,8 @@ class Cache:
         self.attached = False
         self.reused = 0
         self.replayed: set[tuple[str, str]] = set()  # files taken over without a read (their pictures, tables)
+        self.held_repos: dict[str, str | None] = {}
+        self.partial = False
         if previous is None or not previous.is_file():
             return
         try:
@@ -211,6 +223,59 @@ class Cache:
                 self.chunks = chunk_signatures(con, "previous.docs.chunks")
         except (duckdb.Error, ValueError):  # built before this, damaged, or held open: read everything
             self.entries, self.joins, self.pristine = {}, {}, False
+
+    def keep_sources(self, loader, names: set[str]) -> None:
+        """Carry the published rows of sources outside a selected sync over without contacting them."""
+        from . import repo_publish, specstore
+
+        self.partial = True
+        if not names or not self.project.warehouse.is_file():
+            return
+        if not self.attached:
+            raise Failed("선택하지 않은 자료의 기존 데이터를 열 수 없습니다.")
+        con = self.con
+        args = [sorted(names)]
+        previous_tables = {f"{schema}.{table}" for schema, table in con.execute(
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'previous'").fetchall()}
+        source_filter = "source IN (SELECT unnest(?::VARCHAR[]))"
+        raw = con.execute(
+            f"SELECT substr(table_name, 7), source, origin FROM previous.agents.tables "
+            f"WHERE starts_with(table_name, 'model.') AND {source_filter} ORDER BY table_name", args).fetchall()
+        for name, source, origin in raw:
+            if f"raw.{name}" not in previous_tables:
+                continue
+            con.execute(f"CREATE TABLE raw.{_quote(name)} AS FROM previous.raw.{_quote(name)}")
+            loader.tables.append({"table": name, "source": source, "origin": origin})
+            loader.names.add(name)
+        for table in ("docs.files", "docs.media"):
+            if table in previous_tables:
+                con.execute(f"INSERT INTO {table} BY NAME SELECT * FROM previous.{table} WHERE {source_filter}", args)
+                self.replayed.update(con.execute(f"SELECT source, path FROM {table}").fetchall())
+        generated = ""
+        if "docs.chunk_meta" in previous_tables:
+            generated = ("AND chunk_id NOT IN (SELECT chunk_id FROM previous.docs.chunk_meta "
+                         "WHERE kind = 'image' OR (kind = 'table' AND ends_with(path, '#tables')))")
+        con.execute(f"INSERT INTO docs.chunks SELECT * FROM previous.docs.chunks WHERE {source_filter} {generated}", args)
+        loader.chunk_id = con.execute("SELECT coalesce(max(chunk_id), 0) FROM docs.chunks").fetchone()[0]
+        for table in specstore.TABLES.keys() & previous_tables:
+            present_chunk = "AND chunk_id IN (SELECT chunk_id FROM docs.chunks)" if table in specstore.BY_CHUNK else ""
+            con.execute(f"INSERT INTO {table} BY NAME SELECT * FROM previous.{table} "
+                        f"WHERE {source_filter} {present_chunk}", args)
+        if "agents.uploads" in previous_tables:
+            loader.ledger.extend(con.execute(f"SELECT * FROM previous.agents.uploads WHERE {source_filter}", args).fetchall())
+        if "agents.skipped" in previous_tables:
+            loader.skipped.extend({"source": source, "path": path, "reason": reason} for source, path, reason in con.execute(
+                f"SELECT source, path, reason FROM previous.agents.skipped WHERE {source_filter}", args).fetchall())
+        for (source, path), entry in self.entries.items():
+            if source not in names:
+                continue
+            self.replayed.add((source, path))
+            self.made[source, path] = entry
+            stamp = json.dumps([source, path], ensure_ascii=False)
+            if stamp in self.old_stamps:
+                self.stamps[stamp] = self.old_stamps[stamp]
+        self.held_repos = repo_publish.keep_published(con, names, previous_tables, raw)
+        loader.names.update(name for name in self.held_repos.values() if name)
 
     # --- files ----------------------------------------------------------------------------------
 
@@ -360,7 +425,8 @@ class Cache:
         what `wiki.load` just put into the new warehouse."""
         from . import extract, ingest, mail, model, sources, wiki
 
-        if (self.models or loader.failed_sources or len(self.made) + len(self.inert) != self.expected
+        if (self.partial or self.models or loader.failed_sources or loader.mailbox_failures
+                or len(self.made) + len(self.inert) != self.expected
                 or any(s.get("analytics") is not None for s in loader.options.values())):
             return None
         digest = hashlib.sha256()

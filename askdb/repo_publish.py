@@ -415,29 +415,59 @@ def create_views(con, chosen: list[dict]) -> None:
                 f"FROM raw.git_commits c LEFT JOIN (VALUES {bases}) w(source, base) ON c.source = w.source")
 
 
+def keep_published(con, names: set[str], previous_tables: set[str], described: list[tuple]) -> dict[str, str | None]:
+    """Copy the already published repository rows of unopened sources."""
+    if "agents.repo_state" not in previous_tables:
+        return {}
+    sources = con.execute("SELECT source FROM previous.agents.repo_state WHERE source IN (SELECT unnest(?::VARCHAR[]))",
+                          [sorted(names)]).fetchall()
+    if not sources:
+        return {}
+    kept = [name for name, in sources]
+    for table, ddl in RAW_DDL.items():
+        con.execute(ddl)
+        if f"raw.{table}" not in previous_tables:
+            continue
+        if table in NO_SOURCE:
+            con.execute(f"INSERT INTO raw.{table} BY NAME SELECT * FROM previous.raw.{table} "
+                        "WHERE blob_sha IN (SELECT blob_sha FROM raw.git_files)")
+        else:
+            con.execute(f"INSERT INTO raw.{table} BY NAME SELECT * FROM previous.raw.{table} "
+                        "WHERE source IN (SELECT unnest(?::VARCHAR[]))", [kept])
+    con.execute("INSERT INTO agents.repo_state BY NAME SELECT * FROM previous.agents.repo_state "
+                "WHERE source IN (SELECT unnest(?::VARCHAR[]))", [kept])
+    views = {source: name for name, source, origin in described
+             if origin == OLD_ORIGIN and f"raw.{name}" not in previous_tables}
+    return {name: views.get(name) for name in kept}
+
+
 def load(con, project, loader) -> list[tuple[str, str]]:
     """Fill raw.git_* from the snapshots and create the model views. Returns [(view name, source)]
     of the compatibility views. Records what was loaded in agents.repo_state. Nothing at all runs
     for a project without analytics."""
     chosen = analytics_sources(project)
-    if not chosen:
+    held = getattr(getattr(loader, "cache", None), "held_repos", {})
+    if not chosen and not held:
         return []
     # A source whose old commit table was already built took the old path in ingest (it had no
     # snapshot then): it gets the git tables at the next build, never both.
     old = {t["source"] for t in loader.tables if t.get("origin") == OLD_ORIGIN}
     todo = []
     for source, settings in chosen:
+        if source["name"] in getattr(loader, "retained_sources", ()):
+            continue
         if source["name"] in old or not has_snapshot(project, source):
             continue
         if current_snapshot(project, source, settings):
             todo.append(source)
         else:
             loader.skipped.append({"source": source["name"], "path": WHERE, "reason": CHANGED})
-    if not todo:
+    if not todo and not held:
         return []
     ensure_state(con)
-    for ddl in RAW_DDL.values():
-        con.execute(ddl)
+    if not held:
+        for ddl in RAW_DDL.values():
+            con.execute(ddl)
     loaded = []
     for source in todo:
         copied, ident = read_snapshot(con, project, source)
@@ -454,10 +484,11 @@ def load(con, project, loader) -> list[tuple[str, str]]:
                 "snapshot_id": ident, "published_at": moment.isoformat(timespec="seconds") + "Z", "needs_full": False}
         else:
             loader.skipped.append({"source": source["name"], "path": WHERE, "reason": UNREADABLE})
-    create_views(con, todo)
+    retained = [source for source in project.load()["sources"] if source["name"] in held]
+    create_views(con, [*retained, *todo])
     compat = []
-    for source in loaded:
-        view = loader.name(source["name"], "git_commits")
+    for source in [*retained, *loaded]:
+        view = held.get(source["name"]) or loader.name(source["name"], "git_commits")
         con.execute(f'CREATE VIEW model."{view}" AS SELECT commit_sha AS sha, author, '
                     "strftime(committed_at, '%Y-%m-%dT%H:%M:%S') || '+00:00' AS committed_at, subject, "
                     "files_changed, additions AS insertions, deletions "

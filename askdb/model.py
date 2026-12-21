@@ -723,6 +723,8 @@ def fresh_read(project: Project, pull: bool, loader) -> bool:
     """Whether a full build read every source as it is now: a repository or a site that was not
     fetched again (no pull, or a pull that failed and the copy of before was read) is as old as that
     copy, so the time of the data stays where it was (basis.mark_data_time)."""
+    if getattr(loader, "retained_sources", None) or getattr(loader, "mailbox_failures", None):
+        return False
     remote = any(s.get("type") in ("github", "site") for s in project.load().get("sources", []))
     if remote and not pull:
         return False
@@ -748,7 +750,7 @@ def publish_snapshots(project: Project, progress) -> dict:
 
 def sync(project: Project, pull: bool = True, strict: bool = False, progress=None,
          keep_if_source_fails: bool = False, quick: bool = False, publish: bool = False,
-         full: bool = False) -> dict:
+         full: bool = False, only: list[str] | None = None) -> dict:
     """Build the warehouse. `quick` only reads files new to the bundles when that is enough, and
     otherwise builds everything without pulling; the stats then say which (`quick`, `files`).
     A build reuses what `reuse` can prove unchanged; `full` reads everything again.
@@ -759,6 +761,17 @@ def sync(project: Project, pull: bool = True, strict: bool = False, progress=Non
         return {"published": [], "needs_full": ["*"], "reason": "웨어하우스가 아직 없습니다"}
     try:
         with locked(project):
+            if only is not None:
+                known = {source["name"] for source in project.load()["sources"]}
+                selected = set(only)
+                if not selected or not selected <= known:
+                    raise SystemExit("동기화할 자료를 하나 이상 고르세요.")
+                if quick or publish or full:
+                    raise SystemExit("선택 동기화는 빠른 동기화, 전체 다시 만들기, 게시와 함께 쓸 수 없습니다.")
+                try:
+                    return _build(project, pull, strict, progress, True, False, project.warehouse, only=selected)
+                except reuse.Failed as exc:
+                    raise SystemExit(f"선택 동기화를 완료하지 못했습니다: {exc}") from None
             if publish:
                 return publish_snapshots(project, progress)
             if not quick or full:
@@ -810,7 +823,7 @@ def _keep(project: Project, pull: bool, progress, loader, cache, fingerprint: st
 
 
 def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_fails: bool,
-           report: bool, previous: Path | None) -> dict:
+           report: bool, previous: Path | None, *, only: set[str] | None = None) -> dict:
     """The full build. `report`: add the file states a quick sync answers with."""
     began = time.time_ns()
     project.models.mkdir(parents=True, exist_ok=True)
@@ -819,7 +832,10 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
     try:
         con.execute(sql_file("agents_schema.sql"))
         cache = reuse.Cache(con, previous, project)
-        loader = load_sources(project, con, pull, progress, cache)
+        loader = load_sources(project, con, pull, progress, cache, **({"only": only} if only is not None else {}))
+        if only is not None and loader.mailbox_failures:
+            details = "\n".join(f"{name}: {reason}" for name, reason in loader.mailbox_failures.items())
+            raise SystemExit(f"선택한 메일 자료를 동기화하지 못했습니다.\n{details}")
         if keep_if_source_fails and loader.failed_sources:  # an automatic sync empties nothing
             raise SystemExit("소스 실패로 웨어하우스를 바꾸지 않았습니다: " + ", ".join(loader.failed_sources))
         for row in loader.ledger:
@@ -865,6 +881,10 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
                      files_total=loader.files_total, files_read=loader.files_read,
                      unread_by_reason=dict(loader.unread.most_common()),
                      reused_files=cache.reused, reading=dict(loader.reading_counts))
+        if only is not None:
+            stats.update(selected_sources=sorted(only), retained_sources=sorted(loader.retained_sources))
+        if loader.mailbox_failures:
+            stats["mailbox_failures"] = loader.mailbox_failures
         cache.save()
         if strict and stats["problems"]:
             raise SystemExit(strict_message(stats["problems"]))
