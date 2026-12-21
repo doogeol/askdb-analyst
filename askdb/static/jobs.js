@@ -2,6 +2,8 @@
 // and a panel with each running job, how far it is, its last sign of life, and the last ten that ended.
 // Every job runs in the server: the page only looks at it, so moving to another menu never stops one.
 import { h, icon, fill, btn, busy, callout, copyText, num, openDialog, toast, when } from "./ui.js";
+import * as syncwork from "./syncwork.js";
+import { WORDS as SYNC_WORDS } from "./syncworkmodel.js";
 
 const RESULTS = { done: ["완료", "tick", "good"], failed: ["실패", "warn", "crit"], cancelled: ["중지", "stop", ""] };
 const EVERY_WORD = { "1h": "1시간마다", "6h": "6시간마다", "24h": "매일" };
@@ -23,6 +25,7 @@ export function init(given) {
   drawerChip = document.getElementById("dr-jobs");
   strip = document.getElementById("jobstrip");
   for (const node of [chip, drawerChip, strip]) node.addEventListener("click", () => { app.closeDrawer?.(); open(); });
+  document.addEventListener("syncwork:changed", () => { if (panel?.isConnected) paint(); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     tellUnseen();
@@ -269,6 +272,8 @@ function jobCard(job) {
   const bar = h("progress", { max: "100", "aria-label": `${job.word} 진행`, class: lost() ? "frozen" : null });
   if (job.total) bar.value = Math.min(100, (100 * (job.done || 0)) / job.total);
   const stop = job.cancel && btn("중지", (e) => busy(e.currentTarget, () => cancel(job)), { kind: "small", glyph: "stop", attrs: { "data-key": `job-stop-${job.key}` } });
+  const sync = ["sync", "full", "quick", "auto", "publish"].includes(job.kind);
+  const mine = sync && job.project === app.state.id;
   const goTo = job.view && job.project === app.state.id && btn("열기", () => { closePanel(); app.go(job.view); }, { kind: "quiet small" });
   return h("article", { class: `card pad stack jobcard${late ? " late" : ""}` },
     h("div", { class: "row jobhead" }, lost() ? icon("warn", "crit") : h("span", { class: "spin", "aria-hidden": "true" }),
@@ -285,6 +290,8 @@ function jobCard(job) {
     job.chat !== undefined && h("p", { class: "small" }, icon(job.chat ? "chat" : "clock", "s16"),
       job.chat ? (job.swapping ? " 대화 사용 가능 · 진행 중인 답변이 끝나면 새 데이터로 바꿉니다."
         : " 대화 사용 가능 · 그동안 질문은 이전 동기화 데이터로 답합니다.") : " 첫 동기화가 끝나야 질문할 수 있습니다."),
+    sync && h("p", { class: "small", "data-key": "job-keep-working" }, icon("tick", "s16"), ` ${SYNC_WORDS.panel}`),
+    mine && syncwork.pendingList(),
     (stop || goTo) && h("div", { class: "row" }, stop, goTo));
 }
 
@@ -298,17 +305,34 @@ function endedRow(job) {
     job.result === "failed" && btn("진단 정보 복사", () => diagnose(job), { kind: "quiet small" }));
 }
 
+const HHMM = (iso) => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+};
+
+// `대기 2 · 09:00에 예약됨`: the projects whose run is due but has not started, and when it was scheduled.
+export function queueLine(lines) {
+  const waiting = (lines || []).filter((a) => a.waiting);
+  if (!waiting.length) return "";
+  const due = waiting.map((a) => a.waiting.due).filter(Boolean).sort()[0];
+  return `대기 ${waiting.length}${due && HHMM(due) ? ` · ${HHMM(due)}에 예약됨` : ""}`;
+}
+
 function autoSection() {
   const lines = data?.auto || [];
   if (!lines.length) return null;
+  const queue = queueLine(lines);
   return h("section", { class: "stack", "aria-label": "자동 동기화" },
     h("h3", { class: "section-title" }, "자동 동기화"),
+    queue && h("p", { class: "small muted num", "data-key": "auto-queue", role: "status" }, queue),
     h("ul", { class: "jobs-recent" }, lines.map((a) => {
-      const every = `${EVERY_WORD[a.every] || a.every}${a.every === "24h" && a.at ? ` ${a.at}` : ""}`;
+      const every = a.summary || `${EVERY_WORD[a.every] || a.every}${a.every === "24h" && a.at ? ` ${a.at}` : ""}`;
       const next = a.paused ? "멈춤" : a.next ? `다음 ${when(a.next)}` : "다음: 곧";
       const [word, , tone] = a.last ? (RESULTS[{ ok: "done", failed: "failed", cancelled: "cancelled" }[a.last.result]] || ["미룸", "", ""]) : [];
       return h("li", null, h("span", { class: "grow" }, h("b", null, a.project), h("span", { class: "small muted num" }, ` · ${every} · ${next}`),
-        h("span", { class: "small num jobwhy" }, a.last ? `지난번: ${when(a.last.ended_at)} ${word}${a.last.reason ? ` · ${a.last.reason}` : ""}` : "지난번: 아직 없음")),
+        a.waiting && h("span", { class: "small num jobwhy", "data-key": "auto-waiting" }, `대기 · ${a.waiting.why || "곧 시작합니다"}`),
+        h("span", { class: "small num jobwhy" }, a.last ? `지난번: ${when(a.last.ended_at)} ${word}${a.last.reason ? ` · ${a.last.reason}` : ""}` : "지난번: 아직 없음"),
+        a.note && h("span", { class: "small muted num jobwhy" }, a.note)),
       a.last && h("span", { class: `chip ${tone}` }, word));
     })));
 }

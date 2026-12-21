@@ -158,15 +158,22 @@ def test_the_routes_take_the_sql_from_the_stored_answer(project):
         assert c.get(BOARD).json()["cards"] == []
 
 
-def test_a_sync_puts_the_refresh_off(project):
+def test_a_sync_does_not_put_the_refresh_off_only_the_swap_does(project, monkeypatch):
     cid, eid = seed(project, answer())
     with client(project.root.parent) as c:
         post(c, BOARD + "/cards", {"chat": cid, "entry": eid, "view": "table"})
+        post(c, BOARD + "/cards", {"chat": cid, "entry": eid, "view": "chart"})
         c.get(BASE)
-        c.app.state.hubs["shop"].sync["running"] = True
-        found = post(c, BOARD + "/refresh").json()
-        assert found["busy"] is True and found["cards"][0]["state"] == "pending"
-        c.app.state.hubs["shop"].sync["running"] = False
+        hub = c.app.state.hubs["shop"]
+        hub.sync["running"] = True
+        found = post(c, BOARD + "/refresh").json()  # the previous warehouse is whole: computed from it
+        assert found["busy"] is False and [x["state"] for x in found["cards"]] == ["ok", "ok"]
+        ran = []
+        monkeypatch.setattr(dashboard, "compute", lambda p, card: (ran.append(card["id"]), hub.sync.update(swapping=True))[0])
+        found = post(c, BOARD + "/refresh", {"force": True}).json()  # the swap begins meanwhile: the rest waits
+        assert found["busy"] is True and len(ran) == 1
+        hub.sync.pop("swapping")
+        hub.sync["running"] = False
 
 
 def test_the_page_offers_the_pin_and_the_menu_entry():

@@ -442,8 +442,8 @@ def write(project, rid: str, rel: str, text: str, expect: str | None) -> str:
             raise wiki.Conflict("그 사이 문서가 바뀌었습니다.")
         if page is not None and wiki_fs.draft_info(project, rel):
             raise wiki.Conflict("저장하지 않은 글이 있습니다.")
-        if page is None and wiki_fs.count(project) >= wiki.MAX_PAGES:
-            raise PageFailed("문서가 2,000개여서 더 만들 수 없습니다.")
+        if page is None and wiki.MAX_PAGES is not None and wiki_fs.count(project) >= wiki.MAX_PAGES:
+            raise PageFailed("위키 문서 수 한도에 도달해 더 만들 수 없습니다.")
         data = text.encode("utf-8", "replace")
         number = len(sched.journal_read(project, rid)) + 1
         line = {"n": number, "state": "begun", "page": rel, "created": page is None, "new_sha": wiki.sha(data),

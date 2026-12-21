@@ -97,6 +97,7 @@ const total = (result) => `${num(result.rows.length)}${result.truncated ? "+" : 
 // The kind of a source for the row: a word and a glyph (a table, code, a document, a web page).
 const CODE = /\.(?:py|js|jsx|ts|tsx|java|kt|go|rs|rb|php|c|h|cc|cpp|hpp|cs|swift|sql|sh|ps1|bat|lua|scala|r|dart|vue|svelte|css|scss|html|xml|json|ya?ml|toml|ini|gradle|tf|proto)$/i;
 function kindOf(item) {
+  if (item.kind === "mail") return { word: "메일", glyph: "doc", code: false };
   if (item.image) return { word: "그림", glyph: "doc", code: false };
   if (isTable(item)) return { word: "표", glyph: "table", code: false };
   if (item.kind === "sql") return { word: "표", glyph: "table", code: false };
@@ -212,10 +213,10 @@ function sentencesOf(entry, n, from) {
 }
 
 // Opens the source panel for a file item: at its lines, with the number and the sentences that cite it.
-function openSource(entry, item, from) {
+export function openSource(entry, item, from) {
   if (item?.image) { openPicture(item, entry); return; }  // a picture opens large, with what was read of it
   if (isTable(item)) { showTable(entry, item); return; }  // a table opens large, its rows as a table
-  if (!item || item.kind === "sql" || item.source === "wiki") return;
+  if (!item || item.kind === "mail" || item.kind === "sql" || item.source === "wiki") return;
   const { from: a, to: b } = span(item);
   files.openPanel({ source: item.source, path: item.path, from: a, to: b, at: entry.at, n: item.n,
     sentences: sentencesOf(entry, item.n, from) });
@@ -302,7 +303,8 @@ function itemNode(entry, item, { number, folded }) {
   };
   const action = actionOf(entry, item);
   const opener = `${entry.id}-cite-open-${item.n}`;
-  const name = sql ? h("span", { class: "cite-name plain" }, sqlLabel(entry))
+  const name = item.kind === "mail" ? h("span", { class: "cite-name plain" }, item.path)
+    : sql ? h("span", { class: "cite-name plain" }, sqlLabel(entry))
     : h("button", { type: "button", class: "cite-name", "data-key": opener, "aria-label": action.aria,
       "aria-haspopup": action.popup || null, onclick: action.run },
     item.source === "wiki" ? `위키 · ${wikiPage(item)}` : isTable(item) ? tableLabel(item) : pathLabel(item));

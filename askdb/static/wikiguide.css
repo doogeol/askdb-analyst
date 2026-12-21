@@ -1,0 +1,212 @@
+/* 위키 가이드 (wikiguide.js): the summary, the wizard and the lines of the build card. Tokens only (app.css), so light and
+   dark follow. Under 720 px and in app mode the wizard is a full-height sheet with its foot always in sight; the step
+   line then reads "2/4 자료". Container queries (fit.css) decide how dense the outline rows and the foot are. */
+dialog#dlg:is(.wg-dialog,.wg-summary){width:min(900px,calc(100% - 32px))}
+dialog#dlg.wg-summary{width:min(640px,calc(100% - 32px))}
+#dlg:is(.wg-dialog,.wg-summary) form{flex:1 1 auto;min-height:0}
+#dlg:is(.wg-dialog,.wg-summary) .dlg-body{flex:1 1 auto}
+.wg-pane{container:wg / inline-size;display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.wg-step-body{min-width:0}
+.wg-heading{margin:0;font:var(--f-h3);color:var(--ink)}
+.wg-heading:focus-visible{outline-offset:4px}
+.wg-line{margin:0;font:var(--f-ui);font-variant-numeric:tabular-nums}
+.wg-estimate,.wg-plan{display:flex;flex-direction:column;gap:var(--sp-1)}
+.wg-scale-words{margin:0;white-space:pre-line;font:var(--f-meta);color:var(--ink2)}
+.wg-limits{margin:0}
+.wg-problems{margin:0;padding-left:var(--sp-5)}
+
+/* the step line */
+.wg-steps{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);font:var(--f-meta);color:var(--ink2)}
+.wg-step{display:inline-flex;align-items:center;min-width:0}
+.wg-step+.wg-step::before{content:"·";margin-right:var(--sp-3);color:var(--ink3)}
+.wg-step.here{color:var(--ink);font-weight:var(--w-med)}
+.wg-stepbtn{display:inline-flex;gap:var(--sp-1);align-items:center;min-height:var(--ctl-sm);padding:0 var(--sp-1);border:0;border-radius:var(--r-1);background:transparent;color:var(--accent-ink);font:inherit;cursor:pointer}
+.wg-stepbtn:hover{background:var(--bg-sunken)}
+.wg-stepin{display:inline-flex;gap:var(--sp-1)}
+.wg-of{display:none}
+@media (max-width:719px){
+  .wg-steps{position:sticky;top:0;z-index:var(--z-sticky);padding-block:var(--sp-1);background:var(--bg-raised)}
+  .wg-step:not(.here){display:none}
+  .wg-step+.wg-step::before{content:none}
+  .wg-of{display:inline}
+  .wg-step.here .wg-no+.wg-of{margin-left:-4px}
+}
+:root[data-mode=app] .wg-steps{position:sticky;top:0;z-index:var(--z-sticky);padding-block:var(--sp-1);background:var(--bg-raised)}
+:root[data-mode=app] .wg-step:not(.here){display:none}
+:root[data-mode=app] .wg-step+.wg-step::before{content:none}
+:root[data-mode=app] .wg-of{display:inline}
+
+/* step 1: the type cards, one radio group */
+.wg-typebox{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wg-grouplabel{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font:var(--f-cap);color:var(--ink2)}
+.wg-types{display:grid;grid-template-columns:1fr;gap:var(--sp-2)}
+@media (min-width:720px){.wg-types{grid-template-columns:1fr 1fr}}
+.wg-type{display:flex;flex-direction:column;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised);cursor:pointer;min-height:var(--ctl)}
+.wg-type:hover{border-color:var(--ink3)}
+.wg-type[aria-checked=true]{border-color:var(--accent-fill);background:var(--accent-soft)}
+.wg-type:focus-visible{outline-offset:2px}
+.wg-type-name{font:var(--f-ui);font-weight:var(--w-med);color:var(--ink)}
+.wg-type-text{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+:root[data-mode=app] .wg-type{min-height:var(--ctl)}
+.wg-field>label{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.wg-ai{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.wg-err[hidden]{display:none}
+.wg-draft{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
+.wg-running{display:flex;align-items:center;gap:var(--sp-2);margin:0;font:var(--f-ui)}
+.wg-running .bz{flex:none}
+
+/* step 2 */
+.wg-sources{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.wg-src{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border-top:1px solid var(--line);min-width:0}
+.wg-src:first-child{border-top:0}
+.wg-src-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)}
+.wg-src-name{flex:1 1 12em;min-width:0;font:var(--f-ui);font-weight:var(--w-med);overflow-wrap:anywhere}
+.wg-src-n{flex:none;font-variant-numeric:tabular-nums}
+.wg-src-role{display:inline-flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.wg-more>summary{cursor:pointer;min-height:var(--ctl-sm);display:flex;align-items:center;gap:var(--sp-2);color:var(--ink2);font:var(--f-ui)}
+.wg-more>.wg-field{margin-top:var(--sp-2)}
+.wg-live-line{margin:0;font:var(--f-ui);font-variant-numeric:tabular-nums}
+.wg-checkbar{gap:var(--sp-2) var(--sp-3)}
+.wg-checked:empty{display:none}
+
+/* step 3 */
+.wg-group{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.wg-group>h4{margin:0;font:var(--f-title);color:var(--ink)}
+.wg-adv{padding-top:var(--sp-2);border-top:1px solid var(--line)}
+.wg-adv>.wg-field{margin-top:var(--sp-3)}
+.wg-enumhelp{margin:0}
+.wg-chipbox{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wg-chips{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2)}
+.wg-chips:empty{display:none}
+.wg-terms{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wg-termbox{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start}
+.wg-term{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1.4fr) auto;gap:var(--sp-2);align-items:center;width:100%}
+.wg-arrow{color:var(--ink3)}
+.wg-mask{margin:0;padding:0;border:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.wg-mask>legend{font:var(--f-cap);color:var(--ink2);padding:0}
+@container wg (max-width:520px){
+  .wg-term{grid-template-columns:minmax(0,1fr) auto}
+  .wg-term .wg-arrow{display:none}
+  .wg-term>input:nth-of-type(2){grid-column:1 / -1;grid-row:2}
+}
+
+/* step 4: the outline editor */
+.wg-outline-head{margin:0;font:var(--f-title);color:var(--ink)}
+.wg-proposal{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
+.wg-proposal h4{margin:var(--sp-2) 0 0;font:var(--f-cap);color:var(--ink2)}
+.wg-diff,.wg-names{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.wg-diff>li,.wg-names>li{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0}
+.wg-diff>li>span,.wg-names>li>span{min-width:0;overflow-wrap:anywhere}
+.wg-editor{display:flex;flex-direction:column;gap:var(--sp-2)}
+.wg-editor-bar{gap:var(--sp-2)}
+.wg-rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.wg-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--sp-2) var(--sp-3);align-items:start;padding:var(--sp-2) var(--sp-3);border-top:1px solid var(--line);min-width:0}
+.wg-row:first-child{border-top:0}
+.wg-row-main{display:grid;grid-template-columns:auto minmax(7em,10em) minmax(0,1fr);gap:var(--sp-2);align-items:start;min-width:0}
+.wg-row-title{min-width:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.wg-row-main select{width:100%}
+.wg-row-side{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--sp-1) var(--sp-2);min-width:0}
+.wg-hints{max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wg-handle{display:grid;place-items:center;width:var(--ctl);height:var(--ctl);padding:0;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-sunken);color:var(--ink2);cursor:grab}
+.wg-handle:hover{border-color:var(--ink3)}
+.wg-must{display:inline-flex;align-items:center;gap:var(--sp-1);min-height:var(--ctl-sm);padding:0 var(--sp-2);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);color:var(--ink2);font:var(--f-meta);cursor:pointer}
+.wg-must[aria-pressed=true]{border-color:var(--accent-fill);background:var(--accent-soft);color:var(--accent-ink)}
+.wg-must .icon{width:14px;height:14px}
+.wg-more-btn{display:none}
+.wg-merge{grid-column:1 / -1;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2);border-radius:var(--r-2);background:var(--bg-subtle)}
+.wg-empty.error{color:var(--crit)}
+/* a narrow dialog: a row wraps to two lines and the actions sit behind 더 보기 */
+@container wg (max-width:620px){
+  .wg-row{grid-template-columns:minmax(0,1fr)}
+  .wg-row-main{grid-template-columns:auto minmax(0,1fr)}
+  .wg-row-main .wg-row-title{grid-column:1 / -1;grid-row:2}
+  .wg-row-side{justify-content:flex-start}
+  .wg-inline{display:none}
+  .wg-more-btn{display:inline-flex}
+  .wg-hints{max-width:100%;flex:1 1 8em}
+}
+@media (pointer:coarse){.wg-must,.wg-handle{min-height:var(--fit-touch,40px)}}
+:root[data-mode=app] .wg-must{min-height:var(--ctl)}
+
+/* the foot: 뒤로 and 다음 stay, 취소 folds behind 더보기 on a narrow sheet (fit.css) */
+.wg-foot{container-type:inline-size;align-items:center}
+.wg-foot .arow-more{order:-1}
+.wg-foot.asking{flex-wrap:wrap}
+.wg-leave{flex:1 1 100%;margin:0;font:var(--f-ui)}
+@media (max-width:719px){
+  dialog#dlg:is(.wg-dialog,.wg-summary){inset:0;margin:0;width:100%;max-width:100%;height:100vh;height:100dvh;max-height:100vh;max-height:100dvh;border-radius:0;border-width:0}
+  dialog#dlg:is(.wg-dialog,.wg-summary)::before{display:none}
+  #dlg:is(.wg-dialog,.wg-summary) header{padding-left:var(--sp-4)}
+  #dlg:is(.wg-dialog,.wg-summary) .dlg-body{padding-inline:var(--sp-4)}
+  #dlg:is(.wg-dialog,.wg-summary) footer{flex-direction:row;justify-content:flex-end;padding:var(--sp-3) var(--sp-4);padding-bottom:calc(var(--sp-3) + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+  #dlg:is(.wg-dialog,.wg-summary) footer .btn{min-height:var(--ctl)}
+  #dlg:is(.wg-dialog,.wg-summary) footer .btn:is(.primary,.wg-back){flex:1 1 0;width:auto}
+}
+:root[data-mode=app] dialog#dlg:is(.wg-dialog,.wg-summary){inset:0;margin:0;width:100%;max-width:100%;height:100vh;height:100dvh;max-height:100vh;max-height:100dvh;border-radius:0;border-width:0}
+:root[data-mode=app] dialog#dlg:is(.wg-dialog,.wg-summary)::before{display:none}
+:root[data-mode=app] #dlg:is(.wg-dialog,.wg-summary) footer{flex-direction:row;justify-content:flex-end;padding:var(--sp-3) var(--sp-4);padding-bottom:calc(var(--sp-3) + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+:root[data-mode=app] #dlg:is(.wg-dialog,.wg-summary) footer .btn{width:auto;min-height:var(--ctl)}
+:root[data-mode=app] #dlg:is(.wg-dialog,.wg-summary) footer .btn:is(.primary,.wg-back){flex:1 1 0}
+/* a window that is short (a phone on its side, 200 % zoom): the body scrolls, the foot stays */
+@media (max-height:480px){#dlg:is(.wg-dialog,.wg-summary) .dlg-body{padding-top:0}}
+
+/* the summary */
+.wg-card{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4)}
+.wg-card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2)}
+.wg-card-name{margin:0;font:var(--f-title);min-width:0;overflow-wrap:anywhere}
+.wg-scale-row{gap:var(--sp-2)}
+.wg-minutes{max-width:16em}
+
+/* the build card (wiki.js): the guided lines and what the build did not do */
+.wk-guide-line{margin:0;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wg-notdone,.wg-names-more{margin:0;font:var(--f-meta)}
+.wg-notdone>summary,.wg-names-more>summary{cursor:pointer;min-height:var(--ctl-sm);display:flex;align-items:center;gap:var(--sp-2);color:var(--ink2)}
+.wg-notdone-list{margin:0;padding-left:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-1);max-height:240px;overflow:auto}
+.wg-path{font:var(--f-code);overflow-wrap:anywhere}
+.wg-why{margin:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.wg-why-flags{margin:var(--sp-1) 0 0;font:var(--f-meta);color:var(--warn)}
+.wk-why[hidden]{display:none}
+
+/* the summary: batches, reuse of notes, the cache */
+.wg-batches{margin:0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.wg-batches>legend{font:var(--f-cap);color:var(--ink2);padding:0 var(--sp-1)}
+.wg-batch{display:flex;align-items:flex-start;gap:var(--sp-2);min-width:0}
+.wg-batch-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wg-batch-label{font:var(--f-ui);font-weight:var(--w-med);overflow-wrap:anywhere}
+.wg-batch-body>.help{font-variant-numeric:tabular-nums}
+.wg-batch-big{font:var(--f-meta);color:var(--warn)}
+.wg-reuse{display:flex;flex-direction:column;gap:var(--sp-1)}
+.wg-reuse>.help{margin:0}
+.wg-cache>summary{cursor:pointer;min-height:var(--ctl-sm);display:flex;align-items:center;gap:var(--sp-2);color:var(--ink2);font:var(--f-ui)}
+.wg-cache-body{padding-top:var(--sp-2)}
+.wg-batch-result{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px;font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
+.wg-batch-result>li[data-state=stopped]{color:var(--warn)}
+
+/* step 5 (시험): the guide on the left, the three pages on the right; under 720 px one tab list holds both */
+.wg-sample{display:grid;grid-template-columns:minmax(12em,1fr) minmax(0,2fr);grid-auto-rows:min-content;gap:var(--sp-3) var(--sp-4);align-items:start;min-width:0}
+.wg-sample>.wg-gpanel{grid-column:1;grid-row:1 / span 4;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle);min-width:0}
+.wg-sample>.wg-tablist,.wg-sample>.wg-doc{grid-column:2;min-width:0}
+.wg-sample.narrow{grid-template-columns:minmax(0,1fr)}
+.wg-sample.narrow>.wg-gpanel,.wg-sample.narrow>.wg-tablist,.wg-sample.narrow>.wg-doc{grid-column:1;grid-row:auto}
+.wg-sample>[hidden]{display:none}
+.wg-tablist{display:flex;flex-wrap:wrap;gap:var(--sp-1);border-bottom:1px solid var(--line)}
+.wg-tab{display:inline-flex;align-items:center;min-height:var(--ctl-sm);max-width:100%;padding:0 var(--sp-3);border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ink2);font:var(--f-ui);cursor:pointer;overflow-wrap:anywhere;text-align:left}
+.wg-tab:hover{background:var(--bg-sunken)}
+.wg-tab[aria-selected=true]{color:var(--ink);font-weight:var(--w-med);border-bottom-color:var(--accent-fill)}
+@media (pointer:coarse){.wg-tab{min-height:var(--fit-touch,40px)}}
+:root[data-mode=app] .wg-tab{min-height:var(--ctl)}
+.wg-pagetext{margin:0;padding:var(--sp-3);max-height:24em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:var(--f-code);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised);color:var(--ink)}
+.wg-check{font-weight:var(--w-med)}
+.wg-sentences,.wg-missing{margin:0;padding-left:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-meta);overflow-wrap:anywhere}
+.wg-quick{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+.wg-gpane{min-width:0}
+.wg-foot .btn{white-space:normal}
+
+/* Keep result filters usable on narrow screens and long flag descriptions readable. */
+#dlg.wg-check-dialog{width:min(850px,96vw)}
+#dlg.wg-check-dialog .row{flex-wrap:wrap}
+#dlg.wg-check-dialog .input{width:auto;max-width:100%}
+#dlg.wg-check-dialog input[type=number]{width:88px}
+#dlg.wg-check-dialog footer:not(.rule){padding-top:var(--sp-3);border-top:1px solid transparent}
+.wg-check-item{overflow-wrap:anywhere}
+.wg-check-item .btn{max-width:100%;text-align:start;white-space:normal;overflow-wrap:anywhere;height:auto;min-height:var(--ctl-sm)}

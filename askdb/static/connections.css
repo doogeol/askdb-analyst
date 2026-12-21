@@ -42,3 +42,8 @@
 .steps-conn{font:var(--f-meta);color:var(--ink2)}
 .fact-conn{overflow-wrap:anywhere}
 .basis-conn{font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+
+.cx-steps{display:grid;gap:var(--sp-2);padding-inline-start:var(--sp-5)}
+.cx-steps:empty{display:none}
+.cx-steps li{padding-block:var(--sp-2);border-bottom:1px solid var(--line);overflow-wrap:anywhere;cursor:grab}
+.cx-steps .row{flex-wrap:wrap;gap:var(--sp-1);margin-top:var(--sp-1)}

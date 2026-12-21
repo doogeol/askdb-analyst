@@ -21,7 +21,8 @@ export function where(item) {
 }
 
 // 문서명 · 12쪽: the caption line of an item.
-export const placeWords = (item) => [String(item?.doc?.name || ""), where(item)].filter(Boolean).join(" · ");
+export const placeWords = (item) => [String(item?.doc?.name || ""), where(item),
+  item?.doc?.repo, item?.doc?.branch, item?.doc?.commit?.slice(0, 12)].filter(Boolean).join(" · ");
 
 // The answer as copied text: a known picture becomes [그림: <caption>], any other marker goes.
 export function plainText(entry) {

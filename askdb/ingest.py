@@ -176,6 +176,9 @@ WATCH_EVERY = 0.5
 # A file that yields nothing for this long is given up: a security (DRM) program or a scanner can
 # hold a read for ever. After MAX_STALLS of them the sync stops, and the old warehouse stays.
 READ_STALL, MAX_STALLS = 60.0, 10
+# Set by `askdb sync --only/--only-changed`: {"only": set of names | None, "changed": bool}. A source outside
+# it keeps the copy it has (`outside`); the warehouse is still rebuilt whole.
+SCOPE: dict | None = None
 # Counters of one sync (`Loader.reading_counts`, shown on the 동기화 screen):
 #   listed: files found; excluded: left out by a rule, never opened; unchanged: the same stat as when
 #   they were read, not opened; same_content: opened to hash after their stat moved, the same bytes,
@@ -558,6 +561,9 @@ class Loader:
         self.unread: Counter = Counter()  # kinds of reasons of the files that were not read
         # What this sync did with each listed file (READING_KEYS), and the bytes it read from them.
         self.reading_counts: Counter = Counter({key: 0 for key in READING_KEYS})
+        self.frozen: set[str] = set()  # sources outside the scope of this sync: their mail is read from the store
+        self.preread: dict = {}
+        self.outlook_notes: list[str] = []
         self.mailbox_dir: Path | None = None  # where the stores of Outlook data files are (mailbox.py)
         self.mailbox_keys: set[str] = set()  # the stores this build read
         self.mailbox_tokens: dict[tuple[str, str], object] = {}  # what changes whenever a store does
@@ -996,6 +1002,17 @@ class Loader:
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
 
+    def frozen_result(self, source: str, rel: str) -> dict | None:
+        """What `mailbox.sync` would answer for a source outside the scope of this sync: its store as it
+        is, without opening the data file or Outlook. None when there is no store yet (it is read then)."""
+        from . import mailbox
+
+        store, summary = mailbox.store_paths(self.mailbox_dir, source, rel)
+        if not store.is_file():
+            return None
+        saved = mailbox.summary_of(summary) or {}
+        return {"load": True, "notes": [], "token": saved.get("generation"), "summary": saved}
+
     def mailbox(self, source: str, path: Path, rel: str) -> None:
         """An Outlook data file registered by itself: its store is brought up to date (only what
         changed is read) and copied in."""
@@ -1006,8 +1023,10 @@ class Loader:
             return
         options = self.options.get(source, {})
         kinds = options.get("outlook_items") or mailbox.DEFAULT_KINDS
+        frozen = self.frozen_result(source, rel) if source in self.frozen else None
         # mail_scope: folders and period picked for a big file; mail_copy: an explicit snapshot (small files only)
-        result = mailbox.sync(self.mailbox_dir, source, rel, path, kinds, self.report,
+        result = frozen or self.preread.pop((source, rel), None) or mailbox.sync(
+                              self.mailbox_dir, source, rel, path, kinds, self.report,
                               scope=options.get("mail_scope"), copy=options.get("mail_copy") is True)
         self.mailbox_keys.add(mailbox.key_of(source, rel))
         self.mailbox_tokens[source, rel] = result["token"]
@@ -1030,8 +1049,8 @@ class Loader:
             self.skipped.append({"source": source, "path": rel, "reason": mail.ARCHIVE_REASON})
             return
         try:
-            result = outlook_live.sync(self.mailbox_dir, source, entry, self.report,
-                                       read_attachment=outlook_live.reader_of(self.reading, self.tmp))
+            result = (self.frozen_result(source, rel) if source in self.frozen else None) or outlook_live.sync(
+                self.mailbox_dir, source, entry, self.report, read_attachment=outlook_live.reader_of(self.reading, self.tmp))
         except outlook_live.Refused as exc:
             self.skipped.append({"source": source, "path": rel, "reason": str(exc)})
             self.mailbox_failures[source] = str(exc)
@@ -1315,6 +1334,8 @@ def load_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[s
     reader = readers.version(rel)
     try:
         before = path.stat()  # before the read, so a write made from here on is noticed
+        if before.st_size <= 1024 and loader.options.get(name, {}).get("type") == "github":
+            reader += ":lfs"
         if loader.memory and path.suffix.lower() not in mail.ARCHIVES:
             stamp = isolate.stamp(path, before)
             known = loader.memory.known(name, rel, stamp, reader)
@@ -1372,7 +1393,13 @@ def read_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[s
         digest = hashlib.sha256() if opened and loader.cache else None
         if opened:
             counts["bytes_read"] += before.st_size
-        raw = read_within(path, READ_STALL, keep, digest) if opened else None
+        lfs_check = before.st_size <= 1024 and loader.options.get(name, {}).get("type") == "github"
+        raw = read_within(path, READ_STALL, keep or lfs_check, digest) if opened or lfs_check else None
+        if lfs_check and raw and raw.startswith(isolate.LFS_POINTER):
+            loader.skipped.append({"source": name, "path": rel, "reason": isolate.LFS_REASON})
+            return
+        if not keep:
+            raw = None
         content = digest.hexdigest() if digest else None
     counts["read"] += 1  # also when the reader raises
     if not opened and not risky and readers.kind(rel) != "other":  # the reader opens it itself
@@ -1390,6 +1417,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
     con.execute("CREATE TABLE docs.files (source VARCHAR, path VARCHAR, ext VARCHAR, bytes BIGINT, "
                 "lines BIGINT, sha256 VARCHAR, has_private_key BOOLEAN)")
     con.execute(f"CREATE TABLE {MEDIA_TABLE}")
+    con.execute("CREATE TABLE docs.source_revisions (source VARCHAR, repo VARCHAR, branch VARCHAR, commit_sha VARCHAR)")
     con.execute("CREATE TABLE docs.chunks (chunk_id BIGINT, source VARCHAR, path VARCHAR, "
                 "start_line BIGINT, end_line BIGINT, content VARCHAR)")
     specstore.create(con)
@@ -1459,8 +1487,79 @@ def guarded(loader: Loader, project: Project):
         loader.reading.close()
 
 
-def load_configured(project: Project, loader: Loader, configured: list[dict], pull: bool, progress) -> None:
+def record_revision(loader: Loader, source: dict, root: Path) -> None:
+    """The local checkout whose documents are read, never a remote URL or credentials."""
+    if not (root / ".git").is_dir():
+        return
+    try:
+        raw = sources.git(["log", "-1", "--no-ext-diff", "--no-textconv", "--decorate=short",
+                           "--format=%H%x00%D", "HEAD", "--"], cwd=root, timeout=5)
+    except RuntimeError:
+        return
+    commit, _, decorations = raw.strip().partition("\0")
+    if not sources.HEX40.fullmatch(commit):
+        return
+    branch = next((r[8:] for r in decorations.split(", ") if r.startswith("HEAD -> ")), "")
+    row = [source["name"], source["dir"], redact(branch)[0][:200], commit]
+    loader.con.execute("INSERT INTO docs.source_revisions VALUES (?, ?, ?, ?)", row)
+    if loader.cache:
+        loader.cache.history.update(json.dumps(row).encode())
+
+
+def moved(project: Project, source: dict) -> bool:
+    """Whether the remote heads of a repository differ from the clone askdb keeps (one `ls-remote`, no
+    fetch). Anything unclear says yes: the source is then read as usual."""
+    try:
+        root = sources.git_root(project, source)
+        if root is None:
+            return True
+        remote = {}
+        for line in sources.git(["ls-remote", "--heads", "--", source["url"]], timeout=60).splitlines():
+            sha, _, ref = line.partition("\t")
+            remote[ref.removeprefix("refs/heads/")] = sha
+        local = {}
+        for line in sources.git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin"],
+                                cwd=root, timeout=60).splitlines():
+            sha, _, ref = line.partition(" ")
+            local[ref.removeprefix("refs/remotes/origin/")] = sha
+        shared = [branch for branch in remote if branch in local]
+        return not shared or any(remote[branch] != local[branch] for branch in shared)
+    except Exception:
+        return True
+
+
+def unmoved(project: Project, source: dict) -> bool:
+    """A plain repository source whose copy is there and whose remote has nothing new."""
+    try:
+        return (source["type"] == "github" and cached(project, source) and config.analytics(source) is None
+                and not moved(project, source))
+    except ValueError:  # a bad analytics setting: read as usual, it reports its own error
+        return False
+
+
+def outside(project: Project, configured: list[dict], scope: dict | None) -> set[str]:
+    """Names of the sources this sync leaves as they are (not pulled, mail from its store). `only`:
+    every source not named. `changed`: a repository with a copy whose heads did not move; websites,
+    mail and folders look after themselves. Both: the named ones are always read, the rest as `changed`."""
+    if not scope or not (scope.get("only") or scope.get("changed")):
+        return set()
+    named = scope.get("only")
+    left = {s["name"] for s in configured if named is not None and s["name"] not in named}
+    if scope.get("changed"):
+        candidates = [s for s in configured if (not named or s["name"] not in named)]
+        left = {s["name"] for s in candidates if unmoved(project, s)}
+    return left
+
+
+def load_configured(project: Project, loader: Loader, configured: list[dict], pull: bool, progress,
+                    scope: dict | None = None) -> None:
+    from . import github_sync  # here: it reaches website, which imports this module
+
     errors = []
+    from . import outlook_close
+
+    loader.frozen = outside(project, configured, SCOPE if scope is None else scope)
+    outlook_close.batch(loader, project, configured, outlook_close.MODE, progress)
     for position, source in enumerate(configured, 1):
         name = source["name"]
         before = (time.monotonic(), loader.files_read, loader.reading_counts["bytes_read"], len(loader.skipped))
@@ -1502,12 +1601,14 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                 return sources.resolve(project, source, pulling, progress, report)
 
         wiki_root = None
+        keep = name in loader.frozen and cached(project, source)  # outside the scope: the copy it has
+        pull_here = pull and not keep
         try:
             try:
-                root = resolve(pull)
+                root = resolve(pull_here)
             except Exception as exc:
                 # An address the crawler may not contact is not an outage: that source fails.
-                if getattr(exc.__context__, "refused", False) or not (pull and cached(project, source)):
+                if getattr(exc.__context__, "refused", False) or not (pull_here and cached(project, source)):
                     raise
                 try:
                     root = resolve(False)
@@ -1522,7 +1623,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
             statlog.source(project, loader, name, before)
             continue
         if source["type"] == "github":  # its wiki, an addition that never fails the repository
-            wiki_root = gitwiki.sync(project, source, pull, progress and (
+            wiki_root = gitwiki.sync(project, source, pull_here, progress and (
                 lambda event: progress({**event, "i": position, "n": len(configured)})))
         guard = repo_publish.tree_lock(project, source) if analytic else contextlib.nullcontext(True)
         with guard as held:
@@ -1532,9 +1633,12 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                 if getattr(loader, "repo_heads", None) is None:
                     loader.repo_heads = {}
                 loader.repo_heads[name] = repo_publish.clone_head(project, source)
+            if source["type"] == "github":
+                record_revision(loader, source, root)
             entries = source_entries(project, source, root, report)
             if wiki_root is not None:
                 entries += gitwiki.entries(project, source, wiki_root, report)
+            entries += github_sync.ingest_entries(project, source, pull_here, progress, report)
             load_entries(loader, name, entries, ambiguous_stems(entries), progress)
             loader.flush()
         mails = [row for owner, row in loader.mails if owner == name]

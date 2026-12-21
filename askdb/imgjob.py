@@ -62,7 +62,7 @@ def picture_seconds() -> float | None:
 RUN_SECONDS = 4 * 3600
 CONSENT_TEXT = ("그림을 읽으면 이 프로젝트 문서의 그림(그림 파일, PDF·HTML·Office 문서 속 그림)이 한 장씩 또는 작은 "
                 "그림 몇 장씩 묶여 지금 고른 AI 연결 «{connection}» 으로 전송됩니다. {destination} 그림 속 비밀번호·개인정보는 가릴 수 "
-                "없습니다. 회원 전용 규격서 등 사용권이 있는 문서는 보내도 되는지 직접 판단하세요. 모델이 읽은 내용은 "
+                "없습니다. 회원 전용 규격서 등 사용권이 있는 문서는 보내도 되는지 직접 판단하세요. 이 기능은 모델을 학습시키지 않습니다. 모델이 읽은 내용은 "
                 "틀릴 수 있어 '미검증' 또는 '기계 대조 통과'로만 표시합니다.")
 JOBS: dict[str, dict] = {}
 PAUSED_CHANGED = "paused: connection changed / consent withdrawn"
@@ -109,6 +109,7 @@ def consent(project: Project) -> dict:
         data = {}
     data = data if isinstance(data, dict) else {}
     return {"all": data.get("all") is True, "sources": [s for s in data.get("sources") or [] if isinstance(s, str)],
+            "excluded_sources": [s for s in data.get("excluded_sources") or [] if isinstance(s, str)],
             "docs": [d for d in data.get("docs") or [] if isinstance(d, list) and len(d) == 2],
             "per_doc": _int(data.get("per_doc"), PER_DOC, 1, PER_DOC_MOST), "second": data.get("second") is True,
             "connection": data.get("connection") if isinstance(data.get("connection"), str) else None,
@@ -181,11 +182,18 @@ def prefetching(data: dict, counts: dict) -> bool:
 
 def _agree(project, connection, all_docs, source, doc, on, per_doc, second, stamp, endpoint) -> dict:
     data = consent(project)
+    # Consent is specific to the destination. A new grant cannot transfer older grants.
+    if (stamp and (connection, endpoint) != (data["connection"], data["endpoint"])) or all_docs is False:
+        data.update(all=False, sources=[], docs=[])
     if all_docs is not None:
         data["all"] = bool(all_docs)
     if source is not None:
         data["sources"] = [s for s in data["sources"] if s != source] + ([source] if on else [])
-    if doc is not None:
+        data["excluded_sources"] = [s for s in data["excluded_sources"] if s != source]
+        if not on:
+            data["excluded_sources"].append(source)
+            data["docs"] = [d for d in data["docs"] if d[0] != source]
+    if doc is not None and doc[0] not in data["excluded_sources"]:
         data["docs"] = [d for d in data["docs"] if d != list(doc)] + ([list(doc)] if on else [])
     if per_doc is not None:
         data["per_doc"] = _int(per_doc, data["per_doc"], 1, PER_DOC_MOST)
@@ -197,7 +205,8 @@ def _agree(project, connection, all_docs, source, doc, on, per_doc, second, stam
 
 
 def allowed(data: dict, source: str, path: str) -> bool:
-    return data["all"] or source in data["sources"] or [source, path] in data["docs"]
+    return source not in data.get("excluded_sources", ()) and (
+        data["all"] or source in data["sources"] or [source, path] in data["docs"])
 
 
 # --- the picture's cache file ---------------------------------------------------------------------------
@@ -366,6 +375,9 @@ def plan(project: Project, data: dict | None = None, every: bool = False, only=N
     docs_of: dict = {}
     for use in listed:
         docs_of.setdefault(use["sha"], set()).add((use["source"], use["path"]))
+    # The same image can occur under two source names. Select a permitted occurrence first.
+    grants = {**data, "all": True} if every else data
+    listed = sorted(listed, key=lambda u: not allowed(grants, u["source"], u["path"]))
     budget = [budget]
     only = set(only) if only else None
     for use in listed:
@@ -392,7 +404,7 @@ def plan(project: Project, data: dict | None = None, every: bool = False, only=N
             continue
         if only is not None and sha not in only:
             continue
-        if not (every or allowed(data, use["source"], use["path"])):
+        if not allowed(grants, use["source"], use["path"]):
             continue
         triage = triage_of(project, use, len(docs_of.get(sha, ())), cache, budget)
         action = imgtriage.action_of(triage["kind"], data["policy"], triage["item"])
@@ -673,6 +685,10 @@ def why_not(project: Project, use: dict, agreed: dict, endpoint=None) -> tuple[s
         return "changed", "endpoint"
     if not allowed(now, use["source"], use["path"]):
         return "skip", "not_agreed"
+    from . import asset_visibility
+
+    if "image:" + use["sha"] in asset_visibility.load(project.root)["hidden"]:
+        return "skip", "held"
     if _cache(project, use["sha"]).get("hold"):
         return "skip", "held"
     return "ok", None

@@ -134,7 +134,7 @@ function paintHead() {
   actions.add.disabled = !data;
   if (!actions.gold.hasAttribute("aria-busy")) actions.gold.disabled = !sqlCases || syncing;
   actions.run.disabled = !data?.cases.length || !!data.running || syncing;
-  actions.run.title = syncing ? "동기화 중에는 평가할 수 없습니다." : data?.running ? "평가 중입니다." : "";
+  actions.run.title = syncing ? "동기화가 끝나면 시작할 수 있습니다." : data?.running ? "평가 중입니다." : "";
 }
 
 // --- the view -----------------------------------------------------------------------------------

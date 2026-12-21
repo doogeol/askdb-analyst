@@ -32,7 +32,7 @@ FORMAT = 5  # 2: the reuse caches are taken out; 3: the keys of 의미 검색 ar
 # (docs.tables, docs.table_rows, 0.8.5)
 # askdb's own tables whose rows name their source.
 BY_SOURCE = ("docs.files", "docs.chunks", "docs.chunk_keys", "docs.media", "agents.skipped", "agents.uploads",
-             "agents.wiki_sources", "agents.repo_state",
+             "agents.wiki_sources", "agents.repo_state", "docs.source_revisions",
              "docs.sections", "docs.chunk_meta", "docs.xrefs", "docs.spec_tables", "docs.spec_rows", "docs.figures",
              "docs.regs", "docs.fields", "docs.field_values", "docs.procs", "docs.proc_steps", "docs.edges",
              "docs.rel_issues", "docs.spec_docs", "docs.conflicts", "docs.spec_terms", "docs.trust_rows",

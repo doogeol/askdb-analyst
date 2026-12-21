@@ -44,7 +44,7 @@ def test_the_chat_section_has_the_number_and_the_env_sentence():
 
 def test_settings_keeps_the_detail_panels_reachable():
     settings = text("settings.js")
-    assert 'from "./connections.js"' in settings and "connectionsCard(app, cardsBox, { detail: showDetail })" in settings
+    assert 'from "./connections.js"' in settings and "connectionsCard(app, cardsBox, { detail: showDetail," in settings
     assert "slots.more" in settings and "slots.detail" in settings and "paintDetail()" in settings  # the old panels still draw
     assert "connCards.load()" in settings
 

@@ -17,6 +17,7 @@ import * as evals from "./evals.js";
 import * as storage from "./data.js";
 import * as dash from "./dashtree.js";
 import * as agent from "./agent.js";
+import * as stats from "./stats.js";
 import * as hub from "./hub.js";
 import { folderOf, nameProblem, normalizeName, shownName } from "./projname.js";
 import * as jobs from "./jobs.js";
@@ -32,6 +33,8 @@ import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
 import { quickJump } from "./quickjump.js";
 import { createListing } from "./treestore.js";
+import * as syncwork from "./syncwork.js";
+import { WORDS as SYNC_WORDS, appliesToast, retryDecision, statusLine as pendingLine } from "./syncworkmodel.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
@@ -39,10 +42,10 @@ const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
 const PER_PROJECT = new Set(["treefold", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
 const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
-  files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", wiki: "위키", evals: "답변 평가" };
-const modules = { ask, dash, sources, review, sql, settings, files, diff, agent, hub, wiki, evals };
+  files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", stats: "통계", wiki: "위키", evals: "답변 평가" };
+const modules = { ask, dash, sources, review, sql, settings, files, diff, agent, hub, stats, wiki, evals };
 // The menu item a view belongs to (design nav sidebar §2.1).
-const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", wiki: "wiki",
+const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", stats: "stats", wiki: "wiki",
   settings: "settings", review: "settings", evals: "settings", sql: "settings" };
 const LIST_VIEWS = new Set(["sql", "diff"]);  // tool views: below 1280 the sidebar is a rail here (design 3.1)
 const SIDE_MIN = 216, SIDE_MAX = 400;  // the sidebar's width, as dragged
@@ -241,8 +244,9 @@ function applyAdvanced() {
 
 // --- requests -----------------------------------------------------------------------------------
 
+let appliedAt = 0;  // when the last "다음 동기화에 반영됩니다" toast was shown
 // `keepalive`: the browser finishes the request even if the page goes away (small bodies only).
-async function api(path, method = "GET", body, { keepalive = false, signal } = {}) {
+async function api(path, method = "GET", body, { keepalive = false, signal, attempt = 0 } = {}) {
   const options = { method, keepalive, signal };
   if (method !== "GET") {
     const raw = body instanceof Blob;  // a picture for the wiki: the bytes as they are, as octet-stream exactly
@@ -268,8 +272,18 @@ async function api(path, method = "GET", body, { keepalive = false, signal } = {
     storage.unavailable(reply.code, state.status?.data?.boot);
   }
   if (!response.ok) {
+    // A read held for the swap to new data timed out: asked for once more after the wait the server named.
+    const wait = retryDecision(response.status, reply.code, response.headers.get("Retry-After"), attempt);
+    if (wait !== null) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      return api(path, method, body, { keepalive, signal, attempt: attempt + 1 });
+    }
     throw Object.assign(new Error(reply.error || `HTTP ${response.status}`),
       { status: response.status, code: reply.code, snippet: reply.snippet, refusal: reply.refusal, wait: reply.wait, reply });
+  }
+  if (method !== "GET" && appliesToast(reply, appliedAt, Date.now())) {
+    appliedAt = Date.now();
+    toast(SYNC_WORDS.applied);
   }
   return reply;
 }
@@ -925,7 +939,7 @@ async function retry() {
 
 // Below the menu, one slot for each section (#panel-body > .pn[data-sec]) and only that of the open view is shown.
 // A view's list stands there on the desktop and goes back into its view elsewhere (app mode).
-const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", agent: "에이전트", hub: "중계 서버", wiki: "문서 목록", settings: "설정 메뉴" };
+const PANEL_LABELS = { ask: "대화 목록", dash: "대시보드", sources: "자료 목록", agent: "에이전트", hub: "중계 서버", stats: "통계", wiki: "문서 목록", settings: "설정 메뉴" };
 const slotOf = (section) => document.querySelector(`#panel-body > .pn[data-sec=${section}]`);
 const panes = [];
 
@@ -1084,6 +1098,16 @@ function paintStatus(ai, sync) {
     }
   }
   for (const id of ["sb-sync", "dr-sync"]) $(id).querySelector("use").setAttribute("href", `#i-${sync.glyph}`);
+  // "동기화 중 · 동기화 후 적용 3건": the count opens the list; hidden at 0.
+  const after = pendingLine(state.project?.sync_work);
+  for (const id of ["sb-after", "dr-after"]) {
+    const item = $(id);
+    item.hidden = !after;
+    if (!after) continue;
+    if (item.querySelector(".text").textContent !== after) item.querySelector(".text").textContent = after;
+    item.setAttribute("data-tip", after);
+    item.setAttribute("aria-label", after);
+  }
   const running = state.chats?.running || [];
   const answering = running.filter((r) => r.started_at).length;
   const waiting = running.length - answering;
@@ -1524,7 +1548,8 @@ function enter(view, cid) {
 
 // --- polling ------------------------------------------------------------------------------------
 
-let timer = null, due = 0, ticking = false, statusAt = 0;
+let timer = null, due = 0, ticking = false, statusAt = 0, swapSeen = "";
+const swapKey = () => { const w = state.project?.sync_work; return w ? [w.swapping, w.swapped_at, w.synced_at].join("|") : ""; };
 const REPO_EVERY = 10000;  // ms between two readings of /api/status while the open project has 저장소 분석
 const STATUS_EVERY = 30000;  // and without it: a scheduled report may have been made
 
@@ -1568,6 +1593,13 @@ async function tick() {
           paintShell();
           if (state.view === "sources") sources.progress();
           paintAsk();
+          // The swap to new data (or a follow-up sync right after it) happened between two polls: the data views
+          // take the new data or say that it is there (the banner), never keep the old time on screen.
+          const key = swapKey();
+          if (key !== swapSeen) {
+            swapSeen = key;
+            if (state.view === "dash" || state.view === "sql") modules[state.view].paint();
+          }
         }
       }
       if (!left() && state.project) await loadChats();
@@ -2024,6 +2056,7 @@ function wire() {
   for (const [button, view] of [["sb-ai", "settings"], ["dr-ai", "settings"], ["sb-sync", "sources"], ["dr-sync", "sources"]]) {
     $(button).addEventListener("click", () => { closeDrawer(); go(view); });
   }
+  for (const id of ["sb-after", "dr-after"]) $(id).addEventListener("click", () => { closeDrawer(); syncwork.openPending(); });
   $("sb-run").addEventListener("click", (e) => runningMenu(e.currentTarget));
   $("sb-repo").addEventListener("click", () => go("sources"));
   $("tabs").addEventListener("click", (e) => {
@@ -2121,6 +2154,7 @@ async function start() {
   buildSlots();
   initJobs(app);  // the AI jobs of every page (aijobs.js): before the screens that register their kinds
   for (const module of [...Object.values(modules), explorer, tabs]) module.init(app);
+  syncwork.init(app);  // the banner of the data views and the list of what waits for the sync to end
   jobs.init(app);  // the 작업 chip of every page
   onJobs(() => paintTitle());  // '… ' in the tab title while a job works, '● ' when its result waits (after jobs.init: it reads its state)
   account.init(app);  // the offer of an earlier askdb's places, the account folder, the settings backup

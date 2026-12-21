@@ -1,13 +1,14 @@
 // SQL: browse what the warehouse holds and read it with one SELECT.
 import { h, icon, fill, btn, busy, callout, codeBlock, dataTable, emptyState, num, openDialog, searchBox, skeleton,
   tableButtons, viewhead } from "./ui.js";
+import * as syncwork from "./syncwork.js";
 
 const GROUPS = { model: "분석용", raw: "원본", docs: "문서", agents: "안내" };
 const PLACEHOLDER = "SELECT * FROM agents.root ORDER BY ord";
 
 let app, root, body, grid, editor, run, output, side, took, stamp = null, tables = null, tablesError = null;
 let result = null, term = "", sheet = null, scrolled = 0;
-let head = null, headFor = "";
+let head = null, headFor = "", syncRow = null;
 const openGroups = new Set(["model"]), openTables = new Set(), columns = new Map();
 
 export function init(given) {
@@ -28,7 +29,8 @@ export function init(given) {
     h("div", { class: "sqlmain" }, editor,
       h("div", { class: "sqlbar" }, run, browse, hint, took), output));
   body = h("div", { class: "view" });
-  root.append(body);
+  syncRow = h("div", { class: "sql-sync" });
+  root.append(syncRow, body);
   const phone = new MutationObserver(arrange);
   phone.observe(document.documentElement, { attributeFilter: ["data-mode"] });
   function arrange() {
@@ -73,6 +75,8 @@ export function paint() {
   const { project } = app.state;
   paintHead();
   run.hidden = !project?.warehouse.exists;
+  // 다시 불러오기 runs the query on screen again, now on the new data.
+  fill(syncRow, project?.warehouse.exists && syncwork.banner("sql", () => execute()));
   if (!project) { fill(body, skeleton()); return; }
   if (!project.warehouse.exists) {
     fill(body, emptyState({ glyph: "table", title: "동기화하면 데이터를 볼 수 있어요",
@@ -80,7 +84,12 @@ export function paint() {
     return;
   }
   if (body.firstChild !== grid) fill(body, grid);
-  if (stamp !== project.warehouse.synced_at) loadTables(project.warehouse.synced_at);
+  if (stamp !== project.warehouse.synced_at) {
+    // The table list follows the new data by itself; a result on screen was read from the data of before, and
+    // the banner says so until it is run again.
+    if (!result || result.error) syncwork.seen("sql");
+    loadTables(project.warehouse.synced_at);
+  }
   else paintTree(side.tree);
 }
 
@@ -100,7 +109,9 @@ async function execute() {
     }
     if (turn !== app.state.turn) return;
     result = found;
+    if (!found.error) syncwork.seen("sql");  // read from the data there is now
     paintResult();
+    paint();
   });
 }
 

@@ -20,6 +20,7 @@ import * as pick from "./dashpick.js";
 import * as objects from "./dashobj.js";
 import * as basis from "./basis.js";
 import * as correct from "./correct.js";
+import * as syncwork from "./syncwork.js";
 
 export const pinnable = pick.pinnable;
 // A page block of a chat answer, pinned as a web app card (the app card's 대시보드에 고정 in ask.js).
@@ -28,7 +29,7 @@ export const pinApp = (cid, entryId, n, title) => appcards.pinApp(app, cid, entr
 const AGAIN = 3000;      // ms before a refresh that a sync put off is asked for again
 const DRAFT_AFTER = 2000;
 
-let app, root, column, noteLine, toolbar, gridEl, foot, say, head = null, headKey = "";
+let app, root, column, noteLine, syncRow, toolbar, gridEl, foot, say, head = null, headKey = "";
 let id = null, data = null, error = null, turn = 0, timer = null, seen = null;
 let computing = new Set(), editing = false, ops = [], draftTimer = null, draftAt = null, conflict = null, saving = false;
 let drawn = new Map();  // card id -> {key, element}
@@ -44,11 +45,12 @@ export function init(given) {
   app.openDash = openDashboard;
   root = document.getElementById("v-dash");
   noteLine = h("p", { class: "board-note", role: "status" });
+  syncRow = h("div", { class: "board-sync" });
   toolbar = h("div", { class: "dc-toolbar", hidden: true });
   gridEl = h("div", { class: "dc-grid" });
   say = h("p", { class: "sr", role: "status", "aria-live": "polite" });
   foot = h("div", { class: "dc-foot", hidden: true });
-  column = h("div", { class: "column board-column" }, h("p", { class: "dc-print-title" }), noteLine, toolbar, gridEl);
+  column = h("div", { class: "column board-column" }, h("p", { class: "dc-print-title" }), syncRow, noteLine, toolbar, gridEl);
   root.append(h("div", { class: "scroll pg", tabindex: "-1", role: "region", "aria-label": "대시보드 내용" }, column), foot, say);
   dragger = grid.attach(gridEl, {
     free: () => editing && isFree(),
@@ -161,6 +163,7 @@ async function load(force = false) {
   const mine = ++turn, which = id;
   if (!which) return;
   seen = app.state.project?.warehouse.synced_at ?? null;
+  syncwork.seen("board");
   try {
     let found = await app.api(url());
     if (!current(mine, which)) return;
@@ -176,7 +179,8 @@ async function load(force = false) {
     computing = new Set();
     take(found);
     paint();
-    // A sync or a restore is running, or the data changed under a card: asked for again shortly.
+    // The server says it is busy (a restore, or the swap to new data): asked for again shortly. A running sync is no
+    // reason to ask again: the cards were computed from the data that is read now.
     if ((found.busy || found.cards.some((c) => c.state === "pending")) && app.state.view === "dash") {
       timer = setTimeout(() => load(force && found.busy), AGAIN);
     }
@@ -287,9 +291,7 @@ function statusLine() {
   if (!data) return "";
   if (!data.cards.length) return "";
   if (!data.warehouse) return "자료를 동기화하면 카드를 계산합니다.";
-  const syncing = data.busy || app.state.project?.busy === "sync";
   const at = data.synced_at ? short(data.synced_at) : "";
-  if (syncing) return `동기화 중 · ${at ? `이전 자료 기준 ${at}` : "이전 자료로 보여 드립니다"}`;
   const asking = computing.size ? " · 계산 중…" : "";
   return `${at ? `자료 기준 ${at}` : "자료 기준 시각을 알 수 없습니다"}${asking}`;
 }
@@ -299,6 +301,7 @@ function statusLine() {
 export function paint() {
   if (!gridEl) return;
   paintHead();
+  fill(syncRow, id && data && data.warehouse ? syncwork.banner("board", () => load()) : null);
   if (data && !editing && (app.state.project?.warehouse.synced_at ?? null) !== seen) { load(); return; }
   if (!id) {
     drawn = new Map();

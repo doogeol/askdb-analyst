@@ -17,20 +17,21 @@ import sys
 from functools import lru_cache
 
 CORE = 2  # 0.8.7: pictures and tables inside PDF, Office, HTML and mail are kept, and replayed by a reuse entry
+# Re-read multi-image formats once to repair older ledgers that kept only the first occurrence.
 VERSIONS = {
     "text": 1,      # code, notes, settings (ingest.Loader.text)
-    "html": 1,      # local web pages (ingest.Loader.converted_page / web_page)
+    "html": 2,      # local web pages (ingest.Loader.converted_page / web_page)
     "csv": 1,
     "json": 1,
     "parquet": 1,
     "sqlite": 1,
-    "xlsx": 1,      # xlsx.py
-    "office": 1,    # .docx .pptx (extract.office_text, imgtools.office_pictures)
-    "pdf": 1,       # extract.py, specstore.py / specparse*.py, imgtools.pdf_bitmaps
-    "hwp": 1,       # .hwp .hwpx
-    "mail": 1,      # .eml .msg (mail.py)
+    "xlsx": 2,      # xlsx.py
+    "office": 2,    # .docx .pptx (extract.office_text, imgtools.office_pictures)
+    "pdf": 2,       # extract.py, specstore.py / specparse*.py, imgtools.pdf_bitmaps
+    "hwp": 2,       # .hwp .hwpx
+    "mail": 2,      # .eml .msg (mail.py)
     "picture": 1,   # imgstore.py listing (the words in a picture are kept by imgstore by content)
-    "odf": 1,
+    "odf": 2,
     "other": 1,     # listed by name only: archives, unknown kinds, files over a size limit
 }
 LIBRARIES = {

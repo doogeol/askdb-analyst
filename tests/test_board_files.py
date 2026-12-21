@@ -62,7 +62,8 @@ def test_the_export_routes_compute_what_is_out_of_date(project):
         assert c.get(BOARD + "/export.pptx").status_code == 200
         c.app.state.hubs["shop"].sync["running"] = True
         load(project, "INSERT INTO sales VALUES ('y', 1)")
-        assert c.get(BOARD + "/export.xlsx").status_code == 409  # a sync: no file of half-computed cards
+        reply = c.get(BOARD + "/export.xlsx")  # a sync builds beside it: the cards are computed from the warehouse of before
+        assert reply.status_code == 200 and "1" in text_of(reply.content)
         c.app.state.hubs["shop"].sync["running"] = False
 
 

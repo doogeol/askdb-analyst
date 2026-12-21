@@ -256,7 +256,7 @@ def test_export_to_other_folder_via_place(tmp_path):
         settle(c, "/api/projects/shop/backup")
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        assert post(c, "/api/projects/shop/export", {}).json()["code"] == "busy"
+        assert post(c, "/api/projects/shop/export", {}).json()["code"] == "sync"
         hub.sync["running"] = False
         hub.backup["running"] = True
         assert post(c, "/api/projects/shop/export", {}).json()["code"] == "busy"

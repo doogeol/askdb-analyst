@@ -317,7 +317,7 @@ def test_the_index_waits_for_a_busy_warehouse(project, note, monkeypatch):
         assert len(calls) == 3
 
 
-def test_an_automatic_save_does_not_stop_an_automatic_sync(project, note, monkeypatch):
+def test_a_save_never_stops_an_automatic_sync_and_goes_on_during_a_sync(project, note, monkeypatch):
     stopped = []
 
     async def stop(hub):
@@ -330,12 +330,11 @@ def test_an_automatic_save_does_not_stop_an_automatic_sync(project, note, monkey
         hub.sync["running"] = True
         try:
             reply = put(c, note, "# 메모\n동기화 중의 글\n", sha, auto=True, keep=True)
-            assert reply.status_code == 409 and reply.json()["code"] == "busy" and not stopped
-            assert c.get(f"{API}/drafts/{note}").json()["text"] == "# 메모\n동기화 중의 글\n"
-            assert put(c, note, "# 메모\nx\n", sha, auto="yes").status_code == 409 and len(stopped) == 1
+            assert (reply.status_code, reply.json()["applies"]) == (200, "next_sync") and not stopped
+            again = put(c, note, "# 메모\nx\n", reply.json()["sha"], auto="yes")  # a person's save: no gate stops a sync either
+            assert again.status_code == 200 and stopped == []
         finally:
             hub.sync["running"] = False
-        assert put(c, note, "# 메모\n동기화 중의 글\n", sha, auto=True).status_code == 200
         assert c.get(f"{API}/drafts/{note}").status_code == 404
 
 

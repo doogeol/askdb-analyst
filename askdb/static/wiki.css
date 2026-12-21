@@ -404,3 +404,32 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 }
 
 .wk-side .wk-adds>.btn.iconbtn{flex:0 0 var(--ctl)}
+.wg-dlg summary{cursor:pointer;color:var(--accent-ink);padding:var(--sp-1) 0}
+.wg-guide{padding-inline-start:var(--sp-5);overflow-wrap:anywhere}
+.wg-analysis{display:grid;gap:var(--sp-2);min-width:0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2)}
+.wg-analysis details{min-width:0;max-height:45vh;overflow:auto}
+.wg-analysis .input{width:auto;max-width:min(300px,100%)}
+.wg-dlg .wg-table td{overflow-wrap:anywhere}
+.wg-dlg .wg-table .btn{white-space:normal;height:auto;min-height:32px}
+.wg-node.k-document circle,.wg-node.k-source circle{fill:var(--lk-blue-t);stroke:var(--lk-blue)}
+.wg-node.k-issue circle,.wg-node.k-topic circle{fill:var(--lk-orange-t);stroke:var(--lk-orange)}
+.wg-node.k-owner circle{fill:var(--lk-purple-t);stroke:var(--lk-purple)}
+.wg-node.k-table circle{fill:var(--lk-green-t);stroke:var(--lk-green)}
+.wg-node.k-answer circle{fill:var(--lk-acc);stroke:var(--lk-acc)}
+.wg-node.k-concept circle{fill:var(--lk-teal-t);stroke:var(--lk-teal)}
+.wg-edge.wg-active line{stroke:var(--accent-ink);stroke-width:3}
+@media(max-width:599px){
+  .wg-stage{height:min(48vh,390px)}
+  .wg-dlg .wg-table td{padding-inline:var(--sp-1)}
+  .wk-duebar .input{max-width:100%}
+}
+#dlg:is(.wg-dlg,.ss-dialog,.wk-due-dialog) footer:not(.rule){padding-top:var(--sp-3);border-top:1px solid transparent}
+#dlg .wg-stage{flex:none}
+#dlg .ss-wide{min-width:0}
+.wg-chip[class*="wg-k-"]::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--lk-muted)}
+.wg-chip:is(.wg-k-answer,.wg-k-term)::before{background:var(--lk-acc)}
+.wg-chip:is(.wg-k-document,.wg-k-source)::before{background:var(--lk-blue)}
+.wg-chip:is(.wg-k-issue,.wg-k-topic,.wg-k-rule)::before{background:var(--lk-orange)}
+.wg-chip.wg-k-owner::before{background:var(--lk-purple)}
+.wg-chip.wg-k-table::before{background:var(--lk-green)}
+.wg-chip.wg-k-concept::before{background:var(--lk-teal)}

@@ -33,6 +33,7 @@ EMAIL = re.compile(r"[^\s@<>]+@[^\s@<>]+")
 NOT_GITHUB = "저장소 분석은 GitHub 저장소 자료에만 있습니다."
 OFF = "저장소 분석이 꺼져 있습니다."
 BUSY = "다른 저장소를 받는 중입니다. 끝난 뒤 다시 시도하세요."
+CACHE_READ = "동기화가 이 캐시를 읽고 있습니다. 끝난 뒤 다시 누르세요."
 NEEDS_RESET = "설정을 바꾸면 캐시를 지우고 다시 받습니다."
 CONSENT = "이메일 주소를 저장하려면 동의가 필요합니다."
 AUTH_TEXT = "인증이 필요합니다. 이 컴퓨터의 git 로그인 정보를 확인하세요."
@@ -236,7 +237,7 @@ def routes(ctx) -> list[Route]:
         value = data["analytics"]
         queued = None
         async with hub.edit:
-            ctx.idle_for_edit(hub)  # not while a sync or a publish reads project.yaml and the snapshot
+            ctx.edit_ok(hub)  # a setting: the next sync reads it; only a cache reset waits (below)
             loaded = await ctx.blocking(project.load)
             entry = next((s for s in loaded["sources"] if s.get("name") == name), None)
             if entry is None:
@@ -268,6 +269,7 @@ def routes(ctx) -> list[Route]:
                         if not shaped:
                             changed = []
                     if changed:
+                        ctx.refuse_sync(hub, CACHE_READ)  # the sync reads this cache
                         if not confirm:
                             size = await ctx.blocking(cache_bytes, p, "history" in changed)
                             return {"error": NEEDS_RESET, "code": "needs_reset", "needs": "reset",
@@ -340,7 +342,7 @@ def routes(ctx) -> list[Route]:
         if settings_of(entry) is None:
             raise Error(409, OFF, "off")
         async with hub.edit:
-            ctx.idle_for_edit(hub)  # a publish may be reading the snapshot
+            ctx.refuse_sync(hub, CACHE_READ)  # a sync or a publish is reading the snapshot
             if not await stop_mine(hub, entry):
                 raise Error(409, "받기를 멈추는 중입니다. 잠시 뒤 다시 시도하세요.", "busy")
             try:

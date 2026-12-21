@@ -389,8 +389,9 @@ def _targets(result: Structure, view: View, movable: set, sure: dict) -> None:
 # --- naming with the model ----------------------------------------------------------------------------------------------
 
 def _name_with_model(result: Structure, view: View, ask) -> bool:
-    """One request names the new folders: the format of `autoorg.NAMES` (groups of titles), checked strictly; a name
-    that is refused keeps the rules' word."""
+    """One request names the new folders: the format of `autoorg.NAMES` (groups of up to 8 titles, each with an
+    excerpt of at most 80 characters, redacted by `autoorg.excerpt_of`), checked strictly; a name that is refused
+    keeps the rules' word."""
     new = [(node, parent) for root in result.roots for node, parent in _with_parents(root, None)
            if node.folder is None and node.key != "__inbox__" and node.name != OTHER
            and not (node.feature and node.feature[0] in ("facet", "host"))][:60]  # a kind or a host keeps its name

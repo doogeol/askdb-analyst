@@ -39,7 +39,7 @@ def test_the_new_files_cannot_inject_markup_or_style():
 def test_the_menu_row_stands_after_the_agent_and_is_hidden_until_the_mode_is_on():
     page, app = read("index.html"), read("app.js")
     menu = re.search(r'<nav id="tabs".*?</nav>', page, re.S).group(0)
-    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "wiki", "sources", "agent", "hub", "settings"]
+    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "wiki", "sources", "agent", "hub", "stats", "settings"]
     assert re.search(r'<a data-view="hub"[^>]*\shidden>', menu)
     assert 'id="i-hub"' in page and 'id="v-hub"' in page and 'data-sec="hub"' in page and 'href="/static/hub.css"' in page
     assert 'if (view === "hub") link.hidden = !state.hub;' in app

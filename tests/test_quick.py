@@ -123,7 +123,7 @@ def test_quick_sync_equals_a_full_build(project, monkeypatch):
 
     assert stats["quick"] is True
     assert sorted(opened) == sorted(("docs", rel) for rel in ATTACHED)  # nothing else is re-read
-    assert [e["stage"] for e in events if e["stage"] not in ("load", "item")] == ["model", "swap"]
+    assert [e["stage"] for e in events if e["stage"] not in ("load", "item")] == ["pinned", "model", "swap"]
     assert {(e["source"], e["total"]) for e in events if e["stage"] == "load"} == {("docs", len(ATTACHED))}
     files = {f["path"]: f for f in stats["files"]}
     assert set(files) == set(ATTACHED) and all(f["source"] == "docs" for f in files.values())
@@ -348,8 +348,8 @@ def test_cli_quick_sync_end_to_end(project):
     assert done.returncode == 0, done.stderr
     events = [json.loads(line) for line in done.stdout.splitlines()]
     events = [e for e in events if e["stage"] != "item"]  # names: test_sync_item.py
-    assert [e["stage"] for e in events] == ["load", "load", "model", "swap", "done"]
-    assert events[0] == {"stage": "load", "source": "docs", "done": 0, "total": 1}
+    assert [e["stage"] for e in events] == ["pinned", "load", "load", "model", "swap", "done"]
+    assert events[1] == {"stage": "load", "source": "docs", "done": 0, "total": 1}
     stats = events[-1]["stats"]
     assert stats["quick"] is True
     assert stats["files"] == [{"source": "docs", "path": "travel.md", "state": "ready", "notes": []}]

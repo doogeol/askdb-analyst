@@ -7,12 +7,16 @@ import { sourceDialog, openCatalog } from "./imgread.js";
 import { repointDialog } from "./data.js";
 import { OUTLOOK, cleanTyped, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
+import * as github from "./github.js";
 import * as jobs from "./jobs.js";
 import { attach as attachFold } from "./treefold.js";
 import { statusLine as semanticLine } from "./semanticstatus.js";
 import { detailBox, mailPicker, scopeWords } from "./mailpick.js";
 import * as ao from "./autoorg.js";
 import { wikiLine } from "./repowiki.js";
+import * as syncwork from "./syncwork.js";
+import { beforeSync, sourceClose } from "./set_mail.js";
+import { WORDS as SYNC_WORDS, removalOf, sourceChip, workOf } from "./syncworkmodel.js";
 
 const KINDS = { folder: { word: "폴더", glyph: "src" }, github: { word: "GitHub", glyph: "git" }, site: { word: "웹사이트", glyph: "globe" },
   files: { word: "파일", glyph: "doc" }, "outlook-live": { word: "Outlook 앱 (실험적)", glyph: "mail" } };
@@ -61,6 +65,7 @@ const opened = new Map();  // bundle name -> how many of its files are shown, wh
 export function init(given) {
   app = given;
   repo.init(given);
+  github.init(given);
   root = document.getElementById("v-sources");
   actions = h("div", { class: "actions" });
   guide = h("div");
@@ -147,6 +152,7 @@ export function reset() {
   docItems = { stamp: "", data: null };
   opened.clear();
   repo.reset();
+  github.reset();
   clearSearch();
   autoOpen = false;
   lineFor = "";
@@ -338,7 +344,7 @@ function buildRunning() {
   const item = itemNode();
   const log = h("pre", { class: "code", lang: "en" });
   const where = h("p", { class: "small muted" }, "서버에서 실행 중입니다. 다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다. "
-    + "그동안 대화는 이전 동기화 데이터로 답합니다.");
+    + `그동안 대화는 이전 동기화 데이터로 답합니다. ${SYNC_WORDS.panel}`);
   const late = h("div");
   const details = h("details", { hidden: true, open: logsOpen, ontoggle: (e) => { logsOpen = e.target.open; } },
     summary("자세한 기록"), log);
@@ -369,7 +375,8 @@ function updateRunning() {
   const ui = runningCard;
   const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const since = duration(app.state.project.sync.started_at);
-  set(ui.title, info.quick ? info.label : `동기화 중 · ${info.label}`);
+  const follow = !!app.state.project.sync.follow_up;
+  set(ui.title, follow ? `${SYNC_WORDS.followUpRunning} · ${info.label}` : info.quick ? info.label : `동기화 중 · ${info.label}`);
   set(ui.meta, info.quick ? since : `${info.step}/4 단계 · ${since}`);
   if (info.percent === null) ui.bar.removeAttribute("value");
   else ui.bar.value = info.percent;
@@ -473,6 +480,7 @@ function restingCard() {
     stats.selected_sources && h("p", { class: "small", "data-key": "sync-selected-result" },
       `동기화한 자료 ${stats.selected_sources.join(", ")}`),
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
+    stats.outlook_notes?.map((note) => h("p", { class: "help" }, note)),
     stats.mailbox_failures && callout("warn", Object.entries(stats.mailbox_failures)
       .map(([name, reason]) => h("p", null, h("strong", null, name), " · ", reason))),
     files && h("p", { class: "small num", "data-key": "sync-files" }, files),
@@ -483,13 +491,17 @@ function restingCard() {
 // answer is said (started, already running, refused), never nothing.
 let asking = false;
 export async function start(only = null) {
+  if (asking) return;
   const word = only ? "선택 동기화" : fullBuild ? "전체 동기화" : "동기화";
   const done = jobs.starting(word);
   asking = true;
   progress();
   try {
+    const base = app.base();
+    const close = osInfo().kind === "windows" && await beforeSync(app, only);
+    if (close === null || app.base() !== base) return;
     app.state.justSynced = false;
-    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull,
+    await app.api(`${app.base()}/sync`, "POST", { pull: !noPull, ...(close ? { outlook_close: true } : {}),
       ...(only ? { sources: only } : fullBuild ? { full: true } : {}) });
     if (!only) fullBuild = false;  // once
     lastPull = runningCard = null;
@@ -501,6 +513,7 @@ export async function start(only = null) {
   } finally {
     asking = false;
     done();
+    progress();
   }
   app.render();
   app.schedule();
@@ -604,6 +617,31 @@ function paintAuto() {
   fill(autoBox, autoOpen && [autoForm(), autoRuns()]);
 }
 
+// The schedule has its own rows (설정 › 동기화) unless it is the old single one or none: then the form below edits it.
+function autoMany() {
+  const entries = auto?.entries;
+  return Array.isArray(entries) && entries.length > 0 && !(entries.length === 1 && entries[0].legacy);
+}
+
+// A pause or a resume of a schedule of rows keeps the rows: the old body would write one schedule over them.
+async function savePause(value) {
+  if (!autoMany()) return saveAuto(auto.every, auto.at, value);
+  const base = app.base();
+  try {
+    const rows = auto.entries.map(({ next, legacy, ...entry }) => entry);
+    const data = await app.api(`${base}/autosync`, "PUT", { entries: rows, paused: value, catch_up: auto.catch_up });
+    if (base !== app.base()) return;
+    auto = data;
+    autoDraft = autoError = null;
+    await app.loadStatus();
+  } catch (error) {
+    app.fail(error);
+  }
+  app.render();
+}
+
+const openSyncSettings = () => (app.openSyncSettings ? app.openSyncSettings() : app.go("settings"));
+
 function autoNotes() {
   const on = auto.every !== "off";
   return [
@@ -611,7 +649,7 @@ function autoNotes() {
     on && auto.paused && callout(auto.fails >= 3 ? "crit" : "info",
       h("p", null, auto.fails >= 3 ? "연속 3번 실패해 자동 동기화를 멈췄습니다. 아래 기록에서 사유를 확인하세요."
         : "자동 동기화를 일시 중지했습니다. 설정한 주기는 그대로입니다."), {
-        action: btn("다시 켜기", (e) => busy(e.currentTarget, () => saveAuto(auto.every, auto.at, false)), { kind: "small", attrs: { "data-key": "auto-resume" } }),
+        action: btn("다시 켜기", (e) => busy(e.currentTarget, () => savePause(false)), { kind: "small", attrs: { "data-key": "auto-resume" } }),
       }),
     on && !auto.paused && auto.yields >= 3 && callout("warn", h("p", null, "자동 동기화가 질문 때문에 3번 미뤄졌습니다. 지금 동기화하거나 시각을 바꾸세요."), {
       action: !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start), { kind: "small", attrs: { "data-key": "auto-now" } }),
@@ -673,12 +711,21 @@ function autoForm() {
         : auto.next && new Date(auto.next) > new Date() ? `다음 동기화: ${when(auto.next)}`
           : "다음 동기화: 작업이 없을 때 곧 시작합니다.";
   const line = auto.every === "off" ? next
-    : [autoWords(auto), last && `마지막 ${when(last.ended_at)} ${(RUNS[last.result] || [last.result])[0]}`,
+    : [autoMany() && auto.summary ? auto.summary : autoWords(auto), last && `마지막 ${when(last.ended_at)} ${(RUNS[last.result] || [last.result])[0]}`,
       auto.running || auto.paused || !auto.next || new Date(auto.next) <= new Date() ? next.replace(/^다음 동기화: /, "다음 ") : `다음 ${when(auto.next)}`]
       .filter(Boolean).join(" · ");
   // The switch pauses what is set; the saved schedule stays. It is only there while a schedule is on.
   const pause = auto.every !== "off" && !auto.damaged && switchControl({ label: "일시 중지", checked: auto.paused, key: "auto-pause",
-    onchange: (value) => saveAuto(auto.every, auto.at, value) });
+    onchange: (value) => savePause(value) });
+  if (autoMany()) {
+    return h("div", { class: "card pad stack autocard" },
+      h("h2", { class: "section-title" }, "자동 동기화"),
+      h("p", { class: "num", "data-key": "auto-summary" }, auto.summary || `예약 ${num(auto.entries.length)}건`),
+      h("p", { class: "small num", role: "status", "data-key": "auto-status" }, line),
+      pause,
+      btn("설정 › 동기화에서 바꾸기", openSyncSettings, { kind: "small", attrs: { "data-key": "auto-open-settings" } }),
+      h("p", { class: "help" }, "askdb가 켜져 있을 때만 실행됩니다. 같은 시각의 예약은 하나로 합쳐 실행합니다. 시각은 이 컴퓨터의 시계를 따릅니다."));
+  }
   const limit = interval && switchControl({ label: "실행 시간대 제한", checked: v.limit, key: "auto-limit",
     onchange: (value) => { draft({ limit: value }, true); } });
   const catchUp = v.every !== "off" && switchControl({ label: "꺼져 있던 동안 놓친 동기화는 시작할 때 한 번 실행", checked: v.catchUp, key: "auto-catchup",
@@ -702,8 +749,10 @@ function autoForm() {
 function autoRuns() {
   const runs = [...auto.history].reverse();
   if (!runs.length) return null;
-  const detail = (run) => [run.stats && `표 ${num(run.stats.tables)} · 문서 ${num(run.stats.documents)} · 제외 ${num(run.stats.skipped)}`, run.reason]
-    .filter(Boolean).join(" · ");
+  const scoped = (run) => (run.scope === "changed" ? "바뀐 것만" : run.scope && typeof run.scope === "object"
+    ? `자료 ${num((run.scope.sources || []).length + (run.scope.categories || []).length)}개` : "");
+  const detail = (run) => [run.stats && `표 ${num(run.stats.tables)} · 문서 ${num(run.stats.documents)} · 제외 ${num(run.stats.skipped)}`,
+    scoped(run), run.note, run.reason].filter(Boolean).join(" · ");
   return [
     h("ul", { class: "card autoruns", tabindex: "0", role: "region", "aria-label": "자동 동기화 기록", "data-scroll": "auto-runs" },
       (autoAll ? runs : runs.slice(0, RECENT)).map((run) => {
@@ -1257,7 +1306,7 @@ function paintList() {
   const groups = ids.map((id) => [id, sources.filter((s) => categoryOf(s) === id && (!wanted || matches(s, wanted)))])
     .filter(([, found]) => found.length);
   loadDocItems();
-  fill(list, docItemsBar(), groups.map(([id, found]) => h("section", { class: "src-group" },
+  fill(list, pendingBar(), docItemsBar(), groups.map(([id, found]) => h("section", { class: "src-group" },
     h("h2", { class: "src-path" }, h("span", null, id === "none" ? "미분류" : pathOf(id)),
       h("span", { class: "src-count num" }, `자료 ${num(found.length)}개`)),
     found.map(sourceCard))),
@@ -1282,6 +1331,13 @@ const CHIP_SPIN = () => h("span", { class: "spin", "aria-hidden": "true" });
 // sync, not of each source: a failure and a change are told for all of them, 받는 중 for the one being read.
 function stateChip(source) {
   const { project } = app.state;
+  // Waiting for the sync that runs (added after it began) or for it to end (removal asked meanwhile).
+  const wait = sourceChip(source);
+  if (wait) {
+    const item = wait.cancel ? removalOf(workOf(project), source.name) : null;
+    return h("span", { class: "chip warn pending-chip", "data-key": `src-pending-${source.name}` }, icon("clock"), wait.word,
+      item && btn("취소", (e) => busy(e.currentTarget, () => syncwork.cancelItem(item.id)), { kind: "quiet small", attrs: { "data-key": `src-unqueue-${source.name}` } }));
+  }
   const { warehouse, sync } = project;
   const remote = source.type === "github" || source.type === "site";
   const now = syncing() ? sync.events.filter((e) => e.stage !== "log").pop() : null;
@@ -1342,7 +1398,7 @@ function sourceCard(source) {
     source.type === "folder" && !isRemote() && { label: isMailbox(source) ? "파일 위치 보기" : "폴더 열기", icon: "folder-open",
       onSelect: () => reveal(targetOf(source), isMailbox(source)) },
     "sep",
-    { label: "제거", icon: "trash", danger: true, disabled: syncing(), hint: syncing() ? "동기화 중" : null, onSelect: () => remove(source) },
+    { label: "제거", icon: "trash", danger: true, onSelect: () => remove(source) },
   ]), { cls: "small src-more" });
   menu.setAttribute("data-key", `src-more-${source.name}`);
   const draggable = app.state.mode === "desktop" && cats && !cats.error && nodes().length > 0;
@@ -1375,6 +1431,7 @@ function sourceCard(source) {
     missing && callout("info", missing.map((text) => h("p", null, text))),
     mailImportLine(source),
     isMailbox(source) && mailboxLine(source),
+    osInfo().kind === "windows" && isMailbox(source) && /\.pst$/i.test(source.file) && sourceClose(app, source),
     docItemsLine(source),
     whyLine(source),
     source.type === "outlook-live" && mailboxLine(source),
@@ -1388,6 +1445,7 @@ function sourceCard(source) {
   bundle && bundleBody(source, listing, count("pending")),
   source.type === "github" && wikiLine(app, source),
   source.type === "github" && repoSection(source),
+  source.type === "github" && githubSection(source),
   source.type === "site" && liveSection(source),
   source.type === "site" && renderSection(source));
   if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
@@ -1432,6 +1490,13 @@ function docItemsLine(source) {
   if (!found || (!found.pictures && !found.tables)) return null;
   return h("p", { class: "small muted num src-docitems", "data-key": `src-docitems-${source.name}` },
     `문서 속 그림 ${num(found.pictures)} · 표 ${num(found.tables)}`);
+}
+
+// What waits for the running sync to end, and whether a sync follows it by itself; above the list.
+function pendingBar() {
+  const waiting = syncwork.pendingList();
+  if (!waiting && !(app.state.project?.sources.length)) return null;
+  return h("div", { class: "stack syncbar" }, waiting, h("div", { class: "syncfollow" }, syncwork.followUpSwitch()));
 }
 
 // The way into the browser of every source, above the list.
@@ -1674,6 +1739,13 @@ function repoSection(source) {
   return holder;
 }
 
+// GitHub 이슈·PR·프로젝트 of a GitHub source (github.js keeps the section across repaints of the list).
+function githubSection(source) {
+  const holder = h("div", { class: "src-extra" });
+  github.mount(holder, source);
+  return holder;
+}
+
 // The files of a bundle with their state, read when the bundle or the warehouse changed.
 function listingOf(source) {
   const stamp = `${source.files} ${source.bytes} ${app.state.project.warehouse.synced_at}`;
@@ -1764,7 +1836,29 @@ async function removeFile(source, path) {
   await syncFiles(base);
 }
 
+// 제거 while a sync runs: wait for it to end (the server queues it), or stop it and remove now.
+async function removeDuringSync(source) {
+  const choice = await syncwork.removeDialog(labelOf(source));
+  if (!choice) return;
+  const base = app.base();
+  try {
+    const reply = await app.api(`${base}/sources/${encodeURIComponent(source.name)}${choice === "stop" ? "?stop=1" : ""}`, "DELETE");
+    if (reply.queued) toast("동기화가 끝난 뒤 지웁니다");
+    else {
+      upload.forget(base, source.name);
+      bundles.delete(source.name);
+      opened.delete(source.name);
+      toast(choice === "stop" ? "동기화를 멈추고 자료를 지웠습니다. 새로 동기화합니다." : "자료를 뺐습니다");
+    }
+    await Promise.all([app.loadProject(), app.loadStatus(), loadCategories()]);
+  } catch (error) {
+    app.fail(error);
+  }
+  app.render();
+}
+
 async function remove(source) {
+  if (syncing() && source.pending !== "sync") return removeDuringSync(source);  // one added during the sync goes at once
   const bundle = source.type === "files";
   const sure = await confirmDialog({ title: "자료 제거", ok: bundle ? "지우기" : "제거", danger: true,
     text: bundle ? `‘${labelOf(source)}’${particle(labelOf(source), "과", "와")} 올린 파일 ${num(source.files || 0)}개를 지울까요?`
@@ -1772,12 +1866,14 @@ async function remove(source) {
   if (!sure) return;
   try {
     const base = app.base();
-    await app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "DELETE");
-    upload.forget(base, source.name);
-    bundles.delete(source.name);
-    opened.delete(source.name);
+    const reply = await app.api(`${base}/sources/${encodeURIComponent(source.name)}`, "DELETE");
+    if (!reply.queued) {
+      upload.forget(base, source.name);
+      bundles.delete(source.name);
+      opened.delete(source.name);
+    }
     await Promise.all([app.loadProject(), app.loadStatus(), loadCategories()]);
-    toast("자료를 뺐습니다");
+    toast(reply.queued ? "동기화가 끝난 뒤 지웁니다" : "자료를 뺐습니다");
   } catch (error) {
     app.fail(error);
   }

@@ -1,0 +1,22 @@
+/* GitHub 이슈·PR·프로젝트: the section of a GitHub source on 자료 (design-github-api 4). Existing tokens only. */
+.gh{display:flex;flex-direction:column;gap:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--line);min-width:0}
+.gh[hidden]{display:none}
+.gh-title{font:var(--f-title);color:var(--ink)}
+.gh-settings,.gh-status{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.gh-switches{display:flex;flex-wrap:wrap;gap:0 var(--sp-5);margin:0;padding:0;list-style:none}
+.gh-switch{min-width:0}
+.gh-switch .switch{width:auto}
+.gh-label{font:var(--f-cap);color:var(--ink2)}
+.gh-token{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.gh-token-row,.gh-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-width:0}
+.gh-token-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--sp-2) var(--sp-3);min-width:0}
+.gh-token-form .field{flex:1 1 240px;max-width:420px}
+.gh-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)}
+.gh-scopes{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);margin:var(--sp-1) 0 0;padding:0;list-style:none}
+.gh-guide{min-width:0}
+.gh-guide p{overflow-wrap:anywhere}
+.gh-line .chip .spin{width:12px;height:12px;border-width:2px}
+.gh-text{flex:1 1 220px;min-width:0;color:var(--ink);font:var(--f-ui);overflow-wrap:anywhere}
+.gh-errors{display:flex;flex-direction:column;gap:var(--sp-1)}
+.gh-error{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;color:var(--crit);font:var(--f-ui);overflow-wrap:anywhere}
+.gh-error .icon{flex:none;margin-top:3px}

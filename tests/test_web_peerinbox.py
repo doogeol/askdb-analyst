@@ -58,7 +58,7 @@ def test_the_level_4_write_takes_hub_edit_then_shows_and_undoes(pub):
         hub.sync["running"] = True
         with pytest.raises(peer_wire.Refused) as busy:
             node.port_object().put_item("a" * 16, pub.made["id"], found["id"], {**sent, "key": "cd" * 16})
-        assert busy.value.code == "busy" and busy.value.status == 409
+        assert busy.value.code == "changed"  # a sync is no reason to refuse: the stale page is
         hub.sync["running"] = False
 
         [edit] = c.get(BASE + "/edits").json()["edits"]

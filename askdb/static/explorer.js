@@ -1,6 +1,7 @@
 // The conversation explorer (design §4): one element, shown in the side panel or in the drawer.
 // The tree is updated row by row, never rebuilt, so that a poll cannot take away the keyboard
 // position, a rename that is being typed, a drag or a running spinner.
+import { activity } from "./statsnav.js";
 import { h, icon, fill, btn, busy, toast, skeleton, openDialog, confirmDialog, iconButton, openMenu, mark, downloadFrom } from "./ui.js";
 import { openChatShare } from "./wikishare.js";
 import { openOrganize, registerOrganize } from "./explorerai.js";
@@ -455,6 +456,7 @@ function nodeItems(m, node, key) {
       ui.clip.size > 0 && { label: "여기에 붙여넣기", icon: "move", hint: "Ctrl+V", onSelect: () => paste(id) },
       "sep", rename, move, ...common,
       "sep", ...fold.menuItems(id), ...sortItems(id),
+      { label: "이 폴더의 활동", icon: "history", onSelect: () => activity(app, "chat", id) },
       ...ao.folderItems("chats", id, title(node)),
       "sep", erase,
     ];
@@ -466,6 +468,7 @@ function nodeItems(m, node, key) {
     { label: node.pinned ? "고정 해제" : "고정", icon: "pin", onSelect: () => togglePin(node) },
     move, ...common,
     ...ao.itemItems("chats", [id]),
+    { label: "이 대화의 활동", icon: "history", onSelect: () => activity(app, "chat", id) },
     { label: "공유…", icon: "export", onSelect: () => openChatShare(app, id) },
     { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => createMindmap(app, { type: "chat", cid: id }, { what: `대화 '${title(node)}'`, title: title(node) }) },
     { label: "Markdown으로 내보내기", icon: "export", onSelect: () => exportChat(id) },

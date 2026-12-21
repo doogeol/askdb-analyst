@@ -105,7 +105,17 @@ def check_runs(value, strict: bool = True) -> dict:
         if strict:
             raise ValueError("runs.order: 알 수 없는 연결이 있습니다.")
         order = [i for i in order if i in _b().BACKENDS] if isinstance(order, list) else []
-    return {"max": most, "auto_switch": auto, "order": [i for n, i in enumerate(order) if i not in order[:n]]}
+    out = {"max": most, "auto_switch": auto, "order": [i for n, i in enumerate(order) if i not in order[:n]]}
+    if value.get("model_order") is not None:
+        from . import model_switch
+
+        try:
+            out["model_order"] = model_switch.check(value["model_order"])
+        except ValueError:
+            if strict:
+                raise
+            out.update(model_order=[], auto_switch=False)
+    return out
 
 
 def check_connections(value, strict: bool = True) -> dict:
@@ -400,7 +410,7 @@ def status(settings: dict, id: str, model=None, project=None, file_error=None, c
     if id == "claude_api" and id != default and not settings["claude_api"].get("consent"):
         return done("consent", NO_CLAUDE_CONSENT)
     state = back.status_of(settings, choice)
-    return done(classify(settings, id, state), state["reason"])
+    return {**done(classify(settings, id, state), state["reason"]), "proof": state.get("proof")}
 
 
 # --- resolve ----------------------------------------------------------------------------------
@@ -608,6 +618,9 @@ def forget_state() -> None:
     with _state_lock:
         _state = None
     _backoff.clear()
+    from . import model_switch
+
+    model_switch.clear()
 
 
 def state_of(id: str) -> dict:
@@ -801,4 +814,5 @@ def entry_connection(settings: dict, choice, switched_from: dict | None = None) 
         out["host"] = host
     if switched_from:
         out["switched_from"] = switched_from
+        out["requested_model"] = getattr(choice, "model", None)
     return out

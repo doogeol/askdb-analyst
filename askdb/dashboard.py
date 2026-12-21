@@ -219,17 +219,22 @@ def compute(project: Project, card: dict) -> dict | None:
     return found
 
 
-def refresh_cards(project: Project, cards: list[dict], force: bool = False) -> None:
+def refresh_cards(project: Project, cards: list[dict], force: bool = False, pause=None) -> bool:
     """Compute the given cards (their stored SQL, through `run_query`) that have nothing from the
-    warehouse of now, all of them with `force`. One failing card never stops the others."""
+    warehouse of now, all of them with `force`. One failing card never stops the others.
+    `pause()` is asked before each card: true stops here (a new warehouse is being swapped in) and the
+    answer is False, the rest of the cards are for the next call."""
     for card in cards:
         if force or cached(project, card) is None:
+            if pause is not None and pause():
+                return False
             compute(project, card)
+    return True
 
 
-def refresh(project: Project, force: bool = False) -> None:
+def refresh(project: Project, force: bool = False, pause=None) -> bool:
     """Compute the cards that have nothing from the warehouse of now (all of them with `force`)."""
-    refresh_cards(project, load_cards(project), force)
+    return refresh_cards(project, load_cards(project), force, pause)
 
 
 def view(project: Project, card: dict) -> dict:

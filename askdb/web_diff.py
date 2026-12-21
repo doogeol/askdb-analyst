@@ -209,7 +209,7 @@ def routes(ctx) -> list:
         _, project, hub = ctx.open_project(request)
         branch = ctx.string(await ctx.body(request), "branch", 200)
         async with hub.edit:  # also keeps a sync from starting: both write the clone
-            ctx.idle_for_edit(hub)
+            ctx.refuse_sync(hub, "동기화가 같은 저장소를 받고 있습니다. 끝난 뒤 다시 누르세요.")
 
             def fetch() -> dict:
                 entry = entry_of(project, request.path_params["name"])

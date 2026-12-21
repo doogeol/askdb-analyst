@@ -329,10 +329,13 @@ def test_cancelled_and_failed_sync(tmp_path, monkeypatch):
         sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
         monkeypatch.setattr(web, "sync_command", lambda root, pull: sleeper)
         assert post(c, "/api/projects/shop/sync").status_code == 202
-        for path in ("sources", "review/joins"):
-            data = {"type": "folder", "target": str(tmp_path), "left": "a.b", "right": "c.d", "status": "reviewed",
-                    "sha": "x"}
-            assert post(c, f"/api/projects/shop/{path}", data).json()["code"] == "busy"
+        more = tmp_path / "more"  # a source and a review are not stopped by a sync: the next one reads them
+        more.mkdir()
+        (more / "a.md").write_text("hi", encoding="utf-8")
+        added = post(c, "/api/projects/shop/sources", {"type": "folder", "target": str(more), "name": "more"})
+        assert (added.status_code, added.json()["applies"]) == (201, "next_sync")
+        review = {"left": "a.b", "right": "c.d", "status": "reviewed", "sha": "x"}
+        assert post(c, "/api/projects/shop/review/joins", review).json()["code"] != "busy"
         assert ask(c, new_chat(c)).json()["code"] != "busy"  # questions read the warehouse of before meanwhile
         assert post(c, "/api/projects/shop/sync/cancel").json() == {"cancelled": True}
         found = wait_idle(c)
@@ -341,9 +344,11 @@ def test_cancelled_and_failed_sync(tmp_path, monkeypatch):
         monkeypatch.undo()
 
         shutil.rmtree(tmp_path / "data")
+        shutil.rmtree(more)
         assert post(c, "/api/projects/shop/sync").status_code == 202
         assert "모든 소스" in wait_idle(c)["sync"]["error"]
         assert post(c, "/api/projects/shop/sources/shop", method="DELETE").status_code == 200
+        assert post(c, "/api/projects/shop/sources/more", method="DELETE").status_code == 200
         assert post(c, "/api/projects/shop/sync").json()["code"] == "no_sources"
 
 
@@ -740,7 +745,7 @@ def test_questions_go_on_during_a_sync_on_the_data_of_before(copied, gate, monke
         assert c.get(CHATS).json()["busy"] == "sync"
         entry = question(c, "동기화 중 질문", cid)
         assert entry["error"] is None and entry["sync_note"]["syncing"] and entry["sync_note"]["synced_at"]
-        assert post(c, "/api/projects/shop/sync").json()["code"] == "busy"  # one sync at a time
+        assert post(c, "/api/projects/shop/sync").json()["code"] == "sync"  # one sync at a time
         post(c, "/api/projects/shop/sync/cancel")
         wait_idle(c)
 

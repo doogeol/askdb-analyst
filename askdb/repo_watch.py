@@ -434,7 +434,17 @@ def quiet(ctx, hub) -> bool:
             and not hub.eval.get("running") and not hub.wiki.get("running")
             and time.monotonic() - hub.last_ask >= PUBLISH_QUIET
             and time.monotonic() >= hub.repo.get("hold_until", 0)
-            and not any(h.sync.get("auto") and h.sync["running"] for h in ctx.hubs.values()))
+            and not hub.sync.get("running") and _room(ctx))
+
+
+def _room(ctx) -> bool:
+    """One publish at a time, and none while the automatic syncs fill every slot (autosync v2 runs
+    several at once; a publish waiting for all of them to end could wait all day)."""
+    from . import sync_queue
+
+    running = [h for h in ctx.hubs.values() if h.sync.get("auto") and h.sync.get("running")]
+    return (not any(h.sync.get("kind") == "publish" for h in running)
+            and len(running) < sync_queue.cap())
 
 
 async def publish_pass(ctx, found: list) -> None:
