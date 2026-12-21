@@ -1,2 +1,2 @@
 """askdb: database-native AI data analyst."""
-__version__ = "0.8.10.6"
+__version__ = "0.8.10.7"

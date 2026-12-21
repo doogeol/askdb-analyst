@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "askdb"
-version = "0.8.10.6"
+version = "0.8.10.7"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",

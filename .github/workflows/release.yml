@@ -48,8 +48,24 @@ jobs:
             dist/askdb-*.tar.gz
           if-no-files-found: error
           compression-level: 0
+  outlook:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --only-binary libpff-python -e ".[dev,mail]"
+      - name: Check PST selection, import receipts and Outlook backfill with Windows PowerShell
+        shell: pwsh
+        run: |
+          $env:ASKDB_TEST_POWERSHELL = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          if (!(Test-Path $env:ASKDB_TEST_POWERSHELL)) { throw "Missing Windows PowerShell" }
+          python -m pytest -v --tb=short tests/test_outlook_live.py tests/test_mail_view.py tests/test_pst.py tests/test_pick.py tests/test_web_pick.py tests/test_repo_publish.py::test_selected_sync_preserves_unselected_repository_and_folder_snapshots tests/test_release_notes.py
   release:
-    needs: build  # every platform built and passed its smoke test
+    needs: [build, outlook]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
