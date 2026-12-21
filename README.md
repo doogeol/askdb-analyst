@@ -1,6 +1,6 @@
 # askdb
 
-폴더와 문서를 내 PC에서 검색하고, 한국어로 물어본 숫자를 표와 SQL로 검산하세요.
+내 PC의 자료에 한국어로 질문하세요. 답변의 숫자는 표와 SQL로 검산하고, 분석 기록과 다음 할 일은 위키와 달력에서 이어갈 수 있습니다.
 
 [![최신 릴리즈](https://img.shields.io/github/v/release/doogeol/askdb-analyst?label=release)](https://github.com/doogeol/askdb-analyst/releases/latest)
 [![시험](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml/badge.svg)](https://github.com/doogeol/askdb-analyst/actions/workflows/test.yml)
@@ -30,6 +30,16 @@
 |---|---|
 | ![두 달의 매출 차이와 계산 기준을 설명하는 답변](docs/images/demo-answer.png) | ![위키에 저장한 매출 분석 노트와 차트](docs/images/demo-saved-note.png) |
 
+## 분석에서 다음 회의까지
+
+월간 매출을 검토했다면 **달력**에서 회의 날짜를 고르고 **포스트잇 추가**를 누르세요. ‘환불을 제외한 주문 수 확인’처럼 할 일을 적으면 같은 메모가 보드에도 나타납니다. 날짜를 해제하면 보드에만 남습니다.
+
+| 달력에서 일정과 대화 시작일 확인 | 포스트잇에서 할 일과 완료 항목 정리 |
+|---|---|
+| ![프로젝트 기간과 선택한 날짜의 일정, 대화 및 위키 활동을 보여 주는 월간 달력](docs/images/demo-calendar.png) | ![날짜가 있는 메모와 없는 메모를 색상별로 정리한 포스트잇 보드](docs/images/demo-stickies.png) |
+
+일·주·월·년으로 보기를 바꾸거나 여러 프로젝트를 모아 볼 수 있습니다. 날짜별 목록에서 대화나 위키 활동을 누르면 원문이 열립니다. [달력과 포스트잇 사용법](docs/guide/일정-보드.md#달력과-포스트잇)
+
 ## 주요 기능
 
 | 작업 | 할 수 있는 일 |
@@ -37,7 +47,7 @@
 | 자료 모으기 | 로컬 폴더, GitHub 저장소, 웹사이트, 올린 파일을 동기화하고 바뀐 자료를 다시 읽습니다. |
 | 질문과 검산 | 읽기 전용 SQL로 계산합니다. 답변 본문을 수정해도 원문과 근거는 보존됩니다. |
 | 딥리서치 | 질문을 나눠 조사하고, 인용한 자료와 함께 보고서로 정리합니다. |
-| 위키 | 노트를 연결하고, 긴 글을 나눠 검토하고, 초안을 확인한 뒤 확정합니다. |
+| 위키 | 대화와 노트를 나란히 열고, 16가지 양식으로 작성한 글을 검토하고 확정합니다. |
 | 대시보드와 예약 | 답변의 표와 차트를 고정하고, 반복하는 작업의 실행 시각과 결과를 확인합니다. |
 | 공유 | 대화, 노트, 대시보드를 파일로 내보내거나 [공유 링크 화면](docs/images/demo-link.png)에서 만료 시간과 접근 조건을 정합니다. |
 
@@ -57,7 +67,7 @@
 
 원본은 읽기 전용으로 다룹니다. 자료 색인과 대화는 이 PC에 저장됩니다. 질문할 때 선택한 AI 연결로 질문, 관련 문서 일부, 조회 결과가 전송될 수 있습니다. 외부 도구나 플러그인을 사용한다면 해당 도구가 받는 정보도 확인하세요.
 
-공유 전에 포함할 자료를 검토하세요. 이미 내려받은 파일은 링크를 꺼도 회수되지 않습니다. 활동 통계는 기본 400일 동안 로컬에 보관하며, 설정에서 기록을 끄거나 지울 수 있습니다. [보안과 개인정보 안내](docs/guide/보안과-개인정보.md)
+공유 전에 포함할 자료를 검토하세요. 이미 내려받은 파일은 링크를 꺼도 회수되지 않습니다. 직접 입력한 일정과 포스트잇은 해당 프로젝트의 로컬 백업에 포함되고 공유본에서는 제외됩니다. 활동 통계는 기본 400일 동안 로컬에 보관하며, 설정에서 기록을 끄거나 지울 수 있습니다. [보안과 개인정보 안내](docs/guide/보안과-개인정보.md)
 
 ## 문서와 릴리즈
 
@@ -71,4 +81,4 @@
 
 ## English summary
 
-askdb runs on your PC. Ask questions about local files, inspect the read-only SQL and sources behind an answer, and save the results to a wiki or dashboard. Your chosen AI connection may receive questions, relevant excerpts and query results. [Download the latest release](https://github.com/doogeol/askdb-analyst/releases/latest).
+askdb runs on your PC. Ask questions about local files, inspect the read-only SQL and sources behind an answer, and save the results to a wiki or dashboard. Track deadlines, dated notes and conversation history in a project calendar. Your chosen AI connection may receive questions, relevant excerpts and query results. [Download the latest release](https://github.com/doogeol/askdb-analyst/releases/latest).
