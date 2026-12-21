@@ -2,7 +2,7 @@
 // 설정 card and the dialog that points askdb at another folder. A path is only ever in a request body,
 // never in a URL. Everything from the server reaches the page as text.
 import { h, icon, fill, btn, busy, callout, copyButton, openDialog, skeleton, bytes, num, toast } from "./ui.js";
-import { cleanTyped, displayText, pickButtons, pickPath, revealButton } from "./picker.js";
+import { cleanTyped, displayText, pickButtons, revealButton } from "./picker.js";
 
 const STATUS = "/api/status";
 const DATA = "/api/data";
@@ -132,40 +132,24 @@ export function folderField({ value = "", readonly = false, purpose = "use", lab
   const alerts = h("div", { class: "dl-problems", role: "alert" });
   const again = btn("확인", () => check(true), { kind: "small", attrs: { "data-key": `${id}-check` } });
   const panel = h("div", { class: "dl-panel", hidden: true });
-  // 폴더 선택… opens the computer's own selection window (picker.js); askdb's browser under the field (폴더 찾기…)
-  // only where that window cannot open, and then its button stays to open it again.
-  let why = "";
-  const choose = readonly ? null : btn("폴더 선택…", () => native(), { kind: "small", glyph: "folder-open", attrs: { "data-key": `${id}-pick` } });
-  const find = readonly ? null : btn("폴더 찾기…", () => browse(), { kind: "small quiet", attrs: { "data-key": `${id}-find`, "aria-expanded": "false", hidden: true } });
+  const choose = readonly ? null : btn("폴더 선택…", () => browse(), { kind: "small", glyph: "folder-open",
+    attrs: { "data-key": `${id}-pick`, "aria-expanded": "false" } });
   const node = h("div", { class: "dl-field" },
-    h("div", { class: "field" }, h("label", { for: id }, label), h("div", { class: "dl-inline" }, input, again, choose, find)),
+    h("div", { class: "field" }, h("label", { for: id }, label), h("div", { class: "dl-inline" }, input, again, choose)),
     panel, status, alerts);
-
-  async function native() {
-    const got = await pickPath({ kind: "folder", title: label, initial: text(), anchor: choose, onFallback: (line) => {
-      why = line;
-      find.hidden = false;
-      if (panel.hidden) browse();
-      return null;
-    } });
-    if (!got?.length) return;
-    input.value = got[0];
-    input.dispatchEvent(new Event("input"));  // what was checked no longer holds
-    check(true);
-  }
 
   // 폴더 찾기…: the browser opens under the field (one dialog at a time exists, so it is not a dialog of its own).
   function closeBrowser() {
     fill(panel);
     panel.hidden = true;
-    find.setAttribute("aria-expanded", "false");
-    find.focus({ preventScroll: true });
+    choose.setAttribute("aria-expanded", "false");
+    choose.focus({ preventScroll: true });
   }
   function browse() {
     if (!panel.hidden) return closeBrowser();
     panel.hidden = false;
-    find.setAttribute("aria-expanded", "true");
-    fill(panel, why && h("p", { class: "help" }, why), folderBrowser({ start: text(), close: closeBrowser, pick: (path) => {
+    choose.setAttribute("aria-expanded", "true");
+    fill(panel, folderBrowser({ start: text(), close: closeBrowser, pick: (path) => {
       input.value = displayText(path);
       input.dispatchEvent(new Event("input"));  // what was checked no longer holds
       closeBrowser();

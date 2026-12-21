@@ -19,7 +19,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from . import osdep
+from . import osdep, projname
 
 MARKER = ".askdb-workspace.json"
 TOMBSTONE = ".askdb-moved.json"
@@ -27,7 +27,7 @@ INCOMING = ".askdb-incoming.json"
 LOCK = ".askdb.lock"
 PROBE_PREFIX = ".askdb-probe-"
 JUNK = {".DS_Store", "desktop.ini", "Thumbs.db", LOCK}  # a folder holding only these is empty
-PROJECT = re.compile(r"[A-Za-z0-9가-힣_-]{1,64}")  # the same rule as web.PROJECT_ID (which imports this module)
+PROJECT = projname.ID  # a project's folder name (id); its display name is free (projname.py)
 ID = re.compile(r"[0-9a-f]{32}")
 PURPOSES = ("use", "move", "backup", "export", "scan")
 MB, GIB = 1 << 20, 1 << 30

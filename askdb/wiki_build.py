@@ -24,12 +24,14 @@ from pathlib import Path
 
 import duckdb
 
-from . import app_usage, apps, backends, koguard, model, wiki
+from . import app_usage, apps, backends, koguard, model, document_language, wiki
 from .config import Project
 from .db import LOCKED
 
 PROMPT_VERSION = "1"
-EXTENSIONS = (".md", ".txt", ".rst", ".adoc", ".html", ".docx", ".pptx", ".pdf", ".hwp", ".hwpx")
+EXTENSIONS = (".md", ".txt", ".rst", ".adoc", ".html", ".docx", ".pptx", ".pdf", ".hwp", ".hwpx",
+              # the pages of a repository's wiki (gitwiki.py)
+              ".markdown", ".asciidoc", ".org", ".textile", ".mediawiki", ".wiki", ".creole")
 PART_CHARS, MAX_PARTS, MAX_PROMPT, MAX_TITLES = 4000, 20, 12_000, 150
 RETRY_WAIT, FAILURES = 20, 3
 GAVE_UP = "모델이 응답하지 않아 멈췄습니다. 지금까지 만든 것은 저장했습니다."
@@ -302,7 +304,7 @@ def extract_prompt(part: dict, titles: list[str]) -> str:
     titles = sorted(titles, key=lambda title: not pairs(title))[:MAX_TITLES]
     values = {"where": f"{part['source']}/{part['path']}", "a": part["start"], "b": part["end"],
               "fence": secrets.token_hex(6), "text": part["text"], "titles": ""}
-    room = MAX_PROMPT - len(EXTRACT.format(**values)) - len(TOOL_LINE)
+    room = MAX_PROMPT - len(EXTRACT.format(**values)) - len(TOOL_LINE) - len(koguard.LANGUAGE_NOTE) - 2
     while titles and len(", ".join(titles)) > room:
         titles = titles[:len(titles) // 2]
     return EXTRACT.format(**{**values, "titles": ", ".join(titles) or "(없음)"}) + TOOL_LINE
@@ -344,6 +346,7 @@ def page_spec(spec: dict, written: dict | None, tentative: bool) -> dict:
         body = wiki.clean(written.get("body"))
     else:
         body = "\n\n".join(f"{' '.join(wiki.clean(n['text']).split())} [{i}]" for i, n in enumerate(notes, 1))
+    body = document_language.Guard(evidence=(spec["title"], *(n["quote"] for n in notes))).marked(body)
     evidence = "\n".join(
         f"{i}. {n['source']}/{n['path']} {lines_of(n)}행"
         + (f': "{wiki.clean(n["quote"])}"' if n["quote"] else " (근거 문장 미확인)")
@@ -420,6 +423,7 @@ class Calls:
 
     async def call(self, prompt: str) -> str | None:
         """The reply, or None when the item failed (once retried)."""
+        prompt = document_language.told(prompt)
         if len(prompt) > MAX_PROMPT:
             return None
         why = ""
@@ -460,7 +464,14 @@ async def read_parts(project, calls: Calls, needed: list[dict], result: dict, ti
             continue
         asked = extract_prompt(part, titles)
         reply = await calls.call(asked)
-        notes = None if reply is None else parse_notes(koguard.guard_text(reply, evidence=(asked,))[0])
+        notes = None if reply is None else parse_notes(reply)
+        if notes:
+            # A quote has to match the source exactly for cite() to recover the right lines.
+            language = document_language.Guard(evidence=(asked,))
+            notes["summary"] = language.marked(notes["summary"])
+            for item in notes["items"]:
+                item["text"] = language.clean(item["text"])
+                item["name"] = language.clean(item["name"])
         if notes is None or not (notes["summary"] or notes["items"]):
             counts["failed"] += 1
             continue
@@ -489,7 +500,8 @@ async def write_bodies(project, calls: Calls, specs: list[dict], chosen: set, em
         if reply is None:  # not cached: asked again next time; listed meanwhile
             calls.failed.add(page_key(spec))
             continue
-        body = accepted(reply, count)
+        language = document_language.Guard(evidence=(spec["title"],))
+        body = language.marked(accepted(reply, count))
         if body:
             emit({"stage": "check", "done": number, "total": len(todo), "item": spec["title"]})
             verdict = await calls.call(VERIFY.format(**values, body=body) + TOOL_LINE)

@@ -277,3 +277,80 @@ def test_adding_a_source_files_it_and_removing_it_forgets(project, tmp_path):
         assert categories.load(project).sources == {"more": top}
         assert send(c, "DELETE", "/sources/more", {}).status_code == 200
         assert categories.load(project).sources == {}
+
+
+def every_kind(root):
+    """A project with a source of every kind: documents, a git working copy, a GitHub repository, two websites (one
+    hand-written without max_pages), an Outlook data file and a bundle of uploads."""
+    import subprocess
+
+    docs, code, mail = root / "docs", root / "code", root / "mail"
+    for folder in (docs, code, mail):
+        folder.mkdir(parents=True)
+    (docs / "규정.md").write_text("# 규정\n", encoding="utf-8")
+    (code / "main.py").write_text("print(1)\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(code)], check=True)
+    (mail / "box.pst").write_bytes(b"!BDN" + b"\0" * 600)
+    p = Project(root / "shop")
+    p.init()
+    p.save({"sources": [
+        {"name": "docs", "type": "folder", "path": str(docs)},
+        {"name": "code", "type": "folder", "path": str(code)},
+        {"name": "repo", "type": "github", "url": "https://github.com/example/repo.git", "dir": "example__repo"},
+        {"name": "site", "type": "site", "url": "https://docs.example.com/", "dir": "docs_example_com_1a2b3c4d",
+         "network": "public", "max_pages": 20},
+        {"name": "bare_site", "type": "site", "url": "https://wiki.example.com/", "dir": "wiki_example_com_1a2b3c4e",
+         "network": "private"},
+        {"name": "mail", "type": "folder", "path": str(mail), "file": "box.pst"},
+        {"name": "uploads", "type": "files", "dir": "uploads"},
+    ]})
+    return p
+
+
+def numbers_missing(value, where="") -> list[str]:
+    """Paths of the null counts in a reply (a count the client would format)."""
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("count", "max_pages", "files", "bytes") and not isinstance(item, int):
+                found.append(f"{where}.{key}")
+            found += numbers_missing(item, f"{where}.{key}")
+    elif isinstance(value, list):
+        for n, item in enumerate(value):
+            found += numbers_missing(item, f"{where}[{n}]")
+    return found
+
+
+def test_categories_with_every_kind_of_source_have_every_number(tmp_path):
+    project = every_kind(tmp_path)
+    with client(tmp_path) as c:
+        shown = c.get(API).json()["sources"]
+        # a website entry written by hand without max_pages: the crawl uses 50, and so does what is shown
+        assert {s["name"]: s.get("max_pages") for s in shown if s["type"] == "site"} == {"site": 20, "bare_site": 50}
+        assert [s for s in shown if s["type"] == "files"][0]["files"] == 0
+        assert numbers_missing(shown) == []
+        sha, ids = "", {}
+        for name in ("git저장소", "Git 저장소 2", "웹사이트", "문서 (규정·보고서)", "a" * 30, "회의 메일"):
+            made = send(c, "POST", "/categories", {"name": name, "parent": None, "sha": sha})
+            assert made.status_code == 201, made.text
+            node, sha = made.json()["category"], made.json()["sha"]
+            assert node["count"] == 0 and node["path"] == name  # an empty category is shown with 0 sources
+            ids[name] = node["id"]
+        failed(send(c, "POST", "/categories", {"name": "git/저장소", "parent": None, "sha": sha}), 400, "bad_name")
+        failed(send(c, "POST", "/categories", {"name": "a" * 31, "parent": None, "sha": sha}), 400, "bad_name")
+        failed(send(c, "POST", "/categories", {"name": "GIT저장소", "parent": None, "sha": sha}), 409, "exists")
+        failed(send(c, "POST", "/categories", {"name": "  ", "parent": None, "sha": sha}), 400, "bad_request")
+        for name, cid in (("code", "git저장소"), ("repo", "git저장소"), ("site", "웹사이트"), ("bare_site", "웹사이트"),
+                          ("mail", "회의 메일"), ("docs", "문서 (규정·보고서)")):
+            sha = send(c, "PUT", f"/sources/{name}/category", {"category": ids[cid], "sha": sha}).json()["sha"]
+        listed = c.get(f"{API}/categories").json()
+        assert numbers_missing(listed) == []
+        assert {n["name"]: n["count"] for n in listed["categories"]} == {
+            "git저장소": 2, "Git 저장소 2": 0, "웹사이트": 2, "문서 (규정·보고서)": 1, "a" * 30: 0, "회의 메일": 1}
+        renamed = send(c, "PATCH", f"/categories/{ids['git저장소']}", {"name": "Git 저장소", "sha": sha}).json()
+        assert renamed["category"]["count"] == 2 and renamed["category"]["name"] == "Git 저장소"
+        sha = renamed["sha"]
+        sha = send(c, "DELETE", f"/categories/{ids['웹사이트']}", {"sha": sha}).json()["sha"]
+        listed = c.get(f"{API}/categories").json()
+        assert "site" not in listed["sources"] and numbers_missing(listed) == []
+        assert numbers_missing(c.get(API).json()["sources"]) == []

@@ -183,6 +183,37 @@ def test_the_routes_bulk_restore_and_the_proposal(wiki_project, model, monkeypat
         monkeypatch.setattr(backends, "current", lambda: ({}, CHOICE, {"ready": False, "reason": "준비 안 됨"}))
         assert post(c, CHATS + "/organize").json()["code"] == "ai_not_ready"
         gone = post(c, CHATS + "/bulk-delete", {"ids": [ids[2]]}).json()
-        assert gone["removed"] == [ids[2]]
+        assert gone["removed"] == [ids[2]] and gone["failed"] == []
+        again = post(c, CHATS + "/bulk-delete", {"ids": ["c0000000000"]}).json()
+        assert again["removed"] == [] and again["failed"][0]["code"] == "not_found"
         assert post(c, CHATS + "/restore", {"ids": gone["removed"]}).json()["restored"] == [ids[2]]
         assert post(c, CHATS + "/restore", {"ids": gone["removed"]}).json()["code"] == "not_found"  # no longer in the trash
+
+
+def test_delete_each_reports_per_item_and_one_failing_never_stops_the_rest(store):
+    f = store.create("folder", None)["id"]
+    a, b = make(store, 2, f)
+    c, d, e = make(store, 3)
+    removed, failed = store.delete_each([f, a, c, "c0000000000", d, e], {d})
+    assert sorted(removed) == sorted([f, a, b, c, e])  # a sits in the chosen folder: taken along, not twice
+    assert [(x["id"], x["code"]) for x in failed] == [("c0000000000", "not_found"), (d, "busy")]
+    assert failed[1]["error"] == "답변 중인 대화는 삭제할 수 없습니다." and list(parents(store)) == [d]
+    # a folder that holds a busy chat fails only itself
+    g = store.create("folder", None)["id"]
+    h = make(store, 1, g)[0]
+    removed, failed = store.delete_each([g, d], {h})
+    assert removed == [d] and [(x["id"], x["code"]) for x in failed] == [(g, "busy")]
+    assert g in parents(store) and h in parents(store)
+    assert store.restore(sorted([f, a, b, c, e])) and set(parents(store)) >= {f, a, b, c, e}
+    refused(400, "bad_request", store.delete_each, [], set())
+
+
+def test_delete_each_takes_five_hundred_and_restore_takes_them_back(store):
+    f = store.create("folder", None)["id"]
+    inside = make(store, 30, f)
+    ids = make(store, 469)
+    removed, failed = store.delete_each([f, *inside, *ids], set())
+    assert failed == [] and len(removed) == 500
+    assert store.tree()[1] == []
+    assert len(store.restore(removed)) == 500
+    refused(400, "bad_request", store.delete_each, [f"c{i:010d}" for i in range(501)], set())

@@ -1073,7 +1073,9 @@ def crawl(source: dict, target: Path, progress=None, report=None) -> None:
         raise RuntimeError(f"캐시 폴더 이름이 올바르지 않습니다: {target.name}")
     try:
         url = normalize(str(source["url"]))
-        max_pages = min(max(int(source.get("max_pages") or 50), 1), 500)
+        from .sources import pages_of  # sources -> website at import time: not at the top
+
+        max_pages = pages_of(source)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from None
     new, old = target.with_name(target.name + ".new"), target.with_name(target.name + ".old")

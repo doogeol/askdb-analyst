@@ -6,7 +6,6 @@ from __future__ import annotations
 import threading
 import time
 import traceback
-import unicodedata
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -472,29 +471,8 @@ class Shell:
             self.retry(conn)
         elif name == "launcher":
             self.show_launcher()
-        elif name == "pick":
-            return self.pick(conn, window, args[0] if args else None)
         else:
             raise ValueError(f"unknown: {name}")
-
-    def pick(self, conn: Conn, window, given) -> dict:
-        """The system's file or folder dialog over this window. Only for this PC's askdb: a server's
-        page names paths of the server, which a dialog here cannot show."""
-        if conn.host:
-            raise ValueError("다른 PC의 askdb 에서는 이 PC의 선택 창을 쓸 수 없습니다.")
-        given = given if isinstance(given, dict) else {}
-        kind = given.get("kind")
-        if kind not in ("folder", "file", "files", "save"):
-            raise ValueError("kind 는 folder, file, files, save 중 하나입니다.")
-        title, initial = given.get("title"), given.get("initial")
-        filters = given.get("filters") if isinstance(given.get("filters"), list) else []
-        name = given.get("name")
-        found = window.pick(kind, str(title)[:100] if isinstance(title, str) else "",
-                            str(initial)[:1000] if isinstance(initial, str) else "", filters[:10],
-                            str(name)[:255] if isinstance(name, str) else "")
-        if not found:
-            return {"status": "cancelled"}
-        return {"status": "picked", "paths": [unicodedata.normalize("NFC", str(path)) for path in found]}
 
     def open_url(self, conn: Conn, url: str, features: str = "") -> None:
         """A page's `window.open`: askdb's own addresses in a window, others in the browser."""

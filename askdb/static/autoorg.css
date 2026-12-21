@@ -66,3 +66,63 @@
 .ao-minline{display:flex;align-items:center;gap:var(--sp-2)}
 @media (max-width:640px){.ao-cols{grid-template-columns:minmax(0,1fr)}}
 @media (forced-colors:active){.ao-line,.ao-group,.ao-batch{border:1px solid CanvasText}}
+/* 폴더 구조 다시 짜기 (orgtree.js) */
+dialog#dlg.wide.ot-dialog{width:min(1100px,calc(100% - 32px))}
+.ot{gap:var(--sp-3)}
+.ot.ot-busy .ot-cols{opacity:.55;transition:opacity var(--t-1) var(--ease)}
+.ot-bar{display:flex;flex-direction:column;gap:var(--sp-2)}
+.ot-sum{margin:0;font:var(--f-ui);font-weight:var(--w-med);font-variant-numeric:tabular-nums}
+.ot-sliders{display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-6)}
+.ot-slider{position:relative;display:flex;align-items:center;gap:var(--sp-2);padding-bottom:var(--sp-4);font:var(--f-meta);color:var(--ink2)}
+.ot-slider input[type=range]{width:160px;accent-color:var(--accent-fill)}
+.ot-out{min-width:3em;color:var(--ink);font-variant-numeric:tabular-nums}
+.ot-ends{position:absolute;left:calc(2.5em + var(--sp-2));bottom:0;display:flex;justify-content:space-between;width:160px;font:var(--f-cap)}
+.ot-modelrow{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3)}
+.ot-model,.ot-wait{margin:0}
+.ot-wait[hidden]{display:none}
+.ot-notes:empty{display:none}
+.ot-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:var(--sp-4);align-items:start}
+.ot-col{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0;padding:var(--sp-2);border:1px solid var(--line);border-radius:var(--r-2)}
+.ot-colhead{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm)}
+.ot-colhead h3{flex:1;margin:0;font:var(--f-title)}
+.ot-scroll{max-height:min(58vh,560px);overflow:auto;scrollbar-gutter:stable}
+.ot-tree{display:flex;flex-direction:column}
+.ot-row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);min-height:var(--row);padding:2px var(--sp-1);border-radius:var(--r-1);font:var(--f-ui)}
+.ot-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.ot-folder{cursor:default}
+.ot-folder:hover{background:var(--bg-subtle)}
+.ot-row input[type=checkbox]{width:16px;height:16px;margin:0;flex:none;accent-color:var(--accent-fill)}
+.ot-gap{display:inline-block;flex:none;width:16px}
+.ot-chev{flex:none;width:var(--ctl-sm);min-height:var(--ctl-sm)}
+.ot-chev .icon{transition:transform var(--t-1) var(--ease)}
+.ot-chev.open .icon{transform:rotate(90deg)}
+.ot-ico{flex:none;width:16px;height:16px;color:var(--ink3)}
+.ot-name,.ot-title{flex:1;min-width:0;overflow-wrap:anywhere}
+.ot-folder .ot-name{font-weight:var(--w-med)}
+.ot-count{flex:none;color:var(--ink2);font:var(--f-meta);font-variant-numeric:tabular-nums}
+.ot-more{flex:none}
+.ot-reason{flex:1 0 100%;padding-inline-start:calc(16px + var(--sp-2));overflow-wrap:anywhere}
+.ot-item .ot-title{font:var(--f-meta)}
+.ot-off{opacity:.55}
+.ot-off .ot-name{text-decoration:line-through}
+.ot-rename{display:flex;flex-direction:column;flex:1;min-width:0}
+.ot-rename .input{min-height:var(--ctl-sm)}
+.ot-merge{display:flex;flex-direction:column;gap:var(--sp-2);margin:var(--sp-1) 0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle)}
+.ot-merge p{margin:0}
+.ot-picks{display:flex;flex-direction:column}
+.ot-mergebar{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+.ot-rest{padding-block:0;margin:0}
+.ot-none{margin:var(--sp-2)}
+.ot-keys{margin:var(--sp-1) 0 0}
+.ot-d1{padding-inline-start:var(--sp-1)}
+.ot-d2{padding-inline-start:calc(var(--sp-1) + 20px)}
+.ot-d3{padding-inline-start:calc(var(--sp-1) + 40px)}
+.ot-d4{padding-inline-start:calc(var(--sp-1) + 60px)}
+.ot-d5{padding-inline-start:calc(var(--sp-1) + 80px)}
+@media (max-width:760px){
+  .ot-cols{grid-template-columns:minmax(0,1fr)}
+  .ot-scroll{max-height:none}
+  .ot-slider{flex-wrap:wrap}
+}
+@media (prefers-reduced-motion:reduce){.ot-chev .icon,.ot.ot-busy .ot-cols{transition:none}}
+@media (forced-colors:active){.ot-col,.ot-merge{border:1px solid CanvasText}.ot-row:focus-visible{outline:2px solid Highlight}}

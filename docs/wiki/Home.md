@@ -2,7 +2,7 @@
 
 > 요약: askdb가 무엇인지, 내 역할에 맞는 페이지를 어떤 순서로 읽으면 되는지 안내합니다. 처음이면 [시작하기](시작하기)부터 보세요.
 
-마지막 확인 버전: 0.8.10.7
+마지막 확인 버전: 0.8.11
 
 ## askdb는
 
@@ -65,6 +65,6 @@ Only the question, related passages and query results leave the PC, and only to 
 
 - Start here: [시작하기 (getting started)](시작하기), then [질문 잘하는 법 (asking well)](질문-잘하는-법).
 - Data handling and what is sent where: [보안과 개인정보 (security and privacy)](보안과-개인정보).
-- Download: [latest release](https://github.com/doogeol/askdb-analyst/releases/latest). License: Apache-2.0.
+- Download: [latest release](https://github.com/doogeol/askdb-analyst/releases/latest). License: MITNC-1.0.
 - Verified on a real work PC: only version 0.6.0 connecting and answering once (2026-12-11). Everything newer was tested on a macOS development PC, in CI, and with synthetic data.
 - The wiki is written in Korean; page names are Korean.

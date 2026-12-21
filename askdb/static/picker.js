@@ -1,26 +1,12 @@
-// 무조건 다이얼로그: a folder or file is chosen in the computer's own selection window (Explorer / Finder /
-// the desktop's), not typed. pickPath opens it at once; the desktop app's window asks its shell, a browser asks
-// the server (POST /api/pick, which waits until the window is closed). Where no window can open (a server
-// without a desktop, a remote server) the person chooses in askdb's own browser instead and is told why in one
-// line: it never fails silently. Typing a path stays possible: the field is an ordinary text box.
-// A path is only ever in a request body; everything from the server reaches the page as text.
-import { h, icon, fill, btn, callout, copyText, toast, currentApp, num } from "./ui.js";
+// File system paths always belong to the askdb server. Only its in-page browser lists them.
+import { h, icon, fill, btn, copyText, toast, currentApp, num } from "./ui.js";
 import { displayPath, guessKind, middleEllipsis } from "./paths.js";
 import { bytes } from "./upload.js";
 
-const PICK = "/api/pick";
-const PICK_CANCEL = "/api/pick/cancel";
 const PICK_CHECK = "/api/pick/check";
 const PICK_LIST = "/api/pick/list";
 const PICK_REVEAL = "/api/pick/reveal";
 
-export const WAITING = "선택 창이 열려 있습니다 (다른 창 뒤에 있으면 작업 표시줄을 확인하세요)";
-const ALREADY = "다른 곳에서 연 선택 창이 아직 열려 있습니다. 그 창을 닫거나 [다시 띄우기]를 누르세요.";
-const WHY = {
-  no_dialog: "이 PC에서 선택 창을 열 수 없어 askdb 안에서 고릅니다.",
-  remote: "askdb 서버가 다른 컴퓨터에 있어 선택 창 대신 askdb 안에서 서버의 폴더를 고릅니다.",
-  failed: "선택 창을 열지 못해 askdb 안에서 고릅니다.",
-};
 const DUPLICATE = "이미 추가된 폴더입니다";
 const UNREACHABLE = "서버에 연결하지 못했습니다.";
 export const OUTLOOK = [{ name: "Outlook 데이터 파일", patterns: ["*.pst", "*.ost"] }];
@@ -54,6 +40,7 @@ const joined = (base, name) => {
 // One request: the fixed addresses above are the only ones, the body carries any path.
 async function request(url, method = "GET", body) {
   const options = { method };
+  if (url === PICK_LIST && AbortSignal.timeout) options.signal = AbortSignal.timeout(8000);
   if (method !== "GET") {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(body || {});
@@ -68,105 +55,6 @@ async function request(url, method = "GET", body) {
   if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status: response.status, code: data.code, data });
   return data;
 }
-
-// --- pickPath -------------------------------------------------------------------------------------
-
-let active = null;  // the one selection that is waiting
-
-// While the window is open: what is happening, 다시 띄우기 (close it and open it again, with the same options) and
-// 취소. Placed under the field of `anchor` (inside an open dialog, where the page behind cannot be pressed).
-function waitingPanel(run, anchor) {
-  run.note = h("p", { class: "help pick-wait-note" });
-  const panel = h("div", { class: "pick-wait", role: "status" },
-    h("p", { class: "pick-wait-text" }, h("span", { class: "spin", "aria-hidden": "true" }), h("span", null, WAITING)),
-    run.note,
-    h("div", { class: "row" },
-      btn("다시 띄우기", () => run.wake("again"), { kind: "small", attrs: { "data-key": "pick-again" } }),
-      btn("취소", () => run.wake("stop"), { kind: "small quiet", attrs: { "data-key": "pick-cancel" } })));
-  const host = anchor?.isConnected ? anchor.closest(".pick-field, .dl-field, .field, td") || anchor.parentElement : null;
-  if (host) host.append(panel);
-  else {
-    panel.classList.add("pick-wait-float");
-    (document.querySelector("dialog[open]") || document.body).append(panel);
-  }
-  return panel;
-}
-
-// What the server or the shell answered, as the paths to put in a field (the server's display form first).
-const chosen = (got) => {
-  const list = (got.display?.length ? got.display : got.paths) || [];
-  return list.length ? list.map((path) => displayText(path)) : null;
-};
-
-// Opens the selection window at once and resolves with the chosen paths, or null (cancelled).
-// kind: "folder" | "file" | "files" | "save"; filters: [{name, patterns: ["*.pst"]}]; initial: where it opens;
-// anchor: the button pressed (the waiting note goes under its field); onFallback(line): replaces askdb's own
-// browser where no window can open (data.js shows its folder browser under the field) and resolves like pickPath.
-export async function pickPath({ kind = "folder", title = "", filters = null, initial = "", name = "", anchor = null, onFallback = null } = {}) {
-  if (active) {  // a second press while one is open: the note of the first is shown again
-    active.panel?.querySelector("button")?.focus();
-    return null;
-  }
-  const run = { panel: null, note: null };
-  run.arm = () => { run.word = new Promise((done) => { run.wake = done; }); };
-  run.arm();
-  active = run;
-  const options = { kind, title, filters, initial: initial || "", name, anchor, onFallback };
-  try {
-    run.panel = waitingPanel(run, anchor);
-    return await attempt(options, run);
-  } finally {
-    run.panel?.remove();
-    active = null;
-  }
-}
-
-async function attempt(options, run) {
-  const { kind, title, filters, initial, name } = options;
-  // The desktop app's window: its shell opens the window over itself. A shell that is old or refuses (a
-  // connection over SSH, where the folders are on the other computer) rejects, and the server is asked instead.
-  const shell = window.__askdb;
-  if (typeof shell?.call === "function" && !isRemote()) {
-    const asked = Promise.resolve().then(() => shell.call("pick", { kind, title, initial, filters }))
-      .then((got) => ({ got }), () => ({ refused: true }));
-    const first = await Promise.race([asked, run.word.then((word) => ({ word }))]);
-    if (first.word === "stop") return null;  // the shell's window cannot be closed from here; its answer is dropped
-    if (first.word) run.arm();  // 다시 띄우기: the server's window below
-    else if (first.got?.status === "picked") return chosen(first.got);
-    else if (first.got?.status === "cancelled") return null;
-  }
-  const body = { kind, title: title || undefined, filters: filters || undefined, initial: initial || undefined, name: name || undefined };
-  for (;;) {
-    fill(run.note);
-    const asked = request(PICK, "POST", body).then((got) => ({ got }), (error) => ({ error }));
-    let first = await Promise.race([asked, run.word.then((word) => ({ word }))]);
-    if (first.error?.code === "busy") {  // one is open already (another tab, or one left behind other windows)
-      fill(run.note, ALREADY);
-      first = { word: await run.word };
-    }
-    if (first.word) {
-      await request(PICK_CANCEL, "POST", {}).catch(() => null);
-      await asked;  // the server answers "cancelled" for the window it closed
-      run.arm();
-      if (first.word === "stop") return null;
-      continue;  // 다시 띄우기
-    }
-    if (first.error) return fallback(options, run, `${WHY.failed} (${first.error.message})`);
-    const got = first.got;
-    if (got.status === "picked") return chosen(got);
-    if (got.status === "fallback") return fallback(options, run, WHY[got.reason] || WHY.failed);
-    return null;  // cancelled
-  }
-}
-
-function fallback(options, run, line) {
-  run.panel?.remove();
-  run.panel = null;
-  if (options.onFallback) return options.onFallback(line);
-  return browseDialog({ ...options, line });
-}
-
-// --- askdb's own browser (only where no selection window can open) ---------------------------------
 
 function crumbsOf(path) {
   const windows = path.includes("\\") && !path.startsWith("/");
@@ -189,7 +77,7 @@ function crumbsOf(path) {
 }
 
 // The same app dialog works on a desktop or through a connection to another askdb server.
-export function browseDialog({ kind = "folder", title = "", filters = null, initial = "", name = "", line = "" } = {}) {
+export function browseDialog({ kind = "folder", title = "", filters = null, initial = "", name = "" } = {}) {
   const id = "pk-" + (++seq);
   const start = initial || lastFolder.get(kind) || null;
   const wantFiles = kind === "file" || kind === "files";
@@ -470,7 +358,6 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
       h("header", { class: "pick-dlg-head" },
         h("h2", { id: id + "-title" }, title || (wantFiles ? "파일 선택" : kind === "save" ? "저장할 위치" : "폴더 선택")),
         btn(null, () => finish(null), { kind: "quiet iconbtn", glyph: "x", attrs: { "aria-label": "닫기" } })),
-      line && h("div", { class: "pick-fallback" }, callout("info", h("p", null, line))),
       toolbar,
       h("div", { class: "pick-location-bar" }, crumbs,
         h("label", { class: "pick-hidden" }, hidden, h("span", null, "숨김 항목"))),
@@ -502,16 +389,15 @@ const PICK_LABEL = { folder: "폴더 선택…", file: "파일 선택…", files
 // The 선택… buttons for a path box: "either" gives both. `onPick(path)` gets the first chosen path (display form);
 // `initial()` names where the window opens. Each button's data-key is `${key}-pick` (`${key}-pick-file` for the
 // second of "either").
-export function pickButtons({ kind = "folder", key, title = "", filters = null, initial = () => "", onPick = () => {}, inApp = false } = {}) {
+export function pickButtons({ kind = "folder", key, title = "", filters = null, initial = () => "", onPick = () => {} } = {}) {
   const kinds = kind === "either" ? ["folder", "file"] : [kind];
   return kinds.map((each, index) => {
     const button = btn(PICK_LABEL[each], async () => {
       const path = initial();
       const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-      const start = inApp && slash >= 0 && /\.(pst|ost)$/i.test(path) ? path.slice(0, slash + 1) : path;
-      const options = { kind: each, title: inApp ? PICK_LABEL[each].slice(0, -1) : title,
-        filters: each === "folder" ? null : filters, initial: start, anchor: button };
-      const got = await (inApp ? browseDialog(options) : pickPath(options));
+      const start = slash >= 0 && (kind === "file" || /\.(pst|ost)$/i.test(path)) ? path.slice(0, slash + 1) : path;
+      const got = await browseDialog({ kind: each, title: kind === "either" ? PICK_LABEL[each].slice(0, -1) : title,
+        filters: each === "folder" ? null : filters, initial: start });
       if (got?.length) onPick(each === "files" ? got : got[0], got);
     }, { kind: "small", glyph: each === "folder" ? "folder-open" : "doc",
       attrs: { "data-key": index ? `${key}-pick-file` : `${key}-pick` } });
@@ -530,7 +416,7 @@ export const cleanTyped = (text) => {
 // keystroke, each check touches the disk). `input` lets a screen keep the box it already has (its id becomes
 // `key`). kind: "folder" | "file" | "either"; `purpose`, `project` go with the check; `check: false` skips it.
 export function pathField({ kind = "folder", key, label = "", value = "", input = null, help = "", placeholder = "", filters = null,
-  purpose = null, project = null, title = "", check = true, onChange = () => {}, onEnter = null, inApp = false } = {}) {
+  purpose = null, project = null, title = "", check = true, onChange = () => {}, onEnter = null } = {}) {
   seq += 1;
   const id = key || `pf-${seq}`;
   const box = input || h("input", { type: "text", value, autocomplete: "off", spellcheck: "false", placeholder: placeholder || null, "data-key": id });
@@ -546,7 +432,7 @@ export function pathField({ kind = "folder", key, label = "", value = "", input 
     box.dispatchEvent(new Event("input", { bubbles: true }));
     box.dispatchEvent(new Event("change", { bubbles: true }));
   };
-  const buttons = pickButtons({ kind, key: id, title: title || label, filters, initial: () => cleanTyped(box.value), inApp,
+  const buttons = pickButtons({ kind, key: id, title: title || label, filters, initial: () => cleanTyped(box.value),
     onPick: (path) => { set(path); verify(true); } });
 
   function paint() {

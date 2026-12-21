@@ -40,7 +40,6 @@
 .stack>.dl-intro{margin:0 0 var(--sp-3)}
 
 /* first run: the first block of the screen without a project, in a 680 column */
-.welcome:has(.dl-first){max-width:680px}
 .dl-first{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-5);border:1px solid var(--line-btn);border-radius:var(--r-3);background:var(--bg-raised)}
 .dl-first h2{font:var(--f-h3)}
 .dl-first>p{font:var(--f-ui);color:var(--ink2)}
@@ -168,24 +167,19 @@
 .pick-field{min-width:0}
 .pick-result:empty{display:none}
 .pick-result{display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-ui);overflow-wrap:anywhere}
-.pick-wait{display:flex;flex-direction:column;gap:var(--sp-2);margin-top:var(--sp-2);padding:var(--sp-3);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-subtle);font:var(--f-ui)}
-.pick-wait-text{display:flex;align-items:center;gap:var(--sp-2)}
-.pick-wait-note:empty{display:none}
-.pick-wait-float{position:fixed;right:var(--sp-4);bottom:var(--sp-7);z-index:40;max-width:min(420px,calc(100% - 32px));box-shadow:var(--e-3);background:var(--bg-raised)}
 dialog.pick-dlg{width:min(1000px,calc(100% - 40px));height:min(720px,calc(100% - 48px));max-height:none;padding:0;
   border:1px solid var(--line);border-radius:var(--r-4);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3);overflow:hidden}
 dialog.pick-dlg[open]{display:flex;flex-direction:column}
 .pick-dlg-head{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4) var(--sp-2) var(--sp-5)}
 .pick-dlg-head h2{flex:1;min-width:0;margin:0;font:var(--f-h3)}
-.pick-fallback{padding:0 var(--sp-5) var(--sp-2)}
 .pick-toolbar{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(160px,24%);align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-4)}
 .pick-arrows{display:flex;align-items:center;gap:2px}
 .pick-address,.pick-search{display:flex;align-items:center;gap:var(--sp-1);min-width:0;border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg)}
 .pick-address:focus-within,.pick-search:focus-within{border-color:var(--accent-fill);outline:1px solid var(--accent-fill)}
 .pick-address input,.pick-search input{min-width:0;width:100%;background:none;border:0;outline:0;box-shadow:none;padding:0 var(--sp-2)}
 .pick-search .icon{margin-left:var(--sp-2);color:var(--ink2)}
-.pick-location-bar{display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-2);min-width:0;border-bottom:1px solid var(--line)}
-.pick-crumbs{flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow:auto;scrollbar-width:thin;white-space:nowrap}
+.pick-location-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-2);min-width:0;border-bottom:1px solid var(--line)}
+.pick-crumbs{flex:1 1 10rem;min-width:0;display:flex;align-items:center;gap:2px;overflow:auto;scrollbar-width:thin;white-space:nowrap}
 .pick-crumbs .btn{flex:none;padding-inline:var(--sp-1)}
 .pick-crumbs .btn[aria-current]{font-weight:700}
 .pick-hidden{display:flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);white-space:nowrap;cursor:pointer}

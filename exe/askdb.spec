@@ -5,11 +5,13 @@ import importlib.metadata
 import importlib.util
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).parent
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
 def submodules(package, *skip):
@@ -58,6 +60,7 @@ datas += copy_metadata("libpff-python")
 LIBPFF = Path(importlib.util.find_spec("pypff").origin).parent / f"libpff_python-{importlib.metadata.version('libpff-python')}.dist-info"
 datas += [(str(LIBPFF / "licenses" / name), "licenses/libpff-python") for name in ("COPYING", "COPYING.LESSER")]
 datas += [(str(ROOT / "askdb" / "NOTICE-libpff.txt"), "licenses/libpff-python"), (str(ROOT / "askdb" / "NOTICE-libpff.txt"), "askdb")]
+datas += [(str(ROOT / name), "licenses/askdb") for name in ("LICENSE", "NOTICE")]
 datas += [(str(ROOT / "askdb" / "NOTICE-diagram-design.txt"), "askdb")]   # the look of the diagrams (MIT)
 datas += [(str(ROOT / "askdb" / "koguard_hanja.txt"), "askdb")]   # koguard reads it next to its module (the hanja readings)
 
@@ -84,8 +87,10 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="askdb", console=True,
 programs = [exe]
 if DESKTOP:
     programs.append(EXE(pyz, a.scripts, [], exclude_binaries=True, name="askdb-app", console=False, upx=False,
+                        icon=str(ROOT / "exe" / "askdb.ico") if sys.platform == "win32" else None,
                         manifest=str(ROOT / "exe" / "askdb-app.manifest") if sys.platform == "win32" else None))
 coll = COLLECT(*programs, a.binaries, a.datas, name="askdb", upx=False)
 if DESKTOP and sys.platform == "darwin":
-    BUNDLE(coll, name="askdb.app", bundle_identifier="com.askdb.app",
+    BUNDLE(coll, name="askdb.app", bundle_identifier="com.askdb.app", version=VERSION,
+           icon=str(ROOT / "exe" / "askdb.icns"),
            info_plist={"CFBundleExecutable": "askdb-app", "NSHighResolutionCapable": True})

@@ -23,7 +23,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, aijobs, apps, autoorg, backends, plainchat, wiki, wiki_build
+from . import agent, aijobs, apps, autoorg, backends, organizer, plainchat, wiki, wiki_build
 from .autoorg import OrganiseError
 from .autoorg_adapters import ChatsAdapter, DashboardAdapter, SourcesAdapter, WikiAdapter, dashboard_backend
 
@@ -276,6 +276,9 @@ def routes(ctx) -> list:
             node = next((n for n in hub.store.tree()[1] if n["id"] == ask.chat), None) if hub.store else None
             if node is not None and node.get("count", 0) == 0 and found is not None:
                 runtime.enqueue(project.root, "chats", [ask.chat], "first_answer")
+                # The hook runs before the answer is saved. A first pass can still see a busy chat.
+                if ask.task is not None and runtime.loop is not None and runtime.wake is not None:
+                    runtime.loop.call_soon_threadsafe(ask.task.add_done_callback, lambda _: runtime.wake.set())
         except Exception:
             traceback.print_exc()
         return {}
@@ -336,7 +339,8 @@ def routes(ctx) -> list:
                         ids += [i["id"] for g in pending.get("groups", []) for i in g.get("items", [])]
                     await run_tree(project, hub, tree, trigger=trigger, clicked=False, scope="selected", ids=ids,
                                    structure=False)
-                elif await ctx.blocking(autoorg.should_tidy, adapter, store):
+                elif (await ctx.blocking(autoorg.should_tidy, adapter, store)
+                      and not await ctx.blocking(store.proposal, tree)):  # never under a proposal being reviewed
                     await run_tree(project, hub, tree, trigger="periodic", clicked=False, scope="unfiled")
             except OrganiseError:
                 pass  # busy or stopped: the next look tries again
@@ -373,9 +377,9 @@ def routes(ctx) -> list:
 
     async def worker() -> None:
         while True:
-            runtime.wake.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(runtime.wake.wait(), POLL)
+            runtime.wake.clear()  # preserve any further wake-up arriving during tick()
             if ctx.maintenance.get("setup") or ctx.maintenance.get("moving"):
                 continue
             await tick()
@@ -405,7 +409,8 @@ def routes(ctx) -> list:
             shown = runtime.state_of(project.root, tree)
             status[tree] = {k: shown[k] for k in ("running", "done", "total", "phase", "trigger", "waiting")}
             proposal = await ctx.blocking(store.proposal, tree)
-            pending[tree] = {"id": proposal["id"], "count": proposal.get("count", 0)} if proposal else None
+            pending[tree] = {"id": proposal["id"], "count": proposal.get("count", 0),
+                             **({"guard": proposal["guard"]} if proposal.get("guard") else {})} if proposal else None
             inbox[tree] = await ctx.blocking(autoorg.unfiled_count, adapter) if adapter.available else 0
             batches = await ctx.blocking(store.batches, tree)
             last[tree] = autoorg.summary(batches[-1]) if batches else None
@@ -604,6 +609,66 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "excluded, managed 는 true 또는 false 입니다.")
         return await call(autoorg.set_folder, autoorg.Store.of(project), tree, fid, excluded, managed)
 
+    @ctx.api
+    async def propose_structure(request):
+        """폴더 구조 다시 짜기: `{depth, granularity, split, model}` → the preview (organizer.view_of)."""
+        _, project, hub = ctx.open_project(request)
+        tree = tree_of(request)
+        data = await ctx.body(request)
+        depth, grain = data.get("depth", organizer.DEPTH), data.get("granularity", 2)
+        if type(depth) is not int or type(grain) is not int:
+            raise ctx.ApiError(400, "depth, granularity 는 정수입니다.")
+        split = data.get("split") or []
+        if not (isinstance(split, list) and len(split) <= 50 and all(isinstance(p, str) and len(p) <= 400 for p in split)):
+            raise ctx.ApiError(400, "split: 폴더 경로 목록이어야 합니다.")
+        adapter = adapter_for(ctx, project, hub, tree)
+        if not adapter.available:
+            raise ctx.ApiError(409, "이 목록은 아직 정리할 수 없습니다.", "unavailable")
+        store = autoorg.Store.of(project)
+        settings = await ctx.blocking(store.settings)
+        ask = label = None
+        if ctx.boolean(data, "model", True):
+            _, choice, ai = await ai_state()
+            runtime.loop = runtime.loop or asyncio.get_running_loop()
+            with apps.clicked():
+                ask, label = model_for(choice, ai, settings, True, [])
+        return await call(organizer.structure, adapter, store, depth=depth, granularity=grain, split=split,
+                          ask=ask, model_label=label)
+
+    @ctx.api
+    async def apply_structure(request):
+        _, project, hub = ctx.open_project(request)
+        tree = tree_of(request)
+        data = await ctx.body(request)
+        sid = ctx.string(data, "id", 40)
+        edits = {k: data.get(k) for k in ("skip", "skip_folders", "rename", "merge", "include_hand")}
+        store = autoorg.Store.of(project)
+        adapter = adapter_for(ctx, project, hub, tree)
+        try:
+            if tree == "chats":  # the chat store changes on the loop
+                return organizer.apply_structure(adapter, store, sid, edits)
+            return await gate(hub, tree, project, organizer.apply_structure, adapter, store, sid, edits, stepwise=True)
+        except OrganiseError as exc:
+            raise refused(exc) from None
+
+    @ctx.api
+    async def pin(request):
+        """`{"id", "by": "host"|"class"|"path", "folder"?}` makes a rule; `{"by", "value", "remove": true}` drops one."""
+        _, project, hub = ctx.open_project(request)
+        tree = tree_of(request)
+        data = await ctx.body(request)
+        by = ctx.string(data, "by", 10)
+        if by not in ("host", "class", "path"):
+            raise ctx.ApiError(400, "by 는 host, class, path 중 하나입니다.")
+        store = autoorg.Store.of(project)
+        if ctx.boolean(data, "remove", False):
+            return {"removed": await call(autoorg.drop_pin, store, tree, by, ctx.string(data, "value", 1000))}
+        folder = data.get("folder")
+        if folder is not None and not isinstance(folder, str):
+            raise ctx.ApiError(400, "folder: 폴더 id 여야 합니다.")
+        adapter = adapter_for(ctx, project, hub, tree)
+        return {"rule": await call(autoorg.set_pin, adapter, store, ctx.string(data, "id", 400), by, folder)}
+
     base = ctx.base + "/autoorg"
     tree = base + "/{tree}"
     return [Route(base, show, methods=["GET"]), Route(base + "/settings", change_settings, methods=["PATCH"]),
@@ -614,4 +679,6 @@ def routes(ctx) -> list:
             Route(tree + "/log", log, methods=["GET"]), Route(tree + "/log/{batch}", log_one, methods=["GET"]),
             Route(tree + "/undo", undo, methods=["POST"]), Route(tree + "/marks", marks, methods=["GET"]),
             Route(tree + "/why", why, methods=["GET"]), Route(tree + "/lock", lock_items, methods=["POST"]),
-            Route(tree + "/folder", folder_mark, methods=["POST"])]
+            Route(tree + "/folder", folder_mark, methods=["POST"]), Route(tree + "/pin", pin, methods=["POST"]),
+            Route(tree + "/structure", propose_structure, methods=["POST"]),
+            Route(tree + "/structure/apply", apply_structure, methods=["POST"])]

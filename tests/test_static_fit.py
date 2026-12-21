@@ -109,7 +109,7 @@ ALLOW = {
     ".tb-row", ".tree .trow", ".wk-row", ".wt-trow", ".wk-cm-row", ".wk-trow", ".wk-trashrow", ".wk-prow", ".aj-row",
     ".wk-pick-row", ".ch-tip-row", ".sc-tl-row", ":root[data-mode=app] .cat-narrow", ".cat-narrow",
     # one or two icon buttons, or a bar whose box scrolls or is wide enough at the narrowest width
-    ".q-acts", ".evidence-acts", ".slide>.slide-foot", ".dc-diagram-foot", ".dc-foot-bar", ".dc-foot-actions",
+    ".q-acts", ".slide>.slide-foot", ".dc-diagram-foot", ".dc-foot-bar", ".dc-foot-actions",
     ".dap-version-acts", ".pick-dlg-foot", ".ex-acts", ".rp-tablefoot", ".repo-foot", ".viewhead .actions",
     ".acts)", ".side>.acts", ".wk-fig-bar", ".wk-main[data-info=open]>.wk-info .wk-ihead-bar", ".wk-tblacts", ".wk-tools",
 }

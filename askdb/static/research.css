@@ -102,3 +102,15 @@
 .rs-crew-items{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none;max-height:9rem;overflow:auto}
 .rs-crew-items li{display:flex;gap:var(--sp-3);justify-content:space-between;font:var(--f-meta);color:var(--ink2)}
 .rs-crew-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* --- now, stalled parts, time line (perfline.js) ------------------------------------------------------ */
+.rs-now{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.rs-par,.rs-live{overflow-wrap:anywhere}
+.rs-live-eta{color:var(--ink);font-weight:var(--w-med)}
+.rs-watch{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.rs-watch-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  background:var(--warn-soft);border:1px solid var(--line);border-left:2px solid var(--warn);border-radius:var(--r-2);min-width:0}
+.rs-watch-name{flex:1 1 12em;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:var(--w-med)}
+.rs-watch-line{flex:2 1 16em;min-width:0;font:var(--f-meta);color:var(--ink2);overflow-wrap:anywhere}
+.rs-watch-acts{flex-wrap:wrap}
+.rs-perf{min-width:0}

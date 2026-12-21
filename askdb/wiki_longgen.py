@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 import secrets
 
-from . import backends, wiki, wiki_build, wiki_fs, wiki_limits
+from . import backends, document_language, wiki, wiki_build, wiki_fs, wiki_limits
 from .ingest import redact
 
 MAX_CONTINUE = 16  # continuations of one cut reply
@@ -186,7 +186,20 @@ def stitch(have: str, more: str) -> str:
     return before + body
 
 
-async def generate(call, prompt: str, on_rest=None) -> tuple[str, int]:
+async def generate(call, prompt: str, on_rest=None, *, check=True, language=None) -> tuple[str, int]:
+    """Check only a stitched reply. JSON and proposal envelopes are parsed by their own callers."""
+    language = language or document_language.Guard()
+    text, turns = await _generate(call, document_language.told(prompt, language.rule), on_rest)
+    if not check or text.lstrip().startswith(("{", "[{", '["', "```json")):
+        return text, turns
+
+    async def rewrite(request):
+        return await call(request + "\n" + wiki_build.TOOL_LINE)
+
+    return language.marked(await language.checked(text, rewrite)), turns
+
+
+async def _generate(call, prompt: str, on_rest=None) -> tuple[str, int]:
     """(the whole reply, how many continuations it took). `call(text)` is one model call that returns the reply
     or raises `backends.Cut` with what had arrived. A reply that cannot be finished raises WikiError "cut"."""
     try:
@@ -360,10 +373,11 @@ async def digest(call, ask: str, title: str, sources: list[dict], on_chunk=None)
                 for at, chunk in enumerate(chunks, 1):
                     if on_chunk:
                         on_chunk(at, len(chunks))
-                    reply, _ = await generate(call, map_prompt(ask, title, chunk))
+                    reply, _ = await generate(call, map_prompt(ask, title, chunk), check=False)
+                    language = document_language.Guard(ask, (label for _, label, _ in chunk))
                     for number, text in read_digest(reply, chunk).items():
                         if text:
-                            kept.setdefault(number, []).append(text)
+                            kept.setdefault(number, []).append(language.clean(text))
             except backends.BackendError as exc:
                 if TOO_BIG.search(str(exc)) and size // 2 >= MIN_CHUNK:
                     size //= 2   # the model takes less than one chunk: smaller ones

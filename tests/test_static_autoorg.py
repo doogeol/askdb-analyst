@@ -28,12 +28,14 @@ def test_the_words_are_there():
     for words in ("전부 적용", "선택 적용", "이 제안 무시", "되돌리기", "정리 중", "미분류", "정리하기", "이 폴더 다시 정리", "자리 고정",
                   "정리 제외", "AI가 관리하도록 맡기기", "직접 관리로 바꾸기", "정리 기록", "이 정리 되돌리기", "새 폴더", "구조 정리",
                   "AI가 폴더 구조부터 만들기", "선택한 항목", "정리 안 된 항목", "전체 다시 정리", "규칙만 쓰기 (AI 없이)",
-                  "자동 구조 관리", "제목도 정리", "대시보드 폴더가 생기면 쓸 수 있습니다", "여기로 온 이유",
+                  "자동 구조 관리", "제목도 정리", "여기로 온 이유",
                   "AI가 만든 폴더 · 이름 바꾸기/옮기기를 하면 직접 관리로 바뀝니다", "나중에 되돌릴 수 있습니다",
                   "정리를 위해 제목과 짧은 발췌(최대 200자)가 AI 연결로 전송됩니다", "첫 답변 후", "노트 저장 후", "동기화 후", "정기 정리",
                   "직접 실행", "구조 만들기", "규칙만"):
         assert words in js, words
     assert "회사" not in js and "회사" not in text("autoorg.css")
+    # a tree without a folder backend (대시보드 for now) has no row in 설정 › 정리
+    assert "filter(([, info]) => info.available !== false)" in js and "대시보드 폴더가 생기면" not in js
 
 
 def test_the_undo_toast_lasts_30_seconds_and_has_a_button():

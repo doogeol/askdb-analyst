@@ -22,7 +22,8 @@ import time
 
 import duckdb
 
-from . import (agent, backends, cite, koguard, sched, sched_when, subwork, textmode, wiki, wiki_ai, wiki_build, wiki_fs,
+from . import statlog
+from . import (agent, backends, cite, document_language, koguard, sched, sched_when, subwork, textmode, wiki, wiki_ai, wiki_build, wiki_fs,
                wiki_history, wiki_longgen)
 from .db import LOCKED
 from .ingest import redact
@@ -83,13 +84,13 @@ class PageFailed(Exception):
 
 
 def label(rel: str) -> str:
-    """A page as the screen names it: its path inside the wiki without ".md"."""
-    return rel.removesuffix(".md")
+    """A page as the screen names it: its path inside the wiki without ".md" or ".mdx"."""
+    return rel.removesuffix(".mdx").removesuffix(".md") if wiki.page_ext(rel.rsplit("/", 1)[-1]) else rel
 
 
 def rel_of(page: str) -> str:
     page = wiki.nfc(page)
-    return page if page.endswith(".md") else page + ".md"
+    return page if wiki.page_ext(page.rsplit("/", 1)[-1]) else page + ".md"
 
 
 # --- observe: what changed -------------------------------------------------------------------------------
@@ -453,9 +454,10 @@ def write(project, rid: str, rel: str, text: str, expect: str | None) -> str:
         if page is None:
             folder, _, name = rel.rpartition("/")
             parent, made, _ = wiki_fs.reach(project, folder)
-            rel = wiki_fs.create(project, parent, made, name.removesuffix(".md"), data)
+            rel = wiki_fs.create(project, parent, made, name.removesuffix(".md"), data, actor="auto")
         else:
             wiki.write_file(page.path, text)
+            statlog.emit(project, "wiki.save", name=rel, a="auto")
         sched.journal_write(project, rid, {"n": number, "state": "done", "page": rel})
         return rel
 
@@ -571,7 +573,8 @@ async def step(run, op: dict) -> None:
     try:
         current = page.block if page else None
         prompt, kept = write_prompt(job, title, current, found)
-        reply, _ = await wiki_longgen.generate(lambda text: run.model("write", text), prompt)
+        language = document_language.Guard(job["instruction"], (prompt,))
+        reply, _ = await wiki_longgen.generate(lambda text: run.model("write", text), prompt, language=language)
         body = compose(reply, job, current, kept, len(found), (prompt,))
         if deep:  # 점검: one review, at most one more look in the job's sources, one rewrite
             body, found = await reviewed(run, title, current, body, found)
@@ -650,8 +653,9 @@ async def reviewed(run, title: str, current: str | None, body: str, found: list[
     prompt, kept = write_prompt(job, title, current, found)
     if verdict.problems:
         prompt = wiki_longgen.before_last(prompt, FIX.format(problems="\n".join(f"- {p}" for p in verdict.problems)))
-    reply, _ = await wiki_longgen.generate(lambda text: run.model("write", text), prompt)
-    return compose(reply, job, current, kept, len(found)), found
+    language = document_language.Guard(job["instruction"], (prompt,))
+    reply, _ = await wiki_longgen.generate(lambda text: run.model("write", text), prompt, language=language)
+    return compose(reply, job, current, kept, len(found), (prompt,)), found
 
 
 # --- proposals --------------------------------------------------------------------------------------------
@@ -677,7 +681,7 @@ def apply_proposal(project, job: dict, pid: str, text=None) -> str:
     `hub.edit`. 409 "changed" when the page is not the one the proposal was made against (it is refreshed)."""
     item = sched.proposal(project, job["id"], pid)
     rel = rel_of(item["page"])
-    if not rel.startswith(job["target"]["wiki_folder"] + "/"):
+    if not job["target"]["wiki_folder"] or not rel.startswith(job["target"]["wiki_folder"] + "/"):
         raise sched.SchedError("쓸 곳이 바뀌어 적용할 수 없는 제안입니다. 버리세요.", 409, "changed")
     if text is not None and not (isinstance(text, str) and text.strip()):
         raise sched.SchedError("text: 빈 문서는 적용할 수 없습니다.")

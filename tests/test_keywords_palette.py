@@ -233,7 +233,7 @@ def test_the_hue_differences_are_reported():
 # --- cues that are not colour ------------------------------------------------------------------------------------
 
 def cues(css: str) -> dict:
-    """kind -> (heavier weight, underline style, a bar at the left, monospace) from the plain rules of a style sheet."""
+    """kind -> (heavier weight, underline style, a warning tint, monospace) from the plain rules of a style sheet."""
     found = rules(css)
     out = {}
     for kind in K.KINDS:
@@ -242,7 +242,7 @@ def cues(css: str) -> dict:
         line = re.search(r"text-decoration:underline (dotted|solid)", body)
         out[kind] = (bool(weight and weight.group(1).strip() not in ("400", "normal", "inherit")),
                      line.group(1) if line else None,
-                     "border-left:.2em solid currentColor" in body,
+                     "background-color:" in body and "border-left" not in body,
                      "monospace" in body)
     return out
 

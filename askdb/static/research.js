@@ -4,15 +4,16 @@
 // Everything from the server is drawn as text; links to the web go through app.openExternal.
 import * as wikisend from "./wikisend.js";
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, iconButton, toast, num, bytes, when,
-  stepper, summary, downloadFrom } from "./ui.js";
+  stepper, summary, downloadFrom, copyOrShow } from "./ui.js";
+import * as perfline from "./perfline.js";
 
 const PLACEHOLDER = "조사할 질문을 적어 주세요 (넓고 어려운 질문에 긴 보고서로 답합니다)";
 const FOLLOW = "보고서에 이어서 물어보세요";
 const SCOPES = [["docs", "내 자료"], ["wiki", "위키"], ["web", "실시간 웹"], ["sql", "데이터베이스"]];
 const SCOPE = Object.fromEntries(SCOPES);
 const KINDS = { doc: "자료", wiki: "위키", web: "웹", sql: "SQL" };
-const Q_WORDS = { pending: "대기", running: "조사 중", done: "완료", failed: "실패", stopped: "중지" };
-const Q_TONE = { running: "info", done: "good", failed: "crit", stopped: "warn" };
+const Q_WORDS = { pending: "대기", running: "조사 중", done: "완료", failed: "실패", stopped: "중지", skipped: "건너뜀" };
+const Q_TONE = { running: "info", done: "good", failed: "crit", stopped: "warn", skipped: "warn" };
 const PHASES = { clarify: 0, plan: 0, research: 1, review: 2, write: 3, check: 4, done: 5 };
 const LIVE = new Set(["running", "planning", "elsewhere"]);
 const RESUMABLE = new Set(["stopped", "interrupted", "limit", "failed"]);
@@ -42,6 +43,8 @@ export function init(given, { input: field, after, paint }) {
   input = field;
   repaint = paint;
   placeholder = input.getAttribute("placeholder") || "";
+  // perfline.js: a diagnosis line with a setting asks for it to be opened.
+  document.addEventListener("askdb:open-setting", (e) => openSetting(e.detail?.which));
   box = h("div", { class: "rs-box", hidden: true });
   after.after(box);
   // A press in progress is never interrupted by a redraw: it waits for the button to be let go.
@@ -260,9 +263,14 @@ const reported = (view) => view.status === "done" && view.entry
   && (app.state.chat?.entries || []).some((e) => e.id === view.entry);
 
 // What changes with every beat is not drawn again: the clocks read it (a button must not be replaced under a press).
-const VOLATILE = new Set(["heartbeat", "updated_at", "size_bytes", "calls", "last_activity", "seconds", "web"]);
+// live, parallel, watch and perf change every second: their texts are read by the clocks; only what changes the
+// buttons (which sub-questions stall, whether a part is there, the link) is part of the key.
+const VOLATILE = new Set(["heartbeat", "updated_at", "size_bytes", "calls", "last_activity", "seconds", "web",
+  "live", "parallel", "watch", "perf"]);
 const latest = new Map();  // rid -> the newest view, for the clocks
-const steady = (view) => Object.fromEntries(Object.entries(view).filter(([k]) => !VOLATILE.has(k)));
+const steady = (view) => ({ ...Object.fromEntries(Object.entries(view).filter(([k]) => !VOLATILE.has(k))),
+  _live: !!view.live, _parallel: view.parallel ? [view.parallel.link || "", view.parallel.link_text || ""] : null,
+  _watch: (view.watch || []).map((w) => w.qid), _perf: !!view.perf });
 
 function draw() {
   const shown = items.filter((v) => v.chat === app.state.cid && !reported(v));
@@ -334,6 +342,9 @@ function card(view) {
       timer,
       calls, size),
     beat && h("p", { class: "rs-facts rs-beat-line" }, beat),
+    liveBlock(view, now),
+    watchBlock(view),
+    perfBlock(view),
     view.status === "elsewhere" && callout("info", h("p", null, "다른 곳(명령줄)에서 진행 중입니다")),
     view.status === "failed" && view.error && callout("crit", h("p", { class: "message" }, view.error),
       { head: "조사하지 못했습니다" }),
@@ -348,6 +359,84 @@ function card(view) {
     rounds(view),
     ledgerBlock(view),
     buttons(view));
+}
+
+// What is going on now (view.parallel, view.live): lines the clocks keep current without drawing the card again.
+function liveBlock(view, now) {
+  if (view.status !== "running" || !(view.parallel || view.live)) return null;
+  const rid = view.id;
+  const rows = [];
+  if (view.parallel) {
+    const line = h("span", { class: "rs-par-line" });
+    clocks.push([line, () => now().parallel?.line || ""]);
+    const link = view.parallel.link && view.parallel.link_text && btn(view.parallel.link_text,
+      () => openSetting(view.parallel.link), { kind: "quiet small", attrs: { "data-key": `rs-${rid}-par-link` } });
+    rows.push(h("p", { class: "rs-facts rs-par" }, line, link));
+  }
+  if (view.live) {
+    const line = h("span", { class: "rs-live-line" });
+    clocks.push([line, () => now().live?.line || ""]);
+    const eta = h("span", { class: "rs-live-eta" });
+    clocks.push([eta, () => now().live?.eta_text || ""]);
+    const last = h("span", { class: "rs-live-last" });
+    clocks.push([last, () => (now().live?.last ? `마지막 활동: ${now().live.last}` : "")]);
+    rows.push(h("p", { class: "rs-facts rs-live" }, line, eta, last));
+  }
+  return h("div", { class: "rs-now" }, rows);
+}
+
+// Sub-questions that have not answered for a while, each with a way out.
+function watchBlock(view) {
+  const list = view.status === "running" ? view.watch || [] : [];
+  if (!list.length) return null;
+  const rid = view.id;
+  return h("ul", { class: "rs-watch", "aria-label": "응답이 늦는 하위 질문" }, list.map((w) => {
+    const text = h("span", { class: "rs-watch-line" });
+    clocks.push([text, () => ((latest.get(rid)?.watch || []).find((x) => x.qid === w.qid) || w).line || ""]);
+    const q = encodeURIComponent(w.qid);
+    return h("li", { class: "rs-watch-row" },
+      h("span", { class: "rs-watch-name", title: w.label || w.qid }, w.label || w.qid),
+      text,
+      h("span", { class: "row rs-watch-acts" },
+        btn("이 하위 질문 건너뛰기", (e) => act(e.currentTarget, rid, `/questions/${q}/skip`),
+          { kind: "small", attrs: { "data-key": `rs-${rid}-skip-${w.qid}` } }),
+        btn("다시 시도", (e) => act(e.currentTarget, rid, `/questions/${q}/retry`),
+          { kind: "small", glyph: "sync", attrs: { "data-key": `rs-${rid}-retry-${w.qid}` } })));
+  }));
+}
+
+// The time line: live while it runs, '시간 내역' once it is over. perfline.js reads the newest view each second
+// (no second poll: load() above feeds `latest`).
+function perfBlock(view) {
+  if (!view.perf) return null;
+  const rid = view.id;
+  const holder = h("div", { class: "rs-perf" });
+  perfline.mount(holder, () => latest.get(rid)?.perf || null,
+    view.status === "running" ? { key: `rs-${rid}` } : { label: "시간 내역", key: `rs-${rid}-done` });
+  return holder;
+}
+
+function openSetting(which) {
+  if (which === "research") { openSettings(); return; }
+  if (which === "chat" || which === "connection") location.hash = `#/${encodeURIComponent(app.state.id)}/settings`;
+}
+
+async function writeNow(button, view) {
+  const sure = await confirmDialog({ title: "지금까지 모은 것으로 바로 쓰기", ok: "바로 쓰기",
+    text: "조사를 멈추고 지금까지 모은 근거로 보고서를 씁니다. 모은 근거는 그대로 남습니다." });
+  if (!sure) return;
+  await act(button?.isConnected ? button : null, view.id, "/write-now");
+}
+
+async function sendDiagnostic(button, view) {
+  await busy(button, async () => {
+    try {
+      const data = await app.api(`${rurl(view.id)}/diagnostic`, "POST");
+      await copyOrShow(String(data.text || ""), "상태를 복사했습니다(내용 없이 숫자만)", "지금 상태");
+    } catch (error) {
+      app.fail(error);
+    }
+  });
 }
 
 // The sub-workers at work: one line, and what each item is doing.
@@ -538,6 +627,10 @@ function buttons(view) {
   const list = [];
   if (s === "running" || s === "planning") {
     list.push(btn("중지", (e) => act(e.currentTarget, rid, "/stop"), { kind: "small", glyph: "stop", attrs: key("stop") }));
+  }
+  if (s === "running") {
+    list.push(btn("지금까지 모은 것으로 바로 쓰기", (e) => writeNow(e.currentTarget, view), { kind: "small", attrs: key("write-now") }),
+      btn("지금 상태 보내기", (e) => sendDiagnostic(e.currentTarget, view), { kind: "quiet small", attrs: key("diagnostic") }));
   }
   if (s === "waiting_plan" && !drafts.has(rid)) {
     list.push(btn("시작", (e) => act(e.currentTarget, rid, "/approve"), { kind: "primary small", attrs: key("approve") }),
@@ -792,7 +885,8 @@ async function openSettings() {
       sending && h("label", { class: "check" }, autoSave, "딥리서치가 끝나면 위키에 자동 저장"),
       sending && h("div", { class: "field" }, h("label", { for: "rs-set-auto-folder" }, "자동 저장 폴더"), autoFolder,
         h("p", { class: "help" }, "비워 두면 기본 폴더에 저장합니다")),
-      field("동시에 조사할 수", "concurrency", 1, most, `1–${num(most)}`),
+      field("동시에 조사할 수", "concurrency", 1, most,
+        `1–${num(most)} · 많을수록 빠르지만 사용량이 늘고 요청 한도에 더 빨리 닿을 수 있습니다`),
       field("모델 호출 한도", "max_calls", 10, 4000, "비우면 제한 없음(기본). 정하면 한 조사에서 이만큼 부르면 멈춥니다 (10–4,000). "
         + "제한이 없으면 조사가 길어질수록 모델 호출과 비용이 늘어납니다. 진행 카드의 호출 수를 보고 언제든 중지할 수 있습니다."),
       field("점검 횟수", "max_rounds", 0, 5, "0–5"),

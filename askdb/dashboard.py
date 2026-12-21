@@ -13,6 +13,7 @@ import re
 import secrets
 from pathlib import Path
 
+from . import statlog
 from . import basis, boards, chats, chart, relpics
 from .boards import BoardError
 from .config import Project
@@ -214,6 +215,7 @@ def compute(project: Project, card: dict) -> dict | None:
     path = cache_path(project, card["id"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     chats._write_json(path, found)
+    statlog.emit(project, "dash.refresh", r="ok" if found["ok"] else "error", n={"cards": 1})
     return found
 
 

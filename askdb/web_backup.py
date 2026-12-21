@@ -11,13 +11,12 @@ import asyncio
 import re
 import secrets
 import traceback
-import unicodedata
 from collections import OrderedDict
 from pathlib import Path
 
 from starlette.routing import Route
 
-from . import backup, location, prefsbackup
+from . import backup, location, prefsbackup, projname
 
 TOKEN = re.compile(r"[0-9a-f]{16}")
 PLACES = 8  # scanned folders remembered, for this run
@@ -27,9 +26,9 @@ SCAN_SECONDS = 20.0
 def routes(ctx) -> list:
     scanned: OrderedDict[str, Path] = OrderedDict()  # token -> the resolved folder `check` passed
     checking: set[tuple] = set()  # (token or None, file) being checked now
-    restoring = {"running": False, "file": None, "name": None, "error": None, "folder_sources": 0}  # one at a time
+    restoring = {"running": False, "file": None, "name": None, "title": None, "error": None, "folder_sources": 0}  # one at a time
     ctx.activity_hooks.append(lambda: [{"kind": "restore", "project": restoring["name"],
-                                        "text": f"백업/복원 중: {restoring['name']}"}] if restoring["running"] else [])
+                                        "text": f"백업/복원 중: {restoring.get('title') or restoring['name']}"}] if restoring["running"] else [])
     ctx.activity_hooks.append(lambda: [{"kind": "carry", "text": "백업 파일을 백업 폴더로 옮기는 중"}]
                               if backup.CARRY["running"] else [])
 
@@ -76,10 +75,10 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, report["problems"][0]["text"], "problems", report=report)
         return Path(report["path"])
 
-    def restore(file: str, name: str, folder: Path | None) -> None:
+    def restore(file: str, name: str, folder: Path | None, title: str) -> None:
         error, listed = None, 0
         try:
-            listed = backup.restore(ctx.workspace, file, name, folder)
+            listed = backup.restore(ctx.workspace, file, name, folder, title)
             ctx.hubs.pop(name, None)  # of a folder of that name that was removed by hand
         except BaseException as exc:
             traceback.print_exc()
@@ -104,15 +103,20 @@ def routes(ctx) -> list:
     async def restore_backup(request):
         data = await ctx.body(request)
         file = ctx.string(data, "file", 300)
-        name = unicodedata.normalize("NFC", ctx.string(data, "name", 64))
+        given = data.get("name")  # the display name; its folder is made from it (projname)
         folder = await folder_of(data.get("place"))
         await run(backup.find, ctx.workspace, file, folder)
+        titles = await ctx.blocking(lambda: [projname.title_of(ctx.workspace / n) for n in ctx.project_names()])
+        try:
+            name, title = projname.resolve_new(given, ctx.workspace, titles)
+        except projname.BadName as exc:
+            raise ctx.ApiError(exc.status, str(exc), exc.code) from None
         await run(backup.check_name, ctx.workspace, name)
         if restoring["running"]:  # no await from here to the thread
             raise ctx.ApiError(409, "다른 복원이 진행 중입니다.", "busy")
-        restoring.update(running=True, file=file, name=name, error=None, folder_sources=0)
-        backup.start(restore, file, name, folder)
-        return {}, 202
+        restoring.update(running=True, file=file, name=name, title=title, error=None, folder_sources=0)
+        backup.start(restore, file, name, folder, title)
+        return {"id": name, "name": title}, 202
 
     @ctx.api
     async def scan_folder(request):

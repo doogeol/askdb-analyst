@@ -2,6 +2,10 @@ askdb @VERSION@ (@PLATFORM@)
 폴더·GitHub 저장소·웹사이트를 지정하면 DuckDB 한 곳에 모아 AI가 SQL로 분석합니다.
 Python 설치는 필요 없습니다.
 
+[라이선스]
+askdb 0.8.11부터 MITNC-1.0을 적용합니다. 상업적 이용을 허용하되 제2절의 제외 대상에는 권리를 부여하지 않습니다.
+실행 파일과 함께 배포된 LICENSE와 NOTICE를 확인하세요. 제3자 구성 요소는 각자의 라이선스를 따릅니다.
+
 [실행]
 1. 압축을 먼저 풉니다. 압축 파일 안에서 바로 실행하지 마세요.
 2. askdb 폴더의 askdb.exe 를 두 번 누릅니다. (macOS·Linux는 askdb)

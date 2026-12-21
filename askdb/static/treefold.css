@@ -35,3 +35,9 @@
 .tf-bar .btn:focus-visible{outline-offset:-2px}
 /* A long tree: rows out of sight are not laid out (the row height is fixed, so the scroll bar is right). */
 .tf-big>:is(.ex-row,.wk-trow,.cat-row){content-visibility:auto;contain-intrinsic-size:auto var(--row,32px)}
+
+/* Six 44px buttons need the full width of the phone toolbar. */
+@media (max-width:359px), (pointer:coarse){
+  .wk-side .wk-tbar{padding-inline:0}
+  .wk-tools>.tf-bar{padding-inline:0}
+}

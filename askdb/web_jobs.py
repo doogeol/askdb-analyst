@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from starlette.routing import Route
 
-from . import aijobs, autosync, imgjob, repo_watch, vault
+from . import aijobs, autosync, imgjob, repo_watch, vault, web_mindmap
 from .config import Project
 from .ingest import redact
 
@@ -228,7 +228,7 @@ def sched_outcome(ctx, entry) -> dict:
     record = next((r for r in sched.runs(project, entry.jid) if r["id"] == entry.rid), None)
     if record is None:
         return {"result": "cancelled", "text": "실행하지 않았습니다."}
-    result = {"stopped": "cancelled", "failed": "failed"}.get(record["result"], "done")
+    result = {"stopped": "cancelled", "failed": "failed", "blocked": "failed", "limit": "failed"}.get(record["result"], "done")
     return {"result": result, "text": record["word"]}
 
 
@@ -332,6 +332,8 @@ def routes(ctx) -> list:
                 found.append({**wiki_job(name, state), "key": f"wiki:{name}:{state.get('started_at')}",
                               "fp": fingerprint(state.get("event")), "end": lambda state=state: wiki_outcome(state)})
             for state in aijobs.running(hub):
+                if state["kind"] == "mindmap":   # listed once, by web_mindmap.jobs_of
+                    continue
                 found.append({**assist_job(name, state), "key": f"assist:{name}:{state.get('id')}",
                               "fp": fingerprint(state.get("stage"), state.get("progress")),
                               "end": lambda state=state: assist_outcome(state)})
@@ -350,6 +352,7 @@ def routes(ctx) -> list:
                               "key": f"imgread:{name}:{pictures.get('started_at')}",
                               "fp": fingerprint(pictures.get("done"), pictures.get("item")),
                               "end": lambda p=pictures: imgread_outcome(p)})
+            found.extend(web_mindmap.jobs_of(name, ctx.workspace / name))
             job = repo_watch.job_of(hub)
             if job:
                 found.append({**repo_job(name, job), "key": f"repo:{name}:{job.get('started_at')}",

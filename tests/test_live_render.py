@@ -222,11 +222,12 @@ def test_the_browser_session_refuses_every_write(monkeypatch):
 
 def test_the_dump_fallback_is_not_used_silently(monkeypatch):
     monkeypatch.setattr(webrender, "plan", lambda *a, **k: webrender.Plan(("http", "site.test", 80)))
-    monkeypatch.setattr(webrender, "_cdp", lambda *a: (_ for _ in ()).throw(webrender._Fallback()))
+    monkeypatch.setattr(webrender, "_cdp", lambda *a: (_ for _ in ()).throw(webrender._Fallback([], {})))
     monkeypatch.setattr(webrender, "_dump", lambda *a: pytest.fail("dump used"))
     monkeypatch.setattr(webrender, "_SWEPT", [True])
+    monkeypatch.setattr(webrender, "_RECENT", {})
     monkeypatch.delenv("ASKDB_RENDER_TRANSPORT", raising=False)
-    with pytest.raises(webrender.RenderError, match="DevTools"):
+    with pytest.raises(webrender.RenderError, match="화면 없이 열어 제어하지 못해"):
         webrender.render("http://site.test/", "private", browser=webrender.Browser("/x/chrome", "Chrome"))
 
 

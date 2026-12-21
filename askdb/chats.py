@@ -22,6 +22,7 @@ import unicodedata
 from pathlib import Path
 
 from . import agent, keepsession, keywords, md, modepick, osdep, relpics
+from . import statlog
 from .config import Project
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
@@ -43,7 +44,7 @@ OLD_DIGEST = 2000  # characters of an answer's words that a digest kept before 0
 TOO_LARGE = "\n\n(답이 {mb}MB를 넘어 저장할 때 여기서 잘랐습니다. 원래 {n:,}자였습니다.)"
 MAX_QUERY = 100
 MAX_HITS = 50
-VISUAL_LEVELS = ("off", "auto", "always")  # the same as `visuals.LEVELS`
+VISUAL_LEVELS = ("off", "less", "auto", "always")  # the same as `visuals.LEVELS`
 MAX_SCOPE = 200  # categories and sources of one conversation
 MODES = ("data", "plain")  # 자료 질문, 일반 대화 (plainchat)
 MAX_SWITCHES = 100  # the mode markers one conversation keeps
@@ -51,6 +52,7 @@ PICKED = re.compile(r"s:[^\x00-\x1f\x7f]{1,200}")  # one source, by name
 SNIPPET = 40
 SAMPLES = 50
 TRASH_DAYS = 30
+MAX_DELETE = 500  # nodes in one bulk delete (it goes to the trash, so it can be taken back)
 MAX_BULK = 200  # nodes in one bulk change, and chats in one proposal of folders
 MAX_GROUPS = 30  # folders in one proposal
 EXPORT_ROWS = None  # every stored row goes into a copied or exported table (0.9: was 50)
@@ -96,6 +98,7 @@ def _locked(method):
 
 class ChatStore:
     def __init__(self, project: Project):
+        self._project = project
         self.dir = project.chats
         self.project_root = project.root
         self._lock = _lock_of(self.dir)
@@ -255,7 +258,7 @@ class ChatStore:
                 raise ChatError(400, "연결 형식이 잘못되었습니다.")
         if visuals is not _KEEP:
             if node["type"] != "chat" or not (visuals is None or visuals in VISUAL_LEVELS):
-                raise ChatError(400, "시각화는 대화에만 off, auto, always 중 하나로 정할 수 있습니다.")
+                raise ChatError(400, "시각화는 대화에만 off, less, auto, always 중 하나로 정할 수 있습니다.")
             if visuals is None:
                 changed.pop("visuals", None)
             else:
@@ -398,10 +401,29 @@ class ChatStore:
                 gone += self.delete(i, busy_ids)
         return gone
 
+    def delete_each(self, ids, busy_ids) -> tuple[list[str], list[dict]]:
+        """`delete` for each chosen node, one failing never stops the rest: (removed, failed). One that
+        is gone is `not_found`, one that is or holds a busy conversation is `busy`; a node that sits in
+        a chosen folder goes with it."""
+        if not (isinstance(ids, list) and 1 <= len(ids) <= MAX_DELETE and all(isinstance(i, str) for i in ids)):
+            raise ChatError(400, f"한 번에 1~{MAX_DELETE}개까지 고를 수 있습니다.")
+        known = set(self._nodes)
+        removed: list[str] = []
+        failed: list[dict] = []
+        for i in dict.fromkeys(ids):
+            if i not in known:
+                failed.append({"id": i, "error": "대화나 폴더를 찾을 수 없습니다.", "code": "not_found"})
+            elif i in self._nodes:  # not taken along with a folder before it
+                try:
+                    removed += self.delete(i, busy_ids)
+                except ChatError as exc:
+                    failed.append({"id": i, "error": str(exc), "code": exc.code or "error"})
+        return removed, failed
+
     def restore(self, ids) -> list[str]:
         """Take nodes back out of the trash (what `delete` gave back as `removed`). One whose folder is
         gone, or too deep now, comes back at the root."""
-        if not (isinstance(ids, list) and 1 <= len(ids) <= MAX_BULK * 3 and all(
+        if not (isinstance(ids, list) and 1 <= len(ids) <= MAX_DELETE * 4 and all(
                 isinstance(i, str) and ID.fullmatch(i) for i in ids)):
             raise ChatError(400, "되살릴 항목이 올바르지 않습니다.")
         wanted = list(dict.fromkeys(ids))
@@ -575,6 +597,7 @@ class ChatStore:
     def append(self, cid: str, entry: dict) -> dict:
         """Add one exchange, on disk before this returns. Gives back the conversation's node."""
         node = self._node(cid, "chat")
+        saving = time.monotonic()
         if node["count"] >= MAX_ENTRIES:
             raise ChatError(409, FULL, "too_long")
         with self._writing():
@@ -588,15 +611,85 @@ class ChatStore:
         if not node["titled"] and node["count"] == 0:
             changed["title"] = _first_title(entry.get("question")) or node["title"]
         self._commit({**self._nodes, cid: changed})
+        statlog.question(self._project, cid, entry, _above(self._nodes, cid)[::-1],
+                         save_ms=int((time.monotonic() - saving) * 1000))
         return _view(changed)
 
-    def mark_running(self, cid: str, aid: str, question: str) -> None:
+    def edit_answer(self, cid: str, eid: str, request: dict) -> dict:
+        """Only replace the answer prose. An old tab cannot overwrite a newer revision."""
+        from .agent import digest_text
+
+        if set(request) - {"revision", "text", "restore", "use_for_history"}:
+            raise ChatError(400, "답변 본문만 수정할 수 있습니다.")
+        with self._lock:
+            entry = next((row for row in self.entries(cid) if row.get("id") == eid), None)
+            if entry is None:
+                raise ChatError(404, "답변을 찾을 수 없습니다.", "not_found")
+            if entry.get("kind") == "summary" or entry.get("error") or not entry.get("text"):
+                raise ChatError(400, "완료된 답변의 본문만 수정할 수 있습니다.")
+            if request.get("revision") != entry.get("edit_revision", ""):
+                raise ChatError(409, "다른 창에서 수정한 답변입니다. 편집 내용을 복사하고 다시 열어 주세요.", "conflict")
+            original = entry.get("original_text", entry["text"])
+            restore = request.get("restore", False)
+            use = request.get("use_for_history", True)
+            if type(restore) is not bool or type(use) is not bool or (restore and "text" in request):
+                raise ChatError(400, "수정 옵션을 확인하세요.")
+            text = original if restore else request.get("text")
+            if not isinstance(text, str) or not text.strip() or "\x00" in text or re.search(r"[\ud800-\udfff]", text):
+                raise ChatError(400, "빈 답변이거나 저장할 수 없는 문자가 있습니다.")
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            history = list(entry.get("edit_history", []))
+            if entry.get("edited_at") and text != entry["text"]:
+                history.append({"at": entry["edited_at"], "text": entry["text"]})
+            history = history[-3:]
+            original_digest = entry.get("original_digest", entry.get("digest"))
+            edited = text != original
+            fields = {"text": text, "original_text": original, "original_digest": original_digest,
+                      "edit_revision": secrets.token_hex(12), "edited_at": _now() if edited else None,
+                      "edit_history": history, "use_for_history": use if edited else True,
+                      "digest": digest_text(text, bool(entry.get("evidence"))) if edited and use else original_digest}
+            # Never use the normal oversize truncation on an edit: preserve evidence and the original.
+            while len(_dumps({**entry, **fields}).encode("utf-8")) > MAX_LINE:
+                if not history:
+                    raise ChatError(413, "원문과 근거를 함께 저장할 수 있는 안전 한도를 넘었습니다. 기존 답변은 그대로입니다.")
+                history.pop(0)
+            self.amend(cid, eid, fields)
+            return {"revision": fields["edit_revision"], "edited": edited}
+
+    def amend(self, cid: str, eid: str, fields: dict) -> dict:
+        """Put `fields` into the stored exchange `eid`: the file is rewritten whole and replaced atomically, every
+        other line stays byte for byte, the order stays. The conversation's count, time and `seen` do not move.
+        ChatError(404) when there is no such exchange."""
+        self._node(cid, "chat")
+        with self._lock, self._writing():
+            path = self._path(cid)
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            lines, found = data.split(b"\n"), None
+            for i, raw in enumerate(lines):
+                try:
+                    entry = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("id") == eid:
+                    found = {**entry, **fields}
+                    lines[i] = _line(found).encode("utf-8", errors="replace")
+                    break  # the first with this id, as `entries` lists it
+            if found is None:
+                raise ChatError(404, "답변을 찾을 수 없습니다.", "not_found")
+            _write(path, b"\n".join(lines).decode("utf-8", errors="replace"))
+        return found
+
+    def mark_running(self, cid: str, aid: str, question: str, long_note: dict | None = None) -> None:
         """A question of `cid` is being answered: what a restart needs to say it was cut off."""
         folder = self.dir / RUNNING
         with contextlib.suppress(OSError):
             _folder(self.dir)
             _folder(folder)
-            (folder / f"{cid}.json").write_text(json.dumps({"id": aid, "question": question[:4000], "at": _now()},
+            (folder / f"{cid}.json").write_text(json.dumps({"id": aid, "question": question[:4000], "at": _now(),
+                                                           "note_resume": (long_note or {}).get("token")},
                                                            ensure_ascii=False), encoding="utf-8", newline="\n")
 
     def clear_running(self, cid: str) -> None:
@@ -619,7 +712,8 @@ class ChatStore:
                                       "sql": None, "result": None, "chart": None, "queries": [],
                                       "tokens": {"in": 0, "out": 0}, "artifact": None, "error": INTERRUPTED,
                                       "backend": "", "model": "", "effort": None, "seconds": 0.0, "digest": None,
-                                      "sources": [], "interrupted": True, "started_at": left.get("at")})
+                                      "sources": [], "interrupted": True, "started_at": left.get("at"),
+                                      **({"long_note": {"token": left["note_resume"]}} if left.get("note_resume") else {})})
                     done.append(cid)
             except (OSError, ValueError, ChatError):
                 pass
@@ -659,7 +753,11 @@ class ChatStore:
         for entry in reversed(entries):
             made = entry.get("compacted")
             if isinstance(made, dict) and isinstance(made.get("summary"), str) and made.get("upto") in ids:
-                start, summary = ids.index(made["upto"]) + 1, made
+                stop = ids.index(made["upto"]) + 1
+                # A summary made before a manual edit can still contain the old answer.
+                if any(e.get("edit_revision") for e in entries[:stop]):
+                    continue
+                start, summary = stop, made
                 break
         told = [e for e in entries[start:] if e.get("digest")]
         return (None, told[-turns:]) if turns else (summary, told)
@@ -787,7 +885,23 @@ class ChatStore:
         rev = self.rev + 1
         with self._writing():
             self._save(rev, nodes)
+        previous = self._nodes
         self._nodes, self.rev = nodes, rev
+        for cid in previous.keys() - nodes.keys():
+            statlog.emit(self._project, "chat.del", o=cid, p=_above(previous, cid)[::-1])
+        for cid, node in nodes.items():
+            old = previous.get(cid)
+            if old is node:
+                continue
+            if not old:
+                kind = "chat.new"
+            elif node["parent"] != old["parent"]:
+                kind = "chat.move"
+            elif node["title"] != old["title"] and node.get("count") == old.get("count"):
+                kind = "chat.rename"
+            else:
+                continue
+            statlog.emit(self._project, kind, o=cid, p=_above(nodes, cid)[::-1])
 
     def _save(self, rev: int, nodes: dict[str, dict]) -> None:
         _folder(self.dir)
@@ -1027,6 +1141,8 @@ def _told(entry: dict) -> str:
     only the first `OLD_DIGEST` characters of the words; the words are still in the entry, so they are
     told whole."""
     digest, text = str(entry["digest"]), entry.get("text")
+    if entry.get("edited_at") and not entry.get("use_for_history", True):
+        text = entry.get("original_text")
     if isinstance(text, str) and len(text) > OLD_DIGEST and len(digest) >= OLD_DIGEST:
         from .agent import digest_text
 
@@ -1080,6 +1196,12 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
         parts.append(agent.wiki_line(entry["wiki_notes"]))
     if entry.get("result"):
         parts.append(_table(entry["result"]))
+    if entry.get("visual_plan"):
+        from . import visual_plan
+
+        extra = visual_plan.export_markdown(entry)
+        if extra:
+            parts.append(extra)
     if with_sql and entry.get("sql"):
         sql = str(entry["sql"]).strip()
         fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`{3,}", sql))])

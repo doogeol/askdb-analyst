@@ -94,7 +94,7 @@ def save(folder: Path | None, sha: str, parsed: Parsed | None) -> None:
         pass
 
 
-def structure(folder: Path | None, raw: bytes, path: Path) -> tuple[Parsed | None, list[str]]:
+def structure(folder: Path | None, raw: bytes, path: Path, step=None) -> tuple[Parsed | None, list[str]]:
     """(the structure of a PDF or None, notes). Never raises: anything that goes wrong means the
     file is read the way it always was."""
     sha = hashlib.sha256(raw).hexdigest()
@@ -102,7 +102,7 @@ def structure(folder: Path | None, raw: bytes, path: Path) -> tuple[Parsed | Non
     if found is not MISSING:
         return found, []
     try:
-        parsed = specparse.parse_pdf(path, deadline())
+        parsed = specparse.parse_pdf(path, deadline(), step) if step else specparse.parse_pdf(path, deadline())
     except extract.Unreadable as exc:
         if str(exc).startswith("시간 초과"):
             return None, [f"구조 분석 {exc}: 길이로 나눔"]

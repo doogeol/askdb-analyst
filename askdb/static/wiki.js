@@ -6,6 +6,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyText, 
 import * as markdown from "./markdown.js";
 import * as files from "./files.js";
 import * as width from "./width.js";
+import { createConfirm } from "./wikiconfirm.js";
 import { createTree, chipOf, objectParticle, folderName, folderLabel, SYSTEM } from "./wikitree.js";
 import { saveAsTemplate } from "./wikitemplates.js";
 import { dueChip, isDue, openDue } from "./wikidue.js";
@@ -14,6 +15,8 @@ import { diagramNode } from "./wikidiagram.js";
 import { checkIn } from "./tableqa.js";
 import { scheduleNode, todayLocal } from "./scheduleview.js";
 import { openSchedule } from "./wikischedule.js";
+import { mindmapNode } from "./mindmap.js";
+import * as mindmapjobs from "./mindmapjobs.js";
 import { createComments } from "./wikicomments.js";
 import { openRequests, requestFromFile } from "./wikirequests.js";
 import { openReadText } from "./wikireadtext.js";
@@ -33,6 +36,9 @@ import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks a
 import * as notechat from "./notechat.js";
 import { LINK_MARK, dropTitle, evidenceRange, marked, memoAt, readable, tableLinks, unlink, withoutFront } from "./wikitext.js";
 import { keyRows as scrollRows } from "./keyscroll.js";
+import { isPage, stemOf, typeOf } from "./wikipath.js";
+import { renderMdx } from "./mdxview.js";
+import { createListing } from "./treestore.js";
 
 const POLL = 1500;
 const GROUPS = [["terms", "용어"], ["rules", "규칙"], ["topics", "주제"], ["sources", "자료 개요"]];
@@ -56,8 +62,10 @@ const NEXT_FOCUS = { review: "wk-unreview", unreview: "wk-review", reject: "wk-r
 const MOVED = "그 사이 문서가 바뀌어 다시 불러왔습니다. 확인하고 다시 누르세요.";
 const SEARCH_AFTER = 250;
 
+
 let app, root, body, grid, side, searchInput, filterSeg, card, list, main, col, tree, info;
 let dueButton;
+let confirmBox;
 let comments;
 let requestButton;
 let head = null, headFor = "";
@@ -78,6 +86,7 @@ const edits = new Map();  // path -> an edit (see newEdit): kept until saved, ca
 const parked = new Map(); // "project path" -> an edit whose project was left: it comes back with the page
 let lastMode = "block";   // the editing mode 읽기 ⇄ 편집 returns to (memory only)
 let docked = false, canSplit = false, infoOpen = false;
+const listing = createListing();  // the tree's listing: one asked for before a change of the tree never wins
 let leaving = "";         // a path (or folder) being renamed, moved or deleted: it is not read or saved meanwhile
 let said = null;          // what a screen reader is told when saving stops and when it goes on
 let zoomer = null, finder = null, findTimer = 0;
@@ -109,8 +118,14 @@ const chatHost = {
   listing: () => data,                                               // the folders and pages the scope picker draws
 };
 
+const newContentMenu = () => iconButton("more", "위키에 추가", (event) => openMenu(event.currentTarget, [
+    { label: "HTML 파일 올리기", icon: "up", key: "wk-new-html", onSelect: () => tree.uploadHtml({}) },
+    { label: "새 폴더", icon: "folder-plus", onSelect: () => tree.newFolder({}) },
+  ]), { cls: "small" });
+
 export function init(given) {
   app = given;
+  mindmapjobs.init(app, { reload: () => reloadList() });
   initAssist(app, { textNow, apply: applyJob, create: createJob, again: askAgain, folders: jobFolders, open: (path) => go(path),
     savedNote,
     render: (rel, value) => renderText(rel ? unmarked(value) : value, new Map(), { rel, proposal: true }) || h("div", { class: "md" }),
@@ -130,7 +145,7 @@ export function init(given) {
     }
   };
   root = document.getElementById("v-wiki");
-  const search = searchBox({ label: "문서 제목 찾기", placeholder: "검색", key: "wk-search", attrs: { maxlength: "100" },
+  const search = searchBox({ label: "문서 제목 찾기", placeholder: "문서 검색", key: "wk-search", attrs: { maxlength: "100" },
     oninput: (value) => { term = value; askServer(); paintList(); } });
   searchInput = search.input;
   searchInput.addEventListener("keydown", (e) => {   // Enter opens the first row of what is shown
@@ -142,6 +157,7 @@ export function init(given) {
     h("div", { class: "seg" }, [["all", "전체"], ["look", "확인 필요"], ["reviewed", "확정"], ["recent", "최근"]].map(([value, word]) =>
       h("label", null, h("input", { type: "radio", name: "wk-only", value, checked: value === "all",
         "data-key": `wk-only-${value}`, onchange: () => { only = value; paintList(); } }), h("span", null, word)))));
+  confirmBox = createConfirm({ app, data: () => data, reload: () => load(), open: (path) => go(path) });
   card = h("div", { class: "wk-cardbox" });
   list = h("div", { class: "wk-list", "data-scroll": "wk-list" });
   tree = createTree({
@@ -149,6 +165,7 @@ export function init(given) {
     aiJobs: () => assistJobs(),
     app,
     data: () => data,
+    listing,
     reload: () => load(),
     current: () => page?.path || "",
     open: (path) => go(path),
@@ -166,19 +183,20 @@ export function init(given) {
     reject: (p) => rejectAt(p),
     restore: (p) => restore(null, p),
     assistNew,
+    mindmap: (origin, defaults) => mindmapjobs.createFrom(app, origin, defaults),
   });
   const adds = h("div", { class: "wk-adds" },
     btn("노트", () => tree.newNote({}), { kind: "small", glyph: "plus", attrs: { "data-key": "wk-new-note", "aria-label": "새 노트" } }),
     btn("폴더", () => tree.newFolder({}), { kind: "small", glyph: "folder-plus", attrs: { "data-key": "wk-new-folder", "aria-label": "새 폴더" } }),
-    btn("HTML", () => tree.uploadHtml({}), { kind: "small", glyph: "up", attrs: { "data-key": "wk-new-html", "aria-label": "HTML 파일 올리기" } }));
+    newContentMenu());
   dueButton = btn("점검할 노트", showDue, { kind: "quiet small wk-duebtn", glyph: "history", attrs: { "data-key": "wk-due" } });
   requestButton = btn("변경 요청", () => showRequests(null), { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-requests" } });
   requestButton.hidden = true;
   side = h("aside", { class: "wk-side", "aria-label": "문서 목록" },
-    search, filterSeg, adds, tree.bar, h("div", { class: "wk-sidetools" }, dueButton,
+    search, filterSeg, confirmBox.el, adds, tree.bar, card, list, h("div", { class: "wk-sidetools" }, dueButton,
       btn("일정 모아보기", showSchedule, { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-schedule" } }),
-      btn("링크 그래프", () => showGraph(null), { kind: "quiet small", attrs: { "data-key": "wk-graph" } }),
-      btn("위키에 질문", () => notechat.openWiki(), { kind: "quiet small", attrs: { "data-key": "wk-ask" } }), requestButton), card, list);
+      btn("링크 그래프", () => showGraph(null), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": "wk-graph" } }),
+      btn("위키에 질문", () => notechat.openWiki(), { kind: "quiet small", glyph: "chat", attrs: { "data-key": "wk-ask" } }), requestButton));
   col = h("div", { class: "wk-page" });
   info = createInfo({ setProps, go: (path) => go(path), close: () => closeInfo(true), history: () => openHistory(),
     check: () => setProps({}, "check"), graph: () => showGraph(page?.path) });
@@ -462,13 +480,15 @@ function afterCheck() {
   load();
 }
 
-async function load(quiet = false) {
+async function load(quiet = false, withPlan = false) {
   clearTimeout(timer);
-  const turn = app.state.turn, order = ++asked;
+  const turn = app.state.turn, order = ++asked, ticket = listing.ask();
   const wasBuilding = building();
   let next;
   try {
-    next = await app.api(`${app.base()}/wiki`);
+    const previous = data;
+    next = await app.api(`${app.base()}/wiki?plan=${withPlan ? 1 : 0}&revision=${previous?.revision || ""}`);
+    if (next.unchanged && previous?.revision === next.revision) next = { ...previous, ...next };
   } catch (error) {
     if (turn !== app.state.turn || order !== asked || quiet) return;
     if (!data) failed = error;
@@ -477,7 +497,7 @@ async function load(quiet = false) {
     schedule();
     return;
   }
-  if (turn !== app.state.turn || order !== asked) return;
+  if (turn !== app.state.turn || order !== asked || !listing.accept(ticket)) return;
   data = { ...next, pages: next.pages || [], scope: next.scope || [], build: next.build || {} };
   failed = null;
   if (!data.build.running) cancelling = false;
@@ -491,6 +511,7 @@ async function load(quiet = false) {
   const renamed = sig !== namesSig && namesSig !== "";
   namesSig = sig;
   if (!visible) return;
+  confirmBox.paint();
   paintHeadActions();
   paintBody();
   followEntry(wasBuilding && !building());
@@ -594,7 +615,7 @@ function paintEmpty() {
     actions: [btn("위키 만들기", (e) => openBuild(e.currentTarget),
       { kind: "primary", glyph: "book", attrs: { "data-key": "wk-build" } }),
     btn("새 노트", () => tree.newNote({}), { glyph: "plus", attrs: { "data-key": "wk-new-note" } }),
-    btn("HTML 파일 올리기", () => tree.uploadHtml({}), { glyph: "up", attrs: { "data-key": "wk-new-html" } }),
+    newContentMenu(),
     btn("AI에게 초안 시키기", () => assistNew(), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } }),
     data.trash?.count > 0 && btn(`휴지통 ${num(data.trash.count)}`, () => tree.openTrash(),
       { kind: "quiet", glyph: "trash", attrs: { "data-key": "wk-trash" } })],
@@ -670,8 +691,8 @@ function blocked() {
 
 async function openBuild(button) {
   const turn = app.state.turn, key = button.getAttribute("data-key");
-  await busy(button, () => Promise.all([load(), app.loadStatus().catch(() => {})]));
-  if (turn !== app.state.turn || !visible || !data) return;
+  await busy(button, () => Promise.all([load(false, true), app.loadStatus().catch(() => {})]));
+  if (turn !== app.state.turn || !visible || !data || !data.plan) return;
   // The button was disabled meanwhile: the dialog is to give the keyboard back to it.
   document.querySelector(`[data-key="${key}"]`)?.focus({ preventScroll: true });  // the card is in the sidebar
   const scope = data.scope, plan = data.plan || {};
@@ -746,14 +767,15 @@ const toList = () => guarded(() => app.go("wiki"));
 let historyWanted = "";
 
 export function openHistoryOf(path) {
-  historyWanted = path.endsWith(".md") ? path : `${path}.md`;
+  historyWanted = isPage(path) ? path : `${path}.md`;
   if (page?.path === historyWanted) page.key = null;  // the same page is read again
   app.go("wiki", app.state.id, argOf(historyWanted));
 }
 
 // The page a route names: `index/index` is index.md; an old address without `.md` still opens.
+// The page a route names: `index/index` is index.md; an old address without an extension still opens (`.md`, then `.mdx`: the server finds it).
 const relOf = (rest) => (rest.join("/") === "index/index" || rest.join("/") === "index" ? "index.md"
-  : rest.join("/").endsWith(".md") ? rest.join("/") : `${rest.join("/")}.md`);
+  : isPage(rest.join("/")) ? rest.join("/") : `${rest.join("/")}.md`);
 
 // With a search term or a filter the tree gives way to this flat list (design 4.2).
 function row(p, where = false) {
@@ -762,6 +784,23 @@ function row(p, where = false) {
   icon(p.html ? "code" : "doc", "kind-ico"), h("span", { class: "tk-word" }, "위키 노트 "),
   h("span", { class: "wk-name" }, p.title, where && p.folder && h("span", { class: "wk-where" }, folderLabel(p.folder))),
   p.status !== "rejected" && chipOf(p));  // the group says it
+}
+
+function recentPages(pages, limit) {
+  return pages.filter((p) => p.kind !== "index" && p.status !== "rejected")
+    .sort((a, b) => (Number(b.changed) || 0) - (Number(a.changed) || 0)).slice(0, limit);
+}
+
+function wikiHome() {
+  const pages = recentPages(data?.pages || [], 4);
+  if (!pages.length || app.state.mode === "app") return null;
+  return h("section", { class: "wk-recent" },
+    h("h3", null, "최근 수정한 문서"),
+    pages.map((p) => {
+      const link = row(p, true);
+      link.dataset.key = `wk-recent ${p.path}`;
+      return link;
+    }));
 }
 
 function paintList() {
@@ -776,8 +815,7 @@ function paintList() {
     && (only === "all" || only === "recent" || (only === "look" ? needsLook(p) : p.status === "reviewed"));
   let shown = data.pages.filter(fits);
   if (only === "recent") {
-    shown = shown.filter((p) => p.kind !== "index" && p.status !== "rejected")
-      .sort((a, b) => (Number(b.changed) || 0) - (Number(a.changed) || 0)).slice(0, RECENT);
+    shown = recentPages(shown, RECENT);
   } else {
     shown.sort((a, b) => String(a.title).localeCompare(String(b.title), "ko"));
   }
@@ -1066,6 +1104,8 @@ async function loadPage(focus, quiet = false) {
     found = await app.api(pageUrl(wanted.segs));
   } catch (error) {
     if (stale()) return;
+    // listed but gone (deleted in another window): the tree follows at once
+    if (error.status === 404 && entryOf(wanted.path)) load(true);
     // an editor (or a page already shown) is never replaced by an error of a later look
     if (wanted.data && (quiet || edits.has(wanted.path))) return;
     Object.assign(wanted, { error, data: null });
@@ -1211,6 +1251,7 @@ const outlineFor = (text) => (text.length > WHOLE ? textOutline(text) : outlineO
 function renderText(text, refs = new Map(), extra = {}) {
   if (!/\S/.test(text)) return null;
   const rel = extra.rel ?? page?.path ?? "";
+  let maps = 0;   // the n of a ```mindmap fence: its place among the top-level mindmap fences of this text
   const ctxOf = (links) => ({
     ...viewHooks({ base: app.base(), rel, live: !!extra.live, onTask: extra.onTask, links: linkTools(), zoom: zoomer }),
     // Apps, SVG, ```chart and ```kpi blocks as the chat shows them (wikiapps.js); an app runs only in 읽기.
@@ -1221,12 +1262,14 @@ function renderText(text, refs = new Map(), extra = {}) {
     schedule: (code, lang, block) => scheduleNode(code, lang, { today: todayLocal(), line: block.line, mode: extra.live ? "edit" : "read",
       open: (target) => { const to = data?.names?.[linkKey(target)]; if (to) openLink(to); else toast("없는 문서입니다"); },
       ...(extra.live && extra.onSchedule ? { edit: extra.onSchedule.edit, undo: extra.onSchedule.undo, source: () => extra.onSchedule.source(block.line) } : {}) }),
+    mindmap: (code) => mindmapNode(app, code, { path: extra.proposal ? null : rel || null, n: maps++, live: !!extra.live || !!extra.proposal, reload: () => loadPage(undefined, true) }),
     table: simpleTable,
     fileRef: (value) => {
       const found = value.startsWith(LINK_MARK) && links[Number(value.slice(LINK_MARK.length))];
       return found ? pageLink(found) : null;
     },
   });
+  if (typeOf(rel) === "mdx") return renderMdxText(text, refs, extra, rel, ctxOf);
   const parts = partsOf(text);
   if (parts.length > 1) return renderParts(parts, text, refs, extra, rel, ctxOf);
   const { source, links } = marked(text, rel, knownPages());
@@ -1238,6 +1281,23 @@ function renderText(text, refs = new Map(), extra = {}) {
   pills(node, refs);
   checkIn(node);   // arrows at a line start (tableqa.js)
   return node;
+}
+
+// An `.mdx` note (docs/design-mdx.md §6.3): mdxview.js draws the tree; each Markdown run of it is drawn here, as a
+// page always was (links, pictures, callouts, tables), a long run in parts.
+function renderMdxText(text, refs, extra, rel, ctxOf) {
+  const runNodes = (run, before) => {
+    const out = [];
+    for (const part of partsOf(run)) {
+      const { source, links } = marked(part.text, rel, knownPages());
+      const blocks = shiftLines(unlink(markdown.parse(source, { wiki: true })), before + part.line);
+      if (extra.outline) for (const item of outlineOf(blocks)) extra.outline.push(item);
+      out.push(...markdown.render(blocks, ctxOf(links)));
+    }
+    for (const node of out) if (node instanceof Element) pills(node, refs);
+    return out;
+  };
+  return renderMdx(text, { runNodes });
 }
 
 function renderParts(parts, text, refs, extra, rel, ctxOf) {
@@ -1360,7 +1420,10 @@ const isBlank = (text, title) => !dropTitle(readable(text).split("\n"), title).j
 
 // `growing`: a long page is drawn in parts as it is read (the 읽기 view); printing draws it whole.
 function pageText(text, title, sources, growing = false) {
-  const lines = dropTitle(readable(text).split("\n"), title);
+  const raw = readable(text).split("\n");
+  let lines = dropTitle([...raw], title);
+  // An `.mdx` page keeps its line numbers (a parse error names the editor's line): the title becomes blank lines.
+  if (typeOf(page?.path ?? "") === "mdx" && lines.length < raw.length) lines = [...Array(raw.length - lines.length).fill(""), ...lines];
   const cut = evidenceRange(lines);
   if (!cut) {
     const { node, refs } = evidence([], sources);
@@ -1400,7 +1463,8 @@ function headOf(found, entry, view, editable) {
       title: "이 노트를 만든 대화를 엽니다", onclick: () => app.go("ask", app.state.id, found.from_chat) }, "대화에서 만든 노트") : null,
     data?.requests?.[page.path] ? h("button", { type: "button", class: "chip edge wk-duechip", "data-key": "wk-reqchip",
       onclick: () => showRequests(page.path) }, `변경 요청 ${num(data.requests[page.path])}`) : null);
-  return h("div", { class: compact ? "wk-head compact" : "wk-head" }, back, crumbs(found.folder ?? entry?.folder ?? ""), title,
+  const assist = !compact && app.state.mode === "app" && editable && app.state.status?.ai ? assistButton() : null;
+  return h("div", { class: compact ? "wk-head compact" : "wk-head" }, back, crumbs(found.folder ?? entry?.folder ?? ""), assist, title,
     h("p", { class: "wk-meta" }, h("span", { class: "mono", lang: "en", translate: "no" }, `wiki/${page.path}`),
       (entry?.updated || found.updated) && h("span", null, `${entry?.updated || found.updated} 갱신`)));
 }
@@ -1458,11 +1522,11 @@ function paintPage() {
       emptyState({ glyph: "folder", title: folderLabel(folder), text: "비어 있습니다. 새 노트를 만들거나 문서를 여기로 옮기세요.",
         actions: [openList(), btn("새 노트", () => tree.newNote({ folder }), { kind: "primary", glyph: "plus", attrs: { "data-key": "wk-empty-new" } }),
           btn("AI에게 초안 시키기", () => assistNew({ folder }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] })]
-      : emptyState({ glyph: "book", title: "왼쪽에서 문서를 고르거나 새 노트를 만드세요",
-        text: "노트는 사람이 쓰는 문서입니다. AI가 정리한 문서와 서로 링크할 수 있습니다.",
+      : [emptyState({ glyph: "book", title: "문서를 열거나 새 노트를 만드세요",
+        text: "직접 쓴 노트와 자료에서 정리한 문서를 서로 연결할 수 있습니다.",
         actions: [openList(), btn("새 노트", () => tree.newNote({ folder: folder || undefined }),
           { kind: "primary", glyph: "plus", attrs: { "data-key": "wk-empty-new" } }),
-        btn("AI에게 초안 시키기", () => assistNew({ folder: folder || undefined }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] }));
+        btn("AI에게 초안 시키기", () => assistNew({ folder: folder || undefined }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] }), wikiHome()]);
     col.classList.remove("editing");
     layout();
     if (phone && !wasShown) col.querySelector("[data-key=wk-back]")?.focus({ preventScroll: true });
@@ -1475,7 +1539,7 @@ function paintPage() {
   const entry = entryOf(page.path);
   if (!found) {
     fill(col, h("div", { class: "wk-head" }, back, crumbs(entry?.folder ?? ""),
-      h("div", { class: "wk-title" }, h("h2", null, entry?.title || folderName(page.path.replace(/\.md$/, ""))))),
+      h("div", { class: "wk-title" }, h("h2", null, entry?.title || folderName(stemOf(page.path))))),
     h("div", { class: "wk-scroll" }, error ? [callout("warn", h("p", { class: "message" }, error.message)),
       h("div", { class: "row" }, btn("다시 보기", () => { page.error = null; paintPage(); loadPage(); },
         { kind: "small", attrs: { "data-key": "wk-again" } }))] : skeleton()));
@@ -1677,7 +1741,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
   if (held) edit.hold = held;
   ownership(edit, found);
   edit.ed = createEditor({
-    title: found.title, describedby: "wk-edit-help", text: body,
+    title: found.title, describedby: "wk-edit-help", text: body, mdx: typeOf(path) === "mdx",
     upload: (file) => app.api(`${app.base(edit.project)}/wiki/assets`, "POST", file),
     uploadDoc: (file) => app.api(`${app.base(edit.project)}/wiki/html`, "POST", file),
     imagePath: (name) => imagePath(edit.path, name),
@@ -1757,7 +1821,7 @@ function setView(value) {
   // A text the parser gives up on has no blocks to pick: the source is opened.
   if (next === "block" && tooBigToDraw(edit ? edit.ed.value() : withoutFront(found.text))) {
     next = "edit";
-    toast("문서가 커서 마크다운으로 엽니다.");
+    if (!noBlocks()) toast("문서가 커서 마크다운으로 엽니다.");
   }
   const was = edit?.view;
   const now = edit || newEdit(found, next);
@@ -1766,7 +1830,10 @@ function setView(value) {
   focusEditor(now, was);
 }
 
-const tooBigToDraw = (text) => text.length > WHOLE || markdown.parse(unmarked(text), { wiki: true })[0]?.pre === true;
+// An `.mdx` note has no block view (docs/design-mdx.md D10): the textarea writes what was typed, nothing re-writes it.
+const noBlocks = (path = page?.path) => typeOf(path) === "mdx";
+const tooBigToDraw = (text, path = page?.path) => noBlocks(path) || text.length > WHOLE
+  || markdown.parse(unmarked(text), { wiki: true })[0]?.pre === true;
 
 // The keyboard into the editor of the view in use.
 function focusEditor(edit, was = null) {
@@ -1817,7 +1884,8 @@ function showSplitHelp(on, for_ = 0) {
 }
 
 function modeSeg(view) {
-  const items = [["read", "읽기"], ["block", "편집"], ["edit", "마크다운"], ["split", "나란히"]]
+  const source = noBlocks();   // MDX: 읽기 · 원문 · 나란히 (no block view)
+  const items = (source ? [["read", "읽기"], ["edit", "원문"], ["split", "나란히"]] : [["read", "읽기"], ["block", "편집"], ["edit", "마크다운"], ["split", "나란히"]])
     .filter(([value]) => value !== "split" || app.state.mode !== "app");
   const off = !canSplit;
   const seg = h("fieldset", { class: "wk-modes" }, h("legend", { class: "sr" }, "보기 방식"),
@@ -1825,7 +1893,7 @@ function modeSeg(view) {
       const split = value === "split";
       const input = h("input", { type: "radio", name: "wk-mode", value, checked: view === value,
         "aria-disabled": split && off ? "true" : null, "aria-describedby": split && off ? "wk-split-help" : null,
-        "data-key": value === "block" ? "wk-edit" : `wk-mode-${value}`,
+        "data-key": value === "block" || (source && value === "edit") ? "wk-edit" : `wk-mode-${value}`,
         onchange: (e) => {
           if (split && !canSplit) {   // refused: the radio of the mode in use is checked again, and the reason shown
             e.currentTarget.checked = false;
@@ -1839,7 +1907,8 @@ function modeSeg(view) {
         input.addEventListener("focus", () => { if (!canSplit) showSplitHelp(true); });
         input.addEventListener("blur", () => showSplitHelp(false));
       }
-      const label = h("label", { title: split && off ? SPLIT_TIP : null, "data-tip": split && off ? SPLIT_TIP : null }, input, h("span", null, word));
+      const tip = split && off ? SPLIT_TIP : source && value === "edit" ? "MDX 노트는 원문으로 편집합니다" : null;
+      const label = h("label", { title: tip, "data-tip": tip }, input, h("span", null, word));
       if (split) {
         label.addEventListener("pointerenter", () => { if (!canSplit) showSplitHelp(true); });
         label.addEventListener("pointerleave", () => { if (document.activeElement !== input) showSplitHelp(false); });
@@ -1864,9 +1933,13 @@ function barOf(found, edit, view, editable) {
     ...(writing ? [{ label: "날짜와 시간", icon: "plus", hint: "F5", key: "wk-menu-date", onSelect: () => insertDate(edit) }] : []),
     ...(writing && source ? [{ label: "자동 줄 바꿈", check: true, checked: wrap, hint: "Alt+Z", key: "wk-menu-wrap", onSelect: toggleWrap }] : []),
     ...(found.kind !== "index" ? [{ label: "복사본 만들기", icon: "copy", hint: `${MOD_WORD}+Shift+S`, key: "wk-menu-copy", onSelect: copyPage }] : []),
+    ...(editable && found.kind !== "index" && !found.built ? [{ label: typeOf(page.path) === "mdx" ? "마크다운으로 바꾸기" : "MDX로 바꾸기",
+      icon: "edit", key: "wk-menu-convert", onSelect: () => tree.convertPage(entryOf(page.path) || { ...page.data, path: page.path }) }] : []),
     { label: "인쇄", icon: "print", hint: `${MOD_WORD}+P`, key: "wk-menu-print", onSelect: printPage },
     { label: "PDF로 저장", icon: "down", key: "wk-menu-pdf", onSelect: pdfPage },
     { label: "공유…", icon: "export", key: "wk-menu-share", onSelect: sharePage },
+    ...(found.kind !== "index" ? [{ label: "마인드맵 만들기", icon: "mindmap", key: "wk-menu-mindmap",
+      onSelect: () => mindmapjobs.createFrom(app, { type: "notes", paths: [page.path] }, { what: `노트 '${found.title}'`, title: found.title }) }] : []),
     ...(editable && found.kind !== "index" ? [{ label: "받은 파일로 변경 요청…", icon: "up", key: "wk-menu-request",
       onSelect: () => requestFromFile(app, page.path, { changed: afterCheck }) }] : []),
     ...(found.kind !== "index" ? [{ label: "그림·HTML 속 글자…", icon: "image", key: "wk-menu-readtext",
@@ -1881,12 +1954,12 @@ function barOf(found, edit, view, editable) {
     { label: "단축키", icon: "help", hint: "?", key: "wk-keys", onSelect: openKeys }]), { cls: "small" });
   more.setAttribute("data-key", "wk-more");
   more.setAttribute("aria-haspopup", "menu");
-  const assist = editable && app.state.status?.ai ? assistButton() : null;
+  const assist = (compact || app.state.mode !== "app") && editable && app.state.status?.ai ? assistButton() : null;
   if (compact) {
     // One row `‹ 목록 · save state`, then the mode and 정보 · ⋯.
     const back = btn("목록", toList, { kind: "quiet small only-app", glyph: "left", attrs: { "data-key": "wk-back" } });
-    return [h("div", { class: "wk-bar wk-top" }, back, state, h("span", { class: "grow" })),
-      h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), assist, notechat.opener(), infoButton(toggleInfo), more)];
+    return [h("div", { class: "wk-bar wk-top" }, back, h("span", { class: "wk-current" }, found.title), state, assist),
+      h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), notechat.opener(), infoButton(toggleInfo), more)];
   }
   const parts = [modes];
   parts.push(state, h("span", { class: "grow" }), shareChip(app, page.path, () => sharePage("link")));
@@ -2734,7 +2807,7 @@ async function takeLatest(edit) {
 
 // --- earlier versions (design wiki autosave §7) -----------------------------------------------------------------
 
-const WHY = { edit: "고치기 전", session: "확정이던 글", ai: "AI 적용 전", overwrite: "덮어쓰기 전", restore: "되돌리기 전",
+const WHY = { convert: "형식을 바꾸기 전", edit: "고치기 전", session: "확정이던 글", ai: "AI 적용 전", overwrite: "덮어쓰기 전", restore: "되돌리기 전",
   mine: "내 글", picture: "그림 바꾸기 전", request: "변경 요청 반영 전",
   job: "예약 작업이 쓰기 전", peer: "다른 PC가 고치기 전" };
 const historyUrl = (project, path) => `${app.base(project)}/wiki/history/${path.split("/").map(encodeURIComponent).join("/")}`;
@@ -2995,7 +3068,7 @@ async function undoProposal(edit) {
 function assistNew(given = {}) {
   const known = given.options ? { options: given.options, start: given.folder } : tree.noteFolders(given.folder);
   openAssist({ mode: "new", folders: known.options, folder: known.start,
-    ask: given.ask || (given.title ? `"${given.title}" 문서를 만들어 줘.` : "") });
+    ask: given.ask || (given.title ? `"${given.title}" 문서를 만들어 줘.` : ""), type: given.type });
 }
 
 // A new note the model wrote is on the disk already (the server saved it): the list shows it now. If the list cannot
@@ -3010,7 +3083,7 @@ async function savedNote(project, path) {
 
 async function createJob(result, how) {
   const turn = app.state.turn;
-  const made = await app.api(`${app.base()}/wiki/tree/note`, "POST", { folder: how.folder, title: how.title.trim() });
+  const made = await app.api(`${app.base()}/wiki/tree/note`, "POST", { folder: how.folder, title: how.title.trim(), ...(how.type === "mdx" ? { type: "mdx" } : {}) });
   if (turn !== app.state.turn) return;
   const found = await app.api(pageUrl(argOf(made.path).rest));
   await app.api(`${app.base()}/wiki/drafts/${made.path.split("/").map(encodeURIComponent).join("/")}`, "PUT",

@@ -9,23 +9,24 @@ import pytest
 from askdb import web
 from test_web import client
 
-PAGES = {"index.html", "app.css", "chat.css", "explorer.css",
-          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "notechat.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css", "research.css", "autoorg.css",
-          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "layoutqa.css", "relpics.css", "agent.css", "hub.css",
+PAGES = {"index.html", "askdb.svg", "app.css", "chat.css", "explorer.css",
+          "tabs.css", "board.css", "files.css", "diff.css", "evals.css", "wiki.css", "wikiedit.css", "notechat.css", "show.css", "cite.css", "spectrust.css", "models.css", "connections.css", "research.css", "perf.css", "autoorg.css",
+          "shell.css", "sources.css", "views.css", "data.css", "repo.css", "jobs.css", "layout.css", "treefold.css", "keywords.css", "layoutqa.css", "relpics.css", "agent.css", "hub.css", "mindmap.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css", "treekinds.css", "dashtree.css",  # the desktop app's 연결 선택
-          "look.css", "look.json", "chart.css", "dashapp.css", "fit.css", "busy.css", "schedule.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
+          "look.css", "look.json", "chart.css", "dashapp.css", "fit.css", "busy.css", "schedule.css", "visualplan.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
 SCRIPTS = {"look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
-           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js",
+           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js", "repowiki.js",
            "wikiai.js", "aijobs.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wavediagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
-           "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "qrcode.js", "sharemode.js", "remote.js", "searchsettings.js", "wikisettings.js", "basis.js",
+           "wikitext.js", "wikipath.js", "mdx.js", "mdxview.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "qrcode.js", "sharemode.js", "remote.js", "searchsettings.js", "wikisettings.js", "wikiconfirm.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
            "connections.js", "subworksettings.js", "agent.js", "agentjobs.js", "agentsubs.js", "agentshare.js", "agenthub.js", "agentinbox.js", "hub.js",
-           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashlayout.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "autoorg.js", "extensions.js", "progressbar.js", "fit.js", "busymodel.js", "busy.js", "scrollbottom.js", "notechat.js", "noteref.js", "notescope.js", "layoutqa.js", "tableqa.js",
-           "schedule.js", "scheduleview.js", "scheduletimeline.js", "schedulecard.js", "wikischedule.js", "wikisend.js", "keyscroll.js"}  # the native selection window and the paths written the way their computer writes them
+           "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashlayout.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "perfline.js", "autoorg.js", "orgtree.js", "extensions.js", "progressbar.js", "fit.js", "busymodel.js", "busy.js", "selection.js", "treestore.js", "quickjump.js", "performance.js", "statssettings.js", "scrollbottom.js", "notechat.js", "noteref.js", "notescope.js", "layoutqa.js", "tableqa.js",
+           "schedule.js", "scheduleview.js", "scheduletimeline.js", "schedulecard.js", "wikischedule.js", "wikisend.js", "keyscroll.js", "visualplan.js",
+           "mindmapmodel.js", "mindmaplayout.js", "mindmap.js", "mindmapedit.js", "mindmapjobs.js", "projname.js"}  # the native selection window and the paths written the way their computer writes them
 BANNED = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
           'setAttribute("style"', ".cssText", "sessionStorage", "DOMParser", "createContextualFragment", "srcdoc",
           "allow-scripts", "allow-same-origin", "allow-top-navigation", "allow-popups")
@@ -130,7 +131,7 @@ def test_the_page_and_the_style_sheets_load_nothing_from_outside():
 
 
 WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikimenu.js", "wikimd.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
-                "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "tablewin.js", "wikishare.js", "sharesettings.js", "wikisettings.js")
+                "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "wikipath.js", "mdx.js", "mdxview.js", "tablewin.js", "wikishare.js", "sharesettings.js", "wikisettings.js")
 
 
 @pytest.mark.parametrize("name", ["diff.js", "files.js", "gitview.js", *WIKI_SCRIPTS, "wikiai.js", "wikinotes.js", "show.js",
@@ -649,8 +650,8 @@ def test_the_menu_rows_and_the_first_is_called_conversation():
     read = static_files()
     page, app, sources = read["index.html"], read["app.js"], read["sources.js"]
     menu = re.search(r'<nav id="tabs".*?</nav>', page, re.S).group(0)
-    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "sources", "agent", "hub", "wiki", "settings"]
-    assert re.findall(r'<span class="label">([^<]*)</span>', menu) == ["대화", "대시보드", "자료", "에이전트", "중계 서버", "위키", "설정"]
+    assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "wiki", "sources", "agent", "hub", "settings"]
+    assert re.findall(r'<span class="label">([^<]*)</span>', menu) == ["대화", "대시보드", "위키", "자료", "에이전트", "중계 서버", "설정"]
     assert 'ask: "대화"' in app and "대화, 답변 중" in app and "질문, 답변 중" not in app
     assert "설정, 기준 확인 필요" in app and 'go("sql"' not in sources
     assert "a[data-view=sql]" not in read["shell.css"]
@@ -672,7 +673,7 @@ def test_views_without_a_menu_row_keep_their_addresses():
 def test_the_sidebar_has_one_slot_for_each_menu_row():
     read = static_files()
     page, app = read["index.html"], read["app.js"]
-    assert re.findall(r'<div class="pn" data-sec="(\w+)"', page) == ["ask", "dash", "sources", "agent", "hub", "wiki", "settings"]
+    assert re.findall(r'<div class="pn" data-sec="(\w+)"', page) == ["ask", "dash", "wiki", "sources", "agent", "hub", "settings"]
     # Tab goes project, menu, panel, foot, main
     order = [page.index(mark) for mark in ('id="projbtn"', 'id="tabs"', 'id="panel"', 'id="statusbar"', 'id="main"')]
     assert order == sorted(order)

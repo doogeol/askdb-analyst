@@ -8,6 +8,16 @@
 .dv-intro h1{font:var(--f-h2)}
 .dv-sentence{overflow-wrap:anywhere;text-wrap:balance}
 .dv-formbox,.dv-resultbox{min-width:0}
+.dv-preset-home.pn-away{display:none}
+.dv-preset-home{width:100%}
+.dv-presets{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2);min-width:0;overflow:auto}
+.dv-presets .pn-cap{padding:var(--sp-2) var(--sp-3)}
+.dv-presets .btn{min-height:var(--ctl);justify-content:flex-start;color:var(--ink2);font:var(--f-ui)}
+.dv-presets .btn[aria-pressed=true]{color:var(--accent-ink);background:var(--accent-soft);font-weight:var(--w-med)}
+.dv-preset-home .dv-presets{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:var(--sp-2);padding:var(--sp-1)}
+.dv-preset-home .dv-presets .pn-cap{display:none}
+.dv-preset-home .dv-presets .btn{justify-content:center;border-color:var(--line);padding-inline:var(--sp-1)}
+@media (forced-colors:active){.dv-presets .btn[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
 
 /* the form (design 6.3): one 36 px row from 960 px of the main area (left · swap · right · context and compare), two
    columns of sides from 720 (compare under them), stacked below. A side has a head (label 12/700 at the left, kind

@@ -282,6 +282,9 @@ def test_script_errors_are_unavailable_in_korean(code, text):
     with pytest.raises(OL.Unavailable, match=text) as caught:
         OL.call("folders", run)
     assert "denied" not in str(caught.value)
+    if code == "new_outlook":
+        for word in ("COM", ".eml", ".msg", "폴더", "클래식 Outlook"):
+            assert word in str(caught.value)
 
 
 def test_an_unfinished_answer_is_not_taken_as_complete():
@@ -794,7 +797,7 @@ def test_the_add_dialog_offers_it_as_experimental_with_consent():
     assert '"outlook-live"' in text and "Outlook 앱에서 읽기 (실험적)" in text
     assert '"data-key", "add-outlook-consent"' in text
     assert 'kind === "outlook-live" && !outlookSure.checked' in text  # 추가 stays off until the box is ticked
-    for words in ("클래식 Outlook", "새 Outlook은 지원하지 않습니다", "보안 확인 창", "보내거나 지우거나 바꾸지 않고",
+    for words in ("클래식 Outlook", "새 Outlook은 지원하지 않습니다", "add-outlook-as-folder", "보안 확인 창", "보내거나 지우거나 바꾸지 않고",
                   "/sources/outlook-live/folders", "/outlook-live`", "지운 편지함과 정크 메일은 읽지 않습니다"):
         assert words in text, words
     start = text.index("// --- Outlook 앱에서 읽기")

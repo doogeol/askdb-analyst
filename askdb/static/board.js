@@ -185,6 +185,7 @@ async function load(force = false) {
     computing = new Set();
     error = failure;
     paint();
+    if (failure?.status === 404) app.reloadTree?.("dash");  // listed but gone (deleted in another window): the tree follows
   }
 }
 

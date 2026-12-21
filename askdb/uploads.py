@@ -447,6 +447,7 @@ def listing(project: Project, source: dict) -> dict:
     loaded: set[str] = set()
     notes: dict[str, list[str]] = {}
     synced = 0.0
+    ledger = {}
     try:
         synced = project.warehouse.stat().st_mtime
         name = source["name"]
@@ -458,13 +459,20 @@ def listing(project: Project, source: dict) -> dict:
             # `file`, `file:lines`, `file:column` or `file#sheet`; stored names hold no : or #.
             key = path if path in files else re.split(r"[#:]", path, maxsplit=1)[0]
             notes.setdefault(key, []).append(reason)
+        with contextlib.suppress(QueryError):  # older warehouses have no upload ledger
+            ledger = {row["path"]: (row["bytes"], row["mtime_ns"]) for row in
+                      _column(project, name, "struct_pack(path := path, bytes := bytes, mtime_ns := mtime_ns)",
+                              "agents.uploads")}
     except (OSError, QueryError):
         synced, loaded, notes = 0.0, set(), {}  # no warehouse yet, or one that cannot be read
     rows = []
     for rel, path in files.items():
         info = path.stat()
-        # Written after the sync: what the warehouse says is about an earlier content.
-        old = info.st_mtime <= synced
+        # A replacement can arrive during a sync, before the new warehouse is published.
+        # The ledger records the precise version seen on opening the file, even for an empty sheet.
+        old = ledger[rel] == (info.st_size, info.st_mtime_ns) if rel in ledger else info.st_mtime <= synced
+        if old and rel in ledger and rel not in loaded and not notes.get(rel):
+            notes[rel] = ["읽을 수 있는 내용이 없습니다."]
         state = "ready" if old and rel in loaded else "failed" if old and rel in notes else "pending"
         rows.append({"path": rel, "bytes": info.st_size, "state": state, "notes": notes.get(rel, []) if old else [],
                      "added_at": dt.datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")})

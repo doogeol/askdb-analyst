@@ -1,0 +1,1018 @@
+[
+ {
+  "name": "callout type note",
+  "source": "<Callout type=\"note\">\nbody\n</Callout>\n",
+  "lowered": "> [!note]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type info",
+  "source": "<Callout type=\"info\">\nbody\n</Callout>\n",
+  "lowered": "> [!info]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type tip",
+  "source": "<Callout type=\"tip\">\nbody\n</Callout>\n",
+  "lowered": "> [!tip]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type warn",
+  "source": "<Callout type=\"warn\">\nbody\n</Callout>\n",
+  "lowered": "> [!warn]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type caution",
+  "source": "<Callout type=\"caution\">\nbody\n</Callout>\n",
+  "lowered": "> [!caution]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type warning",
+  "source": "<Callout type=\"warning\">\nbody\n</Callout>\n",
+  "lowered": "> [!warn]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type danger",
+  "source": "<Callout type=\"danger\">\nbody\n</Callout>\n",
+  "lowered": "> [!caution]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type error",
+  "source": "<Callout type=\"error\">\nbody\n</Callout>\n",
+  "lowered": "> [!caution]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type success",
+  "source": "<Callout type=\"success\">\nbody\n</Callout>\n",
+  "lowered": "> [!tip]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type weird",
+  "source": "<Callout type=\"weird\">\nbody\n</Callout>\n",
+  "lowered": "> [!note]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type INFO",
+  "source": "<Callout type=\"INFO\">\nbody\n</Callout>\n",
+  "lowered": "> [!info]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout type empty",
+  "source": "<Callout type=\"\">\nbody\n</Callout>\n",
+  "lowered": "> [!note]\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "callout without type or title",
+  "source": "<Callout>\nbody\n</Callout>\n",
+  "lowered": "> [!note]\n> body\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 3,
+     "name": "Callout",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 2,
+       "end": 2,
+       "text": "body"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "callout title escaping",
+  "source": "<Callout title=\"a *b* [c] <d> | e\">\nx\n</Callout>\n",
+  "lowered": "> [!note] a \\*b\\* \\[c\\] \\<d\\> \\| e\n> x\n",
+  "notes": []
+ },
+ {
+  "name": "callout multi paragraph and list",
+  "source": "<Callout type=\"tip\" title=\"T\">\nfirst\n\n- a\n- b\n\nlast\n</Callout>\n",
+  "lowered": "> [!tip] T\n> first\n>\n> - a\n> - b\n>\n> last\n",
+  "notes": []
+ },
+ {
+  "name": "callout empty",
+  "source": "<Callout type=\"info\" title=\"Only title\"></Callout>\n",
+  "lowered": "> [!info] Only title\n",
+  "notes": []
+ },
+ {
+  "name": "callout with fence child",
+  "source": "<Callout>\nbefore\n\n```js\nconst a = 1\n```\n\nafter\n</Callout>\n",
+  "lowered": "> [!note]\n> before\n>\n> ```js\n> const a = 1\n> ```\n>\n> after\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 9,
+     "name": "Callout",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 2,
+       "end": 2,
+       "text": "before"
+      },
+      {
+       "type": "fence",
+       "line": 4,
+       "end": 6,
+       "lang": "js",
+       "text": "const a = 1"
+      },
+      {
+       "type": "md",
+       "line": 8,
+       "end": 8,
+       "text": "after"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "callout fence containing backticks",
+  "source": "<Callout>\n````md\n```js\nx\n```\n````\n</Callout>\n",
+  "lowered": "> [!note]\n> ````md\n> ```js\n> x\n> ```\n> ````\n",
+  "notes": []
+ },
+ {
+  "name": "tabs with labels",
+  "source": "<Tabs>\n<Tab label=\"A\">\none\n</Tab>\n<Tab label=\"B\">\ntwo\n</Tab>\n</Tabs>\n",
+  "lowered": "**A**\n\none\n\n**B**\n\ntwo\n",
+  "notes": []
+ },
+ {
+  "name": "tabs default labels",
+  "source": "<Tabs>\n<Tab>\none\n</Tab>\n<Tab>\ntwo\n</Tab>\n</Tabs>\n",
+  "lowered": "**탭 1**\n\none\n\n**탭 2**\n\ntwo\n",
+  "notes": []
+ },
+ {
+  "name": "tabs with other children",
+  "source": "<Tabs>\nintro text\n\n<Tab label=\"A\">a</Tab>\n</Tabs>\n",
+  "lowered": "intro text\n\n**A**\n\na\n",
+  "notes": []
+ },
+ {
+  "name": "tab alone",
+  "source": "<Tab label=\"Solo\">\nsolo text\n</Tab>\n",
+  "lowered": "**Solo**\n\nsolo text\n",
+  "notes": []
+ },
+ {
+  "name": "details summary prop",
+  "source": "<Details summary=\"More *info*\">\nhidden\n</Details>\n",
+  "lowered": "**More \\*info\\***\n\nhidden\n",
+  "notes": []
+ },
+ {
+  "name": "details title prop",
+  "source": "<Details title=\"Heading\">\nhidden\n</Details>\n",
+  "lowered": "**Heading**\n\nhidden\n",
+  "notes": []
+ },
+ {
+  "name": "details default summary",
+  "source": "<Details>\nhidden\n</Details>\n",
+  "lowered": "**자세히**\n\nhidden\n",
+  "notes": []
+ },
+ {
+  "name": "details summary child",
+  "source": "<Details>\n<summary>Child **sum**</summary>\n\nhidden\n</Details>\n",
+  "lowered": "**Child \\*\\*sum\\*\\***\n\nhidden\n",
+  "notes": []
+ },
+ {
+  "name": "accordion",
+  "source": "<Accordion title=\"Q?\">\nA.\n</Accordion>\n",
+  "lowered": "**Q?**\n\nA.\n",
+  "notes": []
+ },
+ {
+  "name": "steps with steps",
+  "source": "<Steps>\n<Step title=\"First\">\nDo a.\n\nMore a.\n</Step>\n<Step>\nDo b.\n</Step>\n</Steps>\n",
+  "lowered": "1. **First**\n\n   Do a.\n\n   More a.\n\n2. **단계 2**\n\n   Do b.\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 10,
+     "name": "Steps",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "element",
+       "line": 2,
+       "end": 6,
+       "name": "Step",
+       "known": true,
+       "props": {
+        "title": "First"
+       },
+       "refused": [],
+       "children": [
+        {
+         "type": "md",
+         "line": 3,
+         "end": 5,
+         "text": "Do a.\n\nMore a."
+        }
+       ]
+      },
+      {
+       "type": "element",
+       "line": 7,
+       "end": 9,
+       "name": "Step",
+       "known": true,
+       "props": {},
+       "refused": [],
+       "children": [
+        {
+         "type": "md",
+         "line": 8,
+         "end": 8,
+         "text": "Do b."
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "steps without step",
+  "source": "<Steps>\n1. one\n2. two\n</Steps>\n",
+  "lowered": "1. one\n2. two\n",
+  "notes": []
+ },
+ {
+  "name": "steps mixed",
+  "source": "<Steps>\nintro\n\n<Step title=\"S\">x</Step>\n</Steps>\n",
+  "lowered": "intro\n\n1. **S**\n\n   x\n",
+  "notes": []
+ },
+ {
+  "name": "step alone",
+  "source": "<Step title=\"Alone\">\ntext\n</Step>\n",
+  "lowered": "1. **Alone**\n\n   text\n",
+  "notes": []
+ },
+ {
+  "name": "card title and href",
+  "source": "<Card title=\"T *x*\" href=\"https://example.com/a\">\nbody\n</Card>\n",
+  "lowered": "**[T \\*x\\*](https://example.com/a)**\n\nbody\n",
+  "notes": []
+ },
+ {
+  "name": "card relative href",
+  "source": "<Card title=\"T\" href=\"../page.md\">\nbody\n</Card>\n",
+  "lowered": "**[T](../page.md)**\n\nbody\n",
+  "notes": []
+ },
+ {
+  "name": "card mailto",
+  "source": "<Card title=\"Mail\" href=\"mailto:a@b.co\">x</Card>\n",
+  "lowered": "**[Mail](mailto:a@b.co)**\n\nx\n",
+  "notes": []
+ },
+ {
+  "name": "card title only",
+  "source": "<Card title=\"Only\">\nbody\n</Card>\n",
+  "lowered": "**Only**\n\nbody\n",
+  "notes": []
+ },
+ {
+  "name": "card href only",
+  "source": "<Card href=\"https://example.com/x_y\">\nbody\n</Card>\n",
+  "lowered": "**[https://example.com/x\\_y](https://example.com/x_y)**\n\nbody\n",
+  "notes": []
+ },
+ {
+  "name": "card without props",
+  "source": "<Card>\nbody\n</Card>\n",
+  "lowered": "body\n",
+  "notes": []
+ },
+ {
+  "name": "card href with space",
+  "source": "<Card title=\"T\" href=\"my page.md\">\nbody\n</Card>\n",
+  "lowered": "**T**\n\nbody\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "card href with parens",
+  "source": "<Card title=\"T\" href=\"a(b).md\">body</Card>\n",
+  "lowered": "**T**\n\nbody\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "href"
+   }
+  ]
+ },
+ {
+  "name": "card grid",
+  "source": "<CardGrid>\n<Card title=\"A\">a</Card>\n<Card title=\"B\">b</Card>\n</CardGrid>\n",
+  "lowered": "**A**\n\na\n\n**B**\n\nb\n",
+  "notes": []
+ },
+ {
+  "name": "badge block",
+  "source": "<Badge>New</Badge>\n",
+  "lowered": "`New`\n",
+  "notes": []
+ },
+ {
+  "name": "badge inline with backtick",
+  "source": "x <Badge>a`b</Badge> y\n",
+  "lowered": "x `a'b` y\n",
+  "notes": []
+ },
+ {
+  "name": "badge empty",
+  "source": "x <Badge></Badge> y\n",
+  "lowered": "x  y\n",
+  "notes": []
+ },
+ {
+  "name": "badge self closing",
+  "source": "x <Badge/> y\n",
+  "lowered": "x  y\n",
+  "notes": []
+ },
+ {
+  "name": "table data objects",
+  "source": "<Table data={[{ name: \"a\", n: 1 }, { name: \"b\", n: 2, extra: true }]} />\n",
+  "lowered": "| name | n | extra |\n| --- | --- | --- |\n| a | 1 |  |\n| b | 2 | true |\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Table",
+     "known": true,
+     "props": {
+      "data": [
+       {
+        "name": "a",
+        "n": {
+         "$n": "1"
+        }
+       },
+       {
+        "name": "b",
+        "n": {
+         "$n": "2"
+        },
+        "extra": true
+       }
+      ]
+     },
+     "refused": [],
+     "children": [],
+     "src": "<Table data={[{ name: \"a\", n: 1 }, { name: \"b\", n: 2, extra: true }]} />"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "table data arrays",
+  "source": "<Table data={[[\"h1\", \"h2\"], [\"a\", 1], [\"b\"]]} />\n",
+  "lowered": "| h1 | h2 |\n| --- | --- |\n| a | 1 |\n| b |  |\n",
+  "notes": []
+ },
+ {
+  "name": "table cell kinds",
+  "source": "<Table data={[[\"k\", \"v\"], [\"s\", \"a|b *c*\"], [\"n\", 3.5], [\"t\", true], [\"f\", false], [\"z\", null], [\"a\", [1, 2]], [\"o\", {x: 1}]]} />\n",
+  "lowered": "| k | v |\n| --- | --- |\n| s | a\\|b \\*c\\* |\n| n | 3.5 |\n| t | true |\n| f | false |\n| z |  |\n| a | […] |\n| o | {…} |\n",
+  "notes": []
+ },
+ {
+  "name": "table code cell",
+  "source": "<Table data={[[\"h\"], [\"x\"]]} />\n",
+  "lowered": "| h |\n| --- |\n| x |\n",
+  "notes": []
+ },
+ {
+  "name": "table csv fence",
+  "source": "<Table>\n```csv\nname,count\nalpha,1\n\"be,ta\",2\n\"quo\"\"te\",3\n```\n</Table>\n",
+  "lowered": "| name | count |\n| --- | --- |\n| alpha | 1 |\n| be,ta | 2 |\n| quo\"te | 3 |\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 8,
+     "name": "Table",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "fence",
+       "line": 2,
+       "end": 7,
+       "lang": "csv",
+       "text": "name,count\nalpha,1\n\"be,ta\",2\n\"quo\"\"te\",3"
+      }
+     ],
+     "src": "<Table>\n```csv\nname,count\nalpha,1\n\"be,ta\",2\n\"quo\"\"te\",3\n```\n</Table>"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "table csv multiline cell",
+  "source": "<Table>\n```csv\na,b\n\"line1\nline2\",x\n```\n</Table>\n",
+  "lowered": "| a | b |\n| --- | --- |\n| line1 line2 | x |\n",
+  "notes": []
+ },
+ {
+  "name": "table json fence",
+  "source": "<Table>\n```json\n[{\"a\": 1, \"b\": \"two\"}, {\"a\": 3}]\n```\n</Table>\n",
+  "lowered": "| a | b |\n| --- | --- |\n| 1 | two |\n| 3 |  |\n",
+  "notes": []
+ },
+ {
+  "name": "table const data",
+  "source": "export const t = [[\"h\"], [\"v\"]]\n\n<Table data={t} />\n",
+  "lowered": "| h |\n| --- |\n| v |\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "table key order is first seen",
+  "source": "<Table data={[{ \"b\": 1, \"a\": 2 }, { \"c\": 3, \"a\": 4 }]} />\n",
+  "lowered": "| b | a | c |\n| --- | --- | --- |\n| 1 | 2 |  |\n|  | 4 | 3 |\n",
+  "notes": []
+ },
+ {
+  "name": "table numeric keys keep order",
+  "source": "<Table data={[{ \"2\": \"x\", \"1\": \"y\" }]} />\n",
+  "lowered": "| 2 | 1 |\n| --- | --- |\n| x | y |\n",
+  "notes": []
+ },
+ {
+  "name": "table bad data not a literal",
+  "source": "<Table data={load()} />\n",
+  "lowered": "```mdx\n<Table data={load()} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Table"
+   }
+  ]
+ },
+ {
+  "name": "table bad data wrong shape",
+  "source": "<Table data={[1, 2, 3]} />\n",
+  "lowered": "```mdx\n<Table data={[1, 2, 3]} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Table"
+   }
+  ]
+ },
+ {
+  "name": "table no data",
+  "source": "<Table />\n",
+  "lowered": "```mdx\n<Table />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Table"
+   }
+  ]
+ },
+ {
+  "name": "table empty array",
+  "source": "<Table data={[]} />\n",
+  "lowered": "```mdx\n<Table data={[]} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Table"
+   }
+  ]
+ },
+ {
+  "name": "table bad json fence",
+  "source": "<Table>\n```json\n{nope\n```\n</Table>\n",
+  "lowered": "````mdx\n<Table>\n```json\n{nope\n```\n</Table>\n````\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Table"
+   }
+  ]
+ },
+ {
+  "name": "chart csv",
+  "source": "<Chart type=\"line\" title=\"Sales *Q1*\">\n```csv\nmonth,sales,cost\nJan,10,4\nFeb,20,5\n```\n</Chart>\n",
+  "lowered": "**Sales \\*Q1\\***\n\n| month | sales | cost |\n| --- | --- | --- |\n| Jan | 10 | 4 |\n| Feb | 20 | 5 |\n",
+  "notes": []
+ },
+ {
+  "name": "chart data objects",
+  "source": "<Chart type=\"bar\" data={[{ x: \"a\", y: 1 }, { x: \"b\", y: 2 }]} />\n",
+  "lowered": "| x | y |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n",
+  "notes": []
+ },
+ {
+  "name": "chart x and series",
+  "source": "<Chart type=\"area\" title=\"T\" x={[\"a\", \"b\", \"c\"]} series={[{ name: \"s1\", values: [1, 2, 3] }, { name: \"s2\", values: [4, 5] }]} />\n",
+  "lowered": "**T**\n\n|  | s1 | s2 |\n| --- | --- | --- |\n| a | 1 | 4 |\n| b | 2 | 5 |\n| c | 3 |  |\n",
+  "notes": []
+ },
+ {
+  "name": "chart donut no title",
+  "source": "<Chart type=\"donut\" data={[[\"label\", \"v\"], [\"a\", 1]]} />\n",
+  "lowered": "| label | v |\n| --- | --- |\n| a | 1 |\n",
+  "notes": []
+ },
+ {
+  "name": "chart bad series",
+  "source": "<Chart x={[1]} series=\"nope\" />\n",
+  "lowered": "```mdx\n<Chart x={[1]} series=\"nope\" />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Chart"
+   }
+  ]
+ },
+ {
+  "name": "chart bad data",
+  "source": "<Chart data={thing} />\n",
+  "lowered": "```mdx\n<Chart data={thing} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Chart"
+   }
+  ]
+ },
+ {
+  "name": "kanban data",
+  "source": "<Kanban data={[{ title: \"Todo\", items: [\"a\", \"b\", \"c\"] }, { title: \"Done\", items: [\"d\"] }]} />\n",
+  "lowered": "```kanban\n## Todo\n- a\n- b\n- c\n## Done\n- d\n```\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Kanban",
+     "known": true,
+     "props": {
+      "data": [
+       {
+        "title": "Todo",
+        "items": [
+         "a",
+         "b",
+         "c"
+        ]
+       },
+       {
+        "title": "Done",
+        "items": [
+         "d"
+        ]
+       }
+      ]
+     },
+     "refused": [],
+     "children": [],
+     "src": "<Kanban data={[{ title: \"Todo\", items: [\"a\", \"b\", \"c\"] }, { title: \"Done\", items: [\"d\"] }]} />"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "kanban json fence",
+  "source": "<Kanban>\n```json\n[{\"title\": \"One\", \"items\": [\"x\"]}, {\"title\": \"Two\", \"items\": []}]\n```\n</Kanban>\n",
+  "lowered": "```kanban\n## One\n- x\n## Two\n```\n",
+  "notes": []
+ },
+ {
+  "name": "kanban list child",
+  "source": "<Kanban>\n- Todo\n  - write\n  - test\n- Doing\n  - code\n- Done\n</Kanban>\n",
+  "lowered": "```kanban\n## Todo\n- write\n- test\n## Doing\n- code\n## Done\n```\n",
+  "notes": []
+ },
+ {
+  "name": "kanban bad data",
+  "source": "<Kanban data={[1]} />\n",
+  "lowered": "```mdx\n<Kanban data={[1]} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Kanban"
+   }
+  ]
+ },
+ {
+  "name": "kanban empty",
+  "source": "<Kanban />\n",
+  "lowered": "```mdx\n<Kanban />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Kanban"
+   }
+  ]
+ },
+ {
+  "name": "timeline data with text",
+  "source": "<Timeline data={[{ date: \"2026-01\", title: \"Start\", text: \"Began\" }, { date: \"2026-02\", title: \"Next\" }]} />\n",
+  "lowered": "```timeline\n- 2026-01 Start\n  메모: Began\n- 2026-02 Next\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline data without text",
+  "source": "<Timeline data={[{ date: \"2026-01\", title: \"Start\" }]} />\n",
+  "lowered": "```timeline\n- 2026-01 Start\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline arrays",
+  "source": "<Timeline data={[[\"d1\", \"t1\"], [\"d2\", \"t2\", \"x2\"]]} />\n",
+  "lowered": "```timeline\n- d1 t1\n- d2 t2\n  메모: x2\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline csv",
+  "source": "<Timeline>\n```csv\ndate,title,text\n2026-01,Start,begin\n2026-02,End,\n```\n</Timeline>\n",
+  "lowered": "```timeline\n- 2026-01 Start\n  메모: begin\n- 2026-02 End\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline json fence",
+  "source": "<Timeline>\n```json\n[{\"date\": \"d\", \"title\": \"t\"}]\n```\n</Timeline>\n",
+  "lowered": "```timeline\n- d t\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline list child",
+  "source": "<Timeline>\n- 2026-01: Kickoff\n- 2026-02: Launch: big\n- no colon here\n</Timeline>\n",
+  "lowered": "```timeline\n- 2026-01 Kickoff\n- 2026-02 Launch: big\n- no colon here\n```\n",
+  "notes": []
+ },
+ {
+  "name": "timeline bad",
+  "source": "<Timeline data={5} />\n",
+  "lowered": "```mdx\n<Timeline data={5} />\n```\n",
+  "notes": [
+   {
+    "code": "bad_data",
+    "line": 1,
+    "name": "Timeline"
+   }
+  ]
+ },
+ {
+  "name": "mermaid fence child",
+  "source": "<Mermaid>\n```mermaid\ngraph TD\n  A --> B\n```\n</Mermaid>\n",
+  "lowered": "```mermaid\ngraph TD\n  A --> B\n```\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 6,
+     "name": "Mermaid",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "fence",
+       "line": 2,
+       "end": 5,
+       "lang": "mermaid",
+       "text": "graph TD\n  A --> B"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "mermaid code prop",
+  "source": "<Mermaid code=\"graph LR; A-->B\" />\n",
+  "lowered": "```mermaid\ngraph LR; A-->B\n```\n",
+  "notes": []
+ },
+ {
+  "name": "mermaid raw child",
+  "source": "<Mermaid>\ngraph TD\n  A --> B\n</Mermaid>\n",
+  "lowered": "```mermaid\ngraph TD\n  A --> B\n```\n",
+  "notes": []
+ },
+ {
+  "name": "diagram fence mermaid",
+  "source": "<Diagram>\n```mermaid\nflowchart LR\n  a --> b\n```\n</Diagram>\n",
+  "lowered": "```mermaid\nflowchart LR\n  a --> b\n```\n",
+  "notes": []
+ },
+ {
+  "name": "diagram fence other language",
+  "source": "<Diagram>\n```dot\ndigraph { a -> b }\n```\n</Diagram>\n",
+  "lowered": "```diagram\ndigraph { a -> b }\n```\n",
+  "notes": []
+ },
+ {
+  "name": "diagram code prop",
+  "source": "<Diagram code={`graph TD\n  X --> Y`} />\n",
+  "lowered": "```diagram\ngraph TD\n  X --> Y\n```\n",
+  "notes": []
+ },
+ {
+  "name": "mermaid content with backticks",
+  "source": "<Mermaid>\n````\nA ``` B\n````\n</Mermaid>\n",
+  "lowered": "````mermaid\nA ``` B\n````\n",
+  "notes": []
+ },
+ {
+  "name": "image full",
+  "source": "<Image src=\"pics/a.png\" alt=\"An *image*\" width={640} />\n",
+  "lowered": "![An \\*image\\*|640](pics/a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image width string",
+  "source": "<Image src=\"a.png\" width=\"300\" />\n",
+  "lowered": "![|300](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image width too small",
+  "source": "<Image src=\"a.png\" width={10} />\n",
+  "lowered": "![](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image width too large",
+  "source": "<Image src=\"a.png\" width={5000} />\n",
+  "lowered": "![](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image width not a number",
+  "source": "<Image src=\"a.png\" width=\"wide\" />\n",
+  "lowered": "![](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image https",
+  "source": "<Image src=\"https://example.com/a.png\" alt=\"remote\" />\n",
+  "lowered": "![remote](https://example.com/a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image src with space",
+  "source": "<Image src=\"my pic.png\" alt=\"sp\" />\n",
+  "lowered": "[그림: sp]\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "src"
+   }
+  ]
+ },
+ {
+  "name": "image src with parens",
+  "source": "<Image src=\"a(1).png\" alt=\"p\" />\n",
+  "lowered": "[그림: p]\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "src"
+   }
+  ]
+ },
+ {
+  "name": "image missing src",
+  "source": "<Image alt=\"none\" />\n",
+  "lowered": "[그림: none]\n",
+  "notes": []
+ },
+ {
+  "name": "image src expression",
+  "source": "<Image src={\"a.png\"} alt={\"x\"} />\n",
+  "lowered": "![x](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image src unreadable expression",
+  "source": "<Image src={url} alt=\"x\" />\n",
+  "lowered": "[그림: x]\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "src"
+   }
+  ]
+ },
+ {
+  "name": "unknown block with children",
+  "source": "<Widget size=\"3\">\n  inner **text**\n\n  <Badge>b</Badge>\n</Widget>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Widget>**\n\n```mdx\n<Widget size=\"3\">\n  inner **text**\n\n  <Badge>b</Badge>\n</Widget>\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Widget"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 5,
+     "name": "Widget",
+     "known": false,
+     "props": {
+      "size": "3"
+     },
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 2,
+       "end": 2,
+       "text": "inner **text**"
+      },
+      {
+       "type": "element",
+       "line": 4,
+       "end": 4,
+       "name": "Badge",
+       "known": true,
+       "props": {},
+       "refused": [],
+       "children": [
+        {
+         "type": "md",
+         "line": 4,
+         "end": 4,
+         "text": "b"
+        }
+       ]
+      }
+     ],
+     "src": "<Widget size=\"3\">\n  inner **text**\n\n  <Badge>b</Badge>\n</Widget>"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "unknown inline",
+  "source": "see <Widget a=\"1\">inner</Widget> here\n",
+  "lowered": "see `<Widget>` inner `</Widget>` here\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Widget"
+   }
+  ]
+ },
+ {
+  "name": "unknown inline self closing",
+  "source": "see <Widget a=\"1\"/> here\n",
+  "lowered": "see `<Widget/>` here\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Widget"
+   }
+  ]
+ },
+ {
+  "name": "unknown member name",
+  "source": "<Foo.Bar x=\"1\">\ntext\n</Foo.Bar>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo.Bar>**\n\n```mdx\n<Foo.Bar x=\"1\">\ntext\n</Foo.Bar>\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo.Bar"
+   }
+  ]
+ },
+ {
+  "name": "unknown containing fence with ticks",
+  "source": "<Foo>\n````\n```\n````\n</Foo>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n`````mdx\n<Foo>\n````\n```\n````\n</Foo>\n`````\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ]
+ },
+ {
+  "name": "known inside unknown",
+  "source": "<Outer>\n<Callout>c</Callout>\n</Outer>\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Outer>**\n\n```mdx\n<Outer>\n<Callout>c</Callout>\n</Outer>\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Outer"
+   }
+  ]
+ }
+]

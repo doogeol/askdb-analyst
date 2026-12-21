@@ -1,0 +1,57 @@
+/* 자동 시각화 (visualplan.js): the figures under an answer, the 시각화 만들기 status, the quick actions of a table.
+   Tokens only: a chart slot (--lk-s1) for data bars and sparklines, one hue, by class. */
+.vp-host{min-width:0}
+.vp-status{margin:0;font:var(--f-meta);color:var(--ink2)}
+.vp-status:not(:empty){margin:var(--sp-2) 0}
+.vp{display:flex;flex-direction:column;gap:var(--sp-5);margin:var(--sp-4) 0;min-width:0}
+.vp-fig{margin:0;min-width:0}
+.vp-fig>figcaption{margin:0 0 var(--sp-2);font:var(--f-ui);font-weight:var(--w-med);color:var(--ink)}
+.vp-fig-body{min-width:0}
+.vp-fig-body .figure{margin:0}
+.vp-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-3);margin-top:var(--sp-2);font:var(--f-meta);color:var(--ink2)}
+.vp-src{min-width:0;overflow-wrap:anywhere}
+.vp-acts{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);margin-right:calc(-1 * var(--sp-2))}
+.vp-more{margin-top:calc(-1 * var(--sp-1))}
+.vp-more>summary{cursor:pointer;display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--f-ui);color:var(--ink2)}
+.vp-more[open]>summary{margin-bottom:var(--sp-4)}
+.vp-more>.vp-fig+.vp-fig{margin-top:var(--sp-5)}
+/* KPI tiles: a <dl>, label small above, the number large and tabular. */
+.vp-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:var(--sp-3);margin:0}
+.vp-tile{min-width:0;padding:var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised)}
+.vp-tile dt{margin:0 0 var(--sp-1);font:var(--f-cap);color:var(--ink2);overflow-wrap:anywhere}
+.vp-tile dd{margin:0;font:600 22px/28px var(--font);color:var(--ink);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+/* A table with data bars and sparklines: scrolls sideways inside its figure, never the page. */
+.vp-tablewrap{overflow-x:auto;max-width:100%}
+.vp-table td,.vp-table th{padding:var(--sp-1) var(--sp-3)}
+.vp-table td.n,.vp-table th.n{text-align:right;font-variant-numeric:tabular-nums}
+.vp-bar-cell{min-width:96px}
+.vp-num{display:block;font-variant-numeric:tabular-nums}
+.vp-bar{display:block;width:100%;height:6px;margin-top:2px;overflow:hidden;border-radius:2px}
+.vp-bar-bg{fill:var(--bg-sunken)}
+.vp-bar-fill{fill:var(--lk-s1)}
+.vp-spark-cell{min-width:80px}
+.vp-spark{display:block;width:72px;height:18px;overflow:visible}
+.vp-spark-line{fill:none;stroke:var(--lk-s1);stroke-width:1.5px;stroke-linejoin:round;stroke-linecap:round}
+.vp-spark-last{fill:var(--lk-s1)}
+/* 근거 */
+.vp-why{margin:0;padding-left:var(--sp-5);font:var(--f-meta);color:var(--ink2)}
+.vp-why li{margin:0 0 var(--sp-1);overflow-wrap:anywhere}
+/* 설정 */
+.vp-types{display:flex;flex-direction:column;gap:var(--sp-2);margin:var(--sp-3) 0;padding:0;border:0;min-width:0}
+.vp-types:disabled,.vp-max:has(:disabled){opacity:.6}
+.vp-type .help{margin:0 0 0 var(--sp-6)}
+.vp-max{max-width:200px;margin-bottom:var(--sp-3)}
+/* Quick actions of a table: shown on hover and focus, always on touch. */
+.vp-quick{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1)}
+.tablecard:not(:hover):not(:focus-within) .vp-quick{opacity:0}
+.tablecard>.vp-quick{margin-top:var(--sp-1)}
+@media (hover:none){.tablecard:not(:hover):not(:focus-within) .vp-quick{opacity:1}}
+@media (prefers-reduced-motion:no-preference){.vp-quick{transition:opacity var(--t-1) var(--ease)}}
+@media (max-width:480px){
+  .vp-late .vp-bar{display:none}
+  .vp-foot{flex-direction:column;align-items:flex-start}
+  .vp-acts{margin-right:0}
+  .vp-kpi{grid-template-columns:1fr 1fr}
+}
+@media (forced-colors:active){.vp-bar-fill,.vp-spark-last{fill:CanvasText}.vp-spark-line{stroke:CanvasText}.vp-bar-bg{fill:Canvas;stroke:CanvasText}}
+@media print{.vp-quick,.vp-acts,.vp-status{display:none!important}}

@@ -50,3 +50,24 @@ def test_the_line():
     assert sched_when.line(weekly, None, "", dt.datetime(2026, 12, 21, 9, 0), T) == "매주 월요일 09:00 · 다음 12-21 09:00"
     assert sched_when.line(sched_when.check({"every": "off"}), None, "", None, T, "꺼짐") == "직접 실행만 · 꺼짐"
     assert sched_when.words(sched_when.check({"every": "custom", "hours": 5})) == "5시간마다"
+
+
+def test_utc_boundary_and_short_sleep(monkeypatch):
+    import time
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("system does not support changing the local zone")
+    try:
+        with monkeypatch.context() as zone:
+            zone.setenv("TZ", "Asia/Seoul")
+            time.tzset()
+            before = sched_when.parse("2026-12-16T14:59:59+00:00")
+            after = sched_when.next_due(sched_when.check({"every": "24h", "at": "00:00"}), before)
+            assert sched_when.aware(sched_when.stamp(after)) == "2026-12-17T00:00:00+09:00"
+    finally:
+        time.tzset()
+    missed = T - dt.timedelta(minutes=15)
+    assert sched_when.decide({**DAILY, "catch_up": False}, missed, T, False)[0] == "wait"
+    assert sched_when.decide(DAILY, missed, T, False)[0] == "run"
+    window = sched_when.check({"every": "1h", "window": {"from": "22:00", "to": "08:00"}})
+    assert sched_when.at_start(window, missed, T, 0) == (T.replace(hour=22), True)

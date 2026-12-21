@@ -23,9 +23,15 @@ class Timeline:
         self.counts = {"model": 0, "tool": 0}
         self._lock = threading.Lock()
         self.session: dict | None = None  # 대화 세션 유지: {"state", "reason", "turn", "saved"}
+        self.listener = None  # (kind, name, ms, more) of every step, as it is added (perf.py's meter)
 
     def add(self, kind: str, name: str, ms: float, **more) -> None:
         ms = max(0, int(round(ms)))
+        if self.listener is not None:
+            try:
+                self.listener(kind, str(name), ms, more)
+            except Exception:  # a meter never breaks the answer
+                pass
         with self._lock:
             self.totals[kind] = self.totals.get(kind, 0) + ms
             if kind in self.counts and name != "closing":  # the closing message is cut off, not waited for
@@ -56,6 +62,7 @@ class Timeline:
                "model_turns": counts["model"], "tool_calls": counts["tool"], "steps": steps}
         if self.session:
             out["session"] = dict(self.session)
+        out["phases"] = phases(out)
         out["line"] = line(out)
         return out
 
@@ -138,3 +145,26 @@ def from_trace(timeline: Timeline, events: list[dict], started: float, ended: fl
             timeline.add("model", "closing", (ended - at) * 1000)  # not a turn askdb needed
         else:
             timeline.model_turn((ended - at) * 1000, used.get("in"), used.get("out"))
+
+
+def phases(summary: dict) -> dict[str, int]:
+    """Non-overlapping wall time. First model turn is a proxy up to the first tool, never an extra turn."""
+    steps = summary.get("steps") or []
+
+    def elapsed(kind, contains=""):
+        return sum(step.get("ms", 0) for step in steps
+                   if step.get("kind") == kind and contains in step.get("name", ""))
+
+    setup, post = summary.get("start_ms", 0), summary.get("post_ms", 0)
+    find = min(setup, elapsed("docs"))
+    save = min(post, elapsed("persist"))
+    lang = min(post - save, elapsed("hook", "koguard"))
+    model = max(0, summary.get("model_ms", 0) - elapsed("model", "closing"))
+    first = min(model, next((step["ms"] for step in steps if step.get("kind") == "model"
+                             and step.get("name") != "closing"), 0)) if summary.get("tool_calls") else 0
+    chosen = {"queue": summary.get("wait_ms", 0), "find": find, "connect": setup - find, "first": first,
+              "model": model - first, "tool": summary.get("tool_ms", 0), "lang": lang,
+              "cite": post - save - lang, "save": save}
+    # Nested or parallel work can exceed elapsed time. Scale it down instead of counting it twice.
+    scale = min(1, summary.get("total_ms", 0) / max(1, sum(chosen.values())))
+    return {k: max(0, int(v * scale)) for k, v in chosen.items()}

@@ -18,6 +18,7 @@ import * as storage from "./data.js";
 import * as dash from "./dashtree.js";
 import * as agent from "./agent.js";
 import * as hub from "./hub.js";
+import { folderOf, nameProblem, normalizeName, shownName } from "./projname.js";
 import * as jobs from "./jobs.js";
 import { initJobs, marks as aiMarks, onJobs, refreshJobs } from "./aijobs.js";
 import * as uiprefs from "./uiprefs.js";
@@ -29,6 +30,8 @@ import * as semantic from "./semanticstatus.js";
 import * as eta from "./progressbar.js";
 import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
+import { quickJump } from "./quickjump.js";
+import { createListing } from "./treestore.js";
 
 const MODE_KEY = "askdb.mode";
 const THEME_KEY = "askdb.theme";
@@ -48,7 +51,6 @@ const FEATURES = { wiki: true, evals: true, attach: true, panel: true, auto: tru
 const TAB_LIMIT = 20;
 const TABS_FULL = "탭을 20개까지 열 수 있습니다. 하나를 닫고 다시 여세요.";
 const CONTINUES = "답변은 계속됩니다. 대화 목록에서 다시 열 수 있습니다.";
-const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
 const CID = /^(c[0-9a-f]{10}|new)$/;
 const LOST = "서버와 연결이 끊겼습니다. 터미널에서 askdb web 이 실행 중인지 확인하세요.";
 const BLOCKED = "브라우저가 새 창을 막았습니다. 주소창의 팝업 허용을 켜거나 탭을 복제하세요.";
@@ -56,6 +58,7 @@ const BLOCKED = "브라우저가 새 창을 막았습니다. 주소창의 팝업
 const $ = (id) => document.getElementById(id);
 const rootElement = document.documentElement;
 const wide = matchMedia("(min-width: 1024px)");
+const desktopFits = matchMedia("(min-width: 900px)");
 const shortSide = matchMedia("(max-height: 600px)");  // the menu of the sidebar is a row of icons (fit.css)
 const darkSystem = matchMedia("(prefers-color-scheme: dark)");
 const banner = $("banner");  // kept: it moves into the view that is open
@@ -126,6 +129,8 @@ function pref(name) {
   let value = readPrefs()[name];
   if (PER_PROJECT.has(name)) value = isMap(value) && Object.hasOwn(value, state.id) ? value[state.id] : undefined;
   if (name === "panelW") return Number.isFinite(value) ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(value))) : null;
+  if (name === "menuPos") return value === "side" ? "side" : "bar";
+  if (name === "sideW") return isMap(value) ? value : {};
   if (name === "srcW") return Number.isFinite(value) ? Math.min(720, Math.max(360, Math.round(value))) : null;  // files.js
   if (name === "collapsed") return value === true;
   if (name === "diffMode") return value === "unified" ? "unified" : "split";  // diff.js
@@ -237,8 +242,8 @@ function applyAdvanced() {
 // --- requests -----------------------------------------------------------------------------------
 
 // `keepalive`: the browser finishes the request even if the page goes away (small bodies only).
-async function api(path, method = "GET", body, { keepalive = false } = {}) {
-  const options = { method, keepalive };
+async function api(path, method = "GET", body, { keepalive = false, signal } = {}) {
+  const options = { method, keepalive, signal };
   if (method !== "GET") {
     const raw = body instanceof Blob;  // a picture for the wiki: the bytes as they are, as octet-stream exactly
     const form = body instanceof FormData;  // a file with fields: the browser writes the type and its boundary
@@ -249,12 +254,14 @@ async function api(path, method = "GET", body, { keepalive = false } = {}) {
   try {
     // the browser holds little in such requests at once: one over that goes the usual way
     response = await fetch(path, options).catch((error) => (keepalive ? fetch(path, { ...options, keepalive: false }) : Promise.reject(error)));
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     setLost(true);
     throw new Error(LOST);
   }
   setLost(false);
   const reply = await response.json().catch(() => ({}));
+  if (signal?.aborted) throw signal.reason || new Error(LOST);
   if (response.status === 401 && reply.code !== "hub_locked" && reply.code !== "bad_password") endSession();
   if (response.status === 503 && (reply.code === "no_workspace" || reply.code === "restarting" || reply.code === "moving")) {
     clearTimeout(timer);  // the screen is replaced (setup) or waits for the new boot: nothing polls meanwhile
@@ -369,7 +376,8 @@ function undecided() {
 
 // --- conversations ------------------------------------------------------------------------------
 
-let sent = 0, applied = 0;  // order of the tree requests, so that an older reply never wins
+const chatList = createListing();  // order of the tree requests: an older reply, or one from before a change, never wins
+const hiding = new Set();  // conversations and folders being deleted here: out of the tree until the server has said
 let chatAsked = 0, chatLoading = 0;
 
 const nodeOf = (cid) => state.chats?.nodes.find((n) => n.id === cid);
@@ -385,10 +393,9 @@ const isOpen = (cid) => state.view === "ask" && state.cid === cid;
 
 async function loadChats() {
   if (!state.id) return;
-  const turn = state.turn, order = ++sent, rev = state.chats?.rev;
+  const turn = state.turn, ticket = chatList.ask(), rev = state.chats?.rev;
   const data = await api(`${base()}/chats${rev === undefined ? "" : `?rev=${rev}`}`);
-  if (turn !== state.turn || order < applied) return;
-  applied = order;
+  if (turn !== state.turn || !chatList.accept(ticket)) return;
 
   const before = state.chats;
   const next = { rev: data.rev, nodes: data.nodes || before?.nodes || [], running: data.running,
@@ -477,7 +484,9 @@ async function loadChat() {
   } catch (error) {
     if (stale()) return;
     if (error.status !== 404) throw error;
+    const listed = !!nodeOf(cid);
     lostChat();
+    if (listed) loadChats().catch(() => {});  // the tree still lists it: it was deleted elsewhere, the tree follows
     return;
   } finally {
     chatLoading -= 1;
@@ -578,17 +587,31 @@ function chatCreated(cid) {
 
 const channel = "BroadcastChannel" in window ? new BroadcastChannel("askdb") : null;
 
-async function mutateChats(fn) {
+// One change of the tree. `removing`: ids that leave the tree at once (a delete); they come back if the change fails.
+// The tree is read again whether the change worked or not (a partial failure, or a reply lost on the way, is reconciled
+// with what the server has), and other windows are told.
+async function mutateChats(fn, { removing = [] } = {}) {
   const project = state.id;
   mutating += 1;
+  for (const id of removing) hiding.add(id);
+  if (removing.length) paintChats();
   try {
-    const result = await fn();
-    channel?.postMessage({ project });
-    await loadChats();
-    return result;
+    return await chatList.change({ run: fn });
   } finally {
+    channel?.postMessage({ project });
+    if (project === state.id) await loadChats().catch(() => {});
+    for (const id of removing) hiding.delete(id);
     mutating -= 1;
+    if (removing.length) paintChats();
   }
+}
+
+// A tree of another kind (wiki, dash) changed here: other windows read it again.
+const treeChanged = (kind) => channel?.postMessage({ project: state.id, tree: kind });
+function reloadTree(kind) {
+  if (kind === "wiki") wiki.reloadList();
+  else if (kind === "dash") dash.refresh?.();
+  else refresh();
 }
 
 function openWindow(cid) {
@@ -944,6 +967,7 @@ const PANEL_LINKS = {
   settings: [["review", "기준"]],
   tail: [["evals", "답변 평가"], ["sql", "SQL"]],
 };
+const PANEL_ICONS = { sources: "src", files: "folder", diff: "diff", review: "list-check", evals: "gauge", sql: "code" };
 let panelLinks = "";
 
 function paintPanelNav() {
@@ -953,8 +977,9 @@ function paintPanelNav() {
   panelLinks = wanted;
   const link = ([view, label]) => h("a", { href: hashOf(state.id || "", view), "data-key": `pn-${view}`,
     "aria-current": view === state.view ? "page" : null,
-    "aria-label": view === "review" && count ? `기준, 확인 필요 ${count}개` : null },
-  h("span", { class: "label" }, label), view === "review" && count > 0 && h("span", { class: "nb count warn" }, String(count)));
+    "aria-label": view === "review" && count ? `기준 ${count}` : null,
+    "aria-description": view === "review" && count ? `확인 필요 ${count}개` : null },
+  icon(PANEL_ICONS[view]), h("span", { class: "label" }, label), " ", view === "review" && count > 0 && h("span", { class: "nb count warn" }, String(count)));
   fill(slotOf("sources").querySelector(".pn-nav"), PANEL_LINKS.sources.map(link));
   fill(slotOf("settings").querySelector(".pn-nav"), PANEL_LINKS.settings.map(link));
   fill(slotOf("settings").querySelector(".pn-tail"), advanced() && [h("p", { class: "pn-cap", "aria-hidden": "true" }, "고급"),
@@ -997,9 +1022,17 @@ function railNow() {
 
 const defaultWidth = () => (matchMedia("(min-width: 1280px)").matches ? 264 : 232);
 
+// Keep the old shared width as a fallback. A long wiki path and a short list of chats need different amounts of room.
+function sectionWidth(section) {
+  const width = pref("sideW")[section];
+  return Number.isFinite(width) ? Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(width))) : pref("panelW");
+}
+
 function paintLayout() {
   const desktop = state.mode === "desktop";
   const rail = railNow();
+  const bar = desktop && !!state.id && pref("menuPos") === "bar";
+  rootElement.toggleAttribute("data-nav-bar", bar);
   rootElement.toggleAttribute("data-collapsed", desktop && pref("collapsed"));
   rootElement.toggleAttribute("data-rail", rail);
   if (state.view) rootElement.setAttribute("data-view", state.view);
@@ -1014,7 +1047,7 @@ function paintLayout() {
   $("panel").setAttribute("aria-label", PANEL_LABELS[section]);
   placePanes();
   if (rootElement.hasAttribute("data-resizing")) return;  // the splitter is writing the width
-  const width = desktop && !rail ? pref("panelW") : null;
+  const width = desktop && !rail ? sectionWidth(section) : null;
   if (width) rootElement.style.setProperty("--panel-w", `${width}px`);
   else rootElement.style.removeProperty("--panel-w");
   $("split").setAttribute("aria-valuenow", String(width || defaultWidth()));
@@ -1045,8 +1078,8 @@ function paintStatus(ai, sync) {
       else label.textContent = shown;
     }
     element.querySelector(".dot")?.classList.toggle("warn", !ai?.ready);
+    element.setAttribute("data-tip", line);
     if (button.startsWith("sb-")) {
-      element.setAttribute("data-tip", line);
       element.setAttribute("aria-label", line);  // starts with the visible words; the rail shows only a dot
     }
   }
@@ -1134,7 +1167,7 @@ function runningMenu(anchor) {
 function projectMenu(anchor) {
   const projects = state.status?.projects || [];
   openMenu(anchor, [
-    ...projects.map((p) => ({ label: p.id, icon: p.id === state.id ? "tick" : null,
+    ...projects.map((p) => ({ label: p.name || p.id, icon: p.id === state.id ? "tick" : null,
       hint: p.busy === "ask" ? "답변 중" : p.busy === "sync" ? "동기화 중" : null,
       onSelect: () => { location.hash = hashOf(p.id, null); } })),
     "sep",
@@ -1148,15 +1181,15 @@ function paintShell() {
   rootElement.toggleAttribute("data-welcome", !!state.status && !projects.length);
 
   const select = $("project");
-  const ids = projects.map((p) => p.id);
+  const ids = projects.map((p) => `${p.id}\t${p.name || p.id}`);
   if (select.dataset.ids !== ids.join("\n")) {
     select.dataset.ids = ids.join("\n");
-    fill(select, ids.map((id) => h("option", { value: id }, id)));
+    fill(select, projects.map((p) => h("option", { value: p.id }, p.name || p.id)));
   }
   if (state.id) select.value = state.id;
 
   const projectButton = $("projbtn");
-  const name = state.id || "";
+  const name = state.id ? shownName(state.status, state.id) : "";
   const chatCount = state.chats?.nodes.filter((n) => n.type === "chat").length;
   const meta = [state.project && `자료 ${state.project.sources.length}`, chatCount !== undefined && `대화 ${chatCount}`]
     .filter(Boolean).join(" · ");
@@ -1164,12 +1197,13 @@ function paintShell() {
     const element = projectButton.querySelector(selector);
     if (element.textContent !== value) element.textContent = value;
   };
-  part(".pj-av", Array.from(name).slice(0, 2).join(""));
+  projectButton.querySelector(".pj-initials").dataset.initials = Array.from(name).slice(0, 2).join("");
   part(".pj-name", name);
   part(".pj-meta", meta);
   // Starts with what is written on the button (label in name), then says what it does.
   const shown = [name, !projectButton.querySelector(".pj-chip").hidden && "개인", meta].filter(Boolean).join(" ");
-  projectButton.setAttribute("aria-label", shown ? `${shown}, 프로젝트 바꾸기` : "프로젝트 바꾸기");
+  projectButton.setAttribute("aria-label", shown || "프로젝트 바꾸기");
+  projectButton.setAttribute("aria-description", "프로젝트 바꾸기");
   projectButton.setAttribute("data-tip", `프로젝트 · ${name}`);
 
   const ai = state.status?.ai;
@@ -1178,6 +1212,7 @@ function paintShell() {
   const syncLine = syncing ? "동기화 중…" : warehouse?.exists ? `${when(warehouse.synced_at)} 동기화` : "아직 동기화 안 함";
 
   const rail = railNow();
+  const vertical = state.mode === "desktop" && pref("menuPos") === "bar";
   for (const link of $("tabs").querySelectorAll("a")) {
     const view = link.dataset.view;
     if (view === "wiki") link.hidden = !FEATURES.wiki;
@@ -1212,10 +1247,20 @@ function paintShell() {
     badge.hidden = !(text || kind);
     badge.className = `nb ${text ? "count warn" : kind}`.trim();
     badge.textContent = text;
-    link.setAttribute("aria-label", name);
+    link.setAttribute("aria-label", text ? `${VIEWS[view]} ${text}` : name);
+    if (text) link.setAttribute("aria-description", name);
+    else link.removeAttribute("aria-description");
     // The words stand in the rail's tooltips; elsewhere they are written out.
     if (rail || shortSide.matches) link.setAttribute("data-tip", name);  // fit.css: icons only on a short window
     else link.removeAttribute("data-tip");
+    if (vertical && view === state.view) {
+      link.setAttribute("aria-controls", "panel");
+      link.setAttribute("aria-expanded", String(!rail));
+      link.setAttribute("data-tip", name + (rail ? " 목록 펼치기" : " 목록 접기") + " (Ctrl+B)");
+    } else {
+      link.removeAttribute("aria-controls");
+      link.removeAttribute("aria-expanded");
+    }
   }
 
   paintStatus(ai, syncStatus(syncLine, syncing));
@@ -1245,7 +1290,7 @@ function paintTitle() {
     const marks = busymodel.chatMarks(state.chats?.nodes, state.chats?.running, state.chats?.research, Date.now());
     // ● something waits for you (a conversation's new answer, an AI proposal to 검토하기), … something works (an answer, an AI job)
     const mark = arrived ? "● " : busymodel.titleMark([...marks.values(), ...aiMarks()]);
-    title = `${mark}${name} · ${state.id} · askdb`;
+    title = `${mark}${name} · ${shownName(state.status, state.id)} · askdb`;
   }
   title = `${jobs.titlePrefix()}${title}`;  // "⟳ 동기화 중 1,204/4,000 — " while something runs
   if (document.title !== title) document.title = title;
@@ -1278,6 +1323,7 @@ function togglePanel() {
   }
   const opening = railNow();
   const inside = ["rail", "panel", "split", "statusbar"].some((id) => $(id).contains(document.activeElement));
+  const onLink = $("tabs").contains(document.activeElement);
   const auto = autoRail();
   if (opening) {
     if (pref("collapsed")) setPref("collapsed", false);
@@ -1291,7 +1337,7 @@ function togglePanel() {
   setTimeout(() => rootElement.removeAttribute("data-animate"), 300);
   paintShell();
   explorer.paint();
-  if (!inside) return;
+  if (!inside || onLink) return;
   if (opening) $("side-toggle").focus();
   else $("side-expand").focus();
 }
@@ -1464,6 +1510,7 @@ function enter(view, cid) {
   }
   render();
   modules[view].enter?.();
+  if (changed) window.dispatchEvent(new Event("askdb-view"));
   explorer.paint();
   // A cached conversation is on screen already; it is refreshed all the same.
   if (view === "ask" && state.cid && state.cid !== "new" && (switching || !state.chat) && !state.deleted) {
@@ -1556,36 +1603,43 @@ async function synced() {
 
 function nameField(value) {
   const input = h("input", { type: "text", id: "project-name", maxlength: "64", value, autocomplete: "off",
-    "aria-describedby": "project-name-help project-name-error" });
+    "aria-describedby": "project-name-help project-name-folder project-name-error" });
   const error = h("p", { class: "error", id: "project-name-error", hidden: true });
+  // The folder the name makes: shown as it is typed, so a space is no surprise (docs/project-names.md).
+  const folder = h("p", { class: "help", id: "project-name-folder" });
+  const paintFolder = () => { folder.textContent = `폴더 이름: ${folderOf(input.value)}`; };
+  paintFolder();
   const check = () => {
-    const ok = NAME.test(input.value.trim());
-    error.textContent = ok ? "" : "띄어쓰기와 특수문자는 쓸 수 없습니다.";
-    error.hidden = ok;
-    input.setAttribute("aria-invalid", String(!ok));
-    return ok;
+    const problem = nameProblem(input.value);
+    error.textContent = problem;
+    error.hidden = !problem;
+    input.setAttribute("aria-invalid", String(!!problem));
+    return !problem;
   };
-  input.addEventListener("input", () => { if (!error.hidden) check(); });
+  input.addEventListener("input", () => { paintFolder(); if (!error.hidden) check(); });
   const node = h("div", { class: "field" }, h("label", { for: "project-name" }, "프로젝트 이름"), input,
-    h("p", { class: "help", id: "project-name-help" }, "함께 분석할 자료 묶음의 이름입니다. 한글·영문·숫자·-·_ 를 쓸 수 있습니다."), error);
+    h("p", { class: "help", id: "project-name-help" }, "함께 분석할 자료 묶음의 이름입니다. 띄어쓰기를 쓸 수 있고, 나중에 설정에서 바꿀 수 있습니다."),
+    folder, error);
   const refuse = (message) => { error.textContent = message; error.hidden = false; input.setAttribute("aria-invalid", "true"); input.focus(); };
   return { node, input, check, refuse };
 }
 
 async function create(field) {
   if (!field.check()) { field.input.focus(); return false; }
-  const name = field.input.value.trim().normalize("NFC");
+  const name = normalizeName(field.input.value);
+  let made;
   try {
-    await api("/api/projects", "POST", { name });
+    made = await api("/api/projects", "POST", { name });
   } catch (error) {
     field.refuse(error.message);
     return false;
   }
   await loadStatus();
-  $("dlg").close();  // the "new project" dialog makes room for "add a source"
-  location.hash = hashOf(name, "sources");
+  $("dlg").close();
+  location.hash = hashOf(made.id, "sources");  // the folder name: addresses use it, the screen shows `name`
   await route();
-  sources.openAdd();
+  // The empty project already contains the type chooser. Leave it in context.
+  document.querySelector("#v-sources [data-key=start-kind-folder]")?.focus({ preventScroll: true });
   return true;
 }
 
@@ -1593,21 +1647,23 @@ function welcome() {
   const root = $("v-welcome");
   if (root.childElementCount) return;
   const field = nameField("내자료");
-  const start = h("button", { type: "submit", class: "btn primary" }, "시작하기");
+  const start = h("button", { type: "submit", class: "btn primary", "data-key": "welcome-start" }, "시작하기", icon("right"));
   const form = h("form", { class: "stack", novalidate: true,
     onsubmit: (e) => { e.preventDefault(); busy(start, () => create(field)).then((done) => { if (done) fill(root); }); } },
     field.node, start);
-  fill(root, h("div", { class: "welcome" },
-    h("p", { class: "wordmark" }, "askdb"),
-    h("h1", null, "자료에 대해 우리말로 물어보세요"),
-    h("p", { class: "lede" }, "폴더, GitHub 저장소, 웹사이트를 등록하면 askdb가 내용을 읽어 두고, 질문에 표와 차트로 답합니다. 원본 파일은 읽기만 합니다."),
-    h("ol", null, [["자료 추가", "분석할 폴더나 저장소, 웹사이트를 고릅니다"], ["동기화", "자료를 읽어 분석용 데이터로 만듭니다"],
-      ["질문", "궁금한 것을 물어보면 답과 근거를 보여 줍니다"]].map(([title, line], i) =>
-      h("li", null, h("span", { class: "stepnum", "aria-hidden": "true" }, String(i + 1)),
-        h("div", null, h("b", null, title), h("span", { class: "line" }, line))))),
-    form,
-    FEATURES.backup && transferGuide(),
-    FEATURES.backup && restoreBlock()));
+  const intro = h("div", { class: "welcome-intro" },
+    h("p", { class: "wordmark" }, icon("askdb"), "askdb"),
+    h("h1", null, "자료에 대해 ", h("br"), "우리말로 물어보세요"),
+    h("p", { class: "lede" }, "원본 파일은 그대로 두고, 필요한 답과 근거를 표와 차트로 확인하세요."),
+    h("ol", null, [["folder", "자료 추가", "폴더, 파일, 저장소나 웹사이트를 고릅니다."],
+      ["sync", "동기화", "자료를 읽어 분석할 준비를 합니다."],
+      ["chat", "질문", "궁금한 내용을 평소 쓰는 말로 질문하세요."]].map(([glyph, title, line]) =>
+      h("li", null, icon(glyph), h("div", null, h("b", null, title), h("span", { class: "line" }, line))))));
+  fill(root, h("div", { class: "welcome" }, intro,
+    h("section", { class: "welcome-project", "aria-labelledby": "start-title" },
+      h("h2", { id: "start-title" }, "첫 프로젝트 만들기"), form,
+      FEATURES.backup && restoreBlock(),
+      FEATURES.backup && h("details", { class: "welcome-move" }, summary("다른 PC에서 가져오는 방법"), transferGuide()))));
   const place = storage.firstRunBlock(state.status);
   if (place) root.firstElementChild.prepend(place);
 }
@@ -1806,9 +1862,10 @@ let mode = storedMode();
 let theme = storedTheme();
 
 function applyMode() {
-  state.mode = mode || (wide.matches ? "desktop" : "app");
+  const desktop = mode === "desktop" ? desktopFits.matches : !mode && wide.matches;
+  state.mode = desktop ? "desktop" : "app";
   rootElement.setAttribute("data-mode", state.mode);
-  rootElement.toggleAttribute("data-forced", !!mode);
+  rootElement.toggleAttribute("data-forced", mode === state.mode);
   for (const radio of document.querySelectorAll("input[data-choice=mode]")) radio.checked = radio.value === (mode || "auto");
   applyDensity();
 }
@@ -1928,16 +1985,33 @@ export const app = {
   go, fail, render, paintShell, paintTitle, schedule, setHub,
   chooseMode, chooseTheme, chooseDensity, stopAll: stopEverything,
   choices: () => ({ mode: mode || "auto", theme: theme || "auto", density: pref("density") }),
-  mutateChats, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
+  mutateChats, hidden: (id) => hiding.has(id), treeChanged, reloadTree, openChat, newChat, chatCreated, openWindow, openLater, openExternal, exportUrl, excelUrl, hasExcel, pref, setPref,
   togglePanel, openSide, pane, openDrawer, closeDrawer, busyChat, busyOf, unread,
   FEATURES, tabs: tabApi, isUnseen, markSeen, askNew, setBadge, wikiChanged: () => wiki.reloadList(),
   announceJob: (project) => channel?.postMessage({ project, job: true }),
+  projectName: (id = state.id) => shownName(state.status, id),  // the display name of a project id
   hashOf: (view, arg = null, id = state.id) => hashOf(id, view, arg),
   // A filesystem path written the way the server's computer writes it (status.os; picker.js, paths.js).
   displayPath: (path, { tilde = false } = {}) => picker.displayText(path, { tilde }),
 };
 
 function wire() {
+  const find = (inSettings = false) => {
+    if (!state.id || state.ended || $("dlg").open) return;
+    closeDrawer();
+    quickJump(app, VIEWS, settings.destinations(), inSettings);
+  };
+  app.findSettings = () => find(true);
+  $("quick").addEventListener("click", () => find());
+  $("quick").setAttribute("data-tip", "빠른 이동 (Ctrl+K / ⌘K)");
+  $("drawer-quick").addEventListener("click", () => find());
+  document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.shiftKey || !(e.ctrlKey || e.metaKey)) return;
+    if (e.code !== "KeyK" || !state.id || state.ended || document.querySelector("dialog[open]")) return;
+    if (e.target.closest?.("input,textarea,[contenteditable]") && e.target.id !== "question") return;
+    e.preventDefault();
+    find();
+  });
   $("theme").addEventListener("click", () => chooseTheme(THEMES[theme || "auto"][2]));
   $("projbtn").addEventListener("click", (e) => projectMenu(e.currentTarget));
   $("project").addEventListener("change", (e) => { location.hash = hashOf(e.target.value, null); });
@@ -1954,22 +2028,40 @@ function wire() {
   $("sb-repo").addEventListener("click", () => go("sources"));
   $("tabs").addEventListener("click", (e) => {
     const link = e.target.closest("a");
-    if (!link) return;
+    if (!link || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     // In the rail the icon of the section that is open unfolds the sidebar, where its content is.
-    if (railNow() && SECTION[link.dataset.view] === SECTION[state.view]) { e.preventDefault(); togglePanel(); }
+    if ((railNow() && SECTION[link.dataset.view] === SECTION[state.view]) ||
+        (rootElement.hasAttribute("data-nav-bar") && link.dataset.view === state.view)) {
+      e.preventDefault();
+      if (e.detail < 2) togglePanel();
+    }
     else if (link.getAttribute("href") === location.hash) { e.preventDefault(); route(); }
+  });
+  $("tabs").addEventListener("keydown", (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.defaultPrevented) return;
+    const row = state.mode === "app" || (shortSide.matches && !railNow() && pref("menuPos") === "side");
+    const list = [...$("tabs").querySelectorAll("a,button")].filter((el) => el.getClientRects().length);
+    const at = list.indexOf(e.target);
+    if (at === -1) return;
+    const next = { Home: 0, End: list.length - 1, [row ? "ArrowLeft" : "ArrowUp"]: at - 1,
+      [row ? "ArrowRight" : "ArrowDown"]: at + 1 }[e.key];
+    if (!Number.isInteger(next)) return;
+    e.preventDefault();
+    list[(next + list.length) % list.length].focus();
   });
   $("side-toggle").addEventListener("click", togglePanel);
   $("side-expand").addEventListener("click", togglePanel);
   splitter($("split"), {
     min: SIDE_MIN, max: SIDE_MAX,
     reset: defaultWidth,
-    read: () => $("rail").getBoundingClientRect().width,
-    commit: (width) => setPref("panelW", width),
+    read: () => $("panel").getBoundingClientRect().width,
+    commit: (width) => setPref("sideW", { ...pref("sideW"), [SECTION[state.view] || "ask"]: width }),
   });
   document.addEventListener("keydown", (e) => {
     // `code`, not `key`: the shortcut also works while a Korean keyboard is on.
-    if (e.code !== "KeyB" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || $("dlg").open) return;
+    if (e.code !== "KeyB" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.defaultPrevented ||
+        e.isComposing || e.keyCode === 229 || !state.id || document.querySelector("dialog[open]:not(#drawer)")) return;
+    if (e.target.closest?.("input,textarea,[contenteditable]") && e.target.id !== "question") return;
     e.preventDefault();
     togglePanel();
   });
@@ -1982,10 +2074,13 @@ function wire() {
     settings.syncKeywords();
     applyKinds();
     applyAdvanced();
+    paintLayout();
     tabsElsewhere();
   });
   document.querySelector(".skip").addEventListener("click", (e) => { e.preventDefault(); $("main").focus(); });
   wide.addEventListener("change", reshape);
+  desktopFits.addEventListener("change", reshape);
+  shortSide.addEventListener("change", paintShell);
   darkSystem.addEventListener("change", applyTheme);
   matchMedia("(min-width: 1280px)").addEventListener("change", paintShell);
   addEventListener("hashchange", () => { if (!location.hash.startsWith("#/")) return; route().catch(fail); });
@@ -1995,6 +2090,8 @@ function wire() {
     arrived = false;
     paintTitle();
     refresh();
+    if (state.view === "wiki") reloadTree("wiki");  // a change made in another window that this one missed
+    else if (state.view === "dash") reloadTree("dash");
     loadHub();  // another window may have turned the mode on or off
     schedule();
   });
@@ -2002,6 +2099,7 @@ function wire() {
     if (e.data?.job) { refreshJobs(e.data.project); return; }
     if (e.data?.project !== state.id) return;
     if (e.data.tabs) tabsElsewhere();
+    else if (e.data.tree) reloadTree(e.data.tree);
     else refresh();
   });
 }

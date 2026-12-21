@@ -32,7 +32,7 @@ import math
 import re
 import unicodedata
 
-from . import chart as chart_spec_layer, cite, diagram_svg, keywords, layout_qa, md, slide_measure, slide_theme
+from . import chart as chart_spec_layer, cite, diagram_svg, keywords, layout_qa, md, visual_plan, slide_measure, slide_theme
 
 MAX_SLIDES = 60
 MAX_BULLETS = 7
@@ -1329,6 +1329,11 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
             break
     if entry.get("chart"):
         slides += _fit("차트", [{"type": "chart", "spec": entry["chart"]}], budget, opts, code)
+    for caption, found in visual_plan.slide_blocks(entry):   # the figures the app drew for this answer
+        if found["type"] == "diagram":   # through the same reader as a fence of the answer: gate, flip, parts
+            slides += _fit(caption, diagram_blocks(found["lang"], found["text"], caption), budget, opts, code)
+        else:
+            slides += _fit(caption, [found], budget, opts, code)
     result = entry.get("result") or {}
     if result.get("columns"):
         note = "행이 많아 일부만 조회한 결과입니다." if result.get("truncated") else ""

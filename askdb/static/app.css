@@ -1,23 +1,23 @@
 /* askdb: a dense, quiet engineering console. Tokens, components, both shells, the other views. */
 :root{color-scheme:light;
---bg:#FBFAF7;--bg-subtle:#F4F2EC;--bg-sunken:#EBE8E0;--bg-press:#E1DDD3;--bg-raised:#FFFFFF;--bg-code:#FFFFFF;
---line:#E3DFD5;--line-btn:#C9C4B7;--line-strong:#8C8678;
---ink:#1E1C18;--ink2:#524E46;--ink3:#696459;
---scrim:rgb(30 28 24/.40);--toast:#26231E;--toast-ink:#FBFAF7;
---accent:#0A6266;--accent-fill:#0A6266;--accent-fill-hover:#084D50;--accent-soft:#DCEDEB;--accent-ink:#084D50;--accent-edge:#9CCBC8;--on-accent:#FFFFFF;--focus:#0A6266;
---good:#2A6B2E;--good-soft:#E4F0E2;--warn:#855000;--warn-soft:#FAEDCF;--crit:#AB291F;--crit-soft:#F9E7E3;--crit-fill:#AB291F;--crit-fill-hover:#9D251D;
---info:#28599A;--info-soft:#E3ECF7;
---t-k:#8A3A8F;--t-s:#2A6B2E;--t-c:#5E594F;--t-n:#8F3F0C;--t-f:#0A6266;--t-t:#28599A;--t-a:#7A5A00;--t-v:#AB291F;
+--bg:#FFFFFF;--bg-subtle:#F4F7F9;--bg-sunken:#E9EFF3;--bg-press:#DCE6EB;--bg-raised:#FFFFFF;--bg-code:#FFFFFF;
+--line:#DFE6EB;--line-btn:#C9D4DC;--line-strong:#7F909D;
+--ink:#172731;--ink2:#405564;--ink3:#586E7C;
+--scrim:rgb(13 32 46/.42);--toast:#183137;--toast-ink:#FFFFFF;
+--accent:#006C63;--accent-fill:#006C63;--accent-fill-hover:#00534D;--accent-soft:#D9F2EC;--accent-ink:#00534D;--accent-edge:#8ECBC0;--on-accent:#FFFFFF;--focus:#006C63;
+--good:#226A43;--good-soft:#E3F5EA;--warn:#885000;--warn-soft:#FFF3D9;--crit:#AB291F;--crit-soft:#FDEAE9;--crit-fill:#AB291F;--crit-fill-hover:#9D251D;
+--info:#28599A;--info-soft:#E6F1FF;
+--t-k:#8A3A8F;--t-s:#226A43;--t-c:#5E594F;--t-n:#8F3F0C;--t-f:#006C63;--t-t:#28599A;--t-a:#7A5A00;--t-v:#AB291F;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#CBE6C8;--diff-del-word:#F5D2CB;--diff-hunk:var(--bg-sunken);
---e-1:0 1px 2px rgb(40 32 16/.06);--e-2:0 8px 24px -6px rgb(40 32 16/.14);--e-3:0 24px 56px -16px rgb(40 32 16/.24);
+--e-1:0 1px 2px rgb(20 51 70/.06);--e-2:0 8px 24px -6px rgb(20 51 70/.14);--e-3:0 24px 56px -16px rgb(20 51 70/.24);
 --font:"Pretendard Variable",Pretendard,-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Segoe UI","Malgun Gothic","맑은 고딕","Noto Sans KR","Noto Sans CJK KR",NanumGothic,system-ui,sans-serif;
 --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,"D2Coding","Noto Sans Mono CJK KR",NanumGothicCoding,Menlo,"DejaVu Sans Mono","Liberation Mono",monospace;
 --f-cap:700 12px/16px var(--font);--f-meta:400 13px/20px var(--font);--f-ui:400 14px/22px var(--font);
---f-body:400 14px/22px var(--font);--f-chat:400 16px/28px var(--font);--f-title:700 15px/22px var(--font);
---f-h1:700 24px/34px var(--font);--f-h2:700 20px/30px var(--font);--f-h3:700 17px/26px var(--font);--f-h4:700 15px/24px var(--font);
+--f-body:400 14px/22px var(--font);--f-chat:400 16px/28px var(--font);--f-title:700 16px/24px var(--font);
+--f-h1:700 26px/36px var(--font);--f-h2:700 20px/30px var(--font);--f-h3:700 17px/26px var(--font);--f-h4:700 15px/24px var(--font);
 --f-stat:700 28px/36px var(--font);--f-code:400 13px/20px var(--mono);--lh-code:20px;--w-med:600;--measure:42em;--read:680px;
 --sp-1:4px;--sp-2:8px;--sp-3:12px;--sp-4:16px;--sp-5:20px;--sp-6:24px;--sp-7:32px;--sp-8:40px;--sp-9:48px;--sp-10:64px;
---r-1:6px;--r-2:8px;--r-3:12px;--r-4:16px;
+--r-1:6px;--r-2:8px;--r-3:12px;--r-4:18px;
 --ctl:36px;--ctl-sm:28px;--ctl-lg:44px;--row:32px;--nav:32px;--cell:36px;--tab:40px;--head:48px;--composer:92px;--chip:22px;--ico:18px;
 --t-1:120ms;--t-2:180ms;--t-3:260ms;--ease:cubic-bezier(.2,.8,.2,1);--ease-in:cubic-bezier(.4,0,1,1);
 --z-sticky:2;--z-split:6;--z-pop:8;--z-panel:20;--z-menu:30;--z-tip:40;--z-toast:45;--z-skip:50;
@@ -28,26 +28,26 @@
 :root[data-mode=app]{--ctl:44px;--ctl-sm:44px;--ctl-lg:48px;--row:44px;--cell:40px;--head:52px;--composer:104px;--chip:24px}
 /* Dark tokens apply on screen only: paper is always light (9.3). */
 @media screen{:root[data-theme=dark]{color-scheme:dark;
---bg:#1B1A18;--bg-subtle:#151413;--bg-sunken:#262422;--bg-press:#34312D;--bg-raised:#2A2826;--bg-code:#151413;
---line:#34312D;--line-btn:#4A4640;--line-strong:#7D776C;
---ink:#ECE9E2;--ink2:#B6B1A6;--ink3:#969084;
---scrim:rgb(0 0 0/.55);--toast:#ECE9E2;--toast-ink:#1B1A18;
---accent:#6FCBC6;--accent-fill:#0E7A7E;--accent-fill-hover:#0B6569;--accent-soft:#163230;--accent-ink:#A9E3DF;--accent-edge:#2B5F5C;--on-accent:#FFFFFF;--focus:#6FCBC6;
+--bg:#151D24;--bg-subtle:#10181F;--bg-sunken:#1F2C36;--bg-press:#293945;--bg-raised:#1C2832;--bg-code:#10181F;
+--line:#2B3B46;--line-btn:#3D515F;--line-strong:#6C8292;
+--ink:#EDF5F8;--ink2:#BED0DB;--ink3:#9BAEBB;
+--scrim:rgb(0 0 0/.55);--toast:#EDF5F8;--toast-ink:#151D24;
+--accent:#6BDCC5;--accent-fill:#05766A;--accent-fill-hover:#016155;--accent-soft:#143A38;--accent-ink:#A6EFDF;--accent-edge:#306961;--on-accent:#FFFFFF;--focus:#6BDCC5;
 --good:#84CC86;--good-soft:#18301A;--warn:#EDB652;--warn-soft:#382B0E;--crit:#FF9A8E;--crit-soft:#3A1A16;--crit-fill:#B93A2F;--crit-fill-hover:#AA352B;
 --info:#86B6EE;--info-soft:#172A40;
---t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6FCBC6;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
+--t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6BDCC5;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#1A3E1C;--diff-del-word:#5E2520;--diff-hunk:var(--bg-sunken);
 --e-1:0 1px 2px rgb(0 0 0/.5);--e-2:0 8px 24px -6px rgb(0 0 0/.6);--e-3:0 24px 56px -16px rgb(0 0 0/.7)}}
 /* Before the script sets data-theme, and on the no-session page, follow the system. */
 @media screen and (prefers-color-scheme:dark){:root:not([data-theme]){color-scheme:dark;
---bg:#1B1A18;--bg-subtle:#151413;--bg-sunken:#262422;--bg-press:#34312D;--bg-raised:#2A2826;--bg-code:#151413;
---line:#34312D;--line-btn:#4A4640;--line-strong:#7D776C;
---ink:#ECE9E2;--ink2:#B6B1A6;--ink3:#969084;
---scrim:rgb(0 0 0/.55);--toast:#ECE9E2;--toast-ink:#1B1A18;
---accent:#6FCBC6;--accent-fill:#0E7A7E;--accent-fill-hover:#0B6569;--accent-soft:#163230;--accent-ink:#A9E3DF;--accent-edge:#2B5F5C;--on-accent:#FFFFFF;--focus:#6FCBC6;
+--bg:#151D24;--bg-subtle:#10181F;--bg-sunken:#1F2C36;--bg-press:#293945;--bg-raised:#1C2832;--bg-code:#10181F;
+--line:#2B3B46;--line-btn:#3D515F;--line-strong:#6C8292;
+--ink:#EDF5F8;--ink2:#BED0DB;--ink3:#9BAEBB;
+--scrim:rgb(0 0 0/.55);--toast:#EDF5F8;--toast-ink:#151D24;
+--accent:#6BDCC5;--accent-fill:#05766A;--accent-fill-hover:#016155;--accent-soft:#143A38;--accent-ink:#A6EFDF;--accent-edge:#306961;--on-accent:#FFFFFF;--focus:#6BDCC5;
 --good:#84CC86;--good-soft:#18301A;--warn:#EDB652;--warn-soft:#382B0E;--crit:#FF9A8E;--crit-soft:#3A1A16;--crit-fill:#B93A2F;--crit-fill-hover:#AA352B;
 --info:#86B6EE;--info-soft:#172A40;
---t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6FCBC6;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
+--t-k:#D9A0DD;--t-s:#9BD49C;--t-c:#A5A093;--t-n:#F0A56E;--t-f:#6BDCC5;--t-t:#86B6EE;--t-a:#E0C06A;--t-v:#FF9A8E;
 --diff-add:var(--good-soft);--diff-del:var(--crit-soft);--diff-add-word:#1A3E1C;--diff-del-word:#5E2520;--diff-hunk:var(--bg-sunken);
 --e-1:0 1px 2px rgb(0 0 0/.5);--e-2:0 8px 24px -6px rgb(0 0 0/.6);--e-3:0 24px 56px -16px rgb(0 0 0/.7)}}
 
@@ -58,12 +58,15 @@ html{background:var(--bg)}
 /* Scrollbars (9.1): thin and quiet everywhere; lists reserve the gutter so that content does not jump where bars are always shown. */
 *{scrollbar-width:thin;scrollbar-color:var(--line-btn) transparent}
 :is(.scroll,.thread,.ex-scroll,.tablewrap,.pop-list,.dv-files,.dv-tree,.scope-list,.cat-picker,.ex-picker,.restorelist,.wk-scope,.wk-pad,.fv-pad,.sp-sentences,#dlg .dlg-body){scrollbar-gutter:stable}
-body{margin:0;background:var(--bg);color:var(--ink);font:var(--f-body);word-break:keep-all;overflow-wrap:break-word;-webkit-font-smoothing:antialiased}
+body{margin:0;background:var(--bg);color:var(--ink);font:var(--f-body);letter-spacing:-.012em;word-break:keep-all;overflow-wrap:break-word;-webkit-font-smoothing:antialiased}
 h1,h2,h3,h4,p,figure,ul,ol{margin:0}
 /* Korean has no italic (design 1.7): emphasis is weight. */
 :where(em,i,address,dfn,var){font-style:normal}
 :where(em){font-weight:700}
-button,input,select,textarea{font:inherit;color:inherit}
+button,input,select,textarea{font:inherit;color:inherit;letter-spacing:inherit}
+:where(h1,h2,h3){letter-spacing:-.025em}
+:where(pre,code,.mono){letter-spacing:normal}
+::selection{background:var(--accent-soft);color:var(--accent-ink)}
 a{color:var(--accent)}
 button{cursor:pointer}
 button:disabled,select:disabled,input:disabled,textarea:disabled{cursor:default}
@@ -96,9 +99,9 @@ mark{background:var(--warn-soft);color:inherit;border-radius:2px;padding:0 1px}
 .btn[aria-disabled=true]:not(:disabled){cursor:default;color:var(--ink3);border-color:var(--line)}
 .btn[aria-disabled=true]:not(:disabled):is(.danger,.ink){background:var(--bg-sunken);border-color:var(--line-btn)}
 .btn[aria-disabled=true]:not(:disabled) .icon{opacity:.6}
-/* A disabled primary (the send button before there is a question): the accent fill, the icon at .45, no edge (design 4). */
-.btn.primary:is(:disabled,[aria-disabled=true]){background:var(--accent-fill);border-color:transparent;color:var(--on-accent);opacity:1}
-.btn.primary:is(:disabled,[aria-disabled=true]) .icon{opacity:.45}
+/* A pending action should not look ready to submit. Keep the label legible in either theme. */
+.btn.primary:is(:disabled,[aria-disabled=true]){background:var(--bg-sunken);border-color:var(--line);color:var(--ink3);opacity:1}
+.btn.primary:is(:disabled,[aria-disabled=true]) .icon{opacity:.8}
 .btn[aria-invalid=true]{border-color:var(--crit)}
 .btn.primary{background:var(--accent-fill);border-color:transparent;color:var(--on-accent)}
 .btn.primary:is(:hover,:active):not(:is(:disabled,[aria-disabled=true])){background:var(--accent-fill-hover)}
@@ -236,7 +239,7 @@ details[open]>summary>.icon.chev{rotate:0deg}
 .seg span,.seg>a{flex:1;display:flex;align-items:center;justify-content:center;min-height:var(--ctl-sm);padding:2px var(--sp-3);border-radius:var(--r-1);border:1px solid transparent;color:var(--ink2);font:var(--w-med) 13px/16px var(--font);white-space:nowrap;text-decoration:none;cursor:pointer;transition:background-color var(--t-1) var(--ease),color var(--t-1) var(--ease)}
 .seg span:hover,.seg>a:hover{color:var(--ink)}
 .seg input:active+span,.seg>a:active{background:var(--bg-press)}
-.seg input:checked+span,.seg>a[aria-current]:not([aria-current=false]){background:var(--bg-raised);color:var(--ink);font-weight:700;box-shadow:var(--e-1);border-color:var(--line-btn)}
+.seg input:checked+span,.seg>a[aria-current]:not([aria-current=false]){background:var(--bg-raised);color:var(--ink);font-weight:700;box-shadow:var(--e-1);border-color:var(--line)}
 .seg input:focus-visible+span,.seg>a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .seg input:disabled+span{opacity:.45;cursor:default}
 
@@ -316,10 +319,10 @@ progress:indeterminate::-moz-progress-bar{background:transparent}
 @keyframes pulse{50%{opacity:.45}}
 
 .empty{display:flex;flex-direction:column;align-items:center;gap:var(--sp-3);text-align:center;max-width:440px;margin:clamp(var(--sp-6),12vh,var(--sp-10)) auto var(--sp-8);width:100%}
-.empty .badge-icon{width:48px;height:48px;border-radius:var(--r-4);border:1px solid var(--line);background:var(--bg-subtle);display:grid;place-items:center;color:var(--ink2)}
+.empty .badge-icon{flex:none;width:54px;height:54px;border-radius:var(--r-4);background:var(--accent-soft);display:grid;place-items:center;color:var(--accent-ink)}
 .empty .badge-icon .icon{width:24px;height:24px;stroke-width:1.5}
-.empty h2{font:var(--f-h3)}
-.empty p{color:var(--ink2)}
+.empty h2{font:var(--f-h2);line-height:1.42}
+.empty p{color:var(--ink2);line-height:1.65}
 /* Short sentences balance their lines, prose paragraphs avoid a lone last word (§2.6). */
 .empty :is(h2,p),.callout .head,.callout .body>p,.field .hint,.pop-status p{text-wrap:balance}
 .mp-hint,.mp-note{text-wrap:pretty}

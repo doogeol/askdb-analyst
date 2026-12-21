@@ -303,3 +303,88 @@ def test_the_composer_accepts_what_the_server_stores():
 def test_added_files_are_read_by_a_quick_sync(name):
     text = (web.STATIC / name).read_text(encoding="utf-8")
     assert "{ quick: true }" in text and "{ pull: false }" not in text
+
+
+def test_empty_chat_file_is_refused_before_the_bundle_exists(tmp_path):
+    with client(tmp_path) as c:
+        result = attach(c, "empty.txt", b"").json()
+        assert not result["stored"] and "0바이트" in result["refused"][0]["reason"]
+        assert not (c.project.uploads / "attachments").exists()
+
+
+def test_attachment_sync_deadline_and_late_cancel(tmp_path, monkeypatch):
+    import sys
+
+    with client(tmp_path) as c:
+        assert attach(c, "notes.md", MEMO).json()["stored"]
+        monkeypatch.setattr(web, "sync_command", lambda *a, **kw: [sys.executable, "-c", "import time; time.sleep(10)"])
+        monkeypatch.setattr(web, "ATTACHMENT_TIMEOUT", 0.4, raising=False)
+        run = post(c, f"{API}/sync", {"quick": True, "attachment": True}).json()
+        assert run.get("sync_id")
+        assert not post(c, f"{API}/sync/cancel", {"sync_id": "previous"}).json()["cancelled"]
+        for _ in range(60):
+            current = c.get(API).json()["sync"]
+            if not current["running"]:
+                break
+            time.sleep(.05)
+        assert not current["running"] and "시간" in current["error"]
+        assert c.project.warehouse.is_file()
+        assert post(c, f"{API}/sync").status_code == 202
+        assert not post(c, f"{API}/sync/cancel", run).json()["cancelled"]
+        assert post(c, f"{API}/sync/cancel").json()["cancelled"]
+
+
+def test_large_documents_show_units_and_finish_with_reasons(tmp_path):
+    pytest.importorskip("pypdf")
+    import openpyxl
+    import specpdf
+
+    book = openpyxl.Workbook(write_only=True)
+    sheet = book.create_sheet("sales")
+    sheet.append(["id", "amount"])
+    for i in range(12_000):
+        sheet.append([i, i * 100])
+    book.save(tmp_path / "sales.xlsx")
+    specpdf.build(tmp_path / "spec.pdf", chapters=9, filler=300)
+    specpdf.build(tmp_path / "locked.pdf", encrypt="test-pass")
+    with client(tmp_path) as c:
+        for name in ("sales.xlsx", "spec.pdf", "locked.pdf"):
+            assert attach(c, name, (tmp_path / name).read_bytes()).json()["stored"]
+        events = []
+        sync(c.project, quick=True, progress=events.append)
+        result = listed(c)
+        assert result["spec.pdf"]["state"] == result["sales.xlsx"]["state"] == "ready"
+        assert result["locked.pdf"]["state"] == "failed" and result["locked.pdf"]["notes"]
+        steps = [e.get("step", "") for e in events if e.get("stage") == "item"]
+        assert any("쪽" in step and "/" in step for step in steps), steps
+        assert any("행" in step and "시트" in step for step in steps), steps
+
+
+def test_attachment_deadlines_release_question_and_allow_retry():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("requires Node.js")
+    subprocess.run([node, str(Path(__file__).with_name("attachment_watch.cjs")), str(web.STATIC / "ask.js")],
+                   check=True, timeout=15)
+
+
+def test_ledger_distinguishes_empty_result_from_overwrite_during_sync(tmp_path):
+    import os
+    import openpyxl
+
+    empty = tmp_path / "empty.xlsx"
+    openpyxl.Workbook().save(empty)
+    with client(tmp_path) as c:
+        assert attach(c, "empty.xlsx", empty.read_bytes()).json()["stored"]
+        assert attach(c, "changed.md", MEMO).json()["stored"]
+        synced(c)
+        assert attach(c, "changed.md", MEMO + b"edited").json()["stored"]
+        # Simulate a sync which published its earlier snapshot after the replacement arrived.
+        os.utime(c.project.warehouse, None)
+        result = listed(c)
+        assert result["empty.xlsx"]["state"] == "failed" and result["empty.xlsx"]["notes"]
+        assert result["changed.md"]["state"] == "pending"

@@ -29,6 +29,7 @@ import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from . import backends, netaddr, osdep, ports, share_server, tailnet, wiki, wiki_fs
+from . import statlog
 from .config import Project
 from .ingest import redact
 
@@ -461,9 +462,10 @@ def reopen(project: Project, sid: str, rel: str, data: bytes, source_sha: str, e
 def revoke(project: Project, sid: str) -> None:
     with wiki.lock(project):
         items = rows(project)
-        _find(items, sid)
+        item = _find(items, sid)
         _drop(project, sid)
         _save(project, [item for item in items if item["id"] != sid])
+        statlog.activity(project, "share.off", item.get("path"))
 
 
 def follow(project: Project, mapped) -> None:

@@ -305,6 +305,22 @@ export function attach(treeEl, o) {
 
   // --- rows -------------------------------------------------------------------------------------
 
+  // One delegated hover listener per tree. Reuse the row order already used for keyboard navigation.
+  let hovering = null, under = [];
+  function shade(row) {
+    if (row === hovering) return;
+    for (const child of under) child.classList.remove("tf-under");
+    hovering = row;
+    under = row ? below(row) : [];
+    for (const child of under) child.classList.add("tf-under");
+  }
+  treeEl.addEventListener("pointerover", (event) => {
+    if (event.pointerType === "touch") return;
+    const row = event.target.closest(o.rowSelector);
+    shade(row && o.isFolder(row) ? row : null);
+  });
+  treeEl.addEventListener("pointerleave", () => shade(null));
+
   function refresh() {
     if (!st.model) sync();
     const m = st.model;
@@ -316,8 +332,28 @@ export function attach(treeEl, o) {
     const attn = m ? M.flagged(m, c, o.attention?.() || []) : new Set();
     const list = rowsOf();
     treeEl.classList.toggle("tf-big", list.length > BIG);
+    if (hovering && !treeEl.contains(hovering)) shade(null);
+    const path = new Set(m && active != null ? M.ancestors(m, active) : []);
+    const parents = [], last = new Map();
+    const deep = list.some((row) => o.getLevel(row) >= 8);
     for (const row of list) {
+      const level = o.getLevel(row);
+      if (level > 1) last.set(parents[level - 2], row);
+      if (Number.isInteger(level) && level > 0) {
+        parents.length = level - 1;
+        if (o.isFolder(row)) parents.push(row);
+      }
+      row.classList.toggle("tf-deep", deep);
+      if (level >= 8) {
+        const label = [...parents.filter((p) => p !== row), row].map(nameOf).join(" › ");
+        if (row.title !== label) row.title = label;
+      }
+    }
+    const ends = new Set(last.values());
+    for (const row of list) {
+      row.classList.toggle("tf-end", ends.has(row));
       if (!o.isFolder(row)) continue;
+      row.classList.toggle("tf-path", path.has(o.getId(row)));
       const id = o.getId(row);
       const closed = c.has(id);
       const holder = row.querySelector(o.chevron);

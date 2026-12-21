@@ -51,14 +51,15 @@ def seed(project, cid_note: str = NOTE) -> str:
 
 def start(root: Path, config: Path, log: Path, answer: str = "") -> tuple[subprocess.Popen, str]:
     """Settings that use the stand-in model, then the server on a free port. Returns (process, url with its token)."""
-    from askdb import apps, cli_claude
+    from askdb import apps, backends, cli_claude
     config.mkdir(exist_ok=True)
     claude = config / "claude"
     claude.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE / "fake_note_claude.py"}" "$@"\n', encoding="utf-8")
     claude.chmod(0o755)
     (config / "settings.json").write_text(json.dumps({"backend": "claude_code", "claude_code": {"consent": apps.new_consent(cli_claude, "plan")}}), encoding="utf-8")
     env = {key: value for key, value in os.environ.items() if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
-    env.update(ASKDB_CONFIG_DIR=str(config), ASKDB_CLAUDE_BIN=str(claude), FAKE_LOG=str(log), FAKE_ANSWER=answer)
+    env.update(ASKDB_CONFIG_DIR=str(config), FAKE_LOG=str(log), FAKE_ANSWER=answer)
+    env[backends.variable_of(cli_claude)] = str(claude)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

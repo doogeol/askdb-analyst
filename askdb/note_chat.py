@@ -4,7 +4,7 @@ A note chat is a `chats.ChatStore` node with two more fields: `note` (the note i
 `note_scope` (the notes and folders it may use, stored by path). A question that has either gets one block put
 in front of it, built here by `build` and nowhere else (the preview shows the same function's output):
 
-* the open note, whole (its sections up to `NOTE_CHARS`, the unsaved words the editor holds when it sends them),
+* the open note, whole (in multiple passes past `NOTE_CHARS`, the unsaved words the editor holds when it sends them),
 * the part the person selected,
 * ticked notes and linked notes, whole within their caps,
 * passages found in ticked folders for this question (`retrieve`): a folder is searched, never sent whole.
@@ -28,14 +28,14 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import agent, chats, cite, plainchat, vectors, wiki, wiki_fs, wiki_links
+from . import agent, chats, cite, longnote, plainchat, vectors, wiki, wiki_fs, wiki_links
 from .config import Project
 from .db import run_query
 from .ingest import lit, redact
 
 NOTE_CHARS, OTHER_CHARS, OTHERS_TOTAL, MAX_WHOLE = 60_000, 8_000, 40_000, 12   # whole notes
 FOUND, FOUND_CHARS, FOUND_TOTAL, CANDIDATES = 12, agent.SNIPPET_CHARS, 14_400, 400   # searched passages
-SELECTION_CHARS, QUOTE, MAX_PER_NOTE, MAX_TEXT, PAGE_CHARS = 8_000, 120, 20, 2_000_000, 1_800
+SELECTION_CHARS, QUOTE, MAX_PER_NOTE, MAX_TEXT, PAGE_CHARS = 8_000, 120, 20, wiki.MAX_EDIT, 1_800
 MAX_SCOPE_NOTES, MAX_SCOPE_FOLDERS, MAX_DROPPED = 200, 50, 20
 MAX_LISTED = 50  # pages a preview without a question lists
 REF = re.compile(r"\[§(\d{1,3})\]")  # the same pattern as static/noteref.js
@@ -75,6 +75,7 @@ class Built:
     notices: list[str] = field(default_factory=list)
     selection: dict | None = None
     summary: dict = field(default_factory=dict)
+    work: longnote.Work | None = None
     gone: bool = False             # the note was not there: the question went on without it
 
 
@@ -132,7 +133,7 @@ def check(note) -> dict:
         ok = (isinstance(selection, dict) and set(selection) <= {"text", "from", "to"}
               and isinstance(selection.get("text"), str) and len(selection["text"]) <= MAX_TEXT
               and all(type(selection.get(key)) is int for key in ("from", "to"))
-              and 1 <= selection["from"] <= selection["to"] <= 10_000_000)
+              and 1 <= selection["from"] <= selection["to"] <= MAX_TEXT + 1)
         if not ok:
             raise bad
         selection = {"text": selection["text"], "from": selection["from"], "to": selection["to"]}
@@ -640,25 +641,58 @@ def build(project: Project, note: dict, scope: dict | None, question: str, nonce
         unsaved = given is not None and _normal(given) != _normal(saved_body)
         body_used = given if given is not None else saved_body
         body_used = body_used.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
-    if path and plan["held"]:
-        text, masked_anchor = _clean_text(body_used, nonce)
-        sel = note.get("selection")
-        if sel:
-            focus = (sel["from"], sel["to"])
-        blocks.note("노트", "note", path, title, text, masked_anchor, NOTE_CHARS, focus, unsaved)
-        sent = blocks.sources[-1]
-        total, kept = sent.pop("_sections")
-        if sent["cut"]:
-            blocks.notices.append(f"노트가 길어 {total}개 절 중 {kept}개만 보냈습니다.")
+    work = None
     sel = note.get("selection") if path and note else None
     if sel:
-        text, _ = _clean_text(sel["text"], nonce)
-        if len(text) > SELECTION_CHARS:
-            text = text[:SELECTION_CHARS]
-            blocks.notices.append(f"선택한 부분이 길어 {SELECTION_CHARS:,}자까지만 보냈습니다.")
+        selected, _ = _clean_text(sel["text"], nonce)
         lines = f"{sel['from']}-{sel['to']}"
-        blocks.parts.append(blocks.wrap(f"선택한 부분 | {lines}행", [text]))
-        selection = {"lines": lines, "quote": _quote(text)}
+        selection = {"lines": lines, "quote": _quote(selected[:500])}
+        focus = (sel["from"], sel["to"])
+    if path and plan["held"]:
+        masked, found = redact(wiki.CONTROL.sub("", body_used), keep_lines=True)
+        masked_anchor = len(found)
+        edit = bool(longnote.EDIT.search(question) and masked.strip() and
+                    not re.search(r"(교정|윤문|다듬기|퇴고)(은|는|을)?\s*(하지 마|말고|방법|이란)", question))
+        if edit or len(masked) > NOTE_CHARS or (sel and len(selected) > SELECTION_CHARS):
+            start, end = 0, None
+            if sel and (edit or len(selected) > SELECTION_CHARS):
+                # Never replace a different occurrence of the same selection.
+                needle = redact(sel["text"], keep_lines=True)[0]
+                offset = sum(len(line) for line in masked.splitlines(True)[:sel["from"] - 1])
+                start = masked.find(needle, offset)
+                line_end = masked.find("\n", offset)
+                if line_end < 0:
+                    line_end = len(masked)
+                if (not needle.strip() or start < 0 or start > line_end
+                        or masked.find(needle, start + 1, line_end + len(needle) - 1) >= 0):
+                    raise NoteChatError(409, "선택한 위치를 확인할 수 없습니다. 본문에서 다시 선택하세요.")
+                end = start + len(needle)
+            work = longnote.Work(path, masked, question, edit, start, end)
+            title_l = blocks.label(title)
+            first = sel["from"] if end is not None else 1
+            last = first + work.body.rstrip("\n").count("\n")
+            k = blocks.ref(path, title_l, "note", "", 0, first, last, work.body[:500])
+            kind = "선택한 부분" if end is not None else "노트"
+            blocks.parts.append(blocks.wrap(f"{kind} | 제목: {title_l}", [
+                f"[§{k}] {first}-{last}행 · {len(work.parts):,}구간을 순서대로 처리합니다."]))
+            blocks.sources.append({"path": path, "title": title_l, "role": "note", "chars": len(work.body),
+                                   "sent": len(work.body), "cut": False, "masked": masked_anchor, "unsaved": unsaved})
+            if edit:
+                # Editing uses the open note only. Never send other scopes to a sequence of rewrite calls.
+                if plan["whole"] or plan["search"] or scope.get("linked") or scope.get("data"):
+                    blocks.notices.append("교정에는 현재 노트의 대상 본문만 사용합니다.")
+                return Built(path, title_l, unsaved, info, None, [], "\n".join(blocks.parts), blocks.sources,
+                             blocks.refs, blocks.notices, selection, summary(project, scope, path, _lst=lst), work)
+        else:
+            blocks.note("노트", "note", path, title, _neutral(masked, nonce), masked_anchor, NOTE_CHARS, focus, unsaved)
+            blocks.sources[-1].pop("_sections")
+    if sel and (not work or work.end is None):
+        if not plan["held"] and len(selected) > SELECTION_CHARS:
+            # The selected words are in scope even when the open note itself is not.
+            work = longnote.Work(path, selected, question, False)
+            blocks.parts.append(blocks.wrap(f"선택한 부분 | {lines}행", [f"{len(work.parts)}구간을 처리합니다."]))
+        else:
+            blocks.parts.append(blocks.wrap(f"선택한 부분 | {lines}행", [selected]))
 
     # 6: the rest of the scope
     linked_pages: list[str] = []
@@ -724,7 +758,7 @@ def build(project: Project, note: dict, scope: dict | None, question: str, nonce
     sources = [{k: v for k, v in item.items() if not k.startswith("_")} for item in blocks.sources]
     return Built(path=path, title=_label(title, nonce) if path else "", unsaved=unsaved, scope=info, lookup=lookup,
                  picks=picks, block=block, sources=sources, refs=blocks.refs, notices=blocks.notices,
-                 selection=selection, summary=done)
+                 selection=selection, summary=done, work=work)
 
 
 def _search_part(project: Project, blocks: _Blocks, question: str, rels: list[str], lst: _Wiki, spent: int) -> None:

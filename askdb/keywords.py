@@ -280,7 +280,7 @@ def html(parts: list[dict]) -> str:
 # The style a page outside the app carries (shared pages, exports): the light palette with every cue.
 CSS = (".kw-k{color:#1946C5;font-weight:600}"
        ".kw-n{color:#0E684D;font-variant-numeric:tabular-nums;text-decoration:underline dotted 1px;text-underline-offset:.2em}"
-       ".kw-w{color:#A72016;font-weight:600;border-left:.2em solid currentColor;padding-left:.2em}"
+       ".kw-w{color:#A72016;font-weight:600;background-color:rgba(232,117,41,.13)}"
        ".kw-d{color:#6926D1;font-weight:600;text-decoration:underline solid 1px;text-underline-offset:.2em}"
        ".kw-t{color:#7A4A12;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em}"
        "@media (prefers-color-scheme:dark){.kw-k{color:#93B4FF}.kw-n{color:#5CD6AE}.kw-w{color:#FF9B8F}"

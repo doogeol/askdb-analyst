@@ -124,7 +124,7 @@
 .evidence .fact:has(.mode-change-btn){overflow:visible}
 .mode-change-btn{padding:0;border:0;background:none;font:inherit;color:var(--accent-ink);text-decoration:underline;cursor:pointer}
 .entry:not(:last-of-type) .mode-change{display:none}
-.evidence-acts{display:flex;align-items:center;gap:var(--sp-1);max-width:100%;margin-left:-10px}
+.evidence-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);max-width:100%;margin-left:-10px}
 .evidence-acts .btn-lbl{white-space:nowrap}
 @container evidence (min-width:560px){
   .evidence-row{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-1) var(--sp-3)}
@@ -315,15 +315,64 @@
 .thread-skel .sk-line{height:28px;border-block-width:8px}
 .thread-skel .sk-title+.sk-meta+.sk-line{margin-top:calc(var(--sp-4) + var(--sp-6) + 1px)}
 
-/* --- empty conversation (§5.10): suggestions are rows, not pills ------------------------------------ */
-.thread .empty h2{font:var(--f-h2)}
-.thread .empty:has(.suggest){max-width:480px}
-.suggest{display:flex;flex-direction:column;gap:var(--sp-2);width:100%;text-align:left}
-.suggest button{display:flex;align-items:center;gap:var(--sp-3);width:100%;min-height:var(--ctl-lg);padding:0 var(--sp-4);border:1px solid var(--line-btn);border-radius:var(--r-2);background:var(--bg-raised);font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease)}
-.suggest button>span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.suggest button .icon{width:16px;height:16px;color:var(--ink3)}
-.suggest button:hover{background:var(--bg-sunken)}
+/* --- new conversation ----------------------------------------------------------------------------- */
+.thread:has(>.ask-start>.empty){padding-block:var(--sp-5);scroll-padding-block:var(--sp-3)}
+.thread>.ask-start:has(>.empty){min-height:100%;display:flex;flex-direction:column}
+.ask-start .empty{margin-block:auto;max-width:min(640px,var(--read));gap:var(--sp-2)}
+.ask-start .empty h2{font:700 clamp(22px,4cqw,30px)/1.36 var(--font);letter-spacing:-.035em}
+.ask-start .empty p{max-width:34em;overflow-wrap:anywhere;color:var(--ink3)}
+.ask-start .empty .badge-icon{width:60px;height:60px;border-radius:20px;margin-bottom:var(--sp-2)}
+.ask-start .badge-icon .icon{width:32px;height:32px;--mark-ink:var(--accent-soft)}
+.ask-start .empty>:is(.suggest,.suggest-groups,.row,.guide){margin-top:var(--sp-4)}
+.suggest{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);width:100%;text-align:left}
+.suggest-label,.suggest button:last-child:nth-child(odd){grid-column:1/-1}
+.suggest button{display:flex;align-items:center;gap:var(--sp-3);min-height:76px;padding:var(--sp-3) var(--sp-4);
+  border:1px solid var(--line-btn);border-radius:var(--r-3);background:var(--bg-raised);box-shadow:var(--e-1);
+  font:var(--f-ui);text-align:left;transition:background-color var(--t-1) var(--ease),border-color var(--t-1) var(--ease)}
+.suggest-icon{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:10px;color:var(--accent-ink);background:var(--accent-soft)}
+.suggest-icon .icon{width:20px;height:20px}
+.suggest button:nth-child(2) .suggest-icon{color:var(--info);background:var(--info-soft)}
+.suggest button:nth-child(3) .suggest-icon{color:var(--warn);background:var(--warn-soft)}
+.suggest button:nth-child(4) .suggest-icon{color:var(--ink2);background:var(--bg-sunken)}
+.suggest-copy{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0}
+.suggest-copy strong{font:var(--f-h4);overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden}
+.suggest-copy span{font:var(--f-meta);color:var(--ink3);white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.suggest button>.icon{color:var(--ink3)}
+.suggest button:is(:hover,:focus-visible){background:var(--bg-subtle);border-color:var(--accent);color:var(--accent)}
 .suggest button:active{background:var(--bg-press)}
+@container thread (max-width:589px){
+  .suggest{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
+  .suggest button{min-height:62px;padding:var(--sp-2) var(--sp-3)}
+  .ask-start .empty p{font:var(--f-meta)}
+  .ask-start .empty>:is(.suggest,.suggest-groups,.row,.guide){margin-top:var(--sp-2)}
+}
+@media (max-height:680px){
+  .thread>.ask-start .empty .badge-icon{display:none}
+  .thread>.ask-start .empty h2{font:var(--f-h2)}
+  .ask-start .empty>:is(.suggest,.suggest-groups,.row,.guide){margin-top:var(--sp-1)}
+  .suggest button{min-height:62px;padding-block:var(--sp-2)}
+}
+@media (max-height:540px){
+  .thread:has(>.ask-start>.empty){padding-block:var(--sp-2)}
+  .ask-start .empty{gap:var(--sp-1)}
+  .thread>.ask-start .empty h2{font:var(--f-h3)}
+  .ask-start .empty p{font:var(--f-meta)}
+  .ask-start .suggest{gap:var(--sp-2)}
+  .suggest button{min-height:50px;padding:var(--sp-1) var(--sp-2);gap:var(--sp-2)}
+  .suggest-copy strong{font-size:13px;line-height:18px}
+  .ask-start .suggest-icon{width:30px;height:30px}
+  @container thread (max-width:589px){
+    .ask-start .suggest:not(:has(.suggest-label)){grid-template-columns:repeat(2,minmax(0,1fr))}
+    .ask-start .suggest button>:is(.suggest-icon,.icon){display:none}
+    .ask-start .suggest button{background:var(--bg-subtle)}
+  }
+}
+@media (max-height:460px){
+  .thread:has(>.ask-start>.empty){padding-block:var(--sp-1)}
+  .ask-start .empty,.ask-start .suggest{gap:3px}
+  .thread>.ask-start .empty>:is(.suggest,.row){margin-block:0}
+  .thread>.ask-start .empty:has([data-key=ask-add]) p{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+}
 
 /* --- new answer pill ------------------------------------------------------------------------------- */
 .jump{position:sticky;bottom:0;height:0;z-index:var(--z-sticky)}
@@ -351,8 +400,8 @@
 /* The thread fades out over its last 24 px above the composer instead of ending on a hard edge; the thread's bottom padding clears it. */
 .composer{position:relative}
 .composer::after{content:"";position:absolute;left:0;right:0;bottom:100%;height:var(--sp-6);background:linear-gradient(to bottom,transparent,var(--bg));pointer-events:none}
-.composer::before{content:"";grid-column:1;grid-row:5 / 10;background:var(--bg-raised);border:1px solid var(--line-strong);border-radius:var(--r-3);box-shadow:var(--e-1);pointer-events:none}
-.composer:has(.composer-box:focus-within)::before{outline:2px solid var(--focus);outline-offset:0}
+.composer::before{content:"";grid-column:1;grid-row:5 / 10;background:var(--bg-raised);border:1px solid var(--line-btn);border-radius:var(--r-4);box-shadow:var(--e-2);pointer-events:none}
+.composer:has(.composer-box:focus-within)::before{border-color:var(--focus);box-shadow:0 0 0 2px var(--accent-soft),var(--e-2)}
 .composer-why:empty{display:none}
 .composer-why{display:flex;flex-direction:column;gap:var(--sp-2)}
 .composer-why:not(:empty),.mp-notice:not(:empty){margin-bottom:var(--sp-2)}
@@ -385,7 +434,22 @@
 @supports not selector(:has(*)){.composer textarea:focus-visible{outline:2px solid var(--focus);outline-offset:var(--sp-1)}}
 .composer-bar>.mp-row{display:flex;align-items:center;gap:var(--sp-1);min-height:calc(var(--ctl) + var(--sp-2));padding:0 var(--sp-2) var(--sp-2) 10px}
 .mp-fill{flex:1;min-width:0}
-.composer .btn.cbtn{border-color:var(--line-btn);flex:none;min-width:0}
+.composer .btn.cbtn{flex:none;min-width:0}
+.composer .mp-row:not([data-open]) .cbtn:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true],.mp-plain){background:var(--bg-subtle)}
+.composer .mp-row>[data-key=send]{margin-left:auto;flex:none;border-radius:10px}
+.composer .mp-row>.btn:is(.iconbtn,.cbtn){min-height:32px}
+.composer .mp-row>.btn.iconbtn:not([data-key=send]){width:32px}
+@container composer (max-width:910px){
+  .composer .mp-row:not([data-open]) .cbtn{padding-inline:6px;gap:4px}
+  .composer .mp-row:not([data-open]) .cbtn .chev{display:none}
+}
+@container composer (max-width:779px){
+  .composer .mp-row:not([data-open]) :is(.cb-lbl,.mp-lbl){display:none}
+}
+@media (pointer:coarse){
+  .composer .mp-row>.btn:is(.iconbtn,.cbtn){min-height:44px}
+  .composer .mp-row>.btn.iconbtn:not([data-key=send]){width:44px}
+}
 .composer .btn.cbtn:hover:not(:is(:disabled,[aria-disabled=true])){border-color:var(--line-strong)}
 .cb-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scope-pick,.mode-pick{max-width:200px}
@@ -400,10 +464,18 @@
 .composer-note{display:flex;align-items:center;gap:var(--sp-1);min-width:0}
 .composer-note[hidden]{display:none}
 /* The context gauge (show_chat context): one quiet line with a small bar under the note, 자세히 below it. */
-.composer-usage{margin-top:2px;font:400 12px/16px var(--font);color:var(--ink3);font-variant-numeric:tabular-nums;min-width:0}
+.composer-usage{display:flex;align-items:center;flex-wrap:wrap;gap:2px var(--sp-3);margin-top:2px;font:400 12px/16px var(--font);color:var(--ink3);font-variant-numeric:tabular-nums;min-width:0}
 .composer-usage[hidden]{display:none}
 .cu-line{display:flex;align-items:center;gap:var(--sp-2);margin:0;min-width:0}
 .cu-text{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cu-short{display:none}
+@container composer (max-width:559px){
+  .composer-usage:has(.cu-more:not([open],[hidden])) .cu-short{display:inline;overflow-wrap:anywhere}
+  .composer-usage:has(.cu-more:not([open],[hidden])) .cu-text{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .composer-usage>.cu-line{flex:1 1 140px}
+  .composer-usage:has(.cu-more[open])>.cu-line{flex-basis:100%}
+  .composer-usage progress.cu-bar{width:44px}
+}
 .composer-usage progress.cu-bar{flex:none;width:64px;height:4px}
 progress.cu-ok::-webkit-progress-value{background:var(--good)}
 progress.cu-ok::-moz-progress-bar{background:var(--good)}
@@ -411,7 +483,8 @@ progress.cu-warn::-webkit-progress-value{background:var(--warn)}
 progress.cu-warn::-moz-progress-bar{background:var(--warn)}
 progress.cu-high::-webkit-progress-value{background:var(--crit)}
 progress.cu-high::-moz-progress-bar{background:var(--crit)}
-.cu-more>summary{cursor:pointer;width:max-content}
+.cu-more[open]{flex-basis:100%}
+.cu-more>summary{cursor:pointer;width:max-content;color:var(--accent)}
 .cu-parts{list-style:none;margin:var(--sp-1) 0 0;padding:0;display:grid;grid-template-columns:max-content max-content;gap:0 var(--sp-3)}
 .cu-parts li{display:contents}
 .cu-n{text-align:right}
@@ -420,8 +493,8 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .cu-slow-text{display:flex;align-items:center;gap:var(--sp-1);margin:0;color:var(--ink2)}
 .cu-busy,.cu-error{margin:0}
 .cn-text{margin:0;min-width:0;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cn-info{position:relative;flex:none;display:grid;place-items:center;width:16px;height:16px;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink3);cursor:pointer}
-.cn-info::before{content:"";position:absolute;inset:-4px}
+.cn-info{position:relative;flex:none;display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--ink3);cursor:pointer}
+.composer-note:has(.cn-info:not([hidden])){margin-block:0}
 .cn-info:hover{color:var(--ink)}
 .cn-info[aria-expanded=true]{color:var(--accent)}
 .cn-info[hidden]{display:none}
@@ -456,6 +529,31 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 
 /* --- app mode (§8): question 20/30, turns 40 apart, controls 44, nothing hides behind hover ---------------- */
 :root[data-mode=app] .thread{padding:var(--sp-3) 0 var(--sp-9)}
+/* A laptop should keep a short question, its plot and the actions together. Preserve the
+   welcome screen's own centring and the full hit areas of the controls. */
+@media (max-height:960px){
+  .view .thread:has(>.entries:not(:empty)){
+    padding-block:var(--sp-3) var(--sp-4);scroll-padding-bottom:var(--sp-4)
+  }
+  .thread .q{margin-bottom:var(--sp-3);padding-bottom:var(--sp-2)}
+  .thread .q-meta{margin-top:var(--sp-1)}
+  .thread .answer{gap:var(--sp-4)}
+  .thread .evidence{margin-top:var(--sp-3);padding-top:var(--sp-2)}
+}
+@media (max-height:780px){
+  .view .thread:has(>.entries:not(:empty)){padding-bottom:var(--sp-2);scroll-padding-bottom:var(--sp-2)}
+}
+/* In a short desktop window the evidence panel adds its own frame and reference links.
+   Keep a short question and plot together without reducing text or hit targets. */
+@media (max-height:850px) and (min-width:960px){
+  .thread .entry:has(>.how:not([hidden]) .basis-outputs>.figure)>.q{margin-bottom:var(--sp-1);padding-bottom:var(--sp-1)}
+  .thread .answer:has(>.answer-refs){gap:var(--sp-2)}
+  .thread .answer:has(>.answer-refs)+.evidence{margin-top:var(--sp-1);padding-top:var(--sp-1)}
+  .thread .entry>.how:has(>.basis-outputs>.figure){padding-block:var(--sp-2);margin-top:var(--sp-2)}
+}
+@media (max-height:540px){
+  .thread .evidence{margin-top:var(--sp-2)}
+}
 :root[data-mode=app] .entries>.entry:not(:first-child),:root[data-mode=app] .entries:not(:empty)+div>.entry{margin-top:var(--sp-2)}
 :root[data-mode=app] .entries>.entry:not(:first-child)::before,:root[data-mode=app] .entries:not(:empty)+div>.entry::before{margin-bottom:var(--sp-6)}
 :root[data-mode=app] .q-title:not([data-long]){font:var(--f-h2);letter-spacing:0}
@@ -463,21 +561,19 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 :root[data-mode=app] .q-more{display:inline-flex;margin:calc(-1 * var(--sp-2)) calc(-1 * var(--sp-3)) 0 0}
 :root[data-mode=app] .md .tablecard td.wrap{min-width:180px}
 /* A phone: the three actions are icons (the words stay as aria-label and tooltip), one row. */
-@media (max-width:599px){:root[data-mode=app] .evidence-acts{margin-left:-14px}:root[data-mode=app] .evidence-acts .btn-lbl{display:none}:root[data-mode=app] .evidence-acts .btn.small{padding-inline:0;min-width:var(--ctl)}}
+@media (max-width:599px){:root[data-mode=app] .evidence-acts{flex-wrap:wrap}:root[data-mode=app] .evidence-acts .btn-lbl{display:none}:root[data-mode=app] .evidence-acts .btn.small{padding-inline:0;min-width:var(--ctl)}}
 :root[data-mode=app] .preview-frame:not(.fit){height:320px}
 :root[data-mode=app] .preview-note{flex-basis:100%;margin-left:0}
 :root[data-mode=app] .composer{padding-bottom:var(--sp-2)}
 :root[data-mode=app] .composer textarea{box-sizing:border-box;min-height:var(--ctl);padding:var(--sp-2) 0;font-size:16px}
 :root[data-mode=app] .composer-note{font-size:12px}
-:root[data-mode=app] .cn-info::before{inset:-14px}
+:root[data-mode=app] .cn-info{width:40px;min-height:36px}
+:root[data-mode=app] .cn-info::before{content:"";position:absolute;inset:-2px 0}
+:root[data-mode=app] .composer-note:last-child{padding-bottom:0}
 /* A phone keeps the box compact (about 144 px with the two lines under it): one line of text, one row of controls. */
 :root[data-mode=app] .composer-box{min-height:var(--ctl);padding:var(--sp-1) var(--sp-3) 0 var(--sp-4)}
 :root[data-mode=app] .composer-bar>.mp-row{min-height:calc(var(--ctl) + var(--sp-1));padding-bottom:var(--sp-1)}
 :root[data-mode=app] .suggest button,:root[data-mode=app] .move-row{min-height:var(--ctl)}
-/* A phone: a long suggestion takes a second line instead of losing its end. */
-:root[data-mode=app] .suggest button{height:auto;padding-block:var(--sp-2)}
-:root[data-mode=app] .suggest button>span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;overflow-wrap:anywhere}
-
 @media (prefers-reduced-motion:reduce){.deck-skel{animation:none}.q-acts{transition:none}}
 @media (forced-colors:active){
   .composer::before{border-color:CanvasText}
@@ -614,7 +710,8 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .composer-plain.looks>.icon{color:var(--accent)}
 .composer-plain .cp-search{flex:none;font:var(--f-meta)}
 .composer .composer-chips .chip.pick{background:var(--accent-soft);color:var(--accent-ink)}
-.viewhead .mode-chip{flex:none}
+.viewhead .mode-chip{flex:none;min-height:var(--ctl-sm)}
+.viewhead .mode-chip:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
 .viewhead .mode-chip.plain{background:var(--info-soft);color:var(--info);font-weight:var(--w-med)}
 .q-fact.q-plain{color:var(--info)}
 .mode-switch{display:flex;align-items:center;gap:var(--sp-3);margin:var(--sp-5) 0;color:var(--ink3);font:var(--f-meta)}
@@ -642,3 +739,13 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 #dlg.deck-export .deck-opt .help{margin-top:var(--sp-1)}
 #dlg.deck-export .deck-rows{width:7em}
 #dlg.deck-export .deck-switches{display:flex;flex-direction:column}
+.answer-source.input{display:block;width:100%;height:clamp(150px,40vh,600px);resize:vertical;line-height:1.65;white-space:pre-wrap}
+.answer-source[hidden]{display:none}
+.answer-preview{overflow-wrap:anywhere;min-height:150px}
+.answer-original{max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:var(--f-body)}
+.answer>.edit-stamp{align-self:flex-start;color:var(--ink2)}
+.basis-outputs{display:grid;gap:var(--sp-5);grid-template-columns:minmax(0,1fr)}
+.basis-outputs>*{min-width:0;scroll-margin:var(--sp-4)}
+.basis-outputs>:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+.answer-refs>.btn{color:var(--accent-ink);background:var(--accent-soft);border-color:transparent}
+@media print{.answer-refs,.edit-stamp{display:none}}

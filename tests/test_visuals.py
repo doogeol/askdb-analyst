@@ -79,9 +79,10 @@ def test_the_level_is_always_unless_saved_or_chosen_for_the_conversation():
 
 def test_each_level_and_mode_has_its_note():
     assert visuals.note_for("off") is None
-    assert visuals.note_for("auto") == visuals.note_for("auto", "plain") == visuals.VISUAL_AUTO
-    assert visuals.note_for("always") == visuals.VISUAL_RULE
-    assert visuals.note_for("always", "plain") == visuals.VISUAL_RULE_PLAIN
+    assert visuals.note_for("auto").startswith("[시각화: 자동]") and visuals.note_for("auto", "plain").startswith("[시각화: 자동]")
+    assert visuals.note_for("less").startswith("[시각화: 적게]")
+    assert visuals.note_for("always").startswith(visuals.VISUAL_RULE)       # the old body, then the common tail
+    assert visuals.note_for("always", "plain").startswith(visuals.VISUAL_RULE_PLAIN)
     assert visuals.note_for("always", "fast") == visuals.VISUAL_FAST
     # the fields of the branches plain-chat (mode, search) and fast-answers (answer_mode)
     assert visuals.mode_of({"mode": "plain"}, {}) == "plain"
@@ -91,12 +92,13 @@ def test_each_level_and_mode_has_its_note():
 
 
 @pytest.mark.parametrize("saved, node, note, level", [
-    (None, {}, visuals.VISUAL_RULE, "always"),
-    ("auto", {}, visuals.VISUAL_AUTO, "auto"),
+    (None, {}, visuals.note_for("always"), "always"),
+    ("auto", {}, visuals.note_for("auto"), "auto"),
+    ("less", {}, visuals.note_for("less"), "less"),
     ("off", {}, None, "off"),
-    ("off", {"visuals": "always"}, visuals.VISUAL_RULE, "always"),
+    ("off", {"visuals": "always"}, visuals.note_for("always"), "always"),
     ("always", {"visuals": "off"}, None, "off"),
-    ("always", {"mode": "plain"}, visuals.VISUAL_RULE_PLAIN, "always"),
+    ("always", {"mode": "plain"}, visuals.note_for("always", "plain"), "always"),
     ("always", {"answer_mode": "fast"}, visuals.VISUAL_FAST, "always"),
 ])
 def test_the_hook_sends_the_note_only_when_the_setting_says_so(saved, node, note, level):
@@ -154,8 +156,9 @@ def test_with_always_the_note_is_the_only_addition(fake_cli, scope_project, tmp_
     with client(tmp_path / "ws") as c:
         entry, prompt = asked(c, fake_cli, {"question": "환불 금액은?"})
     assert entry["error"] is None and entry["visuals"] == "always"
-    assert prompt.count(visuals.VISUAL_RULE) == 1
-    assert prompt.replace(visuals.VISUAL_RULE + "\n\n", "", 1) == fresh(golden)
+    note = visuals.note_for("always")   # the old body and the common tail (askdb/visual_hints.py)
+    assert prompt.count(note) == 1
+    assert prompt.replace(note + "\n\n", "", 1) == fresh(golden)
 
 
 def test_the_conversation_level_goes_through_patch_and_off_sends_nothing(fake_cli, scope_project, tmp_path, monkeypatch):
@@ -348,8 +351,8 @@ def test_the_page_has_the_setting_the_chip_the_chart_and_the_note():
     assert "models.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);" in ask
     assert '"PATCH", { visuals: value }' in ask and '"PATCH", { visuals: level }' in ask
     assert "다이어그램을 그리지 못했습니다 (형식 오류)" in ask and '"다시 그리기"' in ask
-    assert "result && !single && autoChartNode(entry, result)" in ask and "visuals.AUTO_FOLD_ROWS" in ask
-    assert '["talk", "시각화",' in settings and '"시각화 기본 포함"' in settings and "visuals: draft.visuals" in settings
+    assert "vplan.figuresNode(entry, vctx)" in ask and "autoChartNode(entry, result)" in ask and "visuals.AUTO_FOLD_ROWS" in ask
+    assert '["talk", "시각화",' in settings and '"시각화 모드"' in settings and "visuals: draft.visuals" in settings
     assert "시각화 안내: " in read["basis.js"]
     assert "{ failed } = {}" in read["wikidiagram.js"] and "figure.failed(reply.error)" in read["wikidiagram.js"]
     for name in ("visuals.js",):

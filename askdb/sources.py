@@ -41,6 +41,8 @@ def parse_repo(target: str) -> tuple[str, str] | None:
             return None
         host, path, ssh = "github.com", f"{short['owner']}/{short['repo']}", False
     parts = path.strip("/").removesuffix(".git").split("/")
+    if parts and parts[-1].lower().endswith(".wiki") and len(parts[-1]) > 5:
+        parts[-1] = parts[-1][:-5]  # the wiki's own address (<repo>.wiki.git) adds the repository
     github = host.lower() == "github.com"
     if len(parts) < 2 or not all(SEGMENT.fullmatch(p) and ".." not in p for p in parts):
         return None
@@ -55,13 +57,21 @@ def parse_repo(target: str) -> tuple[str, str] | None:
     return url, folder[:120]
 
 
+# Public code hosts whose `/owner/repo/wiki/...` pages are a repository's wiki, not a site to crawl.
+CODE_HOSTS = ("gitlab.com", "bitbucket.org", "codeberg.org", "gitea.com")
+
+
 def looks_like_repo(url: str) -> bool:
-    """An http address that is a repository rather than a website to crawl."""
+    """An http address that is a repository rather than a website to crawl; a repository's wiki
+    page (`.../wiki`, GitLab's `.../-/wikis/...`, `<repo>.wiki.git`) counts as its repository."""
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     if host in ("github.com", "www.github.com"):
         return parse_repo(url) is not None
-    return parts.path.rstrip("/").endswith(".git") and parse_repo(url) is not None
+    path = parts.path.rstrip("/")
+    wiki = "/-/wikis" in path or (host.removeprefix("www.") in CODE_HOSTS
+                                  and re.search(r"^/[^/]+/[^/]+/wiki(?:/|$)", path) is not None)
+    return (path.endswith(".git") or wiki) and parse_repo(url) is not None
 
 
 WINDOWS_PATH = re.compile(r"[A-Za-z]:[\\/]|\\\\")  # C:\... or \\server\share
@@ -100,19 +110,27 @@ def git_env() -> dict:
     return env
 
 
-def _git_command(args: list[str]) -> list[str]:
-    """The full command line; refuses what is not read only."""
+CONFIG_OPTION = re.compile(r"[a-z][a-z0-9.-]*=[A-Za-z0-9_./:-]*")
+
+
+def _git_command(args: list[str], options: list[str] | None = None) -> list[str]:
+    """The full command line; refuses what is not read only. `options`: more `-c name=value`
+    pairs before the command (gitwiki: file URLs refused)."""
     if args[0] not in READ_ONLY:
         raise RuntimeError(f"askdb 는 저장소를 읽기만 합니다. 허용하지 않는 git 명령: {args[0]}")
+    options = list(options or [])
+    if len(options) % 2 or any(flag != "-c" or not CONFIG_OPTION.fullmatch(value)
+                               for flag, value in zip(options[::2], options[1::2])):
+        raise RuntimeError("git 설정 옵션이 올바르지 않습니다")
     executable = osdep.which("git")  # a full path: Windows would run a git.exe in the current folder
     if not executable:
         raise GitMissing(NO_GIT)
-    return [executable, *SAFE_GIT, *args]
+    return [executable, *SAFE_GIT, *options, *args]
 
 
 def git(args: list[str], cwd: Path | None = None, timeout: float = 600,
-        input: str | bytes | None = None) -> str:
-    command = _git_command(args)
+        input: str | bytes | None = None, options: list[str] | None = None) -> str:
+    command = _git_command(args, options)
     options = {} if isinstance(input, bytes) else {"encoding": "utf-8", "errors": "replace"}
     try:
         done = subprocess.run(command, cwd=cwd, env=git_env(), capture_output=True, input=input,
@@ -254,6 +272,15 @@ def _stream_run(command: list[str], args: list[str], cwd, input, stall, limit, p
                     pipe.close()
 
 
+DEFAULT_PAGES = 50  # pages a website source collects when its entry names none
+
+
+def pages_of(entry: dict) -> int:
+    """The pages a website source collects: its `max_pages`, else DEFAULT_PAGES (a hand-written entry may leave it
+    out), kept within 1-500. Raises ValueError for a value that is not a number."""
+    return min(max(int(entry.get("max_pages") or DEFAULT_PAGES), 1), 500)
+
+
 def add(project: Project, target: str, name: str | None = None,
         exclude: list[str] | None = None, include: list[str] | None = None,
         verify: bool = True, max_pages: int | None = None, kind: str | None = None,
@@ -303,7 +330,7 @@ def add(project: Project, target: str, name: str | None = None,
     if site:
         if include:
             raise SystemExit("웹사이트에는 include 를 쓸 수 없습니다 (--exclude 를 쓰세요)")
-        entry, default = _site(target, verify, 50 if max_pages is None else max_pages, proxy, render)
+        entry, default = _site(target, verify, DEFAULT_PAGES if max_pages is None else max_pages, proxy, render)
     elif mailbox_file:  # an Outlook data file: read by itself, its folder is not walked (mailbox.py)
         if include:
             raise SystemExit("Outlook 데이터 파일에는 include 를 쓸 수 없습니다")
@@ -638,13 +665,18 @@ def set_mail_scope(project: Project, name: str, mail_scope, mail_copy: bool = Fa
 
 
 def remove(project: Project, name: str) -> dict:
-    """Drop one entry from project.yaml. Files, including a clone cache, are left alone;
-    the uploaded files of a `files` bundle are deleted."""
+    """Drop one entry from project.yaml. Files, including a clone cache, are left alone; the
+    uploaded files of a `files` bundle and the wiki copy of a repository (gitwiki) are deleted."""
     config = project.load()
     entry = next((s for s in config["sources"] if s["name"] == name), None)
     if entry is None:
         raise SystemExit(f"없는 대상입니다: {name}")
     config["sources"].remove(entry)
+    if entry.get("type") == "github" and not any(
+            s.get("type") == "github" and s.get("dir") == entry.get("dir") for s in config["sources"]):
+        from . import gitwiki
+
+        gitwiki.forget(project, entry)  # askdb's copy of the wiki goes with it (the code's clone stays)
     if entry.get("type") == "files" and not any(
             s.get("type") == "files" and s.get("dir") == entry.get("dir") for s in config["sources"]):
         from . import uploads

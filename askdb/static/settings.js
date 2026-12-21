@@ -1,4 +1,6 @@
 // 설정: the AI connection and its test, snippets for other AI tools, screen and project.
+import { statsCard } from "./statssettings.js";
+import { performanceCard } from "./performance.js";
 import * as models from "./models.js";
 import * as width from "./width.js";
 import { netCard } from "./netsettings.js";
@@ -10,15 +12,18 @@ import { searchCard } from "./searchsettings.js";
 import { hubCard } from "./hub.js";
 import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
 import { wikiCard } from "./wikisettings.js";
+import { autoConfirmCard } from "./wikiconfirm.js";
 import { liveCard } from "./livesettings.js";
 import { subworkCard } from "./subworksettings.js";
 import { WORDS, levelOr } from "./visuals.js";
+import { settingsRows, typesOr, maxOr, LEVEL_HELP } from "./visualplan.js";
 import { settingsSection as koguardCard } from "./koguard.js";
 import { settingsCard as organizeCard } from "./autoorg.js";
 import { call, folderField, pathLine, repointDialog, storageCard } from "./data.js";
 import { accountCard, settingsBackupCard } from "./account.js";
 import { displayText, osInfo, pathText, pickButtons, revealButton } from "./picker.js";
 import * as keywords from "./keywords.js";
+import { folderOf, nameProblem, normalizeName } from "./projname.js";
 import { bytes, h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyButton, copyText, errorCallout, openDialog, skeleton,
   num, summary, switchControl, toast, viewhead, when, windowChip, windowSource, UNKNOWN_WINDOW } from "./ui.js";
 
@@ -38,7 +43,8 @@ const HTTP_WARNING = "http는 키와 질문이 암호화되지 않은 채 전송
 const MAX_DIRECT_MODELS = 50;
 const consentText = (host) => `질문, 관련 문서 조각, 조회 결과가 ${host} 로 전송됩니다. 이 주소를 운영하는 곳이 데이터를 보관하거나 이용할 수 있습니다. 조직 규정상 보내도 되는 곳인지 확인하세요.`;
 
-const NAME = /^[A-Za-z0-9가-힣_-]{1,64}$/;
+// What a backup is shown as: the project's name now when it is still here, else the name it had then.
+const backupName = (item) => app?.state?.status?.projects?.find((p) => p.id === item.project)?.name || item.name || item.project;
 const KINDS = { manual: "수동", auto: "자동", upgrade: "버전 변경 전", export: "내보내기" };
 const PERIODS = [["off", "끔"], ["daily", "매일"], ["weekly", "매주"]];
 const RESTORED = "복원했습니다. 동기화하면 질문할 수 있습니다.";
@@ -53,15 +59,17 @@ const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";
 const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 
-let shares, access, relay, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
+let stats, live, shares, access, relay, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
 let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index, sessions;
 // The sections, in the order of the page and of the index beside it.
-const SECTIONS = [["more", "기준과 도구", ""],
+const ITEMS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
+  ["screen", "화면", "테마와 메뉴 위치, 글자 표시를 바꾸면 이 계정에서 여는 모든 창에 적용됩니다."],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
   ["answers", "답변", "답 방식, 시간 제한, 근거 표시, 새 대화의 방식, 답변 언어처럼 답에 관한 설정입니다."],
   ["search", "의미 검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다. 색인이 있으면 단어가 달라도 뜻이 비슷한 조각을 함께 찾습니다."],
   ["catalog", "그림과 표", "동기화할 때 문서 속 그림과 표를 목록으로 만들어 검색과 답에 씁니다."],
+  ["schedule", "예약 작업", "이 프로젝트에서 반복할 작업과 실행 시각, 최근 결과를 관리합니다."],
   ["wiki", "위키", "위키 노트에 관한 설정입니다. 이 PC에만 저장됩니다."],
   ["conversation", "긴 대화", "긴 대화와 긴 답을 다루는 방법입니다."],
   ["talk", "시각화", "질문 창의 답에 표·차트·다이어그램을 함께 넣을지 정합니다."],
@@ -71,15 +79,117 @@ const SECTIONS = [["more", "기준과 도구", ""],
   ["network", "네트워크 (프록시)", "프록시를 거쳐야 바깥 사이트에 접속되는 경우의 설정입니다."],
   ["live", "실시간 웹", "질문할 때 웹사이트를 지금 읽는 양의 상한입니다."],
   ["ext", "외부 도구", "AI가 답할 때 쓸 수 있는 외부 도구(MCP 서버)와 스킬을 등록합니다. 등록만으로는 아무것도 실행되지 않습니다."],
+  ["stats", "통계 기록", "활동을 기록할지 정하고 보관 기간을 바꿉니다."],
+  ["diagnostics", "성능 기록", "메뉴 전환과 서버 응답이 느린 구간을 확인합니다."],
   ["storage", "저장 위치", "프로젝트, 대화, 올린 파일, 위키가 저장되는 폴더입니다."],
   ["backup", "백업과 복원", "백업에는 대화와 올린 파일이 암호화 없이 들어갑니다."],
   ["prefs", "설정 백업과 복원", "프로젝트 백업과 따로, 이 계정의 설정(AI 연결, 동의, 프록시, 공유, 화면, 저장 위치)을 한 파일로 백업하고 되돌립니다."],
   ["share", "접속 및 공유", "askdb를 다른 PC에서 여는 주소와, 노트·대화·대시보드를 이 PC가 여는 링크로 보내는 방식(개인 IP · 테일스케일 · 일반 오픈 공유)입니다. 꺼져 있으면 아무것도 열지 않습니다."],
   ["hub", "중계 서버 모드", "같은 네트워크의 다른 PC들이 공유를 맡겨 두는 곳을 이 PC에 엽니다. 꺼져 있으면 아무것도 하지 않습니다."],
-  ["screen", "화면", "테마, 화면 모드, 줄 간격, 이름 색 구분, 키워드 색, 고급 기능 표시는 이 계정의 설정 폴더(ui.json)에 저장되어 주소나 포트, 창이 바뀌어도 그대로입니다."],
   ["project", "이 프로젝트", ""],
   ["tools", "OpenCode에서 직접 쓰기 (선택)", "이 화면의 질문 기능에는 필요 없습니다. OpenCode 안에서 이 프로젝트의 데이터에 직접 물어보고 싶을 때만 쓰세요."]];
+const GROUPS = [
+  ["화면·조작", ["screen", "more"]],
+  ["AI 연결·모델", ["ai", "agent", "ext", "tools"]],
+  ["대화·답변", ["answers", "chat", "conversation", "talk"]],
+  ["자료·동기화", ["project", "organize", "search", "catalog", "pictures", "live"]],
+  ["위키·예약", ["wiki", "schedule"]],
+  ["공유·보안", ["share", "hub", "network"]],
+  ["저장·진단", ["storage", "backup", "prefs", "stats", "diagnostics"]],
+];
+const SECTIONS = GROUPS.flatMap(([, ids]) => ids.map((id) => ITEMS.find(([key]) => key === id)));
 const secs = {};
+let selectedGroup = 0, searchBox, groupTitle, countLine, groupSelect;
+const normalizeTerm = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/g, "");
+const groupFor = (id) => GROUPS.findIndex(([, ids]) => ids.includes(id));
+
+function showGroup(number, reset = true) {
+  selectedGroup = number;
+  groupSelect.value = String(number);
+  if (reset) searchBox.value = "";
+  const term = normalizeTerm(searchBox.value);
+  let total = 0;
+  GROUPS.forEach(([title, ids], n) => {
+    const button = index.querySelector(`[data-group="${n}"]`);
+    const list = button.nextElementSibling;
+    let matches = 0;
+    for (const id of ids) {
+      const section = secs[id], link = section.link;
+      const enabled = id !== "backup" || (app.FEATURES.backup && !!app.state.id);
+      const matched = enabled && (!term || normalizeTerm(title + section.labels).includes(term));
+      const visible = matched && (!!term || number === n);
+      section.el.classList.toggle("outside-group", !visible);
+      link.hidden = !matched;
+      if (visible) total++;
+      if (matched) matches++;
+    }
+    button.hidden = !matches;
+    list.hidden = !matches || (!term && number !== n);
+    button.setAttribute("aria-expanded", String(!list.hidden));
+  });
+  groupTitle.textContent = term ? "검색 결과" : GROUPS[number][0];
+  countLine.textContent = term ? (total ? "설정 " + total + "개" : "일치하는 설정이 없습니다. 다른 단어로 검색해 보세요.") : "";
+  countLine.hidden = !term;
+  groupTitle.parentElement.parentElement.toggleAttribute("data-searching", !!term);
+  if (reset) scroller.scrollTop = 0;
+  requestAnimationFrame(follow);
+}
+
+function navigation() {
+  searchBox = h("input", { type: "search", class: "input", placeholder: "설정 검색", "aria-label": "설정 검색",
+    "data-key": "settings-search", autocomplete: "off", oninput: () => {
+      watchingJump?.abort();
+      showGroup(selectedGroup, false);
+      scroller.scrollTop = 0;
+    },
+    onkeydown: (e) => {
+      if (e.isComposing || e.key !== "Enter") return;
+      const hit = SECTIONS.find(([id]) => !secs[id].el.hidden && !secs[id].el.classList.contains("outside-group"));
+      if (hit) { e.preventDefault(); jump(hit[0]); }
+    } });
+  groupTitle = h("h1");
+  countLine = h("p", { class: "help", role: "status" });
+  groupSelect = h("select", { class: "input set-small-nav", "aria-label": "설정 그룹",
+    onchange: () => { watchingJump?.abort(); showGroup(Number(groupSelect.value)); } },
+    GROUPS.map(([name], n) => h("option", { value: String(n) }, name)));
+  return h("nav", { class: "set-index", "aria-label": "설정 목차" },
+    h("div", { class: "set-filter" }, searchBox, groupSelect),
+    GROUPS.map(([name, ids], n) => {
+      const list = h("div", { class: "set-links", id: "settings-group-" + n }, ids.map((id) => {
+        const [, title, text] = SECTIONS.find(([key]) => key === id);
+        secs[id].labels = title + text + (TERMS[id] || "");
+        secs[id].link = h("button", { type: "button", class: "set-link", "data-key": `set-go-${id}`,
+          onclick: () => open(id) }, icon(SECTION_ICON[id]), title.replace(/ \(선택\)$/, ""));
+        return secs[id].link;
+      }));
+      const control = h("button", { type: "button", class: "set-group", "data-group": String(n),
+        "aria-controls": list.id, "aria-expanded": "false", onclick: () => {
+          watchingJump?.abort();
+          if (selectedGroup === n && !searchBox.value) {
+            list.hidden = !list.hidden;
+            control.setAttribute("aria-expanded", String(!list.hidden));
+          } else showGroup(n);
+        } }, name, icon("chev"));
+      return h("div", { class: "set-nav-group" }, control, list);
+    }));
+}
+const SECTION_ICON = {
+  stats: "bars", schedule: "clock", diagnostics: "gauge", more: "tool", ai: "plug", screen: "theme", chat: "chat", answers: "list-check", search: "search", catalog: "table",
+  wiki: "book", conversation: "history", talk: "bars", organize: "folder", agent: "agent", pictures: "image",
+  network: "hub", live: "globe", ext: "tool", storage: "src", backup: "archive", prefs: "gear",
+  share: "export", hub: "hub", project: "folder-open", tools: "code",
+};
+// Describe controls with static labels so a search can also find settings that have not been loaded yet.
+const TERMS = {
+  diagnostics: "속도 진단 응답 시간 성능 기록", wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
+  live: "브라우저 진단 웹사이트", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인", answers: "기본 모드 자동 재시도 세션 유지",
+  screen: "메인 메뉴 위치 밀도 테마 밝게 어둡게 다크 모드 본문 너비 글줄 구문 색 키워드 맨 아래로",
+  storage: "계정 폴더 옮기기", share: "비밀번호 공유 링크 접속 포트", backup: "내보내기 가져오기 복원",
+};
+export function destinations() {
+  return SECTIONS.filter(([id]) => id !== "backup" || app.FEATURES.backup)
+    .map(([id, title, text]) => ({ group: "설정", title, glyph: SECTION_ICON[id], words: text + (TERMS[id] || ""), open: () => open(id) }));
+}
 // The backup card: what the server last said, and what this window is waiting for.
 const noBackups = () => ({ id: null, list: null, run: null, every: null, error: null, withReports: false, withSettings: false,
   made: false, restoring: null, restored: null, folders: 0, info: null, scanText: "", scan: null, scanError: null, scanning: false });
@@ -100,6 +210,9 @@ export function init(given) {
     Object.entries(secs).map(([id, { card }]) => [id, card])));
   secs.backup.el.hidden = true;
   buildMore(secs.more.card);
+  performanceCard(secs.diagnostics.card);
+  stats = statsCard(app, secs.stats.card);
+  fill(secs.schedule.card, btn("예약 작업 열기", () => app.go("agent", app.state.id, { tab: "jobs" }), { glyph: "clock" }));
   const accessEl = h("div", { class: "card set-card", "data-key": "set-access-card" });
   secs.share.card.before(accessEl);
   access = accessCard(app, accessEl);
@@ -109,11 +222,13 @@ export function init(given) {
   shares = shareCard(app, secs.share.card);
   relay = hubCard(app, secs.hub.card);
   network = netCard(app, secs.network.card);
-  liveCard(app, secs.live.card);
+  live = liveCard(app, secs.live.card);
+  app.openBrowserCheck = () => { open("live"); live.check(); };  // the "진단 실행" button of a failure text (ui.withDiagnosis)
   subworkCard(app, secs.agent.card);
   ext = extCard(app, secs.ext.card);
   search = searchCard(app, secs.search.card);
   wikiSize = wikiCard(app, secs.wiki.card);
+  secs.wiki.el.append(autoConfirmCard(app));
   secs.answers.el.append(koguardCard(app));  // 언어 점검: its own card, saved at once
   sessions = h("div", { class: "card set-card", "data-key": "session-card" });
   secs.answers.el.append(sessions);  // 대화 세션 유지: its own card, saved at once
@@ -133,15 +248,14 @@ export function init(given) {
   prefsBackup = settingsBackupCard(secs.prefs.card);
   bar = h("div", { class: "set-bar", role: "region", "aria-label": "저장하지 않은 변경" });
   bar.hidden = true;
-  index = h("nav", { class: "set-index", "aria-label": "설정 목차" }, SECTIONS.map(([id, title]) =>
-    h("button", { type: "button", class: "set-link", "data-key": `set-go-${id}`, onclick: () => open(id) }, title.replace(/ \(선택\)$/, ""))));
+  index = navigation();
   root = document.getElementById("v-settings");
   scroller = h("div", { class: "scroll pg pg-set", tabindex: "-1", role: "region", "aria-label": "설정 내용" },
     h("div", { class: "set-layout" }, index, h("div", { class: "set-main" },
-      h("header", { class: "pagehead" }, h("div", { class: "pagehead-text" }, h("h1", null, "설정"),
-        h("p", null, "AI 연결, 답변, 백업, 화면을 이 컴퓨터에서 바꿉니다."))),
+      h("header", { class: "pagehead" }, h("div", { class: "pagehead-text" }, groupTitle, countLine)),
       SECTIONS.map(([id]) => secs[id].el), bar)));
   root.append(scroller);
+  showGroup(0);
   app.pane("settings", index, scroller.firstElementChild, { rail: false });
   scroller.addEventListener("focusin", keepClear);
   scroller.addEventListener("scroll", () => requestAnimationFrame(follow), { passive: true });
@@ -154,11 +268,12 @@ const TOOL_ROWS = [["review", "기준", "AI가 답할 때 따르는 계산식과
   ["sql", "SQL", "읽어 둔 데이터를 SELECT 문으로 직접 조회합니다"]];
 
 function buildMore(card) {
-  fill(card, TOOL_ROWS.filter(([view]) => view === "review" || app.advanced()).map(([view, label, help]) => h("div", { class: "set-row", "data-tool": view },
-    h("div", { class: "set-label" },
-      h("span", { class: "set-name" }, h("span", { class: "label" }, label), view === "review" && h("span", { class: "chip warn set-count", hidden: true })),
-      h("p", { class: "help" }, help)),
-    btn("열기", () => app.go(view), { kind: "small", attrs: { "data-key": `set-open-${view}`, "aria-label": `${label} 열기` } }))));
+  const glyphs = { review: "list-check", evals: "gauge", sql: "code" };
+  fill(card, TOOL_ROWS.filter(([view]) => view === "review" || (app.advanced() && (view !== "evals" || app.FEATURES.evals)))
+    .map(([view, label, help]) => h("button", { type: "button", class: "set-tool", "data-tool": view,
+      "data-key": `set-open-${view}`, onclick: () => app.go(view) },
+    icon(glyphs[view]), h("span", { class: "set-name" }, label, view === "review" && h("span", { class: "chip warn set-count", hidden: true })),
+    h("span", { class: "help" }, help), icon("right", "chev"))));
 }
 
 // 고급 기능 표시 moved: the rows of the tools, and the switch itself when it was another window that moved it.
@@ -198,22 +313,58 @@ function unmark() {
   for (const link of index.querySelectorAll(".set-link")) link.removeAttribute("aria-current");
 }
 
-// The index beside the sections: a button, not a link (the address bar belongs to the router).
+// Sections load independently. Keep the selected heading at the top as the cards above it
+// change size, until the reader moves away. A smooth scroll would keep its old destination.
+let watchingJump = null;
 function jump(id) {
-  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  secs[id].el.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
-  secs[id].heading.focus({ preventScroll: true });
+  watchingJump?.abort();
+  const section = secs[id];
+  if (!section) return;
+  showGroup(groupFor(id));
+  loadSection(id);
+  const { el, heading } = section;
+  const request = new AbortController();
+  watchingJump = request;
+  const align = () => {
+    if (request.signal.aborted || app.state.view !== "settings" || el.hidden) return;
+    el.scrollIntoView({ block: "start", behavior: "instant" });
+    follow();
+  };
+  const stop = () => request.abort();
+  const watch = new ResizeObserver(align);
+  for (const other of Object.values(secs)) {
+    watch.observe(other.el);
+    if (other === section) break;
+  }
+  request.signal.addEventListener("abort", () => {
+    watch.disconnect();
+    if (watchingJump === request) watchingJump = null;
+  }, { once: true });
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    scroller.addEventListener(type, stop, { signal: request.signal, capture: true, passive: true });
+  }
+  heading.addEventListener("blur", stop, { signal: request.signal });
+  heading.focus({ preventScroll: true });
+  align();
 }
 
 // The link of the section being read is marked.
 function follow() {
   if (app.state.view !== "settings") return;
   const edge = scroller.getBoundingClientRect().top + 96;
-  const here = SECTIONS.map(([id]) => id).filter((id) => !secs[id].el.hidden && secs[id].el.getBoundingClientRect().top <= edge).pop()
-    || SECTIONS[0][0];
+  const here = SECTIONS.map(([id]) => id).filter((id) => !secs[id].el.hidden && !secs[id].el.classList.contains("outside-group") && secs[id].el.getBoundingClientRect().top <= edge).pop()
+    || SECTIONS.find(([id]) => !secs[id].el.hidden && !secs[id].el.classList.contains("outside-group"))?.[0];
   for (const link of index.querySelectorAll(".set-link")) {
-    if (link.getAttribute("data-key") === `set-go-${here}`) link.setAttribute("aria-current", "true");
-    else link.removeAttribute("aria-current");
+    if (link.getAttribute("data-key") !== `set-go-${here}`) link.removeAttribute("aria-current");
+    else if (!link.hasAttribute("aria-current")) {
+      link.setAttribute("aria-current", "true");
+      const pane = link.closest(".pn") || index;
+      if (link.offsetWidth) {
+        const b = pane.getBoundingClientRect(), l = link.getBoundingClientRect();
+        if (l.top < b.top) pane.scrollTop += l.top - b.top;
+        else if (l.bottom > b.bottom) pane.scrollTop += l.bottom - b.bottom;
+      }
+    }
   }
 }
 
@@ -232,32 +383,48 @@ export function reset() {
   clearTimeout(watching);
   watching = null;
   backups = noBackups();
+  if (index) showGroup(0);
 }
 
 export const testing = () => !!test?.running;
 
-export function leave() { unmark(); clearTimeout(sessionTimer); }
+let pendingLoads = new Map(), sectionObserver;
+function loadSection(id) {
+  const start = pendingLoads.get(id);
+  if (!start) return;
+  pendingLoads.delete(id);
+  sectionObserver?.unobserve(secs[id].el);
+  start();
+}
+export function leave() {
+  watchingJump?.abort();
+  sectionObserver?.disconnect();
+  pendingLoads.clear();
+  unmark();
+  clearTimeout(sessionTimer);
+}
 
 export async function enter() {
   const id = wanted;
   wanted = null;
   requestAnimationFrame(() => { if (id) jump(id); follow(); });
-  loadBackups();
-  connCards.load();
-  storage.load();
-  access.load();
-  accountInfo.load();
-  prefsBackup.load();
-  shares.load();
-  relay.load();
-  network.load();
-  ext.load();
-  search.load();
-  catalog.load();
-  wikiSize.load();
-  loadSessions();
-  organize.load();
-  pictures.load();
+  paintBackups();
+  showGroup(id ? groupFor(id) : selectedGroup, !!id);
+  sectionObserver?.disconnect();
+  pendingLoads = new Map(Object.entries({
+    stats: () => stats.load(), backup: loadBackups, ai: () => connCards.load(), answers: loadSessions,
+    storage: () => { storage.load(); accountInfo.load(); }, prefs: () => prefsBackup.load(),
+    share: () => { access.load(); shares.load(); }, hub: () => relay.load(), network: () => network.load(),
+    ext: () => ext.load(), search: () => search.load(), catalog: () => catalog.load(),
+    wiki: () => { wikiSize.load(); }, organize: () => organize.load(), pictures: () => pictures.load(),
+  }));
+  if (typeof IntersectionObserver === "function") {
+    sectionObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) if (entry.isIntersecting) loadSection(entry.target.id.slice(4));
+    }, { root: scroller, rootMargin: "180px 0px" });
+    for (const key of pendingLoads.keys()) sectionObserver.observe(secs[key].el);
+    if (id) loadSection(id);
+  } else for (const key of pendingLoads.keys()) loadSection(key);
   try {
     const [settings, last] = await Promise.all([app.api("/api/settings"), app.api("/api/settings/test")]);
     data = settings;
@@ -279,7 +446,10 @@ function paintHead() {
   const wanted = `${app.state.mode} ${app.state.id}`;
   if (wanted === headFor) return;
   headFor = wanted;
-  const next = viewhead({ title: "설정" });
+  const next = viewhead({ title: "설정", actions: [
+    btn("빠른 이동", () => app.findSettings(), { kind: "small", glyph: "search",
+      attrs: { "data-key": "find-setting", "aria-haspopup": "dialog" } }),
+  ] });
   if (head) head.replaceWith(next);
   else root.prepend(next);
   head = next;
@@ -348,7 +518,7 @@ const limitProblem = (item, form) => {
   const n = limitSeconds(form);
   if (n === null) return "";
   if (!Number.isSafeInteger(n)) return `${item.label}: 숫자(정수)로 적거나 '제한 없음'을 고르세요.`;
-  const said = (x) => (isCount(item) ? `${x.toLocaleString("ko-KR")}회` : plainSeconds(x));
+  const said = (x) => (isCount(item) ? `${num(x)}회` : plainSeconds(x));
   if (n < item.least || n > item.most) return `${item.label}: ${said(item.least)}부터 ${said(item.most)}까지입니다.`;
   return "";
 };
@@ -381,11 +551,12 @@ const windowsBody = () => Object.fromEntries(Object.entries(draft.windows || {})
   .filter(([key, typed]) => windowValue(typed) !== windowValue(savedWindow(key))).map(([key, typed]) => [key, windowValue(typed)]));
 const windowsDirty = () => Object.keys(windowsBody()).length > 0;
 const windowProblem = () => (draft && Object.values(windowsBody()).some((n) => !Number.isSafeInteger(n) || n < 0 || n > WINDOW_MOST)
-  ? `모델 한도는 0부터 ${WINDOW_MOST.toLocaleString("ko-KR")}까지의 정수로 적습니다. 0이나 빈칸은 직접 입력한 값을 지웁니다.` : "");
+  ? `모델 한도는 0부터 ${num(WINDOW_MOST)}까지의 정수로 적습니다. 0이나 빈칸은 직접 입력한 값을 지웁니다.` : "");
 // What both ways of saving send besides the connection.
 const savedBody = () => {
   const windows = windowsBody();
-  return { cite: draft.cite, followups: draft.followups, chat_mode: draft.chat_mode, visuals: draft.visuals, ...answerKeys(), length: lengthBody(draft.length),
+  return { cite: draft.cite, followups: draft.followups, chat_mode: draft.chat_mode, visuals: draft.visuals,
+    visual_types: draft.visual_types, visual_max: draft.visual_max, ...answerKeys(), length: lengthBody(draft.length),
     ...(Object.keys(windows).length ? { context_windows: windows } : {}) };
 };
 const lengthProblem = () => {
@@ -393,11 +564,13 @@ const lengthProblem = () => {
   const body = lengthBody(draft.length);
   for (const [name, most] of Object.entries(LENGTH_MAX)) {
     const n = body[name];
-    if (!Number.isSafeInteger(n) || n < 0 || n > most) return `${LENGTH_NAMES[name]}는 0부터 ${most.toLocaleString("ko-KR")}까지의 정수로 적습니다.`;
+    if (!Number.isSafeInteger(n) || n < 0 || n > most) return `${LENGTH_NAMES[name]}는 0부터 ${num(most)}까지의 정수로 적습니다.`;
   }
   return "";
 };
 const savedVisuals = () => levelOr(data.settings.visuals);
+const savedTypes = () => typesOr(data.settings.visual_types);
+const savedMax = () => maxOr(data.settings.visual_max);
 // 대화 › 기본 모드: how a new conversation starts (자료 질문 unless the settings say 일반 대화).
 const savedChatMode = () => (data.settings.chat_mode === "plain" ? "plain" : "data");
 
@@ -406,7 +579,7 @@ function ensureDraft() {
   draft = { backend: savedBackend(), models: {}, custom: {}, efforts: {}, agreed: {}, cite: savedCite(), followups: savedFollowups(),
     answer_mode: savedMode(), answer_cache: savedCache(), answer_retries: savedRetries(), time_limits: savedLimits(),
     length: savedLength(), windows: {},
-    visuals: savedVisuals(), chat_mode: savedChatMode() };
+    visuals: savedVisuals(), visual_types: savedTypes(), visual_max: savedMax(), chat_mode: savedChatMode() };
   for (const backend of data.backends) {
     draft.models[backend.id] = savedModel(backend.id);
     draft.custom[backend.id] = false;
@@ -448,7 +621,8 @@ const connectionDirty = () => draft.backend !== savedBackend() || draft.models[d
 const dirty = () => connectionDirty() || draft.cite !== savedCite() || draft.followups !== savedFollowups()
   || draft.answer_mode !== savedMode() || draft.answer_cache !== savedCache() || String(draft.answer_retries).trim() !== savedRetries() || limitsDirty()
   || lengthDirty() || windowsDirty()
-  || draft.visuals !== savedVisuals() || draft.chat_mode !== savedChatMode();
+  || draft.visuals !== savedVisuals() || JSON.stringify(draft.visual_types) !== JSON.stringify(savedTypes()) || draft.visual_max !== savedMax()
+  || draft.chat_mode !== savedChatMode();
 const modelError = () => {
   if (draft.backend === "direct") return draft.direct ? directProblem() : "";
   const model = draft.models[draft.backend].trim();
@@ -1148,23 +1322,25 @@ function paintConversation() {
 
 // 시각화 기본 포함 (askdb/visuals.py): saved with the same bar. A conversation may choose its own in the question
 // window (the 시각화 chip beside 범위).
-const VISUAL_HELP = { always: "내용이 있는 답에는 표·차트·다이어그램을 늘 함께 넣도록 AI에게 요청합니다.",
-  auto: "그림이 도움이 될 때만 AI가 골라 넣습니다.", off: "그림은 질문에서 요청할 때만 넣습니다." };
 function paintTalk() {
   if (!data || !draft) return;
-  if (talk.contains(document.activeElement) && document.activeElement.name === "visuals") return;  // the radios repaint themselves
+  if (talk.contains(document.activeElement) && (document.activeElement.name === "visuals" || document.activeElement.closest(".vp-settings"))) return;  // they repaint themselves
+  const rows = settingsRows(draft, () => { saveError = null; paintFooter(); });
   fill(talk,
-    segment("visuals", "시각화 기본 포함", [["off", WORDS.off], ["auto", WORDS.auto], ["always", WORDS.always]], draft.visuals,
+    segment("visuals", "시각화 모드", [["auto", WORDS.auto], ["always", WORDS.always], ["less", WORDS.less], ["off", WORDS.off]], draft.visuals,
       (next) => { draft.visuals = next; saveError = null; paintTalkHelp(); paintFooter(); }, null),
-    h("p", { class: "help", id: "visuals-help" }, VISUAL_HELP[draft.visuals]),
+    h("p", { class: "help", id: "visuals-help" }, LEVEL_HELP[draft.visuals]),
+    rows,
     h("details", null, summary("자세히"),
-      h("p", { class: "help" }, "항상: 조회 결과는 표로, 수치의 비교·추이·구성은 차트로, 절차·흐름·주고받는 메시지는 다이어그램(흐름도·시퀀스·상태)으로 보이도록 짧은 안내를 질문에 붙입니다. 결과 표가 차트에 맞으면 표 아래에 차트를 바로 그립니다(AI를 다시 부르지 않습니다)."),
-      h("p", { class: "help" }, "자동: 그림이 도움이 될 때만 넣도록 안내하고, 표 아래에는 '차트로 보기'만 보입니다. 끔: 안내를 붙이지 않습니다."),
-      h("p", { class: "help" }, "AI가 안내를 따르는지는 모델마다 다릅니다. 답의 근거에 '시각화 안내: 항상'처럼 어떤 안내가 붙었는지 보입니다.")));
+      h("p", { class: "help" }, "자동: 답을 다 쓴 뒤 앱이 수치·절차·일정·메시지·상태를 읽어 알맞은 그림을 직접 그립니다. AI를 다시 부르지 않고, 값은 결과와 답에 있는 것만 씁니다. 많이: 기준을 낮춰 그림을 더 만듭니다. 적게: 가장 쓸모 있는 그림 하나만 만듭니다."),
+      h("p", { class: "help" }, "끄기: 그림을 만들지 않습니다. 답 아래 '시각화 만들기'나 표의 '그래프로' 같은 버튼으로 그때그때 만들 수 있습니다."),
+      h("p", { class: "help" }, "AI에게는 모드에 맞는 짧은 안내가 함께 갑니다. 답의 근거에서 어떤 그림이 왜 만들어졌는지 볼 수 있습니다.")));
+  talk.rows = rows;
 }
 function paintTalkHelp() {
   const help = talk.querySelector("#visuals-help");
-  if (help) help.textContent = VISUAL_HELP[draft.visuals];
+  if (help) help.textContent = LEVEL_HELP[draft.visuals];
+  talk.rows?.sync();
 }
 
 // --- the direct connection: address, key, models ------------------------------------------------
@@ -1692,7 +1868,7 @@ async function save() {
 // --- tools, screen, project ---------------------------------------------------------------------
 
 // One setting as a row: its name and a sentence on the left, the segment on the right.
-const CHOICE = { "mode-setting": "mode", theme: "theme", density: "density", kinds: "kinds", kindIcons: "kindIcons" };
+const CHOICE = { "mode-setting": "mode", theme: "theme", density: "density", kinds: "kinds", kindIcons: "kindIcons", "menu-pos": "menuPos" };
 const segment = (name, label, options, checked, onchange, help) => h("div", { class: "set-row", role: "radiogroup",
   "aria-labelledby": `set-${name}-label` },
 h("div", { class: "set-label" }, h("span", { class: "label", id: `set-${name}-label` }, label), help && h("p", { class: "help" }, help)),
@@ -1790,7 +1966,10 @@ function buildScreen() {
   fill(screen,
     segment("theme", "테마", [["auto", "시스템"], ["light", "밝게"], ["dark", "어둡게"]], "auto", (value) => app.chooseTheme(value)),
     segment("mode-setting", "화면 모드", [["auto", "자동"], ["desktop", "데스크톱"], ["app", "앱"]], "auto",
-      (value) => app.chooseMode(value), "자동은 창 너비에 맞춥니다."),
+      (value) => app.chooseMode(value), "자동은 창 너비에 맞춥니다. 데스크톱을 선택해도 창이 900픽셀보다 좁아지면 잠시 앱 화면으로 전환됩니다."),
+    segment("menu-pos", "메인 메뉴 위치", [["bar", "왼쪽"], ["side", "목록 위"]], app.pref("menuPos"),
+      (value) => { app.setPref("menuPos", value); app.paintShell(); },
+      "데스크톱에서 메뉴와 목록을 나란히 두거나 이전처럼 위아래로 배치합니다. Ctrl+B로 목록을 접고 펼칩니다."),
     segment("density", "밀도", [["standard", "보통"], ["compact", "촘촘하게"]], app.choices().density || "standard",
       (value) => app.chooseDensity(value), "촘촘하게는 데스크톱 화면에서 한 화면에 더 많은 줄을 보여 줍니다."),
     ...width.settingRows(segment, switchControl),
@@ -1809,7 +1988,16 @@ function buildScreen() {
     h("div", { class: "set-row set-advanced" }, advancedSwitch,
       h("p", { class: "help", id: "advanced-help" },
         "SQL 화면, 답의 SQL 문, 답변 평가를 보여 줍니다. 화면에서 숨길 뿐이며 접근을 막지는 않습니다.")),
-    limits, versionLine, h("div", { class: "set-row" }, notices));
+    limits, versionLine, h("div", { class: "row" }, notices, btn("화면 배치 기본값으로", () => {
+      app.chooseTheme("auto");
+      app.chooseDensity("standard");
+      app.setPref("menuPos", "bar");
+      app.setPref("sideW", {});
+      app.setPref("panelW", null);
+      app.chooseMode("auto");
+      syncChoices();
+      toast("테마와 화면 모드, 밀도, 메뉴 위치, 목록 너비를 초기화했습니다.");
+    }, { kind: "small", attrs: { "data-key": "reset-layout" } })));
 }
 
 // The licences of what the app carries (libpff-python, LGPL), as plain text.
@@ -1834,7 +2022,7 @@ function paintLimits() {
 
 function syncChoices() {
   const { mode, theme, density } = app.choices();
-  const now = { theme, "mode-setting": mode, density: density || "standard", ...width.choices(),
+  const now = { theme, "mode-setting": mode, "menu-pos": app.pref("menuPos"), density: density || "standard", ...width.choices(),
     kinds: app.kinds() ? "on" : "off", kindIcons: app.pref("kindIcons") };
   for (const radio of screen.querySelectorAll("input[type=radio]")) {
     if (Object.hasOwn(now, radio.name)) radio.checked = radio.value === now[radio.name];
@@ -1851,10 +2039,45 @@ function paintProject() {
       btn("복사", () => copyText(displayText(value), cell), { kind: "small", glyph: "copy", attrs: { "aria-label": `${label} 복사`, "data-key": `path-${i}` } }),
       revealButton(value, { select: i === 1, key: `path-${i}-open` }))];
   });
-  secs.project.lead.textContent = `${project.id} · 프로젝트 폴더와 기준 파일의 위치입니다.`;
-  fill(projectCard, h("dl", { class: "pairs" }, rows),
+  const shown = project.name || project.id;
+  secs.project.lead.textContent = `${shown} · 이름과 프로젝트 폴더, 기준 파일의 위치입니다.`;
+  const nameRows = [h("dt", null, "이름"), h("dd", null, shown), h("dd", { class: "act" },
+    btn("이름 바꾸기", () => renameDialog(project), { kind: "small", attrs: { "data-key": "rename-project" } }))];
+  fill(projectCard, h("dl", { class: "pairs" }, nameRows, rows),
     app.state.mode === "app" && h("div", { class: "row" },
       btn("새 프로젝트", app.newProject, { glyph: "plus", attrs: { "data-key": "new-project" } })));
+}
+
+// 이름 바꾸기: only what is shown changes; the folder, the addresses and the backups' file names stay.
+function renameDialog(project) {
+  const input = h("input", { type: "text", id: "rename-name", maxlength: "64", value: project.name || project.id,
+    autocomplete: "off", spellcheck: "false", "aria-describedby": "rename-help" });
+  const yes = h("button", { type: "submit", class: "btn primary" }, "바꾸기");
+  const dialog = openDialog({
+    title: "프로젝트 이름 바꾸기",
+    body: h("div", { class: "field" }, h("label", { for: "rename-name" }, "새 이름"), input,
+      h("p", { class: "help", id: "rename-help" }, `띄어쓰기를 쓸 수 있습니다. 폴더 이름(${project.id})과 주소는 그대로입니다.`)),
+    footer: [btn("취소", () => dialog.close()), yes],
+    onSubmit: () => busy(yes, async () => {
+      dialog.setError(null);
+      const problem = nameProblem(input.value);
+      if (problem) {
+        dialog.setError(new Error(problem));
+        return;
+      }
+      try {
+        await app.api(`${app.base(project.id)}/name`, "PUT", { name: normalizeName(input.value) });
+      } catch (error) {
+        dialog.setError(error);
+        return;
+      }
+      dialog.close();
+      await Promise.all([app.loadStatus(), app.loadProject()]).catch(app.fail);
+      app.render();
+      toast("이름을 바꿨습니다");
+    }),
+  });
+  input.select();
 }
 
 // --- backup and restore -------------------------------------------------------------------------
@@ -1962,7 +2185,7 @@ async function chooseEvery(value) {
 
 async function deleteBackup(item) {
   const sure = await confirmDialog({ title: "백업 삭제", ok: "삭제", danger: true,
-    text: `${item.project} · ${when(item.created_at)} 백업을 삭제합니다. 되돌릴 수 없습니다.` });
+    text: `${backupName(item)} · ${when(item.created_at)} 백업을 삭제합니다. 되돌릴 수 없습니다.` });
   if (!sure) return;
   try {
     await app.api("/api/backups", "DELETE", { file: item.file });
@@ -1973,7 +2196,7 @@ async function deleteBackup(item) {
 }
 
 // One backup in words, where there is no table.
-export const backupLine = (item) => [when(item.created_at), item.project, KINDS[item.kind] || item.kind,
+export const backupLine = (item) => [when(item.created_at), backupName(item), KINDS[item.kind] || item.kind,
   bytes(item.bytes)].join(" · ");
 
 // 다른 PC로 내보내기…: a bundle of this project (design §7.1). The folder field starts at the backup folder; a
@@ -2038,35 +2261,41 @@ async function watchRestore(name) {
 
 // Also the way in from the first screen, which has no project: `onDone(name)` then waits for it.
 export function restoreDialog(item, { onDone = watchRestore, place = null } = {}) {
-  const taken = new Set((app.state.status?.projects || []).map((p) => p.id.toLowerCase()));
-  const stem = `${item.project.slice(0, 56)}_복원`;
+  const taken = new Set((app.state.status?.projects || []).map((p) => (p.name || p.id).normalize("NFC").toLowerCase()));
+  const stem = `${Array.from(backupName(item)).slice(0, 56).join("")} 복원`;
   let suggested = stem;
-  for (let n = 2; taken.has(suggested.toLowerCase()); n += 1) suggested = `${stem}${n}`;
+  for (let n = 2; taken.has(suggested.toLowerCase()); n += 1) suggested = `${stem} ${n}`;
   const input = h("input", { type: "text", id: "restore-name", maxlength: "64", value: suggested, autocomplete: "off",
-    spellcheck: "false", "aria-describedby": "restore-help" });
+    spellcheck: "false", "aria-describedby": "restore-help restore-folder" });
+  const folder = h("p", { class: "help", id: "restore-folder" });
+  const paintFolder = () => { folder.textContent = `폴더 이름: ${folderOf(input.value)}`; };
+  paintFolder();
+  input.addEventListener("input", paintFolder);
   const yes = h("button", { type: "submit", class: "btn primary" }, "복원");
   const dialog = openDialog({
     title: "새 프로젝트로 복원",
     body: h("div", { class: "field" }, h("label", { for: "restore-name" }, "새 프로젝트 이름"), input,
       h("p", { class: "help", id: "restore-help" },
-        `${when(item.created_at)} 백업(${item.project})을 새 프로젝트로 풉니다. 지금 있는 프로젝트는 바뀌지 않습니다.`)),
+        `${when(item.created_at)} 백업(${backupName(item)})을 새 프로젝트로 풉니다. 지금 있는 프로젝트는 바뀌지 않습니다.`), folder),
     footer: [btn("취소", () => dialog.close()), yes],
     onSubmit: () => busy(yes, async () => {
       dialog.setError(null);
-      const name = input.value.trim();
-      if (!NAME.test(name)) {
-        dialog.setError(new Error("이름은 한글·영문·숫자·-·_ 로 1~64자입니다."));
+      const problem = nameProblem(input.value);
+      if (problem) {
+        dialog.setError(new Error(problem));
         return;
       }
+      const name = normalizeName(input.value);
+      let made;
       try {
-        await app.api("/api/backups/restore", "POST", place ? { file: item.file, name, place } : { file: item.file, name });
+        made = await app.api("/api/backups/restore", "POST", place ? { file: item.file, name, place } : { file: item.file, name });
       } catch (error) {
         dialog.setError(error);
         return;
       }
       wantFocus(`restore-${item.file}`);
       dialog.close();
-      await onDone(name);
+      await onDone(made.id);  // the folder name: addresses use it
     }),
   });
 }
@@ -2094,14 +2323,14 @@ async function checkBackup(item, place) {
 // A backup is a row: when, what kind, where it is, and on the right what can be done with it. `place` is the token
 // of a scanned folder (then there is no 삭제 here).
 function backupRow(item, { place = null, restoreRunning = false, checking = [] } = {}) {
-  const key = `${place ? "scan-" : ""}${item.file}`, name = `${item.project} ${when(item.created_at)} 백업`;
+  const key = `${place ? "scan-" : ""}${item.file}`, name = `${backupName(item)} ${when(item.created_at)} 백업`;
   const running = checking.includes(item.file);
   return h("li", { class: "bk-row" },
     h("div", { class: "bk-info" },
       h("p", { class: "bk-line" }, h("b", { class: "num" }, when(item.created_at)),
         h("span", { class: item.kind === "upgrade" ? "chip info" : "chip" }, KINDS[item.kind] || item.kind),
         item.where === "local" && h("span", { class: "chip" }, "이 컴퓨터")),
-      h("p", { class: "bk-meta num" }, [item.project, bytes(item.bytes), item.askdb && `askdb ${item.askdb}`].filter(Boolean).join(" · ")),
+      h("p", { class: "bk-meta num" }, [backupName(item), bytes(item.bytes), item.askdb && `askdb ${item.askdb}`].filter(Boolean).join(" · ")),
       checkLine(item, running)),
     h("div", { class: "bk-acts" },
       btn("검사", () => checkBackup(item, place), { kind: "small", attrs: { disabled: running,
@@ -2256,7 +2485,7 @@ function scanBlock(list) {
 function paintBackups() {
   const shown = app.FEATURES.backup && !!app.state.id;
   secs.backup.el.hidden = !shown;
-  index.querySelector("[data-key=set-go-backup]").hidden = !shown;
+  if (!shown) secs.backup.link.hidden = true;
   if (!shown) return;
   const { list, run, every, error } = backups;
   if (!list || backups.id !== app.state.id) {
@@ -2288,9 +2517,9 @@ function paintBackups() {
     error && errorCallout(error),
     h("div", { class: "field" }, h("label", { for: "backup-every" }, "자동 백업"), select,
       h("p", { class: "help" }, "자동 백업은 askdb가 켜져 있고 이 프로젝트가 쉬고 있을 때 만듭니다.")),
-    restore.running && h("p", { class: "help", role: "status" }, `${restore.name} 으로 복원하는 중입니다…`),
+    restore.running && h("p", { class: "help", role: "status" }, `${restore.title || restore.name} 으로 복원하는 중입니다…`),
     restore.error && callout("crit", h("p", { class: "message" }, `복원하지 못했습니다. ${restore.error}`)),
-    backups.restored && callout("good", h("p", null, `${backups.restored}: ${backups.folders > 0 ? IMPORTED(backups.folders) : RESTORED}`), {
+    backups.restored && callout("good", h("p", null, `${app.projectName(backups.restored)}: ${backups.folders > 0 ? IMPORTED(backups.folders) : RESTORED}`), {
       role: "status",
       action: [backups.folders > 0 && btn("자료 폴더 연결", () => repointDialog(app.base(backups.restored)),
         { kind: "small", attrs: { "data-key": "connect-restored" } }),
