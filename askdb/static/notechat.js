@@ -9,6 +9,7 @@ import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
 import { h, icon, fill, btn, busy, callout, iconButton, openDialog, openMenu, summary, toast, num, seconds, floatingOpen } from "./ui.js";
 import * as ask from "./ask.js";
+import * as pictures from "./pictures.js";
 import * as noteref from "./noteref.js";
 import * as notescope from "./notescope.js";
 import * as followups from "./followups.js";
@@ -868,7 +869,15 @@ function buildChat() {
   selChip = h("div", { class: "nc-selchip", hidden: true });
   input = h("textarea", { class: "nc-input", rows: "3", maxlength: String(MAX_QUESTION), "aria-label": "노트에 대해 질문",
     placeholder: "이 노트에 대해 질문하세요", "data-key": "nc-input", autocomplete: "off",
+    onpaste: (e) => {
+      if (e.defaultPrevented || input.disabled) return;
+      const found = pictures.pasted(e.clipboardData);
+      if (!found.table) return;
+      e.preventDefault();
+      pictures.insertTable(input, found, ctx?.cid);
+    },
     onkeydown: (e) => {
+      pictures.undoPaste(e, ctx?.cid);
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       if (!ctx?.chat?.running) send();

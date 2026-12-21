@@ -196,6 +196,7 @@ function init() {
     "data-keyscroll-empty": "",  // empty: PageUp/PageDown/Home/End scroll the conversation (keyscroll.js)
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
+      pictures.undoPaste(e, app.state.cid);
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229 || app.state.mode === "app") return;
       e.preventDefault();
@@ -2836,7 +2837,8 @@ function paintComposer() {
 // (where the data goes, the connection's settings, Enter and Shift+Enter) open from the info button at its end.
 const noteFull = () => {
   const { status, mode } = app.state;
-  return `${status?.ai.destination || ""}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
+  const tables = " 엑셀이나 웹 표를 붙여넣고 전송 전에 미리 볼 수 있습니다.";
+  return `${status?.ai.destination || ""}${tables}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
 };
 
 function openNoteInfo() {
@@ -3341,9 +3343,8 @@ function paste(e) {
   } else if (found.table || (found.text && !inBox)) {
     e.preventDefault();
     if (input.disabled) return;
-    if (!pictures.insert(input, found.table || found.text, !!found.table)) {
-      toast("표가 너무 깁니다. 질문은 4,000자까지입니다. 필요한 부분만 복사하거나 파일로 첨부하세요.");
-    }
+    if (found.table) pictures.insertTable(input, found, app.state.cid);
+    else if (!pictures.insert(input, found.text, false)) toast("질문이 너무 깁니다. 필요한 부분만 복사하세요.");
     input.focus();
   }
 }

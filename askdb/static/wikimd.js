@@ -263,12 +263,12 @@ function keeps(markdown, plain) {
 
 // The tab-separated copy has empty cells but no indication of which ones were merged.
 // Trust the HTML geometry only for a single matching table. Never insert clipboard markup.
-export function mergedGrid(html, plain) {
+export function mergedGrid(html, plain, { allowSimple = false } = {}) {
   const source = String(html || "");
-  if (!source || source.length > MAX_HTML || !/\b(?:row|col)span\s*=/i.test(source)
+  if (!source || source.length > MAX_HTML || (!allowSimple && !/\b(?:row|col)span\s*=/i.test(source))
       || String(plain || "").length > 60000 || (source.match(/<table[\s>]/gi) || []).length !== 1) return null;
   try {
-    const table = find(parse(source), (n) => n.tag === "table");
+    const root = parse(source), table = find(root, (n) => n.tag === "table");
     if (!table) return null;
     const records = [];
     const walk = (node) => {
@@ -302,12 +302,16 @@ export function mergedGrid(html, plain) {
         width = Math.max(width, c);
       }
     }
-    if (!spans.length || !width) return null;
+    if ((!allowSimple && !spans.length) || !width) return null;
     const compact = (s) => s.replace(/\s/g, "");
     const unquoted = String(plain || "").replace(/(^|[\t\r\n])"((?:[^"]|"")*)"(?=[\t\r\n]|$)/g,
       (_, sep, s) => sep + s.replaceAll('""', '"'));
     if (plain && compact(words.join("")) !== compact(unquoted)) return null;
+    // HTML-only copies must not swallow text outside the table, or turn one cell into a table.
+    if (allowSimple && (rows.length * width < 2 || !words.some(Boolean)
+        || (!plain && compact(flat(root)) !== compact(words.join(""))))) return null;
     for (const row of rows) for (let i = 0; i < width; i++) row[i] ??= "";
+    if (!spans.length) return rows;
     const label = (s) => s.length <= 512 && /\p{L}/u.test(s) && !/^[-+.,\d\s%₩$€()]+(?:원|개|명|건)?$/u.test(s);
     const headings = (row) => row.every((s) => !s || label(s));
     const textual = rows.slice(0, 8).map(headings);

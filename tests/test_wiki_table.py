@@ -406,3 +406,51 @@ const width = (edge, dx, dy) => dragWidth(edge, 400, 200, dx, dy);
 """)
     assert "캡처|12000]" in result[0] and "캡처]" in result[1]
     assert result[2:] == [[460] * 8, 320, 40, 12000]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_chat_clipboard_uses_cells_without_inserting_markup_or_the_excel_picture(tmp_path):
+    got = run_script(tmp_path, {"pictures.js": "pasted, split"}, r"""
+const copy = (text, html, files = []) => {
+  const data = { files, getData: (kind) => kind === "text/plain" ? text : html };
+  const found = pasted(data);
+  return found.table ? split(found.table).tables[0].rows : found;
+};
+const image = [{type:"image/png"}];
+const excel = '<table><tr><th rowspan="2">분류</th><th colspan="2">실적</th></tr>'
+  + '<tr><th>수량</th><th>금액</th></tr><tr><td rowspan="2">서울</td><td>0</td><td></td></tr>'
+  + '<tr><td>3</td><td>1,000</td></tr></table>';
+const page = '<table><tr><th>도시</th><th>값</th></tr><tr><td><b>가|나</b></td>'
+  + '<td><img src="skip"><script>skip()</script>0</td></tr></table>';
+(globalThis.print || console.log)(JSON.stringify([
+  copy("분류\t실적\t\r\n\t수량\t금액\r\n서울\t0\t\r\n\t3\t1,000", excel, image),
+  copy("도시 값\n가|나 0", page), copy("", page, image),
+  copy("제목\t금액\n\"두\n줄\"\t0", ""), copy("\t코드\n\t다음", ""),
+  copy("문장\n도시 값\n가|나 0", page), copy("", "<p>문장</p>" + page),
+  copy("", '<img src="shot">', image), copy("a\tb", "<table><tr><td>a<td>b</tr></table>"),
+  copy("단어", "<table><tr><td>단어</td></tr></table>"),
+  copy("항목\n하나", "<table><tr><th>항목</th></tr><tr><td>하나</td></tr></table>"),
+  copy("가\t나\n1\t2", page)
+]));
+""")
+    assert got[0] == [["분류", "실적 / 수량", "실적 / 금액"], ["서울", "0", ""], ["서울", "3", "1,000"]]
+    assert got[1] == got[2] == [["도시", "값"], ["가|나", "0"]]
+    assert got[3] == [["제목", "금액"], ["두 줄", "0"]]
+    assert got[4:7] == [{}, {}, {}]
+    assert got[7] == {"files": [{"type": "image/png"}]}
+    assert got[8:] == [[["a", "b"]], {}, [["항목"], ["하나"]], [["가", "나"], ["1", "2"]]]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_chat_paste_respects_the_selection_and_does_not_truncate_an_overlong_table(tmp_path):
+    got = run_script(tmp_path, {"pictures.js": "insert, split"}, r"""
+globalThis.Event = class {};
+const box = {value:"질문교체", selectionStart:2, selectionEnd:4, getAttribute:()=>100,
+  setRangeText(s, a, b) { this.value = this.value.slice(0,a) + s + this.value.slice(b); }, dispatchEvent(){}};
+const table = "| 수량 |\n| --- |\n| 0 |";
+const tooLong = insert(box, "a".repeat(100), true), original = box.value;
+const ok = insert(box, table, true);
+const out = split(box.value + "설명해 줘");
+(globalThis.print || console.log)(JSON.stringify([tooLong, original, ok, out.text, out.tables[0].rows]));
+""")
+    assert got == [False, "질문교체", True, "질문\n[표 1]\n설명해 줘", [["수량"], ["0"]]]
