@@ -1926,7 +1926,7 @@ function imageNode(node, ctx) {
     if (isN(w)) w = w.$n;
     if (typeof w === "string" && w !== "" && w.length <= 5 && /^[0-9]+$/.test(w)) {
       const num = parseInt(w, 10);
-      if (num >= 40 && num <= 1200) width = `|${num}`;
+      if (num >= 40 && num <= 12000) width = `|${num}`;
     }
   }
   return `![${alt}${width}](${src})`;

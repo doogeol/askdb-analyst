@@ -235,6 +235,7 @@ function paintActions() {
         h("span", null, "원격 자료는 새로 받지 않기")), h("label", { class: "check" },
         h("input", { type: "checkbox", checked: fullBuild, "data-key": "full-build", onchange: (e) => { fullBuild = e.target.checked; } }),
         h("span", null, "전체 다시 만들기 (바뀌지 않은 파일도 처음부터 읽기)")))),
+    project.warehouse.exists && !syncing() && !justSynced && btn("동기화 상세보기", () => syncDetails(), { attrs: { "data-key": "sync-detail" } }),
     btn("자료 추가", () => openAdd(), { glyph: "plus", attrs: { "data-key": "add-source" } }),
     shownAuto && btn("자동 동기화 중 · 중지", (e) => busy(e.currentTarget, stop), { glyph: "stop", attrs: { "data-key": "auto-stop" } }),
     sources.length > 1 && !syncing() && btn("선택 동기화…", chooseSyncSources,
@@ -455,6 +456,122 @@ function autoToggle() {
   return button;
 }
 
+const SYNC_STATES = { failed: "실패", partial: "일부 반영", excluded: "제외", empty: "결과 없음", ready: "반영", reused: "재사용" };
+const SYNC_INFO = {
+  failed: "파일을 열 수 있는지 확인한 뒤 다시 동기화하세요.",
+  partial: "일부 내용만 반영했습니다.",
+  excluded: "자료의 포함·제외 규칙이나 파일 형식을 확인하세요.",
+  empty: "읽었지만 저장할 문서나 표가 없습니다.",
+  ready: "이번에 읽어 반영했습니다.",
+  reused: "변경이 없어 이전 결과를 사용했습니다.",
+};
+
+function syncDetails(initial = "") {
+  const base = app.base();
+  let seq = 0, timer = 0, state = "", query = "", offset = 0, limit = 50, changed = false;
+  const source = h("select", { class: "input", "aria-label": "자료 선택", "data-key": "detail-source",
+    onchange: () => request(0) }, h("option", { value: "" }, "전체 자료"),
+    app.state.project.sources.map((s) => h("option", { value: s.name, selected: initial === s.name }, labelOf(s))));
+  const search = searchBox({ label: "파일명 또는 사유 검색", placeholder: "파일명 또는 사유 검색",
+    key: "detail-search", attrs: { maxlength: "200" }, oninput: (v) => { query = v; request(0, 220); } });
+  const intro = h("p", { class: "small muted" });
+  const filters = h("div", { class: "sd-filter", role: "group", "aria-label": "처리 상태" });
+  const notice = h("div", { class: "sd-info" });
+  const rows = h("div", { class: "sd-rows", role: "list", "aria-label": "동기화 항목" });
+  const count = h("span", { role: "status", class: "small num" });
+  const prev = btn("이전", () => request(offset - limit), { kind: "small", attrs: { "data-key": "detail-prev" } });
+  const next = btn("다음", () => request(offset + limit), { kind: "small", attrs: { "data-key": "detail-next" } });
+  prev.disabled = next.disabled = true;
+  const dialog = openDialog({ title: "동기화 상세보기", cls: "sync-detail", wide: true,
+    body: [intro, h("div", { class: "sd-controls" }, source, search), filters, notice, rows],
+    footer: [count, prev, next, btn("닫기", () => dialog.close(), { kind: "primary" })],
+    onClose: () => {
+      clearTimeout(timer);
+      seq++;
+      if (changed && base === app.base()) app.loadProject().catch(app.fail);
+    } });
+
+  async function toggleFile(button, row) {
+    const excluded = !row.excluded;
+    button.disabled = true;
+    try {
+      await app.api(`${base}/sync/exclusion`, "POST", { source: row.source, path: row.path, excluded });
+      if (base !== app.base()) return;
+      changed = true;
+      if (rows.isConnected) request(offset, 0, rows.scrollTop);
+      else await app.loadProject();
+      toast(excluded ? "제외 목록에 추가했습니다. 다음 동기화부터 적용됩니다." : "제외를 해제했습니다. 다음 동기화에서 다시 확인합니다.");
+    } catch (err) {
+      button.disabled = false;
+      app.fail(err);
+    }
+  }
+
+  function request(start, delay = 0, scroll = 0) {
+    const id = ++seq;
+    clearTimeout(timer);
+    count.textContent = "불러오는 중…";
+    prev.disabled = next.disabled = true;
+    timer = setTimeout(async () => {
+      const args = new URLSearchParams({ source: source.value, state, q: query, offset: String(start) });
+      try {
+        const data = await app.api(`${base}/sync/details?${args}`);
+        if (id !== seq || !rows.isConnected || app.base() !== base) return;
+        if (!data.available && data.future && state !== "future") {
+          state = "future";
+          request(0);
+          return;
+        }
+        if (!data.available && state !== "future") {
+          intro.textContent = "아직 볼 수 있는 기록이 없습니다. 자료를 동기화하면 여기에 결과가 표시됩니다.";
+          fill(filters); fill(notice); fill(rows); count.textContent = "기록 없음";
+          return;
+        }
+        if (start && !data.rows.length) { request(Math.max(0, start - limit)); return; }
+        offset = data.offset; limit = data.limit;
+        const mode = { all: "전체 동기화", selected: "선택 동기화", quick: "빠른 동기화 · 새 파일만" }[data.mode];
+        intro.textContent = state === "future" ? "동기화 제외 목록 · 원본은 유지됩니다. 해제한 파일은 다음 동기화에서 다시 확인합니다."
+          : `마지막 완료 · ${when(data.at)} · ${mode} · 제외 설정은 다음 동기화부터 적용됩니다.`;
+        const active = filters.querySelector(":focus")?.dataset.key;
+        const option = (k, name, n) => btn(`${name} ${num(n)}`, () => { state = k; request(0); },
+          { kind: "small", attrs: { "aria-pressed": String(state === k), "data-key": "detail-" + (k || "all") } });
+        fill(filters, option("", "전체", total(data.counts)), Object.entries(SYNC_STATES).map(([k, label]) =>
+          option(k, label, data.counts?.[k] || 0)), option("future", "제외 목록", data.future));
+        if (active) filters.querySelector(`[data-key="${CSS.escape(active)}"]`)?.focus({ preventScroll: true });
+        const held = data.retained.filter((name) => !source.value || name === source.value);
+        const warnings = data.warnings.filter(([name]) => !source.value || name === source.value || name === "-");
+        if (state === "future") fill(notice);
+        else fill(notice, held.length > 0 && h("p", { class: "help" }, "선택하지 않아 이전 자료 유지 · " + held.join(", ")),
+          source.value && !data.sources.includes(source.value) && h("p", { class: "help" }, "마지막 동기화 이후 추가된 자료입니다."),
+          warnings.map(([name, path, why]) => h("p", { class: "help" }, [name, path, why].join(" · "))));
+        const first = data.matched ? offset + 1 : 0;
+        count.textContent = data.matched ? `${num(first)}–${num(offset + data.rows.length)} / ${num(data.matched)}건` : "0건";
+        prev.disabled = offset === 0;
+        next.disabled = offset + data.limit >= data.matched;
+        fill(rows, data.rows.length ? data.rows.map((r) => h("div", { class: "sd-row", role: "listitem" },
+          h("span", { class: "chip " + ({ failed: "crit", partial: "warn", ready: "ok" }[r.state] || "") }, r.state === "future" ? "제외 설정" : SYNC_STATES[r.state]),
+          h("div", null, h("strong", { class: "sd-path" }, r.path),
+            h("p", { class: "small muted" }, [r.source, r.reason || SYNC_INFO[r.state]].join(" · "))),
+          h("div", { class: "sd-actions" },
+          btn(r.excluded ? "제외 해제" : "앞으로 제외", (e) => toggleFile(e.currentTarget, r), { kind: "small",
+            attrs: { "data-key": "detail-toggle-" + r.source + "/" + r.path, "aria-label": [r.source, r.path, r.excluded ? "제외 해제" : "앞으로 동기화에서 제외"].join(" ") } }),
+          !r.excluded && r.state === "failed" && UNREAD[kindOf(r.reason)] && btn("다시 시도", (e) => {
+            dialog.close();
+            retrySkipped(e.currentTarget, { source: r.source, path: r.path });
+          }, { kind: "small", attrs: { "aria-label": r.path + " 다시 시도" } }))))
+          : h("p", { class: "sd-empty" }, state === "future" && !query ? "직접 제외한 파일이 없습니다." : query || state ? "조건에 맞는 항목이 없습니다." : "이번에 처리한 파일이 없습니다."));
+        rows.scrollTop = scroll;
+      } catch (err) {
+        if (id !== seq || !rows.isConnected) return;
+        fill(rows, h("p", { role: "alert" }, "동기화 기록을 불러오지 못했습니다."), btn("다시 불러오기", () => request(0)));
+        count.textContent = "조회 실패";
+      }
+    }, delay);
+  }
+  request(0);
+}
+
+
 function restingCard() {
   const { project, status, justSynced } = app.state;
   const { sync, warehouse } = project;
@@ -473,6 +590,7 @@ function restingCard() {
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
       `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
     stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
+    btn("동기화 상세보기", () => syncDetails(), { attrs: { "data-key": "sync-detail" } }),
     status?.ai.ready ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !stats) return null;
@@ -1427,6 +1545,7 @@ function sourceCard(source) {
       count("pending") > 0 && h("span", { class: "chip warn" }, `대기 ${num(count("pending"))}`),
       count("failed") > 0 && h("span", { class: "chip crit" }, `실패 ${num(count("failed"))}`),
       source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
+      source.sync_excluded?.length > 0 && h("span", { class: "chip" }, `동기화 제외 ${num(source.sync_excluded.length)}개`),
       source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
     missing && callout("info", missing.map((text) => h("p", null, text))),
     mailImportLine(source),
@@ -1440,7 +1559,9 @@ function sourceCard(source) {
       action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
   h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
     warehouse.exists && h("span", { class: "src-time num" }, when(warehouse.synced_at))),
-  h("div", { class: "src-state" }, stateChip(source)),
+  h("div", { class: "src-state" }, stateChip(source),
+    warehouse.exists && !syncing() && btn("상세보기", () => syncDetails(source.name), { kind: "quiet small",
+      attrs: { "data-key": "sync-detail-" + source.name, "aria-label": labelOf(source) + " 동기화 상세보기" } })),
   menu,
   bundle && bundleBody(source, listing, count("pending")),
   source.type === "github" && wikiLine(app, source),

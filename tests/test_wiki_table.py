@@ -48,7 +48,7 @@ def test_a_link_stands_under_the_tables_of_the_reading_and_the_split_view():
     read = static_files()
     wiki, text = read["wiki.js"], read["wikitext.js"]
     assert '"표만 새 창에서 보기"' in text and 'target: "_blank", rel: "noopener"' in text
-    assert 'linkTables(col.querySelector(".wk-read-body"), page.path);' in wiki
+    assert 'linkTables(reader, page.path);' in wiki
     assert "linkTables(renderEditing(edit, value, true), edit.path," in wiki   # 나란히
     assert '/^##\\s+근거\\s*$/m.test(value) ? value.split("\\n") : null' in wiki   # the lines when 근거 may be there
     assert "renderEditing(edit, unmarked(value))," in wiki                      # not the 편집 blocks
@@ -389,3 +389,20 @@ const run = (s) => htmlToMarkdown(s, text);
     expected = ("| 부서 | 상반기 / 1월 | 상반기 / 2월 | 비고 |\n| --- | --- | --- | --- |\n"
                 "| 기획 | 0 | 20 |  |\n| 기획 | 11 | 21 | 진행\\|중 |\n|  | 12 |  | 완료 |")
     assert found == [expected, None, None, expected]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_wiki_picture_edges_corners_zoom_and_original_size(tmp_path):
+    result = run_script(tmp_path, {"wikiimage.js": "scan, rewrite, dragWidth"}, """
+const source = "![캡처|3840](../assets/00000000000000000000.png)";
+const pic = scan(source, "노트/설명.md")[0];
+const width = (edge, dx, dy) => dragWidth(edge, 400, 200, dx, dy);
+(globalThis.print || console.log)(JSON.stringify([
+  rewrite(pic, {width: 12000}), rewrite(pic, {width: null}),
+  ["e","w","n","s","nw","ne","sw","se"].map(k =>
+    width(k, k.includes("w") ? -60 : 60, k.includes("n") ? -30 : 30)),
+  width("s",0,-40), width("e",-500,0), width("se",50000,25000)
+]));
+""")
+    assert "캡처|12000]" in result[0] and "캡처]" in result[1]
+    assert result[2:] == [[460] * 8, 320, 40, 12000]

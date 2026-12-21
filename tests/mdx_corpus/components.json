@@ -834,8 +834,14 @@
   "notes": []
  },
  {
-  "name": "image width too large",
+  "name": "image original width",
   "source": "<Image src=\"a.png\" width={5000} />\n",
+  "lowered": "![|5000](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "image width too large",
+  "source": "<Image src=\"a.png\" width={12001} />\n",
   "lowered": "![](a.png)\n",
   "notes": []
  },

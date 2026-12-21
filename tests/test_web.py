@@ -1587,3 +1587,34 @@ def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
     assert "부록: 근거 SQL" in titles("") and "부록: 근거 SQL" not in titles("&sql=0")
     cut = synced.get(f"{base}/deck.pptx?block=auto&sql=0")
     assert len(Presentation(io.BytesIO(cut.content)).slides) == len(titles("&sql=0"))
+
+
+def test_last_sync_detail_through_signed_in_project(synced):
+    path = "/api/projects/shop/sync/details"
+    result = synced.get(path).json()
+    assert result["available"] and result["matched"] > 0
+    assert all(row["source"] == "shop" for row in result["rows"])
+    assert synced.get(path + "?offset=-1").status_code == 400
+    assert synced.get(path + "?state=unexpected").status_code == 400
+    assert synced.get(path + "?q=absentFileNameZZZ").json()["matched"] == 0
+
+
+def test_sync_exclusion_is_persisted_and_reversible(tmp_path):
+    data = tmp_path / "docs"
+    data.mkdir()
+    (data / "memo.md").write_text("example")
+    with client(tmp_path / "ws") as c:
+        new_project(c, data)
+        url = "/api/projects/shop/sync"
+        post(c, url)
+        wait_idle(c)
+        what = {"source": "shop", "path": "memo.md"}
+        assert post(c, url + "/exclusion", what).status_code == 400
+        assert post(c, url + "/exclusion", {**what, "excluded": True}).status_code == 200
+        assert c.get(url + "/details?state=future").json()["rows"][0]["path"] == "memo.md"
+        post(c, url)
+        wait_idle(c)
+        assert c.get(url + "/details").json()["rows"][0]["state"] == "excluded"
+        assert post(c, url + "/exclusion", {**what, "excluded": False}).status_code == 200
+        assert not c.get(url + "/details?state=future").json()["rows"]
+        assert (data / "memo.md").read_text() == "example"

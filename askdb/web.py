@@ -2174,6 +2174,37 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             return await blocking(review.review_data, project)
 
     @api
+    async def sync_details(request):
+        from . import sync_detail
+
+        _, project, hub = open_project(request)
+        args = request.query_params
+        source, state, query = args.get("source", ""), args.get("state", ""), args.get("q", "")
+        offset = args.get("offset", "0")
+        if (len(source) > 512 or len(query) > 200 or (state and state != "future" and state not in sync_detail.STATES)
+                or not offset.isascii() or not offset.isdigit() or len(offset) > 9):
+            raise ApiError(400, "자료, 처리 상태 또는 페이지를 확인하세요.")
+        async with reading(hub):
+            return await blocking(sync_detail.page, project, source, state, query, int(offset))
+
+    @api
+    async def sync_exclusion(request):
+        from . import sync_detail
+
+        _, project, hub = open_project(request)
+        data = await body(request)
+        source, path = string(data, "source", 512), string(data, "path", 4096)
+        if not isinstance(data.get("excluded"), bool):
+            raise ApiError(400, "제외 여부를 선택하세요.")
+        async with hub.edit:
+            edit_ok(hub)
+            try:
+                await blocking(sync_detail.change, project, source, path, data["excluded"])
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+        return {"excluded": data["excluded"]}
+
+    @api
     async def retry_skipped(request):
         """다시 시도: files remembered as unreadable are opened again by the next sync. `source`,
         `path` and `kind` (the kind of reason) narrow which; none of them: all."""
@@ -3370,6 +3401,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
         ("GET", base + "/after-sync", show_after), ("PUT", base + "/after-sync/settings", put_after_settings),
         ("DELETE", base + "/after-sync/{iid}", cancel_after), ("POST", base + "/after-sync/{iid}/retry", retry_after),
+        ("GET", base + "/sync/details", sync_details), ("POST", base + "/sync/exclusion", sync_exclusion),
         ("GET", base + "/review", show_review), ("POST", base + "/skipped/retry", retry_skipped),
         ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
