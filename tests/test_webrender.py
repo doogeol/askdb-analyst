@@ -87,13 +87,26 @@ def spa_pages(extra=""):
             "/robots.txt": ("text/plain", "User-agent: *\nDisallow: /secret/\n")}
 
 
+@pytest.fixture(autouse=True)
+def fresh_memory(monkeypatch):
+    """A failed start is remembered for some minutes (webrender._RECENT) and the settings are read from a file:
+    each test starts without either, with a plain start wait."""
+    monkeypatch.setattr(webrender, "_RECENT", {})
+    monkeypatch.setattr(webrender, "_GOOD", {})
+    monkeypatch.setattr(webrender, "_settings", lambda: {})
+
+
 @pytest.fixture
 def scratch(monkeypatch, tmp_path):
     """Profiles go to a folder of this test, so that their removal can be seen."""
     folder = tmp_path / "t"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    # A retry must not escape to the real Windows user's fallback profile directory.
+    monkeypatch.setattr(webrender, "_short_root", lambda: None)
     monkeypatch.setattr(webrender, "_SWEPT", [True])
+    monkeypatch.setattr(webrender, "IDLE", 0)  # no warm browser kept: these tests look for leftovers right after
+    webrender.close_idle()
     return folder
 
 
@@ -141,7 +154,16 @@ def leftovers(folder: Path) -> list[str]:
 
 
 def running(folder: Path) -> list[str]:
-    out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, encoding="utf-8").stdout
+    if os.name == "nt":
+        # Git's ps sees MSYS processes only. Include native browser children in the teardown check.
+        script = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                  "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe' "
+                  "or Name='chromium.exe'\" | ForEach-Object { $_.CommandLine }")
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                             capture_output=True, text=True, encoding="utf-8-sig", check=True, timeout=20).stdout
+    else:
+        out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, encoding="utf-8",
+                             check=True).stdout
     return [line for line in out.splitlines() if str(folder) in line and "--user-data-dir" in line]
 
 
@@ -239,7 +261,7 @@ def test_a_browser_that_cannot_start_says_why(net, scratch, monkeypatch, transpo
     said = str(caught.value)
     assert "종료 코드 7" in said and "No usable sandbox!" in said and "FATAL" not in said
     if transport != "dump":
-        assert said.startswith("Microsoft Edge 158 을 DevTools 로 제어하지 못했습니다")
+        assert said.startswith("Microsoft Edge 158 브라우저를 화면 없이 열어 제어하지 못해")
     assert leftovers(scratch) == []
 
 
@@ -258,6 +280,7 @@ def test_sweep_removes_orphans(scratch):
     dead = scratch / (webrender.PREFIX + "dead")
     dead.mkdir()
     (dead / "askdb-owner").write_text("999999 999998", "ascii")
+    os.utime(dead, (1_600_000_000, 1_600_000_000))  # filesystem timestamps can lead time.time() on Windows
     mine = scratch / (webrender.PREFIX + "mine")
     mine.mkdir()
     (mine / "askdb-owner").write_text(f"{os.getppid()} 1", "ascii")  # its askdb still runs

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from . import osdep, wiki, wiki_assets, wiki_history, wiki_limits, wiki_links
+from . import statlog
 from .config import Project
 
 MAX_FOLDERS, MAX_REL, MAX_ABS, MAX_PINS, MAX_TITLE, MAX_SCAN = 200, 120, 240, 20, 120, 100_000
@@ -42,6 +43,8 @@ TEXT = {
     "locked": "다른 프로그램이 파일을 쓰고 있어 바꾸지 못했습니다. 잠시 뒤 다시 하세요.",
     "target": "폴더를 자기 안으로 옮길 수 없습니다.",
     "stale": "그 사이 문서가 바뀌었습니다. 다시 불러오세요.",
+    "mdx_reserved": "MDX 노트는 이 폴더에 둘 수 없습니다.",
+    "same": "이미 그 형식입니다.",
 }
 
 
@@ -120,8 +123,17 @@ def entry(folder: Path, name: str) -> Path | None:
 
 
 def names_in(folder: Path) -> set[str]:
+    """The names (NFC, case folded) a new entry of `folder` may not take. A page also holds the name
+    it would have with the other extension: `x.md` and `x.mdx` are one name (design D2)."""
     with os.scandir(folder) as found:
-        return {wiki.nfc(item.name).casefold() for item in found}
+        taken = set()
+        for item in found:
+            name = wiki.nfc(item.name).casefold()
+            taken.add(name)
+            ext = wiki.page_ext(name)
+            if ext:
+                taken.update(name[:-len(ext)] + other for other in wiki.PAGE_EXTS)
+        return taken
 
 
 def locate(project: Project, rel, want: str):
@@ -154,14 +166,14 @@ def locate(project: Project, rel, want: str):
             if found is None:
                 raise wrong
             if want == "page" and number == len(segments) - 1:
-                valid = wiki.real_file(found) and segment.endswith(".md")
+                valid = wiki.real_file(found) and wiki.page_ext(segment) is not None
             else:
                 valid = wiki.real_folder(found, path)
             if not valid:
                 raise wrong
             path = found
     if want == "parent":
-        check_name(last.removesuffix(".md"), top=not segments)
+        check_name(wiki.stem(last), top=not segments)
         return path, wiki.nfc(last)
     return path
 
@@ -274,6 +286,11 @@ def follow(project: Project, old: str, new: str | None, folder: bool) -> None:
     if moved != paths:
         save_pins(project, moved)
     sessions_follow(project, mapped)
+    if new is None:
+        statlog.emit(project, "wiki.del", name=old)
+    else:
+        kind = "wiki.rename" if old.rpartition("/")[0] == new.rpartition("/")[0] else "wiki.move"
+        statlog.emit(project, kind, name=new, previous=old)
 
 
 def sessions_follow(project: Project, mapped) -> None:
@@ -339,11 +356,11 @@ def count(project: Project) -> int:
     return len(wiki._listing(project.wiki))
 
 
-def create(project: Project, parent: Path, rel: str, base: str, data: bytes) -> str:
+def create(project: Project, parent: Path, rel: str, base: str, data: bytes, ext: str = ".md", *, actor="me") -> str:
     """A new page with the first free name `base`, `base-2`, ...; exclusive create."""
     taken, number = names_in(parent), 1
     while True:
-        name = f"{base if number == 1 else f'{base}-{number}'}.md"
+        name = f"{base if number == 1 else f'{base}-{number}'}{ext}"
         number += 1
         if name.casefold() in taken:
             continue
@@ -356,11 +373,13 @@ def create(project: Project, parent: Path, rel: str, base: str, data: bytes) -> 
         except FileExistsError:
             taken.add(name.casefold())
             continue
-        return f"{rel}/{name}" if rel else name
+        made = f"{rel}/{name}" if rel else name
+        statlog.emit(project, "wiki.new", name=made, a=actor)
+        return made
 
 
 def new_note(project: Project, folder, title, html: str | None = None, template: str | None = None,
-             owner: str = "") -> str:
+             owner: str = "", type: str = "md") -> str:
     """`html`: the name of a stored document the new note shows (design wiki html §4.1).
     `template`: the id of the template the note starts from (design wiki more §2)."""
     from . import wiki_templates   # it builds on this module
@@ -374,6 +393,10 @@ def new_note(project: Project, folder, title, html: str | None = None, template:
         if count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         parent, rel = parent_for(project, folder, note=True)
+        if type not in ("md", "mdx"):
+            raise wiki.WikiError("type 은 md, mdx 중 하나입니다.")
+        if type == "mdx" and rel.split("/")[0] in wiki.KINDS:
+            raise error(400, "reserved", TEXT["mdx_reserved"])
         meta = {"title": title, "status": "draft", "updated": dt.date.today().isoformat()}
         if rel.split("/")[0] in wiki.KINDS:
             meta["kind"] = wiki.KINDS[rel.split("/")[0]]
@@ -388,7 +411,7 @@ def new_note(project: Project, folder, title, html: str | None = None, template:
         if html is not None:
             alt = " ".join(re.sub(r"[\[\]|\\\r\n]+", " ", title).split())
             text += f"\n![{alt}]({'../' * len(rel.split('/'))}assets/{html})\n"
-        return create(project, parent, rel, wiki.file_name(title), text.encode("utf-8"))
+        return create(project, parent, rel, wiki.file_name(title), text.encode("utf-8"), f".{type}")
 
 
 def new_folder(project: Project, parent, name) -> str:
@@ -435,7 +458,7 @@ def duplicate(project: Project, path: str) -> str:
         meta.update(title=title, status="draft", updated=dt.date.today().isoformat())
         rel = wiki.nfc(path).rpartition("/")[0]
         data = wiki.rewrite(page, meta).encode("utf-8", "replace")
-        return create(project, file.parent, rel, wiki.file_name(title), data)
+        return create(project, file.parent, rel, wiki.file_name(title), data, wiki.page_ext(file.name) or ".md")
 
 
 # --- rename and move --------------------------------------------------------------------------
@@ -460,9 +483,19 @@ def put(old: Path, new: Path) -> None:
             osdep.replace(old, new)
 
 
+def names_in_one(name: str) -> set[str]:
+    """`names_in` for one entry."""
+    name = wiki.nfc(name).casefold()
+    ext = wiki.page_ext(name)
+    return {name, *(name[:-len(ext)] + other for other in wiki.PAGE_EXTS)} if ext else {name}
+
+
 def free(folder: Path, name: str, own: Path | None = None) -> None:
     """409 if `folder` has an entry with this name (case and form folded), `own` aside."""
-    taken = {wiki.nfc(p.name).casefold() for p in folder.iterdir() if own is None or p.name != own.name}
+    taken = set()
+    for p in folder.iterdir():
+        if own is None or p.name != own.name:
+            taken.update(names_in_one(p.name))
     if name.casefold() in taken:
         raise error(409, "exists", TEXT["exists"])
 
@@ -478,7 +511,7 @@ def survey(folder: Path) -> tuple[int, int, int, int]:
             longest = max(longest, units(str(Path(here, name).relative_to(folder))))
             with contextlib.suppress(OSError):
                 size += os.lstat(Path(here, name)).st_size
-            pages += name.endswith(".md") and not name.startswith(".")
+            pages += wiki.page_ext(name) is not None
         seen += len(names) + len(dirs)
         if seen > MAX_SCAN:
             break
@@ -512,7 +545,7 @@ def rename(project: Project, path: str, type: str, new, sha=None, links: bool = 
         meta["title"] = title
         built = bool(page.meta.get("built_from"))
         folder, _ = parts(rel)
-        name = file.name if built else f"{wiki.file_name(title)}.md"
+        name = file.name if built else f"{wiki.file_name(title)}{wiki.page_ext(file.name) or '.md'}"
         target = file.with_name(name)
         if not built:
             fits(project, f"{folder}/{name}" if folder else name)
@@ -537,6 +570,8 @@ def rename(project: Project, path: str, type: str, new, sha=None, links: bool = 
         drop_drafts(project, rel)
         if new_rel != rel:
             follow(project, rel, new_rel, folder=False)
+        else:
+            statlog.emit(project, "wiki.rename", name=rel)
         return {**done, "path": new_rel, **result}
 
 
@@ -650,6 +685,8 @@ def move_page(project: Project, file: Path, rel: str, to: str, sha, links: bool,
         raise error(400, "bad_target", "문서는 폴더 안에 둡니다.")
     if page.meta.get("built_from") and to != here:
         raise error(400, "system", TEXT["built_move"])
+    if system(to) and wiki.page_type(rel) == "mdx":
+        raise error(400, "reserved", TEXT["mdx_reserved"])
     if system(to):
         target = project.wiki / wiki.FOLDERS[wiki.KINDS[to]]  # a constant, not the request's string
         if not dry and to != here:
@@ -692,9 +729,9 @@ MAX_DRAFTS, DRAFT_DAYS = 200, 30
 
 
 def draft_rel(rel) -> str:
-    """The page a draft belongs to, as `find` reads it: NFC, with ".md"."""
+    """The page a draft belongs to, as `find` reads it: NFC, with ".md" when it has no page extension."""
     rel = wiki.nfc(rel) if isinstance(rel, str) else ""
-    rel = rel if rel.endswith(".md") else rel + ".md"
+    rel = rel if wiki.page_ext(rel.rsplit("/", 1)[-1]) else rel + ".md"
     return "index.md" if rel == "index/index.md" else rel
 
 
@@ -902,7 +939,9 @@ def trash(project: Project, unused: bool = True) -> dict:
         out.append({"id": identifier, "path": shown(data, "rel"),
                     "type": data.get("type") if data.get("type") in ("folder", "images") else "page",
                     "title": shown(data, "title") or identifier, "deleted_at": shown(data, "deleted_at"),
-                    "pages": whole(data, "pages"), "bytes": whole(data, "bytes")})
+                    "pages": whole(data, "pages"), "bytes": whole(data, "bytes"),
+                    # only an `.mdx` page says so: a row without `format` is Markdown
+                    **({"format": "mdx"} if shown(data, "rel").endswith(".mdx") and data.get("type") == "page" else {})})
     if not unused:
         return {"items": out}
     return {"items": out, "unused": wiki_assets.unused_summary(project),
@@ -915,7 +954,10 @@ CODE = re.compile(rb"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[`~
                   rb"|(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\2(?!`)")
 
 
-def swapped(raw: bytes, old: str, new: str) -> bytes:
+SRC_PICTURE = rb"""(\bsrc=(["'])(?:\.\./)*assets/)%s(?=\2)"""   # `<Image src="../assets/x.png">` of an `.mdx` page
+
+
+def swapped(raw: bytes, old: str, new: str, mdx: bool = False) -> bytes:
     """`raw` with every picture `old` shown as `new`; code (a fence, a code span) is left as written."""
     code = [found.span() for found in CODE.finditer(raw)]
 
@@ -924,7 +966,11 @@ def swapped(raw: bytes, old: str, new: str) -> bytes:
             return found[0]
         return found[1] + new.encode("ascii")
 
-    return re.sub(PICTURE % re.escape(old.encode("ascii")), put, raw)
+    raw = re.sub(PICTURE % re.escape(old.encode("ascii")), put, raw)
+    if mdx:
+        code = [found.span() for found in CODE.finditer(raw)]
+        raw = re.sub(SRC_PICTURE % re.escape(old.encode("ascii")), put, raw)
+    return raw
 
 
 def swap_picture(project: Project, old, new, skip) -> list[str]:
@@ -942,7 +988,7 @@ def swap_picture(project: Project, old, new, skip) -> list[str]:
                 page = wiki.whole(page)
                 if page.rel == skip or page.big or page.kind == "index":
                     continue
-                written = swapped(page.raw, old, new)
+                written = swapped(page.raw, old, new, page.rel.endswith(".mdx"))
                 if written == page.raw:
                     continue
                 wiki_history.keep(project, page, "picture")
@@ -1031,7 +1077,7 @@ def restore(project: Project, identifier) -> str:
         with os.scandir(payload) as found:
             held = [Path(item.path) for item in found]
         bad = error(400, "bad_request", "휴지통의 기록이 올바르지 않습니다.")
-        if len(held) != 1 or not (wiki.real_file(held[0]) and held[0].name.endswith(".md") if kind == "page"
+        if len(held) != 1 or not (wiki.real_file(held[0]) and wiki.page_ext(held[0].name) if kind == "page"
                                   else wiki.real_folder(held[0], payload)):
             raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
         parents = segments[:-1]
@@ -1067,7 +1113,10 @@ def restore(project: Project, identifier) -> str:
                 raise error(409, "exists", TEXT["exists"])
             into, walked = found, f"{walked}/{segment}" if walked else segment
         name, taken, number = wiki.nfc(held[0].name), names_in(into), 1
-        stem, suffix = (name[:-3], ".md") if kind == "page" else (name, "")
+        suffix = (wiki.page_ext(name) or ".md") if kind == "page" else ""
+        stem = name[:-len(suffix)] if suffix else name
+        if suffix == ".mdx" and (not parents or parents[0] in wiki.KINDS):
+            raise error(400, "reserved", TEXT["mdx_reserved"])
         while True:
             candidate = f"{stem}{'' if number == 1 else f'-{number}'}{suffix}"
             number += 1
@@ -1156,8 +1205,9 @@ def make_folders(project: Project, folder: str) -> str:
         return rel
 
 
-def new_ai_page(project: Project, folder, title, body: str, job: str, *, status: str = "draft",
-                extra: dict | None = None, fallback: str | None = None, planned_depth: int | None = None) -> str:
+def new_ai_page(project: Project, folder, title, body: str, job: str, *, status: str | None = None,
+                extra: dict | None = None, fallback: str | None = None, planned_depth: int | None = None,
+                type: str = "md") -> str:
     """A note the model wrote, saved the moment it was written (no 확정 first: a new note waits for nobody). In the
     folder asked for while it is there (else `노트/`), under a title no other page has (a taken one gets " (2)",
     " (3)"…: two jobs with the same title both keep theirs), created exclusively and flushed to the disk. Marked
@@ -1175,6 +1225,9 @@ def new_ai_page(project: Project, folder, title, body: str, job: str, *, status:
             number += 1
             title = f"{base[:MAX_TITLE - 8].rstrip()} ({number})"
         text = f"# {title}\n\n{body.strip(chr(10))}\n"
+        if status is None:   # 설정 › 위키 › AI가 만든 새 페이지를 바로 확정 (wiki_confirm)
+            from . import wiki_confirm
+            status = "reviewed" if wiki_confirm.auto_on() else "draft"
         meta = {"title": title, "status": status if status in wiki.STATUSES else "draft",
                 "updated": dt.date.today().isoformat()}
         meta.update({"ai_created": job} if extra is None else extra)
@@ -1193,7 +1246,9 @@ def new_ai_page(project: Project, folder, title, body: str, job: str, *, status:
         if rel.split("/")[0] in wiki.KINDS:
             meta["kind"] = wiki.KINDS[rel.split("/")[0]]
         data = (wiki.dump_front(meta) + text).encode("utf-8", "replace")
-        return create(project, parent, rel, wiki.file_name(title), data)
+        # an MDX note follows the type chosen; never in the folders askdb builds (a note is never lost: it becomes Markdown there)
+        ext = ".mdx" if type == "mdx" and rel.split("/")[0] not in wiki.KINDS else ".md"
+        return create(project, parent, rel, wiki.file_name(title), data, ext, actor="job")
 
 
 def new_page(project: Project, folder: str, title, body: str, mark: dict | None = None) -> str:

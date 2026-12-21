@@ -105,6 +105,14 @@ def isolated_ai(tmp_path, monkeypatch):
     backends.forget()
 
 
+@pytest.fixture(autouse=True)
+def drafts_as_before(monkeypatch):
+    """설정 › 위키 › 바로 확정 is on by default (wiki_confirm). The tests written before it check the draft flow,
+    which is still the setting's off side; tests/test_wiki_confirm.py turns it on (and checks the default)."""
+    from askdb import wiki_confirm
+    monkeypatch.setattr(wiki_confirm, "auto_on", lambda: False)
+
+
 class FakeCli:
     """The fake `opencode` that ASKDB_OPENCODE_BIN points at."""
 
@@ -275,6 +283,9 @@ def _drive_problem() -> str | None:
                     problem = "그린 페이지에 스크립트의 글이 없음"
             except webrender.RenderError as exc:
                 problem = str(exc)
+            finally:
+                # The profile must be closed before TemporaryDirectory removes it on Windows.
+                webrender.close_idle()
     finally:
         server.shutdown()
         server.server_close()

@@ -148,7 +148,8 @@ _QUOTED = re.compile(r"「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|\"[^\"\n]
 _EXTENSIONS = r"\.(?:py|js|ts|sql|csv|xlsx|json|md|txt|pdf|java|go|rs|c|h|cpp|yaml|yml|html)\b"
 _PATHLIKE = re.compile(r"(?:[A-Za-z]:\\|[A-Za-z0-9_.-]*/)[^\s,;)]+|\b[\w.-]+" + _EXTENSIONS)
 # the same two halves, run apart: the file-name half only when an extension is there at all
-_PATH_DIR = re.compile(r"(?:[A-Za-z]:\\|[A-Za-z0-9_.-]*/)[^\s,;)]+")
+# Only the first possible directory start matters. Otherwise an unbroken ASCII paragraph is quadratic.
+_PATH_DIR = re.compile(r"(?:[A-Za-z]:\\|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]*/)[^\s,;)]+")
 _PATH_FILE = re.compile(r"\b[\w.-]+" + _EXTENSIONS)
 _PATH_EXT = re.compile(_EXTENSIONS)
 # table.column and snake_case; after an ASCII start a part may be in any script (orders.数量, user_名前)

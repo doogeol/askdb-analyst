@@ -26,12 +26,7 @@ def test_nothing_in_askdb_loads_a_launch_agent_or_a_login_item():
         words = [node.value for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                  if isinstance(node, ast.Constant) and isinstance(node.value, str) and " " not in node.value]
         for banned in ("launchctl", "osascript", "SMAppService", "/usr/bin/osascript", "/bin/launchctl"):
-            if path.name == "pick.py" and "osascript" in banned:
-                continue  # the file/folder selection window (choose folder/file), checked below
             assert banned not in words, path.name
-    from askdb import pick
-
-    assert "login item" not in pick.OSASCRIPT.lower() and "launch" not in pick.OSASCRIPT.lower()
 
 
 def test_the_launch_agent_is_one_file_written_and_removed(monkeypatch):
@@ -137,3 +132,6 @@ def test_the_build_has_the_app_on_windows_and_macos():
     assert 'name="askdb-app", console=False' in spec and "askdb-app.manifest" in spec and '"shim.js"' in spec
     assert "PerMonitorV2" in (ROOT / "exe" / "askdb-app.manifest").read_text(encoding="utf-8")
     assert "pywebview>=6.2,<7" in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version=VERSION' in spec and '"pyproject.toml"' in spec
+    for icon, signature in (("askdb.icns", b"icns"), ("askdb.ico", b"\x00\x00\x01\x00")):
+        assert icon in spec and (ROOT / "exe" / icon).read_bytes().startswith(signature)

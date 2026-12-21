@@ -11,6 +11,8 @@ import { htmlToMarkdown, isProse, indented, INDENT } from "./wikimd.js";
 import { KIND_WORDS, MAX_MARK_TEXT, strip as unmarked } from "./keywords.js";
 import { dayNumber, dayOf } from "./schedule.js";
 import { todayLocal } from "./scheduleview.js";
+import { stemOf } from "./wikipath.js";
+import * as mdx from "./mdx.js";
 
 // ================================================================================================
 // Core: apply(op), history, IME. Nothing below this section writes to the textarea except through it.
@@ -435,6 +437,7 @@ export function createEditor(opts) {
 
   function refresh() {
     paintTools();
+    drawSyntax?.();
     opts.onCaret?.(caretLine());
   }
 
@@ -670,6 +673,26 @@ export function createEditor(opts) {
       "sep",
       { label: "지원하는 문법", icon: "help", key: "wk-diagram-help", onSelect: diagramHelp },
     ]);
+  }
+
+  // 컴포넌트 넣기 (`.mdx` only): the snippets of mdx.js, put in the way a block is, on lines of its own.
+  const snippetOf = (value) => (typeof value === "string" ? { text: value } : value || {});
+  function componentMenu(anchor) {
+    const items = Object.entries(mdx.SNIPPETS || {}).map(([name, value]) => ({ name, ...snippetOf(value) }))
+      .filter((item) => typeof item.text === "string");
+    openMenu(anchor, items.map((item) => ({ label: item.label || item.name, key: `wk-component-${item.name}`,
+      onSelect: () => { insertBlock(item.text); box.focus({ preventScroll: true }); } })));
+  }
+
+  function insertBlock(text) {
+    const v = box.value, [s, e] = here();
+    const before = v.slice(0, s), after = v.slice(e);
+    const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+    const body = String(text).replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+    const tail = after === "" ? "\n" : after.startsWith("\n\n") ? "\n" : after.startsWith("\n") ? "\n\n" : "\n\n";
+    const ins = lead + body + tail;
+    const at = s + lead.length + body.length;
+    change(s, v.slice(s, e), ins, [at, at]);
   }
 
   function rule() {
@@ -1010,14 +1033,14 @@ export function createEditor(opts) {
   function written(page) {
     if (!HAS_BAD.test(page.title) && !opts.links.ambiguous().includes(linkKey(page.title))) return page.title;
     const bar = inTable() ? "\\|" : "|";
-    return `${page.path.replace(/\.md$/, "")}${bar}${String(page.title).replace(BAD_LABEL, " ").replace(/\s+/g, " ").trim()}`;
+    return `${stemOf(page.path)}${bar}${String(page.title).replace(BAD_LABEL, " ").replace(/\s+/g, " ").trim()}`;
   }
 
   function pageRows(query) {
     const want = linkKey(query), found = [];
     for (const page of opts.links.pages()) {
       if (page.status === "rejected") continue;
-      const stem = page.path.replace(/\.md$/, "").split("/").pop();
+      const stem = stemOf(page.path).split("/").pop();
       let best = -1, via = "";
       for (const name of [page.title, ...(page.aliases || []), stem]) {
         const key = linkKey(name);
@@ -1029,7 +1052,7 @@ export function createEditor(opts) {
     found.sort((a, b) => a.rank - b.rank || (Number(b.page.changed) || 0) - (Number(a.page.changed) || 0)
       || String(a.page.title).localeCompare(String(b.page.title), "ko"));
     const rows = found.slice(0, SHOWN).map(({ page, via }) => ({ title: page.title, insert: written(page),
-      meta: [via !== page.title && via !== page.path.replace(/\.md$/, "").split("/").pop() ? `별칭 ${via}` : "",
+      meta: [via !== page.title && via !== stemOf(page.path).split("/").pop() ? `별칭 ${via}` : "",
         // a system folder is its kind; a person's folder is its path
         page.folder && !SYSTEM[page.folder.split("/")[0]] ? folderLabel(page.folder) : KINDS[page.kind]].filter(Boolean).join(" · ") }));
     const name = query.trim().replace(/\s+/g, " ");
@@ -1272,6 +1295,7 @@ export function createEditor(opts) {
     tool("codeblock", "코드 블록", "codeblock", codeBlock),
     tool("diagram", "다이어그램", "diagram", (e) => diagramMenu(e.currentTarget), { menu: true }),
     tool("rule", "구분선", "rule", rule),
+    ...(opts.mdx ? [tool("component", "컴포넌트 넣기", null, (e) => componentMenu(e.currentTarget), { menu: true, text: "컴포넌트" })] : []),
     "sep",
     tool("undo", "실행 취소", "undo", () => core.undo(), { keys: `${MOD}+Z` }),
     tool("redo", "다시 실행", "redo", () => core.redo(), { keys: `${MOD}+Shift+Z` }),
@@ -1350,7 +1374,7 @@ export function createEditor(opts) {
       check: !!item.pressed, checked: !!item.pressed?.(), disabled: !allowed(item.key),
       onSelect: () => core.later(() => {
         use(item, { currentTarget: anchor });
-        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table"].includes(item.key)) box.focus({ preventScroll: true });
+        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)) box.focus({ preventScroll: true });
       }),
     })));
   }
@@ -1424,7 +1448,38 @@ export function createEditor(opts) {
     }
   });
 
-  const field = h("div", { class: "wk-editor" }, layer, box, mirror, opts.links && list, opts.links && said);
+  // `.mdx`: the source coloured from mdx.tokens, in a layer under the text (the text itself is then transparent, the
+  // caret is not). Off while an IME composition is open, in a staged window and above SYNTAX_MAX characters.
+  const syntax = opts.mdx ? h("pre", { class: "wk-synlayer", "aria-hidden": "true", hidden: true }) : null;
+  const SYNTAX_MAX = 200_000, TOKEN_KINDS = new Set(["tag", "attr", "string", "expr", "comment", "esm", "fence"]);
+  function drawSyntax() {
+    if (!syntax) return;
+    const value = box.value;
+    const off = !!staged || core.composing() || value.length > SYNTAX_MAX;
+    box.toggleAttribute("data-syntax", !off);
+    syntax.hidden = off;
+    if (off) { syntax.replaceChildren(); return; }
+    syntax.style.setProperty("width", `${box.clientWidth}px`);
+    syntax.style.setProperty("height", `${box.clientHeight}px`);
+    let marks = [];
+    try { marks = mdx.tokens(value) || []; } catch { marks = []; }
+    const parts = [];
+    let from = 0;
+    for (const [start, end, kind] of marks) {
+      if (!(start >= from && end > start && end <= value.length) || !TOKEN_KINDS.has(kind)) continue;
+      parts.push(value.slice(from, start), h("span", { class: `wk-tok wk-tok-${kind}` }, value.slice(start, end)));
+      from = end;
+    }
+    syntax.replaceChildren(...parts, `${value.slice(from)}\n `);
+    syntax.scrollTop = box.scrollTop;
+    syntax.scrollLeft = box.scrollLeft;
+  }
+  if (syntax) {
+    box.addEventListener("scroll", () => { syntax.scrollTop = box.scrollTop; syntax.scrollLeft = box.scrollLeft; });
+    box.addEventListener("compositionstart", () => { box.removeAttribute("data-syntax"); syntax.hidden = true; });
+    box.addEventListener("compositionend", () => setTimeout(drawSyntax, 0));
+  }
+  const field = h("div", { class: "wk-editor" }, syntax, layer, box, mirror, opts.links && list, opts.links && said);
 
   // The hits of find, drawn under the text (the box keeps its selection to itself while it has not the keyboard).
   function drawFound() {
@@ -1527,7 +1582,7 @@ export function createEditor(opts) {
   if (typeof ResizeObserver === "function") {
     let wide = 0;
     new ResizeObserver(() => {
-      if (field.clientWidth !== wide) { wide = field.clientWidth; autosize(); }
+      if (field.clientWidth !== wide) { wide = field.clientWidth; autosize(); drawSyntax(); }
       if (found.ranges.length) drawFound();
     }).observe(field);
   }

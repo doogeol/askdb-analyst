@@ -177,7 +177,7 @@ function slideNode(app, slide, number, total, pictures) {
       slide.subtitle && h("p", { class: "slide-subtitle" }, inline(app, slide.subtitle)));
   }
   const blocks = slide.blocks || [];
-  const foot = h("p", { class: "slide-foot" }, h("span", null, `askdb · ${app.state.id}`), h("span", null, `${number} / ${total}`));
+  const foot = h("p", { class: "slide-foot" }, h("span", null, `askdb · ${app.projectName?.() || app.state.id}`), h("span", null, `${number} / ${total}`));
   if (slide.kind === "quote") {
     const quote = blocks.find((b) => b.type === "quote");
     return h("div", { class: "slide slide-quote" },

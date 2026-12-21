@@ -289,14 +289,15 @@ class Crew:
     holds (the run-queue ticket); None when the caller's own call already takes one. `on_change()` is told of
     every change of a worker's status (the screen polls `view`)."""
 
-    def __init__(self, *, workers: int, budget: Budget | None = None,
+    def __init__(self, *, workers: "int | Callable[[], int]", budget: Budget | None = None,
                  slot: Callable[[str], Any] | None = None, on_change: Callable[[], None] | None = None,
                  window: str | None = None, window_cap: int | None = None):
         """`window`: the chat or note this crew works for; its helpers count against `window_cap` (default the
         setting, at most 3) together with every other crew of the same window."""
         if inside():
             raise NestedCrew(NESTED)
-        self.workers = max(1, int(workers))
+        # A number, or a function read at each start: a running crew follows a changed setting ('지금부터 N개씩').
+        self._workers = workers
         self.budget, self.slot, self.on_change = budget, slot, on_change
         self.statuses: list[Status] = []
         self.tasks: list[asyncio.Task] = []
@@ -304,6 +305,13 @@ class Crew:
         self.limit_hit = False
         self.window = window
         self.window_cap = window_cap
+
+    @property
+    def workers(self) -> int:
+        try:
+            return max(1, int(self._workers() if callable(self._workers) else self._workers))
+        except Exception:  # a setting that cannot be read: one at a time rather than none
+            return 1
 
     # -- inside a worker
 
@@ -352,11 +360,11 @@ class Crew:
         self.statuses = [Status(item.key, item.label, state="done" if item.key in results else "waiting")
                          for item in items]
         by_key = {s.key: s for s in self.statuses}
-        gate = asyncio.Semaphore(self.workers)
+        gate = _Places(lambda: self.workers)
 
         async def one(item: Item) -> None:
             status = by_key[item.key]
-            async with gate, self._window_place():
+            async with gate.place(), self._window_place():
                 if self.stopping or self.limit_hit:
                     status.state = "skipped"
                     self._changed()
@@ -454,6 +462,31 @@ class Crew:
         return {"workers": self.workers, "running": len(running), "done": done, "failed": failed, "total": total,
                 "limit": self.limit_hit, "calls": self.budget.used if self.budget else sum(s.calls for s in self.statuses),
                 "line": line, "items": [s.view() for s in self.statuses]}
+
+
+class _Places:
+    """At most `most()` holders at once, `most` read at every start and at least once a second while someone
+    waits, so that a raised setting lets more start at the next tick and a lowered one lets none start until
+    enough have ended (a running item is never stopped for it)."""
+
+    TICK = 1.0
+
+    def __init__(self, most: Callable[[], int]):
+        self.most, self.held = most, 0
+        self.changed = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def place(self):
+        while self.held >= max(1, self.most()):
+            self.changed.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.changed.wait(), self.TICK)
+        self.held += 1
+        try:
+            yield
+        finally:
+            self.held -= 1
+            self.changed.set()
 
 
 @contextlib.asynccontextmanager

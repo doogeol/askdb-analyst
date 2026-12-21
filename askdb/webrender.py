@@ -36,12 +36,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from . import __version__, osdep, website
 
 ENV = "ASKDB_BROWSER_BIN"
-PAGE_TIME = 40.0  # seconds: the limit of one page, browser start included, by default (설정 '웹 페이지 하나 읽기')
+PAGE_TIME = 40.0  # seconds: the limit of one page, after browser startup, by default (설정 '웹 페이지 하나 읽기')
 
 
 def late_page() -> str:
@@ -59,6 +59,14 @@ def page_time() -> float:
         return PAGE_TIME
     return float(value or waits.MOST)
 START_TIME = 10.0  # seconds for the browser to answer at all
+# Windows: a managed PC scans a new msedge.exe and its fresh profile first; 10 s was seen to be too short.
+# Settable (설정 › 실시간 웹, `browser_start_seconds`); one retry may take as long again.
+START_DEFAULT = 30.0 if osdep.WINDOWS else START_TIME
+START_MIN, START_MAX = 5, 120
+CHOICES = ("edge", "chrome")  # 설정 › 실시간 웹 › 사용할 브라우저 (`render_browser`); None: Edge first
+RECENT = 300.0  # seconds a failed start is not tried again for the next pages (a crawl would wait for each)
+DIAGNOSE_HINT = "설정 › 실시간 웹 › 브라우저 진단"
+ORIGIN = "http://127.0.0.1"  # sent only by the variant that allows it with --remote-allow-origins
 DUMP_GRACE = 2.0  # seconds a `--dump-dom` browser has to close its output once the whole DOM came
 WAIT_DEFAULT, WAIT_MIN, WAIT_MAX = 5000, 1000, 20000  # ms the page may take to settle after loading
 QUIET = 0.6  # seconds without requests or DOM changes that count as "drawn"
@@ -66,7 +74,13 @@ MAX_HTML = website.MAX_BODY  # characters of the serialised DOM
 MAX_MESSAGE = 24_000_000  # bytes of one protocol message
 MAX_REQUESTS, MAX_BYTES = 400, 30_000_000  # requests and received bytes of one page
 MAX_HOSTS = 20  # hosts a person may add
-CONCURRENCY = 2
+POOL = 3  # browser processes at most per askdb process (a warm idle one counts); env ASKDB_RENDER_POOL, 1..4
+POOL_ENV = "ASKDB_RENDER_POOL"
+CONCURRENCY = POOL  # kept for callers that read it
+IDLE = 30.0  # seconds a warm browser may wait for the next page before it is ended
+MAX_PAGES = 20  # pages one warm browser draws before it is ended
+MAX_AGE = 120.0  # seconds a warm browser lives at most (the pinned addresses of its host rules must stay fresh)
+MIN_FREE_MB = 1500  # below this much free memory: one browser at a time and no warm one is kept
 PREFIX = "askdb-render-"
 MODES = ("auto", "always")
 # Script and style hosts that SPA documentation sites commonly load from. Only names that serve
@@ -129,6 +143,28 @@ METER: contextvars.ContextVar = contextvars.ContextVar("askdb_render_meter", def
 
 class RenderError(Exception):
     """The page could not be drawn. The text is safe to show (no address details beyond the host)."""
+
+
+class Busy(RenderError):
+    """A browser check is already running."""
+
+
+def _settings() -> dict:
+    """settings.json, read lazily (backends imports much; a broken file means the defaults)."""
+    try:
+        from . import backends
+
+        return backends.load_settings()[0]
+    except Exception:
+        return {}
+
+
+def start_seconds() -> float:
+    """How long the browser may take to answer at all (`browser_start_seconds`, else START_DEFAULT)."""
+    value = _settings().get("browser_start_seconds")
+    if type(value) is int and START_MIN <= value <= START_MAX:
+        return float(value)
+    return START_DEFAULT
 
 
 # --- settings of a source ---------------------------------------------------------------------
@@ -206,6 +242,15 @@ class Browser:
         major = self.version.split(".")[0]
         return f"{self.name} {major}" if major else self.name
 
+    @property
+    def choice(self) -> str:
+        return "edge" if self.name == "Microsoft Edge" else "chrome" if self.name == "Google Chrome" else ""
+
+    @property
+    def major(self) -> int:
+        head = self.version.split(".")[0]
+        return int(head) if head.isdigit() else 0
+
 
 def _name_of(path: str) -> str:
     low = path.lower()
@@ -263,7 +308,8 @@ _FOUND: list = []
 
 
 def find(fresh: bool = False) -> Browser | None:
-    """The browser to use: ASKDB_BROWSER_BIN, else the first one installed. None without any."""
+    """The browser to use: ASKDB_BROWSER_BIN, else the one chosen in the settings when it is installed, else the
+    first one installed. None without any."""
     if _FOUND and not fresh:
         return _FOUND[0]
     chosen = None
@@ -272,12 +318,25 @@ def find(fresh: bool = False) -> Browser | None:
         if os.path.isabs(wanted) and os.path.isfile(wanted):
             chosen = Browser(wanted, _name_of(wanted))
     else:
-        path = next((p for p in candidates() if os.path.isfile(p)), None)
+        paths = [p for p in candidates() if os.path.isfile(p)]
+        choice = _settings().get("render_browser")
+        path = next((p for p in paths if choice in CHOICES and Browser(p, _name_of(p)).choice == choice),
+                    paths[0] if paths else None)
         chosen = Browser(path, _name_of(path)) if path else None
     if chosen:
         chosen.version = _version(chosen.path)
     _FOUND[:] = [chosen]
     return chosen
+
+
+def installed() -> list[Browser]:
+    """Every installed browser, one per name (Edge, Chrome, Chromium), best first."""
+    out: list[Browser] = []
+    for path in candidates():
+        name = _name_of(path)
+        if os.path.isfile(path) and all(b.name != name for b in out):
+            out.append(Browser(path, name, _version(path)))
+    return out
 
 
 def describe() -> str:
@@ -379,8 +438,9 @@ def plan(url: str, network: str, extra=(), cdns=CDNS) -> Plan:
 
 _LIVE: dict[int, "Run"] = {}
 _LIVE_LOCK = threading.Lock()
-_GATE = threading.BoundedSemaphore(CONCURRENCY)
 _SWEPT: list[bool] = []
+_STATS = {"launches": 0, "reuses": 0, "reaped": 0, "peak": 0}
+_MEM: list = []  # [time, free MB] of the last look at the memory
 
 
 def pipe_shell() -> str:
@@ -488,31 +548,101 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def path_trouble(path: str) -> str:
+    """Why a profile path may trouble a browser started from here: letters other than ASCII (a Korean user name),
+    a short 8.3 name or a long path. "" when it looks plain."""
+    if any(ord(c) > 127 for c in path):
+        return "경로에 영문이 아닌 글자가 있음"
+    if re.search(r"~\d", path):
+        return "경로에 짧은(8.3) 이름이 있음"
+    if len(path) > 80:
+        return f"경로가 김({len(path)}자)"
+    return ""
+
+
+def _short_root() -> Path | None:
+    """Windows: %LOCALAPPDATA%\\askdb\\tmp, for profiles when the temp folder's path is not plain; when that is
+    not plain either (a Korean user name), %ProgramData%\\askdb\\tmp. None elsewhere or without a plain one."""
+    if not osdep.WINDOWS:
+        return None
+    for name in ("LOCALAPPDATA", "ProgramData"):
+        base = os.environ.get(name, "")
+        if base and os.path.isabs(base) and not path_trouble(str(Path(base) / "askdb" / "tmp" / (PREFIX + "x" * 8))):
+            return Path(base) / "askdb" / "tmp"
+    return None
+
+
+def _roots() -> list[Path]:
+    out = [Path(tempfile.gettempdir())]
+    short = _short_root()
+    if short and short.is_dir():
+        out.append(short)
+    return out
+
+
+def _kill_leftovers() -> int:
+    """Windows: browsers still running with a profile of ours whose askdb is gone (or that this askdb no longer
+    tracks). Only processes whose command line names one of our profile folders are ended. Returns how many."""
+    if not osdep.WINDOWS:
+        return 0
+    shell = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0",
+                         "powershell.exe")
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' or Name='chrome.exe'\" | "
+              "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+    try:
+        out = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                             text=True, timeout=15, errors="replace", stdin=subprocess.DEVNULL,
+                             **osdep.hidden_options()).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    with _LIVE_LOCK:
+        live = {str(run.profile).lower() for run in _LIVE.values()}
+    roots = [str(r).lower() for r in _roots()]
+    ended = 0
+    for line in out.splitlines():
+        pid, _, command = line.partition("\t")
+        found = re.search(r"--user-data-dir=\"?([^\"]+?)\"?(?:\s--|$)", command)
+        folder = found[1].strip().lower() if found else ""
+        if not (pid.strip().isdigit() and PREFIX in folder and any(folder.startswith(r) for r in roots)):
+            continue
+        if folder in live:
+            continue
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            owner = int((Path(found[1].strip()) / "askdb-owner").read_text("ascii").split()[0])
+            if owner != os.getpid() and _alive(owner):
+                continue
+        osdep.kill_tree(int(pid), True)
+        ended += 1
+    return ended
+
+
 def sweep(older: float = 120.0) -> int:
     """Profiles of renders whose askdb process is gone (killed, power cut): the browser that still
     uses one is ended - only after its command line was seen to name that folder - and the folder
     removed. Returns the number of folders removed."""
     removed = 0
-    root = Path(tempfile.gettempdir())
-    with contextlib.suppress(OSError):
-        for folder in root.glob(PREFIX + "*"):
-            try:
-                if not folder.is_dir() or time.time() - folder.stat().st_mtime < older:
-                    continue
-                owner = (folder / "askdb-owner").read_text("ascii").split()
-                mine, browser = int(owner[0]), int(owner[1]) if len(owner) > 1 else 0
-            except (OSError, ValueError, IndexError):
-                owner, mine, browser = None, 0, 0
-            if mine and mine != os.getpid() and _alive(mine):
+    folders = []
+    for root in _roots():
+        with contextlib.suppress(OSError):
+            folders += list(root.glob(PREFIX + "*"))
+    for folder in folders:
+        try:
+            if not folder.is_dir() or time.time() - folder.stat().st_mtime < older:
                 continue
-            if browser and _alive(browser) and not osdep.WINDOWS:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    line = subprocess.run(["ps", "-o", "command=", "-p", str(browser)], capture_output=True,
-                                          text=True, timeout=5, errors="replace").stdout
-                    if f"--user-data-dir={folder}" in line:
-                        osdep.kill_tree(browser, True)
-            osdep.rmtree(folder, ignore_errors=True)
-            removed += not folder.exists()
+            owner = (folder / "askdb-owner").read_text("ascii").split()
+            mine, browser = int(owner[0]), int(owner[1]) if len(owner) > 1 else 0
+        except (OSError, ValueError, IndexError):
+            owner, mine, browser = None, 0, 0
+        if mine and mine != os.getpid() and _alive(mine):
+            continue
+        if browser and _alive(browser) and not osdep.WINDOWS:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                line = subprocess.run(["ps", "-o", "command=", "-p", str(browser)], capture_output=True,
+                                      text=True, timeout=5, errors="replace").stdout
+                if f"--user-data-dir={folder}" in line:
+                    osdep.kill_tree(browser, True)
+        osdep.rmtree(folder, ignore_errors=True)
+        removed += not folder.exists()
     return removed
 
 
@@ -535,9 +665,11 @@ def _end_all() -> None:
 class Run:
     """One browser process and its profile folder."""
 
-    def __init__(self, browser: Browser, flags: list[str], transport: str, url: str | None = None):
+    def __init__(self, browser: Browser, flags: list[str], transport: str, url: str | None = None,
+                 root: Path | None = None):
         self.browser, self.transport = browser, transport
-        self.profile = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.started = time.monotonic()
+        self.profile = Path(tempfile.mkdtemp(prefix=PREFIX, dir=str(root) if root else None))
         self.proc = self.job = None
         self.ours: tuple[int, int] | None = None
         args = [browser.path, f"--user-data-dir={self.profile}", *flags]
@@ -575,7 +707,10 @@ class Run:
                 self.proc = subprocess.Popen(args, **options)
         except OSError as exc:
             self.close()
-            raise RenderError(f"브라우저를 시작하지 못했습니다: {browser.name} ({type(exc).__name__})") from None
+            code = getattr(exc, "winerror", None)
+            known = {1260: "그룹 정책이 이 프로그램을 막음", 5: "접근 거부", 2: "파일 없음", 193: "실행 파일이 아님"}
+            what = f"{known.get(code, type(exc).__name__)}, {code}" if code else type(exc).__name__
+            raise RenderError(f"브라우저를 시작하지 못했습니다: {browser.name} ({what})") from None
         finally:
             if err is not None:
                 err.close()
@@ -584,6 +719,7 @@ class Run:
             (self.profile / "askdb-owner").write_text(f"{os.getpid()} {self.proc.pid}", "ascii", newline="\n")
         with _LIVE_LOCK:
             _LIVE[id(self)] = self
+            _STATS["peak"] = max(_STATS["peak"], len(_LIVE))
 
     def why(self) -> str:
         """Why the browser could not be driven, as far as it can be told: that it ended at once (with its
@@ -636,10 +772,225 @@ class Run:
             _LIVE.pop(id(self), None)
 
 
+# --- the pool of warm browsers -----------------------------------------------------------------
+
+def _free_mb() -> float | None:
+    """Free (available) memory of the machine in MB, None when it cannot be told. Looked at every few seconds."""
+    now = time.monotonic()
+    if _MEM and now - _MEM[0] < 3.0:
+        return _MEM[1]
+    value = None
+    with contextlib.suppress(Exception):
+        if osdep.WINDOWS:
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                           [(n, ctypes.c_ulonglong) for n in ("total", "avail", "ptotal", "pavail", "vtotal", "vavail", "ext")]
+
+            status = Status()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                value = status.avail / 1048576
+        elif hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names:
+            value = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1048576
+        elif osdep.macos():
+            out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3, errors="replace").stdout
+            size = int(re.search(r"page size of (\d+)", out)[1])
+            pages = sum(int(m[1]) for m in re.finditer(r"Pages (?:free|inactive|speculative):\s+(\d+)", out))
+            value = pages * size / 1048576
+    _MEM[:] = [now, value]
+    return value
+
+
+def _low_memory() -> bool:
+    free = _free_mb()
+    return free is not None and free < MIN_FREE_MB
+
+
+def _cap() -> int:
+    """Browsers at most at once: POOL (env ASKDB_RENDER_POOL, 1..4), one when the memory is low."""
+    size = POOL
+    with contextlib.suppress(ValueError):
+        if os.environ.get(POOL_ENV, "").strip():
+            size = int(os.environ[POOL_ENV])
+    size = min(max(int(size), 1), 4)
+    return 1 if _low_memory() else size
+
+
+def _drain(channel: Channel) -> bool:
+    """Drop what the browser said to a finished page. False when the connection itself is gone."""
+    clean = True
+    while True:
+        try:
+            message = channel.inbox.get_nowait()
+        except queue.Empty:
+            return clean
+        if isinstance(message, Exception):
+            clean = False
+
+
+class _Warm:
+    """A browser that has drawn a page and waits for the next one with the same launch configuration."""
+
+    def __init__(self, run: Run, channel: Channel, key: tuple):
+        self.run, self.channel, self.key = run, channel, key
+        self.born = self.idle_since = time.monotonic()
+        self.pages = 0
+
+    def dead(self) -> bool:
+        return self.run.proc is None or self.run.proc.poll() is not None
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.channel.close()
+        with contextlib.suppress(Exception):
+            self.run.close()
+
+
+class _Pool:
+    """Places for browser processes (busy + warm idle + being ended <= the cap) and the warm idle ones. A browser draws
+    one page at a time; `acquire`/`release` are the old semaphore calls (a place for a browser that is not pooled)."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.idle: list[_Warm] = []
+        self.busy = self.dying = 0
+        self.reaper: threading.Thread | None = None
+
+    def take(self, timeout: float | None, key: tuple | None) -> tuple[bool, "_Warm | None"]:
+        """A place, and a warm browser of `key` when there is one. (False, None): no place within `timeout`."""
+        end = None if timeout is None else time.monotonic() + timeout
+        with self.cond:
+            while True:
+                if key is not None:
+                    for warm in sorted(self.idle, key=lambda w: -w.idle_since):
+                        if warm.key == key:
+                            self.idle.remove(warm)
+                            if warm.dead() or time.monotonic() - warm.born >= MAX_AGE:
+                                self.busy += 1  # its place becomes ours; a fresh browser takes it
+                                self._close_unlocked(warm)
+                                return True, None
+                            self.busy += 1
+                            _STATS["reuses"] += 1
+                            return True, warm
+                if self.busy + len(self.idle) + self.dying < _cap():
+                    self.busy += 1
+                    return True, None
+                if self.idle:  # the place of the browser that has waited longest goes to a page of another kind
+                    victim = min(self.idle, key=lambda w: w.idle_since)
+                    self.idle.remove(victim)
+                    self.busy += 1
+                    _STATS["reaped"] += 1
+                    self._close_unlocked(victim)
+                    return True, None
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    return False, None
+                self.cond.wait(left)
+
+    def _close_unlocked(self, warm: _Warm) -> None:
+        self.cond.release()
+        try:
+            warm.close()
+        finally:
+            self.cond.acquire()
+
+    def give(self, warm: "_Warm | None" = None) -> None:
+        """Give the place back; `warm`, a browser that may serve the next page, waits (when it still may)."""
+        if warm is not None:
+            warm.pages += 1
+            if (warm.pages >= MAX_PAGES or time.monotonic() - warm.born >= MAX_AGE or warm.dead()
+                    or _low_memory() or IDLE <= 0):
+                warm.close()  # its process ends before its place is free: never more than the cap
+                warm = None
+        with self.cond:
+            self.busy -= 1
+            if warm is not None:
+                warm.idle_since = time.monotonic()
+                self.idle.append(warm)
+                self._start_reaper()
+            self.cond.notify_all()
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        return self.take(timeout, None)[0]
+
+    def release(self) -> None:
+        self.give(None)
+
+    def _start_reaper(self) -> None:
+        if self.reaper is None or not self.reaper.is_alive():
+            self.reaper = threading.Thread(target=self._reap, name="askdb-render-reaper", daemon=True)
+            self.reaper.start()
+
+    def _reap(self) -> None:
+        with self.cond:
+            while True:
+                now = time.monotonic()
+                gone = [w for w in self.idle if now - w.idle_since >= IDLE or now - w.born >= MAX_AGE or w.dead()]
+                if gone:
+                    for warm in gone:
+                        self.idle.remove(warm)
+                    self.dying += len(gone)
+                    _STATS["reaped"] += len(gone)
+                    self.cond.release()
+                    try:
+                        for warm in gone:
+                            warm.close()
+                    finally:
+                        self.cond.acquire()
+                        self.dying -= len(gone)
+                        self.cond.notify_all()
+                    continue
+                if not self.idle:
+                    self.reaper = None
+                    return
+                self.cond.wait(max(min(min(w.idle_since + IDLE, w.born + MAX_AGE) for w in self.idle) - now, 0.05))
+
+    def close_idle(self) -> int:
+        with self.cond:
+            gone, self.idle = self.idle, []
+            self.dying += len(gone)
+            _STATS["reaped"] += len(gone)
+        for warm in gone:
+            warm.close()
+        with self.cond:
+            self.dying -= len(gone)
+            self.cond.notify_all()
+        return len(gone)
+
+
+_GATE = _Pool()
+
+
+def close_idle() -> int:
+    """End every warm browser that waits for a page now. Returns how many."""
+    return _GATE.close_idle()
+
+
+def stats() -> dict:
+    """Counts for the profiler: launches (browsers started for pages), reuses (pages drawn by a warm one), reaped (warm
+    ones ended while idle or to give their place), warm (waiting now), alive (browser processes of this askdb now)."""
+    with _GATE.cond:
+        warm = len(_GATE.idle)
+    with _LIVE_LOCK:
+        alive = len(_LIVE)
+    return {**_STATS, "warm": warm, "alive": alive}
+
+
+def reset_failures() -> None:
+    _RECENT.clear()
+
+
 # --- the protocol -----------------------------------------------------------------------------
 
 class Gone(Exception):
-    """The browser closed the connection or sent something that is not the protocol."""
+    """The browser closed the connection or sent something that is not the protocol. `detail`: what was seen
+    (e.g. the status line of a refused handshake), for the message to the person."""
+
+    def __init__(self, what: str = "", detail: str = ""):
+        super().__init__(what)
+        self.detail = detail
 
 
 class Channel:
@@ -708,21 +1059,29 @@ class PipeChannel(Channel):
 class SocketChannel(Channel):
     """A minimal WebSocket client for the browser's loopback DevTools port (Windows)."""
 
-    def __init__(self, port: int, path: str, deadline: float):
+    def __init__(self, port: int, path: str, deadline: float, origin: str | None = None):
         super().__init__()
+        # The literal address, never a name and never a proxy: nothing of the environment (HTTP_PROXY, a PAC
+        # file, a hosts entry for localhost) is in the way. No Origin header unless a variant needs it: Chromium
+        # refuses a WebSocket only when one is sent that --remote-allow-origins does not list.
         self.sock = socket.create_connection(("127.0.0.1", port), max(deadline - time.monotonic(), 0.5))
         key = base64.b64encode(secrets.token_bytes(16)).decode()
+        extra = f"Origin: {origin}\r\n" if origin else ""
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
-                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n{extra}"
                            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
             chunk = self.sock.recv(4096)
             if not chunk or len(head) > 65536:
-                raise Gone("handshake")
+                raise Gone("handshake", "답 없이 끊김" if not head else _status(head))
             head += chunk
         if not head.startswith(b"HTTP/1.1 101"):
-            raise Gone("handshake")
+            with contextlib.suppress(OSError):  # the reason Chromium gives is in the body that follows
+                self.sock.settimeout(0.5)
+                head += self.sock.recv(2048)
+            self.sock.close()
+            raise Gone("handshake", _status(head))
         self.rest = head.split(b"\r\n\r\n", 1)[1]
         self.sock.settimeout(None)
         self.wlock = threading.Lock()
@@ -789,6 +1148,15 @@ class SocketChannel(Channel):
             self.sock.close()
 
 
+def _status(head: bytes) -> str:
+    """The status line of a refused handshake and the first line of its body, printable and short."""
+    text = head.decode("latin-1", "replace")
+    status = text.split("\r\n", 1)[0]
+    body = text.split("\r\n\r\n", 1)[1].strip().split("\n", 1)[0] if "\r\n\r\n" in text else ""
+    out = status + (f" ({body})" if body else "")
+    return "".join(c for c in out if c.isprintable())[:240]
+
+
 @dataclass
 class Rendered:
     html: str
@@ -797,6 +1165,7 @@ class Rendered:
     cut: bool = False
     blocked: list[str] = field(default_factory=list)  # hosts the page tried and was not allowed
     requests: int = 0  # requests the page sent (allowed ones): they count in the live budget
+    launch_ms: int = 0  # milliseconds spent starting the browser for this page (0: a warm one was reused)
 
 
 class Session:
@@ -807,6 +1176,7 @@ class Session:
         self.replies: dict[int, dict] = {}
         self.page: str | None = None  # session id
         self.target: str | None = None
+        self.context: str | None = None  # the browser context of this page
         self.inflight: dict[str, str] = {}
         self.loaded = False
         self.requests = self.bytes = 0
@@ -956,11 +1326,25 @@ class Session:
 
     # -- the load
 
+    def finish(self) -> bool:
+        """After a page on a browser that goes on to serve another: close its target and dispose its context (cookies,
+        storage and cache of the page go with it), then drop what is still on the way. False: not clean, end the browser."""
+        self.deadline = min(self.deadline, time.monotonic() + 3.0)
+        try:
+            if self.target:
+                self.call("Target.closeTarget", {"targetId": self.target})
+            if self.context:
+                self.call("Target.disposeBrowserContext", {"browserContextId": self.context})
+        except (Gone, TimeoutError, OSError, RenderError):
+            return False
+        return _drain(self.ch)
+
     def open(self, url: str, wait_ms: int) -> Rendered:
         version = self.call("Browser.getVersion")
         ua = self.ua or re.sub(r"HeadlessChrome", "Chrome", str(version.get("userAgent") or "")) \
             + f" askdb/{__version__}"
         context = self.call("Target.createBrowserContext", {"disposeOnDetach": True}).get("browserContextId")
+        self.context = context
         with contextlib.suppress(RenderError):
             self.call("Browser.setDownloadBehavior", {"behavior": "deny", "browserContextId": context})
         self.call("Target.setDiscoverTargets", {"discover": True})
@@ -1021,7 +1405,10 @@ def flags(plan_: Plan, wait_ms: int | None = None) -> list[str]:
            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
            f"--disable-features={FLAG_FEATURES}", "--js-flags=--max-old-space-size=512",
            "--window-size=1280,2000", "--lang=ko-KR", "--disable-dev-shm-usage",
-           f"--host-resolver-rules={', '.join(plan_.rules)}"]
+           f"--host-resolver-rules={', '.join(plan_.rules)}",
+           # What the browser says about itself goes to stderr, which is a file of the profile (`Run.log`):
+           # on Windows nothing is written anywhere without this, and a browser that ends at once says why there.
+           "--enable-logging=stderr"]
     if plan_.proxy:
         out.append(f"--proxy-server=http://{plan_.proxy.shown}")
     else:
@@ -1031,17 +1418,23 @@ def flags(plan_: Plan, wait_ms: int | None = None) -> list[str]:
     return out
 
 
-def _session_channel(run: Run, deadline: float) -> Channel:
+def _session_channel(run: Run, deadline: float, attempt: "Attempt | None" = None, origin: str | None = None,
+                     wait: float | None = None) -> Channel:
+    """The connection to a started browser: its pipe, or (Windows) the loopback port it writes to the
+    DevToolsActivePort file of its profile once it listens. Waits `wait` seconds from the start at most."""
     if run.transport == "pipe":
         return PipeChannel(*run.ours)
     file = run.profile / "DevToolsActivePort"
-    while time.monotonic() < min(deadline, time.monotonic() + START_TIME):
+    until = min(deadline, run.started + (start_seconds() if wait is None else wait))  # once: not re-computed
+    while time.monotonic() < until:
         if run.proc.poll() is not None:
             raise Gone("exited")
         with contextlib.suppress(OSError, ValueError, IndexError):
             lines = file.read_text("ascii").split("\n")
             if lines[0].strip().isdigit() and lines[1].startswith("/devtools/"):
-                return SocketChannel(int(lines[0]), lines[1].strip(), deadline)
+                if attempt is not None:
+                    attempt.port_after = time.monotonic() - run.started
+                return SocketChannel(int(lines[0]), lines[1].strip(), deadline, origin)
         time.sleep(0.05)
     raise Gone("no port")
 
@@ -1053,88 +1446,500 @@ def _transport() -> str:
     return "port" if osdep.WINDOWS else "pipe"
 
 
+# --- why a start failed, and what the person or IT can do ---------------------------------------
+
+EXIT_CODES = {
+    0: "종료 코드 0(정상 종료): 새 프로필로 따로 뜨지 않고 이미 열린 브라우저에 넘겨졌거나 정책이 실행을 멈춤",
+    0xC0000022: "종료 코드 0xC0000022(접근 거부): 보안 프로그램이나 실행 제한(AppLocker·WDAC)이 막음",
+    0x40010004: "종료 코드 0x40010004: 다른 프로그램이 강제로 끝냄(보안 프로그램일 수 있음)",
+    0xC0000409: "종료 코드 0xC0000409: 강제 중단",
+    0xC0000005: "종료 코드 0xC0000005: 브라우저 오류로 중단",
+    0xC0000135: "종료 코드 0xC0000135: 필요한 파일(DLL)이 없음",
+    0xC000013A: "종료 코드 0xC000013A: 종료 요청으로 끝남",
+}
+STOPPED = {0xC0000022, 0x40010004}  # refused or ended by another program
+
+
+def exit_text(code: int) -> str:
+    unsigned = code & 0xFFFFFFFF
+    if unsigned in EXIT_CODES:
+        return EXIT_CODES[unsigned]
+    if code < 0 and not osdep.WINDOWS:
+        return f"신호 {-code}로 끝남"
+    return f"종료 코드 {code}" + (f" (0x{unsigned:08X})" if unsigned > 255 else "")
+
+
+_NOT_HOSTS = r"(?:cc|h|cpp|mm|log|txt|exe|dll|json|js|html?|py|pak|dat|ini|lnk|so|dylib|plist|app)"
+
+
+def scrub(text: str) -> str:
+    """Text that may leave this PC (the report the person pastes): no user name, no home or other folder paths,
+    no addresses, host names or mail addresses (company sites included); 127.0.0.1 stays."""
+    out = str(text)
+    folders = {str(Path.home()), os.environ.get("USERPROFILE", ""), os.environ.get("LOCALAPPDATA", ""),
+               tempfile.gettempdir()}
+    for value in sorted(filter(lambda v: len(v) > 3, folders), key=len, reverse=True):
+        out = re.sub(re.escape(value), "<폴더>", out, flags=re.I)
+    out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<메일>", out)
+    out = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>()]+", "<주소>", out)
+    out = re.sub(r"\\\\[^\s\"'<>|]+", "<경로>", out)
+    out = re.sub(r"\b[A-Za-z]:[\\/][^\s\"'<>|]*", "<경로>", out)
+    out = re.sub(r"(?<![\w.<>])/(?:Users|home|private|var|tmp|Volumes|opt|etc|mnt|root|Applications)/[^\s\"'<>]*",
+                 "<경로>", out)
+    out = re.sub(r"\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b", "<IP>", out)
+    out = re.sub(rf"\b(?:[a-z0-9-]+\.)+(?!{_NOT_HOSTS}\b)[a-z]{{2,24}}\b", "<호스트>", out, flags=re.I)
+    names = {os.environ.get("USERNAME", ""), os.environ.get("USER", ""), Path.home().name}
+    with contextlib.suppress(Exception):
+        import getpass
+
+        names.add(getpass.getuser())
+    for name in sorted(filter(lambda n: len(n) >= 3, names), key=len, reverse=True):
+        out = re.sub(rf"(?<![\w]){re.escape(name)}(?![\w])", "<사용자>", out, flags=re.I)
+    return out
+
+
+def said_lines(run: Run, most: int = 3) -> list[str]:
+    """What the browser wrote that says most about a failure: its FATAL and ERROR lines (else its last lines),
+    without Chromium's [pid:tid:time:LEVEL:file(line)] prefix, scrubbed and short."""
+    lines: list[str] = []
+    for log in (run.log, run.profile / "chrome_debug.log"):
+        with contextlib.suppress(OSError):
+            with open(log, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(handle.tell() - 16384, 0))
+                lines += [x.strip() for x in handle.read().decode("utf-8", "replace").splitlines() if x.strip()]
+    loud = [x for x in lines if re.search(r":(FATAL|ERROR):", x) or x[:12].lstrip("[").startswith(("FATAL", "ERROR"))]
+    out: list[str] = []
+    for line in (loud or lines)[-most * 3:][::-1]:
+        line = scrub(re.sub(r"^\[[^\]]{0,120}\]\s*", "", line))
+        line = "".join(c for c in line if c.isprintable())[:160]
+        if line and line not in out:
+            out.append(line)
+        if len(out) >= most:
+            break
+    return out[::-1]
+
+
+# Windows policies of the browser that bear on rendered mode. Read only: askdb never changes or gets around
+# one. Machine policies come before the user's, as the browser applies them.
+POLICY_KEYS = {"edge": r"SOFTWARE\Policies\Microsoft\Edge", "chrome": r"SOFTWARE\Policies\Google\Chrome",
+               "chromium": r"SOFTWARE\Policies\Chromium"}
+POLICY_NAMES = ("RemoteDebuggingAllowed", "DeveloperToolsAvailability", "HeadlessModeEnabled", "HeadlessMode",
+                "UserDataDir", "BrowserSignin", "URLBlocklist", "URLAllowlist", "ProxyMode", "ProxyServer",
+                "ProxyPacUrl", "ProxySettings")
+PRESENCE = {"UserDataDir", "URLBlocklist", "URLAllowlist", "ProxyServer", "ProxyPacUrl", "ProxySettings"}  # paths, hosts
+POLICY_WHAT = {"RemoteDebuggingAllowed": "원격 디버깅(이 PC 안 127.0.0.1 연결만 씀)",
+               "HeadlessMode": "화면 없는 실행(headless)", "HeadlessModeEnabled": "화면 없는 실행(headless)",
+               "DeveloperToolsAvailability": "개발자 도구(원격 디버깅 포함)",
+               "UserDataDir": "임시 프로필 폴더로 따로 실행", "BrowserSignin": "로그인 없이 실행"}
+POLICY_READER = None  # tests: a function (hive, key, name) -> value or None
+
+
+def _registry_value(hive: str, key: str, name: str):
+    """A policy value, or "set" for a list policy (a subkey of numbered values), or None."""
+    import winreg
+
+    root = getattr(winreg, hive)
+    with contextlib.suppress(OSError):
+        with winreg.OpenKey(root, key) as handle:
+            return winreg.QueryValueEx(handle, name)[0]
+    with contextlib.suppress(OSError):
+        with winreg.OpenKey(root, key + "\\" + name):
+            return "set"
+    return None
+
+
+def policies(browser: Browser) -> dict[str, str]:
+    """{policy: value} for `browser` on this PC; only whether it is set for those whose value may name a company
+    path or host. {} off Windows."""
+    reader = POLICY_READER or (_registry_value if osdep.WINDOWS else None)
+    if reader is None:
+        return {}
+    key = POLICY_KEYS["edge" if browser.choice == "edge" else "chromium" if browser.name == "Chromium" else "chrome"]
+    out: dict[str, str] = {}
+    for hive in ("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"):
+        for name in POLICY_NAMES:
+            if name in out:
+                continue
+            try:
+                value = reader(hive, key, name)
+            except Exception:
+                value = None
+            if value is not None:
+                out[name] = "설정됨" if name in PRESENCE else str(value)[:40]
+    return out
+
+
+def blocking(found: dict) -> tuple[list[str], list[str]]:
+    """(policies that stop rendered mode, policies that may) among `found`."""
+    hard, maybe = [], []
+    if found.get("RemoteDebuggingAllowed") in ("0", "False", "false"):
+        hard.append("RemoteDebuggingAllowed")
+    if found.get("HeadlessMode") == "2":
+        hard.append("HeadlessMode")
+    if found.get("HeadlessModeEnabled") in ("0", "False", "false"):
+        hard.append("HeadlessModeEnabled")
+    if found.get("DeveloperToolsAvailability") == "2":
+        maybe.append("DeveloperToolsAvailability")
+    if "UserDataDir" in found:
+        maybe.append("UserDataDir")
+    if found.get("BrowserSignin") == "2":
+        maybe.append("BrowserSignin")
+    return hard, maybe
+
+
+def policy_sentence(name: str, label: str, sure: bool = True) -> str:
+    what = POLICY_WHAT.get(name, name)
+    head = f"이 PC의 정책({name})이 막고 있습니다" if sure else f"이 PC의 정책({name})이 막고 있을 가능성이 큽니다"
+    return (f"{head}: IT 담당자에게 {label}의 {what}을 askdb에 허용해 달라고 요청하세요. "
+            "askdb는 정책을 우회하지 않습니다.")
+
+
+VARIANTS = {"base": "기본 설정", "fresh": "새 프로필로 다시", "gpu": "--disable-gpu 없이",
+            "headless": "예전 headless 방식", "origin": "Origin 허용(--remote-allow-origins)"}
+
+
+@dataclass
+class Attempt:
+    """One start of the browser and what was seen of it."""
+    variant: str
+    kind: str = ""  # ok, start, exited, no port, handshake, refused, closed, timeout, protocol
+    code: int | None = None
+    port_after: float | None = None  # seconds until the DevToolsActivePort file was there
+    handshake: str = ""
+    error: str = ""
+    waited: float = 0.0
+    said: list = field(default_factory=list)
+    path: str = ""  # path_trouble of the profile folder
+
+    @property
+    def title(self) -> str:
+        return VARIANTS.get(self.variant, self.variant)
+
+    def reason(self) -> str:
+        port = f"DevTools 주소 파일은 {self.port_after:.1f}초 만에 생겼지만 " if self.port_after is not None else ""
+        text = {
+            "ok": "됨",
+            "start": f"실행하지 못함: {self.error}",
+            "exited": f"브라우저가 {self.waited:.1f}초 만에 끝남, {exit_text(self.code or 0)}",
+            "no port": f"브라우저는 실행 중이지만 {self.waited:.0f}초 동안 DevTools 주소 파일(DevToolsActivePort)이 생기지 않음",
+            "handshake": f"{port}연결이 거절됨: {self.handshake or '이유 없음'}",
+            "refused": f"{port}127.0.0.1 연결 실패: {self.error}",
+            "closed": f"{port}연결 직후 끊김",
+            "timeout": f"{port}{self.waited:.0f}초 동안 답이 없음",
+            "protocol": f"{port}알 수 없는 답: {self.error}",
+        }.get(self.kind, self.kind or "알 수 없음")
+        if self.path:
+            text += f", 프로필 {self.path}"
+        if self.said and self.kind != "ok":
+            text += " · 브라우저 메시지: " + " / ".join(self.said[:2])
+        return text
+
+
+def _socket_error(exc: OSError) -> str:
+    code = getattr(exc, "winerror", None) or exc.errno
+    known = {10013: "보안 프로그램이나 방화벽이 이 PC 안 연결을 막음", 10061: "연결 거부", 10060: "시간 초과",
+             61: "연결 거부", 111: "연결 거부", 13: "권한 없음"}
+    return f"{known.get(code, type(exc).__name__)}" + (f"({code})" if code else "")
+
+
+def _note(attempt: Attempt, exc: BaseException, run: Run) -> None:
+    """Fill `attempt` from a failed start, before `run.close` removes the profile with the browser's log."""
+    attempt.waited = time.monotonic() - run.started
+    code = None
+    if run.proc is not None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            code = run.proc.wait(0.3)  # its pipe may close a moment before it can be seen to have ended
+    attempt.code = code
+    if isinstance(exc, Gone) and str(exc) == "handshake":
+        attempt.kind, attempt.handshake = "handshake", scrub(exc.detail)
+    elif code is not None:
+        attempt.kind = "exited"
+    elif isinstance(exc, Gone):
+        attempt.kind = {"no port": "no port", "protocol": "protocol"}.get(str(exc), "closed")
+    elif isinstance(exc, TimeoutError):
+        attempt.kind = "timeout"
+    elif isinstance(exc, OSError):
+        attempt.kind, attempt.error = "refused", _socket_error(exc)
+    else:
+        attempt.kind, attempt.error = "protocol", scrub(str(exc))[:160]
+    attempt.said = said_lines(run)
+    attempt.path = path_trouble(str(run.profile))
+
+
+def _variant_flags(variant: str, base: list[str]) -> list[str]:
+    out = list(base)
+    if variant == "gpu":
+        out = [f for f in out if f != "--disable-gpu"]
+    elif variant == "headless":
+        out = ["--headless=old" if f == "--headless=new" else f for f in out]
+    elif variant == "origin":
+        out.append(f"--remote-allow-origins={ORIGIN}")
+    return out
+
+
+def _follow(attempt: Attempt, browser: Browser, hard) -> list[str]:
+    """The variants worth trying after `attempt` failed: none against a policy (nothing gets around one), none
+    when Windows refused to run the browser at all or a firewall refused the loopback connection."""
+    if hard or attempt.kind in ("start", "refused"):
+        return []
+    if attempt.kind == "exited":
+        # each ends at once: cheap to try. Old headless only where the browser still has it (before 132).
+        return ["fresh", "gpu"] + (["headless"] if 0 < browser.major < 132 else [])
+    if attempt.kind == "handshake":
+        return ["origin"] if " 403" in attempt.handshake[:16] else []
+    return ["fresh"]  # no port, timeout, closed: once more with a new profile (and leftovers of ours ended)
+
+
+def _try(browser: Browser, the_plan: Plan, transport: str, variant: str, deadline: float, wait: float,
+         session_class=None) -> tuple[Attempt, Run | None, Channel | None, "Session | None"]:
+    """Start the browser once with `variant` and ask it its version. On success the run, channel and session are
+    the caller's to close; on failure everything is closed and the attempt says why."""
+    attempt = Attempt(variant)
+    root = None
+    if variant == "fresh":
+        _kill_leftovers()
+        root = _short_root() if path_trouble(tempfile.gettempdir()) else None
+    try:
+        run = Run(browser, _variant_flags(variant, flags(the_plan)), transport, root=root)
+    except RenderError as exc:
+        attempt.kind, attempt.error = "start", scrub(str(exc).split(": ", 1)[-1])
+        return attempt, None, None, None
+    channel = None
+    try:
+        channel = _session_channel(run, deadline, attempt, ORIGIN if variant == "origin" else None, wait)
+        session = (session_class or Session)(channel, the_plan, min(deadline, max(run.started + wait,
+                                                                                    time.monotonic() + 5)), "")
+        session.call("Browser.getVersion")
+    except (Gone, TimeoutError, OSError, RenderError) as exc:
+        _note(attempt, exc, run)
+        if channel:
+            channel.close()
+        run.close()
+        return attempt, None, None, None
+    attempt.kind, attempt.waited = "ok", time.monotonic() - run.started
+    return attempt, run, channel, session
+
+
+_GOOD: dict[str, str] = {}  # browser path -> the variant that started last
+_RECENT: dict[tuple, tuple[float, str]] = {}  # (browser path, start wait) -> (when, message) of a failed start
+
+
+def _start(browser: Browser, the_plan: Plan, transport: str, until: float, attempts: list, hard=()):
+    """(run, channel, session) of the first variant that answers, or None; every try is added to `attempts`."""
+    order, tried = [_GOOD.get(browser.path, "base")], set()
+    wait = start_seconds()
+    while order:
+        variant = order.pop(0)
+        if variant in tried:
+            continue
+        tried.add(variant)
+        left = until - time.monotonic()
+        if left < 1.0:
+            break
+        attempt, run, channel, session = _try(browser, the_plan, transport, variant, until, min(wait, left))
+        attempts.append(attempt)
+        if session is not None:
+            _GOOD[browser.path] = variant
+            return run, channel, session
+        order += [v for v in _follow(attempt, browser, hard) if v not in tried]
+    return None
+
+
+def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) -> str:
+    """The most likely cause in plain words, and what the person or IT can do."""
+    hard, maybe = blocking(found)
+    if hard:
+        return policy_sentence(hard[0], browser.label)
+    kinds = {a.kind for a in attempts}
+    codes = {a.code & 0xFFFFFFFF for a in attempts if a.kind == "exited" and a.code is not None}
+    exe = Path(browser.path.replace("\\", "/")).name or browser.name
+    if "start" in kinds:
+        out = (f"Windows가 브라우저 실행 자체를 막았습니다(실행 제한 정책이나 보안 프로그램). IT 담당자에게 askdb가 {exe}를 "
+               "실행하도록 허용해 달라고 요청하세요.")
+    elif kinds == {"exited"} and codes & STOPPED:
+        out = ("보안 프로그램(백신·EDR)이나 실행 제한이 원격 디버깅으로 시작한 브라우저를 끝낸 것으로 보입니다. IT 담당자에게 "
+               f"askdb가 {exe}를 화면 없이, 이 PC 안 연결(127.0.0.1)로만 제어하도록 허용해 달라고 요청하세요.")
+    elif kinds == {"exited"} and "UserDataDir" in maybe:
+        out = policy_sentence("UserDataDir", browser.label, sure=False)
+    elif kinds == {"exited"} and 0 in codes:
+        out = (f"브라우저가 임시 프로필로 따로 뜨지 않고 바로 끝났습니다. 열린 {browser.name} 창을 모두 닫고 다시 해 보세요. "
+               "그래도 같으면 정책이나 보안 프로그램이 막는 것이니 진단 보고서를 IT 담당자에게 보여 주세요.")
+    elif kinds == {"exited"}:
+        out = "브라우저가 시작하자마자 끝났습니다. 브라우저 메시지와 진단 보고서를 IT 담당자에게 보여 주세요."
+    elif "refused" in kinds:
+        out = ("보안 프로그램이나 방화벽이 이 PC 안 연결(127.0.0.1)을 막고 있습니다. IT 담당자에게 askdb의 127.0.0.1 연결을 "
+               "허용해 달라고 요청하세요.")
+    elif "handshake" in kinds:
+        out = "브라우저가 DevTools 연결을 거절했습니다. 보안 프로그램이 이 PC 안 연결을 가로채는지 IT 담당자에게 확인해 주세요."
+    elif "no port" in kinds and "DeveloperToolsAvailability" in maybe:
+        out = policy_sentence("DeveloperToolsAvailability", browser.label, sure=False)
+    elif "no port" in kinds:
+        out = ("브라우저는 떴지만 DevTools 연결 주소를 만들지 않았습니다. 느린 PC라면 설정 › 실시간 웹에서 '브라우저 시작을 "
+               "기다리는 시간'을 늘려 보세요. 그래도 같으면 정책(RemoteDebuggingAllowed)이나 보안 프로그램이 원격 디버깅을 "
+               "막는 것일 가능성이 큽니다.")
+    else:
+        out = ("브라우저와 연결은 됐지만 제대로 답하지 않았습니다. '브라우저 시작을 기다리는 시간'을 늘려 보고, 그래도 같으면 "
+               "진단 보고서를 IT 담당자에게 보여 주세요.")
+    others = [b.label for b in installed() if b.name != browser.name and b.choice] if offer else []
+    if others:
+        out += f" 이 PC에는 {others[0]}도 있습니다: 진단에서 그 브라우저로 바꿔 볼 수 있습니다."
+    return out
+
+
+def explain(browser: Browser, attempts: list, found: dict) -> str:
+    """The message of a page that was not drawn because the browser could not be driven: what failed (every
+    try), the most likely cause, what to do, and where the diagnosis is."""
+    tried = " · ".join(f"{a.title}: {a.reason()}" for a in attempts) or "시작할 시간이 없었음"
+    return (f"{browser.label} 브라우저를 화면 없이 열어 제어하지 못해 이 페이지를 읽지 않았습니다(요청마다 확인할 수 없는 "
+            f"방식으로는 읽지 않습니다). 시도: {tried}. {_cause(browser, attempts, found)} 자세히: {DIAGNOSE_HINT}")
+
+
+def _check_path() -> Path | None:
+    with contextlib.suppress(Exception):
+        from . import backends
+
+        return backends.settings_path().parent / "browser-check.json"
+    return None
+
+
+def last_check() -> dict | None:
+    """The stored last browser check (and `last_failure`, the last page that could not be drawn), or None."""
+    path = _check_path()
+    try:
+        data = json.loads(path.read_text("utf-8")) if path else None
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data else None
+
+
+def _store(changes: dict) -> None:
+    path = _check_path()
+    if path is None:
+        return
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        data = {**(last_check() or {}), **changes}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8", newline="\n")
+        osdep.replace(temp, path)
+
+
 def render(url: str, network: str, hosts=(), wait_ms: int = WAIT_DEFAULT, *, fragment: str = "",
            browser: Browser | None = None, progress=None, seconds: float | None = None) -> Rendered:
     """Draw `url` (+ `fragment`, e.g. "#!/docs") in the PC's browser and return its DOM.
-    `url` must already be a normalised address that the crawler fetched and accepted. `seconds`: a shorter
-    limit than PAGE_TIME (what is left of a live question's time); the process tree is killed at the limit."""
+    `url` must already be a normalised address that the crawler fetched and accepted. The browser may take the
+    start wait (twice, with one retry) to answer and the page PAGE_TIME after that; `seconds`: a shorter limit for
+    the whole (what is left of a live question's time). The process tree is killed at the limit."""
     _sweep_once()
     browser = browser or find()
     if browser is None:
         raise RenderError(NO_BROWSER)
-    most = page_time()
-    limit = most if seconds is None else max(min(float(seconds), most), 1.0)
-    wait_ms = min(max(int(wait_ms), WAIT_MIN), WAIT_MAX, int(limit * 1000))
+    window = 2 * start_seconds()
+    limit = window + page_time() if seconds is None else max(min(float(seconds), window + page_time()), 1.0)
+    wait_ms = min(max(int(wait_ms), WAIT_MIN), WAIT_MAX, int(min(limit, page_time()) * 1000))
     deadline = time.monotonic() + limit
     the_plan = plan(url, network, hosts)
     if fragment and not re.fullmatch(r"#[!/][^\s#]{0,400}", fragment):
         fragment = ""
     target = url + fragment
-    if not _GATE.acquire(timeout=limit):
+    transport = _transport()
+    fail_key = (browser.path, start_seconds())
+    recent = _RECENT.get(fail_key)
+    if transport != "dump" and recent and time.monotonic() - recent[0] < RECENT:
+        # A crawl would otherwise wait the whole start for every page of the site.
+        raise RenderError(f"{recent[1]} (방금 같은 이유로 실패해 {RECENT / 60:g}분 동안은 다시 시작하지 않습니다)")
+    key = (browser.path, transport, tuple(flags(the_plan))) if transport != "dump" else None
+    got, warm = _GATE.take(limit, key)
+    if not got:
         raise RenderError("다른 페이지를 그리는 중이라 기다리다 시간이 지났습니다")
+    keep: list[_Warm] = []
     try:
-        transport = _transport()
         if transport != "dump":
             try:
-                return _cdp(browser, the_plan, target, wait_ms, deadline, transport)
+                return _cdp(browser, the_plan, target, wait_ms, deadline, transport, key, warm, keep)
             except _Fallback as exc:
                 # Without the protocol nothing checks each request (methods included): reading only could not be
                 # kept. `--dump-dom` is used only when ASKDB_RENDER_TRANSPORT=dump asks for it.
-                why = f" - {exc}" if str(exc) else ""
-                raise RenderError(f"{browser.label} 을 DevTools 로 제어하지 못했습니다(요청마다 확인할 수 없는 "
-                                  f"방식으로는 읽지 않습니다){why}") from None
+                message = explain(browser, exc.attempts, exc.found)
+                _RECENT[fail_key] = (time.monotonic(), message)
+                _store({"last_failure": {"at": dt.datetime.now().isoformat(timespec="seconds"),
+                                         "message": scrub(message)}})
+                raise RenderError(message) from None
         if the_plan.proxy:
             raise RenderError("프록시를 쓰는 사이트는 DevTools 연결로만 그립니다")
         return _dump(browser, the_plan, target, wait_ms, deadline)
     finally:
-        _GATE.release()
+        _GATE.give(keep[0] if keep else None)
 
 
 class _Fallback(Exception):
-    """The browser could not be driven over the protocol; the text says why (for the person and the log)."""
+    """The browser could not be driven over the protocol: every try, and the policies found."""
+
+    def __init__(self, attempts: list, found: dict):
+        super().__init__("")
+        self.attempts, self.found = attempts, found
 
 
 def _failure(exc: BaseException, run: Run) -> str:
-    seen = {"exited": "", "no port": f"DevTools 주소가 {START_TIME:g}초 안에 나오지 않음",
-            "handshake": "DevTools 연결이 거절됨", "closed": "DevTools 연결이 끊김", "write": "DevTools 연결이 끊김",
-            "protocol": "DevTools 가 알 수 없는 답을 보냄"}
-    if isinstance(exc, Gone):
-        first = seen.get(str(exc), str(exc))
-    elif isinstance(exc, TimeoutError):
-        first = f"DevTools 가 {START_TIME:g}초 안에 답하지 않음"
-    elif isinstance(exc, OSError):
-        first = f"DevTools 연결 실패({type(exc).__name__})"
-    else:
-        first = str(exc)
-    return ", ".join(x for x in (first, run.why()) if x)
+    """One line for a single failed start (appshot): what was seen and what the browser said."""
+    attempt = Attempt("base")
+    _note(attempt, exc, run)
+    return attempt.reason()
 
 
-def _cdp(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: float, transport: str) -> Rendered:
-    run = Run(browser, flags(the_plan), transport)
-    channel = None
-    try:
+def _cdp(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: float, transport: str,
+         key: tuple | None = None, warm: "_Warm | None" = None, keep: list | None = None) -> Rendered:
+    """Draw one page in a fresh browser context of a browser that is started for it, or of the warm one `warm` (same
+    launch configuration). A browser that drew its page cleanly is put in `keep` and is not ended."""
+    begun = time.monotonic()
+    run = channel = None
+    session = None
+    if warm is not None:  # a warm one that does not answer is ended; a fresh one takes its place
         try:
-            channel = _session_channel(run, deadline)
-            session = Session(channel, the_plan, deadline, "")
+            if not _drain(warm.channel):
+                raise Gone("closed")
+            session = Session(warm.channel, the_plan, deadline, "")
             session.deadline = min(deadline, time.monotonic() + START_TIME)
             session.call("Browser.getVersion")
-        except (Gone, TimeoutError, OSError, RenderError) as exc:
-            raise _Fallback(_failure(exc, run)) from None
-        session.deadline = deadline
+            run, channel = warm.run, warm.channel
+        except (Gone, TimeoutError, OSError, RenderError):
+            warm.close()
+            warm = session = None
+    launch_ms = 0
+    kept = False
+    try:
+        if warm is None:
+            attempts: list[Attempt] = []
+            found = policies(browser)
+            hard, _ = blocking(found)
+            started = _start(browser, the_plan, transport, min(deadline, time.monotonic() + 2 * start_seconds()), attempts,
+                             hard)
+            if started is None:
+                raise _Fallback(attempts, found)
+            run, channel, session = started
+            _STATS["launches"] += 1
+            launch_ms = int((time.monotonic() - begun) * 1000)
+            warm = _Warm(run, channel, key)
+        session.deadline = min(deadline, time.monotonic() + page_time())
         try:
             result = session.open(url, wait_ms)
         except TimeoutError:
             raise RenderError(late_page()) from None
         except Gone:
             raise RenderError(f"{browser.label} 이 도중에 끝났습니다") from None
-        with contextlib.suppress(Exception):
-            channel.send("Browser.close")
         result.browser = browser.label
+        result.launch_ms = launch_ms
+        if keep is not None and key is not None and session.finish():
+            keep.append(warm)
+            kept = True
         return result
     finally:
-        if channel:
-            channel.close()
-        run.close()
+        if not kept:
+            if channel:
+                channel.close()
+            if run:
+                run.close()
 
 
 def _dump(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: float) -> Rendered:
@@ -1172,6 +1977,256 @@ def _dump(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: fl
     if not html.strip():
         raise RenderError("브라우저가 페이지를 돌려주지 않았습니다" + (f" - {why}" if why else ""))
     return Rendered(html, url, browser.label, len(out) > MAX_HTML)
+
+
+# --- 브라우저 진단: a step-by-step self-test the person can run and paste back -----------------------
+
+CHECK_HOST = "askdb-check.test"
+CHECK_TEXT = "askdb 시험 문장"
+CHECK_PAGES = {
+    "/": ("text/html; charset=utf-8", '<!doctype html><html><head><title>askdb</title></head><body><div id="app">'
+                                      '</div><script src="/app.js"></script></body></html>'),
+    "/app.js": ("text/javascript; charset=utf-8",
+                "setTimeout(() => { document.getElementById('app').innerHTML = '<p>%s</p>'; }, 100);" % CHECK_TEXT),
+}
+DATA_PAGE = "data:text/html;charset=utf-8," + quote(
+    "<p id=a>askdb</p><script>document.getElementById('a').textContent += ' 데이터';</script>")
+CHECK_TIME = 150.0  # seconds all starts of one check may take
+_CHECKING = threading.Lock()
+
+
+class _CheckSession(Session):
+    """`Session` that also lets the data: test page through (it has no host to check)."""
+
+    def on_Fetch_requestPaused(self, params, session) -> None:
+        if str((params.get("request") or {}).get("url") or "").startswith("data:"):
+            self.fire("Fetch.continueRequest", {"requestId": params.get("requestId")}, session)
+            return
+        super().on_Fetch_requestPaused(params, session)
+
+
+def _check_server():
+    """A page of this PC drawn by its script, reached as CHECK_HOST (mapped to 127.0.0.1 for this check only)."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            ctype, body = CHECK_PAGES.get(self.path.split("?")[0], ("text/plain", "없음"))
+            data = body.encode()
+            self.send_response(200 if self.path.split("?")[0] in CHECK_PAGES else 404)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            with contextlib.suppress(OSError):
+                self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+    return server
+
+
+def _step(key: str, title: str, ok, detail: str, seconds: float = 0.0) -> dict:
+    return {"key": key, "title": title, "ok": ok, "detail": scrub(detail)[:400], "seconds": round(seconds, 1)}
+
+
+def _where(browser: Browser) -> str:
+    if os.environ.get(ENV, "").strip():
+        return f"환경 변수 {ENV}"
+    low = browser.path.lower().replace("\\", "/")
+    if "/program files" in low or low.startswith("/applications/") or low.startswith("/usr/"):
+        return "표준 위치"
+    return "사용자 폴더" if "appdata" in low or "/users/" in low or "/home/" in low else "다른 위치"
+
+
+def _page(channel: Channel, the_plan: Plan, url: str, text: str, wait_ms: int = 2000) -> tuple[bool, str, float]:
+    began = time.monotonic()
+    session = _CheckSession(channel, the_plan, time.monotonic() + 20, "")
+    try:
+        drawn = session.open(url, wait_ms)
+    except TimeoutError:
+        return False, "20초 안에 끝나지 않음", time.monotonic() - began
+    except Gone:
+        return False, "브라우저가 도중에 끝남", time.monotonic() - began
+    except RenderError as exc:
+        return False, str(exc), time.monotonic() - began
+    ok = text in drawn.html
+    detail = "스크립트가 그린 글을 읽음" if ok else "글을 읽지 못함(스크립트가 실행되지 않았거나 막힘)"
+    if drawn.blocked:
+        detail += f", 막힌 호스트 {len(drawn.blocked)}개"
+    return ok, detail, time.monotonic() - began
+
+
+def _close(run, channel) -> None:
+    with contextlib.suppress(Exception):
+        channel.send("Browser.close")
+    with contextlib.suppress(Exception):
+        channel.close()
+    run.close()
+
+
+def diagnose(progress=None) -> dict:
+    """브라우저 진단: find the browser, read its policies, start it with each launch variant until one answers,
+    then draw a data: page and a page of this PC; when the browser fails, try the other installed one (offered,
+    not switched to). Stores and returns the result with an anonymised report. Raises Busy when one runs."""
+    if not _CHECKING.acquire(blocking=False):
+        raise Busy("브라우저 진단이 이미 실행 중입니다.")
+    try:
+        got, _ = _GATE.take(60, None)
+        if not got:
+            raise Busy("다른 페이지를 그리는 중이라 진단을 시작하지 못했습니다. 잠시 뒤 다시 해 보세요.")
+        try:
+            result = _diagnose(progress)
+        finally:
+            _GATE.give(None)
+        _store({key: value for key, value in result.items()})
+        return {**result, "last_failure": (last_check() or {}).get("last_failure")}
+    finally:
+        _CHECKING.release()
+
+
+def _diagnose(progress=None) -> dict:
+    began_all = time.monotonic()
+    steps: list[dict] = []
+
+    def add(step: dict) -> None:
+        steps.append(step)
+        if progress:
+            with contextlib.suppress(Exception):
+                progress(step)
+
+    _sweep_once()
+    every = installed()
+    browser = find(fresh=True)
+    wait = start_seconds()
+    transport = _transport() if _transport() != "dump" else ("port" if osdep.WINDOWS else "pipe")
+    attempts: list[Attempt] = []
+    found: dict = {}
+    alternatives: list[dict] = []
+    good = None
+    if browser is None:
+        add(_step("browser", "브라우저 찾기", False, describe()))
+    else:
+        others = [b.label for b in every if b.name != browser.name]
+        add(_step("browser", "브라우저 찾기", True, f"{browser.label if browser.version else browser.name + ' (버전 모름)'}"
+                  f" · {_where(browser)}" + (f" · 이 PC의 다른 브라우저: {', '.join(others)}" if others else "")))
+        found = policies(browser)
+        hard, maybe = blocking(found)
+        listed = ", ".join(f"{k}={v}" for k, v in found.items())
+        if not osdep.WINDOWS and POLICY_READER is None:
+            add(_step("policy", "브라우저 정책", None, "Windows가 아니라 확인하지 않음"))
+        else:
+            add(_step("policy", "브라우저 정책", not hard,
+                      (policy_sentence(hard[0], browser.label) + " " if hard else "")
+                      + (f"찾은 정책: {listed}" if listed else "관련 정책 없음")
+                      + (f" · 막을 수 있는 정책: {', '.join(maybe)}" if maybe and not hard else "")))
+        trouble = path_trouble(tempfile.gettempdir())
+        short = _short_root()
+        add(_step("temp", "임시 폴더", not trouble or short is not None,
+                  "문제 없음" if not trouble else f"{trouble}: 다시 시도할 때 짧은 영문 경로를 씀" if short
+                  else f"{trouble}: 대신 쓸 짧은 영문 경로가 없음"))
+        server = _check_server()
+        try:
+            port = server.server_address[1]
+            the_plan = Plan(("http", CHECK_HOST, port), rules=[f"MAP {CHECK_HOST}:{port} 127.0.0.1:{port}",
+                                                               "MAP * ~NOTFOUND"])
+            order = ["base"] if hard else ["base", "fresh", "gpu", *(["headless"] if 0 < browser.major < 132 else []),
+                                           "origin"]
+            for variant in order:
+                left = began_all + CHECK_TIME - time.monotonic()
+                if left < 3:
+                    add(_step(f"start-{variant}", f"시작: {VARIANTS[variant]}", None, "진단 시간이 다 되어 건너뜀"))
+                    continue
+                attempt, run, channel, session = _try(browser, the_plan, transport, variant,
+                                                      time.monotonic() + min(wait, left) + 10, min(wait, left),
+                                                      _CheckSession)
+                attempts.append(attempt)
+                add(_step(f"start-{variant}", f"시작: {attempt.title}", attempt.kind == "ok", attempt.reason(),
+                          attempt.waited))
+                if session is not None:
+                    good = (attempt, run, channel)
+                    break
+                if attempt.kind == "start":
+                    break
+            last = good[0] if good else attempts[-1] if attempts else None
+            if transport == "port" and last is not None:
+                add(_step("port", "DevTools 주소 파일", last.port_after is not None,
+                          f"{last.port_after:.1f}초 만에 생김" if last.port_after is not None
+                          else f"{last.waited:.0f}초 동안 생기지 않음"))
+                if last.port_after is not None:
+                    shook = last.kind not in ("handshake", "refused")
+                    add(_step("handshake", "이 PC 안 연결(127.0.0.1)", shook,
+                              "연결됨(Origin 헤더 없음)" if shook else last.reason()))
+            if good:
+                attempt, run, channel = good
+                try:
+                    ok, detail, took = _page(channel, the_plan, DATA_PAGE, "askdb 데이터", 1000)
+                    add(_step("data", "data: 시험 페이지", ok, detail, took))
+                    ok, detail, took = _page(channel, the_plan, f"http://{CHECK_HOST}:{port}/", CHECK_TEXT)
+                    add(_step("local", "스크립트로 그리는 시험 페이지(이 PC 안)", ok, detail, took))
+                finally:
+                    _close(run, channel)
+                _RECENT.clear()
+                _GOOD[browser.path] = attempt.variant
+            else:
+                for key, title in (("data", "data: 시험 페이지"), ("local", "스크립트로 그리는 시험 페이지(이 PC 안)")):
+                    add(_step(key, title, None, "브라우저를 제어하지 못해 건너뜀"))
+                for other in every:
+                    if other.name == browser.name or not other.choice:
+                        continue
+                    left = began_all + CHECK_TIME + 30 - time.monotonic()
+                    if left < 3:
+                        break
+                    a, run, channel, session = _try(other, the_plan, transport, "base",
+                                                    time.monotonic() + min(wait, left) + 10, min(wait, left),
+                                                    _CheckSession)
+                    ok, detail = a.kind == "ok", a.reason()
+                    if session is not None:
+                        try:
+                            ok, detail, _ = _page(channel, the_plan, f"http://{CHECK_HOST}:{port}/", CHECK_TEXT)
+                        finally:
+                            _close(run, channel)
+                    hard_other, _ = blocking(policies(other))
+                    add(_step(f"other-{other.choice}", f"다른 브라우저: {other.label}", ok,
+                              (policy_sentence(hard_other[0], other.label) + " " if hard_other else "") + detail, a.waited))
+                    alternatives.append({"choice": other.choice, "label": other.label, "ok": ok})
+        finally:
+            server.shutdown()
+            server.server_close()
+    passed = any(s["key"] == "local" and s["ok"] for s in steps)
+    advice = ""
+    if browser is None:
+        advice = NO_BROWSER
+    elif not passed:
+        advice = _cause(browser, attempts, found, offer=False) if attempts else "시험 페이지를 읽지 못했습니다. 보고서를 IT 담당자에게 보여 주세요."
+        ready = [a["label"] for a in alternatives if a["ok"]]
+        if ready:
+            advice += f" {ready[0]}로는 읽을 수 있습니다: '사용할 브라우저'에서 고르세요."
+    result = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ok": passed,
+              "browser": browser.label if browser else None, "steps": steps, "advice": scrub(advice),
+              "alternatives": alternatives}
+    result["report"] = report(result, wait, transport)
+    return result
+
+
+def report(result: dict, wait: float, transport: str) -> str:
+    """The short anonymised text the person can paste back: versions and what each step saw, nothing that names
+    the person, their folders or the company's sites."""
+    import platform
+
+    mark = {True: "✓", False: "✗", None: "–"}
+    system = f"{platform.system()} {platform.release()} ({platform.version()[:40]}, {platform.machine()})"
+    lines = [f"askdb 브라우저 진단 · askdb {__version__} · {result['at'][:16].replace('T', ' ')}",
+             f"OS: {system} · 연결: {'포트(127.0.0.1)' if transport == 'port' else '파이프'} · 시작 대기 {wait:g}초",
+             f"결과: {'통과' if result['ok'] else '실패'}"]
+    lines += [f"{mark.get(s['ok'], '–')} {s['title']}: {s['detail']}" + (f" ({s['seconds']:g}초)" if s["seconds"] else "")
+              for s in result["steps"]]
+    if result.get("advice"):
+        lines.append(f"조언: {result['advice']}")
+    return scrub("\n".join(lines))
 
 
 # --- for the crawl, the check and the live reader ----------------------------------------------

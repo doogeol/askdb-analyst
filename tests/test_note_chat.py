@@ -87,22 +87,19 @@ def test_a_selection_is_a_part_of_its_own_and_forces_its_section_in(project, mon
     one = built(project, rel, selection={"text": "선택될 문장", "from": 8, "to": 8})
     assert "⟦a1b2c3d4 선택한 부분 | 8-8행" in one.block and one.block.rstrip().endswith("사용자는 선택한 부분에 대해 묻고 있습니다.")
     assert one.selection == {"lines": "8-8", "quote": "선택될 문장"} and counted(one.block) == {"open": 2, "close": 2}
-    # a note so long that only the first section fits: the selected section still goes
+    # The focus survives, and no part of the original note is discarded.
     monkeypatch.setattr(note_chat, "NOTE_CHARS", 120)
     crowded = built(project, rel, selection={"text": "선택될 문장", "from": 8, "to": 8})
-    heads = [r["heading"] for r in crowded.refs]
-    assert "셋째" in heads and crowded.sources[0]["cut"] is True
-    assert any("보내지 않은 절:" in line for line in crowded.block.split("\n"))
-    plain = built(project, rel)
-    assert "셋째" not in [r["heading"] for r in plain.refs]
+    assert "선택될 문장" in crowded.block and not crowded.sources[0]["cut"]
+    assert all(part in "".join(crowded.work.parts) for part in ("첫째", "둘째", "셋째"))
 
 
-def test_a_long_selection_is_cut_with_a_notice(project, monkeypatch):
-    rel = note(project, "", "선택", "본문\n")
+def test_a_long_selection_goes_in_full(project, monkeypatch):
+    rel = note(project, "", "선택", "가" * 200 + "\n다른 문장\n")
     monkeypatch.setattr(note_chat, "SELECTION_CHARS", 50)
     one = built(project, rel, selection={"text": "가" * 200, "from": 1, "to": 1})
-    assert "가" * 50 in one.block and "가" * 51 not in one.block
-    assert any("선택한 부분이 길어" in n for n in one.notices)
+    assert "".join(one.work.parts) == "가" * 200
+    assert "선택한 부분" in one.block and not one.sources[0]["cut"]
 
 
 # --- 4. ticked notes and linked notes ----------------------------------------------------------------------------
@@ -145,26 +142,25 @@ def test_more_ticked_notes_than_the_whole_limit_are_searched_instead(project, mo
 
 # --- 5. caps ----------------------------------------------------------------------------------------------------------
 
-def test_a_huge_note_is_sent_in_whole_sections_with_the_left_out_headings_named(project):
+def test_a_huge_note_is_sent_in_whole_sections_without_omission(project):
     body = "".join(f"## 절 {n}\n" + ("가나다라마바사 " * 150 + "\n\n") for n in range(1, 301))
     assert len(body) > 200_000
     rel = note(project, "", "큰 노트", body)
     one = built(project, rel)
     source = one.sources[0]
-    assert source["sent"] <= note_chat.NOTE_CHARS and source["cut"] is True and source["chars"] > 200_000
-    assert any(n.startswith("노트가 길어 300개 절 중 ") for n in one.notices)
-    left = next(line for line in one.block.split("\n") if line.startswith("(보내지 않은 절:"))
-    assert left.startswith("(보내지 않은 절: 절 51,") and "외 220개" in left and "절 1," not in left
-    sent = [r for r in one.refs]
-    assert all(len(r["quote"]) <= note_chat.QUOTE for r in sent)
+    assert not source["cut"] and source["chars"] == source["sent"] > 200_000
+    assert "".join(one.work.parts) == body.rstrip("\n") + "\n"
+    assert len(one.work.parts) > 10 and "보내지 않은 절" not in one.block
+    assert all(len(r["quote"]) <= note_chat.QUOTE for r in one.refs)
     assert len(one.block) < note_chat.NOTE_CHARS + 10_000
 
 
-def test_one_giant_section_is_cut_at_a_line_end_and_says_so(project):
+def test_one_giant_section_is_split_at_line_ends_and_read_to_the_end(project):
     rel = note(project, "", "한 절", "# 하나\n" + "".join(f"줄 {n} " + "가" * 60 + "\n" for n in range(2_000)))
     one = built(project, rel)
-    assert one.sources[0]["sent"] <= note_chat.NOTE_CHARS and "(길어서 여기까지만 보냈습니다)" in one.block
-    assert one.block.count("줄 ") < 2_000 and "줄 1999" not in one.block
+    assert not one.sources[0]["cut"] and "길어서 여기까지만" not in one.block
+    assert all(part.endswith("\n") for part in one.work.parts)
+    assert "".join(one.work.parts).count("줄 ") == 2_000 and "줄 1999" in one.work.parts[-1]
 
 
 def test_other_notes_have_their_own_and_a_common_cap(project, monkeypatch):
@@ -197,8 +193,12 @@ def test_no_cap_ever_bites_without_a_notice(project, monkeypatch, seed):
     one = built(project, rels[0], scope=scope)
     assert counted(one.block)["open"] == len([s for s in one.sources if s["sent"] or s["chars"]]) or True
     for source in one.sources:
-        cap = note_chat.NOTE_CHARS if source["role"] == "note" else note_chat.OTHER_CHARS
-        assert source["sent"] <= cap
+        if source["role"] == "note":
+            assert not source["cut"]
+            if source["chars"] > note_chat.NOTE_CHARS:
+                assert len("".join(one.work.parts)) == source["chars"]
+        else:
+            assert source["sent"] <= note_chat.OTHER_CHARS
         if source["cut"]:
             assert any(("노트가 길어" in n) or ("길어서 앞부분만" in n) for n in one.notices)
     assert sum(s["sent"] for s in one.sources if s["role"] != "note") <= note_chat.OTHERS_TOTAL

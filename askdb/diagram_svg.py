@@ -32,8 +32,8 @@ from . import diagram, layout_qa as lq, look as lk, svg as svgcheck, wave_base
 from .diagram import DiagramError
 from .layout_qa import P0, Plan
 
-LANGS = frozenset({"diagram", "mermaid", "wave"})
-KINDS = {"flow": "흐름도", "box": "구조도", "sequence": "시퀀스 다이어그램", "state": "상태 다이어그램",
+LANGS = frozenset({"diagram", "mermaid", "wave", "mindmap"})
+KINDS = {"mindmap": "마인드맵", "flow": "흐름도", "box": "구조도", "sequence": "시퀀스 다이어그램", "state": "상태 다이어그램",
          "er": "관계도", "timeline": "타임라인", "wave": "파형"}
 
 # --- the spec of static/boxdiagram.js ------------------------------------------------------------------
@@ -2349,6 +2349,9 @@ def _scene_of(lang: str, source: str, plan: Plan) -> Scene:
     if lang == "wave":
         from . import wave_svg
         return wave_svg.scene(source)
+    if lang == "mindmap":   # design mindmap §11: the third language, drawn by its own layout
+        from . import mindmap_svg
+        return mindmap_svg.scene_of_source(source)
     if lang == "diagram" and not is_mermaid(source):
         return box_scene(parse_spec(source), plan)
     if len(source) > diagram.MAX_SOURCE:
@@ -2407,8 +2410,8 @@ def _flip_words(first: Scene, kept: Scene) -> list[str]:
 @functools.lru_cache(maxsize=64)
 def _checked(lang: str, source: str, view: int):
     first = scene_of(lang, source, P0)
-    if lang == "wave":   # a waveform is drawn as written: the layout gate has nothing to repair in it
-        return first, {}
+    if lang in ("wave", "mindmap"):   # a waveform is drawn as written; a mind map by its own radial layout (mindmap_svg:
+        return first, {}              # folds, zoom and its own layout tests): the gate's other layouts mean nothing for either
     qa = first.qa
     report = lq.check(qa, view)
     what = "diagram"

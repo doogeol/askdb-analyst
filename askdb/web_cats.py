@@ -13,7 +13,8 @@ SHA = 64
 
 
 def has_wiki(project) -> bool:
-    return bool(wiki.reserved(project) or next(project.wiki.glob("*/*.md"), None))
+    return bool(wiki.reserved(project) or next(project.wiki.glob("*/*.md"), None)
+                or next(project.wiki.glob("*/*.mdx"), None))
 
 
 def resolve_scope(project, scope: list) -> tuple[list[str], list[str]]:

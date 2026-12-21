@@ -165,3 +165,41 @@ def test_ask_job_makes_a_chat_through_the_answer_path(c, monkeypatch):
     nodes = c.get(BASE + "/chats").json()["nodes"]
     left = [n for n in nodes if n["type"] == "chat" and n["parent"] == folder["id"]]
     assert len(left) == 1 and left[0]["id"] != chat["id"]
+
+
+def test_edit_all_fields_during_sync_and_try_now(c, fake, monkeypatch):
+    job = make(c, when={"every": "1h"})
+    base = f"{S}/{job['id']}"
+    hub = c.app.state.hubs["shop"]
+    hub.sync["running"] = True
+    try:
+        values = {"kind": "ask", "name": "질문", "enabled": False, "instruction": "최근 변화",
+                  "inputs": {"sources": ["shop"], "wiki": ["자료"], "subs": []},
+                  "target": {"chat_folder": "보관", "wiki_folder": None},
+                  "when": {"every": "weekly", "day": 2, "at": "00:15", "hours": None,
+                           "window": None, "catch_up": False},
+                  "mode": "suggest", "same_chat": True, "connection": "opencode", "model": "test/one",
+                  "keep": 7, "budget": {"calls_run": 2, "calls_day": 3, "pages_run": 4, "out_tokens_run": 5000}}
+        assert set(values) == set(sched.EDITABLE)
+        reply = post(c, base, values, "PATCH")
+        assert reply.status_code == 200, reply.text
+        saved = c.get(base).json()["job"]
+        assert {key: saved[key] for key in values} == values
+        assert saved["status"]["next_due"] is None and saved["status"]["word"] == "꺼짐"
+        assert post(c, base, {"enabled": True}, "PATCH").json()["job"]["status"]["next_due"]
+        assert post(c, base + "/run").status_code == 202
+        status = c.get(base).json()["job"]["status"]
+        assert status["state"] == "waiting" and "동기화" in status["reason"]
+        assert post(c, base + "/stop").status_code == 200 and not fake.calls
+    finally:
+        hub.sync["running"] = False
+
+    def refused(project, job):
+        raise sched_model.Refused("연결 확인 필요")
+
+    monkeypatch.setattr(sched_model, "resolve", refused)
+    assert post(c, base + "/run").status_code == 409
+    report = c.get(base).json()
+    assert report["runs"][0]["error"] == "연결 확인 필요"
+    assert report["job"]["status"]["next_due"]
+    assert report["job"]["status"]["last_run"]["result"] == "blocked"

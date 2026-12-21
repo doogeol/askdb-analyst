@@ -3,7 +3,7 @@
 // rest(cid, entry) -> Node | null       the guessed group, after the answer text
 // Everything here comes from the server and reaches the page as text and attributes only. Nothing
 // is opened by itself: an address opens from a click, a video plays from its own controls.
-import { h, icon, btn, callout, copyText } from "./ui.js";
+import { h, icon, btn, callout, copyText, num } from "./ui.js";
 import { app } from "./app.js";
 import * as diffView from "./diff.js";
 import * as files from "./files.js";
@@ -56,7 +56,7 @@ function size(bytes) {
   const units = ["KB", "MB", "GB"];
   let value = n / 1024, i = 0;
   while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
-  return `${value.toLocaleString("ko-KR", { maximumFractionDigits: value < 10 ? 1 : 0 })} ${units[i]}`;
+  return `${num(value, value < 10 ? 1 : 0)} ${units[i]}`;
 }
 
 const route = (item) => `${app.base()}/media?${new URLSearchParams({ source: item.source, path: item.path })}`;
@@ -111,7 +111,7 @@ function zoom(item, opener) {
 
 function fileCard(entry, item, key) {
   const lines = Number(item.lines);
-  const text = [`${item.source}/${item.path}`, Number.isFinite(lines) && `${lines.toLocaleString("ko-KR")}행`]
+  const text = [`${item.source}/${item.path}`, Number.isFinite(lines) && `${num(lines)}행`]
     .filter(Boolean).join(" · ");
   return h("div", { class: "card show-card show-file" },
     icon("doc"),

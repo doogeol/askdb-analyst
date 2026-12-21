@@ -400,7 +400,7 @@ def test_cli_export_and_import(tmp_path, capsys, monkeypatch):
     assert (ws_b / "neu" / "project.yaml").is_file() and (ws_b / "neu" / "chats").is_dir()
     for argv in (["import", str(made), "--name", "neu", str(ws_b)],  # the name is taken
                  ["import", str(out / "other-20260101-000000-export.zip"), "--name", "x", str(ws_b)],  # not in the folder
-                 ["import", str(made), "--name", "a b", str(ws_b)]):
+                 ["import", str(made), "--name", "a/b", str(ws_b)]):
         with pytest.raises(SystemExit):
             cli.main(argv)
     assert [name for name in os.listdir(ws_b) if not name.startswith(".")] == ["neu"]  # the refused ones made nothing

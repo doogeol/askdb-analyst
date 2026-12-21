@@ -1,0 +1,1202 @@
+[
+ {
+  "name": "empty",
+  "source": "",
+  "lowered": "",
+  "notes": []
+ },
+ {
+  "name": "whitespace only",
+  "source": "  \n\n\t\n",
+  "lowered": "",
+  "notes": []
+ },
+ {
+  "name": "plain paragraph",
+  "source": "Just a paragraph of text.\n",
+  "lowered": "Just a paragraph of text.\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "Just a paragraph of text."
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "markdown blocks pass through",
+  "source": "# Title\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---\n\ntext **bold** *em* ~~del~~ `code`\n",
+  "lowered": "# Title\n\n- a\n- b\n\n1. one\n2. two\n\n> quote\n\n---\n\ntext **bold** *em* ~~del~~ `code`\n",
+  "notes": []
+ },
+ {
+  "name": "gfm table and footnote",
+  "source": "| a | b |\n| - | - |\n| 1 | 2 |\n\nSee[^1].\n\n[^1]: The note.\n",
+  "lowered": "| a | b |\n| - | - |\n| 1 | 2 |\n\nSee[^1].\n\n[^1]: The note.\n",
+  "notes": []
+ },
+ {
+  "name": "wikilinks tags callouts untouched",
+  "source": "[[Page|label]] and [[Other#Head]] with #tag/sub\n\n> [!note] Heading\n> body line\n",
+  "lowered": "[[Page|label]] and [[Other#Head]] with #tag/sub\n\n> [!note] Heading\n> body line\n",
+  "notes": []
+ },
+ {
+  "name": "korean nfc",
+  "source": "# 안녕하세요\n\n한글 문장입니다. <Badge>새 글</Badge> 입니다.\n",
+  "lowered": "# 안녕하세요\n\n한글 문장입니다. `새 글` 입니다.\n",
+  "notes": []
+ },
+ {
+  "name": "korean nfd",
+  "source": "# 한글\n\n한글 {\"식\"}\n",
+  "lowered": "# 한글\n\n한글 식\n",
+  "notes": []
+ },
+ {
+  "name": "emoji",
+  "source": "Party 🎉 <Badge>🔥 hot</Badge> {\"😀\"}\n",
+  "lowered": "Party 🎉 `🔥 hot` 😀\n",
+  "notes": []
+ },
+ {
+  "name": "full-width angle is text",
+  "source": "＜Callout＞ not a tag ＜/Callout＞ and ｛x｝\n",
+  "lowered": "＜Callout＞ not a tag ＜/Callout＞ and ｛x｝\n",
+  "notes": []
+ },
+ {
+  "name": "crlf input",
+  "source": "# Title\r\n\r\n<Callout type=\"tip\">\r\nBody\r\n</Callout>\r\n\r\nafter\r\n",
+  "lowered": "# Title\n\n> [!tip]\n> Body\n\nafter\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "# Title"
+    },
+    {
+     "type": "element",
+     "line": 3,
+     "end": 5,
+     "name": "Callout",
+     "known": true,
+     "props": {
+      "type": "tip"
+     },
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 4,
+       "end": 4,
+       "text": "Body"
+      }
+     ]
+    },
+    {
+     "type": "md",
+     "line": 7,
+     "end": 7,
+     "text": "after"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "lone cr input",
+  "source": "a\rb\r<Badge>x</Badge>\r",
+  "lowered": "a\nb\n\n`x`\n",
+  "notes": []
+ },
+ {
+  "name": "front matter skipped",
+  "source": "---\ntitle: T\ntags: [a, b]\n---\n# Body\n\n<Badge>x</Badge>\n",
+  "lowered": "# Body\n\n`x`\n",
+  "notes": []
+ },
+ {
+  "name": "hr pair is not front matter",
+  "source": "---\njust text here\n---\n\nbody\n",
+  "lowered": "---\njust text here\n---\n\nbody\n",
+  "notes": []
+ },
+ {
+  "name": "front matter only",
+  "source": "---\ntitle: T\n---\n",
+  "lowered": "",
+  "notes": []
+ },
+ {
+  "name": "fence holds jsx",
+  "source": "```jsx\n<Callout type=\"info\">\n  {x}\n</Callout>\nimport a from 'b'\n```\n\nafter {\"x\"}\n",
+  "lowered": "```jsx\n<Callout type=\"info\">\n  {x}\n</Callout>\nimport a from 'b'\n```\n\nafter x\n",
+  "notes": [],
+  "tokens": [
+   [
+    0,
+    67,
+    "fence"
+   ],
+   [
+    75,
+    80,
+    "expr"
+   ]
+  ],
+  "mask": "```jsx\n<Callout type=\"info\">\n  {x}\n</Callout>\nimport a from 'b'\n```\n\nafter  \"x\" \n"
+ },
+ {
+  "name": "tilde fence holds jsx",
+  "source": "~~~\n<Foo>\n~~~\n\n<Badge>b</Badge>\n",
+  "lowered": "~~~\n<Foo>\n~~~\n\n`b`\n",
+  "notes": []
+ },
+ {
+  "name": "longer fence closes only on equal or longer",
+  "source": "````md\n```\n<Foo>\n```\n````\n\ntext\n",
+  "lowered": "````md\n```\n<Foo>\n```\n````\n\ntext\n",
+  "notes": []
+ },
+ {
+  "name": "unclosed fence runs to the end",
+  "source": "text\n\n```js\n<Foo>\n{x}\n",
+  "lowered": "text\n\n```js\n<Foo>\n{x}\n",
+  "notes": []
+ },
+ {
+  "name": "code span holds jsx",
+  "source": "Use `<Callout>` or `{x}` or ``a ` <b>`` here.\n",
+  "lowered": "Use `<Callout>` or `{x}` or ``a ` <b>`` here.\n",
+  "notes": [],
+  "tokens": [],
+  "mask": "Use `<Callout>` or `{x}` or ``a ` <b>`` here.\n"
+ },
+ {
+  "name": "unmatched backtick is text",
+  "source": "a ` <Badge>x</Badge> b\n",
+  "lowered": "a ` `x` b\n",
+  "notes": []
+ },
+ {
+  "name": "escaped angle and brace",
+  "source": "A \\<Foo> and \\{x} and \\}\n",
+  "lowered": "A <Foo> and {x} and }\n",
+  "notes": []
+ },
+ {
+  "name": "escaped autolink keeps backslash",
+  "source": "\\<https://example.com> and \\<b>\n",
+  "lowered": "<https://example.com> and <b>\n",
+  "notes": []
+ },
+ {
+  "name": "keyword marks and double braces",
+  "source": "{{k:word}} and {{a}} text\n",
+  "lowered": "{{k:word}} and {{a}} text\n",
+  "notes": []
+ },
+ {
+  "name": "block comment",
+  "source": "before\n\n{/* a comment */}\n\nafter\n",
+  "lowered": "before\n\nafter\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "before"
+    },
+    {
+     "type": "comment",
+     "line": 3,
+     "end": 3
+    },
+    {
+     "type": "md",
+     "line": 5,
+     "end": 5,
+     "text": "after"
+    }
+   ],
+   "consts": {},
+   "error": null
+  },
+  "tokens": [
+   [
+    8,
+    25,
+    "comment"
+   ]
+  ],
+  "mask": "before\n\n                 \n\nafter\n"
+ },
+ {
+  "name": "inline comment",
+  "source": "a {/* gone */} b\n",
+  "lowered": "a  b\n",
+  "notes": []
+ },
+ {
+  "name": "multiline comment",
+  "source": "a\n\n{/*\n  many\n  lines\n*/}\n\nb\n",
+  "lowered": "a\n\nb\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "a"
+    },
+    {
+     "type": "comment",
+     "line": 3,
+     "end": 6
+    },
+    {
+     "type": "md",
+     "line": 8,
+     "end": 8,
+     "text": "b"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "html comment block",
+  "source": "a\n\n<!-- html comment -->\n\nb\n",
+  "lowered": "a\n\nb\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "a"
+    },
+    {
+     "type": "comment",
+     "line": 3,
+     "end": 3
+    },
+    {
+     "type": "md",
+     "line": 5,
+     "end": 5,
+     "text": "b"
+    }
+   ],
+   "consts": {},
+   "error": null
+  },
+  "tokens": [
+   [
+    3,
+    24,
+    "comment"
+   ]
+  ]
+ },
+ {
+  "name": "html comment inline",
+  "source": "a <!-- gone --> b\n",
+  "lowered": "a  b\n",
+  "notes": []
+ },
+ {
+  "name": "html comment multiline",
+  "source": "a\n<!--\nx\n-->\nb\n",
+  "lowered": "a\n\nb\n",
+  "notes": []
+ },
+ {
+  "name": "esm import",
+  "source": "import Foo from './foo'\nimport { Bar } from \"bar\"\n\ntext\n",
+  "lowered": "text\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 2
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "esm",
+     "line": 1,
+     "end": 1,
+     "kind": "import",
+     "name": null,
+     "text": "import Foo from './foo'"
+    },
+    {
+     "type": "esm",
+     "line": 2,
+     "end": 2,
+     "kind": "import",
+     "name": null,
+     "text": "import { Bar } from \"bar\""
+    },
+    {
+     "type": "md",
+     "line": 4,
+     "end": 4,
+     "text": "text"
+    }
+   ],
+   "consts": {},
+   "error": null
+  },
+  "tokens": [
+   [
+    0,
+    23,
+    "esm"
+   ],
+   [
+    24,
+    49,
+    "esm"
+   ]
+  ],
+  "mask": "                       \n                         \n\ntext\n"
+ },
+ {
+  "name": "esm export const object",
+  "source": "export const meta = { title: \"Hi\", n: 3 }\n\n# Heading\n\n{meta}\n",
+  "lowered": "# Heading\n\n`{meta}`\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "expr",
+    "line": 5,
+    "detail": "meta"
+   }
+  ]
+ },
+ {
+  "name": "esm export default and function",
+  "source": "export default function Layout({ children }) {\n  return <div>{children}</div>\n}\n\nbody\n",
+  "lowered": "body\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "esm multiline statement",
+  "source": "import {\n  A,\n  B,\n} from 'x'\n\ntext\n",
+  "lowered": "text\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   }
+  ]
+ },
+ {
+  "name": "import word in prose",
+  "source": "Import the data first.\n\nimport it somehow, then export results.\n\nexport data soon\n",
+  "lowered": "Import the data first.\n\nimport it somehow, then export results.\n\nexport data soon\n",
+  "notes": []
+ },
+ {
+  "name": "esm needs a blank line before",
+  "source": "text\nimport a from 'b'\n",
+  "lowered": "text\nimport a from 'b'\n",
+  "notes": []
+ },
+ {
+  "name": "expression string",
+  "source": "Say {\"hello *world*\"} now.\n",
+  "lowered": "Say hello \\*world\\* now.\n",
+  "notes": []
+ },
+ {
+  "name": "expression number",
+  "source": "Count {42} and {-1.5e3} and {007}.\n",
+  "lowered": "Count 42 and -1.5e3 and 007.\n",
+  "notes": []
+ },
+ {
+  "name": "expression code",
+  "source": "Sum {1 + 2} and call {f(x)} and member {a.b}.\n",
+  "lowered": "Sum `{1 + 2}` and call `{f(x)}` and member `{a.b}`.\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "1 + 2"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "f(x)"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "a.b"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "md",
+     "line": 1,
+     "end": 1,
+     "text": "Sum `{1 + 2}` and call `{f(x)}` and member `{a.b}`.",
+     "notes": [
+      {
+       "code": "expr",
+       "line": 1,
+       "detail": "1 + 2"
+      },
+      {
+       "code": "expr",
+       "line": 1,
+       "detail": "f(x)"
+      },
+      {
+       "code": "expr",
+       "line": 1,
+       "detail": "a.b"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "expression literals as code",
+  "source": "{true} {null} {[1, 2]} {{a: 1}} {`t`}\n",
+  "lowered": "`{true}` `{null}` `{[1, 2]}` {{a: 1}} t\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "true"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "null"
+   },
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "[1, 2]"
+   }
+  ]
+ },
+ {
+  "name": "expression template string",
+  "source": "{`line ${x}`} and {`plain`}\n",
+  "lowered": "``{`line ${x}`}`` and plain\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "`line ${x}`"
+   }
+  ]
+ },
+ {
+  "name": "expression empty",
+  "source": "a {} b {  } c\n",
+  "lowered": "a  b  c\n",
+  "notes": []
+ },
+ {
+  "name": "expression unbalanced is text",
+  "source": "price {a and {b text\n",
+  "lowered": "price {a and {b text\n",
+  "notes": []
+ },
+ {
+  "name": "expression constant",
+  "source": "export const name = \"Zed\"\nexport const n = 5\n\nHello {name}, count {n}, other {nope}.\n",
+  "lowered": "Hello Zed, count 5, other `{nope}`.\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "esm",
+    "line": 2
+   },
+   {
+    "code": "expr",
+    "line": 4,
+    "detail": "nope"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "esm",
+     "line": 1,
+     "end": 1,
+     "kind": "export",
+     "name": "name",
+     "text": "export const name = \"Zed\""
+    },
+    {
+     "type": "esm",
+     "line": 2,
+     "end": 2,
+     "kind": "export",
+     "name": "n",
+     "text": "export const n = 5"
+    },
+    {
+     "type": "md",
+     "line": 4,
+     "end": 4,
+     "text": "Hello Zed, count 5, other `{nope}`.",
+     "notes": [
+      {
+       "code": "expr",
+       "line": 4,
+       "detail": "nope"
+      }
+     ]
+    }
+   ],
+   "consts": {
+    "name": "Zed",
+    "n": {
+     "$n": "5"
+    }
+   },
+   "error": null
+  }
+ },
+ {
+  "name": "expression block string",
+  "source": "{\"standalone\"}\n",
+  "lowered": "standalone\n",
+  "notes": []
+ },
+ {
+  "name": "expression block multiline",
+  "source": "{\n  \"a\" +\n  1\n}\n\nafter\n",
+  "lowered": "`{\"a\" +   1}`\n\nafter\n",
+  "notes": [
+   {
+    "code": "expr",
+    "line": 1,
+    "detail": "\"a\" +   1"
+   }
+  ]
+ },
+ {
+  "name": "fragment block",
+  "source": "<>\n  a\n\n  <Badge>b</Badge>\n</>\n",
+  "lowered": "a\n\n`b`\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "fragment",
+     "line": 1,
+     "end": 5,
+     "children": [
+      {
+       "type": "md",
+       "line": 2,
+       "end": 2,
+       "text": "a"
+      },
+      {
+       "type": "element",
+       "line": 4,
+       "end": 4,
+       "name": "Badge",
+       "known": true,
+       "props": {},
+       "refused": [],
+       "children": [
+        {
+         "type": "md",
+         "line": 4,
+         "end": 4,
+         "text": "b"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "fragment inline",
+  "source": "x <>y</> z\n",
+  "lowered": "x y z\n",
+  "notes": []
+ },
+ {
+  "name": "fragments nested",
+  "source": "<>\n<>\n<>\ndeep\n</>\n</>\n</>\n",
+  "lowered": "deep\n",
+  "notes": []
+ },
+ {
+  "name": "self closing known",
+  "source": "<Image src=\"a.png\" alt=\"A\" />\n",
+  "lowered": "![A](a.png)\n",
+  "notes": []
+ },
+ {
+  "name": "self closing unknown",
+  "source": "<Widget size=\"3\" />\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Widget>**\n\n```mdx\n<Widget size=\"3\" />\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Widget"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Widget",
+     "known": false,
+     "props": {
+      "size": "3"
+     },
+     "refused": [],
+     "children": [],
+     "src": "<Widget size=\"3\" />"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "attributes quotes",
+  "source": "<Callout type='tip' title=\"It's\">x</Callout>\n",
+  "lowered": "> [!tip] It's\n> x\n",
+  "notes": []
+ },
+ {
+  "name": "attribute expression",
+  "source": "<Callout type={\"warn\"} title={'T'}>x</Callout>\n",
+  "lowered": "> [!warn] T\n> x\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Callout",
+     "known": true,
+     "props": {
+      "type": "warn",
+      "title": "T"
+     },
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 1,
+       "end": 1,
+       "text": "x"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "attribute bare boolean",
+  "source": "<Foo open disabled />\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo open disabled />\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Foo",
+     "known": false,
+     "props": {
+      "open": true,
+      "disabled": true
+     },
+     "refused": [],
+     "children": [],
+     "src": "<Foo open disabled />"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "attribute multiline",
+  "source": "<Callout\n  type=\"info\"\n  title=\"two\n  lines\"\n>\n  body\n</Callout>\n",
+  "lowered": "> [!info] two   lines\n> body\n",
+  "notes": []
+ },
+ {
+  "name": "ignored attributes",
+  "source": "<Callout className=\"x\" id=\"y\" key=\"z\" ref=\"r\" type=\"tip\">b</Callout>\n",
+  "lowered": "> [!tip]\n> b\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Callout",
+     "known": true,
+     "props": {
+      "type": "tip"
+     },
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 1,
+       "end": 1,
+       "text": "b"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "attribute prototype keys",
+  "source": "<Foo __proto__=\"a\" constructor={{ __proto__: 1, constructor: 2, prototype: 3 }} data={{ \"__proto__\": [1] }} />\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo __proto__=\"a\" constructor={{ __proto__: 1, constructor: 2, prototype: 3 }} data={{ \"__proto__\": [1] }} />\n```\n",
+  "notes": [
+   {
+    "code": "unknown_component",
+    "line": 1,
+    "name": "Foo"
+   }
+  ],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 1,
+     "name": "Foo",
+     "known": false,
+     "props": {
+      "__proto__": "a",
+      "constructor": {
+       "__proto__": {
+        "$n": "1"
+       },
+       "constructor": {
+        "$n": "2"
+       },
+       "prototype": {
+        "$n": "3"
+       }
+      },
+      "data": {
+       "__proto__": [
+        {
+         "$n": "1"
+        }
+       ]
+      }
+     },
+     "refused": [],
+     "children": [],
+     "src": "<Foo __proto__=\"a\" constructor={{ __proto__: 1, constructor: 2, prototype: 3 }} data={{ \"__proto__\": [1] }} />"
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "lower case allowed tags",
+  "source": "<div>\n  inside div\n</div>\n\nx <span>s</span> <sub>2</sub> <sup>3</sup> <small>sm</small> <kbd>Ctrl</kbd> <mark>m</mark> <strong>st</strong> <em>e</em> <code>c</code>\n",
+  "lowered": "inside div\n\nx s 2 3 sm `Ctrl` ==m== **st** *e* `c`\n",
+  "notes": []
+ },
+ {
+  "name": "details summary lower case",
+  "source": "<details>\n<summary>Click</summary>\n\nHidden *text*\n\n</details>\n",
+  "lowered": "**Click**\n\nHidden *text*\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 6,
+     "name": "details",
+     "known": true,
+     "props": {},
+     "refused": [],
+     "children": [
+      {
+       "type": "element",
+       "line": 2,
+       "end": 2,
+       "name": "summary",
+       "known": true,
+       "props": {},
+       "refused": [],
+       "children": [
+        {
+         "type": "md",
+         "line": 2,
+         "end": 2,
+         "text": "Click"
+        }
+       ]
+      },
+      {
+       "type": "md",
+       "line": 4,
+       "end": 4,
+       "text": "Hidden *text*"
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "br tags",
+  "source": "line<br>two<br/>three\n\n| a | b |\n| - | - |\n| x<br>y | z |\n",
+  "lowered": "line\ntwo\nthree\n\n| a | b |\n| - | - |\n| x y | z |\n",
+  "notes": []
+ },
+ {
+  "name": "other lower case tags are text",
+  "source": "<table><tr><td>x</td></tr></table>\n\n<https://example.com> and a < b and <img src=x> and <my-el>\n",
+  "lowered": "<table><tr><td>x</td></tr></table>\n\n<https://example.com> and a < b and <img src=x> and <my-el>\n",
+  "notes": []
+ },
+ {
+  "name": "angle brackets in prose",
+  "source": "if a<b && c>d then 1<2 and x <= y; use <- arrow\n",
+  "lowered": "if a<b && c>d then 1<2 and x <= y; use <- arrow\n",
+  "notes": []
+ },
+ {
+  "name": "nested jsx",
+  "source": "<Callout type=\"info\" title=\"Outer\">\n  Intro\n\n  <Tabs>\n    <Tab label=\"One\">\n      first\n    </Tab>\n    <Tab label=\"Two\">\n      <Details summary=\"More\">\n        deep\n      </Details>\n    </Tab>\n  </Tabs>\n</Callout>\n",
+  "lowered": "> [!info] Outer\n> Intro\n>\n> **One**\n>\n> first\n>\n> **Two**\n>\n> **More**\n>\n> deep\n",
+  "notes": [],
+  "tree": {
+   "type": "root",
+   "children": [
+    {
+     "type": "element",
+     "line": 1,
+     "end": 14,
+     "name": "Callout",
+     "known": true,
+     "props": {
+      "type": "info",
+      "title": "Outer"
+     },
+     "refused": [],
+     "children": [
+      {
+       "type": "md",
+       "line": 2,
+       "end": 2,
+       "text": "Intro"
+      },
+      {
+       "type": "element",
+       "line": 4,
+       "end": 13,
+       "name": "Tabs",
+       "known": true,
+       "props": {},
+       "refused": [],
+       "children": [
+        {
+         "type": "element",
+         "line": 5,
+         "end": 7,
+         "name": "Tab",
+         "known": true,
+         "props": {
+          "label": "One"
+         },
+         "refused": [],
+         "children": [
+          {
+           "type": "md",
+           "line": 6,
+           "end": 6,
+           "text": "first"
+          }
+         ]
+        },
+        {
+         "type": "element",
+         "line": 8,
+         "end": 12,
+         "name": "Tab",
+         "known": true,
+         "props": {
+          "label": "Two"
+         },
+         "refused": [],
+         "children": [
+          {
+           "type": "element",
+           "line": 9,
+           "end": 11,
+           "name": "Details",
+           "known": true,
+           "props": {
+            "summary": "More"
+           },
+           "refused": [],
+           "children": [
+            {
+             "type": "md",
+             "line": 10,
+             "end": 10,
+             "text": "deep"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "consts": {},
+   "error": null
+  }
+ },
+ {
+  "name": "text after open tag and before close",
+  "source": "<Callout>text on the open line\nsecond line</Callout> tail words\n",
+  "lowered": "> [!note]\n> text on the open line\n> second line\n\ntail words\n",
+  "notes": []
+ },
+ {
+  "name": "element then text same line becomes inline",
+  "source": "<Badge>New</Badge> feature released\n",
+  "lowered": "`New` feature released\n",
+  "notes": []
+ },
+ {
+  "name": "kbd line start inline",
+  "source": "<kbd>Ctrl</kbd> + <kbd>C</kbd> copies\n",
+  "lowered": "`Ctrl` + `C` copies\n",
+  "notes": []
+ },
+ {
+  "name": "indented child dedent",
+  "source": "<Callout>\n    four spaces\n      six spaces\n    back\n</Callout>\n",
+  "lowered": "> [!note]\n> four spaces\n>   six spaces\n> back\n",
+  "notes": []
+ },
+ {
+  "name": "deep indent still an element",
+  "source": "<div>\n        <Badge>x</Badge>\n</div>\n",
+  "lowered": "`x`\n",
+  "notes": []
+ },
+ {
+  "name": "list items with inline jsx",
+  "source": "- first <Badge>a</Badge>\n- second {\"b\"}\n- third `<x>`\n",
+  "lowered": "- first `a`\n- second b\n- third `<x>`\n",
+  "notes": []
+ },
+ {
+  "name": "heading with jsx",
+  "source": "## Title <Badge>beta</Badge>\n",
+  "lowered": "## Title `beta`\n",
+  "notes": []
+ },
+ {
+  "name": "table cell with jsx",
+  "source": "| a | b |\n| - | - |\n| <Badge>x</Badge> | {\"y|z\"} |\n",
+  "lowered": "| a | b |\n| - | - |\n| `x` | y\\|z |\n",
+  "notes": []
+ },
+ {
+  "name": "callout markdown inside jsx",
+  "source": "<Details summary=\"S\">\n\n> [!tip] Inner\n> text\n\n[[Link|here]] #tag\n\n</Details>\n",
+  "lowered": "**S**\n\n> [!tip] Inner\n> text\n\n[[Link|here]] #tag\n",
+  "notes": []
+ },
+ {
+  "name": "stored picture markdown",
+  "source": "![pic|300](stored/pic.png)\n\n<Image src=\"stored/pic.png\" width={300} alt=\"pic\" />\n",
+  "lowered": "![pic|300](stored/pic.png)\n\n![pic|300](stored/pic.png)\n",
+  "notes": []
+ },
+ {
+  "name": "tokens mixed",
+  "source": "import A from 'a'\n\n<Foo bar=\"1\" baz={2} qux>\n  text {x} and {/* c */}\n</Foo>\n\n```js\ncode\n```\n",
+  "lowered": "**지원하지 않는 컴포넌트: <Foo>**\n\n```mdx\n<Foo bar=\"1\" baz={2} qux>\n  text {x} and {/* c */}\n</Foo>\n```\n\n```js\ncode\n```\n",
+  "notes": [
+   {
+    "code": "esm",
+    "line": 1
+   },
+   {
+    "code": "unknown_component",
+    "line": 3,
+    "name": "Foo"
+   }
+  ],
+  "tokens": [
+   [
+    0,
+    17,
+    "esm"
+   ],
+   [
+    19,
+    23,
+    "tag"
+   ],
+   [
+    24,
+    27,
+    "attr"
+   ],
+   [
+    28,
+    31,
+    "string"
+   ],
+   [
+    32,
+    35,
+    "attr"
+   ],
+   [
+    36,
+    39,
+    "expr"
+   ],
+   [
+    40,
+    43,
+    "attr"
+   ],
+   [
+    43,
+    44,
+    "tag"
+   ],
+   [
+    52,
+    55,
+    "expr"
+   ],
+   [
+    60,
+    69,
+    "comment"
+   ],
+   [
+    70,
+    76,
+    "tag"
+   ],
+   [
+    78,
+    92,
+    "fence"
+   ]
+  ],
+  "mask": "                 \n\n                         \n  text  x  and          \n      \n\n```js\ncode\n```\n"
+ },
+ {
+  "name": "mask keeps titles and children",
+  "source": "<Callout type=\"info\" title=\"Heads up\" onClick={go}>\n  child *text*\n</Callout>\n\n<Image src=\"a.png\" alt=\"A pic\" />\n",
+  "lowered": "> [!info] Heads up\n> child *text*\n\n![A pic](a.png)\n",
+  "notes": [
+   {
+    "code": "unsafe_prop",
+    "line": 1,
+    "name": "onClick"
+   }
+  ],
+  "mask": "                            Heads up               \n  child *text*\n          \n\n                        A pic    \n"
+ }
+]

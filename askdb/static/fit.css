@@ -53,6 +53,30 @@
   :root[data-mode=app] .arow:not([data-open])>[data-pri="2"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
   :root[data-mode=app] .arow:has(>[data-pri="2"]:not([hidden]))>.arow-more{display:inline-flex}
 }
+/* At tablet widths the two file buttons and the model selector compete with the optional
+   controls. Move the latter to the same disclosure as on a phone. Preserve every active choice. */
+@container composer (max-width:659px){
+  .mp-row:not([data-open])>[data-pri="3"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  .mp-row:has(>[data-pri="3"]:not([hidden]))>.arow-more{display:inline-flex}
+  :root[data-mode] .composer .mp-row[data-open]>:is([data-pri="2"],[data-pri="3"]):not(.arow-more){
+    flex:1 1 calc(50% - var(--sp-1));max-width:100%;min-width:0;justify-content:flex-start;
+    padding-inline:var(--sp-2);gap:var(--sp-1);overflow:hidden
+  }
+  .composer .mp-row[data-open]>.scope-pick{flex:1 1 calc(50% - var(--sp-1));max-width:none;justify-content:flex-start}
+  .composer .mp-row[data-open]>:is([data-pri="2"],[data-pri="3"],.scope-pick):not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){background:var(--bg-subtle)}
+  :root[data-mode] .composer .mp-row[data-open]>.kind-pick[data-pri]:not(.arow-more){flex-basis:calc(100% - 112px)}
+  .composer .mp-row[data-open]>.arow-more{margin-left:auto}
+  .composer .mp-row[data-open]>[data-key=send]{margin-left:0}
+  .composer .mp-row[data-open]>.mp-fill{display:none}
+  .composer .mp-row[data-open]>.cbtn>.chev{margin-left:auto}
+}
+@container composer (max-width:559px){
+  .mp-row:not([data-open])>[data-pri="2"]:not(.kind-pick,.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
+  .mp-row:has(>[data-pri="2"]:not([hidden],.kind-pick))>.arow-more{display:inline-flex}
+}
+@container composer (min-width:312px) and (max-width:439px){
+  .mp-row:not([data-open]) .scope-pick .cb-text::before{content:"범위"}
+}
 /* A browser without :has() shows 더보기 whenever a fold may apply. */
 @supports not selector(:has(*)){@container (max-width:479px){.arow>.arow-more{display:inline-flex}}}
 .arow[data-open]>.arow-more{background:var(--bg-sunken);color:var(--ink)}
@@ -68,13 +92,12 @@
 /* A short window with a tall notice over the box (no AI connection, a stopped model): the notice scrolls in a quarter
    of the height so the box stays in sight; if that is still too tall the composer scrolls as one, so its box, 보내기
    and the line under it stay reachable and the thread keeps at least 80 px. */
-/* The open row, and a short window: the composer gives way to the thread (at least 80 px) and scrolls as one. */
-.view:has(>.composer .arow[data-open])>.thread{min-height:80px}
-.view>.composer:has(.arow[data-open]){flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
+/* Leave space to read even with a long draft, several attachments and the option list open. */
+.view>.thread{min-height:80px}
+.view>.composer{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
+
 @media (max-height:600px){
-  .view>.thread{min-height:80px}
   .composer>.composer-why:not(:empty){max-height:max(72px,25vh);max-height:max(72px,25dvh);overflow-y:auto;overscroll-behavior:contain}
-  .view>.composer{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max-content}
 }
 @media (forced-colors:active){.arow[data-open]>.arow-more{border:1px solid Highlight}}
 

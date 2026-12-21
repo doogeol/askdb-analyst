@@ -283,10 +283,11 @@ def test_a_dropped_tunnel_comes_back_and_a_new_daemon_is_noticed(server):
         assert fetch(one.base + "/api/status", cookie)[0] == 200  # same daemon: the page goes on
 
         events.clear()
+        waits.clear()  # count from this drop, even if the polling thread sees a seventh retry
         server.mode("unresolved")
         server.kill_tunnel()
         wait_for(lambda: len([e for e in events if e[0] == "dropped"]) >= 6)
-        assert waits[-6:-1] == [1, 2, 5, 10, 30] and "닿지 않습니다" in events[-1][1]["message"]
+        assert waits[:5] == [1, 2, 5, 10, 30] and "닿지 않습니다" in events[-1][1]["message"]
         os.kill(server.daemon_pid(), signal.SIGKILL)  # the server restarted meanwhile
         server.mode("ok")
         wait_for(lambda: ("restored", {"changed": True}) in events)

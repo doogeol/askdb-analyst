@@ -18,7 +18,8 @@ from urllib.parse import quote
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import appshot, chat_share, chats, dash_fs, keyword_note, netaddr, qr, reach, share, tailnet, wiki, wiki_share
+from . import statlog
+from . import appshot, chat_share, chats, dash_fs, keyword_note, netaddr, projname, qr, reach, share, tailnet, wiki, wiki_share
 from .config import Project
 from .control import local_child
 
@@ -93,7 +94,10 @@ def routes(ctx) -> list:
         notes = netaddr.host_warnings(conf["host"], local) if conf["host"] else []
         mode = conf["mode"]
         port = sharing.listener.port if sharing.listener.running else conf["port"]
-        return {"allowed": why is None, "why": why, "enabled": conf["enabled"] and why is None,
+        usable = {item["ip"] for item in local if item["usable"]}
+        personal_ready = (mode != "personal" or conf["address"] in usable or conf["host"] in usable
+                          or (conf["address_auto"] and bool(netaddr.default_address(local))))
+        return {"personal_ready": personal_ready, "allowed": why is None, "why": why, "enabled": conf["enabled"] and why is None,
                 "running": sharing.listener.running, "address": conf["address"], "port": conf["port"],
                 "listening_port": sharing.listener.port if sharing.listener.running else None,
                 "host": conf["host"], "host_notes": notes, "shown_host": sharing.host(conf),
@@ -109,7 +113,8 @@ def routes(ctx) -> list:
     def overview() -> dict:
         links, now = [], time.time()
         for project in sharing.projects():
-            links += [{**sharing.public(project, item, None, now), "project": project.root.name}
+            title = projname.title_of(project.root)
+            links += [{**sharing.public(project, item, None, now), "project": project.root.name, "project_name": title}
                       for item in share.rows(project) if share.live(item, now) or now - item["expires"] <= share.EXPIRED_KEEP]
         addresses = [] if sharing.why_not() else share.candidates()
         return {**machine(), "addresses": addresses, "links": links}
@@ -243,7 +248,12 @@ def routes(ctx) -> list:
     async def links(request):
         _, project, _, store = ctx.open_store(request)
         path = wiki.nfc(request.query_params.get("path", ""))[:400]
-        return await ctx.blocking(listing, project, path, store)
+        result = await ctx.blocking(listing, project, path, store)
+        try:
+            ctx.here_only(request)
+        except ctx.ApiError:
+            result["remote"] = True
+        return result
 
     def kept_build(hub, bid):
         found = builds(hub).get(bid) if BUILD_ID.fullmatch(bid) else None
@@ -299,6 +309,7 @@ def routes(ctx) -> list:
         except BaseException:  # no row for a link that never ran
             await done(share.revoke, project, sid)
             raise
+        statlog.activity(project, "share.on", rel)
         return {"id": sid, "url": sharing.url(sid)}, 201
 
     @ctx.api

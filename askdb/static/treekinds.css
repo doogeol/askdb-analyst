@@ -3,11 +3,11 @@
    every name colour is at least 4.5:1 on the sidebar, hover, press and selected backgrounds (tests/test_treekinds.py).
    Rows carry data-kind; the switch in 설정 > 화면 sets data-kinds on the root. */
 :root{
---tk-folder:#7A4A00;--tk-note:#1F4F94;--tk-chat:#1E1C18;--tk-dash:#6A3D9A;--tk-src:#0B5F63;--tk-unfiled:#5C574D;--tk-pinned:#8A2F5C;--tk-archived:#625D52;--tk-dot:#2A6B2E}
+--tk-folder:#78501A;--tk-note:#1F4F94;--tk-chat:#1B3240;--tk-dash:#6A3D9A;--tk-src:#0B5F63;--tk-unfiled:#4E6270;--tk-pinned:#813D67;--tk-archived:#52626C;--tk-dot:#2A6B2E}
 @media screen{:root[data-theme=dark]{
---tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#ECE9E2;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#A8A397;--tk-pinned:#F0A3C4;--tk-archived:#A39E91;--tk-dot:#84CC86}}
+--tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#E5EEF4;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#B1BFC9;--tk-pinned:#F0A3C4;--tk-archived:#A9B9C6;--tk-dot:#84CC86}}
 @media screen and (prefers-color-scheme:dark){:root:not([data-theme]){
---tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#ECE9E2;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#A8A397;--tk-pinned:#F0A3C4;--tk-archived:#A39E91;--tk-dot:#84CC86}}
+--tk-folder:#E8B766;--tk-note:#8DB9F0;--tk-chat:#E5EEF4;--tk-dash:#CDA9F0;--tk-src:#6FD0CB;--tk-unfiled:#B1BFC9;--tk-pinned:#F0A3C4;--tk-archived:#A9B9C6;--tk-dot:#84CC86}}
 
 [data-kind=folder]{--kind-ink:var(--tk-folder);--kind-w:600}
 [data-kind=note]{--kind-ink:var(--tk-note);--kind-w:400}

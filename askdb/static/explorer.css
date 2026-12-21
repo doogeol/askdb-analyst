@@ -3,9 +3,17 @@
 .ex{display:flex;flex-direction:column;flex:1 1 auto;height:100%;min-width:0;min-height:0;background:var(--bg-subtle);color:var(--ink);font:var(--f-ui);user-select:none;-webkit-user-select:none}
 
 .ex .ex-cap{margin:0;font:var(--f-cap);color:var(--ink3)}
-.ex-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);height:calc(var(--sp-7) + var(--sp-1));padding:0 var(--sp-2) 0 var(--sp-4)}
-.ex-head>.ex-cap{white-space:nowrap}
-.ex-acts{display:flex;align-items:center;gap:2px}
+.ex-head{flex:none;display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-3) var(--sp-3) var(--sp-2)}
+.ex .ex-head .btn.iconbtn{flex:none;width:var(--ctl);min-height:var(--ctl)}
+.ex-head .ex-new{flex:1;min-width:0;padding-inline:var(--sp-2);gap:var(--sp-1);border-color:var(--accent-edge);
+  background:var(--accent-soft);color:var(--accent-ink)}
+.ex-head .ex-new:is(:hover,:focus-visible){color:var(--on-accent);background:var(--accent-fill);border-color:transparent}
+.ex-controls{display:flex;flex:none;align-items:center;justify-content:flex-end;margin:0 var(--sp-3) var(--sp-1);
+  padding-bottom:var(--sp-1);border-bottom:1px solid var(--line)}
+.ex-controls>.tf-bar{flex:1 1 0;padding-inline:0}
+.ex-acts{display:flex;align-items:center;gap:2px;flex:none}
+.ex:has(.ex-empty:not([hidden])) .ex-controls{display:none}
+@media (max-height:520px){.ex .ex-head{padding-block:var(--sp-1)}.ex-controls{margin-bottom:0;padding-bottom:0}}
 .ex .ex-act[aria-expanded=true]{background:var(--bg-sunken);color:var(--ink)}
 
 .ex-search{flex:none;position:relative;display:flex;align-items:center;margin:0 var(--sp-2) var(--sp-2)}
@@ -29,7 +37,29 @@
 
 .ex-row{position:relative;flex:none;display:flex;align-items:center;gap:var(--sp-1);height:var(--row);margin:0 var(--sp-2);padding-right:2px;border-radius:var(--r-1);color:var(--ink);cursor:pointer;scroll-margin:var(--sp-1);transition:background-color var(--t-1) var(--ease)}
 /* Indent guides, one per level above the row, under the chevron of each folder above. */
-.ex-row::before{content:"";position:absolute;top:0;bottom:0;left:12px;width:calc(var(--ex-depth,0) * 16px);background:repeating-linear-gradient(to right,var(--line) 0 1px,transparent 1px 16px);pointer-events:none}
+/* Keep the existing tree hit targets. One tiled dot per level, independent of the number of rows. */
+:is(.ex-row,.wk-trow,.cat-row){--branch-step:16px}
+.ex-row{--branch-depth:var(--ex-depth,0);--branch-x:12px;padding-inline-start:calc(4px + var(--branch-depth) * var(--branch-step))}
+:is(.ex-row,.wk-trow).tf-deep{--branch-step:10px}
+:is(.ex-row,.wk-trow,.cat-row).tf-end::before{
+  clip-path:polygon(0 0,100% 0,100% 50%,calc(100% - var(--branch-step)) 50%,calc(100% - var(--branch-step)) 100%,0 100%)}
+:is(.ex-row,.wk-trow,.cat-row).tf-path{color:var(--accent-ink);font-weight:var(--w-med)}
+.wk-trow{--branch-depth:var(--wk-depth,0);--branch-x:14px}
+.cat-row{--branch-depth:0;--branch-x:10px}
+.cat-row.cat-d2{--branch-depth:1}
+.cat-row.cat-d3{--branch-depth:2}
+:is(.ex-row,.wk-trow,.cat-row):not([aria-level="1"])::before{
+  content:"";position:absolute;inset-block:0;left:var(--branch-x);pointer-events:none;
+  width:calc(var(--branch-depth)*var(--branch-step));color:var(--ink3);opacity:.6;
+  background:radial-gradient(circle at 1px 2px,currentColor .85px,transparent 1px) 0 0/var(--branch-step) 4px repeat}
+:is(.ex-row,.wk-trow,.cat-row):not([aria-level="1"])::after{
+  content:"";position:absolute;top:50%;left:calc(var(--branch-x) + var(--branch-depth)*var(--branch-step) - var(--branch-step) + 1px);
+  width:7px;border-top:1px dotted var(--ink3);pointer-events:none}
+:is(.ex-row,.wk-trow,.cat-row):is(:hover,:focus-within,[aria-selected=true],.is-open,.is-picked,.tf-path,.tf-under)::before{
+  color:var(--accent-ink);opacity:1;background-image:radial-gradient(circle at 1px 2px,currentColor 1.2px,transparent 1.3px)}
+:is(.ex-row,.wk-trow,.cat-row):is(:hover,:focus-within,[aria-selected=true],.is-open,.is-picked,.tf-path,.tf-under)::after{
+  border-color:var(--accent-ink)}
+@media(forced-colors:active){:is(.ex-row,.wk-trow,.cat-row)::before{forced-color-adjust:none;color:CanvasText}}
 .ex-row:hover{background:var(--bg-sunken)}
 .ex-row:active{background:var(--bg-press)}
 .ex-row[aria-selected=true]{background:var(--accent-soft);color:var(--accent-ink)}
@@ -67,7 +97,7 @@
 .ex-main.ex-drop{border-color:var(--accent)}
 .ex-row.ex-drop-before{box-shadow:inset 0 2px 0 var(--accent)}
 .ex-row.ex-drop-after{box-shadow:inset 0 -2px 0 var(--accent)}
-.ex-hole.ex-drop{outline:2px solid var(--focus);outline-offset:-2px;background:var(--accent-soft)}
+
 .ex-row.is-dragging,.ex-row.is-cut{opacity:.5}
 
 /* A folder's count, picked rows, the bar of bulk actions, the line of an empty folder. */
@@ -79,9 +109,9 @@
 .ex-bar[hidden]{display:none}
 .ex-barcount{font:var(--f-ui);font-weight:var(--w-med);color:var(--accent-ink)}
 .ex-barbtns{display:flex;flex-wrap:wrap;align-items:center;gap:2px}
-.ex-hole{flex:none;display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm);margin:0 var(--sp-2);border-radius:var(--r-1);font:var(--f-meta);color:var(--ink3)}
-.ex .ex-holebtn{margin:0;padding:0 var(--sp-1);border:0;background:transparent;color:var(--accent-ink);font:inherit;text-decoration:underline;cursor:pointer}
-.ex .ex-holebtn:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.ex-row .ex-hole{flex:none;color:var(--accent);margin-left:var(--sp-1)}
+.ex-row .ex-hole:hover{background:var(--accent-soft);color:var(--accent-ink)}
+.ex-row:has(.ex-hole:not([hidden]))>.ex-count{display:none}
 .ex .ex-act[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
 .ex-results .ex-section{padding-left:var(--sp-2)}
 
@@ -138,13 +168,13 @@ input.org-name[aria-invalid=true]{border-color:var(--crit)}
 
 /* App mode (the drawer): the field is always there, no hover to rely on; heights come from the tokens. */
 :root[data-mode=app] .ex{font:var(--f-chat)}
-:root[data-mode=app] .ex-head{height:var(--head)}
+:root[data-mode=app] .ex-head{padding-block:var(--sp-1) var(--sp-2)}
 :root[data-mode=app] .ex .ex-input{padding-left:calc(var(--sp-2) + 16px + var(--sp-2));font-size:16px}
 :root[data-mode=app] .ex-row{padding-right:0}
 :root[data-mode=app] .ex .ex-more{opacity:1}
 :root[data-mode=app] .ex-snippet{font:var(--f-ui)}
 :root[data-mode=app] .ex-pick{font:var(--f-chat)}
-:root[data-mode=app] .ex-hole{min-height:var(--row)}
+:root[data-mode=app] .ex-row .ex-hole{min-height:var(--row)}
 :root[data-mode=app] .ex-bar .btn{min-height:var(--row)}
 :root[data-mode=app] .org-chat{flex-wrap:wrap}
 :root[data-mode=app] .org-to{max-width:100%;width:100%}

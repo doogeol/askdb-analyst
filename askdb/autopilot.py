@@ -198,6 +198,34 @@ def asked_back(found) -> bool:
     return found is not None and bool(getattr(found, "clarification", None) or asks_person(getattr(found, "text", "")))
 
 
+DIRECT = ("사람에게 다시 묻지 마세요. 현재 질문과 자료로 판단할 수 있는 범위에서 가장 타당한 기준을 고르세요. "
+          "그 기준을 assumptions에 기록하고, 판단할 수 없는 부분은 이유와 함께 설명하세요.")
+
+
+async def direct_answer(once, extra):
+    """Retry a legacy clarification once. This does not approve a plan, change scope or enable autopilot."""
+    first, error = await once(extra)
+    if error or not first or not first.clarification:
+        return first, error
+    second, error = await once(with_note(extra, DIRECT))
+    if error or not second:
+        return second, error
+    if second.clarification:
+        for candidate in (second, first):
+            body = (candidate.text or "").strip()
+            if body and body != candidate.clarification and not asks_person(body):
+                second = candidate
+                break
+        else:
+            second.text = "현재 자료에서 답을 뒷받침할 근거를 찾지 못했습니다. 자료 범위와 마지막 동기화 시각을 확인하세요."
+        second.clarification = None
+    if not second.assumptions:
+        second.assumptions = ["추가 조건 없이 현재 질문과 선택한 자료 범위를 기준으로 해석했습니다."]
+    second.input_tokens += first.input_tokens if second is not first else 0
+    second.output_tokens += first.output_tokens if second is not first else 0
+    return second, error
+
+
 async def chat_answer(once, extra, log: dict):
     """(answer, error) of one question in the mode. `once(extra)` asks the model; a reply that asks the person
     is asked once more with `RETRY`, and a second one is ended with what it has and its question kept open."""

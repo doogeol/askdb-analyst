@@ -238,9 +238,9 @@ def test_a_read_that_ran_out_of_time_is_tried_again(shop, monkeypatch, inline):
     project, data = shop
     (data / "r.pdf").write_bytes(b"%PDF-1.4 whatever")
     with monkeypatch.context() as patch:
-        patch.setattr(extract, "text_of", lambda path: (_ for _ in ()).throw(extract.Unreadable("시간 초과(60초)")))
+        patch.setattr(extract, "text_of", lambda path, step=None: (_ for _ in ()).throw(extract.Unreadable("시간 초과(60초)")))
         model.sync(project)
-    monkeypatch.setattr(extract, "text_of", lambda path: ("보고서 본문", []))
+    monkeypatch.setattr(extract, "text_of", lambda path, step=None: ("보고서 본문", []))
     assert model.sync(project)["reused_files"] == 0
     con = duckdb.connect(str(project.warehouse), read_only=True)
     try:

@@ -14,8 +14,10 @@ from __future__ import annotations
 import codecs
 import contextvars
 import datetime as dt
+import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -62,6 +64,15 @@ NONE = "이 질문에서 실시간으로 읽을 수 있는 사이트가 없습�
 BEFORE = "실시간으로 읽지 못했습니다: "
 AFTER = " 모아 둔 자료(run_sql)로 답하고, 실시간으로 읽지 못했다고 답에 적어라."
 NO_INVENTING = "사이트에 실제로 있는 링크만 읽을 수 있습니다. find_pages·site_search·sitemap 의 결과나 읽은 페이지의 links 를 쓰세요."
+# 딥리서치 sub-questions (a Reader with `research`): pages one sub-question read are kept for the others of the same
+# research (same site, same address, a short time), a host that answered slowly twice is skipped with a note, a
+# question that keeps reading without getting anything new is told to answer, and '바로 쓰기' stops reading.
+SHARED_TIME = 1800  # seconds a page read by one sub-question serves the others of the research
+SLOW_PAGE, SLOW_TIMES = 8.0, 2  # seconds that make a read slow; slow reads of one host after which it is skipped
+SLOW = "느린 사이트라 건너뜀"
+NO_NEW = 3  # reads in a row that brought nothing new (the same page again, a failure) before the question is told
+NOTHING_NEW = "새로 얻는 것이 없어 더 읽지 않습니다. 지금까지 읽은 것으로 답하세요."
+WRITING_NOW = "조사를 마무리하는 중입니다. 더 읽지 말고 지금까지 읽은 것으로 바로 답하세요."
 
 
 # The 딥리서치 sub-question this run answers: (research id, its share of pages, of page requests).
@@ -217,7 +228,8 @@ def event_of(item) -> dict:
     return {"t": "web", "kind": "page", "source": str(item.get("source", ""))[:200],
             "url": str(item.get("url", ""))[:500], "at": item.get("fetched_at", ""),
             "title": str(item.get("title", ""))[:200], "state": "ok", "reason": "", "cached": bool(item.get("cached")),
-            "chars": int(item.get("chars") or 0), **({"rendered": True} if item.get("rendered") else {})}
+            "chars": int(item.get("chars") or 0), **({"rendered": True} if item.get("rendered") else {}),
+            }
 
 
 def _clean(text: str) -> str:
@@ -352,9 +364,14 @@ class Reader:
         self.tried: list[str] = []
         self.events: list[dict] = []  # what each call did, content-free: the tool server writes them to the trace
         self.values: set[str] = set()  # words of this question's SQL result values (site_search refuses them)
+        self.folder = None  # the research's folder: shared pages, slow hosts, the '바로 쓰기' mark
+        self.dry = 0  # reads in a row that brought nothing new
+        self.slow: dict[str, int] = {}
         if research:
             for sql, rows in _research_rows(project, research):
                 self.note_rows(sql, rows)
+            if re.fullmatch(r"r[0-9a-f]{10}", str(research)):
+                self.folder = project.root / "research" / str(research)
 
     def note_rows(self, sql: str, rows) -> None:
         """Remember the words of a SELECT's values. The data map (`agents.*`) and prose are left out."""
@@ -506,6 +523,7 @@ class Reader:
             hit = self.cache.get(url)
             if hit and time.monotonic() - hit[0] <= CACHE_TIME:
                 self.cache.move_to_end(url)
+                self.dry += 1  # the same page again: nothing new for this question
                 return hit[1]
             old = self.failed.get(url)
             if old and time.monotonic() - old[0] <= CACHE_TIME:
@@ -514,7 +532,91 @@ class Reader:
                 raise Refused(old[1], event)
         return None
 
+    def _research_checks(self, site: _Site, url: str) -> None:
+        """A 딥리서치 sub-question's own stops (see SHARED_TIME): '바로 쓰기', nothing new, a slow host."""
+        if self.folder is None:
+            return
+        if (self.folder / "write-now").exists():
+            raise self._fail(WRITING_NOW, url, site.name)
+        with self.lock:
+            dry = self.dry
+        if dry >= NO_NEW:
+            raise self._fail(NOTHING_NEW, url, site.name)
+        host = (urlsplit(url).hostname or "").lower()
+        if self._slow_count(host) >= SLOW_TIMES:
+            raise self._fail(f"{SLOW} ({host}): 이 사이트는 이번 조사에서 답이 느려 더 읽지 않습니다", url, site.name)
+
+    def _slow_count(self, host: str) -> int:
+        shared = {}
+        if self.folder is not None:
+            try:
+                shared = json.loads((self.folder / "slow.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                shared = {}
+        with self.lock:
+            return max(self.slow.get(host, 0), int(shared.get(host, 0)) if isinstance(shared, dict) else 0)
+
+    def _note_slow(self, host: str) -> None:
+        with self.lock:
+            self.slow[host] = self.slow.get(host, 0) + 1
+            count = self.slow[host]
+        if self.folder is None or not self.folder.is_dir():
+            return
+        path = self.folder / "slow.json"
+        try:
+            shared = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            shared = {}
+        if not isinstance(shared, dict):
+            shared = {}
+        shared[host] = max(int(shared.get(host, 0)), count)
+        tmp = path.with_name(f".slow.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_text(json.dumps(shared), encoding="utf-8", newline="\n")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _dry(self, new: bool) -> None:
+        with self.lock:
+            self.dry = 0 if new else self.dry + 1
+
+    def _shared_path(self, site: _Site, url: str):
+        if self.folder is None:
+            return None
+        key = hashlib.sha256(f"{site.name}\n{url}".encode("utf-8")).hexdigest()[:32]
+        return self.folder / "pages" / f"{key}.json"
+
+    def _shared(self, site: _Site, url: str) -> dict | None:
+        """The page as another sub-question of this research read it (same site, same address, not too old)."""
+        path = self._shared_path(site, url)
+        if path is None:
+            return None
+        try:
+            if time.time() - path.stat().st_mtime > SHARED_TIME:
+                return None
+            page = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(page, dict) or page.get("source") != site.name or not isinstance(page.get("text"), str):
+            return None
+        return page
+
+    def _share_page(self, site: _Site, url: str, page: dict) -> None:
+        path = self._shared_path(site, url)
+        if path is None or not self.folder.is_dir():
+            return
+        try:
+            path.parent.mkdir(exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+            tmp.write_text(json.dumps({k: v for k, v in page.items() if k not in ("ms", "render_ms")},
+                                      ensure_ascii=False), encoding="utf-8", newline="\n")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def _reserve(self, site: _Site, url: str) -> None:
+        self._research_checks(site, url)
         with self.lock:
             flying = sum(s.inflight for s in self.sites.values())
             if ((self.most_pages is not None and self.pages + flying >= self.most_pages)
@@ -530,13 +632,32 @@ class Reader:
 
     def _load(self, site: _Site, url: str) -> dict:
         """Fetch one page (the reservation is taken); remembers a failure for a minute."""
+        host = (urlsplit(url).hostname or "").lower()
         try:
+            shared = self._shared(site, url)
+            if shared is not None:  # read by another sub-question of this research: no request
+                with self.lock:
+                    site.pages += 1
+                    self.cache[url] = (time.monotonic(), shared)
+                self._dry(True)
+                return {**shared, "shared": True}
+            began = time.monotonic()
             try:
                 page = self._fetch(site, url)
             except website.Failed as exc:
+                self._dry(False)
+                if time.monotonic() - began >= SLOW_PAGE:
+                    self._note_slow(host)
                 raise self._remember(url, site.name, _friendly(exc)) from None
             except (RuntimeError, ValueError) as exc:  # an address that may not be contacted
+                self._dry(False)
                 raise self._remember(url, site.name, str(exc)) from None
+            took = time.monotonic() - began
+            page["ms"] = int(took * 1000)
+            if took >= SLOW_PAGE:
+                self._note_slow(host)
+            self._dry(True)
+            self._share_page(site, url, page)
             with self.lock:
                 site.pages += 1
                 for key in {url, page["url"]}:
@@ -573,6 +694,7 @@ class Reader:
                 "tables": doc.tables, "links": links, "anchors": anchors}
         if drawn:
             page["rendered"] = True
+            page["render_ms"] = int(getattr(doc, "render_ms", 0) or 0)
         return page
 
     def _draw(self, site: _Site, final: str, doc) -> tuple[object, bool]:
@@ -601,8 +723,10 @@ class Reader:
         meter = {"requests": room, "used": 0, "bytes": 0}
         token = webrender.METER.set(meter)
         drawn = None
+        began = time.monotonic()
         try:
             drawn_doc, drawn = webrender.draw(site.source, final, site.job.network, seconds=left)
+            drawn_doc.render_ms = int((time.monotonic() - began) * 1000)
         finally:
             webrender.METER.reset(token)
             used = max(meter["used"], drawn.requests if drawn else 0)
@@ -636,6 +760,7 @@ class Reader:
 
     def read(self, url: str, start: int = 0, query: str = "", full: bool = False) -> dict:
         site, url = self._check(url)
+        self._research_checks(site, url)  # also before a page this question already has (no read, but no news)
         start = max(int(start or 0), 0)
         query = _line(query, 200)
         page = self._cached(url)
@@ -647,6 +772,8 @@ class Reader:
         self._offer(result["links"])
         self._try(f"read_web {page['url']}")
         event = event_of(result)
+        if not cached:  # how long the read and its drawing took: the 성능 panel's numbers (no text)
+            event.update({k: int(page[k]) for k in ("ms", "render_ms") if type(page.get(k)) is int})
         with self.lock:
             self.events.append(event)
         result["used"] = self.summary()
@@ -738,6 +865,7 @@ class Reader:
         for n, raw in enumerate(wanted):
             try:
                 site, url = self._check(raw)
+                self._research_checks(site, url)
                 page = self._cached(url)
                 if page is None:
                     self._reserve(site, url)
@@ -804,7 +932,9 @@ class Reader:
             with self.lock:
                 self.events.append({"t": "web", "kind": "page", "source": page["source"][:200], "url": page["url"][:500],
                                     "at": page["fetched_at"], "title": page["title"][:200], "state": "ok", "reason": "",
-                                    "cached": bool(item.get("cached")), "chars": given, **drawn})
+                                    "cached": bool(item.get("cached")), "chars": given, **drawn,
+                                    **({k: int(page[k]) for k in ("ms", "render_ms") if type(page.get(k)) is int}
+                                       if not item.get("cached") else {})})
             self._try(f"read_web {page['url']}")
         self._offer(offered)
         result = {"notice": NOTICE, "mark": fence.mark, "pages": out,

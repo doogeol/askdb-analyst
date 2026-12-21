@@ -37,6 +37,7 @@
 //                                                .../svg/{n}); null leaves it a plain code block
 //     diagram(code, lang) -> Node                optional: a top-level `mermaid` or `diagram` fence (the wiki's own drawing).
 //     schedule(code, lang, block) -> Node        optional: a top-level `kanban` or `timeline` fence (scheduleview.js). Absent: codeBlock.
+//     mindmap(code) -> Node                      optional: a top-level `mindmap` fence (an indented outline, design mindmap §3); without it a code block.
 //     deck(code, slidesIndex) -> Node            a top-level `slides` fence; counted from 0, the n of ?block={n}
 //     table(align, head, rows) -> Node           align: as above, with "right" filled in for columns that
 //                                                look numeric; head: Node[][] (one list per column);
@@ -921,6 +922,7 @@ function drawBlock(block, ctx, seen, top, zone) {
         if (drawn) return drawn;
         return ctx.codeBlock(block.text, { lang: block.lang || sniff(block.text) });
       }
+      if (top && block.lang === "mindmap" && ctx.mindmap) return ctx.mindmap(block.text);
       if (top && (block.lang === "mermaid" || block.lang === "diagram" || block.lang === "wave") && ctx.diagram) return ctx.diagram(block.text, block.lang);
       if (top && (block.lang === "kanban" || block.lang === "timeline") && ctx.schedule) return ctx.schedule(block.text, block.lang, block);
       if (top && block.lang === "slides") return ctx.deck(block.text, seen.slides++);

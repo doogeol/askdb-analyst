@@ -1,0 +1,129 @@
+/* The mind map (design mindmap §7.5, §12): classes only, colours from the one look (look.css), no inline style. */
+
+/* --- the inline figure ------------------------------------------------------------------------------------------ */
+.mm-fig{margin:var(--sp-4) 0;border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-raised);overflow:hidden}
+.mm-fig>figcaption{padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink3);border-top:1px solid var(--line)}
+.mm-bar{display:flex;flex-wrap:wrap;gap:var(--sp-1);align-items:center;padding:var(--sp-1) var(--sp-2);border-bottom:1px solid var(--line)}
+.mm-bar .grow{flex:1}
+.mm-stage{position:relative;height:420px;min-height:160px;overflow:hidden;background:var(--lk-paper);touch-action:none}
+.mm-stage.is-flex{height:auto;flex:1;min-height:0}
+.mm-svg{display:block;width:100%;height:100%;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none}
+.mm-svg.is-panning{cursor:grabbing}
+.mm-fig .mm-stage,.mm-fig .mm-svg{touch-action:pan-y}   /* in the page, one finger still scrolls it */
+.mm-svg:focus{outline:none}
+.mm-svg:focus-visible{outline:2px solid var(--lk-focus);outline-offset:-2px}
+.mm-note{margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink3)}
+
+/* --- nodes and links -------------------------------------------------------------------------------------------- */
+.mm-link{fill:none;stroke:var(--lk-rule2);stroke-width:var(--lk-sw-thick)}
+.mm-node{cursor:pointer}
+.mm-node:focus{outline:none}
+.mm-node rect{fill:var(--lk-node);stroke:var(--lk-muted);stroke-width:var(--lk-sw-edge)}
+.mm-node text{fill:var(--lk-ink);font:var(--f-cap);font-size:14px;text-anchor:middle;pointer-events:none}
+.mm-node.is-root text{font-size:16px;font-weight:700}
+.mm-node:focus-visible rect,.mm-node.is-selected rect{stroke:var(--lk-focus);stroke-width:3}
+.mm-node.mm-hit rect{stroke:var(--lk-focus);stroke-width:2.5}
+.mm-node.mm-hit-now rect{stroke:var(--lk-focus);stroke-width:4}
+.is-finding .mm-node:not(.mm-hit){opacity:.35}
+.is-finding .mm-link{opacity:.3}
+.mm-t-blue rect{fill:var(--lk-blue-t);stroke:var(--lk-blue)}
+.mm-t-green rect{fill:var(--lk-green-t);stroke:var(--lk-green)}
+.mm-t-orange rect{fill:var(--lk-orange-t);stroke:var(--lk-orange)}
+.mm-t-purple rect{fill:var(--lk-purple-t);stroke:var(--lk-purple)}
+.mm-t-teal rect{fill:var(--lk-teal-t);stroke:var(--lk-teal)}
+.mm-t-red rect{fill:var(--lk-red-t);stroke:var(--lk-red)}
+.mm-t-acc rect{fill:var(--lk-acctint);stroke:var(--lk-acc)}
+.mm-t-gray rect{fill:var(--lk-gray-t);stroke:var(--lk-gray);stroke-dasharray:var(--lk-dash-dashed)}
+.mm-link.mm-t-blue{stroke:var(--lk-blue)}
+.mm-link.mm-t-green{stroke:var(--lk-green)}
+.mm-link.mm-t-orange{stroke:var(--lk-orange)}
+.mm-link.mm-t-purple{stroke:var(--lk-purple)}
+.mm-link.mm-t-teal{stroke:var(--lk-teal)}
+.mm-link.mm-t-red{stroke:var(--lk-red)}
+.mm-link.mm-t-gray{stroke:var(--lk-gray);stroke-dasharray:var(--lk-dash-dashed)}
+.mm-proposed rect{stroke-dasharray:var(--lk-dash-dashed);stroke-width:2.5}
+.mm-proposed.mm-off{opacity:.45}
+.mm-link.mm-proposed{stroke-dasharray:var(--lk-dash-dashed)}
+.mm-more text{font-style:italic}
+
+/* the fold knob on the outer side of a node, and the edit knobs */
+.mm-knob circle,.mm-plus circle,.mm-info circle{fill:var(--lk-paper);stroke:var(--lk-muted);stroke-width:var(--lk-sw-edge)}
+.mm-knob text,.mm-plus text,.mm-info text{fill:var(--lk-ink);font-size:11px;font-weight:700;text-anchor:middle;pointer-events:none}
+.mm-knob,.mm-plus,.mm-info{cursor:pointer}
+.mm-knob:hover circle,.mm-plus:hover circle,.mm-info:hover circle,.mm-knob:focus-visible circle{stroke:var(--lk-focus);stroke-width:3}
+.mm-plus,.mm-info{display:none}
+/* in edit mode only the chosen, hovered or focused node shows its + and i: on every node they crowd the links */
+.mm-editing .mm-node:is(.is-selected,:hover,:focus-within) .mm-plus,.mm-editing .mm-node:is(.is-selected,:hover,:focus-within) .mm-info{display:inline}
+
+.mm-enter{animation:mm-in var(--t-2, .2s) ease-out}
+@keyframes mm-in{from{opacity:0}}
+@media (prefers-reduced-motion:reduce){.mm-enter{animation:none}}
+
+/* drag in the edit mode */
+.mm-ghost{opacity:.7;pointer-events:none}
+.mm-ghost rect{stroke-dasharray:var(--lk-dash-dashed)}
+.mm-node.mm-drop rect{stroke:var(--lk-focus);stroke-width:4}
+.mm-node.mm-nodrop{opacity:.35;cursor:not-allowed}
+.mm-dropline{stroke:var(--lk-focus);stroke-width:4;pointer-events:none}
+
+/* --- the minimap ------------------------------------------------------------------------------------------------- */
+.mm-mini{position:absolute;left:var(--sp-3);bottom:var(--sp-3);width:180px;height:120px;border:1px solid var(--line);border-radius:var(--r-2);
+  background:var(--bg-raised);opacity:.95;cursor:pointer;touch-action:none}
+.mm-mini rect{fill:var(--lk-gray-t);stroke:var(--lk-gray);stroke-width:1}
+.mm-mini .mm-t-blue{fill:var(--lk-blue-t);stroke:var(--lk-blue)}
+.mm-mini .mm-t-green{fill:var(--lk-green-t);stroke:var(--lk-green)}
+.mm-mini .mm-t-orange{fill:var(--lk-orange-t);stroke:var(--lk-orange)}
+.mm-mini .mm-t-purple{fill:var(--lk-purple-t);stroke:var(--lk-purple)}
+.mm-mini .mm-t-teal{fill:var(--lk-teal-t);stroke:var(--lk-teal)}
+.mm-mini .mm-t-red{fill:var(--lk-red-t);stroke:var(--lk-red)}
+.mm-mini .mm-t-acc{fill:var(--lk-acctint);stroke:var(--lk-acc)}
+.mm-mini .mm-mini-view{fill:none;stroke:var(--lk-focus);stroke-width:2}
+.mm-mini[hidden]{display:none}
+
+/* --- the large view (a dialog) ----------------------------------------------------------------------------------- */
+#dlg.mm-dialog{width:min(1480px,98vw);max-width:98vw;height:min(94vh,1000px);max-height:94vh}
+#dlg.mm-dialog form{flex:1;min-height:0}
+#dlg.mm-dialog header{padding:var(--sp-3) var(--sp-3) var(--sp-1) var(--sp-5)}
+#dlg.mm-dialog .dlg-body{flex:1;padding:0 var(--sp-3) var(--sp-3);gap:var(--sp-2);overflow:hidden}
+:root[data-mode=app] #dlg.mm-dialog{height:92dvh;max-height:92dvh}
+.mm-head{display:flex;flex-wrap:wrap;gap:var(--sp-1);align-items:center}
+.mm-head .input{width:160px}
+.mm-head .mm-count{font:var(--f-meta);color:var(--ink3);min-width:3.5em}
+.mm-head .mm-state{font:var(--f-meta);color:var(--ink3)}
+.mm-head [aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+.mm-main{position:relative;flex:1;min-height:0;display:flex;border:1px solid var(--line);border-radius:var(--r-2);overflow:hidden}
+.mm-main .mm-stage{flex:1;height:auto;min-height:0;position:relative}
+.mm-drawer{flex:none;width:320px;max-width:46%;overflow:auto;padding:var(--sp-3) var(--sp-4);border-left:1px solid var(--line);background:var(--bg-raised);display:flex;flex-direction:column;gap:var(--sp-3)}
+.mm-drawer[hidden]{display:none}
+.mm-drawer h3{margin:0;font:var(--f-h3);overflow-wrap:anywhere}
+.mm-drawer .mm-path{margin:0;font:var(--f-meta);color:var(--ink3);overflow-wrap:anywhere}
+.mm-drawer .mm-words{display:flex;gap:var(--sp-1);flex-wrap:wrap}
+.mm-drawer ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.mm-drawer .mm-gone{text-decoration:line-through;color:var(--ink3)}
+.mm-drawer textarea,.mm-drawer input{width:100%}
+.mm-actions{display:flex;flex-direction:column;gap:var(--sp-1);align-items:stretch}
+.mm-notes,.mm-status{display:flex;flex-direction:column;gap:var(--sp-1)}
+.mm-status{font:var(--f-meta);color:var(--ink3)}
+.mm-strip{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle);font:var(--f-meta);color:var(--ink2)}
+.mm-strip.warn{border-color:var(--warn);background:var(--warn-soft)}
+.mm-strip .grow{flex:1}
+.mm-sheet{position:absolute;inset:0;z-index:3;display:flex;align-items:center;justify-content:center;background:var(--scrim)}
+.mm-sheet>div{width:min(460px,92%);display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-5);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg-raised);box-shadow:var(--e-3)}
+.mm-sheet h3{margin:0;font:var(--f-h3)}
+.mm-sheet p{margin:0}
+.mm-sheet .mm-choice{display:flex;flex-direction:column;gap:var(--sp-1);align-items:stretch;text-align:left}
+.mm-sheet .mm-choice small{font:var(--f-meta);color:var(--ink3);white-space:normal}
+
+/* in-place rename (edit mode): the box is put over the node by custom properties, set from the script */
+.mm-edit-layer{position:absolute;inset:0;pointer-events:none}
+.mm-rename{position:absolute;left:var(--mm-x,0);top:var(--mm-y,0);width:var(--mm-w,160px);pointer-events:auto}
+.mm-rename input{width:100%;box-sizing:border-box}
+
+/* what the person sees when a map cannot be drawn */
+.mm-empty{margin:0;padding:var(--sp-3);font:var(--f-meta);color:var(--ink3)}
+
+@media (max-width:760px){
+  .mm-drawer{position:absolute;right:0;top:0;bottom:0;width:min(320px,86%);max-width:86%;z-index:2;box-shadow:var(--e-3)}
+  .mm-mini{width:120px;height:80px}
+}
+@media print{.mm-bar,.mm-mini{display:none}}

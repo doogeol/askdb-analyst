@@ -11,6 +11,7 @@
 import { h, btn, icon, num, dataTable, summary } from "./ui.js";
 import * as files from "./files.js";
 import { thumb, openPicture, openTable, stamp } from "./imgread.js";
+import { stemOf } from "./wikipath.js";
 // A snippet only 의미 검색 found: no word of the question is in it (설정 › 의미 검색).
 export const MEANING_TITLE = "질문과 같은 단어는 없지만 뜻이 비슷해서 찾은 자료입니다.";
 // How a snippet was found (item.found; an answer of 0.8.4 has only by: "meaning"): the chip's word and its title.
@@ -85,7 +86,12 @@ function span(item) {
 }
 
 const rangeText = ({ from, to }) => (from ? `${from}${to && to !== from ? `–${to}` : ""}행` : "");
-const wikiPage = (item) => String(item.path || "").replace(/\.md$/, "");
+const wikiPage = (item) => stemOf(item.path);
+// A page of a repository's own wiki (gitwiki.py): "repo › 위키 › Getting Started".
+const REPO_WIKI = "(위키)/";
+const repoWiki = (item) => item.source !== "wiki" && String(item.path || "").startsWith(REPO_WIKI);
+const repoWikiPage = (item) => String(item.path).slice(REPO_WIKI.length).replace(/\.[^./]+$/, "").replace(/-/g, " ");
+const pathLabel = (item) => (repoWiki(item) ? `${item.source} › 위키 › ${repoWikiPage(item)}` : `${item.source}/${item.path}`);
 const total = (result) => `${num(result.rows.length)}${result.truncated ? "+" : ""}`;
 
 // The kind of a source for the row: a word and a glyph (a table, code, a document, a web page).
@@ -103,7 +109,7 @@ function plainLabel(entry, item) {
   if (item.kind === "sql") return "조회 결과";
   if (isTable(item)) return tableLabel(item);
   if (item.source === "wiki") return `위키 · ${wikiPage(item)}`;
-  return [`${item.source}/${item.path}`, rangeText(span(item))].filter(Boolean).join(" ");
+  return [pathLabel(item), rangeText(span(item))].filter(Boolean).join(" ");
 }
 
 function sqlLabel(entry) {
@@ -299,7 +305,7 @@ function itemNode(entry, item, { number, folded }) {
   const name = sql ? h("span", { class: "cite-name plain" }, sqlLabel(entry))
     : h("button", { type: "button", class: "cite-name", "data-key": opener, "aria-label": action.aria,
       "aria-haspopup": action.popup || null, onclick: action.run },
-    item.source === "wiki" ? `위키 · ${wikiPage(item)}` : isTable(item) ? tableLabel(item) : `${item.source}/${item.path}`);
+    item.source === "wiki" ? `위키 · ${wikiPage(item)}` : isTable(item) ? tableLabel(item) : pathLabel(item));
   const where = item.image ? stamp(item) : isTable(item) ? ""
     : !sql && item.source !== "wiki" ? [item.spec, rangeText(span(item))].filter(Boolean).join(" · ") : "";
   const node = h("li", { class: "cite-item", "data-key": key, "data-kind": kind.code ? "code" : sql ? "sql" : "doc", tabindex: "-1" },

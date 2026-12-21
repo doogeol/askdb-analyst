@@ -48,6 +48,9 @@ def main() -> None:
     # With a BOM and CRLF, so that every Windows Notepad shows the Korean text.
     (folder / "README.txt").write_text(text, encoding="utf-8-sig", newline="\r\n")
 
+    for name in ("LICENSE", "NOTICE"):
+        shutil.copyfile(ROOT / name, folder / name)
+
     folders = [folder]
     app = dist / "askdb.app"
     if system == "macos" and app.is_dir():  # built when the desktop extra is installed (askdb.spec)

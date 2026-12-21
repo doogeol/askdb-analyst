@@ -41,7 +41,7 @@ def test_the_menu_has_the_new_row_between_data_and_wiki():
     page = read("index.html")
     menu = re.search(r'<nav id="tabs".*?</nav>', page, re.S).group(0)
     order = re.findall(r'<a data-view="(\w+)"', menu)
-    assert order == ["ask", "dash", "sources", "agent", "hub", "wiki", "settings"]
+    assert order == ["ask", "dash", "wiki", "sources", "agent", "hub", "settings"]
     assert 'id="i-agent"' in page and 'id="v-agent"' in page and 'data-sec="agent"' in page
     assert 'href="/static/agent.css"' in page
 

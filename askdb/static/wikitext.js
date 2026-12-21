@@ -6,7 +6,7 @@ import { partsOf, resolvePage } from "./wikiview.js";
 
 // A link to a page by its relative path, of any depth: `[x](../terms/y.md)`, `[x](b.md)`. Bounded: the label is at
 // most 500 characters (one level of brackets inside), the address 300; longer lines are left as they are.
-const PAGE_LINK = /(?<!!)\[((?:[^[\]\n]|\[[^\]\n]{0,200}\]){0,500})\]\(([^()\s<>\\]{1,300}\.md)\)/g;
+const PAGE_LINK = /(?<!!)\[((?:[^[\]\n]|\[[^\]\n]{0,200}\]){0,500})\]\(([^()\s<>\\]{1,300}\.mdx?)\)/g;
 const MAX_LINE = 5000;
 export const LINK_MARK = "askdb-wiki-link:";
 

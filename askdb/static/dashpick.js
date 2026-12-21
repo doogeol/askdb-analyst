@@ -14,6 +14,7 @@ export function viewsOf(entry) {
 }
 
 const WORDS = { chart: "차트", table: "표", number: "숫자" };
+const REQUIREMENT = { chart: "차트가 있는 답", number: "한 행에 숫자가 있는 답", table: "조회 결과가 있는 답" };
 
 // -> Promise<{chat, entry, view, title} | null>. `want`: only this view is offered (a slot of that kind).
 export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기", want = null } = {}) {
@@ -21,10 +22,12 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
     let done = false;
     const finish = (value) => { if (!done) { done = true; resolve(value); } };
     const chats = (app.state.chats?.nodes || []).filter((n) => n.type === "chat");
-    const list = h("select", { class: "input", id: "dp-chat", "aria-label": "대화" },
+    const needed = REQUIREMENT[want] || REQUIREMENT.table;
+    const list = h("select", { class: "input", id: "dp-chat", "aria-label": "대화", disabled: !chats.length },
       h("option", { value: "" }, chats.length ? "대화를 고르세요" : "대화가 없습니다"),
       chats.map((n) => h("option", { value: n.id }, n.title || "제목 없는 대화")));
     const answers = h("div", { class: "dp-answers", role: "radiogroup", "aria-label": "답" });
+    const guide = h("p", { class: "help" }, chats.length ? `대화를 선택한 뒤 ${needed}을 고르세요.` : `먼저 대화에서 질문해 ${needed}을 받아 보세요.`);
     const views = h("fieldset", { class: "dp-views", hidden: true }, h("legend", null, "보기"));
     const name = h("input", { type: "text", class: "input", id: "dp-name", maxlength: "80", autocomplete: "off",
       placeholder: "비우면 차트 제목이나 질문으로 정합니다", "aria-label": "카드 이름" });
@@ -37,15 +40,16 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
       const found = viewsOf(entry);
       const offered = want ? found.views.filter(([v]) => v === want) : found.views;
       const pick = offered.some(([v]) => v === found.first) ? found.first : offered[0]?.[0];
-      views.replaceChildren(h("legend", null, "보기"), offered.map(([value, label]) => h("label", { class: "check" },
+      views.replaceChildren(h("legend", null, "보기"), ...offered.map(([value, label]) => h("label", { class: "check" },
         h("input", { type: "radio", name: "dp-view", value, checked: value === pick }), label)));
-      views.hidden = false;
+      views.hidden = offered.length < 2;
       submit.disabled = !offered.length;
       why.textContent = offered.length ? "" : `이 답은 ${WORDS[want] || "이"} 보기로 만들 수 없습니다.`;
     };
 
     list.addEventListener("change", async () => {
       chosen = null;
+      why.textContent = "";
       views.hidden = true;
       submit.disabled = true;
       answers.replaceChildren();
@@ -60,20 +64,26 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
         return;
       }
       if (mine !== turn) return;
-      const usable = got.entries.filter(pinnable).reverse();
-      if (!usable.length) { answers.replaceChildren(h("p", { class: "help" }, "이 대화에는 고정할 수 있는 답이 없습니다. 조회 결과가 있는 답만 고를 수 있습니다.")); return; }
-      answers.replaceChildren(usable.map((entry) => {
-        const input = h("input", { type: "radio", name: "dp-answer", value: entry.id, onchange: () => choose(cid, entry) });
+      const usable = got.entries.filter(pinnable).filter((entry) =>
+        !want || viewsOf(entry).views.some(([view]) => view === want)).reverse();
+      if (!usable.length) {
+        answers.replaceChildren(h("p", { class: "help", role: "status" }, `이 대화에는 ${needed}이 없습니다. 다른 대화를 선택하세요.`));
+        return;
+      }
+      answers.replaceChildren(...usable.map((entry) => {
+        const input = h("input", { type: "radio", name: "dp-answer", value: entry.id,
+          checked: usable.length === 1, onchange: () => choose(cid, entry) });
         const rows = entry.result.rows.length;
         return h("label", { class: "check dp-answer" }, input,
           h("span", null, h("strong", null, String(entry.question || "질문 없음").slice(0, 120)),
             h("span", { class: "help" }, ` ${num(rows)}행${entry.chart ? " · 차트" : ""}`)));
       }));
+      if (usable.length === 1) choose(cid, usable[0]);
     });
 
     const dialog = openDialog({
       title, wide: true, onClose: () => finish(null),
-      body: [h("div", { class: "field" }, h("label", { for: "dp-chat" }, "대화"), list), answers, views,
+      body: [h("div", { class: "field" }, h("label", { for: "dp-chat" }, "대화"), list, guide), answers, views,
         h("div", { class: "field" }, h("label", { for: "dp-name" }, "카드 이름"), name),
         h("p", { class: "help" }, `카드는 자료가 바뀌면 다시 계산합니다(행 ${num(500)}개까지). AI는 부르지 않습니다.`), why],
       footer: [btn("취소", () => dialog.close()), submit],

@@ -35,7 +35,7 @@ def test_every_kind_of_object_has_a_pin_button_with_words():
     assert 'iconButton("pin"' in source and '"data-tip"' in source and '"aria-label"' in source and '"data-key"' in source
     ask, show = text("ask.js"), text("show.js")
     for kind in ('{ kind: "code", text }', '{ kind: "diagram", text: code }', '{ kind: "svg", n: index }', '{ kind: "html", n: index }',
-                 '{ kind: "mdtable", n: tables++ }', '{ kind: "chart" }', '{ kind: "number" }', '{ kind: "table" }'):
+                 '{ kind: "mdtable", n }', '{ kind: "chart" }', '{ kind: "number" }', '{ kind: "table" }'):
         assert kind in ask, kind
     assert "markImage(entry, item" in show and 'kind: "image"' in source and 'kind: "answer"' in text("board.js")
     assert "board.pin(cid, entry)" in ask  # the foot button of the whole answer

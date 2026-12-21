@@ -61,7 +61,8 @@ def test_every_address_is_one_of_the_routes():
     assert after_rid <= {"/ledger", "/wiki", "/report.md", "${path}"}, after_rid
     acts = re.findall(r"\bact\([^,]+, [^,]+, (\"[^\"]*\"|`[^`]*`)", js)
     allowed = {'"/clarify"', '"/plan"', '"/approve"', '"/stop"', '"/continue"', '""',
-               "`/questions/${encodeURIComponent(q.id)}/redo`"}
+               "`/questions/${encodeURIComponent(q.id)}/redo`", '"/write-now"', "`/questions/${q}/skip`",
+               "`/questions/${q}/retry`"}
     assert acts and set(acts) <= allowed, set(acts) - allowed
     assert {'"/clarify"', '"/plan"', '"/approve"', '"/stop"', '"/continue"'} <= set(acts)
     assert '"/plan", "PUT"' in js and '"", "DELETE"' in js and '/mode`, "PUT"' in js
@@ -94,7 +95,7 @@ def test_ask_js_hooks_are_few_and_marked():
     assert first.strip().startswith("if (given === undefined && !once && research.on() && !plainNow())")
     assert "return research.start();" in first
     assert "scopeButton.after(research.init(app, { input, after: pendingBox," in ask
-    assert "return research.decorate(cid, entry, h(\"section\", { class: \"entry\" }," in ask
+    assert "return research.decorate(cid, entry, h(\"section\", { class: \"entry\", \"data-revision\": entry.edit_revision" in ask
 
 
 def test_the_switch_and_the_polling():

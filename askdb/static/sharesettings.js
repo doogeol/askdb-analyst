@@ -6,6 +6,7 @@ import { addressLine } from "./qrcode.js";
 import { modeBlock, firewallNote, selfTest, keepFresh, HTTP_NOTE } from "./sharemode.js";
 
 export function shareCard(app, card) {
+  const modeState = {};
   let now = null, failed = null, watching = false;
 
   async function send(path, method, body, done) {
@@ -50,7 +51,7 @@ export function shareCard(app, card) {
     if (!now.allowed) { fill(card, callout("info", h("p", null, now.why))); return; }
     const onoff = switchControl({ label: "링크로 공유 허용", checked: now.enabled, key: "set-share",
       onchange: (next) => (next ? consent() : send("/api/share", "PUT", { enabled: false }, "링크 공유를 껐습니다.")) });
-    const modes = modeBlock(app, now, { reload: load, paint, key: "set-mode" });
+    const modes = modeBlock(app, now, { reload: load, paint, key: "set-mode", state: modeState });
     const options = [now.mode === "tailscale" ? null : hostBlock(), expiryBlock()];
     if (!now.enabled) {
       fill(card, onoff, h("p", { class: "help" }, "켜면 노트·대화·대시보드를 이 PC가 여는 링크로 보낼 수 있습니다. 링크는 직접 만듭니다."), modes, ...options);
@@ -78,12 +79,12 @@ export function shareCard(app, card) {
     const row = (link) => {
       const books = `/api/projects/${encodeURIComponent(link.project)}/wiki/shares`;
       return h("li", { class: "wk-share-link" },
-        h("p", null, h("strong", null, link.title), ` · ${link.kind === "chat" ? "대화 · " : link.kind === "dashboard" ? "대시보드 · " : ""}${link.project} · ${link.expired ? "기한 지남" : link.running ? "열림" : "멈춤"} · 열린 횟수 ${num(link.opens)}${link.coded ? " · 접근 코드 있음" : ""}`),
+        h("p", null, h("strong", null, link.title), ` · ${link.kind === "chat" ? "대화 · " : link.kind === "dashboard" ? "대시보드 · " : ""}${link.project_name || link.project} · ${link.expired ? "기한 지남" : link.running ? "열림" : "멈춤"} · 열린 횟수 ${num(link.opens)}${link.coded ? " · 접근 코드 있음" : ""}`),
         link.url && addressLine(app, link.url, "set-share"),
         timeBlock(app, link, books, apply),
         addressWarning(link, { readdress: () => app.api(`${books}/${link.id}/readdress`, "POST", {}).then((got) => got.url),
           remake: () => apply(() => app.api(`${books}/${link.id}/rotate`, "POST", {}), "새 주소로 링크를 만들었습니다. 공유 창에서 주소를 복사하세요."), done: load }),
-        accessCode(app, link, books, apply),
+        accessCode(app, link, books, apply, now.mode),
         link.expired && h("p", { class: "help" }, "다시 열려면 그 노트(또는 대화·대시보드)의 공유 창에서 '다시 열기'를 누르세요."),
         link.url && h("a", { class: "btn small", href: link.url, target: "_blank", rel: "noopener noreferrer", "data-key": "set-share-open-here" }, "이 주소로 열어 보기"),
         !link.expired && btn("끄기", () => send(`${books}/${link.id}`, "DELETE").then(load),

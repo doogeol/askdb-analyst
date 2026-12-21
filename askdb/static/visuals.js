@@ -2,8 +2,8 @@
 // repairs). Pure functions, no DOM: the level's words, numbers written as text, the chart a result table can make
 // without asking the model again (차트로 보기), and the plain reading of a drawing that could not be drawn.
 
-export const LEVELS = ["off", "auto", "always"];
-export const WORDS = { off: "끔", auto: "자동", always: "항상" };
+export const LEVELS = ["off", "less", "auto", "always"];
+export const WORDS = { off: "끄기", less: "적게", auto: "자동", always: "많이" };
 export const DEFAULT = "always";
 export const levelOr = (value, fallback = DEFAULT) => (LEVELS.includes(value) ? value : fallback);
 
