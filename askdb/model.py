@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -22,7 +23,7 @@ import yaml
 
 from . import (basis, doctables, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
                specversions, wiki)
-from .config import Project
+from .config import Project, write_atomic
 from .db import LOCKED, TIMEOUT_SECONDS
 from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, guarded, load_entries, load_sources, q,
                      reason_counts, signature, source_entries)
@@ -107,6 +108,9 @@ def spec_side(con, project: Project) -> None:
     specrel.build_all(con, project)
     imgstore.create(con)
     doctables.mirror_spec(con)  # the tables of spec PDFs also in docs.tables (the full build filled the others)
+    from . import asset_visibility
+
+    asset_visibility.apply(con, asset_visibility.load(project.root)["hidden"])
     specquiz.create(con)
     for name, step in (("specversions", specversions.build), ("speclearn", speclearn.build)):
         try:
@@ -516,6 +520,9 @@ def swap(project: Project, building: Path, progress=None) -> None:
     except PermissionError:
         remove_building(building)
         raise Busy(IN_USE) from None
+    if project.pinned is not None:  # before "swapped": as new as the settings it was made from, no newer
+        with contextlib.suppress(OSError):
+            os.utime(project.warehouse, ns=(project.pinned_at, project.pinned_at))
     if SWAP_GATE is not None and progress:
         progress({"stage": "swapped"})
 
@@ -760,8 +767,24 @@ def sync(project: Project, pull: bool = True, strict: bool = False, progress=Non
     otherwise builds everything without pulling; the stats then say which (`quick`, `files`).
     A build reuses what `reuse` can prove unchanged; `full` reads everything again.
     `publish`: no build; the git tables and documents of repository sources are brought to their
-    snapshots (`repo_publish.publish`), and the warehouse is not swapped when nothing differs."""
-    project.load()
+    snapshots (`repo_publish.publish`), and the warehouse is not swapped when nothing differs.
+
+    The settings are pinned first (`Project.pin`): what is changed in `project.yaml` or `overrides.yml`
+    while this runs is kept for the next sync, and the warehouse gets the time of the pin."""
+    owned = project.pinned is None  # a sync inside a sync (never done) leaves the outer pin alone
+    try:
+        return _sync_pinned(project, pull, strict, progress, keep_if_source_fails, quick, publish, full, only)
+    finally:
+        if owned:
+            project.unpin()
+
+
+def _sync_pinned(project: Project, pull: bool, strict: bool, progress, keep_if_source_fails: bool, quick: bool,
+                 publish: bool, full: bool, only: list[str] | None) -> dict:
+    project.pin()
+    if progress:
+        progress({"stage": "pinned", "sha": project.digest(),
+                  "sources": [str(s.get("name")) for s in project.load().get("sources", []) if isinstance(s, dict)]})
     if publish and not project.warehouse.is_file():
         return {"published": [], "needs_full": ["*"], "reason": "웨어하우스가 아직 없습니다"}
     try:
@@ -774,22 +797,41 @@ def sync(project: Project, pull: bool = True, strict: bool = False, progress=Non
                 if quick or publish or full:
                     raise SystemExit("선택 동기화는 빠른 동기화, 전체 다시 만들기, 게시와 함께 쓸 수 없습니다.")
                 try:
-                    return _build(project, pull, strict, progress, True, False, project.warehouse, only=selected)
+                    return pinned_done(project, _build(project, pull, strict, progress, True, False,
+                                                      project.warehouse, only=selected))
                 except reuse.Failed as exc:
                     raise SystemExit(f"선택 동기화를 완료하지 못했습니다: {exc}") from None
             if publish:
                 return publish_snapshots(project, progress)
             if not quick or full:
-                return build_warehouse(project, pull, strict, progress, keep_if_source_fails, full=full)
+                return pinned_done(project, build_warehouse(project, pull, strict, progress, keep_if_source_fails, full=full))
             plan = plan_append(project)
             if plan is None:
-                return build_warehouse(project, False, strict, progress, keep_if_source_fails, report=True)
+                return pinned_done(project, build_warehouse(project, False, strict, progress, keep_if_source_fails, report=True))
             # Not a new time of the data: only new uploads were read, every other source is as the last
             # full build read it, and the time says how old the oldest of it may be (basis.data_time).
             stats = patch_locked(project, lambda con: append(project, con, plan, strict, progress), progress)
-            return {**stats, "quick": True}
+            return pinned_done(project, {**stats, "quick": True})
     except Busy as exc:
         raise SystemExit(str(exc)) from None
+
+
+SYNC_PIN = "sync-pin.json"
+
+
+def pinned_done(project: Project, stats: dict) -> dict:
+    """After a build or a quick sync: the warehouse is as new as the pin (so a setting changed meanwhile still
+    makes it `stale`), and `local/sync-pin.json` says which settings it was made from."""
+    if project.pinned is not None:
+        with contextlib.suppress(OSError):
+            os.utime(project.warehouse, ns=(project.pinned_at, project.pinned_at))
+    names = [str(s.get("name")) for s in project.load().get("sources", []) if isinstance(s, dict)]
+    with contextlib.suppress(OSError):
+        project.local.mkdir(parents=True, exist_ok=True)
+        write_atomic(project.local / SYNC_PIN, json.dumps(
+            {"sha": project.digest(), "sources": names, "at": dt.datetime.now().isoformat(timespec="seconds")},
+            ensure_ascii=False))
+    return stats
 
 
 def build_warehouse(project: Project, pull: bool, strict: bool, progress,
@@ -820,7 +862,8 @@ def _keep(project: Project, pull: bool, progress, loader, cache, fingerprint: st
             [said.rsplit("마지막 sync ", 1)[0] + "마지막 sync " + day + "."]), progress)
     # As new as the last thing checked, so that nothing edited before this sync asks for another one.
     with contextlib.suppress(OSError):
-        os.utime(project.warehouse, ns=(began, began))
+        stamp = project.pinned_at or began
+        os.utime(project.warehouse, ns=(stamp, stamp))
     if fresh_read(project, pull, loader):
         basis.mark_data_time(project)
     cache.remember(fingerprint, {k: v for k, v in stats.items() if k not in ("reused_files", "unchanged", "note")})
@@ -888,6 +931,8 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
                      reused_files=cache.reused, reading=dict(loader.reading_counts))
         if only is not None:
             stats.update(selected_sources=sorted(only), retained_sources=sorted(loader.retained_sources))
+        if loader.outlook_notes:
+            stats["outlook_notes"] = loader.outlook_notes
         if loader.mailbox_failures:
             stats["mailbox_failures"] = loader.mailbox_failures
         cache.save()

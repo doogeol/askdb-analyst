@@ -38,8 +38,6 @@ export function reset() {
   fill(column);
 }
 
-const syncing = () => app.state.project?.busy === "sync";
-
 // Whether the file says something the warehouse does not show yet.
 function pending(file, warehouse) {
   if (file === null || warehouse === "broken") return false;
@@ -84,7 +82,6 @@ export function paint() {
   }
   const nothing = !data.metrics.length && !data.joins.length && !data.tables.length && !app.state.rules.length;
   fill(column,
-    syncing() && callout("info", h("p", null, "동기화 중에는 바꿀 수 없습니다.")),
     problems, fileError,
     data.metrics.length > 0 && group("계산식", data.metrics.length,
       "매출·재구매율처럼 자주 묻는 숫자를 어떻게 계산할지 정합니다.", rowsCard(data.metrics.map(metricCard))),
@@ -122,8 +119,8 @@ function note(key) {
 }
 
 function actions(kind, key, body, choices) {
-  const locked = syncing() || !app.state.review.overrides.editable;
-  const why = syncing() ? "동기화 중에는 바꿀 수 없습니다." : "기준 파일을 읽을 수 없습니다.";
+  const locked = !app.state.review.overrides.editable;
+  const why = "기준 파일을 읽을 수 없습니다.";
   return choices.length > 0 && h("div", { class: "acts" }, choices.map(([label, status, tone = "", refused]) =>
     btn(label, (e) => decide(e.currentTarget, kind, key, body, status), { kind: `small ${tone}`, attrs: {
       disabled: locked || !!refused, title: locked ? why : refused || null, "data-key": `${key}:${status}` } })));

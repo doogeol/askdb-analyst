@@ -142,3 +142,31 @@ def test_routes(project, tmp_path, monkeypatch):
         cleared = c.get(f"{API}/pages/{rel}").json()
         send("POST", f"/pages/{rel}", {"action": "props", "sha": cleared["sha"], "owner": "", "review_days": None})
         assert "owner:" not in (project.wiki / rel).read_text(encoding="utf-8")
+
+
+def test_batch_snooze_validates_before_write_and_includes_last_day(project):
+    paths = [note(project, name, updated=ago(90), review_days=90) for name in ("first", "second")]
+    assert wiki_due.rows(project, TODAY)["counts"]["overdue"] == 2
+    with pytest.raises(wiki.WikiError):
+        wiki_due.defer(project, [paths[0], "missing.md"], TODAY)
+    assert not wiki_due.snoozed(project)
+    assert wiki_due.defer(project, paths, TODAY) == (TODAY + dt.timedelta(days=7)).isoformat()
+    assert not wiki_due.rows(project, TODAY + dt.timedelta(days=6))["overdue"]
+    assert len(wiki_due.rows(project, TODAY + dt.timedelta(days=7))["overdue"]) == 2
+    with pytest.raises(wiki.WikiError):
+        wiki_due.defer(project, paths * 51, TODAY)
+
+
+def test_relation_note_rows_are_literal(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
+    with TestClient(web.create_app(project.root.parent, PORT, TOKEN), base_url=BASE) as c:
+        c.cookies.set(f"askdb_{PORT}", TOKEN)
+        uri = API + "/graph/note"
+        body = {"title": "연결 관계", "rows": [["위키|\n줄", "인용함", "[[노트]]<img>"]]}
+        assert c.post(uri, json=body, headers={"Origin": "http://fixture.invalid"}).status_code == 403
+        reply = c.post(uri, json=body, headers={"Origin": BASE})
+        assert reply.status_code == 201, reply.text
+        text = (project.wiki / reply.json()["path"]).read_text("utf-8")
+        assert "위키｜ 줄" in text and "[[" not in text and "<img>" not in text
+        body["rows"] *= 501
+        assert c.post(uri, json=body, headers={"Origin": BASE}).status_code == 400

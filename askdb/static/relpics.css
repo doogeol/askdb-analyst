@@ -83,3 +83,9 @@ dialog#dlg.rp-viewer{width:min(1040px,calc(100% - 32px));max-height:min(94vh,960
 @media (forced-colors:active){.rp-thumb,.rp-sensitive,.rp-tablecard{border:1px solid CanvasText}}
 @media print{.rp-head .iconbtn,.rp-foot,.rp-filters,.rp-sensitive .btn{display:none}.rp-grid{grid-template-columns:repeat(3,1fr)}
   .rp-thumb{border-color:var(--line-strong);break-inside:avoid}.rp-item{break-inside:avoid}}
+
+.rp-asset{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-1);margin-top:auto}
+.rp-asset .help{overflow-wrap:anywhere}
+.rp-undo{margin:var(--sp-2) 0}
+.rp-undo summary{cursor:pointer;font:var(--f-meta);color:var(--ink2)}
+@media print{.rp-asset .iconbtn,.rp-undo{display:none}}

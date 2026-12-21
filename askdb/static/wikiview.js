@@ -609,7 +609,7 @@ const OUTLINE_SHOWN = 300;   // rows of the outline drawn at once (display only)
 let infoSeq = 0;
 
 // The pane: 개요, 백링크, 속성. wiki.js gives `setProps({aliases, tags}) -> Promise` and `go(path)`.
-export function createInfo({ setProps, go, close, history, check, graph }) {
+export function createInfo({ setProps, go, close, history, check, graph, activity }) {
   const id = ++infoSeq;
   const outline = h("div", { class: "wk-ioutline" });
   const links = h("div", { class: "wk-ilinks" });
@@ -623,6 +623,7 @@ export function createInfo({ setProps, go, close, history, check, graph }) {
   const el = h("aside", { class: "wk-info", id: `wk-info-${id}`, "aria-label": "정보", tabindex: "-1" }, sheet,
     h("section", { class: "wk-isec", "aria-labelledby": `wk-i${id}-outline` }, parts.outline, outline),
     h("section", { class: "wk-isec", "aria-labelledby": `wk-i${id}-links` }, parts.links, links,
+      activity && btn("이 노트의 활동", activity, { kind: "quiet small", attrs: { "data-key": "wk-info-activity" } }),
       graph && btn("연결 보기", graph, { kind: "quiet small wk-graphbtn", attrs: { "data-key": "wk-info-graph" } })),
     h("section", { class: "wk-isec", "aria-labelledby": `wk-i${id}-props` }, parts.props, props));
 

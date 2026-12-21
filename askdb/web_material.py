@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from starlette.routing import Route
 
-from . import autosync, categories, files, gitwiki, mail_view, mailbox, plainchat, pst, pst_open, sources, uploads, webrender
+from . import autosync, categories, files, gitwiki, mail_view, mailbox, plainchat, pst, pst_open, sources, uploads, webrender, worksync
 from .db import MAX_ROWS, QueryError
 from .ingest import lit
 
@@ -97,7 +97,7 @@ def routes(ctx) -> list:
         source = await ctx.blocking(found)
         if source is None:
             async with hub.edit:
-                ctx.idle_for_edit(hub)
+                ctx.edit_ok(hub)
                 source = await ctx.blocking(found)  # another upload may have made it
                 if source is None:
                     source = await ctx.blocking(sources.add_bundle_in_step, project, ATTACHMENTS)
@@ -205,7 +205,7 @@ def routes(ctx) -> list:
             target = {"folder": ctx.folder_target, "github": ctx.github_target,
                       "site": ctx.site_target}[kind](target)
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             if cid is not None:
                 await ctx.blocking(category_of, project, cid)
             try:
@@ -236,7 +236,7 @@ def routes(ctx) -> list:
         if not (cid is None or isinstance(cid, str)):
             raise ctx.ApiError(400, "category: 분류 id 또는 null 이어야 합니다.")
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             if cid is not None:
                 await ctx.blocking(category_of, project, cid)
             options = {key: data[key] for key in ("folders", "months", "since", "all_dates", "attachments") if key in data}
@@ -263,7 +263,7 @@ def routes(ctx) -> list:
         if render is not None:  # switching off is allowed from another PC
             ctx.here_only(request)
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             async with locked(project, name):
                 entry = await ctx.blocking(sources.set_render, project, name, render)
         return {"source": entry}
@@ -309,7 +309,7 @@ def routes(ctx) -> list:
             return sources.set_live(project, name, live, agreed)
 
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             async with locked(project, name):
                 entry = await ctx.blocking(apply)
         return {"source": entry}
@@ -326,7 +326,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "mail_scope: 폴더와 기간이어야 합니다.")
         copy = ctx.boolean(data, "mail_copy", False)
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             async with locked(project, name):
                 entry = await ctx.blocking(sources.set_mail_scope, project, name, scope, copy)
         return {"source": entry}
@@ -468,6 +468,27 @@ def routes(ctx) -> list:
 
         return await ctx.blocking(check)
 
+    async def removal(project, name: str) -> dict:
+        async with locked(project, name):
+            removed = await ctx.blocking(sources.remove, project, name)
+        await ctx.blocking(categories.forget, project, name)
+        return removed
+
+    async def run_remove(project, hub, item: dict) -> None:
+        """The queued 제거, once the sync is over (`worksync.apply`); a source that is gone already is done."""
+        name = item["source"]
+        if any(s["name"] == name for s in await ctx.blocking(lambda: project.load()["sources"])):
+            await removal(project, name)
+
+    async def run_delete(project, hub, item: dict) -> None:
+        name, path = item["source"], item["path"]
+        async with locked(project, name):
+            source = next((s for s in project.load()["sources"] if s["name"] == name and s.get("type") == "files"), None)
+            if source is not None:
+                await ctx.blocking(uploads.delete, project, source, path)
+
+    ctx.queue_runners.update(remove_source=run_remove, delete_file=run_delete)
+
     @ctx.api
     async def set_wiki(request):
         """The repository's wiki (gitwiki): `fetch` switches `위키도 받기`; `recheck` asks the server
@@ -492,20 +513,38 @@ def routes(ctx) -> list:
             return {**entry, "wiki_state": gitwiki.describe(project, entry)}
 
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.refuse_sync(hub, "저장소를 읽는 중입니다. 동기화가 끝난 뒤 위키를 다시 확인하세요.")
             async with locked(project, name):
                 entry = await ctx.blocking(apply)
         return {"source": entry}
 
     @ctx.api
     async def remove_source(request):
+        """While a sync reads the source the removal waits for its end (202); `?stop=1` stops the sync first and
+        starts a new one after. A source the sync does not read (added since it began) goes at once."""
         _, project, hub = ctx.open_project(request)
         name = request.path_params["name"]
+        stop, restart = request.query_params.get("stop") == "1", False
         async with hub.edit:
-            ctx.idle_for_edit(hub)
-            async with locked(project, name):
-                removed = await ctx.blocking(sources.remove, project, name)
-            await ctx.blocking(categories.forget, project, name)
+            if stop and hub.sync["running"]:
+                await ctx.stop_sync_and_wait(hub)
+                for item in worksync.load(project)["items"]:  # asked for twice: this one is the answer
+                    if item["kind"] == "remove_source" and item["source"] == name:
+                        await ctx.blocking(worksync.cancel, project, item["id"])
+                await worksync.apply_items(ctx, project, hub)  # the sync is dead: what waited for it goes first
+                hub.sync.pop("applying", None)
+                removed, restart = await removal(project, name), True
+            else:
+                queued, removed = await ctx.queue_or_run(hub, project, "remove_source", f"{name} 제거", name,
+                                                         lambda: removal(project, name))
+                if queued is not None:
+                    return {"queued": queued}, 202
+        if restart:  # no await since the lock was let go
+            try:
+                ctx.begin_sync(project, hub)
+            except ctx.ApiError:
+                restart = False  # nothing left to read, or something else runs
+            return {"removed": removed, "restarted": restart}
         return {"removed": removed}
 
     @ctx.api
@@ -560,9 +599,12 @@ def routes(ctx) -> list:
             stored, refused = [], [{"path": rel[:uploads.MAX_PATH], "reason": str(exc)}]
         except uploads.NoSpace as exc:
             raise ctx.ApiError(507, str(exc), "no_space") from None
+        if stored:
+            ctx.edit_ok(hub)  # the next sync reads it
         return {"stored": stored, "refused": refused}, 201
 
     @ctx.api
+    @ctx.reads
     async def list_files(request):
         _, project, _ = ctx.open_project(request)
         name = request.path_params["name"]
@@ -575,15 +617,23 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def delete_file(request):
+        """While a sync runs the deletion waits for its end (202): the sync may be reading the file."""
         _, project, hub = ctx.open_project(request)
         name = request.path_params["name"]
         path = ctx.string(await ctx.body(request), "path", 1000)
-        async with hub.edit:
-            ctx.must_be_free(hub)
+
+        async def run() -> None:
             async with locked(project, name):
                 source = await ctx.blocking(bundle_source, project, name)
                 if not await ctx.blocking(uploads.delete, project, source, path):
                     raise ctx.ApiError(404, "없는 파일입니다.", "not_found")
+
+        async with hub.edit:
+            if hub.sync["running"]:
+                await ctx.blocking(bundle_source, project, name)  # 404 now, not after the sync
+            queued, _ = await ctx.queue_or_run(hub, project, "delete_file", f"{path} 삭제 ({name})", name, run, path=path)
+            if queued is not None:
+                return {"queued": queued}, 202
         return {"deleted": path}
 
     bundle_files = ctx.base + "/sources/{name}/files"

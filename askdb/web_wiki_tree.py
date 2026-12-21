@@ -9,12 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import time
-import traceback
 
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import autosync, backends, diffs, model, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_mdx, wiki_text
+from . import worksync, backends, diffs, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_mdx, wiki_text
 
 BUILDING = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
 KINDS = ("page", "folder")
@@ -33,21 +32,12 @@ def refusing(ctx):
 
 async def gated(ctx, hub, project, build: bool, function, *args):
     """One change to the pages (design §6.3), with the warehouse brought up to date after it."""
-    await autosync.yield_to_person(hub)  # an automatic sync gives way
     if build and hub.wiki.get("running"):
         raise ctx.ApiError(409, BUILDING, "busy")
     async with hub.edit:
-        ctx.idle_for_edit(hub)
+        ctx.edit_ok(hub)
         result = await ctx.blocking(refusing(ctx), function, *args)
-        # Busy: a command-line sync holds the warehouse; it reads the pages itself. Any other failure of the search
-        # index is told in the log only: the change is made, and a reply that said it failed would leave the tree
-        # showing what is gone (the next change or sync indexes again).
-        try:
-            await ctx.blocking(wiki.index, project)
-        except model.Busy:
-            pass
-        except Exception:  # noqa: BLE001 - the change itself succeeded
-            traceback.print_exc()
+        await worksync.index_pages(ctx, hub, project)  # while a sync runs: one item for its end
     return result
 
 

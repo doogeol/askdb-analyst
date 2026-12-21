@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from askdb import autosync, backup, model, osdep, sources, web, website
+from askdb import autosync, backup, model, osdep, sources, sync_queue, web, website
 from askdb.config import Project
 from askdb.db import run_query
 from conftest import gone
@@ -52,10 +52,11 @@ class Syncs:
     """Replaces the sync command: `mode` is what the next run does."""
 
     def __init__(self):
-        self.mode, self.calls = "ok", []
+        self.mode, self.calls, self.kwargs = "ok", [], []
 
-    def command(self, root, pull, auto=False):
+    def command(self, root, pull, auto=False, **kwargs):
         self.calls.append((root.name, pull, auto))
+        self.kwargs.append(kwargs)
         return [sys.executable, "-c", FAKE, self.mode, str(root)]
 
 
@@ -182,7 +183,9 @@ def test_only_the_newest_runs_are_kept(tmp_path, clock):
 
 def test_the_routes_check_what_they_save(server, clock):
     c = server
-    assert settings(c) == {**autosync.default(), "damaged": False, "running": False}
+    shown = {key: value for key, value in settings(c).items() if key != "summary"}  # `summary`: web_auto's own
+    assert shown == {**autosync.default(), "damaged": False, "running": False, "entries": [], "upcoming": [],
+                     "waiting": None}
     for data in ({}, {"every": "1h"}, {"every": "5h", "paused": False}, {"every": ["1h"], "paused": False},
                  {"every": "24h", "paused": False}, {"every": "24h", "at": "24:00", "paused": False},
                  {"every": "1h", "paused": "no"}, {"every": "1h", "at": 3, "paused": False}):
@@ -348,7 +351,8 @@ def test_three_failures_in_a_row_pause_it(server, clock, syncs):
     assert run_due(c, clock, syncs)["history"][-1]["result"] == "ok"
 
 
-def test_one_automatic_sync_in_the_whole_server(server, clock, syncs):
+def test_one_automatic_sync_in_the_whole_server(server, clock, syncs, monkeypatch):
+    monkeypatch.setattr(sync_queue, "cap", lambda: 1)  # the default allows two (test_sync_queue.py)
     c = server
     shutil.copytree(c.workspace / "shop", c.workspace / "other", ignore=shutil.ignore_patterns("chats", "local"))
     other = "/api/projects/other"
@@ -658,3 +662,189 @@ def test_the_card_offers_every_choice():
         assert word in text, word
     card = text[text.index("function autoWords"):text.index("// Time · result")]
     assert "회사" not in card  # markup and style rules are checked for every script by test_static
+
+
+# --- entries (autosync v2) -----------------------------------------------------------------------------
+
+def old_checked(data):
+    """`autosync._checked` of the app before entries existed, frozen: what an older app makes of our file."""
+    default = {"version": 2, "every": "off", "at": None, "day": None, "hours": None, "window": None,
+               "catch_up": True, "paused": False, "fails": 0, "yields": 0, "next": None, "history": []}
+    every_ = {"off", "1h", "2h", "3h", "4h", "6h", "8h", "12h", "24h", "weekdays", "weekly", "custom"}
+    fixed = {"24h", "weekdays", "weekly"}
+    clocked = __import__("re").compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+    def time_(value):
+        return isinstance(value, str) and clocked.fullmatch(value) is not None
+
+    def window(value):
+        return value is None or (isinstance(value, dict) and set(value) == {"from", "to"}
+                                 and time_(value["from"]) and time_(value["to"]) and value["from"] != value["to"])
+
+    def number(value, low, high):
+        return type(value) is int and low <= value <= high
+
+    if not isinstance(data, dict):
+        return None
+    data = {**default, **data}
+    every, at = data["every"], data["at"]
+    good = (data["version"] in (1, 2) and isinstance(every, str) and every in every_
+            and (at is None or time_(at)) and (data["day"] is None or number(data["day"], 0, 6))
+            and (data["hours"] is None or number(data["hours"], 1, 168)) and window(data["window"])
+            and ((every not in fixed or at is not None) and (every != "weekly" or data["day"] is not None)
+                 and (every != "custom" or data["hours"] is not None))
+            and isinstance(data["catch_up"], bool) and isinstance(data["paused"], bool)
+            and all(type(data[key]) is int and data[key] >= 0 for key in ("fails", "yields"))
+            and (data["next"] is None or dt.datetime.fromisoformat(data["next"]).tzinfo is None)
+            and isinstance(data["history"], list))
+    return data if good else None
+
+
+def made(tmp_path, clock):
+    project = Project(tmp_path / "p")
+    project.init()
+    return project
+
+
+def entry_of(kind="at", **extra):
+    base = ({"kind": "at", "days": list(autosync.sync_plan.DAYS), "at": "09:00"} if kind == "at"
+            else {"kind": "every", "hours": 3})
+    return {**base, **extra}
+
+
+def file_json(project):
+    return json.loads(autosync.file_of(project).read_text(encoding="utf-8"))
+
+
+def test_an_old_file_is_read_as_one_entry_and_never_rewritten_by_reading(tmp_path, clock):
+    project = made(tmp_path, clock)
+    path = autosync.file_of(project)
+    path.parent.mkdir()
+    old = {"version": 2, "every": "weekdays", "at": "08:30", "paused": False, "fails": 0, "yields": 0,
+           "next": clock.after(hours=2), "history": []}
+    path.write_text(json.dumps(old), encoding="utf-8")
+    before = path.read_bytes()
+    shown = autosync.view(project)
+    [one] = shown["entries"]
+    assert one["legacy"] is True and one["days"] == ["mon", "tue", "wed", "thu", "fri"] and one["at"] == "08:30"
+    assert shown["upcoming"][0]["at"] == clock.after(hours=2) and shown["waiting"] is None
+    assert (shown["every"], shown["at"]) == ("weekdays", "08:30") and "entries" not in autosync.read(project)[0]
+    autosync.summary(project)
+    assert path.read_bytes() == before
+
+
+def test_saving_entries_writes_version_2_with_a_mirror_the_old_app_accepts(tmp_path, clock):
+    project = made(tmp_path, clock)
+    autosync.change_entries(project, [entry_of(scope={"sources": ["a"]}, mode="full"), entry_of("every")], False)
+    saved = file_json(project)
+    assert saved["version"] == 2 and [e["scope"] for e in saved["entries"]] == [{"sources": ["a"], "categories": []}, "all"]
+    assert (saved["every"], saved["at"]) == ("24h", "09:00") and saved["next"] == min(e["next"] for e in saved["entries"])
+    assert saved["entries"][0]["next"].endswith("T09:00:00") and saved["entries"][1]["next"] == clock.after(hours=3)
+    for entries in ([], [entry_of(days=["mon", "wed"], at="07:15")], [entry_of("every", hours=5)], [entry_of("every", hours=2)],
+                    [entry_of(days=["mon", "tue", "wed", "thu", "fri"])], [entry_of(on=False), entry_of("every", hours=12)]):
+        autosync.change_entries(project, entries, False)
+        data = file_json(project)
+        assert old_checked(data) is not None, entries
+        assert autosync.read(project)[1] is False and autosync.read(project)[0]["entries"] == data["entries"]
+    last = old_checked(file_json(project))
+    assert (last["every"], last["hours"]) == ("12h", None)
+    for every, expected in ((1, "1h"), (24, "custom")):
+        autosync.change_entries(project, [entry_of("every", hours=every)], False)
+        assert old_checked(file_json(project))["every"] == expected
+
+
+def test_an_older_app_that_saves_its_own_schedule_replaces_the_entries(tmp_path, clock):
+    project = made(tmp_path, clock)
+    autosync.change_entries(project, [entry_of(), entry_of(at="18:00")], False)
+    data = file_json(project)
+    assert len(autosync.read(project)[0]["entries"]) == 2
+    older = old_checked(data)  # the old app saves "every 6 hours", and keeps keys it does not know
+    older.update(every="6h", at=None, next=clock.after(hours=6))
+    autosync.write(project, {**older, "entries": data["entries"]})
+    shown = autosync.view(project)
+    assert "entries" not in autosync.read(project)[0]
+    [one] = shown["entries"]
+    assert (one["legacy"], one["kind"], one["hours"], one["next"]) == (True, "every", 6, clock.after(hours=6))
+    # the same entries with matching keys are trusted
+    autosync.change_entries(project, [entry_of()], False)
+    assert len(autosync.read(project)[0]["entries"]) == 1
+
+
+def test_a_changed_file_that_cannot_be_trusted_is_damaged(tmp_path, clock):
+    project = made(tmp_path, clock)
+    autosync.change_entries(project, [entry_of()], False)
+    good = file_json(project)
+    for bad in ({**good, "entries": "x"}, {**good, "entries": [{"kind": "at"}]}, {**good, "entries": [good["entries"][0]] * 2},
+                {**good, "entries": [{**good["entries"][0], "kind": "every", "hours": 0}]},
+                {**good, "entries": [{**good["entries"][0], "id": None}]}):
+        autosync.write(project, bad)
+        assert autosync.read(project) == (autosync.default(), True), bad
+
+
+def test_saving_entries_is_checked_and_keeps_the_next_time_of_what_did_not_change(tmp_path, clock):
+    project = made(tmp_path, clock)
+    for bad in ([{"kind": "x"}], "no", [entry_of()] * 25):
+        with pytest.raises(ValueError):
+            autosync.change_entries(project, bad, False)
+    with pytest.raises(ValueError):
+        autosync.change_entries(project, [], "no")
+    with pytest.raises(ValueError):
+        autosync.change_entries(project, [], False, catch_up="yes")
+    assert not autosync.file_of(project).exists()
+    autosync.change_entries(project, [entry_of(), entry_of(at="21:00", on=False)], False, catch_up=False)
+    first = autosync.read(project)[0]
+    ids = [e["id"] for e in first["entries"]]
+    assert first["catch_up"] is False and first["entries"][1]["next"] is None and first["history"] == []
+    clock.pass_time(minutes=5)
+    unchanged = [{**e, "next": "2000-01-01T00:00:00"} for e in first["entries"]]  # `next` from outside is ignored
+    autosync.change_entries(project, unchanged, False)
+    again = autosync.read(project)[0]
+    assert again["entries"] == first["entries"] and again["catch_up"] is False  # not given: kept
+    autosync.change_entries(project, [{**again["entries"][0], "at": "10:00"}, {**again["entries"][1], "on": True}], True)
+    moved = autosync.read(project)[0]
+    assert [e["id"] for e in moved["entries"]] == ids and moved["paused"] is True
+    assert [e["next"][11:] for e in moved["entries"]] == ["10:00:00", "21:00:00"]
+    autosync.change_entries(project, [], False)
+    assert autosync.read(project)[0]["every"] == "off" and autosync.read(project)[0]["next"] is None
+
+
+def test_the_old_body_replaces_entries_it_moves_and_leaves_the_others(tmp_path, clock):
+    project = made(tmp_path, clock)
+    autosync.change_entries(project, [entry_of(scope="changed", mode="full")], False)
+    kept = file_json(project)["entries"]
+    autosync.change(project, "24h", "09:00", True)  # what the card shows, and only pause changed
+    assert file_json(project)["entries"] == kept and file_json(project)["paused"] is True
+    autosync.change(project, "6h", None, False)
+    data = file_json(project)
+    assert "entries" not in data and data["every"] == "6h"
+    assert autosync.view(project)["entries"][0]["legacy"] is True
+
+
+def test_recording_a_run_moves_the_entries_it_merged_and_only_those(tmp_path, clock):
+    project = made(tmp_path, clock)
+    autosync.change_entries(project, [entry_of(at="09:00"), entry_of(at="09:00", days=["mon"]), entry_of(at="21:00")], False)
+    ids = [e["id"] for e in autosync.read(project)[0]["entries"]]
+    clock.pass_time(days=2)
+    autosync.record(project, "ok", "", "2026-12-11T00:00:00", {"tables": 1}, scheduled_at="2026-12-11T09:00:00",
+                    entries=ids[:2], note="예약 2건을 합쳐 실행")
+    data = autosync.read(project)[0]
+    [run] = data["history"]
+    assert (run["scheduled_at"], run["entries"], run["note"]) == ("2026-12-11T09:00:00", ids[:2], "예약 2건을 합쳐 실행")
+    nexts = [e["next"] for e in data["entries"]]
+    assert nexts[0] > clock.after() and nexts[1] > clock.after()
+    assert nexts[2].endswith("T21:00:00") and nexts[2] < clock.after()  # not in the run: left as it was
+    assert data["next"] == min(nexts)
+    autosync.record(project, "yielded", autosync.YIELDED, "2026-12-11T00:00:00", entries=ids[:1])
+    data = autosync.read(project)[0]
+    assert data["entries"][0]["next"] == clock.after(minutes=15) and data["yields"] == 1
+    autosync.record(project, "ok", "", "2026-12-11T00:00:00")  # an older caller: no keys, no entries moved
+    assert set(autosync.read(project)[0]["history"][-1]) == {"started_at", "ended_at", "result", "reason", "stats"}
+
+
+def test_a_hand_written_entry_without_a_time_is_given_one(server, clock, syncs):
+    c = server
+    project = Project(c.workspace / "shop")
+    autosync.write(project, {**autosync.default(), "every": "1h", "entries": [{**entry_of("every", hours=1), "id": "e0000abcd", "next": None}],
+                             "next": None})
+    c.tick()
+    assert autosync.read(project)[0]["entries"][0]["next"] == clock.after(hours=1) and syncs.calls == []

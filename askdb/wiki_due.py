@@ -73,10 +73,20 @@ def save_snoozed(project: Project, until: dict) -> None:
 
 
 def snooze(project: Project, path: str, today: dt.date, days: int = SNOOZE_DAYS) -> str:
+    return defer(project, [path], today, days)
+
+
+def defer(project: Project, paths: list[str], today: dt.date, days: int = SNOOZE_DAYS) -> str:
+    """Validate the full batch before saving one copy of the reminder file."""
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_CHECK or any(
+            not isinstance(path, str) or len(path) > 400 for path in paths):
+        raise wiki.WikiError(f"미룰 노트를 1~{MAX_CHECK}개 선택하세요.")
     with wiki.lock(project):
-        wiki_fs.locate(project, path, "page")
+        for path in paths:
+            wiki_fs.locate(project, path, "page")
         until = {k: v for k, v in snoozed(project).items() if v > today.isoformat()}
-        until[wiki.nfc(path)] = day = (today + dt.timedelta(days=days)).isoformat()
+        day = (today + dt.timedelta(days=days)).isoformat()
+        until.update({wiki.nfc(path): day for path in paths})
         save_snoozed(project, until)
     return day
 
@@ -87,22 +97,27 @@ def rows(project: Project, today: dt.date, found: list[wiki.Page] | None = None)
     """`overdue`, `soon` (within 14 days) and `old` (no cycle, not changed for `old_days`)."""
     opts, later = options(project), snoozed(project)
     out: dict[str, list] = {"overdue": [], "soon": [], "old": []}
+    pending, changed = wiki.load_pending(project), []
     for page in wiki.pages(project) if found is None else found:
         if page.kind == "index" or page.status == "rejected" or later.get(page.rel, "") > today.isoformat():
             continue
         day = due(page, opts["review_days"])
         row = {"path": page.rel, "title": wiki.redact(page.title)[0], "owner": wiki.redact(page.owner)[0],
                "due": day.isoformat() if day else None, "checked": page.checked, "days": 0}
+        if wiki.is_stale(page, pending):
+            row["changed"] = True
         if day and day <= today:
             out["overdue"].append({**row, "days": (today - day).days})
         elif day and (day - today).days <= SOON_DAYS:
             out["soon"].append({**row, "days": (day - today).days})
-        elif day is None and page.review_days is None and (today - changed_day(page)).days > opts["old_days"]:
+        elif day is None and page.review_days is None and (today - (wiki.day(page.checked) or changed_day(page))).days > opts["old_days"]:
             out["old"].append({**row, "days": (today - changed_day(page)).days})
+        elif row.get("changed") and page.checked != today.isoformat():
+            changed.append(row)
     out["overdue"].sort(key=lambda r: (-r["days"], r["path"]))
     out["soon"].sort(key=lambda r: (r["days"], r["path"]))
     out["old"].sort(key=lambda r: (-r["days"], r["path"]))
-    return {"today": today.isoformat(), **out, "counts": {k: len(v) for k, v in out.items()},
+    return {"today": today.isoformat(), "changed": changed, **out, "counts": {k: len(v) for k, v in out.items()},
             "default_days": opts["review_days"], "old_days": opts["old_days"]}
 
 

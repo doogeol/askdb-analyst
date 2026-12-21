@@ -189,8 +189,7 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(404, "찾아 둔 폴더가 아닙니다. 폴더를 다시 확인하세요.", "no_place")
             target = scanned[token]  # `backup.create` checks it again, with the purpose "export"
         # No await from here to the thread.
-        if hub.sync["running"]:
-            raise ctx.ApiError(409, "동기화 중에는 백업할 수 없습니다.", "busy")
+        ctx.refuse_sync(hub, "동기화가 끝나면 백업할 수 있습니다.")
         if hub.backup.get("running"):
             raise ctx.ApiError(409, "백업이 이미 진행 중입니다.", "busy")
         backup.begin(hub, project, "export", bool(chosen.get("reports", False)), options, target)
@@ -203,8 +202,7 @@ def routes(ctx) -> list:
         with_reports = ctx.boolean(data, "with_reports", False)
         with_settings = ctx.boolean(data, "with_settings", False)  # 설정 포함: a settings backup beside it
         # No await from here to the thread.
-        if hub.sync["running"]:
-            raise ctx.ApiError(409, "동기화 중에는 백업할 수 없습니다.", "busy")
+        ctx.refuse_sync(hub, "동기화가 끝나면 백업할 수 있습니다.")
         if hub.backup.get("running"):
             raise ctx.ApiError(409, "백업이 이미 진행 중입니다.", "busy")
         backup.begin(hub, project, "manual", with_reports)

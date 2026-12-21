@@ -10,14 +10,13 @@ import asyncio
 import contextlib
 import datetime as dt
 import json
-import re
 import time
 import traceback
 import zlib
 from functools import partial
 from pathlib import Path
 
-from . import backup, osdep, repo_watch, reports
+from . import backup, categories, keepsession_run, osdep, repo_watch, reports, sync_plan, sync_queue, worksync
 from .ingest import redact
 
 # Interval schedules count from the end of the last run; the others come due at a wall-clock time.
@@ -27,8 +26,9 @@ FIXED = {"24h": dt.timedelta(days=1), "weekdays": dt.timedelta(days=1), "weekly"
 EVERY = {"off": None, **{key: dt.timedelta(hours=hours) for key, hours in INTERVALS.items()}, **FIXED, "custom": None}
 EVERY_WORDS = "off, 1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h, weekdays, weekly, custom"
 MAX_HOURS = 168
+MIRROR = ("every", "at", "day", "hours", "window")  # the top-level keys an older app reads
 JITTER = 15  # seconds at most, fixed per project: several projects due together do not start together
-AT = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+AT = sync_plan.AT
 HISTORY, PAUSE_AFTER, MAX_BYTES, MAX_REASON = 30, 3, 1_000_000, 500
 ASK_QUIET = 300  # seconds without a question before an automatic sync may start
 YIELD_RETRY = dt.timedelta(minutes=15)
@@ -39,6 +39,7 @@ YIELDED = "질문이 들어와 미뤘습니다."
 REPLACED = "직접 동기화로 대체했습니다."
 STOPPED = "중지했습니다."
 OLD_COPY = "일부 자료는 갱신하지 못해 이전 사본을 썼습니다."
+GONE = "대상 자료가 없어 건너뜀"
 
 
 def now() -> dt.datetime:
@@ -62,13 +63,8 @@ def default() -> dict:
             "catch_up": True, "paused": False, "fails": 0, "yields": 0, "next": None, "history": []}
 
 
-def _time(value) -> bool:
-    return isinstance(value, str) and AT.fullmatch(value) is not None
-
-
-def _window(value) -> bool:
-    return value is None or (isinstance(value, dict) and set(value) == {"from", "to"}
-                             and _time(value["from"]) and _time(value["to"]) and value["from"] != value["to"])
+_time, _window, _clock = sync_plan.time_ok, sync_plan.window_ok, sync_plan.clock
+inside, opens = sync_plan.inside, sync_plan.opens  # sched_when uses these
 
 
 def _int(value, low: int, high: int) -> bool:
@@ -86,6 +82,17 @@ def _local_time(value) -> bool:
         return dt.datetime.fromisoformat(value).tzinfo is None
     except (TypeError, ValueError):
         return False
+
+
+def _entries_checked(raw) -> list[dict] | None:
+    """The entries of a file as saved, or None when they cannot be trusted (each one carries its id)."""
+    if not (isinstance(raw, list) and all(isinstance(item, dict) and "id" in item for item in raw)):
+        return None
+    try:
+        found = sync_plan.check_entries(raw)
+    except ValueError:
+        return None
+    return found if [item["id"] for item in found] == [item["id"] for item in raw] else None
 
 
 def _checked(data) -> dict | None:
@@ -106,6 +113,16 @@ def _checked(data) -> dict | None:
             and isinstance(data["history"], list))
     if not good:
         return None
+    if "entries" in data:
+        found = _entries_checked(data["entries"])
+        if found is None:
+            return None
+        mirrored = sync_plan.mirror(found) == {key: data[key] for key in MIRROR}
+        # An older app that saved its own schedule changed the top-level keys and not the entries:
+        # then what it saved is the schedule, and the entries are one entry made from it again.
+        data["entries"] = found
+        if not mirrored:
+            del data["entries"]
     data["history"] = [run for run in data["history"] if isinstance(run, dict)][-HISTORY:]
     data["version"] = 2  # a version 1 file is a subset of this shape: nothing is lost on the next write
     return data
@@ -134,28 +151,6 @@ def write(project, data: dict) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
     osdep.replace(temporary, path)
-
-
-def _clock(at: str) -> tuple[int, int]:
-    hour, minute = map(int, at.split(":"))
-    return hour, minute
-
-
-def inside(window: dict | None, moment: dt.datetime) -> bool:
-    """Whether a moment is in the allowed hours; a window may pass midnight (22:00 to 06:00)."""
-    if window is None:
-        return True
-    now_, start, end = moment.strftime("%H:%M"), window["from"], window["to"]
-    return start <= now_ < end if start < end else now_ >= start or now_ < end
-
-
-def opens(window: dict, moment: dt.datetime) -> dt.datetime:
-    """The first moment at or after `moment` that is in the window."""
-    if inside(window, moment):
-        return moment
-    hour, minute = _clock(window["from"])
-    found = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return found if found > moment else found + dt.timedelta(days=1)
 
 
 def gap(every: str, hours: int | None) -> dt.timedelta:
@@ -199,11 +194,19 @@ def _synced_since_yield(project, data: dict) -> bool:
         return False
 
 
-def view(project) -> dict:
+def view(project, ctx=None) -> dict:
+    """The settings as the app shows them: the saved keys, `entries` (the virtual one of an older file
+    flagged `"legacy": true`), the next five runs, and `waiting` (the queue's item for this project,
+    from `ctx.autoq`, else None)."""
     data, damaged = read(project)
     if data["yields"] and _synced_since_yield(project, data):
         data["yields"] = 0
-    return {**data, "damaged": damaged}
+    entries = [dict(entry) for entry in sync_plan.entries_of(data)]
+    upcoming = [] if damaged or data["paused"] else sync_plan.upcoming(data, now())
+    queue = getattr(ctx, "autoq", None) or {}
+    waiting = queue.get("waiting", {}).get(project.root.name)
+    return {**data, "damaged": damaged, "entries": entries, "upcoming": upcoming,
+            "waiting": dict(waiting) if waiting else None}
 
 
 def summary(project) -> dict:
@@ -267,20 +270,76 @@ def change(project, every: str, at: str | None, paused: bool, *, day=KEEP, hours
     if moved or resumed or data["next"] is None:
         data["next"] = next_run(every, at, now(), day=day, hours=hours, window=window)
     data.update(every=every, at=at, day=day, hours=hours, window=window, catch_up=catch_up, paused=paused)
+    if moved:  # the old body describes the whole schedule: the entries it replaces are not kept
+        data.pop("entries", None)
     write(project, data)
 
 
-def record(project, result: str, reason: str, started_at: str, stats: dict | None = None) -> None:
-    """One finished run into the history, with what follows from it for the schedule."""
+def _earliest(entries: list[dict]) -> str | None:
+    return min((entry["next"] for entry in entries if entry["on"] and entry["next"]), default=None)
+
+
+def change_entries(project, entries, paused, catch_up=KEEP) -> None:
+    """Save the entries the person chose (`next` is ignored and computed; an entry whose schedule did
+    not change keeps its `next`). The top-level keys are written as the mirror an older app reads.
+    ValueError in Korean names what is wrong."""
+    found = sync_plan.check_entries(entries)
+    if not isinstance(paused, bool):
+        raise ValueError("paused: true 또는 false 여야 합니다.")
+    data, damaged = read(project)
+    catch_up = data["catch_up"] if catch_up is KEEP or catch_up is None else catch_up
+    if not isinstance(catch_up, bool):
+        raise ValueError("catch_up: true 또는 false 여야 합니다.")
+    before = {entry["id"]: entry for entry in sync_plan.entries_of(data)}
+    moment, moved = now(), len(found) != len(before)
+    schedule = ("on", "kind", "days", "at", "hours", "window")
+    for entry in found:
+        old = before.get(entry["id"])
+        if old is not None and old["next"] and all(old[key] == entry[key] for key in schedule):
+            entry["next"] = old["next"]
+            continue
+        moved = True
+        entry["next"] = stamp(sync_plan.next_of(entry, moment)) if entry["on"] else None
+    if damaged:  # kept beside the new one, never silently lost
+        with contextlib.suppress(FileNotFoundError):
+            osdep.replace(file_of(project), file_of(project).with_name("autosync.json.bad"))
+    if moved or (data["paused"] and not paused):
+        data["yields"] = 0
+    if not paused:
+        data["fails"] = 0
+    data.update(sync_plan.mirror(found), entries=found, next=_earliest(found), catch_up=catch_up, paused=paused)
+    write(project, data)
+
+
+def _advance(data: dict, ids, moment: dt.datetime, yielded: bool) -> None:
+    """After a run the entries it merged come due again: the next date after `moment`, or in a quarter
+    of an hour when a question made the run give way."""
+    for entry in data["entries"]:
+        if entry["id"] in ids and entry["on"]:
+            entry["next"] = stamp(moment + YIELD_RETRY if yielded else sync_plan.next_of(entry, moment))
+    data["next"] = _earliest(data["entries"])
+
+
+def record(project, result: str, reason: str, started_at: str, stats: dict | None = None, *,
+           scheduled_at: str | None = None, entries=None, note: str | None = None) -> None:
+    """One finished run into the history, with what follows from it for the schedule. `entries`: the
+    ids of the entries the run merged (they get their next time); `scheduled_at`, `note`: see section 3."""
     data, damaged = read(project)
     if damaged:
         return
     if _synced_since_yield(project, data):
         data["yields"] = 0
     moment = now()
-    run = {"started_at": started_at, "ended_at": stamp(moment), "result": result, "reason": reason, "stats": stats}
+    run = {"started_at": started_at, "ended_at": stamp(moment), "result": result, "reason": reason, "stats": stats,
+           **({"scheduled_at": scheduled_at} if scheduled_at else {}), **({"entries": list(entries)} if entries else {}),
+           **({"note": note} if note else {})}
     data["history"] = [*data["history"], run][-HISTORY:]
-    data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
+    if isinstance(data.get("entries"), list):
+        _advance(data, set(entries or ()), moment, result == "yielded")
+    else:
+        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
+        if result == "yielded" and data["every"] != "off":
+            data["next"] = stamp(moment + YIELD_RETRY)
     if result == "ok":
         data["fails"] = data["yields"] = 0
     elif result == "failed":
@@ -288,8 +347,6 @@ def record(project, result: str, reason: str, started_at: str, stats: dict | Non
         data["paused"] = data["paused"] or data["fails"] >= PAUSE_AFTER
     elif result == "yielded":
         data["yields"] += 1
-        if data["every"] != "off":
-            data["next"] = stamp(moment + YIELD_RETRY)
     write(project, data)
 
 
@@ -308,8 +365,9 @@ def _remove_building(project) -> None:
                 osdep.unlock(lock)
 
 
-def _finished(project, hub, state: dict, task: asyncio.Task) -> None:
-    """Done callback of an automatic sync: runs before anyone who awaited the task goes on."""
+def _finished(project, hub, state: dict, task: asyncio.Task, wake: asyncio.Event | None = None) -> None:
+    """Done callback of an automatic sync: runs before anyone who awaited the task goes on. A freed
+    slot wakes the scheduler, so that what waits for it starts at once."""
     if state.get("kind") == "publish":  # `repo_watch` has its own callback; nothing enters the history
         return
     try:
@@ -328,63 +386,235 @@ def _finished(project, hub, state: dict, task: asyncio.Task) -> None:
             stats = {"tables": found.get("tables"), "documents": found.get("docs"), "skipped": found.get("skipped")}
             if any(kind.startswith("갱신 실패") for kind in found.get("skipped_by_reason") or {}):
                 reason = OLD_COPY
-        record(project, result, reason, state["started_at"], stats)
+        if notes := (state.get("result") or {}).get("outlook_notes"):
+            reason = " · ".join(filter(None, (reason, *notes)))[:MAX_REASON]
+        record(project, result, reason, state["started_at"], stats, scheduled_at=state.get("scheduled_at"),
+               entries=state.get("entries"), note=state.get("note"))
     except Exception:
         traceback.print_exc()
         hub.auto["hold"] = time.monotonic() + YIELD_RETRY.total_seconds()  # not again every minute
+    finally:
+        if wake is not None:
+            wake.set()
 
 
-def _quiet(hub) -> bool:
-    """Whether a project is left alone: nothing running or being changed, no recent question."""
+def _quiet(hub, project=None) -> bool:
+    """Whether a project is left alone: nothing running or being changed, no recent question, and nothing
+    of the last sync still to be applied (`worksync`)."""
+    if hub.sync.get("applying") or (project is not None and not worksync.idle_items(project)):
+        return False
     return (hub.busy is None and not hub.edit.locked() and not hub.backup.get("running")
             and time.monotonic() - hub.last_ask >= ASK_QUIET
             and time.monotonic() - getattr(hub, "wiki_saved", float("-inf")) >= WIKI_QUIET)
 
 
-def _start(ctx, project, hub) -> None:
-    hub.sync = state = ctx.new_sync_state(running=True, auto=True, started_at=stamp(now()))
+def _why_waiting(hub, project=None) -> str | None:
+    """Why a project with a due run cannot start now (shown in the queue), None when it can."""
+    if hub.sync["running"]:
+        return sync_queue.WHY_BUSY
+    if hub.backup.get("running"):
+        return sync_queue.WHY_BACKUP
+    if hub.asks or time.monotonic() - hub.last_ask < ASK_QUIET:
+        return sync_queue.WHY_ASKED
+    if (not _quiet(hub, project) or hub.eval.get("running") or hub.wiki.get("running")
+            or time.monotonic() < hub.auto.get("hold", 0)):
+        return sync_queue.WHY_OTHER
+    return None
+
+
+def _start(ctx, project, hub, run: sync_plan.Run, only=(), changed: bool = False, hosts=frozenset(),
+           listed: bool = True) -> None:
+    """Start the sync of a run. `only`: names of the sources to read afresh (none: all, or every
+    source that changed when `changed`); `listed`: the file has entries whose ids the history keeps."""
+    extra = {"full": True} if run.mode == "full" else {}
+    if run.note:
+        extra["note"] = run.note
+    hub.sync = state = ctx.new_sync_state(
+        running=True, auto=True, started_at=stamp(now()), scheduled_at=stamp(run.scheduled_at),
+        entries=list(run.ids) if listed else [], only=list(only), changed=changed, hosts=sorted(hosts), **extra)
     hub.sync_task = asyncio.create_task(ctx.run_sync(project, hub, True))
-    hub.sync_task.add_done_callback(partial(_finished, project, hub, state))
+    hub.sync_task.add_done_callback(partial(_finished, project, hub, state, wake=sync_queue.state(ctx)["wake"]))
 
 
-def _due(project, hub, moment: dt.datetime) -> str | None:
-    """The scheduled time of a project that should start now, else None."""
+def _skip(project, run: sync_plan.Run, moment: dt.datetime, listed: bool) -> None:
+    """A run with nothing to read (its sources are gone): in the history, and the entries move on."""
+    record(project, "cancelled", GONE, stamp(moment), None, scheduled_at=stamp(run.scheduled_at),
+           entries=run.ids if listed else None, note=run.note)
+
+
+def _resolve(project, run: sync_plan.Run) -> tuple[list[str], bool, bool]:
+    """(source names, only the changed, nothing to read) of a run: categories become the names of the
+    sources filed under them, below them included; names the project no longer has are dropped."""
+    scope = run.scope
+    if scope == "all":
+        return [], False, False
+    have = set(categories.names(project))
+    names = {name for name in scope["sources"] if name in have}
+    if scope["categories"]:
+        try:
+            names.update(categories.sources_in(project, scope["categories"]))
+        except categories.CategoryError:
+            pass
+    return sorted(names), scope["changed"], not names and not scope["changed"]
+
+
+def _due_entries(data: dict, moment: dt.datetime) -> list[dict]:
+    return [entry for entry in sync_plan.entries_of(data)
+            if entry["on"] and entry["next"] and dt.datetime.fromisoformat(entry["next"]) <= moment]
+
+
+def _fill(project, data: dict) -> None:
+    """A file written by hand without a `next`: worked out and saved."""
+    moment = now()
+    if isinstance(data.get("entries"), list):
+        missing = [entry for entry in data["entries"] if entry["on"] and not entry["next"]]
+        for entry in missing:
+            entry["next"] = stamp(sync_plan.next_of(entry, moment))
+        if missing:
+            data["next"] = _earliest(data["entries"])
+            write(project, data)
+    elif data["every"] != "off" and data["next"] is None:
+        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
+        write(project, data)
+
+
+def _due(project) -> tuple[dict, sync_plan.Run] | None:
+    """(settings, run) of a project that has something due now, else None; reads only, but for a
+    `next` that is missing."""
     data, damaged = read(project)
-    if damaged or data["every"] == "off" or data["paused"]:
+    if damaged or data["paused"]:
         return None
-    if data["next"] is None:  # written by hand without one
-        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
+    _fill(project, data)
+    run = sync_plan.due(data, now())
+    return (data, run) if run else None
+
+
+def _release(project, data: dict, moment: dt.datetime) -> list[dict]:
+    """The due entries that really start now. One that is overdue by more than a whole period with
+    `catch_up` off is let go, one outside its window waits for it to open: both move to their next
+    time. Written when something moved."""
+    listed = isinstance(data.get("entries"), list)
+    keep, moved = [], False
+
+    def put(entry: dict, value: str) -> None:
+        if listed:
+            entry["next"] = value
+        else:  # the one virtual entry stands for the top-level keys
+            data["next"] = value
+
+    for entry in _due_entries(data, moment):
+        due = dt.datetime.fromisoformat(entry["next"])
+        limit = sync_plan.gap_of(entry, due) if listed else gap(data["every"], data["hours"])
+        if moment - due > limit and not data["catch_up"]:
+            put(entry, stamp(sync_plan.next_of(entry, moment)))
+            moved = True
+        elif entry["window"] is not None and not inside(entry["window"], moment):
+            put(entry, stamp(opens(entry["window"], moment)))
+            moved = True
+        else:
+            keep.append(entry)
+    if moved:
+        if listed:
+            data["next"] = _earliest(data["entries"])
         write(project, data)
-    due = dt.datetime.fromisoformat(data["next"])
-    if due + jitter(project) > moment or not _quiet(hub):
-        return None
-    if hub.eval.get("running") or hub.wiki.get("running") or time.monotonic() < hub.auto.get("hold", 0):
-        return None
-    if not project.load()["sources"]:
-        return None
-    if moment - due > gap(data["every"], data["hours"]) and not data["catch_up"]:
-        # The PC was off for longer than a whole period: this run is let go, the next one is the next.
-        data["next"] = next_run(data["every"], data["at"], moment, **schedule_of(data))
-        write(project, data)
-        return None
-    if not inside(data["window"], moment):  # overdue, but outside the allowed hours: when they open
-        data["next"] = stamp(opens(data["window"], moment))
-        write(project, data)
-        return None
-    return data["next"]
+    return keep
+
+
+def _pending(found: list) -> bool:
+    """Whether any project has something due now (cheap: the files only)."""
+    for project, _ in found:
+        try:
+            if _due(project):
+                return True
+        except (Exception, SystemExit):
+            traceback.print_exc()
+    return False
+
+
+async def _admit(ctx, queue: dict, found: list) -> None:
+    """Start the runs that are due and may start (design section 3). The checks and the tasks have no
+    await between them, so what was checked still holds when a sync starts."""
+    if not _pending(found):
+        queue["waiting"].clear()
+        return
+    try:  # off the loop: it asks the system
+        queue["low"] = bool(await asyncio.to_thread(keepsession_run.low_memory))
+    except Exception:
+        queue["low"] = False
+    moment, candidates, waits, old = now(), [], {}, queue["waiting"]
+    for project, hub in found:
+        try:
+            seen = _due(project)
+            if seen is None:
+                continue
+            data, run = seen
+            name = project.root.name
+            sync, listed = hub.sync, isinstance(data.get("entries"), list)
+            if (sync["running"] and sync.get("auto") and sync.get("kind") != "publish"
+                    and (not listed or set(run.ids) <= set(sync.get("entries") or ()))):
+                continue  # this run is the one that runs now: it is not waiting
+            if why := _why_waiting(hub, project):
+                waits[name] = (run, why, old.get(name))
+                continue
+            if not project.load()["sources"]:
+                continue
+            keep = _release(project, data, moment)
+            if not keep:
+                continue
+            run = sync_plan.merge(keep)
+            only, changed, empty = _resolve(project, run)
+            if empty:
+                _skip(project, run, moment, listed)
+                continue
+            before = old.get(name) or {}
+            candidates.append(sync_queue.Candidate(
+                name=name, scheduled_at=stamp(run.scheduled_at), since=before.get("since", stamp(moment)),
+                skipped=before.get("skipped", 0), hosts=sync_queue.hosts_of(project, () if changed else only),
+                project=project, payload=(hub, run, only, changed, listed)))
+        except (Exception, SystemExit):
+            traceback.print_exc()
+    used, running = sync_queue.running_hosts(ctx), sync_queue.running_auto(ctx)
+    started, refused = sync_queue.admit(candidates, sync_queue.cap() - running, used, running, queue["low"])
+    for one in started:
+        hub, run, only, changed, listed = one.payload
+        _start(ctx, one.project, hub, run, only, changed, one.hosts, listed)
+    waiting = {}
+    for one in candidates:
+        if one.name in refused:
+            why, skipped = refused[one.name]
+            run = one.payload[1]
+            waiting[one.name] = {"due": one.scheduled_at, "since": one.since, "skipped": skipped, "why": why,
+                                 "note": run.note}
+    for name, (run, why, before) in waits.items():
+        waiting[name] = {"due": stamp(run.scheduled_at), "since": (before or {}).get("since", stamp(moment)),
+                         "skipped": (before or {}).get("skipped", 0), "why": why, "note": run.note}
+    queue["waiting"] = waiting
 
 
 async def tick(ctx) -> None:
-    """One pass of the scheduler over the workspace."""
-    found = []
+    """One pass of the scheduler over the workspace. Reports and backups go first and are never held
+    back by syncs; then the due syncs are admitted; then the rest."""
+    queue, found = sync_queue.state(ctx), []
     for name in ctx.project_names():
         try:
             _, project, hub = ctx.open_named(name)
             found.append((project, hub))
-            if _quiet(hub):
-                await backup.auto_pass(ctx, project, hub)
         except (Exception, SystemExit):  # one broken project must not stop the others
             traceback.print_exc()
+    try:  # scheduled reports: each runs as a task of its own
+        reports.tick(ctx, found)
+    except (Exception, SystemExit):
+        traceback.print_exc()
+    for project, hub in found:
+        try:
+            if _quiet(hub, project):
+                await backup.auto_pass(ctx, project, hub)
+        except (Exception, SystemExit):
+            traceback.print_exc()
+    try:
+        await _admit(ctx, queue, found)
+    except (Exception, SystemExit):
+        traceback.print_exc()
     try:  # polls and publishes of repository analytics; a broken one never stops this pass
         await repo_watch.tick(ctx, found)
     except (Exception, SystemExit):
@@ -395,27 +625,8 @@ async def tick(ctx) -> None:
                 await catch_up(project, hub)
     if read := getattr(ctx, "read_pictures", None):   # pictures that were there before: one batch
         for project, hub in found:
-            if _quiet(hub):
+            if _quiet(hub, project):
                 read(project, hub, 1)
-    try:  # scheduled reports: each runs as a task of its own
-        reports.tick(ctx, found)
-    except (Exception, SystemExit):
-        traceback.print_exc()
-    # No await from here to the task: what is checked still holds when the sync starts.
-    if any(hub.sync.get("auto") and hub.sync["running"] for hub in ctx.hubs.values()):
-        return
-    moment, due = now(), []
-    for project, hub in found:
-        try:
-            when = _due(project, hub, moment)
-        except (Exception, SystemExit):
-            traceback.print_exc()
-            continue
-        if when is not None:
-            due.append((when, len(due), project, hub))
-    if due:
-        _, _, project, hub = min(due)  # the one waiting longest; the others at a later pass
-        _start(ctx, project, hub)
 
 
 # --- giving way -----------------------------------------------------------------------------------

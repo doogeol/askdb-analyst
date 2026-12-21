@@ -83,7 +83,7 @@ def write_page(project: Project, found: dict) -> str:
         raise boards.BoardError(wiki.RESERVED_MESSAGE, 409, "exists")
     title = f"정정: {' '.join(found['question'].split())[:MAX_HEADING].strip()}"
     with wiki.lock(project):
-        if wiki_fs.count(project) >= wiki.MAX_PAGES:
+        if wiki.MAX_PAGES is not None and wiki_fs.count(project) >= wiki.MAX_PAGES:
             raise boards.BoardError(wiki_fs.TEXT["full"], 409, "full")
         parent, rel = wiki_fs.named_folder(project, FOLDER)
         text = page_text(title, found, dt.date.today().isoformat())

@@ -45,9 +45,51 @@ def review(project: Project) -> None:
     print(f"\n확정하려면 {project.overrides} 에 status: reviewed 로 적고 다시 sync 하세요.")
 
 
+def guide_command(project: Project, args) -> None:
+    """`askdb wiki guide show|export|import`: the project's 위키 가이드 (no model is called)."""
+    from . import wiki, wiki_guide
+
+    try:
+        if args.what == "show":
+            guide = wiki_guide.load(project)
+            if guide is None:
+                print("가이드가 없습니다.")
+                return
+            outline = wiki_guide.load_outline(project, guide)
+            print(f"가이드 {guide['version']}판 · {guide['name']} · {wiki_guide.TYPES[guide['type']][0]}")
+            print(f"주제: {guide['subject']}")
+            print(f"읽는 사람: {wiki_guide.ENUMS['audience'][guide['audience']][0]}"
+                  + (f" · 개요 {len(outline['items'])}개 ({'닫힌' if outline['mode'] == 'closed' else '열린'} 개요)" if outline else " · 개요 없음"))
+            for name, value in wiki_guide.hashes(guide).items():
+                print(f"{name}: {value[:12]}")
+        elif args.what == "export":
+            text = wiki_guide.export_text(project)
+            if args.out:
+                Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+                print(f"{args.out} 에 저장했습니다.")
+            else:
+                print(text, end="")
+        else:
+            if not args.file:
+                sys.exit("가져올 파일을 지정하세요.")
+            guide, notices = wiki_guide.import_text(Path(args.file).read_bytes())
+            for notice in notices:
+                print(notice)
+            if args.save:
+                stored = wiki_guide.load(project)
+                saved, _ = wiki_guide.save(project, guide, stored["version"] if stored else 0)
+                print(f"저장했습니다 (가이드 {saved['version']}판).")
+            else:
+                print(f"읽을 수 있는 가이드입니다: {guide['name']} · {guide['subject']}. 저장하지 않았습니다 (--save 로 저장).")
+    except (wiki.WikiError, wiki_guide.GuideError, OSError) as exc:
+        sys.exit(str(exc))
+
+
 def wiki_command(project: Project, args) -> None:
     from . import model, wiki, wiki_build
 
+    if args.action == "guide":
+        return guide_command(project, args)
     try:
         if args.action == "set":
             rel = args.path.removeprefix("wiki/")
@@ -685,6 +727,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--swap-gate", action="store_true",
                    help="새 웨어하우스로 바꾸기 전에 swap_wait 를 출력하고 표준 입력 한 줄을 기다림 (서버용)")
     p.add_argument("--keep-if-source-fails", action="store_true", help="실패한 소스가 있으면 기존 웨어하우스 유지")
+    p.add_argument("--only", action="append", default=[], metavar="NAME",
+                   help="이 자료만 새로 받기 (반복 가능). 나머지는 가진 사본을 그대로 씁니다")
+    p.add_argument("--outlook-close", choices=("auto", "manual"), help=argparse.SUPPRESS)
+    p.add_argument("--only-changed", action="store_true",
+                   help="바뀐 저장소만 새로 받기. --only 와 함께 쓰면 고른 자료는 언제나 받습니다")
     p.add_argument("--publish", action="store_true",
                    help="저장소 분석 자료의 새 스냅샷을 웨어하우스에 반영(전체 빌드 없음)")
     p = command("repo", "저장소 분석 자료 받기(모든 브랜치·전체 이력)")
@@ -725,6 +772,12 @@ def main(argv: list[str] | None = None) -> None:
         if action == "set":
             p.add_argument("path", help="wiki 아래의 경로, 예: terms/순매출.md (MDX 노트는 .mdx)")
             p.add_argument("status", choices=["reviewed", "draft", "rejected"])
+    p = actions.add_parser("guide", help="위키 가이드 보기·내보내기·가져오기")
+    p.add_argument("what", choices=["show", "export", "import"])
+    p.add_argument("project", help="프로젝트 폴더")
+    p.add_argument("file", nargs="?", help="import: 가져올 YAML 파일")
+    p.add_argument("--out", help="export: 이 파일에 쓰기 (없으면 화면에)")
+    p.add_argument("--save", action="store_true", help="import: 확인한 가이드를 저장")
     p = sub.add_parser("web", help="웹 화면 실행 (이 컴퓨터에서만 접속)")
     p.add_argument("workspace", nargs="?", default=None,
                    help="프로젝트들의 상위 폴더 (없으면 설정에서 고른 위치, 그것도 없으면 기본 위치)")
@@ -929,6 +982,13 @@ def main(argv: list[str] | None = None) -> None:
             model_module.SWAP_GATE = gate
         if args.publish and args.quick:
             sys.exit("--publish 는 --quick 과 함께 쓸 수 없습니다. 저장소 자료만 반영하거나, 빠른 동기화만 하세요.")
+        if args.only or args.only_changed:
+            from . import ingest
+
+            ingest.SCOPE = {"only": set(args.only) or None, "changed": args.only_changed}
+        from . import outlook_close
+
+        outlook_close.MODE = args.outlook_close if not (args.quick or args.publish) else None
         try:
             with stoppable():
                 stats = sync(project, pull=not (args.no_pull or args.quick), strict=args.strict,
@@ -937,6 +997,13 @@ def main(argv: list[str] | None = None) -> None:
                              **({"quick": True} if args.quick else {}), **({"publish": True} if args.publish else {}), **({"full": True} if args.full else {}))
         except repo_sync.Stopped:
             sys.exit(repo_sync.STOPPED)
+        finally:
+            mode, outlook_close.MODE = outlook_close.MODE, None
+            if mode and osdep.WINDOWS and outlook_close.marker().is_file():
+                with contextlib.suppress(OSError):
+                    outcome = outlook_close.finish(outlook_close.WinLayer())
+                    if outcome.notes:
+                        print(" ".join(outcome.notes), file=sys.stderr)
         if args.progress:
             emit({"stage": "done", "stats": stats})
         else:

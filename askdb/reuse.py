@@ -247,6 +247,8 @@ class Cache:
             con.execute(f"CREATE TABLE raw.{_quote(name)} AS FROM previous.raw.{_quote(name)}")
             loader.tables.append({"table": name, "source": source, "origin": origin})
             loader.names.add(name)
+        if "docs.source_revisions" in previous_tables:
+            con.execute(f"INSERT INTO docs.source_revisions SELECT * FROM previous.docs.source_revisions WHERE {source_filter}", args)
         for table in ("docs.files", "docs.media"):
             if table in previous_tables:
                 con.execute(f"INSERT INTO {table} BY NAME SELECT * FROM previous.{table} WHERE {source_filter}", args)
@@ -425,7 +427,7 @@ class Cache:
         what `wiki.load` just put into the new warehouse."""
         from . import extract, ingest, mail, model, sources, wiki
 
-        if (self.partial or self.models or loader.failed_sources or loader.mailbox_failures
+        if (self.partial or self.models or loader.failed_sources or loader.mailbox_failures or loader.outlook_notes
                 or len(self.made) + len(self.inert) != self.expected
                 or any(s.get("analytics") is not None for s in loader.options.values())):
             return None
@@ -435,14 +437,19 @@ class Cache:
             digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode() + b"\n")
 
         add([whole_program(), _limits(ingest, extract, mail, model, sources, wiki)])
-        from . import imgstore
+        from . import asset_visibility, imgstore
 
+        add(asset_visibility.load(self.project.root)["revision"])
         pictures = imgstore.folder_of(self.project.root)
         for path in (self.project.config_path, self.project.overrides,
                      self.project.root / "specs" / "relations.json",  # a person's decisions (specrel)
                      pictures / "l2.stamp",  # what a model read of pictures (imgjob)
                      pictures / "settings.json"):  # 설정 › 그림과 표
-            add(hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+            if path in (self.project.config_path, self.project.overrides):  # the pinned bytes: what the build used
+                data = self.project.raw("config" if path == self.project.config_path else "overrides")
+            else:
+                data = path.read_bytes() if path.is_file() else None
+            add(hashlib.sha256(data).hexdigest() if data is not None else None)
         add(sorted([s, p, key, [t["table"] for t in entry["tables"]]] for (s, p), (key, entry) in self.made.items()))
         add(sorted(self.inert))
         add(sorted(loader.ledger))

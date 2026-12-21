@@ -130,8 +130,15 @@ def test_refresh_computes_only_stale_cards_and_one_failure_spares_the_rest(proje
         assert [x["state"] for x in found["cards"]] == ["error", "ok"] and found["cards"][0]["message"] == dashboard.FAILED
         assert "nowhere" not in json.dumps(found) and ran == ids
         c.get(BASE)
-        c.app.state.hubs["shop"].sync["running"] = True
-        assert post(c, f"{DASH}/b/{a['id']}/refresh", {"force": True}).json()["busy"] is True and ran == ids
+        c.app.state.hubs["shop"].sync["running"] = True  # a sync builds beside it: the cards read the warehouse of before
+        again = post(c, f"{DASH}/b/{a['id']}/refresh", {"force": True}).json()
+        assert again["busy"] is False and [x["state"] for x in again["cards"]] == ["error", "ok"] and ran == [*ids, *ids]
+        hub = c.app.state.hubs["shop"]
+        ran.clear()
+        monkeypatch.setattr(dashboard, "compute", lambda p, card: (ran.append(card["id"]), hub.sync.update(swapping=True))[0])
+        # the new warehouse is being swapped in after the first card: the rest waits for the next call
+        assert post(c, f"{DASH}/b/{a['id']}/refresh", {"force": True}).json()["busy"] is True and ran == ids[:1]
+        hub.sync.pop("swapping")
         c.app.state.hubs["shop"].sync["running"] = False
 
 

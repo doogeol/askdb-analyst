@@ -3,7 +3,7 @@
 // screen; an original is fetched only when the person asks for it in the large view; a sensitive item stays a
 // placeholder until the person opens it. Pictures go to a model only through 그림 읽기 and its consent (imgread.js).
 import { h, btn, icon, fill, toast, copyText, openDialog, openMenu, iconButton, busy, errorCallout, skeleton, num,
-  dataTable } from "./ui.js";
+  confirmDialog, dataTable } from "./ui.js";
 import { consentDialog } from "./imgread.js";
 import * as files from "./files.js";
 import { MARKER, WHY, items, pictureMap, label, where, placeWords, plainText, viewerKey } from "./relpicskeys.js";
@@ -72,7 +72,7 @@ const whyChip = (item) => WHY[item.why] && h("span", { class: `chip rp-why rp-wh
 
 function caption(item, tag = "figcaption") {
   return h(tag, { class: "rp-cap" },
-    h("span", { class: "rp-place" }, placeWords(item) || "문서 속 자료"), whyChip(item),
+    h("span", { class: "rp-place" }, [item.doc?.source, placeWords(item)].filter(Boolean).join(" · ") || "문서 속 자료"), whyChip(item),
     item.caption && h("span", { class: "rp-text", title: item.caption }, item.caption));
 }
 
@@ -85,6 +85,52 @@ function sensitiveBox(item, key, onShow, tag = "div") {
 
 // --- one item --------------------------------------------------------------------------------------
 
+function assetActions(ctx, item) {
+  const key = `${ctx.entry.id}-asset-${item.id}`;
+  const menu = iconButton("more", `${item.kind === "image" ? "그림" : "표"} ${item.id} 관리`, () => openMenu(menu, [
+    { label: "원문 보기", icon: "doc", key: key + "-open", onSelect: () => openDocument(ctx.app, item) },
+    { label: "이 출력에서 빼기", key: key + "-output", onSelect: () => setVisibility(ctx, item, "output", true) },
+    { label: "자료에서 제외", key: key + "-source", onSelect: () => setVisibility(ctx, item, "source", true) },
+  ]), { tip: "원문 보기 · 제외" });
+  menu.setAttribute("aria-haspopup", "menu");
+  menu.setAttribute("data-key", key);
+  const method = item.kind === "table" ? "자동 복원 · 원문과 다를 수 있음"
+    : ["read", "agreed", "conflict"].includes(item.status) ? "모델이 읽음 · 원문과 다를 수 있음" : "원문에서 추출";
+  return h("div", { class: "rp-asset" }, h("span", { class: "help" }, method), menu);
+}
+
+async function setVisibility(ctx, item, scope, hidden) {
+  const url = `${ctx.entryUrl}/related/${enc(item.id)}/visibility`;
+  const source = scope === "source";
+  const noun = item.kind === "image" ? "그림" : "표";
+  const label = hidden ? (source ? "자료에서 제외" : "이 출력에서 빼기") : (source ? "자료 제외 취소" : "이 출력에 복원");
+  try {
+    const impact = await ctx.app.api(url);
+    const count = `자료에 ${num(impact.uses)}곳, 저장된 답변 ${num(impact.answers)}개에 쓰인 ${noun}입니다.`;
+    const effect = source
+      ? hidden ? "모든 답변과 자료 검색에서 숨깁니다. 다음 동기화에도 유지됩니다."
+        : "저장된 답변에 복원합니다. 자료 검색에는 다음 전체 동기화 후 다시 나타납니다."
+      : hidden ? "이 답변에서만 뺍니다. 다른 답변과 검색 결과는 그대로입니다." : "이 답변에 다시 표시합니다.";
+    if (!await confirmDialog({ title: `${label} · ${noun} ${item.id}`, ok: label, danger: hidden,
+      text: `${count} ${effect} 원문 파일과 이미 만든 위키·공유 파일은 바뀌지 않습니다.` })) return;
+    const result = await ctx.app.api(url, "POST", { scope, hidden, confirm: true });
+    if (ctx.cid === ctx.app.state.cid) await ctx.app.loadChat();
+    toast(result.sync_needed ? "제외를 취소했습니다. 자료 검색에는 전체 동기화 후 반영됩니다."
+      : hidden ? "제외했습니다. 답변 아래에서 되돌릴 수 있습니다." : "복원했습니다.");
+  } catch (error) { toast(error.message || String(error), { ms: 8000 }); }
+}
+
+function removedAssets(ctx) {
+  const gone = ctx.entry.related_hidden || [];
+  if (!gone.length) return null;
+  return h("details", { class: "rp-undo" }, h("summary", null, `제외한 그림 · 표 ${num(gone.length)}개`),
+    gone.map((item) => h("div", { class: "rp-asset" },
+      h("span", { class: "help" }, [item.kind === "image" ? "그림" : "표", item.id,
+        item.scope === "source" ? "자료에서 제외" : "이 출력에서 뺌", item.actor, item.at].join(" · ")),
+      btn("되돌리기", () => setVisibility(ctx, item, item.scope, false), { kind: "small",
+        attrs: { "aria-label": `${item.id} 제외 되돌리기`, "data-key": `${ctx.entry.id}-undo-${item.id}` } }))));
+}
+
 function pictureCell(ctx, item) {
   const key = `${ctx.entry.id}-rp-${item.id}`;
   const figure = h("figure", { class: "rp-item", role: "listitem" });
@@ -95,7 +141,7 @@ function pictureCell(ctx, item) {
         : h("button", { type: "button", class: "rp-thumb", "aria-haspopup": "dialog", "data-key": key,
           "aria-label": `${label(item) || placeWords(item) || "그림"} 크게 보기`,
           onclick: () => ctx.open(item) }, h("span", { class: "rp-frame rp-r-std" }, thumbImg(item, ctx.entryUrl))),
-      caption(item));
+      caption(item), assetActions(ctx, item));
     if (focus) figure.querySelector(".rp-thumb")?.focus({ preventScroll: true });
   };
   paint(false);
@@ -123,7 +169,7 @@ function tableCell(ctx, item) {
           h("span", { class: "rp-rows" }, more ? `${num(item.n_rows)}행 중 ${num((item.rows || []).length)}행` : `${num((item.rows || []).length)}행`),
           btn("표 열기", () => openTable(ctx, item), { kind: "quiet small", glyph: "table",
             attrs: { "data-key": `${key}-open`, "aria-haspopup": "dialog" } }))],
-      caption(item));
+      caption(item), assetActions(ctx, item));
     if (focus) figure.querySelector(`[data-key="${key}-open"]`)?.focus({ preventScroll: true });
   };
   paint(false);
@@ -159,7 +205,8 @@ const docKey = (item) => `${item.doc?.source || ""}/${item.doc?.path || ""}`;
 
 export function strip(app, cid, entry, entryUrl) {
   const all = items(entry);
-  if (!all.length) return null;
+  const undo = removedAssets({ app, cid, entry, entryUrl });
+  if (!all.length) return undo;
   const mode = entry.related_mode === "pictures" ? "pictures" : "strip";
   const first = FIRST[mode];
   const ctx = { app, cid, entry, entryUrl, open: (item) => openViewer(app, cid, entry, entryUrl, pictures(entry).indexOf(item)) };
@@ -220,7 +267,7 @@ export function strip(app, cid, entry, entryUrl) {
       found && h("span", { class: "rp-found" }, `후보 ${num(found)}개 중 ${num(all.length)}개`),
       menu),
     mode === "pictures" && h("p", { class: "rp-lead", role: "status" }, `관련 그림 ${num(count)}개를 찾았습니다`),
-    filters, grid, h("div", { class: "rp-foot" }, more));
+    filters, grid, h("div", { class: "rp-foot" }, more), undo);
 }
 
 // --- pictures inside the answer text ---------------------------------------------------------------
@@ -321,6 +368,10 @@ async function readPicture(app, item) {
     }
     const doc = [item.doc.source, item.doc.path];
     const c = status.consent || {};
+    if (c.excluded_sources?.includes(doc[0])) {
+      toast("이 자료의 그림 읽기가 꺼져 있습니다. 자료 메뉴에서 먼저 켜세요.", { ms: 8000 });
+      return;
+    }
     const agreed = status.consent_current && (c.all || (c.sources || []).includes(doc[0]) || (c.docs || []).some((d) => sameDoc(d, doc)));
     if (!agreed) {
       const most = Number(status.limits?.per_doc) || 1;
@@ -330,7 +381,7 @@ async function readPicture(app, item) {
       await app.api(`${base}/reading`, "PUT", { doc, on: true, agree: true, connection: status.support.connection });
     }
     await app.api(`${base}/${enc(item.sha)}/again`, "POST", {});
-    await app.api(`${base}/reading/start`, "POST", {});
+    await app.api(`${base}/reading/now`, "POST", { shas: [item.sha] });
     toast("이 그림을 읽도록 했습니다. ‘작업’에서 진행을 볼 수 있습니다.", { ms: 8000 });
   } catch (error) {
     toast(error.message || String(error), { ms: 8000 });
@@ -341,7 +392,7 @@ function openDocument(app, item) {
   const { source, path } = item.doc || {};
   if (!source || !path) return;
   if (app.FEATURES?.panel) files.openPanel({ source, path });
-  else copyText(`${source}/${path}`, null, "원본 문서의 경로를 복사했습니다");
+  else app.go("files", app.state.id, { source, path });
 }
 
 // --- the large view --------------------------------------------------------------------------------

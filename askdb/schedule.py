@@ -1586,7 +1586,7 @@ def gather(project, today: dt.date, folder: str = "") -> dict:
         return got
 
     facets = {"folders": set(), "assignees": set(), "labels": set(), "statuses": []}
-    for page in wiki.pages(project, full=True):
+    for page in wiki.iter_pages(project, full=True):
         if page.kind == "index" or page.status == "rejected" or page.rel == "index.md":
             continue
         if folder and page.folder != folder and not page.folder.startswith(folder + "/"):

@@ -43,6 +43,7 @@ def routes(ctx) -> list:
 
     async def change(hub, function, *args, **kwargs):
         async with hub.edit:
+            ctx.edit_ok(hub)  # allowed during a sync; the next one reads it
             try:
                 return await ctx.blocking(function, *args, **kwargs)
             except categories.CategoryError as exc:

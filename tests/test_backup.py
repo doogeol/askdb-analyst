@@ -438,7 +438,7 @@ def test_routes_refuse(tmp_path):
 
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        assert post(c, "/api/projects/shop/backup").json()["code"] == "busy"
+        assert post(c, "/api/projects/shop/backup").json()["code"] == "sync"
         hub.sync["running"] = False
         hub.backup["running"] = True
         assert post(c, "/api/projects/shop/backup").json()["code"] == "busy"

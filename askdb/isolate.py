@@ -38,6 +38,8 @@ BUSY = "다른 프로그램이 사용 중"
 CLOUD = "클라우드 전용 파일"
 MISMATCH = "형식이 맞지 않음"
 TOO_BIG = "너무 큼"
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
+LFS_REASON = "Git LFS: 원본 대신 포인터만 있어 건너뜀 · 원본 파일을 따로 추가하세요"
 FAILED = "읽다가 오류"
 KINDS = (SECURED, HUNG, BUSY, CLOUD, MISMATCH, TOO_BIG, FAILED)
 # What is told again without opening the file while it stays the same (Memory).
@@ -154,6 +156,8 @@ def judge(path: Path, ext: str, head: bytes, tail: bytes) -> str | None:
     Nothing is decrypted."""
     if not head:
         return EMPTY
+    if head.startswith(LFS_POINTER):
+        return LFS_REASON
     if ext == ".pdf" and b"%PDF-" in head[:1029]:
         handler = pdf_handler(path, head, tail)
         if handler and handler != "Standard":  # Standard: an empty password opens print-protected files

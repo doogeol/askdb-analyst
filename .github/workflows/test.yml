@@ -12,13 +12,16 @@ jobs:
   test:
     strategy:
       fail-fast: false
-      # The suite runs in two halves (by test file) on every OS: one runner would pass the hour (0.8.10: ~8,000 tests).
+      # Keep Windows under the one-hour limit as the suite grows. Every file runs once per OS and Python.
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.12"]
         shard: [0, 1]
+        include:
+          - {os: windows-latest, python: "3.11", shard: 2}
+          - {os: windows-latest, python: "3.12", shard: 2}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60  # about 18 minutes on a fast Mac; a Windows half is about 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,4 +32,12 @@ jobs:
       # 의미 검색's tests use a fake embedder (numpy) and a tiny tokenizer; never the model.
       - run: python -m pip install --no-deps "tokenizers==0.23.3" "numpy>=2,<3"
       - shell: bash
-        run: python -m pytest -q -rfE --tb=short --durations=15 $(ls tests/test_*.py | awk 'NR % 2 == ${{ matrix.shard }}')
+        run: |
+          parts=2
+          if [[ "$RUNNER_OS" == Windows ]]; then parts=3; fi
+          files=(tests/test_*.py)
+          selected=()
+          for i in "${!files[@]}"; do
+            if (( (i + 1) % parts == ${{ matrix.shard }} )); then selected+=("${files[i]}"); fi
+          done
+          python -m pytest -v -rfE --tb=short --durations=15 "${selected[@]}"

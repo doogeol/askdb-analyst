@@ -14,6 +14,8 @@ import { pictureCard, catalogCard, bind as bindPictures } from "./imgread.js";
 import { wikiCard } from "./wikisettings.js";
 import { autoConfirmCard } from "./wikiconfirm.js";
 import { liveCard } from "./livesettings.js";
+import { syncCard } from "./set_sync.js";
+import { mailSettings } from "./set_mail.js";
 import { subworkCard } from "./subworksettings.js";
 import { WORDS, levelOr } from "./visuals.js";
 import { settingsRows, typesOr, maxOr, LEVEL_HELP } from "./visualplan.js";
@@ -66,6 +68,8 @@ const ITEMS = [["more", "기준과 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["screen", "화면", "테마와 메뉴 위치, 글자 표시를 바꾸면 이 계정에서 여는 모든 창에 적용됩니다."],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
+  ["mail", "메일", "잠긴 PST 파일을 읽을 때만 클래식 Outlook을 잠깐 닫고 다시 여는 기능입니다."],
+  ["sync", "동기화", "여러 프로젝트를 언제, 무엇을, 몇 개씩 함께 동기화할지 정합니다."],
   ["answers", "답변", "답 방식, 시간 제한, 근거 표시, 새 대화의 방식, 답변 언어처럼 답에 관한 설정입니다."],
   ["search", "의미 검색", "질문과 위키 AI가 문서·코드를 찾는 방법입니다. 색인이 있으면 단어가 달라도 뜻이 비슷한 조각을 함께 찾습니다."],
   ["catalog", "그림과 표", "동기화할 때 문서 속 그림과 표를 목록으로 만들어 검색과 답에 씁니다."],
@@ -92,7 +96,7 @@ const GROUPS = [
   ["화면·조작", ["screen", "more"]],
   ["AI 연결·모델", ["ai", "agent", "ext", "tools"]],
   ["대화·답변", ["answers", "chat", "conversation", "talk"]],
-  ["자료·동기화", ["project", "organize", "search", "catalog", "pictures", "live"]],
+  ["자료·동기화", ["project", "sync", "mail", "organize", "search", "catalog", "pictures", "live"]],
   ["위키·예약", ["wiki", "schedule"]],
   ["공유·보안", ["share", "hub", "network"]],
   ["저장·진단", ["storage", "backup", "prefs", "stats", "diagnostics"]],
@@ -217,8 +221,11 @@ export function init(given) {
   secs.share.card.before(accessEl);
   access = accessCard(app, accessEl);
   cardsBox = h("div");
-  connCards = connectionsCard(app, cardsBox, { detail: showDetail });
+  connCards = connectionsCard(app, cardsBox, { detail: showDetail,
+    registrationLabels: { claude_code: "Claude Code", opencode: "OpenCode" } });
   chatCard(app, secs.chat.card);
+  syncCard(app, secs.sync.card);
+  app.openSyncSettings = () => open("sync");
   shares = shareCard(app, secs.share.card);
   relay = hubCard(app, secs.hub.card);
   network = netCard(app, secs.network.card);
@@ -380,6 +387,7 @@ function keepClear() {
 // AI settings belong to this machine, not to a project: an unsaved choice survives a switch.
 // What the backup card shows is of one project.
 export function reset() {
+  connCards?.checkRegistration();
   clearTimeout(watching);
   watching = null;
   backups = noBackups();
@@ -412,6 +420,7 @@ export async function enter() {
   showGroup(id ? groupFor(id) : selectedGroup, !!id);
   sectionObserver?.disconnect();
   pendingLoads = new Map(Object.entries({
+    mail: () => mailSettings(app, secs.mail.card),
     stats: () => stats.load(), backup: loadBackups, ai: () => connCards.load(), answers: loadSessions,
     storage: () => { storage.load(); accountInfo.load(); }, prefs: () => prefsBackup.load(),
     share: () => { access.load(); shares.load(); }, hub: () => relay.load(), network: () => network.load(),

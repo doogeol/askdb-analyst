@@ -395,7 +395,7 @@ def test_remote_branches_are_fetched_into_askdbs_clone_only(tmp_path, logged):
         state = c.app.state.hubs["shop"].sync
         state["running"] = True
         busy = send(c, f"{git_url}/fetch", {"branch": "feature/x"})
-        assert (busy.status_code, busy.json()["code"]) == (409, "busy") and logged == []
+        assert (busy.status_code, busy.json()["code"]) == (409, "sync") and logged == []
         state["running"] = False
 
         fetched = send(c, f"{git_url}/fetch", {"branch": "feature/x"}).json()

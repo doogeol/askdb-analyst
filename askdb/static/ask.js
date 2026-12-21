@@ -22,6 +22,7 @@ import { appButton } from "./tabs.js";
 import * as width from "./width.js";
 import * as diffView from "./diff.js";
 import * as showView from "./show.js";
+import { openGraph } from "./wikigraph.js";
 import * as citeView from "./cite.js";
 import * as basisView from "./basis.js";
 import * as followups from "./followups.js";
@@ -30,6 +31,7 @@ import * as saved from "./saved.js";
 import * as wikinotes from "./wikinotes.js";
 import * as correct from "./correct.js";
 import * as board from "./board.js";
+import * as syncwork from "./syncwork.js";
 import * as objects from "./dashobj.js";
 import * as files from "./files.js";
 import * as upload from "./upload.js";
@@ -2122,6 +2124,14 @@ function entryNode(cid, entry, turn, before) {
   const foot = h("footer", { class: "evidence" }, h("div", { class: "evidence-row" }, h("p", { class: "facts" }, turnFacts(entry, before)),
     h("div", { class: "evidence-acts" },
       explain && panelButton("근거", "doc", how, buildHow, `${entry.id}-how`),
+      !entry.error && (entry.text || entry.sources?.length > 0 || entry.evidence?.length > 0) &&
+        btn(h("span", { class: "btn-lbl" }, "그래프 보기"), () => openGraph(app, { entry, open: (node) => {
+          const ref = node.source;
+          if (ref?.source === "wiki" && ref.path) app.go("wiki", app.state.id, { rest: ref.path.split("/") });
+          else if (ref && app.FEATURES.panel && ref.kind !== "sql") citeView.openSource(entry, ref, answer);
+          else if (ref && explain) how.dispatchEvent(new Event("basis-open"));
+          else answer.scrollIntoView({ block: "center" });
+        } }), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": `${entry.id}-graph`, "aria-label": "그래프 보기", "data-tip": "그래프 보기" } }),
       (entry.text || result) && panelButton("슬라이드로", "slides", deck, () => fill(deck, deckViewer({
         app, source: app.sqlFree(`${entryUrl}/deck?block=auto`), file: app.sqlFree(`${entryUrl}/deck.pptx?block=auto`),
       })), `${entry.id}-slides`),
@@ -2747,7 +2757,7 @@ function paintComposer() {
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
   const key = [reason, JSON.stringify(reason === "ai" ? [status.ai.reason, status.ai.need, status.ai.alternative] : [status?.ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
-    waiting, running, !!project?.warehouse.exists, leaving, project?.warehouse.stale, project?.warehouse.synced_at,
+    waiting, running, !!project?.warehouse.exists, leaving, syncwork.stateKey(), project?.warehouse.stale, project?.warehouse.synced_at,
     plainNow() && !looksUp()].join("|");
   if (key !== whyKey) {
     whyKey = key;
@@ -2946,7 +2956,11 @@ function holding() {
 // last sync, and the line says from when.
 function dataNote(project, running) {
   const warehouse = project?.warehouse;
-  if (!warehouse?.exists || !(running || warehouse.stale)) return null;
+  if (!warehouse?.exists) return null;
+  // The sync's own words (the banner of the data views): syncing, swapping, and the new data once it is in.
+  const banner = syncwork.banner("ask", () => app.loadMeta());
+  if (banner) return banner;
+  if (!(running || warehouse.stale)) return null;
   const at = app.when(warehouse.synced_at);
   const text = running ? `동기화 중 · 질문은 ${at} 동기화 데이터로 답합니다. 끝나면 새 데이터로 바뀝니다.`
     : `마지막 동기화 ${at} 기준입니다 · 바뀐 내용은 아직 반영되지 않았습니다.`;

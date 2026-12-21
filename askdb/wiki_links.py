@@ -711,7 +711,7 @@ def by_meaning(project, q: str, found: dict) -> dict:
 MAX_NODES, MAX_EDGES, MAX_GHOSTS, MAX_ORPHANS = 400, 2000, 100, 200
 
 
-def graph(project, center: str | None = None, depth: int = 1, missing: bool = False) -> dict:
+def graph(project, center: str | None = None, depth: int = 1, missing: bool = False, detail: bool = False) -> dict:
     """{nodes, edges, orphans, cut}. Edges are the links `backlinks` counts (picture embeds are
     none, self links are left out). With `center`: its neighbourhood, `depth` 1 or 2 both ways."""
     with wiki.lock(project):
@@ -767,6 +767,20 @@ def graph(project, center: str | None = None, depth: int = 1, missing: bool = Fa
         wanted = list(level)
     degree = {n: len(out_links.get(n, ())) + len(in_links.get(n, ())) for n in wanted}
     cut = len(wanted) > MAX_NODES
+    # Keep the force drawing bounded, but let the analysis use the original adjacency lists.
+    network = {}
+    if detail:
+        scope = set(wanted[:6000])
+        links = []
+        clipped = len(scope) < len(wanted)
+        for (a, b), count in edges.items():
+            if a in scope and b in scope:
+                if len(links) >= 30000:
+                    clipped = True
+                    break
+                links.append((a, b, count))
+        network = {"network": {"nodes": [(n, redact(shown[n].title if n in shown else ghosts[n])[0], n in ghosts)
+                                          for n in sorted(scope)], "edges": links, "cut": clipped}}
     if cut:
         wanted = sorted(wanted, key=lambda n: (n != center, -degree[n], n))[:MAX_NODES]
     kept = set(wanted)
@@ -784,4 +798,5 @@ def graph(project, center: str | None = None, depth: int = 1, missing: bool = Fa
             node["level"] = level[n]
         nodes.append(node)
     return {"nodes": nodes, "edges": lines[:MAX_EDGES], "orphans": orphans[:MAX_ORPHANS], "cut": cut,
-            "orphan_count": len(orphans)}
+            "orphan_count": len(orphans), **network,
+            "missing_count": sum(count for (_, b), count in edges.items() if b in ghosts)}

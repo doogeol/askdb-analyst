@@ -2,11 +2,9 @@
 is corrected is read from the stored conversation, never taken from the request."""
 from __future__ import annotations
 
-import contextlib
-
 from starlette.routing import Route
 
-from . import autosync, boards, corrections, evals, model, wiki
+from . import worksync, boards, corrections, evals, wiki
 
 
 def routes(ctx) -> list:
@@ -46,14 +44,12 @@ def routes(ctx) -> list:
         if entry is None:
             raise ctx.ApiError(404, "답변을 찾을 수 없습니다.", "not_found")
         found = await ctx.blocking(refused, corrections.check, project, entry, data)
-        await autosync.yield_to_person(hub)  # an automatic sync gives way
         applied = False
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             item, problem = await ctx.blocking(refused, write, project, cid, eid, found)
             if item["page"]:  # as a note that was just saved: searched from now on unless a sync is due
-                with contextlib.suppress(model.Busy):
-                    applied = await ctx.blocking(wiki.index, project)
+                applied = await worksync.index_pages(ctx, hub, project)
         return {"correction": item, "problem": problem, "applied": applied, "unchanged_sql": found["unchanged"]}, 201
 
     base = ctx.base + "/corrections"

@@ -72,7 +72,7 @@ def routes(ctx) -> list:
     async def start(request):
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
-        ctx.idle_for_edit(hub)
+        ctx.refuse_sync(hub, "동기화가 끝난 뒤 위키를 일괄 확정하거나 되돌리세요.")
         job = await ctx.blocking(refused, wiki_confirm.start, project, data.get("items"))
         ensure(ctx, project, hub, job)
         return {"job": wiki_confirm.view(job)}, 202
@@ -81,7 +81,7 @@ def routes(ctx) -> list:
     async def undo(request):
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
-        ctx.idle_for_edit(hub)
+        ctx.refuse_sync(hub, "동기화가 끝난 뒤 위키를 일괄 확정하거나 되돌리세요.")
         job = await ctx.blocking(refused, wiki_confirm.start_undo, project, ctx.string(data, "id", 40))
         ensure(ctx, project, hub, job)
         return {"job": wiki_confirm.view(job)}, 202

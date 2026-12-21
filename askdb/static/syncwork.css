@@ -1,0 +1,15 @@
+/* 동기화 중에도 계속 일하기: the banner of the data views, the list of what waits for the sync to end */
+.syncrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg-subtle);color:var(--ink2);font:var(--f-meta)}
+.syncrow .grow{flex:1;min-width:0;overflow-wrap:anywhere}
+.syncrow .spin{width:12px;height:12px;color:var(--accent);vertical-align:-1px}
+.syncrow.swapping,.syncrow.swapped{color:var(--ink)}
+.pending-list{list-style:none;margin:0;padding:0}
+.pending-list li{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2) 0;border-top:1px solid var(--line)}
+.pending-list li:first-child{border-top:0}
+.pending-list .grow{flex:1;min-width:0;overflow-wrap:anywhere}
+.pending-why{display:block;color:var(--crit,var(--ink))}
+.syncpending .section-title{margin:0}
+#sb-after[hidden],#dr-after[hidden]{display:none}
+.syncfollow{margin:0}
+.chip.pending-chip{gap:var(--sp-1)}
+.board-sync:empty,.sql-sync:empty{display:none}

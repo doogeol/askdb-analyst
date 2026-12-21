@@ -12,7 +12,7 @@ import os
 import time
 import traceback
 
-from . import apps, backends, connections
+from . import apps, backends, connections, model_switch
 
 KINDS_SHOWN = ("opencode", "claude_code", "codex", "direct", "claude_api")  # the order of the cards
 
@@ -77,6 +77,15 @@ def pick(settings: dict, project, want: dict, file_error=None):
     result = connections.resolve(settings, project, "chat", request=want, file_error=file_error)
     if result.ok:
         return result.choice, backends.status_of(settings, result.choice, file_error)
+    if model_switch.steps(settings) is not None:
+        current = connections.choice_for(settings, want["connection"], want.get("model"))
+        reason = result.refusal["reason"]
+        choice = model_switch.choose(settings, project, [current], reason)
+        if choice:
+            state = backends.status_of(settings, choice, file_error)
+            if state["ready"]:
+                return choice, {**state, "switched_from": model_switch.switched(settings, current, reason)}
+        raise connections.ConnectionUnavailable(result.refusal)
     for other in connections.fallbacks(settings, project, "chat", [want["connection"]]):
         choice = connections.choice_for(settings, other)
         state = backends.status_of(settings, choice, file_error)
@@ -100,10 +109,17 @@ def failed_start(found, error: str | None, queries: list) -> bool:
     return found is None and bool(error) and not queries
 
 
-def next_connection(settings: dict, project, tried: list[str], error: str | None):
+def next_connection(settings: dict, project, tried: list, error: str | None, purpose="click", pictures=0):
     """The connection '자동 전환' moves a failed start to, or None (off, or none left)."""
-    for other in connections.fallbacks(settings, project, "chat", tried):
-        return connections.choice_for(settings, other)
+    if model_switch.steps(settings) is not None:
+        return model_switch.choose(settings, project, tried, error, unattended=purpose != "click", pictures=pictures)
+    if purpose != "click":
+        return None
+    for other in connections.fallbacks(settings, project, "chat", [c.backend for c in tried]):
+        candidate = connections.choice_for(settings, other)
+        if pictures and model_switch.reason_blocked(settings, project, {"enabled": True}, candidate, pictures=pictures):
+            continue
+        return candidate
     return None
 
 
@@ -140,6 +156,7 @@ def overview(project=None) -> dict:
     return {"connections": cards, "default": connections.default_id(settings), "max_runs": connections.max_runs(settings),
             "max_runs_most": connections.MOST_ASKS, "max_runs_env": bool(os.environ.get("ASKDB_MAX_ASKS")),
             "auto_switch": bool(runs["auto_switch"]), "order": connections.run_order(settings),
+            "model_order": model_switch.display(settings, project), "switch_reasons": model_switch.REASONS,
             "purposes": purposes, "purpose_labels": dict(connections.PURPOSE_LABELS)}
 
 
@@ -148,6 +165,8 @@ _checks: dict = {}  # id -> {"running", "ok", "error", "steps", "task"}
 
 def routes(ctx):
     from starlette.routing import Route
+
+    from . import mcp_registration
 
     def known(request) -> str:
         id = request.path_params["id"]
@@ -214,11 +233,22 @@ def routes(ctx):
     @ctx.api
     async def update_all(request):
         data = await ctx.body(request)
-        if not isinstance(data, dict) or set(data) - {"max_runs", "auto_switch", "order", "purposes"}:
-            raise ctx.ApiError(400, "바꿀 수 있는 값은 max_runs, auto_switch, order, purposes 입니다.")
+        if not isinstance(data, dict) or set(data) - {"max_runs", "auto_switch", "order", "model_order", "purposes", "project"}:
+            raise ctx.ApiError(400, "바꿀 수 있는 값은 max_runs, auto_switch, order, model_order, purposes 입니다.")
         changes: dict = {}
         runs = {k: data[v] for k, v in (("max", "max_runs"), ("auto_switch", "auto_switch"), ("order", "order")) if v in data}
         try:
+            if "model_order" in data:
+                runs["model_order"] = model_switch.check(data["model_order"])
+                settings = await ctx.blocking(settings_now)
+                owner = data.get("project")
+                if owner is not None and (not isinstance(owner, str) or owner not in ctx.project_names()):
+                    raise ValueError("프로젝트를 확인하세요.")
+                project = ctx.open_named(owner)[1] if owner else None
+                for step in runs["model_order"] or []:
+                    allowed, reason = connections.allowed(settings, project, step["connection"])
+                    if not allowed:
+                        raise ValueError(reason)
             if runs:
                 changes["runs"] = runs
             if "purposes" in data:
@@ -290,6 +320,11 @@ def routes(ctx):
         choice = connections.choice_for(settings, id)
         return await backends.catalog(refresh=request.query_params.get("refresh") == "1", choice=choice)
 
+    @ctx.api
+    async def passing(request):
+        _, project, _ = ctx.open_project(request)
+        return {"steps": await ctx.blocking(model_switch.passing, settings_now(), project)}
+
     async def stop_checks() -> None:
         tasks = [held["task"] for held in _checks.values() if held.get("task") and not held["task"].done()]
         for task in tasks:
@@ -298,7 +333,8 @@ def routes(ctx):
             await asyncio.wait(tasks, timeout=10)
 
     ctx.shutdown_hooks.append(stop_checks)
-    return [Route("/api/connections", show, methods=["GET"]),
+    return [*mcp_registration.routes(ctx), Route(ctx.base + "/model-fallbacks", passing, methods=["GET"]),
+            Route("/api/connections", show, methods=["GET"]),
             Route("/api/connections", update_all, methods=["PUT"]),
             Route("/api/connections/{id}", update_one, methods=["PATCH"]),
             Route("/api/connections/{id}/check", start_check, methods=["POST"]),

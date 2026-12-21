@@ -5,7 +5,7 @@ import datetime as dt
 
 from starlette.routing import Route
 
-from . import backends, diagram, layout_qa, wave_data, wave_svg, wiki_due, wiki_links, wiki_notes, wiki_templates
+from . import backends, diagram, layout_qa, wave_data, wave_svg, wiki_due, wiki_fs, wiki_links, wiki_notes, wiki_templates
 from .web_wiki_tree import gated, refusing
 
 
@@ -71,7 +71,10 @@ def routes(ctx) -> list:
     @ctx.api
     async def due_snooze(request):
         _, project, _ = ctx.open_project(request)
-        path = ctx.string(await ctx.body(request), "path", 400)
+        data = await ctx.body(request)
+        if "paths" in data:
+            return {"until": await ctx.blocking(refused, wiki_due.defer, project, data["paths"], dt.date.today())}
+        path = ctx.string(data, "path", 400)
         return {"until": await ctx.blocking(refused, wiki_due.snooze, project, path, dt.date.today())}
 
     @ctx.api
@@ -96,7 +99,29 @@ def routes(ctx) -> list:
         path, depth = query.get("path") or None, query.get("depth") or "1"
         if depth not in ("1", "2") or path is not None and len(path) > 400:
             raise ctx.ApiError(400, "depth 는 1 또는 2입니다.")
-        return await ctx.blocking(refused, wiki_links.graph, project, path, int(depth), query.get("missing") == "1")
+        return await ctx.blocking(refused, wiki_links.graph, project, path, int(depth), query.get("missing") == "1",
+                                  query.get("detail") == "1")
+
+    @ctx.api
+    async def graph_note(request):
+        _, project, hub = ctx.open_project(request)
+        data = await ctx.body(request)
+        title = ctx.string(data, "title", 120)
+        rows = data.get("rows")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
+            raise ctx.ApiError(400, "그래프의 연결을 1~500개 선택하세요.")
+        lines = ["| 시작 | 관계 | 대상 |", "| --- | --- | --- |"]
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 3 or any(
+                    not isinstance(v, str) or len(v) > 200 for v in row):
+                raise ctx.ApiError(400, "그래프 연결 형식을 확인하세요.")
+            # Literal table cells only. Source labels do not create links, embeds or active Markdown.
+            def cell(text):
+                safe = text.translate(str.maketrans("|[]<>", "｜［］＜＞")).replace(chr(96), "ˋ")
+                return " ".join(safe.split())
+            lines.append("| " + " | ".join(map(cell, row)) + " |")
+        made = await gated(ctx, hub, project, False, wiki_fs.new_page, project, "", title, "\n".join(lines))
+        return {"path": made}, 201
 
     # --- diagrams (§6) -------------------------------------------------------------------------
 
@@ -216,7 +241,7 @@ def routes(ctx) -> list:
         ("GET", base + "/due", due), ("POST", base + "/due/check", due_check),
         ("PUT", base + "/due/default", due_default), ("POST", base + "/due/snooze", due_snooze),
         ("GET", base + "/me", me), ("PUT", base + "/me", set_me),
-        ("GET", base + "/graph", graph),
+        ("GET", base + "/graph", graph), ("POST", base + "/graph/note", graph_note),
         ("POST", base + "/diagram", draw),
         ("GET", base + "/comments/{rel:path}", comments), ("POST", base + "/comments/{rel:path}", comment_add),
         ("PUT", base + "/comments/{rel:path}/{cid}", comment_change),

@@ -21,7 +21,7 @@ import duckdb
 import pytest
 from starlette.testclient import TestClient
 
-from askdb import agent, backends, cli, model, osdep, sources, web, web_wiki, wiki, wiki_build, wiki_fs
+from askdb import agent, backends, cli, model, osdep, sources, web, web_wiki, wiki, wiki_build, wiki_fs, wiki_guide
 from askdb.config import Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -100,6 +100,12 @@ def make_project(base, documents=None, shop=True):
 @pytest.fixture
 def project(tmp_path):
     return make_project(tmp_path)
+
+
+def has_guide(project):
+    """A project with neither pages nor a guide is not built (guide_required). A saved guide that the request does not
+    name leaves the build as it was: these tests are about the unguided build."""
+    wiki_guide.save(project, {"type": "rules", "subject": "시험용 위키가 다루는 주제를 적은 문장입니다"}, 0)
 
 
 def build(project, **given):
@@ -787,6 +793,7 @@ def held(monkeypatch, scripted):
 
 
 def test_web_build_and_questions(project, held, monkeypatch):
+    has_guide(project)
     with client(project.root.parent) as c:
         first = c.get(API).json()
         assert first["pages"] == [] and first["build"] == {"running": False, "started_at": None, "event": None,
@@ -804,7 +811,7 @@ def test_web_build_and_questions(project, held, monkeypatch):
         until(lambda: held.calls)  # the build goes on once the question is answered
         until(lambda: c.get("/api/projects/shop").json()["busy"] is None)
         refused = post(c, "/api/projects/shop/sync")
-        assert refused.status_code == 409 and refused.json()["error"] == "위키 만들기를 중지한 뒤 동기화하세요."
+        assert refused.status_code == 409 and refused.json()["error"] == "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요."
         held.model = True
         done = built(c)
         assert done["build"]["result"]["stopped"] == "done" and done["build"]["error"] is None
@@ -821,6 +828,7 @@ def test_web_build_and_questions(project, held, monkeypatch):
 
 
 def test_a_question_during_a_call_makes_the_next_call_wait(project, held):
+    has_guide(project)
     held.model, held.question = False, False
     with client(project.root.parent) as c:
         cid = post(c, "/api/projects/shop/chats", {"type": "chat", "parent": None}).json()["node"]["id"]
@@ -847,6 +855,7 @@ def test_the_gate_waits_for_an_evaluation_case():
 
 
 def test_web_cancel(project, held):
+    has_guide(project)
     held.model = False
     with client(project.root.parent) as c:
         assert post(c, API + "/build/cancel").json() == {"cancelled": False}
@@ -858,6 +867,7 @@ def test_web_cancel(project, held):
 
 
 def test_web_shutdown_stops_a_build(project, held):
+    has_guide(project)
     held.model = False
     with client(project.root.parent) as c:
         assert post(c, API + "/build", {"sources": ["shop"]}).status_code == 202
@@ -882,7 +892,7 @@ def test_web_refusals(project, held, monkeypatch, tmp_path):
         c.get("/api/projects/shop")
         hub = c.app.state.hubs["shop"]
         hub.sync["running"] = True
-        refused(c, 409, "busy")
+        refused(c, 409, "sync")
         hub.sync["running"] = False
         hub.eval = {"running": True, "phase": "model"}
         refused(c, 409, "busy")
@@ -1235,17 +1245,13 @@ def test_web_tree_refusals(project, scripted):
             assert (reply.status_code, reply.json().get("code")) == (status, code), (path, reply.text)
             return reply.json()
 
-        # a sync running: nothing changes, with the existing text
+        # a sync running: the changes go on and are read by the next sync
         hub.sync["running"] = True
-        for path, data in (("/tree/note", {"folder": "", "title": "x"}), ("/tree/folder", {"parent": "", "name": "x"}),
-                           ("/tree/rename", {"path": note, "type": "page", "title": "y", "sha": sha}),
-                           ("/tree/move", {"path": note, "type": "page", "to": "terms", "sha": sha}),
-                           ("/tree/duplicate", {"path": note}),
-                           ("/tree/delete", {"path": note, "type": "page", "sha": sha}),
-                           (f"/pages/{note}", {"action": "save", "sha": sha, "text": "x"})):
-            assert refused(409, "busy", path, data)["error"] == "동기화 중에는 바꿀 수 없습니다."
+        for path, data in (("/tree/note", {"folder": "", "title": "x"}), ("/tree/folder", {"parent": "", "name": "x"})):
+            reply = post(c, API + path, data)
+            assert (reply.status_code, reply.json()["applies"]) == (201, "next_sync"), (path, reply.text)
         hub.sync["running"] = False
-        assert files(project) == before
+        before = files(project)
         # a build running: rename, move, delete, restore, purge are refused; a new note and a save are not
         hub.wiki = {"running": True}
         building = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
@@ -1531,3 +1537,38 @@ def test_repeat_list_checks_all_metadata_but_skips_unchanged_payload(project):
         assert changed["revision"] != cached["revision"]
         assert any(row["path"] == "폴더/새 노트.md" for row in changed["pages"])
         assert "revision" not in c.get(API).json()
+
+
+def test_wiki_listing_does_not_drop_notes_after_the_first_screen(tmp_path):
+    project = Project(tmp_path / "shop")
+    project.init()
+    folder = project.wiki / "notes"
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(wiki.PAGE_SIZE + 1):
+        (folder / f"{n:04}.md").write_bytes(f"# note {n}\n\ntext {n}".encode())
+    last = wiki_fs.new_note(project, "notes", "last")
+    with client(tmp_path) as c:
+        response = c.get(API + "?plan=0&revision=")
+        assert response.status_code == 200, response.text[:200]
+        found = response.json()
+        assert len(found["pages"]) == wiki.PAGE_SIZE + 2
+        assert found["names"]["note2000"] == "notes/2000.md"
+        assert found["names"]["last"] == last
+        assert c.get(API + "/pages/notes/2000.md").json()["text"].endswith("text 2000")
+        assert c.get(API + "?plan=0&revision=" + found["revision"]).json()["unchanged"]
+        (folder / "2000.md").write_bytes(b"# renamed\n")
+        changed = c.get(API + "?plan=0&revision=" + found["revision"]).json()
+        assert changed["names"]["renamed"] == "notes/2000.md"
+
+
+def test_bounded_listing_can_reload_a_large_note_after_the_shared_budget(tmp_path, monkeypatch):
+    project = Project(tmp_path / "shop")
+    project.init()
+    folder = project.wiki / "notes"
+    folder.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(wiki, "HEAD_BUDGET", 100)
+    body = b"# example\n" + b"x" * 50000
+    (folder / "large.md").write_bytes(body)
+    [note] = wiki.pages(project)
+    assert note.partial and note.big and note.title == "example"
+    assert wiki.whole(note).raw == body

@@ -158,3 +158,14 @@
 div.sc-view ul.sc-list.sc-list{padding:0;margin:0;list-style:none}
 div.sc-view ul.sc-list>li{margin-left:0;padding-left:0;margin-top:0}
 .sc-view .sc-card::marker,.sc-view .sc-list>li::marker{content:""}
+.ss-bar .input{max-width:155px}
+.ss-bar .sc-seg{flex-wrap:wrap}
+.ss-calendar{display:grid;gap:var(--sp-2);min-width:0;overflow:auto}
+.ss-calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(96px,1fr));min-width:672px;gap:1px;background:var(--line);border:1px solid var(--line)}
+.ss-calendar-grid>b,.ss-cell{padding:var(--sp-2);background:var(--bg-raised);min-width:0}
+.ss-calendar-grid>b{font:var(--f-meta);background:var(--bg-subtle);text-align:center}
+.ss-cell{min-height:80px;display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-meta);overflow-wrap:anywhere}
+.ss-cell[aria-current=date]{background:var(--accent-soft);box-shadow:inset 0 0 0 2px var(--accent-ink)}
+.ss-cell .sc-link{display:block;white-space:normal;overflow-wrap:anywhere;text-align:start;color:var(--accent-ink)}
+.ss-cell .sc-link.late{color:var(--crit)}
+.ss-cell summary{cursor:pointer}

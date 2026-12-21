@@ -40,16 +40,17 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Redire
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from . import model_switch
 from . import connections, ctxwindow, deepchat, ext_runtime, imgjob, keyword_note, lanaccess, live, longctx, mindmap, mindmap_ai, modepick, perf, plainchat, ports, runq, schema_digest, scoped, specfacts, spectrust, subwork, timing, web_connections
 from . import gitwiki, keepsession, keepsession_run
 from . import (__version__, account, agent, app_usage, apps, autosync, backends, backup, basis, categories, chart, chat_images, chats, cite, diagram, direct, extract, htmlapp, isolate,
-                location, md, osdep, repo_watch, review, share, slides, sources, svg, uploads, visual_plan, visuals, website, wiki, wiki_assets, xlsx)
-from . import document_language, progress, projname, retry, waits, wiki_limits
+                location, md, osdep, repo_watch, review, share, slides, sources, svg, sync_queue, uploads, visual_plan, visuals, website, wiki, wiki_assets, xlsx)
+from . import document_language, mail_report, progress, projname, retry, waits, wiki_limits
 from . import statlog, web_stats
 from . import wave_svg  # ```wave 파형
 # Imported by name so that the packaged executable finds them; each gives `routes(ctx)`.
 from . import (web_account, web_auto, web_backup, web_cats, web_chats, web_chats_tree, web_data, web_diff, web_evals, web_files, web_material, web_outlook,
-               web_media, web_net, web_repo, web_show, web_wiki, web_wiki_ai, aijobs,
+               web_media, web_net, web_repo, web_github, web_show, web_wiki, web_wiki_ai, web_wiki_guide, web_wiki_limits, aijobs,
                web_wiki_tree, web_wiki_organize, web_autoorg, web_share, web_saved, web_board, web_reports, reports, web_dash, dash_fs, dash_ai, dash_templates,
                web_wiki_more, web_spectrust, web_htmlapp, web_dashapp, web_wiki_apps, web_wiki_schedule,
                web_corrections, web_wiki_chat, wiki_chat, web_wiki_confirm, web_vectors, vectors, web_jobs, web_images, web_access, web_pick, web_catalog, web_koguard, web_ext,
@@ -60,6 +61,7 @@ from . import longnote, note_chat, web_note_chat  # 노트 대화 (design-note-c
 from . import web_visualplan  # 자동 시각화 (auto-visuals)
 from . import web_research  # 딥리서치
 from . import autopilot, web_autopilot  # 알아서 다하기
+from . import worksync
 from .config import Project
 from .backends import terminate
 from .control import local_child
@@ -191,6 +193,7 @@ NO_SESSION_PAGE = ('<!doctype html><html lang="ko"><meta charset="utf-8">'
 # The automatic-sync scheduler: seconds until its first pass, then between passes.
 AUTO_FIRST = 120
 AUTO_EVERY = 60
+AUTO_WAKE_GAP = 5  # seconds at least between two passes when a freed slot wakes the scheduler
 
 
 class ApiError(Exception):
@@ -334,6 +337,8 @@ class Hub:
     share: dict = field(default_factory=dict)  # notes built as files: the newest previews
     version: dict = field(default_factory=dict)  # what `backup.on_open` said when the project was first opened
     research: dict = field(default_factory=dict)  # 딥리서치: running tasks, sub-questions reading (web_research)
+    readers: int = 0  # reads of the warehouse that are inside `reading` now
+    after: object = None  # called with (project, hub, state) when a sync ends: the list of `worksync`
 
     @property
     def busy(self) -> str | None:
@@ -417,7 +422,8 @@ class Guard:
             if PEER_PATHS.fullmatch(path):
                 return 403, "from_here_only", web_access.FROM_HERE_ONLY
             if not reading and (path in FROM_HERE_ONLY or here_only_prefix(path) or RUN_CONSENT.fullmatch(path)
-                                or RESEARCH_RUN.fullmatch(path) or SCHED_WRITE.fullmatch(path)):
+                                or RESEARCH_RUN.fullmatch(path) or SCHED_WRITE.fullmatch(path)
+                                or GITHUB_WRITE.fullmatch(path)):
                 return 403, "from_here_only", web_access.FROM_HERE_ONLY
             if ext_from_here_only(method, path):
                 return 403, "from_here_only", web_access.FROM_HERE_ONLY
@@ -502,13 +508,39 @@ class Guard:
         await self.app(scope, receive, send_with_headers)
 
 
+EDITED: contextvars.ContextVar[bool] = contextvars.ContextVar("edited", default=False)
+SWAP_BUSY = "새 데이터로 바꾸는 중입니다. 잠시 뒤 다시 시도하세요."
+HOLD_SECONDS = 60.0  # how long a read waits for the swap of a warehouse before it is answered 503
+
+
+@contextlib.asynccontextmanager
+async def reading(hub, wait: float | None = None):
+    """A read of the warehouse. While a sync swaps its new one in (`swapping`) it is held, not failed; the ones
+    already inside are what the swap waits for (`open_gate`)."""
+    end = time.monotonic() + (HOLD_SECONDS if wait is None else wait)
+    while hub.sync.get("swapping"):
+        if time.monotonic() > end:
+            raise ApiError(503, SWAP_BUSY, "swapping", retry_after=5)
+        await asyncio.sleep(0.05)
+    hub.readers += 1  # no await since the check: the gate sees it
+    try:
+        yield
+    finally:
+        hub.readers -= 1
+
+
 def api(handler):
     """Every core error becomes JSON. SystemExit in particular must never reach uvicorn."""
     async def endpoint(request: Request):
+        EDITED.set(False)  # `edit_ok` says a setting was changed while a sync runs
         try:
             result = await handler(request)
         except ApiError as exc:
-            result = {**exc.extra, "error": str(exc), "code": exc.code}, exc.status
+            extra = dict(exc.extra)
+            wait = extra.pop("retry_after", None)
+            result = {**extra, "error": str(exc), "code": exc.code}, exc.status
+            if wait is not None:  # 503 swapping: the page asks again by itself
+                return JSONResponse(result[0], exc.status, headers={"Retry-After": str(wait)})
         except chats.ChatError as exc:
             result = {"error": exc.message, "code": exc.code}, exc.status
         except review.ReviewError as exc:
@@ -521,6 +553,8 @@ def api(handler):
         if isinstance(result, Response):  # a file or a page
             return result
         data, status = result if isinstance(result, tuple) else (result, 200)
+        if EDITED.get() and status < 300 and isinstance(data, dict):
+            data = {**data, "applies": "next_sync"}  # kept, and read by the next sync (design-work-during-sync §5)
         return JSONResponse(data, status)
     return endpoint
 
@@ -644,12 +678,18 @@ def warehouse_state(project: Project) -> dict:
 
 
 def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False,
-                 publish: bool = False, full: bool = False, only: list[str] | None = None) -> list[str]:
+                 publish: bool = False, full: bool = False, selected=(), only=(), changed: bool = False,
+                 outlook_close: str | None = None) -> list[str]:
+    """`only`: names of the sources to read afresh, `changed`: also those that changed (the rest keep
+    their last copy; `askdb sync --only/--only-changed`)."""
     if publish:  # only the new snapshots of repository analytics; no pull, no build
         return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
     return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
             *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else []),
-            *(["--full"] if full else []), *(f"--source={name}" for name in only or ()), "--swap-gate"]
+            *(["--full"] if full else []), *(f"--source={name}" for name in selected),
+            *(arg for name in only for arg in ("--only", name)),
+            *(["--only-changed"] if changed else []),
+            *(["--outlook-close", outlook_close] if outlook_close in ("auto", "manual") and not quick else []), "--swap-gate"]
 
 
 async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
@@ -670,11 +710,23 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         if state.get("kind") == "publish":
             kind["publish"] = True
         if state.get("selected_sources"):
-            kind["only"] = state["selected_sources"]
+            kind["selected"] = state["selected_sources"]
+        if state.get("only"):
+            kind["only"] = tuple(state["only"])
+        if state.get("changed"):
+            kind["changed"] = True
+        if osdep.WINDOWS and (state.get("auto") or state.get("outlook_close")) and not (kind.get("quick") or kind.get("publish")):
+            from . import outlook_close
+
+            if (await blocking(outlook_close.settings))["allow"]:
+                kind["outlook_close"] = "auto" if state.get("auto") else "manual"
         proc = hub.proc = await asyncio.create_subprocess_exec(
             *sync_command(project.root, pull, **kind), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={**env, "PYTHONIOENCODING": "utf-8"}, limit=2**24, **osdep.group_options())
+
+        if kind.get("outlook_close"):
+            proc.protect_outlook = True
 
         async def drain():
             while chunk := await proc.stderr.read(4096):
@@ -699,6 +751,10 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
             if event["stage"] == "swap_wait":  # the new warehouse is built: swapped in once no answer reads the old one
                 state["swapping"] = True
                 gate = asyncio.create_task(open_gate(hub, proc))
+            if event["stage"] == "pinned":  # the settings this sync works from; never a part of the events
+                state["config_sha"] = str(event.get("sha") or "")
+                state["pinned"] = [str(n) for n in event.get("sources") or []]
+                continue
             if event["stage"] == "item":  # what is being read now: replaced, never a part of the events
                 state["item"] = str(event.get("name", ""))[:100]
                 if event.get("path"):  # which file, from when: a sync that hangs shows what holds it
@@ -708,6 +764,8 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
                 state.pop("item", None)
                 state.pop("current", None)
             if event["stage"] in ("swapped", "done"):
+                if event["stage"] == "swapped":
+                    state["swapped_at"] = dt.datetime.now().isoformat(timespec="seconds")
                 state.pop("swapping", None)
             if event["stage"] == "done":
                 state["result"], event = event.get("stats"), {"stage": "done"}
@@ -730,7 +788,12 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
         traceback.print_exc()
         state["error"] = f"내부 오류: {type(exc).__name__}"
     finally:
-        if proc is not None:
+        if proc is not None and getattr(proc, "protect_outlook", False):
+            if proc.returncode is None:
+                await terminate(proc)
+            if proc.returncode != 0:
+                await blocking(outlook_close.recover_local)
+        elif proc is not None:
             osdep.kill_tree(proc.pid, proc.returncode is None)
         if watchdog is not None and not watchdog.done():
             watchdog.cancel()
@@ -745,6 +808,9 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
     if not state["cancelled"] and not state.get("error") and state.get("result") is not None:
         with contextlib.suppress(Exception):  # 의미 검색 of what is new, in the background
             vectors.synced(project)
+    if hub.after is not None:  # the list of what waited for this sync, then the follow-up
+        with contextlib.suppress(Exception):
+            hub.after(project, hub, state)
 
 
 async def open_gate(hub: Hub, proc) -> None:
@@ -754,7 +820,8 @@ async def open_gate(hub: Hub, proc) -> None:
     def reading() -> bool:  # an answer, or the wiki AI while it searches the warehouse for evidence
         return (any(ask.reading for ask in hub.asks.values())
                 or any(s.get("stage") == "search" for s in aijobs.running(hub, "wiki"))
-                or hub.research.get("reading", 0) > 0)  # 딥리서치 sub-questions (web_research)
+                or hub.research.get("reading", 0) > 0  # 딥리서치 sub-questions (web_research)
+                or hub.readers > 0)  # `reading`: a query, a dashboard card, the catalog
 
     while proc.returncode is None and reading():
         await asyncio.sleep(0.2)
@@ -1138,18 +1205,19 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                 # ext_runtime.scope: the external tools picked for this question (none: it does nothing). One scope
                 # for every try, so that the calls of a first try are not lost. 일반 대화 offers none.
                 async with contextlib.nullcontext() if ask.plain else ext_runtime.scope(ask):
-                    tried, asked, made = [choice.backend], True, None
+                    tried, asked, made = [], True, None
                     while True:
                         before_choice = choice
                         # 자동 that picked 가벼운 keeps a level the person chose; 가벼운 chosen by the person lowers it.
                         if ask.mode == "light" and not (ask.pick and ask.pick.asked == "auto" and choice.variant):
                             choice = backends.fast_choice(choice, await blocking(backends.cached_catalog, settings)
                                                           if choice.backend == "opencode" else None)
-                        if choice.backend != tried[0] or choice != before_choice:  # another connection or model: its own window
+                        if tried or choice != before_choice:  # another connection or model: its own window
                             model = await blocking(model_in_use, settings, choice)
                             window = await blocking(ctxwindow.fits, settings, choice.backend, model, [], "")
                         if queue is not None and choice.backend != "claude_api":
                             await queue.stagger()  # program starts are spread out: twenty at once would land together
+                        tried.append(choice)
                         started = time.monotonic()
 
                         async def summarise(text: str, choice=choice) -> str:
@@ -1197,15 +1265,22 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                             found, error = None, agent.describe_error(exc)
                         if not web_connections.failed_start(found, error, ask.queries) or len(history) > before:
                             break
-                        other = await blocking(web_connections.next_connection, settings, project, tried, error)
+                        if ask.cancelled:
+                            break
+                        fresh, bad_settings = await blocking(backends.load_settings)
+                        if bad_settings or not connections.auto_switch(settings) or not connections.auto_switch(fresh):
+                            break
+                        if model_switch.steps(settings) != model_switch.steps(fresh):
+                            break
+                        other = await blocking(web_connections.next_connection, fresh, project, tried, error,
+                                               ask.purpose, len(ask.pictures or []))
                         if other is None:
                             break
                         web_connections.note(choice, found, error, time.monotonic() - started, False)
-                        ask.switched_from = {"id": tried[0], "label": connections.display_name(settings, tried[0]),
-                                             "reason": (error or "")[:300]}
-                        tried.append(other.backend)
+                        ask.switched_from = model_switch.switched(fresh, choice, error, ask.switched_from)
+                        settings = fresh
                         ask.connection, choice, error = other.backend, other, None
-                        if queue is not None:  # its place on the new connection, within that one's limit
+                        if queue is not None and tried[-1].backend != other.backend:  # its place on the new connection
                             if not queue.room(other.backend):
                                 ask.enter("queued")
                             await queue.switch(ask.ticket, other.backend)
@@ -1432,7 +1507,9 @@ async def run_scheduler(ctx) -> None:
         except (Exception, SystemExit):
             traceback.print_exc()
         await asyncio.sleep(AUTO_FIRST - first)
+    queue, last = sync_queue.state(ctx), float("-inf")
     while True:
+        last = time.monotonic()
         try:
             await autosync.tick(ctx)
         except (Exception, SystemExit):
@@ -1441,7 +1518,25 @@ async def run_scheduler(ctx) -> None:
             await asyncio.to_thread(vectors.tick, [ctx.open_named(name)[1] for name in ctx.project_names()])
         except (Exception, SystemExit):
             traceback.print_exc()
-        await asyncio.sleep(AUTO_EVERY)
+        await next_pass(queue, last)
+
+
+def until_next_minute(epoch: float) -> float:
+    """Seconds from `epoch` to one second past the next full minute."""
+    return 61 - epoch % 60
+
+
+async def next_pass(queue: dict, last: float) -> None:
+    """Sleep to one second past the next minute, so that "09:00" starts at 09:00:01; a freed slot or an
+    ended backup (`queue["wake"]`) ends the sleep early, but never twice within `AUTO_WAKE_GAP` seconds."""
+    delay = AUTO_EVERY if AUTO_EVERY < 60 else until_next_minute(time.time())
+    wake = queue["wake"]
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(wake.wait(), delay)
+        left = last + AUTO_WAKE_GAP - time.monotonic()
+        if left > 0:
+            await asyncio.sleep(min(left, delay))
+    wake.clear()
 
 
 def adopt_repositories(ctx) -> None:
@@ -1485,7 +1580,7 @@ FROM_HERE_ONLY = frozenset({
     "/api/settings/live/browser-check",
     "/api/settings-backups", "/api/settings-backups/restore", "/api/data/legacy/import", "/api/data/account/open",
     "/api/backups/restore", "/api/share", "/api/share/start", "/api/share/open-confirm", "/api/research/settings",
-    "/api/sched/settings", "/api/subwork/settings"})
+    "/api/sched/settings", "/api/subwork/settings", "/api/autosync"})
 # Whole families of the same kind: where the projects are kept, moved and backed up, and the folder and file
 # browsers and system dialogs of this PC (every change, and every look into a folder, is a POST or PUT).
 FROM_HERE_PREFIXES = ("/api/data", "/api/pick")
@@ -1504,6 +1599,11 @@ RESEARCH_RUN = re.compile(r"/api/projects/[^/]+/research(?:/[^/]+/(?:clarify|app
 # Making, changing, deleting or running a scheduled job (and taking one back from a stuck run): it runs unattended on
 # this PC with its AI and its files, so from this PC only. Viewing, stopping and applying proposals stay open.
 SCHED_WRITE = re.compile(r"/api/projects/[^/]+/sched(?:/[^/]+(?:/(?:run|reclaim))?)?")
+
+
+# A GitHub source's token, its write-scope approval, its settings and a fetch (the stop stays open): they keep a
+# secret in this PC's vault and use it on the network, so from this PC only. Viewing the status is open.
+GITHUB_WRITE = re.compile(r"/api/projects/[^/]+/sources/[^/]+/github(?:/(?!stop$).*)?")
 
 
 # 외부 도구 (web_ext) registers and starts programs on this PC and reads its files: another PC may change
@@ -1565,8 +1665,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     # fn(project, hub, node, data) -> (notes, only, entry_fields), appended by the `web_*` modules.
     extra_hooks: list = [wiki_chat.extra_hook, diagram.extra_hook, chart.chart_hook, wave_svg.extra_hook, specfacts.extra_hook, htmlapp.extra_hook,
                          keyword_note.extra_hook, visuals.extra_hook]
+    extra_hooks.append(mail_report.extra_hook)
     # fn(project, hub, ask, found) -> dict added to the stored entry, run after the answer arrived.
     answer_hooks: list = [visuals.answer_hook, cite.hook, svg.hook, basis.hook, wiki_chat.hook, trust_hook]
+    answer_hooks.append(mail_report.hook)
     # The extra hooks of a plain question (일반 대화, nothing looked up): the rules of the blocks only, and the
     # attachments' own text (web_material). None of them reads the project's data. Of the answer hooks only
     # those marked `plain` run (plainchat.plain_safe): they read the answer's own text.
@@ -1614,7 +1716,23 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             except (Exception, SystemExit):  # the project opens all the same
                 traceback.print_exc()
             catch_up(project, hub)
+            hub.after = after_sync
+            resume_list(project, hub)
         return name, project, hub
+
+    def after_sync(project: Project, hub: Hub, state: dict) -> None:
+        """The end of a sync, with no await (`run_sync`): what waited for it is applied, then a follow-up may start."""
+        if worksync.hold(project, hub, state):
+            worksync.spawn(ctx, project, hub, state, True, begin_sync)
+
+    def resume_list(project: Project, hub: Hub) -> None:
+        """A list left by a server that stopped mid-sync runs once the project is opened and idle; no follow-up."""
+        if worksync.idle_items(project):
+            return
+        with contextlib.suppress(RuntimeError):  # no loop to run it in
+            asyncio.get_running_loop()
+            hub.sync["applying"] = True
+            worksync.spawn(ctx, project, hub, hub.sync, False, begin_sync)
 
     def catch_up(project: Project, hub: Hub) -> None:
         """A save whose index was lost to a restart."""
@@ -1630,13 +1748,46 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     def project_names() -> list[str]:
         return [nfc(p.name) for p in project_folders()]
 
-    def idle_for_edit(hub: Hub) -> None:
-        if hub.busy == "sync":
-            raise ApiError(409, "동기화 중에는 바꿀 수 없습니다.", "busy")
+    def edit_ok(hub: Hub) -> None:
+        """A change of settings is allowed during a sync (design-work-during-sync §5): it is kept, and the next
+        sync reads it. When one runs the answer says so (`applies`). The named place of every such gate."""
+        if hub.sync["running"]:
+            EDITED.set(True)
 
-    def must_be_free(hub: Hub) -> None:
-        if hub.busy:
-            raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+    def reads(handler):
+        """A route that queries the warehouse: held while a sync swaps the new one in (`reading`). Under `api`."""
+        async def inner(request: Request):
+            _, _, hub = open_project(request)
+            async with reading(hub):
+                return await handler(request)
+        return inner
+
+    def refuse_sync(hub: Hub, why: str) -> None:
+        """What would break the running sync is refused with one sentence: the reason, and what to do."""
+        if hub.sync["running"]:
+            raise ApiError(409, why, "sync")
+
+    async def queue_or_run(hub: Hub, project: Project, kind: str, label: str, source: str, run, path: str | None = None):
+        """With `hub.edit` held. While a sync runs and `source` is one it reads: the change is written down
+        (`worksync`) and (item, None) returned; else `run()` is awaited and (None, its result) returned. An
+        automatic sync gives way instead: nothing is queued for it."""
+        if hub.sync["running"] and hub.sync.get("auto"):
+            await autosync.yield_to_person(hub)
+        pinned = hub.sync.get("pinned")
+        if hub.sync["running"] and (pinned is None or source in pinned):
+            return await blocking(worksync.enqueue, project, kind, label, source, path), None
+        return None, await run()
+
+    async def stop_sync_and_wait(hub: Hub) -> None:
+        """The stop button, and the wait until the sync is over."""
+        task = hub.sync_task
+        hub.sync["cancelled"] = True
+        if hub.proc is not None:
+            await terminate(hub.proc)
+        if task is not None:
+            await asyncio.wait([task], timeout=autosync.STOP_WAIT)
+        if hub.sync["running"]:
+            raise ApiError(409, "동기화가 아직 멈추지 않았습니다. 잠시 뒤 다시 누르세요.", "sync")
 
     def no_ask_and_no_test() -> None:
         """For changes to the AI connection; a running sync does not matter."""
@@ -1848,7 +1999,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             await blocking(projname.set_title, project, title)
         return {"id": name, "name": title}
 
-    def described_sources(project: Project) -> list[dict]:
+    def described_sources(project: Project, hub: Hub | None = None) -> list[dict]:
         """The sources of `project.yaml` with their category, a bundle's size, and whether git
         can compare in them."""
         from . import mail_view
@@ -1862,8 +2013,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 with contextlib.suppress(Exception):  # a missing or odd folder: shown without a size
                     item.update(uploads.usage(project, source))
             elif source.get("file"):  # an Outlook data file: the counts of its last sync
-                from . import mailbox
+                from . import mailbox, outlook_close
 
+                if source.get("outlook_close") and not outlook_close.grant(project, source):
+                    item.pop("outlook_close", None)
                 item["mailbox"] = mailbox.summary_of(mailbox.store_paths(
                     project.root / mailbox.STORE_DIR, source["name"], str(source["file"]))[1])
             elif source.get("type") == sources.OUTLOOK_LIVE:  # read through Outlook: the same summary
@@ -1883,6 +2036,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 with contextlib.suppress(TypeError, ValueError):
                     item["max_pages"] = sources.pages_of(source)
             listed.append(item)
+        waiting = worksync.pending_of(project, hub, [item["name"] for item in listed])
+        for item in listed:
+            item["pending"] = waiting[item["name"]]  # "sync": not read by the last sync; "remove": a removal waits
         return listed
 
     @api
@@ -1893,9 +2049,34 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         return {"id": name, "name": await blocking(projname.title_of, project.root), "root": str(project.root),
                 "overrides_path": str(project.overrides),
                 "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
-                "sources": await blocking(described_sources, project), "warehouse": warehouse_state(project),
-                "busy": hub.busy, "sync": hub.sync,
+                "sources": await blocking(described_sources, project, hub), "warehouse": (state := warehouse_state(project)),
+                "busy": hub.busy, "sync": hub.sync, "sync_work": await blocking(worksync.payload, project, hub, state["synced_at"]),
                 **({"newer_format": hub.version["newer_format"]} if hub.version.get("newer_format") else {})}
+
+    def begin_sync(project: Project, hub: Hub, pull: bool = True, quick: bool = False, full: bool = False,
+                   follow_up: bool = False, *, only: list[str] | None = None, attachment: bool = False) -> None:
+        """The checks and the start of a sync, with no await: two requests cannot both pass. Answers may run:
+        they read the warehouse of before, and the new one is swapped in once they are done (`open_gate`)."""
+        if hub.sync["running"]:
+            raise ApiError(409, "이미 동기화 중입니다. 끝나면 바뀐 자료를 이어서 동기화합니다.", "sync")
+        if hub.edit.locked() or hub.sync.get("applying"):  # a source or review change is still being written
+            raise ApiError(409, "자료 변경을 저장하는 중입니다. 잠시 뒤 다시 누르세요.", "busy")
+        if hub.eval.get("running"):
+            raise ApiError(409, "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요.", "busy")
+        if hub.wiki.get("running"):
+            raise ApiError(409, "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요.", "busy")
+        if not project.load()["sources"]:
+            raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
+        swapped = hub.sync.get("swapped_at")  # a follow-up starts at once: the pages still need to hear of the swap
+        hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"),
+                                  hosts=sorted(sync_queue.hosts_of(project, only or ())),
+                                  **({"swapped_at": swapped} if swapped else {}),
+                                  **({"selected_sources": only} if only is not None else {}),
+                                  **({"quick": True} if quick else {}), **({"full": True} if full else {}),
+                                  **({"follow_up": True} if follow_up else {}))
+        if attachment:
+            hub.sync["sync_id"] = uuid.uuid4().hex
+        hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
 
     @api
     async def start_sync(request):
@@ -1917,26 +2098,16 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         attachment = boolean(data, "attachment", False)
         if attachment and not (quick or (only == [web_material.ATTACHMENTS] and not pull)):
             raise ApiError(400, "첨부 파일만 다시 읽을 수 있습니다.", "bad_sources")
+        close = boolean(data, "outlook_close", False)
+        if close:
+            here_only(request)
+            if quick or attachment or not osdep.WINDOWS or getattr(control, "remote", False):
+                raise ApiError(400, "이 동기화에서는 Outlook을 닫을 수 없습니다.")
         await autosync.make_way(hub)  # a manual sync replaces a running automatic one
         await web_wiki.past_index(hub)
-        # No await from here to the task: two requests cannot both pass the check. Answers may run: they read the
-        # warehouse of before, and the new one is swapped in once they are done (`open_gate`).
-        if hub.sync["running"]:
-            raise ApiError(409, "이미 동기화 중입니다. 진행 상황은 자료 화면과 ‘작업’에 있습니다.", "busy")
-        if hub.edit.locked():  # a source or review change is still being written
-            raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
-        if hub.eval.get("running"):
-            raise ApiError(409, "평가 중입니다. 평가를 중지한 뒤 동기화하세요.", "busy")
-        if hub.wiki.get("running"):
-            raise ApiError(409, "위키 만들기를 중지한 뒤 동기화하세요.", "busy")
-        if not project.load()["sources"]:
-            raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
-        hub.sync = new_sync_state(running=True, started_at=dt.datetime.now().isoformat(timespec="seconds"),
-                                  **({"selected_sources": only} if only is not None else {}),
-                                  **({"quick": True} if quick else {}), **({"full": True} if full else {}))
-        if attachment:
-            hub.sync["sync_id"] = uuid.uuid4().hex
-        hub.sync_task = asyncio.create_task(run_sync(project, hub, pull))
+        begin_sync(project, hub, pull, quick, full, only=only, attachment=attachment)
+        if close:
+            hub.sync["outlook_close"] = True
         return ({"sync_id": hub.sync["sync_id"]} if attachment else {}), 202
 
     @api
@@ -1951,10 +2122,56 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             await terminate(hub.proc)
         return {"cancelled": True}
 
+    def item_id(request: Request) -> str:
+        found = request.path_params["iid"]
+        if not re.fullmatch(r"[0-9a-f]{12}", found):
+            raise ApiError(404, "없는 항목입니다.", "not_found")
+        return found
+
+    @api
+    async def show_after(request):
+        _, project, hub = open_project(request)
+        data = await blocking(worksync.load, project)
+        return {"follow_up": data["follow_up"], "items": [worksync.shown(i) for i in data["items"]]}
+
+    @api
+    async def cancel_after(request):
+        """취소: until the list starts to be applied."""
+        _, project, hub = open_project(request)
+        found = item_id(request)
+        if hub.sync.get("applying"):
+            raise ApiError(409, "동기화가 끝나 적용하는 중이라 취소할 수 없습니다.", "applying")
+        async with hub.edit:
+            if not await blocking(worksync.cancel, project, found):
+                raise ApiError(404, "없는 항목입니다.", "not_found")
+        return {"cancelled": found}
+
+    @api
+    async def retry_after(request):
+        """다시 시도 of an item that failed."""
+        _, project, hub = open_project(request)
+        found = item_id(request)
+        if hub.sync["running"] or hub.sync.get("applying"):
+            raise ApiError(409, "동기화가 끝난 뒤 다시 시도하세요.", "sync")
+        async with hub.edit:
+            item = next((i for i in worksync.load(project)["items"] if i["id"] == found), None)
+            if item is None:
+                raise ApiError(404, "없는 항목입니다.", "not_found")
+            return await worksync.retry(ctx, project, hub, item)
+
+    @api
+    async def put_after_settings(request):
+        _, project, hub = open_project(request)
+        on = boolean(await body(request), "follow_up", True)
+        async with hub.edit:
+            await blocking(worksync.set_follow_up, project, on)
+        return {"follow_up": on}
+
     @api
     async def show_review(request):
-        _, project, _ = open_project(request)
-        return await blocking(review.review_data, project)
+        _, project, hub = open_project(request)
+        async with reading(hub):
+            return await blocking(review.review_data, project)
 
     @api
     async def retry_skipped(request):
@@ -1962,8 +2179,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         `path` and `kind` (the kind of reason) narrow which; none of them: all."""
         _, project, hub = open_project(request)
         data = await body(request)
-        if hub.busy == "sync":
-            raise ApiError(409, "동기화 중에는 다시 시도할 수 없습니다.", "busy")
+        refuse_sync(hub, "동기화가 끝난 뒤 다시 시도하세요.")
         given = {key: string(data, key, 2000) if data.get(key) is not None else None for key in ("source", "path", "kind")}
         memory = isolate.Memory(project.local / isolate.MEMORY_FILE)
         return {"forgotten": await blocking(memory.forget, given["source"], given["path"], given["kind"])}
@@ -1977,7 +2193,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if status not in ("reviewed", "rejected"):
             raise ApiError(400, "status 는 reviewed 또는 rejected 입니다.")
         async with hub.edit:
-            idle_for_edit(hub)
+            edit_ok(hub)
             return {"sha": await blocking(review.set_join, project, left, right, status, sha)}
 
     @api
@@ -1988,14 +2204,15 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if status not in ("reviewed", "rejected", "draft"):
             raise ApiError(400, "status 는 reviewed, rejected, draft 중 하나입니다.")
         async with hub.edit:
-            idle_for_edit(hub)
+            edit_ok(hub)
             return {"sha": await blocking(review.set_metric, project, name, status, sha)}
 
     @api
     async def sql(request):
-        _, project, _ = open_project(request)
+        _, project, hub = open_project(request)
         query = string(await body(request), "sql", 20000)
-        return await blocking(run_query, project.warehouse, query, max_rows=MAX_ROWS)
+        async with reading(hub):
+            return await blocking(run_query, project.warehouse, query, max_rows=MAX_ROWS)
 
     def open_store(request: Request) -> tuple[str, Project, Hub, chats.ChatStore]:
         name, project, hub = open_project(request)
@@ -2275,7 +2492,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if not plain and hub.busy == "sync" and not project.warehouse.is_file():
             raise ApiError(409, "첫 동기화가 끝나야 질문할 수 있습니다. 진행 상황은 자료 화면에 있습니다.", "busy")
         if hub.edit.locked():  # a source or review change is still being written
-            raise ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+            raise ApiError(409, "자료 변경을 저장하는 중입니다. 잠시 뒤 다시 누르세요.", "busy")
         if cid in hub.asks:
             raise ApiError(409, "이 대화는 답변 중입니다.", "busy")
         if sum(len(other.asks) for other in hubs.values()) >= web_connections.total() + QUEUE:
@@ -2323,6 +2540,18 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                     ai["reason"] = (f"{picked.model} 모델은 연결 테스트를 통과하지 않았습니다. "
                                     "이 모델로 연결 테스트를 먼저 실행하세요.")
         choice = picked
+        if model_switch.steps(settings) is not None and connections.auto_switch(settings):
+            cooling = bool(model_switch.remaining(choice))
+            if cooling or not ai["ready"]:
+                reason = "쉬는 중" if cooling else ai["reason"]
+                other = await blocking(model_switch.choose, settings, project, [choice], reason,
+                                       cooling=cooling, pictures=len(pictures or []))
+                if other:
+                    switched = model_switch.switched(settings, choice, reason, switched)
+                    choice = other
+                    ai = await blocking(backends.status_of, settings, other)
+                elif cooling:
+                    raise ApiError(409, "이 모델은 최근 실패해 쉬는 중입니다. 다른 모델을 선택하세요.", "cooldown")
         if not ai["ready"]:
             raise ApiError(409, ai["reason"], "ai_not_ready")
         if node["count"] >= chats.MAX_ENTRIES:
@@ -2706,6 +2935,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     @api
     async def put_settings(request):
         data = await body(request)
+        if "outlook_close" in data:
+            raise ApiError(400, "Outlook 자동 종료는 설정 › 메일에서 직접 확인해 주세요.")
         if limits_changed(data):
             here_only(request)  # how long a run may take, whether sessions are kept, what live reading may reach: this PC's own
         no_ask_and_no_test()  # no await until the file is written
@@ -3131,6 +3362,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("POST", "/api/projects", create_project), ("GET", base, show_project),
         ("PUT", f"{base}/name", rename_project),
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
+        ("GET", base + "/after-sync", show_after), ("PUT", base + "/after-sync/settings", put_after_settings),
+        ("DELETE", base + "/after-sync/{iid}", cancel_after), ("POST", base + "/after-sync/{iid}/retry", retry_after),
         ("GET", base + "/review", show_review), ("POST", base + "/skipped/retry", retry_skipped),
         ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
@@ -3164,7 +3397,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         hubs=hubs, workspace=workspace, slots=slots, limit=limit, base=base,
         api=api, body=body, blocking=blocking, string=string, boolean=boolean, patterns=patterns,
         folder_target=folder_target, github_target=github_target, site_target=site_target,
-        ApiError=ApiError, must_be_free=must_be_free, idle_for_edit=idle_for_edit,
+        ApiError=ApiError, edit_ok=edit_ok, refuse_sync=refuse_sync, queue_or_run=queue_or_run,
+        stop_sync_and_wait=stop_sync_and_wait, reading=reading, reads=reads, begin_sync=begin_sync, queue_runners={},
         extra_hooks=extra_hooks, answer_hooks=answer_hooks, plain_hooks=plain_hooks,
         open_named=open_named, project_names=project_names, run_sync=run_sync, new_sync_state=new_sync_state,
         answer=answer, run_ask=run_ask, new_ask=Ask, testing=testing, warehouse_state=warehouse_state, sync_command=sync_command,
@@ -3173,7 +3407,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment,
         scheduler_task=scheduler_task, repo={"poll": None}, test=test, boot=boot)
     for module in (web_chats, web_chats_tree, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
-                    web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, aijobs, web_show, web_media, web_data, web_repo, web_share, web_saved,
+                    web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, web_wiki_guide, web_wiki_limits, aijobs, web_show, web_media, web_data, web_repo, web_github, web_share, web_saved,
                     web_corrections, web_wiki_chat, web_note_chat, web_board, web_reports, web_wiki_more, web_net, web_vectors, web_jobs,
                     web_spectrust, web_htmlapp, web_catalog, web_images, web_account, web_access, web_pick, web_connections, web_relpics, web_visualplan, web_outlook, web_dash, web_dashapp, web_wiki_apps, web_koguard, web_research, web_autoorg, web_ext,
                     web_sched, web_peer, web_peerinbox, web_peersubs, web_peerhub, web_hub, web_autopilot, web_wiki_schedule, web_mindmap,

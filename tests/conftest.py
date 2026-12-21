@@ -306,3 +306,10 @@ def drivable_browser():
     if problem:
         pytest.skip(f"{browser.label} 을 이 PC에서 제어할 수 없음: {problem}")
     return browser
+
+
+@pytest.fixture(autouse=True)
+def fake_github_over_http(monkeypatch):
+    """The tests' fake GitHub is plain http on 127.0.0.1; the app itself never connects so (gh_http.ALLOW_HTTP_LOOPBACK)."""
+    from askdb import gh_http
+    monkeypatch.setattr(gh_http, "ALLOW_HTTP_LOOPBACK", True, raising=False)

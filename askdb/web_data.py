@@ -473,7 +473,7 @@ def routes(ctx) -> list:
             return {name: ctx.folder_target(path) for name, path in wanted.items()}  # the first bad one raises
 
         async with hub.edit:
-            ctx.idle_for_edit(hub)
+            ctx.edit_ok(hub)
             paths = await ctx.blocking(check)
             try:
                 changed = await ctx.blocking(repoint.apply, project, paths)  # the one write of project.yaml

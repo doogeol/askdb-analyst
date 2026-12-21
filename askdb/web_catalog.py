@@ -96,6 +96,7 @@ def routes(ctx) -> list:
                 "backup_warning": total >= BACKUP_WARN}
 
     @ctx.api
+    @ctx.reads
     async def show(request):
         _, project, _ = ctx.open_project(request)
         return await ctx.blocking(card, project)
@@ -181,6 +182,7 @@ def routes(ctx) -> list:
                 "limit": limit}
 
     @ctx.api
+    @ctx.reads
     async def pictures(request):
         _, project, _ = ctx.open_project(request)
         return await ctx.blocking(catalog, project, request)
@@ -210,6 +212,7 @@ def routes(ctx) -> list:
         return data, TYPES[name.rsplit(".", 1)[1]]
 
     @ctx.api
+    @ctx.reads
     async def thumb(request):
         _, project, _ = ctx.open_project(request)
         data, kind = await ctx.blocking(thumb_bytes, project, request)
@@ -246,6 +249,7 @@ def routes(ctx) -> list:
         return {"items": items, "total": total[0][0] if total else 0, "offset": offset, "limit": limit}
 
     @ctx.api
+    @ctx.reads
     async def table_list(request):
         _, project, _ = ctx.open_project(request)
         return await ctx.blocking(tables, project, request)
@@ -273,6 +277,7 @@ def routes(ctx) -> list:
                 "pictures": list(info["pictures"] or [])[:10], "rows": [list(r[0] or []) for r in rows]}
 
     @ctx.api
+    @ctx.reads
     async def table_one(request):
         _, project, _ = ctx.open_project(request)
         return await ctx.blocking(table_rows, project, request)
@@ -291,6 +296,7 @@ def routes(ctx) -> list:
         return {"sources": out}
 
     @ctx.api
+    @ctx.reads
     async def source_counts(request):
         _, project, _ = ctx.open_project(request)
         return await ctx.blocking(counts, project)

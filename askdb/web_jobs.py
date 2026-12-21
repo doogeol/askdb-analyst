@@ -38,6 +38,9 @@ STAGES = {"pull": "자료 가져오는 중", "crawl": "사이트 수집하는 �
           "save": "새 노트 저장하는 중"}
 
 
+MEANWHILE = "동기화 중에도 질문, 대시보드, 자료 추가를 계속할 수 있습니다."  # the line under a running sync (design-work-during-sync §8)
+
+
 def now() -> dt.datetime:
     return dt.datetime.now().astimezone()
 
@@ -78,7 +81,7 @@ def sync_job(name: str, state: dict, alive: bool | None) -> dict:
     return {"kind": kind, "project": name, "word": WORDS[kind], "started_at": aware(state.get("started_at")),
             "beat_at": state.get("beat_at"), "stage": stage, "source": str(last.get("source") or "")[:100],
             "done": done if numbers else None, "total": total if numbers else None,
-            "item": str(state.get("item") or "")[:100], "alive": alive,
+            "item": str(state.get("item") or "")[:100], "alive": alive, "meanwhile": MEANWHILE,
             "cancel": f"/api/projects/{quote(name, safe='')}/sync/cancel", "view": "sources"}
 
 
@@ -130,8 +133,8 @@ def wiki_outcome(state: dict) -> dict:
     return {"result": "done", "text": ""}
 
 
-ASSIST_WORDS = {"wiki": "위키 AI", "dash": "대시보드 AI", "organize": "AI 정리"}
-ASSIST_VIEWS = {"wiki": "wiki", "dash": "dash", "organize": None}
+ASSIST_WORDS = {"wiki": "위키 AI", "dash": "대시보드 AI", "organize": "AI 정리", "wiki_guide": "위키 가이드"}
+ASSIST_VIEWS = {"wiki": "wiki", "dash": "dash", "organize": None, "wiki_guide": "wiki"}
 
 
 def assist_job(name: str, state: dict) -> dict:
@@ -149,6 +152,8 @@ def assist_outcome(state: dict) -> dict:
         return {"result": "cancelled", "text": "중지했습니다."}
     if state.get("error"):
         return {"result": "failed", "text": short(state["error"])}
+    if state.get("kind") == "wiki_guide":  # a proposal for the wizard: nothing is saved until the person confirms it
+        return {"result": "done", "text": "제안을 만들었습니다. 위키 만들기에서 확인하세요." if state.get("result") else ""}
     return {"result": "done", "text": "제안을 만들었습니다. 검토한 뒤에만 적용됩니다." if state.get("result") else ""}
 
 
@@ -381,6 +386,22 @@ def routes(ctx) -> list:
                           "end": lambda: {"result": "done", "text": ""}})
         return found
 
+    def words_of(data: dict) -> str:
+        """`매일 09:00 외 2건`, from the schedule's entries (older schedules read as one)."""
+        try:
+            from . import sync_plan
+
+            return str(sync_plan.words(sync_plan.entries_of(data)) or "")
+        except Exception:  # the summary is a nicety; the line still shows
+            return ""
+
+    def waiting_of(name: str) -> dict | None:
+        """The queue's item of a project that is due but has not started: why, and since when."""
+        item = (getattr(ctx, "autoq", None) or {}).get("waiting", {}).get(name)
+        if not isinstance(item, dict):
+            return None
+        return {"why": short(item.get("why"), 100), "due": aware(item.get("due")), "since": aware(item.get("since"))}
+
     def autos() -> list[dict]:
         """The automatic sync of each project that has one: its next run and how the last one ended."""
         out = []
@@ -391,7 +412,8 @@ def routes(ctx) -> list:
                     continue
                 last = data["history"][-1] if data["history"] else None
                 out.append({"project": name, "every": data["every"], "at": data["at"], "paused": data["paused"],
-                            "next": aware(data["next"]),
+                            "next": aware(data["next"]), "summary": words_of(data),
+                            "waiting": waiting_of(name), "note": short((last or {}).get("note"), 200),
                             "last": last and {"result": last.get("result"), "ended_at": aware(last.get("ended_at")),
                                               "reason": short(last.get("reason"), 200)}})
         return out

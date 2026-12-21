@@ -113,6 +113,13 @@ def kill_tree(pid: int, running: bool, force: bool = True) -> None:
 
 async def terminate(proc) -> None:
     """Stop the whole process tree of an asyncio child, grandchildren included."""
+    if WINDOWS and getattr(proc, "protect_outlook", False):
+        # A PST sync can have a reopened desktop application below it. End only the sync worker.
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+        await proc.wait()
+        return
     kill_tree(proc.pid, proc.returncode is None, force=False)
     try:
         await asyncio.wait_for(proc.wait(), 5)

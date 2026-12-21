@@ -1,8 +1,13 @@
 """A project is one directory: sources, human-reviewed semantics, warehouse, outputs."""
 from __future__ import annotations
 
+import contextlib
+import copy
 import datetime
+import hashlib
 import re
+import secrets
+import time
 from pathlib import Path
 
 import yaml
@@ -138,6 +143,8 @@ class Project:
         self.wiki = self.root / "wiki"
         self.categories = self.root / "categories.yml"
         self.backups = self.root.parent / "_backups"  # of the workspace, shared by its projects
+        self.pinned: dict | None = None  # `pin`: what a running sync works from
+        self.pinned_at: int | None = None
 
     def init(self) -> None:
         self.models.mkdir(parents=True, exist_ok=True)
@@ -152,22 +159,70 @@ class Project:
                               "vectors/\nmailstore/\nscoped/\npictures/\n",
                               encoding="utf-8", newline="\n")
 
-    def load(self) -> dict:
-        if not self.config_path.exists():
+    def pin(self) -> None:
+        """Take the settings as they are now (`project.yaml` and `overrides.yml`) and keep them: from here
+        on `load` and `load_overrides` answer with this snapshot, whatever is written to the files meanwhile,
+        and `save` is refused. The sync process calls it first, so that an edit made during a sync is kept
+        for the next one. `pinned_at` (ns) is the time the warehouse built from this gets."""
+        if self.pinned is not None:
+            return
+        raw = {"config": _bytes(self.config_path), "overrides": _bytes(self.overrides)}
+        if raw["config"] is None:
             raise SystemExit(f"프로젝트가 아닙니다: {self.root}  (먼저 `askdb init`)")
-        return yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {"sources": []}
+        config = yaml.safe_load(raw["config"].decode("utf-8")) or {"sources": []}
+        try:
+            overrides = self._parse_overrides(raw["overrides"])
+        except SystemExit as exc:
+            overrides = exc
+        self.pinned_at = time.time_ns()
+        self.pinned = {"raw": raw, "config": config, "overrides": overrides}
+
+    def unpin(self) -> None:
+        """Back to the files (after a sync that ran in this process). `pinned_at` stays: the warehouse has its time."""
+        self.pinned = None
+
+    def raw(self, which: str) -> bytes | None:
+        """The bytes of `project.yaml` ("config") or `overrides.yml` ("overrides"): the pinned ones after `pin`."""
+        if self.pinned is not None:
+            return self.pinned["raw"][which]
+        return _bytes(self.config_path if which == "config" else self.overrides)
+
+    def digest(self) -> str:
+        """sha256 of the settings: `project.yaml` and `overrides.yml` (pinned bytes after `pin`)."""
+        out = hashlib.sha256()
+        for which in ("config", "overrides"):
+            data = self.raw(which)
+            out.update(b"-" if data is None else b"+" + hashlib.sha256(data).digest())
+        return out.hexdigest()
+
+    def load(self) -> dict:
+        if self.pinned is not None and "config" in self.pinned:
+            return copy.deepcopy(self.pinned["config"])
+        data = _bytes(self.config_path)
+        if data is None:
+            raise SystemExit(f"프로젝트가 아닙니다: {self.root}  (먼저 `askdb init`)")
+        return yaml.safe_load(data.decode("utf-8")) or {"sources": []}
 
     def save(self, data: dict) -> None:
-        self.config_path.write_text(
-            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n")
+        """Written to a file of its own and renamed over `project.yaml`: a reader never meets half of it."""
+        if self.pinned is not None:
+            raise RuntimeError("고정된 설정은 저장하지 않습니다.")
+        write_atomic(self.config_path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
     def load_overrides(self) -> dict:
         """The five sections, each of the right container type, plus what was wrong."""
+        if self.pinned is not None:
+            if isinstance(self.pinned["overrides"], SystemExit):
+                raise SystemExit(*self.pinned["overrides"].args)
+            return copy.deepcopy(self.pinned["overrides"])
+        return self._parse_overrides(_bytes(self.overrides))
+
+    def _parse_overrides(self, raw: bytes | None) -> dict:
         data = {}
-        if self.overrides.exists():
+        if raw is not None:
             try:
-                data = yaml.safe_load(self.overrides.read_text(encoding="utf-8")) or {}
-            except yaml.YAMLError as exc:
+                data = yaml.safe_load(raw.decode("utf-8")) or {}
+            except (yaml.YAMLError, UnicodeDecodeError) as exc:
                 raise SystemExit(f"overrides.yml 형식 오류: {exc}") from None
         sections = {"rules": list, "tables": dict, "columns": dict, "joins": list, "metrics": list}
         problems = []
@@ -182,3 +237,34 @@ class Project:
                 value = kind()
             out[key] = value
         return {**out, "problems": problems}
+
+
+def _bytes(path: Path) -> bytes | None:
+    """A Windows rename may briefly deny readers access. Only a missing file is absent."""
+    pauses = iter((0.005, 0.01, 0.02, 0.04, 0.08, 0.16))
+    while True:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            from . import osdep
+
+            delay = next(pauses, None)
+            if not osdep.WINDOWS or delay is None:
+                raise
+            time.sleep(delay)
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """`text` into `name.tmp-<hex>` beside `path`, then renamed over it."""
+    from . import osdep  # lazily: config stays import-light
+
+    temp = path.with_name(f"{path.name}.tmp-{secrets.token_hex(4)}")
+    try:
+        temp.write_text(text, encoding="utf-8", newline="\n")
+        osdep.replace(temp, path)
+    finally:
+        if temp.exists():
+            with contextlib.suppress(OSError):
+                temp.unlink()

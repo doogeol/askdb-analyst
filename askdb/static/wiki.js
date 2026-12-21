@@ -1,6 +1,7 @@
 // The wiki screen (design §11, wiki §7.3). Left: the pages by kind, with a filter, and above them the
 // card of a running or finished build. Right: the page app.state.route names (`…/wiki/{folder}/{name}`),
 // with its 근거 lines opening the source panel. Page text is data: it becomes text nodes only.
+import { activity } from "./statsnav.js";
 import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, copyText, emptyState, errorCallout, num,
   iconButton, openDialog, openMenu, searchBox, seconds, skeleton, toast, viewhead, floatingOpen, mark } from "./ui.js";
 import * as markdown from "./markdown.js";
@@ -29,6 +30,8 @@ import { createFind } from "./wikifind.js";
 import { assistAt, assistJobs, initAssist, openAssist, openJobAt, refresh, syncAssist } from "./wikiai.js";
 import { hold as holdItems } from "./aijobs.js";
 import { openShare, shareChip } from "./wikishare.js";
+import { guideCheck } from "./wikiguidecheck.js";
+import { batchWords, enter as guideEnter, initGuide, leftover, makeGuide, paintWhy, resultLines, retrofitCard, retrofitOf } from "./wikiguide.js";
 import { hooks as faithfulHooks, exportPdf } from "./wikiapps.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
 import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks as viewHooks, imagePath, infoButton, linkKey, onGrown,
@@ -64,7 +67,8 @@ const SEARCH_AFTER = 250;
 
 
 let app, root, body, grid, side, searchInput, filterSeg, card, list, main, col, tree, info;
-let dueButton;
+let retro = null, retroFor = "";   // the card of a wiki with pages and no guide: the guide it was drawn from, the project it was asked for
+let dueButton, why;
 let confirmBox;
 let comments;
 let requestButton;
@@ -75,7 +79,7 @@ let failed = null;    // why there is none
 let asked = 0;        // replies older than the newest request are dropped
 let timer = null;
 let visible = false;
-let cancelling = false;
+let cancelling = false, finishing = false;
 let term = "", only = "all";
 let page = null;      // {key, segs, path, data, error, sig, proposed}
 let wantHeading = null;   // {path, text, at}: a link `[[page#heading]]` was followed; the heading is scrolled to once drawn
@@ -135,6 +139,7 @@ export function init(given) {
       const shown = col.querySelector("[data-key=wk-ai]");   // in place: nothing else of the page is drawn again
       if (shown && page?.data) shown.replaceWith(assistButton());
     } });
+  initGuide(app, { blocked, started: afterStart, reload: () => { retro = null; retroFor = ""; load(); } });   // 위키 가이드 (wikiguide.js)
   // 설정 › 위키 changed the note size limit: the counts and the next save use it before the listing is read again
   app.wikiLimitChanged = (limit) => {
     if (data?.limits) data.limits.edit = limit;
@@ -161,6 +166,7 @@ export function init(given) {
   card = h("div", { class: "wk-cardbox" });
   list = h("div", { class: "wk-list", "data-scroll": "wk-list" });
   tree = createTree({
+    repaintList: paintList,
     aiAt: (path) => assistAt(path),
     aiJobs: () => assistJobs(),
     app,
@@ -193,15 +199,17 @@ export function init(given) {
   requestButton = btn("변경 요청", () => showRequests(null), { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-requests" } });
   requestButton.hidden = true;
   side = h("aside", { class: "wk-side", "aria-label": "문서 목록" },
-    search, filterSeg, confirmBox.el, adds, tree.bar, card, list, h("div", { class: "wk-sidetools" }, dueButton,
+    search, filterSeg, confirmBox.el, adds, tree.bar, card, tree.pager, list, h("div", { class: "wk-sidetools" }, dueButton,
       btn("일정 모아보기", showSchedule, { kind: "quiet small", glyph: "history", attrs: { "data-key": "wk-schedule" } }),
       btn("링크 그래프", () => showGraph(null), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": "wk-graph" } }),
       btn("위키에 질문", () => notechat.openWiki(), { kind: "quiet small", glyph: "chat", attrs: { "data-key": "wk-ask" } }), requestButton));
   col = h("div", { class: "wk-page" });
-  info = createInfo({ setProps, go: (path) => go(path), close: () => closeInfo(true), history: () => openHistory(),
+  info = createInfo({ activity: () => activity(app, "wiki", page.path), setProps, go: (path) => go(path), close: () => closeInfo(true), history: () => openHistory(),
     check: () => setProps({}, "check"), graph: () => showGraph(page?.path) });
   comments = createComments({ app, area: () => col });
   info.el.append(comments.el);
+  why = h("section", { class: "wk-isec wk-why", hidden: true });
+  info.el.append(why);
   const scrim = h("div", { class: "wk-scrim", "aria-hidden": "true", onclick: () => closeInfo(true) });
   main = h("section", { class: "wk-main", "aria-label": "문서", "data-info": "closed" }, col, scrim, info.el);
   notechat.mount({ app, main, col, info: info.el, host: chatHost });   // the sidebar: 대화 and 정보
@@ -500,7 +508,7 @@ async function load(quiet = false, withPlan = false) {
   if (turn !== app.state.turn || order !== asked || !listing.accept(ticket)) return;
   data = { ...next, pages: next.pages || [], scope: next.scope || [], build: next.build || {} };
   failed = null;
-  if (!data.build.running) cancelling = false;
+  if (!data.build.running) { cancelling = false; finishing = false; }
   app.setBadge("wiki", data.pages.filter(needsLook).length);
   const overdue = data.pages.filter((p) => !p.snoozed && isDue(p)).length;
   const waiting = Object.values(data.requests || {}).reduce((a, b) => a + b, 0);
@@ -514,6 +522,7 @@ async function load(quiet = false, withPlan = false) {
   confirmBox.paint();
   paintHeadActions();
   paintBody();
+  askRetro();
   followEntry(wasBuilding && !building());
   if (renamed) redrawLinks();
   schedule();
@@ -625,7 +634,21 @@ function paintEmpty() {
 // --- the build card -----------------------------------------------------------------------------
 
 function paintCard() {
-  fill(card, building() ? runningCard() : resultCard());
+  fill(card, building() ? runningCard() : [retro && retrofitCard(retro, () => { retro = null; paintCard(); }), resultCard()]);
+}
+
+// Pages and no guide: ask once per project whether the card is to be shown (it is gone once the person sets it aside).
+function askRetro() {
+  const id = app.state.id;
+  if (!data?.pages.length || building() || retroFor === id) return;
+  retro = null;
+  retroFor = id;
+  const turn = app.state.turn;
+  retrofitOf().then((found) => {
+    if (turn !== app.state.turn || !visible || retroFor !== id) return;
+    retro = found;
+    if (data && !building()) paintCard();
+  });
 }
 
 function runningCard() {
@@ -633,13 +656,16 @@ function runningCard() {
   const total = Number(event?.total) || 0;
   const done = Math.min(Number(event?.done) || 0, total);
   const stage = STAGES[event?.stage] || "준비 중";
+  const batch = batchWords(event);   // a build in batches: which one
   const line = total ? `${stage} · ${num(done)}/${num(total)}` : stage;
   const began = Date.parse(data.build.started_at);  // painted again at every look, so the time moves
   return h("div", { class: "card wk-card" },
     h("div", { class: "wk-cardhead" }, h("span", { class: "spin", "aria-hidden": "true" }),
-      h("p", { class: "wk-stage", role: "status" }, line),
+      h("p", { class: "wk-stage", role: "status" }, batch ? `${batch} · ${line}` : line),
       btn(cancelling ? "중지하는 중" : "중지", cancel,
         { kind: "small", glyph: "stop", attrs: { "data-key": "wk-cancel", disabled: cancelling } })),
+    h("div", { class: "row" }, btn(finishing ? "만드는 중" : "지금까지 모은 것으로 만들기", finishNow,
+      { kind: "small", attrs: { "data-key": "wk-finish", disabled: finishing || cancelling } })),
     h("progress", { "aria-label": line, max: total ? String(total) : null, value: total ? String(done) : null }),
     began > 0 && h("p", { class: "wk-elapsed", "aria-hidden": "true" },
       `경과 ${seconds(Math.max(0, Math.round((Date.now() - began) / 1000)))}`),
@@ -659,10 +685,40 @@ function resultCard() {
   return h("div", { class: "card wk-card", role: "status" },
     h("p", { class: "wk-stage" }, counts),
     STOPPED[result.stopped] && h("p", { class: "help" }, STOPPED[result.stopped]),
+    resultLines(result),   // a guided build: what did not match the guide, what the build did not do
     problem,
-    parts.left > 0 && h("div", { class: "row" },
+    leftover(result) && result.guide && h("div", { class: "row" },
+      h("span", { class: "help grow" }, `남은 부분 ${num(parts.left || 0)}`),
+      btn("남은 부분 이어서 읽기", (e) => openBuild(e.currentTarget), { kind: "small", attrs: { "data-key": "wk-resume" } })),
+    parts.left > 0 && !result.guide && h("div", { class: "row" },
       h("span", { class: "help grow" }, `남은 부분 ${num(parts.left)}`),
       btn("이어서 만들기", (e) => openBuild(e.currentTarget), { kind: "small", attrs: { "data-key": "wk-resume" } })));
+}
+
+// 지금까지 모은 것으로 만들기: no more reading; the notes made so far are written as pages.
+async function finishNow() {
+  finishing = true;
+  paintCard();
+  try {
+    await app.api(`${app.base()}/wiki/build/finish`, "POST", {});
+    toast("지금까지 모은 것으로 문서를 만듭니다.");
+  } catch (error) {
+    finishing = false;
+    app.fail(error);
+  }
+  load();
+}
+
+// A build began from a dialog of wikiguide.js (the summary): the card takes over.
+function afterStart() {
+  if (!visible) return;
+  if (data) data.build = { running: true };
+  cancelling = false;
+  finishing = false;
+  paintHeadActions();
+  paintBody();
+  card.querySelector("[data-key=wk-cancel]")?.focus({ preventScroll: true });
+  load();
 }
 
 async function cancel() {
@@ -682,7 +738,7 @@ async function cancel() {
 function blocked() {
   const ai = app.state.status?.ai, project = app.state.project;
   if (!project?.warehouse.exists) return "먼저 자료를 동기화하세요.";
-  if (project.busy === "sync") return "동기화 중입니다. 끝난 뒤에 시작하세요.";
+  if (project.busy === "sync") return "동기화가 끝나면 시작할 수 있습니다.";
   if (!ai) return "AI 연결을 확인하는 중입니다. 잠시 뒤에 다시 여세요.";
   if (!ai.ready) return "AI 연결이 필요합니다. 설정에서 연결 테스트를 통과하세요.";
   if (building()) return "위키를 만드는 중입니다.";
@@ -695,6 +751,9 @@ async function openBuild(button) {
   if (turn !== app.state.turn || !visible || !data || !data.plan) return;
   // The button was disabled meanwhile: the dialog is to give the keyboard back to it.
   document.querySelector(`[data-key="${key}"]`)?.focus({ preventScroll: true });  // the card is in the sidebar
+  // A guide opens its summary, no guide and no pages the wizard; pages without a guide keep today's dialog.
+  const entry = await guideEnter({ pages: data.pages.length });
+  if (entry.took || turn !== app.state.turn || !visible || !data) return;
   const scope = data.scope, plan = data.plan || {};
   const boxes = scope.map((s, i) => h("input", { type: "checkbox", value: s.source, checked: !!s.selected,
     "data-key": `wk-scope-${i}` }));
@@ -729,6 +788,9 @@ async function openBuild(button) {
           : h("p", { class: "help" }, "읽을 문서가 있는 자료가 없습니다.")),
       planLine,
       h("div", { class: "field" }, h("label", { for: "wk-minutes" }, "시간 한도"), minutes),
+      entry.server && !entry.server.guide && h("div", { class: "row wk-noguide" },
+        h("span", { class: "help grow" }, "가이드 없이 만듭니다"),
+        btn("가이드 만들기", () => { dialog.close(); makeGuide(entry.server); }, { kind: "small", attrs: { "data-key": "wk-guide-make" } })),
       h("p", { class: "help" }, `선택한 자료의 문서 내용(비밀값은 가림)이 ${connection}로 전송됩니다. 원본 파일은 보내지 않습니다.`),
       reason,
     ],
@@ -819,6 +881,8 @@ function paintList() {
   } else {
     shown.sort((a, b) => String(a.title).localeCompare(String(b.title), "ko"));
   }
+  if (only !== "all") shown = shown.filter((p) => p.status !== "rejected");
+  shown = tree.windowOf(shown, JSON.stringify([wanted, only]));
   const live = shown.filter((p) => p.status !== "rejected");
   const rejected = only === "all" ? shown.filter((p) => p.status === "rejected") : [];
   const heading = (word, n) => h("h2", { class: "wk-group" }, word, h("span", { class: "wk-n" }, num(n)));
@@ -1935,6 +1999,8 @@ function barOf(found, edit, view, editable) {
     ...(found.kind !== "index" ? [{ label: "복사본 만들기", icon: "copy", hint: `${MOD_WORD}+Shift+S`, key: "wk-menu-copy", onSelect: copyPage }] : []),
     ...(editable && found.kind !== "index" && !found.built ? [{ label: typeOf(page.path) === "mdx" ? "마크다운으로 바꾸기" : "MDX로 바꾸기",
       icon: "edit", key: "wk-menu-convert", onSelect: () => tree.convertPage(entryOf(page.path) || { ...page.data, path: page.path }) }] : []),
+    { label: "가이드 준수 점검", icon: "check", key: "wk-guide-check",
+      onSelect: () => guideCheck(app, { current: found.kind !== "index" ? found.path : "", open: go, changed: afterCheck }) },
     { label: "인쇄", icon: "print", hint: `${MOD_WORD}+P`, key: "wk-menu-print", onSelect: printPage },
     { label: "PDF로 저장", icon: "down", key: "wk-menu-pdf", onSelect: pdfPage },
     { label: "공유…", icon: "export", key: "wk-menu-share", onSelect: sharePage },
@@ -2342,6 +2408,7 @@ function paintInfo() {
   info.paintProps({ page: found, editable: canEdit(found), aliases: found.aliases || [], tags: found.tags || [],
     sources: Array.isArray(found.sources) ? found.sources.length : found.sources,
     owners: [...new Set((data?.pages || []).map((p) => p.owner).filter(Boolean))].sort() });
+  paintWhy(why, found);   // 이 문서는 왜 있나 (a page a guide wrote)
   notechat.pageChanged();
 }
 
