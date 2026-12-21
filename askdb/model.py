@@ -21,6 +21,7 @@ from pathlib import Path
 import duckdb
 import yaml
 
+from . import sync_detail
 from . import (basis, doctables, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
                specversions, wiki)
 from .config import Project, write_atomic
@@ -811,6 +812,7 @@ def _sync_pinned(project: Project, pull: bool, strict: bool, progress, keep_if_s
             # Not a new time of the data: only new uploads were read, every other source is as the last
             # full build read it, and the time says how old the oldest of it may be (basis.data_time).
             stats = patch_locked(project, lambda con: append(project, con, plan, strict, progress), progress)
+            sync_detail.record(project, added=stats["files"])
             return pinned_done(project, {**stats, "quick": True})
     except Busy as exc:
         raise SystemExit(str(exc)) from None
@@ -864,6 +866,7 @@ def _keep(project: Project, pull: bool, progress, loader, cache, fingerprint: st
     with contextlib.suppress(OSError):
         stamp = project.pinned_at or began
         os.utime(project.warehouse, ns=(stamp, stamp))
+    sync_detail.record(project, loader)
     if fresh_read(project, pull, loader):
         basis.mark_data_time(project)
     cache.remember(fingerprint, {k: v for k, v in stats.items() if k not in ("reused_files", "unchanged", "note")})
@@ -946,6 +949,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
         raise
     con.close()
     swap(project, building, progress)
+    sync_detail.record(project, loader)
     if fresh_read(project, pull, loader):
         basis.mark_data_time(project)
     cache.remember(fingerprint, {k: v for k, v in stats.items() if k not in ("reused_files", "files")})

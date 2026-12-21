@@ -1587,3 +1587,13 @@ def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
     assert "부록: 근거 SQL" in titles("") and "부록: 근거 SQL" not in titles("&sql=0")
     cut = synced.get(f"{base}/deck.pptx?block=auto&sql=0")
     assert len(Presentation(io.BytesIO(cut.content)).slides) == len(titles("&sql=0"))
+
+
+def test_last_sync_detail_through_signed_in_project(synced):
+    path = "/api/projects/shop/sync/details"
+    result = synced.get(path).json()
+    assert result["available"] and result["matched"] > 0
+    assert all(row["source"] == "shop" for row in result["rows"])
+    assert synced.get(path + "?offset=-1").status_code == 400
+    assert synced.get(path + "?state=unexpected").status_code == 400
+    assert synced.get(path + "?q=absentFileNameZZZ").json()["matched"] == 0

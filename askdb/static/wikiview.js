@@ -9,7 +9,7 @@ import { dueFields } from "./wikidue.js";
 const ASSET = /^[0-9a-f]{20}\.(?:png|jpg|gif|webp)$/;
 const DOC = /^[0-9a-f]{20}\.html$/;
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:|^[/\\]|\\|%|\?|#/;   // anything but a plain relative path
-export const MIN_WIDTH = 40, MAX_WIDTH = 1200;
+export const MIN_WIDTH = 40, MAX_WIDTH = 12000;
 const CALLOUTS = { note: ["info", "info", "노트"], info: ["info", "info", "정보"], tip: ["good", "tick", "도움말"],
   warn: ["warn", "warn", "주의"], caution: ["crit", "warn", "경고"] };
 

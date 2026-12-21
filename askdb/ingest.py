@@ -558,6 +558,7 @@ class Loader:
         self.checked: Path | None = None
         self.memory: isolate.Memory | None = None  # files known to be unreadable
         self.produced = 0  # documents, tables and media made: whether a file was read
+        self.sync_rows: list[tuple[str, str, str, str]] = []
         self.files_total = self.files_read = 0
         self.unread: Counter = Counter()  # kinds of reasons of the files that were not read
         # What this sync did with each listed file (READING_KEYS), and the bytes it read from them.
@@ -1264,7 +1265,7 @@ def signature(path: Path) -> tuple[int | None, int | None]:
     return info.st_size, info.st_mtime_ns
 
 
-def source_entries(project: Project, source: dict, root: Path, report) -> list[tuple]:
+def source_entries(project: Project, source: dict, root: Path, report, detail=None) -> list[tuple]:
     """What `walk` finds of one source, after its `exclude` and `include`. `report(path, reason)`
     gets the folders that cannot be listed and how many files `include` left out."""
     site = source["type"] == "site"
@@ -1288,6 +1289,12 @@ def source_entries(project: Project, source: dict, root: Path, report) -> list[t
     if include:
         wanted = [e for e in entries if matches(e[1], e[0].name, include)]
         if len(wanted) < len(entries):
+            if detail is not None:
+                from . import sync_detail
+
+                included = {entry[1] for entry in wanted}
+                detail.extend((source["name"], rel, "excluded", sync_detail.REASONS["include"])
+                              for _, rel, _ in entries if rel not in included)
             report("(include)", f"include 에 맞지 않아 제외: {len(entries) - len(wanted)}개")
         entries = wanted
     return entries
@@ -1308,6 +1315,8 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
     """Read the files of one source; one that cannot be read is listed, not raised. Office, PDF,
     Hancom and mail files are checked and parsed by `loader.reading` (a worker process that is
     replaced when a file makes it hang); one known to be unreadable and unchanged is not opened."""
+    from . import sync_detail
+
     ledgered = loader.options[name]["type"] == "files"
     with Watch(progress, name, len(entries)) as watch:
         loader.reading.step = watch.step
@@ -1337,6 +1346,10 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
                 finally:
                     loader.checked = None
                     watch.end()
+            notes = [item["reason"] for item in loader.skipped[noted:]]
+            reused = loader.cache is not None and (name, rel) in loader.cache.replayed
+            state = sync_detail.outcome(loader.produced > made, reused, notes)
+            loader.sync_rows.append((name, rel, state, sync_detail.reason_text(notes)))
             whole = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
             if loader.produced > made or not whole:  # a file with nothing in it was read too
                 loader.files_read += 1
@@ -1656,7 +1669,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                 loader.repo_heads[name] = repo_publish.clone_head(project, source)
             if source["type"] == "github":
                 record_revision(loader, source, root)
-            entries = source_entries(project, source, root, report)
+            entries = source_entries(project, source, root, report, loader.sync_rows)
             if wiki_root is not None:
                 entries += gitwiki.entries(project, source, wiki_root, report)
             entries += github_sync.ingest_entries(project, source, pull_here, progress, report)
