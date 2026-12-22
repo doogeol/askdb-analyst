@@ -39,7 +39,10 @@ jobs:
       - run: python exe/make_zip.py
       - name: Smoke test the built executable
         shell: bash
-        run: python exe/smoke_test.py --zip "dist/askdb-*.zip" --work "$RUNNER_TEMP/smoke"
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then args+=(--check-browser "Microsoft Edge"); fi
+          python exe/smoke_test.py --zip "dist/askdb-*.zip" --work "$RUNNER_TEMP/smoke" "${args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: askdb-${{ matrix.os }}
@@ -64,10 +67,17 @@ jobs:
           $env:ASKDB_TEST_POWERSHELL = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
           if (!(Test-Path $env:ASKDB_TEST_POWERSHELL)) { throw "Missing Windows PowerShell" }
           python -m pytest -v --tb=short tests/test_outlook_live.py tests/test_mail_view.py tests/test_parallel_sources.py tests/test_mail_report.py tests/test_pst.py tests/test_pick.py tests/test_web_pick.py tests/test_repo_publish.py::test_selected_sync_preserves_unselected_repository_and_folder_snapshots tests/test_release_notes.py
-      - name: Check live website reading after a browser restart
-        run: python -m pytest -v -rs --tb=short tests/test_live_render.py -k live_check
+      - name: Check live website reading and automatic browser recovery on Windows
+        run: python -m pytest -v -rs --tb=short tests/test_live_render.py -k "live_check or a_real_browser_reads_the_js_only_page"
+      - name: Check weekends and named holidays in the calendar and wiki
+        run: python -m pytest -v -rs --tb=short -m browser tests/browser/test_calendar_browser.py
       - name: Check parallel SQL, scoped reads, holidays and sticky attachments
         run: python -m pytest -v -rs --tb=short tests/test_mcp_batch.py tests/test_calendar.py tests/test_scoped.py tests/test_holidays.py tests/test_backup.py::test_calendar_images_stay_with_their_revision_while_backup_writes
+      - name: Check sync progress while applying pending source changes
+        run: >-
+          python -m pytest -v -rs --tb=short
+          tests/test_worksync.py::test_project_poll_never_reports_idle_between_sync_and_applying_its_list
+          tests/test_worksync.py::test_a_failed_or_cancelled_sync_still_applies_the_list_and_starts_no_follow_up
       - name: Check picture selection, sync exclusion and restore on Windows
         run: >-
           python -m pytest -v -rs --tb=short tests/test_sync_image_exclusion.py

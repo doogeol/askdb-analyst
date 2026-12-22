@@ -759,13 +759,20 @@ def ticket_sign_in(askdb, project, work):
         server.close()
 
 
-def web_app(askdb, project, packaged, data, log, work):
+def web_app(askdb, project, packaged, data, log, work, check_browser=None):
     server = Server(askdb, "web", str(project.parent), "--no-open")
     try:
         base = open_page(server.wait_for(ADDRESS))
         api = f"{base}/api/projects/{project.name}"
         status = call(base + "/api/status")
         check(status["version"] == VERSION, f"version {status['version']}, expected {VERSION}")
+        if check_browser:
+            # Exercise the packaged app on a local page that only has text after JavaScript runs.
+            result = call(base + "/api/settings/live/browser-check", {})
+            browser = result.get("browser") or ""
+            step(f"headless browser: {browser}, local script page")
+            check(browser == check_browser or browser.startswith(check_browser + " "), browser)
+            check(result["ok"] and any(s["key"] == "local" and s["ok"] for s in result["steps"]), result["report"])
         snippet = json.loads(fetch(api))["mcp"]["claude"]
         check(snippet.startswith("claude mcp add askdb -- "), snippet)
         check(not packaged or "-m askdb" not in snippet, snippet)
@@ -830,6 +837,7 @@ def main():
     source.add_argument("--zip", help="the release archive (a glob is fine)")
     source.add_argument("--source", action="store_true", help="run `python -m askdb` instead")
     parser.add_argument("--work", required=True)
+    parser.add_argument("--check-browser", help="require this browser to draw a local script page headlessly")
     args = parser.parse_args()
 
     work = Path(args.work).resolve() / "스모크 테스트 folder"
@@ -915,7 +923,7 @@ def main():
 
     step("web --no-open: sync, ask, search, export, a deck; bundle, diff, categories, attachment, "
          "backup and restore, evaluation, wiki, media, show guess, cite, model and effort picker")
-    web_app(askdb, project, packaged=not args.source, data=data, log=log, work=work)
+    web_app(askdb, project, packaged=not args.source, data=data, log=log, work=work, check_browser=args.check_browser)
 
     step("wiki plan, and a build that calls no model")
     out = askdb.run("wiki", "plan", str(project))
