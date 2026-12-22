@@ -341,14 +341,30 @@ NOISE = re.compile(r"^\s*(?:\[?debug\]?|\[?info\]?|\[?trace\]?|warn(?:ing)?:? .*
                    r"at .+:\d+:\d+\)?$|npm (?:warn|notice))", re.IGNORECASE)
 
 
+MODEL_WARNING = "[claude-code:unrecognized_model]"
+
+
+def without_model_warnings(text: str) -> str:
+    """Claude Code still sends the request. The model alias in its warning is not an error signal."""
+    if MODEL_WARNING not in text:
+        return text
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(MODEL_WARNING))
+
+
+def failure_text(error: str | None, stderr: str) -> str:
+    """Use the same evidence for the explanation, limit detection and retry decision."""
+    return f"{without_model_warnings(error or '')}\n{without_model_warnings(stderr)[-2000:]}"
+
+
 def real_line(error: str | None, stderr: str, stdout: str = "") -> str:
     """The line in which the program itself said what went wrong: its error event first, then the last
     line of its stderr that is not noise (debug lines, stack frames, deprecation warnings)."""
-    if error and error.strip():
-        return first_line(error)
+    event = first_line(without_model_warnings(error or "").strip())
+    if event and event != "unknown_error":
+        return event
     for text in (stderr, stdout):
-        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        lines = [line.strip() for line in without_model_warnings(text or "").splitlines() if line.strip()]
         lines = [line for line in lines if not NOISE.search(line) and not line.startswith("{")]
         if lines:
             return lines[-1][:300]
-    return ""
+    return event

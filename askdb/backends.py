@@ -2996,7 +2996,7 @@ class OneShotSession(Session):
             return False
         if (state or {}).get("output", "stream-json") not in ("stream-json", "json"):
             return False
-        if cli_claude.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"):  # its own reason: said as it is
+        if cli_claude.explain(claude_compat.failure_text(run.error, run.stderr)):  # its own reason: said as it is
             return False
         return bool(run.stdout.strip())  # printed, but nothing of it was an event (no output: retry_reduced)
 
@@ -3015,7 +3015,7 @@ class OneShotSession(Session):
             # A single silent worker must not downgrade the flags cached for all other workers.
             # An actual unsupported option is still handled by usage_error above.
             return False
-        said = f"{run.error or ''}\n{run.stderr[-2000:]}"
+        said = claude_compat.failure_text(run.error, run.stderr)
         if retry.classify(said) is not None:  # a timeout, a lost connection: the retry of askdb (retry.py) answers it
             return False
         return not cli_claude.explain(said) and run.code not in (None,)
@@ -3051,7 +3051,7 @@ class OneShotSession(Session):
         finally:
             lock.release()
         if hasattr(self.adapter, "limit_of"):
-            kind, reset = self.adapter.limit_of(f"{run.error or ''}\n{run.stderr[-2000:]}")
+            kind, reset = self.adapter.limit_of(claude_compat.failure_text(run.error, run.stderr))
             if kind or run.done:
                 with contextlib.suppress(OSError):
                     app_usage.finished(name, kind, reset)
@@ -3092,7 +3092,8 @@ def with_model(adapter, said: str | None, model: str | None) -> str | None:
 
 def app_failure(adapter, run: Run, model: str | None = None) -> BackendError:
     """No vendor's name: this is shown beside the question, not in the settings."""
-    said = with_model(adapter, adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"), model or run.model_asked)
+    signal = claude_compat.failure_text(run.error, run.stderr)
+    said = with_model(adapter, adapter.explain(signal), model or run.model_asked)
     if said:
         said = said.replace(adapter.LOGIN_HINT, "설정 › AI 연결에서 로그인 상태를 확인하세요.") \
             if not apps.always_run(adapter) else said
@@ -3103,7 +3104,7 @@ def app_failure(adapter, run: Run, model: str | None = None) -> BackendError:
 
         if (live.RESEARCH.get() is not None and run.report is None and not run.violation and not run.cut
                 and not run.timed_out and not run.budget and run.code is not None
-                and retry.classify(f"{run.error or ''}\n{run.stderr[-2000:]}") is None):
+                and retry.classify(signal) is None and not retry.wrote()):
             reason = ("AI가 답을 작성했지만 조사 결과를 제출하지 않았습니다." if run.done and run.final.strip()
                       else "AI 앱이 조사 결과를 보내기 전에 종료됐습니다.")
             return IncompleteResearchReply(f"{reason} (종료 코드 {run.code})", run.web)
@@ -3559,7 +3560,13 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 raise BackendError(late(label, run) if run.limit_item or not limit
                                    else f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
             if app and run.report is None:
-                raise app_failure(adapter, run)
+                from . import live
+
+                failure = app_failure(adapter, run)
+                # Share the engine's per-item retries, model calls and web allowance with missing replies.
+                if live.RESEARCH.get() is not None and retry.cli_why(failure, run) and not retry.wrote():
+                    raise IncompleteResearchReply(str(failure), run.web)
+                raise failure
             if run.report is None and run.error and not (text_mode and run.text):
                 raise no_answer(run, label)
             if run.report is None and not text_mode and retry.empty(run):  # said nothing at all: tried again
@@ -4168,7 +4175,7 @@ async def check_app(adapter, exe: Path, choice: Choice, det: dict, project_root:
         broken.append(UNWATCHED)
     connected_tools = run.listed and (not adapter.INIT or run.init is not None and not run.missing)
     answered = any(nonce in sql for sql in run.queries) and run.report is not None
-    said = with_model(adapter, adapter.explain(f"{run.error or ''}\n{run.stderr[-2000:]}"), choice.model)
+    said = with_model(adapter, adapter.explain(claude_compat.failure_text(run.error, run.stderr)), choice.model)
     ran = f"종료 코드 {run.code}" + (" (시간 초과)" if run.timed_out else "")
     detail = "\n".join(part for part in (ran, said, last_lines(run.stderr, 5)) if part)
     if connected_tools:

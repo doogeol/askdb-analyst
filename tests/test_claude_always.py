@@ -583,6 +583,41 @@ def test_real_line_skips_noise_and_prefers_the_error_event():
     assert claude_compat.real_line("  ", "[debug] a\n") == ""
 
 
+def test_research_counts_transient_and_missing_reports_in_one_retry_loop(claude, shop, monkeypatch):
+    from askdb import live
+
+    claude.mode("flaky")
+    monkeypatch.setenv("FAKE_ERROR", "HTTP 503")
+    token = live.RESEARCH.set(("r0123456789", 0, 0))
+    try:
+        with pytest.raises(backends.IncompleteResearchReply, match="503"):
+            claude.ask(shop)
+        assert len(claude.runs()) == 1  # The engine alone owns the next attempt and charges its cost.
+    finally:
+        live.RESEARCH.reset(token)
+
+
+def test_sdk_warning_does_not_mask_the_real_error_or_change_research_retries():
+    from askdb import live
+
+    warning = '[claude-code:unrecognized_model] {"model":"proxy-429","query_source":"sdk"}'
+    assert claude_compat.real_line(None, warning) == ""
+    assert claude_compat.real_line("unknown_error", "HTTP 503\n" + warning) == "HTTP 503"
+    assert claude_compat.real_line(warning, "HTTP 401 authentication_error") == "HTTP 401 authentication_error"
+    assert claude_compat.real_line(None, "", "HTTP 503\n" + warning) == "HTTP 503"
+    token = live.RESEARCH.set(("r0123456789", 0, 0))
+    try:
+        run = backends.Run(code=1, stderr=warning)
+        assert isinstance(backends.app_failure(cli_claude, run), backends.IncompleteResearchReply)
+        for error, retryable in [("HTTP 401 authentication_error", False), ("HTTP 429", False), ("HTTP 503", True)]:
+            run = backends.Run(code=1, stderr=error + "\n" + warning)
+            failure = backends.app_failure(cli_claude, run)
+            assert error in str(failure) and "query_source" not in str(failure)
+            assert retry.cli_why(failure, run) == (error if retryable else None)
+    finally:
+        live.RESEARCH.reset(token)
+
+
 def test_the_memory_refuses_a_state_with_a_dropped_lock(tmp_path):
     from askdb import account
     good = claude_compat.fresh()

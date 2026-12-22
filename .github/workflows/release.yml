@@ -72,7 +72,11 @@ jobs:
       - name: Check single and mixed wiki deletion and restoration on Windows
         run: python -m pytest -v -rs --tb=short tests/test_wiki_fs.py tests/test_wiki_bulk.py
       - name: Check parallel research, connection selection and resume on Windows
-        run: python -m pytest -v -rs --tb=short tests/test_research_parallel.py tests/test_research_web.py
+        run: >-
+          python -m pytest -v -rs --tb=short tests/test_research_parallel.py tests/test_research_web.py
+          tests/test_claude_always.py::test_sdk_warning_does_not_mask_the_real_error_or_change_research_retries
+          tests/test_research_watch.py::test_only_the_missing_app_report_is_retried
+          tests/test_research_watch.py::test_a_permanent_backend_refusal_is_not_repeated
       - name: Check weekends and named holidays in the calendar and wiki
         run: python -m pytest -v -rs --tb=short -m browser tests/browser/test_calendar_browser.py
       - name: Check parallel SQL, scoped reads, holidays and sticky attachments

@@ -131,7 +131,9 @@ def cli_why(exc: BaseException, run) -> str | None:
         return None  # a Violation, a Cut, a stop of a limit: never
     if run.violation or run.timed_out or run.budget or run.cut or run.report is not None:
         return None
-    kind = classify(f"{run.error or ''}\n{run.stderr[-2000:]}")
+    from . import claude_compat
+
+    kind = classify(claude_compat.failure_text(run.error, run.stderr))
     if kind == "retry":
         return raw_line(run) or "일시적인 오류"
     if kind is None and empty(run):

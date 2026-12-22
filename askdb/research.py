@@ -1489,7 +1489,7 @@ class Engine:
                 weblive.charge(self.state["web"], exc.web)
                 maximum = min(2, retry.configured())
                 if retries >= maximum or self.write_now or retry.wrote():
-                    self._set_question(qid, status="failed", error=str(exc))
+                    self._set_question(qid, status="failed", error=str(exc)[:300])
                     return
                 retries += 1
                 delay = retry.wait_for(retries)
@@ -1546,8 +1546,7 @@ class Engine:
         except backends.IncompleteResearchReply:
             raise
         except backends.BackendError as exc:
-            # The backend already handled known transient failures. Never repeat an authentication,
-            # quota or policy refusal, or start a new budget after exhausting the configured one.
+            # Never repeat an authentication, quota or policy refusal or restart an exhausted budget.
             self._set_question(qid, status="failed", error=str(exc)[:300])
             return
         except Exception as exc:  # one sub-question's failure is recorded; the others go on
