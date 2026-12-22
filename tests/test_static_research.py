@@ -103,7 +103,13 @@ def test_ask_js_hooks_are_few_and_marked():
     assert first.strip().startswith("if (given === undefined && !once && deep.on() && !plainNow())")
     assert "return deep.start();" in first
     assert "deep = research.create(app, { input, after: pendingBox," in ask and "scopeButton.after(deep.toggle);" in ask
-    assert "return deep.decorate(cid, entry, h(\"section\", { class: \"entry\"," in ask
+    # A graph can register its restore callback on the decorated section before returning it.
+    entry = ask.split("function entryNode(", 1)[1].split("\n}", 1)[0]
+    hook = 'deep.decorate(cid, entry, h("section", { class: "entry",'
+    assert entry.count(hook) == 1
+    if "return " + hook not in entry:
+        assert "const section = " + hook in entry
+        assert entry.rstrip().endswith("return section;")
 
 
 def test_the_switch_and_the_polling():
