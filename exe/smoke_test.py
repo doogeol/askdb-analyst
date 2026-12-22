@@ -628,11 +628,55 @@ def evaluation_and_wiki(api):
     check(wiki["pages"] == [] and wiki["plan"]["documents"] > 0 and not wiki["build"]["running"], wiki)
 
 
+def selected_pictures(api, document):
+    """Select two of three pictures returned by a real question, then check both scopes."""
+    step("related pictures: select, remove from one answer, exclude from sync and restore")
+    original = document.read_bytes()
+    cid = call(api + "/chats", {"type": "chat", "parent": None})["node"]["id"]
+    chat = f"{api}/chats/{cid}"
+    fetch(chat + "/ask", {"question": "board-guide.docx 전원 순서 리셋 타이밍 보드 사진 그림 보여줘"})
+    found = wait_until(lambda: call(chat), lambda f: f["running"] is None)
+    check(len(found["entries"]) == 1 and found["entries"][0]["error"] is None, found)
+    entry = found["entries"][0]
+    pictures = entry.get("related", [])
+    check(len(pictures) == 3, entry)
+    ids = [item["id"] for item in pictures[:2]]
+    route = f"{chat}/entries/{entry['id']}/related"
+    url = route + "/visibility"
+    preview = url + "?" + urllib.parse.urlencode({"ids": ids}, doseq=True)
+    check(call(preview)["uses"] >= 2, preview)
+    for scope in ("output", "source"):
+        change = {"ids": ids, "scope": scope, "hidden": True, "confirm": True}
+        result = call(url, change)
+        check(result["changed_ids"] == ids, result)
+        if scope == "source":
+            sync(api, {"pull": False})
+        masked = call(chat)["entries"][0]
+        check(masked["related"] == pictures[2:], masked)
+        check([r["scope"] for r in masked["related_hidden"]] == [scope, scope], masked)
+        check(fetch_raw(f"{route}/{ids[0]}/thumb")[0] == 404, scope)
+        uses = call(preview)["uses"]
+        check(uses == 0 if scope == "source" else uses >= 2, (scope, uses))
+        result = call(url, {**change, "hidden": False})
+        check(result["sync_needed"] == (scope == "source"), result)
+        if scope == "source":
+            sync(api, {"pull": False})
+        check(call(chat)["entries"][0]["related"] == pictures, scope)
+        check(fetch_raw(f"{route}/{ids[0]}/thumb")[0] == 200, scope)
+        check(call(preview)["uses"] >= 2 and document.read_bytes() == original, scope)
+
+
 def media_and_files(base, api, data):
     """Photos, videos and two code files added to the sample folder, then one sync."""
     sys.path.insert(0, str(ROOT / "tests"))
     import make_showcase  # make_png, make_webm: written by hand, nothing is downloaded
 
+    import relpics_fixture
+
+    document = data / "board-guide.docx"
+    titles = ("전원 순서", "리셋 타이밍", "보드 사진")
+    relpics_fixture._docx(document, [(name, name, relpics_fixture.drawing(str(i), hue=i))
+                                     for i, name in enumerate(titles)], table=False)
     png, webm = make_showcase.make_png(32, 20), make_showcase.make_webm()
     (data / "media").mkdir()
     (data / "media" / "photo.png").write_bytes(png)
@@ -667,6 +711,7 @@ def media_and_files(base, api, data):
         check(call(base + "/api/settings")["settings"]["cite"] is value, call(base + "/api/settings"))
     entry = ask_and_wait(api, "policy.md 환불 정책 문서 내용")
     check(isinstance(entry.get("evidence"), list), entry)
+    selected_pictures(api, document)
 
 
 def new_features(base, api, project, data):

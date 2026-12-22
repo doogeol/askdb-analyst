@@ -68,6 +68,12 @@ jobs:
         run: python -m pytest -v -rs --tb=short tests/test_live_render.py -k live_check
       - name: Check parallel SQL, scoped reads, holidays and sticky attachments
         run: python -m pytest -v -rs --tb=short tests/test_mcp_batch.py tests/test_calendar.py tests/test_scoped.py tests/test_holidays.py tests/test_backup.py::test_calendar_images_stay_with_their_revision_while_backup_writes
+      - name: Check picture selection, sync exclusion and restore on Windows
+        run: >-
+          python -m pytest -v -rs --tb=short tests/test_sync_image_exclusion.py
+          tests/test_relpics.py::test_choose_several_answer_pictures_once
+          tests/test_relpics.py::test_batch_exclusion_rolls_back_every_selection_on_db_failure
+          tests/test_relpics.py::test_asset_visibility_export_resync_and_undo
   release:
     needs: [build, outlook]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

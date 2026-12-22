@@ -694,48 +694,69 @@ def test_the_gate_waits_for_a_reader_and_opens_with_a_steady_stream_of_them():
             pass
 
     class Proc:
-        returncode = None
-
         def __init__(self):
             self.stdin = Stdin()
+            self.checked = asyncio.Event()
+
+        @property
+        def returncode(self):
+            self.checked.set()
+            return None
 
     async def scenario():
         hub, proc = web.Hub(), Proc()
         hub.readers = 1
         gate = asyncio.create_task(web.open_gate(hub, proc))
-        await asyncio.sleep(0.5)
-        assert proc.stdin.written == []  # a reader is inside
+        await asyncio.wait_for(proc.checked.wait(), 5)
+        done, _ = await asyncio.wait([gate], timeout=0.5)
+        assert not done and proc.stdin.written == []  # a reader is inside
         hub.readers = 0
         await asyncio.wait_for(gate, 5)
         assert proc.stdin.written == [b"go\n"]
-        # now a steady stream: once `swapping` is set, new readers wait outside and the ones in drain
+        # Hold all five first reads inside until the swap starts. Sampling on a timer could
+        # catch every reader between exit and re-entry, particularly with coarse timers.
         hub, proc = web.Hub(), Proc()
-        stop, entered = False, []
+        count = 5
+        inside, drain, retrying, resumed = (asyncio.Event() for _ in range(4))
+        stop, entered, waiting, back = False, [], set(), set()
 
-        async def stream():
+        async def stream(index):
             while not stop:
-                try:
-                    async with web.reading(hub, wait=5):
-                        entered.append(1)
+                if drain.is_set():
+                    waiting.add(index)
+                    if len(waiting) == count:
+                        retrying.set()
+                async with web.reading(hub, wait=5):
+                    entered.append(index)
+                    if not drain.is_set():
+                        if len(entered) == count:
+                            inside.set()
+                        await drain.wait()
+                    else:
+                        back.add(index)
+                        if len(back) == count:
+                            resumed.set()
                         await asyncio.sleep(0.05)
-                except web.ApiError:
-                    return
                 await asyncio.sleep(0)
 
-        streams = [asyncio.create_task(stream()) for _ in range(5)]
-        await asyncio.sleep(0.2)
-        assert hub.readers > 0
+        streams = [asyncio.create_task(stream(i)) for i in range(count)]
+        await asyncio.wait_for(inside.wait(), 5)
+        assert hub.readers == count
         hub.sync["swapping"] = True
-        await asyncio.wait_for(web.open_gate(hub, proc), 5)
+        gate = asyncio.create_task(web.open_gate(hub, proc))
+        await asyncio.wait_for(proc.checked.wait(), 5)
+        assert not gate.done() and proc.stdin.written == []
+        drain.set()
+        await asyncio.wait_for(retrying.wait(), 5)
+        await asyncio.wait_for(gate, 5)
         assert proc.stdin.written == [b"go\n"] and hub.readers == 0
-        before = len(entered)
-        await asyncio.sleep(0.3)
-        assert len(entered) == before  # held while swapping
+        done, _ = await asyncio.wait(streams, timeout=0.3, return_when=asyncio.FIRST_COMPLETED)
+        assert not done and len(entered) == count  # no reader returned, timed out or re-entered during the swap
         hub.sync.pop("swapping")
-        await asyncio.sleep(0.3)
-        assert len(entered) > before
+        await asyncio.wait_for(resumed.wait(), 5)
         stop = True
         await asyncio.gather(*streams)
+        assert len(entered) >= count * 2 and hub.readers == 0
 
     asyncio.run(scenario())
 
