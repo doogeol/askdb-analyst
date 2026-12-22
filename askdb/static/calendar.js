@@ -1,5 +1,5 @@
 // All calendar arithmetic uses local civil days. No UTC conversion of a date-only input.
-import { holidayName } from "./holidays.js";
+import { dayOff } from "./holidays.js";
 import { editSticky, takeDate } from "./stickies.js";
 import { h, fill, btn, openDialog, toast, viewhead, errorCallout } from "./ui.js";
 
@@ -189,10 +189,10 @@ function calendarGrid(start, end, byDay) {
     range(number, i => {
       const d = shift(date(start), i), s = iso(d), items = byDay.get(s) || [];
       const many = unit === "week" ? 8 : 2;
-      const holiday = holidayName(s);
-      const str = [pretty(d), holiday, items.length + "건"].filter(Boolean).join(" · ");
+      const off = dayOff(s);
+      const str = [pretty(d), off.label, items.length + "건"].filter(Boolean).join(" · ");
       return h("button", { type: "button", class: "cal-cell", disabled: !cleanDay(s),
-        "data-holiday": holiday || null, title: holiday || null,
+        "data-holiday": off.label || null, title: off.label || null,
         "data-outside": unit === "month" && s.slice(0, 7) !== selected.slice(0, 7),
         "data-key": "cal-date-" + s, "aria-label": str, "aria-pressed": String(s === selected),
         "aria-current": s === today() ? "date" : null, onclick: () => choose(s),
@@ -205,7 +205,7 @@ function calendarGrid(start, end, byDay) {
           }
         } },
         h("span", { class: "cal-date" }, String(d.getDate())),
-        holiday && h("span", { class: "cal-holiday" }, holiday),
+        off.holiday && h("span", { class: "cal-holiday" }, off.holiday),
         items.length > 0 && h("span", { class: "cal-count" }, String(items.length)),
         items.slice(0, many).map(item => badge(item, s)),
         items.length > many && h("span", { class: "cal-more" }, "+" + (items.length - many) + "건"));
@@ -219,11 +219,11 @@ function yearGrid(byDay, entries) {
     const label = (m + 1) + "월";
     const holidays = [];
     const dates = range(end.getDate(), i => {
-      const s = iso(shift(d, i)), n = byDay.get(s)?.length || 0, holiday = holidayName(s);
-      const caption = holiday && `${i + 1}일 ${holiday}`;
-      if (caption) holidays.push(caption);
+      const s = iso(shift(d, i)), n = byDay.get(s)?.length || 0, off = dayOff(s);
+      const caption = off.label && `${i + 1}일 ${off.label}`;
+      if (off.holiday) holidays.push(caption);
       return h("span", { "data-level": n > 4 ? "3" : n > 1 ? "2" : n ? "1" : null, "aria-current": s === today() ? "date" : null,
-        "data-holiday": holiday || null, title: caption || null }, String(i + 1));
+        "data-holiday": off.label || null, title: caption || null }, String(i + 1));
     });
     return h("button", { class: "cal-month", type: "button", "aria-label": [label + " 보기", count + "건", ...holidays].join(", "),
       "data-key": "cal-month-" + (m + 1), onclick: () => choose(iso(d), "month") },
@@ -252,7 +252,7 @@ function openItem(item) {
   else if (item.path) app.go("wiki", item.project, { rest: item.path.split("/") });
 }
 function agenda(all) {
-  const holiday = holidayName(selected);
+  const off = dayOff(selected);
   const counts = new Map();
   for (const e of all) {
     const kind = filter(e.kind);
@@ -268,7 +268,7 @@ function agenda(all) {
   return h("section", { class: "cal-agenda" },
     h("div", { class: "cal-caption" }, h("h3", null, pretty(date(selected))), h("span", null, items.length + "건"),
       unit !== "day" && action("하루 보기", () => choose(selected, "day"), null, "small quiet")),
-    holiday && h("p", { class: "cal-holiday-note" }, h("span", null, "공휴일"), h("strong", null, holiday)),
+    off.label && h("p", { class: "cal-holiday-note" }, off.holiday && h("span", null, "공휴일"), h("strong", null, off.label)),
     chips,
     items.length === 0 && !pending && !problems.length && h("div", { class: "cal-empty" },
       h("p", null, search || visible.size < Object.keys(filters).length ? "조건에 맞는 항목이 없습니다." : "이날은 일정과 활동이 없습니다."),

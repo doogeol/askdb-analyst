@@ -28,3 +28,19 @@ def test_public_holidays(tmp_path):
     run = subprocess.run(["node", "--input-type=module", "-e", code, json.dumps(list(expected))],
                          cwd=tmp_path, capture_output=True, encoding="utf-8", check=True)
     assert json.loads(run.stdout) == list(expected.values())
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_weekends_work_outside_the_holiday_table_and_keep_public_names(tmp_path):
+    mod = tmp_path / "holidays.mjs"
+    shutil.copyfile(Path(__file__).parents[1] / "askdb/static/holidays.js", mod)
+    code = """import { dayOff } from './holidays.mjs';
+    const dates = ['1999-12-25', '2051-01-08', '2051-01-09', '2026-06-06', '2027-02-07'];
+    console.log(JSON.stringify(dates.map(dayOff)));"""
+    run = subprocess.run(["node", "--input-type=module", "-e", code], cwd=tmp_path,
+                         capture_output=True, encoding="utf-8", check=True)
+    assert json.loads(run.stdout) == [
+        {"holiday": "", "label": "주말 휴일"}, {"holiday": "", "label": "주말 휴일"},
+        {"holiday": "", "label": ""}, {"holiday": "현충일", "label": "현충일"},
+        {"holiday": "설날", "label": "설날"},
+    ]

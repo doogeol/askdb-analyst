@@ -114,3 +114,9 @@ export function holidayName(iso) {
   if (!years.has(year)) years.set(year, calendar(Number(year)));
   return years.get(year).get(iso) || "";
 }
+
+// Weekends apply to every calendar year. Only named holidays belong in a month's list.
+export function dayOff(iso) {
+  const holiday = holidayName(iso);
+  return { holiday, label: holiday || ([0, 6].includes(weekday(iso)) ? "주말 휴일" : "") };
+}

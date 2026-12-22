@@ -36,7 +36,7 @@
 .cal-more,.cal-count{color:var(--ink3)}
 .cal-date{display:grid;place-items:center;border-radius:50%;width:26px;height:26px;font-weight:600}
 .cal-cell[data-holiday]:not([aria-pressed=true]):not(:hover){background:color-mix(in srgb,var(--crit-soft) 42%,var(--bg))}
-.cal-cell:nth-child(7n) .cal-date,.cal-dow:nth-child(7n),.cal-cell[data-holiday] .cal-date{color:var(--crit)}
+.cal-dow:nth-child(n+6),.cal-cell[data-holiday] .cal-date{color:var(--crit)}
 .cal-holiday,.cal-year-holidays{color:var(--crit);font:var(--f-cap);max-width:100%;overflow-wrap:anywhere}
 .cal-holiday{padding-inline:4px}
 .cal-year-holidays{font-weight:var(--w-med)}
@@ -71,7 +71,8 @@
 .cal-month-head span{font:var(--f-meta);color:var(--ink3)}
 .cal-mini{width:100%;font-size:12px;font-variant-numeric:tabular-nums;text-align:center}
 .cal-mini span{line-height:24px;border-radius:5px}
-.cal-mini span:nth-child(-n+7){color:var(--ink3)}
+.cal-mini span:nth-child(-n+5){color:var(--ink3)}
+.cal-mini span:nth-child(6),.cal-mini span:nth-child(7){color:var(--crit)}
 .cal-mini [data-level="1"]{background:var(--accent-soft);color:var(--accent-ink)}
 .cal-mini [data-level="2"]{background:var(--accent-edge);color:var(--ink)}
 .cal-mini [data-level="3"]{background:var(--accent-fill);color:var(--on-accent)}

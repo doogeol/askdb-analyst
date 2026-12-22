@@ -166,7 +166,7 @@ div.sc-view ul.sc-list>li{margin-left:0;padding-left:0;margin-top:0}
 .ss-calendar-grid>b{font:var(--f-meta);background:var(--bg-subtle);text-align:center}
 .ss-cell{min-height:80px;display:flex;flex-direction:column;gap:var(--sp-1);font:var(--f-meta);overflow-wrap:anywhere}
 .ss-cell[data-holiday]{background:color-mix(in srgb,var(--crit-soft) 42%,var(--bg-raised))}
-.ss-cell[data-holiday] time,.ss-holiday{color:var(--crit);font-weight:700}
+.ss-calendar-grid>b:nth-child(n+6),.ss-cell[data-holiday] time,.ss-holiday{color:var(--crit);font-weight:700}
 .ss-holiday{font:var(--f-cap)}
 .ss-cell[aria-current=date]{background:var(--accent-soft);box-shadow:inset 0 0 0 2px var(--accent-ink)}
 .ss-cell .sc-link{display:block;white-space:normal;overflow-wrap:anywhere;text-align:start;color:var(--accent-ink)}

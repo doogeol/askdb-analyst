@@ -2,7 +2,7 @@
 // (GET /wiki/schedule, askdb/web_wiki_schedule.py); the filters run here on that one reply. `today` is given by the caller.
 import { h, btn, openDialog, num } from "./ui.js";
 import * as S from "./schedule.js";
-import { holidayName } from "./holidays.js";
+import { dayOff } from "./holidays.js";
 import { scheduleNode, dayLabel, cut } from "./scheduleview.js";
 
 const ALL = "";
@@ -107,12 +107,14 @@ export async function openSchedule(app, { open, today }) {
     const cells = [];
     for (let day = monday(begin); day <= monday(end) + 6; day++) {
       const date = S.dayOf(day), outside = day < begin || day > end;
-      const holiday = outside ? "" : holidayName(date);
+      const off = outside ? null : dayOff(date);
       const hits = outside ? [] : rows.filter((r) => (r.start || r.end) <= date && r.end >= date);
       const entry = (r) => h("button", { type: "button", class: `sc-link${r.overdue ? " late" : ""}`, title: r.title,
         onclick: () => jump(r) }, cut(r.title, 42));
-      cells.push(h("div", { class: "ss-cell", "data-holiday": holiday || null, "aria-current": date === today ? "date" : null },
-        !outside && [h("time", { datetime: date }, date.slice(8)), holiday && h("span", { class: "ss-holiday" }, holiday),
+      cells.push(h("div", { class: "ss-cell", "data-holiday": off?.label || null, "aria-current": date === today ? "date" : null },
+        !outside && [h("time", { datetime: date, title: off.label || null,
+          "aria-label": off.label ? `${date} · ${off.label}` : null }, date.slice(8)),
+          off.holiday && h("span", { class: "ss-holiday" }, off.holiday),
           hits.slice(0, 3).map(entry),
           hits.length > 3 && h("details", null, h("summary", null, `${num(hits.length - 3)}개 더`), hits.slice(3).map(entry))]));
     }

@@ -91,6 +91,50 @@ def test_korean_holidays_are_date_labels_not_project_records(tmp_path):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.cal-cell')].every(c => c.scrollWidth <= c.clientWidth + 1)")
 
 
+def test_weekends_are_days_off_across_calendar_views(tmp_path):
+    project = Project(tmp_path / "ws/p")
+    project.init()
+    with opened(project, "calendar") as page:
+        def click(key):
+            page.evaluate(f"document.querySelector('[data-key={key}]').click()")
+            page.wait("document.querySelector('.cal-status')?.innerText.includes('기간 내')")
+
+        page.wait("document.querySelector('.cal-status')?.innerText.includes('기간 내')")
+        page.evaluate("""(() => {
+            const field = document.querySelector('.cal-tools [type=date]');
+            field.value = '2026-12-26';
+            field.dispatchEvent(new Event('change'));
+        })()""")
+        page.wait("document.querySelector('.cal-status')?.innerText.includes('기간 내')")
+        for view in ("month", "week"):
+            click("cal-" + view)
+            for day in (26, 27):
+                cell = f"document.querySelector('[data-key=cal-date-2026-12-{day}]')"
+                assert "휴일" in page.evaluate(cell + ".getAttribute('aria-label')")
+                assert page.evaluate(cell + ".hasAttribute('data-holiday')")
+                assert not page.evaluate(cell + ".querySelector('.cal-holiday')")
+            assert not page.evaluate("document.querySelector('[data-key=cal-date-2026-12-24][data-holiday]')")
+            assert page.evaluate("""(() => {
+                const colors = [...document.querySelectorAll('.cal-dow')].map(c => getComputedStyle(c).color);
+                return colors[5] === colors[6] && colors[5] !== colors[4];
+            })()""")
+            assert "주말 휴일" in page.evaluate("document.querySelector('.cal-holiday-note').innerText")
+            assert page.evaluate("document.querySelector('.cal-caption span').textContent") == "0건"
+        click("cal-date-2026-12-27")
+        click("cal-day")
+        assert "주말 휴일" in page.evaluate("document.querySelector('.cal-holiday-note').innerText")
+        click("cal-year")
+        december = "document.querySelector('[data-key=cal-month-12]')"
+        assert page.evaluate(f"[...{december}.querySelectorAll('.cal-mini [data-holiday]')].map(d=>d.textContent)") == [
+            "5", "6", "12", "13", "19", "20", "25", "26", "27"]
+        assert page.evaluate(december + ".querySelector('.cal-year-holidays').textContent") == "25일 성탄절"
+        assert page.evaluate(f"""(() => {{
+            const header = {december}.querySelector('.cal-mini').children;
+            const color = i => getComputedStyle(header[i]).color;
+            return color(4) !== color(5) && color(5) === color(6);
+        }})()""")
+
+
 def test_wiki_schedule_shows_holidays_alongside_the_original_item(tmp_path):
     project = Project(tmp_path / "ws/p")
     project.init()
@@ -112,3 +156,7 @@ def test_wiki_schedule_shows_holidays_alongside_the_original_item(tmp_path):
             cell = "document.querySelector('.ss-cell .sc-link').closest('.ss-cell')"
             assert page.evaluate(cell + ".querySelector('.ss-holiday')?.textContent") == "성탄절"
             assert page.evaluate(cell + ".querySelector('.sc-link').textContent") == "인수인계"
+            for day in (26, 27):
+                weekend = f"""document.querySelector('.ss-cell time[datetime="2026-12-{day}"]').closest('.ss-cell')"""
+                assert "휴일" in page.evaluate(weekend + ".dataset.holiday || ''")
+                assert not page.evaluate(weekend + ".querySelector('.ss-holiday')")
