@@ -261,12 +261,99 @@ function keeps(markdown, plain) {
   return true;
 }
 
+// The tab-separated copy has empty cells but no indication of which ones were merged.
+// Trust the HTML geometry only for a single matching table. Never insert clipboard markup.
+export function mergedGrid(html, plain, { allowSimple = false } = {}) {
+  const source = String(html || "");
+  if (!source || source.length > MAX_HTML || (!allowSimple && !/\b(?:row|col)span\s*=/i.test(source))
+      || String(plain || "").length > 60000 || (source.match(/<table[\s>]/gi) || []).length !== 1) return null;
+  try {
+    const root = parse(source), table = find(root, (n) => n.tag === "table");
+    if (!table) return null;
+    const records = [];
+    const walk = (node) => {
+      for (const kid of node.kids) {
+        if (typeof kid === "string") continue;
+        if (kid.tag === "tr") records.push(kid.kids.filter((v) => v.tag === "td" || v.tag === "th"));
+        else walk(kid);
+      }
+    };
+    walk(table);
+    if (!records.length || records.length > 2000) return null;
+    const rows = records.map(() => []), spans = [], words = [];
+    let width = 0, size = 0;
+    for (const [r, cells] of records.entries()) {
+      let c = 0;
+      for (const cell of cells) {
+        while (rows[r][c] !== undefined) c++;
+        const h = Number(cell.attrs.rowspan ?? 1), w = Number(cell.attrs.colspan ?? 1);
+        if (!Number.isInteger(h) || !Number.isInteger(w) || h < 1 || w < 1 || r + h > rows.length
+            || c + w > 256 || (c + w) * rows.length > 60000) return null;
+        const value = flat(cell).trim().replace(/\s*\n\s*/g, " ");
+        words.push(value);
+        size += value.length;
+        if (size > 60000) return null;
+        if (h > 1 || w > 1) spans.push({ r, c, h, w, value });
+        for (let i = r; i < r + h; i++) for (let j = c; j < c + w; j++) {
+          if (rows[i][j] !== undefined) return null;
+          rows[i][j] = i === r && j === c ? value : "";
+        }
+        c += w;
+        width = Math.max(width, c);
+      }
+    }
+    if ((!allowSimple && !spans.length) || !width) return null;
+    const compact = (s) => s.replace(/\s/g, "");
+    const unquoted = String(plain || "").replace(/(^|[\t\r\n])"((?:[^"]|"")*)"(?=[\t\r\n]|$)/g,
+      (_, sep, s) => sep + s.replaceAll('""', '"'));
+    if (plain && compact(words.join("")) !== compact(unquoted)) return null;
+    // HTML-only copies must not swallow text outside the table, or turn one cell into a table.
+    if (allowSimple && (rows.length * width < 2 || !words.some(Boolean)
+        || (!plain && compact(flat(root)) !== compact(words.join(""))))) return null;
+    for (const row of rows) for (let i = 0; i < width; i++) row[i] ??= "";
+    if (!spans.length) return rows;
+    const label = (s) => s.length <= 512 && /\p{L}/u.test(s) && !/^[-+.,\d\s%₩$€()]+(?:원|개|명|건)?$/u.test(s);
+    const headings = (row) => row.every((s) => !s || label(s));
+    const textual = rows.slice(0, 8).map(headings);
+    let depth = 1;
+    for (const { r, c, h, w, value } of spans) {
+      if (r >= depth || !value || value.length > 512) continue;
+      if (r + h <= 8 && textual.slice(depth, r + h).every(Boolean)) depth = Math.max(depth, r + h);
+      const below = rows[r + h];
+      if (w > 1 && below && r + h < 8 && textual[r + h] && below.slice(c, c + w).filter(label).length >= 2) {
+        depth = Math.max(depth, r + h + 1);
+      }
+      size += value.length * (w - 1);
+      if (size > 120000) return null;
+      for (let j = c + 1; j < c + w; j++) rows[r][j] = value;
+    }
+    const occupied = rows.map((row) => row.some(Boolean));
+    for (const { r, c, h, w, value } of spans) {
+      if (r < depth || w !== 1 || !label(value)) continue;
+      size += value.length * (h - 1);
+      if (size > 120000) return null;
+      for (let i = r + 1; i < r + h; i++) if (occupied[i]) rows[i][c] = value;
+    }
+    const head = rows[0].map((_, c) => rows.slice(0, depth).map((row) => row[c]).filter(Boolean)
+      .filter((s, i, all) => !i || s !== all[i - 1]).join(" / "));
+    return [head, ...rows.slice(depth)];
+  } catch { return null; }
+}
+
 // What to paste instead of `plain`, or null: the HTML has no structure markdown could keep, is an editor's or a
 // spreadsheet's own, or its markdown would lose words of the plain text.
 export function htmlToMarkdown(html, plain) {
   const source = String(html || "");
   if (!source || source.length > MAX_HTML) return null;
   if (!/<(?:h[1-6]|li|strong|em|blockquote|pre|table)[\s>]|<a\s[^>]*href|<[bi][\s>]|mso-list|<span\s[^>]*class=["']?[^"'>]*\bkw-[knwdt]\b/i.test(source)) return null;
+  if (/\b(?:row|col)span\s*=/i.test(source) && /<table[\s>]/i.test(source)) {
+    const rows = mergedGrid(source, plain);
+    if (rows) {
+      const line = (row) => '| ' + row.map((s) => escapeText(s).replace(/\|/g, "\\|")).join(" | ") + " |";
+      return [line(rows[0]), line(rows[0].map(() => "---")), ...rows.slice(1).map(line)].join("\n");
+    }
+    if ((source.match(/<table[\s>]/gi) || []).length === 1) return null;
+  }
   if (/urn:schemas-microsoft-com:office:excel|google-sheets-html-origin|data-sheets-|vscode/i.test(source)) return null;
   let markdown;
   try {

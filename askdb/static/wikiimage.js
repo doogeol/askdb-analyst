@@ -1,7 +1,7 @@
-// Pictures on a wiki page (design wiki image edit §1, §2): finding a drawn picture in the text, the selected
+// Pictures on a wiki page (design wiki image edit `1, `2): finding a drawn picture in the text, the selected
 // picture's frame, width handle and card. Size, alternative text and removal change the page's text only; the file is
 // touched by the picture editor alone (wikipaint.js). Every change goes through the editor's history.
-import { h, btn, toast } from "./ui.js";
+import { h, btn, toast, openDialog } from "./ui.js";
 import { assetName, MIN_WIDTH, MAX_WIDTH } from "./wikiview.js";
 import { offsetOfLine, lineEnd } from "./wikiedit.js";
 import * as tables from "./wikitable.js";
@@ -12,6 +12,35 @@ const PICTURES = "img.wk-img, span.md-img, .wk-html";
 const NOT_HERE = "이 그림은 여기서 고칠 수 없습니다. 마크다운에서 고치세요.";
 const NO_ALT = "대체 글이 없으면 화면 낭독기가 그림을 설명하지 못합니다.";
 const PRESETS = [["작게", 240], ["보통", 480], ["크게", 720]];
+
+const EDGES = { e: "오른쪽", w: "왼쪽", n: "위", s: "아래", nw: "왼쪽 위", ne: "오른쪽 위", sw: "왼쪽 아래", se: "오른쪽 아래" };
+
+// The note stores one width. Project a corner movement on the diagonal to preserve the aspect ratio.
+export function dragWidth(edge, w, height, dx, dy) {
+  const x = edge.includes("e") ? 1 : edge.includes("w") ? -1 : 0;
+  const y = edge.includes("s") ? 1 : edge.includes("n") ? -1 : 0;
+  const slope = y * height / Math.max(w, 1);
+  const delta = (x * dx + slope * dy) / (x * x + slope * slope || 1);
+  return Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(w + delta)));
+}
+
+// Only the local asset already resolved by the wiki renderer can be opened here.
+export function originalPicture(node) {
+  if (!node?.matches("img.wk-img") || !node.naturalWidth) return;
+  const copy = node.cloneNode(false);
+  copy.removeAttribute("width");
+  copy.removeAttribute("height");
+  copy.removeAttribute("tabindex");
+  copy.removeAttribute("role");
+  copy.className = "wk-fullpic";
+  copy.loading = "eager";
+  const toggle = btn("창에 맞추기", () => {
+    const fit = copy.classList.toggle("fit");
+    toggle.textContent = fit ? "원본 크기" : "창에 맞추기";
+  }, { attrs: { "data-key": "wk-img-fit" } });
+  const box = openDialog({ title: `원본 보기 · ${node.naturalWidth} × ${node.naturalHeight} px`, wide: true,
+    cls: "wk-original", body: [copy], footer: [toggle, btn("닫기", () => box.close(), { kind: "primary" })] });
+}
 
 // --- the text --------------------------------------------------------------------------------------------
 
@@ -157,6 +186,7 @@ export function createImages(host) {
     const was = sel;
     if (!was) return;
     flushKeys();
+    if (drag) endDrag(false);
     if (!drop) flushFields();
     sel = null;
     drag = null;
@@ -171,9 +201,10 @@ export function createImages(host) {
   // --- the card ------------------------------------------------------------------------------------------
 
   function cardOf(found, natural) {
+    const dimensions = h("span", { class: "wk-imgdims" });
     const widths = PRESETS.map(([word, px]) => btn(word, () => edit({ width: px }), { kind: "small",
-      attrs: { "data-key": `wk-img-w${px}`, "data-width": px, disabled: natural && px > natural ? true : null } }));
-    widths.push(btn("원래 크기", () => edit({ width: null }), { kind: "small", attrs: { "data-key": "wk-img-w0" } }));
+      attrs: { "data-key": `wk-img-w${px}`, "data-width": px, "aria-pressed": String(found.width === px) } }));
+    widths.push(btn("원본 크기", () => edit({ width: null }), { kind: "small", attrs: { "data-key": "wk-img-w0" } }));
     const number = h("input", { class: "input wk-imgnum", type: "number", min: MIN_WIDTH, max: MAX_WIDTH, step: "1",
       "aria-label": "너비 px", "data-key": "wk-img-num" });
     const setNumber = () => {
@@ -196,18 +227,21 @@ export function createImages(host) {
     alt.value = found.alt;
     bare.hidden = !!found.alt;
     const card = h("div", { class: "wk-imgcard", role: "dialog", "aria-label": "그림" },
+      !!natural && h("div", { class: "wk-imgrow" }, dimensions, h("span", { class: "grow" }),
+        btn("원본 보기", () => originalPicture(sel?.node), { kind: "quiet small", attrs: { "data-key": "wk-img-original" } })),
       h("div", { class: "wk-imgrow" }, h("span", { class: "wk-imgword" }, "너비"), widths,
         h("label", { class: "wk-imgpx" }, number, "px")),
       h("label", { class: "wk-imgfield" }, h("span", { class: "wk-imgword" }, "대체 글"), alt),
       bare,
       h("div", { class: "wk-imgrow" },
         btn("그림 고치기", () => editPicture(), { kind: "small primary", glyph: "edit", attrs: { "data-key": "wk-img-edit" } }),
+        btn("자르기", () => editPicture(true), { kind: "small", attrs: { "data-key": "wk-img-crop" } }),
         btn("지우기", () => remove(), { kind: "small", glyph: "trash", attrs: { "data-key": "wk-img-remove" } }),
         h("span", { class: "grow" }),
         btn("닫기", () => close(true), { kind: "quiet small", attrs: { "data-key": "wk-img-close" } })));
     card.addEventListener("click", (e) => e.stopPropagation());
     card.addEventListener("keydown", keys);
-    return Object.assign(card, { number, alt, bare });
+    return Object.assign(card, { number, alt, bare, dimensions });
   }
 
   // Keys on the card and the handle: Esc closes, and the page's own undo still answers.
@@ -231,6 +265,7 @@ export function createImages(host) {
     if (!found) { close(false, true); return; }
     Object.assign(sel, { from: found.from, src: found.src });
     if (document.activeElement !== sel.card.number) sel.card.number.value = found.width ?? "";
+    if (!drag && pendingKeys === null && sel.handle) aria(sel.node.offsetWidth);
     if (document.activeElement !== sel.card.alt) { sel.card.alt.value = found.alt; sel.card.bare.hidden = !!found.alt; }
     place();
   }
@@ -244,14 +279,14 @@ export function createImages(host) {
     toast("그림을 지웠습니다", { action: { label: "되돌리기", onclick: () => host.history(false) } });
   }
 
-  function editPicture() {
+  function editPicture(crop = false) {
     flushKeys();
     ed.core.later(() => {
       const found = current();
       if (!found) { close(); toast(NOT_HERE); return; }
       const before = text();
       openEditor({
-        base: host.base, name: found.name, rel: host.rel(), upload: host.upload,
+        crop, base: host.base, name: found.name, rel: host.rel(), upload: host.upload,
         uses: () => host.uses(found.name),
         eraseBlock: host.eraseBlock,
         same: scan(before, host.rel()).filter((item) => item.name === found.name).length,
@@ -289,9 +324,6 @@ export function createImages(host) {
 
   // --- the frame and the handle ------------------------------------------------------------------------
 
-  // The widest the picture can be: its own pixels, the limit of `|n`.
-  const widest = (img) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, img.naturalWidth || MAX_WIDTH));
-
   // Screen pixels per pixel of the page: the page zoom.
   const zoomOf = (img) => img.getBoundingClientRect().width / (img.offsetWidth || 1) || 1;
 
@@ -305,8 +337,8 @@ export function createImages(host) {
   }
 
   function aria(width) {
-    const now = Math.round(width);
-    sel.handle.setAttribute("aria-valuemax", String(widest(sel.node)));
+    const now = Math.max(MIN_WIDTH, Math.round(width));
+    if (!sel.handle) return;
     sel.handle.setAttribute("aria-valuenow", String(now));
     sel.handle.setAttribute("aria-valuetext", `${now}픽셀`);
   }
@@ -314,6 +346,7 @@ export function createImages(host) {
   function restore(width) {
     if (width === null) sel.node.removeAttribute("width"); else sel.node.setAttribute("width", width);
     sel.tag.hidden = true;
+    aria(sel.node.offsetWidth);
     place();
   }
 
@@ -324,7 +357,8 @@ export function createImages(host) {
     if (!keep || was.width === was.start) { restore(was.attr); return; }
     sel.tag.hidden = true;
     const width = exact ? was.width : Math.round(was.width / 10) * 10;
-    edit({ width: Math.max(MIN_WIDTH, Math.min(widest(sel.node), width)) });
+    if (Number(was.attr) === width || width === was.start) { restore(was.attr); return; }
+    edit({ width });
   }
 
   let pendingKeys = null;    // the width the arrow keys have reached, not yet written
@@ -335,36 +369,44 @@ export function createImages(host) {
     if (width !== null && sel) { sel.tag.hidden = true; edit({ width }); }
   }
 
-  function handleOf() {
-    const handle = h("button", { type: "button", class: "wk-imghandle", role: "slider", "aria-label": "그림 너비",
+  function handleOf(edge) {
+    const handle = h("button", { type: "button", class: "wk-imghandle", "data-edge": edge,
+      tabindex: edge === "e" ? "0" : "-1", role: "slider", "aria-label": "그림 너비",
       "aria-orientation": "horizontal", "aria-valuemin": String(MIN_WIDTH), "aria-valuemax": String(MAX_WIDTH), "aria-valuenow": "0",
-      "aria-valuetext": "0픽셀", "data-key": "wk-img-handle" });
+      "aria-valuetext": "0픽셀", "data-key": edge === "e" ? "wk-img-handle" : `wk-img-handle-${edge}` });
+    if (edge !== "e") {
+      handle.removeAttribute("role");
+      for (const key of ["orientation", "valuemin", "valuemax", "valuenow", "valuetext"]) handle.removeAttribute(`aria-${key}`);
+      handle.setAttribute("aria-label", `그림 크기 조절 · ${EDGES[edge]}`);
+    }
     handle.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || !sel?.node) return;
+      if (drag || e.button !== 0 || !sel?.node) return;
       e.preventDefault();
       flushKeys();
       handle.focus({ preventScroll: true });
       handle.setPointerCapture(e.pointerId);
       const width = sel.node.offsetWidth;
-      drag = { x: e.clientX, start: width, width, zoom: zoomOf(sel.node), attr: sel.node.getAttribute("width") };
+      drag = { pointer: e.pointerId, x: e.clientX, y: e.clientY, height: sel.node.offsetHeight, start: width, width, zoom: zoomOf(sel.node), attr: sel.node.getAttribute("width") };
     });
     handle.addEventListener("pointermove", (e) => {
-      if (!drag || !sel) return;
-      drag.width = Math.round(Math.max(MIN_WIDTH, Math.min(widest(sel.node), drag.start + (e.clientX - drag.x) / drag.zoom)));
+      if (!drag || drag.pointer !== e.pointerId || !sel) return;
+      drag.width = dragWidth(edge, drag.start, drag.height, (e.clientX - drag.x) / drag.zoom, (e.clientY - drag.y) / drag.zoom);
       preview(drag.width);
     });
-    handle.addEventListener("pointerup", (e) => endDrag(true, e.shiftKey));
-    handle.addEventListener("pointercancel", () => endDrag(false));
+    handle.addEventListener("pointerup", (e) => { if (drag?.pointer === e.pointerId) endDrag(true, e.shiftKey); });
+    for (const event of ["pointercancel", "lostpointercapture"]) {
+      handle.addEventListener(event, (e) => { if (drag?.pointer === e.pointerId) endDrag(false); });
+    }
     handle.addEventListener("click", (e) => e.stopPropagation());
     handle.addEventListener("keydown", (e) => {
       const step = e.shiftKey ? 100 : 20;
       const from = pendingKeys ?? sel.node.offsetWidth;
       const to = { ArrowLeft: from - step, ArrowDown: from - step, ArrowRight: from + step, ArrowUp: from + step,
-        Home: MIN_WIDTH, End: widest(sel.node) }[e.key];
+        Home: MIN_WIDTH, End: sel.node.naturalWidth || MAX_WIDTH }[e.key];
       if (to === undefined) { keys(e); return; }
       e.preventDefault();
       e.stopPropagation();
-      pendingKeys = Math.max(MIN_WIDTH, Math.min(widest(sel.node), to));
+      pendingKeys = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, to));
       preview(pendingKeys);
       clearTimeout(timer);
       timer = setTimeout(flushKeys, 400);
@@ -384,10 +426,19 @@ export function createImages(host) {
     for (const [name, value] of [["left", left], ["top", top], ["width", at.width], ["height", at.height]]) {
       frame.style.setProperty(name, `${value}px`);
     }
+    frame.classList.toggle("compact", at.width < 84 || at.height < 84);
+    if (card.dimensions) {
+      const label = `원본 ${node.naturalWidth} × ${node.naturalHeight} · 화면 ${node.offsetWidth} px`;
+      if (card.dimensions.textContent !== label) card.dimensions.textContent = label;
+      card.number.placeholder = String(node.naturalWidth || "");
+      for (const button of card.querySelectorAll("[data-width]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.width === node.getAttribute("width")));
+      }
+    }
     if (sheet()) return;   // a phone: the card is a sheet at the bottom (wikiedit.css)
     const wide = card.offsetWidth;
     card.style.setProperty("left", `${Math.max(8, Math.min(left, root.clientWidth - wide - 8))}px`);
-    card.style.setProperty("top", `${top + at.height + 8}px`);
+    card.style.setProperty("top", `${top + at.height + 20}px`);
   }
 
   // --- selecting -----------------------------------------------------------------------------------------
@@ -403,10 +454,10 @@ export function createImages(host) {
       card.addEventListener("keydown", keys);
       sel = { root, node, card, name: "", src: "", from: -1, lost: true, frame: h("div", { class: "wk-imgsel" }) };
     } else {
-      const handle = handleOf(), tag = h("span", { class: "wk-imgtag", hidden: true });
+      const handles = Object.keys(EDGES).map(handleOf), handle = handles[0], tag = h("span", { class: "wk-imgtag", hidden: true });
       sel = { root, node, name: found.name, src: found.src, from: found.from, handle, tag,
         index: [...root.querySelectorAll(PICTURES)].indexOf(node),
-        card: cardOf(found, node.naturalWidth), frame: h("div", { class: "wk-imgsel" }, handle, tag) };
+        card: cardOf(found, node.naturalWidth), frame: h("div", { class: "wk-imgsel" }, handles, tag) };
     }
     root.append(sel.frame, sel.card);
     if (sel.handle) aria(node.offsetWidth);

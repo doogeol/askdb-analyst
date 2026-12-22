@@ -197,9 +197,9 @@ def _turn(draw, tally: _Tally, number: int, entry: dict, sql: bool, limit: int, 
     draw.app_data = htmlapp.data_of(entry) if data and has_rows else None
     if entry.get("text"):
         said = str(entry["text"])  # whole (0.9: was cut at 100,000); MAX_FILE refuses a file too big, in words
-        if layout := entry.get("report_layout"):
+        if entry.get("report_layout") or entry.get("writing_style"):
             from . import report_layout
-            said = report_layout.markdown(said, layout.get("enabled", True), "shared")
+            said = report_layout.entry_markdown(said, entry, "shared")
         masked = redact(said, keep_lines=True)[0]
         tally.masks += max(0, masked.count(MASK) - said.count(MASK))
         plain = keywords.strip(masked)

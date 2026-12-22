@@ -1,7 +1,8 @@
 // Tables for the wiki editor (design wiki editor 3.5, 3.6): a grid pasted from a spreadsheet becomes a markdown
 // table, `표` finds the table around the caret, and the grid dialog edits it as cells. Pure text in, text out:
 // cells are data and only ever reach the page as input values and text nodes.
-import { h, btn, openDialog } from "./ui.js";
+import { h, btn, openDialog, toast } from "./ui.js";
+import { mergedGrid } from "./wikimd.js";
 
 export const MAX_ROWS = 50, MAX_COLS = 12;
 const MAX_PASTE = 60000;       // characters read as a grid
@@ -338,7 +339,14 @@ export function openTableDialog({ rows: given, align: aligned, at: start = { r: 
   function onPaste(e, r, c) {
     const text = e.clipboardData?.getData("text/plain") ?? "";
     if (!text.includes("\t") && !text.includes("\n")) return;
-    const cells = parseGrid(text.endsWith("\n") ? text : `${text}\n`)
+    const merged = mergedGrid(e.clipboardData.getData("text/html"), text);
+    if (merged && (r + merged.length > MAX_ROWS || c + merged[0].length > MAX_COLS ||
+        merged.some((row) => row.some((value) => value.length > MAX_CELL)))) {
+      e.preventDefault();
+      toast("표 편집 범위를 넘습니다. 노트 본문에 붙여넣으세요.");
+      return;
+    }
+    const cells = merged || parseGrid(text.endsWith("\n") ? text : `${text}\n`)
       || text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n").map((line) => line.split("\t"));
     e.preventDefault();
     cells.forEach((line, dr) => line.forEach((value, dc) => {

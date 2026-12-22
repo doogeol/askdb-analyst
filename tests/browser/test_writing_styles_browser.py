@@ -37,8 +37,10 @@ def test_every_template_and_remembered_choice(tmp_path):
               el.value = {json.dumps(model["id"])};
               el.dispatchEvent(new Event('change'));
             }})()""")
-            preview = page.evaluate("document.querySelector('#dlg .help').textContent")
-            assert all(s in preview for s in model["sections"])
+            preview = page.evaluate("Array.from(document.querySelectorAll('#dlg .writing-outline li strong'), n => n.textContent)")
+            assert len(preview) == len(model["sections"])
+            assert all(label.endswith(s) for label, s in zip(preview, model["sections"]))
+            assert page.evaluate("document.querySelector('#dlg .writing-outline-head span').textContent") == "." + model["export"]
         page.evaluate("document.querySelector('#dlg select[name=writing]').value='paper'")
         page.evaluate("document.querySelector('#dlg select[name=writing]').dispatchEvent(new Event('change'))")
         click(page, "writing-apply")

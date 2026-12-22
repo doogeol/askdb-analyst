@@ -39,13 +39,18 @@ MAX_WIKI_NOTES = 5  # documents one answer may propose; each is limited only by 
 WIKI_CUT = ("답이 중간에 끊겼거나 형식이 깨져 문서 제안을 만들지 못했습니다. "
             "문서를 나눠서 다시 요청하세요.")
 
+PRESENTATION_RULE = """문서 양식이 지정되면 그 절 순서, 문단 구성과 분량을 따른다. 제목과 본문, 서로 다른 주제의 문단은 빈 줄로 구분한다.
+별도 양식 없이 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 첫 장은 짧은 "# 발표 제목"만 쓴다.
+장 사이는 "---" 한 줄로 나눈다. 각 본문 장은 결론이나 변화를 담은 "# 제목" 하나로 시작한다.
+한 장에 주장 하나, 한 줄 35자 안팎의 요점 1~3개만 쓴다. 수치와 단위, 비교 기준, 예외와 부정은 함께 남긴다.
+인사말, 장황한 배경과 제목·표의 반복을 뺀다."""
+
 FORMAT = """answer 는 Markdown 으로 쓴다. 제목(##), 목록, 표, **강조**, `코드`를 쓸 수 있고, 코드는 언어를 붙인 ``` 블록에 넣는다
 (sql, python, javascript, typescript, json, html, css, bash, java). 조회 결과 표는 answer 에 옮겨 적지 마라.
 프로그램이 report.sql 을 실행해 표와 차트를 붙인다.
 사용자가 화면·페이지·HTML 을 요청하면 완결된 HTML 을 ```html 블록 하나에 넣는다. 스크립트와 외부 자원(이미지 주소,
 폰트, CDN)은 동작하지 않으니 인라인 CSS 만 쓴다.
-사용자가 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 각 장은 "# 제목" 으로 시작하고 장 사이는
-"---" 한 줄로 나눈다. 본문은 짧은 목록 위주로 장당 6줄 이내로 쓴다. report 의 차트나 표를 넣을 장에는 {{chart}} 또는
+""" + PRESENTATION_RULE + """ report 의 차트나 표를 넣을 장에는 {{chart}} 또는
 {{table}} 만 한 줄로 적는다. 요청이 없으면 html·slides 블록을 만들지 마라."""
 
 DOCS_RULE = ("등록한 자료의 원문과 코드는 이미 `docs.chunks`에 들어 있다. `docs.search('검색어')`로 찾고 "
@@ -79,8 +84,7 @@ PLAIN_FORMAT = """모호한 질문은 되묻지 말고 문맥상 타당한 가�
 (sql, python, javascript, typescript, json, html, css, bash, java). 표가 필요하면 Markdown 표로 쓴다.
 사용자가 화면·페이지·HTML 을 요청하면 완결된 HTML 을 ```html 블록 하나에 넣는다. 스크립트와 외부 자원(이미지 주소,
 폰트, CDN)은 동작하지 않으니 인라인 CSS 만 쓴다.
-사용자가 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 각 장은 "# 제목" 으로 시작하고 장 사이는
-"---" 한 줄로 나눈다. 본문은 짧은 목록 위주로 장당 6줄 이내로 쓴다. 요청이 없으면 html·slides 블록을 만들지 마라."""
+""" + PRESENTATION_RULE + """ 요청이 없으면 html·slides 블록을 만들지 마라."""
 
 PLAIN_SYSTEM = """[일반 대화] 당신은 사용자의 질문에 한국어로 정확하고 친절하게 답하는 도우미입니다.
 이 대화에는 사용자가 등록한 자료(데이터·문서·코드)가 연결되어 있지 않고 도구도 없다. 자료를 조회했다고 말하거나 \
@@ -102,7 +106,7 @@ REPORT_TOOL = {
     "input_schema": {
         "type": "object",
         "properties": {
-            "answer": {"type": "string", "description": "사용자에게 보여 줄 한국어 답 (Markdown). 한 줄 요약이 아니라 충분히 설명한다: 결론을 먼저, 이어서 어떤 데이터·기준으로 계산했는지, 숫자와 표의 뜻, 눈에 띄는 점과 예외, 가정과 한계, 이어서 확인할 것. 문서·규격 질문은 배경, 순서, 조건, 이유를 단계별로 쓴다. 사용자가 짧게 요청할 때만 줄인다."},
+            "answer": {"type": "string", "description": "사용자에게 보여 줄 한국어 답 (Markdown). 한 줄 요약이 아니라 충분히 설명한다: 결론을 먼저, 이어서 어떤 데이터·기준으로 계산했는지, 숫자와 표의 뜻, 눈에 띄는 점과 예외, 가정과 한계, 이어서 확인할 것. 문서·규격 질문은 배경, 순서, 조건, 이유를 단계별로 쓴다. 문서 양식, 발표 자료나 짧은 답을 요청한 경우 해당 형식과 분량을 우선한다."},
             "sql": {"type": "string", "description": "표/차트의 근거가 되는 SELECT"},
             "assumptions": {"type": "array", "items": {"type": "string"}},
             "wiki_notes": {

@@ -162,7 +162,8 @@ def routes(ctx) -> list:
                      "research": store.id, "report_layout": report_layout.view(report, state.get("numbered", True))}
             if model := state.get("writing_style"):
                 entry.update(writing_styles.annotated(model, report))
-                entry["report_layout"] = report_layout.view(report, state.get("numbered", True))
+                displayed, _ = report_layout.restore_headings(report, model)
+                entry["report_layout"] = report_layout.view(displayed, state.get("numbered", True))
             try:
                 hub.store.append(cid, entry)
             except chats.ChatError:  # a deleted or full chat: the report stays in the research folder
@@ -473,8 +474,9 @@ def routes(ctx) -> list:
         fmt = request.query_params.get("format", "md")
         if fmt not in report_layout.MIME:
             raise ctx.ApiError(400, "지원하지 않는 보고서 형식입니다.")
-        numbered = store.state().get("numbered", True)
-        payload = await ctx.blocking(report_layout.export, text, numbered, fmt)
+        state = store.state()
+        payload = await ctx.blocking(report_layout.export, text, state.get("numbered", True), fmt,
+                                     state.get("writing_style"))
         return ctx.attachment(payload, report_layout.MIME[fmt], f"딥리서치-{store.id}.{fmt}")
 
     @ctx.api

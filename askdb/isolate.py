@@ -262,33 +262,30 @@ def parse(kind: str, path: Path, tmp: Path | None = None, step=None):
     raise ValueError(kind)
 
 
-def xlsx_sheets(path: Path, tmp: Path, step=None) -> list[tuple[str, list[str], str, int]]:
-    """(sheet title, columns, NDJSON file of its rows, how many) of every sheet with a header row."""
+def xlsx_sheets(path: Path, tmp: Path, step=None) -> list[tuple[str, list[str], str, int, int, bool, str]]:
+    """Title, columns, NDJSON path, count, last row, visibility and workbook digest per sheet."""
     import openpyxl
 
+    from . import xlsxmerge
     from .ingest import jsonable
 
     found = []
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     book = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         for number, sheet in enumerate(book.worksheets):
-            rows = sheet.iter_rows(values_only=True)
-            header = next(rows, None)
-            if not header:
+            columns, last, rows = xlsxmerge.read(sheet, xlsxmerge.ranges(book, sheet))
+            if not columns:
                 continue
-            columns: list[str] = []
-            for i, cell in enumerate(header):
-                name = str(cell).strip() if cell is not None else f"column_{i + 1}"
-                columns.append(name if name not in columns else f"{name}_{i + 1}")
             out, count = Path(tmp) / f"sheet-{os.getpid()}-{number}.ndjson", 0
             with out.open("w", encoding="utf-8", newline="\n") as handle:
-                for row_no, row in enumerate(rows, 1):
+                for row_no, (last, row) in enumerate(rows, 1):
                     if step and (row_no == 1 or row_no % 1000 == 0):
                         step(f"시트 {number + 1}/{len(book.worksheets)} · {row_no:,}행")
-                    if any(v is not None for v in row):
-                        handle.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False, default=jsonable) + "\n")
-                        count += 1
-            found.append((sheet.title, columns, str(out), count))
+                    handle.write(json.dumps(dict(zip(columns, row)), ensure_ascii=False, default=jsonable) + "\n")
+                    count += 1
+            found.append((sheet.title, columns, str(out), count, last, sheet.sheet_state == "visible", digest))
     finally:
         book.close()
     return found

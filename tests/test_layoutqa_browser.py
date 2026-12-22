@@ -7,7 +7,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import threading
 from pathlib import Path
 
@@ -24,9 +23,10 @@ needs_browser = pytest.mark.usefixtures("drivable_browser")
 def site(tmp_path_factory):
     folder = tmp_path_factory.mktemp("lqsite")
     (folder / "static").symlink_to(STATIC, target_is_directory=True)
-    (folder / "corpus").mkdir()
-    for name in ("tables", "boxes", "mixed"):
-        shutil.copy(HERE / f"layoutqa_{name}.md", folder / "corpus" / f"{name}.md")
+    # The corpus must load with the module graph. A fetch after page load races the headless
+    # browser's virtual clock, which can dump a blank page even before rendering starts.
+    corpus = {name: (HERE / f"layoutqa_{name}.md").read_text("utf-8") for name in ("tables", "boxes", "mixed")}
+    (folder / "corpus.js").write_text("export default " + json.dumps(corpus) + ";", encoding="utf-8")
     for name in ("layoutqa_harness.html", "layoutqa_harness.js"):
         shutil.copy(HERE / name, folder / name)
     class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -43,10 +43,12 @@ def site(tmp_path_factory):
     server.shutdown()
 
 
-def run(site, corpus, width, dark=False):
+def run(site, corpus, width, dark=False, spaced=False):
     base, folder = site
     url = f"{base}/layoutqa_harness.html?c={corpus}&w={width}{'&dark=1' if dark else ''}"
-    profile = folder / f"profile-{corpus}-{width}-{int(dark)}"
+    if spaced:
+        url += "&spaced=1"
+    profile = folder / f"profile-{corpus}-{width}-{int(dark)}-{int(spaced)}"
     done = subprocess.run([webrender.find().path, "--headless=new", "--disable-gpu", "--no-first-run",
                            f"--user-data-dir={profile}", "--disk-cache-size=1", "--virtual-time-budget=6000",
                            f"--window-size={width + 40},900", "--dump-dom", url],
@@ -70,18 +72,8 @@ def test_tables_and_text_pass_the_gate_at_every_width(site, corpus, width):
     assert len(seen["notes"]) >= len(seen["tables"])   # a quiet line for every table
 
 
-def _win_known(width):
-    """Known on the Windows runner only (Edge there, other faces): the gate reports one 'edge_through_node' at 720 and
-    1100 px that it does not report with the Chrome/Edge on a Mac or Linux. Not yet reproduced off that runner; the
-    release notes name it. Not strict: a runner that does not show it passes."""
-    if sys.platform == "win32" and width in (720, 1100):
-        return pytest.param(width, marks=pytest.mark.xfail(
-            strict=False, reason="Windows Edge: one edge_through_node in the box-drawing corpus (font widths differ)"))
-    return width
-
-
 @needs_browser
-@pytest.mark.parametrize("width", [_win_known(w) for w in WIDTHS])
+@pytest.mark.parametrize("width", WIDTHS)
 def test_box_drawings_stay_inside_their_stage_with_a_note(site, width):
     seen = run(site, "boxes", width)
     assert seen["res"] == []   # every route point and label inside the stage, none over a box, a hint when it scrolls
@@ -105,3 +97,12 @@ def test_a_narrow_wide_table_becomes_cards_with_a_way_back_and_dark_mode_passes_
     assert any("카드로 보기" in n or "표로 보기" in n for n in seen["notes"])
     dark = run(site, "tables", 360, dark=True)
     assert dark["res"] == []
+
+
+@needs_browser
+def test_wide_letters_and_rounded_connections_are_measured_on_the_actual_path(site):
+    seen = run(site, "boxes", 720, spaced=True)
+    assert seen["res"] == []
+    assert len(seen["figures"]) == 2
+    # A right-angle elbow goes around a box. A straight line and a curve through it must both fail.
+    assert seen["crossings"] == [False, True, True]

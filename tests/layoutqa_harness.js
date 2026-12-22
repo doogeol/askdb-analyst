@@ -1,5 +1,6 @@
 // The page the browser test loads (tests/test_layoutqa_browser.py): a markdown corpus drawn the way ask.js draws it, the
 // layout gate run on it, and what a reader would see measured. The result is JSON in <pre id="qa">.
+import corpus from "/corpus.js";
 import { h, codeBlock } from "/static/ui.js";
 import { renderText } from "/static/markdown.js";
 import { diagramNode } from "/static/wikidiagram.js";
@@ -28,13 +29,35 @@ const out = document.getElementById("out");
 document.body.style.margin = "8px";
 out.style.width = `${params.get("w") || 720}px`;
 if (params.get("dark")) document.documentElement.setAttribute("data-theme", "dark");
-const src = await (await fetch(`/corpus/${params.get("c")}.md`)).text();
+if (params.get("spaced")) {
+  const style = document.createElement("style");
+  style.textContent = ".bx-node,.bx-tag,.bx-label,.bx-layer-name{letter-spacing:1.5px!important}";
+  document.head.append(style);
+}
+const src = corpus[params.get("c")];
 out.append(...renderText(src, ctx));
 checkIn(out, { now: true });   // the page's own idle check has queued the same work; this one does not wait for it
 for (const figure of out.querySelectorAll("figure.bx")) figure.settle();
 await new Promise((resolve) => setTimeout(resolve, 400));
 
 const R = (e) => e.getBoundingClientRect();
+// The renderer rounds bends with Q. The bounding rectangles between only M/L points
+// count clear corners as collisions and miss curves that actually go through a box.
+// Walk the painted path every half pixel, in the same screen coordinates as the boxes.
+function crosses(line, boxes, screen = line.getScreenCTM()) {
+  const length = line.getTotalLength();
+  const steps = Math.max(1, Math.ceil(length * 2));
+  for (let i = 0; i <= steps; i += 1) {
+    const { x, y } = line.getPointAtLength(length * i / steps).matrixTransform(screen);
+    if (boxes.some(b => x > b.left + 3 && x < b.right - 3 && y > b.top + 3 && y < b.bottom - 3)) return true;
+  }
+  return false;
+}
+const crossings = params.get("spaced") ? ["M0 0L0 10Q0 20 10 20L80 20", "M0 12L80 12", "M0 0Q40 24 80 0"].map(d => {
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  line.setAttribute("d", d);
+  return crosses(line, [{left: 20, top: 6, right: 60, bottom: 18}], document.createElementNS(line.namespaceURI, "svg").createSVGMatrix());
+}) : [];
 const res = [];
 for (const wrap of out.querySelectorAll(".tablewrap")) {
   if (wrap.scrollWidth > wrap.clientWidth + 1 && !wrap.classList.contains("lq-scroll")) res.push(["scroll_without_hint"]);
@@ -45,6 +68,9 @@ for (const wrap of out.querySelectorAll(".tablewrap")) {
     if (cell.scrollWidth > cell.clientWidth + 1) res.push(["cell_overflow", cell.textContent.slice(0, 20)]);
     for (const code of cell.querySelectorAll("code")) {
       const pieces = code.getClientRects().length;
+      if (code.querySelector("wbr") && [...code.childNodes].some(n => n.nodeType === 3 && n.length < 12)) {
+        res.push(["code_short_fragment", code.textContent.slice(0, 20)]);
+      }
       if (pieces > 1 && code.textContent.length / pieces < 12) res.push(["code_piece_short", code.textContent.slice(0, 20)]);
     }
   }
@@ -92,17 +118,12 @@ for (const figure of out.querySelectorAll("figure.bx")) {
     if (boxes.some((b) => q.left < b.right && q.right > b.left && q.top < b.bottom && q.bottom > b.top)) res.push(["tag_on_node", tag.textContent]);
   }
   for (const line of lines.querySelectorAll(".bx-line")) {
-    const pts = [...line.getAttribute("d").matchAll(/[ML]([\d.-]+) ([\d.-]+)/g)].map((m) => [+m[1] + at.left, +m[2] + at.top]);
-    for (let k = 1; k < pts.length; k += 1) {
-      const [p, q] = [pts[k - 1], pts[k]];
-      const x0 = Math.min(p[0], q[0]), x1 = Math.max(p[0], q[0]), y0 = Math.min(p[1], q[1]), y1 = Math.max(p[1], q[1]);
-      if (boxes.filter((b) => x0 < b.right - 3 && x1 > b.left + 3 && y0 < b.bottom - 3 && y1 > b.top + 3).length) { res.push(["edge_through_node"]); break; }
-    }
+    if (crosses(line, boxes)) res.push(["edge_through_node"]);
   }
 }
 const tables = [...out.querySelectorAll(".tablecard")].map((c) => c.qa || null);
 const figures = [...out.querySelectorAll("figure.bx")].map((c) => c.qa || null);
 const pre = document.createElement("pre");
 pre.id = "qa";
-pre.textContent = JSON.stringify({ res, tables, figures, notes: [...out.querySelectorAll(".lq-note")].map((n) => n.textContent.replace(/\s+/g, " ").trim()) });
+pre.textContent = JSON.stringify({ res, tables, figures, crossings, notes: [...out.querySelectorAll(".lq-note")].map((n) => n.textContent.replace(/\s+/g, " ").trim()) });
 document.body.append(pre);

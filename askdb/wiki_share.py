@@ -30,7 +30,7 @@ from .ingest import redact
 MAX_PICTURES, LARGE_FILE = 30_000_000, 10_000_000  # pictures put into one file as data; a file said to be large
 # The whole file: a note may be as long as the safety ceiling, and its text grows when written as HTML.
 MAX_FILE = 3 * wiki_limits.CEILING + MAX_PICTURES
-MIN_WIDTH, MAX_WIDTH = 40, 1200  # as the screen draws `![alt|300]` (wikiview.js)
+MIN_WIDTH, MAX_WIDTH = 40, 12_000  # as the screen draws `![alt|300]` (wikiview.js)
 
 CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 DOC_LINE = "첨부 HTML 문서는 공유 파일에 들어 있지 않습니다."

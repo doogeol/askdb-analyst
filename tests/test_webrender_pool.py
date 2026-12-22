@@ -40,28 +40,28 @@ def pool(monkeypatch, scratch):
     monkeypatch.setattr(webrender, "IDLE", 30.0)  # test_webrender's `scratch` keeps no warm browser; these do
     monkeypatch.setattr(webrender, "_free_mb", lambda: None)  # memory is not what these tests look at
     yield
+    pids = mains(scratch)
     webrender.close_idle()
     deadline = time.monotonic() + 5
     while running(scratch) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert running(scratch) == [] and leftovers(scratch) == []
+    assert not any(webrender._alive(int(pid)) for pid in pids)
 
 
 def mains(folder):
     """The browser processes themselves (not their renderer, GPU and utility helpers)."""
-    if os.name == "nt":
-        # PowerShell startup can outlast the 0.5 s idle limit. Check the OS process for each
-        # profile while sampling, then use the full process census at teardown.
-        found = []
-        for owner in folder.glob(webrender.PREFIX + "*/askdb-owner"):
-            try:
-                pid = int(owner.read_text("ascii").split()[1])
-            except (OSError, ValueError, IndexError):  # launched or reaped during this sample
-                continue
-            if webrender._alive(pid):
-                found.append(str(pid))
-        return sorted(found)
-    return [line for line in running(folder) if " --type=" not in line]
+    # A process title may hide the original flags, and starting a shell can outlast a short
+    # idle deadline. Check live OS PIDs recorded at launch. Teardown also checks all children.
+    found = []
+    for owner in folder.glob(webrender.PREFIX + "*/askdb-owner"):
+        try:
+            parent, pid = map(int, owner.read_text("ascii").split())
+        except (OSError, ValueError):  # launched or reaped during this sample
+            continue
+        if parent == os.getpid() and pid > 0 and webrender._alive(pid):
+            found.append(str(pid))
+    return sorted(found)
 
 
 def draw(site_, path="/docs/", **more):

@@ -1340,9 +1340,10 @@ def _entry_parts(entry: dict, with_sql: bool = True) -> list[str]:
     parts += ["### 답"]
     if entry.get("text"):
         text = md.unmarked(relpics.plain_markers(entry["text"], entry.get("related")))  # a copy: no keyword markers
-        if layout := entry.get("report_layout"):
+        if entry.get("report_layout") or entry.get("writing_style"):
             from . import report_layout
-            text = report_layout.markdown(text, layout.get("enabled", True), prefix="turn" + re.sub(r"[^a-zA-Z0-9_-]", "", str(entry.get("id") or "")) + "-")
+            prefix = "turn" + re.sub(r"[^a-zA-Z0-9_-]", "", str(entry.get("id") or "")) + "-"
+            text = report_layout.entry_markdown(text, entry, prefix=prefix)
         parts.append(text)
     parts += relpics.markdown(entry)  # 관련 그림 · 표: names and places, no picture data
     if entry.get("assumptions"):

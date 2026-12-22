@@ -116,7 +116,7 @@ def run(project: Project, args) -> int:
         target = Path(args.out).expanduser()
         fmt = target.suffix.lstrip(".").lower()
         target.write_bytes(report_layout.export(path.read_text(encoding="utf8"), state.get("numbered", True),
-                                               fmt if fmt in report_layout.MIME else "md"))
+                                               fmt if fmt in report_layout.MIME else "md", state.get("writing_style")))
         path = target
     check = state.get("check") or {}
     say(f"완료: 근거 {len(store.ledger().sources)}개, 모델 호출 {state['calls']}회, "

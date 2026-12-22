@@ -2,7 +2,7 @@
 
 TOOL and TEXT are what 0.6 sent to the CLI for the project of the `project` fixture: captured
 from the fake CLI's log with agent.py, backends.py and textmode.py as of 6ace6fa. Only the day
-of the sync is replaced by DATE. A change to them is a change to what every plain question
+of the sync is replaced by DATE. The presentation instructions track the revised slide editor. A change to them is a change to what every plain question
 sends.
 """
 import asyncio
@@ -36,8 +36,11 @@ answer 는 Markdown 으로 쓴다. 제목(##), 목록, 표, **강조**, `코드`
 프로그램이 report.sql 을 실행해 표와 차트를 붙인다.
 사용자가 화면·페이지·HTML 을 요청하면 완결된 HTML 을 ```html 블록 하나에 넣는다. 스크립트와 외부 자원(이미지 주소,
 폰트, CDN)은 동작하지 않으니 인라인 CSS 만 쓴다.
-사용자가 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 각 장은 "# 제목" 으로 시작하고 장 사이는
-"---" 한 줄로 나눈다. 본문은 짧은 목록 위주로 장당 6줄 이내로 쓴다. report 의 차트나 표를 넣을 장에는 {{chart}} 또는
+문서 양식이 지정되면 그 절 순서, 문단 구성과 분량을 따른다. 제목과 본문, 서로 다른 주제의 문단은 빈 줄로 구분한다.
+별도 양식 없이 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 첫 장은 짧은 "# 발표 제목"만 쓴다.
+장 사이는 "---" 한 줄로 나눈다. 각 본문 장은 결론이나 변화를 담은 "# 제목" 하나로 시작한다.
+한 장에 주장 하나, 한 줄 35자 안팎의 요점 1~3개만 쓴다. 수치와 단위, 비교 기준, 예외와 부정은 함께 남긴다.
+인사말, 장황한 배경과 제목·표의 반복을 뺀다. report 의 차트나 표를 넣을 장에는 {{chart}} 또는
 {{table}} 만 한 줄로 적는다. 요청이 없으면 html·slides 블록을 만들지 마라.
 
 이 실행에서 쓸 수 있는 도구는 askdb의 `run_sql`, `report`와 실시간 웹 도구(`read_web`, `read_many`, `find_pages`, `site_search`, `sitemap`)뿐이다. 그 밖의 파일·셸·웹 도구는 쓰지 마라.
@@ -69,8 +72,11 @@ answer 는 Markdown 으로 쓴다. 제목(##), 목록, 표, **강조**, `코드`
 프로그램이 report.sql 을 실행해 표와 차트를 붙인다.
 사용자가 화면·페이지·HTML 을 요청하면 완결된 HTML 을 ```html 블록 하나에 넣는다. 스크립트와 외부 자원(이미지 주소,
 폰트, CDN)은 동작하지 않으니 인라인 CSS 만 쓴다.
-사용자가 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 각 장은 "# 제목" 으로 시작하고 장 사이는
-"---" 한 줄로 나눈다. 본문은 짧은 목록 위주로 장당 6줄 이내로 쓴다. report 의 차트나 표를 넣을 장에는 {{chart}} 또는
+문서 양식이 지정되면 그 절 순서, 문단 구성과 분량을 따른다. 제목과 본문, 서로 다른 주제의 문단은 빈 줄로 구분한다.
+별도 양식 없이 발표 자료·슬라이드·PPT 를 요청하면 ```slides 블록 하나에 넣는다. 첫 장은 짧은 "# 발표 제목"만 쓴다.
+장 사이는 "---" 한 줄로 나눈다. 각 본문 장은 결론이나 변화를 담은 "# 제목" 하나로 시작한다.
+한 장에 주장 하나, 한 줄 35자 안팎의 요점 1~3개만 쓴다. 수치와 단위, 비교 기준, 예외와 부정은 함께 남긴다.
+인사말, 장황한 배경과 제목·표의 반복을 뺀다. report 의 차트나 표를 넣을 장에는 {{chart}} 또는
 {{table}} 만 한 줄로 적는다. 요청이 없으면 html·slides 블록을 만들지 마라.
 json 블록의 answer 문자열 안에서는 줄바꿈을 \n, 큰따옴표를 \" 로 적는다. answer 안에 ``` 블록이 들어가도 된다. 최종 답은 반드시 json 블록으로 한다.
 
