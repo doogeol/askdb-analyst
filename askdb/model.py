@@ -535,7 +535,9 @@ def patch(project: Project, change):
         return patch_locked(project, change)
 
 
-def patch_locked(project: Project, change, progress=None):
+def patch_locked(project: Project, change, progress=None, *, retained: list[str] | None = None):
+    if retained is None:  # A wiki edit or other local patch did not refresh any data source.
+        retained = reuse.retained_after_sync(project, reuse.warehouse_stamp(project.warehouse))
     building = building_path(project)
     try:
         shutil.copyfile(project.warehouse, building)
@@ -548,6 +550,7 @@ def patch_locked(project: Project, change, progress=None):
         remove_building(building)
         raise
     swap(project, building, progress)
+    reuse.remember_retained_patch(project, retained)
     return result
 
 
@@ -838,7 +841,13 @@ def _sync_pinned(project: Project, pull: bool, strict: bool, progress, keep_if_s
                 return _sync_selected(project, False, strict, progress, bundles, report=True)
             # Not a new time of the data: only new uploads were read, every other source is as the last
             # full build read it, and the time says how old the oldest of it may be (basis.data_time).
-            stats = patch_locked(project, lambda con: append(project, con, plan, strict, progress), progress)
+            touched = {source["name"] for source, new, _, _ in plan if new}
+            retained = (sorted(s["name"] for s in project.load()["sources"] if s["name"] not in touched)
+                        if touched else reuse.retained_after_sync(project, reuse.warehouse_stamp(project.warehouse)))
+            stats = patch_locked(project, lambda con: append(project, con, plan, strict, progress), progress,
+                                 retained=retained)
+            if retained:
+                stats["retained_sources"] = retained
             return pinned_done(project, {**stats, "quick": True})
     except Busy as exc:
         raise SystemExit(str(exc)) from None

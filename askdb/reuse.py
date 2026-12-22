@@ -84,6 +84,14 @@ def retained_after_sync(project: Project, stamp: list | None) -> list[str]:
     return [source for source in retained if isinstance(source, str)] if isinstance(retained, list) else []
 
 
+def remember_retained_patch(project: Project, retained: list[str]) -> None:
+    """Bind the retained-source notice to the patched copy, never the previous build's proof.
+    A patch changes the warehouse. Only Cache.remember may certify a pristine build."""
+    if retained:
+        _write_json(project.local / STATE, {"warehouse": warehouse_stamp(project.warehouse),
+                                            "stats": {"retained_sources": retained}})
+
+
 def _read_json(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

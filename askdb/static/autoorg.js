@@ -222,7 +222,7 @@ export function openRun(tree, preset = {}) {
       h("fieldset", { class: "ao-scopes" }, h("legend", { class: "ao-legend" }, "정리할 범위"), rows),
       h("label", { class: "check ao-opt" }, structure, h("span", null, "폴더 구조도 정리 ",
         h("span", { class: "help ao-help" }, "폴더 이름 바꾸기, 합치기, 나누기까지 함께 제안합니다."))),
-      effort && h("label", { class: "field" }, h("span", { class: "label" }, "Claude Code 추론 강도 · 이번 정리만"), effort),
+      effort && h("label", { class: "field" }, h("span", { class: "label" }, "추론 강도 · 이번 정리만"), effort),
       h("p", null, effect), h("p", { class: "help" }, send), h("p", { class: "help" }, PROMISE)),
     footer: [btn("취소", () => dialog.close()), submit],
     onSubmit: () => {

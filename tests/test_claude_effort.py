@@ -43,3 +43,24 @@ def test_secondary_connection_and_unrecognised_effort(browser):
         assert send(browser, chat, {"effort": level}, "PATCH").status_code == 400
     assert send(browser, chat + "/ask", {"question": "합계", "effort": "invalid"}).status_code == 400
     assert not browser.get(chat).json()["node"].get("effort")
+
+
+def test_levels_reach_command_on_every_platform(tmp_path):
+    settings = backends.defaults()
+    settings[CLAUDE].update(model="sonnet", effort="medium")
+    for level in LEVELS:
+        choice = connections.choice_for(settings, CLAUDE, "opus", level)
+        argv, _, _ = cli_claude.plan(tmp_path, ["askdb", "mcp"], choice.model, choice.variant)
+        assert argv[argv.index("--model") + 1] == "opus"
+        assert argv.count("--effort") == 1 and argv[argv.index("--effort") + 1] == level
+    assert connections.choice_for(settings, CLAUDE).variant == "medium"
+
+
+def test_old_level_does_not_block_a_chat_after_migration(browser, claude):
+    chat = BASE + "/chats"
+    cid = send(browser, chat, {"type": "chat"}).json()["node"]["id"]
+    browser.app.state.hubs["shop"].store.update(cid, effort="minimal")
+    result = send(browser, f"{chat}/{cid}/ask", {"question": "합계는?"})
+    assert result.status_code == 202, result.text
+    until(lambda: browser.get(f"{chat}/{cid}").json()["running"] is None)
+    assert "--effort" not in claude.runs()[-1]["argv"]

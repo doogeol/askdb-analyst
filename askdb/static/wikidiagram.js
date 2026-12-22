@@ -313,7 +313,9 @@ function wire(stage, lines, spec, boxes, across) {
         addRun(g1, forward ? start[0] : x, forward ? x : start[0], `${plan.id}:s`, (m) => { ys[0] = m; build(); });
         addRun(g2, forward ? x : end[0], forward ? end[0] : x, `${plan.id}:e`, (m) => { ys[1] = m; build(); });
       } else {
-        const top = Math.min(a.t, b.t), key = `row${Math.round(top / 4)}`;
+        // A wrapped label between two short boxes can extend above both endpoints.
+        const row = rows.find((r) => r.ids.includes(a.id) && r.ids.includes(b.id));
+        const top = row?.t ?? Math.min(a.t, b.t), key = `row${Math.round(top / 4)}`;
         const k = lanePick(key, Math.min(start[0], end[0]), Math.max(start[0], end[0]));
         const over = smart ? top - 10 - NEAR * k : top - 14;
         minY = Math.min(minY, over);

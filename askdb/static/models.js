@@ -98,6 +98,10 @@ const isOpen = () => !!open;
 // Only connections advertising per-request effort accept an override, including a typed model ID.
 const appLevels = () => catalog?.app && catalog.app_efforts?.length
   && (!multi() || catalogFor === currentId()) ? catalog.app_efforts : null;
+const visibleEffort = () => {
+  const { effort } = hooks.choice();
+  return appLevels() && !appLevels().includes(effort) ? null : effort;
+};
 const appList = () => !!app.state.status?.ai?.model_list || !!(catalog?.app && catalog.supported);
 const hidden = () => !multi() && (app.state.status?.ai?.backend === "claude_api" || catalog?.backend === "claude_api"
   || ((!!app.state.status?.ai?.app || !!catalog?.app) && !appList()));
@@ -125,7 +129,9 @@ function load(refresh = false) {
   if (loading && !refresh) return loading;
   const mine = ++turn;
   const where = multi() && currentId() ? `/api/connections/${currentId()}/models` : "/api/models";
-  catalogFor = multi() ? currentId() : null;
+  const target = multi() ? currentId() : null;
+  if (catalogFor !== target) catalog = null;
+  catalogFor = target;
   const work = app.api(`${where}${refresh ? "?refresh=1" : ""}`).then((data) => {
     if (mine !== turn) return;
     catalog = data;
@@ -222,7 +228,8 @@ function paint(visible = true) {
     notice.replaceChildren();
     return;
   }
-  const { effort, model } = hooks.choice();
+  const { model } = hooks.choice();
+  const effort = visibleEffort();
   const gone = unavailable();
   const text = gone ? `${model} · 사용할 수 없음` : modelText();
   const unsupported = !!catalog && !catalog.supported && !multi();
@@ -593,7 +600,7 @@ async function pickIn(id, model) {
 
 function renderEffort() {
   const { list, foot } = open;
-  const { effort } = hooks.choice();
+  const effort = visibleEffort();
   const level = levels();
   if (level.pending) {
     fill(open.status, waiting());

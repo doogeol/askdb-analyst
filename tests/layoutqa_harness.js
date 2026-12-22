@@ -24,6 +24,11 @@ function markdownTable(align, headCells, rows) {
 const app = { base: () => "", api: async () => ({ error: "x" }) };
 const ctx = { table: markdownTable, codeBlock, diagram: (t, l) => diagramNode(app, t, false, l), openExternal() {} };
 const params = new URLSearchParams(location.search);
+if (params.has("wide")) {
+  const style = document.createElement("style");
+  style.textContent = ".bx-label{letter-spacing:1px!important}";
+  document.head.append(style);
+}
 const out = document.getElementById("out");
 document.body.style.margin = "8px";
 out.style.width = `${params.get("w") || 720}px`;

@@ -22,7 +22,7 @@ def server(tmp_path_factory):
     project = Project(root / "team")
     project.init()
     note_server.make_wiki(project)
-    for name in ("계약서", "메일양식", "고객문의"):
+    for name in ("계약서", "메일양식", "고객문의", "첨부"):
         folder = base / name
         folder.mkdir()
         if name == "고객문의":
@@ -91,7 +91,8 @@ def test_question_scope_groups_filter_and_persist(browser, server, width):
                            ("attachments", "파일"), ("wiki", "위키")):
             assert kind in box("s:" + name).locator("xpath=ancestor::section[1]").locator(".scope-head").inner_text()
         assert "메일 1통" in box("s:고객문의").locator("..").inner_text()
-        assert "첨부" in box("s:attachments").locator("..").inner_text()
+        assert "첨부 (attachments)" in box("s:attachments").locator("..").inner_text()
+        assert "attachments" not in box("s:첨부").locator("..").inner_text()
         fits()
         picture(page, "all")
         search.fill("영업팀")

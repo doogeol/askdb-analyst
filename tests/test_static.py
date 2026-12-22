@@ -291,15 +291,19 @@ def test_a_changed_cell_keeps_its_escapes():
     assert 'replaceAll("\\\\|", "|")' not in text and "tables.cellText(" not in text
     start = text.index("export function cellSource(")
     body = text[start:text.index("\n}\n", start) + 2].replace("export ", "")
-    if not JSC.exists():
+    import shutil
+    engine = str(JSC) if JSC.exists() else shutil.which("node")
+    if not engine:
         pytest.skip("no JavaScript engine here; the source checks above still ran")
     cases = {"a | b": "a \\| b", "a\\|b": "a\\|b", "C:\\\\": "C:\\\\", "C:\\\\|x": "C:\\\\\\|x",
              " two\nlines ": "two lines", "x\\": "x\\", "`p\\|q`|": "`p\\|q`\\|"}
     script = body + "\n" + "".join(f"print(JSON.stringify(cellSource({json.dumps(k)})));\n" for k in cases)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "cell.js"
+        if not JSC.exists():
+            script = "const print = console.log;\n" + script
         path.write_text(script, encoding="utf-8")
-        out = subprocess.run([str(JSC), str(path)], capture_output=True, text=True, encoding="utf-8", timeout=30, check=True).stdout
+        out = subprocess.run([engine, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=30, check=True).stdout
     assert [json.loads(line) for line in out.splitlines()] == list(cases.values())
 
 

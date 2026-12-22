@@ -105,7 +105,7 @@
 
 
 /* Question scope only. Note and wiki dialogs retain their own selectors and empty-choice semantics. */
-#dlg .qs-tools{display:flex;align-items:stretch;gap:var(--sp-3);flex:none}
+#dlg .qs-tools{display:flex;flex-wrap:wrap;align-items:stretch;gap:var(--sp-3);flex:none}
 #dlg .qs-tools input{flex:1;min-width:0;width:auto}
 .qs-filters{display:flex;gap:2px;background:var(--bg-sunken);border:1px solid var(--line);border-radius:var(--r-2);padding:3px}
 .qs-filters button,.qs-preview button{font:var(--f-meta);color:var(--ink2);padding:4px 12px;cursor:pointer;border:0;border-radius:var(--r-1);background:transparent}

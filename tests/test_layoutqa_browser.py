@@ -5,7 +5,6 @@ import functools
 import http.server
 import json
 import shutil
-import sys
 import threading
 from pathlib import Path
 
@@ -44,7 +43,7 @@ def site(tmp_path_factory):
         server.server_close()
 
 
-def run(site, corpus, width, dark=False):
+def run(site, corpus, width, dark=False, *, wide_letters=False):
     # --dump-dom may race a deferred ES module, even with a large virtual time budget.
     # Wait for the harness itself, then inspect the real DOM at the requested CSS viewport.
     from importlib.util import module_from_spec, spec_from_file_location
@@ -54,7 +53,8 @@ def run(site, corpus, width, dark=False):
     page = driver.Page()
     try:
         page.size(width, 900)
-        page.goto(f"{site}/layoutqa_harness.html?c={corpus}&w={width}{'&dark=1' if dark else ''}")
+        params = ("&dark=1" if dark else "") + ("&wide=1" if wide_letters else "")
+        page.goto(f"{site}/layoutqa_harness.html?c={corpus}&w={width}{params}")
         page.wait("document.querySelector('#qa')?.textContent", seconds=30)
         return json.loads(page.evaluate("document.querySelector('#qa').textContent"))
     finally:
@@ -75,18 +75,8 @@ def test_tables_and_text_pass_the_gate_at_every_width(site, corpus, width):
     assert len(seen["notes"]) >= len(seen["tables"])   # a quiet line for every table
 
 
-def _win_known(width):
-    """Known on the Windows runner only (Edge there, other faces): the gate reports one 'edge_through_node' at 720 and
-    1100 px that it does not report with the Chrome/Edge on a Mac or Linux. Not yet reproduced off that runner; the
-    release notes name it. Not strict: a runner that does not show it passes."""
-    if sys.platform == "win32" and width in (720, 1100):
-        return pytest.param(width, marks=pytest.mark.xfail(
-            strict=False, reason="Windows Edge: one edge_through_node in the box-drawing corpus (font widths differ)"))
-    return width
-
-
 @needs_browser
-@pytest.mark.parametrize("width", [_win_known(w) for w in WIDTHS])
+@pytest.mark.parametrize("width", WIDTHS)
 def test_box_drawings_stay_inside_their_stage_with_a_note(site, width):
     seen = run(site, "boxes", width)
     assert seen["res"] == []   # every route point and label inside the stage, none over a box, a hint when it scrolls
@@ -94,6 +84,12 @@ def test_box_drawings_stay_inside_their_stage_with_a_note(site, width):
     assert all(r["state"] in ("pass", "fixed", "unfixed") for r in seen["figures"])
     if width >= 720:   # room enough: nothing the gate cannot mend
         assert all(r["state"] != "unfixed" for r in seen["figures"]), seen["figures"]
+
+
+@needs_browser
+@pytest.mark.parametrize("width", [720, 1100])
+def test_wider_letters_do_not_route_through_the_tallest_box(site, width):
+    assert run(site, "boxes", width, wide_letters=True)["res"] == []
 
 
 @needs_browser

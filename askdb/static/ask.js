@@ -691,7 +691,7 @@ function paintScope() {
     if (id === "s:wiki") return "위키";
     const name = id.slice(2);
     const source = app.state.project?.sources.find((item) => item.name === name);
-    return `${scopeKinds[scopeKind(source)][0]} · ${upload.shownName(name)}`;
+    return `${scopeKinds[scopeKind(source)][0]} · ${sourceScopeName(source, name)}`;
   };
   const text = !ids.length ? "전체" : ids.length > 1 ? `선택 ${num(ids.length)}개` : describe(ids[0]);
   const label = ids.length ? `질문 범위: ${ids.map(describe).join(", ")}` : "질문 범위: 전체";
@@ -1119,6 +1119,12 @@ const scopeKinds = {
 };
 let scopeFiling = new Map();
 
+function sourceScopeName(source, name) {
+  if (source?.type !== "files") return name;
+  const shown = upload.shownName(name);
+  return shown !== name && sourceNames.includes(shown) ? `${shown} (${name})` : shown;
+}
+
 function scopeKind(source) {
   if (source?.file || source?.type === "outlook-live") return "mail";
   return Object.hasOwn(scopeKinds, source?.type) ? source.type : "other";
@@ -1138,7 +1144,7 @@ function questionGroups(ids) {
     const origin = kind === "mail" ? (source.type === "outlook-live" ? "Outlook 앱" : "Outlook 파일") : "";
     const detail = kind === "wiki" ? "위키 문서 전체"
       : [origin, status, category?.path || "미분류"].filter(Boolean).join(" · ");
-    grouped[kind].items.push({ id: `s:${name}`, name: kind === "wiki" ? "위키" : upload.shownName(name), detail, terms: name });
+    grouped[kind].items.push({ id: `s:${name}`, name: kind === "wiki" ? "위키" : sourceScopeName(source, name), detail, terms: name });
   }
   const children = new Map();
   for (const item of categories) {

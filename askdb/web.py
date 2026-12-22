@@ -2590,7 +2590,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         target = want["connection"] if want else choice.backend
         if target in apps.ADAPTERS and hasattr(apps.ADAPTERS[target], "aliases"):
             try:
-                apps.check_effort(apps.ADAPTERS[target], (want or node).get("effort"))
+                # Validate explicit overrides. A migrated chat may carry another connection's level.
+                apps.check_effort(apps.ADAPTERS[target], data.get("effort"))
             except ValueError as exc:
                 raise ApiError(400, str(exc), "bad_choice") from None
         if want is not None and want["connection"] == choice.backend:

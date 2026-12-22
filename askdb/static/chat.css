@@ -793,7 +793,7 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
   border-radius:999px;background:var(--bg-raised);border-color:var(--line-btn);box-shadow:var(--e-2);
   color:var(--accent-ink);min-height:36px;
 }
-.graph-heading,.graph-actions{display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);flex:none}
+.graph-heading,.graph-actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);flex:none}
 .graph-heading{border-bottom:1px solid var(--line)}
 .graph-heading>.icon{color:var(--accent-ink);margin-right:var(--sp-1)}
 .graph-heading>div{flex:1;min-width:0}

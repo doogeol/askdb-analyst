@@ -93,7 +93,7 @@ def test_chat_update_timeout_cannot_end_the_question(chat, monkeypatch):
 
 
 def test_many_windows_do_not_block_cancel_or_keep_the_model_alive(chat, monkeypatch):
-    import httpx
+    import httpx2
     from test_web import BASE, PORT, POST, TOKEN
 
     c, cid = chat
@@ -109,7 +109,7 @@ def test_many_windows_do_not_block_cancel_or_keep_the_model_alive(chat, monkeypa
     monkeypatch.setattr(web, "ANSWER_WAIT", 15)
 
     async def windows():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=c.app), base_url=BASE) as http:
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=c.app), base_url=BASE) as http:
             assert (await http.get(url)).status_code == 401
             http.cookies.set(f"askdb_{PORT}", TOKEN)
             requests = [asyncio.create_task(http.get(url)) for _ in range(100)]

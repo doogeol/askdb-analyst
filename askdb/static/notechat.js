@@ -584,7 +584,8 @@ function selectConversation(cid) {
   if (ctx.sending) { toast("질문을 보내고 있습니다. 전송이 끝나면 대화를 바꿀 수 있습니다."); return; }
   clearTimeout(pollTimer);
   // Invalidate the previous chat's in-flight reads without cancelling its answer.
-  ctx = { ...ctx, cid, stored: !!cid, chat: null, scope: null, summary: null, pinned: null, refusal: null, error: null };
+  ctx = { ...ctx, cid, stored: !!cid, chat: null, scope: null, summary: null, pinned: null, refusal: null, error: null,
+    mode: undefined, model: undefined, effort: undefined, changingModel: false };
   drawn.clear();
   if (!cid) { lastChat.delete(ctx.path ?? ""); refreshSummary(); }
   paintChat();
@@ -790,12 +791,19 @@ async function ensureConversation() {
   lastChat.set(mine.path ?? "", mine.cid);
   mine.list = [{ id: mine.cid, title: made.node.title, count: 0 }, ...mine.list];
   app.loadChats().catch(() => {});
-  if (mine.model !== undefined || mine.effort !== undefined) {
-    const patch = {};
-    if (mine.model !== undefined) patch.model = mine.model;
-    if (mine.effort !== undefined) patch.effort = mine.effort;
-    if (Object.keys(patch).length) await app.api(`${base()}/chats/${mine.cid}`, "PATCH", patch);
-  }
+}
+
+// The unsaved choice belongs to this draft. Keep it until the server confirms the patch,
+// including a retry when creating the conversation worked but saving its choice failed.
+async function saveChoice(mine, change = {}) {
+  const patch = {};
+  if (mine.model !== undefined) patch.model = mine.model;
+  if (mine.effort !== undefined) patch.effort = mine.effort;
+  Object.assign(patch, change);
+  if (!Object.keys(patch).length) return;
+  const { node } = await app.api(`${base()}/chats/${mine.cid}`, "PATCH", patch);
+  if (mine.chat) mine.chat.node = node;
+  mine.model = mine.effort = undefined;
 }
 
 async function send(given, resume = null) {
@@ -809,6 +817,8 @@ async function send(given, resume = null) {
   tail.stick();  // a question just sent goes to the last line
   try {
     await ensureConversation();
+    if (ctx !== mine) return;
+    if (mine.model !== undefined || mine.effort !== undefined) await saveChoice(mine);
     if (ctx !== mine) return;
     const body = { question, keywords: app.keywords().mode };
     const consume = await formats.apply(app, app.state.id, mine.cid, mine.cid, body, mine.path);
@@ -947,7 +957,10 @@ async function loadCatalog() {
 }
 
 const modelOn = () => !!catalog?.supported && catalog.backend !== "claude_api" && (!catalog.app || !!catalog.app_efforts?.length);
-const noteEffort = () => ctx?.effort !== undefined ? ctx.effort : ctx?.chat?.node?.effort || null;
+const noteEffort = () => {
+  const level = ctx?.effort !== undefined ? ctx.effort : ctx?.chat?.node?.effort;
+  return catalog?.app_efforts?.includes(level) ? level : null;
+};
 
 async function chooseModel(change) {
   const mine = ctx;
@@ -955,8 +968,8 @@ async function chooseModel(change) {
   mine.changingModel = true;
   paintSend();
   try {
-    if (mine.cid) await app.api(`${base()}/chats/${mine.cid}`, "PATCH", change);
-    Object.assign(mine, change);
+    if (mine.cid) await saveChoice(mine, change);
+    else Object.assign(mine, change);
   } catch (error) {
     toast(error.message || String(error));
   } finally {
