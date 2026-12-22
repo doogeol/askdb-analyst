@@ -275,6 +275,28 @@ def test_the_payload_says_what_a_sync_does_to_the_screen(rig):
     assert rig.work()["needs_sync"] is False
 
 
+def test_project_poll_never_reports_idle_between_sync_and_applying_its_list(rig, monkeypatch):
+    hub, project = rig.hub, rig.project
+    state = hub.sync
+    state["running"] = True
+    item = worksync.enqueue(project, "remove_source", "shop 제거", "shop")
+    payload = worksync.payload
+
+    def during_finish(*args):
+        # The worker reads the queue just as run_sync clears running, before hold sets applying.
+        state["running"] = False
+        try:
+            return payload(*args)
+        finally:
+            worksync.hold(project, hub, state)
+
+    monkeypatch.setattr(worksync, "payload", during_finish)
+    reply = rig.c.get(BASE).json()
+    assert state["applying"] and reply["sync_work"]["pending"] == [item]
+    assert reply["sync_work"]["syncing"] and reply["sync"]["running"] and reply["busy"] == "sync"
+    assert not reply["sync_work"]["applying"] and not reply["sync"].get("applying")
+
+
 def test_a_source_added_during_the_first_sync_of_this_version_waits_too(rig):
     """No `sync-pin.json` yet (a project last synced by an older version): the running sync's own list decides."""
     (rig.project.local / worksync.PIN).unlink(missing_ok=True)

@@ -2065,7 +2065,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 "overrides_path": str(project.overrides),
                 "mcp": {"opencode": f"opencode {server}", "claude": f"claude {server}"},
                 "sources": await blocking(described_sources, project, hub), "warehouse": (state := warehouse_state(project)),
-                "busy": hub.busy, "sync": hub.sync, "sync_work": await blocking(worksync.payload, project, hub, state["synced_at"]),
+                # Snapshot on the event loop. The worker could otherwise observe running cleared before applying is set.
+                "busy": hub.busy, "sync": (sync := hub.sync.copy()),
+                "sync_work": await blocking(worksync.payload, project, sync, state["synced_at"]),
                 **({"newer_format": hub.version["newer_format"]} if hub.version.get("newer_format") else {})}
 
     def begin_sync(project: Project, hub: Hub, pull: bool = True, quick: bool = False, full: bool = False,

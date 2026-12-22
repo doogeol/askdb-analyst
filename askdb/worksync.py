@@ -123,9 +123,9 @@ def pending_of(project: Project, hub, names: list[str]) -> dict[str, str | None]
             for name in names}
 
 
-def payload(project: Project, hub, synced_at: str | None) -> dict:
-    """`sync_work` of the project payload."""
-    state, data = hub.sync, load(project)
+def payload(project: Project, state: dict, synced_at: str | None) -> dict:
+    """`sync_work` from the same snapshot as the project payload's `sync`."""
+    data = load(project)
     return {"syncing": bool(state["running"]), "auto": bool(state["running"] and state.get("auto")),
             "swapping": bool(state.get("swapping")), "applying": bool(state.get("applying")),
             "synced_at": synced_at, "swapped_at": state.get("swapped_at"), "follow_up": data["follow_up"],
