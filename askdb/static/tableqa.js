@@ -172,14 +172,14 @@ export function inspectTable(table, wrap) {
 
 const LONG_CODE = 16;
 
-// T2: a long code token may break only after `_ . / -`, and only where the piece before is at least 12 characters.
+// T2: break only at a delimiter with at least 12 characters on each side, including the final line.
 export function softBreaks(code) {
   const text = code.textContent;
   if (text.length <= LONG_CODE || code.querySelector("wbr") || code.childElementCount) return false;
   const parts = [];
   let from = 0;
   for (let i = 0; i < text.length - 1; i += 1) {
-    if ("_./-".includes(text[i]) && i + 1 - from >= 12 && text.length - (i + 1) >= 4) { parts.push(text.slice(from, i + 1)); from = i + 1; }
+    if ("_./-".includes(text[i]) && i + 1 - from >= 12 && text.length - (i + 1) >= 12) { parts.push(text.slice(from, i + 1)); from = i + 1; }
   }
   if (!parts.length) return false;
   parts.push(text.slice(from));

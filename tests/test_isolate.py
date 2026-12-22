@@ -300,3 +300,30 @@ def test_retry_through_the_server_forgets_what_was_remembered(tmp_path):
         assert answer.status_code == 200 and answer.json() == {"forgotten": 1}
         assert list(isolate.Memory(project.local / isolate.MEMORY_FILE).files) == [isolate.Memory.key("s", "a.docx")]
         assert post(c, "/api/projects/shop/skipped/retry", {}).json() == {"forgotten": 1}
+
+
+def test_visible_excel_sheet_reaches_wiki_with_merged_labels_after_sync_and_reuse(tmp_path):
+    import openpyxl
+    from askdb import wiki_build
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "결산"
+    for row in [["부서", "상반기", None], [None, "1월", "2월"], ["기획", 0, 10], [None, 20, None]]:
+        sheet.append(row)
+    for ref in ("A1:A2", "B1:C1", "A3:A4"):
+        sheet.merge_cells(ref)
+    hidden = book.create_sheet("숨김")
+    hidden.sheet_state = "hidden"
+    hidden.append(["이름"])
+    hidden.append(["숨긴 항목"])
+    out = io.BytesIO()
+    book.save(out)
+    project = folder_project(tmp_path, {"report.xlsx": out.getvalue()})
+    for _ in range(2):
+        model.sync(project)
+        document = wiki_build.gather(project)["documents"]["s", "report.xlsx"]
+        text = "\n".join(p["text"] for p in document["parts"])
+        assert "결산 · A1:C4" in text and "숨긴 항목" not in text
+        assert "부서 | 상반기 / 1월 | 상반기 / 2월" in text
+        assert text.count("기획 | 0 | 10") == text.count("기획 | 20 |") == 1

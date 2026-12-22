@@ -183,8 +183,13 @@ def test_continuation_slides():
 
 
 def test_long_text_does_not_overflow_one_slide():
-    deck = slides.from_entry(entry(text="## 본문\n" + "\n\n".join("긴 문장입니다. " * 60 for _ in range(7))), "p")
-    body = [s for s in deck["slides"] if s["title"].startswith("본문")]
+    # Full pagination lives under 자세히. The default condenses repeated sentences to one point.
+    answer = entry(text="## 본문\n" + "\n\n".join("긴 문장입니다. " * 60 for _ in range(7)))
+    compact = slides.from_entry(answer, "p")
+    assert [p["blocks"] for p in compact["slides"] if p["title"] == "본문"] == [
+        [{"type": "para", "text": "긴 문장입니다."}]]
+    deck = slides.from_entry(answer, "p", {"density": "detailed"})
+    body = [s for s in deck["slides"] if s["title"].startswith("본문") and s["kind"] == "content"]
     assert len(body) >= 3
     for slide in body:
         assert sum(slides.text_height(b) for b in slide["blocks"]) <= slides.slide_theme.BODY_H

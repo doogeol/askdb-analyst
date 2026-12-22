@@ -198,6 +198,7 @@ function init() {
     "data-keyscroll-empty": "",  // empty: PageUp/PageDown/Home/End scroll the conversation (keyscroll.js)
     placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
+      pictures.undoPaste(e, app.state.cid);
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229 || app.state.mode === "app") return;
       e.preventDefault();
@@ -2093,10 +2094,12 @@ function entryNode(cid, entry, turn, before) {
   // {{img:…}} is there for relpics.inline.
   // 언어 점검: an answer with stray runs left is drawn whole, so that every one gets its mark.
   const stray = !entry.edited_at && entry.koguard?.left > 0 && entry.koguard.left_scripts;
-  const displayed = entry.report_layout && !entry.edited_at ? { ...entry, text: research.displayText(entry) } : entry;  // research.js: report labels
+  const displayed = (entry.report_layout || entry.writing_headings) && !entry.edited_at
+    ? { ...entry, text: research.displayText(entry) } : entry;  // research.js: report labels
   const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins))), stray)
     : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins)))
     : answerText(cid, displayed, pins));
+  formats.decorate(md, entry);
   relpics.inline(md, app, cid, entry, entryUrl); // relpics
   if (entry.note?.refs) noteref.decorate(md, entry, (ref) => app.noteRef?.(ref));  // [§3]: the passage of a note
   if (md) checkIn(md);   // the arrows of the text (tableqa.js); its tables are checked as they are drawn
@@ -2106,7 +2109,7 @@ function entryNode(cid, entry, turn, before) {
     entry.edited_at && btn("수정됨 · 원문 보기", () => editAnswer(cid, entry, entryUrl),
       { kind: "quiet small edit-stamp", attrs: { "data-key": `${entry.id}-original` } }),
     compactedNote(entry),
-    formats.label(entry, entryUrl),
+    formats.label(entry, entryUrl, () => exportDeck(app, app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "답변.pptx")),
     autopilotNote(entry),
     koguard.reasoningSection(entry),
     md,
@@ -2220,6 +2223,9 @@ function exportButton(entry, entryUrl, cid, turn) {
       onSelect: () => downloadFrom(app.sqlFree(`${entryUrl}/answer.xlsx`), "askdb.xlsx") },
     (entry.text || entry.result) && { label: "파워포인트 (.pptx)", icon: "slides",
       onSelect: () => exportDeck(app, app.sqlFree(`${entryUrl}/deck.pptx?block=auto`), "askdb.pptx") },
+    ...(entry.text && entry.writing_style ? [["docx", "Word 문서"], ["html", "웹 문서"], ["md", "마크다운"]].map(([ext, name]) =>
+      ({ label: name + " (." + ext + ")", icon: "down",
+        onSelect: () => downloadFrom(entryUrl + "/document?format=" + ext, "답변." + ext) })) : []),
     { label: "PDF로 저장", icon: "down", onSelect: () => savePdf(entry, cid, turn) },
     { label: "PDF로 저장 (인쇄 창)", icon: "print", onSelect: () => printPdf(entry) },
     ...((entry.text || entry.result) ? wikisend.menuItems(entry, wikiUrl(entry, entryUrl), app.state.id) : []),
@@ -2886,7 +2892,8 @@ function paintComposer() {
 // (where the data goes, the connection's settings, Enter and Shift+Enter) open from the info button at its end.
 const noteFull = () => {
   const { status, mode } = app.state;
-  return `${status?.ai.destination || ""}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
+  const tables = " 엑셀이나 웹 표를 붙여넣고 전송 전에 미리 볼 수 있습니다.";
+  return `${status?.ai.destination || ""}${tables}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
 };
 
 function openNoteInfo() {
@@ -3397,9 +3404,8 @@ function paste(e) {
   } else if (found.table || (found.text && !inBox)) {
     e.preventDefault();
     if (input.disabled) return;
-    if (!pictures.insert(input, found.table || found.text, !!found.table)) {
-      toast("표가 너무 깁니다. 질문은 4,000자까지입니다. 필요한 부분만 복사하거나 파일로 첨부하세요.");
-    }
+    if (found.table) pictures.insertTable(input, found, app.state.cid);
+    else if (!pictures.insert(input, found.text, false)) toast("질문이 너무 깁니다. 필요한 부분만 복사하세요.");
     input.focus();
   }
 }

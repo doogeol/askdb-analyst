@@ -157,3 +157,55 @@ def test_properties_say_nothing_about_this_computer():
 def test_an_empty_conversation_and_a_result_without_columns_still_make_a_file():
     assert names(xlsx.chat_file([])) == ["요약", "근거"]
     assert names(xlsx.table_file({"columns": [], "rows": []})) == ["결과"]
+
+
+def test_excel_merge_headers_and_groups_feed_raw_and_wiki_without_duplicating_numbers(tmp_path):
+    import json
+    import openpyxl
+    from askdb import isolate, ingest
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    for row in [["부서", "상반기", None, "비고"], [None, "1월", "2월", None],
+                ["기획", 10, 20, None], [None, 11, 21, "계속"], ["기술", 0, None, "미입력"],
+                ["운영", 100, 1, None], ["총괄", None, 2, None], [None, None, None, None],
+                ["합계", 121, None, None]]:
+        sheet.append(row)
+    for ref in ["A1:A2", "B1:C1", "D1:D2", "A3:A4", "B6:B7", "B9:C9"]:
+        sheet.merge_cells(ref)
+    plain = book.create_sheet("일반")
+    plain.append(["분류", "값"])
+    plain.append(["한 줄", 0])
+    file = tmp_path / "병합.xlsx"
+    book.save(file)
+    merged, other = isolate.xlsx_sheets(file, tmp_path)
+    assert merged[1] == ["부서", "상반기 / 1월", "상반기 / 2월", "비고"]
+    title, columns, rows, count, last, *_ = merged
+    from pathlib import Path
+    data = [list(json.loads(line).values()) for line in Path(rows).read_text(encoding="utf-8").splitlines()]
+    assert data == [["기획", 10, 20, None], ["기획", 11, 21, "계속"], ["기술", 0, None, "미입력"],
+                    ["운영", 100, 1, None], ["총괄", None, 2, None], ["합계", 121, None, None]]
+    table = ingest.sheet_table(title, columns, Path(rows), count, "raw", last)
+    assert table["locator"].endswith("A1:D9") and table["n_rows"] == 6
+    assert table["rows"][1] == ["기획", "11", "21", "계속"]
+    assert other[1] == ["분류", "값"] and other[3] == 1
+
+
+def test_excel_merge_not_a_reason_to_fill_ordinary_blanks_or_drop_data(tmp_path):
+    import json
+    from pathlib import Path
+    import openpyxl
+    from askdb import isolate
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    for row in [["항목", "금액", "금액_3", "금액"], ["항목A", 0, 1, 2], [None, None, 3, 4], [None, 5, 6, 7]]:
+        sheet.append(row)
+    sheet.merge_cells("A2:A3")
+    sheet.merge_cells("B2:B3")
+    f = tmp_path / "수치.xlsx"
+    book.save(f)
+    one, = isolate.xlsx_sheets(f, tmp_path)
+    assert len(set(one[1])) == 4
+    data = [list(json.loads(line).values()) for line in Path(one[2]).read_text(encoding="utf-8").splitlines()]
+    assert data == [["항목A", 0, 1, 2], ["항목A", None, 3, 4], [None, 5, 6, 7]]

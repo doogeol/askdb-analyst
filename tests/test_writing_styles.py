@@ -115,3 +115,56 @@ def test_page_default_reaches_wiki_proposal_without_rewriting_the_input(project,
     assert "학습 노트" in model.calls[0].prompt
     assert any(notice["code"] == "writing" for notice in result["notices"])
     assert (project.wiki / path).read_bytes() == original
+
+
+def test_saved_form_exports_visible_rows_and_respects_edits_after_a_default_change(c, project):
+    import io
+    from zipfile import ZipFile
+    from askdb.chats import ChatStore
+
+    cid = new_chat(c)
+    store = ChatStore(project)
+    text = "# 응답 개선\n\n**핵심 결론**\n\n도입 보류\n\n**현황**\n\n시간이 줄었습니다.\n\n**향후 계획**\n\n주말 검증"
+    eid = "e0000000025"
+    store.append(cid, dict(id=eid, text=text, question="결론을 알려 주세요", at="2026-12-22T01:00:00",
+                           result={"columns": ["팀", "분"], "rows": [["시범팀", 11]]}, sql="SELECT 'internal'",
+                           **ws.annotated(ws.BUILTIN["business"], text)))
+    assert send(c, "POST", API + "/writing", {"scope": "project", "choice": "paper"}).is_success
+    base = f"{API}/chats/{cid}/entries/{eid}"
+    html = c.get(base + "/document?format=html")
+    assert html.is_success and 'data-writing="business"' in html.text and html.text.count("시범팀") == 1
+    assert "internal" not in html.text
+    word = c.get(base + "/document?format=docx")
+    assert word.is_success
+    with ZipFile(io.BytesIO(word.content)) as archive:
+        body = archive.read("word/document.xml").decode()
+        assert body.count("시범팀") == 1 and "도입 보류" in body and "internal" not in body
+    slides = c.get(base + "/deck?block=auto&sql=0&notes=0&cover=0")
+    assert slides.is_success and "internal" not in slides.text
+    assert "도입 보류" in slides.text and all("notes" not in s for s in slides.json()["slides"])
+    revised = store.edit_answer(cid, eid, {"text": "## 현황\n\n직접 쓴 내용", "revision": ""})
+    md = c.get(base + "/document?format=md").text
+    assert "직접 쓴 내용" in md and "시범팀" not in md and "주말 검증" not in md
+    store.edit_answer(cid, eid, {"restore": True, "revision": revised["revision"]})
+    restored = c.get(base + "/document?format=html").text
+    assert "시범팀" in restored and "주말 검증" in restored and "직접 쓴 내용" not in restored
+
+
+def test_recovered_labels_survive_wiki_copy_and_share_but_cannot_override_an_edit(project):
+    from askdb import chats, chat_share, wiki_send
+    import re
+
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None, "문서 시험", mode="plain")["id"]
+    text = "**안건**\n\n새 일정\n\n**결정**\n\n시범 운영"
+    entry = dict(id="e0123456789", question="부서 회의", text=text, at="2026-12-22T01:00:00",
+                 **ws.annotated(ws.BUILTIN["meeting"], text))
+    store.append(cid, entry)
+    assert "## 안건" in wiki_send.build(project, store, cid, entry)["body"]
+    assert "## 결정" in "\n".join(chats._entry_parts(entry))
+    html = chat_share.build(project, cid, sql=False, photos=False).data.decode()
+    assert re.search(r"<h[2-6][^>]*>[^<]*결정</h", html)
+    assert store.entries(cid)[0]["text"] == text
+    updated = {**entry, "edited_at": entry["at"]}
+    assert "## 결정" not in wiki_send.build(project, store, cid, updated)["body"]
+    assert "**안건**" in "\n".join(chats._entry_parts(updated))

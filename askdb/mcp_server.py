@@ -354,7 +354,7 @@ def _report_tool(server: MCPServer, project: Project, trace: Path, tally: Tally)
     def report(answer: str, sql: str = "", assumptions: list[str] | None = None,
                chart: Chart | None = None,
                followups: list[str] | None = None, wiki_notes: list[Note] | None = None) -> str:
-        """최종 답변을 제출한다. answer 는 사용자에게 보여 줄 한국어 답 (Markdown). 한 줄 요약이 아니라 충분히 설명한다: 결론을 먼저, 이어서 어떤 데이터·기준으로 계산했는지, 숫자와 표의 뜻, 눈에 띄는 점과 예외, 가정과 한계, 이어서 확인할 것. 문서·규격 질문은 배경, 순서, 조건, 이유를 단계별로 쓴다. 사용자가 짧게 요청할 때만 줄인다. sql 은 답의 숫자를 재현하는 SELECT 하나.
+        """최종 답변을 제출한다. answer 는 사용자에게 보여 줄 한국어 답 (Markdown). 한 줄 요약이 아니라 충분히 설명한다: 결론을 먼저, 이어서 어떤 데이터·기준으로 계산했는지, 숫자와 표의 뜻, 눈에 띄는 점과 예외, 가정과 한계, 이어서 확인할 것. 문서·규격 질문은 배경, 순서, 조건, 이유를 단계별로 쓴다. 문서 양식, 발표 자료나 짧은 답을 요청한 경우 해당 형식과 분량을 우선한다. sql 은 답의 숫자를 재현하는 SELECT 하나.
         되묻지 말고 자료와 문맥에서 가장 타당한 기준을 골라 바로 답한다. 선택한 가정은 assumptions에 적고, 근거 없는 사실은 만들지 않는다. followups 에는 이어서 물어볼 만한 짧은 질문을 3개까지 넣는다.
         wiki_notes 는 사용자가 이번 질문에서 위키 문서를 만들어 달라고 했을 때만: [{folder, title, body}] 5개까지. 프로그램은
         제안으로만 보여 주고 사람이 확인해야 만들어진다."""

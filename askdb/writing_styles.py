@@ -7,7 +7,7 @@ import re
 import secrets
 from pathlib import PurePosixPath
 
-from . import md, report_layout, wiki
+from . import md, report_layout, wiki, writing_templates as forms
 from .writing_templates import BUILTIN, OPTIONS
 
 IDENT = re.compile(r"custom-[0-9a-f]{16}")
@@ -58,7 +58,7 @@ def template(raw, key):
     if any(raw.get(k) not in values for k, values in OPTIONS.items()):
         raise ValueError("문체, 시각 자료 또는 내보내기 형식을 확인하세요.")
     return {**{k: raw[k] for k in OPTIONS}, "id": key, "name": name.strip(), "sections": [s.strip() for s in sections],
-            "numbered": raw.get("numbered") is True, "hint": ""}
+            "numbered": raw.get("numbered") is True, "hint": "", "layout": forms.layout(raw)}
 
 
 def catalog(project):
@@ -154,30 +154,60 @@ def instruction(model, *, edit=False):
     if not model or model == BUILTIN["general"]:
         return ""
     parts = [f"[문서 양식] {model['name']}"]
+    key = forms.layout(model)
     if model["sections"] and not edit:
-        parts.append("## 절 제목을 다음 순서로 사용합니다. " + " → ".join(model["sections"]))
+        parts.append("문서 본문부터 시작합니다. 요청 문구를 옮기지 말고 # 제목은 주제를 담아 한 번만 씁니다.")
+        parts.append("아래 ## 절 제목을 순서대로 사용합니다. 각 절의 작성 지시는 결과에 옮기지 않습니다.")
+        for name, part in forms.parts(model).items():
+            parts.append(f"## {name}\n  {part['tip']}")
         if model["numbered"]:
             parts.append("제목과 표·그림의 번호는 앱이 붙입니다. 직접 번호를 쓰지 마세요.")
-        if model.get("hint") and model["id"] != "custom":
-            parts.append(model["hint"])
+        if model.get("export") == "pptx":
+            parts.append("각 ## 절은 발표 한 장입니다. '## 절 이름 — 결론이 보이는 짧은 제목'으로 쓰고 절 사이는 빈 줄과 --- 로 나눕니다. "
+                         "한 장에 메시지 하나, 제목은 25자 안팎, 본문은 한 줄 35자 안팎의 항목 1~3개로 씁니다. "
+                         "제목과 같은 문장, 목차, 인사말, 전환 문구와 긴 서술을 빼세요. 중요한 수치, 단위, 비교 기간과 부정·조건은 함께 둡니다. "
+                         "문서 전체를 코드 블록으로 감싸지 마세요.")
+        elif key in ("business", "executive"):
+            parts.append("한 쪽 분량으로 압축합니다. 절마다 짧은 문장이나 항목 세 개 이내로 적습니다.")
+        elif key == "data":
+            parts.append("SQL은 근거 영역에만 둡니다.")
+        elif key in ("meeting", "mail"):
+            parts.append("날짜가 확인된 일정이 여러 개일 때만 timeline 블록을 씁니다.")
         if model["visual"] != "자동":
-            parts.append(f"권장 시각 자료는 {model['visual']}입니다.")
-    parts.extend(model[k] for k in TONE if model[k] != "기본")
+            parts.append(f"권장 시각 자료는 {model['visual']}입니다. 자료가 뒷받침할 때만 넣고 표의 각 행을 문장으로 반복하지 않습니다.")
+    # Keep paragraph breaks explicit even in prose. Do not ask for document structure during a selection edit.
+    parts.append("문단마다 주제 하나를 다루고 문단 사이와 제목·목록·표 앞뒤에 빈 줄을 둡니다. 문장 중간을 강제로 줄바꿈하지 않습니다.")
+    if model["syntax"] == "개조식":
+        parts.append("개조식으로 한 항목에 한 가지 사실만 적습니다. 하위 근거는 한 단계만 들여씁니다.")
+    elif model["syntax"] == "서술형":
+        parts.append("서술형으로 한 문단에 중심 문장 하나와 이를 뒷받침하는 설명을 묶습니다.")
+    if model["density"] == "간결":
+        parts.append("간결하게 씁니다. 문단은 한두 문장으로 끝내고 같은 주장을 되풀이하지 않습니다.")
+    elif model["density"] == "상세":
+        parts.append("상세한 근거와 예외를 분리합니다. 긴 설명은 뜻이 바뀌는 곳에서 새 문단으로 나눕니다.")
+    if model["tone"] != "기본":
+        parts.append("격식을 갖춰 씁니다." if model["tone"] == "격식" else "쉬운 말로 풀어 씁니다.")
     parts.append("근거가 없는 수치나 사실은 만들지 말고 자료가 부족한 곳은 명시하세요.")
     return "\n".join(parts)
 
 
-def check(model, text):
-    """Inspect only top-level sections, never sample headings inside a code block."""
+def check(model, text, result=None):
+    """Validate actual top-level headings, excluding a document title, nested headings and fences."""
     if not model or not model["sections"]:
         return ""
-    titles = [b.label for b in report_layout.blocks(text, False) if b.kind in ("section", "title")]
+    text, _ = report_layout.restore_headings(text, model)
+    items = list(report_layout.blocks(text, False))
+    level = 2 if any(b.level == 2 for b in items) else 1
+    headings = [b for b in items if b.level == level]
+
     def normal(s):
         return re.sub(r"[\W_]", "", s.casefold())
-    actual = [normal(h) for h in titles]
+
+    actual = [normal(h.label) for h in headings]
     indexes, missing = [], []
     for title in model["sections"]:
-        index = next((i for i, h in enumerate(actual) if normal(title) in h), None)
+        token = normal(title)
+        index = next((i for i, h in enumerate(actual) if token and h.startswith(token)), None)
         if index is None:
             missing.append(title)
         else:
@@ -187,18 +217,47 @@ def check(model, text):
         notices.append("빠진 절 " + ", ".join(missing))
     if indexes != sorted(indexes):
         notices.append("절 순서 확인 필요")
-    if model["visual"] == "표" and not any(b["type"] == "table" for b in md.blocks(text)):
+    has_table = any(b.kind == "rows" for b in items)
+    target = None if has_table else forms.result_section(model, result)
+    if target and not any(h.label.strip() == target for h in headings):
+        target = None
+    if model["visual"] == "표" and not has_table and not target:
         notices.append("표 확인 필요")
+    blank, current, count, lines, verbose = [], None, 0, 0, False
+    for block in [*items, None]:
+        if block is None or block.level == level:
+            if current and count == 0 and current.strip() != target:
+                blank.append(current[:48])
+            if model["export"] == "pptx" and (lines > 3 or count > 130):
+                verbose = True
+            current = block.label if block else None
+            count = lines = 0
+        elif current and block.kind in ("text", "code", "rows"):
+            value = block.label.strip()
+            if value and not md._is_rule(value):
+                if block.kind == "text":
+                    count += len(value)
+                    lines += 1
+                else:
+                    count += 1
+    if blank:
+        notices.append("내용 없는 절 " + ", ".join(blank[:3]))
+    if verbose:
+        notices.append("발표 본문 줄이기 · 한 장에 요점 세 가지 이내 권장")
     return " · ".join(notices)
 
 
-def annotated(model, text):
+def annotated(model, text, result=None):
     if not instruction(model):
         return {}
-    fields = {"writing_style": model}
-    if warning := check(model, text):
+    fields = {"writing_style": model,
+              "writing_parts": {title: part["role"] for title, part in forms.parts(model).items()}}
+    text, changes = report_layout.restore_headings(text, model)
+    if changes:
+        fields["writing_headings"] = changes
+    if warning := check(model, text, result):
         fields["style_notice"] = warning
-    if model["numbered"] or model["id"] == "wiki":
+    if model["numbered"] or forms.layout(model) == "wiki":
         fields["report_layout"] = report_layout.view(text, model["numbered"])
     return fields
 
@@ -207,7 +266,7 @@ def hook(project, hub, ask, found):
     model = ask.entry.get("writing_style")
     if not model or not found or getattr(getattr(ask, "note_work", None), "edit", False):
         return {}
-    return annotated(model, found.text)
+    return annotated(model, found.text, getattr(found, "result", None))
 
 
 hook.alone = True

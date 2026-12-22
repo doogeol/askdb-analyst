@@ -479,7 +479,14 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
         ctx.lineWidth = 2 * line;
         ctx.strokeRect(x, y, cw, ch);
         ctx.fillStyle = "#FFFFFF";
-        for (const [hx, hy] of handlePoints([x, y, cw, ch])) ctx.fillRect(hx - 5 * line, hy - 5 * line, 10 * line, 10 * line);
+        ctx.strokeStyle = "#172033";
+        for (const [hx, hy] of handlePoints([x, y, cw, ch])) {
+          const reach = Math.min(8 * line, cw / 5, ch / 5);
+          ctx.beginPath();
+          ctx.arc(Math.max(reach, Math.min(canvas.width - reach, hx)), Math.max(reach, Math.min(canvas.height - reach, hy)), reach - line > 0 ? reach - line : reach, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       } else if (markOf(selected)) {
         const [x, y, mw, mh] = onCanvas(bounds(markOf(selected)));
         ctx.lineWidth = 2 * line;
@@ -525,8 +532,9 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
   function chooseTool(key, keyboard) {
     closeField(true);
     tool = key;
+    canvas.removeAttribute("data-edge");
     if (key === "crop") { selected = 0; cropFrom = state().crop; }
-    update(key === "crop" ? "자를 부분을 끌어서 고르세요. Enter로 정하고 Esc로 되돌립니다." : "");
+    update(key === "crop" ? "테두리의 점을 끌어 범위를 조절하세요. 안쪽을 끌면 이동합니다. Enter로 정하고 Esc로 되돌립니다." : "");
     if (keyboard && (key === "text" || NAMES[key])) addInMiddle(key);
   }
 
@@ -620,8 +628,22 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
     return { x, y, w: Math.round(box.x + box.w) - x, h: Math.round(box.y + box.h) - y };
   }
 
+  function cropHit(from) {
+    const r = cropView(), reach = 22 / scale;
+    const edge = (value, a, b) => {
+      const slack = Math.min(reach, (b - a) / 3);
+      return Math.abs(value - a) <= slack ? "a" : Math.abs(value - b) <= slack ? "b" : "";
+    };
+    const ex = from.y >= r.y - reach && from.y <= r.y + r.h + reach ? edge(from.x, r.x, r.x + r.w) : "";
+    const ey = from.x >= r.x - reach && from.x <= r.x + r.w + reach ? edge(from.y, r.y, r.y + r.h) : "";
+    const [w, hi] = viewSize(shownState());
+    const whole = r.w >= w - 1 && r.h >= hi - 1;
+    const inside = !whole && from.x > r.x && from.x < r.x + r.w && from.y > r.y && from.y < r.y + r.h;
+    return { crop: r, ex, ey, mode: ex || ey ? "edge" : inside ? "move" : "new" };
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || saving || canvas.hasAttribute("data-pan") && e.pointerType === "touch") return;
+    if (drag || !e.isPrimary || e.button !== 0 || saving || canvas.hasAttribute("data-pan") && e.pointerType === "touch") return;
     e.preventDefault();
     if (field) { closeField(true); return; }
     canvas.focus({ preventScroll: true });
@@ -636,21 +658,21 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
       return;
     }
     if (tool === "crop") {
-      const r = cropView(), reach = 22 / scale;
-      const edge = (value, a, b) => (Math.abs(value - a) <= reach ? "a" : Math.abs(value - b) <= reach ? "b" : "");
-      const ex = from.y >= r.y - reach && from.y <= r.y + r.h + reach ? edge(from.x, r.x, r.x + r.w) : "";
-      const ey = from.x >= r.x - reach && from.x <= r.x + r.w + reach ? edge(from.y, r.y, r.y + r.h) : "";
-      const [w, hi] = viewSize(shownState());
-      const whole = r.w >= w - 1 && r.h >= hi - 1;
-      const inside = !whole && from.x > r.x && from.x < r.x + r.w && from.y > r.y && from.y < r.y + r.h;
-      drag = { from, before, state: before, crop: r, ex, ey, mode: ex || ey ? "edge" : inside ? "move" : "new" };
+      drag = { from, before, state: before, ...cropHit(from) };
       return;
     }
     drag = { from, before, state: before, kind: tool };
   });
 
   canvas.addEventListener("pointermove", (e) => {
-    if (!drag) return;
+    if (!e.isPrimary) return;
+    if (!drag) {
+      if (tool === "crop") {
+        const { ex, ey, mode } = cropHit(viewPoint(e));
+        canvas.dataset.edge = ex && ey ? (ex === ey ? "nwse" : "nesw") : ex ? "ew" : ey ? "ns" : mode;
+      } else canvas.removeAttribute("data-edge");
+      return;
+    }
     const to = viewPoint(e), s = drag.before;
     const dx = to.x - drag.from.x, dy = to.y - drag.from.y;
     drag.moved = drag.moved || Math.hypot(dx, dy) * scale > 3;
@@ -665,8 +687,8 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
         const x = Math.max(0, Math.min(w - r.w, r.x + dx)), y = Math.max(0, Math.min(hi - r.h, r.y + dy));
         next = { x1: x, y1: y, x2: x + r.w, y2: y + r.h };
       } else if (drag.mode === "edge") {
-        next = { x1: drag.ex === "a" ? Math.min(to.x, r.x + r.w - MIN_MARK) : r.x, x2: drag.ex === "b" ? Math.max(to.x, r.x + MIN_MARK) : r.x + r.w,
-          y1: drag.ey === "a" ? Math.min(to.y, r.y + r.h - MIN_MARK) : r.y, y2: drag.ey === "b" ? Math.max(to.y, r.y + MIN_MARK) : r.y + r.h };
+        next = { x1: drag.ex === "a" ? Math.min(r.x + dx, r.x + r.w - MIN_MARK) : r.x, x2: drag.ex === "b" ? Math.max(r.x + r.w + dx, r.x + MIN_MARK) : r.x + r.w,
+          y1: drag.ey === "a" ? Math.min(r.y + dy, r.y + r.h - MIN_MARK) : r.y, y2: drag.ey === "b" ? Math.max(r.y + r.h + dy, r.y + MIN_MARK) : r.y + r.h };
       } else next = { x1: drag.from.x, y1: drag.from.y, x2: to.x, y2: to.y };
       drag.state = { ...s, crop: cropOf(next) };
     } else {
@@ -696,8 +718,8 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
       status.textContent = about(selected);
     }
   };
-  canvas.addEventListener("pointerup", () => release(true));
-  canvas.addEventListener("pointercancel", () => release(false));
+  canvas.addEventListener("pointerup", (e) => { if (e.isPrimary) release(true); });
+  canvas.addEventListener("pointercancel", (e) => { if (e.isPrimary) release(false); });
 
   // --- keys ------------------------------------------------------------------------------------------------
 
@@ -822,7 +844,7 @@ function editor(opts, { base, shrunk }, { body, foot, dialog }) {
   const looked = () => { if (!stopped) { paintUnder(); applyButton.disabled = false; } };
   opts.uses().then((found) => { uses = found; looked(); }, () => { usesFailed = true; looked(); });
   footer();
-  update();
+  if (opts.crop) chooseTool("crop", false); else update();
 
   return {
     guard,

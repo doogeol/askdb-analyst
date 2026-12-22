@@ -299,3 +299,29 @@ def test_exception_while_reading_registered_pst_spares_store_and_warehouse(tmp_p
         model.sync(p)
     assert p.warehouse.read_bytes() == before
     assert store.read_bytes() == b"previous mailbox"
+
+
+def test_excluded_file_is_not_prefetched_or_mixed_with_its_namesake(tmp_path, monkeypatch):
+    from askdb import sync_detail
+
+    p = two_folders(tmp_path)
+    model.sync(p)
+    sync_detail.change(p, "first", "same.md", True)
+    skip = tmp_path / "first" / "same.md"
+    skip.write_text("changed", encoding="utf-8")
+    read = ingest.read_within
+    seen = []
+
+    def observe(path, *args, **kwargs):
+        seen.append(path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(ingest, "read_within", observe)
+    model.sync(p)
+    assert skip not in seen
+    assert run_query(p.warehouse, "SELECT source,content FROM docs.chunks")["rows"] == [["second", "second"]]
+    assert sync_detail.page(p, "first", "excluded")["rows"][0]["path"] == "same.md"
+    sync_detail.change(p, "first", "same.md", False)
+    model.sync(p)
+    assert run_query(p.warehouse, "SELECT source,content FROM docs.chunks ORDER BY chunk_id")["rows"] == [
+        ["first", "changed"], ["second", "second"]]

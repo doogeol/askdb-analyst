@@ -48,7 +48,7 @@ def test_a_link_stands_under_the_tables_of_the_reading_and_the_split_view():
     read = static_files()
     wiki, text = read["wiki.js"], read["wikitext.js"]
     assert '"표만 새 창에서 보기"' in text and 'target: "_blank", rel: "noopener"' in text
-    assert 'linkTables(col.querySelector(".wk-read-body"), page.path);' in wiki
+    assert 'linkTables(reader, page.path);' in wiki
     assert "linkTables(renderEditing(edit, value, true), edit.path," in wiki   # 나란히
     assert '/^##\\s+근거\\s*$/m.test(value) ? value.split("\\n") : null' in wiki   # the lines when 근거 may be there
     assert "renderEditing(edit, unmarked(value))," in wiki                      # not the 편집 blocks
@@ -370,3 +370,87 @@ const at = (key, row, col, start = 0, end = start, more = {}) =>
     up, down = {"leave": "up", "caret": "end"}, {"leave": "down", "caret": "start"}
     assert found[4:8] == [up, down, up, down]
     assert found[8:] == [None] * 5
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_merged_spreadsheet_paste_keeps_column_positions_and_ordinary_blanks(tmp_path):
+    html = ('<html xmlns:x="urn:schemas-microsoft-com:office:excel"><table>'
+            '<tr><td rowspan=2>부서</td><td colspan="2">상반기</td><td rowspan="2">비고</td></tr>'
+            '<tr><td>1월</td><td>2월</td></tr><tr><td rowspan=2>기획</td><td>0</td><td>20</td><td></td></tr>'
+            '<tr><td>11</td><td>21</td><td>진행|중</td></tr><tr><td></td><td>12</td><td></td><td>완료</td></tr>'
+            '</table></html>')
+    plain = "부서\t상반기\t\t비고\r\n\t1월\t2월\t\r\n기획\t0\t20\t\r\n\t11\t21\t진행|중\r\n\t12\t\t완료\r\n"
+    found = run_script(tmp_path, {"wikimd.js": "htmlToMarkdown"}, f"""
+const html = {json.dumps(html)}, text = {json.dumps(plain)};
+const run = (s) => htmlToMarkdown(s, text);
+(globalThis.print || console.log)(JSON.stringify([run(html), run(html.replace('rowspan=2', 'rowspan=99999999')),
+  run(html.replace('11', '99')), run(html.replace('urn:schemas-microsoft-com:office:excel',''))]));
+""")
+    expected = ("| 부서 | 상반기 / 1월 | 상반기 / 2월 | 비고 |\n| --- | --- | --- | --- |\n"
+                "| 기획 | 0 | 20 |  |\n| 기획 | 11 | 21 | 진행\\|중 |\n|  | 12 |  | 완료 |")
+    assert found == [expected, None, None, expected]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_wiki_picture_edges_corners_zoom_and_original_size(tmp_path):
+    result = run_script(tmp_path, {"wikiimage.js": "scan, rewrite, dragWidth"}, """
+const source = "![캡처|3840](../assets/00000000000000000000.png)";
+const pic = scan(source, "노트/설명.md")[0];
+const width = (edge, dx, dy) => dragWidth(edge, 400, 200, dx, dy);
+(globalThis.print || console.log)(JSON.stringify([
+  rewrite(pic, {width: 12000}), rewrite(pic, {width: null}),
+  ["e","w","n","s","nw","ne","sw","se"].map(k =>
+    width(k, k.includes("w") ? -60 : 60, k.includes("n") ? -30 : 30)),
+  width("s",0,-40), width("e",-500,0), width("se",50000,25000)
+]));
+""")
+    assert "캡처|12000]" in result[0] and "캡처]" in result[1]
+    assert result[2:] == [[460] * 8, 320, 40, 12000]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_chat_clipboard_uses_cells_without_inserting_markup_or_the_excel_picture(tmp_path):
+    got = run_script(tmp_path, {"pictures.js": "pasted, split"}, r"""
+const copy = (text, html, files = []) => {
+  const data = { files, getData: (kind) => kind === "text/plain" ? text : html };
+  const found = pasted(data);
+  return found.table ? split(found.table).tables[0].rows : found;
+};
+const image = [{type:"image/png"}];
+const excel = '<table><tr><th rowspan="2">분류</th><th colspan="2">실적</th></tr>'
+  + '<tr><th>수량</th><th>금액</th></tr><tr><td rowspan="2">서울</td><td>0</td><td></td></tr>'
+  + '<tr><td>3</td><td>1,000</td></tr></table>';
+const page = '<table><tr><th>도시</th><th>값</th></tr><tr><td><b>가|나</b></td>'
+  + '<td><img src="skip"><script>skip()</script>0</td></tr></table>';
+(globalThis.print || console.log)(JSON.stringify([
+  copy("분류\t실적\t\r\n\t수량\t금액\r\n서울\t0\t\r\n\t3\t1,000", excel, image),
+  copy("도시 값\n가|나 0", page), copy("", page, image),
+  copy("제목\t금액\n\"두\n줄\"\t0", ""), copy("\t코드\n\t다음", ""),
+  copy("문장\n도시 값\n가|나 0", page), copy("", "<p>문장</p>" + page),
+  copy("", '<img src="shot">', image), copy("a\tb", "<table><tr><td>a<td>b</tr></table>"),
+  copy("단어", "<table><tr><td>단어</td></tr></table>"),
+  copy("항목\n하나", "<table><tr><th>항목</th></tr><tr><td>하나</td></tr></table>"),
+  copy("가\t나\n1\t2", page)
+]));
+""")
+    assert got[0] == [["분류", "실적 / 수량", "실적 / 금액"], ["서울", "0", ""], ["서울", "3", "1,000"]]
+    assert got[1] == got[2] == [["도시", "값"], ["가|나", "0"]]
+    assert got[3] == [["제목", "금액"], ["두 줄", "0"]]
+    assert got[4:7] == [{}, {}, {}]
+    assert got[7] == {"files": [{"type": "image/png"}]}
+    assert got[8:] == [[["a", "b"]], {}, [["항목"], ["하나"]], [["가", "나"], ["1", "2"]]]
+
+
+@pytest.mark.skipif(ENGINE is None, reason="no JavaScript engine here")
+def test_chat_paste_respects_the_selection_and_does_not_truncate_an_overlong_table(tmp_path):
+    got = run_script(tmp_path, {"pictures.js": "insert, split"}, r"""
+globalThis.Event = class {};
+const box = {value:"질문교체", selectionStart:2, selectionEnd:4, getAttribute:()=>100,
+  setRangeText(s, a, b) { this.value = this.value.slice(0,a) + s + this.value.slice(b); }, dispatchEvent(){}};
+const table = "| 수량 |\n| --- |\n| 0 |";
+const tooLong = insert(box, "a".repeat(100), true), original = box.value;
+const ok = insert(box, table, true);
+const out = split(box.value + "설명해 줘");
+(globalThis.print || console.log)(JSON.stringify([tooLong, original, ok, out.text, out.tables[0].rows]));
+""")
+    assert got == [False, "질문교체", True, "질문\n[표 1]\n설명해 줘", [["수량"], ["0"]]]

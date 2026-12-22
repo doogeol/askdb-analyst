@@ -436,7 +436,8 @@ def office_text(path: Path) -> str | None:
     return "\n".join(parts)[:MAX_TEXT]
 
 
-def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_table: str | None) -> dict:
+def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_table: str | None,
+                last_row: int) -> dict:
     """A sheet of a workbook as a docs.tables entry: its header and its first rows (the whole sheet is the
     raw table)."""
     from . import tablex
@@ -452,7 +453,7 @@ def sheet_table(title: str, columns: list[str], rows: Path, count: int, raw_tabl
     except (OSError, ValueError):
         pass
     last = _column_name(max(len(columns), 1))
-    return {"origin": "sheet", "kind": "table", "locator": f"{title} · A1:{last}{count + 1}", "page": None,
+    return {"origin": "sheet", "kind": "table", "locator": f"{title} · A1:{last}{last_row}", "page": None,
             "caption": "", "heading": title, "header": columns, "rows": kept, "n_rows": count, "n_cols": len(columns),
             "truncated": count > len(kept), "raw_table": raw_table}
 
@@ -560,6 +561,7 @@ class Loader:
         self.checked: Path | None = None
         self.memory: isolate.Memory | None = None  # files known to be unreadable
         self.produced = 0  # documents, tables and media made: whether a file was read
+        self.sync_rows: list[tuple[str, str, str, str]] = []
         self.files_total = self.files_read = 0
         self.unread: Counter = Counter()  # kinds of reasons of the files that were not read
         # What this sync did with each listed file (READING_KEYS), and the bytes it read from them.
@@ -749,19 +751,39 @@ class Loader:
     def xlsx(self, source: str, path: Path, rel: str, stem: str) -> None:
         """Every sheet with a header row is a table. The workbook is read by the worker
         (isolate.xlsx_sheets), which leaves the rows of each sheet in a file of `tmp`."""
-        sheets = self.reading.parse("xlsx", path, path.stat().st_size, self.tmp, self.parse_base(source))
+        from . import doctables
+
+        size = path.stat().st_size
+        sheets = self.reading.parse("xlsx", path, size, self.tmp, self.parse_base(source))
         try:
-            found = []
-            for title, columns, rows, count in sheets:
+            found, visible = [], []
+            for title, columns, rows, count, last_row, shown, digest in sheets:
                 table = self.name(source, stem, title)
                 self.from_ndjson(table, source, f"{rel}#{title}", columns, Path(rows), count)
                 if self.doc_tables is not None:
+                    visible.append(shown)
                     found.append(sheet_table(title, columns, Path(rows), count,
-                                             table if any(t["table"] == table for t in self.tables) else None))
+                                             table if any(t["table"] == table for t in self.tables) else None, last_row))
             if self.doc_tables is not None:
                 self.doc_tables.add(source, rel, found)
+                # The searchable #tables chunks have no source lines. Wiki citations need a
+                # document with its own line numbers. Use the same redacted, bounded preview.
+                blocks, remaining = [], MAX_TEXT
+                for shown, preview in zip(visible, self.doc_tables.found[source, rel]):
+                    if not shown:
+                        continue
+                    for _, content in doctables.render(preview, Path(rel).name):
+                        remaining -= len(content) + 2
+                        if remaining < 0:
+                            blocks.append("(이후 표는 미리보기 한도를 초과했습니다.)")
+                            break
+                        blocks.append(content)
+                    if remaining < 0:
+                        break
+                if blocks:
+                    self.store_document(source, rel, ".xlsx", None, "\n\n".join(blocks), (size, digest))
         finally:
-            for _, _, rows, _ in sheets:
+            for _, _, rows, *_ in sheets:
                 Path(rows).unlink(missing_ok=True)
         self.embedded_pictures(source, path, rel)  # only after the workbook opened: never out of a locked one
 
@@ -1252,7 +1274,7 @@ def signature(path: Path) -> tuple[int | None, int | None]:
     return info.st_size, info.st_mtime_ns
 
 
-def source_entries(project: Project, source: dict, root: Path, report) -> list[tuple]:
+def source_entries(project: Project, source: dict, root: Path, report, detail=None) -> list[tuple]:
     """What `walk` finds of one source, after its `exclude` and `include`. `report(path, reason)`
     gets the folders that cannot be listed and how many files `include` left out."""
     site = source["type"] == "site"
@@ -1278,6 +1300,12 @@ def source_entries(project: Project, source: dict, root: Path, report) -> list[t
     if include:
         wanted = [e for e in entries if matches(e[1], e[0].name, include)]
         if len(wanted) < len(entries):
+            if detail is not None:
+                from . import sync_detail
+
+                included = {entry[1] for entry in wanted}
+                detail.extend((source["name"], rel, "excluded", sync_detail.REASONS["include"])
+                              for _, rel, _ in entries if rel not in included)
             report("(include)", f"include 에 맞지 않아 제외: {len(entries) - len(wanted)}개")
         entries = wanted
     return entries
@@ -1298,6 +1326,9 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
     """Read the files of one source; one that cannot be read is listed, not raised. Office, PDF,
     Hancom and mail files are checked and parsed by `loader.reading` (a worker process that is
     replaced when a file makes it hang); one known to be unreadable and unchanged is not opened."""
+    from . import sync_detail
+
+    excluded = set(loader.options[name].get("sync_excluded", ()))
     ledgered = loader.options[name]["type"] == "files"
     with Watch(progress, name, len(entries)) as watch:
         loader.reading.step = watch.step
@@ -1314,6 +1345,8 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
             loader.files_total += 1
             loader.reading_counts["listed"] += 1
             made, noted = loader.produced, len(loader.skipped)
+            if rel in excluded:
+                reason = sync_detail.EXCLUDED
             if reason:
                 loader.reading_counts["excluded"] += 1
                 loader.skipped.append({"source": name, "path": rel, "reason": reason})
@@ -1327,6 +1360,10 @@ def load_entries(loader: Loader, name: str, entries: list[tuple], ambiguous: set
                 finally:
                     loader.checked = None
                     watch.end()
+            notes = [item["reason"] for item in loader.skipped[noted:]]
+            reused = loader.cache is not None and (name, rel) in loader.cache.replayed
+            state = sync_detail.outcome(loader.produced > made, reused, notes)
+            loader.sync_rows.append((name, rel, state, sync_detail.reason_text(notes)))
             whole = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
             if loader.produced > made or not whole:  # a file with nothing in it was read too
                 loader.files_read += 1
@@ -1587,6 +1624,7 @@ class SourceRead:
     text_reads: dict = field(default_factory=dict)
     root: Path | None = None
     entries: list | None = None
+    sync_rows: list = field(default_factory=list)
     analytic: bool = False
     pulling: bool = False
     mail: dict | Exception | None = None
@@ -1605,8 +1643,9 @@ class SourceRead:
             return
         name = self.source["name"]
         budget = 8 << 20
+        excluded = set(self.source.get("sync_excluded", ()))
         for path, rel, reason in self.entries:
-            if reason or path.suffix.lower() not in TEXT_EXT or path.suffix.lower() in isolate.RISKY:
+            if reason or rel in excluded or path.suffix.lower() not in TEXT_EXT or path.suffix.lower() in isolate.RISKY:
                 continue
             if (cache and (name, rel) in cache.entries) or memory.key(name, rel) in memory.files:
                 continue
@@ -1664,9 +1703,9 @@ class SourceRead:
             self.report("(소스 전체)", f"갱신 실패, 이전 사본 사용: {exc}"[:250])
         if source["type"] == "github":
             return  # list the tree while holding its lock on the warehouse thread
-        self.entries = source_entries(project, source, self.root, self.report)
+        self.entries = source_entries(project, source, self.root, self.report, self.sync_rows)
         rel = source.get("file")
-        if (rel and mailbox_dir is not None and name not in frozen and (name, rel) not in existing
+        if (rel and rel not in source.get("sync_excluded", ()) and mailbox_dir is not None and name not in frozen and (name, rel) not in existing
                 and Path(rel).name == rel and Path(rel).suffix.lower() in mail.ARCHIVES):
             try:
                 self.mail = mailbox.sync(mailbox_dir, name, rel, self.root / rel,
@@ -1776,6 +1815,7 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                           loader.reading_counts["bytes_read"], len(loader.skipped))
                 loader.options[name] = work.source
                 loader.skipped.extend(work.errors)
+                loader.sync_rows.extend(work.sync_rows)
                 if work.failure is not None:
                     loader.failed_sources.append(name)
                     errors.append(f"{name}: {work.failure}")
@@ -1824,7 +1864,7 @@ def load_prepared(project, loader, work, configured, progress):
             loader.repo_heads[name] = repo_publish.clone_head(project, source)
         if source["type"] == "github":
             record_revision(loader, source, root)
-        entries = work.entries if work.entries is not None else source_entries(project, source, root, report)
+        entries = work.entries if work.entries is not None else source_entries(project, source, root, report, loader.sync_rows)
         if wiki_root is not None:
             entries += gitwiki.entries(project, source, wiki_root, report)
         entries += github_sync.ingest_entries(project, source, pull_here, progress, report)
