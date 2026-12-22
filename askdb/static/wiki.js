@@ -508,6 +508,7 @@ async function load(quiet = false, withPlan = false) {
   }
   if (turn !== app.state.turn || order !== asked || !listing.accept(ticket)) return;
   data = { ...next, pages: next.pages || [], scope: next.scope || [], build: next.build || {} };
+  tree.refreshNoteFolders();
   failed = null;
   if (!data.build.running) { cancelling = false; finishing = false; }
   app.setBadge("wiki", data.pages.filter(needsLook).length);

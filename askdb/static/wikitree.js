@@ -902,15 +902,32 @@ export function createTree(host) {
     return { options, start };
   }
 
+  // A click on the cached list can beat the directory refresh on entering the wiki.
+  // Update only this dialog's destinations, keeping the title, template and format intact.
+  let refreshLocation = null;
   function newNote({ folder, title = "", type = "md", previous = null } = {}) {
-    const { options, start } = noteFolders(folder);
+    let { options, start } = noteFolders(folder);
     const input = h("input", { type: "text", id: "wt-title", maxlength: "120", autocomplete: "off", value: title, autofocus: true, "data-key": "wt-title" });
     const where = h("select", { id: "wt-where", "data-key": "wt-where" },
       options.map((o) => h("option", { value: o.value, selected: o.value === start }, o.text)));
+    const refresh = () => {
+      if (turn !== app.state.turn || !where.closest("dialog[open]")) return;
+      const next = noteFolders().options;
+      if (next.length === options.length && next.every((o, i) => o.value === options[i].value)) return;
+      const before = where.selectedIndex < 0 ? null : where.value;
+      options = next;
+      fill(where, options.map(o => h("option", { value: o.value }, o.text)));
+      // The default "노트" location uses an empty value until the first note is created.
+      if (before === null) where.selectedIndex = -1;
+      else if (before === "" || before === "노트") where.value = options.some(o => o.value === "노트") ? "노트" : "";
+      else where.value = before;
+      if (where.value !== before || where.selectedIndex < 0) where.dispatchEvent(new Event("change"));
+    };
     const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "만들기");
     const { turn, api } = treeAction(), shut = shutting();
     // The model writes the first text of a new page: the same choices, asked in its own dialog.
     const draft = btn("AI에게 초안 시키기", async () => {
+      if (where.selectedIndex < 0) { where.focus(); return; }
       const chosen = { options, folder: where.value, title: input.value.trim(), type: chosenFormat() };
       await shut.close(dialog);   // the next dialog opens only after this one has said it is closed
       if (turn === app.state.turn) host.assistNew(chosen);
@@ -936,15 +953,24 @@ export function createTree(host) {
     const format = h("div", { class: "field", "data-key": "wt-format" }, h("label", { id: "wt-format-label" }, "형식"),
       h("div", { class: "seg", role: "radiogroup", "aria-labelledby": "wt-format-label" }, formats));
     const chosenFormat = () => (format.querySelector("input:checked")?.value === "mdx" && !SYSTEM[where.value] ? "mdx" : "md");
-    const showFormat = () => { format.hidden = !!SYSTEM[where.value]; };
+    const missing = h("p", { role: "alert", hidden: true }, "선택한 폴더가 없습니다. 위치를 다시 선택하세요.");
+    const showFormat = () => {
+      format.hidden = !!SYSTEM[where.value];
+      missing.hidden = where.selectedIndex >= 0;
+    };
     where.addEventListener("change", showFormat);
     showFormat();
     const dialog = openDialog({
-      onClose: (...args) => { release("wiki-new"); return shut.onClose(...args); },
+      onClose: (...args) => {
+        if (refreshLocation === refresh) refreshLocation = null;
+        release("wiki-new");
+        return shut.onClose(...args);
+      },
       title: "새 노트",
-      body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), format, ...template.nodes],
+      body: [field("제목", input, "wt-title"), field("위치", where, "wt-where"), missing, format, ...template.nodes],
       footer: [draft, btn("취소", () => dialog.close()), submit],
       onSubmit: () => {
+        if (where.selectedIndex < 0) { where.focus(); return; }
         if (!input.value.trim()) { dialog.setError(new Error(EMPTY_NAME)); input.focus(); return; }
         busy(submit, async () => {
           dialog.setError(null);
@@ -958,6 +984,7 @@ export function createTree(host) {
         }).catch((error) => dialog.setError(error));
       },
     });
+    refreshLocation = refresh;
   }
 
   // An HTML file becomes a note that shows it (design wiki html 7.2): the file is stored, then the note is made.
@@ -1731,6 +1758,7 @@ export function createTree(host) {
 
   return {
     el, bound, bar, pager, windowOf, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
+    refreshNoteFolders: () => refreshLocation?.(),
     // Page actions are also available when the tree is hidden (mobile or a search result).
     deletePage: (p) => {
       if (p.kind !== "index" && p.path === host.current()) deleteItems([itemOf({ type: "page", p })]);
@@ -1740,6 +1768,7 @@ export function createTree(host) {
     selected: () => selected,
     clearFolder: () => { selected = null; },
     reset: () => {
+      refreshLocation = null;
       for (const node of document.querySelectorAll("#toasts .wk-undo")) node.remove();
       undoing = null; clip = []; dragMany = [];
       start = 0; group = seek = ""; pager.hidden = true; selected = null; sel.clear(); selecting = false; paintBar();

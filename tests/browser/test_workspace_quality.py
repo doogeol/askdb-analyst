@@ -102,11 +102,25 @@ def test_sticky_reset_search_and_color_and_status_in_one_click(workspace):
 @pytest.mark.parametrize("width", [1366, 390])
 def test_wiki_new_note_returns_from_template_manager_with_draft(workspace, tmp_path, width):
     page = workspace(width=width, height=844)
-    (Project(tmp_path / "work" / "shop").wiki / "연구").mkdir(parents=True)
+    # Open the dialog from the cached list before a slow directory refresh finishes.
     enter(page, "wiki")
+    expect(key(page, "wk-new-note")).to_be_visible()
+    enter(page, "ask/new")
+    expect(page.locator("#question")).to_be_visible()
+    (Project(tmp_path / "work" / "shop").wiki / "연구").mkdir(parents=True)
+    pending = []
+    page.route("**/wiki?plan=*", lambda route: pending.append(route), times=1)
+    with page.expect_request(lambda r: "/shop/wiki?" in r.url):
+        enter(page, "wiki")
     key(page, "wk-new-note").click()
     key(page, "wt-title").fill("공급사 미팅")
-    key(page, "wt-where").select_option("연구")
+    where = key(page, "wt-where")
+    where.select_option("terms")
+    expect(where).not_to_contain_text("연구")
+    pending[0].continue_()
+    expect(where).to_contain_text("연구", timeout=2500)
+    expect(where).to_have_value("terms")
+    where.select_option("연구")
     key(page, "wt-format-mdx").check(force=True)
     key(page, "wt-template").select_option(index=1)
     picked = key(page, "wt-template").input_value()
