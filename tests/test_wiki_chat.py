@@ -307,12 +307,14 @@ def test_a_typed_name_goes_through_the_checks(copied, gate, monkeypatch):
         assert post(c, url, {"items": [{"n": 1}]}).json()["made"][0]["path"] == "노트/환불_처리.md"
 
 
-def test_a_build_refuses(copied, gate, monkeypatch):
+def test_a_build_allows_chat_proposals_in_ordinary_folders(copied, gate, monkeypatch):
     with client(copied) as c:
         _, _, url = propose(c, monkeypatch, [NOTE])
         monkeypatch.setattr(web.Hub, "wiki", property(lambda self: {"running": True}), raising=False)
         reply = post(c, url, {"items": [{"n": 1}]})
-        assert (reply.status_code, reply.json()["code"]) == (409, "busy")
+        assert reply.status_code == 200 and not reply.json()["failed"]
+        assert reply.json()["made"][0]["path"] == "업무_규칙/환불_처리.md"
+        assert post(c, url, {"items": [{"n": 1}]}).json() == reply.json()
 
 
 def test_copied_text_names_the_titles_only():

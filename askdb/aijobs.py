@@ -224,6 +224,35 @@ async def save_note(ctx, project, hub, state: dict, result: dict, folder: str) -
     return saved
 
 
+def _saved_notes(project, records: list[dict]) -> dict:
+    """Match each save by job id. Search the wiki once only for missing or moved pages."""
+    from . import wiki, wiki_fs
+    def receipt(page):
+        # A confirmed answer uses send_id, so it never appears as an AI draft.
+        return page.meta.get("ai_created") or page.meta.get("send_id")
+
+    saved = {}
+    missing = set()
+    for record in records:
+        job, path = record["id"], record.get("path")
+        if isinstance(path, str):
+            with contextlib.suppress(OSError, wiki.WikiError):
+                page = wiki.read_page(path, wiki_fs.locate(project, path, "page"), most=2 * wiki.MAX_FRONT)
+                if receipt(page) == job:
+                    saved[job] = {"path": path, "title": page.title}
+                    continue
+        missing.add(job)
+    if missing:
+        for page in wiki.iter_pages(project, bounded=True):
+            job = receipt(page)
+            if isinstance(job, str) and job in missing:
+                saved[job] = {"path": page.rel, "title": page.title}
+                missing.remove(job)
+                if not missing:
+                    break
+    return saved
+
+
 def restore(ctx, project, hub) -> int:
     """After a restart (or a crash between a note's journal and its page): every new note the journal holds is
     written if it is not yet, and shown again as a job until the person has seen it; every dashboard proposal
@@ -232,17 +261,27 @@ def restore(ctx, project, hub) -> int:
         return 0
     hub.ai_restored = True
     written = 0
-    for record in journal_all(project):
-        if record["id"] in hub.ai_jobs:
-            continue
-        was = record.get("path")
-        try:
-            saved = write_note(project, record)
-        except Exception:  # left in the journal: the next start tries again, and nothing is thrown away
-            traceback.print_exc()
-            continue
-        late = not (isinstance(was, str) and was == saved["path"])
-        written += late
+    records = [record for record in journal_all(project) if record["id"] not in hub.ai_jobs]
+    existing = _saved_notes(project, records)
+    for record in records:
+        saved = existing.get(record["id"])
+        if saved and saved["path"] != record.get("path"):
+            # Repair a move or a crash between page creation and recording its path.
+            with contextlib.suppress(OSError):
+                journal_put(project, {**{k: v for k, v in record.items() if k != "_path"},
+                                      "path": saved["path"], "saved_title": saved["title"]})
+        late = saved is None
+        if late:
+            if record.get("path") is not None:
+                # Deleted or temporarily unavailable. Never resurrect the note or
+                # attach its job to a different page that now occupies its path.
+                continue
+            try:
+                saved = write_note(project, record)
+            except Exception:  # left in the journal: the next start tries again
+                traceback.print_exc()
+                continue
+            written += 1
         hub.ai_jobs[record["id"]] = {
             "id": record["id"], "kind": "wiki", "running": False, "stage": None, "progress": None,
             "started_at": record.get("at"), "ended_at": record.get("at"), "error": None, "code": None,

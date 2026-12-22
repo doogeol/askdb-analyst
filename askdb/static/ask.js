@@ -3021,14 +3021,15 @@ function dataNote(project, running) {
 
 // What the held question waits for, in words that change as it goes.
 function waitingFor() {
-  const { project, chats } = app.state;
+  const { project } = app.state;
   const states = trayOf(app.state.cid).map((i) => i.state);
   if (states.includes("uploading")) return "첨부 파일을 올리는 중입니다.";
   if (project?.busy === "sync") {
+    if (project.sync.swapping) return "진행 중인 작업이 이전 자료를 다 읽으면 새 자료를 반영합니다.";
     const info = syncInfo();
     return [info.label, info.detail, project.sync.item, project.sync.current?.step].filter(Boolean).join(" · ");
   }
-  return chats?.busy === "ask" ? "다른 답변이 끝나면 첨부 파일을 읽습니다." : "첨부 파일 읽기를 기다립니다.";
+  return "첨부 파일 읽기를 기다립니다.";
 }
 
 function waitNote(running, built) {
@@ -3224,14 +3225,19 @@ async function settle(batch, controller) {
   if (project.busy === "sync" && !project.sync.auto) {
     // Count new work, never repeated heartbeats. A large file can make progress for up to 15 minutes.
     const step = project.sync.current;
-    if (step?.source === upload.ATTACHMENTS && step.step) {
+    // The sync has finished parsing and is waiting for readers of the old warehouse.
+    // Keep the absolute deadline, without treating this wait as a stalled parser.
+    const swapping = project.sync.swapping && batch.sync && batch.sync === project.sync.sync_id;
+    if (swapping || (step?.source === upload.ATTACHMENTS && step.step)) {
+      const mark = swapping ? "swap:" + batch.sync : [step.path, step.step].join("|");
       for (const item of reading) {
-        const mark = [step.path, step.step].join("|");
-        if (item.mark === mark) continue;
+        if (item.mark === mark || (swapping && !item.rounds)) continue;
         item.mark = mark;
         clearTimeout(item.deadline);
-        item.deadline = setTimeout(() => cancelAttachment(item, "첨부 읽기 제한 시간을 넘겼습니다. 파일을 나눠서 다시 시도하세요."),
-          Math.min(300000, Math.max(0, item.started + 900000 - Date.now())));
+        const remaining = Math.max(0, item.started + 900000 - Date.now());
+        item.deadline = setTimeout(() => cancelAttachment(item, swapping
+          ? "새 자료 반영이 늦어지고 있습니다. 진행 중인 작업이 끝나면 다시 읽어 주세요."
+          : "첨부 읽기 제한 시간을 넘겼습니다. 파일을 나눠서 다시 시도하세요."), swapping ? remaining : Math.min(300000, remaining));
       }
     }
     return;
@@ -3261,7 +3267,7 @@ async function settle(batch, controller) {
   if (last && last === project.sync.sync_id && (project.sync.error || project.sync.cancelled)) {
     return stall(project.sync.error ? "동기화하지 못했습니다. 자료에서 오류를 확인하세요." : "동기화를 중지했습니다.");
   }
-  if (app.state.chats?.busy === "ask") return;
+  // Other conversations may keep using the old warehouse. The server gates its replacement.
   if (pending.some((item) => item.rounds >= 3)) return stall("읽기를 완료하지 못했습니다. 자료에서 오류를 확인하세요.");
   const retry = pending.filter((item) => item.retry);
   try {

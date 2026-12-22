@@ -119,6 +119,59 @@ def test_a_second_press_opens_the_note_and_again_makes_a_numbered_one(project):
     assert len([p for p in wiki.pages(project) if p.meta.get("from_entry") == "e2"]) == 2
 
 
+def test_open_only_follows_a_moved_answer_and_never_saves_or_opens_a_replacement(project):
+    cid = fx.make(project)
+    url = f"{CHATS}/{cid}/entries/e2/wiki-note"
+    with client(project) as c:
+        def lookup():
+            result = c.post(url, json={"lookup_only": True}, headers=POST)
+            assert result.status_code == 200, result.text
+            return result.json()["found"]
+
+        assert lookup() is None
+        first = c.post(url, json={}, headers=POST).json()
+        archive = wiki_fs.new_folder(project, "", "보관")
+        moved = wiki_fs.move(project, first["path"], "page", archive)["path"]
+        renamed = wiki_fs.rename(project, moved, "page", "다른 제목")["path"]
+        assert wiki_fs.new_note(project, first["folder"], first["title"]) == first["path"]
+        assert lookup() == {"path": renamed, "title": "다른 제목"}
+        normal = c.post(url, json={}, headers=POST).json()
+        assert normal["already"] and normal["path"] == renamed
+        assert len([p for p in wiki.pages(project) if p.meta.get("from_entry") == "e2"]) == 1
+        copy = wiki_fs.duplicate(project, renamed)
+        assert "send_id" not in wiki.find(project, copy).meta
+        trash = wiki_fs.delete(project, renamed, "page")
+        assert lookup() is None
+        assert [p.rel for p in wiki.pages(project) if p.meta.get("from_entry") == "e2"] == [copy]
+        assert wiki_fs.restore(project, trash) == renamed
+        assert lookup()["path"] == renamed
+
+
+def test_legacy_saved_note_is_checked_by_chat_and_entry_after_a_move(project):
+    original = wiki_fs.new_page(project, "자료", "원본", "이전 버전", {"from_chat": "chat", "from_entry": "old"})
+    archive = wiki_fs.new_folder(project, "", "보관")
+    moved = wiki_fs.move(project, original, "page", archive)["path"]
+    assert wiki_fs.new_note(project, "자료", "원본") == original
+    entry = {"id": "old", "wiki_sent": {"path": original}}
+    assert wiki_send.existing(project, "chat", entry)["path"] == moved
+    assert wiki_send.existing(project, "other", entry) is None
+    assert wiki_send.existing(project, "chat", {**entry, "id": "other"}) is None
+
+
+def test_moved_explicit_second_save_is_the_one_that_opens(project):
+    cid = fx.make(project)
+    url = f"{CHATS}/{cid}/entries/e2/wiki-note"
+    with client(project) as c:
+        first = c.post(url, json={}, headers=POST).json()
+        second = c.post(url, json={"again": True}, headers=POST).json()
+        assert first["path"] != second["path"]
+        archive = wiki_fs.new_folder(project, "", "후속")
+        moved = wiki_fs.move(project, second["path"], "page", archive)["path"]
+        assert c.post(url, json={"lookup_only": True}, headers=POST).json()["found"]["path"] == moved
+        assert c.post(url, json={}, headers=POST).json()["path"] == moved
+        assert len([p for p in wiki.pages(project) if p.meta.get("from_entry") == "e2"]) == 2
+
+
 def test_a_note_not_remembered_on_the_entry_is_found_by_its_front_matter(project):
     cid = fx.make(project)
     store = chats.ChatStore(project)
@@ -254,6 +307,11 @@ def test_a_report_without_its_chat_entry_is_sent_from_the_research_folder(projec
         twice = c.post(f"{RESEARCH}/{rid}/wiki", json={}, headers=POST).json()
     assert_final(project, got["path"])
     assert twice["already"] is True and research.Store(project, rid).state()["wiki_sent"]["path"] == got["path"]
+    archive = wiki_fs.new_folder(project, "", "보관")
+    moved = wiki_fs.move(project, got["path"], "page", archive)["path"]
+    with client(project) as c:
+        result = c.post(f"{RESEARCH}/{rid}/wiki", json={"lookup_only": True}, headers=POST)
+        assert result.json()["found"]["path"] == moved
 
 
 def test_a_research_without_a_report_is_refused_and_nothing_is_written(project):

@@ -11,6 +11,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import os
 import time
 import traceback
 from functools import partial
@@ -182,6 +183,7 @@ def routes(ctx) -> list:
         plan, scope = planned(project) if wanted else (None, None)
         held = wiki_fs.trash(project, unused=False)["items"]
         return {"pages": pages, "counts": counts, "plan": plan, "scope": scope,
+                "has_guide": os.path.lexists(wiki_guide.guide_dir(project) / wiki_guide.GUIDE_FILE),
                 "folders": wiki_fs.tree(project),
                 "names": names, "ambiguous": ambiguous,
                 "pinned": wiki_fs.pins(project), "requests": wiki_notes.open_requests(project),
@@ -250,6 +252,11 @@ def routes(ctx) -> list:
             if data.get(name) is not None and (type(data[name]) is not int or data[name] < 0):
                 raise ctx.ApiError(400, f"{name}: 0 이상의 정수여야 합니다.")
             versions[name] = data.get(name)
+        basic = data.get("basic", False)
+        if not isinstance(basic, bool):
+            raise ctx.ApiError(400, "basic: true 또는 false여야 합니다.")
+        if basic and any(v is not None for v in versions.values()):
+            raise ctx.ApiError(400, "기본 만들기는 가이드나 개요 버전을 지정할 수 없습니다.")
         most = data.get("max_calls")
         if most is not None and (type(most) is not int or not 0 <= most <= MOST_CALLS):
             raise ctx.ApiError(400, "max_calls: 0 이상의 정수여야 합니다.")
@@ -264,20 +271,23 @@ def routes(ctx) -> list:
         plan, scope = await ctx.blocking(planned, project)
         await autosync.yield_to_person(hub)  # an automatic sync gives way
         await past_index(hub)
-        # No await from here to the task: two requests cannot both pass the checks.
-        ctx.refuse_sync(hub, "동기화가 끝나면 시작할 수 있습니다.")
-        if hub.edit.locked():
-            raise ctx.ApiError(409, "다른 작업이 실행 중입니다.", "busy")
-        if hub.wiki.get("running"):
-            raise ctx.ApiError(409, "이미 위키를 만드는 중입니다.", "busy")
-        if project.root in CLEANING:
-            raise ctx.ApiError(409, "캐시를 정리하는 중입니다. 끝난 뒤에 시작하세요.", "busy")
-        if any(job.get("target") in ("guide:sample", "guide:check") for job in aijobs.running(hub, "wiki_guide")):
-            raise ctx.ApiError(409, "시험 빌드와 가이드 점검이 끝난 뒤에 시작하세요.", "busy")
-        if hub.eval.get("running"):
-            raise ctx.ApiError(409, "평가를 중지한 뒤 위키를 만드세요.", "busy")
-        if ctx.testing():
-            raise ctx.ApiError(409, "연결 테스트 중에는 위키를 만들 수 없습니다.", "busy")
+
+        def check_available():
+            ctx.refuse_sync(hub, "동기화가 끝나면 시작할 수 있습니다.")
+            if hub.edit.locked():
+                raise ctx.ApiError(409, "다른 작업이 실행 중입니다.", "busy")
+            if hub.wiki.get("running"):
+                raise ctx.ApiError(409, "이미 위키를 만드는 중입니다.", "busy")
+            if project.root in CLEANING:
+                raise ctx.ApiError(409, "캐시를 정리하는 중입니다. 끝난 뒤에 시작하세요.", "busy")
+            if any(job.get("target") in ("guide:sample", "guide:check") for job in aijobs.running(hub, "wiki_guide")):
+                raise ctx.ApiError(409, "시험 빌드와 가이드 점검이 끝난 뒤에 시작하세요.", "busy")
+            if hub.eval.get("running"):
+                raise ctx.ApiError(409, "평가를 중지한 뒤 위키를 만드세요.", "busy")
+            if ctx.testing():
+                raise ctx.ApiError(409, "연결 테스트 중에는 위키를 만들 수 없습니다.", "busy")
+
+        check_available()
         if not project.warehouse.is_file():
             raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         if not ai["ready"]:
@@ -288,7 +298,9 @@ def routes(ctx) -> list:
         sources = [name for name in known if name in chosen]
         if not sources:
             raise ctx.ApiError(400, "읽을 문서가 있는 자료를 고르세요.", "no_documents")
-        await ctx.blocking(guided, project, versions)
+        await ctx.blocking(guided, project, versions, basic)
+        # A second request may have started while we read the guide. No await after this last check.
+        check_available()
         wiki_build.save_selection(project, sources)
         scope = [{**item, "selected": item["source"] in sources} for item in scope]
         state = {"running": True, "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": None,
@@ -304,9 +316,9 @@ def routes(ctx) -> list:
         task.add_done_callback(lambda done: state.update(running=False))
         return {}, 202
 
-    def guided(project, versions: dict) -> None:
-        """The refusals of a guided build, before it starts (design wiki guide §4.6): what the request names must be
-        what is saved, a project with no pages needs a guide, a closed type needs its outline confirmed."""
+    def guided(project, versions: dict, basic: bool) -> None:
+        """Allow a first build without a guide only on an explicit basic request. Never ignore a guide that
+        appeared while that dialog was open. Older callers retain their existing version checks."""
         try:
             guide = wiki_guide.load(project)
             outline = wiki_guide.load_outline(project, guide) if guide else None
@@ -315,10 +327,12 @@ def routes(ctx) -> list:
         if guide is None:
             if versions["guide_version"] is not None:
                 raise ctx.ApiError(409, "가이드가 바뀌었습니다. 다시 확인한 뒤 시작하세요.", "guide_changed")
-            if any(page.kind != "index" for page in wiki.pages(project)):
-                return  # a wiki built before guides: as ever
+            if basic or any(page.kind != "index" for page in wiki.pages(project)):
+                return
             raise ctx.ApiError(409, "먼저 위키 가이드를 만드세요: 주제 한 문장과 유형이면 됩니다.", "guide_required")
-        if versions["guide_version"] is None:  # the request does not ask for the guide: today's build
+        if basic:
+            raise ctx.ApiError(409, "가이드가 바뀌었습니다. 다시 확인한 뒤 시작하세요.", "guide_changed")
+        if versions["guide_version"] is None:  # legacy unguided request
             return
         if guide["type"] in wiki_guide.CLOSED_TYPES and not (outline and outline.get("accepted")):
             raise ctx.ApiError(409, "개요를 확정한 뒤에 시작하세요.", "outline_required")

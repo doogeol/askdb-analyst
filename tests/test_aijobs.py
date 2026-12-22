@@ -443,3 +443,42 @@ def test_a_dashboard_proposal_comes_back_after_a_restart(tmp_path, monkeypatch):
         assert [(j["kind"], j["result"]["proposal"], j["ask"]) for j in found] == [("dash", "a" * 16, "매출 보기")]
         post(c, f"{JOBS}/{found[0]['id']}/cancel")
         assert not (dash_ai.folder(p) / f"{'a' * 16}.json").exists()
+
+
+def test_restart_tracks_unseen_note_by_job_after_move_and_delete(project, model):
+    model.reply = NEW_REPLY
+    with client(project.root.parent) as c:
+        job = post(c, AI, {"mode": "new", "ask": "환불 문서", "evidence": False}).json()["id"]
+        original = done_all(c)[0]["result"]["saved"]["path"]
+        folder = wiki_fs.new_folder(project, "", "분류")
+        moved = post(c, API + "/tree/move-many", {"items": [{"path": original, "type": "page"}], "to": folder})
+        path = moved.json()["moved"][0]["path"]
+        assert jobs(c)[0]["result"]["saved"]["path"] == path
+        assert wiki_fs.new_note(project, "", "환불 정리") == original
+    with client(project.root.parent) as c:
+        again = jobs(c)
+        assert len(again) == 1 and again[0]["id"] == job and again[0]["result"]["saved"]["path"] == path
+        assert not again[0]["result"]["recovered"]
+    copy = wiki_fs.duplicate(project, path)
+    assert "ai_created" not in wiki.find(project, copy).meta
+    # A change outside the live API left the old journal behind.
+    wiki_fs.delete(project, path, "page", wiki.sha(wiki.find(project, path).raw))
+    with client(project.root.parent) as c:
+        assert not jobs(c)
+        assert {p.rel for p in wiki.pages(project) if p.kind == "note"} == {copy, original}
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_restart_repairs_receipt_if_creation_won_the_race_with_a_crash(project, model, sent):
+    job = "0123456789abcdef"
+    meta = {"from_chat": "chat", "from_entry": "answer", "send_id": job} if sent else None
+    aijobs.journal_put(project, {"id": job, "title": "작업 노트", "text": "본문", "path": None,
+                                 "sent": {"meta": meta} if sent else None})
+    path = wiki_fs.new_ai_page(project, "", "작업 노트", "본문", job, extra=meta)
+    with client(project.root.parent) as c:
+        assert jobs(c)[0]["result"]["saved"]["path"] == path
+        assert aijobs.journal_all(project)[0]["path"] == path
+    wiki_fs.delete(project, path, "page", wiki.sha(wiki.find(project, path).raw))
+    with client(project.root.parent) as c:
+        assert not jobs(c)
+        assert not (project.wiki / path).is_file()

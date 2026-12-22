@@ -217,3 +217,88 @@ def test_the_actions_of_an_answer(browser, server):
     page.click("[data-key$=nc-fix] >> nth=0")
     page.wait_for_selector("#dlg[open]")
     page.close()
+
+
+def test_new_chat_during_answer_keeps_origin_and_cancels_only_selected_chat(browser, tmp_path, monkeypatch):
+    """Two exchanges on the same note use separate conversations, even while both are running."""
+    import asyncio
+    import secrets
+    import socket
+    import threading
+    import time
+    from unittest.mock import AsyncMock
+
+    import uvicorn
+
+    from askdb import agent, chats, web
+    from askdb.config import Project
+
+    project = Project(tmp_path / "ws/p")
+    project.init()
+    note_server.make_wiki(project)
+    first = note_server.seed(project)
+    release = threading.Event()
+
+    async def answer(*args, **kwargs):
+        while not release.is_set():
+            await asyncio.sleep(.05)
+        return agent.Answer(text="기존 대화에 남아야 하는 답변입니다."), None
+
+    monkeypatch.setenv("ASKDB_BACKEND", "claude_api")
+    monkeypatch.setattr(agent, "credentials_ready", lambda: True)
+    monkeypatch.setattr(web, "answered", answer)
+    monkeypatch.setattr(web.ctxwindow, "ask_anthropic", AsyncMock())
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port, token = listener.getsockname()[1], secrets.token_hex(16)
+        app = web.create_app(project.root.parent, port, token)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        page = None
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                time.sleep(.05)
+            page = open_note(browser, {"url": f"http://127.0.0.1:{port}/?token={token}"}, tab="chat")
+            page.set_default_timeout(8000)
+            page.wait_for_selector(".nc-turn")
+            page.fill(".nc-input", "첫 대화의 질문")
+            page.click("[data-key=nc-send]")
+            page.wait_for_selector("[data-key=nc-stop]")
+            page.click("[data-key=nc-new]")
+            page.wait_for_selector(".nc-empty")
+            assert not page.locator(".nc-pending").count()
+            page.fill(".nc-input", "두 번째 대화의 질문")
+            with page.expect_response(lambda r: r.url.endswith("/note-chats") and r.request.method == "POST") as made:
+                page.click("[data-key=nc-send]")
+            second = made.value.json()["node"]["id"]
+            assert first != second
+            page.wait_for_selector("[data-key=nc-stop]")
+            page.click("[data-key=nc-list]")
+            assert "첫 대화의 질문" in page.inner_text(f"[data-key=nc-chat-{first}]")
+            assert "두 번째 대화의 질문" in page.inner_text(f"[data-key=nc-chat-{second}]")
+            page.click(f"[data-key=nc-chat-{first}]")
+            page.locator(".nc-pending", has_text="첫 대화의 질문").wait_for()
+            page.click("[data-key=nc-list]")
+            page.click(f"[data-key=nc-chat-{second}]")
+            page.locator(".nc-pending", has_text="두 번째 대화의 질문").wait_for()
+            with page.expect_response(lambda r: r.url.endswith("/cancel")) as stopped:
+                page.click("[data-key=nc-stop]")
+            assert stopped.value.url.endswith(f"/chats/{second}/cancel")
+            page.locator(".nc-turn", has_text=chats.STOPPED).wait_for()
+            release.set()
+            page.click("[data-key=nc-list]")
+            page.click(f"[data-key=nc-chat-{first}]")
+            page.locator(".nc-turn", has_text="기존 대화에 남아야 하는 답변").wait_for()
+            stored = chats.ChatStore(project)
+            assert stored.entries(first)[-1]["question"] == "첫 대화의 질문"
+            assert [e["error"] for e in stored.entries(second)] == [chats.STOPPED]
+            assert not page.errors
+        finally:
+            release.set()
+            if page:
+                page.close()
+            server.should_exit = True
+            thread.join(10)

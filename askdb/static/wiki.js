@@ -32,7 +32,7 @@ import { assistAt, assistJobs, initAssist, openAssist, openJobAt, refresh, syncA
 import { hold as holdItems } from "./aijobs.js";
 import { openShare, shareChip } from "./wikishare.js";
 import { guideCheck } from "./wikiguidecheck.js";
-import { batchWords, enter as guideEnter, initGuide, leftover, makeGuide, paintWhy, resultLines, retrofitCard, retrofitOf } from "./wikiguide.js";
+import { batchWords, enter as guideEnter, initGuide, leftover, paintWhy, resultLines } from "./wikiguide.js";
 import { hooks as faithfulHooks, exportPdf } from "./wikiapps.js";
 import { canZoom, createZoom, readView } from "./wikizoom.js";
 import { WHOLE, assetUrl, createInfo, createPreview, grow, grownOutline, hooks as viewHooks, imagePath, infoButton, linkKey, onGrown,
@@ -68,7 +68,6 @@ const SEARCH_AFTER = 250;
 
 
 let app, root, body, grid, side, searchInput, filterSeg, card, list, main, col, tree, info;
-let retro = null, retroFor = "";   // the card of a wiki with pages and no guide: the guide it was drawn from, the project it was asked for
 let dueButton, why;
 let confirmBox;
 let comments;
@@ -140,7 +139,7 @@ export function init(given) {
       const shown = col.querySelector("[data-key=wk-ai]");   // in place: nothing else of the page is drawn again
       if (shown && page?.data) shown.replaceWith(assistButton());
     } });
-  initGuide(app, { blocked, started: afterStart, reload: () => { retro = null; retroFor = ""; load(); } });   // 위키 가이드 (wikiguide.js)
+  initGuide(app, { blocked, started: afterStart, reload: () => load() });   // 위키 가이드 (wikiguide.js)
   // 설정 › 위키 changed the note size limit: the counts and the next save use it before the listing is read again
   app.wikiLimitChanged = (limit) => {
     if (data?.limits) data.limits.edit = limit;
@@ -523,7 +522,6 @@ async function load(quiet = false, withPlan = false) {
   confirmBox.paint();
   paintHeadActions();
   paintBody();
-  askRetro();
   followEntry(wasBuilding && !building());
   if (renamed) redrawLinks();
   schedule();
@@ -635,21 +633,7 @@ function paintEmpty() {
 // --- the build card -----------------------------------------------------------------------------
 
 function paintCard() {
-  fill(card, building() ? runningCard() : [retro && retrofitCard(retro, () => { retro = null; paintCard(); }), resultCard()]);
-}
-
-// Pages and no guide: ask once per project whether the card is to be shown (it is gone once the person sets it aside).
-function askRetro() {
-  const id = app.state.id;
-  if (!data?.pages.length || building() || retroFor === id) return;
-  retro = null;
-  retroFor = id;
-  const turn = app.state.turn;
-  retrofitOf().then((found) => {
-    if (turn !== app.state.turn || !visible || retroFor !== id) return;
-    retro = found;
-    if (data && !building()) paintCard();
-  });
+  fill(card, building() ? runningCard() : resultCard());
 }
 
 function runningCard() {
@@ -752,9 +736,8 @@ async function openBuild(button) {
   if (turn !== app.state.turn || !visible || !data || !data.plan) return;
   // The button was disabled meanwhile: the dialog is to give the keyboard back to it.
   document.querySelector(`[data-key="${key}"]`)?.focus({ preventScroll: true });  // the card is in the sidebar
-  // A guide opens its summary, no guide and no pages the wizard; pages without a guide keep today's dialog.
-  const entry = await guideEnter({ pages: data.pages.length });
-  if (entry.took || turn !== app.state.turn || !visible || !data) return;
+  // Existing guides still open for reading and editing. New wikis use the ordinary build dialog.
+  if (data.has_guide) return guideEnter();
   const scope = data.scope, plan = data.plan || {};
   const boxes = scope.map((s, i) => h("input", { type: "checkbox", value: s.source, checked: !!s.selected,
     "data-key": `wk-scope-${i}` }));
@@ -789,17 +772,15 @@ async function openBuild(button) {
           : h("p", { class: "help" }, "읽을 문서가 있는 자료가 없습니다.")),
       planLine,
       h("div", { class: "field" }, h("label", { for: "wk-minutes" }, "시간 한도"), minutes),
-      entry.server && !entry.server.guide && h("div", { class: "row wk-noguide" },
-        h("span", { class: "help grow" }, "가이드 없이 만듭니다"),
-        btn("가이드 만들기", () => { dialog.close(); makeGuide(entry.server); }, { kind: "small", attrs: { "data-key": "wk-guide-make" } })),
       h("p", { class: "help" }, `선택한 자료의 문서 내용(비밀값은 가림)이 ${connection}로 전송됩니다. 원본 파일은 보내지 않습니다.`),
       reason,
     ],
     footer: [btn("취소", () => dialog.close()), start],
     onSubmit: () => {
+      if (turn !== app.state.turn) { dialog.close(); return; }
       if (start.disabled) return;
       busy(start, async () => {
-        await app.api(`${app.base()}/wiki/build`, "POST", { sources: picked(),
+        await app.api(`${app.base()}/wiki/build`, "POST", { sources: picked(), basic: true,
           ...(minutes.value ? { minutes: Number(minutes.value) } : {}) });
         if (turn !== app.state.turn) return;
         dialog.close();
@@ -2001,8 +1982,8 @@ function barOf(found, edit, view, editable) {
     ...(found.kind !== "index" ? [{ label: "복사본 만들기", icon: "copy", hint: `${MOD_WORD}+Shift+S`, key: "wk-menu-copy", onSelect: copyPage }] : []),
     ...(editable && found.kind !== "index" && !found.built ? [{ label: typeOf(page.path) === "mdx" ? "마크다운으로 바꾸기" : "MDX로 바꾸기",
       icon: "edit", key: "wk-menu-convert", onSelect: () => tree.convertPage(entryOf(page.path) || { ...page.data, path: page.path }) }] : []),
-    { label: "가이드 준수 점검", icon: "check", key: "wk-guide-check",
-      onSelect: () => guideCheck(app, { current: found.kind !== "index" ? found.path : "", open: go, changed: afterCheck }) },
+    ...(data?.has_guide ? [{ label: "가이드 준수 점검", icon: "check", key: "wk-guide-check",
+      onSelect: () => guideCheck(app, { current: found.kind !== "index" ? found.path : "", open: go, changed: afterCheck }) }] : []),
     { label: "인쇄", icon: "print", hint: `${MOD_WORD}+P`, key: "wk-menu-print", onSelect: printPage },
     { label: "PDF로 저장", icon: "down", key: "wk-menu-pdf", onSelect: pdfPage },
     { label: "공유…", icon: "export", key: "wk-menu-share", onSelect: sharePage },

@@ -16,7 +16,13 @@ const defaults = (app) => {
     view: "ask",
     intro: "연결된 모델에 대화의 제목과 첫 질문만 보냅니다(최근 200개까지). 답변과 결과 데이터는 보내지 않습니다.",
     start: () => app.api(`${app.base()}/chats/organize`, "POST", { background: true }),
-    apply: (plan) => app.mutateChats(() => app.api(`${app.base()}/chats/organize/apply`, "POST", { folders: plan })),
+    apply: (plan) => {
+      const { id, turn } = app.state;
+      return app.mutateChats(() => {
+        if (id !== app.state.id || turn !== app.state.turn) throw new Error("프로젝트가 바뀌어 정리를 중단했습니다.");
+        return app.api(`${app.base(id)}/chats/organize/apply`, "POST", { folders: plan });
+      });
+    },
     undo: (done) => undo(app, app.base(), done),
     count: (done) => Object.keys(done.moved).length,
   };
@@ -39,6 +45,7 @@ async function openProposal(app, job) {
     for (let n = 0; n < 200 && app.state.id !== job.project; n++) await new Promise((resolve) => setTimeout(resolve, 50));
   }
   await refreshJobs(job.project);
+  if (app.state.id !== job.project) return;
   const now = jobById(job.id);
   if (!now) { toast("이미 처리했거나 없는 정리 제안입니다."); return; }
   const state = stateOf(now);
@@ -57,7 +64,7 @@ async function openProposal(app, job) {
 // request and closes at once: the proposal is made in the background (aijobs.js), and nothing moves until 적용.
 export function openOrganize(app, how = {}) {
   how = registerOrganize(app, how);
-  const project = app.state.id;
+  const project = app.state.id, turn = app.state.turn;
   const ask = h("button", { type: "submit", class: "btn primary" }, "제안 받기");
   const dialog = openDialog({
     title: "AI로 정리하기",
@@ -68,6 +75,7 @@ export function openOrganize(app, how = {}) {
     ],
     footer: [btn("취소", () => dialog.close()), ask],
     onSubmit: () => {
+      if (project !== app.state.id || turn !== app.state.turn) { dialog.close(); return; }
       busy(ask, () => how.start()).then((reply) => {
         added(project, { id: reply.id, kind: "organize", target: how.target, title: how.noun === "노트" ? "위키 노트 정리" : "대화 정리" });
         dialog.close();
@@ -78,6 +86,8 @@ export function openOrganize(app, how = {}) {
 }
 
 function review(app, how, proposal, job = null) {
+  const { id, turn } = app.state;
+  const current = () => app.state.id === id && app.state.turn === turn;
   if (!proposal.folders.length) {
     const dialog = openDialog({ title: "AI로 정리하기",
       body: h("p", null, `모델이 옮길 만한 묶음을 찾지 못했습니다. ${how.noun}가 더 쌓인 뒤 다시 해 보세요.`),
@@ -145,6 +155,7 @@ function review(app, how, proposal, job = null) {
     // 닫기 keeps the proposal (the indicator opens it again); 버리기 throws it away
     footer: [job && btn("버리기", () => { dialog.close(); discardJob(job); }), btn("닫기", () => dialog.close()), ok],
     onSubmit: () => {
+      if (!current()) { dialog.close(); return; }
       const plan = [];
       for (const [at, group] of groups.entries()) {
         const chats = items.filter((i) => i.on && i.group === at).map((i) => (how.entry ? how.entry(i) : i.id));
@@ -159,9 +170,10 @@ function review(app, how, proposal, job = null) {
         plan.push({ name, existing: group.existing, chats });
       }
       busy(ok, () => how.apply(plan)).then((done) => {
+        if (!current()) return;
         dialog.close();
         if (job) discardJob(job);
-        toast(`${how.noun} ${how.count(done)}개를 정리했습니다.`, { ms: 9000, action: { label: "되돌리기", onclick: () => how.undo(done) } });
+        toast(`${how.noun} ${how.count(done)}개를 정리했습니다.`, { ms: 9000, action: { label: "되돌리기", onclick: () => current() && how.undo(done) } });
       }, dialog.setError);
     },
   });
@@ -169,6 +181,7 @@ function review(app, how, proposal, job = null) {
 
 // Every conversation back where it was; the folders this made are removed when they are empty again.
 async function undo(app, base, done) {
+  const turn = app.state.turn;
   const back = new Map();
   for (const [id, parent] of Object.entries(done.moved)) {
     if (!back.has(parent)) back.set(parent, []);
@@ -176,10 +189,13 @@ async function undo(app, base, done) {
   }
   try {
     await app.mutateChats(async () => {
-      for (const [parent, ids] of back) await app.api(`${base}/chats/bulk`, "POST", { ids, parent });
-      if (done.created.length) await app.api(`${base}/chats/bulk-delete`, "POST", { ids: done.created });
+      for (const [parent, ids] of back) {
+        if (turn !== app.state.turn) return;
+        await app.api(`${base}/chats/bulk`, "POST", { ids, parent });
+      }
+      if (turn === app.state.turn && done.created.length) await app.api(`${base}/chats/bulk-delete`, "POST", { ids: done.created });
     });
-    toast("정리하기 전으로 되돌렸습니다.");
+    if (turn === app.state.turn) toast("정리하기 전으로 되돌렸습니다.");
   } catch (error) {
     toast(error.message || String(error));
   }

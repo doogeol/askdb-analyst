@@ -141,9 +141,10 @@ def test_the_result_card_says_what_the_build_did_not_do():
 def test_wiki_js_has_only_the_entry_points():
     wiki = read("wiki.js")
     assert 'from "./wikiguide.js"' in wiki
-    assert "guideEnter({ pages: data.pages.length })" in wiki and "makeGuide(entry.server)" in wiki
-    assert "가이드 없이 만듭니다" in wiki and "paintWhy(why, found)" in wiki
+    assert "data.has_guide" in wiki and "guideEnter()" in wiki and "paintWhy(why, found)" in wiki
+    assert "makeGuide(" not in wiki and "wk-guide-make" not in wiki and "가이드 없이 만듭니다" not in wiki
     assert 'registerKind("wiki_guide"' in JS
+    assert 'S.fresh && btn("AI가 가이드 초안 만들기"' in JS
 
 
 def test_there_is_no_auto_confirm_of_drafts():
@@ -198,7 +199,7 @@ def test_the_retrofit_card_and_its_prefill():
     assert 'api("/wiki/guide/card", "POST", { dismiss: true })' in JS and 'api("/wiki/outline/from-pages", "POST", {})' in JS
     assert "from_pages: true" in JS
     wiki = read("wiki.js")
-    assert "retrofitCard(retro" in wiki and "retrofitOf()" in wiki
+    assert "retrofitCard(" not in wiki and "retrofitOf()" not in wiki
 
 
 def test_the_summary_has_batches_reuse_and_the_cache():

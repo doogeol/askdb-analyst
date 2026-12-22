@@ -1084,6 +1084,68 @@ def test_a_project_without_pages_and_without_a_guide_needs_one(project, held):
         refused(c, 409, "guide_changed", guide_version=1)  # a version of a guide that is not there
 
 
+def test_explicit_basic_build_starts_on_an_empty_wiki(project, held, monkeypatch):
+    with client(project.root.parent) as c:
+        assert not c.get(API).json()["has_guide"]
+        refused(c, 400, "bad_request", basic="true")
+        refused(c, 400, "bad_request", basic=True, guide_version=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(backends, "current", lambda: ({}, CHOICE, {"ready": False, "reason": "연결 필요"}))
+            refused(c, 409, "ai_not_ready", basic=True)
+        assert not held.calls
+        held.model = False
+        try:
+            assert post(c, API + "/build", {"sources": ["shop"], "basic": True}).status_code == 202
+            refused(c, 409, "busy", basic=True)
+        finally:
+            held.model = True
+        done = until(lambda: (d := c.get(API).json())["build"]["running"] is False and d)
+        assert done["pages"] and not done["build"]["error"]
+        assert "guide" not in done["build"]["result"] and not done["has_guide"]
+        assert wiki_guide.load(project) is None
+
+
+def test_concurrent_basic_build_starts_only_once(project, held, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    # Make both requests read the same project state before either can start its build.
+    read = wiki_guide.load
+    both = Barrier(2, timeout=5)
+
+    def simultaneous(project):
+        guide = read(project)
+        both.wait()
+        return guide
+
+    with client(project.root.parent) as c:
+        c.get(API)
+        held.model = False
+        try:
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
+                patch.setattr(wiki_guide, "load", simultaneous)
+                calls = [workers.submit(post, c, API + "/build", {"sources": ["shop"], "basic": True}) for _ in range(2)]
+                replies = sorted((call.result() for call in calls), key=lambda r: r.status_code)
+            assert [r.status_code for r in replies] == [202, 409]
+            assert replies[1].json()["code"] == "busy"
+        finally:
+            held.model = True
+        until(lambda: not c.get(API).json()["build"]["running"])
+
+
+def test_basic_build_refuses_a_guide_saved_since_the_dialog_opened(project, held):
+    with client(project.root.parent) as c:
+        assert not c.get(API).json()["has_guide"]
+        guide = put_guide(project, mkguide())
+        assert c.get(API).json()["has_guide"]
+        refused(c, 409, "guide_changed", basic=True)
+        assert wiki_guide.load(project) == guide and not held.calls
+        raw = wiki_guide.guide_dir(project) / wiki_guide.GUIDE_FILE
+        raw.write_bytes(b"type: [")
+        refused(c, 409, "bad_guide", basic=True)
+        assert raw.read_bytes() == b"type: [" and not held.calls
+
+
 def test_a_wiki_with_pages_still_builds_without_a_guide(project, held, scripted):
     unguided(project)
     with client(project.root.parent) as c:

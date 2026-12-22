@@ -12,8 +12,6 @@ from starlette.routing import Route
 
 from . import agent, chats, model, wiki, wiki_chat, wiki_send, web_wiki_tree
 
-BUILDING = "위키를 만드는 중입니다. 끝난 뒤 다시 누르세요."
-
 
 def routes(ctx) -> list:
     def asked(data: dict) -> list[dict]:
@@ -58,10 +56,9 @@ def routes(ctx) -> list:
             raise ctx.ApiError(404, "제안을 찾을 수 없습니다.", "not_found")
         if await ctx.blocking(wiki.reserved, project):
             raise ctx.ApiError(409, wiki.RESERVED_MESSAGE, "reserved_name")
-        if hub.wiki.get("running"):
-            raise ctx.ApiError(409, BUILDING, "busy")
+        # wiki_chat.make creates notes exclusively in personal folders under wiki.lock.
         done, failed = await web_wiki_tree.gated(
-            ctx, hub, project, True, make, project, store, cid, eid, [(item, notes[item["n"]]) for item in items],
+            ctx, hub, project, False, make, project, store, cid, eid, [(item, notes[item["n"]]) for item in items],
             wiki_chat.from_peer(entries, eid, project))
         return {"made": done, "failed": failed}
 
@@ -112,6 +109,10 @@ async def send_now(ctx, name: str, project, hub, store, cid: str, entry: dict, d
     """The note made now under the person's lock (one quick write: no model, no wait for a build or another job), the
     entry told which note it is, the folder remembered, the warehouse brought up to date after the reply.
     `remember(result)`: where the note is kept when there is no chat entry (a report not posted)."""
+    if ctx.boolean(data, "lookup_only", False):
+        # An open request must never create a replacement after a move or deletion.
+        async with hub.edit:
+            return {"found": await ctx.blocking(wiki_send.existing, project, cid, entry)}
     folder = data.get("folder")
     if folder is not None and not (isinstance(folder, str) and len(folder) <= 400):
         raise ctx.ApiError(400, "folder: 폴더 이름을 적으세요.")

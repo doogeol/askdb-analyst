@@ -144,14 +144,33 @@ export function createTree(host) {
   let later = false;
   let typed = "", typedAt = 0, swallow = false, press = null;
 
-  const api = (path, method = "GET", body) => app.api(`${app.base()}/wiki${path}`, method, body);
+  // A dialog, a queued write and all its undo steps belong to the project where they started.
+  function treeAction() {
+    const { id, turn } = app.state, base = app.base(id);
+    const check = () => {
+      if (id !== app.state.id || turn !== app.state.turn) throw new Error("프로젝트가 바뀌어 작업을 중단했습니다.");
+    };
+    const api = async (path, method = "GET", body) => {
+      check();
+      const result = await app.api(`${base}/wiki${path}`, method, body);
+      check();
+      return result;
+    };
+    return { turn, api };
+  }
   const say = (error) => toast(error?.message || String(error), { ms: 6000 });
   // A toast with `되돌리기`; while it is shown, Ctrl+Z in the tree does the same.
   let undoing = null;   // {node, run}
-  function undoToast(message, run) {
-    const mine = { node: null, run: () => { undoing = null; run(); } };
+  function undoToast(turn, message, run) {
+    if (turn !== app.state.turn) return;
+    const project = app.state.id;
+    const mine = { node: null, run: () => {
+      if (mine === undoing) undoing = null;
+      if (turn === app.state.turn && project === app.state.id) run();
+    } };
     toast(message, { ms: 8000, action: { label: "되돌리기", onclick: mine.run } });
     mine.node = document.getElementById("toasts")?.lastElementChild || null;
+    mine.node?.classList.add("wk-undo");
     undoing = mine;
   }
   function onUndoKey(e) {
@@ -714,12 +733,12 @@ export function createTree(host) {
 
   // The sha the person saw: the open page's (or its edit's base), so that a change made elsewhere meanwhile is refused.
   // Only a page that is not open is read now.
-  const pageSha = async (path) => host.heldSha?.(path) || (await api(`/pages/${urlOf(path)}`)).sha;
+  const pageSha = async (api, path) => host.heldSha?.(path) || (await api(`/pages/${urlOf(path)}`)).sha;
 
   // The two-step of a rename or a move: ask what the links would do (dry), let the person decide, then do it.
   // `release`: closes the dialog the person is in; the preview opens after it is gone (one dialog element serves
   // all, and a close that is still on its way would end the preview too).
-  async function change(route, body, word, release, what = "") {
+  async function change(api, route, body, word, release, what = "") {
     const dry = await api(route, "POST", { ...body, links: true, dry: true });
     let links = true;
     const asked = !!dry.changed?.length;
@@ -767,6 +786,7 @@ export function createTree(host) {
   // After a change: the listing again, the open page followed to its new path, the keyboard on the row.
   // `titles`: [old, new] of a page renamed, so that an open text follows the heading the server changed.
   async function settle(turn, { gone = "", from = "", to = "", focus = "", page = false, folder = false, titles = null } = {}) {
+    if (turn !== app.state.turn) return;
     host.leaving?.(gone || from);   // the old path is not read again while the listing is refreshed
     await host.reload();
     host.leaving?.("");
@@ -787,7 +807,7 @@ export function createTree(host) {
   }
 
   async function moveTo(item, to, { quiet = false } = {}) {
-    const turn = app.state.turn, from = item.path;
+    const { turn, api } = treeAction(), from = item.path;
     // A move rewrites the page's own links on the server: typed text is written first, or the move does not happen.
     if (host.flushUnder && !(await host.flushUnder(from))) {
       toast("저장하지 못한 글이 있어 옮기지 않았습니다.");
@@ -796,8 +816,8 @@ export function createTree(host) {
     host.leaving?.(from);   // no save by the old address meanwhile
     try {
       const body = { path: from, type: item.type, to };
-      if (item.type === "page") body.sha = await pageSha(from);
-      const done = await change("/tree/move", body, "옮기기", undefined,
+      if (item.type === "page") body.sha = await pageSha(api, from);
+      const done = await change(api, "/tree/move", body, "옮기기", undefined,
         `'${item.title}' → '${to ? folderName(to) : "위키 맨 위"}'`);
       if (!done) return false;
       if (turn !== app.state.turn) return true;
@@ -805,7 +825,7 @@ export function createTree(host) {
       await settle(turn, { from, to: done.path, focus: done.path, page: item.type === "page", folder: item.type === "folder" });
       if (quiet) return true;
       const where = to ? folderName(to) : "위키 맨 위";
-      undoToast(`${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
+      undoToast(turn, `${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
         () => undoMove({ ...item, path: done.path }, dirOf(from)));
       return true;
     } catch (error) {
@@ -822,7 +842,7 @@ export function createTree(host) {
   }
 
   async function duplicate(item) {
-    const turn = app.state.turn;
+    const { turn, api } = treeAction();
     if (host.flushUnder && !(await host.flushUnder(item.path))) {
       toast("저장하지 못한 글이 있어 복사본을 만들지 않았습니다.");
       return;
@@ -838,6 +858,7 @@ export function createTree(host) {
   }
 
   async function pin(p, pinned) {
+    const { api } = treeAction();
     try {
       const done = await api("/pin", "POST", { path: p.path, pinned });
       host.data().pinned = done.pinned || [];
@@ -891,7 +912,7 @@ export function createTree(host) {
     const where = h("select", { id: "wt-where", "data-key": "wt-where" },
       options.map((o) => h("option", { value: o.value, selected: o.value === start }, o.text)));
     const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "만들기");
-    const turn = app.state.turn, shut = shutting();
+    const { turn, api } = treeAction(), shut = shutting();
     // The model writes the first text of a new page: the same choices, asked in its own dialog.
     const draft = btn("AI에게 초안 시키기", async () => {
       const chosen = { options, folder: where.value, title: input.value.trim(), type: chosenFormat() };
@@ -939,7 +960,7 @@ export function createTree(host) {
   // The last one made is opened. A file whose note could not be made is left to the sweep of unused files.
   function uploadHtml({ folder } = {}) {
     const { start } = noteFolders(folder);
-    const turn = app.state.turn;
+    const { turn, api } = treeAction();
     const picker = h("input", { type: "file", multiple: true, hidden: true, accept: ".html,.htm,text/html",
       "data-key": "wk-html-file" });
     picker.addEventListener("cancel", () => picker.remove());
@@ -984,7 +1005,7 @@ export function createTree(host) {
       ...choices.map(({ path }) => ({ path, text: folderLabel(path) }))].map((o) =>
       h("option", { value: o.path, selected: o.path === start }, o.text)));
     const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "만들기");
-    const turn = app.state.turn, shut = shutting();
+    const { turn, api } = treeAction(), shut = shutting();
     const dialog = openDialog({
       onClose: shut.onClose,
       title: "새 폴더",
@@ -1010,7 +1031,7 @@ export function createTree(host) {
     const input = h("input", { type: "text", id: "wt-name", maxlength: page ? "120" : "60", autocomplete: "off",
       value: item.title, autofocus: true, "data-key": "wt-name" });
     const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok" }, "바꾸기");
-    const turn = app.state.turn, shut = shutting();
+    const { turn, api } = treeAction(), shut = shutting();
     const dialog = openDialog({
       onClose: shut.onClose,
       title: "이름 바꾸기",
@@ -1031,8 +1052,8 @@ export function createTree(host) {
           }
           host.leaving?.(item.path);
           const body = { path: item.path, type: item.type, [page ? "title" : "name"]: value };
-          if (page) body.sha = await pageSha(item.path);
-          const done = await change("/tree/rename", body, "바꾸기", () => shut.close(dialog), `'${item.title}' → '${value}'`);
+          if (page) body.sha = await pageSha(api, item.path);
+          const done = await change(api, "/tree/rename", body, "바꾸기", () => shut.close(dialog), `'${item.title}' → '${value}'`);
           if (!done) return;
           if (turn !== app.state.turn) return;
           await shut.close(dialog);
@@ -1050,12 +1071,13 @@ export function createTree(host) {
   // person sees it: the symbols that get a `\`, the notes of the lowering, the links of other pages that are fixed.
   async function convertDialog(item) {
     if (item.type !== "page" || item.built) return;
-    const from = item.path, to = typeOf(from) === "mdx" ? "md" : "mdx", turn = app.state.turn;
+    const from = item.path, to = typeOf(from) === "mdx" ? "md" : "mdx";
+    const { turn, api } = treeAction();
     // as a rename: typed text is written first, or nothing is changed
     if (host.flushUnder && !(await host.flushUnder(from))) { toast("저장하지 못한 글이 있어 형식을 바꾸지 않았습니다."); return; }
     let plan;
     try {
-      plan = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(from), dry: true, links: true });
+      plan = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(api, from), dry: true, links: true });
     } catch (error) { say(error); return; }
     if (turn !== app.state.turn) return;
     const words = to === "mdx"
@@ -1084,7 +1106,7 @@ export function createTree(host) {
         busy(submit, async () => {
           dialog.setError(null);
           host.leaving?.(from);
-          const done = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(from), links: linked > 0 ? box.checked : true });
+          const done = await api("/tree/convert", "POST", { path: from, to, sha: await pageSha(api, from), links: linked > 0 ? box.checked : true });
           if (turn !== app.state.turn) return;
           if (done.failed?.length) toast(`링크 ${num(done.failed.length)}곳을 고치지 못했습니다`, { ms: 6000 });
           await shut.close(dialog);
@@ -1127,7 +1149,7 @@ export function createTree(host) {
     }
     const choice = () => radios.find((r) => r.input.checked);
     const submit = h("button", { type: "submit", class: "btn primary", "data-key": "wt-ok", disabled: true }, "옮기기");
-    const turn = app.state.turn, shut = shutting();
+    const { turn, api } = treeAction(), shut = shutting();
     const dialog = openDialog({
       onClose: shut.onClose,
       title: "옮기기",
@@ -1147,8 +1169,8 @@ export function createTree(host) {
           }
           host.leaving?.(item.path);
           const body = { path: item.path, type: item.type, to: chosen.c.path };
-          if (item.type === "page") body.sha = await pageSha(item.path);
-          const done = await change("/tree/move", body, "옮기기", () => shut.close(dialog),
+          if (item.type === "page") body.sha = await pageSha(api, item.path);
+          const done = await change(api, "/tree/move", body, "옮기기", () => shut.close(dialog),
             `'${item.title}' → '${chosen.c.path ? folderName(chosen.c.path) : "위키 맨 위"}'`);
           if (!done) return;
           if (turn !== app.state.turn) return;
@@ -1156,7 +1178,7 @@ export function createTree(host) {
           if (item.type === "folder") rekey(item.path, done.path);
           await settle(turn, { from: item.path, to: done.path, focus: done.path, page: item.type === "page", folder: item.type === "folder" });
           const where = chosen.c.path ? folderName(chosen.c.path) : "위키 맨 위";
-          undoToast(`${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
+          undoToast(turn, `${item.title}${objectParticle(item.title)} ${where}${toParticle(where)} 옮겼습니다`,
             () => undoMove({ ...item, path: done.path }, dirOf(item.path)));
         }).catch((error) => dialog.setError(error)).finally(() => host.leaving?.(""));
       },
@@ -1199,7 +1221,7 @@ export function createTree(host) {
     const folders = items.filter((i) => i.type === "folder");
     const inside = folders.reduce((n, i) => n + (i.count || 0), 0);
     const submit = h("button", { type: "submit", class: "btn danger", "data-key": "wt-ok" }, "삭제");
-    const turn = app.state.turn, shut = shutting();
+    const { turn, api } = treeAction(), shut = shutting();
     const shared = h("p", { hidden: true }, "공유 링크도 함께 꺼집니다. 되살려도 링크는 돌아오지 않습니다.");
     app.api(`${app.base()}/wiki/shares`).then((found) => {
       shared.hidden = !found.links.some((link) => items.some((i) => link.path === i.path || (i.type === "folder" && link.path.startsWith(`${i.path}/`))));
@@ -1254,13 +1276,13 @@ export function createTree(host) {
           await afterMany(turn, [], removed);
           said(done.failed.filter((f) => f.code !== "not_found"));
           if (done.ids.length) {
-            undoToast(removed.length === 1 && one ? "휴지통으로 옮겼습니다" : `${num(removed.length)}개를 휴지통으로 옮겼습니다`, async () => {
+            undoToast(turn, removed.length === 1 && one ? "휴지통으로 옮겼습니다" : `${num(removed.length)}개를 휴지통으로 옮겼습니다`, async () => {
               try {
                 const back = [];
                 for (const id of done.ids) back.push(await api(`/trash/${encodeURIComponent(id)}/restore`, "POST", {}));
-                const turnBack = app.state.turn, [done] = back;   // `done` of the one restored item
-                if (back.length === 1 && done.path) {   // one item: shown again where it is, a .md or .mdx page or a folder
-                  await settle(turnBack, { focus: done.path, page: isPage(done.path), folder: !isPage(done.path) });
+                const turnBack = app.state.turn, [restored] = back;
+                if (back.length === 1 && restored.path) {   // one item: shown again where it is, a .md or .mdx page or a folder
+                  await settle(turnBack, { focus: restored.path, page: isPage(restored.path), folder: !isPage(restored.path) });
                 } else {
                   await host.reload();
                   paint();
@@ -1278,7 +1300,7 @@ export function createTree(host) {
   // --- the trash ---------------------------------------------------------------------------------
 
   async function openTrash(focusKey = "") {
-    const turn = app.state.turn;
+    const { turn, api } = treeAction();
     let found;
     try {
       found = await api("/trash");
@@ -1454,6 +1476,7 @@ export function createTree(host) {
 
   // After several changes: the listing again, an open page followed to where it went.
   async function afterMany(turn, moved, gone = []) {
+    if (turn !== app.state.turn) return;
     const now0 = host.current();
     const own = moved.find((m) => now0 && within(now0, m.from)) || gone.find((g) => now0 && within(now0, g));
     host.leaving?.(typeof own === "string" ? own : own?.from || "");
@@ -1472,11 +1495,12 @@ export function createTree(host) {
     app.treeChanged?.("wiki");   // other windows read the tree again
   }
 
-  const itemsBody = async (items) => Promise.all(items.map(async (i) => ({ path: i.path, type: i.type,
-    ...(i.type === "page" ? { sha: await pageSha(i.path) } : {}) })));
+  const itemsBody = async (api, items) => Promise.all(items.map(async (i) => ({ path: i.path, type: i.type,
+    ...(i.type === "page" ? { sha: await pageSha(api, i.path) } : {}) })));
 
-  async function flushAll(items) {
+  async function flushAll(turn, items) {
     for (const item of items) {
+      if (turn !== app.state.turn) return false;
       if (host.flushUnder && !(await host.flushUnder(item.path))) {
         toast("저장하지 못한 글이 있어 옮기지 않았습니다.");
         return false;
@@ -1491,23 +1515,24 @@ export function createTree(host) {
     const m = model();
     items = items.filter((i) => verdict(i, to, m).ok);
     if (!items.length) { toast("그 위치로는 옮길 수 없습니다."); return false; }
-    const turn = app.state.turn;
-    if (!(await flushAll(items))) return false;
+    const { turn, api } = treeAction();
+    if (!(await flushAll(turn, items))) return false;
     try {
-      const done = await api("/tree/move-many", "POST", { items: await itemsBody(items), to, links: true });
+      const done = await api("/tree/move-many", "POST", { items: await itemsBody(api, items), to, links: true });
       sel.clear();
       paintBar();
       await afterMany(turn, done.moved);
       said(done.failed);
       if (done.moved.length) {
         const where = to ? folderName(to) : "위키 맨 위";
-        undoToast(`${num(done.moved.length)}개를 ${where}${toParticle(where)} 옮겼습니다`, async () => {
+        undoToast(turn, `${num(done.moved.length)}개를 ${where}${toParticle(where)} 옮겼습니다`, async () => {
           const back = new Map();
           for (const mv of done.moved) back.set(dirOf(mv.from), [...(back.get(dirOf(mv.from)) || []), { path: mv.path, type: mv.type }]);
           try {
             for (const [dir, list] of back) {
               const undone = await api("/tree/move-many", "POST", { items: list, to: dir, links: true });
               await afterMany(turn, undone.moved);
+              if (undone.failed.length) { said(undone.failed); return; }
             }
             toast("되돌렸습니다");
           } catch (error) { say(error); }
@@ -1526,6 +1551,7 @@ export function createTree(host) {
   }
 
   async function pinMany(items) {
+    const { turn, api } = treeAction();
     const pages = items.filter((i) => i.type === "page");
     if (!pages.length) return;
     const current = host.data().pinned || [];
@@ -1536,7 +1562,7 @@ export function createTree(host) {
         host.data().pinned = done.pinned || [];
       }
       paint();
-      undoToast(`${num(pages.length)}개를 ${on ? "고정했습니다" : "고정에서 풀었습니다"}`, async () => {
+      undoToast(turn, `${num(pages.length)}개를 ${on ? "고정했습니다" : "고정에서 풀었습니다"}`, async () => {
         try {
           for (const i of pages) host.data().pinned = (await api("/pin", "POST", { path: i.path, pinned: !on })).pinned || [];
           paint();
@@ -1546,6 +1572,7 @@ export function createTree(host) {
   }
 
   function moveManyDialog(items) {
+    const turn = app.state.turn;
     const m = model();
     items = items.filter((i) => !(i.type === "page" && i.built));
     if (!items.length) return;
@@ -1560,7 +1587,7 @@ export function createTree(host) {
       title: "옮기기",
       body: [h("p", null, `선택한 ${num(items.length)}개를 옮길 폴더를 고르세요. 링크도 함께 고칩니다.`), select],
       footer: [btn("취소", () => dialog.close()), ok],
-      onSubmit: () => { busy(ok, () => moveMany(items, select.value)).then(dialog.close, dialog.setError); },
+      onSubmit: () => { busy(ok, () => turn === app.state.turn && moveMany(items, select.value)).then(dialog.close, dialog.setError); },
     });
   }
 
@@ -1629,13 +1656,13 @@ export function createTree(host) {
       target: "organize:wiki",
       view: "wiki",
       intro: "연결된 모델에 노트의 제목과 폴더 경로만 보냅니다(최근 200개까지). 노트 본문은 보내지 않습니다.",
-      start: () => api("/organize", "POST", { background: true }),
+      start: () => treeAction().api("/organize", "POST", { background: true }),
       // what the proposal saw of each note: the server moves it only if it is still so (not changed, moved or open)
       entry: (item) => ({ id: item.id, sha: item.sha ?? null, first: item.first ?? null }),
       apply: async (plan) => {
-        const turn = app.state.turn;
+        const { turn, api } = treeAction();
         const items = plan.flatMap((g) => g.chats.map((c) => ({ path: c.id || c, type: "page" })));
-        if (!(await flushAll(items))) throw new Error("저장하지 못한 글이 있어 옮기지 않았습니다.");
+        if (!(await flushAll(turn, items))) throw new Error("저장하지 못한 글이 있어 옮기지 않았습니다.");
         const done = await api("/organize/apply", "POST", { folders: plan });
         await afterMany(turn, done.moved.map((m) => ({ from: m.from, path: m.path, type: "page" })));
         said(done.failed);
@@ -1643,15 +1670,22 @@ export function createTree(host) {
       },
       count: (done) => done.moved.length,
       undo: async (done) => {
-        const turn = app.state.turn;
+        const { turn, api } = treeAction();
         try {
           const back = new Map();
           for (const mv of done.moved) back.set(mv.folder, [...(back.get(mv.folder) || []), { path: mv.path, type: "page" }]);
-          for (const [dir, list] of back) await afterMany(turn, (await api("/tree/move-many", "POST", { items: list, to: dir, links: true })).moved);
-          if (done.created.length) await api("/tree/delete-many", "POST", { items: done.created.map((path) => ({ path, type: "folder" })) });
+          for (const [dir, list] of back) {
+            const undone = await api("/tree/move-many", "POST", { items: list, to: dir, links: true });
+            await afterMany(turn, undone.moved);
+            if (undone.failed.length) { said(undone.failed); return; }
+          }
+          // A new note could have arrived in this folder since the original move.
+          const cleanup = done.created.length && await api("/tree/delete-many", "POST", {
+            items: done.created.map((path) => ({ path, type: "folder" })), empty_only: true });
           await host.reload();
           paint();
-          toast("정리하기 전으로 되돌렸습니다.");
+          if (cleanup && cleanup.failed.length) said(cleanup.failed);
+          else toast("정리하기 전으로 되돌렸습니다.");
         } catch (error) { say(error); }
       },
     };
@@ -1708,7 +1742,12 @@ export function createTree(host) {
     convertPage: (p) => convertDialog({ type: "page", path: p.path, title: p.title, built: !!p.built, p }),
     selected: () => selected,
     clearFolder: () => { selected = null; },
-    reset: () => { start = 0; group = seek = ""; pager.hidden = true; selected = null; sel.clear(); selecting = false; paintBar(); rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound); },
+    reset: () => {
+      for (const node of document.querySelectorAll("#toasts .wk-undo")) node.remove();
+      undoing = null; clip = []; dragMany = [];
+      start = 0; group = seek = ""; pager.hidden = true; selected = null; sel.clear(); selecting = false; paintBar();
+      rowFocus = ""; wanted = null; drag = null; stopHover(); fill(el); boundFor = ""; bound.hidden = true; fill(bound);
+    },
     // Opens the folder of a page and marks it, so that the row is seen when the page is chosen elsewhere.
     follow: (path) => { seek = `p:${path}`; selected = null; if (dirOf(path)) fold.open(dirOf(path), { quiet: true }); },
   };

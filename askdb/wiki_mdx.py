@@ -62,6 +62,6 @@ def convert(project, path: str, to: str, sha=None, links: bool = True, dry: bool
             wiki.write_file(file, written)
         wiki_fs.put(file, file.with_name(name))
         relinked = wiki_fs.relink(project, {rel: new_rel}, {}, links, False)   # after the move, before pins and drafts
-        wiki_fs.drop_drafts(project, rel)
+        wiki_fs.drop_drafts(project, rel, moved_to=new_rel)
         wiki_fs.follow(project, rel, new_rel, folder=False)
         return {**done, "links": relinked, **relinked}

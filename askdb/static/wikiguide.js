@@ -110,18 +110,20 @@ export function initGuide(given, given_hooks) {
 
 export const readGuide = () => api("/wiki/guide");
 
-// "위키 만들기": a guide opens its summary, none (and no pages) the wizard. With pages and no guide nothing opens:
-// the caller shows today's dialog and offers `makeGuide(server)`.
-export async function enter({ pages = 0 } = {}) {
-  let server = null;
+// Open a saved guide only. A failed read must not silently switch to a basic build.
+export async function enter() {
+  const turn = app.state.turn;
   try {
-    server = await readGuide();
-  } catch {
-    return { took: false, server: null };
+    const server = await readGuide();
+    if (turn !== app.state.turn) return;
+    if (server.guide) openSummary(server);
+    else {
+      toast(server.problems?.[0] || "저장된 가이드가 바뀌었습니다. 다시 열어 주세요.");
+      hooks.reload();
+    }
+  } catch (error) {
+    if (turn === app.state.turn) toast(error.message);
   }
-  if (server.guide) { openSummary(server); return { took: true, server }; }
-  if (!pages) { openWizard(server, {}); return { took: true, server }; }
-  return { took: false, server };
 }
 
 export const makeGuide = (server) => openWizard(server, { fromPages: true });
@@ -169,7 +171,7 @@ async function openFromJob(job) {
   let server = null;
   try { server = await readGuide(); } catch (error) { toast(error.message); return; }
   const kind = job.target === "guide:sample" ? "sample" : job.target === "guide:outline" ? "outline" : "draft";
-  if (kind !== "draft" && !server.guide) { toast("먼저 가이드를 저장하세요."); return; }
+  if (!server.guide) { toast("저장된 가이드가 없습니다."); return; }
   if (kind === "sample" && !server.outline?.items?.length) { toast("먼저 개요를 확정하세요."); return; }
   openWizard(server, { step: { draft: 0, outline: 3, sample: 4 }[kind], job: { kind, id: job.id } });
 }
@@ -295,8 +297,10 @@ export function openSummary(server, { notice } = {}) {
         if (["guide_changed", "outline_required", "guide_required"].includes(error.code)) {
           try {   // the message first, then the guide as it is now
             const fresh = await readGuide();
-            if (fresh.guide) openSummary(fresh, { notice: error.message });
-            else openWizard(fresh, {});
+            if (fresh.guide) { openSummary(fresh, { notice: error.message }); return; }
+            dialog.close();
+            toast(error.message);
+            hooks.reload();
             return;
           } catch { /* the plain error below */ }
         }
@@ -688,7 +692,7 @@ function stepOne(S) {
     textField(S, "subject", "이 위키는 무엇에 관한 것인가요? *", { max: 200, key: "wg-subject", help: "한 문장으로 적어 주세요." }),
     textField(S, "goal", "이 위키로 무엇을 하려 하나요?", { max: 120, key: "wg-goal" }),
     audience,
-    draftBlock(S));
+    (S.fresh || S.watch.draft) && draftBlock(S));
 }
 
 function draftBlock(S) {
@@ -697,11 +701,11 @@ function draftBlock(S) {
   const applied = S.draftLine;
   return h("section", { class: "wg-draft", "aria-label": "AI 초안" },
     h("div", { class: "row" },
-      btn("AI가 가이드 초안 만들기", (event) => startDraft(S, event.currentTarget), { attrs: { "data-key": "wg-draft", disabled: running || !!blocked } }),
+      S.fresh && btn("AI가 가이드 초안 만들기", (event) => startDraft(S, event.currentTarget), { attrs: { "data-key": "wg-draft", disabled: running || !!blocked } }),
       running && btn("중지", () => stopJob(S, "draft"), { kind: "small", glyph: "stop", attrs: { "data-key": "wg-draft-stop" } })),
     running && h("p", { class: "wg-running", role: "status" }, glyph({ state: "running", since: S.since.draft || Date.now() }),
       "AI가 초안을 만드는 중입니다. 창을 닫아도 계속하고, 끝나면 알려 드립니다."),
-    h("p", { class: "help" }, `${S.opts.fromPages ? "모델 호출 1회 · 문서 제목과 종류만 보냅니다" : "모델 호출 1회 · 문서 제목과 앞부분만 보냅니다"}${blocked ? ` · ${blocked}` : ""}`),
+    S.fresh && h("p", { class: "help" }, `${S.opts.fromPages ? "모델 호출 1회 · 문서 제목과 종류만 보냅니다" : "모델 호출 1회 · 문서 제목과 앞부분만 보냅니다"}${blocked ? ` · ${blocked}` : ""}`),
     S.fail.draft && callout("crit", S.fail.draft),
     applied && callout("info", applied.map((line) => h("p", null, line))));
 }

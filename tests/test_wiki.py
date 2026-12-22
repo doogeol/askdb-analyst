@@ -1252,15 +1252,14 @@ def test_web_tree_refusals(project, scripted):
             assert (reply.status_code, reply.json()["applies"]) == (201, "next_sync"), (path, reply.text)
         hub.sync["running"] = False
         before = files(project)
-        # a build running: rename, move, delete, restore, purge are refused; a new note and a save are not
+        # The builder owns generated pages. A move into a generated folder is protected too.
         hub.wiki = {"running": True}
-        building = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
-        for path, data in (("/tree/rename", {"path": note, "type": "page", "title": "y", "sha": sha}),
+        built_sha = c.get(f"{API}/pages/{TERM}").json()["sha"]
+        for path, data in (("/tree/rename", {"path": TERM, "type": "page", "title": "y", "sha": built_sha}),
                            ("/tree/move", {"path": note, "type": "page", "to": "terms", "sha": sha}),
-                           ("/tree/delete", {"path": note, "type": "page", "sha": sha}),
-                           ("/trash/20260101-000000-abcdef/restore", None), ("/trash/20260101-000000-abcdef/purge", None),
-                           ("/trash/purge", None)):
-            assert refused(409, "busy", path, data)["error"] == building
+                           ("/tree/delete", {"path": TERM, "type": "page", "sha": built_sha})):
+            assert "위키 만들기" in refused(409, "busy", path, data)["error"]
+        refused(409, "stale", "/tree/rename", {"path": note, "type": "page", "title": "y", "sha": "stale"})
         assert files(project) == before
         assert post(c, API + "/tree/note", {"folder": "", "title": "빌드 중"}).status_code == 201
         assert post(c, f"{API}/pages/{note}", {"action": "save", "sha": sha, "text": "# 메모\n빌드 중에 저장\n"}).status_code == 200
@@ -1497,7 +1496,7 @@ def test_dry_run_works_during_a_sync(project, scripted):
             assert r.status_code == 200 and r.json()["path"] == "노트/새.md"
             r = post(c, API + "/tree/move", {"path": note, "type": "page", "to": "terms", "sha": sha, "dry": True})
             assert r.status_code == 200
-            assert post(c, API + "/tree/rename", {"path": note, "type": "page", "title": "새", "sha": sha}).status_code == 409
+            assert post(c, API + "/tree/move", {"path": note, "type": "page", "to": "terms", "sha": sha}).status_code == 409
         finally:
             hub.sync["running"] = False
             hub.wiki = {}
@@ -1572,3 +1571,39 @@ def test_bounded_listing_can_reload_a_large_note_after_the_shared_budget(tmp_pat
     [note] = wiki.pages(project)
     assert note.partial and note.big and note.title == "example"
     assert wiki.whole(note).raw == body
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_ordinary_notes_remain_editable_while_building(project, held, cancel):
+    has_guide(project)
+    held.model = False
+    with client(project.root.parent) as c:
+        original = post(c, API + "/tree/note", {"folder": "", "title": "메모"}).json()["path"]
+        other = post(c, API + "/tree/note", {"folder": "", "title": "삭제할 글"}).json()["path"]
+        folder = post(c, API + "/tree/folder", {"name": "보관"}).json()["path"]
+        assert post(c, API + "/build", {"sources": ["shop"]}).status_code == 202
+        until(lambda: held.calls)
+
+        def change(action, path, **data):
+            sha = c.get(f"{API}/pages/{path}").json()["sha"]
+            result = post(c, API + "/tree/" + action, {"path": path, "type": "page", "sha": sha, **data})
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        try:
+            renamed = change("rename", original, title="바뀐 제목")["path"]
+            moved = change("move", renamed, to=folder)["path"]
+            removed = change("delete", other)["id"]
+            assert post(c, f"{API}/trash/{removed}/restore").json()["path"] == other
+            removed = change("delete", other)["id"]
+            assert post(c, f"{API}/trash/{removed}/purge").status_code == 200
+            assert c.get(API).json()["build"]["running"]
+            if cancel:
+                assert post(c, API + "/build/cancel").json()["cancelled"]
+        finally:
+            held.model = True
+        result = built(c)
+        assert result["build"]["result"]["stopped"] == ("cancel" if cancel else "done")
+        paths = {p["path"] for p in result["pages"]}
+        assert moved in paths and not paths.intersection((original, renamed, other))
+        assert "# 바뀐 제목" in text(project, moved)

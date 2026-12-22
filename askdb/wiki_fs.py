@@ -454,7 +454,7 @@ def duplicate(project: Project, path: str) -> str:
         suffix = " (사본)"
         title = f"{page.title[:MAX_TITLE - len(suffix)]}{suffix}"
         meta = {key: value for key, value in page.meta.items()
-                if key not in ("built_from", "auto_sha", "sources", "aliases")}
+                if key not in ("built_from", "auto_sha", "sources", "aliases", "ai_created", "send_id")}
         meta.update(title=title, status="draft", updated=dt.date.today().isoformat())
         rel = wiki.nfc(path).rpartition("/")[0]
         written = wiki.rewrite(page, meta)
@@ -1075,6 +1075,19 @@ def trashed(project: Project, identifier) -> Path:
     raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
 
 
+def trash_payload(folder: Path, kind: str) -> Path:
+    """The one real document or directory held here, without following links."""
+    payload = folder / "payload"
+    if not wiki.real_folder(payload, folder):
+        raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
+    with os.scandir(payload) as found:
+        held = [Path(item.path) for item in found]
+    if len(held) != 1 or not (wiki.real_file(held[0]) and wiki.page_ext(held[0].name) if kind == "page"
+                              else wiki.real_folder(held[0], payload)):
+        raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
+    return held[0]
+
+
 def restore(project: Project, identifier) -> str:
     with wiki.lock(project):
         folder = trashed(project, identifier)
@@ -1085,15 +1098,8 @@ def restore(project: Project, identifier) -> str:
         if kind not in ("page", "folder") or not isinstance(rel, str) or len(rel) > 400:
             raise error(400, "bad_request", "휴지통의 기록이 올바르지 않습니다.")
         segments = wiki.nfc(rel).split("/")
-        payload = folder / "payload"
-        if not wiki.real_folder(payload, folder):
-            raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
-        with os.scandir(payload) as found:
-            held = [Path(item.path) for item in found]
+        held = trash_payload(folder, kind)
         bad = error(400, "bad_request", "휴지통의 기록이 올바르지 않습니다.")
-        if len(held) != 1 or not (wiki.real_file(held[0]) and wiki.page_ext(held[0].name) if kind == "page"
-                                  else wiki.real_folder(held[0], payload)):
-            raise error(404, "not_found", "휴지통에서 찾을 수 없습니다.")
         parents = segments[:-1]
         if not all(plain(segment) for segment in segments) or len(parents) > wiki.MAX_DEPTH:
             raise bad
@@ -1105,9 +1111,9 @@ def restore(project: Project, identifier) -> str:
         if kind == "page" and wiki.MAX_PAGES is not None and count(project) >= wiki.MAX_PAGES:
             raise error(409, "full", TEXT["full"])
         if kind == "folder":
-            if len(parents) + survey(held[0])[2] > wiki.MAX_DEPTH:
+            if len(parents) + survey(held)[2] > wiki.MAX_DEPTH:
                 raise error(400, "too_deep", TEXT["too_deep"])
-            if not parents and wiki.nfc(held[0].name).casefold() in wiki.TOP_RESERVED:
+            if not parents and wiki.nfc(held.name).casefold() in wiki.TOP_RESERVED:
                 raise error(400, "reserved", TEXT["reserved"])
         into = wiki.folder_for(project, "index")
         walked = ""
@@ -1126,7 +1132,7 @@ def restore(project: Project, identifier) -> str:
             elif not wiki.real_folder(found, into):
                 raise error(409, "exists", TEXT["exists"])
             into, walked = found, f"{walked}/{segment}" if walked else segment
-        name, taken, number = wiki.nfc(held[0].name), names_in(into), 1
+        name, taken, number = wiki.nfc(held.name), names_in(into), 1
         suffix = (wiki.page_ext(name) or ".md") if kind == "page" else ""
         stem = name[:-len(suffix)] if suffix else name
         if suffix == ".mdx" and (not parents or parents[0] in wiki.KINDS):
@@ -1139,7 +1145,7 @@ def restore(project: Project, identifier) -> str:
         new_rel = f"{walked}/{candidate}" if walked else candidate
         fits(project, new_rel)
         with writing():
-            osdep.replace(held[0], into / candidate)
+            osdep.replace(held, into / candidate)
             wiki_history.follow(project, wiki.nfc(rel), new_rel, kind == "folder", trash=identifier)
             from . import note_chat, wiki_notes   # they build on this module
             with contextlib.suppress(OSError):

@@ -220,13 +220,22 @@ def build(project: Project, store, cid: str, entry: dict, *, report: str | None 
 def existing(project: Project, cid: str, entry: dict) -> dict | None:
     """The note this entry was sent as, while it is in the wiki: {path, title}."""
     sent = entry.get("wiki_sent")
-    if isinstance(sent, dict) and isinstance(sent.get("path"), str):
+    sent = sent if isinstance(sent, dict) else {}
+
+    def matches(page):
+        # The saved path is only a hint. A different note may have taken its place.
+        # The receipt distinguishes explicit "다시 저장" copies. Older notes have only the source.
+        return (page.meta.get("from_chat") == cid and page.meta.get("from_entry") == entry.get("id")
+                and (not sent.get("send_id") or page.meta.get("send_id") == sent["send_id"]))
+
+    if isinstance(sent.get("path"), str):
         with contextlib.suppress(wiki.WikiError, OSError, ValueError):
             page = wiki.find(project, sent["path"])
-            return {"path": page.rel, "title": page.title}
-    # a note made but not remembered on the entry (a crash, or a restart that finished it): found by its front matter
-    for page in wiki.pages(project):
-        if page.meta.get("from_chat") == cid and page.meta.get("from_entry") == entry.get("id"):
+            if matches(page):
+                return {"path": page.rel, "title": page.title}
+    # A move, rename, or a crash before the entry was told: look only at one page at a time.
+    for page in wiki.iter_pages(project):
+        if matches(page):
             return {"path": page.rel, "title": page.title}
     return None
 
@@ -254,7 +263,8 @@ def save(project: Project, store, cid: str, entry: dict, *, folder=None, again: 
     chosen, fallback = target(project, kind, folder)
     depth = chosen.count("/") + 1
     made = build(project, store, cid, entry, report=report, sources=sources, depth=depth, project_id=project_id)
-    meta = {"from_chat": cid, "from_entry": str(entry.get("id") or ""), "from_kind": kind,
+    send_id = secrets.token_hex(8)
+    meta = {"send_id": send_id, "from_chat": cid, "from_entry": str(entry.get("id") or ""), "from_kind": kind,
             "created": dt.datetime.now().isoformat(timespec="seconds")}
     if entry.get("research"):
         meta["from_research"] = str(entry["research"])
@@ -262,7 +272,7 @@ def save(project: Project, store, cid: str, entry: dict, *, folder=None, again: 
     peers = wiki_chat.from_peer(store.entries(cid), str(entry.get("id") or ""), project)
     if peers:
         meta["from_peer"] = peers
-    record = {"version": 1, "id": secrets.token_hex(8), "title": made["title"], "text": made["body"],
+    record = {"version": 1, "id": send_id, "title": made["title"], "text": made["body"],
               "folder": chosen, "ask": "", "summary": "", "at": aijobs.now_iso(), "path": None,
               "sent": {"meta": meta, "fallback": fallback, "depth": depth}}
     journal = aijobs.journal_put(project, record)
@@ -270,10 +280,11 @@ def save(project: Project, store, cid: str, entry: dict, *, folder=None, again: 
     with contextlib.suppress(OSError):   # the page is on the disk: nothing to finish after a restart
         journal.unlink()
     rel = saved["path"]
-    return {"path": rel, "title": saved["title"], "folder": rel.rsplit("/", 1)[0] if "/" in rel else "",
+    return {"path": rel, "title": saved["title"], "send_id": send_id, "folder": rel.rsplit("/", 1)[0] if "/" in rel else "",
             "kind": kind, "cut": made["cut"], "already": False}
 
 
 def remembered(result: dict) -> dict:
     """What the entry keeps of its note."""
-    return {"path": result["path"], "title": result["title"], "at": aijobs.now_iso()}
+    return {"path": result["path"], "title": result["title"], "at": aijobs.now_iso(),
+            **({"send_id": result["send_id"]} if result.get("send_id") else {})}

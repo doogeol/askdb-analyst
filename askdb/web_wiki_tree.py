@@ -1,9 +1,7 @@
 """Web server: the wiki's folders, notes and trash (design wiki editor §9). `ctx` is built by `web.create_app`.
 
-Every mutation takes the gate of design §6.3, in this order: an automatic sync gives way; for
-rename / move / delete / restore / purge a running build refuses; then `hub.edit` is taken, a
-running sync refuses, the work runs in a thread, and the warehouse is brought up to date. Paths
-from the browser reach the disk only through `wiki_fs.locate`.
+Page changes take hub.edit, then wiki.lock in a worker thread. A build can run alongside
+edits of ordinary notes. Its generated pages and shared assets remain protected.
 """
 from __future__ import annotations
 
@@ -13,9 +11,9 @@ import time
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import worksync, backends, diffs, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_mdx, wiki_text
+from . import aijobs, worksync, backends, diffs, web_wiki_ai, wiki, wiki_assets, wiki_fs, wiki_history, wiki_links, wiki_mdx, wiki_text
 
-BUILDING = "위키를 만드는 중에는 옮기거나 지울 수 없습니다."
+BUILDING = "위키 만들기가 이 항목을 사용하고 있습니다. 작업이 끝난 뒤 다시 시도하세요."
 KINDS = ("page", "folder")
 
 
@@ -30,13 +28,59 @@ def refusing(ctx):
     return refused
 
 
-async def gated(ctx, hub, project, build: bool, function, *args):
-    """One change to the pages (design §6.3), with the warehouse brought up to date after it."""
-    if build and hub.wiki.get("running"):
-        raise ctx.ApiError(409, BUILDING, "busy")
+def _build_target(project, path, kind, to):
+    """The builder matches by kind and title, including front matter in an ordinary folder."""
+    if kind == "trash":
+        folder = wiki_fs.trashed(project, path)
+        info = wiki.read_json(folder / "item.json")
+        kind, path = info.get("type"), info.get("rel")
+        if kind not in KINDS or not isinstance(path, str):
+            return True
+        found = wiki_fs.trash_payload(folder, kind)
+    else:
+        found = wiki_fs.locate(project, path, kind)
+    rel = wiki.nfc(path)
+    if wiki_fs.system(rel.partition("/")[0].casefold()) or wiki_fs.system(to.partition("/")[0].casefold()):
+        return True
+    entries = [(rel, found)] if kind == "page" else wiki._people(found, rel + "/", rel.count("/") + 1)
+    for name, file in entries:
+        page = wiki.read_page(name, file, most=2 * wiki.MAX_FRONT)
+        if page.kind != "note" or page.meta.get("built_from"):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def tree_target(hub, project, path, kind, to=""):
+    """Check the affected subtree and mutate it under the same lock as wiki.write_pages."""
+    with wiki.lock(project), wiki_fs.writing():
+        if hub.wiki.get("running") and _build_target(project, path, kind, to):
+            raise wiki_fs.error(409, "busy", BUILDING)
+        yield
+
+
+def forget_removed(hub, removed):
+    """A deleted, previously saved AI draft no longer has a page to open in the jobs list."""
+    paths = {wiki.nfc(path) for path in removed}
+    for job in aijobs.jobs_of(hub, "wiki"):
+        saved = (job.get("result") or {}).get("saved")
+        if saved and any(saved["path"] == path or saved["path"].startswith(path + "/") for path in paths):
+            aijobs.forget(hub, job["id"])
+
+
+async def gated(ctx, hub, project, build: bool, function, *args, target=None):
+    """For shared resources keep the build gate. For a tree operation protect only its targets."""
+    def change():
+        if target is not None:
+            with tree_target(hub, project, *target):
+                return function(*args)
+        return function(*args)
+
     async with hub.edit:
+        if build and target is None and hub.wiki.get("running"):
+            raise ctx.ApiError(409, BUILDING, "busy")
         ctx.edit_ok(hub)
-        result = await ctx.blocking(refusing(ctx), function, *args)
+        result = await ctx.blocking(refusing(ctx), change)
         await worksync.index_pages(ctx, hub, project)  # while a sync runs: one item for its end
     return result
 
@@ -76,7 +120,8 @@ def routes(ctx) -> list:
         links, dry = ctx.boolean(data, "links", True), ctx.boolean(data, "dry", False)
         if dry:
             return await ctx.blocking(refused, wiki_mdx.convert, project, path, to, sha, links, True)
-        done = await gated(ctx, hub, project, True, wiki_mdx.convert, project, path, to, sha, links, False)
+        done = await gated(ctx, hub, project, True, wiki_mdx.convert, project, path, to, sha, links, False,
+                           target=(path, "page"))
         web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"])
         return done
 
@@ -97,7 +142,7 @@ def routes(ctx) -> list:
         if dry:  # writes nothing: the lock only, no gate, no new index
             return await ctx.blocking(refused, wiki_fs.rename, project, path, type, new, sha_of(data, type), links, True)
         done = await gated(ctx, hub, project, True, wiki_fs.rename, project, path, type, new, sha_of(data, type),
-                           links, dry)
+                           links, dry, target=(path, type))
         web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"], new if type == "page" else None)
         return done
 
@@ -110,7 +155,7 @@ def routes(ctx) -> list:
         if dry:
             return await ctx.blocking(refused, wiki_fs.move, project, path, type, to, sha_of(data, type), links, True)
         done = await gated(ctx, hub, project, True, wiki_fs.move, project, path, type, to, sha_of(data, type),
-                           links, dry)
+                           links, dry, target=(path, type, to))
         web_wiki_ai.retarget(hub, wiki.nfc(path), done["path"])
         return done
 
@@ -125,7 +170,10 @@ def routes(ctx) -> list:
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
         path, type = ctx.string(data, "path", 400), kind(data)
-        return {"id": await gated(ctx, hub, project, True, wiki_fs.delete, project, path, type, sha_of(data, type))}
+        item = await gated(ctx, hub, project, True, wiki_fs.delete, project, path, type, sha_of(data, type),
+                           target=(path, type))
+        forget_removed(hub, [path])
+        return {"id": item}
 
     @ctx.api
     async def pin(request):
@@ -142,18 +190,19 @@ def routes(ctx) -> list:
     @ctx.api
     async def restore(request):
         _, project, hub = ctx.open_project(request)
-        return {"path": await gated(ctx, hub, project, True, wiki_fs.restore, project, request.path_params["item"])}
+        item = request.path_params["item"]
+        return {"path": await gated(ctx, hub, project, True, wiki_fs.restore, project, item, target=(item, "trash"))}
 
     @ctx.api
     async def purge_one(request):
         _, project, hub = ctx.open_project(request)
-        await gated(ctx, hub, project, True, wiki_fs.purge, project, request.path_params["item"])
+        await gated(ctx, hub, project, False, wiki_fs.purge, project, request.path_params["item"])
         return {}
 
     @ctx.api
     async def purge_all(request):
         _, project, hub = ctx.open_project(request)
-        await gated(ctx, hub, project, True, wiki_fs.purge, project, None)
+        await gated(ctx, hub, project, False, wiki_fs.purge, project, None)
         return {}
 
     @ctx.api

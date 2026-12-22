@@ -14,9 +14,9 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, aijobs, apps, backends, connections, koguard, wiki, wiki_ai, wiki_build, wiki_fs, wiki_longgen
+from . import agent, aijobs, apps, backends, connections, koguard, web_wiki_ai, wiki, wiki_ai, wiki_build, wiki_fs, wiki_longgen
 from .web_chats_tree import MAX_NAME, RULES, parse_json
-from .web_wiki_tree import gated
+from .web_wiki_tree import forget_removed, gated, tree_target
 
 MAX_NOTES = 200
 MAX_ITEMS = 200
@@ -108,34 +108,44 @@ def routes(ctx) -> list:
             moved, failed = [], []
             for item in items:
                 try:
-                    done = wiki_fs.move(project, item["path"], item["type"], to,
-                                        item.get("sha") if item["type"] == "page" else None, links, False)
+                    with tree_target(hub, project, item["path"], item["type"], to):
+                        done = wiki_fs.move(project, item["path"], item["type"], to,
+                                            item.get("sha") if item["type"] == "page" else None, links, False)
                     moved.append({"from": item["path"], "path": done["path"], "type": item["type"],
                                   "failed": done.get("failed", [])})
                 except (wiki.WikiError, OSError) as exc:
                     failed.append(failure(item, exc))
             return moved, failed
 
-        moved, failed = await gated(ctx, hub, project, True, run)
+        moved, failed = await gated(ctx, hub, project, False, run)
+        for item in moved:
+            web_wiki_ai.retarget(hub, wiki.nfc(item["from"]), item["path"])
         return {"moved": moved, "failed": failed}
 
     @ctx.api
     async def delete_many(request):
         _, project, hub = ctx.open_project(request)
-        items = items_of(await ctx.body(request), MAX_DELETE)
+        data = await ctx.body(request)
+        items = items_of(data, MAX_DELETE)
+        empty_only = ctx.boolean(data, "empty_only", False)
 
         def run():
             ids, failed, removed = [], [], []
             for item in items:
                 try:
-                    ids.append(wiki_fs.delete(project, item["path"], item["type"],
-                                              item.get("sha") if item["type"] == "page" else None))
+                    with tree_target(hub, project, item["path"], item["type"]):
+                        if empty_only and (item["type"] != "folder" or
+                                           any(wiki_fs.locate(project, item["path"], "folder").iterdir())):
+                            raise wiki_fs.error(409, "not_empty", "폴더에 다른 자료가 있어 그대로 두었습니다.")
+                        ids.append(wiki_fs.delete(project, item["path"], item["type"],
+                                                  item.get("sha") if item["type"] == "page" else None))
                     removed.append(item["path"])
                 except (wiki.WikiError, OSError) as exc:
                     failed.append(failure(item, exc))
             return ids, failed, removed
 
-        ids, failed, removed = await gated(ctx, hub, project, True, run)
+        ids, failed, removed = await gated(ctx, hub, project, False, run)
+        forget_removed(hub, removed)
         return {"ids": ids, "removed": removed, "failed": failed}
 
     @ctx.api
@@ -208,7 +218,8 @@ def routes(ctx) -> list:
                                                                for k in ("sha", "first"))) else None
 
         if not (isinstance(plan, list) and 1 <= len(plan) <= MAX_GROUPS and all(
-                isinstance(g, dict) and isinstance(g.get("chats"), list) and len(g["chats"]) <= MAX_ITEMS
+                isinstance(g, dict) and isinstance(g.get("existing"), (str, type(None)))
+                and isinstance(g.get("chats"), list) and len(g["chats"]) <= MAX_ITEMS
                 and all(entry(p) is not None for p in g["chats"]) for g in plan)):
             raise ctx.ApiError(400, "제안의 형식이 잘못되었습니다.")
         open_items, open_folders = aijobs.held(hub, "wiki")
@@ -246,7 +257,8 @@ def routes(ctx) -> list:
                         skip(path, "그 사이에 옮겨져 건너뛰었습니다")
                         continue
                     try:
-                        done = wiki_fs.move(project, path, "page", target, item.get("sha"), True, False)
+                        with tree_target(hub, project, path, "page", target):
+                            done = wiki_fs.move(project, path, "page", target, item.get("sha"), True, False)
                         moved.append({"from": path, "path": done["path"], "folder": wiki_fs.parts(path)[0]})
                     except (wiki.WikiError, OSError) as exc:
                         if getattr(exc, "code", None) == "stale":
@@ -255,7 +267,9 @@ def routes(ctx) -> list:
                             failed.append(failure({"path": path}, exc))
             return created, moved, failed
 
-        created, moved, failed = await gated(ctx, hub, project, True, run)
+        created, moved, failed = await gated(ctx, hub, project, False, run)
+        for item in moved:
+            web_wiki_ai.retarget(hub, item["from"], item["path"])
         return {"created": created, "moved": moved, "failed": failed}
 
     base = ctx.base + "/wiki"

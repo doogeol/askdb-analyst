@@ -72,7 +72,7 @@ def test_no_wiki_script_tests_for_md_alone():
     assert "isPage(rel)" in read("tablewin.js") and '".mdx)"' in read("tablewin.js")
     assert "stemOf(item.path)" in read("cite.js")
     assert read("wikiedit.js").count("stemOf(page.path)") >= 3
-    assert "stemOf(" in read("wikitree.js") and "isPage(done.path)" in read("wikitree.js")
+    assert "stemOf(" in read("wikitree.js") and "isPage(restored.path)" in read("wikitree.js")
     wiki = read("wiki.js")
     assert "isPage(rest.join" in wiki and "stemOf(page.path)" in wiki           # relOf, the empty-page title
 

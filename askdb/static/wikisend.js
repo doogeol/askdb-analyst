@@ -24,6 +24,23 @@ export function openNote(path) {
   app.go("wiki", app.state.id, { rest: String(path).split("/") });
 }
 
+async function openSaved(entry, url) {
+  const turn = app.state.turn;
+  try {
+    const { found } = await app.api(url, "POST", { lookup_only: true });
+    if (turn !== app.state.turn) return;
+    if (!found) {
+      toast("저장한 노트를 찾을 수 없습니다. 휴지통을 확인하거나 다시 저장하세요.");
+      return;
+    }
+    entry.wiki_sent = { ...entry.wiki_sent, ...found };
+    repaint(entry);
+    openNote(found.path);
+  } catch (error) {
+    if (turn === app.state.turn) toast(error.message || "저장한 노트를 열지 못했습니다.");
+  }
+}
+
 function settled(entry, made) {
   entry.wiki_sent = { path: made.path, title: made.title, at: new Date().toISOString() };
   delete entry.wiki_sent_error;
@@ -36,6 +53,7 @@ function settled(entry, made) {
 export async function send(entry, url, options = {}) {
   if (inflight.has(entry.id)) return null;
   inflight.add(entry.id);
+  const turn = app.state.turn;
   const body = {};
   if (options.folder) body.folder = options.folder;
   if (options.template) body.writing_style = options.template;
@@ -44,15 +62,16 @@ export async function send(entry, url, options = {}) {
   try {
     made = await app.api(url, "POST", body);
   } catch (error) {
-    toast(error.message || "위키에 저장하지 못했습니다", { ms: 8000,
-      action: { label: "다시 시도", onclick: () => send(entry, url, options) } });
+    if (turn === app.state.turn) toast(error.message || "위키에 저장하지 못했습니다", { ms: 8000,
+      action: { label: "다시 시도", onclick: () => turn === app.state.turn && send(entry, url, options) } });
     return null;
   } finally {
     inflight.delete(entry.id);
   }
-  const open = { label: "열기", onclick: () => openNote(made.path) };
+  if (turn !== app.state.turn) return made;
+  const open = { label: "열기", onclick: () => turn === app.state.turn && openSaved(entry, url) };
   if (made.already) {
-    if (!entry.wiki_sent) entry.wiki_sent = { path: made.path, title: made.title };
+    entry.wiki_sent = { ...entry.wiki_sent, path: made.path, title: made.title };
     repaint(entry);
     toast("이미 위키에 저장한 답입니다", { action: open });
     return made;
@@ -72,7 +91,7 @@ export function button(entry, url, { idle = null, key, kind = "small", again = f
   node.addEventListener("click", () => {
     const state = stateOf(entry);
     if (again) busy(node, () => send(entry, url, { again: true }));
-    else if (state === "saved") openNote(entry.wiki_sent.path);
+    else if (state === "saved") busy(node, () => openSaved(entry, url));
     else busy(node, () => send(entry, url));
   });
   node.dataset.idle = idle || "";
@@ -110,7 +129,7 @@ export function menuItems(entry, url, project) {
   const sent = stateOf(entry) === "saved";
   return [
     sent
-      ? { label: "위키에서 열기", icon: "book", onSelect: () => openNote(entry.wiki_sent.path) }
+      ? { label: "위키에서 열기", icon: "book", onSelect: () => openSaved(entry, url) }
       : { label: "위키에 보내기", icon: "book", onSelect: () => send(entry, url) },
     sent && { label: "다시 저장 (새 노트)", icon: "book", onSelect: () => send(entry, url, { again: true }) },
     { label: "위키에 보내기 (폴더 고르기)…", icon: "book", onSelect: () => chooseFolder(entry, url, project) },

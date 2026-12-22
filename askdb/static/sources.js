@@ -51,6 +51,9 @@ export function segHead(app, current, key = "") {
 
 let app, root, actions, column, guide, card, layout, side, search, searchField, tree, treeSelect, selectMore, newTop, damaged, list, left;
 let noPull = false, fullBuild = false, lastPull = null, runningCard = null, logsOpen = false, filter = "", skippedOpen = false;
+// One switch for the whole list. A row can make an exception without changing the others.
+let detailed = false, modes;
+const detailOverrides = new Set();
 let kindFilter = "", skipSearch = "";
 let head = null, headFor = "", seg = null;
 let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, autoAll = false, autoPainted = "", shownAuto = false;
@@ -68,6 +71,9 @@ export function init(given) {
   github.init(given);
   root = document.getElementById("v-sources");
   actions = h("div", { class: "actions" });
+  modes = h("div", { class: "src-modes", role: "group", "aria-label": "자료 표시 방식" },
+    btn("간단히 보기", () => showDetails(false), { kind: "quiet small", attrs: { "data-key": "src-simple" } }),
+    btn("자세한 설정", () => showDetails(true), { kind: "quiet small", attrs: { "data-key": "src-detailed" } }));
   guide = h("div");
   card = h("div");
   line = h("div", { class: "syncline-box" });
@@ -114,8 +120,7 @@ export function init(given) {
   app.pane("sources", side, layout, { view: "sources", rail: false });
   column = h("div", { class: "column src-page" },
     h("div", { class: "pagehead" },
-      h("div", { class: "pagehead-text" }, h("h1", null, "자료"),
-        h("p", { class: "help" }, "분석할 폴더, 저장소, 웹사이트, 파일을 등록하고 동기화합니다.")),
+      h("div", { class: "pagehead-text src-title" }, h("h1", null, "자료"), modes),
       actions),
     guide, line, semanticLine(app), card, autoNotesBox, autoBox, layout);
   root.append(h("div", { class: "scroll", tabindex: "-1", role: "region", "aria-label": "자료 등록 내용" }, column));
@@ -139,6 +144,9 @@ function clearSearch() {
 }
 
 export function reset() {
+  detailOverrides.clear();
+  liveChecks.clear();
+  detailed = false;
   noPull = fullBuild = logsOpen = skippedOpen = false;
   kindFilter = skipSearch = "";
   lastPull = runningCard = null;
@@ -187,7 +195,7 @@ export function paint() {
     return;
   }
   paintActions();
-  fill(guide, !project.warehouse.exists && app.stepsGuide());
+  fill(guide, (!project.sources.length || detailed) && !project.warehouse.exists && app.stepsGuide());
   progress();
   paintLine();
   paintAuto();
@@ -221,15 +229,31 @@ function holdSync() {
   target.focus({ preventScroll: true });
 }
 
+function showDetails(all) {
+  if (detailed === all && !detailOverrides.size) return;
+  detailed = all;
+  detailOverrides.clear();
+  // Never let a hidden option change the meaning of "지금 동기화".
+  if (!all) noPull = fullBuild = autoOpen = false;
+  paint();
+}
+
 function paintActions() {
   const { project, justSynced } = app.state;
   const sources = project.sources;
+  for (const [name, check] of liveChecks) {
+    const site = sources.find((source) => source.name === name);
+    if (!site || !liveOn(site) || site.url !== check.url || site.live_agreed !== check.agreed) liveChecks.delete(name);
+  }
+  modes.hidden = !sources.length;
+  modes.firstElementChild.setAttribute("aria-pressed", String(!detailed));
+  modes.lastElementChild.setAttribute("aria-pressed", String(detailed));
   const remote = sources.some((s) => s.type === "github" || s.type === "site");
   const sync = project.sync;
   shownAuto = syncing() && automatic();
   const open = actions.querySelector("details")?.open;
   fill(actions, [
-    sources.length > 0 && !syncing() && h("details", { class: "options", open }, summary("옵션", { "data-key": "sync-options" }),
+    detailed && sources.length > 0 && !syncing() && h("details", { class: "options", open }, summary("옵션", { "data-key": "sync-options" }),
       h("div", { class: "card panel" }, remote && h("label", { class: "check" },
         h("input", { type: "checkbox", checked: noPull, "data-key": "no-pull", onchange: (e) => { noPull = e.target.checked; } }),
         h("span", null, "원격 자료는 새로 받지 않기")), h("label", { class: "check" },
@@ -411,7 +435,7 @@ function paintLine() {
     return;
   }
   const { warehouse, sources } = project;
-  const stamp = JSON.stringify([warehouse, sources.length, meta.counts, project.sync.error, project.sync.result?.failed_sources, autoLabel(), autoOpen, app.FEATURES.auto]);
+  const stamp = JSON.stringify([warehouse, sources.length, meta.counts, project.sync.error, project.sync.result?.failed_sources, detailed, autoLabel(), autoOpen, app.FEATURES.auto]);
   if (stamp === lineFor) return;
   const focused = line.contains(document.activeElement) && document.activeElement.getAttribute("data-key");
   lineFor = stamp;
@@ -431,7 +455,7 @@ function paintLine() {
       && [`표 ${num(counts.tables)}개와 문서 ${num(counts.docs)}개를 읽었습니다.`,
         counts.skipped > 0 && `가져오지 못한 항목 ${num(counts.skipped)}개.`].filter(Boolean).join(" "));
   }
-  const withAuto = app.FEATURES.auto && sources.length > 0;
+  const withAuto = detailed && app.FEATURES.auto && sources.length > 0;
   fill(line, (state || withAuto) && h("div", { class: "syncline" }, state || h("div", { class: "syncline-text" }), withAuto && autoToggle()));
   if (focused) line.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
 }
@@ -1246,10 +1270,10 @@ function openMailImport(source) {
 }
 
 // The counts of an Outlook data file's last sync (mailbox.py summary): 폴더, 메일, 새로, 삭제, when.
-function mailboxLine(source) {
+function mailboxLine(source, expanded) {
   const box = source.mailbox;
   if (!box) {
-    return h("p", { class: "small muted", "data-key": `mailbox-${source.name}` },
+    return expanded && h("p", { class: "small muted", "data-key": `mailbox-${source.name}` },
       "아직 동기화하지 않았습니다. 첫 동기화는 오래 걸리고, 다음부터는 바뀐 메일만 읽습니다.");
   }
   const parts = [box.folders !== undefined && `폴더 ${num(box.folders)}개`, box.mails !== undefined && `읽기 기록 ${num(box.mails)}통`,
@@ -1257,11 +1281,11 @@ function mailboxLine(source) {
     box.bytes !== undefined && upload.bytes(box.bytes), box.synced_at && `마지막 동기화 ${when(box.synced_at)}`].filter(Boolean);
   const warn = ["locked", "denied", "refused", "failed"].includes(box.state);
   const scope = source.type === "folder" && (source.mail_scope || box.scope);
-  return [h("p", { class: "small muted num", "data-key": `mailbox-${source.name}` }, parts.join(" · ")),
+  return [expanded && h("p", { class: "small muted num", "data-key": `mailbox-${source.name}` }, parts.join(" · ")),
     box.mails === 0 && !warn && h("p", { class: "small muted" }, "읽은 메일이 0통입니다. 읽을 폴더와 기간을 확인하세요."),
     box.reason && callout(warn ? "warn" : "info", [h("p", null, box.reason),
       detailBox(box.detail, `mailbox-detail-${source.name}`)]),
-    isMailbox(source) && h("p", { class: "small muted" }, `읽는 범위: ${scopeWords(scope) || "파일 전체"} `,
+    expanded && isMailbox(source) && h("p", { class: "small muted" }, `읽는 범위: ${scopeWords(scope) || "파일 전체"} `,
       btn("폴더·기간 바꾸기", () => editMailScope(source), { kind: "small quiet", attrs: { "data-key": `mailbox-scope-${source.name}` } }))];
 }
 
@@ -1326,8 +1350,8 @@ function paintList() {
     : selected === "none" ? ["none"] : below(selected);
   const groups = ids.map((id) => [id, sources.filter((s) => categoryOf(s) === id && (!wanted || matches(s, wanted)))])
     .filter(([, found]) => found.length);
-  loadDocItems();
-  fill(list, pendingBar(), docItemsBar(), groups.map(([id, found]) => h("section", { class: "src-group" },
+  if (detailed || detailOverrides.size) loadDocItems();
+  fill(list, pendingBar(), detailed && docItemsBar(), groups.map(([id, found]) => h("section", { class: "src-group" },
     h("h2", { class: "src-path" }, h("span", null, id === "none" ? "미분류" : pathOf(id)),
       h("span", { class: "src-count num" }, `자료 ${num(found.length)}개`)),
     found.map(sourceCard))),
@@ -1397,6 +1421,22 @@ const folderLost = (source) => source.type === "folder" && source.path
   && sourceError(app.state.project?.sync, source.name).includes("폴더가 없습니다")
   && sourceError(app.state.project?.sync, source.name).includes(source.path);
 
+function shortTarget(source) {
+  if (Object.hasOwn(source, "mail_index")) return "";
+  const target = targetOf(source);
+  if (source.type === "site") {
+    try {
+      const host = new URL(source.url).host;
+      return liveOn(source) ? `${host} · 실시간 켜짐` : host;
+    } catch { return target; }
+  }
+  if (source.type === "folder") {
+    const leaf = target.split(/[\\/]/).filter(Boolean).pop() || target;
+    return leaf === labelOf(source) ? "" : leaf;
+  }
+  return target;
+}
+
 function sourceCard(source) {
   const kind = KINDS[source.type] || { word: source.type, glyph: "doc" };
   const patterns = (value) => [].concat(value || []).join(", ");
@@ -1429,50 +1469,62 @@ function sourceCard(source) {
   const draggable = app.state.mode === "desktop" && cats && !cats.error && nodes().length > 0;
   const counts = [tablesOf(source) > 0 && `표 ${num(tablesOf(source))}`, skippedOf(source) > 0 && `제외 ${num(skippedOf(source))}`]
     .filter(Boolean).join(" · ");
-  const element = h("div", { class: "src", "data-source": source.name, draggable: draggable ? "true" : null,
+  const expanded = detailed !== detailOverrides.has(source.name);
+  const toggle = btn(expanded ? "접기" : "설정", () => {
+    if (expanded === detailed) detailOverrides.add(source.name);
+    else detailOverrides.delete(source.name);
+    paintList();
+  }, { kind: "small quiet src-expand", attrs: { "data-key": `src-details-${source.name}`,
+    "aria-label": `${name} 설정 ${expanded ? "접기" : "펼치기"}`, "aria-expanded": String(expanded) } });
+  toggle.append(icon("chev-down", "chev"));
+  const mail = Object.hasOwn(source, "mail_index");
+  const element = h("div", { class: "src", "data-source": source.name, "data-kind": mail ? "mail" : source.type,
+    draggable: draggable ? "true" : null,
     ondragstart: (e) => {
       if (e.target !== element) return;
       e.dataTransfer.setData(DRAGGED, source.name);
       e.dataTransfer.effectAllowed = "move";
     },
     ondragend: unmark },
-  h("div", { class: "tile" }, icon(attached ? "clip" : kind.glyph)),
+  h("div", { class: "tile" }, icon(mail ? "mail" : attached ? "clip" : kind.glyph)),
   h("div", { class: "body" },
     h("p", { class: "src-name" }, h("span", { class: "name" }, name), h("span", { class: "kind" }, kind.word)),
     bundle ? h("p", { class: "small muted num" }, source.files === undefined ? "폴더를 읽을 수 없습니다"
       : `파일 ${num(source.files)}개 · ${upload.bytes(source.bytes)}`)
+      : !expanded ? h("p", { class: "src-brief" }, shortTarget(source))
       : source.type === "folder" ? h("p", { class: "src-target" }, pathText(targetOf(source), { max: 72, key: `src-path-${source.name}` }))
       : h("p", { class: "mono src-target", lang: "en", translate: "no" }, targetOf(source)),
     h("div", { class: "meta" },
-      source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
-      source.proxy === false && h("span", { class: "chip" }, "프록시 없이"),
-      source.network === "private" && h("span", { class: "chip" }, "내부망"),
-      liveOn(source) && h("span", { class: "chip" }, "실시간"),
-      renderOn(source) && h("span", { class: "chip" }, source.render.mode === "always" ? "브라우저로 읽기(항상)" : "브라우저로 읽기"),
+      expanded && source.type === "site" && h("span", { class: "chip" }, source.max_pages === 1 ? "이 페이지만" : `최대 ${num(source.max_pages)}쪽`),
+      expanded && source.proxy === false && h("span", { class: "chip" }, "프록시 없이"),
+      expanded && source.network === "private" && h("span", { class: "chip" }, "내부망"),
+      expanded && liveOn(source) && h("span", { class: "chip" }, "실시간"),
+      expanded && renderOn(source) && h("span", { class: "chip" }, source.render.mode === "always" ? "브라우저로 읽기(항상)" : "브라우저로 읽기"),
       count("pending") > 0 && h("span", { class: "chip warn" }, `대기 ${num(count("pending"))}`),
       count("failed") > 0 && h("span", { class: "chip crit" }, `실패 ${num(count("failed"))}`),
-      source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
-      source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
+      expanded && source.include && h("span", { class: "chip" }, `포함: ${patterns(source.include)}`),
+      expanded && source.exclude && h("span", { class: "chip" }, `제외: ${patterns(source.exclude)}`)),
     missing && callout("info", missing.map((text) => h("p", null, text))),
     mailImportLine(source),
-    isMailbox(source) && mailboxLine(source),
-    osInfo().kind === "windows" && isMailbox(source) && /\.pst$/i.test(source.file) && sourceClose(app, source),
-    docItemsLine(source),
-    whyLine(source),
-    source.type === "outlook-live" && mailboxLine(source),
-    source.type === "outlook-live" && outlookLine(source),
+    (isMailbox(source) || source.type === "outlook-live") && mailboxLine(source, expanded),
+    expanded && osInfo().kind === "windows" && isMailbox(source) && /\.pst$/i.test(source.file) && sourceClose(app, source),
+    expanded && docItemsLine(source),
+    expanded && whyLine(source),
+    expanded && source.type === "outlook-live" && outlookLine(source),
+    expanded && source.type === "folder" && !isMailbox(source) && h("div", { class: "row" },
+      !isRemote() && btn("폴더 열기", () => reveal(targetOf(source), false), { kind: "quiet small", glyph: "folder-open" }),
+      !folderLost(source) && btn("자료 폴더 다시 연결", reconnect, { kind: "quiet small" })),
     folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
       action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
   h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
-    warehouse.exists && h("span", { class: "src-time num" }, when(warehouse.synced_at))),
+    expanded && warehouse.exists && h("span", { class: "src-time num" }, when(warehouse.synced_at))),
   h("div", { class: "src-state" }, stateChip(source)),
-  menu,
-  bundle && bundleBody(source, listing, count("pending")),
-  source.type === "github" && wikiLine(app, source),
-  source.type === "github" && repoSection(source),
-  source.type === "github" && githubSection(source),
-  source.type === "site" && liveSection(source),
-  source.type === "site" && renderSection(source));
+  h("div", { class: "src-tools" }, toggle, menu),
+  bundle && bundleBody(source, listing, count("pending"), expanded),
+  expanded && source.type === "github" && h("div", { class: "src-extra src-settings stack" },
+    wikiLine(app, source), repoSection(source), githubSection(source)),
+  expanded && source.type === "site" && h("div", { class: "src-extra src-settings stack" },
+    liveSection(source), renderSection(source)));
   if (bundle) upload.dropZone(element, (transfer) => dropped(source, transfer));
   return element;
 }
@@ -1520,8 +1572,8 @@ function docItemsLine(source) {
 // What waits for the running sync to end, and whether a sync follows it by itself; above the list.
 function pendingBar() {
   const waiting = syncwork.pendingList();
-  if (!waiting && !(app.state.project?.sources.length)) return null;
-  return h("div", { class: "stack syncbar" }, waiting, h("div", { class: "syncfollow" }, syncwork.followUpSwitch()));
+  if (!waiting && (!detailed || !app.state.project?.sources.length)) return null;
+  return h("div", { class: "stack syncbar" }, waiting, detailed && h("div", { class: "syncfollow" }, syncwork.followUpSwitch()));
 }
 
 // The way into the browser of every source, above the list.
@@ -1577,18 +1629,20 @@ async function setLive(source, on) {
   return true;
 }
 
-const lastCheck = new Map();  // source -> when it was read last (the server asks for 60 seconds between two)
+// Keep the same check and status nodes during a list repaint, even while a request is in flight.
+const liveChecks = new Map();
 
-function liveSection(source) {
-  const on = liveOn(source);
+function liveTest(source) {
+  const saved = liveChecks.get(source.name);
+  if (saved) return saved.row;
   const result = h("p", { class: "small muted live-result", role: "status", "aria-live": "polite", "data-key": `live-result-${source.name}` });
   const check = btn("지금 읽어 보기", async () => {
     const base = app.base();
-    if (Date.now() - (lastCheck.get(source.name) || 0) < 60000) {
-      fill(result, "60초에 한 번만 읽어 볼 수 있습니다.");
+    if (Date.now() - (liveChecks.get(source.name)?.when || 0) < 60000) {
+      toast("60초에 한 번만 읽어 볼 수 있습니다.");
       return;
     }
-    lastCheck.set(source.name, Date.now());
+    liveChecks.set(source.name, { row, when: Date.now(), url: source.url, agreed: source.live_agreed });
     fill(result, "읽는 중…");
     try {
       await busy(check, async () => {
@@ -1599,6 +1653,12 @@ function liveSection(source) {
       fill(result, `읽지 못함 · ${error.message || error}`);
     }
   }, { kind: "small", attrs: { "data-key": `live-check-${source.name}` } });
+  const row = h("div", { class: "row" }, check, result);
+  return row;
+}
+
+function liveSection(source) {
+  const on = liveOn(source);
   const toggle = switchControl({ label: "실시간으로 읽기", checked: on, key: `live-${source.name}`,
     describedby: `live-help-${source.name}`,
     onchange: async (next, element) => { if (!(await setLive(source, next))) element.setChecked(!next); } });
@@ -1607,7 +1667,7 @@ function liveSection(source) {
     h("p", { class: "small muted", id: `live-help-${source.name}` }, on
       ? `질문할 때 지금 페이지를 읽습니다 · 동의 ${String(source.live_agreed).slice(0, 10)}`
       : "질문할 때 이 사이트의 지금 페이지를 읽습니다. 메뉴·공지처럼 자주 바뀌는 사이트에 켜세요."),
-    on && h("div", { class: "row" }, check, result),
+    on && liveTest(source),
     on && findingBox(source));
 }
 
@@ -1790,14 +1850,14 @@ function listingOf(source) {
   return found;
 }
 
-function bundleBody(source, listing, pending) {
+function bundleBody(source, listing, pending, expanded) {
   const job = upload.job(app.base(), source.name);
   const files = listing.data?.files || [];
   const shown = opened.get(source.name) || LISTED;
   return h("div", { class: "src-extra stack" },
     h("div", { class: "row" },
       btn("파일 추가", () => addFiles(source), { kind: "small", glyph: "plus", attrs: { "data-key": `files-add-${source.name}` } }),
-      h("span", { class: "help only-desktop" }, "파일이나 폴더를 이 카드에 끌어다 놓아도 됩니다.")),
+      expanded && h("span", { class: "help only-desktop" }, "파일이나 폴더를 이 카드에 끌어다 놓아도 됩니다.")),
     job?.node,
     pending > 0 && !syncing() && !job?.running && callout("info", h("p", null, AFTER_ADDING)),
     listing.error && errorCallout(listing.error),
@@ -2483,7 +2543,7 @@ export function openAdd({ presetPath = "", type = "" } = {}) {
     actions.querySelector("[data-key=add-source]")?.focus();
     if (files && (files.items.length || files.refused.length)) sendFiles(entry, files);
     // Registering a repository is all there is to do: it is read in now.
-    if (kind === "github" && !app.state.project?.busy) await start();
+    if (kind === "github" && !syncing()) await start();
     return undefined;
   }
 

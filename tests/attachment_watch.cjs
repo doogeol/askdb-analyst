@@ -54,10 +54,42 @@ async function exercise(problem) {
     peek: () => tab, setTimeout: timer, clearTimeout: id => timers.delete(id) });
   vm.runInContext(model, context);
   if (problem === "other") project.busy = "sync";
+  const concurrent = problem === "answer" || problem === "swap-timeout";
+  if (concurrent) {
+    state.chats = { busy: "ask", running: [{ chat: "elsewhere" }] };
+    project.busy = "ask";
+  }
   context.attach([{ name: "memo.md", size: 12 }]);
   const item = tab.tray[0];
   assert.ok(context.holding(), problem);
   await advance(2200);
+  if (concurrent) {
+    assert.equal(calls.filter(([url]) => url.endsWith("/sync")).length, 1, "start while another chat is answering");
+    assert.equal(project.sync.sync_id, "mine");
+    project.sync.swapping = true;
+    await advance(6 * 60 * 1000);
+    assert.equal(item.state, "reading", "waiting for the old reader is not a stalled upload");
+    assert.ok(context.holding(), "the attachment cannot be asked about before publication");
+    assert.match(context.waitingFor(), /반영/);
+    assert.equal(calls.filter(([url]) => url.endsWith("/sync")).length, 1);
+    assert.equal(calls.filter(([url]) => url.endsWith("/cancel")).length, 0);
+    if (problem === "swap-timeout") {
+      await advance(10 * 60 * 1000);
+      assert.equal(item.state, "stalled");
+      assert.equal(context.holding(), "");
+      const cancelled = calls.filter(([url]) => url.endsWith("/cancel"));
+      assert.equal(cancelled.length, 1);
+      assert.equal(cancelled[0][1].sync_id, "mine");
+      return;
+    }
+    problem = "";
+    project.busy = "ask";
+    project.sync = { sync_id: "mine", running: false };
+    await advance(3000);
+    assert.equal(item.state, "ready");
+    assert.equal(context.holding(), "");
+    return;
+  }
   if (problem === "cancel" || problem === "other") context.cancelAttachment(item);
   else await advance(16 * 60 * 1000);
   assert.equal(context.holding(), "", problem);
@@ -74,5 +106,5 @@ async function exercise(problem) {
   assert.equal(context.holding(), "");
 }
 (async () => {
-  for (const mode of ["sync", "cancel", "other", "upload", "busy", "poll", "offline"]) await exercise(mode);
+  for (const mode of ["sync", "cancel", "other", "upload", "busy", "poll", "offline", "answer", "swap-timeout"]) await exercise(mode);
 })().catch(error => { console.error(error); process.exitCode = 1; });

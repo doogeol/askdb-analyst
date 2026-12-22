@@ -94,6 +94,163 @@ def workspace(tmp_path, browser):
         process.wait(10)
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_wiki_delete_undo_restores_original_notes(workspace, tmp_path, count):
+    from askdb.config import Project
+
+    page = workspace()
+    folder = Project(tmp_path / "work" / "shop").wiki / "노트"
+    folder.mkdir(parents=True, exist_ok=True)
+    originals = {}
+    for index in range(3):  # keep a third note so the tree stays visible
+        note = folder / f"memo{index}.md"
+        originals[note] = f"# 메모 {index}\n\n원본 {index}\n".encode()
+        note.write_bytes(originals[note])
+
+    page.click("#tabs [data-view=wiki]")
+    branch = page.locator('[data-key="wk-f 노트"]')
+    if branch.get_attribute("aria-expanded") == "false":
+        branch.click()
+    rows = [page.locator(f'[data-key="wk-p 노트/{note.name}"]') for note in originals]
+    if count == 1:
+        rows[0].press("Delete")
+    else:
+        page.locator(".wk-tbar").get_by_role("button", name="여러 개 선택", exact=True).click()
+        for row in rows[:count]:
+            row.click()
+        page.locator(".wk-pickbar").get_by_role("button", name="삭제", exact=True).click()
+    page.click("#dlg [data-key=wt-ok]")
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    undo.wait_for()
+    assert [note.exists() for note in originals] == [False] * count + [True] * (3 - count)
+    undo.click()
+    page.locator("#toasts").get_by_text("되살렸습니다", exact=True).wait_for()
+    for row, (note, body) in zip(rows, originals.items()):
+        row.wait_for()
+        assert note.read_bytes() == body
+
+
+@pytest.mark.parametrize("action", ["undo", "paste"])
+def test_wiki_move_never_changes_another_project(workspace, tmp_path, action):
+    from askdb.config import Project
+
+    page = workspace()
+    roots = {name: Project(tmp_path / "work" / name).wiki for name in ("shop", "private")}
+    # In the second project a different note has exactly the path the stale action would use.
+    other = "dest" if action == "undo" else "src"
+    for name, root in roots.items():
+        for folder in ("src", "dest"):
+            (root / folder).mkdir(parents=True, exist_ok=True)
+        note = root / ("src" if name == "shop" else other) / "alpha.md"
+        note.write_text(f"# alpha\n\n{name}\n", encoding="utf-8")
+
+    page.click("#tabs [data-view=wiki]")
+    source = page.locator('[data-key="wk-f src"]')
+    dest = page.locator('[data-key="wk-f dest"]')
+    if source.get_attribute("aria-expanded") == "false":
+        source.click()
+    page.locator('[data-key="wk-p src/alpha.md"]').press("Control+x")
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    if action == "undo":
+        dest.press("Control+v")
+        undo.wait_for()
+        assert (roots["shop"] / "dest/alpha.md").is_file()
+
+    with page.expect_response(lambda response: "/private/wiki?" in response.url):
+        page.evaluate("location.hash = '#/private/wiki'")
+    page.wait_for_selector(f'[data-key="wk-f {other}"][aria-label="폴더 {other} 1"]')
+    changes = []
+
+    def record(request):
+        if request.method == "POST" and "/private/wiki/tree/" in request.url:
+            changes.append(request.url)
+
+    page.on("request", record)
+    if action == "paste":
+        dest.press("Control+v")
+    elif undo.is_visible():
+        undo.click()
+    # Wait for all immediate keystroke handlers, including the page SHA lookup before a paste.
+    page.wait_for_load_state("networkidle")
+    assert not changes
+    assert (roots["private"] / other / "alpha.md").read_text(encoding="utf-8") == "# alpha\n\nprivate\n"
+
+
+def test_wiki_sent_answer_opens_moved_note_and_a_deleted_note_stays_deleted(workspace, tmp_path):
+    from askdb import wiki, wiki_fs
+    from askdb.config import Project
+
+    page = workspace(answer=True)
+    chat_url = page.url
+    project = Project(tmp_path / "work" / "shop")
+    export = page.get_by_role("button", name="이 답 내보내기", exact=True)
+    export.click()
+    with page.expect_response(lambda response: response.url.endswith("/wiki-note")) as result:
+        page.locator("#menu").get_by_text("위키에 보내기", exact=True).click()
+    saved = result.value.json()
+    folder = wiki_fs.new_folder(project, "", "보관")
+    moved = wiki_fs.move(project, saved["path"], "page", folder)["path"]
+    assert wiki_fs.new_note(project, saved["folder"], saved["title"]) == saved["path"]
+    page.locator('[data-key$="-wiki-state"]:visible').click()
+    page.wait_for_selector(f'[data-key="wk-p {moved}"][aria-selected=true]')
+    page.goto(chat_url)
+    wiki_fs.delete(project, moved, "page")
+    export.click()
+    page.locator("#menu").get_by_text("위키에서 열기", exact=True).click()
+    page.locator("#toasts").get_by_text("저장한 노트를 찾을 수 없습니다.", exact=False).wait_for()
+    assert page.url == chat_url
+    assert not any(p.meta.get("from_entry") for p in wiki.pages(project))
+
+
+def test_wiki_guide_hidden_for_new_wikis_and_after_writing_a_note(workspace):
+    page = workspace(data=True)
+    builds = []
+
+    def start(route):
+        builds.append(route.request.post_data_json)
+        route.fulfill(json={}, status=202)
+
+    page.route("**/wiki/build", start)
+    page.click("#tabs [data-view=wiki]")
+    page.click("[data-key=wk-build]:visible")
+    page.wait_for_selector("#dlg[open] #wk-minutes")
+    assert "전송됩니다" in page.inner_text("#dlg")
+    assert "가이드" not in page.inner_text("#dlg")
+    assert not builds
+    page.keyboard.press("Escape")
+    page.click("[data-key=wk-new-note]:visible")
+    page.fill("#wt-title", "기본 위키 노트")
+    page.click("[data-key=wt-ok]")
+    page.click("[data-key=wk-more]:visible")
+    page.wait_for_selector("[data-key=wk-menu-print]")
+    assert not page.locator("[data-key=wk-guide-check], [data-key=wk-retro]").count()
+    page.keyboard.press("Escape")
+    page.click("[data-key=wk-build]:visible")
+    page.wait_for_selector("#wk-minutes")
+    assert "가이드" not in page.inner_text("#dlg")
+    assert not builds
+    page.click("#dlg button[type=submit]")
+    page.wait_for_selector("#dlg[open]", state="hidden")
+    assert len(builds) == 1 and builds[0]["basic"] is True and builds[0]["sources"] == ["shop"]
+
+
+def test_wiki_guide_saved_guide_still_opens_and_can_be_edited(workspace, tmp_path):
+    from askdb import wiki_guide
+    from askdb.config import Project
+
+    page = workspace()
+    project = Project(tmp_path / "work" / "shop")
+    saved, _ = wiki_guide.save(project, {"type": "rules", "subject": "온라인 주문의 환불·취소·교환 기준"}, 0)
+    page.click("#tabs [data-view=wiki]")
+    page.click("[data-key=wk-build]:visible")
+    page.click("[data-key=wg-edit-guide]")
+    page.wait_for_selector("[data-key=wg-subject]")
+    assert page.input_value("[data-key=wg-subject]") == saved["subject"]
+    assert page.is_editable("[data-key=wg-subject]")
+    assert not page.locator("[data-key=wg-draft]").count()
+    assert wiki_guide.load(project) == saved
+
+
 def test_project_search_handles_korean_composition_and_preserves_focus(workspace):
     page = workspace()
     page.click("#quick")

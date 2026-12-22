@@ -548,6 +548,11 @@ async function loadChat() {
   if (ctx !== mine || mine.cid !== cid) return;
   const was = mine.chat, wasRunning = !!was?.running;
   mine.chat = data;
+  const listed = mine.list.find((chat) => chat.id === cid);
+  if (listed) {
+    listed.question = data.running?.question || data.entries.at(-1)?.question;
+    listed.count = data.node?.count ?? listed.count;
+  }
   mine.error = null;
   mine.stored = true;
   lastChat.set(mine.path ?? "", cid);
@@ -573,27 +578,29 @@ function schedulePoll() {
   }, POLL);
 }
 
-function newConversation() {
+function selectConversation(cid) {
   if (!ctx) return;
-  if (ctx.chat?.running) { toast("답변 중에는 새 대화를 시작할 수 없습니다."); return; }
-  const path = ctx.path;
-  ctx.cid = null;
-  ctx.chat = null;
-  ctx.stored = false;
-  ctx.scope = null;
-  ctx.pinned = null;
-  lastChat.delete(path ?? "");
+  if (ctx.sending) { toast("질문을 보내고 있습니다. 전송이 끝나면 대화를 바꿀 수 있습니다."); return; }
+  clearTimeout(pollTimer);
+  // Invalidate the previous chat's in-flight reads without cancelling its answer.
+  ctx = { ...ctx, cid, stored: !!cid, chat: null, scope: null, summary: null, pinned: null, refusal: null, error: null };
   drawn.clear();
-  refreshSummary();
+  if (!cid) { lastChat.delete(ctx.path ?? ""); refreshSummary(); }
   paintChat();
-  input.focus({ preventScroll: true });
+  if (cid) loadChat();
+  else input.focus({ preventScroll: true });
 }
+
+function newConversation() { selectConversation(null); }
 
 function listMenu(anchorEl) {
   if (!ctx) return;
-  const open = (chat) => { ctx.cid = chat.id; ctx.stored = true; ctx.chat = null; drawn.clear(); paintChat(); loadChat(); };
-  const items = ctx.list.map((chat) => ({ label: `${chat.running ? "● " : ""}${(chat.last || chat.title || "대화").slice(0, 40)}`,
-    sub: `${num(chat.count || 0)}번 주고받음`, radio: true, checked: chat.id === ctx.cid, key: `nc-chat-${chat.id}`, onSelect: () => open(chat) }));
+  const items = ctx.list.map((chat) => {
+    const active = chat.id === ctx.cid ? ctx.chat?.running : app.busyChat(chat.id);
+    const label = (active?.question || chat.question || chat.title || "대화").slice(0, 40);
+    return { label, sub: active ? "답변 중" : `${num(chat.count || 0)}번 주고받음`, radio: true, checked: chat.id === ctx.cid,
+      key: `nc-chat-${chat.id}`, onSelect: () => selectConversation(chat.id) };
+  });
   openMenu(anchorEl, [...(items.length ? items : [{ label: "이 노트의 대화가 아직 없습니다", disabled: true }]), "sep",
     ctx.cid && { label: "대화 화면에서 열기", icon: "chat", key: "nc-open-chat", onSelect: () => app.go("ask", app.state.id, ctx.cid) },
     { label: "새 대화", icon: "plus", key: "nc-new-menu", onSelect: newConversation }].filter(Boolean));
@@ -791,7 +798,7 @@ async function ensureConversation() {
 
 async function send(given, resume = null) {
   const question = (given ?? input.value).trim();
-  if (!ctx || !question || ctx.sending || ctx.chat?.running) return;
+  if (!ctx || !question || ctx.sending || ctx.chat?.running || (ctx.stored && !ctx.chat)) return;
   if (question.length > MAX_QUESTION) { ctx.refusal = { message: `질문은 ${num(MAX_QUESTION)}자까지 보낼 수 있습니다.` }; paintRefusal(); return; }
   const mine = ctx;
   mine.refusal = null;
@@ -803,6 +810,7 @@ async function send(given, resume = null) {
     if (ctx !== mine) return;
     const body = { question, keywords: app.keywords().mode };
     const consume = await formats.apply(app, app.state.id, mine.cid, mine.cid, body, mine.path);
+    if (ctx !== mine) return;
     if (resume) body.note_resume = resume;
     if (mine.mode !== undefined && mine.mode !== null) body.mode = mine.mode;
     if (mine.path) body.note = noteBody();
@@ -822,14 +830,15 @@ async function send(given, resume = null) {
 }
 
 async function stop() {
-  if (!ctx?.cid) return;
+  const mine = ctx;
+  if (!mine?.cid) return;
   try {
-    await app.api(`${base()}/chats/${ctx.cid}/cancel`, "POST", {});
-    toast("답변을 중지했습니다");
+    await app.api(`${base()}/chats/${mine.cid}/cancel`, "POST", {});
+    if (ctx === mine) toast("답변을 중지했습니다");
   } catch (error) {
     toast(error.message || String(error), { ms: 5000 });
   }
-  loadChat();
+  if (ctx === mine) loadChat();
 }
 
 function paintRefusal() {
@@ -902,7 +911,7 @@ function paintSend() {
   sendButton.className = running ? "btn ink nc-send" : "btn primary nc-send";
   const label = running ? "중지" : sending ? "보내는 중" : "보내기";
   if (sendButton.textContent !== label) sendButton.textContent = label;
-  sendButton.disabled = sending;
+  sendButton.disabled = sending || !!(ctx?.stored && !ctx.chat);
   if (!running && !sending && !input.value.trim()) sendButton.setAttribute("aria-disabled", "true");
   else sendButton.removeAttribute("aria-disabled");
   sendButton.setAttribute("aria-label", running ? "답변 중지" : "보내기");

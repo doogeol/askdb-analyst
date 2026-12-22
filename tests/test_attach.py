@@ -293,6 +293,36 @@ def test_while_a_sync_or_an_answer_runs(tmp_path, monkeypatch):
         assert len(yielded) == 3  # an automatic sync gives way to every attachment
 
 
+def test_another_answer_only_delays_publication_of_an_attachment(tmp_path):
+    with client(tmp_path) as c:
+        c.get(API)
+        hub = c.app.state.hubs["shop"]
+        other = web.Ask("e1", "other", "기존 자료 조회", 1, "test", None, None, reading=True)
+        hub.asks[other.chat] = other
+        try:
+            assert attach(c, "memo.md", MEMO).status_code == 201
+            run = post(c, f"{API}/sync", {"quick": True, "attachment": True})
+            assert run.status_code == 202 and run.json()["sync_id"]
+            for _ in range(600):
+                if hub.sync.get("swapping") or not hub.sync["running"]:
+                    break
+                time.sleep(0.05)
+            assert hub.sync.get("swapping") and not hub.sync.get("swapped_at"), hub.sync
+            # The answer that was already reading still sees the original snapshot.
+            sql = "SELECT path FROM docs.files WHERE source = 'attachments'"
+            assert web.run_query(c.project.warehouse, sql)["rows"] == []
+            other.reading = False  # still answering, but no longer reading the old file
+            for _ in range(600):
+                if not hub.sync["running"]:
+                    break
+                time.sleep(0.05)
+            assert hub.busy == "ask" and hub.sync.get("swapped_at") and not hub.sync["error"], hub.sync
+            assert web.run_query(c.project.warehouse, sql)["rows"] == [["memo.md"]]
+            assert listed(c)["memo.md"]["state"] == "ready"
+        finally:
+            hub.asks.pop(other.chat, None)
+
+
 def test_the_composer_accepts_what_the_server_stores():
     text = (web.STATIC / "ask.js").read_text(encoding="utf-8")
     joined = "".join(re.findall(r'"([^"]*)"', re.search(r"const EXTENSIONS = \((.*?)\)\.split", text, re.S).group(1)))
