@@ -82,7 +82,7 @@ WRITE_NOW_FILE = "write-now"  # in the research folder: the tool servers of its 
 SAVE_EVERY = 1.0  # seconds between two saves for the screen while sub-questions tell what they do
 SUB_PAGES = (10, 16)  # pages one sub-question may read (보통, 깊게); the research-wide ceiling stays as set
 SLOW_WORDS = "느린 사이트"  # the reason a live read gives when it skips a slow host (live.SLOW)
-RETRY_ON = "ConnectionError", "BackendError", "OSError", "TimeoutError", "RuntimeError"  # error words of a dead connection
+RETRY_ON = "ConnectionError", "OSError", "TimeoutError", "RuntimeError"  # not a model refusal
 PER_SUB, PER_TEXT = 3.0, 1.0  # minutes a sub-question and a writing call take, for the estimate
 
 STATUS_WORDS = {"clarifying": "범위 확인", "planning": "계획 세우는 중", "waiting_plan": "계획 확인",
@@ -299,8 +299,9 @@ def select_choice(project, node=None, request=None, saved=None):
     """Resolve once for the whole report. Resume the exact choice, rechecking current permissions."""
     from . import apps, backends, connections
 
-    settings, default, status = backends.current()
-    choice = default
+    # current() also starts a proof of the default when enabled. Resolve the requested
+    # connection first so only that connection is tested or receives a prompt.
+    settings, file_error = backends.load_settings()
     if saved is not None:
         if not isinstance(saved, dict) or not saved.get("connection"):
             raise ResearchError("저장된 조사 연결을 확인할 수 없습니다.", code="bad_choice")
@@ -309,7 +310,7 @@ def select_choice(project, node=None, request=None, saved=None):
         # An effort-only override belongs to the conversation's selected model.
         node = {**(node or {}), "model": request.get("model", (node or {}).get("model")),
                 "effort": request.get("effort")}
-    level = connections.named_level({"features": {}, **settings}, project, "chat", node, request)
+    level = connections.named_level(settings, project, "chat", node, request)
     if level:
         _, name, model, effort = level
         if not isinstance(name, str) or name not in backends.BACKENDS:
@@ -329,15 +330,13 @@ def select_choice(project, node=None, request=None, saved=None):
             # The app adapter normally uses the settings' effort. Accept an explicit level too.
             if name in apps.ADAPTERS and effort:
                 choice.variant = effort
-    if choice.backend is not None:
-        if choice.backend == default.backend:
+        status = connections.status(settings, choice.backend, project=project, choice=choice, file_error=file_error)
+    else:
+        settings, choice, status = backends.current()
+        if choice.backend is not None:
             ok, reason = connections.allowed(settings, project, choice.backend)
             if not ok:
                 raise ResearchError(reason, code="connection_unavailable")
-            if choice != default:
-                status = backends.status_of(settings, choice)
-        else:
-            status = connections.status(settings, choice.backend, project=project, choice=choice)
     if not status["ready"]:
         raise ResearchError(NOT_READY.format(reason=status["reason"]), code="ai_not_ready")
     return choice
@@ -1466,7 +1465,7 @@ class Engine:
         listening = EVENTS.set(lambda kind, info: self._event(qid, kind, info))
         try:
             # One limit covers both the question and its possible clarification retry.
-            await waits.guard("research_sub", self._sub_body(qid))
+            await waits.guard("research_sub", self._sub_attempts(qid))
         except waits.Reached as exc:
             self._set_question(qid, status="failed", error=str(exc)[:300])
         finally:
@@ -1477,7 +1476,30 @@ class Engine:
         if q is not None and q["status"] == "done":
             self.sub_times.append(time.monotonic() - started)
 
+    async def _sub_attempts(self, qid: str) -> None:
+        """Retry only this missing result. Release the connection and charge web reads before waiting."""
+        from . import backends, retry
+
+        retries = 0
+        while True:
+            try:
+                await self._sub_body(qid)
+                return
+            except backends.IncompleteResearchReply as exc:
+                weblive.charge(self.state["web"], exc.web)
+                maximum = min(2, retry.configured())
+                if retries >= maximum or self.write_now or retry.wrote():
+                    self._set_question(qid, status="failed", error=str(exc))
+                    return
+                retries += 1
+                delay = retry.wait_for(retries)
+                q = self._set_question(qid, status="running", retries=retries, error=None)
+                self.activity(f"결과 미수신 · {delay:.1f}초 뒤 이 항목만 재시도 ({retries}/{maximum}) · {q['text'][:40]}")
+                await retry.sleep(delay)
+
     async def _sub_body(self, qid: str) -> None:
+        from . import backends
+
         q = self._set_question(qid, status="running", error=None)
         self.meter.sub_label(qid, q["text"][:40])
         done = sum(1 for x in self.store.plan()["questions"] if x["status"] == "done")
@@ -1520,6 +1542,13 @@ class Engine:
             return
         except ResearchError as exc:
             self._set_question(qid, status="failed", error=exc.message)
+            return
+        except backends.IncompleteResearchReply:
+            raise
+        except backends.BackendError as exc:
+            # The backend already handled known transient failures. Never repeat an authentication,
+            # quota or policy refusal, or start a new budget after exhausting the configured one.
+            self._set_question(qid, status="failed", error=str(exc)[:300])
             return
         except Exception as exc:  # one sub-question's failure is recorded; the others go on
             self._set_question(qid, status="failed", error=f"{type(exc).__name__}: {exc}"[:300])
@@ -1609,6 +1638,8 @@ class Engine:
         if q["scopes"] == ["wiki"]:
             only = ["wiki"] if only is None or "wiki" in only else only
         mode = [ap.NOTE, *([more] if more else [])] if self.autopilot else ([ap.DIRECT] if more else [])
+        if q.get("retries"):
+            mode.append("이전 실행에서 결과가 제출되지 않았습니다. 조사 후 반드시 report 도구를 한 번 호출해 answer에 결과를 제출하세요.")
         return Extra(only=only, notes=[*notes, *mode, rp.sub_note(self.state["question"], q)])  # the research note stays last
 
     async def _again(self, q: dict, prompt: str, live: bool, web: dict, reply: Reply) -> Reply:
@@ -2125,6 +2156,7 @@ def redo(project: Project, rid: str, qid: str) -> dict:
     if target is None:
         raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
     target.update(status="pending", sources=0, error=None)
+    target.pop("retries", None)
     store.save_plan(plan)
     store.drop_finding(qid)
     store.drop_writing()
@@ -2191,7 +2223,7 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
             "clarify": {k: state["clarify"].get(k) for k in ("questions", "answers", "skipped")},
             "plan": {"approved": plan["approved"],
                      "questions": [{k: q.get(k) for k in ("id", "text", "scopes", "expect", "origin", "round", "status",
-                                                          "sources", "error")} for q in questions]},
+                                                          "sources", "error", "retries")} for q in questions]},
             "progress": {"research": [done, len(questions)], "write": writing, "round": state.get("round", 0),
                          "rounds": state.get("max_rounds", 0)},
             "rounds": rounds, "sources_count": len(store.ledger().sources), "size_bytes": size_of(store.dir),

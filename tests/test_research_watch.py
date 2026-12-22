@@ -306,3 +306,83 @@ def test_app_breakdown_has_fixed_labels_and_no_raw_input_or_duplicate_time():
     assert details == {"mcp_ready": (2, 9500), "cli_start": (1, 2100), "report": (1, 100), "report_check": (1, 200),
                        "hooks": (1, 100), "external": (1, 1000), "other": (1, 250)}
     assert sum(ms for _, ms in details.values()) == totals["app"]
+
+
+@pytest.mark.parametrize("failures,configured,tries,expected", [(1, 20, 2, "done"), (2, 20, 3, "done"),
+                                                               (4, 20, 3, "failed"), (1, 0, 1, "failed"),
+                                                               (2, 1, 2, "failed")])
+def test_only_the_missing_app_report_is_retried(project, monkeypatch, failures, configured, tries, expected):
+    from askdb import backends, retry
+
+    seen, waits = [], []
+    monkeypatch.setattr(retry, "configured", lambda *a: configured)
+
+    async def pause(seconds):
+        waits.append(seconds)
+        assert engine.inflight == 0
+
+    monkeypatch.setattr(retry, "sleep", pause)
+
+    class Missing(Fake):
+        async def run(self, purpose, **kw):
+            if kw.get("tools"):
+                prompt = kw["prompt"]
+                seen.append(prompt)
+                if prompt == "항목 2":
+                    if seen.count(prompt) > 1:
+                        assert "report" in kw["extra"].notes[-1]
+                    if seen.count(prompt) <= failures:
+                        async with kw["gate"]:
+                            raise backends.IncompleteResearchReply("결과 누락", [])
+            return await super().run(purpose, **kw)
+
+    store = new(project, max_rounds=0, concurrency=1)
+    fake = Missing(plan=[f"항목 {n}" for n in range(1, 9)])
+    engine = engine_for(project, store, fake)
+    state = asyncio.run(engine.run())
+    assert state["status"] == "done"
+    assert len(waits) == tries - 1
+    assert state["calls"] == len(fake.calls) + min(tries, failures)
+    for question in store.plan()["questions"]:
+        unlucky = question["text"] == "항목 2"
+        assert question["status"] == (expected if unlucky else "done")
+        assert seen.count(question["text"]) == (tries if unlucky else 1)
+        assert question.get("retries", 0) == (tries - 1 if unlucky else 0)
+    assert engine.inflight == 0
+
+
+def test_a_permanent_backend_refusal_is_not_repeated(project):
+    from askdb import backends
+
+    seen = []
+
+    class Refusal(Fake):
+        async def run(self, purpose, **kw):
+            if kw.get("tools") and kw["prompt"] == self.plan[0]:
+                seen.append(purpose)
+                raise backends.BackendError("로그인이 필요합니다")
+            return await super().run(purpose, **kw)
+
+    store = new(project, max_rounds=0)
+    asyncio.run(engine_for(project, store, Refusal()).run())
+    assert seen == ["research"]
+    assert store.plan()["questions"][0]["error"] == "로그인이 필요합니다"
+
+
+@pytest.mark.parametrize("code,reason,missing", [
+    (0, "", True), (1, "", True), (1, "401 authentication_error", False),
+    (1, "rate_limit_error 429", False), (1, "model_not_found", False), (1, "HTTP 503", False),
+])
+def test_missing_report_is_distinct_from_a_provider_error(code, reason, missing):
+    from askdb import backends, cli_claude, live
+
+    run = backends.Run(code=code, done=not code, final="작성한 내용" if not code else "", error=reason)
+    assert not isinstance(backends.app_failure(cli_claude, run), backends.IncompleteResearchReply)
+    token = live.RESEARCH.set(("r1234567890", 0, 0))
+    try:
+        error = backends.app_failure(cli_claude, run)
+        assert isinstance(error, backends.IncompleteResearchReply) is missing
+        if missing:
+            assert "연결 테스트" not in str(error)
+    finally:
+        live.RESEARCH.reset(token)

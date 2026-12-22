@@ -60,7 +60,6 @@ def run(project: Project, args) -> int:
         shown = research.view(project, store.id)
         if shown["status"] == "elsewhere":
             raise SystemExit("다른 곳에서 진행 중인 조사입니다.")
-        research.prepare_continue(project, store.id)
     else:
         if not args.question or not args.question.strip():
             raise SystemExit("질문을 적어 주세요.")
@@ -84,11 +83,21 @@ def run(project: Project, args) -> int:
 
     def engine() -> research.Engine:
         return research.Engine(project, store.id, on_change=changed, owner="cli", scopes=scopes,
-                               skip_clarify=args.yes, approve=args.yes)
+                               skip_clarify=args.yes, approve=args.yes, choice=choice)
 
     from . import apps
 
     with apps.purpose("terminal"):  # an app connection answers here only when "terminal" is switched on
+        saved = store.state().get("picked")
+        try:
+            choice = research.select_choice(project, saved=saved)
+        except research.ResearchError as exc:
+            say(exc.message)
+            return 1
+        if args.resume:
+            research.prepare_continue(project, store.id)
+        if saved is None:
+            research.save_choice(store, choice)
         while True:
             try:
                 state = asyncio.run(engine().run())

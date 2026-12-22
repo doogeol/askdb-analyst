@@ -2382,6 +2382,11 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         node = store.create(kind, parent, data.get("title"), mode=mode)
         return {"node": node, "rev": store.rev}, 201
 
+    def configured_choice():
+        # Reading the settings of a chat must not start a proof of an unrelated default.
+        settings, _ = backends.load_settings()
+        return settings, backends.choose(settings)
+
     async def check_picked(node: dict, data: dict) -> None:
         """Refuse a model or level this connection cannot run. It may wait for the catalog."""
         model = data["model"] if "model" in data else node.get("model")
@@ -2391,7 +2396,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if model is None and effort is None:
             return  # back to the default
         connection = data["connection"] if "connection" in data else node.get("connection")
-        here = (await blocking(backends.current))[1].backend
+        here = (await blocking(configured_choice))[1].backend
         if connection and connection != here:
             return  # another connection's model: its spelling is checked by the store, its use when asked
         if here in apps.ADAPTERS and hasattr(apps.ADAPTERS[here], "aliases"):  # a listed alias or a typed-in ID: spelling only
@@ -2460,7 +2465,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     async def show_chat(request):
         _, project, hub, store = open_store(request)
         cid = path_id(request)
-        settings, choice, _ = await blocking(backends.current)
+        if chat_node(store, cid).get("connection"):
+            settings, choice = await blocking(configured_choice)
+        else:
+            settings, choice, _ = await blocking(backends.current)
         own = chat_node(store, cid)  # a conversation that keeps its own connection is measured against that one
         if own.get("connection") in backends.BACKENDS and own["connection"] != choice.backend:
             own_choice = connections.choice_for(settings, own["connection"], own.get("model"), own.get("effort"))
@@ -2485,12 +2493,13 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         node, ask = chat_node(store, cid), hub.asks.get(cid)
         if node.get("connection") in backends.BACKENDS and node["connection"] != choice.backend:
             choice = connections.choice_for(settings, node["connection"], node.get("model"), node.get("effort"))
-            node = {k: v for k, v in node.items() if k not in ("model", "effort")}
+        else:
+            choice = effective(choice, node)
         entries = wiki_chat.shown(project, store, cid, page.pop("entries") if paged else store.entries(cid))
         plain = node.get("mode") == "plain" and not node.get("search")
         return {**page, "node": node, "entries": entries, "running": running_item(ask) if ask else None,
                 "context": context,
-                "estimate": store.estimate(timing_key(effective(choice, node)) + ("|plain" if plain else ""))
+                "estimate": store.estimate(timing_key(choice) + ("|plain" if plain else ""))
                 if choice.backend else None,
                 "busy": hub.busy}
 
@@ -2734,11 +2743,14 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if model and not backends.MODEL_ID.fullmatch(model):
             raise ApiError(400, "모델 ID가 잘못됐습니다.")
         node = {**(chat_node(store, wanted) if wanted else {}), **({"model": model} if model else {})}
-        settings, choice, _ = await blocking(backends.current)
-        picked = effective(choice, node)
+        settings, choice = await blocking(configured_choice)
+        if node.get("connection") in backends.BACKENDS and node["connection"] != choice.backend:
+            picked = connections.choice_for(settings, node["connection"], node.get("model"), node.get("effort"))
+        else:
+            picked = effective(choice, node)
         cat = None
         if picked.backend == "opencode":
-            cat = await backends.catalog()
+            cat = await backends.catalog(choice=picked) if picked.backend != choice.backend else await backends.catalog()
         return backends.image_support(settings, picked, cat)
 
     @api

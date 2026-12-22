@@ -27,7 +27,11 @@ def project(tmp_path):
 @pytest.fixture
 def fake(monkeypatch):
     choice = backends.Choice("claude_api", "fake-1", "saved")
-    monkeypatch.setattr(backends, "current", lambda: ({}, choice, dict(READY)))
+    settings = backends.defaults()
+    settings["backend"] = choice.backend
+    settings["claude_api"]["model"] = choice.model
+    monkeypatch.setattr(backends, "load_settings", lambda: (settings, None))
+    monkeypatch.setattr(backends, "status_of", lambda *a, **kw: dict(READY))
     found = Fake(delay=0.01)
     monkeypatch.setattr(research, "MODELS", found)
     return found
@@ -171,6 +175,39 @@ def test_live_card_includes_the_last_worker_to_acquire_a_slot(project, fake, mon
             send(client, "POST", f"{API}/research/{rid}/stop")
 
 
+def test_selecting_sonnet_never_starts_a_proof_of_the_default_opencode(project, monkeypatch):
+    settings = backends.defaults()
+    settings.update(backend="opencode", connections={"claude_code": {"enabled": True}})
+    monkeypatch.setattr(backends, "load_settings", lambda: (settings, None))
+    checked = []
+
+    def check(settings, choice, *args):
+        checked.append(choice.backend)
+        return dict(READY)
+
+    monkeypatch.setattr(backends, "status_of", check)
+    picked = {"connection": "claude_code", "model": "sonnet", "effort": "high"}
+    assert research.select_choice(project, node=picked).model == "sonnet"
+    assert research.select_choice(project, saved=picked).model == "sonnet"
+    assert checked == ["claude_code", "claude_code"]
+
+
+def test_viewing_the_investigation_chat_keeps_sonnet_without_probing_opencode(c, monkeypatch):
+    settings = backends.defaults()
+    settings.update(backend="opencode", connections={"claude_code": {"enabled": True}})
+    monkeypatch.setattr(backends, "load_settings", lambda: (settings, None))
+    checked = []
+    monkeypatch.setattr(backends, "status_of", lambda s, choice, *a: checked.append(choice.backend) or dict(READY))
+    cid = new_chat(c)
+    picked = {"connection": "claude_code", "model": "sonnet", "effort": "high"}
+    url = f"{API}/chats/{cid}"
+    assert send(c, "PATCH", url, picked).status_code == 200
+    node = c.get(url).json()["node"]
+    assert c.get(f"{API}/image-support", params={"chat": cid}).status_code == 200
+    assert "opencode" not in checked
+    assert {k: node.get(k) for k in picked} == picked
+
+
 def test_settings_show_the_connection_that_will_actually_limit_the_project(c, project, monkeypatch):
     from askdb import web_connections
 
@@ -209,7 +246,7 @@ def test_the_command_line_writes_the_report(project, fake, tmp_path, capsys):
     assert "--scope" in str(wrong.value.code)
 
 
-def test_the_command_line_stops_at_the_ceiling_and_resumes(project, fake, capsys):
+def test_the_command_line_stops_at_the_ceiling_and_resumes(project, fake, capsys, monkeypatch):
     research.save_settings({"max_calls": 10})
     fake.plan = [f"하위 질문 {i}" for i in range(1, 11)]  # more calls than the ceiling allows
     with pytest.raises(SystemExit) as stopped:
@@ -218,10 +255,23 @@ def test_the_command_line_stops_at_the_ceiling_and_resumes(project, fake, capsys
     err = capsys.readouterr().err
     assert "모델 호출 한도(10회)" in err and "--resume r" in err
     rid = err.split("--resume ")[1].split()[0]
+    picked = research.Store(project, rid).state()["picked"]
+    assert picked == {"connection": "claude_api", "model": "fake-1", "effort": None}
+    settings = backends.load_settings()[0]
+    settings["claude_api"]["model"] = "different-model"
+    choices = []
+    original = fake.run
+
+    async def record(purpose, **kwargs):
+        choices.append(research.connection(purpose).model)
+        return await original(purpose, **kwargs)
+
+    monkeypatch.setattr(fake, "run", record)
     research.save_settings({"max_calls": 200})
     with pytest.raises(SystemExit) as resumed:
         cli.main(["research", str(project.root), "--resume", rid, "--yes"])
     assert resumed.value.code == 0 and research.Store(project, rid).report()
+    assert set(choices) == {"fake-1"}
 
 
 def test_progress_only_loads_evidence_for_the_selected_chat(c, project, monkeypatch):

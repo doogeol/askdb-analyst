@@ -74,6 +74,14 @@ class BackendError(RuntimeError):
     """Its message is meant for the user as it is."""
 
 
+class IncompleteResearchReply(BackendError):
+    """The app exited without delivering a research report. Preserve web usage for the next attempt."""
+
+    def __init__(self, message: str, web: list):
+        super().__init__(message)
+        self.web = web
+
+
 class Violation(BackendError):
     """The CLI did something it may not: its proof is withdrawn."""
 
@@ -3001,6 +3009,12 @@ class OneShotSession(Session):
             return False  # a resume the program did not take: the kept session's own fall back answers it
         if run.violation or run.timed_out or run.budget or run.cut:
             return False
+        from . import live
+
+        if live.RESEARCH.get() is not None:
+            # A single silent worker must not downgrade the flags cached for all other workers.
+            # An actual unsupported option is still handled by usage_error above.
+            return False
         said = f"{run.error or ''}\n{run.stderr[-2000:]}"
         if retry.classify(said) is not None:  # a timeout, a lost connection: the retry of askdb (retry.py) answers it
             return False
@@ -3085,6 +3099,14 @@ def app_failure(adapter, run: Run, model: str | None = None) -> BackendError:
     elif run.missing or run.error == NO_TOOLS_SERVER:
         said = NO_TOOLS_SERVER
     else:
+        from . import live
+
+        if (live.RESEARCH.get() is not None and run.report is None and not run.violation and not run.cut
+                and not run.timed_out and not run.budget and run.code is not None
+                and retry.classify(f"{run.error or ''}\n{run.stderr[-2000:]}") is None):
+            reason = ("AI가 답을 작성했지만 조사 결과를 제출하지 않았습니다." if run.done and run.final.strip()
+                      else "AI 앱이 조사 결과를 보내기 전에 종료됐습니다.")
+            return IncompleteResearchReply(f"{reason} (종료 코드 {run.code})", run.web)
         said = f"답을 받지 못했습니다 (종료 코드 {run.code}). 설정 › AI 연결에서 연결 테스트를 해 보세요."
     if apps.always_run(adapter) and (line := claude_compat.real_line(run.error, run.stderr, run.stdout)):
         said = f"{said} (원문: {redact(line)})"  # the program's own words, not only askdb's reading of them

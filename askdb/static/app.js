@@ -1145,7 +1145,7 @@ function syncStatus(syncLine, syncing) {
 }
 
 function paintStatus(ai, sync) {
-  const aiLine = !ai ? "AI 확인 중" : ai.ready ? "AI 연결됨" : "AI 연결 필요";
+  const aiLine = !ai ? "앱 기본 AI 확인 중" : ai.ready ? "앱 기본 AI 연결됨" : "앱 기본 AI 연결 필요";
   const which = ai?.label ? `${ai.label} · ${ai.model_label}` : "";
   const text = [aiLine, which].filter(Boolean).join(" · ");
   // The foot is narrow: the short words there, the whole line as its tip; the drawer has room for it.

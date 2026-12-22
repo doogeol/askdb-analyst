@@ -196,6 +196,32 @@ def built_in(plugin) -> bool:
             and plugin.get("source") == f"{plugin['name']}@builtin")
 
 
+# Structured errors may carry private request bodies. Keep only known status codes and error names
+# for explain(), limit_of() and retry.classify(), including a refusal alongside a transient error.
+_ERROR_SIGNAL = re.compile(
+    r"\b(?:400|401|403|404|413|422|429|500|502|503|504|529|authentication(?:_error|_failed)?|no_credential|"
+    r"not logged in|invalid api key|permission_error|invalid_request_error|model_not_found|billing_error|"
+    r"quota|rate[ _-]?limit(?:_error)?|usage limit|limit reached|too many requests|overloaded(?:_error)?|"
+    r"api_error|server_error|timeout|timed out|connection error|"
+    r"ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|prompt is too long)\b", re.IGNORECASE)
+_STATUS_FIELDS = ("status", "status_code", "error_status", "code")
+
+
+def _error_signals(event: dict) -> str:
+    errors = event.get("errors")
+    items = [event.get("error"), event.get("api_error"), *(errors[:16] if isinstance(errors, list) else [])]
+    fields = (*_STATUS_FIELDS, "message")
+    values = [event.get(k) for k in (*fields, "result")]
+    for item in items:
+        if isinstance(item, dict):
+            values.extend(item.get(k) for k in ("type", *fields))
+        else:
+            values.append(item)
+    signals = dict.fromkeys(word.lower() for value in values if isinstance(value, (str, int))
+                            for word in _ERROR_SIGNAL.findall(str(value)[:1000]))
+    return " ".join("authentication_error" if s == "no_credential" else s for s in signals)
+
+
 def parse_event(line: str) -> dict | None:
     """What one output line says, as any of: {"init": …}, {"tools": [names called]}, {"text": …},
     {"tool_calls": [(id, name)]}, {"tool_results": [(id, is_error)]},
@@ -208,6 +234,8 @@ def parse_event(line: str) -> dict | None:
     if not isinstance(event, dict):
         return None
     kind, sub = event.get("type"), event.get("subtype")
+    if kind == "error":
+        return {"error": _error_signals(event) or "unknown_error"}
     if kind == "system":
         if sub == "init":
             model, session = event.get("model"), event.get("session_id")
@@ -218,8 +246,11 @@ def parse_event(line: str) -> dict | None:
         if isinstance(sub, str) and sub.startswith("hook"):  # a hook of the person's or the managed settings ran
             name = event.get("hook_name") or event.get("hook_event") or event.get("name") or sub
             return {"hook": str(name)[:80]}
-        if sub == "api_retry" and isinstance(event.get("error"), str):
-            return {"retry": event["error"][:200]}
+        if sub == "api_retry":
+            if reason := _error_signals(event):
+                return {"retry": reason}
+            if isinstance(event.get("error"), str):
+                return {"retry": event["error"][:200]}
         return None
     if kind == "assistant":
         message = event.get("message") if isinstance(event.get("message"), dict) else {}
@@ -240,6 +271,8 @@ def parse_event(line: str) -> dict | None:
             found["cut"] = True
         if isinstance(event.get("error"), str):
             found["retry"] = event["error"][:200]
+        elif isinstance(event.get("error"), dict) and (reason := _error_signals(event)):
+            found["retry"] = reason
         return found or None
     if kind == "user":  # what a tool answered: (tool_use id, is_error). A refused call comes back as an error
         message = event.get("message") if isinstance(event.get("message"), dict) else {}
@@ -252,8 +285,12 @@ def parse_event(line: str) -> dict | None:
         ok = sub == "success" and event.get("is_error") is not True
         found = {"done": {"ok": ok, "text": text}}
         if not ok:
-            said = event.get("api_error") if isinstance(event.get("api_error"), str) else ""
-            found["error"] = " ".join(part for part in (text or str(sub), said) if part)[:500]
+            if (event.get("errors") or event.get("error") or isinstance(event.get("api_error"), (dict, int))
+                    or any(event.get(k) for k in _STATUS_FIELDS)):
+                found["error"] = _error_signals(event) or "unknown_error"
+            else:  # older versions report a single diagnostic line, e.g. "Not logged in · Please run /login"
+                said = event.get("api_error") if isinstance(event.get("api_error"), str) else ""
+                found["error"] = " ".join(part for part in (text or str(sub), said) if part)[:500]
         return found
     return None
 
@@ -317,14 +354,19 @@ def judge_init(init: dict, company_env: bool = False, plain: bool = False) -> tu
 MODEL_SAID = "이 계정에서 쓸 수 없는 모델입니다. 설정의 모델을 바꾸세요."
 ERRORS = (
     (r"authentication|not logged in|/login|invalid api key|oauth token|\b401\b", "로그인이 만료됐거나 로그인되어 있지 않습니다. " + LOGIN_HINT),
-    (r"rate.?limit|usage limit|limit reached|\b429\b|overloaded|\b529\b", "사용 한도에 도달했거나 서비스가 붐빕니다. 잠시 뒤 다시 하세요."),
-    (r"request timed out|timed out", "AI 서비스가 제때 답하지 않았습니다(시간 초과). 잠시 뒤 다시 하세요. 되풀이되면 프록시나 "
+    (r"permission_error|\b403\b", "이 요청을 실행할 권한이 없습니다. 계정의 접근 권한을 확인하세요."),
+    (r"rate.?limit|usage limit|limit reached|quota|too many requests|\b429\b|overloaded|\b529\b",
+     "사용 한도에 도달했거나 서비스가 붐빕니다. 잠시 뒤 다시 하세요."),
+    (r"\b5(?:00|02|03|04)\b|server_error", "AI 서비스에서 일시적인 오류가 발생했습니다. 잠시 뒤 다시 시도하세요."),
+    (r"timed out|\btimeout\b", "AI 서비스가 제때 답하지 않았습니다(시간 초과). 잠시 뒤 다시 하세요. 되풀이되면 프록시나 "
                                      "네트워크를 확인하세요."),
     (r"ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|getaddrinfo|network|proxy|socket hang up|"
      r"certificate|self.signed|UNABLE_TO_VERIFY|unable to get local issuer|fetch failed|connection error",
      "네트워크 연결에 실패했습니다(프록시·인증서 포함). 같은 PC의 터미널에서 claude 가 답하는지 확인하세요."),
     (r"billing|credit balance", "계정의 결제 상태를 확인하세요."),
     (r"model.{0,80}(not|access|exist|available)|model_not_found", MODEL_SAID),
+    (r"prompt is too long|\b413\b", "요청 내용이 너무 깁니다. 범위를 줄여 다시 질문하세요."),
+    (r"invalid_request_error|\b(?:400|422)\b", "AI 서비스가 요청 형식을 거부했습니다. 모델과 설정을 확인하세요."),
     (r"policy|organi[sz]ation|managed", "조직 정책으로 차단됐습니다."),
 )
 

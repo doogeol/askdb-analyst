@@ -47,6 +47,22 @@ def page(tmp_path, monkeypatch):
             server.wait(10)
 
 
+def test_failed_item_displays_its_own_count_and_retry_button(page):
+    tab, url, cid = page
+    questions = [{"id": f"q{i}", "text": f"매출 {i}", "status": "done"} for i in range(1, 9)]
+    questions[1].update(status="failed", error="조사 결과를 받지 못했습니다.", retries=2)
+    view = {"id": "r1", "chat": cid, "question": "매출 조사", "phase": "done", "phase_label": "완료",
+            "status": "done", "progress": {"research": [8, 8]}, "plan": {"questions": questions}}
+    tab.route("**/research?chat=*", lambda route: route.fulfill(json={"items": [view], "mode": True}))
+    tab.goto(url + cid)
+    card = tab.locator(".rs-card")
+    sync_api.expect(card).to_contain_text("성공 7 · 실패 1")
+    sync_api.expect(card).not_to_contain_text("조사 8/8")
+    row = card.locator('.rs-q[data-status="failed"]')
+    sync_api.expect(row).to_contain_text("재시도 2회")
+    sync_api.expect(row.locator("[data-key=rs-r1-redo-q2]")).to_be_visible()
+
+
 @pytest.mark.parametrize("align", [False, True])
 def test_research_card_settings_and_connection_consent(page, align):
     tab, url, cid = page
@@ -103,8 +119,8 @@ def test_research_card_settings_and_connection_consent(page, align):
     sync_api.expect(consent).to_be_visible(visible=not align)
 
 
-@pytest.mark.parametrize("refuse", [False, True])
-def test_draft_saves_chosen_connection_model_and_effort_before_research(page, refuse):
+@pytest.mark.parametrize("refuse,purpose", [(False, False), (True, False), (False, True)])
+def test_draft_saves_chosen_connection_model_and_effort_before_research(page, refuse, purpose):
     tab, url, _ = page
     events = []
     question = "월별 매출 현황을 조사해 줘"
@@ -113,6 +129,8 @@ def test_draft_saves_chosen_connection_model_and_effort_before_research(page, re
     def connections(route):
         response = route.fetch()
         data = response.json()
+        if purpose:
+            data["purposes"]["chat"] = {"connection": "opencode", "model": "mock-llm", "effort": "low"}
         mock = next(c for c in data["connections"] if c["connection"] == "opencode")
         mock.update(enabled=True, level="ok", level_chip="사용 가능", ready=True, name="조사용 모델",
                     app=False, default=False, limit=3, limit_effective=3)
@@ -142,8 +160,9 @@ def test_draft_saves_chosen_connection_model_and_effort_before_research(page, re
     tab.route("**/api/projects/p/chats/*", chat)
     tab.route("**/api/projects/p/research", start)
     tab.goto(url + "new")
-    tab.locator("[data-key=pick-model]:visible").click()
-    tab.locator("[data-key=opt-opencode-mock-llm]").click()
+    if not purpose:
+        tab.locator("[data-key=pick-model]:visible").click()
+        tab.locator("[data-key=opt-opencode-mock-llm]").click()
     tab.locator("[data-key=pick-effort]:visible").click()
     tab.locator("[data-key=eff-high]").click()
     if not refuse:
@@ -166,3 +185,54 @@ def test_draft_saves_chosen_connection_model_and_effort_before_research(page, re
         expected.insert(0, ("save", cid, {"scope": ["s:manual"]}))
         expected.append(("start", cid, question))
     assert events == expected
+
+
+@pytest.mark.parametrize("source", ["chat", "purpose", "blocked"])
+def test_composer_uses_selected_claude_instead_of_app_default(page, tmp_path, source):
+    from askdb import chats
+    from askdb.config import Project
+
+    tab, url, cid = page
+    picked = {"connection": "claude_code", "model": "sonnet", "effort": None}
+    if source != "purpose":
+        chats.ChatStore(Project(tmp_path / "ws/p")).update(cid, **picked)
+    blocked = source == "blocked"
+
+    def status(route):
+        response = route.fetch()
+        data = response.json()
+        data["ai"].update(backend="opencode", label="OpenCode", model_label="global", ready=blocked,
+                          destination="OpenCode에 전송됩니다.", reason="기본 연결을 사용할 수 없습니다.")
+        route.fulfill(response=response, json=data)
+
+    def cards(route):
+        response = route.fetch()
+        data = response.json()
+        data["default"] = "opencode"
+        data["purposes"]["chat"] = picked if source == "purpose" else None
+        for card in data["connections"]:
+            card["default"] = card["connection"] == "opencode"
+            if card["connection"] == "claude_code":
+                card.update(name="Claude Code", enabled=True, ready=not blocked, level="check" if blocked else "ok",
+                            reason="선택한 연결에 로그인이 필요합니다." if blocked else None,
+                            destination="선택한 앱을 통해 전송됩니다.")
+            if card["connection"] == "opencode":
+                card.update(name="OpenCode", enabled=True, ready=blocked, level="ok" if blocked else "check")
+        route.fulfill(response=response, json=data)
+
+    tab.route("**/api/status", status)
+    tab.route("**/api/connections", cards)
+    tab.goto(url + cid)
+    sync_api.expect(tab.locator("[data-key=pick-model]:visible")).to_contain_text("Claude Code")
+    assert "앱 기본" in tab.locator("#sb-ai").text_content()
+    assert "OpenCode" in tab.locator("#sb-ai").get_attribute("data-tip")
+    if blocked:
+        sync_api.expect(tab.locator("#question")).to_be_disabled()
+        sync_api.expect(tab.locator(".composer-why")).to_contain_text("선택한 연결에 로그인이 필요합니다")
+    else:
+        sync_api.expect(tab.locator("#question")).to_be_enabled()
+        sync_api.expect(tab.locator(".composer-why")).not_to_contain_text("기본 연결을 사용할 수 없습니다")
+    tab.locator("[data-key=note-info]").click()
+    tab.get_by_text("선택한 앱을 통해 전송됩니다.", exact=False).wait_for()
+    detail = tab.get_by_text("선택한 앱을 통해 전송됩니다.", exact=False).inner_text()
+    assert "Claude Code" in detail and "OpenCode" not in detail

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from askdb import apps, backends, claude_compat, cli_claude, cli_codex, osdep, winshim
+from askdb import apps, backends, claude_compat, cli_claude, cli_codex, osdep, retry, winshim
 from test_apps import install, shop, YES  # noqa: F401  (`shop` is a fixture)
 
 LOCKS = ("--mcp-config", "--allowedTools", "--disallowedTools", "--permission-mode")
@@ -162,6 +162,43 @@ def test_the_text_format_is_reached_when_json_cannot_be_read_either(claude, shop
 
 
 # --- 7, 8, 9: the program's own words --------------------------------------------------------------------
+
+@pytest.mark.parametrize("details,kind,word", [
+    ({"errors": ["HTTP 503 overloaded PRIVATE_PAYLOAD"]}, "retry", "503"),
+    ({"type": "error", "error": {"type": "overloaded_error", "status": 529}}, "retry", "529"),
+    ({"api_error": {"message": "HTTP 401 PRIVATE_PAYLOAD"}}, "stop", "401"),
+    ({"errors": [{"code": "rate_limit_error", "message": "PRIVATE_PAYLOAD"}]}, "limit", "rate_limit"),
+    ({"api_error": {"type": "api_error", "status_code": 429}}, "limit", "429"),
+    ({"type": "error", "error": {"type": "invalid_request_error", "message": "PRIVATE_PAYLOAD"}}, "stop", "invalid_request"),
+    ({"errors": ["HTTP 503", {"type": "authentication_error"}]}, "stop", "authentication"),
+    ({"type": "system", "subtype": "api_retry", "error": {"status": 502}}, "retry", "502"),
+    ({"type": "system", "subtype": "api_retry", "error": "api_error", "error_status": 429}, "limit", "429"),
+    ({"status_code": 503}, "retry", "503"),
+    ({"type": "assistant", "error": {"type": "permission_error"}}, "stop", "permission"),
+])
+def test_structured_errors_keep_the_reason_without_echoing_data(details, kind, word):
+    event = {"type": "result", "subtype": "error_during_execution", "request_id": "PRIVATE_PAYLOAD", **details}
+    parsed = cli_claude.parse_event(json.dumps(event))
+    key = "retry" if event["type"] in ("system", "assistant") else "error"
+    assert word in parsed[key] and retry.classify(parsed[key]) == kind
+    assert "PRIVATE_PAYLOAD" not in parsed[key]
+
+
+def test_structured_errors_ignore_unrelated_fields_and_successful_answers():
+    error = {"type": "error", "error": {"type": "PRIVATE_PAYLOAD", "body": "HTTP 503 PRIVATE_PAYLOAD"}}
+    reason = cli_claude.parse_event(json.dumps(error))["error"]
+    assert "PRIVATE_PAYLOAD" not in reason and retry.classify(reason) is None
+    ok = {"type": "result", "subtype": "success", "result": "HTTP 500", "errors": ["HTTP 503"]}
+    assert cli_claude.parse_event(json.dumps(ok)) == {"done": {"ok": True, "text": "HTTP 500"}}
+
+
+def test_structured_result_error_keeps_status_even_after_a_long_private_result():
+    failed = {"type": "result", "subtype": "error_during_execution", "result": "PRIVATE_PAYLOAD" * 100,
+              "api_error": {"status": 401, "message": "PRIVATE_PAYLOAD"}}
+    parsed = cli_claude.parse_event(json.dumps(failed))
+    assert "로그인" in cli_claude.explain(parsed["error"])
+    assert "PRIVATE_PAYLOAD" not in parsed["error"]
+
 
 @pytest.mark.parametrize("mode,line", [("signed-out-real", "Not logged in"), ("signed-out", "Please run /login")])
 def test_a_login_failure_is_told_with_the_programs_line_and_not_retried(claude, shop, mode, line):

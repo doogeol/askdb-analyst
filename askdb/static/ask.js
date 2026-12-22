@@ -231,11 +231,12 @@ function init() {
     "data-tip": "전송 방식과 입력 방법", "data-key": "note-info", hidden: true, onclick: () => openNoteInfo() }, icon("info", "s16"));
   note = h("div", { class: "composer-note" }, noteText, noteInfo);
   modelBar = models.create(app, {
-    choice: choiceOf,
+    choice: composerChoice,
     choose: chooseModel,
     answering: () => !!runningItem(),
     repaint: () => { if (app.state.view === "ask") paint(); },
   });
+  connections.watch(repaint);
   composer = h("div", { class: "composer" }, why, chips, tray, shots, form, modelBar.bar, hint, note);
   // How much of the model's window this conversation fills, as the next question would send it (show_chat's `context`).
   usage = gaugeBox();
@@ -276,7 +277,7 @@ function init() {
   onceButton = btn(null, () => {
     if (!input.value.trim()) { toast("먼저 질문을 입력하세요"); return; }
     openMenu(onceButton, [{ label: "이 질문만 다른 연결로…", icon: "swap", key: "once-connection", onSelect: async () => {
-      const once = await connections.chooseOnce(app, { current: choiceOf().connection });
+      const once = await connections.chooseOnce(app, { current: composerChoice().connection });
       if (once) submit(undefined, once);
     } }]);
   }, { kind: "quiet iconbtn small", glyph: "swap", menu: true, attrs: { "data-key": "once-menu", hidden: true,
@@ -374,6 +375,7 @@ function enter() {
   loadCategories();
   savedList.load();
   correct.load();
+  if (!connections.state()) connections.load(app);
   modelBar.warm();
 }
 
@@ -559,8 +561,8 @@ function switchTo(cid) {
 }
 
 const modelName = () => {
-  const ai = app.state.status?.ai;
-  return ai ? `${ai.label}|${ai.model_label}` : "";
+  const ai = composerAi();
+  return ai ? `${ai.backend}|${composerChoice().model || ai.model_label}` : "";
 };
 
 function remember(chat) {
@@ -747,7 +749,7 @@ const chosenInTab = (cid) => {
   return hasChoice(tab) ? tab : null;
 };
 
-const chosenModel = () => choiceOf().model || "";
+const chosenModel = () => composerChoice().model || "";
 
 function choiceOf() {
   const { cid, deleted } = app.state;
@@ -755,6 +757,22 @@ function choiceOf() {
   const tab = chosenInTab(cid);
   const from = tab || (isReal(cid) ? node() : null);
   return { connection: from?.connection ?? null, model: from?.model ?? null, effort: from?.effort ?? null };
+}
+
+// Mirror the server's priority for the next question. A model-only chat keeps its own setting.
+function composerChoice() {
+  const choice = choiceOf();
+  if (choice.connection || choice.model || choice.effort) return choice;
+  return connections.state()?.purposes?.chat || choice;
+}
+
+function composerAi() {
+  const fallback = app.state.status?.ai;
+  const id = composerChoice().connection;
+  if (!id || id === fallback?.backend) return fallback;
+  const card = connections.byId(id);
+  if (!card) return { ready: false, backend: id, reason: "선택한 AI 연결 정보를 확인할 수 없습니다." };
+  return { ...card, backend: id, ready: card.enabled !== false && card.ready === true };
 }
 
 // Both ordinary questions and investigations persist a new tab's selection before sending.
@@ -782,6 +800,11 @@ async function saveTabChoice(project, cid, tab) {
 // Throws when the server refuses, which the picker shows.
 async function chooseModel(change) {
   const { cid } = app.state;
+  // Changing just the effort on a chat-purpose model must not move the chat to the app default.
+  if ("effort" in change && !("connection" in change) && !choiceOf().connection) {
+    const picked = composerChoice();
+    if (picked.connection) change = { connection: picked.connection, model: picked.model ?? null, ...change };
+  }
   const tab = chosenInTab(cid) || (cid === "new" ? app.tabs.cache(cid) : null);
   if (tab) {
     if ("connection" in change) tab.connection = change.connection;
@@ -2671,7 +2694,7 @@ const threadSkeleton = () => h("div", { class: "thread-skel", "aria-busy": "true
 const withRepo = (usual, texts) => (texts.length ? h("div", { class: "suggest-groups" }, usual, repoGroup(texts)) : usual);
 
 function paintEmpty() {
-  const { project, cid, deleted, meta, status } = app.state;
+  const { project, cid, deleted, meta } = app.state;
   const chat = current();
   if (!project || deleted || items.childElementCount || pending) { fill(emptyBox); return; }
   if (isReal(cid) && !chat) { fill(emptyBox, threadSkeleton()); return; }
@@ -2717,7 +2740,7 @@ function paintEmpty() {
     const line = [app.projectName(), meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
       `${app.when(project.warehouse.synced_at)} 동기화`].filter(Boolean).join(" · ");
     fill(emptyBox, emptyState({ glyph: "askdb", title: "무엇이 궁금하세요?", text: line,
-      extra: status?.ai.ready && withRepo(h("div", { class: "suggest", role: "group", "aria-label": "예시 질문" },
+      extra: composerAi()?.ready && withRepo(h("div", { class: "suggest", role: "group", "aria-label": "예시 질문" },
         suggestions().map((idea, i) => example(idea, `suggest-${i}`))), repoSuggestions()) }));
   }
 }
@@ -2731,7 +2754,7 @@ function blocked() {
   // 일반 대화 without @ picks needs no data, so no sync either (the server answers it as a plain question).
   if (!project || !status || !cid || (!project.warehouse.exists && !(plainNow() && !picksOf().length))) return "wait";
   // A running sync builds a new file: questions read the last one meanwhile (the server swaps it in after them).
-  if (!status.ai.ready) return "ai";
+  if (!composerAi()?.ready) return "ai";
   return modelBar.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
 
@@ -2786,7 +2809,7 @@ function sendWhy(given = false) {
   const reason = blocked();
   if (reason === "gone") return "이 대화는 삭제됐습니다";
   if (reason === "wait") return "자료를 읽는 중입니다";
-  if (reason === "ai") return aiFix(app.state.status.ai).head;
+  if (reason === "ai") return aiFix(composerAi()).head;
   if (reason === "model") return "다른 모델을 고르세요";
   if (given) return "";
   return holding() || holdingShots() || (input.value.trim() ? "" : "질문을 입력하세요");
@@ -2841,7 +2864,8 @@ function paintChips(reason) {
 }
 
 function paintComposer() {
-  const { project, status, cid, deleted, mode } = app.state;
+  const { project, cid, deleted, mode } = app.state;
+  const ai = composerAi();
   const chat = current();
   composer.hidden = !project || !cid
     || (!deleted && !project.warehouse.exists && !plainNow() && !chat?.entries.length && !items.childElementCount
@@ -2850,7 +2874,7 @@ function paintComposer() {
   // A question held by attached files, or by the sync that reads them, is never held silently.
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
-  const key = [reason, JSON.stringify(reason === "ai" ? [status.ai.reason, status.ai.need, status.ai.alternative] : [status?.ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
+  const key = [reason, JSON.stringify(reason === "ai" ? [ai.backend, ai.reason, ai.need, ai.alternative] : [ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
     waiting, running, !!project?.warehouse.exists, leaving, syncwork.stateKey(), project?.warehouse.stale, project?.warehouse.synced_at,
     plainNow() && !looksUp()].join("|");
   if (key !== whyKey) {
@@ -2866,8 +2890,8 @@ function paintComposer() {
       !waiting && reason !== "gone" && !(plainNow() && !looksUp()) && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
-      reason === "ai" && aiCallout(status.ai),
-      reason !== "ai" && status?.ai?.warning && callout("warn", h("p", { class: "small" }, status.ai.warning),
+      reason === "ai" && aiCallout(ai),
+      reason !== "ai" && ai?.warning && callout("warn", h("p", { class: "small" }, ai.warning),
         { action: btn("설정 열기", () => app.go("settings"), { kind: "small", attrs: { "data-key": "proof-warning" } }) }));
   }
   if (waiting && waitLine) waitLine.textContent = waitingFor();
@@ -2913,9 +2937,12 @@ function paintComposer() {
 // Esc, the hint that a second one stops the answer (a polite live region, design §5.9). The whole sentences
 // (where the data goes, the connection's settings, Enter and Shift+Enter) open from the info button at its end.
 const noteFull = () => {
-  const { status, mode } = app.state;
+  const { mode } = app.state;
+  const ai = composerAi();
+  const name = connections.byId(ai?.backend)?.name || ai?.label;
+  const next = name ? `다음 질문에 사용할 연결은 ${name}입니다. ` : "";
   const tables = " 엑셀이나 웹 표를 붙여넣고 전송 전에 미리 볼 수 있습니다.";
-  return `${status?.ai.destination || ""}${tables}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
+  return `${next}${ai?.destination || ""}${tables}${mode === "app" ? "" : " Enter로 보내고 Shift+Enter로 줄을 바꿉니다."}`.trim();
 };
 
 function openNoteInfo() {
@@ -2923,8 +2950,7 @@ function openNoteInfo() {
 }
 
 function paintNote(reason = blocked()) {
-  const { status } = app.state;
-  const dest = reason !== "gone" && !!status?.ai.destination;
+  const dest = reason !== "gone" && !!composerAi()?.destination;
   // 일반 대화 that looks nothing up sends the talk only; with the switch on or @ picks, the data note applies.
   const sent = plainNow() && !looksUp() ? NOTE_PLAIN : NOTE_SHORT;
   noteText.textContent = escArmed ? ESC_HINT : reason === "gone" ? "" : [noteEstimate, dest && sent].filter(Boolean).join(" · ");
@@ -3028,9 +3054,9 @@ function disarmEsc() {
 
 // A conversation not yet made has no estimate of its own: the last one seen for this model is used.
 function expected() {
-  const { cid, status } = app.state;
+  const { cid } = app.state;
   const chat = current();
-  if (!status?.ai.ready) return "";
+  if (!composerAi()?.ready) return "";
   const line = (estimate) => estimate?.n ? `예상 답변 시간: ${estimateText(estimate)}` : "";
   if (chat) return line(chat.estimate);
   return cid === "new" && estimates.has(modelName()) ? line(estimates.get(modelName())) : "";

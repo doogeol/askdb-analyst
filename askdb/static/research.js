@@ -286,6 +286,7 @@ async function act(button, rid, path, method = "POST", body) {
 // --- the cards ------------------------------------------------------------------------------------
 
 const reported = (view) => view.status === "done" && view.entry
+  && !view.plan?.questions?.some((q) => q.status === "failed")
   && (app.state.chat?.entries || []).some((e) => e.id === view.entry);
 
 // What changes with every beat is not drawn again: the clocks read it (a button must not be replaced under a press).
@@ -481,8 +482,11 @@ function decisions(view) {
 function phaseRow(view) {
   const p = view.progress || {};
   const [done, total] = p.research || [0, 0];
+  const questions = view.plan?.questions || [];
+  const failed = questions.filter((q) => q.status === "failed").length;
+  const succeeded = questions.filter((q) => q.status === "done").length;
   const [k, K] = p.write || [0, 0];
-  const steps = ["계획", total ? `조사 ${num(done)}/${num(total)}` : "조사",
+  const steps = ["계획", failed ? `성공 ${num(succeeded)} · 실패 ${num(failed)}` : total ? `조사 ${num(done)}/${num(total)}` : "조사",
     `점검${p.rounds ? ` (${num(p.round || 0)}/${num(p.rounds)}회)` : ""}`,
     K ? `작성 ${num(k)}/${num(K)}` : "작성", "확인", "완료"];
   return h("div", { class: "rs-steps" }, stepper(steps, view.status === "done" ? 6 : PHASES[view.phase] ?? 0));
@@ -609,6 +613,7 @@ function progressList(view) {
         h("span", { class: `chip ${Q_TONE[q.status] || ""}`.trim() },
           q.status === "running" && h("span", { class: "spin", "aria-hidden": "true" }), Q_WORDS[q.status] || q.status),
         h("span", { class: "rs-q-text" }, q.text),
+        q.retries > 0 && h("span", { class: "chip edge" }, `재시도 ${num(q.retries)}회`),
         q.origin === "review" && h("span", { class: "chip accent" }, "점검에서 추가"),
         h("span", { class: "rs-q-count" }, `근거 ${num(q.sources || 0)}`),
         redo),
