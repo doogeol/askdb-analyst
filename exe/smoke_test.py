@@ -638,9 +638,12 @@ def selected_pictures(api, document):
     found = wait_until(lambda: call(chat), lambda f: f["running"] is None)
     check(len(found["entries"]) == 1 and found["entries"][0]["error"] is None, found)
     entry = found["entries"][0]
-    pictures = entry.get("related", [])
-    check(len(pictures) == 3, entry)
+    # The answer can include other evidence, e.g. a table from codes.xlsx.
+    related = entry.get("related", [])
+    pictures = [item for item in related if item["kind"] == "image" and item["doc"]["path"] == document.name]
+    check(len(pictures) == 3, [(item["kind"], item["doc"]["path"]) for item in related])
     ids = [item["id"] for item in pictures[:2]]
+    remaining = [item for item in related if item["id"] not in ids]
     route = f"{chat}/entries/{entry['id']}/related"
     url = route + "/visibility"
     preview = url + "?" + urllib.parse.urlencode({"ids": ids}, doseq=True)
@@ -652,7 +655,7 @@ def selected_pictures(api, document):
         if scope == "source":
             sync(api, {"pull": False})
         masked = call(chat)["entries"][0]
-        check(masked["related"] == pictures[2:], masked)
+        check(masked["related"] == remaining, masked)
         check([r["scope"] for r in masked["related_hidden"]] == [scope, scope], masked)
         check(fetch_raw(f"{route}/{ids[0]}/thumb")[0] == 404, scope)
         uses = call(preview)["uses"]
@@ -661,7 +664,7 @@ def selected_pictures(api, document):
         check(result["sync_needed"] == (scope == "source"), result)
         if scope == "source":
             sync(api, {"pull": False})
-        check(call(chat)["entries"][0]["related"] == pictures, scope)
+        check(call(chat)["entries"][0]["related"] == related, scope)
         check(fetch_raw(f"{route}/{ids[0]}/thumb")[0] == 200, scope)
         check(call(preview)["uses"] >= 2 and document.read_bytes() == original, scope)
 
