@@ -120,6 +120,12 @@
 .evidence .fact{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .evidence .fact:not(:last-child)::after{content:"·";margin-left:var(--sp-1)}
 .fact-changed{color:var(--ink2);font-weight:700}
+.evidence .fact:has(.fact-elapsed){overflow:visible}
+.fact-elapsed{display:inline-flex;align-items:center;gap:2px;min-height:24px;vertical-align:baseline;padding:0;border:0;background:none;color:var(--accent-ink);font:inherit;font-variant-numeric:tabular-nums;cursor:pointer}
+.fact-elapsed:hover{text-decoration:underline}
+.fact-elapsed[aria-expanded=true] .icon{transform:rotate(180deg)}
+.answer-elapsed{padding-block:var(--sp-2);max-width:42rem;color:var(--ink2)}
+.answer-elapsed p{margin:0 0 var(--sp-1);font-variant-numeric:tabular-nums}
 /* 자동 → 깊게 · 바꾸기: the override is offered under the latest answer only; its focus ring is not clipped. */
 .evidence .fact:has(.mode-change-btn){overflow:visible}
 .mode-change-btn{padding:0;border:0;background:none;font:inherit;color:var(--accent-ink);text-decoration:underline;cursor:pointer}
@@ -765,3 +771,63 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .basis-outputs>:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
 .answer-refs>.btn{color:var(--accent-ink);background:var(--accent-soft);border-color:transparent}
 @media print{.answer-refs,.edit-stamp{display:none}}
+
+/* Answer graph. The thread and the drawer share a row on compact panes, never the composer.
+   A separate column keeps the graph in place while just the answer scrolls. */
+.graph-host:not([hidden]){
+  display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr) auto auto;
+}
+.graph-host>.viewhead{grid-area:1/1/2/-1}
+.graph-host>.thread{grid-area:2/1;min-width:0}
+.graph-host>.composer{grid-area:4/1;min-width:0}
+.graph-host>.answer-graph:not([hidden]){
+  grid-area:2/2/5/3;display:flex;flex-direction:column;min-height:0;min-width:0;
+  width:clamp(360px,30vw,500px);background:var(--bg);border-left:1px solid var(--line);
+}
+.graph-host.graph-narrow>.answer-graph:not([hidden]){
+  grid-area:2/1;width:min(100%,460px);justify-self:end;z-index:1;box-shadow:var(--e-2);
+  border-block:1px solid var(--line);
+}
+.graph-return:not([hidden]){
+  grid-area:3/1;place-self:center end;z-index:1;margin:var(--sp-1) var(--sp-4) var(--sp-2);
+  border-radius:999px;background:var(--bg-raised);border-color:var(--line-btn);box-shadow:var(--e-2);
+  color:var(--accent-ink);min-height:36px;
+}
+.graph-heading,.graph-actions{display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);flex:none}
+.graph-heading{border-bottom:1px solid var(--line)}
+.graph-heading>.icon{color:var(--accent-ink);margin-right:var(--sp-1)}
+.graph-heading>div{flex:1;min-width:0}
+.graph-heading h2{font:var(--f-title);margin:0}
+.graph-heading .help{font:var(--f-cap);margin:2px 0 0;color:var(--ink3);font-variant-numeric:tabular-nums}
+.graph-actions{justify-content:space-between;border-top:1px solid var(--line)}
+.graph-content{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-3);
+  overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;font:var(--f-meta)}
+.graph-content>*{flex:none;min-width:0}
+.answer-graph .wg-bar,.answer-graph .wg-chips{gap:var(--sp-1)}
+.answer-graph .wg-find{order:-1;flex:1 0 100%;max-width:none}
+.answer-graph .wg-bar .btn,.answer-graph .wg-chips button{min-height:30px}
+.answer-graph .wg-bar [data-key=wg-list]{margin-right:auto}
+.answer-graph .wg-stage{
+  flex:1 0 clamp(210px,34vh,400px);height:auto;min-height:0;overflow:auto;
+  background-color:var(--bg-subtle);background-image:radial-gradient(var(--line) .8px, transparent .9px);
+  background-size:16px 16px;
+}
+.answer-graph .wg-svg{display:block}
+.answer-graph .wg-node.dim{opacity:.76}
+.answer-graph .wg-edge.dim{opacity:.35}
+@media (pointer:coarse){
+  .graph-narrow .answer-graph .wg-node circle{r:13px}
+  .graph-narrow .answer-graph .wg-node text{font-size:19px;transform:translateY(6px)}
+  .graph-narrow .answer-graph .wg-bar button,.graph-narrow .answer-graph .wg-chips button{min-height:36px}
+  .graph-return:not([hidden]){min-height:44px}
+}
+.answer-graph .wg-node text{font-size:16px;paint-order:stroke;stroke:var(--bg-subtle);stroke-width:4;stroke-linejoin:round}
+.answer-graph .wg-node[aria-pressed=true] circle{stroke:var(--accent-ink);stroke-width:5}
+.answer-graph .wg-node[aria-pressed=true] text,.answer-graph .wk-blbtn[aria-pressed=true]{font-weight:700;fill:var(--accent-ink);color:var(--accent-ink)}
+.answer-graph .wg-table{table-layout:fixed}
+.answer-graph .wg-table td,.answer-graph .wg-table th{padding:var(--sp-1);overflow-wrap:anywhere}
+.answer-graph .wk-blbtn{white-space:normal;text-align:left}
+.answer-graph summary{cursor:pointer;padding-block:var(--sp-1);color:var(--ink2)}
+.graph-selection{color:var(--ink2);margin:0;overflow-wrap:anywhere}
+.graph-target{background-color:var(--accent-soft);outline:2px solid var(--accent);outline-offset:3px;border-radius:var(--r-1)}
+@media print{.graph-host:not([hidden]){display:block}.graph-host>.answer-graph:not([hidden]),.graph-return:not([hidden]){display:none}}

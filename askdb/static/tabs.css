@@ -103,3 +103,52 @@
 .q-diff{min-width:0;margin-top:var(--sp-2)}
 .q-diff>summary{overflow-wrap:anywhere}
 
+
+/* Question scope only. Note and wiki dialogs retain their own selectors and empty-choice semantics. */
+#dlg .qs-tools{display:flex;align-items:stretch;gap:var(--sp-3);flex:none}
+#dlg .qs-tools input{flex:1;min-width:0;width:auto}
+.qs-filters{display:flex;gap:2px;background:var(--bg-sunken);border:1px solid var(--line);border-radius:var(--r-2);padding:3px}
+.qs-filters button,.qs-preview button{font:var(--f-meta);color:var(--ink2);padding:4px 12px;cursor:pointer;border:0;border-radius:var(--r-1);background:transparent}
+.qs-filters button{flex:auto;white-space:nowrap;min-height:30px}
+.qs-filters button[aria-pressed=true]{color:var(--accent-ink);font-weight:700;background:var(--bg-raised);box-shadow:var(--e-1)}
+.qs-preview{display:flex;align-items:center;flex:none;gap:var(--sp-2);font:var(--f-meta);color:var(--ink2);min-height:32px}
+.qs-preview>.icon{color:var(--accent-ink)}
+.qs-preview button{min-height:32px;color:var(--accent-ink);padding-inline:var(--sp-1);white-space:nowrap;flex:none}
+.qs-preview button:last-child{margin-left:auto}
+.qs-preview .qs-chip{display:flex;align-items:center;gap:var(--sp-1);padding:4px 8px;flex:0 1 auto;min-width:0;max-width:40%;background:var(--accent-soft);border-radius:var(--r-2)}
+.qs-chip span{overflow:hidden;text-overflow:ellipsis}
+.qs-chip .icon{flex:none}
+#dlg.scope-dlg .qs-section .scope-head{display:flex;gap:var(--sp-2);align-items:center;font:var(--f-meta);font-weight:650;color:var(--ink2);padding:8px;background:var(--bg-subtle);border-radius:var(--r-2)}
+.qs-section .scope-head span{margin-left:auto;font-weight:500;color:var(--ink3)}
+.qs-section+.qs-section{margin-top:var(--sp-2)}
+#dlg.scope-dlg .qs-section .check{min-height:40px;padding:7px 10px;gap:var(--sp-3);scroll-margin:4px}
+#dlg.scope-dlg .qs-section .check>span{flex:1 1 50%;min-width:0}
+.qs-section .check small{flex:0 1 auto;max-width:46%;min-width:0;overflow-wrap:anywhere;white-space:normal;text-align:right;color:var(--ink3);font:var(--f-meta)}
+.qs-section .check:has(:checked){color:var(--accent-ink);background:var(--accent-soft);font-weight:600}
+.qs-section .check:has(:checked) small{color:var(--accent-ink)}
+.qs-empty{font:var(--f-ui);color:var(--ink2);padding-block:var(--sp-6);text-align:center}
+@media (hover:hover){
+  .qs-section .check:not(:has(:checked)):hover,.qs-filters button:not([aria-pressed=true]):hover,.qs-preview button:hover{background:var(--bg-subtle)}
+}
+@media(max-width:680px){
+  #dlg .qs-tools{flex-direction:column;gap:var(--sp-2)}
+  #dlg .qs-tools input{min-height:42px;flex:none}
+  .qs-filters button{min-height:38px;padding-inline:6px}
+  #dlg.scope-dlg .qs-section .check{min-height:46px;padding-inline:6px;gap:var(--sp-2)}
+  #dlg.scope-dlg:has(.qs-tools) footer{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp-2);padding-inline:var(--sp-4)}
+  #dlg.scope-dlg:has(.qs-tools) footer .scope-count{grid-column:1/-1;order:0;margin:0}
+  .qs-preview{gap:var(--sp-1)}
+  .qs-preview button{min-height:38px}
+  .qs-chip>.icon:first-child{display:none}
+}
+@media(max-height:580px){
+  #dlg.scope-dlg:has(.qs-tools) .dlg-body{gap:4px;padding-block:4px}
+  #dlg.scope-dlg:has(.qs-tools) .help{display:none}
+  #dlg.scope-dlg:has(.qs-tools) header{padding-block:4px}
+  #dlg.scope-dlg:has(.qs-tools) footer{padding-bottom:8px}
+  #dlg.scope-dlg:has(.qs-tools) .qs-preview:not(:has(button)){display:none}
+}
+@container composer (max-width:439px){
+  .composer .mp-row:not([data-open]) .scope-pick .cb-text::before{content:attr(data-short)}
+  .composer .mp-row:not([data-open]) .scope-pick .cb-val{display:none}
+}

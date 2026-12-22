@@ -3,6 +3,7 @@
 // askdb/web_autoorg.py; every request here is `${app.base()}/autoorg…`. Nothing from the server reaches the page as markup.
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, openMenu, switchControl, toast, num, when, skeleton } from "./ui.js";
 import { openStructure } from "./orgtree.js";
+import { effortLabel } from "./models.js";
 
 const UNDO_MS = 30000;  // how long "방금 N개를 정리했습니다 · 되돌리기" stays
 const FAST_MS = 1000, SLOW_MS = 20000;
@@ -210,6 +211,10 @@ export function openRun(tree, preset = {}) {
   const send = data?.rules_only_effective
     ? "AI 없이 규칙만 씁니다. 내용은 AI 연결로 보내지 않습니다."
     : data?.disclosure || "정리를 위해 제목과 짧은 발췌(최대 200자)가 AI 연결로 전송됩니다.";
+  const levels = data?.ai?.app_efforts;
+  const effort = levels?.length && !data.rules_only_effective ? h("select", { "data-key": "ao-effort" },
+    h("option", { value: "" }, data.ai.effort ? `연결 기본값 · ${effortLabel(data.ai.effort)}` : "연결 기본값"),
+    levels.map((level) => h("option", { value: level }, effortLabel(level)))) : null;
   const submit = h("button", { type: "submit", class: "btn primary" }, "정리 시작");
   const dialog = openDialog({
     title: `${NAMES[tree]} 정리`,
@@ -217,6 +222,7 @@ export function openRun(tree, preset = {}) {
       h("fieldset", { class: "ao-scopes" }, h("legend", { class: "ao-legend" }, "정리할 범위"), rows),
       h("label", { class: "check ao-opt" }, structure, h("span", null, "폴더 구조도 정리 ",
         h("span", { class: "help ao-help" }, "폴더 이름 바꾸기, 합치기, 나누기까지 함께 제안합니다."))),
+      effort && h("label", { class: "field" }, h("span", { class: "label" }, "Claude Code 추론 강도 · 이번 정리만"), effort),
       h("p", null, effect), h("p", { class: "help" }, send), h("p", { class: "help" }, PROMISE)),
     footer: [btn("취소", () => dialog.close()), submit],
     onSubmit: () => {
@@ -226,6 +232,7 @@ export function openRun(tree, preset = {}) {
         : scope === "folder" ? { scope, folder: preset.folder }
           : scope === "selected" ? { scope, ids: sel } : { scope };
       body.structure = structure.checked;
+      if (effort?.value) body.effort = effort.value;
       busy(submit, () => start(tree, body)).then((ok) => { if (ok) dialog.close(); }, dialog.setError);
     },
   });

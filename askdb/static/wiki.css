@@ -433,3 +433,11 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wg-chip.wg-k-owner::before{background:var(--lk-purple)}
 .wg-chip.wg-k-table::before{background:var(--lk-green)}
 .wg-chip.wg-k-concept::before{background:var(--lk-teal)}
+
+/* Merged spreadsheet ranges are kept in one row group, including the first row. */
+.wk-sheet{min-width:0;overflow:hidden}
+.wk-sheet .help{padding:var(--sp-2) var(--sp-3)}
+.wk-sheet table{width:100%;border-spacing:0;border-collapse:collapse;font:var(--f-ui);font-variant-numeric:tabular-nums}
+.wk-sheet :is(th,td){min-width:5em;max-width:30em;height:var(--cell);border:1px solid var(--line);padding:var(--sp-2) var(--sp-3);white-space:pre-wrap;vertical-align:middle;text-align:start;overflow-wrap:anywhere}
+.wk-sheet th{background:var(--bg-subtle);font-weight:700}
+.wk-sheet :is([rowspan],[colspan]){text-align:center;background:var(--accent-soft);color:var(--accent-ink);font-weight:var(--w-med)}

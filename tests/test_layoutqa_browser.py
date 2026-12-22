@@ -4,16 +4,14 @@ an installed Edge/Chrome/Chromium."""
 import functools
 import http.server
 import json
-import re
 import shutil
-import subprocess
 import sys
 import threading
 from pathlib import Path
 
 import pytest
 
-from askdb import web, webrender
+from askdb import web
 
 HERE = Path(__file__).parent
 STATIC = Path(web.STATIC)
@@ -39,21 +37,28 @@ def site(tmp_path_factory):
     handler = functools.partial(Quiet, directory=str(folder))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}", folder
-    server.shutdown()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def run(site, corpus, width, dark=False):
-    base, folder = site
-    url = f"{base}/layoutqa_harness.html?c={corpus}&w={width}{'&dark=1' if dark else ''}"
-    profile = folder / f"profile-{corpus}-{width}-{int(dark)}"
-    done = subprocess.run([webrender.find().path, "--headless=new", "--disable-gpu", "--no-first-run",
-                           f"--user-data-dir={profile}", "--disk-cache-size=1", "--virtual-time-budget=6000",
-                           f"--window-size={width + 40},900", "--dump-dom", url],
-                          capture_output=True, text=True, encoding="utf-8", timeout=120)
-    found = re.search(r'<pre id="qa">(.*?)</pre>', done.stdout, re.S)
-    assert found, done.stderr[-400:] + done.stdout[-400:]
-    return json.loads(found.group(1).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", '"'))
+    # --dump-dom may race a deferred ES module, even with a large virtual time budget.
+    # Wait for the harness itself, then inspect the real DOM at the requested CSS viewport.
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("askdb_test_cdp", HERE / "browser" / "cdp.py")
+    driver = module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    page = driver.Page()
+    try:
+        page.size(width, 900)
+        page.goto(f"{site}/layoutqa_harness.html?c={corpus}&w={width}{'&dark=1' if dark else ''}")
+        page.wait("document.querySelector('#qa')?.textContent", seconds=30)
+        return json.loads(page.evaluate("document.querySelector('#qa').textContent"))
+    finally:
+        page.close()
 
 
 WIDTHS = (360, 720, 1100)

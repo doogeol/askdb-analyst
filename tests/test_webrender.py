@@ -162,7 +162,7 @@ def running(folder: Path) -> list[str]:
         out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                              capture_output=True, text=True, encoding="utf-8-sig", check=True, timeout=20).stdout
     else:
-        out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, encoding="utf-8",
+        out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True, encoding="utf-8",
                              check=True).stdout
     return [line for line in out.splitlines() if str(folder) in line and "--user-data-dir" in line]
 

@@ -193,3 +193,8 @@
 .sn-table textarea.input{display:block;min-width:7em;width:100%;font:var(--f-meta);padding:6px;border:0;resize:vertical}
 .sn-preview .sn-table{overflow:hidden;max-height:110px}
 .sn-preview .sn-table td{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:8em}
+.draft-discard{display:flex;align-items:center;flex:1;gap:var(--sp-2);flex-wrap:wrap}
+.draft-discard span{flex:1 1 180px;color:var(--ink);font:var(--f-ui)}
+:root[data-mode=app] .draft-discard{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+:root[data-mode=app] .draft-discard span{grid-column:1 / -1}
+.sn-editor .sn-table textarea:focus-visible{outline-offset:-3px}

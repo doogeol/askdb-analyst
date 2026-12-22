@@ -233,6 +233,14 @@ export function accountCard(card) {
 export function settingsBackupCard(card) {
   let turn = 0;
   let withVault = false;
+  function forgetPassword() {
+    withVault = false;
+    for (const field of card.querySelectorAll("input[type=password]")) field.value = "";
+    const checkbox = card.querySelector("[data-key=acct-vault]");
+    if (checkbox) checkbox.checked = false;
+    const fields = card.querySelector("[data-key=acct-secret]");
+    if (fields) fields.hidden = true;
+  }
   fill(card, skeleton());
 
   async function load() {
@@ -251,12 +259,12 @@ export function settingsBackupCard(card) {
     const note = h("div", { role: "status" });
     const first = h("input", { type: "password", id: "acct-pass", autocomplete: "new-password", "data-key": "acct-pass" });
     const second = h("input", { type: "password", id: "acct-pass2", autocomplete: "new-password", "data-key": "acct-pass2" });
-    const secret = h("div", { class: "stack", hidden: !withVault },
+    const secret = h("div", { class: "stack", "data-key": "acct-secret", hidden: !withVault },
       h("div", { class: "field" }, h("label", { for: "acct-pass" }, "암호 (8자 이상)"), first),
       h("div", { class: "field" }, h("label", { for: "acct-pass2" }, "암호 확인"), second),
       h("p", { class: "help" }, "암호를 잊으면 API 키는 복원할 수 없습니다. askdb는 암호를 저장하지 않습니다."));
     const tick = h("input", { type: "checkbox", checked: withVault, disabled: !data.crypto, "data-key": "acct-vault",
-      onchange: (e) => { withVault = e.target.checked; secret.hidden = !withVault; } });
+      onchange: (e) => { withVault = e.target.checked; secret.hidden = !withVault; if (!withVault) forgetPassword(); } });
     async function make() {
       fill(note);
       if (withVault && first.value !== second.value) { fill(note, callout("crit", h("p", { class: "message" }, "두 암호가 다릅니다."))); return; }
@@ -267,13 +275,13 @@ export function settingsBackupCard(card) {
         fill(note, errorCallout(error));
         return;
       }
-      first.value = second.value = "";
+      forgetPassword();
       toast("설정 백업을 만들었습니다");
       paint(reply);
     }
     fill(card,
       h("p", null, "AI 연결, 동의, 프록시, 공유, 화면, 저장 위치 설정을 프로젝트 백업과 따로 한 파일(askdb-settings-….zip)로 만듭니다. "
-        + "API 키는 넣지 않습니다."),
+        + "기본값에서는 API 키가 빠집니다."),
       h("details", null, h("summary", null, "들어가는 것과 빠지는 것"),
         h("ul", null, data.included.map((item) => h("li", null, mono(item.name), ` ${item.holds}`))),
         h("p", { class: "help" }, `빠지는 것: ${data.left_out.join(", ")}, vault.json (API 키, 아래에서 고를 때만 암호로 잠가 넣음)`),
@@ -292,7 +300,7 @@ export function settingsBackupCard(card) {
         : h("p", { class: "help" }, "아직 설정 백업이 없습니다. 다른 PC에서 만든 파일은 위의 폴더에 넣으면 여기에 보입니다."));
   }
 
-  return { load };
+  return { load, forgetPassword };
 }
 
 const STATE_WORDS = { new: "새로 만듦", same: "바뀌는 것 없음", changed: "바뀜" };

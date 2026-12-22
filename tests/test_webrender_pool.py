@@ -49,9 +49,10 @@ def pool(monkeypatch, scratch):
 
 def mains(folder):
     """The browser processes themselves (not their renderer, GPU and utility helpers)."""
-    if os.name == "nt":
-        # PowerShell startup can outlast the 0.5 s idle limit. Check the OS process for each
-        # profile while sampling, then use the full process census at teardown.
+    if os.name == "nt" or sys.platform.startswith("linux"):
+        # PowerShell can outlast the idle limit. On Linux a Chrome launcher may rewrite
+        # its command line. Verify actual OS process liveness using each profile owner
+        # and retain the independent full process census at teardown.
         found = []
         for owner in folder.glob(webrender.PREFIX + "*/askdb-owner"):
             try:

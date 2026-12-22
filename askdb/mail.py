@@ -158,6 +158,8 @@ class Pictures:
         if self.total >= MAX_PICTURE_TOTAL:
             self.note(NOTE_PICTURE_SIZE)
             return None
+        if not self.made:
+            self.folder.mkdir(exist_ok=True)  # most messages need no temporary files
         self.made += 1
         return PictureFile(self, self.folder / f"m{self.made}.bin", name, inline, cid)
 

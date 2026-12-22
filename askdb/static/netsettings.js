@@ -11,7 +11,13 @@ export function netCard(app, card) {
   let saved = null, draft = null, error = "", result = null;
 
   const values = () => ({ mode: draft.mode, address: draft.address, no_proxy: draft.no_proxy,
-    user: draft.user, password: draft.password, clear: draft.clear });
+    user: draft.mode === "manual" ? draft.user : "", password: draft.mode === "manual" ? draft.password : "", clear: draft.clear });
+
+  function forgetPassword() {
+    if (draft) draft.password = "";
+    const field = card.querySelector("#net-password");
+    if (field) field.value = "";
+  }
   const take = (data) => {
     saved = data;
     draft = { mode: data.mode, address: data.address, no_proxy: data.no_proxy, user: "", password: "", clear: false,
@@ -20,7 +26,7 @@ export function netCard(app, card) {
 
   const field = (name, label, type = "text", extra = {}, help = null) => h("div", { class: "field" },
     h("label", { for: `net-${name}` }, label),
-    h("input", { type, id: `net-${name}`, "data-key": `net-${name}`, value: draft[name], spellcheck: "false",
+    h("input", { type, id: `net-${name}`, "data-key": `net-${name}`, value: type === "password" ? null : draft[name], spellcheck: "false",
       autocomplete: type === "password" ? "new-password" : "off", maxlength: "500",
       "aria-describedby": help ? `net-${name}-help` : null,
       oninput: (e) => { draft[name] = e.target.value; result = null; }, ...extra }),
@@ -62,7 +68,7 @@ export function netCard(app, card) {
       h("fieldset", { class: "stack" }, h("legend", { class: "label" }, "프록시"),
         MODES.map(([id, label, help]) => h("label", { class: "row" },
           h("input", { type: "radio", name: "net-mode", value: id, checked: draft.mode === id, "data-key": `net-mode-${id}`,
-            onchange: () => { draft.mode = id; result = null; paint(); card.querySelector(`[data-key="net-mode-${id}"]`)?.focus(); } }),
+            onchange: () => { forgetPassword(); draft.mode = id; result = null; paint(); card.querySelector(`[data-key="net-mode-${id}"]`)?.focus(); } }),
           h("span", null, label), h("span", { class: "small muted" }, help)))),
       draft.mode === "auto" && h("p", { class: "help", "data-key": "net-detected" }, auto),
       draft.mode === "manual" && [
@@ -82,9 +88,13 @@ export function netCard(app, card) {
       error && h("p", { class: "error", role: "alert" }, error),
       result && h("div", { role: "status", "data-key": "net-result" },
         callout(result.ok ? "good" : "warn", result.message))));
+    // Keep a password typed for a connection check out of the HTML attributes.
+    const password = card.querySelector("#net-password");
+    if (password) password.value = draft.password;
   }
 
   return {
+    forgetPassword,
     async load() {
       if (draft && (draft.user || draft.password || draft.address !== saved.address || draft.mode !== saved.mode
         || draft.no_proxy !== saved.no_proxy)) return;  // unsaved typing is kept

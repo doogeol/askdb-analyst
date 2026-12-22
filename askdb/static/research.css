@@ -120,3 +120,27 @@
 .writing-used{flex-wrap:wrap;overflow-wrap:anywhere;margin-bottom:var(--sp-2)}
 .nc-composer .writing-pick{max-width:5rem}
 @media(max-width:700px){.writing-pick{max-width:5rem}.nc-composer .nc-row{flex-wrap:wrap}}
+
+/* Document form. The outline stays in view while the section list is edited. */
+.writing-layout{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);align-items:start;gap:var(--sp-6)}
+.writing-preview{position:sticky;top:0;padding:var(--sp-4);min-width:0;overflow-wrap:anywhere;background:var(--bg-subtle);border-inline-start:3px solid var(--accent)}
+.writing-heading{display:flex;align-items:baseline;gap:var(--sp-2);padding-bottom:var(--sp-2);border-bottom:1px solid var(--line-btn)}
+.writing-heading strong{flex:1;min-width:0;color:var(--ink);font:var(--f-title)}
+.writing-heading span,.writing-preview li::marker{color:var(--accent-ink);font-weight:var(--w-med)}
+.writing-preview :is(ol,ul){margin-block:var(--sp-3);padding-inline-start:1.6em;color:var(--ink);font:var(--f-ui)}
+.writing-preview li+li{margin-top:var(--sp-1)}
+.writing-preview p{margin:var(--sp-2) 0 0}
+.writing-controls{min-width:0;gap:var(--sp-3)}
+.writing-controls summary{cursor:pointer;color:var(--accent-ink);padding-block:var(--sp-2);font-weight:var(--w-med)}
+.writing-controls .field>span{font:var(--f-cap);color:var(--ink2)}
+.writing-controls input[type=file]{max-width:100%}
+.writing-fields{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:var(--sp-2)}
+.writing-changed{font:var(--f-meta);color:var(--ink2);justify-content:space-between}
+@media (max-width:680px){
+  .writing-layout{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
+  .writing-preview{position:static;padding:var(--sp-3)}
+  .writing-preview :is(ol,ul){display:flex;flex-wrap:wrap;margin:var(--sp-2) 0;padding:0;gap:var(--sp-1) var(--sp-3);list-style-position:inside}
+  .writing-preview li+li{margin:0}
+  .writing-fields{display:flex;flex-wrap:wrap}
+  .writing-fields .field{flex:1 1 90px}
+}

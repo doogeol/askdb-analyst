@@ -182,8 +182,13 @@ def routes(ctx) -> list:
     async def picked(choice, ai: dict, settings: dict, data: dict):
         """The request's own model and level over the current setting, as a conversation's (web.effective)."""
         model, effort = data.get("model") or None, data.get("effort") or None
-        if not (model or effort) or backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS:
+        if not (model or effort) or backends.BACKENDS.get(choice.backend) is None:
             return choice, ai
+        if choice.backend in apps.ADAPTERS:
+            try:
+                return backends.app_pick(choice, model, effort), ai
+            except ValueError as exc:
+                raise ctx.ApiError(400, str(exc), "bad_choice") from None
         cat = await backends.catalog()
         problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
         if problem:

@@ -95,8 +95,9 @@ const currentCard = () => connections.byId(currentId());
 const isOpen = () => !!open;
 
 // The API connection takes neither a model nor a level here: nothing is shown.
-// An app connection with a model list (its aliases and a typed-in ID) shows the model chip
-// and no level chip; an app without one shows nothing.
+// Only connections advertising per-request effort accept an override, including a typed model ID.
+const appLevels = () => catalog?.app && catalog.app_efforts?.length
+  && (!multi() || catalogFor === currentId()) ? catalog.app_efforts : null;
 const appList = () => !!app.state.status?.ai?.model_list || !!(catalog?.app && catalog.supported);
 const hidden = () => !multi() && (app.state.status?.ai?.backend === "claude_api" || catalog?.backend === "claude_api"
   || ((!!app.state.status?.ai?.app || !!catalog?.app) && !appList()));
@@ -104,12 +105,13 @@ const hidden = () => !multi() && (app.state.status?.ai?.backend === "claude_api"
 // The direct connection shows the level control only when the chosen (or default) model has levels;
 // without any it has no level concept at all, so the chip is not shown (OpenCode keeps it, disabled).
 const noLevelsHere = () => {
-  if (multi()) {  // an app or the API connection has no level of its own to choose here
+  if (appLevels()) return false;
+  if (multi()) {
     const card = currentCard();
     if (card?.app || card?.kind === "claude_api") return true;
     if (card?.kind !== "direct") return false;
   }
-  if (!multi() && appList()) return true;  // an app connection takes the model only; its level is the setting's
+  if (!multi() && appList()) return true;
   if (!multi() && (catalog?.backend ?? app.state.status?.ai?.backend) !== "direct") return false;
   if (!catalog?.supported) return true;
   const id = hooks.choice().model ?? catalog.default?.resolved;
@@ -162,6 +164,7 @@ const ORDER = (m) => (m.proven ? 0 : m.failed ? 2 : 1);
 function levels() {
   if (!catalog) return { variants: null, pending: true };
   if (!catalog.supported) return { reason: catalog.reason };
+  if (appLevels()) return { variants: appLevels() };
   const { model } = hooks.choice();
   const id = model ?? catalog.default.resolved;
   if (!id) return { reason: NO_DEFAULT };
@@ -247,8 +250,9 @@ function paint(visible = true) {
   const level = levels();
   // No level to choose (the model reports none, or the list does not say): the chip says 없음 and is disabled.
   const without = !!level.reason;
-  const word = effort ? effortLabel(effort) : without ? "없음" : "자동";
-  const raw = effort ? `추론 강도: ${effortLabel(effort)} (${effort})` : `추론 강도: ${without ? "없음" : "자동"}`;
+  const inherited = appLevels() && catalog.default_effort;
+  const word = effort ? effortLabel(effort) : without ? "없음" : inherited ? `${effortLabel(inherited)} · 기본` : "자동";
+  const raw = effort ? `추론 강도: ${effortLabel(effort)} (${effort})` : `추론 강도: ${word}`;
   const why = level.reason ? NO_EFFORT_TIP : raw;  // the reason itself is in the list the chip still opens
   set(effortButton, word, why, `추론: ${word}, 추론 강도 선택`, without);
   effortButton.classList.toggle("mp-none", without && !effort);
@@ -602,11 +606,12 @@ function renderEffort() {
   if (level.reason) fill(open.status, h("p", { class: "mp-reason" }, level.reason));
   // Leaving a level already chosen is always possible.
   if (!level.reason || effort) {
-    rows.push(option({ key: "eff-auto", menu: true, selected: !effort, pick: "", main: "자동", sub: "질문에 맞게 정합니다",
-      title: "추론 강도를 정하지 않습니다", onpick: () => pickEffort(null) }));
+    rows.push(option({ key: "eff-auto", menu: true, selected: !effort, pick: "", main: appLevels() ? "설정 따르기" : "자동",
+      sub: appLevels() ? effortLabel(catalog.default_effort || "자동") : "질문에 맞게 정합니다",
+      title: "추론 강도 기본값 사용", onpick: () => pickEffort(null) }));
   }
   const all = [...(level.variants || [])];
-  if (effort && !all.includes(effort) && level.variants) all.push(effort);
+  if (effort && !all.includes(effort) && level.variants && !appLevels()) all.push(effort);
   for (const id of all) {
     const label = effortLabel(id);
     rows.push(option({ key: `eff-${id}`, menu: true, selected: effort === id, pick: id, main: label, title: id,
@@ -615,7 +620,8 @@ function renderEffort() {
   if (effort && level.reason) rows.push(option({ key: `eff-${effort}`, menu: true, selected: true, pick: effort,
     main: effortLabel(effort), title: effort, sub: effortLabel(effort) !== effort ? effort : null, onpick: () => closePop(true) }));
   fill(list, rows);
-  fill(foot, level.variants && h("p", { class: "mp-note" }, "단계는 OpenCode 설정이 알려 준 것입니다"),
+  fill(foot, level.variants && h("p", { class: "mp-note" }, appLevels()
+    ? "모델과 조직 정책에 따라 실제 적용 단계가 낮아질 수 있습니다." : catalog?.backend === "opencode" ? "단계는 OpenCode 설정이 알려 준 것입니다" : "연결에서 지원하는 단계입니다."),
     level.variants && hooks.answering?.() && h("p", { class: "mp-note" }, "다음 질문부터 적용됩니다."));
 }
 

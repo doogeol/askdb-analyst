@@ -5,7 +5,6 @@ import asyncio
 import contextlib
 import contextvars
 import copy
-import dataclasses
 import datetime as dt
 import hashlib
 import hmac
@@ -87,6 +86,7 @@ HELPER_HOOKS = ("web_cats", "web_diff", "web_material", "specfacts", "peer_copy"
 MAX_ASKS, MOST_ASKS, QUEUE = connections.MAX_ASKS, connections.MOST_ASKS, 200
 MAX_HTML = 300_000  # characters of one ```html block
 DIFF_ID = re.compile(r"d[0-9a-f]{10}")
+ANSWER_WAIT = 5.0  # seconds for a chat notification, independent of the answer's lifetime
 MAX_ATTACHMENTS = 10
 ATTACHMENT_TIMEOUT = 15 * 60  # hard cap even when the tab was closed
 MAX_FILE, MAX_ZIP, MAX_DIFF, MAX_EVALS = 50_000_000, 200_000_000, 5_000_000, 1_000_000  # body bytes
@@ -256,6 +256,9 @@ class Ask:
     meter: object | None = None  # `perf.Meter`: where its time goes, live ('지금: 모델 응답 기다리는 중 · 18초')
     held: int | None = None  # the meter's span of the whole answer (what it is doing now)
     wall: timing.ChatClock = field(default_factory=timing.ChatClock, init=False, repr=False)
+    first_text: float | None = field(default=None, init=False)
+    changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    listeners: int = field(default=0, init=False, repr=False)
 
     note_work: longnote.Work | None = None
     progress: str | None = None  # its run in `progress` (예상 시간 in the status bar)
@@ -265,19 +268,35 @@ class Ask:
         self.last_activity = stamp()
         progress.beat(self.progress)
 
+    def notify(self) -> None:
+        """Wake every pane waiting for a preview or its replacement. Nobody owns the model task."""
+        event, self.changed = self.changed, asyncio.Event()
+        if self.task is not None:
+            # A report may arrive through a worker thread.
+            self.task.get_loop().call_soon_threadsafe(event.set)
+
     def retrying(self, info: dict) -> None:
         """A transient error is being tried again: the words of the status line, and what the failed try showed
         (its draft) is dropped, so the new try's output replaces it."""
         text = f"재시도 {info['n']}/{info['of']} ({' '.join(str(info['why']).split())[:100]})"
         timing.phase("other")
         self.retry = {**info, "why": str(info["why"])[:160], "text": text}
+        had_draft = bool(self.draft)
+        self.first_text = None
         self.draft = None  # the queries of the failed try are taken back by `retry.UNDO`, only those of that call
+        if had_draft:
+            self.notify()
         self.alive()
         progress.note(self.progress, text)
 
     def heard_report(self, text: str) -> None:
         self.wall.phase("other")
+        appeared = not self.draft and bool(text)
         self.draft = text[:DRAFT_CHARS]
+        if self.first_text is None and self.draft.strip():
+            self.first_text = self.wall.summary()["total"]
+        if appeared:
+            self.notify()
         self.alive()
     connection: str | None = None  # the AI connection it runs on (several may be on at once)
     purpose: str = "click"  # what an app connection is asked for (`apps.purpose`); a scheduled job says "sched"
@@ -885,6 +904,8 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
                     source["sent"] = ask.entry["long_note"]["sent"]
                     source["cut"] = source["sent"] < source["chars"]
         ask.entry.setdefault("timing", {})["time_split"] = ask.wall.summary(finished=True)
+        if not error and ask.first_text is not None:
+            ask.entry["timing"]["first_text"] = ask.first_text
         hub.store.append(ask.chat, make_entry(ask, answer, error, choice, seconds, digest))
         if ask.note_work and not error and ask.note_work.completed:
             # Only after the successful exchange is durable may we forget its restart points.
@@ -895,6 +916,7 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
         traceback.print_exc()
     finally:
         del hub.asks[ask.chat]
+        ask.notify()
 
 
 async def answer(*args, session=None, **kwargs) -> tuple[agent.Answer | None, str | None]:
@@ -2282,15 +2304,13 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     def effective(choice: backends.Choice, node: dict) -> backends.Choice:
         """What a question of this conversation runs with: its own model and level over the project's
-        default. The API connection takes neither; an app connection with a model list (Claude Code) takes the
-        model only, its level stays the settings'."""
-        if choice.backend in apps.ADAPTERS and hasattr(apps.ADAPTERS[choice.backend], "aliases") and node.get("model"):
+        default. The API connection takes neither. A saved level is inherited when unset."""
+        if choice.backend in apps.ADAPTERS:
             try:
-                model = backends.check_model(node["model"], choice.backend)
+                return backends.app_pick(choice, node.get("model"), node.get("effort"))
             except ValueError:
-                return choice  # a spelling the connection does not take: its own default
-            return dataclasses.replace(choice, model=model)
-        if (backends.BACKENDS.get(choice.backend) is None or choice.backend in apps.ADAPTERS  # settings only
+                return choice  # still allow opening old conversations with obsolete settings
+        if (backends.BACKENDS.get(choice.backend) is None
                 or not (node.get("model") or node.get("effort"))):
             return choice
         return backends.Choice(choice.backend, node.get("model") or choice.model, choice.source,
@@ -2344,14 +2364,16 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             return  # back to the default
         connection = data["connection"] if "connection" in data else node.get("connection")
         here = (await blocking(backends.current))[1].backend
-        if connection and connection != here:
-            return  # another connection's model: its spelling is checked by the store, its use when asked
-        if here in apps.ADAPTERS and hasattr(apps.ADAPTERS[here], "aliases"):  # a listed alias or a typed-in ID: spelling only
+        target = connection or here
+        if target in apps.ADAPTERS and hasattr(apps.ADAPTERS[target], "aliases"):
             try:
-                backends.check_model(model, here)
+                backends.check_model(model, target)
+                apps.check_effort(apps.ADAPTERS[target], effort)
             except ValueError as exc:
                 raise ApiError(400, str(exc), "bad_choice") from None
             return
+        if connection and connection != here:
+            return  # another connection's model: its spelling is checked by the store, its use when asked
         cat = await backends.catalog()
         problem = backends.check_choice(model, effort, cat) if cat["supported"] else cat["reason"]
         if problem:
@@ -2359,6 +2381,9 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
 
     @api
     async def list_models(request):
+        if request.query_params.get("purpose") == "wiki":
+            _, choice, _ = await blocking(connections.current_for, "wiki")
+            return await backends.catalog(choice=choice)
         return await backends.catalog(refresh=request.query_params.get("refresh") == "1")
 
     @api
@@ -2562,6 +2587,12 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             node = {**node, "model": data.get("model") or None, "effort": data.get("effort") or None}
         if want is None and not (node.get("model") or node.get("effort")):
             want = connections.purpose_pick(settings, "chat")
+        target = want["connection"] if want else choice.backend
+        if target in apps.ADAPTERS and hasattr(apps.ADAPTERS[target], "aliases"):
+            try:
+                apps.check_effort(apps.ADAPTERS[target], (want or node).get("effort"))
+            except ValueError as exc:
+                raise ApiError(400, str(exc), "bad_choice") from None
         if want is not None and want["connection"] == choice.backend:
             node = {**node, "model": want["model"], "effort": want["effort"]}
             want = None
@@ -2701,6 +2732,27 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         except ValueError as exc:
             raise ApiError(409, str(exc), "stale") from None
         return {}
+
+    @api
+    async def answer_update(request):
+        """A content-free wake-up. Re-read through the regular chat routes with their existing guards."""
+        _, _, hub, _ = open_store(request)
+        item = hub.asks.get(path_id(request))
+        if item is None or item.id != request.query_params.get("id"):
+            return {"changed": True}
+        event = item.changed  # capture before checking the draft in case a worker reports concurrently
+        if bool(item.draft) != (request.query_params.get("draft") == "1"):
+            return {"changed": True}  # an answer arrived before the listener
+        if item.listeners >= 4:
+            return {"changed": False, "busy": True}  # additional windows keep their normal status refresh
+        item.listeners += 1
+        try:
+            await asyncio.wait_for(event.wait(), ANSWER_WAIT)
+            return {"changed": True}
+        except asyncio.TimeoutError:
+            return {"changed": False}
+        finally:
+            item.listeners -= 1
 
     @api
     async def cancel_ask(request):
@@ -3418,6 +3470,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("GET", base + "/chats", list_chats), ("POST", base + "/chats", create_chat),
         ("GET", base + "/chats/search", search_chats),  # before "{cid}", which would take it
         ("GET", base + "/chats/{cid}", show_chat), ("PATCH", base + "/chats/{cid}", update_chat),
+        ("GET", base + "/chats/{cid}/answer-update", answer_update),
         ("POST", base + "/note-chats/{cid}/ask", ask),
         ("DELETE", base + "/chats/{cid}", delete_chat), ("POST", base + "/chats/{cid}/ask", ask),
         ("POST", base + "/chats/cancel-all", cancel_all), ("GET", "/api/models", list_models),

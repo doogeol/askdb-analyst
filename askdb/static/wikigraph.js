@@ -14,7 +14,7 @@ const KINDS = { answer: "답변", concept: "개념", issue: "이슈", owner: "�
 const EMPTY = "아직 노트 사이에 링크가 없습니다. 글에 [[노트 이름]]을 쓰면 여기에 나타납니다.";
 const R = 9;
 
-export function openGraph(app, { path = null, open, entry = null }) {
+export function openGraph(app, { path = null, open, entry = null, mount = null }) {
   const answer = entry && answerNetwork(entry);
   const analysis = h("div");
   const project = app.state.id;
@@ -35,7 +35,14 @@ export function openGraph(app, { path = null, open, entry = null }) {
       } });
   };
   const state = { local: !!path, depth: 1, missing: true, list: false, find: "", off: new Set(), data: null };
-  let view = null, fit = null, turn = 0;
+  let view = null, fit = null, turn = 0, selected = null;
+  const selection = h("p", { class: "graph-selection", role: "status" }, "항목을 선택하면 해당 답변이나 근거로 이동합니다.");
+  function markSelection() {
+    if (!mount) return;
+    for (const button of stage.querySelectorAll("[data-id]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.id === selected));
+    }
+  }
   const stage = h("div", { class: "wg-stage" });
   const note = h("p", { class: "help", role: "status" });
   const chips = h("div", { class: "wg-chips", role: "group", "aria-label": "보일 것" });
@@ -45,7 +52,11 @@ export function openGraph(app, { path = null, open, entry = null }) {
   const choose = (node) => {
     if (project !== app.state.id) return;
     if (node.missing) { create(node); return; }
-    dialog.close();
+    if (mount) {
+      selected = node.id;
+      selection.textContent = `${KINDS[node.kind] || "항목"} · ${node.title}`;
+      markSelection();
+    } else dialog.close();
     open(answer ? node : node.id);
   };
 
@@ -68,7 +79,7 @@ export function openGraph(app, { path = null, open, entry = null }) {
 
   function draw() {
     const { nodes, edges } = visibleData();
-    if (!nodes.length) { stage.replaceChildren(h("p", { class: "help" }, EMPTY)); view = null; return; }
+    if (!nodes.length) { stage.replaceChildren(h("p", { class: "help" }, answer ? "위에서 표시할 항목을 선택하세요." : EMPTY)); view = null; return; }
     const at = state.local ? radial(nodes, edges) : force(nodes, edges);
     const xs = [...at.values()].map((p) => p.x), ys = [...at.values()].map((p) => p.y);
     const left = Math.min(...xs) - 90, top = Math.min(...ys) - 40;
@@ -122,6 +133,7 @@ export function openGraph(app, { path = null, open, entry = null }) {
     svg.addEventListener("wheel", (e) => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15); }, { passive: false });
     stage.replaceChildren(svg);
     setView({ ...fit });
+    markSelection();
 
     function light(id) {
       const near = new Set([id]);
@@ -134,11 +146,12 @@ export function openGraph(app, { path = null, open, entry = null }) {
   function table() {
     const { nodes } = visibleData();
     stage.replaceChildren(nodes.length ? h("table", { class: "wg-table" },
-      h("thead", null, h("tr", null, ["노트", "나가는 링크", "들어오는 링크"].map((w) => h("th", { scope: "col" }, w)))),
+      h("thead", null, h("tr", null, (answer ? ["항목", "나가는 연결", "들어오는 연결"] : ["노트", "나가는 링크", "들어오는 링크"]).map((w) => h("th", { scope: "col" }, w)))),
       h("tbody", null, nodes.map((n) => h("tr", { class: matches(n) ? "is-match" : null },
-        h("td", null, n.missing ? `${n.title} (없는 노트)` : h("button", { type: "button", class: "wk-blbtn", onclick: () => choose(n) }, n.title)),
+        h("td", null, n.missing ? `${n.title} (없는 노트)` : h("button", { type: "button", "data-id": n.id, class: "wk-blbtn", onclick: () => choose(n) }, n.title)),
         h("td", null, num(n.links_out)), h("td", null, num(n.links_in))))))
-      : h("p", { class: "help" }, EMPTY));
+      : h("p", { class: "help" }, answer ? "위에서 표시할 항목을 선택하세요." : EMPTY));
+    markSelection();
   }
 
   function paint() {
@@ -165,6 +178,10 @@ export function openGraph(app, { path = null, open, entry = null }) {
       analysis.replaceChildren(summary, h("details", null, h("summary", null, "연결 근거 보기"),
         h("table", { class: "wg-table" }, h("tbody", null, d.edges.map((edge) => h("tr", null,
           h("td", null, jump(source(edge.from))), h("td", null, edge.label), h("td", null, jump(source(edge.to)))))))));
+      if (mount) {
+        const detail = h("details", null, h("summary", null, "연결 분석"), summary);
+        analysis.prepend(detail);
+      }
       note.textContent = `항목 ${num(sources.length)} / ${num(answer.nodes.length - 1)}개 · 연결 ${num(d.edges.length)}개`;
     }
     lonely.textContent = `고립된 노트 ${num(d.orphan_count)}`;
@@ -241,9 +258,15 @@ export function openGraph(app, { path = null, open, entry = null }) {
   const guide = h("p", { class: "help" }, answer
     ? "답변에 인용한 자료와 명시된 담당자·이슈·개념의 관계입니다. 항목을 누르면 근거나 답변으로 돌아갑니다."
     : "화살표는 노트에 쓴 [[링크]]의 방향입니다. 연결 분석에서 고립된 노트와 끊긴 링크를 찾아 고칠 수 있습니다.");
+  const save = answer && answer.edges.length > 0 &&
+    btn("노트로 저장", () => saveRelations(app, state.data), { kind: mount ? "small" : "primary" });
+  if (answer && mount) {
+    mount({ controls: [head, chips, stage, selection, analysis], note, save });
+    load();
+    return;
+  }
   const dialog = openDialog({ title: answer ? "답변 관계 그래프" : "링크 그래프", wide: true, cls: "wg-dlg",
     body: [guide, head, chips, note, orphans, !answer && analysis, stage, answer && analysis],
-    footer: [btn("닫기", () => dialog.close()), answer && answer.edges.length > 0 &&
-      btn("노트로 저장", () => saveRelations(app, state.data), { kind: "primary" })] });
+    footer: [btn("닫기", () => dialog.close()), save] });
   load();
 }

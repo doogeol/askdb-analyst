@@ -23,6 +23,7 @@ import { createComments } from "./wikicomments.js";
 import { openRequests, requestFromFile } from "./wikirequests.js";
 import { openReadText } from "./wikireadtext.js";
 import { createEditor, lineEnd, offsetOfLine } from "./wikiedit.js";
+import { readMergedSheet } from "./wikitable.js";
 import { createBlocks } from "./wikiblocks.js";
 import { createImages } from "./wikiimage.js";
 import { createComfort } from "./wikimenu.js";
@@ -1233,6 +1234,23 @@ function pageLink({ label, path }) {
     onclick: () => go(path) }, label);
 }
 
+// This is one editable fence in the block editor. Keep all rows in one row group because a
+// spreadsheet heading can extend into the next row. Clipboard values are always text.
+function mergedSheetNode(code) {
+  const sheet = readMergedSheet(code);
+  if (!sheet) return null;
+  const { rows, spans } = sheet;
+  const body = h("tbody", null, rows.map((row, r) => h("tr", null, row.map((value, c) => {
+    const span = spans.get(r + ":" + c);
+    if (span === null) return null;
+    return h(r ? "td" : "th", { ...span, scope: !r && !span ? "col" : null }, value);
+  }))));
+  return h("div", { class: "card wk-sheet" },
+    !spans.size && h("p", { class: "help" }, "셀 병합 범위와 내용이 맞지 않아 모든 셀을 표시합니다."),
+    h("div", { class: "tablewrap", tabindex: "0", role: "region", "aria-label": "스프레드시트 표" },
+      h("table", null, body)));
+}
+
 const simpleTable = (align, columns, rows) => {
   const side = (i) => (align[i] === "right" ? "n" : "wrap");
   const card = h("div", { class: "card tablecard" },
@@ -1302,7 +1320,7 @@ function renderText(text, refs = new Map(), extra = {}) {
     ...viewHooks({ base: app.base(), rel, live: !!extra.live, onTask: extra.onTask, links: linkTools(), zoom: zoomer }),
     // Apps, SVG, ```chart and ```kpi blocks as the chat shows them (wikiapps.js); an app runs only in 읽기.
     ...faithfulHooks(app, { rel, mode: extra.live ? "edit" : extra.proposal ? "proposal" : "read",
-      plain: (code, { lang }) => codeBlock(code, { lang }) }),
+      plain: (code, { lang }) => (lang === "askdb-sheet" && mergedSheetNode(code)) || codeBlock(code, { lang }) }),
     deck: (code) => codeBlock(code),
     diagram: (code, lang) => diagramNode(app, code, !!extra.live, lang),
     schedule: (code, lang, block) => scheduleNode(code, lang, { today: todayLocal(), line: block.line, mode: extra.live ? "edit" : "read",

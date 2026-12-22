@@ -23,7 +23,7 @@ SCRIPTS = {"syncwork.js", "syncworkmodel.js", "look.js", "app.js", "ui.js", "exp
            "wikitext.js", "wikipath.js", "mdx.js", "mdxview.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "qrcode.js", "sharemode.js", "remote.js", "searchsettings.js", "wikisettings.js", "wikiconfirm.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "set_sync.js", "set_mail.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
            "account.js", "uiprefs.js",
-           "writing.js", "wikiguidecheck.js", "dock.js", "dockmodel.js", "noteview.js", "connections.js", "subworksettings.js", "agent.js", "agentjobs.js", "agentsubs.js", "agentshare.js", "agenthub.js", "agentinbox.js", "hub.js", "stats.js", "calendar.js", "holidays.js", "stickies.js", "statsnav.js", "relations.js",
+           "writing.js", "wikiguidecheck.js", "dock.js", "dockmodel.js", "noteview.js", "connections.js", "subworksettings.js", "agent.js", "agentjobs.js", "agentsubs.js", "agentshare.js", "agenthub.js", "agentinbox.js", "hub.js", "stats.js", "calendar.js", "holidays.js", "stickies.js", "draftdialog.js", "statsnav.js", "relations.js",
            "wikiguide.js", "wikilimits.js", "picker.js", "paths.js", "layout.js", "width.js", "treefold.js", "treefoldmodel.js", "keywords.js", "semanticstatus.js", "relpics.js", "relpicskeys.js", "mailpick.js", "dashtree.js", "dashnew.js", "appfit.js", "visuals.js", "dashcards.js", "dashgrid.js", "dashlayout.js", "dashpick.js", "dashobj.js", "dashapp.js", "dashappmsg.js", "wikiapps.js", "koguard.js", "research.js", "perfline.js", "autoorg.js", "orgtree.js", "extensions.js", "progressbar.js", "fit.js", "busymodel.js", "busy.js", "selection.js", "treestore.js", "quickjump.js", "performance.js", "statssettings.js", "scrollbottom.js", "notechat.js", "noteref.js", "notescope.js", "layoutqa.js", "tableqa.js",
            "schedule.js", "scheduleview.js", "scheduletimeline.js", "schedulecard.js", "wikischedule.js", "wikisend.js", "keyscroll.js", "visualplan.js",
            "mindmapmodel.js", "mindmaplayout.js", "mindmap.js", "mindmapedit.js", "mindmapjobs.js", "projname.js"}  # the native selection window and the paths written the way their computer writes them
@@ -213,10 +213,19 @@ def test_the_wiki_editor_has_no_editable_markup():
         if name in WIKI_SCRIPTS:
             assert "contenteditable" not in text.replace("isContentEditable", "").lower(), name
         assert "execCommand" not in text, name
-        # the clipboard's HTML is only asked whether it is a spreadsheet's table, or read as characters into markdown
-        # (wikimd.js, which has no page to put anything into); it is never inserted
+        # Clipboard markup can be checked for table geometry or converted to Markdown as
+        # text. Restrict the call sites and keep geometry parsing free of browser APIs.
         looked = text.replace('isSheet(text, data.getData("text/html"))', "")
         looked = looked.replace('htmlToMarkdown(data.getData("text/html"), text)', "")
+        if name == "stickies.js":
+            looked = looked.replace('sheetMerges(data.getData("text/html"), rows)', "")
+        if name == "wikiedit.js":
+            looked = looked.replace('tables.mergedSheet(grid, data.getData("text/html"))', "")
+        if name == "wikitable.js":
+            geometry = text[text.index("export function sheetMerges("):text.index("export const toMarkdown")]
+            serialization = text[text.index("export function mergedSheet("):text.index("export function readMergedSheet(")]
+            assert not re.search(r"\b(?:document|window|fetch|XMLHttpRequest|Image|DOMParser|createElement|h)\b",
+                                 geometry + serialization)
         if name == "wikimd.js":
             assert "document" not in text and "createElement" not in text
         assert 'getData("text/html")' not in looked and "getData('text/html')" not in looked, name

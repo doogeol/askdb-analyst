@@ -104,7 +104,7 @@ const GROUPS = [
 ];
 const SECTIONS = GROUPS.flatMap(([, ids]) => ids.map((id) => ITEMS.find(([key]) => key === id)));
 const secs = {};
-let selectedGroup = 0, searchBox, groupTitle, countLine, groupSelect;
+let selectedGroup = 0, searchBox, groupTitle, countLine, groupSelect, resultList, clearSearch;
 const normalizeTerm = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/g, "");
 const groupFor = (id) => GROUPS.findIndex(([, ids]) => ids.includes(id));
 
@@ -113,7 +113,8 @@ function showGroup(number, reset = true) {
   groupSelect.value = String(number);
   if (reset) searchBox.value = "";
   const term = normalizeTerm(searchBox.value);
-  let total = 0;
+  const hits = [];
+  const words = searchBox.value.trim().split(/\s+/).map(normalizeTerm);
   GROUPS.forEach(([title, ids], n) => {
     const button = index.querySelector(`[data-group="${n}"]`);
     const list = button.nextElementSibling;
@@ -121,17 +122,33 @@ function showGroup(number, reset = true) {
     for (const id of ids) {
       const section = secs[id], link = section.link;
       const enabled = id !== "backup" || (app.FEATURES.backup && !!app.state.id);
-      const matched = enabled && (!term || normalizeTerm(title + section.labels).includes(term));
-      const visible = matched && (!!term || number === n);
+      // Never index live card content: it can contain credentials, filenames and user data.
+      const label = normalizeTerm(section.labels);
+      const matched = enabled && (!term || (label + normalizeTerm(title)).includes(term)
+        || words.every((word) => label.includes(word) || normalizeTerm(title).includes(word)));
+      const visible = matched && !term && number === n;
       section.el.classList.toggle("outside-group", !visible);
       link.hidden = !matched;
-      if (visible) total++;
+      if (term && matched) {
+        const name = section.heading.textContent;
+        const rank = normalizeTerm(name) === term ? 0 : normalizeTerm(name).includes(term) ? 1
+          : label.includes(term) ? 2 : words.every((word) => label.includes(word)) ? 3 : 4;
+        hits.push({ id, title, name, rank });
+      }
       if (matched) matches++;
     }
     button.hidden = !matches;
     list.hidden = !matches || (!term && number !== n);
     button.setAttribute("aria-expanded", String(!list.hidden));
   });
+  hits.sort((a, b) => a.rank - b.rank);
+  const total = hits.length;
+  clearSearch.hidden = !term;
+  groupSelect.hidden = !!term;
+  resultList.hidden = !term || !total;
+  resultList.replaceChildren(...hits.map(({ id, title, name }) =>
+    h("button", { type: "button", "data-setting": id, onclick: () => jump(id) },
+      icon(SECTION_ICON[id] || "gear"), h("span", null, name), h("small", null, title), icon("chev"))));
   groupTitle.textContent = term ? "검색 결과" : GROUPS[number][0];
   countLine.textContent = term ? (total ? "설정 " + total + "개" : "일치하는 설정이 없습니다. 다른 단어로 검색해 보세요.") : "";
   countLine.hidden = !term;
@@ -141,24 +158,45 @@ function showGroup(number, reset = true) {
 }
 
 function navigation() {
+  function clear() {
+    watchingJump?.abort();
+    showGroup(selectedGroup);
+    searchBox.focus();
+  }
+  function move(e) {
+    if (e.isComposing || !searchBox.value.trim() || e.altKey || e.ctrlKey || e.metaKey) return;
+    const first = resultList.firstElementChild;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      clear();
+    } else if (first && e.key === "Enter" && e.target === searchBox) {
+      e.preventDefault();
+      first.click();
+    } else if (first && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const down = e.key === "ArrowDown";
+      const dest = e.target === searchBox ? (down ? first : resultList.lastElementChild)
+        : (down ? e.target.nextElementSibling : e.target.previousElementSibling);
+      (dest || searchBox).focus();
+    }
+  }
+  resultList = h("div", { class: "set-results", id: "settings-results", onkeydown: move, hidden: true });
+  clearSearch = h("button", { type: "button", class: "btn quiet small", "aria-label": "검색 지우기",
+    hidden: true, onclick: clear }, icon("x"));
   searchBox = h("input", { type: "search", class: "input", placeholder: "설정 검색", "aria-label": "설정 검색",
-    "data-key": "settings-search", autocomplete: "off", oninput: () => {
+    "aria-controls": resultList.id, "data-key": "settings-search", autocomplete: "off", oninput: () => {
       watchingJump?.abort();
       showGroup(selectedGroup, false);
       scroller.scrollTop = 0;
-    },
-    onkeydown: (e) => {
-      if (e.isComposing || e.key !== "Enter") return;
-      const hit = SECTIONS.find(([id]) => !secs[id].el.hidden && !secs[id].el.classList.contains("outside-group"));
-      if (hit) { e.preventDefault(); jump(hit[0]); }
-    } });
+    }, onkeydown: move });
   groupTitle = h("h1");
   countLine = h("p", { class: "help", role: "status" });
   groupSelect = h("select", { class: "input set-small-nav", "aria-label": "설정 그룹",
     onchange: () => { watchingJump?.abort(); showGroup(Number(groupSelect.value)); } },
     GROUPS.map(([name], n) => h("option", { value: String(n) }, name)));
   return h("nav", { class: "set-index", "aria-label": "설정 목차" },
-    h("div", { class: "set-filter" }, searchBox, groupSelect),
+    h("div", { class: "set-filter" }, h("div", { class: "set-find" }, icon("search"), searchBox, clearSearch), groupSelect),
     GROUPS.map(([name, ids], n) => {
       const list = h("div", { class: "set-links", id: "settings-group-" + n }, ids.map((id) => {
         const [, title, text] = SECTIONS.find(([key]) => key === id);
@@ -179,15 +217,23 @@ function navigation() {
     }));
 }
 const SECTION_ICON = {
-  stats: "bars", schedule: "clock", diagnostics: "gauge", more: "tool", ai: "plug", screen: "theme", chat: "chat", answers: "list-check", search: "search", catalog: "table",
+  sync: "sync", mail: "mail", stats: "bars", schedule: "clock", diagnostics: "gauge", more: "tool", ai: "plug", screen: "theme", chat: "chat", answers: "list-check", search: "search", catalog: "table",
   wiki: "book", conversation: "history", talk: "bars", organize: "folder", agent: "agent", pictures: "image",
   network: "hub", live: "globe", ext: "tool", storage: "src", backup: "archive", prefs: "gear",
   share: "export", hub: "hub", project: "folder-open", tools: "code",
 };
 // Describe controls with static labels so a search can also find settings that have not been loaded yet.
 const TERMS = {
-  diagnostics: "속도 진단 응답 시간 성능 기록", wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
-  live: "브라우저 진단 웹사이트", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인", answers: "기본 모드 자동 재시도 세션 유지",
+  diagnostics: "질문 소요 시간 응답 속도 진단 성능 기록 지연 느림 대화 시간 DB SQL LLM",
+  mail: "아웃룩 Outlook 메일 동기화 PST OST 이메일",
+  sync: "자동 동기화 병렬 동기화 동시 실행 주기 동기화 간격",
+  search: "의미검색 임베딩 벡터 색인 모델 GPU",
+  pictures: "이미지 사진 캡처 OCR 인식 그림 읽기",
+  talk: "도표 그래프 표 다이어그램 양식",
+  chat: "동시 질문 병렬 대화",
+  schedule: "달력 일정 예약 작업",
+  wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
+  live: "브라우저 진단 웹사이트 Edge 엣지 Chrome 크롬 실시간 웹 읽기 시작 대기 DevTools", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인", answers: "기본 모드 자동 재시도 세션 유지 문서 양식 템플릿 서식 글쓰기 딥리서치",
   screen: "메인 메뉴 위치 밀도 테마 밝게 어둡게 다크 모드 본문 너비 글줄 구문 색 키워드 맨 아래로",
   storage: "계정 폴더 옮기기", share: "비밀번호 공유 링크 접속 포트", backup: "내보내기 가져오기 복원",
 };
@@ -261,7 +307,7 @@ export function init(given) {
   root = document.getElementById("v-settings");
   scroller = h("div", { class: "scroll pg pg-set", tabindex: "-1", role: "region", "aria-label": "설정 내용" },
     h("div", { class: "set-layout" }, index, h("div", { class: "set-main" },
-      h("header", { class: "pagehead" }, h("div", { class: "pagehead-text" }, groupTitle, countLine)),
+      h("header", { class: "pagehead" }, h("div", { class: "pagehead-text" }, groupTitle, countLine)), resultList,
       SECTIONS.map(([id]) => secs[id].el), bar)));
   root.append(scroller);
   showGroup(0);
@@ -407,6 +453,8 @@ function loadSection(id) {
   start();
 }
 export function leave() {
+  network?.forgetPassword();
+  prefsBackup?.forgetPassword();
   watchingJump?.abort();
   sectionObserver?.disconnect();
   pendingLoads.clear();
@@ -868,7 +916,7 @@ function appDetail(backend) {
   const installed = backend.found && backend.supported;
   const effort = h("select", { id: "app-effort", "data-key": "app-effort",
     onchange: (e) => { draft.efforts[id] = e.target.value; paintFooter(); } },
-  h("option", { value: "" }, "기본값"), backend.efforts.map((level) => h("option", { value: level }, level)));
+  h("option", { value: "" }, "기본값"), backend.efforts.map((level) => h("option", { value: level }, `${models.effortLabel(level)} (${level})`)));
   effort.value = draft.efforts[id];
   const consentShown = installed && backend.login_label && !backend.consented && backend.consent_text;
   return [

@@ -1,7 +1,8 @@
 // All calendar arithmetic uses local civil days. No UTC conversion of a date-only input.
 import { dayOff } from "./holidays.js";
+import { draftDialog } from "./draftdialog.js";
 import { editSticky, takeDate } from "./stickies.js";
-import { h, fill, btn, openDialog, toast, viewhead, errorCallout } from "./ui.js";
+import { h, fill, btn, toast, viewhead, errorCallout } from "./ui.js";
 
 const units = { day: "일", week: "주", month: "월", year: "년" };
 const types = { project: "프로젝트", plan: "일정", sticky: "포스트잇", board: "위키 일정", chat: "대화 시작", created: "위키 작성", edited: "위키 수정", updated: "마지막 수정" };
@@ -194,15 +195,17 @@ function calendarGrid(start, end, byDay) {
       return h("button", { type: "button", class: "cal-cell", disabled: !cleanDay(s),
         "data-holiday": off.label || null, title: off.label || null,
         "data-outside": unit === "month" && s.slice(0, 7) !== selected.slice(0, 7),
-        "data-key": "cal-date-" + s, "aria-label": str, "aria-pressed": String(s === selected),
+        tabindex: s === selected ? 0 : -1, "data-key": "cal-date-" + s, "aria-label": str, "aria-pressed": String(s === selected),
         "aria-current": s === today() ? "date" : null, onclick: () => choose(s),
         onkeydown: e => {
-          const delta = { ArrowDown: 7, ArrowUp: -7, ArrowRight: 1, ArrowLeft: -1 }[e.key];
-          if (delta) {
-            e.preventDefault();
-            choose(iso(shift(d, delta)));
-            main.querySelector('.cal-cell[aria-pressed="true"]')?.focus();
-          }
+          if (e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
+          const delta = { ArrowDown: 7, ArrowUp: -7, ArrowRight: 1, ArrowLeft: -1,
+            Home: -weekday(d), End: 6 - weekday(d) }[e.key];
+          if (delta == null && e.key !== "PageUp" && e.key !== "PageDown") return;
+          e.preventDefault();
+          if (delta != null) choose(iso(shift(d, delta)));
+          else move(e.key === "PageUp" ? -1 : 1);
+          main.querySelector('.cal-cell[aria-pressed="true"]')?.focus();
         } },
         h("span", { class: "cal-date" }, String(d.getDate())),
         off.holiday && h("span", { class: "cal-holiday" }, off.holiday),
@@ -339,11 +342,13 @@ function edit(item = null, initialKind = "plan") {
     line(label("종류", kind), label("진행 상태", status)), line(label("시작일", start), label("종료일", end)),
     label("시작 시간 (선택)", time), label("메모", memo),
     h("p", { class: "help" }, "이 프로젝트의 로컬 달력에만 저장됩니다. 프로젝트 백업에 포함됩니다."), warning);
-  const dialog = openDialog({ title: item ? "일정 편집" : "일정 추가", body,
-    footer: [remove, btn("취소", () => dialog.close()), ok], onSubmit: () => submit(false), guard: () => !ok.disabled });
+  const snapshot = () => JSON.stringify([title, project, kind, status, start, end, time, memo].map(field => field.value));
+  const opened = snapshot();
+  const dialog = draftDialog({ title: item ? "일정 편집" : "일정 추가", body, action: remove, submit: ok,
+    save: () => submit(false), changed: () => opened !== snapshot() });
   async function submit(deleting) {
     if (ok.disabled) return;
-    ok.disabled = true;
+    ok.disabled = dialog.form.inert = true;
     if (remove) remove.disabled = true;
     const ref = item ? { id: item.id, rev: item.rev } : {};
     const data = deleting ? { ...ref, delete: true } : { ...ref, kind: kind.value, status: status.value,
@@ -364,7 +369,7 @@ function edit(item = null, initialKind = "plan") {
     } catch (e) {
       dialog.setError(e);
     } finally {
-      ok.disabled = false;
+      ok.disabled = dialog.form.inert = false;
       if (remove) remove.disabled = false;
     }
   }

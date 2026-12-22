@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from askdb import apps, backends, cli_claude, location, osdep
+from askdb.webrender import installed as installed_browsers
 
 FAKE = Path(__file__).parent / "fakes" / "fake_opencode.py"
 
@@ -308,7 +309,7 @@ def drivable_browser(monkeypatch):
         pytest.skip("Edge·Chrome·Chromium 이 없는 PC")
     problem = _drive_problem(browser)
     if problem and sys.platform == "linux" and not os.environ.get(webrender.ENV, "").strip():
-        for other in webrender.installed():
+        for other in installed_browsers():  # some tests replace the diagnosis inventory
             if other.path != browser.path and not _drive_problem(other):
                 # Keep both cached and fresh lookups on this binary for this test only.
                 monkeypatch.setattr(webrender, "_FOUND", [other])

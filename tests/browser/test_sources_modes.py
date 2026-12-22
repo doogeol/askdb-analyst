@@ -143,6 +143,10 @@ def test_source_modes_keep_counts_errors_and_actions(browser, sources_server, wi
         control("no-pull").check()
         control("full-build").check()
         control("sync-options").click()
+        control("sync-select").click()
+        sync_api.expect(page.get_by_text("원격 자료는 새로 받지 않고 저장된 사본을 읽습니다.")).to_be_visible()
+        sync_api.expect(page.get_by_text("전체 다시 만들기는 다음 전체 동기화에 적용됩니다.")).to_be_visible()
+        page.keyboard.press("Escape")
         assert_fits(page)
         control("src-simple").click()
         assert not control("sync-options").is_visible() and not control("live-check-catalog").is_visible()
@@ -152,5 +156,73 @@ def test_source_modes_keep_counts_errors_and_actions(browser, sources_server, wi
         control("sync-options").click()
         assert not control("no-pull").is_checked() and not control("full-build").is_checked()
         assert not blocked and not errors
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [1366, 375])
+def test_selected_sync_keeps_previous_source_time(browser, tmp_path, width):
+    """After reopening the app an unselected source must not get the new warehouse timestamp."""
+    from askdb import model, sources
+    from askdb.config import Project
+
+    root = tmp_path / "projects"
+    project = Project(root / "shop")
+    project.init()
+    for name in ("chosen", "other"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "memo.md").write_text("공지", encoding="utf-8")
+        sources.add(project, str(folder), name=name)
+    model.sync(project, pull=False)
+    (tmp_path / "other").rename(tmp_path / "offline")
+    model.sync(project, pull=False, only=["chosen"])
+    server, url = note_server.start(root, tmp_path / "config", tmp_path / "server.log")
+    page = browser.new_page(viewport={"width": width, "height": 780}, has_touch=width < 768, is_mobile=width < 768)
+    try:
+        page.goto(url.split("#")[0] + "#/shop/sources")
+        view = page.locator("#v-sources")
+        other = view.locator('[data-source="other"]')
+        view.locator('[data-key="src-detailed"]').click(timeout=8000)
+        sync_api.expect(other).to_contain_text("이번 동기화 제외")
+        assert not other.locator(".src-time").is_visible()
+        assert view.locator('[data-source="chosen"] .src-time').is_visible()
+        sync_api.expect(view.locator(".syncline")).to_contain_text("선택 동기화")
+        sync_api.expect(view.locator(".syncline")).to_contain_text("제외 1개")
+        assert_fits(page)
+    finally:
+        page.close()
+        server.terminate()
+        server.wait(10)
+
+
+def test_progress_shows_all_active_sources_and_only_selected_total(browser, sources_server):
+    """Reload during parallel reads when the earlier pull events have aged out of the history."""
+    from datetime import datetime
+
+    page = browser.new_page(viewport={"width": 1366, "height": 780})
+    phase = {"stage": "load", "source": "catalog", "done": 2, "total": 4, "parallel": ["reports", "catalog"]}
+    start = datetime.now().isoformat(timespec="seconds")
+
+    def running(route):
+        response = route.fetch()
+        data = response.json()
+        data["busy"] = "sync"
+        for source in data["sources"]:
+            source["pending"] = None  # pinned by this run
+        data["sync"].update(running=True, started_at=start, events=[phase], selected_sources=["reports", "catalog"])
+        route.fulfill(response=response, json=data)
+
+    page.route("**/api/projects/shop", running)
+    try:
+        page.goto(sources_server)
+        view = page.locator("#v-sources")
+        sync_api.expect(view.locator(".sync-running .title")).to_contain_text("자료 2개 동시")
+        sync_api.expect(view.locator('[data-source="회의자료"] .src-state')).to_contain_text("이번 동기화 제외")
+        assert view.locator(".src-state").get_by_text("받는 중").count() == 2
+        del phase["parallel"]  # same event source, but the other reader has finished
+        sync_api.expect(view.locator(".sync-running progress")).to_have_attribute("value", "62.5")
+        assert view.locator(".src-state").get_by_text("받는 중").count() == 1
+        assert_fits(page)
     finally:
         page.close()

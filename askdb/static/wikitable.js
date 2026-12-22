@@ -6,6 +6,8 @@ import { h, btn, openDialog } from "./ui.js";
 export const MAX_ROWS = 50, MAX_COLS = 12;
 const MAX_PASTE = 60000;       // characters read as a grid
 const MAX_PASTE_ROWS = 2000;
+const MAX_HTML = 2_000_000;  // same clipboard limit as wikimd.js, independent of a note's length
+const MAX_SHEET_CELLS = 20_000, MAX_SHEET_COLS = 1000;  // bound rendering and HTML colspan
 const MAX_CELL = 200;
 const ALIGNS = [["", "기본"], ["left", "왼쪽"], ["center", "가운데"], ["right", "오른쪽"]];
 
@@ -23,10 +25,11 @@ export function format(rows, align = []) {
 
 // What a spreadsheet puts on the clipboard: tab between cells, line break between rows, a cell with a tab, a line
 // break or a quote inside is wrapped in quotes with the quotes doubled. Null unless it is a grid: at least two
-// lines with the same number of cells, at least two cells in each.
-export function parseGrid(text) {
+// lines with the same number of cells, at least two cells in each. Only a confirmed HTML
+// table can request a single row or column, to check for a matching merged range.
+export function parseGrid(text, allowSingleAxis = false) {
   const value = String(text).replace(/\r\n?/g, "\n");
-  if (value.length > MAX_PASTE || !value.includes("\t") || !value.includes("\n")) return null;
+  if (value.length > MAX_PASTE || (!allowSingleAxis && (!value.includes("\t") || !value.includes("\n")))) return null;
   const rows = [];
   let row = [], cell = "", i = 0, quoted = false;
   const endCell = () => { row.push(cell); cell = ""; };
@@ -43,13 +46,105 @@ export function parseGrid(text) {
   }
   if (quoted) return null;
   if (cell !== "" || row.length) endRow();
-  if (rows.length < 2 || rows[0].length < 2 || rows.some((r) => r.length !== rows[0].length)) return null;
+  if (!rows.length || rows.length > MAX_PASTE_ROWS || rows.some((r) => r.length !== rows[0].length)) return null;
+  if (!allowSingleAxis && (rows.length < 2 || rows[0].length < 2)) return null;
   return rows;
 }
 
 // Spreadsheets (and tables of a web page) put a picture of the cells next to their text: the text wins. A copied
 // picture or a screenshot has no text, or HTML that is only an <img>, and stays a picture.
 export const isSheet = (text, html) => String(text).trim() !== "" && (!!parseGrid(text) || /<table[\s>]/i.test(html || ""));
+
+// Excel's plain text owns every value. Read only table geometry from the accompanying
+// clipboard string. Never load markup, URLs or styles. If either grid disagrees use TSV.
+export function sheetMerges(html, rows) {
+  const height = rows.length, width = rows[0]?.length;
+  if (!width || height * width > MAX_PASTE || !html || html.length > MAX_HTML ||
+      !/(?:row|col)span\s*=/i.test(html) || rows.some(row => row.length !== width)) return [];
+  const used = new Uint8Array(height * width), merges = [];
+  // Quoted attribute values may contain '>' or words like "colspan=2". Scan each once.
+  const tag = /<(\/?[a-z0-9:!-]+)\b((?:"[^"]*"|'[^']*'|[^"'<>])*)>/iy;
+  const attr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/gy;
+  let i = 0, row = -1, col = 0, inside = false, done = false;
+  while ((i = html.indexOf("<", i)) >= 0) {
+    if (html.startsWith("<!--", i)) {
+      i = html.indexOf("-->", i + 4);
+      if (i < 0) return [];
+      i += 3;
+      continue;
+    }
+    // Excel may append a zero-height row for legacy viewers outside a regular HTML comment.
+    if (html.startsWith("<![if", i)) {
+      if (!/^<!\[if\s+!?supportMisalignedColumns\]>/i.test(html.slice(i, i + 64))) return [];
+      const end = html.indexOf("<![endif]>", i + 5);
+      if (end < 0) return [];
+      i = end + 10;
+      continue;
+    }
+    tag.lastIndex = i;
+    const token = tag.exec(html);
+    if (!token) return [];
+    i = tag.lastIndex;
+    const name = token[1].toLowerCase();
+    if (/^(?:script|iframe|template)$/.test(name)) return [];
+    if (name === "table") {
+      if (inside || done) return [];
+      inside = true;
+    } else if (inside && name === "/table") {
+      inside = false;
+      done = true;
+    } else if (inside && name === "tr") {
+      if (++row >= height) return [];
+      col = 0;
+    } else if (inside && (name === "td" || name === "th")) {
+      if (row < 0) return [];
+      while (col < width && used[row * width + col]) col++;
+      const spans = {}, attrs = token[2].trimEnd();
+      attr.lastIndex = 0;
+      while (attr.lastIndex < attrs.length) {
+        const field = attr.exec(attrs);
+        if (!field) return [];
+        const key = field[1].toLowerCase();
+        if (key !== "colspan" && key !== "rowspan") continue;
+        const value = field[2] ?? field[3] ?? field[4];
+        if (spans[key] || !/^[1-9]\d{0,4}$/.test(value)) return [];
+        spans[key] = Number(value);
+      }
+      const { rowspan = 1, colspan = 1 } = spans;
+      if (row + rowspan > height || col + colspan > width) return [];
+      for (let r = row; r < row + rowspan; r++) {
+        for (let c = col; c < col + colspan; c++) {
+          if (used[r * width + c] || ((r !== row || c !== col) && rows[r][c] !== "")) return [];
+          used[r * width + c] = 1;
+        }
+      }
+      if (rowspan > 1 || colspan > 1) merges.push({ row, col, rowspan, colspan });
+      col += colspan;
+    }
+  }
+  return done && row + 1 === height && !used.includes(0) ? merges : [];
+}
+
+// A covered coordinate maps to null. Unmerged cells have no entry. Clip ranges for previews.
+export function sheetSpans(merges, height, width) {
+  const spans = new Map();
+  if (!Array.isArray(merges) || merges.length > MAX_PASTE || !Number.isSafeInteger(height)
+      || !Number.isSafeInteger(width) || height <= 0 || width <= 0 || height * width > MAX_PASTE) return spans;
+  for (const m of merges) {
+    if (!m || ![m.row, m.col, m.rowspan, m.colspan].every(Number.isSafeInteger)
+        || m.row < 0 || m.col < 0 || m.rowspan < 1 || m.colspan < 1) return new Map();
+    const rowspan = Math.min(m.rowspan, height - m.row), colspan = Math.min(m.colspan, width - m.col);
+    if (rowspan < 1 || colspan < 1 || rowspan * colspan === 1) continue;
+    for (let r = m.row; r < m.row + rowspan; r++) {
+      for (let c = m.col; c < m.col + colspan; c++) {
+        const key = `${r}:${c}`;
+        if (spans.has(key)) return new Map();
+        spans.set(key, r === m.row && c === m.col ? { rowspan, colspan } : null);
+      }
+    }
+  }
+  return spans;
+}
 
 export const toMarkdown = (rows) => format(rows.map((r) => r.map((c) => c.trim())), []);
 
@@ -366,4 +461,46 @@ export function openTableDialog({ rows: given, align: aligned, at: start = { r: 
   });
   paint(at);
   return dialog;
+}
+
+// Markdown pipe tables have no spans. A literal fence keeps these rows editable and inert in
+// both Markdown and MDX. The first line stores height x width and 1-based row:col:height:width.
+// Every data line starts with a bar, so even pasted backticks cannot close the fence.
+export function mergedSheet(rows, html) {
+  if (!rows.length || rows.length * rows[0].length > MAX_SHEET_CELLS || rows[0].length > MAX_SHEET_COLS) return null;
+  const merges = sheetMerges(html, rows);
+  if (!merges.length) return null;
+  const ranges = merges.map((m) => [m.row + 1, m.col + 1, m.rowspan, m.colspan].join(":"));
+  const escaped = rows.map((row) => row.map((value) => value.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll("\t", "\\t")));
+  return ["```askdb-sheet", rows.length + "x" + rows[0].length + " " + ranges.join(" "), format(escaped), "```"].join("\n");
+}
+
+// Recheck hand edits before allocating spans. Never hide a nonempty cell. Bad geometry shows
+// the whole unmerged grid; a broken table falls back to the original literal code block.
+export function readMergedSheet(code) {
+  if (code.length > 500_000) return null;
+  const [meta, ...lines] = code.split("\n");
+  if (lines.length < 2 || lines.length > MAX_PASTE_ROWS + 1 || !lines.every((line) => /^\s*\|.*\|\s*$/.test(line))) return null;
+  // Bound the number of split fields before allocating their individual offsets.
+  if ((code.match(/\|/g) || []).length > MAX_PASTE + MAX_SHEET_CELLS + MAX_PASTE_ROWS + MAX_SHEET_COLS + 1) return null;
+  const rows = lines.map((line) => spans(line).map(({ from, to }) =>
+    line.slice(from, to).replace(/\\([\\|nt])/g, (_, ch) => ch === "n" ? "\n" : ch === "t" ? "\t" : ch)));
+  const [rule] = rows.splice(1, 1);
+  const height = rows.length, width = rule.length;
+  if (!width || width > MAX_SHEET_COLS || height * width > MAX_SHEET_CELLS || !rule.every((text) => /^:?-+:?$/.test(text))
+      || rows.some((row) => row.length !== width)) return null;
+  const [shape, ...ranges] = meta.split(" ");
+  const plain = { rows, spans: new Map() };
+  if (shape !== height + "x" + width || !ranges.length || ranges.length > height * width / 2) return plain;
+  const merges = [];
+  for (const range of ranges) {
+    if (!/^[1-9]\d{0,4}(:[1-9]\d{0,4}){3}$/.test(range)) return plain;
+    const [r, c, rowspan, colspan] = range.split(":").map(Number);
+    const row = r - 1, col = c - 1;
+    if (row + rowspan > height || col + colspan > width || rowspan * colspan < 2) return plain;
+    merges.push({ row, col, rowspan, colspan });
+  }
+  const spansByCell = sheetSpans(merges, height, width);
+  if (rows.some((row, r) => row.some((text, c) => text && spansByCell.get(r + ":" + c) === null))) return plain;
+  return { rows, spans: spansByCell };
 }

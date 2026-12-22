@@ -369,7 +369,19 @@ def test_export_has_no_review_consent_or_secret_and_import_needs_consent_again()
     sid = ready(env=[{"name": "TOKEN"}], secrets={"TOKEN": value})
     exported = registry.export_view()
     text = json.dumps(exported, ensure_ascii=False)
-    assert value not in text and "review" not in text and "consent" not in text and "\"fp\"" not in text
+    # The command path can itself contain words like "review". Check structured fields
+    # at every nesting level, and the actual secret in every serialized value.
+    def keys(obj):
+        if isinstance(obj, dict):
+            yield from obj
+            for field in obj.values():
+                yield from keys(field)
+        elif isinstance(obj, list):
+            for field in obj:
+                yield from keys(field)
+
+    assert value not in text
+    assert not {"review", "consent", "fp"}.intersection(keys(exported))
     assert exported["servers"][0]["stdio"]["env"] == [{"name": "TOKEN", "source": "vault"}]
     registry.remove_server(sid)
     assert value not in vault.path().read_text(encoding="utf-8")  # removing a server drops its values

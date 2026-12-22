@@ -13,7 +13,7 @@ import * as vplan from "./visualplan.js";
 import * as perfline from "./perfline.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
-  when, floatingOpen, summary, openPopover, scopeList, koreanCount } from "./ui.js";
+  when, floatingOpen, summary, openPopover, scopeList, questionScopeList, koreanCount } from "./ui.js";
 import { renderInto, renderText } from "./markdown.js";
 import * as keywords from "./keywords.js";
 import { fitFrame, fitId, routeMessage } from "./appfit.js";
@@ -117,6 +117,7 @@ export const MODES = [
 export function create(app, host) {
 let root, head, thread, emptyBox, olderBox, items, newerBox, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
+let graph = null;  // a single answer graph belongs to this chat pane
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let formatButton, onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
 let kindButton, pickButton, plainLine, plainText, searchBox, wikiButton, wikiLine;  // 일반 대화: the mode chip, @자료, the notice and its switch
@@ -293,7 +294,13 @@ function init() {
   new ResizeObserver(grow).observe(input);
   document.addEventListener("visibilitychange", seen);
   // Back from another window of the computer: what came meanwhile is caught up with (a held thread only).
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !root.hidden) tail.grew(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pending?.listener?.abort();
+    else if (!root.hidden) {
+      tail.grew();
+      if (pending) watchAnswer(pending);
+    }
+  });
   document.addEventListener("keydown", escape);
   correct.init(app, { changed: markCorrected });
   addEventListener("beforeprint", () => openForPrint());
@@ -337,6 +344,7 @@ function reset() {
   clearThread();
   categories = [];
   sourceNames = [];
+  scopeFiling.clear();
   modelBar.reset();
   shownCid = null;
   input.value = "";
@@ -358,6 +366,7 @@ function reset() {
 
 // 고급 기능 표시 moved: the turns drawn so far are dropped and drawn again when the thread is next painted.
 function advanced() {
+  graph?.dispose();
   for (const element of shown.values()) element.remove();
   shown.clear();
   endPending();
@@ -537,6 +546,7 @@ function paintFollowups(chat) {
 }
 
 function clearThread() {
+  graph?.dispose();
   shown.clear();
   markers.clear();
   olderBox.hidden = newerBox.hidden = true;
@@ -652,6 +662,7 @@ async function loadCategories() {
     const data = await app.api(`${app.base(id)}/categories`);
     if (id !== app.state.id) return;
     categories = data.categories;
+    scopeFiling = new Map(Object.entries(data.sources));
     sourceNames = [...data.names, ...(data.wiki ? ["wiki"] : [])];
   } catch {
     return;  // the chip stays as it was; a lost connection has its own banner
@@ -675,9 +686,18 @@ function paintScope() {
   const { cid, deleted } = app.state;
   if (!cid || deleted) return false;
   const ids = scopeOf(cid);
-  const first = ids.length ? scopeName(ids[0]) : "";
-  const text = !ids.length ? "전체" : ids.length > 1 ? `${first} 외 ${ids.length - 1}` : first;
-  const label = ids.length ? `질문 범위: ${ids.map((id) => scopeName(id, true)).join(", ")}` : "질문 범위: 전체";
+  const describe = (id) => {
+    if (!id.startsWith("s:")) return `분류 · ${scopeName(id, true)}`;
+    if (id === "s:wiki") return "위키";
+    const name = id.slice(2);
+    const source = app.state.project?.sources.find((item) => item.name === name);
+    return `${scopeKinds[scopeKind(source)][0]} · ${upload.shownName(name)}`;
+  };
+  const text = !ids.length ? "전체" : ids.length > 1 ? `선택 ${num(ids.length)}개` : describe(ids[0]);
+  const label = ids.length ? `질문 범위: ${ids.map(describe).join(", ")}` : "질문 범위: 전체";
+  const short = ids.length ? `선택 ${num(ids.length)}` : "전체";
+  const chip = scopeButton.querySelector(".cb-text");
+  if (chip.dataset.short !== short) chip.dataset.short = short;
   const span = scopeButton.querySelector(".cb-val");
   if (span.textContent !== text) span.textContent = text;
   scopeButton.classList.toggle("narrowed", ids.length > 0);
@@ -1092,21 +1112,71 @@ function wikiScopeDialog() {
     } });
 }
 
+// Types come from the project inventory, filing and paths from the latest category listing.
+const scopeKinds = {
+  mail: ["메일", "mail"], folder: ["폴더", "folder"], files: ["파일", "doc"],
+  site: ["웹사이트", "globe"], github: ["GitHub", "git"], wiki: ["위키", "book"], other: ["기타 자료", "src"],
+};
+let scopeFiling = new Map();
+
+function scopeKind(source) {
+  if (source?.file || source?.type === "outlook-live") return "mail";
+  return Object.hasOwn(scopeKinds, source?.type) ? source.type : "other";
+}
+
+function questionGroups(ids) {
+  const files = new Map(app.state.project.sources.map((source) => [source.name, source]));
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const grouped = Object.fromEntries(Object.entries(scopeKinds).map(([key, [title, glyph]]) =>
+    [key, { title, glyph, items: [] }]));
+  for (const name of sourceNames) {
+    const source = files.get(name);
+    const kind = name === "wiki" ? "wiki" : scopeKind(source);
+    const category = byId.get(scopeFiling.get(name));
+    const mail = source?.mail_index?.indexed;
+    const status = source?.pending === "sync" ? "동기화 전" : mail != null && `메일 ${num(mail)}통`;
+    const origin = kind === "mail" ? (source.type === "outlook-live" ? "Outlook 앱" : "Outlook 파일") : "";
+    const detail = kind === "wiki" ? "위키 문서 전체"
+      : [origin, status, category?.path || "미분류"].filter(Boolean).join(" · ");
+    grouped[kind].items.push({ id: `s:${name}`, name: kind === "wiki" ? "위키" : upload.shownName(name), detail, terms: name });
+  }
+  const children = new Map();
+  for (const item of categories) {
+    const parent = item.parent ?? null;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(item);
+  }
+  const tree = (parent) => (children.get(parent) || []).flatMap((item) => [
+    { id: item.id, name: item.path, detail: `자료 ${num(item.count)}개` }, ...tree(item.id),
+  ]);
+  const groups = [{ title: "분류", glyph: "tag", category: true, items: tree(null) }, ...Object.values(grouped)];
+  // A lost listing should never silently expand a saved restriction into unrestricted search.
+  const known = new Set(groups.flatMap(({ items }) => items.map((item) => item.id)));
+  const missing = ids.filter((id) => !known.has(id));
+  if (missing.length) groups.unshift({ title: "확인 필요", glyph: "warn", items: missing.map((id) =>
+    ({ id, name: scopeName(id, true), detail: "현재 목록에 없음" })) });
+  return groups;
+}
+
 async function scopeDialog() {
   const { cid, id: project } = app.state;
   await loadCategories();
   if (app.state.cid !== cid || app.state.id !== project) return;
   const count = h("span", { class: "scope-count", role: "status" });
-  const paintCount = (ids) => { count.textContent = ids.length ? `선택 ${ids.length}개` : "선택 없음 (전체)"; };
-  const picker = scopeList(categories, sourceNames, scopeOf(cid), { onchange: paintCount });
-  paintCount(picker.ids());
+  const paintCount = (ids) => {
+    const wiki = sourceNames.includes("wiki") && ids.some((id) => !id.startsWith("s:"));
+    count.textContent = ids.length ? `선택 ${ids.length}개${wiki ? " · 위키 포함" : ""}` : "전체 자료";
+  };
+  const current = scopeOf(cid);
+  const picker = questionScopeList(questionGroups(current), current, paintCount);
   const ok = h("button", { type: "submit", class: "btn primary" }, "적용");
   const dialog = openDialog({
     title: "질문 범위",
     wide: true,
     cls: "scope-dlg",
     body: [...picker.nodes,
-    h("p", { class: "help" }, "고르면 모델의 조회와 문서 검색에는 고른 자료만 보입니다. 앞선 대화 내용은 그대로 전해집니다.")],
+      h("p", { class: "help" }, sourceNames.includes("wiki") ? "분류를 고르면 하위 자료와 위키도 검색합니다. " : "분류는 하위 자료까지 포함합니다. ",
+        "앞선 대화는 그대로 유지됩니다.")],
     footer: [count, btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => {
       const ids = picker.ids();
@@ -1251,6 +1321,7 @@ function paintEntries(chat) {
       shown.set(entry.id, fresh);
     } else wikinotes.update(old, entry);
   }
+  if (graph && !graph.trigger.isConnected) graph.dispose();
   const added = entries.filter((e) => !shown.has(e.id));
   if (!added.length) { paintSwitches(chat); markCorrected(); return; }
   const first = !shown.size;
@@ -1836,11 +1907,39 @@ function effortFact(entry) {
 // The mode an answer ran in, when it was not 보통 (older entries say fast and detailed).
 const TAGS = { light: "가벼운", deep: "깊은", fast: "가벼운", detailed: "깊은" };
 
+function answerDuration(value) {
+  if (value < 0.01) return "0.01초 미만";
+  return value < 60 ? `${num(value, value < 1 ? 2 : 1)}초` : seconds(value);
+}
+
+// The stored wall clock includes the queue. The earlier execution-only seconds remain a fallback for old chats.
+function answerTime(entry, panel) {
+  if (entry.error === STOPPED) return "중지됨";
+  const split = entry.timing?.time_split;
+  const total = split?.total;
+  const fallback = Number.isFinite(entry.seconds) && entry.seconds > 0 && `실행 ${answerDuration(entry.seconds)}`;
+  if (!Number.isFinite(total) || total < 0) return fallback;
+  if (entry.error) return `오류까지 ${answerDuration(total)}`;
+  const label = `답변 ${answerDuration(total)}`;
+  const button = h("button", { type: "button", class: "fact-elapsed", "aria-controls": panel.id,
+    "aria-expanded": "false", "aria-label": `${label} · 시간 내역`,
+    onclick: () => {
+      if (!panel.childElementCount) {
+        const first = entry.timing.first_text;
+        fill(panel, h("p", { class: "small" }, `질문 접수부터 답변 완료까지 ${answerDuration(total)}`,
+          Number.isFinite(first) && first >= 0 && first <= total && ` · 첫 본문 수신 ${answerDuration(first)}`),
+          basisView.timeSplit(split));
+      }
+      panel.hidden = !panel.hidden;
+      button.setAttribute("aria-expanded", String(!panel.hidden));
+    } }, label, icon("chev-down", "s14"));
+  return button;
+}
+
 // The footer facts of a turn (13 --ink3, tabular): what it cost and what answered. Model and effort are on every
 // answer, and stand out (700) when they are not those of the turn before.
-function turnFacts(entry, before) {
+function turnFacts(entry, before, elapsed) {
   const queries = entry.queries || [];
-  const stopped = entry.error === STOPPED;
   const changed = !!before?.model && !!entry.model && (before.model !== entry.model || before.effort !== entry.effort);
   // Each fact is one unbroken piece (the stylesheet puts the dot after it): the line may wrap between facts, never inside one.
   const said = connections.answeredBy(entry);  // 답한 연결: <label> · <model>; an old entry has none
@@ -1860,7 +1959,7 @@ function turnFacts(entry, before) {
   const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
     : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
   [!(entry.mode === "plain" && !entry.lookup) && `쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
-    [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))],
+    [answerTime(entry, elapsed)],
     [connections.switchedFrom(entry)],
     [entry.continued > 0 && `답이 길어 ${num(entry.continued)}번 이어서 썼습니다`],
     [entry.length_cut > 0 && `설정한 길이 제한 ${num(entry.length_cut)}자 적용`], who];
@@ -2070,6 +2169,83 @@ function editAnswer(cid, entry, url) {
   checkRefs();
 }
 
+// The graph is outside the scrollable thread. Keeping its DOM alive preserves the viewport,
+// active filters and focused node when moving between a long answer and its references.
+function showAnswerGraph(trigger, entry, answer, openSource) {
+  if (graph?.trigger === trigger) { graph.expand(); return; }
+  graph?.dispose();
+  const id = `answer-graph-${++serial}`;
+  const close = btn(null, () => dispose(true), { kind: "quiet small iconbtn", glyph: "x",
+    attrs: { "aria-label": "그래프 닫기", "data-tip": "그래프 닫기", "data-key": "graph-close" } });
+  const minimize = btn("접기", fold, { kind: "quiet small", attrs: { "data-key": "graph-minimize" } });
+  const panel = h("aside", { class: "answer-graph", id, "aria-label": "답변 관계 그래프" });
+  const back = btn("그래프로 돌아가기", expand, { kind: "small graph-return", glyph: "diagram",
+    attrs: { "data-key": "graph-return", "aria-controls": id, hidden: true } });
+  const resize = () => {
+    const narrow = root.clientWidth < 880;
+    root.classList.toggle("graph-narrow", narrow);
+    thread.inert = narrow && !panel.hidden;
+  };
+  const observer = new ResizeObserver(resize);
+  let marked = null;
+  function dispose(restore = false) {
+    observer.disconnect();
+    marked?.classList.remove("graph-target");
+    panel.remove();
+    back.remove();
+    root.classList.remove("graph-host", "graph-narrow");
+    thread.inert = false;
+    trigger.removeAttribute("aria-controls");
+    trigger.setAttribute("aria-expanded", "false");
+    graph = null;
+    if (restore && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
+  function fold() {
+    panel.hidden = true;
+    back.hidden = false;
+    thread.inert = false;
+    trigger.setAttribute("aria-expanded", "false");
+    back.focus({ preventScroll: true });
+  }
+  function expand() {
+    panel.hidden = false;
+    resize();
+    back.hidden = true;
+    trigger.setAttribute("aria-expanded", "true");
+    (panel.querySelector('.wg-stage [aria-pressed="true"]') || minimize).focus({ preventScroll: true });
+  }
+  function follow(node) {
+    if (graph?.trigger !== trigger) return;
+    tail.release();
+    if (root.classList.contains("graph-narrow")) fold();
+    marked?.classList.remove("graph-target");
+    marked = null;
+    if (node.source) { openSource(node); return; }
+    if (node.kind !== "answer") {
+      const needle = (node.kind === "owner" ? "@" : node.kind === "issue" ? "#" : "") + node.title;
+      const exact = node.kind === "concept" && [...answer.querySelectorAll(".md strong")].find((el) => el.textContent === needle);
+      marked = exact || [...answer.querySelectorAll(".md :is(p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote)")]
+        .find((el) => el.textContent.includes(needle));
+      marked?.classList.add("graph-target");
+    }
+    (marked || answer).scrollIntoView({ block: marked ? "center" : "start" });
+  }
+  graph = { trigger, dispose, expand, escape: () => panel.hidden ? dispose(true) : fold() };
+  trigger.setAttribute("aria-controls", id);
+  openGraph(app, { entry, open: follow, mount: ({ controls, note, save }) => {
+    panel.append(h("div", { class: "graph-heading" }, icon("diagram"),
+      h("div", null, h("h2", null, "답변 관계 그래프"), note), minimize, close),
+      h("div", { class: "graph-content" }, ...controls),
+      h("div", { class: "graph-actions" }, btn("답변으로", () => follow({ kind: "answer" }),
+        { kind: "small quiet", attrs: { "data-key": "graph-answer" } }), save));
+  } });
+  root.classList.add("graph-host");
+  root.append(panel, back);
+  resize();
+  observer.observe(root);
+  expand();
+}
+
 function entryNode(cid, entry, turn, before) {
   if (entry.kind === "summary") return summaryEntry(entry);
   const result = entry.result;
@@ -2156,17 +2332,20 @@ function entryNode(cid, entry, turn, before) {
     how.parentElement.querySelector(`[aria-controls="${how.id}"]`)?.setAttribute("aria-expanded", "true");
   });
 
-  const foot = h("footer", { class: "evidence" }, h("div", { class: "evidence-row" }, h("p", { class: "facts" }, turnFacts(entry, before)),
+  const elapsed = h("div", { class: "answer-elapsed", id: `elapsed-${++serial}`, hidden: true });
+  const foot = h("footer", { class: "evidence" }, h("div", { class: "evidence-row" }, h("p", { class: "facts" }, turnFacts(entry, before, elapsed)),
     h("div", { class: "evidence-acts" },
       explain && panelButton("근거", "doc", how, buildHow, `${entry.id}-how`),
       !entry.error && (entry.text || entry.sources?.length > 0 || entry.evidence?.length > 0) &&
-        btn(h("span", { class: "btn-lbl" }, "그래프 보기"), () => openGraph(app, { entry, open: (node) => {
+        btn(h("span", { class: "btn-lbl" }, "그래프 보기"), (event) => showAnswerGraph(event.currentTarget, entry, answer, (node) => {
           const ref = node.source;
           if (ref?.source === "wiki" && ref.path) app.go("wiki", app.state.id, { rest: ref.path.split("/") });
-          else if (ref && app.FEATURES.panel && ref.kind !== "sql") citeView.openSource(entry, ref, answer);
-          else if (ref && explain) how.dispatchEvent(new Event("basis-open"));
-          else answer.scrollIntoView({ block: "center" });
-        } }), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": `${entry.id}-graph`, "aria-label": "그래프 보기", "data-tip": "그래프 보기" } }),
+          else if (ref && app.FEATURES.panel && !["sql", "mail"].includes(ref.kind)) citeView.openSource(entry, ref, answer);
+          else if (ref && explain) {
+            how.dispatchEvent(new Event("basis-open"));
+            how.scrollIntoView({ block: "start" });
+          }
+        }), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": `${entry.id}-graph`, "aria-expanded": "false", "aria-label": "그래프 보기", "data-tip": "그래프 보기" } }),
       (entry.text || result) && panelButton("슬라이드로", "slides", deck, () => fill(deck, deckViewer({
         app, source: app.sqlFree(`${entryUrl}/deck?block=auto`), file: app.sqlFree(`${entryUrl}/deck.pptx?block=auto`),
       })), `${entry.id}-slides`),
@@ -2181,7 +2360,7 @@ function entryNode(cid, entry, turn, before) {
       pins.foot(),
       !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
-      turnMenuButton(cid, entry, turn))));
+      turnMenuButton(cid, entry, turn))), elapsed);
   return deep.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
       attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
@@ -2355,7 +2534,42 @@ function estimateText(estimate) {
   return `보통 ${seconds(Math.round(estimate.median))}, 대부분 ${seconds(Math.round(estimate.p80))} 안 (최근 ${num(estimate.n)}건)`;
 }
 
+// The ordinary status refresh still drives progress. A small, bounded wait wakes the visible chat
+// immediately when the draft arrives or the answer is saved, without repeatedly loading its history.
+async function watchAnswer(view) {
+  // Keep listening state inside each pane and leave browser connections free for user actions.
+  if (view.listener || view.unavailable || made.filter((pane) => pane.listening()).length >= 2) return;
+  const { id, item } = view;
+  const turn = app.state.turn;
+  const active = () => pending === view && app.state.turn === turn && app.state.cid === item.chat &&
+    app.state.view === "ask" && !app.state.ended && !document.hidden && !root.hidden;
+  if (!active()) return;
+  const hasDraft = !!item.draft;
+  const controller = new AbortController();
+  view.listener = controller;
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  const started = performance.now();
+  let renew = false;
+  try {
+    const path = `${url(item.chat)}/answer-update?id=${encodeURIComponent(id)}&draft=${hasDraft ? 1 : 0}`;
+    const result = await app.api(path, "GET", undefined, { signal: controller.signal });
+    if (!active() || controller.signal.aborted) return;
+    if (result.busy) view.unavailable = true;
+    renew = !result.busy && result.changed === false && performance.now() - started >= 1000;
+    if (result.changed) await app.loadChats();
+  } catch {
+    // Reloads, an older server and connection errors all retain the normal refresh path.
+    if (!controller.signal.aborted) view.unavailable = true;
+  } finally {
+    clearTimeout(timeout);
+    view.listener = null;
+    // At most one follow-up per transition. A stale reply must never start a tight retry loop.
+    if (active() && (renew || !!view.item.draft !== hasDraft)) watchAnswer(view);
+  }
+}
+
 function endPending() {
+  pending?.listener?.abort();
   clearInterval(ticking);
   ticking = pending = null;
   if (pendingBox) fill(pendingBox);
@@ -2446,6 +2660,7 @@ function paintPending() {
     ticking = setInterval(tickPending, 1000);
   }
   pending.item = item;
+  watchAnswer(pending);
   if (!pending.queued && pending.crew) {
     const retrying = typeof item.retry?.text === "string" ? item.retry.text : "";  // 재시도 3/20 (Request timed out)
     const text = retrying || (typeof item.crew?.line === "string" ? item.crew.line : "");
@@ -2520,9 +2735,10 @@ function tickPending() {
   if (pending.conn.textContent !== where) pending.conn.textContent = where;
   pending.conn.hidden = !where;
   const split = item.time_split;
-  if (pending.lastSplit !== split) {
+  const splitKey = JSON.stringify(split);  // refetching identical values should leave the live graph in place
+  if (pending.lastSplit !== splitKey) {
     const chart = basisView.timeSplit(split);
-    pending.lastSplit = split;
+    pending.lastSplit = splitKey;
     pending.breakdown.hidden = !chart;
     fill(pending.breakdown, chart);
   }
@@ -3620,7 +3836,7 @@ async function submit(given, once = null) {
   if (delegated) body.autopilot = true;  // 알아서 다하기: this question, or the whole conversation
   if (once) Object.assign(body, once);  // 이 질문만 다른 연결로: {connection, model}, for this one question
   Object.assign(body, extButton.body(from));  // ext_tools, skills picked for this chat (extensions.js)
-  let cid = from, failed = null;
+  let cid = from, failed = null, accepted = null;
   working.add(from);
   composerError = null;
   paintSend();
@@ -3668,6 +3884,7 @@ async function submit(given, once = null) {
     }
     const consume = await formats.apply(app, project, from, cid, body);
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
+    accepted = made.id;
     consume();
     if (body.mode && tab.mode === body.mode) delete tab.mode;  // the conversation holds it from now on
     delete tab.autoOnce;  // 이번 질문만: used up
@@ -3701,7 +3918,10 @@ async function submit(given, once = null) {
   } else {
     app.fail(failed);
   }
-  if (state.cid === cid && isReal(cid)) await app.loadChat().catch(app.fail);
+  // mutateChats already reconciled this slot in most cases. Do not fetch and measure a long chat twice.
+  if (state.cid === cid && isReal(cid) && (!accepted || state.chat?.running?.id !== accepted)) {
+    await app.loadChat().catch(app.fail);
+  }
   if (state.view === "ask") paint();
   app.schedule();
 }
@@ -3715,6 +3935,11 @@ function escape(e) {
   if (app.state.ended || app.state.view !== "ask" || root.hidden) return;
   if (document.querySelector("dialog[open]") || !document.getElementById("menu").hidden || models.isOpen() || floatingOpen()
     || document.querySelector(".tb-dragged")) return;
+  if (graph && (root.contains(e.target) || e.target === document.body)) {
+    e.preventDefault();
+    graph.escape();
+    return;
+  }
   const target = e.target;
   const field = target instanceof Element && target.closest("input, textarea, select, [contenteditable]");
   if (field && (field !== input || input.selectionStart !== input.selectionEnd)) return;
@@ -3788,7 +4013,7 @@ async function stop(button) {
 
 init();
 const instance = { paint, enter, leave, entryView, prefill, reset, advanced, renameDialog, runFrame, webProgress, aiFix, stopChat, stopAll, root,
-  front: () => app.front?.() !== false };
+  front: () => app.front?.() !== false, listening: () => !!pending?.listener };
 made.push(instance);
 return instance;
 }

@@ -86,6 +86,43 @@ jobs:
           tests/test_relpics.py::test_choose_several_answer_pictures_once
           tests/test_relpics.py::test_batch_exclusion_rolls_back_every_selection_on_db_failure
           tests/test_relpics.py::test_asset_visibility_export_resync_and_undo
+  quality:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --only-binary libpff-python -e ".[dev,mail]"
+      - name: Check chat delivery, Claude effort, sync, spreadsheets and browser compatibility
+        run: >-
+          python -m pytest -q -rfEsxX --tb=short
+          tests/test_chat_delivery.py tests/test_claude_effort.py tests/test_claude_organize.py
+          tests/test_sync_quality.py tests/test_merged_cells_sticky.py
+          tests/test_layoutqa_browser.py tests/test_webrender_pool.py
+          tests/test_static_dock_instances.py tests/test_static.py
+      - name: Install the test browser
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install playwright
+          python -m playwright install --only-shell chromium
+      # The note_server fixtures launch a local POSIX script in place of the model.
+      - name: Test the responsive interface with a local model fixture
+        if: runner.os == 'Linux'
+        run: >-
+          python -m pytest -q -rfEs -m browser --tb=short
+          tests/browser/test_chat_delivery_browser.py tests/browser/test_chat_graph.py
+          tests/browser/test_claude_effort_browser.py tests/browser/test_scope_quality.py
+          tests/browser/test_merged_cells_wiki.py tests/browser/test_merged_cells_sticky_browser.py
+          tests/browser/test_workspace_quality.py tests/browser/test_sources_modes.py
+          tests/browser/test_settings_quality.py tests/browser/test_settings_privacy.py
   release:
     needs: [build, outlook]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

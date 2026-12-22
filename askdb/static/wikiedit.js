@@ -868,8 +868,9 @@ export function createEditor(opts) {
     const files = [...(data.files || [])];
     const text = data.getData("text/plain") || "";
     if (plainAsked) { plainAsked = false; return; }   // Ctrl/Cmd+Shift+V: the browser's own plain paste
-    const grid = tables.parseGrid(text);
+    const regular = tables.parseGrid(text);
     const sheet = tables.isSheet(text, data.getData("text/html"));
+    const grid = regular || (sheet && tables.parseGrid(text, true));
     const [ss, se] = here(), picked = box.value.slice(ss, se), url = text.trim();
     if (picked && !/[[\]\n]/.test(picked) && !/^https?:/i.test(picked) && /^https?:\/\/[^\s<>]+$/i.test(url) && !fenced()) {
       e.preventDefault();   // an address over words: the words become the link
@@ -878,10 +879,11 @@ export function createEditor(opts) {
       return;
     }
     // a web page's or a word processor's headings, lists, links and tables, as markdown
-    const rich = scope() !== "cell" && !fenced() && htmlToMarkdown(data.getData("text/html"), text);
+    const rich = scope() !== "cell" && !fenced() &&
+      ((grid && tables.mergedSheet(grid, data.getData("text/html"))) || htmlToMarkdown(data.getData("text/html"), text));
     if (rich && rich !== text.trim()) { e.preventDefault(); pasteRich(text.replace(/\r\n?/g, "\n"), rich); return; }
     if (files.length && !sheet) { e.preventDefault(); takeFiles(files, false); return; }
-    if (sheet && (!grid || scope() === "cell")) {   // one cell, row or column; or any of it into a table cell
+    if (sheet && (!regular || scope() === "cell")) {   // one cell, row or column; or any of it into a table cell
       e.preventDefault();
       const cell = scope() === "cell";
       let ins = text.replace(/\r\n?/g, "\n").replace(/\n$/, "");   // a copied cell ends with a break
@@ -891,13 +893,13 @@ export function createEditor(opts) {
       return;
     }
     if (scope() === "cell") return;   // a cell holds no table: the browser's own plain-text paste
-    if (!grid) return;   // anything else is the browser's own plain-text paste
+    if (!regular) return;   // anything else is the browser's own plain-text paste
     e.preventDefault();
     const plain = text.replace(/\r\n?/g, "\n");
     const v = box.value, [s, end] = here();
     // two records: the text as it came, then the table in its place, so that undo gives the text back
     core.apply({ at: s, del: v.slice(s, end), ins: plain, before: [s, end], after: [s + plain.length, s + plain.length] });
-    const md = `${s > 0 && v[s - 1] !== "\n" ? "\n" : ""}${tables.toMarkdown(grid)}${end < v.length && v[end] !== "\n" ? "\n" : ""}`;
+    const md = `${s > 0 && v[s - 1] !== "\n" ? "\n" : ""}${tables.toMarkdown(regular)}${end < v.length && v[end] !== "\n" ? "\n" : ""}`;
     core.apply({ at: s, del: plain, ins: md, before: [s + plain.length, s + plain.length], after: [s + md.length, s + md.length] });
   }
 

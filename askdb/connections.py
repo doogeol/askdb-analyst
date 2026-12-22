@@ -148,6 +148,8 @@ def check_pick(name: str, value, strict: bool = True) -> dict | None:
     model, effort = back.check_model(value.get("model"), value["connection"]), value.get("effort") or None
     if effort is not None and not (isinstance(effort, str) and back.EFFORT_ID.fullmatch(effort)):
         raise ValueError(f"features.{name}: 추론 강도가 잘못됐습니다.")
+    if value["connection"] in apps.ADAPTERS and hasattr(apps.ADAPTERS[value["connection"]], "aliases"):
+        apps.check_effort(apps.ADAPTERS[value["connection"]], effort)
     return {"connection": value["connection"], "model": model, "effort": effort}
 
 
@@ -356,12 +358,11 @@ def choice_for(settings: dict, id: str, model=None, effort=None, source: str = "
     """The Choice of connection `id`: its own default model, replaced by `model`/`effort` where the connection takes them."""
     back = _b()
     base = back.choose({**settings, "backend": id})
-    if id in apps.ADAPTERS and model and hasattr(apps.ADAPTERS[id], "aliases"):  # a model of the list or typed in (0.8.10.5)
-        try:  # the same spelling check as everywhere else: the model goes into the program's arguments
-            model = back.check_model(model, id)
-        except ValueError:
+    if id in apps.ADAPTERS and (model or effort):
+        try:
+            return back.app_pick(dataclasses.replace(base, source=source), model, effort)
+        except ValueError:  # an obsolete stored model or level must not become a command argument
             return dataclasses.replace(base, source=source)
-        return dataclasses.replace(base, model=model, source=source)
     if id in apps.ADAPTERS or id == "claude_api" or not (model or effort):
         return dataclasses.replace(base, source=source)
     return back.Choice(id, model or base.model, source, effort or None)

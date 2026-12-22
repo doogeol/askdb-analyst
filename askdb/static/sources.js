@@ -57,7 +57,8 @@ const detailOverrides = new Set();
 let kindFilter = "", skipSearch = "";
 let head = null, headFor = "", seg = null;
 let autoBox, autoNotesBox, auto = null, autoError = null, autoDraft = null, autoAll = false, autoPainted = "", shownAuto = false;
-let autoOpen = false, line, lineFor = "", reading = "";  // reading: the source the running sync is on
+let autoOpen = false, line, lineFor = "";
+const reading = new Set();  // sources the running sync is currently reading
 let cats = null, catsError = null, catsLoading = null;
 let selected = "all", query = "", focused = null;  // "all", "none" (미분류) or a category id
 let fold = null;  // treefold.js: the categories closed in the tree
@@ -150,7 +151,7 @@ export function reset() {
   noPull = fullBuild = logsOpen = skippedOpen = false;
   kindFilter = skipSearch = "";
   lastPull = runningCard = null;
-  reading = "";
+  reading.clear();
   cats = catsError = catsLoading = null;
   filter = query = "";
   selected = "all";
@@ -278,8 +279,10 @@ export function syncInfo() {
   const now = events.filter((e) => e.stage !== "log").pop();
   lastPull = last("pull") || lastPull;
   // The server keeps the last events only: after a reload the position comes from the source name.
-  const n = lastPull?.n || project.sources.length || 1;
-  const at = project.sources.findIndex((s) => s.name === now?.source) + 1;
+  const selected = project.sync.selected_sources;
+  const scope = selected ? project.sources.filter((s) => selected.includes(s.name)) : project.sources;
+  const n = lastPull?.n || scope.length || 1;
+  const at = scope.findIndex((s) => s.name === now?.source) + 1;
   const i = lastPull && (!now?.source || lastPull.source === now.source) ? lastPull.i : at || 1;
   const part = now?.total !== undefined ? now.done / Math.max(1, now.total) : 0;
   const quick = !!project.sync.quick;
@@ -351,7 +354,7 @@ export function progress() {
   }
   if (runningCard) loadAuto();  // a sync just ended: the history and the next time have moved
   runningCard = lastPull = null;
-  reading = "";
+  reading.clear();
   if (asking) {  // pressed, and the server has not answered yet
     fill(card, h("div", { class: "card sync pad sync-running", "data-key": "sync-asking" },
       h("div", { class: "head" }, h("span", { class: "spin", "aria-hidden": "true" }),
@@ -394,11 +397,12 @@ async function stop() {
 
 function updateRunning() {
   const info = syncInfo();
-  // The row of the source being read says 받는 중: repainted when the sync moves to another one.
-  const events = app.state.project.sync.events.filter((e) => e.stage !== "log");
-  const on = ["pull", "crawl", "load"].includes(events.at(-1)?.stage) ? events.at(-1).source : "";
-  if (on !== reading) {
-    reading = on;
+  // A second reader can join or finish while the event's source stays the same.
+  const now = app.state.project.sync.events.filter((e) => e.stage !== "log").pop();
+  const active = ["pull", "crawl", "load"].includes(now?.stage) ? now.parallel || [now.source] : [];
+  if (active.length !== reading.size || active.some((name) => !reading.has(name))) {
+    reading.clear();
+    for (const name of active) reading.add(name);
     paintList();
   }
   const ui = runningCard;
@@ -449,6 +453,10 @@ function paintLine() {
     state = statusLine("warn", "warn", "검색할 자료가 없습니다.", "폴더에 파일을 추가하거나 가져오지 못한 항목을 확인하세요.");
   } else if (warehouse.stale) {
     state = statusLine("warn", "warn", "바뀐 내용이 있습니다.", "동기화하면 반영됩니다.");
+  } else if (warehouse.retained_sources?.length) {
+    const excluded = warehouse.retained_sources.length;
+    state = statusLine("tick", "good", `${when(warehouse.synced_at)} 선택 동기화`,
+      `반영 ${num(sources.length - excluded)}개 · 제외 ${num(excluded)}개 · 제외한 자료는 다시 읽지 않았습니다.`);
   } else {
     const counts = meta.counts;
     state = statusLine("tick", "good", `${when(warehouse.synced_at)}에 동기화했습니다.`, counts
@@ -568,7 +576,9 @@ function chooseSyncSources() {
   const update = () => { go.disabled = !rows.some(({ box }) => box.checked); };
   for (const { box } of rows) box.addEventListener("change", update);
   const dialog = openDialog({ title: "동기화할 자료 선택",
-    body: [h("p", { class: "help" }, "선택한 자료만 원본에서 읽습니다. 나머지는 마지막으로 동기화한 데이터를 사용합니다."),
+    body: [h("p", { class: "help" }, "선택한 자료만 동기화합니다. 나머지는 마지막 동기화 결과를 유지합니다."),
+      noPull && h("p", { class: "help" }, "원격 자료는 새로 받지 않고 저장된 사본을 읽습니다."),
+      fullBuild && h("p", { class: "help" }, "전체 다시 만들기는 다음 전체 동기화에 적용됩니다."),
       ...rows.map(({ source, box }) => h("label", { class: "check" }, box, labelOf(source)))],
     footer: [btn("취소", () => dialog.close()), go] });
 }
@@ -1372,8 +1382,13 @@ const tablesOf = (source) => app.state.meta.tables.filter((t) => t.source === so
 const skippedOf = (source) => (app.state.review?.skipped.rows || []).filter((r) => r.source === source.name).length;
 const CHIP_SPIN = () => h("span", { class: "spin", "aria-hidden": "true" });
 
-// How the source stands: a glyph and a word (colour only helps). The server gives the state of the whole
-// sync, not of each source: a failure and a change are told for all of them, 받는 중 for the one being read.
+// A retained snapshot is still searchable but the new sync timestamp does not apply to it.
+function excludedFromSync(source) {
+  const { sync, warehouse } = app.state.project;
+  if (syncing()) return sync.selected_sources && !sync.selected_sources.includes(source.name);
+  return warehouse.retained_sources?.includes(source.name);
+}
+
 function stateChip(source) {
   const { project } = app.state;
   // Waiting for the sync that runs (added after it began) or for it to end (removal asked meanwhile).
@@ -1385,13 +1400,10 @@ function stateChip(source) {
   }
   const { warehouse, sync } = project;
   const remote = source.type === "github" || source.type === "site";
-  const now = syncing() ? sync.events.filter((e) => e.stage !== "log").pop() : null;
-  if (now?.source === source.name && ["pull", "crawl", "load"].includes(now.stage)) {
+  if (syncing() && reading.has(source.name)) {
     return h("span", { class: "chip info", role: "status" }, CHIP_SPIN(), "받는 중");
   }
-  const excluded = sync.selected_sources ? !sync.selected_sources.includes(source.name)
-    : warehouse.retained_sources?.includes(source.name);
-  if (excluded) {
+  if (excludedFromSync(source)) {
     return h("span", { class: "chip" }, "이번 동기화 제외");
   }
   if (["locked", "denied", "refused", "failed"].includes(source.mailbox?.state)) {
@@ -1517,7 +1529,8 @@ function sourceCard(source) {
     folderLost(source) && callout("warn", h("p", null, "폴더가 없습니다."), {
       action: btn("자료 폴더 다시 연결", reconnect, { kind: "small", attrs: { "data-key": `src-reconnect-${source.name}` } }) })),
   h("div", { class: "src-right" }, h("span", { class: "src-counts num" }, counts),
-    expanded && warehouse.exists && h("span", { class: "src-time num" }, when(warehouse.synced_at))),
+    expanded && warehouse.exists && !excludedFromSync(source) &&
+      h("span", { class: "src-time num" }, when(warehouse.synced_at))),
   h("div", { class: "src-state" }, stateChip(source)),
   h("div", { class: "src-tools" }, toggle, menu),
   bundle && bundleBody(source, listing, count("pending"), expanded),

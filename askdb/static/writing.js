@@ -1,5 +1,6 @@
 // Each selection is scoped to this project. One-off choices stay in memory until their question is accepted.
-import { h, btn, busy, openDialog, toast, downloadFrom } from "./ui.js";
+import { h, fill, btn, busy, toast, downloadFrom } from "./ui.js";
+import { draftDialog } from "./draftdialog.js";
 
 const pending = new Map();
 const targets = new WeakMap();
@@ -77,8 +78,9 @@ export async function open(app, { chat, path, manage = false }, node) {
   const scope = h("select", { name: "scope" }, !manage && chat && option("once", "이번 질문만"),
     !manage && chat && option("chat", "이 대화 기본값"), path && option("page", "이 노트 기본값"),
     path?.includes("/") && option("folder", "이 폴더 기본값"), option("project", "프로젝트 기본값"));
-  if (chat && !pending.has(key) && !manage) scope.value = "chat";
-  const preview = h("p", { class: "help", "aria-live": "polite" });
+  if (chat && !manage) scope.value = pending.get(key)?.save === false ? "once" : "chat";
+  const preview = h("section", { class: "help writing-preview", "aria-label": "문서 구성 미리보기",
+    "aria-live": "polite", "aria-atomic": "true" });
   const controls = Object.fromEntries(Object.entries(data.options).map(([k, values]) =>
     [k, h("select", { name: k }, values.map((v) => option(v, k === "export" ? "." + v : v)))]));
   const name = h("input", { type: "text", maxlength: "60", name: "name" });
@@ -90,43 +92,82 @@ export async function open(app, { chat, path, manage = false }, node) {
     sections: sections.value.split("\n").map((line) => line.trim()).filter(Boolean),
     visual: controls.visual.value, export: controls.export.value });
   const editor = h("details", { open: manage }, h("summary", null, "양식 복사·편집 및 가져오기"));
+  const ok = h("button", { type: "submit", class: "btn primary", "data-key": "writing-apply" }, "적용");
+  const file = h("input", { type: "file", accept: ".json", "aria-label": "양식 JSON 가져오기" });
+  const resetDraft = btn("편집 취소", () => show(selected()), { kind: "quiet small" });
+  const defaults = btn("기본값 복원", () => lock(defaults, () => set(null)));
+  const notice = h("div", { class: "row writing-changed" },
+    h("span", null, "편집한 내용은 새 양식으로 저장됩니다."), resetDraft);
+  function changed(draft = template()) {
+    const base = selected();
+    return draft.name !== base.name || draft.visual !== base.visual || draft.export !== base.export
+      || draft.numbered !== base.numbered || JSON.stringify(draft.sections) !== JSON.stringify(base.sections);
+  }
+  function draw() {
+    const draft = template(), dirty = changed(draft);
+    const outline = draft.sections.length
+      ? h(draft.numbered ? "ol" : "ul", null, draft.sections.map(word => h("li", null, word)))
+      : h("p", null, draft.id === "general" && !dirty ? "기본 자유 형식" : "절 제목을 한 줄에 하나씩 작성하세요.");
+    fill(preview, h("div", { class: "writing-heading" },
+      h("strong", null, draft.name || "이름 없는 양식"), h("span", null, "." + draft.export)), outline,
+      h("p", null, draft.sections.length + "개 절 · " + draft.visual),
+      !dirty && draft.hint && h("p", null, draft.hint));
+    notice.hidden = !dirty;
+    choose.disabled = file.disabled = defaults.disabled = dirty;
+    ok.textContent = dirty ? "저장 후 적용" : "적용";
+  }
   const show = (item) => {
     choose.value = item.id;
     for (const k of Object.keys(controls)) controls[k].value = item[k];
     name.value = item.name;
     sections.value = item.sections.join("\n");
     numbered.checked = item.numbered;
-    preview.textContent = item.sections.length ? item.sections.join(" → ") + " · " + item.visual + " · ." + item.export : "기본 자유 형식";
+    draw();
   };
   choose.addEventListener("change", () => {
     show(selected());
     if (choose.value === "custom") editor.open = true;
   });
   show(chosen);
-  const file = h("input", { type: "file", accept: ".json", "aria-label": "양식 JSON 가져오기" });
-  const add = async (value) => {
+  for (const input of [name, sections, numbered, controls.visual, controls.export]) input.addEventListener("input", draw);
+
+  // Copy/import and apply share one request lock. A failed second step leaves the saved copy selected.
+  function lock(button, job) {
+    if (dialog.form.inert) return;
+    return busy(button, async () => {
+      dialog.form.inert = true;
+      dialog.setError(null);
+      try { await job(); }
+      catch (error) { dialog.setError(error); }
+      finally { dialog.form.inert = false; }
+    });
+  }
+  const add = async (value, applying = false) => {
     const result = await request(app, project, { template: value });
     data.templates.push(result.template);
     choose.append(option(result.template.id, result.template.name));
     show(result.template);
     editor.open = false;
-    toast("새 양식을 저장했습니다. 적용할 위치를 선택하세요.");
+    if (!applying) toast("새 양식을 저장했습니다. 적용할 위치를 선택하세요.");
   };
-  file.addEventListener("change", async () => {
+  file.addEventListener("change", () => {
     const source = file.files[0];
     if (!source) return;
-    try {
+    file.value = "";
+    lock(copy, async () => {
       if (source.size > 16384) throw new Error("16KB 이하의 양식 파일을 선택하세요.");
-      await add(JSON.parse(await source.text()));
-    } catch (error) { dialog.setError(error); }
+      const content = await source.text();
+      let value;
+      try { value = JSON.parse(content); }
+      catch { throw new Error("문서 양식으로 내보낸 JSON 파일을 선택하세요."); }
+      await add(value);
+    });
   });
-  editor.append(h("div", { class: "stack" }, field("새 양식 이름", name), field("절 순서", sections),
-    field(labels.visual, controls.visual), field(labels.export, controls.export),
+  const copy = btn("새 양식으로 저장", () => lock(copy, () => add(template())), { attrs: { "data-key": "writing-save" } });
+  editor.append(h("div", { class: "stack" }, field("새 양식 이름", name), field("절 순서 (1~20개, 각 60자 이내)", sections),
+    h("div", { class: "writing-fields" }, field(labels.visual, controls.visual), field(labels.export, controls.export)),
     h("label", { class: "check" }, numbered, "제목에 번호 붙이기"),
-    h("div", { class: "row" }, btn("새 양식으로 저장", () => add(template()).catch((error) => dialog.setError(error)),
-      { attrs: { "data-key": "writing-save" } }), btn("JSON 내보내기", () => download(template()))),
-    field("JSON 가져오기", file)));
-  const ok = h("button", { type: "submit", class: "btn primary", "data-key": "writing-apply" }, "적용");
+    h("div", { class: "row" }, copy, btn("JSON 내보내기", () => download(template()))), field("JSON 가져오기", file)));
   const set = async (value) => {
     if (scope.value === "once" || (scope.value === "chat" && chat === "new")) {
       if (value) pending.set(key, { model: value, save: scope.value === "chat" });
@@ -139,11 +180,15 @@ export async function open(app, { chat, path, manage = false }, node) {
     if (node) caption(node, value);
     refresh(app);
   };
-  const dialog = openDialog({ title: manage ? "양식 관리" : "문서 양식", body: h("div", { class: "stack" },
-    field("양식", choose), preview, field("적용 위치", scope),
-    h("div", { class: "row" }, tones.map((k) => field(labels[k], controls[k]))), editor),
-    footer: [btn("기본값 복원", () => set(null).catch((error) => dialog.setError(error))), btn("취소", () => dialog.close()), ok],
-    onSubmit: () => busy(ok, async () => { try { await set(model()); } catch (error) { dialog.setError(error); } }) });
+  const dialog = draftDialog({ title: manage ? "양식 관리" : "문서 양식", wide: true,
+    body: h("div", { class: "writing-layout" }, preview, h("div", { class: "stack writing-controls" },
+      field("양식", choose), field("적용 위치", scope),
+      h("div", { class: "writing-fields" }, tones.map((k) => field(labels[k], controls[k]))), notice, editor)),
+    action: defaults, submit: ok, changed, shortcut: "적용",
+    save: () => lock(ok, async () => {
+      if (changed()) await add(template(), true);
+      await set(model());
+    }) });
 }
 
 export function card(app) {

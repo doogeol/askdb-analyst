@@ -902,7 +902,7 @@ export function createTree(host) {
     return { options, start };
   }
 
-  function newNote({ folder, title = "" } = {}) {
+  function newNote({ folder, title = "", type = "md", previous = null } = {}) {
     const { options, start } = noteFolders(folder);
     const input = h("input", { type: "text", id: "wt-title", maxlength: "120", autocomplete: "off", value: title, autofocus: true, "data-key": "wt-title" });
     const where = h("select", { id: "wt-where", "data-key": "wt-where" },
@@ -915,7 +915,15 @@ export function createTree(host) {
       await shut.close(dialog);   // the next dialog opens only after this one has said it is closed
       if (turn === app.state.turn) host.assistNew(chosen);
     }, { kind: "quiet wa-newai", glyph: "spark", attrs: { "data-key": "wt-ai" } });
-    const template = templateField(app, input, where, { manage: () => manageTemplates(app).catch(say) });
+    // The template manager takes over the single dialog. Retain this draft only for that round trip.
+    function resume() {
+      if (turn === app.state.turn && !document.querySelector("#dlg[open]")) {
+        newNote({ folder: where.value, title: input.value, type: chosenFormat(), previous: template.snapshot() });
+      }
+    }
+    const templates = (path, method, body) => api("/templates" + path, method, body);
+    const template = templateField(templates, input, where, { previous,
+      manage: () => manageTemplates(templates, resume, dialog.form).catch(say) });
     // the folder chosen here is kept as it is while the dialog is open: organising does not rename or move it
     const project = app.state.id;
     const holdFolder = () => hold("wiki-new", project, "wiki", { folders: where.value ? [where.value] : [] });
@@ -923,7 +931,7 @@ export function createTree(host) {
     holdFolder();
     // 형식: 마크다운 or MDX (design mdx §6.2); MDX is not offered in the folders askdb builds (D3)
     const formats = ["md", "mdx"].map((value) => h("label", null,
-      h("input", { type: "radio", name: "wt-format", value, checked: value === "md", "data-key": `wt-format-${value}` }),
+      h("input", { type: "radio", name: "wt-format", value, checked: value === type, "data-key": `wt-format-${value}` }),
       h("span", null, value === "md" ? "마크다운" : "MDX")));
     const format = h("div", { class: "field", "data-key": "wt-format" }, h("label", { id: "wt-format-label" }, "형식"),
       h("div", { class: "seg", role: "radiogroup", "aria-labelledby": "wt-format-label" }, formats));

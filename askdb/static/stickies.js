@@ -1,6 +1,7 @@
 // Both surfaces work with the same record. Its date is optional, its project and revision are not.
-import { h, fill, btn, icon, openDialog, toast, viewhead, errorCallout, skeleton } from "./ui.js";
-import { isSheet } from "./wikitable.js";
+import { h, fill, btn, icon, toast, viewhead, errorCallout, skeleton } from "./ui.js";
+import { draftDialog } from "./draftdialog.js";
+import { isSheet, sheetMerges, sheetSpans } from "./wikitable.js";
 
 const colours = { lemon: "노랑", mint: "민트", sky: "하늘", rose: "분홍", lilac: "보라" };
 const modes = { all: "전체 메모", pin: "고정한 메모", open: "할 일", dated: "날짜 있는 메모", done: "완료" };
@@ -48,14 +49,28 @@ function spreadsheet(text) {
   return rows;
 }
 
+function tableBody(part, compact, content) {
+  const rows = compact ? part.rows.slice(0, 4) : part.rows;
+  const spans = sheetSpans(part.merges, rows.length, compact ? 4 : part.rows[0].length);
+  return h("tbody", null, rows.map((row, r) => h("tr", null, (compact ? row.slice(0, 4) : row).map((value, c) => {
+    const span = spans.get(`${r}:${c}`);
+    return span === null ? null : h("td", span, content(value, r, c));
+  }))));
+}
+
+// Keep the original attachment shape for plain TSV and old notes.
+function setMerges(part, merges) {
+  if (merges.length) part.merges = merges;
+  else delete part.merges;
+  return part;
+}
+
 function mediaPreview(base, part, compact = false) {
   if (part.type === "image") return h("img", {
     class: "sn-shot", src: part.id ? base + "/calendar/images/" + encodeURIComponent(part.id) : part.data,
     alt: part.name || "캡처 이미지", loading: compact ? "lazy" : "eager", decoding: "async" });
-  const rows = compact ? part.rows.slice(0, 4) : part.rows;
   return h("div", { class: "sn-table", tabindex: compact ? null : "0" },
-    h("table", { "aria-label": "메모 표" }, h("tbody", null, rows.map(row => h("tr", null,
-      (compact ? row.slice(0, 4) : row).map(cell => h("td", null, cell)))))));
+    h("table", { "aria-label": "메모 표" }, tableBody(part, compact, value => value)));
 }
 
 async function capture(file) {
@@ -110,6 +125,12 @@ function stickyMedia(base, existing, dialog, submit) {
         } else {
           for (const cells of part.rows) { if (add) cells.push(""); else cells.pop(); }
         }
+        if (!add && part.merges) {
+          setMerges(part, part.merges.map(m => ({
+            ...m, rowspan: Math.min(m.rowspan, part.rows.length - m.row),
+            colspan: Math.min(m.colspan, part.rows[0].length - m.col),
+          })).filter(m => m.rowspan * m.colspan > 1));
+        }
         refresh();
       };
       return h("section", { class: "sn-part" },
@@ -129,10 +150,11 @@ function stickyMedia(base, existing, dialog, submit) {
             } }, mediaPreview(base, part))),
         table && !open && mediaPreview(base, part),
         open && h("div", { class: "sn-table" }, h("table", { "aria-label": "표 편집" },
-          h("tbody", null, part.rows.map((cells, r) => h("tr", null, cells.map((cell, c) =>
-            h("td", null, h("textarea", { class: "input", rows: 1, maxlength: 2000, "aria-label": `${r+1}행 ${c+1}열`,
-              "data-key": `sn-cell-${r}-${c}`, "data-row": r, "data-col": c }, cell)))))))),
+          tableBody(part, false, (cell, r, c) =>
+            h("textarea", { class: "input", rows: 1, maxlength: 2000, "aria-label": `${r+1}행 ${c+1}열`,
+              "data-key": `sn-cell-${r}-${c}`, "data-row": r, "data-col": c }, cell)))),
         open && h("div", { class: "sn-part-head" },
+          part.merges?.length && small("병합 모두 해제", () => { readCells(); delete part.merges; refresh(); }),
           small("행 추가", () => resize(true, true), null, { disabled: part.rows.length >= 200 }),
           small("열 추가", () => resize(false, true), null, { disabled: part.rows[0].length >= 30 }),
           small("끝 행 빼기", () => resize(true, false), null, { disabled: part.rows.length <= 1 }),
@@ -171,7 +193,7 @@ function stickyMedia(base, existing, dialog, submit) {
     if (text.includes("\t") || isSheet(text, data.getData("text/html"))) {
       event.preventDefault();
       try {
-        const rows = spreadsheet(text);
+        const rows = spreadsheet(text), merges = sheetMerges(data.getData("text/html"), rows);
         const target = event.target;
         const inCell = editing && target.hasAttribute("data-row");
         readCells();
@@ -192,10 +214,14 @@ function stickyMedia(base, existing, dialog, submit) {
           rows.forEach((row, n) => row.forEach((value, k) => { next[top + n][left + k] = value; }));
           if (!fits(next)) return report(tooLong);
           dialog.setError(null);
+          // A paste replaces only intersecting merges. The rest of the sheet is untouched.
+          const intact = (editing.merges || []).filter(m => m.row + m.rowspan <= top || m.col + m.colspan <= left
+            || m.row >= top + rows.length || m.col >= left + rows[0].length);
           editing.rows = next;
+          setMerges(editing, intact.concat(merges.map(m => ({ ...m, row: m.row + top, col: m.col + left }))));
           refresh();
           stack.querySelector(`[data-row="${top}"][data-col="${left}"]`)?.focus();
-        } else if (fits(rows)) add({ type: "table", rows });
+        } else if (fits(rows)) add(setMerges({ type: "table", rows }, merges));
         else report(tooLong);
       } catch (e) { dialog.setError(e); }
     } else if (data.files.length) {
@@ -229,10 +255,13 @@ export function editSticky(app, project, start, item, saved) {
   const body = h("div", { class: "cal-form" }, h("p", { class: "help" }, app.projectName(project) + " · 날짜가 있으면 달력에도 표시됩니다."),
     paper, choose, h("div", { class: "cal-line" }, label("날짜", day), label("시작 시간", clock), clear),
     h("div", { class: "cal-line" }, h("label", null, pin, " 상단 고정"), h("label", null, done, " 완료")), msg);
-  const dialog = openDialog({ wide: true, title: item ? "포스트잇 편집" : "포스트잇 추가", body, guard: () => !submit.disabled,
-    footer: [remove, btn("취소", () => { if (!submit.disabled) dialog.close(); }), submit], onSubmit: () => save(false) });
+  const snapshot = () => JSON.stringify([title.value, memo.value, day.value, clock.value, pin.checked,
+    done.checked, paper.dataset.paper, media.values().map(part => part.type === "image" ? part.id : [part.rows, part.merges])]);
+  const dialog = draftDialog({ wide: true, title: item ? "포스트잇 편집" : "포스트잇 추가", body,
+    action: remove, submit, save: () => save(false), changed: () => snapshot() !== opened });
   const media = stickyMedia(app.base(project), item?.attachments, dialog, submit);
   paper.append(...media.nodes);
+  const opened = snapshot();
   async function save(deleting) {
     if (submit.disabled) return;
     submit.disabled = dialog.form.inert = true;
@@ -304,13 +333,23 @@ function card(item) {
 }
 function draw() {
   const term = query.trim().toLocaleLowerCase();
+  const filtered = term || colour || mode !== "all";
+  const clear = () => {
+    query = colour = "";
+    mode = "all";
+    limit = 60;
+    controls();
+    draw();
+    side.querySelector("input")?.focus({ preventScroll: true });
+  };
   const items = entries.filter(item => (!colour || colour === item.color) && (!term || [item.title, item.memo, ...(item.attachments || []).map(a => a.name || a.rows.map(row => row.join(" ")).join(" "))]
       .some(value => value.toLocaleLowerCase().includes(term)))
     && (mode === "all" || (mode === "pin" && item.pinned) || (mode === "dated" && item.start)
       || (mode === "done" && item.status === "done") || (mode === "open" && item.status !== "done")));
   items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   fill(list, h("div", { class: "sn-heading" }, h("h2", null, modes[mode] + " · " + items.length),
-    h("span", null, "날짜를 누르면 달력에서 열립니다.")),
+    filtered ? small("필터 초기화", clear, null, { "data-key": "sn-reset" })
+      : h("span", null, "날짜를 누르면 달력에서 열립니다.")),
     items.length ? h("div", { class: "sn-grid" }, items.slice(0, limit).map(card)) :
       h("div", { class: "sn-empty" }, h("p", null, entries.length ? "조건에 맞는 포스트잇이 없습니다." : "첫 메모를 남겨 보세요."),
         btn("포스트잇 추가", () => show(), { glyph: "plus" })),

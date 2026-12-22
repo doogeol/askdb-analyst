@@ -1706,20 +1706,30 @@ def app_models(adapter, det: dict | None) -> list[str]:
     return adapter.aliases(help_text)
 
 
+def app_pick(choice: Choice, model=None, effort=None) -> Choice:
+    """Validate per-task overrides before passing any argument to the signed-in app."""
+    adapter = apps.ADAPTERS.get(choice.backend)
+    if not hasattr(adapter, "aliases"):
+        return choice
+    return dataclasses.replace(choice, model=apps.check_model(model, adapter) or choice.model,
+                               variant=apps.check_effort(adapter, effort) or choice.variant)
+
+
 def app_catalog(settings: dict, choice: Choice) -> dict:
     """What the picker of the question screen shows for an app connection that has a model list: the same list as
     the connection settings. Every model can be chosen (no test is needed first); a model of another spelling the
     person typed in is kept in the list. Never reads the program's account."""
     name, adapter = choice.backend, apps.ADAPTERS[choice.backend]
     det, _ = app_program(adapter)
-    saved = settings[name]["model"]
+    saved = choice.model
     listed = app_models(adapter, det)
     models = [{"id": model, "name": model, "tools": None, "variants": None, "window": None, "text_mode": False,
                "proven": last_app_proof(settings, name, model) is True, "failed": None, "tested_at": None,
                "tested_version": None} for model in listed]
     return {"supported": True, "reason": None, "backend": name, "models": models, "variants_known": False,
             "default": {"id": saved, "resolved": saved, "proven": last_app_proof(settings, name, saved) is True},
-            "error": None, "fetched_at": None, "app": True, "custom_rule": getattr(adapter, "MODEL_RULE", None)}
+            "error": None, "fetched_at": None, "app": True, "custom_rule": getattr(adapter, "MODEL_RULE", None),
+            "app_efforts": list(adapter.EFFORTS), "default_effort": choice.variant}
 
 
 def last_app_proof(settings: dict, name: str, model: str | None) -> bool | None:

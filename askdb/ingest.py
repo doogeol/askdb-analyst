@@ -979,11 +979,14 @@ class Loader:
 
     def mail(self, source: str, path: Path, rel: str) -> None:
         """A .msg or .eml: a document and one row of the mail list. The file is never held whole."""
-        folder = None
-        if self.images is not None:
-            folder = self.tmp / "mailpics"
-            shutil.rmtree(folder, ignore_errors=True)
-            folder.mkdir(parents=True, exist_ok=True)
+        folder = self.tmp / "mailpics" if self.images is not None else None
+        try:
+            self._read_mail(source, path, rel, folder)
+        finally:
+            if folder is not None and folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+
+    def _read_mail(self, source: str, path: Path, rel: str, folder: Path | None) -> None:
         pictures: list[dict] = []
         try:
             got = self.reading.parse("mail", path, path.stat().st_size, folder, self.parse_base(source))
@@ -1003,8 +1006,6 @@ class Loader:
                 self.images.add(file, {"source": source, "path": rel, "origin": "mail",
                                        "label": str(item.get("name") or "")[:200] or None,
                                        "caption": str(item.get("caption") or "")[:300] or None})
-        if folder is not None:
-            shutil.rmtree(folder, ignore_errors=True)
 
     def frozen_result(self, source: str, rel: str) -> dict | None:
         """What `mailbox.sync` would answer for a source outside the scope of this sync: its store as it

@@ -125,6 +125,28 @@ def image(project, ident):
     return raw, _format(raw, decode=False)
 
 
+def _validate_merges(rows, merges):
+    """Keep merged cells inside the same rectangular TSV, without concealing any data."""
+    height, width = len(rows), len(rows[0])
+    if (not isinstance(merges, list) or len(merges) > height * width // 2
+            or any(len(row) != width for row in rows)):
+        raise ValueError("표의 병합 범위를 확인하세요.")
+    covered = set()
+    keys = ("row", "col", "rowspan", "colspan")
+    for area in merges:
+        if (not isinstance(area, dict) or set(area) != set(keys)
+                or any(type(value) is not int for value in area.values())):
+            raise ValueError("병합할 셀의 위치와 크기를 확인하세요.")
+        row, col, down, across = (area[k] for k in keys)
+        if not (0 <= row < row + down <= height and 0 <= col < col + across <= width and down * across > 1):
+            raise ValueError("병합 범위가 표에 맞지 않습니다.")
+        for r in range(row, row + down):
+            for c in range(col, col + across):
+                if (r, c) in covered or ((r, c) != (row, col) and rows[r][c]):
+                    raise ValueError("병합 범위가 겹치거나 가려지는 셀에 내용이 있습니다.")
+                covered.add((r, c))
+
+
 def _attachments(given, project=None, previous=None, uploads=None):
     """Validate metadata on reads. On edits accept new bytes or a reference already on this note."""
     if not isinstance(given, list) or len(given) > 6:
@@ -135,7 +157,7 @@ def _attachments(given, project=None, previous=None, uploads=None):
             raise ValueError("그림 또는 표를 확인하세요.")
         if item["type"] == "table":
             rows = item.get("rows")
-            if set(item) != {"type", "rows"} or not isinstance(rows, list) or not 1 <= len(rows) <= 200:
+            if set(item) - {"type", "rows", "merges"} or not isinstance(rows, list) or not 1 <= len(rows) <= 200:
                 raise ValueError("표는 1~200행까지 첨부할 수 있습니다.")
             for row in rows:
                 if not isinstance(row, list) or not 1 <= len(row) <= 30:
@@ -145,6 +167,8 @@ def _attachments(given, project=None, previous=None, uploads=None):
                     chars += len(cell)
                     if chars > 100_000:
                         raise ValueError("표의 전체 내용은 10만 자까지 첨부할 수 있습니다.")
+            if "merges" in item:
+                _validate_merges(rows, item["merges"])
             result.append(item)  # preserve spaces, leading zeroes and empty cells verbatim
             continue
         name = _text(item.get("name", "캡처"), 255)

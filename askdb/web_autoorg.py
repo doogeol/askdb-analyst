@@ -23,7 +23,7 @@ import traceback
 
 from starlette.routing import Route
 
-from . import agent, aijobs, apps, autoorg, backends, organizer, plainchat, wiki, wiki_build
+from . import agent, aijobs, apps, autoorg, backends, cli_claude, organizer, plainchat, wiki, wiki_build
 from .autoorg import OrganiseError
 from .autoorg_adapters import ChatsAdapter, DashboardAdapter, SourcesAdapter, WikiAdapter, dashboard_backend
 
@@ -173,6 +173,12 @@ def routes(ctx) -> list:
             except Exception:
                 traceback.print_exc()
 
+    def manual_efforts(choice, ai, settings):
+        if (choice is None or choice.backend != cli_claude.NAME or not ai.get("ready")
+                or rules_only(settings, ai) or ctx.testing()):
+            return ()
+        return cli_claude.EFFORTS
+
     def model_for(choice, ai: dict, settings: dict, clicked: bool, notes: list):
         """(ask, label) of the connection, or (None, None) for rules only."""
         if rules_only(settings, ai) or choice is None or not ai.get("ready") or ctx.testing():
@@ -224,7 +230,7 @@ def routes(ctx) -> list:
         return await ctx.blocking(function, *args)
 
     async def run_tree(project, hub, tree: str, *, trigger: str, clicked: bool, review_only: bool = False,
-                       **given) -> dict:
+                       manual_ai=None, **given) -> dict:
         """One run: plan (thread), apply under the gate. Raises OrganiseError (busy, cancelled)."""
         store = autoorg.Store.of(project)
         settings = await ctx.blocking(store.settings)
@@ -234,7 +240,10 @@ def routes(ctx) -> list:
         adapter = adapter_for(ctx, project, hub, tree, loop)
         if not adapter.available:
             raise OrganiseError(409, "이 목록은 아직 정리할 수 없습니다.", "unavailable")
-        _, choice, ai = await ai_state()
+        if clicked and manual_ai is not None:
+            choice, ai = manual_ai
+        else:
+            _, choice, ai = await ai_state()
         notes: list[str] = []
         ask, label = model_for(choice, ai, settings, clicked, notes)
         lock = autoorg.tree_lock(store.dir, tree)
@@ -414,9 +423,12 @@ def routes(ctx) -> list:
             last[tree] = autoorg.summary(batches[-1]) if batches else None
             if last[tree]:
                 last[tree]["batch"] = last[tree]["id"]
+        shown_ai = {"ready": bool(ai.get("ready")), "reason": ai.get("reason")}
+        if levels := manual_efforts(choice, ai, settings):
+            shown_ai.update(app_efforts=list(levels), effort=choice.variant)
         return {"trees": trees, "rules_only": settings["rules_only"],
                 "rules_only_effective": rules_only(settings, ai), "min_unfiled": settings["min_unfiled"],
-                "disclosure": autoorg.DISCLOSURE, "ai": {"ready": bool(ai.get("ready")), "reason": ai.get("reason")},
+                "disclosure": autoorg.DISCLOSURE, "ai": shown_ai,
                 "status": status, "pending": pending, "inbox": inbox, "last": last}
 
     @ctx.api
@@ -453,9 +465,21 @@ def routes(ctx) -> list:
         if structure is not None and not isinstance(structure, bool):
             raise ctx.ApiError(400, "structure 는 true 또는 false 입니다.")
         store = autoorg.Store.of(project)
+        settings = await ctx.blocking(store.settings)
+        # Validate before accepting the job. The override is local to this click and cannot
+        # be forwarded to another connection if the default changes while the job starts.
+        manual_ai = None
+        effort = data.get("effort")
+        if effort is not None:
+            _, choice, ai = await ai_state()
+            if effort not in manual_efforts(choice, ai, settings):
+                raise ctx.ApiError(400, "현재 정리 설정에서 사용할 수 없는 추론 강도입니다.")
+            try:
+                manual_ai = (backends.app_pick(choice, effort=effort), ai)
+            except ValueError as exc:
+                raise ctx.ApiError(400, str(exc)) from None
         if runtime.state_of(project.root, tree)["running"] or autoorg.running(store.dir, tree):
             raise ctx.ApiError(409, "이 목록은 이미 정리 중입니다.", "busy")
-        settings = await ctx.blocking(store.settings)
         if not adapter_for(ctx, project, hub, tree).available:
             raise ctx.ApiError(409, "이 목록은 아직 정리할 수 없습니다.", "unavailable")
         # The person pressed it: 끔 still lets them run it once, as a proposal; 제안만 proposes; 자동 applies.
@@ -465,7 +489,7 @@ def routes(ctx) -> list:
 
         async def job():
             try:
-                await run_tree(project, hub, tree, trigger="manual", clicked=True, review_only=review_only,
+                await run_tree(project, hub, tree, trigger="manual", clicked=True, review_only=review_only, manual_ai=manual_ai,
                                scope=scope, ids=ids, folder=folder, bootstrap=bootstrap, structure=structure,
                                mode=settings["trees"][tree]["mode"] if not review_only else "suggest")
             except OrganiseError as exc:

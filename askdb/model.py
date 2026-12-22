@@ -21,8 +21,8 @@ from pathlib import Path
 import duckdb
 import yaml
 
-from . import (basis, doctables, imgstore, osdep, repo_publish, reuse, sources, speclearn, specquiz, specrel, specstore,
-               specversions, wiki)
+from . import (basis, doctables, imgstore, ingest, mail, osdep, repo_publish, reuse, sources, speclearn, specquiz,
+               specrel, specstore, specversions, wiki)
 from .config import Project, write_atomic
 from .db import LOCKED, TIMEOUT_SECONDS
 from .ingest import (DATA_EXT, MEDIA_TABLE, Loader, ambiguous_stems, data_stem, guarded, load_entries, load_sources, q,
@@ -615,6 +615,37 @@ def plan_append(project: Project) -> list[tuple] | None:
     return plan if current == ledger else None  # nothing removed or changed
 
 
+IMPORT_BATCH = 1024
+
+
+def _record_uploads(con, loader: Loader) -> None:
+    """Keep batches bounded for large upload folders, also when other bundles were retained."""
+    for offset in range(0, len(loader.ledger), IMPORT_BATCH):
+        ingest.insert_rows(con, "agents.uploads", ("VARCHAR", "VARCHAR", "BIGINT", "BIGINT"),
+                           loader.ledger[offset:offset + IMPORT_BATCH])
+
+
+def _record_skips(con, loader: Loader, *, append: bool = False) -> None:
+    """Only a quick sync already has notes. Replace its include totals and avoid duplicates."""
+    for offset in range(0, len(loader.skipped), IMPORT_BATCH):
+        rows = [(item["source"], item["path"], item["reason"])
+                for item in loader.skipped[offset:offset + IMPORT_BATCH]]
+        if not append:
+            ingest.insert_rows(con, "agents.skipped", ("VARCHAR",) * 3, rows)
+            continue
+        # Repeated notes for a path are common across batches. A distinct set suffices within
+        # this batch; an anti-join checks all earlier rows, including previous quick syncs.
+        for source in {s for s, path, _ in rows if path == "(include)"}:
+            con.execute("DELETE FROM agents.skipped WHERE source = ? AND path = '(include)'", [source])
+        con.execute(
+            "INSERT INTO agents.skipped "
+            "SELECT b.source, b.path, b.reason FROM "
+            "(SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS path, "
+            "unnest(?::VARCHAR[]) AS reason) b "
+            "ANTI JOIN agents.skipped USING (source, path, reason)",
+            [list(column) for column in zip(*dict.fromkeys(rows))])
+
+
 def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> dict:
     """The quick sync, on a copy of the warehouse: only what `plan` names is read. User models and
     metrics are left as the last full build made them."""
@@ -665,14 +696,8 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
     check_overrides(overrides, profiles)  # keeps what is about the new tables
     describe(con, profiles, tables, overrides)
 
-    for item in loader.skipped:
-        if item["path"] == "(include)":  # a count: the newest one replaces the older
-            con.execute("DELETE FROM agents.skipped WHERE source = ? AND path = '(include)'", [item["source"]])
-        row = [item["source"], item["path"], item["reason"]]
-        con.execute("INSERT INTO agents.skipped SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "
-                    "agents.skipped WHERE source = ? AND path = ? AND reason = ?)", row + row)
-    for row in loader.ledger:
-        con.execute("INSERT INTO agents.uploads VALUES (?,?,?,?)", list(row))
+    _record_skips(con, loader, append=True)
+    _record_uploads(con, loader)
 
     def add(section: str, content: str) -> None:
         con.execute("INSERT INTO agents.root SELECT max(ord) + 1, ?, ? FROM agents.root "
@@ -796,11 +821,7 @@ def _sync_pinned(project: Project, pull: bool, strict: bool, progress, keep_if_s
                     raise SystemExit("동기화할 자료를 하나 이상 고르세요.")
                 if quick or publish or full:
                     raise SystemExit("선택 동기화는 빠른 동기화, 전체 다시 만들기, 게시와 함께 쓸 수 없습니다.")
-                try:
-                    return pinned_done(project, _build(project, pull, strict, progress, True, False,
-                                                      project.warehouse, only=selected))
-                except reuse.Failed as exc:
-                    raise SystemExit(f"선택 동기화를 완료하지 못했습니다: {exc}") from None
+                return _sync_selected(project, pull, strict, progress, selected)
             if publish:
                 return publish_snapshots(project, progress)
             if not quick or full:
@@ -808,12 +829,27 @@ def _sync_pinned(project: Project, pull: bool, strict: bool, progress, keep_if_s
             plan = plan_append(project)
             if plan is None:
                 return pinned_done(project, build_warehouse(project, False, strict, progress, keep_if_source_fails, report=True))
+            # Each bundle has a single mail list derived from all its .eml/.msg files. An
+            # append alone would update search but omit the new rows from that list. Rebuild
+            # just changed bundles and carry the other sources over, even if they are offline.
+            if any(not reason and path.suffix.lower() in mail.FORMATS
+                   for _, new, _, _ in plan for path, _, reason in new):
+                bundles = {source["name"] for source, new, _, _ in plan if new}
+                return _sync_selected(project, False, strict, progress, bundles, report=True)
             # Not a new time of the data: only new uploads were read, every other source is as the last
             # full build read it, and the time says how old the oldest of it may be (basis.data_time).
             stats = patch_locked(project, lambda con: append(project, con, plan, strict, progress), progress)
             return pinned_done(project, {**stats, "quick": True})
     except Busy as exc:
         raise SystemExit(str(exc)) from None
+
+
+def _sync_selected(project: Project, pull: bool, strict: bool, progress, selected: set[str], *, report=False) -> dict:
+    try:
+        return pinned_done(project, _build(project, pull, strict, progress, True, report,
+                                          project.warehouse, only=selected))
+    except reuse.Failed as exc:
+        raise SystemExit(f"선택 동기화를 완료하지 못했습니다: {exc}") from None
 
 
 SYNC_PIN = "sync-pin.json"
@@ -889,8 +925,6 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
                          for name in loader.failed_sources)
         if loader.failed_sources and (keep_if_source_fails or (lost_local and project.warehouse.is_file())):
             raise SystemExit("소스 실패로 웨어하우스를 바꾸지 않았습니다: " + ", ".join(loader.failed_sources))
-        for row in loader.ledger:
-            con.execute("INSERT INTO agents.uploads VALUES (?,?,?,?)", list(row))
         con.execute(sql_file("search.sql"))
         con.execute(sql_file("spec.sql"))
         specrel.create(con)
@@ -909,6 +943,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
             remove_building(building)
             return _keep(project, pull, progress, loader, cache, fingerprint, kept, began)
         cache.loaded()
+        _record_uploads(con, loader)
         spec_side(con, project)
         index_chunks(con)
         if progress:
@@ -919,9 +954,7 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
         con.execute("SET enable_external_access=false")
         model_errors = run_user_models(con, project)
         con.execute("CREATE TABLE agents.skipped (source VARCHAR, path VARCHAR, reason VARCHAR)")
-        for item in loader.skipped:
-            con.execute("INSERT INTO agents.skipped VALUES (?,?,?)",
-                        [item["source"], item["path"], item["reason"]])
+        _record_skips(con, loader)
         notes = [SKIPPED_NOTE.format(len(loader.skipped))] if loader.skipped else []
         problems = [f"모델 실행 실패: {e}" for e in model_errors]
         problems += [f"소스 실패: {name}" for name in loader.failed_sources]

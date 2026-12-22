@@ -1189,3 +1189,102 @@ export function scopeList(categories, sourceNames, scope, { onchange } = {}) {
   return { nodes: [search, h("div", { class: "scope-list", role: "group", "aria-label": "범위" },
     h("label", { class: "check" }, all, h("span", null, "전체")), listed)], ids };
 }
+
+// The data conversation has persistent scope, unlike the wiki picker or one-message attachments.
+// Keep a single set of checkboxes across filters so that hidden selections are never lost.
+export function questionScopeList(groups, scope, onchange) {
+  const selected = new Set(scope);
+  const search = h("input", { type: "search", class: "input", placeholder: "이름, 분류 경로, 자료 종류 검색",
+    "aria-label": "질문 범위 검색", autocomplete: "off" });
+  const list = h("div", { class: "scope-list", role: "group", "aria-label": "질문 범위 목록" });
+  const empty = h("p", { class: "qs-empty", role: "status" });
+  const preview = h("div", { class: "qs-preview" });
+  const normalize = (text) => text.normalize("NFC").toLocaleLowerCase();
+  const rows = [];
+  const sections = groups.filter((group) => group.items.length).map(({ title, glyph, items, category }) => {
+    const count = h("span");
+    const entries = items.map(({ id, name, detail, terms }) => {
+      const box = h("input", { type: "checkbox", value: id, checked: selected.has(id),
+        "aria-label": [title, name, detail].filter(Boolean).join(" · ") });
+      const label = h("label", { class: "check", title: [name, detail].filter(Boolean).join(" · ") },
+        box, h("span", null, name), detail && h("small", null, detail));
+      const row = { id, name, box, label, glyph, match: normalize([title, name, detail, terms].join(" ")) };
+      rows.push(row);
+      box.addEventListener("change", () => {
+        update();
+        if (label.hidden) focusFirst();
+      });
+      return row;
+    });
+    const node = h("section", { class: "qs-section", "aria-label": title },
+      h("h3", { class: "scope-head" }, icon(glyph, "s14"), title, count), entries.map((row) => row.label));
+    return { category, entries, count, node };
+  });
+  fill(list, sections.map(({ node }) => node), empty);
+  const ids = () => rows.filter(({ box }) => box.checked).map(({ id }) => id);
+  const focusFirst = () => (rows.find(({ label }) => !label.hidden)?.box || search).focus();
+  let view = "all";
+  const filters = h("div", { class: "qs-filters", role: "group", "aria-label": "표시할 항목" });
+  const controls = [["all", "모두"], ["categories", "분류"], ["sources", "개별 자료"], ["picked", "선택"]]
+    .map(([key, label]) => h("button", { type: "button", "data-key": `scope-${key}`,
+      onclick: () => {
+        view = key;
+        if (key === "picked") search.value = "";
+        filter(true);
+      } }, label));
+  fill(filters, controls);
+  function filter(rewind) {
+    const words = normalize(search.value.trim()).split(/\s+/);
+    let visible = 0;
+    for (const { node, category, entries, count } of sections) {
+      const included = view === "all" || view === "picked" || (view === "categories") === !!category;
+      let n = 0;
+      for (const { label, box, match } of entries) {
+        label.hidden = !included || (view === "picked" && !box.checked) || !words.every((word) => match.includes(word));
+        if (!label.hidden) n++;
+      }
+      node.hidden = !n;
+      count.textContent = num(n);
+      visible += n;
+    }
+    for (const control of controls) control.setAttribute("aria-pressed", String(control.dataset.key === `scope-${view}`));
+    empty.hidden = !!visible;
+    if (!visible) empty.textContent = view === "picked" && !search.value ? "선택한 항목이 없습니다." : "검색 결과가 없습니다.";
+    if (rewind) list.scrollTop = 0;
+  }
+  function reset() {
+    for (const { box } of rows) box.checked = false;
+    view = "all";
+    search.value = "";
+    update();
+    list.scrollTop = 0;
+    controls[0].focus();
+  }
+  function update() {
+    const picked = rows.filter(({ box }) => box.checked);
+    controls[3].textContent = `선택 ${num(picked.length)}`;
+    const chips = picked.slice(0, 2).map(({ name, glyph, box }, index) => h("button", {
+      type: "button", class: "qs-chip", title: name, "aria-label": `${name} 해제`,
+      onclick: () => {
+        box.checked = false;
+        update();
+        (preview.querySelectorAll(".qs-chip")[index] || controls[3]).focus();
+      },
+    }, icon(glyph, "s14"), h("span", null, name), icon("x", "s14")));
+    fill(preview, picked.length ? [
+      chips, picked.length > 2 && h("button", { type: "button", class: "qs-extra", "aria-label": "선택한 항목 모두 보기",
+        onclick: () => { controls[3].click(); controls[3].focus(); } }, `+${num(picked.length - 2)}`),
+      h("button", { type: "button", "data-key": "scope-reset", onclick: reset }, "전체로 초기화"),
+    ] : [icon("check", "s14"), "전체 자료에서 검색합니다."]);
+    filter(false);
+    onchange(ids());
+  }
+  search.addEventListener("input", () => filter(true));
+  search.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Enter") e.preventDefault();
+    if (e.key === "ArrowDown") { e.preventDefault(); focusFirst(); }
+  });
+  update();
+  return { nodes: [h("div", { class: "qs-tools" }, search, filters), preview, list], ids };
+}

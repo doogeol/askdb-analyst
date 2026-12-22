@@ -209,19 +209,19 @@ export async function openAssist(opts) {
 
   // The models a question can choose from; one that has not passed the connection test is listed and cannot be taken.
   function modelFields(check) {
-    const ai = app.state.status?.ai;
-    if (!catalog?.supported || !catalog.models.length || catalog.backend === "claude_api" || ai?.app) {
+    if (!catalog?.supported || !catalog.models.length || catalog.backend === "claude_api" || (catalog.app && !catalog.app_efforts?.length)) {
       model = effort = "";
       return null;
     }
     const found = (id) => catalog.models.find((m) => m.id === id);
-    if (model && !found(model)?.proven) model = effort = "";
+    const usable = (item) => item && (catalog.app || item.proven);
+    if (model && !usable(found(model))) model = effort = "";
     const levels = h("select", { id: "wa-effort", "data-key": "wa-effort" });
-    const keep = () => app.setPref("aiModel", { model, effort });
+    const keep = () => app.setPref("aiModel", { backend: catalog.backend, model, effort });
     const paint = () => {
-      const variants = found(model || catalog.default.resolved)?.variants || [];
+      const variants = catalog.app_efforts || found(model || catalog.default.resolved)?.variants || [];
       if (!variants.includes(effort)) effort = "";
-      fill(levels, h("option", { value: "", selected: !effort }, "현재 설정"),
+      fill(levels, h("option", { value: "", selected: !effort }, catalog.default_effort ? `설정 따르기 · ${effortLabel(catalog.default_effort)}` : "설정 따르기"),
         variants.map((v) => h("option", { value: v, selected: v === effort }, effortLabel(v))));
       levels.disabled = !variants.length;
     };
@@ -230,8 +230,8 @@ export async function openAssist(opts) {
     const select = h("select", { id: "wa-model", "data-key": "wa-model",
       onchange: (e) => { model = e.currentTarget.value; paint(); keep(); check(); } },
     h("option", { value: "", selected: !model }, usual),
-    catalog.models.map((m) => h("option", { value: m.id, selected: m.id === model, disabled: !m.proven },
-      m.proven ? m.id : `${m.id} — 확인 전`)));
+    catalog.models.map((m) => h("option", { value: m.id, selected: m.id === model, disabled: !usable(m) },
+      usable(m) ? m.id : `${m.id} — 확인 전`)));
     paint();
     return h("div", { class: "row wa-model" }, h("div", { class: "field" }, h("label", { for: "wa-model" }, "모델"), select),
       h("div", { class: "field" }, h("label", { for: "wa-effort" }, "추론 강도"), levels));
@@ -498,8 +498,9 @@ export async function openAssist(opts) {
   const quiet = (url) => app.api(url).catch(() => null);
   let pilot;
   [, , catalog, cats, listed, talks, pilot] = await Promise.all([refreshJobs(project), app.loadStatus().catch(() => {}),
-    quiet("/api/models"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes")), quiet(jobUrl(project, "/chats")),
+    quiet("/api/models?purpose=wiki"), quiet(`${app.base(project)}/categories`), quiet(jobUrl(project, "/notes")), quiet(jobUrl(project, "/chats")),
     quiet("/api/autopilot")]);
+  if (catalog && (stored.backend || catalog.app) && stored.backend !== catalog.backend) model = effort = "";
   delegate = pilot?.wiki === true;
   if (!here()) return;
   const job = mode === "edit" ? jobAt(opts.path) : null;

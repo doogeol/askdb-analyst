@@ -4,6 +4,7 @@
 // citations of an answer (`[§3]`) into a scroll to the passage. It owns no text of the note: every write goes
 // through the wiki screen's reviewed, undoable insert (`host.apply`).
 import * as formats from "./writing.js";
+import { effortLabel } from "./models.js";
 import * as scrollbottom from "./scrollbottom.js";
 import * as busymodel from "./busymodel.js";
 import * as bz from "./busy.js";
@@ -29,7 +30,7 @@ const GONE = "노트를 찾을 수 없어 노트 없이 답했습니다.";
 
 let app = null, main = null, col = null, infoEl = null, host = null;
 let aside, grip, scrim, tabButtons = {}, panels = {}, ctxLine, headChat, expandButton, thread, composer, input, sendButton, scopeBar,
-  presetButton, scopeButton, sumLine, refuse, selChip, pickButton, modeButton, modelButton, note, tail, jump, landedKey = null;
+  presetButton, scopeButton, sumLine, refuse, selChip, pickButton, modeButton, modelButton, effortButton, note, tail, jump, landedKey = null;
 let view = { open: undefined, tab: "info", width: null, wide: false };   // remembered per project
 let viewFor = null;
 let wikiMode = false;      // 위키에 질문: a conversation of the whole wiki, no note anchor
@@ -789,16 +790,17 @@ async function ensureConversation() {
   lastChat.set(mine.path ?? "", mine.cid);
   mine.list = [{ id: mine.cid, title: made.node.title, count: 0 }, ...mine.list];
   app.loadChats().catch(() => {});
-  if (mine.mode !== undefined || mine.model !== undefined) {
+  if (mine.model !== undefined || mine.effort !== undefined) {
     const patch = {};
     if (mine.model !== undefined) patch.model = mine.model;
+    if (mine.effort !== undefined) patch.effort = mine.effort;
     if (Object.keys(patch).length) await app.api(`${base()}/chats/${mine.cid}`, "PATCH", patch);
   }
 }
 
 async function send(given, resume = null) {
   const question = (given ?? input.value).trim();
-  if (!ctx || !question || ctx.sending || ctx.chat?.running || (ctx.stored && !ctx.chat)) return;
+  if (!ctx || !question || ctx.changingModel || ctx.sending || ctx.chat?.running || (ctx.stored && !ctx.chat)) return;
   if (question.length > MAX_QUESTION) { ctx.refusal = { message: `질문은 ${num(MAX_QUESTION)}자까지 보낼 수 있습니다.` }; paintRefusal(); return; }
   const mine = ctx;
   mine.refusal = null;
@@ -891,6 +893,9 @@ function buildChat() {
     { kind: "quiet small nc-pick", attrs: { "data-key": "nc-pick", "aria-disabled": "true" } });
   modeButton = h("button", { type: "button", class: "btn quiet small cbtn nc-mode", "data-key": "nc-mode", "aria-haspopup": "menu",
     onclick: (e) => modeMenu(e.currentTarget) }, icon("gauge"), h("span", { class: "nc-modetext" }), icon("chev-down", "chev"));
+  effortButton = h("button", { type: "button", class: "btn quiet small cbtn nc-effort", "data-key": "nc-effort",
+    "aria-haspopup": "menu", hidden: true, onclick: (e) => effortMenu(e.currentTarget) },
+    icon("gauge"), h("span", { class: "nc-efforttext" }), icon("chev-down", "chev"));
   modelButton = h("button", { type: "button", class: "btn quiet small cbtn nc-model", "data-key": "nc-model", "aria-haspopup": "menu", hidden: true,
     onclick: (e) => modelMenu(e.currentTarget) }, icon("cpu"), h("span", { class: "nc-modeltext" }), icon("chev-down", "chev"));
   sendButton = h("button", { type: "button", class: "btn primary nc-send", "data-key": "nc-send",
@@ -898,7 +903,7 @@ function buildChat() {
   note = h("p", { class: "help nc-note" }, "질문과 범위에 든 노트의 글이 연결된 AI 모델로 전송됩니다.");
   composer = h("div", { class: "nc-composer" }, refuse, scopeBar, selChip, input,
     h("div", { class: "nc-row" }, pickButton, formats.button(app, () => ({ chat: ctx?.cid || "new", path: ctx?.path }), "nc-writing"),
-      h("span", { class: "grow" }), modeButton, modelButton, sendButton), note);
+      h("span", { class: "grow" }), modeButton, modelButton, effortButton, sendButton), note);
 }
 
 function paintSend() {
@@ -911,7 +916,7 @@ function paintSend() {
   sendButton.className = running ? "btn ink nc-send" : "btn primary nc-send";
   const label = running ? "중지" : sending ? "보내는 중" : "보내기";
   if (sendButton.textContent !== label) sendButton.textContent = label;
-  sendButton.disabled = sending || !!(ctx?.stored && !ctx.chat);
+  sendButton.disabled = sending || !!ctx?.changingModel || !!(ctx?.stored && !ctx.chat);
   if (!running && !sending && !input.value.trim()) sendButton.setAttribute("aria-disabled", "true");
   else sendButton.removeAttribute("aria-disabled");
   sendButton.setAttribute("aria-label", running ? "답변 중지" : "보내기");
@@ -941,19 +946,40 @@ async function loadCatalog() {
   paintComposerChips();
 }
 
-const modelOn = () => !!catalog?.supported && catalog.backend !== "claude_api" && !app.state.status?.ai?.app;
+const modelOn = () => !!catalog?.supported && catalog.backend !== "claude_api" && (!catalog.app || !!catalog.app_efforts?.length);
+const noteEffort = () => ctx?.effort !== undefined ? ctx.effort : ctx?.chat?.node?.effort || null;
+
+async function chooseModel(change) {
+  const mine = ctx;
+  if (!mine || mine.sending || mine.changingModel) return;
+  mine.changingModel = true;
+  paintSend();
+  try {
+    if (mine.cid) await app.api(`${base()}/chats/${mine.cid}`, "PATCH", change);
+    Object.assign(mine, change);
+  } catch (error) {
+    toast(error.message || String(error));
+  } finally {
+    mine.changingModel = false;
+    if (mine === ctx) { paintComposerChips(); paintSend(); }
+  }
+}
+
+function effortMenu(anchorEl) {
+  const now = noteEffort();
+  const levels = catalog?.app_efforts || [];
+  openMenu(anchorEl, [null, ...levels].map((level) => ({
+    label: level ? effortLabel(level) : "설정 따르기",
+    sub: level || effortLabel(catalog.default_effort || "자동"), radio: true, checked: now === level,
+    key: `nc-effort-${level || "default"}`, onSelect: () => chooseModel({ effort: level }),
+  })));
+}
 
 function modelMenu(anchorEl) {
   if (!modelOn()) return;
   const now = ctx.model !== undefined ? ctx.model : ctx.chat?.node?.model || null;
-  const choose = async (id) => {
-    ctx.model = id;
-    paintComposerChips();
-    if (ctx.cid) {
-      try { await app.api(`${base()}/chats/${ctx.cid}`, "PATCH", { model: id }); } catch (error) { toast(error.message || String(error)); }
-    }
-  };
-  const listed = (catalog.models || []).filter((m) => m.proven || m.id === now);
+  const choose = (id) => id !== now && chooseModel({ model: id, effort: null });
+  const listed = (catalog.models || []).filter((m) => catalog.app || m.proven || m.id === now);
   openMenu(anchorEl, [{ label: "프로젝트 기본값", sub: catalog.default?.resolved ? `지금은 ${catalog.default.resolved}` : null, radio: true, checked: !now,
     key: "nc-model-default", onSelect: () => choose(null) },
   ...listed.map((m) => ({ label: m.id, radio: true, checked: m.id === now, key: `nc-model-${m.id}`, onSelect: () => choose(m.id) }))]);
@@ -966,6 +992,13 @@ function paintComposerChips() {
   modeButton.querySelector(".nc-modetext").textContent = name;
   modeButton.setAttribute("aria-label", `답변 방식: ${name}`);
   modelButton.hidden = !modelOn();
+  effortButton.hidden = modelButton.hidden || !catalog?.app_efforts?.length;
+  if (!effortButton.hidden) {
+    const text = effortLabel(noteEffort() || catalog.default_effort || "자동");
+    effortButton.querySelector(".nc-efforttext").textContent = text;
+    effortButton.setAttribute("aria-label", `추론 강도 · ${text}`);
+    effortButton.title = noteEffort() ? "추론 강도" : "추론 강도 · 설정 따르기";
+  }
   if (!modelButton.hidden) {
     const model = ctx?.model !== undefined ? ctx.model : ctx?.chat?.node?.model || null;
     const text = model || catalog.default?.resolved || "기본 모델";
