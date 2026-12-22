@@ -704,13 +704,13 @@ def write_pages(project: Project, specs: list[dict], complete: bool, unread: set
 STATUS_WORDS = {"reviewed": "확정", "draft": "AI 초안"}
 
 
-def write_index(project: Project) -> bool:
+def write_index(project: Project, *, existing_only: bool = False) -> bool:
     """`index.md`: every page by kind with its status. Returns whether a file changed."""
     with lock(project):
         existing, pending = pages(project), load_pending(project)
         index = next((p for p in existing if p.rel == "index.md"), None)
         shown = [p for p in existing if p.kind != "index" and p.status != "rejected"]
-        if not shown and index is None:
+        if index is None and (existing_only or not shown):
             return False
         lines = ["# 목차"]
         for kind, heading in HEADINGS.items():

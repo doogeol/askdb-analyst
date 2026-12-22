@@ -588,3 +588,119 @@ def test_live_check_installed_chrome_reads_an_app_when_edge_cannot_start(spa, tm
         assert launches[:2] == [edge, edge] and launches[2] == chrome
     finally:
         webrender.close_idle()
+
+
+def test_live_check_no_address_recovers_via_private_pipe(spa, tmp_path, monkeypatch, edge_first):
+    """Simulate a missing Windows address file, including in the settings check; never navigate twice."""
+    edge, _ = edge_first
+    monkeypatch.delenv("ASKDB_RENDER_TRANSPORT")
+    monkeypatch.setattr(webrender.osdep, "WINDOWS", True)
+    monkeypatch.setattr(webrender, "start_seconds", lambda: 30.0)
+    monkeypatch.setattr(webrender, "_store", lambda changes: None)
+    monkeypatch.setattr(webrender, "last_check", lambda: None)
+    launches = []
+
+    def launch(browser, plan, transport, variant, deadline, wait, *args):
+        launches.append((browser, transport, variant, wait))
+        if transport == "port":
+            return webrender.Attempt(variant, kind="no port", waited=wait), None, None, None
+        assert browser == edge and transport == "pipe"
+        return webrender.Attempt(variant, kind="ok"), object(), object(), object()
+
+    monkeypatch.setattr(webrender, "_try", launch)
+    monkeypatch.setattr(webrender, "_close", lambda *args: None)
+    monkeypatch.setattr(webrender, "_page", lambda *args: (True, "OK", 0.1))
+    result = webrender._diagnose()
+    assert result["ok"], result["report"]
+    assert [l[1] for l in launches] == ["port", "pipe"]
+    assert launches[0][-1] <= 8
+    assert any(s["key"] == "start-pipe" and s["ok"] for s in result["steps"])
+    assert not any(s["key"] == "port" and s["ok"] is False for s in result["steps"])
+    launches.clear()
+    # Use the successful connection first in the same app. Explicit overrides still win.
+    import time
+    for forced, expected in [(False, ["pipe"]), (True, ["port", "port"])]:
+        if forced:
+            monkeypatch.setenv("ASKDB_RENDER_TRANSPORT", "port")
+        attempts = []
+        webrender._start(edge, object(), "port", time.monotonic() + 20, attempts)
+        assert [l[1] for l in launches] == expected
+        launches.clear()
+
+
+@pytest.mark.parametrize("reason", ["policy", "denied", "firewall", "forced", "unavailable", "proxy"])
+def test_live_check_edge_pipe_recovery_limits(reason, monkeypatch, edge_first):
+    import time
+
+    edge, _ = edge_first
+    monkeypatch.setattr(webrender.osdep, "WINDOWS", True)
+    if reason != "forced":
+        monkeypatch.delenv("ASKDB_RENDER_TRANSPORT")
+    launches = []
+
+    def launch(browser, plan, transport, variant, deadline, wait, *args):
+        launches.append((transport, wait, deadline))
+        if reason == "denied":
+            a = webrender.Attempt(variant, kind="exited", code=0xC0000022)
+        elif reason == "firewall":
+            a = webrender.Attempt(variant, kind="refused")
+        else:
+            a = webrender.Attempt(variant, kind="no port" if transport == "port" else "timeout")
+        return a, None, None, None
+
+    monkeypatch.setattr(webrender, "_try", launch)
+    if reason == "policy":
+        monkeypatch.setattr(webrender, "policies", lambda b: {"UserDataDir": "설정됨"})
+    if reason == "proxy":
+        monkeypatch.setattr(webrender, "policies", lambda b: {"ProxyMode": "system"})
+    deadline = time.monotonic() + 16
+    with pytest.raises(webrender._Fallback):
+        webrender._cdp(edge, object(), "https://example.org/", 1000, deadline, "port")
+    if reason == "unavailable":
+        assert [t for t, _, _ in launches] == ["port", "pipe"]
+        assert launches[0][1] <= 8
+    else:
+        assert all(t == "port" for t, _, _ in launches)
+    assert all(d <= deadline for _, _, d in launches)
+    if reason in ("denied", "firewall"):
+        assert len(launches) == 1
+    if reason == "policy":
+        assert not launches
+
+
+@pytest.mark.skipif(not webrender.osdep.WINDOWS, reason="Windows Edge recovery")
+def test_live_check_windows_edge_without_devtools_file_reads_an_app(spa, tmp_path, monkeypatch):
+    """The only fault injected is a missing port file. Start Edge twice and read the SPA via the real pipe."""
+    from test_web import client, post
+
+    monkeypatch.delenv("ASKDB_RENDER_TRANSPORT", raising=False)
+    monkeypatch.delenv(webrender.ENV, raising=False)
+    monkeypatch.setattr(webrender, "_settings", lambda: {"render_browser": "edge"})
+    monkeypatch.setattr(webrender, "_GOOD", {})
+    monkeypatch.setattr(webrender, "_RECENT", {})
+    edge = webrender.find(fresh=True)
+    if edge is None or edge.choice != "edge" or webrender._restricted(webrender.policies(edge)):
+        pytest.skip("Needs an unmanaged Windows Edge")
+    connect = webrender._session_channel
+    attempts = []
+
+    def connect_without_file(run, *args):
+        assert run.browser == edge
+        attempts.append((run.transport, run.profile))
+        if run.transport == "port":
+            raise webrender.Gone("no port")
+        return connect(run, *args)
+
+    monkeypatch.setattr(webrender, "_session_channel", connect_without_file)
+    project = register(tmp_path / "ws" / "shop", spa)
+    webrender.close_idle()
+    try:
+        with client(project.root.parent) as c:
+            response = post(c, "/api/projects/shop/sources/앱/live-check")
+        assert response.status_code == 200 and response.json()["ok"], response.text
+        assert response.json()["chars"] > 0 and spa.requests.count("/api/data") == 1
+        assert [mode for mode, _ in attempts] == ["port", "pipe"]
+        assert attempts[0][1] != attempts[1][1]
+    finally:
+        webrender.close_idle()
+    assert not any(path.exists() for _, path in attempts)

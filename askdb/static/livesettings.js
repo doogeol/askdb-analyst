@@ -13,7 +13,7 @@ export function renderLine(render, extra = null) {
   return h("div", { class: "stack", "data-key": "live-render" },
     h("h3", null, "자바스크립트로 그려진 페이지"),
     render.available
-      ? h("p", { class: "help" }, `읽을 수 있음 · ${render.browser || "브라우저"}. 자료마다 '브라우저로 읽기'를 켠 사이트에서, `
+      ? h("p", { class: "help" }, `브라우저 찾음 · ${render.browser || "브라우저"}. 자료마다 '브라우저로 읽기'를 켠 사이트에서, `
         + `서버가 보낸 HTML에 본문이 없으면 이 브라우저를 화면 없이 열어 읽습니다(쪽마다 ${num(render.page_seconds || 40)}초까지, 읽기만 함).`)
       : h("p", { class: "help", role: "status" }, render.message || "이 PC에서 Edge나 Chrome을 찾지 못했습니다."),
     extra);
@@ -66,6 +66,7 @@ export function liveCard(app, card) {
       draft = { ...saved.ceiling };
       startText = startOf(saved.render || {});
       choice = saved.render?.choice || "";
+      if ("browser" in body || "start_seconds" in body) fresh = null;
       error = "";
       toast(done);
       return true;
@@ -88,7 +89,7 @@ export function liveCard(app, card) {
     paint();
     try {
       fresh = await app.api(CHECK_URL, "POST", {});
-      saved = { ...saved, render: { ...saved.render, last_check: { ...fresh, last_failure: saved.render?.last_check?.last_failure } } };
+      saved = { ...saved, render: { ...saved.render, last_check: fresh } };
     } catch (e) { checkError = e.message; }
     checking = false;
     paint();
@@ -106,6 +107,10 @@ export function liveCard(app, card) {
     const better = (result.alternatives || []).filter((one) => one.ok && one.choice !== (render.choice || "") && one.choice !== current);
     return h("div", { class: "stack bcheck-result", "data-key": "browser-check-result" },
       h("p", { class: "small muted" }, `${clock(result.at)}에 진단함${result.browser ? ` · ${result.browser}` : ""}`),
+      result.ok && h("p", { class: "small", role: "status" },
+        result.steps?.some((s) => s.key === "start-pipe" && s.ok)
+          ? "주소 파일 없이 직접 연결해 시험 페이지를 읽었습니다."
+          : "브라우저 연결과 시험 페이지 읽기를 통과했습니다."),
       checkSteps(result),
       !result.ok && result.advice && callout("warn", h("p", null, result.advice), { head: "이렇게 해 보세요" }),
       h("div", { class: "row wrap" },
@@ -123,10 +128,11 @@ export function liveCard(app, card) {
         h("button", { type: "button", class: "btn small", "data-key": "browser-check", onclick: check, disabled: checking,
           "aria-busy": checking ? "true" : null },
         checking && h("span", { class: "spin", "aria-hidden": "true" }), checking ? "진단 중… 최대 2분" : "브라우저 진단"),
-        h("span", { class: "small muted" }, "브라우저를 실제로 한 번 열어 어디에서 막히는지 확인합니다.")),
+        h("span", { class: "small muted" }, "창을 띄우지 않고 이 PC의 시험 페이지를 읽습니다.")),
       h("div", { role: "status", "aria-live": "polite" }, checkError && h("p", { class: "error", role: "alert" }, checkError)),
-      failure && h("p", { class: "small muted", "data-key": "browser-check-failure" },
-        `마지막으로 읽지 못한 때 · ${clock(failure.at)} · ${failure.message.replace(DIAGNOSIS, "").replace(/ · $/, "")}`),
+      failure && h("details", { class: "small muted", "data-key": "browser-check-failure" },
+        h("summary", null, `이전 읽기 실패 기록 · ${clock(failure.at)}`),
+        h("p", null, failure.message.replace(DIAGNOSIS, "").replace(/ · $/, ""))),
       last && !last.none && (fresh
         ? resultView(last, render.choice || "")
         : h("details", { "data-key": "browser-check-last" },

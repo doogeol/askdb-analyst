@@ -1140,7 +1140,8 @@ def test_index_md_lists_notes_only_when_there_are_some(project, scripted):
     wiki.act(project, note, None, "review", wiki.sha((project.wiki / note).read_bytes()))
     assert f"- [메모]({note}) · 확정" in text(project, "index.md")
     wiki_fs.delete(project, note, "page", wiki.sha((project.wiki / note).read_bytes()))
-    assert wiki.write_index(project) and text(project, "index.md").replace(
+    assert not wiki.write_index(project)  # delete already refreshed the automatic index
+    assert text(project, "index.md").replace(
         wiki.dt.date.today().isoformat(), "") == plain.replace(wiki.dt.date.today().isoformat(), "")
     nested = wiki_fs.new_note(project, wiki_fs.new_folder(project, "", "a"), "깊은 메모")
     wiki.write_index(project)
@@ -1231,6 +1232,31 @@ def test_web_tree_routes(project, scripted):
         assert post(c, API + "/trash/purge").json() == {} and c.get(API + "/trash").json()["items"] == [] and again
 
 
+@pytest.mark.parametrize("many", [False, True])
+def test_web_delete_built_page_updates_index_and_restores_it(project, scripted, many):
+    build(project)
+    with client(project.root.parent) as c:
+        before = c.get(f"{API}/pages/{TERM}").json()
+        assert before["built"] and TERM in (project.wiki / "index.md").read_text(encoding="utf-8")
+        item = {"path": TERM, "type": "page", "sha": before["sha"]}
+        if many:
+            note = post(c, API + "/tree/note", {"folder": "", "title": "메모"}).json()["path"]
+            result = post(c, API + "/tree/delete-many", {"items": [item, {"path": note, "type": "page"}]}).json()
+            assert result["removed"] == [TERM, note] and result["failed"] == []
+            token = result["ids"][0]
+        else:
+            token = post(c, API + "/tree/delete", item).json()["id"]
+        assert c.get(f"{API}/pages/{TERM}").status_code == 404
+        assert TERM not in {p["path"] for p in c.get(API).json()["pages"]}
+        assert TERM not in (project.wiki / "index.md").read_text(encoding="utf-8")
+        assert [TERM] not in rows(project, "SELECT path FROM agents.wiki_pages")
+        assert post(c, f"{API}/trash/{token}/restore").json() == {"path": TERM}
+        restored = c.get(f"{API}/pages/{TERM}").json()
+        assert restored["built"] and restored["sha"] == before["sha"]
+        assert TERM in (project.wiki / "index.md").read_text(encoding="utf-8")
+        assert [TERM] in rows(project, "SELECT path FROM agents.wiki_pages")
+
+
 def test_web_tree_refusals(project, scripted):
     build(project)
     with client(project.root.parent) as c:
@@ -1289,7 +1315,7 @@ def test_web_tree_refusals(project, scripted):
         refused(404, "not_found", "/tree/delete", {"path": "노트/없음.md", "type": "page", "sha": sha})
         refused(404, "not_found", "/tree/delete", {"path": "../x", "type": "folder"})
         refused(400, "system", "/tree/delete", {"path": "terms", "type": "folder"})
-        refused(400, "system", "/tree/delete", {"path": TERM, "type": "page", "sha": c.get(f"{API}/pages/{TERM}").json()["sha"]})
+        refused(409, "stale", "/tree/delete", {"path": TERM, "type": "page", "sha": "0" * 64})
         refused(400, "system", "/tree/move", {"path": TERM, "type": "page", "to": "노트", "sha": c.get(f"{API}/pages/{TERM}").json()["sha"]})
         refused(409, "stale", "/tree/delete", {"path": note, "type": "page", "sha": "0" * 64})
         refused(404, "not_found", "/trash/20260101-000000-abcdef/restore")

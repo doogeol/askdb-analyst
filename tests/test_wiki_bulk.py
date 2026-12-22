@@ -141,6 +141,7 @@ def test_build_guards_only_its_own_items_and_undo_preserves_other_work(project):
 
 @pytest.mark.parametrize("kind,metadata", [
     ("page", "kind: topic"),
+    ("page", "built_from: document"),
     ("folder", "kind: topic"),
     ("folder", "built_from: document"),
 ])

@@ -239,15 +239,15 @@ def no_sign_in_entry(tmp_path, monkeypatch):
     return stored
 
 
-_DRIVE: list = []  # (reason or None) of the one probe of this run
+_DRIVE: dict[str, str | None] = {}  # reason or None, once per executable
 
 
-def _drive_problem() -> str | None:
+def _drive_problem(browser) -> str | None:
     """Why the Edge/Chrome/Chromium of this machine cannot draw a page (None: it can). One render of a tiny
-    page from a loopback server, once per run; the browser found may be one a runner has but cannot start
+    page from a loopback server per binary; the browser found may be one a runner has but cannot start
     (a Linux runner's Edge without a usable sandbox)."""
-    if _DRIVE:
-        return _DRIVE[0]
+    if browser.path in _DRIVE:
+        return _DRIVE[browser.path]
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -275,10 +275,14 @@ def _drive_problem() -> str | None:
             patch.setattr(website, "classify", lambda ip: "private")
             patch.setattr(tempfile, "tempdir", folder)
             patch.setattr(webrender, "_SWEPT", [True])
+            patch.setattr(webrender, "_RECENT", {})
+            patch.setattr(webrender, "_GOOD", {})
             patch.setenv("NO_PROXY", "*")
             patch.setenv("no_proxy", "*")
             try:
-                drawn = webrender.render(f"http://probe.test:{server.server_address[1]}/", "private", wait_ms=500)
+                # An automatic fallback would validate a different browser than the test will launch.
+                drawn = webrender.render(f"http://probe.test:{server.server_address[1]}/", "private",
+                                         wait_ms=500, browser=browser)
                 if "drawn" not in drawn.html:
                     problem = "그린 페이지에 스크립트의 글이 없음"
             except webrender.RenderError as exc:
@@ -289,12 +293,12 @@ def _drive_problem() -> str | None:
     finally:
         server.shutdown()
         server.server_close()
-    _DRIVE.append(problem)
+    _DRIVE[browser.path] = problem
     return problem
 
 
 @pytest.fixture
-def drivable_browser():
+def drivable_browser(monkeypatch):
     """For a test that runs the real browser of this machine: skipped (with the reason) when there is
     none, or when the one there cannot be driven."""
     from askdb import webrender
@@ -302,7 +306,14 @@ def drivable_browser():
     browser = webrender.find()
     if browser is None:
         pytest.skip("Edge·Chrome·Chromium 이 없는 PC")
-    problem = _drive_problem()
+    problem = _drive_problem(browser)
+    if problem and sys.platform == "linux" and not os.environ.get(webrender.ENV, "").strip():
+        for other in webrender.installed():
+            if other.path != browser.path and not _drive_problem(other):
+                # Keep both cached and fresh lookups on this binary for this test only.
+                monkeypatch.setattr(webrender, "_FOUND", [other])
+                monkeypatch.setenv(webrender.ENV, other.path)
+                return other
     if problem:
         pytest.skip(f"{browser.label} 을 이 PC에서 제어할 수 없음: {problem}")
     return browser

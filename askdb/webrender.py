@@ -2,7 +2,7 @@
 
 Nothing is installed or downloaded. The browser runs headless with a throw-away profile in a temporary
 folder (removed afterwards), without extensions, sync or sign-in, and is driven over the Chrome
-DevTools Protocol (a pipe on macOS/Linux, a loopback port on Windows) so that every request of the
+DevTools Protocol (a private pipe or a Windows loopback port) so that every request of the
 page is checked here before it is sent. Only the source's own origin and a short list of hosts
 (well-known script CDNs and what the person added) can be reached: every other name - this
 machine, the intranet, an IP literal - is mapped to "not found" with `--host-resolver-rules`, and
@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -468,6 +469,36 @@ def _high(*fds: int) -> list[int]:
     return out
 
 
+_WIN_PIPE_START = threading.Lock()
+
+
+def _windows_pipe_process(args: list[str], options: dict) -> tuple[subprocess.Popen, tuple[int, int]]:
+    """Chromium on Windows accepts the read and write HANDLEs of two anonymous pipes, in that order.
+    Only those two extra handles may cross CreateProcess. Close the child ends immediately afterwards
+    so an early exit is seen as EOF, including for concurrent launches and the packaged desktop app.
+    """
+    with contextlib.ExitStack() as parent, contextlib.ExitStack() as child:
+        read_in, send = os.pipe()
+        child.callback(os.close, read_in)
+        parent.callback(os.close, send)
+        receive, write_out = os.pipe()
+        parent.callback(os.close, receive)
+        child.callback(os.close, write_out)
+        handles = [osdep.handle_of_fd(fd) for fd in (read_in, write_out)]
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+        command = [*args, f"--remote-debugging-io-pipes={handles[0]},{handles[1]}"]
+        # os.pipe() starts non-inheritable. Keep the inheritance window short and disjoint.
+        with _WIN_PIPE_START:
+            try:
+                for handle in handles:
+                    os.set_handle_inheritable(handle, True)
+                proc = subprocess.Popen(command, startupinfo=startup, close_fds=True, **options)
+            finally:
+                child.close()
+        parent.pop_all()
+        return proc, (send, receive)
+
+
 def _job_object(proc):
     """Windows: a job that kills the browser and every process it starts when it is closed, and when
     askdb itself ends for any reason. None elsewhere or when it cannot be made."""
@@ -708,11 +739,17 @@ class Run:
 
     def __init__(self, browser: Browser, flags: list[str], transport: str, url: str | None = None,
                  root: Path | None = None):
+        # This also protects direct launches (screenshots and explicit dump mode). A forced
+        # UserDataDir overrides the temporary profile even when --user-data-dir was supplied.
+        hard, _ = blocking(policies(browser))
+        if hard:
+            raise RenderError(policy_sentence(hard[0], browser.label))
         self.browser, self.transport = browser, transport
         self.started = time.monotonic()
         self.profile = _new_profile(root)
         self.proc = self.job = None
         self.ours: tuple[int, int] | None = None
+        self.pipe: PipeChannel | None = None
         args = [browser.path, f"--user-data-dir={self.profile}", *flags]
         if transport == "pipe":
             args.append("--remote-debugging-pipe")
@@ -731,7 +768,9 @@ class Run:
                    "stdout": subprocess.PIPE if transport == "dump" else subprocess.DEVNULL}
         options.update(osdep.hidden_options())  # its own group (no window): the whole tree ends with one signal
         try:
-            if transport == "pipe":
+            if transport == "pipe" and osdep.WINDOWS:
+                self.proc, self.ours = _windows_pipe_process(args, options)
+            elif transport == "pipe":
                 # The browser reads fd 3 and writes fd 4. A shell puts the pipe ends there and then
                 # becomes the browser (exec), without a preexec_fn in a threaded process.
                 to_child, from_parent = _high(*os.pipe())
@@ -798,6 +837,10 @@ class Run:
     def close(self) -> None:
         """End the whole tree and remove the profile. Safe to call twice."""
         self.kill()
+        if self.pipe is not None:
+            self.pipe.close()
+            self.pipe.reader.join(timeout=1)
+            self.pipe = None
         for fd in self.ours or ():
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -1070,15 +1113,26 @@ class PipeChannel(Channel):
     def __init__(self, write_fd: int, read_fd: int):
         super().__init__()
         self.wfd, self.rfd = write_fd, read_fd
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def write(self, data: bytes) -> None:
         data += b"\0"
-        try:
-            while data:
-                data = data[os.write(self.wfd, data):]
-        except OSError:
-            raise Gone("write") from None
+        with self.lock:
+            if self.wfd is None:
+                raise Gone("closed")
+            try:
+                while data:
+                    data = data[os.write(self.wfd, data):]
+            except OSError:
+                raise Gone("write") from None
+
+    def close(self) -> None:
+        with self.lock:
+            if self.wfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(self.wfd)
+                self.wfd = None
 
     def _read(self) -> None:
         buffer = bytearray()
@@ -1095,7 +1149,12 @@ class PipeChannel(Channel):
                     break
         except OSError:
             pass
-        self.inbox.put(Gone("closed"))
+        finally:
+            # The reader owns this fd. Closing it from another thread during a blocking CRT
+            # read can deadlock on Windows. Ending the browser releases the other end.
+            with contextlib.suppress(OSError):
+                os.close(self.rfd)
+            self.inbox.put(Gone("closed"))
 
 
 class SocketChannel(Channel):
@@ -1214,6 +1273,12 @@ class Rendered:
     blocked: list[str] = field(default_factory=list)  # hosts the page tried and was not allowed
     requests: int = 0  # requests the page sent (allowed ones): they count in the live budget
     launch_ms: int = 0  # milliseconds spent starting the browser for this page (0: a warm one was reused)
+
+    @cached_property
+    def document(self) -> website.Extracted:
+        """Reuse the same bounded DOM parse for the readiness check and the caller."""
+        base = urlunsplit(urlsplit(self.url)._replace(fragment=""))
+        return website._document(response_of(self.html), base)[0]
 
 
 class Session:
@@ -1415,6 +1480,7 @@ class Session:
             raise RenderError(f"페이지를 열지 못했습니다 ({str(went['errorText'])[:80]})")
         budget = started + wait_ms / 1000
         seen = -1
+        inspected = None
         while True:
             now = time.monotonic()
             if now >= self.deadline:
@@ -1428,14 +1494,20 @@ class Session:
             if count != seen:
                 seen, self.last_change = count, max(self.last_change, time.monotonic())
             quiet = time.monotonic() - self.last_change >= QUIET and not self.inflight
-            if (self.loaded and quiet) or time.monotonic() >= budget:
-                break
-        got = self.call("Runtime.evaluate", {"expression": EXTRACT, "returnByValue": True, "timeout": 10000}, s)
-        value = (got.get("result") or {}).get("value") or {}
-        if not isinstance(value, dict) or not isinstance(value.get("html"), str):
-            raise RenderError("그린 페이지를 읽지 못했습니다")
-        return Rendered(value["html"][:MAX_HTML], str(value.get("url") or url), "", bool(value.get("cut")),
-                        self.blocked, self.requests)
+            expired = time.monotonic() >= budget
+            if not expired and (not self.loaded or not quiet or count == inspected):
+                continue
+            got = self.call("Runtime.evaluate", {"expression": EXTRACT, "returnByValue": True, "timeout": 10000}, s)
+            value = (got.get("result") or {}).get("value") or {}
+            if not isinstance(value, dict) or not isinstance(value.get("html"), str):
+                raise RenderError("그린 페이지를 읽지 못했습니다")
+            drawn = Rendered(value["html"][:MAX_HTML], str(value.get("url") or url), "", bool(value.get("cut")),
+                             self.blocked, self.requests)
+            # A timer may start fetching text *after* load and network idle. Keep pumping the same
+            # guarded session only for a shell, never past the chosen wait or with a second navigation.
+            if expired or drawn.cut or drawn.document.has_body or drawn.document.noindex:
+                return drawn
+            inspected = count
 
 
 def flags(plan_: Plan, wait_ms: int | None = None) -> list[str]:
@@ -1471,7 +1543,9 @@ def _session_channel(run: Run, deadline: float, attempt: "Attempt | None" = None
     """The connection to a started browser: its pipe, or (Windows) the loopback port it writes to the
     DevToolsActivePort file of its profile once it listens. Waits `wait` seconds from the start at most."""
     if run.transport == "pipe":
-        return PipeChannel(*run.ours)
+        run.pipe = PipeChannel(*run.ours)
+        run.ours = None  # ownership moved to the channel, including cleanup after a failed first call
+        return run.pipe
     file = run.profile / "DevToolsActivePort"
     until = min(deadline, run.started + (start_seconds() if wait is None else wait))  # once: not re-computed
     while time.monotonic() < until:
@@ -1588,7 +1662,7 @@ POLICY_NAMES = ("RemoteDebuggingAllowed", "DeveloperToolsAvailability", "Headles
                 "UserDataDir", "BrowserSignin", "URLBlocklist", "URLAllowlist", "ProxyMode", "ProxyServer",
                 "ProxyPacUrl", "ProxySettings")
 PRESENCE = {"UserDataDir", "URLBlocklist", "URLAllowlist", "ProxyServer", "ProxyPacUrl", "ProxySettings"}  # paths, hosts
-POLICY_WHAT = {"RemoteDebuggingAllowed": "원격 디버깅(이 PC 안 127.0.0.1 연결만 씀)",
+POLICY_WHAT = {"RemoteDebuggingAllowed": "원격 디버깅(이 PC 안에서만 연결)",
                "HeadlessMode": "화면 없는 실행(headless)", "HeadlessModeEnabled": "화면 없는 실행(headless)",
                "DeveloperToolsAvailability": "개발자 도구(원격 디버깅 포함)",
                "UserDataDir": "임시 프로필 폴더로 따로 실행", "BrowserSignin": "로그인 없이 실행"}
@@ -1640,9 +1714,9 @@ def blocking(found: dict) -> tuple[list[str], list[str]]:
     if found.get("HeadlessModeEnabled") in ("0", "False", "false"):
         hard.append("HeadlessModeEnabled")
     if found.get("DeveloperToolsAvailability") == "2":
-        maybe.append("DeveloperToolsAvailability")
+        hard.append("DeveloperToolsAvailability")
     if "UserDataDir" in found:
-        maybe.append("UserDataDir")
+        hard.append("UserDataDir")
     if found.get("BrowserSignin") == "2":
         maybe.append("BrowserSignin")
     return hard, maybe
@@ -1655,7 +1729,7 @@ def policy_sentence(name: str, label: str, sure: bool = True) -> str:
             "askdb는 정책을 우회하지 않습니다.")
 
 
-VARIANTS = {"base": "기본 설정", "fresh": "새 프로필로 다시", "gpu": "--disable-gpu 없이",
+VARIANTS = {"base": "기본 설정", "pipe": "주소 파일 없이 직접 연결(파이프)", "fresh": "새 프로필로 다시", "gpu": "--disable-gpu 없이",
             "headless": "예전 headless 방식", "origin": "Origin 허용(--remote-allow-origins)"}
 
 
@@ -1742,7 +1816,7 @@ def _variant_flags(variant: str, base: list[str]) -> list[str]:
 def _follow(attempt: Attempt, browser: Browser, hard) -> list[str]:
     """The variants worth trying after `attempt` failed: none against a policy (nothing gets around one), none
     when Windows refused to run the browser at all or a firewall refused the loopback connection."""
-    if hard or attempt.kind in ("start", "refused", "profile"):
+    if hard or attempt.kind in ("start", "refused", "profile") or ((attempt.code or 0) & 0xFFFFFFFF) in STOPPED:
         return []
     if attempt.kind == "exited":
         # each ends at once: cheap to try. Old headless only where the browser still has it (before 132).
@@ -1758,8 +1832,9 @@ def _try(browser: Browser, the_plan: Plan, transport: str, variant: str, deadlin
     the caller's to close; on failure everything is closed and the attempt says why."""
     attempt = Attempt(variant)
     root = None
-    if variant == "fresh":
-        _kill_leftovers()
+    if variant in ("fresh", "pipe"):
+        if variant == "fresh":
+            _kill_leftovers()
         root = _short_root() if path_trouble(_default_temp()) else None
     try:
         run = Run(browser, _variant_flags(variant, flags(the_plan)), transport, root=root)
@@ -1789,9 +1864,20 @@ _GOOD: dict[str, str] = {}  # browser path -> the variant that started last
 _RECENT: dict[tuple, _StartFailure] = {}  # short-lived launch failures, per executable and transport
 
 
-def _start(browser: Browser, the_plan: Plan, transport: str, until: float, attempts: list, hard=()):
-    """(run, channel, session) of the first variant that answers, or None; every try is added to `attempts`."""
-    order, tried = [_GOOD.get(browser.path, "base")], set()
+def _start(browser: Browser, the_plan: Plan, transport: str, until: float, attempts: list,
+           found=None, *, session_class=None, observe=None):
+    """One bounded launch strategy shared by reading and diagnostics. A missing Windows port file
+    can be recovered with two private pipes to a new process, before any page is visited."""
+    found = policies(browser) if found is None else found
+    hard, _ = blocking(found)
+    if hard:
+        return None
+    can_pipe = (osdep.WINDOWS and transport == "port" and browser.choice
+                and not os.environ.get("ASKDB_RENDER_TRANSPORT", "").strip() and not _restricted(found))
+    preferred = _GOOD.get(browser.path, "base")
+    if preferred == "pipe" and not can_pipe:
+        preferred = "base"
+    order, tried = [preferred], set()
     wait = start_seconds()
     while order:
         variant = order.pop(0)
@@ -1801,18 +1887,35 @@ def _start(browser: Browser, the_plan: Plan, transport: str, until: float, attem
         left = until - time.monotonic()
         if left < 1.0:
             break
-        attempt, run, channel, session = _try(browser, the_plan, transport, variant, until, min(wait, left))
+        mode = "pipe" if variant == "pipe" else transport
+        budget = min(wait, left)
+        # Keep time for a second connection and navigation, even in a short live question.
+        # The first, default local handshake normally takes less than a second.
+        if can_pipe and len(tried) == 1:
+            budget = min(budget, 8.0, max(1.0, left / 2))
+        attempt, run, channel, session = _try(browser, the_plan, mode, variant, until, budget, session_class)
         attempts.append(attempt)
+        if observe:
+            observe(attempt)
         if session is not None:
             _GOOD[browser.path] = variant
             return run, channel, session
-        order += [v for v in _follow(attempt, browser, hard) if v not in tried]
+        follow = _follow(attempt, browser, hard)
+        if not follow:
+            break
+        if can_pipe and variant == "pipe":
+            # A remembered pipe stopped working. Recheck the normal startup once.
+            order = ["base"] if len(tried) == 1 else []
+        elif can_pipe and attempt.kind in ("no port", "exited") and "pipe" not in tried:
+            order = ["pipe"]
+        else:
+            order += [v for v in follow if v not in tried]
     return None
 
 
 def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) -> str:
     """The most likely cause in plain words, and what the person or IT can do."""
-    hard, maybe = blocking(found)
+    hard, _ = blocking(found)
     if hard:
         return policy_sentence(hard[0], browser.label)
     kinds = {a.kind for a in attempts}
@@ -1826,8 +1929,6 @@ def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) ->
     elif kinds == {"exited"} and codes & STOPPED:
         out = ("보안 프로그램(백신·EDR)이나 실행 제한이 원격 디버깅으로 시작한 브라우저를 끝낸 것으로 보입니다. IT 담당자에게 "
                f"askdb가 {exe}를 화면 없이, 이 PC 안 연결(127.0.0.1)로만 제어하도록 허용해 달라고 요청하세요.")
-    elif kinds == {"exited"} and "UserDataDir" in maybe:
-        out = policy_sentence("UserDataDir", browser.label, sure=False)
     elif kinds == {"exited"} and 0 in codes:
         out = (f"브라우저가 임시 프로필로 따로 뜨지 않고 바로 끝났습니다. 열린 {browser.name} 창을 모두 닫고 다시 해 보세요. "
                "그래도 같으면 정책이나 보안 프로그램이 막는 것이니 진단 보고서를 IT 담당자에게 보여 주세요.")
@@ -1838,8 +1939,8 @@ def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) ->
                "허용해 달라고 요청하세요.")
     elif "handshake" in kinds:
         out = "브라우저가 DevTools 연결을 거절했습니다. 보안 프로그램이 이 PC 안 연결을 가로채는지 IT 담당자에게 확인해 주세요."
-    elif "no port" in kinds and "DeveloperToolsAvailability" in maybe:
-        out = policy_sentence("DeveloperToolsAvailability", browser.label, sure=False)
+    elif "no port" in kinds and any(a.variant == "pipe" for a in attempts):
+        out = "DevTools 주소 파일을 받지 못했고 새 임시 프로필에서도 직접 연결에 실패했습니다. 진단 보고서의 두 시작 결과를 확인하세요."
     elif "no port" in kinds:
         out = ("브라우저는 떴지만 DevTools 연결 주소를 만들지 않았습니다. 느린 PC라면 설정 › 실시간 웹에서 '브라우저 시작을 "
                "기다리는 시간'을 늘려 보세요. 그래도 같으면 정책(RemoteDebuggingAllowed)이나 보안 프로그램이 원격 디버깅을 "
@@ -1937,11 +2038,14 @@ class _StartFailure:
                 "closed": "제어 연결이 끊겼습니다",
             }.get(last.kind, "브라우저가 올바르게 응답하지 않았습니다")
         summary = f"{browser.label} · {reason}"
-        # Only an unavailable browser, never a policy, security software, or a failed page request.
-        switch = bool(attempts) and not _restricted(found) and all(
-            a.kind in ("exited", "no port", "closed", "timeout", "protocol") and ((a.code or 0) & 0xFFFFFFFF) not in STOPPED
-            for a in attempts)
-        return cls(time.monotonic(), explain(browser, attempts, found), summary, switch)
+        return cls(time.monotonic(), explain(browser, attempts, found), summary, _may_switch(attempts, found))
+
+
+def _may_switch(attempts: list[Attempt], found: dict) -> bool:
+    """Only an unavailable browser, never a policy, security software, or a failed page request."""
+    return bool(attempts) and not _restricted(found) and all(
+        a.kind in ("exited", "no port", "closed", "timeout", "protocol") and ((a.code or 0) & 0xFFFFFFFF) not in STOPPED
+        for a in attempts)
 
 
 def _alternate(browser: Browser) -> Browser | None:
@@ -2037,6 +2141,11 @@ def _cdp(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: flo
     begun = time.monotonic()
     run = channel = None
     session = None
+    found = policies(browser)
+    if blocking(found)[0]:
+        if warm is not None:
+            warm.close()
+        raise _Fallback([], found)
     if warm is not None:  # a warm one that does not answer is ended; a fresh one takes its place
         try:
             if not _drain(warm.channel):
@@ -2053,10 +2162,8 @@ def _cdp(browser: Browser, the_plan: Plan, url: str, wait_ms: int, deadline: flo
     try:
         if warm is None:
             attempts: list[Attempt] = []
-            found = policies(browser)
-            hard, _ = blocking(found)
             started = _start(browser, the_plan, transport, min(deadline, time.monotonic() + 2 * start_seconds()), attempts,
-                             hard)
+                             found)
             if started is None:
                 raise _Fallback(attempts, found)
             run, channel, session = started
@@ -2244,7 +2351,10 @@ def _diagnose(progress=None) -> dict:
     every = installed()
     browser = find(fresh=True)
     wait = start_seconds()
-    transport = _transport() if _transport() != "dump" else ("port" if osdep.WINDOWS else "pipe")
+    default_transport = _transport()
+    if default_transport == "dump":
+        default_transport = "port" if osdep.WINDOWS else "pipe"
+    transport = default_transport
     attempts: list[Attempt] = []
     found: dict = {}
     alternatives: list[dict] = []
@@ -2276,25 +2386,18 @@ def _diagnose(progress=None) -> dict:
             port = server.server_address[1]
             the_plan = Plan(("http", CHECK_HOST, port), rules=[f"MAP {CHECK_HOST}:{port} 127.0.0.1:{port}",
                                                                "MAP * ~NOTFOUND"])
-            order = ["base"] if hard else ["base", "fresh", "gpu", *(["headless"] if 0 < browser.major < 132 else []),
-                                           "origin"]
-            for variant in order:
-                left = began_all + CHECK_TIME - time.monotonic()
-                if left < 3:
-                    add(_step(f"start-{variant}", f"시작: {VARIANTS[variant]}", None, "진단 시간이 다 되어 건너뜀"))
-                    continue
-                attempt, run, channel, session = _try(browser, the_plan, transport, variant,
-                                                      time.monotonic() + min(wait, left) + 10, min(wait, left),
-                                                      _CheckSession)
-                attempts.append(attempt)
-                add(_step(f"start-{variant}", f"시작: {attempt.title}", attempt.kind == "ok", attempt.reason(),
-                          attempt.waited))
-                if session is not None:
-                    good = (attempt, run, channel)
-                    break
-                if attempt.kind in ("start", "profile"):
-                    break
-            last = good[0] if good else attempts[-1] if attempts else None
+
+            def observe(attempt):
+                add(_step(f"start-{attempt.variant}", f"시작: {attempt.title}", attempt.kind == "ok",
+                          attempt.reason(), attempt.waited))
+
+            started = _start(browser, the_plan, transport, began_all + CHECK_TIME, attempts, found,
+                             session_class=_CheckSession, observe=observe)
+            last = attempts[-1] if attempts else None
+            if started:
+                good = (last, started[0], started[1])
+            if last and last.variant == "pipe":
+                transport = "pipe"
             if transport == "port" and last is not None:
                 add(_step("port", "DevTools 주소 파일", last.port_after is not None,
                           f"{last.port_after:.1f}초 만에 생김" if last.port_after is not None
@@ -2313,17 +2416,16 @@ def _diagnose(progress=None) -> dict:
                 finally:
                     _close(run, channel)
                 _RECENT.clear()
-                _GOOD[browser.path] = attempt.variant
             else:
                 for key, title in (("data", "data: 시험 페이지"), ("local", "스크립트로 그리는 시험 페이지(이 PC 안)")):
                     add(_step(key, title, None, "브라우저를 제어하지 못해 건너뜀"))
-                for other in every:
-                    if other.name == browser.name or not other.choice:
+                for other in every if _may_switch(attempts, found) else ():
+                    if other.name == browser.name or not other.choice or _restricted(policies(other)):
                         continue
                     left = began_all + CHECK_TIME + 30 - time.monotonic()
                     if left < 3:
                         break
-                    a, run, channel, session = _try(other, the_plan, transport, "base",
+                    a, run, channel, session = _try(other, the_plan, default_transport, "base",
                                                     time.monotonic() + min(wait, left) + 10, min(wait, left),
                                                     _CheckSession)
                     ok, detail = a.kind == "ok", a.reason()
@@ -2332,9 +2434,7 @@ def _diagnose(progress=None) -> dict:
                             ok, detail, _ = _page(channel, the_plan, f"http://{CHECK_HOST}:{port}/", CHECK_TEXT)
                         finally:
                             _close(run, channel)
-                    hard_other, _ = blocking(policies(other))
-                    add(_step(f"other-{other.choice}", f"다른 브라우저: {other.label}", ok,
-                              (policy_sentence(hard_other[0], other.label) + " " if hard_other else "") + detail, a.waited))
+                    add(_step(f"other-{other.choice}", f"다른 브라우저: {other.label}", ok, detail, a.waited))
                     alternatives.append({"choice": other.choice, "label": other.label, "ok": ok})
         finally:
             server.shutdown()
@@ -2344,7 +2444,10 @@ def _diagnose(progress=None) -> dict:
     if browser is None:
         advice = NO_BROWSER
     elif not passed:
-        advice = _cause(browser, attempts, found, offer=False) if attempts else "시험 페이지를 읽지 못했습니다. 보고서를 IT 담당자에게 보여 주세요."
+        if good or (not attempts and not blocking(found)[0]):
+            advice = "시험 페이지를 읽지 못했습니다. 보고서를 IT 담당자에게 보여 주세요."
+        else:
+            advice = _cause(browser, attempts, found, offer=False)
         ready = [a["label"] for a in alternatives if a["ok"]]
         if ready:
             advice += f" {ready[0]}로는 읽을 수 있습니다: '사용할 브라우저'에서 고르세요."
@@ -2402,8 +2505,8 @@ def draw(source: dict, final: str, network: str, fragment: str = "",
     parts = urlsplit(drawn.url)
     if parts.scheme not in ("http", "https") or website._origin(drawn.url) != website._origin(final):
         raise website.Failed("브라우저로 읽지 못함: 페이지가 다른 주소로 이동했습니다", definite=True)
-    doc, _ = website._document(response_of(drawn.html), urlunsplit(parts._replace(fragment="")))
-    doc.app_root = False  # drawn: the mount point stays in the DOM; only its text decides now
+    doc = drawn.document
+    doc.rendered = True
     return doc, drawn
 
 

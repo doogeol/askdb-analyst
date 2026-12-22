@@ -34,7 +34,6 @@ TEXT = {
     "folder": "이 폴더는 askdb가 관리합니다.",
     "index": "목차는 askdb가 만듭니다.",
     "built_move": "AI가 만든 문서는 제자리에 둡니다. 복사본을 만들어 옮기세요.",
-    "built_delete": "AI가 만든 문서는 지우는 대신 '사용 안 함'으로 바꾸세요.",
     "page": "문서를 찾을 수 없습니다.",
     "dir": "폴더를 찾을 수 없습니다.",
     "exists": "같은 이름의 문서(폴더)가 이미 있습니다.",
@@ -881,7 +880,14 @@ def trash_folder(project: Project, make: bool = False) -> Path | None:
     return folder
 
 
-def delete(project: Project, path: str, type: str, sha=None) -> str:
+def refresh_index(project: Project) -> None:
+    """Refresh an existing automatic 목차. A locked index cannot undo a completed trash operation."""
+    with contextlib.suppress(OSError, wiki.WikiError):
+        if wiki.real_file(project.wiki / "index.md"):
+            wiki.write_index(project, existing_only=True)
+
+
+def delete(project: Project, path: str, type: str, sha=None, *, defer_index: bool = False) -> str:
     """Into `wiki/.trash/<id>/payload/` (one `osdep.replace`); nothing is removed for good."""
     with wiki.lock(project):
         if type not in ("page", "folder"):
@@ -892,8 +898,6 @@ def delete(project: Project, path: str, type: str, sha=None) -> str:
             page = wiki.read_page(rel, file)
             if page.kind == "index":
                 raise error(400, "system", TEXT["index"])
-            if page.meta.get("built_from"):
-                raise error(400, "system", TEXT["built_delete"])
             checked(page, sha)
             title, pages, size = page.title, 1, len(page.raw)
         else:
@@ -923,6 +927,8 @@ def delete(project: Project, path: str, type: str, sha=None) -> str:
         with contextlib.suppress(Exception):
             note_chat.to_trash(project, item, rel)
         follow(project, rel, None, folder=type == "folder")
+        if not defer_index:
+            refresh_index(project)
         return identifier
 
 
@@ -1153,6 +1159,7 @@ def restore(project: Project, identifier) -> str:
             with contextlib.suppress(Exception):
                 note_chat.from_trash(project, folder, wiki.nfc(rel), new_rel)
             osdep.rmtree(folder, ignore_errors=True)
+        refresh_index(project)
         return new_rel
 
 

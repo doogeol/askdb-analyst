@@ -138,10 +138,13 @@ def routes(ctx) -> list:
                                            any(wiki_fs.locate(project, item["path"], "folder").iterdir())):
                             raise wiki_fs.error(409, "not_empty", "폴더에 다른 자료가 있어 그대로 두었습니다.")
                         ids.append(wiki_fs.delete(project, item["path"], item["type"],
-                                                  item.get("sha") if item["type"] == "page" else None))
+                                                  item.get("sha") if item["type"] == "page" else None,
+                                                  defer_index=True))
                     removed.append(item["path"])
                 except (wiki.WikiError, OSError) as exc:
                     failed.append(failure(item, exc))
+            if removed:
+                wiki_fs.refresh_index(project)
             return ids, failed, removed
 
         ids, failed, removed = await gated(ctx, hub, project, False, run)

@@ -27,7 +27,7 @@ outside `app.js` (`tests/test_static.py` **[verified]**); tokens of ui §2 only.
 | E4 | **Free folders beside the four AI folders.** `terms/ rules/ topics/ sources/` stay fixed and flat; people make their own top-level folders (3 levels deep), with notes of a new kind `note`. | The build's rules (wiki §4.2–4.3) depend on the four flat folders; nothing in them changes. |
 | E5 | **`[[제목]]` links resolve by title**, not by path. Moving never breaks them; renaming rewrites them (with a preview). Standard markdown links and images stay relative paths and are rewritten on rename/move. | Titles are what people type; paths stay valid in any markdown reader. |
 | E6 | **Links, backlinks, search, rename-rewrite are computed on the server** (`wiki_links.py`, pure functions, pytest). The browser only resolves a typed target against a name map the server sent. | The repo has no JS test runner **[verified]**: rules that must have a test live in Python. |
-| E7 | **Delete = move to `wiki/.trash/`**, restorable. AI-built pages are not deleted but set `사용 안 함` (existing `reject`), or the next build would make them again. | Standing rule; wiki §4.3. |
+| E7 | **Delete = move to `wiki/.trash/`**, restorable for all authors. AI-built pages also offer `사용 안 함` (reject) to retain the file and exclude it from answers. | Wiki §4.3. |
 | E8 | **Images**: raster only, sniffed, content-addressed names under `wiki/assets/`, one read-only route. | Standing rule. |
 | E9 | Wiki pages do **not** go into the conversation tab strip. | The strip is "열린 대화" with answer states (ui §5.1, `tabs.js`, `test_tabs.py`); pages are routes already, so browser back/forward works. |
 | E10 | **Cut from 0.10**: graph view, unlinked mentions, footnotes, slash menu, HTML-table paste, page embeds (`![[…]]`), wiki tabs, EXIF removal. §14. | Each is either low value next to its cost or impossible under the rules (HTML paste needs `DOMParser`/`innerHTML`, both banned). |
@@ -138,7 +138,7 @@ depths that exist today.
 | move page | to a person's folder, or to a system folder (then `kind` is set to it; leaving one removes `kind`). **A page with `built_from` cannot leave its system folder** (400 `system`: "AI가 만든 문서는 제자리에 둡니다. 복사본을 만들어 옮기세요."). |
 | move folder | person's folders only; not into itself or a descendant; depth rule on the deepest child. |
 | duplicate | a page → `제목 (사본)`, same folder if allowed else `노트/`; the copy has no `built_from`, `auto_sha`, `sources`, markers stay as text, `status: draft`. |
-| delete | to trash. Page with `built_from` → refused (400 `system`: "AI가 만든 문서는 지우는 대신 '사용 안 함'으로 바꾸세요."). `index.md`, system folders, `assets`, `.trash` → refused. A folder goes with everything in it, unless it holds a `built_from` page (cannot: they do not leave system folders). |
+| delete | Move handwritten or generated pages and ordinary folders to the trash. Protect `index.md`, system folders, `assets` and `.trash`. Refresh the generated index after deletion and restoration. |
 | restore | back to the recorded `rel`; missing parents are made (validated again — `item.json` is data, not trusted); taken name → `-2` and the reply says where it went. |
 | purge | one trash item or all: the only permanent delete, a person's confirmed click (§6.6). |
 | pin / unpin | `local/wiki-pins.json`, ≤ 20, paths re-keyed by rename/move, dropped by delete. |
@@ -340,7 +340,7 @@ Keys: ↑/↓ move, → open or first child, ← close or parent, Home/End, type
 F2 rename, Delete → trash (dialog), Shift+F10 / menu key → the row's menu, `*` nothing.
 
 Row menu (also `⋯`): `열기` · `이름 바꾸기` · `옮기기…` · `복사본 만들기` · `고정`/`고정 해제` ·
-`삭제` (or `사용 안 함` for an AI-built page; nothing but `열기` for `index.md`). Folder: `새 노트`
+`삭제` (also `사용 안 함` for an AI-built page; nothing but `열기` for `index.md`). Folder: `새 노트`
 · `새 폴더` · `이름 바꾸기` · `옮기기…` · `삭제`. System folder: `새 노트` only.
 
 Drag (desktop pointer only, the pattern of `explorer.js`): a page or a person's folder onto a
@@ -682,7 +682,7 @@ operations: `test_new_note_and_folder` · `test_new_note_in_a_system_folder_take
 `test_moving_into_a_system_folder_sets_kind` · `test_duplicate_drops_ownership` ·
 `test_system_folders_and_index_cannot_be_changed`
 trash: `test_delete_moves_to_trash_and_restore_brings_back` ·
-`test_restore_to_a_taken_name_adds_a_suffix` · `test_a_built_page_is_not_deleted` ·
+`test_restore_to_a_taken_name_adds_a_suffix` · `test_built_page_goes_to_trash_with_history_and_can_be_restored_or_purged` ·
 `test_a_tampered_trash_item_cannot_write_outside` · `test_purge_removes_only_the_item` ·
 `test_trash_and_assets_are_never_pages`
 state: `test_pins_follow_rename_and_delete` · `test_drafts_are_kept_swept_and_private` ·

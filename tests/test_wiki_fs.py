@@ -476,12 +476,67 @@ def test_restore_to_a_taken_name_adds_a_suffix(project):
     assert wiki_fs.restore(project, token) == "a/b/x.md" and (project.wiki / "a" / "b" / "x.md").is_file()
 
 
-def test_a_built_page_is_not_deleted(project):
+@pytest.mark.parametrize("kind, status", [("term", "draft"), ("topic", "reviewed"), ("rule", "rejected"),
+                                          ("source", "draft")])
+def test_built_page_goes_to_trash_with_history_and_can_be_restored_or_purged(project, kind, status):
+    from askdb import share, wiki_history
+
+    (rel,) = built(project, "순매출", kind=kind)
+    file = project.wiki / rel
+    page = wiki.read_page(rel, file)
+    file.write_text(wiki.rewrite(page, {**page.meta, "status": status}), encoding="utf-8")
+    before = file.read_bytes()
+    sha = sha_of(project, rel)
+    assert meta_of(project, rel)["built_from"] and wiki.find(project, rel).status == status
+    assert wiki_history.keep_text(project, rel, "이전 글")
+    history = wiki_history.listing(project, rel)
+    sid, _ = share.create(project, rel, b"<p>page</p>", sha, "1d")
+    wiki_fs.pin(project, rel, True)
+    wiki_fs.draft_put(project, rel, sha, "저장하지 않은 글")
+
+    refused("stale", wiki_fs.delete, project, rel, "page", "0" * 64)
+    assert file.read_bytes() == before and wiki_fs.trash(project)["items"] == []
+    token = wiki_fs.delete(project, rel, "page", sha)
+    assert not file.exists() and wiki_fs.trash(project)["items"][0]["id"] == token
+    assert wiki_fs.pins(project) == [] and wiki_fs.draft_info(project, rel) is None
+    assert wiki_history.listing(project, rel) == []
+    assert not share.snapshot_path(project, sid).exists() and share.rows(project) == []
+    file.parent.rmdir()  # restore can re-create a missing system directory, too
+    assert wiki_fs.restore(project, token) == rel
+    assert file.read_bytes() == before and wiki_history.listing(project, rel) == history
+
+    token = wiki_fs.delete(project, rel, "page", sha)
+    wiki_fs.purge(project, token)
+    assert not file.exists() and wiki_fs.trash(project)["items"] == []
+    assert not (project.wiki / "index.md").exists()
+
+
+def test_delete_and_restore_do_not_overwrite_an_edited_index(project):
     (rel,) = built(project, "순매출")
-    before = snapshot(project.wiki)
-    exc = refused("system", wiki_fs.delete, project, rel, "page", sha_of(project, rel))
-    assert str(exc) == "AI가 만든 문서는 지우는 대신 '사용 안 함'으로 바꾸세요."
-    assert snapshot(project.wiki) == before and wiki_fs.trash(project)["items"] == []
+    assert wiki.write_index(project)
+    index = project.wiki / "index.md"
+    original = index.read_bytes().replace(b"# ", b"# Custom ", 1)
+    index.write_bytes(original)
+    assert not wiki.find(project, "index.md").owned
+    token = wiki_fs.delete(project, rel, "page", sha_of(project, rel))
+    assert index.read_bytes() == original
+    assert wiki_fs.restore(project, token) == rel and index.read_bytes() == original
+
+
+def test_locked_index_does_not_hide_a_completed_delete_or_restore(project, monkeypatch):
+    (rel,) = built(project, "새 노트")
+    assert wiki.write_index(project)
+    write = wiki.write_file
+
+    def locked(file, data):
+        if file == project.wiki / "index.md":
+            raise PermissionError("locked")
+        write(file, data)
+
+    monkeypatch.setattr(wiki, "write_file", locked)
+    token = wiki_fs.delete(project, rel, "page", sha_of(project, rel))
+    assert not (project.wiki / rel).exists()
+    assert wiki_fs.restore(project, token) == rel and (project.wiki / rel).is_file()
 
 
 def test_a_tampered_trash_item_cannot_write_outside(project, tmp_path, outside):

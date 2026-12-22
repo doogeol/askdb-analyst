@@ -130,6 +130,75 @@ def test_wiki_delete_undo_restores_original_notes(workspace, tmp_path, count):
         assert note.read_bytes() == body
 
 
+@pytest.mark.parametrize("how", ["row", "key", "mixed", "reviewed", "rejected", "fresh"])
+def test_wiki_direct_delete_for_every_author(workspace, tmp_path, how):
+    from askdb import wiki, wiki_fs
+    from askdb.config import Project
+
+    page = workspace()
+    project = Project(tmp_path / "work" / "shop")
+    wiki.write_pages(project, [{"kind": "term", "title": "정산", "key": "term-sales", "body": "composed",
+                               "tentative": False, "block": lambda link: "AI가 정리한 내용입니다.\n",
+                               "sources": [{"source": "s", "path": "p.md", "lines": "1-2", "sha256": "x"}]}],
+                     True, set())
+    built = "terms/정산.md"
+    human = wiki_fs.new_note(project, "", "사람")
+    ai = wiki_fs.new_ai_page(project, "", "새 AI 노트", "본문", "example")
+    if how in ("reviewed", "rejected"):
+        wiki.act(project, built, None, "review" if how == "reviewed" else "reject", None)
+    assert wiki.detail(project, built)["built"]
+    paths = [built, human, ai]
+    page.click("#tabs [data-view=wiki]")
+
+    def reveal(path):
+        parent = path.rsplit("/", 1)[0]
+        branch = page.locator(f'[data-key="wk-f {parent}"]')
+        if branch.get_attribute("aria-expanded") == "false":
+            branch.click()
+        return page.locator(f'[data-key="wk-p {path}"]')
+
+    row = reveal(built)
+    targets = [built]
+    if how == "fresh":
+        page.click("[data-key=wk-new-note]:visible")
+        page.fill("#wt-title", "빈노트")
+        page.click("#dlg [data-key=wt-ok]")
+        page.wait_for_selector("[data-key=wk-more]:visible")
+        fresh = next(p.rel for p in wiki.pages(project) if p.title == "빈노트")
+        paths.append(fresh)
+        targets = [fresh]
+        page.click("[data-key=wk-more]:visible")
+        page.locator("[data-key=wk-menu-delete]").click(timeout=2500)
+    elif how == "mixed":
+        targets = paths[:]
+        rows = [reveal(path) for path in targets]
+        page.locator(".wk-tbar").get_by_role("button", name="여러 개 선택", exact=True).click()
+        for item in rows:
+            item.click()
+        page.locator(".wk-pickbar").get_by_role("button", name="삭제", exact=True).click()
+    elif how == "key":
+        row.press("Delete")
+    elif how == "reviewed":
+        row.click()
+        page.click("[data-key=wk-more]:visible")
+        page.locator("[data-key=wk-menu-delete]").click(timeout=2500)
+    else:
+        row.click(button="right")
+        page.locator("#menu").get_by_text("삭제", exact=True).click(timeout=2500)
+
+    page.wait_for_selector("#dlg[open] [data-key=wt-ok]", timeout=2500)
+    assert "휴지통" in page.inner_text("#dlg") and "삭제하지 않는 항목" not in page.inner_text("#dlg")
+    before = {path: (project.wiki / path).read_bytes() for path in paths}
+    page.click("#dlg [data-key=wt-ok]")
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    undo.wait_for()
+    assert all((project.wiki / path).exists() == (path not in targets) for path in paths)
+    assert len(wiki_fs.trash(project)["items"]) == len(targets)
+    undo.click()
+    page.locator("#toasts").get_by_text("되살렸습니다", exact=True).wait_for()
+    assert {path: (project.wiki / path).read_bytes() for path in paths} == before
+
+
 @pytest.fixture
 def editing_note(workspace, tmp_path):
     from askdb.config import Project

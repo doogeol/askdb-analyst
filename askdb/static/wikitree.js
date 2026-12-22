@@ -634,10 +634,10 @@ export function createTree(host) {
         ...ao.itemItems("wiki", [p.path]),
         { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => host.mindmap({ type: "notes", paths: [p.path] }, { what: `노트 '${p.title}'`, title: p.title }) },
         "sep",
-        p.built ? (p.status === "rejected"
+        p.built && (p.status === "rejected"
           ? { label: "되살리기", icon: "history", onSelect: () => host.restore(p) }
-          : { label: "사용 안 함", icon: "archive", danger: true, onSelect: () => host.reject(p) })
-          : { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
+          : { label: "사용 안 함", icon: "archive", onSelect: () => host.reject(p) }),
+        { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
     } else if (row.system) {
       items = [{ label: "새 노트", icon: "plus", onSelect: () => newNote({ folder: row.path }) },
@@ -878,10 +878,6 @@ export function createTree(host) {
   function remove(row) {
     if (row.type === "trash" || (row.type === "page" && row.p.kind === "index")) return;
     if (row.type === "folder" && row.system) return;
-    if (row.type === "page" && row.p.built) {
-      if (row.p.status !== "rejected") host.reject(row.p);
-      return;
-    }
     deleteDialog(itemOf(row), neighbour(row));
   }
 
@@ -1202,20 +1198,9 @@ export function createTree(host) {
 
   const MAX_DELETE = 500;   // items in one request (web_wiki_organize.delete_many)
 
-  // One confirmation for one item or many. AI-built pages are separate. Unsaved edits are discarded
-  // only for items actually sent to the trash. One request per 500, the tree updated at once and read
-  // again afterwards (also after a failure: what the server did is shown), other windows told, undo from the trash.
-  function deleteItems(list, nextId = "") {
-    const blockers = [], items = [];
-    for (const item of list) {
-      if (item.type === "page" && item.built) blockers.push({ item, why: "AI가 만든 문서는 ‘사용 안 함’으로 내립니다" });
-      else items.push(item);
-    }
-    if (!items.length) {
-      const [first] = blockers;
-      if (first) toast(`'${first.item.title}' 삭제하지 않았습니다. ${first.why}.`, { ms: 7000 });
-      return;
-    }
+  // Handwritten and generated pages use the same trash. Discard only the edits actually removed.
+  function deleteItems(items, nextId = "") {
+    if (!items.length) return;
     const one = items.length === 1 ? items[0] : null;
     const folders = items.filter((i) => i.type === "folder");
     const inside = folders.reduce((n, i) => n + (i.count || 0), 0);
@@ -1225,9 +1210,6 @@ export function createTree(host) {
     app.api(`${app.base()}/wiki/shares`).then((found) => {
       shared.hidden = !found.links.some((link) => items.some((i) => link.path === i.path || (i.type === "folder" && link.path.startsWith(`${i.path}/`))));
     }).catch(() => {});
-    const held = blockers.length > 0 && [h("p", null, `삭제하지 않는 항목 ${num(blockers.length)}개`),
-      h("ul", { class: "wk-linklist" }, blockers.slice(0, 5).map((b) => h("li", null, h("span", { class: "wk-ltitle" }, b.item.title), h("span", { class: "wk-ln" }, b.why))),
-        blockers.length > 5 && h("li", null, `외 ${num(blockers.length - 5)}개`))];
     const dialog = openDialog({
       onClose: shut.onClose,
       guard: () => !submit.disabled,
@@ -1236,7 +1218,7 @@ export function createTree(host) {
         : `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
       inside > 0 && h("p", null, one ? `'${one.title}' 안의 문서 ${num(inside)}개도 함께 옮깁니다.` : `폴더 ${num(folders.length)}개 안의 문서 ${num(inside)}개도 함께 옮깁니다.`),
       items.some((item) => host.dirtyUnder(item.path)) && h("p", null, "저장하지 않은 변경은 사라집니다. 휴지통에서는 마지막 저장본만 복원할 수 있습니다."),
-      shared, held],
+      shared],
       footer: [btn("취소", () => { if (!submit.disabled) dialog.close(); }, { attrs: { autofocus: true } }), submit],
       onSubmit: () => {
         busy(submit, async () => {
@@ -1741,7 +1723,10 @@ export function createTree(host) {
 
   return {
     el, bound, bar, pager, windowOf, paint, reveal, newNote, noteFolders, newFolder, uploadHtml, openTrash,
-    // The title dialog of a page that is open in the editor.
+    // Page actions are also available when the tree is hidden (mobile or a search result).
+    deletePage: (p) => {
+      if (p.kind !== "index" && p.path === host.current()) deleteItems([itemOf({ type: "page", p })]);
+    },
     renamePage: (p) => rename({ type: "page", p }),
     convertPage: (p) => convertDialog({ type: "page", path: p.path, title: p.title, built: !!p.built, p }),
     selected: () => selected,

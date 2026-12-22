@@ -108,7 +108,7 @@ def kill_tree(pid: int, running: bool, force: bool = True) -> None:
         taskkill = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, **hidden_options())
 
 
 async def terminate(proc) -> None:
@@ -824,6 +824,13 @@ def lock(file) -> None:
         import fcntl
 
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def handle_of_fd(fd: int) -> int:
+    """Borrow the Windows handle owned by a C file descriptor, for an explicit child handle list."""
+    import msvcrt
+
+    return msvcrt.get_osfhandle(fd)
 
 
 def fd_of_handle(handle: int) -> int:

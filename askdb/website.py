@@ -60,6 +60,7 @@ HIDDEN_TAGS = SKIP_TAGS - {"nav", "footer"}
 BLOCK_TAGS = set("p div br li tr h1 h2 h3 h4 h5 h6 ul ol table section article header aside main "
                  "blockquote pre dl dt dd hr form figure figcaption caption address".split())
 JS_ONLY = "JavaScript로 그리는 페이지(본문 없음)"
+FRAME_HINT = "페이지 안에 다른 화면(프레임)이 있습니다. 본문이 있는 페이지 주소를 직접 등록하세요."
 JS_HINT = (" - 자료 설정에서 'JavaScript로 그리는 페이지 읽기(이 PC의 Edge/Chrome 사용)'를 켜면 "
            "브라우저로 그려서 읽습니다")
 WHOLE = "(사이트 전체)"
@@ -513,6 +514,10 @@ class Extracted:
     has_script: bool = False
     app_root: bool = False  # a mount point of a script app (#root, #app, __NEXT_DATA__, "enable JavaScript")
     error: bool = False
+    has_body: bool = False  # actual text beyond a title, site header or loading indicator
+    login: bool = False  # evidence of a sign-in screen, not a guess from the length
+    has_frame: bool = False
+    rendered: bool = False
 
 
 # Signs that a script draws the page: the mount points of React, Vue, Next, Nuxt, Gatsby, Angular, Svelte,
@@ -523,12 +528,30 @@ APP_ATTRS = {"ng-app", "data-reactroot", "ng-version", "data-server-rendered", "
 NOSCRIPT_ASK = re.compile(r"(enable|turn on|need|requires?)\W+(\w+\W+){0,3}javascript|javascript\W+(\w+\W+){0,3}"
                           r"(required|enabled|disabled|needed)|자바\s*스크립트|javascript\s*(를|을|가|이)", re.I)
 APP_TEXT = 600  # characters: an app root with less text than this is a shell
+HEADINGS = {"header", "h1", "h2", "h3", "h4", "h5", "h6"}
+LOADING = re.compile(r"(?:loading(?:,? please wait)?|please wait|잠시만? 기다려 ?주세요|"
+                     r"(?:페이지를? |데이터를? |내용을? )?(?:로딩|(?:불러오는|로딩|처리|준비) ?중(?:입니다)?))", re.I)
+SIGN_IN = re.compile(r"(?:로그인(?:이 필요(?:합니다)?|해 ?주세요)?|(?:please )?(?:log ?in|sign ?in)"
+                     r"(?: required| to continue)?)[ .!]*", re.I)
 
 
 def js_drawn(doc: Extracted) -> bool:
     """A page whose text was not in the HTML the server sent: scripts and almost no text, or the mount point of
     a script app with little text. Such a page is read by drawing it in the browser (webrender)."""
+    if doc.rendered:  # a mounted app keeps its scripts even after drawing a short answer
+        return not doc.has_body
     return (doc.has_script and len(doc.text) < 200) or (doc.app_root and len(doc.text) < APP_TEXT)
+
+
+def body_hint(doc: Extracted, blocked: list[str]) -> str:
+    """An empty DOM alone is not evidence of a login requirement."""
+    if doc.login:
+        return "로그인 화면이 표시됐습니다. 실시간 읽기는 로그인하지 않은 임시 브라우저를 사용합니다."
+    if doc.has_frame:
+        return FRAME_HINT
+    if blocked:
+        return "브라우저로 열었지만 본문이 없습니다. 차단된 요청이 있습니다. 브라우저로 읽기 설정에서 허용한 호스트를 확인하세요."
+    return "브라우저로 열었지만 본문이 없습니다. 브라우저로 읽기 설정에서 그리기를 기다리는 최대 시간을 늘려 보세요."
 
 
 def _squash(parts: list[str]) -> str:
@@ -544,6 +567,8 @@ class _Parser(HTMLParser):
         self.hrefs: list[str] = []
         self.base: str | None = None
         self.skip, self.in_title = 0, False
+        self.heading = self.form = 0
+        self.form_body = False
         self.hidden = 0  # inside script, style ...: no words of a link come from there
         self.noscript = 0
         self.words: list[list[str]] = []  # the words of each link of `hrefs`
@@ -561,6 +586,11 @@ class _Parser(HTMLParser):
             self.doc.app_root = True
         self.skip += tag in SKIP_TAGS
         self.hidden += tag in HIDDEN_TAGS
+        self.heading += tag in HEADINGS
+        self.form += tag == "form"
+        if not self.skip:
+            self.doc.has_frame |= tag in ("frame", "iframe")
+            self.doc.login |= tag == "input" and a.get("type", "").lower() == "password"
         link = a.get("href") if tag == "a" else a.get("src") if tag in ("frame", "iframe") else None
         if link and len(self.hrefs) < MAX_LINKS and "nofollow" not in a.get("rel", "").lower():
             self.hrefs.append(link.strip())
@@ -606,6 +636,10 @@ class _Parser(HTMLParser):
 
     def handle_endtag(self, tag):
         self.in_title = False
+        if tag in HEADINGS:
+            self.heading = max(self.heading - 1, 0)
+        if tag == "form":
+            self.form = max(self.form - 1, 0)
         if tag == "noscript":
             self.noscript = max(self.noscript - 1, 0)
         if tag == "a":
@@ -643,6 +677,15 @@ class _Parser(HTMLParser):
             self.title.append(data)
         elif not self.skip:
             words = " ".join(data.split())
+            if words and not self.doc.has_body and not self.heading:
+                candidate = words.strip(" .…\u200b\ufeff")
+                if SIGN_IN.fullmatch(candidate):
+                    self.doc.login = True
+                elif candidate and not LOADING.fullmatch(candidate):
+                    if self.form:
+                        self.form_body = True
+                    else:
+                        self.doc.has_body = True
             if data[:1].isspace():
                 words = " " + words
             if data[-1:].isspace() and words != " ":
@@ -660,6 +703,7 @@ def extract(html: str, base: str) -> Extracted:
     except Exception:
         parser.doc.error = True
     doc = parser.doc
+    doc.has_body |= parser.form_body and not doc.login
     cells = "".join(parser.out).split("\0")
     text = " | ".join(part.strip(" \n") for part in cells)
     doc.text = "\n".join(filter(None, (" ".join(line.split()) for line in text.split("\n"))))
@@ -975,11 +1019,11 @@ def check(url: str, network: str, source: dict | None = None) -> str:
         if source and webrender.wanted(source, doc):
             job.pace()
             try:
-                doc = webrender.draw(source, final, network, webrender.fragment_of(source))[0]
+                doc, drawn = webrender.draw(source, final, network, webrender.fragment_of(source))
             except Failed as exc:
                 raise RuntimeError(exc.reason) from None
-            if not doc.text.strip():
-                raise RuntimeError("브라우저로 그려도 본문이 없습니다 (로그인이 필요한 화면이거나 기다리는 시간이 짧을 수 있습니다)")
+            if not doc.has_body:
+                raise RuntimeError(body_hint(doc, drawn.blocked))
             return final
     if js_drawn(doc):
         raise JsOnly(JS_ONLY)

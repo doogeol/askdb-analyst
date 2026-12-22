@@ -17,14 +17,7 @@ from askdb import web, webrender
 
 HERE = Path(__file__).parent
 STATIC = Path(web.STATIC)
-BROWSER = webrender.find()
-needs_browser = pytest.mark.skipif(BROWSER is None, reason="no Edge, Chrome or Chromium here")
-
-
-@pytest.fixture(autouse=True)
-def _drivable(drivable_browser):
-    """Skipped (with the reason) where the browser found cannot be driven: a Linux runner's Edge/Chrome without a
-    usable sandbox ('sandbox is owned by root and has mode 4755')."""
+needs_browser = pytest.mark.usefixtures("drivable_browser")
 
 
 @pytest.fixture(scope="module")
@@ -37,6 +30,9 @@ def site(tmp_path_factory):
     for name in ("layoutqa_harness.html", "layoutqa_harness.js"):
         shutil.copy(HERE / name, folder / name)
     class Quiet(http.server.SimpleHTTPRequestHandler):
+        # Reuse connections for the stylesheets and modules before headless Chrome dumps the DOM.
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *args):
             pass
 
@@ -51,8 +47,9 @@ def run(site, corpus, width, dark=False):
     base, folder = site
     url = f"{base}/layoutqa_harness.html?c={corpus}&w={width}{'&dark=1' if dark else ''}"
     profile = folder / f"profile-{corpus}-{width}-{int(dark)}"
-    done = subprocess.run([BROWSER.path, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
-                           "--disk-cache-size=1", "--virtual-time-budget=6000", f"--window-size={width + 40},900", "--dump-dom", url],
+    done = subprocess.run([webrender.find().path, "--headless=new", "--disable-gpu", "--no-first-run",
+                           f"--user-data-dir={profile}", "--disk-cache-size=1", "--virtual-time-budget=6000",
+                           f"--window-size={width + 40},900", "--dump-dom", url],
                           capture_output=True, text=True, encoding="utf-8", timeout=120)
     found = re.search(r'<pre id="qa">(.*?)</pre>', done.stdout, re.S)
     assert found, done.stderr[-400:] + done.stdout[-400:]

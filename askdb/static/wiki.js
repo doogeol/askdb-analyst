@@ -2001,7 +2001,9 @@ function barOf(found, edit, view, editable) {
     ...(edit && view !== "read" ? [{ label: "고치기 전으로", icon: "undo", key: "wk-revert", disabled: edit.ed.value() === edit.opened,
       onSelect: () => replaceText(edit, edit.opened) }] : []),
     ...(found.kind !== "index" ? [{ label: "이전 버전", icon: "history", key: "wk-history", onSelect: openHistory }, "sep"] : []),
-    { label: "단축키", icon: "help", hint: "?", key: "wk-keys", onSelect: openKeys }]), { cls: "small" });
+    { label: "단축키", icon: "help", hint: "?", key: "wk-keys", onSelect: openKeys },
+    ...(found.kind !== "index" ? ["sep", { label: "삭제", icon: "trash", key: "wk-menu-delete", danger: true,
+      onSelect: () => tree.deletePage(found) }] : [])]), { cls: "small" });
   more.setAttribute("data-key", "wk-more");
   more.setAttribute("aria-haspopup", "menu");
   const assist = (compact || app.state.mode !== "app") && editable && app.state.status?.ai ? assistButton() : null;

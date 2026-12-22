@@ -68,7 +68,9 @@ jobs:
           if (!(Test-Path $env:ASKDB_TEST_POWERSHELL)) { throw "Missing Windows PowerShell" }
           python -m pytest -v --tb=short tests/test_outlook_live.py tests/test_mail_view.py tests/test_parallel_sources.py tests/test_mail_report.py tests/test_pst.py tests/test_pick.py tests/test_web_pick.py tests/test_repo_publish.py::test_selected_sync_preserves_unselected_repository_and_folder_snapshots tests/test_release_notes.py
       - name: Check live website reading and automatic browser recovery on Windows
-        run: python -m pytest -v -rs --tb=short tests/test_live_render.py -k "live_check or a_real_browser_reads_the_js_only_page"
+        run: python -m pytest -v -rs --tb=short tests/test_live_render.py tests/test_live_body.py tests/test_windows_pipe.py -k "live_check or a_real_browser_reads_the_js_only_page"
+      - name: Check single and mixed wiki deletion and restoration on Windows
+        run: python -m pytest -v -rs --tb=short tests/test_wiki_fs.py tests/test_wiki_bulk.py
       - name: Check weekends and named holidays in the calendar and wiki
         run: python -m pytest -v -rs --tb=short -m browser tests/browser/test_calendar_browser.py
       - name: Check parallel SQL, scoped reads, holidays and sticky attachments

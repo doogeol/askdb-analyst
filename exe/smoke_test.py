@@ -10,6 +10,7 @@ import argparse
 import base64
 import contextlib
 import glob
+import hashlib
 import http.cookiejar
 import io
 import json
@@ -628,6 +629,38 @@ def evaluation_and_wiki(api):
     check(wiki["pages"] == [] and wiki["plan"]["documents"] > 0 and not wiki["build"]["running"], wiki)
 
 
+def wiki_trash(api, project):
+    """Exercise the server in the executable with a built page and a new note. No model required."""
+    step("wiki: delete, restore and bulk-delete an AI-built page and a new note")
+    wiki = api + "/wiki"
+    folder = project / "wiki"
+    built = "terms/ai-smoke.md"
+    block = "# AI 문서"
+    digest = hashlib.sha256(block.encode()).hexdigest()
+    (folder / built).parent.mkdir(parents=True, exist_ok=True)
+    (folder / built).write_bytes((
+        "---\ntitle: AI 문서\nkind: term\nstatus: draft\nbuilt_from: smoke\n"
+        f"auto_sha: {digest}\n---\n<!-- askdb:auto:start -->\n{block}\n<!-- askdb:auto:end -->\n"
+    ).encode())
+    note = call(wiki + "/tree/note", {"folder": "", "title": "새 노트"})["path"]
+    items = []
+    for path in (built, note):
+        url = wiki + "/pages/" + urllib.parse.quote(path)
+        before = call(url)
+        check(before["built"] == (path == built) and before["ai"] == (path == built), before)
+        item = {"path": path, "type": "page", "sha": before["sha"]}
+        items.append(item)
+        token = call(wiki + "/tree/delete", item)["id"]
+        check(not (folder / path).exists() and path not in [p["path"] for p in call(wiki)["pages"]], path)
+        check(token in [t["id"] for t in call(wiki + "/trash")["items"]], token)
+        restored = call(f"{wiki}/trash/{token}/restore", {})
+        check(restored["path"] == path and call(url)["sha"] == before["sha"], restored)
+    result = call(wiki + "/tree/delete-many", {"items": items})
+    check(result["removed"] == [built, note] and not result["failed"] and len(result["ids"]) == 2, result)
+    for token in result["ids"]:
+        call(f"{wiki}/trash/{token}/purge", {})
+
+
 def selected_pictures(api, document):
     """Select two of three pictures returned by a real question, then check both scopes."""
     step("related pictures: select, remove from one answer, exclude from sync and restore")
@@ -726,6 +759,7 @@ def new_features(base, api, project, data):
     backup_and_restore(base, api, project, source, kid)
     evaluation_and_wiki(api)
     media_and_files(base, api, data)
+    wiki_trash(api, project)
 
 
 def ticket_sign_in(askdb, project, work):
@@ -759,7 +793,24 @@ def ticket_sign_in(askdb, project, work):
         server.close()
 
 
+def browser_smoke(base, expected):
+    result = call(base + "/api/settings/live/browser-check", {})
+    browser = result.get("browser") or ""
+    check(browser == expected or browser.startswith(expected + " "), browser)
+    check(result["ok"] and any(s["key"] == "local" and s["ok"] for s in result["steps"]), result["report"])
+    step(f"headless browser: {browser}, local script page")
+
+
 def web_app(askdb, project, packaged, data, log, work, check_browser=None):
+    if check_browser and sys.platform == "win32":
+        # Exercise the actual .exe with no port file or fallback browser, then test normal defaults.
+        direct = Server(askdb, "web", str(project.parent), "--no-open",
+                        env={**askdb.env, "ASKDB_RENDER_TRANSPORT": "pipe"})
+        try:
+            step("Windows private pipe")
+            browser_smoke(open_page(direct.wait_for(ADDRESS)), check_browser)
+        finally:
+            direct.close()
     server = Server(askdb, "web", str(project.parent), "--no-open")
     try:
         base = open_page(server.wait_for(ADDRESS))
@@ -767,12 +818,7 @@ def web_app(askdb, project, packaged, data, log, work, check_browser=None):
         status = call(base + "/api/status")
         check(status["version"] == VERSION, f"version {status['version']}, expected {VERSION}")
         if check_browser:
-            # Exercise the packaged app on a local page that only has text after JavaScript runs.
-            result = call(base + "/api/settings/live/browser-check", {})
-            browser = result.get("browser") or ""
-            step(f"headless browser: {browser}, local script page")
-            check(browser == check_browser or browser.startswith(check_browser + " "), browser)
-            check(result["ok"] and any(s["key"] == "local" and s["ok"] for s in result["steps"]), result["report"])
+            browser_smoke(base, check_browser)
         snippet = json.loads(fetch(api))["mcp"]["claude"]
         check(snippet.startswith("claude mcp add askdb -- "), snippet)
         check(not packaged or "-m askdb" not in snippet, snippet)

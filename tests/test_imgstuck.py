@@ -74,15 +74,18 @@ def test_progress_counts_each_picture_as_it_ends_and_names_the_one_being_read(pi
     monkeypatch.setattr(imgjob, "PER_RUN", 6)
     fake = FakeVision(TIMING)
     gate = asyncio.Semaphore(0)
+    ready = asyncio.Semaphore(0)
     seen = []
 
     async def call(prompt, sent):
+        ready.release()
         await gate.acquire()
         return await fake(prompt, sent)
 
     async def main():
         imgjob.start(pictures, call, "corp/vision", endpoint=lambda: "E")
-        await asyncio.sleep(0.3)
+        for _ in range(imgjob.CONCURRENCY):  # planning 300 pictures may take longer on a busy runner
+            await asyncio.wait_for(ready.acquire(), timeout=10)
         first = imgjob.state(pictures)
         seen.append((first, imgjob.describe(first, SUPPORT, imgjob.consent(pictures), True, {"pending": 6})))
         for n in range(1, 7):  # one answer at a time: the count follows each

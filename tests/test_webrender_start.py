@@ -301,7 +301,7 @@ def test_a_policy_that_forbids_remote_debugging_is_named_and_nothing_else_is_tri
         webrender.render(target, "private", browser=fake.browser)
     said = str(caught.value)
     assert "이 PC의 정책(RemoteDebuggingAllowed)이 막고 있습니다: IT 담당자에게" in said and "우회하지 않습니다" in said
-    assert len(fake.starts) == 1 and "새 프로필로 다시" not in said and "--disable-gpu 없이" not in said
+    assert not fake.starts and "새 프로필로 다시" not in said and "--disable-gpu 없이" not in said
 
 
 def test_headless_policy_is_a_hard_block_too(tmp_path, scratch, wait, target, monkeypatch):
@@ -309,18 +309,18 @@ def test_headless_policy_is_a_hard_block_too(tmp_path, scratch, wait, target, mo
     fake = Fake(tmp_path, exits())
     with pytest.raises(webrender.RenderError) as caught:
         webrender.render(target, "private", browser=fake.browser)
-    assert "이 PC의 정책(HeadlessMode)이 막고 있습니다" in str(caught.value) and len(fake.starts) == 1
+    assert "이 PC의 정책(HeadlessMode)이 막고 있습니다" in str(caught.value) and not fake.starts
 
 
-def test_developer_tools_policy_is_the_likely_cause_without_a_port(tmp_path, scratch, wait, target, monkeypatch):
+def test_disabled_developer_tools_prevents_a_launch(tmp_path, scratch, wait, target, monkeypatch):
     wait.value = 2
     monkeypatch.setattr(webrender, "POLICY_READER", reader({"DeveloperToolsAvailability": 2}))
     fake = Fake(tmp_path, "sleep 60")
     with pytest.raises(webrender.RenderError) as caught:
         webrender.render(target, "private", browser=fake.browser)
     said = str(caught.value)
-    assert "이 PC의 정책(DeveloperToolsAvailability)이 막고 있을 가능성이 큽니다" in said
-    assert len(fake.starts) == 2  # a possible policy is no proof: the second start still happens
+    assert "이 PC의 정책(DeveloperToolsAvailability)이 막고 있습니다" in said
+    assert not fake.starts
 
 
 def test_policy_values_that_may_name_a_company_are_only_marked_as_set(tmp_path, scratch, wait, target, monkeypatch):

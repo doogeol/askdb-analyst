@@ -683,11 +683,13 @@ class Reader:
             self._robots(site)
             final, response = job.get(url)
             doc, _ = website._document(response, final)
-            doc, drawn = self._draw(site, final, doc)
+            doc, drawn = self._draw(site, final, doc, start=url == site.start)
         if doc.error:
             raise website.Failed("HTML 해석 실패")
         if doc.noindex:
             raise website.Failed("페이지가 색인을 원하지 않습니다(noindex)")
+        if doc.has_frame and not doc.has_body:
+            raise website.Failed(website.FRAME_HINT)
         links, anchors = self._links(job, doc, exclude=final)
         page = {"source": site.name, "url": final, "fetched_at": _now(),
                 "title": _clean(doc.title)[:500].replace("\n", " "), "text": _clean(doc.text),
@@ -697,7 +699,7 @@ class Reader:
             page["render_ms"] = int(getattr(doc, "render_ms", 0) or 0)
         return page
 
-    def _draw(self, site: _Site, final: str, doc) -> tuple[object, bool]:
+    def _draw(self, site: _Site, final: str, doc, *, start: bool = False) -> tuple[object, bool]:
         """A page whose static HTML has almost no text but script or app roots (#root, #app, __NEXT_DATA__, a
         noscript that asks for JavaScript) is opened in the PC's Edge/Chrome when the source allows it (per-source
         consent, `render`). The drawing takes one request of the budget and waits its turn like any request; the
@@ -725,7 +727,8 @@ class Reader:
         drawn = None
         began = time.monotonic()
         try:
-            drawn_doc, drawn = webrender.draw(site.source, final, site.job.network, seconds=left)
+            fragment = webrender.fragment_of(site.source) if start else ""
+            drawn_doc, drawn = webrender.draw(site.source, final, site.job.network, fragment=fragment, seconds=left)
             drawn_doc.render_ms = int((time.monotonic() - began) * 1000)
         finally:
             webrender.METER.reset(token)
@@ -734,8 +737,8 @@ class Reader:
                 site.job.last = max(site.job.last, time.monotonic())  # the next request waits after the drawing
                 site.requests += max(used - 1, 0)
                 site.bytes += meter["bytes"]
-        if website.js_drawn(drawn_doc) and not drawn_doc.links:
-            raise website.Failed("브라우저로 열었지만 본문이 없습니다(로그인이 필요한 화면일 수 있습니다)")
+        if not (drawn_doc.error or drawn_doc.noindex or drawn_doc.has_body):
+            raise website.Failed(website.body_hint(drawn_doc, drawn.blocked))
         return drawn_doc, True
 
     @staticmethod
