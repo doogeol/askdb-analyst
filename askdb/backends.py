@@ -2616,6 +2616,7 @@ class Session:
             except ValueError:
                 continue
             seen = True
+            timing.trace(event)
             if event.get("t") == "query":
                 run.queries.append(event["sql"])
                 if self.on_query:
@@ -3522,8 +3523,10 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                                         retry.ended)
 
         async def one_try(prompt: str, watch, seen: list) -> Run:
+            timing.phase("model")
             with explained(label):
                 run = await (turn.run(prompt, watch, deadline) if turn else session.run(prompt, watch, deadline))
+            timing.phase("other")
             seen.append(run)
             if (timeline := timing.current()) is not None and run.started_w:
                 timing.from_trace(timeline, run.events, run.started_w, run.ended_w or time.time(), run.steps)
@@ -3700,8 +3703,10 @@ async def _ask_plain(project, question: str, history: list, choice: Choice, on_p
 
             async def once() -> tuple[Run, str]:
                 seen.clear()
+                timing.phase("model")
                 with explained(label):
                     run = await (turn.run(send, None, deadline) if turn else session.run(send, None, deadline))
+                timing.phase("other")
                 seen.append(run)
                 check_violation(run, label, key)
                 if run.report is not None or run.queries or run.tool_events or run.web:  # nothing to call: never expected

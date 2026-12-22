@@ -61,13 +61,20 @@ def test_every_address_is_one_of_the_routes():
     assert after_rid <= {"/ledger", "/wiki", "/report.md", "${path}"}, after_rid
     acts = re.findall(r"\bact\([^,]+, [^,]+, (\"[^\"]*\"|`[^`]*`)", js)
     allowed = {'"/clarify"', '"/plan"', '"/approve"', '"/stop"', '"/continue"', '""',
-               "`/questions/${encodeURIComponent(q.id)}/redo`", '"/write-now"', "`/questions/${q}/skip`",
-               "`/questions/${q}/retry`"}
+               "`/questions/${encodeURIComponent(q.id)}/redo`", '"/write-now"'}
     assert acts and set(acts) <= allowed, set(acts) - allowed
     assert {'"/clarify"', '"/plan"', '"/approve"', '"/stop"', '"/continue"'} <= set(acts)
     assert '"/plan", "PUT"' in js and '"", "DELETE"' in js and '/mode`, "PUT"' in js
     assert '"/api/research/settings", "PUT"' in js
     assert "fetch(" not in js.replace("downloadFrom(", "")  # every request goes through app.api (or ui.downloadFrom)
+
+
+def test_a_quiet_subquestion_does_not_change_the_card_or_offer_recovery_actions():
+    js = text("research.js")
+    assert '"watch"' in js[js.index("const VOLATILE"):js.index("const latest")]
+    assert "view.watch" not in js and "rs-watch" not in js and "_watch:" not in js
+    assert "이 하위 질문 건너뛰기" not in js
+    assert "조사하지 못했습니다" in js and "view.error" in js and "q.error" in js
 
 
 def test_links_to_the_web_go_through_the_app():

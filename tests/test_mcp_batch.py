@@ -205,3 +205,162 @@ def test_a_real_server_answers_a_batch_over_stdio(project, trace):
     assert tools == ["run_sql", "report"]
     assert [r["rows"] for r in json.loads(out)["results"]] == [[[1]], [[2]]]
     assert [e["t"] for e in lines(trace)] == ["listed", "query", "query", "took"]
+
+
+def test_parallel_selects_keep_trace_results_and_reader_in_request_order(project, trace, monkeypatch):
+    import threading
+
+    slow = threading.Event()
+    fast = threading.Event()
+    run = mcp_server.run_query
+    seen = []
+
+    def query(path, sql, *args, **kwargs):
+        if sql == "SELECT 1":
+            slow.set()
+            assert fast.wait(3), "a second SELECT should finish while the first is blocked"
+        elif sql == "SELECT 2":
+            assert slow.wait(3)
+            result = run(path, sql, *args, **kwargs)
+            fast.set()
+            return result
+        return run(path, sql, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_server, "run_query", query)
+    statements = ["SELECT 1", "SELECT 2", "SELECT nope", "SELECT 4", "SELECT 5"]
+    info = {}
+    data = mcp_server._run_batch(project, statements, 10, trace, info, lambda sql, rows: seen.append(sql))
+    assert info["n"] == 5 and [event["sql"] for event in lines(trace)] == statements
+    assert seen == [statements[i] for i in (0, 1, 3, 4)]
+    assert [row.get("rows") for row in json.loads(data)["results"]] == [[[1]], [[2]], None, [[4]], [[5]]]
+
+
+def test_interrupting_one_duckdb_read_leaves_the_other_locked_and_usable(project, trace, monkeypatch):
+    """Two real read-only connections overlap, with a short timer only on the expensive one."""
+    import threading
+    from askdb import db
+
+    both_open = threading.Barrier(2)
+    connect, run = db.duckdb.connect, db.run_query
+    expensive = "SELECT sum(i % 13) FROM range(500000000) AS t(i)"
+    sibling = ("SELECT sum(i % 2), current_setting('lock_configuration'), current_setting('enable_external_access') "
+               "FROM range(40000000) AS t(i)")
+
+    def together(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        try:
+            both_open.wait(timeout=10)  # neither connection can be closed before both are open
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def timed(path, sql, *args, **kwargs):
+        if sql == expensive:
+            kwargs.update(timeout=0.04, late="첫 번째 조회 시간 초과")
+        return run(path, sql, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db.duckdb, "connect", together)
+        patch.setattr(mcp_server, "run_query", timed)
+        data = mcp_server._run_batch(project, [expensive, sibling], 10, trace, {})
+    stopped, finished = json.loads(data)["results"]
+    assert stopped["error"] == "첫 번째 조회 시간 초과"
+    assert finished["rows"] == [[20000000, True, False]]
+    assert [event["sql"] for event in lines(trace)] == [expensive, sibling]
+    # The next sync can open the same file for writing after the batch.
+    with connect(str(project.warehouse)) as writer:
+        assert writer.execute("SELECT sum(amount) FROM model.shop__orders").fetchone() == (425,)
+
+
+def test_batch_stops_scheduling_at_the_shared_deadline(project, trace, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    now = [100.0]
+    ready = threading.Barrier(2)
+    statements = [f"SELECT {i}" for i in range(5)]
+    seen = []
+
+    def run(path, sql, *args, **kwargs):
+        assert kwargs["timeout"] == 10
+        ready.wait(timeout=5)
+        now[0] = 121.0  # the call's 20 seconds expired with the first two statements in progress
+        return {"rows": [[sql]]}
+
+    monkeypatch.setattr(mcp_server, "sql_seconds", lambda: 10)
+    monkeypatch.setattr(mcp_server, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(mcp_server, "run_query", run)
+    info = {}
+    data = mcp_server._run_batch(project, statements, 10, trace, info, lambda sql, rows: seen.append(sql))
+    results = json.loads(data)["results"]
+    assert info["n"] == 2 and seen == statements[:2]
+    assert [event["sql"] for event in lines(trace)] == statements[:2]
+    assert [r["sql"] for r in results] == statements
+    assert all("실행하지 않았습니다" in r["error"] and "rows" not in r for r in results[2:])
+
+
+@pytest.mark.parametrize("limit", [10, None])
+def test_only_memory_failures_retry_once_and_serially_after_the_batch(project, trace, monkeypatch, limit):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    statements = [f"SELECT {i}" for i in range(5)]
+    now = [100.0]
+    owner = threading.current_thread()
+    first, retried, seen = set(), [], []
+    errors = ["Out of Memory Error: cannot allocate", "Out of Memory Error: cannot spill",
+              "Invalid Input Error: Out of Memory Error: test", "조회 시간 초과"]
+
+    def run(path, sql, *args, **kwargs):
+        i = statements.index(sql)
+        if i not in first:
+            first.add(i)
+            if len(first) == len(statements):
+                now[0] = 117.0
+            if i < len(errors):
+                raise mcp_server.QueryError(errors[i])
+        else:
+            assert len(first) == len(statements) and threading.current_thread() is owner
+            retried.append(i)
+            assert kwargs["timeout"] == (3 if limit else None)
+            if i == 1:
+                raise mcp_server.QueryError("Out of Memory Error: still too big")
+        return {"rows": [[i]]}
+
+    monkeypatch.setattr(mcp_server, "sql_seconds", lambda: limit)
+    monkeypatch.setattr(mcp_server, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(mcp_server, "run_query", run)
+    info = {}
+    data = mcp_server._run_batch(project, statements, 10, trace, info, lambda sql, rows: seen.append(sql))
+    results = json.loads(data)["results"]
+    assert retried == [0, 1]
+    assert [item.get("rows") for item in results] == [[[0]], None, None, None, [[4]]]
+    assert [r.get("error") for r in results] == [None, "Out of Memory Error: still too big", *errors[2:], None]
+    assert info["n"] == 5 and seen == [statements[0], statements[4]]
+    assert [event["sql"] for event in lines(trace)] == statements
+
+
+def test_memory_retries_stop_at_the_original_deadline(project, trace, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    now = [100.0]
+    calls = []
+
+    def run(path, sql, *args, **kwargs):
+        calls.append(sql)
+        if len(calls) <= 2:
+            raise mcp_server.QueryError("Out of Memory Error: cannot allocate")
+        now[0] = 121.0
+        return {"rows": [[1]]}
+
+    monkeypatch.setattr(mcp_server, "sql_seconds", lambda: 10)
+    monkeypatch.setattr(mcp_server, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(mcp_server, "run_query", run)
+    out = mcp_server._run_batch(project, ["SELECT 1", "SELECT 2"], 10, trace, {})
+    first, later = json.loads(out)["results"]
+    assert first.get("rows") == [[1]] and "cannot allocate" in later["error"]
+    assert len(calls) == 3 and len(lines(trace)) == 2

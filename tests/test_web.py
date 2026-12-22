@@ -573,10 +573,13 @@ def test_ask_cancel_and_history(synced, monkeypatch):
 
     script = scripted(monkeypatch, [("run_sql", {"sql": "SELECT 2"})], None, [("report", {"answer": "다음"})])
     assert ask(synced, cid, "느린 질문").status_code == 202
-    running = until(lambda: (r := show(synced, cid)["running"])["queries"] and len(script) == 1 and r)
+    running = until(lambda: len(script) == 1 and (r := show(synced, cid)["running"])["queries"] and r)
     assert set(running) == {"chat", "id", "question", "phase", "turn", "phases", "queries", "queued_at",
                             "started_at", "ahead", "limit", "estimate", "web", "last_activity", "answer_mode", "connection", "connection_label", "position",
-                            "perf"}  # 성능: durations and counts only
+                            "perf", "time_split"}  # 성능: durations and counts only
+    split = running["time_split"]
+    assert split["current"] == "model"  # the second model turn has started since the last SQL
+    assert round(split["model"] + split["db"] + split["other"], 3) == split["total"]
     assert running["perf"]["now"]["line"].startswith("지금: ") and "SELECT" not in json.dumps(running["perf"])
     assert (running["connection"], running["connection_label"], running["position"]) == ("claude_api", "Claude API", 0)
     assert (running["chat"], running["phase"], running["ahead"], running["limit"], running["turn"]) == (
@@ -590,6 +593,8 @@ def test_ask_cancel_and_history(synced, monkeypatch):
     assert stopped["running"] is None and stopped["busy"] is None
     entry = stopped["entries"][-1]
     assert (entry["error"], entry["queries"], entry["digest"]) == ("중지했습니다.", ["SELECT 2"], None)
+    done = entry["timing"]["time_split"]
+    assert done["current"] is None and done["total"] >= split["total"]
     assert post(synced, f"{CHATS}/{cid}/cancel").json() == {"cancelled": False}
     assert question(synced, "다음 질문", cid)["text"] == "다음"
     assert [m["content"] for m in store.history(cid) if m["role"] == "user"] == ["  지난달 매출?\n자세히  ".strip(),
@@ -651,6 +656,7 @@ def test_three_answer_at_once_and_the_rest_wait(synced, gate, monkeypatch):
         assert ask(synced, cid, f"질문 {number}").status_code == 202
     items = {r["chat"]: r for r in synced.get(CHATS).json()["running"]}
     assert [items[cid]["phase"] for cid in cids] == ["query"] * 3 + ["queued"] * 2
+    assert [items[cid]["time_split"]["current"] for cid in cids] == ["db"] * 3 + ["other"] * 2
     assert [items[cid]["ahead"] for cid in cids] == [0, 0, 0, 0, 1]
     assert items[cids[3]]["started_at"] is None and [n for n, _ in items[cids[3]]["phases"]] == ["queued"]
     assert items[cids[0]]["turn"] == 2 and items[cids[0]]["limit"] is None  # "query" keeps the turn; no time limit
@@ -671,6 +677,9 @@ def test_three_answer_at_once_and_the_rest_wait(synced, gate, monkeypatch):
     assert post(synced, f"{CHATS}/{cids[3]}/cancel").json() == {"cancelled": True}
     entry = show(synced, cids[3])["entries"][-1]
     assert (entry["error"], entry["seconds"], entry["digest"]) == ("중지했습니다.", 0.0, None)
+    queued = entry["timing"]["time_split"]
+    assert queued["other"] == queued["total"] and queued["model"] == queued["db"] == 0
+    assert queued["current"] is None
     assert "질문 3" not in gate.started
     assert show(synced, cids[4])["running"]["ahead"] == 0
 

@@ -172,3 +172,23 @@ def test_the_command_line_stops_at_the_ceiling_and_resumes(project, fake, capsys
     with pytest.raises(SystemExit) as resumed:
         cli.main(["research", str(project.root), "--resume", rid, "--yes"])
     assert resumed.value.code == 0 and research.Store(project, rid).report()
+
+
+def test_progress_only_loads_evidence_for_the_selected_chat(c, project, monkeypatch):
+    cid = new_chat(c)
+    own = research.new_store(project, cid, "현재 대화")
+    research.new_store(project, new_chat(c), "다른 대화")
+    research.new_store(project, None, "명령줄")
+    own.ledger().add({"kind": "doc", "path": "a.md", "snippet": "본문"}, "q1")
+    seen = []
+    ledger = research.Store.ledger
+
+    def counted(store):
+        seen.append(store.id)
+        return ledger(store)
+
+    monkeypatch.setattr(research.Store, "ledger", counted)
+    response = c.get(f"{API}/research", params={"chat": cid})
+    assert response.status_code == 200, response.text
+    assert [(item["id"], item["sources_count"]) for item in response.json()["items"]] == [(own.id, 1)]
+    assert seen == [own.id]

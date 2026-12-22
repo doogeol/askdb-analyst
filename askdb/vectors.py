@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import duckdb
@@ -525,6 +526,7 @@ class Service:
         self.lock = threading.Lock()
         self.worker: Worker | None = None
         self.timer: threading.Timer | None = None
+        self._queries = OrderedDict()  # digest -> one query vector, only for this worker's lifetime
 
     @property
     def provider(self) -> str | None:
@@ -547,8 +549,20 @@ class Service:
                 self.timer.cancel()
             try:
                 if self.worker is None or self.worker.proc.poll() is not None:
+                    self._queries.clear()
                     self.worker = Worker(self.model_id, self.dim, self.role, self.device)
-                return self.worker.embed(texts, kind)
+                if kind != "query" or len(texts) != 1:
+                    return self.worker.embed(texts, kind)
+                # The vector depends on the query and model only. Always rank against
+                # the caller's current warehouse, source scope and index.
+                key = hashlib.sha256(texts[0].encode("utf-8", "surrogatepass")).digest()
+                if key in self._queries:
+                    self._queries.move_to_end(key)
+                else:
+                    self._queries[key] = self.worker.embed(texts, kind)
+                    if len(self._queries) > 64:
+                        self._queries.popitem(last=False)
+                return self._queries[key].copy()
             except EmbedError:
                 self._close()
                 raise
@@ -558,6 +572,7 @@ class Service:
                 self.timer.start()
 
     def _close(self) -> None:
+        self._queries.clear()
         worker, self.worker = self.worker, None
         if worker is not None:
             worker.close()

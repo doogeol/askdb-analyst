@@ -283,14 +283,14 @@ const reported = (view) => view.status === "done" && view.entry
   && (app.state.chat?.entries || []).some((e) => e.id === view.entry);
 
 // What changes with every beat is not drawn again: the clocks read it (a button must not be replaced under a press).
-// live, parallel, watch and perf change every second: their texts are read by the clocks; only what changes the
-// buttons (which sub-questions stall, whether a part is there, the link) is part of the key.
+// The server's watch list is diagnostic only. A quiet sub-question is still running, so it changes neither
+// the card nor its actions. The clocks keep the other live values up to date.
 const VOLATILE = new Set(["heartbeat", "updated_at", "size_bytes", "calls", "last_activity", "seconds", "web",
   "live", "parallel", "watch", "perf"]);
 const latest = new Map();  // rid -> the newest view, for the clocks
 const steady = (view) => ({ ...Object.fromEntries(Object.entries(view).filter(([k]) => !VOLATILE.has(k))),
   _live: !!view.live, _parallel: view.parallel ? [view.parallel.link || "", view.parallel.link_text || ""] : null,
-  _watch: (view.watch || []).map((w) => w.qid), _perf: !!view.perf });
+  _perf: !!view.perf });
 
 function draw() {
   const shown = items.filter((v) => v.chat === app.state.cid && !reported(v));
@@ -363,7 +363,6 @@ function card(view) {
       calls, size),
     beat && h("p", { class: "rs-facts rs-beat-line" }, beat),
     liveBlock(view, now),
-    watchBlock(view),
     perfBlock(view),
     view.status === "elsewhere" && callout("info", h("p", null, "다른 곳(명령줄)에서 진행 중입니다")),
     view.status === "failed" && view.error && callout("crit", h("p", { class: "message" }, view.error),
@@ -403,26 +402,6 @@ function liveBlock(view, now) {
     rows.push(h("p", { class: "rs-facts rs-live" }, line, eta, last));
   }
   return h("div", { class: "rs-now" }, rows);
-}
-
-// Sub-questions that have not answered for a while, each with a way out.
-function watchBlock(view) {
-  const list = view.status === "running" ? view.watch || [] : [];
-  if (!list.length) return null;
-  const rid = view.id;
-  return h("ul", { class: "rs-watch", "aria-label": "응답이 늦는 하위 질문" }, list.map((w) => {
-    const text = h("span", { class: "rs-watch-line" });
-    clocks.push([text, () => ((latest.get(rid)?.watch || []).find((x) => x.qid === w.qid) || w).line || ""]);
-    const q = encodeURIComponent(w.qid);
-    return h("li", { class: "rs-watch-row" },
-      h("span", { class: "rs-watch-name", title: w.label || w.qid }, w.label || w.qid),
-      text,
-      h("span", { class: "row rs-watch-acts" },
-        btn("이 하위 질문 건너뛰기", (e) => act(e.currentTarget, rid, `/questions/${q}/skip`),
-          { kind: "small", attrs: { "data-key": `rs-${rid}-skip-${w.qid}` } }),
-        btn("다시 시도", (e) => act(e.currentTarget, rid, `/questions/${q}/retry`),
-          { kind: "small", glyph: "sync", attrs: { "data-key": `rs-${rid}-retry-${w.qid}` } })));
-  }));
 }
 
 // The time line: live while it runs, '시간 내역' once it is over. perfline.js reads the newest view each second

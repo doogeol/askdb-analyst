@@ -208,10 +208,11 @@ def _template(name: str) -> bool:
     return name.endswith(".json") and bool(IDENT.fullmatch(name[:-5]))
 
 
-def _members(project: Project, with_reports: bool, export: set[str] | None = None) -> list[tuple[str, Path, int]]:
+def _members(project: Project, with_reports: bool, export: set[str] | None = None, *,
+             snapshot=False) -> list[tuple[str, Path | bytes, int]]:
     """(path inside the project, file, bytes) of everything a backup holds. `export` is None for a
     backup, and for a bundle the set of options that are on (a subset of `EXPORT_OPTIONS`)."""
-    found: list[tuple[str, Path, int]] = []
+    found: list[tuple[str, Path | bytes, int]] = []
 
     def add(path: Path) -> None:
         try:
@@ -224,6 +225,15 @@ def _members(project: Project, with_reports: bool, export: set[str] | None = Non
         if any(map(_bad, parts)):  # it could not be restored
             print(f"백업에서 뺐습니다(복원할 수 없는 이름): {'/'.join(parts)!r}")
             return
+        if snapshot and parts == ("local", "calendar.json"):
+            # Freeze only the bounded JSON. Images remain on disk and stream as ordinary members.
+            from . import planner
+
+            if info.st_size <= planner.MAX_BYTES:
+                with path.open("rb") as source:
+                    raw = source.read(planner.MAX_BYTES + 1)
+                found.append(("/".join(parts), raw, len(raw)))
+                return
         found.append(("/".join(parts), path, info.st_size))
 
     reports = (REPORTS,) if with_reports else ()
@@ -239,7 +249,13 @@ def _members(project: Project, with_reports: bool, export: set[str] | None = Non
         folder = project.root / top
         if not folder.is_dir() or osdep.is_link(folder):
             continue
+        freeze_calendar = snapshot and top == "local"
+        if freeze_calendar:
+            # Before os.walk snapshots the subdirectories: the first image creates its folder.
+            add(folder / "calendar.json")
         for here, dirs, names in os.walk(folder, followlinks=False):
+            if freeze_calendar and Path(here) == folder:
+                names = [name for name in names if name != "calendar.json"]
             left = skip.get(top, ()) if Path(here) == folder else ()
             dirs[:] = sorted(d for d in dirs if d.casefold() not in (".git", ".tmp") and d not in left
                              and not osdep.is_link(Path(here) / d))
@@ -298,6 +314,9 @@ def _write(folder: Path, places: Places, name: str, kind: str, now: dt.datetime,
                                  strict_timestamps=False) as archive:
                 archive.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False))
                 for rel, path, _ in members:
+                    if isinstance(path, bytes):
+                        archive.writestr(f"{name}/{rel}", path)
+                        continue
                     with contextlib.suppress(FileNotFoundError):  # removed meanwhile
                         archive.write(path, f"{name}/{rel}")
         bad = verify(temp)
@@ -318,6 +337,13 @@ def create(project: Project, kind: str, with_reports: bool = False, options: set
     there at all. A bundle (`kind` "export", design §7.1) takes `options` (the ones of `EXPORT_OPTIONS`
     that are on, default all) and may take a `target` folder: that folder is checked again here
     (`location.check`, purpose "export") and, unlike a backup's, never replaced by `_backups/`."""
+    from . import planner
+
+    with planner.keep_images(project) if kind != "export" else contextlib.nullcontext():
+        return _create(project, kind, with_reports, options, target)
+
+
+def _create(project, kind, with_reports, options, target):
     workspace = project.root.parent
     places = place(workspace)
     name = _nfc(project.root.name)
@@ -326,7 +352,7 @@ def create(project: Project, kind: str, with_reports: bool = False, options: set
         export = set(EXPORT_OPTIONS) if options is None else set(options)
         if not export <= set(EXPORT_OPTIONS):
             raise ValueError(f"알 수 없는 내보내기 항목입니다: {sorted(export - set(EXPORT_OPTIONS))}")
-    members = _members(project, with_reports, export)
+    members = _members(project, with_reports, export, snapshot=export is None)
     if len(members) >= MAX_MEMBERS:
         raise BackupError(f"파일이 {MAX_MEMBERS:,}개를 넘어 백업할 수 없습니다.")
     try:

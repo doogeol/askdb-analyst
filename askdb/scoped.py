@@ -20,6 +20,7 @@ from pathlib import Path
 
 import duckdb
 
+from . import osdep
 from .config import Project
 
 # The file the tool servers of the question being asked must open; None for the whole warehouse.
@@ -70,18 +71,27 @@ def narrowed(project: Project, only: list[str]) -> Project:
     """`project` with its warehouse replaced by the copy for `only`. Blocks. Raises rather than
     ever handing back the whole warehouse."""
     stat = project.warehouse.stat()
-    name = hashlib.sha256(json.dumps([FORMAT, stat.st_mtime_ns, stat.st_size, sorted(set(only))])
-                          .encode()).hexdigest()[:20]
+    # A sync may atomically replace the warehouse while retaining its size and timestamp.
+    changed = osdep.change_time_ns(project.warehouse, stat)  # NTFS change time, not the creation time
+    version = (stat.st_dev, stat.st_ino, changed or stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+    name = hashlib.sha256(json.dumps([FORMAT, version, sorted(set(only))]).encode()).hexdigest()[:20]
     folder = project.root / "scoped"  # outside every folder a backup takes
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{name}.duckdb"
+    cutoff = time.time() - KEPT_FOR
     for old in folder.iterdir():
+        if old == target:
+            continue
         with contextlib.suppress(OSError):
-            if old != target and time.time() - old.stat().st_mtime > KEPT_FOR:
+            info = old.stat()
+            if max(info.st_atime, info.st_mtime) < cutoff:
                 old.unlink()
     with _build_lock(str(target)):
         if target.is_file():
-            os.utime(target)
+            # schema_digest and vectors key on mtime. Refresh only the access time,
+            # including on filesystems that do not update it automatically on reads.
+            info = target.stat()
+            os.utime(target, ns=(time.time_ns(), info.st_mtime_ns))
         else:
             making = folder / f"{name}.{uuid.uuid4().hex[:8]}.building"
             try:

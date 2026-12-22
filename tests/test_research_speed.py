@@ -243,3 +243,102 @@ def test_an_outline_asked_ahead_is_dropped_when_the_review_adds_follow_ups(proje
     assert fake.count("research-outline") in (1, 2)  # the early one (if it started) unused, the real one after
     outline = json.loads((store.sections / "outline.json").read_text(encoding="utf-8"))
     assert outline["sections"]
+
+
+def test_combined_planning_and_outline_preserve_confirmation_and_evidence(project):
+    store = new(project, confirm=True, max_rounds=2)
+    fake = Fake()
+    original = fake.run
+
+    async def run(purpose, **kw):
+        reply = await original(purpose, **kw)
+        if purpose == "research-clarify":
+            reply.text = json.dumps({"questions": [], "plan": [{"text": text, "scopes": ["docs"]} for text in fake.plan]})
+        if purpose == "research-review":
+            reply.text = json.dumps({"contradictions": [], "gaps": [], "followups": [], "outline": {
+                "title": "통합 목차", "sections": [{"title": "규정", "questions": ["q1", "q2"]},
+                                              {"title": "숫자", "questions": ["q3", "q4"]}]}})
+        return reply
+
+    fake.run = run
+    def execute():
+        return asyncio.run(research.Engine(project, store.id, models=fake, live_names=[]).run())
+
+    assert execute()["status"] == "waiting_plan"
+    assert not fake.count("research-plan") and not fake.count("research")
+    assert all(q["scopes"] == ["docs"] for q in store.plan()["questions"])
+    research.approve(project, store.id)
+    state = execute()
+    assert state["status"] == "done" and not state["check"]["unknown_ids"]
+    assert fake.count("research") == 4 and fake.count("research-review") == 1
+    assert not fake.count("research-outline") and "통합 목차" in store.report()
+    assert store.ledger().sources and fake.count("research-section") == 2
+
+
+def test_condense_parallel_chunks_keep_order_and_worker_cap(project, monkeypatch):
+    store = new(project, concurrency=2)
+    monkeypatch.setattr(research, "global_limit", lambda: 3)
+    engine = research.Engine(project, store.id, models=Fake(), live_names=[])
+    monkeypatch.setattr(research.rr, "room", lambda *args, **kw: 108)
+    active = peak = 0
+    async def write(purpose, prompt):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        index = next(i for i in range(4) if f"line{i}" in prompt)
+        await asyncio.sleep(0.03 if index == 0 else 0)
+        active -= 1
+        return f"- result{index}"
+
+    monkeypatch.setattr(engine, "text", write)
+    lines = [f"line{i}" + "x" * 95 for i in range(4)]
+    assert asyncio.run(engine._condense(lines, 140)) == [f"- result{i}" for i in range(4)]
+    assert peak == 2 and not active
+
+
+def test_a_followup_uses_the_same_subquestion_deadline(project, monkeypatch):
+    store = new(project, max_rounds=0)
+    fake = Fake(plan=["한 건의 질문"])
+    original = fake.run
+    monkeypatch.setattr(research.waits, "get", lambda key: 0.1 if key == "research_sub" else None)
+    async def run(purpose, **kw):
+        reply = await original(purpose, **kw)
+        if purpose == "research":
+            if fake.subs == 1:
+                reply.clarification = "기준 기간은?"
+            else:
+                await asyncio.sleep(0.4)
+        return reply
+
+    fake.run = run
+    engine = research.Engine(project, store.id, models=fake, live_names=[])
+    asyncio.run(engine.run())
+    assert fake.subs == 2 and store.plan()["questions"][0]["status"] == "failed"
+    assert not engine.inflight and not engine.tasks and not any(engine.held)
+
+
+def test_sql_finished_returns_to_model_without_stale_db_status(project, monkeypatch):
+    from askdb import backends, timing, web
+
+    store = new(project)
+    engine = research.Engine(project, store.id, live_names=[])
+    monkeypatch.setattr(research, "connection", lambda purpose: object())
+    monkeypatch.setattr(backends, "labels", lambda choice: ("test", "test"))
+    sub = engine.subs["q1"] = {"hold": engine.meter.hold("model", "q1")}
+    phases = []
+
+    async def answer(project, question, history, choice, queried, on_phase, **kwargs):
+        queried("select 1")
+        for phase in ("db", "model", "other"):
+            timing.current().phase(phase)
+            phases.append((sub["cat"], engine.meter.inflight()))
+        return None, "end"
+
+    monkeypatch.setattr(web, "answer", answer)
+    token = research.EVENTS.set(lambda kind, info: engine._event("q1", kind, info))
+    try:
+        asyncio.run(research.Models().run("research", project=project, prompt="단계 확인", tools=True))
+    finally:
+        research.EVENTS.reset(token)
+    assert [kind for kind, _ in phases] == ["db", "model", "app"]
+    assert all(inflight.get(kind) == 1 for kind, inflight in phases)

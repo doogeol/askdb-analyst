@@ -273,10 +273,26 @@
 
 /* --- the answer in the making (§5.8): no card, a 2 px accent bar at the left -------------------------- */
 .steps-card{display:flex;flex-direction:column;gap:var(--sp-2);padding:0 0 0 var(--sp-4);border-left:2px solid var(--accent);font:var(--f-meta)}
-.steps-head{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm)}
+.steps-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-height:var(--ctl-sm)}
 .steps-head b{font:700 14px/22px var(--font)}
 .steps-head .spin{color:var(--accent)}
 .steps-clock{margin-right:auto;min-width:4ch;color:var(--ink2);font-variant-numeric:tabular-nums}
+.steps-meta{display:contents}
+.steps-split:not([hidden])~.steps-meta{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4)}
+.steps-split:not([hidden])~.steps-meta .steps-queries{padding-left:0}
+.steps-meta>*{min-width:0}
+.steps-meta>:has(details[open],.pf-root.open){flex-basis:100%}
+.time-split{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-5);font:var(--f-meta);font-variant-numeric:tabular-nums;color:var(--ink2)}
+.split-track{display:flex;flex-basis:100%;height:8px;margin-block:var(--sp-1);background:var(--bg-sunken);border-radius:var(--r-1);overflow:hidden}
+.split-track span{flex:var(--weight) 0 0;background:var(--segment)}
+.split-model{--segment:var(--accent)}
+.split-db{--segment:var(--info)}
+.split-other{--segment:var(--line-strong)}
+.split-labels{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4)}
+.split-labels span{display:inline-flex;align-items:center;gap:var(--sp-1);white-space:nowrap}
+.split-labels span::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--segment)}
+.split-labels [aria-current]{font-weight:700;color:var(--ink)}
+.split-help{font-size:12px;line-height:18px;color:var(--ink3)}
 .steps-list{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
 .steps-list li{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--sp-2);font-variant-numeric:tabular-nums}
 .steps-list .mark{display:grid;place-items:center;flex:none;width:14px;height:20px;color:var(--good)}

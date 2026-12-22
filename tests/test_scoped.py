@@ -91,3 +91,59 @@ def test_spec_and_picture_side_tables_keep_only_the_chosen_source(project):
         assert rows(narrow, f"SELECT count(*) FROM docs.{name} WHERE source = 'staff'") == [[0]], name
     for name in ("images", "image_facts"):
         assert rows(narrow, f"SELECT image_sha FROM docs.{name}") == [["sha_sales"]], name
+
+
+def test_repeated_questions_keep_the_schema_digest_for_each_scope(project, monkeypatch):
+    from askdb import schema_digest
+
+    reads = []
+    real = schema_digest.build
+
+    def counted(narrow):
+        reads.append(narrow.warehouse)
+        return real(narrow)
+
+    monkeypatch.setattr(schema_digest, "build", counted)
+    first = scoped.narrowed(project, ["sales"])
+    version = schema_digest.version(first)
+    note = schema_digest.note(first)
+    assert note and "staff" not in note
+    for _ in range(4):
+        same = scoped.narrowed(project, ["sales", "sales"])
+        assert schema_digest.version(same) == version
+        assert schema_digest.note(same) == note
+    other = scoped.narrowed(project, ["staff"])
+    assert other.warehouse != first.warehouse and schema_digest.note(other) != note
+    assert reads == [first.warehouse, other.warehouse]
+
+
+def test_scope_survives_recent_use_without_changing_the_data_version(project):
+    import os
+    import time
+
+    first = scoped.narrowed(project, ["sales"])
+    old = time.time() - scoped.KEPT_FOR - 3600
+    os.utime(first.warehouse, (old, old))
+    stamp = first.warehouse.stat().st_mtime_ns
+    assert scoped.narrowed(project, ["sales"]).warehouse == first.warehouse
+    assert first.warehouse.stat().st_mtime_ns == stamp
+    scoped.narrowed(project, ["staff"])
+    assert first.warehouse.is_file()
+    os.utime(first.warehouse, (old, old))
+    scoped.narrowed(project, ["staff"])
+    assert not first.warehouse.exists()
+
+
+def test_a_replaced_warehouse_with_the_same_size_and_mtime_rebuilds_the_scope(project):
+    import shutil
+
+    first = scoped.narrowed(project, ["sales"])
+    old = project.warehouse.stat()
+    replacement = project.warehouse.with_suffix(".next")
+    shutil.copy2(project.warehouse, replacement)
+    replacement.replace(project.warehouse)
+    new = project.warehouse.stat()
+    assert (old.st_size, old.st_mtime_ns) == (new.st_size, new.st_mtime_ns)
+    second = scoped.narrowed(project, ["sales"])
+    assert first.warehouse != second.warehouse
+    assert rows(second, "SELECT DISTINCT source FROM docs.chunks") == [["sales"]]

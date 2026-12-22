@@ -21,12 +21,14 @@ LEDGER = "[S1] (자료) 환불 규정 — 환불은 7일 이내\n[S2] (SQL) 조�
 def rendered() -> dict[str, str]:
     item = {"text": "환불 기한은 언제 바뀌었나?", "scopes": ["docs", "wiki"], "expect": "규정 문서의 개정 이력"}
     return {
-        "clarify": rp.CLARIFY.format(question=QUESTION, most=rp.MAX_CLARIFY),
+        "clarify": rp.CLARIFY.format(question=QUESTION, most=rp.MAX_CLARIFY, least=rp.MIN_QUESTIONS,
+                                     plan_max=rp.MAX_QUESTIONS, scopes=rp.scope_words(["docs", "sql"])),
         "plan": rp.PLAN.format(question=QUESTION, least=rp.MIN_QUESTIONS, most=rp.MAX_QUESTIONS,
                                scopes=rp.scope_words(["docs", "wiki", "sql"]),
                                clarified=rp.clarified(["기간은?"], ["2025년 1월부터"])),
         "sub": rp.sub_note(QUESTION, item),
-        "review": rr.fill(rp.REVIEW, round=1, rounds=2, most=rp.MAX_FOLLOWUPS, scopes=rp.scope_words(["docs", "sql"]),
+        "review": rr.fill(rp.REVIEW, **rp.outline_fields(True, rr.MIN_SECTIONS, rr.MAX_SECTIONS),
+                          round=1, rounds=2, most=rp.MAX_FOLLOWUPS, scopes=rp.scope_words(["docs", "sql"]),
                           question=QUESTION, plan="- [q1] 환불 기한은?\n- [q2] 매출은?", findings=FINDINGS, ledger=LEDGER),
         "condense": rr.fill(rr.CONDENSE, findings=FINDINGS, most=2000),
         "outline": rr.fill(rr.OUTLINE, question=QUESTION, findings=FINDINGS, least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS),

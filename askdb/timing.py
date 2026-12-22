@@ -15,8 +15,66 @@ MAX_STEPS = 80  # what one entry keeps; the totals count every step
 KINDS = ("start", "docs", "model", "tool", "post", "persist", "wait")
 
 
+class ChatClock:
+    """Exclusive wall time since enqueue, independent of the overlapping diagnostic spans.
+
+    One lane per active answer or helper. During overlap a DB query takes precedence over
+    waiting for a model, then everything else. Charge once at each transition, using
+    millisecond boundaries so the displayed buckets add to the total even on long runs.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.start = clock()
+        self._lock = threading.Lock()
+        self._active = {}
+        self._elapsed = {"model": 0, "db": 0, "other": 0}
+        self._at = 0
+
+    def _kind(self):
+        return "db" if "db" in self._active.values() else "model" if self._active else "other"
+
+    def _now(self, ago=0):
+        return max(self._at, round((self.clock() - self.start - ago) * 1000))
+
+    def phase(self, name, *, lane=None, ago=0):
+        kind = {"model": "model", "continuing": "model", "query": "db", "db": "db"}.get(name)
+        with self._lock:
+            if self._active.get(lane) == kind:
+                return
+            at = self._now(ago)
+            self._elapsed[self._kind()] += at - self._at
+            self._at = at
+            if kind:
+                self._active[lane] = kind
+            else:
+                self._active.pop(lane, None)
+
+    def summary(self, finished=False):
+        with self._lock:
+            now, kind = self._now(), self._kind()
+            elapsed = self._elapsed.copy()
+            elapsed[kind] += now - self._at
+        return {**{k: ms / 1000 for k, ms in elapsed.items()}, "total": now / 1000,
+                "current": None if finished else kind}
+
+    @contextlib.contextmanager
+    def worker(self):
+        """A parallel helper shares the wall clock but keeps its own diagnostic steps."""
+        timeline = Timeline(wall=self, lane=object())
+        token = CURRENT.set(timeline)
+        try:
+            yield timeline.phase
+        finally:
+            timeline.phase("other")
+            CURRENT.reset(token)
+
+
 class Timeline:
-    def __init__(self) -> None:
+    def __init__(self, wall=None, lane=None) -> None:
+        self.wall, self.lane = wall, lane
+        self.on_phase = None  # optional live phase callback for research, on the owning task's thread
+        self.owner = threading.get_ident()
         self.t0 = time.monotonic()
         self.steps: list[dict] = []
         self.totals = {kind: 0 for kind in KINDS}
@@ -24,6 +82,13 @@ class Timeline:
         self._lock = threading.Lock()
         self.session: dict | None = None  # 대화 세션 유지: {"state", "reason", "turn", "saved"}
         self.listener = None  # (kind, name, ms, more) of every step, as it is added (perf.py's meter)
+
+    def phase(self, name, turn=0, *, ago=0):
+        if self.wall is not None:
+            self.wall.phase(name, lane=self.lane, ago=ago)
+        if self.on_phase is not None and threading.get_ident() == self.owner:
+            with contextlib.suppress(Exception):
+                self.on_phase("query" if name == "db" else name)
 
     def add(self, kind: str, name: str, ms: float, **more) -> None:
         ms = max(0, int(round(ms)))
@@ -90,6 +155,37 @@ def line(summary: dict) -> str:
 
 def current() -> Timeline | None:
     return CURRENT.get()
+
+
+def phase(name):
+    if (timeline := current()) is not None:
+        timeline.phase(name)
+
+
+def trace(event):
+    """MCP tool records may arrive in one poll. Use their wall timestamps to recover
+    the duration inside that poll. Never charge the same event again in from_trace()."""
+    if (timeline := current()) is None or (timeline.wall is None and timeline.on_phase is None):
+        return
+    if event.get("t") not in ("query", "tool_start", "took"):
+        return
+    try:
+        ago = max(0, time.time() - float(event["w"]))
+        duration = max(0, float(event.get("ms", 0)) / 1000)
+        if not (ago < 1e10 and duration < 1e10):
+            return
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    if event["t"] == "query":
+        timeline.phase("db", ago=ago)
+    elif event["t"] == "tool_start":
+        timeline.phase("other", ago=ago)
+    else:
+        tool = event.get("tool")
+        if timeline.wall is not None:  # reconstruct the start if a short tool finished between polls
+            timeline.phase("db" if tool == "run_sql" else "other", ago=ago)
+        done = tool == "report" and not event.get("error")
+        timeline.phase("other" if done else "model", ago=max(0, ago - duration))
 
 
 def mark_session(state: str, reason: str | None = None, turn: int | None = None, saved: int | None = None) -> None:

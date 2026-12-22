@@ -867,3 +867,58 @@ def test_backups_already_local_are_not_carried_after_a_folder_change(tmp_path):
     assert backup.spool_count(ws) == 0
     backup._carry(ws)
     assert (ws / "_backups" / old).is_file() and not (disk / old).exists()
+
+
+@pytest.mark.parametrize("kind", ["manual", "auto"])
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("during_scan", [False, True])
+def test_calendar_images_stay_with_their_revision_while_backup_writes(tmp_path, monkeypatch, kind, initial, during_scan):
+    """A save after enumeration must never produce a valid zip containing dangling references."""
+    import base64
+    from PIL import Image
+    from askdb import planner
+
+    project = Project(tmp_path / "shop")
+    project.init()
+
+    def shot(color):
+        data = io.BytesIO()
+        Image.new("RGB", (9, 7), color).save(data, "PNG")
+        return {"type": "image", "data": "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()}
+
+    first = planner.change(project, {"kind": "sticky", "status": "todo", "title": "old", "start": "", "end": "",
+                                     "color": "mint", "pinned": True, "attachments": [shot("red")] if initial else []})
+    current = []
+    write = zipfile.ZipFile.write
+
+    def replace_picture():
+        if not current:
+            current.append(planner.change(project, {**first, "title": "new", "attachments": [shot("blue")]}))
+
+    def during_write(archive, path, *args, **kwargs):
+        replace_picture()
+        return write(archive, path, *args, **kwargs)
+
+    walk = os.walk
+
+    def while_listing(*args, **kwargs):
+        for here, dirs, files in walk(*args, **kwargs):
+            if Path(here) == project.local:
+                replace_picture()  # when the first picture is added, dirs is already missing its folder
+            yield here, dirs, files
+
+    if during_scan:
+        monkeypatch.setattr(os, "walk", while_listing)
+    else:
+        monkeypatch.setattr(zipfile.ZipFile, "write", during_write)
+    path = backup.create(project, kind)
+    assert backup.verify(path) is None
+    backup.restore(tmp_path, path.name, "copy")
+    restored = Project(tmp_path / "copy")
+    assert planner.notes(restored)["entries"] == [first]
+    if initial:
+        ident = first["attachments"][0]["id"]
+        assert planner.image(restored, ident)[1] == "image/png"
+        assert not (project.local / "calendar-images" / ident).exists()
+    assert planner.notes(project)["entries"] == current
+    assert planner.image(project, current[0]["attachments"][0]["id"])[1] == "image/png"

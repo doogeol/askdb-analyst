@@ -1,7 +1,6 @@
 // 예상 시간 in the status bar (0.8.10, askdb/progress.py): one pill for what runs now (answers, 딥리서치, 그림 읽기,
 // 위키 AI 작업). "예상 약 1분 20초 · 경과 0:35"; a range while it is uncertain; when the estimate changes the reason is
-// said once (aria-live) and the last changes are in the tooltip. A run that says nothing shows "응답 없음 N분째" with
-// 중지 / 건너뛰기 / 계속 기다리기: nothing here ends a run by itself.
+// said once (aria-live) and the last changes are in the tooltip. Nothing here ends a run by itself.
 import { h, fill, btn, icon } from "./ui.js";
 
 const FAST = 1000, IDLE = 5000;  // ms between reads while something runs / while nothing does
@@ -10,6 +9,16 @@ const KIND = { chat: "답변", research: "딥리서치", pictures: "그림 읽�
 let app = null, timer = null, runs = [], seen = new Map(), pill = null, panel = null, live = null;
 
 const clock = (s) => { s = Math.max(0, Math.floor(s)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
+// A long research query can be quiet while it works. Keep its timing and actual stop control, including
+// updated estimates, without diagnosing a failure in the pill, details, tooltip or live announcements.
+function visibleRun(run) {
+  if (run.kind !== "research") return run;
+  return { ...run, silent_text: null,
+    actions: run.actions?.filter((action) => action !== "wait" && action !== "skip"),
+    reason: run.reason === "응답 없음" ? null : run.reason,
+    changes: run.changes?.map((change) => change.reason === "응답 없음" ? { ...change, reason: "경과 시간 반영" } : change) };
+}
 
 function tip(run) {
   const lines = [`${KIND[run.kind] || run.kind}: ${run.text}`, `근거: ${run.basis}`];
@@ -65,7 +74,7 @@ function paint() {
 async function read() {
   clearTimeout(timer);
   try {
-    runs = (await app.api("/api/progress")).runs || [];
+    runs = ((await app.api("/api/progress")).runs || []).map(visibleRun);
   } catch {
     runs = [];  // another PC, or the server is gone: nothing to show
   }

@@ -323,3 +323,108 @@ def test_timeline_from_trace_counts_turns_between_calls():
     assert summary["steps"][1]["ms"] == 1500 and summary["steps"][1]["tokens"] == {"in": 10, "out": 2}
     assert summary["steps"][2]["n"] == 3 and summary["steps"][3]["ms"] == 1900
     assert json.dumps(summary)
+
+
+def test_chat_clock_counts_parallel_helpers_once_and_keeps_open_intervals():
+    now = [0.0]
+    wall = timing.ChatClock(clock=lambda: now[0])
+    now[0] = 1
+    with wall.worker() as first:
+        first("model", 1)
+        now[0] = 3.5
+        with wall.worker() as second:
+            second("query")
+            now[0] = 4
+            assert wall.summary() == {"model": 2.5, "db": 0.5, "other": 1, "total": 4, "current": "db"}
+            timing.add("model", "completed", 9000)  # old totals may count overlapping work
+            now[0] = 5.5
+        assert wall.summary()["current"] == "model"
+        now[0] = 6.5
+    now[0] = 7
+    assert wall.summary(finished=True) == {"model": 3.5, "db": 2, "other": 1.5, "total": 7, "current": None}
+
+
+def test_chat_clock_cli_trace_uses_event_time_between_polls(monkeypatch):
+    now = [0.0]
+    wall = timing.ChatClock(clock=lambda: now[0])
+    monkeypatch.setattr(timing.time, "time", lambda: 1000 + now[0])
+    with wall.worker() as mark:
+        mark("model")
+        now[0] = 5
+        timing.trace({"t": "query", "w": 1004.1})
+        mark("query")  # ordinary on_query callback
+        timing.trace({"t": "took", "tool": "run_sql", "ms": 127, "w": 1004.1})
+        assert wall.summary() == {"model": 4.873, "db": 0.127, "other": 0, "total": 5, "current": "model"}
+        now[0] = 8.5
+        timing.trace({"t": "took", "tool": "read_web", "ms": 1250, "w": 1007})
+        assert wall.summary() == {"model": 7.123, "db": 0.127, "other": 1.25, "total": 8.5, "current": "model"}
+
+
+def test_chat_clock_queries_during_retrieval_and_report_release_after_error(monkeypatch):
+    now = [0.0]
+    wall = timing.ChatClock(clock=lambda: now[0])
+
+    def query(*args, **kwargs):
+        assert wall.summary()["current"] == "db"
+        now[0] += 1.5
+        raise agent.QueryError("busy")
+
+    monkeypatch.setattr(agent, "run_query", query)
+    monkeypatch.setattr(agent.vectors, "search", lambda *a, **kw: ([], None))
+    project = NS(warehouse="test")
+    with wall.worker():
+        agent.ranked(project, "mail", None)
+        assert wall.summary()["current"] == "other"
+        with pytest.raises(agent.QueryError):
+            asyncio.run(asyncio.to_thread(agent.check_report, project, {"sql": "select 1"}))
+        assert wall.summary() == {"model": 0, "db": 3, "other": 0, "total": 3, "current": "other"}
+
+
+def test_cli_trace_changes_research_phase_after_a_query_and_while_reading(tmp_path):
+    from pathlib import Path
+    from askdb import mcp_server
+
+    session = backends.Session(None, Path("x"), None, tmp_path)
+    session.run_dir = tmp_path
+    run, phases = backends.Run(), []
+    path = tmp_path / "trace.jsonl"
+    tally = mcp_server.Tally(path, None)
+    timeline = timing.Timeline()
+    timeline.on_phase = phases.append
+    token = timing.CURRENT.set(timeline)
+    try:
+        with tally.call("run_sql"):
+            mcp_server.record(path, {"t": "query", "sql": "SELECT 1", "w": timing.time.time()})
+            assert session.read_trace(run)
+            assert phases[-1] == "query"
+        assert session.read_trace(run)
+        assert phases[-1] == "model"
+        with tally.call("read_web"):
+            assert session.read_trace(run)
+            assert phases[-1] == "other"
+        assert session.read_trace(run)
+        assert phases[-1] == "model"
+    finally:
+        timing.CURRENT.reset(token)
+
+
+def test_cli_external_tool_time_has_no_input_output_or_tool_name(tmp_path, monkeypatch):
+    from askdb import ext_runtime, mcp_server
+
+    path = tmp_path / "trace.jsonl"
+
+    def attach(server, folder):
+        server.ext_proxy = NS(tools={"ext__private"})
+
+        async def call(name, arguments, context=None):
+            assert json.loads(path.read_text())["t"] == "tool_start"
+            return "private output"
+
+        server.call_tool = call
+
+    monkeypatch.setattr(ext_runtime, "attach", attach)
+    server = mcp_server.build_server(NS(), path, ext="test")
+    assert asyncio.run(server.call_tool("ext__private", {"arg": "private value"})) == "private output"
+    trace = path.read_text()
+    assert "private" not in trace
+    assert [json.loads(line)["t"] for line in trace.splitlines()] == ["tool_start", "took"]

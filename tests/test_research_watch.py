@@ -286,3 +286,23 @@ def test_timeline_steps_map_to_categories():
         perf.from_timeline_step(meter, kind, name, 1000, "q1", {"tokens": {"in": 5, "out": 1}} if kind == "model" else {})
     by = {c["key"]: c["count"] for c in meter.summary()["cats"] if c["key"] != "idle"}
     assert by == {"model": 1, "db": 1, "web_read": 1, "web_search": 1, "rag": 1, "app": 1, "queue": 1}
+
+
+def test_app_breakdown_has_fixed_labels_and_no_raw_input_or_duplicate_time():
+    meter = perf.Meter(clock=Clock())
+    secret = "ext__private_sql_name__https://private.invalid/SELECT_secret"
+    for kind, name, ms in (("start", "mcp_ready", 5000), ("start", "mcp_ready", 4500),
+                           ("start", "cli_start", 2100), ("tool", "report", 100), ("post", "report_check", 200),
+                           ("post", "hooks", 100), ("tool", secret, 1000), ("post", secret, 250),
+                           ("tool", "mcp__askdb__read_web", 700), ("tool", "mcp__askdb.find_pages", 300),
+                           ("tool", "askdb_run_sql", 750)):
+        perf.from_timeline_step(meter, kind, name, ms, "q1", {"question": secret, "sql": secret, "url": secret})
+    out = meter.summary()
+    assert "private" not in json.dumps(out)
+    totals = {c["key"]: c["total_ms"] for c in out["cats"]}
+    assert totals == {"app": 13250, "web_read": 700, "web_search": 300, "db": 750}
+    assert out["summed_ms"] == sum(totals.values()) == out["busy_ms"]
+    details = {d["key"]: (d["count"], d["total_ms"]) for d in out["app_steps"]}
+    assert details == {"mcp_ready": (2, 9500), "cli_start": (1, 2100), "report": (1, 100), "report_check": (1, 200),
+                       "hooks": (1, 100), "external": (1, 1000), "other": (1, 250)}
+    assert sum(ms for _, ms in details.values()) == totals["app"]

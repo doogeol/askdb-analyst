@@ -36,7 +36,7 @@ export function modeLine(info) {
 }
 
 export const has = (entry, parts) => !!(entry.assumptions?.length || entry.clarification || entry.mode_info?.helpers > 0 || entry.mode === "plain" || entry.connection || entry.compat || entry.basis?.live?.length || entry.basis || entry.visuals || hasPlan(entry) || parts.documents.length
-  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.trust
+  || (parts.sql && (entry.sql || entry.queries?.length)) || parts.tokens || entry.artifact || entry.timing?.line || entry.timing?.time_split || entry.trust
   || (entry.sql && !entry.error) || !!entry.koguard?.notice
   || entry.ext_calls?.length || entry.skills_applied?.length || entry.peer_used?.length);
 
@@ -117,6 +117,25 @@ function stepText(step) {
   return `${label} ${time}${tail ? ` (${tail})` : ""}`;
 }
 
+// Elapsed wall time, including the queue. These three measurements are disjoint, unlike parallel worker totals.
+const TIME_PARTS = [["model", "AI(LLM)"], ["db", "DB"], ["other", "기타"]];
+export function timeSplit(split) {
+  if (!split || !TIME_PARTS.every(([key]) => Number.isFinite(split[key]) && split[key] >= 0)) return null;
+  const total = split.model + split.db + split.other;
+  const track = h("div", { class: "split-track", "aria-hidden": "true" });
+  const labels = h("div", { class: "split-labels" });
+  for (const [key, name] of TIME_PARTS) {
+    const value = split[key];
+    const text = value > 0 && value < .1 ? "0.1초 미만" : value < 1 ? `${num(value, 1)}초` : seconds(value);
+    const segment = h("span", { class: `split-${key}` });
+    segment.style.setProperty("--weight", String(total > 0 ? value / total : 0));
+    track.append(segment);
+    labels.append(h("span", { class: `split-${key}`, "aria-current": split.current === key ? "step" : null }, `${name} ${text}`));
+  }
+  return h("div", { class: "time-split", role: "group", "aria-label": "작업별 경과 시간" }, track, labels,
+    h("span", { class: "split-help" }, "기타에는 프로그램 처리·검색·웹·대기 시간이 포함됩니다."));
+}
+
 // The time line of an answer, opened to its steps. Absent for answers made before it was recorded.
 function timing(entry) {
   const found = entry.timing;
@@ -183,7 +202,7 @@ export function fillPanel(panel, entry, parts) {
       h("ul", null, entry.assumptions.map((a) => h("li", null, keywords.decorate(a))))),
     entry.clarification && section(`basis-history-${entry.id}`, "이전 답변 기록", h("p", null, keywords.decorate(entry.clarification))),
     section(`basis-l-${entry.id}`, "실시간", live(entry)),
-    section(`basis-m-${entry.id}`, "시간", timing(entry)),
+    section(`basis-m-${entry.id}`, "시간", timeSplit(entry.timing?.time_split), timing(entry)),
     !plainOnly(entry) && section(`basis-t-${entry.id}`, "표", tables(entry)),
     section(`basis-d-${entry.id}`, "문서", parts.documents),
     basisSections(entry),  // 외부 도구, 적용한 스킬 (extensions.js)

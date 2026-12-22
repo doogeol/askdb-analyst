@@ -153,17 +153,34 @@ function diagnosisOf(s) {
     }, { kind: "quiet small" }))));
 }
 
+// Never fall back to a supplied label or tool name, even when opening a saved answer.
+const APP_STEPS = { mcp_ready: "조회 도구 서버 준비", cli_start: "AI 프로그램 시작", report_check: "결과 검토·정리",
+  report: "결과 전달·정리", hooks: "답변 후처리", persist: "저장", external: "외부 도구 실행", other: "기타 처리" };
+
+function appSteps(s) {
+  if (!Array.isArray(s?.app_steps) || !s.app_steps.length) return null;
+  const rows = s.app_steps.map((step) => h("li", null,
+    h("span", { class: "pf-sub-name" }, Object.hasOwn(APP_STEPS, step.key) ? APP_STEPS[step.key] : APP_STEPS.other),
+    h("span", null, `${count(step.count)}회`), h("span", { class: "pf-sub-ms" }, fmtMs(step.total_ms))));
+  return fold("앱 내부 처리 세부 내역", h("ul", { class: "pf-subs" }, rows),
+    s.app_steps.some((step) => step.key === "report" || step.key === "report_check")
+      && h("p", { class: "help" }, "결과 정리에는 필요에 따라 SQL 재실행과 차트 확인 시간이 포함됩니다."));
+}
+
 export function panel(s) {
   const cats = Array.isArray(s?.cats) ? s.cats : [];
   const copy = btn("성능 보고서 복사", () => copyOrShow(reportOf(s), "성능 보고서를 복사했습니다", "성능 보고서"),
     { kind: "small", attrs: { "data-key": "pf-copy" } });
   return h("div", { class: "pf-panel" },
-    s?.wall_ms != null && h("p", { class: "pf-wall" }, `걸린 시간 ${fmtMs(s.wall_ms)}`,
-      s.busy_ms != null && ` · 일한 시간의 합 ${fmtMs(s.busy_ms)}`),
+    s?.wall_ms != null && h("p", { class: "pf-wall" }, `실제 경과 시간 ${fmtMs(s.wall_ms)}`,
+      s.busy_ms != null && ` · 작업 시간 합계 ${fmtMs(s.busy_ms)}`),
+    cats.length > 0 && h("p", { class: "help" }, "동시에 진행한 작업은 각각 더합니다. 비율은 작업 시간과 사이 공백의 합",
+      s.summed_ms != null && `(${fmtMs(s.summed_ms)})`, "을 기준으로 하므로 실제 경과 시간과 다를 수 있습니다."),
     barOf(cats),
+    appSteps(s),
     s?.compare?.text && h("p", { class: "pf-compare" }, s.compare.text),
     diagnosisOf(s || {}),
-    fold("항목별 시간", tableOf(cats), s?.note && h("p", { class: "help" }, s.note)),
+    fold("항목별 시간", tableOf(cats)),
     fold("지금 상태", gauges(s || {})),
     fold("하위 질문별", subsOf(s || {})),
     fold("가장 느린 5가지", topOf(s || {})),

@@ -2384,6 +2384,8 @@ function queuedPending(item) {
 // The 진행 block: no card, a 2 px accent bar at its left; steps, queries, the time line and a bar.
 function workingPending(item) {
   const stopButton = btn("중지", () => stop(stopButton), { kind: "small", glyph: "stop", attrs: { "data-key": "pending-stop" } });
+  const heading = h("b", null, "답을 만들고 있습니다");
+  const breakdown = h("div", { class: "steps-split", hidden: true });
   const list = h("ol", { class: "steps-list" });
   const queries = h("div", { class: "steps-sql" });
   const count = h("span", { class: "steps-count" });
@@ -2409,15 +2411,19 @@ function workingPending(item) {
   // item that the status poll already brings (no poll of its own).
   const perf = h("div", { class: "steps-perf", "data-key": "pending-perf" });
   const answerId = item.id;
-  perfline.mount(perf, () => { const now = runningItem(); return now && now.id === answerId ? now.perf || null : null; },
-    { key: `ask-${answerId}` });
+  perfline.mount(perf, () => {
+    const now = runningItem();
+    if (now?.id !== answerId || !now.perf) return null;
+    // The measured stage is already in the heading. Keep the detailed timing panel available.
+    return now.time_split ? { ...now.perf, line: "시간 내역", now: { ...now.perf.now, line: "" } } : now.perf;
+  }, { key: `ask-${answerId}` });
   fill(pendingBox, pendingEntry(item,
     h("section", { class: "steps-card" },
       h("div", { class: "steps-head" }, h("span", { class: "spin", "aria-hidden": "true" }),
-        h("b", null, "답을 만들고 있습니다"), item.autopilot && h("span", { class: "chip accent" }, "알아서 진행 중"), elapsed, stopButton),
-      list, crew, box, web, perf, bar, time, conn, beat, over, quiet, draft,
+        heading, item.autopilot && h("span", { class: "chip accent" }, "알아서 진행 중"), elapsed, stopButton),
+      breakdown, list, crew, web, bar, h("div", { class: "steps-meta" }, time, box, perf), conn, beat, over, quiet, draft,
       h("p", { class: "steps-esc" }, "Esc 로 중지 (두 번)"), live)));
-  return { id: item.id, item, queued: false, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
+  return { id: item.id, item, queued: false, heading, breakdown, list, box, count, queries, shownQueries: -1, time, conn, over, quiet, waited, bar, live,
     elapsed, beat, draft, draftText, shownDraft: "", web, crew };
 }
 
@@ -2513,36 +2519,48 @@ function tickPending() {
   const where = connections.queueText(item);  // 시작 중 · the connection it goes to
   if (pending.conn.textContent !== where) pending.conn.textContent = where;
   pending.conn.hidden = !where;
-  fill(list, phaseRows(item, now));
+  const split = item.time_split;
+  if (pending.lastSplit !== split) {
+    const chart = basisView.timeSplit(split);
+    pending.lastSplit = split;
+    pending.breakdown.hidden = !chart;
+    fill(pending.breakdown, chart);
+  }
+  const measuredStage = !pending.breakdown.hidden;
+  const stage = measuredStage && ({ model: "AI 응답 생성 중", db: "DB 조회 중", other: "기타 작업 중" })[split.current];
+  pending.heading.textContent = stage || "답을 만들고 있습니다";
+  list.hidden = measuredStage;
+  if (!measuredStage) fill(list, phaseRows(item, now));
   const started = item.started_at ? Date.parse(item.started_at) : null;
   const elapsed = started ? Math.max(0, (now - started) / 1000) : 0;
   const estimate = item.estimate;
   const measured = estimate?.n >= 3 && estimate.p80 > 0 && started;
   const over = !!measured && elapsed > estimate.p80;
-  const lines = [measured ? `예상 ${seconds(Math.round(estimate.median))} · 지금 ${seconds(Math.floor(elapsed))}`
-    : started ? `경과 ${seconds(Math.floor(elapsed))} · ${estimateText(estimate)}` : estimateText(estimate)];
+  const expected = measured ? `예상 ${seconds(estimate.median)}` : estimateText(estimate);
+  const lines = [measuredStage || !started ? expected : measured ? `${expected} · 지금 ${seconds(Math.floor(elapsed))}`
+    : `경과 ${seconds(Math.floor(elapsed))} · ${expected}`];
   if (typeof item.limit === "number" && elapsed > LONG) {
     lines.push(`${Math.round(item.limit / 60)}분이 되면 자동으로 중지합니다.`);
   }
   time.textContent = lines.join("\n");
-  clockNode.textContent = started ? clock(elapsed) : "";
+  clockNode.textContent = measuredStage && Number.isFinite(split.total) ? clock(split.total) : started ? clock(elapsed) : "";
   const last = item.last_activity ? Date.parse(item.last_activity) : null;
-  pending.beat.hidden = !last;
+  pending.beat.hidden = measuredStage || !last;
   if (last) pending.beat.textContent = `마지막 활동 ${seconds(Math.max(0, Math.floor((now - last) / 1000)))} 전`;
   overLine.hidden = !over;
   // Nothing ends a question by itself: after a long quiet step, say what it waits for and how to stop.
   const since = item.phases?.length ? (now - Date.parse(item.phases[item.phases.length - 1][1])) / 1000 : 0;
-  pending.quiet.hidden = since < QUIET || !["model", "query"].includes(item.phase);
+  pending.quiet.hidden = measuredStage || since < QUIET || !["model", "query"].includes(item.phase);
   if (!pending.quiet.hidden) {
     const what = item.phase === "model" ? "AI 모델의 응답" : "조회 결과를 받은 AI 모델의 다음 응답";
     pending.waited.textContent = `${Math.floor(since / 60)}분째 ${what}을 기다리고 있습니다. 모델이 오래 걸리는 중일 수도, `
       + "연결이 멈췄을 수도 있습니다. 중지를 누르고 다시 물을 수 있습니다.";
   }
-  bar.hidden = !measured;
+  bar.hidden = measuredStage || !measured;
   if (measured) { const share = Math.round((elapsed / estimate.p80) * 100); if (Number.isFinite(share)) bar.value = Math.max(0, Math.min(100, share)); }
   bar.classList.toggle("over", over);
   // Read out only when the step changes, not every second.
-  const label = PHASES.find(([name]) => name === item.phase)?.[1] || "";
+  const label = stage || PHASES.find(([name]) => name === item.phase)?.[1] || "";
   const queries = (item.queries || []).length;
   const said = `답변 작성 중: ${label}${item.crew?.line ? `, ${item.crew.line}` : ""}${queries ? `, 조회 ${queries}개` : ""}${over ? ", 평소보다 오래 걸림" : ""}`;
   if (live.textContent !== said) live.textContent = said;

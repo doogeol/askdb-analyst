@@ -108,6 +108,7 @@ BODY_RULES = [
      lambda headers: MAX_ZIP if headers.get("x-askdb-unpack") == "zip" else MAX_FILE),
     ("POST", re.compile(r"/api/hub/restore"), MULTIPART, MAX_HUB_BACKUP),
     ("POST", re.compile(r"/api/projects/[^/]+/diff"), JSON, MAX_DIFF),
+    ("POST", re.compile(r"/api/projects/[^/]+/calendar"), JSON, 13 * 1024 * 1024),  # sticky images + tables
     ("POST", re.compile(r"/api/projects/[^/]+/chats/[^/]+/ask"), JSON, MAX_ASK),
     ("POST", re.compile(r"/api/projects/[^/]+/chats/[^/]+/entries/[^/]+/edit"), JSON, chats.MAX_LINE),
     ("POST", re.compile(r"/api/projects/[^/]+/note-chats/(?:preview|[^/]+/(?:ask|proposal))"), JSON, 2 * MAX_WIKI),
@@ -254,6 +255,7 @@ class Ask:
     draft: str | None = None  # the answer's words as soon as the model submitted them, before the table and hooks
     meter: object | None = None  # `perf.Meter`: where its time goes, live ('지금: 모델 응답 기다리는 중 · 18초')
     held: int | None = None  # the meter's span of the whole answer (what it is doing now)
+    wall: timing.ChatClock = field(default_factory=timing.ChatClock, init=False, repr=False)
 
     note_work: longnote.Work | None = None
     progress: str | None = None  # its run in `progress` (예상 시간 in the status bar)
@@ -267,12 +269,14 @@ class Ask:
         """A transient error is being tried again: the words of the status line, and what the failed try showed
         (its draft) is dropped, so the new try's output replaces it."""
         text = f"재시도 {info['n']}/{info['of']} ({' '.join(str(info['why']).split())[:100]})"
+        timing.phase("other")
         self.retry = {**info, "why": str(info["why"])[:160], "text": text}
         self.draft = None  # the queries of the failed try are taken back by `retry.UNDO`, only those of that call
         self.alive()
         progress.note(self.progress, text)
 
     def heard_report(self, text: str) -> None:
+        self.wall.phase("other")
         self.draft = text[:DRAFT_CHARS]
         self.alive()
     connection: str | None = None  # the AI connection it runs on (several may be on at once)
@@ -294,6 +298,7 @@ class Ask:
         if name == "starting" == self.phase:  # said here and again by `ask_cli`
             return
         self.phase = name
+        self.wall.phase(name)
         if self.meter is not None and self.held is not None:
             doing = {"queued": "queue", "query": "db", "model": "model", "starting": "app", "finishing": "app",
                      "continuing": "model"}.get(name)
@@ -879,6 +884,7 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
                 if source["role"] == "note":
                     source["sent"] = ask.entry["long_note"]["sent"]
                     source["cut"] = source["sent"] < source["chars"]
+        ask.entry.setdefault("timing", {})["time_split"] = ask.wall.summary(finished=True)
         hub.store.append(ask.chat, make_entry(ask, answer, error, choice, seconds, digest))
         if ask.note_work and not error and ask.note_work.completed:
             # Only after the successful exchange is durable may we forget its restart points.
@@ -1079,20 +1085,20 @@ async def run_helpers(project: Project, ask: Ask, choice: backends.Choice, queue
 
         if choice.backend != "claude_api":
             await queue.stagger()
-        with ext_runtime.without(), wiki_build.empty_project() as root:
+        with ext_runtime.without(), wiki_build.empty_project() as root, ask.wall.worker() as mark:
+            mark("model")
             text = await backends.complete(choice, prompt, root, max_tokens=2000, loose=True)
         return wiki_ai.unwrapped(text)
 
     async def investigate(key: str, part: str) -> str:
-        timing.CURRENT.set(timing.Timeline())  # its steps are not the answer's
         longctx.PHASE.set(lambda *a, **k: None)
         note = deepchat.HELPER_NOTE.format(question=ask.question)
         extra = agent.Extra(only=only, notes=[*ask.helper_notes, *([language.rule] if language.rule else []), note])
         if choice.backend != "claude_api":
             await queue.stagger()
-        with ext_runtime.without():  # no external tool: a helper only reads the project's data
+        with ext_runtime.without(), ask.wall.worker() as mark:  # helpers read only this project's data
             found, error = await answer(project, part, list(history), choice, lambda sql: None,
-                                        lambda *a, **k: None, extra=extra, mode="normal", on_activity=ask.alive,
+                                        mark, extra=extra, mode="normal", on_activity=ask.alive,
                                         **session_args(ask.chat, f"helper:{key}"))
         if found is None or error:
             raise RuntimeError(error or "답을 받지 못했습니다.")
@@ -1125,7 +1131,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
     connection that is on, agreed to and usable; the entry says which one answered and why it moved."""
     found, error, digest, clock, asked, gathered = None, None, None, None, False, None
     _PROJECT.set(project)  # `keep_hook`: which project's chat this run belongs to
-    timeline = timing.Timeline()
+    timeline = timing.Timeline(wall=ask.wall)
     timing.CURRENT.set(timeline)  # this task's own: the steps of this question only
     progress.CURRENT.set(ask.progress)  # tool calls and repeats seen deep inside count for this question
     ask.meter = perf.Meter(kind="chat")  # the same steps, live, for the 성능 line of the status bar and the 시간 내역 after
@@ -1270,6 +1276,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                             if ask.cancelled:
                                 raise
                             found, error = None, agent.describe_error(exc)
+                        ask.wall.phase("other")
                         if not web_connections.failed_start(found, error, ask.queries) or len(history) > before:
                             break
                         if ask.cancelled:
@@ -1327,6 +1334,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
     except (Exception, SystemExit) as exc:
         error = STOPPED if ask.cancelled else agent.describe_error(exc)
     finally:
+        ask.wall.phase("other")
         ask.reading = False
         if asked:  # the marks a real use leaves on its connection (a stop is not one)
             web_connections.note(choice, found, error, time.monotonic() - clock, error == STOPPED)
@@ -2257,7 +2265,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 "chat": ask.chat, "id": ask.id, "question": ask.question, "phase": ask.phase, "turn": ask.turn,
                 "phases": ask.phases, "queries": ask.queries, "web": ask.browsing(), "queued_at": ask.queued_at,
                 "started_at": ask.started_at, "ahead": ahead, "limit": ask.limit, "estimate": ask.estimate,
-                "last_activity": ask.last_activity, "answer_mode": ask.mode,
+                "last_activity": ask.last_activity, "answer_mode": ask.mode, "time_split": ask.wall.summary(),
                 **({"retry": {key: ask.retry[key] for key in ("n", "of", "why", "wait", "text")}} if ask.retry else {}),
                 **({"autopilot": True} if ask.entry.get("autopilot") else {}),
                 **({"draft": ask.draft} if ask.draft else {}),

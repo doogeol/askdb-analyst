@@ -337,6 +337,7 @@ class Models:
         queries: list = []
         holder = gate if gate is not None else _nothing()
         timeline = timing.Timeline()  # this sub-question's 시간 내역, told step by step to the research's meter
+        timeline.on_phase = lambda phase: _tell("phase", phase=phase)
         timeline.listener = lambda kind, name, ms, more: _tell("step", kind=kind, name=name, ms=ms, more=more)
         token = timing.CURRENT.set(timeline)
 
@@ -529,12 +530,16 @@ def new_store(project: Project, chat: str | None, question: str, settings: dict 
     return store
 
 
-def list_ids(project: Project) -> list[str]:
+def list_ids(project: Project, chat: str | None = None) -> list[str]:
     base = folder(project)
     if not base.is_dir():
         return []
-    found = [(Store(project, p.name).state().get("created_at") or "", p.name)
-             for p in base.iterdir() if ID.fullmatch(p.name) and (p / "state.json").is_file()]
+    found = []
+    for p in base.iterdir():
+        if ID.fullmatch(p.name) and (p / "state.json").is_file():
+            state = Store(project, p.name).state()
+            if isinstance(state, dict) and (chat is None or state.get("chat") == chat):
+                found.append((state.get("created_at") or "", p.name))
     return [rid for _, rid in sorted(found)]
 
 
@@ -1121,15 +1126,34 @@ class Engine:
             self.save(status="clarifying")
             return False
         self.activity("되물을 점을 찾는 중")
-        reply = await self.text("research-clarify", rp.CLARIFY.format(question=self.state["question"],
-                                                                      most=rp.MAX_CLARIFY))
+        most = rp.DEEP_QUESTIONS if self.deep() else rp.MAX_QUESTIONS
+        available = self.available()
+        reply = await self.text("research-clarify", rp.CLARIFY.format(
+            question=self.state["question"], most=rp.MAX_CLARIFY, least=rp.MIN_QUESTIONS,
+            plan_max=most, scopes=rp.scope_words(available)))
         clarify["questions"] = rp.parse_clarify(reply)
         if clarify["questions"]:
             self.save(status="clarifying", last_activity="범위·기간·기준을 정해 주세요")
             return False
+        # Reuse a full plan only with an explicit empty clarification list. Older models,
+        # short replies and answers needing clarification still go through the normal planner.
+        parsed = rp.extract_json(reply)
+        if (isinstance(parsed, dict) and parsed.get("questions") == [] and isinstance(parsed.get("plan"), list)
+                and not self.store.plan()["questions"]):
+            with contextlib.suppress(rp.PlanError):
+                questions = rp.parse_plan(json.dumps(parsed["plan"], ensure_ascii=False), available, most)
+                if len(questions) >= rp.MIN_QUESTIONS:
+                    self._store_plan(questions)
         clarify["done"] = True
         self.save(phase="plan")
         return True
+
+    def _store_plan(self, questions: list[dict]) -> dict:
+        plan = {"approved": False, "questions": [
+            {"id": f"q{n}", **q, "origin": "plan", "round": 0, "status": "pending", "sources": 0, "error": None}
+            for n, q in enumerate(questions, 1)]}
+        self.store.save_plan(plan)
+        return plan
 
     async def _plan(self) -> bool:
         plan = self.store.plan()
@@ -1148,10 +1172,7 @@ class Engine:
                     raise
                 questions = [{"text": rp.one_line(self.state["question"], 500), "scopes": available, "expect": ""}]
                 self.decided("plan_fallback")
-            plan = {"approved": False, "questions": [
-                {"id": f"q{n}", **q, "origin": "plan", "round": 0, "status": "pending", "sources": 0, "error": None}
-                for n, q in enumerate(questions, 1)]}
-            self.store.save_plan(plan)
+            plan = self._store_plan(questions)
         self.state["estimate"] = estimate(len(plan["questions"]), self.state["max_rounds"], self.limit(), self.deep())
         if not plan["approved"]:
             if self.autopilot:
@@ -1329,8 +1350,11 @@ class Engine:
                 self.meter.doing(hold, "db")
         elif kind == "phase":
             phase = info.get("phase")
-            if phase in ("model", "query") and hold is not None:
-                self.meter.doing(hold, "db" if phase == "query" else "model")
+            cat = {"model": "model", "query": "db", "other": "app"}.get(phase)
+            if cat and cat != sub.get("cat"):
+                sub.update(cat=cat, what=perf.DOING[cat])
+                if hold is not None:
+                    self.meter.doing(hold, cat)
         if time.monotonic() - self.saved_at >= SAVE_EVERY:
             self.save()
 
@@ -1341,7 +1365,10 @@ class Engine:
         self.meter.sub_started()
         listening = EVENTS.set(lambda kind, info: self._event(qid, kind, info))
         try:
-            await self._sub_body(qid)
+            # One limit covers both the question and its possible clarification retry.
+            await waits.guard("research_sub", self._sub_body(qid))
+        except waits.Reached as exc:
+            self._set_question(qid, status="failed", error=str(exc)[:300])
         finally:
             EVENTS.reset(listening)
             self.meter.sub_ended()
@@ -1371,9 +1398,9 @@ class Engine:
         token = livemod.RESEARCH.set((self.store.id, *share))
         try:
             # 설정 › 답변 › 시간 제한 '딥리서치 하위 질문 하나' (default none): this one fails, the others go on
-            reply = await waits.guard("research_sub", self.models.run(
+            reply = await self.models.run(
                 "research", project=self.project, prompt=prompt, tools=True,
-                scopes=q["scopes"], live=live, extra=self.sub_extra(q), gate=self.counted(self.gate, qid)))
+                scopes=q["scopes"], live=live, extra=self.sub_extra(q), gate=self.counted(self.gate, qid))
             if reply.clarification or (self.autopilot and self._asked(reply)):  # asked once more, inside the same reservation
                 reply = await self._again(q, prompt, live, web, reply)
                 if not self.autopilot and reply.clarification:
@@ -1494,7 +1521,8 @@ class Engine:
         if self.autopilot:
             self.decided("retry", q["text"][:60])
         again = await self.models.run("research", project=self.project, prompt=prompt, tools=True,
-                                      scopes=q["scopes"], live=live, extra=self.sub_extra(q, ap.RETRY), gate=self.gate)
+                                      scopes=q["scopes"], live=live, extra=self.sub_extra(q, ap.RETRY),
+                                      gate=self.counted(self.gate, q["id"]))
         kept, dropped = (again, reply) if (again.text or again.clarification) else (reply, again)
         self.note_reply(dropped)  # the kept one is counted with the rest of the sub-question
         weblive.charge(web, dropped.web)
@@ -1533,15 +1561,24 @@ class Engine:
                         scopes=rp.scope_words(available), question=self.state["question"],
                         plan="\n".join(f"- [{q['id']}] {q['text']}" for q in plan["questions"]))
             budget = self.window()
+            findings_now = self.findings()
+            lines = [rp.guard(line) for line in rr.finding_lines(findings_now)]
+            sources = rr.ledger_lines(self.store.ledger().listed())
+            # A combined outline may save one model round trip. Never shorten the review
+            # to make room, skip follow-ups, or bypass a selected writing style.
+            combine = number < self.state["max_rounds"] and not self.writing and not self.store.report()
+            base.update(rp.outline_fields(combine, rr.MIN_SECTIONS, rr.MAX_SECTIONS))
             fixed = len(rr.fill(rp.REVIEW, findings="", ledger="", **base))
-            half = max(0, (budget - fixed) // 2)
-            findings = rr.fit([rp.guard(line) for line in rr.finding_lines(self.findings())], half)
-            ledger = rr.fit(rr.ledger_lines(self.store.ledger().listed()), budget - fixed - len(findings))
+            if combine and fixed + len("\n".join(lines)) + len("\n".join(sources)) > budget:
+                combine = False
+                base.update(rp.outline_fields(False, rr.MIN_SECTIONS, rr.MAX_SECTIONS))
+                fixed = len(rr.fill(rp.REVIEW, findings="", ledger="", **base))
+            findings = "\n".join(lines) if combine else rr.fit(lines, max(0, (budget - fixed) // 2))
+            ledger = rr.fit(sources, budget - fixed - len(findings))
             ahead = None
             if number == self.state["max_rounds"] and not self.store.report():
                 # The last round: the outline is asked at the same time (from the same findings). Kept when the review
                 # adds no follow-up (the findings stay as they were); dropped, unused, when it adds some.
-                findings_now = self.findings()
                 ahead = asyncio.create_task(self._outline(findings_now))
             try:
                 reply = await self.text("research-review", rr.fill(rp.REVIEW, findings=findings, ledger=ledger, **base))
@@ -1551,6 +1588,18 @@ class Engine:
                     await asyncio.gather(ahead, return_exceptions=True)
                 raise
             found = rp.parse_review(reply, available, [q["text"] for q in plan["questions"]])
+            if combine and not found["followups"]:
+                parsed = rp.extract_json(reply)
+                if (isinstance(parsed, dict) and parsed.get("followups") == []
+                        and isinstance(parsed.get("outline"), dict)):
+                    outline = rr.parse_outline(json.dumps(parsed["outline"], ensure_ascii=False), list(findings_now))
+                    parts = outline["sections"]
+                    covered = {qid for part in parts for qid in part["questions"]}
+                    if (outline["title"] and len(parts) >= rr.MIN_SECTIONS and all(p["questions"] for p in parts)
+                            and covered == set(findings_now) and not (self.store.sections / "outline.json").exists()):
+                        self.store.sections.mkdir(parents=True, exist_ok=True)
+                        _write(self.store.sections / "outline.json",
+                               json.dumps(self._clean_outline(outline), ensure_ascii=False, indent=1))
             if ahead is not None:
                 if found["followups"]:
                     ahead.cancel()
@@ -1598,6 +1647,9 @@ class Engine:
             outline["sections"] = [{"title": plan[qid]["text"][:80], "questions": [qid], "focus": plan[qid]["text"]}
                                    for qid in findings][:rr.MAX_SECTIONS] or [
                 {"title": "조사 결과", "questions": [], "focus": question}]
+        return self._clean_outline(outline)
+
+    def _clean_outline(self, outline: dict) -> dict:
         outline["title"] = self.language.clean(outline.get("title", ""))
         for section in outline["sections"]:
             section["title"] = self.language.clean(section["title"])
@@ -1712,10 +1764,24 @@ class Engine:
             self.activity("발견을 줄이는 중")
             most = max(1000, budget // 2)
             chunk_room = rr.room(rr.CONDENSE, self.window(), findings="", most=most)
-            out = []
-            for chunk in rr.pack(lines, chunk_room):
-                reply = await self.text("research-condense", rr.fill(rr.CONDENSE, findings="\n".join(chunk), most=most))
-                out += [rp.guard(line.strip()) for line in reply.splitlines() if line.strip().startswith("-")]
+            chunks = rr.pack(lines, chunk_room)
+            replies = [""] * len(chunks)
+
+            async def condense(item, crew):
+                i = item.data
+                replies[i] = await self.text("research-condense",
+                                             rr.fill(rr.CONDENSE, findings="\n".join(chunks[i]), most=most))
+
+            items = [subwork.Item(f"c{i}", f"발견 요약 {i+1}/{len(chunks)}", i) for i in range(len(chunks))]
+            if len(items) == 1 or self.limit() == 1:
+                for item in items:
+                    await condense(item, None)
+            else:
+                errors = await self._crew(items, condense)
+                if errors:
+                    raise next(iter(errors.values()))
+            out = [rp.guard(line.strip()) for reply in replies for line in reply.splitlines()
+                   if line.strip().startswith("-")]
             if not out or len("\n".join(out)) >= len("\n".join(lines)):
                 break
             lines = out

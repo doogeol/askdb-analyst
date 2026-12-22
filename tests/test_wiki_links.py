@@ -491,3 +491,60 @@ def test_graph_analysis_extends_beyond_drawing(tmp_path, monkeypatch):
     assert len(data["network"]["nodes"]) == 6 and not data["network"]["cut"]
     assert data["missing_count"] == 1
     assert ("노트/a.md", "노트/b.md", 2) in data["network"]["edges"]
+
+
+def test_warm_search_rereads_changed_pages_and_checks_only_semantic_candidates(blank, monkeypatch):
+    import os
+    from askdb import vectors
+
+    first = put(blank, "노트/가.md", note("결제", "매출 합계"))
+    put(blank, "노트/나.md", note("납입", "예정일"))
+    put(blank, "노트/다.md", note("제외", "없음").replace("draft", "rejected"))
+    assert links.search(blank, "결제")["results"][0]["title"] == "결제"
+    reads = []
+    read = wiki.read_page
+
+    def counted(rel, *args, **kwargs):
+        reads.append(rel)
+        return read(rel, *args, **kwargs)
+
+    monkeypatch.setattr(wiki, "read_page", counted)
+    assert links.search(blank, "납입")["results"][0]["title"] == "납입"
+    assert not reads
+    stamp = first.stat()
+    replacement = first.with_suffix(".tmp")
+    replacement.write_text(note("완료", "분기 합계"), encoding="utf-8", newline="")
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(first)
+    assert links.search(blank, "결제")["results"] == []
+    assert reads == ["노트/가.md"]
+    assert links.search(blank, "분기")["results"][0]["title"] == "완료"
+    found = links.search(blank, "완료")
+    reads.clear()
+    paths = ["노트/가.md", "노트/나.md", "노트/나.md", "노트/다.md", "노트/없음.md", "../탈출.md"]
+    monkeypatch.setattr(vectors, "similar", lambda *a, **kw:
+                        [{"path": p, "content": "내용", "start_line": 1} for p in paths])
+    result = links.by_meaning(blank, "완료", found)
+    assert [(r["path"], r["where"]) for r in result["results"]] == [
+        ("노트/가.md", "title"), ("노트/나.md", "meaning")]
+    assert "노트/가.md" not in reads and len(reads) <= 2
+    (blank.wiki / "노트/나.md").unlink()
+    assert links.by_meaning(blank, "완료", found) == found
+
+
+def test_warm_search_only_opens_body_excerpts_that_fit(blank, monkeypatch):
+    for i in range(20):
+        put(blank, f"노트/{i:02d}.md", note(f"문서 {19 - i:02d}", f"머리\n모두 찾을 문장 {i}"))
+    links.search(blank, "없는 단어")
+    reads = []
+    real = wiki.read_page
+
+    def counted(rel, *args, **kwargs):
+        reads.append(rel)
+        return real(rel, *args, **kwargs)
+
+    monkeypatch.setattr(wiki, "read_page", counted)
+    result = links.search(blank, "찾을 문장", limit=2)
+    assert result["more"] and [row["title"] for row in result["results"]] == ["문서 00", "문서 01"]
+    assert [row["excerpt"] for row in result["results"]] == ["모두 찾을 문장 19", "모두 찾을 문장 18"]
+    assert len(reads) == 2

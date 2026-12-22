@@ -32,7 +32,11 @@ CLARIFY = """askdb 딥리서치의 첫 단계입니다. 아래 [질문]으로 �
 규칙
 - 되물을 것이 없으면 빈 목록을 낸다. 많아야 {most}개, 각각 한 문장으로 짧게 쓴다.
 - 조사로 알아낼 수 있는 것은 묻지 않는다. 범위(어느 자료·조직·제품), 기간, 판단 기준만 묻는다.
-- 답은 JSON 하나로만 쓴다: {{"questions": ["...", "..."]}}
+- 되물을 것이 있으면 plan은 빈 목록으로 둔다. 없으면 questions를 비우고 바로 조사 계획을 세운다.
+- 계획은 {least}~{plan_max}개의 서로 겹치지 않는 하위 질문으로 나눈다. 각각 단독으로 뜻이 통하는 한 문장(300자 이내),
+  조사할 곳(scopes, {scopes} 중에서만 선택), 기대하는 근거(expect)를 쓴다.
+- 답은 JSON 하나로만 쓴다. 되물으면 {{"questions":["..."],"plan":[]}}, 아니면
+  {{"questions":[],"plan":[{{"text":"...","scopes":["docs"],"expect":"..."}}]}}
 
 [질문]
 {question}
@@ -77,8 +81,8 @@ REVIEW = """askdb 딥리서치의 점검 단계입니다 (점검 {round}/{rounds
 - followups: 빠진 점을 채울 새 하위 질문, 많아야 {most}개. 이미 계획에 있는 질문은 다시 쓰지 않는다.
   더 조사할 것이 없으면 빈 목록을 낸다. scopes 는 {scopes} 중에서 고른다.
 - {guard}
-- 답은 JSON 하나로만 쓴다:
-{{"contradictions": ["..."], "gaps": ["..."], "followups": [{{"text": "...", "scopes": ["docs"], "expect": "..."}}]}}
+{outline_rule}- 답은 JSON 하나로만 쓴다:
+{{"contradictions": ["..."], "gaps": ["..."], "followups": [{{"text": "...", "scopes": ["docs"], "expect": "..."}}]{outline_field}}}
 
 [질문]
 {question}
@@ -96,6 +100,15 @@ REVIEW = """askdb 딥리서치의 점검 단계입니다 (점검 {round}/{rounds
 {ledger}
 {close}
 """ + TOOL_LINE
+
+
+def outline_fields(enabled: bool, least: int, most: int) -> dict:
+    """Only when the complete evidence fits, request the next stage as an optional field."""
+    if not enabled:
+        return {"outline_rule": "", "outline_field": ""}
+    return {"outline_rule": f"- 추가 조사가 필요한지 먼저 판단한다. followups가 비어 있을 때만 본문 목차 outline을 {least}~{most}개 절로 채운다. "
+                            "각 절에 해당 하위 질문 번호를 빠짐없이 배정한다. 요약·방법·출처는 따로 붙이므로 제외한다.\n",
+            "outline_field": ', "outline":{"title":"보고서 제목","sections":[{"title":"...","questions":["q1"],"focus":"..."}]}'}
 
 
 # --- reading what came back -------------------------------------------------------------------

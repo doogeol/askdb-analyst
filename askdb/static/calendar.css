@@ -35,7 +35,13 @@
 .cal-date,.cal-count,.cal-more{font:var(--f-meta);font-variant-numeric:tabular-nums}
 .cal-more,.cal-count{color:var(--ink3)}
 .cal-date{display:grid;place-items:center;border-radius:50%;width:26px;height:26px;font-weight:600}
-.cal-cell:nth-child(7n) .cal-date,.cal-dow:nth-child(7n){color:var(--crit)}
+.cal-cell[data-holiday]:not([aria-pressed=true]):not(:hover){background:color-mix(in srgb,var(--crit-soft) 42%,var(--bg))}
+.cal-cell:nth-child(7n) .cal-date,.cal-dow:nth-child(7n),.cal-cell[data-holiday] .cal-date{color:var(--crit)}
+.cal-holiday,.cal-year-holidays{color:var(--crit);font:var(--f-cap);max-width:100%;overflow-wrap:anywhere}
+.cal-holiday{padding-inline:4px}
+.cal-year-holidays{font-weight:var(--w-med)}
+.cal-holiday-note{display:flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);margin-bottom:var(--sp-2);color:var(--crit);background:var(--crit-soft);border-radius:var(--r-1)}
+.cal-holiday-note span{font:var(--f-meta);flex:none}
 .cal-grid .cal-cell[aria-current=date] .cal-date{background:var(--accent-fill);color:var(--on-accent)}
 .cal-count{display:none}
 .cal-grid[data-week] .cal-cell{min-height:360px}
@@ -69,6 +75,9 @@
 .cal-mini [data-level="1"]{background:var(--accent-soft);color:var(--accent-ink)}
 .cal-mini [data-level="2"]{background:var(--accent-edge);color:var(--ink)}
 .cal-mini [data-level="3"]{background:var(--accent-fill);color:var(--on-accent)}
+.cal-mini [data-holiday]{font-weight:700;text-decoration:underline;text-underline-offset:2px}
+.cal-mini [data-holiday]:not([data-level="3"]){color:var(--crit)}
+.cal-mini [data-holiday]:not([data-level]){background:var(--crit-soft)}
 .cal-mini [aria-current]{box-shadow:inset 0 0 0 2px var(--accent)}
 .cal-home:has(.cal-side){padding:12px 12px 0}
 .cal-home .cal-side,.cal-home .cal-filters{flex-direction:row;align-items:center;flex-wrap:wrap;padding:0;gap:6px 12px}
@@ -88,6 +97,7 @@
   .cal-tools{gap:8px;justify-content:space-between}
   .cal-cell,.cal-grid[data-week] .cal-cell{padding:4px 0;align-items:center;min-height:55px}
   .cal-badge,.cal-more{display:none}
+  .cal-holiday{font-size:clamp(10px,2.7cqw,11px);line-height:14px;letter-spacing:-.05em;text-align:center;padding:0}
   .cal-count{display:block;padding:0 4px;border-radius:6px;font-size:11px;background:var(--accent-soft);color:var(--accent-ink)}
   .cal-year{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
   .cal-month{padding:7px}
@@ -148,6 +158,7 @@
 .sn-swatch{border:1px solid var(--line-btn);background:var(--sn-shade);border-radius:50%;color:#172731;width:34px;height:34px;display:grid;place-items:center;cursor:pointer}
 .sn-swatch:not([aria-pressed=true]) .icon{visibility:hidden}
 .sn-swatch[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:2px}
+.sn-editor>.cal-field{flex:0 0 auto}
 .sn-editor .input{color:var(--ink);background:transparent;border-color:transparent;padding-inline:4px}
 .sn-editor .input:focus{border-color:var(--accent)}
 .sn-editor textarea{resize:vertical;line-height:1.55}
@@ -159,3 +170,25 @@
 @media(max-width:420px){
   :root[data-mode=app] #tabs .label{font-size:10px;letter-spacing:-.06em}
 }
+
+/* Keep the spreadsheet in its own scroll area even on a narrow sticky. */
+.sn-media,.sn-preview{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-2);min-width:0}
+.sn-media:empty{display:none}
+.sn-part,.sn-peek{padding:var(--sp-2);background:var(--bg-raised);border:1px solid var(--line);border-radius:var(--r-2);min-width:0;color:var(--ink)}
+.sn-peek{text-align:left;cursor:pointer;overflow:hidden;font:var(--f-meta)}
+.sn-part-head{display:flex;gap:var(--sp-1);align-items:center;flex-wrap:wrap}
+.sn-part-head b{flex:1;overflow-wrap:anywhere;font:var(--f-meta);font-weight:600}
+.sn-shot{display:block;max-width:100%;height:auto;margin-inline:auto}
+.sn-photo{overflow:auto;max-height:48vh}
+.sn-photo button{display:block;width:100%;background:transparent;padding:0;border:0;cursor:zoom-in}
+.sn-photo button[aria-pressed=true]{width:max-content;max-width:none;cursor:zoom-out}
+.sn-photo button[aria-pressed=true] .sn-shot{max-width:none}
+.sn-preview .sn-shot{max-height:155px;object-fit:contain}
+.sn-table{overflow:auto;max-height:min(340px,40vh);max-width:100%;font:var(--f-meta)}
+.sn-table table{border-collapse:collapse;min-width:100%;font-variant-numeric:tabular-nums}
+.sn-table td{border:1px solid var(--line-btn);padding:4px 7px;white-space:pre-wrap;overflow-wrap:anywhere;max-width:22em;min-width:4em;vertical-align:top}
+.sn-table tr:first-child{font-weight:600;background:var(--bg-sunken)}
+.sn-table td:has(textarea){padding:0}
+.sn-table textarea.input{display:block;min-width:7em;width:100%;font:var(--f-meta);padding:6px;border:0;resize:vertical}
+.sn-preview .sn-table{overflow:hidden;max-height:110px}
+.sn-preview .sn-table td{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:8em}

@@ -32,6 +32,8 @@ NOW_ORDER = ("render", "web_read", "db", "web_search", "rag", "model", "queue", 
 WEB_READ_TOOLS = {"read_web", "read_many"}
 WEB_SEARCH_TOOLS = {"site_search", "find_pages", "sitemap"}
 DB_TOOLS = {"run_sql"}
+# A closed set only. External tool names can contain user-defined names and addresses.
+APP_STEPS = ("mcp_ready", "cli_start", "report_check", "report", "hooks", "persist", "external", "other")
 KEEP = 400  # durations kept per category for the p95 (a sample: enough for a percentile)
 TOP = 5
 NOTE = "합계는 단계마다 걸린 시간의 합입니다. 여러 일을 동시에 하므로 실제로 걸린 시간보다 클 수 있습니다."
@@ -39,27 +41,30 @@ SETTINGS = {"research": "딥리서치 설정 › 동시에 조사할 수", "chat
             "connection": "설정 › 연결 › 동시에 처리할 수", "model": "설정 › 연결 › 모델"}
 
 
+def _tool(name: str) -> str:
+    for prefix in ("mcp__askdb__", "mcp__askdb.", "askdb_"):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
 def category_of(kind: str, name: str = "") -> str:
-    """The category of a `timing` step (kind start/docs/model/tool/post/persist/wait) or of a meter's own kind."""
+    """The category of a timing step or of a meter's own kind."""
     if kind in CATS:
         return kind
-    if kind == "model":
-        return "model"
     if kind == "tool":
+        name = _tool(name)
         if name in DB_TOOLS:
             return "db"
         if name in WEB_READ_TOOLS:
             return "web_read"
         if name in WEB_SEARCH_TOOLS:
             return "web_search"
-        if name == "report":
-            return "app"
-        return "db" if "sql" in name else "app"
     if kind == "docs":
         return "rag"
     if kind == "wait":
         return "queue"
-    return "app"  # start (the tool server starting), post, persist
+    return "app"
 
 
 def host_of(url: str) -> str:
@@ -103,6 +108,7 @@ class Meter:
         self.lock = threading.Lock()
         self.total = {c: 0.0 for c in CATS}
         self.count = {c: 0 for c in CATS}
+        self.app_steps = {key: [0, 0.0] for key in APP_STEPS}
         self.durations: dict[str, list[float]] = {c: [] for c in CATS}
         self.slowest: dict[str, tuple[float, str]] = {}
         self.top: list[tuple[float, str, str]] = []  # (ms, cat, why)
@@ -223,6 +229,10 @@ class Meter:
     def _record(self, cat: str, ms: float, label: str, sub: str | None, more: dict) -> None:
         if cat not in CATS:
             cat = "app"
+        if cat == "app":
+            bucket = self.app_steps[label if label in APP_STEPS else "other"]
+            bucket[0] += 1
+            bucket[1] += ms
         self.total[cat] += ms
         self.count[cat] += 1
         kept = self.durations[cat]
@@ -258,7 +268,7 @@ class Meter:
         if cat == "db":
             rows = more.get("rows")
             return f"SQL {took}" + (f" · {rows:,}행" if isinstance(rows, int) else "") + (
-                f" · {label}" if label else "")
+                f" · {label}" if label in DB_TOOLS else "")
         if cat in ("web_read", "render", "web_search"):
             host = more.get("host") or host_of(label)
             word = {"web_read": "읽기", "render": "그리기", "web_search": "검색"}[cat]
@@ -303,6 +313,8 @@ class Meter:
             if self.active == 0 and self.quiet_since is not None and running:
                 total["idle"] += (now - self.quiet_since) * 1000  # the gap so far, not yet recorded
             count = dict(self.count)
+            app_steps = [{"key": key, "count": n, "total_ms": round(ms)}
+                         for key, (n, ms) in self.app_steps.items() if n]
             durations = {c: list(v) for c, v in self.durations.items()}
             slowest = dict(self.slowest)
             top = list(self.top)
@@ -324,6 +336,7 @@ class Meter:
         inflight = self.inflight()
         util = round(100 * busy_slots / (wall * self.slots)) if wall > 0 else 0
         out = {"wall_ms": round(wall), "busy_ms": round(summed - total["idle"]), "cats": cats,
+               "summed_ms": round(summed), "app_steps": sorted(app_steps, key=lambda row: -row["total_ms"]),
                "line": line_of(shares),
                "now": {"line": self.now_line(running), "inflight": inflight, "slots": self.slots},
                "util": {"slots": self.slots, "busy_pct": max(0, min(100, util))} if self.subs_seen else None,
@@ -417,4 +430,15 @@ def from_timeline_step(meter: Meter, kind: str, name: str, ms: float, sub: str |
         extra = {"tokens_in": tokens.get("in"), "tokens_out": tokens.get("out")}
     if name == "closing":  # the CLI's closing message after the report: not waited for
         return
-    meter.add(category_of(kind, name), ms, name if kind in ("tool", "start") else "", sub, **extra)
+    cat = category_of(kind, name)
+    label = _tool(name) if kind == "tool" else name
+    if cat == "app":
+        if kind == "persist":
+            label = "persist"
+        elif kind == "tool" and label.startswith("ext__"):
+            label = "external"
+        elif label not in APP_STEPS:
+            label = "other"
+    elif label not in DB_TOOLS:
+        label = ""
+    meter.add(cat, ms, label, sub, **extra)

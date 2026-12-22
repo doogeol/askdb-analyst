@@ -7,6 +7,7 @@ The Python that runs this needs askdb's dependencies: it plays OpenCode (tests/f
 writes an .xlsx. No request leaves the machine.
 """
 import argparse
+import base64
 import contextlib
 import glob
 import http.cookiejar
@@ -442,6 +443,21 @@ def direct_connection(base, api, project, work):
         llm.close()
 
 
+def sticky_attachments(api):
+    step("calendar sticky with a screenshot and spreadsheet cells")
+    url = api + "/calendar"
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM0rX3FwMDAxAAGABLFAaBa6KO+AAAAAElFTkSuQmCC"
+    table = {"type": "table", "rows": [["번호", "메모"], ["001", "두\n줄"]]}
+    image = {"type": "image", "name": "캡처.png", "data": "data:image/png;base64," + png}
+    saved = call(url, {"title": "메모", "kind": "sticky", "color": "sky", "pinned": False,
+                       "start": "", "end": "", "status": "todo", "attachments": [image, table]})
+    check(saved in call(url + "?view=stickies")["entries"], "sticky was not saved")
+    picture, cells = saved["attachments"]
+    raw, headers = fetch_bytes(url + "/images/" + picture["id"])
+    check(raw == base64.b64decode(png) and headers["Content-Type"] == "image/png", "sticky image")
+    check(cells == table, "sticky cells")
+
+
 def conversations(api):
     """Ask through the web routes, then read the conversation back in every form it has."""
     from pptx import Presentation
@@ -706,6 +722,7 @@ def web_app(askdb, project, packaged, data, log, work):
         check(snippet.startswith("claude mcp add askdb -- "), snippet)
         check(not packaged or "-m askdb" not in snippet, snippet)
         sync(api, {"pull": False})
+        sticky_attachments(api)
         conversations(api)
         step("model and effort picker")
         model_picker(base, api, log)

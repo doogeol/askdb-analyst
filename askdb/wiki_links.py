@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import wiki, wiki_limits
+from . import osdep, wiki, wiki_limits
 from .ingest import redact
 
 MAX_TEXT = wiki_limits.CEILING  # characters scanned in one text: all of a note (no cap but the ceiling)
@@ -498,7 +498,14 @@ def apply_retarget(project, moved: dict[str, str], renamed: dict | None = None, 
 
 @dataclass
 class _Entry:
-    key: tuple          # (mtime_ns, size)
+    key: tuple
+    rel: str
+    path: Path
+    title: str
+    tags: list[str]
+    aliases: list[str]
+    status: str
+    kind: str
     scan: dict
     folded: str | None  # the body in NFC and lower case; None when the cache is over its size
 
@@ -516,38 +523,40 @@ def clear_cache(project=None) -> None:
 
 def _body(page: wiki.Page, masked: bool = True) -> str:
     """The body; of an `.mdx` page with its JSX noise blanked (`mdx.mask`), unless `masked` is False."""
-    body = wiki.split_front(page.raw.decode("utf-8", "replace")[:MAX_TEXT])[2]
+    body = page.raw.decode("utf-8", "replace")[len(page.head):MAX_TEXT]
     if masked and page.rel.endswith(".mdx"):
         from . import mdx
         return mdx.mask(body)
     return body
 
 
-def _entries(project) -> list[tuple[wiki.Page, _Entry]]:
-    """Every page with its scan, from the cache while `(rel, mtime_ns, size)` is the same. Call
-    under `wiki.lock`."""
+def _entries(project) -> list[_Entry]:
+    """Keep the scan and listing fields, not the raw pages. Call under `wiki.lock`."""
     cache = _cache.setdefault(str(project.root), {})
-    pages, out = wiki.pages(project), []
-    for page in pages:
+    out = []
+    for rel, path in wiki._listing(project.wiki):
         try:
-            stat = page.path.stat()
+            info = path.stat()
+            changed = osdep.change_time_ns(path, info)
+            key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, changed)
+            entry = cache.get(rel)
+            if entry is None or entry.key != key or changed is None:
+                page = wiki.read_page(rel, path)
+                text = page.raw.decode("utf-8", "replace")
+                entry = cache[rel] = _Entry(key, rel, path, page.title, page.tags, page.aliases, page.status,
+                                           page.kind, scan_page(rel, text), fold(_body(page)))
+            out.append(entry)
         except OSError:
             continue
-        key = (stat.st_mtime_ns, stat.st_size)
-        entry = cache.get(page.rel)
-        if entry is None or entry.key != key:
-            page = wiki.whole(page)
-            text = page.raw.decode("utf-8", "replace")
-            entry = cache[page.rel] = _Entry(key, scan_page(page.rel, text), fold(_body(page)))
-        out.append((page, entry))
-    for gone in set(cache) - {page.rel for page, _ in out}:
+    for gone in set(cache) - {page.rel for page in out}:
         del cache[gone]
-    total = sum(len(entry.folded) for _, entry in out if entry.folded is not None)
-    for _, entry in sorted(out, key=lambda item: -len(item[1].folded or "")):
-        if total <= MAX_CACHE_TEXT:
-            break
-        total -= len(entry.folded or "")
-        entry.folded = None
+    total = sum(len(entry.folded) for entry in out if entry.folded is not None)
+    if total > MAX_CACHE_TEXT:
+        for entry in sorted(out, key=lambda item: -len(item.folded or "")):
+            total -= len(entry.folded or "")
+            entry.folded = None
+            if total <= MAX_CACHE_TEXT:
+                break
     return out
 
 
@@ -583,14 +592,14 @@ def backlinks(project, rel: str) -> list[dict]:
     [{line, text, start, end}]}], up to 50 pages with 3 excerpts each, by title."""
     with wiki.lock(project):
         entries = _entries(project)
-        known = names([page for page, _ in entries])
+        known = names(entries)
         found = []
-        for page, entry in entries:
+        for page in entries:
             if page.rel == rel or page.status == "rejected" or page.kind == "index":
                 continue
             raw = None  # read (whole) only for a page that links here
             excerpts, lines = [], set()
-            for link in entry.scan["links"]:
+            for link in page.scan["links"]:
                 if link["kind"] == "wiki":
                     there = _by_name(link["target"], known) if link["target"] else None
                 else:
@@ -599,7 +608,10 @@ def backlinks(project, rel: str) -> list[dict]:
                     continue
                 lines.add(link["line"])
                 if raw is None:
-                    raw = wiki.whole(page).raw.decode("utf-8", "replace")[:MAX_TEXT]
+                    try:
+                        raw = wiki.read_page(page.rel, page.path).raw.decode("utf-8", "replace")[:MAX_TEXT]
+                    except OSError:
+                        break
                 first = raw.rfind("\n", 0, link["start"]) + 1
                 last = raw.find("\n", link["end"])
                 last = len(raw) if last < 0 else last
@@ -625,14 +637,15 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
     tag = wanted[1:] if wanted.startswith("#") else None
     found: dict[str, list] = {"title": [], "tag": [], "body": [], "html": [], "image": []}
     from . import wiki_text   # it builds on this module
+    body_files = {}
     with wiki.lock(project):
-        for page, entry in _entries(project):
+        for page in _entries(project):
             if page.status == "rejected" or page.kind == "index":
                 continue
             title = redact(page.title)[0]
             row = {"path": page.rel, "title": title}
             names_of = [(fold(name.lstrip("#")), name.lstrip("#")) for name in page.tags]
-            names_of += [(fold(item["name"]), item["name"]) for item in entry.scan["tags"]]
+            names_of += [(fold(item["name"]), item["name"]) for item in page.scan["tags"]]
             if tag is not None:
                 if any(folded == tag for folded, _ in names_of):
                     shown = next(name for folded, name in names_of if folded == tag)
@@ -645,25 +658,18 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
             if match is not None:
                 found["tag"].append({**row, "where": "tag", "line": 0, "excerpt": "#" + redact(match)[0]})
                 continue
-            folded = entry.folded if entry.folded is not None else fold(_body(wiki.whole(page)))
+            folded = page.folded
+            if folded is None:
+                try:
+                    folded = fold(_body(wiki.read_page(page.rel, page.path)))
+                except OSError:
+                    continue
             at = folded.find(wanted)
             if at >= 0:
-                number = folded.count("\n", 0, at) + 1
-                body = nfc(_body(wiki.whole(page), False))
-                start = 0
-                for _ in range(number - 1):  # the one line, not a list of every line of a long page
-                    after = body.find("\n", start)
-                    if after < 0:
-                        start = -1
-                        break
-                    start = after + 1
-                end = body.find("\n", start) if start >= 0 else -1
-                line = "" if start < 0 else body[start:end if end >= 0 else len(body)]
-                inside = max(0, fold(line).find(wanted))
-                found["body"].append({**row, "where": "body", "line": number, "excerpt": _excerpt(
-                    line, inside, inside + len(wanted))["text"]})
+                body_files[page.rel] = page.path
+                found["body"].append({**row, "where": "body", "line": folded.count("\n", 0, at) + 1})
                 continue
-            attached = sorted(wiki_text.shown(project, page.rel, entry.scan), key=lambda item: item[3]["kind"] != "html")
+            attached = sorted(wiki_text.shown(project, page.rel, page.scan), key=lambda item: item[3]["kind"] != "html")
             for name, _, line_at, record in attached:
                 line = next((text for text in record["text"].split("\n") if wanted in fold(text)), None)
                 if line is not None:
@@ -672,10 +678,36 @@ def search(project, q: str, limit: int = MAX_RESULTS) -> dict:
                     found[kind].append({**row, "where": kind, "asset": name, "line": line_at,
                                         "excerpt": _excerpt(line, inside, inside + len(wanted))["text"]})
                     break
-    ordered = []
-    for group in ("title", "tag", "body", "html", "image"):
-        ordered += sorted(found[group], key=lambda item: (item["title"], item["path"]))
-    return {"results": ordered[:limit], "more": len(ordered) > limit}
+        # Only reopen the original text for body excerpts the screen will display.
+        ordered = []
+        for group in ("title", "tag", "body", "html", "image"):
+            if len(ordered) >= limit:
+                break
+            for row in sorted(found[group], key=lambda item: (item["title"], item["path"])):
+                if group == "body":
+                    try:
+                        page = wiki.read_page(row["path"], body_files[row["path"]])
+                    except OSError:
+                        continue
+                    row["excerpt"] = _body_excerpt(page, row["line"], wanted)
+                ordered.append(row)
+                if len(ordered) >= limit:
+                    break
+        return {"results": ordered, "more": sum(map(len, found.values())) > limit}
+
+
+def _body_excerpt(page: wiki.Page, number: int, wanted: str) -> str:
+    body = nfc(_body(page, False))
+    start = 0
+    for _ in range(number - 1):  # one line, not a list of every line of a long page
+        after = body.find("\n", start)
+        if after < 0:
+            return ""
+        start = after + 1
+    end = body.find("\n", start)
+    line = body[start:end if end >= 0 else len(body)]
+    inside = max(0, fold(line).find(wanted))
+    return _excerpt(line, inside, inside + len(wanted))["text"]
 
 
 MAX_MEANING = 5  # pages the search adds that only 의미 검색 found
@@ -693,15 +725,29 @@ def by_meaning(project, q: str, found: dict) -> dict:
     if not hits:
         return found
     held = {item["path"] for item in found["results"]}
-    shown = {page.rel: page for page in wiki.pages(project) if page.status != "rejected" and page.kind != "index"}
+    # A query may have taken a while. Verify the hits against the current, link-free
+    # listing without reopening every page or trusting a path supplied by the index.
+    candidates = {hit["path"] for hit in hits} - held
+    if not candidates:
+        return found
+    shown = {}
+    with wiki.lock(project):
+        for rel, path in wiki._listing(project.wiki):
+            if rel in candidates:
+                try:
+                    page = wiki.read_page(rel, path, most=wiki_limits.LIST_HEAD)
+                except OSError:
+                    continue
+                if page.status != "rejected" and page.kind != "index":
+                    shown[rel] = page.title
     added = []
     for hit in hits:
-        page = shown.get(hit["path"])
-        if page is None or page.rel in held or len(added) == MAX_MEANING:
+        rel = hit["path"]
+        if rel not in shown or rel in held or len(added) == MAX_MEANING:
             continue
-        held.add(page.rel)
+        held.add(rel)
         line = next((text for text in hit["content"].split("\n") if text.strip()), "")
-        added.append({"path": page.rel, "title": redact(page.title)[0], "where": "meaning",
+        added.append({"path": rel, "title": redact(shown[rel])[0], "where": "meaning",
                       "line": hit["start_line"], "excerpt": _excerpt(line, 0, 0)["text"]})
     return {**found, "results": found["results"] + added}
 
@@ -716,17 +762,17 @@ def graph(project, center: str | None = None, depth: int = 1, missing: bool = Fa
     none, self links are left out). With `center`: its neighbourhood, `depth` 1 or 2 both ways."""
     with wiki.lock(project):
         entries = _entries(project)
-        known = names([page for page, _ in entries])
-        shown = {page.rel: page for page, _ in entries if page.status != "rejected" and page.kind != "index"}
-        hidden = {link_key(text) for page, _ in entries if page.rel not in shown
+        known = names(entries)
+        shown = {page.rel: page for page in entries if page.status != "rejected" and page.kind != "index"}
+        hidden = {link_key(text) for page in entries if page.rel not in shown
                   for text in (page.title, _stem(page.rel))}
         edges: dict[tuple[str, str], int] = {}
         ghosts: dict[str, str] = {}
         linked: set[str] = set()   # has any link in or out; a link to a missing note is not one
-        for page, entry in entries:
+        for page in entries:
             if page.rel not in shown:
                 continue
-            for link in entry.scan["links"]:
+            for link in page.scan["links"]:
                 if link["kind"] == "wiki":
                     there = _by_name(link["target"], known) if link["target"] else None
                 else:

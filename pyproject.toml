@@ -10,7 +10,7 @@ version = "0.8.14.1"
 description = "Database-native AI data analyst: folders and GitHub repos in, one DuckDB warehouse out"
 requires-python = ">=3.11"
 dependencies = ["duckdb>=2", "mcp>=2,<3", "anthropic>=2", "pyyaml>=6", "openpyxl>=3.1",
-                "starlette>=1.0", "uvicorn>=0.30", "python-pptx>=1.0.2",
+                "starlette>=1.0", "uvicorn>=0.30", "python-pptx>=1.0.2", "Pillow>=10.4",
                 # PC-to-PC (에이전트 menu): identity keys, the certificate and signatures. `peer` switches off
                 # without it; it never falls back to plain http.
                 "cryptography>=42",

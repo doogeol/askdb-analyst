@@ -263,7 +263,8 @@ def routes(ctx) -> list:
         _, project, hub, store = ctx.open_store(request)
         cid = request.query_params.get("chat")
         chat_of(project, hub, store, cid)
-        ids = await ctx.blocking(research.list_ids, project)
+        # Polling one conversation should not parse other chats' ledgers or walk their files.
+        ids = await ctx.blocking(research.list_ids, project, cid)
         items = []
         for rid in ids:
             shown = view(project, hub, rid)

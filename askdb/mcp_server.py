@@ -112,6 +112,8 @@ class Tally:
                         self.said = True
                         record(self.trace, {"t": "budget", "n": self.limit})
                     raise ToolError(BUDGET_TEXT)
+            if tool not in ("run_sql", "report"):  # traces of web and external tools carry no arguments
+                record(self.trace, {"t": "tool_start", "tool": tool, "w": started})
             yield info
             failed = False
         finally:
@@ -138,25 +140,60 @@ def _run_batch(project: Project, statements: list[str], max_rows: int, trace: Pa
     deadline = time.monotonic() + 2 * limit if limit else None
     rows = min(max_rows, MAX_TOOL_ROWS)
     share = max(1000, (MAX_TOOL_BYTES - 1500) // len(statements))
-    results: list[dict] = []
+    # One DuckDB connection and interrupt timer per read. Keep only two open for this batch:
+    # DuckDB also parallelises each query internally, and several sub-questions may be running.
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    def read(sql, left):
+        return run_query(project.warehouse, sql, rows,
+                         timeout=None if left is None else min(left, limit), max_bytes=share,
+                         late=waits.message("tool_call", limit) if limit else None)
+
+    results = [{"sql": _shorter(sql)} for sql in statements]
     started = 0
-    for sql in statements:
+    pending = {}
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="askdb-sql") as pool:
+        while started < len(statements) or pending:
+            while started < len(statements) and len(pending) < 2:
+                left = deadline - time.monotonic() if deadline is not None else None
+                if left is not None and left <= 0:
+                    break
+                sql = statements[started]
+                if trace is not None:
+                    record(trace, {"t": "query", "sql": sql, "w": time.time()})
+                task = pool.submit(read, sql, left)
+                pending[task] = started
+                started += 1
+            if not pending:
+                break
+            for task in wait(pending, return_when=FIRST_COMPLETED).done:
+                index = pending.pop(task)
+                try:
+                    results[index].update(task.result())
+                except QueryError as exc:
+                    results[index]["error"] = str(exc)
+    # Concurrent scans share DuckDB's memory budget. Give a failed allocation
+    # one attempt alone, still within the call's deadline and original trace.
+    for index in range(started):
+        if not results[index].get("error", "").startswith("Out of Memory Error:"):
+            continue
         left = deadline - time.monotonic() if deadline is not None else None
         if left is not None and left <= 0:
-            results.append({"sql": _shorter(sql), "error": f"한 번에 {waits.human(2 * limit)}를 넘어 실행하지 않았습니다. "
-                            "범위를 좁히거나 나누어 호출하세요. " + waits.message("tool_call", limit)})
-            continue
-        started += 1
-        if trace is not None:
-            record(trace, {"t": "query", "sql": sql, "w": time.time()})
+            break
         try:
-            result = run_query(project.warehouse, sql, rows, timeout=None if left is None else min(left, limit),
-                               max_bytes=share, late=waits.message("tool_call", limit) if limit else None)
-            note(sql, result.get("rows"))
-            results.append({"sql": _shorter(sql), **result})
+            result = read(statements[index], left)
         except QueryError as exc:
-            results.append({"sql": _shorter(sql), "error": str(exc)})
+            results[index]["error"] = str(exc)
+        else:
+            results[index].pop("error")
+            results[index].update(result)
     info["n"] = started
+    for index, result in enumerate(results):
+        if index >= started:
+            result["error"] = (f"한 번에 {waits.human(2 * limit)}를 넘어 실행하지 않았습니다. "
+                               "범위를 좁히거나 나누어 호출하세요. " + waits.message("tool_call", limit))
+        elif "error" not in result:
+            note(statements[index], result.get("rows"))
     text = json.dumps({"results": results}, ensure_ascii=False)
     while len(text.encode("utf-8")) > MAX_TOOL_BYTES:  # columns and notes add to the rows' share
         biggest = max(results, key=lambda r: len(r.get("rows", ())))
@@ -228,6 +265,16 @@ def build_server(project: Project, trace: Path | None = None, hello: bool = Fals
         from .ext_runtime import attach
 
         attach(server, ext)
+        if trace is not None:
+            called = server.call_tool
+
+            async def timed(name, arguments, context=None):
+                if name not in server.ext_proxy.tools:
+                    return await called(name, arguments, context)
+                with tally.call("external", counted=False):  # external tools keep their own budget
+                    return await called(name, arguments, context)
+
+            server.call_tool = timed
     return server
 
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from . import scoped
 from . import cite as marks
-from . import longctx, modepick, osdep, specsearch, vectors
+from . import longctx, modepick, osdep, specsearch, timing, vectors
 from .chat_images import NOTE as PICTURE_NOTE
 from .chart import chart_spec, write_report
 from .config import Project
@@ -229,14 +229,23 @@ class Found(list):
     retrieval: dict = {}
 
 
+def _chat_query(*args, **kwargs):
+    """Direct DB calls before and after a model turn do not emit MCP tool events."""
+    timing.phase("db")
+    try:
+        return run_query(*args, **kwargs)
+    finally:
+        timing.phase("other")
+
+
 def ranked(project: Project, asked: str, only: list[str] | None, limit: int = vectors.CANDIDATES, count: bool = True):
     """(by words, by meaning, why): the two rankings of a search. A word hit carries "bm25", a meaning hit
     "score" (cosine); `why` says why the search by meaning did not run (vectors.WHY), else None."""
     within = f" WHERE source IN ({', '.join(map(lit, only))})" if only else ""
     try:
-        rows = run_query(project.warehouse,
-                         "SELECT source, path, start_line, content, end_line, score FROM docs.search('"
-                         + asked.replace("'", "''") + f"'){within} LIMIT {int(limit)}", max_rows=int(limit))["rows"]
+        rows = _chat_query(project.warehouse,
+                           "SELECT source, path, start_line, content, end_line, score FROM docs.search('"
+                           + asked.replace("'", "''") + f"'){within} LIMIT {int(limit)}", max_rows=int(limit))["rows"]
     except Exception:  # no warehouse, no docs schema: the question goes on without
         rows = []
     by_words = [{"source": s, "path": p, "start_line": n, "content": c, "end_line": e, "bm25": b}
@@ -445,7 +454,7 @@ def check_report(project: Project, args: dict) -> tuple[dict | None, dict | None
     sql = args.get("sql") or None
     if not sql:
         return None, None
-    result = run_query(project.warehouse, sql, max_rows=MAX_REPORT_ROWS)
+    result = _chat_query(project.warehouse, sql, max_rows=MAX_REPORT_ROWS)
     return result, chart_spec(result, args.get("chart"))
 
 
@@ -654,8 +663,7 @@ async def run_loop(project: Project, question: str, client, session, history: li
     `cite`: number the snippets and ask for those numbers (the caller decides, see `citing`). `mode` (light,
     normal, deep) sets the reasoning effort and the budget; `on_report(text)` hears the answer's words
     as soon as the model submits them, before the table and chart are made."""
-    from . import timing
-
+    timing.phase("other")
     max_turns, max_tools = budget_of(mode)
     effort = "low" if modepick.normalize(mode, None) == "light" else "high"
     tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
@@ -680,9 +688,11 @@ async def run_loop(project: Project, question: str, client, session, history: li
         turn += 1
         progress.event(run_id, turn=turn, tools=used_tools)
         began = asyncio.get_running_loop().time()
+        timing.phase("model")
         response = await create(client, model=model, max_tokens=MAX_OUTPUT, system=SYSTEM, tools=tools,
                                 messages=history, output_config={"effort": effort},
                                 cache_control={"type": "ephemeral"})
+        timing.phase("other")
         usage = response.usage
         if (timeline := timing.current()) is not None:
             timeline.model_turn((asyncio.get_running_loop().time() - began) * 1000,
@@ -778,6 +788,7 @@ async def run_loop(project: Project, question: str, client, session, history: li
                     reply = await session.call_tool(call.name, call.input)
                     content = "".join(c.text for c in reply.content if c.type == "text")
                     error = bool(reply.is_error)
+                timing.phase("other")
                 timing.add("tool", call.name, (asyncio.get_running_loop().time() - began) * 1000)
                 if loopguard.MARK in str(content):  # the tool server saw the same call again and again
                     progress.loop(run_id, call.name)

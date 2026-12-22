@@ -356,3 +356,41 @@ def test_a_failing_model_is_reported_and_not_tried_every_minute(project, tmp_pat
     assert vectors.start(project)  # a changed warehouse is tried again
     vectors.wait_idle(project)
     assert vectors.status(project)["state"] == "done"
+
+
+def test_query_vectors_share_work_without_reusing_passages_or_results(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    calls = []
+
+    class Worker:
+        proc = SimpleNamespace(poll=lambda: None)
+
+        def __init__(self, *args):
+            pass
+
+        def embed(self, texts, kind):
+            calls.append((list(texts), kind))
+            return vectors.FakeEmbedder().embed(texts, kind)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vectors, "Worker", Worker)
+    service = vectors.Service("test", 256)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            copies = list(pool.map(lambda _: service.embed(["월급"], "query"), range(8)))
+        assert len(calls) == 1
+        copies[0].fill(0)
+        assert np.array_equal(service.embed(["월급"], "query"), vectors.FakeEmbedder().embed(["월급"], "query"))
+        service.embed(["월급"], "passage")
+        service.embed(["월급", "급여"], "query")
+        service.embed(["급여"], "query")
+        assert len(calls) == 4
+        service.close()
+        service.embed(["월급"], "query")
+        assert len(calls) == 5
+    finally:
+        service.close()
