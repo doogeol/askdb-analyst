@@ -223,6 +223,7 @@ def _write(target: Path, data: bytes) -> None:
 class Store:
     def __init__(self, folder: Path, tmp: Path | None = None, limits: Limits = Limits(), engine=None):
         self.folder, self.tmp, self.limits, self.engine = Path(folder), tmp, limits, engine
+        self.excluded: set[str] = set()
         self.images: dict[str, dict] = {}
         self.uses: list[dict] = []
         self.pages: dict[tuple, int] = {}
@@ -238,6 +239,17 @@ class Store:
         self.stamps: dict[str, list] = {}  # "source\0path" -> [size, mtime_ns, sha] of picture files listed now
         self.old_stamps = self._read_stamps()
         self.unread = 0  # picture files known by their stamp: not opened again
+
+    @classmethod
+    def for_sync(cls, root: Path, folder: Path, tmp: Path, settings: dict) -> Store:
+        """Snapshot exclusions under the sync lock. Keep the uses and originals for undo."""
+        from . import asset_visibility
+
+        hidden = asset_visibility.load(root)["hidden"]
+        store = cls(folder, tmp, limits_of(settings))
+        store.excluded = {record["sha"] for record in hidden.values()
+                          if record["scope"] == "source" and record["kind"] == "image"}
+        return store
 
     def original(self, row: dict) -> Path | None:
         """The original of a listed picture, wherever this sync keeps it."""
@@ -317,6 +329,8 @@ class Store:
                 self.unread += 1
                 return Added(sha, row["status"], row["why"], False, row["width"], row["height"], row["format"])
         added = self.add(path, use)
+        if self.limits.keep == "thumbs" and added.sha in self.excluded:
+            return added  # no original or thumbnail to reuse when the exclusion is lifted
         if added.sha and added.status != "skipped" or added.why in ("too_many_pixels", "budget"):
             self.stamps[key] = [info.st_size, info.st_mtime_ns, added.sha]
         return added
@@ -362,6 +376,8 @@ class Store:
         row["decoration"] = self._decoration(data, known)
         if known.format == "png" and len(data) <= 2_000_000:
             row["group"] = imgtools.dhash(data) or sha  # nearly the same pictures count together
+        if sha in self.excluded:
+            return row
         if known.format == "svg":
             text, words = imgtools.svg_words(data)
             self._set_ocr(row, _redact(text), words, "svg")
@@ -479,8 +495,9 @@ class Store:
         if (self.folder / f"{sha}.{fmt}").is_file():
             row["file"] = f"{sha}.{fmt}"
         self.images[sha] = row
-        self._from_cache(row)
-        self._from_l2(row)
+        if sha not in self.excluded:
+            self._from_cache(row)
+            self._from_l2(row)
         return True
 
     def save_ledger(self, merge: bool = False) -> None:
@@ -559,7 +576,7 @@ class Store:
         count = {"read": 0, "cached": 0, "failed": 0, "skipped": 0}
         count["cached"] = sum(1 for r in self.images.values() if r.get("cached"))
         todo = [r for r in self.images.values() if r["status"] == "listed" and not r["decoration"] and r["file"]
-                and self.original(r) is not None]
+                and r["sha"] not in self.excluded and self.original(r) is not None]
         if not todo:
             return count
         engine = self.engine
@@ -687,7 +704,8 @@ class Store:
             read = bool(l2 and l2["status"] != "failed")
             # A picture nobody read yet is still found by its alt text, caption and heading (no model, no OCR).
             listed = bool(image) and image["status"] in ("listed", "skipped") and bool(image["format"])
-            if (not image or image["decoration"] or (image["status"] != "ocr" and not read and not listed)
+            if (not image or use["sha"] in self.excluded or image["decoration"]
+                    or (image["status"] != "ocr" and not read and not listed)
                     or use.get("source") is None):
                 use["chunk_id"] = None
                 continue
@@ -779,7 +797,7 @@ class Store:
         place = self.folder / THUMBS
         jobs = []
         for sha, row in self.images.items():
-            if row["decoration"] or row["format"] not in THUMB_FORMATS:
+            if sha in self.excluded or row["decoration"] or row["format"] not in THUMB_FORMATS:
                 continue
             have = next((name for name in (f"{sha}.png", f"{sha}.jpg") if (place / name).is_file()), None)
             if have:

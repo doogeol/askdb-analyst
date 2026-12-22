@@ -1472,7 +1472,7 @@ def load_sources(project: Project, con: duckdb.DuckDBPyConnection, pull: bool = 
         if not (project.root / "specs" / doctables.LEDGER).is_file() and project.warehouse.is_file():
             chosen = imgstore.save_settings(folder, {"generation": chosen["generation"] + 1})  # ledger lost: read again
         loader.extract_key = imgstore.extract_key(chosen)
-        loader.images = imgstore.Store(folder, Path(tmp), imgstore.limits_of(chosen))
+        loader.images = imgstore.Store.for_sync(project.root, folder, Path(tmp), chosen)
         loader.doc_tables = doctables.Store(project.root / "specs" / doctables.LEDGER)
         loader.batch = True
         loader.mailbox_dir = project.root / "mailstore"

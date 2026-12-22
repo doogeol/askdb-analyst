@@ -637,7 +637,7 @@ def append(project: Project, con, plan: list[tuple], strict: bool, progress) -> 
         folder = imgstore.folder_of(project.root)
         chosen = imgstore.settings(folder)
         loader.extract_key = imgstore.extract_key(chosen)
-        loader.images = imgstore.Store(folder, Path(tmp), imgstore.limits_of(chosen))
+        loader.images = imgstore.Store.for_sync(project.root, folder, Path(tmp), chosen)
         loader.doc_tables = doctables.Store(project.root / "specs" / doctables.LEDGER)
         with guarded(loader, project):
             for source, new, ambiguous, rows in plan:

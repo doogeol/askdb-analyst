@@ -88,7 +88,8 @@ function goConnection() {
 }
 
 async function exclusionHistory(app) {
-  const url = `/api/projects/${encodeURIComponent(app.state.id)}/asset-exclusions`;
+  const project = app.state.id;
+  const url = `/api/projects/${encodeURIComponent(project)}/asset-exclusions`;
   const box = h("div", { class: "stack" }, skeleton());
   const dialog = openDialog({ title: "그림 · 표 제외 기록", body: box,
     footer: btn("닫기", () => dialog.close(), { attrs: { "data-key": "img-excluded-close" } }) });
@@ -96,12 +97,20 @@ async function exclusionHistory(app) {
   const info = (item) => [what(item), item.scope === "source" ? "자료 전체" : "이 출력", item.hidden ? "제외" : "복원",
     item.at, item.actor].join(" · ");
   async function restore(item) {
-    if (!await confirmDialog({ title: `${what(item)} 복원`, ok: "복원",
-      text: "저장된 답변에 다시 표시합니다. 자료 검색에는 다음 전체 동기화 후 반영됩니다." })) return;
-    try {
-      await app.api(url, "POST", { token: item.token, confirm: true });
-      await draw();
-    } catch (error) { toast(error.message || String(error)); }
+    const yes = await confirmDialog({ title: `${what(item)} 복원`, ok: "복원",
+      text: "저장된 답변에 다시 표시합니다. 자료 검색에는 다음 전체 동기화 후 반영됩니다." });
+    if (app.state.id !== project) return;
+    if (yes) {
+      try {
+        await app.api(url, "POST", { token: item.token, confirm: true });
+        await app.refreshRelated(null, "source", project);
+        if (app.state.id === project) toast("제외를 취소했습니다. 전체 동기화하면 자료 검색에도 반영됩니다.");
+      } catch (error) { toast(error.message || String(error)); }
+    }
+    // The confirmation replaced the history dialog. Do not update its detached content.
+    if (app.state.id === project && !document.querySelector("#dlg[open]")) {
+      await exclusionHistory(app);
+    }
   }
   async function draw() {
     try {

@@ -65,24 +65,40 @@ def _key(cid, eid, item, scope) -> str:
 
 def visible(root: Path, cid: str, entries: list[dict]) -> list[dict]:
     """Called on a newly decoded list. Share, Markdown and wiki read the same list as chat."""
-    if not any(e.get("related") for e in entries):
+    if not any(e.get("related") or any(isinstance(x, dict) and x.get("image") for x in e.get("evidence") or [])
+               for e in entries):
         return entries
     hidden = load(root)["hidden"]
     if not hidden:
         return entries
     for entry in entries:
-        removed, kept = [], []
-        for item in relpics.stored(entry):
+        removed, kept, pictures = [], [], set()
+        for position, item in enumerate(relpics.stored(entry), 1):
             record = hidden.get(asset_id(item)) or hidden.get(_key(cid, entry["id"], item, "output"))
             if not record:
                 kept.append(item)
                 continue
-            removed.append({k: record[k] for k in ("scope", "kind", "actor", "at")} | {"id": item["id"]})
-        if not removed:
+            info = {k: record[k] for k in ("scope", "kind", "actor", "at")}
+            removed.append({**info, "id": item["id"], "position": position})
+            if item.get("kind") == "image":
+                pictures.add(item.get("sha"))
+        # Evidence and slide export can otherwise fetch the same picture independently.
+        # Preserve the source text, citation numbers, and the user's own uploaded files.
+        suppressed = []
+        for proof in entry.get("evidence") or []:
+            sha = proof.get("image") if isinstance(proof, dict) else None
+            if isinstance(sha, str) and (sha in pictures or "image:" + sha in hidden):
+                suppressed.append(proof.pop("image"))
+        if removed or suppressed:
+            revision = json.dumps([removed, suppressed]).encode()
+            entry["asset_revision"] = hashlib.sha256(revision).hexdigest()[:16]
+        else:
             continue
-        entry["related"], entry["related_hidden"] = kept, removed
-        entry["asset_revision"] = hashlib.sha256(json.dumps(removed).encode()).hexdigest()[:16]
-        ids = {r["id"] for r in removed}
+        if removed:
+            entry["related"], entry["related_hidden"] = kept, removed
+            if isinstance(entry.get("related_found"), int):
+                entry["related_found"] = max(0, entry["related_found"] - len(pictures))
+        ids = {r["id"] for r in removed} | {relpics.short(sha) for sha in suppressed}
         if entry.get("text"):
             entry["text"] = relpics.MARKER.sub(
                 lambda m: "" if relpics.short(next(v for v in m.groups() if v).lower()) in ids else m[0], entry["text"])
@@ -90,16 +106,27 @@ def visible(root: Path, cid: str, entries: list[dict]) -> list[dict]:
 
 
 def impact(project, store, item: dict) -> dict:
-    key = asset_id(item)
-    answers = sum(any(asset_id(i) == key for i in relpics.stored(entry))
-                  for node in store.tree()[1] if node["type"] == "chat" for entry in store._read(node["id"]))
+    return impact_many(project, store, [item])
+
+
+def impact_many(project, store, items: list[dict]) -> dict:
+    """A single pass counts each affected answer only once, even if several pictures match."""
+    keys = {asset_id(i) for i in items}
+
+    def matches(entry):
+        return (any(asset_id(i) in keys for i in relpics.stored(entry)) or
+                any(isinstance(i, dict) and "image:" + str(i.get("image")) in keys for i in entry.get("evidence") or []))
+
+    answers = sum(matches(entry) for node in store.tree()[1] if node["type"] == "chat"
+                  for entry in store._backwards(node["id"]))
     uses = 0
     if project.warehouse.is_file():
         with relpics._connect(project.warehouse) as con:
-            if item["kind"] == "image":
-                uses = con.execute("SELECT count(*) FROM docs.image_uses WHERE image_sha=?", [item["sha"]]).fetchone()[0]
-            else:
-                uses = int(_matches(con, item))
+            shas = [i["sha"] for i in items if i["kind"] == "image"]
+            if shas:
+                uses = con.execute("SELECT count(*) FROM docs.image_uses WHERE image_sha IN (SELECT unnest(?))",
+                                   [shas]).fetchone()[0]
+            uses += sum(_matches(con, i) for i in items if i["kind"] == "table")
     return {"answers": answers, "uses": uses}
 
 
@@ -152,42 +179,49 @@ def apply(con, hidden: dict) -> None:
 
 
 def change(project, cid, eid, item: dict, scope: str, hidden: bool) -> dict:
-    """Persist before patching the catalog so an in-flight reader also sees the exclusion."""
+    return change_many(project, cid, eid, [item], scope, hidden)
+
+
+def change_many(project, cid, eid, items: list[dict], scope: str, hidden: bool) -> dict:
+    """One state update and at most one warehouse copy, even for a full answer of pictures."""
     from . import model
 
-    key = _key(cid, eid, item, scope)
     catalog = scope == "source"
     with _WRITE, model.locked(project) if catalog else contextlib.nullcontext():
-        state = load(project.root)
-        if hidden == (key in state["hidden"]):
-            return {"changed": False}
-        event = {"scope": scope, "id": item["id"], "kind": item["kind"], "actor": "로컬 사용자",
-                 "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "hidden": hidden}
-        old = dict(state["hidden"])
-        if hidden:
+        old = load(project.root)
+        state = {**old, "hidden": old["hidden"].copy(), "history": old["history"].copy()}
+        changes = {}
+        at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        for item in items:
+            key = _key(cid, eid, item, scope)
+            if hidden == (key in state["hidden"]):
+                continue
+            event = {"scope": scope, "id": item["id"], "kind": item["kind"], "actor": "로컬 사용자",
+                     "at": at, "hidden": hidden}
             record = dict(event)
-            if catalog:
-                if item["kind"] == "image":
-                    record["sha"] = item["sha"]
-                else:
-                    record.update(table=item["table"], hash=item["hash"],
-                                  doc={k: item["doc"][k] for k in ("source", "path")})
-            state["hidden"][key] = record
-        else:
-            del state["hidden"][key]
-        state["history"].append(dict(event, key=key))
+            if hidden:
+                if catalog:
+                    if item["kind"] == "image":
+                        record["sha"] = item["sha"]
+                    else:
+                        record.update(table=item["table"], hash=item["hash"],
+                                      doc={k: item["doc"][k] for k in ("source", "path")})
+                state["hidden"][key] = record
+            else:
+                del state["hidden"][key]
+            state["history"].append(dict(event, key=key))
+            changes[key] = record
+        if not changes:
+            return {"changed": False, "changed_ids": [], "sync_needed": False}
         state["revision"] += int(catalog)
         _save(project.root, state)
         if hidden and catalog and project.warehouse.is_file():
             try:
-                model.patch_locked(project, lambda con: apply(con, {key: record}))
+                model.patch_locked(project, lambda con: apply(con, changes))
             except Exception:
-                state["hidden"] = old
-                state["history"].pop()
-                state["revision"] -= 1
-                _save(project.root, state)
+                _save(project.root, old)
                 raise
-    return {"changed": True, "sync_needed": catalog and not hidden}
+    return {"changed": True, "changed_ids": [r["id"] for r in changes.values()], "sync_needed": catalog and not hidden}
 
 
 def catalog(root: Path) -> dict:

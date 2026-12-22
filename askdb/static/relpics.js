@@ -89,8 +89,8 @@ function assetActions(ctx, item) {
   const key = `${ctx.entry.id}-asset-${item.id}`;
   const menu = iconButton("more", `${item.kind === "image" ? "그림" : "표"} ${item.id} 관리`, () => openMenu(menu, [
     { label: "원문 보기", icon: "doc", key: key + "-open", onSelect: () => openDocument(ctx.app, item) },
-    { label: "이 출력에서 빼기", key: key + "-output", onSelect: () => setVisibility(ctx, item, "output", true) },
-    { label: "자료에서 제외", key: key + "-source", onSelect: () => setVisibility(ctx, item, "source", true) },
+    { label: "이 답변에서 삭제", key: key + "-output", onSelect: () => setVisibility(ctx, item, "output", true) },
+    { label: "동기화에서 제외", key: key + "-source", onSelect: () => setVisibility(ctx, item, "source", true) },
   ]), { tip: "원문 보기 · 제외" });
   menu.setAttribute("aria-haspopup", "menu");
   menu.setAttribute("data-key", key);
@@ -99,25 +99,52 @@ function assetActions(ctx, item) {
   return h("div", { class: "rp-asset" }, h("span", { class: "help" }, method), menu);
 }
 
-async function setVisibility(ctx, item, scope, hidden) {
-  const url = `${ctx.entryUrl}/related/${enc(item.id)}/visibility`;
+async function setVisibility(ctx, selection, scope, hidden) {
+  const { app, cid, entryUrl } = ctx;
+  const project = app.state.id;
+  const selected = Array.isArray(selection) ? selection : [selection];
+  if (!selected.length || ctx.saving) return;
+  const ids = selected.map(i => i.id);
+  const batch = selected.every(i => i.kind === "image");
+  const url = entryUrl + "/related/" + (batch ? "" : enc(ids[0]) + "/") + "visibility";
   const source = scope === "source";
-  const noun = item.kind === "image" ? "그림" : "표";
-  const label = hidden ? (source ? "자료에서 제외" : "이 출력에서 빼기") : (source ? "자료 제외 취소" : "이 출력에 복원");
+  const noun = batch ? `그림 ${num(ids.length)}장` : "표 1개";
+  const label = hidden ? (source ? "동기화에서 제외" : "이 답변에서 삭제") : (source ? "동기화 제외 취소" : "이 답변에 복원");
+  ctx.saving = true;
   try {
-    const impact = await ctx.app.api(url);
-    const count = `자료에 ${num(impact.uses)}곳, 저장된 답변 ${num(impact.answers)}개에 쓰인 ${noun}입니다.`;
-    const effect = source
-      ? hidden ? "모든 답변과 자료 검색에서 숨깁니다. 다음 동기화에도 유지됩니다."
-        : "저장된 답변에 복원합니다. 자료 검색에는 다음 전체 동기화 후 다시 나타납니다."
-      : hidden ? "이 답변에서만 뺍니다. 다른 답변과 검색 결과는 그대로입니다." : "이 답변에 다시 표시합니다.";
-    if (!await confirmDialog({ title: `${label} · ${noun} ${item.id}`, ok: label, danger: hidden,
-      text: `${count} ${effect} 원문 파일과 이미 만든 위키·공유 파일은 바뀌지 않습니다.` })) return;
-    const result = await ctx.app.api(url, "POST", { scope, hidden, confirm: true });
-    if (ctx.cid === ctx.app.state.cid) await ctx.app.loadChat();
+    let effect;
+    if (hidden && source) {
+      const query = batch ? "?" + ids.map(i => "ids=" + enc(i)).join("&") : "";
+      const impact = await app.api(url + query);
+      if (project !== app.state.id || (cid !== app.state.cid && !ctx.entry.board)) return;
+      const same = batch ? "파일명이 달라도 내용이 같은 그림을" : "이 표를";
+      effect = `이 프로젝트의 자료 ${num(impact.uses)}곳과 관련 답변 ${num(impact.answers)}개에 쓰였습니다. `
+        + `${same} 모든 답변과 자료 검색에서 빼고, 다음 동기화에서도 제외합니다.`;
+    } else if (hidden) {
+      effect = "이 답변에서만 삭제합니다. 다른 답변과 다음 동기화에는 영향을 주지 않습니다.";
+    } else {
+      effect = source ? "저장된 답변에 복원합니다. 자료 검색에는 다음 전체 동기화 후 다시 나타납니다." : "이 답변에 다시 표시합니다.";
+    }
+    if (!await confirmDialog({ title: `${label} · ${noun}`, ok: label, danger: hidden,
+      text: effect + (hidden ? " 원본 파일과 이미 만든 위키·공유 파일은 그대로입니다." : "") })) return;
+    if (app.state.id !== project) return;
+    const result = await app.api(url, "POST", { ...(batch ? { ids } : {}), scope, hidden, confirm: true });
+    try { await app.refreshRelated(cid, scope, project); }
+    catch {
+      toast("변경을 저장했습니다. 화면을 다시 불러와 주세요.");
+      return true;
+    }
+    if (app.state.id !== project) return;
+    const changed = selected.filter(i => result.changed_ids?.includes(i.id));
+    const action = hidden && changed.length ? { label: "되돌리기", onclick: () => {
+      if (app.state.id === project && cid === app.state.cid) setVisibility(ctx, changed, scope, false);
+      else toast("원래 대화의 제외 목록에서 복원할 수 있습니다.");
+    } } : null;
     toast(result.sync_needed ? "제외를 취소했습니다. 자료 검색에는 전체 동기화 후 반영됩니다."
-      : hidden ? "제외했습니다. 답변 아래에서 되돌릴 수 있습니다." : "복원했습니다.");
+      : hidden ? (source ? "동기화에서 제외했습니다." : "이 답변에서 삭제했습니다.") : "복원했습니다.", { action });
+    return true;
   } catch (error) { toast(error.message || String(error), { ms: 8000 }); }
+  finally { ctx.saving = false; }
 }
 
 function removedAssets(ctx) {
@@ -125,8 +152,9 @@ function removedAssets(ctx) {
   if (!gone.length) return null;
   return h("details", { class: "rp-undo" }, h("summary", null, `제외한 그림 · 표 ${num(gone.length)}개`),
     gone.map((item) => h("div", { class: "rp-asset" },
-      h("span", { class: "help" }, [item.kind === "image" ? "그림" : "표", item.id,
-        item.scope === "source" ? "자료에서 제외" : "이 출력에서 뺌", item.actor, item.at].join(" · ")),
+      h("span", { class: "help", title: [item.id, item.actor, item.at].join(" · ") },
+        [`${item.kind === "image" ? "그림" : "표"} ${item.position ? num(item.position) : item.id}`,
+          item.scope === "source" ? "동기화 제외" : "이 답변에서 삭제"].join(" · ")),
       btn("되돌리기", () => setVisibility(ctx, item, item.scope, false), { kind: "small",
         attrs: { "aria-label": `${item.id} 제외 되돌리기`, "data-key": `${ctx.entry.id}-undo-${item.id}` } }))));
 }
@@ -211,21 +239,96 @@ export function strip(app, cid, entry, entryUrl) {
   const first = FIRST[mode];
   const ctx = { app, cid, entry, entryUrl, open: (item) => openViewer(app, cid, entry, entryUrl, pictures(entry).indexOf(item)) };
   const headId = `rp-head-${entry.id}`;
-  let open = false, docChoice = "", pageChoice = "";
+  let open = false, docChoice = "", pageChoice = "", selecting = false, saving = false;
+  const picked = new Set();
+  const current = () => all.filter(i => (!docChoice || docKey(i) === docChoice) && (!pageChoice || where(i) === pageChoice));
+  const pickable = () => current().filter(i => i.kind === "image");
+  const key = name => `${entry.id}-rp-${name}`;
 
   const grid = h("div", { class: `rp-grid rp-${mode}`, role: "list", "aria-labelledby": headId });
   const more = btn("더 보기", () => { open = !open; paint(); if (open) grid.children[first]?.querySelector("button")?.focus({ preventScroll: true }); },
     { kind: "quiet small", attrs: { "data-key": `${entry.id}-rp-more`, "aria-expanded": "false" } });
+
+  const select = btn("그림 선택", () => {
+    selecting = !selecting;
+    picked.clear();
+    paint();
+  }, { kind: "small", attrs: { "data-key": key("select"), "aria-pressed": "false" } });
+  const pickAll = h("input", { type: "checkbox", "data-key": key("all"), onchange: () => {
+    picked.clear();
+    if (pickAll.checked) for (const i of pickable()) picked.add(i.id);
+    update();
+  } });
+  const total = h("span", { class: "rp-picked", role: "status" });
+  async function submit(scope, button) {
+    if (saving || !picked.size) return;
+    saving = true;
+    const chosen = pickable().filter(i => picked.has(i.id));
+    button.setAttribute("aria-busy", "true");
+    update();
+    try {
+      if (await setVisibility(ctx, chosen, scope, true)) {
+        selecting = false;
+        picked.clear();
+        if (grid.isConnected) paint();
+      }
+    } finally {
+      button.removeAttribute("aria-busy");
+      saving = false;
+      update();
+    }
+  }
+  const remove = btn("이 답변에서 삭제", e => submit("output", e.currentTarget),
+    { kind: "small quiet danger", attrs: { "data-key": key("delete") } });
+  const exclude = btn("동기화에서 제외", e => submit("source", e.currentTarget),
+    { kind: "small", attrs: { "data-key": key("exclude") } });
+  const bar = h("div", { class: "rp-pickbar", hidden: true },
+    h("div", { class: "rp-pickrow" }, h("label", null, pickAll, "전체 선택"), total, remove, exclude),
+    h("p", { class: "help" }, "동기화에서 제외하면 이 프로젝트의 모든 답변과 다음 동기화에 적용됩니다. 원본 파일은 유지됩니다."));
+  function update() {
+    const count = pickable().length;
+    select.hidden = !count && !selecting;
+    select.textContent = selecting ? "선택 취소" : "그림 선택";
+    select.setAttribute("aria-pressed", String(selecting));
+    select.disabled = saving;
+    bar.hidden = !selecting;
+    menu.hidden = selecting;
+    if (docSelect) docSelect.disabled = saving;
+    if (pageSelect) pageSelect.disabled = saving || pageSelect.options.length < 2;
+    if (!selecting) return;
+    pickAll.disabled = saving || !count;
+    pickAll.checked = count > 0 && picked.size === count;
+    pickAll.indeterminate = picked.size > 0 && picked.size < count;
+    total.textContent = saving ? "처리 중…" : `${num(picked.size)} / ${num(count)}장 선택`;
+    remove.disabled = exclude.disabled = saving || !picked.size;
+    for (const input of grid.querySelectorAll(".rp-pick input")) {
+      input.disabled = saving;
+      input.checked = picked.has(input.value);
+      input.closest("figure").classList.toggle("rp-chosen", input.checked);
+    }
+  }
+  function choice(item) {
+    const hidden = item.sensitive && !revealed.has(shownKey(entry, item));
+    const input = h("input", { type: "checkbox", value: item.id, "data-key": key("pick-" + item.id),
+      "aria-label": `${label(item) || placeWords(item) || item.id} 선택`, onchange: () => {
+        if (input.checked) picked.add(item.id); else picked.delete(item.id);
+        update();
+      } });
+    return h("figure", { class: "rp-item", role: "listitem" },
+      h("label", { class: "rp-pick" }, input, h("span", { class: "rp-frame rp-r-std" },
+        hidden ? h("span", { class: "rp-missing" }, icon("lock"), "민감 자료") : thumbImg(item, entryUrl))),
+      caption(item));
+  }
 
   let docSelect = null, pageSelect = null;
   const filters = mode === "pictures" && (() => {
     const docs = new Map();
     for (const item of all) if (!docs.has(docKey(item))) docs.set(docKey(item), item.doc?.name || docKey(item));
     docSelect = h("select", { class: "input rp-select", "data-key": `${entry.id}-rp-doc`,
-      onchange: () => { docChoice = docSelect.value; pageChoice = ""; pages(); paint(); } },
+      onchange: () => { docChoice = docSelect.value; pageChoice = ""; picked.clear(); pages(); paint(); } },
     h("option", { value: "" }, "모든 문서"), [...docs].map(([value, name]) => h("option", { value }, name)));
     pageSelect = h("select", { class: "input rp-select", "data-key": `${entry.id}-rp-page`,
-      onchange: () => { pageChoice = pageSelect.value; paint(); } });
+      onchange: () => { pageChoice = pageSelect.value; picked.clear(); paint(); } });
     return h("div", { class: "rp-filters" },
       h("label", { class: "rp-filter" }, h("span", null, "문서"), docSelect),
       h("label", { class: "rp-filter" }, h("span", null, "쪽"), pageSelect));
@@ -240,12 +343,13 @@ export function strip(app, cid, entry, entryUrl) {
   }
 
   function paint() {
-    const chosen = all.filter((i) => (!docChoice || docKey(i) === docChoice) && (!pageChoice || where(i) === pageChoice));
-    const shown = open ? chosen : chosen.slice(0, first);
-    fill(grid, shown.length ? shown.map((item) => (item.kind === "table" ? tableCell(ctx, item) : pictureCell(ctx, item)))
+    const chosen = selecting ? pickable() : current();
+    const shown = open || selecting ? chosen : chosen.slice(0, first);
+    fill(grid, shown.length ? shown.map((item) => selecting ? choice(item) : item.kind === "table" ? tableCell(ctx, item) : pictureCell(ctx, item))
       : h("p", { class: "rp-none" }, "고른 조건에 맞는 그림이 없습니다."));
     const rest = chosen.length - first;
-    more.hidden = rest <= 0;
+    more.hidden = selecting || rest <= 0;
+    update();
     more.textContent = open ? "접기" : `더 보기 (${num(Math.max(0, rest))})`;
     more.setAttribute("aria-expanded", String(open));
   }
@@ -258,16 +362,16 @@ export function strip(app, cid, entry, entryUrl) {
   menu.setAttribute("data-key", `${entry.id}-rp-menu`);
 
   const count = pictures(entry).length;
-  const found = Number.isInteger(entry.related_found) && entry.related_found > all.length ? entry.related_found : null;
+  const found = Number.isInteger(entry.related_found) && entry.related_found > count ? entry.related_found : null;
   pages();
   paint();
   return h("section", { class: `relpics rp-mode-${mode}`, "aria-labelledby": headId },
     h("div", { class: "rp-head" },
       h("h3", { class: "rp-title", id: headId }, "관련 그림 · 표"),
-      found && h("span", { class: "rp-found" }, `후보 ${num(found)}개 중 ${num(all.length)}개`),
-      menu),
+      found && h("span", { class: "rp-found" }, `그림 후보 ${num(found)}개 중 ${num(count)}개`),
+      select, menu),
     mode === "pictures" && h("p", { class: "rp-lead", role: "status" }, `관련 그림 ${num(count)}개를 찾았습니다`),
-    filters, grid, h("div", { class: "rp-foot" }, more), undo);
+    filters, bar, grid, h("div", { class: "rp-foot" }, more), undo);
 }
 
 // --- pictures inside the answer text ---------------------------------------------------------------
@@ -474,6 +578,14 @@ export function openViewer(app, cid, entry, entryUrl, index = 0) {
         { kind: "quiet small", glyph: "copy", attrs: { "data-key": "rp-copy-path" } }),
       typeof one.sha === "string" && /^[0-9a-f]{64}$/.test(one.sha) && btn("이 그림 읽기", () => { dialog.close(); readPicture(app, one); },
         { kind: "quiet small", glyph: "eye", attrs: { "data-key": "rp-read" } }),
+      !entry.board && btn("이 답변에서 삭제", () => {
+        dialog.close();
+        setVisibility({ app, cid, entryUrl, entry }, one, "output", true);
+      }, { kind: "quiet small danger", attrs: { "data-key": "rp-view-delete" } }),
+      !entry.board && btn("동기화에서 제외", () => {
+        dialog.close();
+        setVisibility({ app, cid, entryUrl, entry }, one, "source", true);
+      }, { kind: "quiet small", attrs: { "data-key": "rp-view-exclude" } }),
       !entry.board && btn("대시보드에 고정", (e) => busy(e.currentTarget, () => pin({ app, entryUrl }, [one.id])),
         { kind: "quiet small", glyph: "pin", attrs: { "data-key": "rp-pin" } }),
       app.FEATURES?.wiki !== false && btn("위키에 넣기", (e) => busy(e.currentTarget, () => toWiki({ app, entryUrl }, [one.id])),

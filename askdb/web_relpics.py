@@ -6,6 +6,7 @@ stored it: the conversation, the answer and the item's id name it, never a path.
 - `GET {entry}/related/{rid}/original`: the original from the project's picture store, when it is kept (checked
   against the catalog id and its sha256; never SVG).
 - `GET {entry}/related/{rid}/table`: the rows of a related table (the catalog's, else the stored first rows).
+- `GET/POST {entry}/related/visibility`: preview or update selected pictures on this answer or project.
 - `POST {entry}/related/wiki`: a new wiki page with the pictures (as wiki pictures) and their ids.
 - `POST {entry}/related/pin`: a 대시보드 card of the pictures (`dashboard`: which one, when there is a tree).
 Nothing here calls a model.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 
 from starlette.responses import Response
@@ -235,18 +237,33 @@ def routes(ctx) -> list:
         from . import asset_visibility, model
 
         project, hub, store, cid, entry = await read(request, raw=True)
-        target = relpics.item_of(entry, request.path_params["rid"])
-        if not target:
-            raise ctx.ApiError(404, "그림이나 표를 찾을 수 없습니다.", "not_found")
-        if request.method in ("GET", "HEAD"):
-            return await ctx.blocking(asset_visibility.impact, project, store, target)
-        data = await ctx.body(request)
+        preview = request.method in ("GET", "HEAD")
+        data = {} if preview else await ctx.body(request)
+        rid = request.path_params.get("rid")
+        if rid is not None:  # single-item menus also manage reconstructed tables
+            target = relpics.item_of(entry, rid)
+            if not target:
+                raise ctx.ApiError(404, "그림이나 표를 찾을 수 없습니다.", "not_found")
+            targets = [target]
+        else:
+            ids = request.query_params.getlist("ids") if preview else data.get("ids")
+            if not (isinstance(ids, list) and 0 < len(ids) <= relpics.MAX_ITEMS
+                    and all(isinstance(i, str) for i in ids) and len(set(ids)) == len(ids)):
+                raise ctx.ApiError(400, "선택한 그림 목록을 확인하세요.")
+            # The caller can only name pictures on this answer. Reject the whole set on a stale id.
+            available = {i["id"]: i for i in relpics.stored(entry) if i.get("kind") == "image"
+                         and isinstance(i.get("sha"), str) and re.fullmatch(r"[0-9a-f]{64}", i["sha"])}
+            if not all(i in available for i in ids):
+                raise ctx.ApiError(404, GONE, "not_found")
+            targets = [available[i] for i in ids]
+        if preview:
+            return await ctx.blocking(asset_visibility.impact_many, project, store, targets)
         scope, hidden = data.get("scope"), data.get("hidden")
         if scope not in ("output", "source") or type(hidden) is not bool or data.get("confirm") is not True:
             raise ctx.ApiError(400, "대상과 적용 범위를 확인하세요.")
         async with hub.edit:
             try:
-                return await ctx.blocking(asset_visibility.change, project, cid, entry["id"], target, scope, hidden)
+                return await ctx.blocking(asset_visibility.change_many, project, cid, entry["id"], targets, scope, hidden)
             except model.Busy as exc:
                 raise ctx.ApiError(409, str(exc), "busy") from None
             except OSError:
@@ -274,6 +291,7 @@ def routes(ctx) -> list:
 
     path = ctx.base + "/chats/{cid}/entries/{eid}/related"
     return [Route(ctx.base + "/asset-exclusions", exclusions, methods=["GET", "POST"]),
+            Route(path + "/visibility", visibility, methods=["GET", "POST"]),
             Route(path + "/{rid}/visibility", visibility, methods=["GET", "POST"]),
             Route(path + "/{rid}/thumb", thumb, methods=["GET"]),
             Route(path + "/{rid}/original", original, methods=["GET"]),

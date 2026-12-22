@@ -340,6 +340,8 @@ class Cache:
         tables, skipped, chunk = len(loader.tables), len(loader.skipped), loader.chunk_id
         asked: list[tuple] = []
         mails = len(loader.mails)
+        images = loader.images
+        first_use = len(images.uses) if images else 0
         given: list[str] = []
         original = loader.name
 
@@ -373,12 +375,19 @@ class Cache:
                  "mail": loader.mails[mails:],
                  "tables": [{**t, "signature": table_signature(self.con, "raw", t["table"]),
                              "name": given.index(t["table"]) if t["table"] in given else None} for t in made]}
+        if images and images.limits.keep == "thumbs" and images.excluded:
+            # The original only lives for this sync. Reopen just this document if a picture is restored.
+            deferred = {u["sha"] for u in images.uses[first_use:] if u["sha"] in images.excluded}
+            if deferred:
+                entry["deferred_images"] = sorted(deferred)
         if any(t["name"] is None for t in entry["tables"]):
             return False
         self.made[source, rel] = key, entry
         return False
 
     def _replay(self, loader, source: str, rel: str, entry: dict) -> bool:
+        if entry.get("deferred_images") and not loader.images.excluded.issuperset(entry["deferred_images"]):
+            return False
         held = self.chunks.get((source, rel))
         if entry["chunks"] and not self.pristine:
             if not held or held[1] != entry["chunks"] or held[2] != entry.get("chunk_sum"):

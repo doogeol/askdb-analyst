@@ -82,6 +82,7 @@ const state = { status: null, id: null, view: null, mode: "app", lost: false, en
 // front slot's (so a plain window has one slot and everything reads as before); `asked` and `loading` order its loads.
 const newSlot = () => ({ cid: null, chat: null, deleted: false, scrollTo: null, newParent: null, asked: 0, loading: 0 });
 let frontSlot = newSlot();
+const chatSlots = new Set();  // the dock's reusable panes, including those hidden by a note or a narrow window
 for (const key of ["cid", "chat", "deleted", "scrollTo", "newParent"]) {
   Object.defineProperty(state, key, { get: () => frontSlot[key], set: (value) => { frontSlot[key] = value; },
     enumerable: true, configurable: true });
@@ -484,8 +485,10 @@ async function loadChats() {
 async function syncChat(slot = frontSlot) {
   const cid = slot.cid;
   if (!cid || cid === "new" || slot.deleted) return;
-  if (!slot.chat) {
-    if (!slot.loading) await loadChat(slot);
+  const invalidated = state.tabs.get(cid)?.relatedSkip;
+  if (!slot.chat || invalidated != null) {
+    // A picture edit may have succeeded while its follow-up read failed. Retry on the next poll.
+    if (!slot.loading) await loadChat(slot, invalidated ?? 0);
     return;
   }
   const node = nodeOf(cid), running = busyChat(cid), held = slot.chat.node;
@@ -506,8 +509,11 @@ async function loadChat(slot = frontSlot, skip = 0) {
   }
   const order = ++slot.asked;
   const stale = () => turn !== state.turn || cid !== slot.cid || order !== slot.asked;
+  // A cached tab invalidated by a picture change should reopen on its previous page.
+  if (arguments.length < 2 && !slot.chat) skip = state.tabs.get(cid)?.relatedSkip || 0;
   let data;
-  slot.loading += 1;
+  slot.loading = 1;
+  slot.pageSkip = skip;
   const path = `${base()}/chats/${encodeURIComponent(cid)}`;
   const focus = slot.scrollTo ? `&focus=${encodeURIComponent(slot.scrollTo)}` : "";
   try {
@@ -520,7 +526,7 @@ async function loadChat(slot = frontSlot, skip = 0) {
     if (listed) loadChats().catch(() => {});  // the tree still lists it: it was deleted elsewhere, the tree follows
     return;
   } finally {
-    slot.loading -= 1;
+    if (slot.asked === order) slot.loading = 0;  // an older request cannot end a newer one
   }
   if (stale()) return;
   if (data.context === null && slot.chat?.node.id === cid && slot.chat.node.count === data.node.count
@@ -529,7 +535,9 @@ async function loadChat(slot = frontSlot, skip = 0) {
   }
   slot.chat = data;
   slot.deleted = false;
-  cacheOf(cid).chat = data;
+  const tab = cacheOf(cid);
+  tab.chat = data;
+  delete tab.relatedSkip;
   paintAsk(slot);
   if (data.context === null) {
     api(`${path}?usage=1`).then(({ context }) => {
@@ -540,6 +548,32 @@ async function loadChat(slot = frontSlot, skip = 0) {
   }
   paintShell();
   schedule();
+}
+
+// Changes to a picture do not alter the chat's date or count, so normal tree polling misses them.
+function pageSkip(chat) {
+  return chat?.newer == null ? 0 : Math.max(0, chat.node.count - chat.start - chat.entries.length);
+}
+
+async function reloadRelated(cid, scope) {
+  if (state.ended || !state.id || !["source", "output"].includes(scope)) return;
+  const affected = id => id && id !== "new" && (scope === "source" || id === cid);
+  for (const [id, tab] of state.tabs) {
+    if (!affected(id) || !tab.chat) continue;
+    tab.relatedSkip = pageSkip(tab.chat);
+    tab.chat = null;  // leave the draft, attachments and saved scroll position alone
+  }
+  const targets = [...chatSlots].filter(slot => affected(slot.cid) && !slot.deleted);
+  await Promise.all(targets.map(slot => {
+    const skip = slot.loading ? slot.pageSkip : pageSkip(slot.chat);
+    return loadChat(slot, skip);
+  }));
+}
+
+async function refreshRelated(cid, scope, project = state.id) {
+  if (!project) return;
+  channel?.postMessage({ project, related: { cid, scope } });
+  if (project === state.id) await reloadRelated(cid, scope);
 }
 
 // The conversation of a slot no longer exists.
@@ -2067,6 +2101,7 @@ function initPanels(given) {
   function context(group) {
     if (contexts.has(group)) return contexts.get(group);
     const slot = newSlot();
+    chatSlots.add(slot);
     const local = Object.create(state);
     for (const k of ["cid", "chat", "deleted", "scrollTo", "newParent"]) {
       Object.defineProperty(local, k, { get: () => slot[k], set: (v) => { slot[k] = v; } });
@@ -2115,7 +2150,7 @@ function initPanels(given) {
 
 export const app = {
   state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
-  loadStatus, loadProject, loadChats, loadChat, syncChat, selectChat, newSlot, loadMeta, loadReview, when,
+  loadStatus, loadProject, loadChats, loadChat, syncChat, selectChat, newSlot, loadMeta, loadReview, when, refreshRelated,
   slots: () => dock.slots().map((item) => item.slot),
   beside, canSplit: dock.canSplit, writeTabs, showFront(tab) {
     if (state.view !== "ask") return;
@@ -2250,7 +2285,8 @@ function wire() {
   channel?.addEventListener("message", (e) => {
     if (e.data?.job) { refreshJobs(e.data.project); return; }
     if (e.data?.project !== state.id) return;
-    if (e.data.tabs) tabsElsewhere();
+    if (e.data.related) reloadRelated(e.data.related.cid, e.data.related.scope).catch(fail);
+    else if (e.data.tabs) tabsElsewhere();
     else if (e.data.tree) reloadTree(e.data.tree);
     else refresh();
   });

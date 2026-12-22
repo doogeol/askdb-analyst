@@ -528,3 +528,79 @@ def test_sensitive_table_is_not_written_into_shared_or_wiki_output():
             "caption": "private title", "sensitive": True, "doc": {"source": "docs", "name": "a.docx"}}
     for exported in (relpics.render_static([item]), relpics.wiki_body({"related": [item]}, {}, depth=1)):
         assert "private" not in exported and "민감 자료" in exported
+
+
+def selection_chat(workspace):
+    project = project_of(workspace)
+    evidence = [{"n": 1, "source": "docs", "path": "board-guide.docx", "content": "표 1 전원 레일 전압\nVDD_CORE"}]
+    pool = pick(project, "리셋 타이밍 그림 보여줘", "", evidence)["items"]
+    pictures = [i for i in pool if i["kind"] == "image"][:3]
+    assert len(pictures) == 3
+    table = next(i for i in pool if i["kind"] == "table")
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None, "assembly")["id"]
+    proof = [{"n": 1, "kind": "image", "image": pictures[0]["sha"], "source": "docs", "text": "설명"}]
+    for eid in ("first", "other"):
+        store.append(cid, {"id": eid, "question": "그림", "related": [*pictures, table], "evidence": proof,
+                           "text": "그림" + "".join("{{img:" + i["id"] + "}}" for i in pictures)})
+    store.append(cid, {"id": "evidence", "question": "근거", "evidence": proof, "text": "설명 [1]"})
+    return project, store, cid, pictures, table
+
+
+@pytest.mark.parametrize("scope", ["output", "source"])
+def test_choose_several_answer_pictures_once(workspace, monkeypatch, scope):
+    from askdb import asset_visibility, slides
+
+    project, store, cid, pictures, table = selection_chat(workspace)
+    url = f"{CHATS}/{cid}/entries/first/related/visibility"
+    changes, patch = [], model.patch_locked
+
+    def count(*args):
+        changes.append(1)
+        return patch(*args)
+
+    monkeypatch.setattr(model, "patch_locked", count)
+    ids = [p["id"] for p in pictures[:2]]
+    data = {"scope": scope, "ids": ids, "hidden": True, "confirm": True}
+    with client(workspace) as c:
+        for invalid in ([], [ids[0], ids[0]], "one", [1], [ids[0], {}], [ids[0], table["id"]], [*ids, "nope"]):
+            assert post(c, url, {**data, "ids": invalid}).status_code in (400, 404)
+        assert post(c, url, {**data, "confirm": False}).status_code == 400
+        assert not asset_visibility.load(project.root)["hidden"]
+        impact = c.get(url, params={"ids": ids}).json()
+        assert impact["answers"] == 3 and impact["uses"] >= 2
+        result = post(c, url, data)
+        assert result.status_code == 200, result.text
+        assert result.json()["changed_ids"] == ids
+        assert not post(c, url, data).json()["changed"]
+        assert len(changes) == int(scope == "source")
+        first, other, proof = show(c, cid)["entries"]
+        assert first["related"] == [pictures[2], table]
+        assert first["text"] == "그림{{img:" + pictures[2]["id"] + "}}"
+        assert "image" not in first["evidence"][0] and first["evidence"][0]["text"] == "설명"
+        assert all(i["ref"].get("read") != pictures[0]["sha"] for i in slides._entry_pictures(first)[1])
+        assert ("image" in proof["evidence"][0]) == (scope == "output")
+        assert len(other["related"]) == (4 if scope == "output" else 2)
+        assert [r["position"] for r in first["related_hidden"]] == [1, 2]
+        assert len(asset_visibility.load(project.root)["history"]) == 2
+        assert post(c, url, {**data, "hidden": False}).json()["sync_needed"] == (scope == "source")
+        assert store.entries(cid)[0]["related"] == [*pictures, table]
+        assert store.entries(cid)[0]["evidence"][0]["image"] == pictures[0]["sha"]
+
+
+def test_batch_exclusion_rolls_back_every_selection_on_db_failure(workspace, monkeypatch):
+    from askdb import asset_visibility
+
+    project, store, cid, pictures, table = selection_chat(workspace)
+    url = f"{CHATS}/{cid}/entries/first/related/visibility"
+    ids = [p["id"] for p in pictures[:2]]
+
+    def failed(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(model, "patch_locked", failed)
+    with client(workspace) as c:
+        data = {"ids": ids, "scope": "source", "hidden": True, "confirm": True}
+        assert post(c, url, data).status_code == 409
+    assert asset_visibility.load(project.root) == {"hidden": {}, "history": [], "revision": 0}
+    assert store.entries(cid)[0]["related"] == [*pictures, table]
