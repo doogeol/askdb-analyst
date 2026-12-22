@@ -174,7 +174,7 @@ def look(project: Project, entry: dict, question: str, tokens: list[str]) -> dic
         base = re.sub(r"(?:~\d*|\^)+$", "", token)
         if not name and (base == "HEAD" and base != token or base != token and base in listed):
             name = token
-        if not name and re.fullmatch(r"(?=.*\d)[0-9a-f]{7,40}(?:~\d*|\^)*", token):
+        if not name and re.fullmatch(r"[0-9a-f]{7,40}(?:~\d*|\^)*", token):
             try:
                 resolve_rev(root, token, known)
                 name = token
