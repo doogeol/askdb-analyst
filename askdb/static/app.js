@@ -323,14 +323,27 @@ function setLost(lost) {
 
 const base = (id = state.id) => `/api/projects/${encodeURIComponent(id)}`;
 
-// Fetches one part of the open project; a reply for a project left meanwhile is dropped.
-async function load(part, path) {
-  const turn = state.turn;
-  const data = await api(base() + path);
-  if (turn === state.turn) state[part] = data;
+// A truncated 200 response falls back to {} in api(). Never replace a complete snapshot
+// with it: the poll must still know a sync is running and be able to recover on its next pass.
+function checkSnapshot(part, valid) {
+  if (!valid) throw Object.assign(new Error(`${part} 상태를 모두 받지 못했습니다.`), { snapshot: part });
+  if (failure?.snapshot === part) fail(null);
 }
 
-const loadStatus = async () => { state.status = await api("/api/status"); };
+async function loadProject() {
+  const turn = state.turn;
+  const data = await api(base());
+  if (turn !== state.turn) return;
+  checkSnapshot("프로젝트", data?.id === state.id && Array.isArray(data.sources) && data.warehouse
+    && Object.hasOwn(data, "busy") && Array.isArray(data.sync?.events) && data.sync.running === (data.busy === "sync"));
+  state.project = data;
+}
+
+async function loadStatus() {
+  const data = await api("/api/status");
+  checkSnapshot("서버", Array.isArray(data?.projects));
+  state.status = data;
+}
 
 // The 중계 서버 menu item follows the mode; another PC is refused the route and never sees it.
 function setHub(on) {
@@ -342,7 +355,6 @@ function setHub(on) {
 const loadHub = async () => {
   try { setHub((await api("/api/hub/mode")).on); } catch { setHub(false); }
 };
-const loadProject = () => load("project", "");
 
 const query = async (text) => (await api(`${base()}/sql`, "POST", { sql: text }));
 const records = (result) => result.rows.map((row) => Object.fromEntries(result.columns.map((c, i) => [c, row[i]])));
@@ -380,6 +392,9 @@ async function loadReview() {
   const turn = state.turn;
   try {
     const data = await api(`${base()}/review`);
+    if (turn !== state.turn) return;
+    checkSnapshot("기준", Array.isArray(data?.problems) && Array.isArray(data.metrics) && Array.isArray(data.joins)
+      && Array.isArray(data.skipped?.rows));
     const rules = data.warehouse
       ? await query("SELECT content FROM agents.root WHERE section = 'rule' ORDER BY ord")
         .then((r) => r.rows.map((row) => row[0]), () => [])
@@ -426,6 +441,8 @@ async function loadChats() {
   const turn = state.turn, ticket = chatList.ask(), rev = state.chats?.rev;
   const data = await api(`${base()}/chats${rev === undefined ? "" : `?rev=${rev}`}`);
   if (turn !== state.turn || !chatList.accept(ticket)) return;
+  checkSnapshot("대화", Array.isArray(data?.running) && (Array.isArray(data.nodes)
+    || (data.nodes === null && rev !== undefined && data.rev === rev)));
 
   const before = state.chats;
   const next = { rev: data.rev, nodes: data.nodes || before?.nodes || [], running: data.running,
@@ -1690,8 +1707,8 @@ async function tick() {
       if (settings.testing()) await settings.poll();
       // The status line of the repositories (and the toast of a publish) moves without anything here asking for it.
       if (!left() && Date.now() - statusAt > (repoOf() ? REPO_EVERY : STATUS_EVERY)) {
-        statusAt = Date.now();
         await loadStatus();
+        statusAt = Date.now();
         if (!left()) paintShell();
         if (!left()) agent.refresh();
       }
@@ -1708,11 +1725,18 @@ async function tick() {
 const refresh = () => { if (state.project) loadChats().catch(() => {}); };
 
 async function synced() {
+  const turn = state.turn;
   const { error, cancelled } = state.project.sync;
   const done = !error && !cancelled;
   state.justSynced = done;
-  await Promise.all([loadStatus(), loadMeta(), loadReview()]);
-  render();  // what it did is told once by the 작업 chip (jobs.js), with its numbers
+  // The project already confirmed completion. A separate status error must not leave
+  // the old progress and stop button on screen while we retry the status read.
+  const status = loadStatus().catch((err) => {
+    statusAt = 0;
+    if (turn === state.turn) fail(err);
+  });
+  await Promise.all([status, loadMeta(), loadReview()]);
+  if (turn === state.turn) render();  // what it did is told once by the 작업 chip (jobs.js), with its numbers
 }
 
 // --- first run and new projects -----------------------------------------------------------------

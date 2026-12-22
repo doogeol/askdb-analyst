@@ -406,6 +406,9 @@ export function openDialog({ title, body, footer, onSubmit, onClose, wide = fals
     watch?.disconnect();
     onClose?.();
     if (turn !== opened) return;  // another dialog took over: it keeps the focus
+    // Native close already restored focus. A new target chosen before this queued event wins.
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.contains(active)) return;
     const back = opener?.isConnected && opener !== document.body ? opener : openerKey && byKey(document, openerKey);
     back?.focus({ preventScroll: true });
   };

@@ -117,9 +117,15 @@ def test_source_modes_keep_counts_errors_and_actions(browser, sources_server, wi
         assert start.is_disabled()
         page.get_by_role("checkbox", name="회의자료", exact=True).check()
         assert start.is_enabled()
-        page.keyboard.press("Escape")
-
         search = control("src-search")
+        # Use the search before the queued dialog close event can restore focus a second time.
+        search.evaluate("""input => new Promise(done => {
+          const dialog = document.querySelector("#dlg");
+          dialog.addEventListener("close", () => done(), { once: true });
+          dialog.close();
+          input.focus();
+        })""")
+        sync_api.expect(search).to_be_focused(timeout=1000)
         search.fill("회의자료")
         assert documents.is_visible() and not reports.is_visible() and not site.is_visible()
         search.fill("")
@@ -220,9 +226,70 @@ def test_progress_shows_all_active_sources_and_only_selected_total(browser, sour
         sync_api.expect(view.locator(".sync-running .title")).to_contain_text("자료 2개 동시")
         sync_api.expect(view.locator('[data-source="회의자료"] .src-state')).to_contain_text("이번 동기화 제외")
         assert view.locator(".src-state").get_by_text("받는 중").count() == 2
+        # A partial response must not replace the active run or stop the next poll.
+        for pattern, partial in [
+            ("**/api/projects/shop", {"id": "shop", "busy": "sync", "sync": {"running": True, "events": []},
+                                      "warehouse": {"exists": True}}),
+            ("**/api/projects/shop/chats?*", None),
+        ]:
+            page.route(pattern, lambda route: route.fulfill(json=partial) if partial is not None
+                       else route.fulfill(body="{", content_type="application/json"), times=1)
+            sync_api.expect(page.locator("#banner")).to_contain_text("상태를 모두 받지 못했습니다")
+            sync_api.expect(view.locator(".sync-running .title")).to_contain_text("자료 2개 동시")
+            sync_api.expect(view.locator('[data-key="sync-stop"]')).to_be_enabled()
+            sync_api.expect(page.locator("#banner")).to_be_hidden()
         del phase["parallel"]  # same event source, but the other reader has finished
         sync_api.expect(view.locator(".sync-running progress")).to_have_attribute("value", "62.5")
         assert view.locator(".src-state").get_by_text("받는 중").count() == 1
         assert_fits(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(("kind", "result", "expected"), [
+    ("publish", {"published": ["shop"], "documents": 4, "skipped": [], "needs_full": ["shop"]},
+     ["저장소 1개 반영", "문서 4개", "전체 동기화 필요", "shop"]),
+    ("publish", {"published": [], "documents": 0, "skipped": [], "needs_full": []},
+     ["저장소 변경 없음"]),
+    ("sync", {"tables": 1, "docs": 508, "selected_sources": ["회의자료"]},
+     ["동기화한 자료 회의자료", "표 1", "문서 508"]),
+])
+def test_completed_sync_uses_available_counts(browser, sources_server, kind, result, expected):
+    """The poll can finish a repository publish (not a warehouse build) or a sparse sync result."""
+    from datetime import datetime
+
+    page = browser.new_page(viewport={"width": 1366, "height": 780})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    started = datetime.now().isoformat(timespec="seconds")
+    running = True
+
+    def project(route):
+        response = route.fetch()
+        data = response.json()
+        data["busy"] = "sync" if running else None
+        data["sync"].update(running=running, started_at=started, kind=kind, auto=kind == "publish",
+                            events=[{"stage": "model" if running else "done"}],
+                            result=None if running else result)
+        route.fulfill(response=response, json=data)
+
+    page.route("**/api/projects/shop", project)
+    try:
+        page.goto(sources_server)
+        view = page.locator("#v-sources")
+        sync_api.expect(view.locator(".sync-running")).to_be_visible()
+        if kind == "sync":
+            page.route("**/api/status", lambda route: route.fulfill(body="{", content_type="application/json"), times=1)
+        running = False
+        page.wait_for_selector("#banner .message:visible, #v-sources .card.sync:not(.sync-running)", timeout=8000)
+        sync_api.expect(page.locator("#banner")).not_to_contain_text("Cannot read properties")
+        card = view.locator(".card.sync:not(.sync-running)")
+        for text in expected:
+            sync_api.expect(card).to_contain_text(text)
+        sync_api.expect(card).not_to_contain_text(re.compile("undefined|NaN|—"))
+        sync_api.expect(view.locator(".sync-running, [data-key=sync-stop]")).to_have_count(0)
+        sync_api.expect(view.locator('[data-key="sync"]')).to_be_enabled()
+        sync_api.expect(page.locator("#banner")).to_be_hidden(timeout=9000)
+        assert not errors
     finally:
         page.close()

@@ -496,6 +496,21 @@ function autoToggle() {
   return button;
 }
 
+// A repository refresh shares the sync poll, but reports changed paths rather than warehouse totals.
+function repositoryResult(stats) {
+  const published = stats.published?.length || 0;
+  const skipped = stats.skipped?.length || 0;
+  const full = Array.isArray(stats.needs_full) ? stats.needs_full : [];
+  const result = published ? `저장소 ${num(published)}개 반영`
+    : skipped || full.length ? "저장소 반영 확인 필요" : "저장소 변경 없음";
+  return h("div", { class: "card sync pad", "data-key": "sync-repo-result" },
+    h("p", { class: "num" }, [result, published > 0 && Number.isFinite(stats.documents) && `이번에 처리한 문서 ${num(stats.documents)}개`,
+      skipped > 0 && `건너뜀 ${num(skipped)}개`].filter(Boolean).join(" · ")),
+    full.length > 0 && h("p", { class: "small sync-detail" },
+      full.includes("*") ? "전체 동기화 필요" : `전체 동기화 필요 · ${full.join(", ")}`),
+    stats.reason && h("p", { class: "small muted" }, stats.reason));
+}
+
 function restingCard() {
   const { project, status, justSynced } = app.state;
   const { sync, warehouse } = project;
@@ -512,13 +527,16 @@ function restingCard() {
   const cancelled = sync.cancelled && !automatic() && callout("info",
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
   const stats = (justSynced || partial) && sync.result;
+  if (stats && (sync.kind === "publish" || Array.isArray(stats.published))) return repositoryResult(stats);
   const why = stats && breakdown(stats.skipped_by_reason);
   const files = stats && (readingLine(stats) || filesLine(stats));
+  const problems = Array.isArray(stats?.problems) ? stats.problems.length : 0;
+  const metric = (label, value) => Number.isFinite(value) && `${label} ${num(value)}`;
   const next = stats && h("div", { class: "row" },
-    h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
-      `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
-    stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
-    status?.ai.ready && (stats.tables || stats.docs) && !stats.mailbox_failures && !stats.failed_sources ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
+    h("div", { class: "stats grow" }, [metric("표", stats.tables), metric("문서", stats.docs), metric("표 연결", stats.joins),
+      metric("계산식", stats.metrics), docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
+    problems > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${num(problems)}`)),
+    status?.ai?.ready && (stats.tables || stats.docs) && !partial ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
