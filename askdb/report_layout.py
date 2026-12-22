@@ -1,17 +1,12 @@
 """Report outline, citations and export. Stored evidence and the model's draft stay unnumbered."""
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
-import json
-import html
-import io
 import re
-import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from . import md
+from . import md, writing_templates as forms
 
 FIGURES = {"diagram", "mermaid", "chart", "wave", "svg", "timeline", "kanban"}
 HEAD_NUMBER = re.compile(r"^(?:\d+[.)]|\d+(?:\.\d+)+[.]?)\s+")
@@ -30,6 +25,8 @@ class Block:
     anchor: str = ""
     level: int = 0
     data: list = field(default_factory=list)
+    part: str = "detail"
+    first: bool = False
 
 
 def references(text, screen):
@@ -81,7 +78,7 @@ def blocks(text, numbered=True, screen=False):
                 prefix = ".".join(map(str, counts)) + ("." if not depth else "")
                 label = f"{prefix} {section}" if numbered else section
                 yield Block(i, "section", label, anchor("section", section), level)
-        elif table := md._table_at(lines, i):
+        elif not md._QUOTE.match(line) and not md._item_at(line) and md._table_at(lines, i):
             yield caption("table", "표")
             end = i + 2
             while end < len(lines) and "|" in lines[end] and not md._FENCE.match(lines[end]):
@@ -102,16 +99,65 @@ def outline(items):
             yield name, group
 
 
+def restore_headings(text, model):
+    """Recover only standalone section labels from the selected form. Keep line numbers stable.
+
+    A single bold phrase may be emphasis. Require two distinct labels, and ignore tables and
+    code altogether. This is a presentation transform: it never replaces the stored draft.
+    """
+    if not model or model.get("preserve_text") or not model.get("sections") or not any(x in text for x in ("**", "__", ":", "：")):
+        return text, {}
+    labels = set(forms.parts(model))
+    found, changes = set(), {}
+    for b in blocks(text, False):
+        if b.level == 2:
+            if b.label in labels:
+                found.add(b.label)
+            continue
+        if b.kind != "text" or len(b.label) > 100 or b.label.startswith(("    ", "\t")):
+            continue
+        line = b.label.strip()
+        strong = line.startswith(("**", "__"))
+        if not strong and not line.endswith((":", "：")):
+            continue
+        name = line.rstrip(":：").strip()
+        if strong:
+            if not name.endswith(name[:2]):
+                continue
+            name = name[2:-2].rstrip(":：").strip()
+        if name in labels:
+            found.add(name)
+            changes[b.line] = name
+    if not changes or len(found) < 2:
+        return text, {}
+    lines = md._lines(text)
+    for line, label in changes.items():
+        lines[line] = "## " + label
+    return "\n".join(lines), changes
+
+
 def view(text, numbered=True):
     return {"enabled": numbered, "items": [dict(line=b.line, kind=b.kind, label=b.label, id=b.anchor, level=b.level)
                                           for b in blocks(text, numbered, True) if b.anchor]}
 
 
-def markdown(text, numbered=True, target="md", prefix=""):
+def entry_markdown(text, entry, target="md", prefix=""):
+    """Keep the same section titles on clipboard, wiki and share. They add query results separately."""
+    model = None if entry.get("edited_at") else entry.get("writing_style")
+    if layout := entry.get("report_layout"):
+        return markdown(text, layout.get("enabled", True), target, prefix, model)
+    return restore_headings(text, model)[0]
+
+
+def markdown(text, numbered=True, target="md", prefix="", model=None):
     """Standalone Markdown has stable anchor destinations. Wiki pages use the editor's own heading links."""
     body, links, parents, parent = [], [], {}, None
+    toc_enabled = format_of(model, numbered).toc
+    text, _ = restore_headings(text, model)
     for block in blocks(text, numbered):
-        if block.anchor:
+        if not toc_enabled and block.kind in ("figure", "table"):
+            continue
+        if toc_enabled and block.anchor:
             links.append(block)
             if block.kind == "section":
                 parent = block
@@ -145,108 +191,108 @@ def markdown(text, numbered=True, target="md", prefix=""):
     return "\n".join(body)
 
 
-def _html(items):
-    from . import diagram_svg, faithful, schedule_svg
-    esc = html.escape
-    out = ['<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width">',
-           '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
-           '<title>조사 보고서</title><style>body{margin:auto;padding:1rem;max-width:56rem;line-height:1.7;overflow-wrap:anywhere}'
-           'nav{display:grid}div{overflow:auto}table{border-collapse:collapse}td,th{border:1px solid #bcc7d4;padding:.4rem}'
-           'th{background:#eaf2fa}pre{white-space:pre-wrap}a{color:#195396}', faithful.css(), diagram_svg.page_css(),
-           '</style><body>']
-    for block in items:
+# Only built-in palettes reach the exporters. Files copied from a project cannot inject CSS or XML.
+PALETTES = {
+    "paper": ("384556", "F3F4F6"), "technical": ("185579", "EDF5FA"),
+    "business": ("174775", "EBF2FA"), "executive": ("095D59", "E8F5F1"),
+    "slides": ("1D5094", "ECF3FC"), "wiki": ("225F90", "EDF5FD"),
+    "meeting": ("295885", "EDF3F9"), "mail": ("57528F", "F1EFF9"),
+    "data": ("006268", "E8F6F6"), "compare": ("53498D", "F1EFF9"),
+    "guide": ("176153", "E9F6F2"), "faq": ("245A94", "EFF5FB"),
+    "study": ("855414", "FBF4E7"), "experiment": ("494B92", "EFF0FA"),
+    "custom": ("3B5572", "F0F4F9"), "general": ("264F78", "EFF4FA"),
+}
+
+
+@dataclass
+class Format:
+    key: str
+    name: str
+    accent: str
+    wash: str
+    compact: bool
+    toc: bool
+    roles: dict
+
+    def role(self, label):
+        header = HEAD_NUMBER.sub("", md.plain(label).strip())
+        for title, spec in self.roles.items():
+            if header == title or (header.startswith(title) and header[len(title):].lstrip().startswith(("—", "-", "·", ":", "："))):
+                return spec["role"]
+        return "detail"
+
+
+def format_of(model, numbered):
+    key = forms.layout(model)
+    compact = key in forms.COMPACT or (key == "custom" and (model or {}).get("density") == "간결")
+    toc = numbered or not compact
+    label = (model or {}).get("name")
+    if not isinstance(label, str) or not label.strip() or len(label) > 60:
+        label = forms.BUILTIN[key]["name"]
+    return Format(key, label, *PALETTES[key], compact, toc, forms.parts(model) if model else {})
+
+
+def paragraphs(value, compact):
+    """Soft wraps form one paragraph. Long, unmarked prose can break only between whole sentences."""
+    text = " ".join(value.splitlines())
+    limit = 105 if compact else 200
+    if len(text) < limit or any(c in text for c in "*_~[]\x60{}<>"):
+        return [text]
+    pieces, group = [], []
+    count = 0
+    for sentence in re.split(r"(?<=[.!?。])\s+", text):
+        if group and count >= limit * .55 and (len(group) >= (2 if compact else 3) or count + len(sentence) > limit):
+            pieces.append(" ".join(group))
+            group, count = [], 0
+        group.append(sentence)
+        count += len(sentence)
+    return [*pieces, " ".join(group)]
+
+
+def flow(items, fmt):
+    """Keep navigable headings, captions, tables and opaque fences. Parse prose in contiguous runs."""
+    role, first, index = "detail", True, 0
+    while index < len(items):
+        block = items[index]
+        index += 1
+        if block.kind == "text":
+            start = index - 1
+            while index < len(items) and items[index].kind == "text":
+                index += 1
+            for parsed in md.blocks("\n".join(b.label for b in items[start:index])):
+                if parsed["type"] == "paragraph":
+                    for text in paragraphs(parsed["text"], fmt.compact):
+                        yield Block(block.line, "paragraph", text, part=role, first=first)
+                        first = False
+                elif parsed["type"] == "rule" and fmt.key == "slides":
+                    continue
+                else:
+                    yield Block(block.line, "prose", "", data=[parsed], part=role, first=first)
+                    first = False
+            continue
         if block.kind == "title":
-            out.append(f"<h1>{esc(block.label)}</h1>")
-    out.append("<nav>")
-    for name, group in outline(items):
-        out.append(f"<h2>{name}</h2>")
-        out.extend(f'<a href="#{b.anchor}">{esc(b.label)}</a>' for b in group)
-    out.append("</nav>")
-    for b in items:
-        if b.kind == "title":
+            role, first = "detail", True
+        elif block.kind == "section":
+            if block.level == 2:
+                role = fmt.role(block.label)
+            first = True
+        elif block.kind in ("table", "figure") and not fmt.toc:
             continue
-        if b.anchor:
-            tag = f"h{b.level}" if b.level else "strong"
-            out.append(f'<{tag} id="{b.anchor}">{esc(b.label)}</{tag}>')
-        elif b.kind == "rows":
-            out.append("<div><table>")
-            for n, line in enumerate(b.data):
-                if n != 1:
-                    tag = "th" if not n else "td"
-                    out.append("<tr>" + "".join(f"<{tag}>{esc(c)}</{tag}>" for c in md._cells(line)) + "</tr>")
-            out.append("</table></div>")
-        elif b.kind == "code":
-            lang, source = b.data
-            figure = ""
-            if lang in diagram_svg.LANGS:
-                figure = diagram_svg.figure_html(lang, source, download=False)[0]
-            elif lang in ("timeline", "kanban"):
-                figure = schedule_svg.figure_html(lang, source, dt.date.today())[0]
-            elif lang == "chart":
-                try:
-                    figure = faithful.chart(json.loads(source))
-                except (ValueError, TypeError, RecursionError):
-                    pass
-            out.append(figure or f"<pre>{esc(source)}</pre>")
-        elif b.label:
-            out.append(f"<p>{esc(b.label)}</p>")
-    return "".join(out) + "</body></html>"
+        block.part, block.first = role, first
+        yield block
+        if block.kind in ("rows", "code"):
+            first = False
 
 
-def _docx(items):
-    """Native headings, tables, bookmarks and internal links. No external relationships or embedded apps."""
-    ns = "http://schemas.openxmlformats.org/"
-    word = ns + "wordprocessingml/2006/main"
-    body = []
-
-    def paragraph(value, level=0, bookmark="", link="", bold=False):
-        clean = html.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value))
-        props = f'<w:b/><w:sz w:val="{max(24, 40 - level * 4)}"/>' if level or bold else ""
-        inner = f'<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">{clean}</w:t></w:r>'
-        if link:
-            inner = f'<w:hyperlink w:anchor="{link}">{inner}</w:hyperlink>'
-        if bookmark:
-            n = len(body)
-            inner = f'<w:bookmarkStart w:id="{n}" w:name="{bookmark}"/>{inner}<w:bookmarkEnd w:id="{n}"/>'
-        props = f'<w:keepNext/><w:outlineLvl w:val="{level-1}"/>' if level else ""
-        return f"<w:p><w:pPr>{props}</w:pPr>{inner}</w:p>"
-
-    for b in items:
-        if b.kind == "title":
-            body.append(paragraph(b.label, 1))
-    for name, group in outline(items):
-        body.append(paragraph(name, bold=True))
-        body.extend(paragraph(b.label, link=b.anchor) for b in group)
-    for b in items:
-        if b.kind == "title":
-            continue
-        if b.kind == "rows":
-            borders = "".join(f'<w:{k} w:val="single" w:sz="4" w:color="BEC9D6"/>' for k in
-                              ("top", "left", "bottom", "right", "insideH", "insideV"))
-            body.append(f"<w:tbl><w:tblPr><w:tblBorders>{borders}</w:tblBorders></w:tblPr>")
-            body.append("<w:tblGrid>" + "<w:gridCol/>" * len(md._cells(b.data[0])) + "</w:tblGrid>")
-            for n, line in enumerate(b.data):
-                if n != 1:
-                    cells = "".join("<w:tc>" + paragraph(c, bold=not n) + "</w:tc>" for c in md._cells(line))
-                    body.append("<w:tr>" + cells + "</w:tr>")
-            body.append("</w:tbl>")
-        elif b.kind == "code":
-            body.extend(paragraph(line) for line in b.data[1].splitlines())
-        elif b.label:
-            body.append(paragraph(b.label, b.level, b.anchor, bold=bool(b.anchor)))
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as package:
-        package.writestr("[Content_Types].xml", f'<Types xmlns="{ns}package/2006/content-types">'
-                         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                         '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
-        package.writestr("_rels/.rels", f'<Relationships xmlns="{ns}package/2006/relationships"><Relationship Id="rId1" '
-                         f'Type="{ns}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
-        package.writestr("word/document.xml", f'<w:document xmlns:w="{word}"><w:body>{"".join(body)}</w:body></w:document>')
-    return out.getvalue()
-
-
-def export(text, numbered=True, fmt="md"):
+def export(text, numbered=True, fmt="md", model=None):
+    design = format_of(model, numbered)
     if fmt == "md":
-        return markdown(text, numbered).encode()
-    items = list(blocks(text, numbered))
-    return _docx(items) if fmt == "docx" else _html(items).encode()
+        return markdown(text, numbered, model=model).encode()
+    text, _ = restore_headings(text, model)
+    items = list(flow(list(blocks(text, numbered)), design))
+    links = list(outline(items)) if design.toc else []
+    if fmt == "docx":
+        from . import report_word
+        return report_word.build(items, links, design)
+    from . import report_web
+    return report_web.build(items, links, design).encode()

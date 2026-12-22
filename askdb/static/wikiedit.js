@@ -261,7 +261,7 @@ export function createCore(box, { changed }) {
 // The editor: toolbar, keys, paste and drop, around a core.
 // ================================================================================================
 
-const MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
+const MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || "");
 const MOD = MAC ? "Cmd" : "Ctrl";
 const LIST = /^([ \t]*)(?:([-*+])|(\d{1,9})([.)]))[ \t]+(\[[ xX]\][ \t]+)?/;
 const QUOTE = /^[ \t]*(?:>[ \t]?)+/;

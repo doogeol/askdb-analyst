@@ -2191,6 +2191,37 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             return await blocking(review.review_data, project)
 
     @api
+    async def sync_details(request):
+        from . import sync_detail
+
+        _, project, hub = open_project(request)
+        args = request.query_params
+        source, state, query = args.get("source", ""), args.get("state", ""), args.get("q", "")
+        offset = args.get("offset", "0")
+        if (len(source) > 512 or len(query) > 200 or (state and state != "future" and state not in sync_detail.STATES)
+                or not offset.isascii() or not offset.isdigit() or len(offset) > 9):
+            raise ApiError(400, "자료, 처리 상태 또는 페이지를 확인하세요.")
+        async with reading(hub):
+            return await blocking(sync_detail.page, project, source, state, query, int(offset))
+
+    @api
+    async def sync_exclusion(request):
+        from . import sync_detail
+
+        _, project, hub = open_project(request)
+        data = await body(request)
+        source, path = string(data, "source", 512), string(data, "path", 4096)
+        if not isinstance(data.get("excluded"), bool):
+            raise ApiError(400, "제외 여부를 선택하세요.")
+        async with hub.edit:
+            edit_ok(hub)
+            try:
+                await blocking(sync_detail.change, project, source, path, data["excluded"])
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+        return {"excluded": data["excluded"]}
+
+    @api
     async def retry_skipped(request):
         """다시 시도: files remembered as unreadable are opened again by the next sync. `source`,
         `path` and `kind` (the kind of reason) narrow which; none of them: all."""
@@ -3412,6 +3443,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         ("POST", base + "/sync", start_sync), ("POST", base + "/sync/cancel", cancel_sync),
         ("GET", base + "/after-sync", show_after), ("PUT", base + "/after-sync/settings", put_after_settings),
         ("DELETE", base + "/after-sync/{iid}", cancel_after), ("POST", base + "/after-sync/{iid}/retry", retry_after),
+        ("GET", base + "/sync/details", sync_details), ("POST", base + "/sync/exclusion", sync_exclusion),
         ("GET", base + "/review", show_review), ("POST", base + "/skipped/retry", retry_skipped),
         ("POST", base + "/review/joins", review_join),
         ("POST", base + "/review/metrics", review_metric), ("POST", base + "/sql", sql),
@@ -3452,7 +3484,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         answer=answer, run_ask=run_ask, new_ask=Ask, testing=testing, warehouse_state=warehouse_state, sync_command=sync_command,
         place=place, maintenance=maintenance, activity=activity, activity_hooks=activity_hooks,
         shutdown_hooks=shutdown_hooks, startup_hooks=startup_hooks, app_state=app_state, control=control,
-        restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment,
+        restart=restart, stop_scheduler=stop_scheduler, start_scheduler=start_scheduler, attachment=attachment, file_stem=file_stem,
         scheduler_task=scheduler_task, repo={"poll": None}, test=test, boot=boot)
     for module in (web_chats, web_chats_tree, web_cats, web_material, web_files, web_diff, web_auto, web_backup, web_evals,
                     web_wiki, web_wiki_tree, web_wiki_organize, web_wiki_ai, web_wiki_guide, web_wiki_limits, aijobs, web_show, web_media, web_data, web_repo, web_github, web_share, web_saved,

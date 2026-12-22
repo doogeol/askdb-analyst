@@ -25,7 +25,7 @@ VERSIONS = {
     "json": 1,
     "parquet": 1,
     "sqlite": 1,
-    "xlsx": 2,      # xlsx.py
+    "xlsx": 3,      # streaming worksheets, including merged cells
     "office": 2,    # .docx .pptx (extract.office_text, imgtools.office_pictures)
     "pdf": 2,       # extract.py, specstore.py / specparse*.py, imgtools.pdf_bitmaps
     "hwp": 2,       # .hwp .hwpx

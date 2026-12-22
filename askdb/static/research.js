@@ -26,9 +26,12 @@ const MIN_ROWS = 4, MAX_ROWS = 18;  // 4–12 planned, and up to 3 added by each
 // One set of cards and one switch for one question view. input: the composer's text box; after: the element the
 // cards' box is placed after; paint: repaint the conversation view. Returns { toggle, on, paint, start, decorate }.
 export function displayText(entry) {
-  const marks = entry.report_layout?.items;
-  if (!marks?.length || entry.original_text != null) return entry.text;
+  const marks = entry.report_layout?.items || [];
+  if ((!marks.length && !entry.writing_headings) || entry.edited_at) return entry.text;
   const lines = entry.text.split(/\r\n?|\n/);
+  for (const [row, label] of Object.entries(entry.writing_headings || {})) {
+    if (lines[row] != null) lines[row] = "## " + label;
+  }
   for (const mark of marks) {
     const line = lines[mark.line];
     if (line == null) continue;
@@ -744,7 +747,7 @@ function decorate(cid, entry, section) {
   if (md) {
     const finish = () => {
       if (rid) citations(md, rid);
-      const marks = entry.original_text == null ? entry.report_layout?.items || [] : [];
+      const marks = entry.edited_at ? [] : entry.report_layout?.items || [];
       const heads = [...md.querySelectorAll(":scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")];
       const captions = [...md.querySelectorAll(":scope > p")].filter((p) => /^(표|그림) \d+( · |$)/.test(p.textContent));
       let head = 0, caption = 0;

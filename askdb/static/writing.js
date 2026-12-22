@@ -78,7 +78,7 @@ export async function open(app, { chat, path, manage = false }, node) {
     !manage && chat && option("chat", "이 대화 기본값"), path && option("page", "이 노트 기본값"),
     path?.includes("/") && option("folder", "이 폴더 기본값"), option("project", "프로젝트 기본값"));
   if (chat && !pending.has(key) && !manage) scope.value = "chat";
-  const preview = h("p", { class: "help", "aria-live": "polite" });
+  const preview = h("section", { class: "writing-outline", "aria-label": "양식 구성", "aria-live": "polite" });
   const controls = Object.fromEntries(Object.entries(data.options).map(([k, values]) =>
     [k, h("select", { name: k }, values.map((v) => option(v, k === "export" ? "." + v : v)))]));
   const name = h("input", { type: "text", maxlength: "60", name: "name" });
@@ -96,7 +96,19 @@ export async function open(app, { chat, path, manage = false }, node) {
     name.value = item.name;
     sections.value = item.sections.join("\n");
     numbered.checked = item.numbered;
-    preview.textContent = item.sections.length ? item.sections.join(" → ") + " · " + item.visual + " · ." + item.export : "기본 자유 형식";
+    const plan = data.plans?.[item.layout || item.id] || {};
+    const steps = item.sections.map((title, index) => {
+      const section = Object.hasOwn(plan, title) ? plan[title] : null;
+      return h("li", { "data-part": section?.role || "detail" },
+        h("strong", null, item.numbered ? (index + 1) + ". " + title : title),
+        section?.tip && h("span", null, section.tip));
+    });
+    preview.dataset.writing = item.layout || item.id;
+    preview.replaceChildren(
+      h("div", { class: "writing-outline-head" }, h("strong", null, item.name), h("span", null, "." + item.export)),
+      h("p", { class: "help" }, item.hint || (steps.length ? item.visual + " 중심 · 직접 정한 순서로 작성합니다."
+        : "절 순서나 분량을 고정하지 않고 질문에 맞게 답합니다.")),
+      h("ol", null, steps));
   };
   choose.addEventListener("change", () => {
     show(selected());
@@ -139,9 +151,11 @@ export async function open(app, { chat, path, manage = false }, node) {
     if (node) caption(node, value);
     refresh(app);
   };
-  const dialog = openDialog({ title: manage ? "양식 관리" : "문서 양식", body: h("div", { class: "stack" },
-    field("양식", choose), preview, field("적용 위치", scope),
-    h("div", { class: "row" }, tones.map((k) => field(labels[k], controls[k]))), editor),
+  const dialog = openDialog({ title: manage ? "양식 관리" : "문서 양식", wide: true, cls: "writing-dialog",
+    body: h("div", { class: "writing-config" },
+      h("div", { class: "writing-fields" }, field("양식", choose), field("적용 위치", scope),
+        h("div", { class: "writing-tone" }, tones.map((k) => field(labels[k], controls[k])))),
+      preview, editor),
     footer: [btn("기본값 복원", () => set(null).catch((error) => dialog.setError(error))), btn("취소", () => dialog.close()), ok],
     onSubmit: () => busy(ok, async () => { try { await set(model()); } catch (error) { dialog.setError(error); } }) });
 }
@@ -152,12 +166,40 @@ export function card(app) {
     btn("양식 관리", () => open(app, { manage: true }).catch(app.fail), { attrs: { "data-key": "writing-manage" } }));
 }
 
-export function label(entry, url) {
+export function label(entry, url, powerpoint) {
   const model = entry.writing_style;
   if (!model) return null;
   const fmt = model.export;
-  const href = fmt === "pptx" ? url + "/deck.pptx" : url + "/document?format=" + fmt;
+  const download = fmt === "pptx" ? powerpoint : () => downloadFrom(url + "/document?format=" + fmt, "답변." + fmt);
   return h("div", { class: "row writing-used" }, h("strong", null, model.name),
-    entry.style_notice && h("span", { class: "help" }, entry.style_notice),
-    btn("." + fmt + " 내려받기", () => downloadFrom(href, "답변." + fmt), { kind: "small quiet", glyph: "down" }));
+    entry.text && btn("." + fmt + " 내려받기", download, { kind: "small quiet", glyph: "down" }),
+    entry.style_notice && !entry.edited_at && h("span", { class: "help" }, entry.style_notice));
+}
+
+// Keep the Markdown renderer's direct children and source line numbers. The research outline,
+// evidence pins, native table tools and text selections all address those same nodes.
+export function decorate(md, entry) {
+  const model = entry.writing_style;
+  if (!md || !model || model.id === "general") return;
+  md.dataset.writing = model.layout || model.id;
+  if (model.density === "간결") md.classList.add("writing-compact");
+  const finish = () => {
+    const names = Object.entries(entry.writing_parts || {});
+    let role = "";
+    for (const block of md.children) {
+      if (block.tagName === "H1") role = "";
+      if (block.tagName === "H2") {
+        const text = block.textContent.trim().replace(/^\d+[.)]\s+/, "");
+        const section = names.find(([label]) => text === label ||
+          (text.startsWith(label) && /^\s*[·:：—–-]/.test(text.slice(label.length))));
+        role = section?.[1] || "detail";
+      }
+      if (role) block.dataset.part = role;
+    }
+  };
+  if (!md.hasAttribute("aria-busy")) { finish(); return; }
+  const observer = new MutationObserver(() => {
+    if (!md.hasAttribute("aria-busy")) { observer.disconnect(); finish(); }
+  });
+  observer.observe(md, { attributes: true, attributeFilter: ["aria-busy"] });
 }

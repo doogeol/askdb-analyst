@@ -24,7 +24,7 @@ import { openRequests, requestFromFile } from "./wikirequests.js";
 import { openReadText } from "./wikireadtext.js";
 import { createEditor, lineEnd, offsetOfLine } from "./wikiedit.js";
 import { createBlocks } from "./wikiblocks.js";
-import { createImages } from "./wikiimage.js";
+import { createImages, originalPicture } from "./wikiimage.js";
 import { createComfort } from "./wikimenu.js";
 import { view as diffView } from "./diff.js";
 import { createFind } from "./wikifind.js";
@@ -1663,7 +1663,24 @@ function paintPage() {
         proposed !== null && page.proposed && h("section", { class: "wk-proposed", "aria-label": "새 초안" },
           h("h3", null, "새 초안"), pageText(proposed, found.title, found.sources || [], true)))),
     footRead(shown, actions));
-  linkTables(col.querySelector(".wk-read-body"), page.path);
+  const reader = col.querySelector(".wk-read-body");
+  linkTables(reader, page.path);
+  for (const img of reader.querySelectorAll("img.wk-img")) {
+    if (img.closest("a, .md-link, .wk-link, button")) continue;
+    img.classList.add("wk-view-original");
+    img.tabIndex = 0;
+    img.setAttribute("role", "button");
+    img.title = "원본 보기";
+    img.setAttribute("aria-label", [img.alt, img.title].filter(Boolean).join(" · "));
+    img.addEventListener("click", () => originalPicture(img));
+    img.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        originalPicture(img);
+      }
+    });
+  }
   finding?.focus({ preventScroll: true });
   if (edit) { edit.nodes.review = review; paintEdit(edit); paintNotes(edit); }
   layout();

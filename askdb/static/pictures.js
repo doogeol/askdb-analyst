@@ -1,7 +1,8 @@
 // What goes into the question box besides typed words (docs/design-chat-images.md): pictures, which are drawn
 // again on a canvas before anything else (metadata is gone) and shown in a tray until they are sent, and tables
 // copied from a spreadsheet or a web page, which go in as text. Also how both look in the conversation.
-import { h, icon, fill, btn, openDialog } from "./ui.js";
+import { mergedGrid } from "./wikimd.js";
+import { h, icon, fill, btn, openDialog, toast, num } from "./ui.js";
 import { find, parseGrid, toMarkdown, isSheet } from "./wikitable.js";
 
 export const MAX_PICTURES = 20, MAX_BYTES = 3_000_000, MAX_SIDE = 2000;
@@ -107,10 +108,13 @@ export function pasted(data) {
   if (!data) return {};
   const text = data.getData("text/plain") || "";
   const files = [...(data.files || [])];
-  if (files.length && !isSheet(text, data.getData("text/html"))) return { files };
+  const html = data.getData("text/html");
+  const rows = mergedGrid(html, text, { allowSimple: true });
+  if (rows) return { table: toMarkdown(rows), rows };
+  if (files.length && !isSheet(text, html)) return { files };
   const grid = parseGrid(text);
-  // An empty first column is indented code, not cells: it stays as it was typed.
-  if (grid && grid.some((row) => row[0].trim())) return { table: toMarkdown(grid) };
+  // Without table metadata, leave tab-indented code alone.
+  if (grid && grid.some((row) => row[0].trim())) return { table: toMarkdown(grid), rows: grid };
   return files.length ? { text } : {};
 }
 
@@ -118,13 +122,55 @@ export function pasted(data) {
 // may be.
 export function insert(box, text, table) {
   const value = box.value, start = box.selectionStart ?? value.length, end = box.selectionEnd ?? start;
-  const before = table && start > 0 && value[start - 1] !== "\n" ? "\n" : "";
-  const made = `${before}${text}${table && end < value.length && value[end] !== "\n" ? "\n" : ""}`;
+  // Adjacent tables need a blank line or the second header becomes a data row.
+  const left = value.slice(0, start), right = value.slice(end);
+  const before = !table || !left || left.endsWith("\n\n") ? "" : left.endsWith("|\n") ? "\n"
+    : left.endsWith("|") ? "\n\n" : left.endsWith("\n") ? "" : "\n";
+  const after = !table || right.startsWith("\n\n") ? "" : right.startsWith("\n|") ? "\n"
+    : right.startsWith("|") ? "\n\n" : right.startsWith("\n") ? "" : "\n";
+  const made = before + text + after;
   const limit = Number(box.getAttribute("maxlength")) || Infinity;
   if (value.length - (end - start) + made.length > limit) return false;
   box.setRangeText(made, start, end, "end");
   box.dispatchEvent(new Event("input"));
   return true;
+}
+
+// setRangeText does not enter the native undo stack. Only restore an unchanged paste in its own draft.
+const lastPaste = new WeakMap();
+export function undoPaste(e, draft) {
+  if (e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
+  const box = e.currentTarget, last = lastPaste.get(box);
+  if (!last || last.draft !== draft || last.undone !== e.shiftKey
+      || box.value !== (last.undone ? last.before : last.after)) return;
+  e.preventDefault();
+  last.undone = !last.undone;
+  box.value = last.undone ? last.before : last.after;
+  box.setSelectionRange(...(last.undone ? last.selection : last.caret));
+  box.dispatchEvent(new Event("input"));
+}
+
+export function insertTable(box, found, draft) {
+  const before = box.value, selection = [box.selectionStart, box.selectionEnd];
+  if (!insert(box, found.table, true)) {
+    toast("표를 넣으면 질문 길이 제한(" + num(box.maxLength) + "자)을 넘습니다. 필요한 부분만 복사하세요.");
+    return;
+  }
+  const caret = [box.selectionStart, box.selectionEnd];
+  const last = { draft, before, after: box.value, selection, caret, undone: false };
+  lastPaste.set(box, last);
+  box.focus();
+  const count = num(found.rows.length) + "행 × " + num(found.rows[0].length) + "열";
+  toast("표를 붙였습니다 · " + count, { action: { label: "표 미리보기", onclick: () => {
+    if (document.querySelector("dialog[open]") || !box.isConnected || !box.getClientRects().length
+        || lastPaste.get(box) !== last || !box.value.includes(found.table)) {
+      toast("입력 내용이 바뀌었습니다. 질문 칸에서 표를 확인하세요.");
+      return;
+    }
+    box.focus();
+    const dialog = openDialog({ title: "붙여넣은 표 · " + count, wide: true,
+      body: tableViews(split(found.table).tables), footer: btn("닫기", () => dialog.close()) });
+  } } });
 }
 
 // --- the tray of the composer ---------------------------------------------------------------------

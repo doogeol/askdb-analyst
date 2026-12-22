@@ -24,9 +24,10 @@ needs_browser = pytest.mark.usefixtures("drivable_browser")
 def site(tmp_path_factory):
     folder = tmp_path_factory.mktemp("lqsite")
     (folder / "static").symlink_to(STATIC, target_is_directory=True)
-    (folder / "corpus").mkdir()
-    for name in ("tables", "boxes", "mixed"):
-        shutil.copy(HERE / f"layoutqa_{name}.md", folder / "corpus" / f"{name}.md")
+    # The corpus must load with the module graph. A fetch after page load races the headless
+    # browser's virtual clock, which can dump a blank page even before rendering starts.
+    corpus = {name: (HERE / f"layoutqa_{name}.md").read_text("utf-8") for name in ("tables", "boxes", "mixed")}
+    (folder / "corpus.js").write_text("export default " + json.dumps(corpus) + ";", encoding="utf-8")
     for name in ("layoutqa_harness.html", "layoutqa_harness.js"):
         shutil.copy(HERE / name, folder / name)
     class Quiet(http.server.SimpleHTTPRequestHandler):

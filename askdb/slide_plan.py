@@ -171,11 +171,17 @@ def plan(deck: dict, project_id: str, opts: dict, pictures=None, shots: dict | N
     out = []
     total = len(models)
     for number, model in enumerate(models, 1):
+        if model.get("headline"):
+            model = {**model, "title": model["headline"]}
         layout = LAYOUT_OF.get(model.get("kind"), "content")
+        statement = (model.get("focus") and model.get("kind") == "content" and len(model["blocks"]) == 1
+                     and model["blocks"][0]["type"] == "para" and len(model["blocks"][0]["text"]) <= 84)
+        if statement:
+            layout = "section"
         slide = {"layout": layout, "title": slides.strip_marks(md.plain(model.get("title") or "")), "number": number,
                  "elements": [], "notes": model.get("notes", "") if opts.get("notes", True) else "",
                  "footer": None if layout == "title" else {"left": foot, "number": f"{number} / {total}"}}
-        builder = BUILDERS.get(model.get("kind"), _content)
+        builder = _statement if statement else BUILDERS.get(model.get("kind"), _content)
         try:
             builder(slide, model, ctx)
         except Exception as exc:   # a slide that cannot be laid out says so; the deck still opens
@@ -263,6 +269,41 @@ def _section(slide: dict, model: dict, ctx: dict):
         x, y, w, h = T.placeholder("section", "body", 1)
         slide["elements"].append(text_el(x, y, w, h, [para(runs(model["subtitle"], T.SIZE["body"], p["muted"], ctx))],
                                          "subtitle", placeholder=("body", 1)))
+
+
+def _statement(slide: dict, model: dict, ctx: dict):
+    """A short claim and its qualification share the middle of the page, with a native title and body."""
+    p = ctx["p"]
+    x, y, w, h = T.placeholder("section", "title")
+    if model.get("comparison"):
+        before, after = model["comparison"]
+
+        def change(size):
+            return [para(runs(before, size, p["muted"], ctx, bold=True)
+                         + runs(" → ", size, p["muted"], ctx)
+                         + runs(after, size, p["link"], ctx, bold=True))]
+
+        title, _ = fit_paras(change, w - .2, h, (54, 49, 44, 39, 34))
+    else:
+        title = _title_paras(model["title"], ctx, w - .2, (32, 30, 28))
+    slide["elements"].append(text_el(x, y, w, h, title, "title", role="title", anchor="middle",
+                                     placeholder=("title", 0)))
+    slide["elements"].append({**shape_el("rect", x, y - .2, T.RULE_W, T.RULE_H, "bg:rule",
+                                          fill=p["accent"]), "layout": True})
+    if model.get("topic") and len(model["topic"]) <= 32:
+        topic = [para(runs(model["topic"], 16, p["link"], ctx, bold=True))]
+        slide["elements"].append(text_el(x, y - .8, w, .45, topic, "topic", anchor="middle"))
+    if model.get("action"):
+        for (label, value), left, width in zip(model["action"].items(), (0, 2.65, 6.3), (2.4, 3.4, w - 6.3)):
+            tag = [para(runs(label, 14, p["link"], ctx, bold=True))]
+            values, _ = fit_paras(lambda s: [para(runs(value, s, p["ink"], ctx, bold=True))],
+                                  width - .08, 1.55, (21, 19, 18, 16))
+            slide["elements"].append(text_el(x + left, y + h + .25, width, .4, tag, f"label:{label}"))
+            slide["elements"].append(text_el(x + left, y + h + .7, width, 1.65, values, f"action:{label}"))
+        return
+    body = model["blocks"][0]["text"]
+    paragraphs, _ = fit_paras(lambda size: [para(runs(body, size, p["muted"], ctx))], w - .2, 1.9, (23, 21, 19, 18))
+    slide["elements"].append(text_el(x, y + h + .08, w, 2.15, paragraphs, "body", placeholder=("body", 1)))
 
 
 def _quote(slide: dict, model: dict, ctx: dict):
@@ -397,6 +438,16 @@ def _content(slide: dict, model: dict, ctx: dict):
     summary = model.get("kind") == "summary"
     sizes = (20, 18) if summary else (T.SIZE["body"], 17, T.SIZE["body_min"])
     x, y0, w, room = T.MARGIN, T.BODY_Y, T.CONTENT_W, T.BODY_H
+    if model.get("focus") and len(blocks) == 1 and blocks[0]["type"] in ("bullets", "para"):
+        # Spacing is part of the measurement, never inserted after the text has been fitted.
+        for size in (24, 22, 20, 18, 17):
+            body = _text_paras(blocks[0], size, ctx)
+            for point in body[:-1]:
+                point["space_after"] = size * .86
+            if paras_height(body, w - .28) < room - .48:
+                slide["elements"].append(text_el(x, y0 + .08, w, room - .38, body, "body",
+                                                 anchor="middle", placeholder=("body", 1)))
+                return
     if layout == "appendix":
         sizes = (T.SIZE["small"] + 2, T.SIZE["small"])
     for size in sizes:
@@ -520,12 +571,20 @@ def _table_width(columns, rows) -> float:
     return min(T.CONTENT_W, max(natural * 1.3, T.CONTENT_W * .55))
 
 
-def _table_els(x, y, w, room, block: dict, ctx: dict) -> tuple[list[dict], float]:
+def _table_els(x, y, w, room, block: dict, ctx: dict, *, feature=False) -> tuple[list[dict], float]:
     p = ctx["p"]
     columns, rows = block["columns"], block["rows"]
     numeric = block.get("numeric") or slides._numeric_columns(columns, rows)
     width = min(w, _table_width(columns, rows))
     size, cols, heights, lines, fits = table_fit(columns, rows, numeric, width, room)
+    if feature and 0 < len(rows) <= 5 and 1 < len(columns) <= 5:
+        for candidate in (20, 18, 16):
+            grid, sizes, wrapped = table_measure(columns, rows, numeric, w, candidate)
+            minimum = min(.84, (room - .4) / len(sizes))
+            sizes = [max(h, minimum) for h in sizes]
+            if sum(sizes) <= room - .2 and max(map(max, (map(len, r) for r in wrapped))) <= 2:
+                size, cols, heights, lines = candidate, grid, sizes, wrapped
+                break
     cells = []
     for r, row_lines in enumerate(lines):
         row = []
@@ -552,7 +611,10 @@ def _table(slide: dict, model: dict, ctx: dict):
     x, y, w, h = T.placeholder("table", "tbl")
     lead = _lead(slide, model, ctx)
     y, h = y + lead, h - lead
-    els, used = _table_els(x, y, w, h, block, ctx)
+    els, used = _table_els(x, y, w, h, block, ctx, feature=True)
+    if els[0]["size"] > T.SIZE["table"]:
+        y += max(0, h - used) * .35
+        els[0]["y"] = y
     els[0]["placeholder"] = ["tbl", 13]
     slide["elements"] += els
     words = " · ".join(t for t in (block.get("summary"), block.get("note")) if t)

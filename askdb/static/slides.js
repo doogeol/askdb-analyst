@@ -114,7 +114,7 @@ export function exportDeck(app, file, fallback = "askdb.pptx") {
   };
   const template = radios("deck-template", "템플릿", [["light", "밝은 테마"], ["dark", "어두운 테마"]], saved.template);
   const density = radios("deck-density", "슬라이드 수", [["brief", "간단"], ["normal", "보통"], ["detailed", "자세히"]],
-    saved.density, "간단은 요약과 그림 위주, 자세히는 설명과 부록 모두 넣습니다.");
+    saved.density, "자동 구성은 한 장에 핵심을 최대 세 가지로 추립니다. 간단은 두 가지와 그림 위주로, 자세히는 본문과 부록까지 펼칩니다. 긴 설명은 발표자 노트에서 확인하세요.");
   const rowsId = `deck-rows-${seq}`;
   const rows = h("input", { type: "number", class: "input deck-rows", id: rowsId, min: "6", max: "20", step: "1",
     inputmode: "numeric", value: String(saved.rows), "aria-describedby": `${rowsId}-help` });
@@ -198,8 +198,19 @@ function slideNode(app, slide, number, total, pictures) {
   } else {
     body = blocks.map((block) => blockNode(app, block, pictures));
   }
-  return h("div", { class: "slide" },
-    h("p", { class: "slide-title" }, inline(app, slide.title)),
+  const statement = slide.focus && blocks.length === 1 && blocks[0].type === "para" && blocks[0].text.length <= 84;
+  const smallTable = blocks.length === 1 && blocks[0].type === "table" && blocks[0].rows.length <= 5 &&
+    blocks[0].columns.length <= 5 && [blocks[0].columns, ...blocks[0].rows].every((r) => r.every((v) => String(v).length <= 12));
+  const cls = statement ? " statement" : slide.focus ? " focused" : smallTable ? " exhibit" : "";
+  const pair = statement && slide.comparison;
+  const title = pair ? [pair[0], " → ", h("strong", null, pair[1])] : inline(app, slide.headline || slide.title);
+  if (statement && slide.action) {
+    body = h("dl", { class: "slide-action" }, Object.entries(slide.action).map(([label, value]) =>
+      h("div", null, h("dt", null, label), h("dd", null, value))));
+  }
+  return h("div", { class: "slide" + cls },
+    statement && slide.topic && slide.topic.length <= 32 && h("p", { class: "slide-topic" }, slide.topic),
+    h("p", { class: pair ? "slide-title change" : "slide-title" }, h("span", null, title)),
     h("div", { class: "slide-rule" }),
     h("div", { class: `slide-body${halves ? " halves" : ""}${bullets > 6 ? " dense" : ""}${kind}` },
       slide.lead && h("p", { class: "slide-lead" }, inline(app, slide.lead)),

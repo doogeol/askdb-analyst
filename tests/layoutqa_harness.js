@@ -1,5 +1,6 @@
 // The page the browser test loads (tests/test_layoutqa_browser.py): a markdown corpus drawn the way ask.js draws it, the
 // layout gate run on it, and what a reader would see measured. The result is JSON in <pre id="qa">.
+import corpus from "/corpus.js";
 import { h, codeBlock } from "/static/ui.js";
 import { renderText } from "/static/markdown.js";
 import { diagramNode } from "/static/wikidiagram.js";
@@ -28,7 +29,7 @@ const out = document.getElementById("out");
 document.body.style.margin = "8px";
 out.style.width = `${params.get("w") || 720}px`;
 if (params.get("dark")) document.documentElement.setAttribute("data-theme", "dark");
-const src = await (await fetch(`/corpus/${params.get("c")}.md`)).text();
+const src = corpus[params.get("c")];
 out.append(...renderText(src, ctx));
 checkIn(out, { now: true });   // the page's own idle check has queued the same work; this one does not wait for it
 for (const figure of out.querySelectorAll("figure.bx")) figure.settle();
@@ -45,6 +46,9 @@ for (const wrap of out.querySelectorAll(".tablewrap")) {
     if (cell.scrollWidth > cell.clientWidth + 1) res.push(["cell_overflow", cell.textContent.slice(0, 20)]);
     for (const code of cell.querySelectorAll("code")) {
       const pieces = code.getClientRects().length;
+      if (code.querySelector("wbr") && [...code.childNodes].some(n => n.nodeType === 3 && n.length < 12)) {
+        res.push(["code_short_fragment", code.textContent.slice(0, 20)]);
+      }
       if (pieces > 1 && code.textContent.length / pieces < 12) res.push(["code_piece_short", code.textContent.slice(0, 20)]);
     }
   }

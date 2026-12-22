@@ -32,7 +32,7 @@ import math
 import re
 import unicodedata
 
-from . import chart as chart_spec_layer, cite, diagram_svg, keywords, layout_qa, md, visual_plan, slide_measure, slide_theme
+from . import chart as chart_spec_layer, cite, diagram_svg, keywords, layout_qa, md, visual_plan, slide_measure, slide_theme, slide_focus
 
 MAX_SLIDES = 60
 MAX_BULLETS = 7
@@ -1112,47 +1112,6 @@ def _capped(slides: list[dict]) -> list[dict]:
 
 # ---- summary, notes, appendix ---------------------------------------------------------------------------------
 
-def _sentences(text: str) -> list[str]:
-    plain = " ".join(md.plain(strip_marks(text)).split())
-    out = []
-    for piece in re.split(r"(?<=[.!?。])\s+", plain):
-        piece = piece.strip()
-        if len(piece) >= 6:
-            out.append(piece)
-    return out
-
-
-def summary_items(sections: list[tuple[str, list[dict]]]) -> list[dict]:
-    """3-5 bullets for 한눈에 보기: the first section's points (its list items, else its sentences), then each
-    heading's first sentence, every bullet one line-ish (90 characters)."""
-    items: list[str] = []
-    first = sections[0][1] if sections else []
-    for block in first:
-        if block["type"] == "bullets":
-            items += [md.plain(strip_marks(i["text"])) for i in block["items"] if i.get("level", 0) == 0]
-        elif block["type"] == "para":
-            items += _sentences(block["text"])
-        if len(items) >= 5:
-            break
-    for title, blocks in sections[1:]:
-        if len(items) >= 5:
-            break
-        for block in blocks:
-            if block["type"] in ("para", "bullets"):
-                text = block["text"] if block["type"] == "para" else block["items"][0]["text"]
-                said = _sentences(text)
-                if said:
-                    items.append(f"{md.plain(strip_marks(title))}: {said[0]}")
-                break
-    seen, out = set(), []
-    for text in items:
-        text = _cut(text, 90)
-        if text not in seen:
-            seen.add(text)
-            out.append({"text": text, "level": 0})
-    return out[:5] if len(out) >= 2 else []
-
-
 def _source_rows(entry: dict) -> list[list[str]]:
     rows = []
     for item in (entry.get("evidence") or [])[:60]:
@@ -1253,80 +1212,138 @@ def _appendix(entry: dict, code: list[dict], opts: dict, with_sql: bool = True) 
 
 # ---- builders -------------------------------------------------------------------------------------------------
 
-def _sections(text: str, known: dict) -> list[tuple[str, list[dict]]]:
-    sections: list[tuple[str, list[dict]]] = [("요약", [])]
-    for block in md.blocks(cite.strip(text)):   # no [n] on a slide
-        if block["type"] == "heading" and block["level"] <= 2 and block["text"]:
-            sections.append((strip_marks(md.plain(block["text"])), []))
-        elif block["type"] != "rule":
-            sections[-1][1].extend(_convert(block, 400, False, known))
-    return [(t, b) for t, b in sections if b]
-
-
-def _brief(blocks: list[dict]) -> list[dict]:
-    """간단: a section keeps its drawings and its first points (at most five bullets), no notes or code."""
-    out, said = [], 0
-    for block in blocks:
-        if block["type"] in ("para", "bullets"):
-            if said >= 5:
-                continue
-            items = ([{"text": s, "level": 0} for s in _sentences(block["text"])[:2]] if block["type"] == "para"
-                     else [i for i in block["items"] if i.get("level", 0) == 0])
-            items = items[:5 - said]
-            if items:
-                out.append({"type": "bullets", "items": [{"text": _cut(i["text"], 160), "level": 0} for i in items]})
-                said += len(items)
-        elif block["type"] in ("note", "code"):
-            continue
+def _prose_blocks(found):
+    """Budget whole statements before the fitter calculates page heights. Keep compact formatting."""
+    for block in found:
+        if block["type"] == "para":
+            for text in slide_focus.paginate(block["text"], 400):
+                yield {**block, "text": text}
+        elif block["type"] == "bullets":
+            yield {**block, "items": [{**item, "text": text} for item in block["items"]
+                                      for text in slide_focus.paginate(item["text"], 260)]}
         else:
-            out.append(block)
-    return out
+            yield block
+
+
+def _sections(text: str, known: dict, *, paged=False):
+    """Read prose before budgeting it. A short standalone H1 is the cover, not a lost empty section."""
+    sections: list[tuple[str, list[dict]]] = [("요약", [])]
+    cover = ""
+    blocks = md.blocks(cite.strip(text))
+    primary = min((b["level"] for b in blocks if b["type"] == "heading" and b["level"] > 1), default=2)
+    for index, block in enumerate(blocks):
+        if block["type"] == "heading" and block["level"] <= primary and block["text"]:
+            title = " ".join(strip_marks(md.plain(block["text"])).split())
+            if not index and block["level"] == 1 and len(title) <= 80:
+                cover = title
+            else:
+                sections.append((title, []))
+        elif block["type"] == "rule":
+            if paged and sections[-1][1]:
+                sections.append(("요약", []))
+        else:
+            sections[-1][1].extend(_convert(block, MAX_NOTES, False, known))
+    return cover, [(t, b) for t, b in sections if b]
+
+
+def _focused(title, found, budget, opts, code, seen, *, intro=False):
+    """Fit the selected claims independently of the native exhibits (which have their own notes)."""
+    # Instructions must stay in order. A list of raw identifiers is data, not prose.
+    if len(found) == 1 and found[0]["type"] == "bullets":
+        items = found[0]["items"]
+        if all(i["text"].isdigit() for i in items):
+            return _fit(title, found, budget, opts, code)
+        if found[0].get("ordered") or any(i["text"].startswith(("☐ ", "☑ ")) for i in items):
+            pages = []
+            step = 2 if opts["density"] == "brief" else 3
+            for i in range(0, min(len(items), step * (MAX_SLIDES + 1)), step):
+                part = list(_prose_blocks([{**found[0], "items": items[i:i + step]}]))
+                pages += _fit(title + (MORE if i else ""), part, budget, opts, code)
+            return pages
+    heading, content, notes, lead, summary = slide_focus.compose(
+        title, found, seen, brief=opts["density"] == "brief", intro=intro)
+    if not content:
+        return []
+    made = []
+    if content[0]["type"] in ("bullets", "para"):
+        prose = content.pop(0)
+        made = _fit(heading, list(_prose_blocks([prose])), budget, opts, code)
+        for slide in made:
+            slide["focus"] = True
+            if heading != title and not summary:
+                slide["topic"] = slide_focus.topic(title)
+            if summary:
+                slide["kind"] = "summary"
+    if content:
+        visuals = _fit(title if made else heading, content, budget, opts, code)
+        if visuals and not made and visuals[0]["kind"] == "chart" and heading != title:
+            # The native chart has its own caption. Keep the finding as the slide title.
+            visuals[0]["title"] = heading
+        if visuals and lead:
+            visuals[0]["lead"] = lead
+        made += visuals
+    for slide in made:
+        slide_focus.emphasize(slide)
+    if made and notes and opts["notes"]:
+        own = made[0].get("notes", "")
+        made[0]["notes"] = "\n\n".join(n for n in (_cut(notes, MAX_NOTES - 2000), own) if n)
+    return made
 
 
 def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql: bool = True) -> dict:
-    """The automatic deck of any answer: cover, 한눈에 보기, the text by heading with each drawing on its own
-    slide, the question's pictures, chart, table, related pictures, assumptions, appendix (sources, SQL, code)."""
+    """A compact presentation of an answer, with full pagination available under 자세히."""
     opts = options(opts)
-    question = _cut(" ".join(strip_marks(str(entry.get("question") or "")).split()), 120)
+    text = str(entry.get("text") or "")
+    style = entry.get("writing_style") or {}
+    if style and not entry.get("edited_at"):
+        from . import report_layout
+        text, _ = report_layout.restore_headings(text, style)
+    paged = style.get("id") == "slides" or style.get("export") == "pptx"
+    if "```slides" in text or "~~~slides" in text:
+        blocks = md.blocks(text)
+        authored = [b for b in blocks if b.get("lang") == "slides" and b["text"].strip()]
+        surrounding = [b for b in blocks if b.get("lang") != "slides"]
+        preface = (all(b["type"] in ("paragraph", "heading", "rule") for b in surrounding)
+                   and sum(len(b.get("text", "")) for b in surrounding) <= 260)
+        if len(authored) == 1 and (paged or preface):
+            deck = from_block(cite.strip(authored[0]["text"]), entry, opts, with_sql)
+            return {**deck, "project": str(project_id), "source": "auto"}
     date = str(entry.get("at") or "")[:10]
     budget, known, code = _Budget(), _known(entry), []
-    sections = _sections(str(entry.get("text") or ""), known)
+    detailed, brief = opts["density"] == "detailed", opts["density"] == "brief"
+    cover, sections = _sections(text, known, paged=paged)
+    question = " ".join(strip_marks(str(entry.get("question") or "")).split())
+    if not cover and len(question) > 48 and sections and sections[0][0] != "요약" and len(sections[0][0]) <= 48:
+        cover = sections[0][0]
+    question = cover or _cut(question, 120)
     slides: list[dict] = []
-    full_text = md.plain(strip_marks(cite.strip(str(entry.get("text") or ""))))
     if opts["cover"]:
         slides.append({"title": question or "askdb 답변", "kind": "title",
                        "subtitle": " · ".join(p for p in (f"답변 {date}" if date else "", str(project_id)) if p),
                        "blocks": [], "notes": _sources_note(entry, with_sql)})
-    summary = summary_items(sections)
-    if summary:
-        slides.append({"title": SUMMARY_TITLE, "kind": "summary", "blocks": [{"type": "bullets", "items": summary}],
-                       "notes": "답변 전체:\n" + _cut(full_text, MAX_NOTES - 100)})
     sent, read = _entry_pictures(entry)
-    if sent:
-        slides += _fit("질문과 함께 보낸 사진", sent, budget, opts, code)
-    detailed, brief = opts["density"] == "detailed", opts["density"] == "brief"
+    front = len(slides)
+    seen = set()
     for index, (title, found) in enumerate(sections):
-        said = sum(len(_sentences(b["text"])) if b["type"] == "para" else len(b["items"]) for b in found
-                   if b["type"] in ("para", "bullets"))
-        if index == 0 and summary and all(b["type"] in ("para", "bullets") for b in found) and said <= len(summary) \
-                and not detailed:
-            continue   # the opening words are the summary already
-        if brief:
-            found = _brief(found)
-        if not found:
-            continue
-        made = _fit(title, found, budget, opts, code)
-        section_text = _cut("\n".join(md.plain(strip_marks(b.get("text", ""))) if b["type"] != "bullets" else
-                                      "\n".join("• " + md.plain(strip_marks(i["text"])) for i in b["items"])
-                                      for b in found if b["type"] in TEXT_KINDS | {"quote"}), MAX_NOTES - 2000)
-        for slide in made:
-            if slide["kind"] in ("content", "two_column") and section_text:
-                slide["notes"] = "\n\n".join(x for x in (section_text, slide.get("notes")) if x)
-        if detailed and len(made) >= 2:
-            slides.append({"title": title, "kind": "section", "subtitle": f"{len(made)}장", "blocks": []})
-        slides += made
+        if not detailed:
+            slides += _focused(title, found, budget, opts, code, seen, intro=index == 0 and title == "요약")
+        else:
+            made = _fit(title, list(_prose_blocks(found)), budget, opts, code)
+            section_text = _cut("\n".join(md.plain(strip_marks(b.get("text", ""))) if b["type"] != "bullets" else
+                                          "\n".join("• " + md.plain(strip_marks(i["text"])) for i in b["items"])
+                                          for b in found if b["type"] in TEXT_KINDS | {"quote"}), MAX_NOTES - 2000)
+            for slide in made:
+                if slide["kind"] in ("content", "two_column") and section_text:
+                    slide["notes"] = "\n\n".join(x for x in (section_text, slide.get("notes")) if x)
+            if len(made) >= 2:
+                slides.append({"title": title, "kind": "section", "subtitle": f"{len(made)}장", "blocks": []})
+            slides += made
         if len(slides) > MAX_SLIDES:
             break
+    if sent:
+        if front < len(slides) and slides[front]["kind"] == "summary":
+            front += 1
+        slides[front:front] = _fit("질문과 함께 보낸 사진", sent, budget, opts, code)
     if entry.get("chart"):
         slides += _fit("차트", [{"type": "chart", "spec": entry["chart"]}], budget, opts, code)
     for caption, found in visual_plan.slide_blocks(entry):   # the figures the app drew for this answer
@@ -1394,6 +1411,8 @@ def _take_title(items: list[tuple]) -> tuple[str, bool]:
         return "", False
     if block["type"] == "paragraph":
         first, _, rest = block["text"].partition("\n")
+        if len(first) > 60:
+            return "요약", False
         if rest:
             items[0] = ("md", {**block, "text": rest})
         else:
@@ -1428,16 +1447,19 @@ def from_block(text: str, entry: dict, opts: dict | None = None, with_sql: bool 
     slides: list[dict] = []
     budget, known, code = _Budget(), _known(entry), []
     date = str(entry.get("at") or "")[:10]
-    for index, part in enumerate(_parts(text)):
+    seen = set()
+    parts = _parts(text)
+    for index, part in enumerate(parts):
         items = []
         for kind, body in part:
             items += [("md", b) for b in md.blocks(body) if b["type"] != "rule"] if kind == "md" else [(kind, None)]
         if not items:
             continue
+        title_page = index == 0 and len(parts) > 1 and items[0][0] == "md" and items[0][1].get("level") == 1
         title, headed = _take_title(items)
         title = strip_marks(title)
-        if index == 0 and headed and len(items) <= 1 and all(
-                k == "md" and b["type"] == "paragraph" for k, b in items):
+        if title_page and headed and len(items) <= 1 and all(
+                k == "md" and b["type"] == "paragraph" and len(b["text"]) <= 100 for k, b in items):
             if opts["cover"]:
                 slide = {"title": _cut(title, 120), "kind": "title", "blocks": []}
                 if items:
@@ -1446,12 +1468,18 @@ def from_block(text: str, entry: dict, opts: dict | None = None, with_sql: bool 
             continue
         found = []
         for kind, block in items:
-            found += _convert(block, 600, False, known) if kind == "md" else _entry_visual(kind, entry)
+            found += _convert(block, MAX_NOTES, False, known) if kind == "md" else _entry_visual(kind, entry)
         if not title:
             first = found[0] if found else {}
             title = {"chart": "차트", "table": "표", "code": "코드", "image": "사진", "kpi": "핵심 지표",
                      "diagram_source": "다이어그램"}.get(first.get("type"), "")
-        slides += _fit(title, found, budget, opts, code) or [{"title": _cut(title, 60), "kind": "content", "blocks": []}]
+        # Respect the author's explicit slide order, short lines and nesting. Edit dense prose only.
+        brief = opts["density"] == "brief"
+        if opts["density"] != "detailed" and slide_focus.dense(found, brief):
+            slides += _focused(title, found, budget, opts, code, seen)
+        else:
+            body = list(_prose_blocks(found))
+            slides += _fit(title, body, budget, opts, code) or [{"title": _cut(title, 60), "kind": "content", "blocks": []}]
         if len(slides) > MAX_SLIDES:
             break
     question = _cut(strip_marks(str(entry.get("question") or "")), 120)
