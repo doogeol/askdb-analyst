@@ -157,6 +157,26 @@ def _cell(value) -> str:
     return strip_marks(str(value))
 
 
+def _shows_result(sections, result: dict) -> bool:
+    """Keep an answer's table in context. Suppress only an exact, complete duplicate.
+
+    Compare the entire source table before pagination, not a prefix, rounded numbers or
+    shortened cells from the slide. Different row order, units and identifiers matter.
+    """
+    columns, rows = result.get("columns"), result.get("rows")
+    if not columns or not rows or result.get("truncated") or len(columns) * len(rows) > MAX_CELLS:
+        return False
+    for _, blocks in sections:
+        for block in blocks:
+            if block["type"] != "table" or block["columns"] != columns or len(block["rows"]) != len(rows):
+                continue
+            if all(len(line) == len(values) == len(columns)
+                   and all(value is not None and cell == str(value) for cell, value in zip(line, values))
+                   for line, values in zip(block["rows"], rows)):
+                return True
+    return False
+
+
 def _numeric_columns(columns: list, rows: list) -> list[bool]:
     flags = []
     for i in range(len(columns)):
@@ -1349,7 +1369,7 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
     if opts["cover"]:
         slides.append({"title": question or "askdb 답변", "kind": "title",
                        "subtitle": " · ".join(p for p in (f"답변 {date}" if date else "", str(project_id)) if p),
-                       "blocks": [], "notes": _sources_note(entry, with_sql)})
+                       "blocks": [], "notes": _sources_note(entry, with_sql and opts["code"])})
     sent, read = _entry_pictures(entry)
     front = len(slides)
     seen = set()
@@ -1381,7 +1401,7 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
         else:
             slides += _fit(caption, [found], budget, opts, code)
     result = entry.get("result") or {}
-    if result.get("columns"):
+    if result.get("columns") and not _shows_result(sections, result):
         note = "행이 많아 일부만 조회한 결과입니다." if result.get("truncated") else ""
         slides += _fit("조회 결과", [{"type": "table", "columns": result["columns"], "rows": result.get("rows") or [],
                                    "note": note}], budget, opts, code)
@@ -1515,7 +1535,8 @@ def from_block(text: str, entry: dict, opts: dict | None = None, with_sql: bool 
     if not slides:
         slides = [{"title": question, "kind": "title", "blocks": []}]
     if entry and slides[0]["kind"] == "title":
-        slides[0]["notes"] = _cut("\n\n".join(n for n in (_sources_note(entry, with_sql), slides[0].get("notes")) if n), MAX_NOTES)
+        sources = _sources_note(entry, with_sql and opts["code"])
+        slides[0]["notes"] = _cut("\n\n".join(n for n in (sources, slides[0].get("notes")) if n), MAX_NOTES)
     slides += _appendix(entry, code, opts, with_sql) if entry.get("evidence") or code else []
     _finish_notes(slides, entry, date, opts)
     return {"title": md.plain(slides[0]["title"] or question), "source": "block", "date": date,

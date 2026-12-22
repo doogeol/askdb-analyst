@@ -1542,7 +1542,8 @@ function context(cid, entry, pins = NO_PINS) {
         { kind: "svg", n: index }, ".preview-bar")
       : null,
     deck: (code, index) => deckViewer({
-      app, code, source: `${entryUrl}/deck?block=${index}`, file: `${entryUrl}/deck.pptx?block=${index}`,
+      app, code, source: app.sqlFree(`${entryUrl}/deck?block=${index}`),
+      file: app.sqlFree(`${entryUrl}/deck.pptx?block=${index}`),
     }),
     // The n of a Markdown table is its place among the tables of this text, counted here (the server counts the same way).
     table: (align, headCells, rows) => {

@@ -106,3 +106,22 @@ def test_shown_even_when_the_model_gives_no_answer(project):
     [shows] = ctx.answer_hooks
     ask = SimpleNamespace(question="main 이랑 feature/x 브랜치 diff 보여줘", attachments=[])
     assert shows.without_answer and shows(project, None, ask, None)["shows"][0]["items"][0]["kind"] == "diff"
+
+
+def test_an_existing_short_commit_can_be_all_letters(project, monkeypatch):
+    # A real prefix may have no decimal digits. Resolve it against the repository
+    # before treating it as a commit, just as for a mixed prefix.
+    resolve = gitview.resolve_rev
+
+    def with_fixture(root, rev, known=None):
+        if rev == "abcdeffa":
+            raise diffs.DiffError(404, "없는 커밋", "not_in_clone")
+        if rev == "abcdefab":
+            return resolve(root, "feature/x~1", known)
+        return resolve(root, rev, known)
+
+    monkeypatch.setattr(gitview, "resolve_rev", with_fixture)
+    [item] = views(project, "abcdefab 커밋 diff")
+    assert item["kind"] == "diff"
+    assert "+    return 2" in item["patches"][0]["text"]
+    assert not any(x["kind"] == "diff" for x in views(project, "abcdeffa 커밋 diff"))

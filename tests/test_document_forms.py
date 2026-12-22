@@ -201,3 +201,24 @@ def test_saved_query_fills_the_correct_section_without_a_false_table_warning():
     assert "표 확인 필요" in styles.check(style, text)
     assert not styles.check(style, text, result)
     assert "표 확인 필요" in styles.check(style, text.replace("현황", "메모"), result)
+
+
+def test_word_keeps_short_korean_headers_readable_beside_long_descriptions():
+    rows = [["담당부서", "기한", *(f"절차{n}" for n in range(5))], ["---"]*7,
+            ["운영지원", "내일", *["처리 이력과 최종 승인 결과를 별도로 확인합니다."]*5]]
+    text = "## 결과\n\n" + "\n".join("| " + " | ".join(row) + " |" for row in rows)
+    table, = document(output("data", "docx", text)).iter(W+"tbl")
+    widths = [int(c.get(W+"w")) for c in table.iter(W+"gridCol")]
+    assert min(widths) >= 960
+    assert sum(widths) == int(next(table.iter(W+"tblW")).get(W+"w"))
+    for row in table.iter(W+"tr"):
+        assert [int(c.get(W+"w")) for c in row.iter(W+"tcW")] == widths
+
+
+def test_word_last_pair_from_a_wide_table_keeps_its_original_column_headers():
+    rows = [["부서", *(f"지표{n}" for n in range(1, 8))], ["---"]*8,
+            ["운영", *["4건"]*7], ["지원", *["3건"]*7]]
+    text = "## 핵심 지표\n\n" + "\n".join("| " + " | ".join(row) + " |" for row in rows)
+    _, last = document(output("executive", "docx", text)).iter(W+"tbl")
+    assert [["".join(c.itertext()) for c in r.iter(W+"tc")] for r in last.iter(W+"tr")] == [
+        ["부서", "지표7"], ["운영", "4건"], ["지원", "3건"]]

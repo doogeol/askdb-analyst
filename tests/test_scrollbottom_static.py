@@ -276,7 +276,7 @@ def test_ask_lands_follows_and_offers_the_pill():
 
 def test_research_no_longer_scrolls_the_window():
     research = static_files()["research.js"]
-    start = research[research.index("async function start()"):]
+    start = research[research.index("async function start("):]
     start = start[:start.index("\n}\n")]
     assert "scrollIntoView" not in start
     css = static_files()["research.css"]

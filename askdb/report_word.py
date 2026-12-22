@@ -219,7 +219,7 @@ class Document:
             self.body.append(self.paragraph(line.expandtabs(4), style="Code", size=18, after=0,
                                             spacing=270, prop=shade("EFF2F5")))
 
-    def table(self, data, role):
+    def table(self, data, role, *, split=False):
         # A wide table cannot fit on portrait A4 without shrinking its values below reading size.
         # Keep the original row key and column alignment on each group.
         if len(data["head"]) > 7:
@@ -229,12 +229,13 @@ class Document:
                 if start > 1:
                     self.body.append(self.paragraph("표 계속", style="Caption", size=18, color=MUTED, keep=True))
                 self.table({"head": group(data["head"]), "align": group(data["align"]),
-                            "rows": [group(row) for row in data["rows"]]}, role)
+                            "rows": [group(row) for row in data["rows"]]}, role, split=True)
             return
         header = data["head"]
         rows = data["rows"]
         fmt = self.fmt
-        metric = (role == "metrics" and len(header) == 2 and 1 <= len(rows) <= 5 and
+        # A two-column continuation is still part of its original table.
+        metric = (not split and role == "metrics" and len(header) == 2 and 1 <= len(rows) <= 5 and
                   all(v and len(v) <= 22 for row in rows for v in row))
         if metric:
             self.body.append(self.paragraph(" / ".join(header), style="Caption", size=18, color=MUTED, keep=True, after=35))
@@ -249,6 +250,14 @@ class Document:
 
         weights = [1] * count if metric else [max(8, min(36, max(units(v) for v in column))) for column in zip(header, *rows[:100])]
         widths = [int(self.width * w / sum(weights)) for w in weights]
+        # Leave room for four Korean characters at 10 pt plus both cell margins.
+        # Only redistribute widths when a neighbouring long column crowds out a label.
+        floor = min(1040, self.width // count)
+        if min(widths) < floor:
+            spare = self.width - floor * count
+            excess = [max(0, w - floor) for w in widths]
+            weight = sum(excess) or 1
+            widths = [floor + spare * w // weight for w in excess]
         widths[-1] += self.width - sum(widths)
         together = len(rows) <= 4 and all(len(v) <= 46 for row in rows for v in row)
         pad = 60 if fmt.compact or together else 85
