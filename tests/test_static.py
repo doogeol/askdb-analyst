@@ -722,7 +722,8 @@ def test_advanced_off_draws_no_sql():
     for name, text in read.items():
         if name.endswith(".css"):
             assert "data-advanced" not in text, name
-    for address in ("markdown${query}", "deck?block=auto", "deck.pptx?block=auto"):
+    for address in ("markdown${query}", "deck?block=auto", "deck.pptx?block=auto",
+                    "deck?block=${index}", "deck.pptx?block=${index}"):
         assert re.search(r"sqlFree\(`[^`]*" + re.escape(address) + "`", ask), address
     assert app.count("sqlFree(`") == 2  # the two exports of a conversation
 

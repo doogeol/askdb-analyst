@@ -187,8 +187,11 @@ const SECTION_ICON = {
 // Describe controls with static labels so a search can also find settings that have not been loaded yet.
 const TERMS = {
   diagnostics: "속도 진단 응답 시간 성능 기록", wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
-  live: "브라우저 진단 웹사이트", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인", answers: "기본 모드 자동 재시도 세션 유지",
-  screen: "메인 메뉴 위치 밀도 테마 밝게 어둡게 다크 모드 본문 너비 글줄 구문 색 키워드 맨 아래로",
+  live: "브라우저 진단 웹사이트", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인",
+  answers: "기본 모드 자동 재시도 세션 유지 근거 번호 표시 후속 질문 제안 같은 질문 다시 보기",
+  screen: "메인 메뉴 위치 화면 모드 밀도 테마 밝게 어둡게 다크 모드 본문 너비 글줄 구문 색 코드 문법 색 " +
+    "중요 키워드 색 강조 표 셀에도 자동 표시 창 전환 시 맨 아래로 고급 기능 표시 SQL 답변 평가 " +
+    "이름 색 구분 아이콘 크기/굵기 화면 배치 기본값으로 오픈 소스 라이선스",
   storage: "계정 폴더 옮기기", share: "비밀번호 공유 링크 접속 포트", backup: "내보내기 가져오기 복원",
 };
 export function destinations() {
@@ -1998,7 +2001,7 @@ function buildScreen() {
         "코드, SQL, 파일 미리보기에 문법 색을 입힙니다. 끄면 모두 한 가지 색으로 보이며, 복사되는 글자는 같습니다.")),
     h("div", { class: "set-row set-advanced" }, advancedSwitch,
       h("p", { class: "help", id: "advanced-help" },
-        "SQL 화면, 답의 SQL 문, 답변 평가를 보여 줍니다. 화면에서 숨길 뿐이며 접근을 막지는 않습니다.")),
+        "SQL 화면과 답변 평가를 보여 줍니다. 끄면 답과 내보낸 파일에 조회 SQL을 자동으로 덧붙이지 않습니다. 자료 접근 권한은 바뀌지 않습니다.")),
     limits, versionLine, h("div", { class: "row" }, notices, btn("화면 배치 기본값으로", () => {
       app.chooseTheme("auto");
       app.chooseDensity("standard");

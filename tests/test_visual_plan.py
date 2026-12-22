@@ -4,6 +4,7 @@ hostile labels, the fence fallback, exports and pins. The lead's corpus (tests/a
 from __future__ import annotations
 
 import copy
+import gc
 import importlib
 import json
 import random
@@ -985,9 +986,13 @@ PIECES = ["1. ", "2) ", "- ", "  - ", "① ", "첫째, ", "Step 3: ", "→ ", " 
 
 
 def test_noise_never_raises_and_every_figure_is_drawable():
+    # Collect fixtures left by earlier tests before timing the planner. A full GC
+    # in one of these small calls can otherwise measure the entire preceding suite.
+    # Keep GC enabled, the production wall clock and the strict per-case limit.
+    gc.collect()
     rng = random.Random(7)
-    slow = 0
-    for _ in range(300):
+    slow = []
+    for case in range(300):
         text = "".join(rng.choice(PIECES) for _ in range(rng.randrange(0, 60)))
         result = None
         if rng.random() < .5:
@@ -998,8 +1003,9 @@ def test_noise_never_raises_and_every_figure_is_drawable():
         for level in ("less", "auto", "always"):
             plan = make(text, result, level, rng.choice(["", "차트로 그려 줘", "흐름도"]))
             check_plan(plan)
-            slow += plan["ms"] > 250
-    assert slow == 0
+            if plan["ms"] > 250:
+                slow.append((case, level, plan["ms"]))
+    assert not slow, slow
 
 
 def test_an_english_answer_gets_english_captions_and_korean_decisions():

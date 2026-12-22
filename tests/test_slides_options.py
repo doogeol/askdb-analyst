@@ -38,6 +38,24 @@ def test_options_take_good_values_and_clamp_rows():
     assert [off[key] for key in ("code", "notes", "cover", "marks")] == [False] * 4
 
 
+@pytest.mark.parametrize("block", ["auto", "0"])
+@pytest.mark.parametrize("include_code", [True, False])
+def test_code_switch_controls_automatic_sql_in_notes_and_appendix(block, include_code):
+    body = "# 안내\n시범\n\n---\n\n## 결과\n본문에 직접 적은 SELECT 72는 유지합니다."
+    entry = {"question": "문의 분석", "text": body if block == "auto" else f"```slides\n{body}\n```",
+             "sql": "SELECT 711 AS marker_711", "evidence": [{"kind": "sql", "n": 1}]}
+    opts = {"code": include_code, "notes": True}
+    deck = slides.deck(entry, "p", block, options=opts)
+    assert ("marker_711" in deck["slides"][0]["notes"]) is include_code
+    assert any(s["title"] == "부록: 근거 SQL" for s in deck["slides"]) is include_code
+    result = Presentation(io.BytesIO(slides.to_pptx(deck, "p", options=opts)))
+    text = [shape.text for slide in result.slides for shape in slide.shapes if shape.has_text_frame]
+    notes = [s.notes_slide.notes_text_frame.text for s in result.slides]
+    assert "문의 분석" in notes[0] and "SELECT 72" in " ".join(text)
+    assert ("marker_711" in " ".join(text)) is include_code
+    assert ("marker_711" in " ".join(notes)) is include_code
+
+
 # --- the routes --------------------------------------------------------------------------------
 
 def _pending(error):
