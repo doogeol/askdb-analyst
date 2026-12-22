@@ -65,6 +65,8 @@ START_DEFAULT = 30.0 if osdep.WINDOWS else START_TIME
 START_MIN, START_MAX = 5, 120
 CHOICES = ("edge", "chrome")  # 설정 › 실시간 웹 › 사용할 브라우저 (`render_browser`); None: Edge first
 RECENT = 300.0  # seconds a failed start is not tried again for the next pages (a crawl would wait for each)
+# A rate-limited "지금 읽어 보기" is a fresh test even after a previous crawl could not launch a browser.
+MANUAL_CHECK = contextvars.ContextVar("askdb_manual_browser_check", default=False)
 DIAGNOSE_HINT = "설정 › 실시간 웹 › 브라우저 진단"
 ORIGIN = "http://127.0.0.1"  # sent only by the variant that allows it with --remote-allow-origins
 DUMP_GRACE = 2.0  # seconds a `--dump-dom` browser has to close its output once the whole DOM came
@@ -1105,6 +1107,13 @@ class SocketChannel(Channel):
         # file, a hosts entry for localhost) is in the way. No Origin header unless a variant needs it: Chromium
         # refuses a WebSocket only when one is sent that --remote-allow-origins does not list.
         self.sock = socket.create_connection(("127.0.0.1", port), max(deadline - time.monotonic(), 0.5))
+        try:
+            self._handshake(path, port, origin)
+        except BaseException:
+            self.close()
+            raise
+
+    def _handshake(self, path: str, port: int, origin: str | None) -> None:
         key = base64.b64encode(secrets.token_bytes(16)).decode()
         extra = f"Origin: {origin}\r\n" if origin else ""
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
@@ -1120,7 +1129,6 @@ class SocketChannel(Channel):
             with contextlib.suppress(OSError):  # the reason Chromium gives is in the body that follows
                 self.sock.settimeout(0.5)
                 head += self.sock.recv(2048)
-            self.sock.close()
             raise Gone("handshake", _status(head))
         self.rest = head.split(b"\r\n\r\n", 1)[1]
         self.sock.settimeout(None)
@@ -1470,13 +1478,25 @@ def _session_channel(run: Run, deadline: float, attempt: "Attempt | None" = None
         if run.proc.poll() is not None:
             raise Gone("exited")
         with contextlib.suppress(OSError, ValueError, IndexError):
-            lines = file.read_text("ascii").split("\n")
-            if lines[0].strip().isdigit() and lines[1].startswith("/devtools/"):
-                if attempt is not None:
-                    attempt.port_after = time.monotonic() - run.started
-                return SocketChannel(int(lines[0]), lines[1].strip(), deadline, origin)
+            lines = file.read_text("ascii").splitlines()
+            port = int(lines[0])
+            if 0 < port <= 65535 and lines[1].startswith("/devtools/"):
+                break
         time.sleep(0.05)
-    raise Gone("no port")
+    else:
+        raise Gone("no port")
+    if attempt is not None:
+        attempt.port_after = time.monotonic() - run.started
+    # A port file may precede the listener by a moment. Do not swallow a denied connection
+    # as if the file had never appeared, or spend the whole page budget on a silent handshake.
+    retry_until = min(until, time.monotonic() + 0.5)
+    while True:
+        try:
+            return SocketChannel(port, lines[1].strip(), until, origin)
+        except ConnectionRefusedError:
+            if time.monotonic() >= retry_until:
+                raise
+            time.sleep(0.05)
 
 
 def _transport() -> str:
@@ -1766,7 +1786,7 @@ def _try(browser: Browser, the_plan: Plan, transport: str, variant: str, deadlin
 
 
 _GOOD: dict[str, str] = {}  # browser path -> the variant that started last
-_RECENT: dict[tuple, tuple[float, str]] = {}  # (browser path, start wait) -> (when, message) of a failed start
+_RECENT: dict[tuple, _StartFailure] = {}  # short-lived launch failures, per executable and transport
 
 
 def _start(browser: Browser, the_plan: Plan, transport: str, until: float, attempts: list, hard=()):
@@ -1873,6 +1893,66 @@ def _store(changes: dict) -> None:
         osdep.replace(temp, path)
 
 
+class _StartupError(RenderError):
+    """The detailed failure belongs in diagnostics. The source check and evidence have only 200 characters."""
+
+    def __init__(self, failures: list[_StartFailure], cached: bool):
+        detail = " ".join(f.message for f in failures)
+        if cached:
+            detail += f" (방금 같은 이유로 실패해 {RECENT / 60:g}분 동안은 다시 시작하지 않습니다)"
+        super().__init__(detail)
+        headline = " · ".join(f.summary for f in failures)
+        self.brief = f"{headline[:142]} · {DIAGNOSE_HINT}"
+
+
+def _restricted(found: dict) -> bool:
+    hard, maybe = blocking(found)
+    return bool(hard or maybe or (PRESENCE | {"ProxyMode"}).intersection(found))
+
+
+@dataclass
+class _StartFailure:
+    at: float
+    message: str
+    summary: str
+    can_switch: bool
+
+    @classmethod
+    def capture(cls, browser: Browser, failure: _Fallback):
+        attempts, found = failure.attempts, failure.found
+        hard, maybe = blocking(found)
+        reason = "시작 대기 시간 부족"
+        if hard or maybe:
+            reason = f"브라우저 정책 {(hard or maybe)[0]} 확인 필요"
+        elif attempts:
+            last = attempts[-1]
+            reason = {
+                "no port": f"{last.waited:.0f}초 안에 DevTools 연결 주소를 받지 못했습니다",
+                "refused": f"이 PC 안의 연결이 거부됐습니다({last.error})",
+                "start": "브라우저를 시작하지 못했습니다. 실행 권한을 확인하세요",
+                "profile": "임시 폴더의 쓰기 권한과 남은 공간을 확인하세요",
+                "exited": f"시작 중 종료(종료 코드 {last.code})",
+                "handshake": "브라우저가 제어 연결을 거절했습니다",
+                "timeout": "제어 연결에서 응답을 기다리다 시간이 지났습니다",
+                "closed": "제어 연결이 끊겼습니다",
+            }.get(last.kind, "브라우저가 올바르게 응답하지 않았습니다")
+        summary = f"{browser.label} · {reason}"
+        # Only an unavailable browser, never a policy, security software, or a failed page request.
+        switch = bool(attempts) and not _restricted(found) and all(
+            a.kind in ("exited", "no port", "closed", "timeout", "protocol") and ((a.code or 0) & 0xFFFFFFFF) not in STOPPED
+            for a in attempts)
+        return cls(time.monotonic(), explain(browser, attempts, found), summary, switch)
+
+
+def _alternate(browser: Browser) -> Browser | None:
+    """Only the automatic setting allows another installed, unrestricted browser, using the same protocol."""
+    if (not browser.choice or os.environ.get(ENV, "").strip() or _settings().get("render_browser") in CHOICES
+            or _restricted(policies(browser))):
+        return None
+    return next((other for other in installed() if other.choice and other.choice != browser.choice
+                 and other.path != browser.path and not _restricted(policies(other))), None)
+
+
 def render(url: str, network: str, hosts=(), wait_ms: int = WAIT_DEFAULT, *, fragment: str = "",
            browser: Browser | None = None, progress=None, seconds: float | None = None) -> Rendered:
     """Draw `url` (+ `fragment`, e.g. "#!/docs") in the PC's browser and return its DOM.
@@ -1880,10 +1960,12 @@ def render(url: str, network: str, hosts=(), wait_ms: int = WAIT_DEFAULT, *, fra
     start wait (twice, with one retry) to answer and the page PAGE_TIME after that; `seconds`: a shorter limit for
     the whole (what is left of a live question's time). The process tree is killed at the limit."""
     _sweep_once()
+    automatic = browser is None
     browser = browser or find()
     if browser is None:
         raise RenderError(NO_BROWSER)
-    window = 2 * start_seconds()
+    wait = start_seconds()
+    window = 2 * wait
     limit = window + page_time() if seconds is None else max(min(float(seconds), window + page_time()), 1.0)
     wait_ms = min(max(int(wait_ms), WAIT_MIN), WAIT_MAX, int(min(limit, page_time()) * 1000))
     deadline = time.monotonic() + limit
@@ -1892,33 +1974,45 @@ def render(url: str, network: str, hosts=(), wait_ms: int = WAIT_DEFAULT, *, fra
         fragment = ""
     target = url + fragment
     transport = _transport()
-    fail_key = (browser.path, start_seconds())
-    recent = _RECENT.get(fail_key)
-    if transport != "dump" and recent and time.monotonic() - recent[0] < RECENT:
-        # A crawl would otherwise wait the whole start for every page of the site.
-        raise RenderError(f"{recent[1]} (방금 같은 이유로 실패해 {RECENT / 60:g}분 동안은 다시 시작하지 않습니다)")
-    key = (browser.path, transport, tuple(flags(the_plan))) if transport != "dump" else None
-    got, warm = _GATE.take(limit, key)
-    if not got:
-        raise RenderError("다른 페이지를 그리는 중이라 기다리다 시간이 지났습니다")
-    keep: list[_Warm] = []
-    try:
-        if transport != "dump":
+    failures: list[_StartFailure] = []
+    # A fallback is a second launch, never a second navigation. Keep the same checked addresses,
+    # caller's deadline, request meter, consent, and browser pool limits.
+    while True:
+        fail_key = (browser.path, transport, wait)
+        failure = _RECENT.get(fail_key)
+        cached = failure is not None and not MANUAL_CHECK.get() and time.monotonic() - failure.at < RECENT
+        if not cached:
+            key = (browser.path, transport, tuple(flags(the_plan))) if transport != "dump" else None
+            got, warm = _GATE.take(max(0.0, deadline - time.monotonic()), key)
+            if not got:
+                raise RenderError("다른 페이지를 그리는 중이라 기다리다 시간이 지났습니다")
+            keep: list[_Warm] = []
             try:
-                return _cdp(browser, the_plan, target, wait_ms, deadline, transport, key, warm, keep)
+                if transport == "dump":  # only by explicit request, never an automatic fallback
+                    if the_plan.proxy:
+                        raise RenderError("프록시를 쓰는 사이트는 DevTools 연결로만 그립니다")
+                    return _dump(browser, the_plan, target, wait_ms, deadline)
+                result = _cdp(browser, the_plan, target, wait_ms, deadline, transport, key, warm, keep)
+                _RECENT.pop(fail_key, None)
+                return result
             except _Fallback as exc:
-                # Without the protocol nothing checks each request (methods included): reading only could not be
-                # kept. `--dump-dom` is used only when ASKDB_RENDER_TRANSPORT=dump asks for it.
-                message = explain(browser, exc.attempts, exc.found)
-                _RECENT[fail_key] = (time.monotonic(), message)
-                _store({"last_failure": {"at": dt.datetime.now().isoformat(timespec="seconds"),
-                                         "message": scrub(message)}})
-                raise RenderError(message) from None
-        if the_plan.proxy:
-            raise RenderError("프록시를 쓰는 사이트는 DevTools 연결로만 그립니다")
-        return _dump(browser, the_plan, target, wait_ms, deadline)
-    finally:
-        _GATE.give(keep[0] if keep else None)
+                failure = _StartFailure.capture(browser, exc)
+                # A question that ran out of time says nothing about the next one's browser.
+                if exc.attempts and time.monotonic() < deadline:
+                    _RECENT[fail_key] = failure
+            finally:
+                _GATE.give(keep[0] if keep else None)
+        failures.append(failure)
+        if automatic and failure.can_switch and time.monotonic() + 1 < deadline:
+            other = _alternate(browser)
+            if other is not None:
+                browser, automatic = other, False
+                continue
+        error = _StartupError(failures, cached)
+        if not cached:
+            _store({"last_failure": {"at": dt.datetime.now().isoformat(timespec="seconds"),
+                                     "message": scrub(str(error))}})
+        raise error
 
 
 class _Fallback(Exception):
@@ -2303,7 +2397,8 @@ def draw(source: dict, final: str, network: str, fragment: str = "",
     try:
         drawn = render(final, network, found["hosts"], found["wait"], fragment=fragment, seconds=seconds)
     except RenderError as exc:
-        raise website.Failed(f"브라우저로 읽지 못함: {exc}", transient=True) from None
+        message = exc.brief if isinstance(exc, _StartupError) else str(exc)
+        raise website.Failed(f"브라우저로 읽지 못함: {message}", transient=True) from None
     parts = urlsplit(drawn.url)
     if parts.scheme not in ("http", "https") or website._origin(drawn.url) != website._origin(final):
         raise website.Failed("브라우저로 읽지 못함: 페이지가 다른 주소로 이동했습니다", definite=True)

@@ -426,3 +426,165 @@ def test_live_check_closes_stderr_before_cleaning_a_failed_start(tmp_path, monke
     with pytest.raises(webrender.RenderError):
         webrender.Run(webrender.Browser("missing.exe", "Microsoft Edge"), [], "port")
     assert closed == [True] and not profile.exists()
+
+
+@pytest.fixture
+def edge_first(monkeypatch, tmp_path):
+    """An automatic Windows installation with two browsers, no personal browser settings."""
+    edge = webrender.Browser(str(tmp_path / "msedge.exe"), "Microsoft Edge", "159.0")
+    chrome = webrender.Browser(str(tmp_path / "chrome.exe"), "Google Chrome", "159.0")
+    monkeypatch.delenv(webrender.ENV, raising=False)
+    monkeypatch.setenv("ASKDB_RENDER_TRANSPORT", "port")
+    monkeypatch.setattr(webrender, "_settings", lambda: {})
+    monkeypatch.setattr(webrender, "_RECENT", {})
+    monkeypatch.setattr(webrender, "_GOOD", {})
+    monkeypatch.setattr(webrender, "_SWEPT", [True])
+    monkeypatch.setattr(webrender, "find", lambda fresh=False: edge)
+    monkeypatch.setattr(webrender, "installed", lambda: [edge, chrome])
+    monkeypatch.setattr(webrender, "policies", lambda browser: {})
+    monkeypatch.setattr(webrender, "_dump", lambda *a: pytest.fail("unchecked drawing"))
+    return edge, chrome
+
+
+def test_live_check_auto_recovers_from_an_edge_start_failure(spa, tmp_path, monkeypatch, edge_first):
+    """A page has not been visited yet. Keep its one deadline, request checks and isolated browser profile."""
+    edge, chrome = edge_first
+    calls = []
+
+    def start(browser, plan, url, wait, deadline, transport, key, *args):
+        calls.append((browser, plan, deadline, transport, key))
+        if browser == edge:
+            raise webrender._Fallback([webrender.Attempt("base", kind="no port", waited=30)], {})
+        return webrender.Rendered(page(f"<p>{BODY}</p>"), url, browser.label, requests=1)
+
+    monkeypatch.setattr(webrender, "_cdp", start)
+    project = register(tmp_path / "ws" / "shop", spa)
+    for _ in range(2):
+        assert "출장비는 하루" in live.Reader(project, ["앱"]).read(spa.url("/docs/"))["text"]
+    assert [c[0] for c in calls] == [edge, chrome, chrome]
+    assert calls[0][1] is calls[1][1] and calls[0][2] == calls[1][2]
+    assert all(t == "port" and k[0] == b.path for b, _, _, t, k in calls)
+
+
+@pytest.mark.parametrize("guard", ["chosen", "binary", "policy", "other-policy", "denied", "page"])
+def test_live_check_never_switches_against_settings_or_after_navigation(spa, tmp_path, monkeypatch, edge_first, guard):
+    edge, chrome = edge_first
+    if guard == "chosen":
+        monkeypatch.setattr(webrender, "_settings", lambda: {"render_browser": "edge"})
+    if guard == "binary":
+        monkeypatch.setenv(webrender.ENV, edge.path)
+    if guard == "other-policy":
+        monkeypatch.setattr(webrender, "policies", lambda b: {"HeadlessMode": "2"} if b == chrome else {})
+
+    def start(browser, *args):
+        assert browser == edge
+        if guard == "page":
+            raise webrender.RenderError("페이지 제한")
+        failed = webrender.Attempt("base", kind="exited", code=0xC0000022 if guard == "denied" else 7)
+        raise webrender._Fallback([failed], {"RemoteDebuggingAllowed": "0"} if guard == "policy" else {})
+
+    monkeypatch.setattr(webrender, "_cdp", start)
+    project = register(tmp_path / "ws" / "shop", spa)
+    with pytest.raises(live.Refused) as caught:
+        live.Reader(project, ["앱"]).read(spa.url("/docs/"))
+    error = caught.value.event["reason"]
+    if guard == "page":
+        assert "페이지 제한" in error
+    else:
+        assert "Microsoft Edge 159" in error and webrender.DIAGNOSE_HINT in error
+        assert ("RemoteDebuggingAllowed" if guard == "policy" else "종료 코드") in error
+
+
+def test_live_check_button_retries_after_a_previous_failure_and_keeps_the_diagnosis(spa, tmp_path, monkeypatch, edge_first):
+    from test_web import client, post
+
+    edge, chrome = edge_first
+    calls = []
+
+    def start(browser, plan, url, *args):
+        calls.append(browser)
+        if len(calls) > 2:
+            return webrender.Rendered(page(f"<p>{BODY}</p>"), url, browser.label)
+        raise webrender._Fallback([webrender.Attempt("base", kind="no port", waited=30),
+                                   webrender.Attempt("fresh", kind="no port", waited=30)], {})
+
+    monkeypatch.setattr(webrender, "_cdp", start)
+    project = register(tmp_path / "ws" / "shop", spa)
+    with client(project.root.parent) as c:
+        reply = post(c, "/api/projects/shop/sources/앱/live-check").json()
+        assert not reply["ok"]
+        message = reply["reason"]
+        assert len(message) <= 200 and "Microsoft Edge 159" in message and "Google Chrome 159" in message
+        assert "DevTools" in message and webrender.DIAGNOSE_HINT in message
+        assert post(c, "/api/projects/shop/sources/앱/live-check").status_code == 429
+    with client(project.root.parent) as c:
+        # Another manual test is not a page in the previous crawl.
+        result = post(c, "/api/projects/shop/sources/앱/live-check").json()
+        assert result["ok"] and result["chars"] > 0
+    assert calls == [edge, chrome, edge]
+
+
+def test_live_check_does_not_cache_an_exhausted_question_budget(monkeypatch, edge_first):
+    edge, _ = edge_first
+    monkeypatch.setattr(webrender, "plan", lambda *a: webrender.Plan(("http", "site.test", 80)))
+    monkeypatch.setattr(webrender, "_cdp", lambda *a: (_ for _ in ()).throw(webrender._Fallback([], {})))
+    with pytest.raises(webrender.RenderError):
+        webrender.render("http://site.test/", "private", browser=edge, seconds=1)
+    assert not webrender._RECENT
+
+
+def test_live_check_access_denied_is_not_mistaken_for_a_missing_port(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    (tmp_path / "DevToolsActivePort").write_text("12345\n/devtools/browser/test\n", encoding="ascii")
+    run = SimpleNamespace(profile=tmp_path, transport="port", started=time.monotonic(),
+                          proc=SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(webrender, "SocketChannel", lambda *a: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    with pytest.raises(PermissionError):
+        webrender._session_channel(run, time.monotonic() + 0.5, wait=0.5)
+
+
+def test_live_check_installed_chrome_reads_an_app_when_edge_cannot_start(spa, tmp_path, monkeypatch, request):
+    """Only the failed Edge launch is simulated. Exercise real Chrome, CDP over loopback and the live API."""
+    from test_web import client, post
+
+    browsers = webrender.installed()
+    chrome = next((b for b in browsers if b.choice == "chrome"), None)
+    if chrome is None:
+        pytest.skip("Google Chrome이 없는 PC")
+    edge = next((b for b in browsers if b.choice == "edge"),
+                webrender.Browser(str(tmp_path / "msedge.exe"), "Microsoft Edge", "159.0"))
+    if not webrender.osdep.WINDOWS:
+        request.getfixturevalue("drivable_browser")  # Some Linux hosts have no usable browser sandbox.
+    project = register(tmp_path / "ws" / "shop", spa)
+    monkeypatch.delenv(webrender.ENV, raising=False)
+    monkeypatch.setenv("ASKDB_RENDER_TRANSPORT", "port")
+    monkeypatch.setattr(webrender, "_settings", lambda: {})
+    monkeypatch.setattr(webrender, "_RECENT", {})
+    monkeypatch.setattr(webrender, "_GOOD", {})
+    if edge in browsers:
+        monkeypatch.setattr(webrender, "_FOUND", [])
+        assert webrender.find() == edge
+    else:
+        monkeypatch.setattr(webrender, "find", lambda fresh=False: edge)
+    original = webrender._try
+    launches = []
+
+    def launch(browser, plan, transport, variant, *args):
+        launches.append(browser)
+        if browser == edge:
+            return webrender.Attempt(variant, kind="no port"), None, None, None
+        assert browser == chrome and transport == "port"
+        return original(browser, plan, transport, variant, *args)
+
+    monkeypatch.setattr(webrender, "_try", launch)
+    webrender.close_idle()
+    try:
+        with client(project.root.parent) as c:
+            result = post(c, "/api/projects/shop/sources/앱/live-check")
+        assert result.status_code == 200 and result.json()["ok"], result.text
+        assert result.json()["chars"] > 0 and "/api/data" in spa.requests
+        assert launches[:2] == [edge, edge] and launches[2] == chrome
+    finally:
+        webrender.close_idle()

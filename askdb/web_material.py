@@ -350,10 +350,13 @@ def routes(ctx) -> list:
 
         def read() -> dict:
             from . import live  # written beside this file; the contract is design-live-web §4.1
+            token = webrender.MANUAL_CHECK.set(True)
             try:
                 found = live.Reader(project, [name]).read(entry["url"])
             except live.Refused as exc:
                 return {"ok": False, "reason": _line(exc.reason)}
+            finally:
+                webrender.MANUAL_CHECK.reset(token)
             return {"ok": True, "title": _line(str(found.get("title") or "")),
                     "chars": int(found.get("total") or 0)}
 
