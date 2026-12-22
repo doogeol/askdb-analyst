@@ -523,7 +523,11 @@ function paint() {
   const chat = current();
   if (chat) remember(chat);
   paintHead();
-  if (chat) paintEntries(chat);
+  if (chat) {
+    paintEntries(chat);
+    const pinned = peek(cid)?.answerGraph;
+    if (pinned && !graph) shown.get(pinned.id)?.restoreGraph?.(pinned);
+  }
   paintPending();
   deep.paint();  // research.js: the cards of this conversation and the switch
   paintEmpty();
@@ -2177,9 +2181,17 @@ function editAnswer(cid, entry, url) {
 
 // The graph is outside the scrollable thread. Keeping its DOM alive preserves the viewport,
 // active filters and focused node when moving between a long answer and its references.
-function showAnswerGraph(trigger, entry, answer, openSource) {
+function showAnswerGraph(trigger, entry, answer, openSource, restoring) {
   if (graph?.trigger === trigger) { graph.expand(); return; }
+  // The wiki's note chat also uses entryNode. Its answers never replace this pane's graph.
+  const attached = root.contains(trigger);
+  let marked = null;
+  if (!attached) { openGraph(app, { entry, open: follow }); return; }
   graph?.dispose();
+  // Store only a pointer in this tab's in-memory cache. On return, use the freshly rendered answer.
+  const tab = app.tabs.cache(shownCid);
+  const pin = restoring || { id: entry.id, folded: false };
+  tab.answerGraph = pin;
   const id = `answer-graph-${++serial}`;
   const close = btn(null, () => dispose(true), { kind: "quiet small iconbtn", glyph: "x",
     attrs: { "aria-label": "그래프 닫기", "data-tip": "그래프 닫기", "data-key": "graph-close" } });
@@ -2187,13 +2199,22 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
   const panel = h("aside", { class: "answer-graph", id, "aria-label": "답변 관계 그래프" });
   const back = btn("그래프로 돌아가기", expand, { kind: "small graph-return", glyph: "diagram",
     attrs: { "data-key": "graph-return", "aria-controls": id, hidden: true } });
+  // Leave at least 360 px for the conversation and 290 px for the graph.
+  let returning = !!restoring;
   const resize = () => {
-    const narrow = root.clientWidth < 880;
+    if (!root.clientWidth) return;
+    const narrow = root.clientWidth < 650;
+    // Returning to a tab should neither steal keyboard focus nor cover the answer on a small phone.
+    if (returning) {
+      panel.hidden = pin.folded || narrow;
+      back.hidden = !panel.hidden;
+      trigger.setAttribute("aria-expanded", String(!panel.hidden));
+      returning = false;
+    }
     root.classList.toggle("graph-narrow", narrow);
     thread.inert = narrow && !panel.hidden;
   };
   const observer = new ResizeObserver(resize);
-  let marked = null;
   function dispose(restore = false) {
     observer.disconnect();
     marked?.classList.remove("graph-target");
@@ -2204,9 +2225,11 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
     trigger.removeAttribute("aria-controls");
     trigger.setAttribute("aria-expanded", "false");
     graph = null;
+    if (restore && tab.answerGraph === pin) delete tab.answerGraph;
     if (restore && trigger.isConnected) trigger.focus({ preventScroll: true });
   }
   function fold() {
+    pin.folded = true;
     panel.hidden = true;
     back.hidden = false;
     thread.inert = false;
@@ -2214,6 +2237,7 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
     back.focus({ preventScroll: true });
   }
   function expand() {
+    pin.folded = false;
     panel.hidden = false;
     resize();
     back.hidden = true;
@@ -2221,9 +2245,11 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
     (panel.querySelector('.wg-stage [aria-pressed="true"]') || minimize).focus({ preventScroll: true });
   }
   function follow(node) {
-    if (graph?.trigger !== trigger) return;
-    tail.release();
-    if (root.classList.contains("graph-narrow")) fold();
+    if (attached) {
+      if (graph?.trigger !== trigger) return;
+      tail.release();
+      if (root.classList.contains("graph-narrow")) fold();
+    }
     marked?.classList.remove("graph-target");
     marked = null;
     if (node.source) { openSource(node); return; }
@@ -2232,7 +2258,7 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
       const exact = node.kind === "concept" && [...answer.querySelectorAll(".md strong")].find((el) => el.textContent === needle);
       marked = exact || [...answer.querySelectorAll(".md :is(p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote)")]
         .find((el) => el.textContent.includes(needle));
-      marked?.classList.add("graph-target");
+      if (attached) marked?.classList.add("graph-target");
     }
     (marked || answer).scrollIntoView({ block: marked ? "center" : "start" });
   }
@@ -2240,16 +2266,17 @@ function showAnswerGraph(trigger, entry, answer, openSource) {
   trigger.setAttribute("aria-controls", id);
   openGraph(app, { entry, open: follow, mount: ({ controls, note, save }) => {
     panel.append(h("div", { class: "graph-heading" }, icon("diagram"),
-      h("div", null, h("h2", null, "답변 관계 그래프"), note), minimize, close),
+      h("div", null, h("h2", null, "답변 관계 그래프"),
+        h("p", { class: "graph-question", title: entry.question }, entry.question), note), minimize, close),
       h("div", { class: "graph-content" }, ...controls),
       h("div", { class: "graph-actions" }, btn("답변으로", () => follow({ kind: "answer" }),
         { kind: "small quiet", attrs: { "data-key": "graph-answer" } }), save));
   } });
   root.classList.add("graph-host");
   root.append(panel, back);
-  resize();
   observer.observe(root);
-  expand();
+  if (restoring) resize();
+  else expand();
 }
 
 function entryNode(cid, entry, turn, before) {
@@ -2338,20 +2365,23 @@ function entryNode(cid, entry, turn, before) {
     how.parentElement.querySelector(`[aria-controls="${how.id}"]`)?.setAttribute("aria-expanded", "true");
   });
 
+  const openGraphSource = (node) => {
+    const ref = node.source;
+    if (ref?.source === "wiki" && ref.path) app.go("wiki", app.state.id, { rest: ref.path.split("/") });
+    else if (ref && app.FEATURES.panel && !["sql", "mail"].includes(ref.kind)) citeView.openSource(entry, ref, answer);
+    else if (ref && explain) {
+      how.dispatchEvent(new Event("basis-open"));
+      how.scrollIntoView({ block: "start" });
+    }
+  };
+  const graphButton = !entry.error && (entry.text || entry.sources?.length > 0 || entry.evidence?.length > 0) &&
+    btn(h("span", { class: "btn-lbl" }, "그래프 보기"), () => showAnswerGraph(graphButton, entry, answer, openGraphSource),
+      { kind: "quiet small", glyph: "diagram", attrs: { "data-key": `${entry.id}-graph`, "aria-expanded": "false", "aria-label": "그래프 보기", "data-tip": "그래프 보기" } });
   const elapsed = h("div", { class: "answer-elapsed", id: `elapsed-${++serial}`, hidden: true });
   const foot = h("footer", { class: "evidence" }, h("div", { class: "evidence-row" }, h("p", { class: "facts" }, turnFacts(entry, before, elapsed)),
     h("div", { class: "evidence-acts" },
       explain && panelButton("근거", "doc", how, buildHow, `${entry.id}-how`),
-      !entry.error && (entry.text || entry.sources?.length > 0 || entry.evidence?.length > 0) &&
-        btn(h("span", { class: "btn-lbl" }, "그래프 보기"), (event) => showAnswerGraph(event.currentTarget, entry, answer, (node) => {
-          const ref = node.source;
-          if (ref?.source === "wiki" && ref.path) app.go("wiki", app.state.id, { rest: ref.path.split("/") });
-          else if (ref && app.FEATURES.panel && !["sql", "mail"].includes(ref.kind)) citeView.openSource(entry, ref, answer);
-          else if (ref && explain) {
-            how.dispatchEvent(new Event("basis-open"));
-            how.scrollIntoView({ block: "start" });
-          }
-        }), { kind: "quiet small", glyph: "diagram", attrs: { "data-key": `${entry.id}-graph`, "aria-expanded": "false", "aria-label": "그래프 보기", "data-tip": "그래프 보기" } }),
+      graphButton,
       (entry.text || result) && panelButton("슬라이드로", "slides", deck, () => fill(deck, deckViewer({
         app, source: app.sqlFree(`${entryUrl}/deck?block=auto`), file: app.sqlFree(`${entryUrl}/deck.pptx?block=auto`),
       })), `${entry.id}-slides`),
@@ -2367,9 +2397,11 @@ function entryNode(cid, entry, turn, before) {
       !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))), elapsed);
-  return deep.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
+  const section = deep.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
       attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
+  if (graphButton) section.restoreGraph = (pin) => showAnswerGraph(graphButton, entry, answer, openGraphSource, pin);
+  return section;
 }
 
 // The Markdown of this turn, of the start through it, or of the whole conversation, to the clipboard.
