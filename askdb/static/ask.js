@@ -254,7 +254,7 @@ function init() {
   formatButton = formats.button(app, () => ({ chat: app.state.cid || "new" }), "writing-open");
   modeButton.after(formatButton);
   pickButton.after(wikiButton);
-  deep = research.create(app, { input, after: pendingBox, paint: () => { if (app.state.view === "ask") paint(); } });
+  deep = research.create(app, { input, after: pendingBox, choice: choiceOf, saveTabChoice, paint: () => { if (app.state.view === "ask") paint(); } });
   scopeButton.after(deep.toggle);  // research.js: switch and cards
   // Late content (a chart, a picture, a font, a turn laid out when it comes into view, a deep research card that grows)
   // and a box resized by the composer or a phone keyboard: a thread that was at its last line stays there.
@@ -741,9 +741,10 @@ async function chooseVisuals(cid, value) {
 // --- the model and the level of a question ------------------------------------------------------------
 
 // What the tab holds for a conversation not yet made, or one whose choice was not stored yet.
+const hasChoice = (tab) => tab && ("model" in tab || "effort" in tab || "connection" in tab);
 const chosenInTab = (cid) => {
   const tab = peek(cid);
-  return tab && ("model" in tab || "effort" in tab || "connection" in tab) ? tab : null;
+  return hasChoice(tab) ? tab : null;
 };
 
 const chosenModel = () => choiceOf().model || "";
@@ -754,6 +755,27 @@ function choiceOf() {
   const tab = chosenInTab(cid);
   const from = tab || (isReal(cid) ? node() : null);
   return { connection: from?.connection ?? null, model: from?.model ?? null, effort: from?.effort ?? null };
+}
+
+// Both ordinary questions and investigations persist a new tab's selection before sending.
+async function saveTabChoice(project, cid, tab) {
+  if (tab.noteScope) {  // 위키 범위, chosen before the conversation existed
+    const wiki = tab.noteScope;
+    await notescope.save(app, cid, wiki, project);
+    if (tab.noteScope === wiki) delete tab.noteScope;
+  }
+  if (tab.scope) {  // chosen before the conversation existed: stored before the question goes
+    const scope = tab.scope;
+    await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
+    if (tab.scope === scope) delete tab.scope;
+  }
+  const picked = hasChoice(tab) ? { connection: tab.connection, model: tab.model, effort: tab.effort } : null;
+
+  if (picked) {  // chosen before the conversation existed (or refused earlier): stored before the question goes
+    const change = Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined));
+    await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));
+    if (tab.model === picked.model && tab.effort === picked.effort && tab.connection === picked.connection) { delete tab.model; delete tab.effort; delete tab.connection; }
+  }
 }
 
 // A conversation not yet made keeps the choice in its tab; the question stores it first (see submit).
@@ -3598,9 +3620,9 @@ function dropTarget() {
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
 async function submit(given, once = null) {
-  if (given === undefined && !once && deep.on() && !plainNow()) {  // research.js: the switch is on
+  if (given === undefined && deep.on() && !plainNow()) {  // research.js: the switch is on
     if (input.value.trim()) stick();  // the card of the investigation is followed as an answer is
-    return deep.start();
+    return deep.start(once);
   }
   const own = given === undefined;
   const question = (own ? input.value : given).trim();
@@ -3645,16 +3667,6 @@ async function submit(given, once = null) {
         app.chatCreated(cid);
       }
     }
-    if (tab.noteScope) {  // 위키 범위, chosen before the conversation existed
-      const wiki = tab.noteScope;
-      await notescope.save(app, cid, wiki);
-      if (tab.noteScope === wiki) delete tab.noteScope;
-    }
-    if (tab.scope) {  // chosen before the conversation existed: stored before the question goes
-      const scope = tab.scope;
-      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { scope }));
-      if (tab.scope === scope) delete tab.scope;
-    }
     if (typeof tab.search === "boolean") {  // 필요하면 자료도 찾아보기, chosen before the conversation existed
       const search = tab.search;
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { search }));
@@ -3665,13 +3677,7 @@ async function submit(given, once = null) {
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { visuals: level }));
       if (tab.visuals === level) delete tab.visuals;
     }
-    const picked = chosenInTab(cid) === tab ? { connection: tab.connection, model: tab.model, effort: tab.effort } : null;
-
-    if (picked) {  // chosen before the conversation existed (or refused earlier): stored before the question goes
-      const change = Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined));
-      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", change));
-      if (tab.model === picked.model && tab.effort === picked.effort && tab.connection === picked.connection) { delete tab.model; delete tab.effort; delete tab.connection; }
-    }
+    await saveTabChoice(project, cid, tab);
     const consume = await formats.apply(app, project, from, cid, body);
     const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`, "POST", body));
     consume();

@@ -27,28 +27,69 @@ def limit(monkeypatch):
     monkeypatch.setattr(research, "global_limit", lambda: 20)
 
 
-def test_default_is_eight_and_the_old_default_migrates(monkeypatch):
-    assert research.load_settings()["concurrency"] == 8 and research.wanted_workers(research.load_settings()) == 8
-    research.settings_path().parent.mkdir(parents=True, exist_ok=True)
-    research.settings_path().write_text(json.dumps({"concurrency": 3, "max_calls": 150}), encoding="utf-8")
-    assert research.load_settings()["concurrency"] == 8  # 3 written by an old save, never chosen
-    research.settings_path().write_text(json.dumps({"concurrency": 3, "concurrency_set": True}), encoding="utf-8")
-    assert research.wanted_workers(research.load_settings()) == 3  # chosen: kept
-    research.save_settings({"concurrency": 20})  # up to the app's own most
-    assert research.concurrency() == 20
+@pytest.mark.parametrize("old", [3, 8])
+def test_unchosen_defaults_migrate_without_overriding_an_agent_preference(old):
+    assert research.concurrency() == research.settings_view()["max_concurrency"] == 16
+    path = research.settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"concurrency": old, "max_calls": 150}), encoding="utf-8")
+    assert research.concurrency() == 16
+    research.save_settings({"used": True})
+    assert not research.load_settings()["concurrency_set"]
+    subwork.save_settings({"workers": 2})
+    assert research.concurrency() == 2
+
+
+@pytest.mark.parametrize("value", range(1, 17))
+def test_deliberate_research_setting_overrides_agent_and_survives_saving(value):
+    subwork.save_settings({"workers": 2})
+    research.save_settings({"concurrency": value})
+    research.save_settings({"max_calls": 100})
+    assert research.concurrency() == research.settings_view()["concurrency"] == value
+
+
+@pytest.mark.parametrize("value", range(17, 21))
+def test_cap_legacy_settings_and_inherited_workers_but_reject_new_out_of_range_values(value):
+    agent = subwork.settings_path()
+    agent.parent.mkdir(parents=True, exist_ok=True)
+    agent.write_text(json.dumps({"workers": value}), encoding="utf-8")
+    assert research.concurrency() == 16
+    subwork.save_settings({"workers": 2})
+    research.settings_path().write_text(json.dumps({"concurrency": value, "concurrency_set": True}), encoding="utf-8")
+    assert research.load_settings()["concurrency"] == research.concurrency() == 16
     with pytest.raises(ValueError):
-        research.save_settings({"concurrency": 21})
+        research.save_settings({"concurrency": value})
 
 
-@pytest.mark.parametrize("wanted,depth", [(8, "normal"), (20, "deep")])
+@pytest.mark.parametrize("wanted,depth", [(8, "normal"), (16, "normal"), (16, "deep")])
 def test_as_many_in_flight_as_set(project, wanted, depth):
-    research.save_settings({"concurrency": wanted, "max_calls": 500})
+    if wanted != 16:
+        research.save_settings({"concurrency": wanted})
     store = new(project, depth=depth, max_rounds=0)
     fake = Checking(plan=[f"병렬 질문 {i}" for i in range(24)], delay=0.15)
     engine = research.Engine(project, store.id, models=fake, live_names=[])
     state = asyncio.run(engine.run())
     assert state["status"] == "done", state
-    assert fake.peak == wanted
+    assert fake.peak == wanted and state["estimate"]["workers"] == wanted
+    assert fake.subs == (16 if depth == "normal" else 24)
+
+
+def test_old_run_is_bounded_by_the_research_ceiling_and_global_limit(project, monkeypatch):
+    store = new(project, concurrency=20, depth="deep", max_rounds=0)
+    fake = Checking(plan=[f"질문 번호 {i}" for i in range(24)], delay=0.05)
+    engine = research.Engine(project, store.id, models=fake, live_names=[])
+    assert engine.wanted() == engine.limit() == 16
+    monkeypatch.setattr(research, "global_limit", lambda: 5)
+    state = asyncio.run(engine.run())
+    assert state["status"] == "done" and state["concurrency"] == 16
+    assert fake.peak == state["estimate"]["workers"] == 5
+
+
+def test_short_plans_do_not_gain_extra_work(project):
+    store = new(project, max_rounds=0)
+    fake = Fake(plan=[f"질문 번호 {i}" for i in range(4)])
+    state = asyncio.run(research.Engine(project, store.id, models=fake, live_names=[]).run())
+    assert state["status"] == "done" and fake.subs == 4 and state["estimate"]["workers"] == 4
 
 
 def test_a_setting_saved_mid_run_applies_from_the_next_start(project, monkeypatch):

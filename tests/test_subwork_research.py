@@ -101,12 +101,13 @@ def test_deep_plans_up_to_24_and_reviews_three_rounds(project):
     assert research.view(project, store.id)["max_rows"] > 24
 
 
-def test_normal_depth_keeps_twelve_and_checks_no_section(project):
+def test_normal_depth_keeps_sixteen_and_checks_no_section(project):
     store = new(project, max_rounds=0)
     fake = Checking(plan=[f"질문 {i}" for i in range(40)])
     state, _ = run(project, store, fake)
-    assert state["status"] == "done" and len(store.plan()["questions"]) == 12
-    assert fake.count("research-section-check") == 0 and research.view(project, store.id)["max_rows"] == 18
+    assert state["status"] == "done" and len(store.plan()["questions"]) == 16
+    assert "4~16개" in next(c["prompt"] for c in fake.calls if c["purpose"] == "research-plan")
+    assert fake.count("research-section-check") == 0 and research.view(project, store.id)["max_rows"] == 22
 
 
 def test_a_section_check_asks_once_more_and_rewrites_once(project):

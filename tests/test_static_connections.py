@@ -68,7 +68,11 @@ def test_the_choice_of_a_connection_is_stored_like_the_model():
     assert "이 질문만 다른 연결로…" in ask and "if (once) Object.assign(body, once)" in ask
     assert "submit(undefined, once)" in ask
     # for one question only: nothing is stored in the node or the tab
-    assert "once" not in ask[ask.index("const picked = chosenInTab"):ask.index("const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}/ask`")]
+    shared = ask[ask.index("async function saveTabChoice"):ask.index("async function chooseModel")]
+    assert "once" not in shared and '"PATCH", change' in shared
+    for js in (ask, text("research.js")):
+        assert "await saveTabChoice(project, cid, tab);" in js
+        assert "if (once) Object.assign(body, once)" in js
 
 
 def test_the_running_line_and_the_refusal():

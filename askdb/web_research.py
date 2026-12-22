@@ -17,7 +17,7 @@ import uuid
 from starlette.responses import Response
 from starlette.routing import Route
 
-from . import agent, apps, autopilot, backends, chats, research, runq, web_wiki_chat, wiki, wiki_send
+from . import agent, apps, autopilot, chats, research, runq, web_connections, web_wiki_chat, wiki, wiki_send
 from . import report_layout, research_plan as rp, writing_styles
 from .research import ResearchError
 
@@ -155,7 +155,8 @@ def routes(ctx) -> list:
                      "text": report, "assumptions": [], "clarification": None, "sql": shown.get("sql"),
                      "result": shown.get("result"), "chart": shown.get("chart"), "queries": [],
                      "tokens": {"in": tokens[0], "out": tokens[1]}, "artifact": None, "error": None,
-                     "backend": state.get("backend") or "", "model": state.get("model") or "", "effort": None,
+                     "backend": state.get("backend") or "", "model": state.get("model") or "",
+                     "connection": state.get("connection"), "effort": state.get("effort"),
                      "seconds": state.get("seconds", 0.0), "digest": research.digest(report), "sources": [],
                      **({"timing": {"line": f"시간 내역: {state['perf'].get('line') or ''}", "steps": [],
                                     "perf": state["perf"]}} if isinstance(state.get("perf"), dict) else {}),
@@ -221,15 +222,16 @@ def routes(ctx) -> list:
         if node.get("mode") == "plain":  # 일반 대화 says no registered data is used
             raise ctx.ApiError(409, "일반 대화에서는 딥리서치를 쓸 수 없습니다. 자료 질문으로 바꾼 뒤 하세요.", "plain_chat")
 
-    def not_plain_research(project, hub, store, rid: str) -> None:
-        """Before anything of a stored research changes: its chat may have become 일반 대화 meanwhile."""
-        chat = research.Store(project, rid).state().get("chat")
-        not_plain(chat_of(project, hub, store, chat))
-
-    def can_start(project, hub, node: dict) -> None:
-        settings, choice, ai = backends.current()
-        if not ai["ready"]:
-            raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
+    def can_start(project, hub, node: dict, *, data=None, saved=None):
+        not_plain(node)
+        try:
+            if data is not None:
+                web_connections.check_wanted(data)
+            choice = research.select_choice(project, node, data, saved)
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc), "bad_choice") from None
+        except ResearchError as exc:
+            raise refused(exc) from None
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 조사할 수 없습니다.", "busy")
         if hub.busy == "sync" and not project.warehouse.is_file():
@@ -241,6 +243,7 @@ def routes(ctx) -> list:
         if total_running() >= MAX_RUNNING:
             raise ctx.ApiError(409, f"딥리서치는 동시에 {MAX_RUNNING}개까지 진행합니다. 진행 중인 조사가 끝난 뒤 다시 하세요.",
                                "queue_full")
+        return choice
 
     def chat_of(project, hub, store, cid) -> dict:
         if not isinstance(cid, str) or not chats.ID.fullmatch(cid):
@@ -286,13 +289,14 @@ def routes(ctx) -> list:
         for rid in await ctx.blocking(research.list_ids, project):
             if running(hub, rid) and research.Store(project, rid).state().get("chat") == node["id"]:
                 raise ctx.ApiError(409, "이 대화에서 진행 중인 조사가 있습니다.", "busy")
-        can_start(project, hub, node)
+        choice = can_start(project, hub, node, data=data)
         extra = chat_extra(project, node)
         # 알아서 다하기: as the request says, else the person's setting (off unless turned on)
         auto = data["autopilot"] if type(data.get("autopilot")) is bool else autopilot.load()["research"]
         try:
             model = writing_styles.resolve(project, node["id"], choice=data.get("writing_style"))
             made = research.new_store(project, node["id"], question, scope=node.get("scope"), autopilot=auto)
+            research.save_choice(made, choice)
             if writing_styles.instruction(model):
                 made.save_state({**made.state(), "writing_style": model})
         except ValueError as exc:
@@ -300,7 +304,7 @@ def routes(ctx) -> list:
         except ResearchError as exc:
             raise refused(exc) from None
         store.name_from_question(node["id"], question)
-        launch("", project, hub, made.id, extra)
+        launch("", project, hub, made.id, extra, choice=choice)
         return {"research": view(project, hub, made.id)}, 202
 
     @ctx.api
@@ -310,20 +314,9 @@ def routes(ctx) -> list:
 
     @ctx.api
     async def clarify(request):
-        _, project, hub, store = ctx.open_store(request)
-        rid = request.path_params["rid"]
-        owned(project, rid)
-        idle(project, hub, rid)
         data = await ctx.body(request)
-        not_plain_research(project, hub, store, rid)
-        try:
-            state = research.answer_clarify(project, rid, data.get("answers"), ctx.boolean(data, "skip", False))
-        except ResearchError as exc:
-            raise refused(exc) from None
-        node = chat_of(project, hub, store, state.get("chat"))
-        can_start(project, hub, node)
-        launch("", project, hub, rid, chat_extra(project, node))
-        return {"research": view(project, hub, rid)}
+        return await run_again(request, lambda project, rid: research.answer_clarify(
+            project, rid, data.get("answers"), ctx.boolean(data, "skip", False)))
 
     @ctx.api
     async def edit_plan(request):
@@ -341,16 +334,20 @@ def routes(ctx) -> list:
     async def run_again(request, prepare) -> dict:
         _, project, hub, store = ctx.open_store(request)
         rid = request.path_params["rid"]
-        owned(project, rid)
+        investigation = owned(project, rid)
         idle(project, hub, rid)
-        not_plain_research(project, hub, store, rid)
+        state = investigation.state()
+        node = chat_of(project, hub, store, state.get("chat"))
+        # Do not advance a plan or discard completed work when the saved connection is denied.
+        choice = can_start(project, hub, node, saved=state.get("picked"))
+        extra = chat_extra(project, node)
         try:
-            state = prepare(project, rid)
+            prepare(project, rid)
         except ResearchError as exc:
             raise refused(exc) from None
-        node = chat_of(project, hub, store, state.get("chat"))
-        can_start(project, hub, node)
-        launch("", project, hub, rid, chat_extra(project, node))
+        if "picked" not in state:  # Adopt the chat's choice when resuming older reports.
+            research.save_choice(investigation, choice)
+        launch("", project, hub, rid, extra, choice=choice)
         return {"research": view(project, hub, rid)}
 
     @ctx.api
@@ -532,6 +529,18 @@ def routes(ctx) -> list:
         return research.settings_view()
 
     @ctx.api
+    async def project_settings(request):
+        # Resolve the same defaults as select_choice without starting a model or testing access.
+        from . import connections
+
+        _, project, _, _ = ctx.open_store(request)
+        settings = web_connections.settings_now()
+        level = connections.named_level(settings, project, "chat", None, None)
+        default = connections.default_id(settings)
+        return {**research.settings_view(), "default_connection": level[1] if level else default,
+                "model_connection": settings.get("legacy_connection") or default}
+
+    @ctx.api
     async def put_settings(request):
         data = await ctx.body(request)
         changes = {k: data[k] for k in ("numbered", "confirm_plan", "concurrency", "max_calls", "max_rounds", "web_pages",
@@ -593,6 +602,7 @@ def routes(ctx) -> list:
     return [Route("/api/research/settings", show_settings, methods=["GET"]),
             Route("/api/research/settings", put_settings, methods=["PUT"]),
             Route(base, list_items, methods=["GET"]), Route(base, create, methods=["POST"]),
+            Route(base + "/settings", project_settings, methods=["GET"]),
             Route(base + "/mode", put_mode, methods=["PUT"]),  # before "{rid}"
             Route(one, show, methods=["GET"]), Route(one, remove, methods=["DELETE"]),
             Route(one + "/clarify", clarify, methods=["POST"]), Route(one + "/plan", edit_plan, methods=["PUT"]),

@@ -59,6 +59,7 @@ const send = async (path, method, body) => {
   return reply;
 };
 const patch = (id, body) => send(`/api/connections/${id}`, "PATCH", body);
+export const setLimit = (id, limit) => patch(id, { limit });
 const put = (body) => send("/api/connections", "PUT", body);
 
 // --- the models of one connection ---------------------------------------------------------------------
@@ -165,7 +166,7 @@ function cardView(card, hooks, rerender) {
     onchange: async (e) => {
       const value = e.currentTarget.value;
       try {
-        await patch(id, { limit: value === "" ? null : Number(value) });
+        await setLimit(id, value === "" ? null : Number(value));
       } catch (error) {
         toast(error.message);
         rerender();

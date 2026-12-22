@@ -2,6 +2,7 @@
 // conversation). The switch sits in the composer's control row; the cards of the investigations of the open
 // conversation stand after its entries; a report entry gets an outline, its sources and two actions.
 // Everything from the server is drawn as text; links to the web go through app.openExternal.
+import * as connections from "./connections.js";
 import * as formats from "./writing.js";
 import * as wikisend from "./wikisend.js";
 import { h, icon, fill, btn, busy, callout, confirmDialog, openDialog, iconButton, toast, num, bytes, when,
@@ -21,7 +22,7 @@ const RESUMABLE = new Set(["stopped", "interrupted", "limit", "failed"]);
 const POLL = 1500;
 const AUTO = "알아서 다하기";
 const AUTO_HELP = "전체 위임: 질문과 계획 확인 없이 끝까지 진행합니다. 가정은 보고서에 적힙니다";
-const MIN_ROWS = 4, MAX_ROWS = 18;  // 4–12 planned, and up to 3 added by each of 2 review rounds (research.edit_plan)
+const MIN_ROWS = 4, MAX_ROWS = 22;  // 4–16 planned, and up to 3 added by each of 2 review rounds (research.edit_plan)
 
 // One set of cards and one switch for one question view. input: the composer's text box; after: the element the
 // cards' box is placed after; paint: repaint the conversation view. Returns { toggle, on, paint, start, decorate }.
@@ -45,7 +46,7 @@ export function outlineOpen(kept, roomy) {
   return typeof kept === "boolean" ? kept : !!roomy;
 }
 
-export function create(app, { input, after, paint: repaint }) {
+export function create(app, { input, after, choice, saveTabChoice, paint: repaint }) {
 let box, toggle, autoButton, placeholder = "";
 let auto = null, autoAsked = false;  // the person's 알아서 다하기 settings, as the server last said
 let shownKey = "", asked = 0, poller = null, ticker = null, starting = false, followFor = null, drawnKey = "";
@@ -223,7 +224,7 @@ function upsert(view) {
 }
 
 // The send button with the switch on (ask.js submit): the typed question becomes an investigation.
-async function start() {
+async function start(once = null) {
   const question = input.value.trim();
   if (!question || starting) return;
   const project = app.state.id, from = app.state.cid;
@@ -233,14 +234,16 @@ async function start() {
   try {
     if (cid === "new") {
       const made = await app.mutateChats(() => app.api(`${app.base(project)}/chats`, "POST",
-        { type: "chat", parent: app.state.newParent ?? null }));
+        { type: "chat", parent: app.state.newParent ?? null, mode: "data" }));
       cid = made.node.id;
       modes.set(cid, true);
       if (app.state.id === project && app.state.cid === "new" && app.state.view === "ask") app.chatCreated(cid);
       await app.api(`${base(project)}/mode`, "PUT", { chat: cid, on: true });
       delete tab.research;
     }
+    await saveTabChoice(project, cid, tab);
     const body = { chat: cid, question, autopilot: auto?.research === true };
+    if (once) Object.assign(body, once);
     const consume = await formats.apply(app, project, from, cid, body);
     const data = await app.api(base(project), "POST", body);
     consume();
@@ -334,6 +337,14 @@ function elapsed(view) {
   return `걸린 시간 ${clock((until - from) / 1000)}`;
 }
 
+function connectionInfo(view) {
+  const id = view.connection;
+  const name = view.connection_name || (id && connections.byId(id)?.name) || id || view.backend;
+  const effort = { low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대" }[view.effort] || view.effort;
+  const line = [name, view.model, effort && `추론 ${effort}`].filter(Boolean).join(" · ");
+  return line && h("p", { class: "rs-facts", "data-key": "rs-connection-info" }, line);
+}
+
 function card(view) {
   const rid = view.id;
   const live = LIVE.has(view.status);
@@ -348,7 +359,7 @@ function card(view) {
     : `모델 호출 ${num(now().calls || 0)}회 (한도 없음)`)]);
   const size = h("span");
   clocks.push([size, () => (now().size_bytes > 0 ? `저장 용량 ${bytes(now().size_bytes)}` : "")]);
-  const gear = iconButton("gear", "딥리서치 설정", () => openSettings(), { cls: "small" });
+  const gear = iconButton("gear", "딥리서치 설정", () => openSettings(view.connection), { cls: "small" });
   gear.setAttribute("aria-haspopup", "dialog");
   gear.setAttribute("data-key", `rs-${rid}-gear`);
   const problem = problems.get(rid);
@@ -358,6 +369,7 @@ function card(view) {
       view.autopilot && h("span", { class: "chip accent rs-badge rs-auto" }, AUTO),
       h("h3", { class: "rs-question" }, view.question),
       gear),
+    connectionInfo(view),
     phaseRow(view),
     h("p", { class: "rs-facts" },
       live && h("span", { class: "spin", "aria-hidden": "true" }),
@@ -884,10 +896,11 @@ function paintSlot(slot) {
 
 // --- settings -------------------------------------------------------------------------------------
 
-async function openSettings() {
+async function openSettings(activeId) {
+  const { id: project, cid } = app.state;
   let current;
   try {
-    current = await app.api("/api/research/settings");
+    current = await app.api(`${base(project)}/settings`);
   } catch (error) {
     app.fail(error);
     return;
@@ -898,10 +911,14 @@ async function openSettings() {
   } catch (error) {
     auto = auto || { research: false, wiki: false };
   }
-  const project = app.state.id;
   const sendUrl = `${app.base(project)}/wiki/send-settings`;
   const sending = await app.api(sendUrl).catch(() => null);  // the wiki save after a report (wikisend.js)
-  const most = Math.max(1, current.max_concurrency || 1);
+  await connections.load(app);
+  if (app.state.id !== project || app.state.cid !== cid) return;
+  const picked = choice();
+  const selected = activeId || picked.connection || (picked.model || picked.effort ? current.model_connection : current.default_connection);
+  const card = selected ? connections.byId(selected) : connections.defaultCard();
+  const most = Math.max(1, Math.min(16, current.max_concurrency || 1));
   const pages = current.max_web_pages || 2000, asks = current.max_web_requests || 4000;
   const field = (label, name, min, max, help) => {
     const id = `rs-set-${name}`;
@@ -920,6 +937,29 @@ async function openSettings() {
   const ok = h("button", { type: "submit", class: "btn primary" }, "저장");
   const NULLABLE = new Set(["max_calls", "web_pages", "web_requests"]);  // empty: 제한 없음 (0.8.10 default)
   const LIMITS = { concurrency: [1, most], max_calls: [10, 4000], max_rounds: [0, 5], web_pages: [0, pages], web_requests: [0, asks] };
+  const cap = field("동시에 조사할 수", "concurrency", 1, most,
+    `1–${num(most)}개 · 동시에 요청할수록 메모리 사용량이 늘고 AI 사용 한도에 빨리 닿을 수 있습니다.`);
+  const workers = cap.querySelector("input");
+  const initial = Math.min(current.concurrency || 1, most);
+  workers.value = String(initial);
+  const align = h("input", { type: "checkbox", "data-key": "rs-align-limit" });
+  const alignText = h("span");
+  const raise = h("label", { class: "check", hidden: true }, align, alignText);
+  if (card) {
+    const name = card.name || card.label || card.connection;
+    const limit = card.limit_effective ?? card.limit;
+    if (Number.isInteger(limit)) {
+      cap.append(h("p", { class: "help" }, `${name} 연결 한도 · 동시 ${num(limit)}개`), raise);
+      const update = () => {
+        const value = workers.valueAsNumber;
+        align.checked = false;
+        raise.hidden = !Number.isInteger(value) || value > most || value <= limit;
+        if (!raise.hidden) fill(alignText, `${name} 연결 한도도 ${num(value)}개로 올리기 (모든 프로젝트에 적용)`);
+      };
+      workers.addEventListener("input", update);
+      update();
+    }
+  }
   const dialog = openDialog({
     title: "딥리서치 설정",
     body: h("div", { class: "stack" },
@@ -930,8 +970,7 @@ async function openSettings() {
       sending && h("label", { class: "check" }, autoSave, "딥리서치가 끝나면 위키에 자동 저장"),
       sending && h("div", { class: "field" }, h("label", { for: "rs-set-auto-folder" }, "자동 저장 폴더"), autoFolder,
         h("p", { class: "help" }, "비워 두면 기본 폴더에 저장합니다")),
-      field("동시에 조사할 수", "concurrency", 1, most,
-        `1–${num(most)} · 많을수록 빠르지만 사용량이 늘고 요청 한도에 더 빨리 닿을 수 있습니다`),
+      cap,
       field("모델 호출 한도", "max_calls", 10, 4000, "비우면 제한 없음(기본). 정하면 한 조사에서 이만큼 부르면 멈춥니다 (10–4,000). "
         + "제한이 없으면 조사가 길어질수록 모델 호출과 비용이 늘어납니다. 진행 카드의 호출 수를 보고 언제든 중지할 수 있습니다."),
       field("점검 횟수", "max_rounds", 0, 5, "0–5"),
@@ -954,7 +993,18 @@ async function openSettings() {
         next[name] = value;
       }
       try {
+        // Saving an unrelated setting must not turn an inherited or globally capped count into a preference.
+        const requestedLimit = card && !raise.hidden && align.checked ? next.concurrency : null;
+        if (next.concurrency === initial) delete next.concurrency;
         settings = await app.api("/api/research/settings", "PUT", next);
+        if (requestedLimit !== null) {
+          try {
+            await connections.setLimit(card.connection, requestedLimit);
+          } catch (error) {
+            dialog.setError("조사 설정을 저장했지만 연결 한도는 바뀌지 않았습니다. " + error.message);
+            return;
+          }
+        }
         if (delegate.checked !== (auto?.research === true)) auto = await app.api("/api/autopilot", "PUT", { research: delegate.checked });
         paintToggle();
         if (sending) {

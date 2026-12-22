@@ -14,8 +14,7 @@ Storage, under the project (and so in its backups): research/<rid>/
   sections/    outline.json, NN.md, summary.md
   report.md, check.json
 
-Seams for work on other branches: `run_model(purpose, ...)` is the one way a model is asked (today the
-configured connection; later a registry by purpose), `concurrency()` the one place the number of
+The model for each stage uses the connection selected for this report. `concurrency()` is where the number of
 sub-questions at once is read, `research_report.window_chars()` the size of one prompt.
 """
 from __future__ import annotations
@@ -65,12 +64,13 @@ SETTINGS_FILE = "research.json"
 # 0.8.10: no ceiling on model calls and web reads unless the person sets one (None: 제한 없음); the running count
 # of calls is shown, with a warning on cost.
 NULLABLE = ("max_calls", "web_pages", "web_requests")
-DEFAULTS = {"numbered": True, "confirm_plan": None, "concurrency": 8, "max_calls": None, "max_rounds": 2,
+CONCURRENCY_MOST = 16
+OLD_CONCURRENCY_DEFAULTS = (3, 8)  # old versions also wrote these when saving unrelated settings
+OLD_CONCURRENCY_MOST = 20
+DEFAULTS = {"numbered": True, "confirm_plan": None, "concurrency": CONCURRENCY_MOST, "max_calls": None, "max_rounds": 2,
             "web_pages": weblive.PAGES, "web_requests": weblive.REQUESTS, "used": False,
             "concurrency_set": False,  # True once a person saved the number of workers of a research
             "watch_seconds": 120}  # a running sub-question with no sign of life for this long is shown as '응답 없음'
-OLD_CONCURRENCY = 3  # the default before: a stored 3 without `concurrency_set` was never chosen, so it reads as 8
-CONCURRENCY_MOST = 20  # = connections.MOST_ASKS, the most the app runs at once; the screen's max is global_limit()
 RANGES = {"concurrency": (1, CONCURRENCY_MOST), "max_calls": (10, 4000), "max_rounds": (0, 5),
           "web_pages": (0, 2000), "web_requests": (0, 4000), "watch_seconds": (30, 3600)}
 # 0.8.10 doubled the defaults. A settings file written before then holds every value, the defaults too (saving
@@ -141,10 +141,13 @@ def load_settings() -> dict:
             out["confirm_plan"] = given.get("confirm_plan")
         out["numbered"] = given.get("numbered") is not False
         out["used"] = given.get("used") is True
-        chosen = given.get("concurrency_set") is True
-        if not chosen and out["concurrency"] == OLD_CONCURRENCY:  # the old default, written by any save: not a choice
-            out["concurrency"] = DEFAULTS["concurrency"]
-        out["concurrency_set"] = chosen or out["concurrency"] != DEFAULTS["concurrency"]
+        workers = given.get("concurrency")
+        if type(workers) is int and 1 <= workers <= OLD_CONCURRENCY_MOST:
+            chosen = given.get("concurrency_set") is True
+            if not chosen and workers in OLD_CONCURRENCY_DEFAULTS:
+                workers = DEFAULTS["concurrency"]
+            out["concurrency_set"] = chosen or workers != DEFAULTS["concurrency"]
+            out["concurrency"] = min(workers, CONCURRENCY_MOST)
     return out
 
 
@@ -228,19 +231,19 @@ def explain(wanted: int, running: int, inflight: int, waiting_items: int, total:
 
 
 def wanted_workers(settings: dict) -> int:
-    """The research's own number when a person saved one; else the number of 설정 › 에이전트 when a person saved
-    that; else the default (8)."""
+    """Prefer an explicit research setting, then an agent preference, then the research default."""
     if settings.get("concurrency_set"):
-        return settings["concurrency"]
-    return subwork.workers() if _agent_workers_chosen() else DEFAULTS["concurrency"]
-
-
-def _agent_workers_chosen() -> bool:
+        return min(settings["concurrency"], CONCURRENCY_MOST)
+    # Read the preference once. The agent UI has its own range and would otherwise
+    # turn an inherited value from an older release into its own default.
     try:
         given = json.loads(subwork.settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(given, dict) and type(given.get("workers")) is int and given["workers"] != subwork.DEFAULTS["workers"]
+        given = {}
+    workers = given.get("workers") if isinstance(given, dict) else None
+    if type(workers) is int and 1 <= workers <= OLD_CONCURRENCY_MOST and workers != subwork.DEFAULTS["workers"]:
+        return min(workers, CONCURRENCY_MOST)
+    return DEFAULTS["concurrency"]
 
 
 def settings_stamp() -> tuple:
@@ -263,7 +266,8 @@ def concurrency(settings: dict | None = None) -> int:
 def settings_view() -> dict:
     s = load_settings()
     return {**{k: s[k] for k in ("max_calls", "max_rounds", "web_pages", "web_requests", "watch_seconds")},
-            "numbered": s["numbered"], "concurrency": wanted_workers(s), "confirm_plan": confirm_first(s), "max_concurrency": global_limit(),
+            "numbered": s["numbered"], "concurrency": wanted_workers(s), "confirm_plan": confirm_first(s),
+            "max_concurrency": min(CONCURRENCY_MOST, global_limit()),
             "max_web_pages": RANGES["web_pages"][1], "max_web_requests": RANGES["web_requests"][1]}
 
 
@@ -287,9 +291,74 @@ class Reply:
     assumptions: list = field(default_factory=list)
 
 
+# asyncio tasks inherit the research's selected connection, never another concurrent report's.
+_SELECTED = contextvars.ContextVar("askdb_research_connection", default=None)
+
+
+def select_choice(project, node=None, request=None, saved=None):
+    """Resolve once for the whole report. Resume the exact choice, rechecking current permissions."""
+    from . import apps, backends, connections
+
+    settings, default, status = backends.current()
+    choice = default
+    if saved is not None:
+        if not isinstance(saved, dict) or not saved.get("connection"):
+            raise ResearchError("저장된 조사 연결을 확인할 수 없습니다.", code="bad_choice")
+        request = saved
+    elif request and not request.get("connection") and (request.get("model") or request.get("effort")):
+        # An effort-only override belongs to the conversation's selected model.
+        node = {**(node or {}), "model": request.get("model", (node or {}).get("model")),
+                "effort": request.get("effort")}
+    level = connections.named_level({"features": {}, **settings}, project, "chat", node, request)
+    if level:
+        _, name, model, effort = level
+        if not isinstance(name, str) or name not in backends.BACKENDS:
+            raise ResearchError("사용할 수 없는 AI 연결입니다.", code="connection_unavailable")
+        try:
+            model = backends.check_model(model, name)
+            if name in apps.ADAPTERS:
+                effort = apps.check_effort(apps.ADAPTERS[name], effort)
+            elif effort is not None and (not isinstance(effort, str) or not backends.EFFORT_ID.fullmatch(effort)):
+                raise ValueError("추론 강도를 확인하세요.")
+        except ValueError as exc:
+            raise ResearchError(str(exc), 400, "bad_choice") from None
+        if saved is not None:
+            choice = backends.Choice(name, model, "saved", effort)
+        else:
+            choice = connections.choice_for(settings, name, model, effort)
+            # The app adapter normally uses the settings' effort. Accept an explicit level too.
+            if name in apps.ADAPTERS and effort:
+                choice.variant = effort
+    if choice.backend is not None:
+        if choice.backend == default.backend:
+            ok, reason = connections.allowed(settings, project, choice.backend)
+            if not ok:
+                raise ResearchError(reason, code="connection_unavailable")
+            if choice != default:
+                status = backends.status_of(settings, choice)
+        else:
+            status = connections.status(settings, choice.backend, project=project, choice=choice)
+    if not status["ready"]:
+        raise ResearchError(NOT_READY.format(reason=status["reason"]), code="ai_not_ready")
+    return choice
+
+
+def save_choice(store, choice):
+    """Persist identifiers only. A model's display label is not necessarily its command-line ID."""
+    from . import backends, connections
+
+    settings, _ = backends.load_settings()
+    picked = {"connection": choice.backend, "model": choice.model, "effort": choice.variant}
+    label, model = backends.labels(choice, settings)
+    store.save_state({**store.state(), "picked": picked, "connection": connections.entry_connection(settings, choice),
+                      "backend": label, "model": model, "effort": choice.variant})
+
+
 def connection(purpose: str):
-    """The AI connection of a purpose. Today every purpose uses the configured one; the connection
-    registry (another branch) answers here by purpose. ResearchError when it is not ready."""
+    """All phases and queue tickets of the same investigation use the same connection."""
+    picked = _SELECTED.get()
+    if picked is not None:
+        return picked
     from . import backends
 
     _, choice, status = backends.current()
@@ -319,12 +388,21 @@ class Models:
                   scopes: list | None = None, live: bool = False, extra=None, gate=None,
                   max_tokens: int = MAX_TOKENS) -> Reply:
         choice = connection(purpose)
-        from . import backends
+        from . import backends, connections
+
+        def check_access():
+            # A project may be restricted while this task waits for a queue slot.
+            if _SELECTED.get() is not None:
+                settings, _ = backends.load_settings()
+                ok, reason = connections.allowed(settings, project, choice.backend)
+                if not ok:
+                    raise ResearchError(reason, code="connection_unavailable")
 
         label, model_label = backends.labels(choice)
         if not tools:
             from . import wiki_ai, wiki_build
 
+            check_access()
             cut = False
             with wiki_build.empty_project() as root:
                 try:
@@ -347,6 +425,7 @@ class Models:
 
         try:
             async with holder:
+                check_access()
                 with keepsession.without():  # each sub-question is a one-shot session of its own
                     found, error = await web.answer(project, prompt, [], choice, queried,
                                                     lambda phase, *a, **k: _tell("phase", phase=phase),
@@ -733,9 +812,10 @@ class Engine:
     def __init__(self, project: Project, rid: str, *, models=None, settings: dict | None = None, gate=None,
                  extra=None, on_done=None, on_change=None, live_names: list[str] | None = None, reader=None,
                  owner: str = "", skip_clarify: bool = False, approve: bool = False, scopes: list | None = None,
-                 slot=None, capacity=None):
+                 slot=None, capacity=None, choice=None):
         self.project, self.store = project, Store(project, rid).must_exist()
         self.models = models or MODELS
+        self.choice = choice
         self.settings = settings or load_settings()
         self.gate, self.extra, self.on_done, self.on_change = gate, extra, on_done, on_change
         self.live_names = live_names
@@ -746,6 +826,8 @@ class Engine:
         self.skip_clarify, self.approve = skip_clarify, approve
         self.scopes = scopes or self.store.state().get("scope_limit") or None  # `askdb research --scope`
         self.state = self.store.state()
+        # Old plans awaiting approval can carry a worker count above today's maximum.
+        self.state["concurrency"] = max(1, min(int(self.state.get("concurrency") or 1), CONCURRENCY_MOST))
         self.language = document_language.Guard(self.state.get("question"), project=project, chat=self.state.get("chat"))
         self.writing = writing_styles.instruction(self.state.get("writing_style"))
         self.autopilot = self.state.get("autopilot") is True
@@ -928,7 +1010,7 @@ class Engine:
 
     async def _written(self, purpose: str, prompt: str) -> Reply:
         slot = getattr(self, "slot", None)
-        holder = slot() if slot is not None and subwork.inside() else _nothing()
+        holder = slot() if slot is not None else _nothing()
         async with self.counted(holder) if subwork.inside() else holder:
             began = time.monotonic()
             token = self.meter.begin("model", purpose)
@@ -953,6 +1035,20 @@ class Engine:
 
     async def run(self) -> dict:
         """Drive to the next wait or the end. Never raises but for cancellation; the state says what happened."""
+        choice = self.choice
+        if choice is None and "picked" in self.state:  # A web research resumed at the command line.
+            try:
+                choice = select_choice(self.project, saved=self.state["picked"])
+            except ResearchError as exc:
+                self.save(status="failed", error=exc.message, owner=None)
+                return self.state
+        token = _SELECTED.set(choice)
+        try:
+            return await self._run()
+        finally:
+            _SELECTED.reset(token)
+
+    async def _run(self) -> dict:
         self.save(status="planning" if self.state["phase"] in ("clarify", "plan") else "running",
                   owner=self.owner, error=None, stop_reason=None,
                   started_at=self.state.get("started_at") or now())
@@ -1990,7 +2086,8 @@ def edit_plan(project: Project, rid: str, given) -> dict:
     if changed and state["phase"] in ("research", "review", "write", "check", "done"):
         store.drop_writing()
         state.update(phase="research", entry=None)
-    state["estimate"] = estimate(len(out), state["max_rounds"], state["concurrency"], state.get("depth") == "deep")
+    limit = min(state["concurrency"], CONCURRENCY_MOST, global_limit())
+    state["estimate"] = estimate(len(out), state["max_rounds"], limit, state.get("depth") == "deep")
     store.save_state(state)
     return state
 
@@ -2072,6 +2169,9 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
     if state["phase"] in ("check", "done"):
         writing = [writing[1], writing[1]]
     return {"id": rid, "chat": state.get("chat"), "question": state.get("question"), "status": status,
+            "connection": (state.get("connection") or {}).get("id"),
+            "connection_name": (state.get("connection") or {}).get("label"),
+            "backend": state.get("backend"), "model": state.get("model"), "effort": state.get("effort"),
             "status_label": STATUS_WORDS.get(status, status), "phase": state["phase"],
             "phase_label": PHASE_WORDS.get(state["phase"], state["phase"]),
             "created_at": state.get("created_at"), "started_at": state.get("started_at"),

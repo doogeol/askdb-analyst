@@ -56,7 +56,7 @@ def test_every_address_is_one_of_the_routes():
     assert absolute == {"/api/research/settings", "/api/autopilot"}  # 알아서 다하기 (web_autopilot.py)
     # what follows a base: fixed words, or the path given to `act`
     after_base = set(re.findall(r"\$\{base\(\w*\)\}([^`]*)`", js))
-    assert after_base <= {"", "/mode", "?chat=${encodeURIComponent(cid)}", "/${encodeURIComponent(rid)}"}, after_base
+    assert after_base <= {"", "/mode", "/settings", "?chat=${encodeURIComponent(cid)}", "/${encodeURIComponent(rid)}"}, after_base
     after_rid = set(re.findall(r"\$\{rurl\(rid, project\)\}([^`]*)`", js))
     assert after_rid <= {"/ledger", "/wiki", "/report.md", "${path}"}, after_rid
     acts = re.findall(r"\bact\([^,]+, [^,]+, (\"[^\"]*\"|`[^`]*`)", js)
@@ -100,8 +100,8 @@ def test_ask_js_hooks_are_few_and_marked():
     assert ask.count("// research.js:") == 6
     submit = ask[ask.index("async function submit(given, once = null) {"):]
     first = "\n".join(submit.split("\n")[1:4])  # the answer stays at its last line as the card is followed (scrollbottom)
-    assert first.strip().startswith("if (given === undefined && !once && deep.on() && !plainNow())")
-    assert "return deep.start();" in first
+    assert first.strip().startswith("if (given === undefined && deep.on() && !plainNow())")
+    assert "return deep.start(once);" in first
     assert "deep = research.create(app, { input, after: pendingBox," in ask and "scopeButton.after(deep.toggle);" in ask
     assert "return deep.decorate(cid, entry, h(\"section\", { class: \"entry\"," in ask
 
@@ -111,7 +111,7 @@ def test_the_switch_and_the_polling():
     assert '"aria-pressed"' in js and "app.tabs.cache(\"new\").research" in js
     assert "const POLL = 1500;" in js and "setTimeout(load, POLL)" in js and "clearTimeout(poller)" in js
     assert "app.loadChat()" in js and "app.chatCreated(cid)" in js and "app.mutateChats(" in js
-    assert "MIN_ROWS = 4, MAX_ROWS = 18" in js
+    assert "MIN_ROWS = 4, MAX_ROWS = 22" in js
 
 
 def test_the_stylesheet():

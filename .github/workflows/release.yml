@@ -71,6 +71,8 @@ jobs:
         run: python -m pytest -v -rs --tb=short tests/test_live_render.py tests/test_live_body.py tests/test_windows_pipe.py -k "live_check or a_real_browser_reads_the_js_only_page"
       - name: Check single and mixed wiki deletion and restoration on Windows
         run: python -m pytest -v -rs --tb=short tests/test_wiki_fs.py tests/test_wiki_bulk.py
+      - name: Check parallel research, connection selection and resume on Windows
+        run: python -m pytest -v -rs --tb=short tests/test_research_parallel.py tests/test_research_web.py
       - name: Check weekends and named holidays in the calendar and wiki
         run: python -m pytest -v -rs --tb=short -m browser tests/browser/test_calendar_browser.py
       - name: Check parallel SQL, scoped reads, holidays and sticky attachments

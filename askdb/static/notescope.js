@@ -28,7 +28,7 @@ export const presetOf = (scope, anchor) => (scope?.preset && PRESETS.some(([id])
 
 export const presetName = (id) => PRESETS.find(([key]) => key === id)?.[1] || "";
 
-export const saveScope = (app, cid, scope) => app.api(`${app.base()}/note-chats/${encodeURIComponent(cid)}/scope`, "PUT", { scope });
+export const saveScope = (app, cid, scope, project = app.state.id) => app.api(`${app.base(project)}/note-chats/${encodeURIComponent(cid)}/scope`, "PUT", { scope });
 export const summaryOf = (app, scope, path) => app.api(`${app.base()}/note-chats/scope/summary`, "POST", { scope, path: path || null });
 export { saveScope as save };
 

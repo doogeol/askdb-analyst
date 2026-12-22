@@ -136,6 +136,21 @@ def test_stop_continue_settings_and_refusals(c, fake, project):
     assert c.get(f"{API}/research/zzz").status_code == 404
 
 
+def test_settings_show_the_connection_that_will_actually_limit_the_project(c, project, monkeypatch):
+    from askdb import web_connections
+
+    settings = backends.defaults()
+    settings.update(backend="opencode", legacy_connection="codex")
+    monkeypatch.setattr(web_connections, "settings_now", lambda: settings)
+    project.save({"ai": {"default": {"connection": "claude_code"}}})
+    url = f"{API}/research/settings"
+    view = c.get(url).json()
+    assert view["default_connection"] == "claude_code"
+    assert view["model_connection"] == "codex"
+    settings["features"]["chat"] = {"connection": "opencode", "model": None, "effort": None}
+    assert c.get(url).json()["default_connection"] == "opencode"
+
+
 def test_a_research_waits_for_the_ai_connection(c, monkeypatch):
     cid = new_chat(c)
     monkeypatch.setattr(backends, "current", lambda: ({}, backends.Choice(None, None, None), {"ready": False,
@@ -192,3 +207,111 @@ def test_progress_only_loads_evidence_for_the_selected_chat(c, project, monkeypa
     assert response.status_code == 200, response.text
     assert [(item["id"], item["sources_count"]) for item in response.json()["items"]] == [(own.id, 1)]
     assert seen == [own.id]
+
+
+@pytest.mark.parametrize("source,fields", [
+    ("chat", "all"), ("once", "all"), ("purpose", "all"), ("project", "all"),
+    ("chat", "model"), ("chat", "effort"), ("chat", "both"),
+    ("once", "model"), ("once", "effort"), ("once", "both"), ("once", "effort_for_chat_model"),
+])
+def test_research_pins_selected_connection_for_all_phases(project, monkeypatch, source, fields):
+    """A plan pause or a change of defaults must not send the evidence to a different connection."""
+    from askdb import chats, runq
+
+    settings = backends.defaults()
+    settings.update(backend="opencode", connections={"claude_code": {"enabled": True, "name": "내 연결"}})
+    settings["claude_code"].update(model="sonnet", effort="high")
+    selected = {"connection": "claude_code", "model": "haiku", "effort": "low"}
+    store = chats.ChatStore(project)
+    cid = store.create("chat", None, mode="data")["id"]
+    body = {"chat": cid, "question": "조사"}
+    if fields != "all":
+        settings["backend"] = "claude_code"
+        data = {k: selected[k] for k in ("model", "effort") if fields == "both" or fields == k}
+        if fields == "effort_for_chat_model":
+            store.update(cid, model="haiku", effort="max")
+            data = {"effort": "low"}
+        elif fields == "model":
+            selected["effort"] = "high"
+        elif fields == "effort":
+            selected["model"] = "sonnet"
+    else:
+        data = selected
+    if source == "chat":
+        store.update(cid, **data)
+    elif source == "once":
+        if fields == "all":
+            store.update(cid, connection="opencode")
+        body.update(data)
+    elif source == "purpose":
+        settings["features"]["chat"] = selected
+    else:
+        project.save({"sources": [], "ai": {"default": selected}})
+
+    monkeypatch.setattr(backends, "current", lambda: (settings, backends.choose(settings), dict(READY)))
+    monkeypatch.setattr(backends, "load_settings", lambda: (settings, None))
+    monkeypatch.setattr(backends, "status_of", lambda *a, **kw: dict(READY))
+    calls, tickets = [], []
+    wait = runq.RunQueue.wait
+
+    async def trace(queue, ticket):
+        await wait(queue, ticket)
+        tickets.append(ticket.connection)
+
+    class Observed(Fake):
+        async def run(self, purpose, **kwargs):
+            choice = research.connection(purpose)
+            calls.append((choice.backend, choice.model, choice.variant))
+            reply = await super().run(purpose, **kwargs)
+            reply.backend, reply.model = backends.labels(choice)
+            return reply
+
+    monkeypatch.setattr(runq.RunQueue, "wait", trace)
+    observed = Observed()
+    monkeypatch.setattr(research, "MODELS", observed)
+    with TestClient(web.create_app(project.root.parent, 8765, "tok"), base_url=BASE) as c:
+        c.cookies.set("askdb_8765", "tok")
+        made = send(c, "POST", f"{API}/research", body)
+        assert made.status_code == 202, made.text
+        info = made.json()["research"]
+        assert info["connection_name"] == "내 연결"
+        assert {k: info[k] for k in selected} == selected
+        rid = info["id"]
+        assert until(c, rid, {"waiting_plan", "failed"})["status"] == "waiting_plan"
+        settings["features"]["chat"] = None
+        settings["claude_code"].update(model="opus", effort="medium")
+        project.save({"sources": [], "ai": {"allowed": ["opencode"]}})
+        assert send(c, "POST", f"{API}/research/{rid}/approve").status_code == 409
+        assert not research.Store(project, rid).plan()["approved"]
+        project.save({"sources": [], "ai": {"allowed": ["claude_code"]}})
+        if fields == "both":
+            observed.delay = 0.5
+        assert send(c, "POST", f"{API}/research/{rid}/approve").status_code == 200
+        if fields == "both":
+            until(c, rid, {"running"})
+            assert send(c, "POST", f"{API}/research/{rid}/stop").json()["research"]["status"] == "stopped"
+            observed.delay = 0
+            assert send(c, "POST", f"{API}/research/{rid}/continue").status_code == 200
+        done = until(c, rid, {"done", "failed"})
+        assert done["status"] == "done", done
+        assert set(calls) == {("claude_code", selected["model"], selected["effort"])} and len(calls) > 5
+        assert set(tickets) == {"claude_code"} and len(tickets) >= 4
+        chat = c.get(f"{API}/chats/{cid}").json()
+        entry = chat["entries"][-1]
+        assert entry["connection"]["id"] == "claude_code"
+        assert (entry["model"], entry["effort"]) == (selected["model"], selected["effort"])
+        if source == "once":
+            assert chat["node"].get("connection") == ("opencode" if fields == "all" else None)
+            if fields == "effort_for_chat_model":
+                assert chat["node"]["model"] == "haiku" and chat["node"]["effort"] == "max"
+
+
+def test_research_rejects_invalid_override_and_blocked_default(c, project):
+    cid = new_chat(c)
+    body = {"chat": cid, "question": "조사"}
+    invalid = dict(body, connection="claude_code", effort="unknown")
+    assert send(c, "POST", f"{API}/research", invalid).status_code == 400
+    project.save({"sources": [], "ai": {"allowed": []}})
+    denied = send(c, "POST", f"{API}/research", body)
+    assert denied.status_code == 409 and denied.json()["code"] == "connection_unavailable"
+    assert not research.list_ids(project)

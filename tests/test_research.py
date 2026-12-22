@@ -147,7 +147,8 @@ def test_plan_parsing_and_repair():
     listed = "계획:\n1. 환불 규정은 무엇인가\n2) 매출은 얼마인가\n- 교환 조건은 무엇인가"
     assert [q["text"] for q in rp.parse_plan(listed, AVAILABLE)] == ["환불 규정은 무엇인가", "매출은 얼마인가", "교환 조건은 무엇인가"]
     many = json.dumps({"questions": [f"질문 번호 {i}" for i in range(30)]})
-    assert len(rp.parse_plan(many, AVAILABLE)) == rp.MAX_QUESTIONS
+    assert len(rp.parse_plan(many, AVAILABLE)) == rp.MAX_QUESTIONS == 16
+    assert len(rp.parse_plan(many, AVAILABLE, rp.DEEP_QUESTIONS)) == 24
     assert rp.parse_plan('{"questions": [{"text": "' + "가" * 900 + '"}]}', AVAILABLE)[0]["text"] == "가" * rp.MAX_TEXT
     with pytest.raises(rp.PlanError):
         rp.parse_plan("모르겠습니다", AVAILABLE)
@@ -544,7 +545,7 @@ def test_a_prompt_injection_in_a_source_changes_neither_the_plan_nor_the_tool_ca
 
 
 def test_settings_are_checked_and_concurrency_never_exceeds_the_global_limit(monkeypatch):
-    assert research.load_settings()["concurrency"] == 8 and research.load_settings()["max_calls"] is None
+    assert research.load_settings()["concurrency"] == 16 and research.load_settings()["max_calls"] is None
     assert research.load_settings()["web_pages"] is None and research.load_settings()["web_requests"] is None
     research.save_settings({"max_calls": None, "web_pages": 50})
     assert research.load_settings()["max_calls"] is None and research.load_settings()["web_pages"] == 50
