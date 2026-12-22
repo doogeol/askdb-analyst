@@ -403,3 +403,26 @@ def test_live_check_handles_a_profile_directory_failure(spa, tmp_path, monkeypat
         from pathlib import Path
         assert len(profiles) == 1 and not Path(profiles[0]).exists()
         assert Path(profiles[0]).parent == (short if failure == "missing" else temp)
+
+
+def test_live_check_closes_stderr_before_cleaning_a_failed_start(tmp_path, monkeypatch):
+    """Windows locks the browser's stderr file until the parent's handle has closed."""
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    stream, closed = [], []
+    remove = webrender.osdep.rmtree
+
+    def failed(args, **options):
+        stream.append(options["stderr"])
+        raise FileNotFoundError
+
+    def observed(path, **options):
+        closed.append(stream[0].closed)
+        return remove(path, **options)
+
+    monkeypatch.setattr(webrender, "_new_profile", lambda root: profile)
+    monkeypatch.setattr(webrender.subprocess, "Popen", failed)
+    monkeypatch.setattr(webrender.osdep, "rmtree", observed)
+    with pytest.raises(webrender.RenderError):
+        webrender.Run(webrender.Browser("missing.exe", "Microsoft Edge"), [], "port")
+    assert closed == [True] and not profile.exists()

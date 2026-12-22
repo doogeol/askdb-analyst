@@ -745,7 +745,6 @@ class Run:
             else:
                 self.proc = subprocess.Popen(args, **options)
         except OSError as exc:
-            self.close()
             code = getattr(exc, "winerror", None)
             known = {1260: "그룹 정책이 이 프로그램을 막음", 5: "접근 거부", 2: "파일 없음", 193: "실행 파일이 아님"}
             what = f"{known.get(code, type(exc).__name__)}, {code}" if code else type(exc).__name__
@@ -753,6 +752,8 @@ class Run:
         finally:
             if err is not None:
                 err.close()
+            if self.proc is None:  # Windows cannot remove the profile with its stderr file open.
+                self.close()
         self.job = _job_object(self.proc)
         with contextlib.suppress(OSError):
             (self.profile / "askdb-owner").write_text(f"{os.getpid()} {self.proc.pid}", "ascii", newline="\n")
