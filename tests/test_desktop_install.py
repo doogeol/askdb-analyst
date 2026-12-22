@@ -1,13 +1,14 @@
 """Starting at sign-in, a PC without WebView2, and the packaged desktop app (design §8, §10).
 Sign-in entries only ever go to a temporary folder or a fake Run key (see conftest)."""
 import ast
+import json
 import plistlib
 import sys
 from pathlib import Path
 
 import pytest
 
-from askdb import deskconf, desktop_app, osdep, shell
+from askdb import __version__, deskconf, desktop_app, osdep, shell
 from test_desktop_shell import Layer, Local, Server, until
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +100,35 @@ def test_without_webview2_the_browser_shows_the_same_askdb(tmp_path, monkeypatch
     after = deskconf.Instance(tmp_path)
     assert after.acquire(lambda what: None)  # the lock is given back
     after.release()
+
+
+@pytest.mark.parametrize("webview", [True, False])
+@pytest.mark.parametrize("previous", [None, "0.8.14.5"])
+def test_upgrade_never_reopens_an_older_window(tmp_path, monkeypatch, webview, previous):
+    shown = []
+    first = deskconf.Instance(tmp_path)
+    assert first.acquire(shown.append)
+    monkeypatch.setattr(osdep, "browser_can_stand_in", lambda: True)
+    app = shell.Shell(Layer(ok=webview), Local, tmp_path)
+    try:
+        # Versions through 0.8.14.6 wrote only the port and nonce.
+        note = {"port": first.listener.getsockname()[1], "nonce": first.nonce}
+        if previous:
+            note["version"] = previous
+        first.handle.seek(1)
+        first.handle.write(json.dumps(note).encode())
+        first.handle.truncate()
+        first.handle.flush()
+        with pytest.raises(SystemExit) as stopped:
+            app.run()
+        assert __version__ in str(stopped.value) and "저장" in str(stopped.value)
+        assert not shown and not Local.made
+        assert not app.instance.acquire(shown.append)
+    finally:
+        first.release()
+    # An old file left on disk without an owner must never block startup.
+    assert app.instance.acquire(shown.append)
+    app.instance.release()
 
 
 def test_the_windowed_program_logs_to_a_file_and_boxes_a_failed_start(tmp_path, monkeypatch):

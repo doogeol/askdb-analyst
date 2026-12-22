@@ -10,7 +10,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import backends, deskconf, launchpad, link, location, osdep, winlayer
+from . import __version__, backends, deskconf, launchpad, link, location, osdep, winlayer
 from .link import LinkError, LocalLink, SshLink
 
 LOCAL_LABEL = "이 PC"
@@ -77,6 +77,17 @@ class Shell:
         self.at_login = False
         self.wait = time.sleep
 
+    def _acquire(self, on_show) -> bool:
+        if self.instance.acquire(on_show):
+            return True
+        try:
+            if not self.instance.hand_over():
+                raise SystemExit("askdb 앱이 이미 실행 중이지만 응답하지 않습니다. 그 창을 닫고 다시 실행하세요.")
+        except deskconf.DifferentVersion:
+            raise SystemExit(f"다른 버전의 askdb가 실행 중이어서 {__version__}을 열지 못했습니다.\n"
+                             "작업을 저장하고 열려 있는 askdb 창을 모두 닫은 뒤 새 폴더에서 다시 실행하세요.") from None
+        return False
+
     def run(self, login: bool = False) -> None:
         """Until the last window is closed. A second start of the app tells the first to show 연결 선택."""
         ok, why = self.layer.available()
@@ -85,9 +96,7 @@ class Shell:
                 raise SystemExit(why)
             self.in_the_browser(why)
             return
-        if not self.instance.acquire(self.on_show):
-            if not self.instance.hand_over():
-                raise SystemExit("askdb 앱이 이미 실행 중이지만 응답하지 않습니다. 그 창을 닫고 다시 실행하세요.")
+        if not self._acquire(self.on_show):
             return
         try:
             self.start(login)
@@ -103,8 +112,7 @@ class Shell:
         def again(what: str = "") -> None:
             for link in links:
                 show(link)
-        if not self.instance.acquire(again):
-            self.instance.hand_over()
+        if not self._acquire(again):
             return
         links = []
         try:

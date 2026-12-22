@@ -1342,6 +1342,28 @@ def test_static_files_are_revalidated(tmp_path):
         assert c.get("/static/app.js").headers["cache-control"] == "no-cache"
 
 
+@pytest.mark.parametrize("path", ["/static/app.js", "/static/wiki.js", "/static/wikitree.js"])
+def test_script_cache_never_reuses_a_previous_release_by_timestamp(tmp_path, monkeypatch, path):
+    with client(tmp_path) as c:
+        original = c.get(path)
+        modified, tag = original.headers["last-modified"], original.headers["etag"]
+        assert c.get(path, headers={"If-None-Match": tag}).status_code == 304
+        monkeypatch.setattr(web, "__version__", "new-build")
+        # ZIP installation can leave the same mtime on a module from a different bundle.
+        for headers in ({"If-Modified-Since": modified}, {"If-Modified-Since": modified, "If-None-Match": tag}):
+            fresh = c.get(path, headers=headers)
+            assert fresh.status_code == 200 and fresh.content == original.content
+            assert fresh.headers["etag"] != tag
+            assert c.get(path, headers={"If-None-Match": fresh.headers["etag"]}).status_code == 304
+
+
+def test_script_cache_uses_the_same_rule_for_application_javascript():
+    response = {"content-type": "application/javascript; charset=utf-8", "etag": '"old"',
+                "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT"}
+    assert not web.AppStatic().is_not_modified(response, {"if-modified-since": response["last-modified"]})
+    assert web.__version__ in response["etag"]
+
+
 def test_diagnosis_without_a_terminal(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_CONFIG_DIR", str(tmp_path / "cfg"))
     with client(tmp_path) as c:

@@ -12,7 +12,7 @@ import socket
 import threading
 from pathlib import Path
 
-from . import link, osdep
+from . import __version__, link, osdep
 
 FILE, LOCK = "desktop.json", "desktop.lock"
 LOCAL_ID = "local"
@@ -174,6 +174,10 @@ def check(given: dict) -> dict:
             "keep_running": given.get("keep_running") is True}
 
 
+class DifferentVersion(Exception):
+    """The active desktop would show another version's UI and use its server."""
+
+
 class Instance:
     """One app per account. The holder of `desktop.lock` listens on a loopback port; the file (0600)
     names the port and a nonce, which a second start sends back with what it wants shown."""
@@ -197,7 +201,8 @@ class Instance:
         listener.listen(8)
         self.handle, self.listener, self.nonce = handle, listener, secrets.token_hex(16)
         handle.seek(0)
-        handle.write(b"\n" + json.dumps({"port": listener.getsockname()[1], "nonce": self.nonce}).encode())
+        note = {"port": listener.getsockname()[1], "nonce": self.nonce, "version": __version__}
+        handle.write(b"\n" + json.dumps(note).encode())
         handle.truncate()
         handle.flush()
         threading.Thread(target=self._listen, args=(listener, on_show), daemon=True).start()
@@ -222,11 +227,15 @@ class Instance:
                     on_show(show)
 
     def hand_over(self, show: str = "launcher") -> bool:
-        """Tell the running app; False when it cannot be reached."""
+        """Tell only a matching app. Older releases did not write a version."""
         try:
             with open(self.path, "rb") as note:
                 note.seek(1)
                 found = json.loads(note.read(400).decode("utf-8"))
+            if not isinstance(found, dict):
+                return False
+            if found.get("version") != __version__:
+                raise DifferentVersion
             with socket.create_connection(("127.0.0.1", int(found["port"])), timeout=3) as sock:
                 sock.sendall(json.dumps({"nonce": found["nonce"], "show": show}).encode())
                 return sock.recv(2) == b"ok"

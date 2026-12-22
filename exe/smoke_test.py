@@ -817,6 +817,12 @@ def web_app(askdb, project, packaged, data, log, work, check_browser=None):
         api = f"{base}/api/projects/{project.name}"
         status = call(base + "/api/status")
         check(status["version"] == VERSION, f"version {status['version']}, expected {VERSION}")
+        step("wiki: served editor and tree must both offer deletion for AI-built pages")
+        editor = fetch(base + "/static/wiki.js")
+        tree = fetch(base + "/static/wikitree.js")
+        check("wk-delete-page" in editor and '"wk-reject"' not in editor, "stale wiki editor")
+        check("/tree/delete-many" in tree and "AI가 만든 문서는 ‘사용 안 함’으로 내립니다" not in tree,
+              "stale wiki tree")
         if check_browser:
             browser_smoke(base, check_browser)
         snippet = json.loads(fetch(api))["mcp"]["claude"]

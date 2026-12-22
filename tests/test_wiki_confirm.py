@@ -6,7 +6,7 @@ import pytest
 
 from askdb import wiki, wiki_confirm
 
-from test_wiki import (API, GLOSSARY, GUIDE, HEADERS, build, change, client, page, post, project, scripted,  # noqa: F401
+from test_wiki import (API, GLOSSARY, GUIDE, HEADERS, build, change, client, old_excluded_page, page, post, project, scripted,  # noqa: F401
                        text, until)
 
 REAL_AUTO = wiki_confirm.auto_on
@@ -111,7 +111,7 @@ def test_drafts_made_before_stay_drafts_when_it_is_turned_on(project, scripted, 
 def test_only_ai_drafts_are_listed(project, auto):
     seed(project, 3)
     seed(project, 2, kind="rule")
-    wiki.act(project, "rules", "용어_0", "reject", None)                            # 사용 안 함
+    old_excluded_page(project, "rules/용어_0.md")
     (project.wiki / "노트").mkdir()
     (project.wiki / "노트" / "내_글.md").write_text("---\ntitle: 내 글\nstatus: draft\n---\n# 내 글\n", encoding="utf-8")
     listed = wiki_confirm.drafts(project)

@@ -9,7 +9,7 @@ import * as markdown from "./markdown.js";
 import * as files from "./files.js";
 import * as width from "./width.js";
 import { createConfirm } from "./wikiconfirm.js";
-import { createTree, chipOf, objectParticle, folderName, folderLabel, SYSTEM } from "./wikitree.js";
+import { createTree, chipOf, folderName, folderLabel, SYSTEM } from "./wikitree.js";
 import { saveAsTemplate } from "./wikitemplates.js";
 import { dueChip, isDue, openDue } from "./wikidue.js";
 import { openGraph } from "./wikigraph.js";
@@ -57,11 +57,11 @@ const STOPPED = {
 const LIMITS = [["", "제한 없음"], ["30", "30분"], ["60", "1시간"], ["180", "3시간"]];
 const HINT_AI = "AI가 고친 글입니다. 저장하면 확정이 풀립니다.";
 const DONE = {
-  review: "확정했습니다", unreview: "확정을 취소했습니다", reject: "사용 안 함으로 바꿨습니다",
+  review: "확정했습니다", unreview: "확정을 취소했습니다",
   restore: "되살렸습니다", accept: "새 초안으로 바꿨습니다", keep: "지금 문서를 그대로 둡니다",
   edit: "저장했습니다",
 };
-const NEXT_FOCUS = { review: "wk-unreview", unreview: "wk-review", reject: "wk-restore", restore: "wk-reject",
+const NEXT_FOCUS = { review: "wk-unreview", unreview: "wk-review", restore: "wk-delete-page",
   edit: "wk-edit" };
 const MOVED = "그 사이 문서가 바뀌어 다시 불러왔습니다. 확인하고 다시 누르세요.";
 const SEARCH_AFTER = 250;
@@ -186,7 +186,6 @@ export function init(given) {
     changed: () => { if (!page && data) paintPage(); },
     showTree: showAll,
     leaving: (path) => { leaving = path || ""; },
-    reject: (p) => rejectAt(p),
     restore: (p) => restore(null, p),
     assistNew,
     mindmap: (origin, defaults) => mindmapjobs.createFrom(app, origin, defaults),
@@ -558,10 +557,14 @@ function followEntry(finished) {
 
 // The heading differs by mode and names the project in app mode: it is rebuilt when either changes.
 function paintHead() {
-  const wanted = `${app.state.mode} ${app.state.id}`;
+  const version = app.state.status?.version;
+  const wanted = `${app.state.mode} ${app.state.id} ${version}`;
   if (wanted !== headFor || !head?.isConnected) {
     headFor = wanted;
     const next = viewhead({ title: "위키" });
+    if (version) next.querySelector(".vh-line").append(h("span", {
+      class: "small muted", "data-key": "wk-app-version", title: "실행 중인 AskDB 버전",
+    }, `v${version}`));
     next.querySelector(".vh-title").after(h("span", { class: "sub" }, "자료에서 정리한 용어·규칙·주제"));
     if (head?.isConnected) head.replaceWith(next);
     else root.prepend(next);
@@ -827,7 +830,7 @@ function row(p, where = false) {
     "aria-current": page?.path === p.path ? "true" : null, onclick: () => go(p.path) },
   icon(p.html ? "code" : "doc", "kind-ico"), h("span", { class: "tk-word" }, "위키 노트 "),
   h("span", { class: "wk-name" }, p.title, where && p.folder && h("span", { class: "wk-where" }, folderLabel(p.folder))),
-  p.status !== "rejected" && chipOf(p));  // the group says it
+  chipOf(p));
 }
 
 function recentPages(pages, limit) {
@@ -863,10 +866,7 @@ function paintList() {
   } else {
     shown.sort((a, b) => String(a.title).localeCompare(String(b.title), "ko"));
   }
-  if (only !== "all") shown = shown.filter((p) => p.status !== "rejected");
-  shown = tree.windowOf(shown, JSON.stringify([wanted, only]));
-  const live = shown.filter((p) => p.status !== "rejected");
-  const rejected = only === "all" ? shown.filter((p) => p.status === "rejected") : [];
+  const live = tree.windowOf(shown, JSON.stringify([wanted, only]));
   const heading = (word, n) => h("h2", { class: "wk-group" }, word, h("span", { class: "wk-n" }, num(n)));
   const inGroup = (p, folder) => (folder === "notes" ? p.kind === "note" : p.kind !== "note" && folderOf(p.path) === folder);
   const parts = only === "recent" ? live.map((p) => row(p, true)) : [
@@ -875,10 +875,6 @@ function paintList() {
       const group = live.filter((p) => inGroup(p, folder));
       return group.length > 0 && [heading(word, group.length), group.map((p) => row(p, folder === "notes"))];
     }),
-    rejected.length > 0 && [heading("사용 안 함", rejected.length), rejected.map((p) =>
-      h("div", { class: "wk-rejected" }, row(p),
-        btn("되살리기", (e) => restore(e.currentTarget, p),
-          { kind: "quiet small", attrs: { "data-key": `wk-r ${p.path}`, "aria-label": `${p.title} 되살리기` } })))],
   ].flat(Infinity).filter(Boolean);
   const hits = only === "all" ? hitRows(heading) : [];
   if (parts.length || hits.length) { fill(list, parts, hits); return; }
@@ -1080,25 +1076,6 @@ async function restore(button, p) {
   };
   try {
     if (button) await busy(button, run); else await run();
-  } catch (error) {
-    if (turn !== app.state.turn) return;
-    if (error.code === "stale") toast(MOVED);
-    else app.fail(error);
-    load();
-  }
-}
-
-async function rejectAt(p) {
-  const turn = app.state.turn;
-  const yes = await confirmDialog({ title: "사용 안 함", ok: "사용 안 함", danger: true,
-    text: `'${p.title}'${objectParticle(p.title)} 쓰지 않을까요? 다시 만들지 않으며 질문에도 쓰이지 않습니다.` });
-  if (!yes || turn !== app.state.turn) return;
-  try {
-    const found = await app.api(pageUrl(argOf(p.path).rest));
-    await app.api(pageUrl(argOf(p.path).rest), "POST", { action: "reject", sha: found.sha });
-    if (turn !== app.state.turn) return;
-    toast(DONE.reject);
-    await load();
   } catch (error) {
     if (turn !== app.state.turn) return;
     if (error.code === "stale") toast(MOVED);
@@ -1642,11 +1619,10 @@ function paintPage() {
   }
 
   let review = null;
-  const actions = found.kind === "index" ? []
-    : found.status === "rejected" ? [act("restore", "되살리기")]
-      : [found.kind !== "note" && btn("사용 안 함", (e) => reject(e.currentTarget), { kind: "quiet wk-away", attrs: { "data-key": "wk-reject" } }),
-        found.status === "reviewed" ? act("unreview", "확정 취소")
-          : (review = act("review", "확정", { kind: "primary", glyph: "tick" }))];
+  const actions = found.kind === "index" ? [] : [deleteButton(found),
+    found.status === "rejected" ? act("restore", "초안으로 복원")
+      : found.status === "reviewed" ? act("unreview", "확정 취소")
+        : (review = act("review", "확정", { kind: "primary", glyph: "tick" }))];
   const shown = edit ? edit.ed.value() : found.text;
   if (edit) edit.nodes.notes = h("div", { class: "wk-notes" });
   const finding = finder.el.contains(document.activeElement) ? document.activeElement : null;
@@ -1722,15 +1698,6 @@ async function send(button, action) {
   if (action === "accept" || action === "keep") wanted.proposed = false;
   await loadPage(NEXT_FOCUS[action] || "wk-title");
   load();
-}
-
-async function reject(button) {
-  const title = page?.data?.title;
-  if (!title) return;
-  const wanted = page;
-  const yes = await confirmDialog({ title: "사용 안 함", ok: "사용 안 함", danger: true,
-    text: `'${title}'${objectParticle(title)} 쓰지 않을까요? 다시 만들지 않으며 질문에도 쓰이지 않습니다.` });
-  if (yes && page === wanted) send(button, "reject");
 }
 
 // --- editing (design 3, 4.3, 6.2-6.4) -----------------------------------------------------------------
@@ -2115,10 +2082,16 @@ function takeSource(edit) {
   });
 }
 
+function deleteButton(found) {
+  return btn("삭제", () => tree.deletePage(found), {
+    kind: "quiet wk-delete-page", glyph: "trash", attrs: { "data-key": "wk-delete-page" },
+  });
+}
+
 function footOf(edit, found) {
   edit.nodes.hint = h("p", { class: "wk-hint", id: "wk-edit-help", role: "status" });
   edit.nodes.count = h("span", { class: "wk-count" });
-  return h("div", { class: "wk-foot wk-foot-edit" }, edit.nodes.hint, edit.nodes.count, zoomButton(),
+  return h("div", { class: "wk-foot wk-foot-edit" }, edit.nodes.hint, edit.nodes.count, zoomButton(), deleteButton(found),
     // 확정 stays on the desktop foot; on a phone it is in 읽기 only (design 4.1).
     found.status === "reviewed" ? act("unreview", "확정 취소", { kind: "only-desktop" })
       : (edit.nodes.review = act("review", "확정", { kind: "primary only-desktop", glyph: "tick" })));

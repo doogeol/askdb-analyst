@@ -102,11 +102,27 @@ def test_the_hello_answers_only_this_pc_with_the_secret(tmp_path):
     with TestClient(app, base_url="http://127.0.0.1:8000") as c:
         good = c.get(ports.HELLO_PATH, headers={ports.HELLO_HEADER: "the-secret"})
         assert good.status_code == 200 and good.json()["pid"] == os.getpid() and good.json()["askdb"] is True
+        assert good.json()["version"] == web.__version__
         ticket = good.json()["ticket"]
         assert c.get(ports.HELLO_PATH, headers={ports.HELLO_HEADER: "wrong"}).status_code == 404
         assert c.get(ports.HELLO_PATH).status_code == 404
         signed = c.get(f"/?ticket={ticket}", follow_redirects=False)
         assert signed.status_code == 303 and "askdb_8000" in signed.headers["set-cookie"]
+
+
+@pytest.mark.parametrize("version", [None, "0.8.14.5"])
+def test_second_start_never_silently_opens_an_older_server(tmp_path, monkeypatch, version):
+    folder = tmp_path / "ws"
+    ports.write_runtime(folder, 9123, "secret")
+    answer = {"askdb": True, "pid": os.getpid(), "ticket": "one-use"}
+    if version is not None:
+        answer["version"] = version
+    monkeypatch.setattr(ports, "hello", lambda port, secret: answer)
+    monkeypatch.setattr(web, "open_ui", lambda *args: pytest.fail("opened the old server"))
+    with pytest.raises(SystemExit) as stopped:
+        web.reopen_running(web.location.Place(folder, "cli", "ok", None), True, "app")
+    assert web.__version__ in str(stopped.value) and "저장" in str(stopped.value)
+    assert ports.read_runtime(folder)["pid"] == os.getpid()
 
 
 def test_two_instances_side_by_side_and_a_second_start_reopens_the_first(short):

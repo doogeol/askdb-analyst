@@ -43,11 +43,12 @@ RESERVED_MESSAGE = ("이름이 wiki 인 자료가 이미 있습니다. 위키는
 FOLDERS = {"term": "terms", "rule": "rules", "topic": "topics", "source": "sources"}
 KINDS = {folder: kind for kind, folder in FOLDERS.items()}
 HEADINGS = {"term": "용어", "rule": "규칙", "topic": "주제", "source": "자료 개요", "note": "노트"}
-ACTIONS = ("review", "unreview", "reject", "restore", "accept", "keep", "edit", "save", "props", "check")
+ACTIONS = ("review", "unreview", "restore", "accept", "keep", "edit", "save", "props", "check")
 TOP_RESERVED = {"terms", "rules", "topics", "sources", "assets", "index"}  # top-level names askdb uses
 MAX_DEPTH = 3  # folder levels of people's folders below `wiki/`
 MAX_ALIASES, MAX_ALIAS, MAX_TAGS, MAX_TAG = 10, 60, 20, 50
 MAX_OWNER = 40
+# Older excluded files stay out of searches until explicitly restored. No action creates this status.
 STATUSES = ("draft", "reviewed", "rejected")
 MARK = "<!-- askdb:auto:start"
 START = (MARK + " 이 표시 사이는 askdb가 다시 씁니다. 여기를 고치면 그 뒤로 askdb는 이 문서를 "
@@ -1279,7 +1280,7 @@ def act(project: Project, folder: str, name: str | None, action: str, given: str
         elif action == "check":
             meta["checked"] = dt.date.today().isoformat()
         else:
-            meta["status"] = {"review": "reviewed", "reject": "rejected"}.get(action, "draft")
+            meta["status"] = "reviewed" if action == "review" else "draft"
         written = rewrite(page, meta, block, body)
         write_file(page.path, written)
         if action in ("accept", "keep"):

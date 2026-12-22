@@ -27,7 +27,7 @@ outside `app.js` (`tests/test_static.py` **[verified]**); tokens of ui §2 only.
 | E4 | **Free folders beside the four AI folders.** `terms/ rules/ topics/ sources/` stay fixed and flat; people make their own top-level folders (3 levels deep), with notes of a new kind `note`. | The build's rules (wiki §4.2–4.3) depend on the four flat folders; nothing in them changes. |
 | E5 | **`[[제목]]` links resolve by title**, not by path. Moving never breaks them; renaming rewrites them (with a preview). Standard markdown links and images stay relative paths and are rewritten on rename/move. | Titles are what people type; paths stay valid in any markdown reader. |
 | E6 | **Links, backlinks, search, rename-rewrite are computed on the server** (`wiki_links.py`, pure functions, pytest). The browser only resolves a typed target against a name map the server sent. | The repo has no JS test runner **[verified]**: rules that must have a test live in Python. |
-| E7 | **Delete = move to `wiki/.trash/`**, restorable for all authors. AI-built pages also offer `사용 안 함` (reject) to retain the file and exclude it from answers. | Wiki §4.3. |
+| E7 | **Delete = move to `wiki/.trash/`**, restorable for all authors. Reading and editing both offer direct deletion for AI and human authors. | Wiki §4.3. |
 | E8 | **Images**: raster only, sniffed, content-addressed names under `wiki/assets/`, one read-only route. | Standing rule. |
 | E9 | Wiki pages do **not** go into the conversation tab strip. | The strip is "열린 대화" with answer states (ui §5.1, `tabs.js`, `test_tabs.py`); pages are routes already, so browser back/forward works. |
 | E10 | **Cut from 0.10**: graph view, unlinked mentions, footnotes, slash menu, HTML-table paste, page embeds (`![[…]]`), wiki tabs, EXIF removal. §14. | Each is either low value next to its cost or impossible under the rules (HTML paste needs `DOMParser`/`innerHTML`, both banned). |
@@ -38,7 +38,7 @@ outside `app.js` (`tests/test_static.py` **[verified]**); tokens of ui §2 only.
 
 Today **[verified]**: `wiki.pages()` lists `index.md` and the four folders; `web_wiki.py` has
 `GET /wiki`, build routes, `GET|POST /wiki/pages/{kind}/{name}` with actions
-`review unreview reject restore accept keep edit`; `edit` replaces the whole body (≤ 60 000
+`review unreview restore accept keep edit`; `edit` replaces the whole body (≤ 60 000
 chars) and drops `auto_sha`; every change runs inside `hub.edit` after `ctx.idle_for_edit`,
 then `wiki.index` (Busy suppressed). `markdown.js` draws an image as the text `[이미지: alt]`.
 `backup.py` walks all of `wiki/` (so `assets/` and `.trash/` are in a backup without a change).
@@ -316,13 +316,13 @@ is already a rail on this view (`LIST_VIEWS` **[verified]**).
 │      3분기 영업 회의    ⋯ │  │ ☐ 표 갱신                 │  │  │ 반품 정책     규칙  │  │
 │ 휴지통 3                  │  │ [그림: 매출 추이]         │  │  └─────────────────────┘  │
 │                           │  │ ───────────────────────── │  │ ## 할 일                   │
-│                           │  │ [사용 안 함]     [확정]   │  │ 1,204자 · 42행             │
+│                           │  │ [삭제]           [확정]   │  │ 1,204자 · 42행             │
 └───────────────────────────┘  └───────────────────────────┘  └───────────────────────────┘
 ```
 
 On a phone: no `나란히`, no drag; every row has `⋯` (44 px); `정보` is a bottom sheet; the
-completion list is docked under the toolbar instead of at the caret; the foot bar keeps
-`사용 안 함 · 확정` in `읽기` only.
+completion list is docked under the toolbar instead of at the caret; the page offers
+`삭제` in both reading and editing modes.
 
 768 and 1024: desktop mode from 1024 (tree 300 + main; `나란히` only if the main pane ≥ 880,
 i.e. not at 1024 with the rail: 1024 − 56 − 300 = 668 → disabled); 768 is app mode (ui §8).
@@ -340,7 +340,7 @@ Keys: ↑/↓ move, → open or first child, ← close or parent, Home/End, type
 F2 rename, Delete → trash (dialog), Shift+F10 / menu key → the row's menu, `*` nothing.
 
 Row menu (also `⋯`): `열기` · `이름 바꾸기` · `옮기기…` · `복사본 만들기` · `고정`/`고정 해제` ·
-`삭제` (also `사용 안 함` for an AI-built page; nothing but `열기` for `index.md`). Folder: `새 노트`
+`삭제` (only `열기` for `index.md`). Folder: `새 노트`
 · `새 폴더` · `이름 바꾸기` · `옮기기…` · `삭제`. System folder: `새 노트` only.
 
 Drag (desktop pointer only, the pattern of `explorer.js`): a page or a person's folder onto a
@@ -355,10 +355,10 @@ keyboard and phone path and does the same.
 Breadcrumb (`위키 / 폴더 / …`, each a button filtering the tree), title `h2` (as today; in
 editing modes a pencil button = rename), kind chip, state chips, segment, save state
 (`저장됨` / `● 저장 안 됨` / `저장 중` / `초안 보관됨 14:03`), `저장` (primary only when dirty),
-`정보`, `⋯`. Foot bar: in `읽기` as today minus `고치기` (`사용 안 함` · `확정`/`확정 취소`); in
-editing modes the hint line (§3.8), counts, and `확정`. Kept hooks: `wk-edit` (the `편집` item),
+`정보`, `⋯`. Reading and editing both offer `삭제`. The reading view includes `확정`/`확정 취소`.
+Editing modes include the hint line (§3.8), counts, and `확정`. Kept hooks: `wk-edit` (the `편집` item),
 `wk-save`, `wk-text` (the textarea), `wk-cancel-edit` (`⋯` → `변경 취소`), `wk-title`,
-`wk-back`, `wk-review`, `wk-reject`, `wk-restore`.
+`wk-back`, `wk-review`, `wk-restore`.
 
 ### 4.4 Info pane (`wikiview.js`)
 
@@ -484,7 +484,7 @@ Cut: graph view, unlinked mentions (§14).
 | person's or edited, `draft`, in a system folder | `직접 쓴 문서` (unchanged) | `draft`, `human` |
 | note, `draft` | **`작성 중`** (plain chip) | `draft`, `human`, kind `note` → assumption |
 | any, `reviewed` | `확정` (good) | `reviewed` → confirmed knowledge |
-| any, `rejected` | `사용 안 함` | not indexed |
+| legacy `rejected` | ordinary list, `초안으로 복원` or `삭제` | excluded until explicitly restored |
 | stale | `원본 바뀜` (warn), as today | `stale` |
 
 A person's note is trusted by the analyst only after `확정` — one click, the same gate as for AI

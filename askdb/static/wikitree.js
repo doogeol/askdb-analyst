@@ -59,8 +59,7 @@ export function chipOf(p) {
 
 // The word of that chip, for every place that says the state of a page (the chip, 속성 › 상태).
 export function stateWord(p) {
-  if (p.kind === "index") return null;
-  if (p.status === "rejected") return "사용 안 함";
+  if (p.kind === "index" || p.status === "rejected") return null;
   if (p.stale) return "원본 바뀜";
   if (p.status === "reviewed") return "확정";
   if (p.kind === "note") return "작성 중";
@@ -634,9 +633,7 @@ export function createTree(host) {
         ...ao.itemItems("wiki", [p.path]),
         { label: "마인드맵 만들기", icon: "mindmap", onSelect: () => host.mindmap({ type: "notes", paths: [p.path] }, { what: `노트 '${p.title}'`, title: p.title }) },
         "sep",
-        p.built && (p.status === "rejected"
-          ? { label: "되살리기", icon: "history", onSelect: () => host.restore(p) }
-          : { label: "사용 안 함", icon: "archive", onSelect: () => host.reject(p) }),
+        p.status === "rejected" && { label: "초안으로 복원", icon: "history", onSelect: () => host.restore(p) },
         { label: "삭제", icon: "trash", danger: true, hint: "Delete", onSelect: () => remove(row) },
       ];
     } else if (row.system) {

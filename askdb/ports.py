@@ -194,7 +194,7 @@ def hello(port: int, secret: str, timeout: float = HELLO_SECONDS) -> dict | None
 
 def running(folder) -> dict | None:
     """The askdb already serving `folder` for this account, checked; None (and the stale file
-    removed) when there is none. Keys: port, url, ticket, pid."""
+    removed) when there is none. The first releases did not report a version."""
     found = read_runtime(folder)
     if found is None:
         return None
@@ -204,5 +204,5 @@ def running(folder) -> dict | None:
         return None
     url = f"http://127.0.0.1:{found['port']}/"
     ticket = answer.get("ticket")
-    return {"port": found["port"], "pid": found["pid"], "url": url,
+    return {"port": found["port"], "pid": found["pid"], "url": url, "version": answer.get("version"),
             "open": f"{url}?ticket={ticket}" if isinstance(ticket, str) and ticket else url}

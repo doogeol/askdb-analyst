@@ -111,7 +111,7 @@ unless said otherwise.
 | Window `blur` | `flush` (cheap; the other window may be the second tab). |
 | `visibilitychange → hidden`, `pagehide` | `flushOut(edit)`: no `settle()` (the page may be frozen next), `doSave` with `keepalive: true` when `new Blob([json]).size <= 60000`, else a normal fetch. |
 | `beforeunload` | `flushOut` for every unsaved edit. `e.preventDefault()` (the browser's prompt) only if for some edit: a hold other than `sync` is set, or the save did not fit keepalive, or an upload runs. With everything saved or safely in flight there is no prompt. |
-| Before `확정`·`확정 취소`·`사용 안 함`·`새 초안으로 바꾸기`·`그대로 두기` (`send`) | `await saveNow`; not saved → toast "저장하지 못한 글이 있어 할 수 없습니다." (replaces `먼저 저장하세요`). The action then uses `edit.sha`. The `data-tip` "먼저 저장하세요" on `확정` goes. |
+| Before `확정`·`확정 취소`·`새 초안으로 바꾸기`·`그대로 두기` (`send`) | `await saveNow`; not saved → toast "저장하지 못한 글이 있어 할 수 없습니다." (replaces `먼저 저장하세요`). The action then uses `edit.sha`. The `data-tip` "먼저 저장하세요" on `확정` goes. |
 | Before rename, move, duplicate, 속성 (`setProps`), print, `이전 버전` | `await saveNow`. Rename and move go on even if it failed: the existing `moved` → `retitleText` → `keepDraft` path carries unsaved text. Duplicate and print wait for the save or say why not. |
 | Delete | no flush; `dropUnder` as today. |
 

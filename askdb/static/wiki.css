@@ -35,9 +35,6 @@
 .wk-row[aria-current]>.chip:not(.good,.warn,.crit,.info){background:var(--bg-raised)}
 .wk-name{flex:1;min-width:0;overflow-wrap:anywhere}
 .wk-row>.chip{flex:none}
-.wk-rejected{display:flex;align-items:center;gap:var(--sp-1)}
-.wk-rejected>.wk-row{flex:1;min-width:0;color:var(--ink2)}
-.wk-rejected>.btn{flex:none}
 .wk-note{padding:var(--sp-1) var(--sp-2)}
 
 /* the page: head, scroll and foot bar keep one left edge, the 720 column centred in the pane */
@@ -87,7 +84,7 @@
 
 /* the foot bar: 사용 안 함 on the left, 확정 on the right (the editor's foot is in wikiedit.css) */
 .wk-foot{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--sp-2);padding:var(--sp-3) var(--wk-pad);border-top:1px solid var(--line);background:var(--bg)}
-.wk-foot>.wk-away{margin-right:auto}
+.wk-foot>.wk-delete-page{color:var(--crit)}
 
 /* the build dialog */
 .wk-scope{display:flex;flex-direction:column;max-height:240px;overflow:auto}
@@ -105,7 +102,6 @@
 :root[data-mode=app] .wk-head{padding-top:var(--sp-3)}
 :root[data-mode=app] .wk-scroll{gap:var(--sp-5)}
 :root[data-mode=app] .wk-foot>.btn{flex:1 1 auto}
-:root[data-mode=app] .wk-foot>.wk-away{margin-right:0}
 @media (max-width:599px){:root[data-mode=app] .wk-page{--wk-gut:var(--sp-4)}}
 /* a short screen (200 % zoom, a phone on its side, the keyboard up): the page column is the scroller, so the head and the
    bar scroll away with the text and the foot sticks to the bottom; the text keeps a height it can be used at */

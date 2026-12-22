@@ -130,9 +130,9 @@ def test_wiki_delete_undo_restores_original_notes(workspace, tmp_path, count):
         assert note.read_bytes() == body
 
 
-@pytest.mark.parametrize("how", ["row", "key", "mixed", "reviewed", "rejected", "fresh"])
+@pytest.mark.parametrize("how", ["row", "key", "mixed", "single", "reviewed", "rejected", "direct", "fresh"])
 def test_wiki_direct_delete_for_every_author(workspace, tmp_path, how):
-    from askdb import wiki, wiki_fs
+    from askdb import __version__, wiki, wiki_fs
     from askdb.config import Project
 
     page = workspace()
@@ -144,11 +144,15 @@ def test_wiki_direct_delete_for_every_author(workspace, tmp_path, how):
     built = "terms/정산.md"
     human = wiki_fs.new_note(project, "", "사람")
     ai = wiki_fs.new_ai_page(project, "", "새 AI 노트", "본문", "example")
-    if how in ("reviewed", "rejected"):
-        wiki.act(project, built, None, "review" if how == "reviewed" else "reject", None)
+    if how == "reviewed":
+        wiki.act(project, built, None, "review", None)
+    elif how == "rejected":
+        entry = wiki.find(project, built)
+        wiki.write_file(entry.path, wiki.rewrite(entry, {**entry.meta, "status": "rejected"}))
     assert wiki.detail(project, built)["built"]
     paths = [built, human, ai]
     page.click("#tabs [data-view=wiki]")
+    sync_api.expect(page.locator('[data-key="wk-app-version"]')).to_have_text(f"v{__version__}")
 
     def reveal(path):
         parent = path.rsplit("/", 1)[0]
@@ -169,8 +173,11 @@ def test_wiki_direct_delete_for_every_author(workspace, tmp_path, how):
         targets = [fresh]
         page.click("[data-key=wk-more]:visible")
         page.locator("[data-key=wk-menu-delete]").click(timeout=2500)
-    elif how == "mixed":
-        targets = paths[:]
+    elif how == "direct":
+        row.click()
+        page.click("[data-key=wk-delete-page]:visible")
+    elif how in ("mixed", "single"):
+        targets = paths[:] if how == "mixed" else [built]
         rows = [reveal(path) for path in targets]
         page.locator(".wk-tbar").get_by_role("button", name="여러 개 선택", exact=True).click()
         for item in rows:
@@ -184,6 +191,7 @@ def test_wiki_direct_delete_for_every_author(workspace, tmp_path, how):
         page.locator("[data-key=wk-menu-delete]").click(timeout=2500)
     else:
         row.click(button="right")
+        assert not page.locator("#menu").get_by_text("사용 안 함", exact=True).count()
         page.locator("#menu").get_by_text("삭제", exact=True).click(timeout=2500)
 
     page.wait_for_selector("#dlg[open] [data-key=wt-ok]", timeout=2500)
@@ -733,3 +741,42 @@ def test_long_chat_pages_and_search_jump(workspace):
     thread.get_by_role("button", name="최신 문답으로").click()
     thread.get_by_text("전체 102건 중 53~102번째 문답").wait_for()
     assert not errors
+
+
+@pytest.mark.parametrize("width", [1366, 390])
+def test_wiki_delete_unsaved_ai_document_from_editor(workspace, tmp_path, width):
+    """Delete the last AI-built document from its editor, including when the tree is hidden."""
+    from askdb import wiki, wiki_fs
+    from askdb.config import Project
+
+    page = workspace(width=width, height=780)
+    project = Project(tmp_path / "work" / "shop")
+    wiki.write_pages(project, [{"kind": "term", "title": "정산", "key": "term-sales", "body": "composed",
+                                "tentative": False, "block": lambda link: "AI가 정리한 내용입니다.\n",
+                                "sources": [{"source": "s", "path": "p.md", "lines": "1-2", "sha256": "x"}]}],
+                     True, set())
+    path = "terms/정산.md"
+    note = project.wiki / path
+    original = note.read_bytes()
+    assert wiki.detail(project, path)["built"]
+    errors, mutations = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda req: mutations.append(req.url) if req.method == "POST" and "/wiki/" in req.url else None)
+    page.evaluate("(path) => {location.hash = '#/shop/wiki/' + path;}", path)
+    page.click(".wk-modes label:has-text('마크다운')")
+    editor = page.locator("textarea.wk-text").first
+    editor.fill("")  # It cannot be saved. The trash should keep the last saved file.
+    page.locator("[data-key=wk-delete-page]:visible").click(timeout=3500)
+    dialog = page.locator("#dlg[open]")
+    sync_api.expect(dialog).to_contain_text("마지막 저장본")
+    assert "사용 안 함" not in dialog.inner_text()
+    with page.expect_response("**/wiki/tree/delete-many") as deleted:
+        dialog.locator("[data-key=wt-ok]").click()
+    assert deleted.value.ok and deleted.value.json()["removed"] == [path]
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    undo.wait_for()
+    assert not note.exists() and len(wiki_fs.trash(project)["items"]) == 1
+    assert not any("/wiki/pages/" in url for url in mutations)
+    undo.click()
+    page.locator("#toasts").get_by_text("되살렸습니다", exact=True).wait_for()
+    assert note.read_bytes() == original and not errors

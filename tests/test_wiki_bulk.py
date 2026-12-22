@@ -94,6 +94,24 @@ def test_bulk_delete_without_a_sha_checks_nothing_and_a_gone_path_only_fails_its
         assert post(c, API + "/tree/delete-many", {"items": [{"path": a, "type": "page"}] * 501}).status_code == 400
 
 
+def test_delete_many_accepts_a_full_selection_of_long_korean_paths(project):
+    """A 500-page selection exceeds the default JSON limit even with no body text."""
+    with client(project.root.parent) as c:
+        kept = note(c, "", "다른 문서")
+        target = note(c, "", "선택한 문서")
+        # Other pages were removed in another tab. Report each one and still delete the selected note.
+        items = [{"path": f"terms/{'가나다라' * 9}{i}.md", "type": "page"} for i in range(499)]
+        items.append({"path": target, "type": "page"})
+        url = API + "/tree/delete-many"
+        response = post(c, url, {"items": items})
+        assert len(response.request.content) > 65536
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["removed"] == [target] and len(result["failed"]) == 499
+        assert (project.wiki / kept).exists() and not (project.wiki / target).exists()
+        assert post(c, url, {"items": items, "padding": "x" * (1024 * 1024)}).status_code == 413
+
+
 def test_a_delete_that_was_made_is_not_reported_as_failed_when_the_search_index_fails(project, monkeypatch):
     """The owner's stale tree: the folder went to the trash, then the warehouse refused the index refresh and the reply
     was a 500, so the window kept showing the folder. The change is what the reply says."""

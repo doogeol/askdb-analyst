@@ -124,6 +124,7 @@ BODY_RULES = [
     ("PUT", re.compile(r"/api/projects/[^/]+/wiki/templates/[^/]+"), JSON, MAX_DRAFT),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/requests"), JSON, MAX_DRAFT),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/confirm"), JSON, 4_000_000),  # 초안 모두 확정: path and sha of each page
+    ("POST", re.compile(r"/api/projects/[^/]+/wiki/tree/delete-many"), JSON, 1024 * 1024),  # 500 UTF-8 paths and SHAs
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/ai"), JSON, MAX_WIKI),  # the text the editor holds
     ("PUT", re.compile(r"/api/projects/[^/]+/wiki/drafts/.+"), JSON, MAX_DRAFT),
     ("POST", re.compile(r"/api/projects/[^/]+/wiki/history/.+"), JSON, MAX_DRAFT),
@@ -379,6 +380,21 @@ def maintenance_refusal(state: dict, method: str, path: str) -> tuple[int, str, 
     if state.get("closing") and not (method in ("GET", "HEAD") and path in ("/api/data", "/api/data/move")):
         return 503, "restarting", CLOSING  # the end of a move stays readable until the new app answers
     return None
+
+
+class AppStatic(StaticFiles):
+    """A module from another build can have the same size and ZIP timestamp."""
+
+    def is_not_modified(self, response_headers, request_headers) -> bool:
+        mime = response_headers.get("content-type", "").partition(";")[0].strip().lower()
+        if mime not in ("text/javascript", "application/javascript"):
+            return super().is_not_modified(response_headers, request_headers)
+        # Keep same-release revalidation, but never accept a script by date alone.
+        original = response_headers["etag"].strip('"')
+        tag = f'"{__version__}-{original}"'
+        response_headers["etag"] = tag
+        tags = request_headers.get("if-none-match", "").split(",")
+        return any(value.strip().removeprefix("W/") == tag for value in tags)
 
 
 class Guard:
@@ -1842,7 +1858,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         given = request.headers.get(ports.HELLO_HEADER, "")
         if not launch or not lanaccess.arrived_locally(request.scope) or not hmac.compare_digest(given.encode(), launch.encode()):
             return JSONResponse({"error": "없는 주소입니다.", "code": "not_found"}, 404)
-        return JSONResponse({"askdb": True, "pid": os.getpid(), "port": port, "ticket": new_ticket()})
+        return JSONResponse({"askdb": True, "pid": os.getpid(), "port": port, "version": __version__,
+                             "ticket": new_ticket()})
 
     async def remote_page(request: Request):
         return HTMLResponse(REMOTE_HTML)
@@ -3385,7 +3402,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         return JSONResponse({"error": exc.detail, "code": "http"}, exc.status_code)
 
     base = "/api/projects/{id}"
-    routes = [Route("/", index), Mount("/static", StaticFiles(directory=STATIC)),
+    routes = [Route("/", index), Mount("/static", AppStatic(directory=STATIC)),
               Route(ports.HELLO_PATH, launch_hello), Route(REMOTE_PAGE, remote_page),
               Route(REMOTE_ENTER, remote_enter, methods=["POST"]),
               Route("/api/status", status), Route("/api/notices", notices)]
@@ -3557,6 +3574,9 @@ def reopen_running(place, open_browser: bool, window: str) -> bool:
     found = ports.running(place.path)
     if found is None:
         return False
+    if found.get("version") != __version__:
+        raise SystemExit("다른 버전의 askdb가 이 저장 위치를 사용 중입니다. 작업을 저장한 뒤 기존 askdb 앱과 "
+                         f"서버를 종료하고 새 폴더에서 askdb {__version__}을 다시 실행하세요.")
     print(f"이 저장 위치는 이미 실행 중인 askdb가 쓰고 있습니다: {found['url']}\n그 창을 엽니다.", flush=True)
     if open_browser:
         open_ui(found["open"], window)

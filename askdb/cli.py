@@ -94,7 +94,7 @@ def wiki_command(project: Project, args) -> None:
         if args.action == "set":
             rel = args.path.removeprefix("wiki/")
             folder, _, name = rel.removesuffix(".md").partition("/")
-            action = {"reviewed": "review", "draft": "unreview", "rejected": "reject"}[args.status]
+            action = {"reviewed": "review", "draft": "unreview"}[args.status]
             wiki.act(project, folder, name, action, None)
             wiki.index(project)
             print(f"{rel}: {args.status}")
@@ -771,7 +771,7 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--source", action="append", help="이 자료만 읽기 (반복 가능)")
         if action == "set":
             p.add_argument("path", help="wiki 아래의 경로, 예: terms/순매출.md (MDX 노트는 .mdx)")
-            p.add_argument("status", choices=["reviewed", "draft", "rejected"])
+            p.add_argument("status", choices=["reviewed", "draft"])
     p = actions.add_parser("guide", help="위키 가이드 보기·내보내기·가져오기")
     p.add_argument("what", choices=["show", "export", "import"])
     p.add_argument("project", help="프로젝트 폴더")

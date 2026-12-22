@@ -313,7 +313,7 @@ ORDER BY s.score DESC;
 ```
 askdb wiki plan  <project>                              # documents, parts, calls needed; sends nothing
 askdb wiki build <project> [--minutes N] [--max-calls N] [--source NAME]...
-askdb wiki set   <project> <path> reviewed|draft|rejected
+askdb wiki set   <project> <path> reviewed|draft
 ```
 
 `build` prints one line per event and the result; Ctrl-C finishes the local steps first.
@@ -327,7 +327,7 @@ askdb wiki set   <project> <path> reviewed|draft|rejected
 | `GET …/wiki/pages/{kind}/{name}` | `{path, sha, title, kind, status, origin, stale, text, sources: [{source, path, lines}], proposed: str | null}`. `kind` from the enum, `name` looked up in the folder listing, never joined into a path. |
 | `POST …/wiki/build` | `{sources: [name], minutes}` -> 202. 409 `ai_not_ready` / `no_warehouse` / `busy` (sync or build running). Saves `wiki.sources` to `project.yaml`. |
 | `POST …/wiki/build/cancel` | cancels the task; the local steps still run. |
-| `POST …/wiki/pages/{kind}/{name}` | `{action: "review"|"unreview"|"reject"|"restore"|"accept"|"keep", sha}` or `{action: "edit", text, sha}` (text <= 60,000 characters, replaces everything after the front matter; the page becomes hand-edited). 409 when `sha` is stale. Under `hub.edit`; then `wiki.index`. |
+| `POST …/wiki/pages/{kind}/{name}` | `{action: "review"|"unreview"|"restore"|"accept"|"keep", sha}` or `{action: "edit", text, sha}` (text <= 60,000 characters, replaces everything after the front matter; the page becomes hand-edited). 409 when `sha` is stale. Under `hub.edit`; then `wiki.index`. |
 
 `Hub` gains `wiki` (build state and task). A build does not set `hub.busy`: questions stay
 available and the build waits between calls (3.5 step 3). Sync is refused while a build runs
@@ -336,7 +336,7 @@ available and the build waits between calls (3.5 step 3). Sync is refused while 
 ### 7.3 Screen: nav item 위키 (`#v-wiki`, `static/wiki.js`, icon `i-book`)
 
 Vocabulary: 위키; 문서 (page); 용어 / 규칙 / 주제 / 자료 개요; **AI 초안** (`draft`, ai) /
-**확정** (`reviewed`) / **사용 안 함** (`rejected`) / **원본 바뀜** (`stale`) / 직접 쓴 문서 (human).
+**확정** (`reviewed`) / **원본 바뀜** (`stale`) / 직접 쓴 문서 (human).
 Nav order: 질문, 자료, **위키**, 기준, SQL, 설정; a `.count` badge = AI 초안 + 원본 바뀜.
 
 **Desktop mode**: two panes inside the view.
@@ -350,7 +350,7 @@ Nav order: 질문, 자료, **위키**, 기준, SQL, 설정; a `.count` badge = A
 |   순매출          AI 초안   |  1. shop/policy.md 12~15행  "순매출은 …"        |
 |   객단가          확정      | 관련  환불 정책 · 매출 인식                      |
 | 규칙 5 …                    | 메모 …                                          |
-| 주제 4 …  자료 개요 2 …     |            [사용 안 함] [고치기]  [확정] (primary)|
+| 주제 4 …  자료 개요 2 …     |            [삭제]       [고치기]  [확정] (primary)|
 ```
 
 - List pane 320px: client-side title filter, `.seg` filter, groups by kind with counts, rows
@@ -364,8 +364,8 @@ Nav order: 질문, 자료, **위키**, 기준, SQL, 설정; a `.count` badge = A
 - 원본 바뀜: `.callout.warn` "이 문서를 쓴 뒤 원본 자료가 바뀌었습니다." + "새 초안 보기" (shows
   `proposed` under the current text) + "새 초안으로 바꾸기" / "그대로 두기".
 - "고치기": the page text in a `textarea` (`.field`), "저장" / "취소"; help line "고친 문서는
-  askdb가 덮어쓰지 않습니다." 사용 안 함 asks: "'순매출'을 쓰지 않을까요? 다시 만들지 않으며 질문에도
-  쓰이지 않습니다." Rejected pages are listed last under "사용 안 함 N" with "되살리기".
+  askdb가 덮어쓰지 않습니다." Legacy `rejected` pages stay in the regular list. They remain excluded from answers
+  until explicitly restored as drafts with **초안으로 복원**. **삭제** moves them to the trash.
 - "위키 만들기" opens a dialog: scope checkboxes per source with document counts; plan line
   "문서 12개 · 모델 호출 약 34회 (이미 읽은 부분 제외)"; "시간 한도" select 30분 / 1시간 (default) /
   3시간; the sentence of 5.2; primary "시작". Disabled with the visible reason when the AI is not

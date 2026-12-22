@@ -337,6 +337,13 @@ def test_ownership(project, scripted):
     assert "14일" in taken.block and taken.status == "draft" and taken.owned
 
 
+def old_excluded_page(project, path):
+    """A document excluded on disk by a version before 0.8.14.7."""
+    entry = wiki.find(project, path)
+    wiki.write_file(entry.path, wiki.rewrite(entry, {**entry.meta, "status": "rejected"}))
+    wiki.write_index(project)
+
+
 def test_human_rejected_and_orphaned_pages(project, scripted):
     extra = GLOSSARY + "주제 버릴 것: 곧 없어질 설명이다.\n"
     change(project, "glossary.md", extra)
@@ -344,7 +351,7 @@ def test_human_rejected_and_orphaned_pages(project, scripted):
     # a page a person wrote, with no front matter, under the name a note would take
     (project.wiki / "rules" / "환불_제외.md").unlink()
     (project.wiki / "rules" / "mine.md").write_text("# 환불 제외\n직접 쓴 글\n", encoding="utf-8")
-    wiki.act(project, "topics", "환불_처리", "reject", None)
+    old_excluded_page(project, "topics/환불_처리.md")
     result = build(project)
     assert (project.wiki / "rules" / "mine.md").read_text(encoding="utf-8") == "# 환불 제외\n직접 쓴 글\n"
     assert not (project.wiki / "rules" / "환불_제외.md").exists() and result["pages"]["waiting"] == 1
@@ -527,7 +534,7 @@ def test_warehouse(project, scripted):
     wiki.act(project, "terms", "순매출", "review", None)
     assert wiki.index(project)
     assert ["순매출", "reviewed"] in rows(project, "SELECT title, status FROM docs.wiki('순매출')")
-    wiki.act(project, "terms", "순매출", "reject", None)
+    old_excluded_page(project, TERM)
     wiki.index(project)
     assert "순매출" not in [r[0] for r in rows(project, "SELECT title FROM docs.wiki('순매출')")]
     # a full sync into a second copy gives the same
@@ -921,7 +928,11 @@ def test_web_page_actions(project, held):
         assert ["순매출", "reviewed"] in rows(project, "SELECT title, status FROM docs.wiki('순매출')")
         assert "확정" in text(project, "index.md")
         assert act("unreview")["status"] == "draft"
-        assert act("reject")["status"] == "rejected"
+        before = c.get(url).json()
+        assert post(c, url, {"action": "reject", "sha": before["sha"]}).status_code == 400
+        assert c.get(url).json()["sha"] == before["sha"]
+        old_excluded_page(project, TERM)
+        assert c.get(url).json()["status"] == "rejected"
         assert "순매출" not in text(project, "index.md").split("## 용어")[-1].split("##")[0]
         assert act("restore")["status"] == "draft"
         long = "# 순매출\n" + "가" * 59_000 + "\n"  # more than the 64 KB of other routes
@@ -1037,7 +1048,7 @@ def test_save_keeps_reviewed(project, scripted):
     assert page(project, TERM).status == "reviewed"
     wiki.index(project)
     assert ["순매출", "reviewed"] in rows(project, "SELECT title, status FROM docs.wiki('순매출')")
-    wiki.act(project, "terms", "순매출", "reject", None)
+    old_excluded_page(project, TERM)
     saved(project, TERM, "# 다시\n")
     assert page(project, TERM).status == "rejected"
 
