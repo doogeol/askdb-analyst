@@ -64,6 +64,8 @@ jobs:
           $env:ASKDB_TEST_POWERSHELL = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
           if (!(Test-Path $env:ASKDB_TEST_POWERSHELL)) { throw "Missing Windows PowerShell" }
           python -m pytest -v --tb=short tests/test_outlook_live.py tests/test_mail_view.py tests/test_parallel_sources.py tests/test_mail_report.py tests/test_pst.py tests/test_pick.py tests/test_web_pick.py tests/test_repo_publish.py::test_selected_sync_preserves_unselected_repository_and_folder_snapshots tests/test_release_notes.py
+      - name: Check live website reading after a browser restart
+        run: python -m pytest -v -rs --tb=short tests/test_live_render.py -k live_check
   release:
     needs: [build, outlook]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

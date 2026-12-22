@@ -315,3 +315,91 @@ def test_wildcard_hosts_are_not_used_for_a_public_source(monkeypatch):
     assert plan.wildcards == [] and not plan.permits("https://x.api.test/") and plan.notes
     plan = webrender.plan("https://site.test/", "private", extra=["*.api.test"], cdns=())
     assert plan.permits("https://x.api.test/")
+
+
+def _retry_in_short_temp(tmp_path, monkeypatch, browser):
+    """The first start times out. A Korean TEMP path triggers a clean profile retry."""
+    import tempfile
+
+    temp = tmp_path / "사용자 임시 폴더"
+    temp.mkdir()
+    (tmp_path / "ProgramData").mkdir()
+    short = tmp_path / "ProgramData" / "askdb" / "tmp"
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.setattr(webrender, "_short_root", lambda: short)
+    monkeypatch.setattr(webrender, "_SWEPT", [True])
+    monkeypatch.setattr(webrender, "_kill_leftovers", lambda: 0)
+    monkeypatch.setattr(webrender, "_GOOD", {})
+    monkeypatch.setattr(webrender, "_RECENT", {})
+    monkeypatch.setattr(webrender, "find", lambda fresh=False: browser)
+    original = webrender._try
+    variants = []
+
+    def retry(browser, plan, transport, variant, *args):
+        variants.append(variant)
+        if variant == "base":
+            return webrender.Attempt(variant, kind="timeout"), None, None, None
+        return original(browser, plan, transport, variant, *args)
+
+    monkeypatch.setattr(webrender, "_try", retry)
+    return temp, short, variants
+
+
+@pytest.mark.usefixtures("drivable_browser")
+def test_live_check_retries_with_a_real_browser_when_short_folder_is_missing(spa, tmp_path, monkeypatch):
+    from test_web import client, post
+
+    project = register(tmp_path / "ws" / "shop", spa)
+    webrender.close_idle()
+    _, short, variants = _retry_in_short_temp(tmp_path, monkeypatch, webrender.find())
+    assert not short.exists()
+    try:
+        with client(project.root.parent) as c:
+            result = post(c, "/api/projects/shop/sources/앱/live-check")
+        assert result.status_code == 200 and result.json()["ok"], result.text
+        assert result.json()["chars"] > 0 and "/api/data" in spa.requests
+        assert variants == ["base", "fresh"]
+    finally:
+        webrender.close_idle()
+    assert short.is_dir() and not list(short.glob(webrender.PREFIX + "*"))
+
+
+@pytest.mark.parametrize("failure", ["missing", "blocked", "unwritable"])
+def test_live_check_handles_a_profile_directory_failure(spa, tmp_path, monkeypatch, failure):
+    from test_web import client, post
+    import tempfile
+
+    project = register(tmp_path / "ws" / "shop", spa)
+    browser = webrender.Browser(str(tmp_path / "missing.exe"), "Microsoft Edge")
+    temp, short, variants = _retry_in_short_temp(tmp_path, monkeypatch, browser)
+    monkeypatch.setattr(webrender, "policies", lambda browser: {})
+    monkeypatch.setattr(webrender, "installed", lambda: [])
+    monkeypatch.setattr(webrender, "_transport", lambda: "port")
+    if failure == "blocked":
+        short.parent.mkdir(parents=True)
+        short.write_text("not a directory", encoding="utf-8")
+    original = tempfile.mkdtemp
+    profiles = []
+
+    def observed(*args, **kwargs):
+        if kwargs.get("prefix") == webrender.PREFIX:
+            if failure == "unwritable":
+                raise PermissionError(13, "access denied", str(temp))
+            path = original(*args, **kwargs)
+            profiles.append(path)
+            return path
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", observed)
+    with client(project.root.parent) as c:
+        result = post(c, "/api/projects/shop/sources/앱/live-check")
+    assert result.status_code == 200 and not result.json()["ok"], result.text
+    assert variants == ["base", "fresh"]
+    reason = result.json()["reason"]
+    assert str(tmp_path) not in reason and "내부 오류" not in reason
+    if failure == "unwritable":
+        assert "임시 폴더" in reason and "권한" in reason
+    else:
+        from pathlib import Path
+        assert len(profiles) == 1 and not Path(profiles[0]).exists()
+        assert Path(profiles[0]).parent == (short if failure == "missing" else temp)

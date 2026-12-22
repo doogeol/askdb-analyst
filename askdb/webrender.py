@@ -145,6 +145,13 @@ class RenderError(Exception):
     """The page could not be drawn. The text is safe to show (no address details beyond the host)."""
 
 
+class ProfileError(RenderError):
+    """Neither the system temp folder nor the optional short location is usable."""
+
+
+PROFILE_ERROR = "브라우저 임시 폴더를 만들지 못했습니다. 임시 폴더의 쓰기 권한과 디스크 여유 공간을 확인하세요."
+
+
 class Busy(RenderError):
     """A browser check is already running."""
 
@@ -572,10 +579,42 @@ def _short_root() -> Path | None:
     return None
 
 
+def _default_temp() -> str:
+    try:
+        return tempfile.gettempdir()
+    except OSError:
+        return ""
+
+
+def _safe_short(root: Path) -> bool:
+    # The two app-owned directories can be under the shared ProgramData folder.
+    return not (osdep.unsafe_destination(root.parent) or osdep.unsafe_destination(root))
+
+
+def _new_profile(root: Path | None) -> Path:
+    """Try the preferred location, then the other one. Only create askdb's directories.
+    Every attempt gets a unique profile, never an existing browser's user data.
+    """
+    for folder in dict.fromkeys((root, None) if root else (None, _short_root())):
+        try:
+            if folder is None:
+                return Path(tempfile.mkdtemp(prefix=PREFIX))
+            if not _safe_short(folder):
+                continue
+            folder.parent.mkdir(mode=0o700, exist_ok=True)
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if _safe_short(folder):
+                return Path(tempfile.mkdtemp(prefix=PREFIX, dir=str(folder)))
+        except OSError:
+            continue
+    raise ProfileError(PROFILE_ERROR)
+
+
 def _roots() -> list[Path]:
-    out = [Path(tempfile.gettempdir())]
+    temp = _default_temp()
+    out = [Path(temp)] if temp else []
     short = _short_root()
-    if short and short.is_dir():
+    if short and _safe_short(short) and short.is_dir():
         out.append(short)
     return out
 
@@ -669,7 +708,7 @@ class Run:
                  root: Path | None = None):
         self.browser, self.transport = browser, transport
         self.started = time.monotonic()
-        self.profile = Path(tempfile.mkdtemp(prefix=PREFIX, dir=str(root) if root else None))
+        self.profile = _new_profile(root)
         self.proc = self.job = None
         self.ours: tuple[int, int] | None = None
         args = [browser.path, f"--user-data-dir={self.profile}", *flags]
@@ -1477,7 +1516,7 @@ def scrub(text: str) -> str:
     no addresses, host names or mail addresses (company sites included); 127.0.0.1 stays."""
     out = str(text)
     folders = {str(Path.home()), os.environ.get("USERPROFILE", ""), os.environ.get("LOCALAPPDATA", ""),
-               tempfile.gettempdir()}
+               _default_temp()}
     for value in sorted(filter(lambda v: len(v) > 3, folders), key=len, reverse=True):
         out = re.sub(re.escape(value), "<폴더>", out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<메일>", out)
@@ -1603,7 +1642,7 @@ VARIANTS = {"base": "기본 설정", "fresh": "새 프로필로 다시", "gpu": 
 class Attempt:
     """One start of the browser and what was seen of it."""
     variant: str
-    kind: str = ""  # ok, start, exited, no port, handshake, refused, closed, timeout, protocol
+    kind: str = ""  # ok, start, profile, exited, no port, handshake, refused, closed, timeout, protocol
     code: int | None = None
     port_after: float | None = None  # seconds until the DevToolsActivePort file was there
     handshake: str = ""
@@ -1621,6 +1660,7 @@ class Attempt:
         text = {
             "ok": "됨",
             "start": f"실행하지 못함: {self.error}",
+            "profile": PROFILE_ERROR,
             "exited": f"브라우저가 {self.waited:.1f}초 만에 끝남, {exit_text(self.code or 0)}",
             "no port": f"브라우저는 실행 중이지만 {self.waited:.0f}초 동안 DevTools 주소 파일(DevToolsActivePort)이 생기지 않음",
             "handshake": f"{port}연결이 거절됨: {self.handshake or '이유 없음'}",
@@ -1681,7 +1721,7 @@ def _variant_flags(variant: str, base: list[str]) -> list[str]:
 def _follow(attempt: Attempt, browser: Browser, hard) -> list[str]:
     """The variants worth trying after `attempt` failed: none against a policy (nothing gets around one), none
     when Windows refused to run the browser at all or a firewall refused the loopback connection."""
-    if hard or attempt.kind in ("start", "refused"):
+    if hard or attempt.kind in ("start", "refused", "profile"):
         return []
     if attempt.kind == "exited":
         # each ends at once: cheap to try. Old headless only where the browser still has it (before 132).
@@ -1699,9 +1739,12 @@ def _try(browser: Browser, the_plan: Plan, transport: str, variant: str, deadlin
     root = None
     if variant == "fresh":
         _kill_leftovers()
-        root = _short_root() if path_trouble(tempfile.gettempdir()) else None
+        root = _short_root() if path_trouble(_default_temp()) else None
     try:
         run = Run(browser, _variant_flags(variant, flags(the_plan)), transport, root=root)
+    except ProfileError:
+        attempt.kind = "profile"
+        return attempt, None, None, None
     except RenderError as exc:
         attempt.kind, attempt.error = "start", scrub(str(exc).split(": ", 1)[-1])
         return attempt, None, None, None
@@ -1754,6 +1797,8 @@ def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) ->
     kinds = {a.kind for a in attempts}
     codes = {a.code & 0xFFFFFFFF for a in attempts if a.kind == "exited" and a.code is not None}
     exe = Path(browser.path.replace("\\", "/")).name or browser.name
+    if "profile" in kinds:
+        return PROFILE_ERROR
     if "start" in kinds:
         out = (f"Windows가 브라우저 실행 자체를 막았습니다(실행 제한 정책이나 보안 프로그램). IT 담당자에게 askdb가 {exe}를 "
                "실행하도록 허용해 달라고 요청하세요.")
@@ -1790,6 +1835,8 @@ def _cause(browser: Browser, attempts: list, found: dict, offer: bool = True) ->
 def explain(browser: Browser, attempts: list, found: dict) -> str:
     """The message of a page that was not drawn because the browser could not be driven: what failed (every
     try), the most likely cause, what to do, and where the diagnosis is."""
+    if any(a.kind == "profile" for a in attempts):
+        return PROFILE_ERROR
     tried = " · ".join(f"{a.title}: {a.reason()}" for a in attempts) or "시작할 시간이 없었음"
     return (f"{browser.label} 브라우저를 화면 없이 열어 제어하지 못해 이 페이지를 읽지 않았습니다(요청마다 확인할 수 없는 "
             f"방식으로는 읽지 않습니다). 시도: {tried}. {_cause(browser, attempts, found)} 자세히: {DIAGNOSE_HINT}")
@@ -2123,7 +2170,8 @@ def _diagnose(progress=None) -> dict:
                       (policy_sentence(hard[0], browser.label) + " " if hard else "")
                       + (f"찾은 정책: {listed}" if listed else "관련 정책 없음")
                       + (f" · 막을 수 있는 정책: {', '.join(maybe)}" if maybe and not hard else "")))
-        trouble = path_trouble(tempfile.gettempdir())
+        temp = _default_temp()
+        trouble = path_trouble(temp) if temp else "기본 임시 폴더를 사용할 수 없음"
         short = _short_root()
         add(_step("temp", "임시 폴더", not trouble or short is not None,
                   "문제 없음" if not trouble else f"{trouble}: 다시 시도할 때 짧은 영문 경로를 씀" if short
@@ -2149,7 +2197,7 @@ def _diagnose(progress=None) -> dict:
                 if session is not None:
                     good = (attempt, run, channel)
                     break
-                if attempt.kind == "start":
+                if attempt.kind in ("start", "profile"):
                     break
             last = good[0] if good else attempts[-1] if attempts else None
             if transport == "port" and last is not None:
