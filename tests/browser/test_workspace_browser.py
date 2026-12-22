@@ -130,6 +130,107 @@ def test_wiki_delete_undo_restores_original_notes(workspace, tmp_path, count):
         assert note.read_bytes() == body
 
 
+@pytest.fixture
+def editing_note(workspace, tmp_path):
+    from askdb.config import Project
+
+    page = workspace()
+    folder = Project(tmp_path / "work" / "shop").wiki / "drafts"
+    folder.mkdir(parents=True)
+    note, other = folder / "memo.md", folder / "other.md"
+    note.write_text("# 메모\n\n마지막 저장본\n", encoding="utf-8")
+    other.write_text("# 다른 노트\n", encoding="utf-8")
+    (folder.parent / "keep.md").write_text("# 그대로\n", encoding="utf-8")
+    page.click("#tabs [data-view=wiki]")
+    branch = page.locator('[data-key="wk-f drafts"]')
+    if branch.get_attribute("aria-expanded") == "false":
+        branch.click()
+    row = page.locator('[data-key="wk-p drafts/memo.md"]')
+    row.click()
+    page.click(".wk-modes label:has-text('마크다운')")
+    box = page.locator("textarea.wk-text").first
+    box.wait_for()
+    return page, note, row, box
+
+
+@pytest.mark.parametrize("which", ["note", "folder", "selection"])
+def test_wiki_delete_unsavable_text_without_saving_first(editing_note, which):
+    page, note, row, box = editing_note
+    other = note.with_name("other.md")
+    saved = note.read_bytes()
+    box.fill("")  # An empty note cannot be saved, even manually.
+    box.press("Control+s")
+
+    def delete():
+        if which == "selection":
+            page.locator(".wk-tbar").get_by_role("button", name="여러 개 선택", exact=True).click()
+            row.click()
+            page.locator('[data-key="wk-p drafts/other.md"]').click()
+            page.locator(".wk-pickbar").get_by_role("button", name="삭제", exact=True).click()
+        else:
+            target = row if which == "note" else page.locator('[data-key="wk-f drafts"]')
+            target.press("Delete")
+        page.wait_for_selector("#dlg[open] [data-key=wt-ok]", timeout=2500)
+        assert "마지막 저장본" in page.inner_text("#dlg")
+
+    delete()
+    if which == "note":
+        page.get_by_role("button", name="취소", exact=True).click()
+        assert box.input_value() == "" and note.read_bytes() == saved
+        delete()
+    page.click("#dlg [data-key=wt-ok]")
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    undo.wait_for()
+    assert not page.locator("#dlg[open]").count()
+    assert not note.exists() and other.exists() == (which == "note")
+    undo.click()
+    page.locator("#toasts").get_by_text("되살렸습니다", exact=True).wait_for()
+    assert note.read_bytes() == saved and other.exists()
+    assert not page.locator("[data-key=wk-resume-draft]").count()
+
+
+def test_wiki_delete_failure_keeps_edits(editing_note):
+    page, note, row, box = editing_note
+    box.fill("  ")
+    row.press("Delete")
+    page.wait_for_selector("#dlg[open] [data-key=wt-ok]", timeout=2500)
+    note.write_text("# 다른 창에서 저장\n", encoding="utf-8")
+    page.click("#dlg [data-key=wt-ok]")
+    page.locator("#toasts").get_by_text("하지 못했습니다", exact=False).wait_for()
+    assert note.read_text(encoding="utf-8") == "# 다른 창에서 저장\n"
+    assert box.input_value() == "  "
+
+
+def test_wiki_delete_receives_the_save_already_in_flight(editing_note):
+    page, note, row, box = editing_note
+    # The server has committed a save but the editor has not received its new revision yet.
+    page.evaluate("""() => {
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await original(...args);
+            if (String(args[0]).includes("/wiki/pages/") && args[1]?.method === "POST") {
+                await new Promise(resolve => { window.finishSave = resolve; });
+            }
+            return response;
+        };
+    }""")
+    box.fill("# 저장 중인 노트")
+    box.press("Control+s")
+    page.wait_for_function("() => !!window.finishSave")
+    saved = note.read_bytes()
+    assert "저장 중인 노트".encode() in saved
+    row.press("Delete")
+    page.wait_for_selector("#dlg[open] [data-key=wt-ok]", timeout=2500)
+    page.click("#dlg [data-key=wt-ok]")
+    page.evaluate("() => window.finishSave()")
+    undo = page.locator("#toasts").get_by_role("button", name="되돌리기", exact=True)
+    undo.wait_for()
+    assert not note.exists()
+    undo.click()
+    page.locator("#toasts").get_by_text("되살렸습니다", exact=True).wait_for()
+    assert note.read_bytes() == saved
+
+
 @pytest.mark.parametrize("action", ["undo", "paste"])
 def test_wiki_move_never_changes_another_project(workspace, tmp_path, action):
     from askdb.config import Project

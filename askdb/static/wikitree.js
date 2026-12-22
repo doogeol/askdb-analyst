@@ -1202,19 +1202,18 @@ export function createTree(host) {
 
   const MAX_DELETE = 500;   // items in one request (web_wiki_organize.delete_many)
 
-  // One delete of one item or many: one confirmation with the counts and what is not deleted (an AI-built page, a page
-  // with text that is not saved), one request per 500 that says how each item went, the tree updated at once and read
+  // One confirmation for one item or many. AI-built pages are separate. Unsaved edits are discarded
+  // only for items actually sent to the trash. One request per 500, the tree updated at once and read
   // again afterwards (also after a failure: what the server did is shown), other windows told, undo from the trash.
   function deleteItems(list, nextId = "") {
     const blockers = [], items = [];
     for (const item of list) {
       if (item.type === "page" && item.built) blockers.push({ item, why: "AI가 만든 문서는 ‘사용 안 함’으로 내립니다" });
-      else if (host.dirtyUnder?.(item.path)) blockers.push({ item, why: "저장하지 않은 글이 있습니다" });
       else items.push(item);
     }
     if (!items.length) {
       const [first] = blockers;
-      if (first) toast(`'${first.item.title}' 삭제하지 않았습니다: ${first.why}. 먼저 저장하거나 버리세요.`, { ms: 7000 });
+      if (first) toast(`'${first.item.title}' 삭제하지 않았습니다. ${first.why}.`, { ms: 7000 });
       return;
     }
     const one = items.length === 1 ? items[0] : null;
@@ -1231,12 +1230,14 @@ export function createTree(host) {
         blockers.length > 5 && h("li", null, `외 ${num(blockers.length - 5)}개`))];
     const dialog = openDialog({
       onClose: shut.onClose,
+      guard: () => !submit.disabled,
       title: one ? "삭제" : "선택한 항목 삭제",
       body: [h("p", null, one ? `'${one.title}'${objectParticle(one.title)} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`
         : `선택한 ${num(items.length)}개를 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있습니다.`),
       inside > 0 && h("p", null, one ? `'${one.title}' 안의 문서 ${num(inside)}개도 함께 옮깁니다.` : `폴더 ${num(folders.length)}개 안의 문서 ${num(inside)}개도 함께 옮깁니다.`),
+      items.some((item) => host.dirtyUnder(item.path)) && h("p", null, "저장하지 않은 변경은 사라집니다. 휴지통에서는 마지막 저장본만 복원할 수 있습니다."),
       shared, held],
-      footer: [btn("취소", () => dialog.close(), { attrs: { autofocus: true } }), submit],
+      footer: [btn("취소", () => { if (!submit.disabled) dialog.close(); }, { attrs: { autofocus: true } }), submit],
       onSubmit: () => {
         busy(submit, async () => {
           dialog.setError(null);
@@ -1244,8 +1245,10 @@ export function createTree(host) {
           const now = host.current();
           host.leaving?.(gone.find((g) => now && within(now, g)) || "");   // the open page is not saved or read meanwhile
           const done = { ids: [], removed: [], failed: [] };
+          const pending = host.prepareDelete(gone);
           try {
             await host.listing.change({ optimistic: () => hide(gone), run: async () => {
+              await pending.ready;
               for (let at = 0; at < items.length; at += MAX_DELETE) {
                 const part = items.slice(at, at + MAX_DELETE).map((i) => {
                   const sha = i.type === "page" ? host.heldSha?.(i.path) : null;  // the sha the person saw, for an open page
@@ -1253,7 +1256,7 @@ export function createTree(host) {
                 });
                 const got = await api("/tree/delete-many", "POST", { items: part });
                 done.ids.push(...got.ids);
-                done.removed.push(...(got.removed || []));
+                done.removed.push(...(got.removed ?? part.filter((i) => !got.failed.some((f) => f.path === i.path)).map((i) => i.path)));
                 done.failed.push(...got.failed);
               }
             } });
@@ -1263,12 +1266,13 @@ export function createTree(host) {
             paint();
             app.treeChanged?.("wiki");
             throw error;
+          } finally {
+            pending.finish(done.removed);
+            host.leaving?.("");
           }
-          host.leaving?.("");
           if (turn !== app.state.turn) return;
           await shut.close(dialog);
-          const removed = done.removed.length ? done.removed : gone.filter((g) => !done.failed.some((f) => f.path === g));
-          for (const path of removed) host.dropUnder?.(path);
+          const removed = done.removed;
           if (selected && removed.some((g) => within(selected, g))) selected = null;
           sel.prune((key) => !removed.some((g) => within(key.slice(2), g)));
           paintBar();

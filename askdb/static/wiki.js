@@ -180,7 +180,7 @@ export function init(given) {
     moved,
     heldSha,
     dirtyUnder,
-    dropUnder,
+    prepareDelete,
     flushUnder,
     stuckAt,
     changed: () => { if (!page && data) paintPage(); },
@@ -1783,7 +1783,7 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
     sent: body, opened: body, sending: null, flight: null, sendingKept: false, slow: false, since: 0, savedAt: null,
     saves: 0, savedOnce: false, unsettled: false, hold: null, holdWhy: "", holdShort: "", holdText: null, tries: 0,
     triedAt: 0, adopted: 0, unacked: [], force: false, restore: false, ai, asked: false, aiDepth: 0, touched: false, aside: false,
-    moving: false, dead: false, draftAt: null, hasDraft: !!found.draft, dropping: null, erasing: new Set() };
+    moving: false, deleting: false, dead: false, draftAt: null, hasDraft: !!found.draft, dropping: null, erasing: new Set() };
   if (held) edit.hold = held;
   ownership(edit, found);
   edit.ed = createEditor({
@@ -1843,8 +1843,9 @@ function dispose(edit) {
 function discard(edit) {
   clearTimeout(edit.timers.draft);
   if (edit.hasDraft) dropDraft(edit);
-  edits.delete(edit.path);
-  parked.delete(`${edit.project} ${edit.path}`);
+  if (edits.get(edit.path) === edit) edits.delete(edit.path);
+  const key = `${edit.project} ${edit.path}`;
+  if (parked.get(key) === edit) parked.delete(key);
   dispose(edit);
 }
 
@@ -2560,7 +2561,7 @@ async function push(edit, how) {
   if (!unsaved(edit)) return true;
   // The one gate of every write of the typed text: a model's proposal goes to the file only after the person has
   // pressed 저장 (or 덮어쓰기) on it. Timers, leaving, hiding and closing all come through here.
-  if (edit.dead || edit.ed.uploading() || held(edit)) return false;
+  if (edit.dead || edit.deleting || edit.ed.uploading() || held(edit)) return false;
   const text = edit.blocks.settled();
   const bad = refusal(text);
   if (bad) {
@@ -3249,7 +3250,7 @@ function heldCallout(edit, stuck) {
 // --- the draft on the server (design 6.4) ---------------------------------------------------------------
 
 async function putDraft(edit, leaving_ = false) {
-  if (edit.dead || !unsaved(edit)) return;
+  if (edit.dead || edit.deleting || !unsaved(edit)) return;
   const text = edit.blocks.settled();
   // the server holds this very text already: a long note is not sent again for nothing
   if (edit.hasDraft && edit.drafted === text && edit.draftedSha === edit.sha && edit.draftedAi === !!edit.ai) {
@@ -3458,7 +3459,30 @@ function onKeys(e) {
 const editsUnder = (path) => allEdits()
   .filter((edit) => edit.project === app.state.id && (edit.path === path || edit.path.startsWith(`${path}/`)));
 function dirtyUnder(path) { return editsUnder(path).some(pending); }
-function dropUnder(path) { for (const edit of editsUnder(path)) discard(edit); }
+// Do not start a save to delete a note. Give an existing save time to supply its new SHA, while
+// keeping the server revision check for edits from another window. A failed deletion resumes editing.
+function prepareDelete(paths) {
+  const targets = new Set(paths.flatMap(editsUnder));
+  const saving = [];
+  for (const edit of targets) {
+    edit.deleting = true;
+    if (edit.sending !== null) saving.push(edit.flight);
+  }
+  return {
+    ready: saving.length ? Promise.race([Promise.allSettled(saving), new Promise((resolve) => setTimeout(resolve, MOVE_WAIT))]) : null,
+    finish(removed) {
+      for (const edit of targets) {
+        edit.deleting = false;
+        if (edit.dead) continue;
+        if (removed.some((path) => edit.path === path || edit.path.startsWith(`${path}/`))) {
+          // The server already removed the draft. Do not send a second DELETE after a possible undo.
+          edit.hasDraft = false;
+          discard(edit);
+        } else plan(edit);
+      }
+    },
+  };
+}
 // Before a rename, a move or a copy: what is typed is written first. False when something could not be.
 const flushUnder = (path) => Promise.all(editsUnder(path).map((edit) => saveNow(edit))).then((done) => done.every(Boolean));
 // A page left with text that could not be saved: its row in the tree says so.
