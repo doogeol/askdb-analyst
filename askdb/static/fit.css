@@ -55,7 +55,7 @@
 }
 /* At tablet widths the two file buttons and the model selector compete with the optional
    controls. Move the latter to the same disclosure as on a phone. Preserve every active choice. */
-@container composer (max-width:659px){
+@container composer (max-width:755px){
   .mp-row:not([data-open])>[data-pri="3"]:not(.narrowed,.plain,.gone,[aria-pressed=true],[aria-expanded=true]){display:none}
   .mp-row:has(>[data-pri="3"]:not([hidden]))>.arow-more{display:inline-flex}
   :root[data-mode] .composer .mp-row[data-open]>:is([data-pri="2"],[data-pri="3"]):not(.arow-more){

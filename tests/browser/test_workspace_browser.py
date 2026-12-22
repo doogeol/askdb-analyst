@@ -528,7 +528,8 @@ def test_answer_chart_fits_a_laptop_and_keeps_the_table_and_focus_on_resize(work
     assert page.locator(".thread .ch-tablewrap").is_visible()
 
 
-@pytest.mark.parametrize("width,height,dark", [(320, 420, False), (390, 580, True), (820, 640, False)])
+@pytest.mark.parametrize("width,height,dark", [(320, 420, False), (390, 580, True), (820, 640, False),
+                                                (960, 640, False), (1280, 720, False)])
 def test_send_scope_and_options_remain_reachable(workspace, width, height, dark):
     page = workspace(answer=True, width=width, height=height, dark=dark)
     page.wait_for_selector(".scope-pick")

@@ -122,6 +122,7 @@ jobs:
           tests/browser/test_claude_effort_browser.py tests/browser/test_scope_quality.py
           tests/browser/test_merged_cells_wiki.py tests/browser/test_merged_cells_sticky_browser.py
           tests/browser/test_workspace_quality.py tests/browser/test_sources_modes.py
+          tests/browser/test_workspace_browser.py::test_send_scope_and_options_remain_reachable
           tests/browser/test_settings_quality.py tests/browser/test_settings_privacy.py
   release:
     needs: [build, outlook]

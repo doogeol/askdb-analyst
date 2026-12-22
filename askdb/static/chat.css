@@ -461,11 +461,11 @@
 .composer .mp-row>[data-key=send]{margin-left:auto;flex:none;border-radius:10px}
 .composer .mp-row>.btn:is(.iconbtn,.cbtn){min-height:32px}
 .composer .mp-row>.btn.iconbtn:not([data-key=send]){width:32px}
-@container composer (max-width:910px){
+@container composer (max-width:1060px){
   .composer .mp-row:not([data-open]) .cbtn{padding-inline:6px;gap:4px}
   .composer .mp-row:not([data-open]) .cbtn .chev{display:none}
 }
-@container composer (max-width:779px){
+@container composer (max-width:910px){
   .composer .mp-row:not([data-open]) :is(.cb-lbl,.mp-lbl){display:none}
 }
 @media (pointer:coarse){
