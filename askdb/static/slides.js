@@ -1,7 +1,7 @@
 // The deck viewer (design §8.4). It draws the same deck model the .pptx file is made from, on a
 // 16:9 "paper" sized in cqw, with the geometry of slides.py (1 inch = 7.5cqw). A diagram is the server's SVG of
 // the one layout engine (diagram_svg.py) the file's shapes are made of; a picture is the conversation's own.
-import { h, btn, callout, codeBlock, cellText, toast, fill, openDialog, switchControl, downloadFrom } from "./ui.js";
+import { h, btn, icon, callout, codeBlock, cellText, toast, fill, openDialog, switchControl, downloadFrom } from "./ui.js";
 import { parse, render } from "./markdown.js";
 
 const NUMERIC = /^[+-]?[0-9][0-9,]*(\.[0-9]+)?%?$/;
@@ -100,6 +100,105 @@ function viewer(app, deck, file, name, source) {
 
 let exportSeq = 0;
 
+// Ask for the same deck model and options as the file. A preview never saves the
+// user's preferences. A newer request (including turning notes off) wins immediately.
+function exportReview(app, file, read) {
+  const source = file.replace(/\/deck\.pptx(?=\?|$)/, "/deck");
+  const pictures = { chat: source.split("/entries/")[0], entry: source.split("/deck")[0] };
+  const label = h("span", { class: "deck-count", "aria-live": "polite", "aria-atomic": "true" });
+  const body = h("div", { class: "deck-review-body" });
+  const larger = btn("글자 크게", () => {
+    const active = root.classList.toggle("readable");
+    larger.setAttribute("aria-pressed", String(active));
+  }, { kind: "quiet small", attrs: { "aria-pressed": "false", "data-key": "deck-large" } });
+  const root = h("section", { class: "deck-review", "aria-label": "슬라이드 미리보기" },
+    h("div", { class: "deck-review-heading" }, h("strong", null, "미리보기"), label, larger), body);
+  let timer, current, at = 0, prior, expanded = false;
+
+  function display(deck, options) {
+    const pages = deck.slides;
+    const total = pages.length;
+    const first = pages[0].kind === "title" && total > 1 ? 1 : 0;
+    const stage = h("div", { class: options.template === "dark" ? "deck-stage paper lk-dark" : "deck-stage paper lk-light",
+      role: "group", tabindex: "0", "aria-label": "미리보기, 좌우 화살표로 장 이동",
+      onkeydown: (e) => {
+        if (e.target !== stage || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        const target = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: total - 1 }[e.key];
+        if (typeof target !== "number") return;
+        e.preventDefault();
+        show(target);
+      } });
+    const arrow = (name, glyph, step) => btn(null, () => show(at + step),
+      { kind: "quiet iconbtn", glyph, attrs: { "aria-label": name, "data-tip": name } });
+    const prev = arrow("이전 장", "left", -1);
+    const next = arrow("다음 장", "right", 1);
+    const jump = h("select", { "aria-label": "슬라이드 선택", onchange: () => show(jump.selectedIndex) },
+      pages.map((page, i) => h("option", { value: String(i) }, `${i + 1}. ${page.headline || page.title || "슬라이드"}`)));
+    const note = h("p", { class: "deck-note-text", tabindex: "0" });
+    const details = options.notes && h("details", { class: "deck-notes", open: expanded,
+      ontoggle: () => { if (details.isConnected) expanded = details.open; } },
+      h("summary", null, icon("chev-down", "chev"), "발표자 노트"), note);
+    const ctx = { ...app, deckKeywords: options.marks };
+
+    function show(index) {
+      at = Math.max(0, Math.min(total - 1, index));
+      const page = pages[at];
+      prior = { first, kind: page.kind, title: page.title };
+      fill(stage, slideNode(ctx, page, at + 1, total, pictures));
+      label.textContent = `${at + 1} / ${total}`;
+      prev.disabled = at === 0;
+      next.disabled = at === total - 1;
+      jump.selectedIndex = at;
+      if (details) {
+        note.textContent = page.notes || "이 장에는 노트가 없습니다.";
+        note.scrollTop = 0;
+      }
+    }
+
+    const ordinal = prior ? Math.max(0, at - prior.first) + first : first;
+    const same = prior ? pages.findIndex((p) => p.kind === prior.kind && p.title === prior.title) : -1;
+    show(prior && pages[at]?.title === prior.title && pages[at]?.kind === prior.kind ? at
+      : same >= 0 ? same : ordinal);
+    larger.disabled = false;
+    fill(body, stage, h("div", { class: "deck-review-nav" }, prev, jump, next), details,
+      h("p", { class: "help deck-note-status" }, options.notes
+        ? "노트에 원문과 출처가 포함될 수 있습니다. 공유 전에 확인하세요." : "발표자 노트 없이 저장합니다."));
+  }
+
+  function cancel() {
+    clearTimeout(timer);
+    current?.abort();
+    current = null;
+    larger.disabled = true;
+    fill(body);
+  }
+  function update() {
+    cancel();
+    const options = read();
+    if (!options.notes) expanded = false;
+    label.textContent = "불러오는 중";
+    fill(body, h("div", { class: "deck-skel", "aria-hidden": "true" }));
+    const request = new AbortController();
+    current = request;
+    timer = setTimeout(async () => {
+      if (current !== request || !root.isConnected) return;
+      try {
+        const deck = await app.api(withOptions(source, options), "GET", undefined, { signal: request.signal });
+        if (current !== request || !root.isConnected) return;
+        if (!deck.slides?.length) throw new Error("보여 줄 슬라이드가 없습니다.");
+        display(deck, options);
+      } catch (error) {
+        if (current !== request || !root.isConnected) return;
+        label.textContent = "";
+        fill(body, callout("crit", h("p", { class: "message" }, error.message), {
+          head: "미리보기를 열지 못했습니다", action: btn("다시 시도", update, { kind: "small" }),
+        }));
+      }
+    }, 140);
+  }
+  return { root, update, cancel };
+}
+
 // `file` is the deck.pptx address (already carrying block= and, with 고급 기능 표시 off, sql=0).
 export function exportDeck(app, file, fallback = "askdb.pptx") {
   const saved = app.pref("slidesOptions");
@@ -112,38 +211,47 @@ export function exportDeck(app, file, fallback = "askdb.pptx") {
         h("input", { type: "radio", name: `${name}-${seq}`, value, checked: value === current }), label))),
       help && h("p", { class: "help", id: helpId }, help));
   };
-  const template = radios("deck-template", "템플릿", [["light", "밝은 테마"], ["dark", "어두운 테마"]], saved.template);
-  const density = radios("deck-density", "슬라이드 수", [["brief", "간단"], ["normal", "보통"], ["detailed", "자세히"]],
-    saved.density, "자동 구성은 한 장에 핵심을 최대 세 가지로 추립니다. 간단은 두 가지와 그림 위주로, 자세히는 본문과 부록까지 펼칩니다. 긴 설명은 발표자 노트에서 확인하세요.");
+  const template = radios("deck-template", "테마", [["light", "밝은 테마"], ["dark", "어두운 테마"]], saved.template);
+  const density = radios("deck-density", "내용 분량", [["brief", "간단"], ["normal", "보통"], ["detailed", "자세히"]],
+    saved.density, "간단은 핵심 두 가지, 보통은 세 가지까지 추립니다. 자세히는 긴 본문도 나눠 담습니다.");
   const rowsId = `deck-rows-${seq}`;
   const rows = h("input", { type: "number", class: "input deck-rows", id: rowsId, min: "6", max: "20", step: "1",
     inputmode: "numeric", value: String(saved.rows), "aria-describedby": `${rowsId}-help` });
-  const switches = [["code", "코드 포함"], ["notes", "발표자 노트 포함"], ["cover", "제목 슬라이드 포함"],
-    ["marks", "키워드 색 포함"]].map(([key, label]) => [key, switchControl({ label, checked: saved[key] })]);
+  const switches = [["notes", "발표자 노트 포함"], ["cover", "제목 슬라이드 포함"],
+    ["code", "코드 포함"], ["marks", "키워드 색 포함"]].map(([key, label]) =>
+    [key, switchControl({ label, key: "deck-" + key, checked: saved[key], onchange: () => review.update() })]);
   const ok = h("button", { type: "submit", class: "btn primary" }, "내려받기");
   const picked = (box) => box.querySelector("input:checked")?.value;
+  const read = () => {
+    const typed = Number(rows.value);
+    return {
+      template: picked(template), density: picked(density),
+      rows: Number.isFinite(typed) && rows.value.trim() ? Math.min(20, Math.max(6, Math.round(typed))) : saved.rows,
+      ...Object.fromEntries(switches.map(([key, control]) => [key, control.checked])),
+    };
+  };
+  const review = exportReview(app, file, read);
+  const choices = h("div", { class: "deck-options", oninput: review.update },
+    density, template,
+    h("div", { class: "deck-switches" }, switches.map(([, control]) => control)),
+    h("div", { class: "deck-row-limit" }, h("label", { for: rowsId }, "표 최대 행"),
+      h("span", { class: "help", id: `${rowsId}-help` }, "한 장에 6~20행"), rows));
+  rows.addEventListener("change", () => { rows.value = String(read().rows); });
   const dialog = openDialog({
     title: "파워포인트로 내려받기",
-    cls: "deck-export",
-    body: [template, density,
-      h("div", { class: "field" }, h("label", { for: rowsId }, "표 최대 행"), rows,
-        h("p", { class: "help", id: `${rowsId}-help` }, "한 장의 표에 넣을 최대 행 수입니다 (6–20).")),
-      h("div", { class: "deck-switches" }, switches.map(([, control]) => control))],
+    cls: "deck-export", wide: true,
+    body: [h("div", { class: "deck-layout" }, review.root, choices)],
     footer: [btn("취소", () => dialog.close()), ok],
+    onClose: review.cancel,
     onSubmit: () => {
-      const typed = Number(rows.value);
-      const chosen = {
-        template: picked(template), density: picked(density),
-        rows: Number.isFinite(typed) && rows.value.trim() ? Math.min(20, Math.max(6, Math.round(typed))) : saved.rows,
-        ...Object.fromEntries(switches.map(([key, control]) => [key, control.checked])),
-      };
-      app.setPref("slidesOptions", chosen);
+      app.setPref("slidesOptions", read());
       const options = app.pref("slidesOptions");  // what was kept, checked as it is read
       dialog.close();
       downloadFrom(withOptions(file, options), fallback);
     },
   });
-  template.querySelector("input:checked")?.focus({ preventScroll: true });
+  density.querySelector("input:checked")?.focus({ preventScroll: true });
+  review.update();
 }
 
 // The address with the options as the query string the route reads ("0"/"1" for the switches).
@@ -159,7 +267,7 @@ export function withOptions(file, options) {
 // Inline Markdown only, as md.inline reads it for the file. The leading "." keeps a line that
 // begins like a list or a heading from being read as one; it is removed again.
 function inline(app, value) {
-  const ctx = { openExternal: app.openExternal };
+  const ctx = { openExternal: app.openExternal, keywords: app.deckKeywords };
   return String(value ?? "").split("\n").flatMap((line, i) => {
     const [block] = parse(`.${line}`);
     const nodes = block?.inline ? [...block.inline] : [{ type: "text", text: `.${line}` }];
@@ -373,10 +481,13 @@ function tableNode(block) {
     const values = rows.map((row) => row[i]).filter(filled);
     return values.length > 0 && values.every((v) => typeof v === "number" || (typeof v === "string" && NUMERIC.test(v.trim())));
   });
-  const widths = columnWidths(columns, rows);
+  // Match slide_plan's fixed owner / due date / task grid even on the last page.
+  const tasks = block.assignments && columns.length === 3;
+  const widths = tasks ? [] : columnWidths(columns, rows);
   const cell = (tag, value, i) => h(tag, { class: right[i] ? "n" : null }, cellText(value));
   return h("div", { class: "slide-table" },
     h("table", null,
+      tasks ? h("colgroup", { class: "slide-tasks" }, columns.map(() => h("col"))) :
       h("colgroup", null, widths.map((w) => {
         const col = h("col");
         col.style.width = `${(100 * w) / BODY_W}%`;

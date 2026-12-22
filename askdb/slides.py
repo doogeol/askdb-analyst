@@ -157,6 +157,26 @@ def _cell(value) -> str:
     return strip_marks(str(value))
 
 
+def _shows_result(sections, result: dict) -> bool:
+    """Keep an answer's table in context. Suppress only an exact, complete duplicate.
+
+    Compare the entire source table before pagination, not a prefix, rounded numbers or
+    shortened cells from the slide. Different row order, units and identifiers matter.
+    """
+    columns, rows = result.get("columns"), result.get("rows")
+    if not columns or not rows or result.get("truncated") or len(columns) * len(rows) > MAX_CELLS:
+        return False
+    for _, blocks in sections:
+        for block in blocks:
+            if block["type"] != "table" or block["columns"] != columns or len(block["rows"]) != len(rows):
+                continue
+            if all(len(line) == len(values) == len(columns)
+                   and all(value is not None and cell == str(value) for cell, value in zip(line, values))
+                   for line, values in zip(block["rows"], rows)):
+                return True
+    return False
+
+
 def _numeric_columns(columns: list, rows: list) -> list[bool]:
     flags = []
     for i in range(len(columns)):
@@ -1381,7 +1401,7 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
         else:
             slides += _fit(caption, [found], budget, opts, code)
     result = entry.get("result") or {}
-    if result.get("columns"):
+    if result.get("columns") and not _shows_result(sections, result):
         note = "행이 많아 일부만 조회한 결과입니다." if result.get("truncated") else ""
         slides += _fit("조회 결과", [{"type": "table", "columns": result["columns"], "rows": result.get("rows") or [],
                                    "note": note}], budget, opts, code)

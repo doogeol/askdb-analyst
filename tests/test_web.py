@@ -1600,7 +1600,7 @@ def test_stopping_all_questions_at_once(copied, fake_cli, monkeypatch):
 
 
 def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
-    """`sql=0` (고급 기능 표시 off): no SQL in the Markdown, the workbook or the automatic slides."""
+    """`sql=0` (고급 기능 표시 off): no SQL in the Markdown, the workbook or either kind of slide deck."""
     gate.opened = True
     cid = new_chat(synced)
     entry = question(synced, "지역별 매출 보여줘", cid)
@@ -1618,6 +1618,14 @@ def test_without_advanced_features_the_copies_leave_the_sql_out(synced, gate):
     assert "부록: 근거 SQL" in titles("") and "부록: 근거 SQL" not in titles("&sql=0")
     cut = synced.get(f"{base}/deck.pptx?block=auto&sql=0")
     assert len(Presentation(io.BytesIO(cut.content)).slides) == len(titles("&sql=0"))
+    # The answer's own slides block includes the sources in its cover notes.
+    for query, visible in (("", True), ("&sql=0", False)):
+        preview = synced.get(f"{base}/deck?block=0{query}").json()["slides"][0]
+        download = synced.get(f"{base}/deck.pptx?block=0{query}")
+        cover = Presentation(io.BytesIO(download.content)).slides[0]
+        for notes in (preview["notes"], cover.notes_slide.notes_text_frame.text):
+            assert "지역별 매출 보여줘" in notes
+            assert (sql in notes) is visible
 
 
 def test_last_sync_detail_through_signed_in_project(synced):

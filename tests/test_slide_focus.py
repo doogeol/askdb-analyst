@@ -294,3 +294,45 @@ def test_a_leading_condition_is_repeated_when_the_assignments_continue():
     made = slides.deck({"text": body}, "demo", options={"cover": False, "density": "brief"})
     assert len(made["slides"]) == 3
     assert all(s["lead"] == "승인이 난 경우에만 진행합니다." for s in made["slides"])
+
+
+def _same_rows_entry():
+    return {"question": "접수 현황", "text": "## 처리 현황\n\n| 구분 | 수량 |\n|---|---:|\n| 완료 | **4** |\n| 보류 | 2 |",
+            "result": {"columns": ["구분", "수량"], "rows": [["완료", 4], ["보류", 2]]}}
+
+
+@pytest.mark.parametrize("density", ["brief", "normal", "detailed"])
+def test_a_matching_result_table_is_shown_once_in_its_section(density):
+    entry = _same_rows_entry()
+    unchanged = json.dumps(entry)
+    opts = {"cover": False, "density": density}
+    deck = slides.deck(entry, "demo", options=opts)
+    page, = deck["slides"]
+    assert page["title"] == "처리 현황" and page["blocks"][0]["columns"] == ["구분", "수량"]
+    slide, = Presentation(io.BytesIO(slides.to_pptx(deck, "demo", options=opts))).slides
+    table, = [shape.table for shape in slide.shapes if shape.has_table]
+    assert [[c.text for c in r.cells] for r in table.rows] == [["구분", "수량"], ["완료", "4"], ["보류", "2"]]
+    assert json.dumps(entry) == unchanged
+
+
+@pytest.mark.parametrize("change", ["truncated", "one_more", "changed_last", "order", "heading", "unit", "sign", "id"])
+def test_do_not_hide_other_results_even_with_matching_leading_rows(change):
+    entry = _same_rows_entry()
+    entry["text"] += "".join(f"\n| 확인 | {i} |" for i in range(24))
+    result = entry["result"]
+    rows = result["rows"]
+    rows.extend([["확인", i] for i in range(24)])
+    if change == "truncated":
+        result["truncated"] = True
+    elif change == "one_more":
+        rows.append(["추가", 1])
+    elif change == "changed_last":
+        rows[-1][1] = 150
+    elif change == "order":
+        rows.reverse()
+    elif change == "heading":
+        result["columns"][1] = "개수"
+    else:
+        rows[-1][1] = {"unit": "23%", "sign": "-23", "id": "023"}[change]
+    deck = slides.deck(entry, "demo", options={"cover": False})
+    assert any(page["title"].startswith("조회 결과") for page in deck["slides"])
