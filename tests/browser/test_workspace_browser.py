@@ -39,7 +39,8 @@ def workspace(tmp_path, browser):
     root.mkdir()
     windows, servers = [], []
 
-    def visit(*, blank=False, data=False, width=1366, height=768, dark=False, answer=False, chart=False):
+    def visit(*, blank=False, data=False, width=1366, height=768, dark=False, answer=False, chart=False,
+              accounting=False, extra_turns=0):
         dest = ""
         if not blank:
             project = Project(root / "shop")
@@ -54,6 +55,8 @@ def workspace(tmp_path, browser):
             cid = store.create("chat", None, "월별 매출 현황")["id"]
             store.append(cid, make_showcase.entry("지난달 매출은?", "예시 답변",
                                                   chart=make_showcase.CHART if chart else None))
+            for i in range(extra_turns):
+                store.append(cid, make_showcase.entry(f"추가 질문 {i}", f"공통 답변 {i}"))
             if data:
                 counts = store.create("chat", None, "주문 건수")["id"]
                 store.append(counts, make_showcase.entry(
@@ -63,6 +66,12 @@ def workspace(tmp_path, browser):
                     "월별 주문 수는?", sql="SELECT '10월' AS m, 8 AS n UNION ALL SELECT '11월', 9",
                     result={"columns": ["m", "n"], "rows": [["10월", 8], ["11월", 9]], "truncated": False},
                     chart={"type": "bar", "x": ["10월", "11월"], "series": [{"name": "n", "values": [8, 9]}]}))
+                if accounting:
+                    from askdb import db
+                    account = store.create("chat", None, "정산")["id"]
+                    sql = "SELECT '서울' AS 지점, 508 AS 지점, 1234567890123456.78 AS 금액"
+                    result = db.run_query(project.warehouse, sql)
+                    store.append(account, make_showcase.entry("지점별 금액은?", sql=sql, result=result))
             other = Project(root / "private")
             other.init()
             ChatStore(other).create("chat", None, "다른 프로젝트의 제목")
@@ -344,3 +353,56 @@ def test_group_search_and_answer_revision(workspace, width):
     page.get_by_role("button", name="원문으로 되돌리기").click()
     page.locator("#dlg [type=submit]").click()
     page.wait_for_selector(".edit-stamp", state="detached")
+
+
+def test_dashboard_picks_a_specific_number_and_preserves_precise_values(workspace):
+    page = workspace(data=True, accounting=True)
+    page.click("#tabs [data-view=dash]")
+    page.click("[data-key=dt-land-new]")
+    page.fill("[data-key=dn-title]", "매출")
+    page.check('[data-key="dn-tpl metrics"]')
+    page.click("[data-key=dn-ok]")
+    for index, title, value in [(1, "지점", "508"), (2, "금액", "1234567890123456.78")]:
+        page.locator("button.dc-slot").first.click()
+        page.select_option("#dp-chat", label="정산")
+        picker = page.get_by_label("표시할 숫자 열")
+        picker.wait_for()
+        assert picker.input_value() == ""
+        assert picker.locator("option").count() == 3  # placeholder and the two numeric columns
+        submit = page.locator("#dlg button[type=submit]")
+        submit.click()
+        assert picker.is_visible()
+        picker.select_option(str(index))
+        assert f"{index + 1}열 · {title} · {value}" == picker.locator("option:checked").inner_text()
+        assert value in page.locator("#dlg [role=status]", has_text="미리보기").inner_text()
+        submit.click()
+        page.locator(".dc-number strong", has_text=value).wait_for()
+    page.reload()
+    page.locator(".dc-number strong").nth(1).wait_for()
+    assert page.locator(".dc-number strong").all_inner_texts() == ["508", "1234567890123456.78"]
+
+
+def test_long_chat_pages_and_search_jump(workspace):
+    page = workspace(answer=True, extra_turns=101)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    thread = page.locator(".thread:visible")
+    thread.get_by_text("전체 102건 중 53~102번째 문답").wait_for()
+    assert thread.get_by_text("지난달 매출은?").count() == 0
+    thread.get_by_role("button", name="이전 문답 보기").click()
+    thread.get_by_text("전체 102건 중 3~52번째 문답").wait_for()
+    thread.get_by_role("button", name="다음 문답 보기").click()
+    thread.get_by_text("전체 102건 중 53~102번째 문답").wait_for()
+    page.get_by_role("button", name="대화 검색", exact=True).click()
+    field = page.locator(".ex-input:visible")
+    field.fill("공통")
+    page.locator(".ex-cap:visible").filter(has_text="대화 1개 · 일치 문답 50건").first.wait_for()
+    page.get_by_role("button", name="문답 더 보기").click()
+    page.locator(".ex-hit:visible").nth(99).wait_for()
+    field.fill("지난달")
+    page.locator(".ex-hit:visible").first.click()
+    thread.get_by_text("전체 102건 중 1~2번째 문답").wait_for()
+    thread.get_by_text("지난달 매출은?").first.wait_for()
+    thread.get_by_role("button", name="최신 문답으로").click()
+    thread.get_by_text("전체 102건 중 53~102번째 문답").wait_for()
+    assert not errors

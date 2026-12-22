@@ -44,3 +44,29 @@ def test_a_lasting_conflict_is_not_waited_for_again_at_once(tmp_path, monkeypatc
     with pytest.raises(db.QueryError):
         db.run_query(path, "SELECT 1")
     assert first > 2 and sum(slept) == first  # the second query did not wait
+
+
+def test_preserve_exact_numbers_across_json_and_excel(tmp_path):
+    import io
+    import json
+
+    import duckdb
+    import openpyxl
+
+    from askdb import db, xlsx
+
+    path = tmp_path / "a.duckdb"
+    duckdb.connect(str(path)).close()
+    sql = ("SELECT * FROM (VALUES (123456789012345678, 1234567890123456.78::DECIMAL(19,2)),"
+           "(123456789012345679, 1234567890123456.79::DECIMAL(19,2))) AS amounts(id, price) ORDER BY id")
+    result = json.loads(json.dumps(db.run_query(path, sql)))
+    expected = [["123456789012345678", "1234567890123456.78"], ["123456789012345679", "1234567890123456.79"]]
+    assert result["rows"] == expected
+    assert result["exact_numbers"] == {"0": "BIGINT", "1": "DECIMAL(19,2)"}
+    sheet = openpyxl.load_workbook(io.BytesIO(xlsx.table_file(result))).active
+    assert [list(values) for values in sheet.values][1:3] == expected
+    ordinary = db.run_query(path, "SELECT 1, 12.34::DECIMAL(10,2), true")
+    assert ordinary["rows"] == [[1, 12.34, True]] and "exact_numbers" not in ordinary
+    nested = db.run_query(path, "SELECT [-9007199254740992::BIGINT,9007199254740991::BIGINT], 0.00000000000000000123")
+    assert nested["rows"][0][0] == ["-9007199254740992", 9007199254740991]
+    assert nested["rows"][0][1] == "0.00000000000000000123"

@@ -183,3 +183,28 @@ def test_the_page_offers_the_pin_and_the_menu_entry():
     assert 'data-view="dash"' in read["index.html"] and 'id="v-dash"' in read["index.html"]
     assert "board.pin(cid, entry)" in read["ask.js"]  # the whole answer; each object has its own pin (dashobj.js)
     assert ".sql" not in read["board.js"].replace("entry.sql", "")
+
+
+def test_number_cards_use_selected_position_and_reject_column_drift(project):
+    from askdb import db
+    sql = "SELECT '서울' AS 지점, 508 AS 지점"
+    entry = answer(sql=sql, result=db.run_query(project.warehouse, sql), chart=False)
+    card = dashboard.add_card(project, entry, "c1", "number")
+    assert dashboard.compute(project, card)["number"] == {"label": "지점", "value": 508}
+    assert dashboard.compute(project, dict(card, sql="SELECT '서울' AS 지점, '다른 값' AS 지점"))["ok"] is False
+    assert dashboard.compute(project, dict(card, sql="SELECT '서울' AS 지점, 508 AS 지역"))["ok"] is False
+    assert "다시 고정" in dashboard.view(project, card)["message"]
+    # An old file has only the name, so a duplicate must never be guessed.
+    legacy = {k: card[k] for k in ("id", "sql", "view", "column")}
+    assert dashboard.compute(project, legacy)["ok"] is False
+    assert dashboard.compute(project, dict(legacy, sql="SELECT 1 AS 지점"))["number"]["value"] == 1
+
+
+def test_number_card_precision_and_validation(project):
+    from askdb import db
+    sql = "SELECT 1 AS 건수, 1234567890123456.78 AS 매출"
+    entry = answer(sql=sql, result=db.run_query(project.warehouse, sql), chart=False)
+    for index in (None, True, -1, 2, "1"):
+        refused(400, "bad_request", dashboard.add_card, project, entry, "c1", "number", "금액", index)
+    card = dashboard.add_card(project, entry, "c1", "number", "금액", 1)
+    assert dashboard.compute(project, card)["number"] == {"label": "매출", "value": "1234567890123456.78"}

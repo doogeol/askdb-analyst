@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from starlette.routing import Route
 
-from . import aijobs, autosync, imgjob, repo_watch, vault, web_mindmap
+from . import aijobs, autosync, imgjob, repo_watch, statlog, vault, web_mindmap
 from .config import Project
 from .ingest import redact
 
@@ -91,6 +91,8 @@ def sync_outcome(state: dict) -> dict:
     if state.get("error"):
         return {"result": "failed", "text": short(state["error"])}
     stats = state.get("result") or {}
+    if reason := statlog.sync_problem(stats):
+        return {"result": "failed", "text": short(reason), "stats": counts(stats)}
     if stats.get("unchanged"):
         return {"result": "done", "text": stats.get("note") or "바뀐 것이 없어 데이터는 그대로 두었습니다.", "stats": counts(stats)}
     return {"result": "done", "text": "", "stats": counts(stats)}

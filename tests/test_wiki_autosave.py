@@ -425,3 +425,69 @@ def test_a_paragraphs_indent_is_kept_byte_for_byte_and_drawn(project, note):
     assert paragraphs == ["　　첫 문단은 들여썼다.\n　둘째 줄.", "　　목록 뒤의 문단", "보통 문단"]
     assert "　　첫 문단" in md.to_html(INDENTED)
     assert wiki_ai.parse(INDENTED.split("\n", 2)[2], "edit")["body"] == INDENTED.split("\n", 2)[2].rstrip("\n")
+
+
+def test_conflict_follows_a_page_and_its_folder(project, note):
+    with client(project.root.parent) as c:
+        sha = sha_of(project, note)
+        assert put(c, note, "# 메모\n첫 창\n", sha, keep=True).status_code == 200
+        assert put(c, note, "# 메모\n둘째 창\n", sha, keep=True).status_code == 409
+        renamed = wiki_fs.rename(project, note, "page", "새 이름", sha_of(project, note))["path"]
+        assert c.get(f"{API}/drafts/{note}").status_code == 404
+        assert c.get(f"{API}/drafts/{renamed}").json()["base"] == sha
+        folder = wiki_fs.new_folder(project, "", "자료")
+        moved = wiki_fs.move(project, renamed, "page", folder, sha_of(project, renamed))["path"]
+        parent = wiki_fs.rename(project, folder, "folder", "보관")["path"]
+        current = parent + "/" + moved.split("/")[-1]
+        assert "첫 창" in text(project, current)
+        assert "둘째 창" in c.get(f"{API}/drafts/{current}").json()["text"]
+
+
+@pytest.mark.parametrize("kind", ["folder", "page"])
+def test_reusing_a_trashed_path_never_inherits_history(project, kind):
+    folder = wiki_fs.new_folder(project, "", "실적")
+    path = wiki_fs.new_note(project, folder, "월간 실적")
+    for version in ["지난달", "이번 달"]:
+        wiki_history.keep_text(project, path, version)
+    item = wiki_fs.delete(project, folder if kind == "folder" else path, kind, sha_of(project, path))
+    if kind == "folder":
+        wiki_fs.new_folder(project, "", folder)
+    assert wiki_fs.new_note(project, folder, "월간 실적") == path
+    assert not texts(project, path)
+    wiki_history.keep_text(project, path, "새 노트")
+    restored = wiki_fs.restore(project, item)
+    if kind == "folder":
+        restored += "/" + path.split("/")[-1]
+    assert texts(project, restored) == ["이번 달", "지난달"]
+    assert texts(project, path) == ["새 노트"]
+    item = wiki_fs.delete(project, path, "page", sha_of(project, path))
+    wiki_fs.purge(project, item)
+    assert not any(item in held.name for held in wiki_history.folders(project))
+    assert texts(project, restored) == ["이번 달", "지난달"]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_duplicate_and_rename_only_follow_an_automatic_heading(project, note, manual):
+    if manual:
+        save(project, note, "# 다른 제목\n")
+    copy = wiki_fs.duplicate(project, note)
+    renamed = wiki_fs.rename(project, copy, "page", "새 제목", sha_of(project, copy))["path"]
+    assert text(project, renamed).endswith("# 다른 제목\n" if manual else "# 새 제목\n")
+
+
+def test_failed_delete_rolls_back_history(project, note, monkeypatch):
+    wiki_history.keep_text(project, note, "이전 본문")
+    replace = wiki_fs.osdep.replace
+
+    def block_page_move(src, dst):
+        if src == project.wiki / note:
+            raise PermissionError("locked")
+        replace(src, dst)
+
+    monkeypatch.setattr(wiki_fs.osdep, "replace", block_page_move)
+    with pytest.raises(wiki.WikiError) as failed:
+        wiki_fs.delete(project, note, "page", sha_of(project, note))
+    assert failed.value.code == "locked"
+    assert texts(project, note) == ["이전 본문"]
+    assert (project.wiki / note).exists()
+    assert not wiki_fs.items(project)

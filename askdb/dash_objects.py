@@ -147,16 +147,16 @@ def _size(kind: str) -> dict:
 # --- one object -> one card --------------------------------------------------------------------------
 
 def best_view(entry: dict) -> str:
-    rows, columns = entry["result"].get("rows") or [], entry["result"]["columns"]
     if entry.get("chart"):
         return "chart"
-    if len(columns) == 1 and len(rows) == 1 and isinstance(rows[0][0], (int, float)) and not isinstance(rows[0][0], bool):
+    if len(entry["result"]["columns"]) == 1 and dashboard.numeric_column(entry["result"], 0):
         return "number"
     return "table"
 
 
-def _query(project: Project, entry: dict, chat: str, view: str, title, keep: bool, key: str) -> dict:
-    card = dash_fs.query_card(entry, chat, view, title)
+def _query(project: Project, entry: dict, chat: str, view: str, title, keep: bool, key: str,
+           column_index=None) -> dict:
+    card = dash_fs.query_card(entry, chat, view, title, column_index=column_index)
     card["from"]["object"] = key
     card["question"] = word(card["question"])[: boards.MAX_QUESTION]
     card.update(_times(project, entry))
@@ -164,6 +164,10 @@ def _query(project: Project, entry: dict, chat: str, view: str, title, keep: boo
         result = entry["result"]
         kept = snapshot(result["columns"], result.get("rows"), result.get("truncated"))
         kept.pop("secret")
+        if "column_index" in card:
+            kept["column_index"] = card["column_index"]
+            if result.get("exact_numbers"):
+                kept["exact_numbers"] = result["exact_numbers"]
         card["snapshot"] = {**kept, "at": card["as_of"], "data_at": card["data_at"]}
     return card
 
@@ -248,7 +252,7 @@ def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
                 if not keep:
                     raise dash_fs.error(409, "needs_keep", NEEDS_KEEP) from None
                 return _snap_chart(project, entry, chat, title, kind)
-        return _query(project, entry, chat, kind, title, keep, kind)
+        return _query(project, entry, chat, kind, title, keep, kind, obj.get("column_index"))
 
     if kind == "answer":
         if sql_answer(entry):
@@ -258,7 +262,7 @@ def make(project: Project, entry: dict, chat: str, obj, keep: bool) -> dict:
                     dashboard.definition(entry, "chart")
                 except boards.BoardError:
                     view = "table"
-            return _query(project, entry, chat, view, title, keep, "answer")
+            return _query(project, entry, chat, view, title, keep, "answer", obj.get("column_index"))
         if entry.get("error") or not text.strip():
             raise missing()
         body = word(text)

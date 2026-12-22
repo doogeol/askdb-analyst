@@ -362,13 +362,13 @@ def test_search_snippets_bounds_and_query_length(store):
         refused(400, "bad_request", store.search, bad)
 
 
-def test_search_gives_50_hits_titles_first(store):
+def test_search_gives_50_body_hits_in_addition_to_titles(store):
     for n in range(30):
         chat = store.create("chat", None, f"공통 {n}")
         store.append(chat["id"], entry("공통 질문"))
         store.append(chat["id"], entry("공통 질문 둘"))
     hits = store.search("공통")
-    assert len(hits) == 50
+    assert len(hits) == 30 + 50
     assert all(h["entry"] is None for h in hits[:30]) and all(h["entry"] for h in hits[30:])
 
 

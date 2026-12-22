@@ -4,11 +4,42 @@ import { h, btn, openDialog, num } from "./ui.js";
 
 export const pinnable = (entry) => !!(entry.sql && !entry.error && entry.result?.columns?.length);
 
+// A large integer or precise decimal travels as text. Never coerce it to a JS number.
+export function numberColumns(result) {
+  if (result?.rows?.length !== 1 || result.truncated) return [];
+  return result.columns.map((name, index) => ({ index, name, value: result.rows[0][index] }))
+    .filter(({ index, value }) => Number.isFinite(value) ||
+      (result.exact_numbers?.[index] && typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value)));
+}
+
+export function numberPicker(views, forced = false) {
+  const select = h("select", { class: "input", id: "dp-column", required: true });
+  const preview = h("p", { class: "help", role: "status" });
+  const node = h("div", { class: "field", hidden: true }, h("label", { for: "dp-column" }, "표시할 숫자 열"), select, preview);
+  let choices = [];
+  const sync = () => {
+    node.hidden = select.disabled = !choices.length || (!forced && views?.querySelector("input:checked")?.value !== "number");
+    const pick = choices.find((col) => String(col.index) === select.value);
+    preview.textContent = pick ? "미리보기 · " + pick.name + "  " + pick.value : "카드에 표시할 숫자 열을 선택하세요.";
+  };
+  function set(entry) {
+    choices = numberColumns(entry?.result);
+    const options = choices.map(({ index, name, value }) =>
+      h("option", { value: String(index) }, num(index + 1) + "열 · " + name + " · " + value));
+    if (choices.length > 1) options.unshift(h("option", { value: "" }, "열을 선택하세요"));
+    select.replaceChildren(...options);
+    sync();
+  }
+  views?.addEventListener("change", sync);
+  select.addEventListener("change", sync);
+  return { node, set, valid: () => select.reportValidity(),
+    fields: () => select.disabled || !select.value ? {} : { column_index: Number(select.value) } };
+}
+
 // The views an answer can be a card in, first the one that suits it best.
 export function viewsOf(entry) {
-  const { rows } = entry.result;
   const views = [entry.chart && ["chart", "차트"], ["table", "표"],
-    rows.length === 1 && rows[0].some((v) => typeof v === "number") && ["number", "숫자 하나"]].filter(Boolean);
+    numberColumns(entry.result).length > 0 && ["number", "숫자 하나"]].filter(Boolean);
   const first = entry.chart ? "chart" : views.length > 1 && entry.result.columns.length === 1 ? "number" : "table";
   return { views, first };
 }
@@ -29,6 +60,7 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
     const answers = h("div", { class: "dp-answers", role: "radiogroup", "aria-label": "답" });
     const guide = h("p", { class: "help" }, chats.length ? `대화를 선택한 뒤 ${needed}을 고르세요.` : `먼저 대화에서 질문해 ${needed}을 받아 보세요.`);
     const views = h("fieldset", { class: "dp-views", hidden: true }, h("legend", null, "보기"));
+    const numbers = numberPicker(views);
     const name = h("input", { type: "text", class: "input", id: "dp-name", maxlength: "80", autocomplete: "off",
       placeholder: "비우면 차트 제목이나 질문으로 정합니다", "aria-label": "카드 이름" });
     const why = h("p", { class: "help", role: "alert" });
@@ -43,12 +75,14 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
       views.replaceChildren(h("legend", null, "보기"), ...offered.map(([value, label]) => h("label", { class: "check" },
         h("input", { type: "radio", name: "dp-view", value, checked: value === pick }), label)));
       views.hidden = offered.length < 2;
+      numbers.set(entry);
       submit.disabled = !offered.length;
       why.textContent = offered.length ? "" : `이 답은 ${WORDS[want] || "이"} 보기로 만들 수 없습니다.`;
     };
 
     list.addEventListener("change", async () => {
       chosen = null;
+      numbers.set(null);
       why.textContent = "";
       views.hidden = true;
       submit.disabled = true;
@@ -83,14 +117,15 @@ export function pickAnswer(app, { title = "답에서 고르기", ok = "고르기
 
     const dialog = openDialog({
       title, wide: true, onClose: () => finish(null),
-      body: [h("div", { class: "field" }, h("label", { for: "dp-chat" }, "대화"), list, guide), answers, views,
+      body: [h("div", { class: "field" }, h("label", { for: "dp-chat" }, "대화"), list, guide), answers, views, numbers.node,
         h("div", { class: "field" }, h("label", { for: "dp-name" }, "카드 이름"), name),
         h("p", { class: "help" }, `카드는 자료가 바뀌면 다시 계산합니다(행 ${num(500)}개까지). AI는 부르지 않습니다.`), why],
       footer: [btn("취소", () => dialog.close()), submit],
       onSubmit: () => {
         const view = views.querySelector("input:checked")?.value;
         if (!chosen || !view) { why.textContent = "답과 보기를 고르세요."; return; }
-        finish({ ...chosen, view, title: name.value.trim() });
+        if (!numbers.valid()) return;
+        finish({ ...chosen, view, ...numbers.fields(), title: name.value.trim() });
         dialog.close();
       },
     });

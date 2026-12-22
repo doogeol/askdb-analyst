@@ -157,7 +157,7 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
       try {
         const got = await request(PICK_LIST, "POST", {
           path, files: wantFiles, filters: filters || undefined, query,
-          offset: append ? view.next : 0, show_hidden: hidden.checked,
+          offset: append ? view.next : 0, cursor: append ? view.cursor : undefined, show_hidden: hidden.checked,
         });
         if (mine !== turn) return;
         view = got;
@@ -295,10 +295,10 @@ export function browseDialog({ kind = "folder", title = "", filters = null, init
       more.hidden = view?.next == null;
       more.disabled = loading || !!error;
       const message = loading ? "불러오는 중…" : error ? error.message
-        : !view ? "" : !items.length ? (lastQuery ? "검색 결과가 없습니다." : "표시할 항목이 없습니다.")
+        : !view ? "" : view.truncated ? `현재까지 ${view.total}개 확인 · ${items.length}개 표시` : !items.length ? (lastQuery ? "검색 결과가 없습니다." : "표시할 항목이 없습니다.")
         : view.path == null ? items.length + "개 위치" : items.length + " / " + (view.total ?? items.length) + "개 항목";
       fill(notes, h("span", null, message), view?.truncated &&
-        h("span", { class: "pick-warn" }, "폴더 응답이 늦습니다. 이름을 검색하거나 새로 고침하세요."));
+        h("span", { class: "pick-warn" }, "‘더 보기’를 누르면 이어서 확인합니다."));
       paintSelection();
     }
 

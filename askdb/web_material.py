@@ -407,10 +407,11 @@ def routes(ctx) -> list:
         if not any(source["name"] == name for source in project.load()["sources"]):
             raise ctx.ApiError(404, "이 자료를 찾지 못했습니다.", "not_found")
         page = request.query_params.get("page", "1")
-        if not (page.isascii() and page.isdecimal() and len(page) <= 7 and int(page) >= 1):
+        skipped_page = request.query_params.get("skipped_page", "1")
+        if not all(n.isascii() and n.isdecimal() and len(n) <= 7 and int(n) >= 1 for n in (page, skipped_page)):
             raise ctx.ApiError(400, "올바른 페이지를 입력하세요.")
         try:
-            return await ctx.blocking(mail_view.inspect, project, name, int(page))
+            return await ctx.blocking(mail_view.inspect, project, name, int(page), int(skipped_page))
         except QueryError:
             raise ctx.ApiError(503, "현재 검색 데이터를 확인할 수 없습니다. 잠시 뒤 다시 확인하세요.", "mail_index_unavailable") from None
 

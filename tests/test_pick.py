@@ -176,3 +176,47 @@ def test_list_dir_lists_a_link_that_cannot_be_entered(tmp_path):
     found = pick.list_dir(str(tmp_path), True)
     assert {"name": "link", "enter": False} in found["dirs"]
     assert [f["name"] for f in found["files"]] == ["f.pst"]
+
+
+def test_slow_directory_resumes_without_skipping_or_duplicating_rows(tmp_path, monkeypatch):
+    import itertools
+    from types import SimpleNamespace
+
+    for n in range(17):
+        (tmp_path / str(n)).mkdir()
+    monkeypatch.setattr(pick, "LIST_LIMIT", 3)
+    ticks = itertools.count()
+    monkeypatch.setattr(pick, "time", SimpleNamespace(monotonic=lambda: next(ticks) * 0.6))
+    page = pick.list_dir(str(tmp_path))
+    assert page["truncated"]
+    seen = [item["name"] for item in page["dirs"]]
+    for _ in range(32):
+        if page["next"] is None:
+            break
+        page = pick.list_dir(str(tmp_path), offset=page["next"], cursor=page["cursor"])
+        seen.extend(item["name"] for item in page["dirs"])
+    assert sorted(seen) == sorted(str(i) for i in range(17))
+    assert page["total"] == 17 and page["next"] is None and not page["truncated"]
+
+
+def test_slow_folder_validation_shares_the_list_request_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    for n in range(30):
+        (tmp_path / str(n)).mkdir()
+    check = pick.check_path
+    clock = [0.0]
+
+    def slow_check(*args, **kwargs):
+        report = check(*args, **kwargs)
+        clock[0] += 2.4
+        return report
+
+    def tick():
+        clock[0] += 0.2
+        return clock[0]
+
+    monkeypatch.setattr(pick, "check_path", slow_check)
+    monkeypatch.setattr(pick, "time", SimpleNamespace(monotonic=tick))
+    page = pick.list_dir(str(tmp_path))
+    assert 0 < len(page["dirs"]) < 30
+    assert page["cursor"] and clock[0] < 5

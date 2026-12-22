@@ -1022,10 +1022,10 @@ def _op_slot(ctx, doc, op):
     _add(doc, {"type": "slot", **_size(want if want != "app" else "app", op), "want": want, "hint": op.get("hint", "")})
 
 
-def query_card(entry: dict, chat: str, view, title, size: dict | None = None) -> dict:
+def query_card(entry: dict, chat: str, view, title, size: dict | None = None, column_index=None) -> dict:
     """A query card from a stored answer; BoardError becomes a 400 with its words."""
     try:
-        kept = dashboard.definition(entry, view)
+        kept = dashboard.definition(entry, view, column_index)
     except boards.BoardError as exc:
         raise error(exc.status, exc.code, exc.message) from None
     name = (dashboard.title_of(title) or dashboard.title_of((kept.get("chart") or {}).get("title"))
@@ -1044,7 +1044,8 @@ def _op_fill(ctx, doc, op):
     view = op.get("view")
     if slot["want"] in ("number", "chart", "table") and view != slot["want"]:
         raise bad(f"이 칸에는 {slot['want']} 보기가 들어갑니다.")
-    card = query_card(entry, str(op.get("chat")), view, op.get("title"), {"w": slot["w"], "h": slot["h"]})
+    card = query_card(entry, str(op.get("chat")), view, op.get("title"), {"w": slot["w"], "h": slot["h"]},
+                      op.get("column_index"))
     at = doc["cards"].index(slot)
     doc["cards"][at] = {"id": slot["id"], **card}
 
@@ -1125,7 +1126,8 @@ def move_card(project: Project, ident, cid, to, sha, to_sha=None) -> tuple[dict,
         return source, target
 
 
-def pin(project: Project, ident, sha, entry: dict, chat: str, view, title) -> tuple[dict, dict]:
+def pin(project: Project, ident, sha, entry: dict, chat: str, view, title,
+        column_index=None) -> tuple[dict, dict]:
     """(the new card, the dashboard entry): the answer's SQL goes into the file from the stored entry."""
     with lock(project):
         found = find(project, ident)
@@ -1133,7 +1135,7 @@ def pin(project: Project, ident, sha, entry: dict, chat: str, view, title) -> tu
         if found["damaged"]:
             raise error(409, "damaged", "이 대시보드 파일을 읽을 수 없습니다.")
         doc = copy.deepcopy(found["_doc"])
-        card = _add(doc, query_card(entry, chat, view, title))
+        card = _add(doc, query_card(entry, chat, view, title, column_index=column_index))
         check_doc(doc)
         new = write_entry(found["_file"], doc)
         found.update(_doc=doc, sha=new, cards=len(doc["cards"]))
@@ -1329,7 +1331,7 @@ def _legacy_card(card: dict) -> dict:
         return out
     out = {"id": card["id"], "type": "query", "title": card["title"], "w": 12 if card["w"] >= 2 else 6,
            "h": {"chart": 3, "table": 4, "number": 1}[card["view"]], "view": card["view"], "sql": card["sql"]}
-    for key in ("chart", "column"):
+    for key in ("chart", "column", "column_index", "column_names"):
         if key in card:
             out[key] = card[key]
     out.update({"from": card.get("from"), "saved": None, "question": card.get("question", "")})

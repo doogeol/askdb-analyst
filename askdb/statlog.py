@@ -96,12 +96,14 @@ def files(project):
 def _prune(project, days):
     cutoff = int(time.time()) - days * 86400 if days else 0
     remaining = CAP
-    month = dt.datetime.fromtimestamp(cutoff).strftime("events-%Y-%m.jsonl") if cutoff else ""
+    # The zone at write time can differ from the one used for retention today.
+    first = dt.datetime.fromtimestamp(cutoff - 2 * 86400).strftime("events-%Y-%m.jsonl") if cutoff else ""
+    last = dt.datetime.fromtimestamp(cutoff + 2 * 86400).strftime("events-%Y-%m.jsonl") if cutoff else ""
     for file in reversed(files(project)):
         size = file.stat().st_size
-        if file.name < month or remaining <= 0:
+        if file.name < first or remaining <= 0:
             file.unlink()
-        elif file.name == month or size > remaining:
+        elif file.name <= last or size > remaining:
             # Retain the most recent complete lines of a partly expired or oversized month.
             with file.open("rb") as source:
                 if size > remaining:
@@ -270,6 +272,15 @@ def question(project, cid, entry, parents, backfill=False, save_ms=0):
             emit(project, "use.src", t=epoch(entry.get("at")), name=source, n={"refs": refs}, bf=backfill)
 
 
+def sync_problem(stats):
+    if not isinstance(stats, dict):
+        return ""
+    names = [*stats.get("failed_sources", []), *stats.get("mailbox_failures", {})]
+    if not names:
+        return ""
+    return "일부 자료를 읽지 못했습니다. 자료에서 원인을 확인하고 다시 동기화하세요. · " + ", ".join(names)[:500]
+
+
 def sync(project, state, backfill=False):
     with contextlib.suppress(Exception):
         stats = state.get("stats") or state.get("result") or {}
@@ -278,7 +289,7 @@ def sync(project, state, backfill=False):
         if backfill:
             result = "error" if state.get("result") == "failed" else state.get("result")
         else:
-            result = outcome(state.get("error"), state.get("cancelled"))
+            result = outcome(state.get("error") or sync_problem(stats), state.get("cancelled"))
         counts = {**stats, **(stats.get("reading") or {})} if isinstance(stats, dict) else {}
         emit(project, "sync.done", t=end, a="auto" if auto else "me", r=result,
              w="quick" if state.get("quick") else "auto" if auto else "manual", bf=backfill,
@@ -311,8 +322,8 @@ def activity(project, kind, target):
 def source(project, loader, name, before):
     with contextlib.suppress(Exception):
         began, files_read, size, skipped = before
-        emit(project, "sync.src", name=name, a="auto", d=int((time.monotonic() - began) * 1000),
-             r="error" if name in loader.failed_sources else "ok",
+        emit(project, "sync.src", name=name, a="auto" if os.environ.get("ASKDB_AUTO_SYNC") == "1" else "me", d=int((time.monotonic() - began) * 1000),
+             r="error" if name in loader.failed_sources or name in loader.mailbox_failures else "ok",
              n={"files": loader.files_read - files_read, "bytes": loader.reading_counts["bytes_read"] - size,
                 "failed": len(loader.skipped) - skipped})
 
@@ -361,6 +372,8 @@ def _backfill(project):
                             and ("ask.done", digest(key, cid + item.get("id", ""))) not in existing):
                         question(project, cid, item, parents, True)
     for where in wiki_history.folders(project):
+        if where.name.startswith("trash-"):
+            continue
         for file in wiki_history.versions(where):
             if data := wiki_history.read_version(file):
                 t = epoch(data.get("at"))

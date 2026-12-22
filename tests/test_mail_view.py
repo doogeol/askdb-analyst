@@ -32,3 +32,25 @@ def test_mail_count_and_skips_are_independent_of_the_first_page(tmp_path):
     other = mail_view.inspect(project, "inbox", 1)
     assert other["indexed"] == 0
     assert other["skipped"] == [{"path": "nested/backup.pst", "reason": mail.ARCHIVE_REASON, "register": True}]
+
+
+def test_skipped_psts_have_their_own_pages_and_a_link_to_registered_sources(tmp_path):
+    from askdb import model, sources
+    p = Project(tmp_path / "test")
+    p.init()
+    folder = tmp_path / "inbox"
+    folder.mkdir()
+    for i in range(115):
+        (folder / f"file{i:03}.pst").touch()
+    sources.add(p, str(folder), name="folder")
+    model.sync(p)
+    sources.add(p, str(folder / "file002.pst"), name="archive")
+    first = mail_view.inspect(p, "folder", 1)
+    assert first["skipped"][2]["register"] is False
+    assert first["skipped"][2]["linked"] == "archive"
+    assert first["skipped"][3]["register"] is True
+    assert mail_view.overview(p)["folder"]["separate"] == 114
+    assert first["after"] is None and first["skipped_after"] == 2
+    last = mail_view.inspect(p, "folder", 1, 2)
+    assert first["skipped_total"] == 115 and len(last["skipped"]) == 15
+    assert last["skipped_after"] is None

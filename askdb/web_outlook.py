@@ -27,8 +27,9 @@ def routes(ctx) -> list:
             found = outlook_live.list_folders(store, file_path=file_path)
         except outlook_live.Unavailable as exc:
             raise ctx.ApiError(409, str(exc), "outlook") from None
-        folders = [{key: f[key] for key in ("id", "parent", "name", "path", "count", "unread", "role", "default",
-                                            "blocked", "mail", "top")} for f in found["folders"]]
+        keys = ("id", "parent", "name", "path", "unread", "role", "default", "blocked", "mail", "top")
+        folders = [{**{key: f[key] for key in keys}, "count": outlook_live.candidate_count(f)}
+                   for f in found["folders"]]
         return {"stores": [{"name": s["name"]} for s in found["stores"]], "folders": folders, "notes": found["notes"]}
 
     @ctx.api

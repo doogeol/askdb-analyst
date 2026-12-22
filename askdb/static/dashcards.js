@@ -3,6 +3,7 @@
 // A type this version does not know gets the placeholder, and the file keeps the card as it was. Everything
 // from the server reaches the page as text nodes or attributes; none of the SQL is ever here.
 import { h, btn, icon, dataTable, codeBlock, openDialog, busy, num as safeNum } from "./ui.js";
+import { numberColumns } from "./dashpick.js";
 import { renderText } from "./markdown.js";
 import { diagramNode } from "./wikidiagram.js";
 import { checkIn } from "./tableqa.js";
@@ -158,9 +159,10 @@ const num = (n) => safeNum(Number(n));
 
 // A number card of a kept table: one row with a number in it, the column name as its label.
 function numberOf(data) {
-  if (data.rows?.length !== 1) return null;
-  const at = data.rows[0].findIndex((v) => typeof v === "number");
-  return at < 0 ? null : { value: data.rows[0][at], label: data.columns[at] };
+  const choices = numberColumns(data);
+  const match = data.column_index === undefined && choices.length === 1 ? choices[0] :
+    choices.find((col) => col.index === data.column_index);
+  return match ? { value: match.value, label: match.name } : null;
 }
 
 // What a result looks like: the number, the chart or the table. `data` holds {columns, rows, truncated}.

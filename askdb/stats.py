@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import heapq
 import math
 import re
 import threading
@@ -65,11 +66,14 @@ def period(params, today):
 def events(project, begin, end):
     start = dt.datetime.combine(begin, dt.time()).timestamp()
     stop = dt.datetime.combine(end + dt.timedelta(days=1), dt.time()).timestamp()
-    for file in reversed(statlog.files(project)):
-        if begin.strftime("%Y-%m") <= file.stem[7:] <= end.strftime("%Y-%m"):
-            for event in _month(file):
-                if start <= event["t"] < stop:
-                    yield event
+    # File names use the time zone at write time. A different local zone can shift
+    # dates by up to 26 hours, and records from adjacent months can interleave.
+    first = (begin - dt.timedelta(days=2)).strftime("%Y-%m")
+    last = (end + dt.timedelta(days=2)).strftime("%Y-%m")
+    months = (_month(file) for file in reversed(statlog.files(project)) if first <= file.stem[7:] <= last)
+    for event in heapq.merge(*months, key=lambda e: e["t"], reverse=True):
+        if start <= event["t"] < stop:
+            yield event
 
 
 def counters(rows):
@@ -204,32 +208,66 @@ def targets(project):
             continue
         out[board["id"]] = {"label": ingest.redact(board["title"])[0], "area": "dash", "folder": False}
     for job in sched.jobs(project):
-        out[statlog.digest(key, job["id"])] = {"label": ingest.redact(str(job.get("name") or "예약 작업"))[0],
-                                              "area": "sched", "folder": False, "job": job["id"]}
+        ident = "sched:" + statlog.digest(key, job["id"])
+        out[ident] = {"label": ingest.redact(str(job.get("name") or "예약 작업"))[0],
+                      "area": "sched", "folder": False, "job": job["id"]}
     for src in project.load().get("sources", []):
         if isinstance(src.get("name"), str):
-            out[statlog.digest(key, src["name"])] = {"label": ingest.redact(src["name"])[0], "area": "source", "folder": False}
+            ident = "source:" + statlog.digest(key, src["name"])
+            out[ident] = {"label": ingest.redact(src["name"])[0], "area": "source", "folder": False}
     return out
 
 
-def timeline(project, rows, params):
+def wiki_target(event, aliases):
+    """Resolve paths newest first. A creation or deletion ends a path's previous lifetime."""
+    obj = event.get("o")
+    if not obj:
+        return None
+    kind = event["k"]
+    if kind == "wiki.del":
+        aliases[obj] = None
+        return None
+    current = aliases.get(obj, obj)
+    if obj not in aliases:
+        # Never follow a reused folder to a different child. A moved folder alone
+        # does not give us the new hash of its child, so leave its link unresolved.
+        for parent in event.get("p", ()):
+            if parent in aliases:
+                current = None if aliases[parent] is None else ""
+                break
+    old = event.get("old")
+    if old and old != obj:
+        aliases[old] = current
+    if kind == "wiki.new" or (old and old != obj):
+        aliases[obj] = None
+    return current
+
+
+def timeline(project, rows, params, later=()):
     names = targets(project)
     actors, kind = params.get("actor"), params.get("kind")
     area, scope = params.get("area"), params.get("scope")
     nested = params.get("nested", "1") == "1"
     if ((actors and actors not in statlog.ACTORS) or (kind and kind not in statlog.KINDS | {"review", "draft"})
-            or (area and area not in ("chat", "wiki", "source", "dash", "sched")) or (scope and not statlog.ID.fullmatch(scope))):
+            or (area and area not in ("chat", "wiki", "source", "dash", "sched"))
+            or (scope and scope not in names and not statlog.ID.fullmatch(scope))):
         raise ValueError("활동 필터를 확인하세요.")
     if not re.fullmatch(r"[0-9]{1,7}", params.get("offset", "0")):
         raise ValueError("목록 위치를 확인하세요.")
     skip = int(params.get("offset", 0))
     selected, aliases = [], {}
     folders, owners = Counter(), Counter()
+    for event in later:
+        if event["k"].startswith("wiki."):
+            wiki_target(event, aliases)
     for event in rows:
-        obj = event.get("o")
-        current = aliases.get(obj, obj)
-        if event.get("old") and current:
-            aliases[event["old"]] = current
+        current = event.get("o")
+        if event["k"].startswith(("wiki.", "share.")):
+            current = wiki_target(event, aliases)
+        elif event["k"] in ("use.src", "sync.src") and current:
+            current = "source:" + current
+        elif event["k"] == "sched.done" and current:
+            current = "sched:" + current
         if kind == "draft":
             match = event["k"] in ("wiki.new", "wiki.save") and event["a"] in ("auto", "job")
         elif kind == "review":
@@ -244,7 +282,7 @@ def timeline(project, rows, params):
         if area and area != category:
             continue
         parents = target.get("parents", [aliases.get(parent, parent) for parent in event.get("p", [])])
-        if scope and scope not in (obj, current) and scope not in (parents if nested else parents[-1:]):
+        if scope and scope != current and scope not in (parents if nested else parents[-1:]):
             continue
         if parents:
             folders[names.get(parents[-1], {}).get("label", "이전 폴더")] += 1
@@ -254,6 +292,7 @@ def timeline(project, rows, params):
     entries = []
     for event, key in selected[skip:skip + PAGE]:
         entries.append({"at": stamp(event["t"]), "target": key if key in names else None,
+                        **({"deleted": True} if key is None and event.get("o") and event["k"].startswith("wiki.") else {}),
                         **{k: event[k] for k in ("a", "k", "r", "w", "d", "bf") if k in event}})
     counts = Counter(dt.date.fromtimestamp(e["t"]).isoformat() for e, _ in selected)
     for item in names.values():
@@ -275,7 +314,8 @@ def read(project, tab, params):
     base["enabled"] = statlog.settings(project)["enabled"]
     rows = list(events(project, first, last))
     if tab == "timeline":
-        return {**base, **timeline(project, rows, params)}
+        later = events(project, last + dt.timedelta(days=1), today) if last < today else ()
+        return {**base, **timeline(project, rows, params, later)}
     if tab == "sources":
         return {**base, **_source_counts(project, rows)}
     current = counters(rows)

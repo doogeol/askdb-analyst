@@ -1271,6 +1271,8 @@ def source_entries(project: Project, source: dict, root: Path, report) -> list[t
     if top.is_relative_to(project.wiki) or project.wiki.is_relative_to(top):  # the wiki is not its own input
         entries = [e for e in entries if not (top / e[1]).is_relative_to(project.wiki)]
     for rel, reason in unreadable:
+        if rel == "./":
+            raise OSError(reason)
         report(rel, reason)
     include = source.get("include")
     if include:
@@ -1354,16 +1356,24 @@ def load_entry(loader: Loader, name: str, path: Path, rel: str, ambiguous: set[s
                 counts["unreadable_known"] += 1
                 return
         read_entry(loader, name, path, rel, ambiguous, path.suffix.lower() in isolate.RISKY, before, stamp)
-    except Stalled:
-        loader.skipped.append({"source": name, "path": rel, "reason": STALLED.format(seconds=READ_STALL)})
-        loader.stalls += 1
-        if loader.stalls >= MAX_STALLS:
-            raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
-    except Exception as exc:  # one bad file must not stop the sync
-        # A file that could not be opened (permission, a share gone away) may open next time as it is.
-        lasting = not isinstance(exc, OSError)
-        loader.skipped.append({"source": name, "path": rel,
-                               "reason": osdep.describe(exc, path)[:250]})
+    except Exception as exc:
+        stalled = isinstance(exc, Stalled)
+        reason = STALLED.format(seconds=READ_STALL) if stalled else osdep.describe(exc, path)[:250]
+        # A separately registered archive is the entire source. A failed load may have
+        # written only part of its index. Abort before pruning stores or publishing it.
+        if loader.options.get(name, {}).get("file") and path.suffix.lower() in mail.ARCHIVES:
+            loader.mailbox_failures[name] = reason
+            if loader.report:
+                loader.report({"stage": "source_error", "source": name, "message": reason})
+            raise SystemExit(f"메일 자료를 적재하지 못했습니다. {name} · {reason}") from None
+        loader.skipped.append({"source": name, "path": rel, "reason": reason})
+        if stalled:
+            loader.stalls += 1
+            if loader.stalls >= MAX_STALLS:
+                raise SystemExit(TOO_MANY_STALLS.format(count=loader.stalls, name=shown_name(rel))) from None
+        else:
+            # A file that could not be opened may open next time as it is.
+            lasting = not isinstance(exc, OSError)
     if loader.produced != made or (loader.cache and (name, rel) in loader.cache.made):
         return  # read (its verdict, notes included, is kept by the reuse cache)
     notes = [item["reason"] for item in loader.skipped[noted:] if item["path"] == rel]
@@ -1667,43 +1677,55 @@ class SourceRead:
 
 
 def source_groups(configured):
-    """Bound memory and preserve order. Never update two aliases of a cache simultaneously."""
+    """A cache may only be modified by one reader. Flush before reusing its key."""
     from . import keepsession_run
 
-    size = 1 if len(configured) < 2 or os.environ.get("ASKDB_SYNC_WORKERS") == "1" or keepsession_run.low_memory() else 2
+    serial = len(configured) < 2 or os.environ.get("ASKDB_SYNC_WORKERS") == "1"
     start = 0
     while start < len(configured):
-        group = configured[start:start + size]
-        if len(group) == 2:
-            a, b = group
-            if (a["name"] == b["name"] or
-                    a["type"] == b["type"] and a["type"] in ("site", "github")
-                    and str(a.get("dir", "")).casefold() == str(b.get("dir", "")).casefold()):
-                group = group[:1]
-        yield start, group
-        start += len(group)
+        end = start + 1
+        if not serial and not keepsession_run.low_memory():
+            names, caches = set(), set()
+            for i in range(start, len(configured)):
+                source = configured[i]
+                name = source["name"]
+                key = (source["type"], str(source.get("dir", "")).casefold())
+                if name in names or key in caches:
+                    break
+                names.add(name)
+                if key[0] in ("site", "github"):
+                    caches.add(key)
+                end = i + 1
+        yield start, configured[start:end]
+        start = end
 
 
 def read_group(project, loader, group, start, total, pull, progress, pool):
-    reads = [SourceRead(s, start + i) for i, s in enumerate(group, 1)]
-    existing = loader.preread.keys()
+    """Two readers, at most four outstanding results. Yield in registration order.
+    A quick read can start the next independent source while a large PST is still busy.
+    No worker writes the warehouse or waits on a later result.
+    """
+    from collections import deque
+
+    existing = frozenset(loader.preread)
     lock = threading.Lock()
-    active = [s["name"] for s in group]
+    active = []
 
     def emit(event):
         with lock:
             progress({**event, "parallel": active.copy()} if len(active) > 1 else event)
 
-    if progress:
-        for work in reads:
-            emit({"stage": "pull", "source": work.source["name"], "i": work.position, "n": total})
-
     def prepare(work):
+        name = work.source["name"]
+        with lock:
+            active.append(name)
         began = time.monotonic()
         try:
+            if progress:
+                emit({"stage": "pull", "source": name, "i": work.position, "n": total})
             work.prepare(project, pull, loader.frozen, loader.mailbox_dir, existing, loader.tmp,
                          emit if progress else None)
-            if len(reads) > 1 and work.entries:
+            if len(group) > 1 and work.entries:
                 work.read_text(loader.cache, loader.memory)
         except Exception as exc:
             work.failure = exc
@@ -1711,15 +1733,24 @@ def read_group(project, loader, group, start, total, pull, progress, pool):
         finally:
             work.seconds = time.monotonic() - began
             with lock:
-                active.remove(work.source["name"])
+                active.remove(name)
+        return work
 
-    if len(reads) == 1:
-        prepare(reads[0])
-    else:
-        pending = pool.submit(contextvars.copy_context().run, prepare, reads[1])
-        prepare(reads[0])
-        pending.result()
-    return reads
+    if len(group) == 1:
+        yield prepare(SourceRead(group[0], start + 1))
+        return
+    pending = deque()
+    try:
+        for position, source in enumerate(group, start + 1):
+            work = SourceRead(source, position)
+            pending.append(pool.submit(contextvars.copy_context().run, prepare, work))
+            if len(pending) == 4:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def load_configured(project: Project, loader: Loader, configured: list[dict], pull: bool, progress,
@@ -1729,7 +1760,14 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
 
     loader.frozen = outside(project, configured, SCOPE if scope is None else scope)
     outlook_close.batch(loader, project, configured, outlook_close.MODE, progress)
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="askdb-source") as pool:
+    if progress:
+        report, gate = progress, threading.Lock()
+
+        def progress(event):
+            with gate:
+                report(event)
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="askdb-source") as pool:
         for start, group in source_groups(configured):
             reads = read_group(project, loader, group, start, len(configured), pull, progress, pool)
             for work in reads:  # one writer assigns chunk IDs, table names and cache entries in order
@@ -1755,6 +1793,9 @@ def load_configured(project: Project, loader: Loader, configured: list[dict], pu
                     loader.text_reads = work.text_reads
                     load_prepared(project, loader, work, configured, progress)
                     loader.text_reads.clear()
+                if progress and (name in loader.failed_sources or name in loader.mailbox_failures):
+                    reason = loader.mailbox_failures.get(name) or errors[-1]
+                    progress({"stage": "source_error", "source": name, "message": reason[:500]})
                 statlog.source(project, loader, name, before)
     if len(loader.failed_sources) == len(configured):
         raise SystemExit("모든 소스 적재에 실패했습니다: " + "; ".join(errors))

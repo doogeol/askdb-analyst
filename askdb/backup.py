@@ -41,14 +41,14 @@ TOP_FILES = ("project.yaml", "categories.yml", "evals.yml", ".gitignore")
 # backup that has it is refused by askdb 0.8.6 and older, as one with `boards/` is by 0.7.0.
 # `dashboards/` (0.8.8): the dashboard tree; refused by 0.8.7 and older.
 # `research/` (0.8.9): 깊이 조사 reports; refused by 0.8.8 and older.
-TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "dashboards", "boards", "local", "pictures", "research")  # research: 딥리서치
+TOP_DIRS = ("semantic", "chats", "uploads", "wiki", "dashboards", "boards", "local", "pictures", "research", "styles")  # research: 딥리서치
 REPORTS = "artifacts"  # only when asked for
 # What a project bundle (kind "export", design §7.1) holds. Anything not named here is not in it:
 # the list is an allow-list, so `local/`, the warehouse, `repos/`, `sites/` and the config folder
 # (vault, settings.json, location.json) are out because nobody walks them.
 EXPORT_DIRS = ("semantic", "boards")  # always, with TOP_FILES. `boards/` (saved questions, 정정) is not
 # known to the askdb 0.7.0 release: a bundle that has it is refused there, as a backup that has it is.
-EXPORT_OPTIONS = ("wiki", "dashboards", "chats", "uploads")  # in by default, out when the person unticks them
+EXPORT_OPTIONS = ("wiki", "dashboards", "chats", "uploads", "styles")  # in by default, out when the person unticks them
 EXPORT_FROM_LOCAL = ("local/version.json",)  # the one file of `local/` that travels
 EXPORT_SKIP = {"chats": ("trash",)}  # a folder below a folder that stays out
 EXPORT_NEVER = ("local", "warehouse", "repos", "sites")  # named in the manifest's `left_out`
@@ -203,6 +203,11 @@ def _destination(places: Places, workspace: Path, name: str) -> Path:
 
 # --- making -------------------------------------------------------------------------------------
 
+def _template(name: str) -> bool:
+    from .writing_styles import IDENT
+    return name.endswith(".json") and bool(IDENT.fullmatch(name[:-5]))
+
+
 def _members(project: Project, with_reports: bool, export: set[str] | None = None) -> list[tuple[str, Path, int]]:
     """(path inside the project, file, bytes) of everything a backup holds. `export` is None for a
     backup, and for a bundle the set of options that are on (a subset of `EXPORT_OPTIONS`)."""
@@ -238,6 +243,9 @@ def _members(project: Project, with_reports: bool, export: set[str] | None = Non
             left = skip.get(top, ()) if Path(here) == folder else ()
             dirs[:] = sorted(d for d in dirs if d.casefold() not in (".git", ".tmp") and d not in left
                              and not osdep.is_link(Path(here) / d))
+            if top == "styles":
+                dirs.clear()
+                names = [name for name in names if _template(name)]
             for name in sorted(names):
                 if not name.lower().endswith(".tmp") and name.casefold() != ".git":
                     add(Path(here) / name)
@@ -560,7 +568,8 @@ def _checked(archive: zipfile.ZipFile, workspace: Path, space: bool = True) -> l
             raise BackupError(f"허용되지 않는 경로가 있습니다: {raw[:200]!r}")
         seen.add(raw)
         rel = parts[1:]
-        if not (rel[0] in TOP_FILES if len(rel) == 1 else rel[0] in (*TOP_DIRS, REPORTS)):
+        allowed = rel[0] in TOP_FILES if len(rel) == 1 else rel[0] in (*TOP_DIRS, REPORTS)
+        if not allowed or (rel[0] == "styles" and (len(rel) != 2 or not _template(rel[1]))):
             raise BackupError(f"허용되지 않는 항목이 있습니다: {raw[:200]!r}")
         members.append((info, rel))
     if not any(rel == ["project.yaml"] for _, rel in members):
@@ -576,7 +585,7 @@ def _extract(archive: zipfile.ZipFile, members: list, folder: Path) -> None:
         if not target.resolve().is_relative_to(inside):
             raise BackupError("복원 폴더 밖을 가리키는 항목이 있습니다.")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        mode = 0o600 if rel[0] in ("chats", "uploads", "boards", "local") else 0o666
+        mode = 0o600 if rel[0] in ("chats", "uploads", "boards", "local", "styles") else 0o666
         written = 0
         with archive.open(info) as member, os.fdopen(os.open(target, flags, mode), "wb") as out:
             while chunk := member.read(1 << 20):

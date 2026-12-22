@@ -2,6 +2,7 @@
 // (describe, review, then write) and the dialog that pins an object of an answer onto a dashboard.
 // The server keeps and runs every SQL; the review dialog only shows what the model proposed.
 import { h, fill, btn, busy, openDialog, toast, num, codeBlock, callout } from "./ui.js";
+import { numberPicker, viewsOf } from "./dashpick.js";
 import { added, discardJob, jobById, refreshJobs, registerKind, stateOf } from "./aijobs.js";
 
 const EMPTY = "이름을 적어 주세요.";
@@ -251,18 +252,16 @@ export async function pinDialog(app, what) {
   const sync = () => { fresh.hidden = select.value !== NEW; };
   select.addEventListener("change", sync);
   sync();
-  let radios = [];
   let views = null;
   if (what.kind === "query") {
-    const { rows } = what.entry.result;
-    const kinds = [what.entry.chart && ["chart", "차트"], ["table", "표"],
-      rows.length === 1 && rows[0].some((v) => typeof v === "number") && ["number", "숫자 하나"]].filter(Boolean);
-    const firstView = what.entry.chart ? "chart" : kinds.length > 1 && what.entry.result.columns.length === 1 ? "number" : "table";
+    const { views: kinds, first: firstView } = viewsOf(what.entry);
     const group = uid("view");
-    radios = kinds.map(([value, word]) => h("label", { class: "check" },
+    const radios = kinds.map(([value, word]) => h("label", { class: "check" },
       h("input", { type: "radio", name: group, value, checked: value === firstView }), word));
     views = h("fieldset", null, h("legend", null, "보기"), radios);
   }
+  const numbers = numberPicker(views);
+  numbers.set(what.entry);
   const namable = what.kind !== "text";
   const cardField = namable && h("input", { type: "text", id: cardName, class: "input", maxlength: "80", autocomplete: "off",
     "data-key": "pin-title", value: what.title || "",
@@ -274,10 +273,11 @@ export async function pinDialog(app, what) {
   const headline = { query: "대시보드에 고정", diagram: "다이어그램을 대시보드에 고정", text: "글을 대시보드에 고정" }[what.kind];
   const dialog = openDialog({
     title: headline,
-    body: [field("대시보드", select, where), fresh, views, namable && field("카드 이름", cardField, cardName),
+    body: [field("대시보드", select, where), fresh, views, numbers.node, namable && field("카드 이름", cardField, cardName),
       h("p", { class: "help" }, `${note} 카드는 맨 끝에 놓입니다.`)],
     footer: [btn("취소", () => dialog.close()), ok],
     onSubmit: () => {
+      if (!numbers.valid()) return;
       if (select.value === NEW && !newName.value.trim()) { dialog.setError(new Error(EMPTY)); newName.focus(); return; }
       busy(ok, async () => {
         dialog.setError(null);
@@ -286,7 +286,7 @@ export async function pinDialog(app, what) {
           id = (await app.api(dash(app, "/new"), "POST", { folder: newWhere.value, title: newName.value.trim(), template: "blank" })).id;
         }
         const title = cardField ? cardField.value.trim() : "";
-        const count = await put(app, id, what, title, radios.map((r) => r.querySelector("input")).find((i) => i.checked)?.value);
+        const count = await put(app, id, what, title, views?.querySelector("input:checked")?.value, numbers.fields());
         app.setPref("dashLast", id);
         changed();
         done(id, count);
@@ -308,9 +308,9 @@ export async function pinDialog(app, what) {
 }
 
 // The card is added at the end; the number it got (its place among the cards) comes back.
-async function put(app, id, what, title, view) {
+async function put(app, id, what, title, view, fields) {
   if (what.kind === "query") {
-    await app.api(dash(app, `/b/${id}/cards`), "POST", { chat: what.cid, entry: what.entry.id, view, title });
+    await app.api(dash(app, `/b/${id}/cards`), "POST", { chat: what.cid, entry: what.entry.id, view, title, ...fields });
     return (await app.api(dash(app, `/b/${id}`))).cards.length;
   }
   const op = what.kind === "diagram" ? { op: "diagram", source: what.source, lang: what.lang === "mermaid" || what.lang === "wave" ? what.lang : "diagram",

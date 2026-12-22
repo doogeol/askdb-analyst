@@ -310,7 +310,7 @@ function activityLine(item, target) {
   if (item.k.startsWith("sync.") || item.k === "use.src") buttons.push(small("자료 열기", go("sources")));
   if (item.k.startsWith("sched.")) buttons.push(small("예약 작업 열기", () => jobs(target?.job)));
   if (item.k.startsWith("job.") && !buttons.length) buttons.push(small("위키 열기", go("wiki")));
-  const missing = item.k.startsWith("wiki.") ? "지워졌거나 이름이 바뀐 노트" :
+  const missing = item.deleted ? "삭제됨" : item.k.startsWith("wiki.") ? "지워졌거나 이름이 바뀐 노트" :
     item.k.startsWith("chat.") || item.k === "ask.done" ? "지워진 대화 또는 폴더" : "";
   return h("div", { class: "st-event" }, h("time", { datetime: item.at }, item.at.slice(11, 16)), h("span", { class: "st-actor" }, actors[item.a]),
     h("div", { class: "st-main" }, h("b", null, label), " ", target?.label || missing,

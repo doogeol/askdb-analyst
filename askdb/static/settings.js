@@ -56,7 +56,7 @@ const EXPORT_NOT_IN = ["API 키와 AI 연결 설정은 들어가지 않습니다
   "폴더 자료는 원본이 들어가지 않습니다. 새 PC에서 폴더를 다시 연결합니다."];
 // What the dialog of 다른 PC로 내보내기 offers: [key, text, on by default]. The reports are the one that is off.
 const EXPORT_WITH = [["wiki", "위키", true], ["chats", "대화 (질문, 답, 조회 결과가 암호화 없이 들어갑니다)", true],
-  ["uploads", "올린 파일 (원본 그대로)", true], ["reports", "리포트 파일", false]];
+  ["uploads", "올린 파일 (원본 그대로)", true], ["styles", "사용자 문서 양식", true], ["reports", "리포트 파일", false]];
 const BACKUP_FOLDER = "/api/data/backup";
 const KEEPS = Array.from({ length: 30 }, (_, i) => i + 1);
 const CHECK_SAYS = "파일이 깨지지 않았는지만 확인합니다. 누가 내용을 바꿨는지는 알 수 없고, 백업은 암호화되지 않습니다.";

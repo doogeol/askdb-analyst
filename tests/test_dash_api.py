@@ -362,3 +362,23 @@ def test_delete_many_runs_every_delete_once_and_reports_each(project):
         assert {x["id"] for x in c.get(DASH).json()["dashboards"]} == {a["id"], b["id"], e["id"]}
         assert post(c, DASH + "/delete-many", {"items": []}).status_code == 400
         assert post(c, DASH + "/delete-many", {"items": [{"type": "dashboard", "id": "x"}] * 501}).status_code == 400
+
+
+def test_selected_numeric_column_survives_all_three_pin_routes(project):
+    entry = answer(sql="SELECT 1 AS 건수,508 AS 매출", chart=False,
+                   result={"columns": ["건수", "매출"], "rows": [[1, 508]], "truncated": False})
+    cid, eid = seed(project, entry)
+    with client(project.root.parent) as c:
+        made = new(c, template="metrics")
+        url = f"{DASH}/b/{made['id']}"
+        slot = next(card for card in show(c, made["id"])["cards"] if card.get("want") == "number")
+        obj = {"chat": cid, "entry": eid, "view": "number", "column_index": 1}
+        assert post(c, url, {"sha": made["sha"], "ops": [{"op": "fill", "id": slot["id"], **obj}]},
+                    method="PATCH").status_code == 200
+        assert post(c, url + "/cards", obj).status_code == 201
+        assert post(c, url + "/objects", {"chat": cid, "entry": eid, "keep": True,
+                    "objects": [{"kind": "answer", "view": "number", "column_index": 1}]}).status_code == 201
+        page = post(c, url + "/refresh").json()
+        values = [card["number"]["value"] for card in page["cards"] if card.get("view") == "number"]
+        assert values == [508, 508, 508]
+        assert page["cards"][-1]["snapshot"]["column_index"] == 1

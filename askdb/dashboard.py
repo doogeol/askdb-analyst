@@ -74,7 +74,16 @@ def _same_x(spec: dict, labels: list[str], head: list, columns: list, names: lis
     return chart.fold(labels, values)[0] == spec.get("x")
 
 
-def definition(entry: dict, view: str) -> dict:
+def numeric_column(result: dict, index: int) -> bool:
+    rows = result.get("rows") or []
+    if result.get("truncated") or len(rows) != 1 or type(index) is not int or not 0 <= index < len(rows[0]):
+        return False
+    value = rows[0][index]
+    return type(value) in (float, int) or (str(index) in result.get("exact_numbers", {}) and isinstance(value, str)
+                                           and re.fullmatch(r"-?\d+(?:\.\d+)?", value) is not None)
+
+
+def definition(entry: dict, view: str, column_index=None) -> dict:
     """What a card of `view` keeps of a stored answer; BoardError when the answer cannot make one."""
     result = entry.get("result")
     sql = entry.get("sql")
@@ -85,11 +94,14 @@ def definition(entry: dict, view: str) -> dict:
     if view == "table":
         return {"sql": sql}
     if view == "number":
-        found = [i for i, _ in enumerate(columns)
-                 if len(rows) == 1 and isinstance(rows[0][i], (int, float)) and not isinstance(rows[0][i], bool)]
+        found = [i for i in range(len(columns)) if numeric_column(result, i)]
         if not found:
             raise BoardError("결과가 숫자 한 행일 때만 숫자로 고정할 수 있습니다.")
-        return {"sql": sql, "column": columns[found[0]]}
+        if column_index is None and len(found) == 1:
+            column_index = found[0]
+        if type(column_index) is not int or column_index not in found:
+            raise BoardError("카드에 표시할 숫자 열을 선택하세요.")
+        return {"sql": sql, "column": columns[column_index], "column_index": column_index, "column_names": columns}
     if view == "chart":
         spec = entry.get("chart")
         if isinstance(spec, dict):
@@ -105,8 +117,8 @@ def definition(entry: dict, view: str) -> dict:
     raise BoardError("보기는 chart, table, number 중 하나입니다.")
 
 
-def add_card(project: Project, entry: dict, chat: str, view, title=None) -> dict:
-    kept = definition(entry, view)
+def add_card(project: Project, entry: dict, chat: str, view, title=None, column_index=None) -> dict:
+    kept = definition(entry, view, column_index)
     cards = load_cards(project)
     if len(cards) >= MAX_CARDS:
         raise BoardError(f"대시보드 카드는 {MAX_CARDS}장까지입니다. 쓰지 않는 카드를 떼세요.", 409, "full")
@@ -179,7 +191,13 @@ def cached(project: Project, card: dict) -> dict | None:
         fresh = data["key"] == warehouse_key(project) is not None and isinstance(data["ok"], bool)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
+    if card.get("view") == "number" and data.get("number_version") != 2:
+        return None  # recompute pre-selection caches that could contain the wrong column
     return data if fresh else None
+
+
+class ColumnChanged(ValueError):
+    pass
 
 
 def _shape(card: dict, result: dict) -> dict:
@@ -189,9 +207,17 @@ def _shape(card: dict, result: dict) -> dict:
         wanted = card["chart"]
         return {"result": result, "chart": chart.chart_spec(result, wanted)}
     if card["view"] == "number":
-        at = columns.index(card.get("column"))
-        if len(rows) != 1:
-            raise ValueError("not one row")
+        name = card.get("column")
+        if "column_index" in card:
+            at = card["column_index"]
+            if columns != card.get("column_names"):
+                raise ColumnChanged
+        elif columns.count(name) == 1:  # older cards and AI proposals only have a column name
+            at = columns.index(name)
+        else:
+            raise ColumnChanged
+        if not numeric_column(result, at) or at >= len(columns) or columns[at] != name:
+            raise ColumnChanged
         return {"result": result, "number": {"label": columns[at], "value": rows[0][at]}}
     return {"result": result}
 
@@ -207,10 +233,14 @@ def compute(project: Project, card: dict) -> dict | None:
     try:
         result = run_query(project.warehouse, card["sql"], max_rows=MAX_ROWS, max_bytes=MAX_BYTES)
         found = {"ok": True, **_shape(card, result)}
+    except ColumnChanged:
+        found = {"ok": False, "column_changed": True}
     except (QueryError, ValueError, KeyError, TypeError, IndexError):
         found = {"ok": False}  # the engine's message quotes the SQL: it is not kept
     if (key, at) != (warehouse_key(project), basis.data_time(project)):
         return None
+    if card.get("view") == "number":
+        found["number_version"] = 2
     found.update(key=key, synced_at=at, ran_at=chats._now())
     path = cache_path(project, card["id"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -250,6 +280,8 @@ def view(project: Project, card: dict) -> dict:
     out.update(state="ok" if found["ok"] else "error", ran_at=found.get("ran_at"), synced_at=found.get("synced_at"))
     if found["ok"]:
         out.update({key: found[key] for key in ("result", "chart", "number") if key in found})
+    elif found.get("column_changed"):
+        out["message"] = "선택한 숫자 열을 확인할 수 없습니다. 답을 다시 고정하고 숫자 열을 선택하세요."
     else:
         out["message"] = FAILED
     return out

@@ -114,3 +114,55 @@ def test_only_successful_completed_questions_contribute_to_stage_times(project):
     assert result["now"]["samples"] == 4 and result["now"]["failures"] == 5
     assert result["now"]["median"] is result["now"]["p90"] is None
     assert result["now"]["phases"] == {"first": 20}
+
+
+def test_reused_path_keeps_old_activity_unlinked(project):
+    from askdb import planner
+
+    path = wiki_fs.new_note(project, "", "회의록")
+    wiki_fs.delete(project, path, "page", wiki.sha(wiki.find(project, path).raw))
+    assert wiki_fs.new_note(project, "", "회의록") == path
+    key = statlog.digest(statlog.salt(project), path)
+    items = stats.read(project, "timeline", {"area": "wiki"})["items"]
+    assert [item["target"] for item in items] == [key, None, None]
+    assert items[1]["deleted"] and items[2]["deleted"]
+    assert stats.read(project, "timeline", {"scope": key})["total"] == 1
+    today = dt.date.today().isoformat()
+    entries = planner.read(project, today, today)["entries"]
+    assert [item.get("path") for item in entries if item["kind"] == "created"] == [path, None]
+
+
+def test_later_deletion_invalidates_activity_in_a_past_period(project):
+    yesterday = dt.date.today() - dt.timedelta(days=1)
+    name = "노트/기록.md"
+    statlog.emit(project, "wiki.new", name=name, t=int(dt.datetime.combine(yesterday, dt.time(12)).timestamp()))
+    statlog.emit(project, "wiki.del", name=name)
+    assert wiki_fs.new_note(project, "", "기록") == name
+    page = stats.read(project, "timeline", {"from": yesterday.isoformat(), "to": yesterday.isoformat()})
+    assert page["items"][0]["target"] is None
+
+
+def test_source_and_folder_with_the_same_name_have_distinct_scopes(project):
+    project.save({"sources": [{"type": "files", "name": "notes"}]})
+    folder = wiki_fs.new_folder(project, "", "notes")
+    wiki_fs.new_note(project, folder, "메모")
+    statlog.emit(project, "sync.src", name="notes")
+    result = stats.read(project, "timeline", {})
+    keys = {v["area"]: k for k, v in result["targets"].items() if v["label"] == "notes"}
+    assert set(keys) == {"wiki", "source"}
+    for area, kind in (("wiki", "wiki.new"), ("source", "sync.src")):
+        items = stats.read(project, "timeline", {"scope": keys[area]})["items"]
+        assert [item["k"] for item in items] == [kind]
+
+
+def test_month_boundary_after_timezone_change(project):
+    first = dt.date.today().replace(day=1)
+    day = first - dt.timedelta(days=1)
+    base = int(dt.datetime.combine(day, dt.time(7, 30)).timestamp())
+    statlog.emit(project, "ask.done", t=base)
+    # Written just after midnight on the 1st elsewhere, now 07:30 on the previous day.
+    file = statlog.files(project)[0]
+    file.rename(file.with_name(first.strftime("events-%Y-%m.jsonl")))
+    statlog.emit(project, "ask.done", t=base + 1)
+    for end in (day, first):
+        assert [e["t"] for e in stats.events(project, day, end)] == [base + 1, base]

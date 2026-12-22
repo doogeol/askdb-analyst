@@ -33,12 +33,19 @@ class QueryError(Exception):
 
 
 def clean(value):
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return value if abs(value) < 2**53 else str(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, decimal.Decimal):
-        return float(value)
+        # The UI shows up to 10 decimal places and Excel keeps 15 significant digits.
+        approx, parts = float(value), value.as_tuple()
+        if (math.isfinite(approx) and abs(approx) < 2**53 and len(parts.digits) <= 15
+                and parts.exponent >= -10 and decimal.Decimal(str(approx)) == value):
+            return approx
+        return format(value, "f")
     if isinstance(value, (dt.date, dt.time, dt.datetime)):
         return value.isoformat()
     if isinstance(value, (list, tuple)):
@@ -96,6 +103,7 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
                 timer.start()
             cursor = con.execute(statements[0])
             columns = [d[0] for d in cursor.description]
+            types = [str(d[1]) for d in cursor.description]
             rows = cursor.fetchmany(max_rows + 1)
         finally:
             if timer is not None:
@@ -118,4 +126,10 @@ def run_query(warehouse: Path, sql: str, max_rows: int = 200,
                 result["note"] = (f"결과가 {max_bytes // 1000}KB를 넘어 {n}행만 반환했습니다. "
                                   "집계하거나 컬럼·행을 줄이세요.")
                 break
+    # Positions are stable even when two columns share a name. Keep ordinary JSON types unchanged.
+    exact = {str(i): kind for i, kind in enumerate(types)
+             if (kind.endswith("INT") or kind.startswith("DECIMAL("))
+             and any(isinstance(row[i], str) for row in result["rows"])}
+    if exact:
+        result["exact_numbers"] = exact
     return result

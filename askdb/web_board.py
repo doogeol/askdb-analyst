@@ -59,7 +59,8 @@ def routes(ctx) -> list:
         found = next((e for e in await ctx.blocking(store.entries, cid) if e.get("id") == eid), None)
         if found is None:  # the SQL comes from the stored answer only, never from the request
             raise ctx.ApiError(404, "답을 찾을 수 없습니다.", "not_found")
-        card = await changed(hub, dashboard.add_card, project, found, cid, data.get("view"), data.get("title"))
+        card = await changed(hub, dashboard.add_card, project, found, cid, data.get("view"), data.get("title"),
+                             data.get("column_index"))
         return {"id": card["id"], "title": card["title"]}, 201
 
     @ctx.api

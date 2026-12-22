@@ -457,7 +457,10 @@ def duplicate(project: Project, path: str) -> str:
                 if key not in ("built_from", "auto_sha", "sources", "aliases")}
         meta.update(title=title, status="draft", updated=dt.date.today().isoformat())
         rel = wiki.nfc(path).rpartition("/")[0]
-        data = wiki.rewrite(page, meta).encode("utf-8", "replace")
+        written = wiki.rewrite(page, meta)
+        if not page.meta.get("built_from"):
+            written = retitle(written, page.title, title)
+        data = written.encode("utf-8", "replace")
         return create(project, file.parent, rel, wiki.file_name(title), data, wiki.page_ext(file.name) or ".md")
 
 
@@ -567,7 +570,7 @@ def rename(project: Project, path: str, type: str, new, sha=None, links: bool = 
             wiki.write_file(file, written)
         put(file, target)
         result = relink(project, moved, renamed, links, False)  # after the move, before pins and drafts
-        drop_drafts(project, rel)
+        drop_drafts(project, rel, moved_to=new_rel)
         if new_rel != rel:
             follow(project, rel, new_rel, folder=False)
         else:
@@ -627,7 +630,7 @@ def rename_folder(project: Project, path, new, links: bool, dry: bool) -> tuple[
     put(file, file.with_name(name))
     result = relink(project, moved, {}, links, False)
     if new_rel != rel:
-        drop_drafts(project, rel, folder=True)
+        drop_drafts(project, rel, folder=True, moved_to=new_rel)
         follow(project, rel, new_rel, folder=True)
     return new_rel, result
 
@@ -670,7 +673,7 @@ def move(project: Project, path: str, type: str, to, sha=None, links: bool = Tru
             return {**done, "path": new_rel, **relink(project, moved, {}, links, True)}
         put(file, target / file.name)
         result = relink(project, moved, {}, links, False)
-        drop_drafts(project, rel, folder=True)
+        drop_drafts(project, rel, folder=True, moved_to=new_rel)
         follow(project, rel, new_rel, folder=True)
         return {**done, "path": new_rel, **result}
 
@@ -718,7 +721,7 @@ def move_page(project: Project, file: Path, rel: str, to: str, sha, links: bool,
             put(destination, file)
             raise
     result = relink(project, {rel: new_rel}, {}, links, False)  # after the move, before pins and drafts
-    drop_drafts(project, rel)
+    drop_drafts(project, rel, moved_to=new_rel)
     follow(project, rel, new_rel, folder=False)
     return new_rel, result
 
@@ -758,7 +761,7 @@ def draft_data(file: Path) -> dict | None:
     return data if ok else None
 
 
-def draft_put(project: Project, rel, sha, text, hold=None) -> dict:
+def draft_put(project: Project, rel, sha, text, hold=None, *, refused=False) -> dict:
     """Keep the text a person has not saved. Not a page: not listed, not indexed, no `hub.edit`."""
     rel = draft_rel(rel)
     # A text over the person's limit must still be kept (it is refused only when saved); only the ceiling holds.
@@ -773,6 +776,10 @@ def draft_put(project: Project, rel, sha, text, hold=None) -> dict:
             raise error(409, "full", "저장하지 않은 글이 너무 많습니다. 저장하거나 버린 뒤 다시 하세요.")
         at = dt.datetime.now().isoformat(timespec="seconds")
         record = {"version": 1, "rel": rel, "base": sha, "text": text, "at": at}
+        # A closing tab may send another ordinary draft for the same unresolved edit.
+        prior = draft_data(file) if not refused and file.is_file() and not file.is_symlink() else None
+        if refused or prior and prior.get("refused") and prior["base"] == sha:
+            record["refused"] = True
         if hold == "ai":  # a model's proposal that the person has not saved
             record["hold"] = hold
         write_private(file, json.dumps(record, ensure_ascii=False))
@@ -822,17 +829,23 @@ def draft_refused(project: Project, rel, base: str, text, hold=None) -> None:
     with wiki.lock(project):
         page = wiki.find(project, draft_rel(rel))
         if isinstance(text, str) and not wiki.same_body(page, wiki.unmasked(page, wiki.saved_body(text), project)):
-            draft_put(project, rel, base, text, hold)
+            draft_put(project, rel, base, text, hold, refused=True)
 
 
-def drop_drafts(project: Project, rel: str, folder: bool = False) -> None:
-    """After a save, a rename, a move or a delete: the drafts of that page (or of every page below)."""
+def drop_drafts(project: Project, rel: str, folder: bool = False, *, moved_to: str | None = None) -> None:
+    """Discard routine drafts. An unresolved save conflict must follow its page on a move."""
     rel = wiki.nfc(rel)
     for file in draft_files(project):
         data = draft_data(file)
         there = data["rel"] if data else None
         if there is None or there == rel or folder and there.startswith(rel + "/"):
             with contextlib.suppress(OSError):
+                if moved_to is not None and data and data.get("refused"):
+                    target = moved_to + there[len(rel):]
+                    if target == there:
+                        continue
+                    data["rel"] = target
+                    write_private(draft_file(project, target), json.dumps(data, ensure_ascii=False))
                 file.unlink()
 
 
@@ -898,7 +911,8 @@ def delete(project: Project, path: str, type: str, sha=None) -> str:
                         "bytes": size}
                 wiki.write_file(item / "item.json", json.dumps(info, ensure_ascii=False))
                 (item / "payload").mkdir()
-                osdep.replace(file, item / "payload" / file.name)
+                with wiki_history.trashing(project, identifier, rel, type == "folder"):
+                    osdep.replace(file, item / "payload" / file.name)
             except BaseException:
                 osdep.rmtree(item, ignore_errors=True)
                 raise
@@ -1126,6 +1140,7 @@ def restore(project: Project, identifier) -> str:
         fits(project, new_rel)
         with writing():
             osdep.replace(held[0], into / candidate)
+            wiki_history.follow(project, wiki.nfc(rel), new_rel, kind == "folder", trash=identifier)
             from . import note_chat, wiki_notes   # they build on this module
             with contextlib.suppress(OSError):
                 wiki_notes.from_trash(project, folder, wiki.nfc(rel), new_rel)
@@ -1149,6 +1164,7 @@ def purge(project: Project, identifier=None) -> None:
                 continue
             with writing():
                 osdep.rmtree(folder)
+                wiki_history.purge(project, folder.name)
         wiki_assets.reap(project)  # an original only a trashed page held can go now
 
 

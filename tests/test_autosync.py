@@ -416,7 +416,9 @@ def test_keep_if_source_fails_leaves_the_warehouse(tmp_path):
     assert str(caught.value) == "소스 실패로 웨어하우스를 바꾸지 않았습니다: two"
     assert project.warehouse.read_bytes() == before
     assert not project.warehouse.with_name("warehouse.duckdb.building").exists()
-    assert model.sync(project)["tables"] > 0 and project.warehouse.read_bytes() != before  # by hand, as before
+    with pytest.raises(SystemExit, match="two"):
+        model.sync(project)
+    assert project.warehouse.read_bytes() == before
 
 
 def test_the_automatic_run_itself_keeps_the_warehouse(tmp_path, clock, backups, monkeypatch):

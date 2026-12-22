@@ -516,7 +516,7 @@ def test_the_date_window(tmp_path):
 
 
 @pytest.fixture
-def powershell_archive(tmp_path, monkeypatch):
+def powershell_archive(tmp_path, monkeypatch, request):
     executable = os.environ.get("ASKDB_TEST_POWERSHELL") or (OL.powershell() if sys.platform == "win32" else shutil.which("pwsh"))
     if not executable or not Path(executable).is_file():
         pytest.skip("PowerShell is needed to exercise the production script with fixture objects")
@@ -525,6 +525,9 @@ def powershell_archive(tmp_path, monkeypatch):
     monkeypatch.setenv("ASKDB_FIXTURE_COM_PATH", str(data_file))
     monkeypatch.setenv("POWERSHELL_TELEMETRY_OPTOUT", "1")
     stub = (Path(__file__).parent / "data" / "outlook-live-fixture.ps1").read_text(encoding="utf-8")
+    if getattr(request, "param", None) == "unavailable_child":
+        stub = stub.replace("param($i) $this.Rows[$i - 1]",
+                            "param($i) if ($this.Rows[$i - 1].EntryID -eq 'BB02') { throw 'Offline' }; $this.Rows[$i - 1]")
     script = tmp_path / "fixture.ps1"
     process = OL.run_process
 
@@ -537,6 +540,12 @@ def powershell_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(OL, "run_process", run)
     monkeypatch.setattr(OL, "on_windows", lambda: True)
     return data_file
+
+
+@pytest.mark.parametrize("powershell_archive", ["unavailable_child"], indirect=True)
+def test_real_powershell_script_reports_an_unavailable_subfolder(powershell_archive):
+    with pytest.raises(OL.Unavailable, match="폴더 목록"):
+        OL.list_folders(file_path=str(powershell_archive))
 
 
 def test_real_powershell_script_syncs_a_non_exchange_pst(tmp_path, powershell_archive):
@@ -744,7 +753,10 @@ def test_the_api(tmp_path, monkeypatch):
         assert off.status_code == 400 and "Windows" in off.json()["error"]
         assert post(c, "/api/projects/p/sources/outlook-live/folders", {"consent": True}).status_code == 400
         monkeypatch.setattr(OL, "on_windows", lambda: True)
+        outlook.counts[INBOX] = None
         listed = post(c, "/api/projects/p/sources/outlook-live/folders", {"consent": True}).json()
+        assert next(f["count"] for f in listed["folders"] if f["id"] == INBOX) is None
+        assert next(f["count"] for f in listed["folders"] if f["id"] == SENT) == 0
         picked = sorted(f["name"] for f in listed["folders"] if f["selected"])
         assert picked == ["받은 편지함", "보낸 편지함", "프로젝트"]
         assert next(f for f in listed["folders"] if f["name"] == "지운 편지함")["blocked"]
@@ -837,3 +849,59 @@ def test_small_messages_fit_in_one_default_roundtrip(tmp_path):
     result = sync(tmp_path, outlook, limits=OL.Limits())
     assert result["summary"]["mails"] == 508
     assert len(outlook.items_calls()) == 1
+
+
+def test_missing_root_count_must_not_drop_previously_read_mail(tmp_path):
+    outlook = Outlook()
+    outlook.add(ROOT, 0x200024, "archive", 1)
+    outlook.add(INBOX, 0x200044, "received", 2)
+    entry = {**ENTRY, "outlook_file": r"C:\archive.pst", "folders": [ROOT, INBOX]}
+    assert sync(tmp_path, outlook, entry)["summary"]["mails"] == 2
+    outlook.counts[ROOT] = None
+    received = sync(tmp_path, outlook, entry)
+    assert received["summary"]["mails"] == 2 and not received["summary"]["deleted"]
+    assert received["notes"]
+    outlook.counts.clear()
+    assert sync(tmp_path, outlook, entry)["summary"]["mails"] == 2
+
+
+@pytest.mark.parametrize("failure", ["broken", "deep", "missing_record", "selected_missing"])
+def test_incomplete_folder_list_never_prunes_saved_mail(tmp_path, failure):
+    outlook = Outlook()
+    outlook.add(INBOX, 0x200024, "inbox", 1)
+    outlook.add(SENT, 0x400024, "sent", 2)
+    entry = {**ENTRY, "folders": [INBOX, SENT]} if failure == "selected_missing" else ENTRY
+    before = sync(tmp_path, outlook, entry)
+    assert before["summary"]["mails"] == 2
+    outlook.calls.clear()
+
+    def incomplete(argv, timeout, limit):
+        raw = outlook(argv, timeout, limit)
+        if outlook.values(argv)["mode"] != "folders":
+            return raw
+        lines = raw.splitlines()
+        end = json.loads(lines.pop())
+        if failure != "missing_record":
+            end["folders"] -= 1
+        if failure in ("broken", "deep"):
+            end[failure] = 1
+        return b"\n".join([line for line in lines if SENT.encode() not in line] + [json.dumps(end).encode()])
+
+    result = sync(tmp_path, incomplete, entry)
+    assert result["summary"]["state"] == "locked" and OL.KEPT in result["summary"]["reason"]
+    assert result["load"] and result["token"] == before["token"]
+    assert not outlook.items_calls() and len(subjects(tmp_path)) == 2
+    assert sync(tmp_path, outlook, entry)["summary"]["mails"] == 2
+
+
+def test_unknown_count_is_not_zero_in_receipt_or_progress(tmp_path):
+    outlook = Outlook()
+    outlook.add(INBOX, 0x200024, "received", 1)
+    outlook.counts[INBOX] = None
+    progress = []
+    result = sync(tmp_path, outlook, report=progress.append)
+    assert result["summary"]["mails"] == 1
+    assert result["summary"]["candidate_items"] is None
+    assert all("/0통" not in event.get("name", "") for event in progress)
+    outlook.counts.clear()
+    assert sync(tmp_path, outlook)["summary"]["candidate_items"] == 1

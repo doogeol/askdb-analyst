@@ -397,7 +397,7 @@ function updateRunning() {
       + "큰 파일은 오래 걸릴 수 있습니다. 기다리거나 중지하세요."), { head: "아직 실행 중일까요?",
       action: btn("작업 보기", () => jobs.open(), { kind: "small", attrs: { "data-key": "sync-late" } }) }));
   }
-  if (job && !job.chat) set(ui.where, "서버에서 실행 중입니다. 다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다. 첫 동기화가 끝나면 질문할 수 있습니다.");
+  if (job && !job.chat) set(ui.where, "서버에서 실행 중입니다. 다른 메뉴로 가거나 창을 닫아도 멈추지 않습니다. 완료되면 읽은 자료 수와 AI 연결 상태를 확인하세요.");
   ui.details.hidden = !info.logs.length;
   set(ui.log, info.logs.join("\n"));
 }
@@ -411,14 +411,18 @@ function paintLine() {
     return;
   }
   const { warehouse, sources } = project;
-  const stamp = JSON.stringify([warehouse, sources.length, meta.counts, autoLabel(), autoOpen, app.FEATURES.auto]);
+  const stamp = JSON.stringify([warehouse, sources.length, meta.counts, project.sync.error, project.sync.result?.failed_sources, autoLabel(), autoOpen, app.FEATURES.auto]);
   if (stamp === lineFor) return;
   const focused = line.contains(document.activeElement) && document.activeElement.getAttribute("data-key");
   lineFor = stamp;
   let state = null;
-  if (!warehouse.exists) {
+  if (project.sync.error || project.sync.result?.failed_sources?.length) {
+    state = statusLine("warn", "warn", "동기화 확인 필요", "실패한 자료와 마지막 성공 시각을 확인하고 다시 시도하세요.");
+  } else if (!warehouse.exists) {
     state = sources.length > 0 && statusLine("clock", "", "아직 동기화하지 않았습니다.",
       "자료를 읽어 분석용 데이터로 만듭니다. 자료가 많으면 몇 분 걸릴 수 있습니다.");
+  } else if (!meta.counts?.tables && meta.counts?.docs === 0) {
+    state = statusLine("warn", "warn", "검색할 자료가 없습니다.", "폴더에 파일을 추가하거나 가져오지 못한 항목을 확인하세요.");
   } else if (warehouse.stale) {
     state = statusLine("warn", "warn", "바뀐 내용이 있습니다.", "동기화하면 반영됩니다.");
   } else {
@@ -463,22 +467,26 @@ function autoToggle() {
 function restingCard() {
   const { project, status, justSynced } = app.state;
   const { sync, warehouse } = project;
+  const partial = sync.result?.mailbox_failures || sync.result?.failed_sources?.length;
   const failed = sync.error && callout("crit", [
-    h("p", null, warehouse.exists ? "이전 데이터는 그대로입니다." : "자료를 확인한 뒤 다시 시도하세요."),
+    h("p", null, partial ? "읽지 못한 자료가 있습니다. 자료별 적재 결과와 제외 사유를 확인하세요."
+      : warehouse.exists ? "이전 데이터는 그대로입니다." : "자료를 확인한 뒤 다시 시도하세요."),
     codeBlock(sync.error),
+    Object.entries(sync.source_errors || {}).map(([name, reason]) =>
+      h("p", null, h("strong", null, name), " · ", reason)),
   ], { head: "동기화하지 못했습니다.", action: btn("다시 시도", (e) => busy(e.currentTarget, () => start(sync.selected_sources)),
     { kind: "small", attrs: { "data-key": "sync-retry" } }) });
   // An automatic sync that gave way is told in its history, not here.
   const cancelled = sync.cancelled && !automatic() && callout("info",
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
-  const stats = justSynced && sync.result;
+  const stats = (justSynced || partial) && sync.result;
   const why = stats && breakdown(stats.skipped_by_reason);
   const files = stats && (readingLine(stats) || filesLine(stats));
   const next = stats && h("div", { class: "row" },
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
       `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
     stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
-    status?.ai.ready ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
+    status?.ai.ready && (stats.tables || stats.docs) && !stats.mailbox_failures && !stats.failed_sources ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
       : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
@@ -486,7 +494,7 @@ function restingCard() {
       `동기화한 자료 ${stats.selected_sources.join(", ")}`),
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
     stats.outlook_notes?.map((note) => h("p", { class: "help" }, note)),
-    stats.mailbox_failures && callout("warn", Object.entries(stats.mailbox_failures)
+    !sync.source_errors && stats.mailbox_failures && callout("warn", Object.entries(stats.mailbox_failures)
       .map(([name, reason]) => h("p", null, h("strong", null, name), " · ", reason))),
     files && h("p", { class: "small num", "data-key": "sync-files" }, files),
     why && h("p", { class: "small muted num" }, `제외 ${num(total(stats.skipped_by_reason))}개 · ${why}`), next)];
@@ -1191,10 +1199,10 @@ function openMailImport(source) {
     source.type === "outlook-live" && h("p", { class: "small muted" }, `읽는 범위 ${outlookWords(source)}`),
   ];
 
-  async function load(page = 1) {
+  async function load(page = 1, skippedPage = 1) {
     fill(body, h("p", { class: "help" }, "적재 결과를 확인하는 중입니다."));
     try {
-      const found = await app.api(`${url}?page=${page}`);
+      const found = await app.api(`${url}?page=${page}&skipped_page=${skippedPage}`);
       if (!body.isConnected) return;
       const skipped = found.skipped || [];
       fill(body, h("h3", null, `검색 데이터 ${num(found.indexed)}통`),
@@ -1202,14 +1210,21 @@ function openMailImport(source) {
           `검색할 본문 조각이 있는 메일 ${num(found.searchable)}통`),
         metadata(),
         skipped.length > 0 && h("section", { class: "stack", "aria-label": "건너뛴 이유" },
-          h("h3", null, "건너뛴 이유"), skipped.map((item) => h("div", { class: "stack" },
+          h("h3", null, `건너뛴 이유 · ${num(found.skipped_total ?? skipped.length)}건`), skipped.map((item) => h("div", { class: "stack" },
             h("p", { class: "small mono" }, item.path),
-            h("p", { class: "small" }, item.reason),
+            item.linked ? btn(`${item.linked}에 연결됨 · 적재 결과 보기`, () => {
+              const target = app.state.project.sources.find((entry) => entry.name === item.linked);
+              if (target) { dialog.close(); openMailImport(target); }
+            }, { kind: "small" }) : h("p", { class: "small" }, item.reason),
             item.register && source.type === "folder" && !isRemote() &&
               btn("Outlook 파일로 추가…", () => {
                 dialog.close();
                 registerSkippedArchive(source, item.path);
-              }, { kind: "small" })))),
+              }, { kind: "small" }))),
+          (skippedPage > 1 || found.skipped_after) && h("div", { class: "row" },
+            skippedPage > 1 && btn("이전 제외 항목", () => load(page, skippedPage - 1), { kind: "small" }),
+            h("span", { class: "small" }, `${num(skippedPage)}쪽`),
+            found.skipped_after && btn("다음 제외 항목", () => load(page, found.skipped_after), { kind: "small" }))),
         found.items.length > 0 && h("section", { class: "stack", "aria-label": "가져온 메일" },
           h("h3", null, "가져온 메일"),
           h("ul", { class: "mail-import-list" }, found.items.map((item) => h("li", null,
@@ -1220,8 +1235,9 @@ function openMailImport(source) {
         !found.indexed && !skipped.length && h("p", { class: "help" },
           "현재 검색 데이터에 이 자료의 메일이 없습니다. 읽을 폴더와 기간, 마지막 동기화 결과를 확인하세요."),
         (page > 1 || found.after) && h("div", { class: "row" },
-          page > 1 && btn("이전 메일", () => load(page - 1), { kind: "small" }),
-          found.after && btn("다음 메일", () => load(found.after), { kind: "small" })));
+          page > 1 && btn("이전 메일", () => load(page - 1, skippedPage), { kind: "small" }),
+          h("span", { class: "small" }, `${num(page)}쪽`),
+          found.after && btn("다음 메일", () => load(found.after, skippedPage), { kind: "small" })));
     } catch (error) {
       if (body.isConnected) fill(body, metadata(), errorCallout(error));
     }
@@ -1357,12 +1373,10 @@ function stateChip(source) {
   if (["locked", "denied", "refused", "failed"].includes(source.mailbox?.state)) {
     return h("span", { class: "chip warn" }, icon("warn"), "메일 확인 필요");
   }
-  // The review names a source that could not be read ("소스 실패: name").
-  if (source.type !== "files" && (app.state.review?.problems || []).some((problem) => problem.includes(source.name))) {
-    return h("span", { class: "chip crit" }, icon("warn"), "동기화 실패");
-  }
-  if (sync.error && source.type !== "files") {
-    return /로그인|접근이 거부|인증/.test(sync.error) && remote
+  // Match the entire name so a failure for "mail2" never marks "mail" failed.
+  const failed = sourceError(sync, source.name);
+  if (failed || (app.state.review?.problems || []).includes(`소스 실패: ${source.name}`)) {
+    return /로그인|접근이 거부|인증/.test(failed) && remote
       ? h("span", { class: "chip warn" }, icon("lock"), "인증 필요")
       : h("span", { class: "chip crit" }, icon("warn"), "동기화 실패");
   }
@@ -1374,8 +1388,14 @@ function stateChip(source) {
 // 자료 폴더 다시 연결 (design §7.3): the dialog of the whole project, then the project is read again.
 const reconnect = () => repointDialog(app.base(), { done: () => app.loadProject().catch(app.fail) });
 // A folder source whose folder the last sync could not find.
+function sourceError(sync, name) {
+  if (!sync?.error) return "";
+  if (!sync.source_errors) return sync.error;
+  return Object.hasOwn(sync.source_errors, name) ? sync.source_errors[name] : "";
+}
 const folderLost = (source) => source.type === "folder" && source.path
-  && (app.state.project?.sync.error || "").includes("폴더가 없습니다") && app.state.project.sync.error.includes(source.path);
+  && sourceError(app.state.project?.sync, source.name).includes("폴더가 없습니다")
+  && sourceError(app.state.project?.sync, source.name).includes(source.path);
 
 function sourceCard(source) {
   const kind = KINDS[source.type] || { word: source.type, glyph: "doc" };
@@ -2058,7 +2078,8 @@ function outlookOptions(ask, entry = {}, fromFile = () => !!entry.outlook_file) 
         box.addEventListener("change", () => { touched = true; });
         const depth = Math.min(5, f.path.split("/").length - 1);
         return { f, box, label: h("label", { class: `check mail-folder depth-${depth}` }, box, h("span", null, f.name),
-          h("span", { class: "muted num" }, `${num(f.count)}통`), f.blocked ? h("span", { class: "chip" }, "읽지 않음") : null) };
+          h("span", { class: "muted num" }, f.count == null ? "개수 확인 불가" : `${num(f.count)}통`),
+          f.blocked ? h("span", { class: "chip" }, "읽지 않음") : null) };
       });
       fill(tree, h("fieldset", { class: "mail-folders" }, h("legend", null, "읽을 폴더"), rows.map((row) => row.label)),
         h("p", { class: "help" }, `${scopeHelp()} 지운 편지함과 정크 메일은 읽지 않습니다.`),

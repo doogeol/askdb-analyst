@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-from . import wiki
+from . import osdep, wiki
 from .config import Project
 from .ingest import redact
 
@@ -207,22 +207,65 @@ def raw_bodies(project: Project, rel: str) -> list[str]:
     return out
 
 
-def follow(project: Project, old: str, new: str, folder: bool) -> None:
+def _affected(project: Project, old: str, folder: bool, trash: str | None):
+    # Keep trashed versions in local/ so exports never include private edit history.
+    prefix = f"trash-{trash}-" if trash else ""
+    if not real(root(project)):
+        return
+    if folder:
+        candidates = folders(project)
+    else:
+        # A single-page operation need not open the latest version of every other page.
+        candidates = [root(project) / (prefix + folder_of(project, old).name)]
+    for held in candidates:
+        if not held.name.startswith(prefix) or not re.fullmatch("[0-9a-f]{32}", held.name[len(prefix):]):
+            continue
+        files = versions(held)
+        data = next((d for d in map(read_version, reversed(files)) if d), None)
+        rel = data["rel"] if data else None
+        if rel is not None and (rel == old or folder and rel.startswith(old + "/")):
+            yield held, files, rel
+
+
+@contextlib.contextmanager
+def trashing(project: Project, identifier: str, old: str, folder: bool):
+    """Detach whole version folders before freeing the path. Roll back if the page move fails."""
+    moved = []
+    try:
+        for held, _, _ in _affected(project, old, folder, None):
+            target = held.with_name(f"trash-{identifier}-{held.name}")
+            osdep.replace(held, target)
+            moved.append((held, target))
+        yield
+    except BaseException:
+        for held, target in reversed(moved):
+            osdep.replace(target, held)
+        raise
+
+
+def purge(project: Project, identifier: str) -> None:
+    for held in folders(project):
+        if held.name.startswith(f"trash-{identifier}-"):
+            for file in versions(held):
+                remove(file)
+            with contextlib.suppress(OSError):
+                held.rmdir()
+
+
+def follow(project: Project, old: str, new: str, folder: bool, *, trash: str | None = None) -> None:
     """After a rename or a move the versions go with the page. Best effort: nothing here may fail
     what has already been done."""
     from .wiki_fs import write_private
 
-    for held in folders(project):
-        files = versions(held)
-        data = next((d for d in map(read_version, reversed(files)) if d), None)
-        rel = data["rel"] if data else None
-        if rel is None or not (rel == old or folder and rel.startswith(old + "/")):
-            continue
+    for held, files, rel in _affected(project, old, folder, trash):
         target = new + rel[len(old):]
         destination = folder_of(project, target)
         if destination == held:
             continue
         with contextlib.suppress(OSError):
+            if target == rel and not os.path.lexists(destination):
+                osdep.replace(held, destination)
+                continue
             destination.mkdir(parents=True, exist_ok=True)
             for file in files:
                 record = read_version(file)

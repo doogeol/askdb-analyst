@@ -103,7 +103,7 @@ def test_app_js_holds_one_slot_per_shown_conversation():
     app = text("app.js")
     assert "const newSlot = () => ({ cid: null, chat: null, deleted: false, scrollTo: null, newParent: null, asked: 0, loading: 0 });" in app
     assert 'for (const key of ["cid", "chat", "deleted", "scrollTo", "newParent"])' in app
-    for signature in ("async function syncChat(slot = frontSlot)", "async function loadChat(slot = frontSlot)",
+    for signature in ("async function syncChat(slot = frontSlot)", "async function loadChat(slot = frontSlot, skip = 0)",
                       "function lostChat(slot = frontSlot, strip = readTabs())", "function chatCreated(cid, slot = frontSlot)",
                       "function selectChat(cid, slot = frontSlot)"):
         assert signature in app, signature

@@ -52,7 +52,7 @@ export function objectKey(obj) {
 
 import { h, btn, iconButton, busy, openDialog, toast, num } from "./ui.js";
 import { app } from "./app.js";
-import { viewsOf, pinnable } from "./dashpick.js";
+import { viewsOf, pinnable, numberPicker, numberColumns } from "./dashpick.js";
 
 const LABEL = {
   table: "표를 대시보드에 고정", mdtable: "표를 대시보드에 고정", chart: "차트를 대시보드에 고정", number: "숫자를 대시보드에 고정",
@@ -127,7 +127,7 @@ function allowed(rec, obj) {
   if (entry.error) return false;
   switch (obj.kind) {
     case "table": case "chart": return pinnable(entry);
-    case "number": return pinnable(entry) && typeof entry.result.rows[0]?.[0] === "number";
+    case "number": return pinnable(entry) && numberColumns(entry.result).length > 0;
     case "answer": return pinnable(entry) || !!entry.text;
     case "code": case "diagram": return !!String(obj.text || "").trim();
     default: return true;
@@ -278,10 +278,11 @@ function setPicking(rec, on) {
 const NEW = "__new";
 let lastDashboard = null;  // for this page's life only
 
-const payloadOf = (obj, view) => {
+const payloadOf = (obj, view, numbers) => {
   const out = { kind: obj.kind };
   for (const name of ["n", "text", "asset"]) if (obj[name] !== undefined && obj[name] !== null) out[name] = obj[name];
   if (obj.kind === "answer" && view) out.view = view;
+  if (obj.kind === "number" || out.view === "number") Object.assign(out, numbers.fields());
   return out;
 };
 
@@ -308,6 +309,8 @@ export function openPicker({ cid, entry, objects, onDone }) {
     pickView.views.map(([value, text]) => h("label", { class: "check" },
       h("input", { type: "radio", name: "op-view", value, checked: value === pickView.first }), text)));
 
+  const numbers = numberPicker(views, objects.some((o) => o.kind === "number"));
+  numbers.set(entry);
   const keep = !sqlish ? null : h("input", { type: "checkbox", id: "op-keep", "data-key": "op-keep", "aria-describedby": "op-keep-help" });
   const keepField = !keep ? null : h("div", { class: "field op-keep" },
     h("label", { class: "check" }, keep, h("span", null, "지금 결과도 카드에 저장")),
@@ -332,7 +335,7 @@ export function openPicker({ cid, entry, objects, onDone }) {
   const submit = h("button", { type: "submit", class: "btn primary", disabled: true }, "고정");
   const dialog = openDialog({
     title: single ? "대시보드에 고정" : `${num(objects.length)}개를 대시보드에 고정`,
-    body: [h("div", { class: "field" }, h("label", { for: "op-dash" }, "대시보드"), target), fresh, views,
+    body: [h("div", { class: "field" }, h("label", { for: "op-dash" }, "대시보드"), target), fresh, views, numbers.node,
       single && h("div", { class: "field" }, h("label", { for: "op-name" }, "카드 이름"), name),
       keepField, again || null,
       h("p", { class: "help" }, sqlish ? `카드는 자료가 바뀌면 다시 계산합니다(행 ${num(500)}개까지). AI는 부르지 않습니다.`
@@ -344,6 +347,7 @@ export function openPicker({ cid, entry, objects, onDone }) {
   async function run() {
     dialog.setError(null);
     if (objects.length > MAX_OBJECTS) { dialog.setError(new Error(`한 번에 ${MAX_OBJECTS}개까지 고정할 수 있습니다.`)); return; }
+    if (!numbers.valid()) return;
     const wantKeep = !!keep?.checked;
     const view = views?.querySelector("input:checked")?.value;
     const label = single ? name.value.trim() : "";
@@ -354,7 +358,7 @@ export function openPicker({ cid, entry, objects, onDone }) {
     try {
       for (const obj of objects) if (obj.prepare && !obj.asset && (swapped.has(obj) || adds.includes(obj))) obj.asset = await obj.prepare();
       for (const [obj, pin] of swap) {
-        const item = { ...payloadOf(obj, view), ...(label ? { title: label } : {}) };
+        const item = { ...payloadOf(obj, view, numbers), ...(label ? { title: label } : {}) };
         await app.api(`${base}/b/${encodeURIComponent(pin.dashboard)}/objects`, "POST",
           { chat: cid, entry: entry.id, objects: [item], keep: wantKeep, replace: pin.card });
         replaced.add(obj);
@@ -368,7 +372,7 @@ export function openPicker({ cid, entry, objects, onDone }) {
           if (!created) created = await app.api(`${base}/new`, "POST", { title: heading, folder: folder.value, template: "blank" });
           into = created.id;
         }
-        const list = adds.map((obj) => ({ ...payloadOf(obj, view), ...(label ? { title: label } : {}) }));
+        const list = adds.map((obj) => ({ ...payloadOf(obj, view, numbers), ...(label ? { title: label } : {}) }));
         await app.api(`${base}/b/${encodeURIComponent(into)}/objects`, "POST",
           { chat: cid, entry: entry.id, objects: list, keep: wantKeep });
         lastDashboard = into;

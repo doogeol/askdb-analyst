@@ -497,6 +497,7 @@ function rowMenu(row, anchor = row, at = anchor === row ? below(row) : undefined
 const isSearching = () => [...ui.query].length >= 2;
 
 function clearSearch() {
+  ui.request?.abort();
   clearTimeout(ui.timer);
   ui.asked += 1;
   Object.assign(ui, { query: "", found: null, searching: false, timer: null });
@@ -546,28 +547,34 @@ function typed() {
   const query = el.input.value.trim();
   if (query === ui.query) { paint(); return; }
   ui.query = query;
+  ui.request?.abort();
   clearTimeout(ui.timer);
   ui.asked += 1;  // an answer on its way is for an old text
   ui.searching = false;
   ui.timer = isSearching() ? setTimeout(search, 250) : null;
-  if (!isSearching()) ui.found = null;
+  ui.found = null;
   paint();
 }
 
-async function search() {
+async function search(append = false) {
   clearTimeout(ui.timer);
   ui.timer = null;
   if (!isSearching()) return;
   const turn = ++ui.asked;
   const q = ui.query;
   const rev = app.state.chats?.rev;
+  const previous = append && ui.found?.q === q && ui.found.rev === rev ? ui.found.hits : [];
+  ui.request?.abort();
+  const request = ui.request = new AbortController();
   ui.searching = true;
   let found;
   try {
-    const data = await app.api(`${app.base()}/chats/search?q=${encodeURIComponent(q)}`);
-    found = { q, rev, hits: data.hits };
+    const data = await app.api(`${app.base()}/chats/search?q=${encodeURIComponent(q)}&offset=${previous.length}`,
+      "GET", undefined, { signal: request.signal });
+    found = { q, rev, hits: previous.concat(data.hits.filter((hit) => hit.entry != null)), more: data.more };
   } catch (error) {
-    found = { q, rev, hits: [], error: error.message };
+    if (request.signal.aborted) return;
+    found = { q, rev, hits: previous, more: previous.length > 0, error: error.message };
     if (turn === ui.asked) toast(error.message);
   }
   if (turn !== ui.asked) return;
@@ -600,16 +607,18 @@ function hitRow(hit, i) {
 function paintResults(matches) {
   const { found } = ui;
   const waiting = !found || found.q !== ui.query;
-  const hits = (found?.hits || []).filter((hit) => hit.entry !== null && hit.entry !== undefined);
+  const hits = found?.hits || [];
+  const counts = `대화 ${new Set(hits.map((hit) => hit.chat)).size}개 · 일치 문답 ${hits.length}건`;
   let note = null;
   if (!hits.length) note = waiting ? "대화 내용 검색 중…" : found.error || (matches ? null : `‘${ui.query}’ 가 들어간 대화가 없습니다.`);
-  const signature = JSON.stringify([note, hits]);
+  const signature = JSON.stringify([note, hits, found?.more]);
   if (el.results.dataset.signature !== signature) {
     el.results.dataset.signature = signature;
-    fill(el.results, hits.length > 0 && h("p", { class: "ex-cap ex-section" }, "대화 내용에서"),
-      note && h("p", { class: "ex-note" }, note), hits.map(hitRow));
+    fill(el.results, hits.length > 0 && h("p", { class: "ex-cap ex-section" }, found.more ? `현재 표시 · ${counts}` : counts),
+      note && h("p", { class: "ex-note" }, note), hits.map(hitRow),
+      found?.more && btn("문답 더 보기", () => search(true), { kind: "quiet small" }));
   }
-  const said = waiting ? "" : `이름이 맞는 항목 ${matches}개, 내용이 맞는 대화 ${hits.length}개`;
+  const said = waiting ? "" : `이름이 맞는 항목 ${matches}개, ${counts}`;
   if (el.status.textContent !== said) el.status.textContent = said;
 }
 

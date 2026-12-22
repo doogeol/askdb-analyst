@@ -154,12 +154,15 @@ def read(project, start, end):
             kind = event["k"]
             if not kind.startswith("wiki."):
                 continue
-            key = aliases.get(event.get("o"), event.get("o"))
-            if event.get("old") and key:
-                aliases[event["old"]] = key
-            if kind in ("wiki.new", "wiki.save") and key in pages:
+            key = stats.wiki_target(event, aliases)
+            if kind not in ("wiki.new", "wiki.save"):
+                continue
+            action = "created" if kind == "wiki.new" else "edited"
+            if key in pages:
                 path, title, _, _ = pages[key]
-                record("created" if kind == "wiki.new" else "edited", stats.stamp(event["t"]), title, path=path)
+                record(action, stats.stamp(event["t"]), title, path=path)
+            elif key is None and event.get("o"):
+                record(action, stats.stamp(event["t"]), "삭제된 노트", deleted=True)
     for path, title, updated, mtime in pages.values():
         date = updated[:10] if wiki.day(updated) else dt.date.fromtimestamp(mtime).isoformat()
         if (path, date) not in seen:

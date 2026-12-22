@@ -793,7 +793,9 @@ def test_the_web_sync_cannot_be_pointed_at_this_machine(server, tmp_path):
              "network": "private"}]})
         assert post(c, "/api/projects/p/sync").status_code == 202
         found = wait_idle(c, "/api/projects/p")
-        assert found["sync"]["error"] is None, found["sync"]
+        assert "일부 자료" in found["sync"]["error"], found["sync"]
+        assert list(found["sync"]["source_errors"]) == ["w"]
+        assert found["sync"]["result"]["failed_sources"] == ["w"]
         assert "소스 실패: w" in found["sync"]["result"]["problems"]
     assert server.requests == []
 

@@ -266,7 +266,9 @@ def test_strict_quick_sync_keeps_the_old_warehouse(project):
     config = project.load()
     config["sources"].append({"name": "gone", "type": "folder", "path": str(project.root / "none")})
     project.save(config)
-    sync(project)
+    # Only a first sync can publish partial data. A later disconnection protects the old index.
+    project.warehouse.unlink()
+    assert sync(project)["failed_sources"] == ["gone"]
     put(project, "travel.md", ATTACHED["travel.md"])
     before = project.warehouse.read_bytes()
     with pytest.raises(SystemExit, match="--strict"):

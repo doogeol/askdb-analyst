@@ -735,7 +735,7 @@ def fresh_read(project: Project, pull: bool, loader) -> bool:
     """Whether a full build read every source as it is now: a repository or a site that was not
     fetched again (no pull, or a pull that failed and the copy of before was read) is as old as that
     copy, so the time of the data stays where it was (basis.mark_data_time)."""
-    if getattr(loader, "retained_sources", None) or getattr(loader, "mailbox_failures", None):
+    if any(getattr(loader, key, None) for key in ("failed_sources", "retained_sources", "mailbox_failures")):
         return False
     remote = any(s.get("type") in ("github", "site") for s in project.load().get("sources", []))
     if remote and not pull:
@@ -884,7 +884,10 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
         if only is not None and loader.mailbox_failures:
             details = "\n".join(f"{name}: {reason}" for name, reason in loader.mailbox_failures.items())
             raise SystemExit(f"선택한 메일 자료를 동기화하지 못했습니다.\n{details}")
-        if keep_if_source_fails and loader.failed_sources:  # an automatic sync empties nothing
+        # A disconnected drive is not a request to delete its last searchable copy.
+        lost_local = any(loader.options[name].get("type") in ("folder", "files", "outlook-live")
+                         for name in loader.failed_sources)
+        if loader.failed_sources and (keep_if_source_fails or (lost_local and project.warehouse.is_file())):
             raise SystemExit("소스 실패로 웨어하우스를 바꾸지 않았습니다: " + ", ".join(loader.failed_sources))
         for row in loader.ledger:
             con.execute("INSERT INTO agents.uploads VALUES (?,?,?,?)", list(row))
@@ -933,6 +936,8 @@ def _build(project: Project, pull: bool, strict: bool, progress, keep_if_source_
             stats.update(selected_sources=sorted(only), retained_sources=sorted(loader.retained_sources))
         if loader.outlook_notes:
             stats["outlook_notes"] = loader.outlook_notes
+        if loader.failed_sources:
+            stats["failed_sources"] = list(loader.failed_sources)
         if loader.mailbox_failures:
             stats["mailbox_failures"] = loader.mailbox_failures
         cache.save()

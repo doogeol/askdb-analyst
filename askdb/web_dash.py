@@ -256,7 +256,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "sha: 문자열이어야 합니다.")
         found = await answer(request, data)
         card, entry = await gated(hub, dash_fs.pin, project, ident(request), sha, found, ctx.string(data, "chat", 40),
-                                  data.get("view"), data.get("title"))
+                                  data.get("view"), data.get("title"), data.get("column_index"))
         return {"id": card["id"], "title": card["title"], "sha": entry["sha"]}, 201
 
     def card_id(request) -> str:

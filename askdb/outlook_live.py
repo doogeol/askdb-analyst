@@ -91,6 +91,7 @@ NO_FOLDER = "Outlook에서 폴더를 열지 못했습니다: {}"
 NO_SORT = "Outlook이 폴더를 정렬하지 못해 읽지 않았습니다: {}"
 STUCK = "같은 시각에 바뀐 메일이 너무 많아 폴더의 나머지를 이번에는 읽지 않았습니다: {}"
 MISSING = "선택한 폴더 {:,}개를 Outlook에서 찾지 못했습니다"
+INCOMPLETE_FOLDERS = "Outlook 폴더 목록을 모두 읽지 못했습니다. 폴더 접근 권한과 연결을 확인하고 다시 동기화하세요."
 CUT_FOLDERS = "폴더가 {:,}개를 넘거나 {}단계보다 깊어 나머지는 목록에 없습니다"
 CUT_BODY = "본문이 {:,}자를 넘는 메일은 앞부분만 읽었습니다 ({:,}통)"
 BROKEN = "Outlook이 내용을 주지 않은 항목 {:,}개는 건너뛰었습니다"
@@ -283,13 +284,14 @@ function Tree($folder, $parent, $depth, $store, $roles) {
   if ($roles.ContainsKey($id)) { $role = $roles[$id] }
   Emit ([ordered]@{ t = 'f'; id = $id; parent = $parent; store = $store; name = (Text $folder.Name); type = $type
     cls = (Prop $folder $classTag); count = $count; unread = $unread; role = $role })
-  if ($depth + 1 -ge $maxDepth) { $state.deep = 1; return }
   $subs = $null
   $n = 0
-  try { $subs = $folder.Folders; $n = [int]$subs.Count } catch { return }
+  try { $subs = $folder.Folders; $n = $subs.Count } catch { $state.broken += 1; return }
+  if ($null -eq $n) { $state.broken += 1; return }
+  if ($n -gt 0 -and $depth + 1 -ge $maxDepth) { $state.deep = 1; return }
   for ($k = 1; $k -le $n; $k++) {
     $child = $null
-    try { $child = $subs.Item($k) } catch { continue }
+    try { $child = $subs.Item($k) } catch { $state.broken += 1; continue }
     Tree $child $id ($depth + 1) $store $roles
   }
 }
@@ -322,7 +324,7 @@ if ($mode -eq 'folders') {
   $matched = 0
   for ($s = 1; $s -le $storeCount; $s++) {
     $store = $null
-    try { $store = $stores.Item($s) } catch { continue }
+    try { $store = $stores.Item($s) } catch { if (-not $wantFile) { $state.broken += 1 }; continue }
     $name = Text $store.DisplayName
     if ($wantStore -and $name -ne $wantStore) { continue }
     if ($wantFile -and -not (MatchesFile $store)) { continue }
@@ -331,7 +333,7 @@ if ($mode -eq 'folders') {
     # OlExchangeStoreType: 2 is an Exchange public folder; a normal PST is 3 (olNotExchange).
     if ($kind -eq 2) { continue }
     $root = $null
-    try { $root = $store.GetRootFolder() } catch { continue }
+    try { $root = $store.GetRootFolder() } catch { $state.broken += 1; continue }
     $matched += 1
     $sid = Text $store.StoreID
     $roles = @{}
@@ -342,7 +344,7 @@ if ($mode -eq 'folders') {
     Tree $root '' 0 $sid $roles
   }
   if ($wantFile -and $matched -ne 1) { Emit @{ t = 'e'; code = 'file_not_open' }; exit 0 }
-  Emit ([ordered]@{ t = 'end'; folders = $state.folders; deep = $state.deep })
+  Emit ([ordered]@{ t = 'end'; folders = $state.folders; deep = $state.deep; broken = $state.broken })
   exit 0
 }
 
@@ -626,6 +628,10 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
     if store_name and not found.stores:
         raise Unavailable("지정한 저장소를 클래식 Outlook에서 찾지 못했습니다. 표시 이름을 확인하세요.")
     by_id = {f["id"]: f for f in found.folders if f["id"]}
+    # A missing subtree would be treated as a deliberate removal by walk().
+    end = found.end or {}
+    if end.get("broken") or end.get("folders") != len(by_id):
+        raise Unavailable(INCOMPLETE_FOLDERS)
     roots = {s["root"]: s["name"] for s in found.stores}
     single = len(found.stores) == 1
     types = {t for kind in kinds for t in ITEM_TYPES.get(kind, ())}
@@ -645,13 +651,18 @@ def list_folders(store_name: str | None = None, run=None, limits: Limits = Limit
         contains_mail = record["type"] in types
         if top:
             # Imported archives can have real messages directly in the store root.
-            contains_mail = record["count"] > 0 and (contains_mail or 0 in types)
+            contains_mail = not record["empty"] and (contains_mail or 0 in types)
         out.append({**record, "path": path, "top": top, "mail": contains_mail,
                     "blocked": any(role in NEVER for role in roles),
                     "default": (file_path is not None or record["role"] == "sent" or "inbox" in roles) and contains_mail
                     and not any(role in NEVER for role in roles)})
-    notes = [CUT_FOLDERS.format(limits.folders, limits.depth)] if (found.end or {}).get("deep") else []
+    notes = [CUT_FOLDERS.format(limits.folders, limits.depth)] if end.get("deep") else []
     return {"stores": found.stores, "folders": out, "notes": notes}
+
+
+def candidate_count(folder: dict) -> int | None:
+    """A failed Items.Count has no numeric value to display, even if reading messages succeeds."""
+    return folder["count"] if folder["count"] or folder["empty"] else None
 
 
 def chosen(listing: dict, entry: dict) -> tuple[list[dict], int]:
@@ -954,14 +965,15 @@ class Run:
         self.notes: list[str] = []
         self.reported = 0.0
 
-    def tell(self, number: int, folders: int, done: int, total: int, path: str, now: bool = False) -> None:
+    def tell(self, number: int, folders: int, done: int, total: int | None, path: str, now: bool = False) -> None:
         if not self.report or (not now and time.monotonic() - self.reported < mailbox.REPORT_EVERY):
             return
         self.reported = time.monotonic()
         self.report({"stage": "load", "source": self.label, "done": number, "total": folders, "unit": "folder",
                      "new": self.counts["new"] + self.counts["modified"]})
+        counts = f"{done:,}/{total:,}통" if total is not None else f"현재 {done:,}통 · 전체 미확인"
         self.report({"stage": "item", "name": ingest.shown_name(
-            f"폴더 {number:,}/{folders:,} · {done:,}/{total:,}통" + (f" · {path}" if path else ""))})
+            f"폴더 {number:,}/{folders:,} · {counts}" + (f" · {path}" if path else ""))})
 
     def row(self, item: LiveMessage, folder_id: int, signature: int, identity: int, path: str) -> tuple[tuple, list]:
         """The row of `items` and the chunks of one mail, as mailbox.Walk.add makes them."""
@@ -1104,9 +1116,16 @@ def sync(folder: Path, source: str, entry: dict, report=None, *, run=None, windo
     except Unavailable as exc:
         return kept(f"{exc}{KEPT}")
     folders, missing = chosen(listing, entry)
-    notes = list(listing["notes"]) + ([MISSING.format(missing)] if missing else [])
+    notes = list(listing["notes"])
+    if missing:
+        return kept(f"{MISSING.format(missing)}. 폴더 설정을 확인하세요.{KEPT}", notes)
+    # A truncated tree suffices only if every explicitly requested folder was found.
+    if notes and not isinstance(entry.get("folders"), list):
+        return kept(f"{notes[0]}. 읽을 폴더를 직접 선택하세요.{KEPT}")
     if not folders:
         return kept(f"{NO_MAIL_FOLDERS}{KEPT}", notes)
+    if any(candidate_count(f) is None for f in folders):
+        notes.append("일부 폴더의 항목 수를 확인할 수 없어 메일을 직접 확인했습니다.")
     try:
         store = open_store(store_path)
     except (OSError, duckdb.Error):
@@ -1144,7 +1163,7 @@ def walk(store, store_path, summary_path, summary, source, rel, entry, kinds, li
     if (populated | marks.keys()).difference(keep):
         store.commit(drop_others)
     since = since_of(entry, dt.datetime.fromtimestamp(clock(), dt.timezone.utc))
-    total = sum(f["count"] for f in folders)
+    total = sum(f["count"] for f in folders) if all(candidate_count(f) is not None for f in folders) else None
     reason = None
     try:
         for number, folder in enumerate(folders, 1):

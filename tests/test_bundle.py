@@ -108,7 +108,7 @@ def test_export_leaves_out_local_repos_sites_warehouse(tmp_path):
 def test_export_options_drop_chats_uploads_wiki(tmp_path):
     ws = workspace(tmp_path)
     p = project_with_everything(ws)
-    by_option = {"wiki": WIKI, "dashboards": [], "chats": CHATS, "uploads": UPLOADS}  # no dashboards in this project
+    by_option = {"wiki": WIKI, "dashboards": [], "chats": CHATS, "uploads": UPLOADS, "styles": []}
     for on in ([], ["wiki"], ["chats"], ["uploads"], ["wiki", "chats"], ["chats", "uploads"], ["wiki", "chats", "uploads"]):
         path = backup.create(p, "export", options=set(on))
         assert shape(names_of(path)) == sorted(FIXED + [rel for option in on for rel in by_option[option]]), on
@@ -404,3 +404,26 @@ def test_cli_export_and_import(tmp_path, capsys, monkeypatch):
         with pytest.raises(SystemExit):
             cli.main(argv)
     assert [name for name in os.listdir(ws_b) if not name.startswith(".")] == ["neu"]  # the refused ones made nothing
+
+
+@pytest.mark.parametrize("kind", ["manual", "auto", "upgrade", "export"])
+def test_custom_writing_style_backup_and_export_choice(tmp_path, kind):
+    from askdb import writing_styles as styles
+
+    project = Project(tmp_path / "project")
+    project.init()
+    style = styles.save_template(project, {**styles.BUILTIN["technical"], "name": "회사 보고서",
+                                           "sections": ["이번 주", "다음 주"]})
+    styles.remember(project, "project", style["id"])
+    (project.root / "styles" / "private.json").write_text("private")
+    path = backup.create(project, kind)
+    backup.restore(tmp_path, path.name, "copy")
+    copy = Project(tmp_path / "copy")
+    assert styles.catalog(copy)[style["id"]] == style
+    assert not (copy.root / "styles" / "private.json").exists()
+    if kind == "export":
+        assert not (copy.local / "writing.json").exists()
+        without = backup.create(project, "export", options=set(backup.EXPORT_OPTIONS) - {"styles"})
+        assert not any(name.startswith("styles/") for name in names_of(without))
+    else:
+        assert styles.resolve(copy) == style

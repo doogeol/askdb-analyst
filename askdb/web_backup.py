@@ -180,7 +180,7 @@ def routes(ctx) -> list:
         chosen = data.get("with", {})
         names = (*backup.EXPORT_OPTIONS, "reports")
         if not (isinstance(chosen, dict) and set(chosen) <= set(names) and all(isinstance(v, bool) for v in chosen.values())):
-            raise ctx.ApiError(400, "with: wiki, dashboards, chats, uploads, reports 를 true 나 false 로 적어야 합니다.", "bad_with")
+            raise ctx.ApiError(400, "with: wiki, dashboards, chats, uploads, styles, reports 를 true 나 false 로 적어야 합니다.", "bad_with")
         options = {name for name in backup.EXPORT_OPTIONS if chosen.get(name, True)}  # on unless unticked
         token = data.get("place")
         target = None

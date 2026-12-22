@@ -497,7 +497,7 @@ async function syncChat(slot = frontSlot) {
   if (running) slot.chat.running = running;
 }
 
-async function loadChat(slot = frontSlot) {
+async function loadChat(slot = frontSlot, skip = 0) {
   const turn = state.turn, cid = slot.cid;
   if (!cid || cid === "new") {
     slot.chat = null;
@@ -508,8 +508,10 @@ async function loadChat(slot = frontSlot) {
   const stale = () => turn !== state.turn || cid !== slot.cid || order !== slot.asked;
   let data;
   slot.loading += 1;
+  const path = `${base()}/chats/${encodeURIComponent(cid)}`;
+  const focus = slot.scrollTo ? `&focus=${encodeURIComponent(slot.scrollTo)}` : "";
   try {
-    data = await api(`${base()}/chats/${encodeURIComponent(cid)}`);
+    data = await api(`${path}?skip=${skip}${focus}`);
   } catch (error) {
     if (stale()) return;
     if (error.status !== 404) throw error;
@@ -521,10 +523,21 @@ async function loadChat(slot = frontSlot) {
     slot.loading -= 1;
   }
   if (stale()) return;
+  if (data.context === null && slot.chat?.node.id === cid && slot.chat.node.count === data.node.count
+      && slot.chat.node.updated_at === data.node.updated_at && slot.chat.context && skip) {
+    data.context = slot.chat.context;
+  }
   slot.chat = data;
   slot.deleted = false;
   cacheOf(cid).chat = data;
   paintAsk(slot);
+  if (data.context === null) {
+    api(`${path}?usage=1`).then(({ context }) => {
+      if (stale() || slot.chat !== data) return;
+      data.context = context;
+      paintAsk(slot);
+    }).catch(() => {});  // optional estimate. Keep the conversation readable on failure.
+  }
   paintShell();
   schedule();
 }
@@ -1555,6 +1568,7 @@ function enter(view, cid) {
     dock.enter();
     state.scrollTo = target;
     if (state.cid !== cid) selectChat(cid);
+    else if (target && !state.chat?.entries.some((entry) => entry.id === target)) state.chat = null;
   }
   else if (view === "ask" && state.cid) {
     unread.delete(state.cid);
@@ -1897,7 +1911,7 @@ function stepsGuide() {
   const steps = [
     { title: "자료 추가", done: count > 0, line: count ? `자료 ${count}개 등록됨` : "폴더, 저장소, 웹사이트, 파일을 고릅니다" },
     { title: "동기화", done: !!state.project?.warehouse.exists, line: "자료를 읽어 분석용 데이터로 만듭니다" },
-    { title: "질문", done: false, line: "우리말로 물어보면 표와 차트로 답합니다" },
+    { title: "질문", done: false, line: state.status?.ai?.ready ? "우리말로 물어보면 표와 차트로 답합니다" : "질문하기 전에 AI 연결을 선택하세요" },
   ];
   const current = steps.findIndex((s) => !s.done);
   return h("ol", { class: "card guide", "aria-label": "시작하는 순서" }, steps.map((s, i) =>
@@ -2059,7 +2073,7 @@ function initPanels(given) {
     }
     const api = Object.create(given);
     Object.assign(api, { state: local, front: group.front,
-      chatCreated: (cid) => chatCreated(cid, slot), loadChat: () => loadChat(slot), syncChat: () => syncChat(slot),
+      chatCreated: (cid) => chatCreated(cid, slot), loadChat: (skip = 0) => loadChat(slot, skip), syncChat: () => syncChat(slot),
       tabs: { ...tabApi, list: group.tabs, close: group.close, move: group.reorder,
         menu: group.menu, items: group.menuItems, active: group.active,
         preview: dock.preview, endPreview: dock.endPreview,

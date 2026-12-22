@@ -17,6 +17,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -685,7 +686,7 @@ def sync_command(root: Path, pull: bool, auto: bool = False, quick: bool = False
     if publish:  # only the new snapshots of repository analytics; no pull, no build
         return [*osdep.self_command(), "sync", str(root), "--progress", "--publish"]
     return [*osdep.self_command(), "sync", str(root), "--progress", *([] if pull else ["--no-pull"]),
-            *(["--keep-if-source-fails"] if auto else []), *(["--quick"] if quick else []),
+            *(["--keep-if-source-fails"] if auto or (root / "warehouse.duckdb").is_file() else []), *(["--quick"] if quick else []),
             *(["--full"] if full else []), *(f"--source={name}" for name in selected),
             *(arg for name in only for arg in ("--only", name)),
             *(["--only-changed"] if changed else []),
@@ -705,6 +706,7 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
 
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+        env["ASKDB_AUTO_SYNC"] = "1" if state.get("auto") else "0"
         # "auto": an automatic sync; "quick": only what was uploaded is read.
         kind = {key: True for key in ("auto", "quick", "full") if state.get(key)}
         if state.get("kind") == "publish":
@@ -755,6 +757,9 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
                 state["config_sha"] = str(event.get("sha") or "")
                 state["pinned"] = [str(n) for n in event.get("sources") or []]
                 continue
+            if event["stage"] == "source_error":
+                state.setdefault("source_errors", {})[event["source"]] = event["message"]
+                continue
             if event["stage"] == "item":  # what is being read now: replaced, never a part of the events
                 state["item"] = str(event.get("name", ""))[:100]
                 if event.get("path"):  # which file, from when: a sync that hangs shows what holds it
@@ -784,6 +789,8 @@ async def run_sync(project: Project, hub: Hub, pull: bool) -> None:
             text = stderr.decode("utf-8", "replace")[-4000:]
             lines = "\n".join(line for line in text.splitlines() if line.strip())
             state["error"] = lines[-1500:] or f"동기화가 실패했습니다 (코드 {code})"
+        elif problem := statlog.sync_problem(state["result"]):
+            state["error"] = problem
     except Exception as exc:
         traceback.print_exc()
         state["error"] = f"내부 오류: {type(exc).__name__}"
@@ -2368,10 +2375,28 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             await sharing.apply()  # a deleted conversation stops being served at once
         return {"removed": removed, "rev": store.rev}
 
+    def chat_offset(request, key):
+        raw = request.query_params.get(key, "0")
+        if not (raw.isascii() and raw.isdecimal() and len(raw) <= 9):
+            raise ApiError(400, "대화 조회 위치가 잘못되었습니다.")
+        return int(raw)
+
     @api
     async def search_chats(request):
         _, _, _, store = open_store(request)
-        return {"hits": await blocking(store.search, request.query_params.get("q", ""))}
+        # A new keystroke aborts the previous browser request. Stop its worker too.
+        stop = threading.Event()
+        work = asyncio.create_task(blocking(store.search_page, request.query_params.get("q", ""),
+                                            chat_offset(request, "offset"), stop))
+        try:
+            while not work.done():
+                await asyncio.wait([work], timeout=0.1)
+                if not work.done() and await request.is_disconnected():
+                    stop.set()
+                    break
+            return await work
+        finally:
+            stop.set()
 
     @api
     async def show_chat(request):
@@ -2386,19 +2411,26 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             own_choice = choice
         # Measured in a worker thread: an answer recorded meanwhile (or any other change of the store) would
         # leave the footer of before it next to the entries of after it, so it is measured again.
+        paged = "skip" in request.query_params
+        skip, focus = chat_offset(request, "skip"), request.query_params.get("focus")
         for _ in range(5):
             rev, was = store.rev, hub.asks.get(cid)
-            context = await blocking(context_of, store, cid, settings, effective(own_choice, own))
+            page = await blocking(store.page, cid, skip, focus) if paged else {}
+            # An uncapped footer may need all exchanges. Fetch it separately after the first paint.
+            context = None if paged and own["count"] > chats.PAGE_SIZE else await blocking(
+                context_of, store, cid, settings, effective(own_choice, own))
             if store.rev == rev and hub.asks.get(cid) is was:
                 break
+        if request.query_params.get("usage") == "1":
+            return {"context": context}
         # No await from here on: the entries, the running item and the footer belong to one moment.
         node, ask = chat_node(store, cid), hub.asks.get(cid)
         if node.get("connection") in backends.BACKENDS and node["connection"] != choice.backend:
             choice = connections.choice_for(settings, node["connection"], node.get("model"), node.get("effort"))
             node = {k: v for k, v in node.items() if k not in ("model", "effort")}
-        entries = wiki_chat.shown(project, store, cid, store.entries(cid))
+        entries = wiki_chat.shown(project, store, cid, page.pop("entries") if paged else store.entries(cid))
         plain = node.get("mode") == "plain" and not node.get("search")
-        return {"node": node, "entries": entries, "running": running_item(ask) if ask else None,
+        return {**page, "node": node, "entries": entries, "running": running_item(ask) if ask else None,
                 "context": context,
                 "estimate": store.estimate(timing_key(effective(choice, node)) + ("|plain" if plain else ""))
                 if choice.backend else None,

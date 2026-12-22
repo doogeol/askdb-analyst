@@ -15,10 +15,12 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
 from . import agent, keepsession, keywords, md, modepick, osdep, relpics
@@ -44,6 +46,8 @@ OLD_DIGEST = 2000  # characters of an answer's words that a digest kept before 0
 TOO_LARGE = "\n\n(답이 {mb}MB를 넘어 저장할 때 여기서 잘랐습니다. 원래 {n:,}자였습니다.)"
 MAX_QUERY = 100
 MAX_HITS = 50
+PAGE_SIZE = 50
+SEARCH_CACHE_BYTES = 96 * 1024 * 1024
 VISUAL_LEVELS = ("off", "less", "auto", "always")  # the same as `visuals.LEVELS`
 MAX_SCOPE = 200  # categories and sources of one conversation
 MODES = ("data", "plain")  # 자료 질문, 일반 대화 (plainchat)
@@ -106,6 +110,9 @@ class ChatStore:
         self.timings = self.dir / "timings.json"
         self.trash = self.dir / "trash"
         self.rev = 0
+        self._search_guard = threading.Lock()
+        self._search_cache = OrderedDict()
+        self._search_bytes = 0
         self._nodes: dict[str, dict] = {}
         self._load()
         self._purge()
@@ -570,6 +577,49 @@ class ChatStore:
 
         return asset_visibility.visible(self.project_root, cid, self._read(cid))
 
+    def _backwards(self, cid: str):
+        """Decode complete JSON lines newest first, even if a UTF-8 character spans two blocks."""
+        try:
+            with self._path(cid).open("rb") as stream:
+                for line in _reverse_lines(stream):
+                    try:
+                        entry = json.loads(line.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict):
+                        yield entry
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ChatError(500, f"대화를 읽지 못했습니다 ({exc.strerror}).", "io") from None
+
+    def page(self, cid: str, skip: int = 0, focus: str | None = None) -> dict:
+        """Count from the tail. Search links open the page containing that particular exchange."""
+        from . import asset_visibility
+
+        node = self._node(cid, "chat")
+        if focus:
+            skip = next((i // PAGE_SIZE * PAGE_SIZE for i, e in enumerate(self._backwards(cid))
+                         if e.get("id") == focus), 0)
+        if skip < 0:
+            skip = 0
+        entries, older = [], None
+        for index, entry in enumerate(self._backwards(cid)):
+            if index < skip:
+                continue
+            if len(entries) == PAGE_SIZE:
+                older = skip + PAGE_SIZE
+                break
+            entries.append(entry)
+        # The JSONL append can survive an interrupted index update. Trust the
+        # actual file for page boundaries, including links from search results.
+        if skip and not entries:
+            return self.page(cid)
+        entries.reverse()
+        return {"entries": asset_visibility.visible(self.project_root, cid, entries),
+                "start": max(0, node["count"] - skip - len(entries)), "older": older,
+                "newer": max(0, skip - PAGE_SIZE) if skip else None}
+
     def update_entry(self, cid: str, eid: str, fields: dict) -> bool:
         """One entry of a chat with `fields` added, the file replaced whole (atomic, flushed). Lines that do not
         read are kept as they are. Gives whether the entry was found. The caller does not await between reading
@@ -750,6 +800,20 @@ class ChatStore:
         return ([summary["upto"]] if summary else []) + [e.get("id") for e in told]
 
     def _exchanges(self, cid: str, turns: int | None) -> tuple[dict | None, list[dict]]:
+        if turns and turns > 0:
+            from . import asset_visibility
+
+            self._node(cid, "chat")
+            recent = []
+            for entry in self._backwards(cid):
+                if isinstance(entry.get("compacted"), dict):
+                    break  # edits may invalidate a summary. Check the whole range below.
+                if entry.get("digest"):
+                    recent.append(entry)
+                    if len(recent) == turns:
+                        return None, asset_visibility.visible(self.project_root, cid, recent[::-1])
+            else:
+                return None, asset_visibility.visible(self.project_root, cid, recent[::-1])
         entries, start, summary = self.entries(cid), 0, None
         ids = [e.get("id") for e in entries]
         for entry in reversed(entries):
@@ -777,8 +841,66 @@ class ChatStore:
 
     # --- search and export ---------------------------------------------------------------------
 
+    def _forget_search(self, cid: str):
+        with self._search_guard:
+            old = self._search_cache.pop(cid, None)
+            if old:
+                self._search_bytes -= old[1]
+
+    def _messages(self, cid: str):
+        """Cache only searchable text, never SQL results or attachments. No lock spans file I/O."""
+        try:
+            stat = self._path(cid).stat()
+        except FileNotFoundError:
+            self._forget_search(cid)
+            return
+        except OSError as exc:
+            raise ChatError(500, f"대화를 읽지 못했습니다 ({exc.strerror}).", "io") from None
+        stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        with self._search_guard:
+            cached = self._search_cache.get(cid)
+            if cached and cached[0] == stamp:
+                self._search_cache.move_to_end(cid)
+            else:
+                cached = None
+        if cached:
+            yield from cached[2]
+            return
+        rows, size = [], 512
+        for entry in self._backwards(cid):
+            question = unicodedata.normalize("NFC", str(entry.get("question") or ""))
+            answer = unicodedata.normalize("NFC", keywords.strip(entry.get("text")))
+            q, a = question.casefold(), answer.casefold()
+            row = (entry.get("id"), entry.get("at"), question, answer,
+                   question if q == question else q, answer if a == answer else a)
+            yield row
+            if size <= SEARCH_CACHE_BYTES:
+                size += 16 + sys.getsizeof(row) + sum(sys.getsizeof(v) for v in row[:4])
+                if row[4] is not question:
+                    size += sys.getsizeof(q)
+                if row[5] is not answer:
+                    size += sys.getsizeof(a)
+                if size <= SEARCH_CACHE_BYTES:
+                    rows.append(row)
+                else:
+                    rows.clear()
+        # Only a complete scan can fill a cache entry. Large conversations remain streamable.
+        if size <= SEARCH_CACHE_BYTES:
+            with self._search_guard:
+                old = self._search_cache.pop(cid, None)
+                if old:
+                    self._search_bytes -= old[1]
+                while self._search_cache and self._search_bytes + size > SEARCH_CACHE_BYTES:
+                    self._search_bytes -= self._search_cache.popitem(last=False)[1][1]
+                if cid in self._nodes:
+                    self._search_cache[cid] = stamp, size, rows
+                    self._search_bytes += size
+
     def search(self, q: str) -> list[dict]:
-        """Title hits, then message hits (one per exchange), newest conversation first."""
+        return self.search_page(q)["hits"]
+
+    def search_page(self, q: str, offset: int = 0, stop: threading.Event | None = None) -> dict:
+        """Title and body hits have independent budgets. Each exchange counts at most once."""
         q = q.strip() if isinstance(q, str) else ""
         if not 1 <= len(q) <= MAX_QUERY:
             raise ChatError(400, f"검색어는 1~{MAX_QUERY}자여야 합니다.")
@@ -786,22 +908,35 @@ class ChatStore:
         chats = _newest(self._nodes)
         hits: list[dict] = []
 
-        def add(node: dict, entry: str | None, at, found: tuple[str, str, str]) -> bool:
+        def add(node, entry, at, found):
             before, match, after = found
             hits.append({"chat": node["id"], "title": node["title"], "entry": entry, "at": at,
                          "before": before, "match": match, "after": after})
-            return len(hits) >= MAX_HITS
 
+        titles = 0
         for node in chats:
             found = _find(node["title"], needle)
-            if found and add(node, None, node["updated_at"], found):
-                return hits
+            if found:
+                titles += 1
+                if titles > offset + MAX_HITS:
+                    break
+                if titles > offset:
+                    add(node, None, node["updated_at"], found)
+        messages = 0
         for node in chats:
-            for entry in reversed(self._read(node["id"])):
-                found = _find(entry.get("question"), needle) or _find(keywords.strip(entry.get("text")), needle)
-                if found and add(node, entry.get("id"), entry.get("at"), found):
-                    return hits
-        return hits
+            if stop and stop.is_set():
+                break
+            for eid, at, question, answer, folded_q, folded_a in self._messages(node["id"]):
+                if stop and stop.is_set():
+                    break
+                if needle not in folded_q and needle not in folded_a:
+                    continue
+                messages += 1
+                if messages > offset + MAX_HITS:
+                    return {"hits": hits, "more": True, "more_titles": titles > offset + MAX_HITS}
+                if messages > offset:
+                    add(node, eid, at, _find(question if needle in folded_q else answer, needle))
+        return {"hits": hits, "more": False, "more_titles": titles > offset + MAX_HITS}
 
     def export_markdown(self, cid: str, sql: bool = True) -> str:
         node = self._node(cid, "chat")
@@ -890,6 +1025,7 @@ class ChatStore:
         previous = self._nodes
         self._nodes, self.rev = nodes, rev
         for cid in previous.keys() - nodes.keys():
+            self._forget_search(cid)
             statlog.emit(self._project, "chat.del", o=cid, p=_above(previous, cid)[::-1])
         for cid, node in nodes.items():
             old = previous.get(cid)
@@ -1048,6 +1184,23 @@ def _view(node: dict) -> dict:
     return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or []),
             "mode": node.get("mode") if node.get("mode") in MODES else "data", "search": node.get("search") is True,
             "switches": [list(m) for m in node.get("switches") or []]}
+
+
+def _reverse_lines(stream):
+    end, tail = stream.seek(0, os.SEEK_END), []
+    while end:
+        start = max(0, end - 65536)
+        stream.seek(start)
+        parts = stream.read(end - start).split(b"\n")
+        end = start
+        tail.append(parts.pop())
+        if parts:
+            if any(tail):
+                yield b"".join(reversed(tail))
+            tail = [parts[0]]
+            yield from reversed(parts[1:])
+    if any(tail):
+        yield b"".join(reversed(tail))
 
 
 def _newest(nodes: dict[str, dict]) -> list[dict]:

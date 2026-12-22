@@ -115,7 +115,7 @@ export const MODES = [
 ];
 
 export function create(app, host) {
-let root, head, thread, emptyBox, items, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
+let root, head, thread, emptyBox, olderBox, items, newerBox, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
 let formatButton, onceButton, scopeButton, modeButton, visualButton, categories = [], sourceNames = [];  // of the open project, for the scope chip; the wiki is one of the sources
@@ -143,14 +143,16 @@ function init() {
   root = host;
   head = h("header", { class: "viewhead" });
   emptyBox = h("div", { class: "ask-start" });
+  olderBox = h("div", { class: "row", hidden: true });
   items = h("div", { class: "entries" });
+  newerBox = h("div", { class: "row", hidden: true });
   pendingBox = h("div");
   followBox = h("div");
   // The pill shown while the thread is scrolled up: 새 답 when one arrived below (design §11.2), else 맨 아래로.
   jumpText = h("span");
   jump = h("div", { class: "jump", role: "status", hidden: true },
     btn(jumpText, toLatest, { kind: "small", glyph: "chev-down", attrs: { "data-key": "new-answer" } }));
-  thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용", tabindex: "0", "data-keyscroll": "" }, emptyBox, items, pendingBox, followBox, jump);
+  thread = h("div", { class: "thread", role: "region", "aria-label": "대화 내용", tabindex: "0", "data-keyscroll": "" }, emptyBox, olderBox, items, newerBox, pendingBox, followBox, jump);
   // 창 전환 시 맨 아래로 (설정 › 화면, on unless switched off): off, a conversation seen before goes back to its place.
   tail = scrollbottom.create(thread, { enabled: () => app.pref("scrollBottom") !== false, visible: () => !root.hidden,
     onHold: (on) => { thread.classList.toggle("stuck", on); if (on) jump.hidden = true; }, mark: markPlace, goTo: goToPlace });
@@ -410,7 +412,7 @@ function seen() {
   const chat = current();
   if (!chat || app.state.view !== "ask" || root.hidden || document.visibilityState !== "visible") return;
   const newest = chat.entries[chat.entries.length - 1];
-  if (newest && shown.has(newest.id)) app.markSeen(app.state.cid, chat.entries.length);
+  if (chat.newer == null && newest && shown.has(newest.id)) app.markSeen(app.state.cid, chat.node.count);
 }
 
 // --- scrolling ----------------------------------------------------------------------------------
@@ -529,7 +531,7 @@ function paint() {
 
 // Under the last answer only, and not while the next one is being made.
 function paintFollowups(chat) {
-  const entry = chat && !app.state.deleted && !runningItem() ? chat.entries[chat.entries.length - 1] : null;
+  const entry = chat && chat.newer == null && !app.state.deleted && !runningItem() ? chat.entries[chat.entries.length - 1] : null;
   followups.paint(followBox, { entry, held: working.has(app.state.cid) ? "보내는 중입니다" : sendWhy(true),
     ask: (text) => { if (app.state.mode !== "app") input.focus({ preventScroll: true }); submit(text); } });
 }
@@ -537,6 +539,7 @@ function paintFollowups(chat) {
 function clearThread() {
   shown.clear();
   markers.clear();
+  olderBox.hidden = newerBox.hidden = true;
   fill(items);
   followups.paint(followBox, { entry: null });
   endPending();
@@ -1033,11 +1036,13 @@ function paintSwitches(chat) {
   const wanted = new Set();
   for (const [at, mode] of switches) {
     if (!Number.isInteger(at) || at <= 0 || !KINDS[mode]) continue;  // nothing before the first entry to set apart
+    const local = at - (chat.start || 0);
+    if (local < 0 || local > entries.length || (local === entries.length && chat.newer != null)) continue;
     const key = `${at}:${mode}`;
     wanted.add(key);
     let line = markers.get(key);
     if (!line) markers.set(key, line = switchLine(mode));
-    const next = entries[at] ? shown.get(entries[at].id) : null;
+    const next = entries[local] ? shown.get(entries[local].id) : null;
     if (next) { if (line.nextSibling !== next) items.insertBefore(line, next); }
     else if (line.parentNode !== items || line.nextSibling) items.append(line);
   }
@@ -1218,7 +1223,22 @@ async function remove(chat) {
 
 // --- entries ------------------------------------------------------------------------------------
 
+function paintPages(chat) {
+  olderBox.hidden = chat.older == null && chat.newer == null;
+  newerBox.hidden = chat.newer == null;
+  if (olderBox.hidden) return;
+  const key = [chat.node.id, chat.start, chat.node.count, chat.older, chat.newer].join("/");
+  if (olderBox.dataset.page === key) return;
+  olderBox.dataset.page = key;
+  const page = (label, skip) => btn(label, () => app.loadChat(skip).catch(app.fail), { kind: "small" });
+  fill(olderBox, chat.older != null && page("이전 문답 보기", chat.older),
+    h("span", { class: "small muted" }, `전체 ${chat.node.count}건 중 ${chat.start + 1}~${chat.start + chat.entries.length}번째 문답`));
+  fill(newerBox, chat.newer != null && page("다음 문답 보기", chat.newer),
+    chat.newer > 0 && page("최신 문답으로", 0));
+}
+
 function paintEntries(chat) {
+  paintPages(chat);
   const entries = chat.entries;
   const ids = new Set(entries.map((e) => e.id));
   for (const [id, element] of shown) if (!ids.has(id)) { element.remove(); shown.delete(id); }
@@ -1226,7 +1246,7 @@ function paintEntries(chat) {
     const old = shown.get(entry.id);
     if (!old) continue;
     if ((old.dataset.revision || "") !== (entry.edit_revision || "") || (old.dataset.assets || "") !== (entry.asset_revision || "")) {
-      const fresh = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
+      const fresh = entryNode(chat.node.id, entry, (chat.start || 0) + at + 1, entries[at - 1]);
       old.replaceWith(fresh);
       shown.set(entry.id, fresh);
     } else wikinotes.update(old, entry);
@@ -1237,7 +1257,7 @@ function paintEntries(chat) {
   const follow = first || tail.held() || nearBottom();
   for (const entry of added) {
     const at = entries.indexOf(entry);
-    const element = entryNode(chat.node.id, entry, at + 1, entries[at - 1]);
+    const element = entryNode(chat.node.id, entry, (chat.start || 0) + at + 1, entries[at - 1]);
     shown.set(entry.id, element);
     items.append(element);
   }
@@ -2626,7 +2646,7 @@ function paintEmpty() {
       actions: btn("자료 추가", () => { goSources(); openAdd(); }, { kind: "primary", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
   } else if (!project.warehouse.exists && syncing) {
     const info = syncInfo();
-    fill(emptyBox, emptyState({ glyph: "sync", title: "첫 동기화 중입니다", text: `${info.label} · 끝나면 바로 질문할 수 있습니다.`,
+    fill(emptyBox, emptyState({ glyph: "sync", title: "첫 동기화 중입니다", text: `${info.label} · 완료되면 읽은 자료 수와 AI 연결 상태를 확인하세요.`,
       extra: h("div", { class: "stack" }, h("progress", { max: "100", value: info.percent, "aria-label": "동기화 진행" }), itemLine(itemNode()),
         h("p", { class: "small muted" }, info.detail)),
       actions: btn("진행 상황 보기", goSources, { attrs: { "data-key": "ask-progress" } }) }));
@@ -2636,6 +2656,18 @@ function paintEmpty() {
       actions: btn("동기화", (e) => busy(e.currentTarget, async () => { goSources(); await startSync(); }),
         { kind: "primary", glyph: "sync", attrs: { "data-key": "ask-sync" } }) }));
   } else {
+    if (project.sync?.error && !syncing) {
+      fill(emptyBox, emptyState({ glyph: "warn", title: "동기화 결과를 확인하세요",
+        text: "일부 자료가 이전 상태이거나 검색에서 빠졌을 수 있습니다.",
+        actions: btn("자료 확인", goSources, { kind: "primary" }) }));
+      return;
+    }
+    if (meta.counts?.tables === 0 && meta.counts?.docs === 0 && !syncing) {
+      fill(emptyBox, emptyState({ glyph: "src", title: "검색할 자료가 없습니다",
+        text: "가져온 표와 문서가 없습니다. 폴더 내용과 제외 사유를 확인하세요.",
+        actions: btn("자료 확인", goSources, { kind: "primary" }) }));
+      return;
+    }
     const line = [app.projectName(), meta.counts && `표 ${num(meta.counts.tables)}개`, meta.counts && `문서 ${num(meta.counts.docs)}개`,
       `${app.when(project.warehouse.synced_at)} 동기화`].filter(Boolean).join(" · ");
     fill(emptyBox, emptyState({ glyph: "askdb", title: "무엇이 궁금하세요?", text: line,

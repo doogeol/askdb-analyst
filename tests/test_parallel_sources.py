@@ -190,7 +190,7 @@ def test_a_file_changed_after_prefetch_is_read_again(tmp_path, monkeypatch):
     prepare = ingest.read_group
 
     def update(*args, **kwargs):
-        reads = prepare(*args, **kwargs)
+        reads = list(prepare(*args, **kwargs))
         assert "same.md" in reads[0].text_reads
         (tmp_path / "first" / "same.md").write_text("new content", encoding="utf-8")
         return reads
@@ -198,3 +198,104 @@ def test_a_file_changed_after_prefetch_is_read_again(tmp_path, monkeypatch):
     monkeypatch.setattr(ingest, "read_group", update)
     model.sync(p)
     assert run_query(p.warehouse, "SELECT content FROM docs.chunks ORDER BY chunk_id")["rows"] == [["new content"], ["second"]]
+
+
+def test_new_source_can_start_before_the_other_reader_finishes(tmp_path, monkeypatch):
+    p = two_folders(tmp_path)
+    folder = tmp_path / "third"
+    folder.mkdir()
+    (folder / "same.md").write_text("third")
+    sources.add(p, str(folder), name="third")
+    third = threading.Event()
+    original = ingest.SourceRead.prepare
+
+    def delayed(work, *args):
+        if work.source["name"] == "first":
+            assert third.wait(3)
+        if work.source["name"] == "third":
+            third.set()
+        return original(work, *args)
+
+    monkeypatch.setattr(ingest.SourceRead, "prepare", delayed)
+    model.sync(p)
+    assert run_query(p.warehouse, "SELECT content FROM docs.chunks ORDER BY chunk_id")["rows"] == [
+        ["first"], ["second"], ["third"]]
+
+
+def test_failed_mail_is_not_a_success_in_jobs_or_statistics(tmp_path):
+    from askdb import web_jobs, statlog
+    p = project_at(tmp_path)
+    path = tmp_path / "bad.pst"
+    path.write_bytes(b"test invalid header")
+    sources.add(p, str(path), name="bad")
+    result = model.sync(p)
+    state = {"result": result}
+    assert result["mailbox_failures"]
+    assert web_jobs.sync_outcome(state)["result"] == "failed"
+    statlog.sync(p, state)
+    events = [statlog.parse(line) for f in statlog.files(p) for line in f.read_bytes().splitlines(True)]
+    assert [(e["k"], e["r"], e["a"]) for e in events if e and e["k"].startswith("sync.")] == [
+        ("sync.src", "error", "me"), ("sync.done", "error", "me")]
+
+
+def test_manual_sync_keeps_index_if_a_folder_disappears(tmp_path):
+    p = two_folders(tmp_path)
+    model.sync(p)
+    before = p.warehouse.read_bytes()
+    (tmp_path / "first").rename(tmp_path / "offline")
+    with pytest.raises(SystemExit, match="first"):
+        model.sync(p)
+    assert p.warehouse.read_bytes() == before
+    (tmp_path / "offline").rename(tmp_path / "first")
+    model.sync(p)
+    assert run_query(p.warehouse, "SELECT count(*) FROM docs.files")["rows"] == [[2]]
+
+
+def test_an_unlistable_root_is_not_an_empty_folder(tmp_path, monkeypatch):
+    import os
+    p = two_folders(tmp_path)
+    model.sync(p)
+    root = tmp_path / "first"
+    before = p.warehouse.read_bytes()
+    scan = os.scandir
+
+    def inaccessible(path="."):
+        if str(path) == str(root):
+            raise PermissionError(13, "Permission denied", str(root))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", inaccessible)
+        with pytest.raises(SystemExit, match="first"):
+            model.sync(p)
+        assert p.warehouse.read_bytes() == before
+    (root / "same.md").unlink()
+    model.sync(p)
+    assert run_query(p.warehouse, "SELECT source FROM docs.files")["rows"] == [["second"]]
+
+
+@pytest.mark.parametrize("stage", ["read", "load"])
+def test_exception_while_reading_registered_pst_spares_store_and_warehouse(tmp_path, monkeypatch, stage):
+    p = two_folders(tmp_path)
+    model.sync(p)
+    before = p.warehouse.read_bytes()
+    path = tmp_path / "report.pst"
+    path.touch()
+    sources.add(p, str(path), name="archive")
+    store = mailbox.store_paths(p.root / "mailstore", "archive", path.name)[0]
+    store.parent.mkdir(exist_ok=True)
+    store.write_bytes(b"previous mailbox")
+
+    def fail(*args, **kwargs):
+        raise OSError("archive temporarily unavailable")
+
+    if stage == "read":
+        monkeypatch.setattr(mailbox, "sync", fail)
+    else:
+        monkeypatch.setattr(mailbox, "sync", lambda *a, **kw: {
+            "load": True, "notes": [], "summary": {"state": "synced"}, "token": "example"})
+        monkeypatch.setattr(mailbox, "load", fail)
+    with pytest.raises(SystemExit, match="archive"):
+        model.sync(p)
+    assert p.warehouse.read_bytes() == before
+    assert store.read_bytes() == b"previous mailbox"

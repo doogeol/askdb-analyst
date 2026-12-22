@@ -266,7 +266,7 @@ function agenda(all) {
       const when = item.start !== item.end ? item.start + " – " + item.end : "";
       const status = item.status && (item.status !== "done" && item.end < today() ? "기한 지남" : states[item.status]);
       return h("button", { class: "cal-item", "data-paper": item.color, type: "button", "data-type": filter(item.kind),
-        "data-done": item.status === "done", onclick: () => openItem(item) },
+        "data-done": item.status === "done", disabled: !!item.deleted, onclick: () => openItem(item) },
         h("span", { class: "cal-meta" }, h("span", { class: "cal-dot" }), types[item.kind], item.time && " · " + item.time,
           status && " · " + status), h("strong", null, item.title),
         when && h("span", null, when), item.memo && h("span", { class: "cal-memo" }, item.memo),

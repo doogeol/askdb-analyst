@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -274,8 +275,46 @@ def outlook_cache_dir() -> Path | None:
     return None
 
 
+# Slow network folders must continue the directory handle, not start another scan.
+# Only interrupted listings hold handles. Each continuation is consumed once.
+_scans = {}
+_scans_lock = threading.Lock()
+
+
+def _pause(key, entries, remaining, total):
+    cursor = secrets.token_hex(16)
+
+    def expire():
+        with _scans_lock:
+            held = _scans.pop(cursor, None)
+        if held:
+            held[1].close()
+
+    timer = threading.Timer(120, expire)
+    timer.daemon = True
+    with _scans_lock:
+        if len(_scans) >= 8:
+            _, old, _, _, deadline = _scans.pop(next(iter(_scans)))
+            deadline.cancel()
+            old.close()
+        _scans[cursor] = (key, entries, remaining, total, timer)
+    timer.start()
+    return cursor
+
+
+def _resume(key, cursor):
+    with _scans_lock:
+        held = _scans.get(cursor) if isinstance(cursor, str) else None
+        if not held or held[0] != key:
+            raise PickError("목록이 만료됐습니다. 새로 고침한 뒤 다시 시도하세요.", "expired")
+        del _scans[cursor]
+    _, entries, remaining, total, timer = held
+    timer.cancel()
+    return entries, remaining, total
+
+
 def list_dir(path: str | None, files: bool = False, filters=None, *,
-             query: str = "", offset: int = 0, show_hidden: bool = False) -> dict:
+             query: str = "", offset: int = 0, show_hidden: bool = False, cursor: str | None = None) -> dict:
     """Search the current folder, with one page of results. Protected directories are excluded.
     Hidden ordinary folders can be shown explicitly. The path is validated before every listing."""
     if not isinstance(query, str) or len(query) > MAX_LIST_QUERY or _control(query):
@@ -291,7 +330,8 @@ def list_dir(path: str | None, files: bool = False, filters=None, *,
             roots.append({"path": str(cache), "display": osdep.display_path(cache), "label": "Outlook 데이터", "group": "quick"})
         return {"path": None, "display": None, "parent": None, "roots": roots, "dirs": [], "files": [],
                 "truncated": False, "total": 0, "next": None}
-    report = check_path(path, "folder")
+    deadline = time.monotonic() + LIST_SCAN_SECONDS
+    report = check_path(path, "folder", timeout=LIST_SCAN_SECONDS)
     folder = Path(report["path"])
     cache_only = cache is not None and folder == cache
     # Only these data files can be registered separately from AppData. The picker lists their
@@ -300,13 +340,19 @@ def list_dir(path: str | None, files: bool = False, filters=None, *,
     if problems:
         raise PickError(problems[0]["text"], "problems")
     barred = [*location.system_roots(), *osdep.blocked_roots(), *own_roots()]
-    rows = []
-    deadline = time.monotonic() + LIST_SCAN_SECONDS
-    truncated = False
-    with os.scandir(folder) as entries:
-        for entry in entries:
-            if time.monotonic() >= deadline:
-                truncated = True
+    key = (folder, files, wanted, needle, show_hidden, cache_only)
+    if cursor is not None:
+        entries, rows, total = _resume((key, offset), cursor)
+    else:
+        entries, rows, total = os.scandir(folder), [], 0
+    previous = len(rows)
+    truncated = True
+    try:
+        # Test the budget before consuming an entry. A page may contain no matches.
+        while time.monotonic() < deadline:
+            entry = next(entries, None)
+            if entry is None:
+                truncated = False
                 break
             name = unicodedata.normalize("NFC", entry.name)
             if needle not in name.casefold() or (not show_hidden and name.startswith((".", "$"))):
@@ -326,11 +372,21 @@ def list_dir(path: str | None, files: bool = False, filters=None, *,
                     rows.append((False, name, entry.stat().st_size))
             except OSError:
                 continue
-    rows.sort(key=lambda row: (not row[0], row[1].casefold(), row[1]))
-    end = offset + LIST_LIMIT
-    page = rows[offset:end]
+        rows.sort(key=lambda row: (not row[0], row[1].casefold(), row[1]))
+        total += len(rows) - previous
+        first = offset if cursor is None else 0
+        page = rows[first:first + LIST_LIMIT]
+        end = offset + len(page)
+        more = truncated or end < total
+        token = None
+        if more and (truncated or cursor is not None):
+            token = _pause((key, end), entries, rows[first + LIST_LIMIT:], total)
+            entries = None
+    finally:
+        if entries is not None:
+            entries.close()
     parent = None if cache_only or folder.parent == folder else str(folder.parent)
     return {"path": str(folder), "display": osdep.display_path(folder), "parent": parent,
             "dirs": [{"name": name, "enter": value} for is_dir, name, value in page if is_dir],
             "files": [{"name": name, "size": value} for is_dir, name, value in page if not is_dir],
-            "total": len(rows), "next": end if end < len(rows) else None, "truncated": truncated}
+            "total": total, "next": end if more else None, "truncated": truncated, "cursor": token}

@@ -460,9 +460,10 @@ def listing(project: Project, source: dict) -> dict:
             key = path if path in files else re.split(r"[#:]", path, maxsplit=1)[0]
             notes.setdefault(key, []).append(reason)
         with contextlib.suppress(QueryError):  # older warehouses have no upload ledger
-            ledger = {row["path"]: (row["bytes"], row["mtime_ns"]) for row in
-                      _column(project, name, "struct_pack(path := path, bytes := bytes, mtime_ns := mtime_ns)",
-                              "agents.uploads")}
+            # run_query returns nanoseconds as exact decimal text. A failed stat leaves a null stamp.
+            fields = "struct_pack(path := path, bytes := bytes, mtime_ns := mtime_ns)"
+            ledger = {row["path"]: (row["bytes"], int(row["mtime_ns"]) if row["mtime_ns"] is not None else None)
+                      for row in _column(project, name, fields, "agents.uploads")}
     except (OSError, QueryError):
         synced, loaded, notes = 0.0, set(), {}  # no warehouse yet, or one that cannot be read
     rows = []

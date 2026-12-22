@@ -549,3 +549,21 @@ def test_after_a_sync_the_files_are_read_and_secrets_redacted(tmp_path):
         send(c, "src/OrderService.java", b"class OrderService {}\n")  # replaced: not read yet
         files = {f["path"]: f for f in c.get(URL).json()["files"]}
         assert files["src/OrderService.java"]["state"] == "pending"
+
+
+def test_upload_ledger_preserves_nanoseconds_and_ignores_missing_stamps(bundle, monkeypatch):
+    project, source, folder = bundle
+    put(project, source, "a.py")
+    info = (folder / "a.py").stat()
+    project.warehouse.touch()
+    record = {"path": "a.py", "bytes": info.st_size, "mtime_ns": str(info.st_mtime_ns)}
+
+    def column(project, name, select, table):
+        return {"docs.files": ["a.py"], "agents.uploads": [record]}.get(table, [])
+
+    monkeypatch.setattr(uploads, "_column", column)
+    assert uploads.listing(project, source)["files"][0]["state"] == "ready"
+    record["mtime_ns"] = str(info.st_mtime_ns - 1)
+    assert uploads.listing(project, source)["files"][0]["state"] == "pending"
+    record["mtime_ns"] = None
+    assert uploads.listing(project, source)["files"][0]["state"] == "pending"

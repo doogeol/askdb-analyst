@@ -84,3 +84,25 @@ def test_job_and_save_keep_all_sections_without_leaking_addresses(shop, model, m
     saved = wiki_send.save(project, chats.ChatStore(project), cid, entry)
     page = (project.wiki / saved["path"]).read_text(encoding="utf-8")
     assert "status: reviewed" in page and entry["text"] in page
+
+
+def test_equal_paths_in_different_sources_keep_their_own_counts_and_references():
+    rows = [[src, f"{i}.eml", f"{src} topic {i}", "A"] for src in ["north", "south"] for i in range(254)]
+    for order in (rows, list(reversed(rows))):
+        answer = agent.Answer(result={"columns": ["source", "path", "subject", "sender"], "rows": order + order[:10]})
+        issues, *_, total = mr.summarize(mr.headers(answer))
+        assert total == len(issues) == len({issue.ref for issue in issues.values()}) == 508
+    evidence = [{"source": src, "path": "0.eml", "content": f"제목: {subject}\n보낸 사람: A"}
+                for src, subject in (("north", "주문"), ("south", "납품"), ("north", "주문"))]
+    text, fields = mr.report(mr.headers(agent.Answer(evidence=evidence)))
+    assert fields["mail_report"]["count"] == 2 and len({item["path"] for item in fields["evidence"]}) == 2
+    assert "north" not in text + str(fields) and "south" not in text + str(fields)
+
+
+def test_quoted_surnames_and_multiple_recipients():
+    row = {"sender": '"Doe, John" <a@example.test>', "to": 'Erin <e@example.test>; "Kim, J" <j@example.test>, 아라'}
+    _, roles, _, sent, _, flows, _ = mr.summarize([row])
+    assert set(roles) == {"Doe, John", "Kim, J", "Erin", "아라"}
+    assert sent == {"Doe, John": 1} and len(flows) == 3
+    text, _ = mr.report([row])
+    assert "참여자 4명" in text and "example.test" not in text
