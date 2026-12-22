@@ -1356,7 +1356,11 @@ class Engine:
         return {item.key: errors[item.key] for item in items if item.key in errors}
 
     def _crew_view(self, crew: subwork.Crew) -> dict:
-        shown = crew.view()
+        return self.with_parallel(crew.view())
+
+    def with_parallel(self, shown: dict) -> dict:
+        """Refresh slots when polled. Starting a worker precedes acquiring its queue ticket."""
+        shown = dict(shown)
         try:
             cap = (self.capacity() if self.capacity else None) or {}
         except Exception:

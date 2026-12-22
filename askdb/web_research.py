@@ -57,7 +57,12 @@ def routes(ctx) -> list:
 
     def view(project, hub, rid: str) -> dict:
         try:
-            return research.view(project, rid, running(hub, rid))
+            shown = research.view(project, rid, running(hub, rid))
+            engine = state_of(hub)["engines"].get(rid)
+            if engine and shown.get("workers"):
+                shown["workers"] = engine.with_parallel(shown["workers"])
+                shown["parallel"] = shown["workers"]["parallel"]
+            return shown
         except ResearchError as exc:
             raise refused(exc) from None
 
@@ -106,9 +111,8 @@ def routes(ctx) -> list:
             ctx.slots.give_back(self.held.pop())
             return False
 
-    def capacity() -> dict:
+    def capacity(connection) -> dict:
         """The run queue as a research's '지금 N개 진행 (…)' explains it."""
-        connection = research.connection("research").backend
         total, own = max(1, ctx.slots.total()), ctx.slots.limit(connection)
         held = ctx.slots.held()
         reading = sum(state_of(h)["reading"] for h in ctx.hubs.values())  # sub-questions of every research
@@ -196,14 +200,14 @@ def routes(ctx) -> list:
         with contextlib.suppress(Exception):   # search and answers find it; a busy warehouse catches up later
             wiki.index(project)
 
-    def launch(name: str, project, hub, rid: str, extra, **options) -> None:
+    def launch(name: str, project, hub, rid: str, extra, *, choice) -> None:
         tasks, engines = state_of(hub)["tasks"], state_of(hub)["engines"]
 
         async def go():
             with apps.clicked():  # started by a person's press, as a question is
-                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra, capacity=capacity,
-                                         on_done=posted(project, hub),
-                                         owner=f"app:{id(ctx)}", **options)
+                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra,
+                                         capacity=lambda: capacity(choice.backend), on_done=posted(project, hub),
+                                         owner=f"app:{id(ctx)}", choice=choice)
                 engines[rid] = engine
                 try:
                     await engine.run()

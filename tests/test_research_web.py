@@ -136,6 +136,41 @@ def test_stop_continue_settings_and_refusals(c, fake, project):
     assert c.get(f"{API}/research/zzz").status_code == 404
 
 
+def test_live_card_includes_the_last_worker_to_acquire_a_slot(project, fake, monkeypatch):
+    import threading
+    from askdb import web_connections
+
+    entered = threading.Event()
+    enter = research._Counted.__aenter__
+
+    async def observe(holder):
+        result = await enter(holder)
+        if holder.engine.inflight == 16:
+            entered.set()
+        return result
+
+    monkeypatch.setattr(research._Counted, "__aenter__", observe)
+    monkeypatch.setattr(web_connections, "total", lambda: 20)
+    monkeypatch.setattr(web_connections, "limit", lambda name: 16)
+    monkeypatch.setattr(research, "global_limit", lambda: 20)
+    research.save_settings({"concurrency": 16, "confirm_plan": False})
+    fake.plan = [f"조사 항목 {i}" for i in range(16)]
+    fake.delay = 10
+    with TestClient(web.create_app(project.root.parent, 8765, "tok"), base_url=BASE) as client:
+        client.cookies.set("askdb_8765", "tok")
+        cid = new_chat(client)
+        rid = send(client, "POST", f"{API}/research", {"chat": cid, "question": "조사"}).json()["research"]["id"]
+        try:
+            assert entered.wait(6)
+            card = client.get(f"{API}/research/{rid}").json()["research"]
+            assert card["parallel"]["inflight"] == 16
+            assert card["parallel"] == card["workers"]["parallel"]
+            listed = client.get(f"{API}/research", params={"chat": cid}).json()["items"][0]
+            assert listed["parallel"]["inflight"] == 16
+        finally:
+            send(client, "POST", f"{API}/research/{rid}/stop")
+
+
 def test_settings_show_the_connection_that_will_actually_limit_the_project(c, project, monkeypatch):
     from askdb import web_connections
 
