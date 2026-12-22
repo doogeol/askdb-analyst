@@ -31,7 +31,7 @@ def text_of(project, rel):
 
 
 def test_built_ins_parse_and_fill_once(project):
-    assert [t["name"] for t in wiki_templates.listing(project)] == ["회의록", "장애 보고", "업무 인수인계"]
+    assert [t["name"] for t in wiki_templates.listing(project)] == ["회의록", "장애 보고", "업무 인수인계", "단일 기능 상세 명세서"]
     for given in wiki_templates.BUILTINS:
         assert md.blocks(wiki_templates.fill(given["body"], "제목", "홍길동"))
     now = dt.datetime(2026, 12, 13, 14, 5)
@@ -87,7 +87,7 @@ def test_change_delete_and_limits(project, monkeypatch):
     wiki_templates.update(project, ident, "고침", "새 글")
     assert wiki_templates.read(project, ident)["body"] == "새 글"
     wiki_templates.delete(project, ident)
-    assert len(wiki_templates.listing(project)) == 3
+    assert len(wiki_templates.listing(project)) == len(wiki_templates.BUILTINS)
 
 
 def test_routes(project):

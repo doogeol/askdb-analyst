@@ -1,4 +1,4 @@
-"""Note templates (design wiki more §2): three built in, the person's own in `local/wiki-templates/`.
+"""Note templates (design wiki more §2): built-in forms, the person's own in `local/wiki-templates/`.
 
 A template is never a page: not in the tree, the search, the warehouse or the link names. Its id is
 only ever compared with the listing. The placeholders are a plain one-pass replacement.
@@ -11,7 +11,7 @@ import re
 import secrets
 from pathlib import Path
 
-from . import wiki, wiki_fs, wiki_limits
+from . import feature_spec, wiki, wiki_fs, wiki_limits
 from .config import Project
 from .ingest import redact
 
@@ -97,6 +97,8 @@ BUILTINS = (
 
 ## 주의할 점
 """},
+    {"id": feature_spec.KEY, "name": feature_spec.NAME, "title": "기능 명세 {{날짜}}", "folder": "", "review_days": 0,
+     "body": feature_spec.form_text().split("\n", 1)[1].strip()},
 )
 BUILT = {given["id"]: given for given in BUILTINS}
 

@@ -580,7 +580,7 @@ def _table_els(x, y, w, room, block: dict, ctx: dict, *, feature=False) -> tuple
     numeric = block.get("numeric") or slides._numeric_columns(columns, rows)
     width = min(w, _table_width(columns, rows))
     size, cols, heights, lines, fits = table_fit(columns, rows, numeric, width, room)
-    if feature and 0 < len(rows) <= 5 and 1 < len(columns) <= 5:
+    if feature and 0 < len(rows) <= (8 if block.get("technical") else 5) and 1 < len(columns) <= 5:
         for candidate in (20, 18, 16):
             grid, sizes, wrapped = table_measure(columns, rows, numeric, w, candidate,
                                                  assignments=block.get("assignments", False))
@@ -1182,7 +1182,12 @@ def _sequence_els(lay: dict, cv: _Canvas, ctx: dict) -> list[dict]:
                 h = len(rows) * lstep + 2
                 w = max(diagram_svg.measure(r, diagram_svg.LOOKS[look]["size"]) for r in rows) + 8
                 cx = x if anchor == "middle" else x - 4 + w / 2
-                out.append(_label_el(rows, cv.x(cx), cv.y(top + h / 2), cv, ctx, f"dg:label m{entry[1] + 1}", look))
+                # Sequence messages already have explicit line breaks. A second automatic wrap in Office
+                # can put a short mixed-script message on top of its own arrow.
+                label = _label_el(rows, cv.x(cx), cv.y(top + h / 2), cv, ctx, f"dg:label m{entry[1] + 1}", look)
+                pad = min(label["w"] * .06, .10)
+                label.update(x=label["x"] - pad, w=label["w"] + pad * 2, wrap=False)
+                out.append(label)
             if m.get("tag"):   # autonumber: the number in a ring where the message leaves
                 at_x, at_y = m["points"][0]
                 size = max(T.SIZE["diagram_min"], cv.pt(11))

@@ -21,7 +21,7 @@ import time
 
 from . import (agent, backends, chats, diagram, diffs, keywords, koguard, modepick, document_language, scoped, subwork, textmode, wave_svg, wiki,
                wiki_build, wiki_fs, wiki_limits, wiki_longgen, schedule)
-from . import writing_styles
+from . import feature_spec, writing_styles
 from .config import Project
 from .ingest import SECRET_PATTERNS, redact
 from .wiki_longgen import END, FENCE, STILL_CUT, before_last, open_fence  # noqa: F401  (names of this module too)
@@ -1194,7 +1194,7 @@ async def new_in_one(call, team: Team, ask: str, prompt_of) -> tuple[str, list]:
 
 
 async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list, talks: list, digested: bool,
-                          chats_chosen: bool, mdx: bool = False) -> tuple[str, list, int]:
+                          chats_chosen: bool, mdx: bool = False, *, spec=False) -> tuple[str, list, int]:
     """(one reply for the new note, notices, how many sections): an outline first, then each section by a call of
     its own with the outline, the request and the material, several at once, put together under `## ` headings in
     the order of the outline. An outline that cannot be read is one call for the whole note, continued as any."""
@@ -1202,9 +1202,11 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
     stage("outline", section=None, rest=None)
     prompt, _ = prompt_for("new", "", ask, "", snippets, refs, talks, template=OUTLINE, digested=digested,
                            chats_chosen=chats_chosen, mdx=mdx)
+    if spec:
+        prompt = document_language.told(prompt, feature_spec.outline_note())
     reply, notices = await ask_model(call, prompt, stage)
     said = parse(reply, "new")
-    heads = [] if said["refused"] else outline_heads(said["body"])
+    heads = [] if said["refused"] else list(feature_spec.GROUPS) if spec else outline_heads(said["body"])
     if said["refused"] or len(heads) < 2:
         if said["refused"]:
             return reply, notices, 0
@@ -1219,6 +1221,8 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
                  f"[이번 섹션] {number}/{len(heads)}: {heads[number - 1]}\n") + problem_note(problems)
         prompt, _ = prompt_for("new", "", ask, "", snippets, refs, talks, template=SECTION, extra=extra,
                                digested=digested, chats_chosen=chats_chosen, mdx=mdx)
+        if spec:
+            prompt = document_language.told(prompt, feature_spec.group_note(heads[number - 1]))
         part, more = await ask_model(call, prompt, stage)
         notices.extend(more)
         return parse(part, "edit")
@@ -1246,8 +1250,9 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
         bodies, extra = await consistent(call, team, ask, list(zip(heads, bodies)), rewrite)
         notices += extra
     stage("model", section=None, rest=None)
-    return (f"제목: {said['title']}\n요약: {said['summary']}\n===\n"
-            + "\n\n".join(f"## {head}\n\n{body}".rstrip() for head, body in zip(heads, bodies)),
+    parts = [feature_spec.group_text(head, body) if spec else f"## {head}\n\n{body}".rstrip()
+             for head, body in zip(heads, bodies)]
+    return (f"제목: {said['title']}\n요약: {said['summary']}\n===\n" + "\n\n".join(parts),
             merged(notices), len(heads))
 
 
@@ -1289,6 +1294,7 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
     except ValueError as exc:
         raise error(400, "writing", str(exc)) from None
     raw_call = caller(choice, slot, budget)
+    spec = mode == "new" and feature_spec.selected(profile)
     style_note = writing_styles.instruction(profile, edit=mode == "edit" and (start > 0 or end < len(base)))
 
     async def call(prompt):
@@ -1299,7 +1305,8 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
                 deep=pick.mode == "deep", check=not light, budget=budget,
                 window=f"note:{project.root}:{asked['path'] or ''}", window_cap=subwork.window_most(work))
     stage("model")
-    refs, talks, material = await read_sources(call, ask, asked["title"], asked["refs"], asked["chats"], stage)
+    refs, talks, material = await read_sources(raw_call if spec else call, ask, asked["title"], asked["refs"],
+                                               asked["chats"], stage)
     digested, chosen = bool(material and material["digested"]), bool(asked["chats"])
     sections = 0
     is_mdx = asked["type"] == "mdx"
@@ -1308,7 +1315,8 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
         reply, asked_again, sections = await edit_in_parts(call, team, asked["title"], ask, was, snippets, refs, talks,
                                                            digested, chosen, is_mdx)
     elif mode == "new" and (digested or team.deep):
-        reply, asked_again, sections = await new_in_sections(call, team, ask, snippets, refs, talks, digested, chosen, is_mdx)
+        reply, asked_again, sections = await new_in_sections(raw_call if spec else call, team, ask, snippets,
+                                                             refs, talks, digested, chosen, is_mdx, spec=spec)
     else:
         def prompt_of(note: str) -> str:
             return prompt_for(mode, asked["title"], ask, was, snippets, refs, talks, extra=note, digested=digested,
@@ -1344,6 +1352,8 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
         now = f"{now.rstrip(chr(10))}\n{fence}"
     if not now.strip():
         raise error(422, "empty", EMPTY)
+    if spec:
+        now, _ = await asyncio.to_thread(feature_spec.assemble, now)
     notices += [{"code": "koguard", "text": checked}] if checked else []
     if said.get("title"):
         said["title"] = language.clean(koguard.guard_text(said["title"], ask, sent)[0])

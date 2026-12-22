@@ -697,7 +697,7 @@ class _Marks:
             out.append(f"</li></{open_tags.pop()}>")
         return "".join(out)
 
-    def blocks(self, found: list[dict], zone: str = PROSE) -> str:
+    def blocks(self, found: list[dict], zone: str = PROSE, *, field_labels=False) -> str:
         from . import diagram_svg, schedule_svg  # they import diagram and schedule, which need nothing of this module
 
         out = []
@@ -726,9 +726,17 @@ class _Marks:
                 classes = [{"right": ' class="n"', "center": ' class="c"'}.get(a, "") for a in block["align"]]
                 cell = PLAIN if zone == PLAIN else MODEL
 
+                th_attrs = td_attrs = classes
+                if field_labels:
+                    # Compute once and bound the repeated label when showing tables as rows on phones.
+                    th_attrs = [c + ' scope="col"' for c in classes]
+                    td_attrs = [f'{c} data-field="{html.escape(plain(label)[:80])}"'
+                                for label, c in zip(block["head"], classes)]
+
                 def row(cells, tag, where):
+                    attrs = th_attrs if tag == "th" else td_attrs
                     return "<tr>" + "".join(f"<{tag}{c}>{self.inline(v, where)}</{tag}>"
-                                            for v, c in zip(cells, classes)) + "</tr>"
+                                            for v, c in zip(cells, attrs)) + "</tr>"
 
                 body = "".join(row(r, "td", cell) for r in block["rows"])
                 out.append(f'<div class="scroll"><table><thead>{row(block["head"], "th", PLAIN)}</thead>'

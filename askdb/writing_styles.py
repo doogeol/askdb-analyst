@@ -7,7 +7,7 @@ import re
 import secrets
 from pathlib import PurePosixPath
 
-from . import md, report_layout, wiki, writing_templates as forms
+from . import engineering_checks, feature_spec, md, report_layout, wiki, writing_templates as forms
 from .writing_templates import BUILTIN, OPTIONS
 
 IDENT = re.compile(r"custom-[0-9a-f]{16}")
@@ -50,9 +50,10 @@ def template(raw, key):
     name, sections = raw.get("name"), raw.get("sections")
     if not isinstance(name, str) or not name.strip() or not LABEL.fullmatch(name):
         raise ValueError("양식 이름은 60자 이내로 적으세요.")
-    if not (isinstance(sections, list) and 1 <= len(sections) <= 20 and
+    limit = len(forms.feature.CHAPTERS) if forms.layout(raw) == forms.feature.KEY else 20
+    if not (isinstance(sections, list) and 1 <= len(sections) <= limit and
             all(isinstance(s, str) and s.strip() and LABEL.fullmatch(s) for s in sections)):
-        raise ValueError("절 제목은 각 60자 이내로 1개부터 20개까지 적으세요.")
+        raise ValueError(f"절 제목은 각 60자 이내로 1개부터 {limit}개까지 적으세요.")
     if len(set(s.strip() for s in sections)) != len(sections):
         raise ValueError("중복된 절 제목이 있습니다.")
     if any(raw.get(k) not in values for k, values in OPTIONS.items()):
@@ -150,6 +151,50 @@ def remember(project, scope, choice, cid=None, path=None):
     save_json(project, project.local, "writing.json", prefs)
 
 
+def _row(values):
+    return "| " + " | ".join(values) + " |"
+
+
+def form_data(model, *, example=False):
+    """The dedicated example path is never consulted by instruction(), resolve() or annotated()."""
+    if model.get("id") == forms.feature.KEY:
+        return feature_spec.form_data(example, preview=True)
+    if not model.get("sections"):
+        raise ValueError("절이 있는 양식을 선택하세요.")
+    title, notice, body = model["name"], "", {}
+    if example:
+        from .engineering_examples import EXAMPLES, NOTICE
+        key = model["id"]
+        if key not in EXAMPLES:
+            raise ValueError("이 양식에는 작성 예시가 없습니다.")
+        title, body = EXAMPLES[key]
+        notice = NOTICE
+    sections = []
+    for name, spec in forms.parts(model).items():
+        data = body.get(name, spec["tip"])
+        columns = spec.get("columns", ())
+        sections.append({"title": name, "text": data if isinstance(data, str) else "",
+                         "columns": columns, "rows": data if isinstance(data, tuple) else []})
+    return {"title": title, "notice": notice, "sections": sections}
+
+
+def form_text(model, *, example=False):
+    if model.get("id") == forms.feature.KEY:
+        return feature_spec.form_text(example)
+    data = form_data(model, example=example)
+    chunks = ["# " + data["title"]]
+    if data["notice"]:
+        chunks.append(data["notice"])
+    for section in data["sections"]:
+        chunks.append("## " + section["title"])
+        if section["text"]:
+            chunks.append(section["text"] if example else "> " + section["text"])
+        if cols := section["columns"]:
+            rows = section["rows"] or [[""] * len(cols)]
+            chunks.append("\n".join([_row(cols), _row(["---"] * len(cols)), *map(_row, rows)]))
+    return "\n\n".join(chunks) + "\n"
+
+
 def instruction(model, *, edit=False):
     if not model or model == BUILTIN["general"]:
         return ""
@@ -158,8 +203,23 @@ def instruction(model, *, edit=False):
     if model["sections"] and not edit:
         parts.append("문서 본문부터 시작합니다. 요청 문구를 옮기지 말고 # 제목은 주제를 담아 한 번만 씁니다.")
         parts.append("아래 ## 절 제목을 순서대로 사용합니다. 각 절의 작성 지시는 결과에 옮기지 않습니다.")
+        if key == forms.feature.KEY and model["export"] != "pptx":
+            parts.append("한 기능을 설계부터 검증까지 끝까지 다룹니다. 제공된 자료만 사용합니다. 각 장의 판단과 조건을 구체적으로 쓰고 "
+                         "확인하지 못한 사실과 시험 결과는 미확인으로 표시합니다. 표의 ID와 단위는 장 사이에 유지합니다.")
+            parts.append("구성도·흐름도·시퀀스도·FSM 상태도는 앱이 표에서 그립니다. 해당 장에서는 첫 두 열에 출발·도착, "
+                         "세 번째 열에 사건을 한 행씩 적습니다. 상태 이름은 전이마다 같은 표기를 사용합니다. 각 장의 검토 기준은 ### 검토 기준 아래에 적습니다.")
+        if key in forms.ENGINEERING:
+            parts.append("대상 제품과 버전은 제공된 자료에 맞춥니다. 사양, 수치, 단위, API와 시험 결과를 임의로 만들지 말고 "
+                         "확정되지 않은 값은 미확인으로 표시합니다. 가정과 실측을 구분합니다.")
+            if model["export"] != "pptx":
+                parts.append("열 제목이 있는 절에는 아래 열을 그대로 쓴 마크다운 표를 둡니다. "
+                             "원문에 있는 식별자는 유지하고 같은 요구사항은 검증할 때도 같은 ID로 참조합니다.")
         for name, part in forms.parts(model).items():
             parts.append(f"## {name}\n  {part['tip']}")
+            if part.get("columns") and model["export"] != "pptx":
+                parts.append("  " + _row(part["columns"]))
+                if part.get("topics"):
+                    parts.append("  하위 절 " + ", ".join("### " + t for t in part["topics"]))
         if model["numbered"]:
             parts.append("제목과 표·그림의 번호는 앱이 붙입니다. 직접 번호를 쓰지 마세요.")
         if model.get("export") == "pptx":
@@ -221,7 +281,10 @@ def check(model, text, result=None):
     target = None if has_table else forms.result_section(model, result)
     if target and not any(h.label.strip() == target for h in headings):
         target = None
-    if model["visual"] == "표" and not has_table and not target:
+    plan = forms.parts(model)
+    if forms.layout(model) in forms.COLUMNS and model["export"] != "pptx":
+        notices.extend(engineering_checks.notices(plan, items, level))
+    elif model["visual"] == "표" and not has_table and not target:
         notices.append("표 확인 필요")
     blank, current, count, lines, verbose = [], None, 0, 0, False
     for block in [*items, None]:
@@ -240,6 +303,8 @@ def check(model, text, result=None):
                     lines += 1
                 else:
                     count += 1
+    if feature_spec.selected(model, review_only=True):
+        notices[0:0] = feature_spec.review(text)
     if blank:
         notices.append("내용 없는 절 " + ", ".join(blank[:3]))
     if verbose:
@@ -262,11 +327,48 @@ def annotated(model, text, result=None):
     return fields
 
 
+def edited_layout(entry, text, revision):
+    """Re-index the raw saved headings for navigation. The original layout remains available upon restore."""
+    model = entry.get("writing_style")
+    if forms.layout(model) not in forms.COLUMNS or len(text) > 1_000_000:
+        return None
+    if not isinstance(model.get("sections"), list) or not all(isinstance(x, str) for x in model["sections"]):
+        return None
+    numbered = (entry.get("report_layout") or {}).get("enabled", model.get("numbered", True))
+    metadata = {**model, "preserve_text": True}
+    notice = check(metadata, text) if "export" in model and "visual" in model else ""
+    return {"revision": revision, "layout": report_layout.view(text, numbered), "notice": notice}
+
+
+def complete_spec(project, hub, ask, found):
+    """Run before citations and diagrams bind to line numbers. Never expand a selected passage or a question."""
+    model = ask.entry.get("writing_style")
+    if (not found or not feature_spec.selected(model) or getattr(found, "clarification", None)
+            or getattr(getattr(ask, "note_work", None), "edit", False) or ask.entry.get("length_cut")):
+        return {}
+    if not feature_spec.expandable(found.text):
+        return {}
+    text, coverage = feature_spec.assemble(found.text)
+    limit = getattr(ask, "answer_limit", None)
+    if limit and len(text) > limit:
+        return {}  # keep the actual answer within the user's cap, without cutting author prose
+    found.text = text
+    return {"spec_coverage": coverage} if coverage else {}
+
+
+complete_spec.first = True
+
+
 def hook(project, hub, ask, found):
     model = ask.entry.get("writing_style")
     if not model or not found or getattr(getattr(ask, "note_work", None), "edit", False):
         return {}
-    return annotated(model, found.text, getattr(found, "result", None))
+    if feature_spec.selected(model) and (getattr(found, "clarification", None) or not feature_spec.expandable(found.text)):
+        return {}
+    fields = annotated(model, found.text, getattr(found, "result", None))
+    if feature_spec.selected(model) and getattr(ask, "answer_limit", None) and "빠진 절 " in fields.get("style_notice", ""):
+        fields["style_notice"] = "설정한 답변 길이 안에서 일부 장만 작성했습니다. 긴 명세서는 길이 제한을 확인하세요."
+    return fields
 
 
 hook.alone = True

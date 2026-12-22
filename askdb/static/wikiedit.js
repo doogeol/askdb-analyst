@@ -662,9 +662,37 @@ export function createEditor(opts) {
     change(at, "", `${head}${sample}\n\`\`\`${post}`, [at + head.length, at + head.length + sample.length]);
   }
 
+  let refreshing = false;
+  async function refreshDiagrams() {
+    if (refreshing || core.composing() || !opts.redraw.active()) return;
+    if (core.window()) api.outside?.();
+    const text = core.value();
+    refreshing = true;
+    try {
+      const result = await opts.redraw.run(text);
+      if (!opts.redraw.active()) return;
+      if (core.composing() || core.value() !== text) {
+        toast("작업 중 본문이 바뀌었습니다. 표를 확인하고 다시 시도하세요.");
+        return;
+      }
+      if (text !== result.text) {
+        const before = here().map((p) => p + (core.window()?.from || 0));
+        core.applyDoc({ ...diff(text, result.text), before, after: before.map(result.move) });
+      }
+      toast(result.message, { ms: 8500 });
+      if (box.isConnected && !box.hidden) box.focus({ preventScroll: true });
+    } catch (error) {
+      if (opts.redraw.active()) toast(error.message);
+    } finally {
+      refreshing = false;
+    }
+  }
+
   function diagramMenu(anchor) {
     const add = (kind) => () => { diagram(kind); box.focus({ preventScroll: true }); };
     openMenu(anchor, [
+      ...(opts.redraw?.visible(core.value()) ? [
+        { label: "표로 그림 새로 그리기", key: "wk-diagram-refresh", onSelect: refreshDiagrams }, "sep"] : []),
       { label: "순서도", key: "wk-diagram-flow", onSelect: add("flow") },
       { label: "시퀀스", key: "wk-diagram-seq", onSelect: add("sequence") },
       { label: "구조도", key: "wk-diagram-boxes", onSelect: add("boxes") },

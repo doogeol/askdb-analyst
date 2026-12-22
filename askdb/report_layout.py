@@ -92,9 +92,9 @@ def blocks(text, numbered=True, screen=False):
         i += 1
 
 
-def outline(items):
+def outline(items, *, chapters_only=False):
     for kind, name in GROUPS:
-        group = [b for b in items if b.kind == kind]
+        group = [b for b in items if b.kind == kind and (not chapters_only or b.level <= 2)]
         if group:
             yield name, group
 
@@ -143,7 +143,9 @@ def view(text, numbered=True):
 
 def entry_markdown(text, entry, target="md", prefix=""):
     """Keep the same section titles on clipboard, wiki and share. They add query results separately."""
-    model = None if entry.get("edited_at") else entry.get("writing_style")
+    model = entry.get("writing_style")
+    if entry.get("edited_at"):
+        model = {**model, "preserve_text": True} if forms.layout(model) in forms.COLUMNS else None
     if layout := entry.get("report_layout"):
         return markdown(text, layout.get("enabled", True), target, prefix, model)
     return restore_headings(text, model)[0]
@@ -152,7 +154,8 @@ def entry_markdown(text, entry, target="md", prefix=""):
 def markdown(text, numbered=True, target="md", prefix="", model=None):
     """Standalone Markdown has stable anchor destinations. Wiki pages use the editor's own heading links."""
     body, links, parents, parent = [], [], {}, None
-    toc_enabled = format_of(model, numbered).toc
+    design = format_of(model, numbered)
+    toc_enabled = design.toc
     text, _ = restore_headings(text, model)
     for block in blocks(text, numbered):
         if not toc_enabled and block.kind in ("figure", "table"):
@@ -171,7 +174,7 @@ def markdown(text, numbered=True, target="md", prefix="", model=None):
         else:
             body.append(block.label)
     toc = []
-    for name, group in outline(links):
+    for name, group in outline(links, chapters_only=design.specification):
         toc.extend(["", f"**{name}**", ""])
         for b in group:
             label = b.label.replace("[", "(").replace("]", ")").replace("|", "·")
@@ -193,6 +196,8 @@ def markdown(text, numbered=True, target="md", prefix="", model=None):
 
 # Only built-in palettes reach the exporters. Files copied from a project cannot inject CSS or XML.
 PALETTES = {
+    forms.feature.KEY: ("165277", "E8F2F8"),
+    **{key: form.palette for key, form in forms.ENGINEERING.items()},
     "paper": ("384556", "F3F4F6"), "technical": ("185579", "EDF5FA"),
     "business": ("174775", "EBF2FA"), "executive": ("095D59", "E8F5F1"),
     "slides": ("1D5094", "ECF3FC"), "wiki": ("225F90", "EDF5FD"),
@@ -214,12 +219,23 @@ class Format:
     toc: bool
     roles: dict
 
-    def role(self, label):
+    @property
+    def engineering(self):
+        return self.key in forms.ENGINEERING or self.specification
+
+    @property
+    def specification(self):
+        return self.key == forms.feature.KEY
+
+    def section(self, label):
         header = HEAD_NUMBER.sub("", md.plain(label).strip())
         for title, spec in self.roles.items():
             if header == title or (header.startswith(title) and header[len(title):].lstrip().startswith(("—", "-", "·", ":", "："))):
-                return spec["role"]
-        return "detail"
+                return spec
+        return {}
+
+    def role(self, label):
+        return self.section(label).get("role", "detail")
 
 
 def format_of(model, numbered):
@@ -275,7 +291,7 @@ def flow(items, fmt):
         elif block.kind == "section":
             if block.level == 2:
                 role = fmt.role(block.label)
-            first = True
+            first = block.level == 2 or not fmt.specification
         elif block.kind in ("table", "figure") and not fmt.toc:
             continue
         block.part, block.first = role, first
@@ -290,7 +306,7 @@ def export(text, numbered=True, fmt="md", model=None):
         return markdown(text, numbered, model=model).encode()
     text, _ = restore_headings(text, model)
     items = list(flow(list(blocks(text, numbered)), design))
-    links = list(outline(items)) if design.toc else []
+    links = list(outline(items, chapters_only=design.specification)) if design.toc else []
     if fmt == "docx":
         from . import report_word
         return report_word.build(items, links, design)

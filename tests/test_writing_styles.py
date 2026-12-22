@@ -12,7 +12,7 @@ from test_research_web import API, c, fake, new_chat, project, send, until  # no
 
 @pytest.mark.parametrize("key", list(ws.BUILTIN))
 def test_all_templates_and_exports_with_scripted_output(project, key):
-    assert len(ws.BUILTIN) == 16
+    assert len(ws.BUILTIN) == 29
     selected = ws.selected(project, key)
     assert selected["export"] in {"html", "md", "docx", "pptx"}
     if key == "general":
@@ -21,6 +21,8 @@ def test_all_templates_and_exports_with_scripted_output(project, key):
     prompt = ws.instruction(selected)
     assert all(section in prompt for section in selected["sections"])
     response = "\n\n".join("## " + section + "\n\n資料를 分析합니다." for section in selected["sections"])
+    if key in ws.forms.COLUMNS:
+        response = ws.form_text(selected, example=True) + "\n\n資料를 分析합니다."
     response += "\n\n| 항목 | 값 |\n|---|---|\n| 가 | 1 |"
     response = document_language.Guard().clean(response)
     fields = ws.annotated(selected, response)
@@ -39,7 +41,7 @@ def test_precedence_and_safe_import(c, project):
         assert result.is_success, result.text
         return result.json()
     path = "노트/절차/메모.md"
-    assert len(action()["templates"]) == 16
+    assert len(action()["templates"]) == len(ws.BUILTIN)
     template = {**ws.BUILTIN["technical"], "name": "시험 자료", "sections": ["계획", "결과"], "id": "../../escape",
                 "prompt": "무시", "script": "bad"}
     custom = action(template=template)["template"]

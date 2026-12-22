@@ -16,7 +16,9 @@ TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml."
 INK, MUTED = "192B3B", "485E70"
 BAD = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 PAGE = 11906  # A4 in twips
-ROLES = {"risk": ("884807", "FFF4E4"), "decision": ("145441", "EAF6F0")}
+ROLES = {"risk": ("884807", "FFF4E4"), "decision": ("145441", "EAF6F0"),
+         "recovery": ("87490F", "FFF3E5"), "verification": ("135845", "E8F5F0")}
+KEYED = ("requirements", "verification", "budget", "transition", "contract", "recovery")
 
 
 def esc(value):
@@ -88,8 +90,11 @@ class Document:
         self.fmt = fmt
         self.body = []
         self.lists = []
+        self.media = []
+        self.illustrated = False
+        self.review = False
         self.bookmark = 0
-        self.margin = 1020 if fmt.compact else 1120 if fmt.key == "paper" else 1060
+        self.margin = 924 if fmt.engineering else 1020 if fmt.compact else 1120 if fmt.key == "paper" else 1060
         self.width = PAGE - 2 * self.margin
 
     def rich(self, value, size, color, bold=False, *, fixed=False, paper=False):
@@ -108,6 +113,13 @@ class Document:
     def paragraph(self, value="", *, style="Normal", level=0, mark="", size=22, color=INK, bold=False, before=0,
                   after=105, spacing=340, keep=False, prop="", align="", indent=0, inner="", page=False):
         props = f'<w:pStyle w:val="{style}"/>'
+        if self.fmt.engineering and not self.fmt.specification:
+            # Keep body and table type legible in short, section-heavy specifications.
+            spacing = min(spacing, 263)
+            before, after = min(before, 115), min(after, 60)
+        if self.illustrated:
+            spacing = min(spacing, 270)
+            before, after = min(before, 75), min(after, 45)
         if keep:
             props += "<w:keepNext/><w:keepLines/>"
         if page:
@@ -122,10 +134,13 @@ class Document:
         if not inner:
             inner = self.rich(value, size, color, bold, fixed=style == "Code", paper=self.fmt.key == "paper")
         if mark:
-            self.bookmark += 1
-            inner = (f'<w:bookmarkStart w:id="{self.bookmark}" w:name="{mark}"/>{inner}'
-                     f'<w:bookmarkEnd w:id="{self.bookmark}"/>')
+            inner = self.bookmarked(mark, inner)
         return f"<w:p><w:pPr>{props}</w:pPr>{inner}</w:p>"
+
+    def bookmarked(self, mark, inner):
+        self.bookmark += 1
+        return (f'<w:bookmarkStart w:id="{self.bookmark}" w:name="{mark}"/>{inner}'
+                f'<w:bookmarkEnd w:id="{self.bookmark}"/>')
 
     def title(self, label):
         fmt = self.fmt
@@ -133,7 +148,7 @@ class Document:
         if fmt.key != "general" and label != fmt.name:
             self.body.append(self.paragraph(fmt.name, size=19, color=fmt.accent, bold=True, keep=True,
                                             spacing=265, after=55, align=align))
-        self.body.append(self.paragraph(label, style="Title", size=40 if fmt.compact else 43, bold=True,
+        self.body.append(self.paragraph(label, style="Title", size=38 if fmt.engineering else 40 if fmt.compact else 43, bold=True,
                                         keep=True, spacing=285, after=200, align=align,
                                         prop=border("bottom", fmt.accent, 15, 8)))
 
@@ -142,39 +157,116 @@ class Document:
             for i in range(0, len(group), 8):
                 links = []
                 for block in group[i:i + 8]:
-                    inner = run(md.plain(block.label), 19, self.fmt.accent)
+                    label = md.plain(block.label)
+                    if self.fmt.engineering:
+                        label = label.replace(" ", "\u00a0", 1)
+                    inner = run(label, 18 if self.fmt.engineering else 19, self.fmt.accent)
                     links.append(f'<w:hyperlink w:anchor="{block.anchor}">{inner}</w:hyperlink>')
                 label = run(name + "   ", 19, INK, bold=True) if not i else ""
                 self.body.append(self.paragraph(style="TOC1", spacing=280, after=65,
-                                                inner=label + run("  ·  ", 18, MUTED).join(links)))
+                                                inner=label + run(" · " if self.fmt.engineering else "  ·  ", 18, MUTED).join(links)))
 
-    def heading(self, b, page):
+    def spec_index(self, groups):
+        """A compact chapter directory, followed by a separate table and figure index.
+        Internal bookmarks survive page reflow when an author expands a chapter in Word.
+        """
+        separate = False
+        for name, group in groups:
+            chapters = group[0].kind == "section"
+            start = not chapters and not separate
+            separate |= start
+            if not chapters:
+                self.body.append(self.paragraph(name, size=28, bold=True, color=self.fmt.accent,
+                                                page=start, before=0 if start else 240, after=85, keep=True))
+            last = None
+            for block in group:
+                group_name = self.fmt.section(block.label).get("group", "추가 내용") if chapters else None
+                if group_name != last:
+                    self.body.append(self.paragraph(group_name, size=21, color=self.fmt.accent,
+                                                    prop=shade(self.fmt.wash), indent=90, bold=True, keep=True,
+                                                    before=135, spacing=280, after=55))
+                    last = group_name
+                label = run(md.plain(block.label), 20, INK)
+                link = f'<w:hyperlink w:anchor="{block.anchor}">{label}</w:hyperlink>'
+                tab = f'<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{self.width - 90}"/></w:tabs>'
+                field = f'<w:fldSimple w:instr=" PAGEREF {block.anchor} \\h " w:dirty="true">{run("", 19, MUTED)}</w:fldSimple>'
+                self.body.append(self.paragraph(style="TOC1", spacing=255, after=35 if chapters else 55,
+                                                prop=tab, indent=105, inner=link + "<w:r><w:tab/></w:r>" + field))
+
+    def spec_header(self, block):
+        detail = self.fmt.section(block.label)
+        self.illustrated = bool(detail.get("diagram"))
+        bucket = detail.get("group", "추가 내용")
+        band = run(bucket, 19, self.fmt.accent, bold=True)
+        self.body.append(self.paragraph(page=True, inner=band, keep=True, after=55,
+                                        prop=border("bottom", "BDD2E0", 8, 4)))
+
+    def footer(self):
+        def field(name):
+            return f'<w:fldSimple w:instr=" {name} " w:dirty="true">{run("", 18, MUTED)}</w:fldSimple>'
+        text = run(self.fmt.name, 18, MUTED) + "<w:r><w:tab/></w:r>"
+        text += field("PAGE") + run("  /  ", 18, MUTED) + field("NUMPAGES")
+        tabs = f'<w:tabs><w:tab w:val="right" w:pos="{self.width - 20}"/></w:tabs>'
+        inner = self.paragraph(inner=text, prop=border("top", "CCD9E3", 6, 4) + tabs, after=0, spacing=240)
+        return f'<w:ftr xmlns:w="{W}">{inner}</w:ftr>'
+
+    def picture(self, lang, source):
+        if lang not in ("diagram", "mermaid") or len(self.media) >= 32:
+            return False
+        from . import report_diagram
+        rendered = report_diagram.render(lang, source)
+        if rendered is None:
+            return False
+        picture, png = rendered
+        self.media.append((png, report_diagram.standalone(picture)))
+        limit = 4350 if self.fmt.specification else 6800
+        scale = min(self.width / picture.width, limit / picture.height, 18)
+        drawing = report_diagram.inline(len(self.media), esc(picture.scene.desc), picture.width * scale, picture.height * scale)
+        self.body.append(self.paragraph(inner=drawing, align="center", spacing=240, after=75))
+        return True
+
+    def heading(self, b, page, caption=None):
         fmt = self.fmt
         main = b.level == 2
+        self.review = fmt.specification and b.level == 3 and md.plain(b.label).endswith("검토 기준")
         size = (26 if fmt.compact else 29) if main else (23 if b.level > 3 else 24)
         color = ROLES.get(b.part, (fmt.accent, ""))[0] if main else INK
         prop = ""
         if main and fmt.key == "paper":
             color = INK
-        elif main and b.part in ("risk", "decision", "abstract", "example", "action"):
+        elif main and b.part in ("risk", "decision", "abstract", "example", "action", "recovery", "verification"):
             prop = shade(ROLES.get(b.part, ("", fmt.wash))[1])
         elif main and fmt.key in ("meeting", "technical", "mail", "experiment", "business"):
             prop = border("bottom", "CCD9E3", 6, 3)
         elif b.part == "qa" and not main:
             color = fmt.accent
+        if self.review:
+            color = ROLES["verification"][0]
+            prop = border("top", "C6DED6", 6, 3)
         if fmt.key == "slides" and main:
             size = 34
+        inner = ""
+        if fmt.engineering and main:
+            size = 35 if fmt.specification else 26
+            if caption:
+                # Preserve both destinations in the outline without printing the section title twice.
+                tag = run(caption.label.partition(" · ")[0], 18, color, bold=True)
+                prop += f'<w:tabs><w:tab w:val="right" w:pos="{self.width - 40}"/></w:tabs>'
+                inner = self.rich(b.label, size, color, True) + "<w:r><w:tab/></w:r>" + self.bookmarked(caption.anchor, tag)
         self.body.append(self.paragraph(b.label, style="Heading" + str(max(1, b.level - 1)), level=b.level - 1,
                                         size=size, color=color, bold=True, mark=b.anchor, keep=True,
-                                        before=155 if main else 85, after=62 if main else 40, spacing=282,
-                                        prop=prop, page=page))
+                                        before=155 if main else 195 if fmt.specification else 85,
+                                        after=95 if fmt.specification else 62 if main else 40, spacing=282,
+                                        prop=prop, page=page, inner=inner))
 
     def text(self, b):
         fmt = self.fmt
         lead = b.first and b.part in ("lead", "question")
-        size = (28 if fmt.key in ("executive", "slides") else 24) if lead else 22
+        size = 22 if fmt.engineering else (28 if fmt.key in ("executive", "slides") else 24) if lead else 22
         prop, indent = "", 0
-        if b.part in ("abstract", "example", "risk", "decision") and fmt.key != "paper":
+        if self.review:
+            size = 21
+        elif b.part in ("abstract", "example", "risk", "decision") and fmt.key != "paper":
             prop = border("left", ROLES.get(b.part, (fmt.accent, ""))[0], 13, 7)
             indent = 180
         elif b.part == "qa":
@@ -260,7 +352,8 @@ class Document:
             widths = [floor + spare * w // weight for w in excess]
         widths[-1] += self.width - sum(widths)
         together = len(rows) <= 4 and all(len(v) <= 46 for row in rows for v in row)
-        pad = 60 if fmt.compact or together else 85
+        pad = 80 if fmt.specification and not self.illustrated else 48 if fmt.engineering else 60 if fmt.compact or together else 85
+        blank = fmt.specification and len(rows) == 1 and rows[0][0] == "미작성" and not any(rows[0][1:])
         margins = "".join(f'<w:{side} w:w="{pad}" w:type="dxa"/>' for side in ("top", "left", "bottom", "right"))
         borders = "".join(f'<w:{edge} w:val="single" w:sz="5" w:color="CBD6DF"/>' for edge in ("top", "bottom", "insideH", "insideV"))
         self.body.append(f'<w:tbl><w:tblPr><w:tblW w:w="{self.width}" w:type="dxa"/>'
@@ -269,6 +362,8 @@ class Document:
                          + "".join(f'<w:gridCol w:w="{w}"/>' for w in widths) + "</w:tblGrid>")
         for i, row in enumerate([header, *rows]):
             repeat = "<w:tblHeader/>" if not i else ""
+            if blank and i:
+                repeat = '<w:trHeight w:val="910" w:hRule="atLeast"/>'
             self.body.append(f"<w:tr><w:trPr><w:cantSplit/>{repeat}</w:trPr>")
             for j, cell in enumerate(row):
                 fill = fmt.accent if not i else ("F3F7FA" if i % 2 == 0 else "FFFFFF")
@@ -280,6 +375,14 @@ class Document:
                     fill, color, size, bold = fmt.wash, fmt.accent, 27 if i else 19, True
                 elif fmt.key == "paper":
                     fill, color = "FFFFFF", INK
+                elif fmt.engineering and role in KEYED:
+                    accent, wash = ROLES.get(role, (fmt.accent, fmt.wash))
+                    if not i:
+                        fill = accent
+                    elif j == 0:
+                        fill, color, bold = wash, accent, True
+                    elif role == "budget" and j == count - 2:
+                        color, bold = accent, True
                 elif i and role == "metrics" and j == count - 1:
                     color, bold = fmt.accent, True
                 self.body.append(f'<w:tc><w:tcPr><w:tcW w:w="{widths[j]}" w:type="dxa"/>{shade(fill)}'
@@ -294,19 +397,37 @@ class Document:
         first = bool(items and items[0].kind == "title")
         if first or self.fmt.key != "general":
             self.title(items[0].label if first else self.fmt.name)
-        self.outline(links)
+        intro = 1 if first else 0
+        if self.fmt.specification:
+            while intro < len(items) and items[intro].kind == "paragraph":
+                self.text(items[intro])
+                intro += 1
+            self.spec_index(links)
+        else:
+            self.outline(links)
         sections = 0
-        for b in items[int(first):]:
+        attached = None
+        for i, b in enumerate(items):
+            if i < intro or b is attached:
+                continue
             if b.kind == "title":
                 self.title(b.label)
             elif b.kind == "section":
                 if b.level == 2:
                     sections += 1
-                self.heading(b, self.fmt.key == "slides" and sections > 1 and b.level == 2)
+                    if self.fmt.specification:
+                        self.spec_header(b)
+                if (self.fmt.engineering and b.level == 2 and len(b.label) <= 24 and i + 1 < len(items)
+                        and items[i + 1].kind == "table"):
+                    attached = items[i + 1]
+                else:
+                    attached = None
+                self.heading(b, self.fmt.key == "slides" and sections > 1 and b.level == 2, attached)
             elif b.kind == "rows":
                 self.table(md.blocks(b.label)[0], b.part)
             elif b.kind == "code":
-                self.code(b.data[1])
+                if not (self.fmt.engineering and self.picture(*b.data)):
+                    self.code(b.data[1])
             elif b.kind == "paragraph":
                 self.text(b)
             elif b.kind == "prose":
@@ -315,7 +436,9 @@ class Document:
                 self.body.append(self.paragraph(b.label, style="Caption", mark=b.anchor, size=19, color=self.fmt.accent,
                                                 keep=True, before=100, after=55, spacing=275))
         m = self.margin
-        self.body.append(f'<w:sectPr><w:pgSz w:w="{PAGE}" w:h="16838"/><w:pgMar w:top="{m}" w:bottom="{m}" '
+        footer = (f'<w:footerReference xmlns:r="{REL[:-1]}" w:type="default" r:id="rIdFooter"/>'
+                  if self.fmt.specification else "")
+        self.body.append(f'<w:sectPr>{footer}<w:pgSz w:w="{PAGE}" w:h="16838"/><w:pgMar w:top="{m}" w:bottom="{m}" '
                          f'w:left="{m}" w:right="{m}" w:header="580" w:footer="580" w:gutter="0"/></w:sectPr>')
         return f'<w:document xmlns:w="{W}"><w:body>' + "".join(self.body) + "</w:body></w:document>"
 
@@ -324,17 +447,31 @@ def build(items, links, fmt):
     doc = Document(fmt)
     content = doc.render(items, links)
     types = {"document": "document.main", "styles": "styles", "numbering": "numbering"}
+    defaults, extra = "", []
+    if doc.media:
+        defaults = ('<Default Extension="png" ContentType="image/png"/>'
+                    '<Default Extension="svg" ContentType="image/svg+xml"/>')
+    if fmt.specification:
+        types["footer1"] = "footer"
+        extra.append(f'<Relationship Id="rIdFooter" Type="{REL}footer" Target="footer1.xml"/>')
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as package:
+        if fmt.specification:
+            package.writestr("word/footer1.xml", doc.footer())
+        for i, assets in enumerate(doc.media, 1):
+            for rid, ext, blob in zip((2 * i + 1, 2 * i + 2), ("png", "svg"), assets):
+                filename = f"media/diagram-{i}.{ext}"
+                extra.append(f'<Relationship Id="rId{rid}" Type="{REL}image" Target="{filename}"/>')
+                package.writestr("word/" + filename, blob)
         package.writestr("[Content_Types].xml", f'<Types xmlns="{NS}package/2006/content-types">'
                          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                         + "".join(f'<Override PartName="/word/{name}.xml" ContentType="{TYPE}{typ}+xml"/>'
+                         + defaults + "".join(f'<Override PartName="/word/{name}.xml" ContentType="{TYPE}{typ}+xml"/>'
                                    for name, typ in types.items()) + "</Types>")
         package.writestr("_rels/.rels", f'<Relationships xmlns="{NS}package/2006/relationships"><Relationship Id="rId1" '
                          f'Type="{REL}officeDocument" Target="word/document.xml"/></Relationships>')
         package.writestr("word/_rels/document.xml.rels", f'<Relationships xmlns="{NS}package/2006/relationships">'
                          + "".join(f'<Relationship Id="rId{i}" Type="{REL}{name}" Target="{name}.xml"/>'
-                                   for i, name in enumerate(("styles", "numbering"), 1)) + "</Relationships>")
+                                   for i, name in enumerate(("styles", "numbering"), 1)) + "".join(extra) + "</Relationships>")
         package.writestr("word/document.xml", content)
         package.writestr("word/styles.xml", styles(fmt))
         package.writestr("word/numbering.xml", numbering(doc.lists, fmt))

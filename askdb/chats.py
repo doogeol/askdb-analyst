@@ -700,6 +700,11 @@ class ChatStore:
                       "edit_revision": secrets.token_hex(12), "edited_at": _now() if edited else None,
                       "edit_history": history, "use_for_history": use if edited else True,
                       "digest": digest_text(text, bool(entry.get("evidence"))) if edited and use else original_digest}
+            if entry.get("writing_style"):
+                from .writing_styles import edited_layout
+                layout = edited_layout(entry, text, fields["edit_revision"]) if edited else None
+                if layout or entry.get("edited_writing"):
+                    fields["edited_writing"] = layout
             # Never use the normal oversize truncation on an edit: preserve evidence and the original.
             while len(_dumps({**entry, **fields}).encode("utf-8")) > MAX_LINE:
                 if not history:

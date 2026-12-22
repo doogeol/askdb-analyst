@@ -77,6 +77,13 @@
 .rs-slot{order:-1}
 .rs-chip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);margin:0 0 var(--sp-3);font:var(--f-meta);color:var(--ink2);font-variant-numeric:tabular-nums}
 /* the 목차 is a block of the report: it scrolls with it and never covers the text (not sticky, no box of its own) */
+.rs-spec-nav{position:sticky;top:0;z-index:1;display:flex;gap:var(--sp-2);align-items:center;flex:none;
+  padding:var(--sp-2);margin-bottom:var(--sp-3);background:var(--bg-raised);border-bottom:1px solid var(--line);font:var(--f-meta)}
+.rs-spec-nav span{color:var(--ink2);white-space:nowrap}
+.rs-spec-choice{flex:1;min-width:0;font:var(--f-meta);text-overflow:ellipsis}
+.rs-spec-nav~.answer :is(h2,h3,h4,h5,h6,.rs-caption){scroll-margin-top:calc(var(--ctl) + var(--sp-6))}
+.rs-spec-nav~.answer [tabindex="-1"]:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(max-height:480px){.rs-spec-nav{position:static}}
 .rs-outline{position:static;margin-bottom:var(--sp-4);padding:var(--sp-2) var(--sp-3);
   background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--r-2);font:var(--f-meta)}
 .rs-outline summary{display:flex;align-items:center;gap:var(--sp-1);cursor:pointer;color:var(--ink2);font:var(--f-cap);list-style:none}
@@ -122,7 +129,7 @@
 @media(max-width:700px){.writing-pick{max-width:5rem}.nc-composer .nc-row{flex-wrap:wrap}}
 
 /* Document selection and reading. Keep native headings, pin targets and table controls intact. */
-.writing-config{display:grid;grid-template-columns:minmax(13rem,.9fr) minmax(0,1.65fr);gap:var(--sp-5);align-items:start}
+.writing-config{display:grid;grid-template-columns:minmax(14.5rem,1fr) minmax(0,2.05fr);gap:var(--sp-5);align-items:start}
 .writing-config>*{min-width:0}
 .writing-fields,.writing-tone{display:grid;gap:var(--sp-3);grid-template-columns:minmax(0,1fr)}
 .writing-tone{border-top:1px solid var(--line);padding-top:var(--sp-3)}
@@ -130,19 +137,102 @@
 .writing-config details{grid-column:1/-1;border-top:1px solid var(--line);padding-top:var(--sp-3)}
 .writing-config summary{cursor:pointer;font:var(--f-ui);color:var(--ink2)}
 .writing-config details[open]>summary{margin-bottom:var(--sp-3)}
+@media(min-width:661px){dialog#dlg.wide.writing-dialog{width:min(960px,calc(100% - 32px))}}
+.writing-finder{grid-column:1/-1;display:grid;gap:var(--sp-1)}
+.writing-finder-label{display:flex;gap:var(--sp-2);justify-content:space-between;color:var(--ink2);font:var(--f-cap)}
+.writing-query{position:relative}
+.writing-query .input{padding-inline-end:var(--ctl);appearance:none}
+.writing-query .input::-webkit-search-cancel-button{display:none}
+.writing-query button{position:absolute;inset-inline-end:var(--sp-1);inset-block-start:50%;transform:translateY(-50%)}
+.writing-finder .writing-jump{justify-self:start;color:var(--accent-ink);font:var(--f-meta);padding-inline:var(--sp-2)}
+.writing-finder .writing-jump[aria-pressed=true]{background:var(--bg-subtle);font-weight:700}
+.writing-detail{display:block;font:var(--f-cap);margin-top:var(--sp-1)}
+.writing-steps .writing-figure-link{margin-top:var(--sp-1);padding-inline:var(--sp-2);border:1px solid var(--accent-edge);color:var(--accent-ink)}
+.writing-sample h5{font:var(--f-ui);font-weight:700;margin:var(--sp-3) 0 var(--sp-1)}
+.writing-sample figure{margin:var(--sp-3) 0}
+.writing-sample figcaption{display:flex;justify-content:space-between;align-items:center;font:var(--f-meta);color:var(--ink2)}
+.writing-drawing{overflow:auto;overscroll-behavior-inline:contain;background:var(--bg-raised);border:1px solid var(--line);border-radius:var(--r-1)}
+.writing-drawing img{display:block;width:100%;height:auto;margin-inline:auto}
+.writing-drawing.large img{width:max(58rem,155%);max-width:none}
+.writing-page-at{margin:var(--sp-3) 0 var(--sp-1);font:var(--f-cap);color:var(--accent-ink)}
+.writing-pager{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--sp-1)}
+.writing-pager select{width:100%;min-width:0;font:var(--f-ui);text-overflow:ellipsis}
+.writing-pager .btn.small{padding-inline:var(--sp-2)}
+dialog#dlg.wide.writing-answer{width:min(960px,calc(100% - 32px));max-height:92vh;max-height:92dvh}
+:root[data-mode=app] dialog#dlg.wide.writing-answer{width:100%}
+#dlg.writing-answer .dlg-body{gap:var(--sp-3)}
+#dlg.writing-answer:has(.answer-source[hidden]) .dlg-body{padding-top:0}
+.writing-answer .answer-source.input{flex:none;min-height:14rem;height:clamp(14rem,51dvh,46rem);tab-size:2}
+.writing-answer .writing-edit{flex:none}
+.writing-answer:has(.answer-source[hidden]) .writing-edit{position:sticky;top:0;z-index:2;background:var(--bg-raised);
+  border-bottom:1px solid var(--line);padding-block:var(--sp-1) var(--sp-2)}
+.writing-answer:has(.answer-source[hidden]) .writing-edit :is(.help,.btn){display:none}
+.writing-answer .answer-preview>h2{scroll-margin-top:4.5rem}
+.writing-answer .answer-preview{flex:none;max-width:100%;min-width:0}
+.writing-edit>div{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap}
+.writing-edit select.input{flex:1 1 13rem;min-width:0;max-width:100%;text-overflow:ellipsis}
+.writing-edit .help{margin-block:var(--sp-2);overflow-wrap:anywhere}
+.writing-review{margin-top:var(--sp-3);padding:var(--sp-3);background:var(--bg-subtle);border-left:3px solid var(--good)}
+.writing-review>strong{color:var(--good)}
+.writing-page .writing-scroll{margin-block:var(--sp-3)}
+.writing-none{padding:var(--sp-5);border-radius:var(--r-2);background:var(--bg-subtle);color:var(--ink2)}
+.writing-cols{display:block;color:var(--accent-ink);font:var(--f-cap);margin-top:var(--sp-1)}
+.writing-toolbar,.writing-toolbar>div{display:flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;min-width:0}
+.writing-toolbar{margin-top:var(--sp-3);justify-content:space-between;gap:var(--sp-2)}
+.writing-toolbar [role=group]{background:var(--bg-sunken);border-radius:var(--r-2);padding:2px;gap:2px}
+.writing-toolbar .btn[aria-pressed=true]{background:var(--bg-raised);color:var(--accent-ink);box-shadow:var(--e-1);font-weight:700}
+.writing-toolbar .btn.small{padding-inline:var(--sp-2)}
+.writing-files{font:var(--f-cap);color:var(--ink2)}
+.writing-files .btn{color:var(--accent-ink)}
+.writing-sample{container-type:inline-size;margin-top:var(--sp-3);padding:var(--sp-4);background:var(--bg-raised);border:1px solid var(--line);
+  border-radius:var(--r-2);font:var(--f-ui);line-height:1.65}
+.writing-sample h3{font:var(--f-h3);margin:0}
+.writing-sample h4{margin:var(--sp-4) 0 var(--sp-1);color:var(--accent-ink);font-weight:700}
+.writing-sample p,.writing-sample :is(ul,ol){margin:var(--sp-1) 0}
+.writing-sample :is(ul,ol){padding-inline-start:var(--sp-5)}
+.writing-sample pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg-subtle);padding:var(--sp-2)}
+.writing-scroll{max-width:100%;overflow:auto;overscroll-behavior-inline:contain;scrollbar-width:thin}
+.writing-scroll table{border-collapse:collapse;width:100%;font:var(--f-meta);line-height:1.55}
+.writing-scroll :is(th,td){text-align:start;border-bottom:1px solid var(--line);padding:var(--sp-2);vertical-align:top;min-width:4.5rem}
+.writing-scroll th{background:var(--bg-subtle);font-weight:var(--w-med)}
+.writing-scroll td:first-child{font-weight:var(--w-med)}
+.writing-scroll :is(th,td):last-child{min-width:6rem}
+/* On narrow screens show the field name next to each value. Keep real column headers for assistive technology. */
+@container (max-width:27rem){
+  .writing-scroll thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .writing-scroll :is(table,tbody,tr){display:block}
+  .writing-scroll tr{padding-block:var(--sp-1);border-top:1px solid var(--line)}
+  .writing-scroll td[data-field]{display:grid;grid-template-columns:minmax(4rem,32%) minmax(0,1fr);gap:var(--sp-2);
+    border:0;padding:var(--sp-1) 0}
+  .writing-scroll td[data-field]::before{content:attr(data-field);font-weight:var(--w-med);color:var(--ink2)}
+  .writing-scroll td:first-child{color:var(--accent-ink);font-weight:700}
+}
+@media(min-width:800px) and (min-height:820px){
+  .writing-fields{position:sticky;top:0}
+}
+@media(max-width:799px){
+  .writing-toolbar{flex-direction:column;align-items:flex-start}
+  .writing-sample{padding:var(--sp-3)}
+  .writing-outline .writing-steps li{grid-template-columns:1fr;gap:var(--sp-1)}
+}
+@media(max-width:420px){
+  .writing-toolbar .btn.small{padding-inline:var(--sp-1)}
+  .writing-files{gap:0}
+  .writing-files .btn{min-height:var(--ctl)}
+}
 .writing-outline{background:var(--bg-subtle);padding:var(--sp-4) var(--sp-5);border-radius:var(--r-2);
   overflow-wrap:anywhere;word-break:keep-all;border-top:3px solid var(--accent)}
 .writing-outline-head{display:flex;gap:var(--sp-2);align-items:baseline;justify-content:space-between;font:var(--f-h3)}
 .writing-outline-head span{font:var(--f-meta);color:var(--accent-ink)}
 .writing-outline .help{margin:var(--sp-1) 0 0;color:var(--ink2)}
-.writing-outline ol{padding:0;margin:0;list-style:none}
-.writing-outline li{display:grid;grid-template-columns:minmax(4rem,.34fr) minmax(0,1fr);gap:var(--sp-4);font:var(--f-meta);
+.writing-steps{padding:0;margin:0;list-style:none}
+.writing-steps li{display:grid;grid-template-columns:minmax(6.8rem,.38fr) minmax(0,1fr);gap:var(--sp-4);font:var(--f-meta);
   padding-top:var(--sp-2);margin-top:var(--sp-2);border-top:1px solid var(--line);color:var(--ink2)}
-.writing-outline li:first-child{margin-top:var(--sp-4)}
-.writing-outline li strong{color:var(--ink);font-weight:var(--w-med)}
-.writing-outline li strong:only-child{grid-column:1/-1}
-.writing-outline li:is([data-part=decision],[data-part=lead],[data-part=action]) strong{color:var(--accent-ink);font-weight:700}
-.writing-outline li[data-part=risk] strong{color:var(--warn)}
+.writing-steps li:first-child{margin-top:var(--sp-4)}
+.writing-steps li strong{color:var(--ink);font-weight:var(--w-med)}
+.writing-steps li strong:only-child{grid-column:1/-1}
+.writing-steps li:is([data-part=decision],[data-part=lead],[data-part=action]) strong{color:var(--accent-ink);font-weight:700}
+.writing-steps li[data-part=risk] strong{color:var(--warn)}
 .writing-used{gap:var(--sp-2);color:var(--ink2);font:var(--f-meta);border-bottom:1px solid var(--line);padding-bottom:var(--sp-2)}
 .writing-used strong{font-weight:var(--w-med)}
 .writing-used .help{flex-basis:100%;color:var(--warn);margin:0}
@@ -162,6 +252,11 @@
 .md[data-writing]>:is(ul,ol)[data-part=steps] li::marker{color:var(--accent);font-weight:700}
 .md[data-writing]>:is(p,ul,ol)[data-part=references]{color:var(--ink2);font:var(--f-ui)}
 .md[data-writing]>[data-part=metrics] td:last-child{font-weight:700;color:var(--accent-ink);font-variant-numeric:tabular-nums}
+.md[data-writing]>:is([data-part=contract],[data-part=budget],[data-part=transition],[data-part=requirements],
+ [data-part=verification],[data-part=recovery]) td:first-child{color:var(--accent-ink);background:var(--accent-soft);font-weight:700}
+.md[data-writing]>h2[data-part=verification],.writing-steps li[data-part=verification] strong{color:var(--good)}
+.md[data-writing]>h2[data-part=recovery],.writing-steps li[data-part=recovery] strong{color:var(--warn)}
+.md[data-writing]>[data-part=budget] td{font-variant-numeric:tabular-nums}
 .md[data-writing]>[data-part=matrix] td:first-child{font-weight:700;background:var(--bg-subtle)}
 .md[data-writing=executive]>h2[data-part=lead]+p{font:var(--f-h2);text-wrap:pretty}
 .md[data-writing=paper]>h1{text-align:center}
@@ -180,11 +275,18 @@
   .writing-tone{grid-column:1/-1;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);border:0;padding:0}
   .writing-dialog .field select{min-width:0;padding-inline-start:var(--sp-2)}
   .writing-outline{padding:var(--sp-3)}
-  .writing-outline li{gap:var(--sp-2)}
+  .writing-steps li{gap:var(--sp-2)}
   #dlg.writing-dialog :is(.dlg-body,footer){padding-inline:var(--sp-4)}
-  #dlg.writing-dialog footer{flex-wrap:wrap}
-  :root[data-mode=app] #dlg:is(.writing-dialog,.deck-export) footer{flex-direction:row;gap:var(--sp-2);padding-inline:var(--sp-4)}
-  :root[data-mode=app] #dlg:is(.writing-dialog,.deck-export) footer .btn{width:auto;min-width:0;flex:1 0 auto;padding-inline:var(--sp-2)}
+  #dlg:is(.writing-dialog,.writing-answer) footer{flex-wrap:wrap}
+  #dlg.writing-answer .dlg-body{gap:var(--sp-2);padding-bottom:var(--sp-3)}
+  #dlg.writing-answer .writing-edit .help{margin-bottom:0}
+  :root[data-mode=app] #dlg.writing-answer header{padding-top:var(--sp-2)}
+  .writing-answer .answer-source.input{height:clamp(14rem,40dvh,30rem)}
+  .writing-edit>div{gap:var(--sp-1) var(--sp-2)}
+  .writing-edit .btn.small{padding-inline:var(--sp-2)}
+  :root[data-mode=app] #dlg.writing-answer footer .btn.danger{order:1;flex-basis:100%}
+  :root[data-mode=app] #dlg:is(.writing-dialog,.deck-export,.writing-answer) footer{flex-direction:row;gap:var(--sp-2);padding-inline:var(--sp-4)}
+  :root[data-mode=app] #dlg:is(.writing-dialog,.deck-export,.writing-answer) footer .btn{width:auto;min-width:0;flex:1 0 auto;padding-inline:var(--sp-2)}
 }
 @media(max-width:400px){
   .writing-fields{grid-template-columns:minmax(0,1fr)}

@@ -131,6 +131,8 @@ def select(found, seen, limit):
             raw = " ".join(raw.split())
             text = plain(raw)
             notes.append(("• " if bullet else "") + text)
+            if b.get("subheading"):
+                continue
             # Keep emphasis and keyword runs when they fit inside a single sentence.
             pieces = list(_pieces(raw))
             intact = all(p.count("**") % 2 == 0 and p.count("{{") == p.count("}}") for p in pieces)
@@ -294,3 +296,33 @@ def emphasize(page):
         line = plain(blocks[0]["text"]).strip()
         if (action := _assignment(line)) and not _assignment(title):
             page["action"] = dict(zip(TASK_COLUMNS, action))
+
+
+def exhibit_lines(found, seen):
+    """For a specification, pair the opening claim with the diagram and the strongest check with its table.
+    Do not make a slide out of a third-level heading or cut a qualification in half to fit an exhibit.
+    """
+    visuals = [b for b in found if b["type"] not in ("para", "bullets")]
+    kinds = [b["type"] for b in visuals]
+    if kinds not in (["table"], ["diagram_source", "table"]) or any(
+            b.get("ordered") or b.get("failed") for b in found):
+        return None
+    points, notes = select(found, set(seen), 16)
+    lines = [p for p in points if 6 <= len(p.line) <= 76 and not re.match(
+        r"^(?:또한|그러나|다만|반면|이 경우|아래 표|다음 표)\s", p.line)]
+    if len(lines) < len(visuals):
+        return None
+    def priority(p):
+        return p.decision, p.score, p.caveat
+
+    first = lines[0]
+    best = max(lines[1:] or lines, key=priority)
+    if len(visuals) == 2:
+        leads = [first.line, best.line]
+    elif first != best and len(first.line) + len(best.line) < 78 and not (
+            first.line.split()[0] == best.line.split()[0] and not best.caveat):
+        leads = [first.line + " " + best.line]
+    else:
+        leads = [max(lines, key=priority).line]
+    seen.update(key(p.line) for p in lines if any(p.line in lead for lead in leads))
+    return visuals, leads, notes

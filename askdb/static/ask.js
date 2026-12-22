@@ -2050,17 +2050,26 @@ function editAnswer(cid, entry, url) {
   const submit = h("button", { class: "btn primary", type: "submit" }, "저장");
   const cancel = btn("취소", () => { if (guard()) dialog.close(); });
   const discard = btn("변경 버리기", () => dialog.close(), { kind: "danger", attrs: { hidden: true } });
+  const spec = entry.writing_style?.id === "feature_spec" || formats.hasSpec(entry.text);
+  function paintPreview() {
+    const ctx = summaryContext(entry);
+    if (spec) ctx.diagram = (source, lang) => diagramNode(app, source, false, lang);
+    fill(preview, renderText(field.value, ctx));
+  }
+  const tools = spec && formats.specEditor(app, field, preview, paintPreview, submit);
   const review = btn("미리보기", () => {
     if (preview.hidden) {
-      fill(preview, renderText(field.value, summaryContext(entry)));
+      paintPreview();
       field.hidden = true;
       preview.hidden = false;
       review.textContent = "편집";
+      if (tools) tools.inspect();
     } else {
       preview.hidden = true;
       field.hidden = false;
       review.textContent = "미리보기";
       field.focus();
+      if (tools) tools.resume();
     }
   });
   const dirty = () => field.value !== entry.text || history.checked !== (entry.use_for_history !== false);
@@ -2095,8 +2104,8 @@ function editAnswer(cid, entry, url) {
       if (submit.disabled) return;
       if (field.hidden) review.click();
       field.value = version.text;
+      field.dispatchEvent(new Event("input"));
       field.focus();
-      checkRefs();
     }, { kind: "small" })));
   const warning = h("p", { class: "help", role: "status" });
   function checkRefs() {
@@ -2109,8 +2118,8 @@ function editAnswer(cid, entry, url) {
   field.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) { e.preventDefault(); save(); }
   });
-  const dialog = openDialog({ title: "답변 수정", wide: true, guard,
-    body: [h("p", { class: "help" }, "본문만 바뀝니다. 원문과 근거는 보존됩니다. Ctrl 또는 ⌘ + Enter로 저장할 수 있습니다."),
+  const dialog = openDialog({ title: "답변 수정", wide: true, guard, cls: spec ? "writing-answer" : "",
+    body: [tools ? tools.node : h("p", { class: "help" }, "본문만 바뀝니다. 원문과 근거는 보존됩니다. Ctrl 또는 ⌘ + Enter로 저장할 수 있습니다."),
       field, preview, warning, h("label", { class: "check" }, history, "이후 질문에 수정한 답변 사용"), versions],
     footer: [review, discard, cancel, submit], onSubmit: save, onClose: () => removeEventListener("beforeunload", leaving) });
   addEventListener("beforeunload", leaving);
@@ -2119,6 +2128,10 @@ function editAnswer(cid, entry, url) {
 
 function entryNode(cid, entry, turn, before) {
   if (entry.kind === "summary") return summaryEntry(entry);
+  if (entry.edited_at && entry.edit_revision && entry.edited_writing?.revision === entry.edit_revision) {
+    entry = { ...entry, report_layout: entry.edited_writing.layout, writing_headings: null,
+      style_notice: entry.edited_writing.notice, currentWriting: true };
+  }
   const result = entry.result;
   const single = result && result.columns.length === 1 && result.rows.length === 1;
   const how = h("div", { class: "card how", hidden: true, id: `how-${entry.id}` });
@@ -2140,7 +2153,7 @@ function entryNode(cid, entry, turn, before) {
   // {{img:…}} is there for relpics.inline.
   // 언어 점검: an answer with stray runs left is drawn whole, so that every one gets its mark.
   const stray = !entry.edited_at && entry.koguard?.left > 0 && entry.koguard.left_scripts;
-  const displayed = (entry.report_layout || entry.writing_headings) && !entry.edited_at
+  const displayed = (entry.report_layout || entry.writing_headings) && (!entry.edited_at || entry.currentWriting)
     ? { ...entry, text: research.displayText(entry) } : entry;  // research.js: report labels
   const md = entry.text && (stray ? koguard.markStray(h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins))), stray)
     : String(entry.text).includes("{{") ? h("div", { class: "md" }, renderText(displayed.text, context(cid, entry, pins)))

@@ -1,6 +1,9 @@
 """Built-in document templates. Project templates use these same fields in JSON."""
 from __future__ import annotations
 
+from . import feature_chapters as feature
+from .engineering_forms import FORMS as ENGINEERING
+
 # key, label, ordered sections, sentence style, tone, density, visual emphasis, numbering, preferred export, guidance
 ROWS = [
     ("general", "일반", "", "기본", "기본", "기본", "자동", False, "md", ""),
@@ -35,6 +38,10 @@ ROWS = [
     ("custom", "사용자 정의", "요약/본문/마무리", "기본", "기본", "기본", "자동", False, "md",
      "양식 관리에서 이 틀을 복사해 절과 문체를 정할 수 있습니다."),
 ]
+ROWS.extend((key, form.name, "/".join(s.title for s in form.sections), form.syntax, form.tone, "상세", "표",
+             True, form.export, form.hint) for key, form in ENGINEERING.items())
+ROWS.append((feature.KEY, feature.NAME, "/".join(c.title for c in feature.CHAPTERS),
+             "서술형", "격식", "상세", "표와 그림", True, "docx", feature.HINT))
 BUILTIN = {key: dict(id=key, name=label, sections=sections.split("/") if sections else [], syntax=syntax, tone=tone,
                      density=density, visual=visual, numbered=numbered, export=export, hint=hint)
            for key, label, sections, syntax, tone, density, visual, numbered, export, hint in ROWS}
@@ -123,7 +130,32 @@ RECIPES = {
         ("detail", "주제별로 근거와 설명을 묶습니다."),
         ("action", "마지막에 판단이나 다음 행동을 정리합니다.")),
 }
+RECIPES.update({key: tuple((s.role, s.tip) for s in form.sections) for key, form in ENGINEERING.items()})
+COLUMNS = {key: {s.title: s.columns for s in form.sections if s.columns} for key, form in ENGINEERING.items()}
+RECIPES[feature.KEY] = tuple((c.role, c.tip) for c in feature.CHAPTERS)
+COLUMNS[feature.KEY] = {c.title: c.columns for c in feature.CHAPTERS}
+GROUPS = {
+    "상세 명세": (feature.KEY,),
+    "일반·업무": ("general", "business", "executive", "slides", "meeting", "mail"),
+    "분석·검증": ("technical", "paper", "data", "compare", "experiment"),
+    "안내·학습": ("wiki", "guide", "faq", "study"),
+}
+ALIASES = {
+    feature.KEY: feature.ALIAS,
+    "paper": "연구 논문 paper", "technical": "technical report 기술 문서", "business": "보고서",
+    "executive": "한 쪽 one pager", "slides": "파워포인트 프레젠테이션 슬라이드 powerpoint pptx",
+    "wiki": "wiki", "meeting": "회의 메모 minutes", "mail": "email", "guide": "매뉴얼 설명서 사용법",
+    "data": "분석 보고서", "experiment": "실험 시험 테스트 test", "faq": "자주 묻는 질문",
+}
 COMPACT = frozenset({"executive", "business", "meeting", "slides", "compare", "faq", "study"})
+
+
+def index(menus):
+    """Chooser-only metadata never enters stored answers, custom JSON or model prompts."""
+    groups = {key: group for group, keys in GROUPS.items() for key in keys}
+    return {key: {"group": form.group if (form := ENGINEERING.get(key)) else groups.get(key, "내 양식"),
+                  "aliases": form.aliases if form else ALIASES.get(key, ""), "example": bool(form) or key == feature.KEY}
+            for key in menus}
 
 
 def layout(model):
@@ -153,9 +185,17 @@ def parts(model):
     sections = model.get("sections")
     if not isinstance(sections, list):
         return {}
-    for index, title in enumerate(sections[:20]):
+    limit = len(feature.CHAPTERS) if key == feature.KEY else 20
+    for index, title in enumerate(sections[:limit]):
         if not isinstance(title, str) or not title.strip() or len(title) > 60:
             continue
         role, tip = known.get(title, ("lead" if not index else "detail", "지정한 주제와 관련된 내용만 씁니다."))
         out[title] = {"role": role, "tip": tip}
+        if cols := COLUMNS.get(key, {}).get(title):
+            out[title]["columns"] = cols
+        if key == feature.KEY and (chapter := feature.BY_TITLE.get(title)):
+            out[title]["topics"] = [heading for heading, _ in chapter.topics]
+            out[title]["group"] = feature.GROUPS[feature.CHAPTERS.index(chapter) // 4]
+            if chapter.diagram:
+                out[title]["diagram"] = chapter.diagram
     return out

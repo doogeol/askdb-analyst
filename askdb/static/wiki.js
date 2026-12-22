@@ -1775,6 +1775,11 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
     upload: (file) => app.api(`${app.base(edit.project)}/wiki/assets`, "POST", file),
     uploadDoc: (file) => app.api(`${app.base(edit.project)}/wiki/html`, "POST", file),
     imagePath: (name) => imagePath(edit.path, name),
+    redraw: {
+      visible: formats.hasSpec,
+      active: () => current(edit) && !edit.dead && !edit.deleting,
+      run: (text) => formats.redraw(app, edit.project, text),
+    },
     onChange: (info) => {
       if (info.reset) Object.assign(edit, { ai: false, asked: false });   // another text: the proposal is not in it
       changed(edit, info.value);

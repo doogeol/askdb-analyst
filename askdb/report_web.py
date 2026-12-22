@@ -57,6 +57,14 @@ figure,svg,img{max-width:100%;height:auto}
 [data-part=steps] ol>li{padding:.4rem 0 .55rem .45rem;border-bottom:1px solid #dae1e7}
 [data-part=steps] ol>li::marker{font-size:1.1em}
 [data-part=metrics] tbody td:last-child{font-weight:700;color:var(--accent);font-size:1.08em}
+[data-part=verification]{--accent:#135845;--wash:#e8f5f0}
+[data-part=recovery]{--accent:#87490f;--wash:#fff3e5}
+:is([data-part=requirements],[data-part=verification],[data-part=contract],[data-part=transition],[data-part=budget],
+    [data-part=recovery]) td:first-child{background:var(--wash);color:var(--accent);font-weight:700}
+[data-part=budget] td:nth-last-child(2){font-weight:700}
+[data-part=verification]>h2,[data-part=recovery]>h2{border-bottom:2px solid var(--accent);padding-bottom:.3rem}
+[data-writing=protocol] [data-part=contract] td,[data-writing=developer_application] [data-part=contract] td:first-child{
+  font-family:ui-monospace,Consolas,"Malgun Gothic",monospace}
 [data-part=matrix] td:first-child,[data-part=people] td:first-child{background:var(--wash);font-weight:700}
 [data-part=timeline] li{border-left:2px solid var(--accent);padding-left:1rem;list-style:none}
 [data-part=qa] h3{font-size:1.16rem;border-top:1px solid #cdd9e4;padding:.9rem 0 .1rem;color:var(--accent)}
@@ -103,6 +111,80 @@ figure,svg,img{max-width:100%;height:auto}
 """
 
 
+SPEC_CSS = """
+header{margin-bottom:1.15rem}
+header a,.back{font-weight:600;font-size:.86rem}
+header a{display:inline-block;margin-top:.65rem}
+nav{border-radius:.45rem;padding:1.1rem;scrollbar-width:thin}
+nav a{text-decoration:none;color:#24455b;padding:.23rem .2rem;margin:.1rem 0;line-height:1.45}
+nav a:hover,nav a:focus-visible{text-decoration:underline;background:white}
+nav h2{padding-bottom:.3rem;border-bottom:1px solid #b3cbd9}
+nav div+div{margin-top:1.2rem}
+nav strong{display:block;margin-top:1rem;font-size:.8rem;color:var(--accent)}
+main>p:first-child{color:#435665;font-size:.92rem;margin-top:0}
+main section[data-part]{margin:0 0 2.85rem;background:none;border:0;border-top:1px solid #afc5d4;padding:1.2rem 0 0}
+section .band{display:flex;align-items:baseline;gap:.75rem;justify-content:space-between}
+.band strong{font-size:.82rem;letter-spacing:.02em;color:var(--accent)}
+main section[data-part] h2{font-size:1.57rem;margin:.45rem 0 1rem}
+main section[data-part] h3{font-size:1.08rem;margin-top:1.35rem}
+section h3:last-of-type{color:var(--accent)}
+main .dg-fig svg{margin-inline:auto}
+main .scroll{border:1px solid #d7e0e7;border-radius:.3rem}
+main .scroll tr:last-child td{border-bottom:0}
+main :target{scroll-margin:4rem;outline:3px solid #a3cbe4;outline-offset:4px}
+@media screen and (max-width:57.99rem){
+ nav{max-height:min(35vh,20rem);overflow:auto}
+}
+@media screen and (max-width:40rem){
+ article{padding:.92rem}
+ main .scroll :is(table,tbody,tr){display:block}
+ main .scroll thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ main .scroll td[data-field]{display:grid;grid-template-columns:minmax(4rem,30%) minmax(0,1fr);
+   padding:.42rem .6rem;gap:.5rem;text-align:left;border:0}
+ td[data-field]::before{content:attr(data-field);font-weight:600}
+ .scroll tr+tr{border-top:1px solid #cddae5}
+ .scroll td:first-child{font-weight:700;color:var(--accent)}
+}
+@media print{
+ @page{size:A4;margin:16mm}
+ article.indexed{display:block;max-width:none}
+ header a,.back{display:none}
+ .indexed nav{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12pt;padding:0;background:none}
+ nav div+div{margin:0}nav a{font-size:8.5pt;padding:1pt 0;line-height:1.28}
+ nav strong{font-size:9pt;margin-top:5pt}
+ main>p:first-child{font-size:10pt}
+ main section[data-part]{break-before:page;margin:0;padding:4pt 0 0}
+ main section[data-part] h2{font-size:17pt;margin:6pt 0 8pt}
+ main section[data-part] h3{font-size:12pt;margin:8pt 0 3pt}
+ main section[data-part] p{margin:4pt 0 7pt;font-size:10.5pt;line-height:1.48}
+ .dg-fig{margin-bottom:6pt}
+ .dg-qa{display:none}
+ main .dg-fig.dg-wide svg,main .dg-fig svg{width:auto;max-width:100%;height:auto;max-height:72mm}
+ main .scroll{margin:4pt 0 6pt;border-radius:0}main th{color:var(--accent);background:#fff}
+ main th,main td{padding:3.2pt 4pt;line-height:1.4;font-size:9.5pt}
+ .caption{margin:.35em 0 .2em;font-size:9pt}
+}
+"""
+
+
+def directory(links, fmt):
+    out = ['<nav aria-label="문서 목차" id="contents">']
+    for name, group in links:
+        out.append(f"<div><h2>{name}</h2>")
+        last = None
+        for block in group:
+            if fmt.specification and block.kind == "section":
+                bucket = fmt.section(block.label).get("group", "추가 내용")
+                if last != bucket:
+                    out.append(f"<strong>{html.escape(bucket)}</strong>")
+                    last = bucket
+            sub = ' class="sub"' if block.level > 2 else ""
+            out.append(f'<a href="#{block.anchor}"{sub}>{html.escape(md.plain(block.label))}</a>')
+        out.append("</div>")
+    out.append("</nav>")
+    return "".join(out)
+
+
 def figure(block, number):
     lang, source = block.data
     if lang in diagram_svg.LANGS:
@@ -139,21 +221,18 @@ def build(items, links, fmt):
     out = ['<!doctype html><html lang="ko"><head><meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width,initial-scale=1">',
            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
-           f"<title>{esc(md.plain(title))}</title><style>", faithful.css(), diagram_svg.page_css(), keywords.CSS, CSS,
+           f"<title>{esc(md.plain(title))}</title><style>", faithful.css(), diagram_svg.page_css(), keywords.CSS, CSS, SPEC_CSS if fmt.specification else "",
            f":root{{--accent:#{fmt.accent};--wash:#{fmt.wash}}}</style></head><body>",
            f'<article data-writing="{fmt.key}" class="{cls.strip()}"><header>']
-    if heading and fmt.key != "general":
+    if heading and fmt.key != "general" and not (fmt.specification and title == fmt.name):
         out.append(f"<p>{esc(fmt.name)}</p>")
-    out.append(f"<h1>{marks.inline(title)}</h1></header>")
+    out.append(f"<h1>{marks.inline(title)}</h1>")
+    if fmt.specification and links:
+        out.append('<a href="#content">본문으로 이동 ↓</a>')
+    out.append("</header>")
     if links:
-        out.append('<nav aria-label="문서 목차">')
-        for name, group in links:
-            out.append(f"<h2>{name}</h2>")
-            for block in group:
-                sub = ' class="sub"' if block.level > 2 else ""
-                out.append(f'<a href="#{block.anchor}"{sub}>{esc(md.plain(block.label))}</a>')
-        out.append("</nav>")
-    out.append("<main>")
+        out.append(directory(links, fmt))
+    out.append('<main id="content">' if fmt.specification else "<main>")
     section = False
     count = 0
     for index, b in enumerate(items):
@@ -163,6 +242,9 @@ def build(items, links, fmt):
             if section:
                 out.append("</section>")
             out.append(f'<section data-part="{b.part}">')
+            if fmt.specification and links:
+                bucket = fmt.section(b.label).get("group", "추가 내용")
+                out.append(f'<div class="band"><strong>{esc(bucket)}</strong><a class="back" href="#contents">목차로 ↑</a></div>')
             section = True
         if b.kind in ("title", "section"):
             ident = f' id="{b.anchor}"' if b.anchor else ""
@@ -171,7 +253,7 @@ def build(items, links, fmt):
             out.append(f'<strong class="caption" id="{b.anchor}">{marks.inline(b.label)}</strong>')
         elif b.kind == "rows":
             cards = metrics(b, marks) if b.part == "metrics" else ""
-            out.append(cards or marks.blocks(md.blocks(b.label)))
+            out.append(cards or marks.blocks(md.blocks(b.label), field_labels=fmt.specification))
         elif b.kind == "code":
             count += 1
             out.append(figure(b, count) or f"<pre>{esc(b.data[1])}</pre>")

@@ -108,6 +108,7 @@ BODY_RULES = [
      lambda headers: MAX_ZIP if headers.get("x-askdb-unpack") == "zip" else MAX_FILE),
     ("POST", re.compile(r"/api/hub/restore"), MULTIPART, MAX_HUB_BACKUP),
     ("POST", re.compile(r"/api/projects/[^/]+/diff"), JSON, MAX_DIFF),
+    ("POST", re.compile(r"/api/projects/[^/]+/writing/figures"), JSON, MAX_DIFF),
     ("POST", re.compile(r"/api/projects/[^/]+/calendar"), JSON, 13 * 1024 * 1024),  # sticky images + tables
     ("POST", re.compile(r"/api/projects/[^/]+/chats/[^/]+/ask"), JSON, MAX_ASK),
     ("POST", re.compile(r"/api/projects/[^/]+/chats/[^/]+/entries/[^/]+/edit"), JSON, chats.MAX_LINE),
@@ -259,6 +260,7 @@ class Ask:
     wall: timing.ChatClock = field(default_factory=timing.ChatClock, init=False, repr=False)
 
     note_work: longnote.Work | None = None
+    answer_limit: int | None = None  # applies to generated diagrams and the chapter template, too
     progress: str | None = None  # its run in `progress` (예상 시간 in the status bar)
     retry: dict | None = None  # the automatic retry in progress (retry.py): {"n", "of", "why", "wait", "text"}
 
@@ -1189,6 +1191,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             # No length cap of askdb's own unless the person set one; the model's window is met in `longctx`.
             limits = settings.get("length") or longctx.load(None)
             most, turns = longctx.caps(limits)
+            ask.answer_limit = most
             model = await blocking(model_in_use, settings, choice)
             if choice.backend == "claude_api" and model:  # 연결이 알려준 값: Anthropic's Models API, once a model
                 if ctxwindow.read_state()["reported"].get(ctxwindow.key("claude_api", model)) is None:
@@ -1470,7 +1473,7 @@ def reuse_of(project: Project, ask: Ask, choice: backends.Choice, settings: dict
     notes = tuple(ask.extra.notes) if ask.extra is not None else ()
     only = tuple(ask.extra.only or ()) if ask.extra is not None else ()
     return (" ".join(ask.question.split()).casefold(), version, choice.backend, choice.model, choice.variant,
-            ask.mode, notes, only)
+            ask.mode, notes, only, getattr(ask, "answer_limit", None))
 
 
 def trust_hook(project: Project, hub: Hub, ask, found) -> dict:

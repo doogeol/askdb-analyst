@@ -69,10 +69,10 @@ def document_of(entry, fmt):
 
 
 def routes(ctx):
-    plainchat.mark(extra, styles.hook)
+    plainchat.mark(extra, styles.complete_spec, styles.hook)
     ctx.plain_hooks.append(extra)
     ctx.extra_hooks.append(extra)
-    ctx.answer_hooks.append(styles.hook)
+    ctx.answer_hooks.extend((styles.complete_spec, styles.hook))
 
     @ctx.api
     async def settings(request):
@@ -86,8 +86,11 @@ def routes(ctx):
             path = (node.get("note") or {}).get("path") or path
 
         def read():
+            if data.get("summary") is True:
+                return {"selected": styles.resolve(project, cid, path)}
             menus = styles.catalog(project)
             return {"templates": list(menus.values()), "options": styles.OPTIONS,
+                    "index": writing_templates.index(menus),
                     "plans": {key: writing_templates.parts(item) for key, item in styles.BUILTIN.items()},
                     "selected": styles.resolve(project, cid, path)}
 
@@ -101,6 +104,41 @@ def routes(ctx):
                 async with hub.edit:
                     await ctx.blocking(styles.remember, project, data["scope"], data.get("choice"), cid, path)
             return await ctx.blocking(read)
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+
+    @ctx.api
+    async def form(request):
+        _, project, _, _ = ctx.open_store(request)
+        params = request.query_params
+        key, kind, fmt = params.get("id"), params.get("kind"), params.get("format")
+        example = kind == "example"
+        if kind not in ("example", "blank") or fmt not in ("md", "docx", "preview") or (fmt == "preview" and not example):
+            raise ctx.ApiError(400, "양식과 내려받을 형식을 확인하세요.")
+
+        def build():
+            model = styles.selected(project, key)
+            if fmt == "preview":
+                return styles.form_data(model, example=True)
+            text = styles.form_text(model, example=example)
+            package = (text.encode("utf-8") if fmt == "md" else
+                       report_layout.export(text, model["numbered"], fmt, model))
+            name = "작성 예시 - " if example else "빈 양식 - "
+            return ctx.attachment(package, report_layout.MIME[fmt], name + ctx.file_stem(model["name"]) + "." + fmt)
+
+        try:
+            return await ctx.blocking(build)
+        except ValueError as exc:
+            raise ctx.ApiError(400, str(exc)) from None
+
+    @ctx.api
+    async def figures(request):
+        # A read-only transformation. No model call, stored text or background save.
+        ctx.here_only(request)
+        ctx.open_store(request)
+        data = await ctx.body(request)
+        try:
+            return await ctx.blocking(styles.feature_spec.redraw, data.get("text"))
         except ValueError as exc:
             raise ctx.ApiError(400, str(exc)) from None
 
@@ -120,4 +158,6 @@ def routes(ctx):
         return ctx.attachment(data, report_layout.MIME[fmt], "답변 - " + ctx.file_stem(title) + "." + fmt)
 
     return [Route(ctx.base + "/writing", settings, methods=["POST"]),
+            Route(ctx.base + "/writing/figures", figures, methods=["POST"]),
+            Route(ctx.base + "/writing/form", form, methods=["GET"]),
             Route(ctx.base + "/chats/{cid}/entries/{eid}/document", document, methods=["GET"])]

@@ -1245,7 +1245,7 @@ def _prose_blocks(found):
             yield block
 
 
-def _sections(text: str, known: dict, *, paged=False):
+def _sections(text: str, known: dict, *, paged=False, technical=False):
     """Read prose before budgeting it. A short standalone H1 is the cover, not a lost empty section."""
     sections: list[tuple[str, list[dict]]] = [("요약", [])]
     cover = ""
@@ -1262,7 +1262,11 @@ def _sections(text: str, known: dict, *, paged=False):
             if paged and sections[-1][1]:
                 sections.append(("요약", []))
         else:
-            sections[-1][1].extend(_convert(block, MAX_NOTES, False, known))
+            content = _convert(block, MAX_NOTES, False, known)
+            if technical and block["type"] == "heading":
+                for part in content:
+                    part["subheading"] = True
+            sections[-1][1].extend(content)
     return cover, [(t, b) for t, b in sections if b]
 
 
@@ -1290,6 +1294,30 @@ def _task_pages(title, tasks, budget, opts, code):
                 page["notes"] = "\n".join(filter(None, [lead, *lines[start:end]]))
         pages.extend(made)
         start = end
+    return pages
+
+
+def _exhibits(title, exhibit, diagram, budget, opts, code):
+    """A native table stays editable. Each illustration is introduced independently instead of repeating a title."""
+    visuals, leads, notes = exhibit
+    pages = []
+    for visual, lead in zip(visuals, leads):
+        caption = title
+        if len(visuals) == 2:
+            named = diagram in title or (diagram == "시퀀스도" and "시퀀스" in title)
+            if visual["type"] == "diagram_source" and not named:
+                caption = title + " · " + diagram
+            elif visual["type"] == "table" and named:
+                caption = title + (" · 메시지 목록" if diagram == "시퀀스도" else " · 전달 항목")
+        made = _fit(caption, [visual], budget, opts, code)
+        if made:
+            made[0]["lead"] = lead
+            for page in made:
+                if page["kind"] == "table":
+                    page["blocks"][0]["technical"] = True
+        pages.extend(made)
+    if pages and notes and opts["notes"]:
+        pages[0]["notes"] = "\n\n".join(filter(None, [_cut(notes, MAX_NOTES - 2000), pages[0].get("notes")]))
     return pages
 
 
@@ -1360,7 +1388,10 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
     date = str(entry.get("at") or "")[:10]
     budget, known, code = _Budget(), _known(entry), []
     detailed, brief = opts["density"] == "detailed", opts["density"] == "brief"
-    cover, sections = _sections(text, known, paged=paged)
+    from . import feature_chapters as feature, writing_templates as forms
+    technical = not detailed and not paged and forms.layout(style) in forms.COLUMNS
+    spec = technical and forms.layout(style) == feature.KEY
+    cover, sections = _sections(text, known, paged=paged, technical=technical)
     question = " ".join(strip_marks(str(entry.get("question") or "")).split())
     if not cover and len(question) > 48 and sections and sections[0][0] != "요약" and len(sections[0][0]) <= 48:
         cover = sections[0][0]
@@ -1374,7 +1405,10 @@ def from_entry(entry: dict, project_id: str, opts: dict | None = None, with_sql:
     front = len(slides)
     seen = set()
     for index, (title, found) in enumerate(sections):
-        if not detailed:
+        chapter = feature.BY_TITLE.get(title) if spec else None
+        if chapter and (exhibit := slide_focus.exhibit_lines(found, seen)):
+            slides += _exhibits(title, exhibit, chapter.diagram or "도식", budget, opts, code)
+        elif not detailed:
             slides += _focused(title, found, budget, opts, code, seen, intro=index == 0 and title == "요약")
         else:
             made = _fit(title, list(_prose_blocks(found)), budget, opts, code)

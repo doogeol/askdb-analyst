@@ -28,7 +28,7 @@ const MIN_ROWS = 4, MAX_ROWS = 22;  // 4–16 planned, and up to 3 added by each
 // cards' box is placed after; paint: repaint the conversation view. Returns { toggle, on, paint, start, decorate }.
 export function displayText(entry) {
   const marks = entry.report_layout?.items || [];
-  if ((!marks.length && !entry.writing_headings) || entry.edited_at) return entry.text;
+  if ((!marks.length && !entry.writing_headings) || (entry.edited_at && !entry.currentWriting)) return entry.text;
   const lines = entry.text.split(/\r\n?|\n/);
   for (const [row, label] of Object.entries(entry.writing_headings || {})) {
     if (lines[row] != null) lines[row] = "## " + label;
@@ -764,7 +764,7 @@ function decorate(cid, entry, section) {
   if (md) {
     const finish = () => {
       if (rid) citations(md, rid);
-      const marks = entry.edited_at ? [] : entry.report_layout?.items || [];
+      const marks = entry.edited_at && !entry.currentWriting ? [] : entry.report_layout?.items || [];
       const heads = [...md.querySelectorAll(":scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")];
       const captions = [...md.querySelectorAll(":scope > p")].filter((p) => /^(표|그림) \d+( · |$)/.test(p.textContent));
       let head = 0, caption = 0;
@@ -774,7 +774,10 @@ function decorate(cid, entry, section) {
         node.id = entry.id + "-" + mark.id;
         if (mark.kind !== "section") node.classList.add("rs-caption");
       }
-      if (heads.length || captions.length) answer.before(outline(heads, entry.id, captions));
+      if (heads.length || captions.length) {
+        const longForm = md.dataset.writing === "feature_spec" && heads.length > 8;
+        answer.before(longForm ? chapterMenu(heads, captions) : outline(heads, entry.id, captions));
+      }
     };
     // Very large reports arrive in blocks. Bind links once all their destination nodes exist.
     if (md.hasAttribute("aria-busy")) {
@@ -807,6 +810,35 @@ function decorate(cid, entry, section) {
 // sticky at the top of the conversation and covered what was read). Open on a roomy screen, closed on a phone or a
 // short window; once the person opens or closes one, that is remembered for the next reports.
 
+
+// The specification has more than a hundred destinations. Keep the entire index within one line.
+function chapterMenu(heads, captions) {
+  const sections = heads.filter((node) => node.tagName === "H2");
+  const figures = captions.filter((node) => node.textContent.startsWith("그림 "));
+  const tables = captions.filter((node) => node.textContent.startsWith("표 "));
+  const targets = [];
+  const pick = h("select", { "aria-label": "명세서 목차", class: "rs-spec-choice" });
+  for (const [name, nodes] of [["장", sections], ["그림", figures], ["표", tables],
+    ["세부 항목", heads.filter((node) => node.tagName !== "H2")]]) {
+    if (!nodes.length) continue;
+    const menu = h("optgroup", { label: name + " (" + nodes.length + ")" });
+    for (const node of nodes) {
+      menu.append(h("option", { value: String(targets.length) }, node.textContent));
+      targets.push(node);
+    }
+    pick.append(menu);
+  }
+  const go = () => {
+    const target = targets[+pick.value];
+    if (!target?.isConnected) return;
+    target.setAttribute("tabindex", "-1");
+    target.scrollIntoView({ block: "start" });
+    target.focus({ preventScroll: true });
+  };
+  const jump = h("button", { type: "button", class: "btn small", onclick: go }, "이동");
+  return h("nav", { class: "rs-spec-nav", "aria-label": "명세서 바로 가기" },
+    h("span", null, "목차"), pick, jump);
+}
 
 function outline(heads, key, captions = []) {
   const roomy = matchMedia("(min-width: 700px) and (min-height: 700px)").matches;

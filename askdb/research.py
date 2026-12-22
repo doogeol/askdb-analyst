@@ -41,7 +41,7 @@ from . import perf
 from . import timing
 from . import research_live as weblive
 from . import research_plan as rp
-from . import progress, document_language, waits, writing_styles
+from . import progress, document_language, waits, writing_styles, feature_spec
 from . import research_report as rr
 from . import subwork
 from .config import Project
@@ -805,6 +805,7 @@ class Engine:
     report) -> entry id | None` posts the report to the chat. `owner` marks the process that runs it. `slot()`
     is the run-queue place a worker's writing or checking call holds (the sub-questions hold `gate`)."""
 
+    spec = False  # Only a research initialized with the detailed feature template uses grouped chapters.
     autopilot = False  # 알아서 다하기: set from the stored research when it is made
     slot = None  # the sub-workers' place in the run queue, when the caller gives one
 
@@ -828,7 +829,9 @@ class Engine:
         # Old plans awaiting approval can carry a worker count above today's maximum.
         self.state["concurrency"] = max(1, min(int(self.state.get("concurrency") or 1), CONCURRENCY_MOST))
         self.language = document_language.Guard(self.state.get("question"), project=project, chat=self.state.get("chat"))
-        self.writing = writing_styles.instruction(self.state.get("writing_style"))
+        self.spec = feature_spec.selected(self.state.get("writing_style"))
+        self.writing = (feature_spec.outline_note() if self.spec else
+                        writing_styles.instruction(self.state.get("writing_style")))
         self.autopilot = self.state.get("autopilot") is True
         self.prompts: list[tuple[str, int]] = []  # (purpose, characters) of every prompt sent, for tests
         self.held = [0, 0]  # pages and requests reserved by the sub-questions that are running
@@ -965,7 +968,8 @@ class Engine:
 
     async def _text(self, purpose: str, prompt: str) -> str:
         prompt = document_language.told(prompt, self.language.rule)
-        if self.writing and purpose in ("research-outline", "research-summary", "research-section") and "Rewrite the following" not in prompt:
+        attach = purpose == "research-outline" or (not self.spec and purpose in ("research-summary", "research-section"))
+        if self.writing and attach and "Rewrite the following" not in prompt:
             note = self.writing + "\n이는 완성본의 구성입니다. 이 호출에서는 지정된 부분과 응답 형식만 지키세요."
             prompt = document_language.told(prompt, note)
         if len(prompt) > rr.window_chars():
@@ -1772,6 +1776,11 @@ class Engine:
         reply = await self.text("research-outline", rr.fill(rr.OUTLINE, findings="\n".join(lines), question=question,
                                                             least=rr.MIN_SECTIONS, most=rr.MAX_SECTIONS))
         outline = rr.parse_outline(reply, list(findings))
+        if self.spec:
+            # Six existing writing slots hold four chapters each. Unassigned groups can draw on all findings.
+            planned = {s["title"]: s["questions"] for s in outline["sections"]}
+            outline["sections"] = [{"title": group, "questions": planned.get(group, []), "focus": feature_spec.group_note(group)}
+                                   for group in feature_spec.GROUPS]
         if len(outline["sections"]) < 1:
             plan = {q["id"]: q for q in self.store.plan()["questions"]}
             outline["sections"] = [{"title": plan[qid]["text"][:80], "questions": [qid], "focus": plan[qid]["text"]}
@@ -1952,6 +1961,8 @@ class Engine:
         (store.dir / WRITE_NOW_FILE).unlink(missing_ok=True)
         shutil.rmtree(store.dir / "pages", ignore_errors=True)  # the pages its sub-questions shared: not kept
         (store.dir / "slow.json").unlink(missing_ok=True)
+        if self.spec:
+            bodies = await asyncio.to_thread(feature_spec.research_sections, bodies)
         draft = rr.assemble(outline.get("title") or "", self.state["question"], summary, rr.findings_table(key), bodies,
                             rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed]
                             + [f"(조사하지 않음) {t}" for t in skipped],
