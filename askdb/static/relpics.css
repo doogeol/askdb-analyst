@@ -49,6 +49,10 @@
 .relpic-inline{display:inline-flex;flex-direction:column;gap:var(--sp-1);max-width:100%;width:min(360px,100%);margin:var(--sp-1) 0;vertical-align:top}
 .relpic-block{display:flex;width:min(480px,100%);margin:var(--sp-3) 0}
 .relpic-inline .rp-sensitive{aspect-ratio:auto;min-height:120px}
+@media screen{
+  .relpic-inline .rp-frame{aspect-ratio:auto}
+  .relpic-inline .rp-img{height:auto}
+}
 
 /* the large view */
 dialog#dlg.rp-viewer{width:min(1040px,calc(100% - 32px));max-height:min(94vh,960px)}

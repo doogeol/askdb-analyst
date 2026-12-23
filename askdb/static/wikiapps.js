@@ -9,7 +9,7 @@
 //
 // Exports: hooks(app, {rel, mode}) -> the markdown.js ctx entries (htmlPreview, svgPreview, codeBlock wrapper);
 //          exportPdf(app, rel, fallback)  the note as a PDF from the server, or `fallback()` (print) without a browser.
-import { h, btn, icon, fill, openDialog, codeBlock, toast, busy, num } from "./ui.js";
+import { h, btn, icon, drawingOverview, fill, openDialog, codeBlock, toast, busy, num } from "./ui.js";
 import { runFrame } from "./ask.js";
 import { fitFrame, fitId, routeMessage } from "./appfit.js";
 
@@ -149,8 +149,13 @@ function svgBlock(app, code, key) {
   const { toggle, source } = codeToggle(code, "svg", key);
   const box = h("div", { class: "wk-svg-box" }, h("p", { class: "wk-app-idle" }, "그림을 그리는 중…"));
   cleanSvg(app, code).then((drawn) => {
-    if (drawn) fill(box, h("img", { class: "wk-svg-img", alt: "SVG 그림", src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(drawn)}` }));
-    else fill(box, codeBlock(code, { lang: "svg", key: `${key}-plain` }));
+    if (!drawn) {
+      fill(box, codeBlock(code, { lang: "svg", key: `${key}-plain` }));
+      return;
+    }
+    const picture = h("img", { class: "wk-svg-img", alt: "SVG 그림", src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(drawn)}` });
+    fill(box, picture);
+    drawingOverview(box, picture);
   });
   return h("figure", { class: "wk-svg" }, box, h("div", { class: "wk-fig-bar" }, toggle), source);
 }
@@ -173,7 +178,7 @@ function drawAt(box) {
   box.drawnAt = width;
   box.replaceChildren();
   try {
-    window.drawChart(box, document.getElementById("tip"), box.spec, { table: true });
+    window.drawChart(box, document.getElementById("tip"), box.spec, { table: true, documentFlow: true });
   } catch {
     box.textContent = "차트를 그릴 수 없습니다.";
   }

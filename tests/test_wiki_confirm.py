@@ -322,3 +322,88 @@ def test_journaled_ai_notes_follow_the_setting_mind_maps_and_mdx_included(projec
     view = wiki_confirm.view(wiki_confirm.run(project))
     assert view["confirmed"] == 2 and not view["skipped"]
     assert [page(project, rel).status for rel in off] == ["reviewed", "reviewed"]
+
+
+def test_poll_while_job_record_is_replaced_waits_for_the_completed_write(project, auto, monkeypatch):
+    """A Windows reader can be denied access while another thread replaces confirm.json."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    seed(project, 2)
+    job = wiki_confirm.start(project, items(project))
+    path = wiki_confirm.journal_path(project)
+    real_save = wiki_confirm._save
+    real_read = type(path).read_text
+    writing, finish, polling = Event(), Event(), Event()
+
+    def hold_save(p, record):
+        writing.set()
+        try:
+            assert finish.wait(5)
+            real_save(p, record)
+        finally:
+            writing.clear()
+
+    def read(file, *args, **kwargs):
+        if file == path and writing.is_set():
+            raise PermissionError("journal is being replaced")
+        return real_read(file, *args, **kwargs)
+
+    def poll():
+        polling.set()
+        return wiki_confirm.load(project)
+
+    monkeypatch.setattr(type(path), "read_text", read)
+    monkeypatch.setattr(wiki_confirm, "_save", hold_save)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writer = workers.submit(wiki_confirm.step, project)
+        assert writing.wait(5)
+        reader = workers.submit(poll)
+        try:
+            assert polling.wait(5)
+            # It must not return an empty job, even while the replacement is pending.
+            assert not reader.done()
+        finally:
+            finish.set()
+        saved = writer.result(timeout=5)
+        result = reader.result(timeout=5)
+    assert result == saved and result["id"] == job["id"] and result["state"] == "done"
+
+
+def test_temporary_read_denial_cannot_erase_a_confirmation_job(project, auto, monkeypatch):
+    seed(project, 2)
+    job = wiki_confirm.start(project, items(project))
+    path = wiki_confirm.journal_path(project)
+    real_read = type(path).read_text
+    attempts = []
+
+    def read(file, *args, **kwargs):
+        if file == path and not attempts:
+            attempts.append(file)
+            raise PermissionError("temporarily unavailable")
+        return real_read(file, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "read_text", read)
+    assert wiki_confirm.load(project) == job
+    assert attempts == [path]
+
+
+def test_a_locked_job_is_reported_without_overwriting_it(project, auto, monkeypatch):
+    seed(project, 1)
+    selected = items(project)
+    wiki_confirm.start(project, selected)
+    path = wiki_confirm.journal_path(project)
+    original = path.read_bytes()
+    real_read = type(path).read_text
+
+    def locked(file, *args, **kwargs):
+        if file == path:
+            raise PermissionError("busy")
+        return real_read(file, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "read_text", locked)
+    with client(project.root.parent) as c:
+        for response in (c.get(API + "/confirm"), post(c, API + "/confirm", {"items": selected})):
+            assert response.status_code == 409
+            assert "확정 작업 기록" in response.text
+    assert path.read_bytes() == original

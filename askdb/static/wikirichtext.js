@@ -3,6 +3,7 @@
 // even with repeated words, escapes and nested emphasis. Never serialize browser markup back to text.
 import { parse } from "./markdown.js";
 
+export const TEXT_COLORS = ["red", "orange", "green", "blue", "purple", "gray"];
 const unsupported = Symbol("unsupported");
 const expect = (ok) => { if (!ok) throw unsupported; };
 const punctuation = /[!-/:-@[-`{-~]/;
@@ -184,6 +185,12 @@ function build(source, cell, pad) {
       } else if (item.type === "link") link(parent, item);
       else if (item.type === "wikilink") wikiLink(parent, item);
       else if (item.type === "code") code(parent, item);
+      else if (item.type === "color") {
+        expect(TEXT_COLORS.includes(item.color));
+        marked(parent, "span", "color", () => take(":color["), (el) => inline(el, item.children, depth),
+          () => take("](" + item.color + ")"), "md-color md-color-" + item.color);
+        marks[marks.length - 1].color = item.color;
+      }
       else if (inlineMarks[item.type]) {
         const token = raw.slice(pos, pos + inlineMarks[item.type]);
         marked(parent, item.type, token, () => take(token), (el) => inline(el, item.children, depth), () => take(token));

@@ -1,10 +1,96 @@
 // The live surface for one paragraph, heading, list, quotation or table cell. Source offsets,
 // history, saving and undo all belong to the same editor used for code and split editing.
 import { h, toast } from "./ui.js";
-import { project } from "./wikirichtext.js";
+import { project, TEXT_COLORS } from "./wikirichtext.js";
+import { tokens as mdxTokens } from "./mdx.js";
+export { TEXT_COLORS };
 
 const formats = { formatBold: "**", formatItalic: "*", formatStrikeThrough: "~~" };
 const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+// Source and visual editing use the very same delimiter positions, including for nested emphasis.
+// In a source window inspect only the current line, not the whole note on every selection change.
+function sourceMarks(value, s, e, colorsOnly = false) {
+  const first = s ? value.lastIndexOf("\n", s - 1) + 1 : 0;
+  const next = value.indexOf("\n", e);
+  const line = value.slice(first, next < 0 ? value.length : next);
+  if (colorsOnly && !line.includes(":color[")) return [];
+  const parsed = project(line, { cell: true });
+  return parsed?.marks.map(({ from, start, end, to, ...rest }) =>
+    ({ from: first + from, start: first + start, end: first + end, to: first + to, ...rest }));
+}
+
+function coveringColor(marks, s, e) {
+  return marks?.find((m) => m.color && ((m.start <= s && m.end >= e) || (m.from === s && m.to === e)));
+}
+
+export function sourceActiveColor(value, s, e) {
+  return coveringColor(sourceMarks(value, s, e, true), s, e)?.color || null;
+}
+
+function colored(text, color) {
+  return color && text ? ":color[" + text + "](" + color + ")" : text;
+}
+
+export function sourceColor(value, s, e, color, marks = sourceMarks(value, s, e)) {
+  if ((color && !TEXT_COLORS.includes(color)) || !marks || value.slice(s, e).includes("\n")) return null;
+  const before = [s, e];
+  const active = coveringColor(marks, s, e);
+  for (const m of marks) {
+    if ([s, e].some((p) => (m.from < p && p < m.start) || (m.end < p && p < m.to))) return null;
+  }
+  if (s === e && !active) {
+    if (!color) return null;
+    return { at: s, del: "", ins: ":color[](" + color + ")", before, after: [s + 7, s + 7] };
+  }
+  // Grow a complete inner mark to include its delimiters before splitting the enclosing color.
+  for (const m of marks) {
+    if (s === m.start && e >= m.end) s = m.from;
+    if (e === m.end && s <= m.from) e = m.to;
+  }
+  if (active && s === e) {
+    const pos = active.from + (color ? 7 : 0) + s - active.start;
+    return { at: active.from, del: value.slice(active.from, active.to),
+      ins: colored(value.slice(active.start, active.end), color), before, after: [pos, pos] };
+  }
+  const overlap = marks.filter((m) => m.color && m.end > s && m.start < e);
+  if (!color && !overlap.length) return null;
+  // Split at crossed delimiters, never inside one. In particular, coloring one syllable
+  // of an already colored bold word must keep both sides bold without nesting colors.
+  let a = s, b = e;
+  const edges = [{ from: s, to: s }, { from: e, to: e }];
+  for (const m of marks) {
+    if (m.end <= s || m.start >= e) continue;
+    if (m.color) {
+      a = Math.min(a, m.from);
+      b = Math.max(b, m.to);
+      edges.push({ from: m.from, to: m.start, open: m.color }, { from: m.end, to: m.to, close: true });
+    } else if (m.from < s || m.to > e) {
+      edges.push({ from: m.from, to: m.start }, { from: m.end, to: m.to });
+    }
+  }
+  const colors = [];
+  let pos = a, ins = "", start, end;
+  edges.push({ from: b, to: b });
+  for (const edge of edges.sort((x, y) => x.from - y.from || x.to - y.to)) {
+    if (edge.from < pos || edge.to > b) continue;
+    if (edge.from > pos) {
+      const selected = pos >= s && pos < e;
+      const body = value.slice(pos, edge.from);
+      if (selected) {
+        start ??= a + ins.length + (color ? 7 : 0);
+        end = a + ins.length + (color ? 7 : 0) + body.length;
+      }
+      ins += colored(body, selected ? color : colors.at(-1));
+    }
+    if (edge.open) colors.push(edge.open);
+    else if (edge.close) colors.pop();
+    else ins += value.slice(edge.from, edge.to);
+    pos = edge.to;
+  }
+  if (start == null) return null;
+  return { at: a, del: value.slice(a, b), ins, before, after: [start, end] };
+}
 
 // When a selection crosses the edge of a formatted span, a replacement must not strand a delimiter.
 // Keep the untouched fragment formatted. Whole tokens disappear when their last letter is deleted.
@@ -38,7 +124,7 @@ function nextGrapheme(text, at, back) {
   return back ? at - (half >= 0xdc00 && half <= 0xdfff ? 2 : 1) : at + (half >= 0xd800 && half <= 0xdbff ? 2 : 1);
 }
 
-export function createVisual({ box, field, core, toolbar, scope, key, paste, suggest, refresh, wrap, close }) {
+export function createVisual({ box, field, core, toolbar, scope, key, paste, suggest, refresh, wrap, close, mdx = false }) {
   // Even a browser-native paste can only supply text. Rich fragments are read by the existing
   // clipboard-to-Markdown converter, never attached to the page.
   const body = h("div", { class: "wk-rich-body", contenteditable: "plaintext-only", "data-key": "wk-visual",
@@ -107,7 +193,9 @@ export function createVisual({ box, field, core, toolbar, scope, key, paste, sug
     if (ime || !core.window() || (!force && source === box.value)) return;
     const keep = focused() || document.activeElement === box;
     const [s, e] = here();
-    const next = project(box.value, { cell: cell(), caret: s });
+    const opaque = mdx && /[<{]|^(?:import|export)\b/m.test(box.value) &&
+      mdxTokens(box.value).some(([, , kind]) => kind !== "fence");
+    const next = !opaque && project(box.value, { cell: cell(), caret: s });
     if (!next || body.contentEditable !== "plaintext-only") {
       detach();
       if (keep) focus();
@@ -146,6 +234,40 @@ export function createVisual({ box, field, core, toolbar, scope, key, paste, sug
     return map.marks.find((m) => m.mark === mark && m.start <= a && m.end >= b) || null;
   }
 
+  function activeColor() {
+    return pending?.color || current("color")?.color || null;
+  }
+
+  function color(name) {
+    if (!map) return false;
+    if (name && !TEXT_COLORS.includes(name)) return true;
+    const [s, e] = here(), v = box.value;
+    const active = current("color");
+    if (s === e && (!active || s === active.end || s === active.start)) {
+      if (active && name !== active.color) select(s === active.end ? active.to : active.from);
+      pending ||= new Set();
+      pending.color = name && name !== active?.color ? name : null;
+      refresh();
+      return true;
+    }
+    const op = sourceColor(v, s, e, name, map.marks);
+    if (op) {
+      const next = project(v.slice(0, op.at) + op.ins + v.slice(op.at + op.del.length), { cell: cell() });
+      if (next && next.text === map.text) {
+        if (s !== e) {
+          const index = (pos) => { const p = map.point(pos); return map.toText(p.node, p.offset); };
+          op.after = [next.fromText(index(s)), next.fromText(index(e), "left")];
+        }
+        core.apply(op);
+        return true;
+      }
+    }
+    if (name || map.marks.some((m) => m.color && m.end > s && m.start < e)) {
+      toast("글자색을 적용할 수 없습니다. 한 줄 안에서 글자를 나누어 선택해 주세요.");
+    }
+    return true;
+  }
+
   function format(mark) {
     if (!map) return false;
     const [a, b] = here(), m = current(mark), v = box.value;
@@ -154,6 +276,7 @@ export function createVisual({ box, field, core, toolbar, scope, key, paste, sug
       if (m && a === m.start) { select(m.from); refresh(); return true; }
       // Toggling before typing must not insert empty Markdown into the saved document.
       const next = new Set(pending);
+      next.color = pending?.color;
       if (next.has(mark)) next.delete(mark); else next.add(mark);
       pending = next;
       refresh();
@@ -227,9 +350,10 @@ export function createVisual({ box, field, core, toolbar, scope, key, paste, sug
 
   function replacement(start, end, input) {
     const text = cell() ? input.replace(/[\n\r\t]+/g, " ") : input;
-    if (pending?.size && start === end && text) {
+    if ((pending?.size || pending?.color) && start === end && text) {
       const wraps = [...pending];
-      const left = wraps.join(""), right = wraps.reverse().join("");
+      const left = (pending.color ? ":color[" : "") + wraps.join("");
+      const right = wraps.reverse().join("") + (pending.color ? "](" + pending.color + ")" : "");
       const pos = start + left.length + text.length;
       return { at: start, del: "", ins: left + text + right, before: [start, end], after: [pos, pos] };
     }
@@ -387,6 +511,7 @@ export function createVisual({ box, field, core, toolbar, scope, key, paste, sug
 
   return {
     element: () => map ? body : null, text: () => map?.text, render, capture, focus, detach, pointOf, format, breakAt, pasteText,
+    color, activeColor,
     atEdge(start) {
       const [a, b] = here();
       if (a !== b) return false;

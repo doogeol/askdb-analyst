@@ -166,7 +166,10 @@ def test_the_editor_has_a_menu_for_important_words_and_a_shortcut():
     assert "KeyK: () => markKeyword(\"k\")" in edit  # Ctrl/Cmd+Shift+K: 핵심어
     assert '"keyword", "link"' in edit  # also in a table cell
     assert 'btn(item.text || "",' in edit  # the menu button shows "A" and its arrow
-    assert '!["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)' in edit  # 도구 더 보기 keeps the menu
+    # Overflow actions which open a second menu must not move focus back to the editor.
+    overflow = body_of(edit, "  function moreMenu(")
+    assert "use(item, { currentTarget: anchor })" in overflow
+    assert '!item.menu && !["image", "table"].includes(item.key)) focusField();' in overflow
     assert "keyword: markKeyword, unkeyword: clearKeywords," in edit
 
 

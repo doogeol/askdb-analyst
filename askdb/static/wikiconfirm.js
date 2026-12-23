@@ -1,4 +1,4 @@
-// 위키: AI 초안을 한꺼번에 확정한다. The sidebar box (banner, progress, undo), the dialog that chooses the drafts, and
+// 위키: AI 초안을 한꺼번에 확정한다. The sidebar box (banner, progress, results), the dialog that chooses the drafts, and
 // the 설정 card for confirming new AI pages at once. Everything the server sends is text or attributes.
 import { h, fill, btn, busy, bytes, errorCallout, num, openDialog, searchBox, skeleton, switchControl, toast, when } from "./ui.js";
 
@@ -73,17 +73,7 @@ export function createConfirm({ app, data, reload, open }) {
       toast(`초안 ${num(done.undone || 0)}개로 되돌렸습니다`);
       return;
     }
-    toast(`확정 ${num(done.confirmed || 0)}개 · 건너뜀 ${num(done.skipped_count || 0)}개`,
-      done.undoable ? { action: { label: "되돌리기", onclick: () => undo(done) } } : {});
-  }
-
-  async function undo(done) {
-    try {
-      const reply = await app.api(`${base()}/confirm/undo`, "POST", { id: done.id });
-      track(reply.job);
-    } catch (error) {
-      toast(error.message || String(error));
-    }
+    toast(`확정 ${num(done.confirmed || 0)}개 · 건너뜀 ${num(done.skipped_count || 0)}개`);
   }
 
   function showResult(done) {
@@ -108,7 +98,7 @@ export function createConfirm({ app, data, reload, open }) {
   function render() {
     sync();
     const n = drafts();
-    const key = JSON.stringify([project, job && [job.id, job.state, job.done, job.total, job.undoable, job.confirmed, job.undone], n,
+    const key = JSON.stringify([project, job && [job.id, job.state, job.done, job.total, job.mode, job.skipped_count, job.confirmed, job.undone], n,
       dismissed.get(project) === n]);
     if (key === sig) return;
     sig = key;
@@ -126,7 +116,6 @@ export function createConfirm({ app, data, reload, open }) {
             ? `초안 ${num(job.undone || 0)}개로 되돌렸습니다`
             : `확정 ${num(job.confirmed || 0)}개 · 건너뜀 ${num(job.skipped_count || 0)}개`),
           h("div", { class: "wcf-acts" },
-            job.undoable && btn(`방금 확정한 ${num(job.confirmed || 0)}개 되돌리기`, () => undo(job), { kind: "small", attrs: { "data-key": "wk-confirm-undo" } }),
             btn("결과 보기", () => showResult(job), { kind: "quiet small", attrs: { "data-key": "wk-confirm-result" } }))));
       }
       if (n > 0 && dismissed.get(project) !== n) {
@@ -148,7 +137,7 @@ export function createConfirm({ app, data, reload, open }) {
     try {
       const reply = await app.api(`${base()}/confirm`);
       if (at !== app.state.turn) return;
-      // a finished job is shown (with its 되돌리기) only for a day: after that it is no longer "방금"
+      // Keep the latest completed result available for one day.
       const fresh = reply.job && (reply.job.state === "running" || Date.now() - Date.parse(reply.job.finished || "") < 86_400_000);
       if (fresh && !job) track(reply.job);
     } catch { /* the box simply shows nothing */ }

@@ -3,7 +3,7 @@
 // a transparent layer reads the figure: hover shows a cursor and a readout line, a click pins A and then B (Δt, ΔV),
 // the keyboard does the same (←/→, Shift, Home/End, Enter/Space, Escape). All positions are CSS custom properties
 // set through the CSSOM; the words are textContent. The `readout` JSON of the reply says where lanes and rows are.
-import { h, btn, codeBlock } from "./ui.js";
+import { h, btn, codeBlock, drawingOverview } from "./ui.js";
 
 const drawn = new Map();   // theme + source -> the reply, or {error}
 const KEEP = 60;
@@ -269,6 +269,7 @@ function show(figure, source, reply) {
   const notes = reply.notes && reply.notes.length
     ? h("ul", { class: "wv-notes help" }, reply.notes.map((note) => h("li", null, String(note)))) : null;
   figure.replaceChildren(...[view, ro && read, notes, tools, code].filter(Boolean));
+  drawingOverview(view, picture);
   const more = () => view.classList.toggle("wv-more", view.scrollLeft + view.clientWidth < view.scrollWidth - 1);
   view.addEventListener("scroll", more, { passive: true });
   if (typeof ResizeObserver === "function") new ResizeObserver(more).observe(view);

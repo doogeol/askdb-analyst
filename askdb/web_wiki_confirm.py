@@ -52,7 +52,7 @@ def routes(ctx) -> list:
     base = ctx.base + "/wiki/confirm"
 
     async def current(project, hub) -> dict | None:
-        job = await ctx.blocking(wiki_confirm.load, project)
+        job = await ctx.blocking(refused, wiki_confirm.load, project)
         ensure(ctx, project, hub, job)
         return job
 

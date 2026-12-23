@@ -5,6 +5,7 @@
 // is opened by itself: an address opens from a click, a video plays from its own controls.
 import { h, icon, btn, callout, copyText, num } from "./ui.js";
 import { app } from "./app.js";
+import { imageSizeButton } from "./pictures.js";
 import * as diffView from "./diff.js";
 import * as files from "./files.js";
 import * as gitview from "./gitview.js";
@@ -93,9 +94,12 @@ function zoom(item, opener) {
   const dialog = h("dialog", { class: "show-zoom", "aria-label": item.path });
   const close = btn("닫기", () => dialog.close(), { kind: "quiet small", glyph: "x", attrs: { "data-key": "show-zoom-close" } });
   const img = h("img", { class: "show-zoom-img", src: route(item), alt: item.path, decoding: "async" });
-  const body = h("div", { class: "show-zoom-body" }, img);
+  const body = h("div", { class: "show-zoom-body", tabindex: "0", role: "region", "aria-label": item.path,
+    "data-keyscroll": "" }, img);
   img.addEventListener("error", () => body.replaceChildren(h("p", { class: "error show-fail", role: "alert" }, IMAGE_FAILED)));
-  dialog.append(h("div", { class: "show-zoom-head" }, h("span", { class: "mono show-name" }, caption(item)), close), body);
+  dialog.append(h("div", { class: "show-zoom-head" },
+    h("span", { class: "mono show-name", title: caption(item) }, caption(item)),
+    imageSizeButton(img, "show-zoom-size"), close), body);
   dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
   dialog.addEventListener("close", () => {
     dialog.remove();
