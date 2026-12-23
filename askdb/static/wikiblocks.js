@@ -16,9 +16,11 @@ const lineOf = (node) => Number(node.getAttribute("data-line"));
 const endOf = (node) => Number(node.getAttribute("data-end"));
 const count = (v) => linesBefore(v, v.length);
 const isTable = (node) => node.classList.contains("tablecard");
+const opaque = (node) => node.classList.contains("wk-mdx-opaque");
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
 
 function labelOf(node) {
+  if (opaque(node)) return "MDX 코드 편집";
   if (/^H[1-6]$/.test(node.tagName)) return "제목 편집";
   if (node.tagName === "UL" || node.tagName === "OL") return "목록 편집";
   if (node.tagName === "BLOCKQUOTE") return "인용 편집";
@@ -246,8 +248,9 @@ export function createBlocks({ ed, render, onTask }) {
     const at = typeof caret === "function" ? caret(source) : caret === "start" ? 0 : typeof caret === "number" ? caret : source.length;
     roving = line;
     picked = true;
-    mine = { kind: "block", line, lines: count(v) };
-    ed.open({ from, to }, { anchor: node, scope: "block", mono: node.classList.contains("codebox"), label: labelOf(node), caret: at });
+    mine = { kind: "block", line, lines: count(v), opaque: opaque(node) };
+    ed.open({ from, to }, { anchor: node, scope: "block", mono: mine.opaque || node.classList.contains("codebox"),
+      label: labelOf(node), caret: at });
   }
 
   function openCell(node, row, col, caret) {
@@ -602,7 +605,7 @@ export function createBlocks({ ed, render, onTask }) {
 
   function turn(line, kind) {
     onBlock(line, (node, i, v) => {
-      if (isTable(node) || node.tagName === "HR") return;
+      if (isTable(node) || opaque(node) || node.tagName === "HR") return;
       const [from, to] = rangesOf(v)[i], text = turnInto(v.slice(from, to), kind);
       if (text !== v.slice(from, to)) replace(from, v.slice(from, to), text);
       draw();
@@ -637,6 +640,7 @@ export function createBlocks({ ed, render, onTask }) {
     const stop = () => { e.preventDefault(); e.stopPropagation(); };
     if (e.key === "Escape") { stop(); leaveWindow(); return true; }
     if (mod && !e.altKey && !e.shiftKey && e.key === "Enter") { stop(); under(); return true; }
+    if (mine.opaque) return false;  // Enter edits the component source, never breaks it into two blocks
     if (e.altKey && e.shiftKey && !mod) return moveKey(e, stop);
     if (mod || e.altKey) return false;
     if (mine.kind === "cell") return cellKey(e, stop);
@@ -768,6 +772,7 @@ export function createBlocks({ ed, render, onTask }) {
     if (field.contains(e.target) || field.contains(target)) return;   // the open editor's own
     if (!link && target.closest("button, input, select, textarea, label, .sc-view")) return;   // a box, a button
     const node = topBlock(target);
+    if (node && opaque(node)) { open(lineOf(node), { caret: "start" }); return; }
     const sel = getSelection();
     if (sel && !sel.isCollapsed && String(sel)) {
       // Dragging across words on a previously inactive paragraph should immediately enable the
@@ -836,6 +841,10 @@ export function createBlocks({ ed, render, onTask }) {
     if (mine && field.contains(target)) return { kind: mine.kind === "cell" ? "cell" : "text" };
     const node = topBlock(target);
     if (!node) return { kind: "page" };
+    if (opaque(node)) {
+      open(lineOf(node), { caret: "start" });
+      return { kind: "text", missed: !!words };
+    }
     const cell = isTable(node) ? target.closest("th, td") : null;
     if (isTable(node) && !cell) return { kind: "table", line: lineOf(node) };
     const { caret, points } = probe({ detail: 1, clientX: event.clientX, clientY: event.clientY }, cell || node, target);

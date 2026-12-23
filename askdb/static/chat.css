@@ -455,6 +455,8 @@
 .pic-no{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
 .pic-why{margin:0;font:var(--f-meta);color:var(--ink);font-weight:700}
 .pic-full{display:block;max-width:100%;max-height:70vh;margin:0 auto}
+.pic-viewer .pic-full{min-height:0;margin:auto;object-fit:contain}
+.pic-viewer .pic-full.actual-size{flex:none;max-width:none;max-height:none}
 :root[data-mode=app] :is(.pic-open,.pic-wait){width:112px;height:88px}
 .q-pics{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);margin-top:var(--sp-3)}
 .q-table{margin-top:var(--sp-3);max-height:320px;overflow:auto}
@@ -705,8 +707,10 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .vis-fail .help{margin:0}
 .vis-fail-lines{margin:0;padding-left:20px}
 .vis-fail [hidden]{display:none}
-/* a long drawing (a sequence of many messages) scrolls in its own box instead of growing the page without end */
-.answer .wk-diagram-view{max-height:min(80vh,1600px)}
+/* Only static SVG previews have a known aspect ratio. Leave running HTML frames alone. */
+:root[data-mode] .preview-frame.preview-vector:not(.fit){position:relative;width:100%;max-width:var(--picture-width,100%);
+  aspect-ratio:var(--picture-aspect);height:auto;min-height:0;margin-inline:auto;padding:0;resize:none}
+.preview-frame.preview-vector>iframe{position:absolute;inset:0;border:0}
 /* 대시보드에 고정 (dashobj.js): a quiet pin on each object of an answer. It shows on hover and on keyboard focus, always on touch and narrow screens. */
 .pinnable{position:relative}
 .obj-pin-box{display:inline-flex;align-items:center;gap:var(--sp-1);flex:none}
@@ -715,6 +719,7 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
 .pinnable:is(:hover,:focus-within) .obj-pin-box .obj-pin,.obj-pin-box .obj-pin:focus-visible,.obj-pin-box.foot .obj-pin{opacity:1}
 @media (hover:none),(max-width:759px){.obj-pin-box .obj-pin{opacity:1}}
 .obj-pin-box.float{position:absolute;top:var(--sp-1);right:var(--sp-1);z-index:2}
+.tablecard>.obj-pin-box.float{right:20px}
 .obj-pin-box.float .btn{background:var(--bg);border-color:var(--line)}
 .obj-chip{color:var(--accent-ink)}
 .obj-pick{width:18px;height:18px;margin:0 var(--sp-1);flex:none}

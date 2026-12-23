@@ -280,6 +280,10 @@ details[open]>summary>.icon.chev{rotate:0deg}
 .code.wrap:not(.pre){white-space:pre-wrap;overflow-wrap:anywhere}
 .codebox>.copy-error{padding:0 var(--sp-4) var(--sp-2)}
 pre.code:not(.codebox .code){background:var(--bg-code);border:1px solid var(--line);border-radius:var(--r-3)}
+/* Shared, contrast-aware text palette for notes and the format menu. */
+.md-color-red{color:var(--t-v)}.md-color-orange{color:var(--t-n)}.md-color-green{color:var(--t-s)}
+.md-color-blue{color:var(--t-t)}.md-color-purple{color:var(--t-k)}.md-color-gray{color:var(--t-c)}
+.md-color :is(strong,em,del){color:inherit}
 .t-k{color:var(--t-k)}.t-s{color:var(--t-s)}.t-c{color:var(--t-c)}.t-n{color:var(--t-n)}
 .t-f{color:var(--t-f)}.t-t{color:var(--t-t)}.t-a{color:var(--t-a)}.t-v{color:var(--t-v)}
 :root[data-syntax=off] :is(.t-k,.t-s,.t-c,.t-n,.t-f,.t-t,.t-a,.t-v){color:inherit}
@@ -550,3 +554,45 @@ html body{--line-btn:var(--line-strong)}
 
 /* 설정 › 화면 › 오픈 소스 라이선스: licence texts as they are */
 .notice-text { white-space: pre-wrap; font-size: 12px; max-height: 50vh; overflow: auto; margin: 0; }
+
+/* One display frame, outside the note's editable DOM. Only a deliberate resize limits the height. */
+@media screen{
+  :root .os-width{width:var(--os-width)!important;max-width:100%!important;min-width:0;flex-shrink:0;box-sizing:border-box}
+  :root .os-height{height:var(--os-height)!important;min-height:0!important;max-height:none!important;flex-shrink:0;box-sizing:border-box}
+  :root :is(.tablewrap,.ch-tablewrap,.mm-stage,.wk-diagram-view,.wk-svg-box).os-height{overflow:auto!important}
+  :root .tablecard.os-card{width:calc(var(--os-card) + 2px);max-width:100%;min-width:0!important}
+  :root .tablewrap.os-width{overflow-x:auto!important}
+  :root :is(.wk-svg-box,.wk-diagram-view).os-height>img{width:100%;height:100%;object-fit:contain}
+  :root img.os-height{object-fit:contain}
+  :root .preview-frame.preview-vector.os-height:not(.fit){height:var(--os-height)!important}
+  .os-outline{position:fixed;pointer-events:none;left:var(--os-x);top:var(--os-y);width:var(--os-w);height:var(--os-h);z-index:var(--z-sticky);
+    outline:1px solid var(--accent-edge);border-radius:var(--r-1);clip-path:inset(var(--os-above) -24px var(--os-below) -24px)}
+  .os-outline .os-handle{position:absolute;pointer-events:auto;touch-action:none;margin:0;padding:0;min-height:0;min-width:0;
+    appearance:none;display:grid;place-items:center;border:0;background:transparent;color:var(--accent);border-radius:4px}
+  .os-handle[data-axis=e]{right:-7px;top:8px;bottom:8px;width:14px;cursor:ew-resize}
+  .os-handle[data-axis=s]{bottom:-7px;left:8px;right:8px;height:14px;cursor:ns-resize}
+  .os-handle[data-axis=se]{bottom:-9px;right:-9px;width:20px;height:20px;cursor:nwse-resize}
+  /* Leave the last row/column grip accessible all the way up to the outer pixel. */
+  .os-table .os-handle[data-axis=e]{right:-13px}
+  .os-table .os-handle[data-axis=s]{bottom:-13px}
+  .os-handle:after{content:"";display:block;border:1px solid var(--bg);background:currentColor;box-shadow:0 0 0 1px currentColor;border-radius:4px}
+  .os-handle[data-axis=e]:after{position:absolute;top:calc(var(--os-middle) - 20px);width:5px;height:24px}
+  .os-handle[data-axis=s]:after{height:5px;width:24px}
+  .os-handle[data-axis=se]:after{height:9px;width:9px}
+  .os-handle:hover:after,.os-handle:focus-visible:after{box-shadow:0 0 0 2px currentColor}
+  .os-outline .os-reset,.os-size{position:absolute;right:10px;top:var(--os-tools);box-shadow:var(--e-1);font:var(--f-cap);padding:4px 8px;
+    background:var(--bg-raised);color:var(--ink);border:1px solid var(--line);border-radius:var(--r-2);white-space:nowrap}
+  .os-outline .os-reset{pointer-events:auto;min-height:28px}
+  .os-short .os-reset{display:none}
+  .os-reset:before{content:"";position:absolute;inset:0 0 -6px}
+  @media(hover:hover){.os-inside:not(:hover):not(:focus-within) .os-reset{visibility:hidden}}
+  .os-sizing,.os-sizing *{user-select:none!important;-webkit-user-select:none!important}
+  @media(pointer:coarse){
+    .os-handle[data-axis=se]{width:30px;height:30px;bottom:-10px;right:-10px}
+    .os-handle[data-axis=e]{width:24px;right:-10px}
+    .os-handle[data-axis=s]{height:24px;bottom:-10px}
+    .os-table .os-handle[data-axis=e]{right:-23px}
+    .os-table .os-handle[data-axis=s]{bottom:-23px}
+  }
+}
+@media print{.os-outline{display:none!important}}

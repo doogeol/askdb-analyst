@@ -58,7 +58,7 @@
 
 /* view heading (4.9): --head high, no rule on document views, a hairline on tool views */
 .viewhead{flex:none;display:flex;align-items:center;gap:var(--sp-2);height:var(--head);padding:0 var(--page-x);min-width:0}
-:root:is([data-view=files],[data-view=diff],[data-view=sql],[data-view=sources],[data-view=review],[data-view=evals]) .viewhead{border-bottom:1px solid var(--line)}
+:root:is([data-view=files],[data-view=diff],[data-view=sql],[data-view=sources],[data-view=evals]) .viewhead{border-bottom:1px solid var(--line)}
 .viewhead h1{min-width:0;flex:0 1 auto;font:var(--f-title);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:var(--r-1)}
 .viewhead h1.editable{min-width:64px;cursor:text;padding:0 var(--sp-1);margin:0 calc(-1 * var(--sp-1));transition:background-color var(--t-1) var(--ease)}
 .viewhead h1.editable:hover{background:var(--bg-sunken)}
@@ -85,7 +85,7 @@
    It reserves the same scroll-bar gutter as the view, so the edges meet. */
 #banner{display:flex;flex-direction:column;gap:var(--sp-2);flex:none;padding:var(--sp-3) var(--page-x) 0;overflow-y:auto;scrollbar-gutter:stable}
 #banner>*{width:100%;max-width:960px}
-:root:is([data-view=review],[data-view=evals],[data-view=settings],[data-view=sources]) #banner>*{align-self:center}
+:root:is([data-view=evals],[data-view=settings],[data-view=sources]) #banner>*{align-self:center}
 :root[data-view=settings] #banner>*{max-width:720px}
 :root[data-mode=desktop]:is([data-view=sql],[data-view=files],[data-view=wiki]) #banner{padding-inline:var(--pane-x,var(--sp-4))}
 :root[data-view=ask] #banner{--gutter:var(--sp-7);padding-inline:0}

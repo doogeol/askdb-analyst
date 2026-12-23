@@ -2,7 +2,7 @@
 // share files and reports carry), it is shown as a picture, which runs no script and loads nothing. The code block
 // stays until the drawing comes, and after a refusal. A ```diagram fence (boxdiagram.js) is drawn here in the page
 // instead, in the same look: boxes of text that can be focused and read, arrows at right angles in an SVG layer.
-import { h, btn, codeBlock } from "./ui.js";
+import { h, btn, codeBlock, drawingOverview } from "./ui.js";
 import { parseSpec, layersOf, directionOf, isMermaid, SpecError } from "./boxdiagram.js";
 import { check, spreadPorts, portsFit, assignTracks, placeTag, needsFlip, summarize, say } from "./layoutqa.js";
 import { qaNote, scrollOn, scrollOff } from "./tableqa.js";
@@ -70,6 +70,7 @@ function show(figure, source, reply) {
     alt: `다이어그램: ${name.slice(0, 80)}`, class: natural ? "lq-natural" : null });
   const view = h("div", { class: "wk-diagram-view" }, picture);
   figure.replaceChildren(view, ...codeToggle(source, "mermaid"));
+  drawingOverview(view, picture);
   figure.qa = qa;
   if (natural) {   // readable text at its own size and a hint to scroll, instead of a thumbnail
     requestAnimationFrame(() => { if (view.isConnected && view.scrollWidth > view.clientWidth + 1) scrollOn(view); });
@@ -500,6 +501,7 @@ function boxView(figure, source) {
   figure.setAttribute("aria-label", `다이어그램: ${name}`);
   const view = h("div", { class: "wk-diagram-view bx-view" }, stage);
   figure.replaceChildren(spec.title && h("figcaption", { class: "bx-title" }, spec.title), view, ...codeToggle(source, "diagram"));
+  drawingOverview(view, stage);
   let queued = false, settling = 0;
   // one wiring pass; true when it changed the layout (room for detours, a wider box) and must be measured again
   const run = () => {

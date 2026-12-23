@@ -628,13 +628,14 @@ function restingCard() {
       `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
     stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
     btn("동기화 상세보기", () => syncDetails(), { attrs: { "data-key": "sync-detail" } }),
-    status?.ai.ready && (stats.tables || stats.docs) && !stats.mailbox_failures && !stats.failed_sources ? btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } })
-      : btn("기준 확인하기", () => app.go("review"), { attrs: { "data-key": "go-review" } }));
+    status?.ai.ready && (stats.tables || stats.docs) && !stats.mailbox_failures && !stats.failed_sources && btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } }));
   if (!failed && !cancelled && !stats) return null;
   return [failed || cancelled, stats && h("div", { class: "card sync pad" },
     stats.selected_sources && h("p", { class: "small", "data-key": "sync-selected-result" },
       `동기화한 자료 ${stats.selected_sources.join(", ")}`),
     stats.unchanged && h("p", { class: "small muted" }, stats.note),
+    stats.tables > 0 && !partial && !stats.unchanged && h("p", { class: "help" },
+      "표의 연결 관계와 계산식을 자동으로 확인했습니다.", stats.broken_metrics > 0 && " 사용할 수 없는 계산식은 답변에서 제외합니다."),
     stats.outlook_notes?.map((note) => h("p", { class: "help" }, note)),
     !sync.source_errors && stats.mailbox_failures && callout("warn", Object.entries(stats.mailbox_failures)
       .map(([name, reason]) => h("p", null, h("strong", null, name), " · ", reason))),

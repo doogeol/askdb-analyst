@@ -40,6 +40,16 @@ def test_visual_text_and_boundaries(tmp_path):
         assert page.evaluate("m.node.querySelector('mark').textContent") == "형광"
         assert page.evaluate("[m.fromText(3, 'left'),m.fromText(3),m.fromText(5, 'left'),m.fromText(5)]") == [6, 8, 10, 12]
         assert page.evaluate("m.select(8, 10); String(getSelection())") == "굵게"
+        assert page.evaluate("renderBlock('일반 :color[**한글** *표시*](purple) 🌊')") == "일반 한글 표시 🌊"
+        assert page.evaluate("m.node.querySelector('.md-color-purple strong').textContent") == "한글"
+        assert page.evaluate("m.node.querySelector('.md-color-purple em').textContent") == "표시"
+        assert page.evaluate("m.marks.at(-1)") == {
+            "mark": "color", "color": "purple", "from": 3, "start": 10, "end": 21, "to": 30,
+        }
+        assert page.evaluate("renderBlock(':color[둘](orange)', {cell:true})") == "둘"
+        assert page.evaluate("m.select(m.fromText(0),m.fromText(1,'left')); String(getSelection())") == "둘"
+        assert page.evaluate("renderBlock(':color[셋](unknown)')") == ":color[셋](unknown)"
+        assert page.evaluate("m.node.querySelector('.md-color') === null")
         assert page.evaluate("renderBlock('**문단 *강조* 단어**\\n둘 🌊')") == "문단 강조 단어\n둘 🌊"
         assert page.evaluate("m.node.querySelector('strong em').textContent") == "강조"
         assert page.evaluate("renderBlock('[[문서#소제목|읽기]] [그림](https://example.invalid/a(b))')") == "읽기 그림"

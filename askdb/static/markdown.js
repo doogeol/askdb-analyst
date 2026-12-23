@@ -23,7 +23,7 @@
 //       index: 0, 1, ... for top-level `html` fences in document order (the server's md.fences);
 //       null for every other fence.
 //   Inline: {type:"text", text} {type:"code", text} {type:"strong"|"em"|"del", children}
-//           {type:"link", href, children} {type:"image", alt} {type:"br"}
+//           {type:"color", color, children} {type:"link", href, children} {type:"image", alt} {type:"br"}
 //           {type:"kw", kind, text}   a model mark `{{k:…}}` (keywords.js markAt: kinds k n w d t, at most 12 a block,
 //                                     60 characters, never in a code span; a broken one loses its markers)
 //   options.partial === true: the text is still arriving; an unfinished marker at its end is held back.
@@ -292,6 +292,21 @@ function parseInline(src) {
     const alive = bracket.image || brackets.length >= deadBelow;
     deadBelow = Math.min(deadBelow, brackets.length);
     if (!alive || src[i + 1] !== "(") return 0;
+    // Palette names are literal tokens, never CSS values or link destinations. Reuse the
+    // bracket stack so nested emphasis, escapes and the parser's depth limit still apply.
+    const prefix = out[bracket.at - 1];
+    if (!bracket.image && prefix?.type === "text" && prefix.text.endsWith(":color") &&
+        within < MAX_NEST && out.length > bracket.at + 1) {
+      const match = /^\((red|orange|green|blue|purple|gray)\)/.exec(src.slice(i + 1, i + 10));
+      if (match) {
+        const children = out.splice(bracket.at + 1);
+        out.pop();
+        prefix.text = prefix.text.slice(0, -6);
+        out.push({ type: "color", color: match[1], children });
+        deepen(within + 1);
+        return i + 1 + match[0].length;
+      }
+    }
     const found = destination(src, i + 1);
     if (!found || (!bracket.image && !SAFE_URL.test(found.url))) return 0;
     const content = out.splice(bracket.at + 1);
@@ -852,6 +867,8 @@ function inlineNodes(nodes, ctx, zone = "plain", plan = null) {
       case "tag": return ctx.tag?.(node) || `#${node.name}`;
       case "code": return ctx.fileRef?.(node.text) || h("code", { class: "md-code" }, node.text);
       case "image": return ctx.image?.(node) || h("span", { class: "md-img" }, `[이미지: ${node.alt}]`);
+      case "color": return h("span", { class: "md-color md-color-" + node.color },
+        inlineNodes(node.children, ctx, zone, plan));
       case "link": {
         const open = (event) => {
           event.preventDefault();

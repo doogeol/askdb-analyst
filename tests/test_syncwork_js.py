@@ -99,10 +99,11 @@ out([M.appliesToast({ applies: "next_sync" }, 0, 1000), M.appliesToast({ applies
     assert out == [True, False, True, False, False]
 
 
-def test_the_review_page_no_longer_locks_during_a_sync():
-    text = read("review.js")
-    assert "동기화 중에는 바꿀 수 없습니다." not in text
-    assert 'busy === "sync"' not in text
+def test_sync_does_not_ask_for_manual_definition_review():
+    text = read("sources.js")
+    assert 'go("review")' not in text and "기준 확인하기" not in text
+    assert "표의 연결 관계와 계산식을 자동으로 확인" in text
+    assert "동기화 상세보기" in text
 
 
 def test_remove_is_not_disabled_while_syncing():
