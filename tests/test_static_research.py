@@ -100,7 +100,9 @@ def test_ask_js_hooks_are_few_and_marked():
     assert ask.count("// research.js:") == 6
     submit = ask[ask.index("async function submit(given, once = null) {"):]
     first = "\n".join(submit.split("\n")[1:4])  # the answer stays at its last line as the card is followed (scrollbottom)
-    assert first.strip().startswith("if (given === undefined && deep.on() && !plainNow())")
+    assert "const researchOn = () => deep.on() && !plainNow();" in ask
+    assert 'if (researchOn()) return "research";' in ask
+    assert first.strip().startswith("if (given === undefined && researchOn())")
     assert "return deep.start(once);" in first
     assert "deep = research.create(app, { input, after: pendingBox," in ask and "scopeButton.after(deep.toggle);" in ask
     assert "return deep.decorate(cid, entry, h(\"section\", { class: \"entry\"," in ask

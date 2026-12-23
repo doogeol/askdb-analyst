@@ -14,7 +14,7 @@ import contextlib
 
 from starlette.routing import Route
 
-from . import agent, aijobs, apps, autopilot, backends, chats, connections, keepsession, progress, runq, waits, web_cats, wiki, wiki_ai
+from . import agent, aijobs, apps, autopilot, backends, chats, connections, keepsession, progress, read_snapshot, runq, waits, web_cats, wiki, wiki_ai
 
 STOPPED = aijobs.STOPPED
 
@@ -84,6 +84,18 @@ def routes(ctx) -> list:
         return slot
 
     def work_of(project, hub, choice, given: dict, store=None, folder: str = ""):
+        async def evidence_reader(query, own, only):
+            # A note without a data selection can be drafted immediately, even on the first import.
+            if only is not None and hub.sync.get("running") and not project.warehouse.is_file():
+                while hub.sync.get("running") and not project.warehouse.is_file():
+                    await asyncio.sleep(0.1)
+                if not project.warehouse.is_file():
+                    raise wiki.WikiError("첫 동기화에서 선택한 자료를 읽지 못했습니다. 동기화 결과를 확인하세요.")
+            if not project.warehouse.is_file():
+                return []
+            async with read_snapshot.use(project, hub) as pinned:
+                return await ctx.blocking(wiki_ai.search, pinned, query, own, only)
+
         async def work(say):
             state = say.state
             try:
@@ -109,7 +121,7 @@ def routes(ctx) -> list:
                     sent = {**given, "ask": told} if state.get("autopilot") and len(told) <= wiki_ai.MAX_ASK else given  # 알아서 다하기: decide by itself
                     # 설정 › 답변 › 시간 제한 '위키 AI 작업' (default none): nothing is put in the wiki
                     result = await waits.guard("wiki_gen", wiki_ai.propose(
-                        project, choice, sent, staged, store, slot=places(state, choice),
+                        project, choice, sent, staged, store, slot=places(state, choice), evidence_reader=evidence_reader,
                         on_pick=lambda pick: state.update(pick=pick)))
                     progress.finish(rid, ok=True)
                 if result.get("mode") == "new" and not result.get("unchanged"):

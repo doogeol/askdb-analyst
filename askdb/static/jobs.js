@@ -288,8 +288,8 @@ function jobCard(job) {
       action: btn("진단 정보 복사", () => diagnose(job), { kind: "small", attrs: { "data-key": `job-diag-${job.key}` } }) }),
     h("p", { class: "small muted" }, job.local ? LOCAL : SERVER),
     job.chat !== undefined && h("p", { class: "small" }, icon(job.chat ? "chat" : "clock", "s16"),
-      job.chat ? (job.swapping ? " 대화 사용 가능 · 진행 중인 답변이 끝나면 새 데이터로 바꿉니다."
-        : " 대화 사용 가능 · 그동안 질문은 이전 동기화 데이터로 답합니다.") : " 첫 동기화가 끝나야 질문할 수 있습니다."),
+      job.chat ? (job.swapping ? " 대화 사용 가능 · 새 자료를 반영하고 있습니다."
+        : " 대화 사용 가능 · 그동안 질문은 이전 동기화 데이터로 답합니다.") : " 첫 동기화 중에도 대화할 수 있습니다. 자료를 지정한 질문은 완료 후 실행합니다."),
     sync && h("p", { class: "small", "data-key": "job-keep-working" }, icon("tick", "s16"), ` ${SYNC_WORDS.panel}`),
     mine && syncwork.pendingList(),
     (stop || goTo) && h("div", { class: "row" }, stop, goTo));

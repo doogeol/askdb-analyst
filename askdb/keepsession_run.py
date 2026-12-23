@@ -704,13 +704,18 @@ def _tool_server(plain: bool) -> list[str]:
 def facts_of(choice, det: dict, adapter, settings: dict, unit, *, plain=False, only=None, cite=False,
              followups=False, budget=None, chat=True) -> keepsession.Facts:
     """Not filled: the chat's category and a note's or research's own scope (no layer here knows them);
-    the warehouse's `synced_at` (its file's time and size stand for it)."""
+    the warehouse's `synced_at` (the file actually supplied to the tool server stands for it)."""
     app = choice.backend in apps.ADAPTERS
     rules = hashlib.sha256((agent.SYSTEM_CLI + agent.PLAIN_CLI).encode()).hexdigest() if chat else None
     direct_section = settings.get("direct") or {}
     try:
-        stat = Project(unit.project_root).warehouse.stat()
+        supplied = None if plain else scoped.FILE.get()
+        stat = (supplied or Project(unit.project_root).warehouse).stat()
         data = [stat.st_mtime_ns, stat.st_size]
+        if supplied:
+            # A new publication may preserve length and mtime. A held CLI must never
+            # resume with the previous server's arguments after such a change.
+            data.append(hashlib.sha256(supplied.name.encode()).hexdigest())
     except OSError:
         data = None
     tools = [plain, sorted(live.ALLOWED.get() or []), sorted(ext_runtime.tool_names())]

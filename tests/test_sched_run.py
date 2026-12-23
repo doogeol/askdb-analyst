@@ -92,24 +92,57 @@ def test_stop_cancels_the_running_call(project, fake, engine, monkeypatch):
     assert sched.run_of(project, job["id"], rid)["result"] == "stopped" and not engine.entries
 
 
-def test_a_run_waits_for_a_sync_and_for_questions(project, fake, engine):
+@pytest.mark.parametrize("trigger", ["manual", "schedule", "catch_up"])
+def test_sync_and_recent_chat_do_not_block_jobs_using_a_completed_snapshot(project, fake, engine, trigger):
     job = sched.add(project, definition())
     hub = engine.ctx.hub
     hub.sync["running"] = True
+    hub.last_ask = time.monotonic()
 
     async def go():
-        engine.start("shop", job["id"], "manual")
-        await asyncio.sleep(0.05)
-        assert engine.view("shop", project, job)["status"]["state"] == "waiting" and not fake.calls
-        hub.sync["running"] = False
-        await engine.entries["shop", job["id"]].task
+        rid = engine.start("shop", job["id"], trigger)
+        entry = engine.entries["shop", job["id"]]
+        assert entry.waiting_for is None
+        await asyncio.wait_for(entry.task, 30)
+        return sched.run_of(project, job["id"], rid)
 
-    asyncio.run(go())
-    assert fake.calls and "동기화" in sched.runs(project, job["id"])[0]["delay"]
-    hub.last_ask = time.monotonic()
-    entry = sched_run.Entry("shop", job["id"], "r" + "0" * 12, "schedule", "x")
-    assert not engine.may_go(entry, hub)
-    entry.trigger = "manual"
+    record = asyncio.run(go())
+    assert record["result"] == "ok" and record["pages"]["created"]
+    assert record["delay"] is None and fake.calls and hub.sync["running"]
+
+
+def test_a_first_sync_without_any_snapshot_resumes_the_waiting_job(project, fake, engine):
+    job = sched.add(project, definition())
+    hub = engine.ctx.hub
+    hub.sync["running"] = True
+    building = project.warehouse.with_suffix(".building")
+    project.warehouse.rename(building)
+
+    async def go():
+        rid = engine.start("shop", job["id"], "schedule")
+        entry = engine.entries["shop", job["id"]]
+        await asyncio.sleep(.05)
+        assert "첫 동기화" in entry.waiting_for and not fake.calls
+        assert not sched.runs(project, job["id"])
+        building.replace(project.warehouse)
+        hub.sync["running"] = False
+        await asyncio.wait_for(entry.task, 30)
+        return sched.run_of(project, job["id"], rid)
+
+    result = asyncio.run(go())
+    assert result["result"] == "ok" and "첫 동기화" in result["delay"]
+    assert sched.state_of(project, job["id"])["fails"] == 0
+
+
+def test_maintenance_and_backup_still_wait_even_with_a_snapshot(engine):
+    hub = engine.ctx.hub
+    hub.sync["running"] = True
+    entry = sched_run.Entry("shop", "j1", "r1", "schedule", "x")
+    for state, field in [(hub.backup, "running"), (engine.ctx.maintenance, "moving")]:
+        state[field] = True
+        assert not engine.may_go(entry, hub)
+        assert "백업" in entry.waiting_for
+        state[field] = False
     assert engine.may_go(entry, hub)
 
 

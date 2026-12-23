@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -22,6 +23,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from askdb import agent, backends, cli, model, osdep, sources, web, web_wiki, wiki, wiki_build, wiki_fs, wiki_guide
+from askdb import read_snapshot, worksync
 from askdb.config import Project
 from askdb.db import run_query
 from askdb.model import sync
@@ -817,12 +819,15 @@ def test_web_build_and_questions(project, held, monkeypatch):
         held.question = True
         until(lambda: held.calls)  # the build goes on once the question is answered
         until(lambda: c.get("/api/projects/shop").json()["busy"] is None)
-        refused = post(c, "/api/projects/shop/sync")
-        assert refused.status_code == 409 and refused.json()["error"] == "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요."
+        assert post(c, "/api/projects/shop/sync", {"pull": False}).status_code == 202
+        hub = c.app.state.hubs["shop"]
+        until(lambda: not hub.sync["running"])
+        assert hub.sync["error"] is None and hub.wiki["running"]
         held.model = True
         done = built(c)
         assert done["build"]["result"]["stopped"] == "done" and done["build"]["error"] is None
         assert done["counts"]["draft"] == 4 and held.calls == 5
+        assert wiki.in_step(project)
         assert {p["path"] for p in done["pages"]} >= {"index.md", "terms/순매출.md", "sources/shop.md"}
         assert done["pages"][1]["kind"] and set(done["pages"][1]) == {
             "path", "title", "kind", "status", "origin", "stale", "body", "updated", "sources",
@@ -832,6 +837,87 @@ def test_web_build_and_questions(project, held, monkeypatch):
             "ai"}  # written by a model: what 초안 모두 확정 counts (wiki_confirm)
         assert wiki.read_json(project.local / "wiki.json") == {"version": 1, "sources": ["shop"]}
         assert "wiki" not in project.config_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_web_build_during_sync_publishes_pages_but_queues_only_the_index(project, held, monkeypatch, fallback):
+    has_guide(project)
+    reads, writes = [], []
+    gather, index = wiki_build.gather, wiki.index
+
+    def record_read(source, *args, **kwargs):
+        assert source.warehouse.is_file()
+        reads.append(source.warehouse)
+        return gather(source, *args, **kwargs)
+
+    def record_write(destination):
+        writes.append(destination.warehouse)
+        return index(destination)
+
+    def no_copy(project):
+        raise OSError("no snapshot available")
+
+    monkeypatch.setattr(wiki_build, "gather", record_read)
+    monkeypatch.setattr(wiki, "index", record_write)
+    if fallback:
+        monkeypatch.setattr(read_snapshot, "_retain", no_copy)
+    with client(project.root.parent) as c:
+        c.get("/api/projects/shop")
+        hub = c.app.state.hubs["shop"]
+        held.model = False
+        hub.sync.update(running=True, auto=True)
+        try:
+            with model.locked(project):
+                assert post(c, API + "/build", {"sources": ["shop"]}).status_code == 202
+                until(lambda: held.calls)
+                snapshot = reads[-1]
+                assert (snapshot == project.warehouse) is fallback
+                # A model waiting for a question must never hold up publication, even on a volume without links.
+                assert hub.readers == 0 and (fallback or not snapshot.exists())
+                held.model = True
+                done = built(c)
+                assert done["build"]["error"] is None and done["build"]["result"]["stopped"] == "done"
+                assert done["counts"]["draft"] == 4 and hub.sync["running"] and not hub.sync["cancelled"]
+                assert not writes and not hub.readers
+                assert fallback or not snapshot.exists()
+                assert [item["kind"] for item in worksync.load(project)["items"]] == ["wiki_index"]
+        finally:
+            held.model = True
+            hub.sync["running"] = False
+        c.portal.call(worksync.apply_items, c.app.state.ctx, project, hub)
+        until(lambda: hub.wiki_index["task"].done())
+        assert writes == [project.warehouse] and wiki.in_step(project)
+
+
+def test_cancelling_a_wiki_read_closes_the_worker_before_releasing_the_snapshot(project, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    paths, present = [], []
+
+    def blocked(source, every):
+        paths.append(source.warehouse)
+        started.set()
+        release.wait(5)
+        present.append(source.warehouse.is_file())
+        return {}
+
+    monkeypatch.setattr(wiki_build, "gather", blocked)
+
+    async def check():
+        hub = web.Hub()
+        task = asyncio.create_task(wiki_build.read_documents(project, snapshot=read_snapshot.use(project, hub)))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert present == [True] and hub.readers == 0
+        assert paths[0] == project.warehouse or not paths[0].exists()
+
+    asyncio.run(check())
 
 
 def test_a_question_during_a_call_makes_the_next_call_wait(project, held):
@@ -883,6 +969,51 @@ def test_web_shutdown_stops_a_build(project, held):
     assert hub.wiki["running"] is False
 
 
+@pytest.mark.parametrize("outcome", ["ready", "cancel", "failed", "empty"])
+def test_first_sync_queues_a_build_without_consuming_a_model_slot(project, held, outcome):
+    held_path = project.warehouse.with_suffix(".pending")
+    project.warehouse.rename(held_path)
+    if outcome == "empty":
+        has_guide(project)
+    with client(project.root.parent) as c:
+        c.get("/api/projects/shop")
+        hub = c.app.state.hubs["shop"]
+        hub.sync["running"] = True
+        try:
+            shown = c.get(API).json()
+            assert shown["plan"]["waiting"] and shown["scope"] == [
+                {"source": "shop", "documents": None, "selected": True}]
+            if outcome == "empty":
+                assert c.get(API + "/guide").json()["sources"][0]["source"] == "shop"
+            assert post(c, API + "/build", {"sources": ["unknown"], "basic": True}).status_code == 400
+            request = {"sources": ["shop"], "basic": outcome != "empty"}
+            assert post(c, API + "/build", request).status_code == 202
+            assert c.get(API).json()["build"]["event"]["stage"] == "first_sync"
+            assert held.calls == hub.readers == 0
+            assert post(c, API + "/build/finish").json() == {"finishing": False}
+            if outcome == "cancel":
+                assert post(c, API + "/build/cancel").json() == {"cancelled": True}
+                assert not built(c)["build"]["error"] and hub.sync["running"] and not hub.sync["cancelled"]
+                assert not held.calls
+                return
+            if outcome == "ready":
+                held_path.rename(project.warehouse)
+            elif outcome == "empty":
+                data = project.root.parent.parent / "data"
+                for document in data.glob("*.md"):
+                    document.unlink()
+                sync(project)
+            hub.sync["running"] = False
+            done = built(c)["build"]
+            if outcome == "ready":
+                assert done["result"]["stopped"] == "done" and held.calls and wiki.in_step(project)
+            else:
+                assert ("첫 동기화" if outcome == "failed" else "읽을 문서") in done["error"]
+                assert not held.calls
+        finally:
+            hub.sync["running"] = False
+
+
 def test_web_refusals(project, held, monkeypatch, tmp_path):
     def refused(c, status, code, **data):
         reply = post(c, API + "/build", {"sources": ["shop"], **data})
@@ -898,9 +1029,6 @@ def test_web_refusals(project, held, monkeypatch, tmp_path):
         refused(c, 400, "no_documents", sources=["none"])
         c.get("/api/projects/shop")
         hub = c.app.state.hubs["shop"]
-        hub.sync["running"] = True
-        refused(c, 409, "sync")
-        hub.sync["running"] = False
         hub.eval = {"running": True, "phase": "model"}
         refused(c, 409, "busy")
         hub.eval = {}

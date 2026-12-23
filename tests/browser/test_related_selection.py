@@ -91,7 +91,12 @@ def test_batch_picture_selection(tmp_path, monkeypatch, scope, action, title, ei
         def check_view():
             page.wait(f"{node(f'answer1-undo-{first}')} && {node(f'answer1-undo-{second}')}")
             assert page.evaluate(node(f"answer1-rp-{kept}") + " !== null")
-            assert page.evaluate("document.querySelector('.rp-mini')?.innerText.includes('VDD_CORE')")
+            # The first reply can be outside the viewport and skipped by content-visibility.
+            mini = "document.querySelector('.rp-mini')"
+            assert page.evaluate(f"{mini}?.textContent.includes('VDD_CORE')")
+            page.evaluate(f"{mini}.dispatchEvent(new WheelEvent('wheel', {{bubbles: true, deltaY: -1}}))")
+            page.evaluate(f"{mini}.scrollIntoView({{block:'center'}})")
+            page.wait(f"{mini}?.innerText.includes('VDD_CORE')")
             assert page.evaluate(f"!{node(f'answer1-rp-{first}')} && !{node(f'answer1-rp-{second}')}")
             assert page.evaluate(f"!!{node('answer2-rp-select')}") is not shared
             assert page.evaluate(f"!!{node(f'answer2-rp-{second}')}") is not shared

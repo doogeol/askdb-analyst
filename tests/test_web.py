@@ -651,20 +651,31 @@ def test_conversations_survive_a_restart(copied, gate):
 
 def test_three_answer_at_once_and_the_rest_wait(synced, gate, monkeypatch):
     monkeypatch.setenv("ASKDB_MAX_ASKS", "3")  # the default is 20 (설정 › 대화 › 동시에 실행할 수)
+    # Admission is FIFO. After admission worker threads may finish preparing their copies in either order.
+    taken = []
+    take = web.runq.RunQueue._take
+
+    def track(queue, ticket):
+        take(queue, ticket)
+        taken.append(ticket.chat)
+
+    monkeypatch.setattr(web.runq.RunQueue, "_take", track)
     cids = [new_chat(synced) for _ in range(5)]
     for number, cid in enumerate(cids):
         assert ask(synced, cid, f"질문 {number}").status_code == 202
+    until(lambda: len(gate.started) >= 3, "the first three questions")
+    assert taken == cids[:3]
     items = {r["chat"]: r for r in synced.get(CHATS).json()["running"]}
     assert [items[cid]["phase"] for cid in cids] == ["query"] * 3 + ["queued"] * 2
     assert [items[cid]["time_split"]["current"] for cid in cids] == ["db"] * 3 + ["other"] * 2
     assert [items[cid]["ahead"] for cid in cids] == [0, 0, 0, 0, 1]
     assert items[cids[3]]["started_at"] is None and [n for n, _ in items[cids[3]]["phases"]] == ["queued"]
     assert items[cids[0]]["turn"] == 2 and items[cids[0]]["limit"] is None  # "query" keeps the turn; no time limit
-    assert gate.started == ["질문 0", "질문 1", "질문 2"]
+    assert sorted(gate.started) == ["질문 0", "질문 1", "질문 2"]
 
     again = ask(synced, cids[0])
     assert (again.status_code, again.json()["code"]) == (409, "busy")
-    # a sync may start meanwhile: the answers read the warehouse of before, and its swap waits for them
+    # a sync may start meanwhile: the open answers pin the previous warehouse
     assert post(synced, "/api/projects/shop/sync").status_code == 202
     assert post(synced, "/api/projects/shop/sync/cancel").json() == {"cancelled": True}
     until(lambda: not synced.get("/api/projects/shop").json()["sync"]["running"], "the cancelled sync")
@@ -685,7 +696,8 @@ def test_three_answer_at_once_and_the_rest_wait(synced, gate, monkeypatch):
 
     gate.released.add("질문 1")
     assert answered(synced, cids[1])["entries"][-1]["error"] is None
-    started = until(lambda: show(synced, cids[4])["running"]["started_at"] and show(synced, cids[4])["running"])
+    started = until(lambda: (item := show(synced, cids[4])["running"])["phase"] == "query" and item)
+    assert taken == cids[:3] + [cids[4]]
     assert [n for n, _ in started["phases"]] == ["queued", "starting", "model", "query"]
     gate.opened = True
     for cid in cids:
@@ -722,7 +734,8 @@ def test_closing_the_server_stops_every_question(copied, gate, monkeypatch):
         cids = [new_chat(c) for _ in range(4)]
         for number, cid in enumerate(cids):
             assert ask(c, cid, str(number)).status_code == 202
-    assert gate.started == ["0", "1"]  # a freed slot did not start a waiting one
+        until(lambda: len(gate.started) == 2, "two running questions")
+    assert sorted(gate.started) == ["0", "1"]  # a freed slot did not start a waiting one
     with client(copied) as c:
         for cid in cids:
             assert [e["error"] for e in show(c, cid)["entries"]] == ["중지했습니다."]
@@ -786,7 +799,7 @@ def test_pending_changes_are_named_on_the_answer(copied, gate):
         assert entry["sync_note"]["stale"] is True and entry["error"] is None
 
 
-def test_the_first_sync_still_holds_questions(tmp_path, gate, monkeypatch):
+def test_the_first_sync_allows_an_explicitly_labelled_question_without_material(tmp_path, gate, monkeypatch):
     shutil.copytree(SHOP / "data", tmp_path / "data")
     sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
     monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: sleeper)
@@ -794,8 +807,16 @@ def test_the_first_sync_still_holds_questions(tmp_path, gate, monkeypatch):
         new_project(c, tmp_path / "data")
         cid = new_chat(c)
         assert post(c, "/api/projects/shop/sync").status_code == 202
-        reply = ask(c, cid)
-        assert (reply.status_code, reply.json()["code"]) == (409, "busy") and "첫 동기화" in reply.json()["error"]
+        async def plain(project, question, history, choice, *args, notes=None, **kwargs):
+            assert "첫 동기화" in " ".join(notes)
+            return agent.Answer(text="동기화 전 답변입니다.", backend=choice.backend, model="m")
+
+        monkeypatch.setattr(backends, "ask_plain", plain)
+        assert ask(c, cid).status_code == 202
+        entry = answered(c, cid)["entries"][-1]
+        assert entry["error"] is None and entry["sync_note"]["first"]
+        assert "동기화 전 답변" in entry["text"] and not gate.started
+        assert c.get(CHATS).json()["busy"] == "sync"
         post(c, "/api/projects/shop/sync/cancel")
         wait_idle(c)
 
@@ -813,28 +834,35 @@ print(json.dumps({"stage": "done", "stats": {"tables": 1, "docs": 0, "skipped": 
 """
 
 
-def test_the_swap_waits_for_the_answer_reading_the_old_file(copied, gate, monkeypatch, tmp_path):
-    """No answer reads two versions, and on Windows nothing holds the old file while it is replaced."""
+def test_swap_and_answer_finish_independently_using_one_version_each(copied, gate, monkeypatch, tmp_path):
+    """An open answer sees one warehouse for its Python and MCP reads, and the sync publishes immediately."""
+    from askdb import scoped
     script, mark = tmp_path / "swapper.py", tmp_path / "swapped"
     script.write_text(SWAPPER, encoding="utf-8")
     monkeypatch.setattr(web, "sync_command", lambda root, pull, **kind: [sys.executable, str(script), str(mark)])
+    observed = {}
+
+    async def ask_on_snapshot(project, question, *args, **kwargs):
+        observed[question] = (project.warehouse, scoped.FILE.get())
+        return await gate.ask_cli(project, question, *args, **kwargs)
+
+    monkeypatch.setattr(backends, "ask_cli", ask_on_snapshot)
     with client(copied) as c:
         first, second = new_chat(c), new_chat(c)
         assert ask(c, first, "읽는 중").status_code == 202
         until(lambda: gate.started == ["읽는 중"])
-        assert post(c, "/api/projects/shop/sync").status_code == 202
-        until(lambda: c.get("/api/projects/shop").json()["sync"].get("swapping"), "the swap gate")
-        time.sleep(0.5)
-        assert not mark.exists()  # the answer still reads the old file
-        jobs = c.get("/api/jobs").json()["running"]
-        assert jobs[0]["swapping"] and jobs[0]["stage"] == "답변이 끝나기를 기다리는 중" and jobs[0]["chat"]
-        assert ask(c, second, "교체 중 질문").status_code == 202  # accepted, and waits for the new file
-        time.sleep(0.3)
-        assert gate.started == ["읽는 중"]
-        gate.released.add("읽는 중")
-        until(lambda: mark.exists(), "the swap")
-        until(lambda: "교체 중 질문" in gate.started, "the waiting question")
-        gate.released.add("교체 중 질문")
+        try:
+            path, tool_path = observed["읽는 중"]
+            current = Project(copied / "shop").warehouse
+            assert path != current and path == tool_path and path.is_file()
+            assert post(c, "/api/projects/shop/sync").status_code == 202
+            until(lambda: mark.exists(), "the sync swapped without waiting for the answer")
+            assert ask(c, second, "교체 뒤 질문").status_code == 202
+            until(lambda: "교체 뒤 질문" in gate.started)
+            assert path.is_file()
+        finally:
+            gate.opened = True
+        assert answered(c, first)["entries"][-1]["error"] is None
         assert answered(c, second)["entries"][-1]["error"] is None
         assert wait_idle(c)["sync"]["error"] is None
 
@@ -1593,7 +1621,8 @@ def test_stopping_all_questions_at_once(copied, fake_cli, monkeypatch):
             assert show(c, cid)["running"] is None
             assert show(c, cid)["entries"][-1]["error"] == "중지했습니다."
         assert c.get(CHATS).json()["running"] == [] and len(served(fake_cli)) == servers
-        assert all(vanished(pid) for pid in [*fake_cli.grandchildren(), *fake_cli.pids()])
+        remaining = [pid for pid in [*fake_cli.grandchildren(), *fake_cli.pids()] if not vanished(pid)]
+        assert not remaining, f"processes still running after cancel-all: {remaining}"
         assert post(c, f"{CHATS}/cancel-all").json() == {"cancelled": 0}
         assert c.post(f"{CHATS}/cancel-all", json={}).status_code == 403  # no Origin
         assert c.get(f"{CHATS}/cancel-all").status_code == 405 or c.get(f"{CHATS}/cancel-all").status_code == 404

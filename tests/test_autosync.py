@@ -223,7 +223,18 @@ def test_a_due_project_is_synced_and_the_run_is_recorded(server, clock, syncs, b
     assert c.get("/api/status").json()["projects"][0]["auto"]["next"] == data["next"]
 
 
-def test_nothing_starts_while_the_project_is_in_use(server, clock, syncs, backups):
+def test_a_wiki_build_does_not_delay_a_due_sync(server, clock, syncs):
+    schedule(server)
+    found = hub(server)
+    found.wiki["running"] = True
+    try:
+        data = run_due(server, clock, syncs)
+        assert data["history"][-1]["result"] == "ok"
+    finally:
+        found.wiki.clear()
+
+
+def test_writers_and_maintenance_still_hold_an_automatic_sync(server, clock, syncs, backups):
     c = server
     schedule(c)
     clock.pass_time(hours=2)
@@ -233,21 +244,17 @@ def test_nothing_starts_while_the_project_is_in_use(server, clock, syncs, backup
         c.tick()
         assert syncs.calls == [] and settings(c)["history"] == [], why
 
-    found.last_ask = time.monotonic() - autosync.ASK_QUIET + 5
-    refused("a question four minutes ago")
-    found.last_ask = float("-inf")
-    found.asks["c"] = object()
-    refused("answering")
-    found.asks.clear()
     c.portal.call(found.edit.acquire)
     refused("editing")
     c.portal.call(found.edit.release)
     assert backups == []  # none of these is idle
-    for name in ("backup", "eval", "wiki"):
+    for name in ("backup", "eval"):
         getattr(found, name)["running"] = True
         refused(name)
         getattr(found, name).clear()
-    found.last_ask = time.monotonic() - autosync.ASK_QUIET - 1
+    found.sync["applying"] = True
+    refused("applying a saved change")
+    found.sync.pop("applying")
     syncs.mode = "ok"
     c.tick()
     wait_idle(c)
@@ -263,7 +270,30 @@ def test_a_project_without_sources_is_left_alone(server, clock, syncs):
     assert syncs.calls == []
 
 
-def test_a_question_cancels_the_running_sync_and_is_answered(server, clock, syncs, gate):  # noqa: F811
+@pytest.mark.parametrize("finished", [False, True], ids=["answering", "just-answered"])
+def test_an_automatic_sync_can_begin_during_or_immediately_after_a_question(server, clock, syncs, gate, backups, finished):  # noqa: F811
+    c = server
+    schedule(c)
+    cid = new_chat(c)
+    assert ask(c, cid, "질문").status_code == 202
+    until(lambda: gate.started, "the question")
+    if finished:
+        gate.opened = True
+        assert answered(c, cid)["entries"][-1]["error"] is None
+    clock.pass_time(hours=2)
+    c.tick()
+    try:
+        assert c.app.state.ctx.autoq["waiting"] == {}
+        until(lambda: syncs.calls, "the automatic sync")
+        assert syncs.calls == [("shop", True, True)] and not backups
+    finally:
+        gate.opened = True
+    wait_idle(c)
+    assert answered(c, cid)["entries"][-1]["error"] is None
+    assert settings(c)["history"][-1]["result"] == "ok"
+
+
+def test_questions_leave_the_same_automatic_sync_running(server, clock, syncs, gate):  # noqa: F811
     c = server
     schedule(c)
     warehouse = c.workspace / "shop" / "warehouse.duckdb"
@@ -272,33 +302,36 @@ def test_a_question_cancels_the_running_sync_and_is_answered(server, clock, sync
     assert settings(c)["running"] and c.get(API).json()["busy"] == "sync"
     gate.opened = True
     cid = new_chat(c)
-    assert ask(c, cid).status_code == 202
-    assert answered(c, cid)["entries"][-1]["error"] is None
-    assert gone(pid) and not building.exists() and warehouse.read_bytes() == before
-    data = settings(c)
-    [run] = data["history"]
-    assert (run["result"], run["reason"], run["stats"]) == ("yielded", autosync.YIELDED, None)
-    assert (data["next"], data["yields"], data["fails"], data["running"]) == (clock.after(minutes=15), 1, 0, False)
+    for question in ("첫 질문", "둘째 질문"):
+        assert ask(c, cid, question).status_code == 202
+        entry = answered(c, cid)["entries"][-1]
+        assert entry["error"] is None and entry["sync_note"]["syncing"]
+        active = hub(c)
+        assert active.sync["running"] and active.proc.pid == pid and active.proc.returncode is None
+        assert building.exists() and warehouse.read_bytes() == before
+        data = settings(c)
+        assert not data["history"] and not data["yields"]
+    assert post(c, f"{API}/sync/cancel").json() == {"cancelled": True}
+    wait_idle(c)
+    assert gone(pid) and not building.exists()
+    assert settings(c)["history"][-1]["result"] == "cancelled"
 
 
-def test_yields_are_counted_until_a_sync_succeeds(server, clock, syncs, gate):  # noqa: F811
+def test_yields_for_operations_requiring_exclusive_access_are_still_counted(server, clock, syncs):
     c = server
     schedule(c)
-    gate.opened = True
     for expected in (1, 2, 3):
-        hub(c).last_ask = float("-inf")
         start_sleeping(c, clock, syncs)
-        cid = new_chat(c)
-        assert ask(c, cid).status_code == 202
-        answered(c, cid)
-        assert settings(c)["yields"] == expected
+        c.portal.call(autosync.yield_to_person, hub(c))
+        data = settings(c)
+        assert data["yields"] == expected and data["next"] == clock.after(minutes=15)
+        assert data["history"][-1]["result"] == "yielded"
     later = (clock.now + dt.timedelta(minutes=1)).timestamp()
     warehouse = c.workspace / "shop" / "warehouse.duckdb"
     kept = warehouse.stat().st_mtime
     os.utime(warehouse, (later, later))  # synced by hand afterwards: the row is broken
     assert settings(c)["yields"] == 0
     os.utime(warehouse, (kept, kept))
-    hub(c).last_ask = float("-inf")
     assert run_due(c, clock, syncs)["yields"] == 0
 
 
@@ -663,6 +696,7 @@ def test_the_card_offers_every_choice():
                  "askdb가 켜져 있을 때만 실행됩니다", "꺼져 있던 동안 놓친 동기화는 시작할 때 한 번 실행", "다음 동기화"):
         assert word in text, word
     card = text[text.index("function autoWords"):text.index("// Time · result")]
+    assert "질문을 보내도 동기화는 계속됩니다" in card and "질문이 5분" not in card
     assert "회사" not in card  # markup and style rules are checked for every script by test_static
 
 

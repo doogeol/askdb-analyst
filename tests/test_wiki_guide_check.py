@@ -53,6 +53,27 @@ def test_parallel_same_files_one_budget_no_session(tmp_path, scripted, monkeypat
     assert {p.rel: p.raw for p in wiki.pages(first)} == {p.rel: p.raw for p in wiki.pages(second)}
 
 
+def test_check_during_sync_allows_review_but_protects_original_pages(project, scripted, monkeypatch):
+    setup(project)
+    build(project)
+    connect(monkeypatch)
+    scripted.review = ["근거: 통과\n가이드: 문제\n- R2: 어려운 말"]
+    path = "rules/환불_기간.md"
+    with client(project.root.parent) as c:
+        c.get(CHECK)
+        hub = c.app.state.hubs["shop"]
+        hub.sync["running"] = True
+        try:
+            assert post(c, CHECK, {"model": True, "pages": [path]}).status_code == 202
+            checked = job(c)
+            assert checked["job"]["result"]["calls"] == 1 and hub.sync["running"]
+            item = next(r for r in checked["rows"] if r["path"] == path)
+            reply = post(c, API + "/pages/" + path, {"sha": item["sha"], "action": "exempt"})
+            assert reply.status_code == 409 and reply.json()["code"] == "sync"
+        finally:
+            hub.sync["running"] = False
+
+
 def test_check_versions_budget_and_cached_model(project, scripted, monkeypatch):
     setup(project)
     build(project)
