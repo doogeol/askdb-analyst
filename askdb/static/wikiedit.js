@@ -1,8 +1,8 @@
 // The wiki editor (design wiki editor 3): a textarea holding markdown, one function for every change, an own
 // history, the IME rules of 3.3, a toolbar, the keys of 3.4, and paste/drop of images and spreadsheet grids.
-// The block view (design wiki blocks 2) shows one block or table cell at a time: the same textarea, narrowed to that
-// range and moved into the page; the rest of the document waits outside it, and the history is the whole page's.
-// The page text is data: it is only ever the value of the textarea; nothing here reads or writes markup.
+// Visual editing projects one source window onto a styled paragraph or cell. The rest of the document
+// waits outside it and the shared history uses whole-page offsets. Only source text is saved.
+import { createVisual } from "./wikivisual.js";
 import { h, btn, openMenu, openDialog, toast } from "./ui.js";
 import * as tables from "./wikitable.js";
 import { docNotice, linkKey } from "./wikiview.js";
@@ -249,7 +249,7 @@ export function createCore(box, { changed }) {
     },
     // Runs `work` now, or when the composition in progress ends.
     later(work) { if (composing) waiting.push(work); else work(); },
-    depth: () => undoStack.length,
+    depth: () => undoStack.length, canRedo: () => redoStack.length > 0,
     // No record is told of undo and redo any more (the change it marked has been saved).
     unmark: () => { for (const rec of [...undoStack, ...redoStack]) rec.mark = null; },
     // The last record undone is not offered to redo (a change that was only ever a means, taken back unused).
@@ -384,13 +384,14 @@ export function createEditor(opts) {
   };
   // --- staging (design wiki blocks 2.2) --------------------------------------------------------------------
   let staged = null;            // the node shown in the field's place; null: the editor as it always is
+  let visual = null;
   let placed = null;            // while a window is open: {scope: "block"|"cell", was}
   const scope = () => (!staged ? "doc" : placed ? placed.scope : "none");
   const app = () => document.documentElement.getAttribute("data-mode") === "app";
 
   // The box is as high as its text: it never scrolls, the stage does.
   function autosize() {
-    if (!placed || !box.isConnected) return;
+    if (!placed || !box.isConnected || visual?.element()) return;
     const top = staged.scrollTop;
     box.style.setProperty("height", "auto");
     box.style.setProperty("height", `${box.scrollHeight}px`);
@@ -398,6 +399,7 @@ export function createEditor(opts) {
   }
 
   const core = createCore(box, { changed: (info) => {
+    if (placed && !placed.mono && !info.composing && !info.widened && !info.reset) visual.render();
     autosize();
     // Not when a composition ends: a press elsewhere ends it, and a scroll then would move what was pressed.
     if (info.scripted || (placed && !info.ended && document.activeElement === box)) reveal();
@@ -418,6 +420,14 @@ export function createEditor(opts) {
   function reveal(center = false) {
     if (staged) {
       if (!placed || !box.isConnected) return;
+      if (visual?.element()) {
+        const caret = visual.pointOf(box.selectionEnd);
+        if (!caret) return;
+        const view = staged.getBoundingClientRect(), gap = 14;
+        if (caret.y < view.top + gap) staged.scrollTop += caret.y - view.top - gap;
+        else if (caret.y + caret.height > view.bottom - gap) staged.scrollTop += caret.y + caret.height - view.bottom + gap;
+        return;
+      }
       // the box's own lengths are unzoomed, the rectangles are what is on screen
       const z = opts.zoom?.() || 1, caret = topOf(box.selectionEnd), view = staged.getBoundingClientRect(), gap = 16;
       const at = box.getBoundingClientRect().top + caret.top * z, height = caret.height * z;
@@ -470,7 +480,7 @@ export function createEditor(opts) {
     const off = all.length > 0 && all.every((k) => k === type);
     let n = 0;
     onLines((line) => {
-      if (blankLine(line)) return line;
+      if (blankLine(line) && (s !== e || !visual?.element())) return line;
       const bare = unlist(line);
       if (off) return bare;
       const indent = /^[ \t]*/.exec(bare)[0], rest = bare.slice(indent.length);
@@ -484,7 +494,7 @@ export function createEditor(opts) {
     const from = lineStart(v, s), to = lineEnd(v, e > s && v[e - 1] === "\n" ? e - 1 : e);
     const mine = v.slice(from, to).split("\n").filter((line) => !blankLine(line));
     const off = mine.length > 0 && mine.every((line) => QUOTE.test(line));
-    onLines((line) => (blankLine(line) ? line : off ? line.replace(/^([ \t]*)>[ \t]?/, "$1") : `> ${line}`));
+    onLines((line) => (blankLine(line) && (s !== e || !visual?.element()) ? line : off ? line.replace(/^([ \t]*)>[ \t]?/, "$1") : `> ${line}`));
   }
 
   function setHeading(level) {
@@ -510,6 +520,7 @@ export function createEditor(opts) {
   }
 
   function wrap(mark) {
+    if (visual?.format(mark)) return;
     const { outer, inner, sel, s, e, n } = wrapState(mark);
     if (outer) change(s - n, mark + sel + mark, sel, [s - n, e - n]);
     else if (inner) change(s, sel, sel.slice(n, -n), [s, e - 2 * n]);
@@ -560,7 +571,7 @@ export function createEditor(opts) {
   }
 
   function keywordMenu(anchor) {
-    const run = (work) => () => { work(); box.focus({ preventScroll: true }); };
+    const run = (work) => () => { work(); focusField(); };
     openMenu(anchor, [
       ...["k", "n", "w", "d", "t"].map((kind) => ({ label: KIND_WORDS[kind], key: `wk-kw-${kind}`,
         hint: kind === "k" ? `${MOD}+Shift+K` : undefined, onSelect: run(() => markKeyword(kind)) })),
@@ -610,7 +621,7 @@ export function createEditor(opts) {
       await navigator.clipboard.writeText(box.value.slice(s, e));
       return true;
     } catch {   // e.g. a page opened by address over plain http: the keys still work
-      box.focus({ preventScroll: true });
+      focusField();
       box.setSelectionRange(s, e);
       toast(`브라우저가 메뉴에서의 복사를 막았습니다. ${MOD}+C (잘라내기는 ${MOD}+X)를 누르세요.`, { ms: 6000 });
       return false;
@@ -623,7 +634,7 @@ export function createEditor(opts) {
     core.later(() => {   // only the very words that were copied, and only if the text has not moved since
       if (core.value() !== whole || box.value.slice(s, e) !== text) return;
       core.apply({ at: s, del: text, ins: "", before: [s, e], after: [s, s] });
-      box.focus({ preventScroll: true });
+      focusField();
     });
   }
 
@@ -641,7 +652,7 @@ export function createEditor(opts) {
       if (scope() === "cell") ins = ins.replace(/\n$/, "").replace(/[\t\n]+/g, " ");
       const [s, e] = here();
       core.apply({ at: s, del: box.value.slice(s, e), ins, before: [s, e], after: [s + ins.length, s + ins.length] });
-      box.focus({ preventScroll: true });
+      focusField();
     });
   }
 
@@ -680,7 +691,7 @@ export function createEditor(opts) {
         core.applyDoc({ ...diff(text, result.text), before, after: before.map(result.move) });
       }
       toast(result.message, { ms: 8500 });
-      if (box.isConnected && !box.hidden) box.focus({ preventScroll: true });
+      if (box.isConnected && !box.hidden) focusField();
     } catch (error) {
       if (opts.redraw.active()) toast(error.message);
     } finally {
@@ -689,15 +700,15 @@ export function createEditor(opts) {
   }
 
   function diagramMenu(anchor) {
-    const add = (kind) => () => { diagram(kind); box.focus({ preventScroll: true }); };
+    const add = (kind) => () => { diagram(kind); focusField(); };
     openMenu(anchor, [
       ...(opts.redraw?.visible(core.value()) ? [
         { label: "표로 그림 새로 그리기", key: "wk-diagram-refresh", onSelect: refreshDiagrams }, "sep"] : []),
       { label: "순서도", key: "wk-diagram-flow", onSelect: add("flow") },
       { label: "시퀀스", key: "wk-diagram-seq", onSelect: add("sequence") },
       { label: "구조도", key: "wk-diagram-boxes", onSelect: add("boxes") },
-      { label: "칸반 보드", key: "wk-diagram-kanban", onSelect: () => { schedule("kanban"); box.focus({ preventScroll: true }); } },
-      { label: "타임라인", key: "wk-diagram-timeline", onSelect: () => { schedule("timeline"); box.focus({ preventScroll: true }); } },
+      { label: "칸반 보드", key: "wk-diagram-kanban", onSelect: () => { schedule("kanban"); focusField(); } },
+      { label: "타임라인", key: "wk-diagram-timeline", onSelect: () => { schedule("timeline"); focusField(); } },
       "sep",
       { label: "지원하는 문법", icon: "help", key: "wk-diagram-help", onSelect: diagramHelp },
     ]);
@@ -709,7 +720,7 @@ export function createEditor(opts) {
     const items = Object.entries(mdx.SNIPPETS || {}).map(([name, value]) => ({ name, ...snippetOf(value) }))
       .filter((item) => typeof item.text === "string");
     openMenu(anchor, items.map((item) => ({ label: item.label || item.name, key: `wk-component-${item.name}`,
-      onSelect: () => { insertBlock(item.text); box.focus({ preventScroll: true }); } })));
+      onSelect: () => { insertBlock(item.text); focusField(); } })));
   }
 
   function insertBlock(text) {
@@ -754,7 +765,7 @@ export function createEditor(opts) {
     core.later(() => core.group(() => {
       if (typed) dropTyped(typed);
       putBlock(text, pick);
-      box.focus({ preventScroll: true });
+      focusField();
       api.showAt?.((core.window()?.from || 0) + box.selectionStart);
     }));
   }
@@ -775,13 +786,13 @@ export function createEditor(opts) {
     tables.openTableDialog({ rows: found.rows, align: found.align, at: tables.cellAt(box.value, found, box.selectionStart), onApply: ({ rows, align }) => {
       const text = tables.format(rows, align);
       const v = box.value;
-      if (v.slice(found.from, found.to) === text) { box.focus({ preventScroll: true }); return; }
+      if (v.slice(found.from, found.to) === text) { focusField(); return; }
       core.later(() => {
         // the table lines are found again: the text may have moved while the dialog was open
         const now = tables.find(box.value, Math.min(found.from, box.value.length)) || found;
         core.apply({ at: now.from, del: box.value.slice(now.from, now.to), ins: text, before: here(),
           after: [now.from + text.length, now.from + text.length] });
-        box.focus({ preventScroll: true });
+        focusField();
       });
     } });
   }
@@ -914,28 +925,26 @@ export function createEditor(opts) {
       const cell = scope() === "cell";
       let ins = text.replace(/\r\n?/g, "\n").replace(/\n$/, "");   // a copied cell ends with a break
       if (cell) ins = ins.replace(/[\t\n]+/g, " ");   // a cell is one line
-      const v = box.value, [s, end] = here();
-      core.apply({ at: s, del: v.slice(s, end), ins, before: [s, end], after: [s + ins.length, s + ins.length] });
+      visual.pasteText(ins);
       return;
     }
     if (scope() === "cell") return;   // a cell holds no table: the browser's own plain-text paste
     if (!grid) return;   // anything else is the browser's own plain-text paste
     e.preventDefault();
     const plain = text.replace(/\r\n?/g, "\n");
-    const v = box.value, [s, end] = here();
-    // two records: the text as it came, then the table in its place, so that undo gives the text back
-    core.apply({ at: s, del: v.slice(s, end), ins: plain, before: [s, end], after: [s + plain.length, s + plain.length] });
+    // Two records: one undo returns the text as it came, the next restores the previous selection.
+    const s = visual.pasteText(plain, true), end = s + plain.length, v = box.value;
     const md = `${s > 0 && v[s - 1] !== "\n" ? "\n" : ""}${tables.toMarkdown(grid)}${end < v.length && v[end] !== "\n" ? "\n" : ""}`;
     core.apply({ at: s, del: plain, ins: md, before: [s + plain.length, s + plain.length], after: [s + md.length, s + md.length] });
   }
 
   // Two records, as for a grid: the plain text as it came, then the markdown in its place; one undo gives the text.
   function pasteRich(plain, markdown) {
-    const v = box.value, [s, end] = here(), before = v.slice(0, s), after = v.slice(end);
     const many = /\n/.test(markdown) || /^(?:#{1,6} |[-*] |\d+\. |> |\|)/.test(markdown);
+    const s = visual.pasteText(plain, many), end = s + plain.length;
+    const v = box.value, before = v.slice(0, s), after = v.slice(end);
     const lead = !many || !before || /\n[ \t]*\n$/.test(before) ? "" : before.endsWith("\n") ? "\n" : "\n\n";
     const post = !many || !after || /^\n[ \t]*\n/.test(after) ? "" : after.startsWith("\n") ? "\n" : "\n\n";
-    core.apply({ at: s, del: v.slice(s, end), ins: plain, before: [s, end], after: [s + plain.length, s + plain.length] });
     const ins = `${lead}${markdown}${post}`, caret = s + lead.length + markdown.length;
     core.apply({ at: s, del: plain, ins, before: [s + plain.length, s + plain.length], after: [caret, caret] });
     if (many) api.showAt?.((core.window()?.from || 0) + caret);
@@ -1010,7 +1019,7 @@ export function createEditor(opts) {
   function runSlash(row, now) {
     const v = box.value, from = lineStart(v, now.caret), to = lineEnd(v, now.caret), rest = v.slice(now.caret, to);
     close();
-    box.focus({ preventScroll: true });   // first: a command may move it on (the table's size grid)
+    focusField();   // first: a command may move it on (the table's size grid)
     row.run(rest, from, v.slice(from, to), now.query);
   }
 
@@ -1234,7 +1243,9 @@ export function createEditor(opts) {
     const next = item
       ? `${item[1]}${item[2] ? `${item[2]} ` : `${Number(item[3]) + 1}${item[4]} `}${item[5] ? "[ ] " : ""}`
       : quote[0].replace(/[ \t]*$/, " ");
-    change(s, "", `\n${next}`, [s + 1 + next.length, s + 1 + next.length]);
+    const { at, left, right } = visual.breakAt(s);
+    const ins = left + "\n" + next + right;
+    change(at, "", ins, [at + ins.length, at + ins.length]);
     return true;
   }
 
@@ -1301,6 +1312,9 @@ export function createEditor(opts) {
   const tool = (key, label, glyph, run, extra = {}) => ({ key, label, glyph, run, ...extra });
   const press = (state) => (state ? "true" : "false");
   const TOOLS = [
+    tool("undo", "실행 취소", "undo", () => core.undo(), { keys: `${MOD}+Z` }),
+    tool("redo", "다시 실행", "redo", () => core.redo(), { keys: `${MOD}+Shift+Z` }),
+    "sep",
     tool("block", "아래에 블록 추가", "plus", () => {}, { keys: `${MOD}+Enter`, staged: true }),   // the stage's (`tool`)
     tool("heading", "제목", "heading", (e) => headingMenu(e.currentTarget), { menu: true }),
     tool("bold", "굵게", "bold", () => wrap("**"), { keys: `${MOD}+B`, pressed: () => on("**") }),
@@ -1324,18 +1338,19 @@ export function createEditor(opts) {
     tool("diagram", "다이어그램", "diagram", (e) => diagramMenu(e.currentTarget), { menu: true }),
     tool("rule", "구분선", "rule", rule),
     ...(opts.mdx ? [tool("component", "컴포넌트 넣기", null, (e) => componentMenu(e.currentTarget), { menu: true, text: "컴포넌트" })] : []),
-    "sep",
-    tool("undo", "실행 취소", "undo", () => core.undo(), { keys: `${MOD}+Z` }),
-    tool("redo", "다시 실행", "redo", () => core.redo(), { keys: `${MOD}+Shift+Z` }),
   ];
 
   const lineHere = () => { const v = box.value; return v.slice(lineStart(v, box.selectionStart), lineEnd(v, box.selectionStart)); };
   const kindHere = () => { const m = LIST.exec(lineHere()); return !m ? "" : m[5] ? "task" : m[2] ? "ul" : "ol"; };
-  const on = (mark) => { const t = wrapState(mark); return t.outer || t.inner; };
+  const on = (mark) => {
+    if (visual?.element()) return visual.marked(mark);
+    const t = wrapState(mark);
+    return t.outer || t.inner;
+  };
 
   function headingMenu(anchor) {
     const now = HEADING.exec(lineHere())?.[1].length || 0;
-    const choose = (level) => () => { setHeading(level); box.focus({ preventScroll: true }); };
+    const choose = (level) => () => { setHeading(level); focusField(); };
     openMenu(anchor, [
       ...[1, 2, 3].map((n) => ({ label: `제목 ${n}`, hint: `${MOD}+Alt+${n}`, radio: true, checked: now === n, onSelect: choose(n) })),
       { label: "본문", hint: `${MOD}+Alt+0`, radio: true, checked: now === 0 || now > 3, onSelect: choose(0) },
@@ -1344,7 +1359,11 @@ export function createEditor(opts) {
 
   // Which tools work where (design wiki blocks 2.2): with no window open only the history; a cell has no line tools.
   const ALLOWED = { none: ["undo", "redo"], cell: ["bold", "italic", "strike", "code", "keyword", "link", "image", "table", "undo", "redo"] };
-  const allowed = (key) => ALLOWED[scope()]?.includes(key) ?? true;
+  const allowed = (key) => {
+    if (key === "undo") return core.depth() > 0;
+    if (key === "redo") return core.canRedo();
+    return ALLOWED[scope()]?.includes(key) ?? true;
+  };
 
   function paintTools() {
     for (const item of TOOLS) {
@@ -1363,6 +1382,7 @@ export function createEditor(opts) {
   }
 
   function use(item, target) {
+    visual?.capture();
     if (!allowed(item.key) || api.tool?.(item.key)) return;
     item.run(target);
   }
@@ -1402,7 +1422,7 @@ export function createEditor(opts) {
       check: !!item.pressed, checked: !!item.pressed?.(), disabled: !allowed(item.key),
       onSelect: () => core.later(() => {
         use(item, { currentTarget: anchor });
-        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)) box.focus({ preventScroll: true });
+        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)) focusField();
       }),
     })));
   }
@@ -1472,7 +1492,7 @@ export function createEditor(opts) {
     const button = e.target.closest("button");
     if (button && e.detail === 0 && button !== more && button.dataset.key !== "wk-tool heading" && button.dataset.key !== "wk-tool image"
       && button.getAttribute("aria-disabled") !== "true" && (!staged || placed)) {
-      box.focus({ preventScroll: true });
+      focusField();
     }
   });
 
@@ -1509,6 +1529,21 @@ export function createEditor(opts) {
   }
   const field = h("div", { class: "wk-editor" }, syntax, layer, box, mirror, opts.links && list, opts.links && said);
 
+  const focusField = () => visual.focus();
+  visual = createVisual({
+    box, field, core, toolbar, scope, refresh: soon, close, wrap,
+    key(e) {
+      plainAsked = e.shiftKey && (e.ctrlKey || e.metaKey) && e.code === "KeyV";
+      if (opts.links) onSuggestKey(e);
+      if (!e.defaultPrevented) onKey(e);
+    },
+    paste: onPaste,
+    suggest(text) {
+      // Also run the normal slash, link and checkbox recognisers. The core already recorded the edit.
+      box.dispatchEvent(new InputEvent("input", { data: text, inputType: text ? "insertText" : "deleteContentBackward" }));
+    },
+  });
+
   // The hits of find, drawn under the text (the box keeps its selection to itself while it has not the keyboard).
   function drawFound() {
     const { ranges, at } = found, value = box.value;
@@ -1536,6 +1571,7 @@ export function createEditor(opts) {
   function park() {
     if (!placed) return;
     close();
+    visual.detach();
     placed = null;
     el.insertBefore(field, picker);
     field.hidden = true;
@@ -1574,16 +1610,17 @@ export function createEditor(opts) {
     if (!staged || core.composing()) return;
     park();
     core.narrow(from, to);
-    placed = { scope: kind, was: box.value };
+    placed = { scope: kind, was: box.value, mono };
     box.setAttribute("aria-label", label);
     box.setAttribute("data-scope", kind);
     box.toggleAttribute("data-mono", mono);
     field.hidden = false;
     anchor.replaceWith(field);
     const at = Math.max(0, Math.min(caret, box.value.length));
-    autosize();
-    box.focus({ preventScroll: true });
     box.setSelectionRange(at, at);
+    if (!mono) visual.render(true);
+    autosize();
+    focusField();
     if (app()) field.scrollIntoView?.({ block: "nearest" });
     reveal();
     paintTools();
@@ -1600,6 +1637,7 @@ export function createEditor(opts) {
 
   // Closes the window: {from, to, was, now} of the document, or null when there is none.
   function shut() {
+    visual.capture();
     const range = core.window();
     const done = range && placed ? { ...range, was: placed.was, now: box.value } : null;
     core.widen();
@@ -1617,6 +1655,8 @@ export function createEditor(opts) {
 
   // Where the character at box offset `pos` stands on the screen: {x, y (its top), height}.
   function pointOf(pos) {
+    const rich = visual?.pointOf(pos);
+    if (rich) return rich;
     const z = opts.zoom?.() || 1, at = topOf(pos), rect = box.getBoundingClientRect();
     return { x: rect.left + (at.left - box.scrollLeft) * z, y: rect.top + (at.top - box.scrollTop) * z, height: at.height * z };
   }
@@ -1628,7 +1668,7 @@ export function createEditor(opts) {
     if (!found) return false;
     core.apply({ at: found.from, del: box.value.slice(found.from, found.to), ins: found.text, before: here(),
       after: [found.caret, found.caret] });
-    box.focus({ preventScroll: true });
+    focusField();
     return true;
   }
 
@@ -1647,6 +1687,7 @@ export function createEditor(opts) {
     el, box, core, cmd, pointOf, tableChange, onTable: null, onPick: null, showAt: null, lineMove,
     keys: null, tool: null, outside: null,
     stage, open, shut, move, scope,
+    visual: visual.element, atEdge: visual.atEdge, breakAt: visual.breakAt, capture: visual.capture, selectText: visual.selectText, visibleText: visual.text,
     windowed: () => core.window(),
     field: () => field,
     takeFiles,
@@ -1658,12 +1699,12 @@ export function createEditor(opts) {
       openGrid(found);
     },
     // After the block view: the caret where it was, in sight.
-    show: () => { box.focus({ preventScroll: true }); reveal(true); refresh(); },
+    show: () => { focusField(); reveal(true); refresh(); },
     value: () => core.value(),
     dirty: () => core.dirty(),
     markSaved: (text) => core.markSaved(text),
     reset: (text) => core.reset(text),
-    focus: () => box.focus({ preventScroll: true }),
+    focus: focusField,
     fit,
     caretLine,
     // Where the caret stands, in the document's lines and columns (UTF-16 units, as Notepad counts); null when no
@@ -1681,7 +1722,7 @@ export function createEditor(opts) {
         if (staged && !placed) return;
         const [s, e] = here();
         change(s, box.value.slice(s, e), text, [s + text.length, s + text.length]);
-        box.focus({ preventScroll: true });
+        focusField();
       });
     },
     setWrap(on) {
@@ -1695,7 +1736,7 @@ export function createEditor(opts) {
     // The caret on the start of a source line, shown near the top (a click in the preview, a heading).
     gotoLine(line) {
       const at = offsetOfLine(box.value, line);
-      box.focus({ preventScroll: true });
+      focusField();
       box.setSelectionRange(at, at);
       reveal(true);
       refresh();

@@ -25,7 +25,7 @@ comes after this one (it uses the status bar and the flush of this design).
 |---|---|
 | S1 | **Autosave is the existing `save` action, sent by a timer.** Same route, same sha check, same refusals. Two new request fields: `auto: true` (sent by the timer) and `settle: true` (index the warehouse now). No second write path. |
 | S2 | **Debounce 2 s after the last change, at most 15 s of continuous typing between saves.** One save in flight per page; what was typed meanwhile is sent when the reply is in. |
-| S3 | **A save never touches the text box.** It sends `edit.blocks.settled()` (the text as it will be, computed) and never calls `settle()`. So it may run during an IME composition and while a block or cell window is open. Only `Ctrl+S` and a flush that leaves the page call `settle()` first, through `core.later`. |
+| S3 | **A save never touches the text box.** It sends `edit.blocks.settled()` (the text as it will be, computed) and never calls `settle()`. The timer waits for an active IME composition to finish. A block or cell window can stay open. Only `Ctrl+S` and a flush that leaves the page call `settle()` first, through `core.later`. |
 | S4 | **A conflict stops autosave for that page until the person chooses.** 409 `stale` → the existing bar (`내 글 복사` · `최신 내용 불러오기` · `내 글로 덮어쓰기`), no retry. One exception, not a choice: when the server's text is exactly what this window sent last (a reply that was lost), the sha is adopted and the save goes on. |
 | S5 | **Drafts stay, as the net for every state in which the save cannot land** (conflict, sync running, server unreachable, a refusal, a held AI proposal). In the normal path no draft is written any more. The word on screen changes from `초안 보관됨` to `임시 보관` (it collided with `AI 초안`). |
 | S6 | **`확정` is not changed by autosave** (as today's `저장`: `test_save_keeps_reviewed` stays). What changes is that it is said: a line under the bar while a `확정` page is being edited, and the version history marks the text as it was when editing began. Owner question Q1 has the alternative. |
@@ -387,12 +387,10 @@ restored (4.1: the approval is never changed by a side door).
 - An open cell with an unescaped bar: `settled()` differs from `value()`; `sent = settled()`
   and `unsaved` compares `settled()`, so there is no save loop. When the cell closes the text
   becomes what was sent: nothing to save.
-- IME: Korean keeps a syllable "composing" until the next key, so waiting for
-  `compositionend` would hold the save for as long as the person pauses. The timer save reads
-  the box (allowed during a composition) and writes nothing to it. The composing syllable is in
-  what is sent; if the IME then changes it, that is a change like any other. `markSaved` during
-  a composition only sets the baseline (it already passes `composing` on). `Ctrl+S` keeps its
-  `core.later` (it settles).
+- Korean input can pause in the middle of a syllable. Timer saves, retries and draft writes
+  wait for composition to finish. They then read the current value, including any edits made
+  before a cancelled composition. A cancelled replacement restores the selected text.
+  Manual saves use the same composition queue.
 - Uploads: while `ed.uploading()` the text holds a placeholder; the timer re-arms itself, the
   15 s cap does not apply. `beforeunload` prompts while an upload runs.
 - A page too big to draw opens in 원문 as today; nothing here depends on the view.
@@ -538,7 +536,7 @@ Edits to make in that document when it is implemented after this one:
 |---|---|---|
 | B1 | Type, stop | `고치는 중…` → `저장됨` within ~2.5 s; the file on disk has the text; no toast |
 | B2 | Type without pause 40 s | at least two saves (15 s cap); typing never stutters, caret never moves |
-| B3 | Korean: type `한`, stop with the syllable still composing | saved with `한`; go on typing `글`: no lost or doubled jamo; Ctrl+Z steps unchanged |
+| B3 | Korean: type `한`, stop with the syllable still composing | wait for commit, then save the final syllable. Cancel a replacement and verify the original text and undo history. |
 | B4 | Block view: open a table cell, type `a|b`, wait | saved file has `a\|b`; the cell stays open, caret in place |
 | B5 | Type, click another page at once | no dialog; the first page's file has the text |
 | B6 | Type, switch to 질문 view; type, switch project | saved; coming back shows `저장됨` |

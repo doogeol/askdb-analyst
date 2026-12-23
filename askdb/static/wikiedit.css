@@ -102,7 +102,6 @@
 .wk-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:0 var(--wk-pad) var(--sp-3)}
 .wk-bar>.grow{flex:1}
 .wk-modes{flex:none}
-.wk-modes .seg label[title]{cursor:default}
 .wk-state{display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--f-meta);color:var(--ink2)}
 .wk-state[data-tone=error]{color:var(--ink);font-weight:var(--w-med)}
 .wk-state[data-tone=wait]{color:var(--ink)}
@@ -153,9 +152,6 @@
 .wk-toolbar[data-more]{-webkit-mask-image:linear-gradient(to right,Canvas calc(100% - var(--sp-6)),transparent);mask-image:linear-gradient(to right,Canvas calc(100% - var(--sp-6)),transparent)}
 
 /* the reason 나란히 is off, shown when it is focused, hovered or tapped */
-.wk-modehelp{order:99;flex:1 0 100%;margin:0;font:var(--f-meta);color:var(--ink2)}
-.wk-modehelp[hidden]{display:none}
-.wk-modes input[aria-disabled=true]+span{opacity:.45;cursor:default}
 
 /* the foot bar of the editing modes: the hint, the counts, 확정 */
 .wk-foot-edit{align-items:center;justify-content:flex-start}
@@ -562,9 +558,15 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 @media (pointer:coarse){.wk-handle{display:none}}
 
 /* the bar over picked words */
-.wk-mini{position:fixed;z-index:var(--z-pop);display:flex;gap:2px;padding:2px;background:var(--bg-raised);color:var(--ink);border:1px solid var(--line-btn);border-radius:var(--r-2);box-shadow:var(--e-2)}
-.wk-mini>.btn{border-color:transparent;min-width:var(--ctl-sm)}
+.wk-mini{position:fixed;max-width:calc(100vw - 16px);overflow-x:auto;scrollbar-width:thin;z-index:var(--z-pop);display:flex;gap:2px;padding:2px;background:var(--bg-raised);color:var(--ink);border:1px solid var(--line-btn);border-radius:var(--r-2);box-shadow:var(--e-2)}
+.wk-mini>.btn{flex:none;border-color:transparent;min-width:var(--ctl-sm)}
+.wk-mini>.btn[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
+@media(forced-colors:active){.wk-mini>.btn[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
 @media (pointer:coarse){.wk-mini>.btn{min-width:40px;min-height:40px}}
+/* On narrow screens the same actions remain available in the selection menu. */
+@media (max-width:425px){.wk-mini>[data-key="wk-mini-code"]{display:none}}
+@media (max-width:383px){.wk-mini>[data-key="wk-mini-strike"]{display:none}}
+@media (max-width:345px){.wk-mini>[data-key="wk-mini-link"]{display:none}}
 @media print{.wk-mini,.wk-handle{display:none}}
 
 /* Several notes at once (wikitree.js): picked rows, cut rows, the tool row and the bar of the picked. */
@@ -619,3 +621,21 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 
 .wk-turn:not([hidden]){display:flex;align-items:center;justify-content:space-between;flex:none;gap:var(--sp-1);padding:var(--sp-1) 0;border-block:1px solid var(--line);font:var(--f-meta);font-variant-numeric:tabular-nums}
 .wk-turn .btn{min-height:32px}
+
+/* The active paragraph uses the same measures, type scale and spacing as the rendered page.
+   Its selection and caret have one text-only editing host. The source field is kept for undo. */
+.wk-stage .wk-editor.wk-rich-active{display:block;min-width:0;max-width:var(--measure);padding:0;margin:0;border:0;background:transparent;border-radius:var(--r-1)}
+.wk-stage .wk-rich-active>.wk-text[hidden]{display:none}
+.wk-stage .wk-rich-body{display:block;min-width:0;outline:none;white-space:pre-wrap;overflow-wrap:anywhere;cursor:text;caret-color:var(--accent);-webkit-user-select:text;user-select:text}
+.wk-stage .wk-rich-body:focus-visible::before{content:"";position:absolute;left:calc(-1 * var(--sp-3));top:0;bottom:0;width:2px;border-radius:1px;background:var(--accent)}
+.wk-stage .wk-rich-document>*,.wk-stage .wk-rich-document>:is(h1,h2,h3,h4,h5,h6){margin:0}
+.wk-stage .wk-rich-document>:is(h1,h2,h3,h4,h5,h6){text-wrap:balance}
+.wk-stage .wk-rich-document>*+*{margin-top:var(--sp-2)}
+.wk-stage .wk-rich-document>.md-code{display:inline}
+.wk-stage .wk-rich-document,.wk-stage .wk-rich-document>:empty{min-height:1lh}
+.wk-stage .wk-rich-link{color:var(--accent);text-decoration:underline;text-underline-offset:.17em}
+.wk-stage .wk-cellslot>.wk-editor.wk-rich-active{flex:1;min-width:6ch;max-width:none}
+.wk-stage .wk-cellslot .wk-rich-body:focus-visible::before{display:none}
+.wk-stage :is(td,th):has(.wk-rich-body:focus){outline:2px solid var(--accent);outline-offset:-2px}
+.wk-stage .md>.wk-editor.wk-rich-active:has(.wk-rich-document>:is(h1,h2,h3,h4)):not(:first-child){margin-top:var(--sp-4);margin-bottom:calc(-1 * var(--sp-1))}
+@media(forced-colors:active){.wk-stage .wk-rich-body:focus-visible{outline:2px solid Highlight}}

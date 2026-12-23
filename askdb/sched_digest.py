@@ -151,7 +151,6 @@ def _to_chat(run, pieces: list, body: str) -> None:
     store = sched_run.chat_store(run.project, run.hub)
     state = sched.state_of(run.project, run.job["id"])
     cid = sched_run.chat_for(store, run.job, state)
-    sched.update_state(run.project, run.job["id"], chats=[*(c for c in state["chats"] if c != cid), cid])
     refs = "\n".join(f"- 구독 {one_line(item['from'])} — {one_line(item['title'])}" for item, _ in pieces)
     store.append(cid, {"id": secrets.token_hex(4), "question": run.job["instruction"], "at": sched_wiki.sched_when.stamp(
         sched_wiki.sched_when.now()), "text": f"{body}\n\n{refs}", "assumptions": [], "clarification": None,
@@ -159,6 +158,8 @@ def _to_chat(run, pieces: list, body: str) -> None:
         "error": None, "backend": run.choice.backend, "model": run.choice.model or "", "effort": None,
         "seconds": 0.0, "digest": None, "sources": [], "job": run.job["id"],  # digest None: not told to later turns
         "from_peer": sorted({item["peer"] for item, _ in pieces})})
+
+    sched_run.remember_chat(run, cid)
 
 
 async def step(run, found: list[dict]) -> None:

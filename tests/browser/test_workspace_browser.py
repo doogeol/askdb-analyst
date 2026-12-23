@@ -224,7 +224,7 @@ def editing_note(workspace, tmp_path):
         branch.click()
     row = page.locator('[data-key="wk-p drafts/memo.md"]')
     row.click()
-    page.click(".wk-modes label:has-text('마크다운')")
+    page.click(".wk-modes label:has-text('코드편집')")
     box = page.locator("textarea.wk-text").first
     box.wait_for()
     return page, note, row, box
@@ -763,7 +763,7 @@ def test_wiki_delete_unsaved_ai_document_from_editor(workspace, tmp_path, width)
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("request", lambda req: mutations.append(req.url) if req.method == "POST" and "/wiki/" in req.url else None)
     page.evaluate("(path) => {location.hash = '#/shop/wiki/' + path;}", path)
-    page.click(".wk-modes label:has-text('마크다운')")
+    page.click(".wk-modes label:has-text('코드편집')")
     editor = page.locator("textarea.wk-text").first
     editor.fill("")  # It cannot be saved. The trash should keep the last saved file.
     page.locator("[data-key=wk-delete-page]:visible").click(timeout=3500)

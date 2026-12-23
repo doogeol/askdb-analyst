@@ -22,7 +22,8 @@ const STARTS = {
   encyclopedia: ["고른 자료를 바탕으로 주제별 백과사전 문서를 만들어 줘. 문서마다 개요와 주요 사실을 적고 근거를 표시해 줘.",
     "제품과 기능마다 문서를 하나씩 만들어 줘. 같은 내용은 한 곳에만 적고 서로 연결해 줘.",
     "지난번 이후 바뀐 자료만 살펴서 관련 문서를 고쳐 줘. 근거가 없는 내용은 적지 마."],
-  ask: ["지난 실행 이후 바뀐 자료를 요약하고, 확인이 필요한 점을 알려 줘.",
+  ask: ["지난 24시간 동안 받은 메일을 주제별로 요약해 줘. 회신이 필요한 일과 기한, 근거 메일을 함께 적어 줘.",
+    "지난 실행 이후 바뀐 자료를 요약하고, 확인이 필요한 점을 알려 줘.",
     "이번 주에 눈에 띄는 변화와 그 근거를 표로 정리해 줘.",
     "자료에서 서로 어긋나는 내용이 있는지 찾아서 알려 줘."],
   digest: ["지난 실행 뒤 바뀐 구독 내용을 짧게 요약해 줘.",
@@ -196,13 +197,26 @@ function workerList(crew) {
 // Schedules use the server PC's wall clock even for a browser in a different zone.
 const localTime = (stamp) => stamp ? `${stamp.slice(0, 10)} ${stamp.slice(11, 19)} (UTC${stamp.slice(19)})` : "";
 
+function resultLink(result, key) {
+  if (!result || result.undone) return null;
+  if (result.chat_id) return h("a", { href: app.hashOf("ask", result.chat_id), "data-key": key }, "저장한 대화 열기");
+  if (result.wiki_page) return h("a", { href: app.hashOf("wiki", { rest: result.wiki_page.split("/") }), "data-key": key }, "저장한 위키 열기");
+  return null;
+}
+
 function statusLine(job) {
   const { status } = job;
   const running = status.running;
+  const { chat_folder: chat, wiki_folder: wiki } = job.target;
+  const location = chat ? `대화 / ${status.chat_path || chat}` : `위키 / ${wiki}`;
+  const suggested = !chat && job.kind !== "ask" && job.mode === "suggest";
   return h("div", { class: "ag-status" },
     h("p", { class: "small num" }, status.next_due ? status.line.replace(/ · (다음 .*|곧 시작)$/, "") : status.line),
     status.next_due && h("p", { class: "small muted num", "data-key": "job-next" },
       `${status.catching ? "놓친 실행 보충" : "다음 실행"} ${localTime(status.next_due)}`),
+    h("div", { class: "small ag-destination" },
+      h("span", null, `${suggested ? "제안 검토 후 저장" : "자동 저장"} · ${location}`),
+      resultLink(status.last_run, `job-${job.id}-result`)),
     running && h("p", { class: "small muted num" }, running.total ? `${num(running.done)}/${num(running.total)} 단계` : "실행 중"),
     running?.workers && workerList(running.workers),
     !running && status.estimate && h("p", { class: "small muted", "data-key": "ag-estimate" }, status.estimate),
@@ -278,24 +292,31 @@ function capForm() {
 // --- the form (새 예약 작업 and 설정), design §2.1 items 1-8 -------------------------------------
 
 function blank(defaults) {
-  return { name: "", enabled: true, model: "", keep: 30, digestChat: false, kind: list.kinds.find((k) => k.ready)?.id || "", instruction: "", sources: [], wiki: [], subs: [], folder: "",
+  const kind = list.kinds.some((k) => k.id === "ask" && k.ready) ? "ask" : list.kinds.find((k) => k.ready)?.id || "";
+  return { name: "", enabled: true, model: "", keep: 30, kind, instruction: "", sources: [], wiki: [], subs: [], folder: "",
+    askWiki: false, digestChat: false, chatId: "", wikiPick: "",
     chat: defaults.target_chat, same_chat: false, every: "24h", at: "07:00", day: 0, hours: 3, limit: false,
     since: "07:00", until: "22:00", catch_up: true, mode: "suggest", connection: "", budget: { ...defaults.budget } };
 }
 
 function fromJob(job) {
   const when_ = job.when, window_ = when_.window;
-  return { ...blank(list.defaults), model: job.model || "", keep: job.keep, digestChat: !!job.target.chat_folder, name: job.name, kind: job.kind, instruction: job.instruction,
+  return { ...blank(list.defaults), model: job.model || "", keep: job.keep, name: job.name, kind: job.kind, instruction: job.instruction,
+    askWiki: job.kind === "ask" && !!job.target.wiki_folder, digestChat: job.kind === "digest" && !!job.target.chat_folder,
+    chatId: job.target.chat_folder_id || "", wikiPick: options.wiki_folders.includes(job.target.wiki_folder) ? job.target.wiki_folder : "",
     sources: [...job.inputs.sources], wiki: [...job.inputs.wiki], subs: [...job.inputs.subs], folder: job.target.wiki_folder || "",
     chat: job.target.chat_folder || list.defaults.target_chat, same_chat: !!job.same_chat, every: when_.every,
     at: when_.at || "07:00", day: when_.day ?? 0, hours: when_.hours ?? 3, limit: !!window_, since: window_?.from || "07:00",
-    until: window_?.to || "22:00", catch_up: when_.catch_up, mode: job.mode, connection: job.connection || "",
+    until: window_?.to || "22:00", catch_up: when_.catch_up, connection: job.connection || "",
+    // Creating a new answer note never grants permission to auto-edit existing pages after switching tasks.
+    mode: job.kind === "ask" && job.target.wiki_folder ? "suggest" : job.mode,
     budget: { ...job.budget } };
 }
 
-const isChat = (kind) => kind === "ask";
 const isDigest = (kind) => kind === "digest";  // reads subscriptions and nothing else (§9.4)
-const writesChat = (v) => isChat(v.kind) || (isDigest(v.kind) && v.digestChat);
+const writesChat = (v) => (v.kind === "ask" && !v.askWiki) || (isDigest(v.kind) && v.digestChat);
+const selectedChat = (v) => options.chat_folders?.find((folder) => folder.id === v.chatId);
+const missingChat = "저장할 대화 폴더를 찾을 수 없습니다. 다른 폴더를 선택하세요.";
 const folderDefault = (v) => `${list.defaults.target_wiki}/${v.name.trim() || "<이름>"}`;
 
 // The `when` of the contract: only what the chosen interval uses.
@@ -306,12 +327,19 @@ export function whenOf(v) {
     catch_up: v.catch_up };
 }
 
+function targetOf(v) {
+  if (!writesChat(v)) return { wiki_folder: v.wikiPick || v.folder.trim() || `${list.defaults.target_wiki}/${v.name.trim()}`, chat_folder: null };
+  if (!v.chatId) return { wiki_folder: null, chat_folder: v.chat.trim() || list.defaults.target_chat };
+  const folder = selectedChat(v);
+  if (!folder) throw new Error(missingChat);
+  return { wiki_folder: null, chat_folder: folder.title, chat_folder_id: folder.id };
+}
+
 function bodyOf(v, creating) {
   const body = { kind: v.kind, model: v.model.trim() || null, keep: Number(v.keep), name: v.name.trim(), instruction: v.instruction,
     inputs: isDigest(v.kind) ? { sources: [], wiki: [], subs: v.subs } : { sources: v.sources, wiki: v.wiki, subs: [] },
-    target: writesChat(v) ? { wiki_folder: null, chat_folder: v.chat.trim() || list.defaults.target_chat }
-      : { wiki_folder: v.folder.trim() || `${list.defaults.target_wiki}/${v.name.trim()}`, chat_folder: null },
-    when: whenOf(v), mode: v.mode, connection: v.connection || null, same_chat: v.same_chat,
+    target: targetOf(v), when: whenOf(v), mode: v.kind === "ask" && v.askWiki ? "auto" : v.mode,
+    connection: v.connection || null, same_chat: writesChat(v) && v.same_chat,
     budget: { ...v.budget } };
   // Existing jobs have an immediate on/off switch, independent of the settings draft.
   return creating ? { ...body, enabled: v.enabled } : body;
@@ -372,26 +400,55 @@ function jobFields(v, p, creating) {
   const limits = list.limits || { instruction: 4000 };
 
   const paintSummary = () => {
-    const found = options.connections.find((c) => c.id === v.connection);
-    summary.textContent = v.connection && !found ? "저장한 연결을 사용할 수 없습니다." : found ? `자료 조각과 지시가 ${found.name}${particle(found.name)} 전송됩니다.`
+    const found = v.connection ? options.connections.find((c) => c.id === v.connection) : options.default_connection;
+    summary.textContent = v.connection && !found ? "저장한 연결을 사용할 수 없습니다." : found?.name ? `자료 조각과 지시가 ${found.name}${particle(found.name)} 전송됩니다.`
       : "자료 조각과 지시가 설정에서 정한 AI 연결로 전송됩니다.";
     fill(warning, v.connection && !found && callout("warn", "저장한 연결이 꺼져 있습니다. 다른 연결을 고르세요."),
-      found && found.reason && callout(found.ready ? "warn" : "crit", h("p", { class: "message" }, found.reason)));
+      found && (!found.ready || found.reason) && callout(found.ready ? "warn" : "crit",
+        h("p", { class: "message" }, found.reason || "아래 AI 연결에서 사용 가능한 연결을 고르세요."),
+        { head: !found.ready && "현재 연결로 예약 작업을 실행할 수 없습니다" }));
   };
 
+  const pathHint = (path) => path?.length > 15 ? `선택한 위치 · ${path}` : "";
   const paintTarget = () => {
-    const chatChoice = isDigest(v.kind) && check(`${p}-digest-chat`, "대화에 저장", v.digestChat,
-      (on) => { v.digestChat = on; paintTarget(); });
-    mode.hidden = writesChat(v);
-    if (writesChat(v)) {
-      fill(target, chatChoice,
-        field(`${p}-chat`, "대화 폴더", h("input", { type: "text", class: "input", id: `${p}-chat`, value: v.chat, maxlength: "60",
-          "data-key": `${p}-chat`, oninput: (e) => { v.chat = e.target.value; } })),
-        check(`${p}-same`, "한 대화에 이어서 쓰기", v.same_chat, (on) => { v.same_chat = on; }));
+    const chat = writesChat(v);
+    const ask = v.kind === "ask";
+    mode.hidden = chat || ask;
+    keep.hidden = !chat;
+    const choice = ask ? h("div", { class: "ag-save-choice", role: "radiogroup", "aria-label": "자동 저장 위치" },
+      [["chat", "대화"], ["wiki", "위키"]].map(([value, label]) => h("label", { class: "check" },
+        h("input", { type: "radio", name: `${p}-save`, value, checked: chat === (value === "chat"),
+          "data-key": `${p}-save-${value}`, onchange: () => { v.askWiki = value === "wiki"; paintTarget(); } }), label)))
+      : isDigest(v.kind) && check(`${p}-digest-chat`, "대화에 저장", v.digestChat, (on) => { v.digestChat = on; paintTarget(); });
+    if (chat) {
+      const folders = options.chat_folders || [];
+      const current = selectedChat(v);
+      const paths = new Map();
+      for (const { path } of folders) paths.set(path, (paths.get(path) || 0) + 1);
+      const label = (f) => paths.get(f.path) > 1 ? `${f.path} (${f.id})` : f.path;
+      const picker = h("select", { class: "input", id: `${p}-chat-picker`, "data-key": `${p}-chat-picker`,
+        onchange: (e) => { v.chatId = e.target.value; paintTarget(); } },
+      h("option", { value: "", selected: !v.chatId }, "최상위 폴더 이름 직접 입력"),
+      v.chatId && !current && h("option", { value: v.chatId, selected: true, disabled: true }, `${v.chat} (찾을 수 없음)`),
+      folders.map((f) => h("option", { value: f.id, selected: f.id === v.chatId }, label(f))));
+      fill(target, choice, (folders.length > 0 || v.chatId) && field(`${p}-chat-picker`, "대화 폴더", picker, current && pathHint(label(current))),
+        v.chatId && !current && callout("crit", missingChat),
+        !v.chatId && field(`${p}-chat`, "최상위 대화 폴더 이름", h("input", { type: "text", class: "input", id: `${p}-chat`,
+          value: v.chat, maxlength: "60", placeholder: list.defaults.target_chat, "data-key": `${p}-chat`,
+          oninput: (e) => { v.chat = e.target.value; } }), "같은 이름의 최상위 폴더가 없으면 저장할 때 만듭니다."),
+        check(`${p}-same`, "한 대화에 이어서 쓰기", v.same_chat, (on) => { v.same_chat = on; }),
+        h("p", { class: "help" }, "선택을 해제하면 실행할 때마다 새 대화를 만듭니다."));
     } else {
+      const picker = h("select", { class: "input", id: `${p}-wiki-picker`, "data-key": `${p}-wiki-picker`,
+        onchange: (e) => { v.wikiPick = e.target.value; paintTarget(); } },
+      h("option", { value: "", selected: !v.wikiPick }, "폴더 경로 직접 입력"),
+      options.wiki_folders.map((f) => h("option", { value: f, selected: f === v.wikiPick }, f)));
       const input = h("input", { type: "text", class: "input", id: `${p}-folder`, value: v.folder, maxlength: "200",
         placeholder: folderDefault(v), "data-key": `${p}-folder`, oninput: (e) => { v.folder = e.target.value; } });
-      fill(target, chatChoice, field(`${p}-folder`, "위키 폴더 (이 작업이 관리합니다)", input, "비워 두면 백과/<작업 이름>에 씁니다."));
+      fill(target, choice,
+        options.wiki_folders.length > 0 && field(`${p}-wiki-picker`, "위키 폴더", picker, pathHint(v.wikiPick)),
+        !v.wikiPick && field(`${p}-folder`, "위키 폴더 경로", input, "예) 업무/메일 요약. 없는 폴더는 만들고, 비우면 백과/<작업 이름>에 씁니다."),
+        ask && h("p", { class: "help" }, "실행할 때마다 새 위키 노트에 답변을 자동 저장합니다. 기존 노트는 그대로 둡니다."));
     }
   };
 
@@ -430,6 +487,7 @@ function jobFields(v, p, creating) {
         (on) => { v.subs = toggle(v.subs, sub.id, on); }, { disabled: !sub.ai_ok && !v.subs.includes(sub.id) })))
       : h("p", { class: "help" }, "읽을 구독이 아직 없습니다. 내 구독에서 추가하세요."),
   ] : [
+    v.kind === "ask" && h("p", { class: "help" }, "선택하지 않으면 프로젝트 전체를 사용합니다. 최신 메일을 요약하려면 예약 시각 전에 메일 자료를 동기화하세요."),
     missing("sources", v.sources, options.sources.map((s) => s.name)),
     missing("wiki", v.wiki, options.wiki_folders),
     options.sources.length > 0 && h("div", { class: "ag-checks", role: "group", "aria-label": "자료" },
@@ -450,12 +508,12 @@ function jobFields(v, p, creating) {
   const number = (key, name, label) => field(`${p}-${key}`, label, h("input", { type: "number", class: "input", id: `${p}-${key}`,
     min: "1", step: "1", value: String(v.budget[name] ?? ""), "data-key": `${p}-${key}`,
     oninput: (e) => { v.budget[name] = Number(e.target.value); } }));
+  const keep = field(`${p}-keep`, "보관할 대화 (1~365개)", h("input", { type: "number", class: "input", id: `${p}-keep`,
+    min: 1, max: 365, value: v.keep, "data-key": `${p}-keep`, oninput: (e) => { v.keep = e.target.value; } }),
+    "질문 작업은 한도를 넘으면 오래된 대화부터 삭제합니다.");
   const limit = group("한도", h("div", { class: "row ag-inline" }, number("calls-run", "calls_run", "한 번에 모델 호출 (회)"),
     number("calls-day", "calls_day", "하루 모델 호출 (회)"), number("pages-run", "pages_run", "한 번에 바꿀 문서 (개)"),
-    number("tokens-run", "out_tokens_run", "한 번에 출력할 토큰 (추정)"),
-    field(`${p}-keep`, "보관할 대화 (1~365개)", h("input", { type: "number", class: "input", id: `${p}-keep`,
-      min: 1, max: 365, value: v.keep, "data-key": `${p}-keep`, oninput: (e) => { v.keep = e.target.value; } }),
-      "질문 작업은 한도를 넘으면 오래된 대화부터 삭제합니다.")));
+    number("tokens-run", "out_tokens_run", "한 번에 출력할 토큰 (추정)"), keep));
 
   const select = h("select", { class: "input", id: `${p}-conn`, "data-key": `${p}-conn`,
     onchange: (e) => { v.connection = e.target.value; paintSummary(); } },
@@ -471,14 +529,15 @@ function jobFields(v, p, creating) {
   paintSummary();
   return h("div", { class: "stack ag-form" },
     kinds,
+    warning,
     creating && check(`${p}-enabled`, "예약 사용", v.enabled, (on) => { v.enabled = on; }),
     h("div", { class: "field" }, h("label", { for: `${p}-text` }, "지시"), text, counter, starts),
     read,
     group("쓸 곳", target),
-    group("언제", schedule, h("p", { class: "help" }, `askdb 실행 PC 시간대 (UTC${list.local_time.slice(19)}) · 저장한 설정은 다음 실행부터 적용됩니다.`)),
+    group("언제", schedule, h("p", { class: "help" }, `askdb가 실행 중인 PC의 시각(UTC${list.local_time.slice(19)})을 기준으로 합니다. 앱을 껐다면 놓친 실행 설정을 따릅니다.`)),
     mode,
     limit,
-    field(`${p}-conn`, "AI 연결", select), warning,
+    field(`${p}-conn`, "AI 연결", select),
     field(`${p}-model`, "모델 ID (선택)", h("input", { type: "text", class: "input", id: `${p}-model`,
       value: v.model, maxlength: 200, "data-key": `${p}-model`, autocomplete: "off",
       oninput: (e) => { v.model = e.target.value; } }), "비워 두면 선택한 연결의 모델을 사용합니다."),
@@ -502,7 +561,8 @@ async function openNew(button) {
     onSubmit: () => busy(save, async () => {
       const reply = await api("/sched", "POST", bodyOf(v, true));
       dialog.close();
-      say(`${reply.job.name} 작업을 만들었습니다.`);
+      const due = reply.job.status?.next_due;
+      say(due ? `${reply.job.name} 작업을 만들었습니다. 다음 실행은 ${localTime(due)}입니다.` : `${reply.job.name} 작업을 만들었습니다.`);
       await load();
     }).catch((error) => dialog.setError(error)),
   });
@@ -536,12 +596,13 @@ function paintJob() {
     jobTab === "runs" ? runList() : jobTab === "proposals" ? proposalList() : settingsTab());
 }
 
-const pageLink = (page) => h("a", { href: app.hashOf("wiki", { rest: page.split("/") }) }, page);
+const pageLink = (page, key) => h("a", { href: app.hashOf("wiki", { rest: page.split("/") }), "data-key": key }, page);
 
-function pageNames(word, pages) {
+function pageNames(word, pages, runId) {
   if (!pages.length) return null;
   const shown = pages.slice(0, PAGES_SHOWN);
-  return h("p", { class: "small ag-pages" }, `${word}: `, shown.map((page, i) => [i ? ", " : "", pageLink(page)]),
+  return h("p", { class: "small ag-pages" }, `${word}: `, shown.map((page, i) => [i ? ", " : "",
+    pageLink(page, runId && !i ? `run-${runId}-result` : null)]),
     pages.length > shown.length && ` 외 ${num(pages.length - shown.length)}개`);
 }
 
@@ -556,11 +617,13 @@ function runList() {
         h("span", { class: "chip" }, TRIGGERS[run.trigger] || run.trigger),
         h("span", { class: `chip ${RESULT_TONES[run.result] || ""}`.trim() }, run.word),
         run.undone && h("span", { class: "chip" }, "되돌림")),
-      h("p", { class: "small muted num" }, [`모델 호출 ${num(run.calls)}회`, `새 문서 ${num(pages.created.length)}개`,
-        `바꾼 문서 ${num(pages.updated.length)}개`, `제안 ${num(pages.proposed.length)}개`].join(" · ")),
+      h("p", { class: "small muted num" }, run.chat_id ? `모델 호출 ${num(run.calls)}회` :
+        [`모델 호출 ${num(run.calls)}회`, `새 문서 ${num(pages.created.length)}개`,
+          `바꾼 문서 ${num(pages.updated.length)}개`, `제안 ${num(pages.proposed.length)}개`].join(" · ")),
+      run.chat_id && h("p", { class: "small ag-destination" }, resultLink(run, `run-${run.id}-result`)),
       run.delay && h("p", { class: "small muted" }, run.delay),
       run.error && h("p", { class: "small ag-reason" }, run.error),
-      pageNames("새 문서", pages.created), pageNames("바꾼 문서", pages.updated), pageNames("제안", pages.proposed),
+      pageNames("새 문서", pages.created, run.id), pageNames("바꾼 문서", pages.updated), pageNames("제안", pages.proposed),
       pages.skipped.length > 0 && h("ul", { class: "ag-skipped" }, pages.skipped.map((skip, i) => h("li", { class: "row" },
         h("span", { class: "small grow" }, `${skip.page}: ${skip.reason}`),
         btn("다시 맡기기", (e) => busy(e.currentTarget, () => reclaim(job, skip.page)).catch(app.fail),

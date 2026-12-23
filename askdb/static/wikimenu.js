@@ -100,12 +100,12 @@ export function createComfort({ ed, blocks }) {
   const inCell = () => ed.scope() === "cell";
   const selected = () => box.selectionStart !== box.selectionEnd;
   const later = (work) => () => ed.core.later(work);
-  const then = (work) => () => ed.core.later(() => { work(); box.focus({ preventScroll: true }); });
+  const then = (work) => () => ed.core.later(() => { work(); ed.focus(); });
 
   // Where the menu that offered the table stood; else under the caret.
   let lastAt = null;
   ed.onPick = (anchor, insert) => openTablePicker(anchor || lastAt || keyboardPoint(box), insert,
-    () => box.focus({ preventScroll: true }));
+    () => ed.focus());
 
   // --- the menus ------------------------------------------------------------------------------------
 
@@ -217,7 +217,7 @@ export function createComfort({ ed, blocks }) {
 
   // The menu of the empty page: what is chosen goes into a new block at the end.
   function pageMenu(at) {
-    const place = (work) => () => blocks.withWindow(() => { work(); box.focus({ preventScroll: true }); });
+    const place = (work) => () => blocks.withWindow(() => { work(); ed.focus(); });
     show([
       { label: "붙여넣기", icon: "doc", key: "wk-ctx-paste", onSelect: place(cmd.paste) },
       "sep", ...inserts(place),
@@ -261,7 +261,7 @@ export function createComfort({ ed, blocks }) {
     cancel();   // a phone that asks for the menu itself: the long press is answered once
     if (e.shiftKey && !touched) return;   // Shift + right click: the browser's own menu (spelling)
     // A finger held on words is the phone's own (picking, magnifying): ours only on an empty line.
-    if (touched && e.target === box && !emptyLine()) return;
+    if (touched && (e.target === box || e.target.isContentEditable) && !emptyLine()) return;
     const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : keyboardPoint(e.target);
     if (ask(e.target, at)) {
       e.preventDefault();
@@ -295,7 +295,7 @@ export function createComfort({ ed, blocks }) {
     timer = setTimeout(() => {
       const at = start;
       start = null;
-      if (!at || (target === box && !emptyLine()) || !target.isConnected) return;
+      if (!at || ((target === box || target.isContentEditable) && !emptyLine()) || !target.isConnected) return;
       if (ask(target, at)) swallowClick();
     }, HOLD_MS);
   }
@@ -332,19 +332,44 @@ export function createComfort({ ed, blocks }) {
   let frame = 0;
   function placeMini() {
     frame = 0;
-    if (!box.isConnected || document.activeElement !== box || !selected() || ed.core.composing()
+    if (!box.isConnected || (document.activeElement !== box && document.activeElement !== ed.visual()) || !selected() || ed.core.composing()
       || !document.getElementById("menu").hidden) { hideMini(); return; }
     if (!mini.isConnected) ed.el.append(mini);
     mini.hidden = false;
-    const finger = matchMedia("(pointer:coarse)").matches;   // under the words: the phone's own bar stands above
-    const p = ed.pointOf(finger ? box.selectionEnd : box.selectionStart);
-    const y = finger || p.y - mini.offsetHeight - 6 < 8 ? p.y + p.height + 6 : p.y - mini.offsetHeight - 6;
-    mini.style.setProperty("left", `${Math.max(8, Math.min(p.x - 16, innerWidth - mini.offsetWidth - 8))}px`);
+    for (const [i, mark] of ["**", "*", "~~", "==", "`"].entries()) {
+      mini.children[i].setAttribute("aria-pressed", String(cmd.marked(mark)));
+    }
+    const finger = matchMedia("(pointer:coarse)").matches;
+    const start = ed.pointOf(box.selectionStart), end = ed.pointOf(box.selectionEnd);
+    const above = start.y - mini.offsetHeight - 6, below = end.y + end.height + 6;
+    // Leave both the selection and the preceding heading legible. Prefer the lower
+    // edge on touch screens, reserving the upper edge for the native selection menu.
+    const visual = ed.visual(), previous = visual?.parentElement?.previousElementSibling;
+    const heading = previous?.matches("h1,h2,h3,h4,h5,h6") && previous.getBoundingClientRect().bottom > above;
+    const under = above < 8 || ((finger || heading) && below + mini.offsetHeight + 8 <= innerHeight);
+    let y = under ? below : above;
+    let x = (under && finger ? end.x : start.x) - 16;
+    if (under && visual) {
+      // A short paragraph can wrap onto a second line on a phone. Clear that
+      // line too, but keep the menu near the selection in a long paragraph.
+      const bottom = visual.getBoundingClientRect().bottom + 3;
+      if (bottom - below < 48 && bottom + mini.offsetHeight + 8 <= innerHeight) y = Math.max(y, bottom);
+      const next = visual.parentElement.nextElementSibling;
+      if (next?.matches("h1,h2,h3,h4,h5,h6") && next.getBoundingClientRect().top < y + mini.offsetHeight + 6) {
+        const range = document.createRange();
+        range.selectNodeContents(next);
+        x = Math.max(x, range.getBoundingClientRect().right + 12);
+      }
+    }
+    mini.style.setProperty("left", `${Math.max(8, Math.min(x, innerWidth - mini.offsetWidth - 8))}px`);
     mini.style.setProperty("top", `${Math.max(8, Math.min(y, innerHeight - mini.offsetHeight - 8))}px`);
   }
   const soon = () => { frame ||= requestAnimationFrame(placeMini); };
+  mini.addEventListener("click", soon);
   for (const name of ["select", "keyup", "pointerup", "input"]) box.addEventListener(name, soon);
   box.addEventListener("blur", hideMini);
+  stage.addEventListener("focusout", hideMini);
+  for (const name of ["pointerup", "keyup", "input"]) stage.addEventListener(name, soon);
   box.addEventListener("keydown", (e) => { if (e.key === "Escape") hideMini(); });
   for (const node of [stage, box]) node.addEventListener("scroll", hideMini, { passive: true });
 

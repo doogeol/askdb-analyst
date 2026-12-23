@@ -18,7 +18,7 @@ PAGES = {"index.html", "askdb.svg", "app.css", "chat.css", "explorer.css",
 SCRIPTS = {"syncwork.js", "syncworkmodel.js", "look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
            "sources.js", "review.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
-           "wikiblocks.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js", "repowiki.js", "github.js",
+           "wikiblocks.js", "wikivisual.js", "wikirichtext.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js", "repowiki.js", "github.js",
            "wikiai.js", "aijobs.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wavediagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
            "wikitext.js", "wikipath.js", "mdx.js", "mdxview.js", "tablewin.js", "wikishare.js", "sharesettings.js", "accesssettings.js", "qrcode.js", "sharemode.js", "remote.js", "searchsettings.js", "wikisettings.js", "wikiconfirm.js", "basis.js",
            "pictures.js", "followups.js", "saved.js", "board.js", "reports.js", "correct.js", "wikinotes.js", "launcher.js", "netsettings.js", "livesettings.js", "set_sync.js", "set_mail.js", "jobs.js", "spectrust.js", "imgread.js", "explorerai.js",
@@ -130,7 +130,7 @@ def test_the_page_and_the_style_sheets_load_nothing_from_outside():
             assert "@import" not in text and "url(" not in text, name
 
 
-WIKI_SCRIPTS = ("wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikimenu.js", "wikimd.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
+WIKI_SCRIPTS = ("wiki.js", "wikivisual.js", "wikirichtext.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikimenu.js", "wikimd.js", "wikiview.js", "wikiblocks.js", "wikifind.js",
                 "wikizoom.js", "wikiimage.js", "wikipaint.js", "wikitext.js", "wikipath.js", "mdx.js", "mdxview.js", "tablewin.js", "wikishare.js", "sharesettings.js", "wikisettings.js")
 
 
@@ -207,6 +207,13 @@ def test_the_wiki_draws_images_in_one_place():
 
 def test_the_wiki_editor_has_no_editable_markup():
     for name, text in static_files().items():  # the text is a textarea's value; nothing is edited as markup
+        if name == "wikivisual.js":
+            # This surface accepts only text. Its formatting is projected from the Markdown source.
+            assert text.count('contenteditable: "plaintext-only"') == 1
+            assert 'body.contentEditable !== "plaintext-only"' in text
+            assert 'body.addEventListener("paste"' in text and 'body.addEventListener("drop"' in text
+            assert "core.apply(" in text and "body.replaceChildren(map.node)" in text
+            text = text.replace('contenteditable: "plaintext-only"', '').replace('body.contentEditable !== "plaintext-only"', '')
         # (ask.js and diff.js only name `[contenteditable]` in a selector, to leave typing alone)
         left = re.sub(r"\[contenteditable\]", "", text.replace("isContentEditable", ""))
         assert "contenteditable" not in left.lower(), name
@@ -249,7 +256,7 @@ def test_blocks_carry_their_last_line():
 
 def test_the_block_view_is_the_default_editing_mode():
     wiki = static_files()["wiki.js"]
-    assert '[["read", "읽기"], ["block", "편집"], ["edit", "마크다운"], ["split", "나란히"]]' in wiki
+    assert '[["read", "읽기"], ["block", "편집"], ["edit", "코드편집"], ["split", "나란히편집"]]' in wiki
     assert 'let lastMode = "block";' in wiki
 
 
@@ -488,7 +495,7 @@ def test_the_keys_dialog_says_what_a_page_cannot_take():
     wiki = static_files()["wiki.js"]
     for line in ("Ctrl+N, Ctrl+T, Ctrl+W는 브라우저의 키라서 askdb가 쓸 수 없습니다. 새 노트는 Alt+Shift+N입니다.",
                  "문서가 열려 있는 동안 Ctrl + +/−/0 과 Ctrl + 휠은 문서 글만 키웁니다. 화면 전체는 브라우저 메뉴의 확대/축소로 바꿉니다.",
-                 "블록 보기에서 전체 선택은 복사용입니다."):
+                 "편집에서는 본문을 직접 고칩니다. 전체 선택을 한 번 더 누르면 복사할 수 있도록 문서 전체를 선택합니다."):
         assert line in wiki, line
 
 

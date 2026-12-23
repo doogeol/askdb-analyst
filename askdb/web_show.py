@@ -44,6 +44,8 @@ def routes(ctx) -> list:
 
     def shows(project, hub, ask, found) -> dict:
         """Answer hook: `entry.shows`, or nothing. A failure here never costs the answer."""
+        if getattr(ask, "scheduled_result", None) is not None:
+            return {}  # repository previews read the working tree outside the selected sync snapshot
         try:
             groups = show.resolve(project, hub, found.text if found else "", ask.question, ask.attachments)
         except Exception:

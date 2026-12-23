@@ -1,5 +1,5 @@
 // The block view of the wiki (design wiki blocks 4, 5): the page as it reads; a block or a table cell that is picked
-// becomes the editor's one textarea, narrowed to its source lines and standing in its place (wikiedit.js). Here is the
+// becomes the visual editor with one underlying source window (wikiedit.js). Here is the
 // drawing, the picking, the keys and the table cells. The page text is data: it is drawn by the caller's `render` as
 // text nodes; every change of it goes through the editor's history.
 import { h, btn, toast } from "./ui.js";
@@ -7,9 +7,9 @@ import * as tables from "./wikitable.js";
 import { linesBefore, offsetOfLine, lineEnd } from "./wikiedit.js";
 import { turnInto, reorder } from "./wikimd.js";
 
-const HELP = "블록을 누르거나 Enter를 누르면 그 자리에서 고칩니다. 위아래 화살표로 블록을 옮깁니다.";
+const HELP = "본문이나 표의 칸을 눌러 바로 고칩니다. 글자를 선택하면 서식을 바꿀 수 있습니다. Esc를 누르면 문단에서 나옵니다.";
 const INERT = ".wk-link, .wk-tag, .md-link, a";
-const PROBE = 12;   // characters before a click that are looked for in the source
+const PROBE = 12;   // fallback for blocks that can only be edited as source
 let seq = 0;
 
 const lineOf = (node) => Number(node.getAttribute("data-line"));
@@ -159,7 +159,8 @@ export function createBlocks({ ed, render, onTask }) {
     const range = mine && ed.windowed();
     if (!range) { mine = null; ed.shut(); }
     const held = el.contains(document.activeElement) ? document.activeElement : null;
-    const typing = held === ed.box, ringed = !!held?.matches(":focus-visible"), caret = [ed.box.selectionStart, ed.box.selectionEnd];
+    ed.capture();
+    const typing = held === ed.box || (held && held === ed.visual()), ringed = !!held?.matches(":focus-visible"), caret = [ed.box.selectionStart, ed.box.selectionEnd];
     const text = ed.value();
     drawn = text;
     // a cell's text is drawn as it will be written, so that a bar typed in it does not move the columns
@@ -177,8 +178,8 @@ export function createBlocks({ ed, render, onTask }) {
     if (range && !place()) { mine = null; ed.shut(); }
     el.scrollTop = top;
     if (typing && mine) {
-      ed.box.focus({ preventScroll: true });
       ed.box.setSelectionRange(caret[0], caret[1]);
+      ed.focus();
     } else if (held && !held.isConnected) focusBlock(blockAt(roving) || blocks()[0], { focusVisible: ringed });
   }
 
@@ -288,7 +289,7 @@ export function createBlocks({ ed, render, onTask }) {
 
   // Opens the block of the source line `line` (as drawn now): {row, col} in a table, `caret` "start", "end", an offset
   // or a function of the block's source.
-  function open(line, { row = 0, col = 0, caret } = {}) {
+  function open(line, { row = 0, col = 0, caret, points } = {}) {
     ed.core.later(() => {
       const was = closeNow();
       if (line > was.line) line += was.delta;
@@ -296,6 +297,7 @@ export function createBlocks({ ed, render, onTask }) {
       const node = blockAt(line);
       if (!node) return;
       if (isTable(node)) openCell(node, row, col, caret); else openBlock(node, caret);
+      if (points) selectPoints(points);
     });
   }
 
@@ -484,8 +486,9 @@ export function createBlocks({ ed, render, onTask }) {
   // Enter at the end of a block opens the next one; in the middle of a paragraph it makes two. Lists and quotes go on
   // as the editor continues them; code and tables typed by hand keep their line breaks. True: the key was taken.
   function enterKey(stop) {
-    const { selectionStart: s, selectionEnd: end, value } = ed.box;
-    if (s !== end) return false;
+    const { selectionStart: caret, selectionEnd: end, value } = ed.box;
+    if (caret !== end) return false;
+    const { at: s, left, right } = ed.breakAt(caret);
     const fences = (value.match(/^ {0,3}(?:```|~~~)/gm) || []).length;
     if (fences) {
       if (fences % 2 || s !== value.length || !/(?:```|~~~)[ \t]*$/.test(value)) return false;
@@ -519,9 +522,9 @@ export function createBlocks({ ed, render, onTask }) {
     stop();
     ed.core.later(() => {
       const head = value.slice(0, s).endsWith("\n") ? 1 : 0, tail = value[s] === "\n" ? 1 : 0;
-      const ins = "\n".repeat(Math.max(0, 2 - head - tail));
+      const ins = left + "\n".repeat(Math.max(0, 2 - head - tail)) + right;
       const at = ed.windowed().from + s + ins.length + tail;
-      ed.core.apply({ at: s, del: "", ins, before: [s, s], after: [s + ins.length, s + ins.length] });
+      ed.core.apply({ at: s, del: "", ins, before: [caret, caret], after: [s + ins.length, s + ins.length] });
       closeNow();
       draw();
       openAt(at);
@@ -639,9 +642,11 @@ export function createBlocks({ ed, render, onTask }) {
     if (mine.kind === "cell") return cellKey(e, stop);
     if (!e.shiftKey && e.key === "Enter") return enterKey(stop);
     if (!e.shiftKey && e.key === "Backspace") return backKey(stop);
-    if (e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
-    const up = e.key === "ArrowUp", { selectionStart: s, selectionEnd: end, value } = ed.box;
-    if (s !== end || s !== (up ? 0 : value.length)) return false;
+    const across = e.key === "ArrowLeft" || e.key === "ArrowRight";
+    if (e.shiftKey || (across ? !ed.visual() : (e.key !== "ArrowUp" && e.key !== "ArrowDown"))) return false;
+    const rtl = across && getComputedStyle(ed.visual()).direction === "rtl";
+    const up = across ? e.key === (rtl ? "ArrowRight" : "ArrowLeft") : e.key === "ArrowUp";
+    if (!ed.atEdge(up)) return false;
     const node = sibling(up);
     if (!node) return false;
     stop();
@@ -681,7 +686,57 @@ export function createBlocks({ ed, render, onTask }) {
 
   // --- the pointer ---------------------------------------------------------------------------------------
 
-  // Where in the source a click was: the line of the innermost drawn line, and the words before the hit.
+  // Keep the line and its entire visible prefix before the inactive block is replaced. A Range's
+  // string omits BRs, includes screen-reader hints, and cannot distinguish duplicate words by itself.
+  function textPoint(node, container, offset) {
+    if (!container || !node.contains(container) || !node.matches("p,h1,h2,h3,h4,h5,h6,ul,ol,blockquote,td,th")) return null;
+    const parent = container.nodeType === 3 ? container.parentElement : container;
+    const part = parent.closest("p,h1,h2,h3,h4,h5,h6,li,td,th");
+    if (!part || !node.contains(part) || (node !== part && !part.hasAttribute("data-line"))) return null;
+    let line = lineOf(part) - lineOf(node) + 1, before = "";
+    const prefix = document.createRange();
+    prefix.selectNodeContents(part);
+    prefix.setEnd(container, offset);
+    for (const sep of part.querySelectorAll("br,.sr")) {
+      if (!prefix.intersectsNode(sep)) break;
+      if (sep.tagName === "BR") { line++; before = ""; }
+      else {
+        const chunk = prefix.cloneRange();
+        chunk.setEndBefore(sep);
+        before += chunk.toString();
+      }
+      prefix.setStartAfter(sep);
+    }
+    return { line, before: before + prefix.toString(), bias: offset ? "left" : "right" };
+  }
+
+  function selectionPoints(node, sel) {
+    if (!node || !sel?.rangeCount || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    const a = textPoint(node, range.startContainer, range.startOffset);
+    const b = textPoint(node, range.endContainer, range.endOffset);
+    return a && b ? [a, b] : null;
+  }
+
+  function textOffset(text, { line, before }) {
+    const start = offsetOfLine(text, line);
+    const row = text.slice(start, lineEnd(text, start));
+    const bare = row.replace(/^[ \t]+/, "");  // reading trims indentation, the editor preserves it
+    if (bare.startsWith(before)) return start + row.length - bare.length + before.length;
+    return row.startsWith(before) ? start + before.length : null;
+  }
+
+  function selectPoints([a, b = a]) {
+    const text = ed.visibleText();
+    if (text == null) return false;
+    const start = textOffset(text, a), end = b === a ? start : textOffset(text, b);
+    if (start == null || end == null || end < start) return false;
+    ed.selectText(start, end, a.bias);
+    return true;
+  }
+
+  // A projected block uses the same point mapping as a drag. Keep a source caret for code and
+  // specialized blocks which have no live visual representation.
   function probe(e, node, target) {
     const hit = target.closest("[data-line]");
     const rel = hit && node.contains(hit) ? lineOf(hit) - lineOf(node) : 0;
@@ -695,12 +750,16 @@ export function createBlocks({ ed, render, onTask }) {
       text = at?.startContainer;
       offset = at?.startOffset || 0;
     }
+    const point = textPoint(node, text, offset);
     const before = text?.nodeType === 3 && node.contains(text) ? text.data.slice(Math.max(0, offset - PROBE), offset) : "";
-    return (source) => {
-      const start = offsetOfLine(source, rel + 1);
+    const caret = (source) => {
+      const exact = point && textOffset(source, point);
+      if (exact != null) return exact;
+      const start = offsetOfLine(source, point?.line ?? rel + 1);
       const found = before ? source.indexOf(before, start) : -1;
       return found >= 0 ? found + before.length : lineEnd(source, start);
     };
+    return { caret, points: point && [point] };
   }
 
   // What was pressed decides, not where the button came up: the end of a composition may scroll in between.
@@ -708,8 +767,19 @@ export function createBlocks({ ed, render, onTask }) {
     const field = ed.field(), target = e.detail && pressed && el.contains(pressed) ? pressed : e.target;
     if (field.contains(e.target) || field.contains(target)) return;   // the open editor's own
     if (!link && target.closest("button, input, select, textarea, label, .sc-view")) return;   // a box, a button
-    if (String(getSelection())) return;   // words are being picked up
     const node = topBlock(target);
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && String(sel)) {
+      // Dragging across words on a previously inactive paragraph should immediately enable the
+      // formatting tools. A selection across distinct blocks remains available for copying.
+      const part = node && (isTable(node) ? target.closest("td, th") : node);
+      const points = selectionPoints(part, sel);
+      if (points) {
+        const coords = isTable(node) ? { row: part.parentElement.rowIndex, col: part.cellIndex } : {};
+        open(lineOf(node), { ...coords, points });
+      }
+      return;
+    }
     if (!node) {
       const last = blocks().pop() || (mine ? ed.field() : null);
       // under the last block: the next one is typed there
@@ -718,10 +788,10 @@ export function createBlocks({ ed, render, onTask }) {
       } else if (mine) leaveWindow({ focusVisible: false });
       return;
     }
-    if (!isTable(node)) { open(lineOf(node), { caret: probe(e, node, target) }); return; }
+    if (!isTable(node)) { open(lineOf(node), probe(e, node, target)); return; }
     const cell = target.closest("th, td");
     if (cell && !cell.contains(field)) {
-      open(lineOf(node), { row: cell.parentElement.rowIndex, col: cell.cellIndex, caret: probe(e, cell, target) });
+      open(lineOf(node), { row: cell.parentElement.rowIndex, col: cell.cellIndex, ...probe(e, cell, target) });
     }
   }
 
@@ -760,7 +830,7 @@ export function createBlocks({ ed, render, onTask }) {
 
   // The window opened on what is under `target` (where it already is, it stays): {kind: "text"} with the caret at the
   // press, {kind: "cell"}, or {kind: "page"} for the empty page. `words` picked on the drawn page are picked in the
-  // source when they stand there exactly once. Null: nothing of the page's.
+  // the visual editor by position or in the source when they stand there exactly once. Null: nothing of the page's.
   function openFor(target, event, words = "") {
     const field = ed.field();
     if (mine && field.contains(target)) return { kind: mine.kind === "cell" ? "cell" : "text" };
@@ -768,7 +838,8 @@ export function createBlocks({ ed, render, onTask }) {
     if (!node) return { kind: "page" };
     const cell = isTable(node) ? target.closest("th, td") : null;
     if (isTable(node) && !cell) return { kind: "table", line: lineOf(node) };
-    const caret = probe({ detail: 1, clientX: event.clientX, clientY: event.clientY }, cell || node, target);
+    const { caret, points } = probe({ detail: 1, clientX: event.clientX, clientY: event.clientY }, cell || node, target);
+    const range = words ? selectionPoints(cell || node, getSelection()) : points;
     let found = -1, size = 0;
     const at = !words ? caret : (source) => {
       const i = source.indexOf(words);
@@ -779,8 +850,9 @@ export function createBlocks({ ed, render, onTask }) {
     };
     open(lineOf(node), cell ? { row: cell.parentElement.rowIndex, col: cell.cellIndex, caret: at } : { caret: at });
     if (!mine) return null;
-    if (found >= 0) ed.box.setSelectionRange(found, found + size);
-    return { kind: mine.kind === "cell" ? "cell" : "text", missed: !!words && found < 0 };
+    const placed = range && selectPoints(range);
+    if (!placed && found >= 0) { ed.box.setSelectionRange(found, found + size); ed.focus(); }
+    return { kind: mine.kind === "cell" ? "cell" : "text", missed: !!words && !placed && found < 0 };
   }
 
   // Runs `work` with a window to type in: the open one, or a new block at the end.
@@ -974,17 +1046,30 @@ export function createBlocks({ ed, render, onTask }) {
         node.scrollIntoView({ block: "start" });
       });
     },
-    // Entering the view opens nothing: the block holding the caret gets the keyboard.
-    focus() {
+    // Returning from source keeps the original selection if it fits in one visual window.
+    focus(fromSource = false) {
       ed.core.later(() => {
-        if (mine) { ed.box.focus({ preventScroll: true }); return; }
-        focusBlock(nearest(linesBefore(ed.value(), ed.box.selectionStart)));
+        if (mine) { ed.focus(); return; }
+        const { selectionStart: start, selectionEnd: end } = ed.box;
+        const nodes = blocks();
+        if (!nodes.length && !ed.value().trim()) { addAtEnd(); return; }
+        if (fromSource) {
+          openAt(start);
+          const range = ed.windowed();
+          if (range && end <= range.to && start >= range.from) {
+            ed.box.setSelectionRange(start - range.from, end - range.from);
+            ed.focus();
+          }
+          return;
+        }
+        if (nodes.length === 1 && nodes[0].tagName === "H1") { addAtEnd(); return; }
+        focusBlock(nearest(linesBefore(ed.value(), start)));
       });
     },
     // An open cell written out as it will be saved, and opened again.
     settle() {
       if (mine?.kind !== "cell" || !ed.windowed() || !broken(ed.box.value)) return;
-      const { table, row, col } = mine, caret = ed.box.selectionStart, typing = document.activeElement === ed.box;
+      const { table, row, col } = mine, caret = ed.box.selectionStart, typing = document.activeElement === ed.box || document.activeElement === ed.visual();
       closeNow();
       draw();
       const node = blockAt(table);

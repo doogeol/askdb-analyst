@@ -283,6 +283,7 @@ class Ask:
         self.draft = text[:DRAFT_CHARS]
         self.alive()
     connection: str | None = None  # the AI connection it runs on (several may be on at once)
+    scheduled_result: dict | None = None  # scheduler commits a valid answer to its chosen destination
     purpose: str = "click"  # what an app connection is asked for (`apps.purpose`); a scheduled job says "sched"
     ticket: object | None = None  # its place in `runq.RunQueue`
     switched_from: dict | None = None  # '자동 전환': the connection it was asked on and why it moved
@@ -903,7 +904,11 @@ def record(hub: Hub, ask: Ask, choice: backends.Choice, answer: agent.Answer | N
                     source["sent"] = ask.entry["long_note"]["sent"]
                     source["cut"] = source["sent"] < source["chars"]
         ask.entry.setdefault("timing", {})["time_split"] = ask.wall.summary(finished=True)
-        hub.store.append(ask.chat, make_entry(ask, answer, error, choice, seconds, digest))
+        entry = make_entry(ask, answer, error, choice, seconds, digest)
+        if ask.scheduled_result is not None:
+            ask.scheduled_result.update(entry)
+            return
+        hub.store.append(ask.chat, entry)
         if ask.note_work and not error and ask.note_work.completed:
             # Only after the successful exchange is durable may we forget its restart points.
             asyncio.get_running_loop().run_in_executor(None, longnote.discard, ask.note_work.completed)
@@ -1155,8 +1160,9 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
     ask.meter = perf.Meter(kind="chat")  # the same steps, live, for the 성능 line of the status bar and the 시간 내역 after
     ask.held = ask.meter.hold("queue")
     timeline.listener = lambda kind, name, ms, more: perf.from_timeline_step(ask.meter, kind, name, ms, None, more)
-    with contextlib.suppress(Exception):
-        hub.store.mark_running(ask.chat, ask.id, ask.question, ask.entry.get("long_note"))
+    if ask.scheduled_result is None:
+        with contextlib.suppress(Exception):
+            hub.store.mark_running(ask.chat, ask.id, ask.question, ask.entry.get("long_note"))
     queue = slots if isinstance(slots, runq.RunQueue) else None
     try:
         if queue is not None:
@@ -1197,7 +1203,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                 if ctxwindow.read_state()["reported"].get(ctxwindow.key("claude_api", model)) is None:
                     await ctxwindow.ask_anthropic(anthropic.AsyncAnthropic(), model)
             window = await blocking(ctxwindow.fits, settings, choice.backend, model, [], "")
-            history = hub.store.history(ask.chat, turns)
+            history = hub.store.history(ask.chat, turns) if ask.scheduled_result is None else []
             before = len(history)
             ask.entry["context"] = await blocking(context_entry, settings, choice.backend, model, history, ask.question)
             longctx.PHASE.set(ask.enter)
@@ -1206,7 +1212,7 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             retry.SHARED.set([])  # one retry budget for the whole question, helpers included
             suggest = bool(settings.get("followups", agent.FOLLOWUPS_DEFAULT))
             held = None if ask.plain or ask.note_work else specfacts.gated(ask.entry)
-            reuse_key = None if ask.note_work else reuse_of(project, ask, choice, settings)
+            reuse_key = None if ask.note_work or ask.purpose == "sched" else reuse_of(project, ask, choice, settings)
             reused = hub_reuse(hub).get(reuse_key) if reuse_key else None
             if reused and time.monotonic() - reused["when"] > REUSE_FOR:
                 reused = None
@@ -1265,10 +1271,11 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                             async def once(given):
                                 return await answer(project, web_koguard.question_for(project, ask, choice), told, choice, ask.queries.append,
                                                     ask.enter, extra=given, cite=agent.citing(settings),
-                                                    followups=suggest, images=ask.pictures, live_ok=not ask.plain,
+                                                    followups=suggest, images=ask.pictures,
+                                                    live_ok=not ask.plain and ask.scheduled_result is None,
                                                     on_web=ask.read.append, mode=ask.mode,
                                                     on_report=ask.heard_report, on_activity=ask.alive, plain=ask.plain,
-                                                    **session_args(ask.chat, "main"))  # 대화 세션 유지: only the question itself is a turn of the chat's kept session
+                                                    **(session_args(ask.chat, "main") if ask.scheduled_result is None else {}))
                             if ask.entry.get("autopilot"):  # 알아서 다하기: a reply that asks back is asked once more
                                 return await autopilot.chat_answer(once, extra, ask.entry["autopilot"])
                             return await autopilot.direct_answer(once, extra)
@@ -1335,8 +1342,12 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             if found is not None and reused is None:
                 ask.alive()
                 kept = [h for h in hooks if not ask.plain or plainchat.plain_safe(h)]  # plain: the answer's text only
+                hook_project = project
+                if ask.scheduled_result is not None and ask.extra is not None and ask.extra.only is not None:
+                    # A citation or report hook must see only the same snapshot as the background question.
+                    hook_project = await blocking(scoped.narrowed, project, ask.extra.only)
                 with keepsession.without():
-                    await run_hooks(project, hub, ask, found, kept, timeline)
+                    await run_hooks(hook_project, hub, ask, found, kept, timeline)
                 if found.budget:
                     ask.entry["budget"] = found.budget
                 if reuse_key and error is None and not found.clarification:
@@ -1385,8 +1396,9 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                 meta = ask.entry["long_note"]
                 ask.entry["mode_info"]["calls"] = meta["calls"] + int(bool(found) and not meta["edit"])
         record(hub, ask, choice, found, error, seconds, None if error else digest)
-        with contextlib.suppress(Exception):
-            hub.store.clear_running(ask.chat)
+        if ask.scheduled_result is None:
+            with contextlib.suppress(Exception):
+                hub.store.clear_running(ask.chat)
 
 
 OPTIONAL_HOOKS = ("trust_hook",)  # checks 가벼운 skips: the answer stands without them

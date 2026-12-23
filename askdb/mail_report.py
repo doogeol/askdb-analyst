@@ -49,13 +49,15 @@ def safe(raw, size=120):
     return " ".join(redact(value)[0].split()).translate(DELIMS)[:size].strip()
 
 
-def headers(found):
+def headers(found, *, snippets=True):
     result = found.result or {}
     columns = [KEYS.get(str(k).replace(" ", "").lower()) for k in result.get("columns", [])]
     if "sender" in columns and ("subject" in columns or "issue" in columns):
         for row in result.get("rows", []):
             if isinstance(row, (tuple, list)):
                 yield {k: str(v) if v is not None else "" for k, v in zip(columns, row) if k}
+        return
+    if not snippets:
         return
     for snippet in found.evidence or []:
         content = str(snippet.get("content") or "").split("\n\n", 1)[0]
@@ -296,7 +298,9 @@ def hook(project, hub, ask, found):
     notes = getattr(getattr(ask, "extra", None), "notes", None) or []
     if not wanted({"question": ask.question}) and RULE not in notes:
         return {}
-    result = report(headers(found), found.text, bool((found.result or {}).get("truncated")))
+    # Search snippets can predate a scheduled time window. Only count queried rows on unattended runs.
+    rows = headers(found, snippets=getattr(ask, "purpose", None) != "sched")
+    result = report(rows, found.text, bool((found.result or {}).get("truncated")))
     if not result:
         return {}
     text, fields = result
