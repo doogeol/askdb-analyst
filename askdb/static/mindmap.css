@@ -7,9 +7,14 @@
 .mm-bar .grow{flex:1}
 .mm-stage{position:relative;height:420px;min-height:160px;overflow:hidden;background:var(--lk-paper);touch-action:none}
 .mm-stage.is-flex{height:auto;flex:1;min-height:0}
-.mm-svg{display:block;width:100%;height:100%;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none}
+.mm-svg{display:block;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none}
+.mm-stage:not(.mm-flow)>.mm-svg{width:100%;height:100%}
 .mm-svg.is-panning{cursor:grabbing}
 .mm-fig .mm-stage,.mm-fig .mm-svg{touch-action:pan-y}   /* in the page, one finger still scrolls it */
+/* In a chat or note the map contributes its complete height to the document. Only wide maps pan sideways. */
+.mm-fig .mm-flow{height:auto;min-height:0;max-width:100%;overflow-x:auto;overflow-y:hidden}
+.mm-fig .mm-flow,.mm-fig .mm-flow>.mm-svg{touch-action:pan-x pan-y}
+.mm-flow>.mm-svg{margin-inline:auto;max-width:none}
 .mm-svg:focus{outline:none}
 .mm-svg:focus-visible{outline:2px solid var(--lk-focus);outline-offset:-2px}
 .mm-note{margin:0;padding:var(--sp-2) var(--sp-3);font:var(--f-meta);color:var(--ink3)}
@@ -126,4 +131,4 @@
   .mm-drawer{position:absolute;right:0;top:0;bottom:0;width:min(320px,86%);max-width:86%;z-index:2;box-shadow:var(--e-3)}
   .mm-mini{width:120px;height:80px}
 }
-@media print{.mm-bar,.mm-mini{display:none}}
+@media print{.mm-bar,.mm-mini{display:none}.mm-flow>.mm-svg{max-width:100%;height:auto}}

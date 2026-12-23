@@ -63,10 +63,12 @@ function drawChart(root, tip, spec, opts) {
   const donutRoom = Math.max(0, ...donutTexts.map((t) => wide(t.name, 12) + wide(t.rest, 12, true))) + 28;
   const donutList = kind === "donut" && (W - 2 * donutRoom) / 2 < 72;
   const donutR = donutList ? Math.min(W / 2 - 24, 96) : 0;
+  // Document charts use their aspect ratio. Cards and slides retain their compact sizing.
+  const wideHeight = Math.min(options.documentFlow ? Infinity : 340, Math.round(W / C.aspect));
   const H = kind === "donut" ? (donutList ? Math.round(2 * donutR + 36 + 20 * n)
-    : W < 520 ? Math.round(W / 1.15) : Math.min(340, Math.max(260, Math.round(W / C.aspect))))
+    : W < 520 ? Math.round(W / 1.15) : Math.max(260, wideHeight))
     : Math.min(options.maxHeight ?? Infinity,
-        W < 520 ? Math.round(W / C.aspectNarrow) : Math.min(340, Math.round(W / C.aspect)));
+        W < 520 ? Math.round(W / C.aspectNarrow) : wideHeight);
   const fresh = !root.dataset.chDrawn;
   root.dataset.chDrawn = "1";
   root.classList.add("ch-root");

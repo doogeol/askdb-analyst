@@ -141,17 +141,17 @@ def test_wiki_js_draws_mdx_runs_with_the_pages_own_markdown_drawing():
     assert "markdown.render(blocks, ctxOf(links))" in run and "marked(part.text, rel, knownPages())" in run
     assert "shiftLines(unlink(markdown.parse(source, { wiki: true })), before + part.line)" in run
     assert "partsOf(run)" in run                                                # a long run is drawn in parts
-    assert "renderMdx(text, { runNodes })" in run
+    assert "renderMdx(text, { runNodes, editing: !!extra.live })" in run
 
 
-def test_an_mdx_note_is_edited_as_source_only():
+def test_an_mdx_note_has_the_same_four_modes_and_component_source_guards():
     wiki = read("wiki.js")
-    assert "const noBlocks = (path = page?.path) => typeOf(path) === \"mdx\"" in wiki
-    assert "tooBigToDraw = (text, path = page?.path) => noBlocks(path) ||" in wiki
-    assert 'const items = source ? [["read", "읽기"], ["edit", "코드편집"], ["split", "나란히편집"]]' in wiki
-    assert "MDX 노트는 원문으로 편집합니다" in wiki
-    assert "mdx: typeOf(path) === \"mdx\"" in wiki
-    assert "if (!noBlocks()) toast(" in wiki                                    # the size toast is not said for it
+    assert 'const items = [["read", "읽기"], ["block", "편집"], ["edit", "코드편집"], ["split", "나란히편집"]]' in wiki
+    assert 'mdx: typeOf(path) === "mdx"' in wiki
+    assert 'mdx: !!opts.mdx' in read("wikiedit.js")
+    split = wiki[wiki.index("function takeBlocks"):wiki.index("function takeSource")]
+    assert '.wk-mdx-opaque' in split and 'edit.ed.gotoLine(' in split
+    assert split.index("edit.ed.gotoLine(") < split.index("edit.blocks.open(")
 
 
 def test_the_editor_colours_the_source_under_a_transparent_text():
@@ -170,10 +170,11 @@ def test_the_toolbar_inserts_the_snippets_of_mdx_js():
     edit = read("wikiedit.js")
     assert 'tool("component", "컴포넌트 넣기"' in edit and "...(opts.mdx ? [" in edit
     assert "mdx.SNIPPETS" in edit and "insertBlock(item.text)" in edit
-    assert '"table", "component"' in edit                                       # the menu keeps the focus where it opens
-    names = set(re.findall(r'^\s+"(\w+)": ', read("mdx.js").split("export const SNIPPETS")[1].split("};")[0], re.M)) \
-        if "export const SNIPPETS" in read("mdx.js") else set()
-    assert {"Callout", "Tabs", "Details", "Steps", "Card", "Table", "Chart", "Timeline", "Kanban", "Mermaid", "Image"} <= names or not names
+    more = edit[edit.index("function moreMenu"):edit.index("function fit()")]
+    assert "!item.menu" in more and 'button.getAttribute("aria-expanded") !== "true"' in edit
+    snippets = read("mdx.js").split("export const SNIPPETS")[1].split("};")[0]
+    names = set(re.findall(r'^\s+"?(\w+)"?: ', snippets, re.M))
+    assert {"Callout", "Tabs", "Details", "Steps", "Card", "Table", "Chart", "Timeline", "Kanban", "Mermaid", "Image"} <= names
 
 
 def test_the_convert_actions_ask_the_server_first_and_say_what_changes():

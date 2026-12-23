@@ -135,6 +135,11 @@
 .wk-tsep{flex:none;width:1px;align-self:stretch;margin:var(--sp-1);background:var(--line-btn)}
 .wk-tbtn[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink)}
 .wk-tbtn:focus-visible{outline-offset:-2px}
+.wk-color-option,.wk-color-tool{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.wk-color-tool{gap:var(--sp-1)}
+.wk-swatch{display:inline-block;flex:none;width:.9em;height:.9em;border-radius:var(--r-1);border:1px solid currentColor;background:currentColor}
+.wk-color-tool .wk-swatch{width:.75em;height:.75em}
+.wk-color-option .wk-swatch:not([class*="md-color-"]){background:linear-gradient(-45deg,transparent 42%,currentColor 43% 57%,transparent 58%)}
 
 /* the preview: the page's prose, the block holding the caret marked with a 2 px accent bar */
 .wk-preview{min-width:0;min-height:0;overflow:auto;padding:var(--sp-4) var(--sp-5) var(--sp-5) var(--sp-6);border:1px solid var(--line);border-radius:var(--r-3);background:var(--bg);scrollbar-gutter:stable}
@@ -595,6 +600,13 @@ dialog#dlg.imgedit .dlg-body{flex:1;min-height:0;overflow:auto}
 .wk-tok-fence{color:var(--ink2)}
 :root[data-mode=app] .wk-synlayer{font-size:1rem;line-height:var(--sp-6)}
 .wk-ed.nowrap:not(.staged) .wk-synlayer{white-space:pre;overflow-wrap:normal}
+.wk-mdx-opaque{min-width:0;cursor:text;overflow-wrap:anywhere}
+.wk-mdx-label{display:inline-flex;align-items:center;gap:var(--sp-1);margin-bottom:var(--sp-1);padding:2px var(--sp-2);border:1px solid var(--line);border-radius:var(--r-1);background:var(--bg-subtle);font:var(--f-cap);color:var(--ink2)}
+.wk-mdx-opaque:is(:hover,:focus-visible) .wk-mdx-label{border-color:var(--accent);color:var(--accent-ink)}
+.wk-mdx-preview,.wk-mdx-preview *{pointer-events:none}
+.wk-mdx-preview{min-width:0;max-width:100%;overflow-x:auto}
+.wk-mdx-preview>:first-child{margin-top:0}
+.wk-mdx-preview>:last-child{margin-bottom:0}
 .wk-mdx-notes{margin:0 0 var(--sp-3);color:var(--ink2);font:var(--f-cap)}
 .wk-mdx-notes summary{cursor:pointer}
 .wk-mdx-error{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--warn-soft)}

@@ -11,8 +11,8 @@
 /* One left edge (design 4.9): on the page views (등록, 비교, 기준) the segment starts where the centred 960 column
    starts. The bar reserves the same scroll-bar gutter as the page under it; the spacer is half of what is left of the
    bar's width after the 960 column (nothing when the column fills it). */
-:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-review,#v-evals)>.viewhead{overflow-y:auto;scrollbar-gutter:stable}
-:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-review,#v-evals)>.viewhead::before{content:"";flex:0 0 max(0px,calc((100% - 960px) / 2));margin-right:calc(-1 * var(--sp-2))}
+:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-evals)>.viewhead{overflow-y:auto;scrollbar-gutter:stable}
+:root[data-mode=desktop] :is(#v-sources,#v-diff,#v-evals)>.viewhead::before{content:"";flex:0 0 max(0px,calc((100% - 960px) / 2));margin-right:calc(-1 * var(--sp-2))}
 #v-sources>.scroll{scrollbar-gutter:stable}
 /* the page title block starts at one height on every page view (the same on a phone, as 기준) */
 :root[data-mode=app] :is(#v-sources,#v-diff)>.scroll{padding-top:var(--sp-4)}

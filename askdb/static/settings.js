@@ -65,7 +65,7 @@ const NO_BACKUPS_HERE = "이 폴더에 askdb 백업 파일이 없습니다.";
 let stats, live, shares, access, relay, network, search, pictures, accountInfo, prefsBackup, catalog, wikiSize, connCards, cardsBox, organize, ext;
 let app, root, ai, answers, talk, tools, screen, limits, projectCard, backupCard, storageEl, storage, bar, scroller, index, sessions;
 // The sections, in the order of the page and of the index beside it.
-const ITEMS = [["more", "기준과 도구", ""],
+const ITEMS = [["more", "고급 도구", ""],
   ["ai", "AI 연결", "질문에 답하는 AI를 어디에 연결할지 정하고, 연결되는지 확인합니다."],
   ["screen", "화면", "테마와 메뉴 위치, 글자 표시를 바꾸면 이 계정에서 여는 모든 창에 적용됩니다."],
   ["chat", "대화", "한꺼번에 몇 개의 질문을 실행할지 정합니다."],
@@ -120,7 +120,7 @@ function showGroup(number, reset = true) {
     let matches = 0;
     for (const id of ids) {
       const section = secs[id], link = section.link;
-      const enabled = id !== "backup" || (app.FEATURES.backup && !!app.state.id);
+      const enabled = available(id) && (id !== "backup" || !!app.state.id);
       const matched = enabled && (!term || normalizeTerm(title + section.labels).includes(term));
       const visible = matched && (!!term || number === n);
       section.el.classList.toggle("outside-group", !visible);
@@ -186,17 +186,18 @@ const SECTION_ICON = {
 };
 // Describe controls with static labels so a search can also find settings that have not been loaded yet.
 const TERMS = {
-  diagnostics: "속도 진단 응답 시간 성능 기록", wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
+  more: "답변 평가 SQL", diagnostics: "속도 진단 응답 시간 성능 기록", wiki: "예약 점검 용량 확정 초안", network: "프록시 네트워크",
   live: "브라우저 진단 웹사이트", ai: "기본 모델 연결 테스트 Claude Code OpenCode API 키 로그인",
   answers: "기본 모드 자동 재시도 세션 유지 근거 번호 표시 후속 질문 제안 같은 질문 다시 보기 " +
     "문서 양식 관리 템플릿 보고서 펌웨어 소프트웨어 요구사항 명세서 단일 기능 상세 명세서 스펙 FSM 구성도 흐름도 시퀀스 상태도 SRS RTOS 커널 프레임워크 서브시스템 디바이스 드라이버 BSP HAL 통신 프로토콜 시나리오 Application Note",
-  screen: "메인 메뉴 위치 화면 모드 밀도 테마 밝게 어둡게 다크 모드 본문 너비 글줄 구문 색 코드 문법 색 " +
+  screen: "메인 메뉴 위치 화면 모드 밀도 테마 밝게 어둡게 다크 모드 본문 너비 직접 설정 픽셀 px 사용자 지정 글줄 구문 색 코드 문법 색 " +
     "중요 키워드 색 강조 표 셀에도 자동 표시 창 전환 시 맨 아래로 고급 기능 표시 SQL 답변 평가 " +
     "이름 색 구분 아이콘 크기/굵기 화면 배치 기본값으로 오픈 소스 라이선스",
   storage: "계정 폴더 옮기기", share: "비밀번호 공유 링크 접속 포트", backup: "내보내기 가져오기 복원",
 };
+const available = id => (id !== "more" || app.advanced()) && (id !== "backup" || app.FEATURES.backup);
 export function destinations() {
-  return SECTIONS.filter(([id]) => id !== "backup" || app.FEATURES.backup)
+  return SECTIONS.filter(([id]) => available(id))
     .map(([id, title, text]) => ({ group: "설정", title, glyph: SECTION_ICON[id], words: text + (TERMS[id] || ""), open: () => open(id) }));
 }
 // The backup card: what the server last said, and what this window is waiting for.
@@ -275,24 +276,22 @@ export function init(given) {
   buildScreen();
 }
 
-// 기준 and the tools that are not in the menu: on a phone and in the rail this is how they are reached.
-const TOOL_ROWS = [["review", "기준", "AI가 답할 때 따르는 계산식과 표 연결"],
-  ["evals", "답변 평가", "평가 문항을 만들어 답이 맞는지 확인합니다"],
+const TOOL_ROWS = [["evals", "답변 평가", "평가 문항을 만들어 답이 맞는지 확인합니다"],
   ["sql", "SQL", "읽어 둔 데이터를 SELECT 문으로 직접 조회합니다"]];
 
 function buildMore(card) {
-  const glyphs = { review: "list-check", evals: "gauge", sql: "code" };
-  fill(card, TOOL_ROWS.filter(([view]) => view === "review" || (app.advanced() && (view !== "evals" || app.FEATURES.evals)))
+  const glyphs = { evals: "gauge", sql: "code" };
+  fill(card, TOOL_ROWS.filter(([view]) => app.advanced() && (view !== "evals" || app.FEATURES.evals))
     .map(([view, label, help]) => h("button", { type: "button", class: "set-tool", "data-tool": view,
       "data-key": `set-open-${view}`, onclick: () => app.go(view) },
-    icon(glyphs[view]), h("span", { class: "set-name" }, label, view === "review" && h("span", { class: "chip warn set-count", hidden: true })),
+    icon(glyphs[view]), h("span", { class: "set-name" }, label),
     h("span", { class: "help" }, help), icon("right", "chev"))));
 }
 
 // 고급 기능 표시 moved: the rows of the tools, and the switch itself when it was another window that moved it.
 export function advanced() {
   buildMore(secs.more.card);
-  paintCounts();
+  showGroup(selectedGroup, false);
   advancedSwitch.setChecked(app.advanced());
   syntaxSwitch?.setChecked(app.syntax());
 }
@@ -305,16 +304,6 @@ export function showAdvanced() {
   });
 }
 
-// How many 기준 wait for a decision, on their row.
-export function paintCounts() {
-  const count = app.undecided();
-  const chip = secs.more?.card.querySelector(".set-count");
-  if (!chip) return;
-  chip.hidden = !count;
-  chip.textContent = `확인 필요 ${count}`;
-}
-
-// A row of the index; from 기준 and the other views of 설정 it goes to this page first.
 let wanted = null;
 function open(id) {
   if (app.state.view === "settings") { jump(id); return; }

@@ -8,16 +8,20 @@
 .show-media{padding:0}
 .show-frame{display:flex;justify-content:center;min-width:0;aspect-ratio:16/9;background:var(--bg-sunken);border-radius:var(--r-2);overflow:clip}
 .show-frame.ready{aspect-ratio:auto}
-.show-img,.show-video{display:block;max-width:100%;max-height:480px;object-fit:contain}
-.show-video{width:100%;background:var(--bg-sunken)}
+.show-img,.show-video{display:block;max-width:100%;object-fit:contain}
+.show-img{align-self:flex-start;height:auto}
+.show-video{width:100%;max-height:480px;background:var(--bg-sunken)}
 .show-fail{display:grid;place-items:center;width:100%;padding:var(--sp-4);margin:0;font:var(--f-meta);text-align:center}
 .show-cap{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0}
 .show-cap .show-name{font:var(--f-code);color:var(--ink2)}
 .show-zoom{width:min(96vw,1200px);max-width:calc(100% - 16px);max-height:calc(100% - 16px);padding:0;border:1px solid var(--line);border-radius:var(--r-4);background:var(--bg-raised);color:var(--ink);box-shadow:var(--e-3);overflow:hidden}
 .show-zoom[open]{display:flex;flex-direction:column}
-.show-zoom-head{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line)}
-.show-zoom-body{display:flex;justify-content:center;align-items:center;min-height:0;overflow:auto;padding:var(--sp-2)}
-.show-zoom-img{display:block;max-width:100%;max-height:calc(100vh - 120px);max-height:calc(100dvh - 120px);object-fit:contain}
+.show-zoom-head{display:flex;flex:none;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line)}
+.show-zoom-head .show-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.show-zoom-head .btn{flex:none}
+.show-zoom-body{display:flex;min-height:0;overflow:auto;padding:var(--sp-2)}
+.show-zoom-img{display:block;flex:none;margin:auto;max-width:100%;max-height:calc(100vh - 120px);max-height:calc(100dvh - 120px);object-fit:contain}
+.show-zoom-img.actual-size{max-width:none;max-height:none}
 
 /* Files and links: one row card (--bg-raised, 12 16). */
 .show-file,.show-link{padding:var(--sp-3) var(--sp-4)}

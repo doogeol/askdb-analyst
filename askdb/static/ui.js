@@ -357,6 +357,38 @@ export function emptyState({ glyph, title, text, actions, extra }) {
     actions && h("div", { class: "row" }, actions));
 }
 
+// A static overview of a rendered figure, sized from the actual layout. Leave the original
+// diagram, scroll position, keyboard focus, and waveform cursors in place behind the dialog.
+export function drawingOverview(view, drawing) {
+  const button = btn("전체 보기", () => {
+    const width = Math.max(drawing.offsetWidth, drawing.scrollWidth);
+    const height = Math.max(drawing.offsetHeight, drawing.scrollHeight);
+    if (!width || !height) return;
+    const copy = drawing.cloneNode(true);
+    copy.setAttribute("inert", "");
+    const paper = h("div", { class: "drawing-sheet" }, copy);
+    paper.style.setProperty("--drawing-w", width + "px");
+    paper.style.setProperty("--drawing-h", height + "px");
+    const space = h("div", { class: "drawing-space" }, paper);
+    const fit = () => {
+      const scale = Math.min(1, space.clientWidth / width, space.clientHeight / height);
+      paper.style.setProperty("--drawing-scale", String(scale));
+    };
+    const observer = new ResizeObserver(fit);
+    openDialog({ cls: "drawing-dialog", wide: true, title: "그림 전체 보기", body: space,
+      onClose: () => { observer.disconnect(); paper.replaceChildren(); } });
+    observer.observe(space);
+    fit();
+  }, { kind: "small quiet drawing-open", attrs: { "aria-haspopup": "dialog", hidden: true } });
+  view.before(button);
+  const watch = new ResizeObserver(() => {
+    button.hidden = !!view.closest("dialog, .dc-card, .slide") || !view.clientWidth ||
+      (drawing.offsetHeight <= Math.min(480, innerHeight * .55) && drawing.scrollWidth <= view.clientWidth + 1);
+  });
+  watch.observe(view);
+  if (drawing !== view) watch.observe(drawing);
+}
+
 // --- dialog -------------------------------------------------------------------------------------
 
 let opened = 0;
@@ -406,6 +438,10 @@ export function openDialog({ title, body, footer, onSubmit, onClose, wide = fals
     watch?.disconnect();
     onClose?.();
     if (turn !== opened) return;  // another dialog took over: it keeps the focus
+    // The browser may have already restored focus, or the reader moved to another
+    // field while this close event was queued. Only restore an abandoned focus.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
     const back = opener?.isConnected && opener !== document.body ? opener : openerKey && byKey(document, openerKey);
     back?.focus({ preventScroll: true });
   };

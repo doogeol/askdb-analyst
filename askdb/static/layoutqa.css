@@ -49,6 +49,17 @@
 .tablecard.tq-cards td::before{content:attr(data-th) ": ";color:var(--ink3);font:var(--f-cap)}
 .tablecard.tq-cards :is(code,.md-code){overflow-wrap:anywhere;word-break:normal}
 
+/* In a conversation or wiki page the document scrolls vertically. Keep the table's own
+   horizontal scroller for wide rows; a measured table that fits can stick its header to the page. */
+@media screen{
+  :is(.wk-read-body,.wk-stage,.wk-preview) .tablecard>.tablewrap,
+  :is(.thread,.nc-thread) :is(.q,.answer,.basis-outputs) .tablecard>.tablewrap,
+  :is(.thread,.nc-thread) .answer .vp-tablewrap{max-height:none;scrollbar-gutter:auto}
+  :is(.thread,.nc-thread) .q>.q-table{max-height:none;overflow:visible}
+  :is(.wk-read-body,.wk-preview) .tablecard.card{overflow:clip}
+  .tablecard>.tablewrap.tq-fit:not(.lq-scroll){overflow:visible}
+}
+
 /* --- the box drawing: room above and beside for the detours (custom properties set by wikidiagram.js) --- */
 .bx-stage{padding-top:var(--bx-top,var(--sp-1));padding-right:var(--bx-side,var(--sp-1))}
 .bx-node.bx-wide{min-width:11em}
@@ -65,4 +76,30 @@
   .tablecard.tq-cards tr{display:table-row;padding:0}
   .tablecard.tq-cards td{display:table-cell;padding:var(--sp-1) var(--sp-2);border-top:1px solid var(--line-btn)}
   .tablecard.tq-cards td::before{content:none}
+}
+
+/* The handle spans contain no text. Keep them inside cell padding, away from the
+   text cursor, and leave header positioning to the sticky table rules. */
+.tq-col-edge,.tq-row-edge{display:none}
+@media screen{
+  .tq-grid td,:is(.ch-table,.vp-table).tq-grid th{position:relative}
+  .tq-grid :is(.tq-col-edge,.tq-row-edge){display:block;position:absolute;z-index:1;touch-action:none;user-select:none;border-radius:3px}
+  .tq-col-edge{right:0;top:2px;bottom:2px;width:10px;cursor:col-resize}
+  .tq-row-edge{left:2px;right:2px;bottom:0;height:7px;cursor:row-resize}
+  .tq-grid :is(.tq-col-edge,.tq-row-edge)::after{content:"";position:absolute;background:var(--line-btn);border-radius:2px}
+  .tq-col-edge::after{right:2px;width:2px;top:16%;bottom:16%}
+  .tq-row-edge::after{bottom:1px;left:2px;width:16px;height:2px}
+  .tq-grid :is(.tq-col-edge,.tq-row-edge):is(:hover,:focus-visible,.tq-grabbed){outline:1px solid var(--accent);outline-offset:-1px;background:var(--accent-soft)}
+  .tq-grid :is(.tq-col-edge,.tq-row-edge):is(:hover,:focus-visible,.tq-grabbed)::after{background:var(--accent)}
+  .tq-grid[data-tq-grip=col] :is(th,td){cursor:col-resize}
+  .tq-grid[data-tq-grip=row] :is(th,td){cursor:row-resize}
+  .tq-cards .tq-grid :is(.tq-col-edge,.tq-row-edge){display:none}
+  .tq-grid.tq-sized:not(.tq-cards *){width:var(--tq-width)!important;min-width:0!important;max-width:none!important;table-layout:fixed}
+  .tq-grid.tq-sized:not(.tq-cards *) :is(td,th){min-width:0!important;max-width:none!important;white-space:normal!important;overflow-wrap:anywhere;word-break:normal}
+  .tq-grid.tq-sized:not(.tq-cards *) thead th{width:var(--tq-col);box-sizing:border-box}
+  .tq-grid:not(.tq-cards *) tr.tq-tall>:is(td,th){height:var(--tq-row)!important}
+}
+@media screen and (pointer:coarse){
+  .tq-col-edge{width:16px}
+  .tq-row-edge{height:11px}
 }

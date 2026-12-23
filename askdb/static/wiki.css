@@ -268,7 +268,17 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 /* Diagrams (design wiki more §6). */
 .wk-diagram{margin:var(--sp-3) 0;display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1)}
 .wk-diagram>.md-code,.wk-diagram>pre{align-self:stretch}
-.wk-diagram-view{max-width:100%;overflow:auto}
+.wk-diagram-view{max-width:100%;overflow:auto;flex:none}
+.drawing-open{align-self:flex-start}
+.preview>.drawing-open{margin:var(--sp-1) var(--sp-2)}
+dialog#dlg.wide.drawing-dialog{width:calc(100% - 24px);max-width:none;height:calc(100dvh - 24px);max-height:none}
+dialog#dlg.drawing-dialog form{height:100%;max-height:none}
+dialog#dlg.drawing-dialog .dlg-body{display:flex;flex:1;min-height:0;padding:var(--sp-2);overflow:hidden}
+.drawing-space{position:relative;flex:1;min-height:0;min-width:0;overflow:hidden}
+.drawing-sheet{position:absolute;top:50%;left:50%;width:var(--drawing-w);height:var(--drawing-h);
+  transform:translate(-50%,-50%) scale(var(--drawing-scale));transform-origin:center}
+.drawing-sheet>img{display:block;width:100%;max-width:none;height:auto}
+@media print{.drawing-open{display:none!important}}
 .wk-diagram-view img{display:block;max-width:100%;height:auto}
 .wk-diagram [hidden]{display:none}
 .wk-diagram-help{max-height:56vh}
@@ -380,7 +390,7 @@ dialog.wk-html-window .wk-html-view{flex:1;height:auto;min-height:0;resize:none;
 .wv-view img{max-width:none}
 .wv-more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent)}
 .wv-stage{position:relative;width:var(--wv-w);height:var(--wv-h)}
-.wv-layer{position:absolute;inset:0;cursor:crosshair;touch-action:pan-x}
+.wv-layer{position:absolute;inset:0;cursor:crosshair;touch-action:pan-x pan-y pinch-zoom}
 .wv-cur{position:absolute;left:var(--wv-x);top:var(--wv-y0);height:calc(var(--wv-y1) - var(--wv-y0));width:1px;background:var(--focus,currentColor);pointer-events:none}
 .wv-cur.wv-hover{opacity:.55}
 .wv-cur.wv-b{background:none;border-left:1px dashed var(--focus,currentColor)}

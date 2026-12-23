@@ -25,14 +25,57 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 // `hooks`: {click(id), double(id), details(id), plus(id), key(e) -> bool, nodeDown(e, id), view()}.
 // `wheel`: "ctrl" (the page keeps scrolling unless Ctrl/Cmd is held) or "always".
-export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = true }) {
+export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = true, inline = false }) {
   const state = { tree, open: M.defaultOpen(tree), all: new Set(), mode: tree.layout || "auto", selected: null, hits: [], now: -1,
     proposed: new Set(), off: new Set(), editing: false, out: null, finding: false };
   const els = new Map(), linkEls = new Map();
   const linksG = s("g", { class: "mm-links" }), nodesG = s("g", { class: "mm-nodes" });
   const svg = s("svg", { class: "mm-svg", role: "tree", "aria-label": `마인드맵: ${tree.title}`, tabindex: "-1" }, linksG, nodesG);
-  const stage = h("div", { class: "mm-stage" }, svg);
+  const stage = h("div", { class: inline ? "mm-stage mm-flow" : "mm-stage" }, svg);
   let size = { w: 0, h: 0 }, cx = 0, cy = 0, k = 1, fitted = false;
+  let overview = false, lastWidth = 0;
+
+  // A map in the reader gets the height of all its visible branches, including after folding or
+  // zooming. Use the SVG's intrinsic dimensions so the reader owns the vertical scroll.
+  const reader = () => stage.closest(".thread,.wk-scroll,.wk-stage,.wk-preview");
+  function sizeInline() {
+    const w = state.out.width + 2 * GROW, h = state.out.height + 2 * GROW;
+    if (overview && stage.clientWidth) {
+      const pane = reader();
+      const room = Math.min(innerHeight, pane?.getBoundingClientRect().height || innerHeight);
+      const scale = stage.getBoundingClientRect().width / stage.clientWidth || 1;
+      const tools = stage.previousElementSibling?.getBoundingClientRect().height || 0;
+      const caption = stage.parentElement?.querySelector("figcaption")?.getBoundingClientRect().height || 0;
+      k = Math.min(1, stage.clientWidth / w, Math.max(72, room - tools - caption - 12) / scale / h);
+    }
+    size = { w: Math.ceil(w * k), h: Math.ceil(h * k) };
+    svg.setAttribute("width", String(size.w));
+    svg.setAttribute("height", String(size.h));
+    svg.setAttribute("viewBox", `${-GROW} ${-GROW} ${w} ${h}`);
+  }
+
+  // At the top of a tall tree only the outer leaves may be visible. Opening at x=0 on a
+  // phone would then show blank paper until the reader scrolled halfway down to the root.
+  function firstBranch() {
+    if (size.w <= stage.clientWidth) return;
+    const first = state.out.nodes.reduce((a, b) => a.y <= b.y ? a : b);
+    stage.scrollLeft = (first.x + first.w / 2 + GROW) * k - stage.clientWidth / 2;
+  }
+
+  function zoomInline(next, px, py) {
+    // Keep the pointer over the same position even with wiki zoom applied. A toolbar zoom leaves
+    // the toolbar in place, centring horizontally on the current reading position.
+    const old = svg.getBoundingClientRect(), r = stage.getBoundingClientRect();
+    const x = r.left + (px ?? r.width / 2), y = r.top + (py ?? 0);
+    overview = false;
+    k = next;
+    sizeInline();
+    if (!old.width || !old.height) return;
+    const now = svg.getBoundingClientRect();
+    stage.scrollLeft += (now.left + (x - old.left) * now.width / old.width - x) * stage.clientWidth / r.width;
+    const pane = reader();
+    if (py != null && pane) pane.scrollTop += now.top + (y - old.top) * now.height / old.height - y;
+  }
 
   // --- the view box: centre and scale, the box always has the stage's own shape ---
   const apply = () => {
@@ -49,6 +92,12 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
   const rootBox = () => state.out?.nodes.find((n) => n.id === state.tree.root.id);
   function fit() {
     if (!state.out) return;
+    if (inline) {
+      overview = true;
+      sizeInline();
+      stage.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return;
+    }
     if (!size.w) { fitted = false; return; }
     const { width, height } = state.out;
     const want = Math.min(size.w / (width + 2 * GROW), size.h / (height + 2 * GROW));
@@ -65,17 +114,24 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     fitted = true;
     apply();
   }
-  function zoomAt(factor, px = size.w / 2, py = size.h / 2) {
+  function zoomAt(factor, px, py) {
     if (!size.w) return;
-    const next = clamp(k * factor, MIN_K, MAX_K);
+    const next = clamp(k * factor, inline ? Math.min(k, MIN_K) : MIN_K, MAX_K);
+    if (inline) { zoomInline(next, px, py); return; }
+    px ??= size.w / 2;
+    py ??= size.h / 2;
     const ax = cx + (px - size.w / 2) / k, ay = cy + (py - size.h / 2) / k;
     k = next;
     cx = ax - (px - size.w / 2) / k;
     cy = ay - (py - size.h / 2) / k;
     apply();
   }
-  const pan = (dx, dy) => { cx += dx / k; cy += dy / k; apply(); };
+  const pan = (dx, dy) => {
+    if (inline) { stage.scrollLeft += dx; return; }
+    cx += dx / k; cy += dy / k; apply();
+  };
   function centerOn(id) {
+    if (inline) { els.get(id)?.g.scrollIntoView({ block: "nearest", inline: "nearest" }); return; }
     const n = state.out?.nodes.find((x) => x.id === id);
     if (!n || !size.w) return;
     const w = size.w / k, hh = size.h / k;
@@ -140,7 +196,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     }
     for (const [key, p] of linkEls) if (!seen.has(key)) { p.remove(); linkEls.delete(key); }
     const alive = new Set();
-    const current = els.has(state.selected) || byId.has(state.selected) ? state.selected : out.nodes[0].id;
+    const current = byId.has(state.selected) ? state.selected : out.nodes[0].id;
     for (const n of out.nodes) {
       alive.add(n.id);
       const node = n.more ? null : info.get(n.id)?.node;
@@ -168,6 +224,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     svg.classList.toggle("is-finding", state.finding && state.hits.length > 0);
     svg.classList.toggle("mm-editing", state.editing);
     svg.setAttribute("aria-label", `마인드맵: ${state.tree.title}`);
+    if (inline) { sizeInline(); return; }
     mini.draw();
     if (size.w && !fitted) fit(); else mini.update();
   }
@@ -230,8 +287,18 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     redraw();
     hooks.fold?.(id);
   };
-  const expandAll = () => { state.open = new Set([...M.walk(state.tree)].filter(([n]) => n.children.length).map(([n]) => n.id)); redraw(); fit(); };
-  const collapseAll = () => { state.open = new Set([state.tree.root.id]); redraw(); fit(); };
+  const expandAll = () => {
+    state.open = new Set([...M.walk(state.tree)].filter(([n]) => n.children.length).map(([n]) => n.id));
+    if (inline) state.all = new Set(state.open);
+    redraw();
+    if (inline) firstBranch(); else fit();
+  };
+  const collapseAll = () => {
+    state.open = new Set([state.tree.root.id]);
+    if (inline) state.all.clear();
+    redraw();
+    if (!inline) fit();
+  };
 
   function select(id, { focus = false } = {}) {
     state.selected = id;
@@ -279,6 +346,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomAt(0.8); return; }
     if (e.key === "0") { e.preventDefault(); fit(); return; }
     if (!n) {
+      if (inline && (e.key === "ArrowUp" || e.key === "ArrowDown")) return;
       const step = 60;
       const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
       if (move) { e.preventDefault(); pan(...move); }
@@ -328,7 +396,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     if (onNode) { hooks.nodeDown?.(e, onNode.getAttribute("data-id")); return; }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     svg.setPointerCapture?.(e.pointerId);
-    if (pointers.size === 1) drag = { x: e.clientX, y: e.clientY, cx, cy };
+    if (pointers.size === 1) drag = { x: e.clientX, y: e.clientY, cx, cy, left: stage.scrollLeft };
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
       pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k };
@@ -343,6 +411,8 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
       const [a, b] = [...pointers.values()], r = stage.getBoundingClientRect();
       const next = clamp(pinch.k * (Math.hypot(a.x - b.x, a.y - b.y) / pinch.d), MIN_K, MAX_K);
       zoomAt(next / k, (a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top);
+    } else if (drag && inline) {
+      if (e.pointerType !== "touch") stage.scrollLeft = drag.left - (e.clientX - drag.x);
     } else if (drag) {
       cx = drag.cx - (e.clientX - drag.x) / k;
       cy = drag.cy - (e.clientY - drag.y) / k;
@@ -352,7 +422,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
   const release = (e) => {
     pointers.delete(e.pointerId);
     if (pointers.size < 2) pinch = null;
-    if (pointers.size === 1) { const [p] = [...pointers.values()]; drag = { x: p.x, y: p.y, cx, cy }; }
+    if (pointers.size === 1) { const [p] = [...pointers.values()]; drag = { x: p.x, y: p.y, cx, cy, left: stage.scrollLeft }; }
     if (!pointers.size) { drag = null; svg.classList.remove("is-panning"); }
   };
   svg.addEventListener("pointerup", release);
@@ -380,6 +450,12 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
   });
 
   const watch = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    if (inline) {
+      if (overview) sizeInline();
+      else if (stage.clientWidth !== lastWidth) firstBranch();
+      lastWidth = stage.clientWidth;
+      return;
+    }
     const r = stage.getBoundingClientRect();
     if (!r.width || !r.height) return;
     const first = !size.w;
@@ -393,6 +469,7 @@ export function createView(app, { tree, wheel = "ctrl", hooks = {}, minimap = tr
     el: stage, svg, state, minimap: minimap ? mini.el : null,
     redraw, fit, zoomAt, pan, centerOn, toggle, expandAll, collapseAll, select, focusNode, setFind, stepFind, reveal, toSvg, boxOf,
     zoom: (f) => zoomAt(f),
+    original: () => { zoomAt(1 / k); if (inline) firstBranch(); },
     nodeEl: (id) => els.get(id)?.g || null,
     layoutOut: () => state.out,
     setMode(mode) { state.mode = mode; redraw(); fit(); },
@@ -493,7 +570,8 @@ export function mindmapNode(app, source, opts = {}) {
   }
   const from = opts.path && !opts.live ? { path: opts.path, n: opts.n || 0 } : { source };
   const open = (node) => openMap(app, { source, path: opts.live ? null : opts.path, n: opts.n, chat: opts.chat, node, reload: opts.reload });
-  const view = createView(app, { tree, wheel: "ctrl", minimap: false, hooks: {
+  const inline = !!(opts.chat || opts.path || opts.live);
+  const view = createView(app, { tree, wheel: "ctrl", minimap: false, inline, hooks: {
     click: (id) => {
       view.select(id);
       const node = M.index(tree).get(id)?.node;
@@ -516,6 +594,7 @@ export function mindmapNode(app, source, opts = {}) {
     small("−", () => view.zoom(0.8), { "aria-label": "축소", "data-key": "mm-out" }),
     small("+", () => view.zoom(1.25), { "aria-label": "확대", "data-key": "mm-in" }),
     small("맞춤", () => view.fit(), { "data-key": "mm-fit" }),
+    inline && small("100%", () => view.original(), { "aria-label": "원래 크기", "data-key": "mm-original" }),
     h("span", { class: "grow" }),
     small("크게 보기", () => open(null), { "data-key": "mm-large" }),
     more);

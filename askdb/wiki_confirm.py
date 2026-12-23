@@ -23,7 +23,7 @@ import datetime as dt
 import json
 import os
 import secrets
-from time import monotonic
+from time import monotonic, sleep
 from pathlib import Path
 
 from . import wiki
@@ -136,8 +136,25 @@ def journal_path(project: Project) -> Path:
 
 
 def load(project: Project) -> dict | None:
-    job = wiki.read_json(journal_path(project))
-    return job if job.get("version") == 1 and isinstance(job.get("items"), list) else None
+    # start, step and undo replace this record under the same reentrant lock.
+    # A Windows sharing violation during replacement must not look like a missing job.
+    path = journal_path(project)
+    with wiki.lock(project):
+        for pause in (0.02, 0.06, 0):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+                break
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if not pause:
+                    raise wiki.Conflict("확정 작업 기록을 읽을 수 없습니다. 잠시 후 다시 확인하세요.") from exc
+                sleep(pause)
+            except (ValueError, RecursionError):
+                return None
+        if isinstance(job, dict) and job.get("version") == 1 and isinstance(job.get("items"), list):
+            return job
+        return None
 
 
 def _save(project: Project, job: dict) -> None:
