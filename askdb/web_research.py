@@ -1,8 +1,7 @@
 """Web server: 딥리서치 routes. `ctx` is built by `web.create_app`.
 
-A research runs as one task per research id, held in `hub.research["tasks"]`. Each sub-question holds
-a place of the run queue (`ctx.slots`) for the research's connection at background priority while it runs
-(so does a worker's writing call), waits for a sync that is swapping its warehouse in, and is counted in `hub.research["reading"]` so that a swap waits for it in turn.
+Each run holds one warehouse snapshot until it ends or pauses. Its sub-questions and writing calls
+take individual places in the model queue at background priority, without re-entering the sync gate.
 """
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from . import agent, apps, autopilot, chats, research, runq, web_connections, web_wiki_chat, wiki, wiki_send
-from . import report_layout, research_plan as rp, writing_styles
+from . import read_snapshot, report_layout, research_plan as rp, writing_styles
 from .research import ResearchError
 
 _SEEN: dict = {}  # state.json path -> (mtime_ns, the few fields the side tree needs): a file is read again only when it changed
@@ -45,7 +44,6 @@ def routes(ctx) -> list:
             hub.research = {}
         hub.research.setdefault("tasks", {})
         hub.research.setdefault("engines", {})  # rid -> the Engine of a running research (skip, retry, 바로 쓰기)
-        hub.research.setdefault("reading", 0)
         return hub.research
 
     def running(hub, rid: str) -> bool:
@@ -57,8 +55,11 @@ def routes(ctx) -> list:
 
     def view(project, hub, rid: str) -> dict:
         try:
-            shown = research.view(project, rid, running(hub, rid))
+            active = running(hub, rid)
+            shown = research.view(project, rid, active)
             engine = state_of(hub)["engines"].get(rid)
+            if active and engine is None and hub.sync.get("running") and not project.warehouse.is_file():
+                shown.update(waiting_for_sync=True, phase_label="첫 동기화 대기 중")
             if engine and shown.get("workers"):
                 shown["workers"] = engine.with_parallel(shown["workers"])
                 shown["parallel"] = shown["workers"]["parallel"]
@@ -87,27 +88,18 @@ def routes(ctx) -> list:
         return ctx.slots.ticket(research.connection("research").backend, priority=runq.BACKGROUND)
 
     class Gate:
-        """What one sub-question holds while it runs: a place of the run queue, and the swap gate."""
+        """One queue ticket per sub-question, all for the same research connection."""
 
-        def __init__(self, hub):
-            self.hub = hub
+        def __init__(self):
             self.held: list[runq.Ticket] = []  # alike: whichever is given back
 
         async def __aenter__(self):
             ticket = place()
             await ctx.slots.wait(ticket)
-            try:
-                while self.hub.sync.get("swapping"):
-                    await asyncio.sleep(0.1)
-            except BaseException:
-                ctx.slots.give_back(ticket)
-                raise
-            state_of(self.hub)["reading"] += 1  # no await since the check: the swap gate sees it
             self.held.append(ticket)
             return self
 
         async def __aexit__(self, *exc):
-            state_of(self.hub)["reading"] -= 1
             ctx.slots.give_back(self.held.pop())
             return False
 
@@ -115,8 +107,8 @@ def routes(ctx) -> list:
         """The run queue as a research's '지금 N개 진행 (…)' explains it."""
         total, own = max(1, ctx.slots.total()), ctx.slots.limit(connection)
         held = ctx.slots.held()
-        reading = sum(state_of(h)["reading"] for h in ctx.hubs.values())  # sub-questions of every research
-        return {"total": total, "connection": own if own < total else None, "others": max(0, held - reading),
+        workers = sum(engine.inflight for hub in ctx.hubs.values() for engine in state_of(hub)["engines"].values())
+        return {"total": total, "connection": own if own < total else None, "others": max(0, held - workers),
                 "free": max(0, total - held)}
 
     @contextlib.asynccontextmanager
@@ -202,22 +194,54 @@ def routes(ctx) -> list:
 
     def launch(name: str, project, hub, rid: str, extra, *, choice) -> None:
         tasks, engines = state_of(hub)["tasks"], state_of(hub)["engines"]
+        # Tie a new or resumed investigation to this import, not to any later retry.
+        first = hub.sync if not project.warehouse.is_file() else None
+        # Mark a retry active before taking the snapshot. Otherwise its first response can still
+        # say "done" or "failed", and the browser stops polling for the new result.
+        store = research.Store(project, rid)
+        state = store.state()
+        planning = first is not None or state["phase"] in ("clarify", "plan")
+        activity = "첫 동기화가 끝나면 조사를 자동으로 시작합니다." if first is not None else "조사 자료를 준비하고 있습니다."
+        store.save_state({**state, "status": "planning" if planning else "running", "owner": f"app:{id(ctx)}",
+                          "heartbeat": research.now(), "error": None, "stop_reason": None, "last_activity": activity})
 
         async def go():
+            # Never take a model slot or a reader while waiting for the first import to publish.
+            if first is not None:
+                while hub.sync is first and first.get("running") and not project.warehouse.is_file():
+                    await asyncio.sleep(0.1)
+                if not project.warehouse.is_file():
+                    message = ("첫 동기화에서 조사할 근거 자료를 확보하지 못했습니다. "
+                               "자료 화면에서 동기화 결과를 확인하고 다시 동기화한 뒤 ‘이어서 하기’를 누르세요.")
+                    store.save_state({**store.state(), "status": "failed", "owner": None,
+                                      "last_activity": message, "error": message})
+                    return
             with apps.clicked():  # started by a person's press, as a question is
-                engine = research.Engine(project, rid, gate=Gate(hub), slot=writing, extra=extra,
-                                         capacity=lambda: capacity(choice.backend), on_done=posted(project, hub),
-                                         owner=f"app:{id(ctx)}", choice=choice)
-                engines[rid] = engine
-                try:
-                    await engine.run()
-                finally:
-                    if engines.get(rid) is engine:
+                # Answer against one version. Post the report and index the wiki in the live project.
+                async with read_snapshot.use(project, hub) as snapshot:
+                    engine = research.Engine(snapshot, rid, gate=Gate(), slot=writing, extra=extra,
+                                             capacity=lambda: capacity(choice.backend), on_done=posted(project, hub),
+                                             owner=f"app:{id(ctx)}", choice=choice)
+                    engines[rid] = engine
+                    try:
+                        await engine.run()
+                    finally:
                         engines.pop(rid, None)
+
+        def finished(task):
+            if tasks.get(rid) is not task:
+                return
+            tasks.pop(rid)
+            if task.cancelled():
+                # A stop while acquiring the snapshot comes before Engine.run can mark it stopped.
+                state = store.state()
+                if state.get("status") in ("planning", "running"):
+                    store.save_state({**state, "owner": None, "status": "stopped",
+                                      "stop_reason": "중지했습니다.", "last_activity": "중지했습니다."})
 
         task = asyncio.create_task(go())
         tasks[rid] = task
-        task.add_done_callback(lambda done: tasks.pop(rid, None) if tasks.get(rid) is done else None)
+        task.add_done_callback(finished)
 
     def total_running() -> int:
         return sum(1 for hub in ctx.hubs.values() for task in state_of(hub)["tasks"].values() if not task.done())
@@ -238,9 +262,7 @@ def routes(ctx) -> list:
             raise refused(exc) from None
         if ctx.testing():
             raise ctx.ApiError(409, "연결 테스트 중에는 조사할 수 없습니다.", "busy")
-        if hub.busy == "sync" and not project.warehouse.is_file():
-            raise ctx.ApiError(409, "첫 동기화가 끝나야 조사할 수 있습니다.", "busy")
-        if not project.warehouse.is_file():
+        if not hub.sync.get("running") and not project.warehouse.is_file():
             raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         if node["count"] >= chats.MAX_ENTRIES:
             raise ctx.ApiError(409, chats.FULL, "too_long")

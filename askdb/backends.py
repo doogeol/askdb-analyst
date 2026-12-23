@@ -3687,7 +3687,7 @@ async def _ask_plain(project, question: str, history: list, choice: Choice, on_p
     earlier = "".join(f"\n\n이전 질문: {asked['content']}\n이전 답: {told['content']}"
                       for asked, told in zip(history[::2], history[1::2]))
     before = "\n\n".join(part for part in (*(notes or []), agent.picture_note(images)) if part)
-    prompt = agent.PLAIN_CLI + earlier + (f"\n\n{before}" if before else "") + f"\n\n질문: {question}"
+    prompt = agent.plain_system(notes, cli=True) + earlier + (f"\n\n{before}" if before else "") + f"\n\n질문: {question}"
     empty = await asyncio.to_thread(scoped.no_data, project)
     tokens = (scoped.PLAIN.set(True), scoped.FILE.set(empty), live.ALLOWED.set(None))
     try:

@@ -391,3 +391,31 @@ def test_a_work_pcs_plugins_do_not_stop_a_session_from_going_on(claude, shop):
     before = len(runs(claude))
     assert chat.ask().text
     assert [flags(c["argv"]) for c in runs(claude)[before:]] == [["--resume"]]
+
+
+def test_closing_and_reopening_an_answer_copy_resumes_until_even_a_same_stamp_swap(claude, shop):
+    """A held tool server must refer to the warehouse that was checked for this question."""
+    import shutil
+    from askdb import read_snapshot, scoped, web
+
+    ready(claude)
+    chat = Chat(shop, claude.choice())
+    hub = web.Hub()
+
+    async def ask():
+        async with read_snapshot.use(shop, hub) as current:
+            token = scoped.FILE.set(current.warehouse)
+            try:
+                await chat.turn("금액은?")
+            finally:
+                scoped.FILE.reset(token)
+
+    asyncio.run(ask())
+    assert chat.session["state"] == "start"
+    asyncio.run(ask())
+    assert chat.session["state"] == "resume"
+    new = shop.warehouse.with_suffix(".building")
+    shutil.copy2(shop.warehouse, new)
+    new.replace(shop.warehouse)
+    asyncio.run(ask())
+    assert chat.session["state"] == "start" and chat.session["reason"] == "자료가 바뀜"

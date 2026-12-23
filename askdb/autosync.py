@@ -30,12 +30,12 @@ MIRROR = ("every", "at", "day", "hours", "window")  # the top-level keys an olde
 JITTER = 15  # seconds at most, fixed per project: several projects due together do not start together
 AT = sync_plan.AT
 HISTORY, PAUSE_AFTER, MAX_BYTES, MAX_REASON = 30, 3, 1_000_000, 500
-ASK_QUIET = 300  # seconds without a question before an automatic sync may start
+ASK_QUIET = 300  # backups and picture indexing still need an idle project
 YIELD_RETRY = dt.timedelta(minutes=15)
 WIKI_QUIET = 120  # seconds without a wiki page being written before an automatic sync may start
-STOP_WAIT = 10  # seconds a question waits for the cancelled sync to end
+STOP_WAIT = 10  # seconds to wait for a cancelled sync before an exclusive operation
 
-YIELDED = "질문이 들어와 미뤘습니다."
+YIELDED = "다른 작업을 먼저 처리하기 위해 자동 동기화를 미뤘습니다."
 REPLACED = "직접 동기화로 대체했습니다."
 STOPPED = "중지했습니다."
 OLD_COPY = "일부 자료는 갱신하지 못해 이전 사본을 썼습니다."
@@ -398,14 +398,17 @@ def _finished(project, hub, state: dict, task: asyncio.Task, wake: asyncio.Event
             wake.set()
 
 
-def _quiet(hub, project=None) -> bool:
-    """Whether a project is left alone: nothing running or being changed, no recent question, and nothing
-    of the last sync still to be applied (`worksync`)."""
+def _can_build(hub, project=None) -> bool:
+    """The new warehouse is built separately. Only writers and unfinished changes hold it up."""
     if hub.sync.get("applying") or (project is not None and not worksync.idle_items(project)):
         return False
-    return (hub.busy is None and not hub.edit.locked() and not hub.backup.get("running")
-            and time.monotonic() - hub.last_ask >= ASK_QUIET
+    return (not hub.sync["running"] and not hub.edit.locked() and not hub.backup.get("running")
             and time.monotonic() - getattr(hub, "wiki_saved", float("-inf")) >= WIKI_QUIET)
+
+
+def _quiet(hub, project=None) -> bool:
+    """Backups and picture indexing retain the full quiet period, including for active answers."""
+    return hub.busy is None and time.monotonic() - hub.last_ask >= ASK_QUIET and _can_build(hub, project)
 
 
 def _why_waiting(hub, project=None) -> str | None:
@@ -414,9 +417,7 @@ def _why_waiting(hub, project=None) -> str | None:
         return sync_queue.WHY_BUSY
     if hub.backup.get("running"):
         return sync_queue.WHY_BACKUP
-    if hub.asks or time.monotonic() - hub.last_ask < ASK_QUIET:
-        return sync_queue.WHY_ASKED
-    if (not _quiet(hub, project) or hub.eval.get("running") or hub.wiki.get("running")
+    if (not _can_build(hub, project) or hub.eval.get("running")
             or time.monotonic() < hub.auto.get("hold", 0)):
         return sync_queue.WHY_OTHER
     return None
@@ -646,7 +647,7 @@ async def _stop(hub, why: str) -> None:
 
 
 async def yield_to_person(hub) -> None:
-    """Called when a question arrives, before its checks."""
+    """Called when a manual operation needs exclusive access, never for a chat question."""
     await _stop(hub, "yielded")
 
 

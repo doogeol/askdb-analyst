@@ -616,6 +616,33 @@ def test_the_draft_job(project, model):
         assert "[문서 제목" in model.prompts[-1] and "[문서 목록" not in model.prompts[-1].split("결과 형식")[1]
 
 
+def test_planning_during_sync_uses_a_stable_read_and_leaves_the_guide_intact(project, model, monkeypatch):
+    saved(project)
+    before, snapshots = tree(project), []
+    gather = wiki_build.gather
+
+    def record(source, *args, **kwargs):
+        if getattr(source, "answer_snapshot", False):
+            snapshots.append(source.warehouse)
+        return gather(source, *args, **kwargs)
+
+    monkeypatch.setattr(wiki_build, "gather", record)
+    with client(project) as c:
+        c.get(API + "/guide")
+        hub = c.app.state.hubs["shop"]
+        hub.sync.update(running=True, auto=True)
+        try:
+            assert send(c, "POST", "/guide/draft", {"subject": SUBJECT}).status_code == 202
+            assert settled(c, "draft")["error"] is None
+            assert send(c, "POST", "/outline/propose").status_code == 202
+            assert settled(c, "outline")["error"] is None
+            assert hub.sync["running"] and not hub.sync["cancelled"]
+            assert len(snapshots) == 2 and not any(path.exists() for path in snapshots)
+            assert tree(project) == before
+        finally:
+            hub.sync["running"] = False
+
+
 def test_a_second_job_on_the_same_target_is_refused(project, model):
     model.hold = True
     with client(project) as c:

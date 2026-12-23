@@ -229,9 +229,13 @@ async def work(prompt):
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            if prompt.startswith("[일반 대화]") or (RESUMED and "--plain" in command):  # a question of 일반 대화: the server must list nothing
+            if prompt.startswith(("[일반 대화]", "[예약 메일 요약]")) or (RESUMED and "--plain" in command):  # a question of 일반 대화: the server must list nothing
                 names = [tool.name for tool in (await session.list_tools()).tools]
                 log(plain_tools=names, permissions=layer()["permissions"])
+                if prompt.startswith("[예약 메일 요약]"):
+                    answer = "세 시까지 회신 [M1]" if "세 시까지 검토" in prompt else "근거가 없습니다."
+                    emit(type="text", part={"type": "text", "text": answer})
+                    return
                 if MODE == "plain-tool":
                     emit(type="tool_use", part={"tool": "askdb_run_sql"})
                     time.sleep(300)

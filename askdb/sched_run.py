@@ -1,8 +1,8 @@
 """The clock and the runs of the scheduled jobs (design-agent §4.2, §4.3, §4.7), and the kind `ask`.
 
 One task looks at every job every PASS seconds; a due job gets a task of its own that waits its turn: one run
-per job and per project, JOBS_AT_ONCE over all; never while the project syncs, and a run nobody pressed not
-within autosync.ASK_QUIET of a question. 중지 cancels the running call. A run that is cut off by the program
+per job and per project, JOBS_AT_ONCE over all. A job that reads synced data uses the last published snapshot,
+waiting only if the first one is still building. 중지 cancels the running call. A run that is cut off by the program
 ending is taken back at the next start and due again. `web.run_scheduler` is not involved.
 """
 from __future__ import annotations
@@ -13,12 +13,11 @@ import contextvars
 import dataclasses
 import datetime as dt
 import shutil
-import time
 import traceback
 import uuid
 
-from . import (apps, autosync, backends, chats, connections, document_language, sched, sched_answer, sched_model,
-               sched_when, sched_wiki, share, subwork)
+from . import (apps, backends, chats, connections, document_language, read_snapshot, sched, sched_answer, sched_model,
+               sched_when, sched_wiki, share, subwork, worksync)
 from .config import Project
 from .ingest import redact
 
@@ -80,6 +79,7 @@ class Run:
         self.engine, self.ctx, self.entry, self.project, self.hub, self.job = engine, engine.ctx, entry, project, hub, job
         self.choice, self.rid = choice, entry.rid
         self.chat_id: str | None = None
+        self.mail: dict | None = None
         self.calls, self.chars = 0, 0
         self.reserved = 0  # calls held for parallel steps that started and have not called yet (`reserve`)
         self.pages = {"created": [], "updated": [], "proposed": [], "skipped": []}
@@ -99,16 +99,9 @@ class Run:
         self.entry.step, self.entry.done, self.entry.total = step, done, total
 
     async def checkpoint(self) -> None:
-        """Between steps: 중지, a sync that runs (writes wait for it), a disk that is nearly full."""
-        while True:
-            if self.entry.stop:
-                raise Stopped()
-            if not self.hub.sync.get("running"):
-                self.entry.waiting_for = None
-                break
-            self.entry.waiting_for = "동기화가 끝나면 이어서 실행합니다."
-            self.entry.delayed = "동기화가 끝날 때까지 대기했습니다."
-            await asyncio.sleep(WAIT_POLL)
+        """The sync publishes a different file. Save under the normal edit lock, even during a build."""
+        if self.entry.stop:
+            raise Stopped()
         if shutil.disk_usage(self.project.root).free < MIN_FREE:
             raise sched.SchedError("디스크에 남은 공간이 거의 없어 멈췄습니다.", 409, "disk")
 
@@ -167,15 +160,17 @@ class Engine:
     def listing(self) -> list[Entry]:
         return list(self.entries.values())
 
-    def may_go(self, entry: Entry, hub) -> bool:
+    def may_go(self, entry: Entry, hub, project=None, job=None) -> bool:
         going = [e for e in self.entries.values() if e.executing]
         entry.waiting_for = (
-            "동기화가 끝나면 실행합니다." if hub.sync.get("running") else
             "백업이나 자료 이동이 끝나면 실행합니다." if hub.backup.get("running") or self.ctx.maintenance.get("moving") else
-            "다른 예약 작업이 끝나기를 기다리고 있습니다." if len(going) >= JOBS_AT_ONCE or any(e.name == entry.name for e in going) else
-            "최근 질문이 있어 잠시 뒤에 실행합니다." if entry.trigger != "manual" and time.monotonic() - hub.last_ask < autosync.ASK_QUIET else None)
-        if hub.sync.get("running"):
-            entry.delayed = "동기화가 끝날 때까지 대기했습니다."
+            "다른 예약 작업이 끝나기를 기다리고 있습니다." if len(going) >= JOBS_AT_ONCE or any(e.name == entry.name for e in going) else None)
+        if not entry.waiting_for and hub.sync.get("running") and job and sched_answer.uses_warehouse(job):
+            if not project.warehouse.is_file():
+                entry.waiting_for = "첫 동기화로 자료가 준비되면 자동으로 실행합니다."
+                entry.delayed = "첫 동기화로 자료가 준비될 때까지 대기했습니다."
+            elif hub.sync.get("swapping"):
+                entry.waiting_for = "새 자료를 반영한 뒤 바로 실행합니다."
         return entry.waiting_for is None
 
     def start(self, name: str, jid: str, trigger: str) -> str:
@@ -186,7 +181,7 @@ class Engine:
         job = sched.get(project, jid)
         rid = sched.new_id("r", 12, {r["id"] for r in sched.runs(project, jid)})
         entry = self.entries[name, jid] = Entry(name, jid, rid, trigger, job["name"])
-        self.may_go(entry, hub)
+        self.may_go(entry, hub, project, job)
         entry.task = asyncio.create_task(self.execute(entry, project, hub))
         entry.task.add_done_callback(lambda task: self.entries.pop((name, jid), None))
         return rid
@@ -214,10 +209,11 @@ class Engine:
         result, error = "failed", None
         try:
             try:
-                while not self.may_go(entry, hub):
-                    await asyncio.sleep(WAIT_POLL)
-                entry.executing, entry.started, entry.step = True, sched_when.stamp(sched_when.now()), "plan"
                 job = sched.get(project, entry.jid)
+                while not self.may_go(entry, hub, project, job):
+                    await asyncio.sleep(WAIT_POLL)
+                    job = sched.get(project, entry.jid)
+                entry.executing, entry.started, entry.step = True, sched_when.stamp(sched_when.now()), "plan"
                 try:
                     choice = sched_model.resolve(project, job)
                 except sched_model.Refused as exc:
@@ -226,7 +222,18 @@ class Engine:
                 run = Run(self, entry, project, hub, job, choice)
                 sched.update_state(project, entry.jid, blocked=None,
                                    running={"id": entry.rid, "started": entry.started, "trigger": entry.trigger})
-                result, error = await self.go(run)
+                # Keep source validation, excerpts, tools and answer hooks on one published revision.
+                # web.run_ask reuses the snapshot and never re-enters the swap gate on a fallback read.
+                pin = sched_answer.uses_warehouse(job) and project.warehouse.is_file()
+                if pin:
+                    # A swap can also publish a new sync-pin.json immediately after we get our old copy.
+                    # Check both sides so its authorization cannot be borrowed for the previous folder.
+                    await asyncio.to_thread(sched_answer.check_sources, project, job["inputs"]["sources"])
+                async with (read_snapshot.use(project, hub) if pin else contextlib.nullcontext(project)) as source:
+                    if pin and job["kind"] == "encyclopedia" and not sched_answer.mail_summary(job):
+                        await asyncio.to_thread(sched_answer.check_sources, source, job["inputs"]["sources"])
+                    run.project = source
+                    result, error = await self.go(run)
             except asyncio.CancelledError:
                 if self.closing or run is None and not entry.stop:
                     raise  # the next start takes back what was cut off
@@ -349,6 +356,8 @@ class Engine:
                   "error": error, "undone": False, "delay": entry.delayed,
                   "reused": bool(run and run.reused),
                   "can_undo": any(sched.journal_read(project, entry.rid))}
+        if run and run.mail is not None:
+            record["mail"] = run.mail
         if run and run.chat_id:
             record["chat_id"] = run.chat_id
         sched.save_run(project, record)
@@ -357,6 +366,8 @@ class Engine:
             with contextlib.suppress(Exception):
                 async with hub.edit:
                     sched_wiki.after_writes(project)
+                    if hub.sync.get("running"):
+                        worksync.enqueue(project, "wiki_index", "위키 검색 색인 갱신", "")
                 if catch_up := getattr(self.ctx, "catch_up_wiki", None):
                     await catch_up(project, hub)
 
@@ -538,6 +549,7 @@ class Engine:
             "last_run": last and {"id": last["id"], "at": sched_when.aware(last["ended"]), "result": last["result"],
                                   "word": last["word"], "chat_id": last.get("chat_id"),
                                   "reused": last.get("reused", False),
+                                  **({"mail": last["mail"]} if "mail" in last else {}),
                                   "wiki_page": (last["pages"]["created"][0] if not last.get("undone")
                                                 and last.get("pages", {}).get("created") else None)},
             "proposals": waiting, "running": running}}
@@ -642,25 +654,22 @@ async def ask_plan(run: Run) -> list:
     return [None]
 
 
-async def ask_step(run: Run, _) -> None:
-    """One question through the app's own answer path (`web.run_ask`: read-only, with the answer hooks),
-    marked as `sched` and never as a click."""
+async def _answer(run: Run, store, extra, peers) -> dict | None:
     ctx, project, hub, job = run.ctx, run.project, run.hub, run.job
-    extra, peers = await asyncio.to_thread(sched_answer.context, project, job)
-    await run.checkpoint()
-    store = chat_store(project, hub)
-    note = bool(job["target"]["wiki_folder"])
-    if not note:
-        destination({n["id"]: n for n in store.tree()[1]}, job)
     # Do not create an empty chat or include a user's unrelated messages as context.
     cid = run.rid
     run.count_call()
     run.progress("write", 0, 1)
     choice = run.choice
     key = f"{choice.backend}|{choice.model or 'default'}" + (f"#{choice.variant}" if choice.variant else "")
+    plain = run.mail is not None or not project.warehouse.is_file()
+    if plain and not project.warehouse.is_file():
+        # There is no DB for hooks to narrow on a first sync. Plain runs have no tools.
+        extra.only = None
     ask = ctx.new_ask(uuid.uuid4().hex[:8], cid, job["instruction"], 0, key, store.estimate(key),
                       None, entry={"job": job["id"], **({"from_peer": peers} if peers else {})},
-                      extra=extra, scheduled_result={}, connection=choice.backend, purpose=sched_model.PURPOSE)
+                      extra=extra, plain=plain,
+                      scheduled_result={}, connection=choice.backend, purpose=sched_model.PURPOSE)
     hub.asks[cid] = ask
     ask.task = asyncio.create_task(ctx.run_ask(project, hub, ask, choice, ctx.slots, ctx.answer_hooks))
     ask.task.add_done_callback(lambda task: task.cancelled() and hub.asks.get(cid) is ask and hub.asks.pop(cid))
@@ -680,7 +689,37 @@ async def ask_step(run: Run, _) -> None:
         if sched_model.limited(error):
             raise sched_model.Limited(error)
         run.failures.append(error)
-        return
+        return None
+    return entry
+
+
+async def ask_step(run: Run, _) -> None:
+    """One question through the app's own answer path (`web.run_ask`: read-only, with the answer hooks),
+    marked as `sched` and never as a click."""
+    project, hub, job = run.project, run.hub, run.job
+    extra, peers, mail = await asyncio.to_thread(sched_answer.context, project, job)
+    if mail is not None:
+        run.mail = sched_answer.counts(mail)
+        sched_answer.check_mail(mail)
+    await run.checkpoint()
+    store = chat_store(project, hub)
+    note = bool(job["target"]["wiki_folder"])
+    if not note:
+        destination({n["id"]: n for n in store.tree()[1]}, job)
+    if mail is not None and not mail["total"]:
+        # Record an actual empty interval. Do not let a model fill it from older search hits.
+        entry = {"id": uuid.uuid4().hex[:8], "question": job["instruction"], "job": job["id"],
+                 "at": sched_when.stamp(sched_when.now()), "error": None, "text": "", "sources": [],
+                 "tokens": {"in": 0, "out": 0}, "queries": [], "assumptions": [], "seconds": 0}
+    else:
+        entry = await _answer(run, store, extra, peers)
+        if entry is None:
+            return
+    if mail is not None:
+        entry["text"] = sched_answer.mail_text(mail, entry["text"])
+        # Retain the summary and its references, never a second raw copy in a digest or language log.
+        entry.update(digest=None, koguard={}, queries=[], sources=[], result=None, sql=None, chart=None,
+                     assumptions=[], followups=[], mail_summary=run.mail)
     await run.checkpoint()
     if note:
         async with hub.edit:

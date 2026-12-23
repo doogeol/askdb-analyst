@@ -67,6 +67,7 @@ from .config import Project
 from .backends import terminate
 from .control import local_child
 from .db import QueryError, run_query
+from . import read_snapshot
 
 STATIC = Path(__file__).parent / "static"
 # The id (folder name) of a project; what a person sees and types is its display name (projname.py).
@@ -246,6 +247,7 @@ class Ask:
     entry: dict = field(default_factory=dict)  # what hooks add to the stored entry
     attachments: list = field(default_factory=list)  # paths the request attached, in order, without repeats
     pictures: list = field(default_factory=list)  # `chat_images.Picture`s, sent with this question only
+    waiting_for_sync: bool = False  # a first sync and a request explicitly restricted to its data
     reading: bool = False  # past the swap gate: it may read the warehouse, and a sync's swap waits for it
     read: list = field(default_factory=list)  # live-web lines so far (pages, searches), for the progress line
     plain: bool = False  # a question of 일반 대화 with nothing looked up: no tool, no project data (plainchat)
@@ -848,10 +850,8 @@ async def open_gate(hub: Hub, proc) -> None:
     """Tells the sync process to swap its new warehouse in once no answer is reading the old one. Answers that
     start meanwhile wait (`run_ask`), so one answer never reads two versions and, on Windows, nothing holds the
     old file open while it is replaced."""
-    def reading() -> bool:  # an answer, or the wiki AI while it searches the warehouse for evidence
+    def reading() -> bool:  # short readers acquiring data and machines that cannot take a private copy
         return (any(ask.reading for ask in hub.asks.values())
-                or any(s.get("stage") == "search" for s in aijobs.running(hub, "wiki"))
-                or hub.research.get("reading", 0) > 0  # 딥리서치 sub-questions (web_research)
                 or hub.readers > 0)  # `reading`: a query, a dashboard card, the catalog
 
     while proc.returncode is None and reading():
@@ -993,7 +993,7 @@ async def answered(project: Project, question: str, history: list, choice: backe
         project = await blocking(scoped.narrowed, project, extra.only)
         scoped.FILE.set(project.warehouse)
     else:
-        scoped.FILE.set(None)
+        scoped.FILE.set(project.warehouse if getattr(project, "answer_snapshot", False) else None)
     # The data's map goes with the question (of the warehouse it reads, a narrowed one included), so the model
     # does not spend its first turn reading `agents.root`; 가벼운 adds how to keep it short.
     added = []
@@ -1145,6 +1145,27 @@ async def run_helpers(project: Project, ask: Ask, choice: backends.Choice, queue
     return gathered
 
 
+@contextlib.asynccontextmanager
+async def answer_turn(project: Project, hub: Hub, ask: Ask, slots, queue):
+    """Never reserve one resource while waiting for the other to become available.
+
+    A fallback reader may still need a model slot to finish its research. Conversely a
+    question waiting for a connection should not pin an old file or block publication.
+    """
+    needs_file = not ask.plain and not getattr(project, "answer_snapshot", False)
+    while True:
+        while needs_file and hub.sync.get("swapping"):
+            await asyncio.sleep(0.05)
+        place = queue.take(ask.connection, ask.chat, ask.ticket) if queue is not None else slots
+        async with place:
+            if needs_file and hub.sync.get("swapping"):
+                continue  # publication began while waiting for this place, give it back
+            # No await between the check above and the reader increment inside use().
+            async with (read_snapshot.use(project, hub) if needs_file else contextlib.nullcontext(project)) as source:
+                yield source
+                return
+
+
 async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
                   slots, hooks: list = ()) -> None:
     """`hooks` is `ctx.answer_hooks`: each `hook(project, hub, ask, found) -> dict` runs in a worker
@@ -1165,23 +1186,25 @@ async def run_ask(project: Project, hub: Hub, ask: Ask, choice: backends.Choice,
             hub.store.mark_running(ask.chat, ask.id, ask.question, ask.entry.get("long_note"))
     queue = slots if isinstance(slots, runq.RunQueue) else None
     try:
+        if ask.waiting_for_sync:
+            # No model ticket is held by a request for a specific source during the very first import.
+            while not project.warehouse.is_file() and hub.sync.get("running"):
+                await asyncio.sleep(0.1)
+            ask.waiting_for_sync = False
+            if not project.warehouse.is_file():
+                raise backends.BackendError("첫 동기화에서 자료를 읽지 못했습니다. 자료 화면에서 결과를 확인하세요.")
         if queue is not None:
             ask.connection = ask.connection or choice.backend
             ask.ticket = ask.ticket or queue.ticket(ask.connection, ask.chat)
             if not queue.room(ask.connection) or queue.waiting:
                 ask.enter("queued")
-            place = queue.take(ask.connection, ask.chat, ask.ticket)
         else:
             if slots.locked():
                 ask.enter("queued")
-            place = slots
         waited = time.monotonic()
-        async with place:
+        async with answer_turn(project, hub, ask, slots, queue) as project:
             if time.monotonic() - waited > 0.05:
                 timeline.add("wait", "queued", (time.monotonic() - waited) * 1000)
-            while not ask.plain and hub.sync.get("swapping"):  # a sync is swapping its new warehouse in
-                await asyncio.sleep(0.1)
-            ask.reading = not ask.plain  # no await since the check: the swap gate sees it
             if ask.plain:  # reads no data: nothing to say of the data's age
                 pass
             elif hub.sync.get("running"):
@@ -2105,15 +2128,13 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
     def begin_sync(project: Project, hub: Hub, pull: bool = True, quick: bool = False, full: bool = False,
                    follow_up: bool = False, *, only: list[str] | None = None, attachment: bool = False) -> None:
         """The checks and the start of a sync, with no await: two requests cannot both pass. Answers may run:
-        they read the warehouse of before, and the new one is swapped in once they are done (`open_gate`)."""
+        they pin one version of the warehouse while the next is built and published."""
         if hub.sync["running"]:
             raise ApiError(409, "이미 동기화 중입니다. 끝나면 바뀐 자료를 이어서 동기화합니다.", "sync")
         if hub.edit.locked() or hub.sync.get("applying"):  # a source or review change is still being written
             raise ApiError(409, "자료 변경을 저장하는 중입니다. 잠시 뒤 다시 누르세요.", "busy")
         if hub.eval.get("running"):
             raise ApiError(409, "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요.", "busy")
-        if hub.wiki.get("running"):
-            raise ApiError(409, "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요.", "busy")
         if not project.load()["sources"]:
             raise ApiError(400, "자료를 먼저 추가하세요", "no_sources")
         swapped = hub.sync.get("swapped_at")  # a follow-up starts at once: the pages still need to hear of the swap
@@ -2323,6 +2344,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if waits:
             progress.waiting(ask.progress, waits - time.time())
         return {"connection": ask.connection, "position": position,
+                **({"waiting_for_sync": True} if ask.waiting_for_sync else {}),
                 "connection_label": connections.display_name(web_connections.settings_now(), ask.connection)
                 if ask.connection in backends.BACKENDS else None,
                 **({"backoff_until": dt.datetime.fromtimestamp(waits).isoformat(timespec="seconds")} if waits else {}),
@@ -2580,7 +2602,6 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         if pictures and choice.backend == "opencode":
             await backends.catalog()  # what a model takes must be known; read once and kept
         cat = await blocking(backends.cached_catalog, settings)  # never read here: a question does not wait for it
-        await autosync.yield_to_person(hub)  # an automatic sync gives way to a question
         await web_wiki.catch_up(project, hub)  # pages edited by hand are in before it is asked
         # No await from here to the task: two requests cannot both pass the checks.
         node = chat_node(store, cid)
@@ -2606,10 +2627,15 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         plain = plain_mode and lookup is None
         if plain and data.get("diff") is not None:
             raise ApiError(400, "일반 대화에는 diff를 보낼 수 없습니다. 자료 질문으로 바꾼 뒤 보내세요.")
-        # A running sync builds a new file: questions read the last one until it is swapped in. Only the
-        # first sync, with nothing to read yet, holds them.
-        if not plain and hub.busy == "sync" and not project.warehouse.is_file():
-            raise ApiError(409, "첫 동기화가 끝나야 질문할 수 있습니다. 진행 상황은 자료 화면에 있습니다.", "busy")
+        # During the first import an ordinary question can be answered from the conversation alone.
+        # Never silently discard a source the person explicitly picked, a comparison or an attachment.
+        first_sync = hub.sync.get("running") and not project.warehouse.is_file()
+        explicit = bool(picks or (not plain_mode and node.get("scope")) or diff or attached)
+        waiting_for_sync = bool(first_sync and explicit and not plain)
+        without_data = first_sync and not waiting_for_sync and (not plain_mode or node.get("search"))
+        if without_data:
+            plain_mode = plain = True
+            lookup = None
         if hub.edit.locked():  # a source or review change is still being written
             raise ApiError(409, "자료 변경을 저장하는 중입니다. 잠시 뒤 다시 누르세요.", "busy")
         if cid in hub.asks:
@@ -2620,7 +2646,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
             raise ApiError(409, PICTURES_WAITING, "queue_full")  # memory: the waiting questions keep their bytes
         if held_question_chars(hubs) + len(question) > MAX_HELD_QUESTION_CHARS:
             raise ApiError(409, QUESTIONS_WAITING, "queue_full")
-        if not plain and not project.warehouse.is_file():
+        if not plain and not waiting_for_sync and not project.warehouse.is_file():
             raise ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         # Several AI connections (web_connections): this question's own, else the chat's, else 용도별 연결 › 대화,
         # else the default. Another connection than the default is checked, never replaced, unless the person
@@ -2694,6 +2720,10 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         run_mode = "normal" if pick.asked == "auto" and pick.mode == "light" else pick.mode
         hooked = {**hooked, "answer_mode": run_mode}  # the hooks that look at the mode see what runs
         extra, fields, helper_notes = ask_extra(project, hub, hooked, data, plain)  # may refuse: before anything is written
+        if without_data:
+            fields["sync_note"] = {"first": True, "syncing": True, "synced_at": None}
+            extra = agent.Extra(notes=[*(extra.notes if extra else []),
+                                      "첫 동기화 중입니다. 대화와 첨부한 내용만으로 답하세요. 동기화 중인 자료는 아직 볼 수 없습니다."])
         if work:
             work.style_rule = writing_styles.instruction(data["_writing"], edit=work.edit)
             fields["long_note"] = work.estimate()
@@ -2703,9 +2733,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
                 fields["turns"] = agent.PLAIN_TURNS
             else:  # the usual data path with all its gates; the note says what kind of talk this is
                 fields["lookup"] = lookup
-                from .agent import Extra
-
-                extra = Extra(only=extra.only if extra else None,
+                extra = agent.Extra(only=extra.only if extra else None,
                               notes=[*(extra.notes if extra else []), agent.PLAIN_LOOKUP_NOTE])
         # 알아서 다하기 (autopilot): this question's own word, else the conversation's 'keep on'; never in 일반 대화
         auto = data.get("autopilot")
@@ -2723,7 +2751,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         item = Ask(uuid.uuid4().hex[:8], cid, question, arrived[0], key, store.estimate(key),
                    None if choice.backend == "claude_api" or not backends.time_limit()
                    else max(1, round(backends.time_limit())),
-                   extra=extra, entry=fields, pictures=pictures, note_work=work,
+                   extra=extra, entry=fields, pictures=pictures, note_work=work, waiting_for_sync=waiting_for_sync,
                    attachments=list(dict.fromkeys(attached or [])), mode=run_mode, pick=pick, helper_notes=helper_notes,
                    connection=choice.backend,
                    switched_from=switched, plain=plain)

@@ -190,7 +190,8 @@ export function openSummary(server, { notice } = {}) {
   const connection = app.state.status?.ai?.label || "설정한 AI 연결";
   const minutes = h("select", { id: "wg-minutes", "data-key": "wg-minutes" }, TIME_LIMITS.map(([value, word]) => h("option", { value }, word)));
   const reason = h("p", { class: "error", id: "wg-why", role: "status" });
-  const start = h("button", { type: "submit", class: "btn primary", "aria-describedby": "wg-why", "data-key": "wg-start" }, "시작");
+  const start = h("button", { type: "submit", class: "btn primary", "aria-describedby": "wg-why", "data-key": "wg-start" },
+    server.waiting ? "자료 준비 후 시작" : "시작");
   let acknowledged = false;
   const names = reading.map((row) => row.source);
   // A build too big for one run comes with its batches (estimate.batches); all are ticked until the person says otherwise.
@@ -199,7 +200,7 @@ export function openSummary(server, { notice } = {}) {
   const existing = (server.pages?.total || 0) > 0;
   const reuse = existing ? h("input", { type: "checkbox", id: "wg-reuse", "data-key": "wg-reuse", checked: true }) : null;
 
-  const why = () => hooks.blocked() || (!names.length ? "읽을 자료가 없습니다. 가이드 고치기에서 자료를 고르세요."
+  const why = () => hooks.blocked(server.waiting) || (!names.length ? "읽을 자료가 없습니다. 가이드 고치기에서 자료를 고르세요."
     : closed && !items ? "닫힌 개요는 문서를 정한 뒤에 시작할 수 있습니다. 가이드 고치기에서 개요를 확정하세요."
       : batches.length && !ticked.size ? "나눠서 만들 묶음을 하나 이상 고르세요." : "");
   const paintReason = () => {
@@ -268,7 +269,9 @@ export function openSummary(server, { notice } = {}) {
         infoLine(`${guide.subject} · 읽는 사람: ${wordOf(server, "audience", guide.audience)}`),
         infoLine(`개요 ${num(items)}개${must ? ` (꼭 필요 ${num(must)})` : ""} · 자료 ${num(reading.length)}개 (기준 ${num(rows.filter((r) => r.role === "authoritative").length)}) · 깊이 ${wordOf(server, "depth", guide.character.depth)}`)),
       h("div", { class: "wg-estimate", "aria-live": "polite" }, text.length ? text.map((line) => h("p", { class: "wg-line" }, line))
-        : h("p", { class: "help" }, "자료를 동기화하면 읽을 양과 걸리는 시간을 알려 드립니다.")),
+        : h("p", { class: "help" }, server.waiting
+          ? `첫 동기화 중입니다. 자료가 준비되면 자동으로 위키를 만듭니다. 읽을 자료는 ${names.join(", ")}입니다.`
+          : "자료를 동기화하면 읽을 양과 걸리는 시간을 알려 드립니다.")),
       scaleBox, batchBox, drift,
       server.pages?.total > 0 && h("div", { class: "row" }, btn("가이드 준수 점검", () => guideCheck(app, { changed: hooks.reload }),
         { kind: "small", attrs: { "data-key": "wg-check" } })),

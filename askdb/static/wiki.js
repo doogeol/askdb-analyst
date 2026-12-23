@@ -48,7 +48,7 @@ const POLL = 1500;
 const GROUPS = [["terms", "용어"], ["rules", "규칙"], ["topics", "주제"], ["sources", "자료 개요"]];
 const KINDS = { term: "용어", rule: "규칙", topic: "주제", source: "자료 개요", index: "목차", note: "노트" };
 const RECENT = 30;
-const STAGES = { read: "읽는 중", write: "쓰는 중", check: "검증 중", files: "파일 쓰는 중", index: "색인 중" };
+const STAGES = { first_sync: "첫 동기화 대기 중", read: "읽는 중", write: "쓰는 중", check: "검증 중", files: "파일 쓰는 중", index: "색인 중" };
 const STOPPED = {
   time: "시간 한도가 되어 멈췄습니다.", calls: "모델 호출 한도가 되어 멈췄습니다.", cancel: "중지했습니다.",
   errors: "모델이 응답하지 않아 멈췄습니다. 지금까지 만든 것은 저장했습니다.",
@@ -664,7 +664,9 @@ function runningCard() {
       h("p", { class: "wk-stage", role: "status" }, batch ? `${batch} · ${line}` : line),
       btn(cancelling ? "중지하는 중" : "중지", cancel,
         { kind: "small", glyph: "stop", attrs: { "data-key": "wk-cancel", disabled: cancelling } })),
-    h("div", { class: "row" }, btn(finishing ? "만드는 중" : "지금까지 모은 것으로 만들기", finishNow,
+    event?.stage === "first_sync"
+      ? h("p", { class: "help" }, "자료가 준비되면 자동으로 시작합니다. 중지를 눌러도 동기화는 계속됩니다.")
+      : h("div", { class: "row" }, btn(finishing ? "만드는 중" : "지금까지 모은 것으로 만들기", finishNow,
       { kind: "small", attrs: { "data-key": "wk-finish", disabled: finishing || cancelling } })),
     h("progress", { "aria-label": line, max: total ? String(total) : null, value: total ? String(done) : null }),
     began > 0 && h("p", { class: "wk-elapsed", "aria-hidden": "true" },
@@ -735,10 +737,9 @@ async function cancel() {
 
 // --- the build dialog ---------------------------------------------------------------------------
 
-function blocked() {
+function blocked(waiting = false) {
   const ai = app.state.status?.ai, project = app.state.project;
-  if (!project?.warehouse.exists) return "먼저 자료를 동기화하세요.";
-  if (project.busy === "sync") return "동기화가 끝나면 시작할 수 있습니다.";
+  if (!waiting && !project?.warehouse.exists) return "먼저 자료를 동기화하세요.";
   if (!ai) return "AI 연결을 확인하는 중입니다. 잠시 뒤에 다시 여세요.";
   if (!ai.ready) return "AI 연결이 필요합니다. 설정에서 연결 테스트를 통과하세요.";
   if (building()) return "위키를 만드는 중입니다.";
@@ -761,7 +762,8 @@ async function openBuild(button) {
     h("option", { value }, word)));
   const planLine = h("p", { class: "wk-plan", "aria-live": "polite" });
   const reason = h("p", { class: "error", id: "wk-why", role: "status" });
-  const start = h("button", { type: "submit", class: "btn primary", "aria-describedby": "wk-why" }, "시작");
+  const start = h("button", { type: "submit", class: "btn primary", "aria-describedby": "wk-why" },
+    plan.waiting ? "자료 준비 후 시작" : "시작");
   const picked = () => boxes.filter((box) => box.checked).map((box) => box.value);
 
   const paintPlan = () => {
@@ -769,8 +771,9 @@ async function openBuild(button) {
     // The server counted calls for the saved choice only.
     const calls = boxes.map((box) => box.checked).join() === saved && plan.calls !== undefined
       ? `모델 호출 약 ${num(plan.calls)}회 (이미 읽은 부분 제외)` : "모델 호출 수는 시작한 뒤에 계산합니다";
-    planLine.textContent = `문서 ${num(documents)}개 · ${calls}`;
-    const why = blocked() || (picked().length ? "" : "자료를 하나 이상 고르세요.");
+    planLine.textContent = plan.waiting ? "첫 동기화 중입니다. 선택한 자료가 준비되면 자동으로 위키를 만듭니다."
+      : `문서 ${num(documents)}개 · ${calls}`;
+    const why = blocked(plan.waiting) || (picked().length ? "" : "자료를 하나 이상 고르세요.");
     reason.textContent = why;
     reason.hidden = !why;
     start.disabled = !!why;
@@ -783,9 +786,11 @@ async function openBuild(button) {
       h("fieldset", { class: "wk-scope", onchange: paintPlan }, h("legend", null, "읽을 자료"),
         scope.length ? scope.map((s, i) => h("label", { class: "check" }, boxes[i],
           h("span", { class: "wk-scope-name" }, s.source),
-          h("span", { class: "wk-scope-n" }, `문서 ${num(Number(s.documents) || 0)}개`)))
+          h("span", { class: "wk-scope-n" }, plan.waiting ? "확인 중" : `문서 ${num(Number(s.documents) || 0)}개`)))
           : h("p", { class: "help" }, "읽을 문서가 있는 자료가 없습니다.")),
       planLine,
+      !plan.waiting && app.state.project?.busy === "sync" && h("p", { class: "help" },
+        "마지막으로 동기화한 자료로 만듭니다. 새 문서는 바로 열 수 있고 검색에는 동기화가 끝나면 반영됩니다."),
       h("div", { class: "field" }, h("label", { for: "wk-minutes" }, "시간 한도"), minutes),
       h("p", { class: "help" }, `선택한 자료의 문서 내용(비밀값은 가림)이 ${connection}로 전송됩니다. 원본 파일은 보내지 않습니다.`),
       reason,

@@ -446,14 +446,15 @@ def test_the_waiting_item_is_dropped_when_nothing_is_due_any_more(server, clock,
     arrive = at_nine(clock)
     daily(project)
     arrive()
-    hub(c).last_ask = time.monotonic()  # a question just now
+    hub(c).backup["running"] = True  # another writer still holds the project
     c.tick()
     waiting = c.app.state.ctx.autoq["waiting"]["shop"]
-    assert waiting["why"] == sync_queue.WHY_ASKED and syncs.calls == []
+    assert waiting["why"] == sync_queue.WHY_BACKUP and syncs.calls == []
     since = waiting["since"]
     c.tick()
     assert c.app.state.ctx.autoq["waiting"]["shop"]["since"] == since
     autosync.change_entries(project, [], False)
+    hub(c).backup["running"] = False
     c.tick()
     assert c.app.state.ctx.autoq["waiting"] == {}
 

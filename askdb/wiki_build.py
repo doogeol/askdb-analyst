@@ -314,7 +314,17 @@ def choice_file(project: Project) -> Path:
 def selection(project: Project, data: dict, given=None) -> list[str]:
     """The sources a build reads: those given, else the ones last chosen, else `wiki.sources` of
     project.yaml, else every source with documents."""
-    have = sorted({source for source, _ in data["documents"]})
+    return selected_names(project, sorted({source for source, _ in data["documents"]}), given)
+
+
+def waiting_scope(project: Project) -> list[dict]:
+    """During the first sync only registered names are available. Never infer a document count."""
+    names = sorted(source["name"] for source in project.load()["sources"])
+    chosen = selected_names(project, names)
+    return [{"source": name, "documents": None, "selected": name in chosen} for name in names]
+
+
+def selected_names(project: Project, have: list[str], given=None) -> list[str]:
     for wanted in (given, wiki.read_json(choice_file(project)).get("sources"), options(project).get("sources")):
         if isinstance(wanted, list):
             return [source for source in have if source in wanted]
@@ -819,6 +829,22 @@ async def locally(function):
             asyncio.current_task().uncancel()
 
 
+async def read_documents(project: Project, every: bool = False, snapshot=None) -> dict:
+    """Materialize all chunks before a model waits for other jobs. A fallback reader
+    must release the swap gate here too, or a queued question may wait on this build."""
+    if snapshot is None:
+        return await asyncio.to_thread(gather, project, every)
+    async with snapshot as source:
+        worker = asyncio.create_task(asyncio.to_thread(gather, source, every))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The worker may still have DuckDB open. Close it before unlinking the snapshot.
+            with contextlib.suppress(Exception):
+                await worker
+            raise
+
+
 def refuse(project: Project) -> None:
     """Why no build can run on this project at all."""
     if wiki.reserved(project):
@@ -861,10 +887,13 @@ async def _build(project: Project, choice, given: dict, on_event=None, gate=None
         state = backends.status_of(settings, choice, file_error)
         if not state["ready"]:
             raise backends.BackendError(state["reason"])
-    with model.locked(project):  # no sync runs now
-        pass
+    # Web builds read a protected snapshot and publish through the live project.
+    # A standalone CLI build still owns both reads and writes.
+    if "_snapshot" not in given:
+        with model.locked(project):
+            pass
     guide, outline = await asyncio.to_thread(guided_inputs, project, given)
-    data = await asyncio.to_thread(gather, project, guide is not None)
+    data = await read_documents(project, guide is not None, given.get("_snapshot"))
     if given.get("reuse_notes") is True and guide is not None:  # 지금 있는 메모로 다시 쓰기: a local copy, no call
         from . import wiki_sample
         await asyncio.to_thread(wiki_sample.adopt_notes, project, data, guide, outline)
@@ -922,7 +951,7 @@ async def _build(project: Project, choice, given: dict, on_event=None, gate=None
             result["guide"], result["not_done"] = await locally(lambda: guided_report(project, run, shown, chosen, failed,
                                                                         result["pages"].get("over_max", 0)))
         emit({"stage": "index", "done": 0, "total": 0, "item": ""})
-        await refresh(project, result)
+        await given.get("_publish_index", refresh)(project, result)
         await locally(lambda: refresh_index(project, shown))
     result["seconds"] = round(time.monotonic() - began, 1)
     return result
@@ -1028,7 +1057,7 @@ async def _batched(project: Project, choice, given: dict, emit, gate, began: flo
             kept = await locally(lambda: save(project, shown, chosen, result["stopped"], calls.failed, run,
                                               result.get("failed_keys", set()), set(read_so_far(project, shown)["documents"])))
             say({"stage": "index", "done": 0, "total": 0, "item": ""})
-            await refresh(project, result)
+            await given.get("_publish_index", refresh)(project, result)
             result["batches"].append(record(batch, state, calls.made - before, kept))
             for key, value in kept.items():
                 summed[key] = value if key in ("unchanged", "over_max") else summed.get(key, 0) + value

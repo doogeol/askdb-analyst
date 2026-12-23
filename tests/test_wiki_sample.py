@@ -237,6 +237,22 @@ def test_the_sample_job_and_its_refusals(project, scripted, monkeypatch):
             k: v for k, v in before.items() if not k.startswith(".guide/")}
 
 
+def test_sample_during_sync_never_changes_the_guide_or_pages(project, scripted):
+    setup(project, items=HINTED)
+    before = files(project)
+    with client(project) as c:
+        c.get(API + "/guide")
+        hub = c.app.state.hubs["shop"]
+        hub.sync["running"] = True
+        try:
+            assert send(c, "POST", "/sample", {"items": ["o01"]}).status_code == 202
+            assert settled(c)["result"]["pages"] == 1
+            assert send(c, "POST", "/sample/quick", {"change": "shorter", "base_version": 1}).status_code == 409
+            assert files(project) == before and hub.sync["running"]
+        finally:
+            hub.sync["running"] = False
+
+
 def test_a_second_sample_while_one_runs_is_refused(project, scripted, monkeypatch):
     setup(project, items=HINTED)
     gate = {"open": False}
