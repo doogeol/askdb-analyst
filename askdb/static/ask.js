@@ -13,7 +13,7 @@ import * as vplan from "./visualplan.js";
 import * as perfline from "./perfline.js";
 import { h, icon, fill, btn, busy, callout, codeBlock as plainCode, confirmDialog, openDialog, dataTable, emptyState,
   num, seconds, tableButtons, copyText, copyOrShow, downloadFrom, iconButton, openMenu, cellText, toast, viewhead,
-  when, floatingOpen, summary, openPopover, scopeList, koreanCount } from "./ui.js";
+  when, floatingOpen, summary, openPopover, scopeList, koreanCount, drawingOverview } from "./ui.js";
 import { renderInto, renderText } from "./markdown.js";
 import * as keywords from "./keywords.js";
 import { fitFrame, fitId, routeMessage } from "./appfit.js";
@@ -1578,6 +1578,21 @@ function markdownTable(align, headCells, rows, key) {
   return card;
 }
 
+// Read numeric dimensions only. The server still serves and validates the SVG in its
+// scriptless, sandboxed frame. No part of the SVG is parsed as application markup.
+function sizeVector(frame, code) {
+  const tag = /<svg\b[^>]*>/i.exec(code)?.[0] || "";
+  const bounds = /\sviewBox\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1].trim().split(/[\s,]+/).map(Number);
+  const w = Number(/\swidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(tag)?.[1]);
+  const h = Number(/\sheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(tag)?.[1]);
+  const [width, height] = bounds?.length === 4 ? bounds.slice(2) : [w, h];
+  if (![width, height].every(n => Number.isFinite(n) && n > 0) || height / width > 128) return;
+  frame.classList.add("preview-vector");
+  frame.style.setProperty("--picture-aspect", width + " / " + height);
+  if (Number.isFinite(w) && w > 0) frame.style.setProperty("--picture-width", w + "px");
+  drawingOverview(frame, frame);
+}
+
 // The page a model wrote: framed with every sandbox restriction, from its own strict route.
 function previewCard(src, code, key, { lang = "html", title = "HTML 미리보기" } = {}) {
   const frame = h("div", { class: "preview-frame" }, h("iframe", { sandbox: "", src, title,
@@ -1592,13 +1607,15 @@ function previewCard(src, code, key, { lang = "html", title = "HTML 미리보기
     h("input", { type: "radio", name: key, value, checked: value === "view", "data-key": `${key}-${value}`,
       onchange: () => choose(value) }),
     h("span", null, label));
-  return h("div", { class: "card preview" },
+  const card = h("div", { class: "card preview" },
     h("div", { class: "preview-bar" },
       h("div", { class: "seg", role: "radiogroup", "aria-label": "보기 방식" }, option("view", "미리보기"), option("code", "코드")),
       h("a", { class: "btn quiet small", href: src, target: "_blank", rel: "noopener noreferrer" },
         icon("window"), "새 창에서 보기"),
       h("p", { class: "preview-note" }, "스크립트와 외부 자원은 차단됩니다.")),
     frame, source);
+  if (lang === "svg") sizeVector(frame, code);
+  return card;
 }
 
 // --- a page the model wrote, run on a press (design chat web app) -------------------------------
@@ -2180,18 +2197,25 @@ function entryNode(cid, entry, turn, before) {
     relpics.strip(app, cid, entry, entryUrl), // relpics
     vplan.figuresNode(entry, vctx));
   const figure = entry.chart && pins.mark(chartCard(entry.chart, !(result && !single)), { kind: "chart" });
-  const sourceTable = result && !single && pins.own(dataTable(result, { first: 8, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`,
-      card: false, caption: "표 1. 조회 결과",
+  const outputs = [];
+  if (figure) outputs.push({ label: "그림 1", target: figure });
+  if (result && !single) {
+    // Build rows only when the evidence opens. Keep the preview for results beyond
+    // one rendering batch or with many columns, so a large result remains opt-in.
+    const first = result.rows.length > 500 || result.rows.length * result.columns.length > 10000 ? 8 : undefined;
+    outputs.push({ label: "표 1", build: () => pins.own(dataTable(result, {
+      first, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`, card: false, caption: "표 1. 조회 결과",
       actions: [tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null), tableBox,
-        vplan.quickActions(entry, { from: "sql", n: 0 }, vctx)] }), tableBox);
-  const outputs = [figure && ["그림 1", figure], sourceTable && ["표 1", sourceTable]].filter(Boolean);
+        vplan.quickActions(entry, { from: "sql", n: 0 }, vctx)],
+    }), tableBox) });
+  }
   if (outputs.length) {
     const refs = h("div", { class: "row answer-refs", "aria-label": "조회 근거" });
-    for (const [label, target] of outputs) {
-      target.tabIndex = -1;
-      refs.append(btn("근거 " + label, () => {
+    for (const output of outputs) {
+      refs.append(btn("근거 " + output.label, () => {
         how.dispatchEvent(new Event("basis-open"));
         requestAnimationFrame(() => {
+          const { target } = output;
           drawCharts();
           target.focus({ preventScroll: true });
           target.scrollIntoView({ block: "nearest" });
@@ -2208,7 +2232,11 @@ function entryNode(cid, entry, turn, before) {
   const explain = !!outputs.length || basisView.has(entry, basisParts(entry, documents));
   const buildHow = () => {
     basisView.fillPanel(how, entry, basisParts(entry, documents));
-    if (outputs.length) how.prepend(h("div", { class: "basis-outputs" }, outputs.map(([, target]) => target)));
+    if (outputs.length) how.prepend(h("div", { class: "basis-outputs" }, outputs.map((output) => {
+      if (!output.target) output.target = output.build();
+      output.target.tabIndex = -1;
+      return output.target;
+    })));
   };
   builders.set(how, buildHow);
   // A number in the text opens the panel to show its item (cite.js).
@@ -2244,7 +2272,7 @@ function entryNode(cid, entry, turn, before) {
       !entry.error && !entry.research && wikisend.button(entry, wikiUrl(entry, entryUrl), { key: `${entry.id}-wiki-state`, kind: "quiet small" }),
       !entry.error && exportButton(entry, entryUrl, cid, turn),
       turnMenuButton(cid, entry, turn))));
-  return deep.decorate(cid, entry, h("section", { class: "entry", "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
+  return deep.decorate(cid, entry, h("section", { class: "entry", "data-display-id": cid + "-" + entry.id, "data-revision": entry.edit_revision || "", "data-assets": entry.asset_revision || "" },  // research.js: a report's outline and sources
     questionBlock(entry.question, entry.id, { at: entry.at, scope: entry.scope, paths: entry.attachments,
       attached: entry.attached, images: entry.images, cid, mode: entry.mode, lookup: entry.lookup }), answer, foot, how, deck));
 }
@@ -2389,15 +2417,15 @@ function draw(box) {
   if (!width) return;
   const reserve = width < 560 ? 584 : 528;  // on phones, actions and text wrap onto extra lines
   const framed = width >= 560 && box.closest(".basis-outputs");
-  const maxHeight = framed ? Math.min(340, Math.max(180, root.clientHeight - 552))
-    : Math.min(340, Math.max(216, root.clientHeight - reserve));
+  const maxHeight = framed ? Math.max(180, root.clientHeight - 552)
+    : Math.max(216, root.clientHeight - reserve);
   if (width === box.drawnAt && maxHeight === box.drawnHeight) return;
   const focus = box.contains(document.activeElement)
     ? (document.activeElement.matches(".ch-tablebtn") ? ".ch-tablebtn" : ".ch-svg") : null;
   box.drawnAt = width;
   box.drawnHeight = maxHeight;
   box.replaceChildren();
-  window.drawChart(box, document.getElementById("tip"), box.spec, { table: box.table, maxHeight });
+  window.drawChart(box, document.getElementById("tip"), box.spec, { table: box.table, maxHeight, documentFlow: true });
   if (focus) box.querySelector(focus)?.focus({ preventScroll: true });
 }
 

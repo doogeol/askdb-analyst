@@ -386,8 +386,13 @@ function finish(j, note) {
 // A wrap that changes width is read again, after the resizing has paused (§5.1).
 function watch(card, wrap) {
   if (wrap.qaWatch || typeof ResizeObserver !== "function") return;
+  // On page-length tables the header can stick to the page while all columns fit.
+  // Another batch of rows may widen the table without changing the wrapper.
+  const pageTable = card.closest(".wk-read-body,.wk-stage,.wk-preview,:is(.thread,.nc-thread) :is(.q,.answer,.basis-outputs)")
+    && wrap.querySelector("table");
   let timer = 0;
   wrap.qaWatch = new ResizeObserver(() => {
+    if (pageTable) wrap.classList.toggle("tq-fit", wrap.clientWidth > 0 && wrap.scrollWidth <= wrap.clientWidth);
     clearTimeout(timer);
     timer = setTimeout(() => {
       if (!wrap.isConnected) { wrap.qaWatch.disconnect(); return; }
@@ -396,6 +401,7 @@ function watch(card, wrap) {
     }, 150);
   });
   wrap.qaWatch.observe(wrap);
+  if (pageTable) wrap.qaWatch.observe(pageTable);
 }
 
 export function checkTable(card, opts = {}) {
@@ -461,4 +467,205 @@ export function checkIn(root, { now = false, note = true } = {}) {
   if (now) { work(item); return; }
   queue.push(item);
   wake();
+}
+
+// --- local display sizes, independent of Markdown and the result data -----------------------------------------
+// Keep only opaque document/table keys and the dimensions the reader changed. The table
+// and its listeners are not held here; switching between reading and editing rebuilds them.
+const cellSizes = new Map();
+const edgeTables = new WeakMap();
+const bounds = (col) => col ? [56, 2400] : [26, 1600];
+const sizeOf = (cell, col) => col ? cell.offsetWidth : cell.parentElement.offsetHeight;
+
+function tableEdges(table, key, stored) {
+  const head = table.tHead?.rows[0];
+  if (!head || !head.cells.length || head.cells.length > 512) return;
+  const cells = [...head.cells];
+  const plain = table.tHead.rows.length === 1 && cells.every((c) => c.colSpan === 1 && c.rowSpan === 1);
+  const old = cellSizes.get(key);
+  const widths = new Map(old?.count === cells.length ? old.cols : []);
+  const heights = new Map(old?.count === cells.length ? old.rows : []);
+  if (!old && Array.isArray(stored)) for (const item of stored.slice(-16)) {
+    if (!Array.isArray(item) || item.length !== 3 || !item.every(Number.isInteger)) continue;
+    const [axis, i, px] = item;
+    if ((axis !== 0 && axis !== 1) || i < 0 || i >= (axis === 0 ? cells.length : 100000)) continue;
+    const [min, max] = bounds(axis === 0);
+    if (px >= min && px <= max) (axis === 0 ? widths : heights).set(i, px);
+  }
+  let base = null, drag = null;
+  table.classList.add("tq-grid");
+  const cards = () => table.closest(".tq-cards");
+  const save = () => {
+    cellSizes.delete(key);
+    if (widths.size || heights.size) cellSizes.set(key, { count: cells.length, cols: [...widths], rows: [...heights] });
+    if (cellSizes.size > 60) cellSizes.delete(cellSizes.keys().next().value);
+    const values = [...widths].map(([i, px]) => [0, i, px]).concat([...heights].map(([i, px]) => [1, i, px]));
+    table.dispatchEvent(new CustomEvent("displaychange", { bubbles: true, detail: { cells: values.slice(-16) } }));
+  };
+  const columns = () => {
+    if (!plain || (widths.size && (cards() || !head.offsetWidth))) return;
+    if (widths.size && !base) base = cells.map((cell) => cell.offsetWidth);
+    if (!widths.size) base = null;
+    let total = 0;
+    cells.forEach((cell, i) => {
+      const width = widths.get(i) ?? base?.[i];
+      total += width || 0;
+      cell.style.setProperty("--tq-col", width ? width + "px" : "");
+    });
+    table.style.setProperty("--tq-width", total ? total + "px" : "");
+    table.classList.toggle("tq-sized", !!total);
+  };
+  const rowSize = (row, height) => {
+    row.classList.toggle("tq-tall", !!height);
+    row.style.setProperty("--tq-row", height ? height + "px" : "");
+  };
+  const set = (edge, value) => {
+    const { col, index, cell } = edge;
+    const values = col ? widths : heights;
+    if (value == null) values.delete(index);
+    else {
+      const [min, max] = bounds(col);
+      values.set(index, Math.round(Math.max(min, Math.min(max, value))));
+    }
+    if (col) columns(); else rowSize(cell.parentElement, values.get(index));
+    edge.handle.setAttribute("aria-valuenow", String(sizeOf(cell, col)));
+  };
+  const handles = new WeakMap();
+  function handle(cell, col, index) {
+    const [min, max] = bounds(col);
+    const label = (index + 1) + (col ? "열 너비" : "행 높이");
+    const node = el("span", { class: col ? "tq-col-edge" : "tq-row-edge", role: "separator",
+      tabindex: index === 0 ? "0" : "-1", "aria-orientation": col ? "vertical" : "horizontal",
+      "aria-label": label, "aria-valuemin": min, "aria-valuemax": max,
+      title: label + " 조절 · 드래그 또는 방향키 · 두 번 클릭하면 원래 크기" });
+    handles.set(node, { cell, col, index, handle: node });
+    cell.append(node);
+  }
+  function addRows(from) {
+    for (let r = from; r < table.rows.length; r++) {
+      const row = table.rows[r], cell = row.cells[0];
+      if (heights.has(r)) rowSize(row, heights.get(r));
+      if (cell && cell.rowSpan === 1) handle(cell, false, r);
+    }
+  }
+  if (plain) cells.forEach((cell, i) => handle(cell, true, i));
+  addRows(0);
+  if (widths.size) columns();
+  // Results may be appended in batches, and a chart table is initially hidden.
+  let count = table.rows.length;
+  const observer = new ResizeObserver(() => {
+    if (!table.isConnected) { finish(true); return; }
+    if (table.rows.length > count) { addRows(count); count = table.rows.length; }
+    if (widths.size && !base && !cards()) columns();
+  });
+  observer.observe(table);
+
+  // Desktop pointers can also grip the same grid line within any body cell. Touch
+  // uses just the visible handles so that a swipe across the content still scrolls.
+  function hit(e) {
+    if (!e.target || cards()) return null;
+    if (handles.has(e.target)) return handles.get(e.target);
+    if (e.pointerType === "touch" || e.target.closest("a,button,input,textarea,select,[contenteditable],.wk-cellslot")) return null;
+    const cell = e.target.closest("th,td");
+    if (!cell || cell.closest("table") !== table) return null;
+    const rect = cell.getBoundingClientRect(), row = cell.parentElement;
+    if (Math.abs(e.clientY - rect.bottom) <= 4 && cell.rowSpan === 1)
+      return handles.get(row.cells[0]?.querySelector(".tq-row-edge"));
+    if (plain && row.cells.length === cells.length && Math.abs(e.clientX - rect.right) <= 4)
+      return handles.get(cells[cell.cellIndex]?.querySelector(".tq-col-edge"));
+    return null;
+  }
+  const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
+  const escape = (e) => { if (e.key === "Escape") { stop(e); finish(true); } };
+  function finish(cancel) {
+    if (!drag) return;
+    const { edge, previous, id, moved } = drag;
+    drag = null;
+    document.removeEventListener("keydown", escape, true);
+    window.removeEventListener("blur", abort);
+    if (table.hasPointerCapture(id)) table.releasePointerCapture(id);
+    edge.handle.classList.remove("tq-grabbed");
+    table.removeAttribute("data-tq-grip");
+    if (!moved) return;
+    if (cancel) set(edge, previous); else save();
+  }
+  const abort = () => finish(true);
+  table.addEventListener("pointerdown", (e) => {
+    if (drag || !e.isPrimary || e.button !== 0) return;
+    const edge = hit(e);
+    if (!edge) return;
+    stop(e);
+    const { cell, col, index } = edge;
+    const start = sizeOf(cell, col);
+    const rect = cell.getBoundingClientRect();
+    drag = { edge, start, id: e.pointerId, at: col ? e.clientX : e.clientY,
+      previous: (col ? widths : heights).get(index), scale: (col ? rect.width : rect.height) / start || 1 };
+    table.setPointerCapture(e.pointerId);
+    edge.handle.classList.add("tq-grabbed");
+    document.addEventListener("keydown", escape, true);
+    window.addEventListener("blur", abort);
+  }, true);
+  table.addEventListener("pointermove", (e) => {
+    if (!drag) {
+      const edge = hit(e);
+      if (edge) table.dataset.tqGrip = edge.col ? "col" : "row";
+      else table.removeAttribute("data-tq-grip");
+      return;
+    }
+    if (e.pointerId !== drag.id) return;
+    stop(e);
+    const delta = (drag.edge.col ? e.clientX : e.clientY) - drag.at;
+    if (delta || drag.moved) { drag.moved = true; set(drag.edge, drag.start + delta / drag.scale); }
+  });
+  table.addEventListener("pointerleave", () => { if (!drag) table.removeAttribute("data-tq-grip"); });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) table.addEventListener(type, (e) => {
+    if (drag?.id === e.pointerId) finish(type !== "pointerup");
+  });
+  // A captured pointer produces a click on the table, even if the press was on a cell.
+  table.addEventListener("click", (e) => { if (e.target === table || handles.has(e.target)) stop(e); }, true);
+  table.addEventListener("dblclick", (e) => {
+    const edge = hit(e.target === table ? { target: document.elementFromPoint(e.clientX, e.clientY),
+      clientX: e.clientX, clientY: e.clientY } : e);
+    if (edge) { stop(e); set(edge, null); save(); }
+  }, true);
+  table.addEventListener("focusin", (e) => {
+    const edge = handles.get(e.target);
+    if (edge) e.target.setAttribute("aria-valuenow", sizeOf(edge.cell, edge.col));
+  });
+  table.addEventListener("keydown", (e) => {
+    const edge = handles.get(e.target);
+    if (!edge || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const { cell, col, index } = edge;
+    const x = { ArrowRight: 1, ArrowLeft: -1 }[e.key], y = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    const change = col ? x : y, move = col ? y : x;
+    if (change) set(edge, sizeOf(cell, col) + change * (e.shiftKey ? 1 : 8));
+    else if (move) {
+      const i = index + move;
+      const next = col ? cells[i]?.querySelector(".tq-col-edge") : table.rows[i]?.querySelector(".tq-row-edge");
+      if (next) { e.target.tabIndex = -1; next.tabIndex = 0; next.focus(); }
+    } else if (["Delete", "Backspace", "Home"].includes(e.key)) set(edge, null);
+    else return;
+    stop(e);
+    if (!move) save();
+  }, true);
+  edgeTables.set(table, () => {
+    finish(true);
+    widths.clear();
+    for (const i of heights.keys()) if (table.rows[i]) rowSize(table.rows[i], null);
+    heights.clear();
+    columns();
+    save();
+  });
+}
+
+if (typeof document !== "undefined" && document.addEventListener) {
+  document.addEventListener("displayready", (e) => {
+    const host = e.target, key = host.dataset.displayKey;
+    if (!key || !host.matches(".tablecard,.tablewrap,.ch-tablewrap")) return;
+    const table = host.querySelector("table");
+    if (table && !edgeTables.has(table)) tableEdges(table, key, e.detail?.cells);
+  });
+  document.addEventListener("displayreset", (e) => {
+    if (e.target.matches(".tablecard,.tablewrap,.ch-tablewrap")) edgeTables.get(e.target.querySelector("table"))?.();
+  }, true);
 }

@@ -1335,7 +1335,7 @@ function renderMdxText(text, refs, extra, rel, ctxOf) {
     for (const node of out) if (node instanceof Element) pills(node, refs);
     return out;
   };
-  return renderMdx(text, { runNodes });
+  return renderMdx(text, { runNodes, editing: !!extra.live });
 }
 
 function renderParts(parts, text, refs, extra, rel, ctxOf) {
@@ -1656,7 +1656,7 @@ function paintPage() {
       h("div", { class: "wk-read-body" },   // the page's text: what the zoom scales
         found.kind === "note" && isBlank(shown, found.title)
           ? h("div", { class: "wk-blank" }, h("p", { class: "help" }, "아직 쓴 내용이 없습니다."),
-            editable && btn(noBlocks() ? "코드편집" : "편집", () => setView(noBlocks() ? "edit" : "block"), { glyph: "edit", attrs: { "data-key": "wk-edit-empty" } }))
+            editable && btn("편집", () => setView("block"), { glyph: "edit", attrs: { "data-key": "wk-edit-empty" } }))
           : pageText(shown, found.title, found.sources || [], true),
         proposed !== null && page.proposed && h("section", { class: "wk-proposed", "aria-label": "새 초안" },
           h("h3", null, "새 초안"), pageText(proposed, found.title, found.sources || [], true)))),
@@ -1896,7 +1896,7 @@ function setView(value) {
   // A text the parser gives up on has no blocks to pick: the source is opened.
   if (next === "block" && tooBigToDraw(edit ? edit.ed.value() : withoutFront(found.text))) {
     next = "edit";
-    if (!noBlocks()) toast("문서가 커서 코드편집으로 엽니다.");
+    toast("문서가 커서 코드편집으로 엽니다.");
   }
   const was = edit?.view;
   const now = edit || newEdit(found, next);
@@ -1905,9 +1905,8 @@ function setView(value) {
   focusEditor(now, was);
 }
 
-// An `.mdx` note has no block view (docs/design-mdx.md D10): the textarea writes what was typed, nothing re-writes it.
-const noBlocks = (path = page?.path) => typeOf(path) === "mdx";
-const tooBigToDraw = (text, path = page?.path) => noBlocks(path) || text.length > WHOLE
+// Both note formats need complete block boundaries before entering visual editing.
+const tooBigToDraw = (text) => text.length > WHOLE
   || markdown.parse(unmarked(text), { wiki: true })[0]?.pre === true;
 
 // The keyboard into the editor of the view in use.
@@ -1947,19 +1946,18 @@ const toggleMode = () => setView(edits.get(page.path)?.view && edits.get(page.pa
 
 // A narrow pane stacks the two editors. Resizing must not change the selected mode or move the caret.
 function modeSeg(view) {
-  const source = noBlocks();
-  const items = source ? [["read", "읽기"], ["edit", "코드편집"], ["split", "나란히편집"]]
-    : [["read", "읽기"], ["block", "편집"], ["edit", "코드편집"], ["split", "나란히편집"]];
+  const mdx = typeOf(page.path) === "mdx";
+  const items = [["read", "읽기"], ["block", "편집"], ["edit", "코드편집"], ["split", "나란히편집"]];
   const tips = {
     read: "문서를 읽고 링크를 엽니다.",
-    block: "제목과 본문에 서식이 적용된 모습 그대로 편집합니다.",
-    edit: source ? "MDX 노트는 원문으로 편집합니다." : "마크다운 원문을 편집합니다.",
-    split: source ? "MDX 원문과 미리보기를 함께 봅니다." : "원문과 문서를 함께 보며 고칠 쪽을 누릅니다.",
+    block: mdx ? "서식을 보며 글을 고칩니다. MDX 컴포넌트를 누르면 해당 코드가 열립니다." : "제목과 본문에 서식이 적용된 모습 그대로 편집합니다.",
+    edit: mdx ? "MDX 원문을 편집합니다." : "마크다운 원문을 편집합니다.",
+    split: "원문과 문서를 함께 보며 고칠 쪽을 누릅니다.",
   };
   return h("fieldset", { class: "wk-modes" }, h("legend", { class: "sr" }, "보기 방식"),
     h("div", { class: "seg" }, items.map(([value, word]) => {
       const input = h("input", { type: "radio", name: "wk-mode", value, checked: view === value,
-        "aria-description": tips[value], "data-key": value === "block" || (source && value === "edit") ? "wk-edit" : `wk-mode-${value}`,
+        "aria-description": tips[value], "data-key": value === "block" ? "wk-edit" : `wk-mode-${value}`,
         onchange: () => setView(value) });
       return h("label", { "data-tip": app.state.mode === "app" ? null : tips[value] }, input, h("span", null, word));
     })));
@@ -2077,7 +2075,12 @@ function mirrorLater(edit) {
 // The page on the right was clicked: it takes the text box, at the block (or table cell) clicked.
 function takeBlocks(edit, line, target) {
   if (edit.view !== "split" || !current(edit)) return;
-  if (tooBigToDraw(edit.ed.value())) { edit.ed.gotoLine(line); return; }
+  // Tables and links drawn inside an MDX component belong to its source, not to the Markdown cell editor.
+  const component = target?.closest?.(".wk-mdx-opaque");
+  if (component || tooBigToDraw(edit.ed.value())) {
+    edit.ed.gotoLine(component ? Number(component.dataset.line) : line);
+    return;
+  }
   const cell = target?.closest?.("td, th"), row = cell?.closest("tr");
   edit.ed.core.later(() => {
     if (edit.view !== "split" || !current(edit) || edit.dead) return;

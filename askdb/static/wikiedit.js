@@ -2,7 +2,7 @@
 // history, the IME rules of 3.3, a toolbar, the keys of 3.4, and paste/drop of images and spreadsheet grids.
 // Visual editing projects one source window onto a styled paragraph or cell. The rest of the document
 // waits outside it and the shared history uses whole-page offsets. Only source text is saved.
-import { createVisual } from "./wikivisual.js";
+import { createVisual, sourceColor, sourceActiveColor, TEXT_COLORS } from "./wikivisual.js";
 import { h, btn, openMenu, openDialog, toast } from "./ui.js";
 import * as tables from "./wikitable.js";
 import { docNotice, linkKey } from "./wikiview.js";
@@ -570,6 +570,36 @@ export function createEditor(opts) {
     change(s, sel, plain, [s, s + plain.length]);
   }
 
+  // The color menu uses the same names and marks in the source and the rendered paragraph.
+  const colorNames = { red: "빨강", orange: "주황", green: "초록", blue: "파랑", purple: "보라", gray: "회색" };
+  const swatch = (color) => h("span", { class: color ? "wk-swatch md-color-" + color : "wk-swatch", "aria-hidden": "true" });
+  const colorSample = swatch(null);
+  function selectedColor() {
+    if (scope() === "none" || core.composing()) return null;
+    return visual?.element() ? visual.activeColor() : sourceActiveColor(box.value, ...here());
+  }
+
+  function colorMenu(anchor) {
+    const current = selectedColor();
+    const choose = (color) => () => core.later(() => {
+      if (scope() === "none") return;
+      if (!visual.color(color)) {
+        const op = sourceColor(box.value, ...here(), color);
+        if (op) core.apply(op);
+        else if (color && box.selectionStart === box.selectionEnd) toast("색을 바꿀 글자를 먼저 선택하세요.");
+        else if (color) toast("한 줄 안에서 색을 바꿀 글자만 선택하세요.");
+        else toast("기본색으로 돌릴 글자를 선택하세요.");
+      }
+      focusField();
+      soon();
+    });
+    const option = (color) => ({
+      label: h("span", { class: "wk-color-option" }, swatch(color), colorNames[color] || "기본색"),
+      key: "wk-color-" + (color || "clear"), radio: true, checked: (current || null) === color, onSelect: choose(color),
+    });
+    openMenu(anchor, [...TEXT_COLORS.map(option), "sep", option(null)]);
+  }
+
   function keywordMenu(anchor) {
     const run = (work) => () => { work(); focusField(); };
     openMenu(anchor, [
@@ -725,10 +755,12 @@ export function createEditor(opts) {
 
   function insertBlock(text) {
     const v = box.value, [s, e] = here();
-    const before = v.slice(0, s), after = v.slice(e);
+    // A staged paragraph excludes the surrounding newlines. Count them before adding separators.
+    const doc = core.value(), off = core.window()?.from || 0;
+    const before = doc.slice(0, off + s), after = doc.slice(off + e);
     const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
     const body = String(text).replace(/\r\n?/g, "\n").replace(/\n+$/, "");
-    const tail = after === "" ? "\n" : after.startsWith("\n\n") ? "\n" : after.startsWith("\n") ? "\n\n" : "\n\n";
+    const tail = !after ? "\n" : after === "\n" || after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
     const ins = lead + body + tail;
     const at = s + lead.length + body.length;
     change(s, v.slice(s, e), ins, [at, at]);
@@ -1321,6 +1353,8 @@ export function createEditor(opts) {
     tool("italic", "기울임", "italic", () => wrap("*"), { keys: `${MOD}+I`, pressed: () => on("*") }),
     tool("strike", "취소선", "strike", () => wrap("~~"), { pressed: () => on("~~") }),
     tool("code", "코드", "code", () => wrap("`"), { pressed: () => on("`") }),
+    tool("color", "글자색", null, (e) => colorMenu(e.currentTarget),
+      { menu: true, text: h("span", { class: "wk-color-tool" }, colorSample, "글자색") }),
     tool("keyword", "중요 표시", null, (e) => keywordMenu(e.currentTarget), { menu: true, text: "A", keys: `${MOD}+Shift+K` }),
     "sep",
     tool("ul", "글머리 목록", "list", () => setList("ul"), { keys: `${MOD}+Shift+8`, pressed: () => kindHere() === "ul" }),
@@ -1358,7 +1392,7 @@ export function createEditor(opts) {
   }
 
   // Which tools work where (design wiki blocks 2.2): with no window open only the history; a cell has no line tools.
-  const ALLOWED = { none: ["undo", "redo"], cell: ["bold", "italic", "strike", "code", "keyword", "link", "image", "table", "undo", "redo"] };
+  const ALLOWED = { none: ["undo", "redo"], cell: ["bold", "italic", "strike", "code", "color", "keyword", "link", "image", "table", "undo", "redo"] };
   const allowed = (key) => {
     if (key === "undo") return core.depth() > 0;
     if (key === "redo") return core.canRedo();
@@ -1372,6 +1406,13 @@ export function createEditor(opts) {
       if (!button) continue;
       const ok = allowed(item.key);
       if (ok) button.removeAttribute("aria-disabled"); else button.setAttribute("aria-disabled", "true");
+      if (item.key === "color") {
+        const color = ok && selectedColor();
+        colorSample.className = color ? "wk-swatch md-color-" + color : "wk-swatch";
+        const current = colorNames[color] || "기본색";
+        button.setAttribute("aria-description", current);
+        button.setAttribute("data-tip", "글자색 · " + current);
+      }
       if (item.key === "image" && opts.image) {
         const word = opts.image.atCaret() ? "그림 고치기" : "그림";
         button.setAttribute("aria-label", word);
@@ -1422,7 +1463,7 @@ export function createEditor(opts) {
       check: !!item.pressed, checked: !!item.pressed?.(), disabled: !allowed(item.key),
       onSelect: () => core.later(() => {
         use(item, { currentTarget: anchor });
-        if ((!staged || placed) && !["heading", "keyword", "image", "diagram", "table", "component"].includes(item.key)) focusField();
+        if ((!staged || placed) && !item.menu && !["image", "table"].includes(item.key)) focusField();
       }),
     })));
   }
@@ -1490,7 +1531,7 @@ export function createEditor(opts) {
   // After a toolbar action by the keyboard the focus goes back to the text.
   toolbar.addEventListener("click", (e) => {
     const button = e.target.closest("button");
-    if (button && e.detail === 0 && button !== more && button.dataset.key !== "wk-tool heading" && button.dataset.key !== "wk-tool image"
+    if (button && e.detail === 0 && button !== more && button.getAttribute("aria-expanded") !== "true" && button.dataset.key !== "wk-tool image"
       && button.getAttribute("aria-disabled") !== "true" && (!staged || placed)) {
       focusField();
     }
@@ -1531,7 +1572,7 @@ export function createEditor(opts) {
 
   const focusField = () => visual.focus();
   visual = createVisual({
-    box, field, core, toolbar, scope, refresh: soon, close, wrap,
+    box, field, core, toolbar, scope, refresh: soon, close, wrap, mdx: !!opts.mdx,
     key(e) {
       plainAsked = e.shiftKey && (e.ctrlKey || e.metaKey) && e.code === "KeyV";
       if (opts.links) onSuggestKey(e);
@@ -1600,6 +1641,7 @@ export function createEditor(opts) {
       box.removeAttribute("rows");
       if (opts.links) field.append(list);
     }
+    drawSyntax();
     paintTools();
     lastWidth = -1;
     fit();

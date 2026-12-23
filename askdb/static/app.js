@@ -9,7 +9,6 @@ import * as dock from "./dock.js";
 import * as wikisend from "./wikisend.js";
 import { noteReader } from "./noteview.js";
 import * as sources from "./sources.js";
-import * as review from "./review.js";
 import * as sql from "./sql.js";
 import * as settings from "./settings.js";
 import * as tabs from "./tabs.js";
@@ -31,6 +30,7 @@ import * as uiprefs from "./uiprefs.js";
 import * as account from "./account.js";
 import * as picker from "./picker.js";
 import * as width from "./width.js";
+import * as objectSize from "./objectsize.js";
 import * as keyscroll from "./keyscroll.js";
 import * as semantic from "./semanticstatus.js";
 import * as eta from "./progressbar.js";
@@ -46,17 +46,17 @@ const THEME_KEY = "askdb.theme";
 const UI_KEY = "askdb.ui";
 const UI_LIMIT = 8192;  // bytes of the UI_KEY item
 const PER_PROJECT = new Set(["treefold", "dock", "sort", "wikiOpen", "wikiSort", "expanded", "last", "tabs", "dashLast"]);  // in this order dropped when over the limit
-const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", review: "기준", sql: "SQL", settings: "설정",
+const VIEWS = { ask: "대화", dash: "대시보드", sources: "자료", sql: "SQL", settings: "설정",
   files: "파일", diff: "비교", agent: "에이전트", hub: "중계 서버", stats: "통계", calendar: "달력", stickies: "포스트잇", wiki: "위키", evals: "답변 평가" };
 const panels = {
   init: initPanels,
   reset() { dock.reset(); },
   advanced: ask.advanced, enter: dock.enter, leave: dock.leave, paint: dock.paint,
 };
-const modules = { ask: panels, dash, sources, review, sql, settings, files, diff, agent, hub, stats, calendar, stickies, wiki, evals };
+const modules = { ask: panels, dash, sources, sql, settings, files, diff, agent, hub, stats, calendar, stickies, wiki, evals };
 // The menu item a view belongs to (design nav sidebar §2.1).
 const SECTION = { ask: "ask", dash: "dash", sources: "sources", files: "sources", diff: "sources", agent: "agent", hub: "hub", stats: "stats", calendar: "calendar", stickies: "stickies", wiki: "wiki",
-  settings: "settings", review: "settings", evals: "settings", sql: "settings" };
+  settings: "settings", evals: "settings", sql: "settings" };
 const LIST_VIEWS = new Set(["sql", "diff"]);  // tool views: below 1280 the sidebar is a rail here (design 3.1)
 const SIDE_MIN = 216, SIDE_MAX = 400;  // the sidebar's width, as dragged
 // Parts of phases still to come stay hidden until the task that needs one switches it on here.
@@ -95,7 +95,7 @@ let mutating = 0;  // own changes in flight: a conversation that goes then was n
 function resetProject() {
   panelLinks = "";
   Object.assign(state, {
-    project: null, review: null, reviewError: null, rules: [],
+    project: null, review: null, reviewError: null,
     chats: null, cid: null, chat: null, deleted: false, scrollTo: null, newParent: null,
     meta: { stamp: null, tables: [], counts: null },
     justSynced: false, error: null, route: null, tabs: new Map(), compare: { a: null, b: null },
@@ -148,6 +148,7 @@ function slidesOptions(value) {
 function pref(name) {
   let value = readPrefs()[name];
   if (PER_PROJECT.has(name)) value = isMap(value) && Object.hasOwn(value, state.id) ? value[state.id] : undefined;
+  if (name === "widthPx") return width.displayPixels(value);
   if (name === "panelW") return Number.isFinite(value) ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(value))) : null;
   if (name === "menuPos") return value === "side" ? "side" : "bar";
   if (name === "sideW") return isMap(value) ? value : {};
@@ -214,6 +215,7 @@ function shrink(all) {
     }
   }
   while (size() > UI_LIMIT) {
+    if (Array.isArray(all.displaySizes) && all.displaySizes.length) { all.displaySizes.shift(); continue; }
     const folds = all.treefold?.[state.id];
     if (isMap(folds) && Object.keys(folds).length) { delete all.treefold[state.id][Object.keys(folds)[0]]; continue; }
     const open = all.expanded?.[state.id];
@@ -380,12 +382,8 @@ async function loadReview() {
   const turn = state.turn;
   try {
     const data = await api(`${base()}/review`);
-    const rules = data.warehouse
-      ? await query("SELECT content FROM agents.root WHERE section = 'rule' ORDER BY ord")
-        .then((r) => r.rows.map((row) => row[0]), () => [])
-      : [];
     if (turn !== state.turn) return;
-    Object.assign(state, { review: data, rules, reviewError: null });
+    Object.assign(state, { review: data, reviewError: null });
   } catch (error) {
     // A lost connection has its own banner; what was loaded stays on screen.
     if (turn === state.turn && !state.lost) state.reviewError = error;
@@ -396,14 +394,6 @@ async function loadReview() {
 // "표 이름" for people: the description when there is one, else the name after the source prefix.
 const friendly = (table) => state.meta.tables.find((t) => t.table_name === table)?.description
   || table.split(".").pop().split("__").pop();
-
-// How many definitions wait for a decision.
-function undecided() {
-  const data = state.review;
-  if (!data) return 0;
-  return data.problems.length + data.metrics.filter((m) => m.file_status === "draft").length
-    + data.joins.filter((j) => j.file_status === null).length;
-}
 
 // --- conversations ------------------------------------------------------------------------------
 
@@ -1039,32 +1029,26 @@ function placePanes() {
 // The rows of a section that are links: 자료's three views, and what of 설정 is a view of its own.
 function buildSlots() {
   slotOf("sources").append(h("nav", { class: "pn-nav", "aria-label": "자료 화면" }));
-  slotOf("settings").append(h("nav", { class: "pn-nav", "aria-label": "설정 화면" }),
-    h("p", { class: "pn-cap", "aria-hidden": "true" }, "설정"), h("div", { class: "pn-tail" }));
+  slotOf("settings").append(h("p", { class: "pn-cap", "aria-hidden": "true" }, "설정"), h("div", { class: "pn-tail" }));
 }
 
 const PANEL_LINKS = {
   sources: [["sources", "등록"], ["files", "파일"], ["diff", "비교"]],
-  settings: [["review", "기준"]],
   tail: [["evals", "답변 평가"], ["sql", "SQL"]],
 };
-const PANEL_ICONS = { sources: "src", files: "folder", diff: "diff", review: "list-check", evals: "gauge", sql: "code" };
+const PANEL_ICONS = { sources: "src", files: "folder", diff: "diff", evals: "gauge", sql: "code" };
 let panelLinks = "";
 
 function paintPanelNav() {
-  const count = undecided();
-  const wanted = JSON.stringify([state.id, state.view, count, advanced()]);
+  const wanted = JSON.stringify([state.id, state.view, advanced()]);
   if (wanted === panelLinks) return;
   panelLinks = wanted;
   const link = ([view, label]) => h("a", { href: hashOf(state.id || "", view), "data-key": `pn-${view}`,
-    "aria-current": view === state.view ? "page" : null,
-    "aria-label": view === "review" && count ? `기준 ${count}` : null,
-    "aria-description": view === "review" && count ? `확인 필요 ${count}개` : null },
-  icon(PANEL_ICONS[view]), h("span", { class: "label" }, label), " ", view === "review" && count > 0 && h("span", { class: "nb count warn" }, String(count)));
+    "aria-current": view === state.view ? "page" : null },
+  icon(PANEL_ICONS[view]), h("span", { class: "label" }, label));
   fill(slotOf("sources").querySelector(".pn-nav"), PANEL_LINKS.sources.map(link));
-  fill(slotOf("settings").querySelector(".pn-nav"), PANEL_LINKS.settings.map(link));
   fill(slotOf("settings").querySelector(".pn-tail"), advanced() && [h("p", { class: "pn-cap", "aria-hidden": "true" }, "고급"),
-    h("nav", { class: "pn-nav", "aria-label": "고급" }, PANEL_LINKS.tail.map(link))]);
+    h("nav", { class: "pn-nav", "aria-label": "고급" }, PANEL_LINKS.tail.filter(([view]) => view !== "evals" || FEATURES.evals).map(link))]);
 }
 
 // --- shell --------------------------------------------------------------------------------------
@@ -1317,9 +1301,6 @@ function paintShell() {
     if (view === "ask" && state.chats?.running.length) {
       kind = "spin";
       name = "대화, 답변 중";
-    } else if (view === "settings" && undecided()) {  // 기준 lives under 설정: its count stands there
-      text = String(undecided());
-      name = `설정, 기준 확인 필요 ${text}개${ai && !ai.ready ? ", AI 연결 필요" : ""}`;
     } else if (view === "sources" && syncing) {
       kind = "spin";
       name = "자료, 동기화 중";
@@ -1357,7 +1338,6 @@ function paintShell() {
 
   paintStatus(ai, syncStatus(syncLine, syncing));
   noticeReport();
-  settings.paintCounts();
   paintPanelNav();
   for (const line of document.querySelectorAll(".vh-project")) line.textContent = state.id || "";
   paintTitle();
@@ -1474,7 +1454,7 @@ function parseHash() {
     let view = Object.hasOwn(VIEWS, name) && name !== "evals" ? name : null;
     let cid = null, params = null;
     if (view === "ask") cid = rest.length === 1 && CID.test(rest[0]) ? rest[0] : null;
-    else if (view === "review" && rest[0] === "evals" && FEATURES.evals) view = "evals";
+    else if (name === "review") view = rest[0] === "evals" && FEATURES.evals ? "evals" : "settings";
     else if (view === "files") {
       const [source, path, lines] = rest.map(decodeURIComponent);
       const range = /^(\d{1,7})-(\d{1,7})$/.exec(lines || "");
@@ -1595,6 +1575,7 @@ function enter(view, cid) {
   }
   closeMenu(false);
   state.view = view;
+  width.apply();
   if (view === "ask" && cid) {
     const target = state.scrollTo;
     state.scrollTo = null;
@@ -1624,7 +1605,6 @@ function enter(view, cid) {
   if (view === "ask" && state.cid && state.cid !== "new" && (switching || !state.chat) && !state.deleted) {
     loadChat().catch(fail);
   }
-  if (view === "review" && state.project) loadReview().then(() => state.view === "review" && review.paint());  // the file may have changed
   if (changed && !first && !$("drawer").open) $("main").focus({ preventScroll: true });
   first = false;
   schedule();
@@ -2149,7 +2129,7 @@ function initPanels(given) {
 // --- start --------------------------------------------------------------------------------------
 
 export const app = {
-  state, api, base, query, records, friendly, undecided, stepsGuide, newProject,
+  state, api, base, query, records, friendly, stepsGuide, newProject,
   loadStatus, loadProject, loadChats, loadChat, syncChat, selectChat, newSlot, loadMeta, loadReview, when, refreshRelated,
   slots: () => dock.slots().map((item) => item.slot),
   beside, canSplit: dock.canSplit, writeTabs, showFront(tab) {
@@ -2313,6 +2293,7 @@ async function start() {
   jobs.init(app);  // the 작업 chip of every page
   onJobs(() => paintTitle());  // '… ' in the tab title while a job works, '● ' when its result waits (after jobs.init: it reads its state)
   account.init(app);  // the offer of an earlier askdb's places, the account folder, the settings backup
+  objectSize.init(app);
   width.init(app);  // 본문 너비 (layout.css)
   keyscroll.init(app);  // PageUp/PageDown/Home/End in the reading regions
   $("sb-jobs").after(semantic.indicator(app));  // AI 검색 색인 중 N%, only while it runs

@@ -28,13 +28,13 @@ def prompt_lines():
 
 
 def review(project: Project) -> None:
-    """What a human still has to confirm."""
+    """Inspect automatically derived analysis criteria and diagnostics."""
     queries = {
         "정의 문제": "SELECT content FROM agents.root WHERE section='problem' ORDER BY ord",
-        "검수 안 된 지표": "SELECT name, status, error FROM agents.metrics WHERE status <> 'reviewed'",
+        "임시 지표와 계산식 오류": "SELECT name, status, error FROM agents.metrics WHERE status <> 'reviewed'",
         "추정 조인": "SELECT left_table||'.'||left_column, right_table||'.'||right_column, match_ratio "
                    "FROM agents.joins WHERE status = 'inferred'",
-        "검수 안 된 테이블": "SELECT table_name, grain FROM agents.tables WHERE status <> 'reviewed'",
+        "자동 분석한 표": "SELECT table_name, grain FROM agents.tables WHERE status <> 'reviewed'",
         "적재하지 않은 항목": "SELECT source, path, reason FROM agents.skipped",
     }
     for title, sql in queries.items():
@@ -42,7 +42,7 @@ def review(project: Project) -> None:
         print(f"\n## {title} ({len(result['rows'])}{'+' if result['truncated'] else ''})")
         for row in result["rows"]:
             print("  - " + " | ".join(str(v) for v in row if v is not None))
-    print(f"\n확정하려면 {project.overrides} 에 status: reviewed 로 적고 다시 sync 하세요.")
+    print("\n동기화할 때 분석 기준을 자동으로 갱신합니다. 추정한 기준은 답변에 가정으로 표시합니다.")
 
 
 def guide_command(project: Project, args) -> None:
@@ -738,7 +738,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--source", required=True, help="project.yaml 의 자료 이름")
     p.add_argument("--progress", action="store_true", help="진행 상황을 한 줄에 JSON 하나씩 출력")
     p.add_argument("--reset", action="store_true", help="설정이 바뀐 경우 캐시를 지우고 다시 받기")
-    command("review", "사람이 검수할 항목 보기")
+    command("review", "자동 분석 기준과 오류 보기")
     p = command("sql", "읽기 전용 SQL 실행")
     p.add_argument("query")
     p = command("ask", "한 번 질문")

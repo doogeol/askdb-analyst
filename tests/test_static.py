@@ -15,8 +15,8 @@ PAGES = {"index.html", "askdb.svg", "app.css", "chat.css", "explorer.css",
           "table.html", "tablewin.css",
           "launcher.html", "launcher.css", "treekinds.css", "dashtree.css",  # the desktop app's 연결 선택
           "dock.css", "wikiguide.css", "wikilimits.css", "look.css", "look.json", "chart.css", "dashapp.css", "fit.css", "busy.css", "schedule.css", "visualplan.css", "syncwork.css"}  # the one look of the drawings (askdb/look.py writes look.css and look.js)
-SCRIPTS = {"syncwork.js", "syncworkmodel.js", "look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
-           "sources.js", "review.js", "sql.js", "settings.js",
+SCRIPTS = {"objectsize.js", "syncwork.js", "syncworkmodel.js", "look.js", "app.js", "ui.js", "explorer.js", "ask.js", "markdown.js", "code.js", "slides.js", "chart.js",
+           "sources.js", "sql.js", "settings.js",
            "tabs.js", "upload.js", "files.js", "diff.js", "evals.js", "wiki.js", "wikitree.js", "wikiedit.js", "wikitable.js", "wikiview.js",
            "wikiblocks.js", "wikivisual.js", "wikirichtext.js", "wikimenu.js", "wikimd.js", "wikifind.js", "wikizoom.js", "show.js", "gitview.js", "cite.js", "models.js", "data.js", "repo.js", "repowiki.js", "github.js",
            "wikiai.js", "aijobs.js", "wikiimage.js", "wikipaint.js", "wikitemplates.js", "wikidue.js", "wikigraph.js", "wikigraphlayout.js", "wikidiagram.js", "wavediagram.js", "boxdiagram.js", "wikicomments.js", "wikirequests.js", "wikireadtext.js",
@@ -665,7 +665,9 @@ def test_the_menu_rows_and_the_first_is_called_conversation():
     assert re.findall(r'<a data-view="(\w+)"', menu) == ["ask", "dash", "wiki", "calendar", "stickies", "sources", "agent", "hub", "stats", "settings"]
     assert re.findall(r'<span class="label">([^<]*)</span>', menu) == ["대화", "대시보드", "위키", "달력", "포스트잇", "자료", "에이전트", "중계 서버", "통계", "설정"]
     assert 'ask: "대화"' in app and "대화, 답변 중" in app and "질문, 답변 중" not in app
-    assert "설정, 기준 확인 필요" in app and 'go("sql"' not in sources
+    assert "설정, 기준 확인 필요" not in app and 'go("sql"' not in sources
+    assert "기준과 도구" not in read["settings.js"] and "정의 검수" not in read["evals.js"]
+    assert 'name === "review"' in app and '"evals" : "settings"' in app
     assert "a[data-view=sql]" not in read["shell.css"]
     # where the word means the question itself it stays
     assert '"aria-label": "질문"' in read["ask.js"] and "다시 질문" in read["ask.js"] and "질문하러 가기" in read["sources.js"]
@@ -676,7 +678,7 @@ def test_views_without_a_menu_row_keep_their_addresses():
     section = re.search(r"const SECTION = \{(.*?)\};", app, re.S).group(1)
     marked = dict(re.findall(r'(\w+): "(\w+)"', section))
     assert marked == {"ask": "ask", "dash": "dash", "sources": "sources", "files": "sources", "diff": "sources", "agent": "agent", "hub": "hub", "stats": "stats", "calendar": "calendar", "stickies": "stickies", "wiki": "wiki",
-                      "settings": "settings", "review": "settings", "evals": "settings", "sql": "settings"}
+                      "settings": "settings", "evals": "settings", "sql": "settings"}
     views = re.search(r"const VIEWS = \{(.*?)\};", app, re.S).group(1)
     assert set(re.findall(r"(\w+):", views)) == set(marked)
     assert 'const parts = view === "evals" ? ["review", "evals"] : view ? [view] : [];' in app
@@ -715,7 +717,7 @@ def test_advanced_off_draws_no_sql():
     read = static_files()
     app, ask = read["app.js"], read["ask.js"]
     assert "고급 기능 표시" in read["settings.js"] and 'if (name === "advanced") return value !== false;' in app  # on by default
-    for name in ("ask.js", "files.js", "review.js", "evals.js"):
+    for name in ("ask.js", "files.js", "evals.js"):
         assert "advanced()" in read[name], name
     # the 근거 panel: SQL only through `parts.sql`, which is the switch
     parts = ask[ask.index("function basisParts"):]
