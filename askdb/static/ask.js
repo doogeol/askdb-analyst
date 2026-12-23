@@ -60,6 +60,8 @@ const codeBlock = (text, options = {}) => {
 
 const STOPPED = "중지했습니다.";
 const ESC_HINT = "Esc 두 번으로 중지";
+const DATA_PROMPT = "데이터에 대해 물어보세요";
+const CHAT_PROMPT = "무엇이든 물어보세요";
 const NOTE_SHORT = "질문과 조회 결과는 연결된 모델로 전송됩니다.";
 // 일반 대화 (design-plain-chat): a conversation that needs no data category. The model gets no tools and no data
 // unless the person asks: the conversation's search switch, or @ picks for one message.
@@ -196,7 +198,7 @@ function init() {
     h("label", { class: "check cp-search" }, searchBox, h("span", null, "필요하면 자료도 찾아보기")));
   input = h("textarea", { id: made.length === 0 ? "question" : `question-${made.length + 1}`, rows: "1", maxlength: "1000000", "aria-label": "질문", enterkeyhint: "send",
     "data-keyscroll-empty": "",  // empty: PageUp/PageDown/Home/End scroll the conversation (keyscroll.js)
-    placeholder: "데이터에 대해 물어보세요", oninput: () => { keepDraft(); grow(); paintSend(); },
+    placeholder: DATA_PROMPT, oninput: () => { keepDraft(); grow(); paintSend(); },
     onkeydown: (e) => {
       pictures.undoPaste(e, app.state.cid);
       // Enter sends in desktop mode only: phone keyboards have no Shift+Enter. Never during composition.
@@ -255,7 +257,9 @@ function init() {
   formatButton = formats.button(app, () => ({ chat: app.state.cid || "new" }), "writing-open");
   modeButton.after(formatButton);
   pickButton.after(wikiButton);
-  deep = research.create(app, { input, after: pendingBox, choice: choiceOf, saveTabChoice, paint: () => { if (app.state.view === "ask") paint(); } });
+  deep = research.create(app, { input, after: pendingBox, choice: choiceOf, saveTabChoice,
+    modeChanged: () => { if (app.state.view === "ask" && firstSync(app.state.project)) paintComposer(); },
+    paint: () => { if (app.state.view === "ask") paint(); } });
   scopeButton.after(deep.toggle);  // research.js: switch and cards
   // Late content (a chart, a picture, a font, a turn laid out when it comes into view, a deep research card that grows)
   // and a box resized by the composer or a phone keyboard: a thread that was at its last line stays there.
@@ -1056,12 +1060,14 @@ function paintPlain(reason) {
   paintWikiScope(plain);
   if (!plain) return;
   const picks = picksOf(), search = searchOf();
-  const text = picks.length ? `이번 메시지는 고른 자료 ${num(picks.length)}개를 찾아봅니다` : search ? PLAIN_SEARCH : PLAIN_NOTICE;
+  const text = picks.length ? `이번 메시지는 고른 자료 ${num(picks.length)}개를 찾아봅니다`
+    : search && firstSync(app.state.project) ? "동기화가 끝나면 다음 질문부터 자료를 찾아봅니다"
+    : search ? PLAIN_SEARCH : PLAIN_NOTICE;
   if (plainText.textContent !== text) plainText.textContent = text;
   if (searchBox.checked !== search) searchBox.checked = search;
   plainLine.classList.toggle("looks", picks.length > 0 || search);
   const why = runningItem() ? "답변 중입니다"
-    : !app.state.project?.warehouse.exists ? "동기화한 자료가 없어 고를 수 없습니다"
+    : needsSync(app.state.project) ? "동기화한 자료가 없어 고를 수 없습니다"
     : !categories.length && !sourceNames.length ? "고를 자료가 없습니다" : "";
   const label = "이번 메시지에 쓸 자료 고르기";
   if (why) pickButton.setAttribute("aria-disabled", "true");
@@ -1921,9 +1927,10 @@ function turnFacts(entry, before) {
       h("button", { type: "button", class: "mode-change-btn", "data-key": `${entry.id}-mode`, "aria-haspopup": "menu",
         onclick: (e) => { if (!runningItem()) modeMenu(e.currentTarget); } }, "바꾸기")))
     : TAGS[entry.answer_mode] || null;
-  const parts = [note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
+  const parts = [note?.first ? ["첫 동기화 중 · 새 자료 미반영"]
+    : note ? [note.syncing ? `동기화 중 · ${app.when(note.synced_at)} 데이터로 답함`
     : `${app.when(note.synced_at)} 동기화 기준 · 바뀐 내용 미반영`] : [], [tag],
-  [!(entry.mode === "plain" && !entry.lookup) && `쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
+  [!note?.first && !(entry.mode === "plain" && !entry.lookup) && `쿼리 ${num(queries.length)}개`], [pages > 0 && `실시간 ${num(pages)}쪽`],
     [stopped ? "중지됨" : typeof entry.seconds === "number" && seconds(Math.round(entry.seconds))],
     [connections.switchedFrom(entry)],
     [entry.continued > 0 && `답이 길어 ${num(entry.continued)}번 이어서 썼습니다`],
@@ -2601,7 +2608,8 @@ function tickPending() {
   const { item, live } = pending;
   if (pending.queued) {
     const since = item.queued_at ? Math.max(0, (Date.now() - Date.parse(item.queued_at)) / 1000) : null;
-    const where = item.position > 0 ? connections.queueText(item) : `대기 중${item.ahead > 0 ? ` · 앞에 ${num(item.ahead)}개` : ""}`;
+    const where = item.waiting_for_sync ? "선택한 자료 동기화 중"
+      : item.position > 0 ? connections.queueText(item) : `대기 중${item.ahead > 0 ? ` · 앞에 ${num(item.ahead)}개` : ""}`;
     const text = `${where}${since !== null ? ` · 대기 ${clock(since)}` : ""}`;
     if (pending.wait.textContent !== text) pending.wait.textContent = text;
     if (live.textContent !== text) live.textContent = text;
@@ -2751,13 +2759,13 @@ function paintEmpty() {
         { kind: "quiet", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
     return;
   }
-  if (!project.sources.length) {
+  if (!project.sources.length && !firstSync(project)) {
     fill(emptyBox, emptyState({ glyph: "src", title: "먼저 자료를 추가하세요", text: "질문하려면 분석할 자료가 필요합니다.",
       extra: app.stepsGuide(),
       actions: btn("자료 추가", () => { goSources(); openAdd(); }, { kind: "primary", glyph: "plus", attrs: { "data-key": "ask-add" } }) }));
-  } else if (!project.warehouse.exists && syncing) {
+  } else if (firstSync(project)) {
     const info = syncInfo();
-    fill(emptyBox, emptyState({ glyph: "sync", title: "첫 동기화 중입니다", text: `${info.label} · 완료되면 읽은 자료 수와 AI 연결 상태를 확인하세요.`,
+    fill(emptyBox, emptyState({ glyph: "sync", title: "첫 동기화 중입니다", text: info.label,
       extra: h("div", { class: "stack" }, h("progress", { max: "100", value: info.percent, "aria-label": "동기화 진행" }), itemLine(itemNode()),
         h("p", { class: "small muted" }, info.detail)),
       actions: btn("진행 상황 보기", goSources, { attrs: { "data-key": "ask-progress" } }) }));
@@ -2789,13 +2797,24 @@ function paintEmpty() {
 
 // --- composer -----------------------------------------------------------------------------------
 
+// Until the first sync starts there is no data to ask for. Once running, the server can
+// answer from the conversation right away, or wait for a source the person chose explicitly.
+const firstSync = (project) => project?.busy === "sync" && !project.warehouse.exists;
+const needsSync = (project) => !project?.warehouse.exists && !firstSync(project);
+const researchOn = () => deep.on() && !plainNow();
+function firstSyncMode() {
+  if (!firstSync(app.state.project)) return "";
+  if (researchOn()) return "research";
+  return (plainNow() ? picksOf() : scopeOf(app.state.cid)).length ? "selected" : "chat";
+}
+const conversationOnly = () => (plainNow() && !looksUp()) || firstSyncMode() === "chat";
+
 // Why a question cannot be sent now; "" when it can.
 function blocked() {
-  const { project, status, chats, cid, deleted } = app.state;
+  const { project, status, cid, deleted } = app.state;
   if (deleted) return "gone";
   // 일반 대화 without @ picks needs no data, so no sync either (the server answers it as a plain question).
-  if (!project || !status || !cid || (!project.warehouse.exists && !(plainNow() && !picksOf().length))) return "wait";
-  // A running sync builds a new file: questions read the last one meanwhile (the server swaps it in after them).
+  if (!project || !status || !cid || (needsSync(project) && !(plainNow() && !picksOf().length))) return "wait";
   if (!composerAi()?.ready) return "ai";
   return modelBar.unavailable() ? "model" : "";  // a chosen model the list no longer has: choose another (design §5.9)
 }
@@ -2910,15 +2929,16 @@ function paintComposer() {
   const ai = composerAi();
   const chat = current();
   composer.hidden = !project || !cid
-    || (!deleted && !project.warehouse.exists && !plainNow() && !chat?.entries.length && !items.childElementCount
+    || (!deleted && needsSync(project) && !plainNow() && !chat?.entries.length && !items.childElementCount
       && !(app.FEATURES.attach && trayOf(cid).length) && !shotsOf(cid).length);
   const reason = blocked();
   // A question held by attached files, or by the sync that reads them, is never held silently.
   const waiting = reason !== "gone" && (reason === "reading" || !!holding());
   const running = project?.busy === "sync";
+  const showData = !(plainNow() && !looksUp()) && !runningItem()?.waiting_for_sync;
   const key = [reason, JSON.stringify(reason === "ai" ? [ai.backend, ai.reason, ai.need, ai.alternative] : [ai?.warning]), composerError?.message || "", reason === "model" ? chosenModel() : "",
     waiting, running, !!project?.warehouse.exists, leaving, syncwork.stateKey(), project?.warehouse.stale, project?.warehouse.synced_at,
-    plainNow() && !looksUp()].join("|");
+    showData, firstSyncMode()].join("|");
   if (key !== whyKey) {
     whyKey = key;
     fill(why,
@@ -2929,7 +2949,7 @@ function paintComposer() {
           again: (once) => { composerError = null; submit(undefined, once); } })
         : callout("crit", h("p", { class: "message" }, composerError.message), { head: "질문을 보내지 못했습니다" })),
       waiting && waitNote(running, project.warehouse.exists),
-      !waiting && reason !== "gone" && !(plainNow() && !looksUp()) && dataNote(project, running),
+      !waiting && reason !== "gone" && showData && dataNote(project, running),
       reason === "model" && callout("warn", h("p", null, "이 모델은 지금 목록에 없습니다. 아래 모델 선택에서 다른 모델을 고르세요."),
         { head: `${chosenModel()} · 사용할 수 없음` }),
       reason === "ai" && aiCallout(ai),
@@ -2958,10 +2978,11 @@ function paintComposer() {
   composer.classList.toggle("plain-chat", plain);  // the 딥리서치 switch searches the data: not offered here
   composer.classList.toggle("plain-talk", plain && !looksUp());  // a talk has no tool: no external tool to pick
   // Only this view's own placeholder is put back: the 딥리서치 switch has words of its own.
-  if (plain) input.placeholder = "무엇이든 물어보세요";
-  else if (input.placeholder === "무엇이든 물어보세요") input.placeholder = "데이터에 대해 물어보세요";
+  if (plain || input.placeholder === DATA_PROMPT || input.placeholder === CHAT_PROMPT) {
+    input.placeholder = plain || conversationOnly() ? CHAT_PROMPT : DATA_PROMPT;
+  }
   if (!answering && escArmed) disarmEsc();
-  input.disabled = !answering && (reason === "ai" || (!!project && !project.warehouse.exists && !plain));
+  input.disabled = !answering && (reason === "ai" || (!!project && needsSync(project) && !plain));
   const held = holding();
   hint.textContent = reason === "gone" ? "" : held ? held
     : reason === "reading" ? "첨부 파일을 읽는 중입니다"
@@ -2993,8 +3014,7 @@ function openNoteInfo() {
 
 function paintNote(reason = blocked()) {
   const dest = reason !== "gone" && !!composerAi()?.destination;
-  // 일반 대화 that looks nothing up sends the talk only; with the switch on or @ picks, the data note applies.
-  const sent = plainNow() && !looksUp() ? NOTE_PLAIN : NOTE_SHORT;
+  const sent = conversationOnly() ? NOTE_PLAIN : NOTE_SHORT;
   noteText.textContent = escArmed ? ESC_HINT : reason === "gone" ? "" : [noteEstimate, dest && sent].filter(Boolean).join(" · ");
   noteText.title = noteText.textContent;  // a narrow window ellipsises the line; the tooltip has all of it
   noteInfo.hidden = !dest;
@@ -3116,10 +3136,16 @@ function holding() {
   return trayOf(app.state.cid).some((item) => UNREAD.includes(item.state)) ? READING : "";
 }
 
-// One quiet line over the box while the data is not the newest: questions are answered all the same, from the
-// last sync, and the line says from when.
+// Say which data the next answer can use, including the case before the first sync finishes.
 function dataNote(project, running) {
   const warehouse = project?.warehouse;
+  const first = firstSyncMode();
+  if (first) {
+    return h("p", { class: "small muted datanote", role: "status", "data-key": "first-sync-note" },
+      first === "research" ? "딥리서치는 지금 등록하면 첫 동기화가 끝날 때 자동으로 시작합니다."
+        : first === "selected" ? "선택한 자료로 답하기 위해 첫 동기화가 끝날 때까지 기다립니다."
+        : "첫 동기화 중에는 질문과 대화 내용으로 먼저 답합니다. 새 자료는 완료 후 다음 질문부터 사용합니다.");
+  }
   if (!warehouse?.exists) return null;
   // The sync's own words (the banner of the data views): syncing, swapping, and the new data once it is in.
   const banner = syncwork.banner("ask", () => app.loadMeta());
@@ -3140,7 +3166,7 @@ function waitingFor() {
   const states = trayOf(app.state.cid).map((i) => i.state);
   if (states.includes("uploading")) return "첨부 파일을 올리는 중입니다.";
   if (project?.busy === "sync") {
-    if (project.sync.swapping) return "진행 중인 작업이 이전 자료를 다 읽으면 새 자료를 반영합니다.";
+    if (project.sync.swapping) return "새 자료를 반영하고 있습니다. 질문은 계속 보낼 수 있습니다.";
     const info = syncInfo();
     return [info.label, info.detail, project.sync.item, project.sync.current?.step].filter(Boolean).join(" · ");
   }
@@ -3153,7 +3179,7 @@ function waitNote(running, built) {
     built && btn("읽는 파일 빼고 보내기", (e) => busy(e.currentTarget, sendWithout),
       { kind: "small", attrs: { "data-key": "att-without" } }),
     running && btn("진행 상황 보기", () => app.go("sources"), { kind: "quiet small" }));
-  return callout("info", [waitLine, !built && h("p", null, "첫 동기화가 끝나야 질문할 수 있습니다.")],
+  return callout("info", [waitLine, !built && h("p", null, "첨부한 자료를 읽으면 이 질문을 자동으로 보냅니다.")],
     { head: "질문이 기다리는 중입니다", action: actions });
 }
 
@@ -3688,7 +3714,7 @@ function dropTarget() {
 
 // `given`: a question of its own (a 이어서 물어보기 chip): what is typed, the diff and the tray stay.
 async function submit(given, once = null) {
-  if (given === undefined && deep.on() && !plainNow()) {  // research.js: the switch is on
+  if (given === undefined && researchOn()) {  // research.js: the switch is on
     if (input.value.trim()) stick();  // the card of the investigation is followed as an answer is
     return deep.start(once);
   }

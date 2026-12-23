@@ -30,9 +30,9 @@ WORDS = {"sync": "동기화", "full": "전체 동기화", "quick": "첨부 파�
          "publish": "저장소 반영", "wiki": "위키 만들기", "assist": "위키 AI", "eval": "평가",
          "test": "연결 테스트", "test_all": "모든 모델 테스트", "repo": "저장소 받기", "upload": "파일 올리기",
          "imgread": "그림 읽기", "sched": "예약 작업", "pull": "구독 가져오기"}
-STAGES = {"pull": "자료 가져오는 중", "crawl": "사이트 수집하는 중", "load": "파일 읽는 중",
+STAGES = {"first_sync": "첫 동기화 대기 중", "pull": "자료 가져오는 중", "crawl": "사이트 수집하는 중", "load": "파일 읽는 중",
           "model": "분석용 데이터 만드는 중", "swap": "마무리하는 중", "done": "마무리하는 중",
-          "swap_wait": "답변이 끝나기를 기다리는 중", "swapped": "마무리하는 중",
+          "swap_wait": "새 자료 반영 준비 중", "swapped": "마무리하는 중",
           "read": "문서 읽는 중", "write": "쓰는 중", "check": "확인하는 중", "files": "파일 정리 중",
           "index": "색인 만드는 중", "plan": "계획하는 중", "manifest": "목록 확인 중", "fetch": "가져오는 중", "waiting": "차례 기다리는 중", "search": "근거 찾는 중", "model_ai": "AI가 쓰는 중", "queued": "차례 기다리는 중",
           "save": "새 노트 저장하는 중"}

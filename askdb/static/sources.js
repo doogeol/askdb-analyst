@@ -291,7 +291,7 @@ export function syncInfo() {
     load: ["파일 읽는 중", 2, 10 + 70 * ((i - 1) + part) / n, `${now?.source} · 파일 ${count(now?.done)}/${count(now?.total)}`],
     model: ["분석용 데이터 만드는 중", 3, 85],
     swap: ["마무리하는 중", 4, 97],
-    swap_wait: ["답변이 끝나기를 기다리는 중", 4, 97, "진행 중인 답변이 이전 데이터를 읽고 있습니다. 끝나면 새 데이터로 바꿉니다."],
+    swap_wait: ["새 자료 반영 준비 중", 4, 97, "진행 중인 답변은 그대로 이어집니다. 새로 시작하는 질문에는 반영이 끝난 자료를 사용합니다."],
     swapped: ["마무리하는 중", 4, 99],
     done: ["마무리하는 중", 4, 100],
   };
@@ -807,7 +807,7 @@ function autoNotes() {
         : "자동 동기화를 일시 중지했습니다. 설정한 주기는 그대로입니다."), {
         action: btn("다시 켜기", (e) => busy(e.currentTarget, () => savePause(false)), { kind: "small", attrs: { "data-key": "auto-resume" } }),
       }),
-    on && !auto.paused && auto.yields >= 3 && callout("warn", h("p", null, "자동 동기화가 질문 때문에 3번 미뤄졌습니다. 지금 동기화하거나 시각을 바꾸세요."), {
+    on && !auto.paused && auto.yields >= 3 && callout("warn", h("p", null, "자동 동기화가 다른 작업으로 3번 연속 미뤄졌습니다. 지금 동기화하거나 시각을 바꾸세요."), {
       action: !syncing() && btn("지금 동기화", (e) => pressSync(e.currentTarget, start), { kind: "small", attrs: { "data-key": "auto-now" } }),
     }),
   ];
@@ -860,12 +860,14 @@ function autoForm() {
   const hours = h("input", { type: "number", class: "input", min: "1", max: String(MAX_HOURS), step: "1", value: String(v.hours),
     "data-key": "auto-hours", oninput: (e) => draft({ hours: e.target.value }) });
   check();
+  const timing = "askdb가 켜져 있을 때만 실행됩니다. 이 컴퓨터의 시각을 따릅니다.";
+  const parallel = "질문을 보내도 동기화는 계속됩니다. 답변에는 마지막으로 동기화를 마친 자료를 사용합니다.";
   const last = auto.history[auto.history.length - 1];
   const next = auto.every === "off" ? "꺼져 있습니다."
     : auto.paused ? "멈춰 있습니다."
       : auto.running ? "지금 자동 동기화 중입니다."
         : auto.next && new Date(auto.next) > new Date() ? `다음 동기화: ${when(auto.next)}`
-          : "다음 동기화: 작업이 없을 때 곧 시작합니다.";
+          : "다음 동기화: 실행 순서를 기다리고 있습니다.";
   const line = auto.every === "off" ? next
     : [autoMany() && auto.summary ? auto.summary : autoWords(auto), last && `마지막 ${when(last.ended_at)} ${(RUNS[last.result] || [last.result])[0]}`,
       auto.running || auto.paused || !auto.next || new Date(auto.next) <= new Date() ? next.replace(/^다음 동기화: /, "다음 ") : `다음 ${when(auto.next)}`]
@@ -880,7 +882,7 @@ function autoForm() {
       h("p", { class: "small num", role: "status", "data-key": "auto-status" }, line),
       pause,
       btn("설정 › 동기화에서 바꾸기", openSyncSettings, { kind: "small", attrs: { "data-key": "auto-open-settings" } }),
-      h("p", { class: "help" }, "askdb가 켜져 있을 때만 실행됩니다. 같은 시각의 예약은 하나로 합쳐 실행합니다. 시각은 이 컴퓨터의 시계를 따릅니다."));
+      h("p", { class: "help" }, `${timing} 같은 시각의 예약은 하나로 합쳐 실행합니다. ${parallel}`));
   }
   const limit = interval && switchControl({ label: "실행 시간대 제한", checked: v.limit, key: "auto-limit",
     onchange: (value) => { draft({ limit: value }, true); } });
@@ -898,7 +900,7 @@ function autoForm() {
     catchUp,
     h("p", { class: "small num", role: "status", "data-key": "auto-status" }, line),
     pause,
-    h("p", { class: "help" }, "askdb가 켜져 있을 때만 실행됩니다. 컴퓨터에 따로 등록하지 않으며, 꺼져 있던 동안의 시각은 켠 뒤 질문이 5분 동안 없을 때 실행합니다. 질문이 들어오면 자동 동기화는 중지하고 나중에 다시 합니다. 시각은 이 컴퓨터의 시계를 따릅니다."));
+    h("p", { class: "help" }, `${timing} ${parallel}`));
 }
 
 // Time · result · what it read or why not: one row per run.

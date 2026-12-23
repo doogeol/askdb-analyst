@@ -114,11 +114,11 @@ def text_of(page: dict) -> str:
 
 
 async def run_sample(project: Project, choice, guide: dict, outline: dict | None, items: list[str] | None, say,
-                     call) -> dict:
+                     call, *, snapshot=None) -> dict:
     """Read, write and check the pages of `items` (ids; None: `pick`), keep the result. `call(prompt)` is the model
     (a coroutine); `say(stage, progress)` tells what is done. Raises `SampleError` when nothing could be done."""
     began = dt.datetime.now(dt.timezone.utc)
-    data = await asyncio.to_thread(wiki_build.gather, project, True)
+    data = await wiki_build.read_documents(project, True, snapshot)
     if not (outline and outline.get("items")):
         raise SampleError(NO_OUTLINE, "no_outline")
     by_id = {item["id"]: item for item in outline["items"]}

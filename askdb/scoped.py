@@ -74,6 +74,7 @@ def narrowed(project: Project, only: list[str]) -> Project:
     # A sync may atomically replace the warehouse while retaining its size and timestamp.
     changed = osdep.change_time_ns(project.warehouse, stat)  # NTFS change time, not the creation time
     version = (stat.st_dev, stat.st_ino, changed or stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+    version = getattr(project, "answer_version", None) or version
     name = hashlib.sha256(json.dumps([FORMAT, version, sorted(set(only))]).encode()).hexdigest()[:20]
     folder = project.root / "scoped"  # outside every folder a backup takes
     folder.mkdir(parents=True, exist_ok=True)
@@ -103,6 +104,7 @@ def narrowed(project: Project, only: list[str]) -> Project:
                 making.with_name(making.name + ".wal").unlink(missing_ok=True)
     scoped = copy.copy(project)
     scoped.warehouse = target
+    scoped.answer_version = None  # narrowing an already narrowed project uses its own file identity
     return scoped
 
 

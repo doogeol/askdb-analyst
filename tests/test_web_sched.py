@@ -172,6 +172,17 @@ def test_edit_all_fields_during_sync_and_try_now(c, fake, monkeypatch):
     base = f"{S}/{job['id']}"
     hub = c.app.state.hubs["shop"]
     hub.sync["running"] = True
+    project = c.workspace / "shop"
+    folder = project / "wiki" / "자료"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "자료.md").write_text("읽을 문서", encoding="utf-8")
+
+    async def summary(project, question, history, choice, *args, extra=None, **kwargs):
+        assert hub.sync["running"] and extra.only == ["shop"]
+        assert "읽을 문서" in "\n".join(extra.notes)
+        return agent.Answer(text="적용 전 자료", backend=choice.backend, model="m")
+
+    monkeypatch.setattr(backends, "ask_cli", summary)
     try:
         values = {"kind": "ask", "name": "질문", "enabled": False, "instruction": "최근 변화",
                   "inputs": {"sources": ["shop"], "wiki": ["자료"], "subs": []},
@@ -188,9 +199,11 @@ def test_edit_all_fields_during_sync_and_try_now(c, fake, monkeypatch):
         assert saved["status"]["next_due"] is None and saved["status"]["word"] == "꺼짐"
         assert post(c, base, {"enabled": True}, "PATCH").json()["job"]["status"]["next_due"]
         assert post(c, base + "/run").status_code == 202
-        status = c.get(base).json()["job"]["status"]
-        assert status["state"] == "waiting" and "동기화" in status["reason"]
-        assert post(c, base + "/stop").status_code == 200 and not fake.calls
+        [record] = wait_run(c, job["id"])["runs"]
+        assert record["result"] == "ok" and record["chat_id"] and hub.sync["running"]
+        [saved] = c.get(f"{BASE}/chats/{record['chat_id']}").json()["entries"]
+        assert saved["text"] == "적용 전 자료"
+        assert saved["sync_note"]["syncing"]
     finally:
         hub.sync["running"] = False
 
@@ -231,12 +244,27 @@ def test_restart_for_the_seven_oclock_job(made, tmp_path, fake, monkeypatch, cat
     workspace = tmp_path / "ws"
     shutil.copytree(made.root.parent, workspace)
 
-    async def answer(project, question, history, choice, *args, **kwargs):
-        return agent.Answer(text="오전 메일 요약", backend=choice.backend, model="m")
+    from email.message import EmailMessage
+    from askdb import sources, model
+    from askdb.config import Project
 
-    monkeypatch.setattr(backends, "ask_cli", answer)
+    msg = EmailMessage()
+    msg["Subject"] = "공지"
+    msg.set_content("오후 두 시 회의를 확정합니다.")
+    folder = tmp_path / "inbox"
+    folder.mkdir()
+    (folder / "one.eml").write_bytes(msg.as_bytes())
+    project = Project(workspace / "shop")
+    sources.add(project, str(folder), "inbox")
+    model.sync(project)
+
+    async def answer(project, question, history, choice, *args, notes=None, **kwargs):
+        assert "오후 두 시 회의" in "\n".join(notes)
+        return agent.Answer(text="오전 메일 요약 [M1]", backend=choice.backend, model="m")
+
+    monkeypatch.setattr(backends, "ask_plain", answer)
     with client(workspace) as c:
-        job = make(c, kind="ask", instruction="메일 요약", target={"chat_folder": "아침"},
+        job = make(c, kind="ask", instruction="메일 요약", inputs={"sources": ["inbox"]}, target={"chat_folder": "아침"},
                    when={"every": "24h", "at": "07:00", "catch_up": catch_up})
     now[0] = dt.datetime(2026, 12, 16, 7, minute, 12)
     with client(workspace) as c:
@@ -254,6 +282,6 @@ def test_restart_for_the_seven_oclock_job(made, tmp_path, fake, monkeypatch, cat
         else:
             [folder] = [n for n in nodes if n["type"] == "folder" and n["title"] == "아침"]
             [chat] = [n for n in nodes if n["parent"] == folder["id"] and n["type"] == "chat"]
-            assert c.get(f"{BASE}/chats/{chat['id']}").json()["entries"][0]["text"] == "오전 메일 요약"
+            assert "오전 메일 요약 [M1]" in c.get(f"{BASE}/chats/{chat['id']}").json()["entries"][0]["text"]
     with client(workspace) as c:
         assert len(c.get(f"{S}/{job['id']}").json()["runs"]) == 1

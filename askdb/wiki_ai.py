@@ -1257,18 +1257,18 @@ async def new_in_sections(call, team: Team, ask: str, snippets: list, refs: list
 
 
 async def propose(project: Project, choice, given: dict, on_stage=None, store=None, *, slot=None,
-                  on_pick=None) -> dict:
+                  on_pick=None, evidence_reader=None) -> dict:
     """One proposal. `given` as the route takes it (`answer_mode`: 자동 · 가벼운 · 보통 · 깊은, told to `on_pick`).
     `slot()` is the run-queue place each model call holds. Raises WikiError or BackendError."""
     settings = subwork.load_settings()
     budget = subwork.Budget(settings["max_calls"])
     try:
-        return await _propose(project, choice, given, on_stage, store, settings, budget, slot, on_pick)
+        return await _propose(project, choice, given, on_stage, store, settings, budget, slot, on_pick, evidence_reader)
     except subwork.BudgetReached:
         raise error(422, "limit", CALL_LIMIT.format(n=budget.most)) from None
 
 
-async def _propose(project: Project, choice, given: dict, on_stage, store, work: dict, budget, slot, on_pick) -> dict:
+async def _propose(project: Project, choice, given: dict, on_stage, store, work: dict, budget, slot, on_pick, evidence_reader=None) -> dict:
     began = time.monotonic()
     stage = Stages(on_stage)
     asked = await asyncio.to_thread(check, project, given, store)
@@ -1282,8 +1282,8 @@ async def _propose(project: Project, choice, given: dict, on_stage, store, work:
     snippets = []
     if asked["evidence"]:
         stage("search")
-        snippets = await asyncio.to_thread(search, project, f"{ask} {one_line(asked['title'])}", asked["path"],
-                                           asked["only"])
+        args = (f"{ask} {one_line(asked['title'])}", asked["path"], asked["only"])
+        snippets = await evidence_reader(*args) if evidence_reader else await asyncio.to_thread(search, project, *args)
     note_chars = len(was) if mode == "edit" else sum(len(x["text"]) for x in [*asked["refs"], *asked["chats"]])
     pick = modepick.classify(asked["ask"], asked=given.get("answer_mode"), sources=len(asked["refs"]) + len(asked["chats"]),
                              note_chars=note_chars, window_helpers=subwork.window_most(work))

@@ -911,3 +911,32 @@ def test_the_evidence_search_leaves_marked_notes_out(project, monkeypatch):
     hits = [{"source": "wiki", "path": marked, "content": "x"}, {"source": "manuals", "path": "a.txt", "content": "y"}]
     monkeypatch.setattr(agent, "find_snippets", lambda *args: [dict(h) for h in hits])
     assert [(s["source"], s["n"]) for s in wiki_ai.search(project, "q", None)] == [("manuals", 1)]
+
+
+def test_wiki_evidence_uses_same_snapshot_until_search_finishes_during_sync(project, model, monkeypatch):
+    seen = []
+    project.warehouse.parent.mkdir(parents=True, exist_ok=True)
+    project.warehouse.write_bytes(b"before")
+
+    def evidence(origin, query, own, only):
+        seen.append(origin.warehouse)
+        other = project.root / "published.duckdb"
+        other.write_bytes(b"after")
+        other.replace(project.warehouse)
+        assert origin.warehouse.read_bytes() == b"before"
+        return []
+
+    monkeypatch.setattr(wiki_ai, "search", evidence)
+    with client(project.root.parent) as c:
+        assert c.get(AI).status_code == 200
+        hub = c.app.state.hubs["shop"]
+        hub.sync["running"] = True
+        try:
+            assert post(c, AI, {"mode": "new", "ask": "환불", "evidence": True}).status_code == 202
+            done = finished(c)
+            assert not done["error"], done
+            assert seen and seen[0] != project.warehouse and not seen[0].exists()
+            assert project.warehouse.read_bytes() == b"after"
+            assert done["result"]["saved"]["path"] and hub.sync["running"]
+        finally:
+            hub.sync["running"] = False

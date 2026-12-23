@@ -387,7 +387,6 @@ def test_what_is_refused_says_why_and_what_to_do(rig, monkeypatch):
         "fetch": (post(c, BASE + "/sources/shop/git/fetch", {"branch": "main"}), "동기화가 같은 저장소를 받고 있습니다. 끝난 뒤 다시 누르세요."),
         "reset": (post(c, BASE + "/sources/gh/repo/reset", {"confirm": True}), "동기화가 이 캐시를 읽고 있습니다. 끝난 뒤 다시 누르세요."),
         "retry": (post(c, BASE + "/skipped/retry", {}), "동기화가 끝난 뒤 다시 시도하세요."),
-        "build": (post(c, BASE + "/wiki/build", {"sources": ["shop"]}), "동기화가 끝나면 시작할 수 있습니다."),
         "text": (post(c, BASE + "/wiki/text/run"), "동기화가 끝나면 시작할 수 있습니다."),
         "backup": (post(c, BASE + "/backup"), "동기화가 끝나면 백업할 수 있습니다."),
         "export": (post(c, BASE + "/export"), "동기화가 끝나면 백업할 수 있습니다."),
@@ -407,10 +406,8 @@ def test_an_evaluation_is_refused_until_the_sync_ends_and_a_sync_waits_for_it(ri
     assert (refused.status_code, refused.json()["error"]) == (409, "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요.")
     rig.hub.eval = {}
     rig.hub.wiki = {"running": True}
-    refused = post(rig.c, BASE + "/sync")
-    assert refused.json()["error"] == "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요."
-    rig.hub.wiki = {}
     rig.start()
+    rig.hub.wiki = {}
     started = post(rig.c, BASE + "/evals/runs", {})
     assert started.status_code == 409 and started.json()["code"] == "sync" and started.json()["error"] == "동기화가 끝나면 시작할 수 있습니다."
     rig.release()

@@ -6,7 +6,7 @@ import time
 import pytest
 from starlette.testclient import TestClient
 
-from askdb import backends, cli, research, web
+from askdb import backends, cli, read_snapshot, research, web
 from askdb.config import Project
 from test_research import Fake
 
@@ -93,7 +93,8 @@ def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
     entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
     assert entry["wiki_sent"]["path"] == wiki.json()["path"] and not entry.get("wiki_notes") and entry["research"] == rid
     # one sub-question again: a new report entry
-    assert send(c, "POST", f"{API}/research/{rid}/questions/q2/redo").status_code == 200
+    again = send(c, "POST", f"{API}/research/{rid}/questions/q2/redo")
+    assert again.status_code == 200 and again.json()["research"]["status"] == "running"
     shown = until(c, rid, {"done", "failed"})
     assert shown["status"] == "done" and len(c.get(f"{API}/chats/{cid}").json()["entries"]) == 2
     assert send(c, "DELETE", f"{API}/research/{rid}").json() == {}
@@ -125,8 +126,11 @@ def test_stop_continue_settings_and_refusals(c, fake, project):
     again = send(c, "POST", f"{API}/research", {"chat": cid, "question": "또 하나"})
     assert again.status_code == 409 and again.json()["code"] == "busy"
     assert send(c, "DELETE", f"{API}/research/{rid}").status_code == 409  # stop first
+    pinned = c.app.state.hubs["shop"].research["engines"][rid].project
     stopped = send(c, "POST", f"{API}/research/{rid}/stop").json()["research"]
     assert stopped["status"] == "stopped"
+    assert pinned.warehouse == project.warehouse or not pinned.warehouse.exists()
+    assert not c.app.state.hubs["shop"].readers
     fake.delay = 0.0
     assert send(c, "POST", f"{API}/research/{rid}/continue").status_code == 200
     assert until(c, rid, {"done", "failed"})["status"] == "done"
@@ -138,6 +142,123 @@ def test_stop_continue_settings_and_refusals(c, fake, project):
     assert send(c, "POST", f"{API}/research", {"chat": "c0000000000", "question": "x"}).status_code == 404
     assert send(c, "POST", f"{API}/research", {"chat": cid, "question": ""}).status_code == 400
     assert c.get(f"{API}/research/zzz").status_code == 404
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["snapshot", "protected-original"])
+def test_one_warehouse_per_research_run_even_during_swap(c, project, fake, monkeypatch, fallback):
+    """A later sub-question must never wait for a swap the run itself could be holding up."""
+    research.save_settings({"confirm_plan": False, "concurrency": 1})
+    project.warehouse.write_bytes(b"first")
+    cid = new_chat(c)
+    hub = c.app.state.hubs["shop"]
+    if fallback:
+        def unavailable(project):
+            raise OSError("no private copy")
+        monkeypatch.setattr(read_snapshot, "_retain", unavailable)
+
+    run = fake.run
+    observed = []
+
+    async def trace(purpose, **kwargs):
+        pinned = kwargs["project"]
+        assert pinned.answer_snapshot and pinned.root == project.root
+        if kwargs.get("tools") and not hub.sync.get("swapping"):
+            hub.sync.update(running=True, swapping=True)
+            if not fallback:
+                replacement = project.root / "next.duckdb"
+                replacement.write_bytes(b"second")
+                replacement.replace(project.warehouse)
+        observed.append((pinned.warehouse, pinned.warehouse.read_bytes(), hub.readers))
+        return await run(purpose, **kwargs)
+
+    monkeypatch.setattr(fake, "run", trace)
+    rid = send(c, "POST", f"{API}/research", {"chat": cid, "question": "자료 변경 중 조사"}).json()["research"]["id"]
+    try:
+        shown = until(c, rid, {"done", "failed"}, seconds=5)
+        assert shown["status"] == "done", shown
+        assert fake.subs >= 2
+        path = observed[0][0]
+        assert set(observed) == {(path, b"first", int(fallback))}
+        assert (path == project.warehouse) is fallback
+        # The status is published just before the asynchronous unpin finishes.
+        end = time.monotonic() + 5
+        while rid in hub.research["tasks"] and time.monotonic() < end:
+            time.sleep(0.01)
+        assert rid not in hub.research["tasks"] and hub.readers == 0
+        assert fallback or not path.exists()
+    finally:
+        hub.sync.update(running=False, swapping=False)
+
+
+def test_research_cancel_while_waiting_for_initial_snapshot_then_resume(c, project, fake):
+    research.save_settings({"confirm_plan": False})
+    cid = new_chat(c)
+    hub = c.app.state.hubs["shop"]
+    hub.sync.update(running=True, swapping=True)
+    try:
+        rid = send(c, "POST", f"{API}/research", {"chat": cid, "question": "조사 재개"}).json()["research"]["id"]
+        stopped = send(c, "POST", f"{API}/research/{rid}/stop").json()["research"]
+        assert stopped["status"] == "stopped"
+        assert not fake.calls and hub.readers == 0
+    finally:
+        hub.sync.update(running=False, swapping=False)
+    assert send(c, "POST", f"{API}/research/{rid}/continue").status_code == 200
+    assert until(c, rid, {"done", "failed"})["status"] == "done"
+
+
+def test_research_registered_during_first_sync_runs_when_data_arrives(c, project, fake):
+    research.save_settings({"confirm_plan": False})
+    cid = new_chat(c)
+    project.warehouse.unlink()
+    hub = c.app.state.hubs["shop"]
+    data = {"chat": cid, "question": "첫 자료가 필요한 조사"}
+    assert send(c, "POST", f"{API}/research", data).json()["code"] == "no_warehouse"
+    hub.sync.update(running=True)
+    try:
+        made = send(c, "POST", f"{API}/research", data)
+        assert made.status_code == 202, made.text
+        pending = made.json()["research"]
+        rid = pending["id"]
+        assert pending["status"] == "planning" and pending["phase_label"] == "첫 동기화 대기 중"
+        listed = c.get(f"{API}/research", params={"chat": cid}).json()["items"][0]
+        assert listed["waiting_for_sync"] and "자동으로" in listed["last_activity"]
+        assert not fake.calls and not hub.readers and not hub.research["engines"]
+        assert send(c, "POST", f"{API}/research", data).json()["code"] == "busy"
+        project.warehouse.touch()
+    finally:
+        hub.sync.update(running=False)
+    done = until(c, rid, {"done", "failed"})
+    assert done["status"] == "done" and not done.get("waiting_for_sync")
+    assert len(c.get(f"{API}/chats/{cid}").json()["entries"]) == 1
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["sync-failure", "user-stop"])
+def test_first_sync_research_wait_can_stop_or_fail_then_resume(c, project, fake, stop):
+    research.save_settings({"confirm_plan": False})
+    cid = new_chat(c)
+    project.warehouse.unlink()
+    hub = c.app.state.hubs["shop"]
+    hub.sync.update(running=True)
+    try:
+        made = send(c, "POST", f"{API}/research", {"chat": cid, "question": "자료 준비 후 재개"})
+        assert made.status_code == 202, made.text
+        rid = made.json()["research"]["id"]
+        if stop:
+            stopped = send(c, "POST", f"{API}/research/{rid}/stop").json()["research"]
+            assert stopped["status"] == "stopped" and hub.sync["running"]
+        else:
+            hub.sync.update(running=False, error="모의 실패")
+            failed = until(c, rid, {"failed"})
+            assert "근거" in failed["error"] and "이어서 하기" in failed["error"]
+        assert not fake.calls and not hub.readers
+        assert not c.get(f"{API}/chats/{cid}").json()["entries"]
+        hub.sync.update(running=True, error=None)
+        waiting = send(c, "POST", f"{API}/research/{rid}/continue").json()["research"]
+        assert waiting["status"] == "planning" and waiting["waiting_for_sync"] and not waiting["error"]
+        project.warehouse.touch()
+    finally:
+        hub.sync.update(running=False)
+    assert until(c, rid, {"done", "failed"})["status"] == "done"
 
 
 def test_live_card_includes_the_last_worker_to_acquire_a_slot(project, fake, monkeypatch):

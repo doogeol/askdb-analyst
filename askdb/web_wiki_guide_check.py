@@ -16,11 +16,12 @@ def current(hub):
     return next((state for state in reversed(list(hub.ai_jobs.values())) if state.get("target") == TARGET), None)
 
 
-def ready(ctx, hub):
-    ctx.refuse_sync(hub, "동기화가 끝난 뒤 다시 시도하세요.")
+def ready(ctx, hub, *, writing=True):
+    if writing:
+        ctx.refuse_sync(hub, "동기화가 끝난 뒤 다시 시도하세요.")
     busy = any(s.get("target") in (TARGET, "guide:sample") for s in aijobs.running(hub, "wiki_guide"))
-    if hub.sync["running"] or hub.wiki.get("running") or busy:
-        raise ctx.ApiError(409, "동기화·위키 만들기·시험 빌드·점검이 끝난 뒤 다시 시도하세요.", "busy")
+    if hub.wiki.get("running") or busy:
+        raise ctx.ApiError(409, "위키 만들기·시험 빌드·점검이 끝난 뒤 다시 시도하세요.", "busy")
 
 
 async def local(ctx, function, *args):
@@ -32,7 +33,7 @@ async def local(ctx, function, *args):
         raise ctx.ApiError(exc.status, str(exc), exc.code) from None
 
 
-async def start(ctx, project, hub, model, task, title):
+async def start(ctx, project, hub, model, task, title, *, writing=True):
     choice = None
     if model:
         _, choice, ai = await ctx.blocking(connections.current_for, "wiki")
@@ -55,7 +56,7 @@ async def start(ctx, project, hub, model, task, title):
                     while hub.asks:
                         say("queued")
                         await asyncio.sleep(0.25)
-                    if hub.sync["running"] or hub.wiki.get("running"):
+                    if (writing and hub.sync["running"]) or hub.wiki.get("running"):
                         raise wiki.Conflict("다른 작업이 시작되어 점검을 멈췄습니다.")
                     prompt = document_language.told(prompt)
                     if len(prompt) > wiki_build.MAX_PROMPT:
@@ -69,7 +70,7 @@ async def start(ctx, project, hub, model, task, title):
         except wiki_guide.GuideError as exc:
             raise ctx.ApiError(400, str(exc), "bad_guide") from None
 
-    ready(ctx, hub)
+    ready(ctx, hub, writing=writing)
     job = aijobs.start(ctx, hub, "wiki_guide", work, title=title, target=TARGET)
     return {"id": job["id"]}, 202
 
@@ -126,7 +127,8 @@ def routes(ctx):
                 return {"kind": "check", "calls": 0, "checked": plan["counts"]["pages"]}
             return await checks.check_model(project, plan, budget, call, say)
 
-        return await start(ctx, project, hub, model, run, "가이드 준수 점검")
+        # Review only reads page files and writes cached verdicts, never the guide or index.
+        return await start(ctx, project, hub, model, run, "가이드 준수 점검", writing=False)
 
     @ctx.api
     async def stop(request):

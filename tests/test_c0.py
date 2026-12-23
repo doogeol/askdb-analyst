@@ -28,10 +28,9 @@ def hub(c):
     return c.app.state.hubs["shop"]
 
 
-@pytest.mark.parametrize("job, message", [("eval", "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요."),
-                                          ("wiki", "위키 만들기가 끝나면 동기화할 수 있습니다. 지금 하려면 중지하세요.")])
-def test_sync_is_refused_while_an_evaluation_or_a_wiki_build_runs(server, job, message):
-    getattr(hub(server), job)["running"] = True
+def test_sync_is_refused_while_an_evaluation_runs(server):
+    hub(server).eval["running"] = True
+    message = "평가가 끝나면 동기화할 수 있습니다. 지금 하려면 평가를 중지하세요."
     for data in ({}, {"quick": True}):
         reply = post(server, PROJECT + "/sync", data)
         assert (reply.status_code, reply.json()) == (409, {"error": message, "code": "busy"})
@@ -47,6 +46,7 @@ def test_quick_reaches_the_command_and_the_state(server, monkeypatch):
 
     monkeypatch.setattr(web, "sync_command", command)
     assert post(server, PROJECT + "/sync", {"quick": "yes"}).status_code == 400
+    hub(server).wiki["running"] = True  # normal and quick sync can both overlap a build
     assert post(server, PROJECT + "/sync", {"quick": True}).status_code == 202  # `pull` is left out
     assert wait_idle(server)["sync"]["quick"] is True
     assert post(server, PROJECT + "/sync", {}).status_code == 202

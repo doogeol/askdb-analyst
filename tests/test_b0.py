@@ -1,4 +1,4 @@
-"""The seams phase B builds on: the scheduler, the question that comes first, the first opening of
+"""The seams phase B builds on: the scheduler, the independent question path, the first opening of
 a project and the sync that keeps the old warehouse."""
 import time
 
@@ -41,15 +41,15 @@ def test_the_scheduler_runs_while_the_server_does_and_survives_a_failing_pass(tm
     assert len(passes) == stopped
 
 
-def test_a_project_is_opened_once_per_run_and_a_question_is_announced(tmp_path, monkeypatch):
-    opened, asked = [], []
+def test_a_project_is_opened_once_and_a_question_is_recorded_without_interrupting_sync(tmp_path, monkeypatch):
+    opened, interrupted = [], []
 
     def on_open(project):
         opened.append(project.root.name)
         return {"newer_format": {"folder": "backups"}}
 
     async def yield_to_person(hub):
-        asked.append(hub)
+        interrupted.append(hub)
 
     monkeypatch.setattr(backup, "on_open", on_open)
     monkeypatch.setattr(autosync, "yield_to_person", yield_to_person)
@@ -59,5 +59,8 @@ def test_a_project_is_opened_once_per_run_and_a_question_is_announced(tmp_path, 
             assert c.get("/api/projects/shop").json()["newer_format"] == {"folder": "backups"}
         assert opened == ["shop"]
         # a project without sources starts new chats in 일반 대화; a chat of 자료 질문 still needs a sync
+        before = time.monotonic()
         assert ask(c, new_chat(c, mode="data")).json()["code"] == "no_warehouse"
-        assert asked == [c.app.state.hubs["shop"]]
+        # A rejected question still counts for backup quiet time but must not stop a sync.
+        assert before <= c.app.state.hubs["shop"].last_ask <= time.monotonic()
+        assert interrupted == []

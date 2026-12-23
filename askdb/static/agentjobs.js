@@ -206,6 +206,25 @@ function resultLink(result, key) {
 
 function runHint(run, kind, reason) {
   if (!run) return null;
+  if (run.mail) {
+    const { period, available, total, included, undated, unreadable, truncated } = run.mail;
+    const outside = available - total - undated;
+    // A clipped excerpt still counts as read. Only count whole messages omitted by the limit here.
+    const limited = total - included - unreadable;
+    const excluded = [
+      outside > 0 && `기간 밖 ${num(outside)}통`,
+      undated > 0 && `날짜 미상 ${num(undated)}통`,
+      unreadable > 0 && `본문 없음 또는 읽기 실패 ${num(unreadable)}통`,
+      truncated && limited > 0 && `분량 제한 ${num(limited)}통`,
+    ].filter(Boolean);
+    return h("div", { class: "small ag-run-hint ag-mail" },
+      h("p", { class: "num" }, h("strong", null, `메일 본문 ${num(included)}통 발췌`),
+        ` · ${period} · 기간 내 ${num(total)}통 · 동기화 ${num(available)}통`),
+      excluded.length > 0 && h("p", { class: "num" }, `제외 · ${excluded.join(" · ")}`),
+      truncated && h("p", null, limited > 0 ? "기간을 나눠 실행하면 더 많은 메일을 확인할 수 있습니다."
+        : "분량 제한으로 긴 메일은 본문 일부만 읽었습니다."),
+      run.result === "ok" && total === 0 && h("p", null, "해당 기간에 받은 메일이 없습니다. 마지막 동기화 시각을 확인하세요."));
+  }
   const message = run.reused ? "변경 사항이 없어 기존 자료로 다시 실행했습니다."
     : run.result === "nothing" && !run.error && !reason ? (kind === "digest"
       ? "새로 처리할 구독 문서가 없었습니다. 다시 실행하면 기존 구독 자료도 요약합니다."
@@ -381,7 +400,7 @@ const toggle = (values, value, on) => (on ? [...values.filter((v) => v !== value
 
 // The 언제 control, used by the job form and by 구독 (agentsubs.js). `v` holds every, at, day, hours, limit,
 // since, until, catch_up and is changed in place; whenOf(v) is the body.
-export function scheduleControl(v, p) {
+export function scheduleControl(v, p, onEveryChange) {
   const schedule = h("div", { class: "stack" });
   const time = (key, name, label) => h("input", { type: "time", class: "input", id: `${p}-${key}`, value: v[name],
     "data-key": `${p}-${key}`, "aria-label": label, oninput: (e) => { v[name] = e.target.value; } });
@@ -389,7 +408,7 @@ export function scheduleControl(v, p) {
   const paintSchedule = () => {
     const interval = v.every !== "off" && !FIXED.has(v.every);
     const every = h("select", { class: "input", id: `${p}-every`, "data-key": `${p}-every`,
-      onchange: (e) => { v.every = e.target.value; paintSchedule(); } },
+      onchange: (e) => { v.every = e.target.value; paintSchedule(); onEveryChange?.(); } },
     EVERY.map(([value, label]) => h("option", { value, selected: value === v.every }, label)));
     const day = h("select", { class: "input", id: `${p}-day`, "data-key": `${p}-day`, onchange: (e) => { v.day = Number(e.target.value); } },
       DAYS.map((label, i) => h("option", { value: String(i), selected: i === Number(v.day) }, label)));
@@ -410,9 +429,26 @@ export function scheduleControl(v, p) {
   return schedule;
 }
 
-// `p`: the prefix of the ids (two forms never share one). Returns {node, values()}.
-function jobFields(v, p, creating) {
-  const target = h("div", { class: "stack" }), schedule = scheduleControl(v, p);
+// `p`: the prefix of the ids (two forms never share one).
+function jobFields(v, p, editing = null) {
+  const creating = !editing;
+  const hint = h("div", { class: "stack", role: "status", "data-key": `${p}-schedule-hint` });
+  const paintScheduleHint = () => {
+    // The switch takes effect immediately. Use live state without replacing the unsaved schedule.
+    const enabled = creating ? v.enabled : detail.job.enabled;
+    const messages = [];
+    if (!enabled) messages.push(creating ? "예약이 꺼져 있습니다. 자동 실행하려면 ‘예약 사용’을 선택하세요."
+      : "예약이 꺼져 있습니다. ‘저장 후 지금 실행’은 한 번만 실행합니다. 자동 실행하려면 위의 ‘켬/끔’을 켜세요.");
+    else if (!creating && detail.job.status.state === "paused") {
+      messages.push("오류를 해결한 뒤 ‘저장 후 지금 실행’에 성공하면 일시 정지가 해제됩니다.");
+    }
+    if (v.every === "off") messages.push("‘직접 실행할 때만’으로 설정되어 있습니다. 자동 실행하려면 ‘언제’에서 주기를 바꿔 저장하세요.");
+    if (hint.textContent === messages.join("")) return;
+    fill(hint, messages.length > 0 && callout("warn", messages.map((msg) => h("p", { class: "message" }, msg))));
+  };
+  if (editing) editing.paintScheduleHint = paintScheduleHint;
+  paintScheduleHint();
+  const target = h("div", { class: "stack" }), schedule = scheduleControl(v, p, paintScheduleHint);
   const warning = h("div", { class: "stack" }), summary = h("p", { class: "ag-summary", role: "status" });
   const limits = list.limits || { instruction: 4000 };
 
@@ -514,7 +550,9 @@ function jobFields(v, p, creating) {
   ] : [
     v.kind === "ask" && h("p", { class: "help" }, v.subs.length
       ? "구독 대신 읽을 자료나 위키 폴더를 선택하세요."
-      : "선택하지 않으면 프로젝트 전체를 사용합니다. 최신 메일을 요약하려면 예약 시각 전에 메일 자료를 동기화하세요."),
+      : "선택하지 않으면 프로젝트 전체를 사용합니다."),
+    h("p", { class: "help" }, "메일을 요약하려면 ‘자료’에서 메일 자료를 등록하고 예약 시각 전에 동기화하세요. "
+      + "‘지난 24시간’ 요약을 오전 7시에 실행하면 전날 오전 7시부터 실행 직전까지 받은 메일을 읽습니다."),
     missing("sources", v.sources, options.sources.map((s) => s.name)),
     missing("wiki", v.wiki, options.wiki_folders),
     options.sources.length > 0 && h("div", { class: "ag-checks", role: "group", "aria-label": "자료" },
@@ -555,9 +593,10 @@ function jobFields(v, p, creating) {
   paintRead();
   paintSummary();
   return h("div", { class: "stack ag-form" },
+    hint,
     kinds,
     warning,
-    creating && check(`${p}-enabled`, "예약 사용", v.enabled, (on) => { v.enabled = on; }),
+    creating && check(`${p}-enabled`, "예약 사용", v.enabled, (on) => { v.enabled = on; paintScheduleHint(); }),
     h("div", { class: "field" }, h("label", { for: `${p}-text` }, "지시"), text, counter, starts),
     read,
     group("쓸 곳", target),
@@ -583,7 +622,7 @@ async function openNew(button) {
   const v = blank(list.defaults);
   const save = h("button", { type: "submit", class: "btn primary", "data-key": "job-save" }, "저장");
   const dialog = openDialog({
-    title: "새 예약 작업", wide: true, body: jobFields(v, "ag-new", true),
+    title: "새 예약 작업", wide: true, body: jobFields(v, "ag-new"),
     footer: [btn("취소", () => dialog.close()), save],
     onSubmit: () => busy(save, async () => {
       const reply = await api("/sched", "POST", bodyOf(v, true));
@@ -794,6 +833,7 @@ function settingsTab() {
     buildSettings(job, form);
   }
   syncRunButtons(form);
+  form.paintScheduleHint?.();
   return form.node;
 }
 
@@ -815,7 +855,7 @@ async function buildSettings(job, target) {
   const save = h("button", { type: "submit", class: "btn primary", "data-key": "settings-save" }, "저장");
   const remove = btn("삭제", () => removeJob(job), { kind: "danger small", glyph: "trash", attrs: { "data-key": "settings-delete" } });
   const run = target.run = btn("저장 후 지금 실행", () => submit(true), { glyph: "spark", attrs: { "data-key": "settings-run" } });
-  const controls = h("fieldset", { class: "ag-group" }, jobFields(v, "ag-edit", false),
+  const controls = h("fieldset", { class: "ag-group" }, jobFields(v, "ag-edit", target),
     h("div", { class: "row ag-actions" }, save, run, remove));
   syncRunButtons(target);
 

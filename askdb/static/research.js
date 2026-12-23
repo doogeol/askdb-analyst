@@ -46,7 +46,7 @@ export function outlineOpen(kept, roomy) {
   return typeof kept === "boolean" ? kept : !!roomy;
 }
 
-export function create(app, { input, after, choice, saveTabChoice, paint: repaint }) {
+export function create(app, { input, after, choice, saveTabChoice, modeChanged, paint: repaint }) {
 let box, toggle, autoButton, placeholder = "";
 let auto = null, autoAsked = false;  // the person's 알아서 다하기 settings, as the server last said
 let shownKey = "", asked = 0, poller = null, ticker = null, starting = false, followFor = null, drawnKey = "";
@@ -151,6 +151,7 @@ async function press() {
 
 function paintToggle() {
   const pressed = on();
+  const changed = toggle.getAttribute("aria-pressed") !== String(pressed);
   toggle.hidden = !app.state.id;
   toggle.setAttribute("aria-pressed", String(pressed));
   toggle.classList.toggle("on", pressed);
@@ -161,6 +162,7 @@ function paintToggle() {
   autoButton.classList.toggle("on", delegated);
   const wanted = pressed ? PLACEHOLDER : followFor === app.state.cid ? FOLLOW : placeholder;
   if (input.getAttribute("placeholder") !== wanted) input.setAttribute("placeholder", wanted);
+  if (changed) modeChanged?.();
 }
 
 // --- loading --------------------------------------------------------------------------------------

@@ -50,7 +50,8 @@ def test_plain_mode_hides_the_scope_and_says_what_is_sent():
         assert words in ask, words
     assert "scopeButton.hidden = !paintScope() || plain" in ask
     note = body_of(ask, "function paintNote", "function disarmEsc")
-    assert "NOTE_PLAIN" in note and "NOTE_SHORT" in note and "looksUp()" in note
+    assert "NOTE_PLAIN" in note and "NOTE_SHORT" in note and "conversationOnly()" in note
+    assert "const conversationOnly = () => (plainNow() && !looksUp())" in ask
     added = body_of(ask, "// --- 일반 대화: the mode of a conversation", "async function scopeDialog")
     assert "회사" not in added and "회사" not in body_of(text("basis.js"), "PLAIN_NONE", "function tableRow")
 

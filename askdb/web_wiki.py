@@ -20,7 +20,7 @@ import duckdb
 from anyio import to_thread
 from starlette.routing import Route
 
-from . import (agent, aijobs, autosync, backends, connections, model, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs,
+from . import (agent, aijobs, backends, connections, model, read_snapshot, wiki, wiki_assets, wiki_build, wiki_due, wiki_fs,
                wiki_guide, wiki_history, wiki_limits, wiki_links, wiki_notes, wiki_ocr, wiki_text)
 from . import worksync
 from .ingest import redact
@@ -154,8 +154,10 @@ def routes(ctx) -> list:
         except wiki.WikiError as exc:
             raise ctx.ApiError(exc.status, str(exc), exc.code) from None
 
-    def planned(project) -> tuple[dict, list]:
+    def planned(project, syncing=False) -> tuple[dict, list]:
         if not project.warehouse.is_file():
+            if syncing:
+                return {**EMPTY, "waiting": True}, wiki_build.waiting_scope(project)
             return EMPTY, []
         try:
             data = wiki_build.gather(project)
@@ -163,7 +165,7 @@ def routes(ctx) -> list:
             return EMPTY, []
         return wiki_build.plan(project, data), wiki_build.scope(project, data)
 
-    def listing(project, wanted: bool) -> dict:
+    def listing(project, wanted: bool, syncing: bool) -> dict:
         pending = wiki.load_pending(project)
         from types import SimpleNamespace
         cycle, today = wiki_due.options(project)["review_days"], dt.date.today().isoformat()
@@ -180,7 +182,7 @@ def routes(ctx) -> list:
         counts = {status: sum(p["status"] == status and p["kind"] != "index" for p in pages)
                   for status in wiki.STATUSES}
         counts["stale"] = sum(p["stale"] for p in pages)
-        plan, scope = planned(project) if wanted else (None, None)
+        plan, scope = planned(project, syncing) if wanted else (None, None)
         held = wiki_fs.trash(project, unused=False)["items"]
         return {"pages": pages, "counts": counts, "plan": plan, "scope": scope,
                 "has_guide": os.path.lexists(wiki_guide.guide_dir(project) / wiki_guide.GUIDE_FILE),
@@ -191,10 +193,10 @@ def routes(ctx) -> list:
                 "limits": {"pages": wiki.PAGE_SIZE, "edit": wiki_limits.limit(), "ceiling": wiki_limits.CEILING,
                            "image": IMAGE, "images": IMAGES, "depth": wiki.MAX_DEPTH}}
 
-    def refreshed(project, wanted, revision):
+    def refreshed(project, wanted, revision, syncing):
         # Compare the complete representation, including status, pins and external changes.
         # No project data is kept across requests. The build state is always sent separately.
-        found = listing(project, wanted)
+        found = listing(project, wanted, syncing)
         if revision is None:
             return found
         payload = json.dumps(found, ensure_ascii=False, separators=(",", ":")).encode()
@@ -210,7 +212,8 @@ def routes(ctx) -> list:
         running = bool(state.get("running"))
         # Building the estimate reads every document chunk. Only the build dialog needs it.
         wanted = not running and request.query_params.get("plan") != "0"
-        found = await ctx.blocking(refreshed, project, wanted, request.query_params.get("revision"))
+        async with ctx.reading(hub) if wanted else contextlib.nullcontext():
+            found = await ctx.blocking(refreshed, project, wanted, request.query_params.get("revision"), hub.sync["running"])
         if running:  # what was planned at the start: not counted again at every poll
             found.update(plan=state["plan"], scope=state["scope"])
         build = {"running": running, **{key: state.get(key) for key in ("started_at", "event", "result", "error")}}
@@ -227,10 +230,42 @@ def routes(ctx) -> list:
             if state["event"]:
                 state["event"] = {key: value for key, value in state["event"].items() if key != "gated"}
 
+        async def publish_index(project, result):
+            # Never patch a pinned warehouse. When a sync owns the live one, only
+            # the index waits; the generated pages are already on disk.
+            async with hub.edit:
+                if hub.sync["running"]:
+                    index_soon(project, hub, now=True)
+                    return
+                hub.wiki_index["running"] = running = asyncio.get_running_loop().create_future()
+                try:
+                    await wiki_build.refresh(project, result)
+                finally:
+                    hub.wiki_index.pop("running", None)
+                    running.set_result(None)
+
         try:
-            result = await wiki_build.build(project, choice, {**given, "_slots": ctx.slots}, on_event, gate)
+            if state["plan"].get("waiting"):
+                # Hold no model slot, read gate or edit lock while the first import runs.
+                while not project.warehouse.is_file():
+                    sync = hub.sync
+                    if not sync["running"] or sync["cancelled"] or sync["error"]:
+                        raise wiki.WikiError("첫 동기화에서 자료를 읽지 못했습니다. 자료 화면에서 동기화 결과를 확인하세요.")
+                    await asyncio.sleep(0.1)
+                async with ctx.reading(hub):
+                    plan, scope = await ctx.blocking(planned, project)
+                sources = [item["source"] for item in scope if item["source"] in given["sources"]]
+                if not sources:
+                    raise wiki.WikiError("첫 동기화가 끝났지만 선택한 자료에 읽을 문서가 없습니다. 자료 화면에서 내용을 확인하세요.")
+                await ctx.blocking(guided, project, given, given["basic"])
+                wiki_build.save_selection(project, sources)
+                given["sources"] = sources
+                state.update(plan=plan, scope=[{**s, "selected": s["source"] in sources} for s in scope], event=None)
+            options = {**given, "_slots": ctx.slots, "_snapshot": read_snapshot.use(project, hub),
+                       "_publish_index": publish_index}
+            result = await wiki_build.build(project, choice, options, on_event, gate)
             state.update(result=result, error=result.get("error"))
-        except (backends.BackendError, wiki.WikiError, model.Busy, wiki_guide.GuideError) as exc:  # said as they are
+        except (ctx.ApiError, backends.BackendError, wiki.WikiError, model.Busy, wiki_guide.GuideError) as exc:  # said as they are
             state["error"] = str(exc)
         except (Exception, SystemExit) as exc:
             traceback.print_exc()
@@ -268,12 +303,11 @@ def routes(ctx) -> list:
                     isinstance(i, str) and 0 < len(i) <= 12 for i in wanted)):
                 raise ctx.ApiError(400, "batches: 읽을 묶음을 하나 이상 고르세요.")
         _, choice, ai = await ctx.blocking(connections.current_for, "wiki")  # 용도별 연결
-        plan, scope = await ctx.blocking(planned, project)
-        await autosync.yield_to_person(hub)  # an automatic sync gives way
+        async with ctx.reading(hub):
+            plan, scope = await ctx.blocking(planned, project, hub.sync["running"])
         await past_index(hub)
 
         def check_available():
-            ctx.refuse_sync(hub, "동기화가 끝나면 시작할 수 있습니다.")
             if hub.edit.locked():
                 raise ctx.ApiError(409, "다른 작업이 실행 중입니다.", "busy")
             if hub.wiki.get("running"):
@@ -288,7 +322,7 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(409, "연결 테스트 중에는 위키를 만들 수 없습니다.", "busy")
 
         check_available()
-        if not project.warehouse.is_file():
+        if not project.warehouse.is_file() and not plan.get("waiting"):
             raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         if not ai["ready"]:
             raise ctx.ApiError(409, ai["reason"], "ai_not_ready")
@@ -301,15 +335,18 @@ def routes(ctx) -> list:
         await ctx.blocking(guided, project, versions, basic)
         # A second request may have started while we read the guide. No await after this last check.
         check_available()
-        wiki_build.save_selection(project, sources)
+        if not plan.get("waiting"):
+            wiki_build.save_selection(project, sources)
         scope = [{**item, "selected": item["source"] in sources} for item in scope]
         state = {"running": True, "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": None,
                  "result": None, "error": None, "plan": plan, "scope": scope, "task": None, "cancelled": False,
                  "finish": asyncio.Event()}
+        if plan.get("waiting"):
+            state["event"] = {"stage": "first_sync"}
         hub.wiki = state
         task = state["task"] = asyncio.create_task(
             execute(project, hub, state, choice, {"sources": sources, "minutes": minutes, "max_calls": most,
-                                                  "finish": state["finish"], **versions,
+                                                  "finish": state["finish"], "basic": basic, **versions,
                                                   "reuse_notes": data.get("reuse_notes") is True and versions.get("guide_version") is not None,
                                                   **({"batches": list(dict.fromkeys(wanted))} if wanted is not None else {})}))
         # A task cancelled before it first ran never entered its `try`.
@@ -347,7 +384,7 @@ def routes(ctx) -> list:
         return await ctx.blocking(wiki_build.cache_stats, project)
 
     def cleaning(project, dry: bool) -> dict:
-        if not project.warehouse.is_file():
+        if not project.warehouse.is_file() and not plan.get("waiting"):
             raise ctx.ApiError(409, "먼저 동기화하세요.", "no_warehouse")
         guide = wiki_guide.load(project)
         outline = wiki_guide.load_outline(project, guide) if guide else None
@@ -378,7 +415,7 @@ def routes(ctx) -> list:
         """Ends the reading and writes the pages from the notes so far (no more reading calls)."""
         _, _, hub = ctx.open_project(request)
         state = hub.wiki
-        if not state.get("running") or "finish" not in state:
+        if not state.get("running") or "finish" not in state or state.get("plan", {}).get("waiting"):
             return {"finishing": False}
         state["finish"].set()
         return {"finishing": True}

@@ -15,7 +15,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from . import (agent, aijobs, app_usage, apps, backends, connections, koguard, wiki, wiki_build, wiki_guide, wiki_outline,
-               subwork, web_wiki_guide_check, wiki_sample)
+               read_snapshot, subwork, web_wiki_guide_check, wiki_sample)
 
 BUSY = "동기화 중에는 위키 가이드를 저장할 수 없습니다."
 TARGETS = {"draft": "guide:draft", "outline": "guide:outline", "sample": "guide:sample"}
@@ -144,7 +144,14 @@ def routes(ctx) -> list:
     @ctx.api
     async def show(request):
         _, project, hub = ctx.open_project(request)
-        body = await ctx.blocking(read, project)
+        async with ctx.reading(hub):
+            body = await ctx.blocking(read, project)
+            if hub.sync["running"] and not project.warehouse.is_file():
+                roles = (body["guide"] or {}).get("sources", {})
+                body["sources"] = [{**item, "parts": None, "related": None,
+                                    "role": roles.get(item["source"], {}).get("role", "background")}
+                                   for item in await ctx.blocking(wiki_build.waiting_scope, project)]
+                body["waiting"] = True
         body["jobs"] = {which: latest(hub, target) for which, target in TARGETS.items()}
         return body
 
@@ -152,8 +159,9 @@ def routes(ctx) -> list:
     async def put_guide(request):
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
-        writable(hub)
-        saved, notices = await ctx.blocking(refused, wiki_guide.save, project, data.get("guide"), version_of(data))
+        async with hub.edit:
+            writable(hub)
+            saved, notices = await ctx.blocking(refused, wiki_guide.save, project, data.get("guide"), version_of(data))
         return {"guide": saved, "version": saved["version"], "hashes": wiki_guide.hashes(saved), "notices": notices}
 
     @ctx.api
@@ -175,7 +183,6 @@ def routes(ctx) -> list:
     async def put_outline(request):
         _, project, hub = ctx.open_project(request)
         data = await ctx.body(request)
-        writable(hub)
 
         def save():
             guide = wiki_guide.load(project)
@@ -192,16 +199,16 @@ def routes(ctx) -> list:
             except OSError:
                 return "자료가 바뀐 정도를 비교할 기준을 저장하지 못했습니다."
 
-        saved, notices = await ctx.blocking(refused, save)
-        more = await ctx.blocking(lambda: keep_basis(wiki_guide.load(project)))
+        async with hub.edit:
+            writable(hub)
+            saved, notices = await ctx.blocking(refused, save)
+            more = await ctx.blocking(lambda: keep_basis(wiki_guide.load(project)))
         return {"outline": saved, "version": saved["version"], "notices": [*notices, *([more] if more else [])]}
 
     # --- the planning jobs ---------------------------------------------------------------------------
 
     def refuse_start(hub, project, which: str, choice, ai) -> None:
         """What keeps a planning call from starting now. No await between this and `aijobs.start`."""
-        if hub.sync["running"]:
-            raise ctx.ApiError(409, "동기화 중에는 AI에게 시킬 수 없습니다.", "busy")
         if hub.wiki.get("running"):
             raise ctx.ApiError(409, "위키를 만드는 중에는 AI에게 시킬 수 없습니다.", "busy")
         if which == "sample":
@@ -220,7 +227,7 @@ def routes(ctx) -> list:
         if choice.backend in apps.ADAPTERS and (reason := app_usage.refusal(choice.backend, "wiki_build")):
             raise ctx.ApiError(409, reason, "ai_not_ready")
 
-    def work_of(project, choice, which: str, plan):
+    def work_of(project, hub, choice, which: str, plan):
         """`plan(data)` -> (prompts, how to read the replies); the replies are read in `finish`."""
         async def work(say):
             calls, failure = 0, None
@@ -229,7 +236,7 @@ def routes(ctx) -> list:
                 with purpose:
                     say("read")
                     try:
-                        data = await asyncio.to_thread(wiki_build.gather, project)
+                        data = await wiki_build.read_documents(project, snapshot=read_snapshot.use(project, hub))
                     except duckdb.Error:
                         raise ctx.ApiError(409, "자료를 읽지 못했습니다. 동기화가 끝난 뒤에 다시 시도하세요.", "busy") from None
                     made = await asyncio.to_thread(plan, data)
@@ -314,7 +321,7 @@ def routes(ctx) -> list:
                 return {"kind": "draft", "calls": calls, "fields": sorted(parsed["fields"])}
             return {"prompts": [prompt], "finish": finish}
 
-        state = aijobs.start(ctx, hub, "wiki_guide", work_of(project, choice, "draft", plan), title=TITLES["draft"],
+        state = aijobs.start(ctx, hub, "wiki_guide", work_of(project, hub, choice, "draft", plan), title=TITLES["draft"],
                              target=TARGETS["draft"])
         return {"id": state["id"]}, 202
 
@@ -352,12 +359,12 @@ def routes(ctx) -> list:
                 return {"kind": "outline", "calls": calls, "items": len(items), "looked": made["stats"]["words"]}
             return {"prompts": made["prompts"], "finish": finish}
 
-        state = aijobs.start(ctx, hub, "wiki_guide", work_of(project, choice, "outline", plan), title=TITLES["outline"],
+        state = aijobs.start(ctx, hub, "wiki_guide", work_of(project, hub, choice, "outline", plan), title=TITLES["outline"],
                              target=TARGETS["outline"])
         return {"id": state["id"]}, 202
 
     async def made_outline(request, from_documents: bool):
-        _, project, _ = ctx.open_project(request)
+        _, project, hub = ctx.open_project(request)
         await ctx.body(request)
 
         def run():
@@ -375,7 +382,8 @@ def routes(ctx) -> list:
                 raise ctx.ApiError(409, "개요로 만들 문서가 없습니다.", "empty")
             outline, notices = refused(wiki_guide.check_outline, {"items": items}, guide)
             return {"outline": outline, "notices": notices}
-        return await ctx.blocking(run)
+        async with ctx.reading(hub) if from_documents else contextlib.nullcontext():
+            return await ctx.blocking(run)
 
     @ctx.api
     async def from_pages(request):
@@ -410,7 +418,7 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "items: 개요에 없는 항목이 있습니다.", "bad_item")
         return list(dict.fromkeys(value))
 
-    def sample_work(project, choice, guide, outline, ids):
+    def sample_work(project, hub, choice, guide, outline, ids):
         async def work(say):
             try:
                 purpose = apps.purpose("wiki_build") if choice.backend in apps.ADAPTERS else contextlib.nullcontext()
@@ -419,7 +427,8 @@ def routes(ctx) -> list:
                         async with ctx.slots:
                             return await backends.complete(choice, prompt, root)
                     say("read")
-                    return await wiki_sample.run_sample(project, choice, guide, outline, ids, say, call)
+                    return await wiki_sample.run_sample(project, choice, guide, outline, ids, say, call,
+                                                        snapshot=read_snapshot.use(project, hub))
             except ctx.ApiError:
                 raise
             except duckdb.Error:
@@ -435,7 +444,7 @@ def routes(ctx) -> list:
 
     def start_sample(hub, project, choice, ai, guide, outline, ids) -> dict:
         refuse_start(hub, project, "sample", choice, ai)
-        return aijobs.start(ctx, hub, "wiki_guide", sample_work(project, choice, guide, outline, ids),
+        return aijobs.start(ctx, hub, "wiki_guide", sample_work(project, hub, choice, guide, outline, ids),
                             title=TITLES["sample"], target=TARGETS["sample"])
 
     @ctx.api
@@ -461,8 +470,10 @@ def routes(ctx) -> list:
             raise ctx.ApiError(400, "base_version: 보고 있는 가이드의 판 번호가 필요합니다.")
         guide, outline = await ctx.blocking(sample_inputs, project)
         _, choice, ai = await ctx.blocking(connections.current_for, "wiki")
-        refuse_start(hub, project, "sample", choice, ai)  # nothing is saved that cannot be tried
-        saved, _ = await ctx.blocking(refused, wiki_guide.save, project, wiki_sample.quick_change(guide, change), version)
+        async with hub.edit:
+            writable(hub)
+            refuse_start(hub, project, "sample", choice, ai)  # nothing is saved that cannot be tried
+            saved, _ = await ctx.blocking(refused, wiki_guide.save, project, wiki_sample.quick_change(guide, change), version)
 
         def again():
             known = {item["id"] for item in outline["items"]}
