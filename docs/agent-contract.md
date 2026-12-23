@@ -20,6 +20,12 @@ Times are ISO-8601 strings with offset; counts are integers. No field ever holds
  "created": "…", "text_version": 1}
 ```
 - `kind`: `encyclopedia` | `ask` (Phase 1); `digest` (Phase 2). `mode`: `suggest` (default) | `auto`.
+- For `ask`, exactly one destination is active. A `wiki_folder` path creates a dated note per answer with `mode=auto`
+  and no chat. A `chat_folder` name creates or reuses a top-level folder. A picked `chat_folder_id` resolves the
+  existing folder even if renamed or moved, and a deleted id fails closed. `same_chat` collects answers without
+  sending the conversation history. Missing targets on legacy questions still use the default chat folder.
+- `inputs.sources` and `inputs.wiki` limit each question to the selected synced sources and wiki excerpts.
+  An empty selection uses the project. A stale source configuration requires a sync before asking.
 - `when`: exactly the schedule shape of `autosync` (merged `sync-schedule`): `every` one of `off 1h 2h 3h 4h 6h 8h
   12h 24h weekdays weekly custom` (`off` = only by hand), `at` "HH:MM" (needed by `24h`/`weekdays`/`weekly`), `day` 0–6
   (Monday 0, `weekly`), `hours` 1–168 (`custom`), `window` null or `{"from": "HH:MM", "to": "HH:MM"}`, `catch_up` bool.
@@ -28,15 +34,16 @@ Times are ISO-8601 strings with offset; counts are integers. No field ever holds
 
 `JobView` = `Job` + `{"status": {...}}`:
 ```json
-{"state": "idle|waiting|running|proposals|paused|failed", "word": "대기|실행 중|제안 있음|멈춤|실패|꺼짐",
+{"state": "idle|waiting|running|proposals|paused|blocked|failed", "word": "대기|실행 중|제안 있음|멈춤|연결 불가|실패|꺼짐",
  "line": "매일 07:00 · 마지막 07:02 성공 · 다음 내일 07:00", "reason": null | "문장",
- "next_due": "…" | null, "last_run": null | {"id", "at", "result", "word"}, "proposals": 3, "running": null | {"run": "r…", "step": "plan|write|…", "done": 4, "total": 12}}
+ "next_due": "…" | null, "last_run": null | {"id", "at", "result", "word", "chat_id", "wiki_page"},
+ "catching": false, "chat_path": "보고서 / 아침" | null, "proposals": 3, "running": null | {"run": "r…", "step": "plan|write|…", "done": 4, "total": 12}}
 ```
 
 `Run` (record, §4.7): `{"id", "job", "started", "ended", "trigger": "schedule|catch_up|manual", "result":
-"ok|nothing|partial|failed|stopped|limit|interrupted", "word": "성공|바뀐 자료 없음|일부 완료|실패|중지됨|한도에 닿아 멈춤|중단됨",
+"ok|nothing|partial|failed|stopped|limit|interrupted|missed|blocked", "word": "성공|바뀐 자료 없음|일부 완료|실패|중지됨|한도에 닿아 멈춤|중단됨|건너뜀|연결 불가",
 "calls": 7, "tokens": {"in": 0, "out": 0} | null, "pages": {"created": [], "updated": [], "proposed": [], "skipped": [{"page", "reason"}]},
-"error": null | "문장", "undone": false, "can_undo": true}` (pages are wiki page paths inside the wiki, e.g. `백과/제품/모델 A`).
+"error": null | "문장", "undone": false, "can_undo": true, "chat_id"?: "c…"}` (pages are wiki page paths inside the wiki, e.g. `백과/제품/모델 A`).
 
 `Proposal` summary: `{"id": "p…", "job", "run", "page", "title", "op": "create|update", "why", "created", "stale": false}`;
 full: + `{"before": "<current text or ''>", "after": "<proposed full page text>", "base_sha": "…"}`.
@@ -45,8 +52,8 @@ full: + `{"before": "<current text or ''>", "after": "<proposed full page text>"
 
 | Method, path | Body | Answer |
 |---|---|---|
-| `GET /sched` | | `{"jobs": [JobView], "note": "askdb가 켜져 있을 때만 실행됩니다. 꺼져 있던 동안 놓친 작업은 켠 뒤 한 번 실행합니다.", "kinds": [{"id", "label", "ready": bool, "reason"}], "defaults": {"budget": {...}, "target_wiki": "백과", "target_chat": "예약 작업"}, "limits": {"instruction": 4000}}` |
-| `GET /sched/options` | | `{"sources": [{"name", "label"}], "wiki_folders": ["…"], "connections": [{"id", "name", "ready", "app": bool, "reason"}], "subs": []}` |
+| `GET /sched` | | `{"jobs": [JobView], "note": "askdb가 켜져 있을 때만 실행됩니다. 실행 시각은 askdb를 실행한 PC 기준입니다. 놓친 실행은 작업별 설정에 따라 한 번 보충하거나 건너뜁니다.", "kinds": [{"id", "label", "ready": bool, "reason"}], "defaults": {"budget": {...}, "target_wiki": "백과", "target_chat": "예약 작업"}, "limits": {"instruction": 4000}}` |
+| `GET /sched/options` | | `{"sources": [{"name", "label"}], "wiki_folders": ["…"], "chat_folders": [{"id", "title", "path"}], "default_connection": null \| {"name", "ready", "reason", …}, "connections": [{"id", "name", "ready", "app": bool, "reason"}], "subs": []}` |
 | `POST /sched` | `Job` without `id`, `created`, `text_version` | `{"job": JobView}` (400 with a sentence on any invalid field) |
 | `GET /sched/{jid}` | | `{"job": JobView, "runs": [Run] (newest first, ≤ 50), "proposals": [Proposal summary]}` |
 | `PATCH /sched/{jid}` | any subset of the editable fields | `{"job": JobView}`; `enabled: true` also clears 멈춤 |

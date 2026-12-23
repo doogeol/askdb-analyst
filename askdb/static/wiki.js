@@ -89,14 +89,13 @@ let namesSig = "", knownFor = null, known = new Set();
 const edits = new Map();  // path -> an edit (see newEdit): kept until saved, cancelled or left with a choice
 const parked = new Map(); // "project path" -> an edit whose project was left: it comes back with the page
 let lastMode = "block";   // the editing mode 읽기 ⇄ 편집 returns to (memory only)
-let docked = false, canSplit = false, infoOpen = false;
+let docked = false, infoOpen = false;
 const listing = createListing();  // the tree's listing: one asked for before a change of the tree never wins
 let leaving = "";         // a path (or folder) being renamed, moved or deleted: it is not read or saved meanwhile
 let said = null;          // what a screen reader is told when saving stops and when it goes on
 let zoomer = null, finder = null, findTimer = 0;
 let proposedNote = "";    // a new note whose proposed text is to be opened as soon as the page is read
 let wrap = true;          // 자동 줄 바꿈 (remembered with the zoom)
-const SPLIT_TIP = "창이 좁아 나란히 볼 수 없습니다";
 // Autosave (design wiki autosave): the file follows the typing; a draft is kept only where the save cannot land.
 const SAVE_AFTER = 2000, SAVE_MOST = 15000, DRAFT_AFTER = 5000, SYNC_RETRY = 3000;
 const OFFLINE_RETRY = [3000, 6000, 12000, 30000, 60000];
@@ -303,7 +302,7 @@ function openReplace() {
   if (view !== "edit" && view !== "split") {
     setView("edit");
     if (viewNow() !== "edit") return;   // a draft is asked about first
-    toast("바꾸기는 원문에서 합니다.");
+    toast("바꾸기를 위해 코드편집으로 전환했습니다.");
   }
   finder.open("replace", seed);
 }
@@ -383,16 +382,29 @@ function beforePrint() {
 function selectAll(e, edit) {
   const view = viewNow(), box = edit?.ed.box, inBox = !!box && document.activeElement === box;
   if (view === "edit" || view === "split") return;
+  const rich = edit?.ed.visual(), inRich = rich && rich === document.activeElement;
+  if (inRich) {
+    const selection = getSelection();
+    if (selection.isCollapsed || String(selection) !== rich.innerText) return;
+    edit.ed.capture();
+  }
   if (inBox && !(box.selectionStart === 0 && box.selectionEnd === box.value.length)) return;
   if (!inBox && e.target.closest?.("input:not([type=radio], [type=checkbox]), textarea, select")) return;   // their own text
   const whole = () => {
     const node = col.querySelector(view === "block" ? ".wk-stage > .md" : ".wk-scroll .wk-read-body");
-    if (node) getSelection().selectAllChildren(node);
+    if (!node) return;
+    // Touch normally reserves block gestures for editing. A hardware keyboard can still copy all.
+    if (view === "block" && matchMedia("(pointer:coarse)").matches && !node.hasAttribute("data-copy-all")) {
+      node.setAttribute("data-copy-all", "");
+      node.addEventListener("pointerdown", () => node.removeAttribute("data-copy-all"), { once: true });
+    }
+    getSelection().selectAllChildren(node);
   };
   e.preventDefault();
   e.stopPropagation();
   if (view !== "block" || !edit) { whole(); return; }
   if (inBox) box.blur();
+  if (inRich) rich.blur();
   edit.blocks.close();
   edit.blocks.paint();
   requestAnimationFrame(whole);
@@ -1038,7 +1050,10 @@ const KEYS_NOTEPAD = MOD_WORD === "Cmd"
 const KEYS_NOTES = [
   "Ctrl+N, Ctrl+T, Ctrl+W는 브라우저의 키라서 askdb가 쓸 수 없습니다. 새 노트는 Alt+Shift+N입니다.",
   "문서가 열려 있는 동안 Ctrl + +/−/0 과 Ctrl + 휠은 문서 글만 키웁니다. 화면 전체는 브라우저 메뉴의 확대/축소로 바꿉니다.",
-  "블록 보기에서 전체 선택은 복사용입니다.",
+  "편집에서는 본문을 직접 고칩니다. 전체 선택을 한 번 더 누르면 복사할 수 있도록 문서 전체를 선택합니다.",
+  "고칠 문단을 누르세요. 키보드로는 방향키로 문단을 고르고 Enter로 열거나 Esc로 닫습니다. 글을 선택하면 서식 메뉴가 열립니다.",
+  "빈 줄에 /를 입력하면 표와 목록 등을 넣을 수 있습니다. 방향키로 고르고 Enter로 넣거나 Esc로 닫으세요.",
+  "코드편집은 원문을 고칩니다. 나란히편집에서는 원문과 문서를 함께 보며 고칠 쪽을 누릅니다.",
 ];
 const KEYS_BLOCK = [["위 / 아래 블록, 처음 / 끝", "↑ ↓ Home End"], ["블록 고치기", "Enter / F2"], ["블록 닫기", "Esc"],
   ["아래에 블록 추가", `${MOD_WORD}+Enter`], ["블록 지우기", "Delete / Backspace"], ["고치는 중 이전 / 다음 블록", "↑ ↓ (글의 처음 / 끝에서)"],
@@ -1597,6 +1612,8 @@ function paintPage() {
     // the editor is moved into the new work area (a page drawn again after a save, too): the text box keeps the
     // keyboard, the caret and the scroll it had
     const box = edit.ed.box, typing = document.activeElement === box;
+    const visual = view === "block" && edit.ed.visual() === document.activeElement;
+    if (visual) edit.ed.capture();
     const kept = [box.selectionStart, box.selectionEnd, box.selectionDirection, box.scrollTop];
     const finding = finder.el.contains(document.activeElement) ? document.activeElement : null;
     fill(col, headBox, bar, finder.el, workOf(edit, view), footOf(edit, found));
@@ -1609,8 +1626,13 @@ function paintPage() {
       box.scrollTop = kept[3];
     }
     if (view === "split") edit.preview.now(unmarked(edit.ed.value()));
-    else if (view === "block") edit.blocks.paint();
-    else refreshOutline(edit);
+    else if (view === "block") {
+      edit.blocks.paint();
+      if (visual && edit.ed.visual()) {
+        box.setSelectionRange(kept[0], kept[1], kept[2]);
+        edit.ed.focus();
+      }
+    } else refreshOutline(edit);
     layout();
     paintInfo();
     applyHeading();
@@ -1634,7 +1656,7 @@ function paintPage() {
       h("div", { class: "wk-read-body" },   // the page's text: what the zoom scales
         found.kind === "note" && isBlank(shown, found.title)
           ? h("div", { class: "wk-blank" }, h("p", { class: "help" }, "아직 쓴 내용이 없습니다."),
-            editable && btn("편집", () => setView(lastMode), { glyph: "edit", attrs: { "data-key": "wk-edit-empty" } }))
+            editable && btn(noBlocks() ? "코드편집" : "편집", () => setView(noBlocks() ? "edit" : "block"), { glyph: "edit", attrs: { "data-key": "wk-edit-empty" } }))
           : pageText(shown, found.title, found.sources || [], true),
         proposed !== null && page.proposed && h("section", { class: "wk-proposed", "aria-label": "새 초안" },
           h("h3", null, "새 초안"), pageText(proposed, found.title, found.sources || [], true)))),
@@ -1781,6 +1803,8 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
       run: (text) => formats.redraw(app, edit.project, text),
     },
     onChange: (info) => {
+      // An IME candidate belongs to the native editor. Only a commit changes the document or its save timers.
+      if (info.composing) { paintEdit(edit); return; }
       if (info.reset) Object.assign(edit, { ai: false, asked: false });   // another text: the proposal is not in it
       changed(edit, info.value);
       edit.blocks.changed(info);
@@ -1805,6 +1829,9 @@ function newEdit(found, view, { text = null, sha = found.sha, hold: held = null,
   edit.images.attach(edit.blocks.el);
   edit.images.attach(edit.preview.el);
   createComfort({ ed: edit.ed, blocks: edit.blocks });
+  // Cancelling restores the original text without a history entry or a change notification.
+  edit.ed.box.addEventListener("compositionend", () => { if (!edit.dead) paintEdit(edit); });
+  edit.ed.box.placeholder = "본문을 입력하세요";
   edit.ed.box.addEventListener("scroll", () => { if (edit.view === "split") edit.preview.follow(edit.ed.box); });
   edit.ed.box.setSelectionRange(0, 0);
   edit.ed.setWrap(wrap);
@@ -1842,22 +1869,34 @@ function setView(value) {
   const found = page?.data;
   if (!found) return;
   const edit = edits.get(page.path);
+  // Keep the composing syllable and the selection while moving between the views.
+  if (edit?.ed.core.composing()) {
+    edit.ed.core.later(() => { if (current(edit) && !edit.dead) setView(value); });
+    return;
+  }
+  edit?.ed.capture();
   edit?.images.close();
   if (edit) edit.pair = false;
   if (value === "read") {
     if (edit) { edit.blocks.close(); edit.view = "read"; flush(edit, { leaving: false }); }
     paintPage();
-    col.querySelector("[data-key=wk-edit]")?.focus({ preventScroll: true });
+    col.querySelector(".wk-modes input:checked")?.focus({ preventScroll: true });
     return;
   }
   if (!canEdit(found)) return;
-  let next = value === "split" && !canSplit ? "edit" : value;
-  if (!edit && found.draft) { askDraft(found, next); return; }
+  let next = value;
+  if (!edit && found.draft) {
+    // The radio changed before the dialog opened. Until the draft is resolved the note is still in read mode.
+    const read = col.querySelector(".wk-modes input[value=read]");
+    if (read) read.checked = true;
+    askDraft(found, next);
+    return;
+  }
   lastMode = next;
   // A text the parser gives up on has no blocks to pick: the source is opened.
   if (next === "block" && tooBigToDraw(edit ? edit.ed.value() : withoutFront(found.text))) {
     next = "edit";
-    if (!noBlocks()) toast("문서가 커서 마크다운으로 엽니다.");
+    if (!noBlocks()) toast("문서가 커서 코드편집으로 엽니다.");
   }
   const was = edit?.view;
   const now = edit || newEdit(found, next);
@@ -1873,7 +1912,7 @@ const tooBigToDraw = (text, path = page?.path) => noBlocks(path) || text.length 
 
 // The keyboard into the editor of the view in use.
 function focusEditor(edit, was = null) {
-  if (edit.view === "block") edit.blocks.focus();
+  if (edit.view === "block") edit.blocks.focus(was === "edit" || was === "split");
   else if (was === "block") edit.ed.show();
   else edit.ed.focus();
 }
@@ -1898,7 +1937,7 @@ async function askDraft(found, next) {
     });
   }).finally(() => { askingDraft = false; });
   if (page !== wanted || !wanted.data?.draft) return;
-  if (choice === "resume") await resume(null);
+  if (choice === "resume") await resume(null, next);
   else if (choice === "drop") {
     if (await throwDraft(null)) setView(next);
   }
@@ -1906,52 +1945,24 @@ async function askDraft(found, next) {
 
 const toggleMode = () => setView(edits.get(page.path)?.view && edits.get(page.path).view !== "read" ? "read" : lastMode);
 
-// What 읽기 · 편집 · 나란히 looks like. 나란히 is not offered on a phone; on a narrow desktop pane it is off, and says why:
-// the radio stays reachable (aria-disabled, not disabled), a help line shows while it is focused, hovered or tapped,
-// and the same words are its description for a screen reader.
-let helpTimer = 0;
-const splitHelp = () => col.querySelector("#wk-split-help");
-function showSplitHelp(on, for_ = 0) {
-  const help = splitHelp();
-  clearTimeout(helpTimer);
-  if (!help) return;
-  help.hidden = !on;
-  if (on && for_) helpTimer = setTimeout(() => { help.hidden = true; }, for_);
-}
-
+// A narrow pane stacks the two editors. Resizing must not change the selected mode or move the caret.
 function modeSeg(view) {
-  const source = noBlocks();   // MDX: 읽기 · 원문 · 나란히 (no block view)
-  const items = (source ? [["read", "읽기"], ["edit", "원문"], ["split", "나란히"]] : [["read", "읽기"], ["block", "편집"], ["edit", "마크다운"], ["split", "나란히"]])
-    .filter(([value]) => value !== "split" || app.state.mode !== "app");
-  const off = !canSplit;
-  const seg = h("fieldset", { class: "wk-modes" }, h("legend", { class: "sr" }, "보기 방식"),
+  const source = noBlocks();
+  const items = source ? [["read", "읽기"], ["edit", "코드편집"], ["split", "나란히편집"]]
+    : [["read", "읽기"], ["block", "편집"], ["edit", "코드편집"], ["split", "나란히편집"]];
+  const tips = {
+    read: "문서를 읽고 링크를 엽니다.",
+    block: "제목과 본문에 서식이 적용된 모습 그대로 편집합니다.",
+    edit: source ? "MDX 노트는 원문으로 편집합니다." : "마크다운 원문을 편집합니다.",
+    split: source ? "MDX 원문과 미리보기를 함께 봅니다." : "원문과 문서를 함께 보며 고칠 쪽을 누릅니다.",
+  };
+  return h("fieldset", { class: "wk-modes" }, h("legend", { class: "sr" }, "보기 방식"),
     h("div", { class: "seg" }, items.map(([value, word]) => {
-      const split = value === "split";
       const input = h("input", { type: "radio", name: "wk-mode", value, checked: view === value,
-        "aria-disabled": split && off ? "true" : null, "aria-describedby": split && off ? "wk-split-help" : null,
-        "data-key": value === "block" || (source && value === "edit") ? "wk-edit" : `wk-mode-${value}`,
-        onchange: (e) => {
-          if (split && !canSplit) {   // refused: the radio of the mode in use is checked again, and the reason shown
-            e.currentTarget.checked = false;
-            e.currentTarget.closest(".seg").querySelector(`input[value=${view}]`).checked = true;
-            showSplitHelp(true, 6000);
-            return;
-          }
-          setView(value);
-        } });
-      if (split) {
-        input.addEventListener("focus", () => { if (!canSplit) showSplitHelp(true); });
-        input.addEventListener("blur", () => showSplitHelp(false));
-      }
-      const tip = split && off ? SPLIT_TIP : source && value === "edit" ? "MDX 노트는 원문으로 편집합니다" : null;
-      const label = h("label", { title: tip, "data-tip": tip }, input, h("span", null, word));
-      if (split) {
-        label.addEventListener("pointerenter", () => { if (!canSplit) showSplitHelp(true); });
-        label.addEventListener("pointerleave", () => { if (document.activeElement !== input) showSplitHelp(false); });
-      }
-      return label;
+        "aria-description": tips[value], "data-key": value === "block" || (source && value === "edit") ? "wk-edit" : `wk-mode-${value}`,
+        onchange: () => setView(value) });
+      return h("label", { "data-tip": app.state.mode === "app" ? null : tips[value] }, input, h("span", null, word));
     })));
-  return [seg, h("p", { class: "wk-modehelp", id: "wk-split-help", hidden: true }, SPLIT_TIP)];
 }
 
 function barOf(found, edit, view, editable) {
@@ -1997,10 +2008,10 @@ function barOf(found, edit, view, editable) {
   more.setAttribute("aria-haspopup", "menu");
   const assist = (compact || app.state.mode !== "app") && editable && app.state.status?.ai ? assistButton() : null;
   if (compact) {
-    // One row `‹ 목록 · save state`, then the mode and 정보 · ⋯.
+    // Keep the title readable when the modes and actions take separate rows.
     const back = btn("목록", toList, { kind: "quiet small only-app", glyph: "left", attrs: { "data-key": "wk-back" } });
-    return [h("div", { class: "wk-bar wk-top" }, back, h("span", { class: "wk-current" }, found.title), state, assist),
-      h("div", { class: "wk-bar" }, modes, h("span", { class: "grow" }), notechat.opener(), infoButton(toggleInfo), more)];
+    return [h("div", { class: "wk-bar wk-top" }, back, h("span", { class: "wk-current" }, found.title), assist),
+      h("div", { class: "wk-bar" }, modes, state, h("span", { class: "grow" }), notechat.opener(), infoButton(toggleInfo), more)];
   }
   const parts = [modes, formats.button(app, () => ({ path: page.path }), "wk-writing-open")];
   parts.push(state, h("span", { class: "grow" }), shareChip(app, page.path, () => sharePage("link")));
@@ -2318,19 +2329,11 @@ function scheduleTools(edit) {
   };
 }
 
-// The leading h1 that repeats the title is not drawn, as in 읽기; its lines stay (blank) so that line numbers hold.
-// Only the head of the text is looked at: a long one is not split into lines for it.
-function blankTitle(value, title) {
-  const head = /^(?:[^\S\n]*\n)*[^\n]*/.exec(value)[0];
-  const lines = head.split("\n"), kept = dropTitle([...lines], title);
-  return kept.length < lines.length ? "\n".repeat(lines.length - kept.length) + value.slice(head.length + 1) : value;
-}
-
 // The preview's drawing (and the block view's), which also gives the outline of the text it drew. `growing`: the
 // preview draws a long text in parts, keeping the parts it already drew that did not change.
 function renderEditing(edit, value, growing = false) {
   const outline = [];
-  value = blankTitle(value, (page?.path === edit.path && page.data?.title) || edit.title);
+  // A leading heading may repeat the note title. Keep it editable here and omit it only in the reader.
   const node = renderText(value, new Map(), { rel: edit.path, live: true, outline, grow: growing,
     reuse: growing ? edit.preview?.el.querySelector(".wk-grow") : null,
     onTask: (line) => (edit.view === "block" ? edit.blocks.task(line) : edit.ed.toggleTask(line)),
@@ -2423,10 +2426,6 @@ function layout() {
   notechat.pageChanged();   // the sidebar follows the page (it may also change how much room the note has)
   const width = main.clientWidth - notechat.taken();
   if (!width) return;
-  const desktop = app.state.mode === "desktop";
-  const edit = page ? edits.get(page.path) : null;
-  const split = edit?.view === "split" || paired(edit);
-  canSplit = desktop && width >= 880;
   docked = false;   // 정보 lives in the note sidebar (notechat.js)
   if (docked || !page?.data) infoOpen = false;
   main.setAttribute("data-info", !page?.data ? "closed" : docked ? "docked" : infoOpen ? "open" : "closed");
@@ -2435,23 +2434,6 @@ function layout() {
     opener.hidden = docked;
     opener.setAttribute("aria-expanded", String(notechat.shown("info")));
   }
-  const radio = col.querySelector("input[name=wk-mode][value=split]");
-  if (radio) {
-    const label = radio.closest("label");
-    if (canSplit) {
-      radio.removeAttribute("aria-disabled");
-      radio.removeAttribute("aria-describedby");
-      label.removeAttribute("title");
-      label.removeAttribute("data-tip");
-      showSplitHelp(false);
-    } else {
-      radio.setAttribute("aria-disabled", "true");
-      radio.setAttribute("aria-describedby", "wk-split-help");
-      label.setAttribute("title", SPLIT_TIP);
-      label.setAttribute("data-tip", SPLIT_TIP);
-    }
-  }
-  if (split && !canSplit) { edit.pair = false; edit.view = "edit"; paintPage(); }
 }
 
 function toggleInfo() {
@@ -2466,8 +2448,13 @@ function closeInfo(focus) {
 
 // --- autosave (design wiki autosave §1-§4) ---------------------------------------------------------------
 //
-// The timer's save is the `save` action with `auto`. It reads `blocks.settled()` and touches neither the text box nor
-// an open block, so it may run during a composition. Only `saveNow` settles the box first.
+// A timer already due when a composition begins must survive both commit and cancellation.
+// Run its usual checks again on the final text, without closing an open block or moving the caret.
+function waitForInput(edit, run) {
+  if (!edit.ed.core.composing()) return false;
+  edit.ed.core.later(() => { if (!edit.dead) run(edit); });
+  return true;
+}
 
 function hold(edit, kind, { why = "", short = "", text = null } = {}) {
   const before = edit.hold;
@@ -2491,6 +2478,7 @@ function arm(edit, wait = Math.max(0, Math.min(SAVE_AFTER, edit.since + SAVE_MOS
 
 // What is to be done about the text as it is now.
 function plan(edit) {
+  if (waitForInput(edit, plan)) return;   // e.g. a previous save just finished
   clearTimeout(edit.timers.draft);
   if (!unsaved(edit)) {
     clearTimeout(edit.timers.save);
@@ -2518,6 +2506,7 @@ const movingAway = (edit) => edit.moving || (!!leaving && (edit.path === leaving
 
 function autosave(edit) {
   if (edit.dead || edit.sending !== null || ["conflict", "ai", "sync", "offline"].includes(edit.hold)) return;
+  if (waitForInput(edit, autosave)) return;
   if (edit.ed.uploading() || movingAway(edit)) { arm(edit, 1000); return; }   // the text holds a placeholder
   if (unsaved(edit)) doSave(edit, { auto: true });
 }
@@ -2526,6 +2515,7 @@ function autosave(edit) {
 function retry(edit) {
   clearTimeout(edit.timers.retry);
   if (edit.dead || edit.sending !== null || (edit.hold !== "sync" && edit.hold !== "offline")) return;
+  if (waitForInput(edit, retry)) return;
   if (edit.ed.uploading() || movingAway(edit)) { edit.timers.retry = setTimeout(() => retry(edit), 1000); return; }
   if (!unsaved(edit)) { release(edit); repaint(edit); return; }
   doSave(edit, { auto: true });
@@ -3247,6 +3237,7 @@ function heldCallout(edit, stuck) {
 // --- the draft on the server (design 6.4) ---------------------------------------------------------------
 
 async function putDraft(edit, leaving_ = false) {
+  if (!leaving_ && waitForInput(edit, putDraft)) return;
   if (edit.dead || edit.deleting || !unsaved(edit)) return;
   const text = edit.blocks.settled();
   // the server holds this very text already: a long note is not sent again for nothing
@@ -3283,7 +3274,7 @@ function draftNotice(found) {
       btn("버리기", (e) => throwDraft(e.currentTarget), { kind: "small", attrs: { "data-key": "wk-drop-draft" } }))]);
 }
 
-async function resume(button) {
+async function resume(button, view = lastMode) {
   const wanted = page, found = page.data;
   try {
     const read = () => app.api(`${app.base()}/wiki/drafts/${wanted.path.split("/").map(encodeURIComponent).join("/")}`);
@@ -3291,8 +3282,9 @@ async function resume(button) {
     if (page !== wanted) return;
     // Written on the text it names: a page changed since is a conflict at once, never a silent overwrite.
     const since = !!kept.base && kept.base !== found.sha;
-    const edit = newEdit(found, lastMode, { text: String(kept.text ?? ""), sha: kept.base || found.sha,
+    const edit = newEdit(found, view, { text: String(kept.text ?? ""), sha: kept.base || found.sha,
       hold: since ? "conflict" : kept.hold === "ai" ? "ai" : null, ai: kept.hold === "ai" });
+    lastMode = view;
     edit.hasDraft = true;
     edit.draftAt = whenOf(kept.at);
     if (!unsaved(edit)) { release(edit); edit.sha = found.sha; dropDraft(edit); }
@@ -3431,11 +3423,13 @@ function onKeys(e) {
     return;
   }
   // the date goes into the page, never into the find bar, the tree's search or a dialog's field
-  const typingElsewhere = e.target !== edit?.ed.box && !!e.target.closest?.("input, textarea, select");
+  const inEditor = e.target === edit?.ed.box || e.target === edit?.ed.visual();
+  const typingElsewhere = !inEditor && (!!e.target.isContentEditable || !!e.target.closest?.("input, textarea, select"));
   if (edit && edit.view !== "read" && !typingElsewhere) {
     // F5 only where the text is typed: anywhere else it reloads as ever
-    if ((e.code === "F5" && !any && plain && e.target === edit.ed.box) || (e.code === "KeyD" && e.altKey && e.shiftKey && !any)) {
+    if ((e.code === "F5" && !any && plain && inEditor) || (e.code === "KeyD" && e.altKey && e.shiftKey && !any)) {
       take();
+      edit.ed.capture();
       insertDate(edit);
       return;
     }

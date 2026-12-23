@@ -148,7 +148,7 @@ def test_an_mdx_note_is_edited_as_source_only():
     wiki = read("wiki.js")
     assert "const noBlocks = (path = page?.path) => typeOf(path) === \"mdx\"" in wiki
     assert "tooBigToDraw = (text, path = page?.path) => noBlocks(path) ||" in wiki
-    assert 'const items = (source ? [["read", "읽기"], ["edit", "원문"], ["split", "나란히"]]' in wiki
+    assert 'const items = source ? [["read", "읽기"], ["edit", "코드편집"], ["split", "나란히편집"]]' in wiki
     assert "MDX 노트는 원문으로 편집합니다" in wiki
     assert "mdx: typeOf(path) === \"mdx\"" in wiki
     assert "if (!noBlocks()) toast(" in wiki                                    # the size toast is not said for it
