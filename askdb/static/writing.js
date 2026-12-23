@@ -320,6 +320,12 @@ export async function open(app, { chat, path, manage = false }, node) {
     sections.value = Array.isArray(draft.sections) ? draft.sections.join("\n") : draft.sections;
     numbered.checked = draft.numbered;
     outline(app, project, data, preview, item);
+    // When the pinned selector changes a long example, show the new form from the top.
+    // In the stacked layout the search and selector stay at the user's scroll position.
+    if (preview.isConnected && matchMedia("(min-width:661px)").matches) {
+      const panel = preview.closest(".dlg-body");
+      if (panel) panel.scrollTop = 0;
+    }
     if (id === "custom") editor.open = true;
   };
   const finder = chooser(data, choose, show, (isEmpty) => {
@@ -365,9 +371,11 @@ export async function open(app, { chat, path, manage = false }, node) {
   };
   const dialog = openDialog({ title: manage ? "양식 관리" : "문서 양식", wide: true, cls: "writing-dialog",
     body: h("div", { class: "writing-config" },
-      h("div", { class: "writing-fields" }, finder.box, field("양식", choose), field("적용 위치", scope),
-        h("div", { class: "writing-tone" }, tones.map((k) => field(labels[k], controls[k])))),
-      none, preview, editor),
+      h("div", { class: "writing-panels" },
+        h("div", { class: "writing-fields" }, finder.box, field("양식", choose), field("적용 위치", scope),
+          h("div", { class: "writing-tone" }, tones.map((k) => field(labels[k], controls[k])))),
+        none, preview),
+      editor),
     footer: [btn("기본값 복원", () => set(null).catch((error) => dialog.setError(error))), btn("취소", () => dialog.close()), ok],
     onSubmit: () => !choose.disabled && busy(ok, async () => { try { await set(model()); } catch (error) { dialog.setError(error); } }) });
 }

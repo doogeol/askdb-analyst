@@ -80,12 +80,16 @@ def overdue_long(when: dict, due: dt.datetime, moment: dt.datetime) -> bool:
     return when["every"] != "off" and moment - due > dt.timedelta(seconds=90)
 
 
-def at_start(when: dict, due: dt.datetime | None, started: dt.datetime, number: int) -> tuple[dt.datetime | None, bool]:
+def at_start(when: dict, due: dt.datetime | None, started: dt.datetime, number: int,
+             *, interrupted: bool = False) -> tuple[dt.datetime | None, bool]:
     """What the next time of a job becomes when the program starts: (next_due, catching up).
     `number`: how many catch-ups come before this one (they are spaced apart)."""
     if due is None or when["every"] == "off" or due >= started:
         return due, False
-    if not when["catch_up"]:
+    # A launch during the normal polling tolerance is still on time.
+    if not interrupted and not overdue_long(when, due, started):
+        return due, False
+    if not interrupted and not when["catch_up"]:
         return next_due(when, started), False
     moment = started + CATCH_UP_AFTER + CATCH_UP_APART * number
     return autosync.opens(when["window"], moment) if when["window"] else moment, True

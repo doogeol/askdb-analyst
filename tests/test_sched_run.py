@@ -246,3 +246,105 @@ def test_manual_trial_does_not_postpone_a_scheduled_run(project, engine, fake, m
     sched.update_state(project, job["id"], next_due="2026-12-16T07:30:00")
     run(engine, job)
     assert sched.state_of(project, job["id"])["next_due"] == "2026-12-16T07:30:00"
+
+
+def test_manual_trial_crossing_seven_preserves_the_automatic_run(project, engine, fake, monkeypatch):
+    now = [dt.datetime(2026, 12, 16, 6, 59)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00"}))
+    sched.update_state(project, job["id"], next_due="2026-12-16T07:00:00")
+
+    async def crossing(run):
+        now[0] = now[0].replace(hour=7, minute=0, second=15)
+        return "ok", None
+
+    monkeypatch.setattr(engine, "go", crossing)
+    run(engine, job)
+    assert sched.state_of(project, job["id"])["next_due"] == "2026-12-16T07:00:00"
+
+    async def tick():
+        engine.pass_once()
+        engine.pass_once()
+        await engine.entries["shop", job["id"]].task
+        engine.pass_once()
+        assert not engine.entries
+
+    asyncio.run(tick())
+    assert [r["trigger"] for r in sched.runs(project, job["id"])] == ["schedule", "manual"]
+    assert sched.state_of(project, job["id"])["next_due"] == "2026-12-17T07:00:00"
+
+
+def test_recover_a_missing_slot_once_without_replaying_a_finished_slot(project, engine, fake, monkeypatch):
+    now = [dt.datetime(2026, 12, 16, 6, 55)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00"}))
+    now[0] = dt.datetime(2026, 12, 16, 7, 15)
+    engine.recover()
+    state = sched.state_of(project, job["id"])
+    assert state["catching"] and state["next_due"] == "2026-12-16T07:17:00"
+    now[0] += dt.timedelta(minutes=3)
+    run(engine, job, "catch_up")
+    sched.save_states(project, {})
+    engine.recover()
+    state = sched.state_of(project, job["id"])
+    assert not state["catching"] and state["next_due"] == "2026-12-17T07:00:00"
+
+
+def test_a_bad_job_and_a_temporary_workspace_error_do_not_stop_the_clock(project, engine, monkeypatch):
+    monkeypatch.setattr(sched_when, "now", lambda: dt.datetime(2026, 12, 16, 7, 0, 8))
+    good = sched.add(project, definition(when={"every": "24h", "at": "07:00"}))
+    sched.save_jobs(project, [{"id": "j1234567890", "enabled": True}, good])
+    sched.update_state(project, good["id"], next_due="2026-12-16T07:00:00")
+    started = []
+    monkeypatch.setattr(engine, "start", lambda name, jid, trigger: started.append((jid, trigger)))
+    names = engine.ctx.project_names
+
+    def missing():
+        raise OSError("temporary workspace error")
+
+    monkeypatch.setattr(engine.ctx, "project_names", missing)
+    engine.pass_once()
+    assert not started
+    monkeypatch.setattr(engine.ctx, "project_names", names)
+    engine.pass_once()
+    assert started == [(good["id"], "schedule")]
+
+
+@pytest.mark.parametrize("available_at_start", [True, False])
+def test_recovery_keeps_a_saved_result_if_the_slot_update_was_interrupted(project, engine, fake, monkeypatch,
+                                                                         available_at_start):
+    now = [dt.datetime(2026, 12, 16, 7, 0, 12)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00"}))
+    record = run(engine, job, "schedule")
+    assert record["result"] == "ok"
+    # Simulate exit after save_run but before writing the updated state.
+    sched.update_state(project, job["id"], next_due="2026-12-16T07:00:00",
+                       running={key: record[key] for key in ("id", "started", "trigger")})
+    now[0] += dt.timedelta(minutes=5)
+    with monkeypatch.context() as opening:
+        if not available_at_start:
+            opening.setattr(engine.ctx, "project_names", lambda: [])
+        engine.recover()
+    starts = []
+    monkeypatch.setattr(engine, "start", lambda *args: starts.append(args))
+    engine.pass_once()
+    assert not starts
+    assert sched.runs(project, job["id"]) == [record]
+    state = sched.state_of(project, job["id"])
+    assert state["running"] is None and state["next_due"] == "2026-12-17T07:00:00"
+    assert not state["catching"]
+
+
+def test_restarting_again_after_a_catch_up_is_due_does_not_delay_it(project, engine, monkeypatch):
+    now = [dt.datetime(2026, 12, 16, 7, 15)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    job = sched.add(project, definition(when={"every": "24h", "at": "07:00"}))
+    sched.update_state(project, job["id"], next_due="2026-12-16T07:00:00")
+    engine.recover()
+    now[0] += dt.timedelta(minutes=5)
+    engine.recover()
+    started = []
+    monkeypatch.setattr(engine, "start", lambda name, jid, trigger: started.append((jid, trigger)))
+    engine.pass_once()
+    assert started == [(job["id"], "catch_up")]

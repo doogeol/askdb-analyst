@@ -17,7 +17,8 @@ import time
 import traceback
 import uuid
 
-from . import apps, autosync, backends, chats, connections, document_language, share, sched, sched_model, sched_when, sched_wiki, subwork
+from . import (apps, autosync, backends, chats, connections, document_language, sched, sched_answer, sched_model,
+               sched_when, sched_wiki, share, subwork)
 from .config import Project
 from .ingest import redact
 
@@ -27,7 +28,7 @@ WAIT_POLL = 1.0
 PAUSE_AFTER = 3  # failed runs in a row
 MIN_FREE = 500_000_000  # bytes: a job stops before writing on a disk as full as this
 ERROR_MOST = 300
-WORDS = {"ok": "성공", "nothing": "바뀐 자료 없음", "partial": "일부 완료", "failed": "실패", "stopped": "중지됨",
+WORDS = {"ok": "성공", "nothing": "읽을 자료 없음", "partial": "일부 완료", "failed": "실패", "stopped": "중지됨",
          "limit": "한도에 닿아 멈춤", "interrupted": "중단됨", "blocked": "연결 불가", "missed": "건너뜀"}
 CEILING = "한 번에 쓸 수 있는 한도에 닿아 멈췄습니다. 남은 일은 다음 실행에서 합니다."
 NOTE = "askdb가 켜져 있을 때만 실행됩니다. 실행 시각은 askdb를 실행한 PC 기준입니다. 놓친 실행은 작업별 설정에 따라 한 번 보충하거나 건너뜁니다."
@@ -78,12 +79,15 @@ class Run:
     def __init__(self, engine, entry: Entry, project, hub, job: dict, choice):
         self.engine, self.ctx, self.entry, self.project, self.hub, self.job = engine, engine.ctx, entry, project, hub, job
         self.choice, self.rid = choice, entry.rid
+        self.chat_id: str | None = None
         self.calls, self.chars = 0, 0
         self.reserved = 0  # calls held for parallel steps that started and have not called yet (`reserve`)
         self.pages = {"created": [], "updated": [], "proposed": [], "skipped": []}
         self.failures: list[str] = []
         self.limit_hit: str | None = None
         self.wrote, self.changed = False, False
+        self.reused = False
+        self.empty_reason: str | None = None
         self.docs, self.waiting = {}, {}
         self.crew_view: dict | None = None  # the sub-workers of the last parallel steps, as they ended
         self.settings = subwork.load_settings()  # 설정 › 에이전트: 병렬 일꾼 수, 깊이 (read once per run)
@@ -264,6 +268,10 @@ class Engine:
 
     async def go(self, run: Run) -> tuple[str, str | None]:
         kind = sched.KINDS[run.job["kind"]]
+        # Older versions defaulted to encyclopedia, whose document index excludes mail.
+        # Keep its input and review permissions, even when the answer uses the mail reader.
+        if sched_answer.mail_summary(run.job):
+            kind = sched.KINDS["ask"]
         items = await kind.plan(run)
         if kind.parallel and len(items) > 1:
             await self.together(run, kind, items)
@@ -280,7 +288,9 @@ class Engine:
             return "failed", first
         if run.failures:
             return "partial", first
-        return ("ok" if items or run.changed else "nothing"), None
+        if not items and not run.changed:
+            return "nothing", run.empty_reason
+        return "ok", None
 
     async def together(self, run: Run, kind, items: list) -> None:
         """The steps of a parallel kind by sub-workers: `병렬 일꾼 수` at a time, every model call through the run
@@ -337,23 +347,12 @@ class Engine:
                   "ended": sched_when.stamp(sched_when.now()), "trigger": entry.trigger, "result": result,
                   "word": WORDS[result], "calls": run.calls if run else 0, "tokens": None, "pages": pages,
                   "error": error, "undone": False, "delay": entry.delayed,
+                  "reused": bool(run and run.reused),
                   "can_undo": any(sched.journal_read(project, entry.rid))}
+        if run and run.chat_id:
+            record["chat_id"] = run.chat_id
         sched.save_run(project, record)
-        fails, paused = state["fails"], state["paused"]
-        if result == "failed":
-            fails += 1
-            if fails >= PAUSE_AFTER:
-                paused = f"{PAUSE_AFTER}번 연속 실패해 멈췄습니다. {error or ''}".strip()
-        elif result in ("ok", "nothing", "partial"):
-            fails, paused = 0, None
-        # A test run or an edit during execution must not move a future scheduled slot.
-        now = sched_when.now()
-        due = sched_when.parse(state["next_due"])
-        if due is None or due <= now:
-            due = sched_when.next_due(job["when"], now)
-        sched.update_state(project, entry.jid, running=None, fails=fails, paused=paused, catching=False, blocked=None,
-                           next_due=due and sched_when.stamp(due),
-                           last_run={"id": entry.rid, "at": record["ended"], "result": result})
+        self._finish_state(project, job, state, record)
         if wrote:
             with contextlib.suppress(Exception):
                 async with hub.edit:
@@ -361,43 +360,92 @@ class Engine:
                 if catch_up := getattr(self.ctx, "catch_up_wiki", None):
                     await catch_up(project, hub)
 
+    @staticmethod
+    def _finish_state(project, job: dict, state: dict, record: dict) -> dict:
+        result, error = record["result"], record["error"]
+        fails, paused = state["fails"], state["paused"]
+        if result == "failed":
+            fails += 1
+            if fails >= PAUSE_AFTER:
+                paused = f"{PAUSE_AFTER}번 연속 실패해 멈췄습니다. {error or ''}".strip()
+        elif result in ("ok", "nothing", "partial"):
+            fails, paused = 0, None
+        # A manual run can span the scheduled time. Leave that slot for the clock to decide.
+        manual = record["trigger"] == "manual"
+        ended = sched_when.parse(record["ended"]) or sched_when.now()
+        due = sched_when.parse(state["next_due"])
+        if not manual and (due is None or due <= ended):
+            due = sched_when.next_due(job["when"], ended)
+        return sched.update_state(project, job["id"], running=None, fails=fails, paused=paused, blocked=None,
+                                  next_due=due and sched_when.stamp(due), catching=manual and state["catching"],
+                                  last_run={"id": record["id"], "at": record["ended"], "result": result})
+
     # --- the clock --------------------------------------------------------------------------------------
 
     def projects(self):
-        for name in self.ctx.project_names():
-            if not (sched.folder(Project(self.ctx.workspace / name)) / "jobs.json").is_file():
-                continue  # a project with no job is not opened (opening one records its version, backup.on_open)
+        try:
+            names = self.ctx.project_names()
+        except OSError:
+            # A temporarily unavailable workspace must not end the scheduler task.
+            traceback.print_exc()
+            return
+        for name in names:
             try:
+                if not (sched.folder(Project(self.ctx.workspace / name)) / "jobs.json").is_file():
+                    continue  # opening a project records its version (backup.on_open)
                 yield self.ctx.open_named(name)
             except (Exception, SystemExit):
                 traceback.print_exc()
+
+    @staticmethod
+    def missing_due(project, job, moment):
+        """A job definition can survive without its clock state. Rebuild from the last consumed slot."""
+        if job["when"]["every"] == "off":
+            return None
+        anchor = sched_when.parse(job.get("created")) or moment
+        for record in sched.runs(project, job["id"]):
+            if record.get("trigger") in ("schedule", "catch_up"):
+                ended = sched_when.parse(record.get("ended"))
+                if ended and ended > anchor:
+                    anchor = ended
+        return sched_when.next_due(job["when"], anchor)
+
+    def _restore_state(self, project, job: dict) -> tuple[dict, bool]:
+        """No task is live. A saved result is final even if the app exited before its clock update."""
+        state = sched.state_of(project, job["id"])
+        running = state["running"]
+        if not running:
+            return state, False
+        for record in sched.runs(project, job["id"]):
+            if record["id"] == running["id"] and record.get("result") != "interrupted":
+                return self._finish_state(project, job, state, record), False
+        self.interrupted(project, job, running)
+        return sched.state_of(project, job["id"]), True
 
     def recover(self) -> None:
         """At start: runs cut off by the program ending are taken back, recorded as 중단됨 and due again;
         then what was missed while askdb was off is spaced out (`sched_when.at_start`)."""
         started, catching = sched_when.now(), 0
         for name, project, _ in self.projects():
-            try:
-                for job in sched.jobs(project):
-                    state = sched.state_of(project, job["id"])
-                    cut = state["running"]
-                    if cut:
-                        self.interrupted(project, job, cut)
-                        state = sched.state_of(project, job["id"])
+            for job in sched.jobs(project):
+                try:
+                    state, cut = self._restore_state(project, job)
                     if not job["enabled"] or state["paused"] or job["when"]["every"] == "off":
                         continue
-                    when = {**job["when"], "catch_up": True} if cut else job["when"]  # a cut run is due again
                     previous = sched_when.parse(state["next_due"])
-                    due, late = sched_when.at_start(when, previous, started, catching)
-                    if previous and previous < started and not late:
+                    if previous and state["catching"] and not cut:
+                        continue  # repeated restarts must not push the same catch-up back indefinitely
+                    previous = previous or self.missing_due(project, job, started)
+                    due, late = sched_when.at_start(job["when"], previous, started, catching, interrupted=cut)
+                    if previous and due != previous and not late:
                         self.record_attempt(project, job, "schedule", "missed",
                                             f"{previous:%Y-%m-%d %H:%M}에 askdb가 꺼져 있었고 놓친 실행 보충이 꺼져 있습니다.")
                         continue
                     catching += late
                     sched.update_state(project, job["id"], next_due=due and sched_when.stamp(due),
-                                       catching=late or state["catching"])
-            except (Exception, SystemExit):
-                traceback.print_exc()
+                                       catching=late)
+                except (Exception, SystemExit):
+                    traceback.print_exc()
 
     def interrupted(self, project, job: dict, running: dict) -> None:
         rid, jid = running["id"], job["id"]
@@ -415,27 +463,30 @@ class Engine:
         """Start a task for every job that is due."""
         moment = sched_when.now()
         for name, project, _ in self.projects():
-            try:
-                for job in sched.jobs(project):
+            for job in sched.jobs(project):
+                try:
                     if (name, job["id"]) in self.entries or not job["enabled"]:
                         continue
-                    state = sched.state_of(project, job["id"])
+                    # A project on an offline disk might not have been visible on startup.
+                    state, cut = self._restore_state(project, job)
                     if state["paused"]:
                         continue
-                    due = sched_when.parse(state["next_due"])
-                    what, after = sched_when.decide(job["when"], due, moment, state["catching"])
+                    saved = sched_when.parse(state["next_due"])
+                    due = saved or self.missing_due(project, job, moment)
+                    catching = cut or state["catching"]
+                    what, after = sched_when.decide(job["when"], due, moment, catching)
                     if (due and after != due and not job["when"]["catch_up"] and
                             sched_when.overdue_long(job["when"], due, moment)):
                         self.record_attempt(project, job, "schedule", "missed",
                                             f"{due:%Y-%m-%d %H:%M}에 예약 확인이 지연됐습니다. 절전 또는 앱 상태를 확인하세요. 놓친 실행 보충이 꺼져 있습니다.")
                         continue
-                    if after != due:
-                        sched.update_state(project, job["id"], next_due=after and sched_when.stamp(after))
+                    if after != saved or cut:
+                        sched.update_state(project, job["id"], next_due=after and sched_when.stamp(after), catching=catching)
                     if what == "run":
-                        late = state["catching"] or sched_when.overdue_long(job["when"], due, moment)
+                        late = catching or sched_when.overdue_long(job["when"], due, moment)
                         self.start(name, job["id"], "catch_up" if late else "schedule")
-            except (Exception, SystemExit):
-                traceback.print_exc()
+                except (Exception, SystemExit):
+                    traceback.print_exc()
 
     async def clock(self) -> None:
         while True:
@@ -464,7 +515,7 @@ class Engine:
             word, kind = WORDS["blocked"], "blocked"
         if entry:
             reason = entry.waiting_for
-        elif not reason and last and last["result"] in ("failed", "limit", "missed", "partial"):
+        elif not reason and last and last["result"] in ("failed", "limit", "missed", "partial", "nothing"):
             reason = last["error"]
         note = "꺼짐" if not job["enabled"] else "멈춰 있습니다" if state["paused"] else ""
         off = job["when"]["every"] == "off"
@@ -485,14 +536,17 @@ class Engine:
             "state": kind, "word": word, "line": line, "reason": reason,
             "next_due": due and due.astimezone().isoformat(timespec="seconds"),
             "last_run": last and {"id": last["id"], "at": sched_when.aware(last["ended"]), "result": last["result"],
-                                  "word": last["word"]},
+                                  "word": last["word"], "chat_id": last.get("chat_id"),
+                                  "reused": last.get("reused", False),
+                                  "wiki_page": (last["pages"]["created"][0] if not last.get("undone")
+                                                and last.get("pages", {}).get("created") else None)},
             "proposals": waiting, "running": running}}
 
 
 def estimate_of(job: dict) -> str | None:
     """Before a run of a parallel kind: the most it may do (pages and calls are not known until it plans)."""
     kind = sched.KINDS.get(job["kind"])
-    if kind is None or not kind.parallel:
+    if kind is None or not kind.parallel or sched_answer.mail_summary(job):
         return None
     settings = subwork.load_settings()
     per = 3 if subwork.deep(settings) else 1  # 깊게: a review and maybe a rewrite per page
@@ -519,21 +573,51 @@ def chat_store(project, hub) -> chats.ChatStore:
     return hub.store
 
 
-def chat_for(store: chats.ChatStore, job: dict, state: dict) -> str:
-    """The conversation this run writes into: the job's one (`same_chat`) or a new one in its folder."""
-    nodes = {n["id"]: n for n in store.tree()[1]}
+def chat_folders(store: chats.ChatStore) -> list[dict]:
+    folders = {n["id"]: n for n in store.tree()[1] if n["type"] == "folder"}
+    rows = []
+    for fid, node in folders.items():
+        path = [node["title"]]
+        parent = node["parent"]
+        while parent in folders and len(path) < chats.MAX_DEPTH:
+            path.append(folders[parent]["title"])
+            parent = folders[parent]["parent"]
+        rows.append({"id": fid, "title": node["title"], "path": " / ".join(reversed(path))})
+    return sorted(rows, key=lambda r: (r["path"].casefold(), r["id"]))
+
+
+def destination(nodes: dict, job: dict) -> str | None:
+    """Follow a picked folder across renames and moves. Never redirect a missing destination."""
     wanted = job["target"]["chat_folder"]
-    if job["same_chat"] and state["chats"]:
+    folder = job["target"].get("chat_folder_id")
+    if folder:
+        if nodes.get(folder, {}).get("type") != "folder":
+            raise sched.SchedError("저장할 대화 폴더를 찾을 수 없습니다. 폴더를 다시 선택하세요.")
+    else:
+        matches = [n["id"] for n in nodes.values()
+                   if n["type"] == "folder" and n["parent"] is None and n["title"] == wanted]
+        if len(matches) > 1:
+            raise sched.SchedError("이름이 같은 대화 폴더가 여러 개입니다. 목록에서 폴더를 선택하세요.")
+        folder = matches[0] if matches else None
+    return folder
+
+
+def chat_for(store: chats.ChatStore, job: dict, state: dict) -> str:
+    nodes = {n["id"]: n for n in store.tree()[1]}
+    folder = destination(nodes, job) or store.create("folder", None, job["target"]["chat_folder"])["id"]
+    if job["same_chat"] and state["chats"] and state.get("chat_version", 1) == job["text_version"]:
         node = nodes.get(state["chats"][-1])
-        parent = nodes.get(node.get("parent")) if node else None
-        if (node and node["type"] == "chat" and node["count"] < chats.MAX_ENTRIES and parent
-                and parent["parent"] is None and parent["title"] == wanted):
+        if node and node["type"] == "chat" and node["count"] < chats.MAX_ENTRIES and node["parent"] == folder:
             return node["id"]
-    folder = next((n["id"] for n in nodes.values()
-                   if n["type"] == "folder" and n["parent"] is None and n["title"] == wanted), None)
-    folder = folder or store.create("folder", None, wanted)["id"]
-    title = f"{job['name']} {sched_when.now():%m-%d %H:%M}"
+    title = f"{job['name']} {sched_when.now():%Y-%m-%d %H:%M}"
     return store.create("chat", folder, title)["id"]
+
+
+def remember_chat(run: Run, cid: str) -> None:
+    state = sched.state_of(run.project, run.job["id"])
+    sched.update_state(run.project, run.job["id"], chats=[*(c for c in state["chats"] if c != cid), cid],
+                       chat_version=run.job["text_version"])
+    run.chat_id = cid
 
 
 async def drop_old_chats(run: Run, store) -> None:
@@ -562,19 +646,21 @@ async def ask_step(run: Run, _) -> None:
     """One question through the app's own answer path (`web.run_ask`: read-only, with the answer hooks),
     marked as `sched` and never as a click."""
     ctx, project, hub, job = run.ctx, run.project, run.hub, run.job
+    extra, peers = await asyncio.to_thread(sched_answer.context, project, job)
+    await run.checkpoint()
     store = chat_store(project, hub)
-    state = sched.state_of(project, job["id"])
-    cid = chat_for(store, job, state)
-    sched.update_state(project, job["id"], chats=[*(c for c in state["chats"] if c != cid), cid])
-    while cid in hub.asks:
-        await run.checkpoint()
-        await asyncio.sleep(WAIT_POLL)
+    note = bool(job["target"]["wiki_folder"])
+    if not note:
+        destination({n["id"]: n for n in store.tree()[1]}, job)
+    # Do not create an empty chat or include a user's unrelated messages as context.
+    cid = run.rid
     run.count_call()
     run.progress("write", 0, 1)
     choice = run.choice
     key = f"{choice.backend}|{choice.model or 'default'}" + (f"#{choice.variant}" if choice.variant else "")
     ask = ctx.new_ask(uuid.uuid4().hex[:8], cid, job["instruction"], 0, key, store.estimate(key),
-                      None, entry={"job": job["id"]}, connection=choice.backend, purpose=sched_model.PURPOSE)
+                      None, entry={"job": job["id"], **({"from_peer": peers} if peers else {})},
+                      extra=extra, scheduled_result={}, connection=choice.backend, purpose=sched_model.PURPOSE)
     hub.asks[cid] = ask
     ask.task = asyncio.create_task(ctx.run_ask(project, hub, ask, choice, ctx.slots, ctx.answer_hooks))
     ask.task.add_done_callback(lambda task: task.cancelled() and hub.asks.get(cid) is ask and hub.asks.pop(cid))
@@ -584,15 +670,33 @@ async def ask_step(run: Run, _) -> None:
         ask.stop()
         await asyncio.wait([ask.task], timeout=10)
         raise
-    entry = next((e for e in store.entries(cid) if e.get("id") == ask.id), None)
+    entry = ask.scheduled_result
     error = entry.get("error") if entry else "답을 저장하지 못했습니다."
+    if not error and entry.get("clarification"):
+        error = "추가 확인이 필요합니다. 기간과 자료를 작업 지시에 명시하세요."
+    if not error and not (entry.get("text") or "").strip():
+        error = "답변이 비어 있습니다. 선택한 자료와 동기화 상태를 확인하세요."
     if error:
         if sched_model.limited(error):
             raise sched_model.Limited(error)
         run.failures.append(error)
-    await drop_old_chats(run, store)
+        return
+    await run.checkpoint()
+    if note:
+        async with hub.edit:
+            sched_answer.save_note(run, entry)
+    else:
+        while True:
+            cid = chat_for(store, job, sched.state_of(project, job["id"]))
+            if cid not in hub.asks:
+                break
+            await asyncio.sleep(WAIT_POLL)
+            await run.checkpoint()
+        store.append(cid, entry)
+        remember_chat(run, cid)
+        await drop_old_chats(run, store)
 
 
-sched.register("ask", sched.Kind("질문해서 대화 만들기", ask_plan, ask_step, sched_wiki.undo))
+sched.register("ask", sched.Kind("질문·요약 자동 저장", ask_plan, ask_step, sched_wiki.undo))
 
 from . import sched_digest  # noqa: E402,F401  (registers the kind `digest`)

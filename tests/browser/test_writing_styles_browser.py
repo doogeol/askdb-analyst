@@ -356,3 +356,57 @@ def test_redraw_wiki_from_template_one_step_undo(tmp_path):
         assert page.evaluate(field + ".value.split('도식 틀 · 아래').length") == 7
         page.evaluate("""document.querySelector('[data-key="wk-tool undo"]').click()""")
         assert page.evaluate(field + ".value") == before
+
+
+@pytest.mark.parametrize(("width", "height"), [(1420, 990), (825, 840), (390, 844)])
+def test_example_scroll_keeps_form_fields_clear_of_the_copy_editor(tmp_path, width, height):
+    project = Project(tmp_path / "ws/p")
+    project.init()
+    cid = chats.ChatStore(project).create("chat", None, "양식", mode="plain")["id"]
+    with opened(project, "ask/" + cid) as page:
+        click(page, "writing-open")
+        page.wait("document.querySelector('#dlg [name=writing]')?.offsetWidth")
+        page.size(width, height, touch=width < 900)
+        page.settle(6)
+        click(page, "writing-spec")
+        click(page, "writing-example")
+        page.wait("document.querySelector('.writing-pager select')?.options.length === 24")
+        page.settle(6)
+        overlap = """(() => {
+            const q = sel => document.querySelector('#dlg ' + sel);
+            const area = q('.dlg-body'), fields = q('.writing-fields'), preview = q('.writing-outline');
+            const edit = q('.writing-config details'), failures = [];
+            for (let n = 0; n <= 10; n++) {
+                area.scrollTop = (area.scrollHeight - area.clientHeight) * n / 10;
+                const a = fields.getBoundingClientRect(), b = preview.getBoundingClientRect();
+                const lower = edit.getBoundingClientRect();
+                if (Math.max(a.bottom, b.bottom) > lower.top + 1 ||
+                    (a.right > b.left + 1 && a.bottom > b.top + 1) ||
+                    area.scrollWidth > area.clientWidth + 1) failures.push(n);
+            }
+            return failures;
+        })()"""
+        assert page.evaluate(overlap) == []
+        page.evaluate("document.querySelector('#dlg .writing-config summary').click()")
+        page.settle()
+        assert page.evaluate(overlap) == []
+        page.evaluate("document.querySelector('#dlg [name=name]').focus()")
+        page.settle()
+        assert page.evaluate("""(() => {
+            const input = document.activeElement, r = input.getBoundingClientRect();
+            return input.name === 'name' && document.elementFromPoint(r.left + 20, r.top + r.height / 2) === input;
+        })()""")
+        page.evaluate("document.querySelector('#dlg [name=writing]').focus()")
+        page.settle()
+        page.evaluate("""(() => {
+          const select = document.querySelector('#dlg [name=writing]');
+          select.value = 'rtos';
+          select.dispatchEvent(new Event('change'));
+        })()""")
+        page.settle()
+        if width > 660:
+            assert page.evaluate("""document.querySelector('.writing-outline').getBoundingClientRect().top >=
+                document.querySelector('#dlg .dlg-body').getBoundingClientRect().top - 1""")
+        click(page, "writing-example")
+        page.wait("document.querySelector('.writing-sample table')")
+        assert page.evaluate(overlap) == []

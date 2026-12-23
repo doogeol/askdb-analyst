@@ -129,16 +129,23 @@
 @media(max-width:700px){.writing-pick{max-width:5rem}.nc-composer .nc-row{flex-wrap:wrap}}
 
 /* Document selection and reading. Keep native headings, pin targets and table controls intact. */
-.writing-config{display:grid;grid-template-columns:minmax(14.5rem,1fr) minmax(0,2.05fr);gap:var(--sp-5);align-items:start}
-.writing-config>*{min-width:0}
+/* Keep the sticky controls inside the preview row. The full-width copy/import
+   editor below it must never scroll underneath the controls. */
+.writing-config{flex:none;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-5);min-width:0}
+.writing-panels{display:grid;grid-template-columns:minmax(14.5rem,1fr) minmax(0,2.05fr);gap:var(--sp-5);align-items:start}
+.writing-config>*,.writing-panels>*{min-width:0}
 .writing-fields,.writing-tone{display:grid;gap:var(--sp-3);grid-template-columns:minmax(0,1fr)}
 .writing-tone{border-top:1px solid var(--line);padding-top:var(--sp-3)}
 .writing-dialog .field>span{font:var(--f-cap);color:var(--ink2)}
 .writing-config details{grid-column:1/-1;border-top:1px solid var(--line);padding-top:var(--sp-3)}
 .writing-config summary{cursor:pointer;font:var(--f-ui);color:var(--ink2)}
 .writing-config details[open]>summary{margin-bottom:var(--sp-3)}
-@media(min-width:661px){dialog#dlg.wide.writing-dialog{width:min(960px,calc(100% - 32px))}}
-.writing-finder{grid-column:1/-1;display:grid;gap:var(--sp-1)}
+@media(min-width:661px){
+  dialog#dlg.wide.writing-dialog{width:min(960px,calc(100% - 32px))}
+  :root[data-mode=app] #dlg.writing-dialog footer{flex-direction:row;flex-wrap:wrap;gap:var(--sp-2)}
+  :root[data-mode=app] #dlg.writing-dialog footer .btn{width:auto}
+}
+.writing-finder{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-1)}
 .writing-finder-label{display:flex;gap:var(--sp-2);justify-content:space-between;color:var(--ink2);font:var(--f-cap)}
 .writing-query{position:relative}
 .writing-query .input{padding-inline-end:var(--ctl);appearance:none}
@@ -208,7 +215,7 @@ dialog#dlg.wide.writing-answer{width:min(960px,calc(100% - 32px));max-height:92v
   .writing-scroll td:first-child{color:var(--accent-ink);font-weight:700}
 }
 @media(min-width:800px) and (min-height:820px){
-  .writing-fields{position:sticky;top:0}
+  .writing-fields{position:sticky;top:var(--sp-2)}
 }
 @media(max-width:799px){
   .writing-toolbar{flex-direction:column;align-items:flex-start}
@@ -270,7 +277,7 @@ dialog#dlg.wide.writing-answer{width:min(960px,calc(100% - 32px));max-height:92v
 .md[data-writing=slides]>hr{margin:var(--sp-3) 0 0}
 .md[data-writing=mail]>ul[data-part=timeline]{border-left:2px solid var(--accent-edge);list-style:none}
 @media(max-width:660px){
-  .writing-config{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
+  .writing-config,.writing-panels{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
   .writing-fields{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--sp-2)}
   .writing-tone{grid-column:1/-1;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);border:0;padding:0}
   .writing-dialog .field select{min-width:0;padding-inline-start:var(--sp-2)}

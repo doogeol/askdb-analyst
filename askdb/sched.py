@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import account, backends, sched_when, wiki, wiki_fs
+from . import account, backends, chats, sched_when, wiki, wiki_fs
 from . import statlog
 from .config import Project
 
@@ -204,16 +204,25 @@ def check(project: Project, data: dict, old: dict | None = None) -> dict:
     held = old["inputs"] if old and "inputs" not in data and old.get("kind") == kind else None
     inputs = inputs_of(given.get("inputs"), project, kind, held)
     target = given.get("target") or {}
-    if not isinstance(target, dict) or set(target) - {"wiki_folder", "chat_folder"}:
+    if not isinstance(target, dict) or set(target) - {"wiki_folder", "chat_folder", "chat_folder_id"}:
         raise SchedError("target: 쓸 곳의 형식이 잘못되었습니다.")
-    if kind == "ask" or kind == "digest" and target.get("chat_folder"):
+    folder_id = target.get("chat_folder_id")
+    if folder_id is not None and not (isinstance(folder_id, str) and folder_id.startswith("f")
+                                      and chats.ID.fullmatch(folder_id)):
+        raise SchedError("저장할 대화 폴더를 다시 선택하세요.")
+    chat_target = target.get("chat_folder") or folder_id
+    if chat_target and (target.get("wiki_folder") or kind not in ("ask", "digest")):
+        raise SchedError("결과를 저장할 곳을 한 곳만 선택하세요.")
+    if (kind == "ask" and not target.get("wiki_folder")) or (kind == "digest" and chat_target):
         chat = target.get("chat_folder")
-        chat = TARGET_CHAT if chat in (None, "") else _text(chat, "대화 폴더", NAME_MOST)
+        chat = TARGET_CHAT if chat in (None, "") else _text(chat, "대화 폴더", chats.MAX_TITLE)
         target = {"wiki_folder": None, "chat_folder": chat}
+        if folder_id:
+            target["chat_folder_id"] = folder_id
     else:
         given_folder = target.get("wiki_folder") or f"{TARGET_WIKI}/{wiki.file_name(name)}"
         target = {"wiki_folder": wiki_folder(given_folder), "chat_folder": None}
-        if kind != "digest" and not inputs["sources"] and not inputs["wiki"]:
+        if kind not in ("ask", "digest") and not inputs["sources"] and not inputs["wiki"]:
             raise SchedError("읽을 자료나 위키 폴더를 하나 이상 고르세요.")
     try:
         when = sched_when.check(given.get("when") or {"every": "off"})
@@ -222,6 +231,9 @@ def check(project: Project, data: dict, old: dict | None = None) -> dict:
     mode = given.get("mode") or "suggest"
     if mode not in ("suggest", "auto"):
         raise SchedError("mode: suggest(제안만) 또는 auto(자동 적용)입니다.")
+    if kind == "ask" and target["wiki_folder"]:
+        # A scheduled answer always creates a separate note, never edits an existing page.
+        mode, same_chat = "auto", False
     connection, model = given.get("connection"), given.get("model") or None
     if connection is not None and (not isinstance(connection, str) or connection not in backends.BACKENDS):
         raise SchedError("없는 AI 연결입니다.")

@@ -203,3 +203,57 @@ def test_edit_all_fields_during_sync_and_try_now(c, fake, monkeypatch):
     assert report["runs"][0]["error"] == "연결 확인 필요"
     assert report["job"]["status"]["next_due"]
     assert report["job"]["status"]["last_run"]["result"] == "blocked"
+
+
+def test_resaving_an_enabled_job_does_not_skip_the_current_slot(c, monkeypatch):
+    import datetime as dt
+    from askdb import sched_when
+
+    now = [dt.datetime(2026, 12, 16, 6, 59)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    job = make(c, when={"every": "24h", "at": "07:00"})
+    now[0] += dt.timedelta(seconds=65)
+    reply = post(c, f"{S}/{job['id']}", {"enabled": True, "name": "메일 요약"}, "PATCH")
+    assert reply.json()["job"]["status"]["next_due"] == job["status"]["next_due"]
+
+
+@pytest.mark.parametrize("catch_up,minute,result,trigger", [
+    (False, 0, "ok", "schedule"), (True, 0, "ok", "schedule"),
+    (False, 20, "missed", "schedule"), (True, 20, "ok", "catch_up"),
+])
+def test_restart_for_the_seven_oclock_job(made, tmp_path, fake, monkeypatch, catch_up, minute, result, trigger):
+    import datetime as dt
+    from askdb import sched_when
+
+    now = [dt.datetime(2026, 12, 16, 6, 59)]
+    monkeypatch.setattr(sched_when, "now", lambda: now[0])
+    monkeypatch.setattr(sched_run, "PASS", 0.02)
+    workspace = tmp_path / "ws"
+    shutil.copytree(made.root.parent, workspace)
+
+    async def answer(project, question, history, choice, *args, **kwargs):
+        return agent.Answer(text="오전 메일 요약", backend=choice.backend, model="m")
+
+    monkeypatch.setattr(backends, "ask_cli", answer)
+    with client(workspace) as c:
+        job = make(c, kind="ask", instruction="메일 요약", target={"chat_folder": "아침"},
+                   when={"every": "24h", "at": "07:00", "catch_up": catch_up})
+    now[0] = dt.datetime(2026, 12, 16, 7, minute, 12)
+    with client(workspace) as c:
+        if trigger == "catch_up":
+            pending = c.get(f"{S}/{job['id']}").json()
+            assert pending["job"]["status"]["catching"] and not pending["runs"]
+            assert pending["job"]["status"]["next_due"].startswith("2026-12-16T07:22:12")
+            now[0] += dt.timedelta(minutes=2)
+        status = wait_run(c, job["id"])
+        assert [(r["result"], r["trigger"]) for r in status["runs"]] == [(result, trigger)]
+        assert status["job"]["status"]["next_due"].startswith("2026-12-17T07:00:")
+        nodes = c.get(BASE + "/chats").json()["nodes"]
+        if result == "missed":
+            assert not any(n["type"] == "chat" for n in nodes)
+        else:
+            [folder] = [n for n in nodes if n["type"] == "folder" and n["title"] == "아침"]
+            [chat] = [n for n in nodes if n["parent"] == folder["id"] and n["type"] == "chat"]
+            assert c.get(f"{BASE}/chats/{chat['id']}").json()["entries"][0]["text"] == "오전 메일 요약"
+    with client(workspace) as c:
+        assert len(c.get(f"{S}/{job['id']}").json()["runs"]) == 1

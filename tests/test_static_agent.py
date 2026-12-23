@@ -1,5 +1,7 @@
 """The 에이전트 screens (docs/agent-contract.md, Phase 1), read as text. The behaviour is checked in the browser."""
+import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -222,6 +224,51 @@ def test_text_of_another_pc_is_only_drawn_by_the_sanitised_path():
 
 
 JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+
+
+def test_job_settings_keep_the_destination_and_never_replace_a_missing_folder_by_name(tmp_path):
+    """A settings edit must preserve the full wiki path or the exact chat folder, even after a rename."""
+    engine = [str(JSC), "-m"] if JSC.is_file() else [shutil.which("node")]
+    if not engine[0]:
+        pytest.skip("no JavaScript engine here")
+    probe = tmp_path / "form.mjs"
+    source = re.sub(r"^import [^;]+;", "", read("agentjobs.js"), flags=re.M)
+    probe.write_text(source + """
+list = { defaults: { target_wiki: "백과", target_chat: "예약 작업", budget: {} },
+         kinds: [{id:"encyclopedia", ready:true}, {id:"ask", ready:true}] };
+options = { wiki_folders: ["업무/아침"], chat_folders: [
+  {id:"f1111111111", title:"아침", path:"제품/아침"}, {id:"f2222222222", title:"아침", path:"개발/아침"}] };
+const scheduled = bodyOf({...blank(list.defaults), kind:"ask", name:"일일 보고", instruction:"메일 요약"}, true);
+const edit = (target) => bodyOf(fromJob({...scheduled, target}), false);
+const wiki = edit({wiki_folder:"업무/아침", chat_folder:null});
+const changed = bodyOf({...fromJob(wiki), kind:"encyclopedia"}, false);
+const digest = bodyOf(fromJob({...wiki, kind:"digest"}), false);
+const restored = bodyOf({...fromJob(changed), kind:"ask"}, false);
+const subscription = fromJob({...digest, inputs:{...digest.inputs, subs:["sub"]}});
+let wholeProject = false;
+try { bodyOf({...subscription, kind:"ask"}, false); wholeProject = true; } catch {}
+const scoped = bodyOf({...subscription, kind:"ask", sources:["메일"]}, false);
+const picked = edit({chat_folder:"예전 이름", chat_folder_id:"f2222222222", wiki_folder:null});
+const legacy = edit({chat_folder:"기존 폴더", wiki_folder:null});
+let missing = false;
+try { edit({chat_folder:"아침", chat_folder_id:"f3333333333", wiki_folder:null}); }
+catch (error) { missing = !!error.message; }
+(globalThis.print || console.log)(JSON.stringify([scheduled, wiki, picked, legacy, missing, changed, digest, restored, wholeProject, scoped]));
+""", encoding="utf-8")
+    result = subprocess.run([*engine, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    scheduled, wiki, picked, legacy, missing, changed, digest, restored, whole_project, scoped = json.loads(result.stdout)
+    assert scheduled["when"]["at"] == "07:00" and scheduled["when"]["catch_up"] is True
+    assert wiki["target"] == {"wiki_folder": "업무/아침", "chat_folder": None}
+    assert wiki["mode"] == "auto" and "enabled" not in wiki
+    assert picked["target"] == {"wiki_folder": None, "chat_folder": "아침", "chat_folder_id": "f2222222222"}
+    assert legacy["target"] == {"wiki_folder": None, "chat_folder": "기존 폴더"}
+    assert missing
+    assert changed["mode"] == "suggest" and digest["mode"] == "auto"
+    assert restored == wiki
+    assert not whole_project
+    assert scoped["inputs"] == {"subs": [], "sources": ["메일"], "wiki": []}
+    assert scoped["target"] == wiki["target"]
 
 
 @pytest.mark.skipif(not JSC.exists(), reason="no JavaScript engine here")

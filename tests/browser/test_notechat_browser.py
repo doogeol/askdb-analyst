@@ -149,7 +149,7 @@ def test_an_open_desktop_dock_does_not_cover_a_note_on_a_phone(browser, server):
 
 def test_typing_in_the_note_and_in_the_composer_is_not_disturbed(browser, server):
     page = open_note(browser, server)
-    page.click("label:has-text('마크다운')")  # 편집 opens the block editor
+    page.click("label:has-text('코드편집')")  # 편집 opens the block editor
     box = page.locator("textarea.wk-text").first
     box.click()
     box.press(TEXT_END)
@@ -189,7 +189,7 @@ def test_a_citation_of_another_note_opens_it(browser, server):
 
 def test_unsaved_text_is_shown_and_selection_makes_a_chip(browser, server):
     page = open_note(browser, server, tab="chat")
-    page.click("label:has-text('마크다운')")
+    page.click("label:has-text('코드편집')")
     box = page.locator("textarea.wk-text").first
     box.click()
     box.press(TEXT_END)

@@ -53,6 +53,34 @@
 .wk-scroll:focus-visible{outline-offset:-2px}
 .wk-scroll>*{flex:none;width:100%}
 
+/* A keyboard selection temporarily takes precedence over touch-only block gestures. */
+.wk-stage .md[data-copy-all]>[data-end]{-webkit-user-select:text;user-select:text}
+
+/* Only the visual editor's one empty paragraph, never the title, table cells or saved text. */
+.wk-stage .md>.wk-rich-active:has(>.wk-text:placeholder-shown) .wk-rich-document>p:only-child:has(>br:only-child)::before{
+  content:"본문 입력 · / 로 메뉴 열기";position:absolute;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--ink2);pointer-events:none;-webkit-user-select:none;user-select:none
+}
+
+/* Keep all modes in one predictable row. Only the action buttons wrap on small screens. */
+.wk-bar .wk-modes{border:0;margin:0;padding:0;min-width:0;max-width:100%}
+.wk-modes .seg>label{flex:1 1 auto}
+.wk-modes .seg input:checked+span{color:var(--accent-ink);border-color:var(--line-btn)}
+.wk-modes .seg span{padding-inline:var(--sp-2)}
+:root[data-mode=app] .wk-modes .seg span{min-width:44px}
+.wk-page.editing .wk-title h2{font:var(--f-h4);color:var(--ink2)}
+@container (max-width:639px){
+  .wk-page .wk-work[data-view=split]>.wk-panes{grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr));gap:var(--sp-2)}
+  :root[data-mode=app] .wk-page .wk-work[data-view=split]>.wk-panes{flex:1 0 18rem}
+  :root[data-mode=app] .wk-work[data-view=split]>.wk-panes>.wk-ed{min-height:0}
+  .wk-page .wk-work[data-view=split] .wk-preview{padding:var(--sp-3) var(--sp-4)}
+}
+@container (max-width:549px){
+  .wk-bar>.wk-modes{flex:1 0 100%}
+  .wk-modes .seg span{padding-inline:var(--sp-1)}
+}
+@media (forced-colors:active){.wk-modes .seg input:checked+span{border-color:Highlight;color:HighlightText;background:Highlight}}
+
 /* prose at 16/28 with the measure (design 5.3) */
 .wk-prose .md{display:flex;flex-direction:column;gap:var(--sp-4);font:var(--f-chat);color:var(--ink);overflow-wrap:break-word}
 .wk-prose .md>*{min-width:0;margin:0}

@@ -112,13 +112,18 @@ def routes(ctx) -> list:
             return {}
         settings = koguard.load_settings()
         language = language_of(project, ask.chat, settings)
-        _, choice, _ = backends.current()
-        node = None
-        try:
-            node = ctx.chat_node(hub.store, ask.chat)
-        except Exception:
-            pass
-        choice = chat_choice(choice, node)
+        scheduled = getattr(ask, "scheduled_result", None) is not None
+        if scheduled:
+            # Never send a scheduled answer to the interactive default for a second model call.
+            choice = backends.Choice(found.backend, found.model, None)
+        else:
+            _, choice, _ = backends.current()
+            node = None
+            try:
+                node = ctx.chat_node(hub.store, ask.chat)
+            except Exception:
+                pass
+            choice = chat_choice(choice, node)
         model = choice.model or found.model
         evidence = [item.get("content") for item in found.evidence or [] if isinstance(item, dict)]
         context = context_for(settings, language, ask.question, model, evidence)
@@ -127,7 +132,7 @@ def routes(ctx) -> list:
             from anyio import from_thread
             return from_thread.run(fn, *args)
 
-        outcome = guard_answer(found, context, choice, run_async)
+        outcome = guard_answer(found, context, choice, None if scheduled else run_async)
         try:
             koguard.record_drift(koguard.model_key(choice.backend, model), drifted(outcome))
         except OSError:

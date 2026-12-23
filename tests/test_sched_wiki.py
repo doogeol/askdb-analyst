@@ -63,12 +63,30 @@ def test_auto_creates_a_page_with_evidence(project, fake, engine):
     assert REL.split("/")[0] in (project.wiki / "index.md").read_text(encoding="utf-8")
 
 
-def test_nothing_changed_means_no_call(project, fake, engine):
+@pytest.mark.parametrize("trigger", ["manual", "schedule"])
+def test_existing_documents_are_processed_again(project, fake, engine, trigger):
+    job = job_of(project)
+    first = run(engine, job)
+    fake.calls.clear()
+    update_plan(fake)
+    fake.body = "다시 검토한 결과 [1]."
+    record = run(engine, job, trigger)
+    assert record["result"] == "ok" and record["pages"]["updated"] == [REL]
+    assert not first.get("reused") and record["reused"]
+    assert [purpose for purpose, _ in fake.calls] == ["plan", "write"]
+    assert "[기존 문서]" in fake.calls[0][1] and "shop/glossary.md" in fake.calls[0][1]
+    assert "다시 검토한 결과" in page(project).block
+
+
+def test_no_readable_documents_reports_why(project, fake, engine, monkeypatch):
     job = job_of(project)
     run(engine, job)
     fake.calls.clear()
+    monkeypatch.setattr(sched_wiki, "documents", lambda *a: {})
     record = run(engine, job)
-    assert record["result"] == "nothing" and record["word"] == "바뀐 자료 없음" and fake.calls == []
+    assert record["result"] == "nothing" and "읽을 문서" in record["error"]
+    assert not record.get("reused") and not fake.calls
+    assert not sched.state_of(project, job["id"])["cursor"].get("shop")
 
 
 def update_plan(fake):
