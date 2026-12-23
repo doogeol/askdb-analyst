@@ -28,7 +28,7 @@ export function init(given) {
     gold: btn("정답 SQL 확인", (e) => checkGold(e.currentTarget), { attrs: { "data-key": "ev-gold" } }),
     run: btn("평가 실행", () => runAll(), { kind: "primary", attrs: { "data-key": "ev-run" } }),
   };
-  const top = reviewTop("정해 둔 질문을 지금 모델로 실행해 답이 맞는지 확인합니다. 대화 목록에는 남지 않습니다.",
+  const top = evaluationTop("정해 둔 질문을 지금 모델로 실행해 답이 맞는지 확인합니다. 대화 목록에는 남지 않습니다.",
     [actions.add, actions.gold, actions.run]);
   root.append(h("div", { class: "scroll pg", tabindex: "-1", role: "region", "aria-label": "평가 내용" }, h("div", { class: "column" }, top, column)));
 }
@@ -45,7 +45,7 @@ export function reset() {
 }
 
 export function enter() {
-  load();
+  if (app.advanced() && app.FEATURES.evals) load();
 }
 
 export function leave() {
@@ -57,25 +57,9 @@ function stop() {
   timer = null;
 }
 
-// 정의 검수 | 답변 평가: the two halves of 기준. Like 등록 | 파일 | 비교 of 자료 it stands in the 48 px bar (same component).
-const reviewSeg = (given, current) => h("nav", { class: "seg", "aria-label": "기준 화면" },
-  [["review", "정의 검수"], ["evals", "답변 평가"]].map(([view, label]) =>
-    h("a", { href: given.hashOf(view), "aria-current": view === current ? "page" : null,
-      "data-key": `ev-seg-${view}` }, label)));
-
-// The bar of 기준: drawer button and the segment (the title is the page's own block).
-export function reviewHead(given, current) {
-  const bar = viewhead({ title: "기준", crumbs: ["설정"] });
-  if (!given.FEATURES.evals || !given.advanced()) return bar;  // one half left: no segment
-  bar.querySelector(".vh-title").replaceWith(reviewSeg(given, current));
-  bar.classList.add("seghead");
-  return bar;
-}
-
-// The page title block of 기준 (design 4.9): title, one sentence, the actions of the half.
-export const reviewTop = (sentence, buttons = []) => h("div", { class: "pg-top" },
+const evaluationTop = (sentence, buttons = []) => h("div", { class: "pg-top" },
   h("header", { class: "pagehead" },
-    h("div", { class: "pagehead-text" }, h("h1", null, "기준"), h("p", null, sentence)),
+    h("div", { class: "pagehead-text" }, h("h1", null, "답변 평가"), h("p", null, sentence)),
     buttons.length > 0 && h("div", { class: "actions" }, buttons)));
 
 // --- loading ------------------------------------------------------------------------------------
@@ -124,7 +108,7 @@ function paintHead() {
   const wanted = `${app.state.mode} ${app.state.id}`;
   if (wanted !== headFor) {
     headFor = wanted;
-    const next = reviewHead(app, "evals");
+    const next = viewhead({ title: "답변 평가", crumbs: ["설정"] });
     if (head) head.replaceWith(next);
     else root.prepend(next);
     head = next;

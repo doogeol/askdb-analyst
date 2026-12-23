@@ -175,10 +175,19 @@ export function insertTable(box, found, draft) {
 
 // --- the tray of the composer ---------------------------------------------------------------------
 
+// Keep a full overview on open. Actual pixels are useful for long captures with small text.
+export function imageSizeButton(img, key) {
+  const toggle = btn("실제 크기", () => {
+    toggle.textContent = img.classList.toggle("actual-size") ? "창에 맞추기" : "실제 크기";
+  }, { kind: "quiet small", attrs: { "data-key": key } });
+  img.addEventListener("error", () => { toggle.disabled = true; });
+  return toggle;
+}
+
 const enlarge = (url, label) => {
-  const dialog = openDialog({ title: label, wide: true,
-    body: h("img", { class: "pic-full", src: url, alt: label }),
-    footer: btn("닫기", () => dialog.close()) });
+  const img = h("img", { class: "pic-full", src: url, alt: label });
+  const dialog = openDialog({ title: label, wide: true, cls: "pic-viewer", body: img,
+    footer: [imageSizeButton(img, "pic-size"), btn("닫기", () => dialog.close())] });
 };
 
 // `list`: [{key, state: "reading"|"ready"|"refused", url, note, bytes}]; `support`: what /image-support said, or null

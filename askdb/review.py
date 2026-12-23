@@ -79,10 +79,10 @@ def review_data(project: Project) -> dict:
         item = entries.get(key)
         joins.append({"left": left, "right": right, "relationship": relationship, "match_ratio": ratio,
                       "warehouse_status": status,
-                      "file_status": None if item is None else str(item.get("status", "reviewed"))})
+                      "file_status": None if item is None else str(item.get("status", "draft"))})
     joins += [{"left": item["left"], "right": item["right"],
                "relationship": str(item.get("relationship", "many_to_one")), "match_ratio": None,
-               "warehouse_status": None, "file_status": str(item.get("status", "reviewed"))}
+               "warehouse_status": None, "file_status": str(item.get("status", "draft"))}
               for key, item in entries.items() if key not in seen]
 
     built = {row[0]: row for row in warehouse_rows(

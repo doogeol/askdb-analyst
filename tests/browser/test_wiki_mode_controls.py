@@ -43,18 +43,13 @@ def test_draft_cancel_keeps_reading_and_resume_uses_the_requested_mode(tmp_path)
         assert page.evaluate(BOX + ".value") == draft
 
 
-@pytest.mark.parametrize("name", ["page.mdx", "large.md"])
+@pytest.mark.parametrize("name", ["large.mdx", "large.md"])
 def test_protected_notes_keep_exact_source(tmp_path, name):
-    mdx = name.endswith(".mdx")
-    raw = '# 사용자 가이드\n\n<Card title="제목 없음" />\n' if mdx else "# 장문\n\n" + "버전 관리 원칙\n" * 23000
+    raw = "# 장문\n\n" + "버전 관리 원칙\n" * 23000
     with editor(tmp_path, raw, name=name) as page:
-        choose(page, "edit" if mdx else "block")
+        choose(page, "block")
         assert page.evaluate(ACTIVE) == "edit"
         assert page.evaluate(BOX + ".value") == raw
-        if mdx:
-            assert page.evaluate("document.querySelector('.wk-modes input[value=block]') === null")
-            choose(page, "split")
-            assert page.evaluate(BOX + ".value") == raw
 
 
 def test_split_resize_and_visual_keyboard_on_a_narrow_screen(tmp_path):

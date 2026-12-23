@@ -49,14 +49,87 @@ function plainOf(node) {
 }
 
 export function renderMdx(source, ctx) {
-  const tree = mdx.parse(source);
-  if (tree.error) return failed(tree.error, source, ctx);
+  // The editor already removed front matter. A second YAML-looking block in the body
+  // must not silently shift the line numbers of all following components.
+  const tree = ctx.editing && /^\uFEFF*---[ \t]*\n/.test(source)
+    ? mdx.parse(" " + source) : mdx.parse(source);
+  if (tree.error && !ctx.editing) return failed(tree.error, source, ctx);
   const lines = source.split("\n");
   const box = h("div", { class: "md mdx" });
   const notes = mdx.lower(tree).notes;
   if (notes.length) box.append(notesLine(notes));
-  box.append(...nodes(tree.children, ctx, lines));
+  if (ctx.editing) {
+    if (tree.error) box.append(opaque(1, lines.length, lines));
+    else editable(box, tree.children, ctx, lines);
+  } else box.append(...nodes(tree.children, ctx, lines));
   return box;
+}
+
+// The rendered children of a component may have no correspondence to their source lines
+// (one <Table> can generate many rows). Make the entire region one source window.
+function opaque(line, end, lines, children = []) {
+  const preview = h("div", { class: "wk-mdx-preview", inert: true }, children);
+  if (!preview.childNodes.length) {
+    preview.append(h("pre", { class: "wk-mdx-source" }, h("code", null, lines.slice(line - 1, end).join("\n"))));
+  }
+  for (const node of preview.querySelectorAll("[data-line], [data-end]")) {
+    node.removeAttribute("data-line");
+    node.removeAttribute("data-end");
+  }
+  return h("div", { class: "wk-mdx-opaque", "data-line": line, "data-end": end },
+    h("span", { class: "wk-mdx-label" }, "MDX · 코드 편집"), preview);
+}
+
+function editable(box, children, ctx, lines) {
+  let first = 1;
+  // Always parse ordinary Markdown from its exact source. The MDX reader can unescape
+  // text, trim lines and replace inline expressions even in a node of type "md".
+  function markdown(last) {
+    if (last < first) return;
+    const raw = lines.slice(first - 1, last).join("\n");
+    const rendered = ctx.runNodes(raw, first - 1);
+    const tokens = mdx.tokens(raw).filter(([, , kind]) => kind !== "fence");
+    if (!tokens.length) { box.append(...rendered); return; }
+    // The lexer returns ordered UTF-16 ranges. An inline JSX prop or comment can span
+    // several apparent paragraphs. Merge intersecting line ranges before opening any.
+    const spans = rendered.map((node) => ({ node, line: Number(node.dataset.line), end: Number(node.dataset.end) }));
+    let row = first, edge = lines[first - 1].length, tag = null;
+    function lineAt(pos) {
+      while (pos > edge && row < last) edge += 1 + lines[row++].length;
+      return row;
+    }
+    for (const [from, to, kind] of tokens) {
+      const line = lineAt(from), end = lineAt(to - 1);
+      if (kind === "tag" && raw[from] === "<") tag = line;
+      spans.push({ line: tag || line, end });
+      if (kind === "tag" && raw[to - 1] === ">") tag = null;
+    }
+    spans.sort((a, b) => a.line - b.line);
+    for (let i = 0; i < spans.length; i++) {
+      const { node, line } = spans[i];
+      let end = spans[i].end;
+      if (node && !(spans[i + 1]?.line <= end)) { box.append(node); continue; }
+      while (spans[i + 1]?.line <= end) end = Math.max(end, spans[++i].end);
+      const md = mdx.toMd(lines.slice(line - 1, end).join("\n")).markdown;
+      box.append(opaque(line, end, lines, ctx.runNodes(md, line - 1)));
+    }
+  }
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i];
+    if (node.type === "md") continue;
+    markdown(node.line - 1);
+    let end = node.end;
+    const preview = draw(node, ctx, lines);
+    // Two components may share their closing/opening line.
+    while (children[i + 1]?.line <= end && children[i + 1].type !== "md") {
+      const next = children[++i];
+      end = Math.max(end, next.end);
+      preview.push(...draw(next, ctx, lines));
+    }
+    box.append(opaque(node.line, end, lines, preview));
+    first = end + 1;
+  }
+  markdown(lines.length);
 }
 
 function notesLine(notes) {

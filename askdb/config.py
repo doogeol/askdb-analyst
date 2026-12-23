@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 OVERRIDES_TEMPLATE = """\
-# 사람이 검수하는 파일입니다. sync는 이 파일을 절대 덮어쓰지 않습니다.
+# 직접 정의한 분석 기준이 있으면 자동 추정보다 우선합니다. 동기화는 이 파일을 덮어쓰지 않습니다.
 # status: reviewed 로 표시한 항목만 에이전트가 '확정 정의'로 취급합니다.
 
 rules: []

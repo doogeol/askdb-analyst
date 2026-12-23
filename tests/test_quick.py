@@ -91,7 +91,8 @@ def snapshot(project) -> dict:
         "files": unordered("SELECT * FROM docs.files"),
         "skipped": unordered("SELECT * FROM agents.skipped"),
         "ledger": unordered("SELECT * FROM agents.uploads"),
-        "root": unordered(f"SELECT section, content FROM agents.root WHERE content <> '{model.JOINS_LATER}'"),
+        "root": unordered("SELECT section, content FROM agents.root"),
+        "joins": unordered("SELECT * FROM agents.joins"),
         "search": {query: unordered(f"SELECT source, path, start_line, end_line, score, content "
                                     f"FROM docs.search('{query}')") for query in SEARCHES},
         "model": {name: unordered(f"SELECT * FROM model.\"{name}\"") for name, in rows(
@@ -133,7 +134,8 @@ def test_quick_sync_equals_a_full_build(project, monkeypatch):
     assert rows(project, "SELECT path FROM docs.search('출장비 정산') LIMIT 1") == [["travel.md"]]
     assert "hunter22" not in repr(rows(project, "SELECT content FROM docs.chunks"))
     assert "password" not in {c for c, in rows(project, "SELECT column_name FROM agents.columns")}
-    assert rows(project, f"SELECT section FROM agents.root WHERE content = '{model.JOINS_LATER}'") == [["warning"]]
+    assert rows(project, "SELECT left_column, right_column, match_ratio, status FROM agents.joins") == [
+        ["customer_id", "customer_id", 1.0, "inferred"]]
     no_leftovers(project)
 
     quick, joins = snapshot(project), rows(project, "SELECT count(*) FROM agents.joins")[0][0]
@@ -473,3 +475,17 @@ def test_exclusion_rejects_unknown_files_and_preserves_existing_rules(project):
     sync_detail.change(project, "docs", "intro.md", True)
     sync_detail.change(project, "docs", "intro.md", False)
     assert "sync_excluded" not in project.load()["sources"][1]
+
+
+def test_an_ambiguous_new_parent_withdraws_a_previously_inferred_join(project):
+    put(project, "orders.csv", b"order_id,customer_id\n1,10\n2,11\n3,11\n")
+    match = ("SELECT left_column, right_table, status FROM agents.joins "
+             "WHERE left_table='model.docs__orders'")
+    assert sync(project, quick=True)["quick"]
+    assert rows(project, match) == [["customer_id", "model.base__customers", "inferred"]]
+    put(project, "customers.csv", b"customer_id,account\n10,a\n11,b\n12,c\n")
+    assert sync(project, quick=True)["quick"]
+    assert rows(project, match) == []
+    quick = snapshot(project)
+    sync(project, full=True)
+    assert quick == snapshot(project)

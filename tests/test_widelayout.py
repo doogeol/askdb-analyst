@@ -176,3 +176,29 @@ def test_the_boot_script_reads_the_stored_choice(tmp_path):
     script.write_text("\n".join(lines), encoding="utf-8")
     out = subprocess.run([str(JSC), str(script)], capture_output=True, text=True, encoding="utf-8", check=True, timeout=30).stdout.splitlines()
     assert [json.loads(line) for line in out] == list(cases.values())
+
+
+@pytest.mark.skipif(not JSC.exists(), reason="no JavaScriptCore on this system")
+def test_custom_width_is_validated_before_first_paint_and_on_pref_changes(tmp_path):
+    values = [320, 687, 3840, 319, 3841, 655.5, "920", "600; width:20%", None]
+    script = tmp_path / "custom.mjs"
+    script.write_text(STUB + f"""
+document.documentElement.style = {{ setProperty: (k, v) => {{ attrs[k] = v; }} }};
+document.addEventListener = () => {{}};
+const w = await import({json.dumps(str(web.STATIC / "width.js"))});
+globalThis.localStorage = {{ getItem: () => JSON.stringify(prefs) }};
+prefs.width = "custom";
+w.init({{ pref: (n) => prefs[n] }});
+for (const width of {json.dumps(values)}) {{
+  prefs.widthPx = width;
+  load({json.dumps(str(web.STATIC / "layout.js"))});
+  const initial = attrs["--wl-custom"];
+  delete attrs["--wl-custom"];
+  w.apply();
+  print(JSON.stringify([attrs["data-width"], initial, attrs["--wl-custom"], w.nextWidth(w.choices().width)]));
+}}
+""", encoding="utf-8")
+    out = subprocess.run([str(JSC), "-m", str(script)], capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
+    expected = [320, 687, 3840] + [1100] * 6
+    assert [json.loads(line) for line in out.stdout.splitlines()] == [
+        ["custom", f"{px}px", f"{px}px", "fit"] for px in expected]

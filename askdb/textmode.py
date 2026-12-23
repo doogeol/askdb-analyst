@@ -49,10 +49,16 @@ WIKI_NOTES = ('json 블록에는 "wiki_notes": [{"folder": "", "title": "", "bod
 
 CATALOG = (
     ("안내", "SELECT section, content FROM agents.root ORDER BY ord"),
-    ("지표(계산식)", "SELECT name, description, sql, status FROM agents.metrics WHERE status <> 'broken'"),
-    ("표", "SELECT table_name, description, grain, row_count FROM agents.tables ORDER BY status, table_name"),
-    ("조인", "SELECT left_table, left_column, right_table, right_column, status FROM agents.joins"),
-    ("컬럼", "SELECT table_name, column_name, data_type, allowed_values FROM agents.columns ORDER BY 1"),
+    ("지표(계산식)", "SELECT name, description, sql, status FROM agents.metrics "
+                  "WHERE status IN ('reviewed','draft') AND error IS NULL AND trim(sql) <> '' "
+                  "ORDER BY status = 'reviewed' DESC, name"),
+    ("표", "SELECT table_name, description, grain, row_count, status FROM agents.tables "
+          "ORDER BY status = 'reviewed' DESC, table_name"),
+    ("조인", "SELECT left_table, left_column, right_table, right_column, relationship, match_ratio, status "
+           "FROM agents.joins WHERE status IN ('reviewed','inferred','draft') "
+           "ORDER BY status = 'reviewed' DESC, match_ratio DESC NULLS LAST, 1, 2, 3, 4"),
+    ("컬럼", "SELECT table_name, column_name, data_type, description, allowed_values, status FROM agents.columns "
+           "ORDER BY status = 'reviewed' DESC, table_name, column_name"),
 )
 
 
