@@ -39,7 +39,8 @@ import duckdb
 from . import ingest, mail, osdep, pst, pst_open
 from .extract import Unreadable
 
-FORMAT = 1  # of what the store holds: another number reads every mail again
+FORMAT = 2  # Re-index cached PST and Outlook Live messages by delivery time.
+HEADER_LINES = 8  # mail.compose with the archive folder row and the blank separator
 STORE_DIR = "mailstore"
 KINDS = {  # message classes of each kind of item (compared in lower case, as prefixes)
     "mail": ("ipm.note", "ipm.schedule.meeting", "report.", "ipm.post", "ipm.outlook.recall", "ipm.recall",
@@ -141,7 +142,8 @@ def since_ticks(scope: dict | None, today: dt.date | None = None) -> int | None:
         first = dt.date.fromisoformat(scope["since"])
     else:
         return None
-    start = dt.datetime(first.year, first.month, first.day, tzinfo=dt.timezone.utc)
+    # Match the local calendar dates used by Outlook Live and scheduled inbox summaries.
+    start = dt.datetime(first.year, first.month, first.day).astimezone()
     return int((start - dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)).total_seconds()) * 10_000_000
 
 
@@ -407,7 +409,7 @@ def read_mail(item) -> tuple[dict, int | None]:
                        ) or mail.words(str(transport.get("From", "")))
     found["to"] = short(props.get(DISPLAY_TO), page) or mail.words(str(transport.get("To", "")))
     found["cc"] = short(props.get(DISPLAY_CC), page) or mail.words(str(transport.get("Cc", "")))
-    found["date"] = (filetime(props.get(SENT)) or filetime(props.get(DELIVERED))
+    found["date"] = (filetime(props.get(DELIVERED)) or filetime(props.get(SENT))
                      or mail.header_date(str(transport.get("Date", ""))))
     plain, cut = text(props.get(BODY), page, mail.MAX_BODY_BYTES)
     found["plain"] = plain
@@ -623,7 +625,7 @@ class Walk:
             return
         finally:
             self.read_seconds += time.monotonic() - began
-        lines, has_key, redacted, pieces = ingest.split_document(body)
+        lines, has_key, redacted, pieces = ingest.split_document(body, wrap_after=HEADER_LINES)
         if redacted:
             notes.append("비밀값 가림")
         date = (row["date"] or "")[:10]
@@ -866,10 +868,14 @@ def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, r
                 store.close()
                 store = None
                 return dropped(store_path, summary_path, summary, PASSWORD_REASON)
-            full = meta.get("config") not in (None, config)
+            # Resume only folders indexed with this format. A cancelled rebuild must still
+            # re-read unchanged items in the remaining folders on the next sync.
+            changed = meta.get("config") not in (None, config)
+            full = changed or meta.get("rebuilding", False)
             reasons = [CONFIG_REASON] if full else []
-            walk = meta.get("walk", 0) if meta.get("walking") else meta.get("walk", 0) + 1
-            store.commit(lambda: store.set(walk=walk, walking=True, complete=False, config=config))
+            resume = meta.get("walking") and not changed
+            walk = meta.get("walk", 0) if resume else meta.get("walk", 0) + 1
+            store.commit(lambda: store.set(walk=walk, walking=True, complete=False, config=config, rebuilding=full))
             began = time.monotonic()
             run = Walk(store, archive, rel, kinds, walk, full, report, source, scope, cancelled)
             try:
@@ -887,7 +893,7 @@ def sync(folder: Path, source: str, rel: str, path: Path, kinds=DEFAULT_KINDS, r
             con.execute("DELETE FROM chunks WHERE id IN (SELECT id FROM items WHERE seen < ?)", [walk])
             con.execute("DELETE FROM items WHERE seen < ?", [walk])
             con.execute("DELETE FROM folders WHERE seen < ?", [walk])
-            store.set(walking=False, complete=True, token=found["token"], size=found["size"],
+            store.set(walking=False, rebuilding=False, complete=True, token=found["token"], size=found["size"],
                       mtime=found.get("mtime"), scope=key, notes=run.notes + reasons,
                       renumbered=counts["renumbered"])
 

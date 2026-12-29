@@ -27,6 +27,17 @@
 /* the answer's pictures, video and app frames never pass the column */
 :root[data-width] :is(.answer,.md) :is(img,video,iframe){max-width:100%}
 
+/* Add breathing room only between prose blocks. The surrounding flex gaps also position headings,
+   tables and code, and the visual editor replaces one block with a .wk-rich-active wrapper. */
+:is(.answer .md,.md.answer-preview,.wk-prose .md):not([data-writing])>:is(p:not(.md-pre),ul,ol,blockquote),
+.wk-stage .md>.wk-rich-active .wk-rich-document>:is(p,ul,ol,blockquote){line-height:1.9}
+:is(.answer .md,.md.answer-preview,.wk-prose .md):not([data-writing])
+  >:is(p:not(.md-pre),ul,ol,blockquote,.wk-rich-active:has(.wk-rich-document>:is(p,ul,ol,blockquote)))
+  +:is(p:not(.md-pre),ul,ol,blockquote,.wk-rich-active:has(.wk-rich-document>:is(p,ul,ol,blockquote))){margin-top:.2em}
+.wk-stage .md>.wk-rich-active .wk-rich-document>:is(p,ul,ol,blockquote)+:is(p,ul,ol,blockquote){margin-top:calc(var(--sp-2) + .2em)}
+:is(.answer .md,.md.answer-preview,.wk-prose .md):not([data-writing])>:is(ul,ol,blockquote,.wk-rich-active) li+li{margin-top:calc(var(--sp-1) + .2em)}
+:is(.answer .md,.md.answer-preview,.wk-prose .md):not([data-writing])>ol>li+li{margin-top:calc(var(--sp-2) + .2em)}
+
 /* --- 위키 ------------------------------------------------------------------------------------------------------- */
 /* head, text, editor, preview and foot share --wk-pad, so 읽기 / 편집 / 나란히 keep one left edge and one width */
 :root[data-width] .wk-page{--wk-gut:var(--wl-gut);--wk-pad:max(var(--wk-gut),calc((100cqw - var(--wl-page)) / 2))}

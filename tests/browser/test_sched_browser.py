@@ -149,7 +149,8 @@ def test_empty_mail_period_and_read_limits_are_distinct_in_run_history(tmp_path)
             "result": "ok", "word": sched_run.WORDS["ok"], "calls": int(bool(included)),
             "pages": {"created": [], "updated": [], "proposed": [], "skipped": []},
             "error": None, "undone": False, "can_undo": False,
-            "mail": {"available": 85, "period": period, "total": total, "included": included,
+            "mail": {"available": 95 if included else 85, "period": period, "total": total, "included": included,
+                     **({"excluded_folders": 10} if included else {}),
                      "truncated": total > included, "undated": 0, "unreadable": 0},
         })
     with opened(project, "agent/jobs") as page:
@@ -158,4 +159,5 @@ def test_empty_mail_period_and_read_limits_are_distinct_in_run_history(tmp_path)
         empty, limited = page.evaluate("Array.from(document.querySelectorAll('.ag-run .ag-mail'), e => e.innerText)")
         assert "기간 밖 85통" in empty and "해당 기간에 받은 메일이 없습니다" in empty and "분량 제한" not in empty
         assert "전체 기간" in limited and "본문 80통 발췌" in limited and "분량 제한 5통" in limited
+        assert "보낸 편지함 등 10통" in limited and "보낸 편지함" not in empty
         assert "기간 밖" not in limited and "날짜 미상" not in limited

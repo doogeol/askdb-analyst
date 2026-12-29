@@ -27,7 +27,11 @@
 .kw-t{--kw-c:var(--kw-name);font-family:var(--mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:.92em}
 /* inside bold or a link the cue stays, the colour follows the run */
 :is(strong,b) .kw{font-weight:700}
-.md-link .kw,a .kw{color:inherit}
+.md-link .kw,a .kw,.md-color .kw{color:inherit}
+@media screen and (forced-colors:none){
+:root[data-kw=on] :is(.answer,.wk-prose) .md .md-key-phrase:not(.md-color *,mark *){color:color-mix(in srgb,var(--kw-key) var(--kw-mix),var(--kw-ink))}
+:root[data-kw=on]:not([data-kw-strength=low]) :is(.answer,.wk-prose) .md .kw-auto:is(.kw-t,.kw-n){font-weight:var(--kw-weight)}
+}
 :root[data-kw=off] .kw{color:inherit;font:inherit;text-decoration:none;background:transparent;border:0;padding:0}
 
 /* 찾기 and search snippets keep their own look: a background mark, never a keyword colour */

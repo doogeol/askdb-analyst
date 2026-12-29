@@ -182,6 +182,18 @@ export const QUOTED_SOURCE = "「([^」\\n]{1,40})」|“([^”\\n]{1,40})”";
 export const TOKEN_SOURCE = "(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?(?![A-Za-z0-9_])";
 export const GUARD_SOURCE = "https?://[^ \\n]+|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|(?<![A-Za-z0-9_.~:-])[A-Za-z0-9_.~:-]*[/\\\\][^ \\n]*|\\[[0-9]{1,2}(?:, ?[0-9]{1,2})*\\]|\\[S[0-9]{1,2}\\]";
 
+// Extra cues for narrative text only. Never infer these from code, URLs or card labels.
+const KEY_TERM = "(?<![가-힣A-Za-z0-9_])(?:펌웨어(?: 업데이트| 요구사항)?|소프트웨어 요구사항|디바이스 드라이버|장치 연결|상태 전이|인터럽트|우선순위|운영체제"
+  + "|응답 (?:시간|속도)|처리 시간|병목 구간|근본 원인|해결 방안|검증 기준|변경 사항|배포 일정"
+  + "|후속 조치|담당자|(?:회신|제출|검토|처리) 기한|마감일|목표 일정|위험 요소|의사 결정|요구사항|동기화|재시도|저장 위치|매출액|영업이익|전환율|재구매율)";
+const ISSUE = "(?<![가-힣A-Za-z0-9_])(?:메모리 누수|데이터 손실|응답 지연|시간 초과|교착 상태|차단|누락|중단|미해결)";
+const RESULT = "(?<![가-힣A-Za-z0-9_])(?:최종 결정|권고 사항|승인|보류|확정|권장|합의)";
+const TOPIC = "(?:^|[.!?] +)([가-힣]{2,10})(?=[:：] |(?:은|는) )";
+const PROSE = [[KEY_TERM, "k"], [ISSUE, "w"], [RESULT, "d"]]
+  .map(([pattern, kind]) => [new RegExp(pattern + TAIL_SOURCE, "g"), kind]);
+const TOPICS = new RegExp(TOPIC, "g");
+const FOCUS = new RegExp("(?:핵심은|관건은|목표는|원인은|중요한 것은|필요한 것은) +([가-힣]{2,12}(?: [가-힣]{2,12})?)(?=입니다|이다|이며|이므로|이었습니다)", "g");
+
 const NUM = new RegExp(NUM_SOURCE, "g");
 const WARN = new RegExp(WARN_SOURCE + TAIL_SOURCE, "g");
 const DECIDE = new RegExp(DECIDE_SOURCE + TAIL_SOURCE, "g");
@@ -197,7 +209,7 @@ export const PRIORITY = { w: 0, d: 1, n: 2, k: 3, t: 4 };
 // (an address, a path, an e-mail address, an evidence number).
 const UNBROKEN = /\S{300}/;  // no auto marks in words like this (data or an address), as md.py's _UNBROKEN
 
-export function candidates(text, known = names) {
+export function candidates(text, known = names, prose = false) {
   const value = String(text ?? "");
   if (UNBROKEN.test(value)) return [];  // the guard pattern is quadratic on one long unbroken word
   const guarded = [...value.matchAll(GUARD)].map((m) => [m.index, m.index + m[0].length]);
@@ -219,6 +231,24 @@ export function candidates(text, known = names) {
       if (m[0].length >= 3 && known.has(m[0].toLowerCase())) add(m.index, m.index + m[0].length, "t");
     }
   }
+  if (prose) {
+    for (const [pattern, kind] of PROSE) {
+      for (const m of value.matchAll(pattern)) add(m.index, m.index + m[0].length, kind);
+    }
+    for (const m of value.matchAll(FOCUS)) {
+      const end = m.index + m[0].length;
+      add(end - m[1].length, end, "k");
+    }
+    // A label or a repeated sentence subject can be specific to this document.
+    const seen = new Map();
+    for (const m of value.matchAll(TOPICS)) {
+      const term = m[1], end = m.index + m[0].length;
+      if (/[：:]/.test(value[end]) || seen.has(term)) {
+        const start = seen.get(term) ?? end - term.length;
+        add(start, start + term.length, "k");
+      } else seen.set(term, end - term.length);
+    }
+  }
   found.sort((a, b) => a.start - b.start || PRIORITY[a.kind] - PRIORITY[b.kind] || b.end - a.end);
   const kept = [];
   for (const one of found) {
@@ -236,8 +266,26 @@ export function candidates(text, known = names) {
 export const wordCount = (text) => String(text ?? "").split(/[ \n\t]+/).filter(Boolean).length;
 export const room = (words) => Math.min(MAX_AUTO, Math.max(1, Math.floor(words * AUTO_SHARE)));
 
-// The marks a paragraph keeps: the switched-off kinds go, then the most important first up to its room,
-// given back in text order. `found`: [{start, end, kind, ...}] from candidates().
+// In prose, leave room for both the topic and its evidence. Prefer distinct
+// terms, then vary their kinds before filling any remaining places.
+export function chooseProse(found, words, explicit, given = prefs) {
+  if (explicit || given.strength === "low") return choose(found, words, given);
+  const kinds = new Set(), terms = new Set(), first = [], rest = [];
+  for (const one of found) {
+    if (!kindOn(one.kind, given) || terms.has(one.term)) continue;
+    terms.add(one.term);
+    (kinds.has(one.kind) ? rest : first).push(one);
+    kinds.add(one.kind);
+  }
+  const rank = (a, b) => "wkntd".indexOf(a.kind) - "wkntd".indexOf(b.kind);
+  // A short paragraph can carry a risk, a subject and an important figure.
+  const distinct = Math.min(first.length, words >= 7 ? 3 : words >= 5 ? 2 : 1);
+  const cap = Math.min(MAX_AUTO, Math.max(distinct, Math.ceil(words / (given.strength === "high" ? 4 : 6))));
+  const kept = new Set([...first.sort(rank), ...rest].slice(0, cap));
+  return found.filter((one) => kept.has(one));
+}
+
+// The compact density for labels, manually annotated paragraphs and the low strength.
 export function choose(found, words, given = prefs) {
   const allowed = found.filter((one) => kindOn(one.kind, given));
   const order = [...allowed].sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind]);

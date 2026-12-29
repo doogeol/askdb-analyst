@@ -170,3 +170,22 @@ def test_short_date_notation(instruction, start, stop):
 def test_malformed_or_unsupported_anchor_requires_help(instruction):
     with pytest.raises(sched.SchedError, match="지난 24시간"):
         window(instruction, NOW)
+
+
+@pytest.mark.parametrize(("instruction", "start", "stop"), [
+    ("받은 메일을 정리하고 내일 회신할 일 표시", None, None),
+    ("어제 받은 메일 중 오늘 회신할 일", dt(2026, 1, 1), dt(2026, 1, 2)),
+    ("지난 24시간 메일 중 금일 답장이 필요한 건", NOW - timedelta(days=1), NOW),
+    ("받은 메일 중 오늘 오전 10시에 처리해야 하는 일", None, None),
+    ("오늘 메일 요약", dt(2026, 1, 2), NOW),
+    ("내일 받은 메일 요약", NOW, NOW),
+    ("오늘 회신한 메일 정리", dt(2026, 1, 2), NOW),
+    ("오늘 답장 받은 메일 정리", dt(2026, 1, 2), NOW),
+])
+def test_action_deadlines_do_not_replace_receive_dates(instruction, start, stop):
+    assert window(instruction, NOW)[:2] == (start, stop)
+
+
+def test_ambiguous_reply_dates_still_require_a_single_period():
+    with pytest.raises(sched.SchedError):
+        window("어제 받은 메일 중 오늘 회신한 메일 정리", NOW)

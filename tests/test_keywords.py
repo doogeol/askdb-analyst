@@ -398,3 +398,44 @@ def test_markdown_reads_the_same_marks_as_split(tmp_path):
       return b ? b.inline.map((n) => n.type === "kw" ? { kind: n.kind, text: n.text } : { text: n.text }) : []; }));""", L=lines)
     for source, parts in zip(lines, theirs):
         assert parts == K.split(source)[0], source
+
+
+@needs_js
+def test_contextual_marks_in_prose_are_read_only_and_match_the_server(tmp_path):
+    from askdb import md
+
+    paragraphs = [
+        "펌웨어 업데이트는 장치 연결을 확인합니다. 회신 기한은 12월 24일입니다.",
+        "배포 일정은 내일 확정합니다. 회신 기한과 담당자를 다시 확인합니다.",
+        "운영체제는 장치를 관리합니다. 운영체제는 여러 응용 프로그램을 실행합니다.",
+        "응답 시간은 200ms에서 100ms로 단축했습니다. 오류가 줄어들었습니다.",
+        "문의는 user@example.invalid 또는 https://local.invalid/펌웨어 경로를 이용합니다.",
+        "이제 다시 시작할 수 있습니다. 여기에 이어서 적어 주세요.",
+        "메모리 누수가 생기면 장치가 멈춥니다. 재시작 전에 로그 파일을 확인하세요.",
+        "이 공정에서 중요한 것은 온도 분산입니다.",
+        "가장 큰 원인은 부품 편차입니다.",
+    ]
+    [browser, special] = js(tmp_path, r"""
+      const spans = (node) => typeof node === "string" ? [] : (node.cls || "").includes("kw-auto")
+        ? [[node.cls.split(" ")[1].slice(3), node.kids.join("")]] : node.kids.flatMap(spans);
+      const marks = (s) => draw(s).flatMap(spans);
+      const sample = ":color[12.5%](red) **지연 원인**과 `펌웨어` [장치 연결](https://a.b)";
+      out(P.map(marks));
+      const a = [marks(sample), JSON.stringify(draw(sample)).includes("md-key-phrase")];
+      for (const mode of ["model", "off"]) { K.setPrefs({mode}); a.push(marks(P[0])); }
+      K.setPrefs({kinds: {n: false}}); a.push(marks(P[0]));
+      out(a);
+    """, P=paragraphs)
+    for text, marks in zip(paragraphs, browser):
+        runs = md.inline(text)
+        plan = md.auto_plan(runs)
+        assert marks == [[m["kind"], runs[i]["text"][m["start"]:m["end"]]] for i in plan for m in plan[i]]
+    assert ["k", "펌웨어 업데이트"] in browser[0] and ["n", "12월 24일"] in browser[0]
+    assert any(word == "배포 일정" for _, word in browser[1])
+    assert browser[2].count(["k", "운영체제"]) == 1
+    assert ["w", "오류"] in browser[3] and ["n", "200ms"] in browser[3]
+    assert browser[4] == browser[5] == []
+    assert ["w", "메모리 누수"] in browser[6]
+    assert ["k", "온도 분산"] in browser[7] and ["k", "부품 편차"] in browser[8]
+    assert special[:4] == [[], True, [], []]
+    assert special[4] and all(kind != "n" for kind, _ in special[4])

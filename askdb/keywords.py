@@ -167,6 +167,17 @@ GUARD_SOURCE = ("https?://[^ \\n]+|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-
                 "|\\[[0-9]{1,2}(?:, ?[0-9]{1,2})*\\]|\\[S[0-9]{1,2}\\]")
 
 # `$` in a lookahead means the end of the text in both engines (no MULTILINE here, none in JS).
+KEY_TERM = ("(?<![가-힣A-Za-z0-9_])(?:펌웨어(?: 업데이트| 요구사항)?|소프트웨어 요구사항|디바이스 드라이버|장치 연결|상태 전이|인터럽트|우선순위|운영체제"
+            "|응답 (?:시간|속도)|처리 시간|병목 구간|근본 원인|해결 방안|검증 기준|변경 사항|배포 일정"
+            "|후속 조치|담당자|(?:회신|제출|검토|처리) 기한|마감일|목표 일정|위험 요소|의사 결정|요구사항|동기화|재시도|저장 위치|매출액|영업이익|전환율|재구매율)")
+ISSUE = "(?<![가-힣A-Za-z0-9_])(?:메모리 누수|데이터 손실|응답 지연|시간 초과|교착 상태|차단|누락|중단|미해결)"
+RESULT = "(?<![가-힣A-Za-z0-9_])(?:최종 결정|권고 사항|승인|보류|확정|권장|합의)"
+TOPIC = "(?:^|[.!?] +)([가-힣]{2,10})(?=[:：] |(?:은|는) )"
+_PROSE = [(re.compile(pattern + TAIL_SOURCE), kind) for pattern, kind in
+          ((KEY_TERM, "k"), (ISSUE, "w"), (RESULT, "d"))]
+_TOPICS = re.compile(TOPIC)
+_FOCUS = re.compile("(?:핵심은|관건은|목표는|원인은|중요한 것은|필요한 것은) +([가-힣]{2,12}(?: [가-힣]{2,12})?)(?=입니다|이다|이며|이므로|이었습니다)")
+
 _NUM = re.compile(NUM_SOURCE)
 _WARN = re.compile(WARN_SOURCE + TAIL_SOURCE)
 _DECIDE = re.compile(DECIDE_SOURCE + TAIL_SOURCE)
@@ -190,7 +201,7 @@ def known_names(names) -> frozenset[str]:
     return frozenset(kept)
 
 
-def candidates(text, names: frozenset[str] = frozenset()) -> list[dict]:
+def candidates(text, names: frozenset[str] = frozenset(), *, prose=False) -> list[dict]:
     value = str(text or "")
     guarded = [(m.start(), m.end()) for m in _GUARD.finditer(value)]
     found: list[dict] = []
@@ -215,6 +226,20 @@ def candidates(text, names: frozenset[str] = frozenset()) -> list[dict]:
         for m in _TOKEN.finditer(value):
             if len(m.group(0)) >= 3 and m.group(0).lower() in names:
                 add(m.start(), m.end(), "t")
+    if prose:
+        for pattern, kind in _PROSE:
+            for m in pattern.finditer(value):
+                add(m.start(), m.end(), kind)
+        for m in _FOCUS.finditer(value):
+            add(m.start(1), m.end(1), "k")
+        seen = {}
+        for m in _TOPICS.finditer(value):
+            term = m[1]
+            if value[m.end()] in "：:" or term in seen:
+                start = seen.get(term, m.start(1))
+                add(start, start + len(term), "k")
+            else:
+                seen[term] = m.start(1)
     found.sort(key=lambda one: (one["start"], PRIORITY[one["kind"]], -one["end"]))
     kept: list[dict] = []
     for one in found:
@@ -232,6 +257,26 @@ def word_count(text) -> int:
 
 def room(words: int) -> int:
     return min(MAX_AUTO, max(1, int(words * AUTO_SHARE)))
+
+
+def choose_prose(found, words, explicit, prefs=None):
+    """Mirror keywords.js chooseProse. Respect a manually marked paragraph and the low setting."""
+    given = normalize(prefs)
+    if explicit or given["strength"] == "low":
+        return choose(found, words, given)
+    kinds, terms, first, rest = set(), set(), [], []
+    for one in found:
+        if given["kinds"].get(one["kind"]) is False or one["term"] in terms:
+            continue
+        terms.add(one["term"])
+        (rest if one["kind"] in kinds else first).append(one)
+        kinds.add(one["kind"])
+    step = 4 if given["strength"] == "high" else 6
+    distinct = min(len(first), 3 if words >= 7 else 2 if words >= 5 else 1)
+    cap = min(MAX_AUTO, max(distinct, (words + step - 1) // step))
+    first.sort(key=lambda one: "wkntd".index(one["kind"]))
+    kept = {id(one) for one in (first + rest)[:cap]}
+    return [one for one in found if id(one) in kept]
 
 
 def choose(found: list[dict], words: int, prefs: dict | None = None) -> list[dict]:

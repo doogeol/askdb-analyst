@@ -241,3 +241,37 @@ def test_references_remain_attached_to_the_right_subjects():
     for malformed in ("답 [M1, M90]", "[M1]", "요약할 수 없습니다."):
         with pytest.raises(SchedError):
             sched_answer.mail_text(data, malformed)
+
+
+@pytest.mark.parametrize("instruction, expected", [
+    ("매일 아침 7시에 전자 우편 요약해 줘", True),
+    ("받은 메일 주요 내용을 알려 줘", True),
+    ("어제 받은 메일의 핵심과 회신 기한을 알려줘", True),
+    ("메일 내용 분석해서 보고해줘", True),
+    ("아웃룩 메일 내용 보고해 줘", True),
+    ("받은 메일 수 통계 분석", False),
+    ("이메일 발신자별 건수 집계", False),
+    ("메일 서버 오류 분석", False),
+    ("메일 서버 오류의 핵심 원인을 알려줘", False),
+    ("이메일 시스템 매뉴얼의 주요 내용을 알려줘", False),
+    ("어제 받은 메일을 분석해 줘", True),
+    ("업무 내용을 보고해 줘", False),
+    ("이번 주 판매 보고서 분석", False),
+])
+def test_summary_intent_does_not_take_over_statistics_or_wiki(instruction, expected):
+    job = {"kind": "ask", "instruction": instruction, "inputs": {"wiki": [], "sources": ["inbox"]}}
+    assert sched_answer.wants_bodies(job) is expected
+    assert not sched_answer.wants_bodies({**job, "inputs": {"wiki": ["일정"], "sources": []}})
+
+
+@pytest.mark.parametrize("answer", [
+    "조회된 메일이 없습니다. [M1]", "메일 본문을 읽을 수 없습니다. [M1]", "네. [M1]",
+    "## 핵심 요약\n\n- 해당 기간에 받은 메일이 없습니다. [M1]",
+])
+def test_citation_alone_cannot_turn_a_denial_into_a_success(answer):
+    from askdb.sched import SchedError
+    data = {"headers": [{"date": "", "subject": "검토", "ref": "M1"}], "total": 1, "included": 1,
+            "undated": 0, "unreadable": 0, "truncated": False, "period": "오늘"}
+    with pytest.raises(SchedError, match="본문"):
+        sched_answer.mail_text(data, answer)
+    assert "회신할 일은 없습니다" in sched_answer.mail_text(data, "출하가 승인됐으며 회신할 일은 없습니다. [M1]")

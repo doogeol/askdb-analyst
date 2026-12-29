@@ -616,15 +616,17 @@ def auto_plan(runs: list[dict], names=frozenset(), prefs: dict | None = None) ->
     mark or a picture."""
     found = []
     for index, run in enumerate(runs):
-        if run.get("code") or run.get("href") or run.get("kw") or "image" in run or "local" in run:
+        if run.get("code") or run.get("href") or run.get("kw") or run.get("color") or "image" in run or "local" in run:
             continue
         if _UNBROKEN.search(run["text"]):  # keywords' guard pattern is quadratic on one long unbroken word
             continue
-        found += [{**one, "index": index} for one in keywords.candidates(run["text"], names)]
+        for one in keywords.candidates(run["text"], names, prose=True):
+            found.append({**one, "index": index, "term": run["text"][one["start"]:one["end"]]})
     if not found:
         return {}
     plan: dict[int, list[dict]] = {}
-    for one in keywords.choose(found, keywords.word_count("".join(run["text"] for run in runs)), prefs):
+    words = keywords.word_count("".join(run["text"] for run in runs))
+    for one in keywords.choose_prose(found, words, any(run.get("kw") for run in runs), prefs):
         plan.setdefault(one["index"], []).append(one)
     return plan
 

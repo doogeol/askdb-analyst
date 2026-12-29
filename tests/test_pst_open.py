@@ -358,7 +358,7 @@ def test_a_period_leaves_old_mail_out(tmp_path):
 
 def test_since_a_date():
     assert M.since_ticks({"since": "2026-01-01"}) == int(
-        (dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc) - dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)
+        (dt.datetime(2026, 1, 1).astimezone() - dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)
          ).total_seconds()) * 10_000_000
     assert M.since_ticks({"months": 12}, dt.date(2026, 12, 16)) == M.since_ticks({"since": "2025-12-01"})
     assert M.since_ticks({"since": "nonsense"}) is None and M.since_ticks(None) is None
@@ -521,3 +521,27 @@ def test_check_says_a_lock_with_its_detail(tmp_path, monkeypatch):
         found = post(c, "/api/projects/p/sources/mailbox-check", {"target": str(box)}).json()
         assert found["locked"] and found["problem"] == PO.SHARING
         assert found["detail"] == "Windows 오류 32 · C:\\Users\\me\\me.pst" and "folders" not in found
+
+
+def test_pst_since_local_midnight_includes_the_first_message(tmp_path):
+    today = dt.datetime(2026, 12, 16)
+    before, first = note(1, "어제"), note(2, "오늘")
+    before._props[mailbox.DELIVERED] = ft((today - dt.timedelta(seconds=1)).astimezone())
+    first._props[mailbox.DELIVERED] = ft(today.astimezone())
+    archive = Fake(tmp_path, [before, first])
+    result = mailbox.sync(tmp_path / "store", "mail", "Outlook.pst", archive.path, opener=archive.open,
+                          read_header=archive.header, scope={"since": today.date().isoformat()})
+    assert result["summary"]["mails"] == 1 and archive.reads == [2]
+
+
+def test_interrupted_pst_format_upgrade_still_rereads_the_pending_folder(tmp_path, monkeypatch):
+    archive = Fake(tmp_path, [note(1, "받은 메일")], marks=7)
+    store = tmp_path / "store"
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "FORMAT", 1)
+        assert archive.sync(store)["summary"]["new"] == 1
+    stopped = mailbox.sync(store, "mail", "Outlook.pst", archive.path, opener=archive.open,
+                           read_header=archive.header, cancelled=lambda: True)
+    assert stopped["summary"]["state"] == "cancelled"
+    assert archive.sync(store)["summary"]["modified"] == 1
+    assert archive.reads == [1]

@@ -208,10 +208,12 @@ function runHint(run, kind, reason) {
   if (!run) return null;
   if (run.mail) {
     const { period, available, total, included, undated, unreadable, truncated } = run.mail;
-    const outside = available - total - undated;
+    const folders = run.mail.excluded_folders || 0;
+    const outside = available - total - undated - folders;
     // A clipped excerpt still counts as read. Only count whole messages omitted by the limit here.
     const limited = total - included - unreadable;
     const excluded = [
+      folders > 0 && `보낸 편지함 등 ${num(folders)}통`,
       outside > 0 && `기간 밖 ${num(outside)}통`,
       undated > 0 && `날짜 미상 ${num(undated)}통`,
       unreadable > 0 && `본문 없음 또는 읽기 실패 ${num(unreadable)}통`,

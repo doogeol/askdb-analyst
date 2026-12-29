@@ -827,17 +827,23 @@ const wikiText = (node) => `[[${node.target}${node.heading ? `#${node.heading}` 
 // The auto marks of one block are chosen together, so its caps hold for the whole paragraph.
 function autoPlan(nodes) {
   const all = [];
+  let explicit = false;
   const walk = (list) => {
     for (const node of list) {
+      if (node.type === "kw") explicit = true;
       if (node.type === "text") {
-        for (const one of kw.candidates(node.text)) all.push({ ...one, node });
-      } else if (node.children && node.type !== "link") walk(node.children);
+        for (const one of kw.candidates(node.text, undefined, true)) {
+          all.push({ ...one, node, term: node.text.slice(one.start, one.end) });
+        }
+      } else if (node.children && node.type !== "link" && node.type !== "color") {
+        walk(node.children);
+      }
     }
   };
   walk(nodes);
   if (!all.length) return null;
   const plan = new Map();
-  for (const one of kw.choose(all, kw.wordCount(plainText(nodes)))) {
+  for (const one of kw.chooseProse(all, kw.wordCount(plainText(nodes)), explicit)) {
     if (!plan.has(one.node)) plan.set(one.node, []);
     plan.get(one.node).push(one);
   }
@@ -879,7 +885,15 @@ function inlineNodes(nodes, ctx, zone = "plain", plan = null) {
           onkeydown: (event) => { if (event.key === "Enter" && !event.isComposing) open(event); } },
           inlineNodes(node.children, ctx, "plain"));
       }
-      default: return h(node.type, null, inlineNodes(node.children, ctx, zone, plan));  // strong, em, del
+      case "strong": {
+        // Give short, author-emphasised phrases a screen cue without inserting
+        // more text nodes into the editor, copies or exported HTML.
+        const [child] = node.children;
+        const cue = zone === "prose" && ctx.keywords !== false && kw.autoOn() && node.children.length === 1
+          && child.type === "text" && child.text.length <= 28 && !plan?.has(child);
+        return h("strong", cue ? { class: "md-key-phrase" } : null, inlineNodes(node.children, ctx, zone, plan));
+      }
+      default: return h(node.type, null, inlineNodes(node.children, ctx, zone, plan));  // em, del
     }
   });
 }

@@ -986,7 +986,7 @@ class Run:
             self.counts["corrupt"] += 1
             return (item.id, folder_id, signature, identity, 0, True, None, None, None, None, None, None, None, None,
                     None, None, None, None, path), []
-        lines, has_key, redacted, pieces = ingest.split_document(body)
+        lines, has_key, redacted, pieces = ingest.split_document(body, wrap_after=mailbox.HEADER_LINES)
         if redacted:
             notes.append("비밀값 가림")
         date = (row["date"] or "")[:10]

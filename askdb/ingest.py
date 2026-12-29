@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
@@ -498,13 +499,28 @@ def walk(root: Path, exclude: list[str], unreadable: list | None = None):
                 yield path, rel, None
 
 
-def split_document(body: str) -> tuple[int, bool, list[int], list[tuple[int, int, str]]]:
+def split_document(body: str, *, wrap_after: int | None = None) -> tuple[int, bool, list[int], list[tuple[int, int, str]]]:
     """(lines, whether it holds a private key, the redacted line numbers, the chunks as (first line,
     last line, redacted text)) of one document: every document is cut the same way."""
     lines = body.splitlines()
     count, has_key = len(lines), "BEGIN " in body and "PRIVATE KEY" in body
     body, redacted = redact(body, keep_lines=True)
     lines = body.splitlines()
+    # Outlook can flatten a long HTML reply into one line. Reflow only the body,
+    # after masking, keeping the fixed header positions and whole tokens intact.
+    if wrap_after is not None and any(len(line) > CHUNK_CHARS for line in lines[wrap_after:]):
+        wrap = textwrap.TextWrapper(width=CHUNK_CHARS, break_long_words=False, break_on_hyphens=False,
+                                    expand_tabs=False, replace_whitespace=False)
+        marked, redacted = set(redacted), []
+        original, lines = lines, []
+        for number, line in enumerate(original, 1):
+            if number in marked:
+                redacted.append(len(lines) + 1)
+            if number > wrap_after and len(line) > CHUNK_CHARS:
+                lines.extend(wrap.wrap(line) or [""])
+            else:
+                lines.append(line)
+        count = len(lines)
     pieces: list[tuple[int, int, str]] = []
     start = 0
     while start < len(lines):
