@@ -320,8 +320,38 @@ export function useDialog({ initial = "", asDefault = false, report = null, chec
 
 // --- the first run (§2.2 block 1) --------------------------------------------------------------
 
-// The first block of the screen without a project. Null unless the server says it is the first run.
-export function firstRunBlock(status) {
+const fixedLocation = (status) => ["cli", "env"].includes(status?.data?.origin);
+
+export function changeStorage(status) {
+  if (fixedLocation(status)) return toast(PINNED);
+  if (!status.projects.length) return useDialog({ title: "저장 위치 변경", initial: status.workspace });
+  const dialog = openDialog({
+    title: "저장 위치 변경",
+    body: h("div", { class: "stack" },
+      pathLine(status.workspace, "dl-current"),
+      h("p", null, `프로젝트 ${num(status.projects.length)}개가 이 위치를 함께 사용합니다.`),
+      h("div", { class: "stack" },
+        btn("모든 프로젝트를 새 폴더로 옮기기", () => moveWizard(), { kind: "primary", attrs: { "data-key": "dl-move" } }),
+        h("p", { class: "help" }, "모든 프로젝트와 대화, 위키를 함께 옮깁니다. 이전 위치에는 사본이 남습니다.")),
+      h("div", { class: "stack" },
+        btn("다른 폴더 사용하기", () => useDialog(), { attrs: { "data-key": "dl-use" } }),
+        h("p", { class: "help" }, "현재 데이터는 그대로 두고 선택한 폴더를 엽니다. 빈 폴더에서는 새로 시작합니다."))),
+    footer: [btn("취소", () => dialog.close())],
+  });
+  return dialog;
+}
+
+export function locationRow(status) {
+  if (!status?.workspace) return null;
+  return h("div", { class: "dl-location" },
+    h("div", { class: "grow" }, h("span", { class: "help" }, "프로젝트 저장 위치"),
+      h("div", { class: "dl-path-text", translate: "no", dir: "ltr" }, status.workspace)),
+    fixedLocation(status) ? h("p", { class: "help" }, PINNED)
+      : btn("저장 위치 변경", () => changeStorage(status), { kind: "small", glyph: "folder-open", attrs: { "data-key": "dl-change" } }));
+}
+
+// Only the first launch has the inline location choices. Keep project creation in sync with them.
+export function firstRunBlock(status, onChoice = () => {}, onSaved = () => {}) {
   if (!status?.data?.first_run) return null;
   seq += 1;
   const name = `dl-where-${seq}`;
@@ -347,6 +377,7 @@ export function firstRunBlock(status) {
       h("div", { class: "dl-actions" }, start, h("p", { class: "help" }, "나중에 설정에서 바꿀 수 있습니다."))));
 
   function sync() {
+    onChoice(picked("other"));
     start.disabled = picked("other") && !field.ready();
     start.textContent = picked("other") && field.kind() === "workspace" ? "이 데이터 열기" : "이 위치 사용";
   }
@@ -368,7 +399,8 @@ export function firstRunBlock(status) {
     if (reply.restart) await reopen(notes, boot);
     else {  // the default stays, and the picker is not shown again: the rest of the screen goes on
       block.remove();
-      document.querySelector("#v-welcome input")?.focus();
+      onSaved();
+      document.querySelector("#project-name")?.focus();
     }
   }
   start.addEventListener("click", (e) => { e.preventDefault(); busy(start, go); });
@@ -424,7 +456,7 @@ export function setupScreen(status) {
     await reopen(wait, boot);
   });
 
-  const pinned = status.data.origin === "cli" || status.data.origin === "env";  // every other way out is refused
+  const pinned = fixedLocation(status);  // every other way out is refused
   // An unfinished move is answered first (it outranks any setting): only its own way out, and 다시 확인.
   const pending = setup.state === "incoming" || setup.state === "lost";
   const extra = setup.state === "incoming" ? btn("취소하고 원래대로", recover("rollback"), { attrs: { "data-key": "dl-rollback" } })

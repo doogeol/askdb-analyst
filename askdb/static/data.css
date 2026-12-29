@@ -1,5 +1,9 @@
 /* 저장 위치: the first-run block, the setup screen, the 설정 card and the dialog (data.js). Tokens of app.css only;
    a path wraps wherever it must and is never cut; no meaning by colour alone (every state has a glyph and words). */
+.dl-location{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-4);padding-block:var(--sp-3);border-block:1px solid var(--line);min-width:0}
+.dl-location>.grow{min-width:0;flex:1 1 14rem}
+.dl-location .help{margin:0}
+.src-start>.dl-location{margin-bottom:var(--sp-4)}
 .dl-path{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);min-width:0}
 .dl-path-text{min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-all;color:var(--ink);font:var(--f-code)}
 .dl-meta,.dl-sentence{font:var(--f-ui);color:var(--ink2);overflow-wrap:anywhere}

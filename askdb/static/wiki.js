@@ -585,10 +585,14 @@ function paintHead() {
   paintHeadActions();
 }
 
+// The four built-in sections exist even in a new project. A folder the user created
+// must stay in the tree even before the first page is saved.
+const blankWiki = () => !!data && !data.pages.length && !data.folders?.some((f) => !f.system) && !building();
+
 function paintHeadActions() {
   if (!head) return;
   // The empty state has its own button; a running build has its card.
-  const shown = !!data && data.pages.length > 0 && !building();
+  const shown = !!data && !blankWiki() && !building();
   // The 52 px bar of the app mode holds an icon button; the words are in its label and tip.
   const build = (e) => openBuild(e.currentTarget);
   let button = false;
@@ -609,7 +613,7 @@ export function paint() {
 
 function paintBody() {
   side.hidden = !app.state.project || !data;
-  side.classList.toggle("unused", !!data && !data.pages.length && !building());
+  side.classList.toggle("unused", blankWiki());
   if (!app.state.project) { show(skeleton()); return; }
   if (!data) {
     show(failed ? h("div", { class: "wk-pad" }, errorCallout(failed, "위키를 불러오지 못했습니다."),
@@ -617,7 +621,7 @@ function paintBody() {
         { attrs: { "data-key": "wk-retry" } }))) : skeleton());
     return;
   }
-  if (!data.pages.length && !building()) { paintEmpty(); paintList(); return; }
+  if (blankWiki()) { paintEmpty(); paintList(); return; }
   show(grid);
   paintCard();
   paintList();
@@ -628,18 +632,25 @@ function show(node) {
   if (body.firstChild !== node || body.childElementCount !== 1) fill(body, node);
 }
 
+function createActions(folder, first = false) {
+  return h("div", { class: "wk-create" },
+    btn("노트 추가", () => tree.newNote({ folder }), { kind: "primary", glyph: "plus",
+      attrs: { "data-key": first ? "wk-new-note" : "wk-empty-new" } }),
+    btn("폴더 추가", () => tree.newFolder({ parent: folder }), { glyph: "folder-plus",
+      attrs: { "data-key": first ? "wk-new-folder" : "wk-empty-folder" } }));
+}
+
 function paintEmpty() {
   page = null;
   fill(col);   // not `main`: the page column and the info pane are built once and stay in it
   fill(body, h("div", { class: "wk-pad", "data-scroll": "wk-empty" }, emptyState({
-    glyph: "book", title: "자료를 읽고 위키를 만듭니다",
-    text: "문서에서 용어·규칙·주제를 뽑아 근거와 함께 정리합니다. 확정하기 전까지는 AI 초안으로 표시됩니다.",
-    extra: resultCard(),
+    glyph: "book", title: "위키 시작하기",
+    text: "자료를 등록하지 않아도 노트를 쓰고 폴더로 정리할 수 있습니다.",
+    extra: [createActions(undefined, true), resultCard()],
     actions: [btn("위키 만들기", (e) => openBuild(e.currentTarget),
-      { kind: "primary", glyph: "book", attrs: { "data-key": "wk-build" } }),
-    btn("새 노트", () => tree.newNote({}), { glyph: "plus", attrs: { "data-key": "wk-new-note" } }),
+      { kind: "small", glyph: "book", attrs: { "data-key": "wk-build" } }),
+    btn("AI에게 초안 시키기", () => assistNew(), { kind: "small", glyph: "spark", attrs: { "data-key": "wk-empty-ai" } }),
     newContentMenu(),
-    btn("AI에게 초안 시키기", () => assistNew(), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } }),
     data.trash?.count > 0 && btn(`휴지통 ${num(data.trash.count)}`, () => tree.openTrash(),
       { kind: "quiet", glyph: "trash", attrs: { "data-key": "wk-trash" } })],
   })));
@@ -1563,13 +1574,14 @@ function paintPage() {
       ? [phone && h("div", { class: "wk-head" }, btn("목록", () => { tree.clearFolder(); tree.paint(); paintPage(); },
         { kind: "quiet small only-app", glyph: "left", attrs: { "data-key": "wk-back" } })),
       emptyState({ glyph: "folder", title: folderLabel(folder), text: "비어 있습니다. 새 노트를 만들거나 문서를 여기로 옮기세요.",
-        actions: [openList(), btn("새 노트", () => tree.newNote({ folder }), { kind: "primary", glyph: "plus", attrs: { "data-key": "wk-empty-new" } }),
+        extra: createActions(folder),
+        actions: [openList(),
           btn("AI에게 초안 시키기", () => assistNew({ folder }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] })]
       : [emptyState({ glyph: "book", title: "문서를 열거나 새 노트를 만드세요",
         text: "직접 쓴 노트와 자료에서 정리한 문서를 서로 연결할 수 있습니다.",
-        actions: [openList(), btn("새 노트", () => tree.newNote({ folder: folder || undefined }),
-          { kind: "primary", glyph: "plus", attrs: { "data-key": "wk-empty-new" } }),
-        btn("AI에게 초안 시키기", () => assistNew({ folder: folder || undefined }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] }), wikiHome()]);
+        extra: createActions(folder || undefined),
+        actions: [openList(),
+          btn("AI에게 초안 시키기", () => assistNew({ folder: folder || undefined }), { glyph: "spark", attrs: { "data-key": "wk-empty-ai" } })] }), wikiHome()]);
     col.classList.remove("editing");
     layout();
     if (phone && !wasShown) col.querySelector("[data-key=wk-back]")?.focus({ preventScroll: true });

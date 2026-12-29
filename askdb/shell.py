@@ -199,7 +199,7 @@ class Shell:
                 self.conns[ident] = conn
             return conn
 
-    def open_connection(self, ident: str) -> None:
+    def open_connection(self, ident: str, path: str = "/") -> None:
         """From 연결 선택: the window that is there, or a new one and its link."""
         entry = self.config.get(ident)
         if entry is None:
@@ -207,11 +207,14 @@ class Shell:
         with self.lock:
             conn = self.conns.get(ident)
         if conn is not None and conn.windows:
-            conn.windows[0].show()
+            if path == "/":
+                conn.windows[0].show()
+            else:  # keep the open document and its edits in the original window
+                self.open_window(conn, path)
             return
         self.errors.pop(ident, None)
         conn = self.connection(ident, entry)
-        self.open_window(conn)
+        self.open_window(conn, path)
         threading.Thread(target=self.connect, args=(conn,), daemon=True).start()
 
     def save_entry(self, entry: dict) -> None:
@@ -609,6 +612,11 @@ class Shell:
             return None
         if name == "state":
             return self.state()
+        if name == "storage":
+            # Only the local server checks and changes a folder. No path crosses the bridge.
+            self.open_connection(deskconf.LOCAL_ID, "/#change-storage")
+            window.close()
+            return None
         if name in ("open", "open_one"):
             wanted = [str(ident) for ident in (args[0] if name == "open" else [args[0]])]
             if name == "open":
