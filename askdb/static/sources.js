@@ -4,7 +4,7 @@ import { h, icon, fill, btn, busy, callout, codeBlock, confirmDialog, duration, 
   when, withDiagnosis } from "./ui.js";
 import * as upload from "./upload.js";
 import { sourceDialog, openCatalog } from "./imgread.js";
-import { repointDialog } from "./data.js";
+import { locationRow, repointDialog } from "./data.js";
 import { OUTLOOK, cleanTyped, droppedPath, isRemote, osInfo, pathField, pathText, reveal } from "./picker.js";
 import * as repo from "./repo.js";
 import * as github from "./github.js";
@@ -620,13 +620,25 @@ function restingCard() {
   // An automatic sync that gave way is told in its history, not here.
   const cancelled = sync.cancelled && !automatic() && callout("info",
     h("p", null, warehouse.exists ? "동기화를 중지했습니다. 이전 데이터는 그대로입니다." : "동기화를 중지했습니다."));
+  // Repository snapshots have their own result schema. They do not rebuild the
+  // tables, metrics or problem list, and their skipped field contains rows.
+  if (justSynced && !failed && !cancelled && Array.isArray(sync.result?.published)) {
+    const { published, documents, needs_full: rebuild, skipped } = sync.result;
+    const changed = published.length ? `저장소 ${num(published.length)}개 반영 · 문서 ${num(documents ?? 0)}개`
+      : "새로 반영한 저장소가 없습니다.";
+    return h("div", { class: "card sync pad", "data-key": "sync-published" },
+      h("div", { class: "row" }, h("p", { class: "grow" }, changed),
+        warehouse.exists && btn("동기화 상세보기", () => syncDetails(), { attrs: { "data-key": "sync-detail" } })),
+      skipped?.length > 0 && h("p", { class: "help" }, `건너뛴 항목 ${num(skipped.length)}개`),
+      rebuild?.length > 0 && h("p", { class: "help" }, "남은 변경 사항을 반영하려면 ‘지금 동기화’를 누르세요."));
+  }
   const stats = (justSynced || partial) && sync.result;
   const why = stats && breakdown(stats.skipped_by_reason);
   const files = stats && (readingLine(stats) || filesLine(stats));
   const next = stats && h("div", { class: "row" },
     h("div", { class: "stats grow" }, [`표 ${num(stats.tables)}`, `문서 ${num(stats.docs)}`, `표 연결 ${num(stats.joins)}`,
       `계산식 ${num(stats.metrics)}`, docItemsOf(stats)].filter(Boolean).map((t) => h("span", { class: "chip" }, t)),
-    stats.problems.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
+    stats.problems?.length > 0 && h("span", { class: "chip crit" }, icon("warn"), `문제 ${stats.problems.length}`)),
     btn("동기화 상세보기", () => syncDetails(), { attrs: { "data-key": "sync-detail" } }),
     status?.ai.ready && (stats.tables || stats.docs) && !stats.mailbox_failures && !stats.failed_sources && btn("질문하러 가기", () => app.go("ask"), { kind: "primary", attrs: { "data-key": "go-ask" } }));
   if (!failed && !cancelled && !stats) return null;
@@ -1463,6 +1475,7 @@ function paintList() {
     fill(list, h("section", { class: "src-start", "aria-label": "자료 종류" },
       h("h2", null, "어떤 자료를 분석할까요?"),
       h("p", { class: "help" }, "원본은 그대로 두고 표와 문서를 읽습니다. 자료는 나중에 더 추가할 수 있어요."),
+      locationRow(app.state.status),
       h("div", { class: "src-choices" }, sourceChoices("start-kind", (type) => openAdd({ type })))));
     return;
   }

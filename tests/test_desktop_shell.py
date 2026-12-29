@@ -490,3 +490,19 @@ def test_webview2_is_told_that_no_host_but_this_pc_exists():
     own = {winlayer.WEBVIEW2_ARGUMENTS: "--host-resolver-rules=\"MAP x y\""}
     winlayer.webview2_arguments(own)
     assert own[winlayer.WEBVIEW2_ARGUMENTS] == "--host-resolver-rules=\"MAP x y\""
+
+
+def test_storage_action_opens_only_local_and_leaves_existing_window_alone(tmp_path, servers):
+    def scenario(layer, app):
+        [launcher] = layer.windows
+        launcher.say("storage")
+        until(lambda: len(layer.windows) == 2 and layer.windows[1].url)
+        first = layer.windows[1]
+        assert first.url.endswith("ticket=t#change-storage")
+        assert launcher.closed
+        app.show_launcher()
+        layer.windows[-1].say("storage")
+        assert len(Local.made) == 1 and not first.closed
+        assert layer.windows[-1].url == Local.base + "/#change-storage"
+    launched(tmp_path, scenario)
+    assert not deskconf.Config(tmp_path).remembered()

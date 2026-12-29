@@ -17,14 +17,14 @@ from cdp import Page  # noqa: E402
 
 
 @contextlib.contextmanager
-def opened(project, dest):
+def opened(project, dest, *, place=None, fragment=None):
     if webrender.find() is None:
         pytest.skip("no browser")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         token = secrets.token_hex(16)
-        app = web.create_app(project.root.parent, port, token)
+        app = web.create_app(place or project.root.parent, port, token)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         page = Page()
@@ -35,7 +35,8 @@ def opened(project, dest):
                     break
                 time.sleep(.05)
             page.size(1300, 840)
-            page.goto(f"http://127.0.0.1:{port}/?token={token}#/p/{dest}")
+            target = fragment if fragment is not None else f"/p/{dest}"
+            page.goto(f"http://127.0.0.1:{port}/?token={token}#{target}")
             yield page
         except Exception:
             print(page.evaluate("document.body.innerText.slice(-1200)"))

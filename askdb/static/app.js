@@ -1760,8 +1760,14 @@ function welcome() {
       h("h2", { id: "start-title" }, "첫 프로젝트 만들기"), form,
       FEATURES.backup && restoreBlock(),
       FEATURES.backup && h("details", { class: "welcome-move" }, summary("다른 PC에서 가져오는 방법"), transferGuide()))));
-  const place = storage.firstRunBlock(state.status);
+  const showLocation = () => form.before(storage.locationRow(state.status));
+  const place = storage.firstRunBlock(state.status, (pending) => {
+    start.disabled = pending;
+    if (pending) start.textContent = "저장 위치를 먼저 적용하세요";
+    else fill(start, "시작하기", icon("right"));
+  }, showLocation);
   if (place) root.firstElementChild.prepend(place);
+  else showLocation();
 }
 
 // 다른 PC에서 쓰던 askdb를 옮기는 순서 (design §7.4); step 3 is the folder field of the block below it.
@@ -2307,8 +2313,11 @@ async function start() {
   wire();
   placeExplorer();
   try {
+    const chooseStorage = location.hash === "#change-storage";
+    if (chooseStorage) history.replaceState(null, "", location.pathname + location.search);
     await Promise.all([loadStatus(), loadHub()]);
     await route();
+    if (chooseStorage) storage.changeStorage(state.status);
   } catch (error) {
     fail(error);
   }

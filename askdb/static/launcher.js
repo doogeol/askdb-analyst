@@ -16,6 +16,9 @@ async function refresh(next) {
   paint();
 }
 
+const storageButton = (key) => btn("저장 위치 변경", (e) => busy(e.currentTarget, () => call("storage").catch(show)),
+  { kind: "small", attrs: { "data-key": key } });
+
 function row(conn) {
   const box = h("input", { type: "checkbox", "data-key": `pick-${conn.id}`, checked: picked.has(conn.id),
     onchange: (e) => { picked[e.target.checked ? "add" : "delete"](conn.id); paint(); } });
@@ -38,7 +41,7 @@ function row(conn) {
   return h("div", { class: "conn", "data-picked": picked.has(conn.id) ? "" : null },
     h("label", { class: "check" }, box, h("span", { class: "conn-name" },
       h("span", null, conn.label), h("span", { class: "help mono" }, conn.sub))),
-    open, more, error);
+    conn.kind === "local" && storageButton("local-storage"), open, more, error);
 }
 
 function paint() {
@@ -129,7 +132,7 @@ function settings() {
     body: [ask, login, !state.settings.login_available
       && h("p", { class: "help" }, "로그인할 때 시작은 설치한 앱에서만 켤 수 있습니다."),
     field("이 PC의 저장 위치", input("s-data", state.data_path, { readonly: true }),
-      "바꾸려면 ‘이 PC’를 열고 설정의 저장 위치에서 바꾸세요.")],
+      "이 PC에서 사용하는 모든 프로젝트에 적용됩니다."), storageButton("settings-storage")],
     footer: [btn("닫기", () => dialog.close(), { attrs: { autofocus: true } })],
   });
 }
