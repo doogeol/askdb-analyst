@@ -602,3 +602,35 @@ def test_resuming_an_interrupted_retry_keeps_the_budget_and_the_queue(project, m
     assert fake.tries == {"중단된 조사": 1, "처음 조사": 1}
     q = store.plan()["questions"][0]
     assert q["status"] == "failed" and q["retries"] == 3
+
+
+def test_clarification_and_missing_result_charge_both_reads_before_retry(project, monkeypatch):
+    from askdb import backends, retry
+
+    monkeypatch.setattr(retry, "configured", lambda: 3)
+    counted = []
+
+    async def pause(seconds):
+        counted.append((engine.state["web"]["pages"], engine.state["web"]["requests"]))
+
+    monkeypatch.setattr(retry, "sleep", pause)
+
+    class Clarifying(Fake):
+        attempts = 0
+
+        async def run(self, purpose, **kw):
+            if kw.get("tools") and kw["prompt"] == self.plan[0]:
+                self.attempts += 1
+                if self.attempts == 1:
+                    return research.Reply(clarification="더 자세한 범위는?", web=[{"state": "ok"}])
+                if self.attempts == 2:
+                    raise backends.IncompleteResearchReply("결과 누락", [{"state": "ok"}])
+            return await super().run(purpose, **kw)
+
+    fake = Clarifying(plan=["실시간 자료", "저장된 자료"])
+    store = new(project, max_rounds=0, concurrency=1)
+    engine = engine_for(project, store, fake)
+    state = asyncio.run(engine.run())
+    assert state["status"] == "done" and fake.attempts == 3
+    assert counted == [(2, 2)]
+    assert state["web"]["pages"] == state["web"]["requests"] == 2

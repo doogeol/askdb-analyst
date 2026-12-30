@@ -1709,9 +1709,15 @@ class Engine:
             return reply
         if self.autopilot:
             self.decided("retry", q["text"][:60])
-        again = await self.models.run("research", project=self.project, prompt=prompt, tools=True,
-                                      scopes=q["scopes"], live=live, extra=self.sub_extra(q, ap.RETRY),
-                                      gate=self.counted(self.gate, q["id"]))
+        try:
+            again = await self.models.run("research", project=self.project, prompt=prompt, tools=True,
+                                          scopes=q["scopes"], live=live, extra=self.sub_extra(q, ap.RETRY),
+                                          gate=self.counted(self.gate, q["id"]))
+        except (Exception, asyncio.CancelledError):
+            # No reply will reach _sub_body. Its retry handler only knows about the second call.
+            self.note_reply(reply)
+            weblive.charge(web, reply.web)
+            raise
         kept, dropped = (again, reply) if (again.text or again.clarification) else (reply, again)
         self.note_reply(dropped)  # the kept one is counted with the rest of the sub-question
         weblive.charge(web, dropped.web)
