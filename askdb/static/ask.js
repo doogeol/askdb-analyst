@@ -98,7 +98,6 @@ const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준�
 // Shared by every question view on purpose: `working` (the tab bar of one group stops a chat through it),
 // `estimates` (a cache) and the counter that makes ids and item keys.
 const working = new Set();  // conversations whose send or stop request is on its way
-const visualWrites = new WeakMap();  // a question waits only for its own tab's pending visualization change
 const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
 let serial = 0;
 const made = [];  // every question view made by create()
@@ -118,6 +117,7 @@ export const MODES = [
 ];
 
 export function create(app, host) {
+const visualWrites = new WeakMap();  // a question waits only for its own tab's pending visualization change
 let root, head, thread, emptyBox, olderBox, items, newerBox, pendingBox, followBox, composer, why, chips, form, input, send, hint, note, noteText, noteInfo, usage;
 let noteEstimate = "";  // the estimate that opens the note line (one line, design §5.9)
 let shownCid = null, headKey = "", whyKey = "", chipKey = "", sendKind = "", composerError = null;
