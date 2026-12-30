@@ -322,6 +322,28 @@ class Crew:
             status.role = role
             self._changed()
 
+    @contextlib.asynccontextmanager
+    async def paused(self):
+        """Leave a crew place for fresh work while waiting. The outer place handles cancellation."""
+        status = _INSIDE.get()
+        if status is None:
+            raise RuntimeError("Only an active worker can pause")
+        self._places.release(status.key)
+        status.state = "waiting"
+        self._changed()
+        yield
+        await self.resume()
+
+    async def resume(self):
+        """A multi-stage item can continue after a cancelled pause, e.g. a skipped section check."""
+        status = _INSIDE.get()
+        if status is not None and status.state == "waiting":
+            await self._places.acquire(status.key)
+            status.state = "running"
+            self._changed()
+            if self.limit_hit:
+                raise BudgetReached(LIMIT)
+
     async def call(self, role: str, fn: Callable[..., Awaitable], *args, **kwargs):
         """One model call of the current worker."""
         if self.stopping:
@@ -360,11 +382,11 @@ class Crew:
         self.statuses = [Status(item.key, item.label, state="done" if item.key in results else "waiting")
                          for item in items]
         by_key = {s.key: s for s in self.statuses}
-        gate = _Places(lambda: self.workers)
+        self._places = _Places(lambda: self.workers)
 
         async def one(item: Item) -> None:
             status = by_key[item.key]
-            async with gate.place(), self._window_place():
+            async with self._places.place(item.key), self._window_place():
                 if self.stopping or self.limit_hit:
                     status.state = "skipped"
                     self._changed()
@@ -472,21 +494,27 @@ class _Places:
     TICK = 1.0
 
     def __init__(self, most: Callable[[], int]):
-        self.most, self.held = most, 0
+        self.most, self.held = most, set()
         self.changed = asyncio.Event()
 
-    @contextlib.asynccontextmanager
-    async def place(self):
-        while self.held >= max(1, self.most()):
+    async def acquire(self, key: str):
+        while len(self.held) >= max(1, self.most()):
             self.changed.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.changed.wait(), self.TICK)
-        self.held += 1
+        self.held.add(key)
+
+    def release(self, key: str):
+        self.held.discard(key)
+        self.changed.set()
+
+    @contextlib.asynccontextmanager
+    async def place(self, key: str):
+        await self.acquire(key)
         try:
             yield
         finally:
-            self.held -= 1
-            self.changed.set()
+            self.release(key)
 
 
 @contextlib.asynccontextmanager

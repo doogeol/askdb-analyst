@@ -108,6 +108,41 @@ def classify(text: str | None) -> str | None:
     return "retry" if TRANSIENT.search(text) else None
 
 
+# A rate cap that can clear between sub-questions is different from a plan, account or spending limit.
+# Keep this decision local to deep research. Ordinary answers continue to stop at all limits.
+_RESEARCH_HARD_LIMIT = re.compile(
+    r"usage.?limit|hit your (?:usage )?limit|out of (?:extra )?usage|quota|billing|credit.?balance|payment|\b402\b|"
+    r"insufficient|spend(?:ing)?.?limit|budget|(?:weekly|session|5-hour|daily|monthly|plan).?limit|"
+    r"(?:per |/)(?:day|week|month)|policy|결제|사용량?.?한도|잔액|할당량|권한|로그인|인증|시간 제한", re.I)
+_RESEARCH_THROTTLE = re.compile(r"\b429\b|too many requests|rate.?limit|요청 한도 초과, 잠시 후", re.I)
+
+
+def research_blocked(text: str) -> bool:
+    """Permanent account errors still take precedence when a provider also sends a 429 or 5xx."""
+    return bool(AUTH.search(text) or PERMANENT.search(text) or _RESEARCH_HARD_LIMIT.search(text))
+
+
+def research_transient(text: str) -> bool:
+    """Whether an individual research request can recover after the shared delay."""
+    if not text or research_blocked(text):
+        return False
+    return bool(_RESEARCH_THROTTLE.search(text)) or classify(text) == "retry"
+
+
+def research_api_transient(exc: BaseException) -> bool:
+    """Use typed SDK errors while their status and quota details are still available."""
+    import anthropic
+
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code != 429 and not 500 <= exc.status_code < 600:
+            return False
+        signal = f"{type(exc).__name__} {exc} {exc.body}"
+        return not research_blocked(signal)
+    if isinstance(exc, anthropic.APIConnectionError) or type(exc).__module__.startswith(("httpx", "httpcore")):
+        return not research_blocked(str(exc))
+    return False
+
+
 def empty(run) -> bool:
     """A run that ran, ended with a clean exit and said nothing at all: no error, no words, no tool, no query."""
     return (run.report is None and not (run.error or "").strip() and not run.stderr.strip() and not run.text.strip()

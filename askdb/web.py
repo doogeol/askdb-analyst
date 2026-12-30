@@ -1026,27 +1026,45 @@ async def answered(project: Project, question: str, history: list, choice: backe
         enter("query")
 
     found, error = None, None
-    client = anthropic.AsyncAnthropic()
+    research = live.RESEARCH.get() is not None
+    incomplete = None
+    reads = []
+
+    def research_web(item):
+        reads.append(item)
+        if on_web:
+            on_web(item)
+
+    # The research engine releases the connection before scheduling any retry (including HTTP 429).
+    client = anthropic.AsyncAnthropic(max_retries=0) if research else anthropic.AsyncAnthropic()
     try:
         async with agent.mcp_session(project) as session:
             # Caught inside: leaving the session's task groups would wrap it in an ExceptionGroup.
             try:
                 enter("model")
                 limit = backends.time_limit()  # 설정 › 답변 › 시간 제한, when a person set one
-                tries = retry.Budget.begin(None, limit)  # a lost connection, a timeout or a 5xx is tried again (retry.py)
 
                 async def once():
-                    return await agent.ask_once(project, question, client, session, history,
-                                                on_query=queried, model=choice.model, on_web=on_web, **more)
+                    return await agent.ask_once(project, question, client, session, history, on_query=queried,
+                                                model=choice.model, on_web=research_web if research else on_web, **more)
 
                 async with asyncio.timeout(limit):
-                    found = await retry.attempts(tries, once, retry.api_why, api_ended)
+                    if research:
+                        found = await once()
+                    else:
+                        tries = retry.Budget.begin(None, limit)
+                        found = await retry.attempts(tries, once, retry.api_why, api_ended)
                 enter("finishing")
             except TimeoutError:
                 error = waits.message("answer", limit) if waits.get("answer") else \
                     f"설정한 시간 제한({max(1, round(limit / 60))}분) 안에 답을 받지 못해 중지했습니다."
             except (Exception, SystemExit) as exc:
                 error = agent.describe_error(exc)
+                if research and found is None and not retry.wrote():
+                    if retry.research_api_transient(exc):
+                        incomplete = backends.IncompleteResearchReply(backends.redact(error), reads)
+                    elif isinstance(exc, anthropic.APIStatusError) and exc.status_code == 429:
+                        error = "계정의 사용 한도 또는 결제 상태를 확인해 주세요."
     except (Exception, SystemExit) as exc:
         if found is None:
             raise
@@ -1054,6 +1072,14 @@ async def answered(project: Project, question: str, history: list, choice: backe
     finally:
         with contextlib.suppress(Exception):  # its connection pool: up to twenty questions at once
             await client.close()
+    # Raise only after the MCP task groups close, so the engine receives the original exception type.
+    if incomplete is not None:
+        raise incomplete
+    if research and found is not None and not error and not (found.text or "").strip() and not found.clarification:
+        if found.budget:
+            error = "질문에 정한 호출 한도에 도달했습니다."
+        elif not found.result and not retry.wrote():
+            raise backends.IncompleteResearchReply("AI가 빈 응답을 보냈습니다.", reads or found.web)
     return found, error
 
 

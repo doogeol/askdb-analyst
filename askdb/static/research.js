@@ -351,6 +351,8 @@ function connectionInfo(view) {
 function card(view) {
   const rid = view.id;
   const live = LIVE.has(view.status);
+  const queuedRetries = new Set((view.plan?.questions || [])
+    .filter((q) => live && q.status === "running" && q.retry_waiting).map((q) => q.id));
   const now = () => latest.get(rid) || view;
   const timer = h("span", { class: "rs-clock" });
   clocks.push([timer, () => elapsed(now())]);
@@ -390,8 +392,10 @@ function card(view) {
     problem && callout("crit", h("p", { class: "message" }, problem.message), {
       action: iconButton("x", "알림 닫기", () => { problems.delete(rid); drawnKey = ""; draw(); }, { cls: "small" }),
     }),
-    workers(view),
-    body(view),
+    workers(view, queuedRetries),
+    queuedRetries.size > 0 && h("p", { class: "rs-wait", role: "status" },
+      "한 번에 하나씩 재시도합니다. 앞선 시도가 끝난 뒤 최소 30초를 기다립니다."),
+    body(view, queuedRetries),
     decisions(view),
     rounds(view),
     ledgerBlock(view),
@@ -457,14 +461,15 @@ async function sendDiagnostic(button, view) {
 }
 
 // The sub-workers at work: one line, and what each item is doing.
-function workers(view) {
+function workers(view, queuedRetries) {
   const crew = view.status === "running" && view.workers;
   if (!crew) return null;
   return h("div", { class: "rs-crew" },
     h("p", { class: "rs-facts", role: "status" }, crew.line),
     h("ul", { class: "rs-crew-items" }, (crew.items || []).map((item) => h("li", { "data-state": item.state },
       h("span", { class: "rs-crew-label" }, item.label),
-      h("span", { class: "help" }, [item.state === "running" && item.role_word, item.state_word].filter(Boolean).join(" · "))))));
+      h("span", { class: "help" }, queuedRetries.has(item.key) ? "재시도 대기" :
+        [item.state === "running" && item.role_word, item.state_word].filter(Boolean).join(" · "))))));
 }
 
 // What the AI decided by itself (알아서 다하기): folded, and what it leaves for the person to check.
@@ -494,11 +499,11 @@ function phaseRow(view) {
   return h("div", { class: "rs-steps" }, stepper(steps, view.status === "done" ? 6 : PHASES[view.phase] ?? 0));
 }
 
-function body(view) {
+function body(view, queuedRetries) {
   if (view.status === "clarifying") return clarify(view);
   if (view.status === "planning") return h("p", { class: "rs-wait" }, "조사 계획을 세우고 있습니다…");
   if (view.status === "waiting_plan") return drafts.has(view.id) ? planEditor(view) : planView(view);
-  return progressList(view);
+  return progressList(view, queuedRetries);
 }
 
 function clarify(view) {
@@ -602,7 +607,13 @@ function editPlan(view) {
   box.querySelector(`[data-key="rs-${CSS.escape(view.id)}-t0"]`)?.focus();
 }
 
-function progressList(view) {
+function retryLabel(q) {
+  const next = (q.retries || 0) + 1;
+  // Manual requests wait in the same queue without spending an automatic attempt.
+  return next <= q.retry_max ? `재시도 대기 ${num(next)}/${num(q.retry_max)}` : "재시도 대기";
+}
+
+function progressList(view, queuedRetries) {
   const questions = view.plan?.questions || [];
   if (!questions.length) return null;
   return h("ol", { class: "rs-qs rs-progress" }, questions.map((q) => {
@@ -610,12 +621,14 @@ function progressList(view) {
     const redo = (q.status === "done" || q.status === "failed") && !LIVE.has(view.status)
       && btn("이 부분만 다시 조사", (e) => act(e.currentTarget, view.id, `/questions/${encodeURIComponent(q.id)}/redo`),
         { kind: "quiet small", glyph: "sync", attrs: { "data-key": `rs-${view.id}-redo-${q.id}` } });
+    const waiting = queuedRetries.has(q.id);
     return h("li", { class: "rs-q", "data-status": q.status },
       h("div", { class: "rs-q-line" },
-        h("span", { class: `chip ${Q_TONE[q.status] || ""}`.trim() },
-          q.status === "running" && h("span", { class: "spin", "aria-hidden": "true" }), Q_WORDS[q.status] || q.status),
+        waiting ? h("span", { class: "chip edge" }, retryLabel(q)) :
+          h("span", { class: `chip ${Q_TONE[q.status] || ""}`.trim() },
+            q.status === "running" && h("span", { class: "spin", "aria-hidden": "true" }), Q_WORDS[q.status] || q.status),
         h("span", { class: "rs-q-text" }, q.text),
-        q.retries > 0 && h("span", { class: "chip edge" }, `재시도 ${num(q.retries)}회`),
+        !waiting && q.retries > 0 && h("span", { class: "chip edge" }, `재시도 ${num(q.retries)}회`),
         q.origin === "review" && h("span", { class: "chip accent" }, "점검에서 추가"),
         h("span", { class: "rs-q-count" }, `근거 ${num(q.sources || 0)}`),
         redo),

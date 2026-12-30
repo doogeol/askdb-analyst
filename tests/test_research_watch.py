@@ -92,7 +92,15 @@ def test_a_hung_model_is_shown_and_skipping_it_lets_the_rest_finish(project):
     assert "watch" not in store.state()
 
 
-def test_retry_asks_again_and_a_dead_connection_is_retried_once(project):
+def test_retry_asks_again_and_a_dead_connection_is_retried_three_times(project, monkeypatch):
+    from askdb import retry
+
+    async def pause(seconds):
+        assert seconds == 30
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(retry, "configured", lambda: 20)
+    monkeypatch.setattr(retry, "sleep", pause)
     store = new(project, max_rounds=0)
     fake = Stuck(stuck={"다시 할 질문"}, fail={"끊긴 질문": 1, "계속 끊김": 9},
                  plan=["다시 할 질문", "끊긴 질문", "계속 끊김", "보통 질문"])
@@ -110,7 +118,7 @@ def test_retry_asks_again_and_a_dead_connection_is_retried_once(project):
     statuses = {q["text"]: q["status"] for q in store.plan()["questions"]}
     assert state["status"] == "done" and statuses == {"다시 할 질문": "done", "끊긴 질문": "done", "계속 끊김": "failed",
                                                       "보통 질문": "done"}
-    assert fake.tries["다시 할 질문"] == 2 and fake.tries["끊긴 질문"] == 2 and fake.tries["계속 끊김"] == 2
+    assert fake.tries["다시 할 질문"] == 2 and fake.tries["끊긴 질문"] == 2 and fake.tries["계속 끊김"] == 4
 
 
 class Never:
@@ -309,7 +317,7 @@ def test_app_breakdown_has_fixed_labels_and_no_raw_input_or_duplicate_time():
 
 
 @pytest.mark.parametrize("failures,configured,tries,expected", [(1, 20, 2, "done"), (2, 20, 3, "done"),
-                                                               (4, 20, 3, "failed"), (1, 0, 1, "failed"),
+                                                               (3, 20, 4, "done"), (4, 20, 4, "failed"), (1, 0, 1, "failed"),
                                                                (2, 1, 2, "failed")])
 def test_only_the_missing_app_report_is_retried(project, monkeypatch, failures, configured, tries, expected):
     from askdb import backends, retry
@@ -341,7 +349,7 @@ def test_only_the_missing_app_report_is_retried(project, monkeypatch, failures, 
     engine = engine_for(project, store, fake)
     state = asyncio.run(engine.run())
     assert state["status"] == "done"
-    assert len(waits) == tries - 1
+    assert waits == [30] * (tries - 1)
     assert state["calls"] == len(fake.calls) + min(tries, failures)
     for question in store.plan()["questions"]:
         unlucky = question["text"] == "항목 2"
@@ -386,3 +394,211 @@ def test_missing_report_is_distinct_from_a_provider_error(code, reason, missing)
             assert "연결 테스트" not in str(error)
     finally:
         live.RESEARCH.reset(token)
+
+
+def test_parallel_first_pass_and_fifo_retries_share_one_slot(project, monkeypatch):
+    from askdb import backends, retry
+
+    monkeypatch.setattr(retry, "configured", lambda: 20)
+    store = new(project, max_rounds=0, concurrency=2)
+    plan = ["조사 A", "조사 B", "조사 C", "조사 D"]
+    first_two, allow, fresh = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts, waits, order = {}, [], []
+    active = 0
+
+    async def pause(seconds):
+        waits.append(seconds)
+        await allow.wait()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(retry, "sleep", pause)
+
+    class Parallel(Fake):
+        async def run(self, purpose, **kw):
+            nonlocal active
+            if kw.get("tools"):
+                text = kw["prompt"]
+                n = attempts[text] = attempts.get(text, 0) + 1
+                if n == 1:
+                    if text == plan[0]:
+                        await first_two.wait()
+                    if text == plan[1]:
+                        first_two.set()
+                        await asyncio.sleep(0)
+                    if text == plan[-1]:
+                        fresh.set()
+                    if text in plan[:2]:
+                        raise backends.IncompleteResearchReply("결과 미수신", [])
+                else:
+                    active += 1
+                    order.append((text, n, active))
+                    try:
+                        async with kw["gate"]:
+                            await asyncio.sleep(.01)
+                            if n == 2:
+                                raise ConnectionError("연결 끊김")
+                    finally:
+                        active -= 1
+            return await super().run(purpose, **kw)
+
+    async def scenario():
+        engine = engine_for(project, store, Parallel(plan=plan))
+        task = asyncio.create_task(engine.run())
+        await asyncio.wait_for(fresh.wait(), timeout=12)
+        assert await until(lambda: sum(q["status"] == "done" for q in store.plan()["questions"]) == 2)
+        view = research.view(project, store.id, running=True)
+        queued = [q for q in view["plan"]["questions"] if q["retry_waiting"]]
+        assert [q["text"] for q in queued] == plan[:2]
+        assert all(q["retry_max"] == 3 and not q["retries"] for q in queued)
+        assert engine.inflight == 0 and not engine.subs and not engine.watch()
+        assert view["workers"]["running"] == 0
+        allow.set()
+        return await asyncio.wait_for(task, timeout=12)
+
+    assert asyncio.run(scenario())["status"] == "done"
+    assert waits == [30] * 4
+    assert order == [(key, n, 1) for n in (2, 3) for key in plan[:2]]
+    assert attempts == dict(zip(plan, [3, 3, 1, 1]))
+    assert all(q["status"] == "done" and not q.get("retry_waiting") for q in store.plan()["questions"])
+
+
+@pytest.mark.parametrize("action", ["skip", "write", "stop"])
+def test_retry_wait_can_be_interrupted_without_another_model_call(project, monkeypatch, action):
+    from askdb import retry
+
+    monkeypatch.setattr(retry, "configured", lambda: 3)
+    waiting = asyncio.Event()
+
+    async def pause(seconds):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(retry, "sleep", pause)
+    store = new(project, max_rounds=0, concurrency=2)
+    fake = Stuck(plan=["실패할 질문", "정상 질문"], fail={"실패할 질문": 4})
+
+    async def scenario():
+        engine = engine_for(project, store, fake)
+        task = asyncio.create_task(engine.run())
+        await asyncio.wait_for(waiting.wait(), timeout=10)
+        assert await until(lambda: any(q["status"] == "done" for q in store.plan()["questions"]))
+        if action == "stop":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            if action == "skip":
+                assert engine.skip(qid_of(store, "실패할 질문"))
+            else:
+                engine.write_now_please()
+            assert (await asyncio.wait_for(task, timeout=10))["status"] == "done"
+        assert not engine.tasks and not engine.inflight
+
+    asyncio.run(scenario())
+    assert fake.tries == {"실패할 질문": 1, "정상 질문": 1}
+    q = research.view(project, store.id)["plan"]["questions"][0]
+    assert q["status"] == ("stopped" if action == "stop" else "skipped")
+    assert not q["retry_waiting"] and not q["retries"]
+
+
+def test_two_reports_do_not_retry_at_the_same_time(project, monkeypatch):
+    from askdb import retry
+
+    monkeypatch.setattr(retry, "configured", lambda: 3)
+    running = []
+    peak = 0
+
+    async def pause(seconds):
+        assert seconds == 30
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(retry, "sleep", pause)
+
+    class Throttled(Fake):
+        failed = False
+
+        async def run(self, purpose, **kw):
+            nonlocal peak
+            if kw.get("tools") and kw["prompt"] == self.plan[0]:
+                if not self.failed:
+                    self.failed = True
+                    return research.Reply(error="HTTP 429 Too Many Requests", web=[{"state": "ok"}])
+                running.append(kw["prompt"])
+                peak = max(peak, len(running))
+                await asyncio.sleep(.05)
+                running.pop()
+            return await super().run(purpose, **kw)
+
+    async def scenario():
+        engines = [engine_for(project, new(project, max_rounds=0), Throttled(plan=[text, "두 번째"]))
+                   for text in ("조사 하나", "조사 둘")]
+        return await asyncio.gather(*(engine.run() for engine in engines))
+
+    states = asyncio.run(scenario())
+    assert peak == 1 and all(s["status"] == "done" for s in states)
+    assert all(s["web"]["requests"] == s["web"]["pages"] == 1 for s in states)
+
+
+@pytest.mark.parametrize("guard", ["written", "permanent", "timeout", "budget"])
+def test_retry_respects_writes_refusals_time_and_call_limits(project, monkeypatch, guard):
+    from askdb import backends, retry, waits
+
+    monkeypatch.setattr(retry, "configured", lambda: 3)
+    monkeypatch.setattr(retry, "wrote", lambda: guard == "written")
+    if guard == "timeout":
+        original = waits.get
+        monkeypatch.setattr(waits, "get", lambda key: .15 if key == "research_sub" else original(key))
+    delays = []
+
+    async def pause(seconds):
+        delays.append(seconds)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(retry, "sleep", pause)
+
+    class Failing(Fake):
+        count_bad = 0
+
+        async def run(self, purpose, **kw):
+            if kw.get("tools") and kw["prompt"] == self.plan[1]:
+                self.count_bad += 1
+                if guard == "permanent":
+                    raise backends.BackendError("HTTP 429 insufficient_quota")
+                raise backends.IncompleteResearchReply("결과 없음", [{"state": "ok"}])
+            return await super().run(purpose, **kw)
+
+    fake = Failing(plan=["정상 조사", "실패 조사"])
+    store = new(project, max_rounds=0, concurrency=1)
+    engine = engine_for(project, store, fake)
+    if guard == "budget":
+        engine.state["max_calls"] = 4  # clarify + plan + two questions
+    state = asyncio.run(asyncio.wait_for(engine.run(), timeout=12))
+    assert fake.count_bad == 1
+    assert (state["status"], delays) == (("limit", []) if guard == "budget" else
+                                          ("done", [30] if guard == "timeout" else []))
+    assert not engine.retry_waiting and not engine.inflight
+    assert not store.plan()["questions"][1].get("retries")
+
+
+def test_resuming_an_interrupted_retry_keeps_the_budget_and_the_queue(project, monkeypatch):
+    from askdb import retry
+
+    delays = []
+
+    async def pause(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(retry, "configured", lambda: 20)
+    monkeypatch.setattr(retry, "sleep", pause)
+    store = new(project, max_rounds=0, confirm=True)
+    fake = Stuck(plan=["중단된 조사", "처음 조사"], fail={"중단된 조사": 9})
+    assert asyncio.run(engine_for(project, store, fake).run())["status"] == "waiting_plan"
+    research.approve(project, store.id)
+    plan = store.plan()
+    plan["questions"][0].update(status="stopped", retries=2, retry_waiting=False)
+    store.save_plan(plan)
+    state = asyncio.run(engine_for(project, store, fake).run())
+    assert state["status"] == "done" and delays == [30]
+    assert fake.tries == {"중단된 조사": 1, "처음 조사": 1}
+    q = store.plan()["questions"][0]
+    assert q["status"] == "failed" and q["retries"] == 3

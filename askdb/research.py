@@ -31,6 +31,7 @@ import re
 import secrets
 import shutil
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -82,7 +83,10 @@ WRITE_NOW_FILE = "write-now"  # in the research folder: the tool servers of its 
 SAVE_EVERY = 1.0  # seconds between two saves for the screen while sub-questions tell what they do
 SUB_PAGES = (10, 16)  # pages one sub-question may read (보통, 깊게); the research-wide ceiling stays as set
 SLOW_WORDS = "느린 사이트"  # the reason a live read gives when it skips a slow host (live.SLOW)
-RETRY_ON = "ConnectionError", "OSError", "TimeoutError", "RuntimeError"  # not a model refusal
+SUB_RETRIES = 3
+RETRY_INTERVAL = 30  # seconds after failure or the previous retry's completion, whichever comes later
+# The desktop server runs its reports on one loop. A lock lives as long as anyone is using or waiting for it.
+_RETRY_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 PER_SUB, PER_TEXT = 3.0, 1.0  # minutes a sub-question and a writing call take, for the estimate
 
 STATUS_WORDS = {"clarifying": "범위 확인", "planning": "계획 세우는 중", "waiting_plan": "계획 확인",
@@ -434,7 +438,11 @@ class Models:
         finally:
             timing.CURRENT.reset(token)
         if found is None:
-            return Reply(error=error or "답을 받지 못했습니다.", queries=queries, backend=label, model=model_label)
+            if not error:
+                raise backends.IncompleteResearchReply("답을 받지 못했습니다.", [])
+            return Reply(error=error, queries=queries, backend=label, model=model_label)
+        if not found.text and getattr(found, "budget", None):
+            error = error or "모델의 도구 호출 한도에 도달했습니다."
         return Reply(text=found.text or "", evidence=list(found.evidence or []), web=list(found.web or []),
                      sql=found.sql, result=found.result, chart=found.chart, queries=queries, error=error,
                      tokens=(found.input_tokens, found.output_tokens), backend=found.backend or label,
@@ -842,7 +850,7 @@ class Engine:
         self.subs: dict[str, dict] = {}  # running sub-questions: started, last sign of life, what, hold
         self.tasks: dict[str, asyncio.Task] = {}  # the task of each running sub-question (skip, retry)
         self.control: dict[str, str] = {}  # qid -> "skip" | "retry", asked by the person
-        self.retried: set[str] = set()  # sub-questions retried once after a failure of their connection
+        self.retry_waiting: set[str] = set()  # no worker or connection occupied during the delay
         self.write_now = bool(self.state.get("write_now"))  # '지금까지 모은 것으로 바로 쓰기'
         self.cut_timer = None
         self.sub_times: list[float] = []  # seconds of the sub-questions that finished in this run
@@ -895,7 +903,7 @@ class Engine:
         pending = sum(1 for q in plan if q["status"] == "pending")
         running = [time.monotonic() - info["started"] for info in self.subs.values()]
         workers = self.limit()
-        left = 0.0
+        left = len(self.retry_waiting) * (RETRY_INTERVAL + median)
         if self.state["phase"] in ("research", "review"):
             left += math.ceil(pending / workers) * median if pending else 0
             if running:
@@ -922,8 +930,11 @@ class Engine:
     def noted(self, key: str, text) -> None:
         ap.add_line(self.state.setdefault(key, []), text)
 
+    def _at_ceiling(self) -> bool:
+        return self.state["max_calls"] is not None and self.state["calls"] >= self.state["max_calls"]
+
     def call(self) -> None:
-        if self.state["max_calls"] is not None and self.state["calls"] >= self.state["max_calls"]:
+        if self._at_ceiling():
             raise CeilingReached()
         self.save(calls=self.state["calls"] + 1)
         progress.event(self.progress, turn=self.state["calls"])  # the live count in the status bar
@@ -1137,8 +1148,8 @@ class Engine:
         return self._control(qid, "skip")
 
     def retry(self, qid: str) -> bool:
-        """다시 시도: its run is cancelled and it is asked again at once."""
-        return self._control(qid, "retry")
+        """A repeated click must not bypass the cooldown or move the item to the back."""
+        return qid in self.retry_waiting or self._control(qid, "retry")
 
     def _control(self, qid: str, why: str) -> bool:
         task = self.tasks.get(qid)
@@ -1155,6 +1166,8 @@ class Engine:
         if self.write_now:
             return
         self.write_now = True
+        for qid in tuple(self.retry_waiting):
+            self.skip(qid)
         with contextlib.suppress(OSError):
             (self.store.dir / WRITE_NOW_FILE).write_text(now(), encoding="utf-8", newline="\n")
         self.save(write_now=True, last_activity="지금까지 모은 근거로 보고서를 쓰러 갑니다")
@@ -1311,6 +1324,8 @@ class Engine:
         for q in plan["questions"]:
             if q["status"] in ("running", "stopped"):  # left by a stop or a crash: asked again
                 q["status"] = "pending"
+                if q.get("retries"):  # an interrupted retry already used a model call
+                    q["retry_waiting"] = True
         self.store.save_plan(plan)
         pending = [q["id"] for q in plan["questions"] if q["status"] == "pending"]
         if not pending:
@@ -1322,7 +1337,7 @@ class Engine:
                 self._set_question(item.key, status="skipped")
                 return
             crew.role("investigate")
-            await self._sub(item.key)
+            await self._sub(item.key, crew)
 
         errors = await self._crew([subwork.Item(qid, texts[qid][:40]) for qid in pending], one)
         for qid, exc in errors.items():  # one sub-question's failure is its own; the others went on
@@ -1390,33 +1405,29 @@ class Engine:
                 return q
         raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
 
-    async def _sub(self, qid: str) -> None:
-        """One sub-question, as the person steers it: '건너뛰기' marks it skipped, '다시 시도' asks it again, and a
-        failure of its connection (not an answer the model gave) is retried once by itself."""
+    async def _sub(self, qid: str, crew: subwork.Crew) -> None:
+        """One time limit covers the initial request, its clarification and all automatic retries."""
         task = asyncio.current_task()
+        manual = False
         while True:
             self.tasks[qid] = task
             try:
-                await self._sub_once(qid)
+                await waits.guard("research_sub", self._sub_attempts(qid, crew, manual))
+            except waits.Reached as exc:
+                self._set_question(qid, status="failed", error=str(exc)[:300], retry_waiting=False)
             except asyncio.CancelledError:
                 why = self.control.pop(qid, None)
                 if why is None or task is None or task.cancelling() > 1:
-                    raise  # a stop of the whole research
+                    raise
                 task.uncancel()
-                if why == "skip":
-                    self._set_question(qid, status="skipped", error=None)
+                if why == "skip" or self.write_now:
+                    self._set_question(qid, status="skipped", error=None, retry_waiting=False)
                     self.save(last_activity="하위 질문 하나를 건너뛰었습니다")
                     return
-                self._set_question(qid, status="pending", error=None)
+                manual = True
                 continue
             finally:
                 self.tasks.pop(qid, None)
-            q = next((x for x in self.store.plan()["questions"] if x["id"] == qid), None)
-            if (q is not None and q["status"] == "failed" and qid not in self.retried and not self.write_now
-                    and str(q.get("error") or "").startswith(RETRY_ON)):
-                self.retried.add(qid)  # the connection failed, not the question: once more
-                self._set_question(qid, status="pending", error=None)
-                continue
             return
 
     def _event(self, qid: str, kind: str, info: dict) -> None:
@@ -1468,10 +1479,7 @@ class Engine:
         self.meter.sub_started()
         listening = EVENTS.set(lambda kind, info: self._event(qid, kind, info))
         try:
-            # One limit covers both the question and its possible clarification retry.
-            await waits.guard("research_sub", self._sub_attempts(qid))
-        except waits.Reached as exc:
-            self._set_question(qid, status="failed", error=str(exc)[:300])
+            await self._sub_body(qid)
         finally:
             EVENTS.reset(listening)
             self.meter.sub_ended()
@@ -1480,29 +1488,68 @@ class Engine:
         if q is not None and q["status"] == "done":
             self.sub_times.append(time.monotonic() - started)
 
-    async def _sub_attempts(self, qid: str) -> None:
-        """Retry only this missing result. Release the connection and charge web reads before waiting."""
+    @contextlib.asynccontextmanager
+    async def _retry_slot(self, qid: str, crew: subwork.Crew, number: int, maximum: int):
+        """FIFO across reports. Hold the lock through the model call, but no worker while waiting."""
+        from . import retry
+
+        def check_budget():
+            if self._at_ceiling():
+                self._set_question(qid, status="pending", retry_waiting=True)
+                raise CeilingReached()
+
+        check_budget()
+        lock = _RETRY_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+        async with contextlib.AsyncExitStack() as held:
+            self.retry_waiting.add(qid)
+            try:
+                q = self._set_question(qid, status="running", error=None, retry_waiting=True, retry_max=maximum)
+                count = f" {number}/{maximum}" if maximum else ""
+                self.activity(f"재시도 대기{count} · {q['text'][:40]}")
+                async with crew.paused():
+                    await held.enter_async_context(lock)
+                    check_budget()
+                    await retry.sleep(RETRY_INTERVAL)
+                check_budget()
+            finally:
+                self.retry_waiting.discard(qid)
+            yield
+
+    async def _sub_attempts(self, qid: str, crew: subwork.Crew, manual: bool) -> None:
+        """A single per-item budget for missing results, transport errors and temporary throttling."""
         from . import backends, retry
 
-        retries = 0
+        q = next(q for q in self.store.plan()["questions"] if q["id"] == qid)
+        retries = q.get("retries") or 0
+        maximum = min(SUB_RETRIES, retry.configured())
+        queued = manual or bool(q.get("retry_waiting"))
+        if queued and not manual and retries >= maximum:  # the setting may have changed while stopped
+            self._set_question(qid, status="failed", retry_waiting=False, error="설정된 자동 재시도 횟수에 도달했습니다.")
+            return
         while True:
             try:
-                await self._sub_body(qid)
+                if not queued:
+                    await self._sub_once(qid)
+                else:
+                    async with self._retry_slot(qid, crew, retries + 1, 0 if manual else maximum):
+                        if self.write_now:
+                            self._set_question(qid, status="skipped", retry_waiting=False)
+                            return
+                        if not manual:
+                            retries += 1
+                        manual = False
+                        self._set_question(qid, retry_waiting=False, retries=retries)
+                        await self._sub_once(qid)
                 return
             except backends.IncompleteResearchReply as exc:
                 weblive.charge(self.state["web"], exc.web)
-                maximum = min(2, retry.configured())
                 if retries >= maximum or self.write_now or retry.wrote():
-                    self._set_question(qid, status="failed", error=str(exc)[:300])
+                    self._set_question(qid, status="failed", error=str(exc)[:300], retry_waiting=False)
                     return
-                retries += 1
-                delay = retry.wait_for(retries)
-                q = self._set_question(qid, status="running", retries=retries, error=None)
-                self.activity(f"결과 미수신 · {delay:.1f}초 뒤 이 항목만 재시도 ({retries}/{maximum}) · {q['text'][:40]}")
-                await retry.sleep(delay)
+                queued = True
 
     async def _sub_body(self, qid: str) -> None:
-        from . import backends
+        from . import backends, retry
 
         q = self._set_question(qid, status="running", error=None)
         self.meter.sub_label(qid, q["text"][:40])
@@ -1550,10 +1597,14 @@ class Engine:
         except backends.IncompleteResearchReply:
             raise
         except backends.BackendError as exc:
-            # Never repeat an authentication, quota or policy refusal or restart an exhausted budget.
+            if type(exc) is backends.BackendError and retry.research_transient(str(exc)):
+                raise backends.IncompleteResearchReply(str(exc), []) from exc
             self._set_question(qid, status="failed", error=str(exc)[:300])
             return
         except Exception as exc:  # one sub-question's failure is recorded; the others go on
+            if ((isinstance(exc, (ConnectionError, TimeoutError)) or type(exc) in (OSError, RuntimeError))
+                    and not retry.research_blocked(str(exc))):
+                raise backends.IncompleteResearchReply(f"{type(exc).__name__}: {exc}", []) from exc
             self._set_question(qid, status="failed", error=f"{type(exc).__name__}: {exc}"[:300])
             return
         finally:
@@ -1573,7 +1624,11 @@ class Engine:
                 slow = self.state.setdefault("slow_hosts", [])
                 if host and host not in slow and len(slow) < 20:
                     slow.append(host)
-        if reply.error and not reply.text:
+        if not reply.text.strip() and not reply.result and not reply.cut and (
+                not reply.error or retry.research_transient(reply.error)):
+            # Pages of a returned reply are already charged above.
+            raise backends.IncompleteResearchReply(reply.error or "조사 결과를 받지 못했습니다.", [])
+        if reply.error and not reply.text.strip():
             self._set_question(qid, status="failed", error=rp.one_line(reply.error, 300))
             return
         text, claims = rp.parse_findings(reply.text)
@@ -1846,7 +1901,8 @@ class Engine:
                         return evidence
                     added.extend(self._add_questions(n, section, asks))
                     for qid in list(added):
-                        await self._sub(qid)
+                        await self._sub(qid, crew)
+                        await crew.resume()  # a skipped or timed-out follow-up can leave its place free
                 findings = self.findings()
                 mine = section["questions"] or list(findings)
                 return {**section, "questions": [*mine, *added]}, findings, self.store.ledger().sources
@@ -2039,6 +2095,9 @@ def live_line(state: dict, plan: list, view_running: bool) -> dict | None:
     live = state.get("live") or {}
     done = sum(1 for q in plan if q["status"] in ("done", "failed", "skipped"))
     parts = [f"하위 질문 {done}/{len(plan)}"] if state.get("phase") in ("research", "review") else []
+    waiting = sum(1 for q in plan if q.get("retry_waiting"))
+    if waiting:
+        parts.append(f"재시도 대기 {waiting}개")
     if live.get("tried"):
         parts.append(f"페이지 {live.get('pages', 0)}/{live['tried']} 읽음")
     if live.get("slow"):
@@ -2166,7 +2225,8 @@ def redo(project: Project, rid: str, qid: str) -> dict:
     if target is None:
         raise ResearchError("하위 질문을 찾을 수 없습니다.", 404, "not_found")
     target.update(status="pending", sources=0, error=None)
-    target.pop("retries", None)
+    for key in ("retries", "retry_waiting", "retry_max"):
+        target.pop(key, None)
     store.save_plan(plan)
     store.drop_finding(qid)
     store.drop_writing()
@@ -2210,6 +2270,9 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
     state, plan, rounds = store.state(), store.plan(), store.rounds()
     status = status_of(state, running)
     questions = plan["questions"]
+    for q in questions:
+        if status not in ("running", "elsewhere") or q["status"] != "running":
+            q.pop("retry_waiting", None)
     done = sum(1 for q in questions if q["status"] in ("done", "failed"))
     writing = state.get("writing") or [0, 0]
     if state["phase"] in ("check", "done"):
@@ -2233,7 +2296,7 @@ def view(project: Project, rid: str, running: bool = False) -> dict:
             "clarify": {k: state["clarify"].get(k) for k in ("questions", "answers", "skipped")},
             "plan": {"approved": plan["approved"],
                      "questions": [{k: q.get(k) for k in ("id", "text", "scopes", "expect", "origin", "round", "status",
-                                                          "sources", "error", "retries")} for q in questions]},
+                                                          "sources", "error", "retries", "retry_waiting", "retry_max")} for q in questions]},
             "progress": {"research": [done, len(questions)], "write": writing, "round": state.get("round", 0),
                          "rounds": state.get("max_rounds", 0)},
             "rounds": rounds, "sources_count": len(store.ledger().sources), "size_bytes": size_of(store.dir),

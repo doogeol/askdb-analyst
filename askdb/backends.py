@@ -75,7 +75,7 @@ class BackendError(RuntimeError):
 
 
 class IncompleteResearchReply(BackendError):
-    """The app exited without delivering a research report. Preserve web usage for the next attempt."""
+    """A research item can be tried again by its engine. Preserve web usage across attempts."""
 
     def __init__(self, message: str, web: list):
         super().__init__(message)
@@ -2992,6 +2992,10 @@ class OneShotSession(Session):
     def stream_failed(self, run: Run, state: dict | None) -> bool:
         """The event stream said nothing readable although the program printed something or failed: an
         output format of another build. Never after a violation, a stop or a time limit."""
+        from . import live
+
+        if live.RESEARCH.get() is not None:
+            return False  # An unreadable reply may have spent a request. Let the engine schedule the next one.
         if run.violation or run.timed_out or run.seen or run.report is not None or run.queries:
             return False
         if (state or {}).get("output", "stream-json") not in ("stream-json", "json"):
@@ -3104,7 +3108,7 @@ def app_failure(adapter, run: Run, model: str | None = None) -> BackendError:
 
         if (live.RESEARCH.get() is not None and run.report is None and not run.violation and not run.cut
                 and not run.timed_out and not run.budget and run.code is not None
-                and retry.classify(signal) is None and not retry.wrote()):
+                and retry.classify(signal) is None and not retry.research_blocked(signal) and not retry.wrote()):
             reason = ("AI가 답을 작성했지만 조사 결과를 제출하지 않았습니다." if run.done and run.final.strip()
                       else "AI 앱이 조사 결과를 보내기 전에 종료됐습니다.")
             return IncompleteResearchReply(f"{reason} (종료 코드 {run.code})", run.web)
@@ -3443,6 +3447,8 @@ async def ask_cli(project, question: str, history: list, choice: Choice, on_quer
 
 async def _ask_cli(project, question: str, history: list, choice: Choice, on_query, on_phase, *, extra, cite,
                    followups, images, on_web, budget, on_report, on_activity, keeping) -> agent.Answer:
+    from . import live
+
     app = choice.backend in apps.ADAPTERS
     if app:
         if on_phase:
@@ -3534,7 +3540,9 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 setup(session)
         limit = time_limit()
         deadline = asyncio.get_running_loop().time() + limit if limit else None
-        tries = retry.Budget.begin(settings, limit)  # automatic retries of a transient error, for the whole question
+        # Parallel research owns a single spaced retry queue. Never retry inside a connection slot.
+        research = live.RESEARCH.get() is not None
+        tries = None if research else retry.Budget.begin(settings, limit)
 
         async def one_run(prompt: str, watch=None) -> Run:
             seen: list[Run] = []
@@ -3543,6 +3551,8 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
                 seen.clear()
                 return await one_try(prompt, watch, seen)
 
+            if research:
+                return await once()
             return await retry.attempts(tries, once, lambda exc: retry.cli_why(exc, seen[-1] if seen else None),
                                         retry.ended)
 
@@ -3560,14 +3570,15 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
             if run.report is None and run.timed_out:
                 raise BackendError(late(label, run) if run.limit_item or not limit
                                    else f"{max(1, round(limit / 60))}분 안에 답을 받지 못해 중지했습니다.")
+            if research and run.report is None and not run.cut and not (text_mode and run.text.strip()):
+                signal = claude_compat.failure_text(run.error, run.stderr)
+                # Judge the provider's original signal before a translated message combines 429 and quota.
+                missing = not app and not signal.strip() and run.code is not None
+                if (missing or retry.research_transient(signal)) and not retry.wrote():
+                    failure = app_failure(adapter, run) if app else no_answer(run, label)
+                    raise IncompleteResearchReply(str(failure), [*web, *run.web])
             if app and run.report is None:
-                from . import live
-
-                failure = app_failure(adapter, run)
-                # Share the engine's per-item retries, model calls and web allowance with missing replies.
-                if live.RESEARCH.get() is not None and retry.cli_why(failure, run) and not retry.wrote():
-                    raise IncompleteResearchReply(str(failure), run.web)
-                raise failure
+                raise app_failure(adapter, run)
             if run.report is None and run.error and not (text_mode and run.text):
                 raise no_answer(run, label)
             if run.report is None and not text_mode and retry.empty(run):  # said nothing at all: tried again

@@ -104,6 +104,43 @@ def test_elapsed_time_is_not_an_error_for_research(page):
     assert not errors
 
 
+@pytest.mark.parametrize("width", [1366, 390, 320])
+def test_research_retries_distinguish_waiting_from_active_items(page, width):
+    tab, url, cid = page
+    tab.set_viewport_size({"width": width, "height": 840})
+    questions = [{"id": "q1", "text": "월별 매출", "status": "running", "retries": 0, "retry_max": 3, "retry_waiting": True},
+                 {"id": "q2", "text": "연간 수익", "status": "running", "retries": 1, "retry_max": 2, "retry_waiting": True},
+                 {"id": "q3", "text": "지역별 주문", "status": "running", "retries": 1},
+                 {"id": "q4", "text": "재고 변동", "status": "running", "retries": 3, "retry_max": 0, "retry_waiting": True}]
+    workers = [{"key": q["id"], "label": q["text"], "state": "waiting", "state_word": "대기"} for q in questions[:2]]
+    view = {"id": "r1", "chat": cid, "question": "매출 조사", "phase": "research", "status": "running",
+            "phase_label": "조사 중", "workers": {"items": workers}, "plan": {"questions": questions}}
+    tab.route("**/research?chat=*", lambda route: route.fulfill(json={"items": [view], "mode": True}))
+    tab.goto(url)
+    card = tab.locator(".rs-card")
+    rows = card.locator(".rs-progress .rs-q")
+    rows.first.wait_for()
+    assert "재시도 대기 1/3" in rows.nth(0).inner_text()
+    assert "재시도 대기 2/2" in rows.nth(1).inner_text() and "재시도 1회" not in rows.nth(1).inner_text()
+    assert "재시도 1회" in rows.nth(2).inner_text() and rows.nth(2).locator(".spin").count() == 1
+    assert rows.nth(3).locator(".chip").inner_text() == "재시도 대기"  # manual, no automatic retry counter
+    assert rows.locator(".spin").count() == 1
+    assert card.locator(".rs-crew-items li", has_text="재시도 대기").count() == 2
+    assert card.inner_text().count("30초") == 1 and "한 번에 하나씩" in card.inner_text()
+    assert card.locator("[data-key=rs-r1-stop]").is_visible()
+    assert card.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1")
+
+    questions[0].update(retry_waiting=False, retries=1)
+    questions[1].update(retry_waiting=False, retries=2, status="failed")
+    questions[2].update(status="done")
+    questions[3].update(retry_waiting=False, status="done")
+    rows.filter(has_text="재시도 대기").first.wait_for(state="detached")
+    assert "재시도 대기" not in card.inner_text() and "30초" not in card.inner_text()
+    assert "조사 중" in rows.nth(0).inner_text() and "재시도 1회" in rows.nth(0).inner_text()
+    assert "실패" in rows.nth(1).inner_text() and "재시도 2회" in rows.nth(1).inner_text()
+    assert "완료" in rows.nth(2).inner_text() and "재시도 1회" in rows.nth(2).inner_text()
+
+
 def test_chat_time_split_is_measured_and_compact(page):
     from datetime import datetime, timedelta, timezone
     import os
